@@ -1,5 +1,12 @@
-import { defineConfig } from "vitest/config";
 import { fileURLToPath } from "node:url";
+import { defineConfig } from "vitest/config";
+import { loadIntegrationEnvLocal } from "./vitest.integration.env";
+import {
+  INTEGRATION_HOOK_TIMEOUT_MS,
+  INTEGRATION_TEST_TIMEOUT_MS
+} from "./vitest.integration.constants";
+
+loadIntegrationEnvLocal(import.meta.url);
 
 export default defineConfig({
   resolve: {
@@ -11,8 +18,8 @@ export default defineConfig({
     environment: "node",
     include: ["tests/integration/**/*.test.ts"],
     fileParallelism: false,
-    testTimeout: 600_000,
-    hookTimeout: 600_000,
+    testTimeout: INTEGRATION_TEST_TIMEOUT_MS,
+    hookTimeout: INTEGRATION_HOOK_TIMEOUT_MS,
     coverage: {
       enabled: false
     }
