@@ -5,18 +5,22 @@ import {
   voiceToolResponse,
   voiceToolValidationError
 } from "@/lib/voice-tools/common";
-import { resolveEmailConnection } from "@/lib/voice-tools/connections";
-import { nangoProxyForBusiness } from "@/lib/nango/workspace";
+import { sendFromOwnerMailbox } from "@/lib/email/owner-mailbox";
+import { isAgentToolEnabled } from "@/lib/db/agent-tool-settings";
 import { logger } from "@/lib/logger";
 
 /**
  * `send_follow_up_email` — sends a short email from the owner's connected
  * Google or Microsoft account. We deliberately only allow plain text here so
  * a runaway model can't inject markup/scripts; the voice agent is expected
- * to dictate a 1-3 sentence follow-up, not a newsletter.
+ * to dictate a 1-3 sentence follow-up, not a newsletter. The actual provider
+ * call lives in src/lib/email/owner-mailbox.ts (shared with the dashboard
+ * chat email adapter).
  *
  * Per product decision: if no Nango email connection exists we return
  * `email_not_connected` so Gemini Live switches to an SMS follow-up path.
+ * If the owner disabled the tool (Settings → Coworker tools) we return
+ * `tool_disabled` for the same graceful-degradation reason.
  */
 
 const argsSchema = z.object({
@@ -24,22 +28,6 @@ const argsSchema = z.object({
   subject: z.string().min(1).max(150),
   bodyText: z.string().min(1).max(4000)
 });
-
-function encodeRfc2822(to: string, subject: string, text: string): string {
-  const lines = [
-    `To: ${to}`,
-    `Subject: ${subject}`,
-    "MIME-Version: 1.0",
-    "Content-Type: text/plain; charset=UTF-8",
-    "",
-    text
-  ];
-  return Buffer.from(lines.join("\r\n"), "utf8")
-    .toString("base64")
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_")
-    .replace(/=+$/, "");
-}
 
 export async function POST(request: Request) {
   const guard = gatewayGuard(request);
@@ -61,50 +49,22 @@ export async function POST(request: Request) {
   const args = parsed.data;
 
   try {
-    const conn = await resolveEmailConnection(envelope.businessId);
-    if (!conn) {
-      return voiceToolResponse({ ok: false, detail: "email_not_connected" });
+    const enabled = await isAgentToolEnabled(envelope.businessId, "voice", "send_follow_up_email");
+    if (!enabled) {
+      return voiceToolResponse({ ok: false, detail: "tool_disabled" });
     }
 
-    if (conn.provider === "google") {
-      const raw = encodeRfc2822(args.toEmail, args.subject, args.bodyText);
-      const res = await nangoProxyForBusiness(
-        envelope.businessId,
-        { connectionId: conn.connectionId, providerConfigKey: conn.providerConfigKey },
-        {
-          endpoint: "/gmail/v1/users/me/messages/send",
-          method: "POST",
-          data: { raw }
-        }
-      );
-      if (!res) return voiceToolResponse({ ok: false, detail: "email_not_connected" });
-      const data = res.data as { id?: string };
-      return voiceToolResponse({
-        ok: true,
-        data: { messageId: data?.id ?? null, provider: "google" }
-      });
+    const result = await sendFromOwnerMailbox(envelope.businessId, {
+      toEmail: args.toEmail,
+      subject: args.subject,
+      bodyText: args.bodyText
+    });
+    if (!result.ok) {
+      return voiceToolResponse({ ok: false, detail: result.detail });
     }
-
-    const res = await nangoProxyForBusiness(
-      envelope.businessId,
-      { connectionId: conn.connectionId, providerConfigKey: conn.providerConfigKey },
-      {
-        endpoint: "/v1.0/me/sendMail",
-        method: "POST",
-        data: {
-          message: {
-            subject: args.subject,
-            body: { contentType: "Text", content: args.bodyText },
-            toRecipients: [{ emailAddress: { address: args.toEmail } }]
-          },
-          saveToSentItems: true
-        }
-      }
-    );
-    if (!res) return voiceToolResponse({ ok: false, detail: "email_not_connected" });
     return voiceToolResponse({
       ok: true,
-      data: { messageId: null, provider: "microsoft" }
+      data: { messageId: result.messageId, provider: result.provider }
     });
   } catch (err) {
     logger.warn("voice-tools/email failed", {
