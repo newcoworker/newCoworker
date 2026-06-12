@@ -1,20 +1,22 @@
 /**
  * Resolve phone numbers to known contact names for dashboard display.
  *
- * A number can belong to a team member (AiFlow routing roster) or to a
- * customer profile (`customer_memories.display_name`). Team members win:
- * an employee who once texted the business number may also have an
- * auto-created customer profile, and labeling them "customer" is exactly
- * the confusion this helper exists to remove.
+ * A number can belong to the business owner (Safe Mode forward cell, alert
+ * phone, or onboarding phone), a team member (AiFlow routing roster), or a
+ * customer profile (`customer_memories.display_name`). Precedence is
+ * owner > employee > customer: the owner's cell receives AiFlow/owner-notify
+ * texts and may also have a stale auto-created customer profile, and
+ * labeling them "customer" is exactly the confusion this helper removes.
  */
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import { coerceOwnerPhoneToE164 } from "@/lib/telnyx/assign-did";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
 export type ContactName = {
   name: string;
-  kind: "employee" | "customer";
+  kind: "owner" | "employee" | "customer";
 };
 
 /**
@@ -34,7 +36,7 @@ export async function resolveContactNames(
   // E.164 strings are "+digits" only, so embedding them in a PostgREST
   // .or() filter needs no escaping (no commas/parens/braces possible).
   const inList = unique.join(",");
-  const [teamRes, custRes] = await Promise.all([
+  const [teamRes, custRes, bizRes, telnyxRes, prefsRes] = await Promise.all([
     // active-only: matches the inbound webhook's employee gate, so a
     // deactivated employee whose texts take the normal customer path is
     // not labeled "employee" in the UI either.
@@ -51,13 +53,30 @@ export async function resolveContactNames(
       .from("customer_memories")
       .select("customer_e164, alias_e164s, display_name")
       .eq("business_id", businessId)
-      .or(`customer_e164.in.(${inList}),alias_e164s.ov.{${inList}}`)
+      .or(`customer_e164.in.(${inList}),alias_e164s.ov.{${inList}}`),
+    // Owner numbers come from three places: the onboarding phone, the Safe
+    // Mode forward cell, and the notification alert phone. Any of them
+    // appearing in a thread list is the owner, not a customer.
+    db
+      .from("businesses")
+      .select("owner_name, phone")
+      .eq("id", businessId)
+      .maybeSingle(),
+    db
+      .from("business_telnyx_settings")
+      .select("forward_to_e164")
+      .eq("business_id", businessId)
+      .maybeSingle(),
+    db
+      .from("notification_preferences")
+      .select("phone_number")
+      .eq("business_id", businessId)
+      .maybeSingle()
   ]);
-  if (teamRes.error) {
-    throw new Error(`resolveContactNames: ${teamRes.error.message}`);
-  }
-  if (custRes.error) {
-    throw new Error(`resolveContactNames: ${custRes.error.message}`);
+  for (const res of [teamRes, custRes, bizRes, telnyxRes, prefsRes]) {
+    if (res.error) {
+      throw new Error(`resolveContactNames: ${res.error.message}`);
+    }
   }
 
   const out = new Map<string, ContactName>();
@@ -81,6 +100,23 @@ export async function resolveContactNames(
   }> | null) ?? []) {
     const name = row.name?.trim();
     if (name) out.set(row.phone_e164, { name, kind: "employee" });
+  }
+  // Owner last — wins over a roster entry or stale customer profile for
+  // the same number.
+  const biz = bizRes.data as { owner_name?: string | null; phone?: string | null } | null;
+  const telnyx = telnyxRes.data as { forward_to_e164?: string | null } | null;
+  const prefs = prefsRes.data as { phone_number?: string | null } | null;
+  const ownerName = biz?.owner_name?.trim() || "Owner";
+  // coerceOwnerPhoneToE164: these are owner-typed free-text fields
+  // ("5555550135", "(555) 555-0137") — same coercion the DID-assign path
+  // uses for the onboarding phone.
+  const ownerNumbers = [
+    coerceOwnerPhoneToE164(telnyx?.forward_to_e164),
+    coerceOwnerPhoneToE164(prefs?.phone_number),
+    coerceOwnerPhoneToE164(biz?.phone)
+  ];
+  for (const num of ownerNumbers) {
+    if (num && wanted.has(num)) out.set(num, { name: ownerName, kind: "owner" });
   }
   return out;
 }
