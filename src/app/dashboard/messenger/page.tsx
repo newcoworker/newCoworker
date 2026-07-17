@@ -123,7 +123,11 @@ export default async function DashboardMessengerPage() {
                     <div className="min-w-0">
                       <p className="text-sm text-parchment truncate">{who}</p>
                       <p className="text-xs text-parchment/40 truncate">
-                        {c.platform === "instagram" ? "Instagram" : "Messenger"}
+                        {c.platform === "instagram"
+                          ? "Instagram"
+                          : c.platform === "whatsapp"
+                            ? "WhatsApp"
+                            : "Messenger"}
                         {c.contact_phone && c.contact_phone !== who
                           ? ` · ${c.contact_phone}`
                           : ""}
