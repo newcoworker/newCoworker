@@ -35,12 +35,17 @@ describe("sendFromOwnerMailbox", () => {
       providerConfigKey: "google-mail",
       connectionId: "cx-1"
     });
-    vi.mocked(nangoProxyForBusiness).mockResolvedValue({ data: { id: "gmail-1" } } as never);
+    vi.mocked(nangoProxyForBusiness).mockResolvedValue({
+      data: { id: "gmail-1", threadId: "thread-1" }
+    } as never);
 
     await expect(sendFromOwnerMailbox(BIZ, ARGS)).resolves.toEqual({
       ok: true,
       provider: "google",
-      messageId: "gmail-1"
+      messageId: "gmail-1",
+      // Gmail reports the conversation the message landed in; the email
+      // coworker claims ownership of that thread from this value.
+      threadId: "thread-1"
     });
     const call = vi.mocked(nangoProxyForBusiness).mock.calls[0];
     expect(call[2]).toMatchObject({ endpoint: "/gmail/v1/users/me/messages/send", method: "POST" });
@@ -109,7 +114,8 @@ describe("sendFromOwnerMailbox", () => {
     await expect(sendFromOwnerMailbox(BIZ, ARGS)).resolves.toEqual({
       ok: true,
       provider: "google",
-      messageId: null
+      messageId: null,
+      threadId: null
     });
   });
 
@@ -137,7 +143,10 @@ describe("sendFromOwnerMailbox", () => {
     await expect(sendFromOwnerMailbox(BIZ, ARGS)).resolves.toEqual({
       ok: true,
       provider: "microsoft",
-      messageId: null
+      messageId: null,
+      // Graph's sendMail returns no body, so there is no conversation id to
+      // claim: Microsoft mailboxes send fine but cannot seed thread ownership.
+      threadId: null
     });
     const call = vi.mocked(nangoProxyForBusiness).mock.calls[0];
     expect(call[2]).toMatchObject({ endpoint: "/v1.0/me/sendMail", method: "POST" });
@@ -179,9 +188,112 @@ describe("sendFromMailboxConnection", () => {
         { provider: "google", providerConfigKey: "gmail", connectionId: "cx-picked" },
         ARGS
       )
-    ).resolves.toEqual({ ok: true, provider: "google", messageId: "gmail-2" });
+    ).resolves.toEqual({
+      ok: true,
+      provider: "google",
+      messageId: "gmail-2",
+      threadId: null
+    });
     expect(resolveEmailConnection).not.toHaveBeenCalled();
     const call = vi.mocked(nangoProxyForBusiness).mock.calls[0];
     expect(call[1]).toMatchObject({ providerConfigKey: "gmail", connectionId: "cx-picked" });
+  });
+});
+
+describe("threaded replies", () => {
+  const GOOGLE = { provider: "google" as const, providerConfigKey: "gmail", connectionId: "cx" };
+  const MICROSOFT = {
+    provider: "microsoft" as const,
+    providerConfigKey: "outlook",
+    connectionId: "cx"
+  };
+
+  function decodeRaw(): string {
+    const call = vi.mocked(nangoProxyForBusiness).mock.calls[0];
+    const raw = (call[2] as { data: { raw: string } }).data.raw;
+    return Buffer.from(raw.replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8");
+  }
+
+  it("Gmail: sets In-Reply-To/References AND the threadId (headers alone can split)", async () => {
+    vi.mocked(nangoProxyForBusiness).mockResolvedValue({
+      data: { id: "g-1", threadId: "thread-9" }
+    } as never);
+    const out = await sendFromMailboxConnection(BIZ, GOOGLE, {
+      ...ARGS,
+      thread: {
+        threadId: "thread-9",
+        inReplyToMessageRef: "  <beth-1@mail>  ",
+        providerMessageId: "m-1"
+      }
+    });
+    expect(out).toMatchObject({ ok: true, threadId: "thread-9" });
+    const decoded = decodeRaw();
+    expect(decoded).toContain("In-Reply-To: <beth-1@mail>");
+    expect(decoded).toContain("References: <beth-1@mail>");
+    const data = (vi.mocked(nangoProxyForBusiness).mock.calls[0][2] as { data: { threadId: string } })
+      .data;
+    expect(data.threadId).toBe("thread-9");
+  });
+
+  it("Gmail: omits the headers and threadId when there is nothing to reply to", async () => {
+    vi.mocked(nangoProxyForBusiness).mockResolvedValue({ data: { id: "g-1" } } as never);
+    await sendFromMailboxConnection(BIZ, GOOGLE, {
+      ...ARGS,
+      thread: { threadId: "   ", inReplyToMessageRef: "  " }
+    });
+    expect(decodeRaw()).not.toContain("In-Reply-To");
+    expect(
+      (vi.mocked(nangoProxyForBusiness).mock.calls[0][2] as { data: Record<string, unknown> }).data
+    ).not.toHaveProperty("threadId");
+  });
+
+  it("Graph: replies through the message's own reply action, carrying cc", async () => {
+    vi.mocked(nangoProxyForBusiness).mockResolvedValue({ data: {} } as never);
+    const out = await sendFromMailboxConnection(BIZ, MICROSOFT, {
+      ...ARGS,
+      ccEmails: ["redacted14@example.com"],
+      thread: { providerMessageId: "graph id/1", threadId: "conv-1" }
+    });
+    expect(out).toMatchObject({ ok: true, provider: "microsoft" });
+    const call = vi.mocked(nangoProxyForBusiness).mock.calls[0];
+    // The id is path-encoded: Graph ids contain / and + characters.
+    expect((call[2] as { endpoint: string }).endpoint).toBe(
+      `/v1.0/me/messages/${encodeURIComponent("graph id/1")}/reply`
+    );
+    const data = (call[2] as { data: Record<string, unknown> }).data;
+    expect(data.comment).toBe(ARGS.bodyText);
+    expect(data.message).toMatchObject({
+      ccRecipients: [{ emailAddress: { address: "redacted14@example.com" } }]
+    });
+  });
+
+  it("Graph: a cc-less reply carries no message override, and a dead link reports honestly", async () => {
+    vi.mocked(nangoProxyForBusiness).mockResolvedValue({ data: {} } as never);
+    await sendFromMailboxConnection(BIZ, MICROSOFT, {
+      ...ARGS,
+      thread: { providerMessageId: "m-1" }
+    });
+    expect(
+      (vi.mocked(nangoProxyForBusiness).mock.calls[0][2] as { data: Record<string, unknown> }).data
+    ).not.toHaveProperty("message");
+
+    vi.mocked(nangoProxyForBusiness).mockResolvedValue(null);
+    await expect(
+      sendFromMailboxConnection(BIZ, MICROSOFT, {
+        ...ARGS,
+        thread: { providerMessageId: "m-1" }
+      })
+    ).resolves.toEqual({ ok: false, detail: "email_not_connected" });
+  });
+
+  it("Graph: falls back to a fresh sendMail when there is no message to reply to", async () => {
+    vi.mocked(nangoProxyForBusiness).mockResolvedValue({ data: {} } as never);
+    await sendFromMailboxConnection(BIZ, MICROSOFT, {
+      ...ARGS,
+      thread: { threadId: "conv-1", providerMessageId: "  " }
+    });
+    expect(
+      (vi.mocked(nangoProxyForBusiness).mock.calls[0][2] as { endpoint: string }).endpoint
+    ).toBe("/v1.0/me/sendMail");
   });
 });
