@@ -41,6 +41,8 @@ const TENANT_TOKENS: ReadonlyArray<{ token: string; dossiers: string[] }> = [
   { token: "kyp", dossiers: ["kyp-ads.md"] },
   { token: "truly", dossiers: ["truly-insurance.md"] },
   { token: "privyr", dossiers: ["truly-insurance.md"] },
+  { token: "scar", dossiers: ["scar-fairy.md"] },
+  { token: "fairy", dossiers: ["scar-fairy.md"] },
   { token: "hq", dossiers: ["new-coworker-hq.md"] }
 ];
 
@@ -113,6 +115,7 @@ describe("tenant dossiers", () => {
       "+15555550130", // Truly
       "+15555550112", // KYP Ads
       "+16023131823", // New Coworker HQ (also the homepage demo line)
+      "+15555550103", // Scar Fairy
       "+14159851909", // HomeLight live-transfer source
       "+18609926975", // Clever Concierge
       "+15555550147", // Clever Veronica
