@@ -40,6 +40,7 @@ import { recordOneshotApplied } from "./_ledger";
 import {
   AMY_NAME,
   DAVE_NAME,
+  GABRIELLE_NAME,
   addCashOffersField,
   addSellerCallLadder,
   removeBestTimeCaptureField,
@@ -119,8 +120,9 @@ async function main(): Promise<void> {
   }
 
   const dave = await resolveEmployeeRef(db, businessId, DAVE_NAME);
+  const gabby = await resolveEmployeeRef(db, businessId, GABRIELLE_NAME);
   const amy = await resolveEmployeeRef(db, businessId, AMY_NAME);
-  const refs = { dave, amy };
+  const refs = { dave, gabby, amy };
 
   const plans: {
     flowName: string;
