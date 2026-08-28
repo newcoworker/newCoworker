@@ -1,12 +1,22 @@
 import { describe, expect, it } from "vitest";
 import {
+  FOLLOW_UP_PENDING_BY_VAR,
+  FOLLOW_UP_PENDING_DONE_VAR,
+  FOLLOW_UP_PENDING_NAME_VAR,
   followUpAckText,
   followUpAmbiguityText,
+  followUpAppliedText,
   followUpNoLeadText,
+  followUpPendingText,
+  followUpRunAmbiguityText,
   followUpCandidatesFrom,
+  followUpRunCandidatesFrom,
+  matchFollowUpRun,
   matchFollowUpTarget,
   meansFollowUp,
-  parseFollowUpReply
+  parseFollowUpReply,
+  pendingFollowUpFrom,
+  withPendingFollowUp
 } from "../supabase/functions/_shared/ai_flows/follow_up_reply";
 
 /**
@@ -141,9 +151,232 @@ describe("reply copy", () => {
     );
   });
 
-  it("says plainly when nothing was tagged", () => {
-    expect(followUpNoLeadText("Nobody")).toContain('"Nobody"');
-    expect(followUpNoLeadText("")).toBe("No recent lead to mark for follow-up.");
+  /**
+   * The wording is the fix here, not decoration. "No recent lead here matches
+   * Rhonda" reads as WE HAVE NEVER HEARD OF HER, and Amy got exactly that on a
+   * HomeLight referral we had texted her about four minutes earlier: the lead
+   * was real, it just had no contact row yet. The text has to say what was
+   * searched (contacts on file) and what to do next, and must not deny the
+   * lead exists.
+   */
+  it("says what was searched, not that the lead does not exist", () => {
+    const t = followUpNoLeadText("Rhonda");
+    expect(t).toContain('"Rhonda"');
+    expect(t).toContain("contact on file");
+    expect(t).toContain("dashboard");
+    // The old copy's denial must not come back.
+    expect(t).not.toContain("No recent lead here matches");
+    expect(followUpNoLeadText("")).toBe(
+      "I don't have a recent contact on file to mark for follow-up."
+    );
+  });
+
+  /**
+   * The case the whole in-flight path exists for: we KNOW the lead, the
+   * referral site simply has not released their number yet. Saying "no lead
+   * matches" there is true and useless, so this text has to promise the thing
+   * that will actually happen and tell the teammate to stop worrying about it.
+   */
+  it("explains the withheld-details case and promises the follow-through", () => {
+    const t = followUpPendingText("Rhonda J.");
+    expect(t).toContain("Rhonda J.");
+    expect(t).toContain("hasn't released");
+    expect(t).toContain("I'll text you");
+  });
+
+  it("confirms by name once the parked request actually fires", () => {
+    const t = followUpAppliedText("Rhonda J.");
+    expect(t).toContain("Rhonda J.");
+    expect(t).toContain("every 3 days");
+    expect(t).toContain("stop the moment they reply");
+  });
+
+  it("shows the choices when a live lead's name was ambiguous", () => {
+    expect(followUpRunAmbiguityText(["Rhonda J.", "Rhonda Smith"])).toContain('"Rhonda J., F"');
+  });
+});
+
+/**
+ * ---------------------------------------------------------------------------
+ * Leads that exist only as a live run
+ * ---------------------------------------------------------------------------
+ *
+ * Amy, Aug 28 2026: a HomeLight referral arrived at 15:40, she claimed it at
+ * 16:08, texted "F, Rhonda J." at 16:09 and "F, Rhonda" at 16:10, and the
+ * contact row was not created until 16:18. Both replies said no lead matched.
+ * HomeLight withholds the phone and email until the claim is confirmed on
+ * their side, so for 38 minutes the lead existed only as `vars.lead_name` on a
+ * live run. These pin that window.
+ */
+describe("followUpRunCandidatesFrom", () => {
+  const run = (id: string, vars: Record<string, unknown>, revision = 1) => ({
+    id,
+    revision,
+    context: { vars }
+  });
+
+  it("takes leads that are named but have no number yet", () => {
+    const out = followUpRunCandidatesFrom([
+      run("r1", { lead_name: "Rhonda J.", lead_phone: "none" })
+    ]);
+    expect(out).toEqual([
+      { runId: "r1", revision: 1, leadName: "Rhonda J.", alreadyPending: false }
+    ]);
+  });
+
+  /**
+   * "none" is the flows' spelling of "we looked and found nothing", written as
+   * a literal string by extraction steps. A plain truthiness check would read
+   * `lead_phone: "none"` as "we have their number" and skip the one lead this
+   * path exists to catch.
+   */
+  it.each(["none", "None", " unknown ", "n/a", ""])(
+    "reads a lead_phone of %j as still withheld",
+    (phone) => {
+      expect(followUpRunCandidatesFrom([run("r1", { lead_name: "Rhonda", lead_phone: phone })]))
+        .toHaveLength(1);
+    }
+  );
+
+  /**
+   * A run that already HAS the number has a contact row, or is one step from
+   * one, so the ordinary contact match is the right path for it. Parking here
+   * would make the request wait on a step that has already run.
+   */
+  it("skips a run that already has the lead's number", () => {
+    expect(
+      followUpRunCandidatesFrom([run("r1", { lead_name: "Rhonda", lead_phone: "+14803184130" })])
+    ).toEqual([]);
+  });
+
+  it("skips a run that names no lead at all", () => {
+    expect(followUpRunCandidatesFrom([run("r1", { price: "$379K" })])).toEqual([]);
+    expect(followUpRunCandidatesFrom([{ id: "r2", revision: 1 }])).toEqual([]);
+    expect(followUpRunCandidatesFrom([{ id: "r3", revision: 1, context: null }])).toEqual([]);
+    // A non-string lead_name is not a name.
+    expect(followUpRunCandidatesFrom([run("r4", { lead_name: 42 })])).toEqual([]);
+  });
+
+  it("falls back to the first name when only that was extracted", () => {
+    expect(
+      followUpRunCandidatesFrom([run("r1", { lead_name: "none", lead_first_name: "Rhonda" })])[0]!
+        .leadName
+    ).toBe("Rhonda");
+  });
+
+  it("reports a request already parked on the run", () => {
+    const out = followUpRunCandidatesFrom([
+      run("r1", { lead_name: "Rhonda", [FOLLOW_UP_PENDING_BY_VAR]: "+15555550135" })
+    ]);
+    expect(out[0]!.alreadyPending).toBe(true);
+  });
+
+  // Newest-first in, newest-first out: a bare "F" means the lead we just told
+  // them about.
+  it("preserves the query's order", () => {
+    const out = followUpRunCandidatesFrom([run("new", { lead_name: "B" }), run("old", { lead_name: "A" })]);
+    expect(out.map((c) => c.runId)).toEqual(["new", "old"]);
+  });
+});
+
+describe("matchFollowUpRun", () => {
+  const cand = (runId: string, leadName: string) => ({
+    runId,
+    revision: 1,
+    leadName,
+    alreadyPending: false
+  });
+
+  it("takes the newest live run when no name was typed", () => {
+    const m = matchFollowUpRun([cand("new", "Rhonda J."), cand("old", "Thomas L.")], "");
+    expect(m).toEqual({ kind: "one", run: cand("new", "Rhonda J.") });
+  });
+
+  /**
+   * The two texts Amy actually sent. Both have to reach the same run: "Rhonda
+   * J." is the whole name, "Rhonda" is one word of it.
+   */
+  it.each(["Rhonda J.", "Rhonda", "rhonda j"])("matches %j to the live lead", (typed) => {
+    const m = matchFollowUpRun([cand("r1", "Rhonda J.")], typed);
+    expect(m.kind).toBe("one");
+  });
+
+  it("has nothing to say when no live run names that lead", () => {
+    expect(matchFollowUpRun([cand("r1", "Thomas L.")], "Rhonda")).toEqual({ kind: "none" });
+    expect(matchFollowUpRun([], "Rhonda")).toEqual({ kind: "none" });
+    expect(matchFollowUpRun([], "")).toEqual({ kind: "none" });
+  });
+
+  /**
+   * Asks rather than guessing, for the same reason the contact matcher does:
+   * the wrong pick starts a three-day calling cadence at somebody who never
+   * asked for one.
+   */
+  it("asks when two live leads answer to the name", () => {
+    const m = matchFollowUpRun([cand("r1", "Rhonda J."), cand("r2", "Rhonda Smith")], "Rhonda");
+    expect(m).toEqual({
+      kind: "ambiguous",
+      runs: [cand("r1", "Rhonda J."), cand("r2", "Rhonda Smith")]
+    });
+  });
+
+  it("ignores a candidate whose name normalizes to nothing", () => {
+    expect(matchFollowUpRun([cand("r1", "!!!")], "Rhonda")).toEqual({ kind: "none" });
+  });
+});
+
+describe("withPendingFollowUp / pendingFollowUpFrom", () => {
+  it("parks the request in vars without disturbing the rest of the context", () => {
+    const next = withPendingFollowUp(
+      { vars: { lead_name: "Rhonda J.", price: "$379K" }, routing: { claimed_by: "+1602" } },
+      { requestedBy: "+15555550135", leadName: "Rhonda J." }
+    );
+    expect(next.routing).toEqual({ claimed_by: "+1602" });
+    expect((next.vars as Record<string, unknown>).price).toBe("$379K");
+    expect((next.vars as Record<string, unknown>)[FOLLOW_UP_PENDING_BY_VAR]).toBe("+15555550135");
+    expect(pendingFollowUpFrom(next.vars as Record<string, unknown>)).toEqual({
+      requestedBy: "+15555550135",
+      leadName: "Rhonda J."
+    });
+  });
+
+  it("copes with a run that has no context or no vars yet", () => {
+    expect(withPendingFollowUp(null, { requestedBy: "+1602", leadName: "R" }).vars).toEqual({
+      [FOLLOW_UP_PENDING_BY_VAR]: "+1602",
+      [FOLLOW_UP_PENDING_NAME_VAR]: "R"
+    });
+    expect(withPendingFollowUp({ vars: "not-an-object" }, { requestedBy: "+1602", leadName: "R" }).vars)
+      .toEqual({
+        [FOLLOW_UP_PENDING_BY_VAR]: "+1602",
+        [FOLLOW_UP_PENDING_NAME_VAR]: "R"
+      });
+  });
+
+  it("reads nothing pending when none was parked", () => {
+    expect(pendingFollowUpFrom({})).toBeNull();
+    expect(pendingFollowUpFrom(null)).toBeNull();
+    expect(pendingFollowUpFrom({ [FOLLOW_UP_PENDING_BY_VAR]: "  " })).toBeNull();
+  });
+
+  /**
+   * The done-marker is the only thing standing between a retried or re-claimed
+   * upsert_customer step and a SECOND tag_changed event, which would mean two
+   * calling cadences dialing one person.
+   */
+  it("stops reporting the request once it has been applied", () => {
+    const vars = {
+      [FOLLOW_UP_PENDING_BY_VAR]: "+15555550135",
+      [FOLLOW_UP_PENDING_NAME_VAR]: "Rhonda J.",
+      [FOLLOW_UP_PENDING_DONE_VAR]: true
+    };
+    expect(pendingFollowUpFrom(vars)).toBeNull();
+  });
+
+  it("still reports the request when the name was never captured", () => {
+    expect(pendingFollowUpFrom({ [FOLLOW_UP_PENDING_BY_VAR]: "+1602" })).toEqual({
+      requestedBy: "+1602",
+      leadName: ""
+    });
   });
 });
 
@@ -209,5 +442,96 @@ describe("followUpCandidatesFrom", () => {
     expect(out).toEqual([
       { contactId: "nullname", name: "", phone: "+15559998888", type: "", tags: [] }
     ]);
+  });
+});
+
+/**
+ * The Rhonda J. regression, replayed from the real run.
+ *
+ * These vars are copied from ai_flow_run bafe79fc (Amy Laidlaw Real Estate,
+ * HomeLight Referral, Aug 28 2026) as they stood at 16:09 UTC, the minute both
+ * of her "F" texts arrived. The run was `queued`, parked on wait_hl_call, and
+ * the contacts table had no Rhonda for another nine minutes.
+ *
+ * Every wording she actually typed has to reach this run. If this test ever
+ * goes red, the withheld-details window is answering "no lead matches" again.
+ */
+describe("Rhonda J. (Amy Laidlaw, Aug 28 2026)", () => {
+  const liveRun = {
+    id: "bafe79fc-86ae-49de-8804-728c8d849276",
+    revision: 7,
+    context: {
+      vars: {
+        city: "85205",
+        price: "$379K",
+        lead_name: "Rhonda J.",
+        lead_type: "seller",
+        lead_email: "none",
+        lead_phone: "none",
+        claim_state: "NOT CONFIRMED, claim by hand now.",
+        lead_address: "85205, AZ",
+        claimed_agent: "Amy Laidlaw",
+        contact_release: "withheld",
+        lead_first_name: "Rhonda",
+        __resume_step_id: "wait_hl_call"
+      }
+    }
+  };
+
+  it.each(["F, Rhonda J.", "F, Rhonda", "Rhonda, F", "rhonda j, needs follow up"])(
+    "resolves %j to the live run instead of denying the lead",
+    (text) => {
+      const parsed = parseFollowUpReply(text)!;
+      expect(parsed).not.toBeNull();
+      // The contacts table had nothing: this is what actually happened.
+      expect(matchFollowUpTarget([], parsed.name)).toEqual({ kind: "none" });
+      // The live run did know her.
+      const match = matchFollowUpRun(followUpRunCandidatesFrom([liveRun]), parsed.name);
+      expect(match).toEqual({
+        kind: "one",
+        run: {
+          runId: "bafe79fc-86ae-49de-8804-728c8d849276",
+          revision: 7,
+          leadName: "Rhonda J.",
+          alreadyPending: false
+        }
+      });
+    }
+  );
+
+  /**
+   * Amy texted twice, 22 seconds apart. The second must confirm, not park a
+   * second request: two parked requests would be two tag writes and two
+   * calling cadences dialing one seller.
+   */
+  it("treats the second identical text as already noted", () => {
+    const parked = withPendingFollowUp(liveRun.context, {
+      requestedBy: "+15555550135",
+      leadName: "Rhonda J."
+    });
+    const again = followUpRunCandidatesFrom([{ ...liveRun, context: parked as typeof liveRun.context }]);
+    expect(again[0]!.alreadyPending).toBe(true);
+  });
+
+  /**
+   * Once HomeLight released the details at 16:18, the run filed the contact.
+   * At that point the run no longer qualifies as "pending", the ordinary
+   * contact path owns it, and the parked request fires from the worker.
+   */
+  it("stops qualifying once the lead's number lands", () => {
+    const released = {
+      ...liveRun,
+      context: { vars: { ...liveRun.context.vars, lead_phone: "+14803184130" } }
+    };
+    expect(followUpRunCandidatesFrom([released])).toEqual([]);
+    expect(
+      matchFollowUpTarget(
+        [{ contactId: "1efff5ec", name: "Rhonda J.", phone: "+14803184130" }],
+        "Rhonda"
+      )
+    ).toEqual({
+      kind: "one",
+      candidate: { contactId: "1efff5ec", name: "Rhonda J.", phone: "+14803184130" }
+    });
   });
 });
