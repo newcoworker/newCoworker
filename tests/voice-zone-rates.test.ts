@@ -8,13 +8,17 @@ const repoRoot = join(__dirname, "..");
 
 import {
   NANP_BASELINE_CENTS_PER_MINUTE,
+  VOICE_ALLOWANCE_SHORT_LEG_SECONDS,
   VOICE_ALLOWANCE_WEIGHT_CAP,
+  VOICE_ALLOWANCE_WEIGHT_STORE_MAX,
+  applyVoiceAllowanceDurationCap,
   blendedVoiceTerminationRate,
   parseDestinationList,
   telnyxTerminatingLrnFromFields,
+  voiceAllowanceRawWeight,
   voiceAllowanceWeight,
   voiceZoneFor
-} from "@/lib/plans/voice-zone-rates";
+} from "../supabase/functions/_shared/voice_zone_rates";
 import { ENTERPRISE_UNIT_COSTS } from "@/lib/plans/enterprise-pricing";
 import {
   VOICE_RATE_DECK_SHA256,
@@ -463,6 +467,10 @@ describe("voiceAllowanceWeight", () => {
     expect(voiceAllowanceWeight("+15555550148", { lrn: "" })).toBe(1);
     expect(voiceAllowanceWeight(null)).toBe(1);
     expect(voiceAllowanceWeight("+15555550148", { lrn: "+447700900123" })).toBe(1);
+    expect(
+      voiceAllowanceWeight(null, { billableSeconds: 120 })
+    ).toBe(1);
+    expect(voiceAllowanceRawWeight(null, { lrn: null })).toBe(1);
   });
 
   it("is 14x for Payson Zone 5 LRN and 2x for Zone 4", () => {
@@ -479,12 +487,21 @@ describe("voiceAllowanceWeight", () => {
     expect(Math.ceil(33 * weight)).toBe(462);
   });
 
-  it("caps Zone 6 and Canada N11 so one misdial cannot wipe a month", () => {
+  it("caps Zone 6 and Canada N11 on a short billed minute, full raw when longer", () => {
     expect(VOICE_ALLOWANCE_WEIGHT_CAP).toBe(20);
+    expect(VOICE_ALLOWANCE_SHORT_LEG_SECONDS).toBe(60);
+    expect(VOICE_ALLOWANCE_WEIGHT_STORE_MAX).toBe(200);
     const n11 = voiceZoneFor("+14163110000", { lrn: "4163110000" });
     expect(n11?.centsPerMinute).toBe(75);
     expect(75 / NANP_BASELINE_CENTS_PER_MINUTE).toBe(150);
+    expect(voiceAllowanceRawWeight(null, { lrn: "4163110000" })).toBe(150);
     expect(voiceAllowanceWeight(null, { lrn: "4163110000" })).toBe(20);
+    expect(
+      voiceAllowanceWeight(null, { lrn: "4163110000", billableSeconds: 60 })
+    ).toBe(20);
+    expect(
+      voiceAllowanceWeight(null, { lrn: "4163110000", billableSeconds: 120 })
+    ).toBe(150);
 
     const zone6 = VOICE_RATE_ZONES.find(
       (z) => z.iso === "US" && z.label === "High Cost (Zone 6)"
@@ -494,7 +511,28 @@ describe("voiceAllowanceWeight", () => {
     expect(prefix).toBeTruthy();
     const raw = 18.1 / NANP_BASELINE_CENTS_PER_MINUTE;
     expect(raw).toBeGreaterThan(VOICE_ALLOWANCE_WEIGHT_CAP);
+    expect(voiceAllowanceRawWeight(null, { lrn: prefix })).toBe(raw);
     expect(voiceAllowanceWeight(null, { lrn: prefix })).toBe(20);
+    expect(voiceAllowanceWeight(null, { lrn: prefix, billableSeconds: null })).toBe(
+      20
+    );
+    expect(voiceAllowanceWeight(null, { lrn: prefix, billableSeconds: 61 })).toBe(
+      raw
+    );
+    expect(Math.round(120 * raw)).toBe(4344);
+  });
+
+  it("duration-gates a raw multiplier without a hybrid first-minute split", () => {
+    expect(applyVoiceAllowanceDurationCap(36.2, 33)).toBe(20);
+    expect(applyVoiceAllowanceDurationCap(36.2, 60)).toBe(20);
+    expect(applyVoiceAllowanceDurationCap(36.2, 61)).toBe(36.2);
+    expect(applyVoiceAllowanceDurationCap(36.2, 120)).toBe(36.2);
+    expect(applyVoiceAllowanceDurationCap(14, 33)).toBe(14);
+    expect(applyVoiceAllowanceDurationCap(14, 120)).toBe(14);
+    expect(applyVoiceAllowanceDurationCap(1, 120)).toBe(1);
+    expect(applyVoiceAllowanceDurationCap(0, 120)).toBe(1);
+    expect(applyVoiceAllowanceDurationCap(9999, 120)).toBe(200);
+    expect(applyVoiceAllowanceDurationCap(150, undefined)).toBe(20);
   });
 
   it("treats toll-free 0c as 1x rather than free minutes", () => {
@@ -518,7 +556,8 @@ describe("edge lockstep copy", () => {
     expect(edge).toBe(src);
   });
 
-  it("agrees with src on LRN weight fixtures", async () => {
+  it("agrees with the Next.js re-export on the production surface", async () => {
+    const src = await import("@/lib/plans/voice-zone-rates");
     const edge = await import("../supabase/functions/_shared/voice_zone_rates");
     const cases: Array<{ dialed?: string; lrn?: string | null }> = [
       { dialed: "+15555550148" },
@@ -530,18 +569,25 @@ describe("edge lockstep copy", () => {
       { dialed: "+16028384497", lrn: "+447700900123" }
     ];
     for (const c of cases) {
-      expect(edge.voiceAllowanceWeight(c.dialed, { lrn: c.lrn })).toBe(
-        voiceAllowanceWeight(c.dialed, { lrn: c.lrn })
+      expect(src.voiceAllowanceRawWeight(c.dialed, { lrn: c.lrn })).toBe(
+        edge.voiceAllowanceRawWeight(c.dialed, { lrn: c.lrn })
       );
-      expect(edge.voiceZoneFor(c.dialed, { lrn: c.lrn })).toEqual(
-        voiceZoneFor(c.dialed, { lrn: c.lrn })
+      expect(src.voiceZoneFor(c.dialed, { lrn: c.lrn })).toEqual(
+        edge.voiceZoneFor(c.dialed, { lrn: c.lrn })
       );
-      expect(edge.telnyxTerminatingLrnFromFields({ terminating_lrn: c.lrn })).toBe(
-        telnyxTerminatingLrnFromFields({ terminating_lrn: c.lrn })
+      expect(src.telnyxTerminatingLrnFromFields({ terminating_lrn: c.lrn })).toBe(
+        edge.telnyxTerminatingLrnFromFields({ terminating_lrn: c.lrn })
       );
     }
-    expect(edge.VOICE_ALLOWANCE_WEIGHT_CAP).toBe(VOICE_ALLOWANCE_WEIGHT_CAP);
-    expect(edge.NANP_BASELINE_CENTS_PER_MINUTE).toBe(NANP_BASELINE_CENTS_PER_MINUTE);
+    expect(src.VOICE_ALLOWANCE_WEIGHT_STORE_MAX).toBe(
+      edge.VOICE_ALLOWANCE_WEIGHT_STORE_MAX
+    );
+    expect(src.NANP_BASELINE_CENTS_PER_MINUTE).toBe(edge.NANP_BASELINE_CENTS_PER_MINUTE);
+    expect(src.voiceAllowanceRawWeight(null, { lrn: "4163110000" })).toBe(150);
+    expect("voiceAllowanceWeight" in src).toBe(false);
+    expect("applyVoiceAllowanceDurationCap" in src).toBe(false);
+    expect(edge.applyVoiceAllowanceDurationCap(36.2, 60)).toBe(20);
+    expect(edge.applyVoiceAllowanceDurationCap(36.2, 120)).toBe(36.2);
   });
 });
 
