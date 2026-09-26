@@ -1971,6 +1971,26 @@ describe("bookCalendarAppointment", () => {
     expect(vi.mocked(fireGoalEvent)).toHaveBeenCalled();
   });
 
+  it("a failed Cal.com booking fires no goal event", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(CAL_CONN);
+    vi.mocked(bookCalAppointment).mockResolvedValue({
+      ok: false,
+      detail: "cal_slot_taken"
+    } as never);
+    await bookCalendarAppointment(BIZ, ARGS, "+15551230000");
+    expect(vi.mocked(fireGoalEvent)).not.toHaveBeenCalled();
+  });
+
+  it("a success-shaped Cal.com response WITHOUT an appointment id fires no goal event", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(CAL_CONN);
+    vi.mocked(bookCalAppointment).mockResolvedValue({
+      ok: true,
+      data: { provider: "cal" }
+    } as never);
+    await bookCalendarAppointment(BIZ, ARGS, "+15551230000");
+    expect(vi.mocked(fireGoalEvent)).not.toHaveBeenCalled();
+  });
+
   it("delegates a Calendly connection to createCalendlyBookingLink", async () => {
     vi.mocked(resolveCalendarConnection).mockResolvedValue(CALENDLY_CONN);
     const delegated = {
