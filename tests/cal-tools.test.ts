@@ -49,7 +49,7 @@ describe("Cal.com calendar tools", () => {
     await expect(
       findCalSlots(BIZ, {
         windowStart: new Date("2026-09-26T15:00:00.000Z"),
-        windowEnd: new Date("2026-09-26T18:00:00.000Z"),
+        windowEnd: new Date("2027-09-26T18:00:00.000Z"),
         durationMinutes: 30,
         timezone: "America/New_York"
       })
@@ -70,7 +70,7 @@ describe("Cal.com calendar tools", () => {
     await expect(
       findCalSlots(BIZ, {
         windowStart: new Date("2020-01-01T00:00:00.000Z"),
-        windowEnd: new Date("2026-09-26T18:00:00.000Z"),
+        windowEnd: new Date("2027-09-26T18:00:00.000Z"),
         durationMinutes: 30,
         timezone: "America/New_York"
       })
@@ -98,7 +98,7 @@ describe("Cal.com calendar tools", () => {
     await expect(
       findCalSlots(BIZ, {
         windowStart: new Date("2020-01-01T00:00:00.000Z"),
-        windowEnd: new Date("2026-09-26T18:00:00.000Z"),
+        windowEnd: new Date("2027-09-26T18:00:00.000Z"),
         durationMinutes: 30,
         timezone: "America/New_York"
       })
@@ -108,7 +108,7 @@ describe("Cal.com calendar tools", () => {
     await expect(
       findCalSlots(BIZ, {
         windowStart: new Date("2020-01-01T00:00:00.000Z"),
-        windowEnd: new Date("2026-09-26T18:00:00.000Z"),
+        windowEnd: new Date("2027-09-26T18:00:00.000Z"),
         durationMinutes: 30,
         timezone: "America/New_York"
       })

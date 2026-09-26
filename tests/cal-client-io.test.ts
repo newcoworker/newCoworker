@@ -227,7 +227,7 @@ describe("Cal.com API client", () => {
     vi.spyOn(global, "setTimeout").mockImplementation(((fn: TimerHandler) => {
       if (typeof fn === "function") fn();
       return realTimeout(() => undefined, 0);
-    }) as typeof setTimeout);
+    }) as unknown as typeof setTimeout);
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => {
