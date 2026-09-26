@@ -77,6 +77,58 @@ describe("Cal.com OAuth", () => {
     );
     await expect(exchangeCalAuthCode("code")).rejects.toMatchObject({ code: "upstream_unreachable" });
   });
+
+  it("rejects a dead grant and a token response with no refresh token", async () => {
+    vi.stubEnv("CAL_CO_CLIENT_ID", "client");
+    vi.stubEnv("CAL_CO_CLIENT_SECRET", "secret");
+    vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://www.newcoworker.com");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400 }))
+    );
+    await expect(exchangeCalAuthCode("code")).rejects.toMatchObject({ code: "invalid_grant" });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("nope", { status: 500 })));
+    await expect(exchangeCalAuthCode("code")).rejects.toMatchObject({ code: "request_failed" });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify({ access_token: "a", refresh_token: "r", expires_in: 0 }), { status: 200 }))
+    );
+    const slow = await exchangeCalAuthCode("code", 1_700_000_000_000);
+    expect(slow.expiresAt.getTime()).toBe(1_700_000_000_000 + 1_800_000);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify({ access_token: "a" }), { status: 200 }))
+    );
+    await expect(exchangeCalAuthCode("code")).rejects.toMatchObject({ code: "request_failed" });
+  });
+
+  it("refuses to sign state when no platform secret is set", () => {
+    vi.stubEnv("CAL_CO_CLIENT_ID", "client");
+    vi.stubEnv("CAL_CO_CLIENT_SECRET", "secret");
+    vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://www.newcoworker.com");
+    vi.stubEnv("INTEGRATIONS_ENCRYPTION_KEY", "");
+    vi.stubEnv("SUPABASE_SERVICE_ROLE_KEY", "");
+    expect(() => createCalOAuthState("11111111-1111-4111-8111-111111111111")).toThrow(CalOAuthError);
+  });
+
+  it("invokes the token-request timeout", async () => {
+    vi.stubEnv("CAL_CO_CLIENT_ID", "client");
+    vi.stubEnv("CAL_CO_CLIENT_SECRET", "secret");
+    vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://www.newcoworker.com");
+    const realTimeout = global.setTimeout;
+    vi.spyOn(global, "setTimeout").mockImplementation(((fn: TimerHandler) => {
+      if (typeof fn === "function") fn();
+      return realTimeout(() => undefined, 0);
+    }) as typeof setTimeout);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        throw Object.assign(new Error("aborted"), { name: "AbortError" });
+      })
+    );
+    await expect(exchangeCalAuthCode("code")).rejects.toMatchObject({ code: "upstream_timeout" });
+    vi.spyOn(global, "setTimeout").mockRestore();
+  });
 });
 
 describe("Cal.com payload parsers", () => {
@@ -95,6 +147,17 @@ describe("Cal.com payload parsers", () => {
     expect(pinned.id).toBe("2");
     expect(closest.id).toBe("2");
     expect(only.id).toBe("1");
+    const farther = selectCalEventType(
+      [
+        { id: "1", title: "Intro", lengthMinutes: 15 },
+        { id: "2", title: "Deep", lengthMinutes: 60 },
+        { id: "3", title: "All day", lengthMinutes: 240 }
+      ],
+      null,
+      50
+    );
+    if (farther === "no_types") throw new Error("expected an event type");
+    expect(farther.id).toBe("2");
   });
 
   it("checks the webhook signature", () => {

@@ -56,8 +56,20 @@ describe("Cal.com API client", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string) => {
-        if (String(url).includes("/event-types")) return jsonResponse({ data: [{ id: 1, title: "Intro", lengthInMinutes: 30 }] });
-        if (String(url).includes("/slots")) return jsonResponse({ data: { day: [{ start: "2027-01-01T15:00:00.000Z" }] } });
+        if (String(url).includes("/event-types")) {
+          return jsonResponse({
+            data: {
+              eventTypes: [
+                { id: "4", slug: "chat", length: 45 },
+                { id: 1, title: "Intro", lengthInMinutes: 30 },
+                { nope: true }
+              ]
+            }
+          });
+        }
+        if (String(url).includes("/slots")) {
+          return jsonResponse({ data: { day: [{ start: "2027-01-01T15:00:00.000Z" }, { start: "" }], note: "skip" } });
+        }
         if (String(url).includes("/cancel")) return jsonResponse({ status: "success" });
         if (String(url).includes("/reschedule")) return jsonResponse({ data: { uid: "bk_2" } });
         if (String(url).includes("/webhooks")) return jsonResponse({ data: { id: "wh_1" } });
@@ -65,7 +77,10 @@ describe("Cal.com API client", () => {
         return jsonResponse({}, 500);
       })
     );
-    await expect(listCalEventTypes(CONN as never)).resolves.toEqual([{ id: "1", title: "Intro", lengthMinutes: 30 }]);
+    await expect(listCalEventTypes(CONN as never)).resolves.toEqual([
+      { id: "4", title: "chat", lengthMinutes: 45 },
+      { id: "1", title: "Intro", lengthMinutes: 30 }
+    ]);
     await expect(
       listCalSlotStarts(CONN as never, {
         eventTypeId: "1",
@@ -85,12 +100,31 @@ describe("Cal.com API client", () => {
         notes: "hi"
       })
     ).resolves.toBe("bk_1");
+    await expect(
+      createCalBooking(CONN as never, {
+        eventTypeId: "not-a-number",
+        startIso: "2027-01-01T15:00:00.000Z",
+        name: "Ada",
+        email: "a@b.co",
+        timeZone: "UTC",
+        phone: null,
+        notes: null
+      })
+    ).resolves.toBe("bk_1");
     await cancelCalBooking(CONN as never, "bk_1");
     await expect(rescheduleCalBooking(CONN as never, "bk_1", "2027-01-02T15:00:00.000Z")).resolves.toBe("bk_2");
     await expect(createCalWebhook(CONN as never, { subscriberUrl: "https://example.com/hook", secret: "s" })).resolves.toBe(
       "wh_1"
     );
     expect(markCalHealthy).toHaveBeenCalled();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (String(url).includes("/reschedule")) return jsonResponse({ data: {} });
+        return jsonResponse({ data: [] });
+      })
+    );
+    await expect(rescheduleCalBooking(CONN as never, "bk_1", "2027-01-02T15:00:00.000Z")).resolves.toBe("bk_1");
   });
 
   it("refreshes an expiring token and marks reconnect on rejection", async () => {
@@ -146,6 +180,11 @@ describe("Cal.com API client", () => {
   it("reads a profile and loads a stored connection", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({ data: { id: 3, email: "a@b.co", name: "Ada" } })));
     await expect(fetchCalProfile("tok")).resolves.toMatchObject({ email: "a@b.co" });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => jsonResponse({ timeFormat: "America/Chicago", email: "  " }))
+    );
+    await expect(fetchCalProfile("tok")).resolves.toMatchObject({ id: null, timeZone: "America/Chicago", email: null });
     vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({}, 500)));
     await expect(fetchCalProfile("tok")).resolves.toMatchObject({ email: null });
     vi.stubGlobal(
@@ -155,5 +194,48 @@ describe("Cal.com API client", () => {
       })
     );
     await expect(fetchCalProfile("tok")).resolves.toMatchObject({ id: null });
+    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse(null)));
+    await expect(fetchCalProfile("tok")).resolves.toMatchObject({ email: null });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (String(url).includes("/event-types")) {
+          return jsonResponse({ data: [{ id: 2, title: "Array", lengthInMinutes: 15 }] });
+        }
+        if (String(url).includes("/bookings")) return jsonResponse({ id: 9 });
+        return jsonResponse({ data: [] });
+      })
+    );
+    await expect(listCalEventTypes(CONN as never)).resolves.toEqual([{ id: "2", title: "Array", lengthMinutes: 15 }]);
+    await expect(
+      createCalBooking(CONN as never, {
+        eventTypeId: "2",
+        startIso: "2027-01-01T15:00:00.000Z",
+        name: "Ada",
+        email: "a@b.co",
+        timeZone: "UTC",
+        phone: null,
+        notes: null
+      })
+    ).resolves.toBe("9");
+    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({ data: "nope" })));
+    await expect(listCalEventTypes(CONN as never)).resolves.toEqual([]);
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("not-json", { status: 200 })));
+    await expect(listCalEventTypes(CONN as never)).resolves.toEqual([]);
+    await expect(fetchCalProfile("tok")).resolves.toMatchObject({ id: null });
+    const realTimeout = global.setTimeout;
+    vi.spyOn(global, "setTimeout").mockImplementation(((fn: TimerHandler) => {
+      if (typeof fn === "function") fn();
+      return realTimeout(() => undefined, 0);
+    }) as typeof setTimeout);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        throw Object.assign(new Error("aborted"), { name: "AbortError" });
+      })
+    );
+    await expect(listCalEventTypes(CONN as never)).rejects.toMatchObject({ code: "upstream_timeout" });
+    await expect(fetchCalProfile("tok")).resolves.toMatchObject({ id: null });
+    vi.spyOn(global, "setTimeout").mockRestore();
   });
 });

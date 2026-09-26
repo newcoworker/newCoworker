@@ -96,6 +96,11 @@ describe("cal connection store", () => {
     );
     expect(row.accessToken).toBe("access");
     expect(row.webhookSecret).toBe("whsec");
+    const noSecret = await getCalConnectionByBusiness(
+      BIZ,
+      makeDb(chain({ data: { ...STORED, webhook_secret_encrypted: null }, error: null }))
+    );
+    expect(noSecret?.webhookSecret).toBeNull();
     await expect(getCalConnectionByBusiness(BIZ, makeDb(chain({ data: STORED, error: null })))).resolves.toMatchObject({
       id: "cal-1"
     });
@@ -124,6 +129,19 @@ describe("cal connection store", () => {
     await expect(getPublicCalConnection(BIZ, makeDb(chain({ data: null, error: { message: "boom" } })))).rejects.toThrow(
       /getPublicCalConnection/
     );
+    const emptyUpsert = chain({ data: null, error: null });
+    await expect(
+      upsertCalConnection(
+        {
+          businessId: BIZ,
+          tokens: { accessToken: "a", refreshToken: "r", expiresAt: new Date() },
+          profile: { id: null, email: null, name: null, username: null, timeZone: null },
+          defaultEventTypeId: null,
+          webhookToken: "tok"
+        },
+        makeDb(emptyUpsert)
+      )
+    ).rejects.toThrow(/no row/);
     const badUpsert = chain({ data: null, error: { message: "nope" } });
     await expect(
       upsertCalConnection(
@@ -162,5 +180,22 @@ describe("cal connection store", () => {
   it("uses the service client when none is passed", async () => {
     defaultClientSpy.mockResolvedValue(makeDb(chain({ data: null, error: null })));
     await expect(getActiveCalConnectionId(BIZ)).resolves.toBeNull();
+    await expect(getCalConnectionByBusiness(BIZ)).resolves.toBeNull();
+    await expect(getPublicCalConnection(BIZ)).resolves.toBeNull();
+    defaultClientSpy.mockResolvedValue(makeDb(chain({ data: STORED, error: null })));
+    await updateCalTokens("cal-1", { accessToken: "a", refreshToken: "r", expiresAt: new Date() });
+    await markCalHealthy("cal-1");
+    await setCalWebhook("cal-1", "wh", "s");
+    await setCalDefaultEventType("cal-1", "1");
+    await deactivateCalConnection(BIZ);
+    await upsertCalConnection(
+      {
+        businessId: BIZ,
+        tokens: { accessToken: "a", refreshToken: "r", expiresAt: new Date() },
+        profile: { id: null, email: null, name: null, username: null, timeZone: null },
+        defaultEventTypeId: null,
+        webhookToken: "tok"
+      }
+    );
   });
 });

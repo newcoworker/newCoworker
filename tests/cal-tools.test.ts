@@ -77,16 +77,22 @@ describe("Cal.com calendar tools", () => {
     ).resolves.toEqual({ ok: false, detail: "cal_no_event_types" });
 
     vi.mocked(selectCalEventType).mockReturnValue({ id: "9", title: "Intro", lengthMinutes: 30 });
-    vi.mocked(listCalSlotStarts).mockResolvedValue(["not-a-date", "2027-09-26T16:00:00.000Z", "2027-09-26T17:00:00.000Z", "2027-09-26T18:00:00.000Z"]);
+    vi.mocked(listCalSlotStarts).mockResolvedValue([
+      "not-a-date",
+      "2027-09-26T16:00:00.000Z",
+      "2027-09-26T16:30:00.000Z",
+      "2027-09-26T17:00:00.000Z",
+      "2027-09-26T17:30:00.000Z"
+    ]);
     const found = await findCalSlots(BIZ, {
       windowStart: new Date("2027-09-26T15:00:00.000Z"),
       windowEnd: new Date("2027-09-26T18:00:00.000Z"),
       durationMinutes: 30,
-      purpose: "intro",
       timezone: "America/New_York"
     });
     expect(found.ok).toBe(true);
-    expect((found.data as { slots: unknown[] }).slots).toHaveLength(2);
+    expect((found.data as { purpose: unknown }).purpose).toBeNull();
+    expect((found.data as { slots: unknown[] }).slots).toHaveLength(3);
 
     vi.mocked(listCalEventTypes).mockRejectedValue(new CalApiError("needs_reauth", "no"));
     await expect(
@@ -110,10 +116,39 @@ describe("Cal.com calendar tools", () => {
   });
 
   it("books, cancels, and reschedules", async () => {
+    vi.mocked(getCalConnectionByBusiness).mockResolvedValue(null as never);
+    await expect(
+      bookCalAppointment(BIZ, {
+        startIso: "2026-09-26T16:00:00.000Z",
+        endIso: "2026-09-26T16:30:00.000Z",
+        attendeeName: "Ada",
+        summary: "Intro"
+      })
+    ).resolves.toEqual({ ok: false, detail: "calendar_not_connected" });
     vi.mocked(getCalConnectionByBusiness).mockResolvedValue(CONN as never);
+    vi.mocked(selectCalEventType).mockReturnValue("no_types");
+    await expect(
+      bookCalAppointment(BIZ, {
+        startIso: "2026-09-26T16:00:00.000Z",
+        endIso: "2026-09-26T16:30:00.000Z",
+        attendeeName: "Ada",
+        summary: "Intro"
+      })
+    ).resolves.toEqual({ ok: false, detail: "cal_no_event_types" });
+    vi.mocked(getCalConnectionByBusiness).mockResolvedValue({ ...CONN, time_zone: null } as never);
     vi.mocked(selectCalEventType).mockReturnValue({ id: "9", title: "Intro", lengthMinutes: 30 });
     vi.mocked(createCalBooking).mockResolvedValue("bk_1");
     const booked = await bookCalAppointment(
+      BIZ,
+      {
+        startIso: "2026-09-26T16:00:00.000Z",
+        endIso: "2026-09-26T16:30:00.000Z",
+        attendeeName: "Ada Lovelace",
+        summary: "Intro"
+      }
+    );
+    expect(booked).toMatchObject({ ok: true, data: { inviteEmail: null } });
+    const bookedWithEmail = await bookCalAppointment(
       BIZ,
       {
         startIso: "2026-09-26T16:00:00.000Z",
@@ -125,8 +160,26 @@ describe("Cal.com calendar tools", () => {
       },
       "+15551212"
     );
-    expect(booked).toMatchObject({ ok: true, data: { eventId: "bk_1", provider: "cal" } });
+    expect(bookedWithEmail).toMatchObject({ ok: true, data: { eventId: "bk_1", provider: "cal", inviteEmail: "a@b.co" } });
 
+    vi.mocked(createCalBooking).mockRejectedValue(new Error("boom"));
+    await expect(
+      bookCalAppointment(BIZ, {
+        startIso: "2026-09-26T16:00:00.000Z",
+        endIso: "2026-09-26T16:30:00.000Z",
+        attendeeName: "Ada",
+        summary: "Intro"
+      })
+    ).rejects.toThrow("boom");
+    vi.mocked(createCalBooking).mockRejectedValue(new CalApiError("needs_reauth", "no"));
+    await expect(
+      bookCalAppointment(BIZ, {
+        startIso: "2026-09-26T16:00:00.000Z",
+        endIso: "2026-09-26T16:30:00.000Z",
+        attendeeName: "Ada",
+        summary: "Intro"
+      })
+    ).resolves.toEqual({ ok: false, detail: "cal_auth_failed" });
     vi.mocked(createCalBooking).mockResolvedValue(null);
     await expect(
       bookCalAppointment(BIZ, {
@@ -142,11 +195,28 @@ describe("Cal.com calendar tools", () => {
     vi.mocked(getCalConnectionByBusiness).mockResolvedValue(CONN as never);
     vi.mocked(cancelCalBooking).mockResolvedValue(undefined);
     await expect(cancelCalAppointment(BIZ, "bk_1")).resolves.toMatchObject({ ok: true });
+    vi.mocked(cancelCalBooking).mockRejectedValue(new CalApiError("needs_reauth", "no"));
+    await expect(cancelCalAppointment(BIZ, "bk_1")).resolves.toEqual({ ok: false, detail: "cal_auth_failed" });
+    vi.mocked(cancelCalBooking).mockRejectedValue(new Error("boom"));
+    await expect(cancelCalAppointment(BIZ, "bk_1")).rejects.toThrow("boom");
     vi.mocked(rescheduleCalBooking).mockResolvedValue("bk_2");
     await expect(rescheduleCalAppointment(BIZ, "bk_1", "2026-09-27T16:00:00.000Z")).resolves.toMatchObject({
       ok: true,
       data: { eventId: "bk_2" }
     });
+    vi.mocked(getCalConnectionByBusiness).mockResolvedValue(null as never);
+    await expect(rescheduleCalAppointment(BIZ, "bk_1", "2026-09-27T16:00:00.000Z")).resolves.toEqual({
+      ok: false,
+      detail: "calendar_not_connected"
+    });
+    vi.mocked(getCalConnectionByBusiness).mockResolvedValue(CONN as never);
+    vi.mocked(rescheduleCalBooking).mockRejectedValue(new CalApiError("needs_reauth", "no"));
+    await expect(rescheduleCalAppointment(BIZ, "bk_1", "2026-09-27T16:00:00.000Z")).resolves.toEqual({
+      ok: false,
+      detail: "cal_auth_failed"
+    });
+    vi.mocked(rescheduleCalBooking).mockRejectedValue(new Error("boom"));
+    await expect(rescheduleCalAppointment(BIZ, "bk_1", "2026-09-27T16:00:00.000Z")).rejects.toThrow("boom");
   });
 });
 
@@ -168,6 +238,21 @@ describe("Cal.com webhook processor", () => {
     });
     const createdSig = createHmac("sha256", "secret").update(created).digest("hex");
     await expect(processCalWebhook(BIZ, created, createdSig, "secret")).resolves.toEqual({ ok: true });
+    const bare = JSON.stringify({ triggerEvent: "BOOKING_CREATED", bookingId: 4, startTime: "2027-01-01T00:00:00.000Z" });
+    const bareSig = createHmac("sha256", "secret").update(bare).digest("hex");
+    await expect(processCalWebhook(BIZ, bare, bareSig, "secret")).resolves.toEqual({ ok: true });
+    const empty = JSON.stringify(null);
+    const emptySig = createHmac("sha256", "secret").update(empty).digest("hex");
+    await expect(processCalWebhook(BIZ, empty, emptySig, "secret")).resolves.toEqual({ ok: true, ignored: "unparsed" });
+    const noUid = JSON.stringify({ triggerEvent: "BOOKING_CREATED" });
+    const noUidSig = createHmac("sha256", "secret").update(noUid).digest("hex");
+    await expect(processCalWebhook(BIZ, noUid, noUidSig, "secret")).resolves.toEqual({ ok: true });
+    const noTrigger = JSON.stringify({ payload: {} });
+    const noTriggerSig = createHmac("sha256", "secret").update(noTrigger).digest("hex");
+    await expect(processCalWebhook(BIZ, noTrigger, noTriggerSig, "secret")).resolves.toEqual({
+      ok: true,
+      ignored: "unparsed"
+    });
     expect(processWebhookFlowEvent).toHaveBeenCalledWith(
       BIZ,
       expect.objectContaining({ source: "cal_com", eventId: "bk_1" })
