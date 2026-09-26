@@ -173,10 +173,40 @@ export async function getPublicCalConnection(
     .from("cal_connections")
     .select(ALL_COLUMNS)
     .eq("business_id", businessId)
+    .eq("is_active", true)
     .maybeSingle();
   if (error) throw new Error(`getPublicCalConnection: ${error.message}`);
   if (!data) return null;
-  return toPublicCalConnection(data as unknown as StoredCalConnectionRow);
+  const row = data as unknown as StoredCalConnectionRow;
+  if (!row.is_active) return null;
+  return toPublicCalConnection(row);
+}
+
+/**
+ * The fields a reconnect must keep. Includes a disconnected row: Disconnect
+ * only flips `is_active`, and the Cal.com subscription still calls the old
+ * URL until a replacement webhook is registered.
+ */
+export async function getCalConnectionSeed(
+  businessId: string,
+  client?: SupabaseClient
+): Promise<{ webhookVerificationToken: string; defaultEventTypeId: string | null } | null> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { data, error } = await db
+    .from("cal_connections")
+    .select("webhook_verification_token, default_event_type_id")
+    .eq("business_id", businessId)
+    .maybeSingle();
+  if (error) throw new Error(`getCalConnectionSeed: ${error.message}`);
+  if (!data) return null;
+  const row = data as {
+    webhook_verification_token: string;
+    default_event_type_id: string | null;
+  };
+  return {
+    webhookVerificationToken: row.webhook_verification_token,
+    defaultEventTypeId: row.default_event_type_id
+  };
 }
 
 export async function updateCalTokens(
@@ -210,6 +240,7 @@ export async function setCalWebhook(
   id: string,
   webhookId: string,
   secret: string,
+  verificationToken: string,
   client?: SupabaseClient
 ): Promise<void> {
   const db = client ?? (await createSupabaseServiceClient());
@@ -218,6 +249,7 @@ export async function setCalWebhook(
     .update({
       webhook_id: webhookId,
       webhook_secret_encrypted: encryptIntegrationSecret(secret),
+      webhook_verification_token: verificationToken,
       updated_at: new Date().toISOString()
     })
     .eq("id", id);

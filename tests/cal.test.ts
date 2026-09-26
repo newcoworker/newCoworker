@@ -32,6 +32,7 @@ describe("Cal.com OAuth", () => {
     const url = new URL(buildCalAuthorizeUrl(state));
     expect(url.origin + url.pathname).toBe("https://app.cal.com/auth/oauth2/authorize");
     expect(url.searchParams.get("client_id")).toBe("client");
+    expect(url.searchParams.get("response_type")).toBe("code");
     expect(url.searchParams.get("redirect_uri")).toBe(
       "https://www.newcoworker.com/api/integrations/cal/callback"
     );

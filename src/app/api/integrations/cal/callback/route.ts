@@ -14,6 +14,7 @@ import {
 } from "@/lib/cal/oauth";
 import { createCalWebhook, fetchCalProfile, listCalEventTypes } from "@/lib/cal/client";
 import {
+  getCalConnectionSeed,
   newCalWebhookToken,
   setCalDefaultEventType,
   setCalWebhook,
@@ -56,13 +57,17 @@ export async function GET(request: Request) {
     }
     const tokens = await exchangeCalAuthCode(code);
     const profile = await fetchCalProfile(tokens.accessToken);
-    const webhookToken = newCalWebhookToken();
+    // Keep the live webhook URL working until Cal.com accepts a replacement.
+    // A failed re-registration must not invalidate the subscription that is
+    // already delivering bookings.
+    const seed = await getCalConnectionSeed(verified.businessId);
+    const nextWebhookToken = newCalWebhookToken();
     const stored = await upsertCalConnection({
       businessId: verified.businessId,
       tokens,
       profile,
-      defaultEventTypeId: null,
-      webhookToken
+      defaultEventTypeId: seed?.defaultEventTypeId ?? null,
+      webhookToken: seed?.webhookVerificationToken ?? nextWebhookToken
     });
     try {
       const types = await listCalEventTypes(stored);
@@ -78,10 +83,10 @@ export async function GET(request: Request) {
     try {
       const secret = randomBytes(24).toString("hex");
       const webhookId = await createCalWebhook(stored, {
-        subscriberUrl: webhookUrl(request, verified.businessId, webhookToken),
+        subscriberUrl: webhookUrl(request, verified.businessId, nextWebhookToken),
         secret
       });
-      if (webhookId) await setCalWebhook(stored.id, webhookId, secret);
+      if (webhookId) await setCalWebhook(stored.id, webhookId, secret, nextWebhookToken);
     } catch (err) {
       logger.warn("cal webhook registration failed after connect", {
         businessId: verified.businessId,

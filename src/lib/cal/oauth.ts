@@ -91,6 +91,7 @@ export function buildCalAuthorizeUrl(state: string): string {
   const config = getCalOAuthConfig();
   const url = new URL(CAL_AUTHORIZE_URL);
   url.searchParams.set("client_id", config.clientId);
+  url.searchParams.set("response_type", "code");
   url.searchParams.set("redirect_uri", config.redirectUri);
   url.searchParams.set("state", state);
   url.searchParams.set("scope", CAL_OAUTH_SCOPES.join(" "));

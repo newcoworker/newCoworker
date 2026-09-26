@@ -10,12 +10,20 @@ import { deactivateCalConnection, getPublicCalConnection } from "@/lib/db/cal-co
 
 const businessIdSchema = z.string().uuid();
 
+async function authorize(businessId: string) {
+  const user = await getAuthUser();
+  if (!user?.email) return null;
+  if (!user.isAdmin) {
+    await requireBusinessRole(businessId, "manage_settings");
+  }
+  return user;
+}
+
 export async function GET(request: Request) {
   try {
-    const user = await getAuthUser();
-    if (!user?.email) return errorResponse("UNAUTHORIZED", "Authentication required");
     const businessId = businessIdSchema.parse(new URL(request.url).searchParams.get("businessId"));
-    await requireBusinessRole(businessId, "manage_settings");
+    const user = await authorize(businessId);
+    if (!user) return errorResponse("UNAUTHORIZED", "Authentication required");
     const connection = await getPublicCalConnection(businessId);
     return successResponse({ connection });
   } catch (err) {
@@ -25,10 +33,9 @@ export async function GET(request: Request) {
 
 export async function DELETE(request: Request) {
   try {
-    const user = await getAuthUser();
-    if (!user?.email) return errorResponse("UNAUTHORIZED", "Authentication required");
     const body = z.object({ businessId: businessIdSchema }).parse(await request.json());
-    await requireBusinessRole(body.businessId, "manage_settings");
+    const user = await authorize(body.businessId);
+    if (!user) return errorResponse("UNAUTHORIZED", "Authentication required");
     await deactivateCalConnection(body.businessId);
     return successResponse({ disconnected: true });
   } catch (err) {

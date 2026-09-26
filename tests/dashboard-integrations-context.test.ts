@@ -376,12 +376,14 @@ describe("computeIntegrationStatuses", () => {
       baseCtx({
         vagaroConnection: { id: "v" } as never,
         acuityConnection: { id: "a" } as never,
+        calConnection: { id: "cal", is_active: true } as never,
         calendlyConnections: [{ id: "c" }, { id: "c2" }] as never,
         caldavConnection: { id: "d" } as never
       })
     );
     expect(s.vagaro).toEqual({ state: "connected", label: "Connected" });
     expect(s.acuity).toEqual({ state: "connected", label: "Connected" });
+    expect(s.cal).toEqual({ state: "connected", label: "Connected" });
     expect(s.calendly).toEqual({ state: "connected", label: "2 accounts connected" });
     expect(s.caldav).toEqual({ state: "connected", label: "Connected" });
 
@@ -408,6 +410,7 @@ describe("computeIntegrationStatuses", () => {
         zoomConnection: { is_active: true, needs_reauth: true } as never,
         vagaroConnection: { id: "v", needs_reauth: true } as never,
         acuityConnection: { id: "a", needs_reauth: false } as never,
+        calConnection: { id: "cal", is_active: true, needs_reauth: true } as never,
         caldavConnection: { id: "d", needs_reauth: true } as never,
         whatsappConnection: { is_active: true, needs_reauth: true } as never,
         slackConnection: { is_active: true, has_bot_token: true, needs_reauth: true } as never,
@@ -422,6 +425,7 @@ describe("computeIntegrationStatuses", () => {
     expect(s.zoom).toEqual({ state: "attention", label: "Needs reconnect" });
     expect(s.vagaro).toEqual({ state: "attention", label: "Needs reconnect" });
     expect(s.acuity).toEqual({ state: "connected", label: "Connected" });
+    expect(s.cal).toEqual({ state: "attention", label: "Needs reconnect" });
     expect(s.caldav).toEqual({ state: "attention", label: "Needs reconnect" });
     expect(s.whatsapp).toEqual({ state: "attention", label: "Needs reconnect" });
     expect(s.slack).toEqual({ state: "attention", label: "Needs reconnect" });
@@ -452,6 +456,13 @@ describe("computeIntegrationStatuses", () => {
       baseCtx({ whatsappConnection: { is_active: false } as never })
     );
     expect(paused.whatsapp).toEqual({ state: "attention", label: "Paused" });
+  });
+
+  it("treats a disconnected Cal.com row as not connected", () => {
+    const paused = computeIntegrationStatuses(
+      baseCtx({ calConnection: { id: "cal", is_active: false } as never })
+    );
+    expect(paused.cal).toEqual({ state: "disconnected", label: "Not connected" });
   });
 
   it("flags a revoked Zoom grant as needing reconnect", () => {

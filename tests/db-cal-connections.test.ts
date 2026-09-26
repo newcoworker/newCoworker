@@ -17,6 +17,7 @@ import {
   deactivateCalConnection,
   getActiveCalConnectionId,
   getCalConnectionByBusiness,
+  getCalConnectionSeed,
   getPublicCalConnection,
   markCalHealthy,
   newCalWebhookToken,
@@ -107,10 +108,25 @@ describe("cal connection store", () => {
     await expect(getCalConnectionByBusiness(BIZ, makeDb(chain({ data: null, error: null })))).resolves.toBeNull();
     await expect(getActiveCalConnectionId(BIZ, makeDb(chain({ data: { id: "cal-1" }, error: null })))).resolves.toBe("cal-1");
     await expect(getActiveCalConnectionId(BIZ, makeDb(chain({ data: null, error: null })))).resolves.toBeNull();
-    await expect(getPublicCalConnection(BIZ, makeDb(chain({ data: STORED, error: null })))).resolves.toMatchObject({
+    const pub = chain({ data: STORED, error: null });
+    await expect(getPublicCalConnection(BIZ, makeDb(pub))).resolves.toMatchObject({
       has_tokens: true
     });
+    expect(pub.eq).toHaveBeenCalledWith("is_active", true);
     await expect(getPublicCalConnection(BIZ, makeDb(chain({ data: null, error: null })))).resolves.toBeNull();
+    await expect(
+      getPublicCalConnection(BIZ, makeDb(chain({ data: { ...STORED, is_active: false }, error: null })))
+    ).resolves.toBeNull();
+    const seed = chain({
+      data: { webhook_verification_token: "keep-me", default_event_type_id: "42" },
+      error: null
+    });
+    await expect(getCalConnectionSeed(BIZ, makeDb(seed))).resolves.toEqual({
+      webhookVerificationToken: "keep-me",
+      defaultEventTypeId: "42"
+    });
+    expect(seed.eq).not.toHaveBeenCalledWith("is_active", true);
+    await expect(getCalConnectionSeed(BIZ, makeDb(chain({ data: null, error: null })))).resolves.toBeNull();
     await expect(
       getPublicCalConnection(BIZ, makeDb(chain({ data: { ...STORED, access_token_encrypted: "" }, error: null })))
     ).resolves.toMatchObject({ has_tokens: false });
@@ -128,6 +144,9 @@ describe("cal connection store", () => {
     );
     await expect(getPublicCalConnection(BIZ, makeDb(chain({ data: null, error: { message: "boom" } })))).rejects.toThrow(
       /getPublicCalConnection/
+    );
+    await expect(getCalConnectionSeed(BIZ, makeDb(chain({ data: null, error: { message: "boom" } })))).rejects.toThrow(
+      /getCalConnectionSeed/
     );
     const emptyUpsert = chain({ data: null, error: null });
     await expect(
@@ -161,14 +180,20 @@ describe("cal connection store", () => {
     const ok = chain({ error: null });
     await updateCalTokens("cal-1", { accessToken: "a", refreshToken: "r", expiresAt: new Date() }, makeDb(ok));
     await markCalHealthy("cal-1", makeDb(chain({ error: null })));
-    await setCalWebhook("cal-1", "wh_1", "secret", makeDb(chain({ error: null })));
+    const webhook = chain({ error: null });
+    await setCalWebhook("cal-1", "wh_1", "secret", "next-tok", makeDb(webhook));
+    expect(webhook.update).toHaveBeenCalledWith(
+      expect.objectContaining({ webhook_verification_token: "next-tok", webhook_id: "wh_1" })
+    );
     await setCalDefaultEventType("cal-1", "42", makeDb(chain({ error: null })));
     await deactivateCalConnection(BIZ, makeDb(chain({ error: null })));
     await expect(markCalHealthy("cal-1", makeDb(chain({ error: { message: "x" } })))).rejects.toThrow(/markCalHealthy/);
     await expect(
       updateCalTokens("cal-1", { accessToken: "a", refreshToken: "r", expiresAt: new Date() }, makeDb(chain({ error: { message: "x" } })))
     ).rejects.toThrow(/updateCalTokens/);
-    await expect(setCalWebhook("cal-1", "wh", "s", makeDb(chain({ error: { message: "x" } })))).rejects.toThrow(/setCalWebhook/);
+    await expect(setCalWebhook("cal-1", "wh", "s", "tok", makeDb(chain({ error: { message: "x" } })))).rejects.toThrow(
+      /setCalWebhook/
+    );
     await expect(setCalDefaultEventType("cal-1", null, makeDb(chain({ error: { message: "x" } })))).rejects.toThrow(
       /setCalDefaultEventType/
     );
@@ -182,10 +207,11 @@ describe("cal connection store", () => {
     await expect(getActiveCalConnectionId(BIZ)).resolves.toBeNull();
     await expect(getCalConnectionByBusiness(BIZ)).resolves.toBeNull();
     await expect(getPublicCalConnection(BIZ)).resolves.toBeNull();
+    await expect(getCalConnectionSeed(BIZ)).resolves.toBeNull();
     defaultClientSpy.mockResolvedValue(makeDb(chain({ data: STORED, error: null })));
     await updateCalTokens("cal-1", { accessToken: "a", refreshToken: "r", expiresAt: new Date() });
     await markCalHealthy("cal-1");
-    await setCalWebhook("cal-1", "wh", "s");
+    await setCalWebhook("cal-1", "wh", "s", "tok");
     await setCalDefaultEventType("cal-1", "1");
     await deactivateCalConnection(BIZ);
     await upsertCalConnection(

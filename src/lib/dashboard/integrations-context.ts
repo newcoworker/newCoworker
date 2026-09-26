@@ -315,7 +315,10 @@ export function computeIntegrationStatuses(
     workspace: countStatus(families.other),
     vagaro: connectedOrReconnect(ctx.vagaroConnection, connected, disconnected),
     acuity: connectedOrReconnect(ctx.acuityConnection, connected, disconnected),
-    cal: connectedOrReconnect(ctx.calConnection, connected, disconnected),
+    cal:
+      !ctx.calConnection || ctx.calConnection.is_active === false
+        ? disconnected
+        : connectedOrReconnect(ctx.calConnection, connected, disconnected),
     calendly: calendlyTileStatus(ctx.calendlyConnections),
     caldav: connectedOrReconnect(ctx.caldavConnection, connected, disconnected),
     meta: metaStatus,
