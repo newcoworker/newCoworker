@@ -10,6 +10,7 @@ import {
   getAutoReloadCard,
   listAutoReloadCandidates,
   listFlaggedAutoReloadCandidates,
+  loadUsagePackReloadTarget,
   reenableAutoReloadAfterCardAuthorized,
   listAutoReloadEvents,
   listAutoReloadRules,
@@ -477,6 +478,35 @@ describe("claimAutoReload", () => {
     // Stored on the event so a resumed retry replays identical parameters.
     const args = calls.find((c) => c.method === "rpc")!.args[1] as Record<string, unknown>;
     expect(args.p_currency).toBe("usd");
+    expect(args.p_balance_units).toBe(40);
+  });
+
+  it("floors a fractional SMS balance before the bigint claim", async () => {
+    // 5.399999999999636 is what weighted metering produced in production.
+    // Passing it through made the database reject the claim, so the pack was
+    // never bought.
+    const { client, calls } = fakeDb([
+      { data: { ok: true, event_id: 8, attempt_key: "biz-1:sms:9" }, error: null }
+    ]);
+    await claimAutoReload({ ...params, balanceUnits: 5.399999999999636 }, client);
+    const args = calls.find((c) => c.method === "rpc")!.args[1] as Record<string, unknown>;
+    expect(args.p_balance_units).toBe(5);
+  });
+
+  it("clamps a negative balance to zero", async () => {
+    const { client, calls } = fakeDb([
+      { data: { ok: true, event_id: 9, attempt_key: "k" }, error: null }
+    ]);
+    await claimAutoReload({ ...params, balanceUnits: -0.2 }, client);
+    const args = calls.find((c) => c.method === "rpc")!.args[1] as Record<string, unknown>;
+    expect(args.p_balance_units).toBe(0);
+  });
+
+  it("refuses a non-finite balance instead of sending it", async () => {
+    const { client } = fakeDb([{ data: null, error: null }]);
+    await expect(claimAutoReload({ ...params, balanceUnits: Number.NaN }, client)).rejects.toThrow(
+      /balance is not a finite number/
+    );
   });
 
   it("surfaces the refusal reason", async () => {
@@ -704,6 +734,186 @@ describe("reenableAutoReloadAfterCardAuthorized", () => {
     const { client } = fakeDb([{ data: null, error: { message: "denied" } }]);
     await expect(reenableAutoReloadAfterCardAuthorized("biz-1", client)).rejects.toThrow(
       /reenableAutoReloadAfterCardAuthorized: denied/
+    );
+  });
+});
+
+describe("loadUsagePackReloadTarget", () => {
+  const rule = {
+    enabled: true,
+    paused_at: null,
+    in_flight_at: "2020-01-01T00:00:00.000Z",
+    pack_id: "texts_500",
+    threshold_units: "25",
+    monthly_limit_cents: 5_000,
+    cooldown_minutes: 120
+  };
+  const biz = {
+    owner_email: "owner@example.com",
+    name: "Acme",
+    tier: "standard",
+    enterprise_limits: { sms: 1 },
+    phone: "+14165550100",
+    timezone: "America/Phoenix"
+  };
+  const sub = {
+    status: "active",
+    stripe_customer_id: "cus_1",
+    stripe_subscription_id: "sub_1",
+    stripe_current_period_start: "2026-08-01T00:00:00.000Z"
+  };
+  const card = { stripe_payment_method_id: "pm_1", revoked_at: null };
+
+  function chain(
+    over: {
+      rule?: QueryResult;
+      biz?: QueryResult;
+      subs?: QueryResult;
+      card?: QueryResult;
+    } = {}
+  ) {
+    return fakeDb([
+      over.rule ?? { data: rule, error: null },
+      over.biz ?? { data: biz, error: null },
+      over.subs ?? { data: [sub], error: null },
+      over.card ?? { data: card, error: null }
+    ]);
+  }
+
+  it("returns the armed rule with its card and subscription", async () => {
+    const { client } = chain();
+    await expect(loadUsagePackReloadTarget("biz-1", "sms", client)).resolves.toMatchObject({
+      businessId: "biz-1",
+      category: "sms",
+      packId: "texts_500",
+      thresholdUnits: 25,
+      monthlyLimitCents: 5_000,
+      stripePaymentMethodId: "pm_1",
+      stripeSubscriptionId: "sub_1",
+      ownerEmail: "owner@example.com"
+    });
+  });
+
+  it("keeps null optional fields null", async () => {
+    const { client } = chain({
+      rule: {
+        data: { ...rule, monthly_limit_cents: null, in_flight_at: null },
+        error: null
+      },
+      biz: {
+        data: {
+          owner_email: null,
+          name: null,
+          tier: null,
+          enterprise_limits: null,
+          phone: null,
+          timezone: null
+        },
+        error: null
+      },
+      subs: {
+        data: [
+          { status: "trialing", stripe_subscription_id: "sub_old" },
+          {
+            status: "active",
+            stripe_customer_id: null,
+            stripe_subscription_id: "sub_1",
+            stripe_current_period_start: null
+          }
+        ],
+        error: null
+      }
+    });
+    await expect(loadUsagePackReloadTarget("biz-1", "sms", client)).resolves.toMatchObject({
+      monthlyLimitCents: null,
+      ownerEmail: null,
+      businessName: null,
+      tier: null,
+      enterpriseLimits: null,
+      phone: null,
+      timezone: null,
+      stripeCustomerId: null,
+      stripePeriodStart: null
+    });
+  });
+
+  it("treats a missing monthly limit as no ceiling", async () => {
+    const { monthly_limit_cents: _omit, ...noLimit } = rule;
+    const { client } = chain({
+      rule: { data: { ...noLimit, in_flight_at: null }, error: null }
+    });
+    await expect(loadUsagePackReloadTarget("biz-1", "sms", client)).resolves.toMatchObject({
+      monthlyLimitCents: null
+    });
+  });
+
+  it("returns null when there is no rule, it is off, or it is paused", async () => {
+    const missing = fakeDb([{ data: null, error: null }]);
+    await expect(loadUsagePackReloadTarget("biz-1", "sms", missing.client)).resolves.toBeNull();
+    const off = fakeDb([{ data: { ...rule, enabled: false }, error: null }]);
+    await expect(loadUsagePackReloadTarget("biz-1", "sms", off.client)).resolves.toBeNull();
+    const paused = fakeDb([{ data: { ...rule, paused_at: "2026-09-01T00:00:00.000Z" }, error: null }]);
+    await expect(loadUsagePackReloadTarget("biz-1", "sms", paused.client)).resolves.toBeNull();
+  });
+
+  it("reports a charge that is still inside the 15 minute window", async () => {
+    const { client } = fakeDb([
+      { data: { ...rule, in_flight_at: new Date().toISOString() }, error: null }
+    ]);
+    await expect(loadUsagePackReloadTarget("biz-1", "sms", client)).resolves.toBe("in_flight");
+  });
+
+  it("keeps going when the in-flight stamp is not a date", async () => {
+    const { client } = chain({
+      rule: { data: { ...rule, in_flight_at: "not-a-date" }, error: null },
+      biz: { data: null, error: null }
+    });
+    await expect(loadUsagePackReloadTarget("biz-1", "sms", client)).resolves.toBeNull();
+  });
+
+  it("returns null without a business, an active subscription, or a live card", async () => {
+    const noBiz = chain({ biz: { data: null, error: null } });
+    await expect(loadUsagePackReloadTarget("biz-1", "sms", noBiz.client)).resolves.toBeNull();
+
+    const noSubs = chain({ subs: { data: null, error: null } });
+    await expect(loadUsagePackReloadTarget("biz-1", "sms", noSubs.client)).resolves.toBeNull();
+
+    const inactive = chain({
+      subs: { data: [{ status: "canceled", stripe_subscription_id: "sub_1" }], error: null }
+    });
+    await expect(loadUsagePackReloadTarget("biz-1", "sms", inactive.client)).resolves.toBeNull();
+
+    const noStripe = chain({
+      subs: { data: [{ status: "active", stripe_subscription_id: "" }], error: null }
+    });
+    await expect(loadUsagePackReloadTarget("biz-1", "sms", noStripe.client)).resolves.toBeNull();
+
+    const noCard = chain({ card: { data: null, error: null } });
+    await expect(loadUsagePackReloadTarget("biz-1", "sms", noCard.client)).resolves.toBeNull();
+
+    const revoked = chain({
+      card: { data: { stripe_payment_method_id: "pm_1", revoked_at: "2026-09-01" }, error: null }
+    });
+    await expect(loadUsagePackReloadTarget("biz-1", "sms", revoked.client)).resolves.toBeNull();
+
+    const noPm = chain({
+      card: { data: { stripe_payment_method_id: null, revoked_at: null }, error: null }
+    });
+    await expect(loadUsagePackReloadTarget("biz-1", "sms", noPm.client)).resolves.toBeNull();
+  });
+
+  it("throws when a read fails", async () => {
+    const ruleDown = fakeDb([{ data: null, error: { message: "rule down" } }]);
+    await expect(loadUsagePackReloadTarget("biz-1", "sms", ruleDown.client)).rejects.toThrow(
+      /loadUsagePackReloadTarget: rule down/
+    );
+    const bizDown = chain({ biz: { data: null, error: { message: "biz down" } } });
+    await expect(loadUsagePackReloadTarget("biz-1", "sms", bizDown.client)).rejects.toThrow(/biz down/);
+    const subDown = chain({ subs: { data: null, error: { message: "sub down" } } });
+    await expect(loadUsagePackReloadTarget("biz-1", "sms", subDown.client)).rejects.toThrow(/sub down/);
+    const cardDown = chain({ card: { data: null, error: { message: "card down" } } });
+    await expect(loadUsagePackReloadTarget("biz-1", "sms", cardDown.client)).rejects.toThrow(
+      /card down/
     );
   });
 });

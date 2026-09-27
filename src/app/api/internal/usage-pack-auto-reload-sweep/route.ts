@@ -38,6 +38,20 @@ async function runSweep(request: Request): Promise<Response> {
     const result = await sweepUsagePackAutoReloads({ mode });
     const durationMs = Date.now() - startedAt;
     logger.info("usage-pack-auto-reload-sweep: summary", { ...result, mode, durationMs });
+    // A per-tenant throw used to come back HTTP 200 with ok:true and an
+    // errors array. The watchdog only looks at the latest run, and it does
+    // not mark that shape ACTION REQUIRED, so a bug that failed every tick
+    // for a day disappeared the moment one later tick succeeded. Failing the
+    // response keeps the latest run a crash until the cause is gone. The
+    // claim is idempotent, so the bridge retrying this 500 cannot double-charge.
+    if (result.errors.length > 0) {
+      const first = result.errors[0];
+      return errorResponse(
+        "INTERNAL_SERVER_ERROR",
+        `${result.errors.length} candidate error(s). ${first.category} ${first.businessId}: ${first.message}`,
+        500
+      );
+    }
     return successResponse({ ...result, mode, durationMs });
   } catch (err) {
     logger.error("usage-pack-auto-reload-sweep: failed", {

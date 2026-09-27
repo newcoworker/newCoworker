@@ -28,6 +28,7 @@ import {
   claimAutoReload,
   listAutoReloadCandidates,
   listFlaggedAutoReloadCandidates,
+  loadUsagePackReloadTarget,
   resumeStaleAutoReload,
   settleAutoReload,
   type AutoReloadCandidate
@@ -369,6 +370,44 @@ export async function sweepUsagePackAutoReloads(
   }
 
   return result;
+}
+
+type ReloadNowOutcome = "granted" | "in_flight" | "not_armed" | "not_granted";
+
+/**
+ * Buy one tenant's SMS pack now, or report that a purchase is already in flight.
+ *
+ * Used when a send was just refused for the monthly cap. Waiting for the
+ * next cron tick is what let the refusal and the purchase cross: the text
+ * was dropped and the owner was told texting was paused in the same second
+ * the pack was bought. This runs the same claim, charge, and grant as the
+ * sweep, for one business.
+ */
+export async function reloadUsagePackNow(
+  businessId: string,
+  deps: AutoReloadSweepDeps & {
+    loadTarget?: typeof loadUsagePackReloadTarget;
+  } = {}
+): Promise<{ outcome: ReloadNowOutcome }> {
+  if (!autoReloadPlatformEnabled()) return { outcome: "not_armed" };
+
+  const db = deps.client ?? (await createSupabaseServiceClient());
+  const load = deps.loadTarget ?? loadUsagePackReloadTarget;
+  const target = await load(businessId, "sms", db);
+  if (target === "in_flight") return { outcome: "in_flight" };
+  if (!target) return { outcome: "not_armed" };
+
+  const result = await sweepUsagePackAutoReloads({
+    ...deps,
+    client: db,
+    mode: "full",
+    listCandidates: async () => [target]
+  });
+  if (result.granted > 0) return { outcome: "granted" };
+  if (result.errors.length > 0) return { outcome: "not_granted" };
+  const after = await load(businessId, "sms", db);
+  if (after === "in_flight") return { outcome: "in_flight" };
+  return { outcome: "not_granted" };
 }
 
 async function processCandidate(ctx: {

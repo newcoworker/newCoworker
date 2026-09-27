@@ -22,13 +22,15 @@ const listFlagged = vi.fn();
 const resumeStale = vi.fn();
 const claim = vi.fn();
 const settle = vi.fn();
+const loadTarget = vi.fn();
 
 vi.mock("@/lib/db/auto-reload", () => ({
   listAutoReloadCandidates: (...a: unknown[]) => listCandidates(...a),
   listFlaggedAutoReloadCandidates: (...a: unknown[]) => listFlagged(...a),
   resumeStaleAutoReload: (...a: unknown[]) => resumeStale(...a),
   claimAutoReload: (...a: unknown[]) => claim(...a),
-  settleAutoReload: (...a: unknown[]) => settle(...a)
+  settleAutoReload: (...a: unknown[]) => settle(...a),
+  loadUsagePackReloadTarget: (...a: unknown[]) => loadTarget(...a)
 }));
 
 const voiceSnapshot = vi.fn();
@@ -58,7 +60,11 @@ vi.mock("@/lib/i18n/owner-locale", () => ({
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { createOffSessionPackCharge } from "@/lib/stripe/client";
 import { dispatchUrgentNotification } from "@/lib/notifications/dispatch";
-import { readRemainingUnits, sweepUsagePackAutoReloads } from "@/lib/billing/auto-reload-sweep";
+import {
+  readRemainingUnits,
+  reloadUsagePackNow,
+  sweepUsagePackAutoReloads
+} from "@/lib/billing/auto-reload-sweep";
 import type { AutoReloadCandidate } from "@/lib/db/auto-reload";
 
 /**
@@ -119,6 +125,7 @@ beforeEach(() => {
   process.env.STRIPE_CHAT_CREDIT_5USD_PRICE_ID = "price_c5";
 
   vi.mocked(createSupabaseServiceClient).mockResolvedValue({ rpc } as never);
+  loadTarget.mockResolvedValue(null);
   resumeStale.mockResolvedValue({ ok: false, reason: "none" });
   claim.mockResolvedValue({ ok: true, eventId: 42, attemptKey: "biz-1:sms:9" });
   settle.mockResolvedValue({ ok: true, disabled: false });
@@ -775,5 +782,70 @@ describe("owner notifications", () => {
     expect(notify).toHaveBeenCalledWith(
       expect.objectContaining({ kind: "disabled_no_card" })
     );
+  });
+});
+
+describe("reloadUsagePackNow", () => {
+  it("does nothing when the platform switch is off", async () => {
+    process.env.USAGE_PACK_AUTO_RELOAD_ENABLED = "0";
+    const seen = vi.fn();
+    await expect(reloadUsagePackNow("biz-1", deps({ loadTarget: seen }))).resolves.toEqual({
+      outcome: "not_armed"
+    });
+    expect(seen).not.toHaveBeenCalled();
+  });
+
+  it("uses the default client and loader when none are injected", async () => {
+    await expect(reloadUsagePackNow("biz-1")).resolves.toEqual({ outcome: "not_armed" });
+    expect(createSupabaseServiceClient).toHaveBeenCalled();
+    expect(loadTarget).toHaveBeenCalledWith("biz-1", "sms", expect.anything());
+  });
+
+  it("reports a purchase that is already in flight", async () => {
+    const seen = vi.fn().mockResolvedValue("in_flight");
+    await expect(
+      reloadUsagePackNow("biz-1", deps({ loadTarget: seen }))
+    ).resolves.toEqual({ outcome: "in_flight" });
+    expect(claim).not.toHaveBeenCalled();
+  });
+
+  it("charges and grants when the rule is armed and below the threshold", async () => {
+    const seen = vi.fn().mockResolvedValue(candidate());
+    await expect(
+      reloadUsagePackNow("biz-1", deps({ loadTarget: seen }))
+    ).resolves.toEqual({ outcome: "granted" });
+    expect(claim).toHaveBeenCalledTimes(1);
+    expect(seen).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports not granted when the candidate throws", async () => {
+    claim.mockRejectedValue(new Error("invalid input syntax for type bigint"));
+    const seen = vi.fn().mockResolvedValue(candidate());
+    await expect(
+      reloadUsagePackNow("biz-1", deps({ loadTarget: seen }))
+    ).resolves.toEqual({ outcome: "not_granted" });
+    expect(seen).toHaveBeenCalledTimes(1);
+  });
+
+  it("waits when another claim took the cooldown bucket", async () => {
+    claim.mockResolvedValue({ ok: false, reason: "already_claimed" });
+    const seen = vi
+      .fn()
+      .mockResolvedValueOnce(candidate())
+      .mockResolvedValueOnce("in_flight");
+    await expect(
+      reloadUsagePackNow("biz-1", deps({ loadTarget: seen }))
+    ).resolves.toEqual({ outcome: "in_flight" });
+    expect(seen).toHaveBeenCalledTimes(2);
+  });
+
+  it("reports not granted when the balance is already above the threshold", async () => {
+    smsBonus.mockResolvedValue(500);
+    const seen = vi.fn().mockResolvedValue(candidate());
+    await expect(
+      reloadUsagePackNow("biz-1", deps({ loadTarget: seen }))
+    ).resolves.toEqual({ outcome: "not_granted" });
+    expect(claim).not.toHaveBeenCalled();
+    expect(seen).toHaveBeenCalledTimes(2);
   });
 });

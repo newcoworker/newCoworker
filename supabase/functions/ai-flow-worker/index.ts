@@ -173,6 +173,7 @@ import {
   buildApprovalGateOptions
 } from "../_shared/ai_flows/approval_options.ts";
 import { sendCapAlertOnce, smsCapPeriodKey } from "../_shared/cap_alerts.ts";
+import { retrySmsReserveAfterAutoReload } from "../_shared/sms_cap_recovery.ts";
 import { sendAiflowFailureAlert } from "../_shared/aiflow_failure_alert.ts";
 import {
   deleteShortLinks,
@@ -6845,7 +6846,11 @@ async function sendSmsStep(
     { p_business_id: run.business_id, p_text_units: reserveUnits, p_destination_e164: toE164 }
   );
   if (reserveErr) throw new Error(`reserve slot: ${reserveErr.message}`);
-  const reserve = reserveRaw as { ok?: boolean; reason?: string; source?: string; window_start?: string | null } | null;
+  let reserve = reserveRaw as { ok?: boolean; reason?: string; source?: string; window_start?: string | null } | null;
+  if (!reserve?.ok && reserve?.reason === "monthly_sms_limit") {
+    const recovered = await recoverSmsReserve(supabase, run.business_id, reserveUnits, toE164);
+    if (recovered?.ok) reserve = recovered;
+  }
   if (!reserve?.ok) {
     if (reserve?.reason === "monthly_sms_limit") {
       await alertSmsCapOnce(
@@ -7057,7 +7062,16 @@ async function sendGroupSmsStep(
     }
   );
   if (reserveErr) throw new Error(`reserve slot: ${reserveErr.message}`);
-  const reserve = reserveRaw as { ok?: boolean; reason?: string; source?: string; window_start?: string | null } | null;
+  let reserve = reserveRaw as { ok?: boolean; reason?: string; source?: string; window_start?: string | null } | null;
+  if (!reserve?.ok && reserve?.reason === "monthly_sms_limit") {
+    const recovered = await recoverSmsReserve(
+      supabase,
+      run.business_id,
+      reserveUnits,
+      recipients[0]
+    );
+    if (recovered?.ok) reserve = recovered;
+  }
   if (!reserve?.ok) {
     if (reserve?.reason === "monthly_sms_limit") {
       await alertSmsCapOnce(
@@ -11646,7 +11660,11 @@ async function sendOfferSms(
     { p_business_id: run.business_id, p_text_units: reserveUnits, p_destination_e164: to }
   );
   if (reserveErr) throw new Error(`reserve slot: ${reserveErr.message}`);
-  const reserve = reserveRaw as { ok?: boolean; reason?: string; source?: string; window_start?: string | null } | null;
+  let reserve = reserveRaw as { ok?: boolean; reason?: string; source?: string; window_start?: string | null } | null;
+  if (!reserve?.ok && reserve?.reason === "monthly_sms_limit") {
+    const recovered = await recoverSmsReserve(supabase, run.business_id, reserveUnits, to);
+    if (recovered?.ok) reserve = recovered;
+  }
   if (!reserve?.ok) {
     if (reserve?.reason === "monthly_sms_limit") {
       await alertSmsCapOnce(
@@ -11700,6 +11718,30 @@ async function sendOfferSms(
  * cap blocks a send. `windowStart` is the window the reserve RPC refused in,
  * so the guard and the meter always agree on which window this is.
  */
+/**
+ * One synchronous SMS pack purchase, then a fresh reserve.
+ *
+ * Returns the new reserve when the pack (or one already in flight) unblocked
+ * the send. Null means auto-reload cannot help, and the caller should alert
+ * and stop the way it always has.
+ */
+async function recoverSmsReserve(
+  supabase: Supabase,
+  businessId: string,
+  textUnits: number,
+  destinationE164: string
+): Promise<{ ok?: boolean; reason?: string; source?: string; window_start?: string | null } | null> {
+  return retrySmsReserveAfterAutoReload({
+    businessId,
+    textUnits,
+    destinationE164,
+    rpc: (fn, args) =>
+      supabase.rpc(fn, args) as Promise<{ data: unknown; error: { message: string } | null }>,
+    appUrl: Deno.env.get("NEXT_PUBLIC_APP_URL") ?? "",
+    bearer: Deno.env.get("INTERNAL_CRON_SECRET") ?? ""
+  });
+}
+
 async function alertSmsCapOnce(
   supabase: Supabase,
   businessId: string,

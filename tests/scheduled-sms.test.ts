@@ -521,6 +521,51 @@ describe("scheduled SMS dispatch", () => {
       vi.unstubAllGlobals();
     }
 
+    // Cap hit, but auto-reload grants a pack and the retry reserve succeeds:
+    // the text goes out and the owner is not told texting is paused.
+    let reserves = 0;
+    const recovered = makeSupabase({
+      rpc: (fn) => {
+        if (fn === "sms_is_opted_out") return { data: false, error: null };
+        if (fn === "try_reserve_sms_outbound_slot") {
+          reserves += 1;
+          if (reserves === 1) {
+            return { data: { ok: false, reason: "monthly_sms_limit" }, error: null };
+          }
+          return { data: { ok: true, source: "bonus" }, error: null };
+        }
+        if (fn === "mark_usage_cap_alert") return { data: true, error: null };
+        return { data: null, error: null };
+      }
+    });
+    const recoverFetch = vi.fn(async (url: string) => {
+      if (String(url).includes("usage-pack-auto-reload-now")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ data: { outcome: "granted" } })
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ data: { id: "msg_recovered" } })
+      };
+    }) as unknown as typeof fetch;
+    expect(
+      (
+        await processDueScheduledSms(recovered.supabase, {
+          ...baseOpts,
+          notifyUrl: "https://x.supabase.co/functions/v1/notifications",
+          notifyBearer: "cron-secret",
+          platformUrl: "https://app.example",
+          cronBearer: "cron-secret",
+          fetchFn: recoverFetch
+        })
+      ).outcomes[0]
+    ).toEqual({ id: "sched-1", status: "sent" });
+    expect(recovered.rpc).not.toHaveBeenCalledWith("mark_usage_cap_alert", expect.anything());
+
     // Non-cap refusal reason: failed but no alert.
     const throttled = makeSupabase({
       rpc: (fn) => {
