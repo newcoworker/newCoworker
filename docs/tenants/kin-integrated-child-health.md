@@ -4,10 +4,15 @@ Business id: `a912aff5-dd87-49fb-ad6a-477acefb66c0`. Starter tier, monthly.
 Signed up self-serve on Standard 2026-08-24 after a re-issued payment link
 (the first checkout was abandoned Aug 21; the payment-link tooling in PR
 #1591 exists because of this account). Downgraded to Starter on 2026-09-18
-(Stripe `sub_1UH3YqFv205jOP2fKIp4fEvy`). The plan-change heal has landed:
-`businesses.tier` is `starter`, and vm 1936826 is assigned to this business
-again. Box `srv1936826` (KVM 2; adopted after the Aug 28 term-renewal
-purchase, old pool box `srv1864812` retired). Timezone America/Edmonton.
+(Stripe `sub_1UH3YqFv205jOP2fKIp4fEvy`). Entitlements are `starter`. The
+prepaid kvm2 was kept through its Hostinger expiry. The term-renewal sweep
+on 2026-09-27 bought another kvm2 (vm 2013952, `businesses.hostinger_vps_id`,
+paid through 2026-10-27) because the deployed pin still said kvm2 from the
+Standard provision. The old box vm 1936826 is pooled with renew off and
+lapses 2026-09-28 (the box before that, vm 1864812, is retired). The next
+renewal window, about 36 hours before 2026-10-27, is supposed to buy kvm1
+as long as `vps_size_override` stays null. Do not replace the prepaid month
+early. Timezone America/Edmonton.
 Priority support until ~2026-09-23 (James-referral deal: white-glove and
 build fees waived, 30 days priority support).
 

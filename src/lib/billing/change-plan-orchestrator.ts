@@ -77,7 +77,7 @@ import {
 import { orchestrateProvisioning } from "@/lib/provisioning/orchestrate";
 import {
   resolveDeployedVpsSize,
-  resolveVpsSize,
+  resolveHardwarePurchaseSize,
   vpsSizeFromHostingerPlan,
   type VpsSize
 } from "@/lib/vps/size";
@@ -89,6 +89,7 @@ import {
   createSubscription,
   getSubscription,
   getSubscriptionByStripeSubscriptionId,
+  listSubscriptionTiersForBusiness,
   isCanceledInGrace,
   isCommitmentElapsed,
   stripeSubscriptionPeriodCache,
@@ -130,6 +131,44 @@ import {
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+type HardwareTier = "starter" | "standard" | "enterprise";
+
+/**
+ * Size to buy for a tier change or a resubscribe, plus the tier history
+ * that decision used. A history read failure keeps the tier being left, so
+ * a paid checkout still sizes the immediate transition. The renewal sweep
+ * reads the same table on its own run.
+ */
+async function hardwareTargetForTierChange(input: {
+  businessId: string;
+  tier: HardwareTier;
+  leavingTier: HardwareTier;
+  vpsSizePin: string | null | undefined;
+  vpsSizeOverride: string | null | undefined;
+  hasLiveBox: boolean;
+}): Promise<{ purchaseSize: VpsSize; priorTiers: HardwareTier[] }> {
+  let recordedTiers: HardwareTier[] = [];
+  try {
+    recordedTiers = await listSubscriptionTiersForBusiness(input.businessId);
+  } catch (err) {
+    logger.warn("hardware purchase: subscription tier history unreadable", {
+      businessId: input.businessId,
+      error: errorMessage(err)
+    });
+  }
+  const priorTiers = Array.from(new Set([input.leavingTier, ...recordedTiers]));
+  return {
+    priorTiers,
+    purchaseSize: resolveHardwarePurchaseSize({
+      tier: input.tier,
+      deployedPin: input.vpsSizePin ?? null,
+      override: input.vpsSizeOverride ?? null,
+      priorTiers,
+      hasLiveBox: input.hasLiveBox
+    })
+  };
 }
 
 function checkoutObjectId<T extends { id?: string }>(value: string | T | null | undefined): string | null {
@@ -533,10 +572,20 @@ export async function runChangePlanFromCheckout(
       }
     }
   }
+  const { purchaseSize, priorTiers } = await hardwareTargetForTierChange({
+    businessId,
+    tier,
+    leavingTier: oldSub.tier,
+    vpsSizePin: business.vps_size ?? null,
+    vpsSizeOverride: business.vps_size_override ?? null,
+    hasLiveBox: oldVmId !== null
+  });
   const migrateVps = shouldMigrateHardwareForPlanChange({
     oldTier: oldSub.tier,
     newTier: tier,
     vpsSizePin: business.vps_size ?? null,
+    vpsSizeOverride: business.vps_size_override ?? null,
+    priorTiers,
     termAlignment,
     expiresAt: oldExpiresAt,
     hasLiveBox: oldVmId !== null
@@ -576,11 +625,11 @@ export async function runChangePlanFromCheckout(
       toTier: tier,
       billingPeriod,
       oldVirtualMachineId: oldVmId,
-      // Old box: deployed-size resolution (null pin on a legacy box = the
-      // historical default it was actually provisioned on). New box: the
-      // forward-looking default for the target tier under the same pin.
+      // Old box: deployed size (the pin, or the legacy null-pin size).
+      // New box: the purchase size, so a leftover pin from the previous
+      // plan is not bought again.
       fromHardware: resolveDeployedVpsSize(oldSub.tier, business.vps_size ?? null),
-      toHardware: resolveVpsSize(tier, business.vps_size ?? null)
+      toHardware: purchaseSize
     });
   }
 
@@ -638,9 +687,10 @@ export async function runChangePlanFromCheckout(
       newProv = await orchestrateProvisioning({
         businessId,
         tier,
-        // Hardware pin survives tier changes: an operator-set vps_size keeps
-        // the business on that box size; null keeps the tier default.
-        vpsSize: business.vps_size ?? null,
+        // The size to buy, not the deployed record. A Standard kvm2 pin on
+        // a Starter purchase is a leftover and resolves to kvm1. An operator
+        // override still wins.
+        vpsSize: purchaseSize,
         billingPeriod,
         // Buy at the customer's committed Hostinger term (biennial → 2-year
         // SKU, annual → 1-year) ONLY on a term-alignment migration, where
@@ -1207,12 +1257,22 @@ export async function runResubscribeFromCheckout(
     }
   }
 
+  const oldVmRaw = business.hostinger_vps_id;
+  const resubscribeHasBox = typeof oldVmRaw === "string" && /^\d+$/.test(oldVmRaw);
+  const { purchaseSize } = await hardwareTargetForTierChange({
+    businessId,
+    tier,
+    leavingTier: oldSub.tier,
+    vpsSizePin: business.vps_size ?? null,
+    vpsSizeOverride: business.vps_size_override ?? null,
+    hasLiveBox: resubscribeHasBox
+  });
   let newProv: Awaited<ReturnType<typeof orchestrateProvisioning>>;
   try {
     newProv = await orchestrateProvisioning({
       businessId,
       tier,
-      vpsSize: business.vps_size ?? null,
+      vpsSize: purchaseSize,
       // Term-aware purchase: a resubscriber committing to a term contract
       // funds a term-priced Hostinger box, same as a fresh signup.
       billingPeriod,

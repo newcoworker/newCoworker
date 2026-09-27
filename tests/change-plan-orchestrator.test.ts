@@ -25,13 +25,15 @@ const {
   getSubscriptionByStripeSubscriptionIdMock,
   createSubscriptionMock,
   updateSubscriptionMock,
-  updateSubscriptionIfNotWipedMock
+  updateSubscriptionIfNotWipedMock,
+  listSubscriptionTiersForBusinessMock
 } = vi.hoisted(() => ({
   getSubscriptionMock: vi.fn(),
   getSubscriptionByStripeSubscriptionIdMock: vi.fn(),
   createSubscriptionMock: vi.fn(),
   updateSubscriptionMock: vi.fn(),
-  updateSubscriptionIfNotWipedMock: vi.fn()
+  updateSubscriptionIfNotWipedMock: vi.fn(),
+  listSubscriptionTiersForBusinessMock: vi.fn()
 }));
 
 const {
@@ -120,6 +122,7 @@ vi.mock("@/lib/db/subscriptions", async (importOriginal) => {
     createSubscription: createSubscriptionMock,
     updateSubscription: updateSubscriptionMock,
     updateSubscriptionIfNotWiped: updateSubscriptionIfNotWipedMock,
+    listSubscriptionTiersForBusiness: listSubscriptionTiersForBusinessMock,
     stripeSubscriptionPeriodCache: vi.fn().mockReturnValue({})
   };
 });
@@ -329,6 +332,7 @@ beforeEach(() => {
   // id yet, so the idempotency guard is a no-op for the existing
   // suite. Tests covering re-delivery override this explicitly.
   getSubscriptionByStripeSubscriptionIdMock.mockResolvedValue(null);
+  listSubscriptionTiersForBusinessMock.mockResolvedValue([]);
   upsertCustomerProfileMock.mockResolvedValue("prof-1");
   // Term alignment is gated on the customer's 30-day money-back window being
   // CLOSED, so the default fixture is a long-standing customer. Tests that
@@ -622,7 +626,7 @@ describe("runChangePlanFromCheckout", () => {
   });
 
   describe("old-VPS pool return (fleet economics Phase B)", () => {
-    it("kvm2-pinned Standard → Starter keeps the live box (KIN, same hardware)", async () => {
+    it("prepaid kvm2-pinned Standard to Starter keeps the live box until lapse (KIN)", async () => {
       getBusinessMock.mockResolvedValue({
         id: "biz-1",
         owner_email: "owner@example.com",
@@ -1992,6 +1996,77 @@ describe("runChangePlanFromCheckout", () => {
     expect(releaseVpsToPoolMock).not.toHaveBeenCalled();
     expect(updateBusinessEntitlementTierMock).toHaveBeenCalledWith("biz-1", "starter");
   });
+
+  it("provisions kvm1 when a lapsed Standard kvm2 pin downgrades to Starter", async () => {
+    getBusinessMock.mockResolvedValue({
+      id: "biz-1",
+      owner_email: "owner@example.com",
+      hostinger_vps_id: "1001",
+      customer_profile_id: "prof-1",
+      status: "online",
+      tier: "standard",
+      vps_size: "kvm2"
+    });
+    getSubscriptionMock.mockResolvedValue({
+      id: "sub-row-old",
+      business_id: "biz-1",
+      stripe_subscription_id: "sub_old",
+      hostinger_billing_subscription_id: "billing_old",
+      customer_profile_id: "prof-1",
+      tier: "standard",
+      billing_period: "monthly",
+      status: "active",
+      created_at: "2026-01-01T00:00:00.000Z",
+      cancel_at_period_end: false
+    });
+    listSubscriptionTiersForBusinessMock.mockResolvedValue(["standard"]);
+    mockBoxLapsed();
+
+    await runChangePlanFromCheckout(starterMonthlySession(), "evt_lapsed_leftover_kvm2");
+
+    expect(orchestrateProvisioningMock).toHaveBeenCalledWith(
+      expect.objectContaining({ tier: "starter", vpsSize: "kvm1" })
+    );
+    expect(sendOpsPlanChangeEmailMock).toHaveBeenCalledWith(
+      expect.objectContaining({ fromHardware: "kvm2", toHardware: "kvm1" })
+    );
+  });
+
+  it("still sizes the immediate downgrade from the tier being left when history cannot be read", async () => {
+    getBusinessMock.mockResolvedValue({
+      id: "biz-1",
+      owner_email: "owner@example.com",
+      hostinger_vps_id: "1001",
+      customer_profile_id: "prof-1",
+      status: "online",
+      tier: "standard",
+      vps_size: "kvm2"
+    });
+    getSubscriptionMock.mockResolvedValue({
+      id: "sub-row-old",
+      business_id: "biz-1",
+      stripe_subscription_id: "sub_old",
+      hostinger_billing_subscription_id: "billing_old",
+      customer_profile_id: "prof-1",
+      tier: "standard",
+      billing_period: "monthly",
+      status: "active",
+      created_at: "2026-01-01T00:00:00.000Z",
+      cancel_at_period_end: false
+    });
+    listSubscriptionTiersForBusinessMock.mockRejectedValue(new Error("db down"));
+    mockBoxLapsed();
+
+    await runChangePlanFromCheckout(starterMonthlySession(), "evt_lapsed_history_down");
+
+    expect(orchestrateProvisioningMock).toHaveBeenCalledWith(
+      expect.objectContaining({ tier: "starter", vpsSize: "kvm1" })
+    );
+    expect(logger.warn).toHaveBeenCalledWith(
+      "hardware purchase: subscription tier history unreadable",
+      expect.objectContaining({ businessId: "biz-1", error: "db down" })
+    );
+  });
 });
 
 describe("runResubscribeFromCheckout", () => {
@@ -2026,7 +2101,8 @@ describe("runResubscribeFromCheckout", () => {
     expect(orchestrateProvisioningMock).toHaveBeenCalledWith({
       businessId: "biz-1",
       tier: "standard",
-      vpsSize: null,
+      // Null pin, live box, leaving Starter: the new Standard default.
+      vpsSize: "kvm2",
       // Term-aware purchase: the resubscriber's annual contract funds a
       // 1-year Hostinger box instead of the pricier monthly SKU.
       billingPeriod: "annual",

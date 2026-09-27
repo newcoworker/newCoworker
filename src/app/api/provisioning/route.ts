@@ -2,6 +2,10 @@ import { requireAdmin } from "@/lib/auth";
 import { orchestrateProvisioning } from "@/lib/provisioning/orchestrate";
 import { getBusiness } from "@/lib/db/businesses";
 import { getSubscription } from "@/lib/db/subscriptions";
+import {
+  hostingerIdIsLiveBox,
+  resolvePurchaseSizeForBusiness
+} from "@/lib/vps/hardware-purchase";
 import { successResponse, errorResponse, handleRouteError } from "@/lib/api-response";
 import { z } from "zod";
 
@@ -23,10 +27,18 @@ export async function POST(request: Request) {
     // tenant's committed contract term rather than always monthly.
     const subscription = await getSubscription(body.businessId);
 
+    const vpsSize = await resolvePurchaseSizeForBusiness({
+      businessId: business.id,
+      tier: business.tier,
+      deployedPin: business.vps_size ?? null,
+      override: business.vps_size_override ?? null,
+      hasLiveBox: hostingerIdIsLiveBox(business.hostinger_vps_id)
+    });
+
     const result = await orchestrateProvisioning({
       businessId: body.businessId,
       tier: business.tier,
-      vpsSize: business.vps_size ?? null,
+      vpsSize,
       billingPeriod: subscription?.billing_period ?? null,
       ownerEmail: body.ownerEmail ?? business.owner_email,
       ownerPhone: body.ownerPhone
