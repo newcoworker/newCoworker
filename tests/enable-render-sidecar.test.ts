@@ -40,10 +40,7 @@ vi.mock("@/lib/logger", () => ({
 }));
 
 import { logger } from "@/lib/logger";
-import {
-  buildRenderSidecarRemoteScript,
-  enableRenderSidecarForUpgrade
-} from "@/lib/vps/enable-render-sidecar";
+import { enableRenderSidecarForUpgrade } from "@/lib/vps/enable-render-sidecar";
 
 const TOKEN = "render-token-value";
 const GATEWAY = "gateway-token-value";
@@ -74,21 +71,6 @@ afterEach(() => {
   delete process.env.AIFLOW_RENDER_TOKEN;
   delete process.env.NEXT_PUBLIC_APP_URL;
   delete process.env.APP_BASE_URL;
-});
-
-describe("buildRenderSidecarRemoteScript", () => {
-  it("uses the checkout already on the box and single-quotes secrets", () => {
-    const script = buildRenderSidecarRemoteScript({
-      renderToken: "tok'en",
-      platformUrl: "https://app.example.com",
-      gatewayToken: GATEWAY
-    });
-    expect(script).not.toMatch(/git fetch/);
-    expect(script).toContain("/opt/*-repo");
-    expect(script).toContain("docker compose up -d --build --force-recreate");
-    expect(script).toContain("'tok'\\''en'");
-    expect(script).not.toContain("git -C");
-  });
 });
 
 describe("enableRenderSidecarForUpgrade", () => {
@@ -240,6 +222,22 @@ describe("enableRenderSidecarForUpgrade", () => {
     });
     expect(result).toEqual({ ok: false, reason: "remote_failed" });
     expect(sshMock.mock.calls[0][1].stdin).toContain("https://fallback.example.com");
+  });
+
+  it("single-quotes a token that contains a quote and does not git fetch", async () => {
+    process.env.AIFLOW_RENDER_TOKEN = "tok'en";
+    const result = await enableRenderSidecarForUpgrade({
+      businessId: "biz-1",
+      vmId: 1001,
+      servingSize: "kvm2"
+    });
+    expect(result).toEqual({ ok: true });
+    const stdin = sshMock.mock.calls[0][1].stdin as string;
+    expect(stdin).not.toMatch(/git fetch/);
+    expect(stdin).toContain("/opt/*-repo");
+    expect(stdin).toContain("docker compose up -d --build --force-recreate");
+    expect(stdin).toContain("'tok'\\''en'");
+    expect(stdin).not.toContain("git -C");
   });
 
   it("installs from the on-box repo when the tunnel and ssh succeed", async () => {

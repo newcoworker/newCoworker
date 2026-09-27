@@ -10,7 +10,6 @@ import {
   planChangeCheckoutHardwareQuery,
   planChangeConfirmPreview,
   planChangeReturnBannerKey,
-  planChangeSuccessBannerKey,
   showServerPrepaidLine,
   STARTER_DOWNGRADE_KEEP_CATALOG_KEYS,
   STARTER_DOWNGRADE_KEEP_IDS,
@@ -296,22 +295,6 @@ describe("confirm catalog honesty", () => {
   });
 });
 
-describe("planChangeSuccessBannerKey", () => {
-  it("names the paid-through day when the live box still has prepaid time", () => {
-    expect(planChangeSuccessBannerKey(FUTURE_EXPIRY, NOW_MS)).toBe("planChangedKeepDated");
-  });
-
-  it("uses generic keep copy when expiry is unknown", () => {
-    expect(planChangeSuccessBannerKey(null, NOW_MS)).toBe("planChangedKeepGeneric");
-    expect(planChangeSuccessBannerKey("not-a-date", NOW_MS)).toBe("planChangedKeepGeneric");
-    expect(planChangeSuccessBannerKey("", NOW_MS)).toBe("planChangedKeepGeneric");
-  });
-
-  it("uses migrate copy when the box is at or past expiry", () => {
-    expect(planChangeSuccessBannerKey(PAST_EXPIRY, NOW_MS)).toBe("planChangedMigrate");
-  });
-});
-
 describe("planChangeReturnBannerKey", () => {
   it("uses the checkout hardware flag when the move happens now", () => {
     expect(planChangeReturnBannerKey("now", FUTURE_EXPIRY, NOW_MS)).toBe("planChangedMigrateNow");
@@ -320,6 +303,9 @@ describe("planChangeReturnBannerKey", () => {
   it("follows expiry when the checkout said the box stays", () => {
     expect(planChangeReturnBannerKey("later", FUTURE_EXPIRY, NOW_MS)).toBe("planChangedKeepDated");
     expect(planChangeReturnBannerKey(undefined, PAST_EXPIRY, NOW_MS)).toBe("planChangedMigrate");
+    expect(planChangeReturnBannerKey("later", null, NOW_MS)).toBe("planChangedKeepGeneric");
+    expect(planChangeReturnBannerKey("later", "not-a-date", NOW_MS)).toBe("planChangedKeepGeneric");
+    expect(planChangeReturnBannerKey("later", "", NOW_MS)).toBe("planChangedKeepGeneric");
   });
 });
 

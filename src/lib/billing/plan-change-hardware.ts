@@ -42,7 +42,7 @@ export function boxHasPaidTimeLeft(
 }
 
 /** kvm2 and larger hold the Standard stack. kvm1 does not. */
-export function boxCanRunStandardStack(size: VpsSize): boolean {
+function boxCanRunStandardStack(size: VpsSize): boolean {
   return size !== "kvm1";
 }
 

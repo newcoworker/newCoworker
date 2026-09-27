@@ -36,7 +36,7 @@ function bashSingleQuote(value: string): string {
  * only when it is missing, rsync the sidecar, and rebuild that container.
  * Secrets are single-quoted. The script does not print them.
  */
-export function buildRenderSidecarRemoteScript(input: {
+function buildRenderSidecarRemoteScript(input: {
   renderToken: string;
   platformUrl: string;
   gatewayToken: string;

@@ -5,12 +5,11 @@ vi.mock("@/lib/supabase/server", () => ({
 }));
 
 import {
-  BROWSE_ACTION_HARDWARE_MESSAGE,
   BROWSE_ACTION_UPGRADE_MESSAGE,
-  browseActionAllowedForBusiness,
-  browseActionAllowedForTier,
-  browseActionRefusal
+  browseActionRefusal,
+  browseActionRefusalForBusiness
 } from "@/lib/plans/browse-action";
+import { BROWSE_ACTION_HARDWARE_MESSAGE } from "../../supabase/functions/_shared/browse_action_tier";
 import {
   collectBrowseActionSteps,
   flowStepsIncludeBrowseAction,
@@ -36,13 +35,6 @@ beforeEach(() => {
 });
 
 describe("browse_action tier gate", () => {
-  it("allows standard and enterprise only", () => {
-    expect(browseActionAllowedForTier("standard")).toBe(true);
-    expect(browseActionAllowedForTier("enterprise")).toBe(true);
-    expect(browseActionAllowedForTier("starter")).toBe(false);
-    expect(browseActionAllowedForTier(null)).toBe(false);
-  });
-
   it("exposes an upgrade message naming the Standard plan", () => {
     expect(BROWSE_ACTION_UPGRADE_MESSAGE).toContain("Standard");
   });
@@ -50,46 +42,48 @@ describe("browse_action tier gate", () => {
   it("blocks an explicit kvm1 pin with a hardware message, not the upgrade message", () => {
     expect(browseActionRefusal("standard", "kvm1")).toBe(BROWSE_ACTION_HARDWARE_MESSAGE);
     expect(browseActionRefusal("enterprise", "kvm1")).toBe(BROWSE_ACTION_HARDWARE_MESSAGE);
+    expect(browseActionRefusal("enterprise", "kvm2")).toBeNull();
     expect(browseActionRefusal("standard", "kvm2")).toBeNull();
     expect(browseActionRefusal("standard", null)).toBeNull();
     expect(browseActionRefusal("starter", "kvm1")).toBe(BROWSE_ACTION_UPGRADE_MESSAGE);
+    expect(browseActionRefusal(null, "kvm1")).toBe(BROWSE_ACTION_UPGRADE_MESSAGE);
   });
 
   it("resolves the tier for a business", async () => {
     expect(
-      await browseActionAllowedForBusiness(
+      await browseActionRefusalForBusiness(
         "biz-1",
         makeDb({ data: { tier: "standard" }, error: null })
       )
-    ).toBe(true);
+    ).toBeNull();
     expect(
-      await browseActionAllowedForBusiness(
+      await browseActionRefusalForBusiness(
         "biz-1",
         makeDb({ data: { tier: "starter" }, error: null })
       )
-    ).toBe(false);
+    ).toBe(BROWSE_ACTION_UPGRADE_MESSAGE);
     expect(
-      await browseActionAllowedForBusiness(
+      await browseActionRefusalForBusiness(
         "biz-1",
         makeDb({ data: { tier: "standard", vps_size: "kvm1" }, error: null })
       )
-    ).toBe(false);
+    ).toBe(BROWSE_ACTION_HARDWARE_MESSAGE);
     expect(
-      await browseActionAllowedForBusiness("biz-1", makeDb({ data: null, error: null }))
-    ).toBe(false);
+      await browseActionRefusalForBusiness("biz-1", makeDb({ data: null, error: null }))
+    ).toBe(BROWSE_ACTION_UPGRADE_MESSAGE);
   });
 
   it("creates a service client when none is provided", async () => {
     vi.mocked(createSupabaseServiceClient).mockResolvedValue(
       makeDb({ data: { tier: "enterprise" }, error: null })
     );
-    expect(await browseActionAllowedForBusiness("biz-1")).toBe(true);
+    expect(await browseActionRefusalForBusiness("biz-1")).toBeNull();
   });
 
   it("throws on lookup errors", async () => {
     await expect(
-      browseActionAllowedForBusiness("biz-1", makeDb({ data: null, error: { message: "db down" } }))
-    ).rejects.toThrow("browseActionAllowedForBusiness: db down");
+      browseActionRefusalForBusiness("biz-1", makeDb({ data: null, error: { message: "db down" } }))
+    ).rejects.toThrow("browseActionRefusalForBusiness: db down");
   });
 });
 
@@ -151,7 +145,7 @@ describe("validateBrowseActionSteps", () => {
     expect(issues).toEqual([]);
   });
 
-  it("uses browseActionAllowedForBusiness when no deps are injected", async () => {
+  it("uses the business refusal when no deps are injected", async () => {
     vi.mocked(createSupabaseServiceClient).mockResolvedValue(
       makeDb({ data: { tier: "starter" }, error: null })
     );

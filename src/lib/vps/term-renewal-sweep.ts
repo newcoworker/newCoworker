@@ -268,7 +268,7 @@ type SweepCandidate = {
  * first. Inside a rank, the soonest `nextBillingAt` still wins. A late
  * candidate stays in the list: dropping it would make a miss permanent.
  */
-export function compareRenewalCandidates(
+function compareRenewalCandidates(
   a: SweepCandidate,
   b: SweepCandidate,
   tiersByBusiness: ReadonlyMap<string, readonly ("starter" | "standard" | "enterprise")[]>

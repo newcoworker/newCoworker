@@ -211,7 +211,7 @@ export function formatPlanChangePaidThroughDate(
  * this follows prepaid time: keep-dated when we can name the day, keep
  * generic when expiry is unknown, migrate when the box has already lapsed.
  */
-export function planChangeSuccessBannerKey(
+function planChangeSuccessBannerKey(
   expiresAt: string | null | undefined,
   nowMs: number = Date.now()
 ): PlanChangeSuccessBannerKey {

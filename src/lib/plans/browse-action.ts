@@ -8,18 +8,11 @@
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import {
-  BROWSE_ACTION_HARDWARE_MESSAGE,
   BROWSE_ACTION_UPGRADE_MESSAGE,
-  browseActionAllowedForTier,
   browseActionRefusal
 } from "../../../supabase/functions/_shared/browse_action_tier";
 
-export {
-  BROWSE_ACTION_HARDWARE_MESSAGE,
-  BROWSE_ACTION_UPGRADE_MESSAGE,
-  browseActionAllowedForTier,
-  browseActionRefusal
-};
+export { BROWSE_ACTION_UPGRADE_MESSAGE, browseActionRefusal };
 
 type BrowseBusinessRow = { tier?: string | null; vps_size?: string | null };
 
@@ -33,7 +26,7 @@ async function readBrowseBusiness(
     .select("tier, vps_size")
     .eq("id", businessId)
     .maybeSingle();
-  if (error) throw new Error(`browseActionAllowedForBusiness: ${error.message}`);
+  if (error) throw new Error(`browseActionRefusalForBusiness: ${error.message}`);
   return (data as BrowseBusinessRow | null) ?? null;
 }
 
@@ -43,12 +36,4 @@ export async function browseActionRefusalForBusiness(
 ): Promise<string | null> {
   const row = await readBrowseBusiness(businessId, client);
   return browseActionRefusal(row?.tier, row?.vps_size);
-}
-
-export async function browseActionAllowedForBusiness(
-  businessId: string,
-  client?: Awaited<ReturnType<typeof createSupabaseServiceClient>>
-): Promise<boolean> {
-  const refusal = await browseActionRefusalForBusiness(businessId, client);
-  return refusal === null;
 }
