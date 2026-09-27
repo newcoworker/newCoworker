@@ -5,9 +5,11 @@ vi.mock("@/lib/supabase/server", () => ({
 }));
 
 import {
+  BROWSE_ACTION_HARDWARE_MESSAGE,
   BROWSE_ACTION_UPGRADE_MESSAGE,
   browseActionAllowedForBusiness,
-  browseActionAllowedForTier
+  browseActionAllowedForTier,
+  browseActionRefusal
 } from "@/lib/plans/browse-action";
 import {
   collectBrowseActionSteps,
@@ -45,6 +47,14 @@ describe("browse_action tier gate", () => {
     expect(BROWSE_ACTION_UPGRADE_MESSAGE).toContain("Standard");
   });
 
+  it("blocks an explicit kvm1 pin with a hardware message, not the upgrade message", () => {
+    expect(browseActionRefusal("standard", "kvm1")).toBe(BROWSE_ACTION_HARDWARE_MESSAGE);
+    expect(browseActionRefusal("enterprise", "kvm1")).toBe(BROWSE_ACTION_HARDWARE_MESSAGE);
+    expect(browseActionRefusal("standard", "kvm2")).toBeNull();
+    expect(browseActionRefusal("standard", null)).toBeNull();
+    expect(browseActionRefusal("starter", "kvm1")).toBe(BROWSE_ACTION_UPGRADE_MESSAGE);
+  });
+
   it("resolves the tier for a business", async () => {
     expect(
       await browseActionAllowedForBusiness(
@@ -57,6 +67,15 @@ describe("browse_action tier gate", () => {
         "biz-1",
         makeDb({ data: { tier: "starter" }, error: null })
       )
+    ).toBe(false);
+    expect(
+      await browseActionAllowedForBusiness(
+        "biz-1",
+        makeDb({ data: { tier: "standard", vps_size: "kvm1" }, error: null })
+      )
+    ).toBe(false);
+    expect(
+      await browseActionAllowedForBusiness("biz-1", makeDb({ data: null, error: null }))
     ).toBe(false);
   });
 
@@ -138,6 +157,14 @@ describe("validateBrowseActionSteps", () => {
     );
     const issues = await validateBrowseActionSteps("biz", defWithBrowse);
     expect(issues).toEqual([BROWSE_ACTION_UPGRADE_MESSAGE]);
+  });
+
+  it("returns the hardware message when Standard is still on a kvm1", async () => {
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(
+      makeDb({ data: { tier: "standard", vps_size: "kvm1" }, error: null })
+    );
+    const issues = await validateBrowseActionSteps("biz", defWithBrowse);
+    expect(issues).toEqual([BROWSE_ACTION_HARDWARE_MESSAGE]);
   });
 
   it("detects browse_action nested under a branch for the editor banner", () => {

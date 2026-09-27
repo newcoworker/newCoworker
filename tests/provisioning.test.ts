@@ -2333,6 +2333,33 @@ describe("provisioning/orchestrate", () => {
       );
     });
 
+    it("clamps tenant voice infra to 2 calls when the box being provisioned is a kvm1", async () => {
+      const biz = {
+        name: "Small Box",
+        tier: "standard",
+        phone: null,
+        enterprise_limits: null
+      } as never;
+      vi.mocked(getBusiness).mockResolvedValueOnce(biz);
+      vi.mocked(getTelnyxVoiceRouteForBusiness).mockResolvedValueOnce(null);
+      const tenantVoiceInfra = vi.fn().mockResolvedValue({
+        connectionId: "app-tenant-kvm1",
+        outboundVoiceProfileId: "prof-tenant-kvm1"
+      });
+      await orchestrateProvisioning(
+        { businessId: "biz-kvm1-cap", tier: "standard", vpsSize: "kvm1" },
+        {
+          vpsProvisioner: vi.fn().mockResolvedValue(makeVpsStub("42")),
+          remoteExec: vi.fn().mockResolvedValue(okExec()),
+          didProvisioner: vi.fn().mockResolvedValue({ toE164: "+15550003333" }),
+          tenantVoiceInfra
+        }
+      );
+      expect(tenantVoiceInfra).toHaveBeenCalledWith(
+        expect.objectContaining({ maxConcurrentCalls: 2 })
+      );
+    });
+
     it("degrades to the shared platform app when tenant infra creation fails", async () => {
       vi.mocked(getTelnyxVoiceRouteForBusiness).mockResolvedValueOnce(null);
       const tenantVoiceInfra = vi.fn().mockRejectedValue(new Error("telnyx 502"));

@@ -10,6 +10,10 @@ const { orchestrateProvisioningMock } = vi.hoisted(() => ({
   orchestrateProvisioningMock: vi.fn()
 }));
 
+const { enableRenderSidecarForUpgradeMock } = vi.hoisted(() => ({
+  enableRenderSidecarForUpgradeMock: vi.fn()
+}));
+
 const {
   getBusinessMock,
   setBusinessCustomerProfileMock,
@@ -105,6 +109,10 @@ vi.mock("@/lib/hostinger/data-migration", () => ({
 
 vi.mock("@/lib/provisioning/orchestrate", () => ({
   orchestrateProvisioning: orchestrateProvisioningMock
+}));
+
+vi.mock("@/lib/vps/enable-render-sidecar", () => ({
+  enableRenderSidecarForUpgrade: enableRenderSidecarForUpgradeMock
 }));
 
 vi.mock("@/lib/db/businesses", () => ({
@@ -397,6 +405,7 @@ beforeEach(() => {
     hostingerBillingSubscriptionId: "billing_new",
     deploySucceeded: true
   });
+  enableRenderSidecarForUpgradeMock.mockResolvedValue({ ok: true });
 
   stripeRetrieveMock.mockImplementation(async (id: string) => ({
     id,
@@ -463,6 +472,60 @@ describe("runChangePlanFromCheckout", () => {
     expect(hostingerStopVirtualMachineMock).not.toHaveBeenCalled();
     expect(updateBusinessEntitlementTierMock).toHaveBeenCalledWith("biz-1", "standard");
     expect(getVpsInventoryByVmIdMock).toHaveBeenCalledWith(1001);
+    expect(enableRenderSidecarForUpgradeMock).toHaveBeenCalledWith({
+      businessId: "biz-1",
+      vmId: 1001,
+      servingSize: "kvm2"
+    });
+  });
+
+  it("keeps the plan change when the in-place render install fails or throws", async () => {
+    enableRenderSidecarForUpgradeMock.mockResolvedValueOnce({
+      ok: false,
+      reason: "no_gateway_token"
+    });
+    await runChangePlanFromCheckout(makeSession(), "evt_render_fail");
+    expect(updateBusinessEntitlementTierMock).toHaveBeenCalledWith("biz-1", "standard");
+    expect(orchestrateProvisioningMock).not.toHaveBeenCalled();
+
+    enableRenderSidecarForUpgradeMock.mockRejectedValueOnce(new Error("ssh down"));
+    await runChangePlanFromCheckout(makeSession(), "evt_render_throw");
+    expect(updateBusinessEntitlementTierMock).toHaveBeenCalledWith("biz-1", "standard");
+  });
+
+  it("buys a kvm2 now when a prepaid starter kvm1 upgrades, and pools the old box", async () => {
+    getBusinessMock.mockResolvedValue({
+      id: "biz-1",
+      owner_email: "owner@example.com",
+      hostinger_vps_id: "1001",
+      customer_profile_id: "prof-1",
+      status: "online",
+      vps_size: "kvm1"
+    });
+    await runChangePlanFromCheckout(makeSession(), "evt_kvm1_cutover");
+    expect(orchestrateProvisioningMock).toHaveBeenCalledWith(
+      expect.objectContaining({ tier: "standard", vpsSize: "kvm2" })
+    );
+    expect(sendOpsPlanChangeEmailMock).toHaveBeenCalled();
+    expect(releaseVpsToPoolMock).toHaveBeenCalled();
+    expect(hostingerStopVirtualMachineMock).toHaveBeenCalledWith(1001);
+    expect(enableRenderSidecarForUpgradeMock).not.toHaveBeenCalled();
+  });
+
+  it("does not install the render sidecar when an override keeps the starter kvm1", async () => {
+    getBusinessMock.mockResolvedValue({
+      id: "biz-1",
+      owner_email: "owner@example.com",
+      hostinger_vps_id: "1001",
+      customer_profile_id: "prof-1",
+      status: "online",
+      vps_size: "kvm1",
+      vps_size_override: "kvm1"
+    });
+    await runChangePlanFromCheckout(makeSession(), "evt_kvm1_override_keep");
+    expect(orchestrateProvisioningMock).not.toHaveBeenCalled();
+    expect(enableRenderSidecarForUpgradeMock).not.toHaveBeenCalled();
+    expect(updateBusinessEntitlementTierMock).toHaveBeenCalledWith("biz-1", "standard");
   });
 
   it("Standard → Starter with prepaid time left keeps the kvm8 assigned and only flips tier", async () => {
@@ -473,6 +536,7 @@ describe("runChangePlanFromCheckout", () => {
     expect(hostingerStopVirtualMachineMock).not.toHaveBeenCalled();
     expect(updateBusinessEntitlementTierMock).toHaveBeenCalledWith("biz-1", "starter");
     expect(getVpsInventoryByVmIdMock).toHaveBeenCalledWith(1001);
+    expect(enableRenderSidecarForUpgradeMock).not.toHaveBeenCalled();
     expect(waitForVoiceBridgeHeartbeatMock).toHaveBeenCalledWith(
       expect.objectContaining({ businessId: "biz-1", vpsId: "1001" })
     );

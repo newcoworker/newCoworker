@@ -2430,7 +2430,8 @@ async function runOrchestrator(
               businessName: String(businessRow?.name ?? "Tenant"),
               maxConcurrentCalls: resolveTenantMaxConcurrentCalls(
                 voiceTier,
-                businessRow?.enterprise_limits ?? null
+                businessRow?.enterprise_limits ?? null,
+                vpsSize
               )
             });
             // Persist BOTH ids BEFORE adopting the override: if this write

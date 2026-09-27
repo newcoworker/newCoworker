@@ -18,12 +18,17 @@ bought box. Unknown expiry fails toward keep.
 Rules that must hold on upgrade, downgrade, and same-size moves:
 
 1. `boxHasPaidTimeLeft` / `shouldMigrateHardwareForPlanChange`: a live box
-   with prepaid time is never replaced. Term alignment and size changes wait
-   until lapse (the same `expires_at` signal the pool already uses).
+   with prepaid time is not replaced, except `upgradeNeedsImmediateCutover`.
+   That exception is only an upgrade off a kvm1 onto a size that can run
+   the Standard stack (kvm2 or larger). A downgrade, a same-size move, a
+   Standard kvm2 moving to Enterprise, and an operator override that keeps
+   kvm1 all wait until lapse. Unknown expiry still fails toward keep,
+   except that kvm1 upgrade.
 2. Never `releaseVpsToPool` unless `isReplacementVm` (new id !== old id),
-   inventory `state=assigned` to this business, deploy did not fail, the
-   voice bridge heartbeat is healthy, AND the old box's paid-through is
-   at/past now.
+   inventory `state=assigned` to this business, deploy did not fail, and
+   the voice bridge heartbeat is healthy. The old box's paid-through must
+   also be at/past now, unless `acceptPrepaidRelease` is set. The
+   orchestrator sets that flag only for the immediate kvm1 upgrade.
 3. Write `businesses.tier` via `updateBusinessEntitlementTier` (`.select()`
    read-back) as soon as the new subscription row exists, both directions.
 4. Log `changePlan: complete` only when the tier write landed, a box is
@@ -75,5 +80,28 @@ Rules:
    the old size. The sweep buys the new size at the next renewal. The
    orchestrator pins it only after cutover. A redeploy of a kvm2 box with
    a kvm1 pin would push a no-Ollama profile onto Ollama hardware.
+
+Standard does not run on kvm1. Measured idle of the Standard stack (Ollama
+plus Chromium plus Rowboat) is about 3.6 GB, and a kvm1 is 3.9 GB. Amy
+Laidlaw (`621a5b0d-c2ad-449f-9d74-9d50e7b27fa3`, vm 1863856, kvm2, 2 vCPU,
+about 7940 MiB) is idle (mean load about 0.026, worst sample 1.07 on
+2026-09-24) but the installed stack does not fit a kvm1. Do not move her.
+Do not run a production 10-call load test to re-prove that: the kvm1 call
+reservation is clamped to 2 (`KVM1_PROVEN_CONCURRENT_CALLS`) and browser
+steps on an explicit kvm1 pin are refused with the hardware message.
+
+A same-size Starter image on kvm2 or larger (KIN's starter-deployed kvm2
+is this case) installs the render sidecar in place. It does not buy
+another VM. The install uses the repo already on the box, the existing
+gateway token, and adds the render hostname before SSH. A failure does
+not undo the paid tier flip.
+
+The term-renewal sweep still moves one tenant per run. Resizes sort ahead
+of same-size savings buys, then soonest `nextBillingAt`. A late candidate
+stays in the list.
+
+KIN (`a912aff5-dd87-49fb-ad6a-477acefb66c0`) stays starter, pin kvm2,
+override null, vm 2013952, paid through 2026-10-27. Do not one-shot that
+box. The next sweep, if they are still starter, buys kvm1.
 
 Related: [[project_change_plan_deleted_webhook_ordering]], [[project_orchestrate_input_rebuilt_field_by_field]].

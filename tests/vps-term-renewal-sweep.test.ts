@@ -539,6 +539,84 @@ describe("runTermRenewalSweep", () => {
     expect(deps.getBusiness).toHaveBeenCalledWith(BIZ);
   });
 
+  it("migrates a later tier resize before an earlier same-size renewal", async () => {
+    const later = "22222222-2222-3333-4444-555555555555";
+    const deps = makeDeps({
+      listBusinesses: vi.fn(async () => [
+        biz({ id: BIZ, name: "Sooner same size", hostinger_vps_id: "1800985", tier: "standard", vps_size: "kvm2" }),
+        biz({
+          id: later,
+          name: "Later resize",
+          hostinger_vps_id: "1800999",
+          tier: "starter",
+          vps_size: "kvm2"
+        })
+      ]),
+      listBusinessIdsWithLiveSubscription: vi.fn(async (ids: string[]) => ({
+        stripeBacked: new Set(ids),
+        stripeless: new Set<string>(),
+        cancelAtPeriodEnd: new Set<string>()
+      })),
+      listSubscriptionsByBusinessIds: vi.fn(
+        async () =>
+          new Map([
+            [BIZ, sub()],
+            [later, sub({ id: "sub-later", business_id: later, hostinger_billing_subscription_id: "hbs-later" })]
+          ])
+      ),
+      listSubscriptionTiersByBusinessIds: vi.fn(
+        async () => new Map<string, Array<"starter" | "standard" | "enterprise">>([[later, ["standard", "starter"]]])
+      ),
+      listCatalog: vi.fn(async () => [
+        ...catalogKvm2Biennial(3500, 5000),
+        {
+          id: "hostingercom-vps-kvm1",
+          name: "KVM 1",
+          category: "VPS",
+          prices: [
+            {
+              id: "hostingercom-vps-kvm1-usd-2y",
+              name: "2y",
+              currency: "USD",
+              price: 2000,
+              first_period_price: 1600,
+              period: 2,
+              period_unit: "year"
+            }
+          ]
+        }
+      ]),
+      listBillingSubscriptions: vi.fn(async () => [
+        { id: "hbs-old", status: "active", renewal_price: 5000, next_billing_at: "2026-07-21T00:00:00.000Z" },
+        { id: "hbs-later", status: "active", renewal_price: 5000, next_billing_at: "2026-07-21T18:00:00.000Z" }
+      ]),
+      hostinger: {
+        getVirtualMachine: vi.fn(async (id: number) => ({
+          id,
+          state: "running",
+          plan: "KVM 2",
+          ipv4: [{ id: 1, address: "1.2.3.4" }],
+          subscription_id: id === 1800985 ? "hbs-old" : "hbs-later"
+        })),
+        createSnapshot: vi.fn(async () => ({}) as never),
+        stopVirtualMachine: vi.fn(async () => ({}) as never),
+        listBillingSubscriptions: vi.fn(async () => [] as never),
+        disableBillingAutoRenewal: vi.fn(async () => ({}) as never)
+      },
+      getBusiness: vi.fn(async (id: string) =>
+        id === later
+          ? biz({ id: later, tier: "starter", vps_size: "kvm2", hostinger_vps_id: "1800999" })
+          : biz()
+      )
+    });
+
+    const result = await runTermRenewalSweep(deps, { now: NOW });
+    expect(result.migrated).toBe(1);
+    expect(deps.orchestrateProvisioning).toHaveBeenCalledWith(
+      expect.objectContaining({ businessId: later, tier: "starter", vpsSize: "kvm1" })
+    );
+  });
+
   it("happy path: backup, fresh purchase, restore, pool old box with never_renew", async () => {
     const deps = makeDeps();
     const result = await runTermRenewalSweep(deps, { now: NOW });

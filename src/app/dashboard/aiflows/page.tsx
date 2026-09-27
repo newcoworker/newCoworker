@@ -8,7 +8,7 @@ import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { listAiFlows } from "@/lib/ai-flows/db";
 import { webhooksAllowedForTier } from "@/lib/plans/webhooks";
 import { outboundAiCallsAllowedForTier } from "@/lib/plans/outbound-ai-calls";
-import { browseActionAllowedForTier } from "@/lib/plans/browse-action";
+import { browseActionRefusal } from "@/lib/plans/browse-action";
 import { listDismissedCardKeys } from "@/lib/dashboard/dismissed-cards";
 import { Card } from "@/components/ui/Card";
 import { AiFlowsManager } from "@/components/dashboard/AiFlowsManager";
@@ -34,16 +34,17 @@ export default async function AiFlowsPage({ searchParams }: Props) {
   const activeBusinessId = await resolveActiveBusinessIdForAction(user, "manage_aiflows");
   const { data: businesses } = await db
     .from("businesses")
-    .select("id, business_type, tier")
+    .select("id, business_type, tier, vps_size")
     .in("id", activeBusinessId ? [activeBusinessId] : [])
     .order("created_at", { ascending: false })
     .limit(1);
   const businessId = businesses?.[0]?.id ?? null;
   const businessType = (businesses?.[0]?.business_type as string | null | undefined) ?? null;
   const businessTier = (businesses?.[0]?.tier as string | null | undefined) ?? null;
+  const businessVpsSize = (businesses?.[0]?.vps_size as string | null | undefined) ?? null;
   const webhooksEnabled = webhooksAllowedForTier(businessTier);
   const outboundAiCallsEnabled = outboundAiCallsAllowedForTier(businessTier);
-  const browseActionEnabled = browseActionAllowedForTier(businessTier);
+  const browseActionEnabled = browseActionRefusal(businessTier, businessVpsSize) === null;
 
   const flows = businessId ? await listAiFlows(businessId) : [];
   const tCalendly = await getTranslations("dashboard.calendlyReauth");

@@ -7,7 +7,9 @@ import {
   entitlementBillingMismatch,
   formatPlanChangePaidThroughDate,
   parseablePaidThroughIso,
+  planChangeCheckoutHardwareQuery,
   planChangeConfirmPreview,
+  planChangeReturnBannerKey,
   planChangeSuccessBannerKey,
   showServerPrepaidLine,
   STARTER_DOWNGRADE_KEEP_CATALOG_KEYS,
@@ -53,6 +55,18 @@ describe("planChangeConfirmPreview hardware key", () => {
         nowMs: NOW_MS
       }).hardwareKey
     ).toBe("confirmKeepDated");
+  });
+
+  it("moves a prepaid starter kvm1 onto the larger server now", () => {
+    expect(
+      planChangeConfirmPreview({
+        currentTier: "starter",
+        selectedTier: "standard",
+        vpsSizePin: "kvm1",
+        expiresAt: FUTURE_EXPIRY,
+        nowMs: NOW_MS
+      }).hardwareKey
+    ).toBe("confirmMigrateNow");
   });
 
   it("migrates a lapsed unpinned Standard kvm8 box down to Starter", () => {
@@ -268,7 +282,8 @@ describe("confirm catalog honesty", () => {
       "confirmKeepDated",
       "confirmKeepGeneric",
       "confirmKeepSameHardware",
-      "confirmMigrate"
+      "confirmMigrate",
+      "confirmMigrateNow"
     ] as const) {
       expect(catalog[key]).not.toMatch(/plan and features change now/i);
       expect(catalog[key]).not.toMatch(/until the end of your (current )?period/i);
@@ -294,6 +309,53 @@ describe("planChangeSuccessBannerKey", () => {
 
   it("uses migrate copy when the box is at or past expiry", () => {
     expect(planChangeSuccessBannerKey(PAST_EXPIRY, NOW_MS)).toBe("planChangedMigrate");
+  });
+});
+
+describe("planChangeReturnBannerKey", () => {
+  it("uses the checkout hardware flag when the move happens now", () => {
+    expect(planChangeReturnBannerKey("now", FUTURE_EXPIRY, NOW_MS)).toBe("planChangedMigrateNow");
+  });
+
+  it("follows expiry when the checkout said the box stays", () => {
+    expect(planChangeReturnBannerKey("later", FUTURE_EXPIRY, NOW_MS)).toBe("planChangedKeepDated");
+    expect(planChangeReturnBannerKey(undefined, PAST_EXPIRY, NOW_MS)).toBe("planChangedMigrate");
+  });
+});
+
+describe("planChangeCheckoutHardwareQuery", () => {
+  it("says now for a prepaid starter kvm1 upgrade and for a missing box", () => {
+    expect(
+      planChangeCheckoutHardwareQuery({
+        oldTier: "starter",
+        newTier: "standard",
+        vpsSizePin: "kvm1",
+        expiresAt: FUTURE_EXPIRY,
+        hasLiveBox: true,
+        nowMs: NOW_MS
+      })
+    ).toBe("now");
+    expect(
+      planChangeCheckoutHardwareQuery({
+        oldTier: "starter",
+        newTier: "standard",
+        hasLiveBox: false,
+        nowMs: NOW_MS
+      })
+    ).toBe("now");
+  });
+
+  it("says later while a kvm2 starter box still has prepaid time", () => {
+    expect(
+      planChangeCheckoutHardwareQuery({
+        oldTier: "starter",
+        newTier: "standard",
+        vpsSizePin: "kvm2",
+        expiresAt: FUTURE_EXPIRY,
+        hasLiveBox: true,
+        nowMs: NOW_MS
+      })
+    ).toBe("later");
   });
 });
 

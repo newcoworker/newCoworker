@@ -16,6 +16,22 @@
  */
 export const TENANT_OUTBOUND_DIAL_HEADROOM_DEFAULT = 3;
 
+/**
+ * A kvm1 was load-proven to 2 simultaneous calls. The Standard plan allows
+ * 10, and that number is the kvm2 result. A kvm1 must not accept the plan
+ * cap while it is still the machine answering the phone.
+ */
+export const KVM1_PROVEN_CONCURRENT_CALLS = 2;
+
+/** Leave every size except kvm1 on the plan cap. */
+export function clampConcurrentCallsToHardware(
+  concurrent: number,
+  vpsSize: string | null | undefined
+): number {
+  if (vpsSize === "kvm1") return Math.min(concurrent, KVM1_PROVEN_CONCURRENT_CALLS);
+  return concurrent;
+}
+
 export const VOICE_RES_LIMITS = {
   starter: {
     // 10 → 25 min in the Jul 2026 starter rebalance: voice is the cheapest

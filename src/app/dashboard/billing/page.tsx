@@ -90,7 +90,7 @@ import { getVpsInventoryByVmId } from "@/lib/db/vps-inventory";
 import {
   formatPlanChangePaidThroughDate,
   parseablePaidThroughIso,
-  planChangeSuccessBannerKey,
+  planChangeReturnBannerKey,
   showServerPrepaidLine
 } from "@/lib/billing/plan-change-copy";
 
@@ -99,6 +99,7 @@ export const dynamic = "force-dynamic";
 type SearchParams = {
   bonus?: string;
   planChanged?: string;
+  hardware?: string;
   reactivated?: string;
   whiteGlove?: string;
   prioritySupport?: string;
@@ -346,7 +347,10 @@ export default async function BillingPage(props: {
 
   const planChangedBanner = (() => {
     if (searchParams.planChanged !== "1") return null;
-    const key = planChangeSuccessBannerKey(boxExpiresAt);
+    const key = planChangeReturnBannerKey(searchParams.hardware, boxExpiresAt);
+    if (key === "planChangedMigrateNow") {
+      return { kind: "ok" as const, text: t("planChangedMigrateNow") };
+    }
     if (key === "planChangedKeepDated") {
       const iso = parseablePaidThroughIso(boxExpiresAt);
       const date = iso ? formatPlanChangePaidThroughDate(iso, locale) : null;

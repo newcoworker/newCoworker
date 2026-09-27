@@ -235,7 +235,7 @@ import {
   localYearIn
 } from "../_shared/ai_flows/birthday.ts";
 import { outboundAiCallsAllowedForTier } from "../_shared/outbound_ai_call_tier.ts";
-import { browseActionAllowedForTier, BROWSE_ACTION_UPGRADE_MESSAGE } from "../_shared/browse_action_tier.ts";
+import { browseActionRefusal } from "../_shared/browse_action_tier.ts";
 import { scheduleDue, type ScheduleConfig } from "../_shared/ai_flows/schedule.ts";
 import {
   capMicrosForTier,
@@ -4381,14 +4381,16 @@ async function browseActionStepAttempt(
   {
     const { data: bizRow, error: bizErr } = await supabase
       .from("businesses")
-      .select("tier")
+      .select("tier, vps_size")
       .eq("id", run.business_id)
       .maybeSingle();
     if (bizErr) {
       return { kind: "fail", error: `browse_action: tier lookup failed (${bizErr.message})` };
     }
-    if (!browseActionAllowedForTier((bizRow as { tier?: string } | null)?.tier)) {
-      return { kind: "fail", error: `browse_action: ${BROWSE_ACTION_UPGRADE_MESSAGE}` };
+    const browseRow = bizRow as { tier?: string | null; vps_size?: string | null } | null;
+    const browseRefusal = browseActionRefusal(browseRow?.tier, browseRow?.vps_size);
+    if (browseRefusal) {
+      return { kind: "fail", error: `browse_action: ${browseRefusal}` };
     }
   }
 

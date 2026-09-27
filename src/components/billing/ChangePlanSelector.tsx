@@ -195,6 +195,7 @@ export function ChangePlanSelector({
     if (key === "confirmKeepGeneric") return t("confirmKeepGeneric");
     if (key === "confirmKeepSameHardware") return t("confirmKeepSameHardware");
     if (key === "confirmMigrate") return t("confirmMigrate");
+    if (key === "confirmMigrateNow") return t("confirmMigrateNow");
     return t("confirmSameTier");
   }
 

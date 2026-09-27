@@ -21,8 +21,7 @@ import {
   type DemoSuggestFailure
 } from "@/lib/ai-flows/demo-suggest";
 import {
-  BROWSE_ACTION_UPGRADE_MESSAGE,
-  browseActionAllowedForBusiness
+  browseActionRefusalForBusiness
 } from "@/lib/plans/browse-action";
 
 const bodySchema = z.object({
@@ -57,8 +56,9 @@ export async function POST(request: Request) {
     const body = bodySchema.parse(await request.json());
     if (!user.isAdmin) await requireBusinessRole(body.businessId, "manage_aiflows");
 
-    if (!(await browseActionAllowedForBusiness(body.businessId))) {
-      return errorResponse("VALIDATION_ERROR", BROWSE_ACTION_UPGRADE_MESSAGE);
+    const browseRefusal = await browseActionRefusalForBusiness(body.businessId);
+    if (browseRefusal) {
+      return errorResponse("VALIDATION_ERROR", browseRefusal);
     }
 
     const result = await suggestDemoRefinements({
