@@ -2495,8 +2495,7 @@ serve(async (req: Request) => {
         businessId: job.business_id,
         textUnits: replyUnits,
         destinationE164: fromE164,
-        rpc: (fn, args) =>
-          supabase.rpc(fn, args) as Promise<{ data: unknown; error: { message: string } | null }>,
+        rpc: (fn, args) => supabase.rpc(fn, args),
         appUrl: Deno.env.get("NEXT_PUBLIC_APP_URL") ?? "",
         bearer: Deno.env.get("INTERNAL_CRON_SECRET") ?? ""
       });
