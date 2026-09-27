@@ -632,7 +632,7 @@ describe("sendTelnyxSms meterBusinessId (atomic reserve)", () => {
           { apiKey: "k", messagingProfileId: "p" },
           "+15550001111",
           "Hi",
-          { fetchImpl: fetchMock as typeof fetch, meterBusinessId: "biz-1" }
+          { fetchImpl: fetchMock as unknown as typeof fetch, meterBusinessId: "biz-1" }
         )
       ).resolves.toEqual({ id: "msg_recovered", channel: "sms" });
       expect(rpc).not.toHaveBeenCalledWith("mark_usage_cap_alert", expect.anything());
