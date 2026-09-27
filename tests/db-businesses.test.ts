@@ -29,6 +29,7 @@ import {
   setLeadAutoAssign,
   setNeedsHumanTeamFirst,
   updateBusinessVpsSize,
+  updateBusinessVpsSizeOverride,
   updateBusinessEntitlementTier,
   updateBusinessWebsiteUrl,
   updateEnterpriseLimits
@@ -1060,6 +1061,66 @@ describe("db/businesses", () => {
 
     await expect(updateBusinessVpsSize("uuid-biz-1", "kvm8")).rejects.toThrow(
       "updateBusinessVpsSize"
+    );
+  });
+
+  it("updateBusinessVpsSizeOverride writes the choice and read-backs it, including a clear", async () => {
+    const db = mockDb({
+      maybeSingle: vi.fn().mockResolvedValue({
+        data: { id: "uuid-biz-1", vps_size_override: "kvm4" },
+        error: null
+      })
+    });
+    await updateBusinessVpsSizeOverride("uuid-biz-1", "kvm4", db as never);
+    expect(db.update).toHaveBeenCalledWith({ vps_size_override: "kvm4" });
+
+    const cleared = mockDb({
+      maybeSingle: vi.fn().mockResolvedValue({
+        data: { id: "uuid-biz-1", vps_size_override: null },
+        error: null
+      })
+    });
+    await updateBusinessVpsSizeOverride("uuid-biz-1", null, cleared as never);
+    expect(cleared.update).toHaveBeenCalledWith({ vps_size_override: null });
+
+    const viaService = mockDb({
+      maybeSingle: vi.fn().mockResolvedValue({
+        data: { id: "uuid-biz-1", vps_size_override: "kvm2" },
+        error: null
+      })
+    });
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(viaService as never);
+    await updateBusinessVpsSizeOverride("uuid-biz-1", "kvm2");
+    expect(viaService.update).toHaveBeenCalledWith({ vps_size_override: "kvm2" });
+  });
+
+  it("updateBusinessVpsSizeOverride throws when Supabase reports an error", async () => {
+    const db = mockDb({
+      maybeSingle: vi.fn().mockResolvedValue({ data: null, error: { message: "fail" } })
+    });
+    await expect(updateBusinessVpsSizeOverride("uuid-biz-1", "kvm2", db as never)).rejects.toThrow(
+      "updateBusinessVpsSizeOverride: fail"
+    );
+  });
+
+  it("updateBusinessVpsSizeOverride throws when the update matches zero rows", async () => {
+    const db = mockDb({
+      maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null })
+    });
+    await expect(updateBusinessVpsSizeOverride("uuid-biz-1", "kvm2", db as never)).rejects.toThrow(
+      "no row written"
+    );
+  });
+
+  it("updateBusinessVpsSizeOverride throws when the read-back does not match", async () => {
+    const db = mockDb({
+      maybeSingle: vi.fn().mockResolvedValue({
+        data: { id: "uuid-biz-1", vps_size_override: "kvm1" },
+        error: null
+      })
+    });
+    await expect(updateBusinessVpsSizeOverride("uuid-biz-1", "kvm2", db as never)).rejects.toThrow(
+      "read-back kvm1 !== kvm2"
     );
   });
 

@@ -348,6 +348,62 @@ export async function listSubscriptionsByBusinessIds(
   return map;
 }
 
+const SUBSCRIPTION_TIER_PAGE = 1000;
+
+function isSubscriptionTier(value: unknown): value is SubscriptionRow["tier"] {
+  return value === "starter" || value === "standard" || value === "enterprise";
+}
+
+/**
+ * Every subscription tier per business, including canceled rows.
+ *
+ * `listSubscriptionsByBusinessIds` keeps only the newest row. Hardware
+ * purchase sizing needs the older plans too: a kvm2 pin on a Starter is the
+ * Standard default when a Standard row exists, and the current plan's
+ * default otherwise. Pages past the 1000-row response cap so a full history
+ * cannot be silently truncated into the wrong size.
+ */
+export async function listSubscriptionTiersByBusinessIds(
+  businessIds: string[],
+  client?: SupabaseClient,
+  pageSize: number = SUBSCRIPTION_TIER_PAGE
+): Promise<Map<string, SubscriptionRow["tier"][]>> {
+  const map = new Map<string, Set<SubscriptionRow["tier"]>>();
+  if (businessIds.length === 0) return new Map();
+  const db = client ?? (await createSupabaseServiceClient());
+  const size = pageSize > 0 ? pageSize : SUBSCRIPTION_TIER_PAGE;
+  let from = 0;
+  for (;;) {
+    const { data, error } = await db
+      .from("subscriptions")
+      .select("business_id, tier")
+      .in("business_id", businessIds)
+      .range(from, from + size - 1);
+    if (error) throw new Error(`listSubscriptionTiersByBusinessIds: ${error.message}`);
+    const rows = (data ?? []) as Array<{ business_id: string; tier: unknown }>;
+    for (const row of rows) {
+      if (!isSubscriptionTier(row.tier)) continue;
+      const have = map.get(row.business_id) ?? new Set<SubscriptionRow["tier"]>();
+      have.add(row.tier);
+      map.set(row.business_id, have);
+    }
+    if (rows.length < size) break;
+    from += size;
+  }
+  const out = new Map<string, SubscriptionRow["tier"][]>();
+  for (const [id, tiers] of map) out.set(id, [...tiers]);
+  return out;
+}
+
+/** Subscription tiers for one business. Empty when they have no rows. */
+export async function listSubscriptionTiersForBusiness(
+  businessId: string,
+  client?: SupabaseClient
+): Promise<SubscriptionRow["tier"][]> {
+  const map = await listSubscriptionTiersByBusinessIds([businessId], client);
+  return map.get(businessId) ?? [];
+}
+
 /**
  * EVERY subscription row across all businesses, newest first, history
  * included (older canceled rows under a resubscribe, wiped rows). Powers the

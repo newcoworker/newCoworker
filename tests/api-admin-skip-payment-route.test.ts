@@ -12,7 +12,8 @@ vi.mock("@/lib/db/subscriptions", () => ({
   getSubscription: vi.fn(),
   createSubscription: vi.fn(),
   updateSubscription: vi.fn(),
-  cancelUnpaidPendingSiblings: vi.fn().mockResolvedValue(0)
+  cancelUnpaidPendingSiblings: vi.fn().mockResolvedValue(0),
+  listSubscriptionTiersForBusiness: vi.fn()
 }));
 
 vi.mock("@/lib/provisioning/orchestrate", () => ({
@@ -22,7 +23,7 @@ vi.mock("@/lib/provisioning/orchestrate", () => ({
 import { POST } from "@/app/api/admin/skip-payment/route";
 import { requireAdmin } from "@/lib/auth";
 import { getBusiness } from "@/lib/db/businesses";
-import { getSubscription, createSubscription, updateSubscription, cancelUnpaidPendingSiblings } from "@/lib/db/subscriptions";
+import { getSubscription, createSubscription, updateSubscription, cancelUnpaidPendingSiblings, listSubscriptionTiersForBusiness } from "@/lib/db/subscriptions";
 import { orchestrateProvisioning } from "@/lib/provisioning/orchestrate";
 
 const BIZ_ID = "11111111-1111-4111-8111-111111111111";
@@ -55,6 +56,7 @@ describe("api/admin/skip-payment route", () => {
       isAdmin: true
     } as never);
     vi.mocked(getBusiness).mockResolvedValue(BIZ as never);
+    vi.mocked(listSubscriptionTiersForBusiness).mockResolvedValue([]);
     vi.mocked(orchestrateProvisioning).mockResolvedValue({
       vpsId: "42",
       tunnelUrl: "https://x.newcoworker.com",
@@ -105,6 +107,34 @@ describe("api/admin/skip-payment route", () => {
       expect.objectContaining({ billingPeriod: null })
     );
     expect(cancelUnpaidPendingSiblings).toHaveBeenCalledWith(BIZ_ID);
+  });
+
+  it("buys the Starter default when a kvm2 pin is a leftover Standard record", async () => {
+    vi.mocked(getBusiness).mockResolvedValue({
+      ...BIZ,
+      tier: "starter",
+      vps_size: "kvm2",
+      hostinger_vps_id: null
+    } as never);
+    vi.mocked(listSubscriptionTiersForBusiness).mockResolvedValue(["starter", "standard"]);
+    vi.mocked(getSubscription).mockResolvedValue(null);
+
+    const res = await POST(makeRequest());
+    expect(res.status).toBe(200);
+    expect(orchestrateProvisioning).toHaveBeenCalledWith(
+      expect.objectContaining({ tier: "starter", vpsSize: "kvm1" })
+    );
+  });
+
+  it("keeps an unexplained kvm4 pin when subscription history cannot be read", async () => {
+    vi.mocked(listSubscriptionTiersForBusiness).mockRejectedValue(new Error("db down"));
+    vi.mocked(getSubscription).mockResolvedValue(null);
+
+    const res = await POST(makeRequest());
+    expect(res.status).toBe(200);
+    expect(orchestrateProvisioning).toHaveBeenCalledWith(
+      expect.objectContaining({ tier: "enterprise", vpsSize: "kvm4" })
+    );
   });
 
   it("404s when the business does not exist", async () => {

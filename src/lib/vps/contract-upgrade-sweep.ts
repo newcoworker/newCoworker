@@ -42,7 +42,11 @@ import type { BillingSubscription, CatalogItem, VirtualMachine } from "@/lib/hos
 import { hostingerTermMonths, type HostingerBillingTerm } from "@/lib/hostinger/provision";
 import { paidThroughFromBillingSub } from "@/lib/db/vps-inventory";
 import { billingCycleMonths } from "@/lib/admin/cost-sync";
-import { resolveDeployedVpsSize, type VpsSize } from "@/lib/vps/size";
+import {
+  resolveDeployedVpsSize,
+  resolveHardwarePurchaseSize,
+  type VpsSize
+} from "@/lib/vps/size";
 import {
   billingSubCentsPerMonth,
   catalogFirstPeriodCentsPerMonth,
@@ -236,9 +240,9 @@ export async function runContractUpgradeSweep(
       !liveIds.cancelAtPeriodEnd.has(entry.business.id)
   );
 
-  const subByBusiness = await deps.listSubscriptionsByBusinessIds(
-    stripeBacked.map((entry) => entry.business.id)
-  );
+  const stripeBackedIds = stripeBacked.map((entry) => entry.business.id);
+  const subByBusiness = await deps.listSubscriptionsByBusinessIds(stripeBackedIds);
+  const tiersByBusiness = await deps.listSubscriptionTiersByBusinessIds(stripeBackedIds);
 
   // Narrow to CONTRACT tenants before the profile lookup: monthly tenants
   // are the majority and have nothing to cover, so there is no reason to
@@ -371,10 +375,17 @@ export async function runContractUpgradeSweep(
       continue;
     }
 
+    const purchaseSize = resolveHardwarePurchaseSize({
+      tier: business.tier,
+      deployedPin: business.vps_size,
+      override: business.vps_size_override,
+      priorTiers: tiersByBusiness.get(business.id) ?? [],
+      hasLiveBox: true
+    });
     candidates.push({
       business,
       vmId,
-      vpsSize: resolveDeployedVpsSize(business.tier, business.vps_size),
+      vpsSize: purchaseSize,
       subscription,
       billingSub,
       nextBillingAt,
@@ -393,6 +404,8 @@ export async function runContractUpgradeSweep(
 
   for (const candidate of candidates) {
     const { business, vmId, vpsSize, subscription, billingSub, nextBillingAt, term } = candidate;
+    const deployedSize = resolveDeployedVpsSize(business.tier, business.vps_size);
+    const tierResize = vpsSize !== deployedSize;
 
     if (await deps.hasActiveVpsMigrationLock(business.id)) {
       findings.push({
@@ -461,7 +474,11 @@ export async function runContractUpgradeSweep(
       continue;
     }
     const savingsRatio = monthlySavingsRatio(currentCentsPerMonth, targetCentsPerMonth);
-    if (savingsRatio < savingsThreshold) {
+    // Same rule as the term-renewal sweep: a same-size term buy waits for
+    // the savings gate, a tier resize does not. The customer already changed
+    // plan; refusing the new size because it is not cheaper leaves them on
+    // the old plan's box.
+    if (!tierResize && savingsRatio < savingsThreshold) {
       findings.push({
         kind: "skipped_economics",
         businessId: business.id,
@@ -495,6 +512,7 @@ export async function runContractUpgradeSweep(
           businessId: business.id,
           vpsSize,
           economicsDetail:
+            `${tierResize ? `Tier resize ${deployedSize} to ${vpsSize}. ` : ""}` +
             `Contract upgrade: ${candidate.shortfallMonths} month(s) of the ` +
             `${subscription.billing_period} contract are unfunded (box paid through ` +
             // Non-null past the nextBillingAt gate: both it and the

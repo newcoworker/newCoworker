@@ -31,7 +31,7 @@ describe("boxHasPaidTimeLeft", () => {
 });
 
 describe("shouldMigrateHardwareForPlanChange", () => {
-  it("skips Standard → Starter when a kvm2 pin keeps the same box (KIN)", () => {
+  it("skips Standard → Starter while the kvm2 box still has prepaid time (KIN)", () => {
     expect(
       shouldMigrateHardwareForPlanChange({
         oldTier: "standard",
@@ -44,6 +44,46 @@ describe("shouldMigrateHardwareForPlanChange", () => {
     ).toBe(false);
     expect(resolveDeployedVpsSize("standard", "kvm2")).toBe("kvm2");
     expect(resolveVpsSize("starter", "kvm2")).toBe("kvm2");
+  });
+
+  it("migrates a lapsed Standard kvm2 pin down to Starter kvm1 (KIN leftover)", () => {
+    expect(
+      shouldMigrateHardwareForPlanChange({
+        oldTier: "standard",
+        newTier: "starter",
+        vpsSizePin: "kvm2",
+        termAlignment: false,
+        expiresAt: PAST_EXPIRY,
+        nowMs: NOW_MS
+      })
+    ).toBe(true);
+  });
+
+  it("keeps an operator override on a lapsed downgrade", () => {
+    expect(
+      shouldMigrateHardwareForPlanChange({
+        oldTier: "standard",
+        newTier: "starter",
+        vpsSizePin: "kvm2",
+        vpsSizeOverride: "kvm2",
+        termAlignment: false,
+        expiresAt: PAST_EXPIRY,
+        nowMs: NOW_MS
+      })
+    ).toBe(false);
+  });
+
+  it("migrates a lapsed Starter kvm1 pin up to Standard kvm2", () => {
+    expect(
+      shouldMigrateHardwareForPlanChange({
+        oldTier: "starter",
+        newTier: "standard",
+        vpsSizePin: "kvm1",
+        termAlignment: false,
+        expiresAt: PAST_EXPIRY,
+        nowMs: NOW_MS
+      })
+    ).toBe(true);
   });
 
   it("skips Starter → Standard when both sides resolve to kvm2 (upgrade, no pin)", () => {

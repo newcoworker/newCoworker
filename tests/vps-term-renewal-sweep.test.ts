@@ -96,6 +96,7 @@ function makeDeps(overrides: Partial<TermRenewalSweepDeps> = {}): TermRenewalSwe
       cancelAtPeriodEnd: new Set<string>()
     })),
     listSubscriptionsByBusinessIds: vi.fn(async () => new Map([[BIZ, sub()]])),
+    listSubscriptionTiersByBusinessIds: vi.fn(async () => new Map()),
     listCatalog: vi.fn(async () => catalogKvm2Biennial(3500, 5000)),
     listBillingSubscriptions: vi.fn(async () => [
       {
@@ -1630,5 +1631,172 @@ describe("Hostinger list flakes do not crash the sweep", () => {
         { now: NOW }
       )
     ).rejects.toThrow("catalog 500");
+  });
+});
+
+function monthlyCatalogItem(
+  size: "kvm1" | "kvm2" | "kvm4" | "kvm8",
+  firstPeriodCents: number
+): CatalogItem {
+  return {
+    id: `hostingercom-vps-${size}`,
+    name: size,
+    category: "VPS",
+    prices: [
+      {
+        id: `hostingercom-vps-${size}-usd-1m`,
+        name: "1m",
+        currency: "USD",
+        price: 5000,
+        first_period_price: firstPeriodCents,
+        period: 1,
+        period_unit: "month"
+      }
+    ]
+  };
+}
+
+describe("runTermRenewalSweep purchase size", () => {
+  function renewalDeps(input: {
+    row: BusinessRow;
+    tiers: Array<"starter" | "standard" | "enterprise">;
+    items: CatalogItem[];
+    renewalCents: number;
+  }) {
+    const monthly = sub({ business_id: input.row.id, billing_period: "monthly" });
+    return makeDeps({
+      listBusinesses: vi.fn(async () => [input.row]),
+      listSubscriptionsByBusinessIds: vi.fn(async () => new Map([[input.row.id, monthly]])),
+      listSubscriptionTiersByBusinessIds: vi.fn(
+        async () => new Map([[input.row.id, input.tiers]])
+      ),
+      listCatalog: vi.fn(async () => input.items),
+      listBillingSubscriptions: vi.fn(async () => [
+        {
+          id: "hbs-old",
+          status: "active",
+          renewal_price: input.renewalCents,
+          next_billing_at: "2026-07-21T12:00:00.000Z"
+        }
+      ]),
+      getBusiness: vi.fn(async () => input.row),
+      getSubscription: vi.fn(async () => monthly)
+    });
+  }
+
+  it("buys kvm1 for a Starter whose kvm2 pin is a leftover Standard record, even below the savings gate", async () => {
+    const row = biz({ tier: "starter", vps_size: "kvm2", name: "KIN Integrated Child Health" });
+    const deps = renewalDeps({
+      row,
+      tiers: ["starter", "standard"],
+      items: [monthlyCatalogItem("kvm1", 2400), monthlyCatalogItem("kvm2", 2400)],
+      renewalCents: 2449
+    });
+    const result = await runTermRenewalSweep(deps, { now: NOW });
+    expect(result.migrated).toBe(1);
+    expect(deps.sendOpsEmail).toHaveBeenCalledWith(
+      expect.objectContaining({
+        phase: "started",
+        detail: expect.stringContaining("Tier resize kvm2 to kvm1")
+      })
+    );
+    expect(deps.orchestrateProvisioning).toHaveBeenCalledWith(
+      expect.objectContaining({ tier: "starter", vpsSize: "kvm1", billingPeriod: "monthly" })
+    );
+    expect(deps.sendOpsEmail).toHaveBeenCalledWith(
+      expect.objectContaining({ phase: "started", fromSize: "kvm2", toSize: "kvm1" })
+    );
+  });
+
+  it("keeps a Starter kvm2 pin that no other plan explains, and still applies the savings gate", async () => {
+    const row = biz({ tier: "starter", vps_size: "kvm2" });
+    // kvm1 would clear the savings gate. Staying on kvm2 does not, so a
+    // migration here would mean the leftover rule fired without a Standard row.
+    const deps = renewalDeps({
+      row,
+      tiers: ["starter"],
+      items: [monthlyCatalogItem("kvm1", 100), monthlyCatalogItem("kvm2", 2400)],
+      renewalCents: 2449
+    });
+    const result = await runTermRenewalSweep(deps, { now: NOW });
+    expect(result.migrated).toBe(0);
+    expect(result.findings[0].kind).toBe("skipped_economics");
+    expect(deps.orchestrateProvisioning).not.toHaveBeenCalled();
+  });
+
+  it("keeps kvm2 when an operator override says so, even with a Standard history", async () => {
+    const row = biz({ tier: "starter", vps_size: "kvm2", vps_size_override: "kvm2" });
+    const deps = renewalDeps({
+      row,
+      tiers: ["starter", "standard"],
+      items: [monthlyCatalogItem("kvm1", 100), monthlyCatalogItem("kvm2", 2400)],
+      renewalCents: 2449
+    });
+    const result = await runTermRenewalSweep(deps, { now: NOW });
+    expect(result.migrated).toBe(0);
+    expect(result.findings[0].kind).toBe("skipped_economics");
+    expect(deps.orchestrateProvisioning).not.toHaveBeenCalled();
+  });
+
+  it("keeps an Enterprise kvm1 downsize that does not match a previous plan default", async () => {
+    const row = biz({ tier: "enterprise", vps_size: "kvm1" });
+    const deps = renewalDeps({
+      row,
+      tiers: ["standard", "enterprise"],
+      items: [monthlyCatalogItem("kvm1", 1000)],
+      renewalCents: 2449
+    });
+    const result = await runTermRenewalSweep(deps, { now: NOW });
+    expect(result.migrated).toBe(1);
+    expect(deps.orchestrateProvisioning).toHaveBeenCalledWith(
+      expect.objectContaining({ tier: "enterprise", vpsSize: "kvm1" })
+    );
+  });
+
+  it("buys kvm2 for a Standard whose kvm1 pin is a leftover Starter record, even when kvm2 is not cheaper", async () => {
+    const row = biz({ tier: "standard", vps_size: "kvm1" });
+    const deps = renewalDeps({
+      row,
+      tiers: ["starter", "standard"],
+      items: [monthlyCatalogItem("kvm1", 500), monthlyCatalogItem("kvm2", 3000)],
+      renewalCents: 1000
+    });
+    const result = await runTermRenewalSweep(deps, { now: NOW });
+    expect(result.migrated).toBe(1);
+    expect(deps.orchestrateProvisioning).toHaveBeenCalledWith(
+      expect.objectContaining({ tier: "standard", vpsSize: "kvm2" })
+    );
+    expect(deps.sendOpsEmail).toHaveBeenCalledWith(
+      expect.objectContaining({ fromSize: "kvm1", toSize: "kvm2" })
+    );
+  });
+
+  it("keeps a live null-pin Starter on legacy kvm2 when they have never had another plan", async () => {
+    const row = biz({ tier: "starter", vps_size: null });
+    const deps = renewalDeps({
+      row,
+      tiers: ["starter"],
+      items: [monthlyCatalogItem("kvm1", 100), monthlyCatalogItem("kvm2", 2400)],
+      renewalCents: 2449
+    });
+    const result = await runTermRenewalSweep(deps, { now: NOW });
+    expect(result.migrated).toBe(0);
+    expect(result.findings[0].kind).toBe("skipped_economics");
+    expect(deps.orchestrateProvisioning).not.toHaveBeenCalled();
+  });
+
+  it("buys the Starter default when a null pin follows another plan", async () => {
+    const row = biz({ tier: "starter", vps_size: null });
+    const deps = renewalDeps({
+      row,
+      tiers: ["starter", "standard"],
+      items: [monthlyCatalogItem("kvm1", 2400), monthlyCatalogItem("kvm2", 100)],
+      renewalCents: 2449
+    });
+    const result = await runTermRenewalSweep(deps, { now: NOW });
+    expect(result.migrated).toBe(1);
+    expect(deps.orchestrateProvisioning).toHaveBeenCalledWith(
+      expect.objectContaining({ tier: "starter", vpsSize: "kvm1" })
+    );
   });
 });

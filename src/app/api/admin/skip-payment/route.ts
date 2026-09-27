@@ -2,6 +2,10 @@ import { requireAdmin } from "@/lib/auth";
 import { getBusiness } from "@/lib/db/businesses";
 import { getSubscription, createSubscription, updateSubscription, cancelUnpaidPendingSiblings } from "@/lib/db/subscriptions";
 import { orchestrateProvisioning } from "@/lib/provisioning/orchestrate";
+import {
+  hostingerIdIsLiveBox,
+  resolvePurchaseSizeForBusiness
+} from "@/lib/vps/hardware-purchase";
 import { logAdminAction } from "@/lib/admin/audit";
 import { successResponse, errorResponse, handleRouteError } from "@/lib/api-response";
 import { z } from "zod";
@@ -41,10 +45,18 @@ export async function POST(request: Request) {
       void err;
     }
 
+    const vpsSize = await resolvePurchaseSizeForBusiness({
+      businessId: business.id,
+      tier: business.tier,
+      deployedPin: business.vps_size ?? null,
+      override: business.vps_size_override ?? null,
+      hasLiveBox: hostingerIdIsLiveBox(business.hostinger_vps_id)
+    });
+
     const result = await orchestrateProvisioning({
       businessId: body.businessId,
       tier: business.tier,
-      vpsSize: business.vps_size ?? null,
+      vpsSize,
       // Buy the Hostinger box at the tenant's committed term: an
       // annual/biennial subscription that lost its box (failed provision)
       // must not be re-provisioned onto expensive monthly hardware. Null

@@ -33,7 +33,7 @@
  */
 
 import { logger } from "@/lib/logger";
-import { resolveDeployedVpsSize, type VpsSize } from "@/lib/vps/size";
+import { DEFAULT_TIER_VPS_SIZE, resolveDeployedVpsSize, type VpsSize } from "@/lib/vps/size";
 import { providerUsesHostingerLifecycle, resolveVpsProvider } from "@/lib/vps/provider";
 import { sharedHardwareFor } from "@/lib/vps/shared-hardware";
 import type { HostingerClient } from "@/lib/hostinger/client";
@@ -99,6 +99,12 @@ export type MigrateVpsSizeDeps = {
     update: { hostinger_billing_subscription_id: string }
   ) => Promise<unknown>;
   updateBusinessVpsSize: (id: string, size: VpsSize) => Promise<void>;
+  /**
+   * Records the operator choice. Null when the target is the tier default,
+   * so a later plan change can still follow the new plan. A non-default
+   * target sticks across renewals and tier changes.
+   */
+  updateBusinessVpsSizeOverride: (id: string, size: VpsSize | null) => Promise<void>;
   getActiveVpsSshKey: (vpsId: string) => Promise<VpsSshKeyRow | null>;
   /**
    * Retires the old box's key row at teardown so fleet sweeps stop SSHing
@@ -468,7 +474,13 @@ export async function migrateBusinessVpsSize(
   }
 
   // ── 4. Pin the size (now that hostinger_vps_id points at the new box) ─
+  // vps_size is the deployed record. vps_size_override is the operator
+  // choice, cleared when they moved back onto the tier default.
   await deps.updateBusinessVpsSize(businessId, targetSize);
+  await deps.updateBusinessVpsSizeOverride(
+    businessId,
+    targetSize === DEFAULT_TIER_VPS_SIZE[biz.tier] ? null : targetSize
+  );
 
   // ── 5. Restore (fail-closed) ──────────────────────────────────────────
   const newVmId = Number.parseInt(newProv.vpsId, 10);

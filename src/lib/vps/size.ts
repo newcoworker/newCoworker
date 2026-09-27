@@ -101,6 +101,76 @@ export function resolveDeployedVpsSize(
   return tier === "starter" ? "kvm2" : "kvm8";
 }
 
+type HardwareTier = "starter" | "standard" | "enterprise";
+
+/**
+ * Size to BUY the next time this tenant gets a box.
+ *
+ * `businesses.vps_size` records the box that is actually deployed.
+ * Provisioning writes it for every new box, including a tier default, so a
+ * Standard signup is stored as kvm2. That record is not an operator choice.
+ * Treating it as one kept KIN on kvm2 after they downgraded to Starter: the
+ * term-renewal sweep bought another kvm2 on 2026-09-27.
+ *
+ * `vps_size_override` is the operator choice. It is set only by an explicit
+ * admin hardware migration. Null means there is no choice, and the rules
+ * below decide.
+ *
+ * 1. A valid override wins, including when it matches a previous plan's
+ *    default. That is how an operator keeps kvm2 on a Starter who used to
+ *    be Standard.
+ * 2. A deployed pin equal to the current tier default stays.
+ * 3. A deployed pin equal to the default of another tier this business has
+ *    subscribed to is a leftover record of that plan. Buy the current tier
+ *    default. Standard kvm2 down to Starter buys kvm1. Starter kvm1 up to
+ *    Standard buys kvm2. Standard kvm2 up to Enterprise buys kvm8.
+ * 4. Any other deployed pin stays. That covers a legacy Starter explicitly
+ *    pinned kvm2 (provisioned when Starter meant kvm2, never a Standard
+ *    subscription), an escalation such as kvm4, and a downsize such as
+ *    Enterprise on kvm1 that does not match a previous plan's default.
+ * 5. A null pin with no live box, or a null pin after a tier change, buys
+ *    the new tier default. A null pin on a live box with no other plan in
+ *    the history is legacy hardware: Starter kvm2, Standard and Enterprise
+ *    kvm8. The July 2026 default flip does not resize those boxes.
+ */
+export function resolveHardwarePurchaseSize(input: {
+  tier: HardwareTier;
+  /** Raw `businesses.vps_size`. */
+  deployedPin?: string | null;
+  /** Raw `businesses.vps_size_override`. */
+  override?: string | null;
+  /**
+   * Every tier this business has a subscription row for, including the
+   * current one. Tiers equal to `tier` do not explain a mismatched pin.
+   */
+  priorTiers?: readonly HardwareTier[];
+  /**
+   * False when there is no numeric Hostinger VM yet (first provision).
+   * A null pin then means the tier default. True on a renewal of a box
+   * that already exists.
+   */
+  hasLiveBox: boolean;
+}): VpsSize {
+  if (isVpsSize(input.override)) return input.override;
+
+  const tierDefault = DEFAULT_TIER_VPS_SIZE[input.tier];
+  const priors = (input.priorTiers ?? []).filter((prior) => prior !== input.tier);
+
+  if (!isVpsSize(input.deployedPin)) {
+    if (!input.hasLiveBox || priors.length > 0) return tierDefault;
+    return resolveDeployedVpsSize(input.tier, null);
+  }
+
+  if (input.deployedPin === tierDefault) return input.deployedPin;
+
+  const leftover = priors.some(
+    (prior) => DEFAULT_TIER_VPS_SIZE[prior] === input.deployedPin
+  );
+  if (leftover) return tierDefault;
+
+  return input.deployedPin;
+}
+
 /**
  * Parse a Hostinger VM detail's `plan` label ("KVM 2", "KVM 8"…) into a
  * {@link VpsSize}. Null for anything unrecognized (unknown SKU, missing

@@ -24,7 +24,8 @@ vi.mock("@/lib/auth", () => ({
 }));
 vi.mock("@/lib/db/businesses", () => ({
   getBusiness: vi.fn(),
-  updateBusinessVpsSize: vi.fn()
+  updateBusinessVpsSize: vi.fn(),
+  updateBusinessVpsSizeOverride: vi.fn()
 }));
 vi.mock("@/lib/db/subscriptions", () => ({
   getSubscription: vi.fn(),

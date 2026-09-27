@@ -67,6 +67,18 @@ describe("planChangeConfirmPreview hardware key", () => {
     ).toBe("confirmMigrate");
   });
 
+  it("migrates a lapsed Standard kvm2 pin down to Starter", () => {
+    expect(
+      planChangeConfirmPreview({
+        currentTier: "standard",
+        selectedTier: "starter",
+        vpsSizePin: "kvm2",
+        expiresAt: PAST_EXPIRY,
+        nowMs: NOW_MS
+      }).hardwareKey
+    ).toBe("confirmMigrate");
+  });
+
   it("keeps same-size hardware after lapse instead of promising a migrate", () => {
     expect(
       planChangeConfirmPreview({

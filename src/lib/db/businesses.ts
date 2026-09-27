@@ -107,11 +107,21 @@ export type BusinessRow = {
    */
   business_hours?: Record<string, unknown> | null;
   /**
-   * Hardware pin (Hostinger box size), decoupled from `tier` (entitlements).
-   * Null = tier default. Resolved via `resolveVpsSize` (new provisions) /
-   * `resolveDeployedVpsSize` (existing boxes) in src/lib/vps/size.ts.
+   * Hardware actually deployed (Hostinger box size), decoupled from `tier`
+   * (entitlements). Provisioning writes the resolved size of the box that
+   * just came up, including a tier default, so null only remains on boxes
+   * that predate pin persistence. Fleet redeploys read this. The next
+   * purchase uses `resolveHardwarePurchaseSize`, which does not treat this
+   * column as an operator choice.
    */
   vps_size?: "kvm1" | "kvm2" | "kvm4" | "kvm8" | null;
+  /**
+   * Operator hardware choice. Set only by an explicit admin size migration.
+   * Null means the next purchase follows `resolveHardwarePurchaseSize`.
+   * A value here wins even when it matches a previous plan's default, which
+   * is how an operator keeps kvm2 on a Starter who used to be Standard.
+   */
+  vps_size_override?: "kvm1" | "kvm2" | "kvm4" | "kvm8" | null;
   /**
    * Provider axis (default 'hostinger'). 'ovh' (platform-owned Canada box)
    * and 'byos' (customer-owned, SSH handover) are enterprise-only, enforced
@@ -508,9 +518,11 @@ export async function setCustomerChannelsEnabled(
 }
 
 /**
- * Pin (or unpin, with null) the hardware size for a business. Takes effect on
- * the NEXT provisioning run (plan change, resubscribe, or an explicit
- * migration via debug/migrate-vps-size.ts), it does not move a live VPS.
+ * Record the hardware size of the box this business is actually on. Written
+ * after provisioning repoints `hostinger_vps_id`, so a redeploy never stamps
+ * the new profile onto the old box. This is not an operator choice: the next
+ * purchase reads `vps_size_override` and subscription history. See
+ * `resolveHardwarePurchaseSize`.
  */
 export async function updateBusinessVpsSize(
   id: string,
@@ -520,6 +532,35 @@ export async function updateBusinessVpsSize(
   const db = client ?? (await createSupabaseServiceClient());
   const { error } = await db.from("businesses").update({ vps_size: vpsSize }).eq("id", id);
   if (error) throw new Error(`updateBusinessVpsSize: ${error.message}`);
+}
+
+/**
+ * Record an explicit operator hardware choice, or clear it with null when
+ * the operator moved the tenant back onto the tier default. Does not move
+ * a box. `.select()` read-back: a zero-row update returns no error.
+ */
+export async function updateBusinessVpsSizeOverride(
+  id: string,
+  vpsSizeOverride: "kvm1" | "kvm2" | "kvm4" | "kvm8" | null,
+  client?: SupabaseClient
+): Promise<void> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { data, error } = await db
+    .from("businesses")
+    .update({ vps_size_override: vpsSizeOverride })
+    .eq("id", id)
+    .select("id, vps_size_override")
+    .maybeSingle();
+  if (error) throw new Error(`updateBusinessVpsSizeOverride: ${error.message}`);
+  if (!data) {
+    throw new Error(`updateBusinessVpsSizeOverride: no row written for ${id}`);
+  }
+  const written = (data as { vps_size_override: string | null }).vps_size_override;
+  if (written !== vpsSizeOverride) {
+    throw new Error(
+      `updateBusinessVpsSizeOverride: read-back ${written} !== ${vpsSizeOverride}`
+    );
+  }
 }
 
 /**
