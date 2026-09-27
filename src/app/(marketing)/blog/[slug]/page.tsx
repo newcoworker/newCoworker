@@ -10,6 +10,7 @@ import { BlogShareButtons } from "@/components/marketing/BlogShareButtons";
 import { BlogSubscribeForm } from "@/components/marketing/BlogSubscribeForm";
 import { CtaBanner } from "@/components/marketing/sections";
 import { blogImagePublicUrl } from "@/lib/blog/db";
+import { blogFaqJsonLd } from "@/lib/blog/faq-from-markdown";
 import { getPublishedPostBySlugIsr, listRelatedPostsIsr } from "@/lib/blog/public-isr";
 import { renderMarkdown } from "@/lib/blog/markdown";
 import { esAlternatesForRequest } from "@/lib/i18n/es-metadata";
@@ -111,6 +112,7 @@ export default async function BlogPostPage({
     : null;
 
   const related = await listRelatedPostsIsr(post.category, post.id, 3);
+  const faqJsonLd = blogFaqJsonLd(content);
 
   const jsonLd = {
     "@context": "https://schema.org",
@@ -129,6 +131,7 @@ export default async function BlogPostPage({
     <div className="min-h-screen bg-deep-ink text-parchment">
       <MarketingNav />
       <JsonLd data={jsonLd} />
+      {faqJsonLd ? <JsonLd data={faqJsonLd} /> : null}
 
       <article className="mx-auto max-w-3xl px-6 pb-16 pt-14">
         <nav className="mb-8 text-sm">
