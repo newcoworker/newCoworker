@@ -22,6 +22,7 @@ import { listBusinesses, getBusiness } from "@/lib/db/businesses";
 import {
   listBusinessIdsWithLiveSubscription,
   listSubscriptionsByBusinessIds,
+  listSubscriptionTiersByBusinessIds,
   getSubscription,
   updateSubscription
 } from "@/lib/db/subscriptions";
@@ -60,6 +61,7 @@ async function runSweep(request: Request): Promise<Response> {
       listBusinesses,
       listBusinessIdsWithLiveSubscription,
       listSubscriptionsByBusinessIds,
+      listSubscriptionTiersByBusinessIds,
       listCustomerProfilesByIds,
       listCatalog: () => hostinger.listCatalog("VPS"),
       listBillingSubscriptions: () => hostinger.listBillingSubscriptions(),

@@ -9,6 +9,8 @@ import {
   listAllSubscriptions,
   listBusinessIdsWithLiveSubscription,
   listSubscriptionsByBusinessIds,
+  listSubscriptionTiersByBusinessIds,
+  listSubscriptionTiersForBusiness,
   stripeSubscriptionPeriodCache,
   subscriptionPeriodCacheFromStripe,
   updateSubscription,
@@ -474,6 +476,116 @@ describe("db/subscriptions", () => {
     await expect(listSubscriptionsByBusinessIds(["biz-uuid-1"])).rejects.toThrow(
       "listSubscriptionsByBusinessIds"
     );
+  });
+
+  it("listSubscriptionTiersByBusinessIds returns an empty map for empty input", async () => {
+    const result = await listSubscriptionTiersByBusinessIds([]);
+    expect(result.size).toBe(0);
+    expect(createSupabaseServiceClient).not.toHaveBeenCalled();
+  });
+
+  it("listSubscriptionTiersByBusinessIds pages, skips a bad tier, and dedupes", async () => {
+    const range = vi
+      .fn()
+      .mockResolvedValueOnce({
+        data: [
+          { business_id: "biz-1", tier: "standard" },
+          { business_id: "biz-1", tier: "standard" },
+          { business_id: "biz-1", tier: "not-a-tier" }
+        ],
+        error: null
+      })
+      .mockResolvedValueOnce({
+        data: [
+          { business_id: "biz-2", tier: "starter" },
+          { business_id: "biz-2", tier: "enterprise" }
+        ],
+        error: null
+      });
+    const order = vi.fn().mockReturnThis();
+    const db = {
+      from: vi.fn().mockReturnThis(),
+      select: vi.fn().mockReturnThis(),
+      in: vi.fn().mockReturnThis(),
+      order,
+      range
+    };
+
+    const result = await listSubscriptionTiersByBusinessIds(
+      ["biz-1", "biz-2"],
+      db as never,
+      3
+    );
+    expect(range).toHaveBeenNthCalledWith(1, 0, 2);
+    expect(range).toHaveBeenNthCalledWith(2, 3, 5);
+    expect(order).toHaveBeenCalledWith("created_at", { ascending: true });
+    expect(result.get("biz-1")).toEqual(["standard"]);
+    expect(result.get("biz-2")).toEqual(["starter", "enterprise"]);
+
+    const one = {
+      from: vi.fn().mockReturnThis(),
+      select: vi.fn().mockReturnThis(),
+      in: vi.fn().mockReturnThis(),
+      order: vi.fn().mockReturnThis(),
+      range: vi.fn().mockResolvedValue({
+        data: [{ business_id: "biz-2", tier: "enterprise" }],
+        error: null
+      })
+    };
+    expect(await listSubscriptionTiersForBusiness("biz-2", one as never)).toEqual(["enterprise"]);
+  });
+
+  it("listSubscriptionTiersByBusinessIds uses the service client when none is passed", async () => {
+    const range = vi.fn().mockResolvedValue({ data: [], error: null });
+    const db = {
+      from: vi.fn().mockReturnThis(),
+      select: vi.fn().mockReturnThis(),
+      in: vi.fn().mockReturnThis(),
+      order: vi.fn().mockReturnThis(),
+      range
+    };
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
+    const result = await listSubscriptionTiersByBusinessIds(["biz-1"]);
+    expect(createSupabaseServiceClient).toHaveBeenCalled();
+    expect(result.size).toBe(0);
+  });
+
+  it("listSubscriptionTiersByBusinessIds uses a 1000-row page when pageSize is not positive", async () => {
+    const range = vi.fn().mockResolvedValue({ data: null, error: null });
+    const db = {
+      from: vi.fn().mockReturnThis(),
+      select: vi.fn().mockReturnThis(),
+      in: vi.fn().mockReturnThis(),
+      order: vi.fn().mockReturnThis(),
+      range
+    };
+    const result = await listSubscriptionTiersByBusinessIds(["biz-1"], db as never, 0);
+    expect(range).toHaveBeenCalledWith(0, 999);
+    expect(result.size).toBe(0);
+  });
+
+  it("listSubscriptionTiersByBusinessIds throws on query error", async () => {
+    const db = {
+      from: vi.fn().mockReturnThis(),
+      select: vi.fn().mockReturnThis(),
+      in: vi.fn().mockReturnThis(),
+      order: vi.fn().mockReturnThis(),
+      range: vi.fn().mockResolvedValue({ data: null, error: { message: "boom" } })
+    };
+    await expect(listSubscriptionTiersByBusinessIds(["biz-1"], db as never)).rejects.toThrow(
+      "listSubscriptionTiersByBusinessIds"
+    );
+  });
+
+  it("listSubscriptionTiersForBusiness is empty when the business has no rows", async () => {
+    const db = {
+      from: vi.fn().mockReturnThis(),
+      select: vi.fn().mockReturnThis(),
+      in: vi.fn().mockReturnThis(),
+      order: vi.fn().mockReturnThis(),
+      range: vi.fn().mockResolvedValue({ data: [], error: null })
+    };
+    expect(await listSubscriptionTiersForBusiness("biz-missing", db as never)).toEqual([]);
   });
 
   it("listAllSubscriptions returns every row ([] for null data) and throws on error", async () => {

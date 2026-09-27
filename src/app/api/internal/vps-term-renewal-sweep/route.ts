@@ -14,7 +14,13 @@ import { errorResponse, successResponse, handleRouteError } from "@/lib/api-resp
 import { withSweepRun } from "@/lib/cron/sweep-run";
 import { logger } from "@/lib/logger";
 import { listBusinesses } from "@/lib/db/businesses";
-import { listBusinessIdsWithLiveSubscription, listSubscriptionsByBusinessIds, getSubscription, updateSubscription } from "@/lib/db/subscriptions";
+import {
+  listBusinessIdsWithLiveSubscription,
+  listSubscriptionsByBusinessIds,
+  listSubscriptionTiersByBusinessIds,
+  getSubscription,
+  updateSubscription
+} from "@/lib/db/subscriptions";
 import {
   releaseVpsToPool,
   markVpsNeverRenew
@@ -52,6 +58,7 @@ async function runSweep(request: Request): Promise<Response> {
       listBusinesses,
       listBusinessIdsWithLiveSubscription,
       listSubscriptionsByBusinessIds,
+      listSubscriptionTiersByBusinessIds,
       listCatalog: () => hostinger.listCatalog("VPS"),
       listBillingSubscriptions: () => hostinger.listBillingSubscriptions(),
       hasActiveVpsMigrationLock,

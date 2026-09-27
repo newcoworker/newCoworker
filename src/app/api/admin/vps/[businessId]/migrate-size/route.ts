@@ -20,7 +20,11 @@
 import { after } from "next/server";
 import { z } from "zod";
 import { requireAdmin } from "@/lib/auth";
-import { getBusiness, updateBusinessVpsSize } from "@/lib/db/businesses";
+import {
+  getBusiness,
+  updateBusinessVpsSize,
+  updateBusinessVpsSizeOverride
+} from "@/lib/db/businesses";
 import { getSubscription, updateSubscription } from "@/lib/db/subscriptions";
 import { getActiveVpsSshKey } from "@/lib/db/vps-ssh-keys";
 import { tryClaimVpsMigration, releaseVpsMigrationLock } from "@/lib/db/vps-migration-locks";
@@ -115,6 +119,7 @@ export async function POST(
             getSubscription,
             updateSubscription,
             updateBusinessVpsSize,
+            updateBusinessVpsSizeOverride,
             getActiveVpsSshKey,
             hostinger: hostingerClient(),
             backupBusinessData,

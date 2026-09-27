@@ -143,6 +143,7 @@ function makeDeps(
       cancelAtPeriodEnd: new Set<string>()
     })),
     listSubscriptionsByBusinessIds: vi.fn(async () => new Map([[BIZ, sub()]])),
+    listSubscriptionTiersByBusinessIds: vi.fn(async () => new Map()),
     listCustomerProfilesByIds: vi.fn(async () => new Map([[PROFILE, profile()]])),
     listCatalog: vi.fn(async () => catalog()),
     listBillingSubscriptions: vi.fn(async () => [monthlyBillingSub()] as never),
@@ -1073,5 +1074,84 @@ describe("Hostinger list flakes do not crash the sweep", () => {
         })
       )
     ).rejects.toThrow("catalog 500");
+  });
+});
+
+describe("runContractUpgradeSweep purchase size", () => {
+  it("resizes a downgraded biennial Starter off kvm2 even when kvm1 is not cheaper", async () => {
+    const row = biz({ tier: "starter", vps_size: "kvm2" });
+    const deps = makeDeps({
+      listBusinesses: vi.fn(async () => [row]),
+      listSubscriptionTiersByBusinessIds: vi.fn(
+        async () =>
+          new Map<string, Array<"starter" | "standard" | "enterprise">>([
+            [BIZ, ["starter", "standard"]]
+          ])
+      ),
+      getBusiness: vi.fn(async () => row),
+      listCatalog: vi.fn(async () => [
+        ...catalog(),
+        {
+          id: "hostingercom-vps-kvm1",
+          name: "KVM 1",
+          category: "VPS",
+          prices: [
+            {
+              id: "hostingercom-vps-kvm1-usd-2y",
+              name: "2y",
+              currency: "USD",
+              price: 80000,
+              first_period_price: 72000,
+              period: 2,
+              period_unit: "year"
+            }
+          ]
+        }
+      ])
+    });
+    const result = await run(deps);
+    expect(result.findings[0]?.kind).toBe("migrated");
+    expect(deps.orchestrateProvisioning).toHaveBeenCalledWith(
+      expect.objectContaining({ tier: "starter", vpsSize: "kvm1" })
+    );
+  });
+
+  it("keeps a Starter kvm2 pin that no other plan explains", async () => {
+    const row = biz({ tier: "starter", vps_size: "kvm2" });
+    const deps = makeDeps({
+      listBusinesses: vi.fn(async () => [row]),
+      listSubscriptionTiersByBusinessIds: vi.fn(
+        async () =>
+          new Map<string, Array<"starter" | "standard" | "enterprise">>([
+            [BIZ, ["starter"]]
+          ])
+      ),
+      getBusiness: vi.fn(async () => row)
+    });
+    const result = await run(deps);
+    expect(result.findings[0]?.kind).toBe("migrated");
+    expect(deps.orchestrateProvisioning).toHaveBeenCalledWith(
+      expect.objectContaining({ vpsSize: "kvm2" })
+    );
+  });
+
+  it("keeps the savings gate when a null pin is a kept Starter box", async () => {
+    const row = biz({ tier: "standard", vps_size: null });
+    const deps = makeDeps({
+      listBusinesses: vi.fn(async () => [row]),
+      listSubscriptionTiersByBusinessIds: vi.fn(
+        async () =>
+          new Map<string, Array<"starter" | "standard" | "enterprise">>([
+            [BIZ, ["starter", "standard"]]
+          ])
+      ),
+      getBusiness: vi.fn(async () => row),
+      // Force the same-size kvm2 buy under the savings gate. A false kvm8
+      // comparison would skip the gate.
+    });
+    const result = await runContractUpgradeSweep(deps, { now: NOW, savingsThreshold: 0.9 });
+    expect(result.migrated).toBe(0);
+    expect(result.findings[0]?.kind).toBe("skipped_economics");
+    expect(deps.orchestrateProvisioning).not.toHaveBeenCalled();
   });
 });

@@ -2,8 +2,9 @@
  * Fleet term-renewal sweep (cron): before a Stripe-backed tenant's Hostinger
  * box renews at full price, buy a fresh term-priced box when the live catalog
  * first-period price undercuts renewal by at least 10%, then migrate the
- * tenant onto it. The old box is pooled with auto-renew off and
- * `never_renew: true`.
+ * tenant onto it. A tier resize (the deployed pin is a leftover from an
+ * earlier plan) buys the new size even when that SKU is not cheaper.
+ * The old box is pooled with auto-renew off and `never_renew: true`.
  *
  * Safety: at most one migration per run; skip businesses with a hardware
  * migration lease; keep the old box renewing until cutover succeeds.
@@ -24,7 +25,12 @@ import {
 import type { BillingPeriod } from "@/lib/plans/tier";
 import { providerUsesHostingerLifecycle, resolveVpsProvider } from "@/lib/vps/provider";
 import { sharedHardwareFor } from "@/lib/vps/shared-hardware";
-import { resolveDeployedVpsSize, vpsSizeFromHostingerPlan, type VpsSize } from "@/lib/vps/size";
+import {
+  resolveHardwarePurchaseSize,
+  servingHardwareSize,
+  vpsSizeFromHostingerPlan,
+  type VpsSize
+} from "@/lib/vps/size";
 import type { OpsHardwareMigrationInput } from "@/lib/email/templates/ops-hardware-migration";
 import {
   enqueueProvisioningJob,
@@ -161,6 +167,14 @@ export type TermRenewalSweepDeps = {
     cancelAtPeriodEnd: Set<string>;
   }>;
   listSubscriptionsByBusinessIds: (businessIds: string[]) => Promise<Map<string, SubscriptionRow>>;
+  /**
+   * Every subscription tier per business, current and canceled. A deployed
+   * pin that equals one of those tiers' defaults is a leftover plan record,
+   * not a choice to keep that box. See `resolveHardwarePurchaseSize`.
+   */
+  listSubscriptionTiersByBusinessIds: (
+    businessIds: string[]
+  ) => Promise<Map<string, Array<"starter" | "standard" | "enterprise">>>;
   listCatalog: () => Promise<CatalogItem[]>;
   listBillingSubscriptions: () => Promise<BillingSubscription[]>;
   hasActiveVpsMigrationLock: (businessId: string) => Promise<boolean>;
@@ -442,9 +456,9 @@ export async function runTermRenewalSweep(
       !liveIds.cancelAtPeriodEnd.has(entry.business.id)
   );
 
-  const subByBusiness = await deps.listSubscriptionsByBusinessIds(
-    stripeBacked.map((entry) => entry.business.id)
-  );
+  const stripeBackedIds = stripeBacked.map((entry) => entry.business.id);
+  const subByBusiness = await deps.listSubscriptionsByBusinessIds(stripeBackedIds);
+  const tiersByBusiness = await deps.listSubscriptionTiersByBusinessIds(stripeBackedIds);
 
   const findings: TermRenewalSweepFinding[] = [];
   const candidates: SweepCandidate[] = [];
@@ -499,7 +513,13 @@ export async function runTermRenewalSweep(
       continue;
     }
 
-    const vpsSize = resolveDeployedVpsSize(business.tier, business.vps_size);
+    const vpsSize = resolveHardwarePurchaseSize({
+      tier: business.tier,
+      deployedPin: business.vps_size,
+      override: business.vps_size_override,
+      priorTiers: tiersByBusiness.get(business.id) ?? [],
+      hasLiveBox: true
+    });
     candidates.push({
       business,
       vmId,
@@ -519,6 +539,14 @@ export async function runTermRenewalSweep(
 
   for (const candidate of candidates) {
     const { business, vmId, vpsSize, subscription, billingSub, nextBillingAt } = candidate;
+    // Recomputed here, not in the scan loop: that loop's locals are out of
+    // scope, and the email plus the savings bypass both need this pair.
+    const deployedSize = servingHardwareSize({
+      tier: business.tier,
+      deployedPin: business.vps_size,
+      tiersOldestFirst: tiersByBusiness.get(business.id) ?? []
+    });
+    const tierResize = vpsSize !== deployedSize;
 
     // Note: never_renew on an ASSIGNED tenant box is a migration SIGNAL (billing
     // posture nags until we move them off sunk-cost hardware). Do not skip.
@@ -596,7 +624,15 @@ export async function runTermRenewalSweep(
     }
 
     const savingsRatio = renewalSavingsRatio(renewalCents, firstPeriodCents);
-    if (!meetsRenewalSavingsThreshold(renewalCents, firstPeriodCents, savingsThreshold)) {
+    // A same-size repurchase exists to capture the promo price, so it waits
+    // for the 10% gate. A tier resize is the plan the customer already paid
+    // for: skipping it because the new SKU is not cheaper would leave a
+    // Starter on kvm2, or an Enterprise upgrade on kvm2, until the catalog
+    // happens to look like a bargain.
+    if (
+      !tierResize &&
+      !meetsRenewalSavingsThreshold(renewalCents, firstPeriodCents, savingsThreshold)
+    ) {
       skippedEconomics += 1;
       findings.push({
         kind: "skipped_economics",
@@ -631,7 +667,9 @@ export async function runTermRenewalSweep(
         {
           businessId: business.id,
           vpsSize,
+          fromSize: deployedSize,
           economicsDetail:
+            `${tierResize ? `Tier resize ${deployedSize} to ${vpsSize}. ` : ""}` +
             `Renewal $${(renewalCents / 100).toFixed(2)} vs fresh first-period ` +
             `$${(firstPeriodCents / 100).toFixed(2)} (${(savingsRatio * 100).toFixed(1)}% savings). ` +
             `Next billing: ${nextBillingAt}.`,
@@ -714,6 +752,12 @@ export async function migrateTenantToFreshBox(
     businessId: string;
     vpsSize: VpsSize;
     /**
+     * Size of the box being replaced. The caller computes this with
+     * `servingHardwareSize`: a null pin is the legacy size of the oldest
+     * plan, not the current tier's fallback.
+     */
+    fromSize: VpsSize;
+    /**
      * Human-readable "why we are doing this" line for the ops emails. The
      * two sweeps that share this migration justify it differently (renewal
      * price vs contract coverage), so the reasoning is the caller's to
@@ -758,6 +802,8 @@ export async function migrateTenantToFreshBox(
   if (!biz) {
     return { ok: false, detail: "business not found" };
   }
+  const fromSize = input.fromSize;
+  const toSize = vpsSize;
 
   const guard = guardCandidate(biz);
   if (guard) {
@@ -766,8 +812,8 @@ export async function migrateTenantToFreshBox(
       businessId,
       businessName: biz.name,
       requestedBy,
-      fromSize: vpsSize,
-      toSize: vpsSize,
+      fromSize,
+      toSize,
       detail: guard
     });
     return { ok: false, detail: guard };
@@ -815,8 +861,8 @@ export async function migrateTenantToFreshBox(
       businessId,
       businessName: biz.name,
       requestedBy,
-      fromSize: vpsSize,
-      toSize: vpsSize,
+      fromSize,
+      toSize,
       detail
     });
   };

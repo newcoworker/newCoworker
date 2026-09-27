@@ -10,6 +10,7 @@ vi.mock("@/lib/db/businesses", () => ({
 vi.mock("@/lib/db/subscriptions", () => ({
   listBusinessIdsWithLiveSubscription: vi.fn(),
   listSubscriptionsByBusinessIds: vi.fn(),
+  listSubscriptionTiersByBusinessIds: vi.fn(),
   getSubscription: vi.fn(),
   updateSubscription: vi.fn()
 }));

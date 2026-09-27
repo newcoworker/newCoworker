@@ -70,6 +70,7 @@ function makeDeps(overrides: Partial<MigrateVpsSizeDeps> = {}): MigrateVpsSizeDe
     getSubscription: vi.fn(async () => subRow()),
     updateSubscription: vi.fn(async () => ({})),
     updateBusinessVpsSize: vi.fn(async () => undefined),
+    updateBusinessVpsSizeOverride: vi.fn(async () => undefined),
     getActiveVpsSshKey: vi.fn(async () => sshKeyRow()),
     retireVpsSshKeysForVps: vi.fn(async () => 1),
     hostinger: {
@@ -513,6 +514,7 @@ describe("migrateBusinessVpsSize, provision + pin", () => {
     const out = await migrateBusinessVpsSize(input, deps);
     expect(out.ok).toBe(true);
     expect(deps.updateBusinessVpsSize).toHaveBeenCalledWith(BIZ, "kvm4");
+    expect(deps.updateBusinessVpsSizeOverride).toHaveBeenCalledWith(BIZ, "kvm4");
     expect(deps.orchestrateProvisioning).toHaveBeenCalledWith({
       businessId: BIZ,
       // The replacement box is bought at the tenant's committed term.
@@ -526,6 +528,19 @@ describe("migrateBusinessVpsSize, provision + pin", () => {
       deployBudgetStartedAtMs: expect.any(Number)
     });
     expect(deps.markProvisioningJobOutcome).toHaveBeenCalledWith(BIZ, "succeeded");
+  });
+
+  it("clears the operator override when the target is the tier default", async () => {
+    const deps = makeDeps({
+      getBusiness: vi.fn(async () => bizRow({ vps_size: "kvm8" }))
+    });
+    const out = await migrateBusinessVpsSize(
+      { businessId: BIZ, targetSize: "kvm2", requestedBy: "brian@[REDACTED]" },
+      deps
+    );
+    expect(out.ok).toBe(true);
+    expect(deps.updateBusinessVpsSize).toHaveBeenCalledWith(BIZ, "kvm2");
+    expect(deps.updateBusinessVpsSizeOverride).toHaveBeenCalledWith(BIZ, null);
   });
 
   it("still completes when the post-cutover ledger mark throws", async () => {
