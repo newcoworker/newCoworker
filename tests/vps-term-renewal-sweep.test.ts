@@ -1799,4 +1799,39 @@ describe("runTermRenewalSweep purchase size", () => {
       expect.objectContaining({ tier: "starter", vpsSize: "kvm1" })
     );
   });
+
+  it("keeps the savings gate when a null pin is a kept Starter box on Standard", async () => {
+    // Oldest plan is Starter, so the unpinned box is legacy kvm2. The
+    // Standard purchase is also kvm2. Comparing against Standard's legacy
+    // kvm8 would skip the gate and buy another kvm2.
+    const row = biz({ tier: "standard", vps_size: null });
+    const deps = renewalDeps({
+      row,
+      tiers: ["starter", "standard"],
+      items: [monthlyCatalogItem("kvm2", 2400), monthlyCatalogItem("kvm8", 100)],
+      renewalCents: 2449
+    });
+    const result = await runTermRenewalSweep(deps, { now: NOW });
+    expect(result.migrated).toBe(0);
+    expect(result.findings[0].kind).toBe("skipped_economics");
+    expect(deps.orchestrateProvisioning).not.toHaveBeenCalled();
+  });
+
+  it("still resizes a kept null-pin Starter box when the new plan needs kvm8", async () => {
+    const row = biz({ tier: "enterprise", vps_size: null });
+    const deps = renewalDeps({
+      row,
+      tiers: ["starter", "enterprise"],
+      items: [monthlyCatalogItem("kvm8", 5000), monthlyCatalogItem("kvm2", 100)],
+      renewalCents: 2449
+    });
+    const result = await runTermRenewalSweep(deps, { now: NOW });
+    expect(result.migrated).toBe(1);
+    expect(deps.orchestrateProvisioning).toHaveBeenCalledWith(
+      expect.objectContaining({ tier: "enterprise", vpsSize: "kvm8" })
+    );
+    expect(deps.sendOpsEmail).toHaveBeenCalledWith(
+      expect.objectContaining({ fromSize: "kvm2", toSize: "kvm8" })
+    );
+  });
 });

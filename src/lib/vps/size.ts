@@ -172,6 +172,30 @@ export function resolveHardwarePurchaseSize(input: {
 }
 
 /**
+ * Size of the box that is actually running, for the savings gate and the
+ * ops email.
+ *
+ * A valid pin is that box. A null pin means the box was never replaced: a
+ * replacement writes the pin. The box is then the legacy size of the tier
+ * it was built as, which is the oldest subscription tier, not the current
+ * tier's legacy fallback. A Starter null pin kept through an upgrade to
+ * Standard is still kvm2. Comparing it to Standard's legacy kvm8 would
+ * look like a resize and skip the 10% savings gate.
+ *
+ * `tiersOldestFirst` is the subscription history, oldest tier first. Empty
+ * or missing history uses the current tier.
+ */
+export function servingHardwareSize(input: {
+  tier: HardwareTier;
+  deployedPin?: string | null;
+  tiersOldestFirst?: readonly HardwareTier[];
+}): VpsSize {
+  if (isVpsSize(input.deployedPin)) return input.deployedPin;
+  const builtAs = input.tiersOldestFirst?.[0] ?? input.tier;
+  return resolveDeployedVpsSize(builtAs, null);
+}
+
+/**
  * Parse a Hostinger VM detail's `plan` label ("KVM 2", "KVM 8"…) into a
  * {@link VpsSize}. Null for anything unrecognized (unknown SKU, missing
  * field), so callers can fall back to their own default. Used to label a

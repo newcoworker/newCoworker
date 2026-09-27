@@ -502,10 +502,12 @@ describe("db/subscriptions", () => {
         ],
         error: null
       });
+    const order = vi.fn().mockReturnThis();
     const db = {
       from: vi.fn().mockReturnThis(),
       select: vi.fn().mockReturnThis(),
       in: vi.fn().mockReturnThis(),
+      order,
       range
     };
 
@@ -516,6 +518,7 @@ describe("db/subscriptions", () => {
     );
     expect(range).toHaveBeenNthCalledWith(1, 0, 2);
     expect(range).toHaveBeenNthCalledWith(2, 3, 5);
+    expect(order).toHaveBeenCalledWith("created_at", { ascending: true });
     expect(result.get("biz-1")).toEqual(["standard"]);
     expect(result.get("biz-2")).toEqual(["starter", "enterprise"]);
 
@@ -523,6 +526,7 @@ describe("db/subscriptions", () => {
       from: vi.fn().mockReturnThis(),
       select: vi.fn().mockReturnThis(),
       in: vi.fn().mockReturnThis(),
+      order: vi.fn().mockReturnThis(),
       range: vi.fn().mockResolvedValue({
         data: [{ business_id: "biz-2", tier: "enterprise" }],
         error: null
@@ -537,6 +541,7 @@ describe("db/subscriptions", () => {
       from: vi.fn().mockReturnThis(),
       select: vi.fn().mockReturnThis(),
       in: vi.fn().mockReturnThis(),
+      order: vi.fn().mockReturnThis(),
       range
     };
     vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
@@ -551,6 +556,7 @@ describe("db/subscriptions", () => {
       from: vi.fn().mockReturnThis(),
       select: vi.fn().mockReturnThis(),
       in: vi.fn().mockReturnThis(),
+      order: vi.fn().mockReturnThis(),
       range
     };
     const result = await listSubscriptionTiersByBusinessIds(["biz-1"], db as never, 0);
@@ -563,6 +569,7 @@ describe("db/subscriptions", () => {
       from: vi.fn().mockReturnThis(),
       select: vi.fn().mockReturnThis(),
       in: vi.fn().mockReturnThis(),
+      order: vi.fn().mockReturnThis(),
       range: vi.fn().mockResolvedValue({ data: null, error: { message: "boom" } })
     };
     await expect(listSubscriptionTiersByBusinessIds(["biz-1"], db as never)).rejects.toThrow(
@@ -575,6 +582,7 @@ describe("db/subscriptions", () => {
       from: vi.fn().mockReturnThis(),
       select: vi.fn().mockReturnThis(),
       in: vi.fn().mockReturnThis(),
+      order: vi.fn().mockReturnThis(),
       range: vi.fn().mockResolvedValue({ data: [], error: null })
     };
     expect(await listSubscriptionTiersForBusiness("biz-missing", db as never)).toEqual([]);

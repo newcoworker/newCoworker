@@ -26,8 +26,8 @@ import type { BillingPeriod } from "@/lib/plans/tier";
 import { providerUsesHostingerLifecycle, resolveVpsProvider } from "@/lib/vps/provider";
 import { sharedHardwareFor } from "@/lib/vps/shared-hardware";
 import {
-  resolveDeployedVpsSize,
   resolveHardwarePurchaseSize,
+  servingHardwareSize,
   vpsSizeFromHostingerPlan,
   type VpsSize
 } from "@/lib/vps/size";
@@ -541,7 +541,11 @@ export async function runTermRenewalSweep(
     const { business, vmId, vpsSize, subscription, billingSub, nextBillingAt } = candidate;
     // Recomputed here, not in the scan loop: that loop's locals are out of
     // scope, and the email plus the savings bypass both need this pair.
-    const deployedSize = resolveDeployedVpsSize(business.tier, business.vps_size);
+    const deployedSize = servingHardwareSize({
+      tier: business.tier,
+      deployedPin: business.vps_size,
+      tiersOldestFirst: tiersByBusiness.get(business.id) ?? []
+    });
     const tierResize = vpsSize !== deployedSize;
 
     // Note: never_renew on an ASSIGNED tenant box is a migration SIGNAL (billing
@@ -663,6 +667,7 @@ export async function runTermRenewalSweep(
         {
           businessId: business.id,
           vpsSize,
+          fromSize: deployedSize,
           economicsDetail:
             `${tierResize ? `Tier resize ${deployedSize} to ${vpsSize}. ` : ""}` +
             `Renewal $${(renewalCents / 100).toFixed(2)} vs fresh first-period ` +
@@ -747,6 +752,12 @@ export async function migrateTenantToFreshBox(
     businessId: string;
     vpsSize: VpsSize;
     /**
+     * Size of the box being replaced. The caller computes this with
+     * `servingHardwareSize`: a null pin is the legacy size of the oldest
+     * plan, not the current tier's fallback.
+     */
+    fromSize: VpsSize;
+    /**
      * Human-readable "why we are doing this" line for the ops emails. The
      * two sweeps that share this migration justify it differently (renewal
      * price vs contract coverage), so the reasoning is the caller's to
@@ -791,7 +802,7 @@ export async function migrateTenantToFreshBox(
   if (!biz) {
     return { ok: false, detail: "business not found" };
   }
-  const fromSize = resolveDeployedVpsSize(biz.tier, biz.vps_size);
+  const fromSize = input.fromSize;
   const toSize = vpsSize;
 
   const guard = guardCandidate(biz);

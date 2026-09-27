@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { resolveHardwarePurchaseSize } from "@/lib/vps/size";
+import { resolveHardwarePurchaseSize, servingHardwareSize } from "@/lib/vps/size";
 
 describe("resolveHardwarePurchaseSize", () => {
   it("lets an operator override win over a leftover pin (keep kvm2 on Starter)", () => {
@@ -186,5 +186,50 @@ describe("resolveHardwarePurchaseSize", () => {
         hasLiveBox: true
       })
     ).toBe("kvm8");
+  });
+});
+
+describe("servingHardwareSize", () => {
+  it("uses an explicit pin, including when history would describe a different box", () => {
+    expect(
+      servingHardwareSize({
+        tier: "standard",
+        deployedPin: "kvm4",
+        tiersOldestFirst: ["starter", "standard"]
+      })
+    ).toBe("kvm4");
+  });
+
+  it("treats a null pin as the legacy size of the oldest plan", () => {
+    // Starter built as kvm2, then upgraded to Standard and the box was kept.
+    // Standard's own null-pin fallback is kvm8, which this box is not.
+    expect(
+      servingHardwareSize({
+        tier: "standard",
+        deployedPin: null,
+        tiersOldestFirst: ["starter", "standard"]
+      })
+    ).toBe("kvm2");
+    expect(
+      servingHardwareSize({
+        tier: "enterprise",
+        deployedPin: null,
+        tiersOldestFirst: ["standard", "enterprise"]
+      })
+    ).toBe("kvm8");
+  });
+
+  it("uses the current tier when history is missing or the pin is corrupt", () => {
+    expect(servingHardwareSize({ tier: "starter", deployedPin: null })).toBe("kvm2");
+    expect(servingHardwareSize({ tier: "standard", deployedPin: null, tiersOldestFirst: [] })).toBe(
+      "kvm8"
+    );
+    expect(
+      servingHardwareSize({
+        tier: "standard",
+        deployedPin: "nope",
+        tiersOldestFirst: ["starter"]
+      })
+    ).toBe("kvm2");
   });
 });

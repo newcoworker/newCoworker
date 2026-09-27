@@ -43,8 +43,8 @@ import { hostingerTermMonths, type HostingerBillingTerm } from "@/lib/hostinger/
 import { paidThroughFromBillingSub } from "@/lib/db/vps-inventory";
 import { billingCycleMonths } from "@/lib/admin/cost-sync";
 import {
-  resolveDeployedVpsSize,
   resolveHardwarePurchaseSize,
+  servingHardwareSize,
   type VpsSize
 } from "@/lib/vps/size";
 import {
@@ -404,7 +404,11 @@ export async function runContractUpgradeSweep(
 
   for (const candidate of candidates) {
     const { business, vmId, vpsSize, subscription, billingSub, nextBillingAt, term } = candidate;
-    const deployedSize = resolveDeployedVpsSize(business.tier, business.vps_size);
+    const deployedSize = servingHardwareSize({
+      tier: business.tier,
+      deployedPin: business.vps_size,
+      tiersOldestFirst: tiersByBusiness.get(business.id) ?? []
+    });
     const tierResize = vpsSize !== deployedSize;
 
     if (await deps.hasActiveVpsMigrationLock(business.id)) {
@@ -511,6 +515,7 @@ export async function runContractUpgradeSweep(
         {
           businessId: business.id,
           vpsSize,
+          fromSize: deployedSize,
           economicsDetail:
             `${tierResize ? `Tier resize ${deployedSize} to ${vpsSize}. ` : ""}` +
             `Contract upgrade: ${candidate.shortfallMonths} month(s) of the ` +

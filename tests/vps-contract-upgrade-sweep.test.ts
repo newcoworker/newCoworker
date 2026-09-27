@@ -1134,4 +1134,24 @@ describe("runContractUpgradeSweep purchase size", () => {
       expect.objectContaining({ vpsSize: "kvm2" })
     );
   });
+
+  it("keeps the savings gate when a null pin is a kept Starter box", async () => {
+    const row = biz({ tier: "standard", vps_size: null });
+    const deps = makeDeps({
+      listBusinesses: vi.fn(async () => [row]),
+      listSubscriptionTiersByBusinessIds: vi.fn(
+        async () =>
+          new Map<string, Array<"starter" | "standard" | "enterprise">>([
+            [BIZ, ["starter", "standard"]]
+          ])
+      ),
+      getBusiness: vi.fn(async () => row),
+      // Force the same-size kvm2 buy under the savings gate. A false kvm8
+      // comparison would skip the gate.
+    });
+    const result = await runContractUpgradeSweep(deps, { now: NOW, savingsThreshold: 0.9 });
+    expect(result.migrated).toBe(0);
+    expect(result.findings[0]?.kind).toBe("skipped_economics");
+    expect(deps.orchestrateProvisioning).not.toHaveBeenCalled();
+  });
 });

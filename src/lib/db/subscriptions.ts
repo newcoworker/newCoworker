@@ -361,7 +361,9 @@ function isSubscriptionTier(value: unknown): value is SubscriptionRow["tier"] {
  * purchase sizing needs the older plans too: a kvm2 pin on a Starter is the
  * Standard default when a Standard row exists, and the current plan's
  * default otherwise. Pages past the 1000-row response cap so a full history
- * cannot be silently truncated into the wrong size.
+ * cannot be silently truncated into the wrong size. Ordered oldest first:
+ * a null pin was never replaced, so the first tier is the plan the live
+ * box was built as.
  */
 export async function listSubscriptionTiersByBusinessIds(
   businessIds: string[],
@@ -378,6 +380,7 @@ export async function listSubscriptionTiersByBusinessIds(
       .from("subscriptions")
       .select("business_id, tier")
       .in("business_id", businessIds)
+      .order("created_at", { ascending: true })
       .range(from, from + size - 1);
     if (error) throw new Error(`listSubscriptionTiersByBusinessIds: ${error.message}`);
     const rows = (data ?? []) as Array<{ business_id: string; tier: unknown }>;
