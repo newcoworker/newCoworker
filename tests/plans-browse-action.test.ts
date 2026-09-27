@@ -9,7 +9,6 @@ import {
   browseActionRefusal,
   browseActionRefusalForBusiness
 } from "@/lib/plans/browse-action";
-import { BROWSE_ACTION_HARDWARE_MESSAGE } from "../../supabase/functions/_shared/browse_action_tier";
 import {
   collectBrowseActionSteps,
   flowStepsIncludeBrowseAction,
@@ -40,8 +39,11 @@ describe("browse_action tier gate", () => {
   });
 
   it("blocks an explicit kvm1 pin with a hardware message, not the upgrade message", () => {
-    expect(browseActionRefusal("standard", "kvm1")).toBe(BROWSE_ACTION_HARDWARE_MESSAGE);
-    expect(browseActionRefusal("enterprise", "kvm1")).toBe(BROWSE_ACTION_HARDWARE_MESSAGE);
+    const hardware = browseActionRefusal("standard", "kvm1");
+    expect(hardware).toContain("starter machine");
+    expect(hardware).toContain("1 vCPU, 4 GB");
+    expect(hardware).not.toBe(BROWSE_ACTION_UPGRADE_MESSAGE);
+    expect(browseActionRefusal("enterprise", "kvm1")).toBe(hardware);
     expect(browseActionRefusal("enterprise", "kvm2")).toBeNull();
     expect(browseActionRefusal("standard", "kvm2")).toBeNull();
     expect(browseActionRefusal("standard", null)).toBeNull();
@@ -67,7 +69,7 @@ describe("browse_action tier gate", () => {
         "biz-1",
         makeDb({ data: { tier: "standard", vps_size: "kvm1" }, error: null })
       )
-    ).toBe(BROWSE_ACTION_HARDWARE_MESSAGE);
+    ).toBe(browseActionRefusal("standard", "kvm1"));
     expect(
       await browseActionRefusalForBusiness("biz-1", makeDb({ data: null, error: null }))
     ).toBe(BROWSE_ACTION_UPGRADE_MESSAGE);
@@ -158,7 +160,7 @@ describe("validateBrowseActionSteps", () => {
       makeDb({ data: { tier: "standard", vps_size: "kvm1" }, error: null })
     );
     const issues = await validateBrowseActionSteps("biz", defWithBrowse);
-    expect(issues).toEqual([BROWSE_ACTION_HARDWARE_MESSAGE]);
+    expect(issues).toEqual([browseActionRefusal("standard", "kvm1")]);
   });
 
   it("detects browse_action nested under a branch for the editor banner", () => {
