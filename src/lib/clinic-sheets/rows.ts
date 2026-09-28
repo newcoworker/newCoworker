@@ -28,7 +28,7 @@ export const CLINIC_SHEET_PAGE_ROWS = 1000;
  * Hard stop so a grid someone dragged to the bottom cannot turn one poll
  * into dozens of reads. A full page at this cap is reported as truncated.
  */
-export const CLINIC_SHEET_MAX_ROWS = 10_000;
+const CLINIC_SHEET_MAX_ROWS = 10_000;
 
 function headerKey(cell: string): string {
   return cell.trim().toLowerCase().replace(/[^a-z]/g, "");
