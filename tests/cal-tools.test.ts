@@ -287,7 +287,7 @@ describe("Cal.com webhook processor", () => {
     const cancelledSig = createHmac("sha256", "secret").update(cancelled).digest("hex");
     await processCalWebhook(BIZ, cancelled, cancelledSig, "secret");
     expect(fireBookingGoalsForIdentities).toHaveBeenCalledTimes(1);
-    vi.mocked(fireBookingGoalsForIdentities).mockRejectedValueOnce(new Error("goal down"));
+    vi.mocked(fireBookingGoalsForIdentities).mockRejectedValueOnce("goal down");
     const again = JSON.stringify({
       triggerEvent: "BOOKING_RESCHEDULED",
       payload: { uid: "bk_3", attendees: [{ name: "Ada", email: "a@b.co", phone: "+15551212" }] }

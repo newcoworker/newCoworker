@@ -136,7 +136,10 @@ describe("Cal.com API client", () => {
           data: [
             { uid: "bk_1", start: "2027-06-01T15:00:00.000Z", title: "Intro", attendees: [{ email: "a@b.co", phoneNumber: "+1555" }] },
             { id: 9 },
-            { title: "no start" }
+            { uid: "no-start" },
+            { title: "no start" },
+            { uid: "blank-phone", start: "2027-08-01T15:00:00.000Z", attendees: [{ phoneNumber: "  ", phone: "555" }] },
+            { uid: "weird-attendees", start: "2027-08-02T15:00:00.000Z", attendees: "nope" }
           ]
         });
       }
@@ -157,6 +160,20 @@ describe("Cal.com API client", () => {
         title: "Intro",
         attendeeEmail: "a@b.co",
         attendeePhone: "+1555"
+      },
+      {
+        eventId: "blank-phone",
+        startIso: "2027-08-01T15:00:00.000Z",
+        title: null,
+        attendeeEmail: null,
+        attendeePhone: "555"
+      },
+      {
+        eventId: "weird-attendees",
+        startIso: "2027-08-02T15:00:00.000Z",
+        title: null,
+        attendeeEmail: null,
+        attendeePhone: null
       }
     ]);
     expect(String(fetchMock.mock.calls[0][0])).toContain("attendeeEmail=A%40b.co");

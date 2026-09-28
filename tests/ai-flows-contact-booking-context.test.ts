@@ -975,7 +975,7 @@ describe("Cal.com booking context", () => {
         ]
       })
     });
-    const hit = await contactBookingContextForPhone(BIZ, PHONE, booked, fakeDb([CONTACT_ROW]), "America/New_York");
+    const hit = await contactBookingContextForPhone(BIZ, PHONE, booked, fakeDb([CONTACT_ROW]));
     expect(hit.status).toBe("booked");
     expect(hit.line).toContain("Intro");
     const unnamed = deps({
