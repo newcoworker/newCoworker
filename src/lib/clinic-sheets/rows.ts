@@ -16,6 +16,20 @@ export type ParsedClinicSheet =
 
 const COLUMN_G = 6;
 
+/**
+ * Rows in one values.get. An open-ended `A:Z` makes Sheets materialize the
+ * whole column and is a known source of intermittent HTTP 500s, including
+ * on sheets that are only a few dozen rows. The reader pages these windows
+ * from row 1 and stops when a window comes back short.
+ */
+export const CLINIC_SHEET_PAGE_ROWS = 1000;
+
+/**
+ * Hard stop so a grid someone dragged to the bottom cannot turn one poll
+ * into dozens of reads. A full page at this cap is reported as truncated.
+ */
+export const CLINIC_SHEET_MAX_ROWS = 10_000;
+
 function headerKey(cell: string): string {
   return cell.trim().toLowerCase().replace(/[^a-z]/g, "");
 }
@@ -70,7 +84,22 @@ export function parseClinicSheetRows(
   return { ok: true, patients };
 }
 
-/** A1 range for a tab title. The title can change; the caller resolved it from the gid. */
-export function clinicSheetA1Range(title: string): string {
-  return `'${title.replace(/'/g, "''")}'!A:Z`;
+/**
+ * How far to page. A missing or unusable grid size uses one page. A grid
+ * taller than the cap is clipped, and the caller is told so the rows past
+ * the cap are not mistaken for "not on the sheet".
+ */
+export function clinicSheetRowLimit(rowCount: unknown): { limit: number; gridExceedsCap: boolean } {
+  if (typeof rowCount !== "number" || !Number.isInteger(rowCount) || rowCount < 1) {
+    return { limit: CLINIC_SHEET_PAGE_ROWS, gridExceedsCap: false };
+  }
+  if (rowCount > CLINIC_SHEET_MAX_ROWS) {
+    return { limit: CLINIC_SHEET_MAX_ROWS, gridExceedsCap: true };
+  }
+  return { limit: rowCount, gridExceedsCap: false };
+}
+
+/** A1 window for a tab title. The title can change; the caller resolved it from the gid. */
+export function clinicSheetA1Range(title: string, startRow: number, endRow: number): string {
+  return `'${title.replace(/'/g, "''")}'!A${startRow}:Z${endRow}`;
 }

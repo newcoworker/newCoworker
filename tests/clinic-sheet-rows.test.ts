@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { clinicSheetA1Range, parseClinicSheetRows } from "@/lib/clinic-sheets/rows";
+import {
+  CLINIC_SHEET_MAX_ROWS,
+  CLINIC_SHEET_PAGE_ROWS,
+  clinicSheetA1Range,
+  clinicSheetRowLimit,
+  parseClinicSheetRows
+} from "@/lib/clinic-sheets/rows";
 
 const HEADERS = ["First Name", "Last Name", "Phone", "D", "E", "F", "Program"];
 
@@ -136,7 +142,44 @@ describe("parseClinicSheetRows", () => {
 });
 
 describe("clinicSheetA1Range", () => {
-  it("quotes a tab title and doubles apostrophes", () => {
-    expect(clinicSheetA1Range("O'Brien")).toBe("'O''Brien'!A:Z");
+  it("quotes a tab title and bounds the window", () => {
+    expect(clinicSheetA1Range("O'Brien", 1, 1000)).toBe("'O''Brien'!A1:Z1000");
+  });
+});
+
+describe("clinicSheetRowLimit", () => {
+  it("uses one page when the grid size is missing or unusable", () => {
+    expect(clinicSheetRowLimit(undefined)).toEqual({
+      limit: CLINIC_SHEET_PAGE_ROWS,
+      gridExceedsCap: false
+    });
+    expect(clinicSheetRowLimit(0)).toEqual({
+      limit: CLINIC_SHEET_PAGE_ROWS,
+      gridExceedsCap: false
+    });
+    expect(clinicSheetRowLimit(-5)).toEqual({
+      limit: CLINIC_SHEET_PAGE_ROWS,
+      gridExceedsCap: false
+    });
+    expect(clinicSheetRowLimit(1.5)).toEqual({
+      limit: CLINIC_SHEET_PAGE_ROWS,
+      gridExceedsCap: false
+    });
+    expect(clinicSheetRowLimit("1000")).toEqual({
+      limit: CLINIC_SHEET_PAGE_ROWS,
+      gridExceedsCap: false
+    });
+  });
+
+  it("keeps a grid that fits and clips one that does not", () => {
+    expect(clinicSheetRowLimit(86)).toEqual({ limit: 86, gridExceedsCap: false });
+    expect(clinicSheetRowLimit(CLINIC_SHEET_MAX_ROWS)).toEqual({
+      limit: CLINIC_SHEET_MAX_ROWS,
+      gridExceedsCap: false
+    });
+    expect(clinicSheetRowLimit(CLINIC_SHEET_MAX_ROWS + 1)).toEqual({
+      limit: CLINIC_SHEET_MAX_ROWS,
+      gridExceedsCap: true
+    });
   });
 });

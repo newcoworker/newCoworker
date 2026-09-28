@@ -5,9 +5,13 @@ import {
   CLINIC_SHEETS_SOURCE,
   type ClinicSheetTarget
 } from "@/lib/clinic-sheets/config";
-import { clinicSheetsKeyFromEnv, readClinicSheetTab } from "@/lib/clinic-sheets/read";
+import {
+  clinicSheetsKeyFromEnv,
+  readClinicSheetTab,
+  type ClinicSheetReadStage
+} from "@/lib/clinic-sheets/read";
 import { parseClinicSheetRows, type ClinicSheetPatient } from "@/lib/clinic-sheets/rows";
-import { recordSystemLog } from "@/lib/db/system-logs";
+import { recordFailure, recordSystemLog } from "@/lib/db/system-logs";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 
 type Db = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
@@ -35,7 +39,8 @@ type PollDeps = {
  * marks every patient already on it as seen and does not call. A later row
  * with a new phone is handed to the clinic-sheet flow. A failed read,
  * including the robot being removed from the share, is logged and does not
- * move the baseline.
+ * move the baseline. Google 429 and 5xx are retried inside the read, so a
+ * single Sheets HTTP 500 does not skip the sheet for that minute.
  */
 export async function pollClinicSheets(deps: PollDeps = {}): Promise<ClinicSheetPollResult> {
   const log = deps.log ?? recordSystemLog;
@@ -74,20 +79,46 @@ export async function pollClinicSheets(deps: PollDeps = {}): Promise<ClinicSheet
     });
     if (!read.ok) {
       result.failed += 1;
+      // recordFailure, not a hard error: this poll runs about once a minute,
+      // and the read already retried a transient Sheets 500. The first miss
+      // in the window is a warning. A repeat is an error, because the next
+      // minute has been and gone and new rows are still not being read.
+      await recordFailure(
+        {
+          businessId: CLINIC_SHEETS_BUSINESS_ID,
+          source: "clinic_sheet",
+          event: "clinic_sheet_read_failed",
+          message: readFailureMessage(read.status, read.stage),
+          payload: {
+            spreadsheet_id: target.spreadsheetId,
+            sheet_gid: target.sheetGid,
+            clinic_name: target.clinicName,
+            status: read.status,
+            stage: read.stage,
+            detail: read.detail
+          }
+        },
+        undefined,
+        db
+      );
+      continue;
+    }
+
+    if (read.truncated) {
       await log({
         businessId: CLINIC_SHEETS_BUSINESS_ID,
         source: "clinic_sheet",
-        level: "error",
-        event: "clinic_sheet_read_failed",
-        message: readFailureMessage(read.status),
+        level: "warn",
+        event: "clinic_sheet_read_truncated",
+        message:
+          "Clinic sheet grid is taller than the reader cap, so rows below the cap were not read",
         payload: {
           spreadsheet_id: target.spreadsheetId,
           sheet_gid: target.sheetGid,
           clinic_name: target.clinicName,
-          status: read.status
+          tab_title: read.grid.title
         }
       });
-      continue;
     }
 
     const parsed = parseClinicSheetRows(read.grid.values, {
@@ -257,9 +288,18 @@ function logHandoffFailed(
   });
 }
 
-function readFailureMessage(status: number): string {
+function readFailureMessage(status: number, stage: ClinicSheetReadStage): string {
+  if (status === 401) {
+    return "Clinic sheet read failed. The robot could not sign in to Google.";
+  }
   if (status === 403 || status === 404) {
     return "Clinic sheet read failed. The robot may have been removed from the share, or the spreadsheet is gone.";
+  }
+  if (status === 429) {
+    return "Clinic sheet read failed. Google Sheets rate limited the robot.";
+  }
+  if (status >= 500) {
+    return `Clinic sheet read failed. Google Sheets returned HTTP ${status} on the ${stage} request after retries.`;
   }
   return "Clinic sheet read failed";
 }
