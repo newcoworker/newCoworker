@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-  CLINIC_SHEET_MAX_ROWS,
   CLINIC_SHEET_PAGE_ROWS,
   clinicSheetA1Range,
   clinicSheetRowLimit,
@@ -173,13 +172,13 @@ describe("clinicSheetRowLimit", () => {
 
   it("keeps a grid that fits and clips one that does not", () => {
     expect(clinicSheetRowLimit(86)).toEqual({ limit: 86, gridExceedsCap: false });
-    expect(clinicSheetRowLimit(CLINIC_SHEET_MAX_ROWS)).toEqual({
-      limit: CLINIC_SHEET_MAX_ROWS,
+    const capped = clinicSheetRowLimit(1_000_000);
+    expect(capped.gridExceedsCap).toBe(true);
+    expect(capped.limit).toBeGreaterThan(CLINIC_SHEET_PAGE_ROWS);
+    expect(clinicSheetRowLimit(capped.limit)).toEqual({
+      limit: capped.limit,
       gridExceedsCap: false
     });
-    expect(clinicSheetRowLimit(CLINIC_SHEET_MAX_ROWS + 1)).toEqual({
-      limit: CLINIC_SHEET_MAX_ROWS,
-      gridExceedsCap: true
-    });
+    expect(clinicSheetRowLimit(capped.limit + 1)).toEqual(capped);
   });
 });

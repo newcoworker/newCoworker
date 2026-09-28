@@ -1,7 +1,7 @@
 import { generateKeyPairSync } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import { clinicSheetsKeyFromEnv, readClinicSheetTab } from "@/lib/clinic-sheets/read";
-import { CLINIC_SHEET_MAX_ROWS, CLINIC_SHEET_PAGE_ROWS } from "@/lib/clinic-sheets/rows";
+import { CLINIC_SHEET_PAGE_ROWS, clinicSheetRowLimit } from "@/lib/clinic-sheets/rows";
 
 const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const KEY = {
@@ -499,7 +499,9 @@ describe("readClinicSheetTab", () => {
       if (url.includes("/values/")) {
         return jsonResponse({ values: Array.from({ length: CLINIC_SHEET_PAGE_ROWS }, () => ["x"]) });
       }
-      return jsonResponse(metaSheet({ sheetId: 1, title: "Tab", rowCount: CLINIC_SHEET_MAX_ROWS + 50 }));
+      return jsonResponse(
+        metaSheet({ sheetId: 1, title: "Tab", rowCount: clinicSheetRowLimit(1_000_000).limit + 50 })
+      );
     }) as typeof fetch;
     const read = await readClinicSheetTab({
       key: KEY,
@@ -510,7 +512,7 @@ describe("readClinicSheetTab", () => {
     expect(read.ok).toBe(true);
     if (!read.ok) return;
     expect(read.truncated).toBe(true);
-    expect(read.grid.values).toHaveLength(CLINIC_SHEET_MAX_ROWS);
+    expect(read.grid.values).toHaveLength(clinicSheetRowLimit(1_000_000).limit);
   });
 
   it("does not mark a grid that fits as truncated when the last window is full", async () => {
