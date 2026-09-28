@@ -31,8 +31,13 @@ Two paths, and they must stay apart.
    from. Dane Functional Health sends the row only when column G is exactly
    `10-Day`. The same phone on the same sheet is sent once. Renaming a tab
    does not break the read (the tab is the gid). A new spreadsheet, or a
-   renamed name or phone column, does. A failed read, including the robot
-   being removed from the share, is a system log.
+   renamed name or phone column, does. The read asks for a bounded `A1:Z`
+   window, not an open-ended `A:Z`, and retries a Google Sheets HTTP 408,
+   429, or 5xx before giving up. A 401, 403, or 404 is not retried. A failed
+   read, including the robot being removed from the share, is a system log
+   whose payload has the HTTP status, which request failed (token, metadata,
+   values, or a missing gid), and the response body. The first failed minute in a 15 minute
+   window is a warning. A repeat is an error.
 
 ## Flows
 
