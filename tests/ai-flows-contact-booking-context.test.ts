@@ -956,6 +956,68 @@ describe("contactBookingContextForPhone Acuity arm", () => {
   });
 });
 
+describe("Cal.com booking context", () => {
+  const CAL_CONN = { provider: "cal" as const, providerConfigKey: "cal", connectionId: "cal-1" };
+
+  it("reports an upcoming Cal.com booking and says none when the lookup is empty or refused", async () => {
+    const booked = deps({
+      resolveConnection: vi.fn().mockResolvedValue(CAL_CONN),
+      listCalUpcoming: vi.fn().mockResolvedValue({
+        ok: true,
+        bookings: [
+          {
+            eventId: "bk_1",
+            startIso: FUTURE,
+            name: "Intro",
+            customerEmail: "tim@trustyourtalent.ca",
+            customerPhone: null
+          }
+        ]
+      })
+    });
+    const hit = await contactBookingContextForPhone(BIZ, PHONE, booked, fakeDb([CONTACT_ROW]), "America/New_York");
+    expect(hit.status).toBe("booked");
+    expect(hit.line).toContain("Intro");
+    const unnamed = deps({
+      resolveConnection: vi.fn().mockResolvedValue(CAL_CONN),
+      listCalUpcoming: vi.fn().mockResolvedValue({
+        ok: true,
+        bookings: [
+          {
+            eventId: "bk_2",
+            startIso: FUTURE,
+            name: null,
+            customerEmail: "tim@trustyourtalent.ca",
+            customerPhone: null
+          }
+        ]
+      })
+    });
+    const fallback = await contactBookingContextForPhone(
+      BIZ,
+      PHONE,
+      unnamed,
+      fakeDb([CONTACT_ROW]),
+      "America/New_York"
+    );
+    expect(fallback.line).toContain("Appointment");
+    const empty = deps({
+      resolveConnection: vi.fn().mockResolvedValue(CAL_CONN),
+      listCalUpcoming: vi.fn().mockResolvedValue({ ok: true, bookings: [] })
+    });
+    await expect(
+      contactBookingContextForPhone(BIZ, PHONE, empty, fakeDb([CONTACT_ROW]))
+    ).resolves.toEqual({ status: "none", line: null });
+    const refused = deps({
+      resolveConnection: vi.fn().mockResolvedValue(CAL_CONN),
+      listCalUpcoming: vi.fn().mockResolvedValue({ ok: false, reason: "refused" })
+    });
+    await expect(
+      contactBookingContextForPhone(BIZ, PHONE, refused, fakeDb([CONTACT_ROW]))
+    ).resolves.toEqual({ status: "none", line: null });
+  });
+});
+
 describe("acuityAppointmentMatchesContact", () => {
   const item = (overrides: Record<string, unknown> = {}) =>
     ({

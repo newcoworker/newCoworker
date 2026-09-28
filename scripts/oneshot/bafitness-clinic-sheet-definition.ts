@@ -9,9 +9,10 @@
  * source, so this flow does not run on them.
  *
  * On a new row: welcome email from the owner's connected mailbox when the
- * sheet has an email, then the call, then one text if that call did not
- * reach a live conversation. There is no calendar connection, so a live
- * conversation is not texted again. The flow does not create a contact.
+ * sheet has an email, then the call. A text follows when the call does not
+ * connect, and a different text follows when they spoke but did not book.
+ * An appointment_booked goal stops the rest once Cal.com has the intro.
+ * The flow does not create a contact.
  *
  * Dane Functional Health is Pacific. Eros Vitality and New Jersey Weight
  * Loss Company are Eastern. A blank clinic name, or the sentinel "none",
@@ -146,12 +147,18 @@ function placeCall(id: string, timezone: string) {
   };
 }
 
-function followUpSms(id: string, outcome: "no_answer" | "not_placed" | "failed") {
+const SPOKE_SMS = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. Thanks for speaking with me about the complimentary 10-day coaching included with {{vars.clinic_name}}. You can book your intro call here: ${BAFITNESS_BOOKING_URL}`;
+
+function followUpSms(
+  id: string,
+  body: string,
+  outcome: "no_answer" | "not_placed" | "failed" | "answered" | "transferred"
+) {
   return {
     id,
     type: "send_sms" as const,
     to: "{{vars.lead_phone}}",
-    body: FOLLOW_UP_SMS,
+    body,
     when: { var: "call_outcome" as const, equals: outcome }
   };
 }
@@ -159,9 +166,11 @@ function followUpSms(id: string, outcome: "no_answer" | "not_placed" | "failed")
 function callThenText(callId: string, timezone: string, prefix: string) {
   return [
     placeCall(callId, timezone),
-    followUpSms(`${prefix}_no_answer`, "no_answer"),
-    followUpSms(`${prefix}_not_placed`, "not_placed"),
-    followUpSms(`${prefix}_failed`, "failed")
+    followUpSms(`${prefix}_no_answer`, FOLLOW_UP_SMS, "no_answer"),
+    followUpSms(`${prefix}_not_placed`, FOLLOW_UP_SMS, "not_placed"),
+    followUpSms(`${prefix}_failed`, FOLLOW_UP_SMS, "failed"),
+    followUpSms(`${prefix}_answered`, SPOKE_SMS, "answered"),
+    followUpSms(`${prefix}_transferred`, SPOKE_SMS, "transferred")
   ];
 }
 
@@ -254,6 +263,12 @@ export function buildBafitnessClinicSheetDefinition(): AiFlowDefinition {
           }
         ],
         else: callThenText("s_call_eastern", "America/New_York", "s_text_eastern")
+      },
+      {
+        id: "s_booked",
+        type: "goal",
+        label: "Intro call booked",
+        events: [{ kind: "appointment_booked" }]
       }
     ]
   };

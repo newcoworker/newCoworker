@@ -12,11 +12,18 @@ vi.mock("@/lib/cal/client", async (importOriginal) => {
     createCalBooking: vi.fn(),
     cancelCalBooking: vi.fn(),
     rescheduleCalBooking: vi.fn(),
-    selectCalEventType: vi.fn()
+    selectCalEventType: vi.fn(),
+    listCalUpcomingBookings: vi.fn()
   };
 });
 vi.mock("@/lib/ai-flows/webhook-events", () => ({
   processWebhookFlowEvent: vi.fn(async () => ({ enqueued: 1 }))
+}));
+vi.mock("@/lib/ai-flows/booking-goal-fire", () => ({
+  fireBookingGoalsForIdentities: vi.fn(async () => ({ goalsFired: 1, jumpedRuns: 1 }))
+}));
+vi.mock("@/lib/supabase/server", () => ({
+  createSupabaseServiceClient: vi.fn(async () => ({ from: vi.fn() }))
 }));
 
 import { getCalConnectionByBusiness } from "@/lib/db/cal-connections";
@@ -26,12 +33,21 @@ import {
   createCalBooking,
   listCalEventTypes,
   listCalSlotStarts,
+  listCalUpcomingBookings,
   rescheduleCalBooking,
   selectCalEventType
 } from "@/lib/cal/client";
-import { bookCalAppointment, cancelCalAppointment, findCalSlots, rescheduleCalAppointment } from "@/lib/calendar-tools/cal";
+import {
+  bookCalAppointment,
+  cancelCalAppointment,
+  findCalSlots,
+  listCalUpcomingForAttendee,
+  rescheduleCalAppointment
+} from "@/lib/calendar-tools/cal";
 import { processCalWebhook } from "@/lib/cal/webhook";
 import { processWebhookFlowEvent } from "@/lib/ai-flows/webhook-events";
+import { fireBookingGoalsForIdentities } from "@/lib/ai-flows/booking-goal-fire";
+import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { createHmac } from "node:crypto";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
@@ -257,5 +273,102 @@ describe("Cal.com webhook processor", () => {
       BIZ,
       expect.objectContaining({ source: "cal_com", eventId: "bk_1" })
     );
+    expect(fireBookingGoalsForIdentities).toHaveBeenCalledTimes(1);
+    expect(fireBookingGoalsForIdentities).toHaveBeenCalledWith(
+      expect.anything(),
+      BIZ,
+      [expect.objectContaining({ email: "a@b.co", name: "Ada" })]
+    );
+    expect(createSupabaseServiceClient).toHaveBeenCalled();
+    const cancelled = JSON.stringify({
+      triggerEvent: "BOOKING_CANCELLED",
+      payload: { uid: "bk_9", attendees: [{ email: "a@b.co", phoneNumber: "+15551212" }] }
+    });
+    const cancelledSig = createHmac("sha256", "secret").update(cancelled).digest("hex");
+    await processCalWebhook(BIZ, cancelled, cancelledSig, "secret");
+    expect(fireBookingGoalsForIdentities).toHaveBeenCalledTimes(1);
+    vi.mocked(fireBookingGoalsForIdentities).mockRejectedValueOnce(new Error("goal down"));
+    const again = JSON.stringify({
+      triggerEvent: "BOOKING_RESCHEDULED",
+      payload: { uid: "bk_3", attendees: [{ name: "Ada", email: "a@b.co", phone: "+15551212" }] }
+    });
+    const againSig = createHmac("sha256", "secret").update(again).digest("hex");
+    await expect(processCalWebhook(BIZ, again, againSig, "secret")).resolves.toEqual({ ok: true });
+  });
+});
+
+describe("listCalUpcomingForAttendee", () => {
+  const NOW = Date.parse("2027-01-01T00:00:00.000Z");
+  const row = (over: Record<string, unknown> = {}) => ({
+    eventId: "bk_1",
+    startIso: "2027-06-01T15:00:00.000Z",
+    title: "Intro",
+    attendeeEmail: "a@b.co",
+    attendeePhone: null,
+    ...over
+  });
+
+  it("matches email, then phone, and fails open on Cal.com errors", async () => {
+    vi.mocked(getCalConnectionByBusiness).mockResolvedValue(null as never);
+    await expect(listCalUpcomingForAttendee(BIZ, { phones: [], email: null })).resolves.toEqual({
+      ok: false,
+      reason: "not_connected"
+    });
+    vi.mocked(getCalConnectionByBusiness).mockResolvedValue(CONN as never);
+    await expect(listCalUpcomingForAttendee(BIZ, { phones: [], email: "  " })).resolves.toEqual({
+      ok: true,
+      bookings: []
+    });
+    vi.mocked(listCalUpcomingBookings).mockResolvedValue([
+      row({ startIso: "2020-01-01T00:00:00.000Z" }),
+      row({ eventId: "bk_1", startIso: "2027-06-01T15:00:00.000Z" }),
+      row({ eventId: "later", startIso: "2027-08-01T15:00:00.000Z" }),
+      row({ eventId: "sooner", startIso: "2027-02-01T15:00:00.000Z", attendeeEmail: "other@b.co" }),
+      row({ eventId: "bad", startIso: "not-a-date" })
+    ] as never);
+    const byEmail = await listCalUpcomingForAttendee(BIZ, { phones: [], email: "A@b.co" });
+    const injected = vi.fn().mockResolvedValue([]);
+    await listCalUpcomingForAttendee(
+      BIZ,
+      { phones: [], email: "a@b.co" },
+      {
+        getConnection: vi.fn().mockResolvedValue(CONN as never),
+        listBookings: injected,
+        nowMs: NOW
+      }
+    );
+    expect(injected).toHaveBeenCalledWith(CONN, "a@b.co");
+    expect(byEmail.ok && byEmail.bookings.map((b) => b.eventId)).toEqual(["bk_1", "later"]);
+    vi.mocked(listCalUpcomingBookings).mockImplementation(async (_conn, email) => {
+      if (email) return [row({ attendeeEmail: "nope@b.co", attendeePhone: null })];
+      return [
+        row({
+          eventId: "phone",
+          attendeeEmail: null,
+          attendeePhone: "+1 (555) 121-2121",
+          startIso: "2027-03-01T15:00:00.000Z"
+        })
+      ];
+    });
+    const byPhone = await listCalUpcomingForAttendee(
+      BIZ,
+      { phones: ["5551212121"], email: "missing@b.co" },
+      { nowMs: NOW }
+    );
+    expect(byPhone.ok && byPhone.bookings.map((b) => b.eventId)).toEqual(["phone"]);
+    vi.mocked(listCalUpcomingBookings).mockResolvedValue([
+      row({ eventId: "only-phone", attendeeEmail: null, attendeePhone: "+15551212", startIso: "2027-04-01T15:00:00.000Z" })
+    ] as never);
+    const phoneOnly = await listCalUpcomingForAttendee(BIZ, { phones: ["+15551212"], email: null });
+    expect(phoneOnly.ok && phoneOnly.bookings.map((b) => b.eventId)).toEqual(["only-phone"]);
+    expect(listCalUpcomingBookings).toHaveBeenCalledWith(CONN, null);
+    vi.mocked(listCalUpcomingBookings).mockRejectedValue(new CalApiError("needs_reauth", "no"));
+    await expect(
+      listCalUpcomingForAttendee(BIZ, { phones: ["+15551212121"], email: null }, { nowMs: NOW })
+    ).resolves.toEqual({ ok: false, reason: "refused" });
+    vi.mocked(listCalUpcomingBookings).mockRejectedValue(new Error("boom"));
+    await expect(
+      listCalUpcomingForAttendee(BIZ, { phones: [], email: "a@b.co" }, { nowMs: NOW })
+    ).rejects.toThrow("boom");
   });
 });

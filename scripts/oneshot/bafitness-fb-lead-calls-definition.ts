@@ -22,7 +22,9 @@
  * anything else => clinic-owner partnership script. No upsert_customer, so
  * the contact_created fitness welcome does not also fire. No welcome email
  * here: James already sequences these leads. Call first after 7 minutes;
- * SMS only when the call does not connect. No Cal.com booked detection.
+ * One text if the call does not connect, and one text if they spoke but
+ * did not book. An appointment_booked goal at the end stops both when
+ * Cal.com already has the intro.
  */
 import type { AiFlowDefinition } from "../../src/lib/ai-flows/schema.ts";
 
@@ -37,6 +39,10 @@ export const BAFITNESS_FB_CALL_DELAY_MINUTES = 7;
 const PATIENT_SMS = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. I tried to reach you about coaching support around your weight-loss goals. You can book a short intro call with Brett here: ${BAFITNESS_BOOKING_URL}`;
 
 const CLINIC_SMS = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. I tried to reach you about the GLP-1 clinic coaching partnership. You can book a short intro call with Brett here: ${BAFITNESS_BOOKING_URL}`;
+
+const PATIENT_SPOKE_SMS = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. Thanks for speaking with me about coaching support. You can book a short intro call with Brett here: ${BAFITNESS_BOOKING_URL}`;
+
+const CLINIC_SPOKE_SMS = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. Thanks for speaking with me about the GLP-1 clinic coaching partnership. You can book a short intro call with Brett here: ${BAFITNESS_BOOKING_URL}`;
 
 const PATIENT_PERSONA = `You are Quinn, calling on behalf of Coach Brett Douglas at BA Fitness. This call is only for a Facebook / Instagram ad lead who asked about coaching as a patient or consumer. Do not use the clinic-sheet 10-day partner script. Do not treat them as a clinic owner.
 
@@ -212,7 +218,7 @@ function placeCall(
 function followUpSms(
   id: string,
   body: string,
-  outcome: "no_answer" | "not_placed" | "failed"
+  outcome: "no_answer" | "not_placed" | "failed" | "answered" | "transferred"
 ) {
   return {
     id,
@@ -228,13 +234,16 @@ function callThenText(
   persona: string,
   context: string,
   voicemail: string,
-  smsBody: string
+  smsBody: string,
+  spokeBody: string
 ) {
   return [
     placeCall(`${prefix}_call`, persona, context, voicemail),
     followUpSms(`${prefix}_sms_no_answer`, smsBody, "no_answer"),
     followUpSms(`${prefix}_sms_not_placed`, smsBody, "not_placed"),
-    followUpSms(`${prefix}_sms_failed`, smsBody, "failed")
+    followUpSms(`${prefix}_sms_failed`, smsBody, "failed"),
+    followUpSms(`${prefix}_sms_answered`, spokeBody, "answered"),
+    followUpSms(`${prefix}_sms_transferred`, spokeBody, "transferred")
   ];
 }
 
@@ -301,7 +310,8 @@ export function buildBafitnessFbLeadCallsDefinition(): AiFlowDefinition {
               PATIENT_PERSONA,
               PATIENT_CONTEXT,
               PATIENT_VM,
-              PATIENT_SMS
+              PATIENT_SMS,
+              PATIENT_SPOKE_SMS
             )
           },
           {
@@ -313,7 +323,8 @@ export function buildBafitnessFbLeadCallsDefinition(): AiFlowDefinition {
               PATIENT_PERSONA,
               PATIENT_CONTEXT,
               PATIENT_VM,
-              PATIENT_SMS
+              PATIENT_SMS,
+              PATIENT_SPOKE_SMS
             )
           }
         ],
@@ -322,8 +333,15 @@ export function buildBafitnessFbLeadCallsDefinition(): AiFlowDefinition {
           CLINIC_PERSONA,
           CLINIC_CONTEXT,
           CLINIC_VM,
-          CLINIC_SMS
+          CLINIC_SMS,
+          CLINIC_SPOKE_SMS
         )
+      },
+      {
+        id: "s_booked",
+        type: "goal",
+        label: "Intro call booked",
+        events: [{ kind: "appointment_booked" }]
       }
     ]
   };

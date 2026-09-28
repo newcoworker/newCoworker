@@ -6,7 +6,9 @@
  *   - Install (or converge) "FB Patient + Clinic Quinn call": webhook source
  *     facebook_lead_ads only. Wait 7 minutes, place_ai_call as Quinn with
  *     distinct Patient vs Clinic-owner copy (branch on clinic_type), then
- *     one SMS if the call did not connect. No upsert_customer. No welcome
+ *     one SMS if the call did not connect, and one SMS if they spoke but
+ *     did not book. A Cal.com booking jumps the run to the appointment_booked
+ *     goal. No upsert_customer. No welcome
  *     email (James owns FB sequences). Enabled on apply.
  *
  * Usage:

@@ -67,7 +67,7 @@ describe("BA Fitness clinic sheet call", () => {
     }
   });
 
-  it("emails from the connected mailbox when an address is present, then texts only if the call never connected", () => {
+  it("emails from the connected mailbox when an address is present, then texts unless they already booked", () => {
     const email = def.steps[1];
     expect(email.type).toBe("branch");
     if (email.type !== "branch") return;
@@ -82,13 +82,25 @@ describe("BA Fitness clinic sheet call", () => {
       "place_ai_call",
       "send_sms",
       "send_sms",
+      "send_sms",
+      "send_sms",
       "send_sms"
     ]);
     expect(dane.steps.slice(1).map((step) => (step.type === "send_sms" ? step.when : null))).toEqual([
       { var: "call_outcome", equals: "no_answer" },
       { var: "call_outcome", equals: "not_placed" },
-      { var: "call_outcome", equals: "failed" }
+      { var: "call_outcome", equals: "failed" },
+      { var: "call_outcome", equals: "answered" },
+      { var: "call_outcome", equals: "transferred" }
     ]);
+    const spoke = dane.steps.find(
+      (step) => step.type === "send_sms" && step.when?.equals === "answered"
+    );
+    expect(spoke && spoke.type === "send_sms" ? spoke.body : "").toContain("Thanks for speaking");
+    expect(def.steps.at(-1)).toMatchObject({
+      type: "goal",
+      events: [{ kind: "appointment_booked" }]
+    });
     expect(JSON.stringify(dane.steps)).toContain(BAFITNESS_BOOKING_URL);
     const eros = taken("Eros Vitality");
     expect(eros.armId).toBe(BRANCH_ELSE_ARM);

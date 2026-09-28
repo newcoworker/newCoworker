@@ -8,8 +8,10 @@
  *     false. The definition is left as it is.
  *   - Install (or converge) "Clinic sheet patient call": webhook source
  *     clinic_google_sheet. Welcome email when the row has an address, 7
- *     minute wait, then an AI call inside 09:00-18:00 clinic time, then one
- *     text if that call did not connect. Dane is Pacific. Every other named
+ *     minute wait, then an AI call inside 09:00-18:00 clinic time. One text
+ *     if the call does not connect, and one text if they spoke but did not
+ *     book. A Cal.com booking jumps the run to the appointment_booked goal
+ *     and skips whatever is left. Dane is Pacific. Every other named
  *     clinic is Eastern. A blank clinic name, or the sentinel "none",
  *     notifies the owner and does not dial. The flow is enabled. It does
  *     not create a contact.

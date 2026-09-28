@@ -83,6 +83,8 @@ describe("BA Fitness FB Patient + Clinic Quinn call", () => {
       "place_ai_call",
       "send_sms",
       "send_sms",
+      "send_sms",
+      "send_sms",
       "send_sms"
     ]);
     const persona = steps[0].type === "place_ai_call" ? steps[0].personaTemplate : "";
@@ -91,7 +93,13 @@ describe("BA Fitness FB Patient + Clinic Quinn call", () => {
     expect(steps.slice(1).map((step) => (step.type === "send_sms" ? step.when : null))).toEqual([
       { var: "call_outcome", equals: "no_answer" },
       { var: "call_outcome", equals: "not_placed" },
-      { var: "call_outcome", equals: "failed" }
+      { var: "call_outcome", equals: "failed" },
+      { var: "call_outcome", equals: "answered" },
+      { var: "call_outcome", equals: "transferred" }
     ]);
+    expect(def.steps.at(-1)).toMatchObject({
+      type: "goal",
+      events: [{ kind: "appointment_booked" }]
+    });
   });
 });
