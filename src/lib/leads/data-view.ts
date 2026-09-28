@@ -18,8 +18,37 @@ import {
 } from "../../../supabase/functions/_shared/ai_flows/engine";
 import { effectiveContactOwner } from "@/lib/contacts/owner-attribution";
 
-/** Most rows one response carries; newest lead first. */
-export const MAX_LEAD_DATA_ROWS = 200;
+/**
+ * Most rows one response carries.
+ *
+ * 200 kept only the newest submissions, so an older Active, Engaged, or
+ * New Lead vanished from this grid while the board still showed them.
+ * 1000 is the same ceiling as the Tasks board (`MAX_TASKS`): one page, and
+ * the same leads. On-board contacts are reserved first inside the cap, so
+ * a flood of emailed prospects with no phone cannot push them out.
+ */
+export const MAX_LEAD_DATA_ROWS = 1000;
+
+/**
+ * Source label the prospecting sweep writes only after the email has gone
+ * out. Lockstep with `PROSPECT_OUTREACH_SOURCE` in
+ * `src/lib/ai-flows/templates.ts` (asserted in tests/leads-data-view.test.ts).
+ * Inlined so this module stays free of the template catalog.
+ */
+const OUTREACH_SENT_SOURCE = "prospect_outreach";
+
+/**
+ * True when this grid row is a prospect the sweep already emailed and who
+ * still has no CRM contact. That is usually "no phone to file", not "nobody
+ * has reached out", so the Stage cell must not say "No contact yet".
+ */
+export function leadWasEmailedWithoutContact(row: {
+  hasContact: boolean;
+  source: string | null;
+}): boolean {
+  return !row.hasContact && row.source === OUTREACH_SENT_SOURCE;
+}
+
 /** Most dynamic columns the grid renders (first-seen across newest rows). */
 export const MAX_DYNAMIC_COLUMNS = 12;
 
@@ -275,6 +304,29 @@ export function buildLeadDataRows(input: {
     input.scopeOwnerEmployeeId != null
       ? rows.filter((r) => r.ownerEmployeeId === input.scopeOwnerEmployeeId)
       : rows;
-  scoped.sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0));
-  return scoped.slice(0, MAX_LEAD_DATA_ROWS);
+  return capLeadRows(scoped, MAX_LEAD_DATA_ROWS);
+}
+
+/** Newest first. Equal timestamps keep their incoming order. */
+function byNewest(a: LeadDataRow, b: LeadDataRow): number {
+  return a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0;
+}
+
+/**
+ * A contact with tags is on a pipeline. Those rows take cap slots before
+ * contactless submissions, then the kept rows are shown newest first.
+ */
+function capLeadRows(rows: LeadDataRow[], cap: number): LeadDataRow[] {
+  const onBoard: LeadDataRow[] = [];
+  const rest: LeadDataRow[] = [];
+  for (const row of rows) {
+    if (row.hasContact && row.tags.length > 0) onBoard.push(row);
+    else rest.push(row);
+  }
+  onBoard.sort(byNewest);
+  rest.sort(byNewest);
+  const kept = onBoard.slice(0, cap);
+  if (kept.length < cap) kept.push(...rest.slice(0, cap - kept.length));
+  kept.sort(byNewest);
+  return kept;
 }
