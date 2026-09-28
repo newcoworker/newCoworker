@@ -3355,6 +3355,8 @@
       "colAdded": "Añadido",
       "stageNone": "Fuera del tablero",
       "stageNoContact": "Sin contacto aún",
+      "stageEmailed": "Correo enviado",
+      "stageEmailedTitle": "A este prospecto ya se le envió un correo. Una tarjeta del tablero necesita un teléfono registrado.",
       "stageNoPipeline": "Sin pipeline",
       "noPipelineTitle": "Aún no hay pipeline",
       "noPipelineBody": "Un pipeline convierte las etiquetas de tus leads en etapas, de modo que la columna Etapa pasa a ser un menú por el que puedes mover los leads. Después tus AiFlows los mueven por él automáticamente.",

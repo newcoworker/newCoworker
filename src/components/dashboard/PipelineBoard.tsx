@@ -38,6 +38,7 @@ import {
   type RosterOption
 } from "@/components/dashboard/LeadQuickEditor";
 import { NewLeadButton } from "@/components/dashboard/NewLeadButton";
+import { TASKS_VIEW_WINDOW_CLASS } from "@/components/dashboard/tasks-view-window";
 import { groupCardsByStage, isStageTag } from "@/lib/pipelines/board";
 import { computeStageMove } from "@/lib/pipelines/move";
 import {
@@ -531,7 +532,7 @@ export function PipelineBoard({
                   </button>
                 </div>
                 {!isCollapsed && (
-                  <div className="max-h-[calc(100vh-16rem)] space-y-2 overflow-y-auto px-2 pb-2">
+                  <div className={`${TASKS_VIEW_WINDOW_CLASS} space-y-2 px-2 pb-2`}>
                     {cards.length === 0 && (
                       <p className="px-1 py-3 text-center text-[11px] text-parchment/30">
                         Drop a lead here

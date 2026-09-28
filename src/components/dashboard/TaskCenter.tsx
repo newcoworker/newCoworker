@@ -34,6 +34,7 @@ import {
   type RosterOption
 } from "@/components/dashboard/LeadQuickEditor";
 import { NewLeadButton } from "@/components/dashboard/NewLeadButton";
+import { TASKS_VIEW_WINDOW_CLASS } from "@/components/dashboard/tasks-view-window";
 import { goalViaText } from "@/lib/ai-flows/tasks";
 import type {
   TaskCardData,
@@ -493,17 +494,23 @@ export function TaskCenter({
         </Card>
       )}
 
-      {tasks?.map((task) => (
-        <TaskCard
-          key={task.e164}
-          task={task}
-          businessId={businessId}
-          employees={employees}
-          implicitOwnerEmployeeId={implicitOwnerEmployeeId}
-          canDismissRuns={canDismissRuns}
-          onChanged={() => void load(scope)}
-        />
-      ))}
+      {tasks && tasks.length > 0 && (
+        <div
+          className={`${TASKS_VIEW_WINDOW_CLASS} space-y-4 rounded-lg border border-parchment/10 bg-parchment/5 p-3`}
+        >
+          {tasks.map((task) => (
+            <TaskCard
+              key={task.e164}
+              task={task}
+              businessId={businessId}
+              employees={employees}
+              implicitOwnerEmployeeId={implicitOwnerEmployeeId}
+              canDismissRuns={canDismissRuns}
+              onChanged={() => void load(scope)}
+            />
+          ))}
+        </div>
+      )}
     </div>
   );
 }

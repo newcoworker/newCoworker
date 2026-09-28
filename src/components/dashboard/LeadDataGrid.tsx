@@ -22,7 +22,8 @@ import { NewLeadButton } from "@/components/dashboard/NewLeadButton";
 import { stageForTags } from "@/lib/pipelines/board";
 import { computeStageMove } from "@/lib/pipelines/move";
 import type { Pipeline } from "@/lib/pipelines/types";
-import type { LeadDataRow } from "@/lib/leads/data-view";
+import { leadWasEmailedWithoutContact, type LeadDataRow } from "@/lib/leads/data-view";
+import { TASKS_VIEW_WINDOW_CLASS } from "@/components/dashboard/tasks-view-window";
 
 type Scope = "mine" | "all";
 
@@ -166,9 +167,11 @@ export function LeadDataGrid({
 
   const stageNameFor = useCallback(
     (row: LeadDataRow): string => {
-      // Three distinct states, so the CSV stops exporting "No contact yet"
-      // for every row of a business that simply has no board.
+      // Four states. A business with no board is "No pipeline", not a
+      // contact problem. An emailed prospect with no phone was reached;
+      // "No contact yet" made that read as if the email never went out.
       if (!pipeline) return t("stageNoPipeline");
+      if (leadWasEmailedWithoutContact(row)) return t("stageEmailed");
       if (!row.hasContact || !row.e164) return t("stageNoContact");
       return stageForTags(pipeline.stages, row.tags)?.name ?? "";
     },
@@ -445,10 +448,12 @@ export function LeadDataGrid({
       )}
 
       {!error && rows && rows.length > 0 && (
-        <div className="overflow-x-auto rounded-lg border border-parchment/10">
+        <div
+          className={`${TASKS_VIEW_WINDOW_CLASS} overflow-x-auto rounded-lg border border-parchment/10`}
+        >
           <table className="w-full min-w-max text-left text-sm">
-            <thead>
-              <tr className="border-b border-parchment/10 bg-parchment/5 text-xs uppercase tracking-wide text-parchment/40">
+            <thead className="sticky top-0 z-10">
+              <tr className="border-b border-parchment/10 text-xs uppercase tracking-wide text-parchment/40 [&>th]:bg-deep-ink">
                 <th className="px-3 py-2 font-medium">{t("colName")}</th>
                 <th className="px-3 py-2 font-medium">{t("colPhone")}</th>
                 <th className="px-3 py-2 font-medium">{t("colEmail")}</th>
@@ -489,6 +494,10 @@ export function LeadDataGrid({
                   <td className="px-3 py-2">
                     {!pipeline ? (
                       <span className="text-parchment/40">{t("stageNoPipeline")}</span>
+                    ) : leadWasEmailedWithoutContact(row) ? (
+                      <span className="text-parchment/70" title={t("stageEmailedTitle")}>
+                        {t("stageEmailed")}
+                      </span>
                     ) : row.hasContact && row.e164 ? (
                       <select
                         value={
