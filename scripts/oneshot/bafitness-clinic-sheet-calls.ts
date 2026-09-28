@@ -54,7 +54,16 @@ const db = createClient(
   { auth: { persistSession: false } }
 );
 
-const next = buildBafitnessClinicSheetDefinition();
+const phoneArgIdx = process.argv.indexOf("--owner-phone");
+const OWNER_ALERT_E164 =
+  (phoneArgIdx !== -1 ? process.argv[phoneArgIdx + 1] : undefined) ??
+  process.env.BAFITNESS_OWNER_ALERT_E164;
+if (!OWNER_ALERT_E164 || !/^\+[1-9]\d{7,14}$/.test(OWNER_ALERT_E164)) {
+  console.error("[oneshot] pass --owner-phone +E164 (or set BAFITNESS_OWNER_ALERT_E164)");
+  process.exit(1);
+}
+
+const next = buildBafitnessClinicSheetDefinition({ ownerAlertE164: OWNER_ALERT_E164 });
 try {
   parseAiFlowDefinition(next);
 } catch (err) {

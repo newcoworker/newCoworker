@@ -42,8 +42,8 @@ Read live: `tsx debug/flow-poll.ts d2d421a8-47ef-4a1d-b8af-7e86a02a95f1`.
 | --- | --- | --- |
 | Lead follow-up (white-glove build) | **off** | Stock webhook SMS ("book a visit"). Created disabled with the account. The owner asked the dashboard chat to delete it on 2026-09-23, then deleted it himself from the AiFlows trash icon at 14:24 UTC. It was restored and enabled the same day before we knew the delete was his. `bafitness-clinic-sheet-calls.ts` turns it back off. Do not enable it: the copy is the stock template, and its customer upsert would also fire the welcome email |
 | GLP-1 Google Sheet Automation | on | Not a sheet watcher. Trigger is `contact_created`. It emails `{{vars.lead_email}}` a welcome from Coach Brett Douglas. `{{vars.lead_name.first}}` is a real first-name suffix, so that greeting is fine. It fires for every new contact, which is why the clinic call flow does not create one |
-| FB Patient + Clinic Quinn call | **on** | Webhook, source `facebook_lead_ads` only. Waits 7 minutes, then Quinn `place_ai_call` 09:00-18:00 America/New_York Mon-Fri (`outside: defer`). Branches on `clinic_type`: blank/none uses the patient / consumer discovery script; any real clinic_type uses the clinic-owner partnership script. One text if the call does not connect (`no_answer` / `not_placed` / `failed`), and a different text if they spoke but did not book (`answered` / `transferred`). An `appointment_booked` goal stops the rest when Cal.com already has the intro. No welcome email (James owns FB sequences). No `upsert_customer`, so the fitness-goal welcome does not also fire. Does not match `clinic_google_sheet` |
-| Clinic sheet patient call | **on** | Webhook, source `clinic_google_sheet` only. If the row has an email, sends a clinic welcome from the Outlook mailbox already used by the Google Sheet automation. Waits 7 minutes, then `place_ai_call` from 09:00 to 18:00. Dane matches Pacific (`America/Los_Angeles`). Any other named clinic uses Eastern (`America/New_York`). One text if the call does not connect, and a different text if they spoke but did not book. An `appointment_booked` goal stops the rest when Cal.com already has the intro. A blank clinic name (`blank`) or the sentinel `none` notifies the owner and does not dial or text. Does not create a contact, so the fitness-goal welcome does not also fire. Outside the window the call defers (`outside: defer`) |
+| FB Patient + Clinic Quinn call | **on** | Webhook, source `facebook_lead_ads` only. Immediate text, then a 7 minute wait, then Quinn calls 09:00-18:00 America/New_York Mon-Fri (`outside: defer`). Texts after 21:00 wait until 09:00. Blank or `none` clinic_type is the patient script (better results from a GLP-1 program). Any other clinic_type is the clinic-owner partnership script. After the call, texts continue for about five days until they book, reply stop / clearly decline, or the last note goes out. An `appointment_booked` goal stops the rest. No email in this flow. No `upsert_customer`. Does not match `clinic_google_sheet` |
+| Clinic sheet patient call | **on** | Webhook, source `clinic_google_sheet` only. If the row has an email, sends Brett's 10-Day Jumpstart letter from `coachbrett@bafitness.net` (Outlook connection `4c8f27c4-fadf-4d6c-b380-090324a1edb4`). Texts Brett's alert cell that a patient was added, waits 7 minutes, then calls. Dane is Pacific. Other named clinics are Eastern. A blank clinic name or `none` notifies the owner and does not text him or dial. After the call, the same follow-up rule as Facebook: continue until booked, a clear decline, or the last note. Does not create a contact. |
 
 ## The call
 
@@ -62,8 +62,16 @@ call, a 60-minute clinic partnership call, and a 30-minute GLP-1 strategy
 call. Calendar tools book the intro event. There is no Acuity connection.
 Do not connect Acuity unless he asks. The call can still hand out the link.
 It must not say a time was booked unless calendar tools actually showed an
-open slot. Already booked stops the clinic and Facebook outreach. Answered
-but not booked, and no answer and not booked, each get one follow-up text.
+open slot. Already booked stops both flows. Answered but not booked, and no
+answer but not booked, stay in a follow-up sequence until they book, reply
+that they want to stop, or the last text goes out. A clear decline on the
+call is not a separate call outcome: Quinn is told to stop offering times,
+and the next text tells them to reply stop so the sequence closes.
+
+Email written as Brett uses `coachbrett@bafitness.net`. Email written as
+Quinn must use `info@bafitness.net` (Outlook connection
+`3ddde3c9-0519-4a46-a8ec-4e76e47f2687`). These two flows do not send a Quinn
+email. Quinn's texts come from the business DID.
 
 ## Sharp edges
 
