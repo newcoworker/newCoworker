@@ -294,6 +294,13 @@ describe("Cal.com webhook processor", () => {
     });
     const againSig = createHmac("sha256", "secret").update(again).digest("hex");
     await expect(processCalWebhook(BIZ, again, againSig, "secret")).resolves.toEqual({ ok: true });
+    vi.mocked(fireBookingGoalsForIdentities).mockRejectedValueOnce(new Error("goal down"));
+    const createdAgain = JSON.stringify({
+      triggerEvent: "BOOKING_CREATED",
+      payload: { uid: "bk_4", attendees: [{ email: "a@b.co" }] }
+    });
+    const createdAgainSig = createHmac("sha256", "secret").update(createdAgain).digest("hex");
+    await expect(processCalWebhook(BIZ, createdAgain, createdAgainSig, "secret")).resolves.toEqual({ ok: true });
   });
 });
 
