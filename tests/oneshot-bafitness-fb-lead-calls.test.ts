@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { parseAiFlowDefinition } from "@/lib/ai-flows/schema";
 import { evaluateTriggerConditions } from "@/lib/ai-flows/trigger-eval";
 import { BRANCH_ELSE_ARM, chooseBranchArm } from "../supabase/functions/_shared/ai_flows/branching";
+import { CUSTOMER_CALLED_DEFER_MINUTES } from "../supabase/functions/_shared/ai_flows/customer_called";
 import {
   BAFITNESS_BOOKING_URL,
   BAFITNESS_FB_CALL_DELAY_MINUTES,
@@ -27,7 +28,15 @@ describe("BA Fitness FB Patient + Clinic Quinn call", () => {
       timeoutMinutes: BAFITNESS_FB_CALL_DELAY_MINUTES
     });
     expect(BAFITNESS_FB_CALL_DELAY_MINUTES).toBe(7);
-    const preGate = patient[3];
+    const called = patient[2];
+    expect(called).toMatchObject({ type: "branch" });
+    if (called?.type !== "branch") throw new Error("expected the called-in hold");
+    expect(called.branches[0].steps[0]).toMatchObject({
+      type: "sleep",
+      minutes: CUSTOMER_CALLED_DEFER_MINUTES
+    });
+    expect(JSON.stringify(called.branches[0].steps)).not.toContain("place_ai_call");
+    const preGate = patient[4];
     expect(preGate).toMatchObject({ type: "branch" });
     if (preGate?.type !== "branch") throw new Error("expected the pre-call gate");
     expect(JSON.stringify(preGate.branches[0].steps)).not.toContain("place_ai_call");
