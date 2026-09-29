@@ -21,8 +21,17 @@ describe("BA Fitness FB Patient + Clinic Quinn call", () => {
     expect(def.steps[1].type).toBe("branch");
     const patient = def.steps[1].type === "branch" ? def.steps[1].branches[0].steps : [];
     expect(patient[0]).toMatchObject({ type: "send_sms" });
-    expect(patient[1]).toMatchObject({ type: "sleep", minutes: BAFITNESS_FB_CALL_DELAY_MINUTES });
+    expect(patient[1]).toMatchObject({
+      type: "wait_for_reply",
+      phoneVar: "lead_phone",
+      timeoutMinutes: BAFITNESS_FB_CALL_DELAY_MINUTES
+    });
     expect(BAFITNESS_FB_CALL_DELAY_MINUTES).toBe(7);
+    const preGate = patient[3];
+    expect(preGate).toMatchObject({ type: "branch" });
+    if (preGate?.type !== "branch") throw new Error("expected the pre-call gate");
+    expect(JSON.stringify(preGate.branches[0].steps)).not.toContain("place_ai_call");
+    expect(preGate.else[0]).toMatchObject({ type: "place_ai_call" });
     expect(JSON.stringify(def)).toContain("better results from your GLP-1 program");
     expect(JSON.stringify(def)).toContain("GLP-1 lifestyle coaching to your patients");
   });
@@ -63,10 +72,31 @@ describe("BA Fitness FB Patient + Clinic Quinn call", () => {
     return { armId, steps };
   }
 
+  function findCall(steps: readonly { type: string }[]): { type: "place_ai_call"; personaTemplate: string } | undefined {
+    for (const step of steps) {
+      if (step.type === "place_ai_call" && "personaTemplate" in step) {
+        return step as { type: "place_ai_call"; personaTemplate: string };
+      }
+      if (step.type === "branch" && "branches" in step && "else" in step) {
+        const branch = step as {
+          branches: { steps: readonly { type: string }[] }[];
+          else: readonly { type: string }[];
+        };
+        for (const arm of branch.branches) {
+          const found = findCall(arm.steps);
+          if (found) return found;
+        }
+        const found = findCall(branch.else);
+        if (found) return found;
+      }
+    }
+    return undefined;
+  }
+
   it("uses the patient script when clinic_type is blank or none", () => {
     for (const clinic of ["", "   ", "none", undefined] as const) {
       const { steps } = taken(clinic);
-      const call = steps.find((step) => step.type === "place_ai_call");
+      const call = findCall(steps);
       expect(call, `clinic_type ${JSON.stringify(clinic)}`).toMatchObject({
         type: "place_ai_call",
         callWindow: {
@@ -87,7 +117,7 @@ describe("BA Fitness FB Patient + Clinic Quinn call", () => {
   it("uses the clinic-owner script when clinic_type is present", () => {
     const { armId, steps } = taken("Wellness clinic");
     expect(armId).toBe(BRANCH_ELSE_ARM);
-    const call = steps.find((step) => step.type === "place_ai_call");
+    const call = findCall(steps);
     const persona = call && call.type === "place_ai_call" ? call.personaTemplate : "";
     expect(persona).toContain("clinic owner");
     expect(persona).toContain("GLP-1 lifestyle coaching to your patients");

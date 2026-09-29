@@ -4,10 +4,11 @@
  * BA Fitness item 4 (2026-09-25):
  *   - Keep "Lead follow-up (white-glove build)" DISABLED.
  *   - Install (or converge) "FB Patient + Clinic Quinn call": webhook source
- *     facebook_lead_ads only. Wait 7 minutes, place_ai_call as Quinn with
- *     distinct Patient vs Clinic-owner copy (branch on clinic_type), then
- *     one SMS if the call did not connect, and one SMS if they spoke but
- *     did not book. A Cal.com booking jumps the run to the appointment_booked
+ *     facebook_lead_ads only. Immediate text, then wait 7 minutes for a
+ *     reply. A clear decline during that wait closes the run. Otherwise
+ *     place_ai_call as Quinn with distinct Patient vs Clinic-owner copy
+ *     (branch on clinic_type), then follow up until booked, declined, or
+ *     the last note. A Cal.com booking jumps the run to the appointment_booked
  *     goal. No upsert_customer. No welcome
  *     email (James owns FB sequences). Enabled on apply.
  *

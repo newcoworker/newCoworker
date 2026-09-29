@@ -21,11 +21,12 @@
  * Branch on clinic_type: blank or "none" => patient (consumer) script;
  * anything else => clinic-owner partnership script. No upsert_customer, so
  * the contact_created fitness welcome does not also fire. No welcome email
- * here: James already sequences these leads. Call first after 7 minutes;
- * Immediate text, wait 7 minutes, then Quinn calls. Follow-up texts
+ * here: James already sequences these leads. Immediate text, then wait 7
+ * minutes for a reply. A clear decline or stop during that wait closes the
+ * run and Quinn does not call. Otherwise she calls. Follow-up texts
  * continue until they book, clearly decline, or the three-touch sequence
- * ends. An appointment_booked goal stops the rest. No welcome email
- * (James owns other sequences). Quinn does not send email in this flow.
+ * ends. An appointment_booked goal stops the rest. Quinn does not send
+ * email in this flow.
  */
 import type { AiFlowDefinition } from "../../src/lib/ai-flows/schema.ts";
 
@@ -282,7 +283,42 @@ function callThenText(
       body: firstBody,
       quietHours: q
     },
-    { id: `${prefix}_wait`, type: "sleep" as const, minutes: BAFITNESS_FB_CALL_DELAY_MINUTES },
+    {
+      id: `${prefix}_pre_wait`,
+      type: "wait_for_reply" as const,
+      phoneVar: "lead_phone",
+      saveAs: `${prefix}_pre_reply`,
+      timeoutMinutes: BAFITNESS_FB_CALL_DELAY_MINUTES
+    },
+    {
+      id: `${prefix}_pre_classify`,
+      type: "classify" as const,
+      textVar: `${prefix}_pre_reply`,
+      question: "Did this person clearly decline, or ask us to stop contacting them?",
+      categories: categories(),
+      saveAs: `${prefix}_pre_intent`,
+      when: { var: `${prefix}_pre_reply`, notEquals: "no_reply" }
+    },
+    {
+      id: `${prefix}_pre_gate`,
+      type: "branch" as const,
+      question: "Did they decline before the call?",
+      branches: [
+        {
+          id: `${prefix}_pre_arm_declined`,
+          label: "Declined before the call",
+          condition: { var: `${prefix}_pre_intent`, equals: "declined" },
+          steps: [
+            {
+              id: `${prefix}_pre_closed`,
+              type: "notify_owner" as const,
+              message:
+                "Closed before the call, they declined. Name: {{vars.lead_name}}. Phone: {{vars.lead_phone}}. Clinic type: {{vars.clinic_type}}."
+            }
+          ]
+        }
+      ],
+      else: [
     placeCall(`${prefix}_call`, persona, context, voicemail),
     followUpSms(`${prefix}_sms_no_answer`, missedBody, "no_answer"),
     followUpSms(`${prefix}_sms_not_placed`, missedBody, "not_placed"),
@@ -394,6 +430,8 @@ function callThenText(
           message:
             "Follow-up finished without a booking. Name: {{vars.lead_name}}. Phone: {{vars.lead_phone}}. Clinic type: {{vars.clinic_type}}."
         }
+      ]
+    }
       ]
     }
   ];
