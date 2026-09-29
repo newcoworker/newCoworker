@@ -1,6 +1,6 @@
 /**
- * Pre-send booking check for AiFlow runs (Calendly, Vagaro and Acuity:
- * every provider with an attendee-bookings adapter).
+ * Pre-send booking check for AiFlow runs (Calendly, Vagaro, Acuity, and
+ * Cal.com: every provider with an attendee-bookings adapter).
  *
  * A lead who ALREADY booked must get zero flow texts, greeting included.
  * The provider webhooks only observe bookings made while a run exists, so a
@@ -75,7 +75,8 @@ export type BookingPrecheckResult = {
     | "no_lead_identifiers"
     | "calendly_refused"
     | "vagaro_refused"
-    | "acuity_refused";
+    | "acuity_refused"
+    | "cal_refused";
 };
 
 /**
@@ -86,13 +87,15 @@ export type BookingPrecheckResult = {
 const REFUSED_REASON = {
   calendly: "calendly_refused",
   vagaro: "vagaro_refused",
-  acuity: "acuity_refused"
+  acuity: "acuity_refused",
+  cal: "cal_refused"
 } as const satisfies Record<AttendeeAdapterProvider, BookingPrecheckResult["reason"]>;
 
 const PROVIDER_LABEL = {
   calendly: "Calendly",
   vagaro: "Vagaro",
-  acuity: "Acuity"
+  acuity: "Acuity",
+  cal: "Cal.com"
 } as const satisfies Record<AttendeeAdapterProvider, string>;
 
 export type BookingPrecheckDeps = AttendeeBookingDeps & {
