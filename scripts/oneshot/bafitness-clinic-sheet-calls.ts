@@ -8,8 +8,10 @@
  *     false. The definition is left as it is.
  *   - Install (or converge) "Clinic sheet patient call": webhook source
  *     clinic_google_sheet. Welcome email when the row has an address, 7
- *     minute wait, then an AI call inside 09:00-18:00 clinic time, then one
- *     text if that call did not connect. Dane is Pacific. Every other named
+ *     minute wait, then an AI call inside 09:00-18:00 clinic time. One text
+ *     if the call does not connect, and one text if they spoke but did not
+ *     book. A Cal.com booking jumps the run to the appointment_booked goal
+ *     and skips whatever is left. Dane is Pacific. Every other named
  *     clinic is Eastern. A blank clinic name, or the sentinel "none",
  *     notifies the owner and does not dial. The flow is enabled. It does
  *     not create a contact.
@@ -52,7 +54,16 @@ const db = createClient(
   { auth: { persistSession: false } }
 );
 
-const next = buildBafitnessClinicSheetDefinition();
+const phoneArgIdx = process.argv.indexOf("--owner-phone");
+const OWNER_ALERT_E164 =
+  (phoneArgIdx !== -1 ? process.argv[phoneArgIdx + 1] : undefined) ??
+  process.env.BAFITNESS_OWNER_ALERT_E164;
+if (!OWNER_ALERT_E164 || !/^\+[1-9]\d{7,14}$/.test(OWNER_ALERT_E164)) {
+  console.error("[oneshot] pass --owner-phone +E164 (or set BAFITNESS_OWNER_ALERT_E164)");
+  process.exit(1);
+}
+
+const next = buildBafitnessClinicSheetDefinition({ ownerAlertE164: OWNER_ALERT_E164 });
 try {
   parseAiFlowDefinition(next);
 } catch (err) {

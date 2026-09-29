@@ -494,6 +494,26 @@ export async function contactBookingContextForPhone(
     if (conn.provider === "acuity") {
       return await acuityBookingContextForContact(businessId, conn, ids, deps, timezone ?? null);
     }
+    if (conn.provider === "cal") {
+      const upcoming = await lookupProviderBookingsForAttendee(
+        businessId,
+        conn,
+        { phones: ids.phoneDigits, email: ids.email },
+        deps,
+        { mode: "detail" }
+      );
+      if (!upcoming.ok) return NONE;
+      const active = upcoming.bookings[0];
+      if (!active) return NONE;
+      return {
+        status: "booked",
+        line: bookingContextLine(
+          "booked",
+          { name: active.name ?? "Appointment", startIso: active.startIso },
+          { timezone: timezone ?? null }
+        )
+      };
+    }
     // conn.provider is exactly "calendly" past this point: the predicate
     // gate narrowed to the adapter providers and the two listing-based ones
     // returned above. A future adapter provider fails typecheck in the
