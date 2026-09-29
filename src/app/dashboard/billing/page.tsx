@@ -54,6 +54,7 @@ import {
   listAutoReloadEvents,
   listAutoReloadRules
 } from "@/lib/db/auto-reload";
+import { autoReloadPackDisplayLabel } from "@/lib/billing/auto-reload";
 import {
   AutoReloadSettings,
   type AutoReloadCategoryView
@@ -772,7 +773,7 @@ export default async function BillingPage(props: {
           createdAt: e.createdAt,
           status: e.status,
           amountCents: e.amountCents,
-          packLabel: e.packId,
+          packLabel: autoReloadPackDisplayLabel(e.category, e.packId) ?? "",
           failureMessage: e.failureMessage
         }))}
         card={

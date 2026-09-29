@@ -134,7 +134,9 @@ export function AutoReloadSettings({
             {recentEvents.map((e) => (
               <li key={e.id} className="text-xs text-parchment/60 flex justify-between gap-3">
                 <span>
-                  {new Date(e.createdAt).toLocaleDateString("en-US")} {e.packLabel}
+                  {[new Date(e.createdAt).toLocaleDateString("en-US"), e.packLabel]
+                    .filter((part) => part.length > 0)
+                    .join(" ")}
                 </span>
                 <span>
                   {currency.format(e.amountCents / 100)} {statusLabel(t, e.status)}
