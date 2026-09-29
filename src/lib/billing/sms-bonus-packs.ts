@@ -90,6 +90,16 @@ function resolvePriceCents(def: (typeof PACK_DEFS)[number], usdPerText: number):
   return Math.round(def.texts * usdPerText * 100);
 }
 
+function labelForDef(def: (typeof PACK_DEFS)[number]): string {
+  return `${def.texts.toLocaleString("en-US")} texts`;
+}
+
+/** Customer-facing name. Does not require a Stripe Price, so history can name a retired pack. */
+export function smsBonusPackDisplayLabel(id: string): string | null {
+  const def = PACK_DEFS.find((p) => p.id === id.trim());
+  return def ? labelForDef(def) : null;
+}
+
 function buildPack(def: (typeof PACK_DEFS)[number], priceId: string, usdPerText: number): SmsBonusPack {
   const priceCents = resolvePriceCents(def, usdPerText);
   const priceUsd = priceCents / 100;
@@ -100,7 +110,7 @@ function buildPack(def: (typeof PACK_DEFS)[number], priceId: string, usdPerText:
     priceUsd,
     effectiveUsdPerText: priceUsd / def.texts,
     priceId,
-    label: `${def.texts.toLocaleString("en-US")} texts`,
+    label: labelForDef(def),
     description: `Adds ${def.texts.toLocaleString("en-US")} bonus outbound texts on top of your plan's monthly allowance.`
   };
 }
