@@ -8,9 +8,14 @@
  *
  *   1. resolves parked `awaiting_reply` runs with the `customer_called`
  *      sentinel in the step's saveAs var (same mechanism as the `no_reply`
- *      timeout sentinel, so flows branch on it with a when/branch condition);
- *   2. defers that lead's QUEUED runs (e.g. a follow-up sleeping between
- *      nudges) via earliest_claim_at, so nothing texts them while they talk;
+ *      timeout sentinel, so flows branch on it with a when/branch condition).
+ *      That run is NOT also deferred: it just became queued so its own next
+ *      steps can react (notify, or a single sleep before an outbound call).
+ *      Deferring it again would stack a second 120 minutes on a flow that
+ *      already waits;
+ *   2. defers that lead's OTHER QUEUED runs (e.g. a follow-up sleeping
+ *      between nudges) via earliest_claim_at, so nothing texts them while
+ *      they talk;
  *   3. tags the contact "Customer Called" for the dashboard CRM view.
  *
  * Everything is best-effort: a failure here must NEVER delay or break call
@@ -57,8 +62,15 @@ export async function pauseLeadAutomationOnCall(
 ): Promise<CustomerCalledResult> {
   if (!callerE164) return NOOP;
   try {
-    const resumedWaits = await resumeWaitsWithSentinel(supabase, businessId, callerE164);
-    const deferredRuns = await deferQueuedRuns(supabase, businessId, callerE164, nowMs);
+    const resumedIds = await resumeWaitsWithSentinel(supabase, businessId, callerE164);
+    const deferredRuns = await deferQueuedRuns(
+      supabase,
+      businessId,
+      callerE164,
+      nowMs,
+      new Set(resumedIds)
+    );
+    const resumedWaits = resumedIds.length;
     // Only tag when the call actually intersected live automation, a random
     // caller with no runs is not a "Customer Called" lead-state transition.
     let tagged = false;
@@ -81,7 +93,7 @@ async function resumeWaitsWithSentinel(
   supabase: AnyClient,
   businessId: string,
   from: string
-): Promise<number> {
+): Promise<string[]> {
   const { data, error } = await supabase
     .from("ai_flow_runs")
     .select("id, context, revision")
@@ -91,14 +103,14 @@ async function resumeWaitsWithSentinel(
     .limit(10);
   if (error) {
     console.error("customer_called: awaiting_reply lookup", error);
-    return 0;
+    return [];
   }
   const rows = (data ?? []) as Array<{
     id: string;
     context: Record<string, unknown> | null;
     revision: number;
   }>;
-  let resumed = 0;
+  const resumed: string[] = [];
   for (const run of rows) {
     const waiting =
       (run.context?.waiting_reply as { save_as?: unknown; marker?: unknown } | undefined) ?? {};
@@ -139,21 +151,25 @@ async function resumeWaitsWithSentinel(
       console.error("customer_called: wait resume", updErr);
       continue;
     }
-    if ((updated ?? []).length > 0) resumed += 1;
+    if ((updated ?? []).length > 0) resumed.push(run.id);
   }
   return resumed;
 }
 
 /**
- * Push out this lead's QUEUED runs (identified by the triggering sender or
- * the extracted lead phone) so sleeping follow-ups don't fire mid-call. Only
- * runs that would wake sooner than the defer window are touched.
+ * Push out this lead's OTHER QUEUED runs (identified by the triggering sender
+ * or the extracted lead phone) so sleeping follow-ups don't fire mid-call.
+ * `excludeIds` is the waits just resumed above: they are queued now so the
+ * flow can react, and deferring them would stack a second pause on top of
+ * whatever that flow does next. Only runs that would wake sooner than the
+ * defer window are touched.
  */
 async function deferQueuedRuns(
   supabase: AnyClient,
   businessId: string,
   caller: string,
-  nowMs: number
+  nowMs: number,
+  excludeIds: ReadonlySet<string>
 ): Promise<number> {
   const resumeIso = new Date(nowMs + CUSTOMER_CALLED_DEFER_MINUTES * 60_000).toISOString();
   // Two-step (select the lead's runs, then update by id): a single UPDATE
@@ -175,6 +191,7 @@ async function deferQueuedRuns(
   // Only push runs that would wake SOONER than the pause window; a run
   // already sleeping past it keeps its later resume time.
   const ids = rows
+    .filter((r) => !excludeIds.has(r.id))
     .filter((r) => r.earliest_claim_at === null || r.earliest_claim_at < resumeIso)
     .map((r) => r.id);
   if (ids.length === 0) return 0;

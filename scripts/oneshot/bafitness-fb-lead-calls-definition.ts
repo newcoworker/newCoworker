@@ -24,9 +24,11 @@
  * here: James already sequences these leads. Immediate text, then wait 7
  * minutes for a reply. A clear decline or stop during that wait closes the
  * run and Quinn does not call. If they phone in during that wait, the
- * engine resumes it with customer_called; the outbound call then holds for
- * the same 2 hours a queued sleep would, so Quinn does not dial them while
- * they are already on the phone. Otherwise she calls. Follow-up texts
+ * engine resumes it with customer_called and does not also defer that same
+ * run. This flow then sleeps 2 hours before the outbound call, so Quinn
+ * does not dial them while they are already on the phone, and the hold does
+ * not stack on the engine's pause of their other queued runs. Otherwise
+ * she calls. Follow-up texts
  * continue until they book, clearly decline, or the three-touch sequence
  * ends. An appointment_booked goal stops the rest. Quinn does not send
  * email in this flow.

@@ -147,6 +147,36 @@ describe("pauseLeadAutomationOnCall", () => {
     ]);
   });
 
+  it("does not defer a wait it just resumed, and still defers the lead's other queued runs", async () => {
+    const { db, calls } = makeDb([
+      {
+        data: [
+          {
+            id: "r1",
+            context: { vars: { lead_phone: CALLER }, waiting_reply: { from: CALLER } },
+            revision: 1
+          }
+        ],
+        error: null
+      },
+      { data: [{ id: "r1" }], error: null },
+      {
+        data: [
+          { id: "r1", earliest_claim_at: null },
+          { id: "q2", earliest_claim_at: null }
+        ],
+        error: null
+      },
+      { data: [{ id: "q2" }], error: null },
+      { data: { id: "c1", tags: [] }, error: null },
+      { data: null, error: null }
+    ]);
+    const res = await pauseLeadAutomationOnCall(db, BIZ, CALLER, NOW);
+    expect(res).toEqual({ resumedWaits: 1, deferredRuns: 1, tagged: true });
+    const inCall = calls.find((c) => c.name === "in");
+    expect(inCall!.args).toEqual(["id", ["q2"]]);
+  });
+
   it("skips the defer update entirely when every queued run already sleeps past the window", async () => {
     const { db, calls } = makeDb([
       { data: [], error: null },
