@@ -24,17 +24,13 @@
  * here: James already sequences these leads. Immediate text, then wait 7
  * minutes for a reply. A clear decline or stop during that wait closes the
  * run and Quinn does not call. If they phone in during that wait, the
- * engine resumes it with customer_called and does not also defer that same
- * run. This flow then sleeps 2 hours before the outbound call, so Quinn
- * does not dial them while they are already on the phone, and the hold does
- * not stack on the engine's pause of their other queued runs. Otherwise
- * she calls. Follow-up texts
+ * engine already pauses that run for 2 hours before it continues, so this
+ * flow does not add a second sleep. Otherwise she calls. Follow-up texts
  * continue until they book, clearly decline, or the three-touch sequence
  * ends. An appointment_booked goal stops the rest. Quinn does not send
  * email in this flow.
  */
 import type { AiFlowDefinition } from "../../src/lib/ai-flows/schema.ts";
-import { CUSTOMER_CALLED_DEFER_MINUTES } from "../../supabase/functions/_shared/ai_flows/customer_called.ts";
 
 export const BAFITNESS_FB_FLOW_NAME = "FB Patient + Clinic Quinn call";
 export const BAFITNESS_FB_SOURCE = "facebook_lead_ads";
@@ -295,26 +291,6 @@ function callThenText(
       phoneVar: "lead_phone",
       saveAs: `${prefix}_pre_reply`,
       timeoutMinutes: BAFITNESS_FB_CALL_DELAY_MINUTES
-    },
-    {
-      id: `${prefix}_pre_called`,
-      type: "branch" as const,
-      question: "Did they call in during the wait?",
-      branches: [
-        {
-          id: `${prefix}_pre_called_arm`,
-          label: "Called in",
-          condition: { var: `${prefix}_pre_reply`, equals: "customer_called" },
-          steps: [
-            {
-              id: `${prefix}_pre_called_hold`,
-              type: "sleep" as const,
-              minutes: CUSTOMER_CALLED_DEFER_MINUTES
-            }
-          ]
-        }
-      ],
-      else: []
     },
     {
       id: `${prefix}_pre_classify`,
