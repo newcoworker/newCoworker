@@ -348,10 +348,17 @@ describe("data-migration (restore)", () => {
       sizeBytes: body.byteLength
     });
     expect(sshExecutor).toHaveBeenCalledTimes(1);
-    const cmd = sshExecutor.mock.calls[0][0].command as string;
-    expect(cmd).toContain("base64 -d");
-    expect(cmd).toContain("tar -xzf /tmp/ncb-restore.tar.gz -C /opt/rowboat");
-    expect(cmd).toContain(sha);
+    const opts = sshExecutor.mock.calls[0][0] as { command: string; stdin: string };
+    // The archive must not be an argv element. Linux rejects one argument
+    // over ~128KiB, which is how KYP Ads' restore died on 2026-09-29.
+    expect(opts.command).toBe(
+      'S=$(mktemp) && cat > "$S" && /bin/bash "$S"; rc=$?; rm -f "$S"; exit $rc'
+    );
+    expect(opts.command).not.toContain(body.toString("base64"));
+    expect(opts.stdin).toContain("base64 -d");
+    expect(opts.stdin).toContain("tar -xzf /tmp/ncb-restore.tar.gz -C /opt/rowboat");
+    expect(opts.stdin).toContain(sha);
+    expect(opts.stdin).toContain(body.toString("base64"));
   });
 
   it("fails when no backup row exists", async () => {
