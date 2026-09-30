@@ -297,6 +297,9 @@ describe("resolveTenantMaxConcurrentCalls", () => {
 
   it("honors the enterprise per-deal override, ignoring invalid shapes", () => {
     expect(resolveTenantMaxConcurrentCalls("enterprise", { maxConcurrentCalls: 25 })).toBe(25);
+    expect(resolveTenantMaxConcurrentCalls("enterprise", { maxConcurrentCalls: 25 }, "kvm1")).toBe(2);
+    expect(resolveTenantMaxConcurrentCalls("standard", null, "kvm1")).toBe(2);
+    expect(resolveTenantMaxConcurrentCalls("standard", null, "kvm2")).toBe(10);
     expect(resolveTenantMaxConcurrentCalls("enterprise", { maxConcurrentCalls: -1 })).toBe(
       VOICE_RES_LIMITS.enterprise.maxConcurrentCalls
     );

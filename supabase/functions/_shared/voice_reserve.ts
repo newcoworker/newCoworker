@@ -1,8 +1,8 @@
 /**
  * System-level voice budget gate.
  *
- * Any path that is about to spend Google/Gemini voice minutes (the inbound AI
- * receptionist, the HomeLight warm-handoff AI takeover, and any future voice
+ * Any path that is about to spend Google/Gemini voice minutes (inbound voice
+ * calls, the HomeLight warm-handoff AI takeover, and any future voice
  * AiFlow) MUST pass through `reserveVoiceBudget` first. It resolves the tenant's
  * tier cap + concurrency, refreshes the Stripe billing period when stale, and
  * calls the `voice_reserve_for_call` RPC (the single source of truth for
@@ -17,7 +17,7 @@
  * Deno edge module: imported by telnyx-voice-inbound and telnyx-voice-call-end.
  */
 import { resolveEnterpriseVoiceReservation } from "./enterprise_limits.ts";
-import { VOICE_RES_LIMITS } from "./voice_reservation_limits.ts";
+import { clampConcurrentCallsToHardware, VOICE_RES_LIMITS } from "./voice_reservation_limits.ts";
 import { telemetryRecord } from "./telemetry.ts";
 import { deriveMonthlyQuotaWindow } from "./billing_period_window.ts";
 import {
@@ -195,19 +195,20 @@ export async function reserveVoiceBudget(
 
   const { data: biz, error: bizErr } = await supabase
     .from("businesses")
-    .select("tier, enterprise_limits")
+    .select("tier, enterprise_limits, vps_size")
     .eq("id", businessId)
     .single();
   if (bizErr || !biz) {
     console.error("voice_reserve: business", bizErr);
     return { ok: false, reason: "no_business" };
   }
-  const bizRow = biz as { tier?: unknown; enterprise_limits?: unknown };
+  const bizRow = biz as { tier?: unknown; enterprise_limits?: unknown; vps_size?: unknown };
 
   const tier = String(bizRow.tier ?? "starter");
   const entRaw = tier === "enterprise" ? bizRow.enterprise_limits : null;
   const cap = tierCapSeconds(tier, entRaw);
-  const concurrent = maxConcurrent(tier, entRaw);
+  const vpsSize = typeof bizRow.vps_size === "string" ? bizRow.vps_size : null;
+  const concurrent = clampConcurrentCallsToHardware(maxConcurrent(tier, entRaw), vpsSize);
 
   const { data: sub, error: subErr } = await supabase
     .from("subscriptions")
@@ -424,14 +425,14 @@ export async function checkVoiceBudgetAvailable(
 
   const { data: biz, error: bizErr } = await supabase
     .from("businesses")
-    .select("tier, enterprise_limits")
+    .select("tier, enterprise_limits, vps_size")
     .eq("id", businessId)
     .single();
   if (bizErr || !biz) {
     console.error("voice_check: business", bizErr);
     return { status: "indeterminate", reason: "no_business" };
   }
-  const bizRow = biz as { tier?: unknown; enterprise_limits?: unknown };
+  const bizRow = biz as { tier?: unknown; enterprise_limits?: unknown; vps_size?: unknown };
   const tier = String(bizRow.tier ?? "starter");
   const entRaw = tier === "enterprise" ? bizRow.enterprise_limits : null;
   const cap = tierCapSeconds(tier, entRaw);
@@ -439,12 +440,18 @@ export async function checkVoiceBudgetAvailable(
   // tenant's transfer/reach headroom (never below 1). The authoritative
   // post-dial reserve keeps the FULL cap: transfers, reach legs, and
   // inbound answers must always be able to claim the reserved slots.
+  // Hardware clamp applies to the full cap first, then headroom, then the
+  // floor of 1. A kvm1 Standard box is 2 calls, not the plan's 10.
   const headroomRaw = opts.outboundDialHeadroom;
   const headroom =
     typeof headroomRaw === "number" && Number.isFinite(headroomRaw) && headroomRaw > 0
       ? Math.floor(headroomRaw)
       : 0;
-  const concurrent = Math.max(1, maxConcurrent(tier, entRaw) - headroom);
+  const vpsSize = typeof bizRow.vps_size === "string" ? bizRow.vps_size : null;
+  const concurrent = Math.max(
+    1,
+    clampConcurrentCallsToHardware(maxConcurrent(tier, entRaw), vpsSize) - headroom
+  );
 
   const { data: sub, error: subErr } = await supabase
     .from("subscriptions")

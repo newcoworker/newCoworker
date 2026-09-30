@@ -91,7 +91,7 @@ import { getVpsInventoryByVmId } from "@/lib/db/vps-inventory";
 import {
   formatPlanChangePaidThroughDate,
   parseablePaidThroughIso,
-  planChangeSuccessBannerKey,
+  planChangeReturnBannerKey,
   showServerPrepaidLine
 } from "@/lib/billing/plan-change-copy";
 
@@ -100,6 +100,7 @@ export const dynamic = "force-dynamic";
 type SearchParams = {
   bonus?: string;
   planChanged?: string;
+  hardware?: string;
   reactivated?: string;
   whiteGlove?: string;
   prioritySupport?: string;
@@ -130,7 +131,7 @@ export default async function BillingPage(props: {
   const { data: businesses } = await db
     .from("businesses")
     .select(
-      "id, tier, enterprise_limits, name, customer_profile_id, white_glove_package, white_glove_purchased_at, priority_support_until, phone, timezone, hostinger_vps_id, vps_size"
+      "id, tier, enterprise_limits, name, customer_profile_id, white_glove_package, white_glove_purchased_at, priority_support_until, phone, timezone, hostinger_vps_id, vps_size, vps_size_override"
     )
     .in("id", activeBusinessId ? [activeBusinessId] : [])
     .order("created_at", { ascending: false })
@@ -347,7 +348,10 @@ export default async function BillingPage(props: {
 
   const planChangedBanner = (() => {
     if (searchParams.planChanged !== "1") return null;
-    const key = planChangeSuccessBannerKey(boxExpiresAt);
+    const key = planChangeReturnBannerKey(searchParams.hardware, boxExpiresAt);
+    if (key === "planChangedMigrateNow") {
+      return { kind: "ok" as const, text: t("planChangedMigrateNow") };
+    }
     if (key === "planChangedKeepDated") {
       const iso = parseablePaidThroughIso(boxExpiresAt);
       const date = iso ? formatPlanChangePaidThroughDate(iso, locale) : null;
@@ -621,6 +625,9 @@ export default async function BillingPage(props: {
         hasLiveBox={hasLiveBox}
         prepaidLine={prepaidLine}
         vpsSizePin={(business as { vps_size?: string | null } | null)?.vps_size ?? null}
+        vpsSizeOverride={
+          (business as { vps_size_override?: string | null } | null)?.vps_size_override ?? null
+        }
       />
 
       <Card>

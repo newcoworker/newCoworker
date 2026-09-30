@@ -26,6 +26,8 @@ import {
 import { setBusinessCustomerProfile } from "@/lib/db/businesses";
 import { isCommitmentElapsed, updateSubscription } from "@/lib/db/subscriptions";
 import { loadLifecycleContextForBusiness } from "@/lib/billing/lifecycle-loader";
+import { planChangeCheckoutHardwareQuery } from "@/lib/billing/plan-change-copy";
+import { getVpsInventoryByVmId } from "@/lib/db/vps-inventory";
 import {
   createCheckoutSession,
   getStripe,
@@ -249,9 +251,34 @@ export async function POST(request: Request) {
       return errorResponse("VALIDATION_ERROR", packAddons.error, 422);
     }
 
+    // Same expiry the confirm sheet uses (vps_inventory.expires_at).
+    // Skip the lookup when there is no VM: a missing box cannot be kept,
+    // and callers that have no VM do not stub the inventory read.
+    const vmId = ctxRes.context.virtualMachineId;
+    let boxExpiresAt: string | null = null;
+    if (typeof vmId === "number" && vmId > 0) {
+      try {
+        boxExpiresAt = (await getVpsInventoryByVmId(vmId))?.expires_at ?? null;
+      } catch (err) {
+        logger.warn("change-plan: inventory expiry lookup failed", {
+          businessId: business.id,
+          vmId,
+          error: err instanceof Error ? err.message : String(err)
+        });
+      }
+    }
+    const hardware = planChangeCheckoutHardwareQuery({
+      oldTier: subscription.tier,
+      newTier: payload.tier,
+      vpsSizePin: ctxRes.context.vpsSize ?? null,
+      vpsSizeOverride: ctxRes.context.vpsSizeOverride ?? null,
+      expiresAt: boxExpiresAt,
+      hasLiveBox: typeof vmId === "number" && vmId > 0
+    });
+
     const session = await createCheckoutSession({
       priceId,
-      successUrl: `${appUrl}/dashboard/billing?planChanged=1`,
+      successUrl: `${appUrl}/dashboard/billing?planChanged=1&hardware=${hardware}`,
       cancelUrl: `${appUrl}/dashboard/billing`,
       customerEmail: payer.email ?? undefined,
       ...(carryCanadaFee
