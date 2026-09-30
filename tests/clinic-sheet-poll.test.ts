@@ -456,7 +456,11 @@ describe("pollClinicSheets", () => {
         data: expect.objectContaining({
           lead_name: "Ada Lovelace",
           lead_email: "",
-          clinic_name: "Eros Vitality"
+          clinic_name: "Eros Vitality",
+          sheet_spreadsheet_id: "sheet-1",
+          sheet_gid: 7,
+          sheet_row: 2,
+          sheet_tab: "Tab"
         })
       }),
       expect.anything(),

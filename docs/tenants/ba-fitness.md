@@ -24,6 +24,11 @@ Two paths, and they must stay apart.
    by itself. It only starts an enabled webhook flow.
 2. **Clinic Google Sheets.** A reader on our side polls three tabs with the
    `clinic-sheets` service account. It does not use Zapier or the API key.
+   When the welcome email sends, the call finishes, or the patient is texted,
+   that same robot writes SENT or X in Sent Welcome Email, Called, or Texted
+   on that row. The columns are found by header, because New Jersey puts them
+   in G-I and Eros and Dane put them in H-J. A cell that already has a value
+   is left alone. The owner's new-patient text is not the Texted column.
    The first successful read of each tab marks every patient already on it
    as seen and does not call. A later row is posted into the call flow with
    source `clinic_google_sheet`. The row needs a first name, a last name,
