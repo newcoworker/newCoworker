@@ -28,6 +28,8 @@ import {
   claimAutoReload,
   listAutoReloadCandidates,
   listFlaggedAutoReloadCandidates,
+  loadUsagePackReloadTarget,
+  markAutoReloadNeedsCheck,
   resumeStaleAutoReload,
   settleAutoReload,
   type AutoReloadCandidate
@@ -363,12 +365,62 @@ export async function sweepUsagePackAutoReloads(
             category: candidate.category,
             error: err instanceof Error ? err.message : String(err)
           });
+          // The fast query already cleared this rule's stamp. Put it back so
+          // the next minute fails again instead of recording an empty ok.
+          // A failure to requeue must not replace the original error.
+          try {
+            await markAutoReloadNeedsCheck(candidate.businessId, candidate.category, db);
+          } catch (markErr) {
+            logger.error("auto_reload: could not requeue a failed candidate", {
+              businessId: candidate.businessId,
+              category: candidate.category,
+              error: markErr instanceof Error ? markErr.message : String(markErr)
+            });
+          }
         }
       })
     );
   }
 
   return result;
+}
+
+type ReloadNowOutcome = "granted" | "in_flight" | "not_armed" | "not_granted";
+
+/**
+ * Buy one tenant's SMS pack now, or report that a purchase is already in flight.
+ *
+ * Used when a send was just refused for the monthly cap. Waiting for the
+ * next cron tick is what let the refusal and the purchase cross: the text
+ * was dropped and the owner was told texting was paused in the same second
+ * the pack was bought. This runs the same claim, charge, and grant as the
+ * sweep, for one business.
+ */
+export async function reloadUsagePackNow(
+  businessId: string,
+  deps: AutoReloadSweepDeps & {
+    loadTarget?: typeof loadUsagePackReloadTarget;
+  } = {}
+): Promise<{ outcome: ReloadNowOutcome }> {
+  if (!autoReloadPlatformEnabled()) return { outcome: "not_armed" };
+
+  const db = deps.client ?? (await createSupabaseServiceClient());
+  const load = deps.loadTarget ?? loadUsagePackReloadTarget;
+  const target = await load(businessId, "sms", db);
+  if (target === "in_flight") return { outcome: "in_flight" };
+  if (!target) return { outcome: "not_armed" };
+
+  const result = await sweepUsagePackAutoReloads({
+    ...deps,
+    client: db,
+    mode: "full",
+    listCandidates: async () => [target]
+  });
+  if (result.granted > 0) return { outcome: "granted" };
+  if (result.errors.length > 0) return { outcome: "not_granted" };
+  const after = await load(businessId, "sms", db);
+  if (after === "in_flight") return { outcome: "in_flight" };
+  return { outcome: "not_granted" };
 }
 
 async function processCandidate(ctx: {

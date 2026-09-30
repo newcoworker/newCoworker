@@ -124,6 +124,7 @@ import {
   tenantHasLocalModel
 } from "../_shared/chat_spend_cap.ts";
 import { sendCapAlertOnce, smsCapPeriodKey } from "../_shared/cap_alerts.ts";
+import { retrySmsReserveAfterAutoReload } from "../_shared/sms_cap_recovery.ts";
 import {
   edgeIsVpsReadMode,
   edgeReadMovedRowsOrNull
@@ -2488,7 +2489,18 @@ serve(async (req: Request) => {
       processed += 1;
       continue;
     }
-    const reserve = reserveRaw as { ok?: boolean; reason?: string; source?: string; window_start?: string | null } | null;
+    let reserve = reserveRaw as { ok?: boolean; reason?: string; source?: string; window_start?: string | null } | null;
+    if (!reserve?.ok && reserve?.reason === "monthly_sms_limit") {
+      const recovered = await retrySmsReserveAfterAutoReload({
+        businessId: job.business_id,
+        textUnits: replyUnits,
+        destinationE164: fromE164,
+        rpc: (fn, args) => supabase.rpc(fn, args),
+        appUrl: Deno.env.get("NEXT_PUBLIC_APP_URL") ?? "",
+        bearer: Deno.env.get("INTERNAL_CRON_SECRET") ?? ""
+      });
+      if (recovered?.ok) reserve = recovered;
+    }
     if (!reserve?.ok) {
       // Strict cap: no auto-reply here (customer sees silence). The owner gets
       // a one-time urgent alert per period so silence isn't the only signal.
