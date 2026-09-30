@@ -8,7 +8,11 @@ export type ClinicSheetPatient = {
   fullName: string;
   /** Empty when the sheet has no Email column or the cell is blank. */
   email: string;
+  /** 1-based sheet row, header is row 1, so the first patient is row 2. */
+  sheetRow: number;
 };
+
+export type ClinicSheetMark = "welcome_email" | "called" | "texted";
 
 export type ParsedClinicSheet =
   | { ok: true; patients: ClinicSheetPatient[] }
@@ -38,6 +42,34 @@ function findColumn(headers: string[], accept: (key: string) => boolean): number
   return headers.findIndex((cell) => accept(headerKey(cell)));
 }
 
+function welcomeHeader(key: string): boolean {
+  return key === "sentwelcomeemail" || key === "sendwelcomeemail";
+}
+
+/** Column for a completion mark. Email (the address) and Last Texted do not match. */
+export function clinicSheetMarkColumn(headers: string[], mark: ClinicSheetMark): number {
+  if (mark === "welcome_email") return findColumn(headers, welcomeHeader);
+  if (mark === "called") return findColumn(headers, (key) => key === "called" || key === "call");
+  return findColumn(headers, (key) => key === "texted" || key === "text");
+}
+
+/** What Brett already types in those columns: SENT for the welcome email, X for the call and the text. */
+export function clinicSheetMarkValue(mark: ClinicSheetMark): string {
+  return mark === "welcome_email" ? "SENT" : "X";
+}
+
+/** 0 -> A, 7 -> H, 26 -> AA. */
+export function clinicSheetColumnLetters(index: number): string {
+  let n = index + 1;
+  let letters = "";
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    letters = String.fromCharCode(65 + rem) + letters;
+    n = Math.floor((n - 1) / 26);
+  }
+  return letters;
+}
+
 /**
  * A row is a new patient when it has a first name, a last name, and a phone
  * number. Dane also requires column G to be exactly "10-Day". Incomplete
@@ -63,7 +95,8 @@ export function parseClinicSheetRows(
 
   const patients: ClinicSheetPatient[] = [];
   const seen = new Set<string>();
-  for (const row of values.slice(1)) {
+  for (let i = 1; i < values.length; i += 1) {
+    const row = values[i] ?? [];
     if (options.require10Day && (row[COLUMN_G] ?? "").trim() !== "10-Day") continue;
     const firstName = (row[firstCol] ?? "").trim();
     const lastName = (row[lastCol] ?? "").trim();
@@ -78,7 +111,8 @@ export function parseClinicSheetRows(
       lastName,
       phoneE164: normalized.value,
       fullName: `${firstName} ${lastName}`,
-      email: email.includes("@") ? email : ""
+      email: email.includes("@") ? email : "",
+      sheetRow: i + 1
     });
   }
   return { ok: true, patients };

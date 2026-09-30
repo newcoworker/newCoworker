@@ -2,6 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
   CLINIC_SHEET_PAGE_ROWS,
   clinicSheetA1Range,
+  clinicSheetColumnLetters,
+  clinicSheetMarkColumn,
+  clinicSheetMarkValue,
   clinicSheetRowLimit,
   parseClinicSheetRows
 } from "@/lib/clinic-sheets/rows";
@@ -22,7 +25,8 @@ describe("parseClinicSheetRows", () => {
           lastName: "Lovelace",
           phoneE164: "+14805550100",
           fullName: "Ada Lovelace",
-          email: ""
+          email: "",
+          sheetRow: 2
         }
       ]
     });
@@ -180,5 +184,40 @@ describe("clinicSheetRowLimit", () => {
       gridExceedsCap: false
     });
     expect(clinicSheetRowLimit(capped.limit + 1)).toEqual(capped);
+  });
+});
+
+describe("clinic sheet check columns", () => {
+  const dane = ["Signup Date", "First Name", "Last Name", "Phone", "Email", "Notes", "Program", "Sent Welcome Email", "Called", "Texted", "Last Texted"];
+  const nj = ["Signup Date", "First Name", "Last Name", "Phone", "Email", "Notes", "Sent Welcome Email", "Called", "Texted"];
+
+  it("finds the check columns by header, not by a fixed letter", () => {
+    expect(clinicSheetMarkColumn(dane, "welcome_email")).toBe(7);
+    expect(clinicSheetMarkColumn(nj, "welcome_email")).toBe(6);
+    expect(clinicSheetMarkColumn(dane, "called")).toBe(8);
+    expect(clinicSheetMarkColumn(dane, "texted")).toBe(9);
+    expect(clinicSheetMarkColumn(["Email", "Last Texted", "Last Emailed"], "welcome_email")).toBe(-1);
+    expect(clinicSheetMarkColumn(["Email", "Last Texted"], "texted")).toBe(-1);
+    expect(clinicSheetMarkColumn(["Send Welcome Email", "Call", "Text"], "welcome_email")).toBe(0);
+    expect(clinicSheetMarkColumn(["Send Welcome Email", "Call", "Text"], "called")).toBe(1);
+    expect(clinicSheetMarkColumn(["Send Welcome Email", "Call", "Text"], "texted")).toBe(2);
+  });
+
+  it("writes SENT for the welcome email and X for the call and the text", () => {
+    expect(clinicSheetMarkValue("welcome_email")).toBe("SENT");
+    expect(clinicSheetMarkValue("called")).toBe("X");
+    expect(clinicSheetMarkValue("texted")).toBe("X");
+    expect(clinicSheetColumnLetters(0)).toBe("A");
+    expect(clinicSheetColumnLetters(7)).toBe("H");
+    expect(clinicSheetColumnLetters(26)).toBe("AA");
+  });
+
+  it("keeps the sheet row when an earlier row is missing", () => {
+    const values = [["First Name", "Last Name", "Phone"]];
+    values[2] = ["Ada", "Lovelace", "4805550100"];
+    const parsed = parseClinicSheetRows(values, { require10Day: false });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.patients[0]?.sheetRow).toBe(3);
   });
 });

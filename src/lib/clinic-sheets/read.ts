@@ -9,7 +9,8 @@ import {
   clinicSheetRowLimit
 } from "@/lib/clinic-sheets/rows";
 
-const SHEETS_READONLY_SCOPE = "https://www.googleapis.com/auth/spreadsheets.readonly";
+/** Edit scope. Reads keep working. Writes need it, and a readonly token cannot mark cells. */
+export const CLINIC_SHEETS_SCOPE = "https://www.googleapis.com/auth/spreadsheets";
 
 /** Transient Google failures tried before the poll records a failed read. */
 const READ_ATTEMPTS = 3;
@@ -156,7 +157,7 @@ export async function readClinicSheetTab(params: {
       try {
         const token = await fetchGoogleAccessToken({
           key: params.key,
-          scope: SHEETS_READONLY_SCOPE,
+          scope: CLINIC_SHEETS_SCOPE,
           fetchImpl,
           nowMs: params.nowMs
         });
