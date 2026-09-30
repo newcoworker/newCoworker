@@ -249,6 +249,66 @@ export async function listCalEventTypes(conn: CalConnectionRow): Promise<CalEven
   return parseCalEventTypes(body);
 }
 
+export type CalListedBooking = {
+  eventId: string;
+  startIso: string;
+  title: string | null;
+  attendeeEmail: string | null;
+  attendeePhone: string | null;
+};
+
+/** Upcoming rows asked from Cal.com in one listing. Matches the other books' scan cap. */
+const CAL_UPCOMING_TAKE = 25;
+
+function parseCalListedBookings(body: unknown): CalListedBooking[] {
+  const data = asRecord(body).data;
+  const list = Array.isArray(data)
+    ? data
+    : Array.isArray(asRecord(data).bookings)
+      ? (asRecord(data).bookings as unknown[])
+      : [];
+  const out: CalListedBooking[] = [];
+  for (const item of list) {
+    const row = asRecord(item);
+    const id = row.uid ?? row.id;
+    const start = nonEmpty(row.start) ?? nonEmpty(row.startTime);
+    if ((typeof id !== "string" && typeof id !== "number") || !start) continue;
+    const attendees = Array.isArray(row.attendees) ? row.attendees : [];
+    const first = asRecord(attendees[0]);
+    out.push({
+      eventId: String(id),
+      startIso: start,
+      title: nonEmpty(row.title),
+      attendeeEmail: nonEmpty(first.email),
+      attendeePhone: nonEmpty(first.phoneNumber) ?? nonEmpty(first.phone)
+    });
+  }
+  return out;
+}
+
+/**
+ * Upcoming bookings on this account. Pass an email to let Cal.com narrow
+ * the page; pass null for a short unfiltered page the caller matches by phone.
+ */
+export async function listCalUpcomingBookings(
+  conn: CalConnectionRow,
+  email: string | null
+): Promise<CalListedBooking[]> {
+  const params = new URLSearchParams({
+    status: "upcoming",
+    take: String(CAL_UPCOMING_TAKE)
+  });
+  const trimmed = email?.trim() ?? "";
+  if (trimmed.length > 0) params.set("attendeeEmail", trimmed);
+  const { body } = await authorizedFetch(
+    conn,
+    `/bookings?${params.toString()}`,
+    CAL_API_VERSION_BOOKINGS,
+    { method: "GET" }
+  );
+  return parseCalListedBookings(body);
+}
+
 export async function listCalSlotStarts(
   conn: CalConnectionRow,
   args: { eventTypeId: string; startIso: string; endIso: string; timeZone: string }

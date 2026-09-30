@@ -4,8 +4,11 @@
  * real check. A delivery we understand always answers success so Cal.com
  * does not disable the subscription.
  */
+import { fireBookingGoalsForIdentities } from "@/lib/ai-flows/booking-goal-fire";
 import { processWebhookFlowEvent } from "@/lib/ai-flows/webhook-events";
 import { verifyCalWebhookSignature } from "@/lib/cal/client";
+import { logger } from "@/lib/logger";
+import { createSupabaseServiceClient } from "@/lib/supabase/server";
 
 const CAL_WEBHOOK_TRIGGERS = [
   "BOOKING_CREATED",
@@ -20,6 +23,7 @@ type CalWebhookPayload = {
   startTime: string | null;
   attendeeName: string | null;
   attendeeEmail: string | null;
+  attendeePhone: string | null;
 };
 
 function parseCalWebhookPayload(rawBody: string): CalWebhookPayload | null {
@@ -43,7 +47,13 @@ function parseCalWebhookPayload(rawBody: string): CalWebhookPayload | null {
     title: typeof payload.title === "string" ? payload.title : null,
     startTime: typeof payload.startTime === "string" ? payload.startTime : null,
     attendeeName: typeof first.name === "string" ? first.name : null,
-    attendeeEmail: typeof first.email === "string" ? first.email : null
+    attendeeEmail: typeof first.email === "string" ? first.email : null,
+    attendeePhone:
+      typeof first.phoneNumber === "string"
+        ? first.phoneNumber
+        : typeof first.phone === "string"
+          ? first.phone
+          : null
   };
 }
 
@@ -75,5 +85,27 @@ export async function processCalWebhook(
       email: payload.attendeeEmail
     }
   });
+  // A page booking (the link Quinn texts) never passes through our book
+  // tool, so the appointment_booked goal has to come from this webhook.
+  // Cancel does not restart outreach. A reschedule is still a booking.
+  if (
+    payload.triggerEvent === "BOOKING_CREATED" ||
+    payload.triggerEvent === "BOOKING_RESCHEDULED"
+  ) {
+    const email = payload.attendeeEmail?.trim() || null;
+    const phone = payload.attendeePhone?.trim() || null;
+    const name = payload.attendeeName?.trim() || null;
+    if (email || phone || name) {
+      try {
+        const db = await createSupabaseServiceClient();
+        await fireBookingGoalsForIdentities(db, businessId, [{ email, phone, name }]);
+      } catch (err) {
+        logger.warn("cal webhook: booking goal firing failed", {
+          businessId,
+          error: err instanceof Error ? err.message : String(err)
+        });
+      }
+    }
+  }
   return { ok: true };
 }
