@@ -1,11 +1,12 @@
 /**
  * Owner-facing plan-change copy helpers.
  *
- * Entitlements (`businesses.tier`) flip immediately. Hardware stays on the
- * current Hostinger box while that box still has prepaid time, and only
- * migrates or resizes at lapse. Confirm, success-banner, and billing-line
- * copy all branch on that story so the UI cannot promise a fresh VPS on
- * every plan change.
+ * Entitlements (`businesses.tier`) flip immediately. A downgrade, a
+ * same-size move, and an upgrade whose box already runs the destination
+ * stack stay on the current Hostinger server while it still has prepaid
+ * time. An upgrade off a kvm1 moves now, and the confirm copy says so,
+ * including that leftover time is not refunded. Confirm, success-banner,
+ * and billing-line copy all branch on that story.
  */
 
 import { boxHasPaidTimeLeft, shouldMigrateHardwareForPlanChange } from "@/lib/billing/plan-change-hardware";
@@ -21,17 +22,21 @@ type PlanChangeConfirmHardwareKey =
   | "confirmKeepDated"
   | "confirmKeepGeneric"
   | "confirmKeepSameHardware"
-  | "confirmMigrate";
+  | "confirmMigrate"
+  | "confirmMigrateNow";
 
 export type PlanChangeSuccessBannerKey =
   | "planChangedKeepDated"
   | "planChangedKeepGeneric"
-  | "planChangedMigrate";
+  | "planChangedMigrate"
+  | "planChangedMigrateNow";
 
 function planChangeHardwareStory(input: {
   currentTier: "starter" | "standard";
   selectedTier: "starter" | "standard";
   vpsSizePin?: string | null;
+  /** Raw `businesses.vps_size_override`. An override that keeps kvm1 must not promise an immediate move. */
+  vpsSizeOverride?: string | null;
   expiresAt?: string | null;
   hasLiveBox?: boolean;
   nowMs?: number;
@@ -41,6 +46,7 @@ function planChangeHardwareStory(input: {
     oldTier: input.currentTier,
     newTier: input.selectedTier,
     vpsSizePin: input.vpsSizePin ?? null,
+    vpsSizeOverride: input.vpsSizeOverride ?? null,
     termAlignment: false,
     expiresAt: input.expiresAt,
     hasLiveBox: input.hasLiveBox,
@@ -59,7 +65,12 @@ function planChangeConfirmHardwareKey(
 ): PlanChangeConfirmHardwareKey {
   const story = planChangeHardwareStory(input);
   if (story === "same_tier") return "confirmSameTier";
-  if (story === "migrate_now") return "confirmMigrate";
+  if (story === "migrate_now") {
+    if (input.hasLiveBox !== false && boxHasPaidTimeLeft(input.expiresAt, input.nowMs)) {
+      return "confirmMigrateNow";
+    }
+    return "confirmMigrate";
+  }
   if (story === "keep_same_hardware") return "confirmKeepSameHardware";
   return parseablePaidThroughIso(input.expiresAt, input.nowMs)
     ? "confirmKeepDated"
@@ -156,6 +167,8 @@ export function planChangeConfirmPreview(input: {
   currentTier: "starter" | "standard";
   selectedTier: "starter" | "standard";
   vpsSizePin?: string | null;
+  /** Raw `businesses.vps_size_override`. */
+  vpsSizeOverride?: string | null;
   expiresAt?: string | null;
   hasLiveBox?: boolean;
   nowMs?: number;
@@ -203,12 +216,49 @@ export function formatPlanChangePaidThroughDate(
  * this follows prepaid time: keep-dated when we can name the day, keep
  * generic when expiry is unknown, migrate when the box has already lapsed.
  */
-export function planChangeSuccessBannerKey(
+function planChangeSuccessBannerKey(
   expiresAt: string | null | undefined,
   nowMs: number = Date.now()
 ): PlanChangeSuccessBannerKey {
   if (!boxHasPaidTimeLeft(expiresAt, nowMs)) return "planChangedMigrate";
   return parseablePaidThroughIso(expiresAt, nowMs) ? "planChangedKeepDated" : "planChangedKeepGeneric";
+}
+
+/**
+ * Checkout records the hardware decision on the return URL because the
+ * billing page can still be showing the old tier when Stripe redirects.
+ * `hardware=now` wins over prepaid expiry. Anything else follows expiry.
+ */
+export function planChangeReturnBannerKey(
+  hardware: string | null | undefined,
+  expiresAt: string | null | undefined,
+  nowMs: number = Date.now()
+): PlanChangeSuccessBannerKey {
+  if (hardware === "now") return "planChangedMigrateNow";
+  return planChangeSuccessBannerKey(expiresAt, nowMs);
+}
+
+/** `now` when this checkout will move hardware. `later` when the box stays. */
+export function planChangeCheckoutHardwareQuery(input: {
+  oldTier: "starter" | "standard" | "enterprise";
+  newTier: "starter" | "standard" | "enterprise";
+  vpsSizePin?: string | null;
+  vpsSizeOverride?: string | null;
+  expiresAt?: string | null;
+  hasLiveBox: boolean;
+  nowMs?: number;
+}): "now" | "later" {
+  const migrate = shouldMigrateHardwareForPlanChange({
+    oldTier: input.oldTier,
+    newTier: input.newTier,
+    vpsSizePin: input.vpsSizePin ?? null,
+    vpsSizeOverride: input.vpsSizeOverride ?? null,
+    termAlignment: false,
+    expiresAt: input.expiresAt,
+    hasLiveBox: input.hasLiveBox,
+    nowMs: input.nowMs
+  });
+  return migrate ? "now" : "later";
 }
 
 export function showServerPrepaidLine(

@@ -164,6 +164,20 @@ describe("reserveVoiceBudget", () => {
     expect(reserveArgs[0]).toMatchObject({ p_min_grant_seconds: 60, p_max_grant_seconds: 900 });
   });
 
+  it("clamps a standard kvm1 reservation to the proven 2 calls", async () => {
+    const { supabase, reserveArgs } = makeSupabase({
+      business: { data: { tier: "standard", enterprise_limits: null, vps_size: "kvm1" }, error: null },
+      subscription: freshSub(),
+      reserve: { data: { ok: true, grant_seconds: 60, duplicate: false }, error: null }
+    });
+    await reserveVoiceBudget(supabase, {
+      businessId: "b1",
+      callControlId: "cc1",
+      stripeSecret: ""
+    });
+    expect(reserveArgs[0]).toMatchObject({ p_max_concurrent: 2 });
+  });
+
   it("uses enterprise caps for enterprise tier", async () => {
     const { supabase, reserveArgs } = makeSupabase({
       business: { data: { tier: "enterprise", enterprise_limits: null }, error: null },
@@ -926,6 +940,16 @@ describe("checkVoiceBudgetAvailable: tenant dial headroom", () => {
     expect(availabilityArgs[0]).toMatchObject({
       p_max_concurrent: VOICE_RES_LIMITS.standard.maxConcurrentCalls - 3
     });
+  });
+
+  it("clamps a standard kvm1 probe to 2 before headroom, then floors at 1", async () => {
+    const { supabase, availabilityArgs } = makeSupabase({
+      business: { data: { tier: "standard", enterprise_limits: null, vps_size: "kvm1" }, error: null },
+      subscription: freshSub(),
+      availability: okAvail
+    });
+    await checkVoiceBudgetAvailable(supabase, { businessId: "b1", outboundDialHeadroom: 3 });
+    expect(availabilityArgs[0]).toMatchObject({ p_max_concurrent: 1 });
   });
 
   it("never reduces below one dial slot (starter cap 1 minus headroom 3)", async () => {

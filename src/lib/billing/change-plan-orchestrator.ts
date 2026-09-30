@@ -40,11 +40,12 @@
  * on/off, cycle changes are hPanel-only). So:
  *
  * A live box with prepaid Hostinger time (`vps_inventory.expires_at` in
- * the future) is never replaced, on upgrade, downgrade, or same-tier term
- * alignment. Entitlements still flip immediately via `businesses.tier`.
- * Hardware moves only when that paid-through instant is at or past now
- * (the same lapse signal the pool already uses), and only then if size
- * actually changes or a same-tier term alignment needs a newly bought box.
+ * the future) is not replaced on a downgrade, a same-size move, or an
+ * upgrade whose current box already runs the destination stack.
+ * Entitlements still flip immediately via `businesses.tier`. An upgrade
+ * off a kvm1 buys the larger box now: that machine cannot run the
+ * Standard stack the customer just paid for. Every other hardware move
+ * waits until the paid-through instant is at or past now.
  *
  *   - Customer commits to a LONGER term than the box's current cycle, AND
  *     the live box has already lapsed → run the full migration (steps
@@ -106,8 +107,11 @@ import { getVpsInventoryByVmId, releaseVpsToPool } from "@/lib/db/vps-inventory"
 import {
   boxHasPaidTimeLeft,
   planChangeCutoverDecision,
-  shouldMigrateHardwareForPlanChange
+  servingSizeForPlanChange,
+  shouldMigrateHardwareForPlanChange,
+  upgradeNeedsImmediateCutover
 } from "@/lib/billing/plan-change-hardware";
+import { enableRenderSidecarForUpgrade } from "@/lib/vps/enable-render-sidecar";
 import { waitForVoiceBridgeHeartbeat } from "@/lib/provisioning/voice-bridge-cutover";
 import { getCommitmentMonths, renewalDateAfterMonths, type BillingPeriod } from "@/lib/plans/tier";
 import {
@@ -590,6 +594,15 @@ export async function runChangePlanFromCheckout(
     expiresAt: oldExpiresAt,
     hasLiveBox: oldVmId !== null
   });
+  const replacePrepaidKvm1 =
+    upgradeNeedsImmediateCutover({
+      oldTier: oldSub.tier,
+      newTier: tier,
+      vpsSizePin: business.vps_size ?? null,
+      vpsSizeOverride: business.vps_size_override ?? null,
+      priorTiers,
+      hasLiveBox: oldVmId !== null
+    }) && boxHasPaidTimeLeft(oldExpiresAt);
   if (sameTier) {
     logger.info(
       termAlignment
@@ -801,6 +814,44 @@ export async function runChangePlanFromCheckout(
     });
   }
 
+  // Same-size Starter image on kvm2 or larger: the VM stays, and the
+  // Standard stack's browser sidecar is installed in place. A kvm1 upgrade
+  // takes the migrate path above and must not also install Chromium on the
+  // box we are about to pool. A failure here does not undo the paid tier.
+  if (!migrateVps && oldSub.tier === "starter" && tier !== "starter" && oldVmId !== null) {
+    const servingSize = servingSizeForPlanChange({
+      oldTier: oldSub.tier,
+      vpsSizePin: business.vps_size ?? null
+    });
+    if (servingSize !== "kvm1") {
+      try {
+        const installed = await enableRenderSidecarForUpgrade({
+          businessId,
+          vmId: oldVmId,
+          servingSize
+        });
+        if (!installed.ok) {
+          logger.warn("changePlan: render sidecar was not installed on the kept box", {
+            businessId,
+            oldVmId,
+            reason: installed.reason
+          });
+        } else {
+          logger.info("changePlan: render sidecar installed on the kept box", {
+            businessId,
+            oldVmId
+          });
+        }
+      } catch (err) {
+        logger.warn("changePlan: render sidecar install threw (plan change continues)", {
+          businessId,
+          oldVmId,
+          error: errorMessage(err)
+        });
+      }
+    }
+  }
+
   const heartbeatVpsId = migrateVps && newProv?.vpsId ? newProv.vpsId : oldVpsIdRaw;
   let heartbeatHealthy = false;
   if (heartbeatVpsId && /^\d+$/.test(heartbeatVpsId)) {
@@ -848,6 +899,7 @@ export async function runChangePlanFromCheckout(
     deploySucceeded: newProv?.deploySucceeded,
     inventoryRow,
     oldExpiresAt,
+    acceptPrepaidRelease: replacePrepaidKvm1,
     businessId,
     heartbeatHealthy
   });

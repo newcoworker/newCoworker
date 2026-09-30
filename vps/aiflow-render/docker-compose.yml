@@ -1,7 +1,9 @@
 # Per-tenant AiFlow render service (headless Chromium).
 #
-# Deployed by vps/scripts/deploy-client.sh ONLY on render-capable tiers, never
-# the starter/KVM2 box, whose RAM is already committed to Ollama + Rowboat.
+# Deployed by vps/scripts/deploy-client.sh on render-capable tiers (standard
+# and enterprise), including a kvm2. The June 2026 experiment ran Chromium
+# next to Ollama on 8GB. A kvm1 does not get this container: 4GB cannot hold
+# it beside the rest of the stack. Starter deploys tear it down.
 #
 # Exposed to the internet by the per-tenant Cloudflare Tunnel at
 # `render-<businessId>.<zone>` (see src/lib/cloudflare/tunnel.ts). cloudflared

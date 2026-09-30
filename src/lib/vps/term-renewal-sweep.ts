@@ -277,6 +277,30 @@ type SweepCandidate = {
   nextBillingAt: string;
 };
 
+/**
+ * One migration per run, so a size correction must not lose the only slot
+ * to a same-size savings buy that happens to renew sooner. Resizes sort
+ * first. Inside a rank, the soonest `nextBillingAt` still wins. A late
+ * candidate stays in the list: dropping it would make a miss permanent.
+ */
+function compareRenewalCandidates(
+  a: SweepCandidate,
+  b: SweepCandidate,
+  tiersByBusiness: ReadonlyMap<string, readonly ("starter" | "standard" | "enterprise")[]>
+): number {
+  const rank = (candidate: SweepCandidate): number => {
+    const deployed = servingHardwareSize({
+      tier: candidate.business.tier,
+      deployedPin: candidate.business.vps_size,
+      tiersOldestFirst: tiersByBusiness.get(candidate.business.id) ?? []
+    });
+    return candidate.vpsSize !== deployed ? 0 : 1;
+  };
+  const byRank = rank(a) - rank(b);
+  if (byRank !== 0) return byRank;
+  return new Date(a.nextBillingAt).getTime() - new Date(b.nextBillingAt).getTime();
+}
+
 function errMsg(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
@@ -586,9 +610,7 @@ export async function runTermRenewalSweep(
     });
   }
 
-  candidates.sort(
-    (a, b) => new Date(a.nextBillingAt).getTime() - new Date(b.nextBillingAt).getTime()
-  );
+  candidates.sort((a, b) => compareRenewalCandidates(a, b, tiersByBusiness));
 
   let skippedEconomics = 0;
   let migrated = 0;

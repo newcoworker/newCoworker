@@ -170,6 +170,7 @@ export async function loadLifecycleContextForBusiness(
     profile,
     virtualMachineId,
     vpsSize: business.vps_size ?? null,
+    vpsSizeOverride: business.vps_size_override ?? null,
     vpsProvider: business.vps_provider ?? null,
     // The generic box-id column holds the OVH service name for ovh tenants;
     // it drives the delete-at-expiration op.

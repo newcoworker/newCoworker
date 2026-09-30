@@ -373,8 +373,10 @@ export function createCloudflareTunnelProvisioner(
     const tunnelName = `${tunnelNamePrefix}-${businessId}`;
     const hostname = `${businessId}.${hostnameSuffix}`;
     const voiceHostname = `${voiceHostnamePrefix}${businessId}.${hostnameSuffix}`;
-    // Only materialized on render-capable tiers; left undefined on starter/KVM2
-    // so no public hostname points at a backend that isn't running there.
+    // Only materialized on render-capable tiers. Left undefined on starter so
+    // no public hostname points at a backend that deploy-client tore down.
+    // A standard or enterprise kvm2 does get the hostname: that box runs
+    // the sidecar.
     const renderHostname = renderEnabled
       ? `${renderHostnamePrefix}${businessId}.${hostnameSuffix}`
       : undefined;

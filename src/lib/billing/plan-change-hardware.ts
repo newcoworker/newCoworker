@@ -6,17 +6,22 @@
  * box still has paid Hostinger time (`vps_inventory.expires_at` in the
  * future). KIN's kvm2 (vm 1936826) had `expires_at` 2026-09-28 and was
  * still pooled by `upgrade_switch`. Entitlements (`businesses.tier`)
- * still flip immediately. Hardware moves only when that paid-through
- * instant is at or past now, and only then if size changes or a
- * same-tier term alignment needs a newly bought box.
+ * still flip immediately. A downgrade, a same-size move, and an upgrade
+ * whose current box already runs the destination stack wait until that
+ * paid-through instant. An upgrade off a kvm1 does not: that machine
+ * cannot run the Standard stack (no local model, no room for Chromium,
+ * proven only to 2 simultaneous calls), and the plan the customer just
+ * paid for allows 10 calls and browser steps the moment the tier flips.
  *
- * Unknown / missing `expires_at` fails toward keep: throwing away
- * prepaid time we cannot prove is gone is the KIN bug.
+ * Unknown / missing `expires_at` fails toward keep, except that kvm1
+ * upgrade, where keeping the small box is the broken promise.
  */
 
 import {
+  isVpsSize,
   resolveDeployedVpsSize,
-  resolveHardwarePurchaseSize
+  resolveHardwarePurchaseSize,
+  type VpsSize
 } from "@/lib/vps/size";
 
 export type PlanChangeHardwareTier = "starter" | "standard" | "enterprise";
@@ -36,14 +41,69 @@ export function boxHasPaidTimeLeft(
   return ms > nowMs;
 }
 
+/** kvm2 and larger hold the Standard stack. kvm1 does not. */
+function boxCanRunStandardStack(size: VpsSize): boolean {
+  return size !== "kvm1";
+}
+
+/**
+ * Size of the box this plan change would leave in place.
+ *
+ * A valid pin is that box. A null pin is the legacy size of the tier being
+ * left (Starter kvm2, Standard and Enterprise kvm8), which is the machine
+ * a replacement has never rewritten.
+ */
+export function servingSizeForPlanChange(input: {
+  oldTier: PlanChangeHardwareTier;
+  vpsSizePin?: string | null;
+}): VpsSize {
+  if (isVpsSize(input.vpsSizePin)) return input.vpsSizePin;
+  return resolveDeployedVpsSize(input.oldTier, null);
+}
+
+/**
+ * True when this upgrade must buy the new box now, prepaid time or not.
+ *
+ * The destination has to be Standard or Enterprise, the machine being left
+ * has to be a kvm1, and the size we would buy has to be one that can run
+ * that stack. An operator override that keeps kvm1 does not qualify: buying
+ * another kvm1 would not add the browser or the call room. A kvm2 that
+ * already runs the stack, including a Standard customer moving to
+ * Enterprise, waits for lapse. Enterprise deploys the Standard profile, so
+ * the kvm8 is headroom, not a missing feature.
+ */
+export function upgradeNeedsImmediateCutover(input: {
+  oldTier: PlanChangeHardwareTier;
+  newTier: PlanChangeHardwareTier;
+  vpsSizePin?: string | null;
+  vpsSizeOverride?: string | null;
+  priorTiers?: readonly PlanChangeHardwareTier[];
+  hasLiveBox?: boolean;
+}): boolean {
+  if (input.hasLiveBox === false) return false;
+  if (input.oldTier === input.newTier) return false;
+  if (input.newTier === "starter") return false;
+  const serving = servingSizeForPlanChange(input);
+  if (boxCanRunStandardStack(serving)) return false;
+  const purchase = resolveHardwarePurchaseSize({
+    tier: input.newTier,
+    deployedPin: input.vpsSizePin,
+    override: input.vpsSizeOverride,
+    priorTiers: [input.oldTier, ...(input.priorTiers ?? [])],
+    hasLiveBox: true
+  });
+  return boxCanRunStandardStack(purchase);
+}
+
 /**
  * True when this plan change needs a new (or term-realigned) box.
  *
- * A live box with prepaid time is never replaced. Once that time has
- * lapsed, term alignment migrates, and a tier change migrates only when
- * resolved hardware size actually changes. No live box plus a tier change
- * always provisions: size comparison cannot keep a VM that does not exist,
- * and heal cannot recover without a pointer. The target size is
+ * A live box with prepaid time is not replaced, except
+ * {@link upgradeNeedsImmediateCutover}. Once that time has lapsed, term
+ * alignment migrates, and a tier change migrates only when resolved
+ * hardware size actually changes. No live box plus a tier change always
+ * provisions: size comparison cannot keep a VM that does not exist, and
+ * heal cannot recover without a pointer. The target size is
  * `resolveHardwarePurchaseSize`: a pin that only records the previous
  * plan's default does change size, an operator override does not.
  */
@@ -65,7 +125,12 @@ export function shouldMigrateHardwareForPlanChange(input: {
   hasLiveBox?: boolean;
   nowMs?: number;
 }): boolean {
-  if (input.hasLiveBox !== false && boxHasPaidTimeLeft(input.expiresAt, input.nowMs)) {
+  const replaceNow = upgradeNeedsImmediateCutover(input);
+  if (
+    input.hasLiveBox !== false &&
+    boxHasPaidTimeLeft(input.expiresAt, input.nowMs) &&
+    !replaceNow
+  ) {
     return false;
   }
   if (input.termAlignment) return true;
@@ -129,6 +194,12 @@ export type PlanChangeCutoverInput = {
     | undefined;
   /** Paid-through of the box we would pool, not the replacement. */
   oldExpiresAt?: string | null;
+  /**
+   * The customer paid for a stack this box cannot run. Pool the old VM
+   * after the replacement is assigned and heartbeating, even though the
+   * old VM still has Hostinger time left. Downgrades leave this false.
+   */
+  acceptPrepaidRelease?: boolean;
   businessId: string;
   heartbeatHealthy: boolean;
   nowMs?: number;
@@ -150,12 +221,15 @@ function canReleaseOldVpsForPlanChange(input: {
     | null
     | undefined;
   oldExpiresAt?: string | null;
+  acceptPrepaidRelease?: boolean;
   businessId: string;
   heartbeatHealthy: boolean;
   nowMs?: number;
 }): boolean {
   if (input.deploySucceeded === false) return false;
-  if (boxHasPaidTimeLeft(input.oldExpiresAt, input.nowMs)) return false;
+  if (!input.acceptPrepaidRelease && boxHasPaidTimeLeft(input.oldExpiresAt, input.nowMs)) {
+    return false;
+  }
   if (!isReplacementVm(input.oldVmId, input.newVpsId)) return false;
   return inventoryAssignedToBusiness(input.inventoryRow, input.businessId);
 }

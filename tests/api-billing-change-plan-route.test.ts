@@ -11,7 +11,8 @@ const {
   setBusinessCustomerProfileMock,
   updateSubscriptionMock,
   loggerErrorMock,
-  loggerWarnMock
+  loggerWarnMock,
+  getVpsInventoryByVmIdMock
 } = vi.hoisted(() => ({
   getAuthUserMock: vi.fn(),
   supabaseFromMock: vi.fn(),
@@ -23,7 +24,8 @@ const {
   setBusinessCustomerProfileMock: vi.fn(),
   updateSubscriptionMock: vi.fn(),
   loggerErrorMock: vi.fn(),
-  loggerWarnMock: vi.fn()
+  loggerWarnMock: vi.fn(),
+  getVpsInventoryByVmIdMock: vi.fn()
 }));
 
 // Phase 2 (agency): the route resolves the ACTIVE business through the
@@ -46,6 +48,10 @@ vi.mock("@/lib/supabase/server", () => ({
 
 vi.mock("@/lib/billing/lifecycle-loader", () => ({
   loadLifecycleContextForBusiness: loadLifecycleContextMock
+}));
+
+vi.mock("@/lib/db/vps-inventory", () => ({
+  getVpsInventoryByVmId: getVpsInventoryByVmIdMock
 }));
 
 vi.mock("@/lib/stripe/client", () => ({
@@ -710,12 +716,67 @@ describe("/api/billing/change-plan", () => {
       expect(res.status).toBe(200);
       expect(createCheckoutSessionMock).toHaveBeenCalledWith(
         expect.objectContaining({
-          successUrl: "http://localhost:3000/dashboard/billing?planChanged=1"
+          successUrl: "http://localhost:3000/dashboard/billing?planChanged=1&hardware=now" // pragma: allowlist secret
         })
       );
+      expect(getVpsInventoryByVmIdMock).not.toHaveBeenCalled();
     } finally {
       process.env.NEXT_PUBLIC_APP_URL = prev;
     }
+  });
+
+  it("says hardware=later while a prepaid kvm2 stays, and hardware=now for a kvm1", async () => {
+    loadLifecycleContextMock.mockResolvedValue({
+      ok: true,
+      vpsHost: "1.2.3.4",
+      context: makeContext({
+        virtualMachineId: 2013952,
+        vpsSize: "kvm2"
+      })
+    });
+    getVpsInventoryByVmIdMock.mockResolvedValue({ expires_at: "2099-01-01T00:00:00.000Z" });
+    const later = await POST(makeRequest({ tier: "standard", billingPeriod: "annual" }));
+    expect(later.status).toBe(200);
+    expect(createCheckoutSessionMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        successUrl: "https://app.example.com/dashboard/billing?planChanged=1&hardware=later"
+      })
+    );
+
+    createCheckoutSessionMock.mockClear();
+    loadLifecycleContextMock.mockResolvedValue({
+      ok: true,
+      vpsHost: "1.2.3.4",
+      context: makeContext({
+        virtualMachineId: 1001,
+        vpsSize: "kvm1"
+      })
+    });
+    const now = await POST(makeRequest({ tier: "standard", billingPeriod: "annual" }));
+    expect(now.status).toBe(200);
+    expect(createCheckoutSessionMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        successUrl: "https://app.example.com/dashboard/billing?planChanged=1&hardware=now"
+      })
+    );
+  });
+
+  it("still opens checkout when the inventory expiry lookup fails", async () => {
+    loadLifecycleContextMock.mockResolvedValue({
+      ok: true,
+      vpsHost: "1.2.3.4",
+      context: makeContext({
+        virtualMachineId: 1001,
+        vpsSize: "kvm2"
+      })
+    });
+    getVpsInventoryByVmIdMock.mockRejectedValue(new Error("inventory down"));
+    const res = await POST(makeRequest({ tier: "standard", billingPeriod: "annual" }));
+    expect(res.status).toBe(200);
+    expect(loggerWarnMock).toHaveBeenCalledWith(
+      "change-plan: inventory expiry lookup failed",
+      expect.objectContaining({ vmId: 1001 })
+    );
   });
 
   it("handles unexpected errors via handleRouteError", async () => {

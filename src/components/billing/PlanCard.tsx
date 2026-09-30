@@ -89,6 +89,8 @@ export type PlanCardProps = {
   prepaidLine?: string | null;
   /** Raw `businesses.vps_size` pin, forwarded to change-plan confirm copy. */
   vpsSizePin?: string | null;
+  /** Raw `businesses.vps_size_override`, forwarded to change-plan confirm copy. */
+  vpsSizeOverride?: string | null;
 };
 
 function formatDate(iso: string | null | undefined): string {
@@ -198,7 +200,8 @@ export function PlanCard(props: PlanCardProps) {
     boxExpiresAt = null,
     hasLiveBox,
     prepaidLine = null,
-    vpsSizePin = null
+    vpsSizePin = null,
+    vpsSizeOverride = null
   } = props;
 
   const [showCancel, setShowCancel] = useState(false);
@@ -514,6 +517,7 @@ export function PlanCard(props: PlanCardProps) {
             boxExpiresAt={boxExpiresAt}
             hasLiveBox={hasLiveBox}
             vpsSizePin={vpsSizePin}
+            vpsSizeOverride={vpsSizeOverride}
           />
         </div>
       )}

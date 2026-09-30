@@ -4,7 +4,7 @@
 
 import {
   BROWSE_ACTION_UPGRADE_MESSAGE,
-  browseActionAllowedForBusiness
+  browseActionRefusalForBusiness
 } from "@/lib/plans/browse-action";
 import {
   collectBrowseActionSteps,
@@ -29,7 +29,10 @@ export async function validateBrowseActionSteps(
 ): Promise<string[]> {
   const ids = collectBrowseActionSteps(def);
   if (ids.length === 0) return [];
-  const check = deps.allowedForBusiness ?? browseActionAllowedForBusiness;
-  if (!(await check(businessId))) return [BROWSE_ACTION_UPGRADE_MESSAGE];
-  return [];
+  if (deps.allowedForBusiness) {
+    if (!(await deps.allowedForBusiness(businessId))) return [BROWSE_ACTION_UPGRADE_MESSAGE];
+    return [];
+  }
+  const message = await browseActionRefusalForBusiness(businessId);
+  return message ? [message] : [];
 }

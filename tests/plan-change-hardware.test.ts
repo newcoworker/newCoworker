@@ -3,7 +3,8 @@ import { describe, expect, it } from "vitest";
 import {
   boxHasPaidTimeLeft,
   planChangeCutoverDecision,
-  shouldMigrateHardwareForPlanChange
+  shouldMigrateHardwareForPlanChange,
+  upgradeNeedsImmediateCutover
 } from "@/lib/billing/plan-change-hardware";
 import { resolveDeployedVpsSize, resolveVpsSize } from "@/lib/vps/size";
 
@@ -518,5 +519,119 @@ describe("planChangeCutoverDecision", () => {
         nowMs: NOW_MS
       })
     ).toEqual({ releaseOldBox: false, cutoverReady: false });
+  });
+
+  it("pools a prepaid kvm1 once the replacement is assigned and heartbeating", () => {
+    expect(
+      planChangeCutoverDecision({
+        migrateVps: true,
+        oldVmId: 1001,
+        newVpsId: "2002",
+        deploySucceeded: true,
+        inventoryRow: assignedToKin,
+        oldExpiresAt: FUTURE_EXPIRY,
+        acceptPrepaidRelease: true,
+        businessId: "biz-kin",
+        heartbeatHealthy: true,
+        nowMs: NOW_MS
+      })
+    ).toEqual({ releaseOldBox: true, cutoverReady: true });
+  });
+});
+
+describe("upgradeNeedsImmediateCutover", () => {
+  it("replaces a prepaid starter kvm1 when Standard needs a larger box", () => {
+    expect(
+      upgradeNeedsImmediateCutover({
+        oldTier: "starter",
+        newTier: "standard",
+        vpsSizePin: "kvm1",
+        priorTiers: ["standard"],
+        hasLiveBox: true
+      })
+    ).toBe(true);
+    expect(
+      shouldMigrateHardwareForPlanChange({
+        oldTier: "starter",
+        newTier: "standard",
+        vpsSizePin: "kvm1",
+        termAlignment: false,
+        expiresAt: FUTURE_EXPIRY,
+        nowMs: NOW_MS
+      })
+    ).toBe(true);
+  });
+
+  it("keeps a prepaid starter kvm2, including a null pin that still means kvm2", () => {
+    expect(
+      shouldMigrateHardwareForPlanChange({
+        oldTier: "starter",
+        newTier: "standard",
+        vpsSizePin: "kvm2",
+        termAlignment: false,
+        expiresAt: FUTURE_EXPIRY,
+        nowMs: NOW_MS
+      })
+    ).toBe(false);
+    expect(
+      shouldMigrateHardwareForPlanChange({
+        oldTier: "starter",
+        newTier: "standard",
+        vpsSizePin: null,
+        termAlignment: false,
+        expiresAt: FUTURE_EXPIRY,
+        nowMs: NOW_MS
+      })
+    ).toBe(false);
+  });
+
+  it("waits on Standard kvm2 to Enterprise, and does not buy another kvm1 for an override", () => {
+    expect(
+      upgradeNeedsImmediateCutover({
+        oldTier: "standard",
+        newTier: "enterprise",
+        vpsSizePin: "kvm2",
+        hasLiveBox: true
+      })
+    ).toBe(false);
+    expect(
+      upgradeNeedsImmediateCutover({
+        oldTier: "starter",
+        newTier: "standard",
+        vpsSizePin: "kvm1",
+        vpsSizeOverride: "kvm1",
+        hasLiveBox: true
+      })
+    ).toBe(false);
+    expect(
+      shouldMigrateHardwareForPlanChange({
+        oldTier: "starter",
+        newTier: "standard",
+        vpsSizePin: "kvm1",
+        vpsSizeOverride: "kvm1",
+        termAlignment: false,
+        expiresAt: FUTURE_EXPIRY,
+        nowMs: NOW_MS
+      })
+    ).toBe(false);
+  });
+
+  it("does not cut over when there is no live box or the destination is Starter", () => {
+    expect(
+      upgradeNeedsImmediateCutover({
+        oldTier: "starter",
+        newTier: "standard",
+        vpsSizePin: "kvm1",
+        hasLiveBox: false
+      })
+    ).toBe(false);
+    expect(
+      upgradeNeedsImmediateCutover({
+        oldTier: "standard",
+        newTier: "starter",
+        vpsSizePin: "kvm1",
+        hasLiveBox: true
+      })
+    ).toBe(false);
   });
 });

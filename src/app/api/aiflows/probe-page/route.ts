@@ -18,8 +18,7 @@ import { getAuthUser, requireBusinessRole } from "@/lib/auth";
 import { errorResponse, handleRouteError, successResponse } from "@/lib/api-response";
 import { probePageControls, type ProbePageFailure } from "@/lib/ai-flows/page-probe";
 import {
-  BROWSE_ACTION_UPGRADE_MESSAGE,
-  browseActionAllowedForBusiness
+  browseActionRefusalForBusiness
 } from "@/lib/plans/browse-action";
 
 /**
@@ -58,8 +57,9 @@ export async function POST(request: Request) {
     const body = bodySchema.parse(await request.json());
     if (!user.isAdmin) await requireBusinessRole(body.businessId, "manage_aiflows");
 
-    if (!(await browseActionAllowedForBusiness(body.businessId))) {
-      return errorResponse("VALIDATION_ERROR", BROWSE_ACTION_UPGRADE_MESSAGE);
+    const browseRefusal = await browseActionRefusalForBusiness(body.businessId);
+    if (browseRefusal) {
+      return errorResponse("VALIDATION_ERROR", browseRefusal);
     }
 
     const result = await probePageControls(body.businessId, body.url, {

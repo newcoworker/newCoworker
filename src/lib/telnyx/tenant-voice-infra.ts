@@ -24,7 +24,10 @@
  */
 import { TelnyxApiError } from "./numbers";
 import { allowedCountries } from "./voice-destinations";
-import { VOICE_RES_LIMITS } from "../../../supabase/functions/_shared/voice_reservation_limits";
+import {
+  clampConcurrentCallsToHardware,
+  VOICE_RES_LIMITS
+} from "../../../supabase/functions/_shared/voice_reservation_limits";
 import { parseEnterpriseLimitsOverride } from "../plans/enterprise-limits";
 
 const DEFAULT_BASE_URL = "https://api.telnyx.com/v2";
@@ -268,14 +271,16 @@ export class TelnyxVoiceInfraClient {
  */
 export function resolveTenantMaxConcurrentCalls(
   tier: string | null | undefined,
-  enterpriseLimitsRaw: unknown
+  enterpriseLimitsRaw: unknown,
+  vpsSize?: string | null
 ): number {
   const t = tier === "standard" || tier === "enterprise" ? tier : "starter";
+  let cap: number = VOICE_RES_LIMITS[t].maxConcurrentCalls;
   if (t === "enterprise") {
     const override = parseEnterpriseLimitsOverride(enterpriseLimitsRaw);
-    if (override?.maxConcurrentCalls !== undefined) return override.maxConcurrentCalls;
+    if (override?.maxConcurrentCalls !== undefined) cap = override.maxConcurrentCalls;
   }
-  return VOICE_RES_LIMITS[t].maxConcurrentCalls;
+  return clampConcurrentCallsToHardware(cap, vpsSize);
 }
 
 /** Deterministic, searchable marker every tenant object carries in its name. */

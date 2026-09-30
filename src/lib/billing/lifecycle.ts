@@ -346,6 +346,8 @@ export type LifecycleContext = {
    * adopt-first match reuses the box for a same-size signup.
    */
   vpsSize?: string | null;
+  /** Raw `businesses.vps_size_override`. Null means no operator size choice. */
+  vpsSizeOverride?: string | null;
   /**
    * Raw `businesses.vps_provider` value (null/omitted → 'hostinger' via
    * resolveVpsProvider). Non-hostinger boxes (customer-owned BYOS,

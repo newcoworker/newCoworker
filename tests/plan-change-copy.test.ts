@@ -7,8 +7,9 @@ import {
   entitlementBillingMismatch,
   formatPlanChangePaidThroughDate,
   parseablePaidThroughIso,
+  planChangeCheckoutHardwareQuery,
   planChangeConfirmPreview,
-  planChangeSuccessBannerKey,
+  planChangeReturnBannerKey,
   showServerPrepaidLine,
   STARTER_DOWNGRADE_KEEP_CATALOG_KEYS,
   STARTER_DOWNGRADE_KEEP_IDS,
@@ -49,6 +50,31 @@ describe("planChangeConfirmPreview hardware key", () => {
       planChangeConfirmPreview({
         currentTier: "starter",
         selectedTier: "standard",
+        expiresAt: FUTURE_EXPIRY,
+        nowMs: NOW_MS
+      }).hardwareKey
+    ).toBe("confirmKeepDated");
+  });
+
+  it("moves a prepaid starter kvm1 onto the larger server now", () => {
+    expect(
+      planChangeConfirmPreview({
+        currentTier: "starter",
+        selectedTier: "standard",
+        vpsSizePin: "kvm1",
+        expiresAt: FUTURE_EXPIRY,
+        nowMs: NOW_MS
+      }).hardwareKey
+    ).toBe("confirmMigrateNow");
+  });
+
+  it("keeps a prepaid kvm1 when an operator override stays on kvm1", () => {
+    expect(
+      planChangeConfirmPreview({
+        currentTier: "starter",
+        selectedTier: "standard",
+        vpsSizePin: "kvm1",
+        vpsSizeOverride: "kvm1",
         expiresAt: FUTURE_EXPIRY,
         nowMs: NOW_MS
       }).hardwareKey
@@ -268,7 +294,8 @@ describe("confirm catalog honesty", () => {
       "confirmKeepDated",
       "confirmKeepGeneric",
       "confirmKeepSameHardware",
-      "confirmMigrate"
+      "confirmMigrate",
+      "confirmMigrateNow"
     ] as const) {
       expect(catalog[key]).not.toMatch(/plan and features change now/i);
       expect(catalog[key]).not.toMatch(/until the end of your (current )?period/i);
@@ -281,19 +308,53 @@ describe("confirm catalog honesty", () => {
   });
 });
 
-describe("planChangeSuccessBannerKey", () => {
-  it("names the paid-through day when the live box still has prepaid time", () => {
-    expect(planChangeSuccessBannerKey(FUTURE_EXPIRY, NOW_MS)).toBe("planChangedKeepDated");
+describe("planChangeReturnBannerKey", () => {
+  it("uses the checkout hardware flag when the move happens now", () => {
+    expect(planChangeReturnBannerKey("now", FUTURE_EXPIRY, NOW_MS)).toBe("planChangedMigrateNow");
   });
 
-  it("uses generic keep copy when expiry is unknown", () => {
-    expect(planChangeSuccessBannerKey(null, NOW_MS)).toBe("planChangedKeepGeneric");
-    expect(planChangeSuccessBannerKey("not-a-date", NOW_MS)).toBe("planChangedKeepGeneric");
-    expect(planChangeSuccessBannerKey("", NOW_MS)).toBe("planChangedKeepGeneric");
+  it("follows expiry when the checkout said the box stays", () => {
+    expect(planChangeReturnBannerKey("later", FUTURE_EXPIRY, NOW_MS)).toBe("planChangedKeepDated");
+    expect(planChangeReturnBannerKey(undefined, PAST_EXPIRY, NOW_MS)).toBe("planChangedMigrate");
+    expect(planChangeReturnBannerKey("later", null, NOW_MS)).toBe("planChangedKeepGeneric");
+    expect(planChangeReturnBannerKey("later", "not-a-date", NOW_MS)).toBe("planChangedKeepGeneric");
+    expect(planChangeReturnBannerKey("later", "", NOW_MS)).toBe("planChangedKeepGeneric");
+  });
+});
+
+describe("planChangeCheckoutHardwareQuery", () => {
+  it("says now for a prepaid starter kvm1 upgrade and for a missing box", () => {
+    expect(
+      planChangeCheckoutHardwareQuery({
+        oldTier: "starter",
+        newTier: "standard",
+        vpsSizePin: "kvm1",
+        expiresAt: FUTURE_EXPIRY,
+        hasLiveBox: true,
+        nowMs: NOW_MS
+      })
+    ).toBe("now");
+    expect(
+      planChangeCheckoutHardwareQuery({
+        oldTier: "starter",
+        newTier: "standard",
+        hasLiveBox: false,
+        nowMs: NOW_MS
+      })
+    ).toBe("now");
   });
 
-  it("uses migrate copy when the box is at or past expiry", () => {
-    expect(planChangeSuccessBannerKey(PAST_EXPIRY, NOW_MS)).toBe("planChangedMigrate");
+  it("says later while a kvm2 starter box still has prepaid time", () => {
+    expect(
+      planChangeCheckoutHardwareQuery({
+        oldTier: "starter",
+        newTier: "standard",
+        vpsSizePin: "kvm2",
+        expiresAt: FUTURE_EXPIRY,
+        hasLiveBox: true,
+        nowMs: NOW_MS
+      })
+    ).toBe("later");
   });
 });
 
