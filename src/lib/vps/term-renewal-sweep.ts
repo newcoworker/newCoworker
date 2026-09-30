@@ -45,6 +45,7 @@ import { getLatestProvisioningStatus } from "@/lib/provisioning/progress";
 import { getLastAcquiredAtForBusiness, paidThroughFromBillingSub } from "@/lib/db/vps-inventory";
 import { tryRecoverDeployCompleteNewBox } from "@/lib/vps/migration-cutover-recovery";
 import { sshExec } from "@/lib/hostinger/ssh";
+import { isHostingerFlakeError } from "@/lib/hostinger/flake";
 import { loadHostingerListsForSweep } from "@/lib/vps/hostinger-list-load";
 
 export const DEFAULT_SAVINGS_THRESHOLD = 0.1;
@@ -93,6 +94,14 @@ export const DEFAULT_RENEWAL_WINDOW_HOURS = 36;
  * anyway).
  */
 export const DEFAULT_PURCHASE_COOLDOWN_HOURS = 168;
+/**
+ * Pauses before repeating a virtual-machine GET that failed on a Hostinger
+ * blip. Three retries: the 2026-09-28 term-renewal run aborted Scar Fairy
+ * because one GET returned HTTP 503, and the sweep reported that as "no
+ * resolvable IP" without trying again. A 503, 502, 504, timeout, or network
+ * drop is retried. A 404 or any other error is not.
+ */
+const VM_LOOKUP_RETRY_DELAYS_MS = [1_000, 2_000, 4_000];
 const SWEEP_REQUESTED_BY = "term-renewal-sweep";
 
 export type TermRenewalSweepFinding = {
@@ -155,6 +164,12 @@ export type TermRenewalSweepOptions = {
   renewalWindowHours?: number;
   purchaseCooldownHours?: number;
   now?: Date;
+  /**
+   * Delays before each VM-lookup retry. Length is the retry count (the first
+   * attempt is not delayed). Defaults to {@link VM_LOOKUP_RETRY_DELAYS_MS}.
+   * Tests pass zeros so a 503 path does not sleep.
+   */
+  vmLookupRetryDelaysMs?: number[];
 };
 
 export type TermRenewalSweepDeps = {
@@ -264,6 +279,46 @@ type SweepCandidate = {
 
 function errMsg(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+/** True for a Hostinger blip a second GET can ride out. Not a 4xx. */
+function isRetryableHostingerVmLookup(err: unknown): boolean {
+  if (isHostingerFlakeError(err)) return true;
+  return /Hostinger API HTTP 50[234]\b/.test(errMsg(err));
+}
+
+function sleepMs(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * GET one virtual machine, retrying a 502/503/504, timeout, or network drop.
+ * `delaysMs.length` is the number of retries after the first attempt.
+ */
+async function readVirtualMachine(
+  hostinger: Pick<HostingerClient, "getVirtualMachine">,
+  vmId: number,
+  delaysMs: number[]
+): Promise<VirtualMachine> {
+  let attempt = 0;
+  while (true) {
+    try {
+      return await hostinger.getVirtualMachine(vmId);
+    } catch (err) {
+      if (attempt >= delaysMs.length || !isRetryableHostingerVmLookup(err)) throw err;
+      const delayMs = delaysMs[attempt] ?? 0;
+      attempt += 1;
+      logger.warn("term-renewal sweep: VM lookup failed, retrying", {
+        vmId,
+        attempt,
+        attempts: delaysMs.length + 1,
+        delayMs,
+        error: errMsg(err)
+      });
+      await sleepMs(delayMs);
+    }
+  }
 }
 
 /**
@@ -415,6 +470,7 @@ export async function runTermRenewalSweep(
   const purchaseCooldownHours = options.purchaseCooldownHours ?? DEFAULT_PURCHASE_COOLDOWN_HOURS;
   /* c8 ignore next -- production cooldown default; tests inject */
   const getLastTermPurchaseAt = deps.getLastTermPurchaseAt ?? defaultGetLastTermPurchaseAt;
+  const vmLookupRetryDelaysMs = options.vmLookupRetryDelaysMs ?? VM_LOOKUP_RETRY_DELAYS_MS;
 
   const businessesP = deps.listBusinesses();
   const lists = await loadHostingerListsForSweep({
@@ -481,7 +537,7 @@ export async function runTermRenewalSweep(
 
     let vm: VirtualMachine;
     try {
-      vm = await deps.hostinger.getVirtualMachine(vmId);
+      vm = await readVirtualMachine(deps.hostinger, vmId, vmLookupRetryDelaysMs);
     } catch (err) {
       logger.warn("term-renewal sweep: VM lookup failed", {
         businessId: business.id,
@@ -681,7 +737,8 @@ export async function runTermRenewalSweep(
           // Non-null: the candidate scan skips a subscription without one.
           hostingerTerm: hostingerTermForBillingPeriod(subscription.billing_period!),
           paidThroughAt: paidThroughFromBillingSub(billingSub),
-          budgetStartedAtMs: sweepStartedAtMs
+          budgetStartedAtMs: sweepStartedAtMs,
+          vmLookupRetryDelaysMs
         },
         deps
       );
@@ -789,10 +846,13 @@ export async function migrateTenantToFreshBox(
     paidThroughAt: string | null;
     /** Date.now() when the sweep route began, for the deploy budget. */
     budgetStartedAtMs: number;
+    /** See {@link TermRenewalSweepOptions.vmLookupRetryDelaysMs}. */
+    vmLookupRetryDelaysMs?: number[];
   },
   deps: TermRenewalSweepDeps
 ): Promise<MigrateOutcome> {
   const { businessId, vpsSize, requestedBy } = input;
+  const vmLookupRetryDelaysMs = input.vmLookupRetryDelaysMs ?? VM_LOOKUP_RETRY_DELAYS_MS;
   // The route budget started when the SWEEP did, not when this tenant's
   // migration did: the fleet scan and per-candidate VM lookups above already
   // spent some of it under the same maxDuration.
@@ -831,7 +891,7 @@ export async function migrateTenantToFreshBox(
 
   if (oldVmId !== null) {
     try {
-      const vm = await deps.hostinger.getVirtualMachine(oldVmId);
+      const vm = await readVirtualMachine(deps.hostinger, oldVmId, vmLookupRetryDelaysMs);
       oldVmIp = vm.ipv4?.[0]?.address ?? null;
       if (!oldBillingId && typeof vm.subscription_id === "string" && vm.subscription_id.length > 0) {
         oldBillingId = vm.subscription_id;
@@ -994,7 +1054,7 @@ export async function migrateTenantToFreshBox(
       {
         getBusiness: deps.getBusiness,
         getLatestProvisioningStatus,
-        getVirtualMachine: (id) => deps.hostinger.getVirtualMachine(id),
+        getVirtualMachine: (id) => readVirtualMachine(deps.hostinger, id, vmLookupRetryDelaysMs),
         getActiveVpsSshKey: deps.getActiveVpsSshKey
       }
     );
@@ -1015,7 +1075,7 @@ export async function migrateTenantToFreshBox(
   const newVmId = Number.parseInt(newProv.vpsId, 10);
   let newVmIp: string | null = null;
   try {
-    const vm = await deps.hostinger.getVirtualMachine(newVmId);
+    const vm = await readVirtualMachine(deps.hostinger, newVmId, vmLookupRetryDelaysMs);
     newVmIp = vm.ipv4?.[0]?.address ?? null;
   } catch {
     /* handled below */
@@ -1044,7 +1104,7 @@ export async function migrateTenantToFreshBox(
   let newBillingId: string | null = newProv.hostingerBillingSubscriptionId;
   if (!newBillingId) {
     try {
-      const vm = await deps.hostinger.getVirtualMachine(newVmId);
+      const vm = await readVirtualMachine(deps.hostinger, newVmId, vmLookupRetryDelaysMs);
       if (typeof vm.subscription_id === "string" && vm.subscription_id.length > 0) {
         newBillingId = vm.subscription_id;
       }
@@ -1133,7 +1193,7 @@ export async function migrateTenantToFreshBox(
 
   let releasedPlan: VpsSize = vpsSize;
   try {
-    const oldVm = await deps.hostinger.getVirtualMachine(oldVmId);
+    const oldVm = await readVirtualMachine(deps.hostinger, oldVmId, vmLookupRetryDelaysMs);
     releasedPlan = vpsSizeFromHostingerPlan(oldVm.plan) ?? vpsSize;
   } catch (err) {
     logger.warn("term-renewal sweep: released-box plan lookup failed", {
