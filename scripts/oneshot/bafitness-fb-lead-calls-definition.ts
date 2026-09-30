@@ -35,30 +35,32 @@ import type { AiFlowDefinition } from "../../src/lib/ai-flows/schema.ts";
 export const BAFITNESS_FB_FLOW_NAME = "FB Patient + Clinic Quinn call";
 export const BAFITNESS_FB_SOURCE = "facebook_lead_ads";
 export const BAFITNESS_STOCK_FOLLOWUP_NAME = "Lead follow-up (white-glove build)";
-export const BAFITNESS_BOOKING_URL =
-  "https://cal.com/coachbrett/intro-to-10-day-wellness-coaching";
+export const BAFITNESS_PATIENT_BOOKING_URL =
+  "https://cal.com/coachbrett/glp-1-weight-loss-strategy-call";
+export const BAFITNESS_CLINIC_OWNER_BOOKING_URL =
+  "https://cal.com/coachbrett/glp-1-clinic-coaching-partnership";
 /** Same middle-of-window delay as the live clinic-sheet Quinn call. */
 export const BAFITNESS_FB_CALL_DELAY_MINUTES = 7;
 
-const PATIENT_SMS = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. I tried to reach you about getting better results from your GLP-1 program. You can book a consultation here: ${BAFITNESS_BOOKING_URL} Reply stop if you would rather I close this out.`;
+const PATIENT_SMS = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. I tried to reach you about getting better results from your GLP-1 program. You can book a consultation here: ${BAFITNESS_PATIENT_BOOKING_URL} Reply stop if you would rather I close this out.`;
 
-const CLINIC_SMS = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. I tried to reach you about partnering with Coach Brett on GLP-1 lifestyle coaching for your patients. You can book the intro call here: ${BAFITNESS_BOOKING_URL} Reply stop if you would rather I close this out.`;
+const CLINIC_SMS = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. I tried to reach you about partnering with Coach Brett on GLP-1 lifestyle coaching for your patients. You can book the intro call here: ${BAFITNESS_CLINIC_OWNER_BOOKING_URL} Reply stop if you would rather I close this out.`;
 
-const PATIENT_NOW = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. You recently requested information about getting better results from your GLP-1 program. I am helping get your consultation scheduled. You can book it here: ${BAFITNESS_BOOKING_URL}`;
+const PATIENT_NOW = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. You recently requested information about getting better results from your GLP-1 program. I am helping get your consultation scheduled. You can book it here: ${BAFITNESS_PATIENT_BOOKING_URL}`;
 
-const CLINIC_NOW = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. You recently requested information about partnering with Coach Brett to provide GLP-1 lifestyle coaching to your patients. I am helping get your introductory call scheduled. You can book it here: ${BAFITNESS_BOOKING_URL}`;
+const CLINIC_NOW = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. You recently requested information about partnering with Coach Brett to provide GLP-1 lifestyle coaching to your patients. I am helping get your introductory call scheduled. You can book it here: ${BAFITNESS_CLINIC_OWNER_BOOKING_URL}`;
 
-const PATIENT_NUDGE = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. Your consultation is still open. You can book it here: ${BAFITNESS_BOOKING_URL} Reply stop if you would rather I close this out.`;
+const PATIENT_NUDGE = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. Your consultation is still open. You can book it here: ${BAFITNESS_PATIENT_BOOKING_URL} Reply stop if you would rather I close this out.`;
 
-const CLINIC_NUDGE = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. Your partnership intro call is still open. You can book it here: ${BAFITNESS_BOOKING_URL} Reply stop if you would rather I close this out.`;
+const CLINIC_NUDGE = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. Your partnership intro call is still open. You can book it here: ${BAFITNESS_CLINIC_OWNER_BOOKING_URL} Reply stop if you would rather I close this out.`;
 
-const PATIENT_LAST = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. This is my last note about getting better results from your GLP-1 program. Book here if you want the consultation: ${BAFITNESS_BOOKING_URL} Otherwise I will close this out.`;
+const PATIENT_LAST = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. This is my last note about getting better results from your GLP-1 program. Book here if you want the consultation: ${BAFITNESS_PATIENT_BOOKING_URL} Otherwise I will close this out.`;
 
-const CLINIC_LAST = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. This is my last note about the GLP-1 clinic partnership intro. Book here if you want the call: ${BAFITNESS_BOOKING_URL} Otherwise I will close this out.`;
+const CLINIC_LAST = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. This is my last note about the GLP-1 clinic partnership intro. Book here if you want the call: ${BAFITNESS_CLINIC_OWNER_BOOKING_URL} Otherwise I will close this out.`;
 
-const PATIENT_SPOKE_SMS = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. Thanks for speaking with me. Your consultation is still open. You can book it here: ${BAFITNESS_BOOKING_URL} Reply stop if you would rather I close this out.`;
+const PATIENT_SPOKE_SMS = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. Thanks for speaking with me. Your consultation is still open. You can book it here: ${BAFITNESS_PATIENT_BOOKING_URL} Reply stop if you would rather I close this out.`;
 
-const CLINIC_SPOKE_SMS = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. Thanks for speaking with me. Your partnership intro call is still open. You can book it here: ${BAFITNESS_BOOKING_URL} Reply stop if you would rather I close this out.`;
+const CLINIC_SPOKE_SMS = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. Thanks for speaking with me. Your partnership intro call is still open. You can book it here: ${BAFITNESS_CLINIC_OWNER_BOOKING_URL} Reply stop if you would rather I close this out.`;
 
 const PATIENT_PERSONA = `You are Quinn, calling on behalf of Coach Brett Douglas at BA Fitness. This call is only for a Facebook / Instagram ad lead who asked about coaching as a patient or consumer. Do not use the clinic-sheet 10-day partner script. Do not treat them as a clinic owner.
 
@@ -72,7 +74,8 @@ Then: "It'll only take me a minute. Let's find a time that works for you."
 Do not open with "Would you like to schedule?" Offer to book as the normal next step.
 
 BOOKING
-Book the appointment while you have them on the phone when you can see open times. If you cannot see the calendar, give them this link and do not say a time was booked: ${BAFITNESS_BOOKING_URL}
+Book the appointment while you have them on the phone when you can see open times. If you cannot see the calendar, give them this link and do not say a time was booked: ${BAFITNESS_PATIENT_BOOKING_URL}
+That page is the GLP-1 Weight Loss Strategy Call. Do not give any other booking page.
 Ask: "What usually works better for you, earlier in the day or later?"
 Then offer two available choices when you have them.
 Verify name, email, appointment date, appointment time, time zone when needed, and the best phone number for Coach Brett to call.
@@ -130,7 +133,8 @@ Start naturally: "Hi {{vars.lead_name.first}}, this is Quinn calling on behalf o
 Then: "It'll only take me a minute. Let's find a time that works for you."
 
 BOOKING
-Book the appointment while you have them on the phone when you can see open times. If you cannot see the calendar, give them this link and do not say a time was booked: ${BAFITNESS_BOOKING_URL}
+Book the appointment while you have them on the phone when you can see open times. If you cannot see the calendar, give them this link and do not say a time was booked: ${BAFITNESS_CLINIC_OWNER_BOOKING_URL}
+That page is the GLP-1 Clinic Coaching Partnership Call. Do not give any other booking page.
 Ask: "What usually works better for you, earlier in the day or later?"
 Then offer two available choices when you have them.
 Verify name, email, appointment date, appointment time, time zone when needed, and the best phone number for Coach Brett to call.
@@ -183,7 +187,7 @@ Email: {{vars.lead_email}}.
 Biggest challenge: {{vars.biggest_challenge}}.
 Readiness: {{vars.readiness}}.
 Campaign: {{vars.campaign}}.
-Booking page: ${BAFITNESS_BOOKING_URL}
+Booking page: ${BAFITNESS_PATIENT_BOOKING_URL}
 Use calendar tools when they show open times. If they do not, give the link and do not claim a time was booked.
 This script is only for Facebook patient leads.`;
 
@@ -195,7 +199,7 @@ Job title: {{vars.job_title}}.
 Clinic type: {{vars.clinic_type}}.
 Monthly patients: {{vars.monthly_patients}}.
 Campaign: {{vars.campaign}}.
-Booking page: ${BAFITNESS_BOOKING_URL}
+Booking page: ${BAFITNESS_CLINIC_OWNER_BOOKING_URL}
 Use calendar tools when they show open times. If they do not, give the link and do not claim a time was booked.
 This script is only for Facebook clinic-owner leads.`;
 
