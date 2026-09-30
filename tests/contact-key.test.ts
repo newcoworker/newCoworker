@@ -74,6 +74,29 @@ describe("emailContactKey", () => {
   it("refuses an address longer than the 254-char column limit", () => {
     expect(emailContactKey(`${"a".repeat(250)}@example.com`)).toBeNull();
   });
+
+  it("accepts the same odd-but-shaped addresses the old pattern did", () => {
+    // Dots are allowed in every part. A dot may sit immediately after @ when a
+    // later dot still has characters on both sides, and a doubled dot is fine.
+    expect(emailContactKey("first.last+tag@sub.example.com")).toBe(
+      `${EMAIL_CONTACT_KEY_PREFIX}first.last+tag@sub.example.com`
+    );
+    expect(emailContactKey("a@.b.c")).toBe(`${EMAIL_CONTACT_KEY_PREFIX}a@.b.c`);
+    expect(emailContactKey("a@b..c")).toBe(`${EMAIL_CONTACT_KEY_PREFIX}a@b..c`);
+    expect(emailContactKey("a_b%c@x.com")).toBe(`${EMAIL_CONTACT_KEY_PREFIX}a_b%c@x.com`);
+    // U+200B is not JavaScript whitespace, so the old pattern stored it.
+    expect(emailContactKey("a\u200bb@c.d")).toBe(`${EMAIL_CONTACT_KEY_PREFIX}a\u200bb@c.d`);
+  });
+
+  it("refuses a missing domain dot, a second @, and real whitespace", () => {
+    expect(emailContactKey("a@.com")).toBeNull();
+    expect(emailContactKey("a@b.")).toBeNull();
+    expect(emailContactKey("a@@b.com")).toBeNull();
+    expect(emailContactKey("@b.com")).toBeNull();
+    expect(emailContactKey("a@")).toBeNull();
+    expect(emailContactKey("a\u00a0b@c.d")).toBeNull();
+    expect(emailContactKey("a\u2003b@c.d")).toBeNull();
+  });
 });
 
 describe("isEmailContactKey", () => {
@@ -100,6 +123,20 @@ describe("contactKeyEmail", () => {
     expect(contactKeyEmail(PHONE)).toBeNull();
     expect(contactKeyEmail(null)).toBeNull();
     expect(contactKeyEmail(`${EMAIL_CONTACT_KEY_PREFIX}garbage`)).toBeNull();
+    expect(contactKeyEmail(EMAIL_CONTACT_KEY_PREFIX)).toBeNull();
+  });
+
+  it("rejects a long near-miss address without polynomial backtracking", () => {
+    // CodeQL js/polynomial-redos. The old pattern's two domain quantifiers
+    // both consume ".", so `a@` + many dots + a rejected "*" retries every
+    // split. trim() would strip a trailing space before the test, which is
+    // why the rejected character is an asterisk. 25k dots took about half a
+    // second locally on that regex. contactKeyEmail does not apply the 254
+    // cap first, so this has to be a single forward pass.
+    const key = `${EMAIL_CONTACT_KEY_PREFIX}a@${".".repeat(25_000)}*`;
+    const started = performance.now();
+    expect(contactKeyEmail(key)).toBeNull();
+    expect(performance.now() - started).toBeLessThan(200);
   });
 });
 
