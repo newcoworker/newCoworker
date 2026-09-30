@@ -45,6 +45,30 @@ function loadPkg(path: string): Pkg {
   return JSON.parse(readFileSync(path, "utf8")) as Pkg;
 }
 
+function versionAtLeast(version: string, floor: string): boolean {
+  const left = version.split(".").map(Number);
+  const right = floor.split(".").map(Number);
+  for (let i = 0; i < 3; i++) {
+    const a = left[i] ?? 0;
+    const b = right[i] ?? 0;
+    if (a > b) return true;
+    if (a < b) return false;
+  }
+  return true;
+}
+
+function lockedVersions(lockPath: string, name: string): string[] {
+  const lock = JSON.parse(readFileSync(lockPath, "utf8")) as {
+    packages?: Record<string, { version?: string }>;
+  };
+  const suffix = `node_modules/${name}`;
+  const versions: string[] = [];
+  for (const [key, pkg] of Object.entries(lock.packages ?? {})) {
+    if ((key === suffix || key.endsWith(`/${suffix}`)) && pkg.version) versions.push(pkg.version);
+  }
+  return versions;
+}
+
 function directNames(pkg: Pkg): Set<string> {
   return new Set([
     ...Object.keys(pkg.dependencies ?? {}),
@@ -104,6 +128,50 @@ describe("package.json overrides vs direct dependencies", () => {
       atLeast432,
       `js-yaml@${yaml!.version} is below 4.3.2 (GHSA-2883-xcg3-v3hh / CVE-2026-84375)`
     ).toBe(true);
+  });
+
+  it("keeps ip-address, brace-expansion, and undici on the Sep 2026 patched floors", () => {
+    // Dependabot alerts #69 and #70 are ip-address <=10.5.0 in zapier/ and
+    // vps/aiflow-render/. 10.5.1 is not enough: GHSA-j6r3-76f7-8jcv and
+    // GHSA-h3mg-xc3c-68pw cover <=10.7.0. The zapier audit job (high+) is
+    // brace-expansion <5.0.12 and undici <6.28.1, which is what blocks the
+    // open Dependabot PRs. Root brace-expansion 1.x is outside that range.
+    const floors: { dir: string; name: string; floor: string }[] = [
+      { dir: "zapier", name: "ip-address", floor: "10.7.1" },
+      { dir: "vps/aiflow-render", name: "ip-address", floor: "10.7.1" },
+      { dir: "zapier", name: "undici", floor: "6.28.1" },
+      { dir: "zapier", name: "brace-expansion", floor: "5.0.12" }
+    ];
+    const behind: string[] = [];
+    for (const { dir, name, floor } of floors) {
+      const versions = lockedVersions(join(ROOT, dir, "package-lock.json"), name);
+      expect(versions.length, `${dir} lockfile has no ${name}`).toBeGreaterThan(0);
+      for (const version of versions) {
+        if (!versionAtLeast(version, floor)) behind.push(`${dir} ${name}@${version} < ${floor}`);
+      }
+    }
+    for (const dir of [".", "zapier"]) {
+      const lockPath = dir === "." ? join(ROOT, "package-lock.json") : join(ROOT, dir, "package-lock.json");
+      for (const version of lockedVersions(lockPath, "brace-expansion")) {
+        if (versionAtLeast(version, "4.0.0") && !versionAtLeast(version, "5.0.12")) {
+          behind.push(`${dir} brace-expansion@${version} is inside >=4.0.0 <5.0.12`);
+        }
+      }
+    }
+    expect(behind, behind.join("\n")).toEqual([]);
+  });
+
+  it("resolves next to the Sep 30 2026 security release", () => {
+    // GHSA-vcvr-r3jv-pc5j (critical, next/og ImageResponse RCE) is fixed in
+    // 16.3.6. 16.3.8, published the same day as this pin, also fixes
+    // GHSA-cjq9-62q9-8jv4 (high, image optimization SSRF) and five medium
+    // cache and metadata advisories. The direct range is ^16.3.8 so a
+    // lockfile regen cannot land back on 16.3.5.
+    const versions = lockedVersions(join(ROOT, "package-lock.json"), "next");
+    expect(versions, "next must be in the root lockfile").toContain("16.3.8");
+    for (const version of versions) {
+      expect(versionAtLeast(version, "16.3.8"), `next@${version} is below 16.3.8`).toBe(true);
+    }
   });
 
   it("resolves image-size to the GHSA-5p2g-fcmc-qvqq patched floor", () => {
