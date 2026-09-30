@@ -101,7 +101,7 @@ export const DEFAULT_PURCHASE_COOLDOWN_HOURS = 168;
  * resolvable IP" without trying again. A 503, 502, 504, timeout, or network
  * drop is retried. A 404 or any other error is not.
  */
-export const VM_LOOKUP_RETRY_DELAYS_MS = [1_000, 2_000, 4_000];
+const VM_LOOKUP_RETRY_DELAYS_MS = [1_000, 2_000, 4_000];
 const SWEEP_REQUESTED_BY = "term-renewal-sweep";
 
 export type TermRenewalSweepFinding = {
@@ -282,7 +282,7 @@ function errMsg(err: unknown): string {
 }
 
 /** True for a Hostinger blip a second GET can ride out. Not a 4xx. */
-export function isRetryableHostingerVmLookup(err: unknown): boolean {
+function isRetryableHostingerVmLookup(err: unknown): boolean {
   if (isHostingerFlakeError(err)) return true;
   return /Hostinger API HTTP 50[234]\b/.test(errMsg(err));
 }

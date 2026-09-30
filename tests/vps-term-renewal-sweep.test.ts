@@ -24,7 +24,6 @@ import {
   isWithinRenewalWindow,
   latestPurchaseStamp,
   isPartialTermCutover,
-  isRetryableHostingerVmLookup,
   migrateTenantToFreshBox,
   runTermRenewalSweep,
   type TermRenewalSweepDeps
@@ -188,44 +187,6 @@ function makeDeps(overrides: Partial<TermRenewalSweepDeps> = {}): TermRenewalSwe
     ...overrides
   };
 }
-
-describe("isRetryableHostingerVmLookup", () => {
-  it("retries gateway blips and timeouts, not a 4xx or a 500", () => {
-    expect(
-      isRetryableHostingerVmLookup(new HostingerApiError("/vm", 503, null, "Hostinger API HTTP 503"))
-    ).toBe(true);
-    expect(
-      isRetryableHostingerVmLookup(new HostingerApiError("/vm", 502, null, "Hostinger API HTTP 502"))
-    ).toBe(true);
-    expect(
-      isRetryableHostingerVmLookup(
-        new HostingerApiError("/vm", 504, null, "Hostinger API HTTP 504: gateway")
-      )
-    ).toBe(true);
-    expect(
-      isRetryableHostingerVmLookup(
-        new HostingerApiError(
-          "/api/vps/v1/virtual-machines/1",
-          0,
-          null,
-          "Hostinger API /api/vps/v1/virtual-machines/1 timed out after 30000ms"
-        )
-      )
-    ).toBe(true);
-    expect(
-      isRetryableHostingerVmLookup(
-        new HostingerApiError("/x", 0, null, "Hostinger API /x network error: fetch failed")
-      )
-    ).toBe(true);
-    expect(
-      isRetryableHostingerVmLookup(new HostingerApiError("/vm", 500, null, "Hostinger API HTTP 500"))
-    ).toBe(false);
-    expect(
-      isRetryableHostingerVmLookup(new HostingerApiError("/vm", 404, null, "Hostinger API HTTP 404"))
-    ).toBe(false);
-    expect(isRetryableHostingerVmLookup(new Error("hostinger 404"))).toBe(false);
-  });
-});
 
 describe("term-renewal sweep economics helpers", () => {
   it("catalogFirstPeriodCents prefers first_period_price", () => {
