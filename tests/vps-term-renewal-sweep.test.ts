@@ -24,6 +24,7 @@ import {
   isWithinRenewalWindow,
   latestPurchaseStamp,
   isPartialTermCutover,
+  migrateTenantToFreshBox,
   runTermRenewalSweep,
   type TermRenewalSweepDeps
 } from "@/lib/vps/term-renewal-sweep";
@@ -765,17 +766,132 @@ describe("runTermRenewalSweep", () => {
   });
 
   it("handles VM lookup failure during candidate scan", async () => {
+    const getVirtualMachine = vi.fn(async () => {
+      throw new Error("hostinger 404");
+    });
     const deps = makeDeps({
       hostinger: {
         ...makeDeps().hostinger,
-        getVirtualMachine: vi.fn(async () => {
-          throw new Error("hostinger 404");
-        })
+        getVirtualMachine
       }
     });
     const result = await runTermRenewalSweep(deps, { now: NOW });
     expect(result.checked).toBe(0);
+    expect(getVirtualMachine).toHaveBeenCalledTimes(1);
     expect(loggerWarnMock).toHaveBeenCalled();
+  });
+
+  it("does not retry an HTTP 500 VM lookup", async () => {
+    const getVirtualMachine = vi.fn(async () => {
+      throw new HostingerApiError("/api/vps/v1/virtual-machines/1800985", 500, null, "Hostinger API HTTP 500");
+    });
+    const deps = makeDeps({
+      hostinger: { ...makeDeps().hostinger, getVirtualMachine }
+    });
+    const result = await runTermRenewalSweep(deps, { now: NOW, vmLookupRetryDelaysMs: [0, 0, 0] });
+    expect(result.checked).toBe(0);
+    expect(getVirtualMachine).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries a Hostinger 503 on the old-box lookup and still migrates without owner notify", async () => {
+    const running = (id: number) => ({
+      id,
+      state: "running",
+      plan: "KVM 2",
+      ipv4: [{ id: 1, address: id === 1900001 ? "5.6.7.8" : "1.2.3.4" }],
+      subscription_id: id === 1900001 ? "hbs-new" : "hbs-old"
+    });
+    let calls = 0;
+    const getVirtualMachine = vi.fn(async (id: number) => {
+      calls += 1;
+      if (calls === 1) {
+        throw new HostingerApiError(
+          `/api/vps/v1/virtual-machines/${id}`,
+          0,
+          null,
+          `Hostinger API /api/vps/v1/virtual-machines/${id} timed out after 30000ms`
+        );
+      }
+      // Calls 3 and 4 are the pre-backup lookup. Production aborted here on
+      // a single HTTP 503 and reported it as a missing address.
+      if (calls === 3 || calls === 4) {
+        throw new HostingerApiError(
+          `/api/vps/v1/virtual-machines/${id}`,
+          503,
+          null,
+          "Hostinger API HTTP 503"
+        );
+      }
+      return running(id);
+    });
+    const deps = makeDeps({
+      hostinger: { ...makeDeps().hostinger, getVirtualMachine }
+    });
+    const result = await runTermRenewalSweep(deps, {
+      now: NOW,
+      // 1ms hits the real timer. A missing middle delay hits the zero fallback.
+      vmLookupRetryDelaysMs: [1, undefined as unknown as number, 0]
+    });
+    expect(result.migrated).toBe(1);
+    expect(loggerWarnMock).toHaveBeenCalledWith(
+      "term-renewal sweep: VM lookup failed, retrying",
+      expect.objectContaining({ vmId: 1800985, error: "Hostinger API HTTP 503" })
+    );
+    expect(deps.orchestrateProvisioning).toHaveBeenCalledWith(
+      expect.objectContaining({ suppressOwnerNotify: true })
+    );
+    expect(deps.enqueueProvisioningJob).toHaveBeenCalledWith(
+      expect.objectContaining({ suppressOwnerNotify: true })
+    );
+  });
+
+  it("uses the default retry delays when a direct migrate omits them", async () => {
+    const deps = makeDeps({ getBusiness: vi.fn(async () => null) });
+    const result = await migrateTenantToFreshBox(
+      {
+        businessId: BIZ,
+        vpsSize: "kvm2",
+        fromSize: "kvm2",
+        economicsDetail: "test",
+        purpose: "term_renewal",
+        requestedBy: "test",
+        hostingerTerm: "1m",
+        paidThroughAt: null,
+        budgetStartedAtMs: NOW.getTime()
+      },
+      deps
+    );
+    expect(result).toEqual({ ok: false, detail: "business not found" });
+  });
+
+  it("stops after three 503 retries and aborts before backup", async () => {
+    let calls = 0;
+    const getVirtualMachine = vi.fn(async (id: number) => {
+      calls += 1;
+      if (calls === 1) {
+        return {
+          id,
+          state: "running",
+          plan: "KVM 2",
+          ipv4: [{ id: 1, address: "1.2.3.4" }],
+          subscription_id: "hbs-old"
+        };
+      }
+      throw new HostingerApiError(
+        `/api/vps/v1/virtual-machines/${id}`,
+        503,
+        null,
+        "Hostinger API HTTP 503"
+      );
+    });
+    const deps = makeDeps({
+      hostinger: { ...makeDeps().hostinger, getVirtualMachine }
+    });
+    const result = await runTermRenewalSweep(deps, { now: NOW, vmLookupRetryDelaysMs: [0, 0, 0] });
+    expect(result.findings[0]?.kind).toBe("migration_failed");
+    expect(result.findings[0]?.detail).toContain("no resolvable IP");
+    expect(deps.backupBusinessData).not.toHaveBeenCalled();
+    expect(getVirtualMachine).toHaveBeenCalledTimes(5);
   });
 
   it("falls back to expires_at when next_billing_at is missing", async () => {
