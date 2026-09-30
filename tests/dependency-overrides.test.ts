@@ -106,6 +106,53 @@ describe("package.json overrides vs direct dependencies", () => {
     ).toBe(true);
   });
 
+  it("resolves zapier and aiflow-render past the Sep 2026 audit floors", () => {
+    // audit (zapier) fails the whole Dependabot queue when these copies lag.
+    // ip-address is moderate, so the high+ gate does not catch it; the
+    // lockfile assertion is what keeps alerts 69/70 from coming back on 10.4.0.
+    const floors: { file: string; pkg: string; min: [number, number, number] }[] = [
+      { file: "zapier/package-lock.json", pkg: "brace-expansion", min: [5, 0, 12] },
+      { file: "zapier/package-lock.json", pkg: "undici", min: [6, 28, 1] },
+      { file: "zapier/package-lock.json", pkg: "ip-address", min: [10, 7, 1] },
+      { file: "vps/aiflow-render/package-lock.json", pkg: "ip-address", min: [10, 7, 1] },
+    ];
+    for (const { file, pkg, min } of floors) {
+      const lock = JSON.parse(readFileSync(join(ROOT, file), "utf8")) as {
+        packages?: Record<string, { version?: string }>;
+      };
+      const version = lock.packages?.[`node_modules/${pkg}`]?.version ?? "0.0.0";
+      const parts = version.split(".").map(Number);
+      const ok =
+        parts[0] > min[0] ||
+        (parts[0] === min[0] &&
+          (parts[1] > min[1] || (parts[1] === min[1] && parts[2] >= min[2])));
+      expect(ok, `${file} ${pkg}@${version} is below ${min.join(".")}`).toBe(true);
+    }
+    const zapierLock = JSON.parse(readFileSync(join(ROOT, "zapier/package-lock.json"), "utf8")) as {
+      packages?: Record<string, { version?: string }>;
+    };
+    const undiciMajor = Number(
+      (zapierLock.packages?.["node_modules/undici"]?.version ?? "0").split(".")[0]
+    );
+    expect(undiciMajor, "zapier undici must stay on the 6.x line node-gyp asks for").toBe(6);
+  });
+
+  it("resolves next to the 16.3.8 security floor", () => {
+    // 16.3.6 fixes GHSA-vcvr-r3jv-pc5j (next/og RCE). 16.3.8 also fixes
+    // GHSA-cjq9-62q9-8jv4 (high, image optimization SSRF).
+    const lock = JSON.parse(readFileSync(join(ROOT, "package-lock.json"), "utf8")) as {
+      packages?: Record<string, { version?: string }>;
+    };
+    const version = lock.packages?.["node_modules/next"]?.version ?? "0.0.0";
+    const [maj, min, pat] = version.split(".").map(Number);
+    const atLeast =
+      maj > 16 || (maj === 16 && (min > 3 || (min === 3 && pat >= 8)));
+    expect(
+      atLeast,
+      `next@${version} is below 16.3.8 (GHSA-vcvr-r3jv-pc5j and GHSA-cjq9-62q9-8jv4)`
+    ).toBe(true);
+  });
+
   it("resolves image-size to the GHSA-5p2g-fcmc-qvqq patched floor", () => {
     const lock = JSON.parse(readFileSync(join(ROOT, "package-lock.json"), "utf8")) as {
       packages?: Record<string, { version?: string }>;
