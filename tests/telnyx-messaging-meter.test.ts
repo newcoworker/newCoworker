@@ -592,6 +592,103 @@ describe("sendTelnyxSms meterBusinessId (atomic reserve)", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it("sends the text when auto-reload grants a pack before the alert", async () => {
+    const savedUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+    const savedKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+    const savedApp = process.env.NEXT_PUBLIC_APP_URL;
+    const savedCron = process.env.INTERNAL_CRON_SECRET;
+    process.env.NEXT_PUBLIC_SUPABASE_URL = "https://x.supabase.co";
+    process.env.SUPABASE_SERVICE_ROLE_KEY = "srv-key";
+    process.env.NEXT_PUBLIC_APP_URL = "https://app.example";
+    process.env.INTERNAL_CRON_SECRET = "cron-secret";
+    try {
+      let reserves = 0;
+      rpc.mockImplementation((name: string) => {
+        if (name === "try_reserve_sms_outbound_slot") {
+          reserves += 1;
+          if (reserves === 1) {
+            return Promise.resolve({
+              data: { ok: false, reason: "monthly_sms_limit" },
+              error: null
+            });
+          }
+          return Promise.resolve({ data: { ok: true, source: "bonus" }, error: null });
+        }
+        return Promise.resolve({ data: null, error: null });
+      });
+      const fetchMock = vi.fn(async (url: string) => {
+        if (String(url).includes("usage-pack-auto-reload-now")) {
+          return { ok: true, status: 200, json: async () => ({ data: { outcome: "granted" } }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ data: { id: "msg_recovered" } }),
+          text: async () => ""
+        };
+      });
+      await expect(
+        sendTelnyxSms(
+          { apiKey: "k", messagingProfileId: "p" },
+          "+15550001111",
+          "Hi",
+          { fetchImpl: fetchMock as unknown as typeof fetch, meterBusinessId: "biz-1" }
+        )
+      ).resolves.toEqual({ id: "msg_recovered", channel: "sms" });
+      expect(rpc).not.toHaveBeenCalledWith("mark_usage_cap_alert", expect.anything());
+    } finally {
+      if (savedUrl === undefined) delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+      else process.env.NEXT_PUBLIC_SUPABASE_URL = savedUrl;
+      if (savedKey === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+      else process.env.SUPABASE_SERVICE_ROLE_KEY = savedKey;
+      if (savedApp === undefined) delete process.env.NEXT_PUBLIC_APP_URL;
+      else process.env.NEXT_PUBLIC_APP_URL = savedApp;
+      if (savedCron === undefined) delete process.env.INTERNAL_CRON_SECRET;
+      else process.env.INTERNAL_CRON_SECRET = savedCron;
+    }
+  });
+
+  it("still alerts when the reload endpoint is not configured", async () => {
+    const savedUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+    const savedKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+    const savedApp = process.env.NEXT_PUBLIC_APP_URL;
+    const savedCron = process.env.INTERNAL_CRON_SECRET;
+    process.env.NEXT_PUBLIC_SUPABASE_URL = "https://x.supabase.co";
+    process.env.SUPABASE_SERVICE_ROLE_KEY = "srv-key";
+    delete process.env.NEXT_PUBLIC_APP_URL;
+    process.env.INTERNAL_CRON_SECRET = "cron-secret";
+    try {
+      rpc.mockImplementation((name: string) => {
+        if (name === "try_reserve_sms_outbound_slot") {
+          return Promise.resolve({ data: { ok: false, reason: "monthly_sms_limit" }, error: null });
+        }
+        if (name === "mark_usage_cap_alert") {
+          return Promise.resolve({ data: true, error: null });
+        }
+        return Promise.resolve({ data: null, error: null });
+      });
+      const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200 });
+      await expect(
+        sendTelnyxSms(
+          { apiKey: "k", messagingProfileId: "p" },
+          "+15550001111",
+          "Hi",
+          { fetchImpl: fetchMock as typeof fetch, meterBusinessId: "biz-1" }
+        )
+      ).rejects.toThrow("Monthly SMS limit reached");
+      expect(rpc).toHaveBeenCalledWith("mark_usage_cap_alert", expect.anything());
+    } finally {
+      if (savedUrl === undefined) delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+      else process.env.NEXT_PUBLIC_SUPABASE_URL = savedUrl;
+      if (savedKey === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+      else process.env.SUPABASE_SERVICE_ROLE_KEY = savedKey;
+      if (savedApp === undefined) delete process.env.NEXT_PUBLIC_APP_URL;
+      else process.env.NEXT_PUBLIC_APP_URL = savedApp;
+      if (savedCron === undefined) delete process.env.INTERNAL_CRON_SECRET;
+      else process.env.INTERNAL_CRON_SECRET = savedCron;
+    }
+  });
+
   it("does not alert for non-cap reserve failures", async () => {
     rpc.mockImplementation((name: string) => {
       if (name === "try_reserve_sms_outbound_slot") {

@@ -677,4 +677,27 @@ describe("auto-reload sweep against real Postgres", () => {
       expect((card as { revoked_at: string | null }).revoked_at).not.toBeNull();
     });
   });
+
+  describe("a fractional SMS balance", () => {
+    it("claims and stores the whole units remaining", async () => {
+      // Weighted metering leaves a fraction (5.4 texts). The claim used to
+      // reject that with invalid input syntax for type bigint, so auto-reload
+      // never fired until the balance hit exactly zero.
+      const businessId = await seedTenant(db, "Auto-reload sweep itest (fractional balance)");
+      const claim = await db.rpc("usage_pack_auto_reload_claim", {
+        p_business_id: businessId,
+        p_category: "sms",
+        p_pack_id: "texts_500",
+        p_amount_cents: PACK_PRICE_CENTS,
+        p_balance_units: 5.399999999999636,
+        p_threshold_units: 25,
+        p_platform_max_cents: null,
+        p_currency: "usd"
+      });
+      expect(claim.error).toBeNull();
+      expect(claim.data).toMatchObject({ ok: true });
+      const ledger = await events(db, businessId);
+      expect(Number(ledger[0]?.balance_units_at_trigger)).toBe(5);
+    });
+  });
 });

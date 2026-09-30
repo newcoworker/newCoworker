@@ -38,6 +38,26 @@ async function runSweep(request: Request): Promise<Response> {
     const result = await sweepUsagePackAutoReloads({ mode });
     const durationMs = Date.now() - startedAt;
     logger.info("usage-pack-auto-reload-sweep: summary", { ...result, mode, durationMs });
+    // A per-tenant throw used to come back HTTP 200 with ok:true and an
+    // errors array. That shape is not ACTION REQUIRED, and the watchdog
+    // only reads the latest row. Flagged and full scans share this sweep
+    // name, and the fast query clears its stamp before the work runs, so
+    // the next minute's empty tick used to record ok over the crash.
+    // Failing here writes ok:false. The sweep also puts the rule back on
+    // the fast queue, so the next minute hits the same tenant until the
+    // throw stops. A throw after the claim is in flight, and the fast
+    // query skips that row, so a later tick can still record ok. The
+    // watchdog treats a not-ok run inside this sweep's gap as failed
+    // even when the newest row is ok. The claim is idempotent, so a
+    // later tick cannot double-charge.
+    if (result.errors.length > 0) {
+      const first = result.errors[0];
+      return errorResponse(
+        "INTERNAL_SERVER_ERROR",
+        `${result.errors.length} candidate error(s). ${first.category} ${first.businessId}: ${first.message}`,
+        500
+      );
+    }
     return successResponse({ ...result, mode, durationMs });
   } catch (err) {
     logger.error("usage-pack-auto-reload-sweep: failed", {

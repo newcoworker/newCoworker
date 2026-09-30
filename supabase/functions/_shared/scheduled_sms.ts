@@ -26,6 +26,7 @@ import { telnyxSendSms } from "./telnyx_sms_compliance.ts";
 import { gsmSafeSmsText } from "./ai_flows/compliance.ts";
 import { resolveRcsAgentId } from "./channel_settings.ts";
 import { sendCapAlertOnce, smsCapPeriodKey } from "./cap_alerts.ts";
+import { retrySmsReserveAfterAutoReload } from "./sms_cap_recovery.ts";
 import { smsTextUnits } from "./sms_text_units.ts";
 import { smsDestinationCountry, smsDestinationMultiplier } from "./sms_destination_rates.ts";
 
@@ -106,6 +107,13 @@ export async function processDueScheduledSms(
      * once-per-period SMS cap alert. Omit to skip alerting. */
     notifyUrl?: string;
     notifyBearer?: string;
+    /**
+     * Next app origin and cron bearer for a synchronous SMS pack purchase
+     * when the cap blocks this send. Omit to read them from the Deno env
+     * (the sweep does). Unit tests omit both, so a cap hit still alerts.
+     */
+    platformUrl?: string;
+    cronBearer?: string;
     batchSize?: number;
     fetchFn?: typeof fetch;
   }
@@ -220,7 +228,19 @@ async function dispatchOne(
       { p_business_id: row.business_id, p_text_units: scheduledUnits, p_destination_e164: row.to_e164 }
     );
     if (reserveErr) return await fail(`sms_reserve:${reserveErr.message}`);
-    const reserve = reserveRaw as { ok?: boolean; reason?: string; source?: string; window_start?: string | null } | null;
+    let reserve = reserveRaw as { ok?: boolean; reason?: string; source?: string; window_start?: string | null } | null;
+    if (!reserve?.ok && (reserve?.reason ?? "monthly_sms_limit") === "monthly_sms_limit") {
+      const recovered = await retrySmsReserveAfterAutoReload({
+        businessId: row.business_id,
+        textUnits: scheduledUnits,
+        destinationE164: row.to_e164,
+        rpc: (fn, args) => supabase.rpc(fn, args),
+        appUrl: opts.platformUrl,
+        bearer: opts.cronBearer,
+        ...(opts.fetchFn ? { fetchFn: opts.fetchFn } : {})
+      });
+      if (recovered?.ok) reserve = recovered;
+    }
     if (!reserve?.ok) {
       const reason = reserve?.reason ?? "monthly_sms_limit";
       if (reason === "monthly_sms_limit" && opts.notifyUrl && opts.notifyBearer) {

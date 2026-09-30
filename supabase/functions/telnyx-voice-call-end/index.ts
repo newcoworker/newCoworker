@@ -64,6 +64,7 @@ import {
 import { telnyxSendSms } from "../_shared/telnyx_sms_compliance.ts";
 import { starBlock } from "../_shared/star_block.ts";
 import { sendCapAlertOnce, smsCapPeriodKey } from "../_shared/cap_alerts.ts";
+import { retrySmsReserveAfterAutoReload } from "../_shared/sms_cap_recovery.ts";
 import {
   recordForwardedCall,
   type ForwardedCallLogResult,
@@ -1736,7 +1737,18 @@ async function meteredWarmTransferSend(
     console.error("warm-transfer notify: reserve slot failed", reserveErr);
     return { ok: false, reason: "reserve_error" };
   }
-  const reserve = reserveRaw as { ok?: boolean; reason?: string; source?: string; window_start?: string | null } | null;
+  let reserve = reserveRaw as { ok?: boolean; reason?: string; source?: string; window_start?: string | null } | null;
+  if (!reserve?.ok && reserve?.reason === "monthly_sms_limit") {
+    const recovered = await retrySmsReserveAfterAutoReload({
+      businessId,
+      textUnits: sendUnits,
+      destinationE164: msg.toE164,
+      rpc: (fn, args) => supabase.rpc(fn, args),
+      appUrl: Deno.env.get("NEXT_PUBLIC_APP_URL") ?? "",
+      bearer: Deno.env.get("INTERNAL_CRON_SECRET") ?? ""
+    });
+    if (recovered?.ok) reserve = recovered;
+  }
   if (!reserve?.ok) {
     // Over the monthly cap: alert the owner once per period (same channel the
     // other metered send paths use), then skip, retrying won't help this month.

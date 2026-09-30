@@ -340,6 +340,36 @@ function hostingerFlakeFinding(sweep: string, detail: string): Finding {
   return { kind: "hostinger_flake", sweep, detail, action: HOSTINGER_FLAKE_ACTION };
 }
 
+/**
+ * Newest not-ok run for one sweep that is still inside its gap, excluding
+ * the latest row and Hostinger list flakes.
+ *
+ * usage-pack-auto-reload-sweep is two cron jobs under one name. The fast
+ * job clears `needs_check_at` before it works, so the minute after a throw
+ * often records ok with an empty queue. Judging only the latest row then
+ * calls the sweep healthy while the tenant is still broken. A crash inside
+ * the gap still counts.
+ */
+function recentSharedSweepCrash(
+  runs: SweepRunRow[],
+  sweep: string,
+  latestFinishedAt: string,
+  maxGapMinutes: number
+): SweepRunRow | undefined {
+  const latestTs = Date.parse(latestFinishedAt);
+  const floor = latestTs - maxGapMinutes * 60_000;
+  let best: SweepRunRow | undefined;
+  let bestTs = Number.NEGATIVE_INFINITY;
+  for (const row of runs) {
+    if (row.sweep !== sweep || row.ok || isHostingerFlakeRun(row)) continue;
+    const ts = Date.parse(row.finished_at);
+    if (!(ts < latestTs) || ts < floor || ts < bestTs) continue;
+    best = row;
+    bestTs = ts;
+  }
+  return best;
+}
+
 /** Latest run per sweep, by finished_at. */
 export function latestRuns(runs: SweepRunRow[]): Map<string, SweepRunRow> {
   const out = new Map<string, SweepRunRow>();
@@ -475,6 +505,25 @@ export function evaluateSweepHealth(input: WatchdogInput): WatchdogResult {
           `HTTP-layer tool will show it. The errors are usually per tenant. Fix the underlying ` +
           `cause; the next run converges since every sweep here is idempotent.`
       });
+    } else if (sweep === "usage-pack-auto-reload-sweep") {
+      // Only this sweep has two schedules on one name. A later empty fast
+      // tick must not clear a crash that is still inside the gap.
+      const crash = recentSharedSweepCrash(input.runs, sweep, run.finished_at, maxGapMinutes);
+      if (crash) {
+        flagged = true;
+        failed.push({
+          kind: "failed",
+          sweep,
+          detail:
+            `a run in the last ${maxGapMinutes} minutes threw, then a later tick completed: ` +
+            `${crash.errors[0] ?? "no error recorded"}`,
+          action:
+            `Flagged and full scans share this sweep name. The fast scan clears its queue ` +
+            `before it works, so the next minute can record ok while the tenant that threw ` +
+            `is still broken. Read cron_sweep_runs for usage-pack-auto-reload-sweep around ` +
+            `${crash.finished_at}; the row's errors column carries the thrown message.`
+        });
+      }
     }
 
     const slowMs = sweepSlowMs(sweep);

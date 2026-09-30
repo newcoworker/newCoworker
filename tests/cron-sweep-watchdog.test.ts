@@ -176,6 +176,145 @@ describe("evaluateSweepHealth", () => {
     expect(finding?.detail).toContain("connection reset");
   });
 
+  it("still reports an auto-reload crash after a later empty tick recorded ok", () => {
+    // Flagged and full scans share one sweep name. The fast query clears
+    // the stamp before it works, so the next minute can finish with an
+    // empty queue and ok:true. The latest row alone would call that healthy
+    // while the tenant that threw is still broken.
+    const runs = [
+      ...healthyFleet().map((r) =>
+        r.sweep === "usage-pack-auto-reload-sweep"
+          ? { ...r, finished_at: minutesBefore(1) }
+          : r
+      ),
+      run({
+        sweep: "usage-pack-auto-reload-sweep",
+        finished_at: minutesBefore(8),
+        ok: false,
+        error_count: 1,
+        errors: ['1 candidate error(s). sms biz: invalid input syntax for type bigint: "5.4"']
+      })
+    ];
+    const finding = evaluate(runs).findings.find((f) => f.sweep === "usage-pack-auto-reload-sweep");
+    expect(finding?.kind).toBe("failed");
+    expect(finding?.detail).toContain("invalid input syntax for type bigint");
+    expect(evaluate(runs).healthy).not.toContain("usage-pack-auto-reload-sweep");
+  });
+
+  it("reports the newest auto-reload crash inside the gap, ignoring a tie with the latest ok row", () => {
+    const latestAt = minutesBefore(1);
+    const runs = [
+      ...healthyFleet().map((r) =>
+        r.sweep === "usage-pack-auto-reload-sweep" ? { ...r, finished_at: latestAt } : r
+      ),
+      // Same instant as the ok row. latestRuns keeps the first, so this
+      // failed row is not the latest and must not be the finding either.
+      run({
+        sweep: "usage-pack-auto-reload-sweep",
+        finished_at: latestAt,
+        ok: false,
+        error_count: 1,
+        errors: ["tied with the ok row"]
+      }),
+      run({
+        sweep: "usage-pack-auto-reload-sweep",
+        finished_at: minutesBefore(6),
+        ok: false,
+        error_count: 1,
+        errors: ["newer crash"]
+      }),
+      run({
+        sweep: "usage-pack-auto-reload-sweep",
+        finished_at: minutesBefore(12),
+        ok: false,
+        error_count: 1,
+        errors: ["older crash"]
+      })
+    ];
+    const finding = evaluate(runs).findings.find((f) => f.sweep === "usage-pack-auto-reload-sweep");
+    expect(finding?.detail).toContain("newer crash");
+    expect(finding?.detail).not.toContain("older crash");
+    expect(finding?.detail).not.toContain("tied");
+  });
+
+  it("does not keep an auto-reload crash that is older than the sweep gap", () => {
+    const runs = [
+      ...healthyFleet().map((r) =>
+        r.sweep === "usage-pack-auto-reload-sweep"
+          ? { ...r, finished_at: minutesBefore(1) }
+          : r
+      ),
+      run({
+        sweep: "usage-pack-auto-reload-sweep",
+        finished_at: minutesBefore(40),
+        ok: false,
+        error_count: 1,
+        errors: ["old crash"]
+      })
+    ];
+    expect(
+      evaluate(runs).findings.find((f) => f.sweep === "usage-pack-auto-reload-sweep")
+    ).toBeUndefined();
+  });
+
+  it("does not let one sweep's later success hide a different sweep's crash rule", () => {
+    const runs = [
+      ...healthyFleet().map((r) =>
+        r.sweep === "outreach-sweep" ? { ...r, finished_at: minutesBefore(1) } : r
+      ),
+      run({
+        sweep: "outreach-sweep",
+        finished_at: minutesBefore(5),
+        ok: false,
+        error_count: 1,
+        errors: ["connection reset"]
+      })
+    ];
+    expect(evaluate(runs).findings.find((f) => f.sweep === "outreach-sweep")).toBeUndefined();
+  });
+
+  it("ignores a recovered Hostinger flake inside the auto-reload gap", () => {
+    const runs = [
+      ...healthyFleet().map((r) =>
+        r.sweep === "usage-pack-auto-reload-sweep"
+          ? { ...r, finished_at: minutesBefore(1) }
+          : r
+      ),
+      run({
+        sweep: "usage-pack-auto-reload-sweep",
+        finished_at: minutesBefore(8),
+        ok: false,
+        error_count: 1,
+        errors: [
+          "Hostinger API /api/billing/v1/catalog?category=VPS timed out after 30000ms"
+        ]
+      })
+    ];
+    expect(
+      evaluate(runs).findings.find((f) => f.sweep === "usage-pack-auto-reload-sweep")
+    ).toBeUndefined();
+  });
+
+  it("reports an auto-reload crash inside the gap when the row captured no message", () => {
+    const runs = [
+      ...healthyFleet().map((r) =>
+        r.sweep === "usage-pack-auto-reload-sweep"
+          ? { ...r, finished_at: minutesBefore(1) }
+          : r
+      ),
+      run({
+        sweep: "usage-pack-auto-reload-sweep",
+        finished_at: minutesBefore(8),
+        ok: false,
+        error_count: 1,
+        errors: []
+      })
+    ];
+    const finding = evaluate(runs).findings.find((f) => f.sweep === "usage-pack-auto-reload-sweep");
+    expect(finding?.kind).toBe("failed");
+    expect(finding?.detail).toContain("no error recorded");
+  });
+
   it("reports a crashed sweep even when no error text was captured", () => {
     const runs = healthyFleet().map((r) =>
       r.sweep === "outreach-sweep" ? { ...r, ok: false, error_count: 1, errors: [] } : r

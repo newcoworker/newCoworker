@@ -8,6 +8,7 @@ import {
 } from "@/lib/telnyx/international-gateway";
 import { intlAlphaProfileId } from "@/lib/telnyx/alpha-sender";
 import { sendCapAlertOnce, smsCapPeriodKey } from "../../../supabase/functions/_shared/cap_alerts";
+import { retrySmsReserveAfterAutoReload } from "../../../supabase/functions/_shared/sms_cap_recovery";
 import { toTelnyxIdempotencyKey } from "../../../supabase/functions/_shared/telnyx_idempotency_key";
 
 export type TelnyxMessagingConfig = {
@@ -363,7 +364,22 @@ export async function sendTelnyxSms(
     if (error) {
       throw new Error(`sendTelnyxSms: quota reserve failed: ${error.message}`);
     }
-    const gate = res as ReserveSlotResult | null;
+    let gate = res as ReserveSlotResult | null;
+    if (!gate?.ok && gate?.reason === "monthly_sms_limit") {
+      // A pack purchase in the same second should unblock this send. Alerting
+      // here would tell the owner texting is paused and spend the only
+      // warning for the billing window.
+      const recovered = await retrySmsReserveAfterAutoReload({
+        businessId,
+        textUnits,
+        destinationE164: toE164,
+        rpc: (fn, args) => meterClient!.rpc(fn, args),
+        appUrl: process.env.NEXT_PUBLIC_APP_URL ?? "",
+        bearer: process.env.INTERNAL_CRON_SECRET ?? "",
+        fetchFn: fetchImpl
+      });
+      if (recovered?.ok) gate = recovered;
+    }
     if (!gate?.ok) {
       if (gate?.reason === "monthly_sms_limit") {
         // One urgent owner alert per month when the cap first blocks a send,
