@@ -10,6 +10,14 @@ const KEY = {
   project_id: "new-coworker"
 };
 
+function isGoogleTokenUrl(raw: string): boolean {
+  try {
+    return new URL(raw).hostname === "oauth2.googleapis.com";
+  } catch {
+    return false;
+  }
+}
+
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -41,7 +49,7 @@ type Script = {
 function scriptedFetch(script: Script, puts: Array<{ url: string; body: string }>) {
   return (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
-    if (url.includes("oauth2.googleapis.com")) {
+    if (isGoogleTokenUrl(url)) {
       if (script.throwOn === "token") throw script.throwValue ?? new Error("token down");
       if (script.tokenStatus) return textResponse(script.tokenStatus, "nope");
       const body = typeof init?.body === "string" ? init.body : "";
@@ -151,7 +159,7 @@ describe("markClinicSheetCell", () => {
       mark: "called",
       fetchImpl: (async (input: RequestInfo | URL) => {
         const url = String(input);
-        if (url.includes("oauth2.googleapis.com")) return jsonResponse({ access_token: "tok" });
+        if (isGoogleTokenUrl(url)) return jsonResponse({ access_token: "tok" });
         return textResponse(403, "meta forbidden");
       }) as typeof fetch
     });
@@ -162,7 +170,7 @@ describe("markClinicSheetCell", () => {
       mark: "called",
       fetchImpl: (async (input: RequestInfo | URL) => {
         const url = String(input);
-        if (url.includes("oauth2.googleapis.com")) return jsonResponse({ access_token: "tok" });
+        if (isGoogleTokenUrl(url)) return jsonResponse({ access_token: "tok" });
         if (!url.includes("/values/")) return jsonResponse({ sheets: [{ properties: { sheetId: 7, title: "New Patients" } }] });
         return textResponse(500, "header broke");
       }) as typeof fetch
@@ -174,7 +182,7 @@ describe("markClinicSheetCell", () => {
       mark: "called",
       fetchImpl: (async (input: RequestInfo | URL) => {
         const url = String(input);
-        if (url.includes("oauth2.googleapis.com")) return jsonResponse({ access_token: "tok" });
+        if (isGoogleTokenUrl(url)) return jsonResponse({ access_token: "tok" });
         if (!url.includes("/values/")) return jsonResponse({ sheets: [{ properties: { sheetId: 7, title: "New Patients" } }] });
         if (url.includes("A1%3A")) return jsonResponse({ values: [["Called"]] });
         return textResponse(403, "cell forbidden");
@@ -224,7 +232,7 @@ describe("markClinicSheetCell", () => {
       mark: "called",
       fetchImpl: (async (input: RequestInfo | URL) => {
         const url = String(input);
-        if (url.includes("oauth2.googleapis.com")) return jsonResponse({ access_token: "tok" });
+        if (isGoogleTokenUrl(url)) return jsonResponse({ access_token: "tok" });
         return jsonResponse(null);
       }) as typeof fetch
     });
@@ -235,7 +243,7 @@ describe("markClinicSheetCell", () => {
       mark: "called",
       fetchImpl: (async (input: RequestInfo | URL) => {
         const url = String(input);
-        if (url.includes("oauth2.googleapis.com")) return jsonResponse({ access_token: "tok" });
+        if (isGoogleTokenUrl(url)) return jsonResponse({ access_token: "tok" });
         return jsonResponse(1);
       }) as typeof fetch
     });
