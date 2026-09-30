@@ -130,7 +130,7 @@ export default async function BillingPage(props: {
   const { data: businesses } = await db
     .from("businesses")
     .select(
-      "id, tier, enterprise_limits, name, customer_profile_id, white_glove_package, white_glove_purchased_at, priority_support_until, phone, timezone, hostinger_vps_id, vps_size"
+      "id, tier, enterprise_limits, name, customer_profile_id, white_glove_package, white_glove_purchased_at, priority_support_until, phone, timezone, hostinger_vps_id, vps_size, vps_size_override"
     )
     .in("id", activeBusinessId ? [activeBusinessId] : [])
     .order("created_at", { ascending: false })
@@ -624,6 +624,9 @@ export default async function BillingPage(props: {
         hasLiveBox={hasLiveBox}
         prepaidLine={prepaidLine}
         vpsSizePin={(business as { vps_size?: string | null } | null)?.vps_size ?? null}
+        vpsSizeOverride={
+          (business as { vps_size_override?: string | null } | null)?.vps_size_override ?? null
+        }
       />
 
       <Card>

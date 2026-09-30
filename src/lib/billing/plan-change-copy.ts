@@ -35,6 +35,8 @@ function planChangeHardwareStory(input: {
   currentTier: "starter" | "standard";
   selectedTier: "starter" | "standard";
   vpsSizePin?: string | null;
+  /** Raw `businesses.vps_size_override`. An override that keeps kvm1 must not promise an immediate move. */
+  vpsSizeOverride?: string | null;
   expiresAt?: string | null;
   hasLiveBox?: boolean;
   nowMs?: number;
@@ -44,6 +46,7 @@ function planChangeHardwareStory(input: {
     oldTier: input.currentTier,
     newTier: input.selectedTier,
     vpsSizePin: input.vpsSizePin ?? null,
+    vpsSizeOverride: input.vpsSizeOverride ?? null,
     termAlignment: false,
     expiresAt: input.expiresAt,
     hasLiveBox: input.hasLiveBox,
@@ -164,6 +167,8 @@ export function planChangeConfirmPreview(input: {
   currentTier: "starter" | "standard";
   selectedTier: "starter" | "standard";
   vpsSizePin?: string | null;
+  /** Raw `businesses.vps_size_override`. */
+  vpsSizeOverride?: string | null;
   expiresAt?: string | null;
   hasLiveBox?: boolean;
   nowMs?: number;

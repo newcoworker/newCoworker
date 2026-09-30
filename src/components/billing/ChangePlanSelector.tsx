@@ -59,6 +59,8 @@ type Props = {
   hasLiveBox?: boolean;
   /** Raw `businesses.vps_size` pin. */
   vpsSizePin?: string | null;
+  /** Raw `businesses.vps_size_override`. Keeps confirm copy aligned with checkout. */
+  vpsSizeOverride?: string | null;
 };
 
 const TIERS: ChangeablePlan[] = ["starter", "standard"];
@@ -101,7 +103,8 @@ export function ChangePlanSelector({
   currentPackAddons,
   boxExpiresAt = null,
   hasLiveBox,
-  vpsSizePin = null
+  vpsSizePin = null,
+  vpsSizeOverride = null
 }: Props) {
   const t = useTranslations("dashboard.planCard");
   const locale = useLocale();
@@ -182,6 +185,7 @@ export function ChangePlanSelector({
       currentTier,
       selectedTier,
       vpsSizePin,
+      vpsSizeOverride,
       expiresAt: boxExpiresAt,
       hasLiveBox
     });
@@ -238,6 +242,7 @@ export function ChangePlanSelector({
         currentTier,
         selectedTier,
         vpsSizePin,
+        vpsSizeOverride,
         expiresAt: boxExpiresAt,
         hasLiveBox
       })

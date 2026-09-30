@@ -68,6 +68,19 @@ describe("planChangeConfirmPreview hardware key", () => {
     ).toBe("confirmMigrateNow");
   });
 
+  it("keeps a prepaid kvm1 when an operator override stays on kvm1", () => {
+    expect(
+      planChangeConfirmPreview({
+        currentTier: "starter",
+        selectedTier: "standard",
+        vpsSizePin: "kvm1",
+        vpsSizeOverride: "kvm1",
+        expiresAt: FUTURE_EXPIRY,
+        nowMs: NOW_MS
+      }).hardwareKey
+    ).toBe("confirmKeepDated");
+  });
+
   it("migrates a lapsed unpinned Standard kvm8 box down to Starter", () => {
     expect(
       planChangeConfirmPreview({
