@@ -30,6 +30,16 @@ describe("renderMarkdown", () => {
     expect(html).toContain("<code>code</code>");
   });
 
+  it("renders same-site root paths in the same tab and refuses protocol-relative or traversal URLs", () => {
+    expect(renderMarkdown("[pricing](/pricing)")).toBe('<p><a href="/pricing">pricing</a></p>');
+    expect(renderMarkdown("[book](/book/acme/discovery-call)")).toBe(
+      '<p><a href="/book/acme/discovery-call">book</a></p>'
+    );
+    // Protocol-relative and parent-traversal URLs stay literal text.
+    expect(renderMarkdown("[x](//evil.example/phish)")).toContain("[x](//evil.example/phish)");
+    expect(renderMarkdown("[x](/foo/../bar)")).toContain("[x](/foo/../bar)");
+  });
+
   it("renders https links and images; refuses javascript: URLs", () => {
     const html = renderMarkdown(
       "[ok](https://example.com) ![alt text](https://example.com/i.png) [bad](javascript:alert(1))"
