@@ -11,6 +11,9 @@
  *   inline code, fenced code blocks, links, images (plus bare-URL
  *   autolinking), ordered/unordered lists, blockquotes, horizontal
  *   rules, and GFM pipe tables.
+ *
+ * Links are https (new tab) or a root-relative site path such as
+ * /pricing (same tab). Protocol-relative URLs and path traversal stay text.
  */
 
 function escapeHtml(text: string): string {
@@ -24,6 +27,14 @@ function escapeHtml(text: string): string {
 
 function isSafeUrl(url: string): boolean {
   return /^https?:\/\//i.test(url);
+}
+
+/**
+ * A root-relative path on this site. `//host` is protocol-relative, and
+ * `..` walks out of the path, so both stay unlinked.
+ */
+function isSitePath(url: string): boolean {
+  return /^\/(?!\/)(?!.*\.\.)[A-Za-z0-9/_-]+$/.test(url);
 }
 
 function countChar(text: string, char: string): number {
@@ -61,13 +72,18 @@ function renderInline(escaped: string): string {
   out = out.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (match, alt: string, url: string) =>
     isSafeUrl(url) ? stash(`<img src="${url}" alt="${alt}" loading="lazy" />`) : match
   );
-  out = out.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (match, text: string, url: string) =>
-    isSafeUrl(url)
-      ? stash(
-          `<a href="${url}" target="_blank" rel="noopener noreferrer">${renderEmphasis(text)}</a>`
-        )
-      : match
-  );
+  out = out.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (match, text: string, url: string) => {
+    const label = renderEmphasis(text);
+    if (isSafeUrl(url)) {
+      return stash(
+        `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`
+      );
+    }
+    if (isSitePath(url)) {
+      return stash(`<a href="${url}">${label}</a>`);
+    }
+    return match;
+  });
   // Autolink bare URLs. Only when preceded by start-of-line or whitespace.
   // Trailing punctuation stays outside the anchor, except a closing ')'
   // that balances an opening one inside the URL (GFM's rule, so
