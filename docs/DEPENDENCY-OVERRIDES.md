@@ -71,7 +71,8 @@ audits every tree the way CI does, dev deps included).
 | Package | Pin | Why |
 | --- | --- | --- |
 | `adm-zip` | `>=0.6.1` | GHSA-xcpc-8h2w-3j85 (crafted ZIP memory blowup) plus GHSA-vwc7-r8mq-g2x9 / CVE-2026-76845 (symlink-following extract overwrite). 0.6.1 (2026-09-11) blocks extraction from writing through destination symlinks. CLI still pins 0.5.x exactly; the override keeps the tree on the patched line. Drop the override once `zapier-platform-cli` pins `>=0.6.1` itself. |
-| `brace-expansion` | `>=5.0.9` | GHSA-rgw5-rvv9-x895 ReDoS; raised past the previously-pinned vulnerable floor |
+| `brace-expansion` | `>=5.0.12` | GHSA-rgw5-rvv9-x895 ReDoS, plus GHSA-qhr7-859c-m2p7 and GHSA-6j4f-fj2g-mc7p (uncontrolled recursion). 5.0.11 is the patched floor; the pin tracks the current 5.0.12 release. |
+| `undici` | `^6.28.1` | GHSA-rfgv-xxqx-mfg5 (unrequested WebSocket subprotocol DoS). The CLI tree is on undici 6, so the pin stays on 6.x with a caret. An unbounded `>=` once resolved to a v8 major the tooling did not expect. |
 | `form-data` | `>=4.0.6` | advisory floor, transitive via the CLI |
 | `tar` | `>=7.5.21` | advisory floor, transitive via the CLI |
 | `tmp` | `>=0.2.6` | advisory floor, transitive via the CLI |
