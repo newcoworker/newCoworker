@@ -65,6 +65,7 @@ import {
 import { getActiveVagaroConnection } from "@/lib/db/vagaro-connections";
 import { listVagaroAppointments } from "@/lib/vagaro/client";
 import { listAcuityUpcomingForAttendee } from "@/lib/calendar-tools/acuity";
+import { listCalUpcomingForAttendee } from "@/lib/calendar-tools/cal";
 import { calendlyEventUuid } from "@/lib/ai-flows/calendly-poll";
 import { logger } from "@/lib/logger";
 
@@ -88,7 +89,7 @@ export type AttendeeIdentifiers = {
 
 export type UpcomingAttendeeBooking = {
   /** Which source reported it ("ledger" = the platform booking ledger). */
-  provider: "ledger" | "calendly" | "vagaro" | "acuity";
+  provider: "ledger" | "calendly" | "vagaro" | "acuity" | "cal";
   /** Platform-created / ledger-synced vs discovered on the provider. */
   source: "platform" | "external";
   /** Provider event id; null when the source carries no stable id. */
@@ -128,6 +129,8 @@ export type AttendeeBookingDeps = {
   listAppointments?: typeof listVagaroAppointments;
   /** Injectable Acuity upcoming lookup (tests). */
   listAcuityUpcoming?: typeof listAcuityUpcomingForAttendee;
+  /** Injectable Cal.com upcoming lookup (tests). */
+  listCalUpcoming?: typeof listCalUpcomingForAttendee;
   /** Injectable ledger reads (tests). */
   findLedgerClaim?: typeof findUpcomingBookingClaim;
   findLedgerClaimByPhone?: typeof findUpcomingBookingClaimByPhone;
@@ -507,7 +510,7 @@ export const ATTENDEE_BOOKING_LOOKUPS: Record<
   calendly: { kind: "adapter", listUpcomingForAttendee: calendlyListUpcomingForAttendee },
   vagaro: { kind: "adapter", listUpcomingForAttendee: vagaroListUpcomingForAttendee },
   acuity: { kind: "adapter", listUpcomingForAttendee: acuityListUpcomingForAttendee },
-  cal: { kind: "ledger_only" }
+  cal: { kind: "adapter", listUpcomingForAttendee: calListUpcomingForAttendee }
 };
 
 /**
@@ -518,7 +521,38 @@ export const ATTENDEE_BOOKING_LOOKUPS: Record<
  * are keyed exhaustively on this type, so registering a future adapter
  * provider fails typecheck there until every consumer handles it.
  */
-export const ATTENDEE_ADAPTER_PROVIDERS = ["calendly", "vagaro", "acuity"] as const;
+async function calListUpcomingForAttendee(
+  businessId: string,
+  _conn: ResolvedVoiceConnection,
+  ids: AttendeeIdentifiers,
+  deps: AttendeeBookingDeps
+): Promise<AttendeeBookingLookupResult> {
+  const list = deps.listCalUpcoming ?? listCalUpcomingForAttendee;
+  const res = await list(businessId, { phones: ids.phones, email: ids.email });
+  if (!res.ok) return { ok: false, reason: res.reason === "not_connected" ? "not_connected" : "refused" };
+  return {
+    ok: true,
+    bookings: res.bookings
+      .filter((b) =>
+        acuityAppointmentMatchesAttendee(
+          { customerEmail: b.customerEmail, customerPhone: b.customerPhone },
+          ids
+        )
+      )
+      .map(
+        (b): UpcomingAttendeeBooking => ({
+          provider: "cal",
+          source: "external",
+          eventId: b.eventId,
+          startIso: b.startIso,
+          name: b.name,
+          rescheduled: false
+        })
+      )
+  };
+}
+
+export const ATTENDEE_ADAPTER_PROVIDERS = ["calendly", "vagaro", "acuity", "cal"] as const;
 export type AttendeeAdapterProvider = (typeof ATTENDEE_ADAPTER_PROVIDERS)[number];
 
 /** Narrowing gate for consumers that only operate on adapter providers. */

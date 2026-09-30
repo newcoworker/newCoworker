@@ -32,6 +32,7 @@ vi.mock("@/lib/db/calendly-connections", () => ({
 vi.mock("@/lib/db/vagaro-connections", () => ({ getActiveVagaroConnection: vi.fn() }));
 vi.mock("@/lib/vagaro/client", () => ({ listVagaroAppointments: vi.fn() }));
 vi.mock("@/lib/calendar-tools/acuity", () => ({ listAcuityUpcomingForAttendee: vi.fn() }));
+vi.mock("@/lib/calendar-tools/cal", () => ({ listCalUpcomingForAttendee: vi.fn() }));
 vi.mock("@/lib/calendar-tools/booking-dedupe", async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   findUpcomingBookingClaim: vi.fn(),
@@ -57,6 +58,7 @@ import { resolveCalendarConnection } from "@/lib/voice-tools/connections";
 import { getActiveVagaroConnection, } from "@/lib/db/vagaro-connections";
 import { listVagaroAppointments } from "@/lib/vagaro/client";
 import { listAcuityUpcomingForAttendee } from "@/lib/calendar-tools/acuity";
+import { listCalUpcomingForAttendee } from "@/lib/calendar-tools/cal";
 import { logger } from "@/lib/logger";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
@@ -599,6 +601,55 @@ describe("findUpcomingBookingsForAttendee", () => {
     expect(findUpcomingBookingClaim).toHaveBeenCalledWith(BIZ, "phone:+16136067906");
     expect(findUpcomingBookingClaimByPhone).toHaveBeenCalledWith(BIZ, "+16136067906");
     expect(resolveCalendarConnection).toHaveBeenCalledWith(BIZ);
+  });
+});
+
+describe("Cal.com adapter", () => {
+  const CAL = { provider: "cal" as const, providerConfigKey: "cal", connectionId: "c1" };
+  const booking = {
+    eventId: "bk_1",
+    startIso: "2027-06-01T15:00:00.000Z",
+    name: "Intro" as string | null,
+    customerEmail: "a@b.co",
+    customerPhone: null as string | null
+  };
+
+  it("keeps the attendee's row and maps a refused lookup", async () => {
+    const list = vi.fn().mockResolvedValue({
+      ok: true,
+      bookings: [{ ...booking, eventId: "other", customerEmail: "nope@b.co", name: null }, booking]
+    });
+    const kept = await lookupProviderBookingsForAttendee(
+      BIZ,
+      CAL,
+      { phones: [], email: "a@b.co" },
+      { listCalUpcoming: list }
+    );
+    expect(kept).toEqual({
+      ok: true,
+      bookings: [expect.objectContaining({ provider: "cal", eventId: "bk_1", source: "external", rescheduled: false })]
+    });
+    await expect(
+      lookupProviderBookingsForAttendee(
+        BIZ,
+        CAL,
+        { phones: [], email: "a@b.co" },
+        { listCalUpcoming: vi.fn().mockResolvedValue({ ok: false, reason: "not_connected" }) }
+      )
+    ).resolves.toEqual({ ok: false, reason: "not_connected" });
+    await expect(
+      lookupProviderBookingsForAttendee(
+        BIZ,
+        CAL,
+        { phones: [], email: "a@b.co" },
+        { listCalUpcoming: vi.fn().mockResolvedValue({ ok: false, reason: "refused" }) }
+      )
+    ).resolves.toEqual({ ok: false, reason: "refused" });
+    vi.mocked(listCalUpcomingForAttendee).mockResolvedValue({ ok: true, bookings: [] });
+    await expect(
+      lookupProviderBookingsForAttendee(BIZ, CAL, { phones: [], email: "a@b.co" })
+    ).resolves.toEqual({ ok: true, bookings: [] });
+    expect(listCalUpcomingForAttendee).toHaveBeenCalled();
   });
 });
 
