@@ -419,6 +419,12 @@ export type UpcomingBookingRow = {
  * dashboard list. Ledger-backed on purpose: it covers platform bookings on
  * every provider plus synced external Vagaro/Calendly claims, without a
  * provider API fan-out on page load.
+ *
+ * Confirmed rows only. A public-page submission parks an unconfirmed claim
+ * under `slot:public-booking-page` on the same start and leaves it there
+ * after success (the 10-minute lease is what stops a second booker while
+ * calendar free/busy catches up). That row is not an appointment. Listing
+ * it showed the owner two bookings for one call.
  */
 export async function listUpcomingBookings(
   businessId: string,
@@ -430,6 +436,7 @@ export async function listUpcomingBookings(
     .from("calendar_booking_dedupe")
     .select("attendee_key,start_at,event_id,zoom_meeting_id,meet_join_url")
     .eq("business_id", businessId)
+    .not("event_id", "is", null)
     .gte("start_at", new Date().toISOString())
     .order("start_at", { ascending: true })
     .limit(limit);
