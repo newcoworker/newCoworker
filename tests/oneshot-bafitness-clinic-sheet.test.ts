@@ -43,6 +43,11 @@ describe("BA Fitness clinic sheet call", () => {
     });
     expect(JSON.stringify(def)).not.toContain("upsert_customer");
     expect(JSON.stringify(def)).toContain(BAFITNESS_BOOKING_URL);
+    expect(BAFITNESS_BOOKING_URL).toBe(
+      "https://cal.com/coachbrett/glp-1-weight-loss-strategy-call"
+    );
+    expect(JSON.stringify(def)).not.toContain("intro-to-10-day-wellness-coaching");
+    expect(JSON.stringify(def)).not.toContain("glp-1-clinic-coaching-partnership");
     expect(JSON.stringify(def)).toContain("Quinn");
     expect(JSON.stringify(def)).not.toContain("\u2014");
     expect(JSON.stringify(def).toLowerCase()).not.toContain("enquiry");
