@@ -399,7 +399,17 @@ describe("listUpcomingBookings", () => {
     expect(order?.args).toEqual(["start_at", { ascending: true }]);
     const limit = calls.find((c) => c.method === "limit");
     expect(limit?.args).toEqual([25]);
+    // An unconfirmed slot hold (event_id still null) is not a booking.
+    // The public page leaves `slot:public-booking-page` parked on the
+    // same start, and listing it shows the owner two appointments.
+    expect(calls.filter((c) => c.method === "not").map((c) => c.args)).toEqual([
+      ["event_id", "is", null]
+    ]);
     expect(await listUpcomingBookings(BIZ, 5, client)).toEqual([]);
+    expect(calls.filter((c) => c.method === "not").map((c) => c.args)).toEqual([
+      ["event_id", "is", null],
+      ["event_id", "is", null]
+    ]);
   });
 
   it("throws on read errors", async () => {
