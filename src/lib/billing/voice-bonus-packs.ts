@@ -110,6 +110,16 @@ function resolvePriceCents(def: (typeof PACK_DEFS)[number], usdPerMinute: number
   return Math.round(def.minutes * usdPerMinute * 100);
 }
 
+function labelForDef(def: (typeof PACK_DEFS)[number]): string {
+  return `${def.minutes} minutes`;
+}
+
+/** Customer-facing name. Does not require a Stripe Price, so history can name a retired pack. */
+export function voiceBonusPackDisplayLabel(id: string): string | null {
+  const def = PACK_DEFS.find((p) => p.id === id.trim());
+  return def ? labelForDef(def) : null;
+}
+
 function buildPack(def: (typeof PACK_DEFS)[number], priceId: string, usdPerMinute: number): VoiceBonusPack {
   const priceCents = resolvePriceCents(def, usdPerMinute);
   const priceUsd = priceCents / 100;
@@ -121,7 +131,7 @@ function buildPack(def: (typeof PACK_DEFS)[number], priceId: string, usdPerMinut
     priceUsd,
     effectiveUsdPerMinute: priceUsd / def.minutes,
     priceId,
-    label: `${def.minutes} minutes`,
+    label: labelForDef(def),
     description: `Adds ${def.minutes} voice minutes (${def.minutes * 60} seconds) of AI talk time.`
   };
 }

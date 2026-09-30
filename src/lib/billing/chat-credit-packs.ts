@@ -65,6 +65,16 @@ function readPositiveInt(raw: string | undefined): number | null {
   return parsed;
 }
 
+function labelForDef(def: (typeof PACK_DEFS)[number]): string {
+  return `$${def.creditUsd} AI credit`;
+}
+
+/** Customer-facing name. Does not require a Stripe Price, so history can name a retired pack. */
+export function chatCreditPackDisplayLabel(id: string): string | null {
+  const def = PACK_DEFS.find((p) => p.id === id.trim());
+  return def ? labelForDef(def) : null;
+}
+
 function buildPack(def: (typeof PACK_DEFS)[number], priceId: string): ChatCreditPack {
   const priceCents = readPositiveInt(process.env[def.priceCentsEnv]) ?? def.creditUsd * 100;
   const priceUsd = priceCents / 100;
@@ -75,7 +85,7 @@ function buildPack(def: (typeof PACK_DEFS)[number], priceId: string): ChatCredit
     priceCents,
     priceUsd,
     priceId,
-    label: `$${def.creditUsd} AI credit`,
+    label: labelForDef(def),
     description: `Raises this period's AI chat budget by $${def.creditUsd} so replies stay on the fast cloud model.`
   };
 }

@@ -17,9 +17,9 @@
  * threshold into micros on every read.
  */
 
-import { getVoiceBonusPack } from "@/lib/billing/voice-bonus-packs";
-import { getSmsBonusPack } from "@/lib/billing/sms-bonus-packs";
-import { getChatCreditPack } from "@/lib/billing/chat-credit-packs";
+import { getVoiceBonusPack, voiceBonusPackDisplayLabel } from "@/lib/billing/voice-bonus-packs";
+import { getSmsBonusPack, smsBonusPackDisplayLabel } from "@/lib/billing/sms-bonus-packs";
+import { getChatCreditPack, chatCreditPackDisplayLabel } from "@/lib/billing/chat-credit-packs";
 // Re-exported from a dependency-free module so the client component can use
 // the exact same conversion (a second copy is what drifted before).
 export { fromDisplayUnits, toDisplayUnits } from "@/lib/billing/auto-reload-units";
@@ -145,6 +145,23 @@ export function resolveAutoReloadPack(
     priceId: pack.priceId,
     label: pack.label
   };
+}
+
+/**
+ * Name a pack for a person reading billing history.
+ *
+ * The stored id (`texts_500`, `min_30`) is a catalog key. The buttons on
+ * the same page already say "500 texts" and "30 minutes", and the history
+ * row has to say the same thing. This does not require the Stripe Price to
+ * still be configured: a retired pack was still a real charge.
+ */
+export function autoReloadPackDisplayLabel(
+  category: AutoReloadCategory,
+  packId: string
+): string | null {
+  if (category === "voice") return voiceBonusPackDisplayLabel(packId);
+  if (category === "sms") return smsBonusPackDisplayLabel(packId);
+  return chatCreditPackDisplayLabel(packId);
 }
 
 export type AutoReloadValidationError =
