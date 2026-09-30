@@ -51,8 +51,9 @@ line), and three alias `.or()` lookups.
 lowercases; roster emails and prior runs' extracted vars keep whatever casing
 they arrived with, so a database-side equality silently never matches. Use
 `emailIlikePattern` (escapes `%` `_` `\`) for a filter, or compare lowercased
-in JS. `*` is REFUSED by `EMAIL_KEY_RE` rather than escaped: PostgREST turns it
-into `%` while parsing, before SQL sees it.
+in JS. `*` is REFUSED by the address shape check in `contact_key.ts`
+(`isEmailKeyAddress`, a forward scan, not a regex) rather than escaped:
+the filter parser turns it into `%` while parsing, before SQL sees it.
 
 **Still phone-only, deliberately:** merge (`merge_customer_memories` records the
 folded key in `alias_e164s`) and the SMS reply-mode toggle.
