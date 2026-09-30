@@ -503,7 +503,7 @@ export async function migrateBusinessVpsSize(
     await deps.restoreBusinessData({ businessId, vpsHost: newVmIp });
   } catch (err) {
     const error =
-      `restore failed: ${errMsg(err)} : new box is on TEMPLATE state; tarball safe at ${backupPath}; ` +
+      `restore failed: ${errMsg(err)} : new box is on TEMPLATE state and is already the serving box, without this data; tarball safe at ${backupPath}; ` +
       `old box left running + renewing (it still has the live data)`;
     await notify("failed", `Restore stage: ${error}`);
     await markMigrationJobFailed(deps, businessId, error);

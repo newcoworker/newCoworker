@@ -54,6 +54,12 @@ export type SshExecutor = (opts: {
   username: string;
   command: string;
   /**
+   * Script body for `command`s that read stdin (`bash -s` / the spool
+   * wrapper). The remote command string is one argv element and dies at
+   * the kernel's per-argument cap (~128KiB). A backup rides here instead.
+   */
+  stdin?: string;
+  /**
    * Tenant key row for host-key pinning (G7). Honored by the production
    * default executor; injected test executors may ignore it.
    */
@@ -124,6 +130,20 @@ export function buildBackupStoragePath(businessId: string): string {
   return `backups/${businessId}/latest.tar.gz`;
 }
 
+/**
+ * Remote command for a restore. The archive script travels on stdin.
+ *
+ * The command string becomes one argv element of `bash -c` on the box, and
+ * Linux rejects a single argument over MAX_ARG_STRLEN (~128KiB). KYP Ads'
+ * 175,445-byte backup base64s to ~234KB, so the old inline `printf` died
+ * with "/bin/bash: Argument list too long" on 2026-09-29 after the new box
+ * was already serving. Same spool vault sync uses: cat consumes stdin to
+ * EOF before bash runs the file, so a later command in the script cannot
+ * steal the unread tail. The spool file is removed either way.
+ */
+const RESTORE_STDIN_WRAPPER =
+  'S=$(mktemp) && cat > "$S" && /bin/bash "$S"; rc=$?; rm -f "$S"; exit $rc';
+
 /* c8 ignore start -- production-only default; tests inject sshExecutor */
 function defaultSshExecutor(): SshExecutor {
   return async (opts) => {
@@ -131,7 +151,8 @@ function defaultSshExecutor(): SshExecutor {
       host: opts.host,
       username: opts.username,
       privateKeyPem: opts.privateKeyPem,
-      command: opts.command
+      command: opts.command,
+      ...(opts.stdin !== undefined ? { stdin: opts.stdin } : {})
     };
     return opts.sshKeyRow ? sshExecPinned(opts.sshKeyRow, plainOpts) : sshExec(plainOpts);
   };
@@ -299,12 +320,10 @@ export async function restoreBusinessData(
   }
 
   const base64Body = buffer.toString("base64");
-  // untar under /opt/rowboat, sha-verify the stream we received, then chown
-  // so the Rowboat stack (running as root in our containers) and any non-
-  // root operator can read the files. The one-shot command is executed via
-  // the existing sshExec wrapper; it's big but fits well within ssh2's
-  // default command-length limit.
-  const untarCmd = [
+  // untar under /opt/rowboat, sha-verify the bytes we received, then chown
+  // so the Rowboat stack and any non-root operator can read the files.
+  // The archive is inside the stdin script, never in `command`.
+  const untarScript = [
     "set -euo pipefail",
     "mkdir -p /opt/rowboat",
     "cd /opt/rowboat",
@@ -314,13 +333,14 @@ export async function restoreBusinessData(
     "tar -xzf /tmp/ncb-restore.tar.gz -C /opt/rowboat",
     "rm -f /tmp/ncb-restore.tar.gz",
     "chown -R root:root /opt/rowboat/vault /opt/rowboat/memory 2>/dev/null || true"
-  ].join(" && ");
+  ].join("\n");
 
   const res = await sshExecutor({
     host: input.vpsHost,
     privateKeyPem: sshKey.private_key_pem,
     username,
-    command: untarCmd,
+    command: RESTORE_STDIN_WRAPPER,
+    stdin: untarScript,
     sshKeyRow: sshKey
   });
   if (res.exitCode !== 0) {

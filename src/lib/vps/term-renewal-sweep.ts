@@ -1034,6 +1034,7 @@ export async function migrateTenantToFreshBox(
   } catch (err) {
     const detail =
       `restore failed: ${errMsg(err)}: tarball safe at ${backupPath}; ` +
+      "the account already points at the new box, which does not have this data; " +
       "old box left running + renewing (it still has the live data)";
     await notify("failed", detail);
     await markMigrationJobFailed(deps, businessId, detail);
