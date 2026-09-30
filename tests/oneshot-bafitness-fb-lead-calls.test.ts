@@ -18,8 +18,24 @@ describe("BA Fitness FB Patient + Clinic Quinn call", () => {
       channel: "webhook",
       conditions: [{ type: "from_matches", value: BAFITNESS_FB_SOURCE, caseInsensitive: true }]
     });
-    expect(def.steps[1]).toMatchObject({ type: "sleep", minutes: BAFITNESS_FB_CALL_DELAY_MINUTES });
+    expect(def.steps[1].type).toBe("branch");
+    const patient = def.steps[1].type === "branch" ? def.steps[1].branches[0].steps : [];
+    expect(patient[0]).toMatchObject({ type: "send_sms" });
+    expect(patient[1]).toMatchObject({
+      type: "wait_for_reply",
+      phoneVar: "lead_phone",
+      timeoutMinutes: BAFITNESS_FB_CALL_DELAY_MINUTES
+    });
     expect(BAFITNESS_FB_CALL_DELAY_MINUTES).toBe(7);
+    expect(patient[2]).toMatchObject({ type: "classify" });
+    expect(JSON.stringify(patient)).not.toContain('"minutes":120');
+    const preGate = patient[3];
+    expect(preGate).toMatchObject({ type: "branch" });
+    if (preGate?.type !== "branch") throw new Error("expected the pre-call gate");
+    expect(JSON.stringify(preGate.branches[0].steps)).not.toContain("place_ai_call");
+    expect(preGate.else[0]).toMatchObject({ type: "place_ai_call" });
+    expect(JSON.stringify(def)).toContain("better results from your GLP-1 program");
+    expect(JSON.stringify(def)).toContain("GLP-1 lifestyle coaching to your patients");
   });
 
   it("matches facebook_lead_ads and does not match clinic_google_sheet", () => {
@@ -46,7 +62,7 @@ describe("BA Fitness FB Patient + Clinic Quinn call", () => {
   });
 
   function taken(clinicType: string | undefined) {
-    const branch = def.steps[2];
+    const branch = def.steps[1];
     if (branch.type !== "branch") throw new Error("expected a branch step");
     const armId = chooseBranchArm(branch, {
       vars: clinicType === undefined ? {} : { clinic_type: clinicType }
@@ -58,10 +74,32 @@ describe("BA Fitness FB Patient + Clinic Quinn call", () => {
     return { armId, steps };
   }
 
+  function findCall(steps: readonly { type: string }[]): { type: "place_ai_call"; personaTemplate: string } | undefined {
+    for (const step of steps) {
+      if (step.type === "place_ai_call" && "personaTemplate" in step) {
+        return step as { type: "place_ai_call"; personaTemplate: string };
+      }
+      if (step.type === "branch" && "branches" in step && "else" in step) {
+        const branch = step as {
+          branches: { steps: readonly { type: string }[] }[];
+          else: readonly { type: string }[];
+        };
+        for (const arm of branch.branches) {
+          const found = findCall(arm.steps);
+          if (found) return found;
+        }
+        const found = findCall(branch.else);
+        if (found) return found;
+      }
+    }
+    return undefined;
+  }
+
   it("uses the patient script when clinic_type is blank or none", () => {
     for (const clinic of ["", "   ", "none", undefined] as const) {
       const { steps } = taken(clinic);
-      expect(steps[0], `clinic_type ${JSON.stringify(clinic)}`).toMatchObject({
+      const call = findCall(steps);
+      expect(call, `clinic_type ${JSON.stringify(clinic)}`).toMatchObject({
         type: "place_ai_call",
         callWindow: {
           timezone: "America/New_York",
@@ -70,8 +108,10 @@ describe("BA Fitness FB Patient + Clinic Quinn call", () => {
           outside: "defer"
         }
       });
-      const persona = steps[0].type === "place_ai_call" ? steps[0].personaTemplate : "";
+      const persona = call && call.type === "place_ai_call" ? call.personaTemplate : "";
       expect(persona).toContain("patient or consumer");
+      expect(persona).toContain("better results from your GLP-1 program");
+      expect(steps[0]).toMatchObject({ type: "send_sms" });
       expect(persona).not.toContain("clinic Google Sheet 10-day patient script");
     }
   });
@@ -79,19 +119,15 @@ describe("BA Fitness FB Patient + Clinic Quinn call", () => {
   it("uses the clinic-owner script when clinic_type is present", () => {
     const { armId, steps } = taken("Wellness clinic");
     expect(armId).toBe(BRANCH_ELSE_ARM);
-    expect(steps.map((step) => step.type)).toEqual([
-      "place_ai_call",
-      "send_sms",
-      "send_sms",
-      "send_sms"
-    ]);
-    const persona = steps[0].type === "place_ai_call" ? steps[0].personaTemplate : "";
+    const call = findCall(steps);
+    const persona = call && call.type === "place_ai_call" ? call.personaTemplate : "";
     expect(persona).toContain("clinic owner");
-    expect(persona).toContain("partnership");
-    expect(steps.slice(1).map((step) => (step.type === "send_sms" ? step.when : null))).toEqual([
-      { var: "call_outcome", equals: "no_answer" },
-      { var: "call_outcome", equals: "not_placed" },
-      { var: "call_outcome", equals: "failed" }
-    ]);
+    expect(persona).toContain("GLP-1 lifestyle coaching to your patients");
+    expect(steps[0]).toMatchObject({ type: "send_sms" });
+    expect(JSON.stringify(steps)).toContain("Reply stop");
+    expect(def.steps.at(-1)).toMatchObject({
+      type: "goal",
+      events: [{ kind: "appointment_booked" }]
+    });
   });
 });
