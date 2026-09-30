@@ -31,7 +31,7 @@ pin regresses to a literal.
 | `axios: $axios` | Apr 2026 (pre-PR-flow commit `ec2625da`, bumped since; `$name` form Sep 2026) | `@nangohq/node` and `@nangohq/types` pin axios exactly (currently `1.18.0`); the override forces the patched line when advisories land faster than Nango releases. Direct pin is `^1.20.0`. | **Live.** Nested copies follow the direct dep. |
 | `fast-uri: ^3.1.5` | PR #809 (Jul 21, 2026, rider on the Gemini model migration) | GHSA-v2hh-gcrm-f6hx: host-confusion advisory, reached through `ajv` 8.x chains. | **Orphaned.** Both `ajv` chains that pulled it arrived via `@modelcontextprotocol/sdk` (removed in #1181). Kept as a safety pin: any future dep using `ajv` 8.x would re-pull it. |
 | `image-size: ^2.0.4` | Sep 25, 2026 (Dependabot alert #67) | GHSA-5p2g-fcmc-qvqq / CVE-2025-71329 (high, JXL/HEIF infinite loop) and GHSA-w3rx-r6r6-pgpr (high, ICNS infinite loop). Both are fixed in 2.0.3; 2.0.4 is the current release. `pptxgenjs` 4.0.1 depends on `^1.2.1`, which cannot resolve to 2.x, so a direct dependency does not move the nested copy. | **Live.** The PowerPoint exporter (`src/lib/pptx/from-markdown.ts`) builds text-only decks, and pptxgenjs 4.0.1 never loads `image-size`. The pin stays so a later `addImage` cannot reinstall 1.2.1. |
-| `ip-address: ^10.4.0` | PR #1144 (Aug 3, 2026) | GHSA-mwp4-54f8-5fhr (high) plus two related advisories: parse bugs that defeat SSRF and trust-boundary checks. Reached through `express-rate-limit`. Note: our own SSRF protection is `src/lib/net/ip-classification.ts` and never used this package. | **Orphaned.** `express-rate-limit` came only via `@modelcontextprotocol/sdk` (removed in #1181). Kept as a safety pin given the advisory severity. |
+| `ip-address: ^10.7.2` | PR #1144 (Aug 3, 2026); floor raised Sep 30, 2026 | GHSA-mwp4-54f8-5fhr (high, the original pin) plus GHSA-rpw4-54j3-4h4q and GHSA-2vr4-cq9g-pvrc (moderate, patched in 10.5.1) and GHSA-j6r3-76f7-8jcv / GHSA-h3mg-xc3c-68pw (moderate, `<=10.7.0`, patched in 10.7.1). 10.7.2 is the current 10.x release. `^10.4.0` still allowed 10.4.0 through 10.7.0, which is what the lockfiles had resolved. Our own SSRF protection is `src/lib/net/ip-classification.ts` and never used this package. | **Orphaned** at the root (nothing requests it after `@modelcontextprotocol/sdk` left in #1181). Live in `zapier/` (via `socks`) and `vps/aiflow-render/` (via `express-rate-limit`), which pin the same floor. |
 | `js-yaml: ^4.3.2` | Sep 2026 (Dependabot alert #65) | GHSA-2883-xcg3-v3hh / CVE-2026-84375 (high): `maxTotalMergeKeys` does not count empty merge sources, so a small YAML document can burn CPU. Reached through `eslint` → `@eslint/eslintrc` 3.3.6 (`^4.3.0`, resolved 4.3.1). 4.3.2 is the patched 4.x line; do not raise this to 5.x (eslint stays on 4). `@eslint/eslintrc` 3.3.7 already requires `^4.3.2`; the override keeps nested copies on the patch if a later eslint bump re-pulls 3.3.6. | **Live.** Dev-only (root audit is `--omit=dev`); eslint parses our own config, not tenant YAML. |
 | `postcss: $postcss` | PR #217 (Jun 18, 2026, originally `>=8.5.10`; `$name` form Sep 2026) | Moderate parsing advisory; the override dedupes Next.js's nested older copy onto the patched version. Direct pin is `^8.5.26`. | **Live.** Nested copies follow the direct dep (`next`, `@tailwindcss/postcss`, `sanitize-html`, `vite`). |
 | `sharp: $sharp` | PR #812 (Jul 21, 2026; `$name` form Sep 2026) | GHSA-f88m-g3jw-g9cj: libvips advisory. `next` optionally pins a vulnerable range (16.3.4 requires `^0.35.4` for AVIF). Direct pin is `^0.35.4`. | **Live.** Nested copies follow the direct dep. |
@@ -71,15 +71,15 @@ audits every tree the way CI does, dev deps included).
 | Package | Pin | Why |
 | --- | --- | --- |
 | `adm-zip` | `>=0.6.1` | GHSA-xcpc-8h2w-3j85 (crafted ZIP memory blowup) plus GHSA-vwc7-r8mq-g2x9 / CVE-2026-76845 (symlink-following extract overwrite). 0.6.1 (2026-09-11) blocks extraction from writing through destination symlinks. CLI still pins 0.5.x exactly; the override keeps the tree on the patched line. Drop the override once `zapier-platform-cli` pins `>=0.6.1` itself. |
-| `brace-expansion` | `>=5.0.12` | GHSA-rgw5-rvv9-x895 ReDoS, plus GHSA-qhr7-859c-m2p7 and GHSA-6j4f-fj2g-mc7p (uncontrolled recursion). 5.0.11 is the patched floor; the pin tracks the current 5.0.12 release. |
-| `undici` | `^6.28.1` | GHSA-rfgv-xxqx-mfg5 (unrequested WebSocket subprotocol DoS). The CLI tree is on undici 6, so the pin stays on 6.x with a caret. An unbounded `>=` once resolved to a v8 major the tooling did not expect. |
+| `brace-expansion` | `>=5.0.12` | GHSA-rgw5-rvv9-x895 was the original floor (`>=5.0.9`). 5.0.9 is still inside GHSA-qhr7-859c-m2p7 (`<5.0.11`), GHSA-6j4f-fj2g-mc7p (`<5.0.10`), and GHSA-q2hr-2g5m-vwhr (`<5.0.12`). `minimatch` asks for `^5.0.5`, which allows those releases, so the override is the floor. |
 | `form-data` | `>=4.0.6` | advisory floor, transitive via the CLI |
 | `tar` | `>=7.5.21` | advisory floor, transitive via the CLI |
 | `tmp` | `>=0.2.6` | advisory floor, transitive via the CLI |
 | `sigstore` / `@sigstore/core` | `>=4.1.1` / `>=3.2.1` | advisory floors in the CLI's publish chain |
 | `yeoman-environment` | `>=6.0.1` | advisory floor, transitive via the CLI |
 | `minimatch` | `>=10.0.3` | ReDoS-class advisory floor |
-| `ip-address` | `^10.4.0` | same advisory as the root/aiflow-render pins (the #1140-#1142 Dependabot deadlock trio); our SSRF guard does not use this package |
+| `ip-address` | `^10.7.2` | same advisory family as the root pin. `socks` asks for `^10.1.1`. Our SSRF guard does not use this package |
+| `undici` | `^6.28.1` | GHSA-rfgv-xxqx-mfg5 (high, `<6.28.1`) plus GHSA-3wwx-pv8p-q78v and GHSA-r53p-7pc4-xj5r, reached through `node-gyp`'s `^6.25.0`. Caret stays on 6.x: an unbounded `>=` can resolve to a later major the CLI does not expect |
 
 ### `cloudflare/email-worker/`
 
@@ -92,4 +92,4 @@ audits every tree the way CI does, dev deps included).
 
 | Package | Pin | Why |
 | --- | --- | --- |
-| `ip-address` | `^10.4.0` | same advisory family as the zapier/root pins |
+| `ip-address` | `^10.7.2` | same advisory family as the zapier/root pins. `express-rate-limit` asks for `^10.2.0` |
