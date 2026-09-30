@@ -150,7 +150,9 @@ export async function GET(request: Request) {
     }
     // scope=mine narrows the DB window itself: without this, an owned lead
     // older than the newest-N business-wide tagged contacts could never
-    // reach the mine view at all.
+    // reach the mine view at all. The ceiling matches the board
+    // (MAX_LEAD_DATA_ROWS). A smaller window dropped older Active, Engaged,
+    // and New Lead contacts behind the newest submissions.
     for (const c of await listTaggedContacts<LeadContactRow>(lookup, {
       columns: CONTACT_COLUMNS,
       limit: MAX_LEAD_DATA_ROWS,

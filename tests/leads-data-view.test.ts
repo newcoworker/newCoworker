@@ -1,11 +1,15 @@
 import { describe, expect, it } from "vitest";
 
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { PROSPECT_OUTREACH_SOURCE } from "@/lib/ai-flows/templates";
 import {
   MAX_DYNAMIC_COLUMNS,
   MAX_LEAD_DATA_ROWS,
   buildLeadDataRows,
   dynamicFieldColumns,
   isFixedColumnField,
+  leadWasEmailedWithoutContact,
   type LeadContactRow,
   type LeadDataRow,
   type LeadSubmissionRow
@@ -414,6 +418,75 @@ describe("buildLeadDataRows", () => {
     expect(all).toHaveLength(MAX_LEAD_DATA_ROWS);
   });
 
+  it("keeps an older pipeline lead when newer unfiled submissions would fill the cap", () => {
+    // The board shows Active, Engaged, and New Lead however old they are.
+    // A flood of emailed prospects with no phone (no contact row) must not
+    // push those leads out of this grid.
+    const active = contact({
+      customer_e164: "+15055550099",
+      display_name: "Old Active",
+      email: "active@example.com",
+      tags: ["Active"],
+      created_at: "2025-01-01T00:00:00.000Z"
+    });
+    const base = Date.parse("2026-09-01T00:00:00.000Z");
+    const submissions = Array.from({ length: MAX_LEAD_DATA_ROWS }, (_, i) =>
+      sub({
+        source: PROSPECT_OUTREACH_SOURCE,
+        phone_e164: null,
+        email: `only${i}@example.com`,
+        fields: { prospect_name: `Prospect ${i}` },
+        created_at: new Date(base + i * 1000).toISOString()
+      })
+    );
+    const rows = buildLeadDataRows({
+      submissions,
+      contacts: [active],
+      ...EMPTY_MAPS
+    });
+    expect(rows).toHaveLength(MAX_LEAD_DATA_ROWS);
+    expect(rows.some((r) => r.e164 === "+15055550099" && r.tags.includes("Active"))).toBe(
+      true
+    );
+    expect(rows.filter((r) => r.hasContact).length).toBe(1);
+    expect(rows.filter((r) => !r.hasContact).length).toBe(MAX_LEAD_DATA_ROWS - 1);
+  });
+
+  it("drops unfiled submissions before it drops pipeline leads at the cap", () => {
+    const base = Date.parse("2026-01-01T00:00:00.000Z");
+    // One more on-board lead than the cap. The extra is the oldest (Active),
+    // so it is the row that yields, and the newer unfiled submission yields
+    // too: contactless rows never take a slot from someone on the board.
+    const contacts = Array.from({ length: MAX_LEAD_DATA_ROWS + 1 }, (_, i) =>
+      contact({
+        customer_e164: `+1505${String(i).padStart(7, "0")}`,
+        display_name: `Lead ${i}`,
+        email: `lead${i}@example.com`,
+        tags: i === 0 ? ["Active"] : ["Contacted"],
+        created_at: new Date(base + i * 1000).toISOString()
+      })
+    );
+    const rows = buildLeadDataRows({
+      submissions: [
+        sub({
+          source: PROSPECT_OUTREACH_SOURCE,
+          phone_e164: null,
+          email: "newer-unfiled@example.com",
+          fields: { prospect_name: "Newer unfiled" },
+          created_at: "2026-09-28T00:00:00.000Z"
+        })
+      ],
+      contacts,
+      ...EMPTY_MAPS
+    });
+    expect(rows).toHaveLength(MAX_LEAD_DATA_ROWS);
+    expect(rows.every((r) => r.hasContact)).toBe(true);
+    expect(rows.some((r) => r.email === "newer-unfiled@example.com")).toBe(false);
+    // The oldest on-board lead is the one that yields its slot, not Active
+    // being special-cased: Active here IS the oldest, so it is the one cut.
+    expect(rows.some((r) => r.tags.includes("Active"))).toBe(false);
+  });
+
   it("sorts newest first and caps the row count", () => {
     const submissions = Array.from({ length: MAX_LEAD_DATA_ROWS + 10 }, (_, i) =>
       sub({
@@ -429,6 +502,26 @@ describe("buildLeadDataRows", () => {
     for (let i = 1; i < rows.length; i++) {
       expect(rows[i - 1].createdAt >= rows[i].createdAt).toBe(true);
     }
+  });
+});
+
+describe("leadWasEmailedWithoutContact", () => {
+  it("stays lockstep with the outreach source the sweep writes after a send", () => {
+    const src = readFileSync(join(__dirname, "../src/lib/leads/data-view.ts"), "utf8");
+    expect(src).toContain(`OUTREACH_SENT_SOURCE = "${PROSPECT_OUTREACH_SOURCE}"`);
+  });
+
+  it("is true only for an unfiled prospect the sweep already emailed", () => {
+    expect(
+      leadWasEmailedWithoutContact({ hasContact: false, source: PROSPECT_OUTREACH_SOURCE })
+    ).toBe(true);
+    expect(
+      leadWasEmailedWithoutContact({ hasContact: true, source: PROSPECT_OUTREACH_SOURCE })
+    ).toBe(false);
+    expect(
+      leadWasEmailedWithoutContact({ hasContact: false, source: "facebook_lead_ads" })
+    ).toBe(false);
+    expect(leadWasEmailedWithoutContact({ hasContact: false, source: null })).toBe(false);
   });
 });
 

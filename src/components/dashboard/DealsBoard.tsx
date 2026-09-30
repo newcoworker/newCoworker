@@ -30,6 +30,7 @@ import {
   type DealStatus
 } from "@/lib/deals/core";
 import type { DealWithContact } from "@/lib/deals/db";
+import { TASKS_VIEW_WINDOW_CLASS } from "@/components/dashboard/tasks-view-window";
 
 /** Column accents, same palette treatment as the pipeline board. */
 const STATUS_CLASSES: Record<DealStatus, { dot: string; border: string; bg: string }> = {
@@ -253,7 +254,7 @@ export function DealsBoard({
                   {cards.length}
                 </span>
               </div>
-              <div className="space-y-2 px-2 pb-2">
+              <div className={`${TASKS_VIEW_WINDOW_CLASS} space-y-2 px-2 pb-2`}>
                 {cards.length === 0 && (
                   <p className="px-1 py-3 text-center text-[11px] text-parchment/30">
                     {t("emptyColumn")}
