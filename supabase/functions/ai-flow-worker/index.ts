@@ -24,6 +24,10 @@
 import { serve } from "https://deno.land/std@0.208.0/http/server.ts";
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2.45.0";
 import { assertCronAuth } from "../_shared/cron_auth.ts";
+import {
+  clinicSheetMarkTarget,
+  postClinicSheetMark
+} from "../_shared/ai_flows/clinic_sheet_mark.ts";
 import { telemetryRecord } from "../_shared/telemetry.ts";
 import {
   contactAliasOrFilter,
@@ -12041,6 +12045,26 @@ async function recordStep(
     { onConflict: "run_id,step_index" }
   );
   if (upErr) console.error("ai_flow_run_steps upsert", upErr);
+  if (status === "done") {
+    const to = step.type === "send_sms" ? step.to : undefined;
+    const trigger = run.context.trigger;
+    const mark = clinicSheetMarkTarget(
+      trigger && typeof trigger === "object" ? (trigger as Record<string, unknown>) : {},
+      { type: step.type, ...(typeof to === "string" ? { to } : {}) }
+    );
+    if (mark) {
+      const base = (
+        Deno.env.get("AIFLOW_PLATFORM_URL") ??
+        Deno.env.get("NEXT_PUBLIC_APP_URL") ??
+        ""
+      );
+      void postClinicSheetMark({
+        baseUrl: base,
+        secret: Deno.env.get("INTERNAL_CRON_SECRET") ?? "",
+        body: mark
+      });
+    }
+  }
   // Every step transition lands in system_logs so the admin view can replay a
   // run without joining tables: run-ending failures are errors, retryable ones
   // warnings, parked steps info, everything else debug-level trace. If the

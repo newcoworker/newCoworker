@@ -213,7 +213,11 @@ export async function pollClinicSheets(deps: PollDeps = {}): Promise<ClinicSheet
               lead_email: patient.email,
               clinic_name: target.clinicName,
               first_name: patient.firstName,
-              last_name: patient.lastName
+              last_name: patient.lastName,
+              sheet_spreadsheet_id: target.spreadsheetId,
+              sheet_gid: target.sheetGid,
+              sheet_row: patient.sheetRow,
+              sheet_tab: read.grid.title
             }
           },
           db,
