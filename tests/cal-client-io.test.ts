@@ -32,6 +32,7 @@ import {
   fetchCalProfile,
   listCalEventTypes,
   listCalSlotStarts,
+  listCalUpcomingBookings,
   rescheduleCalBooking
 } from "@/lib/cal/client";
 
@@ -125,6 +126,68 @@ describe("Cal.com API client", () => {
       })
     );
     await expect(rescheduleCalBooking(CONN as never, "bk_1", "2027-01-02T15:00:00.000Z")).resolves.toBe("bk_1");
+  });
+
+  it("lists upcoming bookings by email and from an unfiltered page", async () => {
+    const fetchMock = vi.fn(async (url: string) => {
+      const href = String(url);
+      if (href.includes("attendeeEmail")) {
+        return jsonResponse({
+          data: [
+            { uid: "bk_1", start: "2027-06-01T15:00:00.000Z", title: "Intro", attendees: [{ email: "a@b.co", phoneNumber: "+1555" }] },
+            { id: 9 },
+            { uid: "no-start" },
+            { title: "no start" },
+            { uid: "blank-phone", start: "2027-08-01T15:00:00.000Z", attendees: [{ phoneNumber: "  ", phone: "555" }] },
+            { uid: "weird-attendees", start: "2027-08-02T15:00:00.000Z", attendees: "nope" }
+          ]
+        });
+      }
+      return jsonResponse({
+        data: {
+          bookings: [
+            { id: 4, startTime: "2027-07-01T15:00:00.000Z", attendees: [{ phone: "555" }] },
+            { nope: true }
+          ]
+        }
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(listCalUpcomingBookings(CONN as never, " A@b.co ")).resolves.toEqual([
+      {
+        eventId: "bk_1",
+        startIso: "2027-06-01T15:00:00.000Z",
+        title: "Intro",
+        attendeeEmail: "a@b.co",
+        attendeePhone: "+1555"
+      },
+      {
+        eventId: "blank-phone",
+        startIso: "2027-08-01T15:00:00.000Z",
+        title: null,
+        attendeeEmail: null,
+        attendeePhone: "555"
+      },
+      {
+        eventId: "weird-attendees",
+        startIso: "2027-08-02T15:00:00.000Z",
+        title: null,
+        attendeeEmail: null,
+        attendeePhone: null
+      }
+    ]);
+    expect(String(fetchMock.mock.calls[0][0])).toContain("attendeeEmail=A%40b.co");
+    await expect(listCalUpcomingBookings(CONN as never, null)).resolves.toEqual([
+      {
+        eventId: "4",
+        startIso: "2027-07-01T15:00:00.000Z",
+        title: null,
+        attendeeEmail: null,
+        attendeePhone: "555"
+      }
+    ]);
+    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({ data: {} })));
+    await expect(listCalUpcomingBookings(CONN as never, "")).resolves.toEqual([]);
   });
 
   it("refreshes an expiring token and marks reconnect on rejection", async () => {

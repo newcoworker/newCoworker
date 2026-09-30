@@ -7,14 +7,17 @@
  * the same approach Acuity uses for phone callers who never gave one.
  */
 import type { CalendarToolResult } from "@/lib/calendar-tools/handlers";
+import { digitsOf, phoneDigitsMatch } from "@/lib/calendar-tools/phone-match";
 import {
   CalApiError,
   cancelCalBooking,
   createCalBooking,
   listCalEventTypes,
   listCalSlotStarts,
+  listCalUpcomingBookings,
   rescheduleCalBooking,
-  selectCalEventType
+  selectCalEventType,
+  type CalListedBooking
 } from "@/lib/cal/client";
 import { getCalConnectionByBusiness } from "@/lib/db/cal-connections";
 
@@ -178,6 +181,83 @@ export async function rescheduleCalAppointment(
   } catch (err) {
     const known = knownFailure(err);
     if (known) return known;
+    throw err;
+  }
+}
+
+function calListedBookingMatches(
+  row: CalListedBooking,
+  ids: { phones: string[]; email: string | null }
+): boolean {
+  const wanted = ids.email?.trim().toLowerCase() ?? "";
+  const theirs = row.attendeeEmail?.trim().toLowerCase() ?? "";
+  if (wanted && theirs === wanted) return true;
+  const phone = digitsOf(row.attendeePhone ?? "");
+  if (!phone) return false;
+  return ids.phones.some((candidate) => phoneDigitsMatch(digitsOf(candidate), phone));
+}
+
+/**
+ * Upcoming Cal.com bookings for one person. Email is asked of Cal.com
+ * first. A miss with a phone falls back to one short unfiltered page,
+ * because a clinic sheet and a Cal.com page often do not share an email.
+ * Transport trouble is `refused` so the caller can fail open.
+ */
+export async function listCalUpcomingForAttendee(
+  businessId: string,
+  ids: { phones: string[]; email: string | null },
+  deps: {
+    getConnection?: typeof getCalConnectionByBusiness;
+    listBookings?: typeof listCalUpcomingBookings;
+    nowMs?: number;
+  } = {}
+): Promise<
+  | {
+      ok: true;
+      bookings: Array<{
+        eventId: string | null;
+        startIso: string;
+        name: string | null;
+        customerEmail: string | null;
+        customerPhone: string | null;
+      }>;
+    }
+  | { ok: false; reason: "not_connected" | "refused" }
+> {
+  const getConnection = deps.getConnection ?? getCalConnectionByBusiness;
+  const listBookings = deps.listBookings ?? listCalUpcomingBookings;
+  const nowMs = deps.nowMs ?? Date.now();
+  const conn = await getConnection(businessId);
+  if (!conn) return { ok: false, reason: "not_connected" };
+  const email = ids.email?.trim() || null;
+  if (!email && ids.phones.length === 0) return { ok: true, bookings: [] };
+
+  const upcoming = async (scopedEmail: string | null) => {
+    const rows = await listBookings(conn, scopedEmail);
+    return rows.filter((row) => {
+      const startMs = Date.parse(row.startIso);
+      return Number.isFinite(startMs) && startMs > nowMs && calListedBookingMatches(row, ids);
+    });
+  };
+
+  try {
+    let matched = await upcoming(email);
+    if (matched.length === 0 && email && ids.phones.length > 0) {
+      matched = await upcoming(null);
+    }
+    matched.sort((a, b) => Date.parse(a.startIso) - Date.parse(b.startIso));
+    return {
+      ok: true,
+      bookings: matched.map((row) => ({
+        eventId: row.eventId,
+        startIso: row.startIso,
+        name: row.title,
+        customerEmail: row.attendeeEmail,
+        customerPhone: row.attendeePhone
+      }))
+    };
+  } catch (err) {
+    if (err instanceof CalApiError) return { ok: false, reason: "refused" };
     throw err;
   }
 }

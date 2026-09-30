@@ -21,8 +21,14 @@
  * Branch on clinic_type: blank or "none" => patient (consumer) script;
  * anything else => clinic-owner partnership script. No upsert_customer, so
  * the contact_created fitness welcome does not also fire. No welcome email
- * here: James already sequences these leads. Call first after 7 minutes;
- * SMS only when the call does not connect. No Cal.com booked detection.
+ * here: James already sequences these leads. Immediate text, then wait 7
+ * minutes for a reply. A clear decline or stop during that wait closes the
+ * run and Quinn does not call. If they phone in during that wait, the
+ * engine already pauses that run for 2 hours before it continues, so this
+ * flow does not add a second sleep. Otherwise she calls. Follow-up texts
+ * continue until they book, clearly decline, or the three-touch sequence
+ * ends. An appointment_booked goal stops the rest. Quinn does not send
+ * email in this flow.
  */
 import type { AiFlowDefinition } from "../../src/lib/ai-flows/schema.ts";
 
@@ -34,9 +40,25 @@ export const BAFITNESS_BOOKING_URL =
 /** Same middle-of-window delay as the live clinic-sheet Quinn call. */
 export const BAFITNESS_FB_CALL_DELAY_MINUTES = 7;
 
-const PATIENT_SMS = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. I tried to reach you about coaching support around your weight-loss goals. You can book a short intro call with Brett here: ${BAFITNESS_BOOKING_URL}`;
+const PATIENT_SMS = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. I tried to reach you about getting better results from your GLP-1 program. You can book a consultation here: ${BAFITNESS_BOOKING_URL} Reply stop if you would rather I close this out.`;
 
-const CLINIC_SMS = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. I tried to reach you about the GLP-1 clinic coaching partnership. You can book a short intro call with Brett here: ${BAFITNESS_BOOKING_URL}`;
+const CLINIC_SMS = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. I tried to reach you about partnering with Coach Brett on GLP-1 lifestyle coaching for your patients. You can book the intro call here: ${BAFITNESS_BOOKING_URL} Reply stop if you would rather I close this out.`;
+
+const PATIENT_NOW = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. You recently requested information about getting better results from your GLP-1 program. I am helping get your consultation scheduled. You can book it here: ${BAFITNESS_BOOKING_URL}`;
+
+const CLINIC_NOW = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. You recently requested information about partnering with Coach Brett to provide GLP-1 lifestyle coaching to your patients. I am helping get your introductory call scheduled. You can book it here: ${BAFITNESS_BOOKING_URL}`;
+
+const PATIENT_NUDGE = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. Your consultation is still open. You can book it here: ${BAFITNESS_BOOKING_URL} Reply stop if you would rather I close this out.`;
+
+const CLINIC_NUDGE = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. Your partnership intro call is still open. You can book it here: ${BAFITNESS_BOOKING_URL} Reply stop if you would rather I close this out.`;
+
+const PATIENT_LAST = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. This is my last note about getting better results from your GLP-1 program. Book here if you want the consultation: ${BAFITNESS_BOOKING_URL} Otherwise I will close this out.`;
+
+const CLINIC_LAST = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. This is my last note about the GLP-1 clinic partnership intro. Book here if you want the call: ${BAFITNESS_BOOKING_URL} Otherwise I will close this out.`;
+
+const PATIENT_SPOKE_SMS = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. Thanks for speaking with me. Your consultation is still open. You can book it here: ${BAFITNESS_BOOKING_URL} Reply stop if you would rather I close this out.`;
+
+const CLINIC_SPOKE_SMS = `Hi {{vars.lead_name.first}}, this is Quinn with Coach Brett. Thanks for speaking with me. Your partnership intro call is still open. You can book it here: ${BAFITNESS_BOOKING_URL} Reply stop if you would rather I close this out.`;
 
 const PATIENT_PERSONA = `You are Quinn, calling on behalf of Coach Brett Douglas at BA Fitness. This call is only for a Facebook / Instagram ad lead who asked about coaching as a patient or consumer. Do not use the clinic-sheet 10-day partner script. Do not treat them as a clinic owner.
 
@@ -45,7 +67,7 @@ They submitted a GLP-1 patient interest form. Your goal is to help them book a s
 Sound warm, human, confident, helpful, brief, and conversational. Do not sound scripted, overly enthusiastic, robotic, pushy, or like a telemarketer.
 
 OPENING
-Start naturally: "Hi {{vars.lead_name.first}}, this is Quinn calling on behalf of Coach Brett Douglas. You recently reached out about coaching support around your weight-loss goals, and I wanted to help you get a short intro call with Brett on the calendar."
+Start naturally: "Hi {{vars.lead_name.first}}, this is Quinn calling on behalf of Coach Brett Douglas. You recently requested information about getting better results from your GLP-1 program. I'm calling on behalf of Coach Brett to help get your consultation scheduled."
 Then: "It'll only take me a minute. Let's find a time that works for you."
 Do not open with "Would you like to schedule?" Offer to book as the normal next step.
 
@@ -66,7 +88,7 @@ If a field is empty or "none", do not invent one and do not dwell on it.
 QUESTIONS
 "What is this for?" Say: "Brett coaches people on the lifestyle side of weight loss, nutrition, exercise, habits, accountability, and staying consistent. The first step is a short intro call so he can learn what you're working on and whether it's a fit."
 "Is this free?" Say: "The intro call is complimentary. If you decide to continue after that, Brett can walk you through the options on that call." Do not invent package prices unless they are already approved for you to share. If they press hard on price, say Brett covers that on the intro call and offer times.
-"I'll book it later." Say: "Absolutely. Since I already have the calendar open, it'll probably be easier if I just grab a time for you now. Do mornings or afternoons usually work better?" If they still want to book themselves, give the link and do not pressure them.
+"I'll book it later." Do not treat that as finished. Say: "Absolutely. Since I already have the calendar open, it'll probably be easier if I just grab a time for you now. Do mornings or afternoons usually work better?" If they still want to book themselves, give the link and say you will check back. A clear "not interested" or "stop contacting me" is a decline: thank them and say you will close it out.
 "I'm busy right now." Say: "No problem at all. I only need about 30 seconds to get you scheduled. Is earlier or later in the day normally better for you?" If they truly cannot talk, make sure they have the booking link.
 "I have questions about my medication." Do not give medical advice. Say: "Brett helps with the lifestyle, nutrition, exercise, and coaching side. Medication-specific questions should go to your clinic or medical provider." You may still book the intro call.
 "I'm having side effects." Do not diagnose or recommend dose changes. Say they should contact their clinic or medical provider. If symptoms sound severe, tell them to seek urgent medical care.
@@ -104,7 +126,7 @@ They submitted a clinic partnership form. Your goal is to help them book a short
 Sound warm, human, confident, helpful, brief, and conversational. Do not sound scripted, overly enthusiastic, robotic, pushy, or like a telemarketer.
 
 OPENING
-Start naturally: "Hi {{vars.lead_name.first}}, this is Quinn calling on behalf of Coach Brett Douglas. You recently reached out about a GLP-1 clinic coaching partnership, and I wanted to help you get a short intro call with Brett on the calendar."
+Start naturally: "Hi {{vars.lead_name.first}}, this is Quinn calling on behalf of Coach Brett Douglas. You recently requested information about partnering with Coach Brett to provide GLP-1 lifestyle coaching to your patients. I'm helping Brett get your introductory call scheduled."
 Then: "It'll only take me a minute. Let's find a time that works for you."
 
 BOOKING
@@ -126,7 +148,7 @@ QUESTIONS
 "What is this for?" Say: "Brett partners with clinics so their patients get lifestyle coaching, nutrition, exercise, habits, and accountability alongside the medical side of weight loss. The first step is a short intro call with him to see if the partnership is a fit."
 "What do you offer clinics?" Say: "Brett provides the coaching layer for patients, while the clinic keeps the medical care. He'll cover how the partnership works on the intro call." Do not invent pricing, revenue splits, or contracts.
 "Is this free for clinics / patients?" Say: "Brett will walk you through how the partnership is structured on the intro call. I don't want to give you the wrong commercial details."
-"I'll book it later." Say: "Absolutely. Since I already have the calendar open, it'll probably be easier if I just grab a time for you now. Do mornings or afternoons usually work better?" If they still want to book themselves, give the link and do not pressure them.
+"I'll book it later." Do not treat that as finished. Say: "Absolutely. Since I already have the calendar open, it'll probably be easier if I just grab a time for you now. Do mornings or afternoons usually work better?" If they still want to book themselves, give the link and say you will check back. A clear "not interested" or "stop contacting me" is a decline: thank them and say you will close it out.
 "I'm busy right now." Say: "No problem at all. I only need about 30 seconds to get you scheduled. Is earlier or later in the day normally better for you?"
 "Is this a sales call?" Say: "I'm calling to help you get your intro conversation with Brett scheduled about the clinic partnership you asked about."
 
@@ -209,18 +231,37 @@ function placeCall(
   };
 }
 
+function quietHours() {
+  return { timezone: "America/New_York", noSendAfter: "21:00", resumeAt: "09:00" };
+}
+
 function followUpSms(
   id: string,
   body: string,
-  outcome: "no_answer" | "not_placed" | "failed"
+  outcome: "no_answer" | "not_placed" | "failed" | "answered" | "transferred"
 ) {
   return {
     id,
     type: "send_sms" as const,
     to: "{{vars.lead_phone}}",
     body,
+    quietHours: quietHours(),
     when: { var: "call_outcome" as const, equals: outcome }
   };
+}
+
+function categories() {
+  return [
+    {
+      value: "declined",
+      description: "They do not want the call, asked to stop, or said they are not interested."
+    },
+    {
+      value: "still_open",
+      description:
+        "They did not refuse. Booking later, a question, an unclear reply, or the exact text no_reply all count as still open."
+    }
+  ];
 }
 
 function callThenText(
@@ -228,15 +269,176 @@ function callThenText(
   persona: string,
   context: string,
   voicemail: string,
-  smsBody: string
+  firstBody: string,
+  missedBody: string,
+  spokeBody: string,
+  nudgeBody: string,
+  lastBody: string
 ) {
+  const q = quietHours();
+  const stillOpen = { var: `${prefix}_intent_2` as const, notEquals: "declined" };
   return [
+    {
+      id: `${prefix}_now`,
+      type: "send_sms" as const,
+      to: "{{vars.lead_phone}}",
+      body: firstBody,
+      quietHours: q
+    },
+    {
+      id: `${prefix}_pre_wait`,
+      type: "wait_for_reply" as const,
+      phoneVar: "lead_phone",
+      saveAs: `${prefix}_pre_reply`,
+      timeoutMinutes: BAFITNESS_FB_CALL_DELAY_MINUTES
+    },
+    {
+      id: `${prefix}_pre_classify`,
+      type: "classify" as const,
+      textVar: `${prefix}_pre_reply`,
+      question: "Did this person clearly decline, or ask us to stop contacting them?",
+      categories: categories(),
+      saveAs: `${prefix}_pre_intent`,
+      when: { var: `${prefix}_pre_reply`, notEquals: "no_reply" }
+    },
+    {
+      id: `${prefix}_pre_gate`,
+      type: "branch" as const,
+      question: "Did they decline before the call?",
+      branches: [
+        {
+          id: `${prefix}_pre_arm_declined`,
+          label: "Declined before the call",
+          condition: { var: `${prefix}_pre_intent`, equals: "declined" },
+          steps: [
+            {
+              id: `${prefix}_pre_closed`,
+              type: "notify_owner" as const,
+              message:
+                "Closed before the call, they declined. Name: {{vars.lead_name}}. Phone: {{vars.lead_phone}}. Clinic type: {{vars.clinic_type}}."
+            }
+          ]
+        }
+      ],
+      else: [
     placeCall(`${prefix}_call`, persona, context, voicemail),
-    followUpSms(`${prefix}_sms_no_answer`, smsBody, "no_answer"),
-    followUpSms(`${prefix}_sms_not_placed`, smsBody, "not_placed"),
-    followUpSms(`${prefix}_sms_failed`, smsBody, "failed")
+    followUpSms(`${prefix}_sms_no_answer`, missedBody, "no_answer"),
+    followUpSms(`${prefix}_sms_not_placed`, missedBody, "not_placed"),
+    followUpSms(`${prefix}_sms_failed`, missedBody, "failed"),
+    followUpSms(`${prefix}_sms_answered`, spokeBody, "answered"),
+    followUpSms(`${prefix}_sms_transferred`, spokeBody, "transferred"),
+    {
+      id: `${prefix}_r1_wait`,
+      type: "wait_for_reply" as const,
+      phoneVar: "lead_phone",
+      saveAs: `${prefix}_reply_1`,
+      timeoutMinutes: 1440
+    },
+    {
+      id: `${prefix}_r1_classify`,
+      type: "classify" as const,
+      textVar: `${prefix}_reply_1`,
+      question: "Did this person clearly decline, or ask us to stop contacting them?",
+      categories: categories(),
+      saveAs: `${prefix}_intent_1`,
+      when: { var: `${prefix}_reply_1`, notEquals: "no_reply" }
+    },
+    {
+      id: `${prefix}_r1_gate`,
+      type: "branch" as const,
+      question: "Did they decline?",
+      branches: [
+        {
+          id: `${prefix}_r1_arm_declined`,
+          label: "Declined",
+          condition: { var: `${prefix}_intent_1`, equals: "declined" },
+          steps: [
+            {
+              id: `${prefix}_r1_closed`,
+              type: "notify_owner" as const,
+              message:
+                "Closed, they declined. Name: {{vars.lead_name}}. Phone: {{vars.lead_phone}}. Clinic type: {{vars.clinic_type}}."
+            }
+          ]
+        }
+      ],
+      else: [
+        {
+          id: `${prefix}_nudge`,
+          type: "send_sms" as const,
+          to: "{{vars.lead_phone}}",
+          body: nudgeBody,
+          quietHours: q
+        },
+        {
+          id: `${prefix}_r2_wait`,
+          type: "wait_for_reply" as const,
+          phoneVar: "lead_phone",
+          saveAs: `${prefix}_reply_2`,
+          timeoutMinutes: 2880
+        },
+        {
+          id: `${prefix}_r2_classify`,
+          type: "classify" as const,
+          textVar: `${prefix}_reply_2`,
+          question: "Did this person clearly decline, or ask us to stop contacting them?",
+          categories: categories(),
+          saveAs: `${prefix}_intent_2`,
+          when: { var: `${prefix}_reply_2`, notEquals: "no_reply" }
+        },
+        {
+          id: `${prefix}_r2_closed`,
+          type: "notify_owner" as const,
+          when: { var: `${prefix}_intent_2`, equals: "declined" },
+          message:
+            "Closed, they declined. Name: {{vars.lead_name}}. Phone: {{vars.lead_phone}}. Clinic type: {{vars.clinic_type}}."
+        },
+        {
+          id: `${prefix}_last`,
+          type: "send_sms" as const,
+          to: "{{vars.lead_phone}}",
+          body: lastBody,
+          quietHours: q,
+          when: stillOpen
+        },
+        {
+          id: `${prefix}_r3_wait`,
+          type: "wait_for_reply" as const,
+          phoneVar: "lead_phone",
+          saveAs: `${prefix}_reply_3`,
+          timeoutMinutes: 2880,
+          when: stillOpen
+        },
+        {
+          id: `${prefix}_r3_classify`,
+          type: "classify" as const,
+          textVar: `${prefix}_reply_3`,
+          question: "Did this person clearly decline, or ask us to stop contacting them?",
+          categories: categories(),
+          saveAs: `${prefix}_intent_3`,
+          when: stillOpen
+        },
+        {
+          id: `${prefix}_r3_closed`,
+          type: "notify_owner" as const,
+          when: { var: `${prefix}_intent_3`, equals: "declined" },
+          message:
+            "Closed, they declined. Name: {{vars.lead_name}}. Phone: {{vars.lead_phone}}. Clinic type: {{vars.clinic_type}}."
+        },
+        {
+          id: `${prefix}_exhausted`,
+          type: "notify_owner" as const,
+          when: { var: `${prefix}_intent_3`, equals: "still_open" },
+          message:
+            "Follow-up finished without a booking. Name: {{vars.lead_name}}. Phone: {{vars.lead_phone}}. Clinic type: {{vars.clinic_type}}."
+        }
+      ]
+    }
+      ]
+    }
   ];
 }
+
 
 export function buildBafitnessFbLeadCallsDefinition(): AiFlowDefinition {
   return {
@@ -286,7 +488,6 @@ export function buildBafitnessFbLeadCallsDefinition(): AiFlowDefinition {
           }
         ]
       },
-      { id: "s_wait", type: "sleep", minutes: BAFITNESS_FB_CALL_DELAY_MINUTES },
       {
         id: "s_kind",
         type: "branch",
@@ -301,7 +502,11 @@ export function buildBafitnessFbLeadCallsDefinition(): AiFlowDefinition {
               PATIENT_PERSONA,
               PATIENT_CONTEXT,
               PATIENT_VM,
-              PATIENT_SMS
+              PATIENT_NOW,
+              PATIENT_SMS,
+              PATIENT_SPOKE_SMS,
+              PATIENT_NUDGE,
+              PATIENT_LAST
             )
           },
           {
@@ -313,7 +518,11 @@ export function buildBafitnessFbLeadCallsDefinition(): AiFlowDefinition {
               PATIENT_PERSONA,
               PATIENT_CONTEXT,
               PATIENT_VM,
-              PATIENT_SMS
+              PATIENT_NOW,
+              PATIENT_SMS,
+              PATIENT_SPOKE_SMS,
+              PATIENT_NUDGE,
+              PATIENT_LAST
             )
           }
         ],
@@ -322,8 +531,18 @@ export function buildBafitnessFbLeadCallsDefinition(): AiFlowDefinition {
           CLINIC_PERSONA,
           CLINIC_CONTEXT,
           CLINIC_VM,
-          CLINIC_SMS
+          CLINIC_NOW,
+          CLINIC_SMS,
+          CLINIC_SPOKE_SMS,
+          CLINIC_NUDGE,
+          CLINIC_LAST
         )
+      },
+      {
+        id: "s_booked",
+        type: "goal",
+        label: "Intro call booked",
+        events: [{ kind: "appointment_booked" }]
       }
     ]
   };

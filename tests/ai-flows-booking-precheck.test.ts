@@ -859,3 +859,47 @@ describe("bookingPrecheckForRun Acuity arm", () => {
     expect(d.fireGoals).not.toHaveBeenCalled();
   });
 });
+
+describe("bookingPrecheckForRun Cal.com arm", () => {
+  const CAL_CONN = { provider: "cal" as const, providerConfigKey: "cal", connectionId: "cal-1" };
+
+  it("books on an email match and fails open when Cal.com refuses", async () => {
+    const d = deps({
+      resolveConnection: vi.fn().mockResolvedValue(CAL_CONN),
+      listCalUpcoming: vi.fn().mockResolvedValue({
+        ok: true,
+        bookings: [
+          {
+            eventId: "bk_1",
+            startIso: new Date(Date.now() + 60 * 60_000).toISOString(),
+            name: "Intro",
+            customerEmail: "tim@trustyourtalent.ca",
+            customerPhone: null
+          }
+        ]
+      })
+    });
+    expect(await bookingPrecheckForRun(BIZ, RUN, d, stdDb())).toEqual({
+      booked: true,
+      jumpedRuns: 1,
+      reason: "booked"
+    });
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({ message: expect.stringContaining("Cal.com") })
+    );
+    const refused = deps({
+      resolveConnection: vi.fn().mockResolvedValue(CAL_CONN),
+      listCalUpcoming: vi.fn().mockResolvedValue({ ok: false, reason: "not_connected" })
+    });
+    expect(await bookingPrecheckForRun(BIZ, RUN, refused, stdDb())).toMatchObject({
+      reason: "cal_refused"
+    });
+    const thrown = deps({
+      resolveConnection: vi.fn().mockResolvedValue(CAL_CONN),
+      listCalUpcoming: vi.fn().mockRejectedValue(new Error("cal down"))
+    });
+    expect(await bookingPrecheckForRun(BIZ, RUN, thrown, stdDb())).toMatchObject({
+      reason: "cal_refused"
+    });
+  });
+});
