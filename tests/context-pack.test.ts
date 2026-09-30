@@ -127,9 +127,9 @@ describe("extractUserQuery", () => {
 describe("extractPrNumbers", () => {
   it("collects unique PR numbers from full pull URLs, sorted", () => {
     const transcript = [
-      "merged https://github.com/brianlane/newCoworker/pull/939",
-      "see https://github.com/brianlane/newCoworker/pull/934 and /pull/939 again",
-      "https://github.com/brianlane/newCoworker/pull/934"
+      "merged https://github.com/newcoworker/newCoworker/pull/939",
+      "see https://github.com/newcoworker/newCoworker/pull/934 and /pull/939 again",
+      "https://github.com/newcoworker/newCoworker/pull/934"
     ].join("\n");
     expect(extractPrNumbers(transcript)).toEqual([934, 939]);
   });

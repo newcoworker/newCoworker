@@ -738,7 +738,7 @@ export function buildDefaultPostInstallScript(opts?: {
    */
   authorizedSshPublicKey?: string | null;
 }): string {
-  const repoUrl = opts?.repoUrl ?? "https://github.com/brianlane/newCoworker.git";
+  const repoUrl = opts?.repoUrl ?? "https://github.com/newcoworker/newCoworker.git";
   const repoRef = opts?.repoRef ?? "main";
   const tier = opts?.tier ?? "standard";
   const vpsSize = resolveVpsSize(tier, opts?.vpsSize);

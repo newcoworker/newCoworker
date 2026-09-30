@@ -2222,7 +2222,7 @@ report_progress 95 "business_online_patch" "Business status set to online in Sup
 # ------------------------------------------------------------------
 VOICE_BRIDGE_SRC="${VOICE_BRIDGE_SRC:-/opt/newcoworker-repo/vps/voice-bridge}"
 VOICE_BRIDGE_DEST="/opt/voice-bridge"
-NEWCOWORKER_REPO_URL="${NEWCOWORKER_REPO_URL:-https://github.com/brianlane/newCoworker.git}"
+NEWCOWORKER_REPO_URL="${NEWCOWORKER_REPO_URL:-https://github.com/newcoworker/newCoworker.git}"
 NEWCOWORKER_REPO_REF="${NEWCOWORKER_REPO_REF:-main}"
 NEWCOWORKER_REPO_PATH="${NEWCOWORKER_REPO_PATH:-/opt/newcoworker-repo}"
 

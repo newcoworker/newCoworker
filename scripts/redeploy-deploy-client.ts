@@ -201,7 +201,7 @@ function buildRedeployCommand(ref: string, envPrefix: string): string {
   return `set -euo pipefail
 NEWCOWORKER_REPO_PATH="/opt/newcoworker-repo"
 NEWCOWORKER_REPO_REF='${ref}'
-NEWCOWORKER_REPO_URL="https://github.com/brianlane/newCoworker.git"
+NEWCOWORKER_REPO_URL="https://github.com/newcoworker/newCoworker.git"
 
 echo "[redeploy-deploy-client] refreshing repo at \${NEWCOWORKER_REPO_PATH} (ref=\${NEWCOWORKER_REPO_REF})"
 if [[ -d "\${NEWCOWORKER_REPO_PATH}/.git" ]]; then
