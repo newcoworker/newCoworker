@@ -23,6 +23,7 @@ const resumeStale = vi.fn();
 const claim = vi.fn();
 const settle = vi.fn();
 const loadTarget = vi.fn();
+const markNeedsCheck = vi.fn();
 
 vi.mock("@/lib/db/auto-reload", () => ({
   listAutoReloadCandidates: (...a: unknown[]) => listCandidates(...a),
@@ -30,7 +31,8 @@ vi.mock("@/lib/db/auto-reload", () => ({
   resumeStaleAutoReload: (...a: unknown[]) => resumeStale(...a),
   claimAutoReload: (...a: unknown[]) => claim(...a),
   settleAutoReload: (...a: unknown[]) => settle(...a),
-  loadUsagePackReloadTarget: (...a: unknown[]) => loadTarget(...a)
+  loadUsagePackReloadTarget: (...a: unknown[]) => loadTarget(...a),
+  markAutoReloadNeedsCheck: (...a: unknown[]) => markNeedsCheck(...a)
 }));
 
 const voiceSnapshot = vi.fn();
@@ -126,6 +128,7 @@ beforeEach(() => {
 
   vi.mocked(createSupabaseServiceClient).mockResolvedValue({ rpc } as never);
   loadTarget.mockResolvedValue(null);
+  markNeedsCheck.mockResolvedValue(undefined);
   resumeStale.mockResolvedValue({ ok: false, reason: "none" });
   claim.mockResolvedValue({ ok: true, eventId: 42, attemptKey: "biz-1:sms:9" });
   settle.mockResolvedValue({ ok: true, disabled: false });
@@ -533,6 +536,31 @@ describe("one tenant cannot stall the batch", () => {
       { businessId: "biz-bad", category: "sms", message: "db blew up" }
     ]);
     expect(res.charged).toBe(1);
+    // The fast query clears needs_check_at before it returns the row. Put
+    // the rule back, or the next minute's empty tick records ok and the
+    // watchdog's latest row hides this tenant.
+    expect(markNeedsCheck).toHaveBeenCalledWith("biz-bad", "sms", expect.anything());
+    expect(markNeedsCheck).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the original error when requeueing the rule fails", async () => {
+    listCandidates.mockResolvedValue([candidate()]);
+    resumeStale.mockRejectedValue(new Error("db blew up"));
+    markNeedsCheck.mockRejectedValue(new Error("stamp down"));
+    const res = await sweepUsagePackAutoReloads(deps());
+    expect(res.errors).toEqual([
+      { businessId: "biz-1", category: "sms", message: "db blew up" }
+    ]);
+  });
+
+  it("keeps the original error when requeueing throws a non-Error", async () => {
+    listCandidates.mockResolvedValue([candidate()]);
+    resumeStale.mockRejectedValue(new Error("db blew up"));
+    markNeedsCheck.mockRejectedValue("stamp down");
+    const res = await sweepUsagePackAutoReloads(deps());
+    expect(res.errors).toEqual([
+      { businessId: "biz-1", category: "sms", message: "db blew up" }
+    ]);
   });
 
   it("records a non-Error throw", async () => {

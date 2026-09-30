@@ -352,6 +352,28 @@ export async function listFlaggedAutoReloadCandidates(
   return mapCandidates(data);
 }
 
+/**
+ * Put a rule back on the fast queue.
+ *
+ * The flagged candidate RPC clears `needs_check_at` when it returns the row,
+ * before the sweep has charged or even claimed. A throw after that clear
+ * used to drop the tenant until the 15 minute rescan, and the next empty
+ * fast tick recorded a healthy run over the crash. Stamping again makes the
+ * following minute hit the same rule.
+ */
+export async function markAutoReloadNeedsCheck(
+  businessId: string,
+  category: AutoReloadCategory,
+  db?: SupabaseClient
+): Promise<void> {
+  const supabase = await client(db);
+  const { error } = await supabase.rpc("usage_pack_auto_reload_mark_needs_check", {
+    p_business_id: businessId,
+    p_category: category
+  });
+  if (error) throw new Error(`markAutoReloadNeedsCheck: ${error.message}`);
+}
+
 export async function listAutoReloadCandidates(
   limit: number,
   db?: SupabaseClient

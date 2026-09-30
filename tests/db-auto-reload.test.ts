@@ -11,6 +11,7 @@ import {
   listAutoReloadCandidates,
   listFlaggedAutoReloadCandidates,
   loadUsagePackReloadTarget,
+  markAutoReloadNeedsCheck,
   reenableAutoReloadAfterCardAuthorized,
   listAutoReloadEvents,
   listAutoReloadRules,
@@ -450,6 +451,24 @@ describe("listFlaggedAutoReloadCandidates", () => {
     const bad = fakeDb([{ data: null, error: { message: "rpc down" } }]);
     await expect(listFlaggedAutoReloadCandidates(50, bad.client)).rejects.toThrow(
       /listFlaggedAutoReloadCandidates: rpc down/
+    );
+  });
+});
+
+describe("markAutoReloadNeedsCheck", () => {
+  it("stamps the rule the fast sweep already cleared", async () => {
+    const { client, calls } = fakeDb([{ data: null, error: null }]);
+    await markAutoReloadNeedsCheck("biz-1", "sms", client);
+    expect(calls.find((c) => c.method === "rpc")!.args).toEqual([
+      "usage_pack_auto_reload_mark_needs_check",
+      { p_business_id: "biz-1", p_category: "sms" }
+    ]);
+  });
+
+  it("throws when the stamp RPC fails", async () => {
+    const bad = fakeDb([{ data: null, error: { message: "rpc down" } }]);
+    await expect(markAutoReloadNeedsCheck("biz-1", "sms", bad.client)).rejects.toThrow(
+      /markAutoReloadNeedsCheck: rpc down/
     );
   });
 });

@@ -29,6 +29,7 @@ import {
   listAutoReloadCandidates,
   listFlaggedAutoReloadCandidates,
   loadUsagePackReloadTarget,
+  markAutoReloadNeedsCheck,
   resumeStaleAutoReload,
   settleAutoReload,
   type AutoReloadCandidate
@@ -364,6 +365,18 @@ export async function sweepUsagePackAutoReloads(
             category: candidate.category,
             error: err instanceof Error ? err.message : String(err)
           });
+          // The fast query already cleared this rule's stamp. Put it back so
+          // the next minute fails again instead of recording an empty ok.
+          // A failure to requeue must not replace the original error.
+          try {
+            await markAutoReloadNeedsCheck(candidate.businessId, candidate.category, db);
+          } catch (markErr) {
+            logger.error("auto_reload: could not requeue a failed candidate", {
+              businessId: candidate.businessId,
+              category: candidate.category,
+              error: markErr instanceof Error ? markErr.message : String(markErr)
+            });
+          }
         }
       })
     );

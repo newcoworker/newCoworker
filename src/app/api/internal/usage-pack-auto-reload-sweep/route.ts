@@ -39,11 +39,17 @@ async function runSweep(request: Request): Promise<Response> {
     const durationMs = Date.now() - startedAt;
     logger.info("usage-pack-auto-reload-sweep: summary", { ...result, mode, durationMs });
     // A per-tenant throw used to come back HTTP 200 with ok:true and an
-    // errors array. The watchdog only looks at the latest run, and it does
-    // not mark that shape ACTION REQUIRED, so a bug that failed every tick
-    // for a day disappeared the moment one later tick succeeded. Failing the
-    // response keeps the latest run a crash until the cause is gone. The
-    // claim is idempotent, so the bridge retrying this 500 cannot double-charge.
+    // errors array. That shape is not ACTION REQUIRED, and the watchdog
+    // only reads the latest row. Flagged and full scans share this sweep
+    // name, and the fast query clears its stamp before the work runs, so
+    // the next minute's empty tick used to record ok over the crash.
+    // Failing here writes ok:false. The sweep also puts the rule back on
+    // the fast queue, so the next minute hits the same tenant until the
+    // throw stops. A throw after the claim is in flight, and the fast
+    // query skips that row, so a later tick can still record ok. The
+    // watchdog treats a not-ok run inside this sweep's gap as failed
+    // even when the newest row is ok. The claim is idempotent, so a
+    // later tick cannot double-charge.
     if (result.errors.length > 0) {
       const first = result.errors[0];
       return errorResponse(
