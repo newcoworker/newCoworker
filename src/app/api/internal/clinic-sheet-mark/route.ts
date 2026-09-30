@@ -32,7 +32,7 @@ export async function POST(request: Request): Promise<Response> {
     const mark = body?.mark;
     const markOk = typeof mark === "string" && MARKS.has(mark as ClinicSheetMark);
     if (!spreadsheetId || sheetGid === null || sheetRow === null || sheetRow < 2 || !markOk) {
-      return errorResponse("BAD_REQUEST", "Clinic sheet mark needs a spreadsheet, gid, row, and mark", 400);
+      return errorResponse("VALIDATION_ERROR", "Clinic sheet mark needs a spreadsheet, gid, row, and mark", 400);
     }
     const key = clinicSheetsKeyFromEnv(process.env.CLINIC_SHEETS_SA_KEY_JSON);
     if (!key) {
@@ -46,7 +46,7 @@ export async function POST(request: Request): Promise<Response> {
       mark: mark as ClinicSheetMark
     });
     if (!result.ok) {
-      return errorResponse("SHEET_MARK_FAILED", result.reason, 502);
+      return errorResponse("INTERNAL_SERVER_ERROR", result.reason, 502);
     }
     return successResponse({ wrote: result.wrote, reason: result.reason ?? null });
   } catch (err) {

@@ -76,7 +76,10 @@ describe("postClinicSheetMark", () => {
       body: { spreadsheetId: "s", sheetGid: 1, sheetRow: 2, mark: "called" },
       fetchImpl: ok
     });
-    expect(String(ok.mock.calls[0]?.[0])).toBe("https://app.example/api/internal/clinic-sheet-mark");
+    expect(ok).toHaveBeenCalledWith(
+      "https://app.example/api/internal/clinic-sheet-mark",
+      expect.objectContaining({ method: "POST" })
+    );
 
     const denied = vi.fn(async () => new Response("no", { status: 502 }));
     await postClinicSheetMark({
