@@ -31,6 +31,7 @@ import {
   type TodoStatusFilter
 } from "@/lib/todos/core";
 import type { TodoWithRefs } from "@/lib/todos/db";
+import { TASKS_VIEW_WINDOW_CLASS } from "@/components/dashboard/tasks-view-window";
 
 type ApiEnvelope<T> = { ok: boolean; data?: T; error?: { message?: string } };
 
@@ -412,7 +413,9 @@ export function TodosPanel({
       )}
 
       {list !== null && list.rows.length > 0 && (
-        <div className="divide-y divide-parchment/10 overflow-hidden rounded-lg border border-parchment/10 bg-parchment/5">
+        <div
+          className={`${TASKS_VIEW_WINDOW_CLASS} divide-y divide-parchment/10 rounded-lg border border-parchment/10 bg-parchment/5`}
+        >
           {list.rows.map((todo) => {
             const overdue = isTodoOverdue(todo);
             const assignee = todo.assigneeEmployeeId

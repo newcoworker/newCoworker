@@ -11,6 +11,7 @@ import {
   fromDisplayUnits,
   isAutoReloadCategory,
   isBelowThreshold,
+  autoReloadPackDisplayLabel,
   resolveAutoReloadPack,
   toDisplayUnits,
   validateAutoReload,
@@ -97,6 +98,49 @@ describe("resolveAutoReloadPack", () => {
     expect(resolveAutoReloadPack("voice", "min_30")).toBeNull();
     expect(resolveAutoReloadPack("sms", "texts_500")).toBeNull();
     expect(resolveAutoReloadPack("chat", "usd_5")).toBeNull();
+  });
+});
+
+describe("autoReloadPackDisplayLabel", () => {
+  it("names the pack the way the billing buttons do, not by its id", () => {
+    expect(autoReloadPackDisplayLabel("sms", "texts_500")).toBe("500 texts");
+    expect(autoReloadPackDisplayLabel("sms", "texts_2000")).toBe("2,000 texts");
+    expect(autoReloadPackDisplayLabel("sms", "texts_10000")).toBe("10,000 texts");
+    expect(autoReloadPackDisplayLabel("voice", "min_30")).toBe("30 minutes");
+    expect(autoReloadPackDisplayLabel("voice", "min_120")).toBe("120 minutes");
+    expect(autoReloadPackDisplayLabel("voice", "min_600")).toBe("600 minutes");
+    expect(autoReloadPackDisplayLabel("chat", "usd_5")).toBe("$5 AI credit");
+    expect(autoReloadPackDisplayLabel("chat", "usd_10")).toBe("$10 AI credit");
+    expect(autoReloadPackDisplayLabel("chat", "usd_25")).toBe("$25 AI credit");
+  });
+
+  it("matches the purchasable pack label so the two cannot drift", () => {
+    expect(autoReloadPackDisplayLabel("sms", "texts_500")).toBe(
+      resolveAutoReloadPack("sms", "texts_500")?.label
+    );
+    expect(autoReloadPackDisplayLabel("voice", "min_30")).toBe(
+      resolveAutoReloadPack("voice", "min_30")?.label
+    );
+    expect(autoReloadPackDisplayLabel("chat", "usd_5")).toBe(
+      resolveAutoReloadPack("chat", "usd_5")?.label
+    );
+  });
+
+  it("still names a pack after its Stripe price is removed", () => {
+    delete process.env.STRIPE_SMS_BONUS_500_PRICE_ID;
+    delete process.env.STRIPE_VOICE_BONUS_30MIN_PRICE_ID;
+    delete process.env.STRIPE_CHAT_CREDIT_5USD_PRICE_ID;
+    expect(resolveAutoReloadPack("sms", "texts_500")).toBeNull();
+    expect(autoReloadPackDisplayLabel("sms", "  texts_500  ")).toBe("500 texts");
+    expect(autoReloadPackDisplayLabel("voice", "min_30")).toBe("30 minutes");
+    expect(autoReloadPackDisplayLabel("chat", "usd_5")).toBe("$5 AI credit");
+  });
+
+  it("returns null for a blank or unknown id so the page never prints the raw id", () => {
+    expect(autoReloadPackDisplayLabel("sms", "   ")).toBeNull();
+    expect(autoReloadPackDisplayLabel("sms", "texts_7")).toBeNull();
+    expect(autoReloadPackDisplayLabel("voice", "min_9")).toBeNull();
+    expect(autoReloadPackDisplayLabel("chat", "usd_3")).toBeNull();
   });
 });
 

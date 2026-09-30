@@ -3,9 +3,10 @@ import { parseAiFlowDefinition } from "@/lib/ai-flows/schema";
 import { evaluateTriggerConditions } from "@/lib/ai-flows/trigger-eval";
 import { BRANCH_ELSE_ARM, chooseBranchArm } from "../supabase/functions/_shared/ai_flows/branching";
 import {
-  BAFITNESS_BOOKING_URL,
+  BAFITNESS_CLINIC_OWNER_BOOKING_URL,
   BAFITNESS_FB_CALL_DELAY_MINUTES,
   BAFITNESS_FB_SOURCE,
+  BAFITNESS_PATIENT_BOOKING_URL,
   buildBafitnessFbLeadCallsDefinition
 } from "../scripts/oneshot/bafitness-fb-lead-calls-definition";
 
@@ -55,7 +56,9 @@ describe("BA Fitness FB Patient + Clinic Quinn call", () => {
   it("does not create a contact, uses Quinn, and has no em dash", () => {
     const raw = JSON.stringify(def);
     expect(raw).not.toContain("upsert_customer");
-    expect(raw).toContain(BAFITNESS_BOOKING_URL);
+    expect(raw).toContain(BAFITNESS_PATIENT_BOOKING_URL);
+    expect(raw).toContain(BAFITNESS_CLINIC_OWNER_BOOKING_URL);
+    expect(raw).not.toContain("intro-to-10-day-wellness-coaching");
     expect(raw).toContain("Quinn");
     expect(raw).not.toContain("\u2014");
     expect(raw.toLowerCase()).not.toContain("enquiry");
@@ -112,6 +115,8 @@ describe("BA Fitness FB Patient + Clinic Quinn call", () => {
       expect(persona).toContain("patient or consumer");
       expect(persona).toContain("better results from your GLP-1 program");
       expect(steps[0]).toMatchObject({ type: "send_sms" });
+      expect(JSON.stringify(steps)).toContain(BAFITNESS_PATIENT_BOOKING_URL);
+      expect(JSON.stringify(steps)).not.toContain(BAFITNESS_CLINIC_OWNER_BOOKING_URL);
       expect(persona).not.toContain("clinic Google Sheet 10-day patient script");
     }
   });
@@ -124,6 +129,8 @@ describe("BA Fitness FB Patient + Clinic Quinn call", () => {
     expect(persona).toContain("clinic owner");
     expect(persona).toContain("GLP-1 lifestyle coaching to your patients");
     expect(steps[0]).toMatchObject({ type: "send_sms" });
+    expect(JSON.stringify(steps)).toContain(BAFITNESS_CLINIC_OWNER_BOOKING_URL);
+    expect(JSON.stringify(steps)).not.toContain(BAFITNESS_PATIENT_BOOKING_URL);
     expect(JSON.stringify(steps)).toContain("Reply stop");
     expect(def.steps.at(-1)).toMatchObject({
       type: "goal",

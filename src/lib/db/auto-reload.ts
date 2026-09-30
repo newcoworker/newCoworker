@@ -352,6 +352,28 @@ export async function listFlaggedAutoReloadCandidates(
   return mapCandidates(data);
 }
 
+/**
+ * Put a rule back on the fast queue.
+ *
+ * The flagged candidate RPC clears `needs_check_at` when it returns the row,
+ * before the sweep has charged or even claimed. A throw after that clear
+ * used to drop the tenant until the 15 minute rescan, and the next empty
+ * fast tick recorded a healthy run over the crash. Stamping again makes the
+ * following minute hit the same rule.
+ */
+export async function markAutoReloadNeedsCheck(
+  businessId: string,
+  category: AutoReloadCategory,
+  db?: SupabaseClient
+): Promise<void> {
+  const supabase = await client(db);
+  const { error } = await supabase.rpc("usage_pack_auto_reload_mark_needs_check", {
+    p_business_id: businessId,
+    p_category: category
+  });
+  if (error) throw new Error(`markAutoReloadNeedsCheck: ${error.message}`);
+}
+
 export async function listAutoReloadCandidates(
   limit: number,
   db?: SupabaseClient
@@ -389,6 +411,23 @@ export type AutoReloadClaimResult =
   | { ok: true; eventId: number; attemptKey: string }
   | { ok: false; reason: string };
 
+/**
+ * Whole units for the claim snapshot.
+ *
+ * SMS remaining balance is weighted, so it is often a fraction (5.4 text
+ * units). The claim column is bigint. Sending the fraction makes the
+ * database reject the call (`invalid input syntax for type bigint`) and the pack is
+ * never bought. Flooring records 5.4 as 5, which is the conservative
+ * snapshot. The SQL function also accepts numeric and floors, so either
+ * side surviving a deploy is enough.
+ */
+function wholeBalanceUnits(value: number): number {
+  if (!Number.isFinite(value)) {
+    throw new Error("claimAutoReload: balance is not a finite number");
+  }
+  return Math.max(0, Math.floor(value));
+}
+
 export async function claimAutoReload(
   params: {
     businessId: string;
@@ -408,7 +447,7 @@ export async function claimAutoReload(
     p_category: params.category,
     p_pack_id: params.packId,
     p_amount_cents: params.amountCents,
-    p_balance_units: params.balanceUnits,
+    p_balance_units: wholeBalanceUnits(params.balanceUnits),
     p_threshold_units: params.thresholdUnits,
     p_platform_max_cents: params.platformMaxCents,
     p_currency: params.currency
@@ -523,6 +562,116 @@ export async function disableAutoReloadForBusinessesByPaymentMethod(
     await revokeAutoReloadCard(row.business_id, supabase);
   }
   return rows.length;
+}
+
+/** Matches the candidate SQL: a charge younger than this is still in flight. */
+const RELOAD_IN_FLIGHT_MS = 15 * 60 * 1000;
+
+/**
+ * One armed auto-reload rule, ready to charge, or a marker that a charge is
+ * already in flight.
+ *
+ * The sweep's candidate list also applies the cooldown. This loader does
+ * not: the claim RPC is what prevents a second charge, and a send that just
+ * hit the cap needs to see an in-flight purchase rather than wait out the
+ * cooldown before it retries the reserve.
+ *
+ * Billing pause is intentionally not a filter. Auto-reload buys consumables
+ * during an operator pause (see auto_reload_charges_during_billing_pause).
+ */
+export async function loadUsagePackReloadTarget(
+  businessId: string,
+  category: AutoReloadCategory,
+  db?: SupabaseClient
+): Promise<AutoReloadCandidate | "in_flight" | null> {
+  const supabase = await client(db);
+  const { data: ruleData, error: ruleError } = await supabase
+    .from("usage_pack_auto_reload_rules")
+    .select(
+      "enabled, paused_at, in_flight_at, pack_id, threshold_units, monthly_limit_cents, cooldown_minutes"
+    )
+    .eq("business_id", businessId)
+    .eq("category", category)
+    .maybeSingle();
+  if (ruleError) throw new Error(`loadUsagePackReloadTarget: ${ruleError.message}`);
+  const rule = ruleData as {
+    enabled?: boolean;
+    paused_at?: string | null;
+    in_flight_at?: string | null;
+    pack_id?: string;
+    threshold_units?: number | string;
+    monthly_limit_cents?: number | null;
+    cooldown_minutes?: number;
+  } | null;
+  if (!rule || rule.enabled !== true || rule.paused_at) return null;
+  if (rule.in_flight_at) {
+    const age = Date.now() - Date.parse(rule.in_flight_at);
+    if (Number.isFinite(age) && age < RELOAD_IN_FLIGHT_MS) return "in_flight";
+  }
+
+  const { data: bizData, error: bizError } = await supabase
+    .from("businesses")
+    .select("owner_email, name, tier, enterprise_limits, phone, timezone")
+    .eq("id", businessId)
+    .maybeSingle();
+  if (bizError) throw new Error(`loadUsagePackReloadTarget: ${bizError.message}`);
+  const biz = bizData as {
+    owner_email?: string | null;
+    name?: string | null;
+    tier?: string | null;
+    enterprise_limits?: unknown;
+    phone?: string | null;
+    timezone?: string | null;
+  } | null;
+  if (!biz) return null;
+
+  const { data: subData, error: subError } = await supabase
+    .from("subscriptions")
+    .select("status, stripe_customer_id, stripe_subscription_id, stripe_current_period_start")
+    .eq("business_id", businessId);
+  if (subError) throw new Error(`loadUsagePackReloadTarget: ${subError.message}`);
+  const subs = (subData ?? []) as Array<{
+    status?: string | null;
+    stripe_customer_id?: string | null;
+    stripe_subscription_id?: string | null;
+    stripe_current_period_start?: string | null;
+  }>;
+  const sub = subs.find((row) => row.status === "active" && Boolean(row.stripe_subscription_id));
+  if (!sub) return null;
+
+  const { data: cardData, error: cardError } = await supabase
+    .from("usage_pack_auto_reload_cards")
+    .select("stripe_payment_method_id, revoked_at")
+    .eq("business_id", businessId)
+    .maybeSingle();
+  if (cardError) throw new Error(`loadUsagePackReloadTarget: ${cardError.message}`);
+  const card = cardData as {
+    stripe_payment_method_id?: string | null;
+    revoked_at?: string | null;
+  } | null;
+  if (!card || card.revoked_at || !card.stripe_payment_method_id) return null;
+
+  return {
+    businessId,
+    category,
+    packId: String(rule.pack_id),
+    thresholdUnits: Number(rule.threshold_units),
+    monthlyLimitCents:
+      rule.monthly_limit_cents === null || rule.monthly_limit_cents === undefined
+        ? null
+        : Number(rule.monthly_limit_cents),
+    cooldownMinutes: Number(rule.cooldown_minutes),
+    ownerEmail: biz.owner_email ?? null,
+    businessName: biz.name ?? null,
+    tier: biz.tier ?? null,
+    enterpriseLimits: biz.enterprise_limits ?? null,
+    phone: biz.phone ?? null,
+    timezone: biz.timezone ?? null,
+    stripeCustomerId: sub.stripe_customer_id ?? null,
+    stripeSubscriptionId: String(sub.stripe_subscription_id),
+    stripePeriodStart: sub.stripe_current_period_start ?? null,
+    stripePaymentMethodId: card.stripe_payment_method_id
+  };
 }
 
 export async function disableAutoReloadForBusiness(

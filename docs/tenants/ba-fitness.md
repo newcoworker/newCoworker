@@ -56,15 +56,20 @@ Quinn, on behalf of Coach Brett Douglas. Script is the one he pasted in
 dashboard chat on 2026-09-23: book the intro call, no medical advice, no
 pricing, partner names only if the patient asks (Dane: Fletcher, Eros
 Vitality: Dr. Chris Potter, New Jersey Weight Loss Company: Al and Heidi).
-Booking page: `https://cal.com/coachbrett/intro-to-10-day-wellness-coaching`.
+Patients book `https://cal.com/coachbrett/glp-1-weight-loss-strategy-call`.
+That is the clinic-sheet welcome email, the clinic-sheet texts and script,
+and the Facebook patient texts and script. Clinic owners book
+`https://cal.com/coachbrett/glp-1-clinic-coaching-partnership`. That is the
+Facebook clinic-owner texts and script only.
 
 Cal.com connected 2026-09-28. Account Coach Brett Douglas, username
 `coachbrett`, email `bafitnessmarketing@gmail.com`. The booking webhook is
-registered. The default event type is that intro page (Cal.com id `6525970`,
-45 minutes, slug `intro-to-10-day-wellness-coaching`). He also has other
-public event types: a 30-minute transformation call, a 15-minute discovery
-call, a 60-minute clinic partnership call, and a 30-minute GLP-1 strategy
-call. Calendar tools book the intro event. There is no Acuity connection.
+registered. The default event type is still the intro page (Cal.com id
+`6525970`, 45 minutes, slug `intro-to-10-day-wellness-coaching`). He also
+has a 30-minute transformation call and a 15-minute discovery call. The
+strategy call is 30 minutes (id `6995048`). The partnership call is 60
+minutes (id `6201637`). A calendar-tool booking that does not name a
+service still uses the intro event. There is no Acuity connection.
 Do not connect Acuity unless he asks. The call can still hand out the link.
 It must not say a time was booked unless calendar tools actually showed an
 open slot. Already booked stops both flows. Answered but not booked, and no
@@ -105,13 +110,16 @@ email. Quinn's texts come from the business DID.
   `bafitness-clinic-sheet-definition.ts`. Dry-run by default. Applied
   2026-09-23, then again 2026-09-25 to add the email and the text, then
   again 2026-09-28 so a Cal.com booking stops outreach and a spoke-but-not-booked
-  call still gets a text.
+  call still gets a text, then again 2026-09-30 so the booking link is the
+  GLP-1 Weight Loss Strategy Call.
 - `bafitness-fb-lead-calls.ts` installs the Facebook Patient + Clinic Quinn
   call (immediate text, 7 minute reply wait that stops the call on a clear
   decline, then follow-up until booked, declined, or the last note) and
   keeps the stock follow-up off.
   Definition: `bafitness-fb-lead-calls-definition.ts`. Dry-run by default.
   Applied 2026-09-25 (flow id `c0046b69-cf62-4b51-b559-c920d3eeda83`), then
-  again 2026-09-28 for the Cal.com booked stop.
+  again 2026-09-28 for the Cal.com booked stop, then again 2026-09-30 so
+  patients get the strategy-call link and clinic owners get the partnership
+  link.
 - `mint-kin-zapier-key.ts` minted the Zapier key (shared script, not
   BA-specific). The plaintext was shown once and is not stored here.
