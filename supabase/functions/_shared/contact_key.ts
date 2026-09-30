@@ -50,8 +50,59 @@ export const EMAIL_CONTACT_KEY_PREFIX = "email:";
  * Real addresses use none of these (parens are RFC 5322 comment syntax and
  * effectively never appear), so refusing costs nothing and removes a whole
  * class of escaping bug.
+ *
+ * This is a forward scan, not a regex. The previous pattern
+ * (`one-or-more safe chars, @, one-or-more safe chars, a dot, one-or-more
+ * safe chars`, with `.` itself safe) is polynomial on a long run of dots
+ * followed by a rejected character: both quantifiers can consume the dot, so
+ * a failing match retries every split. `contactKeyEmail` runs the check on a
+ * key read from storage, which is not length-bounded the way
+ * {@link emailContactKey} is. CodeQL js/polynomial-redos.
  */
-const EMAIL_KEY_RE = /^[^\s@,()"*]+@[^\s@,()"*]+\.[^\s@,()"*]+$/;
+
+/** Code units that `\s` matches in a JavaScript regex without the `u` flag. */
+const REGEX_WHITESPACE = new Set<number>([
+  0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x20, 0xa0, 0x1680, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004,
+  0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff
+]);
+
+/** `@` plus the filter metacharacters the address must not carry. */
+const EMAIL_KEY_FORBIDDEN = new Set<number>([
+  0x40, // @
+  0x2c, // ,
+  0x28, // (
+  0x29, // )
+  0x22, // "
+  0x2a // *
+]);
+
+function isEmailKeyChar(code: number): boolean {
+  return !REGEX_WHITESPACE.has(code) && !EMAIL_KEY_FORBIDDEN.has(code);
+}
+
+/**
+ * True when `value` has the pragmatic address shape: exactly one `@`, a
+ * non-empty local part, and a domain that contains some `.` with at least one
+ * allowed character on each side. `.` is allowed, so `a@.b.c` and `a@b..c`
+ * pass. One pass, no backtracking.
+ */
+function isEmailKeyAddress(value: string): boolean {
+  const n = value.length;
+  let at = -1;
+  for (let i = 0; i < n; i++) {
+    const code = value.charCodeAt(i);
+    if (code === 0x40 && at < 0) {
+      at = i;
+      continue;
+    }
+    if (!isEmailKeyChar(code)) return false;
+  }
+  if (at <= 0 || at >= n - 1) return false;
+  for (let i = at + 2; i < n - 1; i++) {
+    if (value.charCodeAt(i) === 0x2e) return true;
+  }
+  return false;
+}
 
 /** E.164, or a bare 3-8 digit short code. Mirrors CONTACT_NUMBER_RE in src. */
 const NUMBER_KEY_RE = /^(\+[1-9]\d{6,15}|\d{3,8})$/;
@@ -66,7 +117,7 @@ export type ContactKeyKind = "phone" | "short_code" | "email";
 export function emailContactKey(email: string | null | undefined): string | null {
   const normalized = (email ?? "").trim().toLowerCase();
   if (!normalized || normalized.length > 254) return null;
-  if (!EMAIL_KEY_RE.test(normalized)) return null;
+  if (!isEmailKeyAddress(normalized)) return null;
   return `${EMAIL_CONTACT_KEY_PREFIX}${normalized}`;
 }
 
@@ -83,7 +134,7 @@ export function isEmailContactKey(key: string | null | undefined): boolean {
 export function contactKeyEmail(key: string | null | undefined): string | null {
   if (!isEmailContactKey(key)) return null;
   const addr = (key as string).slice(EMAIL_CONTACT_KEY_PREFIX.length).trim().toLowerCase();
-  return EMAIL_KEY_RE.test(addr) ? addr : null;
+  return isEmailKeyAddress(addr) ? addr : null;
 }
 
 /** Which of the three shapes this key is, or null when it is none of them. */
@@ -155,8 +206,8 @@ export function isFilterSafeEmail(email: string | null | undefined): boolean {
  * suppress a DIFFERENT person's outreach.
  *
  * The address itself is already free of the metacharacters that cannot be
- * escaped, `*` among them (see EMAIL_KEY_RE), so the escaped result is safe to
- * interpolate into a filter.
+ * escaped, `*` among them (see {@link isEmailKeyAddress}), so the escaped
+ * result is safe to interpolate into a filter.
  */
 export function emailIlikePattern(address: string): string {
   return address.replace(/[%_\\]/g, (m) => `\\${m}`);
