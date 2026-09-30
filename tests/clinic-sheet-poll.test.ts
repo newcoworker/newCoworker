@@ -11,13 +11,14 @@ vi.mock("@/lib/ai-flows/webhook-events", () => ({
   processWebhookFlowEvent: vi.fn()
 }));
 vi.mock("@/lib/db/system-logs", () => ({
-  recordSystemLog: vi.fn()
+  recordSystemLog: vi.fn(),
+  recordFailure: vi.fn()
 }));
 
 import { pollClinicSheets } from "@/lib/clinic-sheets/poll";
 import { clinicSheetsKeyFromEnv, readClinicSheetTab } from "@/lib/clinic-sheets/read";
 import { processWebhookFlowEvent } from "@/lib/ai-flows/webhook-events";
-import { recordSystemLog } from "@/lib/db/system-logs";
+import { recordFailure, recordSystemLog } from "@/lib/db/system-logs";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import type { ClinicSheetTarget } from "@/lib/clinic-sheets/config";
 
@@ -171,6 +172,7 @@ describe("pollClinicSheets", () => {
       raw ? { client_email: "c@x", private_key: "k", project_id: "p" } : null
     );
     vi.mocked(recordSystemLog).mockResolvedValue(undefined);
+    vi.mocked(recordFailure).mockResolvedValue("warn");
     vi.mocked(processWebhookFlowEvent).mockResolvedValue({
       enqueued: 1,
       flowsEvaluated: 1,
@@ -192,7 +194,8 @@ describe("pollClinicSheets", () => {
     vi.mocked(readClinicSheetTab).mockResolvedValue({
       ok: false,
       status: 500,
-      detail: "down"
+      detail: "down",
+      stage: "values"
     });
     const dbState = state({ baseline: true });
     await pollClinicSheets({
@@ -208,7 +211,8 @@ describe("pollClinicSheets", () => {
     vi.mocked(readClinicSheetTab).mockResolvedValue({
       ok: false,
       status: 403,
-      detail: "permission"
+      detail: "permission",
+      stage: "metadata"
     });
     const dbState = state();
     const result = await pollClinicSheets({
@@ -219,33 +223,124 @@ describe("pollClinicSheets", () => {
     });
     expect(result.failed).toBe(1);
     expect(dbState.baseline).toBe(false);
-    expect(recordSystemLog).toHaveBeenCalledWith(
+    expect(recordFailure).toHaveBeenCalledWith(
       expect.objectContaining({
         event: "clinic_sheet_read_failed",
-        message: expect.stringContaining("removed from the share")
-      })
+        message: expect.stringContaining("removed from the share"),
+        payload: expect.objectContaining({
+          status: 403,
+          stage: "metadata",
+          detail: "permission",
+          clinic_name: "Eros Vitality"
+        })
+      }),
+      undefined,
+      expect.anything()
+    );
+    expect(recordSystemLog).not.toHaveBeenCalled();
+  });
+
+  it("logs a Google 500 with the stage and the response body", async () => {
+    vi.mocked(readClinicSheetTab).mockResolvedValue({
+      ok: false,
+      status: 500,
+      detail: "Internal error encountered.",
+      stage: "values"
+    });
+    const db = makeDb(state());
+    await pollClinicSheets({
+      keyJson: "key",
+      targets: [TARGET],
+      db: db as never,
+      log: recordSystemLog
+    });
+    expect(recordFailure).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "clinic_sheet_read_failed",
+        message:
+          "Clinic sheet read failed. Google Sheets returned HTTP 500 on the values request after retries.",
+        payload: expect.objectContaining({
+          status: 500,
+          stage: "values",
+          detail: "Internal error encountered.",
+          spreadsheet_id: "sheet-1",
+          sheet_gid: 7
+        })
+      }),
+      undefined,
+      db
     );
   });
 
-  it("logs a generic read failure", async () => {
-    vi.mocked(readClinicSheetTab).mockResolvedValue({ ok: false, status: 500, detail: "down" });
+  it("logs a rate limit and a non-HTTP read failure without calling them a 500", async () => {
+    vi.mocked(readClinicSheetTab).mockResolvedValue({
+      ok: false,
+      status: 429,
+      detail: "quota",
+      stage: "values"
+    });
     await pollClinicSheets({
       keyJson: "key",
       targets: [TARGET],
       db: makeDb(state()) as never,
       log: recordSystemLog
     });
-    expect(recordSystemLog).toHaveBeenCalledWith(
+    expect(recordFailure).toHaveBeenCalledWith(
       expect.objectContaining({
-        event: "clinic_sheet_read_failed",
-        message: "Clinic sheet read failed"
-      })
+        message: "Clinic sheet read failed. Google Sheets rate limited the robot."
+      }),
+      undefined,
+      expect.anything()
+    );
+
+    vi.mocked(recordFailure).mockClear();
+    vi.mocked(readClinicSheetTab).mockResolvedValue({
+      ok: false,
+      status: 0,
+      detail: "socket hang up",
+      stage: "token"
+    });
+    await pollClinicSheets({
+      keyJson: "key",
+      targets: [TARGET],
+      db: makeDb(state()) as never,
+      log: recordSystemLog
+    });
+    expect(recordFailure).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: "Clinic sheet read failed",
+        payload: expect.objectContaining({ status: 0, stage: "token", detail: "socket hang up" })
+      }),
+      undefined,
+      expect.anything()
+    );
+
+    vi.mocked(recordFailure).mockClear();
+    vi.mocked(readClinicSheetTab).mockResolvedValue({
+      ok: false,
+      status: 401,
+      detail: "google token exchange: HTTP 401",
+      stage: "token"
+    });
+    await pollClinicSheets({
+      keyJson: "key",
+      targets: [TARGET],
+      db: makeDb(state()) as never,
+      log: recordSystemLog
+    });
+    expect(recordFailure).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: "Clinic sheet read failed. The robot could not sign in to Google."
+      }),
+      undefined,
+      expect.anything()
     );
   });
 
   it("logs a renamed name or phone column and does not baseline", async () => {
     vi.mocked(readClinicSheetTab).mockResolvedValue({
       ok: true,
+      truncated: false,
       grid: { title: "New Patients", values: [["Given", "Family", "Tel"]] }
     });
     const dbState = state();
@@ -265,6 +360,7 @@ describe("pollClinicSheets", () => {
   it("logs when the baseline row cannot be written", async () => {
     vi.mocked(readClinicSheetTab).mockResolvedValue({
       ok: true,
+      truncated: false,
       grid: { title: "Tab", values: GRID }
     });
     const result = await pollClinicSheets({
@@ -282,6 +378,7 @@ describe("pollClinicSheets", () => {
   it("baselines existing patients and does not hand them to the flow", async () => {
     vi.mocked(readClinicSheetTab).mockResolvedValue({
       ok: true,
+      truncated: false,
       grid: { title: "Tab", values: GRID }
     });
     const result = await pollClinicSheets({
@@ -302,6 +399,7 @@ describe("pollClinicSheets", () => {
   it("drops the baseline claim when the seen-phone write fails", async () => {
     vi.mocked(readClinicSheetTab).mockResolvedValue({
       ok: true,
+      truncated: false,
       grid: { title: "Tab", values: GRID }
     });
     const dbState = state({ phoneUpsertError: { code: "XX000" } });
@@ -319,6 +417,7 @@ describe("pollClinicSheets", () => {
   it("baselines an empty sheet", async () => {
     vi.mocked(readClinicSheetTab).mockResolvedValue({
       ok: true,
+      truncated: false,
       grid: {
         title: "Tab",
         values: [["First Name", "Last Name", "Phone"]]
@@ -337,6 +436,7 @@ describe("pollClinicSheets", () => {
   it("hands a phone that appears after the baseline to the clinic flow once", async () => {
     vi.mocked(readClinicSheetTab).mockResolvedValue({
       ok: true,
+      truncated: false,
       grid: { title: "Tab", values: GRID }
     });
     const dbState = state({ baseline: true, ready: true });
@@ -378,6 +478,7 @@ describe("pollClinicSheets", () => {
   it("does not mark a phone seen when the handoff throws", async () => {
     vi.mocked(readClinicSheetTab).mockResolvedValue({
       ok: true,
+      truncated: false,
       grid: { title: "Tab", values: GRID }
     });
     const dbState = state({ baseline: true, ready: true });
@@ -400,6 +501,7 @@ describe("pollClinicSheets", () => {
   it("does not call patients while a baseline is still unfinished", async () => {
     vi.mocked(readClinicSheetTab).mockResolvedValue({
       ok: true,
+      truncated: false,
       grid: { title: "Tab", values: GRID }
     });
     const dbState = state({ baseline: true, ready: false });
@@ -419,6 +521,7 @@ describe("pollClinicSheets", () => {
   it("logs when the handoff succeeded but the phone row could not be stored", async () => {
     vi.mocked(readClinicSheetTab).mockResolvedValue({
       ok: true,
+      truncated: false,
       grid: { title: "Tab", values: GRID }
     });
     const result = await pollClinicSheets({
@@ -439,6 +542,7 @@ describe("pollClinicSheets", () => {
   it("does not mark a phone seen when the tier gate refuses the handoff", async () => {
     vi.mocked(readClinicSheetTab).mockResolvedValue({
       ok: true,
+      truncated: false,
       grid: { title: "Tab", values: GRID }
     });
     vi.mocked(processWebhookFlowEvent).mockResolvedValue({
@@ -465,6 +569,7 @@ describe("pollClinicSheets", () => {
   it("fails when an existing baseline row cannot be read", async () => {
     vi.mocked(readClinicSheetTab).mockResolvedValue({
       ok: true,
+      truncated: false,
       grid: { title: "Tab", values: GRID }
     });
     const result = await pollClinicSheets({
@@ -482,6 +587,7 @@ describe("pollClinicSheets", () => {
   it("drops a new baseline when marking it ready fails", async () => {
     vi.mocked(readClinicSheetTab).mockResolvedValue({
       ok: true,
+      truncated: false,
       grid: { title: "Tab", values: GRID }
     });
     const dbState = state({ readyUpdateError: { code: "XX000" } });
@@ -498,6 +604,7 @@ describe("pollClinicSheets", () => {
   it("logs when it cannot tell whether a phone was already sent", async () => {
     vi.mocked(readClinicSheetTab).mockResolvedValue({
       ok: true,
+      truncated: false,
       grid: { title: "Tab", values: GRID }
     });
     const result = await pollClinicSheets({
@@ -516,6 +623,7 @@ describe("pollClinicSheets", () => {
   it("leaves an unfinished baseline in place when finishing it fails", async () => {
     vi.mocked(readClinicSheetTab).mockResolvedValue({
       ok: true,
+      truncated: false,
       grid: { title: "Tab", values: GRID }
     });
     const dbState = state({ baseline: true, ready: false, phoneUpsertError: { code: "XX000" } });
@@ -534,6 +642,7 @@ describe("pollClinicSheets", () => {
   it("does not mark a phone seen when no flow matched", async () => {
     vi.mocked(readClinicSheetTab).mockResolvedValue({
       ok: true,
+      truncated: false,
       grid: { title: "Tab", values: GRID }
     });
     vi.mocked(processWebhookFlowEvent).mockResolvedValue({
@@ -556,6 +665,7 @@ describe("pollClinicSheets", () => {
   it("records a duplicate handoff without counting another call", async () => {
     vi.mocked(readClinicSheetTab).mockResolvedValue({
       ok: true,
+      truncated: false,
       grid: { title: "Tab", values: GRID }
     });
     vi.mocked(processWebhookFlowEvent).mockResolvedValue({
@@ -578,6 +688,7 @@ describe("pollClinicSheets", () => {
   it("treats a phone insert conflict as already seen", async () => {
     vi.mocked(readClinicSheetTab).mockResolvedValue({
       ok: true,
+      truncated: false,
       grid: { title: "Tab", values: GRID }
     });
     const dbState = state({
@@ -600,6 +711,7 @@ describe("pollClinicSheets", () => {
   it("does not report a baseline when the ready update matches no row", async () => {
     vi.mocked(readClinicSheetTab).mockResolvedValue({
       ok: true,
+      truncated: false,
       grid: { title: "Tab", values: GRID }
     });
     const dbState = state({ updateMatchesNone: true });
@@ -614,17 +726,50 @@ describe("pollClinicSheets", () => {
     expect(dbState.deletedBaseline).toBe(true);
   });
 
-  it("uses the default database and logger when they are not injected", async () => {
+  it("uses the default database and records a missing sheet as a read failure", async () => {
     vi.mocked(readClinicSheetTab).mockResolvedValue({
       ok: false,
       status: 404,
-      detail: "missing"
+      detail: "sheet gid not found",
+      stage: "gid"
     });
     const db = makeDb(state());
     vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
     const result = await pollClinicSheets({ keyJson: "key", targets: [TARGET] });
     expect(result.failed).toBe(1);
     expect(createSupabaseServiceClient).toHaveBeenCalled();
-    expect(recordSystemLog).toHaveBeenCalled();
+    expect(recordFailure).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "clinic_sheet_read_failed",
+        message: expect.stringContaining("removed from the share"),
+        payload: expect.objectContaining({ status: 404, stage: "gid" })
+      }),
+      undefined,
+      db
+    );
+  });
+
+  it("warns when the grid was clipped and still hands the rows it read to the flow", async () => {
+    vi.mocked(readClinicSheetTab).mockResolvedValue({
+      ok: true,
+      truncated: true,
+      grid: { title: "Tab", values: GRID }
+    });
+    const result = await pollClinicSheets({
+      keyJson: "key",
+      targets: [TARGET],
+      db: makeDb(state({ baseline: true, ready: true })) as never,
+      log: recordSystemLog,
+      enqueue: processWebhookFlowEvent
+    });
+    expect(result.failed).toBe(0);
+    expect(result.enqueued).toBe(1);
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "clinic_sheet_read_truncated",
+        level: "warn",
+        payload: expect.objectContaining({ tab_title: "Tab", clinic_name: "Eros Vitality" })
+      })
+    );
   });
 });
