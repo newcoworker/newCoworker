@@ -141,7 +141,7 @@ export function buildBackupStoragePath(businessId: string): string {
  * EOF before bash runs the file, so a later command in the script cannot
  * steal the unread tail. The spool file is removed either way.
  */
-export const RESTORE_STDIN_WRAPPER =
+const RESTORE_STDIN_WRAPPER =
   'S=$(mktemp) && cat > "$S" && /bin/bash "$S"; rc=$?; rm -f "$S"; exit $rc';
 
 /* c8 ignore start -- production-only default; tests inject sshExecutor */

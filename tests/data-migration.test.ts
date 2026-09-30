@@ -22,8 +22,7 @@ import {
   restoreBusinessData,
   deleteBusinessBackup,
   buildBackupStoragePath,
-  DATA_BACKUP_BUCKET,
-  RESTORE_STDIN_WRAPPER
+  DATA_BACKUP_BUCKET
 } from "@/lib/hostinger/data-migration";
 import type { VpsSshKeyRow } from "@/lib/db/vps-ssh-keys";
 
@@ -352,7 +351,9 @@ describe("data-migration (restore)", () => {
     const opts = sshExecutor.mock.calls[0][0] as { command: string; stdin: string };
     // The archive must not be an argv element. Linux rejects one argument
     // over ~128KiB, which is how KYP Ads' restore died on 2026-09-29.
-    expect(opts.command).toBe(RESTORE_STDIN_WRAPPER);
+    expect(opts.command).toBe(
+      'S=$(mktemp) && cat > "$S" && /bin/bash "$S"; rc=$?; rm -f "$S"; exit $rc'
+    );
     expect(opts.command).not.toContain(body.toString("base64"));
     expect(opts.stdin).toContain("base64 -d");
     expect(opts.stdin).toContain("tar -xzf /tmp/ncb-restore.tar.gz -C /opt/rowboat");
