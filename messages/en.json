@@ -3355,6 +3355,8 @@
       "colAdded": "Added",
       "stageNone": "Off board",
       "stageNoContact": "No contact yet",
+      "stageEmailed": "Emailed",
+      "stageEmailedTitle": "This prospect was emailed. A board card needs a phone number on file.",
       "stageNoPipeline": "No pipeline",
       "noPipelineTitle": "No pipeline yet",
       "noPipelineBody": "A pipeline turns your lead tags into stages, so the Stage column becomes a dropdown you can move leads through. Your AiFlows then move leads across it automatically.",
