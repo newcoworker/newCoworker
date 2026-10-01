@@ -36,17 +36,16 @@ non-negotiable pre-merge gate.
 itself did not conclude SUCCESS (missing check, NEUTRAL including a spend-cap
 pause, failure, cancelled, timed_out, skipped, or action_required).
 `.github/workflows/lupe.yml` runs only in that case (profile chill, max cost
-2 USD). Review, verify, and deep use `claude-sonnet-5`, not
-`claude-sonnet-5-5`: Sonnet 5.5 rejects `tool_choice` type `tool` and `any`,
-and Loupe v0.2.0 forces that choice for structured findings. Triage uses
-`claude-haiku-4-5`, which accepts the same tool_choice. A late Bugbot
-non-success dispatches that workflow from `lupe-bugbot-wake.yml` only when
-this head has no in-progress `lupe` check and the check's own Actions run
-does not show a succeeded "Loupe review" step. A gate skip also concludes
-the check success, and a workflow-run `head_sha` query can miss that run
-when it is filed on the merge commit, so the step is read from the check's
-`details_url`. That keeps `cancel-in-progress` from aborting the
-pull_request review, and it still dispatches after a gate skip.
+2 USD). Review, verify, and deep use `claude-sonnet-4-6`. Sonnet 5
+(`claude-sonnet-5`) returned "model did not produce valid structured
+findings", and Sonnet 5.5 (`claude-sonnet-5-5`) rejects forced `tool_choice`.
+`claude-sonnet-4-6` is Loupe's own verify default. Triage stays
+`claude-haiku-4-5`. A late Bugbot non-success dispatches from
+`lupe-bugbot-wake.yml` only when this head has no in-progress `lupe` check
+and no `loupe-reviewed` commit status. That status is written only after the
+review step succeeds. A gate skip concludes the `lupe` check success and
+does not write it, so check success is not coverage and a workflow-run
+`head_sha` lookup is not how coverage is decided.
 The review check stays named `lupe` (a skipped job in the same workflow would
 erase it). Dependabot pull requests skip the model and still report the job
 success. `cursor-automerge.sh` then accepts lupe SUCCESS plus zero

@@ -3,15 +3,15 @@
 # win over this file. The file is what a local `lupe` run and the Action's
 # checkout both see, so the two cannot drift.
 #
-# Sonnet 5.5 rejects tool_choice type "tool" and "any". Loupe v0.2.0 forces
-# that choice for structured findings, so review, verify, and deep use
-# claude-sonnet-5, the closest Sonnet that still accepts it. Triage stays
-# on claude-haiku-4-5, which accepts the same tool_choice.
+# Sonnet 5 and Sonnet 5.5 both failed in CI against Loupe v0.2.0. review,
+# verify, and deep use claude-sonnet-4-6, Loupe's own verify default, which
+# is Sonnet-class and stays under the Opus review default. Triage stays on
+# claude-haiku-4-5.
 profile: chill
 provider: anthropic
 models:
   triage: claude-haiku-4-5
-  review: claude-sonnet-5
-  verify: claude-sonnet-5
-  deep: claude-sonnet-5
+  review: claude-sonnet-4-6
+  verify: claude-sonnet-4-6
+  deep: claude-sonnet-4-6
 max_cost_usd: 2

@@ -35,6 +35,9 @@ permissions:
   contents: read
   pull-requests: write
   checks: read
+  # Written only after the Loupe review step succeeds. The wake treats this
+  # status as "a review happened". A gate skip does not write it.
+  statuses: write
 
 concurrency:
   group: lupe-${{ github.event.pull_request.number || inputs.pr_number }}
@@ -119,10 +122,9 @@ jobs:
             gh api "repos/$REPO/pulls/$PR_NUMBER" | jq '{pull_request: .}' > "$dest"
           fi
 
-      # Sonnet 5.5 rejects tool_choice "tool" and "any". Loupe v0.2.0 forces
-      # that choice for structured findings. claude-sonnet-5 is the closest
-      # Sonnet that still accepts it. claude-haiku-4-5 accepts it too and
-      # stays the cheap triage model.
+      # Sonnet 5 and Sonnet 5.5 both failed in CI. claude-sonnet-4-6 is
+      # Loupe's verify default and still accepts the forced tool_choice
+      # v0.2.0 sends. Triage stays on claude-haiku-4-5.
       - name: Loupe review
         if: >-
           success() &&
@@ -136,8 +138,28 @@ jobs:
           max-cost-usd: "2"
           skip-draft: "true"
           fail-on-severity: "none"
-          models: '{"triage":"claude-haiku-4-5","review":"claude-sonnet-5","verify":"claude-sonnet-5","deep":"claude-sonnet-5"}'
+          models: '{"triage":"claude-haiku-4-5","review":"claude-sonnet-4-6","verify":"claude-sonnet-4-6","deep":"claude-sonnet-4-6"}'
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           GITHUB_EVENT_NAME: pull_request
           GITHUB_EVENT_PATH: ${{ runner.temp }}/lupe-event.json
+
+      # Explicit coverage signal. The lupe check also succeeds when the gate
+      # skips (Bugbot was SUCCESS, draft, fork, Dependabot), so check success
+      # is not "a review happened". This status is the review.
+      - name: Record that Loupe reviewed this head
+        if: >-
+          success() &&
+          steps.fork.outputs.skip != 'true' &&
+          steps.dependabot.outputs.skip != 'true' &&
+          steps.gate.outputs.decision == 'review'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          gh api --method POST "repos/$REPO/statuses/$SHA" \
+            -f state=success \
+            -f context=loupe-reviewed \
+            -f description="Loupe reviewed this head"

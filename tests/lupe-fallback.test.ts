@@ -105,6 +105,15 @@ if [[ "\$endpoint" == *"/actions/runs/"*"/jobs" ]]; then
   exit 0
 fi
 
+if [[ "\$endpoint" == */status ]]; then
+  if [ -f "$STUB_DIR/commit-status.json" ]; then
+    apply_jq "\$(cat "$STUB_DIR/commit-status.json")"
+  else
+    apply_jq '{"state":"pending","statuses":[],"total_count":0}'
+  fi
+  exit 0
+fi
+
 if [[ "\$endpoint" == *"/contents/"* ]]; then
   if [ -f "$STUB_DIR/contents-missing" ]; then
     echo "HTTP 404: Not Found" >&2
@@ -331,20 +340,15 @@ describe("lupe-bugbot-wake.sh", () => {
     expect(res.workflows).toBe("");
   });
 
-  it("does not dispatch when the check's own run already reviewed this head", () => {
+  it("does not dispatch when the loupe-reviewed status is success", () => {
     const sb = makeSandbox();
     writeJson(sb.dir, "check-runs.json", {
-      check_runs: [
-        {
-          name: "lupe",
-          status: "completed",
-          conclusion: "success",
-          details_url: "https://github.com/owner/repo/actions/runs/77/job/1"
-        }
-      ]
+      check_runs: [{ name: "lupe", status: "completed", conclusion: "success" }]
     });
-    writeJson(sb.dir, "jobs.json", {
-      jobs: [{ steps: [{ name: "Loupe review", conclusion: "success" }] }]
+    writeJson(sb.dir, "commit-status.json", {
+      state: "success",
+      statuses: [{ context: "loupe-reviewed", state: "success" }],
+      total_count: 1
     });
     const res = runScript(WAKE, sb.dir, sb.bin, {
       HEAD_SHA: SHA,
@@ -353,24 +357,19 @@ describe("lupe-bugbot-wake.sh", () => {
     });
     expect(res.status).toBe(0);
     expect(res.stderr).toMatch(/already reviewed/);
-    expect(res.stderr).toMatch(/run 77/);
     expect(res.workflows).toBe("");
   });
 
-  it("dispatches when the check succeeded but its review step was skipped and the head_sha run list misses it", () => {
+  it("dispatches when the lupe check succeeded but loupe-reviewed was never written", () => {
     const sb = makeSandbox();
     writeJson(sb.dir, "check-runs.json", {
-      check_runs: [
-        {
-          name: "lupe",
-          status: "completed",
-          conclusion: "success",
-          details_url: "https://github.com/owner/repo/actions/runs/88/job/2"
-        }
-      ]
+      check_runs: [{ name: "lupe", status: "completed", conclusion: "success" }]
+    });
+    writeJson(sb.dir, "workflow-runs-api.json", {
+      workflow_runs: [{ id: 88, status: "completed", conclusion: "success" }]
     });
     writeJson(sb.dir, "jobs.json", {
-      jobs: [{ steps: [{ name: "Loupe review", conclusion: "skipped" }] }]
+      jobs: [{ steps: [{ name: "Loupe review", conclusion: "success" }] }]
     });
     const res = runScript(WAKE, sb.dir, sb.bin, {
       HEAD_SHA: SHA,
@@ -379,6 +378,7 @@ describe("lupe-bugbot-wake.sh", () => {
     });
     expect(res.status).toBe(0);
     expect(res.workflows).toMatch(/pr_number=56/);
+    expect(res.log).not.toMatch(/\/jobs/);
   });
 
   it("does not dispatch a stale Bugbot SHA over the current head", () => {
@@ -420,24 +420,6 @@ describe("lupe-bugbot-wake.sh", () => {
     });
     expect(res.status).toBe(0);
     expect(res.stderr).toMatch(/already running/);
-    expect(res.workflows).toBe("");
-  });
-
-  it("does not dispatch when Loupe already reviewed this head", () => {
-    const sb = makeSandbox();
-    writeJson(sb.dir, "workflow-runs-api.json", {
-      workflow_runs: [{ id: 9, status: "completed", conclusion: "success" }]
-    });
-    writeJson(sb.dir, "jobs.json", {
-      jobs: [{ steps: [{ name: "Loupe review", conclusion: "success" }] }]
-    });
-    const res = runScript(WAKE, sb.dir, sb.bin, {
-      HEAD_SHA: SHA,
-      PR_NUMBER: "48",
-      HEAD_BRANCH: "cursor/example-a8f4"
-    });
-    expect(res.status).toBe(0);
-    expect(res.stderr).toMatch(/already reviewed/);
     expect(res.workflows).toBe("");
   });
 
@@ -505,21 +487,23 @@ describe("lupe-bugbot-wake.sh", () => {
 });
 
 describe("Loupe workflow pins", () => {
-  it("pins the Action, Sonnet 5, Haiku 4.5, chill, and the two dollar cap", () => {
+  it("pins the Action, Sonnet 4.6, Haiku 4.5, chill, and the two dollar cap", () => {
     const workflow = readFileSync(LUPE_WORKFLOW, "utf8");
     const config = readFileSync(LUPE_CONFIG, "utf8");
     const wake = readFileSync(WAKE_WORKFLOW, "utf8");
+    const wakeScript = readFileSync(WAKE, "utf8");
     expect(workflow).toContain("Gigadrive/lupe/apps/action@v0.2.0");
     expect(workflow).toContain("provider: anthropic");
     expect(workflow).toContain("profile: chill");
     expect(workflow).toContain('max-cost-usd: "2"');
     expect(workflow).toContain('fail-on-severity: "none"');
     expect(workflow).toContain('skip-draft: "true"');
-    expect(workflow).toContain('"review":"claude-sonnet-5"');
-    expect(workflow).toContain('"verify":"claude-sonnet-5"');
-    expect(workflow).toContain('"deep":"claude-sonnet-5"');
-    expect(workflow).toContain('"triage":"claude-haiku-4-5"');
-    expect(workflow).not.toContain("claude-sonnet-5-5");
+    expect(workflow).toContain(
+      '{"triage":"claude-haiku-4-5","review":"claude-sonnet-4-6","verify":"claude-sonnet-4-6","deep":"claude-sonnet-4-6"}'
+    );
+    expect(workflow).not.toContain("claude-sonnet-5");
+    expect(workflow).toContain("context=loupe-reviewed");
+    expect(workflow).toContain("statuses: write");
     expect(workflow).toContain("github.actor == 'dependabot[bot]'");
     expect(workflow).toContain("startsWith(github.event.pull_request.head.ref, 'dependabot/')");
     expect(workflow).toContain("steps.dependabot.outputs.skip != 'true'");
@@ -528,14 +512,19 @@ describe("Loupe workflow pins", () => {
     expect(workflow).toContain("contents: read");
     expect(workflow).toContain("pull-requests: write");
     expect(workflow).toContain("checks: read");
-    expect(config).toContain("review: claude-sonnet-5");
-    expect(config).not.toContain("claude-sonnet-5-5");
+    expect(config).toContain("review: claude-sonnet-4-6");
+    expect(config).toContain("verify: claude-sonnet-4-6");
+    expect(config).toContain("deep: claude-sonnet-4-6");
+    expect(config).not.toContain("claude-sonnet-5");
     expect(config).toContain("triage: claude-haiku-4-5");
     expect(config).toContain("max_cost_usd: 2");
     expect(config).toContain("profile: chill");
     expect(wake).toContain("github.event.check_run.name == 'Cursor Bugbot'");
     expect(wake).toContain("github.event.check_run.conclusion != 'success'");
     expect(wake).toContain("name: lupe-bugbot-wake");
+    expect(wake).toContain("statuses: read");
+    expect(wakeScript).toContain('context == "loupe-reviewed"');
+    expect(wakeScript).not.toContain("Loupe review");
     expect(workflow).toContain("head.repo.full_name != github.repository");
   });
 });

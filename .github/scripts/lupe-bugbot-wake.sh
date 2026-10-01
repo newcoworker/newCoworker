@@ -8,14 +8,16 @@
 # per name, which would erase a real review. Dispatching lupe.yml on the PR
 # head branch attaches a fresh check named lupe to that SHA.
 #
-# Do not dispatch when a lupe check for this head is already in progress, or
-# when its "Loupe review" step succeeded. lupe.yml cancels in-progress runs
-# for the same PR, so a second start aborts the review the pull_request job
-# already began. A succeeded check whose review step was skipped is not
-# coverage: Bugbot was SUCCESS then, and this wake exists because it is not
-# now. That step is read from the check's own Actions run, not from a
-# workflow-run head_sha query, which misses a pull_request run recorded
-# against the merge commit.
+# Do not dispatch when a lupe check for this head is already in progress.
+# lupe.yml cancels in-progress runs for the same PR, so a second start aborts
+# the review the pull_request job already began.
+#
+# A succeeded lupe check is not coverage. The gate skip (Bugbot was SUCCESS,
+# or a draft, fork, or Dependabot PR) also concludes success and never calls
+# the model. Coverage is the commit status context loupe-reviewed, which the
+# workflow writes only after the model review step succeeds. That status is
+# on the head SHA, so it does not depend on workflow-run head_sha or on
+# matching a step name.
 #
 # Expected env: GH_TOKEN, REPO, HEAD_SHA.
 # PR_NUMBER and HEAD_BRANCH are set when the check_run payload lists the PR.
@@ -62,10 +64,11 @@ if [ -n "$current_sha" ] && [ "$current_sha" != "null" ] && [ "$current_sha" != 
   exit 0
 fi
 
-# Check runs are filed on the SHA Bugbot used. An in-progress check is the
-# pull_request review. Dispatching would cancel it.
+# An in-progress lupe check is the pull_request review. Dispatching would
+# cancel it. A completed success is not coverage: the gate skip uses the
+# same conclusion.
 raw=$(gh api --paginate "repos/$REPO/commits/${HEAD_SHA}/check-runs" \
-  --jq '.check_runs[] | select(.name == "lupe") | {status, conclusion, details_url: (.details_url // .html_url // "")}')
+  --jq '.check_runs[] | select(.name == "lupe") | {status, conclusion}')
 if [ -n "$raw" ]; then
   in_flight=$(printf '%s\n' "$raw" | jq -s '[.[] | select(.status != "completed")] | length')
   if [ "$in_flight" -gt 0 ]; then
@@ -74,33 +77,10 @@ if [ -n "$raw" ]; then
   fi
 fi
 
-# Conclusion of the "Loupe review" step on one Actions run, or empty when
-# that step never ran. A succeeded check is not itself coverage: the gate
-# skip also concludes success.
-review_step_conclusion() {
-  gh api "repos/$REPO/actions/runs/${1}/jobs" \
-    --jq '[.jobs[].steps[]? | select(.name == "Loupe review")] | .[0].conclusion // ""'
-}
-
-# The check's details_url names its Actions run even when that run's
-# head_sha is the merge commit. A head_sha workflow query misses that run,
-# and treating the bare success as coverage would skip the fallback.
-if [ -n "$raw" ]; then
-  urls=$(printf '%s\n' "$raw" | jq -r 'select(.status == "completed" and .conclusion == "success") | .details_url // empty')
-  for url in $urls; do
-    run_id=$(printf '%s\n' "$url" | sed -n 's#.*/actions/runs/\([0-9][0-9]*\).*#\1#p')
-    if [ -z "$run_id" ]; then
-      continue
-    fi
-    if [ "$(review_step_conclusion "$run_id")" = "success" ]; then
-      log "Loupe already reviewed $HEAD_SHA (run $run_id); not dispatching."
-      exit 0
-    fi
-  done
-fi
-
-# A queued workflow run may not have published its check yet. Runs visible
-# by head SHA use the same rule: only a succeeded review step is coverage.
+# A queued workflow run may not have published its check yet. Only an
+# in-flight run blocks here. A completed run is not coverage, even when its
+# model step succeeded: that step list is missed when the run is
+# recorded against the merge commit.
 runs=$(gh api "repos/$REPO/actions/workflows/lupe.yml/runs?head_sha=${HEAD_SHA}&per_page=10" \
   --jq '.workflow_runs[] | {id, status, conclusion}')
 if [ -n "$runs" ]; then
@@ -109,13 +89,16 @@ if [ -n "$runs" ]; then
     log "Loupe is already running for $HEAD_SHA; not dispatching."
     exit 0
   fi
-  ids=$(printf '%s\n' "$runs" | jq -r 'select(.status == "completed") | .id')
-  for id in $ids; do
-    if [ "$(review_step_conclusion "$id")" = "success" ]; then
-      log "Loupe already reviewed $HEAD_SHA (run $id); not dispatching."
-      exit 0
-    fi
-  done
+fi
+
+# loupe-reviewed is written only after the model review step succeeds.
+# Missing (including a 404 when the commit has no statuses) means the gate
+# skip, or a failed review, and this wake should dispatch.
+status_state=$(gh api "repos/$REPO/commits/${HEAD_SHA}/status" \
+  --jq '[.statuses[]? | select(.context == "loupe-reviewed")] | .[0].state // ""' || true)
+if [ "$status_state" = "success" ]; then
+  log "Loupe already reviewed $HEAD_SHA; not dispatching."
+  exit 0
 fi
 
 # pull_request runs are the primary path. This wake only matters once the
