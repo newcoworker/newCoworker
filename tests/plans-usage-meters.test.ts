@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import {
   aiBudgetPlanMeter,
   planMeterMinutes,
-  settledBonusSeconds,
   settledBonusSecondsForGrants,
   smsPlanMeterFromGrants,
   sumUsageGrants,
@@ -539,39 +538,66 @@ describe("voicePlanMeter (Amy-style Standard 250 min + 30 min pack)", () => {
   });
 });
 
-describe("settledBonusSeconds", () => {
+describe("settledBonusSecondsForGrants", () => {
+  const older = new Set(["older"]);
+
   it("treats null and empty as zero", () => {
-    expect(settledBonusSeconds(null)).toBe(0);
-    expect(settledBonusSeconds(undefined)).toBe(0);
-    expect(settledBonusSeconds([])).toBe(0);
+    expect(settledBonusSecondsForGrants(null, older)).toBe(0);
+    expect(settledBonusSecondsForGrants(undefined, older)).toBe(0);
+    expect(settledBonusSecondsForGrants([], older)).toBe(0);
   });
 
   it("fills included first, then bonus, and never past the reserved bonus", () => {
     expect(
-      settledBonusSeconds([
-        { reservedIncludedSeconds: 60, reservedBonusSeconds: 50, billableSeconds: 100 },
-        { reservedIncludedSeconds: 60, reservedBonusSeconds: 50, billableSeconds: 200 },
-        { reservedIncludedSeconds: 60, reservedBonusSeconds: 50, billableSeconds: 50 }
-      ])
+      settledBonusSecondsForGrants(
+        [
+          {
+            reservedIncludedSeconds: 60,
+            reservedBonusSeconds: 50,
+            billableSeconds: 100,
+            allocations: [{ grantId: "older", seconds: 50 }]
+          },
+          {
+            reservedIncludedSeconds: 60,
+            reservedBonusSeconds: 50,
+            billableSeconds: 200,
+            allocations: [{ grantId: "older", seconds: 50 }]
+          },
+          {
+            reservedIncludedSeconds: 60,
+            reservedBonusSeconds: 50,
+            billableSeconds: 50,
+            allocations: [{ grantId: "older", seconds: 50 }]
+          }
+        ],
+        older
+      )
     ).toBe(40 + 50 + 0);
   });
 
   it("skips a call whose included, bonus, or billable figure is missing", () => {
+    const counted = {
+      reservedIncludedSeconds: 0,
+      reservedBonusSeconds: 40,
+      billableSeconds: 25,
+      allocations: [{ grantId: "older", seconds: 40 }]
+    };
     expect(
-      settledBonusSeconds([
-        { reservedIncludedSeconds: Number.NaN, reservedBonusSeconds: 50, billableSeconds: 100 },
-        { reservedIncludedSeconds: -1, reservedBonusSeconds: 50, billableSeconds: 100 },
-        { reservedIncludedSeconds: 0, reservedBonusSeconds: 0, billableSeconds: 100 },
-        { reservedIncludedSeconds: 0, reservedBonusSeconds: 40, billableSeconds: Number.NaN },
-        { reservedIncludedSeconds: 0, reservedBonusSeconds: 40, billableSeconds: 0 },
-        { reservedIncludedSeconds: 0, reservedBonusSeconds: 40, billableSeconds: 25 }
-      ])
+      settledBonusSecondsForGrants(
+        [
+          { reservedIncludedSeconds: Number.NaN, reservedBonusSeconds: 50, billableSeconds: 100, allocations: [counted.allocations[0]] },
+          { reservedIncludedSeconds: -1, reservedBonusSeconds: 50, billableSeconds: 100, allocations: [counted.allocations[0]] },
+          { reservedIncludedSeconds: 0, reservedBonusSeconds: 0, billableSeconds: 100, allocations: [counted.allocations[0]] },
+          { reservedIncludedSeconds: 0, reservedBonusSeconds: 40, billableSeconds: Number.NaN, allocations: [counted.allocations[0]] },
+          { reservedIncludedSeconds: 0, reservedBonusSeconds: 40, billableSeconds: 0, allocations: [counted.allocations[0]] },
+          counted
+        ],
+        older
+      )
     ).toBe(25);
   });
 
   it("charges only the grants named in the reserve snapshot", () => {
-    const older = new Set(["older"]);
-    expect(settledBonusSecondsForGrants(null, older)).toBe(0);
     expect(
       settledBonusSecondsForGrants(
         [

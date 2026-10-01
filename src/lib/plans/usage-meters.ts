@@ -156,24 +156,11 @@ function committedBonusSeconds(call: SettledBonusCall): number {
 }
 
 /**
- * Bonus seconds a settled call actually committed. Matches settlement:
- * included is filled first, then bonus, and bonus cannot exceed what the
- * reservation held. A missing included figure contributes nothing: treating
- * it as zero would bill the whole call to the pack.
- */
-export function settledBonusSeconds(
-  calls: readonly SettledBonusCall[] | null | undefined
-): number {
-  let total = 0;
-  for (const call of calls ?? []) total += committedBonusSeconds(call);
-  return total;
-}
-
-/**
  * Committed bonus that the reserve snapshot charged to `grantIds`.
  * Seconds with no snapshot, or charged to a grant outside the set (expired
  * or bought this window), are left out so they cannot be poured onto a
- * different still-live pack.
+ * different still-live pack. A call with no usable included, bonus, or
+ * billable figure contributes nothing.
  */
 export function settledBonusSecondsForGrants(
   calls: readonly SettledBonusCall[] | null | undefined,
