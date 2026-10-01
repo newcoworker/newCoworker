@@ -331,10 +331,20 @@ describe("lupe-bugbot-wake.sh", () => {
     expect(res.workflows).toBe("");
   });
 
-  it("does not dispatch when the lupe check already succeeded for this head", () => {
+  it("does not dispatch when the check's own run already reviewed this head", () => {
     const sb = makeSandbox();
     writeJson(sb.dir, "check-runs.json", {
-      check_runs: [{ name: "lupe", status: "completed", conclusion: "success" }]
+      check_runs: [
+        {
+          name: "lupe",
+          status: "completed",
+          conclusion: "success",
+          details_url: "https://github.com/owner/repo/actions/runs/77/job/1"
+        }
+      ]
+    });
+    writeJson(sb.dir, "jobs.json", {
+      jobs: [{ steps: [{ name: "Loupe review", conclusion: "success" }] }]
     });
     const res = runScript(WAKE, sb.dir, sb.bin, {
       HEAD_SHA: SHA,
@@ -342,8 +352,33 @@ describe("lupe-bugbot-wake.sh", () => {
       HEAD_BRANCH: "cursor/example-a8f4"
     });
     expect(res.status).toBe(0);
-    expect(res.stderr).toMatch(/already succeeded/);
+    expect(res.stderr).toMatch(/already reviewed/);
+    expect(res.stderr).toMatch(/run 77/);
     expect(res.workflows).toBe("");
+  });
+
+  it("dispatches when the check succeeded but its review step was skipped and the head_sha run list misses it", () => {
+    const sb = makeSandbox();
+    writeJson(sb.dir, "check-runs.json", {
+      check_runs: [
+        {
+          name: "lupe",
+          status: "completed",
+          conclusion: "success",
+          details_url: "https://github.com/owner/repo/actions/runs/88/job/2"
+        }
+      ]
+    });
+    writeJson(sb.dir, "jobs.json", {
+      jobs: [{ steps: [{ name: "Loupe review", conclusion: "skipped" }] }]
+    });
+    const res = runScript(WAKE, sb.dir, sb.bin, {
+      HEAD_SHA: SHA,
+      PR_NUMBER: "56",
+      HEAD_BRANCH: "cursor/example-a8f4"
+    });
+    expect(res.status).toBe(0);
+    expect(res.workflows).toMatch(/pr_number=56/);
   });
 
   it("does not dispatch a stale Bugbot SHA over the current head", () => {

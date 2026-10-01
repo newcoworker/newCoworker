@@ -41,8 +41,12 @@ pause, failure, cancelled, timed_out, skipped, or action_required).
 and Loupe v0.2.0 forces that choice for structured findings. Triage uses
 `claude-haiku-4-5`, which accepts the same tool_choice. A late Bugbot
 non-success dispatches that workflow from `lupe-bugbot-wake.yml` only when
-this head has no in-progress `lupe` check and no successful review already,
-so the dispatch cannot cancel the pull_request run via `cancel-in-progress`.
+this head has no in-progress `lupe` check and the check's own Actions run
+does not show a succeeded "Loupe review" step. A gate skip also concludes
+the check success, and a workflow-run `head_sha` query can miss that run
+when it is filed on the merge commit, so the step is read from the check's
+`details_url`. That keeps `cancel-in-progress` from aborting the
+pull_request review, and it still dispatches after a gate skip.
 The review check stays named `lupe` (a skipped job in the same workflow would
 erase it). Dependabot pull requests skip the model and still report the job
 success. `cursor-automerge.sh` then accepts lupe SUCCESS plus zero
