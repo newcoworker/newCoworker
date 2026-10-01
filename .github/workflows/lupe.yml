@@ -122,23 +122,22 @@ jobs:
             gh api "repos/$REPO/pulls/$PR_NUMBER" | jq '{pull_request: .}' > "$dest"
           fi
 
-      # Sonnet 5 and Sonnet 5.5 both failed in CI. claude-sonnet-4-6 is
-      # Loupe's verify default and still accepts the forced tool_choice
-      # v0.2.0 sends. Triage stays on claude-haiku-4-5.
+      # The fork Action at v0.2.2-nc.1 enables Sonnet 5.5. Triage stays
+      # on claude-haiku-4-5.
       - name: Loupe review
         if: >-
           success() &&
           steps.fork.outputs.skip != 'true' &&
           steps.dependabot.outputs.skip != 'true' &&
           steps.gate.outputs.decision == 'review'
-        uses: Gigadrive/lupe/apps/action@v0.2.0
+        uses: newcoworker/lupe/apps/action@v0.2.2-nc.1
         with:
           provider: anthropic
           profile: chill
           max-cost-usd: "2"
           skip-draft: "true"
           fail-on-severity: "none"
-          models: '{"triage":"claude-haiku-4-5","review":"claude-sonnet-4-6","verify":"claude-sonnet-4-6","deep":"claude-sonnet-4-6"}'
+          models: '{"triage":"claude-haiku-4-5","review":"claude-sonnet-5-5","verify":"claude-sonnet-5-5","deep":"claude-sonnet-5-5"}'
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           GITHUB_EVENT_NAME: pull_request
