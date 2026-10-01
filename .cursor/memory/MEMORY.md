@@ -122,6 +122,7 @@ Project memory store. Read the linked file before acting; do not re-derive a kno
 - [Ollama context length never left kvm8](project_ollama_context_length_fleet_gap.md) - fleet truncated at 4096; debug/apply-ollama-context.ts
 - [Measure the machine, not the plan](feedback_measure_the_machine_not_the_plan.md) - packs make spend self-healing; ask what happens at exhaustion
 - [SMS window follows the billing anchor](project_sms_window_anchored_to_billing_period.md) - one SQL definition; changeover branch dies 2026-09-30
+- [PLAN card grants are this window](project_plan_card_period_grants.md) - full size only for packs bought this window; older packs add leftover balance, not last period's spend
 - [gh merge --delete-branch worktree trap](project_gh_merge_delete_branch_worktree_trap.md) - skips the REMOTE delete; ls-remote then push --delete
 - [Business deletes: what looks disposable but isn't](project_business_delete_looks_disposable_traps.md) - HQ active with NULL Stripe ids; 138 CASCADE / 9 orphan
 - [Vercel CLI for historical logs](feedback_vercel_cli_for_historical_logs.md) - vercel logs --since/--query --json; REST endpoints 404
