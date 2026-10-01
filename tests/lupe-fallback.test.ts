@@ -83,6 +83,20 @@ if [[ "\$endpoint" == *"/pulls" ]]; then
   exit 0
 fi
 
+if [[ "\$endpoint" == *"/actions/workflows/"*"/runs"* ]]; then
+  if [ -f "$STUB_DIR/workflow-runs-api.json" ]; then
+    apply_jq "\$(cat "$STUB_DIR/workflow-runs-api.json")"
+  else
+    apply_jq '{"workflow_runs":[]}'
+  fi
+  exit 0
+fi
+
+if [[ "\$endpoint" == *"/actions/runs/"*"/jobs" ]]; then
+  apply_jq "\$(cat "$STUB_DIR/jobs.json")"
+  exit 0
+fi
+
 if [[ "\$endpoint" == *"/contents/"* ]]; then
   if [ -f "$STUB_DIR/contents-missing" ]; then
     echo "HTTP 404: Not Found" >&2
@@ -165,6 +179,21 @@ describe("lupe-fallback-gate.sh", () => {
     expect(res.status).toBe(0);
     expect(res.stdout.trim()).toBe("skip");
     expect(res.stderr).toMatch(/fork/);
+  });
+
+  it("skips Dependabot by author or branch without reading checks", () => {
+    for (const view of [
+      openPr({ author: { login: "app/dependabot" }, headRefName: "dependabot/npm/left-pad-1.0.0" }),
+      openPr({ author: { login: "someone" }, headRefName: "dependabot/github_actions/actions-checkout-5" })
+    ]) {
+      const sb = makeSandbox();
+      writeJson(sb.dir, "pr.json", view);
+      const res = runScript(GATE, sb.dir, sb.bin, { PR: "18", WAIT_SECONDS: "0" });
+      expect(res.status).toBe(0);
+      expect(res.stdout.trim()).toBe("skip");
+      expect(res.stderr).toMatch(/Dependabot/);
+      expect(res.log).not.toMatch(/check-runs/);
+    }
   });
 
   it("skips a stale head SHA", () => {
@@ -277,6 +306,68 @@ describe("lupe-bugbot-wake.sh", () => {
     expect(res.status).toBe(0);
     expect(res.workflows).toMatch(/--ref cursor\/from-sha-a8f4/);
     expect(res.workflows).toMatch(/pr_number=45/);
+  });
+
+  it("does not dispatch when Loupe is already running for this head", () => {
+    const sb = makeSandbox();
+    writeJson(sb.dir, "workflow-runs-api.json", {
+      workflow_runs: [{ id: 9, status: "in_progress", conclusion: null }]
+    });
+    const res = runScript(WAKE, sb.dir, sb.bin, {
+      HEAD_SHA: SHA,
+      PR_NUMBER: "47",
+      HEAD_BRANCH: "cursor/example-a8f4"
+    });
+    expect(res.status).toBe(0);
+    expect(res.stderr).toMatch(/already running/);
+    expect(res.workflows).toBe("");
+  });
+
+  it("does not dispatch when Loupe already reviewed this head", () => {
+    const sb = makeSandbox();
+    writeJson(sb.dir, "workflow-runs-api.json", {
+      workflow_runs: [{ id: 9, status: "completed", conclusion: "success" }]
+    });
+    writeJson(sb.dir, "jobs.json", {
+      jobs: [{ steps: [{ name: "Loupe review", conclusion: "success" }] }]
+    });
+    const res = runScript(WAKE, sb.dir, sb.bin, {
+      HEAD_SHA: SHA,
+      PR_NUMBER: "48",
+      HEAD_BRANCH: "cursor/example-a8f4"
+    });
+    expect(res.status).toBe(0);
+    expect(res.stderr).toMatch(/already reviewed/);
+    expect(res.workflows).toBe("");
+  });
+
+  it("dispatches when the earlier Loupe run skipped the review step", () => {
+    const sb = makeSandbox();
+    writeJson(sb.dir, "workflow-runs-api.json", {
+      workflow_runs: [{ id: 9, status: "completed", conclusion: "success" }]
+    });
+    writeJson(sb.dir, "jobs.json", {
+      jobs: [{ steps: [{ name: "Loupe review", conclusion: "skipped" }] }]
+    });
+    const res = runScript(WAKE, sb.dir, sb.bin, {
+      HEAD_SHA: SHA,
+      PR_NUMBER: "49",
+      HEAD_BRANCH: "cursor/example-a8f4"
+    });
+    expect(res.status).toBe(0);
+    expect(res.workflows).toMatch(/pr_number=49/);
+  });
+
+  it("does not dispatch a Dependabot branch", () => {
+    const sb = makeSandbox();
+    const res = runScript(WAKE, sb.dir, sb.bin, {
+      HEAD_SHA: SHA,
+      PR_NUMBER: "50",
+      HEAD_BRANCH: "dependabot/npm/left-pad-1.0.0"
+    });
+    expect(res.status).toBe(0);
+    expect(res.stderr).toMatch(/Dependabot/);
+    expect(res.workflows).toBe("");
   });
 
   it("fails when the PR branch does not contain lupe.yml", () => {

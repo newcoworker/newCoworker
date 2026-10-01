@@ -37,6 +37,38 @@ if [ -z "$HEAD_BRANCH" ]; then
   HEAD_BRANCH=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json headRefName --jq '.headRefName')
 fi
 
+case "$HEAD_BRANCH" in
+  dependabot/*)
+    log "PR #$PR_NUMBER is a Dependabot branch; not dispatching Loupe."
+    exit 0
+    ;;
+esac
+
+# Do not dispatch over a run that is already in flight or that already
+# posted a review for this SHA. cancel-in-progress on lupe.yml would abort
+# the pull_request job's review, and a second dispatch would review the
+# same head again. A completed run whose "Loupe review" step was skipped
+# only means Bugbot was SUCCESS at that time. This wake exists because
+# Bugbot is non-success now, so that skip is not coverage.
+runs=$(gh api "repos/$REPO/actions/workflows/lupe.yml/runs?head_sha=${HEAD_SHA}&per_page=10" \
+  --jq '.workflow_runs[] | {id, status, conclusion}')
+if [ -n "$runs" ]; then
+  in_flight=$(printf '%s\n' "$runs" | jq -s '[.[] | select(.status != "completed")] | length')
+  if [ "$in_flight" -gt 0 ]; then
+    log "Loupe is already running for $HEAD_SHA; not dispatching."
+    exit 0
+  fi
+  ids=$(printf '%s\n' "$runs" | jq -r 'select(.status == "completed") | .id')
+  for id in $ids; do
+    reviewed=$(gh api "repos/$REPO/actions/runs/${id}/jobs" \
+      --jq '[.jobs[].steps[]? | select(.name == "Loupe review" and .conclusion == "success")] | length')
+    if [ "${reviewed:-0}" -gt 0 ]; then
+      log "Loupe already reviewed $HEAD_SHA (run $id); not dispatching."
+      exit 0
+    fi
+  done
+fi
+
 # pull_request runs are the primary path. This wake only matters once the
 # branch actually contains lupe.yml; dispatching a ref that lacks the file
 # 404s and would not create a lupe check.

@@ -15,6 +15,9 @@ name: lupe
 # Drafts are skipped inside the gate (and again by the Action's skip-draft)
 # so the job concludes success instead of skipped. A skipped job would fail
 # the e2e gate, which treats skipped as a hard failure.
+# Dependabot branches are skipped there too. Those PRs never get Bugbot, so
+# a review would always run, and the threads would deadlock
+# dependabot-automerge the way a required Bugbot check would.
 
 on:
   pull_request:
