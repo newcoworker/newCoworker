@@ -487,21 +487,22 @@ describe("lupe-bugbot-wake.sh", () => {
 });
 
 describe("Loupe workflow pins", () => {
-  it("pins the Action, Sonnet 4.6, Haiku 4.5, chill, and the two dollar cap", () => {
+  it("pins the fork Action, Sonnet 5.5, Haiku 4.5, chill, and the two dollar cap", () => {
     const workflow = readFileSync(LUPE_WORKFLOW, "utf8");
     const config = readFileSync(LUPE_CONFIG, "utf8");
     const wake = readFileSync(WAKE_WORKFLOW, "utf8");
     const wakeScript = readFileSync(WAKE, "utf8");
-    expect(workflow).toContain("Gigadrive/lupe/apps/action@v0.2.0");
+    expect(workflow).toContain("newcoworker/lupe/apps/action@v0.2.2-nc.1");
+    expect(workflow).not.toContain("Gigadrive/lupe");
     expect(workflow).toContain("provider: anthropic");
     expect(workflow).toContain("profile: chill");
     expect(workflow).toContain('max-cost-usd: "2"');
     expect(workflow).toContain('fail-on-severity: "none"');
     expect(workflow).toContain('skip-draft: "true"');
     expect(workflow).toContain(
-      '{"triage":"claude-haiku-4-5","review":"claude-sonnet-4-6","verify":"claude-sonnet-4-6","deep":"claude-sonnet-4-6"}'
+      '{"triage":"claude-haiku-4-5","review":"claude-sonnet-5-5","verify":"claude-sonnet-5-5","deep":"claude-sonnet-5-5"}'
     );
-    expect(workflow).not.toContain("claude-sonnet-5");
+    expect(workflow).not.toContain("claude-sonnet-4-6");
     expect(workflow).toContain("context=loupe-reviewed");
     expect(workflow).toContain("statuses: write");
     expect(workflow).toContain("github.actor == 'dependabot[bot]'");
@@ -512,10 +513,10 @@ describe("Loupe workflow pins", () => {
     expect(workflow).toContain("contents: read");
     expect(workflow).toContain("pull-requests: write");
     expect(workflow).toContain("checks: read");
-    expect(config).toContain("review: claude-sonnet-4-6");
-    expect(config).toContain("verify: claude-sonnet-4-6");
-    expect(config).toContain("deep: claude-sonnet-4-6");
-    expect(config).not.toContain("claude-sonnet-5");
+    expect(config).toContain("review: claude-sonnet-5-5");
+    expect(config).toContain("verify: claude-sonnet-5-5");
+    expect(config).toContain("deep: claude-sonnet-5-5");
+    expect(config).not.toContain("claude-sonnet-4-6");
     expect(config).toContain("triage: claude-haiku-4-5");
     expect(config).toContain("max_cost_usd: 2");
     expect(config).toContain("profile: chill");
