@@ -615,7 +615,7 @@ log "cloudflared installed (tunnel credentials required via deploy-client.sh)."
 #   NEWCOWORKER_REPO_REF, branch/tag/sha to check out (default: main)
 #   NEWCOWORKER_REPO_PATH, filesystem destination (default: /opt/newcoworker-repo)
 # ------------------------------------------------------------------
-NEWCOWORKER_REPO_URL="${NEWCOWORKER_REPO_URL:-https://github.com/brianlane/newCoworker.git}"
+NEWCOWORKER_REPO_URL="${NEWCOWORKER_REPO_URL:-https://github.com/newcoworker/newCoworker.git}"
 NEWCOWORKER_REPO_REF="${NEWCOWORKER_REPO_REF:-main}"
 NEWCOWORKER_REPO_PATH="${NEWCOWORKER_REPO_PATH:-/opt/newcoworker-repo}"
 

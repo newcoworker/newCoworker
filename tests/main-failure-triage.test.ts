@@ -125,7 +125,7 @@ function run(sb: Sandbox, attempt: number, env: Record<string, string> = {}) {
       STUB_DIR: sb.dir,
       RUN_ID: "31068979036",
       RUN_ATTEMPT: String(attempt),
-      RUN_URL: "https://github.com/brianlane/newCoworker/actions/runs/31068979036",
+      RUN_URL: "https://github.com/newcoworker/newCoworker/actions/runs/31068979036",
       RUN_TITLE: "Answer the sales email instead of announcing it (#1209)",
       REPO: "brianlane/newCoworker",
       RESEND_API_KEY: "test-key",

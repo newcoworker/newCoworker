@@ -20,7 +20,7 @@ with `public_key_ids: [568047]`. Hostinger returned success, the box came up
 `ct_install_monarx`, and the key was never in root's `authorized_keys`
 (verified by hand 5.5h later, so not a cloud-init race). The provision died at
 17% on `All configured authentication methods failed` holding a paid box.
-Fixed in [#1740](https://github.com/brianlane/newCoworker/pull/1740).
+Fixed in [#1740](https://github.com/newcoworker/newCoworker/pull/1740).
 
 **Why it hid for months.** Until [[project-hostinger-purchase-response-shape]]
 was fixed (#1696, 2026-08-28), every purchase threw on the reply parse, so
