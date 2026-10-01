@@ -69,7 +69,7 @@ function buildBridgeRedeployCommand(ref: string): string {
   return `set -euo pipefail
 NEWCOWORKER_REPO_PATH="/opt/newcoworker-repo"
 NEWCOWORKER_REPO_REF='${ref}'
-NEWCOWORKER_REPO_URL="https://github.com/brianlane/newCoworker.git"
+NEWCOWORKER_REPO_URL="https://github.com/newcoworker/newCoworker.git"
 VOICE_BRIDGE_SRC="\${NEWCOWORKER_REPO_PATH}/vps/voice-bridge"
 VOICE_BRIDGE_DEST="/opt/voice-bridge"
 

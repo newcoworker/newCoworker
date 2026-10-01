@@ -1389,7 +1389,7 @@ describe("buildDefaultPostInstallScript", () => {
 
   it("uses default repo URL + ref + tier when no options are passed", () => {
     const s = buildDefaultPostInstallScript();
-    expect(s).toContain("https://github.com/brianlane/newCoworker.git");
+    expect(s).toContain("https://github.com/newcoworker/newCoworker.git");
     expect(s).toContain("REPO_REF='main'");
     // Default tier is "standard" (now KVM 2, the Jul 2026 default flip),
     // the bootstrap loader emits `TIER='standard' VPS_SIZE='kvm2' bash …`.
