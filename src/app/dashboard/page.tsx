@@ -144,15 +144,17 @@ export default async function DashboardPage() {
         )
       : null;
 
-  // PLAN meters: included allotment + full grant size of unexpired packs
-  // (not leftover pack balance). Auto-reload still uses remaining headroom.
+  // PLAN meters: this period's included allotment, plus packs bought this
+  // window at full size, plus the still-spendable balance of older packs.
+  // Auto-reload still uses remaining headroom.
   const voiceMeter = voiceSnapshot
     ? planMeterMinutes(
         voicePlanMeter({
           committedIncludedSeconds: voiceSnapshot.committedIncludedSeconds,
           tierCapSeconds: voiceSnapshot.tierCapSeconds,
-          unexpiredPurchasedSeconds: voiceSnapshot.bonusSecondsPurchased,
-          unexpiredConsumedSeconds: voiceSnapshot.bonusSecondsConsumed
+          grants: voiceSnapshot.bonusGrants,
+          windowStart: voiceSnapshot.stripePeriodStart,
+          bonusDrawnThisPeriodSeconds: voiceSnapshot.bonusDrawnThisPeriodSeconds
         })
       )
     : null;
