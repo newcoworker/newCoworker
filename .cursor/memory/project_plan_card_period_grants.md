@@ -12,6 +12,6 @@ A pack bought this window raises the denominator by its full original size while
 
 AI credit is not drained per turn, so the unexpired credit balance stays in the denominator every period. Standard with no credit pack is spend over $10.
 
-The math is `src/lib/plans/usage-meters.ts`. Voice this-window pack draw comes from settled reservations (included filled first, then bonus, capped at what the reservation held), not from lifetime `purchased - remaining`. Auto-reload and the billing page still show remaining bonus separately.
+The math is `src/lib/plans/usage-meters.ts`. Voice this-window pack draw comes from settled reservations, and only from the `grant_id` on the reserve snapshot for packs that are still live and were bought before this window. A minute charged to a pack that expired is not poured onto a different pack. Auto-reload and the billing page still show remaining bonus separately.
 
 Related: [[project_sms_window_anchored_to_billing_period]].

@@ -12,7 +12,7 @@ import { getTierLimits } from "@/lib/plans/limits";
 import type { PlanTier } from "@/lib/plans/tier";
 import { deriveMonthlyQuotaWindow } from "../../../supabase/functions/_shared/billing_period_window";
 import { soonestExpiryAt } from "@/lib/billing/usage-period";
-import { settledBonusSeconds, sumUsageGrants, type UsageGrant } from "@/lib/plans/usage-meters";
+import { settledBonusSecondsForGrants, sumUsageGrants, type BonusGrantAllocation, type UsageGrant } from "@/lib/plans/usage-meters";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -114,34 +114,43 @@ export async function getVoiceBillingSnapshotForBusiness(
   const nowIso = new Date().toISOString();
   const { data: bonusRows } = await db
     .from("voice_bonus_grants")
-    .select("seconds_purchased, seconds_remaining, purchased_at, expires_at")
+    .select("id, seconds_purchased, seconds_remaining, purchased_at, expires_at")
     .eq("business_id", businessId)
     .is("voided_at", null)
     .gt("expires_at", nowIso);
 
   const grantInputs: UsageGrant[] = [];
+  const olderGrantIds = new Set<string>();
+  const windowStartMs = Date.parse(periodStart);
   // Expiries come from the rows already fetched for the balance rather than a
   // second query. A drained grant is skipped: its expiry is not a date any
   // displayed balance disappears on, so surfacing it would be misleading.
   const liveExpiries: (string | null)[] = [];
   for (const g of bonusRows ?? []) {
     const row = g as {
+      id?: string;
       seconds_purchased?: number;
       seconds_remaining?: number;
       purchased_at?: string | null;
       expires_at?: string | null;
     };
+    const purchasedAt = typeof row.purchased_at === "string" ? row.purchased_at : null;
     grantInputs.push({
       purchased: row.seconds_purchased ?? 0,
       remaining: row.seconds_remaining ?? 0,
-      purchasedAt: typeof row.purchased_at === "string" ? row.purchased_at : null,
+      purchasedAt,
       expiresAt: typeof row.expires_at === "string" ? row.expires_at : null
     });
+    const purchasedMs = Date.parse(purchasedAt ?? "");
+    const boughtThisWindow = Number.isFinite(purchasedMs) && purchasedMs >= windowStartMs;
+    if (!boughtThisWindow && typeof row.id === "string" && row.id.length > 0) {
+      olderGrantIds.add(row.id);
+    }
     const seconds = Number(row.seconds_remaining ?? 0);
     if (seconds > 0) liveExpiries.push(row.expires_at ?? null);
   }
   const bonusTotals = sumUsageGrants(grantInputs);
-  const bonusDrawn = await bonusDrawnThisPeriodSeconds(db, businessId, periodStart);
+  const bonusDrawn = await bonusDrawnThisPeriodSeconds(db, businessId, periodStart, olderGrantIds);
 
   const headroom = Math.max(0, tierCap - committed - reservedSum);
 
@@ -170,14 +179,15 @@ const BONUS_DRAW_PAGE = 1000;
 async function bonusDrawnThisPeriodSeconds(
   db: SupabaseClient,
   businessId: string,
-  periodStart: string
+  periodStart: string,
+  olderGrantIds: ReadonlySet<string>
 ): Promise<number> {
   let total = 0;
   for (let from = 0; ; from += BONUS_DRAW_PAGE) {
     const { data, error } = await db
       .from("voice_reservations")
       .select(
-        "reserved_included_seconds, reserved_bonus_seconds, voice_settlements!inner(billable_seconds)"
+        "reserved_included_seconds, reserved_bonus_seconds, bonus_grant_allocations, voice_settlements!inner(billable_seconds)"
       )
       .eq("business_id", businessId)
       .eq("stripe_period_start_key", periodStart)
@@ -190,11 +200,12 @@ async function bonusDrawnThisPeriodSeconds(
       return total;
     }
     const rows = data ?? [];
-    total += settledBonusSeconds(
+    total += settledBonusSecondsForGrants(
       rows.map((row) => {
         const r = row as {
           reserved_included_seconds?: number | null;
           reserved_bonus_seconds?: number | null;
+          bonus_grant_allocations?: unknown;
           voice_settlements?: Array<{ billable_seconds?: number | null }> | null;
         };
         let billable = 0;
@@ -205,11 +216,27 @@ async function bonusDrawnThisPeriodSeconds(
         return {
           reservedIncludedSeconds: Number(r.reserved_included_seconds),
           reservedBonusSeconds: Number(r.reserved_bonus_seconds),
-          billableSeconds: billable
+          billableSeconds: billable,
+          allocations: readBonusAllocations(r.bonus_grant_allocations)
         };
-      })
+      }),
+      olderGrantIds
     );
     if (rows.length < BONUS_DRAW_PAGE) break;
   }
   return total;
+}
+
+function readBonusAllocations(raw: unknown): BonusGrantAllocation[] {
+  if (!Array.isArray(raw)) return [];
+  const allocations: BonusGrantAllocation[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as { grant_id?: unknown; seconds?: unknown };
+    const grantId = typeof rec.grant_id === "string" ? rec.grant_id : "";
+    const seconds = Number(rec.seconds);
+    if (!grantId || !Number.isFinite(seconds) || seconds <= 0) continue;
+    allocations.push({ grantId, seconds });
+  }
+  return allocations;
 }
