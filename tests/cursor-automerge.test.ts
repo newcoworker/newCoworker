@@ -170,6 +170,7 @@ function greenChecks(extra: Array<{ name: string; status: string; conclusion: st
       { name: "label-dependabot", status: "completed", conclusion: "skipped" },
       { name: "auto-merge", status: "completed", conclusion: "skipped" },
       { name: "cursor-auto-merge", status: "completed", conclusion: "skipped" },
+      { name: "lupe-bugbot-wake", status: "completed", conclusion: "skipped" },
       ...extra
     ]
   };
@@ -310,11 +311,12 @@ describe("cursor-automerge.sh", () => {
     });
     const res = run(sb);
     expect(res.status).toBe(0);
-    expect(res.out).toMatch(/has no Cursor Bugbot check/);
+    expect(res.out).toMatch(/no AI reviewer SUCCESS/);
+    expect(res.out).toMatch(/Cursor Bugbot: missing/);
     expect(res.merges).toBe("");
   });
 
-  it("skips when Cursor Bugbot is NEUTRAL", () => {
+  it("skips when Cursor Bugbot is NEUTRAL and lupe did not succeed", () => {
     const sb = makeSandbox();
     seedGreenPr(sb, 15);
     writeJson(sb, "check-runs.json", {
@@ -325,7 +327,136 @@ describe("cursor-automerge.sh", () => {
     });
     const res = run(sb);
     expect(res.status).toBe(0);
-    expect(res.out).toMatch(/Cursor Bugbot is not SUCCESS/);
+    expect(res.out).toMatch(/no AI reviewer SUCCESS/);
+    expect(res.out).toMatch(/Cursor Bugbot: completed\/neutral/);
+    expect(res.merges).toBe("");
+  });
+
+  it("squash-merges when Cursor Bugbot is NEUTRAL, lupe is SUCCESS, and threads are resolved", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 30);
+    writeJson(sb, "check-runs.json", {
+      check_runs: [
+        { name: "Tests", status: "completed", conclusion: "success" },
+        { name: "Cursor Bugbot", status: "completed", conclusion: "neutral" },
+        { name: "lupe", status: "completed", conclusion: "success" },
+        { name: "lupe-bugbot-wake", status: "completed", conclusion: "skipped" }
+      ]
+    });
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/lupe SUCCESS \(Cursor Bugbot fallback\)/);
+    expect(res.merges).toMatch(/pr merge 30 .*--squash/);
+    expect(res.workflows).toMatch(/workflow run CI /);
+  });
+
+  it("squash-merges when Cursor Bugbot is missing and lupe is SUCCESS", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 31);
+    writeJson(sb, "check-runs.json", {
+      check_runs: [
+        { name: "Tests", status: "completed", conclusion: "success" },
+        { name: "lupe", status: "completed", conclusion: "success" }
+      ]
+    });
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/lupe SUCCESS \(Cursor Bugbot fallback\)/);
+    expect(res.merges).toMatch(/pr merge 31 /);
+  });
+
+  it("squash-merges when Cursor Bugbot failed or was skipped and lupe is SUCCESS", () => {
+    for (const [pr, conclusion] of [
+      [32, "failure"],
+      [33, "cancelled"],
+      [34, "timed_out"],
+      [35, "skipped"],
+      [36, "action_required"]
+    ] as const) {
+      const sb = makeSandbox();
+      seedGreenPr(sb, pr);
+      writeJson(sb, "check-runs.json", {
+        check_runs: [
+          { name: "Tests", status: "completed", conclusion: "success" },
+          { name: "Cursor Bugbot", status: "completed", conclusion },
+          { name: "lupe", status: "completed", conclusion: "success" }
+        ]
+      });
+      const res = run(sb);
+      expect(res.status, conclusion).toBe(0);
+      expect(res.merges, conclusion).toMatch(new RegExp(`pr merge ${pr} `));
+    }
+  });
+
+  it("does not merge a Loupe fallback while a review thread is unresolved", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 37);
+    writeJson(sb, "check-runs.json", {
+      check_runs: [
+        { name: "Tests", status: "completed", conclusion: "success" },
+        { name: "Cursor Bugbot", status: "completed", conclusion: "neutral" },
+        { name: "lupe", status: "completed", conclusion: "success" }
+      ]
+    });
+    writeJson(sb, "graphql.json", {
+      data: {
+        repository: {
+          pullRequest: { reviewThreads: { nodes: [{ isResolved: false }] } }
+        }
+      }
+    });
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/1 unresolved review thread/);
+    expect(res.merges).toBe("");
+  });
+
+  it("does not merge a Loupe fallback when another check failed", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 38);
+    writeJson(sb, "check-runs.json", {
+      check_runs: [
+        { name: "Tests", status: "completed", conclusion: "failure" },
+        { name: "Cursor Bugbot", status: "completed", conclusion: "neutral" },
+        { name: "lupe", status: "completed", conclusion: "success" }
+      ]
+    });
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/non-success check/);
+    expect(res.out).toMatch(/Tests: failure/);
+    expect(res.merges).toBe("");
+  });
+
+  it("does not merge when lupe failed and Cursor Bugbot is NEUTRAL", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 39);
+    writeJson(sb, "check-runs.json", {
+      check_runs: [
+        { name: "Tests", status: "completed", conclusion: "success" },
+        { name: "Cursor Bugbot", status: "completed", conclusion: "neutral" },
+        { name: "lupe", status: "completed", conclusion: "failure" }
+      ]
+    });
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/no AI reviewer SUCCESS/);
+    expect(res.merges).toBe("");
+  });
+
+  it("does not merge a Loupe fallback while Cursor Bugbot is still running", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 40);
+    writeJson(sb, "check-runs.json", {
+      check_runs: [
+        { name: "Tests", status: "completed", conclusion: "success" },
+        { name: "Cursor Bugbot", status: "in_progress", conclusion: null },
+        { name: "lupe", status: "completed", conclusion: "success" }
+      ]
+    });
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/still has checks running/);
     expect(res.merges).toBe("");
   });
 
@@ -406,6 +537,8 @@ describe("cursor-automerge.sh", () => {
     const res = run(sb);
     expect(res.status).toBe(0);
     expect(res.out).toMatch(/Squash-merging PR #22/);
+    expect(res.out).toMatch(/Bugbot SUCCESS/);
+    expect(res.out).not.toMatch(/fallback/);
     expect(res.merges).toMatch(/pr merge 22 .*--squash.*--delete-branch/);
     expect(res.workflows).toMatch(/workflow run CI /);
     const views = readFileSync(join(sb.dir, "view-count"), "utf8").trim();
@@ -463,11 +596,13 @@ describe("cursor auto-merge wiring", () => {
     const src = readFileSync(E2E_GATE, "utf8");
     expect(src).toMatch(/"cursor-auto-merge"/);
     expect(src).toMatch(/EXCLUDED_CHECKS=.*cursor-auto-merge/);
+    expect(src).toMatch(/lupe-bugbot-wake/);
   });
 
   it("excludes cursor-auto-merge from the Dependabot automerge gate", () => {
     const src = readFileSync(DEPENDABOT_WORKFLOW, "utf8");
     expect(src).toMatch(/EXCLUDE_CHECKS:.*cursor-auto-merge/);
+    expect(src).toMatch(/lupe-bugbot-wake/);
   });
 
   it("loads the merger script from the default branch, not the PR head", () => {
@@ -475,7 +610,9 @@ describe("cursor auto-merge wiring", () => {
     expect(src).toContain("ref: ${{ github.event.repository.default_branch }}");
     expect(src).toContain("actions: write");
     expect(src).toContain("name: cursor-auto-merge");
-    expect(src).toContain('github.event.check_run.name == \'Cursor Bugbot\'');
+    expect(src).toContain("github.event.check_run.name == 'Cursor Bugbot'");
+    expect(src).toContain("github.event.check_run.name == 'lupe'");
+    expect(src).toContain("lupe-bugbot-wake");
   });
 
   it("CI on main accepts workflow_dispatch so a GITHUB_TOKEN merge can still deploy", () => {

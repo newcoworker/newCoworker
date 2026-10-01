@@ -32,6 +32,27 @@ stop the merge chain there rather than stacking more unmergeable work. Resume
 only on Brian's explicit signal. See [[feedback-testing]] for the other
 non-negotiable pre-merge gate.
 
+**Update (Loupe fallback):** Loupe is the approved substitute when Bugbot
+itself did not conclude SUCCESS (missing check, NEUTRAL including a spend-cap
+pause, failure, cancelled, timed_out, skipped, or action_required).
+`.github/workflows/lupe.yml` runs only in that case (profile chill, max cost
+2 USD). Review, verify, and deep use `claude-sonnet-4-6`. Sonnet 5
+(`claude-sonnet-5`) returned "model did not produce valid structured
+findings", and Sonnet 5.5 (`claude-sonnet-5-5`) rejects forced `tool_choice`.
+`claude-sonnet-4-6` is Loupe's own verify default. Triage stays
+`claude-haiku-4-5`. A late Bugbot non-success dispatches from
+`lupe-bugbot-wake.yml` only when this head has no in-progress `lupe` check
+and no `loupe-reviewed` commit status. That status is written only after the
+review step succeeds. A gate skip concludes the `lupe` check success and
+does not write it, so check success is not coverage and a workflow-run
+`head_sha` lookup is not how coverage is decided.
+The review check stays named `lupe` (a skipped job in the same workflow would
+erase it). Dependabot pull requests skip the model and still report the job
+success. `cursor-automerge.sh` then accepts lupe SUCCESS plus zero
+unresolved review threads, and it ignores a non-success Bugbot on that path
+only. Still do not merge when neither reviewer concluded SUCCESS, and still
+do not treat "the other checks are green" as the review.
+
 ## label-dependabot-check-skips
 
 The `label-dependabot` GitHub check shows "skipping" on every human-authored
@@ -290,7 +311,9 @@ gh api graphql -f query='{repository(owner:"brianlane",name:"newCoworker"){pullR
 
 Zero unresolved plus a lingering NEUTRAL means stale, so re-trigger straight
 away instead of waiting out the gate. Non-zero means Bugbot is right and
-CLAUDE.md's "go resolve my comments" reading applies.
+CLAUDE.md's "go resolve my comments" reading applies. If Loupe has concluded
+SUCCESS on that head and threads are already zero, the automerge and e2e
+gates accept that fallback and an empty commit is no longer required.
 
 Distinct from [[feedback_bugbot_down_do_not_merge]] (a 503'd Bugbot that
 never reviews) and from [[project_pr_checks_appear_in_waves]].

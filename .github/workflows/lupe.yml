@@ -1,0 +1,165 @@
+name: lupe
+
+# Fallback AI review. Runs only when Cursor Bugbot is missing SUCCESS.
+# If Bugbot has already concluded success, the gate step exits 0 and this
+# job still reports success, so it does not block the merge, and the model
+# is not called.
+#
+# check_run is NOT a trigger here. A check_run workflow that also contained
+# this job would skip "lupe" on every unrelated check and the checks API
+# (filter=latest) would erase a real review. Late Bugbot non-success is
+# handled by lupe-bugbot-wake.yml, which dispatches this workflow on the PR
+# branch. workflow_dispatch is that dispatch entry. Both load this file from
+# the ref that is running, which for pull_request is the PR head.
+#
+# Drafts are skipped inside the gate (and again by the Action's skip-draft)
+# so the job concludes success instead of skipped. A skipped job would fail
+# the e2e gate, which treats skipped as a hard failure.
+# Dependabot pull requests are skipped in an early step, the same way forks
+# are: the job still concludes success. Those PRs never get Bugbot, so a
+# review would always run, and the threads would deadlock
+# dependabot-automerge the way a required Bugbot check would. The gate
+# repeats the check for workflow_dispatch, which has no pull_request actor.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request number to review
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: write
+  checks: read
+  # Written only after the Loupe review step succeeds. The wake treats this
+  # status as "a review happened". A gate skip does not write it.
+  statuses: write
+
+concurrency:
+  group: lupe-${{ github.event.pull_request.number || inputs.pr_number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    name: lupe
+    runs-on: ubuntu-latest
+    # The gate polls Bugbot for up to 9 minutes, then the review itself runs.
+    timeout-minutes: 30
+    steps:
+      # Fork pull_request runs cannot read ANTHROPIC_API_KEY. Decide that from
+      # the event GitHub signed, not from a script in the checked-out tree:
+      # the checkout is the fork, and a script there could force a review.
+      # Exit success (do not skip the job) so the e2e gate does not treat a
+      # skipped lupe check as a hard failure.
+      - name: Note a fork pull request
+        id: fork
+        if: >-
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name != github.repository
+        run: echo "skip=true" >> "$GITHUB_OUTPUT"
+
+      # Dependabot never gets Bugbot. Running Loupe would post threads and
+      # deadlock dependabot-automerge. Exit success (do not skip the job):
+      # a skipped lupe check fails the e2e gate.
+      - name: Note a Dependabot pull request
+        id: dependabot
+        if: >-
+          github.event_name == 'pull_request' &&
+          (github.actor == 'dependabot[bot]' ||
+           github.event.pull_request.user.login == 'dependabot[bot]' ||
+           startsWith(github.event.pull_request.head.ref, 'dependabot/'))
+        run: echo "skip=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout PR head
+        if: >-
+          success() &&
+          steps.fork.outputs.skip != 'true' &&
+          steps.dependabot.outputs.skip != 'true'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Skip when Cursor Bugbot already succeeded
+        if: >-
+          success() &&
+          steps.fork.outputs.skip != 'true' &&
+          steps.dependabot.outputs.skip != 'true'
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number || inputs.pr_number }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          WAIT_SECONDS: "540"
+        run: |
+          set -euo pipefail
+          decision=$(bash .github/scripts/lupe-fallback-gate.sh)
+          echo "decision=$decision" >> "$GITHUB_OUTPUT"
+          echo "Loupe gate decision: $decision"
+
+      - name: Write the pull_request payload Loupe reads
+        if: >-
+          success() &&
+          steps.fork.outputs.skip != 'true' &&
+          steps.dependabot.outputs.skip != 'true' &&
+          steps.gate.outputs.decision == 'review'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+        run: |
+          set -euo pipefail
+          dest="$RUNNER_TEMP/lupe-event.json"
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            cp "$GITHUB_EVENT_PATH" "$dest"
+          else
+            gh api "repos/$REPO/pulls/$PR_NUMBER" | jq '{pull_request: .}' > "$dest"
+          fi
+
+      # Sonnet 5 and Sonnet 5.5 both failed in CI. claude-sonnet-4-6 is
+      # Loupe's verify default and still accepts the forced tool_choice
+      # v0.2.0 sends. Triage stays on claude-haiku-4-5.
+      - name: Loupe review
+        if: >-
+          success() &&
+          steps.fork.outputs.skip != 'true' &&
+          steps.dependabot.outputs.skip != 'true' &&
+          steps.gate.outputs.decision == 'review'
+        uses: Gigadrive/lupe/apps/action@v0.2.0
+        with:
+          provider: anthropic
+          profile: chill
+          max-cost-usd: "2"
+          skip-draft: "true"
+          fail-on-severity: "none"
+          models: '{"triage":"claude-haiku-4-5","review":"claude-sonnet-4-6","verify":"claude-sonnet-4-6","deep":"claude-sonnet-4-6"}'
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GITHUB_EVENT_NAME: pull_request
+          GITHUB_EVENT_PATH: ${{ runner.temp }}/lupe-event.json
+
+      # Explicit coverage signal. The lupe check also succeeds when the gate
+      # skips (Bugbot was SUCCESS, draft, fork, Dependabot), so check success
+      # is not "a review happened". This status is the review.
+      - name: Record that Loupe reviewed this head
+        if: >-
+          success() &&
+          steps.fork.outputs.skip != 'true' &&
+          steps.dependabot.outputs.skip != 'true' &&
+          steps.gate.outputs.decision == 'review'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          gh api --method POST "repos/$REPO/statuses/$SHA" \
+            -f state=success \
+            -f context=loupe-reviewed \
+            -f description="Loupe reviewed this head"
