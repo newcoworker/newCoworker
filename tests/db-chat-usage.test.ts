@@ -407,13 +407,16 @@ describe("getSmsBonusGrantTotals", () => {
   });
 
   it("keeps purchased_at and expires_at so leftover live draw is distinct from expired overflow", async () => {
+    // Live means expires_at > Date.now(). A fixed future instant expires and
+    // then this assertion stays red. Thirty days ahead stays live for the run.
+    const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
     const db = stubGrantRows({
       data: [
         {
           texts_purchased: 500,
           texts_remaining: 100,
           purchased_at: "2026-08-10T00:00:00.000Z",
-          expires_at: "2026-10-01T00:00:00.000Z"
+          expires_at: expiresAt
         }
       ],
       error: null
@@ -427,7 +430,7 @@ describe("getSmsBonusGrantTotals", () => {
           purchased: 500,
           remaining: 100,
           purchasedAt: "2026-08-10T00:00:00.000Z",
-          expiresAt: "2026-10-01T00:00:00.000Z"
+          expiresAt
         }
       ]
     });
@@ -480,6 +483,9 @@ describe("getSmsBonusGrantTotals", () => {
   });
 
   it("keeps expired grants on the row list but out of live totals", async () => {
+    // The second grant must still be live (expires_at > Date.now()). A fixed
+    // 2026-10-01 instant crossed that line and dropped the live totals to 0.
+    const liveExpiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
     const db = stubGrantRows({
       data: [
         {
@@ -492,7 +498,7 @@ describe("getSmsBonusGrantTotals", () => {
           texts_purchased: 1_000,
           texts_remaining: 1_000,
           purchased_at: "2026-09-05T00:00:00.000Z",
-          expires_at: "2026-10-01T00:00:00.000Z"
+          expires_at: liveExpiresAt
         }
       ],
       error: null
@@ -512,7 +518,7 @@ describe("getSmsBonusGrantTotals", () => {
           purchased: 1_000,
           remaining: 1_000,
           purchasedAt: "2026-09-05T00:00:00.000Z",
-          expiresAt: "2026-10-01T00:00:00.000Z"
+          expiresAt: liveExpiresAt
         }
       ]
     });
