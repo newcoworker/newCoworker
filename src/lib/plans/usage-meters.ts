@@ -1,21 +1,28 @@
 /**
- * PLAN-card usage meters: included allotment + unexpired purchased grants.
+ * PLAN-card usage meters.
  *
- * Product rule (locked): when a tenant buys voice minutes, texts, or AI
- * budget, the dashboard PLAN row must raise the **denominator** by the
- * full grant size for as long as that purchase is unexpired. Remaining
- * pack balance is a side bucket for auto-reload / billing detail, not the
- * meter cap. Expired packs drop out of both the extra numerator usage and
- * the extra denominator.
+ * A pack bought during the current billing window raises the denominator by
+ * its full grant size while it is unexpired, and the numerator includes what
+ * has been drawn from it this window. A pack bought in an earlier window
+ * contributes only the balance still spendable this window: minutes or texts
+ * already spent last period are not this period's budget, even while the
+ * grant has not expired. Expired grants drop out entirely.
+ *
+ * AI credit is different. It raises the cap and is not drained per turn, so
+ * the unexpired credit balance is the extra denominator in every period.
  *
  * Auto-reload thresholds still read remaining headroom (included leftover
- * + bonus remaining). This module is display math only.
+ * plus bonus remaining). This module is display math only.
  */
 
 export type PlanMeter = {
-  /** Included usage this period + usage drawn from still-unexpired grants. */
+  /** Included usage this period plus pack draw that belongs to this period. */
   used: number;
-  /** Included allotment + full grant size of still-unexpired purchases. */
+  /**
+   * Included allotment, plus full size of packs bought this window, plus the
+   * still-spendable balance of older unexpired packs (including any of that
+   * balance drawn this window).
+   */
   cap: number;
 };
 
@@ -75,77 +82,133 @@ function expiredInWindow(g: UsageGrant, startMs: number, nowMs: number): boolean
   return Number.isFinite(exp) && exp > startMs && exp <= nowMs;
 }
 
+type GrantAccount = {
+  purchased: number;
+  remaining: number;
+  consumed: number;
+};
+
+/** Remaining cannot exceed purchased, so one bad row cannot inflate the cap. */
+function grantAccount(g: UsageGrant): GrantAccount {
+  const purchased = finiteNonNeg(g.purchased);
+  const remaining = Math.min(finiteNonNeg(g.remaining), purchased);
+  return { purchased, remaining, consumed: purchased - remaining };
+}
+
+function sumAccounts(grants: readonly UsageGrant[]): GrantAccount {
+  let purchased = 0;
+  let remaining = 0;
+  let consumed = 0;
+  for (const g of grants) {
+    const account = grantAccount(g);
+    purchased += account.purchased;
+    remaining += account.remaining;
+    consumed += account.consumed;
+  }
+  return { purchased, remaining, consumed };
+}
+
 /**
- * Shared PLAN fraction. `unexpiredPurchased` is grant SIZE (not leftover
- * balance). `unexpiredConsumed` is usage drawn from those same live grants.
+ * This period's denominator: full size of packs bought this window, plus the
+ * opening balance of older packs (what is left now, plus what this window
+ * already drew from them).
  */
-function planMeter(input: {
+function periodPackMeter(input: {
   includedUsed: number;
   includedCap: number;
-  unexpiredPurchased: number;
-  unexpiredConsumed: number;
+  fresh: GrantAccount;
+  older: GrantAccount;
+  /** Draw this window that the caller has already limited to live packs. */
+  thisPeriodDraw: number;
 }): PlanMeter {
-  const includedCap = finiteNonNeg(input.includedCap);
-  const includedUsed = Math.min(finiteNonNeg(input.includedUsed), includedCap);
-  const purchased = finiteNonNeg(input.unexpiredPurchased);
-  const consumed = Math.min(finiteNonNeg(input.unexpiredConsumed), purchased);
-  return { used: includedUsed + consumed, cap: includedCap + purchased };
+  const freshDraw = Math.min(input.fresh.consumed, input.thisPeriodDraw);
+  const olderDraw = Math.min(
+    input.older.consumed,
+    Math.max(0, input.thisPeriodDraw - freshDraw)
+  );
+  return {
+    used: input.includedUsed + freshDraw + olderDraw,
+    cap: input.includedCap + input.fresh.purchased + input.older.remaining + olderDraw
+  };
+}
+
+export type SettledBonusCall = {
+  reservedIncludedSeconds: number;
+  reservedBonusSeconds: number;
+  billableSeconds: number;
+};
+
+/**
+ * Bonus seconds a settled call actually committed. Matches settlement:
+ * included is filled first, then bonus, and bonus cannot exceed what the
+ * reservation held. A missing included figure contributes nothing: treating
+ * it as zero would bill the whole call to the pack.
+ */
+export function settledBonusSeconds(
+  calls: readonly SettledBonusCall[] | null | undefined
+): number {
+  let total = 0;
+  for (const call of calls ?? []) {
+    const included = Number(call.reservedIncludedSeconds);
+    const bonusCap = Number(call.reservedBonusSeconds);
+    const billable = Number(call.billableSeconds);
+    if (!Number.isFinite(included) || included < 0) continue;
+    if (!Number.isFinite(bonusCap) || bonusCap <= 0) continue;
+    if (!Number.isFinite(billable) || billable <= 0) continue;
+    total += Math.min(Math.max(0, billable - included), bonusCap);
+  }
+  return total;
 }
 
 export function voicePlanMeter(input: {
   committedIncludedSeconds: number;
   tierCapSeconds: number;
-  unexpiredPurchasedSeconds: number;
-  unexpiredConsumedSeconds: number;
+  grants: readonly UsageGrant[] | null | undefined;
+  windowStart: string | null | undefined;
+  /**
+   * Bonus seconds settled calls committed this window. Packs bought this
+   * window do not need it: their remaining balance already says what was
+   * drawn. It attributes draw on older packs, which otherwise look like
+   * last period's spend.
+   */
+  bonusDrawnThisPeriodSeconds?: number;
+  nowMs?: number;
 }): PlanMeter {
-  return planMeter({
-    includedUsed: input.committedIncludedSeconds,
-    includedCap: input.tierCapSeconds,
-    unexpiredPurchased: input.unexpiredPurchasedSeconds,
-    unexpiredConsumed: input.unexpiredConsumedSeconds
+  const nowMs = Number.isFinite(input.nowMs) ? Number(input.nowMs) : Date.now();
+  const startMs = parseMs(input.windowStart);
+  const includedCap = finiteNonNeg(input.tierCapSeconds);
+  const includedUsed = Math.min(finiteNonNeg(input.committedIncludedSeconds), includedCap);
+  const live = (input.grants ?? []).filter((g) => isLiveGrant(g, nowMs));
+  const windowKnown = Number.isFinite(startMs);
+  const fresh = live.filter((g) => windowKnown && purchasedInWindow(g, startMs));
+  const older = live.filter((g) => !windowKnown || !purchasedInWindow(g, startMs));
+  const freshTotals = sumAccounts(fresh);
+  const olderTotals = sumAccounts(older);
+  // Grant rows win for packs bought this window. The settlement sum can only
+  // add older-pack draw on top of that.
+  const drawn = Math.max(finiteNonNeg(input.bonusDrawnThisPeriodSeconds), freshTotals.consumed);
+  return periodPackMeter({
+    includedUsed,
+    includedCap,
+    fresh: freshTotals,
+    older: olderTotals,
+    thisPeriodDraw: drawn
   });
 }
 
 /**
- * SMS window usage is a single `daily_usage` total (plan + bonus) for the
- * current billing window. Bonus only starts after the included cap, so
- * this-period pack draw is the overflow, capped by `unexpiredConsumed`
- * (this-period draw from packs that are still live, not lifetime leftover).
- *
- * Prefer {@link smsPlanMeterFromGrants}, which derives that consumed figure
- * from grant purchase/expiry times so leftover packs used this window still
- * raise the numerator, while overflow from a pack that expired this window
- * does not.
- */
-function smsPlanMeter(input: {
-  usedThisPeriod: number;
-  includedCap: number;
-  unexpiredPurchased: number;
-  unexpiredConsumed: number;
-}): PlanMeter {
-  const purchased = finiteNonNeg(input.unexpiredPurchased);
-  const consumed = Math.min(finiteNonNeg(input.unexpiredConsumed), purchased);
-  const period = finiteNonNeg(input.usedThisPeriod);
-  const includedCap = finiteNonNeg(input.includedCap);
-  const includedUsed = Math.min(period, includedCap);
-  const overflow = Math.max(0, period - includedCap);
-  return {
-    used: includedUsed + Math.min(overflow, consumed),
-    cap: includedCap + purchased
-  };
-}
-
-/**
- * Dashboard SMS PLAN meter. Live grants raise the denominator by full grant
- * size. Numerator overflow counts as live-pack draw unless a grant that
- * expired this window can explain it:
+ * Dashboard SMS PLAN meter. This-period overflow is the pack draw. It counts
+ * toward still-live packs unless a grant that expired this window can explain
+ * it:
  *
  * - leftover pack purchased last window, used this window, still live: the
- *   overflow stays (normal 30-day / period-end survival)
+ *   overflow stays, and the denominator is that pack's balance at the start
+ *   of this window (not its original size)
  * - overflow from a pack that expired this window is dropped only when that
- *   pack actually consumed, even if another live pack keeps the denominator
- *   high. An unused pack expiring does not wipe leftover live-pack draw.
- * - leftover last-window consumption cannot cover consumed expired overflow
+ *   pack actually consumed. An unused pack expiring does not wipe leftover
+ *   live-pack draw
+ * - leftover last-window consumption cannot cover consumed expired overflow,
+ *   and it does not stay in the denominator
  */
 export function smsPlanMeterFromGrants(input: {
   usedThisPeriod: number;
@@ -158,22 +221,28 @@ export function smsPlanMeterFromGrants(input: {
   const startMs = parseMs(input.windowStart);
   const grants = input.grants ?? [];
   const live = grants.filter((g) => isLiveGrant(g, nowMs));
-  const livePurchased = sumUsageGrants(live).purchased;
   const period = finiteNonNeg(input.usedThisPeriod);
   const includedCap = finiteNonNeg(input.includedCap);
+  const includedUsed = Math.min(period, includedCap);
   const overflow = Math.max(0, period - includedCap);
+  const windowKnown = Number.isFinite(startMs);
+  const fresh = live.filter((g) => windowKnown && purchasedInWindow(g, startMs));
+  const older = live.filter((g) => !windowKnown || !purchasedInWindow(g, startMs));
+  const freshTotals = sumAccounts(fresh);
+  const olderTotals = sumAccounts(older);
 
-  if (!Number.isFinite(startMs)) {
-    return smsPlanMeter({
-      usedThisPeriod: period,
+  if (!windowKnown) {
+    return periodPackMeter({
+      includedUsed,
       includedCap,
-      unexpiredPurchased: livePurchased,
-      unexpiredConsumed: 0
+      fresh: { purchased: 0, remaining: 0, consumed: 0 },
+      older: olderTotals,
+      thisPeriodDraw: 0
     });
   }
 
   const expiredThisWindow = grants.filter((g) => expiredInWindow(g, startMs, nowMs));
-  const newLiveConsumed = sumUsageGrants(live.filter((g) => purchasedInWindow(g, startMs))).consumed;
+  const newLiveConsumed = sumUsageGrants(fresh).consumed;
   const newExpiredConsumed = sumUsageGrants(
     expiredThisWindow.filter((g) => purchasedInWindow(g, startMs))
   ).consumed;
@@ -181,16 +250,18 @@ export function smsPlanMeterFromGrants(input: {
   const hasOldExpiredDraw = expiredThisWindow.some(
     (g) => !purchasedInWindow(g, startMs) && sumUsageGrants([g]).consumed > 0
   );
+  const livePurchased = freshTotals.purchased + olderTotals.purchased;
   const thisPeriodLive = Math.min(
     overflow,
     livePurchased,
     newLiveConsumed + (hasOldExpiredDraw ? 0 : rest)
   );
-  return smsPlanMeter({
-    usedThisPeriod: period,
+  return periodPackMeter({
+    includedUsed,
     includedCap,
-    unexpiredPurchased: livePurchased,
-    unexpiredConsumed: thisPeriodLive
+    fresh: freshTotals,
+    older: olderTotals,
+    thisPeriodDraw: thisPeriodLive
   });
 }
 
