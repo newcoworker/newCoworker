@@ -257,6 +257,56 @@ export type CalListedBooking = {
   attendeePhone: string | null;
 };
 
+/**
+ * Field names Cal.com uses for the number the person typed. Compared after
+ * stripping non-letters, so smsReminderNumber and attendeePhoneNumber match.
+ * `location` is not a phone: it is often "Cal Video" or a meeting URL.
+ */
+const CAL_PHONE_FIELD_KEYS = new Set([
+  "smsremindernumber",
+  "phone",
+  "phonenumber",
+  "attendeephonenumber"
+]);
+
+function calPhoneText(value: unknown): string | null {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  if (!value || typeof value !== "object") return null;
+  const inner = (value as Record<string, unknown>).value;
+  if (typeof inner !== "string") return null;
+  const trimmed = inner.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/**
+ * The attendee's phone. A Cal.com page booking usually leaves
+ * attendees[].phoneNumber empty and puts the typed number in
+ * bookingFieldsResponses.smsReminderNumber (a string on the bookings
+ * list, `{ value }` on the webhook). The list and the webhook both
+ * read it here so a booked person is recognized by that number.
+ */
+export function calBookingPhone(record: Record<string, unknown>): string | null {
+  const attendees = Array.isArray(record.attendees) ? record.attendees : [];
+  const first =
+    attendees[0] && typeof attendees[0] === "object" ? (attendees[0] as Record<string, unknown>) : {};
+  const direct = calPhoneText(first.phoneNumber) ?? calPhoneText(first.phone);
+  if (direct) return direct;
+  const bags = [record.bookingFieldsResponses, record.responses, record.userFieldsResponses];
+  for (const bag of bags) {
+    if (!bag || typeof bag !== "object") continue;
+    for (const [key, value] of Object.entries(bag as Record<string, unknown>)) {
+      const normalized = key.toLowerCase().replace(/[^a-z]/g, "");
+      if (!CAL_PHONE_FIELD_KEYS.has(normalized)) continue;
+      const found = calPhoneText(value);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
 /** Upcoming rows asked from Cal.com in one listing. Matches the other books' scan cap. */
 const CAL_UPCOMING_TAKE = 25;
 
@@ -280,7 +330,7 @@ function parseCalListedBookings(body: unknown): CalListedBooking[] {
       startIso: start,
       title: nonEmpty(row.title),
       attendeeEmail: nonEmpty(first.email),
-      attendeePhone: nonEmpty(first.phoneNumber) ?? nonEmpty(first.phone)
+      attendeePhone: calBookingPhone(row)
     });
   }
   return out;

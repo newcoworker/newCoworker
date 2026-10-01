@@ -26,6 +26,7 @@ import { CalOAuthError, refreshCalTokens } from "@/lib/cal/oauth";
 import { markCalHealthy, updateCalTokens } from "@/lib/db/cal-connections";
 import {
   CalApiError,
+  calBookingPhone,
   cancelCalBooking,
   createCalBooking,
   createCalWebhook,
@@ -188,6 +189,78 @@ describe("Cal.com API client", () => {
     ]);
     vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({ data: {} })));
     await expect(listCalUpcomingBookings(CONN as never, "")).resolves.toEqual([]);
+  });
+
+  it("reads the SMS reminder number when the attendee object has no phone", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse({
+          data: [
+            {
+              uid: "direct",
+              start: "2027-06-01T15:00:00.000Z",
+              attendees: [{ phoneNumber: "+1555", phone: "ignored" }],
+              bookingFieldsResponses: { smsReminderNumber: "+1999" }
+            },
+            {
+              uid: "reminder",
+              start: "2027-06-02T15:00:00.000Z",
+              attendees: [{ phoneNumber: "  " }],
+              bookingFieldsResponses: { location: "zoom", smsReminderNumber: "+17706306281" }
+            },
+            {
+              uid: "responses",
+              start: "2027-06-03T15:00:00.000Z",
+              responses: { smsReminderNumber: { value: "+15551111" }, location: { value: "zoom" } }
+            },
+            {
+              uid: "user-fields",
+              start: "2027-06-04T15:00:00.000Z",
+              bookingFieldsResponses: null,
+              responses: { attendeePhoneNumber: { value: "  " } },
+              userFieldsResponses: { phone: "555000" }
+            },
+            {
+              uid: "empty",
+              start: "2027-06-05T15:00:00.000Z",
+              bookingFieldsResponses: { smsReminderNumber: { value: 12 }, notes: "x" },
+              responses: "nope",
+              userFieldsResponses: 4
+            },
+            {
+              uid: "blank-field",
+              start: "2027-06-06T15:00:00.000Z",
+              attendees: ["nope"],
+              bookingFieldsResponses: { phone: "" }
+            },
+            {
+              uid: "attendee-phone",
+              start: "2027-06-07T15:00:00.000Z",
+              attendees: [{ phoneNumber: null, phone: "+1222" }]
+            },
+            {
+              uid: "attendee-object",
+              start: "2027-06-08T15:00:00.000Z",
+              attendees: [{ phone: { value: "+1444" } }]
+            }
+          ]
+        })
+      )
+    );
+    const rows = await listCalUpcomingBookings(CONN as never, null);
+    expect(rows.map((row) => [row.eventId, row.attendeePhone])).toEqual([
+      ["direct", "+1555"],
+      ["reminder", "+17706306281"],
+      ["responses", "+15551111"],
+      ["user-fields", "555000"],
+      ["empty", null],
+      ["blank-field", null],
+      ["attendee-phone", "+1222"],
+      ["attendee-object", "+1444"]
+    ]);
+    expect(calBookingPhone({})).toBeNull();
+    expect(calBookingPhone({ responses: { phone: { value: "" } } })).toBeNull();
   });
 
   it("refreshes an expiring token and marks reconnect on rejection", async () => {
