@@ -6,7 +6,7 @@
  */
 import { fireBookingGoalsForIdentities } from "@/lib/ai-flows/booking-goal-fire";
 import { processWebhookFlowEvent } from "@/lib/ai-flows/webhook-events";
-import { verifyCalWebhookSignature } from "@/lib/cal/client";
+import { calBookingPhone, verifyCalWebhookSignature } from "@/lib/cal/client";
 import { logger } from "@/lib/logger";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 
@@ -48,12 +48,7 @@ function parseCalWebhookPayload(rawBody: string): CalWebhookPayload | null {
     startTime: typeof payload.startTime === "string" ? payload.startTime : null,
     attendeeName: typeof first.name === "string" ? first.name : null,
     attendeeEmail: typeof first.email === "string" ? first.email : null,
-    attendeePhone:
-      typeof first.phoneNumber === "string"
-        ? first.phoneNumber
-        : typeof first.phone === "string"
-          ? first.phone
-          : null
+    attendeePhone: calBookingPhone(payload)
   };
 }
 

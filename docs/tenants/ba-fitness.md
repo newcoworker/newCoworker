@@ -69,7 +69,11 @@ Facebook clinic-owner texts and script only.
 
 Cal.com connected 2026-09-28. Account Coach Brett Douglas, username
 `coachbrett`, email `bafitnessmarketing@gmail.com`. The booking webhook is
-registered. The default event type is still the intro page (Cal.com id
+registered. A page booking often uses a different email and a slightly
+different spelling than the lead form (Tina Jordan on Facebook booked as
+Tia Jordan, truhealthpc.com, on 2026-10-01). The match uses the SMS reminder
+number on the booking, which is the number the person typed, because the
+attendee object itself has no phone. The default event type is still the intro page (Cal.com id
 `6525970`, 45 minutes, slug `intro-to-10-day-wellness-coaching`). He also
 has a 30-minute transformation call and a 15-minute discovery call. The
 strategy call is 30 minutes (id `6995048`). The partnership call is 60

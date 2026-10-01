@@ -302,6 +302,22 @@ describe("Cal.com webhook processor", () => {
     const createdAgainSig = createHmac("sha256", "secret").update(createdAgain).digest("hex");
     await expect(processCalWebhook(BIZ, createdAgain, createdAgainSig, "secret")).resolves.toEqual({ ok: true });
   });
+
+  it("matches a page booking by the SMS reminder number when the attendee has no phone", async () => {
+    const body = JSON.stringify({
+      triggerEvent: "BOOKING_CREATED",
+      payload: {
+        uid: "bk_tia",
+        attendees: [{ name: "Tia Jordan", email: "tia@truhealthpc.com" }],
+        bookingFieldsResponses: { smsReminderNumber: "+17706306281", location: "Cal Video" }
+      }
+    });
+    const sig = createHmac("sha256", "secret").update(body).digest("hex");
+    await expect(processCalWebhook(BIZ, body, sig, "secret")).resolves.toEqual({ ok: true });
+    expect(fireBookingGoalsForIdentities).toHaveBeenCalledWith(expect.anything(), BIZ, [
+      { email: "tia@truhealthpc.com", phone: "+17706306281", name: "Tia Jordan" }
+    ]);
+  });
 });
 
 describe("listCalUpcomingForAttendee", () => {
