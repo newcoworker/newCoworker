@@ -64,7 +64,11 @@ if [ "\${1:-}" = "workflow" ] && [ "\${2:-}" = "run" ]; then
 fi
 
 if [ "\${1:-}" = "pr" ] && [ "\${2:-}" = "view" ]; then
-  apply_jq "\$(cat "$STUB_DIR/pr.json")"
+  if [ -f "$STUB_DIR/pr.json" ]; then
+    apply_jq "\$(cat "$STUB_DIR/pr.json")"
+  else
+    apply_jq '{"headRefName":"","headRefOid":"","isDraft":false,"isCrossRepository":false}'
+  fi
   exit 0
 fi
 
@@ -73,7 +77,11 @@ if [[ "\$endpoint" == *"/check-runs" ]]; then
   n=\$((n + 1))
   echo "\$n" > "$STUB_DIR/check-calls"
   f="$STUB_DIR/check-runs-\${n}.json"
-  [ -f "\$f" ] || f="$STUB_DIR/check-runs.json"
+  if [ ! -f "\$f" ]; then f="$STUB_DIR/check-runs.json"; fi
+  if [ ! -f "\$f" ]; then
+    apply_jq '{"check_runs":[]}'
+    exit 0
+  fi
   apply_jq "\$(cat "\$f")"
   exit 0
 fi
@@ -308,6 +316,63 @@ describe("lupe-bugbot-wake.sh", () => {
     expect(res.workflows).toMatch(/pr_number=45/);
   });
 
+  it("does not dispatch when a lupe check is already in progress for this head", () => {
+    const sb = makeSandbox();
+    writeJson(sb.dir, "check-runs.json", {
+      check_runs: [{ name: "lupe", status: "in_progress", conclusion: null }]
+    });
+    const res = runScript(WAKE, sb.dir, sb.bin, {
+      HEAD_SHA: SHA,
+      PR_NUMBER: "51",
+      HEAD_BRANCH: "cursor/example-a8f4"
+    });
+    expect(res.status).toBe(0);
+    expect(res.stderr).toMatch(/already in progress/);
+    expect(res.workflows).toBe("");
+  });
+
+  it("does not dispatch when the lupe check already succeeded for this head", () => {
+    const sb = makeSandbox();
+    writeJson(sb.dir, "check-runs.json", {
+      check_runs: [{ name: "lupe", status: "completed", conclusion: "success" }]
+    });
+    const res = runScript(WAKE, sb.dir, sb.bin, {
+      HEAD_SHA: SHA,
+      PR_NUMBER: "52",
+      HEAD_BRANCH: "cursor/example-a8f4"
+    });
+    expect(res.status).toBe(0);
+    expect(res.stderr).toMatch(/already succeeded/);
+    expect(res.workflows).toBe("");
+  });
+
+  it("does not dispatch a stale Bugbot SHA over the current head", () => {
+    const sb = makeSandbox();
+    writeJson(sb.dir, "pr.json", { headRefOid: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" });
+    const res = runScript(WAKE, sb.dir, sb.bin, {
+      HEAD_SHA: SHA,
+      PR_NUMBER: "53",
+      HEAD_BRANCH: "cursor/example-a8f4"
+    });
+    expect(res.status).toBe(0);
+    expect(res.stderr).toMatch(/not dispatching/);
+    expect(res.workflows).toBe("");
+  });
+
+  it("dispatches again when the only lupe check for this head failed", () => {
+    const sb = makeSandbox();
+    writeJson(sb.dir, "check-runs.json", {
+      check_runs: [{ name: "lupe", status: "completed", conclusion: "failure" }]
+    });
+    const res = runScript(WAKE, sb.dir, sb.bin, {
+      HEAD_SHA: SHA,
+      PR_NUMBER: "54",
+      HEAD_BRANCH: "cursor/example-a8f4"
+    });
+    expect(res.status).toBe(0);
+    expect(res.workflows).toMatch(/pr_number=54/);
+  });
+
   it("does not dispatch when Loupe is already running for this head", () => {
     const sb = makeSandbox();
     writeJson(sb.dir, "workflow-runs-api.json", {
@@ -339,6 +404,26 @@ describe("lupe-bugbot-wake.sh", () => {
     expect(res.status).toBe(0);
     expect(res.stderr).toMatch(/already reviewed/);
     expect(res.workflows).toBe("");
+  });
+
+  it("dispatches when a succeeded lupe check only skipped the review step", () => {
+    const sb = makeSandbox();
+    writeJson(sb.dir, "check-runs.json", {
+      check_runs: [{ name: "lupe", status: "completed", conclusion: "success" }]
+    });
+    writeJson(sb.dir, "workflow-runs-api.json", {
+      workflow_runs: [{ id: 11, status: "completed", conclusion: "success" }]
+    });
+    writeJson(sb.dir, "jobs.json", {
+      jobs: [{ steps: [{ name: "Loupe review", conclusion: "skipped" }] }]
+    });
+    const res = runScript(WAKE, sb.dir, sb.bin, {
+      HEAD_SHA: SHA,
+      PR_NUMBER: "55",
+      HEAD_BRANCH: "cursor/example-a8f4"
+    });
+    expect(res.status).toBe(0);
+    expect(res.workflows).toMatch(/pr_number=55/);
   });
 
   it("dispatches when the earlier Loupe run skipped the review step", () => {
@@ -385,7 +470,7 @@ describe("lupe-bugbot-wake.sh", () => {
 });
 
 describe("Loupe workflow pins", () => {
-  it("pins the Action, Sonnet 5.5, chill, and the two dollar cap", () => {
+  it("pins the Action, Sonnet 5, Haiku 4.5, chill, and the two dollar cap", () => {
     const workflow = readFileSync(LUPE_WORKFLOW, "utf8");
     const config = readFileSync(LUPE_CONFIG, "utf8");
     const wake = readFileSync(WAKE_WORKFLOW, "utf8");
@@ -395,14 +480,22 @@ describe("Loupe workflow pins", () => {
     expect(workflow).toContain('max-cost-usd: "2"');
     expect(workflow).toContain('fail-on-severity: "none"');
     expect(workflow).toContain('skip-draft: "true"');
-    expect(workflow).toContain("claude-sonnet-5-5");
-    expect(workflow).toContain("claude-haiku-4-5");
+    expect(workflow).toContain('"review":"claude-sonnet-5"');
+    expect(workflow).toContain('"verify":"claude-sonnet-5"');
+    expect(workflow).toContain('"deep":"claude-sonnet-5"');
+    expect(workflow).toContain('"triage":"claude-haiku-4-5"');
+    expect(workflow).not.toContain("claude-sonnet-5-5");
+    expect(workflow).toContain("github.actor == 'dependabot[bot]'");
+    expect(workflow).toContain("startsWith(github.event.pull_request.head.ref, 'dependabot/')");
+    expect(workflow).toContain("steps.dependabot.outputs.skip != 'true'");
     expect(workflow).toContain("ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}");
     expect(workflow).toContain("name: lupe");
     expect(workflow).toContain("contents: read");
     expect(workflow).toContain("pull-requests: write");
     expect(workflow).toContain("checks: read");
-    expect(config).toContain("review: claude-sonnet-5-5");
+    expect(config).toContain("review: claude-sonnet-5");
+    expect(config).not.toContain("claude-sonnet-5-5");
+    expect(config).toContain("triage: claude-haiku-4-5");
     expect(config).toContain("max_cost_usd: 2");
     expect(config).toContain("profile: chill");
     expect(wake).toContain("github.event.check_run.name == 'Cursor Bugbot'");

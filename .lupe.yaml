@@ -2,11 +2,16 @@
 # .github/workflows/lupe.yml passes the same values as Action inputs, which
 # win over this file. The file is what a local `lupe` run and the Action's
 # checkout both see, so the two cannot drift.
+#
+# Sonnet 5.5 rejects tool_choice type "tool" and "any". Loupe v0.2.0 forces
+# that choice for structured findings, so review, verify, and deep use
+# claude-sonnet-5, the closest Sonnet that still accepts it. Triage stays
+# on claude-haiku-4-5, which accepts the same tool_choice.
 profile: chill
 provider: anthropic
 models:
   triage: claude-haiku-4-5
-  review: claude-sonnet-5-5
-  verify: claude-sonnet-5-5
-  deep: claude-sonnet-5-5
+  review: claude-sonnet-5
+  verify: claude-sonnet-5
+  deep: claude-sonnet-5
 max_cost_usd: 2

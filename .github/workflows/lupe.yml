@@ -15,9 +15,11 @@ name: lupe
 # Drafts are skipped inside the gate (and again by the Action's skip-draft)
 # so the job concludes success instead of skipped. A skipped job would fail
 # the e2e gate, which treats skipped as a hard failure.
-# Dependabot branches are skipped there too. Those PRs never get Bugbot, so
-# a review would always run, and the threads would deadlock
-# dependabot-automerge the way a required Bugbot check would.
+# Dependabot pull requests are skipped in an early step, the same way forks
+# are: the job still concludes success. Those PRs never get Bugbot, so a
+# review would always run, and the threads would deadlock
+# dependabot-automerge the way a required Bugbot check would. The gate
+# repeats the check for workflow_dispatch, which has no pull_request actor.
 
 on:
   pull_request:
@@ -57,15 +59,33 @@ jobs:
           github.event.pull_request.head.repo.full_name != github.repository
         run: echo "skip=true" >> "$GITHUB_OUTPUT"
 
+      # Dependabot never gets Bugbot. Running Loupe would post threads and
+      # deadlock dependabot-automerge. Exit success (do not skip the job):
+      # a skipped lupe check fails the e2e gate.
+      - name: Note a Dependabot pull request
+        id: dependabot
+        if: >-
+          github.event_name == 'pull_request' &&
+          (github.actor == 'dependabot[bot]' ||
+           github.event.pull_request.user.login == 'dependabot[bot]' ||
+           startsWith(github.event.pull_request.head.ref, 'dependabot/'))
+        run: echo "skip=true" >> "$GITHUB_OUTPUT"
+
       - name: Checkout PR head
-        if: success() && steps.fork.outputs.skip != 'true'
+        if: >-
+          success() &&
+          steps.fork.outputs.skip != 'true' &&
+          steps.dependabot.outputs.skip != 'true'
         uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
 
       - name: Skip when Cursor Bugbot already succeeded
-        if: success() && steps.fork.outputs.skip != 'true'
+        if: >-
+          success() &&
+          steps.fork.outputs.skip != 'true' &&
+          steps.dependabot.outputs.skip != 'true'
         id: gate
         env:
           GH_TOKEN: ${{ github.token }}
@@ -80,7 +100,11 @@ jobs:
           echo "Loupe gate decision: $decision"
 
       - name: Write the pull_request payload Loupe reads
-        if: success() && steps.fork.outputs.skip != 'true' && steps.gate.outputs.decision == 'review'
+        if: >-
+          success() &&
+          steps.fork.outputs.skip != 'true' &&
+          steps.dependabot.outputs.skip != 'true' &&
+          steps.gate.outputs.decision == 'review'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -95,8 +119,16 @@ jobs:
             gh api "repos/$REPO/pulls/$PR_NUMBER" | jq '{pull_request: .}' > "$dest"
           fi
 
+      # Sonnet 5.5 rejects tool_choice "tool" and "any". Loupe v0.2.0 forces
+      # that choice for structured findings. claude-sonnet-5 is the closest
+      # Sonnet that still accepts it. claude-haiku-4-5 accepts it too and
+      # stays the cheap triage model.
       - name: Loupe review
-        if: success() && steps.fork.outputs.skip != 'true' && steps.gate.outputs.decision == 'review'
+        if: >-
+          success() &&
+          steps.fork.outputs.skip != 'true' &&
+          steps.dependabot.outputs.skip != 'true' &&
+          steps.gate.outputs.decision == 'review'
         uses: Gigadrive/lupe/apps/action@v0.2.0
         with:
           provider: anthropic
@@ -104,7 +136,7 @@ jobs:
           max-cost-usd: "2"
           skip-draft: "true"
           fail-on-severity: "none"
-          models: '{"triage":"claude-haiku-4-5","review":"claude-sonnet-5-5","verify":"claude-sonnet-5-5","deep":"claude-sonnet-5-5"}'
+          models: '{"triage":"claude-haiku-4-5","review":"claude-sonnet-5","verify":"claude-sonnet-5","deep":"claude-sonnet-5"}'
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           GITHUB_EVENT_NAME: pull_request
