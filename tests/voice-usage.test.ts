@@ -44,15 +44,35 @@ function makeUsageResult(data: unknown | null) {
   };
 }
 
-function makeResvResult(rows: unknown[]) {
+function queryChain(load: (from: number) => { data: unknown; error: unknown }) {
+  const node: Record<string, unknown> = {};
+  let from = 0;
+  const self = () => node;
+  for (const name of ["select", "eq", "gt", "is", "order", "in"]) node[name] = self;
+  node.range = (start: number) => {
+    from = start;
+    return Promise.resolve(load(start));
+  };
+  node.then = (resolve: (value: unknown) => unknown, reject: (reason: unknown) => unknown) =>
+    Promise.resolve(load(from)).then(resolve, reject);
+  return node;
+}
+
+function makeResvResult(
+  inflight: unknown[] | null,
+  settled: unknown[] | null = [],
+  settledError: { message: string } | null = null
+) {
   return {
-    select: () => ({
-      eq: () => ({
-        eq: () => ({
-          in: async () => ({ data: rows, error: null })
-        })
-      })
-    })
+    select: (cols: string) => {
+      const bonus = String(cols).includes("reserved_bonus_seconds");
+      return queryChain((from) => {
+        if (!bonus) return { data: inflight, error: null };
+        if (settledError) return { data: null, error: settledError };
+        if (from > 0) return { data: [], error: null };
+        return { data: settled, error: null };
+      });
+    }
   };
 }
 
@@ -178,15 +198,7 @@ describe("getVoiceBillingSnapshotForBusiness", () => {
           });
         }
         if (name === "voice_reservations") {
-          return {
-            select: () => ({
-              eq: () => ({
-                eq: () => ({
-                  in: async () => ({ data: null, error: null })
-                })
-              })
-            })
-          };
+          return makeResvResult(null);
         }
         if (name === "voice_bonus_grants") {
           return {
@@ -237,6 +249,11 @@ describe("getVoiceBillingSnapshotForBusiness", () => {
       bonusSecondsAvailable: 120,
       bonusSecondsPurchased: 0,
       bonusSecondsConsumed: 0,
+      bonusGrants: [
+        { purchased: 0, remaining: 120, purchasedAt: null, expiresAt: null },
+        { purchased: 0, remaining: 0, purchasedAt: null, expiresAt: null }
+      ],
+      bonusDrawnThisPeriodSeconds: 0,
       // The one grant holding minutes carries no expiry in this fixture, and
       // the other holds none, so there is no date to show.
       bonusSoonestExpiresAt: null
@@ -278,7 +295,9 @@ describe("getVoiceBillingSnapshotForBusiness", () => {
       voice_reservations: makeResvResult([]),
       voice_bonus_grants: makeBonusResult([
         { seconds_purchased: 1_800, seconds_remaining: 660, expires_at: "2026-05-20T00:00:00.000Z" },
-        // Drained but unexpired: still adds its full grant to the denominator.
+        // Drained but unexpired: still in the lifetime purchased total. The PLAN
+        // meter, not this snapshot, decides whether that spend belongs to
+        // this period.
         { seconds_purchased: 1_800, seconds_remaining: 0, expires_at: "2026-06-01T00:00:00.000Z" }
       ])
     });
@@ -298,7 +317,11 @@ describe("getVoiceBillingSnapshotForBusiness", () => {
       }),
       voice_reservations: makeResvResult([]),
       voice_bonus_grants: makeBonusResult([
-        { seconds_purchased: 1_800, seconds_remaining: 660 }
+        {
+          seconds_purchased: 1_800,
+          seconds_remaining: 660,
+          purchased_at: "2026-04-02T00:00:00.000Z"
+        }
       ])
     });
     const snap = await getVoiceBillingSnapshotForBusiness("b1", client);
@@ -308,8 +331,9 @@ describe("getVoiceBillingSnapshotForBusiness", () => {
         voicePlanMeter({
           committedIncludedSeconds: snap!.committedIncludedSeconds,
           tierCapSeconds: snap!.tierCapSeconds,
-          unexpiredPurchasedSeconds: snap!.bonusSecondsPurchased,
-          unexpiredConsumedSeconds: snap!.bonusSecondsConsumed
+          grants: snap!.bonusGrants,
+          windowStart: snap!.stripePeriodStart,
+          bonusDrawnThisPeriodSeconds: snap!.bonusDrawnThisPeriodSeconds
         })
       )
     ).toEqual({ used: 269, cap: 280 });
@@ -341,10 +365,76 @@ describe("getVoiceBillingSnapshotForBusiness", () => {
         tier_cap_seconds: 600,
         committed_included_seconds: 0
       }),
-      voice_reservations: makeResvResult([{}]),
+      voice_reservations: makeResvResult([{}], null),
       voice_bonus_grants: makeBonusResult([])
     });
     const snap = await getVoiceBillingSnapshotForBusiness("b1", client);
     expect(snap?.reservedIncludedInflight).toBe(0);
+  });
+
+  it("sums bonus seconds settled calls committed this window", async () => {
+    const client = mockClient({
+      businesses: makeBusinessesResult({ tier: "standard", enterprise_limits: null }),
+      subscriptions: makeSubResult({ stripe_current_period_start: "2026-04-01T00:00:00.000Z" }),
+      voice_billing_period_usage: makeUsageResult({
+        tier_cap_seconds: 15_000,
+        committed_included_seconds: 15_000
+      }),
+      voice_reservations: makeResvResult([], [
+        {
+          reserved_included_seconds: 100,
+          reserved_bonus_seconds: 80,
+          voice_settlements: [{ billable_seconds: 150 }, { billable_seconds: null }]
+        },
+        { reserved_bonus_seconds: 40, voice_settlements: null },
+        {
+          reserved_included_seconds: 10,
+          reserved_bonus_seconds: 10,
+          voice_settlements: [{ billable_seconds: 5 }]
+        }
+      ]),
+      voice_bonus_grants: makeBonusResult([])
+    });
+    const snap = await getVoiceBillingSnapshotForBusiness("b1", client);
+    expect(snap?.bonusDrawnThisPeriodSeconds).toBe(50);
+  });
+
+  it("keeps the snapshot when the settled-bonus read fails", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const client = mockClient({
+      businesses: makeBusinessesResult({ tier: "starter", enterprise_limits: null }),
+      subscriptions: makeSubResult({ stripe_current_period_start: "2026-04-01T00:00:00.000Z" }),
+      voice_billing_period_usage: makeUsageResult({
+        tier_cap_seconds: 600,
+        committed_included_seconds: 0
+      }),
+      voice_reservations: makeResvResult([], [], { message: "bonus read failed" }),
+      voice_bonus_grants: makeBonusResult([])
+    });
+    const snap = await getVoiceBillingSnapshotForBusiness("b1", client);
+    expect(snap?.bonusDrawnThisPeriodSeconds).toBe(0);
+    expect(snap?.includedHeadroomSeconds).toBe(600);
+    expect(errorSpy).toHaveBeenCalledWith("bonusDrawnThisPeriodSeconds", "bonus read failed");
+    errorSpy.mockRestore();
+  });
+
+  it("pages the settled-bonus read", async () => {
+    const page = Array.from({ length: 1000 }, () => ({
+      reserved_included_seconds: 0,
+      reserved_bonus_seconds: 1,
+      voice_settlements: [{ billable_seconds: 0 }]
+    }));
+    const client = mockClient({
+      businesses: makeBusinessesResult({ tier: "starter", enterprise_limits: null }),
+      subscriptions: makeSubResult({ stripe_current_period_start: "2026-04-01T00:00:00.000Z" }),
+      voice_billing_period_usage: makeUsageResult({
+        tier_cap_seconds: 600,
+        committed_included_seconds: 0
+      }),
+      voice_reservations: makeResvResult([], page),
+      voice_bonus_grants: makeBonusResult([])
+    });
+    const snap = await getVoiceBillingSnapshotForBusiness("b1", client);
+    expect(snap?.bonusDrawnThisPeriodSeconds).toBe(0);
   });
 });
