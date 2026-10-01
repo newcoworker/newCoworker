@@ -6,8 +6,9 @@ name: Cursor auto-merge
 # + label gate cannot see them.
 #
 # Extra gates Dependabot does not use:
-#   - Cursor Bugbot must conclude SUCCESS (the ruleset omits it so Dependabot
-#     is not deadlocked).
+#   - An AI reviewer must conclude SUCCESS. Cursor Bugbot SUCCESS is primary.
+#     lupe SUCCESS is the fallback when Bugbot is missing or not SUCCESS
+#     (the ruleset omits Bugbot so Dependabot is not deadlocked).
 #   - mergeStateStatus CLEAN on two reads 30s apart (required checks appear
 #     in waves; a one-shot all-success list is a false green).
 #
@@ -18,8 +19,8 @@ name: Cursor auto-merge
 # this file from the default branch.
 #
 # Same trigger shape as Dependabot: workflow_run after CI/CodeQL/audit,
-# status (Vercel), schedule, plus check_run so a Bugbot SUCCESS that lands
-# after the last Actions job still re-evaluates.
+# status (Vercel), schedule, plus check_run so a Bugbot SUCCESS or a lupe
+# SUCCESS that lands after the last Actions job still re-evaluates.
 
 on:
   workflow_run:
@@ -49,7 +50,8 @@ jobs:
        startsWith(github.event.workflow_run.head_branch, 'cursor/')) ||
       (github.event_name == 'check_run' &&
        github.event.check_run.conclusion == 'success' &&
-       github.event.check_run.name == 'Cursor Bugbot') ||
+       (github.event.check_run.name == 'Cursor Bugbot' ||
+        github.event.check_run.name == 'lupe')) ||
       (github.event_name == 'status' &&
        github.event.state == 'success') ||
       github.event_name == 'schedule' ||
@@ -70,5 +72,5 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha || github.event.check_run.head_sha || github.event.sha }}
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch || github.event.check_run.check_suite.head_branch }}
-          EXCLUDE_CHECKS: '["label-dependabot","auto-merge","cursor-auto-merge"]'
+          EXCLUDE_CHECKS: '["label-dependabot","auto-merge","cursor-auto-merge","lupe-bugbot-wake"]'
         run: bash .github/scripts/cursor-automerge.sh

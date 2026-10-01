@@ -75,7 +75,9 @@ jobs:
           # Checks to ignore in the strict evaluation:
           #   label-dependabot -> this repo's own automerge labeler job
           #   cursor-auto-merge -> Cloud Agent merger, skipped on Dependabot PRs
-          EXCLUDE_CHECKS: '["label-dependabot", "cursor-auto-merge"]'
+          # lupe-bugbot-wake skips on every check_run that is not a non-success
+          # Bugbot. That skip is plumbing, same as cursor-auto-merge.
+          EXCLUDE_CHECKS: '["label-dependabot", "cursor-auto-merge", "lupe-bugbot-wake"]'
         run: |
           set -euo pipefail
 

@@ -32,6 +32,18 @@ stop the merge chain there rather than stacking more unmergeable work. Resume
 only on Brian's explicit signal. See [[feedback-testing]] for the other
 non-negotiable pre-merge gate.
 
+**Update (Loupe fallback):** Loupe is the approved substitute when Bugbot
+itself did not conclude SUCCESS (missing check, NEUTRAL including a spend-cap
+pause, failure, cancelled, timed_out, skipped, or action_required).
+`.github/workflows/lupe.yml` runs only in that case (Anthropic Claude Sonnet
+5.5, model id `claude-sonnet-5-5`, profile chill, max cost 2 USD). A late
+Bugbot non-success dispatches that workflow from `lupe-bugbot-wake.yml` so
+the review check stays named `lupe` (a skipped job in the same workflow would
+erase it). `cursor-automerge.sh` then accepts lupe SUCCESS plus zero
+unresolved review threads, and it ignores a non-success Bugbot on that path
+only. Still do not merge when neither reviewer concluded SUCCESS, and still
+do not treat "the other checks are green" as the review.
+
 ## label-dependabot-check-skips
 
 The `label-dependabot` GitHub check shows "skipping" on every human-authored
@@ -290,7 +302,9 @@ gh api graphql -f query='{repository(owner:"brianlane",name:"newCoworker"){pullR
 
 Zero unresolved plus a lingering NEUTRAL means stale, so re-trigger straight
 away instead of waiting out the gate. Non-zero means Bugbot is right and
-CLAUDE.md's "go resolve my comments" reading applies.
+CLAUDE.md's "go resolve my comments" reading applies. If Loupe has concluded
+SUCCESS on that head and threads are already zero, the automerge and e2e
+gates accept that fallback and an empty commit is no longer required.
 
 Distinct from [[feedback_bugbot_down_do_not_merge]] (a 503'd Bugbot that
 never reviews) and from [[project_pr_checks_appear_in_waves]].

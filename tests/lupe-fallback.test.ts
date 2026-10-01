@@ -1,0 +1,322 @@
+import { spawnSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+
+/**
+ * Loupe is the Bugbot fallback reviewer. The gate script decides whether to
+ * call the model. The wake script dispatches that review when Bugbot finishes
+ * non-success after the pull_request run has already exited.
+ */
+
+const GATE = join(__dirname, "..", ".github", "scripts", "lupe-fallback-gate.sh");
+const WAKE = join(__dirname, "..", ".github", "scripts", "lupe-bugbot-wake.sh");
+const LUPE_WORKFLOW = join(__dirname, "..", ".github", "workflows", "lupe.yml");
+const WAKE_WORKFLOW = join(__dirname, "..", ".github", "workflows", "lupe-bugbot-wake.yml");
+const LUPE_CONFIG = join(__dirname, "..", ".lupe.yaml");
+
+const SHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const REPO = "owner/repo";
+
+const sandboxes: string[] = [];
+afterEach(() => {
+  for (const dir of sandboxes.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function makeSandbox(): { dir: string; bin: string } {
+  const dir = mkdtempSync(join(tmpdir(), "lupe-fallback-"));
+  sandboxes.push(dir);
+  const bin = join(dir, "bin");
+  mkdirSync(bin);
+  const gh = `#!/usr/bin/env bash
+set -euo pipefail
+{
+  printf '%s' "$1"
+  for a in "\${@:2}"; do printf '\\t%s' "$a"; done
+  printf '\\n'
+} >> "$STUB_DIR/gh.log"
+
+jq_filter=""
+next_is_jq=0
+endpoint=""
+for a in "$@"; do
+  if [ "$next_is_jq" = 1 ]; then jq_filter="$a"; next_is_jq=0; continue; fi
+  case "$a" in
+    --jq|-q) next_is_jq=1 ;;
+    graphql) endpoint="graphql" ;;
+    repos/*) endpoint="$a" ;;
+  esac
+done
+
+apply_jq() {
+  local raw="$1"
+  if [ -n "$jq_filter" ]; then
+    jq -r "$jq_filter" <<<"$raw"
+  else
+    printf '%s' "$raw"
+  fi
+}
+
+if [ "\${1:-}" = "workflow" ] && [ "\${2:-}" = "run" ]; then
+  printf '%s\\n' "$*" >> "$STUB_DIR/workflow-runs.txt"
+  exit 0
+fi
+
+if [ "\${1:-}" = "pr" ] && [ "\${2:-}" = "view" ]; then
+  apply_jq "\$(cat "$STUB_DIR/pr.json")"
+  exit 0
+fi
+
+if [[ "\$endpoint" == *"/check-runs" ]]; then
+  n=\$(cat "$STUB_DIR/check-calls" 2>/dev/null || echo 0)
+  n=\$((n + 1))
+  echo "\$n" > "$STUB_DIR/check-calls"
+  f="$STUB_DIR/check-runs-\${n}.json"
+  [ -f "\$f" ] || f="$STUB_DIR/check-runs.json"
+  apply_jq "\$(cat "\$f")"
+  exit 0
+fi
+
+if [[ "\$endpoint" == *"/pulls" ]]; then
+  apply_jq "\$(cat "$STUB_DIR/commit-pulls.json")"
+  exit 0
+fi
+
+if [[ "\$endpoint" == *"/contents/"* ]]; then
+  if [ -f "$STUB_DIR/contents-missing" ]; then
+    echo "HTTP 404: Not Found" >&2
+    exit 1
+  fi
+  apply_jq '{"path":".github/workflows/lupe.yml"}'
+  exit 0
+fi
+
+echo "unhandled gh invocation: $*" >&2
+exit 1
+`;
+  writeFileSync(join(bin, "gh"), gh);
+  chmodSync(join(bin, "gh"), 0o755);
+  return { dir, bin };
+}
+
+function writeJson(dir: string, name: string, value: unknown) {
+  writeFileSync(join(dir, name), JSON.stringify(value));
+}
+
+function runScript(
+  script: string,
+  dir: string,
+  bin: string,
+  env: Record<string, string>
+): { status: number | null; stdout: string; stderr: string; workflows: string; log: string } {
+  const res = spawnSync("bash", [script], {
+    cwd: dir,
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      PATH: `${bin}:${process.env.PATH}`,
+      STUB_DIR: dir,
+      GH_TOKEN: "test-token",
+      REPO,
+      ...env
+    }
+  });
+  const read = (name: string) => {
+    try {
+      return readFileSync(join(dir, name), "utf8");
+    } catch {
+      return "";
+    }
+  };
+  return {
+    status: res.status,
+    stdout: res.stdout ?? "",
+    stderr: `${res.stderr ?? ""}`,
+    workflows: read("workflow-runs.txt"),
+    log: read("gh.log")
+  };
+}
+
+function openPr(overrides: Record<string, unknown> = {}) {
+  return {
+    isDraft: false,
+    isCrossRepository: false,
+    headRefOid: SHA,
+    ...overrides
+  };
+}
+
+describe("lupe-fallback-gate.sh", () => {
+  it("skips a draft without reading checks", () => {
+    const sb = makeSandbox();
+    writeJson(sb.dir, "pr.json", openPr({ isDraft: true }));
+    const res = runScript(GATE, sb.dir, sb.bin, { PR: "10", WAIT_SECONDS: "0" });
+    expect(res.status).toBe(0);
+    expect(res.stdout.trim()).toBe("skip");
+    expect(res.stderr).toMatch(/draft/);
+    expect(res.log).not.toMatch(/check-runs/);
+  });
+
+  it("skips a fork pull request", () => {
+    const sb = makeSandbox();
+    writeJson(sb.dir, "pr.json", openPr({ isCrossRepository: true }));
+    const res = runScript(GATE, sb.dir, sb.bin, { PR: "11", WAIT_SECONDS: "0" });
+    expect(res.status).toBe(0);
+    expect(res.stdout.trim()).toBe("skip");
+    expect(res.stderr).toMatch(/fork/);
+  });
+
+  it("skips a stale head SHA", () => {
+    const sb = makeSandbox();
+    writeJson(sb.dir, "pr.json", openPr());
+    const res = runScript(GATE, sb.dir, sb.bin, {
+      PR: "12",
+      SHA: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      WAIT_SECONDS: "0"
+    });
+    expect(res.status).toBe(0);
+    expect(res.stdout.trim()).toBe("skip");
+    expect(res.stderr).toMatch(/Stale run/);
+  });
+
+  it("skips when Cursor Bugbot concluded success", () => {
+    const sb = makeSandbox();
+    writeJson(sb.dir, "pr.json", openPr());
+    writeJson(sb.dir, "check-runs.json", {
+      check_runs: [{ name: "Cursor Bugbot", status: "completed", conclusion: "success" }]
+    });
+    const res = runScript(GATE, sb.dir, sb.bin, { PR: "13", SHA, WAIT_SECONDS: "0" });
+    expect(res.status).toBe(0);
+    expect(res.stdout.trim()).toBe("skip");
+    expect(res.stderr).toMatch(/SUCCESS/);
+  });
+
+  it("reviews when Cursor Bugbot is missing, neutral, or failed", () => {
+    const cases: Array<string | null> = [null, "neutral", "failure", "cancelled", "timed_out", "skipped"];
+    for (const conclusion of cases) {
+      const sb = makeSandbox();
+      writeJson(sb.dir, "pr.json", openPr());
+      // null means the check is absent, which is a different input from a null conclusion.
+      writeJson(
+        sb.dir,
+        "check-runs.json",
+        conclusion === null
+          ? { check_runs: [{ name: "Tests", status: "completed", conclusion: "success" }] }
+          : {
+              check_runs: [{ name: "Cursor Bugbot", status: "completed", conclusion }]
+            }
+      );
+      const res = runScript(GATE, sb.dir, sb.bin, { PR: "14", SHA, WAIT_SECONDS: "0" });
+      expect(res.status, String(conclusion)).toBe(0);
+      expect(res.stdout.trim(), String(conclusion)).toBe("review");
+    }
+  });
+
+  it("reviews immediately when Bugbot is still running and the wait budget is zero", () => {
+    const sb = makeSandbox();
+    writeJson(sb.dir, "pr.json", openPr());
+    writeJson(sb.dir, "check-runs.json", {
+      check_runs: [{ name: "Cursor Bugbot", status: "in_progress", conclusion: null }]
+    });
+    const res = runScript(GATE, sb.dir, sb.bin, { PR: "15", SHA, WAIT_SECONDS: "0", POLL_SECONDS: "30" });
+    expect(res.status).toBe(0);
+    expect(res.stdout.trim()).toBe("review");
+    expect(res.stderr).toMatch(/still not finished/);
+  });
+
+  it("waits out an in-progress Bugbot and skips once it succeeds", () => {
+    const sb = makeSandbox();
+    writeJson(sb.dir, "pr.json", openPr());
+    writeJson(sb.dir, "check-runs-1.json", {
+      check_runs: [{ name: "Cursor Bugbot", status: "queued", conclusion: null }]
+    });
+    writeJson(sb.dir, "check-runs-2.json", {
+      check_runs: [{ name: "Cursor Bugbot", status: "completed", conclusion: "success" }]
+    });
+    const res = runScript(GATE, sb.dir, sb.bin, {
+      PR: "16",
+      SHA,
+      WAIT_SECONDS: "30",
+      POLL_SECONDS: "0"
+    });
+    expect(res.status).toBe(0);
+    expect(res.stdout.trim()).toBe("skip");
+    expect(readFileSync(join(sb.dir, "check-calls"), "utf8").trim()).toBe("2");
+  });
+});
+
+describe("lupe-bugbot-wake.sh", () => {
+  it("does nothing when the commit has no open PR", () => {
+    const sb = makeSandbox();
+    writeJson(sb.dir, "commit-pulls.json", []);
+    const res = runScript(WAKE, sb.dir, sb.bin, { HEAD_SHA: SHA, PR_NUMBER: "", HEAD_BRANCH: "" });
+    expect(res.status).toBe(0);
+    expect(res.stderr).toMatch(/No open PR/);
+    expect(res.workflows).toBe("");
+  });
+
+  it("dispatches lupe.yml on the PR branch", () => {
+    const sb = makeSandbox();
+    const res = runScript(WAKE, sb.dir, sb.bin, {
+      HEAD_SHA: SHA,
+      PR_NUMBER: "44",
+      HEAD_BRANCH: "cursor/example-a8f4"
+    });
+    expect(res.status).toBe(0);
+    expect(res.workflows).toMatch(/workflow run lupe.yml/);
+    expect(res.workflows).toMatch(/--ref cursor\/example-a8f4/);
+    expect(res.workflows).toMatch(/pr_number=44/);
+  });
+
+  it("resolves the PR from the commit when the payload omitted it", () => {
+    const sb = makeSandbox();
+    writeJson(sb.dir, "commit-pulls.json", [{ state: "open", number: 45 }]);
+    writeJson(sb.dir, "pr.json", { headRefName: "cursor/from-sha-a8f4" });
+    const res = runScript(WAKE, sb.dir, sb.bin, { HEAD_SHA: SHA, PR_NUMBER: "null", HEAD_BRANCH: "null" });
+    expect(res.status).toBe(0);
+    expect(res.workflows).toMatch(/--ref cursor\/from-sha-a8f4/);
+    expect(res.workflows).toMatch(/pr_number=45/);
+  });
+
+  it("fails when the PR branch does not contain lupe.yml", () => {
+    const sb = makeSandbox();
+    writeFileSync(join(sb.dir, "contents-missing"), "1");
+    const res = runScript(WAKE, sb.dir, sb.bin, {
+      HEAD_SHA: SHA,
+      PR_NUMBER: "46",
+      HEAD_BRANCH: "cursor/old-a8f4"
+    });
+    expect(res.status).toBe(1);
+    expect(res.stderr).toMatch(/not on cursor\/old-a8f4/);
+    expect(res.workflows).toBe("");
+  });
+});
+
+describe("Loupe workflow pins", () => {
+  it("pins the Action, Sonnet 5.5, chill, and the two dollar cap", () => {
+    const workflow = readFileSync(LUPE_WORKFLOW, "utf8");
+    const config = readFileSync(LUPE_CONFIG, "utf8");
+    const wake = readFileSync(WAKE_WORKFLOW, "utf8");
+    expect(workflow).toContain("Gigadrive/lupe/apps/action@v0.2.0");
+    expect(workflow).toContain("provider: anthropic");
+    expect(workflow).toContain("profile: chill");
+    expect(workflow).toContain('max-cost-usd: "2"');
+    expect(workflow).toContain('fail-on-severity: "none"');
+    expect(workflow).toContain('skip-draft: "true"');
+    expect(workflow).toContain("claude-sonnet-5-5");
+    expect(workflow).toContain("claude-haiku-4-5");
+    expect(workflow).toContain("ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}");
+    expect(workflow).toContain("name: lupe");
+    expect(workflow).toContain("contents: read");
+    expect(workflow).toContain("pull-requests: write");
+    expect(workflow).toContain("checks: read");
+    expect(config).toContain("review: claude-sonnet-5-5");
+    expect(config).toContain("max_cost_usd: 2");
+    expect(config).toContain("profile: chill");
+    expect(wake).toContain("github.event.check_run.name == 'Cursor Bugbot'");
+    expect(wake).toContain("github.event.check_run.conclusion != 'success'");
+    expect(wake).toContain("name: lupe-bugbot-wake");
+    expect(workflow).toContain("head.repo.full_name != github.repository");
+  });
+});

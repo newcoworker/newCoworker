@@ -1,0 +1,167 @@
+import { spawnSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+
+/**
+ * The Vercel Deploy job runs e2e-gate.sh before it builds. A non-success
+ * Cursor Bugbot used to keep that job closed. Loupe SUCCESS plus zero
+ * unresolved threads is now enough to stop treating Bugbot as a blocker,
+ * which is what lets mergeStateStatus go CLEAN on the fallback path.
+ */
+
+const SCRIPT = join(__dirname, "..", ".github", "scripts", "e2e-gate.sh");
+const SHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const REPO = "owner/repo";
+
+const sandboxes: string[] = [];
+afterEach(() => {
+  for (const dir of sandboxes.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function makeSandbox(): { dir: string; bin: string } {
+  const dir = mkdtempSync(join(tmpdir(), "e2e-gate-"));
+  sandboxes.push(dir);
+  const bin = join(dir, "bin");
+  mkdirSync(bin);
+  const gh = `#!/usr/bin/env bash
+set -euo pipefail
+jq_filter=""
+next_is_jq=0
+endpoint=""
+for a in "$@"; do
+  if [ "$next_is_jq" = 1 ]; then jq_filter="$a"; next_is_jq=0; continue; fi
+  case "$a" in
+    --jq|-q) next_is_jq=1 ;;
+    graphql) endpoint="graphql" ;;
+    repos/*) endpoint="$a" ;;
+  esac
+done
+
+apply_jq() {
+  local raw="$1"
+  if [ -n "$jq_filter" ]; then
+    jq -r "$jq_filter" <<<"$raw"
+  else
+    printf '%s' "$raw"
+  fi
+}
+
+if [ "\$endpoint" = "graphql" ]; then
+  apply_jq "\$(cat "$STUB_DIR/graphql.json")"
+  exit 0
+fi
+if [[ "\$endpoint" == *"/check-runs" ]]; then
+  apply_jq "\$(cat "$STUB_DIR/check-runs.json")"
+  exit 0
+fi
+if [[ "\$endpoint" == *"/status" ]]; then
+  apply_jq "\$(cat "$STUB_DIR/status.json")"
+  exit 0
+fi
+echo "unhandled gh invocation: $*" >&2
+exit 1
+`;
+  writeFileSync(join(bin, "gh"), gh);
+  chmodSync(join(bin, "gh"), 0o755);
+  return { dir, bin };
+}
+
+function writeJson(dir: string, name: string, value: unknown) {
+  writeFileSync(join(dir, name), JSON.stringify(value));
+}
+
+function seed(
+  dir: string,
+  checks: Array<{ name: string; status: string; conclusion: string | null }>,
+  unresolved = false
+) {
+  writeJson(dir, "check-runs.json", { check_runs: checks });
+  writeJson(dir, "status.json", { statuses: [], state: "success", total_count: 0 });
+  writeJson(dir, "graphql.json", {
+    data: {
+      repository: {
+        pullRequest: {
+          reviewThreads: { nodes: [{ isResolved: !unresolved }] }
+        }
+      }
+    }
+  });
+}
+
+function run(dir: string, bin: string): { status: number | null; out: string } {
+  const res = spawnSync("bash", [SCRIPT], {
+    cwd: dir,
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      PATH: `${bin}:${process.env.PATH}`,
+      STUB_DIR: dir,
+      GH_TOKEN: "test-token",
+      REPO,
+      SHA,
+      PR: "7",
+      GATE_TIMEOUT_MINS: "0",
+      POLL_SECONDS: "0"
+    }
+  });
+  return { status: res.status, out: `${res.stdout ?? ""}${res.stderr ?? ""}` };
+}
+
+const tests = { name: "Tests", status: "completed", conclusion: "success" };
+const bugbot = (conclusion: string | null, status = "completed") => ({
+  name: "Cursor Bugbot",
+  status,
+  conclusion
+});
+const lupe = (conclusion: string, status = "completed") => ({ name: "lupe", status, conclusion });
+
+describe("e2e-gate.sh Loupe fallback", () => {
+  it("opens when Bugbot and every other check succeeded", () => {
+    const sb = makeSandbox();
+    seed(sb.dir, [tests, bugbot("success"), { name: "lupe-bugbot-wake", status: "completed", conclusion: "skipped" }]);
+    const res = run(sb.dir, sb.bin);
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/gate open/);
+  });
+
+  it("polls a non-success Bugbot instead of failing the deploy before Loupe can finish", () => {
+    for (const conclusion of ["neutral", "failure", "cancelled", "skipped"]) {
+      const sb = makeSandbox();
+      seed(sb.dir, [tests, bugbot(conclusion)]);
+      const res = run(sb.dir, sb.bin);
+      expect(res.status, conclusion).toBe(1);
+      expect(res.out, conclusion).toMatch(/timed out/);
+      expect(res.out, conclusion).toMatch(/Cursor Bugbot/);
+      expect(res.out, conclusion).not.toMatch(/check\(s\) failed/);
+    }
+  });
+
+  it("opens when Bugbot is not SUCCESS, lupe succeeded, and threads are resolved", () => {
+    for (const conclusion of ["neutral", "failure", "timed_out"]) {
+      const sb = makeSandbox();
+      seed(sb.dir, [tests, bugbot(conclusion), lupe("success")]);
+      const res = run(sb.dir, sb.bin);
+      expect(res.status, conclusion).toBe(0);
+      expect(res.out, conclusion).toMatch(/gate open/);
+    }
+  });
+
+  it("stays closed when Loupe succeeded but a review thread is unresolved", () => {
+    const sb = makeSandbox();
+    seed(sb.dir, [tests, bugbot("neutral"), lupe("success")], true);
+    const res = run(sb.dir, sb.bin);
+    expect(res.status).toBe(1);
+    expect(res.out).toMatch(/unresolved review thread/);
+  });
+
+  it("fails immediately when the lupe check itself failed", () => {
+    const sb = makeSandbox();
+    seed(sb.dir, [tests, bugbot("neutral"), lupe("failure")]);
+    const res = run(sb.dir, sb.bin);
+    expect(res.status).toBe(1);
+    expect(res.out).toMatch(/check\(s\) failed/);
+    expect(res.out).toMatch(/lupe/);
+  });
+});

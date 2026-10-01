@@ -42,8 +42,9 @@ applies: the Cursor Bugbot conclusion (Bugbot does not run on Dependabot PRs,
 so requiring it would deadlock automerge), and anything on a repo where the
 ruleset is disabled. Before merging, still confirm zero checks pending on two
 consecutive polls about 30s apart, `mergeStateStatus` is `CLEAN` (it reads
-`UNSTABLE` while any check is pending or expected), and Bugbot is literally
-`SUCCESS`.
+`UNSTABLE` while any check is pending or expected), and an AI reviewer is
+literally `SUCCESS`: Cursor Bugbot, or the `lupe` check when Bugbot is
+missing or did not conclude SUCCESS.
 
 ## Reading the Cursor Bugbot check conclusion
 
@@ -66,10 +67,11 @@ again.
 ## Cloud Agent PRs merge themselves
 
 `.github/workflows/cursor-automerge.yml` squash-merges a ready (non-draft)
-`cursor/` PR when this policy is satisfied, including Bugbot SUCCESS
-(which the GitHub ruleset omits so Dependabot is not deadlocked). Cloud
+`cursor/` PR when this policy is satisfied, including an AI reviewer
+SUCCESS: Cursor Bugbot, or lupe when Bugbot did not conclude SUCCESS
+(the ruleset omits Bugbot so Dependabot is not deadlocked). Cloud
 Agents must not stop to ask for a merge, and must not stop the task at
-"PR opened." Mark the PR ready and keep working: fix Bugbot findings,
+"PR opened." Mark the PR ready and keep working: fix Bugbot or Loupe findings,
 watch the push-to-main run, do post-merge steps. The Action is the merge.
 A GITHUB_TOKEN merge does not emit a push event, so the Action then
 dispatches CI on main (`workflow_dispatch`) which is what applies

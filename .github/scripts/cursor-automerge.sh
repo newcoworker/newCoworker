@@ -5,10 +5,12 @@
 # on a branch named `cursor/...`. Dependabot's automerge keys on the bot author
 # and a label; that cannot see these PRs. This script is the same strict gate
 # plus two extras Dependabot does not need:
-#   - Cursor Bugbot must exist on the head SHA and conclude SUCCESS. The
-#     GitHub ruleset deliberately does not require Bugbot (Dependabot PRs
-#     never get it), so a merge API call would otherwise succeed with Bugbot
-#     still NEUTRAL or missing.
+#   - An AI reviewer must have concluded SUCCESS. Cursor Bugbot SUCCESS is
+#     the primary signal. When Bugbot is missing or finished non-success
+#     (NEUTRAL, including a spend-cap pause, failure, cancelled, timed_out,
+#     skipped, action_required), lupe SUCCESS is the fallback. The GitHub
+#     ruleset deliberately does not require Bugbot (Dependabot PRs never
+#     get it), so a merge API call would otherwise succeed with no review.
 #   - mergeStateStatus must be CLEAN on two consecutive reads. Required
 #     checks are created in waves; a one-shot "every existing check is
 #     success" reading is the false-green trap from PR #1181.
@@ -21,8 +23,9 @@
 set -euo pipefail
 
 POLL_SECONDS="${POLL_SECONDS:-30}"
-EXCLUDE_CHECKS="${EXCLUDE_CHECKS:-[\"label-dependabot\",\"auto-merge\",\"cursor-auto-merge\"]}"
+EXCLUDE_CHECKS="${EXCLUDE_CHECKS:-[\"label-dependabot\",\"auto-merge\",\"cursor-auto-merge\",\"lupe-bugbot-wake\"]}"
 BUGBOT_CHECK="${BUGBOT_CHECK:-Cursor Bugbot}"
+LUPE_CHECK="${LUPE_CHECK:-lupe}"
 
 merge_with_retry() {
   local pr="$1"
@@ -79,10 +82,13 @@ dispatch_main_ci() {
 
 # Print why this PR is not mergeable, or nothing if the gate is clear.
 # Reads live API state; the caller re-invokes after POLL_SECONDS.
+# Sets AI_REVIEWER to "bugbot" or "lupe" when the reviewer half of the gate
+# passes. The caller prints that into the merge line.
 gate_reasons() {
   local pr="$1"
+  AI_REVIEWER=""
   local pr_json cur_sha state is_draft head_ref merge_state
-  local checks filtered incomplete not_success bugbot
+  local checks filtered incomplete not_success bugbot lupe bugbot_ok lupe_ok
   local status_json status_total status_state unresolved
 
   pr_json=$(gh pr view "$pr" --repo "$REPO" \
@@ -133,19 +139,41 @@ gate_reasons() {
 
   bugbot=$(printf '%s' "$filtered" | jq -s -c --arg n "$BUGBOT_CHECK" \
     '.[] | select(.name == $n)')
-  if [ -z "$bugbot" ]; then
-    echo "PR #$pr has no $BUGBOT_CHECK check; refusing (ruleset does not require it)"
-    return 0
-  fi
+  lupe=$(printf '%s' "$filtered" | jq -s -c --arg n "$LUPE_CHECK" \
+    '.[] | select(.name == $n)')
   bugbot_ok=$(printf '%s' "$bugbot" | jq -s -r \
     '.[] | select(.status == "completed" and .conclusion == "success") | .name')
-  if [ -z "$bugbot_ok" ]; then
-    echo "PR #$pr $BUGBOT_CHECK is not SUCCESS"
-    printf '%s' "$bugbot" | jq -s -r '.[] | "  - \(.name): \(.status)/\(.conclusion // "n/a")"'
+  lupe_ok=$(printf '%s' "$lupe" | jq -s -r \
+    '.[] | select(.status == "completed" and .conclusion == "success") | .name')
+  # Bugbot SUCCESS wins, so a no-op Loupe skip (the fallback workflow exits 0
+  # without calling the model) cannot stand in for a review Bugbot already did.
+  # Otherwise Loupe SUCCESS is enough, and a non-success Bugbot must not fail
+  # the generic conclusion filter below: NEUTRAL is how a spend cap shows up.
+  if [ -n "$bugbot_ok" ]; then
+    AI_REVIEWER="bugbot"
+  elif [ -n "$lupe_ok" ]; then
+    AI_REVIEWER="lupe"
+  else
+    echo "PR #$pr has no AI reviewer SUCCESS ($BUGBOT_CHECK or $LUPE_CHECK); refusing (ruleset does not require Bugbot)"
+    if [ -n "$bugbot" ]; then
+      printf '%s' "$bugbot" | jq -s -r '.[] | "  - \(.name): \(.status)/\(.conclusion // "n/a")"'
+    else
+      echo "  - $BUGBOT_CHECK: missing"
+    fi
+    if [ -n "$lupe" ]; then
+      printf '%s' "$lupe" | jq -s -r '.[] | "  - \(.name): \(.status)/\(.conclusion // "n/a")"'
+    else
+      echo "  - $LUPE_CHECK: missing"
+    fi
     return 0
   fi
 
-  not_success=$(printf '%s' "$filtered" | jq -s -c '.[] | select(.conclusion != "success")')
+  if [ "$AI_REVIEWER" = "lupe" ]; then
+    not_success=$(printf '%s' "$filtered" | jq -s -c --arg n "$BUGBOT_CHECK" \
+      '.[] | select(.name != $n) | select(.conclusion != "success")')
+  else
+    not_success=$(printf '%s' "$filtered" | jq -s -c '.[] | select(.conclusion != "success")')
+  fi
   if [ -n "$not_success" ]; then
     echo "PR #$pr has a non-success check"
     printf '%s' "$not_success" | jq -s -r '.[] | "  - \(.name): \(.conclusion // "n/a")"'
@@ -178,12 +206,17 @@ gate_reasons() {
 
 evaluate_pr() {
   local pr="$1"
-  local reasons
+  local reasons reasons_file
 
+  # Redirect instead of $(gate_reasons): command substitution runs the
+  # function in a subshell, which would drop AI_REVIEWER before the merge line.
+  reasons_file=$(mktemp)
   echo "Evaluating PR #$pr ..."
-  reasons=$(gate_reasons "$pr")
+  gate_reasons "$pr" > "$reasons_file"
+  reasons=$(cat "$reasons_file")
   if [ -n "$reasons" ]; then
     echo "$reasons; skipping."
+    rm -f "$reasons_file"
     return 0
   fi
 
@@ -192,13 +225,19 @@ evaluate_pr() {
     sleep "$POLL_SECONDS"
   fi
 
-  reasons=$(gate_reasons "$pr")
+  gate_reasons "$pr" > "$reasons_file"
+  reasons=$(cat "$reasons_file")
+  rm -f "$reasons_file"
   if [ -n "$reasons" ]; then
     echo "Second read failed: $reasons; skipping."
     return 0
   fi
 
-  echo "All checks green, Bugbot SUCCESS, mergeStateStatus CLEAN, no unresolved threads. Squash-merging PR #$pr."
+  if [ "$AI_REVIEWER" = "lupe" ]; then
+    echo "All checks green, lupe SUCCESS (Cursor Bugbot fallback), mergeStateStatus CLEAN, no unresolved threads. Squash-merging PR #$pr."
+  else
+    echo "All checks green, Bugbot SUCCESS, mergeStateStatus CLEAN, no unresolved threads. Squash-merging PR #$pr."
+  fi
   merge_with_retry "$pr" || return 1
   dispatch_main_ci
 }
