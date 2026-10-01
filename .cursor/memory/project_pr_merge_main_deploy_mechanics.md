@@ -36,11 +36,9 @@ non-negotiable pre-merge gate.
 itself did not conclude SUCCESS (missing check, NEUTRAL including a spend-cap
 pause, failure, cancelled, timed_out, skipped, or action_required).
 `.github/workflows/lupe.yml` runs only in that case (profile chill, max cost
-2 USD). Review, verify, and deep use `claude-sonnet-4-6`. Sonnet 5
-(`claude-sonnet-5`) returned "model did not produce valid structured
-findings", and Sonnet 5.5 (`claude-sonnet-5-5`) rejects forced `tool_choice`.
-`claude-sonnet-4-6` is Loupe's own verify default. Triage stays
-`claude-haiku-4-5`. A late Bugbot non-success dispatches from
+2 USD). The Action pin is `newcoworker/lupe/apps/action@v0.2.2-nc.1`, which
+enables Sonnet 5.5. Review, verify, and deep use `claude-sonnet-5-5`.
+Triage stays `claude-haiku-4-5`. A late Bugbot non-success dispatches from
 `lupe-bugbot-wake.yml` only when this head has no in-progress `lupe` check
 and no `loupe-reviewed` commit status. That status is written only after the
 review step succeeds. A gate skip concludes the `lupe` check success and
