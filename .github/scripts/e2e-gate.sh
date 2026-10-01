@@ -10,10 +10,12 @@
 # all of them pass, mirroring the repo merge policy:
 #
 #   - every check run must complete with conclusion "success". NEUTRAL is
-#     NOT a pass: Cursor Bugbot reports neutral ("skipping") exactly when it
-#     has open review conversations, so a neutral Bugbot keeps this gate
-#     closed until the threads are fixed/resolved (Bugbot then flips to
-#     SUCCESS on its own, no new commit needed, re-run this job).
+#     NOT a pass: Cursor Bugbot reports neutral ("skipping") when it has
+#     open review conversations, and also when a spend cap pauses it.
+#     A non-success Bugbot stays a blocker until threads are resolved AND
+#     either Bugbot flips to SUCCESS or the lupe fallback check (job name
+#     "lupe") has completed SUCCESS. Loupe is fallback-only; it does not
+#     replace a Bugbot SUCCESS, and it does not waive unresolved threads.
 #   - every commit status context must be "success" (GitGuardian/Vercel
 #     report here on some plans; harmless overlap if they use check runs).
 #   - zero unresolved review threads. Unlike a pending check, a thread can
@@ -22,9 +24,12 @@
 #     cannot succeed. Resolve the threads, then re-run this job.
 #
 # Hard failures (failure / cancelled / timed_out / action_required / error /
-# unresolved threads) exit immediately; pending or neutral states poll until
-# GATE_TIMEOUT_MINS, then fail with a summary, "Re-run failed jobs" picks
-# the gate back up after a human resolves whatever it was waiting on.
+# unresolved threads) exit immediately, except Cursor Bugbot: a non-success
+# Bugbot is polled, not failed, so a spend-cap NEUTRAL or a late failure can
+# still be covered by lupe before this gate kills the deploy. Pending states
+# poll until GATE_TIMEOUT_MINS, then fail with a summary. "Re-run failed
+# jobs" picks the gate back up after a human resolves whatever it was
+# waiting on.
 #
 # Expected env: GH_TOKEN, REPO ("owner/name"), SHA, PR (number).
 set -euo pipefail
@@ -38,7 +43,11 @@ set -euo pipefail
 # signals. auto-merge and cursor-auto-merge land mid-run (workflow_run after
 # CI/CodeQL/Dependency Audit complete), so without the exclusion they would
 # hard-fail every other PR's gate and every re-run.
-EXCLUDED_CHECKS='["E2E (live AI + AiFlows)", "Vercel Deploy", "label-dependabot", "auto-merge", "cursor-auto-merge"]'
+# lupe-bugbot-wake is the check_run dispatcher. It skips on every unrelated
+# check completion, so a "skipped" conclusion is plumbing, not a merge signal.
+EXCLUDED_CHECKS='["E2E (live AI + AiFlows)", "Vercel Deploy", "label-dependabot", "auto-merge", "cursor-auto-merge", "lupe-bugbot-wake"]'
+BUGBOT_CHECK="${BUGBOT_CHECK:-Cursor Bugbot}"
+LUPE_CHECK="${LUPE_CHECK:-lupe}"
 
 GATE_TIMEOUT_MINS="${GATE_TIMEOUT_MINS:-20}"
 POLL_SECONDS="${POLL_SECONDS:-30}"
@@ -55,18 +64,28 @@ while true; do
   # so a re-run never trips over its own failed history.
   check_runs=$(gh api "repos/${REPO}/commits/${SHA}/check-runs" --paginate -q '
     .check_runs[] | {name, status, conclusion}' | jq -s '.')
-  not_green=$(jq -r --argjson excluded "$EXCLUDED_CHECKS" '
+  # lupe SUCCESS is the fallback reviewer. Once it has completed success,
+  # a non-success Cursor Bugbot (NEUTRAL spend cap, missing is already
+  # absent, failure, cancelled, skipped) is not a deploy blocker. Unresolved
+  # threads are still a hard stop further down. Until lupe succeeds, Bugbot
+  # stays in not_green so this gate keeps polling instead of opening early.
+  lupe_ok=$(jq -r --arg n "$LUPE_CHECK" '
+    map(select(.name == $n and .status == "completed" and .conclusion == "success")) | length
+  ' <<<"$check_runs")
+  not_green=$(jq -r --argjson excluded "$EXCLUDED_CHECKS" --arg bugbot "$BUGBOT_CHECK" --argjson lupeOk "$lupe_ok" '
     map(select(.name as $n | $excluded | index($n) | not))
+    | map(select((.name == $bugbot and $lupeOk > 0) | not))
     | map(select(.status != "completed" or .conclusion != "success"))
     | .[] | "\(.name): \(.status)/\(.conclusion // "-")"' <<<"$check_runs")
   # Terminal non-success conclusions fail the gate immediately, including
   # "skipped", which never flips on its own (per the merge policy a skipped
-  # check is NOT passing; waiting on it would just burn the timeout). The
-  # one deliberately-poll-able non-success state is NEUTRAL: Cursor Bugbot
-  # sits neutral while it has open threads and flips to SUCCESS in place
-  # once they're resolved.
-  hard_failed=$(jq -r --argjson excluded "$EXCLUDED_CHECKS" '
+  # check is NOT passing; waiting on it would just burn the timeout).
+  # Cursor Bugbot is the exception: failure / cancelled / skipped / neutral
+  # are polled, not failed, so Loupe can finish and clear the fallback path.
+  # A failed lupe check is still a hard failure (no successful AI review).
+  hard_failed=$(jq -r --argjson excluded "$EXCLUDED_CHECKS" --arg bugbot "$BUGBOT_CHECK" '
     map(select(.name as $n | $excluded | index($n) | not))
+    | map(select(.name != $bugbot))
     | map(select(.conclusion as $c
         | ["failure", "cancelled", "timed_out", "action_required", "skipped"] | index($c)))
     | .[] | .name' <<<"$check_runs")
