@@ -3,6 +3,7 @@ import {
   aiBudgetPlanMeter,
   planMeterMinutes,
   settledBonusSeconds,
+  settledBonusSecondsForGrants,
   smsPlanMeterFromGrants,
   sumUsageGrants,
   voicePlanMeter
@@ -516,6 +517,26 @@ describe("voicePlanMeter (Amy-style Standard 250 min + 30 min pack)", () => {
     });
     expect(planMeterMinutes(meter)).toEqual({ used: 20, cap: 281 });
   });
+
+  it("adds this-window pack use and older-pack draw without subtracting one from the other", () => {
+    const meter = voicePlanMeter({
+      committedIncludedSeconds: STANDARD_VOICE_CAP,
+      tierCapSeconds: STANDARD_VOICE_CAP,
+      grants: [
+        packBoughtThisWindow(11 * MIN),
+        {
+          purchased: PACK_30,
+          remaining: 3 * MIN,
+          purchasedAt: "2026-08-10T00:00:00.000Z",
+          expiresAt: "2026-10-01T00:00:00.000Z"
+        }
+      ],
+      windowStart: VOICE_WINDOW,
+      bonusDrawnThisPeriodSeconds: 8 * MIN,
+      nowMs: VOICE_NOW
+    });
+    expect(planMeterMinutes(meter)).toEqual({ used: 277, cap: 291 });
+  });
 });
 
 describe("settledBonusSeconds", () => {
@@ -546,6 +567,45 @@ describe("settledBonusSeconds", () => {
         { reservedIncludedSeconds: 0, reservedBonusSeconds: 40, billableSeconds: 25 }
       ])
     ).toBe(25);
+  });
+
+  it("charges only the grants named in the reserve snapshot", () => {
+    const older = new Set(["older"]);
+    expect(settledBonusSecondsForGrants(null, older)).toBe(0);
+    expect(
+      settledBonusSecondsForGrants(
+        [
+          {
+            reservedIncludedSeconds: 0,
+            reservedBonusSeconds: 500,
+            billableSeconds: 500,
+            allocations: [
+              { grantId: "expired", seconds: 300 },
+              { grantId: "older", seconds: 200 },
+              { grantId: "older", seconds: 50 }
+            ]
+          },
+          {
+            reservedIncludedSeconds: 0,
+            reservedBonusSeconds: 100,
+            billableSeconds: 0,
+            allocations: [{ grantId: "older", seconds: 100 }]
+          },
+          {
+            reservedIncludedSeconds: 0,
+            reservedBonusSeconds: 100,
+            billableSeconds: 100
+          },
+          {
+            reservedIncludedSeconds: 0,
+            reservedBonusSeconds: 40,
+            billableSeconds: 40,
+            allocations: [{ grantId: "", seconds: 10 }, { grantId: "older", seconds: Number.NaN }]
+          }
+        ],
+        older
+      )
+    ).toBe(200);
   });
 });
 

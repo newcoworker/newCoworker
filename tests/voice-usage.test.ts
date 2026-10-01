@@ -372,7 +372,7 @@ describe("getVoiceBillingSnapshotForBusiness", () => {
     expect(snap?.reservedIncludedInflight).toBe(0);
   });
 
-  it("sums bonus seconds settled calls committed this window", async () => {
+  it("sums bonus seconds settled against older live grants, not expired ones", async () => {
     const client = mockClient({
       businesses: makeBusinessesResult({ tier: "standard", enterprise_limits: null }),
       subscriptions: makeSubResult({ stripe_current_period_start: "2026-04-01T00:00:00.000Z" }),
@@ -384,16 +384,30 @@ describe("getVoiceBillingSnapshotForBusiness", () => {
         {
           reserved_included_seconds: 100,
           reserved_bonus_seconds: 80,
+          bonus_grant_allocations: [
+            null,
+            1,
+            { seconds: 10 },
+            { grant_id: "older", seconds: 80 }
+          ],
           voice_settlements: [{ billable_seconds: 150 }, { billable_seconds: null }]
         },
-        { reserved_bonus_seconds: 40, voice_settlements: null },
         {
-          reserved_included_seconds: 10,
-          reserved_bonus_seconds: 10,
-          voice_settlements: [{ billable_seconds: 5 }]
-        }
+          reserved_included_seconds: 0,
+          reserved_bonus_seconds: 300,
+          bonus_grant_allocations: [{ grant_id: "expired", seconds: 300 }],
+          voice_settlements: [{ billable_seconds: 300 }]
+        },
+        { reserved_bonus_seconds: 40, voice_settlements: null, bonus_grant_allocations: "nope" }
       ]),
-      voice_bonus_grants: makeBonusResult([])
+      voice_bonus_grants: makeBonusResult([
+        {
+          id: "older",
+          seconds_purchased: 1_800,
+          seconds_remaining: 1_200,
+          purchased_at: "2026-03-01T00:00:00.000Z"
+        }
+      ])
     });
     const snap = await getVoiceBillingSnapshotForBusiness("b1", client);
     expect(snap?.bonusDrawnThisPeriodSeconds).toBe(50);

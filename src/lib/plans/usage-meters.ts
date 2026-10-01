@@ -132,11 +132,28 @@ function periodPackMeter(input: {
   };
 }
 
+export type BonusGrantAllocation = {
+  grantId: string;
+  seconds: number;
+};
+
 export type SettledBonusCall = {
   reservedIncludedSeconds: number;
   reservedBonusSeconds: number;
   billableSeconds: number;
+  /** Snapshot taken at reserve time, earliest-expiring grant first. */
+  allocations?: readonly BonusGrantAllocation[] | null;
 };
+
+function committedBonusSeconds(call: SettledBonusCall): number {
+  const included = Number(call.reservedIncludedSeconds);
+  const bonusCap = Number(call.reservedBonusSeconds);
+  const billable = Number(call.billableSeconds);
+  if (!Number.isFinite(included) || included < 0) return 0;
+  if (!Number.isFinite(bonusCap) || bonusCap <= 0) return 0;
+  if (!Number.isFinite(billable) || billable <= 0) return 0;
+  return Math.min(Math.max(0, billable - included), bonusCap);
+}
 
 /**
  * Bonus seconds a settled call actually committed. Matches settlement:
@@ -148,14 +165,33 @@ export function settledBonusSeconds(
   calls: readonly SettledBonusCall[] | null | undefined
 ): number {
   let total = 0;
+  for (const call of calls ?? []) total += committedBonusSeconds(call);
+  return total;
+}
+
+/**
+ * Committed bonus that the reserve snapshot charged to `grantIds`.
+ * Seconds with no snapshot, or charged to a grant outside the set (expired
+ * or bought this window), are left out so they cannot be poured onto a
+ * different still-live pack.
+ */
+export function settledBonusSecondsForGrants(
+  calls: readonly SettledBonusCall[] | null | undefined,
+  grantIds: ReadonlySet<string>
+): number {
+  let total = 0;
   for (const call of calls ?? []) {
-    const included = Number(call.reservedIncludedSeconds);
-    const bonusCap = Number(call.reservedBonusSeconds);
-    const billable = Number(call.billableSeconds);
-    if (!Number.isFinite(included) || included < 0) continue;
-    if (!Number.isFinite(bonusCap) || bonusCap <= 0) continue;
-    if (!Number.isFinite(billable) || billable <= 0) continue;
-    total += Math.min(Math.max(0, billable - included), bonusCap);
+    let left = committedBonusSeconds(call);
+    if (left <= 0) continue;
+    for (const allocation of call.allocations ?? []) {
+      if (left <= 0) break;
+      const seconds = Number(allocation.seconds);
+      const grantId = allocation.grantId;
+      if (!Number.isFinite(seconds) || seconds <= 0 || !grantId) continue;
+      const take = Math.min(left, seconds);
+      if (grantIds.has(grantId)) total += take;
+      left -= take;
+    }
   }
   return total;
 }
@@ -166,10 +202,10 @@ export function voicePlanMeter(input: {
   grants: readonly UsageGrant[] | null | undefined;
   windowStart: string | null | undefined;
   /**
-   * Bonus seconds settled calls committed this window. Packs bought this
-   * window do not need it: their remaining balance already says what was
-   * drawn. It attributes draw on older packs, which otherwise look like
-   * last period's spend.
+   * Bonus seconds settled this window against packs bought before the
+   * window that are still live. The caller must already drop seconds
+   * charged to a pack that expired, and seconds charged to a pack bought
+   * this window (those are on the grant row).
    */
   bonusDrawnThisPeriodSeconds?: number;
   nowMs?: number;
@@ -184,16 +220,14 @@ export function voicePlanMeter(input: {
   const older = live.filter((g) => !windowKnown || !purchasedInWindow(g, startMs));
   const freshTotals = sumAccounts(fresh);
   const olderTotals = sumAccounts(older);
-  // Grant rows win for packs bought this window. The settlement sum can only
-  // add older-pack draw on top of that.
-  const drawn = Math.max(finiteNonNeg(input.bonusDrawnThisPeriodSeconds), freshTotals.consumed);
-  return periodPackMeter({
-    includedUsed,
-    includedCap,
-    fresh: freshTotals,
-    older: olderTotals,
-    thisPeriodDraw: drawn
-  });
+  const olderDraw = Math.min(
+    olderTotals.consumed,
+    finiteNonNeg(input.bonusDrawnThisPeriodSeconds)
+  );
+  return {
+    used: includedUsed + freshTotals.consumed + olderDraw,
+    cap: includedCap + freshTotals.purchased + olderTotals.remaining + olderDraw
+  };
 }
 
 /**
