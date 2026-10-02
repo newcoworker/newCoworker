@@ -54,6 +54,32 @@ export type OfferRouting = {
    */
   offer_deadline_ms?: number;
   /**
+   * When the offer the teammate actually received ended, epoch ms. Stamped
+   * ONCE at timeout or owner fallback, from offer_deadline_ms when that is
+   * still on the row. Never refreshed by later worker mutations (owner
+   * fallback SMS, weekly AI calls, sleep wakes, quiet-hours deferrals).
+   * The late-claim window is measured from this, not from ai_flow_runs.updated_at.
+   */
+  offer_ended_at_ms?: number;
+  /**
+   * When the offer SMS went out, epoch ms. The late-claim clock's last resort
+   * when neither offer_deadline_ms nor offer_ended_at_ms is on the row.
+   * A new park overwrites it. It does not, by itself, mean the offer has ended.
+   */
+  last_offer_sms_at_ms?: number;
+  /**
+   * When owner fallback for this route step fired, epoch ms. Stamped once
+   * inside ownerFallbackOutcome. A late claim (bare or named) is closed
+   * once this is set, even if the 24h offer-end window has not elapsed.
+   */
+  owner_fallback_at_ms?: number;
+  /**
+   * When the first post-route AI or outward action step actually started,
+   * epoch ms. A quiet-hours defer does not stamp this: the step has not run.
+   * Closes late claim the same way owner_fallback_at_ms does.
+   */
+  post_route_ai_at_ms?: number;
+  /**
    * E.164s that were actually TEXTED an offer for this lead, in order.
    * Set: worker appends on every offer send (and backfills the retiring agent
    * for runs that predate the field). Never cleared, survives the claim.
@@ -254,6 +280,10 @@ const NUMBER_FIELDS = [
   "route_step_index",
   "owner_nudges",
   "offer_deadline_ms",
+  "offer_ended_at_ms",
+  "last_offer_sms_at_ms",
+  "owner_fallback_at_ms",
+  "post_route_ai_at_ms",
   "claimed_at_ms"
 ] as const;
 const LAST_EVENTS: readonly string[] = ["claim", "reject", "timeout", "unclaim"];
