@@ -14,6 +14,9 @@ name: lupe
 # workflow_dispatch may set profile (chill or assertive) and thorough (true
 # or false) and uses a 10 dollar cap; pull_request stays chill, thorough
 # false, and the two dollar cap.
+# A dispatched run checks out the target PR head from the API. The ref that
+# contains this file is not that head, and the gate skips when SHA is not
+# the live PR head. pull_request still passes the event head SHA.
 #
 # Drafts are skipped inside the gate (and again by the Action's skip-draft)
 # so the job concludes success instead of skipped. A skipped job would fail
@@ -87,6 +90,35 @@ jobs:
            startsWith(github.event.pull_request.head.ref, 'dependabot/'))
         run: echo "skip=true" >> "$GITHUB_OUTPUT"
 
+      # workflow_dispatch's github.sha is the ref that contains this file, not
+      # the pull request we were asked to review. Fetch that PR's head and
+      # use it for checkout, the stale-head guard, and loupe-reviewed.
+      # pull_request keeps the event head SHA, so a moved head still skips.
+      - name: Resolve the pull request head
+        id: target
+        if: >-
+          success() &&
+          steps.fork.outputs.skip != 'true' &&
+          steps.dependabot.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            sha="$PR_HEAD"
+          else
+            sha=$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq .head.sha)
+          fi
+          if ! printf '%s\n' "$sha" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "No pull request head SHA to review (got '${sha:-}')." >&2
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
       - name: Checkout PR head
         if: >-
           success() &&
@@ -94,7 +126,7 @@ jobs:
           steps.dependabot.outputs.skip != 'true'
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ steps.target.outputs.sha }}
           persist-credentials: false
 
       - name: Skip when Cursor Bugbot already succeeded
@@ -107,7 +139,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number || inputs.pr_number }}
-          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          SHA: ${{ steps.target.outputs.sha }}
           WAIT_SECONDS: "540"
         run: |
           set -euo pipefail
@@ -172,7 +204,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          SHA: ${{ steps.target.outputs.sha }}
         run: |
           set -euo pipefail
           gh api --method POST "repos/$REPO/statuses/$SHA" \

@@ -508,6 +508,13 @@ describe("Loupe workflow pins", () => {
     );
     expect(workflow).toContain("default: chill");
     expect(workflow).toContain('default: "false"');
+    // Dispatch resolves the target PR head. pull_request keeps the event SHA
+    // so the stale-head guard still skips a moved head.
+    expect(workflow).toContain('sha="$PR_HEAD"');
+    expect(workflow).toContain('gh api "repos/$REPO/pulls/$PR_NUMBER" --jq .head.sha');
+    expect(workflow).toContain("ref: ${{ steps.target.outputs.sha }}");
+    expect(workflow).toContain("SHA: ${{ steps.target.outputs.sha }}");
+    expect(workflow).not.toContain("|| github.sha");
     expect(workflow).toContain('fail-on-severity: "none"');
     expect(workflow).toContain('skip-draft: "true"');
     expect(workflow).toContain(
