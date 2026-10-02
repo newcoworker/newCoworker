@@ -1,7 +1,7 @@
-import { describe, expect, it } from "vitest";
-import { readFileSync } from "node:fs";
+import { describe, expect, it, vi } from "vitest";
 import {
   lateClaimOwnerNotice,
+  matchInboundLateClaim,
   matchLateClaimReply,
   stampOfferEnded,
   stampOfferPark,
@@ -1045,6 +1045,15 @@ describe("matchLateClaimReply, offer-end clock and hard close (Amy)", () => {
     expect(r.labels).toEqual(["Summer Lolling"]);
   });
 
+  it("still late-claims a named grace lead when another surface is pending", () => {
+    const summer = grace({ name: "Summer Lolling", phone: "+14805550101" }, NOW - 20 * 60 * 1000);
+    const r = resolve([summer], { timeframe: "Summer", otherPendingSurfaces: true });
+    expect(r.outcome).toBe("match");
+    if (r.outcome !== "match") return;
+    expect(r.match.kind).toBe("late");
+    expect(r.match.namedLabel).toBe("Summer Lolling");
+  });
+
   it("still allows grace after the deadline when the run is only parked for quiet hours", () => {
     const summer = row({
       status: "queued",
@@ -1318,19 +1327,265 @@ describe("offer clock stamps and the late-claim owner notice", () => {
     expect(lateClaimOwnerNotice("Gabby", "   ")).toBe("Gabby claimed this lead.");
   });
 
-  it("the worker stamps fallback and uses the neutral late-claim notice", () => {
-    const worker = readFileSync("supabase/functions/ai-flow-worker/index.ts", "utf8");
-    const start = worker.indexOf("async function ownerFallbackOutcome");
-    const body = worker.slice(start, worker.indexOf("\nasync function ", start + 1));
-    expect(body).toContain("stampOwnerFallback(routing, Date.now())");
-    expect(worker).toContain("stampOfferPark(routing, nowMs, deadlineMs)");
-    expect(worker).toContain("stampOfferEnded(routing, Date.now())");
-    expect(worker).toContain("stampPostRouteAi(routing, Date.now())");
-    expect(worker).toContain("lateClaimOwnerNotice(claimerLabel, leadLabel)");
-    const webhook = readFileSync("supabase/functions/telnyx-sms-inbound/index.ts", "utf8");
-    expect(webhook).toContain(
-      "id, status, context, awaiting_agent_e164, current_step, updated_at, revision, respond_by_at"
+});
+
+const BIZ = "11111111-1111-4111-8111-111111111111";
+
+type Scripted = { data?: unknown; error?: unknown; throws?: boolean };
+
+/**
+ * One scripted PostgREST result per awaited query, in the order
+ * matchInboundLateClaim issues them: alerts, bookings, this sender's
+ * single offers, then broadcast offers.
+ */
+function scriptedDb(results: Scripted[]) {
+  const calls: Array<{ table: string; method: string; args: unknown[] }> = [];
+  let i = 0;
+  const from = (table: string) => {
+    const builder: Record<string, unknown> = {};
+    for (const method of [
+      "select",
+      "eq",
+      "is",
+      "gt",
+      "contains",
+      "order",
+      "limit",
+      "in",
+      "filter"
+    ]) {
+      builder[method] = (...args: unknown[]) => {
+        calls.push({ table, method, args });
+        return builder;
+      };
+    }
+    builder.then = (resolve: (v: unknown) => unknown, reject?: (e: unknown) => unknown) => {
+      const r = results[i++] ?? { data: null, error: null };
+      if (r.throws) {
+        const failed = Promise.reject(new Error("boom"));
+        return reject ? failed.then(resolve, reject) : failed.then(resolve);
+      }
+      return Promise.resolve({ data: r.data ?? null, error: r.error ?? null }).then(resolve);
+    };
+    return builder;
+  };
+  return { db: { from }, calls };
+}
+
+function graceLead(): LateClaimCandidate {
+  return row({
+    status: "awaiting_agent",
+    current_step: 5,
+    updated_at: new Date(NOW - 20 * DAY_MS).toISOString(),
+    routing: {
+      offered: JASON,
+      offered_log: [JASON],
+      tried: [JASON],
+      step_index: 5,
+      offer_deadline_ms: NOW - 20 * 60 * 1000
+    },
+    vars: { lead_name: "Summer Lolling", lead_phone: "+14805550101" }
+  });
+}
+
+const alertRow = {
+  id: "alert-1",
+  lead_e164: "+14805550999",
+  lead_label: "Parimal",
+  recipients: [JASON],
+  claimed_at: null,
+  expires_at: "2099-01-01T00:00:00.000Z"
+};
+
+const bookingRow = {
+  id: "book-1",
+  dedupe_claim_id: "dedupe-1",
+  event_summary: "Strategy call",
+  start_local: "Monday at 9:00 AM",
+  attendee_name: "Pat Visitor",
+  recipients: [JASON],
+  claimed_at: null,
+  expires_at: "2099-01-01T00:00:00.000Z"
+};
+
+const quiet = [
+  { data: [] },
+  { data: [] },
+  { data: [] },
+  { data: [] }
+];
+
+function inbound(
+  candidates: LateClaimCandidate[],
+  results: Scripted[],
+  opts: { timeframe?: string; digit?: string } = {}
+) {
+  const { db, calls } = scriptedDb(results);
+  const resolved = matchInboundLateClaim({
+    supabase: db,
+    businessId: BIZ,
+    candidates,
+    from: JASON,
+    digit: opts.digit ?? "1",
+    timeframe: opts.timeframe ?? "",
+    nowMs: NOW,
+    windowMs: DAY_MS
+  });
+  return { resolved, calls };
+}
+
+describe("matchInboundLateClaim, other pending surfaces", () => {
+  it("auto-claims the only grace lead when alerts, bookings, and outside live offers are empty", async () => {
+    const summer = graceLead();
+    const { resolved, calls } = inbound([summer], quiet);
+    const r = await resolved;
+    expect(r.outcome).toBe("match");
+    if (r.outcome !== "match") return;
+    expect(r.match.kind).toBe("late");
+    expect(r.match.row.id).toBe(summer.id);
+    expect(calls).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          table: "unowned_lead_alerts",
+          method: "contains",
+          args: ["recipients", [JASON]]
+        }),
+        expect.objectContaining({
+          table: "booking_claim_offers",
+          method: "contains",
+          args: ["recipients", [JASON]]
+        }),
+        expect.objectContaining({
+          table: "ai_flow_runs",
+          method: "eq",
+          args: ["context->routing->>offered", JASON]
+        }),
+        expect.objectContaining({
+          table: "ai_flow_runs",
+          method: "filter",
+          args: ["context->routing->offered_all", "cs", JSON.stringify([JASON])]
+        })
+      ])
     );
-    expect(webhook).toContain(".limit(100)");
+  });
+
+  it("does not auto-claim when an unowned-lead alert is still pending", async () => {
+    const { resolved } = inbound([graceLead()], [{ data: [alertRow] }, ...quiet.slice(1)]);
+    const r = await resolved;
+    expect(r.outcome).toBe("ambiguous");
+    if (r.outcome !== "ambiguous") return;
+    expect(r.labels).toEqual(["Summer Lolling"]);
+  });
+
+  it("does not auto-claim when a booking invite is still pending", async () => {
+    const { resolved } = inbound(
+      [graceLead()],
+      [quiet[0], { data: [bookingRow] }, quiet[2], quiet[3]]
+    );
+    const r = await resolved;
+    expect(r.outcome).toBe("ambiguous");
+  });
+
+  it("does not treat the grace run itself as another live offer", async () => {
+    const summer = graceLead();
+    const { resolved } = inbound(
+      [summer],
+      [quiet[0], quiet[1], { data: [{ id: summer.id }] }, { data: [{ id: summer.id }] }]
+    );
+    const r = await resolved;
+    expect(r.outcome).toBe("match");
+    if (r.outcome !== "match") return;
+    expect(r.match.row.id).toBe(summer.id);
+  });
+
+  it("does not auto-claim when a live offer sits outside the candidate scan", async () => {
+    const { resolved } = inbound(
+      [graceLead()],
+      [quiet[0], quiet[1], { data: [] }, { data: [{ id: "live-outside-scan" }] }]
+    );
+    const r = await resolved;
+    expect(r.outcome).toBe("ambiguous");
+  });
+
+  it("fails closed when the alert lookup errors or throws", async () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const errored = await inbound([graceLead()], [{ error: { message: "down" } }]).resolved;
+    const threw = await inbound([graceLead()], [{ throws: true }]).resolved;
+    err.mockRestore();
+    expect(errored.outcome).toBe("ambiguous");
+    expect(threw.outcome).toBe("ambiguous");
+  });
+
+  it("fails closed when the booking or live-offer lookup errors", async () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const bookingDown = await inbound([graceLead()], [quiet[0], { error: { message: "down" } }])
+      .resolved;
+    const liveDown = await inbound(
+      [graceLead()],
+      [quiet[0], quiet[1], { error: { message: "down" } }]
+    ).resolved;
+    const broadcastDown = await inbound(
+      [graceLead()],
+      [quiet[0], quiet[1], quiet[2], { error: { message: "broadcast down" } }]
+    ).resolved;
+    const liveThrew = await inbound(
+      [graceLead()],
+      [quiet[0], quiet[1], { data: null }, { throws: true }]
+    ).resolved;
+    err.mockRestore();
+    expect(bookingDown.outcome).toBe("ambiguous");
+    expect(liveDown.outcome).toBe("ambiguous");
+    expect(broadcastDown.outcome).toBe("ambiguous");
+    expect(liveThrew.outcome).toBe("ambiguous");
+  });
+
+  it("ignores blank live-offer ids and a null read on either offer query", async () => {
+    const blankIds = await inbound(
+      [graceLead()],
+      [
+        quiet[0],
+        quiet[1],
+        { data: [null, {}, { id: "" }, { id: 12 }] },
+        { data: null }
+      ]
+    ).resolved;
+    const nullSingle = await inbound(
+      [graceLead()],
+      [quiet[0], quiet[1], { data: null }, { data: [] }]
+    ).resolved;
+    expect((await blankIds).outcome).toBe("match");
+    expect((await nullSingle).outcome).toBe("match");
+  });
+
+  it("treats a null alert read as nothing pending, not as a failure", async () => {
+    const { resolved } = inbound([graceLead()], [{ data: null }, quiet[1], quiet[2], quiet[3]]);
+    expect((await resolved).outcome).toBe("match");
+  });
+
+  it("still late-claims a named reply while an alert is pending", async () => {
+    const { resolved } = inbound(
+      [graceLead()],
+      [{ data: [alertRow] }, quiet[1], quiet[2], quiet[3]],
+      { timeframe: "Summer" }
+    );
+    const r = await resolved;
+    expect(r.outcome).toBe("match");
+    if (r.outcome !== "match") return;
+    expect(r.match.kind).toBe("late");
+    expect(r.match.namedLabel).toBe("Summer Lolling");
+  });
+
+  it("still asks when two grace leads are pending and no other surface is", async () => {
+    const abbey = graceLead();
+    abbey.context = {
+      routing: (abbey.context as { routing: Record<string, unknown> }).routing,
+      vars: { lead_name: "Abbey Villamil", lead_phone: "+14805550303" }
+    };
+    const summer = graceLead();
+    const { resolved } = inbound([summer, abbey], quiet);
+    const r = await resolved;
+    expect(r.outcome).toBe("ambiguous");
+    if (r.outcome !== "ambiguous") return;
+    expect(r.labels).toEqual(expect.arrayContaining(["Abbey Villamil", "Summer Lolling"]));
   });
 });

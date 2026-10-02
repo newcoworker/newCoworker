@@ -44,13 +44,21 @@ export type BookingClaimCandidate = {
 /** Bounded like the other candidate lists: the ask-back must stay one SMS. */
 export const MAX_BOOKING_CLAIM_CANDIDATES = 10;
 
-/** Every live booking offer this sender could be answering, newest first. */
-export async function findLiveBookingClaimsFor(
+/**
+ * Live booking invites for this sender, or `{ ok: false }` when the read
+ * failed. `findLiveBookingClaimsFor` collapses a failure to `[]`. Late claim
+ * must not: an unknown read is pending.
+ */
+export type BookingLookup =
+  | { ok: true; claims: BookingClaimCandidate[] }
+  | { ok: false };
+
+export async function lookupLiveBookingClaimsFor(
   supabase: AnyClient,
   businessId: string,
   from: string,
   nowIso: string
-): Promise<BookingClaimCandidate[]> {
+): Promise<BookingLookup> {
   try {
     const { data, error } = await supabase
       .from("booking_claim_offers")
@@ -63,19 +71,33 @@ export async function findLiveBookingClaimsFor(
       .limit(MAX_BOOKING_CLAIM_CANDIDATES);
     if (error) {
       console.error("findLiveBookingClaimsFor", error);
-      return [];
+      return { ok: false };
     }
-    return ((data ?? []) as BookingClaimRow[]).map((r) => ({
-      offerId: r.id,
-      dedupeClaimId: r.dedupe_claim_id,
-      summary: (r.event_summary ?? "").trim() || null,
-      startLocal: (r.start_local ?? "").trim() || null,
-      attendeeName: (r.attendee_name ?? "").trim() || null
-    }));
+    return {
+      ok: true,
+      claims: ((data ?? []) as BookingClaimRow[]).map((r) => ({
+        offerId: r.id,
+        dedupeClaimId: r.dedupe_claim_id,
+        summary: (r.event_summary ?? "").trim() || null,
+        startLocal: (r.start_local ?? "").trim() || null,
+        attendeeName: (r.attendee_name ?? "").trim() || null
+      }))
+    };
   } catch (e) {
     console.error("findLiveBookingClaimsFor threw", e);
-    return [];
+    return { ok: false };
   }
+}
+
+/** Every live booking offer this sender could be answering, newest first. */
+export async function findLiveBookingClaimsFor(
+  supabase: AnyClient,
+  businessId: string,
+  from: string,
+  nowIso: string
+): Promise<BookingClaimCandidate[]> {
+  const found = await lookupLiveBookingClaimsFor(supabase, businessId, from, nowIso);
+  return found.ok ? found.claims : [];
 }
 
 /** What a booking-claim attempt produced. */
