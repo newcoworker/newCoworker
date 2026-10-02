@@ -492,20 +492,23 @@ describe("Loupe workflow pins", () => {
     const config = readFileSync(LUPE_CONFIG, "utf8");
     const wake = readFileSync(WAKE_WORKFLOW, "utf8");
     const wakeScript = readFileSync(WAKE, "utf8");
-    expect(workflow).toContain("newcoworker/lupe/apps/action@v0.2.2-nc.1");
+    expect(workflow).toContain("--branch v0.2.2-nc.1");
+    expect(workflow).toContain("https://github.com/newcoworker/lupe.git");
+    expect(workflow).toContain("apps/action/dist/index.js");
     expect(workflow).not.toContain("Gigadrive/lupe");
-    expect(workflow).not.toContain("git clone");
-    expect(workflow).toContain("provider: anthropic");
+    expect(workflow).not.toContain("uses: newcoworker/lupe");
+    expect(workflow).not.toContain("AUTHORIZATION");
+    expect(workflow).toContain("INPUT_PROVIDER=anthropic");
     // pull_request falls through to chill, thorough false, and $2.
     // workflow_dispatch uses the inputs and a $10 cap.
     expect(workflow).toContain(
-      "profile: ${{ github.event_name == 'workflow_dispatch' && inputs.profile || 'chill' }}"
+      "LUPE_PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.profile || 'chill' }}"
     );
     expect(workflow).toContain(
-      "thorough: ${{ (github.event_name == 'workflow_dispatch' && (inputs.thorough == 'true' || inputs.thorough == true)) && 'true' || 'false' }}"
+      "LUPE_THOROUGH: ${{ (github.event_name == 'workflow_dispatch' && (inputs.thorough == 'true' || inputs.thorough == true)) && 'true' || 'false' }}"
     );
     expect(workflow).toContain(
-      "max-cost-usd: ${{ github.event_name == 'workflow_dispatch' && '10' || '2' }}"
+      "LUPE_MAX_COST: ${{ github.event_name == 'workflow_dispatch' && '10' || '2' }}"
     );
     expect(workflow).toContain("default: chill");
     expect(workflow).toContain('default: "false"');
@@ -516,17 +519,19 @@ describe("Loupe workflow pins", () => {
     expect(workflow).toContain("ref: ${{ steps.target.outputs.sha }}");
     expect(workflow).toContain("SHA: ${{ steps.target.outputs.sha }}");
     expect(workflow).not.toContain("|| github.sha");
-    // Dispatch points the next uses: step at a temp event via GITHUB_ENV.
-    expect(workflow).toContain('echo "GITHUB_EVENT_PATH=$event_file" >> "$GITHUB_ENV"');
+    // The node process must inherit the temp event. uses: does not.
+    expect(workflow).toContain('export GITHUB_EVENT_PATH="$event_file"');
     expect(workflow).toContain(
-      "jq -r '.pull_request.number // \"missing\"' \"$event_file\""
+      "jq -r '.pull_request.number // \"missing\"' \"$GITHUB_EVENT_PATH\""
     );
     expect(workflow).toContain('.pull_request = $pr[0] | .action = "synchronize"');
     expect(workflow).not.toContain("GITHUB_EVENT_NAME: pull_request");
     expect(workflow).not.toContain("lupe-event.json");
-    expect(workflow).toContain('fail-on-severity: "none"');
-    expect(workflow).toContain('skip-draft: "true"');
-    expect(workflow).toContain("steps.loupe.outputs['cost-usd'] != ''");
+    expect(workflow).toContain("INPUT_FAIL-ON-SEVERITY=none");
+    expect(workflow).toContain("INPUT_SKIP-DRAFT=true");
+    expect(workflow).toContain("steps.loupe.outputs.reviewed == 'true'");
+    expect(workflow).toContain("^cost-usd<<");
+    expect(workflow).toContain("GITHUB_TOKEN: ${{ github.token }}");
     expect(workflow).toContain(
       '{"triage":"claude-haiku-4-5","review":"claude-sonnet-5-5","verify":"claude-sonnet-5-5","deep":"claude-sonnet-5-5"}'
     );
