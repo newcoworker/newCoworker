@@ -1524,9 +1524,37 @@ describe("matchInboundLateClaim, other pending surfaces", () => {
       [graceLead()],
       [quiet[0], quiet[1], { error: { message: "down" } }]
     ).resolved;
+    const broadcastDown = await inbound(
+      [graceLead()],
+      [quiet[0], quiet[1], quiet[2], { error: { message: "broadcast down" } }]
+    ).resolved;
+    const liveThrew = await inbound(
+      [graceLead()],
+      [quiet[0], quiet[1], { data: null }, { throws: true }]
+    ).resolved;
     err.mockRestore();
     expect(bookingDown.outcome).toBe("ambiguous");
     expect(liveDown.outcome).toBe("ambiguous");
+    expect(broadcastDown.outcome).toBe("ambiguous");
+    expect(liveThrew.outcome).toBe("ambiguous");
+  });
+
+  it("ignores blank live-offer ids and a null read on either offer query", async () => {
+    const blankIds = await inbound(
+      [graceLead()],
+      [
+        quiet[0],
+        quiet[1],
+        { data: [null, {}, { id: "" }, { id: 12 }] },
+        { data: null }
+      ]
+    ).resolved;
+    const nullSingle = await inbound(
+      [graceLead()],
+      [quiet[0], quiet[1], { data: null }, { data: [] }]
+    ).resolved;
+    expect((await blankIds).outcome).toBe("match");
+    expect((await nullSingle).outcome).toBe("match");
   });
 
   it("treats a null alert read as nothing pending, not as a failure", async () => {
