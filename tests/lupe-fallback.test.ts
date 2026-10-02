@@ -487,7 +487,7 @@ describe("lupe-bugbot-wake.sh", () => {
 });
 
 describe("Loupe workflow pins", () => {
-  it("pins the fork Action, Sonnet 5.5, Haiku 4.5, chill, and the two dollar cap", () => {
+  it("pins the fork Action, Sonnet 5.5, Haiku 4.5, and the pull_request versus dispatch settings", () => {
     const workflow = readFileSync(LUPE_WORKFLOW, "utf8");
     const config = readFileSync(LUPE_CONFIG, "utf8");
     const wake = readFileSync(WAKE_WORKFLOW, "utf8");
@@ -495,8 +495,19 @@ describe("Loupe workflow pins", () => {
     expect(workflow).toContain("newcoworker/lupe/apps/action@v0.2.2-nc.1");
     expect(workflow).not.toContain("Gigadrive/lupe");
     expect(workflow).toContain("provider: anthropic");
-    expect(workflow).toContain("profile: chill");
-    expect(workflow).toContain('max-cost-usd: "2"');
+    // pull_request falls through to chill, thorough false, and $2.
+    // workflow_dispatch uses the inputs and a $10 cap.
+    expect(workflow).toContain(
+      "profile: ${{ github.event_name == 'workflow_dispatch' && inputs.profile || 'chill' }}"
+    );
+    expect(workflow).toContain(
+      "thorough: ${{ (github.event_name == 'workflow_dispatch' && (inputs.thorough == 'true' || inputs.thorough == true)) && 'true' || 'false' }}"
+    );
+    expect(workflow).toContain(
+      "max-cost-usd: ${{ github.event_name == 'workflow_dispatch' && '10' || '2' }}"
+    );
+    expect(workflow).toContain("default: chill");
+    expect(workflow).toContain('default: "false"');
     expect(workflow).toContain('fail-on-severity: "none"');
     expect(workflow).toContain('skip-draft: "true"');
     expect(workflow).toContain(

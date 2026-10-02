@@ -11,6 +11,9 @@ name: lupe
 # handled by lupe-bugbot-wake.yml, which dispatches this workflow on the PR
 # branch. workflow_dispatch is that dispatch entry. Both load this file from
 # the ref that is running, which for pull_request is the PR head.
+# workflow_dispatch may set profile (chill or assertive) and thorough (true
+# or false) and uses a 10 dollar cap; pull_request stays chill, thorough
+# false, and the two dollar cap.
 #
 # Drafts are skipped inside the gate (and again by the Action's skip-draft)
 # so the job concludes success instead of skipped. A skipped job would fail
@@ -29,6 +32,16 @@ on:
       pr_number:
         description: Pull request number to review
         required: true
+        type: string
+      profile:
+        description: Review profile, chill or assertive
+        required: false
+        default: chill
+        type: string
+      thorough:
+        description: Extra passes on the strongest model, true or false
+        required: false
+        default: "false"
         type: string
 
 permissions:
@@ -133,8 +146,12 @@ jobs:
         uses: newcoworker/lupe/apps/action@v0.2.2-nc.1
         with:
           provider: anthropic
-          profile: chill
-          max-cost-usd: "2"
+          # pull_request stays chill / thorough false / $2. Dispatch passes
+          # the inputs. thorough must be the string true or false: the Action
+          # keeps it only when the value is exactly "true".
+          profile: ${{ github.event_name == 'workflow_dispatch' && inputs.profile || 'chill' }}
+          thorough: ${{ (github.event_name == 'workflow_dispatch' && (inputs.thorough == 'true' || inputs.thorough == true)) && 'true' || 'false' }}
+          max-cost-usd: ${{ github.event_name == 'workflow_dispatch' && '10' || '2' }}
           skip-draft: "true"
           fail-on-severity: "none"
           models: '{"triage":"claude-haiku-4-5","review":"claude-sonnet-5-5","verify":"claude-sonnet-5-5","deep":"claude-sonnet-5-5"}'
