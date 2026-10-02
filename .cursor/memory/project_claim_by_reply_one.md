@@ -1,6 +1,6 @@
 ---
 name: claim-by-reply-one
-description: how a bare '1' reply claims parked offers, unowned-lead alerts, and booking invites; LIFO by row touch; late claims ignore the name
+description: how a bare '1' reply claims parked offers, unowned-lead alerts, and booking invites; live LIFO by row touch; late claims use the offer-end clock
 metadata:
   type: project
 ---
@@ -266,3 +266,46 @@ Related: [[project_bare_digit_claim_is_lifo]],
 [[project_informational_team_alert_gets_replied_1]],
 [[project_unowned_lead_alerts_tagged_team]],
 [[project_ownership_never_binds_to_sender]].
+
+## project_late_claim_clock_is_offer_end
+
+Fixed after Jason Lane's bare "1" for buyer Parimal (already claimed by
+Gabby) late-claimed Clever seller Summer Lolling. Abbey Villamil on
+2026-09-28 was the same shape. The weekly AI ladder, quiet-hours parks,
+and sleep steps all bump `ai_flow_runs.updated_at`, so the old 24h window
+(`LATE_CLAIM_WINDOW_MS`, measured from `updated_at`) kept weeks-old offers
+eligible. The owner then got the spoke-check template ("confirmed they
+spoke") for a conversation that had not happened.
+
+**The clock.** `matchLateClaimReply` never reads `updated_at` for late
+eligibility. Order: `offer_deadline_ms`, else `offer_ended_at_ms` (stamped
+once when the offer lapses), else `last_offer_sms_at_ms`, else
+`respond_by_at` only while the run is still parked on the route step
+(`awaiting_agent` or `queued`, `current_step === step_index`). A send
+timestamp alone does not mean the offer has ended. Within a bucket, newest
+is that same clock, not `updated_at`. "Mine" re-acks and owner-direct acks
+still use `updated_at`.
+
+**Hard close.** Bare or named late claim stops after `owner_fallback_at_ms`,
+`post_route_ai_at_ms`, or `current_step > step_index` (the legacy signal
+for runs that moved on before those stamps existed). A quiet-hours defer
+of the route step itself leaves `current_step` on that step, so the grace
+window stays open until fallback or a later step actually starts.
+`claimed_agent === "none"` is not a fallback signal: the worker seeds it
+at run start.
+
+**Bare "1".** Precedence is still live, owner_ack, late, yank, mine. A
+bare "1" with only late leads asks which one, unless there is exactly one
+grace lead and no other pending claim surface. It must not attach a stale
+offer after a failed live intent (Parimal to Summer). A named miss never
+falls through to a different late lead.
+
+**Owner copy.** `late_claim` notifies with `lateClaimOwnerNotice` ("X
+claimed Y."), not the flow's `claimedNotifyTemplate`. Spoke wording stays
+on the live path only.
+
+**How to apply:** stamp `stampOfferPark` on every new offer or reminder,
+`stampOfferEnded` before deleting `offer_deadline_ms` on the way into
+`ownerFallbackOutcome`, and `stampPostRouteAi` only once a post-route
+communication step is actually starting (after the quiet-hours return).
+Do not measure this window from `updated_at` again.

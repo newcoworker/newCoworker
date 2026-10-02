@@ -40,6 +40,11 @@ describe("parseRouting", () => {
       offered: 42,
       claimed_by: { nested: true },
       claimed_at_ms: "1754000000000",
+      offer_deadline_ms: "100",
+      offer_ended_at_ms: "200",
+      last_offer_sms_at_ms: true,
+      owner_fallback_at_ms: "300",
+      post_route_ai_at_ms: null,
       route_step_id: 7,
       step_index: "3",
       tried: "not-an-array",
@@ -55,6 +60,11 @@ describe("parseRouting", () => {
     expect(parsed.claimed_by).toBeUndefined();
     // A stringified claim stamp is malformed: the claim clock is epoch ms.
     expect(parsed.claimed_at_ms).toBeUndefined();
+    expect(parsed.offer_deadline_ms).toBeUndefined();
+    expect(parsed.offer_ended_at_ms).toBeUndefined();
+    expect(parsed.last_offer_sms_at_ms).toBeUndefined();
+    expect(parsed.owner_fallback_at_ms).toBeUndefined();
+    expect(parsed.post_route_ai_at_ms).toBeUndefined();
     expect(parsed.route_step_id).toBeUndefined();
     expect(parsed.step_index).toBeUndefined();
     expect(parsed.tried).toBeUndefined();

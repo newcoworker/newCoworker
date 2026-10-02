@@ -260,6 +260,13 @@ import type {
 } from "../_shared/ai_flows/types.ts";
 import { multiOfferHeadsUpLine, type OfferRouting } from "../_shared/ai_flows/routing.ts";
 import {
+  lateClaimOwnerNotice,
+  stampOfferEnded,
+  stampOfferPark,
+  stampOwnerFallback,
+  stampPostRouteAi
+} from "../_shared/ai_flows/late_claim.ts";
+import {
   leadLabelFromVars,
   leadPhoneFromVars,
   leadShortLabel
@@ -2326,6 +2333,20 @@ async function runStep(
         reason: "flow_time_window"
       };
     }
+  }
+  // A post-route communication step is about to run. Quiet-hours defer and
+  // an unmet `when` already returned above, so this is the step actually
+  // starting, which closes the late-claim grace window. The route step
+  // itself is not past its own index, so the offer countdown is untouched.
+  const routeStepIndex = routing.step_index;
+  const routeAt =
+    typeof routeStepIndex === "number"
+      ? routeStepIndex
+      : typeof routing.route_step_index === "number"
+        ? routing.route_step_index
+        : -1;
+  if (routeAt >= 0 && index > routeAt && COMM_STEP_TYPES.has(step.type)) {
+    stampPostRouteAi(routing, Date.now());
   }
   await recordStep(supabase, run, index, step, "running");
   // planStep's switch is compile-time exhaustive, but at RUNTIME a stored
@@ -9569,31 +9590,38 @@ async function routeToTeamStep(
     delete routing.tf_digit;
     delete routing.late_digit;
     if (lateClaim) routing.late_claimed = true;
-    if (action.claimedNotifyTemplate) {
+    const claimerLabel = claimedName || claimedBy || "A teammate";
+    const leadLabel = claimEmailLeadLabel(scope);
+    // A late claim must not render the flow's spoke-check template. That
+    // copy ("confirmed they spoke") is only true for an on-time live claim.
+    // The platform line is neutral, and it still goes out when the flow has
+    // no template, so the owner hears that the lead was taken.
+    if (lateClaim) {
+      let body = lateClaimOwnerNotice(claimerLabel, leadLabel);
+      if (claimTimeframe) body += `\nETA to contact lead: ${claimTimeframe}`;
+      await sendOwnerSms(supabase, run, body, `aiflow-late-claimed:${run.id}`);
+    } else if (action.claimedNotifyTemplate) {
       let body = renderTemplate(
         action.claimedNotifyTemplate,
         agentScope(scope, { name: claimedName, phone: claimedBy })
       );
-      // Appended (not templated) so EVERY Dave-routed flow's claim notice carries
+      // Appended (not templated) so EVERY flow's live claim notice carries
       // the ETA without editing each template, and an empty ETA adds nothing.
       if (claimTimeframe) body += `\nETA to contact lead: ${claimTimeframe}`;
-      // Distinct idempotency key for a late claim so it isn't deduped against an
-      // earlier owner-fallback/claim notice on the same run.
-      const notifyKey = lateClaim ? `aiflow-late-claimed:${run.id}` : `aiflow-claimed:${run.id}`;
-      await sendOwnerSms(supabase, run, body, notifyKey);
+      await sendOwnerSms(supabase, run, body, `aiflow-claimed:${run.id}`);
     }
     // Email twin of the claim notice (claimedNotifyEmail): fires here for
     // BOTH on-time and late claims, so the inbox record is corrected even
     // when the earlier "no one claimed" notice already went out.
     if (action.claimedNotifyEmail) {
-      const claimerLabel = claimedName || claimedBy || "A teammate";
-      const leadLabel = claimEmailLeadLabel(scope);
-      let emailBody = action.claimedNotifyTemplate
-        ? renderTemplate(
-            action.claimedNotifyTemplate,
-            agentScope(scope, { name: claimedName, phone: claimedBy })
-          )
-        : `${claimerLabel} claimed the lead ${leadLabel}.`;
+      let emailBody = lateClaim
+        ? lateClaimOwnerNotice(claimerLabel, leadLabel)
+        : action.claimedNotifyTemplate
+          ? renderTemplate(
+              action.claimedNotifyTemplate,
+              agentScope(scope, { name: claimedName, phone: claimedBy })
+            )
+          : `${claimerLabel} claimed the lead ${leadLabel}.`;
       if (claimTimeframe) emailBody += `\nETA to contact lead: ${claimTimeframe}`;
       if (lateClaim) {
         emailBody +=
@@ -9998,6 +10026,10 @@ async function routeToTeamStep(
     // exposed to the template as {{offer.deadline}} in the owner's zone.
     const nowMs = Date.now();
     const deadlineMs = offerRespondByMs(nowMs, action.responseMinutes, action.offerWindow);
+    // Absolute deadline, so a later ladder touch cannot refresh late-claim
+    // eligibility by bumping updated_at. respond_by_at is the park column
+    // the sweep reads; this stamp is the clock the matcher reads.
+    stampOfferPark(routing, nowMs, deadlineMs);
     // The offer SMS itself is sent by executeRun AFTER the awaiting_agent state
     // is persisted (state before side effect); we only carry the rendered body
     // and a per-agent idempotency key here. The MMS URL is signed fresh per
@@ -10313,6 +10345,9 @@ async function remindOrOwnerFallback(
     delete routing.reminder_rounds;
     delete routing.offered_all;
     delete routing.offered_names;
+    // Freeze the offer end BEFORE dropping the deadline, or the fallback
+    // stamp below has nothing left to copy.
+    stampOfferEnded(routing, Date.now());
     delete routing.offer_deadline_ms;
     for (const p of live) if (!tried.includes(p)) tried.push(p);
     return await ownerFallbackOutcome(supabase, run, scope, action, routing, tried);
@@ -10361,7 +10396,7 @@ async function remindOrOwnerFallback(
   // sent Amy Laidlaw "[AiFlow]  confirmed they spoke with ..." with an empty
   // name for every lead claimed off a reminder (Aug 2026).
   routing.offered_names = await rosterNamesFor(supabase, run.business_id, live);
-  routing.offer_deadline_ms = deadlineMs;
+  stampOfferPark(routing, nowMs, deadlineMs);
   // A reminder is not a new offeree: `offered` belongs to the single-offer
   // shape and must stay clear while a broadcast park is live.
   delete routing.offered;
@@ -10385,6 +10420,10 @@ async function ownerFallbackOutcome(
   routing: OfferRouting,
   tried: string[]
 ): Promise<StepOutcome> {
+  // Closes late claim even while current_step is still the route step.
+  // Copies offer_deadline_ms into offer_ended_at_ms when the caller has
+  // not already frozen it.
+  stampOwnerFallback(routing, Date.now());
   scope.vars.claimed_agent = "none";
   scope.vars.claimed_agent_phone = "none";
   scope.vars.claimed_agent_eta_minutes = "0";
@@ -10503,6 +10542,7 @@ async function routeBroadcastStep(
     for (const p of live) if (!tried.includes(p)) tried.push(p);
     delete routing.offered_all;
     delete routing.offered_names;
+    stampOfferEnded(routing, Date.now());
     delete routing.offer_deadline_ms;
     return await ownerFallbackOutcome(supabase, run, scope, action, routing, tried);
   }
@@ -10518,6 +10558,7 @@ async function routeBroadcastStep(
     for (const p of live) if (!tried.includes(p)) tried.push(p);
     delete routing.offered_all;
     delete routing.offered_names;
+    stampOfferEnded(routing, Date.now());
     delete routing.offer_deadline_ms;
     return await ownerFallbackOutcome(supabase, run, scope, action, routing, tried);
   }
@@ -10590,7 +10631,7 @@ async function routeBroadcastStep(
 
   routing.offered_all = sendable.map((a) => a.phone);
   routing.offered_names = Object.fromEntries(sendable.map((a) => [a.phone, a.name]));
-  routing.offer_deadline_ms = deadlineMs;
+  stampOfferPark(routing, nowMs, deadlineMs);
   // Everyone texted an offer joins offered_log, that's the late-claim/yank
   // eligibility list, same as the single-offer path.
   const offeredLog = Array.isArray(routing.offered_log)
