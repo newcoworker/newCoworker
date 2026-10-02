@@ -1,8 +1,15 @@
 import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
 import {
+  lateClaimOwnerNotice,
   matchLateClaimReply,
+  stampOfferEnded,
+  stampOfferPark,
+  stampOwnerFallback,
+  stampPostRouteAi,
   type LateClaimCandidate
 } from "../supabase/functions/_shared/ai_flows/late_claim";
+import type { OfferRouting } from "../supabase/functions/_shared/ai_flows/routing";
 
 const JASON = "+15550001111";
 const GABBY = "+15550002222";
@@ -21,10 +28,35 @@ function row(
 ): LateClaimCandidate {
   const { routing, vars, ...rest } = over;
   nextId += 1;
+  const builtRouting: Record<string, unknown> = { ...(routing ?? {}) };
+  const status = typeof rest.status === "string" ? rest.status : "awaiting_agent";
+  const current = rest.current_step === undefined ? 5 : rest.current_step;
+  const stepIndex = typeof builtRouting.step_index === "number" ? builtRouting.step_index : null;
+  const hasClock =
+    typeof builtRouting.offer_deadline_ms === "number" ||
+    typeof builtRouting.offer_ended_at_ms === "number" ||
+    typeof builtRouting.last_offer_sms_at_ms === "number" ||
+    typeof rest.respond_by_at === "string";
+  const stampedClose =
+    typeof builtRouting.owner_fallback_at_ms === "number" ||
+    typeof builtRouting.post_route_ai_at_ms === "number";
+  // Legacy fixtures mean "lapsed, still claimable": done, still on the route
+  // step, no clock of their own. Give them an offer end inside the window so
+  // they stay late claims. Rows that already moved past the route step are
+  // hard-closed and must not get a clock.
+  if (
+    status === "done" &&
+    stepIndex != null &&
+    current === stepIndex &&
+    !hasClock &&
+    !stampedClose
+  ) {
+    builtRouting.offer_ended_at_ms = NOW - 5 * 60 * 1000;
+  }
   return {
     id: `run-${nextId}`,
     status: "awaiting_agent",
-    context: { routing: routing ?? {}, ...(vars ? { vars } : {}) },
+    context: { routing: builtRouting, ...(vars ? { vars } : {}) },
     awaiting_agent_e164: null,
     current_step: 5,
     updated_at: new Date(NOW - 5 * 60 * 1000).toISOString(),
@@ -44,7 +76,13 @@ function lapsed(lead: { name: string; phone?: string }, who = JASON): LateClaimC
 
 function resolve(
   candidates: LateClaimCandidate[],
-  opts: { from?: string; digit?: string; timeframe?: string } = {}
+  opts: {
+    from?: string;
+    digit?: string;
+    timeframe?: string;
+    /** Alerts, bookings, or a live claim path for a different lead are still open. */
+    otherPendingSurfaces?: boolean;
+  } = {}
 ) {
   return matchLateClaimReply({
     candidates,
@@ -52,7 +90,8 @@ function resolve(
     digit: opts.digit ?? "1",
     timeframe: opts.timeframe ?? "",
     nowMs: NOW,
-    windowMs: DAY_MS
+    windowMs: DAY_MS,
+    ...(opts.otherPendingSurfaces ? { otherPendingSurfaces: true } : {})
   });
 }
 
@@ -89,15 +128,17 @@ describe("matchLateClaimReply, buckets", () => {
     });
   });
 
-  it("late: a lapsed offer whose post-route steps ran (done or advanced) matches anyone ever offered", () => {
+  it("late: a lapsed offer still on the route step matches anyone ever offered", () => {
     const done = row({ status: "done", routing: { tried: [JASON], step_index: 5 } });
     expect(match([done])?.kind).toBe("late");
+    // Moving past the route step is the flow continuing (fallback or AI),
+    // which closes late claim even when no stamp was written yet.
     const advanced = row({
       status: "awaiting_approval",
       current_step: 9,
       routing: { tried: [JASON], step_index: 5 }
     });
-    expect(match([advanced])?.kind).toBe("late");
+    expect(match([advanced])).toBeNull();
     // An ETA is fine on a true late claim, there's no live countdown to protect.
     expect(match([done], { timeframe: "2 hours" })?.kind).toBe("late");
   });
@@ -257,10 +298,27 @@ describe("matchLateClaimReply, precedence (live → owner_ack → late → yank 
     expect(match([late, park])?.kind).toBe("owner_ack");
   });
 
-  it("within a bucket the newest candidate wins (candidates are newest-first)", () => {
-    const newer = row({ status: "done", routing: { tried: [JASON], step_index: 5 } });
-    const older = row({ status: "done", routing: { tried: [JASON], step_index: 5 } });
-    expect(match([newer, older])?.row.id).toBe(newer.id);
+  it("within a bucket the newer offer-end wins, even when that row is later in the list", () => {
+    const older = row({
+      status: "done",
+      routing: {
+        tried: [JASON],
+        step_index: 5,
+        offer_ended_at_ms: NOW - 2 * 60 * 60 * 1000
+      },
+      vars: { lead_name: "Summer Lolling", lead_phone: "+14805550101" }
+    });
+    const newer = row({
+      status: "done",
+      updated_at: new Date(NOW - 10 * DAY_MS).toISOString(),
+      routing: {
+        tried: [JASON],
+        step_index: 5,
+        offer_ended_at_ms: NOW - 30 * 60 * 1000
+      },
+      vars: { lead_name: "Summer Lolling", lead_phone: "+14805550101" }
+    });
+    expect(match([older, newer])?.row.id).toBe(newer.id);
   });
 });
 
@@ -284,14 +342,28 @@ describe("matchLateClaimReply, eligibility rules", () => {
     expect(match([noStamp])).toBeNull();
   });
 
-  it("ignores candidates outside the window and without routing", () => {
+  it("ignores candidates outside the offer-end window and without routing", () => {
     const stale = row({
       status: "done",
-      routing: { tried: [JASON], step_index: 5 },
-      updated_at: new Date(NOW - DAY_MS - 60_000).toISOString()
+      // A ladder touch just now must not reopen an offer that ended yesterday.
+      updated_at: new Date(NOW - 1000).toISOString(),
+      routing: {
+        tried: [JASON],
+        step_index: 5,
+        offer_ended_at_ms: NOW - DAY_MS - 60_000
+      }
     });
     const noRouting = row({ context: {} });
     expect(match([stale, noRouting])).toBeNull();
+  });
+
+  it("does not re-ack a lead the sender claimed outside the window", () => {
+    const mine = row({
+      status: "done",
+      updated_at: new Date(NOW - DAY_MS - 1000).toISOString(),
+      routing: { claimed_by: JASON }
+    });
+    expect(match([mine])).toBeNull();
   });
 
   it("requires the sender to have been offered the lead (offered / awaiting / tried)", () => {
@@ -307,20 +379,46 @@ describe("matchLateClaimReply, eligibility rules", () => {
 });
 
 describe("matchLateClaimReply, scan mechanics", () => {
-  it("stops scanning once all four buckets are filled and keeps the newest of each", () => {
-    // Duplicates of already-filled buckets appear BEFORE the last bucket fills
-    // (so they're actually scanned and ignored); the trailing row after all
-    // four are filled exercises the early break.
-    const live = row({ routing: { offered: JASON, step_index: 5 } });
-    const live2 = row({ routing: { offered: JASON, step_index: 6 } });
+  it("scans the whole list and keeps the newest offer clock in the winning bucket", () => {
+    const olderLive = row({
+      routing: {
+        offered: JASON,
+        step_index: 5,
+        last_offer_sms_at_ms: NOW - 2 * 60 * 60 * 1000
+      }
+    });
     const mine = row({ status: "done", routing: { claimed_by: JASON } });
-    const mine2 = row({ status: "done", routing: { claimed_by: JASON } });
     const late = row({ status: "done", routing: { tried: [JASON], step_index: 5 } });
-    const late2 = row({ status: "done", routing: { tried: [JASON], step_index: 6 } });
     const yank = yankableRow();
-    const afterBreak = row({ routing: { offered: JASON, step_index: 9 } });
-    const r = match([live, live2, mine, mine2, late, late2, yank, afterBreak]);
-    expect(r).toEqual({ kind: "live", row: live, stepIndex: 5 });
+    const newerLive = row({
+      routing: {
+        offered: JASON,
+        step_index: 9,
+        last_offer_sms_at_ms: NOW - 60 * 1000
+      }
+    });
+    const r = match([olderLive, mine, late, yank, newerLive]);
+    expect(r).toEqual({ kind: "live", row: newerLive, stepIndex: 9 });
+  });
+
+  it("keeps the earlier row when two live offers share a clock", () => {
+    const first = row({
+      routing: { offered: JASON, step_index: 5, last_offer_sms_at_ms: NOW - 60_000 }
+    });
+    const second = row({
+      routing: { offered: JASON, step_index: 6, last_offer_sms_at_ms: NOW - 60_000 }
+    });
+    expect(match([first, second])?.row.id).toBe(first.id);
+  });
+
+  it("does not let an older offer clock replace a newer one already seen", () => {
+    const newer = row({
+      routing: { offered: JASON, step_index: 5, last_offer_sms_at_ms: NOW - 1000 }
+    });
+    const older = row({
+      routing: { offered: JASON, step_index: 6, last_offer_sms_at_ms: NOW - 60_000 }
+    });
+    expect(match([newer, older])?.row.id).toBe(newer.id);
   });
 
   it("defaults a null current_step to the route step (no post-route inference)", () => {
@@ -809,5 +907,430 @@ describe("matchLateClaimReply, a name that matches NOTHING", () => {
     expect(r.outcome).toBe("unmatched");
     if (r.outcome !== "unmatched") return;
     expect(r.claimedElsewhere).toBeUndefined();
+  });
+});
+
+describe("matchLateClaimReply, offer-end clock and hard close (Amy)", () => {
+  /**
+   * Jason Lane texted a bare "1" for buyer Parimal, whom Gabby had already
+   * claimed. The matcher late-claimed Clever seller Summer Lolling, offered
+   * weeks earlier, because the weekly AI ladder kept touching updated_at.
+   * Abbey Villamil (Sep 28) is the same shape.
+   */
+  function movedOn(lead: { name: string; phone: string }, endedMs: number): LateClaimCandidate {
+    return row({
+      status: "queued",
+      current_step: 12,
+      // The ladder touched the row moments ago. That must not reopen the offer.
+      updated_at: new Date(NOW - 2 * 60 * 1000).toISOString(),
+      routing: {
+        tried: [JASON],
+        offered_log: [JASON],
+        step_index: 5,
+        offer_ended_at_ms: endedMs,
+        owner_fallback_at_ms: endedMs + 60_000
+      },
+      vars: { lead_name: lead.name, lead_phone: lead.phone, claimed_agent: "none" }
+    });
+  }
+
+  function grace(lead: { name: string; phone?: string }, endedMs: number): LateClaimCandidate {
+    return row({
+      status: "awaiting_agent",
+      current_step: 5,
+      // An ancient touch. Eligibility comes from the offer end, not this stamp.
+      updated_at: new Date(NOW - 20 * DAY_MS).toISOString(),
+      routing: {
+        offered: JASON,
+        offered_log: [JASON],
+        tried: [JASON],
+        step_index: 5,
+        offer_deadline_ms: endedMs
+      },
+      vars: { lead_name: lead.name, ...(lead.phone ? { lead_phone: lead.phone } : {}) }
+    });
+  }
+
+  it("does not late-claim Summer on a bare 1 after Gabby claimed Parimal and the ladder moved on", () => {
+    const summer = movedOn(
+      { name: "Summer Lolling", phone: "+14805550101" },
+      NOW - 10 * DAY_MS
+    );
+    const parimal = row({
+      status: "done",
+      updated_at: new Date(NOW - 10 * 60 * 1000).toISOString(),
+      routing: {
+        tried: [JASON, GABBY],
+        offered_log: [JASON, GABBY],
+        claimed_by: GABBY,
+        claimed_name: "Gabrielle Mota",
+        step_index: 4
+      },
+      vars: { lead_name: "Parimal", lead_phone: "+14805550202" }
+    });
+    expect(resolve([summer, parimal]).outcome).toBe("none");
+  });
+
+  it("does not late-claim Abbey when post-route ladder touches refreshed updated_at", () => {
+    const abbey = movedOn(
+      { name: "Abbey Villamil", phone: "+14805550303" },
+      NOW - 4 * DAY_MS
+    );
+    expect(resolve([abbey]).outcome).toBe("none");
+  });
+
+  it("does not pivot a named miss onto an unrelated late lead", () => {
+    const summer = movedOn(
+      { name: "Summer Lolling", phone: "+14805550101" },
+      NOW - 10 * DAY_MS
+    );
+    // No name on the late row, and Parimal's claim is outside the explanation
+    // window, so the old matcher fell through and took Summer.
+    summer.context = {
+      routing: (summer.context as { routing: Record<string, unknown> }).routing,
+      vars: { lead_phone: "+14805550101" }
+    };
+    const parimal = row({
+      status: "done",
+      updated_at: new Date(NOW - 3 * DAY_MS).toISOString(),
+      routing: {
+        tried: [JASON],
+        claimed_by: GABBY,
+        claimed_name: "Gabrielle Mota",
+        step_index: 4
+      },
+      vars: { lead_name: "Parimal", lead_phone: "+14805550202" }
+    });
+    const r = resolve([summer, parimal], { timeframe: "Parimal" });
+    expect(r.outcome).not.toBe("match");
+    if (r.outcome === "match") return;
+    if (r.outcome === "unmatched") {
+      expect(r.labels.join(" ")).not.toMatch(/Summer/);
+    }
+  });
+
+  it("late-claims a named grace reply before fallback and before AI starts", () => {
+    const summer = grace({ name: "Summer Lolling", phone: "+14805550101" }, NOW - 30 * 60 * 1000);
+    const r = resolve([summer], { timeframe: "Summer" });
+    expect(r.outcome).toBe("match");
+    if (r.outcome !== "match") return;
+    expect(r.match.kind).toBe("late");
+    expect(r.match.row.id).toBe(summer.id);
+    expect(r.match.namedLabel).toBe("Summer Lolling");
+  });
+
+  it("auto-claims a bare 1 when that grace lead is the only one and nothing else is pending", () => {
+    const summer = grace({ name: "Summer Lolling", phone: "+14805550101" }, NOW - 20 * 60 * 1000);
+    const r = resolve([summer]);
+    expect(r.outcome).toBe("match");
+    if (r.outcome !== "match") return;
+    expect(r.match.kind).toBe("late");
+    expect(r.match.row.id).toBe(summer.id);
+  });
+
+  it("asks which lead when a bare 1 has two grace late leads and no live offer", () => {
+    const abbey = grace({ name: "Abbey Villamil", phone: "+14805550303" }, NOW - 5 * 60 * 1000);
+    const summer = grace({ name: "Summer Lolling", phone: "+14805550101" }, NOW - 40 * 60 * 1000);
+    const r = resolve([summer, abbey]);
+    expect(r.outcome).toBe("ambiguous");
+    if (r.outcome !== "ambiguous") return;
+    expect(r.labels).toEqual(["Abbey Villamil", "Summer Lolling"]);
+  });
+
+  it("does not auto-claim the only grace late lead when another claim surface is pending", () => {
+    const summer = grace({ name: "Summer Lolling", phone: "+14805550101" }, NOW - 20 * 60 * 1000);
+    const r = resolve([summer], { otherPendingSurfaces: true });
+    expect(r.outcome).toBe("ambiguous");
+    if (r.outcome !== "ambiguous") return;
+    expect(r.labels).toEqual(["Summer Lolling"]);
+  });
+
+  it("still allows grace after the deadline when the run is only parked for quiet hours", () => {
+    const summer = row({
+      status: "queued",
+      current_step: 5,
+      updated_at: new Date(NOW - 15 * DAY_MS).toISOString(),
+      routing: {
+        offered_log: [JASON],
+        tried: [JASON],
+        step_index: 5,
+        offer_deadline_ms: NOW - 45 * 60 * 1000
+      },
+      vars: { lead_name: "Summer Lolling", lead_phone: "+14805550101" }
+    });
+    const r = resolve([summer], { timeframe: "Summer" });
+    expect(r.outcome).toBe("match");
+    if (r.outcome !== "match") return;
+    expect(r.match.kind).toBe("late");
+  });
+
+  it("ignores a fresh updated_at when the offer ended outside the 24h window", () => {
+    const summer = row({
+      status: "awaiting_agent",
+      current_step: 5,
+      updated_at: new Date(NOW - 1000).toISOString(),
+      routing: {
+        offered_log: [JASON],
+        tried: [JASON],
+        step_index: 5,
+        offer_ended_at_ms: NOW - DAY_MS - 60_000
+      },
+      vars: { lead_name: "Summer Lolling", lead_phone: "+14805550101" }
+    });
+    expect(resolve([summer], { timeframe: "Summer" }).outcome).toBe("none");
+    expect(resolve([summer]).outcome).toBe("none");
+  });
+
+  it("closes a late claim once owner fallback has fired, even inside the window and still on the route step", () => {
+    const summer = grace({ name: "Summer Lolling", phone: "+14805550101" }, NOW - 20 * 60 * 1000);
+    const routing = (summer.context as { routing: Record<string, unknown> }).routing;
+    routing.owner_fallback_at_ms = NOW - 10 * 60 * 1000;
+    expect(resolve([summer], { timeframe: "Summer" }).outcome).toBe("none");
+  });
+
+  it("closes a late claim once a post-route AI step has started", () => {
+    const summer = grace({ name: "Summer Lolling", phone: "+14805550101" }, NOW - 20 * 60 * 1000);
+    const routing = (summer.context as { routing: Record<string, unknown> }).routing;
+    routing.post_route_ai_at_ms = NOW - 5 * 60 * 1000;
+    expect(resolve([summer]).outcome).toBe("none");
+  });
+
+  it("picks the newer offer-end when two runs are the same grace lead", () => {
+    const olderTouch = grace(
+      { name: "Summer Lolling", phone: "+14805550101" },
+      NOW - 2 * 60 * 60 * 1000
+    );
+    // Fresher row touch, but the offer itself ended earlier.
+    olderTouch.updated_at = new Date(NOW - 60 * 1000).toISOString();
+    const newerOffer = grace(
+      { name: "Summer Lolling", phone: "+14805550101" },
+      NOW - 15 * 60 * 1000
+    );
+    newerOffer.updated_at = new Date(NOW - 10 * DAY_MS).toISOString();
+    const r = resolve([olderTouch, newerOffer], { timeframe: "Summer" });
+    expect(r.outcome).toBe("match");
+    if (r.outcome !== "match") return;
+    expect(r.match.row.id).toBe(newerOffer.id);
+    expect(r.match.kind).toBe("late");
+  });
+
+  it("prefers a live bare 1 over a grace late lead whose row was touched later", () => {
+    const summer = grace({ name: "Summer Lolling", phone: "+14805550101" }, NOW - 20 * 60 * 1000);
+    summer.updated_at = new Date(NOW - 1000).toISOString();
+    const live = row({
+      updated_at: new Date(NOW - 2 * DAY_MS).toISOString(),
+      routing: { offered: JASON, offered_log: [JASON], step_index: 5 },
+      vars: { lead_name: "Parimal", lead_phone: "+14805550202" }
+    });
+    const r = resolve([summer, live]);
+    expect(r.outcome).toBe("match");
+    if (r.outcome !== "match") return;
+    expect(r.match.kind).toBe("live");
+    expect(r.match.row.id).toBe(live.id);
+  });
+
+  it("keeps a future deadline live even when an old lapse stamp is still on the row", () => {
+    const live = row({
+      routing: {
+        offered: JASON,
+        offered_log: [JASON],
+        step_index: 5,
+        offer_deadline_ms: NOW + 60 * 60 * 1000,
+        offer_ended_at_ms: NOW - 2 * 60 * 60 * 1000
+      },
+      vars: { lead_name: "Parimal", lead_phone: "+14805550202" }
+    });
+    const r = resolve([live]);
+    expect(r.outcome).toBe("match");
+    if (r.outcome !== "match") return;
+    expect(r.match.kind).toBe("live");
+  });
+
+  it("does not treat a send timestamp alone as the offer having ended", () => {
+    const live = row({
+      routing: {
+        offered: JASON,
+        offered_log: [JASON],
+        step_index: 5,
+        last_offer_sms_at_ms: NOW - 30 * 60 * 1000
+      }
+    });
+    expect(match([live])?.kind).toBe("live");
+  });
+
+  it("uses respond_by_at as the grace clock only while the run is still parked on the route step", () => {
+    const graceByColumn = row({
+      status: "queued",
+      current_step: 5,
+      respond_by_at: new Date(NOW - 20 * 60 * 1000).toISOString(),
+      routing: { offered_log: [JASON], tried: [JASON], step_index: 5 },
+      vars: { lead_name: "Summer Lolling", lead_phone: "+14805550101" }
+    });
+    expect(match([graceByColumn], { timeframe: "Summer" })?.kind).toBe("late");
+
+    const finished = row({
+      status: "done",
+      current_step: 5,
+      respond_by_at: new Date(NOW - 20 * 60 * 1000).toISOString(),
+      routing: { tried: [JASON], step_index: 5 }
+    });
+    expect(match([finished])).toBeNull();
+  });
+
+  it("treats an unparseable respond_by_at as no deadline and stays live", () => {
+    const live = row({
+      respond_by_at: "not-a-date",
+      routing: { offered: JASON, step_index: 5 }
+    });
+    expect(match([live])?.kind).toBe("live");
+  });
+
+  it("ignores a non-finite deadline stamp", () => {
+    const live = row({
+      routing: { offered: JASON, step_index: 5, offer_deadline_ms: Number.POSITIVE_INFINITY }
+    });
+    expect(match([live])?.kind).toBe("live");
+  });
+
+  it("a quiet-hours queued park with no deadline is still a live offer", () => {
+    const live = row({
+      status: "queued",
+      current_step: 5,
+      routing: { offered: JASON, step_index: 5 }
+    });
+    expect(match([live])?.kind).toBe("live");
+  });
+
+  it("does not yank an offer that already ended, even when the sender was texted", () => {
+    const ended = row({
+      routing: {
+        offered: JASON,
+        offered_log: [JASON],
+        step_index: 5,
+        offer_deadline_ms: NOW - DAY_MS - 60_000
+      }
+    });
+    expect(match([ended])).toBeNull();
+    const broadcastEnded = row({
+      routing: {
+        offered_all: [JASON, GABBY],
+        offered_log: [JASON, GABBY],
+        step_index: 5,
+        offer_deadline_ms: NOW - DAY_MS - 60_000
+      }
+    });
+    expect(match([broadcastEnded])).toBeNull();
+  });
+
+  it("does not yank when nobody else is still holding a live offer", () => {
+    const idle = row({
+      routing: { offered_log: [JASON], tried: [JASON], step_index: 5 }
+    });
+    expect(match([idle])).toBeNull();
+  });
+
+  it("a named reply prefers the live run of that lead over a later grace run", () => {
+    const late = grace({ name: "Summer Lolling", phone: "+14805550101" }, NOW - 5 * 60 * 1000);
+    const live = row({
+      routing: {
+        offered: JASON,
+        offered_log: [JASON],
+        step_index: 5,
+        last_offer_sms_at_ms: NOW - 2 * 60 * 60 * 1000
+      },
+      vars: { lead_name: "Summer Lolling", lead_phone: "+14805550101" }
+    });
+    const r = resolve([late, live], { timeframe: "Summer" });
+    expect(r.outcome).toBe("match");
+    if (r.outcome !== "match") return;
+    expect(r.match.kind).toBe("live");
+    expect(r.match.row.id).toBe(live.id);
+    const flipped = resolve([live, late], { timeframe: "Summer" });
+    expect(flipped.outcome).toBe("match");
+    if (flipped.outcome !== "match") return;
+    expect(flipped.match.row.id).toBe(live.id);
+  });
+
+  it("keeps the earlier run when two offers for one lead ended at the same time", () => {
+    const first = lapsed({ name: "Aurora Anthony", phone: "+16029200022" });
+    const second = lapsed({ name: "Aurora Anthony", phone: "+16029200022" });
+    const r = resolve([first, second], { timeframe: "Aurora" });
+    expect(r.outcome).toBe("match");
+    if (r.outcome !== "match") return;
+    expect(r.match.row.id).toBe(first.id);
+  });
+
+  it("asks, and includes a no-name placeholder, when one of two grace leads has no name", () => {
+    const named = grace({ name: "Abbey Villamil", phone: "+14805550303" }, NOW - 50 * 60 * 1000);
+    const unnamed = grace({ name: "", phone: "+14805550404" }, NOW - 10 * 60 * 1000);
+    const r = resolve([named, unnamed]);
+    expect(r.outcome).toBe("ambiguous");
+    if (r.outcome !== "ambiguous") return;
+    expect(r.labels[0]).toBe("lead 1 (no name on file)");
+    expect(r.labels).toContain("Abbey Villamil");
+  });
+});
+
+describe("offer clock stamps and the late-claim owner notice", () => {
+  it("a new park records the deadline and clears a previous lapse", () => {
+    const routing: OfferRouting = { offer_ended_at_ms: 10 };
+    stampOfferPark(routing, 50, 80);
+    expect(routing).toMatchObject({
+      offer_deadline_ms: 80,
+      last_offer_sms_at_ms: 50
+    });
+    expect(routing.offer_ended_at_ms).toBeUndefined();
+  });
+
+  it("stamps the offer end once, preferring the deadline the teammate was given", () => {
+    const fromDeadline: OfferRouting = { offer_deadline_ms: 40 };
+    stampOfferEnded(fromDeadline, 90);
+    expect(fromDeadline.offer_ended_at_ms).toBe(40);
+    stampOfferEnded(fromDeadline, 100);
+    expect(fromDeadline.offer_ended_at_ms).toBe(40);
+
+    const fromNow: OfferRouting = {};
+    stampOfferEnded(fromNow, 90);
+    expect(fromNow.offer_ended_at_ms).toBe(90);
+  });
+
+  it("owner fallback freezes the clock and the close, once", () => {
+    const routing: OfferRouting = { offer_deadline_ms: 40 };
+    stampOwnerFallback(routing, 90);
+    expect(routing.offer_ended_at_ms).toBe(40);
+    expect(routing.owner_fallback_at_ms).toBe(90);
+    stampOwnerFallback(routing, 120);
+    expect(routing.owner_fallback_at_ms).toBe(90);
+  });
+
+  it("post-route AI stamps once", () => {
+    const routing: Record<string, unknown> = {};
+    stampPostRouteAi(routing, 15);
+    stampPostRouteAi(routing, 30);
+    expect(routing.post_route_ai_at_ms).toBe(15);
+  });
+
+  it("late-claim owner copy says claimed, and never that they spoke", () => {
+    expect(lateClaimOwnerNotice("Jason Lane", "Summer Lolling")).toBe(
+      "Jason Lane claimed Summer Lolling."
+    );
+    expect(lateClaimOwnerNotice("   ", "")).toBe("A teammate claimed this lead.");
+    expect(lateClaimOwnerNotice("Gabby", "   ")).toBe("Gabby claimed this lead.");
+  });
+
+  it("the worker stamps fallback and uses the neutral late-claim notice", () => {
+    const worker = readFileSync("supabase/functions/ai-flow-worker/index.ts", "utf8");
+    const start = worker.indexOf("async function ownerFallbackOutcome");
+    const body = worker.slice(start, worker.indexOf("\nasync function ", start + 1));
+    expect(body).toContain("stampOwnerFallback(routing, Date.now())");
+    expect(worker).toContain("stampOfferPark(routing, nowMs, deadlineMs)");
+    expect(worker).toContain("stampOfferEnded(routing, Date.now())");
+    expect(worker).toContain("stampPostRouteAi(routing, Date.now())");
+    expect(worker).toContain("lateClaimOwnerNotice(claimerLabel, leadLabel)");
+    const webhook = readFileSync("supabase/functions/telnyx-sms-inbound/index.ts", "utf8");
+    expect(webhook).toContain(
+      "id, status, context, awaiting_agent_e164, current_step, updated_at, revision, respond_by_at"
+    );
+    expect(webhook).toContain(".limit(100)");
   });
 });

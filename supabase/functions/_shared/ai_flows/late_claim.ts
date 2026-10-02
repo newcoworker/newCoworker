@@ -25,7 +25,7 @@ import {
   normalizeLeadName,
   type OfferCandidate
 } from "./offer_identity.ts";
-import { routingOfContext } from "./routing.ts";
+import { routingOfContext, type OfferRouting } from "./routing.ts";
 import { looksLikeTimeframe } from "./claim_timeframe.ts";
 import { OWNER_DIRECT_ACK_WINDOW_MS } from "./owner_direct.ts";
 
@@ -37,6 +37,12 @@ export type LateClaimCandidate = {
   awaiting_agent_e164: string | null;
   current_step: number | null;
   updated_at: string;
+  /**
+   * Single-offer claim deadline column. Used as the offer-end clock only
+   * while the run is still parked on the route step: a later AI-call park
+   * reuses the column and must not refresh late-claim eligibility.
+   */
+  respond_by_at?: string | null;
   /** Optimistic-concurrency counter (bumped by DB trigger on every update). */
   revision: number;
 };
@@ -46,8 +52,9 @@ export type LateClaimMatch = {
    * live, the sender's own active offer (any "1" form claims);
    * owner_ack, a finished keep-for-owner park: the owner's "1" is an
    *            acknowledgement, nothing re-opens (Jason Ellis, 2026-09-02);
-   * late, a lapsed offer whose post-route steps already ran (re-open,
-   *        claim/notify only, no step replay);
+ * late, the offer ended and the run is still in the grace window (re-open,
+ *        claim/notify only, no step replay). Closed after owner fallback
+ *        or once the flow has moved on;
    * yank, first-to-claim: an offer live with ANOTHER teammate that this
    *        sender was texted earlier; bare "1" only;
    * mine, the sender already holds this lead (idempotent re-ack).
@@ -110,6 +117,90 @@ const KIND_RANK: Record<LateClaimMatch["kind"], number> = {
   mine: 4
 };
 
+function finiteMs(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+/**
+ * Still sitting on the route step itself. A later AI-call park reuses
+ * respond_by_at, so that column is only a clock while this is true.
+ * Quiet hours defer the route step in place: current_step stays here.
+ */
+function stillParkedOnRoute(
+  row: LateClaimCandidate,
+  routing: NonNullable<ReturnType<typeof routingOfContext>>
+): boolean {
+  const stepIndex = routing.step_index;
+  if (typeof stepIndex !== "number") return false;
+  const current = typeof row.current_step === "number" ? row.current_step : stepIndex;
+  return (
+    current === stepIndex &&
+    (row.status === "awaiting_agent" || row.status === "queued")
+  );
+}
+
+/**
+ * When the offer this teammate received ended, for the late-claim window.
+ * Preference: offer_deadline_ms, then the once-stamped offer_ended_at_ms,
+ * then the last offer SMS time, then respond_by_at while the run is still
+ * parked on the route step. Never ai_flow_runs.updated_at.
+ */
+function offerEndMs(row: LateClaimCandidate, routing: OfferRouting | null): number | null {
+  if (!routing) return null;
+  const deadline = finiteMs(routing.offer_deadline_ms);
+  if (deadline != null) return deadline;
+  const ended = finiteMs(routing.offer_ended_at_ms);
+  if (ended != null) return ended;
+  const sent = finiteMs(routing.last_offer_sms_at_ms);
+  if (sent != null) return sent;
+  if (!stillParkedOnRoute(row, routing) || !row.respond_by_at) return null;
+  const parsed = Date.parse(row.respond_by_at);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
+ * The offer is no longer in its live countdown. A send timestamp alone does
+ * not count: the SMS goes out while the deadline is still in the future.
+ * A deadline still in the future wins over a stale offer_ended_at_ms, so a
+ * new park or reminder clears the lapse.
+ */
+function offerHasEnded(
+  row: LateClaimCandidate,
+  routing: NonNullable<ReturnType<typeof routingOfContext>>,
+  nowMs: number
+): boolean {
+  const deadline = finiteMs(routing.offer_deadline_ms);
+  if (deadline != null) return deadline <= nowMs;
+  if (finiteMs(routing.offer_ended_at_ms) != null) return true;
+  if (!stillParkedOnRoute(row, routing) || !row.respond_by_at) return false;
+  const parsed = Date.parse(row.respond_by_at);
+  return Number.isFinite(parsed) ? parsed <= nowMs : false;
+}
+
+/**
+ * Late claim is closed once owner fallback fired, a post-route AI/action
+ * step started, or the run has moved past the route step. A quiet-hours
+ * park of the route step itself leaves current_step on that step, so it
+ * does not close the grace window. Status "done" alone does not close:
+ * a run can finish while still sitting on the route step.
+ */
+function lateClaimHardClosed(
+  row: LateClaimCandidate,
+  routing: NonNullable<ReturnType<typeof routingOfContext>>
+): boolean {
+  if (finiteMs(routing.owner_fallback_at_ms) != null) return true;
+  if (finiteMs(routing.post_route_ai_at_ms) != null) return true;
+  if (typeof row.current_step !== "number" || typeof routing.step_index !== "number") return false;
+  return row.current_step > routing.step_index;
+}
+
+/** Newest-within-bucket key: offer end or offer send. Not updated_at. */
+function offerRecencyMs(row: LateClaimCandidate): number {
+  const routing = routingOfContext(row.context);
+  const end = offerEndMs(row, routing);
+  return end ?? 0;
+}
+
 /**
  * Eligibility for ONE candidate, independent of what else is pending.
  *
@@ -127,7 +218,6 @@ function classifyCandidate(args: {
   const { row, from, digit, nowMs, windowMs } = args;
   const routing = routingOfContext(row.context);
   if (!routing) return null;
-  if (nowMs - Date.parse(row.updated_at) > windowMs) return null;
   // "1" is the universal claim digit; no other digit ever (late-)claims.
   if (digit !== "1") return null;
   const claimedBy = routing.claimed_by ?? "";
@@ -135,8 +225,13 @@ function classifyCandidate(args: {
   if (claimedBy && claimedBy !== from) return null;
   // Already this teammate's lead (claimed via an earlier "1"): re-ack without
   // re-opening. The worker clears routing.step_index when it finalizes a
-  // claim, so this idempotent path must NOT require step_index.
-  if (claimedBy === from) return { kind: "mine", row, stepIndex: -1 };
+  // claim, so this idempotent path must NOT require step_index. The re-ack
+  // stays on updated_at: it is not a late claim, and a months-old "mine"
+  // should not answer a stray "1".
+  if (claimedBy === from) {
+    if (nowMs - Date.parse(row.updated_at) > windowMs) return null;
+    return { kind: "mine", row, stepIndex: -1 };
+  }
   // Owner-direct ack after the park finished. finalize() already deleted
   // step_index, which is why today's matcher skipped the run and a stray
   // "1" late-claimed Jason Ellis (Amy Laidlaw, 2026-09-02). This branch
@@ -150,7 +245,10 @@ function classifyCandidate(args: {
     return { kind: "owner_ack", row, stepIndex: -1 };
   }
   // A fresh claim needs the rewind target the worker stamped on park.
+  // Hard-close is evaluated first so a row with no step_index still exercises
+  // the stamp checks (owner fallback / post-route AI) the same way.
   const stepIndex = routing.step_index ?? -1;
+  const closed = lateClaimHardClosed(row, routing);
   if (stepIndex < 0) return null;
   const offered = routing.offered ?? "";
   // Broadcast fan-out (route_to_team agentNames): the live offerees are in
@@ -168,19 +266,29 @@ function classifyCandidate(args: {
     offeredAll.includes(from) ||
     offeredLog.includes(from);
   if (!everOffered) return null;
-  // Did the steps AFTER route_to_team already run? They did if the run
-  // completed (status "done") OR the worker advanced current_step past the
-  // route step (owner fallback ran later steps, then parked on e.g. a
-  // quiet-hours defer or approval gate). Those are TRUE late claims.
-  const currentStep = typeof row.current_step === "number" ? row.current_step : stepIndex;
-  if (row.status === "done" || currentStep > stepIndex) return { kind: "late", row, stepIndex };
-  // Still a LIVE offer parked at the route step (later steps not run yet). A
-  // broadcast offeree (offered_all) counts as live exactly like a single
-  // offeree: any "1" form claims their own live offer.
-  if (offered === from || offeredAll.includes(from)) return { kind: "live", row, stepIndex };
-  // First-to-claim yank: offered_log only (`tried` also collects skips), and
-  // never when the flow opted out.
-  if (offeredLog.includes(from) && routing.first_to_claim !== false) {
+  if (closed) return null;
+  const ended = offerHasEnded(row, routing, nowMs);
+  const end = offerEndMs(row, routing);
+  // end != null is independent of ended: a future deadline has a clock and
+  // has not ended, which is what keeps the offer live.
+  const inLateWindow = end != null && nowMs - end <= windowMs && ended;
+  // Still a LIVE offer: the sender is an offeree and the countdown has not
+  // ended. A deadline in the past is grace, not live, so the claim takes the
+  // late path and does not replay post-route steps.
+  if (!closed && !ended && (offered === from || offeredAll.includes(from))) {
+    return { kind: "live", row, stepIndex };
+  }
+  // Grace late claim: the offer ended, owner fallback has not fired, and no
+  // post-route AI/action step has started. Worker touches after that must
+  // not put the row back in this bucket.
+  if (!closed && inLateWindow) return { kind: "late", row, stepIndex };
+  // First-to-claim yank: the offer is still live with someone else.
+  // offered_log only (`tried` also collects skips), and never when the flow
+  // opted out. An ended offer is not a countdown to preempt.
+  const liveWithOther =
+    (offered !== "" && offered !== from) ||
+    (offeredAll.length > 0 && !offeredAll.includes(from));
+  if (!closed && !ended && offeredLog.includes(from) && routing.first_to_claim !== false && liveWithOther) {
     return { kind: "yank", row, stepIndex };
   }
   return null;
@@ -243,10 +351,18 @@ function collapseByLead(matches: readonly LateClaimMatch[]): LateClaimMatch[] {
     else byName.set(folded, [placed]);
   });
 
-  // Best of a bucket: the strongest claim shape, and among equals the newest
-  // (candidates arrive newest-first, so that is the lowest input position).
+  // Best of a bucket: the strongest claim shape, then the newest offer-end
+  // (not updated_at). Equal clocks keep the earlier input row.
   const best = (bucket: Placed[]): Placed =>
-    bucket.reduce((a, b) => (KIND_RANK[b.match.kind] < KIND_RANK[a.match.kind] ? b : a));
+    bucket.reduce((a, b) => {
+      const rankA = KIND_RANK[a.match.kind];
+      const rankB = KIND_RANK[b.match.kind];
+      if (rankB !== rankA) return rankB < rankA ? b : a;
+      const recentA = offerRecencyMs(a.match.row);
+      const recentB = offerRecencyMs(b.match.row);
+      if (recentB !== recentA) return recentB > recentA ? b : a;
+      return a;
+    });
 
   const picked: Placed[] = [...unnamed];
   for (const group of byName.values()) {
@@ -289,9 +405,10 @@ function collapseByLead(matches: readonly LateClaimMatch[]): LateClaimMatch[] {
  *   the "mine" re-ack.
  * - A fresh claim needs routing.step_index (the worker's rewind stamp).
  * - live: the sender IS routing.offered (or one of the broadcast offerees in
- *   routing.offered_all) and post-route steps haven't run.
- * - late: post-route steps already ran (status done, or current_step moved
- *   past the route step) and the sender was ever offered the lead.
+ *   routing.offered_all) and the offer countdown has not ended.
+ * - late: the offer ended, owner fallback has not fired, the flow has not
+ *   moved past the route step, and the end is inside the window. The clock
+ *   is the offer end, never ai_flow_runs.updated_at.
  * - yank: the offer is live with another teammate; the sender is in
  *   routing.offered_log (actually TEXTED an offer, `tried` also collects
  *   skips); the flow didn't opt out (routing.first_to_claim === false); and
@@ -307,8 +424,14 @@ export function matchLateClaimReply(args: {
   timeframe: string;
   nowMs: number;
   windowMs: number;
+  /**
+   * True when a live offer, unowned-lead alert, or booking invite for a
+   * different lead is still pending (or that path just failed). A bare "1"
+   * must not attach a late offer in that case.
+   */
+  otherPendingSurfaces?: boolean;
 }): LateClaimResolution {
-  const { candidates, from, digit, timeframe, nowMs, windowMs } = args;
+  const { candidates, from, digit, timeframe, nowMs, windowMs, otherPendingSurfaces } = args;
   const typed = timeframe.trim();
 
   if (typed) {
@@ -368,52 +491,125 @@ export function matchLateClaimReply(args: {
     }
   }
 
-  const match = pickByPrecedence({ candidates, from, digit, timeframe, nowMs, windowMs });
-  return match ? { outcome: "match", match } : { outcome: "none" };
+  const ranked = rankMatches({ candidates, from, digit, timeframe, nowMs, windowMs });
+  // A bare "1" with only late leads does not say which one. Ask, unless
+  // there is exactly one grace lead and no other claim surface is pending.
+  if (!typed && ranked.winner?.kind === "late" && (ranked.lateLabels.length > 1 || otherPendingSurfaces)) {
+    return { outcome: "ambiguous", labels: ranked.lateLabels };
+  }
+  return ranked.winner ? { outcome: "match", match: ranked.winner } : { outcome: "none" };
 }
 
 /**
- * The original recency-and-precedence pick, used for a bare "1" and for a
- * comma'd text that named no lead. Scanning stops as soon as all five buckets
- * are filled: candidates are newest-first, so nothing later can win.
+ * Precedence pick for a bare "1" and for a comma'd text that named no lead.
+ * Within a bucket the newest offer-end (or offer-send) time wins. Input
+ * order breaks ties, which is what a scan that used to assume newest-first
+ * updated_at relied on when two rows share a clock.
  */
-function pickByPrecedence(args: {
+function rankMatches(args: {
   candidates: readonly LateClaimCandidate[];
   from: string;
   digit: string;
   timeframe: string;
   nowMs: number;
   windowMs: number;
-}): LateClaimMatch | null {
+}): { winner: LateClaimMatch | null; lateLabels: string[] } {
   const { candidates, from, digit, timeframe, nowMs, windowMs } = args;
+  // Computed for every row, including ones with no routing, so the clock
+  // helper stays total. Ineligible rows simply never win a bucket.
+  const clocks = candidates.map((row) => offerRecencyMs(row));
 
-  let live: LateClaimMatch | null = null;
-  let ownerAck: LateClaimMatch | null = null;
-  let late: LateClaimMatch | null = null;
-  let yank: LateClaimMatch | null = null;
-  let mine: LateClaimMatch | null = null;
+  let live: { m: LateClaimMatch; at: number } | null = null;
+  let ownerAck: { m: LateClaimMatch; at: number } | null = null;
+  let late: { m: LateClaimMatch; at: number } | null = null;
+  let yank: { m: LateClaimMatch; at: number } | null = null;
+  let mine: { m: LateClaimMatch; at: number } | null = null;
+  const lates: LateClaimMatch[] = [];
 
-  for (const row of candidates) {
-    if (live && ownerAck && late && yank && mine) break;
+  const keep = (
+    current: { m: LateClaimMatch; at: number } | null,
+    next: LateClaimMatch,
+    at: number
+  ): { m: LateClaimMatch; at: number } => {
+    if (!current) return { m: next, at };
+    const recentCurrent = clocks[current.at];
+    const recentNext = clocks[at];
+    if (recentNext !== recentCurrent) return recentNext > recentCurrent ? { m: next, at } : current;
+    return current;
+  };
+
+  for (let at = 0; at < candidates.length; at++) {
+    const row = candidates[at];
     const m = classifyCandidate({ row, from, digit, nowMs, windowMs });
     if (!m) continue;
-    if (m.kind === "mine") {
-      if (!mine) mine = m;
-    } else if (m.kind === "late") {
-      if (!late) late = m;
-    } else if (m.kind === "live") {
-      if (!live) live = m;
-    } else if (m.kind === "owner_ack") {
-      if (!ownerAck) ownerAck = m;
-    } else if (!yank && timeframe === "") {
+    if (m.kind === "mine") mine = keep(mine, m, at);
+    else if (m.kind === "late") {
+      lates.push(m);
+      late = keep(late, m, at);
+    } else if (m.kind === "live") live = keep(live, m, at);
+    else if (m.kind === "owner_ack") ownerAck = keep(ownerAck, m, at);
+    else if (timeframe === "") {
       // An ETA means "not right now" and must not preempt another teammate's
       // active countdown. Only a bare "1" yanks here; a NAMED reply is
       // resolved before this function is reached.
-      yank = m;
+      yank = keep(yank, m, at);
     }
   }
 
-  return live ?? ownerAck ?? late ?? yank ?? mine;
+  const winner = live?.m ?? ownerAck?.m ?? late?.m ?? yank?.m ?? mine?.m ?? null;
+  const lateLabels = collapseByLead(
+    [...lates].sort((a, b) => offerRecencyMs(b.row) - offerRecencyMs(a.row))
+  ).map((m, i) => offerCandidateOf(m).leadLabel || `lead ${i + 1} (no name on file)`);
+  return { winner, lateLabels };
+}
+
+/**
+ * A new live offer (single, broadcast, or reminder re-park). The deadline
+ * is the window clock. A previous lapse stamp must not survive into the
+ * new countdown.
+ */
+export function stampOfferPark(routing: OfferRouting, nowMs: number, deadlineMs: number): void {
+  routing.offer_deadline_ms = deadlineMs;
+  routing.last_offer_sms_at_ms = nowMs;
+  delete routing.offer_ended_at_ms;
+}
+
+/**
+ * Remember when the offer ended. Once only: later worker writes (fallback
+ * SMS, ladder dials, quiet-hours deferrals) must not move the clock.
+ * Prefer the deadline the teammate was actually given.
+ */
+export function stampOfferEnded(routing: OfferRouting, nowMs: number): void {
+  if (typeof routing.offer_ended_at_ms === "number") return;
+  routing.offer_ended_at_ms =
+    typeof routing.offer_deadline_ms === "number" ? routing.offer_deadline_ms : nowMs;
+}
+
+/** Owner fallback fired. Closes late claim, and freezes the offer-end clock. */
+export function stampOwnerFallback(routing: OfferRouting, nowMs: number): void {
+  stampOfferEnded(routing, nowMs);
+  if (typeof routing.owner_fallback_at_ms !== "number") routing.owner_fallback_at_ms = nowMs;
+}
+
+/**
+ * The first post-route AI or outward action step has actually started.
+ * A quiet-hours defer returns before this is called.
+ */
+export function stampPostRouteAi(routing: Record<string, unknown>, nowMs: number): void {
+  if (typeof routing.post_route_ai_at_ms === "number") return;
+  routing.post_route_ai_at_ms = nowMs;
+}
+
+/**
+ * Owner notice for a claim that arrived after the live countdown. Neutral
+ * on purpose: "confirmed they spoke" is only true for an on-time spoke-check
+ * claim, and a late "1" does not mean that conversation happened.
+ */
+export function lateClaimOwnerNotice(claimerLabel: string, leadLabel: string): string {
+  const who = claimerLabel.trim() || "A teammate";
+  const lead = leadLabel.trim();
+  if (!lead) return `${who} claimed this lead.`;
+  return `${who} claimed ${lead}.`;
 }
 
 /**

@@ -1694,22 +1694,27 @@ async function tryLateClaim(args: LateClaimArgs): Promise<Response | null> {
     });
 
   // Recent route_to_team runs for this business (route steps stamp
-  // context.routing). Newest first; 25 routing runs is plenty for a human
-  // texting "1". Filter to context.routing IS NOT NULL so unrelated runs
-  // (send_sms-only flows, approvals with no route step, etc.) don't consume
-  // the cap and hide an eligible late-claim run within the 24h window.
+  // context.routing). updated_at order is only a fetch order: the matcher
+  // measures the late-claim window from the offer end, not from this column,
+  // and a weekly ladder touch must not hide a grace offer or revive a closed
+  // one. 100 rows leaves room for those touches. Filter to context.routing
+  // IS NOT NULL so unrelated runs don't consume the cap.
   // Include awaiting_approval: after the owner fallback the worker can advance
-  // past route_to_team and park a LATER step on an approval gate, that run is
-  // still the teammate's most recent offered lead and must be visible to the
-  // claim, otherwise an older eligible run within 24h would be claimed instead.
+  // past route_to_team and park a LATER step on an approval gate. That run is
+  // hard-closed for late claim, but it still has to be visible so a named
+  // reply can be told the lead moved on instead of claiming a different one.
+  // respond_by_at is the single-offer deadline column, used as the clock only
+  // while the run is still parked on the route step.
   const { data: rows } = await supabase
     .from("ai_flow_runs")
-    .select("id, status, context, awaiting_agent_e164, current_step, updated_at, revision")
+    .select(
+      "id, status, context, awaiting_agent_e164, current_step, updated_at, revision, respond_by_at"
+    )
     .eq("business_id", businessId)
     .in("status", ["done", "awaiting_agent", "queued", "awaiting_approval"])
     .not("context->routing", "is", null)
     .order("updated_at", { ascending: false })
-    .limit(25);
+    .limit(100);
   const candidates = (rows as LateClaimCandidate[] | null) ?? [];
 
   // Name resolution, bucket precedence (live → late → yank → mine) and all
