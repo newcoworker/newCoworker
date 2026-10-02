@@ -540,6 +540,7 @@ describe("Loupe workflow pins", () => {
     expect(workflow).toContain("startsWith(github.event.pull_request.head.ref, 'dependabot/')");
     expect(workflow).toContain("steps.dependabot.outputs.skip != 'true'");
     expect(workflow).toContain("ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}");
+    expect(workflow).toContain("GITHUB_TOKEN: ${{ github.token }}");
     expect(workflow).toContain("name: lupe");
     expect(workflow).toContain("contents: read");
     expect(workflow).toContain("pull-requests: write");
