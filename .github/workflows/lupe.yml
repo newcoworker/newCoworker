@@ -11,6 +11,16 @@ name: lupe
 # handled by lupe-bugbot-wake.yml, which dispatches this workflow on the PR
 # branch. workflow_dispatch is that dispatch entry. Both load this file from
 # the ref that is running, which for pull_request is the PR head.
+# workflow_dispatch may set profile (chill or assertive) and thorough (true
+# or false) and uses a 10 dollar cap; pull_request stays chill, thorough
+# false, and the two dollar cap.
+# A dispatched run checks out the target PR head from the API. The ref that
+# contains this file is not that head, and the gate skips when SHA is not
+# the live PR head. pull_request still passes the event head SHA.
+# workflow_dispatch builds a temp event and exports GITHUB_EVENT_PATH in
+# the same shell that starts node apps/action/dist/index.js. A later uses:
+# step does not see that path. Clone the public Loupe repo with no auth
+# header. loupe-reviewed is posted only when that process records a cost.
 #
 # Drafts are skipped inside the gate (and again by the Action's skip-draft)
 # so the job concludes success instead of skipped. A skipped job would fail
@@ -29,6 +39,16 @@ on:
       pr_number:
         description: Pull request number to review
         required: true
+        type: string
+      profile:
+        description: Review profile, chill or assertive
+        required: false
+        default: chill
+        type: string
+      thorough:
+        description: Extra passes on the strongest model, true or false
+        required: false
+        default: "false"
         type: string
 
 permissions:
@@ -74,6 +94,35 @@ jobs:
            startsWith(github.event.pull_request.head.ref, 'dependabot/'))
         run: echo "skip=true" >> "$GITHUB_OUTPUT"
 
+      # workflow_dispatch's github.sha is the ref that contains this file, not
+      # the pull request we were asked to review. Fetch that PR's head and
+      # use it for checkout, the stale-head guard, and loupe-reviewed.
+      # pull_request keeps the event head SHA, so a moved head still skips.
+      - name: Resolve the pull request head
+        id: target
+        if: >-
+          success() &&
+          steps.fork.outputs.skip != 'true' &&
+          steps.dependabot.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            sha="$PR_HEAD"
+          else
+            sha=$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq .head.sha)
+          fi
+          if ! printf '%s\n' "$sha" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "No pull request head SHA to review (got '${sha:-}')." >&2
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
       - name: Checkout PR head
         if: >-
           success() &&
@@ -81,7 +130,7 @@ jobs:
           steps.dependabot.outputs.skip != 'true'
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ steps.target.outputs.sha }}
           persist-credentials: false
 
       - name: Skip when Cursor Bugbot already succeeded
@@ -94,7 +143,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number || inputs.pr_number }}
-          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          SHA: ${{ steps.target.outputs.sha }}
           WAIT_SECONDS: "540"
         run: |
           set -euo pipefail
@@ -102,7 +151,22 @@ jobs:
           echo "decision=$decision" >> "$GITHUB_OUTPUT"
           echo "Loupe gate decision: $decision"
 
-      - name: Write the pull_request payload Loupe reads
+      - name: Setup Node 24 for Loupe
+        if: >-
+          success() &&
+          steps.fork.outputs.skip != 'true' &&
+          steps.dependabot.outputs.skip != 'true' &&
+          steps.gate.outputs.decision == 'review'
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      # Same shell exports GITHUB_EVENT_PATH and starts node. A uses: step
+      # does not see a path set earlier. Loupe is public: clone with no
+      # Authorization header. pull_request stays chill / thorough false / $2.
+      # Dispatch passes the inputs. thorough must be the string true.
+      - name: Loupe review
+        id: loupe
         if: >-
           success() &&
           steps.fork.outputs.skip != 'true' &&
@@ -110,52 +174,86 @@ jobs:
           steps.gate.outputs.decision == 'review'
         env:
           GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
           PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+          LUPE_PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.profile || 'chill' }}
+          LUPE_THOROUGH: ${{ (github.event_name == 'workflow_dispatch' && (inputs.thorough == 'true' || inputs.thorough == true)) && 'true' || 'false' }}
+          LUPE_MAX_COST: ${{ github.event_name == 'workflow_dispatch' && '10' || '2' }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: |
           set -euo pipefail
-          dest="$RUNNER_TEMP/lupe-event.json"
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            cp "$GITHUB_EVENT_PATH" "$dest"
-          else
-            gh api "repos/$REPO/pulls/$PR_NUMBER" | jq '{pull_request: .}' > "$dest"
+          export GIT_TERMINAL_PROMPT=0
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            pr_file="$RUNNER_TEMP/lupe-pr.json"
+            gh api "repos/$REPO/pulls/$PR_NUMBER" > "$pr_file"
+            event_file="$RUNNER_TEMP/lupe-dispatch-event.json"
+            jq --slurpfile pr "$pr_file" \
+              '.pull_request = $pr[0] | .action = "synchronize"' \
+              "$GITHUB_EVENT_PATH" > "$event_file"
+            export GITHUB_EVENT_PATH="$event_file"
+            number=$(jq -r '.pull_request.number // "missing"' "$GITHUB_EVENT_PATH")
+            echo "Loupe event pull_request.number=$number"
+            if [ "$number" = "missing" ] || [ "$number" = "null" ] || [ "$number" != "$PR_NUMBER" ]; then
+              echo "workflow_dispatch event payload has no pull_request $PR_NUMBER." >&2
+              exit 1
+            fi
           fi
 
-      # The fork Action at v0.2.2-nc.1 enables Sonnet 5.5. Triage stays
-      # on claude-haiku-4-5.
-      - name: Loupe review
-        if: >-
-          success() &&
-          steps.fork.outputs.skip != 'true' &&
-          steps.dependabot.outputs.skip != 'true' &&
-          steps.gate.outputs.decision == 'review'
-        uses: newcoworker/lupe/apps/action@v0.2.2-nc.1
-        with:
-          provider: anthropic
-          profile: chill
-          max-cost-usd: "2"
-          skip-draft: "true"
-          fail-on-severity: "none"
-          models: '{"triage":"claude-haiku-4-5","review":"claude-sonnet-5-5","verify":"claude-sonnet-5-5","deep":"claude-sonnet-5-5"}'
-        env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          GITHUB_EVENT_NAME: pull_request
-          GITHUB_EVENT_PATH: ${{ runner.temp }}/lupe-event.json
+          dest="$RUNNER_TEMP/lupe"
+          rm -rf "$dest"
+          git clone --depth 1 --filter=blob:none --sparse --branch v0.2.2-nc.1 \
+            https://github.com/newcoworker/lupe.git "$dest"
+          git -C "$dest" sparse-checkout set apps/action
+          test -f "$dest/apps/action/dist/index.js"
+
+          models='{"triage":"claude-haiku-4-5","review":"claude-sonnet-5-5","verify":"claude-sonnet-5-5","deep":"claude-sonnet-5-5"}'
+          echo "Loupe GITHUB_EVENT_PATH=$GITHUB_EVENT_PATH profile=$LUPE_PROFILE thorough=$LUPE_THOROUGH max-cost-usd=$LUPE_MAX_COST"
+          env \
+            "GITHUB_EVENT_PATH=${GITHUB_EVENT_PATH}" \
+            "INPUT_GITHUB-TOKEN=${GITHUB_TOKEN}" \
+            "INPUT_PROVIDER=anthropic" \
+            "INPUT_PROFILE=${LUPE_PROFILE}" \
+            "INPUT_THOROUGH=${LUPE_THOROUGH}" \
+            "INPUT_MAX-COST-USD=${LUPE_MAX_COST}" \
+            "INPUT_SKIP-DRAFT=true" \
+            "INPUT_FAIL-ON-SEVERITY=none" \
+            "INPUT_MODELS=${models}" \
+            node "$dest/apps/action/dist/index.js"
+
+          reviewed=false
+          if grep -Eq '^cost-usd=.+' "$GITHUB_OUTPUT"; then
+            reviewed=true
+          elif grep -Eq '^cost-usd<<' "$GITHUB_OUTPUT"; then
+            cost_line=$(awk '/^cost-usd<</{getline; print; exit}' "$GITHUB_OUTPUT")
+            if [ -n "$cost_line" ]; then
+              reviewed=true
+            fi
+          fi
+          echo "reviewed=$reviewed" >> "$GITHUB_OUTPUT"
+          if [ "$reviewed" = "true" ]; then
+            echo "Loupe reviewed this head."
+          else
+            echo "Loupe skipped without a review; not recording loupe-reviewed."
+          fi
 
       # Explicit coverage signal. The lupe check also succeeds when the gate
       # skips (Bugbot was SUCCESS, draft, fork, Dependabot), so check success
-      # is not "a review happened". This status is the review.
+      # is not "a review happened". This status is the review. Loupe's own
+      # early return (missing pull_request, draft, no changes) is exit 0 with
+      # no cost, and that must not count.
       - name: Record that Loupe reviewed this head
         if: >-
           success() &&
           steps.fork.outputs.skip != 'true' &&
           steps.dependabot.outputs.skip != 'true' &&
-          steps.gate.outputs.decision == 'review'
+          steps.gate.outputs.decision == 'review' &&
+          steps.loupe.outputs.reviewed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          SHA: ${{ steps.target.outputs.sha }}
         run: |
           set -euo pipefail
           gh api --method POST "repos/$REPO/statuses/$SHA" \
