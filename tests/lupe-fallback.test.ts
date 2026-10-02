@@ -515,6 +515,13 @@ describe("Loupe workflow pins", () => {
     expect(workflow).toContain("ref: ${{ steps.target.outputs.sha }}");
     expect(workflow).toContain("SHA: ${{ steps.target.outputs.sha }}");
     expect(workflow).not.toContain("|| github.sha");
+    // Dispatch must edit the real event file. Step env does not reach the Action.
+    expect(workflow).toContain(
+      "jq -r '.pull_request.number // \"missing\"' \"$GITHUB_EVENT_PATH\""
+    );
+    expect(workflow).toContain('.pull_request = $pr[0] | .action = "synchronize"');
+    expect(workflow).not.toContain("GITHUB_EVENT_NAME: pull_request");
+    expect(workflow).not.toContain("lupe-event.json");
     expect(workflow).toContain('fail-on-severity: "none"');
     expect(workflow).toContain('skip-draft: "true"');
     expect(workflow).toContain(
