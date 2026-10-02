@@ -17,8 +17,10 @@ name: lupe
 # A dispatched run checks out the target PR head from the API. The ref that
 # contains this file is not that head, and the gate skips when SHA is not
 # the live PR head. pull_request still passes the event head SHA.
-# workflow_dispatch writes the target pull request onto the real event
-# file. The Action reads that path itself; env overrides do not reach it.
+# workflow_dispatch builds a temp event with the target pull request and
+# starts Loupe in that same process. A later uses: step gets a pristine
+# event, so the Action never sees a pull_request written by an earlier step.
+# loupe-reviewed is posted only when that process records a cost.
 #
 # Drafts are skipped inside the gate (and again by the Action's skip-draft)
 # so the job concludes success instead of skipped. A skipped job would fail
@@ -149,69 +151,113 @@ jobs:
           echo "decision=$decision" >> "$GITHUB_OUTPUT"
           echo "Loupe gate decision: $decision"
 
-      # The Action reads GITHUB_EVENT_PATH from the runner, not from step env.
-      # On dispatch that file has no pull_request, so Loupe skips. Write the
-      # target PR onto the real file. pull_request already has one.
-      - name: Put the pull request on the dispatch event
+      # The bundled Action is a node24 program. setup-node puts that runtime
+      # on PATH for the next step, which is the process that reads the event.
+      - name: Setup Node 24 for Loupe
         if: >-
           success() &&
-          github.event_name == 'workflow_dispatch' &&
+          steps.fork.outputs.skip != 'true' &&
+          steps.dependabot.outputs.skip != 'true' &&
+          steps.gate.outputs.decision == 'review'
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      # Run dist/index.js here instead of uses:. The runner hands a uses:
+      # step a pristine event file, so a pull_request written earlier is
+      # invisible and Loupe logs "no pull_request in the event payload".
+      # Exporting GITHUB_EVENT_PATH in this shell is what the child sees.
+      # core.getInput reads INPUT_<NAME> with hyphens preserved.
+      # pull_request stays chill / thorough false / $2. Dispatch passes the
+      # inputs. thorough must be the string true: the Action checks === true.
+      - name: Loupe review
+        id: loupe
+        if: >-
+          success() &&
           steps.fork.outputs.skip != 'true' &&
           steps.dependabot.outputs.skip != 'true' &&
           steps.gate.outputs.decision == 'review'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ inputs.pr_number }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+          LUPE_PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.profile || 'chill' }}
+          LUPE_THOROUGH: ${{ (github.event_name == 'workflow_dispatch' && (inputs.thorough == 'true' || inputs.thorough == true)) && 'true' || 'false' }}
+          LUPE_MAX_COST: ${{ github.event_name == 'workflow_dispatch' && '10' || '2' }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: |
           set -euo pipefail
-          cp "$GITHUB_EVENT_PATH" "${GITHUB_EVENT_PATH}.bak"
-          pr_file="$RUNNER_TEMP/lupe-pr.json"
-          gh api "repos/$REPO/pulls/$PR_NUMBER" > "$pr_file"
-          tmp=$(mktemp "${GITHUB_EVENT_PATH}.XXXXXX")
-          jq --slurpfile pr "$pr_file" \
-            '.pull_request = $pr[0] | .action = "synchronize"' \
-            "$GITHUB_EVENT_PATH" > "$tmp"
-          mv "$tmp" "$GITHUB_EVENT_PATH"
-          number=$(jq -r '.pull_request.number // "missing"' "$GITHUB_EVENT_PATH")
-          echo "Loupe event pull_request.number=$number"
-          if [ "$number" = "missing" ] || [ "$number" = "null" ] || [ "$number" != "$PR_NUMBER" ]; then
-            echo "workflow_dispatch event payload has no pull_request $PR_NUMBER." >&2
-            exit 1
+          export GIT_TERMINAL_PROMPT=0
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            pr_file="$RUNNER_TEMP/lupe-pr.json"
+            gh api "repos/$REPO/pulls/$PR_NUMBER" > "$pr_file"
+            event_file="$RUNNER_TEMP/lupe-dispatch-event.json"
+            jq --slurpfile pr "$pr_file" \
+              '.pull_request = $pr[0] | .action = "synchronize"' \
+              "$GITHUB_EVENT_PATH" > "$event_file"
+            export GITHUB_EVENT_PATH="$event_file"
+            number=$(jq -r '.pull_request.number // "missing"' "$GITHUB_EVENT_PATH")
+            echo "Loupe event pull_request.number=$number"
+            if [ "$number" = "missing" ] || [ "$number" = "null" ] || [ "$number" != "$PR_NUMBER" ]; then
+              echo "workflow_dispatch event payload has no pull_request $PR_NUMBER." >&2
+              exit 1
+            fi
           fi
 
-      # The fork Action at v0.2.2-nc.1 enables Sonnet 5.5. Triage stays
-      # on claude-haiku-4-5.
-      - name: Loupe review
-        if: >-
-          success() &&
-          steps.fork.outputs.skip != 'true' &&
-          steps.dependabot.outputs.skip != 'true' &&
-          steps.gate.outputs.decision == 'review'
-        uses: newcoworker/lupe/apps/action@v0.2.2-nc.1
-        with:
-          provider: anthropic
-          # pull_request stays chill / thorough false / $2. Dispatch passes
-          # the inputs. thorough must be the string true or false: the Action
-          # keeps it only when the value is exactly "true".
-          profile: ${{ github.event_name == 'workflow_dispatch' && inputs.profile || 'chill' }}
-          thorough: ${{ (github.event_name == 'workflow_dispatch' && (inputs.thorough == 'true' || inputs.thorough == true)) && 'true' || 'false' }}
-          max-cost-usd: ${{ github.event_name == 'workflow_dispatch' && '10' || '2' }}
-          skip-draft: "true"
-          fail-on-severity: "none"
-          models: '{"triage":"claude-haiku-4-5","review":"claude-sonnet-5-5","verify":"claude-sonnet-5-5","deep":"claude-sonnet-5-5"}'
-        env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          dest="$RUNNER_TEMP/lupe"
+          rm -rf "$dest"
+          git -c "http.extraheader=AUTHORIZATION: bearer ${GITHUB_TOKEN}" \
+            clone --depth 1 --filter=blob:none --sparse --branch v0.2.2-nc.1 \
+            https://github.com/newcoworker/lupe.git "$dest"
+          git -C "$dest" -c "http.extraheader=AUTHORIZATION: bearer ${GITHUB_TOKEN}" \
+            sparse-checkout set apps/action
+          test -f "$dest/apps/action/dist/index.js"
+
+          models='{"triage":"claude-haiku-4-5","review":"claude-sonnet-5-5","verify":"claude-sonnet-5-5","deep":"claude-sonnet-5-5"}'
+          echo "Loupe GITHUB_EVENT_PATH=$GITHUB_EVENT_PATH profile=$LUPE_PROFILE thorough=$LUPE_THOROUGH max-cost-usd=$LUPE_MAX_COST"
+          env \
+            "GITHUB_EVENT_PATH=${GITHUB_EVENT_PATH}" \
+            "INPUT_GITHUB-TOKEN=${GITHUB_TOKEN}" \
+            "INPUT_PROVIDER=anthropic" \
+            "INPUT_PROFILE=${LUPE_PROFILE}" \
+            "INPUT_THOROUGH=${LUPE_THOROUGH}" \
+            "INPUT_MAX-COST-USD=${LUPE_MAX_COST}" \
+            "INPUT_SKIP-DRAFT=true" \
+            "INPUT_FAIL-ON-SEVERITY=none" \
+            "INPUT_MODELS=${models}" \
+            node "$dest/apps/action/dist/index.js"
+
+          # The bundle writes outputs as cost-usd<<ghadelimiter then the value.
+          # Skip paths (no pull_request, draft, no changes) set no cost.
+          reviewed=false
+          if grep -Eq '^cost-usd=.+' "$GITHUB_OUTPUT"; then
+            reviewed=true
+          elif grep -Eq '^cost-usd<<' "$GITHUB_OUTPUT"; then
+            cost_line=$(awk '/^cost-usd<</{getline; print; exit}' "$GITHUB_OUTPUT")
+            if [ -n "$cost_line" ]; then
+              reviewed=true
+            fi
+          fi
+          echo "reviewed=$reviewed" >> "$GITHUB_OUTPUT"
+          if [ "$reviewed" = "true" ]; then
+            echo "Loupe reviewed this head."
+          else
+            echo "Loupe skipped without a review; not recording loupe-reviewed."
+          fi
 
       # Explicit coverage signal. The lupe check also succeeds when the gate
       # skips (Bugbot was SUCCESS, draft, fork, Dependabot), so check success
-      # is not "a review happened". This status is the review.
+      # is not "a review happened". This status is the review. Loupe's own
+      # early return (missing pull_request, draft, no changes) is exit 0 with
+      # no cost, and that must not count.
       - name: Record that Loupe reviewed this head
         if: >-
           success() &&
           steps.fork.outputs.skip != 'true' &&
           steps.dependabot.outputs.skip != 'true' &&
-          steps.gate.outputs.decision == 'review'
+          steps.gate.outputs.decision == 'review' &&
+          steps.loupe.outputs.reviewed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
