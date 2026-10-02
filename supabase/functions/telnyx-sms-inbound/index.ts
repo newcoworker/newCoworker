@@ -104,7 +104,7 @@ import { kickAiFlowWorker, wantsImmediateStart } from "../_shared/ai_flows/worke
 import { parseRouting, type OfferRouting } from "../_shared/ai_flows/routing.ts";
 import { withResumeMarkerVar } from "../_shared/ai_flows/branching.ts";
 import {
-  matchLateClaimReply,
+  matchInboundLateClaim,
   type LateClaimCandidate
 } from "../_shared/ai_flows/late_claim.ts";
 import {
@@ -1717,10 +1717,15 @@ async function tryLateClaim(args: LateClaimArgs): Promise<Response | null> {
     .limit(100);
   const candidates = (rows as LateClaimCandidate[] | null) ?? [];
 
-  // Name resolution, bucket precedence (live → late → yank → mine) and all
-  // eligibility rules live in the pure, unit-tested matcher; this function
-  // just EXECUTES the decision it returns.
-  const resolved = matchLateClaimReply({
+  // Name resolution, bucket precedence (live → late → yank → mine) and the
+  // other-surface guard live in the unit-tested matcher. Both call sites of
+  // this function (comma'd "1, <text>" and a bare digit) share it, so a lone
+  // grace lead cannot be confirmed while an alert, a booking invite, or a
+  // live offer outside this scan is still pending. A failed surface read
+  // counts as pending.
+  const resolved = await matchInboundLateClaim({
+    supabase,
+    businessId,
     candidates,
     from,
     digit,

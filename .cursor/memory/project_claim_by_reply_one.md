@@ -300,6 +300,15 @@ grace lead and no other pending claim surface. It must not attach a stale
 offer after a failed live intent (Parimal to Summer). A named miss never
 falls through to a different late lead.
 
+The flag is not optional at the webhook. Both `tryLateClaim` call sites
+call `matchInboundLateClaim`, which loads unowned-lead alerts, booking
+invites, and this sender's parked offers. A lookup error counts as pending
+(fail closed). A grace run that is still `awaiting_agent` with `offered`
+set is returned by that live-offer query too. It is the same lead, so it
+does not count as another surface. An alert, a booking, or a live offer
+whose run id is outside the candidate scan does. WhatsApp, email, and
+voice do not late-claim.
+
 **Owner copy.** `late_claim` notifies with `lateClaimOwnerNotice` ("X
 claimed Y."), not the flow's `claimedNotifyTemplate`. Spoke wording stays
 on the live path only.
