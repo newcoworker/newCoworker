@@ -98,12 +98,21 @@ export async function recordUnownedLeadAlert(
  */
 export const MAX_ALERT_CANDIDATES = 10;
 
-export async function findLiveUnownedAlertsFor(
+/**
+ * Live alerts for this sender, or `{ ok: false }` when the read failed.
+ * `findLiveUnownedAlertsFor` collapses a failure to `[]` because the ask-back
+ * can proceed without them. Late claim must not: an unknown read is pending.
+ */
+export type AlertLookup =
+  | { ok: true; alerts: UnownedAlertCandidate[] }
+  | { ok: false };
+
+export async function lookupLiveUnownedAlertsFor(
   supabase: AnyClient,
   businessId: string,
   from: string,
   nowIso: string
-): Promise<UnownedAlertCandidate[]> {
+): Promise<AlertLookup> {
   try {
     const { data, error } = await supabase
       .from("unowned_lead_alerts")
@@ -116,7 +125,7 @@ export async function findLiveUnownedAlertsFor(
       .limit(MAX_ALERT_CANDIDATES);
     if (error) {
       console.error("findLiveUnownedAlertsFor", error);
-      return [];
+      return { ok: false };
     }
     const mapped = ((data ?? []) as UnownedLeadAlertRow[]).map((r) => ({
       alertId: r.id,
@@ -134,11 +143,21 @@ export async function findLiveUnownedAlertsFor(
       seen.add(key);
       unique.push(c);
     }
-    return unique;
+    return { ok: true, alerts: unique };
   } catch (e) {
     console.error("findLiveUnownedAlertsFor threw", e);
-    return [];
+    return { ok: false };
   }
+}
+
+export async function findLiveUnownedAlertsFor(
+  supabase: AnyClient,
+  businessId: string,
+  from: string,
+  nowIso: string
+): Promise<UnownedAlertCandidate[]> {
+  const found = await lookupLiveUnownedAlertsFor(supabase, businessId, from, nowIso);
+  return found.ok ? found.alerts : [];
 }
 
 /** What a claim attempt produced. */

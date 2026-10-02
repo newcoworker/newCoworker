@@ -4,9 +4,12 @@
  * the first-to-claim yank, and the idempotent "already yours" re-ack.
  *
  * The webhook (telnyx-sms-inbound tryLateClaim) pre-fetches the candidate
- * rows and EXECUTES the decision this function returns; all of the business
- * logic, eligibility, bucket precedence, the bare-"1"-only yank rule, lives
- * here where vitest can pin it down. Same pattern as stale_offer.ts.
+ * rows and EXECUTES the decision `matchInboundLateClaim` returns. That
+ * function also loads the claim surfaces that are not run rows (unowned-lead
+ * alerts, booking invites, live offers outside this scan) and passes them in,
+ * so a bare "1" cannot confirm the only grace lead while another surface is
+ * still pending. Eligibility, bucket precedence, and the bare-"1"-only yank
+ * rule live here where vitest can pin them down. Same pattern as stale_offer.ts.
  *
  * This path also honors a NAMED claim ("1, Aurora Anthony"). The live-offer
  * path in the webhook has read names since PR #1270, but it only looks at runs
@@ -28,6 +31,17 @@ import {
 import { routingOfContext, type OfferRouting } from "./routing.ts";
 import { looksLikeTimeframe } from "./claim_timeframe.ts";
 import { OWNER_DIRECT_ACK_WINDOW_MS } from "./owner_direct.ts";
+import { lookupLiveUnownedAlertsFor } from "../unowned_lead_alerts.ts";
+import { lookupLiveBookingClaimsFor } from "../booking_claims.ts";
+
+// deno-lint-ignore no-explicit-any
+type AnyClient = any;
+
+/**
+ * Cap on the sender's own parked offers, matching the webhook's live-offer
+ * list. The late-claim scan is a different, wider query.
+ */
+const SENDER_LIVE_OFFER_LIMIT = 10;
 
 /** The run-row shape the webhook fetches for the late-claim scan. */
 export type LateClaimCandidate = {
@@ -426,8 +440,10 @@ export function matchLateClaimReply(args: {
   windowMs: number;
   /**
    * True when a live offer, unowned-lead alert, or booking invite for a
-   * different lead is still pending (or that path just failed). A bare "1"
-   * must not attach a late offer in that case.
+   * different lead is still pending (or that lookup just failed). A bare "1"
+   * must not attach a late offer in that case. Production sets this from
+   * `matchInboundLateClaim`. A grace run that is still parked does not count:
+   * the live-offer query returns it too, and it is the same lead.
    */
   otherPendingSurfaces?: boolean;
 }): LateClaimResolution {
@@ -498,6 +514,104 @@ export function matchLateClaimReply(args: {
     return { outcome: "ambiguous", labels: ranked.lateLabels };
   }
   return ranked.winner ? { outcome: "match", match: ranked.winner } : { outcome: "none" };
+}
+
+/**
+ * Live offers parked for this sender. An id already in the candidate list is
+ * a run the matcher classifies, including a grace lead that is still
+ * `awaiting_agent` with `offered` set. Only an id the scan did not see is
+ * another surface.
+ */
+async function lookupSenderLiveOfferIds(
+  supabase: AnyClient,
+  businessId: string,
+  from: string
+): Promise<{ ok: true; ids: string[] } | { ok: false }> {
+  const base = () =>
+    supabase
+      .from("ai_flow_runs")
+      .select("id")
+      .eq("business_id", businessId)
+      .in("status", ["awaiting_agent", "queued"])
+      .order("updated_at", { ascending: false })
+      .limit(SENDER_LIVE_OFFER_LIMIT);
+  try {
+    const single = await base().eq("context->routing->>offered", from);
+    if (single.error) {
+      console.error("late-claim live offer lookup", single.error);
+      return { ok: false };
+    }
+    const broadcast = await base().filter(
+      "context->routing->offered_all",
+      "cs",
+      JSON.stringify([from])
+    );
+    if (broadcast.error) {
+      console.error("late-claim live offer lookup", broadcast.error);
+      return { ok: false };
+    }
+    const ids = new Set<string>();
+    const rows = [...(single.data ?? []), ...(broadcast.data ?? [])] as Array<{ id?: unknown }>;
+    for (const row of rows) {
+      if (typeof row?.id === "string" && row.id.length > 0) ids.add(row.id);
+    }
+    return { ok: true, ids: [...ids] };
+  } catch (e) {
+    console.error("late-claim live offer lookup threw", e);
+    return { ok: false };
+  }
+}
+
+/**
+ * Production late-claim decision. Both `tryLateClaim` call sites (a comma'd
+ * "1, <text>" and a bare digit) go through here, so neither can confirm a
+ * lone grace lead without looking at the other claim surfaces.
+ *
+ * Alerts and bookings are not run rows, so the candidate scan cannot see
+ * them. A failed read counts as pending: the ask-back paths treat a failed
+ * read as "nothing there" and would otherwise fall through to this claim.
+ */
+export async function matchInboundLateClaim(args: {
+  supabase: AnyClient;
+  businessId: string;
+  candidates: readonly LateClaimCandidate[];
+  from: string;
+  digit: string;
+  timeframe: string;
+  nowMs: number;
+  windowMs: number;
+}): Promise<LateClaimResolution> {
+  const nowIso = new Date(args.nowMs).toISOString();
+  const decide = (otherPendingSurfaces: boolean): LateClaimResolution =>
+    matchLateClaimReply({
+      candidates: args.candidates,
+      from: args.from,
+      digit: args.digit,
+      timeframe: args.timeframe,
+      nowMs: args.nowMs,
+      windowMs: args.windowMs,
+      otherPendingSurfaces
+    });
+
+  const alerts = await lookupLiveUnownedAlertsFor(
+    args.supabase,
+    args.businessId,
+    args.from,
+    nowIso
+  );
+  if (!alerts.ok) return decide(true);
+  const bookings = await lookupLiveBookingClaimsFor(
+    args.supabase,
+    args.businessId,
+    args.from,
+    nowIso
+  );
+  if (!bookings.ok) return decide(true);
+  const live = await lookupSenderLiveOfferIds(args.supabase, args.businessId, args.from);
+  if (!live.ok) return decide(true);
+  const seen = new Set(args.candidates.map((c) => c.id));
+  const outsideScan = live.ids.some((id) => !seen.has(id));
+  return decide(alerts.alerts.length > 0 || bookings.claims.length > 0 || outsideScan);
 }
 
 /**
