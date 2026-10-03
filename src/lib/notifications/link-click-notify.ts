@@ -138,7 +138,11 @@ const LINK_SOURCE_LABELS: Record<string, string> = {
   aiflow: "an AiFlow",
   voice_follow_up: "a call follow up",
   owner_notify: "an owner alert",
-  owner_manual: "a message you sent"
+  owner_manual: "a message you sent",
+  voice_owner_summary: "a call summary",
+  voice_transfer_alert: "a transfer alert",
+  voice_missed_live: "a missed live call alert",
+  missed_call_autotext: "a missed-call text"
 };
 
 export function linkSourceLabel(source: string | null | undefined): string | null {

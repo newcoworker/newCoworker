@@ -108,7 +108,11 @@ export type OutboundLogSource =
   | "mcp"
   | "mcp_chatgpt"
   | "dashboard_chat"
-  | "owner_alert";
+  | "owner_alert"
+  | "voice_owner_summary"
+  | "voice_transfer_alert"
+  | "voice_missed_live"
+  | "missed_call_autotext";
 
 export type OutboundLogRow = {
   id: string;
@@ -160,6 +164,13 @@ export type SmsConversation = {
 
 export const DEFAULT_LIST_LIMIT = 50;
 export const MAX_LIST_LIMIT = 200;
+
+/**
+ * Page size the dashboard Texts thread asks for. Older messages stay
+ * reachable through `before` on {@link listMessagesForCustomerPage}; this
+ * is not a hard cap on the thread.
+ */
+export const SMS_THREAD_PAGE_SIZE = 100;
 
 /**
  * Pluck the inbound text from a Telnyx webhook envelope.
@@ -357,61 +368,94 @@ export async function listConversationsForBusiness(
     .slice(0, limit);
 }
 
+export type SmsMessagePage = {
+  messages: SmsMessage[];
+  /** True when older messages exist behind this page. Pass `before` to read them. */
+  hasMore: boolean;
+};
+
+export type ListMessagesOptions = {
+  limit?: number;
+  /**
+   * Exclusive cursor: only messages strictly older than this ISO timestamp.
+   * The dashboard thread passes the oldest timestamp it has already shown.
+   */
+  before?: string;
+};
+
 /**
  * List every message exchanged with `customerE164`, expanded to one
  * record per direction. Inbound first, then outbound (when reply exists),
  * merged with worker-initiated sends from `sms_outbound_log`, sorted
  * oldest → newest so the UI can render the thread top-down.
+ *
+ * One page is at most `limit` messages (default 50, dashboard thread 100).
+ * `hasMore` is true when another older page exists; pass `before` set to
+ * the oldest timestamp already shown. Inbound jobs are filtered by the
+ * denormalized `customer_e164` column (stamped at insert). A payload
+ * post-filter still drops a row whose envelope names a different number.
  */
-export async function listMessagesForCustomer(
+export async function listMessagesForCustomerPage(
   businessId: string,
   customerE164: string,
-  options: { limit?: number } = {},
+  options: ListMessagesOptions = {},
   client?: SupabaseClient
-): Promise<SmsMessage[]> {
+): Promise<SmsMessagePage> {
   const db = client ?? (await createSupabaseServiceClient());
   const limit = clampLimit(options.limit);
-  // We can't filter by customer in SQL without a JSON path index, so we
-  // over-fetch the MOST-RECENT rows for the business (`ascending: false`)
-  // and then post-filter in JS. Sorting ascending here would pull the
-  // OLDEST 200 rows once a business crosses the limit threshold, hiding
-  // every recent message from the thread. Bugbot caught this: see PR #69
-  // discussion_r3192089896. Mirror the conversation index helper which
-  // also uses `ascending: false` for the same reason.
-  const { data, error } = await db
+  // One extra row so a full page can be told apart from the end of the thread.
+  const fetchCount = limit + 1;
+  const before = options.before;
+  // Newest-first. Sorting ascending would pull the oldest page once a
+  // thread crosses the limit, hiding every recent message. Bugbot caught
+  // this: see PR #69 discussion_r3192089896.
+  let inboundQuery = db
     .from("sms_inbound_jobs")
     .select(SMS_JOB_SELECT)
     .eq("business_id", businessId)
-    .is("deleted_at", null)
+    .eq("customer_e164", customerE164)
+    .is("deleted_at", null);
+  // A ternary, not a bare if: v8's implicit-else branch on this reassignment
+  // reported as uncovered even when both sides ran.
+  inboundQuery = before ? inboundQuery.lt("created_at", before) : inboundQuery;
+  const { data, error } = await inboundQuery
     .order("created_at", { ascending: false })
-    .limit(Math.min(limit * 4, MAX_LIST_LIMIT * 4));
+    .limit(fetchCount);
   if (error) {
     throw new Error(`listMessagesForCustomer: ${error.message}`);
   }
   // Worker-initiated sends CAN be filtered in SQL (to_e164 is a real column).
   let outboundRows: OutboundLogRow[];
-    const vpsReadMode = await isVpsReadMode(businessId, db);
+  const vpsReadMode = await isVpsReadMode(businessId, db);
   if (vpsReadMode) {
+    const filters: Array<{
+      column: string;
+      op: "eq" | "is" | "lt";
+      value: string | null;
+    }> = [
+      { column: "business_id", op: "eq", value: businessId },
+      { column: "to_e164", op: "eq", value: customerE164 },
+      { column: "deleted_at", op: "is", value: null }
+    ];
+    if (before) filters.push({ column: "created_at", op: "lt", value: before });
     outboundRows = await readMovedRows<OutboundLogRow>(businessId, {
       table: "sms_outbound_log",
       columns: OUTBOUND_LOG_COLUMNS,
-      filters: [
-        { column: "business_id", op: "eq", value: businessId },
-        { column: "to_e164", op: "eq", value: customerE164 },
-        { column: "deleted_at", op: "is", value: null }
-      ],
+      filters,
       order: [{ column: "created_at", ascending: false }],
-      limit: Math.min(limit, MAX_LIST_LIMIT)
+      limit: fetchCount
     });
   } else {
-    const { data: outboundData, error: outboundError } = await db
+    let outboundQuery = db
       .from("sms_outbound_log")
       .select(OUTBOUND_LOG_SELECT)
       .eq("business_id", businessId)
       .eq("to_e164", customerE164)
-      .is("deleted_at", null)
+      .is("deleted_at", null);
+    outboundQuery = before ? outboundQuery.lt("created_at", before) : outboundQuery;
+    const { data: outboundData, error: outboundError } = await outboundQuery
       .order("created_at", { ascending: false })
-      .limit(Math.min(limit, MAX_LIST_LIMIT));
+      .limit(fetchCount);
     if (outboundError) {
       throw new Error(`listMessagesForCustomer: ${outboundError.message}`);
     }
@@ -478,10 +522,30 @@ export async function listMessagesForCustomer(
   // outbound pair with identical-or-increasing timestamps, so a stable sort
   // preserves their order.
   messages.sort((a, b) => (a.timestamp < b.timestamp ? -1 : a.timestamp > b.timestamp ? 1 : 0));
+  // A reply's timestamp is the job's updated_at, which can sit at or after
+  // the cursor even when the job's created_at is older. Drop those so a
+  // page never repeats a bubble the caller already has.
+  const older = before ? messages.filter((m) => m.timestamp < before) : messages;
+  const hasMore = older.length > limit;
   // Keep the most recent `limit` expanded messages (slice from the END
   // of the chronological array) so we never drop a reply paired with the
   // row that hit the SQL limit.
-  return messages.slice(-limit);
+  return { messages: older.slice(-limit), hasMore };
+}
+
+/**
+ * The message array from {@link listMessagesForCustomerPage}. Callers that
+ * only want a tail (owner SMS continuity, search) use this. The dashboard
+ * thread uses the page function so `hasMore` is not thrown away.
+ */
+export async function listMessagesForCustomer(
+  businessId: string,
+  customerE164: string,
+  options: ListMessagesOptions = {},
+  client?: SupabaseClient
+): Promise<SmsMessage[]> {
+  const page = await listMessagesForCustomerPage(businessId, customerE164, options, client);
+  return page.messages;
 }
 
 function clampLimit(raw: number | undefined): number {

@@ -52,6 +52,7 @@ import {
   hasDigestActivity,
   hiddenDigestFlowIds,
   isRenderableSmsSender,
+  ownerDirectedSmsSourceNotIn,
   smsCounterpartFromPayload,
   windowLabel,
   type DigestActivity,
@@ -214,7 +215,7 @@ async function fetchActivity(
         .from("sms_outbound_log")
         .select("id", { count: "exact", head: true })
         .eq("business_id", businessId)
-        .not("source", "in", '("owner_notify","owner_alert","agent_offer")')
+        .not("source", "in", ownerDirectedSmsSourceNotIn())
         .gte("created_at", sinceIso),
       // Rows for per-conversation deep links. Reading the reply ("sent") side
       // from the SAME inbound rows as the received side means a thread's

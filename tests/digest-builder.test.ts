@@ -10,6 +10,8 @@ import {
   hasDigestActivity,
   hiddenDigestFlowIds,
   isRenderableSmsSender,
+  OWNER_DIRECTED_SMS_SOURCES,
+  ownerDirectedSmsSourceNotIn,
   routingSummary,
   smsCounterpartFromPayload,
   totalDigestEvents,
@@ -155,6 +157,25 @@ describe("digest_builder activity totals", () => {
   it("treats urgent alerts / notifications alone as no activity", () => {
     const a = { ...emptyActivity(), urgentAlerts: 5, notificationsDelivered: 2 };
     expect(hasDigestActivity(a)).toBe(false);
+  });
+});
+
+describe("owner-directed SMS sources", () => {
+  it("excludes voice-bridge owner texts and keeps customer follow-ups in the digest gate", () => {
+    const filter = ownerDirectedSmsSourceNotIn();
+    for (const source of [
+      "owner_notify",
+      "owner_alert",
+      "agent_offer",
+      "voice_owner_summary",
+      "voice_transfer_alert",
+      "voice_missed_live"
+    ]) {
+      expect(OWNER_DIRECTED_SMS_SOURCES).toContain(source);
+      expect(filter).toContain(`"${source}"`);
+    }
+    expect(filter).not.toContain("missed_call_autotext");
+    expect(filter).not.toContain("voice_follow_up");
   });
 });
 

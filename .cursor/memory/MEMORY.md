@@ -6,7 +6,7 @@ Project memory store. Read the linked file before acting; do not re-derive a kno
 - [Gemini model eval](project_gemini_model_eval.md) - list Google's models, do not pass an id; adopt flagship only at post-intro price; never promo rates
 - [Research before asking](feedback_research_before_asking.md) - don't hand me a choice the codebase already answers
 - [PR merge + main deploy mechanics](project_pr_merge_main_deploy_mechanics.md) - waves, thread gate, Bugbot, wedged status, cancel chains; watch push CI by FULL sha; Cloud Agent PRs squash-merge via cursor-automerge.yml, not Dependabot
-- [Audit allowlist mechanism](project_audit_allowlist_mechanism.md) - npm audit wrapper + expiring allowlist; image-size rows removed 2026-09-25 (override ^2.0.4); a registry 503 is exit 2
+- [Audit allowlist mechanism](project_audit_allowlist_mechanism.md) - npm audit wrapper + expiring allowlist; image-size rows removed 2026-09-25 (override ^2.0.4); a registry 503 is exit 2; zapier braces and http-cache-semantics have no patched release (allowlisted 2026-10-03, expire 2026-11-07)
 - [AiFlow phone-named field trap](project_aiflow_phone_field_trap.md) - a gate field named phone_* gets phone-validated and blanked to "none"
 - [Live flow is source of truth](feedback_live_flow_source_of_truth.md) - diff live ai_flows vs builder first; builder can be AHEAD
 - [Migration heal traps](project_migration_heal_traps.md) - restamps ship zero-byte files or rename APPLIED DDL; wc -c first
@@ -36,6 +36,7 @@ Project memory store. Read the linked file before acting; do not re-derive a kno
 - [Check for a shared mechanism first](feedback_check_for_a_shared_mechanism_first.md) - grep scripts/oneshot for the task's noun
 - [supabase start skips migrations](project_supabase_start_skips_migrations.md) - only db reset applies them; start reuses the old volume
 - [Weighted SMS metering shipped](project_weighted_sms_metering.md) - text units since #1189; seed both usage columns in tests
+- [SMS send logging split](project_sms_send_logging_split.md) - coworker replies live on sms_inbound_jobs; voice-bridge operational texts and missed-call autotexts are sms_outbound_log rows the dashboard thread reads
 - [Supabase direct host is IPv6-only](project_supabase_ipv6_direct_host.md) - CI DDL uses IPv4 session pooler us-east-2:5432; SUPABASE_DB_URL is not in .env, export it from DIRECT_DATABASE_URL
 - [Amy policies](project_amy_policies.md) - seller call = listing pitch; under-$500K AI-owned gate; cadences; two-var lead_site since #1673; Aug 23 fields ask unimplemented; Clever cash-offer amounts are NOT quoted (page shows Example only placeholders)
 - [Clever Example only cash offers](project_clever_example_offers_not_invented.md) - page placeholders were spoken as real offers; PR #1726 misdiagnosed as invention; option 1 dropped quoted amounts Sep 6 2026

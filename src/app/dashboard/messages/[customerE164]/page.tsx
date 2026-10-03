@@ -15,21 +15,21 @@ import { phiAccessRequestContext, recordPhiAccess } from "@/lib/hipaa/access-log
 import { resolveDashboardOwnerEmail } from "@/lib/admin/view-as";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { Card } from "@/components/ui/Card";
-import { ChatMarkdown, CHAT_TEXT_WRAP_CLASS } from "@/components/ui/ChatMarkdown";
-import { listMessagesForCustomer } from "@/lib/db/sms-history";
-import { mapSmsLinksByOutboundLogIds } from "@/lib/db/sms-links";
-import { TrackedLinksPanel } from "@/components/dashboard/TrackedLinksPanel";
+import { listMessagesForCustomerPage, SMS_THREAD_PAGE_SIZE } from "@/lib/db/sms-history";
+import { mapSmsLinksByOutboundLogIds, type SmsLinkView } from "@/lib/db/sms-links";
+import {
+  SmsThreadBubbles,
+  SmsThreadHistory,
+  SmsThreadMessageCount
+} from "@/components/dashboard/SmsThreadHistory";
 import { rcsChannelActiveForBusiness } from "@/lib/telnyx/messaging";
 import { getCustomerMemory } from "@/lib/customer-memory/db";
 import { resolveContactNames, type ContactName } from "@/lib/db/contact-names";
 import { ContactReplyModeToggle } from "@/components/dashboard/ContactReplyModeToggle";
-import { LocalDateTime } from "@/components/dashboard/LocalDateTime";
 import { ContactNameEditor } from "@/components/dashboard/ContactNameEditor";
 import { ContactLanguageEditor } from "@/components/dashboard/ContactLanguageEditor";
 import { getContactLanguage } from "@/lib/db/contact-language";
 import { SmsThreadComposer } from "@/components/dashboard/SmsThreadComposer";
-import { smsSourceLabel } from "@/components/dashboard/sms-source-label";
-import { ConversationScroll } from "@/components/dashboard/ConversationScroll";
 import { DeleteItemButton } from "@/components/dashboard/DeleteItemButton";
 
 export const dynamic = "force-dynamic";
@@ -82,8 +82,8 @@ export default async function SmsThreadPage({
 
   // The four reads are independent, one parallel group instead of four
   // serial awaits (for residency tenants each is a tunnel round-trip).
-  const [messages, rcsEnabled, memory, contactMap, contactLanguage] = await Promise.all([
-    listMessagesForCustomer(business.id, customerE164, { limit: 100 }),
+  const [threadPage, rcsEnabled, memory, contactMap, contactLanguage] = await Promise.all([
+    listMessagesForCustomerPage(business.id, customerE164, { limit: SMS_THREAD_PAGE_SIZE }),
     rcsChannelActiveForBusiness(db, business.id),
     getCustomerMemory(business.id, customerE164).catch(() => null),
     resolveContactNames(business.id, [customerE164]).catch(
@@ -94,6 +94,7 @@ export default async function SmsThreadPage({
       language_source: null
     }))
   ]);
+  const messages = threadPage.messages;
   if (messages.length === 0) notFound();
   // HIPAA 164.312(b): this workforce member read this contact's message
   // thread. After the notFound so the trail records threads actually shown.
@@ -117,6 +118,8 @@ export default async function SmsThreadPage({
           client: db
         }).catch(() => new Map())
       : new Map();
+  const linksByLogId: Record<string, SmsLinkView[]> = {};
+  for (const [id, links] of linksByOutboundLog) linksByLogId[id] = links;
   const contact = contactMap.get(customerE164);
   const inboundLabel = contact
     ? contact.kind === "employee"
@@ -129,6 +132,12 @@ export default async function SmsThreadPage({
       : customerE164;
 
   return (
+    <SmsThreadHistory
+      businessId={business.id}
+      customerE164={customerE164}
+      initialMessages={messages}
+      initialHasMore={threadPage.hasMore}
+    >
     <div className="space-y-6 max-w-3xl">
       <div>
         <Link
@@ -185,78 +194,15 @@ export default async function SmsThreadPage({
             initialSource={contactLanguage.language_source}
           />
           <span>·</span>
-          <span>
-            {messages.length} message{messages.length === 1 ? "" : "s"}
-          </span>
+          <SmsThreadMessageCount />
         </div>
       </div>
 
-      <Card padding="md">
-        <ConversationScroll
-          key={customerE164}
-          maxHeightClass="max-h-[60vh]"
-          anchorBottom
-          className="pr-1"
-        >
-        <ul className="space-y-4">
-          {messages.map((m) => {
-            const isInbound = m.direction === "inbound";
-            return (
-              <li
-                key={m.id}
-                className={[
-                  "flex",
-                  isInbound ? "justify-start" : "justify-end"
-                ].join(" ")}
-              >
-                <div
-                  className={[
-                    "max-w-[85%] min-w-0 break-words rounded-2xl px-4 py-2.5 text-sm leading-relaxed",
-                    CHAT_TEXT_WRAP_CLASS,
-                    isInbound
-                      ? "bg-parchment/10 text-parchment"
-                      : "bg-claw-green/20 text-parchment"
-                  ].join(" ")}
-                >
-                  <div className="text-[10px] uppercase tracking-wide text-parchment/50 mb-1 flex items-center gap-2">
-                    <span>{isInbound ? inboundLabel : smsSourceLabel(m.source)}</span>
-                    <span className="text-parchment/30 normal-case font-normal">
-                      <LocalDateTime iso={m.timestamp} />
-                    </span>
-                    {m.channel === "rcs" && (
-                      <span
-                        className="text-[10px] uppercase tracking-wide text-sky-300/90 bg-sky-300/10 rounded px-1.5 py-0.5"
-                        title="Delivered over RCS (rich messaging with SMS fallback)"
-                      >
-                        RCS
-                      </span>
-                    )}
-                    {m.lastError ? (
-                      <span className="text-[10px] uppercase tracking-wide text-amber-300/80">
-                        delivery: {m.status}
-                      </span>
-                    ) : null}
-                  </div>
-                  <ChatMarkdown text={m.content} />
-                  {!isInbound && m.outboundLogId && (linksByOutboundLog.get(m.outboundLogId)?.length ?? 0) > 0 && (
-                    <TrackedLinksPanel
-                      businessId={business.id}
-                      mode="compact"
-                      links={linksByOutboundLog.get(m.outboundLogId)!}
-                    />
-                  )}
-                  {m.lastError ? (
-                    <p className="mt-1 text-[10px] text-amber-200/80">
-                      Last error: {m.lastError}
-                    </p>
-                  ) : null}
-                </div>
-              </li>
-            );
-          })}
-        </ul>
-        </ConversationScroll>
-      </Card>
+      <SmsThreadBubbles
+        businessId={business.id}
+        inboundLabel={inboundLabel}
+        linksByLogId={linksByLogId}
+      />
 
       <Card padding="md">
         <SmsThreadComposer businessId={business.id} toE164={customerE164} rcsEnabled={rcsEnabled} />
@@ -272,5 +218,6 @@ export default async function SmsThreadPage({
         />
       )}
     </div>
+    </SmsThreadHistory>
   );
 }

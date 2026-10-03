@@ -263,6 +263,44 @@ describe("vps/data-api/schema.sql accepts every delivery channel the app can wri
 });
 
 /**
+ * `sms_outbound_log.source` is a CHECK on both a fresh box and an existing
+ * one. A voice-bridge or missed-call send whose source the box rejects
+ * fails the residency journal replay and queues every later write for that
+ * tenant. Derived from OutboundLogSource so the next source is covered the
+ * day it lands.
+ */
+describe("vps/data-api/schema.sql accepts every sms_outbound_log source the app can write", () => {
+  const sql = readFileSync(SCHEMA_PATH, "utf8");
+  const centralSources = [
+    ...readFileSync(join(__dirname, "..", "src/lib/db/sms-history.ts"), "utf8")
+      .match(/export type OutboundLogSource =([^;]+);/)![1]
+      .matchAll(/"([a-z_]+)"/g)
+  ].map((m) => m[1]);
+
+  it("has found the central source list it is checking against", () => {
+    expect(centralSources.length).toBeGreaterThanOrEqual(11);
+    expect(centralSources).toContain("voice_owner_summary");
+    expect(centralSources).toContain("missed_call_autotext");
+  });
+
+  const constraints = [
+    ...sql.matchAll(
+      /sms_outbound_log_source_check CHECK \(\(source = ANY \(ARRAY\[([^\]]*)\]/g
+    )
+  ].map((m) => [...m[1].matchAll(/'([a-z_]+)'/g)].map((v) => v[1]));
+
+  it("pins the source list in both the create-table and alter-table constraints", () => {
+    expect(constraints).toHaveLength(2);
+  });
+
+  it.each(centralSources)("accepts %s in every constraint site", (source) => {
+    for (const boxSources of constraints) {
+      expect(boxSources).toContain(source);
+    }
+  });
+});
+
+/**
  * `voice_call_transcripts` columns the box must carry, DERIVED from the
  * projection the call drill-down actually sends. Two of them,
  * `answering_machine_result` and `voicemail_left`, were missing from the box
