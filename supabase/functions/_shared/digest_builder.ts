@@ -50,13 +50,13 @@ export type DigestActivity = {
   smsInbound: number;
   /** Outbound texts (sum of daily_usage.sms_sent over the window dates). */
   smsOutbound: number;
-  /**
-   * Outbound texts to CUSTOMERS only: AI replies plus sms_outbound_log rows
-   * whose source is customer-directed (excludes owner_notify / owner_alert /
-   * agent_offer, which page the owner or the roster, not a customer). Feeds
-   * the digest_customer_facing_only send gate; optional so callers that
-   * never gate on it (the dashboard backfill script) need not compute it.
-   */
+/**
+ * Outbound texts to CUSTOMERS only: AI replies plus sms_outbound_log rows
+ * whose source is customer-directed (excludes {@link OWNER_DIRECTED_SMS_SOURCES},
+ * which page the owner or the roster, not a customer). Feeds the
+ * digest_customer_facing_only send gate; optional so callers that never
+ * gate on it (the dashboard backfill script) need not compute it.
+ */
   smsOutboundCustomer?: number;
   /**
    * Per-customer texting conversations in the window, so the dashboard can
@@ -73,6 +73,26 @@ export type DigestActivity = {
   /** notifications rows with status=sent in window. */
   notificationsDelivered: number;
 };
+
+/**
+ * sms_outbound_log sources that page the owner or the roster. They are not
+ * customer traffic, so the customer-facing digest gate leaves them out.
+ * Missed-call auto-texts and in-call follow-ups stay in: those go to the
+ * caller.
+ */
+export const OWNER_DIRECTED_SMS_SOURCES = [
+  "owner_notify",
+  "owner_alert",
+  "agent_offer",
+  "voice_owner_summary",
+  "voice_transfer_alert",
+  "voice_missed_live"
+] as const;
+
+/** PostgREST `.not(column, "in", ...)` value for {@link OWNER_DIRECTED_SMS_SOURCES}. */
+export function ownerDirectedSmsSourceNotIn(): string {
+  return `(${OWNER_DIRECTED_SMS_SOURCES.map((source) => `"${source}"`).join(",")})`;
+}
 
 /** A single text message reduced to what the thread grouping needs. */
 export type DigestSmsMessage = {

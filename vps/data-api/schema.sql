@@ -447,7 +447,7 @@ create table if not exists sms_outbound_log (
   destination_country text,
   constraint sms_outbound_log_pkey PRIMARY KEY (id),
   constraint sms_outbound_log_channel_check CHECK ((channel = ANY (ARRAY['sms'::text, 'rcs'::text]))),
-  constraint sms_outbound_log_source_check CHECK ((source = ANY (ARRAY['ai_flow'::text, 'agent_offer'::text, 'owner_notify'::text, 'owner_manual'::text, 'owner_scheduled'::text, 'api'::text, 'voice_follow_up'::text, 'mcp'::text, 'mcp_chatgpt'::text, 'dashboard_chat'::text, 'owner_alert'::text])))
+  constraint sms_outbound_log_source_check CHECK ((source = ANY (ARRAY['ai_flow'::text, 'agent_offer'::text, 'owner_notify'::text, 'owner_manual'::text, 'owner_scheduled'::text, 'api'::text, 'voice_follow_up'::text, 'mcp'::text, 'mcp_chatgpt'::text, 'dashboard_chat'::text, 'owner_alert'::text, 'voice_owner_summary'::text, 'voice_transfer_alert'::text, 'voice_missed_live'::text, 'missed_call_autotext'::text])))
 );
 
 alter table sms_outbound_log add column if not exists id uuid not null default gen_random_uuid();
@@ -473,7 +473,7 @@ do $$ declare c record; begin
   end loop;
 end $$;
 alter table sms_outbound_log add constraint sms_outbound_log_channel_check CHECK ((channel = ANY (ARRAY['sms'::text, 'rcs'::text])));
-alter table sms_outbound_log add constraint sms_outbound_log_source_check CHECK ((source = ANY (ARRAY['ai_flow'::text, 'agent_offer'::text, 'owner_notify'::text, 'owner_manual'::text, 'owner_scheduled'::text, 'api'::text, 'voice_follow_up'::text, 'mcp'::text, 'mcp_chatgpt'::text, 'dashboard_chat'::text, 'owner_alert'::text])));
+alter table sms_outbound_log add constraint sms_outbound_log_source_check CHECK ((source = ANY (ARRAY['ai_flow'::text, 'agent_offer'::text, 'owner_notify'::text, 'owner_manual'::text, 'owner_scheduled'::text, 'api'::text, 'voice_follow_up'::text, 'mcp'::text, 'mcp_chatgpt'::text, 'dashboard_chat'::text, 'owner_alert'::text, 'voice_owner_summary'::text, 'voice_transfer_alert'::text, 'voice_missed_live'::text, 'missed_call_autotext'::text])));
 
 create index if not exists sms_outbound_log_business_created_idx ON public.sms_outbound_log USING btree (business_id, created_at DESC);
 create index if not exists sms_outbound_log_business_to_idx ON public.sms_outbound_log USING btree (business_id, to_e164, created_at DESC);

@@ -62,7 +62,12 @@ import {
   listTurns,
   listVoiceTurnsForCustomer
 } from "@/lib/db/voice-transcripts";
-import { listConversationsForBusiness, listMessagesForCustomer } from "@/lib/db/sms-history";
+import {
+  DEFAULT_LIST_LIMIT,
+  listConversationsForBusiness,
+  listMessagesForCustomer,
+  listMessagesForCustomerPage
+} from "@/lib/db/sms-history";
 import {
   getAnalyticsDayDetail,
   getAnswerRateStats,
@@ -87,7 +92,7 @@ const BIZ = "11111111-1111-4111-8111-111111111111";
 function centralDb(tables: Record<string, unknown[]>) {
   const builder = (table: string) => {
     const chain: Record<string, unknown> = {};
-    for (const m of ["select", "eq", "is", "in", "order"]) {
+    for (const m of ["select", "eq", "is", "in", "order", "lt"]) {
       chain[m] = vi.fn(() => chain);
     }
     chain.limit = vi.fn(async () => ({ data: tables[table] ?? [], error: null }));
@@ -1183,8 +1188,56 @@ describe("sms-history vps reads (outbound log only)", () => {
         { column: "deleted_at", op: "is", value: null }
       ],
       order: [{ column: "created_at", ascending: false }],
-      limit: 50
+      limit: DEFAULT_LIST_LIMIT + 1
     });
+  });
+
+  it("reads a voice-bridge owner text and a missed-call autotext from the box, and pages with before", async () => {
+    const db = centralDb({ sms_inbound_jobs: [] });
+    vi.mocked(readMovedRows).mockResolvedValueOnce([
+      {
+        id: "summary",
+        business_id: BIZ,
+        to_e164: "+1555",
+        from_e164: "+16025550000",
+        body: "Amy Laidlaw Real Estate: AI follow-up call summary (AI intake).",
+        source: "voice_owner_summary",
+        run_id: null,
+        flow_id: null,
+        telnyx_message_id: "m1",
+        channel: "sms",
+        created_at: "2026-10-03T02:49:00.000Z"
+      },
+      {
+        id: "auto",
+        business_id: BIZ,
+        to_e164: "+1555",
+        from_e164: "+16025550000",
+        body: "Sorry we missed your call! This is Amy. Reply here and we'll help you by text.",
+        source: "missed_call_autotext",
+        run_id: null,
+        flow_id: null,
+        telnyx_message_id: "m2",
+        channel: "sms",
+        created_at: "2026-10-03T01:00:00.000Z"
+      }
+    ] as never);
+    const page = await listMessagesForCustomerPage(BIZ, "+1555", { before: "2026-10-03T03:00:00.000Z" }, db);
+    expect(page.messages.map((m) => m.source)).toEqual(["missed_call_autotext", "voice_owner_summary"]);
+    expect(page.messages.map((m) => m.content)).toEqual([
+      "Sorry we missed your call! This is Amy. Reply here and we'll help you by text.",
+      "Amy Laidlaw Real Estate: AI follow-up call summary (AI intake)."
+    ]);
+    expect(readMovedRows).toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({
+        table: "sms_outbound_log",
+        filters: expect.arrayContaining([
+          { column: "to_e164", op: "eq", value: "+1555" },
+          { column: "created_at", op: "lt", value: "2026-10-03T03:00:00.000Z" }
+        ])
+      })
+    );
   });
 });
 

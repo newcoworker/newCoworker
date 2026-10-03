@@ -5,6 +5,8 @@
  * dependencies.
  */
 
+import { smsTextUnits } from "./sms-text-units.js";
+
 export type TelnyxTransferOptions = {
   /** E.164 destination for the warm transfer. */
   toE164: string;
@@ -394,4 +396,117 @@ export async function meterBridgeOperationalSms(
     const message = err instanceof Error ? err.message : String(err);
     console.warn(`voice-bridge: sms meter threw (${businessId}): ${message}`);
   }
+}
+
+/**
+ * sms_outbound_log.source values for the bridge's operational texts.
+ * In-call send_follow_up_sms stays `voice_follow_up` (logged by the app
+ * route). These three are the sends that used to leave Telnyx with no row
+ * for the dashboard thread to read.
+ */
+export type BridgeOperationalSmsSource =
+  | "voice_owner_summary"
+  | "voice_transfer_alert"
+  | "voice_missed_live";
+
+/** Supabase slice deliverBridgeOperationalSms needs (injectable in tests). */
+export type BridgeSmsLogClient = BridgeMeterClient & {
+  from(table: string): {
+    insert(
+      values: Record<string, unknown>
+    ): PromiseLike<{ error: { message: string } | null }>;
+  };
+};
+
+/** Telnyx message id from a send response body, or null when it is absent. */
+export function telnyxMessageIdFromSendBody(body: string | undefined): string | null {
+  if (!body) return null;
+  try {
+    const parsed = JSON.parse(body) as { data?: { id?: unknown } };
+    const id = parsed.data?.id;
+    return typeof id === "string" && id.length > 0 ? id : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * After a successful bridge send, write the exact body into sms_outbound_log
+ * so the dashboard Texts thread (and a vps tenant's box copy, via the
+ * residency journal) shows it. Best-effort: the SMS already left Telnyx.
+ */
+export async function recordBridgeOutboundSms(
+  supabase: BridgeSmsLogClient,
+  row: {
+    businessId: string;
+    toE164: string;
+    fromE164: string;
+    body: string;
+    source: BridgeOperationalSmsSource;
+    telnyxMessageId: string | null;
+  }
+): Promise<void> {
+  try {
+    const { error } = await supabase.from("sms_outbound_log").insert({
+      business_id: row.businessId,
+      to_e164: row.toE164,
+      from_e164: row.fromE164,
+      body: row.body,
+      source: row.source,
+      run_id: null,
+      flow_id: null,
+      telnyx_message_id: row.telnyxMessageId,
+      channel: "sms"
+    });
+    if (error) {
+      console.warn(
+        `voice-bridge: sms history insert failed (${row.businessId}): ${error.message}`
+      );
+    }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.warn(`voice-bridge: sms history insert threw (${row.businessId}): ${message}`);
+  }
+}
+
+/**
+ * Send one operational bridge SMS, meter it, and record the exact body in
+ * sms_outbound_log. A failed Telnyx call meters nothing and writes no row.
+ */
+export async function deliverBridgeOperationalSms(params: {
+  supabase: BridgeSmsLogClient;
+  apiKey: string;
+  businessId: string;
+  toE164: string;
+  fromE164: string;
+  messagingProfileId?: string;
+  text: string;
+  source: BridgeOperationalSmsSource;
+  fetchImpl?: typeof fetch;
+}): Promise<TelnyxActionResult> {
+  const res = await telnyxSendPlainSms(
+    params.apiKey,
+    {
+      toE164: params.toE164,
+      fromE164: params.fromE164,
+      messagingProfileId: params.messagingProfileId,
+      text: params.text
+    },
+    params.fetchImpl
+  );
+  if (!res.ok) return res;
+  await meterBridgeOperationalSms(
+    params.supabase,
+    params.businessId,
+    smsTextUnits(params.text)
+  );
+  await recordBridgeOutboundSms(params.supabase, {
+    businessId: params.businessId,
+    toE164: params.toE164,
+    fromE164: params.fromE164,
+    body: params.text,
+    source: params.source,
+    telnyxMessageId: telnyxMessageIdFromSendBody(res.body)
+  });
+  return res;
 }

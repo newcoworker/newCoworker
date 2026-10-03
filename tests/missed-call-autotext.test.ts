@@ -19,6 +19,7 @@ function makeSupabase(overrides: {
   const update = vi.fn().mockReturnValue({ eq: updateEq });
   const deleteEq = vi.fn().mockResolvedValue({ data: null, error: null });
   const deleteFn = vi.fn().mockReturnValue({ eq: deleteEq });
+  const insert = vi.fn().mockResolvedValue({ data: null, error: null });
   const rpc = vi.fn(async (fn: string, args: Record<string, unknown>) => {
     if (overrides.rpc) return overrides.rpc(fn, args);
     if (fn === "sms_is_opted_out") return { data: false, error: null };
@@ -54,7 +55,8 @@ function makeSupabase(overrides: {
       })
     }),
     update,
-    delete: deleteFn
+    delete: deleteFn,
+    insert
   }));
   return {
     supabase: { from, rpc } as unknown as AutotextSupabase,
@@ -63,7 +65,8 @@ function makeSupabase(overrides: {
     update,
     updateEq,
     deleteFn,
-    deleteEq
+    deleteEq,
+    insert
   };
 }
 
@@ -107,7 +110,7 @@ describe("missed-call auto-text helper", () => {
   });
 
   it("sends the auto-text and records the Telnyx message id on the ledger row", async () => {
-    const { supabase, rpc, update, updateEq } = makeSupabase({});
+    const { supabase, rpc, update, updateEq, insert } = makeSupabase({});
     const fetchFn = okFetch("msg_42");
 
     const outcome = await sendMissedCallAutotext(supabase, { ...baseOpts, fetchFn });
@@ -135,6 +138,25 @@ describe("missed-call auto-text helper", () => {
     });
     expect(update).toHaveBeenCalledWith({ telnyx_message_id: "msg_42" });
     expect(updateEq).toHaveBeenCalledWith("id", "ledger-1");
+    expect(insert).toHaveBeenCalledWith({
+      business_id: "biz-1",
+      to_e164: "+15551234567",
+      from_e164: "+15550001111",
+      body: "Sorry we missed your call! This is Sunrise Realty. Reply here and we'll help you by text.",
+      source: "missed_call_autotext",
+      run_id: null,
+      flow_id: null,
+      telnyx_message_id: "msg_42",
+      channel: "sms"
+    });
+  });
+
+  it("still reports sent when the dashboard history insert throws", async () => {
+    const { supabase, insert } = makeSupabase({});
+    insert.mockRejectedValueOnce(new Error("log down"));
+    const outcome = await sendMissedCallAutotext(supabase, { ...baseOpts, fetchFn: okFetch("msg_7") });
+    expect(outcome).toEqual({ status: "sent", telnyxMessageId: "msg_7" });
+    expect(insert).toHaveBeenCalled();
   });
 
   it("falls back to env messaging profile + from number when tenant settings are empty", async () => {
@@ -154,7 +176,7 @@ describe("missed-call auto-text helper", () => {
   });
 
   it("sends without a ledger update when Telnyx returns no message id", async () => {
-    const { supabase, update } = makeSupabase({});
+    const { supabase, update, insert } = makeSupabase({});
     const fetchFn = vi.fn().mockResolvedValue({
       ok: true,
       json: vi.fn().mockResolvedValue({ data: {} })
@@ -163,6 +185,9 @@ describe("missed-call auto-text helper", () => {
     const outcome = await sendMissedCallAutotext(supabase, { ...baseOpts, fetchFn });
     expect(outcome).toEqual({ status: "sent" });
     expect(update).not.toHaveBeenCalled();
+    expect(insert).toHaveBeenCalledWith(
+      expect.objectContaining({ source: "missed_call_autotext", telnyx_message_id: null })
+    );
   });
 
   it("uses global fetch and the nameless copy when fetchFn/business name are absent", async () => {
@@ -361,7 +386,7 @@ describe("missed-call auto-text helper", () => {
 
   it("releases the metered slot (refunding bonus texts) when Telnyx rejects the send", async () => {
     const releaseCalls: Array<Record<string, unknown>> = [];
-    const { supabase } = makeSupabase({
+    const { supabase, insert } = makeSupabase({
       rpc: (fn, args) => {
         if (fn === "sms_is_opted_out") return { data: false, error: null };
         if (fn === "try_mark_missed_call_autotext") return { data: "ledger-1", error: null };
@@ -380,6 +405,7 @@ describe("missed-call auto-text helper", () => {
     const outcome = await sendMissedCallAutotext(supabase, { ...baseOpts, fetchFn });
     expect(outcome).toEqual({ status: "failed", reason: "telnyx_422" });
     expect(releaseCalls).toEqual([{ p_business_id: "biz-1", p_refund_bonus: true, p_text_units: 1 }]);
+    expect(insert).not.toHaveBeenCalled();
   });
 
   it("releases the metered slot but keeps the dedup row when fetch itself throws", async () => {

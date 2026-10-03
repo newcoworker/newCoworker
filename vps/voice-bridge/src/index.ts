@@ -20,13 +20,11 @@ import {
   type GeminiLiveUsage
 } from "./gemini-telnyx-bridge.js";
 import { loadVaultForPrompt } from "./vault-loader.js";
-import { smsTextUnits } from "./sms-text-units.js";
 import {
   telnyxDialCall,
   telnyxBridgeCall,
   telnyxTransferCall,
-  telnyxSendPlainSms,
-  meterBridgeOperationalSms,
+  deliverBridgeOperationalSms,
   telnyxHangupCall,
   telnyxSendDtmf,
   telnyxStreamingStop
@@ -620,16 +618,18 @@ async function sendMissedCallSms(params: {
   const text =
     `[${businessName}] your AI coworker couldn't take a live call from ${callerE164}. ` +
     `Please call them back. (Reason: ${reason.slice(0, 80)})`;
-  const res = await telnyxSendPlainSms(apiKey, {
+  const res = await deliverBridgeOperationalSms({
+    supabase,
+    apiKey,
+    businessId,
     toE164: settings.forwardToE164,
     fromE164: settings.smsFromE164,
     messagingProfileId: settings.messagingProfileId ?? undefined,
-    text
+    text,
+    source: "voice_missed_live"
   });
   if (!res.ok) {
     console.error("voice-bridge: fallback SMS failed", res.status, res.body);
-  } else {
-    await meterBridgeOperationalSms(supabase, businessId, smsTextUnits(text));
   }
 }
 
@@ -876,17 +876,20 @@ async function sendIntakeLeadSms(params: {
     voicemail: params.voicemail
   });
 
-  const res = await telnyxSendPlainSms(apiKey, {
+  const res = await deliverBridgeOperationalSms({
+    supabase,
+    apiKey,
+    businessId,
     toE164: notifyE164,
     fromE164: settings.smsFromE164,
     messagingProfileId: settings.messagingProfileId ?? undefined,
-    text
+    text,
+    source: "voice_owner_summary"
   });
   if (!res.ok) {
     console.error("voice-bridge: intake SMS failed", res.status, res.body);
   } else {
     console.log("voice-bridge: intake lead SMS sent", { callControlId, to: notifyE164 });
-    await meterBridgeOperationalSms(supabase, businessId, smsTextUnits(text));
   }
 }
 
@@ -912,17 +915,20 @@ async function sendTransferPreAlertSms(params: {
     return;
   }
   try {
-    const res = await telnyxSendPlainSms(apiKey, {
+    const res = await deliverBridgeOperationalSms({
+      supabase,
+      apiKey,
+      businessId,
       toE164,
       fromE164: settings.smsFromE164,
       messagingProfileId: settings.messagingProfileId ?? undefined,
-      text: body
+      text: body,
+      source: "voice_transfer_alert"
     });
     if (!res.ok) {
       console.error("voice-bridge: transfer pre-alert SMS failed", res.status, res.body);
     } else {
       console.log("voice-bridge: transfer pre-alert SMS sent", { callControlId, to: toE164 });
-      await meterBridgeOperationalSms(supabase, businessId, smsTextUnits(body));
     }
   } catch (err) {
     console.error("voice-bridge: transfer pre-alert SMS threw", err);

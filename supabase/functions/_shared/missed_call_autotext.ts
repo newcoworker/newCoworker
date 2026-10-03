@@ -35,6 +35,7 @@ export interface AutotextSupabase {
         maybeSingle(): PromiseLike<Row>;
       };
     };
+    insert(values: Record<string, unknown>): PromiseLike<Row>;
     update(values: Record<string, unknown>): {
       eq(column: string, value: string): PromiseLike<Row>;
     };
@@ -193,6 +194,8 @@ export async function sendMissedCallAutotext(
       return { status: "skipped", reason: `sms_cap:${reserve?.reason ?? "monthly_sms_limit"}` };
     }
 
+    // Logged from-number must be the one Telnyx actually sent from.
+    const sentFrom = resolveInternationalFrom(caller, fromE164);
     let res: { ok: boolean; status: number; json(): Promise<unknown> };
     try {
       const doFetch = opts.fetchFn ?? fetch;
@@ -206,7 +209,7 @@ export async function sendMissedCallAutotext(
           to: caller,
           // An international missed caller can only be texted from the P2P
           // gateway; domestic callers keep the tenant's own number.
-          from: resolveInternationalFrom(caller, fromE164) as string,
+          from: sentFrom as string,
           text: autotextBody,
           messaging_profile_id: messagingProfileId
         })
@@ -242,6 +245,26 @@ export async function sendMissedCallAutotext(
         .from("missed_call_autotexts")
         .update({ telnyx_message_id: mid })
         .eq("id", ledgerId);
+    }
+    // The dashboard Texts thread reads sms_outbound_log (and, for a vps
+    // tenant, the box copy the journal replays). The ledger row above is
+    // dedup only, so without this insert the caller sees a text the
+    // dashboard never shows. Best-effort: the SMS already left Telnyx, and
+    // reporting failure here would release a slot for a send that happened.
+    try {
+      await supabase.from("sms_outbound_log").insert({
+        business_id: opts.businessId,
+        to_e164: caller,
+        from_e164: sentFrom,
+        body: autotextBody,
+        source: "missed_call_autotext",
+        run_id: null,
+        flow_id: null,
+        telnyx_message_id: mid.length > 0 ? mid : null,
+        channel: "sms"
+      });
+    } catch {
+      // History is best-effort. See the comment above.
     }
     return { status: "sent", ...(mid ? { telnyxMessageId: mid } : {}) };
   } catch (err) {
