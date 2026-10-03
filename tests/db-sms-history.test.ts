@@ -22,6 +22,8 @@ import {
   inboundTextFromPayload,
   listConversationsForBusiness,
   listMessagesForCustomer,
+  listMessagesForCustomerPage,
+  SMS_THREAD_PAGE_SIZE,
   softDeleteSmsConversation
 } from "@/lib/db/sms-history";
 import { softDeleteContentRows } from "@/lib/residency/row-delete";
@@ -30,6 +32,7 @@ type Chain = {
   select: ReturnType<typeof vi.fn>;
   eq: ReturnType<typeof vi.fn>;
   is: ReturnType<typeof vi.fn>;
+  lt: ReturnType<typeof vi.fn>;
   order: ReturnType<typeof vi.fn>;
   limit: ReturnType<typeof vi.fn>;
 };
@@ -39,6 +42,7 @@ function chain(): Chain {
     select: vi.fn(() => c),
     eq: vi.fn(() => c),
     is: vi.fn(() => c),
+    lt: vi.fn(() => c),
     order: vi.fn(() => c),
     limit: vi.fn()
   };
@@ -1167,6 +1171,110 @@ describe("listMessagesForCustomer", () => {
     // After expansion the 12-message chronological list ends with
     // t0,r0,t1,r1,...,t5,r5. Slice(-3) → r4, t5, r5.
     expect(result.map((m) => m.content)).toEqual(["r4", "t5", "r5"]);
+  });
+
+  it("pages a thread longer than 100 messages instead of dropping the older ones", async () => {
+    const phone = "+15551111111";
+    const total = SMS_THREAD_PAGE_SIZE + 1;
+    const rows = Array.from({ length: total }, (_, i) => ({
+      id: `ob-${i}`,
+      business_id: "biz",
+      to_e164: phone,
+      from_e164: "+16025550000",
+      body: `body-${i}`,
+      source: i === 0 ? "voice_owner_summary" : "owner_notify",
+      run_id: null,
+      flow_id: null,
+      telnyx_message_id: null,
+      channel: "sms",
+      // i = 0 is the oldest. Distinct timestamps so the cursor does not tie.
+      created_at: new Date(Date.UTC(2026, 9, 1, 0, 0, i)).toISOString()
+    }));
+
+    function serve(table: string) {
+      const filters: Array<[string, string]> = [];
+      let before: string | null = null;
+      const chain = {
+        select: () => chain,
+        eq: (col: string, val: string) => {
+          filters.push([col, val]);
+          return chain;
+        },
+        is: () => chain,
+        lt: (col: string, val: string) => {
+          if (col === "created_at") before = val;
+          return chain;
+        },
+        order: () => chain,
+        limit: async (n: number) => {
+          if (table !== "sms_outbound_log") return { data: [], error: null };
+          let out = rows.filter((row) =>
+            filters.every(([col, val]) => (row as unknown as Record<string, string>)[col] === val)
+          );
+          if (before) out = out.filter((row) => row.created_at < before!);
+          out.sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0));
+          return { data: out.slice(0, n), error: null };
+        }
+      };
+      return chain;
+    }
+
+    const db = { from: (table: string) => serve(table) };
+    const first = await listMessagesForCustomerPage(
+      "biz",
+      phone,
+      { limit: SMS_THREAD_PAGE_SIZE },
+      db as never
+    );
+    expect(first.hasMore).toBe(true);
+    expect(first.messages).toHaveLength(SMS_THREAD_PAGE_SIZE);
+    // Newest page: bodies 1..100, not the oldest body-0.
+    expect(first.messages[0]?.content).toBe("body-1");
+    expect(first.messages.at(-1)?.content).toBe(`body-${total - 1}`);
+    expect(first.messages.some((m) => m.content === "body-0")).toBe(false);
+
+    const cursor = first.messages[0]!.timestamp;
+    const second = await listMessagesForCustomerPage(
+      "biz",
+      phone,
+      { limit: SMS_THREAD_PAGE_SIZE, before: cursor },
+      db as never
+    );
+    expect(second.hasMore).toBe(false);
+    expect(second.messages.map((m) => m.content)).toEqual(["body-0"]);
+    expect(second.messages[0]?.source).toBe("voice_owner_summary");
+  });
+
+  it("drops a reply whose timestamp is not older than the cursor", async () => {
+    const phone = "+15551111111";
+    const before = "2026-05-05T00:00:10.000Z";
+    const c = chain();
+    c.limit.mockResolvedValue({
+      data: [
+        {
+          id: "j1",
+          business_id: "biz",
+          payload: envelope({ from: { phone_number: phone }, text: "older inbound" }),
+          status: "done",
+          assistant_reply_text: "reply at the cursor",
+          rowboat_reply_cached: null,
+          telnyx_outbound_message_id: null,
+          last_error: null,
+          created_at: "2026-05-05T00:00:00.000Z",
+          updated_at: before
+        }
+      ],
+      error: null
+    });
+    const page = await listMessagesForCustomerPage(
+      "biz",
+      phone,
+      { limit: 10, before },
+      makeDb(c) as never
+    );
+    expect(page.messages.map((m) => m.content)).toEqual(["older inbound"]);
+    expect(page.hasMore).toBe(false);
+    expect(c.lt).toHaveBeenCalledWith("created_at", before);
   });
 });
 

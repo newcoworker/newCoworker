@@ -199,7 +199,7 @@ describe("splitChatBlocks", () => {
 const CHAT_BUBBLE_FILES = [
   "src/components/dashboard/companion/CompanionPanel.tsx",
   "src/components/dashboard/DashboardChat.tsx",
-  "src/app/dashboard/messages/[customerE164]/page.tsx",
+  "src/components/dashboard/SmsThreadHistory.tsx",
   "src/app/dashboard/calls/[callControlId]/page.tsx",
   "src/app/dashboard/webchat/[sessionId]/page.tsx",
   "src/app/admin/(protected)/[businessId]/webchat/[sessionId]/page.tsx",
