@@ -22,7 +22,9 @@ export const SMS_SOURCE_LABEL: Record<OutboundLogSource, string> = {
   mcp: "Claude connector",
   mcp_chatgpt: "ChatGPT app",
   dashboard_chat: "Assistant",
-  owner_alert: "Coworker · urgent alert"
+  owner_alert: "Coworker · urgent alert",
+  voice_bridge: "Coworker · call",
+  missed_call_autotext: "Missed-call text"
 };
 
 /**
