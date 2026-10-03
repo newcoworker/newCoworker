@@ -1,8 +1,9 @@
 /**
  * Owner-scoped SMS thread read endpoint.
  *
- * GET /api/dashboard/messages/:customerE164?businessId=<uuid>
- *   → { customerE164, messages } or 404 when no thread exists.
+ * GET /api/dashboard/messages/:customerE164?businessId=<uuid>&before=<iso>
+ *   → { customerE164, hasMore, messages } or 404 when no thread exists.
+ *   `before` asks for the next older page. An empty older page is 200.
  *
  * Auth: getAuthUser + requireBusinessRole(businessId, "operate_messages"). Non-admin callers cannot
  * read texts for another business. Admins (per existing dashboard-chat
@@ -25,7 +26,11 @@ import { z } from "zod";
 import { getAuthUser, requireBusinessRole } from "@/lib/auth";
 import { errorResponse, handleRouteError, successResponse } from "@/lib/api-response";
 import { rateLimit } from "@/lib/rate-limit";
-import { listMessagesForCustomer, softDeleteSmsConversation } from "@/lib/db/sms-history";
+import {
+  listMessagesForCustomerPage,
+  SMS_THREAD_PAGE_SIZE,
+  softDeleteSmsConversation
+} from "@/lib/db/sms-history";
 
 export const dynamic = "force-dynamic";
 
@@ -39,7 +44,12 @@ const paramsSchema = z.object({
 });
 
 const querySchema = z.object({
-  businessId: z.string().uuid()
+  businessId: z.string().uuid(),
+  // Cursor for the next older page. Absent on the first load.
+  before: z
+    .string()
+    .refine((value) => Number.isFinite(Date.parse(value)), "invalid before")
+    .optional()
 });
 
 export async function GET(
@@ -64,8 +74,10 @@ export async function GET(
     const { customerE164 } = paramsSchema.parse({ customerE164: decoded });
 
     const url = new URL(request.url);
-    const { businessId } = querySchema.parse({
-      businessId: url.searchParams.get("businessId") ?? ""
+    const beforeRaw = url.searchParams.get("before");
+    const { businessId, before } = querySchema.parse({
+      businessId: url.searchParams.get("businessId") ?? "",
+      ...(beforeRaw ? { before: beforeRaw } : {})
     });
 
     if (!user.isAdmin) await requireBusinessRole(businessId, "operate_messages");
@@ -78,23 +90,30 @@ export async function GET(
       return errorResponse("CONFLICT", "Too many requests, please slow down.", 429);
     }
 
-    const messages = await listMessagesForCustomer(businessId, customerE164, {
-      limit: 100
+    const page = await listMessagesForCustomerPage(businessId, customerE164, {
+      limit: SMS_THREAD_PAGE_SIZE,
+      ...(before ? { before } : {})
     });
-    if (messages.length === 0) {
+    // A cursor that walks past the start of the thread is an empty older
+    // page, not a missing conversation. 404 is only the first load.
+    if (page.messages.length === 0 && !before) {
       return errorResponse("NOT_FOUND", "No thread for this customer");
     }
 
     return successResponse({
       customerE164,
-      messages: messages.map((m) => ({
+      hasMore: page.hasMore,
+      messages: page.messages.map((m) => ({
         id: m.id,
         jobId: m.jobId,
         direction: m.direction,
         content: m.content,
         timestamp: m.timestamp,
         status: m.status,
-        lastError: m.lastError
+        lastError: m.lastError,
+        source: m.source ?? null,
+        channel: m.channel ?? "sms",
+        outboundLogId: m.outboundLogId ?? null
       }))
     });
   } catch (err) {
