@@ -1,8 +1,10 @@
 /**
  * Owner-scoped SMS thread read endpoint.
  *
- * GET /api/dashboard/messages/:customerE164?businessId=<uuid>
- *   → { customerE164, messages } or 404 when no thread exists.
+ * GET /api/dashboard/messages/:customerE164?businessId=<uuid>&before=<iso>
+ *   → { customerE164, messages, hasOlder } or 404 when no thread exists.
+ *   `before` loads the page of messages older than that instant. `hasOlder`
+ *   means another page exists behind the oldest message returned.
  *
  * Auth: getAuthUser + requireBusinessRole(businessId, "operate_messages"). Non-admin callers cannot
  * read texts for another business. Admins (per existing dashboard-chat
@@ -25,7 +27,12 @@ import { z } from "zod";
 import { getAuthUser, requireBusinessRole } from "@/lib/auth";
 import { errorResponse, handleRouteError, successResponse } from "@/lib/api-response";
 import { rateLimit } from "@/lib/rate-limit";
-import { listMessagesForCustomer, softDeleteSmsConversation } from "@/lib/db/sms-history";
+import {
+  listSmsThreadPage,
+  SMS_THREAD_PAGE_SIZE,
+  smsThreadBeforeCursor,
+  softDeleteSmsConversation
+} from "@/lib/db/sms-history";
 
 export const dynamic = "force-dynamic";
 
@@ -78,23 +85,28 @@ export async function GET(
       return errorResponse("CONFLICT", "Too many requests, please slow down.", 429);
     }
 
-    const messages = await listMessagesForCustomer(businessId, customerE164, {
-      limit: 100
+    const before = smsThreadBeforeCursor(url.searchParams.get("before"));
+    const page = await listSmsThreadPage(businessId, customerE164, {
+      limit: SMS_THREAD_PAGE_SIZE,
+      before
     });
-    if (messages.length === 0) {
+    if (page.messages.length === 0 && !before) {
       return errorResponse("NOT_FOUND", "No thread for this customer");
     }
 
     return successResponse({
       customerE164,
-      messages: messages.map((m) => ({
+      hasOlder: page.hasOlder,
+      messages: page.messages.map((m) => ({
         id: m.id,
         jobId: m.jobId,
         direction: m.direction,
         content: m.content,
         timestamp: m.timestamp,
         status: m.status,
-        lastError: m.lastError
+        lastError: m.lastError,
+        ...(m.source ? { source: m.source } : {}),
+        ...(m.channel ? { channel: m.channel } : {})
       }))
     });
   } catch (err) {
