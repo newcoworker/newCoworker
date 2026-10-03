@@ -16,7 +16,11 @@ import { resolveDashboardOwnerEmail } from "@/lib/admin/view-as";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { Card } from "@/components/ui/Card";
 import { ChatMarkdown, CHAT_TEXT_WRAP_CLASS } from "@/components/ui/ChatMarkdown";
-import { listMessagesForCustomer } from "@/lib/db/sms-history";
+import {
+  listSmsThreadPage,
+  SMS_THREAD_PAGE_SIZE,
+  smsThreadBeforeCursor
+} from "@/lib/db/sms-history";
 import { mapSmsLinksByOutboundLogIds } from "@/lib/db/sms-links";
 import { TrackedLinksPanel } from "@/components/dashboard/TrackedLinksPanel";
 import { rcsChannelActiveForBusiness } from "@/lib/telnyx/messaging";
@@ -39,12 +43,16 @@ export const dynamic = "force-dynamic";
 const e164Schema = z.string().regex(/^(\+[1-9]\d{6,15}|\d{3,8})$/);
 
 export default async function SmsThreadPage({
-  params
+  params,
+  searchParams
 }: {
   params: Promise<{ customerE164: string }>;
+  searchParams: Promise<{ before?: string }>;
 }) {
   const t = await getTranslations("dashboard.pages");
   const { customerE164: rawSegment } = await params;
+  const { before: beforeRaw } = await searchParams;
+  const before = smsThreadBeforeCursor(beforeRaw);
   // Next has already URL-decoded the segment, but defend against
   // double-encoding bugs upstream by re-decoding any residual %2B etc.
   const decoded = (() => {
@@ -82,8 +90,11 @@ export default async function SmsThreadPage({
 
   // The four reads are independent, one parallel group instead of four
   // serial awaits (for residency tenants each is a tunnel round-trip).
-  const [messages, rcsEnabled, memory, contactMap, contactLanguage] = await Promise.all([
-    listMessagesForCustomer(business.id, customerE164, { limit: 100 }),
+  const [threadPage, rcsEnabled, memory, contactMap, contactLanguage] = await Promise.all([
+    listSmsThreadPage(business.id, customerE164, {
+      limit: SMS_THREAD_PAGE_SIZE,
+      before
+    }),
     rcsChannelActiveForBusiness(db, business.id),
     getCustomerMemory(business.id, customerE164).catch(() => null),
     resolveContactNames(business.id, [customerE164]).catch(
@@ -94,7 +105,14 @@ export default async function SmsThreadPage({
       language_source: null
     }))
   ]);
-  if (messages.length === 0) notFound();
+  const messages = threadPage.messages;
+  if (messages.length === 0) {
+    // A cursor past the start of the thread is not an empty contact.
+    if (before) redirect(`/dashboard/messages/${encodeURIComponent(customerE164)}`);
+    notFound();
+  }
+  const oldest = messages[0]?.timestamp;
+  const threadPath = `/dashboard/messages/${encodeURIComponent(customerE164)}`;
   // HIPAA 164.312(b): this workforce member read this contact's message
   // thread. After the notFound so the trail records threads actually shown.
   const phiCtx = await phiAccessRequestContext();
@@ -193,11 +211,33 @@ export default async function SmsThreadPage({
 
       <Card padding="md">
         <ConversationScroll
-          key={customerE164}
+          key={`${customerE164}:${before ?? "latest"}`}
           maxHeightClass="max-h-[60vh]"
-          anchorBottom
+          anchorBottom={!before}
           className="pr-1"
         >
+        {before || threadPage.hasOlder ? (
+          <div className="mb-4 flex items-center justify-between gap-3 text-xs">
+            {before ? (
+              <Link
+                href={threadPath}
+                className="text-parchment/60 hover:text-parchment transition-colors"
+              >
+                {t("smsThreadLatest")}
+              </Link>
+            ) : (
+              <span />
+            )}
+            {threadPage.hasOlder && oldest ? (
+              <Link
+                href={`${threadPath}?before=${encodeURIComponent(oldest)}`}
+                className="text-parchment/60 hover:text-parchment transition-colors"
+              >
+                {t("smsThreadEarlier")}
+              </Link>
+            ) : null}
+          </div>
+        ) : null}
         <ul className="space-y-4">
           {messages.map((m) => {
             const isInbound = m.direction === "inbound";
