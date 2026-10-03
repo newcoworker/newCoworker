@@ -1,5 +1,11 @@
 #!/usr/bin/env tsx
 /**
+ * Older voice-bridge redeploy. The fleet path is `debug/redeploy-voice-bridge.ts`
+ * (`--all`, `--dry-run`, mid-call skip). This file still asks each box to
+ * `git fetch` over https, and the boxes have no GitHub credentials. A failed
+ * fetch here is a bare command under `set -e`, so it exits instead of building
+ * the old tree, but it cannot ship a current bridge. Use the debug script.
+ *
  * Targeted voice-bridge redeploy across every per-tenant VPS.
  *
  * Why this exists:

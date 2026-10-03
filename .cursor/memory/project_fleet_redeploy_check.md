@@ -5,7 +5,7 @@ metadata:
   node_type: memory
   type: project
   originSessionId: 362dcc28-eb3a-4e93-bea8-1bd62ac9eec4
-  modified: 2026-08-28T17:35:12.613Z
+  modified: 2026-10-03T22:30:00.000Z
 ---
 
 A merged `vps/` change is not live until the fleet redeploys, and the tracker
@@ -16,10 +16,13 @@ directly instead of reasoning from merge dates:
 tsx debug/vps-exec.ts <businessId> "cd /opt/newcoworker-repo && git log --oneline -1"
 ```
 
-`/opt/newcoworker-repo` HEAD is the main commit the box was last deployed from,
-so **everything merged at or before that commit is live and everything after is
-not**. Confirm a specific change with a grep for one of its new identifiers in
-the deployed tree, for example
+`/opt/newcoworker-repo` HEAD is the main commit the box was last *fully*
+deployed from (chat-worker rollout and `deploy-client.sh` still fetch there),
+so a chat-worker change merged at or before that commit is live and everything
+after is not. It is **not** the voice-bridge version. Since the voice-bridge
+redeploy stopped fetching on the box, that script packs `vps/voice-bridge` from
+the runner's checkout and the box repo does not move. Read the commit the
+script prints (`source <ref> @ <sha>`), or grep the deployed tree, for example
 `grep -c translatorTierAllowed /opt/voice-bridge/src/index.ts`.
 
 `vps-exec.ts` runs as root on a live box, so keep the command read-only.
@@ -76,3 +79,27 @@ key.private_key_pem, command, timeoutMs}`. Wrong field names fail with
 needs the token passed explicitly or every box reports `401 Unauthenticated`.
 
 Related: [[zapier-publish-state]], [[pipe-exit-code-masks-failures]].
+
+## Voice-bridge redeploy does not fetch on the box (2026-10-03)
+
+`debug/redeploy-voice-bridge.ts` is the fleet path (`--all`, `--dry-run`,
+mid-call skip). It used to run `git fetch && git reset` on each box, then
+rsync `/opt/newcoworker-repo/vps/voice-bridge` into `/opt/voice-bridge`. The
+https remote has no credentials, so fetch died with `could not read Username
+for 'https://github.com'`. `set -e` does **not** abort when the failing
+command is not the last one in an `&&` list, so the script continued and
+built the tree already on the box. A healthy old image exited 0.
+
+The script now packs `vps/voice-bridge` from the runner's checkout of `--ref`
+(default `origin/main`) and sends that tar over SSH stdin. The box does not
+run git. A ref the runner does not have fails before SSH. It does not fetch
+on the runner either: fetch there yourself if you want a newer main.
+Uncommitted edits in the working tree are warned about and not shipped.
+
+`scripts/redeploy-voice-bridge.ts` is the older helper. Its fetch is a bare
+command under `set -e`, so the same auth error fails closed, but the box is
+still the git client. Do not use it for a fleet roll.
+
+`debug/_shared.ts` `UPDATE_WORKER_REMOTE` and `debug/redeploy-aiflow-render.ts`
+still use the `fetch && reset` pattern. That is a different container. Same
+`set -e` hole if their fetch fails.
