@@ -8,6 +8,7 @@ import { ConversationScroll } from "@/components/dashboard/ConversationScroll";
 import { LocalDateTime } from "@/components/dashboard/LocalDateTime";
 import { TrackedLinksPanel } from "@/components/dashboard/TrackedLinksPanel";
 import { smsSourceLabel } from "@/components/dashboard/sms-source-label";
+import { mergeSmsThreadServerPage } from "@/components/dashboard/sms-thread-history-merge";
 import type { SmsLinkView } from "@/lib/db/sms-links";
 
 export type SmsThreadBubble = {
@@ -42,6 +43,11 @@ function useHistory(): HistoryState {
  * Holds the thread the server rendered plus any older pages the owner
  * loads. The count and the bubble list share this state so "N messages"
  * grows as earlier pages arrive instead of staying stuck on the first page.
+ *
+ * A send calls router.refresh(), which passes a new initialMessages. useState
+ * would ignore that, so the new reply would never show. When the server page
+ * changes we merge it in during render (same pattern as Sidebar's pathname
+ * reset) and keep any earlier pages already loaded.
  */
 export function SmsThreadHistory({
   businessId,
@@ -59,12 +65,26 @@ export function SmsThreadHistory({
   const t = useTranslations("dashboard.pages");
   const [messages, setMessages] = useState(initialMessages);
   const [hasMore, setHasMore] = useState(initialHasMore);
+  const [seenPage, setSeenPage] = useState(initialMessages);
+  const [seenHasMore, setSeenHasMore] = useState(initialHasMore);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  let viewMessages = messages;
+  let viewHasMore = hasMore;
+  if (seenPage !== initialMessages || seenHasMore !== initialHasMore) {
+    const merged = mergeSmsThreadServerPage(messages, hasMore, initialMessages, initialHasMore);
+    viewMessages = merged.messages;
+    viewHasMore = merged.hasMore;
+    setSeenPage(initialMessages);
+    setSeenHasMore(initialHasMore);
+    setMessages(merged.messages);
+    setHasMore(merged.hasMore);
+  }
+
   async function loadEarlier() {
-    const oldest = messages[0];
-    if (!oldest || loading || !hasMore) return;
+    const oldest = viewMessages[0];
+    if (!oldest || loading || !viewHasMore) return;
     setLoading(true);
     setError(null);
     try {
@@ -99,7 +119,13 @@ export function SmsThreadHistory({
 
   return (
     <HistoryContext.Provider
-      value={{ messages, hasMore, loading, error, loadEarlier: () => void loadEarlier() }}
+      value={{
+        messages: viewMessages,
+        hasMore: viewHasMore,
+        loading,
+        error,
+        loadEarlier: () => void loadEarlier()
+      }}
     >
       {children}
     </HistoryContext.Provider>
