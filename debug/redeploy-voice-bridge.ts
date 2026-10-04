@@ -1,6 +1,5 @@
 /**
- * Voice-bridge-only redeploy of the per-tenant media bridge to the latest
- * `origin/main`.
+ * Voice-bridge-only redeploy of the per-tenant media bridge.
  *
  * WHY a dedicated script instead of `scripts/redeploy-deploy-client.ts`:
  * the full deploy-client run rewrites the bridge's `.env` from the caller's
@@ -9,12 +8,24 @@
  * Rowboat + chat-worker + aiflow-render. Our local `.env` does not carry every
  * per-tenant bridge secret, so a full redeploy could blank them and needlessly
  * bounce the whole stack. This script instead:
- *   - refreshes /opt/newcoworker-repo to origin/main,
- *   - rsyncs ONLY vps/voice-bridge → /opt/voice-bridge (excluding .env), so the
- *     existing STREAM_URL_SIGNING_SECRET / SUPABASE_* / etc. are preserved,
+ *   - packs vps/voice-bridge from THIS runner's checkout of the intended ref
+ *     (default origin/main, override with --ref),
+ *   - copies that archive onto the box over SSH stdin and rsyncs it into
+ *     /opt/voice-bridge (excluding .env, node_modules, dist), so the existing
+ *     STREAM_URL_SIGNING_SECRET / SUPABASE_* / etc. are preserved,
  *   - verifies the contacts-aware bridge code landed (reads the unified
  *     `contacts` table, not the retired `customer_memories`), and
  *   - rebuilds ONLY the voice-bridge container, then health-checks :8090.
+ *
+ * The box is not a git client for this deploy. It does not fetch, and it does
+ * not need a GitHub login. The old remote script fetched origin main on the
+ * box and then rsynced that checkout. The https remote has no credentials, so
+ * fetch failed with "could not read Username for 'https://github.com'". That
+ * fetch was not the last command in an `&&` list, and `set -e` does not abort
+ * on that failure, so the script kept going and built whatever tree was
+ * already on the box. A ref this runner does not actually have is now a hard
+ * error before any SSH. Fetch on the runner yourself if you want a newer
+ * main: this script will not fetch, and it will not fall back to the box.
  *
  * This is the redeploy that retires the `customer_memories` compatibility view's
  * job for the bridge: once it runs, the live bridge reads/writes `contacts`
@@ -26,6 +37,7 @@
  *   tsx debug/redeploy-voice-bridge.ts --all                 # every tenant, sequential
  *   tsx debug/redeploy-voice-bridge.ts --all --dry-run       # list targets, do nothing
  *   tsx debug/redeploy-voice-bridge.ts --all --force         # redeploy even mid-call
+ *   tsx debug/redeploy-voice-bridge.ts --ref <sha-or-ref>    # a ref this checkout has
  *
  * `--all` is the fleet sweep. It deploys to each tenant's CURRENT box (the
  * newest unrotated key), because a re-provisioned tenant has several rows in
@@ -45,6 +57,14 @@
  * tenant exits 1, since it is still running the old bridge.
  */
 import { loadEnv, makeHostingerClient, resolveVpsIp } from "./_shared.ts";
+import {
+  buildVoiceBridgeRemoteScript,
+  resolveVoiceBridgeSource,
+  runGit,
+  voiceBridgeRefFromArgv,
+  voiceBridgeRepoRoot,
+  type VoiceBridgeSource
+} from "./voice-bridge-redeploy-source.ts";
 
 loadEnv();
 
@@ -60,59 +80,29 @@ function parseBusinessId(): string {
 }
 const BUSINESS_ID = parseBusinessId();
 
-// Bridge-only remote sequence. `set -euo pipefail` so a failed fetch/rsync/build
-// aborts instead of falsely reporting success. The `.env` exclusion is what
-// preserves the per-tenant bridge secrets the orchestrator wrote on provision.
-const REDEPLOY_BRIDGE_REMOTE = `
-set -euo pipefail
-REPO=/opt/newcoworker-repo
-DEST=/opt/voice-bridge
-echo "== refreshing repo =="
-git -C "$REPO" fetch --depth=1 origin main && git -C "$REPO" reset --hard FETCH_HEAD
-git -C "$REPO" log --oneline -1
-if [ ! -d "$REPO/vps/voice-bridge" ]; then
-  echo "ERROR: $REPO/vps/voice-bridge missing in repo" >&2
-  exit 1
-fi
-if [ ! -f "$DEST/.env" ]; then
-  echo "ERROR: $DEST/.env missing, this box never provisioned the voice-bridge. Aborting so we don't deploy the bridge without its secrets." >&2
-  exit 1
-fi
-echo "== rsync voice-bridge (preserve .env + node_modules + dist) =="
-rsync -a --delete --exclude .env --exclude node_modules --exclude dist "$REPO/vps/voice-bridge/" "$DEST/"
-echo "== verify contacts-aware bridge code landed =="
-if ! grep -q 'from("contacts")' "$DEST/src/index.ts"; then
-  echo "ERROR: bridge source does not read the unified contacts table, wrong/old code synced" >&2
-  exit 1
-fi
-echo "contacts-aware bridge code present"
-echo "== confirm bridge secrets preserved (redacted) =="
-grep -E '^STREAM_URL_SIGNING_SECRET=' "$DEST/.env" | sed 's/=.*/=<set>/' || echo "WARN: STREAM_URL_SIGNING_SECRET not set in $DEST/.env"
-echo "== rebuild voice-bridge container only =="
-cd "$DEST" && docker compose up -d --build --force-recreate
-sleep 5
-echo "== voice-bridge logs (tail) =="
-docker compose logs --no-color --tail 25 voice-bridge 2>&1 | tail -25
-echo "== voice-bridge health =="
-# Fail the redeploy (exit 1) if the bridge never serves 200, a swallowed probe
-# would contradict the "exit 0 on a clean rebuild, 1 otherwise" contract and let
-# a dead bridge look deployed. Retry across the container's start_period (~15s in
-# docker-compose.yml) so a slow warmup isn't a false negative.
-healthy=0
-for attempt in 1 2 3 4 5 6; do
-  if curl -fsS -m 5 http://127.0.0.1:8090/ >/dev/null; then
-    echo "health=ok (attempt $attempt)"
-    healthy=1
-    break
-  fi
-  echo "health not ready (attempt $attempt/6), retrying in 5s..."
-  sleep 5
-done
-if [ "$healthy" -ne 1 ]; then
-  echo "ERROR: voice-bridge never returned 200 on :8090 after rebuild" >&2
-  exit 1
-fi
-`;
+// Resolve the tree BEFORE any Hostinger or SSH call, including a dry-run.
+// A missing ref exits here so we never rsync the copy already on a box.
+let source: VoiceBridgeSource;
+try {
+  source = resolveVoiceBridgeSource(
+    voiceBridgeRefFromArgv(process.argv),
+    runGit(voiceBridgeRepoRoot())
+  );
+} catch (err) {
+  console.error(
+    `[redeploy-voice-bridge] ${err instanceof Error ? err.message : String(err)}`
+  );
+  process.exit(1);
+}
+console.log(
+  `[redeploy-voice-bridge] source ${source.ref} @ ${source.commit} (this runner's checkout; the box is not the git source)`
+);
+if (source.worktreeDiffers) {
+  console.warn(
+    `[redeploy-voice-bridge] WARN: vps/voice-bridge in the working tree differs from ${source.commit}. Shipping the committed tree at that ref.`
+  );
+}
+const remoteScript = buildVoiceBridgeRemoteScript(source);
 
 const { getActiveVpsSshKeyForBusiness, listActiveVpsSshKeys, newestKeyPerBusiness } =
   await import("../src/lib/db/vps-ssh-keys.ts");
@@ -227,6 +217,7 @@ async function redeployOne(key: NonNullable<KeyRow>): Promise<(typeof results)[n
 
   console.log(`\n========== ${businessId} (vps ${key.hostinger_vps_id} @ ${ip}) ==========`);
   console.log(`User     : ${key.ssh_username || "root"}`);
+  console.log(`Commit   : ${source.commit} (runner checkout, not a fetch on this box)`);
 
   if (DRY_RUN) {
     console.log("[dry-run] target resolved; not connecting.");
@@ -248,7 +239,8 @@ async function redeployOne(key: NonNullable<KeyRow>): Promise<(typeof results)[n
       host: ip,
       username: key.ssh_username || "root",
       privateKeyPem: key.private_key_pem,
-      command: REDEPLOY_BRIDGE_REMOTE,
+      command: "bash -s",
+      stdin: remoteScript,
       timeoutMs: 12 * 60 * 1000,
       onStdout: (c) => process.stdout.write(c),
       onStderr: (c) => process.stderr.write(c)
