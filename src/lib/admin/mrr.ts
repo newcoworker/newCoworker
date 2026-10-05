@@ -33,6 +33,13 @@
  * only, matching the coupon's own product scoping, and only while it actually
  * recurs (see `membershipDiscountReducesMrr`, which excludes a `once` discount
  * for the same reason the intro coupon is excluded).
+ *
+ * A SIGNUP PROMO is modeled too, from `promotion_redemptions` stamped onto
+ * `signup_promo` by the loader. Checkout applies that coupon in place of the
+ * intro coupon, and the subscription webhook cannot expand `discounts`, so
+ * the admin-discount mirror never sees it. The base is the list price (the
+ * monthly renewal rate, or the in-term contract rate), not the intro rate.
+ * A live mirror wins: attaching an admin discount detaches the promo.
  */
 
 import { getCommitmentMonths, getPeriodPricing } from "@/lib/plans/tier";
@@ -40,8 +47,15 @@ import type { BillingPeriod } from "@/lib/plans/tier";
 import { isCommitmentElapsed } from "@/lib/db/subscriptions";
 import {
   applyMembershipDiscountToCents,
+  hasMembershipDiscount,
+  toMembershipDiscountState,
   type MembershipDiscountState
 } from "@/lib/billing/membership-discount";
+import {
+  monthlyCentsAfterSignupPromo,
+  signupPromoCovers,
+  type SignupPromoInput
+} from "@/lib/billing/signup-promo";
 import {
   ENTERPRISE_UNIT_COSTS,
   HOSTING_MONTHLY_CENTS_BY_SIZE,
@@ -87,6 +101,11 @@ export type MrrSubscriptionInput = {
    * callers and fixtures that predate the feature stay valid; anything missing
    * reads as "no discount".
    */
+  /**
+   * Signup promo redeemed on this plan, stamped by `withSignupPromos`.
+   * Absent means "no promo" (callers and fixtures that predate the stamp).
+   */
+  signup_promo?: SignupPromoInput | null;
 } & Partial<MembershipDiscountState>;
 
 export type DayCurrentMrr = {
@@ -147,6 +166,48 @@ export function dayCurrentSubscriptionRateCents(
   return now.getTime() < introEndMs ? pricing.monthlyCents : pricing.renewalMonthlyCents;
 }
 
+/**
+ * Plan rate after a signup promo or a live admin discount.
+ *
+ * Admin discount first: it replaced the promo coupon on Stripe. Otherwise a
+ * promo that still covers `now` comes off the LIST price, because the promo
+ * replaced the intro coupon rather than stacking on it. A monthly promo that
+ * has already ended leaves the renewal rate, not the catalog intro rate,
+ * for the same reason. A term promo prices the prepaid contract only; once
+ * the commitment has elapsed, phase 2 is the renewal price and the coupon
+ * is not pinned to survive the schedule rewrite.
+ *
+ * Coverage ends at `renewal_at`, the checkout stamp for the invoice the
+ * promo priced. That stamp does not move when Stripe rolls the period, so a
+ * spent `once` coupon cannot keep discounting later cycles whose
+ * `stripe_current_period_end` is still in the future. When the stamp is
+ * missing, coverage falls back to redemption plus the commitment length.
+ */
+export function effectivePlanMonthlyCents(
+  sub: MrrSubscriptionInput & { tier: "starter" | "standard" },
+  now: Date
+): number {
+  const period: BillingPeriod = sub.billing_period ?? "monthly";
+  const catalog = dayCurrentSubscriptionRateCents(sub, now);
+  const discount = toMembershipDiscountState(sub);
+  if (hasMembershipDiscount(discount)) {
+    return applyMembershipDiscountToCents(catalog, sub, now);
+  }
+
+  const promo = sub.signup_promo ?? null;
+  if (!promo || promo.tier !== sub.tier || promo.billingPeriod !== period) return catalog;
+  if (period !== "monthly" && isCommitmentElapsed(sub, now)) return catalog;
+
+  const pricing = getPeriodPricing(sub.tier, period);
+  if (signupPromoCovers(promo, sub.tier, period, now, sub.renewal_at)) {
+    const base = period === "monthly" ? pricing.renewalMonthlyCents : pricing.monthlyCents;
+    return monthlyCentsAfterSignupPromo(base, promo, period);
+  }
+  // The promo replaced the intro coupon and its window has closed.
+  if (period === "monthly") return pricing.renewalMonthlyCents;
+  return catalog;
+}
+
 export function computeDayCurrentMrr(params: {
   subscriptions: MrrSubscriptionInput[];
   /** ACTIVE enterprise deals only (see listActiveEnterpriseDeals). */
@@ -179,12 +240,8 @@ export function computeDayCurrentMrr(params: {
     // The discount comes off the plan rate and nothing else: the coupon is
     // scoped to the plan product, so a discounted tenant still pays full
     // freight on their packs and surcharges, and so does this number.
-    const planRateCents = applyMembershipDiscountToCents(
-      dayCurrentSubscriptionRateCents(
-        sub as MrrSubscriptionInput & { tier: "starter" | "standard" },
-        now
-      ),
-      sub,
+    const planRateCents = effectivePlanMonthlyCents(
+      sub as MrrSubscriptionInput & { tier: "starter" | "standard" },
       now
     );
     const packCents = monthlyPackAddonCents(

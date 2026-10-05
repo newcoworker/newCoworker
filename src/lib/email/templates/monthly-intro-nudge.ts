@@ -16,6 +16,8 @@ import { formatPriceCents } from "@/lib/pricing";
 import type { AppLocale } from "@/i18n/routing";
 import { defaultLocale } from "@/i18n/routing";
 import { emailDate, emailMessagesForLocale, fmtEmail } from "@/lib/i18n/email-copy";
+import type { MembershipDiscountState } from "@/lib/billing/membership-discount";
+import { introNudgeRates, type SignupPromoInput } from "@/lib/billing/signup-promo";
 
 export type MonthlyIntroNudgeInput = {
   tier: Exclude<PlanTier, "enterprise">;
@@ -26,6 +28,15 @@ export type MonthlyIntroNudgeInput = {
   siteUrl: string;
   timeZone?: string;
   locale?: AppLocale;
+  /**
+   * Signup promo and admin discount, when the sweep has them. Absent means
+   * catalog rates (full price, or the ordinary intro). `now` is required
+   * alongside them so this file never reads the clock itself.
+   */
+  promo?: SignupPromoInput | null;
+  discount?: Partial<MembershipDiscountState> | null;
+  now?: Date;
+  periodStartAt?: string | null;
 };
 
 export type MonthlyIntroNudgeEmail = {
@@ -39,7 +50,17 @@ export function ratePerMonthDisplay(cents: number): string {
   return `${formatPriceCents(cents)}/mo`;
 }
 
-export function monthlyIntroNudgeAmounts(tier: Exclude<PlanTier, "enterprise">): {
+export function monthlyIntroNudgeAmounts(
+  tier: Exclude<PlanTier, "enterprise">,
+  quote?: {
+    promo?: SignupPromoInput | null;
+    discount?: Partial<MembershipDiscountState> | null;
+    now: Date;
+    nextInvoiceAt: Date;
+    periodStartAt?: string | null;
+    periodEndAt?: string | null;
+  }
+): {
   introRate: string;
   renewalRate: string;
   biennialRate: string;
@@ -50,9 +71,21 @@ export function monthlyIntroNudgeAmounts(tier: Exclude<PlanTier, "enterprise">):
   const monthly = getPeriodPricing(tier, "monthly");
   const biennial = getPeriodPricing(tier, "biennial");
   const annual = getPeriodPricing(tier, "annual");
+  // Contract upsells stay at catalog: a new term does not inherit the coupon.
+  const quoted = quote
+    ? introNudgeRates({
+        tier,
+        promo: quote.promo ?? null,
+        discount: quote.discount,
+        now: quote.now,
+        nextInvoiceAt: quote.nextInvoiceAt,
+        periodStartAt: quote.periodStartAt ?? null,
+        periodEndAt: quote.periodEndAt ?? null
+      })
+    : { introCents: monthly.monthlyCents, renewalCents: monthly.renewalMonthlyCents };
   return {
-    introRate: ratePerMonthDisplay(monthly.monthlyCents),
-    renewalRate: ratePerMonthDisplay(monthly.renewalMonthlyCents),
+    introRate: ratePerMonthDisplay(quoted.introCents),
+    renewalRate: ratePerMonthDisplay(quoted.renewalCents),
     biennialRate: ratePerMonthDisplay(biennial.monthlyCents),
     biennialTotal: formatPriceCents(biennial.monthlyCents * getCommitmentMonths("biennial")),
     annualRate: ratePerMonthDisplay(annual.monthlyCents),
@@ -63,7 +96,19 @@ export function monthlyIntroNudgeAmounts(tier: Exclude<PlanTier, "enterprise">):
 export function buildMonthlyIntroNudgeEmail(input: MonthlyIntroNudgeInput): MonthlyIntroNudgeEmail {
   const locale = input.locale ?? defaultLocale;
   const copy = emailMessagesForLocale(locale).monthlyIntroNudge;
-  const amounts = monthlyIntroNudgeAmounts(input.tier);
+  const amounts = monthlyIntroNudgeAmounts(
+    input.tier,
+    input.now
+      ? {
+          promo: input.promo,
+          discount: input.discount,
+          now: input.now,
+          nextInvoiceAt: new Date(input.periodEndAt),
+          periodStartAt: input.periodStartAt,
+          periodEndAt: input.periodEndAt
+        }
+      : undefined
+  );
   const date = emailDate(new Date(input.periodEndAt), locale, input.timeZone);
   const normalizedSite = input.siteUrl.replace(/\/$/, "");
   const billingUrl = `${normalizedSite}/dashboard/billing`;

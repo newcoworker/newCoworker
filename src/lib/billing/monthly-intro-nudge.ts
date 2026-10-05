@@ -15,6 +15,8 @@ import { buildMonthlyIntroNudgeEmail } from "@/lib/email/templates/monthly-intro
 import { resolveOwnerUiLocaleForEmail } from "@/lib/i18n/owner-locale";
 import type { PlanTier } from "@/lib/plans/tier";
 import { logger } from "@/lib/logger";
+import type { MembershipDiscountState } from "@/lib/billing/membership-discount";
+import { withSignupPromos, type SignupPromoInput } from "@/lib/billing/signup-promo";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -56,12 +58,15 @@ export type MonthlyIntroNudgeCandidate = {
   created_at: string;
   monthly_intro_nudge_sent_at: string | null;
   monthly_intro_ends_at: string | null;
-};
+  signup_promo?: SignupPromoInput | null;
+} & Partial<MembershipDiscountState>;
 
 const COLUMNS =
   "id,business_id,tier,status,billing_period,cancel_at_period_end,billing_paused," +
   "stripe_current_period_start,stripe_current_period_end,created_at,monthly_intro_nudge_sent_at," +
-  "monthly_intro_ends_at";
+  "monthly_intro_ends_at,discount_coupon_id,discount_name,discount_percent_off," +
+  "discount_amount_off_cents,discount_duration,discount_duration_in_months," +
+  "discount_started_at,discount_ends_at";
 
 export type MonthlyIntroNudgeSweepDeps = {
   client?: SupabaseClient;
@@ -247,16 +252,18 @@ export async function sweepMonthlyIntroNudges(
     errors: []
   };
 
-  const rows = await loadCandidates(db, now);
-  result.scanned = rows.length;
+  const loaded = await loadCandidates(db, now);
+  result.scanned = loaded.length;
 
   if (!apiKey) {
     logger.warn("monthly-intro-nudge: RESEND_API_KEY missing; skipping sends", {
-      scanned: rows.length
+      scanned: loaded.length
     });
-    result.skipped = rows.length;
+    result.skipped = loaded.length;
     return result;
   }
+
+  const rows = await withSignupPromos(loaded, db);
 
   for (const row of rows) {
     try {
@@ -292,9 +299,13 @@ export async function sweepMonthlyIntroNudges(
       const email = buildMonthlyIntroNudgeEmail({
         tier: row.tier as "starter" | "standard",
         periodEndAt: row.stripe_current_period_end!,
+        periodStartAt: row.stripe_current_period_start,
         recipientEmail: toEmail,
         siteUrl,
-        locale
+        locale,
+        promo: row.signup_promo,
+        discount: row,
+        now
       });
       const messageId = await send(apiKey, toEmail, email.subject, {
         text: email.text,

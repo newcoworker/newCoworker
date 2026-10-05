@@ -16,6 +16,8 @@ import type { AppLocale } from "@/i18n/routing";
 import { defaultLocale } from "@/i18n/routing";
 import { emailDate, emailMessagesForLocale, fmtEmail } from "@/lib/i18n/email-copy";
 import { ratePerMonthDisplay } from "@/lib/email/templates/monthly-intro-nudge";
+import type { MembershipDiscountState } from "@/lib/billing/membership-discount";
+import { contractNudgeRates, type SignupPromoInput } from "@/lib/billing/signup-promo";
 
 export type ContractTermNudgeInput = {
   tier: Exclude<PlanTier, "enterprise">;
@@ -27,6 +29,11 @@ export type ContractTermNudgeInput = {
   siteUrl: string;
   timeZone?: string;
   locale?: AppLocale;
+  /** See MonthlyIntroNudgeInput. Absent means catalog rates. */
+  promo?: SignupPromoInput | null;
+  discount?: Partial<MembershipDiscountState> | null;
+  now?: Date;
+  periodStartAt?: string | null;
 };
 
 export type ContractTermNudgeEmail = {
@@ -37,38 +44,84 @@ export type ContractTermNudgeEmail = {
 
 export function contractTermNudgeAmounts(
   tier: Exclude<PlanTier, "enterprise">,
-  billingPeriod: Exclude<BillingPeriod, "monthly">
+  billingPeriod: Exclude<BillingPeriod, "monthly">,
+  quote?: {
+    promo?: SignupPromoInput | null;
+    discount?: Partial<MembershipDiscountState> | null;
+    now: Date;
+    nextInvoiceAt: Date;
+    periodStartAt?: string | null;
+    periodEndAt?: string | null;
+  }
 ): {
   term: string;
   contractRate: string;
   contractTotal: string;
   renewalRate: string;
+  /** What auto-renew locks in. Equals the contract rate when nothing discounts the next term. */
+  lockInRate: string;
+  lockInTotal: string;
 } {
   const termPricing = getPeriodPricing(tier, billingPeriod);
   const months = getCommitmentMonths(billingPeriod);
+  const listMonthly = termPricing.monthlyCents;
+  const listTotal = listMonthly * months;
+  // The TERM's renewal price, not the monthly plan's. contract_auto_renew
+  // = false means "roll to month-to-month at the renewal price" and
+  // /api/billing/auto-renew OFF re-creates the commitment schedule whose
+  // phase 2 is resolveRenewalPriceId(tier, billingPeriod). Reading
+  // getPeriodPricing(tier, "monthly") instead had the email quoting
+  // $279/mo to a biennial Standard tenant whose billing page, and whose
+  // Stripe schedule, both said $189/mo.
+  //
+  // #1021's monthly nudge legitimately uses the monthly plan's renewal
+  // rate, because a monthly plan really does roll to its own ongoing
+  // price. Reusing that shape here is what broke it.
+  const priced = quote
+    ? contractNudgeRates({
+        tier,
+        period: billingPeriod,
+        promo: quote.promo ?? null,
+        discount: quote.discount,
+        now: quote.now,
+        nextInvoiceAt: quote.nextInvoiceAt,
+        periodStartAt: quote.periodStartAt ?? null,
+        periodEndAt: quote.periodEndAt ?? null
+      })
+    : {
+        currentMonthlyCents: listMonthly,
+        currentTotalCents: listTotal,
+        renewalMonthlyCents: termPricing.renewalMonthlyCents,
+        lockInMonthlyCents: listMonthly,
+        lockInTotalCents: listTotal
+      };
   return {
     term: billingPeriod === "biennial" ? "24-month" : "12-month",
-    contractRate: ratePerMonthDisplay(termPricing.monthlyCents),
-    contractTotal: formatPriceCents(termPricing.monthlyCents * months),
-    // The TERM's renewal price, not the monthly plan's. contract_auto_renew
-    // = false means "roll to month-to-month at the renewal price" and
-    // /api/billing/auto-renew OFF re-creates the commitment schedule whose
-    // phase 2 is resolveRenewalPriceId(tier, billingPeriod). Reading
-    // getPeriodPricing(tier, "monthly") instead had the email quoting
-    // $279/mo to a biennial Standard tenant whose billing page, and whose
-    // Stripe schedule, both said $189/mo.
-    //
-    // #1021's monthly nudge legitimately uses the monthly plan's renewal
-    // rate, because a monthly plan really does roll to its own ongoing
-    // price. Reusing that shape here is what broke it.
-    renewalRate: ratePerMonthDisplay(termPricing.renewalMonthlyCents)
+    contractRate: ratePerMonthDisplay(priced.currentMonthlyCents),
+    contractTotal: formatPriceCents(priced.currentTotalCents),
+    renewalRate: ratePerMonthDisplay(priced.renewalMonthlyCents),
+    lockInRate: ratePerMonthDisplay(priced.lockInMonthlyCents),
+    lockInTotal: formatPriceCents(priced.lockInTotalCents)
   };
 }
 
 export function buildContractTermNudgeEmail(input: ContractTermNudgeInput): ContractTermNudgeEmail {
   const locale = input.locale ?? defaultLocale;
   const copy = emailMessagesForLocale(locale).contractTermNudge;
-  const amounts = contractTermNudgeAmounts(input.tier, input.billingPeriod);
+  const amounts = contractTermNudgeAmounts(
+    input.tier,
+    input.billingPeriod,
+    input.now
+      ? {
+          promo: input.promo,
+          discount: input.discount,
+          now: input.now,
+          nextInvoiceAt: new Date(input.periodEndAt),
+          periodStartAt: input.periodStartAt,
+          periodEndAt: input.periodEndAt
+        }
+      : undefined
+  );
   // Spanish uses the localized term label from the catalog.
   const term =
     locale === "es"
@@ -91,8 +144,8 @@ export function buildContractTermNudgeEmail(input: ContractTermNudgeInput): Cont
     }),
     fmtEmail(copy.line3, {
       term,
-      contractRate: amounts.contractRate,
-      contractTotal: amounts.contractTotal
+      lockInRate: amounts.lockInRate,
+      lockInTotal: amounts.lockInTotal
     }),
     copy.line4
   ];
