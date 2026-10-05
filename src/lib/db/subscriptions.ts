@@ -67,10 +67,19 @@ export type SubscriptionRow = {
    * generates, and the subscription status stays `active` so service keeps
    * running. Written by /api/admin/billing-pause and by the
    * customer.subscription.updated webhook, both from the Stripe response.
+   *
+   * Since 2026-10-05 a pause also freezes bundled pack expiry and
+   * priority-support coverage, and pauses the priority-support subscription.
+   * See src/lib/billing/billing-pause-effects.ts.
    */
   billing_paused: boolean;
   /** Mirror of `pause_collection.resumes_at`; null = paused until resumed. */
   billing_pause_resumes_at: string | null;
+  /**
+   * When the current pause began (§20261005160853). Null while collection is
+   * running. Thaw adds this interval back onto frozen entitlements.
+   */
+  billing_paused_at: string | null;
   /**
    * Mirror of the Stripe discount attached to this LIVE subscription
    * (§20260826042127_admin_membership_discount), applied by an operator on
@@ -588,6 +597,7 @@ export async function updateSubscription(
       | "contract_auto_renew"
       | "billing_paused"
       | "billing_pause_resumes_at"
+      | "billing_paused_at"
       | "monthly_intro_ends_at"
       | "discount_coupon_id"
       | "discount_name"

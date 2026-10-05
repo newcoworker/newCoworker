@@ -10,6 +10,9 @@
  * keep running. The tenant sees no cancellation email and nothing enters the
  * grace window.
  *
+ * The same pause is applied to add-on subscriptions (priority support), and
+ * bundled pack expiry plus priority-support coverage are frozen until resume.
+ *
  * Guards: the subscription must exist, be `active`, and be Stripe-linked. A
  * Stripe-less row (admin-created enterprise, skip-payment, internal pilot) has
  * no collection to pause, and pretending otherwise would leave the mirror
@@ -25,8 +28,13 @@ import { getStripe } from "@/lib/stripe/client";
 import {
   buildPauseCollectionParams,
   buildResumeCollectionParams,
-  pauseStateFromStripeSubscription
+  pauseStateFromStripeSubscription,
+  type BillingPauseState
 } from "@/lib/billing/admin-billing-controls";
+import {
+  applyBillingPauseEffects,
+  pauseCollectionParamsFromState
+} from "@/lib/billing/billing-pause-effects";
 import { logAdminAction } from "@/lib/admin/audit";
 import { logger } from "@/lib/logger";
 
@@ -69,6 +77,11 @@ export async function POST(request: Request) {
       params = buildResumeCollectionParams();
     }
 
+    const previousPause: BillingPauseState = {
+      billing_paused: subscription.billing_paused === true,
+      billing_pause_resumes_at: subscription.billing_pause_resumes_at ?? null
+    };
+
     let updated;
     try {
       updated = await getStripe().subscriptions.update(
@@ -87,9 +100,47 @@ export async function POST(request: Request) {
     }
 
     // Mirror what Stripe actually returned rather than what we asked for, so
-    // the row can never claim a pause Stripe declined to apply.
+    // the row can never claim a pause Stripe declined to apply. Freeze or
+    // thaw entitlements and pause the add-on BEFORE the mirror write: a
+    // failure here leaves the row unchanged so a retry still sees the old
+    // state. If the add-on or the freeze fails, put the membership back so
+    // we do not leave the plan paused and priority support charging.
     const state = pauseStateFromStripeSubscription(updated);
-    await updateSubscription(subscription.id, state);
+    let effects: { billing_paused_at: string | null };
+    try {
+      effects = await applyBillingPauseEffects({
+        businessId: body.businessId,
+        wasPaused: previousPause.billing_paused,
+        previousPausedAt: subscription.billing_paused_at ?? null,
+        next: state,
+        now: new Date()
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      logger.error("admin.billing-pause: pause side effects failed", {
+        adminEmail: admin.email,
+        businessId: body.businessId,
+        action: body.action,
+        error: message
+      });
+      try {
+        await getStripe().subscriptions.update(
+          subscription.stripe_subscription_id,
+          pauseCollectionParamsFromState(previousPause)
+        );
+      } catch (revertErr) {
+        logger.error("admin.billing-pause: failed to revert membership after side-effect failure", {
+          adminEmail: admin.email,
+          businessId: body.businessId,
+          error: revertErr instanceof Error ? revertErr.message : String(revertErr)
+        });
+      }
+      return errorResponse("INTERNAL_SERVER_ERROR", message, 500);
+    }
+    await updateSubscription(subscription.id, {
+      ...state,
+      billing_paused_at: effects.billing_paused_at
+    });
 
     await logAdminAction({
       adminEmail: admin.email,

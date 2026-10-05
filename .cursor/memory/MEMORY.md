@@ -90,6 +90,7 @@ Project memory store. Read the linked file before acting; do not re-derive a kno
 - [An empty page reads as "nothing to do"](project_empty_page_reads_as_nothing_to_do.md) - locked-out portal renders 0 rows + 0 errors; leftover-only alerts go silent
 - [Load-state waits are once per document](project_playwright_load_state_once_per_document.md) - networkidle after a click is a NO-OP
 - [Priority support is a SECOND Stripe subscription](project_priority_support_second_stripe_subscription.md) - invoice.paid needs subscriptionKind gate
+- [Billing pause freezes everything](project_billing_pause_freezes_everything.md) - 2026-10-05: bundled inv_ grants and priority-support coverage freeze, the add-on subscription pauses; auto-reload still charges (2026-08-28)
 - [Plan change fires subscription.deleted while row looks active](project_change_plan_deleted_webhook_ordering.md) - guard on the replacement row
 - [Payment-failed auto-cancel race](project_payment_failed_cancel_race.md) - stamp payment_failed before Stripe cancel or cancel_reason races to NULL; Scar Fairy Sep 16 2026
 - [voice-bridge escapes root tsc](project_voice_bridge_excluded_from_root_tsc.md) - type errors pass CI, break the redeploy; run its own tsc

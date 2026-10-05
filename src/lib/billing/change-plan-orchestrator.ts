@@ -122,6 +122,7 @@ import {
 } from "@/lib/db/customer-profiles";
 import { isRefundExposureOpen } from "@/lib/vps/contract-coverage";
 import { logger } from "@/lib/logger";
+import { releaseBillingPauseIfHeld } from "@/lib/billing/billing-pause-effects";
 import {
   sendOpsVpsDeletionEmail,
   sendOpsPlanChangeEmail,
@@ -797,6 +798,15 @@ export async function runChangePlanFromCheckout(
     ...periodCache
   });
 
+  // The new membership is a new Stripe subscription, so it is not paused.
+  // Thaw anything the old pause was holding, or bundled packs stay open for
+  // the 100-year hold after the tenant is paying again.
+  await releaseBillingPauseIfHeld(oldSub.billing_paused === true, {
+    businessId,
+    pausedAt: oldSub.billing_paused_at ?? null,
+    now
+  });
+
   // Entitlement gates (external webhooks, Zapier/Make, public API) read
   // businesses.tier, not subscriptions.tier. Write it as soon as the new
   // sub row exists so a Standard → Starter change actually turns webhooks
@@ -1451,6 +1461,15 @@ export async function runResubscribeFromCheckout(
   // cancel the brand-new Stripe subscription so it doesn't auto-renew
   // forever for a tenant we'll never serve. Operator triage handles
   // any refund.
+  // Same as change-plan: the new Stripe subscription is not paused. Thaw
+  // before clearing the flag so a crash leaves grants expiring on their
+  // original clock (safe) rather than held open for 100 years.
+  await releaseBillingPauseIfHeld(oldSub.billing_paused === true, {
+    businessId,
+    pausedAt: oldSub.billing_paused_at ?? null,
+    now
+  });
+
   const writePatch = {
     status: "active" as const,
     stripe_customer_id: stripeCustomerId,
@@ -1473,6 +1492,7 @@ export async function runResubscribeFromCheckout(
     // subscription.updated for the new sub happens to overwrite it.
     billing_paused: false,
     billing_pause_resumes_at: null,
+    billing_paused_at: null,
     ...periodCache
   };
   const updated = await updateSubscriptionIfNotWiped(oldSub.id, writePatch);

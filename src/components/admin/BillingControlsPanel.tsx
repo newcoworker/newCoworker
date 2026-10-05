@@ -4,10 +4,13 @@
  * Admin billing levers for a live tenant: pause collection, and move the next
  * billing date.
  *
- * Pausing comps the tenant (Stripe voids the invoices it generates) without
- * touching service: the subscription stays active, the box keeps running, and
- * nothing enters the cancellation grace window. Moving the billing date pushes
- * the next charge out, which also restarts the tenant's monthly usage window.
+ * Pausing stops every subscription charge without stopping service. Stripe
+ * voids the plan invoice and the priority-support add-on. Bundled pack time
+ * and priority-support coverage freeze, then start again on resume. The
+ * subscription stays active, the box keeps running, and nothing enters the
+ * cancellation grace window. Pack auto-reload the tenant turned on still
+ * charges: that is their own top-up. Moving the billing date pushes the next
+ * charge out, which also restarts the tenant's monthly usage window.
  *
  * Both actions require a Stripe-backed active subscription; the parent card
  * hides the panel otherwise.
@@ -133,8 +136,10 @@ export function BillingControlsPanel({
         <h3 className="text-xs font-medium text-parchment/60">Billing pause</h3>
         {initialPaused ? (
           <p className="text-xs text-parchment/50">
-            Collection is paused: Stripe still issues invoices on schedule but voids them, so
-            this tenant is comped. Service is untouched.{" "}
+            Collection is paused. Stripe still issues invoices on schedule but voids them, so
+            the plan and add-ons such as priority support are not charged. Bundled pack time
+            is frozen until you resume. Service keeps running. Pack auto-reload this tenant
+            turned on still charges their card.{" "}
             {initialResumesAt ? (
               <>
                 Stripe resumes charging on{" "}
@@ -146,9 +151,10 @@ export function BillingControlsPanel({
           </p>
         ) : (
           <p className="text-xs text-parchment/50">
-            Pausing stops the charges without stopping the service: the subscription stays
-            active, the box keeps running, and nothing enters the cancellation grace window.
-            Invoices generated while paused are voided, so the tenant is comped for that time.
+            Pausing stops every subscription charge without stopping the service. The plan
+            and add-ons such as priority support are not billed, and bundled membership packs
+            do not expire while paused. The subscription stays active, the box keeps running,
+            and nothing enters the cancellation grace window.
           </p>
         )}
 
@@ -159,11 +165,10 @@ export function BillingControlsPanel({
         ) : pauseConfirming ? (
           <div className="space-y-2 rounded-lg border border-spark-orange/30 bg-spark-orange/5 p-3">
             <p className="text-xs text-parchment/70">
-              Pause collection on this tenant
-              {resumeOn ? ` until ${resumeOn}` : " until you resume it"}? They keep full service
-              and their plan is not charged. Pack auto-reloads the tenant enabled still charge
-              their card (their own top-up instruction); comp packs separately if the favor
-              should cover usage too.
+              Pause billing for this tenant
+              {resumeOn ? ` until ${resumeOn}` : " until you resume it"}? The plan and add-ons
+              such as priority support are not charged. Bundled pack time freezes. They keep
+              service. Pack auto-reloads they turned on still charge their card.
             </p>
             <div className="flex gap-2">
               <Button size="sm" onClick={() => submitPause("pause")} loading={pauseBusy}>

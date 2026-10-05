@@ -116,6 +116,7 @@ function makeSub(overrides: Partial<SubscriptionRow> = {}): SubscriptionRow {
     contract_auto_renew: false,
     billing_paused: false,
     billing_pause_resumes_at: null,
+    billing_paused_at: null,
     stripe_refund_id: null,
     refund_amount_cents: null,
     monthly_intro_nudge_sent_at: null,

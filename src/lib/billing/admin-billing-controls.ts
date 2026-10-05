@@ -15,6 +15,11 @@
  * tears a tenant down when the status becomes past_due/unpaid/paused, and a
  * comped tenant must never hit that path.
  *
+ * A pause freezes the rest of billing too (Brian, 2026-10-05): bundled pack
+ * expiry, priority-support coverage, and the priority-support subscription's
+ * own collection. That work lives in billing-pause-effects.ts. This module
+ * only shapes the Stripe payload.
+ *
  * NEXT BILLING DATE uses `trial_end`, which is Stripe's supported way to move
  * a subscription's next charge and re-anchor the cycle to it. Stripe only
  * accepts a future timestamp. The subscription reports `trialing` until the
