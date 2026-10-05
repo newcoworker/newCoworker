@@ -240,8 +240,9 @@ export async function GET(request: Request) {
     const matchedBy = decision.kind === "reconnect" ? decision.matchedBy : null;
 
     const metadata: Record<string, unknown> = {
-      // App-owned keys (the shared-calendar id and its ACL) must survive a
-      // reconnect, so start from what the row already had.
+      // App-owned keys (the shared-calendar id, its ACL, and extra busy
+      // calendar ids) must survive a reconnect, so start from what the row
+      // already had.
       ...(existing?.metadata ?? {}),
       // Coming FROM Nango, record the connection id being replaced.
       //

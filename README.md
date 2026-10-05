@@ -1508,9 +1508,14 @@ page.
   out-of-office events is inconsistent across account types, the Aug 2026
   report was the founder's own OOO day being offered to visitors, so
   `readGoogleOutOfOfficeBusy` reads them explicitly (`events.list` with
-  the server-side `eventTypes=outOfOffice` filter, primary + shared
-  calendar, business-local midnights for date-form events, `complete:
-  false` under-report contract on failure). Microsoft follows the same
+  the server-side `eventTypes=outOfOffice` filter, every calendar in the
+  free/busy set, business-local midnights for date-form events). A failed
+  out-of-office read on the primary calendar or the shared write calendar
+  marks the answer incomplete (`complete: false`). A failed out-of-office
+  read on an extra busy calendar does not: that calendar is often shared
+  as free/busy only, so listing events is forbidden while free/busy still
+  reports opaque spans. Running out of page budget still marks the answer
+  incomplete on every calendar. Microsoft follows the same
   convention via `showAs`: the calendarView paths already skipped
   free/workingElsewhere, and getSchedule items are now status-filtered the
   same way. The platform's OWN time-off mirror writes Busy events
@@ -1519,6 +1524,26 @@ page.
   transparent before, which is why the founder's marked-off days kept
   being offered. Pre-existing transparent mirrors are re-marked by
   `scripts/oneshot/opaque-time-off-mirrors.ts`.
+- **Extra Google calendars that block open times.** Google availability
+  always checks the connected account's primary calendar and the shared
+  booking calendar (where new bookings are written). It also checks
+  any ids in `workspace_oauth_connections.metadata.busy_calendar_ids`.
+  The public booking page, `calendar_find_slots`, and waitlist fill all
+  use `getWorkspaceBusyBlocks`, so they see the same busy set. There is
+  no "every calendar this account can see" switch: listing calendars
+  needs a Google scope outside the frozen verified set
+  (`src/lib/google/workspace-scopes.ts`), and adding one would reopen
+  OAuth verification. Owners paste a calendar id instead. Set it on
+  **Dashboard, Bookings**, "Calendars that block open times", or `PUT
+  /api/dashboard/booking-page/busy-calendars`. To block on a personal
+  calendar that is a different Google account: in Google Calendar, share
+  that calendar with the connected account (See only free/busy is enough
+  for ordinary Busy events; See all event details is required for
+  out-of-office events to block too), then add its id. A person's own
+  calendar id is their email address. A secondary calendar's id ends in
+  `group.calendar.google.com` (calendar settings, Integrate calendar).
+  Events marked Free do not block. Events marked Busy do. The write
+  calendar does not change.
 - Submission re-verifies the slot against live availability before the
   write; the dedupe ledger + attendee guard make the write idempotent, so a
   visitor race re-offers slots instead of double-booking.

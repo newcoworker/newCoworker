@@ -21,6 +21,12 @@ import {
   getSharedCalendar,
   mirrorBookingToSharedCalendar
 } from "@/lib/calendar-tools/shared-calendar";
+import {
+  freeBusyCalendarWarnings,
+  googleFreeBusyCalendarIds,
+  type FreeBusyCalendarEntry
+} from "@/lib/calendar-tools/busy-calendars";
+import { readGoogleBusyCalendarConfig } from "@/lib/calendar-tools/busy-calendar-store";
 import { createCalendlyBookingLink, findCalendlySlots } from "@/lib/calendar-tools/calendly";
 import { bookVagaroAppointment, findVagaroSlots } from "@/lib/calendar-tools/vagaro";
 import { bookAcuityAppointment, findAcuitySlots } from "@/lib/calendar-tools/acuity";
@@ -242,7 +248,7 @@ export function zonedMidnightUtc(isoDate: string, timeZone: string): Date {
 }
 
 type FreeBusyBody = {
-  calendars?: Record<string, { busy?: Array<{ start: string; end: string }> }>;
+  calendars?: Record<string, FreeBusyCalendarEntry>;
 };
 
 function parseOptionalDate(value: string | undefined, fallback: Date): Date {
@@ -436,24 +442,6 @@ export function computeFreeSlots(
   return slots;
 }
 
-/**
- * Raw busy blocks for a Google/Microsoft workspace connection across the
- * primary AND shared "NewCoworker" calendars, the exact fetch
- * findCalendarSlots always ran, extracted so the public booking page can
- * compute its own slot grid over the same free/busy truth. Returns null
- * when the Nango proxy yields nothing (treat as calendar_not_connected).
- *
- * Callers pass google/microsoft connections only (the resolver's vagaro /
- * calendly / caldav providers never reach this fetch).
- *
- * Both providers follow one convention (the founder's Aug 19 2026 call):
- * the Busy/Free flag decides what blocks, and a real out-of-office event
- * always blocks. Google freeBusy honors the flag by construction but its
- * out-of-office coverage is inconsistent, so readGoogleOutOfOfficeBusy
- * supplements it; Microsoft honors it through showAs / getSchedule status.
- * The platform's own time-off mirror writes Busy events on purpose (see
- * mirrorTimeOffEvent), so marked-off days block through this same read.
- */
 /**
  * True when a thrown proxy error carries a real HTTP status, i.e. the provider
  * answered and refused.
@@ -701,6 +689,33 @@ async function readGoogleOutOfOfficeBusy(
   return { busy, complete: false };
 }
 
+/**
+ * Raw busy blocks for a Google/Microsoft workspace connection.
+ *
+ * Google checks the connected account's primary calendar, the shared
+ * write calendar, and any extra busy calendars stored on the
+ * connection (`metadata.busy_calendar_ids`). Microsoft checks the mailbox
+ * schedule plus the shared calendar. Returns null when the proxy yields
+ * nothing (treat as calendar_not_connected).
+ *
+ * Callers pass google/microsoft connections only (the resolver's vagaro /
+ * calendly / caldav providers never reach this fetch).
+ *
+ * Both providers follow one convention (the founder's Aug 19 2026 call):
+ * the Busy/Free flag decides what blocks, and a real out-of-office event
+ * always blocks. Google freeBusy honors the flag by construction but its
+ * out-of-office coverage is inconsistent, so readGoogleOutOfOfficeBusy
+ * supplements it; Microsoft honors it through showAs / getSchedule status.
+ * The platform's own time-off mirror writes Busy events on purpose (see
+ * mirrorTimeOffEvent), so marked-off days block through this same read.
+ *
+ * An out-of-office read that fails on an EXTRA calendar does not mark the
+ * answer incomplete. That calendar is often shared as free/busy only, so
+ * events.list is forbidden while freeBusy still reports opaque spans.
+ * A failure on primary or the shared write calendar still marks the answer
+ * incomplete, and so does an out-of-office read that runs out of page
+ * budget on any calendar.
+ */
 export async function getWorkspaceBusyBlocks(
   businessId: string,
   conn: { provider: string; connectionId: string; providerConfigKey: string },
@@ -713,11 +728,27 @@ export async function getWorkspaceBusyBlocks(
 
   if (conn.provider === "google") {
     const link = { connectionId: conn.connectionId, providerConfigKey: conn.providerConfigKey };
-    const calendarIds = ["primary", ...(shared ? [shared.calendarId] : [])];
     // Date-form out-of-office events resolve at business-local midnights:
     // the day grid every consumer offers from is business-local, and "out
     // Friday" means THAT Friday wherever the calendar's zone setting sits.
-    const timeZone = await resolveToolTimezone(businessId, undefined);
+    const [timeZone, busyConfig] = await Promise.all([
+      resolveToolTimezone(businessId, undefined),
+      readGoogleBusyCalendarConfig(businessId, link)
+    ]);
+    const calendarIds = googleFreeBusyCalendarIds({
+      sharedCalendarId: shared?.calendarId ?? null,
+      extraCalendarIds: busyConfig.extraIds,
+      accountEmail: busyConfig.accountEmail
+    });
+    // Primary and the shared write calendar are the ones we can fully read.
+    // An extra calendar shared as free/busy only will refuse events.list.
+    const coreIds = new Set(
+      googleFreeBusyCalendarIds({
+        sharedCalendarId: shared?.calendarId ?? null,
+        extraCalendarIds: [],
+        accountEmail: null
+      }).map((id) => id.toLowerCase())
+    );
     // freeBusy and the per-calendar out-of-office reads are independent, and
     // a public page load sits behind this fetch, so they run concurrently.
     const [res, ...oooReads] = await Promise.all([
@@ -732,8 +763,10 @@ export async function getWorkspaceBusyBlocks(
       }),
       ...calendarIds.map(async (calendarId): Promise<WorkspaceBusyRead | null> => {
         // A failed out-of-office read must not take down the freeBusy answer
-        // it supplements. `complete: false` already says exactly what
-        // happened: every block returned is real, and more went unread.
+        // it supplements. On primary and the shared write calendar that
+        // failure is an under-report (`complete: false`). On an extra
+        // calendar it is often just a free/busy-only share, which cannot
+        // list events; the opaque blocks already came back from freeBusy.
         try {
           return await readGoogleOutOfOfficeBusy(
             businessId,
@@ -744,7 +777,7 @@ export async function getWorkspaceBusyBlocks(
             timeZone
           );
         } catch (err) {
-          logger.warn("google out-of-office read failed; busy list is an under-report", {
+          logger.warn("google out-of-office read failed", {
             businessId,
             calendarId,
             error: err instanceof Error ? err.message : String(err)
@@ -755,13 +788,28 @@ export async function getWorkspaceBusyBlocks(
     ]);
     if (!res) return null;
     const data = res.data as FreeBusyBody;
+    const warnings = freeBusyCalendarWarnings(data?.calendars, calendarIds);
+    if (warnings.length > 0) {
+      logger.warn("google freeBusy could not read some calendars", { businessId, warnings });
+    }
     const blocks = Object.values(data?.calendars ?? {}).flatMap((c) => c.busy ?? []);
     // freeBusy answers for every calendar in one response, with no paging.
+    // Only the busy array is consumed: Google omits Free/transparent events
+    // from it, so those events do not block.
     const busy = blocks.map((b) => ({ start: new Date(b.start), end: new Date(b.end) }));
     let complete = true;
-    for (const read of oooReads) {
+    for (let i = 0; i < oooReads.length; i += 1) {
+      const read = oooReads[i];
+      const calendarId = calendarIds[i];
       if (read === null) {
-        complete = false;
+        if (coreIds.has(calendarId.toLowerCase())) {
+          complete = false;
+        } else {
+          logger.warn("google out-of-office read skipped for an extra busy calendar", {
+            businessId,
+            calendarId
+          });
+        }
         continue;
       }
       busy.push(...read.busy);
