@@ -117,6 +117,12 @@ export async function resumeMigrationDeploy(
     `PROVISIONING_PROGRESS_TOKEN=${q(process.env.PROVISIONING_PROGRESS_TOKEN ?? "")}`
   ].join(" ");
 
+  // No deadlineMs on purpose. This resume only finishes an in-flight deploy
+  // and then records that cutover is still pending. It does not restore or
+  // tear down, so the migration path's 8-minute cutover reserve would
+  // shorten a deploy this path is trying to finish. Omitting deadlineMs
+  // keeps DEPLOY_CLIENT_DEADLINE_DEFAULT_MS (28 minutes), which still fits
+  // the watchdog route's 1800s maxDuration.
   const result = await runDetachedDeployClient({
     businessId: input.businessId,
     envVars,

@@ -553,9 +553,17 @@ describe("runChangePlanFromCheckout", () => {
       expect.objectContaining({
         businessId: "biz-1",
         tier: "starter",
-        ownerEmail: "owner@example.com"
+        ownerEmail: "owner@example.com",
+        // Same route clock as term-renewal: a timestamp, not a duration,
+        // taken before snapshot and backup so the deploy poll gets what
+        // is left of the 30-minute webhook budget.
+        deployBudgetStartedAtMs: expect.any(Number)
       })
     );
+    const budgetStartedAtMs = orchestrateProvisioningMock.mock.calls[0][0]
+      .deployBudgetStartedAtMs as number;
+    expect(budgetStartedAtMs).toBeGreaterThan(Date.now() - 60_000);
+    expect(budgetStartedAtMs).toBeLessThanOrEqual(Date.now());
     expect(restoreBusinessDataMock).toHaveBeenCalledWith(
       expect.objectContaining({ businessId: "biz-1", vpsHost: "10.0.0.2" })
     );
@@ -636,7 +644,17 @@ describe("runChangePlanFromCheckout", () => {
       deploySucceeded: false
     });
     await runChangePlanFromCheckout(starterMonthlySession(), "evt_deploy_fail");
+    // A deploy that returns is not a throw. Treat it like term-renewal:
+    // do not restore onto the half-deployed box, and do not activate the
+    // new Stripe subscription. Cancel that fresh sub so it cannot renew
+    // with no DB row, and leave the old box running.
+    expect(restoreBusinessDataMock).not.toHaveBeenCalled();
+    expect(createSubscriptionMock).not.toHaveBeenCalled();
+    expect(updateBusinessEntitlementTierMock).not.toHaveBeenCalled();
+    expect(stripeCancelMock).toHaveBeenCalledWith("sub_new", { prorate: false });
+    expect(decrementLifetimeSubscriptionCountMock).toHaveBeenCalledWith("prof-1");
     expect(releaseVpsToPoolMock).not.toHaveBeenCalled();
+    expect(hostingerStopVirtualMachineMock).not.toHaveBeenCalled();
 
     mockUnpinnedStandardBusiness();
     waitForVoiceBridgeHeartbeatMock.mockResolvedValueOnce({
@@ -2170,7 +2188,8 @@ describe("runResubscribeFromCheckout", () => {
       // Term-aware purchase: the resubscriber's annual contract funds a
       // 1-year Hostinger box instead of the pricier monthly SKU.
       billingPeriod: "annual",
-      ownerEmail: "owner@example.com"
+      ownerEmail: "owner@example.com",
+      deployBudgetStartedAtMs: expect.any(Number)
     });
     expect(restoreBusinessDataMock).toHaveBeenCalledWith({
       businessId: "biz-1",
@@ -2335,6 +2354,41 @@ describe("runResubscribeFromCheckout", () => {
     // customer charged forever for a subscription that delivered no
     // service. Cancel the fresh Stripe sub and roll back the lifetime
     // counter that was bumped before provisioning.
+    expect(stripeCancelMock).toHaveBeenCalledWith("sub_new", { prorate: false });
+    expect(decrementLifetimeSubscriptionCountMock).toHaveBeenCalledWith("prof-1");
+  });
+
+  it("refuses restore and activation when the new box deploy did not finish", async () => {
+    getSubscriptionMock.mockResolvedValue({
+      id: "sub-row-grace",
+      business_id: "biz-1",
+      customer_profile_id: "prof-1",
+      status: "canceled",
+      grace_ends_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+      wiped_at: null
+    });
+    orchestrateProvisioningMock.mockResolvedValueOnce({
+      vpsId: "2002",
+      tunnelUrl: "https://biz-1.example.com",
+      hostingerBillingSubscriptionId: "billing_new",
+      deploySucceeded: false
+    });
+
+    await runResubscribeFromCheckout(
+      makeSession({
+        metadata: {
+          businessId: "biz-1",
+          tier: "standard",
+          billingPeriod: "annual",
+          lifecycleAction: "resubscribe",
+          customerProfileId: "prof-1"
+        }
+      }),
+      "evt_resub_deploy_fail"
+    );
+
+    expect(restoreBusinessDataMock).not.toHaveBeenCalled();
+    expect(updateSubscriptionIfNotWipedMock).not.toHaveBeenCalled();
     expect(stripeCancelMock).toHaveBeenCalledWith("sub_new", { prorate: false });
     expect(decrementLifetimeSubscriptionCountMock).toHaveBeenCalledWith("prof-1");
   });
