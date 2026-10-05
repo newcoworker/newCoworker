@@ -13,7 +13,10 @@
 "use client";
 
 import { useState } from "react";
+import { useLocale, useTranslations } from "next-intl";
 import { Button } from "@/components/ui/Button";
+import { billingLifecycleErrorCatalogKey } from "@/lib/billing/cancel-copy";
+import { formatShortDate } from "@/lib/i18n/format";
 
 type Props = {
   graceEndsAt: string;
@@ -32,18 +35,6 @@ type Props = {
     | null;
 };
 
-function formatDate(iso: string): string {
-  try {
-    return new Date(iso).toLocaleDateString(undefined, {
-      year: "numeric",
-      month: "short",
-      day: "numeric"
-    });
-  } catch {
-    return iso;
-  }
-}
-
 function daysUntil(iso: string): number {
   try {
     const ms = new Date(iso).getTime() - Date.now();
@@ -53,17 +44,19 @@ function daysUntil(iso: string): number {
   }
 }
 
-function headline(reason: Props["reason"]): string {
-  if (reason === "payment_failed") return "Your last payment didn't go through, so your workspace is paused";
-  if (reason === "admin_force") return "Your account has been canceled";
-  return "Your subscription is canceled";
-}
-
 export function GraceBanner({ graceEndsAt, reason }: Props) {
+  const t = useTranslations("dashboard.planCard");
+  const locale = useLocale();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const days = daysUntil(graceEndsAt);
   const paymentFailed = reason === "payment_failed";
+  const headline =
+    reason === "payment_failed"
+      ? t("graceHeadlinePaymentFailed")
+      : reason === "admin_force"
+        ? t("graceHeadlineAdmin")
+        : t("graceHeadlineCanceled");
 
   async function handleResume() {
     setLoading(true);
@@ -79,13 +72,14 @@ export function GraceBanner({ graceEndsAt, reason }: Props) {
         | { ok: false; error: { message: string } }
         | null;
       if (!res.ok || !json || json.ok === false) {
-        setError(json && json.ok === false ? json.error.message : "Could not start checkout");
+        const serverMessage = json && json.ok === false ? json.error.message : "";
+        setError(t(billingLifecycleErrorCatalogKey(serverMessage) ?? "graceCheckoutFailed"));
         setLoading(false);
         return;
       }
       window.location.assign(json.data.checkoutUrl);
     } catch {
-      setError("Network error starting checkout");
+      setError(t("graceCheckoutNetworkError"));
       setLoading(false);
     }
   }
@@ -96,17 +90,18 @@ export function GraceBanner({ graceEndsAt, reason }: Props) {
       className="rounded-xl border border-spark-orange/40 bg-spark-orange/10 px-4 py-3 flex flex-col sm:flex-row sm:items-center gap-3"
     >
       <div className="flex-1">
-        <p className="text-sm font-semibold text-spark-orange">{headline(reason)}</p>
+        <p className="text-sm font-semibold text-spark-orange">{headline}</p>
         <p className="text-xs text-parchment/70 mt-1">
-          {paymentFailed
-            ? "Your last payment was declined. Resume opens checkout so you can update your card and pay. Access returns after the payment succeeds. "
-            : "Resume to cancel the wipe and bring your workspace back online. "}
-          Your data will be permanently wiped on{" "}
-          <span className="font-mono">{formatDate(graceEndsAt)}</span>
-          {days > 0 ? ` (${days} day${days === 1 ? "" : "s"} left).` : "."}
-          {paymentFailed
-            ? " Service may stop after that date if payment is not updated."
-            : ""}
+          {paymentFailed ? t("graceBodyPaymentFailed") : t("graceBodyResume")}{" "}
+          {t.rich("graceWipeOn", {
+            date: () => (
+              <span className="font-mono">
+                {formatShortDate(graceEndsAt, locale, graceEndsAt)}
+              </span>
+            )
+          })}
+          {days > 0 ? ` ${t("graceDaysLeft", { days })}` : "."}
+          {paymentFailed ? ` ${t("gracePaymentMayStop")}` : ""}
         </p>
         {error && (
           <p className="mt-2 text-xs text-spark-orange" role="alert">
@@ -120,7 +115,7 @@ export function GraceBanner({ graceEndsAt, reason }: Props) {
         loading={loading}
         onClick={handleResume}
       >
-        Resume
+        {t("resume")}
       </Button>
     </div>
   );

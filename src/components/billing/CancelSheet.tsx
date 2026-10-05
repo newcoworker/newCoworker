@@ -26,6 +26,7 @@ import { useState } from "react";
 import { useLocale, useTranslations } from "next-intl";
 import { Button } from "@/components/ui/Button";
 import {
+  billingLifecycleErrorCatalogKey,
   cancelConfirmPreview,
   CANCEL_KEEP_CATALOG_KEYS,
   CANCEL_LOSS_CATALOG_KEYS,
@@ -37,6 +38,7 @@ import {
   formatPlanChangePaidThroughDate,
   parseablePaidThroughIso
 } from "@/lib/billing/plan-change-copy";
+import { formatShortDate } from "@/lib/i18n/format";
 
 type SubmitMode = "refund" | "period_end";
 
@@ -52,19 +54,6 @@ type Props = {
   boxExpiresAt?: string | null;
   hasLiveBox?: boolean;
 };
-
-function formatDate(iso: string | null | undefined, fallback: string): string {
-  if (!iso) return fallback;
-  try {
-    return new Date(iso).toLocaleDateString(undefined, {
-      year: "numeric",
-      month: "short",
-      day: "numeric"
-    });
-  } catch {
-    return iso;
-  }
-}
 
 export function CancelSheet({
   open,
@@ -86,7 +75,7 @@ export function CancelSheet({
   if (!open) return null;
 
   const periodFallback = t("cancelEndOfPeriodFallback");
-  const periodLabel = formatDate(periodEnd, periodFallback);
+  const periodLabel = formatShortDate(periodEnd, locale, periodFallback);
   const preview = cancelConfirmPreview({
     mode: alreadyPeriodEnd ? "period_end" : "refund",
     currentTier,
@@ -136,7 +125,8 @@ export function CancelSheet({
         | { ok: false; error: { message: string } }
         | null;
       if (!res.ok || !json || json.ok === false) {
-        setError(json && json.ok === false ? json.error.message : t("cancelCouldNotCancel"));
+        const serverMessage = json && json.ok === false ? json.error.message : "";
+        setError(t(billingLifecycleErrorCatalogKey(serverMessage) ?? "cancelCouldNotCancel"));
         setSubmitting(null);
         return;
       }
