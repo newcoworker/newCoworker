@@ -203,7 +203,7 @@ jobs:
 
           dest="$RUNNER_TEMP/lupe"
           rm -rf "$dest"
-          git clone --depth 1 --filter=blob:none --sparse --branch v0.2.2-nc.1 \
+          git clone --depth 1 --filter=blob:none --sparse --branch v0.2.2-nc.2 \
             https://github.com/newcoworker/lupe.git "$dest"
           git -C "$dest" sparse-checkout set apps/action
           test -f "$dest/apps/action/dist/index.js"
