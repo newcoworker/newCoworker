@@ -924,6 +924,7 @@ function sanitizeStepForSave(step: FlowStep): FlowStep {
       ...step,
       contextTemplate: step.contextTemplate?.trim() || undefined,
       voicemailTemplate: step.voicemailTemplate?.trim() || undefined,
+      noAnswerSummaryNote: step.noAnswerSummaryNote?.trim() || undefined,
       notifyE164:
         step.notifyOwner || step.notifyRef || notifyFirstReachTarget
           ? undefined
@@ -6109,6 +6110,12 @@ function StepFields({
           onChange={(v) => patchStep(index, { voicemailTemplate: v.trim() ? v : undefined })}
           textarea
           help="Leave this blank and the AI hangs up on voicemail. Fill it in and it waits for the greeting to finish, says this once, and hangs up. Keep it short: nobody can reply, and long messages get cut off."
+        />
+        <Field
+          label="Add to your call summary when nobody answers (optional)"
+          value={step.noAnswerSummaryNote ?? ""}
+          onChange={(v) => patchStep(index, { noAnswerSummaryNote: v.trim() ? v : undefined })}
+          help='A short clause, 200 characters at most, added to the one summary text when the call reaches voicemail. Example: "and sent text" makes the outcome line "left the scripted message, and sent text." The summary goes out when the call hangs up, before any follow-up text, so write it as if that text follows. It is not said on the call, and it does not send you a second text. Leave blank and the summary stays as it is today. Variables work, for example {{vars.lead_name}}.'
         />
         <label className="flex items-center gap-2 text-xs text-parchment/70">
           <input

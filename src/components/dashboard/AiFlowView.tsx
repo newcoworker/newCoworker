@@ -716,6 +716,12 @@ function StepBody({ step, coworkerEmail }: { step: FlowStep; coworkerEmail?: str
           {step.contextTemplate && (
             <Row label="Already knows (never re-asks)" value={step.contextTemplate} />
           )}
+          {step.noAnswerSummaryNote && (
+            <Row
+              label="Summary adds, when nobody answers"
+              value={step.noAnswerSummaryNote}
+            />
+          )}
           <Row
             label="Texts summary to"
             value={voiceTarget(step.notifyE164, step.notifyRef)}

@@ -21,6 +21,21 @@ import type { AiFlowDefinition, FlowStep } from "./ai_flows/types.ts";
 export const OUTBOUND_CS_PREFIX = "vob";
 
 /**
+ * Authoring cap for place_ai_call.noAnswerSummaryNote. The zod schema and the
+ * voice-bridge composer clip to the same 200. A rendered note past that is
+ * cut rather than dropped, so a long variable still leaves the clause.
+ */
+export const NO_ANSWER_SUMMARY_NOTE_MAX = 200;
+
+/** Trim a no-answer summary note and cap it at the authoring max. "" when blank. */
+export function clipNoAnswerSummaryNote(raw: string | undefined): string {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return "";
+  if (trimmed.length <= NO_ANSWER_SUMMARY_NOTE_MAX) return trimmed;
+  return trimmed.slice(0, NO_ANSWER_SUMMARY_NOTE_MAX).trim();
+}
+
+/**
  * Live-transfer config carried on a per-call (place_ai_call) origination: the
  * bridge registers a transfer tool that texts `preSmsBody` to the target and
  * warm-transfers the live callee to `toE164`. Numbers are fully resolved by
@@ -79,6 +94,11 @@ export type OutboundCallPlan = {
    * live on a run row it would otherwise have to walk back to.
    */
   voicemailScript?: string;
+  /**
+   * place_ai_call only: rendered clause for the owner call summary when the
+   * call reached voicemail. Not shown to the model.
+   */
+  noAnswerSummaryNote?: string;
   /** place_ai_call only: the parked run to resume with the outcome. */
   flowRun?: OutboundFlowRunLink;
 };
@@ -171,6 +191,12 @@ export type OutboundSessionContext = {
    * the verdict and resolve the run with `voicemail_no_message`.
    */
   voicemail?: { script: string };
+  /**
+   * place_ai_call only: owner-summary clause for a voicemail / no-live-answer.
+   * Top-level, not under ai_takeover, so the bridge never copies it into the
+   * model prompt the way it copies context_note.
+   */
+  no_answer_summary_note?: string;
   /** place_ai_call only: the parked run the voice path resumes with the outcome. */
   flow_run?: {
     run_id: string;
@@ -237,6 +263,8 @@ export function outboundSessionContext(plan: OutboundCallPlan): OutboundSessionC
   // hanging up, not speak silence at a recording.
   const voicemailScript = plan.voicemailScript?.trim();
   if (voicemailScript) ctx.voicemail = { script: voicemailScript };
+  const noAnswerSummaryNote = clipNoAnswerSummaryNote(plan.noAnswerSummaryNote);
+  if (noAnswerSummaryNote) ctx.no_answer_summary_note = noAnswerSummaryNote;
   if (plan.flowRun) {
     ctx.flow_run = {
       run_id: plan.flowRun.runId,
@@ -324,6 +352,10 @@ export function parsePlaceCallPayload(raw: unknown): OutboundCallPlan | null {
   if (typeof c.voicemailScript === "string" && c.voicemailScript.trim()) {
     plan.voicemailScript = c.voicemailScript.trim();
   }
+  if (typeof c.noAnswerSummaryNote === "string") {
+    const note = clipNoAnswerSummaryNote(c.noAnswerSummaryNote);
+    if (note) plan.noAnswerSummaryNote = note;
+  }
   if (c.transfer !== undefined) {
     const t = c.transfer as Record<string, unknown> | null;
     const transferTo = t && typeof t.toE164 === "string" ? t.toE164.trim() : "";
@@ -371,4 +403,52 @@ export function parsePlaceCallPayload(raw: unknown): OutboundCallPlan | null {
     plan.flowRun = { runId, saveAs, marker, stepIndex };
   }
   return plan;
+}
+
+/**
+ * The `call` object a place_ai_call step POSTs to telnyx-voice-originate.
+ *
+ * Built in one place because the worker used to assemble this field by field,
+ * and a new optional field (this note) is the kind that gets dropped with no
+ * type error. Empty optionals are omitted so a step that did not set them
+ * posts the same object it did before the field existed.
+ */
+export function buildPlaceCallOriginatePayload(input: {
+  toE164: string;
+  persona?: string;
+  contextNote?: string;
+  voicemailScript?: string;
+  noAnswerSummaryNote?: string;
+  captureFields?: string[];
+  notifyE164: string;
+  transfer?: OutboundCallTransfer;
+  reach?: OutboundCallPlan["reach"];
+  flowRun: OutboundFlowRunLink;
+}): {
+  toE164: string;
+  persona?: string;
+  contextNote?: string;
+  voicemailScript?: string;
+  noAnswerSummaryNote?: string;
+  captureFields?: string[];
+  notifyE164: string;
+  transfer?: OutboundCallTransfer;
+  reach?: OutboundCallPlan["reach"];
+  flowRun: OutboundFlowRunLink;
+} {
+  const note = clipNoAnswerSummaryNote(input.noAnswerSummaryNote);
+  return {
+    toE164: input.toE164,
+    ...(input.persona ? { persona: input.persona } : {}),
+    ...(input.contextNote ? { contextNote: input.contextNote } : {}),
+    ...(input.voicemailScript ? { voicemailScript: input.voicemailScript } : {}),
+    ...(note ? { noAnswerSummaryNote: note } : {}),
+    ...(input.captureFields && input.captureFields.length > 0
+      ? { captureFields: input.captureFields }
+      : {}),
+    notifyE164: input.notifyE164,
+    ...(input.transfer ? { transfer: input.transfer } : {}),
+    ...(input.reach ? { reach: input.reach } : {}),
+    flowRun: input.flowRun
+  };
 }
