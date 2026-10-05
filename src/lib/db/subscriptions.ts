@@ -109,7 +109,9 @@ export type SubscriptionRow = {
   monthly_intro_ends_at: string | null;
   /**
    * When the pre-term contract rollover nudge email was claimed/sent
-   * (§ contract_term_nudge migration). Null until the daily sweep stamps it.
+   * for the current prepaid term (§ contract_term_nudge migration). Null
+   * until the daily sweep stamps it, and set back to null when a new
+   * 12/24-month term starts on this row so the next term can be warned.
    */
   contract_term_nudge_sent_at: string | null;
   created_at: string;
@@ -589,6 +591,7 @@ export async function updateSubscription(
       | "billing_paused"
       | "billing_pause_resumes_at"
       | "monthly_intro_ends_at"
+      | "contract_term_nudge_sent_at"
       | "discount_coupon_id"
       | "discount_name"
       | "discount_percent_off"

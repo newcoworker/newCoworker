@@ -1473,6 +1473,10 @@ export async function runResubscribeFromCheckout(
     // subscription.updated for the new sub happens to overwrite it.
     billing_paused: false,
     billing_pause_resumes_at: null,
+    // New contract on the reused row. Cancel already nulled the period
+    // cache, so the webhook cannot tell this from a first fill, and a
+    // stamp left from the previous term would suppress the next warning.
+    contract_term_nudge_sent_at: null,
     ...periodCache
   };
   const updated = await updateSubscriptionIfNotWiped(oldSub.id, writePatch);

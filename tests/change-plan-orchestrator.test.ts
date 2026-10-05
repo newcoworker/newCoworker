@@ -2190,7 +2190,9 @@ describe("runResubscribeFromCheckout", () => {
         // A stale pause on the reused row would show a false badge and mute
         // the term/intro nudges; the fresh Stripe sub is unpaused.
         billing_paused: false,
-        billing_pause_resumes_at: null
+        billing_pause_resumes_at: null,
+        // Previous term's ending-nudge stamp must not survive onto this contract.
+        contract_term_nudge_sent_at: null
       })
     );
     expect(incrementLifetimeSubscriptionCountMock).toHaveBeenCalledWith("prof-1");

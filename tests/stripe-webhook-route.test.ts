@@ -3757,6 +3757,134 @@ describe("stripe webhook route", () => {
     );
   });
 
+  it("clears the contract-term nudge stamp when invoice.paid starts the next prepaid term", async () => {
+    // Term 1 ended 2026-08-12. Auto-renew charged another year on the same row.
+    const nextStartSec = Date.parse("2026-08-12T18:00:00.000Z") / 1000;
+    const nextEndSec = Date.parse("2027-08-12T18:00:00.000Z") / 1000;
+    mockStripeRetrieve.mockResolvedValueOnce({
+      id: "sub_term_renew",
+      status: "active",
+      current_period_start: nextStartSec,
+      current_period_end: nextEndSec
+    });
+    vi.mocked(verifyWebhook).mockReturnValue({
+      id: "evt_term_renew_invoice",
+      type: "invoice.paid",
+      data: {
+        object: {
+          parent: { subscription_details: { subscription: "sub_term_renew" } }
+        }
+      }
+    } as never);
+    vi.mocked(getSubscriptionByStripeSubscriptionId).mockResolvedValue({
+      id: "local_sub_term_renew",
+      business_id: "biz_term_renew",
+      status: "active",
+      contract_term_nudge_sent_at: "2026-08-05T18:00:00.000Z",
+      stripe_current_period_start: "2025-08-12T18:00:00.000Z",
+      stripe_current_period_end: "2026-08-12T18:00:00.000Z"
+    } as never);
+
+    const response = await POST(
+      new Request("http://localhost/api/webhooks/stripe", {
+        method: "POST",
+        headers: { "stripe-signature": "sig" },
+        body: "{}"
+      })
+    );
+
+    expect(response.status).toBe(200);
+    expect(updateSubscription).toHaveBeenCalledWith(
+      "local_sub_term_renew",
+      expect.objectContaining({
+        status: "active",
+        contract_term_nudge_sent_at: null,
+        stripe_current_period_end: "2027-08-12T18:00:00.000Z"
+      })
+    );
+  });
+
+  it("keeps the contract-term nudge stamp when invoice.paid is only the monthly rollover", async () => {
+    const nextStartSec = Date.parse("2026-08-12T18:00:00.000Z") / 1000;
+    const nextEndSec = Date.parse("2026-09-12T18:00:00.000Z") / 1000;
+    mockStripeRetrieve.mockResolvedValueOnce({
+      id: "sub_term_roll",
+      status: "active",
+      current_period_start: nextStartSec,
+      current_period_end: nextEndSec
+    });
+    vi.mocked(verifyWebhook).mockReturnValue({
+      id: "evt_term_roll_invoice",
+      type: "invoice.paid",
+      data: {
+        object: {
+          parent: { subscription_details: { subscription: "sub_term_roll" } }
+        }
+      }
+    } as never);
+    vi.mocked(getSubscriptionByStripeSubscriptionId).mockResolvedValue({
+      id: "local_sub_term_roll",
+      business_id: "biz_term_roll",
+      status: "active",
+      contract_term_nudge_sent_at: "2026-08-05T18:00:00.000Z",
+      stripe_current_period_end: "2026-08-12T18:00:00.000Z"
+    } as never);
+
+    const response = await POST(
+      new Request("http://localhost/api/webhooks/stripe", {
+        method: "POST",
+        headers: { "stripe-signature": "sig" },
+        body: "{}"
+      })
+    );
+
+    expect(response.status).toBe(200);
+    const [, patch] = vi.mocked(updateSubscription).mock.calls[0];
+    expect(patch).not.toHaveProperty("contract_term_nudge_sent_at");
+  });
+
+  it("clears the contract-term nudge stamp when subscription.updated advances into the next term", async () => {
+    const nextStartSec = Date.parse("2026-08-12T18:00:00.000Z") / 1000;
+    const nextEndSec = Date.parse("2027-08-12T18:00:00.000Z") / 1000;
+    vi.mocked(getSubscriptionByStripeSubscriptionId).mockResolvedValue({
+      id: "local_sub_term_updated",
+      status: "active",
+      business_id: "biz_term_updated",
+      stripe_subscription_id: "sub_term_updated",
+      cancel_at_period_end: false,
+      contract_term_nudge_sent_at: "2026-08-05T18:00:00.000Z",
+      stripe_current_period_end: "2026-08-12T18:00:00.000Z"
+    } as never);
+    vi.mocked(verifyWebhook).mockReturnValue({
+      id: "evt_term_renew_updated",
+      type: "customer.subscription.updated",
+      data: {
+        object: {
+          id: "sub_term_updated",
+          status: "active",
+          cancel_at_period_end: false,
+          metadata: { businessId: "biz_term_updated" },
+          current_period_start: nextStartSec,
+          current_period_end: nextEndSec
+        }
+      }
+    } as never);
+
+    const response = await POST(
+      new Request("http://localhost/api/webhooks/stripe", {
+        method: "POST",
+        headers: { "stripe-signature": "sig" },
+        body: "{}"
+      })
+    );
+
+    expect(response.status).toBe(200);
+    expect(updateSubscription).toHaveBeenCalledWith(
+      "local_sub_term_updated",
+      expect.objectContaining({ contract_term_nudge_sent_at: null })
+    );
+  });
+
   it("still provisions when commitment schedule setup fails", async () => {
     vi.mocked(verifyWebhook).mockReturnValue({
       id: "evt_4",
