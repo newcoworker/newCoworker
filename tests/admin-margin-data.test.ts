@@ -25,6 +25,15 @@ vi.mock("@/lib/db/platform-costs", () => ({
   listTenantDids: vi.fn(),
   listStripeFeeMonthly: vi.fn()
 }));
+vi.mock("@/lib/billing/signup-promo", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/billing/signup-promo")>();
+  return {
+    ...actual,
+    withSignupPromos: vi.fn(async (subs: readonly object[]) =>
+      subs.map((sub) => ({ ...sub, signup_promo: null }))
+    )
+  };
+});
 
 import {
   dedupeSubscriptionsPreferringActive,
@@ -59,6 +68,7 @@ import {
   HOSTING_MONTHLY_CENTS_BY_SIZE
 } from "@/lib/plans/enterprise-pricing";
 import { computeDayCurrentMrr } from "@/lib/admin/mrr";
+import { withSignupPromos } from "@/lib/billing/signup-promo";
 
 const NOW = new Date("2026-07-12T18:00:00.000Z");
 
@@ -611,5 +621,31 @@ describe("loadFleetMargins: the revenue base the Dashboard subtracts cost from",
     expect(mrr.totalCents).toBe(data.totals.revenueCents);
     // And the tenant is genuinely revenue-bearing, so this is not 0 === 0.
     expect(data.totals.revenueCents).toBeGreaterThan(250_000);
+  });
+
+  it("stamps a signup promo onto fleet revenue at the same rate as MRR", async () => {
+    const promo = {
+      percentOff: 20,
+      amountOffCents: null,
+      duration: "forever" as const,
+      durationInMonths: null,
+      redeemedAt: "2026-01-01T00:00:00.000Z",
+      tier: "standard" as const,
+      billingPeriod: "biennial" as const
+    };
+    vi.mocked(withSignupPromos).mockImplementationOnce(async (subs) =>
+      subs.map((sub) => ({ ...sub, signup_promo: promo }))
+    );
+
+    const data = await loadFleetMargins(NOW);
+    expect(data.byBusiness.get("biz-amy")!.revenueCents).toBe(7920);
+
+    const mrr = computeDayCurrentMrr({
+      subscriptions: [...data.subscriptionByBusiness.values()] as never,
+      enterpriseDeals: [{ monthly_cents: 250_000 }],
+      now: NOW
+    });
+    expect(data.totals.revenueCents).toBe(7920 + 250_000);
+    expect(mrr.totalCents).toBe(data.totals.revenueCents);
   });
 });

@@ -56,6 +56,7 @@ type QueryResult = { data: unknown; error: { message: string } | null };
 function makeDb(opts: {
   select?: QueryResult;
   update?: QueryResult;
+  promos?: QueryResult;
 }) {
   const selectResult = opts.select ?? { data: [], error: null };
   const updateResult = opts.update ?? { data: { id: SUB }, error: null };
@@ -63,11 +64,18 @@ function makeDb(opts: {
   const updateIs = vi.fn();
 
   const chainSelect: Record<string, unknown> = {};
-  for (const m of ["select", "eq", "is", "gte", "gt", "lte", "or", "order", "limit"]) {
+  for (const m of ["select", "eq", "is", "gte", "gt", "lte", "or", "order", "limit", "in"]) {
     chainSelect[m] = vi.fn(() => chainSelect);
   }
   chainSelect.then = (resolve: (v: unknown) => unknown, reject?: (e: unknown) => unknown) =>
     Promise.resolve(selectResult).then(resolve, reject);
+
+  const promoChain: Record<string, unknown> = {};
+  for (const m of ["select", "in"]) {
+    promoChain[m] = vi.fn(() => promoChain);
+  }
+  promoChain.then = (resolve: (v: unknown) => unknown, reject?: (e: unknown) => unknown) =>
+    Promise.resolve(opts.promos ?? { data: [], error: null }).then(resolve, reject);
 
   const updateChain = {
     eq: (...args: unknown[]) => {
@@ -84,6 +92,9 @@ function makeDb(opts: {
 
   const root = {
     from: vi.fn((table: string) => {
+      if (table === "promotion_redemptions") {
+        return { select: () => promoChain };
+      }
       expect(table).toBe("subscriptions");
       return {
         select: () => chainSelect,
@@ -411,6 +422,65 @@ describe("sweepMonthlyIntroNudges", () => {
     expect(opts.text).toMatch(/\$195\/mo/);
     expect(opts.text).toMatch(/\$279\/mo/);
     expect(opts.html).toContain("/dashboard/billing");
+  });
+
+  it("quotes a redeemed signup promo instead of the catalog intro", async () => {
+    const { db } = makeDb({
+      select: { data: [candidate()], error: null },
+      update: { data: { id: SUB }, error: null },
+      promos: {
+        data: [
+          {
+            business_id: BIZ,
+            tier: "standard",
+            billing_period: "monthly",
+            created_at: PERIOD_START,
+            promotion: {
+              percent_off: "20.00",
+              amount_off_cents: null,
+              duration: "forever",
+              duration_in_months: null
+            }
+          }
+        ],
+        error: null
+      }
+    });
+    const result = await sweepMonthlyIntroNudges({
+      client: db,
+      now: () => NOW,
+      sendEmail,
+      resolveLocale,
+      getBusinessRow,
+      resendApiKey: "re_test",
+      siteUrl: "[REDACTED]"
+    });
+    expect(result.sent).toBe(1);
+    const opts = sendEmail.mock.calls[0]![3] as { text: string };
+    expect(opts.text).toContain("$223.20/mo");
+    expect(opts.text).not.toContain("$195");
+    expect(opts.text).not.toContain("$279");
+  });
+
+  it("still sends catalog rates when the promo read fails", async () => {
+    const { db } = makeDb({
+      select: { data: [candidate()], error: null },
+      update: { data: { id: SUB }, error: null },
+      promos: { data: null, error: { message: "promo down" } }
+    });
+    const result = await sweepMonthlyIntroNudges({
+      client: db,
+      now: () => NOW,
+      sendEmail,
+      resolveLocale,
+      getBusinessRow,
+      resendApiKey: "re_test",
+      siteUrl: "[REDACTED]"
+    });
+    expect(result.sent).toBe(1);
+    const opts = sendEmail.mock.calls[0]![3] as { text: string };
+    expect(opts.text).toContain("$195/mo");
+    expect(opts.text).toContain("$279/mo");
   });
 
   it("skips when the row is in the scan but not eligible", async () => {

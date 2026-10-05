@@ -3,6 +3,7 @@ import {
   buildContractTermNudgeEmail,
   contractTermNudgeAmounts
 } from "@/lib/email/templates/contract-term-nudge";
+import type { SignupPromoInput } from "@/lib/billing/signup-promo";
 import { getRenewalRateDisplay } from "@/lib/pricing";
 
 const mailCtx = {
@@ -19,11 +20,25 @@ describe("contractTermNudgeAmounts", () => {
     expect(annual.contractRate).toBe("$109/mo");
     expect(annual.contractTotal).toBe("$1,308");
     expect(annual.renewalRate).toBe("$209/mo");
+    expect(annual.lockInRate).toBe(annual.contractRate);
+    expect(annual.lockInTotal).toBe(annual.contractTotal);
 
     const biennial = contractTermNudgeAmounts("starter", "biennial");
     expect(biennial.term).toBe("24-month");
     expect(biennial.contractRate).toBe("$9.99/mo");
     expect(biennial.renewalRate).toBe("$19.99/mo");
+    expect(biennial.lockInRate).toBe("$9.99/mo");
+  });
+
+  it("quotes catalog rates when a quote omits promo and period bounds", () => {
+    const amounts = contractTermNudgeAmounts("standard", "annual", {
+      now: new Date("2026-08-05T18:00:00.000Z"),
+      nextInvoiceAt: new Date("2026-08-12T18:00:00.000Z")
+    });
+    expect(amounts.contractRate).toBe("$109/mo");
+    expect(amounts.renewalRate).toBe("$209/mo");
+    expect(amounts.lockInRate).toBe("$109/mo");
+    expect(amounts.lockInTotal).toBe("$1,308");
   });
 
   /**
@@ -96,5 +111,30 @@ describe("buildContractTermNudgeEmail (Shape B)", () => {
       locale: "es"
     });
     expect(text).toContain("12 meses");
+  });
+
+  it("quotes the prepaid term at the promo rate and the next term at list", () => {
+    const promo: SignupPromoInput = {
+      percentOff: 20,
+      amountOffCents: null,
+      duration: "once",
+      durationInMonths: null,
+      redeemedAt: "2025-08-12T18:00:00.000Z",
+      tier: "standard",
+      billingPeriod: "annual"
+    };
+    const { text } = buildContractTermNudgeEmail({
+      tier: "standard",
+      billingPeriod: "annual",
+      ...mailCtx,
+      periodStartAt: "2025-08-12T18:00:00.000Z",
+      promo,
+      now: new Date("2026-08-05T18:00:00.000Z")
+    });
+    expect(text).toContain("$87.20/mo");
+    expect(text).toContain("$209/mo");
+    expect(text).toContain(
+      "lock in another 12-month at $109/mo ($1,308 billed upfront)"
+    );
   });
 });
