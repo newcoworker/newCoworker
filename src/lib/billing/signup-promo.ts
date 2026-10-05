@@ -41,7 +41,7 @@ export type SignupPromoInput = {
 };
 
 /** Flat redemption joined to the promotion that priced it. */
-export type SignupPromoRedemptionRow = {
+type SignupPromoRedemptionRow = {
   business_id: string;
   tier: PromotionTier;
   billing_period: BillingPeriod;
@@ -96,7 +96,7 @@ function asRecord(value: unknown): Record<string, unknown> | null {
  * month, so this equals the monthly rate. Term invoices are the prepaid
  * commitment, and a fixed amount comes off that total, not off each month.
  */
-export function invoiceCentsAfterSignupPromo(
+function invoiceCentsAfterSignupPromo(
   baseMonthlyCents: number,
   promo: Pick<SignupPromoInput, "percentOff" | "amountOffCents">,
   period: BillingPeriod
@@ -167,7 +167,7 @@ export function signupPromoCovers(
  * `chargeAt` when this period opened at or before the attachment, so the
  * period's own opening invoice did not already consume it.
  */
-export function membershipDiscountAppliesToCharge(
+function membershipDiscountAppliesToCharge(
   state: Partial<MembershipDiscountState> | null | undefined,
   chargeAt: Date,
   periodStartAt: string | null
@@ -199,7 +199,7 @@ export function membershipDiscountAppliesToCharge(
  * promo, otherwise the list rate. An admin coupon has already detached the
  * promo, so the two never stack.
  */
-export function upcomingChargeMonthlyCents(params: {
+function upcomingChargeMonthlyCents(params: {
   baseMonthlyCents: number;
   tier: PromotionTier;
   period: BillingPeriod;
@@ -348,7 +348,7 @@ export function contractNudgeRates(params: {
  * redemption plus its promotion, so a caller can skip junk without failing
  * the whole pricing pass.
  */
-export function parseSignupPromoRedemption(row: unknown): SignupPromoRedemptionRow | null {
+function parseSignupPromoRedemption(row: unknown): SignupPromoRedemptionRow | null {
   const record = asRecord(row);
   if (!record) return null;
   const businessId = record.business_id;
@@ -375,7 +375,7 @@ export function parseSignupPromoRedemption(row: unknown): SignupPromoRedemptionR
 }
 
 /** Newest redemption whose tier and period match the live subscription. */
-export function matchSignupPromo(
+function matchSignupPromo(
   sub: PromoPricedSubscription,
   redemptions: readonly SignupPromoRedemptionRow[]
 ): SignupPromoInput | null {
@@ -405,7 +405,7 @@ export function matchSignupPromo(
   };
 }
 
-export function attachSignupPromos<T extends PromoPricedSubscription>(
+function attachSignupPromos<T extends PromoPricedSubscription>(
   subs: readonly T[],
   redemptions: readonly SignupPromoRedemptionRow[]
 ): Array<T & { signup_promo: SignupPromoInput | null }> {
@@ -415,11 +415,10 @@ export function attachSignupPromos<T extends PromoPricedSubscription>(
   }));
 }
 
-export async function listSignupPromoRedemptions(
+async function listSignupPromoRedemptions(
   businessIds: readonly string[],
   client?: SupabaseClient
 ): Promise<SignupPromoRedemptionRow[]> {
-  if (businessIds.length === 0) return [];
   const db = client ?? (await createSupabaseServiceClient());
   const { data, error } = await db
     .from("promotion_redemptions")

@@ -7,20 +7,12 @@ vi.mock("@/lib/supabase/server", () => ({
 import { logger } from "@/lib/logger";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import {
-  attachSignupPromos,
   contractNudgeRates,
   introNudgeRates,
-  invoiceCentsAfterSignupPromo,
-  listSignupPromoRedemptions,
-  matchSignupPromo,
-  membershipDiscountAppliesToCharge,
   monthlyCentsAfterSignupPromo,
-  parseSignupPromoRedemption,
   signupPromoCovers,
-  upcomingChargeMonthlyCents,
   withSignupPromos,
-  type SignupPromoInput,
-  type SignupPromoRedemptionRow
+  type SignupPromoInput
 } from "@/lib/billing/signup-promo";
 
 const NOW = new Date("2026-07-10T12:00:00Z");
@@ -40,20 +32,6 @@ function promo(overrides: Partial<SignupPromoInput> = {}): SignupPromoInput {
   };
 }
 
-function row(overrides: Partial<SignupPromoRedemptionRow> = {}): SignupPromoRedemptionRow {
-  return {
-    business_id: "biz-1",
-    tier: "standard",
-    billing_period: "monthly",
-    created_at: PERIOD_START,
-    percent_off: 20,
-    amount_off_cents: null,
-    duration: "forever",
-    duration_in_months: null,
-    ...overrides
-  };
-}
-
 function promoClient(result: { data: unknown; error: { message: string } | null }) {
   const inn = vi.fn(() => Promise.resolve(result));
   const select = vi.fn(() => ({ in: inn }));
@@ -68,28 +46,24 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("invoice and monthly equivalents", () => {
+describe("monthly equivalents", () => {
   it("takes a percent off the whole invoice, then a fixed amount, and clamps at zero", () => {
-    expect(invoiceCentsAfterSignupPromo(27900, promo(), "monthly")).toBe(22320);
     expect(monthlyCentsAfterSignupPromo(27900, promo(), "monthly")).toBe(22320);
 
     const annual = promo({ billingPeriod: "annual", percentOff: null, amountOffCents: 10_000 });
-    expect(invoiceCentsAfterSignupPromo(10900, annual, "annual")).toBe(130800 - 10_000);
     expect(monthlyCentsAfterSignupPromo(10900, annual, "annual")).toBe(
       Math.round((130800 - 10_000) / 12)
     );
 
     expect(
-      invoiceCentsAfterSignupPromo(1000, promo({ percentOff: null, amountOffCents: 50_000 }), "monthly")
+      monthlyCentsAfterSignupPromo(1000, promo({ percentOff: null, amountOffCents: 50_000 }), "monthly")
     ).toBe(0);
-    expect(
-      invoiceCentsAfterSignupPromo(27900, promo({ percentOff: 150 }), "monthly")
-    ).toBe(0);
+    expect(monthlyCentsAfterSignupPromo(27900, promo({ percentOff: 150 }), "monthly")).toBe(0);
   });
 
   it("leaves the invoice alone when neither value can be read", () => {
     expect(
-      invoiceCentsAfterSignupPromo(
+      monthlyCentsAfterSignupPromo(
         27900,
         promo({ percentOff: Number.NaN, amountOffCents: Number.NaN }),
         "monthly"
@@ -179,132 +153,108 @@ describe("signupPromoCovers", () => {
   });
 });
 
-describe("membershipDiscountAppliesToCharge", () => {
-  const chargeAt = new Date(PERIOD_END);
+function renewalCents(
+  overrides: Partial<Parameters<typeof introNudgeRates>[0]> = {}
+): number {
+  return introNudgeRates({
+    tier: "standard",
+    promo: promo({ duration: "forever" }),
+    now: NOW,
+    nextInvoiceAt: new Date(PERIOD_END),
+    periodStartAt: PERIOD_START,
+    periodEndAt: PERIOD_END,
+    ...overrides
+  }).renewalCents;
+}
 
-  it("requires a live coupon, and forever or still-running repeating discounts apply", () => {
-    expect(membershipDiscountAppliesToCharge(undefined, chargeAt, PERIOD_START)).toBe(false);
+describe("upcoming charge and nudge rates", () => {
+  it("lets a live admin discount replace the promo on the next invoice", () => {
+    const off = Math.round(27900 * 0.7);
     expect(
-      membershipDiscountAppliesToCharge(
-        { discount_coupon_id: "", discount_duration: "forever" },
-        chargeAt,
-        PERIOD_START
-      )
-    ).toBe(false);
+      renewalCents({
+        discount: { discount_coupon_id: "co_1", discount_percent_off: 30, discount_duration: "forever" }
+      })
+    ).toBe(off);
     expect(
-      membershipDiscountAppliesToCharge(
-        { discount_coupon_id: "co_1", discount_duration: "forever" },
-        chargeAt,
-        PERIOD_START
-      )
-    ).toBe(true);
+      renewalCents({
+        discount: { discount_coupon_id: "co_1", discount_duration: "forever" }
+      })
+    ).toBe(27900);
     expect(
-      membershipDiscountAppliesToCharge(
-        { discount_coupon_id: "co_1", discount_duration: "repeating", discount_ends_at: null },
-        chargeAt,
-        PERIOD_START
-      )
-    ).toBe(true);
-    expect(
-      membershipDiscountAppliesToCharge(
-        { discount_coupon_id: "co_1", discount_duration: "repeating", discount_ends_at: "nope" },
-        chargeAt,
-        PERIOD_START
-      )
-    ).toBe(true);
-    expect(
-      membershipDiscountAppliesToCharge(
-        {
+      renewalCents({
+        discount: {
           discount_coupon_id: "co_1",
+          discount_percent_off: 30,
+          discount_duration: "repeating",
+          discount_ends_at: null
+        }
+      })
+    ).toBe(off);
+    expect(
+      renewalCents({
+        discount: {
+          discount_coupon_id: "co_1",
+          discount_percent_off: 30,
+          discount_duration: "repeating",
+          discount_ends_at: "nope"
+        }
+      })
+    ).toBe(off);
+    expect(
+      renewalCents({
+        discount: {
+          discount_coupon_id: "co_1",
+          discount_percent_off: 30,
           discount_duration: "repeating",
           discount_ends_at: "2026-09-01T00:00:00Z"
-        },
-        chargeAt,
-        PERIOD_START
-      )
-    ).toBe(true);
+        }
+      })
+    ).toBe(off);
+    // An expired repeating coupon, or a coupon with no duration, has already
+    // detached the promo, so the next invoice is list rather than 20% off.
     expect(
-      membershipDiscountAppliesToCharge(
-        {
+      renewalCents({
+        discount: {
           discount_coupon_id: "co_1",
+          discount_percent_off: 30,
           discount_duration: "repeating",
           discount_ends_at: "2026-07-01T00:00:00Z"
-        },
-        chargeAt,
-        PERIOD_START
-      )
-    ).toBe(false);
+        }
+      })
+    ).toBe(27900);
     expect(
-      membershipDiscountAppliesToCharge(
-        { discount_coupon_id: "co_1", discount_duration: null },
-        chargeAt,
-        PERIOD_START
-      )
-    ).toBe(false);
+      renewalCents({
+        discount: { discount_coupon_id: "co_1", discount_duration: null }
+      })
+    ).toBe(27900);
+    expect(renewalCents({ discount: { discount_coupon_id: "", discount_duration: "forever" } })).toBe(
+      22320
+    );
+    expect(renewalCents({ promo: null, discount: undefined })).toBe(27900);
   });
 
-  it("applies a once discount only to the next invoice after it was attached", () => {
+  it("applies a once admin discount only to the next invoice after it was attached", () => {
     const once = {
       discount_coupon_id: "co_1",
+      discount_percent_off: 30,
       discount_duration: "once" as const,
       discount_started_at: "2026-07-15T00:00:00Z"
     };
-    expect(membershipDiscountAppliesToCharge(once, chargeAt, PERIOD_START)).toBe(true);
-    expect(membershipDiscountAppliesToCharge({ ...once, discount_started_at: null }, chargeAt, PERIOD_START)).toBe(
-      false
-    );
-    expect(membershipDiscountAppliesToCharge(once, chargeAt, null)).toBe(false);
-    expect(membershipDiscountAppliesToCharge(once, chargeAt, "nope")).toBe(false);
+    expect(renewalCents({ promo: null, discount: once })).toBe(Math.round(27900 * 0.7));
+    expect(renewalCents({ discount: { ...once, discount_started_at: null } })).toBe(27900);
+    expect(renewalCents({ discount: once, periodStartAt: null })).toBe(27900);
+    expect(renewalCents({ discount: once, periodStartAt: "nope" })).toBe(27900);
     expect(
-      membershipDiscountAppliesToCharge(once, new Date("2026-07-15T00:00:00Z"), PERIOD_START)
-    ).toBe(false);
+      renewalCents({ discount: once, nextInvoiceAt: new Date("2026-07-15T00:00:00Z") })
+    ).toBe(27900);
+    expect(renewalCents({ discount: once, periodStartAt: "2026-07-20T00:00:00Z" })).toBe(27900);
     expect(
-      membershipDiscountAppliesToCharge(once, chargeAt, "2026-07-20T00:00:00Z")
-    ).toBe(false);
-  });
-});
-
-describe("upcoming charge and nudge rates", () => {
-  it("prefers a live admin discount, then a promo that still covers the charge, then list", () => {
-    const base = {
-      baseMonthlyCents: 27900,
-      tier: "standard" as const,
-      period: "monthly" as const,
-      promo: promo({ duration: "forever" }),
-      chargeAt: NOW,
-      periodStartAt: PERIOD_START,
-      periodEndAt: PERIOD_END
-    };
-    expect(
-      upcomingChargeMonthlyCents({
-        ...base,
-        discount: { discount_coupon_id: "co_1", discount_percent_off: 30, discount_duration: "forever" }
-      })
-    ).toBe(Math.round(27900 * 0.7));
-    expect(
-      upcomingChargeMonthlyCents({
-        ...base,
+      renewalCents({
         discount: {
           discount_coupon_id: "co_1",
           discount_duration: "once",
           discount_started_at: "2026-06-01T00:00:00Z"
         }
-      })
-    ).toBe(27900);
-    expect(upcomingChargeMonthlyCents({ ...base, discount: null })).toBe(22320);
-    expect(
-      upcomingChargeMonthlyCents({
-        ...base,
-        promo: promo({ duration: "once", redeemedAt: "2026-05-01T00:00:00Z" }),
-        discount: null,
-        periodEndAt: "2026-06-01T00:00:00Z"
-      })
-    ).toBe(27900);
-    expect(
-      upcomingChargeMonthlyCents({
-        ...base,
-        promo: null,
-        discount: { discount_coupon_id: "co_1", discount_duration: "forever" }
       })
     ).toBe(27900);
   });
@@ -410,213 +360,238 @@ describe("upcoming charge and nudge rates", () => {
   });
 });
 
-describe("parseSignupPromoRedemption", () => {
-  it("rejects anything that is not a redemption plus its promotion", () => {
-    expect(parseSignupPromoRedemption(null)).toBeNull();
-    expect(parseSignupPromoRedemption("nope")).toBeNull();
-    expect(parseSignupPromoRedemption({ tier: "standard" })).toBeNull();
-    expect(
-      parseSignupPromoRedemption({ business_id: "biz", created_at: PERIOD_START, tier: "enterprise" })
-    ).toBeNull();
-    expect(
-      parseSignupPromoRedemption({
-        business_id: "biz",
-        created_at: PERIOD_START,
-        tier: "standard",
-        billing_period: "weekly"
-      })
-    ).toBeNull();
-    expect(
-      parseSignupPromoRedemption({
-        business_id: "biz",
-        created_at: PERIOD_START,
-        tier: "standard",
-        billing_period: "monthly"
-      })
-    ).toBeNull();
-    expect(
-      parseSignupPromoRedemption({
-        business_id: "biz",
-        created_at: PERIOD_START,
-        tier: "standard",
-        billing_period: "monthly",
-        promotion: []
-      })
-    ).toBeNull();
-    expect(
-      parseSignupPromoRedemption({
-        business_id: "biz",
-        created_at: PERIOD_START,
-        tier: "standard",
-        billing_period: "monthly",
-        promotion: { duration: "weekly" }
-      })
-    ).toBeNull();
-  });
-
-  it("reads a joined promotion object, an array wrapper, and the alternate embed key", () => {
-    const parsed = parseSignupPromoRedemption({
-      business_id: "biz",
-      created_at: PERIOD_START,
-      tier: "starter",
-      billing_period: "biennial",
-      promotion: [
-        {
-          percent_off: "20.00",
-          amount_off_cents: "500",
-          duration: "repeating",
-          duration_in_months: "3"
-        }
-      ]
-    });
-    expect(parsed).toMatchObject({
-      business_id: "biz",
-      tier: "starter",
-      billing_period: "biennial",
-      percent_off: 20,
-      amount_off_cents: 500,
-      duration: "repeating",
-      duration_in_months: 3
-    });
-
-    const viaAlias = parseSignupPromoRedemption({
-      business_id: "biz",
-      created_at: PERIOD_START,
-      tier: "standard",
-      billing_period: "annual",
-      promotion: null,
-      promotions: { percent_off: "", amount_off_cents: "nope", duration: "once", duration_in_months: 6 }
-    });
-    expect(viaAlias).toMatchObject({
-      percent_off: null,
-      amount_off_cents: null,
-      duration: "once",
-      duration_in_months: null
-    });
-
-    const numeric = parseSignupPromoRedemption({
-      business_id: "biz",
-      created_at: PERIOD_START,
-      tier: "standard",
-      billing_period: "monthly",
-      promotion: { percent_off: Number.NaN, amount_off_cents: 4000, duration: "forever", duration_in_months: 2 }
-    });
-    expect(numeric).toMatchObject({ percent_off: null, amount_off_cents: 4000, duration_in_months: null });
-  });
-});
-
-describe("match and attach", () => {
+describe("withSignupPromos", () => {
   const sub = { business_id: "biz-1", tier: "standard", billing_period: "monthly" as const };
 
-  it("keeps the newest parseable redemption for the live plan", () => {
-    const matched = matchSignupPromo(sub, [
-      row({ created_at: "not-a-date", percent_off: 10 }),
-      row({ created_at: "2026-01-01T00:00:00Z", percent_off: 15 }),
-      row({ created_at: "2026-06-01T00:00:00Z", percent_off: 20 }),
-      row({ created_at: "also-bad", percent_off: 90 }),
-      row({ business_id: "other", percent_off: 50 }),
-      row({ tier: "starter", percent_off: 50 }),
-      row({ billing_period: "annual", percent_off: 50 })
-    ]);
-    expect(matched?.percentOff).toBe(20);
+  function promotion(percent: number | string | null, extra: Record<string, unknown> = {}) {
+    return {
+      percent_off: percent,
+      amount_off_cents: null,
+      duration: "forever",
+      duration_in_months: null,
+      ...extra
+    };
+  }
 
-    const olderWinsWhenLaterIsUnparseable = matchSignupPromo(sub, [
-      row({ created_at: "2026-06-01T00:00:00Z", percent_off: 20 }),
-      row({ created_at: "nope", percent_off: 50 })
-    ]);
-    expect(olderWinsWhenLaterIsUnparseable?.percentOff).toBe(20);
-
-    const equalDatesKeepTheFirst = matchSignupPromo(sub, [
-      row({ created_at: "2026-06-01T00:00:00Z", percent_off: 20 }),
-      row({ created_at: "2026-06-01T00:00:00Z", percent_off: 30 })
-    ]);
-    expect(equalDatesKeepTheFirst?.percentOff).toBe(20);
-  });
-
-  it("returns null for a non-promo tier, a missing period, or no matching row", () => {
-    expect(matchSignupPromo({ ...sub, tier: "starter" }, [row({ tier: "starter" })])?.tier).toBe(
-      "starter"
-    );
-    expect(matchSignupPromo({ ...sub, tier: "enterprise" }, [row()])).toBeNull();
-    expect(matchSignupPromo({ ...sub, billing_period: null }, [row()])).toBeNull();
-    expect(matchSignupPromo(sub, [])).toBeNull();
-    expect(attachSignupPromos([sub], [])).toEqual([{ ...sub, signup_promo: null }]);
-  });
-});
-
-describe("listSignupPromoRedemptions and withSignupPromos", () => {
-  it("uses the service client when the caller does not inject one", async () => {
-    const { client, from } = promoClient({ data: [], error: null });
-    vi.mocked(createSupabaseServiceClient).mockResolvedValue(client);
-    await expect(listSignupPromoRedemptions(["biz-1"])).resolves.toEqual([]);
-    expect(from).toHaveBeenCalledWith("promotion_redemptions");
-  });
-
-  it("does nothing for an empty id list or an empty subscription list", async () => {
-    await expect(listSignupPromoRedemptions([])).resolves.toEqual([]);
+  it("does nothing for an empty subscription list", async () => {
     await expect(withSignupPromos([])).resolves.toEqual([]);
   });
 
-  it("parses the rows it can and skips junk", async () => {
+  it("uses the service client when the caller does not inject one", async () => {
+    const { client, from } = promoClient({ data: [], error: null });
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(client);
+    const stamped = await withSignupPromos([sub]);
+    expect(stamped[0]?.signup_promo).toBeNull();
+    expect(from).toHaveBeenCalledWith("promotion_redemptions");
+  });
+
+  it("keeps the newest parseable redemption and skips rows that are not a promo", async () => {
     const { client, select, inn } = promoClient({
       data: [
+        null,
+        "nope",
+        { tier: "standard" },
+        { business_id: 12 },
+        {
+          business_id: "biz-1",
+          created_at: PERIOD_START,
+          tier: "enterprise",
+          billing_period: "monthly",
+          promotion: promotion(10)
+        },
+        {
+          business_id: "biz-1",
+          created_at: PERIOD_START,
+          tier: "standard",
+          billing_period: "weekly",
+          promotion: promotion(10)
+        },
+        {
+          business_id: "biz-1",
+          created_at: PERIOD_START,
+          tier: "standard",
+          billing_period: "monthly"
+        },
         {
           business_id: "biz-1",
           created_at: PERIOD_START,
           tier: "standard",
           billing_period: "monthly",
-          promotion: { percent_off: 20, amount_off_cents: null, duration: "forever", duration_in_months: null }
+          promotion: []
         },
-        { business_id: 12 },
-        null
-      ],
-      error: null
-    });
-    const parsed = await listSignupPromoRedemptions(["biz-1", "biz-1"], client);
-    expect(parsed).toHaveLength(1);
-    expect(select).toHaveBeenCalledWith(expect.stringContaining("promotion:promotions"));
-    expect(inn).toHaveBeenCalledWith("business_id", ["biz-1", "biz-1"]);
-  });
-
-  it("treats a null payload as no redemptions and throws on a read error", async () => {
-    const empty = promoClient({ data: null, error: null });
-    await expect(listSignupPromoRedemptions(["biz-1"], empty.client)).resolves.toEqual([]);
-
-    const failed = promoClient({ data: null, error: { message: "boom" } });
-    await expect(listSignupPromoRedemptions(["biz-1"], failed.client)).rejects.toThrow(
-      /listSignupPromoRedemptions: boom/
-    );
-  });
-
-  it("stamps matches, and prices everyone at list when the read throws", async () => {
-    const { client } = promoClient({
-      data: [
+        {
+          business_id: "biz-1",
+          created_at: PERIOD_START,
+          tier: "standard",
+          billing_period: "monthly",
+          promotion: { duration: "weekly" }
+        },
+        {
+          business_id: "biz-1",
+          created_at: "not-a-date",
+          tier: "standard",
+          billing_period: "monthly",
+          promotion: promotion(10)
+        },
+        {
+          business_id: "biz-1",
+          created_at: "2026-01-01T00:00:00Z",
+          tier: "standard",
+          billing_period: "monthly",
+          promotion: promotion(15)
+        },
         {
           business_id: "biz-1",
           created_at: "2026-06-01T00:00:00Z",
           tier: "standard",
           billing_period: "monthly",
-          promotion: { percent_off: 20, amount_off_cents: null, duration: "once", duration_in_months: 4 }
+          promotion: promotion(20)
+        },
+        {
+          business_id: "biz-1",
+          created_at: "2026-06-01T00:00:00Z",
+          tier: "standard",
+          billing_period: "monthly",
+          promotion: promotion(30)
+        },
+        {
+          business_id: "biz-1",
+          created_at: "also-bad",
+          tier: "standard",
+          billing_period: "monthly",
+          promotion: promotion(90)
+        },
+        {
+          business_id: "other",
+          created_at: "2026-07-01T00:00:00Z",
+          tier: "standard",
+          billing_period: "monthly",
+          promotion: promotion(50)
+        },
+        {
+          business_id: "biz-1",
+          created_at: "2026-07-01T00:00:00Z",
+          tier: "starter",
+          billing_period: "monthly",
+          promotion: promotion(50)
+        },
+        {
+          business_id: "biz-1",
+          created_at: "2026-07-01T00:00:00Z",
+          tier: "standard",
+          billing_period: "annual",
+          promotion: promotion(50)
         }
       ],
       error: null
     });
-    const subs = [
-      { business_id: "biz-1", tier: "standard", billing_period: "monthly" as const },
-      { business_id: "biz-2", tier: "starter", billing_period: "annual" as const }
-    ];
-    const stamped = await withSignupPromos(subs, client);
-    expect(stamped[0]?.signup_promo).toMatchObject({ percentOff: 20, duration: "once", durationInMonths: null });
-    expect(stamped[1]?.signup_promo).toBeNull();
+    const stamped = await withSignupPromos([sub, { ...sub, business_id: "biz-1" }], client);
+    expect(stamped[0]?.signup_promo).toMatchObject({ percentOff: 20, duration: "forever" });
+    expect(stamped[1]?.signup_promo?.percentOff).toBe(20);
+    expect(select).toHaveBeenCalledWith(expect.stringContaining("promotion:promotions"));
+    expect(inn).toHaveBeenCalledWith("business_id", ["biz-1"]);
+  });
+
+  it("reads an array embed, an alternate key, and numeric strings", async () => {
+    const { client } = promoClient({
+      data: [
+        {
+          business_id: "biz-array",
+          created_at: PERIOD_START,
+          tier: "starter",
+          billing_period: "biennial",
+          promotion: [
+            {
+              percent_off: "20.00",
+              amount_off_cents: "500",
+              duration: "repeating",
+              duration_in_months: "3"
+            }
+          ]
+        },
+        {
+          business_id: "biz-alias",
+          created_at: PERIOD_START,
+          tier: "standard",
+          billing_period: "annual",
+          promotion: null,
+          promotions: {
+            percent_off: "",
+            amount_off_cents: "nope",
+            duration: "once",
+            duration_in_months: 6
+          }
+        },
+        {
+          business_id: "biz-numeric",
+          created_at: PERIOD_START,
+          tier: "standard",
+          billing_period: "monthly",
+          promotion: {
+            percent_off: Number.NaN,
+            amount_off_cents: 4000,
+            duration: "forever",
+            duration_in_months: 2
+          }
+        }
+      ],
+      error: null
+    });
+    const stamped = await withSignupPromos(
+      [
+        { business_id: "biz-array", tier: "starter", billing_period: "biennial" },
+        { business_id: "biz-alias", tier: "standard", billing_period: "annual" },
+        { business_id: "biz-numeric", tier: "standard", billing_period: "monthly" },
+        { business_id: "biz-array", tier: "enterprise", billing_period: "monthly" },
+        { business_id: "biz-array", tier: "starter", billing_period: null }
+      ],
+      client
+    );
+    expect(stamped[0]?.signup_promo).toMatchObject({
+      tier: "starter",
+      billingPeriod: "biennial",
+      percentOff: 20,
+      amountOffCents: 500,
+      duration: "repeating",
+      durationInMonths: 3
+    });
+    expect(stamped[1]?.signup_promo).toMatchObject({
+      percentOff: null,
+      amountOffCents: null,
+      duration: "once",
+      durationInMonths: null
+    });
+    expect(stamped[2]?.signup_promo).toMatchObject({
+      percentOff: null,
+      amountOffCents: 4000,
+      duration: "forever",
+      durationInMonths: null
+    });
+    expect(stamped[3]?.signup_promo).toBeNull();
+    expect(stamped[4]?.signup_promo).toBeNull();
+  });
+
+  it("prices everyone at list when the read fails", async () => {
+    const subs = [sub];
+    const empty = promoClient({ data: null, error: null });
+    const none = await withSignupPromos(subs, empty.client);
+    expect(none[0]?.signup_promo).toBeNull();
 
     vi.spyOn(logger, "warn").mockImplementation(() => {});
+    const failed = promoClient({ data: null, error: { message: "boom" } });
+    const priced = await withSignupPromos(subs, failed.client);
+    expect(priced[0]?.signup_promo).toBeNull();
+    expect(logger.warn).toHaveBeenCalledWith(
+      "signup promo read failed; pricing those tenants at list",
+      { error: "listSignupPromoRedemptions: boom" }
+    );
+
     const throwing = {
       from: () => {
         throw new Error("db down");
       }
     } as never;
-    const failed = await withSignupPromos(subs, throwing);
-    expect(failed.every((sub) => sub.signup_promo === null)).toBe(true);
+    await withSignupPromos(subs, throwing);
     expect(logger.warn).toHaveBeenCalledWith(
       "signup promo read failed; pricing those tenants at list",
       { error: "db down" }

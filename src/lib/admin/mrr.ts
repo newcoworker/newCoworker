@@ -145,7 +145,7 @@ export type DayCurrentMrr = {
  * day-clamping checkout's renewal-date math uses, so a Jan 31 signup ends
  * its intro month on Feb 28, not rolled into March).
  */
-export function dayCurrentSubscriptionRateCents(
+function dayCurrentSubscriptionRateCents(
   sub: MrrSubscriptionInput & { tier: "starter" | "standard" },
   now: Date
 ): number {
