@@ -22,6 +22,7 @@ import { branchChoiceVar, chooseBranchArm } from "./branching.ts";
 import { goalReachedVar } from "./goal_events.ts";
 import { withUntextableSmsNote } from "./untextable_sms.ts";
 import { emailContactKey } from "../contact_key.ts";
+import { clipNoAnswerSummaryNote } from "../voice_outbound.ts";
 import type {
   BrowseAuth,
   CallWindow,
@@ -816,6 +817,11 @@ export type StepAction =
       contextNote: string;
       /** Rendered voicemail message. Absent = hang up on a machine, as before. */
       voicemailScript?: string;
+      /**
+       * Rendered clause for the owner call summary when nobody live answered.
+       * Absent = the summary wording is unchanged. Never sent to the model.
+       */
+      noAnswerSummaryNote?: string;
       notifyE164?: string;
       notifyRef?: ContactRef;
       /** Send the summary to the business owner (tenant-neutral recipient). */
@@ -1989,11 +1995,19 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
       const voicemailScript = step.voicemailTemplate
         ? renderTemplate(step.voicemailTemplate, scope, { collapseEmpty: true }).trim()
         : "";
+      // An all-empty render is dropped, same as the voicemail script: a note
+      // that templated away to nothing must not change the owner's summary.
+      const noAnswerSummaryNote = step.noAnswerSummaryNote
+        ? clipNoAnswerSummaryNote(
+            renderTemplate(step.noAnswerSummaryNote, scope, { collapseEmpty: true })
+          )
+        : "";
       const base = {
         kind: "place_ai_call" as const,
         persona,
         contextNote,
         ...(voicemailScript ? { voicemailScript } : {}),
+        ...(noAnswerSummaryNote ? { noAnswerSummaryNote } : {}),
         ...(step.notifyE164 ? { notifyE164: step.notifyE164 } : {}),
         ...(step.notifyRef ? { notifyRef: step.notifyRef } : {}),
         ...(step.notifyOwner === true ? { notifyOwner: true } : {}),

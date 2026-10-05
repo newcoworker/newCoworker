@@ -74,6 +74,7 @@ export const COPY_KEYS = new Set([
   "promptTemplate",
   "personaTemplate",
   "contextTemplate",
+  "noAnswerSummaryNote",
   "preSmsTemplate",
   "titleTemplate",
   "prompt",

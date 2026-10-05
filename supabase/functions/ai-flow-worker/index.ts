@@ -141,6 +141,7 @@ import {
 } from "../_shared/ai_flows/call_outcome_meta.ts";
 import { waitCallOutcomeFromResume } from "../_shared/ai_flows/wait_for_call_resume.ts";
 import { callDialGuard } from "../_shared/ai_flows/call_guards.ts";
+import { buildPlaceCallOriginatePayload } from "../_shared/voice_outbound.ts";
 import { rotateReachOrder } from "../_shared/ai_flows/reach_rotation.ts";
 import { flowDealsInLeadPhone, ownershipLeadPhone } from "../_shared/ai_flows/claim_owner_gate.ts";
 import { resolveContactRef, resolveFromMatchesRefValues } from "../_shared/ai_flows/contact_ref.ts";
@@ -9164,17 +9165,18 @@ async function placeAiCallStep(
   const result = await placeOutboundCall(supabaseUrl, bearer, {
     businessId: run.business_id,
     flowId: run.flow_id,
-    call: {
+    call: buildPlaceCallOriginatePayload({
       toE164: action.to,
-      ...(action.persona ? { persona: action.persona } : {}),
-      ...(action.contextNote ? { contextNote: action.contextNote } : {}),
-      ...(action.voicemailScript ? { voicemailScript: action.voicemailScript } : {}),
-      ...(action.captureFields ? { captureFields: action.captureFields } : {}),
+      persona: action.persona,
+      contextNote: action.contextNote,
+      voicemailScript: action.voicemailScript,
+      noAnswerSummaryNote: action.noAnswerSummaryNote,
+      captureFields: action.captureFields,
       notifyE164,
-      ...(transfer ? { transfer } : {}),
-      ...(reach ? { reach } : {}),
+      transfer,
+      reach,
       flowRun: { runId: run.id, saveAs: action.saveAs, marker: action.marker, stepIndex: index }
-    }
+    })
   });
 
   if (result.ok) {
@@ -12612,6 +12614,7 @@ async function placeOutboundCall(
       persona?: string;
       contextNote?: string;
       voicemailScript?: string;
+      noAnswerSummaryNote?: string;
       captureFields?: string[];
       notifyE164: string;
       transfer?: { toE164: string; preSmsBody?: string; agentName?: string };
