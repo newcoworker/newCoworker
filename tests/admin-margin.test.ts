@@ -7,6 +7,7 @@ import {
 } from "@/lib/admin/margin";
 import { getPeriodPricing } from "@/lib/plans/tier";
 import { computeDayCurrentMrr } from "@/lib/admin/mrr";
+import type { SignupPromoInput } from "@/lib/billing/signup-promo";
 import { monthlyPackAddonCents } from "@/lib/billing/membership-pack-addons";
 import {
   ENTERPRISE_UNIT_COSTS,
@@ -502,6 +503,33 @@ describe("computeBusinessMargin - admin membership discount", () => {
       NOW
     );
     expect(once.revenueCents).toBe(computeBusinessMargin(input(), NOW).revenueCents);
+  });
+
+  it("prices a signup promo off list and stays locked to the MRR basis", () => {
+    const promo: SignupPromoInput = {
+      percentOff: 20,
+      amountOffCents: null,
+      duration: "forever",
+      durationInMonths: null,
+      redeemedAt: "2026-07-01T00:00:00.000Z",
+      tier: "standard",
+      billingPeriod: "monthly"
+    };
+    const priced = computeBusinessMargin(
+      input({ subscription: { ...input().subscription!, signup_promo: promo } }),
+      NOW
+    );
+    // Forever 20% off the $279 list rate. The intro coupon is not also applied.
+    expect(priced.revenueCents).toBe(22320);
+    expect(priced.revenueCents).toBe(
+      computeDayCurrentMrr({
+        subscriptions: [{ ...input().subscription!, signup_promo: promo }],
+        enterpriseDeals: [],
+        now: NOW
+      }).subscriptionCents
+    );
+    const full = computeBusinessMargin(input(), NOW);
+    expect(line(priced, "stripe_fees")!.cents).not.toBe(line(full, "stripe_fees")!.cents);
   });
 
   it("leaves an enterprise deal's quoted price alone", () => {
