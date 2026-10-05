@@ -464,8 +464,42 @@ export interface IntakeKnownLead {
  * `stampMachine` mirrors both), which lets the alert say honestly that the
  * call reached a recording rather than implying a conversation happened.
  */
+/**
+ * Authoring cap for the no-answer summary clause. Lockstep with
+ * NO_ANSWER_SUMMARY_NOTE_MAX in supabase/functions/_shared/voice_outbound.ts
+ * and the zod max on place_ai_call.noAnswerSummaryNote.
+ */
+export const NO_ANSWER_SUMMARY_NOTE_MAX = 200;
+
+/**
+ * The clause that continues an outcome sentence, or "" when there is nothing
+ * to add. Leading commas and a trailing period are stripped so the author can
+ * write "and sent text" or "and sent text." and the line still has one comma
+ * and one period.
+ */
+function noAnswerSummaryClause(note: string | undefined): string {
+  const trimmed = (note ?? "").trim().replace(/^[,.\s]+/, "").replace(/[.!?]+\s*$/, "");
+  if (!trimmed) return "";
+  const clipped =
+    trimmed.length > NO_ANSWER_SUMMARY_NOTE_MAX
+      ? trimmed.slice(0, NO_ANSWER_SUMMARY_NOTE_MAX).trim().replace(/[.!?]+\s*$/, "")
+      : trimmed;
+  return clipped;
+}
+
+/** Outcome sentence, with the no-answer clause joined before the period when one applies. */
+function outcomeWithNoAnswerNote(base: string, note: string | undefined, apply: boolean): string {
+  const clause = apply ? noAnswerSummaryClause(note) : "";
+  return clause ? `${base}, ${clause}.` : `${base}.`;
+}
+
 export interface IntakeAlertContext {
   contextNote?: string;
+  /**
+   * place_ai_call's rendered no-answer summary clause, when the step set one.
+   * Read off the session so the owner SMS can append it. Not a model prompt.
+   */
+  noAnswerSummaryNote?: string;
   machineDetected: boolean;
   voicemailSpoken: boolean;
   /**
@@ -487,9 +521,12 @@ export function extractIntakeAlertContext(ctx: unknown): IntakeAlertContext {
     unknown
   >;
   const note = typeof ai.context_note === "string" ? ai.context_note.trim() : "";
+  const noAnswer =
+    typeof c.no_answer_summary_note === "string" ? c.no_answer_summary_note.trim() : "";
   const spoken = c.voicemail_spoken === true;
   return {
     ...(note ? { contextNote: note } : {}),
+    ...(noAnswer ? { noAnswerSummaryNote: noAnswer } : {}),
     machineDetected: c.machine_detected === true,
     voicemailSpoken: spoken,
     voicemailBeingLeft: !spoken && c.voicemail_claimed === true
@@ -545,6 +582,13 @@ export function composeIntakeLeadSms(input: {
   flowContextNote?: string;
   /** The model's own machine verdict for the call, and whether a scripted message was left. */
   voicemail?: { detected: boolean; messageLeft: boolean; messageBeingLeft?: boolean };
+  /**
+   * Outbound only. Appended to the voicemail outcome line when nobody live
+   * answered. The summary is sent at hangup, before the flow texts the lead,
+   * so the clause assumes that text follows. Ignored on a live answer and on
+   * an inbound alert.
+   */
+  noAnswerSummaryNote?: string;
 }): string {
   const outbound = input.callDirection === "outbound";
   // A transfer that reached the client's mailbox has no lead to hand over, so
@@ -561,15 +605,21 @@ export function composeIntakeLeadSms(input: {
         : `${input.businessName}: New live-transfer lead (AI intake), the team missed the warm handoff, so I captured this on the call.`
   ];
   if (input.voicemail?.detected) {
-    lines.push(
-      input.voicemail.messageLeft
-        ? "Outcome: reached voicemail, left the scripted message."
-        : input.voicemail.messageBeingLeft === true
-          ? // The platform speaks the script AFTER the media stream (and so
-            // this alert) is torn down; the call page shows the final result.
-            "Outcome: reached voicemail, the scripted message is being left."
-          : "Outcome: reached voicemail, no message left."
-    );
+    // A voicemail is a no-live-answer: the lead's follow-up text, when the
+    // flow has one, has not been sent yet (this SMS goes out at hangup). The
+    // clause is the author's way to say that text follows, on every voicemail
+    // wording, including "no message left" and "being left". A live answer
+    // has no outcome line, so the clause cannot attach and the summary stays
+    // as it was. Inbound alerts ignore the clause: it is a place_ai_call
+    // field, and a partner transfer is not that step.
+    const base = input.voicemail.messageLeft
+      ? "Outcome: reached voicemail, left the scripted message"
+      : input.voicemail.messageBeingLeft === true
+        ? // The platform speaks the script AFTER the media stream (and so
+          // this alert) is torn down; the call page shows the final result.
+          "Outcome: reached voicemail, the scripted message is being left"
+        : "Outcome: reached voicemail, no message left";
+    lines.push(outcomeWithNoAnswerNote(base, input.noAnswerSummaryNote, outbound));
   }
   // What the platform already knew, before anything the conversation added.
   // Labels are distinct from the captured-field labels below on purpose, so a
