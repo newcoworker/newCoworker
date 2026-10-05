@@ -10,7 +10,6 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
-import { createTranslator } from "use-intl/core";
 import en from "../messages/en.json";
 import es from "../messages/es.json";
 import { billingLifecycleErrorCatalogKey } from "@/lib/billing/cancel-copy";
@@ -100,26 +99,21 @@ describe("cancel flow user-visible strings", () => {
       expect(esCard[key], key).not.toMatch(/\bResume\b/);
       expect(esCard[key], key).not.toMatch(/\bCancel\b/);
     }
-    expect(esCard.graceHeadlineCanceled).toMatch(/suscripción/i);
-    expect(esCard.graceDaysLeft).toContain("plural");
+    // Pin the ICU and rich-tag source. Formatting them here would import
+    // use-intl, which is not a direct dependency (knip flags that).
+    expect(esCard.graceHeadlineCanceled).toBe("Tu suscripción está cancelada");
+    expect(esCard.cancelErrorFailed).toBe("La cancelación falló. Inténtalo de nuevo.");
     expect(esCard.resume).toBe("Reanudar");
-  });
-
-  it("the day-count and wipe lines format in both locales", () => {
-    const enT = createTranslator({ locale: "en", messages: en.dashboard.planCard });
-    const esT = createTranslator({ locale: "es", messages: es.dashboard.planCard });
-    expect(enT("graceDaysLeft", { days: 1 })).toBe("(1 day left).");
-    expect(enT("graceDaysLeft", { days: 3 })).toBe("(3 days left).");
-    expect(esT("graceDaysLeft", { days: 1 })).toBe("(1 día restante).");
-    expect(esT("graceDaysLeft", { days: 3 })).toBe("(3 días restantes).");
-    expect(enT.rich("graceWipeOn", { date: () => "Oct 5, 2026" })).toBe(
-      "Your data will be permanently wiped on Oct 5, 2026"
+    expect(enCard.graceDaysLeft).toBe(
+      "{days, plural, one {(# day left).} other {(# days left).}}"
     );
-    expect(esT.rich("graceWipeOn", { date: () => "5 oct 2026" })).toBe(
-      "Tus datos se borrarán de forma permanente el 5 oct 2026"
+    expect(esCard.graceDaysLeft).toBe(
+      "{days, plural, one {(# día restante).} other {(# días restantes).}}"
     );
-    expect(esT("graceHeadlineCanceled")).toBe("Tu suscripción está cancelada");
-    expect(esT("cancelErrorFailed")).toBe("La cancelación falló. Inténtalo de nuevo.");
+    expect(enCard.graceWipeOn).toBe("Your data will be permanently wiped on <date></date>");
+    expect(esCard.graceWipeOn).toBe(
+      "Tus datos se borrarán de forma permanente el <date></date>"
+    );
   });
 });
 
