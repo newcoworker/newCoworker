@@ -2,9 +2,18 @@
  * Daily sweep: one polite email to annual/biennial owners with contract
  * auto-renew OFF, 5 business days before term end (rollover to month-to-month).
  *
- * Idempotence: `contract_term_nudge_sent_at` is stamped BEFORE the send, so
- * an overlapping tick or a crash mid-send can never double-email. Prefer a
- * missed nudge over a duplicate.
+ * Idempotence within one term: `contract_term_nudge_sent_at` is stamped
+ * BEFORE the send, so an overlapping tick or a crash mid-send can never
+ * double-email. Prefer a missed nudge over a duplicate.
+ *
+ * The stamp is per prepaid term, not forever on the row. Auto-renew keeps
+ * the same subscription and only advances the Stripe period, so a stamp
+ * left from term 1 would hide the warning for term 2. When that period
+ * becomes the next 12/24-month term, `contractTermNudgeRenewalClear` puts
+ * the stamp back to null. A month-to-month rollover does not. "Start a
+ * new contract" inserts a new row, which is born with a null stamp. A
+ * resubscribe reuses the canceled row and clears the stamp in that write,
+ * because cancel has already nulled the period cache the webhook compares.
  *
  * `contract_auto_renew` is NOT taken at face value. A term row can legitimately
  * point at a CANCELED Stripe subscription: when a Hostinger order fails-but-
@@ -106,6 +115,75 @@ export function shouldRetireContractTermNudgeCandidate(
   if (!isTermPeriod(row.billing_period)) return true;
   if (isCommitmentElapsed(row, now)) return true;
   return false;
+}
+
+/**
+ * A Stripe billing period at most this long is month-to-month rollover, not
+ * a new prepaid term. Same bound `isCommitmentElapsed` uses.
+ */
+const MONTHLY_PERIOD_MAX_MS = 32 * 24 * 60 * 60 * 1000;
+
+/**
+ * Stripe's next period starts at the previous end, sometimes a few seconds
+ * off. An hour covers that skew and still rejects an in-term edit, whose
+ * start sits months earlier.
+ */
+const TERM_BOUNDARY_SLACK_MS = 60 * 60 * 1000;
+
+/**
+ * True when a new prepaid term has started on this same row, so the
+ * term-ending nudge stamp from the previous term must be cleared.
+ *
+ * Auto-renew does not insert a row and does not advance `renewal_at`. The
+ * signal is the Stripe period: the new period begins at the old period's
+ * end (within an hour) and is longer than a month. A webhook retry of the
+ * same period, an in-term end-date edit, and the month-to-month rollover
+ * all return false so we do not email twice for one term.
+ */
+function shouldClearContractTermNudgeForNewTerm(input: {
+  nudgeSentAt: string | null | undefined;
+  previousPeriodEnd: string | null | undefined;
+  nextPeriodStart: string | null | undefined;
+  nextPeriodEnd: string | null | undefined;
+}): boolean {
+  if (!input.nudgeSentAt) return false;
+  if (!input.previousPeriodEnd || !input.nextPeriodStart || !input.nextPeriodEnd) return false;
+  const prevEnd = Date.parse(input.previousPeriodEnd);
+  const nextStart = Date.parse(input.nextPeriodStart);
+  const nextEnd = Date.parse(input.nextPeriodEnd);
+  if (!Number.isFinite(prevEnd) || !Number.isFinite(nextStart) || !Number.isFinite(nextEnd)) {
+    return false;
+  }
+  if (nextStart + TERM_BOUNDARY_SLACK_MS < prevEnd) return false;
+  if (nextEnd - nextStart <= MONTHLY_PERIOD_MAX_MS) return false;
+  return true;
+}
+
+/**
+ * Patch fragment for the subscription mirror. Empty unless the incoming
+ * Stripe period is a new prepaid term and this row still carries a stamp.
+ */
+export function contractTermNudgeRenewalClear(
+  existing: {
+    contract_term_nudge_sent_at?: string | null;
+    stripe_current_period_end?: string | null;
+  },
+  nextPeriod: {
+    stripe_current_period_start?: string | null;
+    stripe_current_period_end?: string | null;
+  }
+): { contract_term_nudge_sent_at: null } | Record<string, never> {
+  if (
+    !shouldClearContractTermNudgeForNewTerm({
+      nudgeSentAt: existing.contract_term_nudge_sent_at,
+      previousPeriodEnd: existing.stripe_current_period_end,
+      nextPeriodStart: nextPeriod.stripe_current_period_start,
+      nextPeriodEnd: nextPeriod.stripe_current_period_end
+    })
+  ) {
+    return {};
+  }
+  return { contract_term_nudge_sent_at: null };
 }
 
 /** Eligible when now is inside [periodEnd - 5 business days, periodEnd). */

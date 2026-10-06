@@ -13,6 +13,7 @@ vi.mock("@/lib/stripe/client", () => ({ getStripe: vi.fn() }));
 import { getStripe } from "@/lib/stripe/client";
 import {
   claimContractTermNudge,
+  contractTermNudgeRenewalClear,
   isContractTermNudgeCandidate,
   isContractTermNudgeDue,
   shouldRetireContractTermNudgeCandidate,
@@ -157,9 +158,11 @@ describe("isContractTermNudgeDue / candidate", () => {
       true
     );
     // contract_auto_renew deliberately does NOT retire. Retiring stamps
-    // contract_term_nudge_sent_at, which is permanent, and this flag is both
-    // owner-toggleable and unverifiable on a row whose Stripe subscription is
-    // canceled. Only conditions that can never reverse belong here.
+    // contract_term_nudge_sent_at, which lasts for the rest of this term, and
+    // this flag is both owner-toggleable and unverifiable on a row whose
+    // Stripe subscription is canceled. Only conditions that can never reverse
+    // belong here. A later prepaid term clears the stamp; retiring here would
+    // burn the warning for the term that is still running.
     expect(
       shouldRetireContractTermNudgeCandidate(candidate({ contract_auto_renew: true }), NOW)
     ).toBe(false);
@@ -177,6 +180,207 @@ describe("isContractTermNudgeDue / candidate", () => {
       )
     ).toBe(true);
     expect(shouldRetireContractTermNudgeCandidate(candidate(), NOW)).toBe(false);
+  });
+});
+
+describe("contract term nudge re-arms on the next prepaid term", () => {
+  // Auto-renew keeps the same subscription row and does not advance
+  // renewal_at. The only thing that moves is the Stripe period.
+  const NEXT_START = PERIOD_END;
+  const NEXT_END = "2027-08-12T18:00:00.000Z";
+  // Thursday Aug 12 2027; 5 business days earlier is Thursday Aug 5.
+  const NEXT_NOW = new Date("2027-08-05T18:00:00.000Z");
+  const STAMP = "2026-08-05T18:00:00.000Z";
+
+  function renewalClear(input: {
+    nudgeSentAt: string | null | undefined;
+    previousPeriodEnd: string | null | undefined;
+    nextPeriodStart: string | null | undefined;
+    nextPeriodEnd: string | null | undefined;
+  }) {
+    return contractTermNudgeRenewalClear(
+      {
+        contract_term_nudge_sent_at: input.nudgeSentAt,
+        stripe_current_period_end: input.previousPeriodEnd
+      },
+      {
+        stripe_current_period_start: input.nextPeriodStart,
+        stripe_current_period_end: input.nextPeriodEnd
+      }
+    );
+  }
+
+  function renewedRow(stamp: string | null): ContractTermNudgeCandidate {
+    return candidate({
+      contract_term_nudge_sent_at: stamp,
+      // Original checkout stamp. Auto-renew does not move this.
+      renewal_at: RENEWAL_AT,
+      stripe_current_period_start: NEXT_START,
+      stripe_current_period_end: NEXT_END
+    });
+  }
+
+  it("nudges near term end, then refuses a second send while the stamp is set", () => {
+    expect(isContractTermNudgeCandidate(candidate(), NOW)).toBe(true);
+    expect(
+      isContractTermNudgeCandidate(candidate({ contract_term_nudge_sent_at: STAMP }), NOW)
+    ).toBe(false);
+  });
+
+  it("clears the stamp when the period advances into another prepaid term", () => {
+    const cleared = { contract_term_nudge_sent_at: null };
+    expect(
+      renewalClear({
+        nudgeSentAt: STAMP,
+        previousPeriodEnd: PERIOD_END,
+        nextPeriodStart: NEXT_START,
+        nextPeriodEnd: NEXT_END
+      })
+    ).toEqual(cleared);
+    // Same instant: the offset form a timestamptz column returns, versus the Z form the Stripe cache uses.
+    expect(
+      renewalClear({
+        nudgeSentAt: STAMP,
+        previousPeriodEnd: "2026-08-12T18:00:00+00:00",
+        nextPeriodStart: NEXT_START,
+        nextPeriodEnd: NEXT_END
+      })
+    ).toEqual(cleared);
+    expect(
+      renewalClear({
+        nudgeSentAt: STAMP,
+        previousPeriodEnd: PERIOD_END,
+        nextPeriodStart: NEXT_START,
+        nextPeriodEnd: "2028-08-12T18:00:00.000Z"
+      })
+    ).toEqual(cleared);
+    // A few seconds of boundary skew still counts as the next term.
+    expect(
+      renewalClear({
+        nudgeSentAt: STAMP,
+        previousPeriodEnd: PERIOD_END,
+        nextPeriodStart: "2026-08-12T17:00:00.000Z",
+        nextPeriodEnd: NEXT_END
+      })
+    ).toEqual(cleared);
+  });
+
+  it("leaves the stamp when the period did not become a new prepaid term", () => {
+    // Month-to-month rollover: the schedule switched to a monthly price.
+    expect(
+      renewalClear({
+        nudgeSentAt: STAMP,
+        previousPeriodEnd: PERIOD_END,
+        nextPeriodStart: PERIOD_END,
+        nextPeriodEnd: "2026-09-12T18:00:00.000Z"
+      })
+    ).toEqual({});
+    // Webhook retry of the term we already warned about.
+    expect(
+      renewalClear({
+        nudgeSentAt: STAMP,
+        previousPeriodEnd: PERIOD_END,
+        nextPeriodStart: PERIOD_START,
+        nextPeriodEnd: PERIOD_END
+      })
+    ).toEqual({});
+    // In-term end-date edit: the start did not move to the old end.
+    expect(
+      renewalClear({
+        nudgeSentAt: STAMP,
+        previousPeriodEnd: PERIOD_END,
+        nextPeriodStart: PERIOD_START,
+        nextPeriodEnd: "2026-08-20T18:00:00.000Z"
+      })
+    ).toEqual({});
+    // Nothing to clear, or nothing to compare.
+    expect(
+      renewalClear({
+        nudgeSentAt: null,
+        previousPeriodEnd: PERIOD_END,
+        nextPeriodStart: NEXT_START,
+        nextPeriodEnd: NEXT_END
+      })
+    ).toEqual({});
+    expect(
+      renewalClear({
+        nudgeSentAt: STAMP,
+        previousPeriodEnd: null,
+        nextPeriodStart: NEXT_START,
+        nextPeriodEnd: NEXT_END
+      })
+    ).toEqual({});
+    expect(
+      renewalClear({
+        nudgeSentAt: STAMP,
+        previousPeriodEnd: PERIOD_END,
+        nextPeriodStart: null,
+        nextPeriodEnd: NEXT_END
+      })
+    ).toEqual({});
+    expect(
+      renewalClear({
+        nudgeSentAt: STAMP,
+        previousPeriodEnd: PERIOD_END,
+        nextPeriodStart: NEXT_START,
+        nextPeriodEnd: null
+      })
+    ).toEqual({});
+    expect(
+      renewalClear({
+        nudgeSentAt: STAMP,
+        previousPeriodEnd: "not-a-date",
+        nextPeriodStart: NEXT_START,
+        nextPeriodEnd: NEXT_END
+      })
+    ).toEqual({});
+    expect(
+      renewalClear({
+        nudgeSentAt: STAMP,
+        previousPeriodEnd: PERIOD_END,
+        nextPeriodStart: "not-a-date",
+        nextPeriodEnd: NEXT_END
+      })
+    ).toEqual({});
+    expect(
+      renewalClear({
+        nudgeSentAt: STAMP,
+        previousPeriodEnd: PERIOD_END,
+        nextPeriodStart: NEXT_START,
+        nextPeriodEnd: "not-a-date"
+      })
+    ).toEqual({});
+    // Outside the one-hour boundary slack: this is still the old term.
+    expect(
+      renewalClear({
+        nudgeSentAt: STAMP,
+        previousPeriodEnd: PERIOD_END,
+        nextPeriodStart: "2026-08-12T16:59:59.000Z",
+        nextPeriodEnd: NEXT_END
+      })
+    ).toEqual({});
+
+    expect(
+      contractTermNudgeRenewalClear(
+        { contract_term_nudge_sent_at: STAMP, stripe_current_period_end: PERIOD_END },
+        {}
+      )
+    ).toEqual({});
+    expect(
+      contractTermNudgeRenewalClear(
+        { contract_term_nudge_sent_at: null, stripe_current_period_end: PERIOD_END },
+        {
+          stripe_current_period_start: NEXT_START,
+          stripe_current_period_end: NEXT_END
+        }
+      )
+    ).toEqual({});
+  });
+
+  it("is eligible again near the next term's own end once the stamp is cleared", () => {
+    expect(isContractTermNudgeCandidate(renewedRow(null), NEXT_NOW)).toBe(true);
+    // The bug: the term-1 stamp stuck, so term 2 never qualified.
+    expect(isContractTermNudgeCandidate(renewedRow(STAMP), NEXT_NOW)).toBe(false);
   });
 });
 

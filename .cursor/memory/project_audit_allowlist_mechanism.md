@@ -5,7 +5,7 @@ metadata:
   node_type: memory
   type: project
   originSessionId: b59ec4b9-01b8-4bc1-8f5c-2729fd0f5600
-  modified: 2026-08-07T22:17:33.046Z
+  modified: 2026-10-06T19:20:00.000Z
 ---
 
 Since 2026-08-07 the audit workflow runs
@@ -65,3 +65,9 @@ stays. It expires 2026-11-07. Delete that row when a patched release exists.
 affected `>=1.1.0 <2.0.8`). `vps/data-api` and `vps/aiflow-render` had 2.0.7
 through express `^2.0.7`. `npm update proxy-addr` reaches 2.0.8 with no
 override. Do not allowlist it.
+
+**Cleared 2026-10-06:** `sharp` 0.35.5 is the first release outside
+`GHSA-wq5f-xc86-pv6w` (librsvg, CVE-2026-96889, affected `<0.35.5`). The
+root tree was already on 0.35.5. `cloudflare/email-worker` was still on
+0.35.4 because `miniflare` pins that version exactly and the override floor
+was `^0.35.3`. The floor is now `^0.35.5`. Do not allowlist it.
