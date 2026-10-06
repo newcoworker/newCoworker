@@ -174,6 +174,22 @@ describe("package.json overrides vs direct dependencies", () => {
     }
   });
 
+  it("resolves the email-worker sharp copy to the librsvg patched floor", () => {
+    // GHSA-wq5f-xc86-pv6w (CVE-2026-96889) is sharp <0.35.5. miniflare pins
+    // 0.35.4 exactly, and the email-worker override is what moves that copy.
+    const versions = lockedVersions(
+      join(ROOT, "cloudflare/email-worker/package-lock.json"),
+      "sharp"
+    );
+    expect(versions.length, "email-worker lockfile has no sharp").toBeGreaterThan(0);
+    for (const version of versions) {
+      expect(
+        versionAtLeast(version, "0.35.5"),
+        `cloudflare/email-worker sharp@${version} is below 0.35.5 (GHSA-wq5f-xc86-pv6w)`
+      ).toBe(true);
+    }
+  });
+
   it("resolves image-size to the GHSA-5p2g-fcmc-qvqq patched floor", () => {
     const lock = JSON.parse(readFileSync(join(ROOT, "package-lock.json"), "utf8")) as {
       packages?: Record<string, { version?: string }>;
