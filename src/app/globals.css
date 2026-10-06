@@ -1,21 +1,36 @@
 @import "tailwindcss";
 
-:root {
-  --claw-green: #1bd96a;
-  --deep-ink: #0d2235;
-  --signal-teal: #2ec4b6;
-  --parchment: #f5f0e8;
+/* Light is the default. Dark mode restores the original navy shell.
+   bg-deep-ink is the page and panel surface. text-parchment is the type.
+   Switching these two variables themes every existing page. */
+:root,
+:root[data-theme="light"] {
+  /* Darker green for the whole light theme. Dark mode restores #1bd96a. */
+  --claw-green: #0c7a3a;
+  --deep-ink: #f6f3ec;
+  /* Navy (deep-ink) stands in for teal on the light theme. Dark mode restores #2ec4b6. */
+  --signal-teal: #0d2235;
+  --parchment: #2a4154;
   --spark-orange: #ff6b35;
   --soft-stone: #e8e3d8;
+  color-scheme: light;
 }
 
-@theme {
-  --color-claw-green: #1bd96a;
-  --color-deep-ink: #0d2235;
-  --color-signal-teal: #2ec4b6;
-  --color-parchment: #f5f0e8;
-  --color-spark-orange: #ff6b35;
-  --color-soft-stone: #e8e3d8;
+:root[data-theme="dark"] {
+  --claw-green: #1bd96a;
+  --signal-teal: #2ec4b6;
+  --deep-ink: #0d2235;
+  --parchment: #f5f0e8;
+  color-scheme: dark;
+}
+
+@theme inline {
+  --color-claw-green: var(--claw-green);
+  --color-deep-ink: var(--deep-ink);
+  --color-signal-teal: var(--signal-teal);
+  --color-parchment: var(--parchment);
+  --color-spark-orange: var(--spark-orange);
+  --color-soft-stone: var(--soft-stone);
 }
 
 /* Brand faces. The variables come from next/font in the root layout, so this
@@ -30,6 +45,56 @@
 
 * {
   box-sizing: border-box;
+}
+
+/* Light mode: translucent navy fills would disappear on a light page.
+   Lift them to a pale panel instead. Dark mode keeps the original glass. */
+:root[data-theme="light"] .bg-deep-ink\/30,
+:root[data-theme="light"] .bg-deep-ink\/40,
+:root[data-theme="light"] .bg-deep-ink\/45,
+:root[data-theme="light"] .bg-deep-ink\/50,
+:root[data-theme="light"] .bg-deep-ink\/60,
+:root[data-theme="light"] .bg-deep-ink\/70,
+:root[data-theme="light"] .bg-deep-ink\/75,
+:root[data-theme="light"] .bg-deep-ink\/80,
+:root[data-theme="light"] .bg-deep-ink\/85,
+:root[data-theme="light"] .bg-white,
+:root[data-theme="light"] .bg-white\/70 {
+  background-color: #fffcf8;
+}
+
+:root[data-theme="dark"] .bg-white,
+:root[data-theme="dark"] .bg-white\/70 {
+  background-color: color-mix(in srgb, var(--parchment) 7%, var(--deep-ink));
+}
+
+/* Light mode green fills are #0c7a3a, so labels need a light color.
+   The deep-ink token is the page color in light mode, so it cannot be the label. */
+:root[data-theme="light"] .bg-claw-green {
+  color: #f6f3ec;
+}
+
+/* Light mode only: Starter matches Contact Sales (quiet parchment outline)
+   so the solid green Standard button is the one that stands out.
+   Dark mode keeps the original green and teal fills. */
+:root[data-theme="light"] .plan-cta-starter {
+  background-color: transparent;
+  color: var(--parchment);
+  border-color: color-mix(in srgb, var(--parchment) 20%, transparent);
+}
+
+:root[data-theme="light"] .plan-cta-starter:hover {
+  background-color: color-mix(in srgb, var(--parchment) 5%, transparent);
+}
+
+:root[data-theme="light"] .plan-cta-standard {
+  background-color: #0c7a3a;
+  color: #f6f3ec;
+  border-color: transparent;
+}
+
+:root[data-theme="light"] .plan-cta-standard:hover {
+  background-color: color-mix(in srgb, #0c7a3a 88%, black);
 }
 
 body {
@@ -123,8 +188,15 @@ button:disabled {
 /* Text selection in the brand accent instead of the browser default blue,
    which clashes hard with the dark palette. */
 ::selection {
-  background: rgba(27, 217, 106, 0.28);
+  background: color-mix(in srgb, var(--claw-green) 28%, transparent);
   color: var(--parchment);
+}
+
+/* Homepage proof, education, and FAQ sit on parchment. The page-wide
+   selection color is parchment too, which disappears on that background. */
+.marketing-light ::selection {
+  background: color-mix(in srgb, var(--claw-green) 45%, transparent);
+  color: var(--deep-ink);
 }
 
 /* Staggered entrance for hero content: pairs with .animate-fade-slide-up.
