@@ -5,7 +5,7 @@ metadata:
   node_type: memory
   type: project
   originSessionId: b59ec4b9-01b8-4bc1-8f5c-2729fd0f5600
-  modified: 2026-10-06T19:20:00.000Z
+  modified: 2026-10-06T23:20:00.000Z
 ---
 
 Since 2026-08-07 the audit workflow runs
@@ -71,3 +71,12 @@ override. Do not allowlist it.
 root tree was already on 0.35.5. `cloudflare/email-worker` was still on
 0.35.4 because `miniflare` pins that version exactly and the override floor
 was `^0.35.3`. The floor is now `^0.35.5`. Do not allowlist it.
+
+**Cleared 2026-10-06:** Dependabot alert #76, `sprintf-js` `<=1.1.3`
+(GHSA-hp3w-g68c-fv3c). There is no patched release (latest is 1.1.3).
+The only root path was `mammoth@1.13.0` (`argparse: ~1.0.3`) to
+`argparse@1.0.10` to `sprintf-js@1.0.3`. The root override
+`argparse: ^2.0.1` removes it: argparse 2 dropped `sprintf-js`, and
+`js-yaml` was already on 2.0.1. Do not raise the override to argparse
+3 (it dropped the camelCase CLI aliases `bin/mammoth` still calls),
+and do not pin `sprintf-js` itself. Do not allowlist it.
