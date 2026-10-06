@@ -45,7 +45,7 @@ export type BusySourceAccount = {
   needsReauth: boolean;
 };
 
-export type BusySourceRef =
+type BusySourceRef =
   | { kind: "workspace"; id: string }
   | { kind: "caldav"; id: string };
 
@@ -53,7 +53,7 @@ export function busySourceRef(kind: BusySourceRef["kind"], id: string): string {
   return `${kind}:${id}`;
 }
 
-export function parseBusySourceRef(raw: unknown): BusySourceRef | null {
+function parseBusySourceRef(raw: unknown): BusySourceRef | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
   const split = trimmed.indexOf(":");
@@ -160,7 +160,7 @@ function scopeGrantsCalendar(provider: "google" | "microsoft", scope: string): b
   return scope.includes("Calendars.Read");
 }
 
-export function busySourceProviderLabel(provider: BusySourceProvider): string {
+function busySourceProviderLabel(provider: BusySourceProvider): string {
   if (provider === "google") return "Google";
   if (provider === "microsoft") return "Microsoft 365";
   return "CalDAV";

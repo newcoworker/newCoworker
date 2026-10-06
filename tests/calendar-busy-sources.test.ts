@@ -6,10 +6,8 @@ import { describe, expect, it } from "vitest";
 import {
   BUSY_SOURCE_REF_MAX,
   busySourceLabel,
-  busySourceProviderLabel,
   busySourceRef,
   normalizeBusySourceRefsForSave,
-  parseBusySourceRef,
   parseBusySourceRefList,
   workspaceConnectionCanSupplyBusy
 } from "@/lib/calendar-tools/busy-sources";
@@ -17,31 +15,32 @@ import {
 const EXTRA = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 const OTHER = "44444444-4444-4444-8444-444444444444";
 
-describe("parseBusySourceRef", () => {
-  it("accepts a workspace or caldav uuid and normalizes the kind", () => {
-    expect(parseBusySourceRef(`  WORKSPACE:${EXTRA}  `)).toEqual({
-      kind: "workspace",
-      id: EXTRA
-    });
-    expect(parseBusySourceRef(`caldav:${OTHER.toUpperCase()}`)).toEqual({
-      kind: "caldav",
-      id: OTHER.toUpperCase()
-    });
+describe("parseBusySourceRefList", () => {
+  it("normalizes kind and uuid case", () => {
+    expect(parseBusySourceRefList([`  WORKSPACE:${EXTRA}  `])).toEqual([`workspace:${EXTRA}`]);
+    expect(parseBusySourceRefList([`caldav:${OTHER.toUpperCase()}`])).toEqual([
+      `caldav:${OTHER}`
+    ]);
     expect(busySourceRef("workspace", EXTRA)).toBe(`workspace:${EXTRA}`);
   });
 
-  it("rejects anything that is not one of those two refs", () => {
-    expect(parseBusySourceRef(12)).toBeNull();
-    expect(parseBusySourceRef(null)).toBeNull();
-    expect(parseBusySourceRef("no-colon")).toBeNull();
-    expect(parseBusySourceRef(":missing-kind")).toBeNull();
-    expect(parseBusySourceRef("zoom:33333333-3333-4333-8333-333333333333")).toBeNull();
-    expect(parseBusySourceRef("workspace:not-a-uuid")).toBeNull();
-    expect(parseBusySourceRef("workspace:")).toBeNull();
+  it("drops anything that is not one of those two refs", () => {
+    expect(
+      parseBusySourceRefList([
+        12,
+        null,
+        "no-colon",
+        ":missing-kind",
+        "zoom:33333333-3333-4333-8333-333333333333",
+        "workspace:not-a-uuid",
+        "workspace:",
+        `workspace:${EXTRA}`
+      ])
+    ).toEqual([`workspace:${EXTRA}`]);
   });
 });
 
-describe("parseBusySourceRefList", () => {
+describe("parseBusySourceRefList cap", () => {
   it("drops junk, collapses duplicates, and caps the fan-out", () => {
     expect(parseBusySourceRefList("nope")).toEqual([]);
     const eleven = Array.from({ length: 11 }, (_, i) => {
@@ -207,9 +206,6 @@ describe("workspaceConnectionCanSupplyBusy", () => {
 
 describe("busy source labels", () => {
   it("names the provider, and the address when there is one", () => {
-    expect(busySourceProviderLabel("google")).toBe("Google");
-    expect(busySourceProviderLabel("microsoft")).toBe("Microsoft 365");
-    expect(busySourceProviderLabel("caldav")).toBe("CalDAV");
     expect(busySourceLabel("google", "  extra@example.com  ")).toBe("Google: extra@example.com");
     expect(busySourceLabel("microsoft", null)).toBe("Microsoft 365");
     expect(busySourceLabel("caldav", "   ")).toBe("CalDAV");

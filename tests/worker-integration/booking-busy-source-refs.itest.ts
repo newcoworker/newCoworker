@@ -18,9 +18,18 @@ import { resolveCalendarConnection } from "@/lib/voice-tools/connections";
 import {
   listBusySourceAccounts,
   listSelectedBusyConnections,
-  readStoredBusySourceRefs,
   saveBusySourceRefs
 } from "@/lib/calendar-tools/busy-source-store";
+
+async function storedRefs(businessId: string): Promise<unknown> {
+  const { data, error } = await db
+    .from("booking_pages")
+    .select("busy_source_refs")
+    .eq("business_id", businessId)
+    .single();
+  if (error) throw new Error(error.message);
+  return data.busy_source_refs;
+}
 
 let db: SupabaseClient;
 
@@ -115,7 +124,7 @@ describe("booking_pages.busy_source_refs", () => {
     });
     if (caldavError) throw new Error(`insertCaldav: ${caldavError.message}`);
 
-    await expect(readStoredBusySourceRefs(businessId)).resolves.toEqual([]);
+    await expect(storedRefs(businessId)).resolves.toEqual([]);
 
     const booking = await resolveCalendarConnection(businessId);
     expect(booking).toMatchObject({ provider: "caldav", connectionId: caldavId });
@@ -140,7 +149,7 @@ describe("booking_pages.busy_source_refs", () => {
     const googleRef = `workspace:${googleId}`;
     const saved = await saveBusySourceRefs(businessId, [googleRef, `workspace:${inactiveId}`]);
     expect(saved).toEqual({ ok: true });
-    await expect(readStoredBusySourceRefs(businessId)).resolves.toEqual([
+    await expect(storedRefs(businessId)).resolves.toEqual([
       googleRef,
       `workspace:${inactiveId}`
     ]);

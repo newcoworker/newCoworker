@@ -45,7 +45,7 @@ type CapableAccount = BusySourceAccount & {
   providerConfigKey: string;
 };
 
-export async function readStoredBusySourceRefs(businessId: string): Promise<string[]> {
+async function readStoredBusySourceRefs(businessId: string): Promise<string[]> {
   const db = await createSupabaseServiceClient();
   const { data, error } = await db
     .from("booking_pages")

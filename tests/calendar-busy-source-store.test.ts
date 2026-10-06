@@ -25,7 +25,6 @@ import { resolveCalendarConnection } from "@/lib/voice-tools/connections";
 import {
   listBusySourceAccounts,
   listSelectedBusyConnections,
-  readStoredBusySourceRefs,
   saveBusySourceRefs
 } from "@/lib/calendar-tools/busy-source-store";
 
@@ -81,32 +80,6 @@ beforeEach(() => {
   vi.mocked(getPublicCaldavConnection).mockResolvedValue(null);
   vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([]);
   vi.mocked(resolveCalendarConnection).mockResolvedValue(GOOGLE_BOOKING as never);
-});
-
-describe("readStoredBusySourceRefs", () => {
-  it("parses the page column and drops junk", async () => {
-    stubPage({
-      data: {
-        busy_source_refs: [`workspace:${EXTRA}`, "nope", `workspace:${EXTRA}`, 4]
-      },
-      error: null
-    });
-    await expect(readStoredBusySourceRefs(BIZ)).resolves.toEqual([`workspace:${EXTRA}`]);
-  });
-
-  it("returns empty when the page or the column is missing", async () => {
-    stubPage({ data: null, error: null });
-    await expect(readStoredBusySourceRefs(BIZ)).resolves.toEqual([]);
-    stubPage({ data: {}, error: null });
-    await expect(readStoredBusySourceRefs(BIZ)).resolves.toEqual([]);
-  });
-
-  it("throws when the read fails", async () => {
-    stubPage({ data: null, error: { message: "db down" } });
-    await expect(readStoredBusySourceRefs(BIZ)).rejects.toThrow(
-      "readStoredBusySourceRefs: db down"
-    );
-  });
 });
 
 describe("saveBusySourceRefs", () => {
@@ -283,6 +256,23 @@ describe("listBusySourceAccounts", () => {
       email: null,
       alwaysIncluded: false,
       needsReauth: true
+    });
+  });
+
+  it("treats a page row with no refs column as nothing checked", async () => {
+    stubPage({ data: {}, error: null });
+    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
+      ws({
+        id: EXTRA,
+        provider_config_key: "google",
+        connection_id: "nango-extra",
+        metadata: { provider_account_email: "extra@example.com" }
+      })
+    ] as never);
+    const listed = await listBusySourceAccounts(BIZ);
+    expect(listed.accounts[0]).toMatchObject({
+      ref: `workspace:${EXTRA}`,
+      selected: false
     });
   });
 
