@@ -1,7 +1,7 @@
 {
   "name": "newcoworker-zapier",
   "version": "1.0.1",
-  "description": "Zapier integration for NewCoworker \u2014 triggers on texts, calls, and emails; sends SMS.",
+  "description": "Zapier integration. Triggers on texts, calls, and emails; sends SMS.",
   "main": "index.js",
   "private": true,
   "scripts": {
@@ -31,6 +31,7 @@
     "simple-git": ">=4.0.1"
   },
   "devDependencies": {
+    "micromatch": "file:../overrides/micromatch-picomatch",
     "zapier-platform-cli": "^19.1.0"
   }
 }

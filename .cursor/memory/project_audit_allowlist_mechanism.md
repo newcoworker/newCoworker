@@ -57,8 +57,13 @@ reported them.
 4.3.0, and the allowlist row was deleted in the same change. Do not re-add
 it.
 
-`braces` still has no release newer than 3.0.3, so its zapier allowlist row
-stays. It expires 2026-11-07. Delete that row when a patched release exists.
+`braces` still has no release newer than 3.0.3. The allowlist row was
+removed on 2026-10-06 by a direct `file:overrides/micromatch-picomatch`
+dependency (not an `overrides` pin: a `file:` override relinks from the
+wrong directory). That drop-in matches through picomatch and expands
+through `brace-expansion`. `install-links=true` packs it into each tree.
+Do not re-add the allowlist row, and do not pin a `braces` version: the
+whole 3.0.3 line is the advisory.
 
 **Cleared 2026-10-06:** `proxy-addr` 2.0.8 is the first release outside
 `GHSA-jqcg-44mw-7w3h` (IP spoofing via an IPv4-mapped IPv6 trust subnet,

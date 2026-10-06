@@ -32,3 +32,12 @@ when the missed bump is a real patch. `docs/DEPENDENCY-OVERRIDES.md` and
 `tests/dependency-overrides.test.ts` must stay in step. Do not delete the
 override: without it, Next.js / Nango nested copies can stay on the
 vulnerable range.
+
+**Exception, file: dependencies:** do not put a `file:` spec in `overrides`,
+and do not point `$name` at a `file:` direct dependency. npm re-resolves
+that path relative to each parent, so the lockfile records a link like
+`node_modules/fast-glob/overrides/micromatch-picomatch` that is not on disk
+and `npm ls` exits invalid. Alerts #72 and #73 (braces, no patched release)
+are handled by a direct `file:overrides/micromatch-picomatch` dependency
+plus `install-links=true`, not by an override. See the "Direct file
+replacement" section in `docs/DEPENDENCY-OVERRIDES.md`.
