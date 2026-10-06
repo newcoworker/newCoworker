@@ -28,6 +28,15 @@ Bugbot. The failure mode is the worst kind: a contract tenant gets a MONTHLY
 box instead of the term the sweep computed, the sweep reports success, and
 the only symptom is a fleet slowly costing more than it should.
 
+`deployBudgetStartedAtMs` hit the same trap on PR #1960: change-plan, the
+watchdog, term-renewal, and migrate-size all passed it into
+`orchestrateProvisioning`, and that function's rebuild into `runOrchestrator`
+dropped it. The poll then kept the flat 28-minute signup deadline. A test
+that only asserts the helper, or that the caller handed the timestamp to a
+mocked `orchestrateProvisioning`, stays green. The proof is the poll's
+failure reason (`did not finish within 600000ms` when 12 minutes are already
+spent). The field is now listed on the `runOrchestrator` object.
+
 **Why it stays this way:** the wrappers deliberately override fields
 (`migrate-size` substitutes `targetSize` for `vpsSize`), so a blanket spread
 is not a safe mechanical fix.
