@@ -96,7 +96,9 @@ export type OutboundCallPlan = {
   voicemailScript?: string;
   /**
    * place_ai_call only: rendered clause for the owner call summary when the
-   * call reached voicemail. Not shown to the model.
+   * call reached voicemail, or rang out with nobody answering. Not shown to
+   * the model. The ring-out text is sent from telnyx-voice-call-end, because
+   * that call never opens the media stream the bridge summary waits on.
    */
   noAnswerSummaryNote?: string;
   /** place_ai_call only: the parked run to resume with the outcome. */
@@ -192,9 +194,9 @@ export type OutboundSessionContext = {
    */
   voicemail?: { script: string };
   /**
-   * place_ai_call only: owner-summary clause for a voicemail / no-live-answer.
-   * Top-level, not under ai_takeover, so the bridge never copies it into the
-   * model prompt the way it copies context_note.
+   * place_ai_call only: owner-summary clause for a voicemail / no-live-answer,
+   * including a ring-out. Top-level, not under ai_takeover, so the bridge
+   * never copies it into the model prompt the way it copies context_note.
    */
   no_answer_summary_note?: string;
   /** place_ai_call only: the parked run the voice path resumes with the outcome. */
@@ -451,4 +453,97 @@ export function buildPlaceCallOriginatePayload(input: {
     ...(input.reach ? { reach: input.reach } : {}),
     flowRun: input.flowRun
   };
+}
+
+/**
+ * What the ring-out owner text needs off a saved outbound session.
+ *
+ * `notify_e164` is already the resolved summary recipient. place_ai_call
+ * accepts notifyOwner, notifyE164, or notifyRef (exactly one) and the worker
+ * turns whichever was set into this number before telnyx-voice-originate
+ * writes the session. The edge function does not resolve them again.
+ */
+export type RingoutOwnerContextRead = {
+  notifyE164: string;
+  noAnswerSummaryNote: string;
+  transferred: boolean;
+  /** Machine verdict, a voicemail speak, or a held voicemail claim. */
+  machineOrVoicemail: boolean;
+};
+
+export function readRingoutOwnerContext(ctx: unknown): RingoutOwnerContextRead {
+  const c = ctx && typeof ctx === "object" ? (ctx as Record<string, unknown>) : {};
+  const aiRaw = c.ai_takeover;
+  const ai = aiRaw && typeof aiRaw === "object" ? (aiRaw as Record<string, unknown>) : {};
+  const notifyRaw = ai.notify_e164;
+  const noteRaw = c.no_answer_summary_note;
+  const started = c.voicemail_speak_started_at;
+  const speakStarted = typeof started === "string" && started.trim().length > 0;
+  return {
+    notifyE164: typeof notifyRaw === "string" ? notifyRaw.trim() : "",
+    noAnswerSummaryNote: typeof noteRaw === "string" ? noteRaw.trim() : "",
+    transferred: c.transfer_initiated === true,
+    machineOrVoicemail:
+      c.machine_detected === true ||
+      c.voicemail_spoken === true ||
+      c.voicemail_claimed === true ||
+      speakStarted
+  };
+}
+
+/**
+ * True only for a never-answered, non-machine, non-transferred outbound leg
+ * that has a summary recipient. Answered calls (including voicemail, which
+ * answers the leg) get the voice-bridge summary instead. A transfer already
+ * told the owner something else happened.
+ */
+export function ringoutOwnerSmsApplies(input: {
+  answered: boolean;
+  machineOrVoicemail: boolean;
+  transferred: boolean;
+  notifyE164: string;
+}): boolean {
+  if (input.answered || input.machineOrVoicemail || input.transferred) return false;
+  return input.notifyE164.trim().length > 0;
+}
+
+/**
+ * Clause that continues the ring-out sentence, or "" when there is nothing
+ * to add. Same join as the voice bridge's no-answer outcome line
+ * (`noAnswerSummaryClause` in vps/voice-bridge/src/intake.ts): a leading
+ * comma and a trailing period are stripped so "and sent text" and
+ * "and sent text." both produce one comma and one period.
+ */
+function ringoutNoAnswerClause(note: string | undefined): string {
+  const trimmed = (note ?? "").trim().replace(/^[,.\s]+/, "").replace(/[.!?]+\s*$/, "");
+  if (!trimmed) return "";
+  const clipped =
+    trimmed.length > NO_ANSWER_SUMMARY_NOTE_MAX
+      ? trimmed.slice(0, NO_ANSWER_SUMMARY_NOTE_MAX).trim().replace(/[.!?]+\s*$/, "")
+      : trimmed;
+  return clipped;
+}
+
+/**
+ * One-line owner text for an outbound AI call that rang out.
+ *
+ * "AI follow-up call to Thuy Le (+14805551212): rang out, no answer."
+ * With a note: "... rang out, no answer, and sent text."
+ * Name and phone render like the bridge's Lead line: "Name (phone)", phone
+ * alone when the contact has no display name, name alone when there is no
+ * number.
+ */
+export function composeRingoutOwnerSms(input: {
+  leadName?: string | null;
+  leadE164?: string | null;
+  noAnswerSummaryNote?: string | null;
+}): string {
+  const name = (input.leadName ?? "").trim();
+  const phone = (input.leadE164 ?? "").trim();
+  const who = name && phone ? `${name} (${phone})` : name || phone;
+  const base = who
+    ? `AI follow-up call to ${who}: rang out, no answer`
+    : "AI follow-up call: rang out, no answer";
+  const clause = ringoutNoAnswerClause(input.noAnswerSummaryNote ?? undefined);
+  return clause ? `${base}, ${clause}.` : `${base}.`;
 }

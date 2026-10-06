@@ -29,6 +29,7 @@ import {
   smsDestinationMultiplier
 } from "../_shared/sms_destination_rates.ts";
 import { parseOutboundClientState } from "../_shared/voice_outbound.ts";
+import { sendRingoutOwnerSms } from "../_shared/voice_ringout_owner_sms.ts";
 import {
   AMD_DETECTION_EVENTS,
   AMD_SCREENING_EVENTS,
@@ -1450,11 +1451,15 @@ async function handleHandoffLifecycle(
     // stamp, which together decide the outcome the parked run resumes with.
     const { data: obSessRow } = await supabase
       .from("voice_handoff_sessions")
-      .select("context")
+      .select("business_id, from_e164, context")
       .eq("call_control_id", callControlId)
       .maybeSingle();
-    const obCtx = ((obSessRow as { context?: Record<string, unknown> } | null)?.context ??
-      {}) as {
+    const obSess = obSessRow as {
+      business_id?: string | null;
+      from_e164?: string | null;
+      context?: Record<string, unknown>;
+    } | null;
+    const obCtx = (obSess?.context ?? {}) as {
       transfer_initiated?: unknown;
       flow_run?: FlowRunLink;
       machine_detected?: unknown;
@@ -1557,6 +1562,26 @@ async function handleHandoffLifecycle(
         p_call_control_id: callControlId
       });
       if (relErr) console.error("outbound: release on no-answer hangup failed", relErr);
+      // A ring-out never opens the media stream, so the voice bridge's owner
+      // summary (sent when that stream closes) never runs. Text the resolved
+      // summary recipient once. notifyOwner, notifyE164, and notifyRef are
+      // all stored as ai_takeover.notify_e164 before this session is written.
+      // Voicemail, an answer, and a transfer are refused inside the helper:
+      // those legs already have their own owner text.
+      try {
+        await sendRingoutOwnerSms(
+          { supabase, apiKey: deps.apiKey },
+          {
+            businessId: (obSess?.business_id ?? "").trim() || outbound.businessId,
+            callControlId,
+            leadE164: (obSess?.from_e164 ?? "").trim() || String(payload["to"] ?? "").trim(),
+            context: obSess?.context,
+            answered
+          }
+        );
+      } catch (err) {
+        console.error("outbound: ring-out owner SMS threw", err);
+      }
       return { handled: true, response: jsonOk("outbound_no_answer_released") };
     }
     // Answered → let settlement bill the media (do not short-circuit).
