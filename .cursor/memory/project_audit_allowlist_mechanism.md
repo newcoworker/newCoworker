@@ -59,3 +59,9 @@ it.
 
 `braces` still has no release newer than 3.0.3, so its zapier allowlist row
 stays. It expires 2026-11-07. Delete that row when a patched release exists.
+
+**Cleared 2026-10-06:** `proxy-addr` 2.0.8 is the first release outside
+`GHSA-jqcg-44mw-7w3h` (IP spoofing via an IPv4-mapped IPv6 trust subnet,
+affected `>=1.1.0 <2.0.8`). `vps/data-api` and `vps/aiflow-render` had 2.0.7
+through express `^2.0.7`. `npm update proxy-addr` reaches 2.0.8 with no
+override. Do not allowlist it.
