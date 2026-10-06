@@ -28,6 +28,9 @@ vi.mock("@/lib/calendar-tools/shared-calendar", () => ({
 vi.mock("@/lib/calendar-tools/busy-calendar-store", () => ({
   readGoogleBusyCalendarConfig: vi.fn(async () => ({ extraIds: [], accountEmail: null }))
 }));
+vi.mock("@/lib/calendar-tools/busy-google-accounts", () => ({
+  listGoogleBusySources: vi.fn(async () => [])
+}));
 vi.mock("@/lib/calendar-tools/calendly", () => ({
   findCalendlySlots: vi.fn(),
   createCalendlyBookingLink: vi.fn()
@@ -96,6 +99,7 @@ import {
   mirrorBookingToSharedCalendar
 } from "@/lib/calendar-tools/shared-calendar";
 import { readGoogleBusyCalendarConfig } from "@/lib/calendar-tools/busy-calendar-store";
+import { listGoogleBusySources } from "@/lib/calendar-tools/busy-google-accounts";
 import {
   createCalendlyBookingLink,
   findCalendlySlots
@@ -168,6 +172,7 @@ beforeEach(() => {
     extraIds: [],
     accountEmail: null
   });
+  vi.mocked(listGoogleBusySources).mockResolvedValue([]);
   // Default: nothing mirrored, so the ledger confirm carries a null handle.
   vi.mocked(mirrorBookingToSharedCalendar).mockResolvedValue(null);
   vi.mocked(ensureSharedCalendar).mockResolvedValue(null);
@@ -1729,6 +1734,288 @@ describe("getWorkspaceBusyBlocks, additional Google busy calendars", () => {
   });
 });
 
+describe("getWorkspaceBusyBlocks, busy-source Google accounts", () => {
+  const WINDOW_START = new Date("2026-10-09T16:00:00.000Z");
+  const WINDOW_END = new Date("2026-10-10T00:00:00.000Z");
+  const PERSONAL_BUSY = {
+    start: "2026-10-09T21:30:00.000Z",
+    end: "2026-10-10T02:30:00.000Z"
+  };
+  const SOURCE = {
+    id: "busy-row",
+    connectionId: "busy-conn",
+    providerConfigKey: "google-busy",
+    email: "personal@example.com",
+    needsReauth: false,
+    isActive: true
+  };
+  const SECOND = {
+    ...SOURCE,
+    id: "busy-row-2",
+    connectionId: "busy-conn-2",
+    email: "other@example.com"
+  };
+
+  beforeEach(() => {
+    vi.mocked(getBusinessTimezone).mockResolvedValue("America/Phoenix");
+    vi.mocked(getSharedCalendar).mockResolvedValue(null);
+    vi.mocked(readGoogleBusyCalendarConfig).mockResolvedValue({
+      extraIds: [],
+      accountEmail: "owner@example.com"
+    });
+  });
+
+  function proxyByConnection() {
+    vi.mocked(workspaceProxyForBusiness).mockImplementation(async (_biz, link, config) => {
+      const endpoint = (config as { endpoint: string }).endpoint;
+      const connectionId = (link as { connectionId: string }).connectionId;
+      if (endpoint === "/calendar/v3/freeBusy" && connectionId === "busy-conn") {
+        return { data: { calendars: { primary: { busy: [PERSONAL_BUSY] } } } } as never;
+      }
+      if (endpoint === "/calendar/v3/freeBusy" && connectionId === "busy-conn-2") {
+        return {
+          data: {
+            calendars: {
+              primary: {
+                busy: [{ start: "2026-10-09T16:00:00.000Z", end: "2026-10-09T17:00:00.000Z" }]
+              }
+            }
+          }
+        } as never;
+      }
+      if (endpoint === "/calendar/v3/freeBusy") {
+        return { data: { calendars: { primary: { busy: [] } } } } as never;
+      }
+      if (connectionId === "busy-conn" && endpoint.includes("/events")) {
+        return {
+          data: {
+            items: [
+              {
+                eventType: "outOfOffice",
+                start: { date: "2026-10-08" },
+                end: { date: "2026-10-09" }
+              }
+            ]
+          }
+        } as never;
+      }
+      return { data: { items: [] } } as never;
+    });
+  }
+
+  it("blocks on a busy-source primary without querying it through the booking connection", async () => {
+    vi.mocked(listGoogleBusySources).mockResolvedValue([SOURCE]);
+    proxyByConnection();
+
+    const read = await getWorkspaceBusyBlocks(BIZ, GOOGLE_CONN, WINDOW_START, WINDOW_END);
+    expect(read?.complete).toBe(true);
+    expect(read?.busy).toEqual([
+      { start: new Date(PERSONAL_BUSY.start), end: new Date(PERSONAL_BUSY.end) },
+      { start: new Date("2026-10-08T07:00:00.000Z"), end: new Date("2026-10-09T07:00:00.000Z") }
+    ]);
+
+    const sourceFreeBusy = vi.mocked(workspaceProxyForBusiness).mock.calls.find((call) => {
+      const link = call[1] as { connectionId: string };
+      const config = call[2] as { endpoint: string };
+      return link.connectionId === "busy-conn" && config.endpoint === "/calendar/v3/freeBusy";
+    });
+    expect(sourceFreeBusy?.[1]).toMatchObject({
+      connectionId: "busy-conn",
+      providerConfigKey: "google-busy"
+    });
+    expect(
+      (sourceFreeBusy?.[2] as { data: { items: Array<{ id: string }> } }).data.items
+    ).toEqual([{ id: "primary" }]);
+
+    const bookingFreeBusy = vi.mocked(workspaceProxyForBusiness).mock.calls.find((call) => {
+      const link = call[1] as { connectionId: string };
+      const config = call[2] as { endpoint: string; data?: { items?: Array<{ id: string }> } };
+      return link.connectionId === "conn-1" && config.endpoint === "/calendar/v3/freeBusy";
+    });
+    expect(
+      (bookingFreeBusy?.[2] as { data: { items: Array<{ id: string }> } }).data.items
+    ).toEqual([{ id: "primary" }]);
+  });
+
+  it("unions blocks from more than one busy-source account", async () => {
+    vi.mocked(listGoogleBusySources).mockResolvedValue([SOURCE, SECOND]);
+    proxyByConnection();
+    const read = await getWorkspaceBusyBlocks(BIZ, GOOGLE_CONN, WINDOW_START, WINDOW_END);
+    expect(read?.complete).toBe(true);
+    expect(read?.busy).toEqual([
+      { start: new Date(PERSONAL_BUSY.start), end: new Date(PERSONAL_BUSY.end) },
+      { start: new Date("2026-10-08T07:00:00.000Z"), end: new Date("2026-10-09T07:00:00.000Z") },
+      { start: new Date("2026-10-09T16:00:00.000Z"), end: new Date("2026-10-09T17:00:00.000Z") }
+    ]);
+  });
+
+  it("keeps booking blocks and marks the answer incomplete when a busy source cannot be read", async () => {
+    vi.mocked(listGoogleBusySources).mockResolvedValue([SOURCE]);
+    vi.mocked(workspaceProxyForBusiness).mockImplementation(async (_biz, link, config) => {
+      const endpoint = (config as { endpoint: string }).endpoint;
+      const connectionId = (link as { connectionId: string }).connectionId;
+      if (connectionId === "busy-conn" && endpoint === "/calendar/v3/freeBusy") return null as never;
+      if (connectionId === "busy-conn") return null as never;
+      if (endpoint === "/calendar/v3/freeBusy") {
+        return {
+          data: {
+            calendars: {
+              primary: {
+                busy: [{ start: "2026-10-09T16:00:00.000Z", end: "2026-10-09T17:00:00.000Z" }]
+              }
+            }
+          }
+        } as never;
+      }
+      return { data: { items: [] } } as never;
+    });
+    const read = await getWorkspaceBusyBlocks(BIZ, GOOGLE_CONN, WINDOW_START, WINDOW_END);
+    expect(read).toEqual({
+      busy: [
+        {
+          start: new Date("2026-10-09T16:00:00.000Z"),
+          end: new Date("2026-10-09T17:00:00.000Z")
+        }
+      ],
+      complete: false
+    });
+  });
+
+  it("marks the answer incomplete when the busy-source freeBusy call throws", async () => {
+    vi.mocked(listGoogleBusySources).mockResolvedValue([SOURCE]);
+    vi.mocked(workspaceProxyForBusiness).mockImplementation(async (_biz, link, config) => {
+      const endpoint = (config as { endpoint: string }).endpoint;
+      const connectionId = (link as { connectionId: string }).connectionId;
+      if (connectionId === "busy-conn" && endpoint === "/calendar/v3/freeBusy") {
+        throw new Error("google down");
+      }
+      if (connectionId === "busy-conn") throw "ooo down";
+      if (endpoint === "/calendar/v3/freeBusy") {
+        return { data: { calendars: { primary: { busy: [] } } } } as never;
+      }
+      return { data: { items: [] } } as never;
+    });
+    const read = await getWorkspaceBusyBlocks(BIZ, GOOGLE_CONN, WINDOW_START, WINDOW_END);
+    expect(read).toEqual({ busy: [], complete: false });
+  });
+
+  it("reads a primary entry that has no busy array, and a body with no calendars", async () => {
+    vi.mocked(listGoogleBusySources).mockResolvedValue([SOURCE]);
+    vi.mocked(workspaceProxyForBusiness).mockImplementation(async (_biz, link, config) => {
+      const endpoint = (config as { endpoint: string }).endpoint;
+      const connectionId = (link as { connectionId: string }).connectionId;
+      if (connectionId === "busy-conn" && endpoint === "/calendar/v3/freeBusy") {
+        return { data: { calendars: { primary: {} } } } as never;
+      }
+      if (endpoint === "/calendar/v3/freeBusy") {
+        return { data: { calendars: { primary: { busy: [] } } } } as never;
+      }
+      return { data: { items: [] } } as never;
+    });
+    const noBusyArray = await getWorkspaceBusyBlocks(BIZ, GOOGLE_CONN, WINDOW_START, WINDOW_END);
+    expect(noBusyArray).toEqual({ busy: [], complete: true });
+
+    vi.mocked(workspaceProxyForBusiness).mockImplementation(async (_biz, link, config) => {
+      const endpoint = (config as { endpoint: string }).endpoint;
+      const connectionId = (link as { connectionId: string }).connectionId;
+      if (connectionId === "busy-conn" && endpoint === "/calendar/v3/freeBusy") {
+        return { data: null } as never;
+      }
+      if (endpoint === "/calendar/v3/freeBusy") {
+        return { data: {} } as never;
+      }
+      return { data: { items: [] } } as never;
+    });
+    const missingBody = await getWorkspaceBusyBlocks(BIZ, GOOGLE_CONN, WINDOW_START, WINDOW_END);
+    expect(missingBody).toEqual({ busy: [], complete: false });
+  });
+
+  it("keeps a busy span and marks incomplete when primary itself reports notFound", async () => {
+    vi.mocked(listGoogleBusySources).mockResolvedValue([SOURCE]);
+    vi.mocked(workspaceProxyForBusiness).mockImplementation(async (_biz, link, config) => {
+      const endpoint = (config as { endpoint: string }).endpoint;
+      const connectionId = (link as { connectionId: string }).connectionId;
+      if (connectionId === "busy-conn" && endpoint === "/calendar/v3/freeBusy") {
+        return {
+          data: {
+            calendars: {
+              primary: {
+                errors: [{ reason: "notFound" }],
+                busy: [{ start: "2026-10-09T18:00:00.000Z", end: "2026-10-09T19:00:00.000Z" }]
+              }
+            }
+          }
+        } as never;
+      }
+      if (endpoint === "/calendar/v3/freeBusy") {
+        return { data: { calendars: { primary: { busy: [] } } } } as never;
+      }
+      return { data: { items: [] } } as never;
+    });
+    const read = await getWorkspaceBusyBlocks(BIZ, GOOGLE_CONN, WINDOW_START, WINDOW_END);
+    expect(read?.complete).toBe(false);
+    expect(read?.busy).toContainEqual({
+      start: new Date("2026-10-09T18:00:00.000Z"),
+      end: new Date("2026-10-09T19:00:00.000Z")
+    });
+  });
+
+  it("marks incomplete when the busy-source list cannot be read, and still returns booking blocks", async () => {
+    vi.mocked(listGoogleBusySources).mockRejectedValueOnce(new Error("db down"));
+    vi.mocked(workspaceProxyForBusiness).mockImplementation(async (_biz, _link, config) => {
+      const endpoint = (config as { endpoint: string }).endpoint;
+      if (endpoint === "/calendar/v3/freeBusy") {
+        return {
+          data: {
+            calendars: {
+              primary: {
+                busy: [{ start: "2026-10-09T16:00:00.000Z", end: "2026-10-09T17:00:00.000Z" }]
+              }
+            }
+          }
+        } as never;
+      }
+      return { data: { items: [] } } as never;
+    });
+    const asError = await getWorkspaceBusyBlocks(BIZ, GOOGLE_CONN, WINDOW_START, WINDOW_END);
+    expect(asError?.complete).toBe(false);
+    expect(asError?.busy).toHaveLength(1);
+
+    vi.mocked(listGoogleBusySources).mockRejectedValueOnce("db down");
+    const asString = await getWorkspaceBusyBlocks(BIZ, GOOGLE_CONN, WINDOW_START, WINDOW_END);
+    expect(asString?.complete).toBe(false);
+  });
+
+  it("marks incomplete when a busy-source out-of-office read runs out of pages", async () => {
+    vi.mocked(listGoogleBusySources).mockResolvedValue([SOURCE]);
+    vi.mocked(workspaceProxyForBusiness).mockImplementation(async (_biz, link, config) => {
+      const endpoint = (config as { endpoint: string }).endpoint;
+      const connectionId = (link as { connectionId: string }).connectionId;
+      if (connectionId === "busy-conn" && endpoint.includes("/events")) {
+        return {
+          data: {
+            items: [
+              {
+                eventType: "outOfOffice",
+                start: { dateTime: "2026-10-09T18:00:00.000Z" },
+                end: { dateTime: "2026-10-09T19:00:00.000Z" }
+              }
+            ],
+            nextPageToken: "again"
+          }
+        } as never;
+      }
+      if (endpoint === "/calendar/v3/freeBusy") {
+        return { data: { calendars: { primary: { busy: [] } } } } as never;
+      }
+      return { data: { items: [] } } as never;
+    });
+    const read = await getWorkspaceBusyBlocks(BIZ, GOOGLE_CONN, WINDOW_START, WINDOW_END);
+    expect(read?.complete).toBe(false);
+    expect(read?.busy.length).toBeGreaterThan(0);
+  });
+});
+
 describe("bookCalendarAppointment, unassigned-booking owner alert (Truly, Jul 21 2026)", () => {
   const ARGS = {
     startIso: "2026-06-12T17:00:00.000Z",
@@ -1743,6 +2030,19 @@ describe("bookCalendarAppointment, unassigned-booking owner alert (Truly, Jul 21
       data: { id: "ev-1", htmlLink: "https://cal/ev-1" }
     } as never);
   }
+
+  it("writes the booking on the booking connection and does not read busy-source accounts", async () => {
+    vi.mocked(listGoogleBusySources).mockRejectedValue(new Error("busy sources are not writers"));
+    confirmGoogleCreate();
+    const result = await bookCalendarAppointment(BIZ, ARGS, "+15551230000");
+    expect(result.ok).toBe(true);
+    expect(listGoogleBusySources).not.toHaveBeenCalled();
+    const createCall = vi.mocked(workspaceProxyForBusiness).mock.calls.find((call) => {
+      const config = call[2] as { endpoint?: string; method?: string };
+      return config.method === "POST" && typeof config.endpoint === "string";
+    });
+    expect(createCall?.[1]).toMatchObject({ connectionId: "conn-1" });
+  });
 
   it("a confirmed create on a customer surface fires the alert with the booked details", async () => {
     confirmGoogleCreate();

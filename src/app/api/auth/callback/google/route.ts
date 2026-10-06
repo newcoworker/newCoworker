@@ -70,6 +70,7 @@ import {
 } from "@/lib/nango/account-identity";
 import { logger } from "@/lib/logger";
 import { randomUUID } from "crypto";
+import { completeGoogleBusySourceConnect } from "@/lib/calendar-tools/busy-google-accounts";
 
 /**
  * The provider key a first-party Google connection uses.
@@ -121,15 +122,33 @@ function dashboardRedirect(request: Request, params: Record<string, string>) {
   return NextResponse.redirect(url);
 }
 
+function bookingsRedirect(request: Request, code: string) {
+  const url = new URL("/dashboard/bookings", request.url);
+  url.searchParams.set("busyAccount", code);
+  return NextResponse.redirect(url);
+}
+
 export async function GET(request: Request) {
   const url = new URL(request.url);
   const code = url.searchParams.get("code");
   const state = url.searchParams.get("state");
   const oauthError = url.searchParams.get("error");
+  const peeked = state ? verifyGoogleOAuthState(state) : null;
+
+  // A busy-source connect returns to Bookings. The booking/mailbox connect
+  // returns to the Google integration page. The signed state is what says
+  // which flow this is; a missing or invalid state stays on the integration
+  // page, which is where a stray callback has always landed.
+  const fail = (params: Record<string, string>) => {
+    if (peeked?.purpose !== "busy") return dashboardRedirect(request, params);
+    const message = params.error ?? "";
+    const busyCode = /cancel/i.test(message) ? "cancelled" : "failed";
+    return bookingsRedirect(request, busyCode);
+  };
 
   if (oauthError) {
     // access_denied is the owner clicking Cancel, or unticking every box.
-    return dashboardRedirect(request, {
+    return fail({
       error:
         oauthError === "access_denied"
           ? "Google connection was cancelled"
@@ -138,12 +157,12 @@ export async function GET(request: Request) {
   }
 
   if (!code || !state) {
-    return dashboardRedirect(request, { error: "Google connection was cancelled" });
+    return fail({ error: "Google connection was cancelled" });
   }
 
-  const verified = verifyGoogleOAuthState(state);
+  const verified = peeked ?? verifyGoogleOAuthState(state);
   if (!verified) {
-    return dashboardRedirect(request, {
+    return fail({
       error: "Google connection expired, please try again"
     });
   }
@@ -176,7 +195,7 @@ export async function GET(request: Request) {
       // unreferenced. Hand it back rather than leaving it live on the owner's
       // account with nothing on our side pointing at it.
       await revokeGoogleToken(tokens.refreshToken ?? tokens.accessToken);
-      return dashboardRedirect(request, {
+      return fail({
         error: "Could not read the Google account, please try again"
       });
     }
@@ -189,9 +208,24 @@ export async function GET(request: Request) {
       // check constraint, and a connection that cannot refresh dies within the
       // hour with no signal the owner could act on.
       await revokeGoogleToken(tokens.accessToken);
-      return dashboardRedirect(request, {
+      return fail({
         error: "Google did not return a refresh token, please try connecting again"
       });
+    }
+
+    if (verified.purpose === "busy") {
+      // A second Google account whose primary calendar blocks open times.
+      // Not the booking writer, not a mailbox, and not a workspace seat.
+      // The lib refuses the booking account itself and enforces the busy-source
+      // limit. This branch never calls the workspace cap.
+      const busyCode = await completeGoogleBusySourceConnect({
+        businessId: verified.businessId,
+        email: identity.email,
+        accountId: identity.accountId,
+        displayName: identity.displayName,
+        tokens: directTokens
+      });
+      return bookingsRedirect(request, busyCode);
     }
 
     const capState = await resolveWorkspaceConnectionCapState(verified.businessId);
@@ -356,7 +390,7 @@ export async function GET(request: Request) {
     return dashboardRedirect(request, { workspace: "connected" });
   } catch (err) {
     if (err instanceof WorkspaceConnectionCapError) {
-      return dashboardRedirect(request, { error: err.message });
+      return fail({ error: err.message });
     }
     if (err instanceof GoogleOAuthError) {
       logger.warn("google oauth callback failed", {
@@ -364,7 +398,7 @@ export async function GET(request: Request) {
         code: err.code,
         error: err.message
       });
-      return dashboardRedirect(request, {
+      return fail({
         error:
           err.code === "invalid_grant"
             ? "Google rejected the authorization, please try connecting again"
@@ -372,6 +406,6 @@ export async function GET(request: Request) {
       });
     }
     logger.error("google oauth callback error", { error: (err as Error).message });
-    return dashboardRedirect(request, { error: "Google connection failed" });
+    return fail({ error: "Google connection failed" });
   }
 }

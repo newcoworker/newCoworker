@@ -66,6 +66,11 @@ export const OUTLOOK_KEY = "outlook";
  * a fresh mailbox row and leaves the calendar row alone.
  */
 export const OUTLOOK_KEYS = [OUTLOOK_KEY] as const;
+/**
+ * Mailbox and booking-calendar Google keys. `google-busy` is not here: that
+ * row is a busy-time source only, and adopting it on a mailbox connect (or
+ * the reverse) would retarget the wrong grant.
+ */
 export const GOOGLE_KEYS = ["google", "gmail", "google-mail", "google-calendar"] as const;
 
 function accountIdOf(row: WorkspaceOAuthConnectionRow): string | null {

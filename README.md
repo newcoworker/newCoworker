@@ -1525,22 +1525,29 @@ page.
   being offered. Pre-existing transparent mirrors are re-marked by
   `scripts/oneshot/opaque-time-off-mirrors.ts`.
 - **Extra Google calendars that block open times.** Google availability
-  always checks the connected account's primary calendar and the shared
-  booking calendar (where new bookings are written). It also checks
-  any ids in `workspace_oauth_connections.metadata.busy_calendar_ids`.
-  The public booking page, `calendar_find_slots`, and waitlist fill all
-  use `getWorkspaceBusyBlocks`, so they see the same busy set. There is
-  no "every calendar this account can see" switch: listing calendars
-  needs a Google scope outside the frozen verified set
+  always checks the booking account's primary calendar and the shared
+  booking calendar (where new bookings are written). It also checks the
+  primary calendar of each busy-source Google account, and any ids in
+  `workspace_oauth_connections.metadata.busy_calendar_ids` on the booking
+  connection. The public booking page, `calendar_find_slots`, and waitlist
+  fill all use `getWorkspaceBusyBlocks`, so they see the same busy set.
+  There is no "every calendar this account can see" switch: listing
+  calendars needs a Google scope outside the frozen verified set
   (`src/lib/google/workspace-scopes.ts`), and adding one would reopen
-  OAuth verification. Owners paste a calendar id instead. Set it on
-  **Dashboard, Bookings**, "Calendars that block open times", or `PUT
-  /api/dashboard/booking-page/busy-calendars`. To block on a personal
-  calendar that is a different Google account: in Google Calendar, share
-  that calendar with the connected account (See only free/busy is enough
-  for ordinary Busy events; See all event details is required for
-  out-of-office events to block too), then add its id. A person's own
-  calendar id is their email address. A secondary calendar's id ends in
+  OAuth verification. The happy path is a second OAuth grant with that
+  same frozen set: **Dashboard, Bookings**, "Connect another Google
+  account". The callback stores a `google-busy` row
+  (`src/lib/google/busy-source.ts`). That account's primary calendar
+  blocks open times with no share step and no pasted id. The row is not
+  the booking writer, not a mailbox, and not a workspace-connection seat.
+  A failed read of a busy-source primary marks availability incomplete.
+  Pasting a calendar id remains the collapsed advanced option, for a
+  calendar the booking account can already see (`PUT
+  /api/dashboard/booking-page/busy-calendars`). That path still requires
+  sharing the calendar with the booking account (See only free/busy is
+  enough for ordinary Busy events; See all event details is required for
+  out-of-office events to block too). A person's own calendar id is their
+  email address. A secondary calendar's id ends in
   `group.calendar.google.com` (calendar settings, Integrate calendar).
   Events marked Free do not block. Events marked Busy do. The write
   calendar does not change.

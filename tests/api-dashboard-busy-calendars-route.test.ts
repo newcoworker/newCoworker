@@ -13,8 +13,13 @@ vi.mock("@/lib/calendar-tools/busy-calendar-store", () => ({
   saveExtraBusyCalendarIds: vi.fn()
 }));
 vi.mock("@/lib/workspace/proxy", () => ({ workspaceProxyForBusiness: vi.fn() }));
+vi.mock("@/lib/calendar-tools/busy-google-accounts", () => ({
+  listGoogleBusySources: vi.fn(async () => []),
+  probeGoogleBusySource: vi.fn(async () => "ok"),
+  disconnectGoogleBusySource: vi.fn()
+}));
 
-import { GET, PUT } from "@/app/api/dashboard/booking-page/busy-calendars/route";
+import { DELETE, GET, PUT } from "@/app/api/dashboard/booking-page/busy-calendars/route";
 import { getAuthUser, requireBusinessRole } from "@/lib/auth";
 import { rateLimit } from "@/lib/rate-limit";
 import { resolveCalendarConnection } from "@/lib/voice-tools/connections";
@@ -25,6 +30,11 @@ import {
 } from "@/lib/calendar-tools/busy-calendar-store";
 import { workspaceProxyForBusiness } from "@/lib/workspace/proxy";
 import { logger } from "@/lib/logger";
+import {
+  disconnectGoogleBusySource,
+  listGoogleBusySources,
+  probeGoogleBusySource
+} from "@/lib/calendar-tools/busy-google-accounts";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
 const BASE = "http://localhost/api/dashboard/booking-page/busy-calendars";
@@ -48,6 +58,18 @@ function put(body: unknown): Promise<Response> {
   );
 }
 
+function remove(body: unknown): Promise<Response> {
+  return DELETE(
+    new Request(`${BASE}?businessId=${BIZ}`, {
+      method: "DELETE",
+      body: typeof body === "string" ? body : JSON.stringify(body),
+      headers: { "Content-Type": "application/json" }
+    })
+  );
+}
+
+const BUSY_ROW = "33333333-3333-4333-8333-333333333333";
+
 beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(getAuthUser).mockResolvedValue({ id: "u-1", isAdmin: false } as never);
@@ -63,6 +85,9 @@ beforeEach(() => {
   vi.mocked(workspaceProxyForBusiness).mockResolvedValue({
     data: { calendars: { "personal@example.com": { busy: [] } } }
   } as never);
+  vi.mocked(listGoogleBusySources).mockResolvedValue([]);
+  vi.mocked(probeGoogleBusySource).mockResolvedValue("ok");
+  vi.mocked(disconnectGoogleBusySource).mockResolvedValue({ ok: true });
 });
 
 describe("GET /api/dashboard/booking-page/busy-calendars", () => {
@@ -75,7 +100,8 @@ describe("GET /api/dashboard/booking-page/busy-calendars", () => {
         provider: "google",
         accountEmail: "owner@example.com",
         calendarIds: ["personal@example.com"],
-        writeCalendarId: "shared-cal"
+        writeCalendarId: "shared-cal",
+        busyAccounts: []
       }
     });
     expect(requireBusinessRole).toHaveBeenCalledWith(BIZ, "manage_settings");
@@ -101,8 +127,10 @@ describe("GET /api/dashboard/booking-page/busy-calendars", () => {
       provider: "microsoft",
       accountEmail: null,
       calendarIds: [],
-      writeCalendarId: null
+      writeCalendarId: null,
+      busyAccounts: []
     });
+    expect(listGoogleBusySources).not.toHaveBeenCalled();
 
     vi.mocked(resolveCalendarConnection).mockResolvedValue(null);
     const none = await get();
@@ -121,6 +149,28 @@ describe("GET /api/dashboard/booking-page/busy-calendars", () => {
   it("rate limits", async () => {
     vi.mocked(rateLimit).mockReturnValue({ success: false } as never);
     expect((await get()).status).toBe(429);
+  });
+
+  it("returns each busy-source account with the probe status", async () => {
+    vi.mocked(listGoogleBusySources).mockResolvedValue([
+      {
+        id: BUSY_ROW,
+        connectionId: "direct:busy",
+        providerConfigKey: "google-busy",
+        email: "personal@example.com",
+        needsReauth: false,
+        isActive: true
+      }
+    ]);
+    vi.mocked(probeGoogleBusySource).mockResolvedValue("unreadable");
+    const res = await get();
+    expect((await res.json()).data.busyAccounts).toEqual([
+      { id: BUSY_ROW, email: "personal@example.com", status: "unreadable" }
+    ]);
+    expect(probeGoogleBusySource).toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({ id: BUSY_ROW, connectionId: "direct:busy" })
+    );
   });
 });
 
@@ -218,5 +268,82 @@ describe("PUT /api/dashboard/booking-page/busy-calendars", () => {
     vi.mocked(rateLimit).mockReturnValue({ success: false } as never);
     expect((await put({ calendarIds: [] })).status).toBe(429);
     expect(saveExtraBusyCalendarIds).not.toHaveBeenCalled();
+  });
+
+  it("includes busy-source accounts on a successful save", async () => {
+    vi.mocked(listGoogleBusySources).mockResolvedValue([
+      {
+        id: BUSY_ROW,
+        connectionId: "direct:busy",
+        providerConfigKey: "google-busy",
+        email: null,
+        needsReauth: true,
+        isActive: false
+      }
+    ]);
+    vi.mocked(probeGoogleBusySource).mockResolvedValue("needs_reauth");
+    const res = await put({ calendarIds: [] });
+    expect((await res.json()).data.busyAccounts).toEqual([
+      { id: BUSY_ROW, email: null, status: "needs_reauth" }
+    ]);
+    expect(workspaceProxyForBusiness).not.toHaveBeenCalled();
+  });
+});
+
+describe("DELETE /api/dashboard/booking-page/busy-calendars", () => {
+  it("disconnects one busy-source account", async () => {
+    const res = await remove({ id: BUSY_ROW });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, data: { deleted: true } });
+    expect(disconnectGoogleBusySource).toHaveBeenCalledWith(BIZ, BUSY_ROW);
+    expect(requireBusinessRole).toHaveBeenCalledWith(BIZ, "manage_settings");
+  });
+
+  it("refuses the booking connection, a missing account, and a bad body", async () => {
+    vi.mocked(disconnectGoogleBusySource).mockResolvedValueOnce({
+      ok: false,
+      detail: "not_busy_source"
+    });
+    const booking = await remove({ id: BUSY_ROW });
+    expect(booking.status).toBe(400);
+    expect((await booking.json()).error.message).toBe(
+      "That account is the booking connection. Disconnect it from Integrations."
+    );
+
+    vi.mocked(disconnectGoogleBusySource).mockResolvedValueOnce({
+      ok: false,
+      detail: "not_found"
+    });
+    const missing = await remove({ id: BUSY_ROW });
+    expect(missing.status).toBe(404);
+
+    const badId = await remove({ id: "not-a-uuid" });
+    expect(badId.status).toBe(400);
+    expect((await badId.json()).error.message).toBe("That Google account was not found.");
+
+    const badJson = await remove("not json");
+    expect(badJson.status).toBe(400);
+    expect(disconnectGoogleBusySource).toHaveBeenCalledTimes(2);
+  });
+
+  it("refuses while an automation still uses the row", async () => {
+    vi.mocked(disconnectGoogleBusySource).mockResolvedValue({
+      ok: false,
+      detail: "in_use",
+      flows: [{ id: "flow-1", name: "Follow up", enabled: true }]
+    });
+    const res = await remove({ id: BUSY_ROW });
+    expect(res.status).toBe(409);
+    expect((await res.json()).error.message).toContain("Follow up");
+  });
+
+  it("requires a session and rate limits", async () => {
+    vi.mocked(getAuthUser).mockResolvedValue(null);
+    expect((await remove({ id: BUSY_ROW })).status).toBe(401);
+
+    vi.mocked(getAuthUser).mockResolvedValue({ id: "u-1", isAdmin: false } as never);
+    vi.mocked(rateLimit).mockReturnValue({ success: false } as never);
+    expect((await remove({ id: BUSY_ROW })).status).toBe(429);
+    expect(disconnectGoogleBusySource).not.toHaveBeenCalled();
   });
 });

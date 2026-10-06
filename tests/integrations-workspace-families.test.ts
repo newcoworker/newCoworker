@@ -64,6 +64,20 @@ describe("groupByWorkspaceFamily", () => {
     expect(grouped.other.map((r) => r.id)).toEqual(["o1", "o2"]);
   });
 
+  it("drops busy-source Google accounts so they do not appear as a mailbox", () => {
+    const grouped = groupByWorkspaceFamily(
+      [
+        { id: "booking", key: "google" },
+        { id: "personal", key: "google-busy" },
+        { id: "tail", key: "onedrive" }
+      ],
+      (row) => row.key
+    );
+    expect(grouped.google.map((row) => row.id)).toEqual(["booking"]);
+    expect(grouped.microsoft).toEqual([]);
+    expect(grouped.other.map((row) => row.id)).toEqual(["tail"]);
+  });
+
   it("returns all three buckets even when empty, so callers never guard", () => {
     expect(groupByWorkspaceFamily([], (r: { key: string }) => r.key)).toEqual({
       google: [],
