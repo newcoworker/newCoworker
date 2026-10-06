@@ -16,6 +16,24 @@ warning below); `debug/casa-posture-probe.ts` exists to stop that recurring.
 > headers, source disclosure, security.txt, live password minimum) and prints a
 > dated report. Anything it fails is an answer that has drifted.
 
+## Drift since the 2026 submission
+
+The table below is the text that was submitted. Do not edit it to match later
+code. Record drift here so the next reassessment does not copy a stale comment.
+
+- **#6, 2026-10-06.** The submitted comment says production HTML loads no
+  third-party script. Public marketing pages now load the Meta Pixel
+  (`https://connect.facebook.net/en_US/fbevents.js`) and send page-view events
+  to `https://www.facebook.com`. The pixel is not loaded on `/dashboard`,
+  `/admin`, `/onboard`, `/login`, `/signup`, `/widget`, or tokenized customer
+  links (`/book`, `/sign`, `/intake`, `/offer`, `/enterprise-offer`). One
+  marketing URL is also excluded because its query string is a confirmation
+  code: `/privacy/data-deletion/status`. Reassessment must not copy the
+  submitted #6 comment unchanged. The enforced CSP still does not set
+  `script-src` (Report-Only only). The report-only policy allows
+  `https://connect.facebook.net` on `script-src` and `connect-src`, and
+  `https://www.facebook.com` on `connect-src` and `img-src`.
+
 ## The five No answers, and why they were accepted
 
 | # | Gap | Status at 2026 submission |

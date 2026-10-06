@@ -8,6 +8,10 @@
 import { describe, expect, it } from "vitest";
 
 import nextConfig from "../next.config";
+import {
+  META_PIXEL_CONNECT_ORIGIN,
+  META_PIXEL_SCRIPT_ORIGIN
+} from "@/lib/marketing/meta-pixel";
 import { SITE_URL } from "@/lib/marketing/site-url";
 
 type HeaderEntry = { key: string; value: string };
@@ -51,6 +55,27 @@ describe("next.config security headers", () => {
     expect(valueOf(widget, "X-Frame-Options")).toBeUndefined();
     expect(valueOf(widget, "Content-Security-Policy")).toBeUndefined();
     expect(valueOf(widget, "X-Robots-Tag")).toBe("noindex");
+  });
+
+  it("allows the marketing Meta Pixel in the report-only policy only", async () => {
+    const baseline = ruleFor(await rules(), (source) => source !== "/widget/frame");
+    const reportOnly = valueOf(baseline, "Content-Security-Policy-Report-Only");
+    expect(reportOnly).toBeDefined();
+    const directive = (name: string) =>
+      reportOnly!.split("; ").find((part) => part.startsWith(`${name} `)) ?? "";
+    // fbevents.js and the signals config.
+    expect(directive("script-src")).toContain(META_PIXEL_SCRIPT_ORIGIN);
+    // PageView beacon (sendBeacon / fetch) and the config XHR.
+    expect(directive("connect-src")).toContain(META_PIXEL_SCRIPT_ORIGIN);
+    expect(directive("connect-src")).toContain(META_PIXEL_CONNECT_ORIGIN);
+    // Noscript image and the JS image beacon. https: already covers it; the
+    // explicit origin is what a later host allowlist has to keep.
+    expect(directive("img-src")).toContain("https:");
+    expect(directive("img-src")).toContain(META_PIXEL_CONNECT_ORIGIN);
+    // Enforcement is still the framing trio. script-src is report-only.
+    expect(valueOf(baseline, "Content-Security-Policy")).toBe(
+      "frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
+    );
   });
 
   it("keeps HSTS on both rules, since the CDN does not add it", async () => {
