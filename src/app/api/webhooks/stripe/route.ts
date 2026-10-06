@@ -31,6 +31,7 @@ import {
   syncAddonPauseWithMembership
 } from "@/lib/billing/billing-pause-effects";
 import { discountStateFromStripeSubscription } from "@/lib/billing/membership-discount";
+import { contractTermNudgeRenewalClear } from "@/lib/billing/contract-term-nudge";
 import {
   incrementLifetimeSubscriptionCount,
   markFirstPaidIfUnset,
@@ -535,6 +536,7 @@ export async function POST(request: Request) {
           // reflected without an operator touching the admin page.
           const wasCancelling =
             (existing as { cancel_at_period_end?: boolean | null }).cancel_at_period_end === true;
+          const periodCache = stripeSubscriptionPeriodCache(sub);
           // A canceled membership is not a pause, even if Stripe still has
           // pause_collection set on the dying subscription. Forcing the next
           // state to "not paused" thaws bundled packs and priority-support
@@ -576,7 +578,11 @@ export async function POST(request: Request) {
             // the admin panel's copy tells the operator that a coupon added by
             // hand in the Stripe dashboard will not show up here.
             ...(discountStateFromStripeSubscription(sub) ?? {}),
-            ...stripeSubscriptionPeriodCache(sub)
+            ...periodCache,
+            // Auto-renew advances this same row into the next prepaid term.
+            // Drop the previous term's nudge stamp in that same write so
+            // term 2 can be warned near its own end.
+            ...contractTermNudgeRenewalClear(existing, periodCache)
           });
 
           // Undo-cancel through the Stripe customer portal lands here rather
@@ -1057,7 +1063,11 @@ export async function POST(request: Request) {
                   subscriptionId,
                   "Stripe subscription retrieve failed on invoice.paid"
                 );
-            await updateSubscription(existing.id, { status: "active", ...periodCache });
+            await updateSubscription(existing.id, {
+              status: "active",
+              ...periodCache,
+              ...contractTermNudgeRenewalClear(existing, periodCache)
+            });
 
             // Anchor the 30-day lifetime refund window on the very first
             // successful invoice for this customer_profile. Subsequent paid
