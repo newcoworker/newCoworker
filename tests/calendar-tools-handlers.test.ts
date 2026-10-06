@@ -28,6 +28,9 @@ vi.mock("@/lib/calendar-tools/shared-calendar", () => ({
 vi.mock("@/lib/calendar-tools/busy-calendar-store", () => ({
   readGoogleBusyCalendarConfig: vi.fn(async () => ({ extraIds: [], accountEmail: null }))
 }));
+vi.mock("@/lib/calendar-tools/busy-source-read", () => ({
+  withSelectedBusySources: vi.fn(async (_businessId: unknown, _conn: unknown, base: unknown) => base)
+}));
 vi.mock("@/lib/calendar-tools/calendly", () => ({
   findCalendlySlots: vi.fn(),
   createCalendlyBookingLink: vi.fn()
@@ -104,6 +107,7 @@ import { bookVagaroAppointment, findVagaroSlots } from "@/lib/calendar-tools/vag
 import { bookAcuityAppointment, findAcuitySlots } from "@/lib/calendar-tools/acuity";
 import { bookCalAppointment, findCalSlots } from "@/lib/calendar-tools/cal";
 import { bookCaldavAppointment, getCaldavBusyBlocks } from "@/lib/calendar-tools/caldav";
+import { withSelectedBusySources } from "@/lib/calendar-tools/busy-source-read";
 import {
   bookingAttendeeKey,
   claimBookingDedupe,
@@ -592,6 +596,14 @@ describe("findCalendarSlots", () => {
     } as never);
     const result = await findCalendarSlots(BIZ, { durationMinutes: 30 });
     expect(result).toEqual({ ok: false, detail: "calendar_not_connected" });
+  });
+
+  it("refuses CalDAV slots when a selected account's calendar could not be read", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(CALDAV_CONN);
+    vi.mocked(getCaldavBusyBlocks).mockResolvedValue({ ok: true, busy: [] } as never);
+    vi.mocked(withSelectedBusySources).mockResolvedValueOnce({ busy: [], complete: false });
+    const result = await findCalendarSlots(BIZ, { durationMinutes: 30 });
+    expect(result).toEqual({ ok: false, detail: "calendar_lookup_failed" });
   });
 
   it("echoes a null purpose on the CalDAV path when none was asked", async () => {
@@ -3004,6 +3016,33 @@ describe("getWorkspaceBusyBlocks (direct, the booking page's busy fetch)", () =>
   it("returns null when the proxy yields nothing (calendar_not_connected shape)", async () => {
     vi.mocked(workspaceProxyForBusiness).mockResolvedValue(null as never);
     expect(await getWorkspaceBusyBlocks(BIZ, GOOGLE_CONN, WINDOW_START, WINDOW_END)).toBeNull();
+    expect(withSelectedBusySources).not.toHaveBeenCalled();
+  });
+
+  it("folds selected-account busy into the booking connection's read", async () => {
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({
+      data: {
+        calendars: {
+          primary: { busy: [{ start: "2026-01-05T15:00:00Z", end: "2026-01-05T16:00:00Z" }] }
+        }
+      }
+    } as never);
+    vi.mocked(withSelectedBusySources).mockImplementationOnce(async (_businessId, conn, base) => {
+      expect(conn).toMatchObject({ connectionId: "conn-1", providerConfigKey: "google-calendar" });
+      return {
+        busy: [
+          ...base.busy,
+          { start: new Date("2026-01-05T18:00:00Z"), end: new Date("2026-01-05T19:00:00Z") }
+        ],
+        complete: false
+      };
+    });
+    const read = await getWorkspaceBusyBlocks(BIZ, GOOGLE_CONN, WINDOW_START, WINDOW_END);
+    expect(read?.complete).toBe(false);
+    expect(read?.busy.map((block) => block.start.toISOString())).toEqual([
+      "2026-01-05T15:00:00.000Z",
+      "2026-01-05T18:00:00.000Z"
+    ]);
   });
 });
 

@@ -1,14 +1,16 @@
 /**
- * Extra Google calendars that block booking availability.
+ * What blocks booking open times, besides the booking account itself.
  *
  * GET  /api/dashboard/booking-page/busy-calendars?businessId=<uuid>
- *        → { provider, accountEmail, calendarIds, writeCalendarId }
- * PUT  same URL, body { calendarIds: string[] }
- *        → the saved list, plus a freeBusy probe so the owner can see when
- *          a calendar is not shared with the connected account.
+ *        → { provider, accountEmail, accounts, calendarIds, writeCalendarId,
+ *            accountWarnings, staleAccounts }
+ * PUT  same URL, body { connectionRefs?: string[], calendarIds?: string[] }
  *
- * Bookings keep writing to the shared write calendar. This list only
- * adds calendars whose busy time is subtracted from open slots.
+ * `connectionRefs` are Integrations accounts already connected. Each one
+ * is read with its own token. `calendarIds` is the collapsed paste list:
+ * calendars the booking Google account can already see.
+ *
+ * Bookings keep writing to the shared write calendar.
  *
  * Auth matches the Bookings page: getAuthUser + manage_settings.
  */
@@ -32,6 +34,16 @@ import {
   readGoogleBusyCalendarConfig,
   saveExtraBusyCalendarIds
 } from "@/lib/calendar-tools/busy-calendar-store";
+import { readSelectedConnectionPrimaryBusy } from "@/lib/calendar-tools/busy-source-read";
+import {
+  BUSY_SOURCE_REF_MAX,
+  normalizeBusySourceRefsForSave
+} from "@/lib/calendar-tools/busy-sources";
+import {
+  listBusySourceAccounts,
+  listSelectedBusyConnections,
+  saveBusySourceRefs
+} from "@/lib/calendar-tools/busy-source-store";
 
 export const dynamic = "force-dynamic";
 
@@ -40,9 +52,14 @@ const WRITE_RATE = { interval: 60 * 1000, maxRequests: 20 };
 
 const querySchema = z.object({ businessId: z.string().uuid() });
 
-const putSchema = z.object({
-  calendarIds: z.array(z.unknown()).max(BUSY_CALENDAR_LIST_MAX + 5)
-});
+const putSchema = z
+  .object({
+    calendarIds: z.array(z.unknown()).max(BUSY_CALENDAR_LIST_MAX + 5).optional(),
+    connectionRefs: z.array(z.string()).max(BUSY_SOURCE_REF_MAX + 5).optional()
+  })
+  .refine((body) => body.calendarIds !== undefined || body.connectionRefs !== undefined, {
+    message: "nothing_to_save"
+  });
 
 async function authedBusinessId(request: Request): Promise<string> {
   const user = await getAuthUser();
@@ -53,10 +70,12 @@ async function authedBusinessId(request: Request): Promise<string> {
   return businessId;
 }
 
-function validationMessage(detail: "invalid_calendar_id" | "too_many"): string {
-  return detail === "too_many"
-    ? "Ten extra calendars is the limit."
-    : "That calendar id is not valid.";
+function validationMessage(detail: "invalid_calendar_id" | "too_many" | "invalid_connection" | "too_many_accounts" | "nothing_to_save"): string {
+  if (detail === "too_many") return "Ten extra calendars is the limit.";
+  if (detail === "too_many_accounts") return "Ten connected accounts is the limit.";
+  if (detail === "invalid_connection") return "That account is not a connected calendar.";
+  if (detail === "nothing_to_save") return "Nothing to save.";
+  return "That calendar id is not valid.";
 }
 
 async function probeExtraCalendars(
@@ -95,6 +114,63 @@ async function probeExtraCalendars(
   }
 }
 
+type AccountWarning = { ref: string; reason: "unreadable" };
+
+type AccountProbe = { warnings: AccountWarning[]; stale: boolean };
+
+async function probeSelectedAccounts(
+  businessId: string,
+  booking: { provider: string; connectionId: string; providerConfigKey: string } | null
+): Promise<AccountProbe> {
+  if (!booking) return { warnings: [], stale: false };
+  const { connections, stale } = await listSelectedBusyConnections(businessId, booking);
+  if (connections.length === 0) return { warnings: [], stale };
+  const now = new Date();
+  const windowEnd = new Date(now.getTime() + 60 * 60 * 1000);
+  const warnings: AccountWarning[] = [];
+  await Promise.all(
+    connections.map(async (link) => {
+      try {
+        const read = await readSelectedConnectionPrimaryBusy(businessId, link, now, windowEnd);
+        if (!read || !read.complete) warnings.push({ ref: link.ref, reason: "unreadable" });
+      } catch (err) {
+        logger.warn("busy-calendars: selected account probe failed", {
+          businessId,
+          ref: link.ref,
+          error: err instanceof Error ? err.message : String(err)
+        });
+        warnings.push({ ref: link.ref, reason: "unreadable" });
+      }
+    })
+  );
+  return { warnings, stale };
+}
+
+async function busyCalendarPayload(businessId: string, probe: AccountProbe) {
+  const conn = await resolveCalendarConnection(businessId);
+  const [listed, shared] = await Promise.all([
+    listBusySourceAccounts(businessId),
+    getSharedCalendar(businessId)
+  ]);
+  const bookingAccount = listed.accounts.find((account) => account.alwaysIncluded) ?? null;
+  let calendarIds: string[] = [];
+  let accountEmail = bookingAccount?.email ?? null;
+  if (conn?.provider === "google") {
+    const config = await readGoogleBusyCalendarConfig(businessId, conn);
+    calendarIds = config.extraIds;
+    accountEmail = accountEmail ?? config.accountEmail;
+  }
+  return {
+    provider: conn?.provider ?? null,
+    accountEmail,
+    accounts: listed.accounts,
+    accountWarnings: probe.warnings,
+    staleAccounts: probe.stale,
+    calendarIds,
+    writeCalendarId: shared?.calendarId ?? null
+  };
+}
+
 export async function GET(request: Request) {
   try {
     const businessId = await authedBusinessId(request);
@@ -104,25 +180,8 @@ export async function GET(request: Request) {
     }
 
     const conn = await resolveCalendarConnection(businessId);
-    if (!conn || conn.provider !== "google") {
-      return successResponse({
-        provider: conn?.provider ?? null,
-        accountEmail: null,
-        calendarIds: [],
-        writeCalendarId: null
-      });
-    }
-
-    const [config, shared] = await Promise.all([
-      readGoogleBusyCalendarConfig(businessId, conn),
-      getSharedCalendar(businessId)
-    ]);
-    return successResponse({
-      provider: "google",
-      accountEmail: config.accountEmail,
-      calendarIds: config.extraIds,
-      writeCalendarId: shared?.calendarId ?? null
-    });
+    const probe = await probeSelectedAccounts(businessId, conn);
+    return successResponse(await busyCalendarPayload(businessId, probe));
   } catch (error) {
     return handleRouteError(error);
   }
@@ -138,42 +197,75 @@ export async function PUT(request: Request) {
 
     const parsed = putSchema.safeParse(await request.json());
     if (!parsed.success) {
-      const tooLong = parsed.error.issues.some((issue) => issue.code === "too_big");
-      return errorResponse(
-        "VALIDATION_ERROR",
-        validationMessage(tooLong ? "too_many" : "invalid_calendar_id")
-      );
-    }
-    const normalized = normalizeBusyCalendarIdsForSave(parsed.data.calendarIds);
-    if (!normalized.ok) {
-      return errorResponse("VALIDATION_ERROR", validationMessage(normalized.detail));
+      const issues = parsed.error.issues;
+      if (issues.some((issue) => issue.code === "too_big" && issue.path[0] === "connectionRefs")) {
+        return errorResponse("VALIDATION_ERROR", validationMessage("too_many_accounts"));
+      }
+      if (issues.some((issue) => issue.code === "too_big" && issue.path[0] === "calendarIds")) {
+        return errorResponse("VALIDATION_ERROR", validationMessage("too_many"));
+      }
+      if (issues.some((issue) => issue.path[0] === "connectionRefs")) {
+        return errorResponse("VALIDATION_ERROR", validationMessage("invalid_connection"));
+      }
+      if (issues.some((issue) => issue.message === "nothing_to_save")) {
+        return errorResponse("VALIDATION_ERROR", validationMessage("nothing_to_save"));
+      }
+      return errorResponse("VALIDATION_ERROR", validationMessage("invalid_calendar_id"));
     }
 
     const conn = await resolveCalendarConnection(businessId);
-    if (!conn || conn.provider !== "google") {
-      return errorResponse(
-        "VALIDATION_ERROR",
-        "Extra busy calendars are available for a connected Google calendar."
+    let normalizedCalendarIds: string[] | null = null;
+    if (parsed.data.calendarIds !== undefined) {
+      if (conn?.provider !== "google") {
+        return errorResponse(
+          "VALIDATION_ERROR",
+          "Extra busy calendars are available for a connected Google calendar."
+        );
+      }
+      const normalized = normalizeBusyCalendarIdsForSave(parsed.data.calendarIds);
+      if (!normalized.ok) {
+        return errorResponse("VALIDATION_ERROR", validationMessage(normalized.detail));
+      }
+      normalizedCalendarIds = normalized.ids;
+    }
+
+    if (parsed.data.connectionRefs !== undefined) {
+      const listed = await listBusySourceAccounts(businessId);
+      const selectable = new Set(
+        listed.accounts.filter((account) => !account.alwaysIncluded).map((account) => account.ref)
       );
+      const normalized = normalizeBusySourceRefsForSave(parsed.data.connectionRefs, selectable);
+      if (!normalized.ok) {
+        return errorResponse(
+          "VALIDATION_ERROR",
+          validationMessage(normalized.detail === "too_many" ? "too_many_accounts" : "invalid_connection")
+        );
+      }
+      const saved = await saveBusySourceRefs(businessId, normalized.refs);
+      if (!saved.ok) {
+        return errorResponse("NOT_FOUND", "Open Bookings once, then try again.");
+      }
     }
 
-    const saved = await saveExtraBusyCalendarIds(businessId, conn, normalized.ids);
-    if (!saved.ok) {
-      return errorResponse("NOT_FOUND", "Connect a Google calendar first.");
+    let pasteWarnings: BusyCalendarWarning[] = [];
+    let accessCheck: "ok" | "unavailable" | undefined;
+    if (normalizedCalendarIds && conn?.provider === "google") {
+      const saved = await saveExtraBusyCalendarIds(businessId, conn, normalizedCalendarIds);
+      if (!saved.ok) {
+        return errorResponse("NOT_FOUND", "Connect a Google calendar first.");
+      }
+      const probe = await probeExtraCalendars(businessId, conn, normalizedCalendarIds);
+      pasteWarnings = probe.warnings;
+      accessCheck = probe.accessCheck;
     }
 
-    const [config, shared, probe] = await Promise.all([
-      readGoogleBusyCalendarConfig(businessId, conn),
-      getSharedCalendar(businessId),
-      probeExtraCalendars(businessId, conn, normalized.ids)
-    ]);
+    const probe = await probeSelectedAccounts(businessId, conn);
+    const body = await busyCalendarPayload(businessId, probe);
     return successResponse({
-      provider: "google",
-      accountEmail: config.accountEmail,
-      calendarIds: normalized.ids,
-      writeCalendarId: shared?.calendarId ?? null,
-      warnings: probe.warnings,
-      accessCheck: probe.accessCheck
+      ...body,
+      ...(parsed.data.calendarIds !== undefined
+        ? { warnings: pasteWarnings, accessCheck: accessCheck ?? "ok" }
+        : {})
     });
   } catch (error) {
     return handleRouteError(error);
