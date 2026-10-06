@@ -4,6 +4,10 @@ import type { NextConfig } from "next";
 import createNextIntlPlugin from "next-intl/plugin";
 // Imported rather than re-declared, per the single-home rule this constant
 // documents. It has no dependencies, so it is safe to pull into the config.
+import {
+  META_PIXEL_CONNECT_ORIGIN,
+  META_PIXEL_SCRIPT_ORIGIN
+} from "./src/lib/marketing/meta-pixel";
 import { SITE_URL } from "./src/lib/marketing/site-url";
 
 const withNextIntl = createNextIntlPlugin("./src/i18n/request.ts");
@@ -41,16 +45,26 @@ const projectRoot = path.dirname(fileURLToPath(import.meta.url));
 // touches the database. See that route for the cost reasoning.
 const cspReportOnly = [
   "default-src 'self'",
-  "script-src 'self'",
+  // connect.facebook.net is the Meta Pixel loader (fbevents.js and the
+  // signals config). Marketing pages only. The enforced policy below does
+  // not set script-src, so this line is what keeps the report-only policy
+  // from flagging every marketing page view. The inline bootstrap is still
+  // reported, same as Next's own inline scripts, until nonces exist.
+  `script-src 'self' ${META_PIXEL_SCRIPT_ORIGIN}`,
   // public/sw.js. Without this, worker-src falls back to script-src, which
   // happens to allow it today; naming it explicitly means a future tightening
   // of script-src cannot silently kill push delivery, whose only symptom
   // would be alerts that stop arriving on devices we do not own.
   "worker-src 'self'",
   "style-src 'self' 'unsafe-inline'",
-  "img-src 'self' data: blob: https:",
+  // https: already allows the pixel image. The explicit facebook origin is
+  // the one the noscript tag and the JS beacon use, so a later tightening
+  // of the scheme cannot drop it silently.
+  `img-src 'self' data: blob: https: ${META_PIXEL_CONNECT_ORIGIN}`,
   "font-src 'self' data:",
-  "connect-src 'self' https://*.supabase.co wss://*.supabase.co https://api.nango.dev",
+  // www.facebook.com/tr is the PageView beacon (image and sendBeacon).
+  // connect.facebook.net is also fetched as XHR for the pixel config.
+  `connect-src 'self' https://*.supabase.co wss://*.supabase.co https://api.nango.dev ${META_PIXEL_SCRIPT_ORIGIN} ${META_PIXEL_CONNECT_ORIGIN}`,
   "form-action 'self' https://checkout.stripe.com",
   "frame-ancestors 'none'",
   "base-uri 'self'",
