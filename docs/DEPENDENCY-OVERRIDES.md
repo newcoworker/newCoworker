@@ -85,7 +85,7 @@ audits every tree the way CI does, dev deps included).
 
 | Package | Pin | Why |
 | --- | --- | --- |
-| `sharp` | `^0.35.3` | advisory floor in the attachment-processing chain |
+| `sharp` | `^0.35.5` | GHSA-wq5f-xc86-pv6w (librsvg CVE-2026-96889, affected `<0.35.5`) in wrangler's attachment-processing chain. Caret stays on 0.35.x. |
 | `undici` | `^7.29.0` | GHSA-8xcm-r25x-g524 / GHSA-4cwx-7wf7-3272; CARET deliberately, not `>=` (an unbounded `>=` once resolved to a v8 major the tooling did not expect) |
 
 ### `vps/aiflow-render/`

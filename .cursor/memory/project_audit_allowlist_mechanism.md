@@ -60,6 +60,12 @@ it.
 `braces` still has no release newer than 3.0.3, so its zapier allowlist row
 stays. It expires 2026-11-07. Delete that row when a patched release exists.
 
+**Cleared 2026-10-06:** `sharp` 0.35.5 is the first release outside
+`GHSA-wq5f-xc86-pv6w` (librsvg CVE-2026-96889, affected `<0.35.5`).
+`cloudflare/email-worker` had 0.35.4 through an override of `^0.35.3`.
+The override is now `^0.35.5` and the lockfile resolved 0.35.5. Do not
+allowlist it. Root was already on `^0.35.5`.
+
 **Cleared 2026-10-06:** `proxy-addr` 2.0.8 is the first release outside
 `GHSA-jqcg-44mw-7w3h` (IP spoofing via an IPv4-mapped IPv6 trust subnet,
 affected `>=1.1.0 <2.0.8`). `vps/data-api` and `vps/aiflow-render` had 2.0.7
