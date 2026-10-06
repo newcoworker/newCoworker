@@ -19,6 +19,7 @@
  * the database on import. Hence a separate, client-safe, three-way split.
  */
 import { GOOGLE_KEYS, OUTLOOK_KEYS } from "@/lib/workspace/reconnect";
+import { isGoogleBusySourceKey } from "@/lib/google/busy-source";
 
 export type WorkspaceFamily = "google" | "microsoft" | "other";
 
@@ -62,6 +63,14 @@ export function groupByWorkspaceFamily<T>(
   keyOf: (row: T) => string
 ): Record<WorkspaceFamily, T[]> {
   const grouped: Record<WorkspaceFamily, T[]> = { google: [], microsoft: [], other: [] };
-  for (const row of rows) grouped[workspaceFamilyOf(keyOf(row))].push(row);
+  for (const row of rows) {
+    const key = keyOf(row);
+    // Busy-source accounts are managed on Bookings, not as a mailbox tile.
+    // Leaving them in "other" would show a personal calendar under
+    // "Other 3rd Party Connections", and putting them on the Google tile
+    // would offer a mailbox reconnect against the wrong grant.
+    if (isGoogleBusySourceKey(key)) continue;
+    grouped[workspaceFamilyOf(key)].push(row);
+  }
   return grouped;
 }

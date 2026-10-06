@@ -514,3 +514,145 @@ describe("google callback route", () => {
     expect(res.headers.get("location")).toContain("rejected");
   });
 });
+
+describe("google callback, busy-source purpose", () => {
+  function busyRequest(state = createGoogleOAuthState(BIZ, Date.now(), "busy")) {
+    return callbackRequest(state);
+  }
+
+  it("stores a google-busy row and does not touch the booking seat", async () => {
+    vi.mocked(fetchGoogleIdentity).mockResolvedValue({
+      accountId: "sub-personal",
+      email: "personal@example.com",
+      displayName: "Personal"
+    } as never);
+    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([nangoRow()] as never);
+
+    const res = await CALLBACK(busyRequest());
+
+    expect(res.headers.get("location")).toContain("/dashboard/bookings");
+    expect(res.headers.get("location")).toContain("busyAccount=connected");
+    expect(insertDirectWorkspaceConnection).toHaveBeenCalledWith(
+      expect.objectContaining({
+        businessId: BIZ,
+        providerConfigKey: "google-busy",
+        metadata: expect.objectContaining({
+          connection_role: "busy_source",
+          connected_via: "google_busy_oauth",
+          provider_account_email: "personal@example.com",
+          provider_account_display_name: "Personal",
+          provider_account_id: "sub-personal"
+        })
+      })
+    );
+    expect(flipWorkspaceConnectionToDirect).not.toHaveBeenCalled();
+    expect(assertWorkspaceConnectionAllowed).not.toHaveBeenCalled();
+    expect(resolveWorkspaceConnectionCapState).not.toHaveBeenCalled();
+    expect(settleWorkspaceConnectionInsert).not.toHaveBeenCalled();
+    expect(revokeGoogleToken).not.toHaveBeenCalled();
+  });
+
+  it("refuses the booking account and revokes only the new refresh token", async () => {
+    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([nangoRow()] as never);
+    const res = await CALLBACK(busyRequest());
+    expect(res.headers.get("location")).toContain("busyAccount=already_booking");
+    expect(insertDirectWorkspaceConnection).not.toHaveBeenCalled();
+    expect(flipWorkspaceConnectionToDirect).not.toHaveBeenCalled();
+    expect(revokeGoogleToken).toHaveBeenCalledWith("rt");
+  });
+
+  it("refuses an eleventh busy-source account", async () => {
+    vi.mocked(fetchGoogleIdentity).mockResolvedValue({
+      accountId: "sub-new",
+      email: "eleventh@example.com",
+      displayName: null
+    } as never);
+    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue(
+      Array.from({ length: 10 }, (_, index) =>
+        nangoRow({
+          id: `busy-${index}`,
+          provider_config_key: "google-busy",
+          metadata: { provider_account_email: `busy${index}@example.com` }
+        })
+      ) as never
+    );
+    const res = await CALLBACK(busyRequest());
+    expect(res.headers.get("location")).toContain("busyAccount=limit");
+    expect(insertDirectWorkspaceConnection).not.toHaveBeenCalled();
+    expect(revokeGoogleToken).toHaveBeenCalledWith("rt");
+  });
+
+  it("reconnects an existing busy-source row and leaves the booking row", async () => {
+    vi.mocked(fetchGoogleIdentity).mockResolvedValue({
+      accountId: "sub-personal",
+      email: "personal@example.com",
+      displayName: "Personal"
+    } as never);
+    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
+      nangoRow(),
+      nangoRow({
+        id: "busy-row",
+        provider_config_key: "google-busy",
+        metadata: {
+          provider_account_email: "personal@example.com",
+          shared_calendar_id: "write-cal"
+        }
+      })
+    ] as never);
+    const res = await CALLBACK(busyRequest());
+    expect(res.headers.get("location")).toContain("busyAccount=connected");
+    expect(flipWorkspaceConnectionToDirect).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: "busy-row",
+        metadata: expect.objectContaining({
+          connection_role: "busy_source",
+          provider_account_email: "personal@example.com",
+          shared_calendar_id: "write-cal"
+        })
+      })
+    );
+    expect(insertDirectWorkspaceConnection).not.toHaveBeenCalled();
+    expect(revokeGoogleToken).not.toHaveBeenCalled();
+  });
+
+  it("sends a cancelled or failed busy-source consent back to Bookings", async () => {
+    const state = createGoogleOAuthState(BIZ, Date.now(), "busy");
+    const cancelled = await CALLBACK(
+      new Request(
+        `http://localhost/api/auth/callback/google?error=access_denied&state=${encodeURIComponent(state)}`
+      )
+    );
+    expect(cancelled.headers.get("location")).toContain("/dashboard/bookings");
+    expect(cancelled.headers.get("location")).toContain("busyAccount=cancelled");
+    expect(exchangeGoogleAuthCode).not.toHaveBeenCalled();
+
+    const failed = await CALLBACK(
+      new Request(
+        `http://localhost/api/auth/callback/google?error=server_error&state=${encodeURIComponent(state)}`
+      )
+    );
+    expect(failed.headers.get("location")).toContain("busyAccount=failed");
+
+    const noCode = await CALLBACK(
+      new Request(
+        `http://localhost/api/auth/callback/google?state=${encodeURIComponent(state)}`
+      )
+    );
+    expect(noCode.headers.get("location")).toContain("busyAccount=cancelled");
+  });
+
+  it("maps a rejected busy-source exchange to Bookings", async () => {
+    const { GoogleOAuthError } = await import("@/lib/google/oauth");
+    vi.mocked(exchangeGoogleAuthCode).mockRejectedValue(
+      new GoogleOAuthError("invalid_grant", "bad code", 400)
+    );
+    const rejected = await CALLBACK(busyRequest());
+    expect(rejected.headers.get("location")).toContain("/dashboard/bookings");
+    expect(rejected.headers.get("location")).toContain("busyAccount=failed");
+
+    vi.mocked(exchangeGoogleAuthCode).mockResolvedValue(tokenSet() as never);
+    vi.mocked(listWorkspaceOAuthConnections).mockRejectedValue(new Error("db down"));
+    const blown = await CALLBACK(busyRequest());
+    expect(blown.headers.get("location")).toContain("busyAccount=failed");
+  });
+});

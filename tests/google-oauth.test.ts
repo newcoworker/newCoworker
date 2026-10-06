@@ -48,6 +48,15 @@ describe("lib/google/oauth", () => {
       expect(verifyGoogleOAuthState(state)).toEqual({ businessId: "biz-1" });
     });
 
+    it("round-trips a busy-source purpose and ignores any other purpose", () => {
+      const t0 = 1_000_000;
+      const state = createGoogleOAuthState("biz-1", t0, "busy");
+      expect(verifyGoogleOAuthState(state, t0)).toEqual({
+        businessId: "biz-1",
+        purpose: "busy"
+      });
+    });
+
     it("refuses a tampered or expired state", () => {
       expect(verifyGoogleOAuthState("garbage")).toBeNull();
       const t0 = 1_000_000;
@@ -110,6 +119,15 @@ describe("lib/google/oauth", () => {
       const url = new URL(buildGoogleAuthorizeUrl("state-123"));
       expect(url.searchParams.get("access_type")).toBe("offline");
       expect(url.searchParams.get("prompt")).toBe("consent");
+    });
+
+    it("asks the owner to pick an account when a busy-source connect requests it", () => {
+      // prompt=consent stays, so Google still returns a refresh token. select_account
+      // is what lets the owner choose a different Google account than the booking one.
+      const url = new URL(buildGoogleAuthorizeUrl("state-123", { selectAccount: true }));
+      expect(url.searchParams.get("prompt")).toBe("consent select_account");
+      expect(url.searchParams.get("scope")?.split(" ")).toEqual([...GOOGLE_WORKSPACE_SCOPES]);
+      expect(url.searchParams.get("include_granted_scopes")).toBe("false");
     });
 
     it("disables incremental authorization", () => {

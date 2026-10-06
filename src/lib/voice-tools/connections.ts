@@ -25,6 +25,10 @@ import { getActiveCaldavConnectionId } from "@/lib/db/caldav-connections";
 // all-in-one Google connect).
 const NATIVE_CALENDAR_KEYS = ["google-calendar", "outlook-calendar"] as const;
 const FALLBACK_CALENDAR_KEYS = ["google", "outlook"] as const;
+// `google-busy` is intentionally absent from every key list in this file.
+// It is a second Google grant used only to read that account's primary
+// calendar for availability. Adding it here would make it the booking
+// writer or a mailbox.
 
 /**
  * Synthetic providerConfigKey marking a DIRECT Calendly connection (owner

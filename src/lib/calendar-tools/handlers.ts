@@ -27,6 +27,10 @@ import {
   type FreeBusyCalendarEntry
 } from "@/lib/calendar-tools/busy-calendars";
 import { readGoogleBusyCalendarConfig } from "@/lib/calendar-tools/busy-calendar-store";
+import {
+  listGoogleBusySources,
+  type GoogleBusySourceAccount
+} from "@/lib/calendar-tools/busy-google-accounts";
 import { createCalendlyBookingLink, findCalendlySlots } from "@/lib/calendar-tools/calendly";
 import { bookVagaroAppointment, findVagaroSlots } from "@/lib/calendar-tools/vagaro";
 import { bookAcuityAppointment, findAcuitySlots } from "@/lib/calendar-tools/acuity";
@@ -689,12 +693,104 @@ async function readGoogleOutOfOfficeBusy(
   return { busy, complete: false };
 }
 
+function busySourceErrorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * Busy blocks from one busy-source Google account's own primary calendar.
+ *
+ * Queried on THAT account's grant, not the booking connection, so the owner
+ * does not share the calendar or paste its id. A failure marks the answer
+ * incomplete: this primary is not a free/busy-only share, and treating a
+ * missed read as free time would offer slots the personal calendar blocks.
+ * Blocks that did come back are kept.
+ */
+async function readGoogleBusySourceBlocks(
+  businessId: string,
+  source: GoogleBusySourceAccount,
+  windowStart: Date,
+  windowEnd: Date,
+  timeZone: string
+): Promise<WorkspaceBusyRead> {
+  const link = {
+    connectionId: source.connectionId,
+    providerConfigKey: source.providerConfigKey
+  };
+  const [freeBusyResult, oooResult] = await Promise.all([
+    workspaceProxyForBusiness(businessId, link, {
+      endpoint: "/calendar/v3/freeBusy",
+      method: "POST",
+      data: {
+        timeMin: windowStart.toISOString(),
+        timeMax: windowEnd.toISOString(),
+        items: [{ id: "primary" }]
+      }
+    }).then(
+      (res) => ({ ok: true as const, res }),
+      (err: unknown) => ({ ok: false as const, err })
+    ),
+    readGoogleOutOfOfficeBusy(
+      businessId,
+      link,
+      "primary",
+      windowStart,
+      windowEnd,
+      timeZone
+    ).then(
+      (read) => ({ ok: true as const, read }),
+      (err: unknown) => ({ ok: false as const, err })
+    )
+  ]);
+
+  const busy: Array<{ start: Date; end: Date }> = [];
+  let complete = true;
+
+  if (!freeBusyResult.ok || !freeBusyResult.res) {
+    complete = false;
+    logger.warn("google busy-source freeBusy failed", {
+      businessId,
+      connectionRowId: source.id,
+      error: freeBusyResult.ok ? "no_connection" : busySourceErrorText(freeBusyResult.err)
+    });
+  } else {
+    const data = freeBusyResult.res.data as FreeBusyBody;
+    const warnings = freeBusyCalendarWarnings(data?.calendars, ["primary"]);
+    if (warnings.length > 0) {
+      complete = false;
+      logger.warn("google busy-source freeBusy could not read primary", {
+        businessId,
+        connectionRowId: source.id,
+        warnings
+      });
+    }
+    for (const block of Object.values(data?.calendars ?? {}).flatMap((entry) => entry.busy ?? [])) {
+      busy.push({ start: new Date(block.start), end: new Date(block.end) });
+    }
+  }
+
+  if (!oooResult.ok || !oooResult.read) {
+    complete = false;
+    logger.warn("google busy-source out-of-office read failed", {
+      businessId,
+      connectionRowId: source.id,
+      error: oooResult.ok ? "no_connection" : busySourceErrorText(oooResult.err)
+    });
+  } else {
+    busy.push(...oooResult.read.busy);
+    if (!oooResult.read.complete) complete = false;
+  }
+
+  return { busy, complete };
+}
+
 /**
  * Raw busy blocks for a Google/Microsoft workspace connection.
  *
  * Google checks the connected account's primary calendar, the shared
- * write calendar, and any extra busy calendars stored on the
- * connection (`metadata.busy_calendar_ids`). Microsoft checks the mailbox
+ * write calendar, any extra busy calendars stored on the
+ * connection (`metadata.busy_calendar_ids`), and the primary calendar of
+ * each busy-source Google account (`google-busy` rows). Microsoft checks the mailbox
  * schedule plus the shared calendar. Returns null when the proxy yields
  * nothing (treat as calendar_not_connected).
  *
@@ -814,6 +910,32 @@ export async function getWorkspaceBusyBlocks(
       }
       busy.push(...read.busy);
       complete = complete && read.complete;
+    }
+
+    // Busy-source accounts are other Google grants. Their primary calendars
+    // block on top of the booking connection. A list failure, or a failed
+    // read of any one of them, marks the answer incomplete so a personal
+    // calendar we could not see is not treated as free.
+    let sources: GoogleBusySourceAccount[] = [];
+    try {
+      sources = await listGoogleBusySources(businessId);
+    } catch (err) {
+      complete = false;
+      logger.warn("google busy-source list failed", {
+        businessId,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
+    if (sources.length > 0) {
+      const sourceReads = await Promise.all(
+        sources.map((source) =>
+          readGoogleBusySourceBlocks(businessId, source, windowStart, windowEnd, timeZone)
+        )
+      );
+      for (const read of sourceReads) {
+        busy.push(...read.busy);
+        complete = complete && read.complete;
+      }
     }
     return { busy, complete };
   }

@@ -7,7 +7,11 @@
  * and Outlook are first-party since Aug 2026) also consume the platform's
  * ACCOUNT-WIDE Nango quota (10 on the free plan). Direct rows count against
  * the cap too, on purpose: exempting them would silently hand lower tiers
- * unlimited mailboxes, a tier regression nobody decided to make. Starter
+ * unlimited mailboxes, a tier regression nobody decided to make. The one
+ * exception is `google-busy`: a second Google account used only to read that
+ * account's primary calendar for booking availability. It is not a mailbox,
+ * nothing polls it, and counting it would refuse the feature on Starter,
+ * whose one seat is already the booking account. Starter
  * gets 1, Standard 10, Enterprise unlimited, per-deal overridable via
  * `businesses.enterprise_limits.workspaceConnectionsMax` (same patch
  * mechanism as the other enterprise limits).
@@ -24,6 +28,7 @@
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { listWorkspaceOAuthConnections } from "@/lib/db/workspace-oauth-connections";
+import { isGoogleBusySourceKey } from "@/lib/google/busy-source";
 import { getTierLimits } from "@/lib/plans/limits";
 import type { PlanTier } from "@/lib/plans/tier";
 
@@ -39,6 +44,23 @@ export type WorkspaceConnectionCapState = {
 
 function isPlanTier(value: unknown): value is PlanTier {
   return value === "starter" || value === "standard" || value === "enterprise";
+}
+
+/**
+ * Rows that consume a workspace-connection seat.
+ *
+ * Busy-source Google accounts are excluded. See the module comment.
+ */
+export function workspaceConnectionSeatCount(
+  rows: readonly { provider_config_key?: string | null }[]
+): number {
+  return rows.filter((row) => !isGoogleBusySourceKey(row.provider_config_key)).length;
+}
+
+function workspaceConnectionSeatRows<T extends { provider_config_key?: string | null }>(
+  rows: readonly T[]
+): T[] {
+  return rows.filter((row) => !isGoogleBusySourceKey(row.provider_config_key));
 }
 
 /**
@@ -88,7 +110,11 @@ export async function resolveWorkspaceConnectionCapState(
   if (error) throw new Error(`resolveWorkspaceConnectionCapState: ${error.message}`);
   const row = data as { tier?: string | null; enterprise_limits?: unknown } | null;
   const rows = await listWorkspaceOAuthConnections(businessId, db);
-  return workspaceConnectionCapState(row?.tier, rows.length, row?.enterprise_limits ?? undefined);
+  return workspaceConnectionCapState(
+    row?.tier,
+    workspaceConnectionSeatCount(rows),
+    row?.enterprise_limits ?? undefined
+  );
 }
 
 /**
@@ -137,10 +163,15 @@ export async function settleWorkspaceConnectionInsert(
   if (error) throw new Error(`settleWorkspaceConnectionInsert: ${error.message}`);
   const row = data as { tier?: string | null; enterprise_limits?: unknown } | null;
   const rows = await listWorkspaceOAuthConnections(businessId, db);
-  const state = workspaceConnectionCapState(row?.tier, rows.length, row?.enterprise_limits ?? undefined);
+  const seats = workspaceConnectionSeatRows(rows);
+  const state = workspaceConnectionCapState(
+    row?.tier,
+    seats.length,
+    row?.enterprise_limits ?? undefined
+  );
   if (state.max === null) return { state, evictRowId: null };
 
-  const ordered = [...rows].sort(
+  const ordered = [...seats].sort(
     (a, b) =>
       Date.parse(a.created_at) - Date.parse(b.created_at) || a.id.localeCompare(b.id)
   );

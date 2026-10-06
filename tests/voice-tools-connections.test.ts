@@ -325,12 +325,16 @@ describe("isEmailProviderConfigKey / providerFromKey", () => {
     expect(isEmailProviderConfigKey("google")).toBe(true);
     expect(isEmailProviderConfigKey("outlook")).toBe(true);
     expect(isEmailProviderConfigKey("google-calendar")).toBe(false);
+    expect(isEmailProviderConfigKey("google-busy")).toBe(false);
     expect(isEmailProviderConfigKey("slack")).toBe(false);
   });
   it("maps keys to providers", () => {
     expect(providerFromKey("google-mail")).toBe("google");
     expect(providerFromKey("gmail")).toBe("google");
     expect(providerFromKey("google")).toBe("google");
+    // The busy-source key must stay a Google key so the proxy uses the Google
+    // client. It is still not a mailbox and not the booking calendar.
+    expect(providerFromKey("google-busy")).toBe("google");
     expect(providerFromKey("outlook")).toBe("microsoft");
   });
 });
@@ -377,6 +381,31 @@ describe("resolveSharedCalendarHost", () => {
       provider: "microsoft",
       providerConfigKey: "outlook"
     });
+  });
+
+  it("does not treat a busy-source Google account as the booking calendar, mailbox, or shared-calendar host", async () => {
+    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
+      fakeRow("google-busy", "busy-1"),
+      fakeRow("google", "booking-1")
+    ]);
+    expect(await resolveCalendarConnection(businessId)).toMatchObject({
+      provider: "google",
+      providerConfigKey: "google",
+      connectionId: "booking-1"
+    });
+    expect(await resolveEmailConnection(businessId)).toMatchObject({
+      providerConfigKey: "google",
+      connectionId: "booking-1"
+    });
+    expect(await resolveSharedCalendarHost(businessId)).toMatchObject({
+      providerConfigKey: "google",
+      connectionId: "booking-1"
+    });
+
+    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([fakeRow("google-busy", "busy-only")]);
+    expect(await resolveCalendarConnection(businessId)).toBeNull();
+    expect(await resolveEmailConnection(businessId)).toBeNull();
+    expect(await resolveSharedCalendarHost(businessId)).toBeNull();
   });
 
   it("is null when the business has no Google or Microsoft account", async () => {

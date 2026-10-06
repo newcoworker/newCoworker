@@ -205,6 +205,16 @@ describe("loadIntegrationsContext", () => {
     vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([{ id: "a" }] as never);
     const ent = await loadIntegrationsContext("/dashboard/integrations");
     expect(ent.workspaceConnectionCap).toEqual({ used: 1, max: 2, atCap: false });
+
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(
+      mockDb([{ id: BIZ, tier: "starter" }]) as never
+    );
+    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
+      { id: "booking", provider_config_key: "google", created_at: "2026-07-01T00:00:00Z" },
+      { id: "personal", provider_config_key: "google-busy", created_at: "2026-07-02T00:00:00Z" }
+    ] as never);
+    const starter = await loadIntegrationsContext("/dashboard/integrations");
+    expect(starter.workspaceConnectionCap).toEqual({ used: 1, max: 1, atCap: true });
   });
 
   it("never loads API key metadata for a manager (no manage_billing)", async () => {
@@ -346,6 +356,28 @@ describe("computeIntegrationStatuses", () => {
     expect(s.google).toEqual({ state: "connected", label: "2 connected" });
     expect(s.microsoft).toEqual({ state: "connected", label: "Connected" });
     expect(s.workspace).toEqual({ state: "connected", label: "Connected" });
+  });
+
+  it("does not light a tile for a busy-source Google account", () => {
+    const alone = computeIntegrationStatuses(
+      baseCtx({
+        workspaceConnections: [{ id: "b1", provider_config_key: "google-busy" }] as never
+      })
+    );
+    expect(alone.google).toEqual({ state: "disconnected", label: "Not connected" });
+    expect(alone.microsoft.state).toBe("disconnected");
+    expect(alone.workspace.state).toBe("disconnected");
+
+    const beside = computeIntegrationStatuses(
+      baseCtx({
+        workspaceConnections: [
+          { id: "g1", provider_config_key: "google" },
+          { id: "b1", provider_config_key: "google-busy" }
+        ] as never
+      })
+    );
+    expect(beside.google).toEqual({ state: "connected", label: "Connected" });
+    expect(beside.workspace.state).toBe("disconnected");
   });
 
   it("leaves the other two tiles disconnected when only Google is connected", () => {

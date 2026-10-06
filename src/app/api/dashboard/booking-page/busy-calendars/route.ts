@@ -2,10 +2,12 @@
  * Extra Google calendars that block booking availability.
  *
  * GET  /api/dashboard/booking-page/busy-calendars?businessId=<uuid>
- *        → { provider, accountEmail, calendarIds, writeCalendarId }
+ *        → { provider, accountEmail, calendarIds, writeCalendarId, busyAccounts }
  * PUT  same URL, body { calendarIds: string[] }
  *        → the saved list, plus a freeBusy probe so the owner can see when
- *          a calendar is not shared with the connected account.
+ *          a pasted calendar is not shared with the booking account.
+ * DELETE same URL, body { id }
+ *        → disconnect one busy-source Google account.
  *
  * Bookings keep writing to the shared write calendar. This list only
  * adds calendars whose busy time is subtracted from open slots.
@@ -32,6 +34,12 @@ import {
   readGoogleBusyCalendarConfig,
   saveExtraBusyCalendarIds
 } from "@/lib/calendar-tools/busy-calendar-store";
+import {
+  disconnectGoogleBusySource,
+  listGoogleBusySources,
+  probeGoogleBusySource
+} from "@/lib/calendar-tools/busy-google-accounts";
+import { connectionInUseMessage } from "@/lib/ai-flows/mailbox-steps";
 
 export const dynamic = "force-dynamic";
 
@@ -43,6 +51,21 @@ const querySchema = z.object({ businessId: z.string().uuid() });
 const putSchema = z.object({
   calendarIds: z.array(z.unknown()).max(BUSY_CALENDAR_LIST_MAX + 5)
 });
+
+const deleteSchema = z.object({
+  id: z.string().uuid()
+});
+
+async function busyAccountsFor(businessId: string) {
+  const sources = await listGoogleBusySources(businessId);
+  return Promise.all(
+    sources.map(async (source) => ({
+      id: source.id,
+      email: source.email,
+      status: await probeGoogleBusySource(businessId, source)
+    }))
+  );
+}
 
 async function authedBusinessId(request: Request): Promise<string> {
   const user = await getAuthUser();
@@ -109,19 +132,22 @@ export async function GET(request: Request) {
         provider: conn?.provider ?? null,
         accountEmail: null,
         calendarIds: [],
-        writeCalendarId: null
+        writeCalendarId: null,
+        busyAccounts: []
       });
     }
 
-    const [config, shared] = await Promise.all([
+    const [config, shared, busyAccounts] = await Promise.all([
       readGoogleBusyCalendarConfig(businessId, conn),
-      getSharedCalendar(businessId)
+      getSharedCalendar(businessId),
+      busyAccountsFor(businessId)
     ]);
     return successResponse({
       provider: "google",
       accountEmail: config.accountEmail,
       calendarIds: config.extraIds,
-      writeCalendarId: shared?.calendarId ?? null
+      writeCalendarId: shared?.calendarId ?? null,
+      busyAccounts
     });
   } catch (error) {
     return handleRouteError(error);
@@ -162,10 +188,11 @@ export async function PUT(request: Request) {
       return errorResponse("NOT_FOUND", "Connect a Google calendar first.");
     }
 
-    const [config, shared, probe] = await Promise.all([
+    const [config, shared, probe, busyAccounts] = await Promise.all([
       readGoogleBusyCalendarConfig(businessId, conn),
       getSharedCalendar(businessId),
-      probeExtraCalendars(businessId, conn, normalized.ids)
+      probeExtraCalendars(businessId, conn, normalized.ids),
+      busyAccountsFor(businessId)
     ]);
     return successResponse({
       provider: "google",
@@ -173,8 +200,41 @@ export async function PUT(request: Request) {
       calendarIds: normalized.ids,
       writeCalendarId: shared?.calendarId ?? null,
       warnings: probe.warnings,
-      accessCheck: probe.accessCheck
+      accessCheck: probe.accessCheck,
+      busyAccounts
     });
+  } catch (error) {
+    return handleRouteError(error);
+  }
+}
+
+export async function DELETE(request: Request) {
+  try {
+    const businessId = await authedBusinessId(request);
+    const limiter = rateLimit(`booking-busy-calendars-write:${businessId}`, WRITE_RATE);
+    if (!limiter.success) {
+      return errorResponse("CONFLICT", "Too many requests, please wait a moment.", 429);
+    }
+
+    const parsed = deleteSchema.safeParse(await request.json().catch(() => null));
+    if (!parsed.success) {
+      return errorResponse("VALIDATION_ERROR", "That Google account was not found.");
+    }
+
+    const removed = await disconnectGoogleBusySource(businessId, parsed.data.id);
+    if (!removed.ok && removed.detail === "in_use") {
+      return errorResponse("CONFLICT", connectionInUseMessage(removed.flows), 409);
+    }
+    if (!removed.ok && removed.detail === "not_busy_source") {
+      return errorResponse(
+        "VALIDATION_ERROR",
+        "That account is the booking connection. Disconnect it from Integrations."
+      );
+    }
+    if (!removed.ok) {
+      return errorResponse("NOT_FOUND", "That Google account is not connected for busy times.");
+    }
+    return successResponse({ deleted: true });
   } catch (error) {
     return handleRouteError(error);
   }

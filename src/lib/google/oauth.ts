@@ -77,25 +77,45 @@ export class GoogleOAuthError extends Error {
   }
 }
 
-const stateCodec = createOAuthStateCodec({
+const stateCodec = createOAuthStateCodec<{ purpose: string }>({
   label: "google-oauth-state",
   ttlMs: GOOGLE_STATE_TTL_MS,
   onMissingSecret: () =>
     new GoogleOAuthError("not_configured", "No key available to sign the Google OAuth state")
 });
 
-/** Mints a signed state bound to `businessId`. */
-export function createGoogleOAuthState(businessId: string, now = Date.now()): string {
-  return stateCodec.create(businessId, undefined, now);
+/**
+ * Mints a signed state bound to `businessId`.
+ *
+ * `purpose: "busy"` marks a busy-source connect (a second Google account whose
+ * primary calendar blocks open times). Absent purpose is the booking and
+ * mailbox connect. The purpose rides inside the signed payload, so a callback
+ * cannot be retargeted from one flow to the other.
+ */
+export function createGoogleOAuthState(
+  businessId: string,
+  now = Date.now(),
+  purpose?: "busy"
+): string {
+  return stateCodec.create(
+    businessId,
+    purpose === "busy" ? { purpose: "busy" } : undefined,
+    now
+  );
 }
 
-/** Verifies signature then expiry; returns the bound business, or null. */
+/**
+ * Verifies signature then expiry. Returns the bound business, or null.
+ * `purpose` is `"busy"` only when this state started a busy-source connect.
+ */
 export function verifyGoogleOAuthState(
   state: string,
   now = Date.now()
-): { businessId: string } | null {
+): { businessId: string; purpose?: "busy" } | null {
   const result = stateCodec.verify(state, now);
-  return result ? { businessId: result.businessId } : null;
+  if (!result) return null;
+  if (result.purpose === "busy") return { businessId: result.businessId, purpose: "busy" };
+  return { businessId: result.businessId };
 }
 
 export type GoogleOAuthConfig = {
@@ -139,7 +159,10 @@ export function getGoogleOAuthConfig(): GoogleOAuthConfig {
  * incremental authorization would let a grant accumulate scopes we never
  * declared, which is the one thing verification cannot survive.
  */
-export function buildGoogleAuthorizeUrl(state: string): string {
+export function buildGoogleAuthorizeUrl(
+  state: string,
+  options?: { selectAccount?: boolean }
+): string {
   const config = getGoogleOAuthConfig();
   const params = new URLSearchParams({
     client_id: config.clientId,
@@ -147,7 +170,10 @@ export function buildGoogleAuthorizeUrl(state: string): string {
     response_type: "code",
     scope: googleWorkspaceScopeParam(),
     access_type: "offline",
-    prompt: "consent",
+    // consent is what makes Google return a refresh token. select_account
+    // is added for a busy-source connect so the owner can pick a different
+    // Google account than the one already signed in (the booking account).
+    prompt: options?.selectAccount ? "consent select_account" : "consent",
     include_granted_scopes: "false",
     state
   });

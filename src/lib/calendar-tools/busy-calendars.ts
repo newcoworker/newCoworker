@@ -2,10 +2,11 @@
  * Which Google calendars block booking availability.
  *
  * The connected account's primary calendar and the shared write calendar
- * are always checked. Owners add more calendar ids (a
- * personal calendar shared with the connected account) from the Bookings
- * page. The list is stored on the connection as
- * `metadata.busy_calendar_ids`. New bookings still go to the shared
+ * are always checked. A second Google account connected as a busy source
+ * (`google-busy`) contributes its own primary calendar without a paste or
+ * a share. Owners can still paste extra calendar ids that the booking
+ * account can already see. That list is stored on the booking connection
+ * as `metadata.busy_calendar_ids`. New bookings still go to the shared
  * write calendar.
  *
  * Google freeBusy returns only opaque (Busy) spans. An event marked Free
@@ -13,9 +14,10 @@
  * A real out-of-office event is read separately by the caller.
  *
  * There is no "every calendar this account can see" mode. Listing
- * calendars needs a Google scope outside the frozen verified set, so the
- * owner pastes a calendar id after sharing that calendar with the
- * connected account.
+ * calendars needs a Google scope outside the frozen verified set. The
+ * happy path is a second OAuth grant, which can read its own primary
+ * calendar with the scopes we already have. Pasting an id remains for a
+ * calendar the booking account can already see.
  */
 
 export const BUSY_CALENDAR_IDS_METADATA_KEY = "busy_calendar_ids";

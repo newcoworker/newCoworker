@@ -16,6 +16,7 @@ import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { listWorkspaceOAuthConnections } from "@/lib/db/workspace-oauth-connections";
 import {
   workspaceConnectionCapState,
+  workspaceConnectionSeatCount,
   type WorkspaceConnectionCapState
 } from "@/lib/nango/connection-cap";
 import { listCustomIntegrations } from "@/lib/db/custom-integrations";
@@ -133,7 +134,7 @@ export async function loadIntegrationsContext(
     workspaceConnections,
     workspaceConnectionCap: workspaceConnectionCapState(
       businessRow?.tier,
-      workspaceConnections.length,
+      workspaceConnectionSeatCount(workspaceConnections),
       businessRow?.enterprise_limits ?? undefined
     ),
     customIntegrations: businessId ? await listCustomIntegrations(businessId) : [],

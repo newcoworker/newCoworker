@@ -126,6 +126,16 @@ describe("resolveWorkspaceConnectionCapState", () => {
       resolveWorkspaceConnectionCapState("biz-1", db as never)
     ).rejects.toThrow("resolveWorkspaceConnectionCapState: boom");
   });
+
+  it("does not count a busy-source Google account as a seat", async () => {
+    const db = mockDb({ tier: "starter", enterprise_limits: null });
+    mockListConnections.mockResolvedValue([
+      { id: "booking", provider_config_key: "google" },
+      { id: "personal", provider_config_key: " Google-Busy " }
+    ]);
+    const state = await resolveWorkspaceConnectionCapState("biz-1", db as never);
+    expect(state).toEqual({ used: 1, max: 1, atCap: true });
+  });
 });
 
 describe("settleWorkspaceConnectionInsert (post-insert race settle)", () => {
@@ -228,6 +238,40 @@ describe("settleWorkspaceConnectionInsert (post-insert race settle)", () => {
     await expect(
       settleWorkspaceConnectionInsert("biz-1", "r1", db as never)
     ).rejects.toThrow("settleWorkspaceConnectionInsert: boom");
+  });
+
+  it("does not evict a busy-source row and does not let it take the starter seat", async () => {
+    const db = mockDb({ tier: "starter", enterprise_limits: null });
+    mockListConnections.mockResolvedValue(
+      rows([
+        { id: "booking", at: "2026-07-01T00:00:00Z", key: "google" },
+        { id: "personal", at: "2026-07-02T00:00:00Z", key: "google-busy" }
+      ])
+    );
+    const busy = await settleWorkspaceConnectionInsert("biz-1", "personal", db as never);
+    expect(busy.evictRowId).toBeNull();
+    expect(busy.state).toEqual({ used: 1, max: 1, atCap: true });
+
+    mockListConnections.mockResolvedValue(
+      rows([
+        { id: "personal", at: "2026-07-01T00:00:00Z", key: "google-busy" },
+        { id: "booking", at: "2026-07-02T00:00:00Z", key: "google" }
+      ])
+    );
+    const mailbox = await settleWorkspaceConnectionInsert("biz-1", "booking", db as never);
+    expect(mailbox.evictRowId).toBeNull();
+    expect(mailbox.state).toEqual({ used: 1, max: 1, atCap: true });
+
+    mockListConnections.mockResolvedValue(
+      rows([
+        { id: "booking", at: "2026-07-01T00:00:00Z", key: "google" },
+        { id: "personal", at: "2026-07-02T00:00:00Z", key: "google-busy" },
+        { id: "second", at: "2026-07-03T00:00:00Z", key: "google" }
+      ])
+    );
+    const raced = await settleWorkspaceConnectionInsert("biz-1", "second", db as never);
+    expect(raced.evictRowId).toBe("second");
+    expect(raced.state).toEqual({ used: 2, max: 1, atCap: true });
   });
 });
 
