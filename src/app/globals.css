@@ -48,20 +48,34 @@
 }
 
 /* Light mode: translucent navy fills would disappear on a light page.
-   Lift them to a pale panel instead. Dark mode keeps the original glass. */
-:root[data-theme="light"] .bg-deep-ink\/30,
-:root[data-theme="light"] .bg-deep-ink\/40,
-:root[data-theme="light"] .bg-deep-ink\/45,
-:root[data-theme="light"] .bg-deep-ink\/50,
-:root[data-theme="light"] .bg-deep-ink\/60,
-:root[data-theme="light"] .bg-deep-ink\/70,
-:root[data-theme="light"] .bg-deep-ink\/75,
-:root[data-theme="light"] .bg-deep-ink\/80,
-:root[data-theme="light"] .bg-deep-ink\/85,
+   Lift them to a pale panel instead. Dark mode keeps the original glass.
+   Full-screen scrims (fixed inset-0) are excluded: those must stay a
+   dimming layer, not a solid cream sheet. */
+:root[data-theme="light"] .bg-deep-ink\/30:not(.fixed.inset-0),
+:root[data-theme="light"] .bg-deep-ink\/40:not(.fixed.inset-0),
+:root[data-theme="light"] .bg-deep-ink\/45:not(.fixed.inset-0),
+:root[data-theme="light"] .bg-deep-ink\/50:not(.fixed.inset-0),
+:root[data-theme="light"] .bg-deep-ink\/60:not(.fixed.inset-0),
+:root[data-theme="light"] .bg-deep-ink\/70:not(.fixed.inset-0),
+:root[data-theme="light"] .bg-deep-ink\/75:not(.fixed.inset-0),
+:root[data-theme="light"] .bg-deep-ink\/80:not(.fixed.inset-0),
+:root[data-theme="light"] .bg-deep-ink\/85:not(.fixed.inset-0),
 :root[data-theme="light"] .bg-white,
 :root[data-theme="light"] .bg-white\/70 {
   background-color: #fffcf8;
 }
+
+/* In light mode the deep-ink token is the page color, so a scrim built
+   from it would be a pale wash. Keep overlays on the palette navy. */
+:root[data-theme="light"] .fixed.inset-0.bg-deep-ink\/30 { background-color: rgb(13 34 53 / 0.3); }
+:root[data-theme="light"] .fixed.inset-0.bg-deep-ink\/40 { background-color: rgb(13 34 53 / 0.4); }
+:root[data-theme="light"] .fixed.inset-0.bg-deep-ink\/45 { background-color: rgb(13 34 53 / 0.45); }
+:root[data-theme="light"] .fixed.inset-0.bg-deep-ink\/50 { background-color: rgb(13 34 53 / 0.5); }
+:root[data-theme="light"] .fixed.inset-0.bg-deep-ink\/60 { background-color: rgb(13 34 53 / 0.6); }
+:root[data-theme="light"] .fixed.inset-0.bg-deep-ink\/70 { background-color: rgb(13 34 53 / 0.7); }
+:root[data-theme="light"] .fixed.inset-0.bg-deep-ink\/75 { background-color: rgb(13 34 53 / 0.75); }
+:root[data-theme="light"] .fixed.inset-0.bg-deep-ink\/80 { background-color: rgb(13 34 53 / 0.8); }
+:root[data-theme="light"] .fixed.inset-0.bg-deep-ink\/85 { background-color: rgb(13 34 53 / 0.85); }
 
 :root[data-theme="dark"] .bg-white,
 :root[data-theme="dark"] .bg-white\/70 {
