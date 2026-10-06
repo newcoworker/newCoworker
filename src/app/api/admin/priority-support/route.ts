@@ -55,6 +55,12 @@ function failureResponse(reason: PrioritySupportFailure): NextResponse {
       return errorResponse("CONFLICT", "This business already has priority support", 409);
     case "no_active_membership":
       return errorResponse("CONFLICT", "This business has no active subscription", 409);
+    case "membership_billing_paused":
+      return errorResponse(
+        "CONFLICT",
+        "Billing is paused for this business. Resume billing before starting priority support.",
+        409
+      );
     case "not_subscribed":
       return errorResponse("NOT_FOUND", "This business has no priority support subscription");
   }

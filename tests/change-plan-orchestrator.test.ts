@@ -219,6 +219,14 @@ vi.mock("@/lib/db/vps-ssh-keys", () => ({
   retireVpsSshKeysForVps: retireVpsSshKeysForVpsMock
 }));
 
+const { releaseBillingPauseIfHeldMock } = vi.hoisted(() => ({
+  releaseBillingPauseIfHeldMock: vi.fn().mockResolvedValue(undefined)
+}));
+
+vi.mock("@/lib/billing/billing-pause-effects", () => ({
+  releaseBillingPauseIfHeld: releaseBillingPauseIfHeldMock
+}));
+
 import {
   runChangePlanFromCheckout,
   runResubscribeFromCheckout
@@ -986,6 +994,36 @@ describe("runChangePlanFromCheckout", () => {
         "sub-row-old",
         expect.objectContaining({ status: "canceled", cancel_reason: "upgrade_switch" })
       );
+      expect(releaseBillingPauseIfHeldMock).toHaveBeenCalledWith(false, {
+        businessId: "biz-1",
+        pausedAt: null,
+        now: expect.any(Date)
+      });
+    });
+
+    it("thaws a paused membership before the new unpaused subscription takes over", async () => {
+      getSubscriptionMock.mockResolvedValue({
+        id: "sub-row-old",
+        business_id: "biz-1",
+        stripe_subscription_id: "sub_old",
+        hostinger_billing_subscription_id: "billing_old",
+        customer_profile_id: "prof-1",
+        tier: "starter",
+        billing_period: "monthly",
+        status: "active",
+        created_at: "2026-01-01T00:00:00.000Z",
+        cancel_at_period_end: false,
+        billing_paused: true,
+        billing_paused_at: "2026-09-01T00:00:00.000Z"
+      });
+
+      await runChangePlanFromCheckout(periodOnlySession(), "evt_period_only_paused");
+
+      expect(releaseBillingPauseIfHeldMock).toHaveBeenCalledWith(true, {
+        businessId: "biz-1",
+        pausedAt: "2026-09-01T00:00:00.000Z",
+        now: expect.any(Date)
+      });
     });
 
     it("still counts the lifetime slot on a non-recontract period switch", async () => {
@@ -2209,10 +2247,57 @@ describe("runResubscribeFromCheckout", () => {
         // A stale pause on the reused row would show a false badge and mute
         // the term/intro nudges; the fresh Stripe sub is unpaused.
         billing_paused: false,
-        billing_pause_resumes_at: null
+        billing_pause_resumes_at: null,
+        billing_paused_at: null
       })
     );
     expect(incrementLifetimeSubscriptionCountMock).toHaveBeenCalledWith("prof-1");
+    expect(releaseBillingPauseIfHeldMock).toHaveBeenCalledWith(false, {
+      businessId: "biz-1",
+      pausedAt: null,
+      now: expect.any(Date)
+    });
+  });
+
+  it("thaws bundled entitlements when the canceled row was still paused", async () => {
+    getSubscriptionMock.mockResolvedValue({
+      id: "sub-row-grace",
+      business_id: "biz-1",
+      stripe_subscription_id: "sub_old_canceled",
+      hostinger_billing_subscription_id: "billing_old_canceled",
+      customer_profile_id: "prof-1",
+      tier: "starter",
+      billing_period: "monthly",
+      status: "canceled",
+      grace_ends_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+      wiped_at: null,
+      created_at: "2026-01-01T00:00:00.000Z",
+      billing_paused: true,
+      billing_paused_at: "2026-09-01T00:00:00.000Z"
+    });
+
+    await runResubscribeFromCheckout(
+      makeSession({
+        metadata: {
+          businessId: "biz-1",
+          tier: "standard",
+          billingPeriod: "annual",
+          lifecycleAction: "resubscribe",
+          customerProfileId: "prof-1"
+        }
+      }),
+      "evt_resub_paused"
+    );
+
+    expect(releaseBillingPauseIfHeldMock).toHaveBeenCalledWith(true, {
+      businessId: "biz-1",
+      pausedAt: "2026-09-01T00:00:00.000Z",
+      now: expect.any(Date)
+    });
+    expect(updateSubscriptionIfNotWipedMock).toHaveBeenCalledWith(
+      "sub-row-grace",
+      expect.objectContaining({ billing_paused: false, billing_paused_at: null })
+    );
   });
 
   it("resubscribe forwards the business's vps_size hardware pin", async () => {

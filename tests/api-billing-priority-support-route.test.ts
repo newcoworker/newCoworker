@@ -153,6 +153,17 @@ describe("api/billing/priority-support route", () => {
       expect((await post()).status).toBe(409);
     });
 
+    it("409s while membership billing is paused", async () => {
+      vi.mocked(startPrioritySupport).mockResolvedValue({
+        ok: false,
+        reason: "membership_billing_paused"
+      } as never);
+      const res = await post();
+      const json = await res.json();
+      expect(res.status).toBe(409);
+      expect(json.error.message).toMatch(/billing is paused/i);
+    });
+
     it("409s without an active membership", async () => {
       vi.mocked(startPrioritySupport).mockResolvedValue({
         ok: false,
