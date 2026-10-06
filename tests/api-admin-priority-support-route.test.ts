@@ -118,6 +118,16 @@ describe("api/admin/priority-support route", () => {
       } as never);
       expect((await post({ businessId: BIZ_ID, action: "pay_link" })).status).toBe(409);
     });
+
+    it("409s while membership billing is paused", async () => {
+      vi.mocked(startPrioritySupport).mockResolvedValue({
+        ok: false,
+        reason: "membership_billing_paused"
+      } as never);
+      const res = await post({ businessId: BIZ_ID, action: "pay_link" });
+      expect(res.status).toBe(409);
+      expect((await res.json()).error.message).toMatch(/billing is paused/i);
+    });
   });
 
   describe("comp", () => {

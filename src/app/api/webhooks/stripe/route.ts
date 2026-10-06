@@ -25,6 +25,11 @@ import {
 } from "@/lib/billing/lifecycle-executor";
 import { loadLifecycleContextForBusiness } from "@/lib/billing/lifecycle-loader";
 import { pauseStateFromStripeSubscription } from "@/lib/billing/admin-billing-controls";
+import {
+  applyBillingPauseEffects,
+  releaseBillingPauseIfHeld,
+  syncAddonPauseWithMembership
+} from "@/lib/billing/billing-pause-effects";
 import { discountStateFromStripeSubscription } from "@/lib/billing/membership-discount";
 import { contractTermNudgeRenewalClear } from "@/lib/billing/contract-term-nudge";
 import {
@@ -532,6 +537,22 @@ export async function POST(request: Request) {
           const wasCancelling =
             (existing as { cancel_at_period_end?: boolean | null }).cancel_at_period_end === true;
           const periodCache = stripeSubscriptionPeriodCache(sub);
+          // A canceled membership is not a pause, even if Stripe still has
+          // pause_collection set on the dying subscription. Forcing the next
+          // state to "not paused" thaws bundled packs and priority-support
+          // coverage instead of leaving them on the 100-year hold.
+          const stripePause = pauseStateFromStripeSubscription(sub);
+          const nextPause =
+            status === "canceled"
+              ? { billing_paused: false as const, billing_pause_resumes_at: null }
+              : stripePause;
+          const pauseEffects = await applyBillingPauseEffects({
+            businessId: existing.business_id,
+            wasPaused: existing.billing_paused === true,
+            previousPausedAt: existing.billing_paused_at ?? null,
+            next: nextPause,
+            now: new Date()
+          });
           await updateSubscription(existing.id, {
             status,
             stripe_subscription_id: sub.id,
@@ -542,7 +563,8 @@ export async function POST(request: Request) {
             // (which creates a new subscription), and on any Stripe-side
             // edit, so the cache cannot drift for long.
             membership_pack_addons: membershipPackAddonsForRow(sub.metadata),
-            ...pauseStateFromStripeSubscription(sub),
+            ...nextPause,
+            billing_paused_at: pauseEffects.billing_paused_at,
             // Same idea for an admin membership discount, with one asymmetry
             // worth knowing: a webhook payload cannot expand `discounts`, so
             // this reader can only ever CLEAR the mirror here (Stripe sends an
@@ -668,6 +690,22 @@ export async function POST(request: Request) {
         const existing = await getSubscriptionByStripeSubscriptionId(sub.id);
         if (existing) {
           const businessId = existing.business_id;
+
+          // The subscription is gone. If it was paused, thaw now: the updated
+          // handler often breaks into the cancel lifecycle before it can, and
+          // a hold left behind keeps bundled packs open for 100 years.
+          if (existing.billing_paused === true) {
+            await releaseBillingPauseIfHeld(true, {
+              businessId,
+              pausedAt: existing.billing_paused_at ?? null,
+              now: new Date()
+            });
+            await updateSubscription(existing.id, {
+              billing_paused: false,
+              billing_pause_resumes_at: null,
+              billing_paused_at: null
+            });
+          }
 
           // Is the tenant actually leaving, or just changing plans? A plan
           // change cancels the OLD Stripe subscription and builds a new one,
@@ -2232,11 +2270,30 @@ async function applyPrioritySupportFromCheckout(
       duplicate
     });
   } catch (err) {
+    // Recording is best-effort for the webhook ack: a duplicate delivery
+    // re-runs this, and a hard failure here must not block the membership
+    // path that already returned. The pause below is different. If it fails,
+    // the new add-on keeps charging through a pause, so that error leaves
+    // this function and Stripe retries.
     logger.error("priority_support: recording checkout failed", {
       eventId,
       businessId,
       subscriptionId,
       error: err instanceof Error ? err.message : String(err)
+    });
+    return;
+  }
+
+  // Checkout that was already open when the operator paused still creates
+  // a charging subscription. Put it on the membership's pause immediately.
+  const membership = await getSubscription(businessId);
+  if (membership?.billing_paused) {
+    await syncAddonPauseWithMembership({
+      businessId,
+      membership: {
+        billing_paused: true,
+        billing_pause_resumes_at: membership.billing_pause_resumes_at ?? null
+      }
     });
   }
 }

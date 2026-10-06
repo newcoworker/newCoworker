@@ -12,8 +12,11 @@
  * failed the Google/Microsoft check. The calendar is a place to SHOW the team
  * what is booked, so any connected Google/Microsoft account will do.
  *
- *   metadata.shared_calendar_id, provider calendar id
+ *   metadata.shared_calendar_id, provider calendar id (bookings are written here)
  *   metadata.shared_calendar_acl, emails already granted read access
+ *   metadata.busy_calendar_ids, extra Google calendars whose busy time
+ *     blocks availability (see busy-calendar-store.ts). Writers must keep
+ *     spreading the existing metadata object so this list survives.
  *
  * Consumers:
  *   - bookCalendarAppointment  → ensureSharedCalendar (creates on first booking)

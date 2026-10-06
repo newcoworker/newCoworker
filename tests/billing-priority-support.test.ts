@@ -139,7 +139,7 @@ describe("startPrioritySupport", () => {
       getLiveRow: vi
         .fn()
         .mockResolvedValue({ ...LIVE_ROW, status: "canceling", cancel_at_period_end: true } as never),
-      getSubscriptionRow: vi.fn(),
+      getSubscriptionRow: vi.fn().mockResolvedValue(ACTIVE_MEMBERSHIP as never),
       createCheckout,
       resumeSubscription,
       mirror
@@ -163,7 +163,7 @@ describe("startPrioritySupport", () => {
         cancel_at_period_end: true,
         current_period_end: null
       } as never),
-      getSubscriptionRow: vi.fn(),
+      getSubscriptionRow: vi.fn().mockResolvedValue(ACTIVE_MEMBERSHIP as never),
       createCheckout: vi.fn(),
       resumeSubscription: vi.fn().mockResolvedValue({}),
       mirror
@@ -173,6 +173,33 @@ describe("startPrioritySupport", () => {
       "sub_priority_1",
       expect.objectContaining({ currentPeriodEnd: null })
     );
+  });
+
+  it("refuses to start or restart priority support while membership billing is paused", async () => {
+    const createCheckout = vi.fn();
+    const resumeSubscription = vi.fn();
+    const paused = { ...ACTIVE_MEMBERSHIP, billing_paused: true };
+    const res = await startPrioritySupport(base, {
+      getLiveRow: vi.fn().mockResolvedValue(null),
+      getSubscriptionRow: vi.fn().mockResolvedValue(paused as never),
+      createCheckout,
+      resumeSubscription
+    });
+    expect(res).toEqual({ ok: false, reason: "membership_billing_paused" });
+    expect(createCheckout).not.toHaveBeenCalled();
+
+    const restart = await startPrioritySupport(base, {
+      getLiveRow: vi.fn().mockResolvedValue({
+        ...LIVE_ROW,
+        status: "canceling",
+        cancel_at_period_end: true
+      } as never),
+      getSubscriptionRow: vi.fn().mockResolvedValue(paused as never),
+      createCheckout,
+      resumeSubscription
+    });
+    expect(restart).toEqual({ ok: false, reason: "membership_billing_paused" });
+    expect(resumeSubscription).not.toHaveBeenCalled();
   });
 
   it("refuses when there is no active membership", async () => {

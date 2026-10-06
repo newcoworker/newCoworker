@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   classifyTelnyxDialFailure,
+  composeRingoutOwnerSms,
   encodeOutboundClientState,
   buildPlaceCallOriginatePayload,
   clipNoAnswerSummaryNote,
@@ -8,7 +9,9 @@ import {
   outboundSessionContext,
   parseOutboundClientState,
   parsePlaceCallPayload,
-  resolveOutboundCallPlan
+  readRingoutOwnerContext,
+  resolveOutboundCallPlan,
+  ringoutOwnerSmsApplies
 } from "../supabase/functions/_shared/voice_outbound";
 import { NO_ANSWER_SUMMARY_NOTE_MAX as BRIDGE_NOTE_MAX } from "../vps/voice-bridge/src/intake";
 import { parseHandoffClientState } from "../supabase/functions/_shared/voice_handoff";
@@ -550,5 +553,165 @@ describe("classifyTelnyxDialFailure", () => {
     const out = classifyTelnyxDialFailure(403, body);
     expect(out.code).toBeNull();
     expect(out.title).toBeNull();
+  });
+});
+
+const RING_LEAD = "+14805551212";
+const RING_OWNER = "+16025245719";
+const RING_PLAIN = `AI follow-up call to Thuy Le (${RING_LEAD}): rang out, no answer.`;
+
+describe("composeRingoutOwnerSms", () => {
+  it("names the lead and the phone, and appends the note before the period", () => {
+    expect(
+      composeRingoutOwnerSms({
+        leadName: "Thuy Le",
+        leadE164: RING_LEAD,
+        noAnswerSummaryNote: "and sent text"
+      })
+    ).toBe(`AI follow-up call to Thuy Le (${RING_LEAD}): rang out, no answer, and sent text.`);
+  });
+
+  it("strips a leading comma and a trailing period so the sentence has one of each", () => {
+    expect(
+      composeRingoutOwnerSms({
+        leadName: "Thuy Le",
+        leadE164: RING_LEAD,
+        noAnswerSummaryNote: ", and sent text."
+      })
+    ).toBe(`AI follow-up call to Thuy Le (${RING_LEAD}): rang out, no answer, and sent text.`);
+  });
+
+  it("omits the clause when the note is blank, punctuation, or null", () => {
+    expect(
+      composeRingoutOwnerSms({
+        leadName: " Thuy Le ",
+        leadE164: ` ${RING_LEAD} `,
+        noAnswerSummaryNote: "   "
+      })
+    ).toBe(RING_PLAIN);
+    expect(
+      composeRingoutOwnerSms({
+        leadName: "Thuy Le",
+        leadE164: RING_LEAD,
+        noAnswerSummaryNote: "..."
+      })
+    ).toBe(RING_PLAIN);
+    expect(
+      composeRingoutOwnerSms({
+        leadName: "Thuy Le",
+        leadE164: RING_LEAD,
+        noAnswerSummaryNote: null
+      })
+    ).toBe(RING_PLAIN);
+  });
+
+  it("renders phone only, name only, or neither", () => {
+    expect(composeRingoutOwnerSms({ leadE164: RING_LEAD })).toBe(
+      `AI follow-up call to ${RING_LEAD}: rang out, no answer.`
+    );
+    expect(composeRingoutOwnerSms({ leadName: "Thuy Le", leadE164: "  " })).toBe(
+      "AI follow-up call to Thuy Le: rang out, no answer."
+    );
+    expect(composeRingoutOwnerSms({})).toBe("AI follow-up call: rang out, no answer.");
+  });
+
+  it("clips a long note at 200 characters, and drops punctuation the clip lands on", () => {
+    const clipped = composeRingoutOwnerSms({
+      leadName: "Thuy Le",
+      leadE164: RING_LEAD,
+      noAnswerSummaryNote: "a".repeat(250)
+    });
+    expect(clipped).toBe(
+      `AI follow-up call to Thuy Le (${RING_LEAD}): rang out, no answer, ${"a".repeat(200)}.`
+    );
+    const punct = composeRingoutOwnerSms({
+      leadName: "Thuy Le",
+      leadE164: RING_LEAD,
+      noAnswerSummaryNote: `${"b".repeat(199)}.${"q".repeat(20)}`
+    });
+    expect(punct.endsWith(`${"b".repeat(199)}.`)).toBe(true);
+    expect(punct.endsWith("..")).toBe(false);
+    expect(punct).not.toContain("q");
+  });
+});
+
+/**
+ * notifyOwner, notifyE164, and notifyRef are resolved by the worker into
+ * notifyE164 before originate writes the session. The ring-out reader uses
+ * that stored number, so all three recipient choices are covered by one field.
+ */
+describe("readRingoutOwnerContext", () => {
+  it("reads the recipient and note the session writer stored", () => {
+    const ctx = outboundSessionContext({
+      toE164: RING_LEAD,
+      notifyE164: RING_OWNER,
+      persona: null,
+      captureFields: null,
+      noAnswerSummaryNote: "  and sent text  "
+    });
+    expect(readRingoutOwnerContext(ctx)).toEqual({
+      notifyE164: RING_OWNER,
+      noAnswerSummaryNote: "and sent text",
+      transferred: false,
+      machineOrVoicemail: false
+    });
+  });
+
+  it("treats a missing or non-string recipient as none", () => {
+    expect(readRingoutOwnerContext(null).notifyE164).toBe("");
+    expect(readRingoutOwnerContext("nope").notifyE164).toBe("");
+    expect(readRingoutOwnerContext({}).notifyE164).toBe("");
+    expect(readRingoutOwnerContext({ ai_takeover: null }).notifyE164).toBe("");
+    expect(readRingoutOwnerContext({ ai_takeover: "x" }).notifyE164).toBe("");
+    expect(readRingoutOwnerContext({ ai_takeover: { notify_e164: 1602 } }).notifyE164).toBe("");
+    expect(
+      readRingoutOwnerContext({ ai_takeover: { notify_e164: `  ${RING_OWNER}  ` } }).notifyE164
+    ).toBe(RING_OWNER);
+  });
+
+  it("flags a transfer, a machine, and each voicemail stamp, and ignores lookalikes", () => {
+    expect(readRingoutOwnerContext({ transfer_initiated: true }).transferred).toBe(true);
+    expect(readRingoutOwnerContext({ transfer_initiated: "true" }).transferred).toBe(false);
+    expect(readRingoutOwnerContext({ machine_detected: true }).machineOrVoicemail).toBe(true);
+    expect(readRingoutOwnerContext({ voicemail_spoken: true }).machineOrVoicemail).toBe(true);
+    expect(readRingoutOwnerContext({ voicemail_claimed: true }).machineOrVoicemail).toBe(true);
+    expect(
+      readRingoutOwnerContext({ voicemail_speak_started_at: "2026-10-05T15:31:00Z" })
+        .machineOrVoicemail
+    ).toBe(true);
+    expect(readRingoutOwnerContext({ voicemail_speak_started_at: "  " }).machineOrVoicemail).toBe(
+      false
+    );
+    expect(readRingoutOwnerContext({ voicemail_speak_started_at: 1 }).machineOrVoicemail).toBe(
+      false
+    );
+    expect(readRingoutOwnerContext({ no_answer_summary_note: 1 }).noAnswerSummaryNote).toBe("");
+    expect(
+      readRingoutOwnerContext({ no_answer_summary_note: "  and sent text  " }).noAnswerSummaryNote
+    ).toBe("and sent text");
+  });
+});
+
+describe("ringoutOwnerSmsApplies", () => {
+  const ok = {
+    answered: false,
+    machineOrVoicemail: false,
+    transferred: false,
+    notifyE164: RING_OWNER
+  };
+
+  it("applies to an unanswered non-machine call that has a recipient", () => {
+    expect(ringoutOwnerSmsApplies(ok)).toBe(true);
+  });
+
+  it("does not apply when the leg was answered, a machine or voicemail, or transferred", () => {
+    expect(ringoutOwnerSmsApplies({ ...ok, answered: true })).toBe(false);
+    expect(ringoutOwnerSmsApplies({ ...ok, machineOrVoicemail: true })).toBe(false);
+    expect(ringoutOwnerSmsApplies({ ...ok, transferred: true })).toBe(false);
+  });
+
+  it("does not apply without a recipient", () => {
+    expect(ringoutOwnerSmsApplies({ ...ok, notifyE164: "" })).toBe(false);
+    expect(ringoutOwnerSmsApplies({ ...ok, notifyE164: "   " })).toBe(false);
   });
 });

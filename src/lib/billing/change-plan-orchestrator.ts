@@ -122,6 +122,7 @@ import {
 } from "@/lib/db/customer-profiles";
 import { isRefundExposureOpen } from "@/lib/vps/contract-coverage";
 import { logger } from "@/lib/logger";
+import { releaseBillingPauseIfHeld } from "@/lib/billing/billing-pause-effects";
 import {
   sendOpsVpsDeletionEmail,
   sendOpsPlanChangeEmail,
@@ -315,6 +316,12 @@ export async function runChangePlanFromCheckout(
 ): Promise<void> {
   const meta = parseChangePlanSessionMetadata(session);
   if (!meta) return;
+
+  // The Stripe webhook's maxDuration is 1800s, the same route budget the
+  // term-renewal sweep threads through. Snapshot, backup, purchase, and the
+  // orphan wait all happen before the deploy poll, so the poll has to be
+  // given what is LEFT of that budget, not a flat 28 minutes.
+  const budgetStartedAtMs = Date.now();
 
   const {
     businessId,
@@ -717,19 +724,38 @@ export async function runChangePlanFromCheckout(
         // a pooled box is typically a monthly-cycle lapser and would defeat
         // the purpose.
         skipPoolAdopt: termAlignment,
-        ownerEmail: business.owner_email
+        ownerEmail: business.owner_email,
+        deployBudgetStartedAtMs: budgetStartedAtMs
       });
+      // orchestrateProvisioning returns normally when deploy-client does not
+      // finish. Restoring onto that box and activating the new Stripe
+      // subscription would bill a half-deployed workspace and then stop the
+      // old one. Same refusal as term-renewal: leave the old box running,
+      // and cancel the fresh Stripe sub so it cannot renew with no DB row.
+      if (newProv.deploySucceeded === false) {
+        logger.error(
+          "changePlan: deploy did not finish; refusing restore and Stripe activation",
+          { businessId, vpsId: newProv.vpsId }
+        );
+        await abortUnactivatedCheckout(
+          stripeSubscriptionId,
+          customerProfileId,
+          businessId,
+          "changePlan"
+        );
+        return;
+      }
     } catch (err) {
       logger.error("changePlan: new provisioning failed; aborting without teardown", {
         businessId,
         error: errorMessage(err)
       });
-      if (stripeSubscriptionId) {
-        await cancelStripeSubscriptionSafely(stripeSubscriptionId, businessId);
-      }
-      if (customerProfileId) {
-        await rollbackLifetimeCount(customerProfileId, businessId, "changePlan");
-      }
+      await abortUnactivatedCheckout(
+        stripeSubscriptionId,
+        customerProfileId,
+        businessId,
+        "changePlan"
+      );
       return;
     }
 
@@ -795,6 +821,15 @@ export async function runChangePlanFromCheckout(
       ? (newProv?.hostingerBillingSubscriptionId ?? null)
       : oldSub.hostinger_billing_subscription_id,
     ...periodCache
+  });
+
+  // The new membership is a new Stripe subscription, so it is not paused.
+  // Thaw anything the old pause was holding, or bundled packs stay open for
+  // the 100-year hold after the tenant is paying again.
+  await releaseBillingPauseIfHeld(oldSub.billing_paused === true, {
+    businessId,
+    pausedAt: oldSub.billing_paused_at ?? null,
+    now
   });
 
   // Entitlement gates (external webhooks, Zapier/Make, public API) read
@@ -1151,6 +1186,10 @@ export async function runResubscribeFromCheckout(
     return;
   }
 
+  // Same 1800s webhook budget as change-plan. Purchase and the orphan wait
+  // run before the deploy poll, so the poll gets the time that is left.
+  const budgetStartedAtMs = Date.now();
+
   const stripeCustomerId = checkoutObjectId(session.customer);
   const stripeSubscriptionId = checkoutObjectId(session.subscription);
   const sessionEmail = session.customer_details?.email ?? session.customer_email ?? null;
@@ -1328,7 +1367,8 @@ export async function runResubscribeFromCheckout(
       // Term-aware purchase: a resubscriber committing to a term contract
       // funds a term-priced Hostinger box, same as a fresh signup.
       billingPeriod,
-      ownerEmail: business.owner_email
+      ownerEmail: business.owner_email,
+      deployBudgetStartedAtMs: budgetStartedAtMs
     });
   } catch (err) {
     logger.error("resubscribe: provisioning failed; aborting restore/update", {
@@ -1341,12 +1381,26 @@ export async function runResubscribeFromCheckout(
     // lifetime counter we just bumped so they don't lose a lifetime
     // slot for service they never received. Matches the changePlan
     // provisioning-failed branch.
-    if (stripeSubscriptionId) {
-      await cancelStripeSubscriptionSafely(stripeSubscriptionId, businessId);
-    }
-    if (customerProfileId) {
-      await rollbackLifetimeCount(customerProfileId, businessId, "resubscribe");
-    }
+    await abortUnactivatedCheckout(
+      stripeSubscriptionId,
+      customerProfileId,
+      businessId,
+      "resubscribe"
+    );
+    return;
+  }
+
+  if (newProv.deploySucceeded === false) {
+    logger.error("resubscribe: deploy did not finish; refusing restore and activation", {
+      businessId,
+      vpsId: newProv.vpsId
+    });
+    await abortUnactivatedCheckout(
+      stripeSubscriptionId,
+      customerProfileId,
+      businessId,
+      "resubscribe"
+    );
     return;
   }
 
@@ -1451,6 +1505,15 @@ export async function runResubscribeFromCheckout(
   // cancel the brand-new Stripe subscription so it doesn't auto-renew
   // forever for a tenant we'll never serve. Operator triage handles
   // any refund.
+  // Same as change-plan: the new Stripe subscription is not paused. Thaw
+  // before clearing the flag so a crash leaves grants expiring on their
+  // original clock (safe) rather than held open for 100 years.
+  await releaseBillingPauseIfHeld(oldSub.billing_paused === true, {
+    businessId,
+    pausedAt: oldSub.billing_paused_at ?? null,
+    now
+  });
+
   const writePatch = {
     status: "active" as const,
     stripe_customer_id: stripeCustomerId,
@@ -1477,6 +1540,7 @@ export async function runResubscribeFromCheckout(
     // cache, so the webhook cannot tell this from a first fill, and a
     // stamp left from the previous term would suppress the next warning.
     contract_term_nudge_sent_at: null,
+    billing_paused_at: null,
     ...periodCache
   };
   const updated = await updateSubscriptionIfNotWiped(oldSub.id, writePatch);
@@ -1523,6 +1587,26 @@ export async function runResubscribeFromCheckout(
   }
 
   logger.info("resubscribe: complete", { eventId, businessId, tier, billingPeriod });
+}
+
+/**
+ * A paid checkout whose new box never became servable. Cancel the fresh
+ * Stripe subscription so it cannot renew with no DB row, and give back the
+ * lifetime slot bumped before the attempt. Does not refund, and does not
+ * touch the old box.
+ */
+async function abortUnactivatedCheckout(
+  stripeSubscriptionId: string | null,
+  customerProfileId: string | null,
+  businessId: string,
+  flow: "changePlan" | "resubscribe"
+): Promise<void> {
+  if (stripeSubscriptionId) {
+    await cancelStripeSubscriptionSafely(stripeSubscriptionId, businessId);
+  }
+  if (customerProfileId) {
+    await rollbackLifetimeCount(customerProfileId, businessId, flow);
+  }
 }
 
 /**

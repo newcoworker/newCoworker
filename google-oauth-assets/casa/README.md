@@ -99,6 +99,11 @@ until they are actually true:
 - **5.1.7, full script-src CSP.** #1071 ships Report-Only only. Enforcement
   needs per-request nonces, which conflict with the deliberately
   `force-static` marketing pages.
+- **SAQ #6, no third-party script.** Stale as of 2026-10-06 for public
+  marketing HTML: those pages load the Meta Pixel from
+  `https://connect.facebook.net`. The signed-in app, admin, auth, onboard,
+  widget, and tokenized customer links do not. See the drift note in
+  `saq-answers.md`. Do not reuse the submitted #6 comment unchanged.
 - **Auth rate limiting as an application control.** Login calls
   `supabase.auth.signInWithPassword` client-side, so credentials go from the
   browser straight to Supabase and never traverse `src/proxy.ts`. Supabase

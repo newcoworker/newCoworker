@@ -361,7 +361,15 @@ describe("shareSharedCalendarWithEmployees", () => {
   });
 
   it("grants Google read access to new employee emails and persists the ACL", async () => {
-    withSharedCalendar(["old@x.com"]);
+    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
+      connRow({
+        metadata: {
+          shared_calendar_id: "cal-9",
+          shared_calendar_acl: ["old@x.com"],
+          busy_calendar_ids: ["person@gmail.com"]
+        }
+      })
+    ]);
     vi.mocked(listTeamMembers).mockResolvedValue([
       member({ id: "m-1", email: "Sam@Example.com " }), // trims + lowercases
       member({ id: "m-2", email: "sam@example.com" }), // duplicate → one grant
@@ -392,7 +400,8 @@ describe("shareSharedCalendarWithEmployees", () => {
       expect.objectContaining({
         metadata: expect.objectContaining({
           shared_calendar_id: "cal-9",
-          shared_calendar_acl: ["old@x.com", "sam@example.com"]
+          shared_calendar_acl: ["old@x.com", "sam@example.com"],
+          busy_calendar_ids: ["person@gmail.com"]
         })
       })
     );

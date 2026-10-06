@@ -77,8 +77,15 @@ describe("api/internal/provisioning-retry route", () => {
     });
 
     expect(orchestrateProvisioning).toHaveBeenCalledWith(
-      expect.objectContaining({ hostingerTerm: "2y" })
+      expect.objectContaining({
+        hostingerTerm: "2y",
+        deployBudgetStartedAtMs: expect.any(Number)
+      })
     );
+    const startedAt = vi.mocked(orchestrateProvisioning).mock.calls[0][0]
+      .deployBudgetStartedAtMs as number;
+    expect(startedAt).toBeGreaterThan(Date.now() - 60_000);
+    expect(startedAt).toBeLessThanOrEqual(Date.now());
   });
 
   it("passes a null term through untouched, so a signup keeps the monthly default", async () => {

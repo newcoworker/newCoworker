@@ -51,6 +51,12 @@ function failureResponse(reason: PrioritySupportFailure): NextResponse {
         "An active subscription is required before adding priority support",
         409
       );
+    case "membership_billing_paused":
+      return errorResponse(
+        "CONFLICT",
+        "Billing is paused, so priority support cannot be started until billing resumes",
+        409
+      );
     case "not_subscribed":
       return errorResponse("NOT_FOUND", "Priority support is not active");
   }

@@ -44,6 +44,12 @@ async function runSweep(request: Request): Promise<Response> {
     return errorResponse("FORBIDDEN", "Invalid cron bearer", 403);
   }
   try {
+    // Same 1800s route budget as term-renewal. Captured here, before the
+    // claim, so a full re-provision gives the deploy poll what is left
+    // rather than a flat 28 minutes. The mid-deploy resume path below does
+    // not use this clock: it does not restore or tear down, so it keeps the
+    // 28-minute deploy poll default.
+    const budgetStartedAtMs = Date.now();
     const result = await retryStalledProvisioningJob({
       getBusinessStatus: async (businessId) => (await getBusiness(businessId))?.status ?? null,
       getLatestProgress: getLatestProvisioningStatus,
@@ -63,7 +69,8 @@ async function runSweep(request: Request): Promise<Response> {
           hostingerTerm: input.hostingerTerm,
           suppressOwnerNotify: input.suppressOwnerNotify,
           skipPoolAdopt: input.skipPoolAdopt,
-          notifyOpsNewSignup: input.suppressOwnerNotify !== true
+          notifyOpsNewSignup: input.suppressOwnerNotify !== true,
+          deployBudgetStartedAtMs: budgetStartedAtMs
         });
         // Same post-success persistence the webhook's inline runner does,
         // without it a watchdog-recovered signup would be missing the

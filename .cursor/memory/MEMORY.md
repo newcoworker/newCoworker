@@ -90,6 +90,7 @@ Project memory store. Read the linked file before acting; do not re-derive a kno
 - [An empty page reads as "nothing to do"](project_empty_page_reads_as_nothing_to_do.md) - locked-out portal renders 0 rows + 0 errors; leftover-only alerts go silent
 - [Load-state waits are once per document](project_playwright_load_state_once_per_document.md) - networkidle after a click is a NO-OP
 - [Priority support is a SECOND Stripe subscription](project_priority_support_second_stripe_subscription.md) - invoice.paid needs subscriptionKind gate
+- [Billing pause freezes everything](project_billing_pause_freezes_everything.md) - 2026-10-05: bundled inv_ grants and priority-support coverage freeze, the add-on subscription pauses; auto-reload still charges (2026-08-28)
 - [Plan change fires subscription.deleted while row looks active](project_change_plan_deleted_webhook_ordering.md) - guard on the replacement row
 - [Payment-failed auto-cancel race](project_payment_failed_cancel_race.md) - stamp payment_failed before Stripe cancel or cancel_reason races to NULL; Scar Fairy Sep 16 2026
 - [voice-bridge escapes root tsc](project_voice_bridge_excluded_from_root_tsc.md) - type errors pass CI, break the redeploy; run its own tsc
@@ -166,6 +167,7 @@ Project memory store. Read the linked file before acting; do not re-derive a kno
 - [Channel liveness detection](project_channel_liveness_detection.md) - daily "is a HUMAN still there" check; reply not receipt; owner WhatsApp thread by psid; neq drops NULLs
 - [Extraction prompt style lines](project_extraction_prompt_style_lines.md) - a global style rule broke person-role extraction; extraction takes its own scoped spelling line
 - [Translator interpret flake](project_translator_interpret_flake.md) - the cue scores 79/80; the nightly went red because this file had no retry
+- [Companion sweep empty reply](project_companion_sweep_empty_reply.md) - scenario 8 empty live reply is the harness step budget, not a blank owner message; do not relax the judge or raise the tool budget
 - [Aug 28-29 nightly reds: three causes, kyp owner-choice drift](project_nightly_red_aug29_kyp_owner_choice_drift.md) - Aug 29 kyp failure is model drift ~40% local, prompt-only contract; NOT #1728
 - [Sep 4 nightly red: two unrelated flakes](project_nightly_red_sep4_two_flakes.md) - kyp regex rejected "triggered"/"ran"/"starts"; reminder-covered 1/6 then 0/10, retry+dump not a prompt edit; NOT #1793
 - [Sep 8 nightly red: three unrelated flakes](project_nightly_red_sep8_three_unrelated_flakes.md) - companion judge dropped markdown asterisks around quoted SMS; call-promise "our team can call you" was 10/10 a judge plural-voice miss, not a coworker promise; schedule-reschedule had no dump; NOT #1806/#1807/#1810/#1811
@@ -174,6 +176,7 @@ Project memory store. Read the linked file before acting; do not re-derive a kno
 - [Watchdog SLOW line is per sweep](project_watchdog_slow_line_is_per_sweep.md) - 120s is the DEFAULT; 7 long-budget sweeps judged at 80% of their own maxDuration; a 552s migration run is the sweep WORKING
 - [Hostinger list flake is not ACTION REQUIRED](project_hostinger_list_flake_is_not_action_required.md) - catalog/billing-list timeout retries once, then warn-until-repeat in 48h; watchdog must not page CRASHED; Sep 11 2026 mail was this flake, no box touched
 - [Telnyx 90018 is the caller hanging up](project_voice_caller_hangup_race.md) - mid-ring race, not a fault; info + voice_answer_caller_gone + 200, never error/500; key on the CODE
+- [Ring-out owner SMS is call-end, not the bridge](project_ringout_owner_sms.md) - an unanswered outbound AI call never opens the stream, so the owner text is sent from telnyx-voice-call-end; claim RPC stops hangup+ended from double-sending
 - [Voice hangup named the tool](project_voice_hangup_narration.md) - HQ f76c30c0 said "Calling the end call tool now"; the goodbye turn's only tool call is end_call; other tools still get a plain sentence; ack is stay_silent; keep BLOCKING
 - [Reach ladder concurrent stamps](project_reach_ladder_concurrent_stamps.md) - reach stamps were keyed by attempt only; a duplicate transfer_to_owner spawned concurrent ladders that hung up each other's legs (Amy, Sep 6 2026)
 - [Term-renewal failures do not self-heal](project_term_renewal_failures_do_not_self_heal.md) - one migration per run + 168h cooldown, so a later green run is NOT the repair; Aug 28/29 both CHARGED and both reconciled by hand via --adopt-vm; read vps_inventory, never infer

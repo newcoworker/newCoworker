@@ -221,7 +221,8 @@ describe("google callback route", () => {
         metadata: {
           provider_account_email: "owner@acme.com",
           shared_calendar_id: "cal-123",
-          shared_calendar_acl: ["a@b.com"]
+          shared_calendar_acl: ["a@b.com"],
+          busy_calendar_ids: ["person@gmail.com"]
         }
       })
     ] as never);
@@ -233,6 +234,7 @@ describe("google callback route", () => {
     };
     expect(args.metadata.shared_calendar_id).toBe("cal-123");
     expect(args.metadata.shared_calendar_acl).toEqual(["a@b.com"]);
+    expect(args.metadata.busy_calendar_ids).toEqual(["person@gmail.com"]);
     expect(args.metadata.connected_via).toBe("google_oauth");
   });
 
