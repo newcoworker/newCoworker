@@ -40,3 +40,11 @@ it: that is what `--verify=<notificationId>` exists for on that script, and
 it is why re-checking must not cost another real alert. See also
 [[feedback_verify_the_column_is_written]] and
 [[feedback_assert_the_producer_not_the_fixture]].
+
+The same collapse happens in shell when `set -e` is suppressed.
+`evaluate_pr || FAILED=1` in `.github/workflows/dependabot-automerge.yml`
+disables `set -e` for the whole function, so a 403 from `gh api` (stdout is
+the error JSON, because `gh` skips `--jq` on HTTP errors) fell through into
+jq and was reported as "checks still running" (2026-10-06, PRs #1969 and
+#1970). Test the command's exit status explicitly and fail the run. A
+missing permission is not an in-progress check.

@@ -9,6 +9,11 @@ name: Dependabot auto-merge
 # polling. If a check is still in progress when this fires, it exits quietly and
 # is re-triggered when the next workflow completes.
 #
+# A failure to LIST check runs is not "still in progress". The 2026-10-06
+# 20:15Z sweep got HTTP 403, jq read the error body as a check with status
+# 403, and labeled PRs #1969 and #1970 were skipped forever. That path fails
+# the job instead.
+#
 # Also runs on commit `status` events: Vercel reports its deployment as a
 # legacy commit status, which often flips to success minutes AFTER the last CI
 # workflow completes. Without this trigger the final workflow_run evaluation
@@ -43,6 +48,11 @@ on:
 permissions:
   contents: write
   pull-requests: write
+  # check-runs is the Checks API. The legacy commit-status call is the
+  # Statuses API. An explicit permissions block denies every scope not
+  # listed, so without these two reads both calls 403.
+  checks: read
+  statuses: read
 
 jobs:
   auto-merge:
@@ -141,8 +151,10 @@ jobs:
 
           # ---------------------------------------------------------------
           # Evaluate one PR against the strict gate, and merge it if it passes.
-          # Returns 0 for "handled" (merged, or deliberately skipped) and 1 only
-          # when a merge was warranted but could not be completed.
+          # Returns 0 for "handled" (merged, or deliberately skipped) and 1
+          # when a merge was warranted but could not be completed, or when
+          # check runs or commit statuses could not be read. A failed read
+          # must not look like "checks still running".
           # ---------------------------------------------------------------
           evaluate_pr() {
             local pr="$1"
@@ -182,8 +194,31 @@ jobs:
             fi
 
             echo "Evaluating check runs for PR #$pr at $cur_sha ..."
-            checks=$(gh api --paginate "repos/$REPO/commits/$cur_sha/check-runs" \
-              --jq '.check_runs[] | {name, status, conclusion}')
+            # Called as `evaluate_pr || FAILED=1`, which disables set -e for
+            # this whole function. A bare assignment would keep going after
+            # gh exits 403: on HTTP errors gh skips --jq and prints the error
+            # JSON on stdout, and the next jq reads {"status":"403"} as a
+            # check that is not completed.
+            if ! checks=$(gh api --paginate "repos/$REPO/commits/$cur_sha/check-runs" \
+              --jq '.check_runs[] | {name, status, conclusion}'); then
+              echo "Failed to list check runs for PR #$pr at $cur_sha."
+              echo "Refusing to treat an API error as checks still running."
+              if [ -n "${checks:-}" ]; then
+                printf '%s\n' "$checks"
+              fi
+              return 1
+            fi
+            # Same refusal if the error body arrives with exit 0. An error
+            # object has "message" and no check name. A real check run from
+            # the --jq filter above always has a string name.
+            if [ -n "$checks" ] && printf '%s\n' "$checks" | jq -e \
+              'select(type == "object" and has("message") and (.name | type) != "string")' \
+              >/dev/null 2>&1; then
+              echo "Failed to list check runs for PR #$pr at $cur_sha."
+              echo "Refusing to treat an API error as checks still running."
+              printf '%s\n' "$checks"
+              return 1
+            fi
 
             filtered=$(echo "$checks" | jq -c --argjson ex "$EXCLUDE_CHECKS" \
               'select((.name) as $n | ($ex | index($n)) | not)')
@@ -211,8 +246,18 @@ jobs:
             fi
 
             # Also honor any legacy commit statuses (non-check-run integrations).
-            status_json=$(gh api "repos/$REPO/commits/$cur_sha/status" \
-              --jq '{state: .state, total: .total_count}')
+            # Same set -e hole as the check-runs read. A 403 body has no
+            # .total, the numeric comparison fails open, and the PR would
+            # merge with the status gate unread.
+            if ! status_json=$(gh api "repos/$REPO/commits/$cur_sha/status" \
+              --jq '{state: .state, total: .total_count}'); then
+              echo "Failed to read commit statuses for PR #$pr at $cur_sha."
+              echo "Refusing to merge without a status read."
+              if [ -n "${status_json:-}" ]; then
+                printf '%s\n' "$status_json"
+              fi
+              return 1
+            fi
             status_total=$(echo "$status_json" | jq -r '.total')
             status_state=$(echo "$status_json" | jq -r '.state')
             if [ "$status_total" -gt 0 ] && [ "$status_state" != "success" ]; then
