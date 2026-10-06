@@ -140,7 +140,7 @@ const TERM_BOUNDARY_SLACK_MS = 60 * 60 * 1000;
  * same period, an in-term end-date edit, and the month-to-month rollover
  * all return false so we do not email twice for one term.
  */
-export function shouldClearContractTermNudgeForNewTerm(input: {
+function shouldClearContractTermNudgeForNewTerm(input: {
   nudgeSentAt: string | null | undefined;
   previousPeriodEnd: string | null | undefined;
   nextPeriodStart: string | null | undefined;
