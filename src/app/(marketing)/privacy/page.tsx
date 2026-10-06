@@ -114,7 +114,9 @@ export default function PrivacyPolicyPage() {
           and RCS), Resend (email delivery), Hostinger and OVHcloud (infrastructure hosting), Vercel
           (application hosting), Cloudflare (network services and email routing), Google (Gemini AI models,
           including real-time voice processing, and the Places directory used for optional prospect discovery),
-          and Nango (Microsoft integration authentication; Google connects directly to us). If you turn on
+          and Nango (Microsoft integration authentication; Google connects directly to us). On the public
+          marketing pages of this website, Meta Platforms receives page-view events through the Meta Pixel
+          so we can measure our own advertising. If you turn on
           push notifications, the browser or operating system you use determines the push delivery service
           that relays them (for example Apple, Google, or Mozilla); the alert contents are encrypted so that
           only your own device can read them, and the relay sees only the delivery address and the encrypted
@@ -178,6 +180,12 @@ export default function PrivacyPolicyPage() {
           We and our service providers may use cookies, local storage, session technologies, and similar tools
           to keep users signed in, remember onboarding progress, secure the application, understand usage, and
           improve performance. You can manage many browser-level controls through your device or browser settings.
+        </p>
+        <p>
+          On the public marketing pages, the Meta Pixel from Meta Platforms sets a cookie and sends a
+          page-view event, including the page address, to Meta. It is not loaded on the signed-in product,
+          the admin console, account pages, or customer links such as booking, intake, document signing,
+          and payment offers.
         </p>
       </LegalSection>
 
