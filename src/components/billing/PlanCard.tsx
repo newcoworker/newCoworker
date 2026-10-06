@@ -17,7 +17,9 @@
 "use client";
 
 import { useState } from "react";
-import { useTranslations } from "next-intl";
+import { useLocale, useTranslations } from "next-intl";
+import { billingLifecycleErrorCatalogKey } from "@/lib/billing/cancel-copy";
+import { formatShortDate } from "@/lib/i18n/format";
 import { Button } from "@/components/ui/Button";
 import { Badge } from "@/components/ui/Badge";
 import { Card } from "@/components/ui/Card";
@@ -93,19 +95,6 @@ export type PlanCardProps = {
   vpsSizeOverride?: string | null;
 };
 
-function formatDate(iso: string | null | undefined): string {
-  if (!iso) return "–";
-  try {
-    return new Date(iso).toLocaleDateString(undefined, {
-      year: "numeric",
-      month: "short",
-      day: "numeric"
-    });
-  } catch {
-    return iso;
-  }
-}
-
 function tierLabel(tier: PlanTier | null): string {
   if (!tier) return "–";
   if (tier === "starter") return "Starter";
@@ -115,6 +104,8 @@ function tierLabel(tier: PlanTier | null): string {
 
 export function PlanCard(props: PlanCardProps) {
   const t = useTranslations("dashboard.planCard");
+  const locale = useLocale();
+  const formatDate = (iso: string | null | undefined) => formatShortDate(iso, locale);
 
   /**
    * The operator-applied discount, in the reader's own language.
@@ -250,7 +241,8 @@ export function PlanCard(props: PlanCardProps) {
         | { ok: false; error: { message: string } }
         | null;
       if (!res.ok || !json || json.ok === false) {
-        setUndoError(json && json.ok === false ? json.error.message : t("undoFailed"));
+        const serverMessage = json && json.ok === false ? json.error.message : "";
+        setUndoError(t(billingLifecycleErrorCatalogKey(serverMessage) ?? "undoFailed"));
         setUndoLoading(false);
         return;
       }
@@ -275,7 +267,8 @@ export function PlanCard(props: PlanCardProps) {
         | { ok: false; error: { message: string } }
         | null;
       if (!res.ok || !json || json.ok === false) {
-        setResubError(json && json.ok === false ? json.error.message : t("reactivateFailed"));
+        const serverMessage = json && json.ok === false ? json.error.message : "";
+        setResubError(t(billingLifecycleErrorCatalogKey(serverMessage) ?? "reactivateFailed"));
         setResubLoading(false);
         return;
       }

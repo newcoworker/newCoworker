@@ -2,11 +2,15 @@ import { describe, expect, it } from "vitest";
 import {
   classifyTelnyxDialFailure,
   encodeOutboundClientState,
+  buildPlaceCallOriginatePayload,
+  clipNoAnswerSummaryNote,
+  NO_ANSWER_SUMMARY_NOTE_MAX,
   outboundSessionContext,
   parseOutboundClientState,
   parsePlaceCallPayload,
   resolveOutboundCallPlan
 } from "../supabase/functions/_shared/voice_outbound";
+import { NO_ANSWER_SUMMARY_NOTE_MAX as BRIDGE_NOTE_MAX } from "../vps/voice-bridge/src/intake";
 import { parseHandoffClientState } from "../supabase/functions/_shared/voice_handoff";
 import type { AiFlowDefinition } from "../supabase/functions/_shared/ai_flows/types";
 
@@ -244,6 +248,19 @@ describe("parsePlaceCallPayload", () => {
     expect(parsePlaceCallPayload(BASE)).not.toHaveProperty("voicemailScript");
   });
 
+  it("carries a trimmed no-answer summary note, clips past 200, and drops a blank one", () => {
+    expect(parsePlaceCallPayload({ ...BASE, noAnswerSummaryNote: "  and sent text  " })).toMatchObject(
+      { noAnswerSummaryNote: "and sent text" }
+    );
+    expect(
+      parsePlaceCallPayload({ ...BASE, noAnswerSummaryNote: "a".repeat(250) })?.noAnswerSummaryNote
+    ).toBe("a".repeat(200));
+    expect(parsePlaceCallPayload({ ...BASE, noAnswerSummaryNote: "   " })).not.toHaveProperty(
+      "noAnswerSummaryNote"
+    );
+    expect(parsePlaceCallPayload(BASE)).not.toHaveProperty("noAnswerSummaryNote");
+  });
+
   it("parses a minimal payload (no persona/captureFields/transfer/flowRun)", () => {
     expect(parsePlaceCallPayload(BASE)).toEqual({
       toE164: "+17572390150",
@@ -374,6 +391,93 @@ describe("outboundSessionContext: voicemail", () => {
 
   it("treats an all-whitespace script as no script", () => {
     expect("voicemail" in outboundSessionContext({ ...base, voicemailScript: "   " })).toBe(false);
+  });
+
+  it("carries the no-answer summary note beside the prompt fields, and omits it when absent", () => {
+    const ctx = outboundSessionContext({ ...base, noAnswerSummaryNote: "  and sent text  " });
+    expect(ctx.no_answer_summary_note).toBe("and sent text");
+    // Not under ai_takeover: that object is what the bridge copies into the
+    // model prompt, and this clause must not be spoken on the call.
+    expect(ctx.ai_takeover).not.toHaveProperty("no_answer_summary_note");
+    expect(ctx.ai_takeover).not.toHaveProperty("noAnswerSummaryNote");
+    expect("no_answer_summary_note" in outboundSessionContext(base)).toBe(false);
+    expect(
+      "no_answer_summary_note" in
+        outboundSessionContext({ ...base, noAnswerSummaryNote: "   " })
+    ).toBe(false);
+  });
+});
+
+describe("buildPlaceCallOriginatePayload", () => {
+  const flowRun = { runId: "run-1", saveAs: "call_outcome", marker: "__called_c1", stepIndex: 2 };
+
+  it("includes the note when the step rendered one, and posts the old shape when it did not", () => {
+    const withNote = buildPlaceCallOriginatePayload({
+      toE164: "+14805551212",
+      persona: "Hi.",
+      contextNote: "Their name: Marla.",
+      voicemailScript: "Please call us back.",
+      noAnswerSummaryNote: "and sent text",
+      notifyE164: "+16025245719",
+      flowRun
+    });
+    expect(withNote.noAnswerSummaryNote).toBe("and sent text");
+    expect(withNote.contextNote).toBe("Their name: Marla.");
+    expect(withNote.voicemailScript).toBe("Please call us back.");
+
+    const without = buildPlaceCallOriginatePayload({
+      toE164: "+14805551212",
+      persona: "Hi.",
+      contextNote: "",
+      notifyE164: "+16025245719",
+      flowRun
+    });
+    expect(without).not.toHaveProperty("noAnswerSummaryNote");
+    expect(without).not.toHaveProperty("contextNote");
+    expect(without).not.toHaveProperty("voicemailScript");
+    expect(without).toEqual({
+      toE164: "+14805551212",
+      persona: "Hi.",
+      notifyE164: "+16025245719",
+      flowRun
+    });
+  });
+
+  it("clips the note at the authoring max, in lockstep with the bridge", () => {
+    expect(NO_ANSWER_SUMMARY_NOTE_MAX).toBe(200);
+    expect(BRIDGE_NOTE_MAX).toBe(NO_ANSWER_SUMMARY_NOTE_MAX);
+    expect(clipNoAnswerSummaryNote("  and sent text  ")).toBe("and sent text");
+    expect(clipNoAnswerSummaryNote("a".repeat(200))).toBe("a".repeat(200));
+    expect(clipNoAnswerSummaryNote("a".repeat(250))).toBe("a".repeat(200));
+    expect(clipNoAnswerSummaryNote(`${"a".repeat(199)} ${"b".repeat(20)}`)).toBe("a".repeat(199));
+    expect(clipNoAnswerSummaryNote("   ")).toBe("");
+    expect(clipNoAnswerSummaryNote(undefined)).toBe("");
+  });
+
+  it("keeps transfer, ladder, and capture fields, and drops an empty capture list", () => {
+    const full = buildPlaceCallOriginatePayload({
+      toE164: "+14805551212",
+      notifyE164: "+16025245719",
+      captureFields: ["name"],
+      transfer: { toE164: "+16025245719", preSmsBody: "pick up" },
+      reach: { targets: [{ name: "Dave", e164: "+16025550100" }], ringSeconds: 20 },
+      flowRun
+    });
+    expect(full).not.toHaveProperty("persona");
+    expect(full.captureFields).toEqual(["name"]);
+    expect(full.transfer).toEqual({ toE164: "+16025245719", preSmsBody: "pick up" });
+    expect(full.reach?.targets).toEqual([{ name: "Dave", e164: "+16025550100" }]);
+    expect(full.reach?.ringSeconds).toBe(20);
+
+    const emptyCaps = buildPlaceCallOriginatePayload({
+      toE164: "+14805551212",
+      notifyE164: "+16025245719",
+      captureFields: [],
+      flowRun
+    });
+    expect(emptyCaps).not.toHaveProperty("captureFields");
+    expect(emptyCaps).not.toHaveProperty("transfer");
+    expect(emptyCaps).not.toHaveProperty("reach");
   });
 });
 

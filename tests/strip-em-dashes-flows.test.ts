@@ -117,6 +117,7 @@ describe("patchCopyFields", () => {
       "prompt",
       "personaTemplate",
       "contextTemplate",
+      "noAnswerSummaryNote",
       "preSmsTemplate",
       "titleTemplate"
     ]) {

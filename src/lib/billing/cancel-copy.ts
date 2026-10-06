@@ -114,3 +114,41 @@ export function cancelConfirmModeForReason(reason: string): CancelConfirmMode {
   if (reason === "user_refund") return "refund";
   return "immediate";
 }
+
+/**
+ * Server messages from `/api/billing/cancel` and `/api/billing/reactivate`
+ * are machine codes or English sentences. The sheet, the grace banner, and
+ * the plan-card undo/resume actions must show a catalog line instead.
+ * Unknown text returns null so the caller can use its own generic key
+ * rather than rendering the raw English.
+ */
+const BILLING_LIFECYCLE_ERROR_CATALOG_KEYS: ReadonlyMap<string, string> = new Map([
+  ["refund_window_closed", "cancelErrorRefundWindow"],
+  ["refund_already_used", "cancelErrorRefundUsed"],
+  ["refund_not_available_for_placement", "cancelErrorPlacement"],
+  ["missing_context", "cancelErrorMissingContext"],
+  ["subscription_not_active", "cancelErrorNotActive"],
+  ["subscription_already_canceled", "cancelErrorAlreadyCanceled"],
+  ["no_stripe_subscription", "cancelErrorNoStripe"],
+  ["usage_window_unknown", "cancelErrorUsageUnverified"],
+  ["Could not verify usage charges; please retry", "cancelErrorUsageUnverified"],
+  ["Cancellation failed; please retry", "cancelErrorFailed"],
+  ["business_not_found", "cancelErrorMissingContext"],
+  ["subscription_not_found", "cancelErrorMissingContext"],
+  ["Business not found", "cancelErrorMissingContext"],
+  ["Authentication required", "cancelErrorAuth"],
+  ["subscription_not_cancel_at_period_end", "cancelErrorNotScheduled"],
+  ["subscription_not_in_grace", "graceErrorNotInGrace"],
+  ["lifetime_subscription_cap_reached", "graceErrorCap"],
+  ["unsupported_reactivation_tier", "graceErrorTier"],
+  ["unsupported_reactivation_period", "graceErrorPeriod"],
+  ["Reactivation failed; please retry", "graceErrorFailed"],
+  ["Could not verify subscription eligibility", "graceErrorEligibility"],
+  ["This business has no owner email on file", "graceErrorNoOwnerEmail"],
+  ["An unexpected error occurred", "cancelCouldNotCancel"],
+  ["Invalid request", "cancelCouldNotCancel"]
+]);
+
+export function billingLifecycleErrorCatalogKey(serverMessage: string): string | null {
+  return BILLING_LIFECYCLE_ERROR_CATALOG_KEYS.get(serverMessage) ?? null;
+}

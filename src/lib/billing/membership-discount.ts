@@ -435,13 +435,18 @@ export function membershipDiscountReducesMrr(
  * Clamped at zero: a fixed-amount comp larger than the plan zeroes the line
  * rather than going negative, which is what Stripe does to the invoice.
  */
-export function applyMembershipDiscountToCents(
+/**
+ * Percent or amount off a cent figure, ignoring duration.
+ *
+ * Callers decide whether the discount hits this charge. A coupon whose
+ * value cannot be read is left at full price: overstating revenue is
+ * recoverable, inventing a number is not. Clamped at zero, matching Stripe.
+ */
+export function applyDiscountValuesToCents(
   cents: number,
-  state: Partial<MembershipDiscountState> | null | undefined,
-  now: Date
+  state: Partial<MembershipDiscountState> | null | undefined
 ): number {
   const resolved = toMembershipDiscountState(state);
-  if (!membershipDiscountReducesMrr(resolved, now)) return cents;
   const percentOff = resolved.discount_percent_off;
   if (typeof percentOff === "number" && Number.isFinite(percentOff)) {
     return Math.max(0, Math.round(cents * (1 - percentOff / 100)));
@@ -450,9 +455,17 @@ export function applyMembershipDiscountToCents(
   if (typeof amountOff === "number" && Number.isFinite(amountOff)) {
     return Math.max(0, cents - amountOff);
   }
-  // A live coupon whose value we cannot read is left at full price rather than
-  // guessed at: overstating revenue is recoverable, inventing a number is not.
   return cents;
+}
+
+export function applyMembershipDiscountToCents(
+  cents: number,
+  state: Partial<MembershipDiscountState> | null | undefined,
+  now: Date
+): number {
+  const resolved = toMembershipDiscountState(state);
+  if (!membershipDiscountReducesMrr(resolved, now)) return cents;
+  return applyDiscountValuesToCents(cents, resolved);
 }
 
 /**

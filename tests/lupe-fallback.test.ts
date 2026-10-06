@@ -492,7 +492,7 @@ describe("Loupe workflow pins", () => {
     const config = readFileSync(LUPE_CONFIG, "utf8");
     const wake = readFileSync(WAKE_WORKFLOW, "utf8");
     const wakeScript = readFileSync(WAKE, "utf8");
-    expect(workflow).toContain("--branch v0.2.2-nc.1");
+    expect(workflow).toContain("--branch v0.2.2-nc.2");
     expect(workflow).toContain("https://github.com/newcoworker/lupe.git");
     expect(workflow).toContain("apps/action/dist/index.js");
     expect(workflow).not.toContain("Gigadrive/lupe");

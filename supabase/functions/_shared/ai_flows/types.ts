@@ -1486,6 +1486,13 @@ export type FlowStep =
        */
       voicemailTemplate?: string;
       /**
+       * Short clause appended to the owner's call summary when the outbound
+       * call reached voicemail (nobody live answered), for example
+       * "and sent text". Templated like the other step text. It is not injected
+       * into the call prompt. Absent leaves that summary unchanged.
+       */
+      noAnswerSummaryNote?: string;
+      /**
        * Post-call summary recipient: exactly one of notifyE164 / notifyRef /
        * notifyOwner. `notifyOwner` texts the business owner's configured alert
        * number, the tenant-neutral option a shared template can carry.

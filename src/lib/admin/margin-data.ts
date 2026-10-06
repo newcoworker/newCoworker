@@ -38,6 +38,7 @@ import {
   type BusinessMarginEconomics,
   type FleetMarginTotals
 } from "@/lib/admin/margin";
+import { withSignupPromos } from "@/lib/billing/signup-promo";
 
 export type FleetMarginData = {
   businesses: BusinessRow[];
@@ -322,7 +323,11 @@ export async function loadFleetMargins(now: Date = new Date()): Promise<FleetMar
       )
     ]);
 
-  const subscriptionByBusiness = dedupeSubscriptionsPreferringActive(allSubscriptions);
+  // Signup promos are not on the subscription row. Stamp them so margin
+  // revenue matches the MRR card (both call effectivePlanMonthlyCents).
+  const subscriptionByBusiness = dedupeSubscriptionsPreferringActive(
+    await withSignupPromos(allSubscriptions)
+  );
   const dealByBusiness = new Map(deals.map((deal) => [deal.business_id, deal.monthly_cents]));
   const hostingByBusiness = hostingCentsByBusiness(hostingerRows);
   const hostingSizes = hostingSizesByBusiness(hostingerRows);

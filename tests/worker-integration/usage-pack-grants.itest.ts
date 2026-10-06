@@ -338,6 +338,267 @@ describe("usage-pack grant RPCs against real Postgres", () => {
 
       expect(await smsBonusRemaining(db, partial)).toBe(300);
     });
+
+    it("claws a repeated partial mark once on every grant family", async () => {
+      // Admin double submit and a redelivered charge.refunded both present
+      // the same cumulative amount. The grant-row watermark must make the
+      // second call a no-op, or the balance is deducted twice.
+      const replay = await seedBusiness(db, "Usage pack grants itest (watermark replay)");
+      await seedActiveSubscription(db, replay);
+      const voiceSession = `cs_${randomUUID()}`;
+      const smsSession = `cs_${randomUUID()}`;
+      const chatSession = `cs_${randomUUID()}`;
+      await grantVoice(db, replay, voiceSession, 1000);
+      await grantSms(db, replay, smsSession, 1000);
+      await grantChat(db, replay, chatSession, 1000);
+
+      const voiceArgs = {
+        p_checkout_session_id: voiceSession,
+        p_reason: "refund",
+        p_clawback_seconds: 400
+      };
+      const smsArgs = {
+        p_checkout_session_id: smsSession,
+        p_reason: "admin",
+        p_clawback_texts: 400
+      };
+      const chatArgs = {
+        p_checkout_session_id: chatSession,
+        p_reason: "refund",
+        p_clawback_micros: 400
+      };
+
+      const firstVoice = await db.rpc("void_voice_bonus_grant_by_checkout_session", voiceArgs);
+      const firstSms = await db.rpc("void_sms_bonus_grant_by_checkout_session", smsArgs);
+      const firstChat = await db.rpc("void_chat_credit_grant_by_checkout_session", chatArgs);
+      if (firstVoice.error) throw new Error(firstVoice.error.message);
+      if (firstSms.error) throw new Error(firstSms.error.message);
+      if (firstChat.error) throw new Error(firstChat.error.message);
+
+      const secondVoice = await db.rpc("void_voice_bonus_grant_by_checkout_session", voiceArgs);
+      const secondSms = await db.rpc("void_sms_bonus_grant_by_checkout_session", smsArgs);
+      const secondChat = await db.rpc("void_chat_credit_grant_by_checkout_session", chatArgs);
+      if (secondVoice.error) throw new Error(secondVoice.error.message);
+      if (secondSms.error) throw new Error(secondSms.error.message);
+      if (secondChat.error) throw new Error(secondChat.error.message);
+
+      expect(firstVoice.data).toMatchObject({
+        ok: true,
+        already_applied: false,
+        seconds_clawed_back: 400,
+        clawback_watermark: 400
+      });
+      expect(secondVoice.data).toMatchObject({
+        ok: true,
+        already_applied: true,
+        seconds_clawed_back: 0,
+        clawback_watermark: 400
+      });
+      expect(secondSms.data).toMatchObject({
+        ok: true,
+        already_applied: true,
+        texts_clawed_back: 0,
+        clawback_watermark: 400
+      });
+      expect(secondChat.data).toMatchObject({
+        ok: true,
+        already_applied: true,
+        credit_micros_clawed_back: 0,
+        clawback_watermark: 400
+      });
+
+      expect(await voiceBonusAvailable(db, replay)).toBe(600);
+      expect(await smsBonusRemaining(db, replay)).toBe(600);
+      expect(await chatCreditMicros(db, replay)).toBe(600);
+
+      const { data: smsRow, error: smsReadErr } = await db
+        .from("sms_bonus_grants")
+        .select("texts_remaining, clawback_texts_watermark, voided_at")
+        .eq("stripe_checkout_session_id", smsSession)
+        .single();
+      if (smsReadErr) throw new Error(smsReadErr.message);
+      expect(smsRow).toMatchObject({
+        texts_remaining: 600,
+        clawback_texts_watermark: 400,
+        voided_at: null
+      });
+    });
+
+    it("applies only the increase when a later refund raises the cumulative mark", async () => {
+      // Stripe amount_refunded is a running total. 50% then 70% must leave
+      // 30% of the pack, not void it by subtracting 70% from the already
+      // reduced balance.
+      const running = await seedBusiness(db, "Usage pack grants itest (watermark running total)");
+      await seedActiveSubscription(db, running);
+      const voiceSession = `cs_${randomUUID()}`;
+      const smsSession = `cs_${randomUUID()}`;
+      const chatSession = `cs_${randomUUID()}`;
+      await grantVoice(db, running, voiceSession, 1000);
+      await grantSms(db, running, smsSession, 1000);
+      await grantChat(db, running, chatSession, 1000);
+
+      const half = await db.rpc("void_sms_bonus_grant_by_checkout_session", {
+        p_checkout_session_id: smsSession,
+        p_reason: "refund",
+        p_clawback_texts: 500
+      });
+      if (half.error) throw new Error(half.error.message);
+      expect(half.data).toMatchObject({ texts_clawed_back: 500, clawback_watermark: 500 });
+
+      const seventy = await db.rpc("void_sms_bonus_grant_by_checkout_session", {
+        p_checkout_session_id: smsSession,
+        p_reason: "refund",
+        p_clawback_texts: 700
+      });
+      if (seventy.error) throw new Error(seventy.error.message);
+      expect(seventy.data).toMatchObject({
+        already_applied: false,
+        texts_clawed_back: 200,
+        texts_remaining_after: 300,
+        clawback_watermark: 700,
+        partial: true
+      });
+
+      // Redelivery of the 70% event, and a lower mark, must not move it.
+      const replay = await db.rpc("void_sms_bonus_grant_by_checkout_session", {
+        p_checkout_session_id: smsSession,
+        p_reason: "refund",
+        p_clawback_texts: 700
+      });
+      const lower = await db.rpc("void_sms_bonus_grant_by_checkout_session", {
+        p_checkout_session_id: smsSession,
+        p_reason: "refund",
+        p_clawback_texts: 100
+      });
+      if (replay.error) throw new Error(replay.error.message);
+      if (lower.error) throw new Error(lower.error.message);
+      expect(replay.data).toMatchObject({ already_applied: true, texts_clawed_back: 0 });
+      expect(lower.data).toMatchObject({ already_applied: true, clawback_watermark: 700 });
+      expect(await smsBonusRemaining(db, running)).toBe(300);
+
+      // Same running total on voice and chat, so a copy-paste miss in either
+      // function fails here rather than only on SMS.
+      for (const call of [
+        {
+          rpc: "void_voice_bonus_grant_by_checkout_session",
+          session: voiceSession,
+          param: "p_clawback_seconds"
+        },
+        {
+          rpc: "void_chat_credit_grant_by_checkout_session",
+          session: chatSession,
+          param: "p_clawback_micros"
+        }
+      ]) {
+        const first = await db.rpc(call.rpc, {
+          p_checkout_session_id: call.session,
+          p_reason: "refund",
+          [call.param]: 500
+        });
+        const second = await db.rpc(call.rpc, {
+          p_checkout_session_id: call.session,
+          p_reason: "refund",
+          [call.param]: 700
+        });
+        if (first.error) throw new Error(first.error.message);
+        if (second.error) throw new Error(`${call.rpc}: ${second.error.message}`);
+        expect(second.data).toMatchObject({
+          already_applied: false,
+          clawback_watermark: 700
+        });
+      }
+      expect(await voiceBonusAvailable(db, running)).toBe(300);
+      expect(await chatCreditMicros(db, running)).toBe(300);
+    });
+
+    it("keeps a zero clawback from freezing the watermark", async () => {
+      const zero = await seedBusiness(db, "Usage pack grants itest (watermark zero)");
+      await seedActiveSubscription(db, zero);
+      const smsSession = `cs_${randomUUID()}`;
+      await grantSms(db, zero, smsSession, 1000);
+
+      const noop = await db.rpc("void_sms_bonus_grant_by_checkout_session", {
+        p_checkout_session_id: smsSession,
+        p_reason: "refund",
+        p_clawback_texts: 0
+      });
+      if (noop.error) throw new Error(noop.error.message);
+      expect(noop.data).toMatchObject({ no_op: true, clawback_watermark: 0 });
+
+      const later = await db.rpc("void_sms_bonus_grant_by_checkout_session", {
+        p_checkout_session_id: smsSession,
+        p_reason: "refund",
+        p_clawback_texts: 250
+      });
+      if (later.error) throw new Error(later.error.message);
+      expect(later.data).toMatchObject({ texts_clawed_back: 250, clawback_watermark: 250 });
+      expect(await smsBonusRemaining(db, zero)).toBe(750);
+    });
+
+    it("still full-voids after a partial, and a second full void claws nothing", async () => {
+      const drained = await seedBusiness(db, "Usage pack grants itest (watermark full void)");
+      await seedActiveSubscription(db, drained);
+      const smsSession = `cs_${randomUUID()}`;
+      await grantSms(db, drained, smsSession, 1000);
+
+      await db.rpc("void_sms_bonus_grant_by_checkout_session", {
+        p_checkout_session_id: smsSession,
+        p_reason: "refund",
+        p_clawback_texts: 250
+      });
+      const full = await db.rpc("void_sms_bonus_grant_by_checkout_session", {
+        p_checkout_session_id: smsSession,
+        p_reason: "refund",
+        p_clawback_texts: null
+      });
+      if (full.error) throw new Error(full.error.message);
+      expect(full.data).toMatchObject({
+        already_voided: false,
+        partial: false,
+        texts_remaining_after: 0
+      });
+      expect(await smsBonusRemaining(db, drained)).toBe(0);
+
+      const again = await db.rpc("void_sms_bonus_grant_by_checkout_session", {
+        p_checkout_session_id: smsSession,
+        p_reason: "refund",
+        p_clawback_texts: null
+      });
+      if (again.error) throw new Error(again.error.message);
+      expect(again.data).toMatchObject({ ok: true, already_voided: true });
+      expect(await smsBonusRemaining(db, drained)).toBe(0);
+    });
+
+    it("claws only the unpaid remainder after the tenant has used part of the pack", async () => {
+      // 1000 purchased, 100 used, then a 50% refund followed by 70%.
+      // Unrefunded share is 300, minus the 100 already used, so 200 remain.
+      // Subtracting the running total from the live balance would void it.
+      const used = await seedBusiness(db, "Usage pack grants itest (watermark after use)");
+      await seedActiveSubscription(db, used);
+      const smsSession = `cs_${randomUUID()}`;
+      await grantSms(db, used, smsSession, 1000);
+      const { error: useErr } = await db
+        .from("sms_bonus_grants")
+        .update({ texts_remaining: 900 })
+        .eq("stripe_checkout_session_id", smsSession);
+      if (useErr) throw new Error(useErr.message);
+
+      const half = await db.rpc("void_sms_bonus_grant_by_checkout_session", {
+        p_checkout_session_id: smsSession,
+        p_reason: "refund",
+        p_clawback_texts: 500
+      });
+      const seventy = await db.rpc("void_sms_bonus_grant_by_checkout_session", {
+        p_checkout_session_id: smsSession,
+        p_reason: "refund",
+        p_clawback_texts: 700
+      });
+      if (half.error) throw new Error(half.error.message);
+      if (seventy.error) throw new Error(seventy.error.message);
+      expect(half.data).toMatchObject({ texts_clawed_back: 500, texts_remaining_after: 400 });
+      expect(seventy.data).toMatchObject({ texts_clawed_back: 200, texts_remaining_after: 200 });
+      expect(await smsBonusRemaining(db, used)).toBe(200);
+    });
   });
 
   describe("SMS bonus is really consumed once the plan cap is gone", () => {

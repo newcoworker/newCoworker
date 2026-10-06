@@ -10,6 +10,7 @@ import { listActiveEnterpriseDeals } from "@/lib/db/enterprise-deals";
 import { computeDayCurrentMrr } from "@/lib/admin/mrr";
 import { loadFleetCostBreakdown } from "@/lib/admin/fleet-cost";
 import { stampRefundExposureFromDb } from "@/lib/admin/mrr-exposure";
+import { withSignupPromos } from "@/lib/billing/signup-promo";
 import {
   formatAdminLabel,
   getMonthLabel,
@@ -98,7 +99,9 @@ export default async function AdminDashboardPage() {
   // newest-row map only when the cost side is unavailable, in which case
   // the net line is hidden anyway.
   const revenueSubscriptions =
-    fleetCost !== null ? [...fleetCost.margins.subscriptionByBusiness.values()] : subscriptions;
+    fleetCost !== null
+      ? [...fleetCost.margins.subscriptionByBusiness.values()]
+      : await withSignupPromos(subscriptions);
   const mrrSubscriptions = await stampRefundExposureFromDb(
     revenueSubscriptions,
     businesses
