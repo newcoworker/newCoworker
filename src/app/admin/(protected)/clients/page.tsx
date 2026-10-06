@@ -19,6 +19,7 @@ import {
 import { listWhiteGloveIntakes, whiteGloveIntakeUrl } from "@/lib/white-glove/intake";
 import { loadFleetMargins } from "@/lib/admin/margin-data";
 import type { BusinessMarginEconomics } from "@/lib/admin/margin";
+import { subscriptionCountsAsRecurringCash } from "@/lib/admin/mrr";
 
 export const dynamic = "force-dynamic";
 
@@ -64,13 +65,14 @@ export default async function AdminClientsPage() {
       return new Set<string>();
     });
 
-  // "Active" means a paying client, active subscription backed by a real
-  // Stripe payment, matching the dashboard's day-current MRR definition
-  // (src/lib/admin/mrr.ts). Wiped rows, canceled internal pilots, and
-  // no-subscription smoke clones count only toward the total.
+  // "Active" means a paying client: a subscription that is actually
+  // collecting, matching the dashboard's day-current MRR definition
+  // (src/lib/admin/mrr.ts). A billing pause voids invoices while leaving
+  // status active, so it does not count. Wiped rows, canceled internal
+  // pilots, and no-subscription smoke clones count only toward the total.
   const activeClientCount = businesses.filter((b) => {
     const sub = subscriptionMap.get(b.id);
-    return sub?.status === "active" && sub.stripe_subscription_id !== null;
+    return sub != null && subscriptionCountsAsRecurringCash(sub);
   }).length;
 
   return (

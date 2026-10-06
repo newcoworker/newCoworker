@@ -129,11 +129,12 @@ describe("computeBusinessMargin, revenue", () => {
     );
   });
 
-  it("counts no revenue (and no Stripe line) for missing, non-active, Stripe-less, or enterprise-tier subscriptions", () => {
+  it("counts no revenue (and no Stripe line) for missing, non-active, Stripe-less, paused, or enterprise-tier subscriptions", () => {
     for (const subscription of [
       null,
       { ...input().subscription!, status: "pending" },
       { ...input().subscription!, stripe_subscription_id: null },
+      { ...input().subscription!, billing_paused: true },
       { ...input().subscription!, tier: "enterprise" as const }
     ]) {
       const result = computeBusinessMargin(input({ subscription }), NOW);
@@ -383,6 +384,41 @@ describe("computeBusinessMargin - recurring pack add-ons", () => {
    * base disagree with the MRR card the Dashboard subtracts cost from, so
    * "MRR minus cost" visibly did not equal the net it printed.
    */
+  it("drops a billing-paused tenant's packs and keeps an active tenant's, matching MRR", () => {
+    const pausedSub = {
+      ...input().subscription!,
+      billing_paused: true,
+      membership_pack_addons: { addonVoice: "min_30:1:1800" }
+    };
+    const paused = computeBusinessMargin(
+      input({ subscription: pausedSub, packAddonOptions: PACK_OPTIONS }),
+      NOW
+    );
+    expect(paused.revenueCents).toBe(0);
+    expect(paused.revenueSource).toBe("none");
+    // The box is still running. Pause stops collection, not the cost.
+    expect(paused.costCents).toBeGreaterThan(0);
+    expect(line(paused, "stripe_fees")).toBeUndefined();
+
+    const activeSub = {
+      ...input().subscription!,
+      billing_paused: false,
+      membership_pack_addons: { addonVoice: "min_30:1:1800" }
+    };
+    const active = computeBusinessMargin(
+      input({ subscription: activeSub, packAddonOptions: PACK_OPTIONS }),
+      NOW
+    );
+    const mrr = computeDayCurrentMrr({
+      subscriptions: [activeSub],
+      enterpriseDeals: [],
+      packAddonOptions: PACK_OPTIONS,
+      now: NOW
+    });
+    expect(active.revenueCents).toBe(mrr.subscriptionCents);
+    expect(active.revenueCents).toBeGreaterThan(0);
+  });
+
   it("counts pack revenue, matching computeDayCurrentMrr's basis", () => {
     const withPacks = computeBusinessMargin(
       input({

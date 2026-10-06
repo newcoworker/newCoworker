@@ -8,7 +8,10 @@
  * rolled onto month-to-month after the term (per `isCommitmentElapsed`, the
  * same signal the billing page and change-plan use) → the higher renewal
  * rate. Rows with no Stripe subscription behind them (internal pilots,
- * admin-created accounts) are excluded, nobody is being charged.
+ * admin-created accounts) are excluded, nobody is being charged. A billing
+ * pause is excluded too: Stripe `pause_collection` voids the invoices and
+ * leaves `status` at `active` (a real paused status would tear the tenant
+ * down), so the status gate alone still prices a tenant who is not paying.
  * Enterprise is priced from its ACTIVE `enterprise_deals` row (the real
  * quoted monthly price) instead of the $0 tier-table placeholder.
  *
@@ -74,6 +77,13 @@ import {
 export type MrrSubscriptionInput = {
   tier: "starter" | "standard" | "enterprise";
   status: string;
+  /**
+   * Mirror of Stripe `pause_collection` (§20260821200258). true = invoices
+   * are voided, so this row is not recurring cash, even though `status`
+   * stays `active`. Omitted means not paused, so callers and fixtures that
+   * predate the column stay valid.
+   */
+  billing_paused?: boolean;
   stripe_subscription_id: string | null;
   billing_period: BillingPeriod | null;
   renewal_at: string | null;
@@ -114,7 +124,7 @@ export type DayCurrentMrr = {
   subscriptionCents: number;
   /** Enterprise portion (active deals' real monthly prices). */
   enterpriseDealCents: number;
-  /** Subscriptions that actually counted (active + Stripe-backed, non-enterprise). */
+  /** Subscriptions that actually counted (collecting + non-enterprise). */
   countedSubscriptions: number;
   /**
    * Portion of `totalCents` from refund-exposed subscriptions (owner still
@@ -125,6 +135,24 @@ export type DayCurrentMrr = {
   /** `totalCents` minus `refundExposedCents`, MRR excluding first-month refund risk. */
   committedCents: number;
 };
+
+/**
+ * True when this row is actually collecting a recurring charge.
+ *
+ * Shared by the MRR tile, the revenue chart's current month, and the
+ * margin engine, so a billing pause cannot drop out of one and stay in
+ * another. Enterprise deals are priced separately; this predicate does
+ * not exclude them.
+ */
+export function subscriptionCountsAsRecurringCash(
+  sub: Pick<MrrSubscriptionInput, "status" | "stripe_subscription_id" | "billing_paused">
+): boolean {
+  return (
+    sub.status === "active" &&
+    sub.stripe_subscription_id !== null &&
+    sub.billing_paused !== true
+  );
+}
 
 /**
  * The monthly rate a starter/standard subscription is on as of `now`.
@@ -227,10 +255,11 @@ export function computeDayCurrentMrr(params: {
   let countedSubscriptions = 0;
   let refundExposedCents = 0;
   for (const sub of params.subscriptions) {
-    // Only money that actually recurs: an "active" flag with no Stripe
-    // subscription behind it charges nobody. Enterprise revenue comes from
+    // Only money that actually recurs. An "active" flag with no Stripe
+    // subscription behind it charges nobody, and a billing pause voids the
+    // invoices while leaving status active. Enterprise revenue comes from
     // its deal row, not the $0 tier table.
-    if (sub.status !== "active" || sub.stripe_subscription_id === null) continue;
+    if (!subscriptionCountsAsRecurringCash(sub)) continue;
     if (sub.tier === "enterprise") continue;
     // Plan rate plus the recurring packs the subscription carries: both bill
     // every cycle, but only the plan rate is refund-exposed. Membership pack

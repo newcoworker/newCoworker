@@ -178,6 +178,24 @@ describe("computeDayCurrentMrr", () => {
     expect(result.countedSubscriptions).toBe(0);
   });
 
+  it("excludes a billing-paused subscription while an active one still counts", () => {
+    // pause_collection voids invoices and leaves status "active", so the
+    // status gate alone still prices a tenant who is not paying.
+    const result = computeDayCurrentMrr({
+      subscriptions: [
+        sub({ billing_paused: true, stripe_subscription_id: "sub_paused", refund_exposed: true }),
+        sub({ billing_paused: false, stripe_subscription_id: "sub_live" })
+      ],
+      enterpriseDeals: [],
+      now: NOW
+    });
+    expect(result.subscriptionCents).toBe(9900);
+    expect(result.countedSubscriptions).toBe(1);
+    expect(result.totalCents).toBe(9900);
+    expect(result.refundExposedCents).toBe(0);
+    expect(result.committedCents).toBe(9900);
+  });
+
   it("prices enterprise from active deals, never the tier table", () => {
     const result = computeDayCurrentMrr({
       subscriptions: [sub({ tier: "enterprise" })],
@@ -247,6 +265,36 @@ describe("computeDayCurrentMrr, recurring pack add-ons", () => {
    * the exact tile #1015 relabeled. The mirror (#1073) put the packs on the
    * local row; price them at the same discounted monthly the invoice bills.
    */
+  it("does not add a paused tenant's recurring packs, and still adds an active tenant's", () => {
+    const paused = computeDayCurrentMrr({
+      subscriptions: [
+        sub({
+          billing_paused: true,
+          stripe_subscription_id: "sub_paused",
+          membership_pack_addons: { addonVoice: "min_30:1:1800" }
+        })
+      ],
+      enterpriseDeals: [],
+      packAddonOptions: options,
+      now: NOW
+    });
+    expect(paused.subscriptionCents).toBe(0);
+    expect(paused.countedSubscriptions).toBe(0);
+
+    const active = computeDayCurrentMrr({
+      subscriptions: [
+        sub({
+          billing_paused: false,
+          membership_pack_addons: { addonVoice: "min_30:1:1800" }
+        })
+      ],
+      enterpriseDeals: [],
+      packAddonOptions: options,
+      now: NOW
+    });
+    expect(active.subscriptionCents).toBe(9900 + 4800);
+  });
+
   it("adds mirrored pack revenue at the period's discounted monthly rate", () => {
     const result = computeDayCurrentMrr({
       subscriptions: [

@@ -126,6 +126,31 @@ describe("computeMrrTrend", () => {
     expect(trend[0].totalCents).toBe(0);
   });
 
+  it("drops a billing-paused tenant from the current month and keeps them in earlier months", () => {
+    // The pause flag is present tense and has no start time. Earlier
+    // month-ends still include the plan they were paying. The latest bar
+    // is cash today, so a pause there is a drop, not a healthier slope.
+    const trend = computeMrrTrend({
+      subscriptions: [
+        sub({ business_id: "paying", stripe_subscription_id: "sub_paying" }),
+        sub({
+          business_id: "paused",
+          stripe_subscription_id: "sub_paused",
+          billing_paused: true
+        })
+      ],
+      deals: [],
+      months: 3,
+      now: NOW
+    });
+    expect(trend.map((p) => p.monthKey)).toEqual(["2026-05", "2026-06", "2026-07"]);
+    expect(trend.map((p) => p.totalCents)).toEqual([
+      0,
+      STANDARD_MONTHLY * 2,
+      STANDARD_MONTHLY
+    ]);
+  });
+
   it("ignores non-active deals, uses created_at when activated_at is missing, and defaults to 6 months", () => {
     const trend = computeMrrTrend({
       subscriptions: [],
@@ -241,6 +266,17 @@ describe("computeChurnStats", () => {
     });
   });
 
+  it("does not treat a billing pause as a cancel", () => {
+    const stats = computeChurnStats({
+      subscriptions: [
+        sub({ billing_paused: true }),
+        sub({ business_id: "paying", stripe_subscription_id: "sub_paying" })
+      ],
+      now: NOW
+    });
+    expect(stats).toEqual({ canceledInWindow: 0, activeNow: 2, churnRatePct: 0 });
+  });
+
   it("honors a custom window", () => {
     const stats = computeChurnStats({
       subscriptions: [
@@ -276,6 +312,26 @@ describe("computeArpuCents", () => {
   it("is 0 when nobody pays", () => {
     expect(computeArpuCents({ subscriptions: [], deals: [], now: NOW })).toBe(0);
   });
+
+  it("leaves a billing-paused tenant out of the average", () => {
+    const arpu = computeArpuCents({
+      subscriptions: [
+        sub(),
+        sub({
+          business_id: "paused",
+          tier: "starter",
+          billing_period: "monthly",
+          renewal_at: "2026-08-01T00:00:00Z",
+          stripe_subscription_id: "sub_paused",
+          billing_paused: true
+        })
+      ],
+      deals: [],
+      now: NOW
+    });
+    expect(arpu).toBe(STANDARD_MONTHLY);
+    expect(getPeriodPricing("starter", "monthly").monthlyCents).not.toBe(STANDARD_MONTHLY);
+  });
 });
 
 describe("computeTopBusinessRevenue", () => {
@@ -297,6 +353,24 @@ describe("computeTopBusinessRevenue", () => {
     expect(rows).toEqual([
       { businessId: "ent-1", cents: 250_000, source: "enterprise_deal" },
       { businessId: "b1", cents: STANDARD_MONTHLY + 1000, source: "subscription" }
+    ]);
+  });
+
+  it("omits a billing-paused tenant and still ranks an active one", () => {
+    const rows = computeTopBusinessRevenue({
+      subscriptions: [
+        sub({ business_id: "paying", stripe_subscription_id: "sub_paying" }),
+        sub({
+          business_id: "paused",
+          stripe_subscription_id: "sub_paused",
+          billing_paused: true
+        })
+      ],
+      deals: [],
+      now: NOW
+    });
+    expect(rows).toEqual([
+      { businessId: "paying", cents: STANDARD_MONTHLY, source: "subscription" }
     ]);
   });
 
