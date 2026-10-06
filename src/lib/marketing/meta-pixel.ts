@@ -13,10 +13,19 @@
  * a flag. The route listener in MetaPixel.tsx consumes that flag and sends
  * the later ones. Both firing for the same load would double-count.
  *
- * fbq.disablePushState is set before init. The pixel otherwise listens to
- * history.pushState for the life of the document, and a client navigation
- * from a marketing page into the dashboard would keep reporting those URLs
- * after our component has unmounted. Meta documents the flag for that opt-out.
+ * Two flags are set before init, and both are required.
+ *
+ * fbq.disablePushState stops the pixel from listening to history.pushState
+ * for the life of the document. A client navigation from a marketing page
+ * into the dashboard would otherwise keep reporting those URLs after our
+ * component has unmounted. Meta documents the flag for that opt-out.
+ *
+ * With that listener off, fbevents never treats a client-side route change
+ * as a new page. It then dedupes a repeat PageView inside the same document,
+ * so the route listener's fbq('track','PageView') calls send nothing after
+ * the hard load. fbq.allowDuplicatePageViews lets those later calls through.
+ * decideMetaPageView already skips the hard-load PageView and a repeat of
+ * the same address, so allowing duplicates in fbevents does not double-count.
  *
  * autoConfig is set false before init so the library does not fetch the
  * Events Manager config (button clicks, form fields, extra metadata). This
@@ -85,6 +94,7 @@ export function metaPixelBootstrapScript(): string {
     `t.src=v;s=b.getElementsByTagName(e)[0];s.parentNode.insertBefore(t,s)}(window,` +
     `document,'script','${src}');` +
     `fbq.disablePushState=true;` +
+    `fbq.allowDuplicatePageViews=true;` +
     `fbq('set','autoConfig','false','${META_PIXEL_ID}');` +
     `fbq('init','${META_PIXEL_ID}');` +
     `fbq('track','PageView');` +

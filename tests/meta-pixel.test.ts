@@ -35,18 +35,23 @@ describe("meta pixel id", () => {
     );
   });
 
-  it("turns off the history listener and remote autoconfig before init", () => {
+  it("turns off the history listener, allows repeat PageViews, and sets autoconfig before init", () => {
     // The pixel's own history listener would keep firing after a visitor
     // leaves the marketing pages for the dashboard, because the script stays
-    // loaded. autoConfig would pull Events Manager settings that can collect
+    // loaded. With that listener off, fbevents treats every later PageView
+    // as a duplicate of the first one in this document and drops it, so the
+    // route listener's calls never leave the browser unless duplicates are
+    // allowed. autoConfig would pull Events Manager settings that can collect
     // more than the PageView this install is for.
     const script = metaPixelBootstrapScript();
     const disableAt = script.indexOf("fbq.disablePushState=true");
+    const allowAt = script.indexOf("fbq.allowDuplicatePageViews=true");
     const autoAt = script.indexOf(`fbq('set','autoConfig','false','${PIXEL_ID}')`);
     const initAt = script.indexOf(`fbq('init','${PIXEL_ID}')`);
     const trackAt = script.indexOf("fbq('track','PageView')");
     expect(disableAt).toBeGreaterThan(0);
-    expect(autoAt).toBeGreaterThan(disableAt);
+    expect(allowAt).toBeGreaterThan(disableAt);
+    expect(autoAt).toBeGreaterThan(allowAt);
     expect(initAt).toBeGreaterThan(autoAt);
     expect(trackAt).toBeGreaterThan(initAt);
     expect(script.indexOf("fbq('track','PageView')", trackAt + 1)).toBe(-1);
