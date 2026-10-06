@@ -25,6 +25,9 @@ vi.mock("@/lib/calendar-tools/shared-calendar", () => ({
   getSharedCalendar: vi.fn(),
   ensureSharedCalendar: vi.fn()
 }));
+vi.mock("@/lib/calendar-tools/busy-calendar-store", () => ({
+  readGoogleBusyCalendarConfig: vi.fn(async () => ({ extraIds: [], accountEmail: null }))
+}));
 vi.mock("@/lib/calendar-tools/calendly", () => ({
   findCalendlySlots: vi.fn(),
   createCalendlyBookingLink: vi.fn()
@@ -78,6 +81,7 @@ import {
   wallClockInZone,
   zonedMidnightUtc
 } from "@/lib/calendar-tools/handlers";
+import { computePublicSlots } from "@/lib/booking-page/slots";
 import { resolveCalendarConnection } from "@/lib/voice-tools/connections";
 import { resolveWaitlistAfterBooking } from "@/lib/calendar-tools/waitlist-resolve";
 import {
@@ -91,6 +95,7 @@ import {
   getSharedCalendar,
   mirrorBookingToSharedCalendar
 } from "@/lib/calendar-tools/shared-calendar";
+import { readGoogleBusyCalendarConfig } from "@/lib/calendar-tools/busy-calendar-store";
 import {
   createCalendlyBookingLink,
   findCalendlySlots
@@ -158,6 +163,11 @@ beforeEach(() => {
   vi.mocked(getBusinessTimezone).mockResolvedValue(null);
   // Default: no shared NewCoworker calendar → pre-shared-calendar behavior.
   vi.mocked(getSharedCalendar).mockResolvedValue(null);
+  // Default: no extra busy calendars, so freeBusy stays primary (+ shared).
+  vi.mocked(readGoogleBusyCalendarConfig).mockResolvedValue({
+    extraIds: [],
+    accountEmail: null
+  });
   // Default: nothing mirrored, so the ledger confirm carries a null handle.
   vi.mocked(mirrorBookingToSharedCalendar).mockResolvedValue(null);
   vi.mocked(ensureSharedCalendar).mockResolvedValue(null);
@@ -1471,6 +1481,251 @@ describe("getWorkspaceBusyBlocks, Google out-of-office read", () => {
     }));
     const read = await getWorkspaceBusyBlocks(BIZ, GOOGLE_CONN, WINDOW_START, WINDOW_END);
     expect(read).toBeNull();
+  });
+});
+
+describe("getWorkspaceBusyBlocks, additional Google busy calendars", () => {
+  const PERSONAL = "personal@example.com";
+  const SHARED = "shared-cal";
+  // Friday 2026-10-09, America/Phoenix (UTC-7, no DST).
+  // 09:00 local = 16:00Z, 13:00 = 20:00Z, 13:30 = 20:30Z, 14:00 = 21:00Z,
+  // 14:30 = 21:30Z, 16:00 = 23:00Z, 17:00 = 00:00Z Oct 10.
+  const FORM_BUSY = {
+    start: "2026-10-09T21:30:00.000Z",
+    end: "2026-10-10T02:30:00.000Z"
+  };
+  const WINDOW_START = new Date("2026-10-09T16:00:00.000Z");
+  const WINDOW_END = new Date("2026-10-10T00:00:00.000Z");
+
+  const publicSlots = (busy: Array<{ start: Date; end: Date }>) =>
+    computePublicSlots({
+      now: new Date("2026-10-09T14:00:00.000Z"),
+      timezone: "America/Phoenix",
+      durationMinutes: 60,
+      busy,
+      businessHours: null,
+      policy: {
+        minNoticeMinutes: 0,
+        maxAdvanceDays: 1,
+        bufferMinutes: 0,
+        maxDailyBookings: null,
+        requireStaffOnShift: false
+      },
+      roster: [],
+      timeOff: [],
+      existingBookingStarts: []
+    }).map((slot) => slot.startIso);
+
+  beforeEach(() => {
+    vi.mocked(readGoogleBusyCalendarConfig).mockResolvedValue({
+      extraIds: [PERSONAL],
+      accountEmail: "owner@example.com"
+    });
+    vi.mocked(getSharedCalendar).mockResolvedValue({
+      calendarId: SHARED,
+      conn: GOOGLE_CONN
+    } as never);
+    vi.mocked(getBusinessTimezone).mockResolvedValue("America/Phoenix");
+  });
+
+  it("withholds a slot that overlaps a busy block on an extra calendar and still offers slots outside it", async () => {
+    // The 2026-10-05 HQ report: Discovery Call is 60 minutes, and a busy
+    // block on a personal calendar (2:30-7:30 PM Phoenix) was invisible
+    // because only primary and the shared write calendar were queried.
+    vi.mocked(workspaceProxyForBusiness).mockImplementation(async (_biz, _link, config) => {
+      const endpoint = (config as { endpoint: string }).endpoint;
+      if (endpoint === "/calendar/v3/freeBusy") {
+        return {
+          data: {
+            calendars: {
+              primary: { busy: [] },
+              [SHARED]: { busy: [] },
+              // Opaque only. A Free event in this window is absent here.
+              [PERSONAL]: { busy: [FORM_BUSY] }
+            }
+          }
+        } as never;
+      }
+      return { data: { items: [] } } as never;
+    });
+
+    const read = await getWorkspaceBusyBlocks(BIZ, GOOGLE_CONN, WINDOW_START, WINDOW_END);
+    expect(read?.complete).toBe(true);
+    expect(read?.busy).toEqual([
+      { start: new Date(FORM_BUSY.start), end: new Date(FORM_BUSY.end) }
+    ]);
+
+    const freeBusyCall = vi.mocked(workspaceProxyForBusiness).mock.calls.find((call) => {
+      return (call[2] as { endpoint: string }).endpoint === "/calendar/v3/freeBusy";
+    });
+    expect((freeBusyCall?.[2] as { data: { items: Array<{ id: string }> } }).data.items).toEqual([
+      { id: "primary" },
+      { id: SHARED },
+      { id: PERSONAL }
+    ]);
+
+    const starts = publicSlots(read?.busy ?? []);
+    // 9:00 AM and 1:00 PM sit fully before the block. 1:30 ends as it starts.
+    expect(starts).toContain("2026-10-09T16:00:00.000Z");
+    expect(starts).toContain("2026-10-09T20:00:00.000Z");
+    expect(starts).toContain("2026-10-09T20:30:00.000Z");
+    // 2:00, 2:30, and 4:00 each overlap 2:30-7:30.
+    expect(starts).not.toContain("2026-10-09T21:00:00.000Z");
+    expect(starts).not.toContain("2026-10-09T21:30:00.000Z");
+    expect(starts).not.toContain("2026-10-09T23:00:00.000Z");
+
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(GOOGLE_CONN);
+    const slots = await findCalendarSlots(BIZ, {
+      earliest: "2026-10-09T20:00:00.000Z",
+      latest: "2026-10-10T00:00:00.000Z",
+      durationMinutes: 60,
+      timezone: "America/Phoenix"
+    });
+    expect(slots).toEqual({
+      ok: true,
+      data: {
+        slots: [
+          {
+            startIso: "2026-10-09T20:00:00.000Z",
+            endIso: "2026-10-09T21:00:00.000Z"
+          }
+        ],
+        timezone: "America/Phoenix",
+        purpose: null,
+        durationMinutes: 60
+      }
+    });
+  });
+
+  it("does not block a slot when the extra calendar's freeBusy busy list is empty", async () => {
+    // Google freeBusy omits events the owner marked Free (transparent).
+    // An empty busy array is that omission, not a missed read.
+    vi.mocked(workspaceProxyForBusiness).mockImplementation(async (_biz, _link, config) => {
+      const endpoint = (config as { endpoint: string }).endpoint;
+      if (endpoint === "/calendar/v3/freeBusy") {
+        return {
+          data: {
+            calendars: {
+              primary: { busy: [] },
+              [SHARED]: { busy: [] },
+              [PERSONAL]: { busy: [] }
+            }
+          }
+        } as never;
+      }
+      return { data: { items: [] } } as never;
+    });
+    const read = await getWorkspaceBusyBlocks(BIZ, GOOGLE_CONN, WINDOW_START, WINDOW_END);
+    expect(read).toEqual({ busy: [], complete: true });
+    expect(publicSlots(read?.busy ?? [])).toContain("2026-10-09T21:00:00.000Z");
+  });
+
+  it("keeps primary busy when the extra calendar is not shared, and still offers slots", async () => {
+    vi.mocked(workspaceProxyForBusiness).mockImplementation(async (_biz, _link, config) => {
+      const endpoint = (config as { endpoint: string }).endpoint;
+      if (endpoint === "/calendar/v3/freeBusy") {
+        return {
+          data: {
+            calendars: {
+              primary: {
+                busy: [{ start: "2026-10-09T16:00:00.000Z", end: "2026-10-09T17:00:00.000Z" }]
+              },
+              [SHARED]: { busy: [] },
+              [PERSONAL]: { errors: [{ reason: "notFound" }], busy: [] }
+            }
+          }
+        } as never;
+      }
+      if (endpoint.includes(encodeURIComponent(PERSONAL))) {
+        throw new Error("403");
+      }
+      return { data: { items: [] } } as never;
+    });
+    const read = await getWorkspaceBusyBlocks(BIZ, GOOGLE_CONN, WINDOW_START, WINDOW_END);
+    expect(read).toEqual({
+      busy: [
+        {
+          start: new Date("2026-10-09T16:00:00.000Z"),
+          end: new Date("2026-10-09T17:00:00.000Z")
+        }
+      ],
+      complete: true
+    });
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(GOOGLE_CONN);
+    const slots = await findCalendarSlots(BIZ, {
+      earliest: "2026-10-09T20:00:00.000Z",
+      latest: "2026-10-10T00:00:00.000Z",
+      durationMinutes: 60,
+      timezone: "America/Phoenix"
+    });
+    expect(slots.ok).toBe(true);
+  });
+
+  it("merges an out-of-office event on the extra calendar", async () => {
+    vi.mocked(workspaceProxyForBusiness).mockImplementation(async (_biz, _link, config) => {
+      const cfg = config as { endpoint: string };
+      if (cfg.endpoint === "/calendar/v3/freeBusy") {
+        return {
+          data: {
+            calendars: {
+              primary: { busy: [] },
+              [SHARED]: { busy: [] },
+              [PERSONAL]: { busy: [] }
+            }
+          }
+        } as never;
+      }
+      if (cfg.endpoint.includes(encodeURIComponent(PERSONAL))) {
+        return {
+          data: {
+            items: [
+              {
+                eventType: "outOfOffice",
+                start: { date: "2026-10-09" },
+                end: { date: "2026-10-10" }
+              }
+            ]
+          }
+        } as never;
+      }
+      return { data: { items: [] } } as never;
+    });
+    const read = await getWorkspaceBusyBlocks(BIZ, GOOGLE_CONN, WINDOW_START, WINDOW_END);
+    // Phoenix midnight to the next midnight.
+    expect(read).toEqual({
+      busy: [
+        {
+          start: new Date("2026-10-09T07:00:00.000Z"),
+          end: new Date("2026-10-10T07:00:00.000Z")
+        }
+      ],
+      complete: true
+    });
+    expect(publicSlots(read?.busy ?? [])).not.toContain("2026-10-09T16:00:00.000Z");
+  });
+
+  it("does not query the connected account email as a second calendar", async () => {
+    vi.mocked(readGoogleBusyCalendarConfig).mockResolvedValue({
+      extraIds: ["owner@example.com", PERSONAL],
+      accountEmail: "Owner@example.com"
+    });
+    vi.mocked(getSharedCalendar).mockResolvedValue(null);
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({
+      data: {
+        calendars: {
+          primary: { busy: [] },
+          [PERSONAL]: { busy: [] }
+        }
+      }
+    } as never);
+    await getWorkspaceBusyBlocks(BIZ, GOOGLE_CONN, WINDOW_START, WINDOW_END);
+    const freeBusyCall = vi.mocked(workspaceProxyForBusiness).mock.calls.find((call) => {
+      return (call[2] as { endpoint: string }).endpoint === "/calendar/v3/freeBusy";
+    });
+    expect((freeBusyCall?.[2] as { data: { items: Array<{ id: string }> } }).data.items).toEqual([
+      { id: "primary" },
+      { id: PERSONAL }
+    ]);
   });
 });
 
