@@ -83,6 +83,7 @@ import {
   type WorkspaceBusyRead
 } from "@/lib/calendar-tools/handlers";
 import { getCaldavBusyBlocks } from "@/lib/calendar-tools/caldav";
+import { withSelectedBusySources } from "@/lib/calendar-tools/busy-source-read";
 import { getBusiness, isGoogleMeetEnabled } from "@/lib/db/businesses";
 import { listTeamMembers, listTimeOff, markMemberOffered } from "@/lib/db/employees";
 import { getActiveZoomConnectionId } from "@/lib/db/zoom-connections";
@@ -293,8 +294,16 @@ async function fetchBusyBlocks(
 ): Promise<WorkspaceBusyRead | null> {
   if (provider === "caldav") {
     const res = await getCaldavBusyBlocks(businessId, windowStart, windowEnd);
-    // CalDAV reports the window in one response; there is no paging to cut off.
-    return res.ok ? { busy: res.busy, complete: true } : null;
+    if (!res.ok) return null;
+    // CalDAV itself is one response. Selected accounts can still fail, and
+    // that has to come back incomplete rather than as a full answer.
+    return withSelectedBusySources(
+      businessId,
+      conn,
+      { busy: res.busy, complete: true },
+      windowStart,
+      windowEnd
+    );
   }
   return getWorkspaceBusyBlocks(businessId, conn, windowStart, windowEnd);
 }

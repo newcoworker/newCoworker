@@ -1,0 +1,375 @@
+/**
+ * Persistence and listing for the Bookings connected-account checks.
+ *
+ * The booking account is always read and is not stored. A stored ref to an
+ * account the owner turned off is not "missing". A stored ref to an account
+ * that is gone, or was never a calendar, is stale: availability stays
+ * incomplete until the owner clears it.
+ */
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("@/lib/supabase/server", () => ({ createSupabaseServiceClient: vi.fn() }));
+vi.mock("@/lib/db/workspace-oauth-connections", () => ({
+  listWorkspaceOAuthConnections: vi.fn()
+}));
+vi.mock("@/lib/db/caldav-connections", () => ({ getPublicCaldavConnection: vi.fn() }));
+vi.mock("@/lib/voice-tools/connections", () => ({
+  CALDAV_DIRECT_KEY: "caldav-direct",
+  resolveCalendarConnection: vi.fn()
+}));
+
+import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import { listWorkspaceOAuthConnections } from "@/lib/db/workspace-oauth-connections";
+import { getPublicCaldavConnection } from "@/lib/db/caldav-connections";
+import { resolveCalendarConnection } from "@/lib/voice-tools/connections";
+import {
+  listBusySourceAccounts,
+  listSelectedBusyConnections,
+  saveBusySourceRefs
+} from "@/lib/calendar-tools/busy-source-store";
+
+const BIZ = "11111111-1111-4111-8111-111111111111";
+const BOOK = "22222222-2222-4222-8222-222222222222";
+const EXTRA = "33333333-3333-4333-8333-333333333333";
+const CAL = "44444444-4444-4444-8444-444444444444";
+const GMAIL = "55555555-5555-4555-8555-555555555555";
+const INACTIVE = "66666666-6666-4666-8666-666666666666";
+const OUTLOOK = "88888888-8888-4888-8888-888888888888";
+const UNKNOWN = "99999999-9999-4999-8999-999999999999";
+
+const GOOGLE_BOOKING = {
+  provider: "google",
+  connectionId: "nango-book",
+  providerConfigKey: "google"
+};
+
+function ws(over: Record<string, unknown>) {
+  return {
+    business_id: BIZ,
+    metadata: {},
+    transport: "direct",
+    is_active: true,
+    needs_reauth: false,
+    last_healthy_at: null,
+    reauth_email_count: 0,
+    reauth_email_last_sent_at: null,
+    oauth_scope: null,
+    created_at: "2026-01-01T00:00:00Z",
+    updated_at: "2026-01-01T00:00:00Z",
+    ...over
+  };
+}
+
+function stubPage(result: { data: unknown; error: { message: string } | null }) {
+  const chain = {
+    select: vi.fn(),
+    update: vi.fn(),
+    eq: vi.fn(),
+    maybeSingle: vi.fn(async () => result)
+  };
+  chain.select.mockReturnValue(chain);
+  chain.update.mockReturnValue(chain);
+  chain.eq.mockReturnValue(chain);
+  const from = vi.fn(() => chain);
+  vi.mocked(createSupabaseServiceClient).mockResolvedValue({ from } as never);
+  return { chain, from };
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  vi.mocked(getPublicCaldavConnection).mockResolvedValue(null);
+  vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([]);
+  vi.mocked(resolveCalendarConnection).mockResolvedValue(GOOGLE_BOOKING as never);
+});
+
+describe("saveBusySourceRefs", () => {
+  it("writes the refs onto the booking page", async () => {
+    const { chain } = stubPage({ data: { id: "page-1" }, error: null });
+    await expect(saveBusySourceRefs(BIZ, [`workspace:${EXTRA}`])).resolves.toEqual({ ok: true });
+    expect(chain.update).toHaveBeenCalledWith(
+      expect.objectContaining({ busy_source_refs: [`workspace:${EXTRA}`] })
+    );
+    const payload = chain.update.mock.calls[0][0] as { updated_at: string };
+    expect(payload.updated_at).toEqual(expect.any(String));
+    expect(chain.eq).toHaveBeenCalledWith("business_id", BIZ);
+  });
+
+  it("reports a missing booking page instead of pretending the write landed", async () => {
+    stubPage({ data: null, error: null });
+    await expect(saveBusySourceRefs(BIZ, [])).resolves.toEqual({
+      ok: false,
+      detail: "no_booking_page"
+    });
+  });
+
+  it("throws when the write fails", async () => {
+    stubPage({ data: null, error: { message: "check violation" } });
+    await expect(saveBusySourceRefs(BIZ, [])).rejects.toThrow("saveBusySourceRefs: check violation");
+  });
+});
+
+describe("listBusySourceAccounts", () => {
+  const bookRow = ws({
+    id: BOOK,
+    provider_config_key: "google",
+    connection_id: "nango-book",
+    metadata: { provider_account_email: "book@example.com" }
+  });
+  const extraRow = ws({
+    id: EXTRA,
+    provider_config_key: "google",
+    connection_id: "nango-extra",
+    metadata: { provider_account_email: "extra@example.com" },
+    needs_reauth: true,
+    oauth_scope: "https://www.googleapis.com/auth/calendar.events"
+  });
+  const outlookRow = ws({
+    id: OUTLOOK,
+    provider_config_key: " Outlook ",
+    connection_id: "nango-outlook",
+    metadata: null
+  });
+  const gmailRow = ws({
+    id: GMAIL,
+    provider_config_key: "gmail",
+    connection_id: "nango-gmail",
+    oauth_scope: "https://www.googleapis.com/auth/gmail.modify"
+  });
+  const inactiveRow = ws({
+    id: INACTIVE,
+    provider_config_key: "google",
+    connection_id: "nango-off",
+    is_active: false
+  });
+  const inactiveMail = ws({
+    id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    provider_config_key: "gmail",
+    connection_id: "nango-off-mail",
+    is_active: false
+  });
+
+  it("lists calendar accounts, marks the booking account, and skips mail-only rows", async () => {
+    stubPage({ data: { busy_source_refs: [`workspace:${EXTRA}`] }, error: null });
+    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
+      bookRow,
+      extraRow,
+      outlookRow,
+      gmailRow,
+      inactiveRow,
+      inactiveMail
+    ] as never);
+    vi.mocked(getPublicCaldavConnection).mockResolvedValue({
+      id: CAL,
+      is_active: true,
+      username: "brian@icloud.com",
+      calendar_name: "Home",
+      needs_reauth: false
+    } as never);
+
+    const listed = await listBusySourceAccounts(BIZ);
+    expect(listed.booking).toEqual(GOOGLE_BOOKING);
+    expect(listed.accounts.map((account) => account.ref)).toEqual([
+      `workspace:${BOOK}`,
+      `workspace:${EXTRA}`,
+      `workspace:${OUTLOOK}`,
+      `caldav:${CAL}`
+    ]);
+    const booking = listed.accounts[0];
+    expect(booking).toMatchObject({
+      alwaysIncluded: true,
+      selected: true,
+      email: "book@example.com",
+      label: "Google: book@example.com",
+      needsReauth: false
+    });
+    expect(listed.accounts[1]).toMatchObject({
+      alwaysIncluded: false,
+      selected: true,
+      needsReauth: true,
+      label: "Google: extra@example.com"
+    });
+    expect(listed.accounts[2]).toMatchObject({
+      provider: "microsoft",
+      email: null,
+      label: "Microsoft 365",
+      selected: false
+    });
+    expect(listed.accounts[3]).toMatchObject({
+      provider: "caldav",
+      email: "brian@icloud.com",
+      label: "CalDAV: Home",
+      alwaysIncluded: false
+    });
+  });
+
+  it("does not treat a different key on the same nango id as the booking account", async () => {
+    stubPage({ data: { busy_source_refs: [] }, error: null });
+    vi.mocked(resolveCalendarConnection).mockResolvedValue({
+      provider: "google",
+      connectionId: "nango-book",
+      providerConfigKey: "google-calendar"
+    } as never);
+    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([bookRow] as never);
+    const listed = await listBusySourceAccounts(BIZ);
+    expect(listed.accounts[0].alwaysIncluded).toBe(false);
+  });
+
+  it("marks the CalDAV row as the booking account when that book is CalDAV", async () => {
+    stubPage({ data: { busy_source_refs: [] }, error: null });
+    vi.mocked(resolveCalendarConnection).mockResolvedValue({
+      provider: "caldav",
+      connectionId: CAL,
+      providerConfigKey: "caldav-direct"
+    } as never);
+    vi.mocked(getPublicCaldavConnection).mockResolvedValue({
+      id: CAL,
+      is_active: true,
+      username: "   ",
+      calendar_name: "  ",
+      needs_reauth: false
+    } as never);
+    const listed = await listBusySourceAccounts(BIZ);
+    expect(listed.accounts).toEqual([
+      expect.objectContaining({
+        ref: `caldav:${CAL}`,
+        label: "CalDAV",
+        email: null,
+        alwaysIncluded: true,
+        selected: true
+      })
+    ]);
+  });
+
+  it("uses the calendar name when the CalDAV username is blank", async () => {
+    stubPage({ data: null, error: null });
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(null);
+    vi.mocked(getPublicCaldavConnection).mockResolvedValue({
+      id: CAL,
+      is_active: true,
+      username: null,
+      calendar_name: "  Home  ",
+      needs_reauth: true
+    } as never);
+    const listed = await listBusySourceAccounts(BIZ);
+    expect(listed.accounts[0]).toMatchObject({
+      label: "CalDAV: Home",
+      email: null,
+      alwaysIncluded: false,
+      needsReauth: true
+    });
+  });
+
+  it("treats a page row with no refs column as nothing checked", async () => {
+    stubPage({ data: {}, error: null });
+    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
+      ws({
+        id: EXTRA,
+        provider_config_key: "google",
+        connection_id: "nango-extra",
+        metadata: { provider_account_email: "extra@example.com" }
+      })
+    ] as never);
+    const listed = await listBusySourceAccounts(BIZ);
+    expect(listed.accounts[0]).toMatchObject({
+      ref: `workspace:${EXTRA}`,
+      selected: false
+    });
+  });
+
+  it("propagates a failure to read the saved refs", async () => {
+    stubPage({ data: null, error: { message: "db down" } });
+    await expect(listBusySourceAccounts(BIZ)).rejects.toThrow("readStoredBusySourceRefs");
+  });
+});
+
+describe("listSelectedBusyConnections", () => {
+  it("returns nothing without loading accounts when nothing is checked", async () => {
+    stubPage({ data: { busy_source_refs: [] }, error: null });
+    await expect(listSelectedBusyConnections(BIZ, GOOGLE_BOOKING)).resolves.toEqual({
+      connections: [],
+      stale: false
+    });
+    expect(listWorkspaceOAuthConnections).not.toHaveBeenCalled();
+  });
+
+  it("returns extras only, and treats a missing account as stale", async () => {
+    stubPage({
+      data: {
+        busy_source_refs: [
+          `workspace:${BOOK}`,
+          `workspace:${EXTRA}`,
+          `workspace:${INACTIVE}`,
+          `workspace:${GMAIL}`,
+          `workspace:${UNKNOWN}`,
+          `caldav:${CAL}`
+        ]
+      },
+      error: null
+    });
+    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
+      ws({
+        id: BOOK,
+        provider_config_key: "google",
+        connection_id: "nango-book",
+        metadata: { provider_account_email: "book@example.com" }
+      }),
+      ws({
+        id: EXTRA,
+        provider_config_key: "google",
+        connection_id: "nango-extra",
+        metadata: { email: "extra@example.com" }
+      }),
+      ws({
+        id: INACTIVE,
+        provider_config_key: "google-calendar",
+        connection_id: "nango-off",
+        is_active: false
+      }),
+      ws({
+        id: GMAIL,
+        provider_config_key: "gmail",
+        connection_id: "nango-gmail"
+      })
+    ] as never);
+    vi.mocked(getPublicCaldavConnection).mockResolvedValue({
+      id: CAL,
+      is_active: false,
+      username: "brian@icloud.com",
+      calendar_name: null,
+      needs_reauth: false
+    } as never);
+
+    const selected = await listSelectedBusyConnections(BIZ, GOOGLE_BOOKING);
+    expect(selected.stale).toBe(true);
+    expect(selected.connections).toEqual([
+      {
+        ref: `workspace:${EXTRA}`,
+        provider: "google",
+        connectionId: "nango-extra",
+        providerConfigKey: "google"
+      }
+    ]);
+  });
+
+  it("does not call a turned-off CalDAV row stale, and does not return it", async () => {
+    stubPage({ data: { busy_source_refs: [`caldav:${CAL}`] }, error: null });
+    vi.mocked(getPublicCaldavConnection).mockResolvedValue({
+      id: CAL,
+      is_active: false,
+      username: "brian@icloud.com",
+      calendar_name: "Home",
+      needs_reauth: false
+    } as never);
+    await expect(listSelectedBusyConnections(BIZ, GOOGLE_BOOKING)).resolves.toEqual({
+      connections: [],
+      stale: false
+    });
+  });
+
+  it("propagates a failure to read the saved refs", async () => {
+    stubPage({ data: null, error: { message: "db down" } });
+    await expect(listSelectedBusyConnections(BIZ, GOOGLE_BOOKING)).rejects.toThrow(
+      "readStoredBusySourceRefs"
+    );
+  });
+});

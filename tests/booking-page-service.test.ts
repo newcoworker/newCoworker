@@ -52,6 +52,9 @@ vi.mock("@/lib/booking-page/busy-cache", () => ({
   saveBusyCache: vi.fn()
 }));
 vi.mock("@/lib/calendar-tools/caldav", () => ({ getCaldavBusyBlocks: vi.fn() }));
+vi.mock("@/lib/calendar-tools/busy-source-read", () => ({
+  withSelectedBusySources: vi.fn(async (_businessId: unknown, _conn: unknown, base: unknown) => base)
+}));
 vi.mock("@/lib/db/businesses", () => ({
   getBusiness: vi.fn(),
   // Off by default, matching the column default: the videoCall cases below

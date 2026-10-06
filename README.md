@@ -1524,26 +1524,33 @@ page.
   transparent before, which is why the founder's marked-off days kept
   being offered. Pre-existing transparent mirrors are re-marked by
   `scripts/oneshot/opaque-time-off-mirrors.ts`.
-- **Extra Google calendars that block open times.** Google availability
-  always checks the connected account's primary calendar and the shared
-  booking calendar (where new bookings are written). It also checks
-  any ids in `workspace_oauth_connections.metadata.busy_calendar_ids`.
-  The public booking page, `calendar_find_slots`, and waitlist fill all
-  use `getWorkspaceBusyBlocks`, so they see the same busy set. There is
-  no "every calendar this account can see" switch: listing calendars
-  needs a Google scope outside the frozen verified set
-  (`src/lib/google/workspace-scopes.ts`), and adding one would reopen
-  OAuth verification. Owners paste a calendar id instead. Set it on
-  **Dashboard, Bookings**, "Calendars that block open times", or `PUT
-  /api/dashboard/booking-page/busy-calendars`. To block on a personal
-  calendar that is a different Google account: in Google Calendar, share
-  that calendar with the connected account (See only free/busy is enough
-  for ordinary Busy events; See all event details is required for
-  out-of-office events to block too), then add its id. A person's own
-  calendar id is their email address. A secondary calendar's id ends in
-  `group.calendar.google.com` (calendar settings, Integrate calendar).
-  Events marked Free do not block. Events marked Busy do. The write
-  calendar does not change.
+- **Connected accounts that block open times.** Availability always
+  checks the booking account's main calendar and the shared booking
+  calendar (where new bookings are written) with that account's token.
+  Owners also check other accounts already connected under Integrations.
+  Each checked account is read with its own token, against its main
+  calendar (`primary` on Google, the mailbox default on Microsoft, the
+  connected calendar on CalDAV). The refs live on
+  `booking_pages.busy_source_refs` (`workspace:<uuid>` or
+  `caldav:<uuid>`). The booking account is always included and is not
+  stored. A failed read of a checked account marks the answer incomplete
+  (`complete: false`): `calendar_find_slots` and waitlist fill refuse to
+  offer from it, and the Bookings page names the account and points at
+  Integrations. A checked account that is no longer connected does the
+  same, and Bookings offers to clear that check. There is no Bookings-only
+  OAuth and no `calendarList` scope. Scheduling platforms that own their
+  own booking page (Vagaro, Acuity, Cal.com, Calendly) are not listed:
+  this setting does not change their book.
+- **Pasted calendar ids (power user).** Google availability also checks
+  ids in `workspace_oauth_connections.metadata.busy_calendar_ids` on the
+  booking connection, using that connection's token. This is the collapsed
+  control on **Dashboard, Bookings**, for a calendar the booking account
+  can already see. It is not the primary path. Listing every calendar an
+  account can see needs a Google scope outside the frozen verified set
+  (`src/lib/google/workspace-scopes.ts`). A person's own calendar id is
+  their email address. A secondary calendar's id ends in
+  `group.calendar.google.com`. Events marked Free do not block. Events
+  marked Busy do. The write calendar does not change.
 - Submission re-verifies the slot against live availability before the
   write; the dedupe ledger + attendee guard make the write idempotent, so a
   visitor race re-offers slots instead of double-booking.
