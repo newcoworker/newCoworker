@@ -60,6 +60,7 @@ Then match the symptom:
 | Symptom | Cause | Fix |
 | --- | --- | --- |
 | Checks green, PR sits unmerged | An unresolved review thread, or a check concluded `neutral`/`skipped` rather than `success` | Resolve the threads; find the non-success check |
+| Sweep log shows `gh: Resource not accessible by integration (HTTP 403)`, then `null: 403/n/a` and "still has checks running" | The workflow `permissions` block omitted `checks: read` (and `statuses: read`). With an explicit block every other scope is denied. `gh` prints the 403 JSON on stdout and exits non-zero, but `evaluate_pr \|\| FAILED=1` turns `set -e` off inside the function, so jq reads `{"status":"403"}` as a check that is not completed and the sweep skips forever | The job must declare `checks: read` and `statuses: read`. A failed check-runs list fails the run. It must not skip as "still running" |
 | Bugbot check shows "skipping" | `NEUTRAL` means Bugbot has open findings, NOT that it was skipped | Address each finding and resolve the thread; re-triggering returns NEUTRAL again |
 | No `dependabot-automerge` label | Major version bump, deliberately excluded | Review by hand; do not add the label to dodge review |
 | Vercel Deploy or E2E failing | These are no-op'd on Dependabot PRs so auto-merge can pass (PR #630). A real failure means that guard regressed | Check the workflow condition |
