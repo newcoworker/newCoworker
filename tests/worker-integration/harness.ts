@@ -53,17 +53,35 @@ export async function tickWorker(): Promise<{ ok: boolean; processed: number }> 
   return (await res.json()) as { ok: boolean; processed: number };
 }
 
+/**
+ * The local data API returns this when its database connection blips
+ * mid-insert. The write may or may not have committed. Seen once on the
+ * usage-pack grant itest (CI, 2026-10-05): seedBusiness threw before the
+ * Stripe-id assertion ran. A retry keeps that assertion's contract.
+ */
+function isTransientUpstream(message: string): boolean {
+  return message.includes("invalid response was received from the upstream server");
+}
+
 export async function seedBusiness(db: SupabaseClient, name: string): Promise<string> {
   const id = randomUUID();
-  const { error } = await db.from("businesses").insert({
+  const row = {
     id,
     name,
     owner_email: `owner+${id.slice(0, 8)}@example.com`,
     tier: "standard",
     status: "online"
-  });
-  if (error) throw new Error(`seedBusiness: ${error.message}`);
-  return id;
+  };
+  let lastMessage = "unknown";
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    const { error } = await db.from("businesses").insert(row);
+    // 23505: the previous attempt committed and the response was lost.
+    if (!error || error.code === "23505") return id;
+    lastMessage = error.message;
+    if (!isTransientUpstream(lastMessage) || attempt === 3) break;
+    await new Promise((resolve) => setTimeout(resolve, 150 * attempt));
+  }
+  throw new Error(`seedBusiness: ${lastMessage}`);
 }
 
 export async function seedContact(

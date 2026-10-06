@@ -26,7 +26,11 @@ import {
   HOSTING_MONTHLY_CENTS_BY_SIZE
 } from "@/lib/plans/enterprise-pricing";
 import { resolveDeployedVpsSize } from "@/lib/vps/size";
-import { effectivePlanMonthlyCents, type MrrSubscriptionInput } from "@/lib/admin/mrr";
+import {
+  effectivePlanMonthlyCents,
+  subscriptionCountsAsRecurringCash,
+  type MrrSubscriptionInput
+} from "@/lib/admin/mrr";
 import {
   listMembershipPackAddonOptions,
   monthlyPackAddonCents,
@@ -148,7 +152,8 @@ export function computeBusinessMargin(
   now: Date = new Date()
 ): BusinessMarginEconomics {
   // ---- Revenue: enterprise deal price wins; else the day-current
-  // subscription rate (active + Stripe-backed only, same gate as MRR). ----
+  // subscription rate (collecting cash only, same gate as MRR, which
+  // drops a billing pause). ----
   let revenueCents = 0;
   let revenueSource: RevenueSource = "none";
   let stripeCommitmentMonths = 1;
@@ -157,8 +162,7 @@ export function computeBusinessMargin(
     revenueSource = "enterprise_deal";
   } else if (
     input.subscription !== null &&
-    input.subscription.status === "active" &&
-    input.subscription.stripe_subscription_id !== null &&
+    subscriptionCountsAsRecurringCash(input.subscription) &&
     input.subscription.tier !== "enterprise"
   ) {
     // Plan rate PLUS recurring pack add-ons, exactly as computeDayCurrentMrr

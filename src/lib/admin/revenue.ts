@@ -107,13 +107,23 @@ export function computeMrrTrend(params: {
     const monthEnd = new Date(Math.min(Date.UTC(year, month + 1, 1) - 1, now.getTime()));
     const monthStart = new Date(Date.UTC(year, month, 1));
 
+    const isCurrentMonth = back === 0;
     const subsAtAnchor = dedupeNewestPerBusiness(
       params.subscriptions.filter((sub) => wasSubscriptionActiveAt(sub, monthEnd))
     )
       // computeDayCurrentMrr only counts status==="active"; rows that were
       // live at the anchor but have since canceled are re-labeled for the
       // historical evaluation.
-      .map((sub) => ({ ...sub, status: "active" }));
+      //
+      // billing_paused is a present-tense mirror of Stripe pause_collection
+      // and has no start timestamp. A past month-end still prices the plan
+      // (they were paying then). Only the current month drops it, so the
+      // latest bar matches cash today instead of rewriting earlier months.
+      .map((sub) => ({
+        ...sub,
+        status: "active",
+        billing_paused: isCurrentMonth ? sub.billing_paused === true : false
+      }));
     const dealsAtAnchor = activeDeals.filter((d) => dealStartMs(d) <= monthEnd.getTime());
 
     const mrr = computeDayCurrentMrr({
@@ -167,6 +177,9 @@ export function computeChurnStats(params: {
   for (const sub of dedupeNewestPerBusiness(params.subscriptions)) {
     // Rows with no Stripe subscription behind them (internal pilots,
     // admin-created accounts) never charged anyone, same exclusion as MRR.
+    // A billing pause is not a cancel: the customer is still on the book,
+    // they are just not in the MRR total. Counting them here keeps a comp
+    // from inflating the churn rate.
     if (sub.status === "active" && sub.stripe_subscription_id !== null) {
       activeBusinesses.add(sub.business_id);
     }
