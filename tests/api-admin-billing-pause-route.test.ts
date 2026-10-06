@@ -15,7 +15,8 @@ vi.mock("@/lib/billing/billing-pause-effects", async (importOriginal) => {
     ...actual,
     applyBillingPauseEffects: vi.fn(async (params: { next: { billing_paused: boolean } }) => ({
       billing_paused_at: params.next.billing_paused ? "2026-10-05T15:00:00.000Z" : null
-    }))
+    })),
+    syncAddonPauseWithMembership: vi.fn().mockResolvedValue(undefined)
   };
 });
 
@@ -25,7 +26,10 @@ import { getBusiness } from "@/lib/db/businesses";
 import { getSubscription, updateSubscription } from "@/lib/db/subscriptions";
 import { getStripe } from "@/lib/stripe/client";
 import { logAdminAction } from "@/lib/admin/audit";
-import { applyBillingPauseEffects } from "@/lib/billing/billing-pause-effects";
+import {
+  applyBillingPauseEffects,
+  syncAddonPauseWithMembership
+} from "@/lib/billing/billing-pause-effects";
 
 const BIZ_ID = "11111111-1111-4111-8111-111111111111";
 
@@ -177,6 +181,10 @@ describe("api/admin/billing-pause route", () => {
     expect(res.status).toBe(500);
     expect(updateSubscription).not.toHaveBeenCalled();
     expect(stripeUpdate).toHaveBeenNthCalledWith(2, "sub_stripe_1", { pause_collection: null });
+    expect(syncAddonPauseWithMembership).toHaveBeenCalledWith({
+      businessId: BIZ_ID,
+      membership: { billing_paused: false, billing_pause_resumes_at: null }
+    });
   });
 
   it("still returns 500 when the membership revert also fails", async () => {
@@ -184,6 +192,15 @@ describe("api/admin/billing-pause route", () => {
     stripeUpdate
       .mockResolvedValueOnce({ pause_collection: { behavior: "void" } })
       .mockRejectedValueOnce(new Error("revert failed"));
+    const res = await POST(makeRequest({ action: "pause" }));
+    expect(res.status).toBe(500);
+    expect(updateSubscription).not.toHaveBeenCalled();
+    expect(syncAddonPauseWithMembership).toHaveBeenCalled();
+  });
+
+  it("still returns 500 when reverting priority support also fails", async () => {
+    vi.mocked(applyBillingPauseEffects).mockRejectedValueOnce(new Error("freeze failed"));
+    vi.mocked(syncAddonPauseWithMembership).mockRejectedValueOnce(new Error("addon revert failed"));
     const res = await POST(makeRequest({ action: "pause" }));
     expect(res.status).toBe(500);
     expect(updateSubscription).not.toHaveBeenCalled();

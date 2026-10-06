@@ -33,7 +33,8 @@ import {
 } from "@/lib/billing/admin-billing-controls";
 import {
   applyBillingPauseEffects,
-  pauseCollectionParamsFromState
+  pauseCollectionParamsFromState,
+  syncAddonPauseWithMembership
 } from "@/lib/billing/billing-pause-effects";
 import { logAdminAction } from "@/lib/admin/audit";
 import { logger } from "@/lib/logger";
@@ -103,8 +104,10 @@ export async function POST(request: Request) {
     // the row can never claim a pause Stripe declined to apply. Freeze or
     // thaw entitlements and pause the add-on BEFORE the mirror write: a
     // failure here leaves the row unchanged so a retry still sees the old
-    // state. If the add-on or the freeze fails, put the membership back so
-    // we do not leave the plan paused and priority support charging.
+    // state. The add-on sync runs before the freeze, so a freeze failure can
+    // leave priority support already paused. Put both the membership and the
+    // add-on back. The membership webhook will not undo the add-on when the
+    // row was never paused.
     const state = pauseStateFromStripeSubscription(updated);
     let effects: { billing_paused_at: string | null };
     try {
@@ -133,6 +136,18 @@ export async function POST(request: Request) {
           adminEmail: admin.email,
           businessId: body.businessId,
           error: revertErr instanceof Error ? revertErr.message : String(revertErr)
+        });
+      }
+      try {
+        await syncAddonPauseWithMembership({
+          businessId: body.businessId,
+          membership: previousPause
+        });
+      } catch (addonErr) {
+        logger.error("admin.billing-pause: failed to revert priority support after side-effect failure", {
+          adminEmail: admin.email,
+          businessId: body.businessId,
+          error: addonErr instanceof Error ? addonErr.message : String(addonErr)
         });
       }
       return errorResponse("INTERNAL_SERVER_ERROR", message, 500);
