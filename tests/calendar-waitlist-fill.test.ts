@@ -8,6 +8,9 @@ vi.mock("@/lib/calendar-tools/handlers", () => ({
   getWorkspaceBusyBlocks: vi.fn()
 }));
 vi.mock("@/lib/calendar-tools/caldav", () => ({ getCaldavBusyBlocks: vi.fn() }));
+vi.mock("@/lib/calendar-tools/busy-source-read", () => ({
+  withSelectedBusySources: vi.fn(async (_businessId: unknown, _conn: unknown, base: unknown) => base)
+}));
 vi.mock("@/lib/calendar-tools/vagaro", () => ({ findVagaroSlots: vi.fn() }));
 vi.mock("@/lib/calendar-tools/acuity", () => ({ findAcuitySlots: vi.fn() }));
 vi.mock("@/lib/calendar-tools/cal", () => ({ findCalSlots: vi.fn() }));
@@ -49,6 +52,7 @@ import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { resolveCalendarConnection } from "@/lib/voice-tools/connections";
 import { getWorkspaceBusyBlocks } from "@/lib/calendar-tools/handlers";
 import { getCaldavBusyBlocks } from "@/lib/calendar-tools/caldav";
+import { withSelectedBusySources } from "@/lib/calendar-tools/busy-source-read";
 import { findVagaroSlots } from "@/lib/calendar-tools/vagaro";
 import { findAcuitySlots } from "@/lib/calendar-tools/acuity";
 import { findCalSlots } from "@/lib/calendar-tools/cal";
@@ -91,6 +95,7 @@ const CALENDLY = { provider: "calendly", connectionId: "y", providerConfigKey: "
 const mockConn = vi.mocked(resolveCalendarConnection);
 const mockBusy = vi.mocked(getWorkspaceBusyBlocks);
 const mockCaldav = vi.mocked(getCaldavBusyBlocks);
+const mockSelected = vi.mocked(withSelectedBusySources);
 const mockVagaro = vi.mocked(findVagaroSlots);
 const mockAcuity = vi.mocked(findAcuitySlots);
 const mockCal = vi.mocked(findCalSlots);
@@ -351,6 +356,13 @@ describe("verifyFreedSlotOpen", () => {
       ok: false,
       result: { ok: false, detail: "calendar_not_connected" }
     } as never);
+    expect(await verifyFreedSlotOpen(BIZ, CALDAV, SLOT_MS, END_MS)).toBe(false);
+
+    // A selected account that could not be read fails closed, same as an
+    // incomplete Google read. The blocks that did come back are not proof
+    // the slot is free.
+    mockCaldav.mockResolvedValue({ ok: true, busy: [] } as never);
+    mockSelected.mockResolvedValueOnce({ busy: [], complete: false });
     expect(await verifyFreedSlotOpen(BIZ, CALDAV, SLOT_MS, END_MS)).toBe(false);
   });
 

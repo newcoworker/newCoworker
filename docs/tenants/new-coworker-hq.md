@@ -135,24 +135,21 @@ copy said 15, the click path booked 60, and the reply path booked 30.
 `booking_pages.allowed_durations` is legacy here: meeting types own what a
 visitor actually books.
 
-**Personal calendars do not block the page until they are listed.**
-Availability reads the connected Google account's primary calendar, the
-shared booking calendar (`metadata.shared_calendar_id`), and any ids in
-`metadata.busy_calendar_ids`. A personal calendar on a different Google
-account stays invisible until that calendar is shared with the connected
-account and its id is added here. On 2026-10-05 the public Discovery Call
-page offered Friday Oct 9 afternoon slots (60 minutes) over a FORM
-Glamping block, 2:30 to 7:30 PM America/Phoenix, that lived only on
-Brian's personal calendar. The shared booking calendar was nearly empty,
-so the page treated the afternoon as open. After this setting is on main:
-in Google Calendar, share that personal calendar with the connected
-account named in this Booking section (See all event details if
-out-of-office events must block; See only free/busy is enough for
-ordinary Busy events). The personal account is the one named in the Slack
-approval note above. Then on Dashboard, Bookings add that personal
-calendar id (the account's email address) under "Calendars that block
-open times". New bookings still write to the shared booking calendar.
-Do not hardcode the address in product code.
+**Personal calendars block the page when that account is checked.**
+Availability reads the booking account's main calendar, the shared
+booking calendar (`metadata.shared_calendar_id`), any ids in
+`metadata.busy_calendar_ids`, and the main calendar of each account
+checked on Dashboard, Bookings. A checked account is read with its own
+token. On 2026-10-05 the public Discovery Call page offered Friday Oct 9
+afternoon slots (60 minutes) over a FORM Glamping block, 2:30 to 7:30 PM
+America/Phoenix, that lived only on Brian's personal calendar. The shared
+booking calendar was nearly empty, so the page treated the afternoon as
+open. The personal Google account is already connected under Integrations
+(the "2 connected" Google tile). On Bookings, check that account under
+"Calendars that block open times". A pasted calendar id can stay in the
+collapsed section when the booking account can already see that calendar.
+New bookings still write to the shared booking calendar. Do not hardcode
+the address in product code.
 
 ## Sharp edges
 

@@ -40,6 +40,7 @@ import {
 } from "@/lib/calendar-tools/handlers";
 import { isLedgerSlotOpen } from "@/lib/calendar-tools/booking-dedupe";
 import { getCaldavBusyBlocks } from "@/lib/calendar-tools/caldav";
+import { withSelectedBusySources } from "@/lib/calendar-tools/busy-source-read";
 import { findVagaroSlots } from "@/lib/calendar-tools/vagaro";
 import { findAcuitySlots } from "@/lib/calendar-tools/acuity";
 import { findCalSlots } from "@/lib/calendar-tools/cal";
@@ -201,7 +202,15 @@ export async function verifyFreedSlotOpen(
         windowEnd
       );
       if (!res.ok) return false;
-      return res.busy.every((b) => b.end.getTime() <= startMs || b.start.getTime() >= endMs);
+      const merged = await withSelectedBusySources(
+        businessId,
+        conn,
+        { busy: res.busy, complete: true },
+        windowStart,
+        windowEnd
+      );
+      if (!merged.complete) return false;
+      return merged.busy.every((b) => b.end.getTime() <= startMs || b.start.getTime() >= endMs);
     }
     const busy = await (deps.getBusyBlocks ?? getWorkspaceBusyBlocks)(
       businessId,

@@ -380,7 +380,11 @@ export function BookingPageManager({ businessId }: { businessId: string }) {
         {saveError ? <p className="mt-3 text-sm text-red-400">{saveError}</p> : null}
       </Card>
 
-      {state.calendarProvider === "google" ? <BusyCalendarsCard businessId={businessId} /> : null}
+      {state.calendarProvider === "google" ||
+      state.calendarProvider === "microsoft" ||
+      state.calendarProvider === "caldav" ? (
+        <BusyCalendarsCard businessId={businessId} />
+      ) : null}
 
       {/* The meetings themselves: each one its own shareable link showing
           only that meeting. This is what owners came here to manage. */}

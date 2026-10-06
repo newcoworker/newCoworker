@@ -50,7 +50,19 @@ import {
   deleteZoomMeetingForBooking
 } from "@/lib/zoom/meetings";
 import { graphTimeIso } from "@/lib/ai-flows/calendar-poll";
+import { withSelectedBusySources } from "@/lib/calendar-tools/busy-source-read";
+import { readGoogleOutOfOfficeBusy } from "@/lib/calendar-tools/google-ooo";
+import {
+  GRAPH_FREE_SHOW_AS,
+  isProviderRejection,
+  readCalendarViewBusy
+} from "@/lib/calendar-tools/graph-calendar-view";
+import { wallClockInZone } from "@/lib/calendar-tools/wall-clock";
+import type { WorkspaceBusyRead } from "@/lib/calendar-tools/workspace-busy";
 import { logger } from "@/lib/logger";
+
+export { wallClockInZone, zonedMidnightUtc } from "@/lib/calendar-tools/wall-clock";
+export type { WorkspaceBusyRead } from "@/lib/calendar-tools/workspace-busy";
 
 /**
  * How a just-booked attendee is identified to the goal engine: their phone
@@ -200,51 +212,6 @@ export function formatBookingStartLocal(startIso: string, timeZone: string): str
   } catch {
     return startIso;
   }
-}
-
-/**
- * "YYYY-MM-DDTHH:mm:ss" wall-clock time of an instant in a timezone, the
- * format Microsoft Graph's dateTimeTimeZone expects (naive local time plus
- * a separate timeZone field). The caller guarantees a valid IANA zone via
- * resolveToolTimezone.
- */
-export function wallClockInZone(instant: Date, timeZone: string): string {
-  const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone,
-    hourCycle: "h23",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit"
-  }).formatToParts(instant);
-  /* c8 ignore next -- the "00" arm is unreachable: Intl always emits every requested part */
-  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "00";
-  return `${get("year")}-${get("month")}-${get("day")}T${get("hour")}:${get("minute")}:${get("second")}`;
-}
-
-/**
- * UTC instant of local midnight opening `isoDate` (YYYY-MM-DD) in `timeZone`.
- *
- * Google reports all-day events as bare dates, so blocking one means picking
- * the instants "that day" spans. Offset correction converges in two passes
- * wherever local midnight exists; in a zone whose DST jump skips midnight
- * itself the result settles within the hour beside it, and either edge sits
- * deep in the night where no bookable slot lives. A malformed date yields an
- * Invalid Date for the caller to drop. The caller guarantees a valid IANA
- * zone via resolveToolTimezone, the same contract wallClockInZone carries.
- */
-export function zonedMidnightUtc(isoDate: string, timeZone: string): Date {
-  const utcGuess = Date.parse(`${isoDate}T00:00:00Z`);
-  if (!Number.isFinite(utcGuess)) return new Date(Number.NaN);
-  let ms = utcGuess;
-  for (let pass = 0; pass < 2; pass += 1) {
-    const wallMs = Date.parse(`${wallClockInZone(new Date(ms), timeZone)}Z`);
-    if (wallMs === utcGuess) break;
-    ms -= wallMs - utcGuess;
-  }
-  return new Date(ms);
 }
 
 type FreeBusyBody = {
@@ -443,260 +410,14 @@ export function computeFreeSlots(
 }
 
 /**
- * True when a thrown proxy error carries a real HTTP status, i.e. the provider
- * answered and refused.
- *
- * The distinction is the whole point of the getSchedule fallback: "Microsoft
- * says this mailbox has no getSchedule" is worth retrying a different way,
- * while "we never reached Microsoft" is not, and trying anyway would turn one
- * timeout into two.
- */
-function isProviderRejection(err: unknown): boolean {
-  if (!err || typeof err !== "object") return false;
-  const response = (err as { response?: unknown }).response;
-  if (!response || typeof response !== "object") return false;
-  const status = (response as { status?: unknown }).status;
-  return typeof status === "number" && status >= 400 && status <= 599;
-}
-
-/** Graph events that do NOT make the owner busy. */
-const GRAPH_FREE_SHOW_AS = new Set(["free", "workingElsewhere"]);
-
-/**
- * Page size for calendarView busy reads, and the page budget behind it.
- *
- * Graph defaults calendarView to TEN items and hides the rest behind
- * `@odata.nextLink`. Ten is nothing across a booking window, and here the
- * truncation runs one way only: an event we never see reads as FREE, so a
- * first-page-only read hands out slots on top of real meetings. 250 matches the
- * calendarView read in reschedule.ts. The page budget bounds a pathological
- * mailbox; 1000 events inside one booking window is far past any real tenant.
- */
-const CALENDAR_VIEW_PAGE_SIZE = 250;
-const CALENDAR_VIEW_MAX_PAGES = 4;
-
-/**
- * A free/busy read, and whether it is the WHOLE answer.
- *
- * `complete: false` means paging was cut short, so `busy` is a real but partial
- * list: everything in it is genuinely busy, and there is more that was not
- * read. That distinction has to survive the return, because the two kinds of
- * caller need opposite things from it and neither answer is safe for both.
- *
- * A caller with no other availability signal (the `calendar_find_slots` tool,
- * waitlist fill) must REFUSE an incomplete read. It would otherwise offer a
- * time that only looks free because the event covering it was never read, and
- * unread always reads as free.
- *
- * The public booking page must USE it. There, provider busy is additive on top
- * of the booking ledger and a cached snapshot, and an unreadable provider
- * degrades to those instead of taking the page down. A partial list is strictly
- * more conservative than that degradation, so discarding it would hand out MORE
- * taken slots, not fewer. What it must not do is persist an under-report as
- * last-known-good.
- *
- * The budget is reachable by a real tenant, not just a pathological one: a
- * booking window runs to `max_advance_days + 2` and max_advance_days caps at
- * 60, so a clinic or salon at 20 to 40 appointments a day clears 1000 events
- * inside one window. Raising the budget instead would put twenty-odd sequential
- * Graph round trips in front of a public page load, which is why the answer is
- * to report incompleteness rather than to page harder.
- */
-export type WorkspaceBusyRead = {
-  busy: Array<{ start: Date; end: Date }>;
-  complete: boolean;
-};
-
-/**
- * Busy blocks from a Graph calendarView window, following Graph's paging.
- *
- * Used for the shared "NewCoworker" calendar, and as the personal-account
- * substitute for getSchedule. Unlike getSchedule, which returns availability
- * directly, this returns EVENTS, so `showAs` has to be honored here: an event
- * the owner marked free or working-elsewhere is not busy, and treating it as
- * busy would quietly delete real availability.
- *
- * Cancelled events are dropped for the same reason.
- *
- * Returns null when there is no usable connection. A read that ran out of page
- * budget comes back with `complete: false` instead: the blocks are real, there
- * are just more of them unread, and only the caller knows whether an
- * under-report is survivable. See WorkspaceBusyRead.
- */
-async function readCalendarViewBusy(
-  businessId: string,
-  conn: { connectionId: string; providerConfigKey: string },
-  endpoint: string,
-  windowStart: Date,
-  windowEnd: Date
-): Promise<WorkspaceBusyRead | null> {
-  type GraphView = {
-    value?: Array<{
-      start?: { dateTime: string };
-      end?: { dateTime: string };
-      showAs?: string;
-      isCancelled?: boolean;
-    }>;
-    "@odata.nextLink"?: string;
-  };
-
-  const busy: Array<{ start: Date; end: Date }> = [];
-  // The first page carries the window as params. Later pages come from
-  // nextLink, which already embeds the window plus a $skiptoken, so it is sent
-  // as a bare endpoint with nothing merged back on top of it.
-  let next: string | null = null;
-
-  for (let page = 0; page < CALENDAR_VIEW_MAX_PAGES; page += 1) {
-    const res = await workspaceProxyForBusiness(
-      businessId,
-      { connectionId: conn.connectionId, providerConfigKey: conn.providerConfigKey },
-      next
-        ? { endpoint: next, method: "GET" }
-        : {
-            endpoint,
-            method: "GET",
-            params: {
-              startDateTime: windowStart.toISOString(),
-              endDateTime: windowEnd.toISOString(),
-              $top: String(CALENDAR_VIEW_PAGE_SIZE)
-            }
-          }
-    );
-    if (!res) return null;
-
-    const data = (res.data ?? null) as GraphView | null;
-    for (const i of data?.value ?? []) {
-      if (!i.start?.dateTime || !i.end?.dateTime) continue;
-      if (i.isCancelled === true) continue;
-      if (typeof i.showAs === "string" && GRAPH_FREE_SHOW_AS.has(i.showAs)) continue;
-      busy.push({
-        start: new Date(graphTimeIso({ dateTime: i.start.dateTime })!),
-        end: new Date(graphTimeIso({ dateTime: i.end.dateTime })!)
-      });
-    }
-
-    const link = data?.["@odata.nextLink"];
-    if (!link) return { busy, complete: true };
-    // nextLink is an absolute Graph URL; the proxy wants path + query.
-    const u = new URL(link);
-    next = u.pathname + u.search;
-  }
-
-  // Budget spent with pages still outstanding. The blocks gathered so far are
-  // real, so they are handed back rather than discarded; `complete: false` is
-  // what stops a caller from reading the gap as free time.
-  logger.warn("calendarView exceeded its page budget; busy list is an under-report", {
-    businessId,
-    providerConfigKey: conn.providerConfigKey,
-    pages: CALENDAR_VIEW_MAX_PAGES,
-    eventsSeen: busy.length
-  });
-  return { busy, complete: false };
-}
-
-/**
- * Google out-of-office events, which freeBusy cannot be trusted to report.
- *
- * freeBusy only carries OPAQUE spans, and that rule is honored on purpose
- * for ordinary events: a timed or all-day event the owner marks Free stays
- * bookable, and Google defaults all-day events to Free, so a plain all-day
- * banner blocks only once the owner flips it to Busy (the founder's Aug 19
- * 2026 call, over blocking every all-day event and eating false positives
- * from decorative reminders). A real out-of-office event carries intent no
- * flag can soften, Google auto-declines meetings inside it, yet freeBusy's
- * coverage of the type is inconsistent across account types: the Aug 2026
- * report was the founder's own out-of-office day being offered to visitors.
- * So out-of-office is read explicitly; a block freeBusy also reported is
- * harmless to every consumer.
- *
- * The eventTypes filter narrows the listing SERVER-side. That is what keeps
- * the page budget honest: an unfiltered listing spends it on ordinary timed
- * meetings and can starve out the very events this read exists to find.
- * Date-form events resolve at business-local midnights; same page budget as
- * the Graph calendarView read, same `complete: false` under-report contract.
- */
-async function readGoogleOutOfOfficeBusy(
-  businessId: string,
-  conn: { connectionId: string; providerConfigKey: string },
-  calendarId: string,
-  windowStart: Date,
-  windowEnd: Date,
-  timeZone: string
-): Promise<WorkspaceBusyRead | null> {
-  type GoogleEventsPage = {
-    items?: Array<{
-      status?: string;
-      eventType?: string;
-      start?: { date?: string; dateTime?: string };
-      end?: { date?: string; dateTime?: string };
-    }>;
-    nextPageToken?: string;
-  };
-
-  const busy: Array<{ start: Date; end: Date }> = [];
-  let pageToken: string | null = null;
-  for (let page = 0; page < CALENDAR_VIEW_MAX_PAGES; page += 1) {
-    const res = await workspaceProxyForBusiness(businessId, conn, {
-      endpoint: `/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events`,
-      method: "GET",
-      params: {
-        timeMin: windowStart.toISOString(),
-        timeMax: windowEnd.toISOString(),
-        // Recurring out-of-office ("every Friday off") arrives expanded.
-        singleEvents: "true",
-        eventTypes: "outOfOffice",
-        maxResults: String(CALENDAR_VIEW_PAGE_SIZE),
-        fields: "nextPageToken,items(status,eventType,start,end)",
-        ...(pageToken ? { pageToken } : {})
-      }
-    });
-    if (!res) return null;
-
-    const data = (res.data ?? null) as GoogleEventsPage | null;
-    for (const i of data?.items ?? []) {
-      if (i.status === "cancelled") continue;
-      // Belt and braces under the server-side filter: a proxy or API
-      // revision that ignored eventTypes would otherwise turn every plain
-      // meeting into a block here.
-      if (i.eventType !== "outOfOffice") continue;
-      if (i.start?.date && i.end?.date) {
-        // Date-form: bare dates, end exclusive. A malformed date (a shape
-        // Google does not send) drops the event rather than pushing an
-        // Invalid Date block, which compares as never-clear and would
-        // silently freeze the whole window.
-        const start = zonedMidnightUtc(i.start.date, timeZone);
-        const end = zonedMidnightUtc(i.end.date, timeZone);
-        if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) continue;
-        busy.push({ start, end });
-        continue;
-      }
-      if (i.start?.dateTime && i.end?.dateTime) {
-        busy.push({ start: new Date(i.start.dateTime), end: new Date(i.end.dateTime) });
-      }
-    }
-
-    const next = data?.nextPageToken;
-    if (!next) return { busy, complete: true };
-    pageToken = next;
-  }
-
-  logger.warn("google out-of-office read exceeded its page budget; busy list is an under-report", {
-    businessId,
-    calendarId,
-    pages: CALENDAR_VIEW_MAX_PAGES,
-    eventsSeen: busy.length
-  });
-  return { busy, complete: false };
-}
-
-/**
  * Raw busy blocks for a Google/Microsoft workspace connection.
  *
  * Google checks the connected account's primary calendar, the shared
  * write calendar, and any extra busy calendars stored on the
  * connection (`metadata.busy_calendar_ids`). Microsoft checks the mailbox
- * schedule plus the shared calendar. Returns null when the proxy yields
- * nothing (treat as calendar_not_connected).
+ * schedule plus the shared calendar. Checked accounts from Integrations
+ * are then read with their own tokens (`withSelectedBusySources`).
+ * Returns null when the proxy yields nothing (treat as calendar_not_connected).
  *
  * Callers pass google/microsoft connections only (the resolver's vagaro /
  * calendly / caldav providers never reach this fetch).
@@ -815,7 +536,7 @@ export async function getWorkspaceBusyBlocks(
       busy.push(...read.busy);
       complete = complete && read.complete;
     }
-    return { busy, complete };
+    return withSelectedBusySources(businessId, conn, { busy, complete }, windowStart, windowEnd);
   }
 
   // Microsoft Graph getSchedule: POST /me/calendar/getSchedule.
@@ -915,7 +636,7 @@ export async function getWorkspaceBusyBlocks(
     // Partial on either calendar makes the merged answer partial.
     complete = complete && sharedBusy.complete;
   }
-  return { busy, complete };
+  return withSelectedBusySources(businessId, conn, { busy, complete }, windowStart, windowEnd);
 }
 
 /**
@@ -1030,7 +751,17 @@ export async function findCalendarSlots(
       // shared slot walk below aligns candidates like every other provider.
       const caldavBusy = await getCaldavBusyBlocks(businessId, windowStart, windowEnd);
       if (!caldavBusy.ok) return caldavBusy.result;
-      busy = caldavBusy.busy;
+      const mergedCaldav = await withSelectedBusySources(
+        businessId,
+        conn,
+        { busy: caldavBusy.busy, complete: true },
+        windowStart,
+        windowEnd
+      );
+      // Same rule as the workspace path: an unread selected account must
+      // not become an open slot.
+      if (!mergedCaldav.complete) return { ok: false, detail: "calendar_lookup_failed" };
+      busy = mergedCaldav.busy;
       const timezone = await resolveToolTimezone(businessId, args.timezone);
       const slots = computeFreeSlots(windowStart, windowEnd, busy, durationMs, 3, timezone);
       return {
