@@ -1201,7 +1201,11 @@ export async function orchestrateProvisioning(
         hostingerTerm: input.hostingerTerm,
         skipPoolAdopt: input.skipPoolAdopt,
         suppressOwnerNotify,
-        notifyOpsNewSignup: input.notifyOpsNewSignup
+        notifyOpsNewSignup: input.notifyOpsNewSignup,
+        // Route-budget start. Same rebuild: leaving this off makes
+        // deployDeadlineForBudget see undefined, and the poll keeps the
+        // flat 28-minute signup deadline instead of the time still left.
+        deployBudgetStartedAtMs: input.deployBudgetStartedAtMs
       },
       deps
     );

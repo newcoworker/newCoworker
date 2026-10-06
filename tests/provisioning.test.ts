@@ -396,13 +396,33 @@ describe("provisioning/orchestrate", () => {
   // Migrations pass the moment their route budget started, not a precomputed
   // duration, because purchase, boot and SSH bootstrap all happen inside
   // orchestrate before the deploy poll. The remaining budget can therefore only
-  // be worked out here, at the poll.
-  it("derives the deploy deadline from the caller's budget start, at poll time", async () => {
+  // be worked out here, at the poll. Asserting the helper alone stays green
+  // when orchestrateProvisioning drops the timestamp on the way into
+  // runOrchestrator: the poll then keeps the flat 28-minute signup deadline.
+  it("honors the caller's budget start as the deploy poll deadline", async () => {
     const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
     const remoteExec = vi.fn().mockResolvedValue(okExec());
-    // Fixed clock: 12 minutes of the route budget already spent.
+    // 12 minutes of the 30-minute route budget already spent. What is left
+    // for the poll is 10 minutes (30 - 12 - 8 reserve), not the 28 default.
     const startedAt = 1_000_000;
-    const now = () => startedAt + 12 * 60 * 1000;
+    const elapsedMs = 12 * 60 * 1000;
+    const pollNow = startedAt + elapsedMs;
+    const expectedDeadlineMs = 10 * 60 * 1000;
+    expect(remainingDeployDeadlineMs(elapsedMs)).toBe(expectedDeadlineMs);
+    let reads = 0;
+    const now = () => {
+      reads += 1;
+      // Budget math and the deadline stamp both happen before the loop.
+      // A dropped timestamp skips the budget read, so those two stay at
+      // pollNow either way.
+      if (reads <= 2) return pollNow;
+      // 11 minutes later is past a 10-minute remaining budget and still
+      // inside the 28-minute default.
+      if (reads < 40) return pollNow + 11 * 60 * 1000;
+      // If the timestamp was dropped, jump past 28 minutes so the poll
+      // ends instead of spinning on the signup deadline.
+      return pollNow + 30 * 60 * 1000;
+    };
 
     const result = await orchestrateProvisioning(
       {
@@ -411,12 +431,24 @@ describe("provisioning/orchestrate", () => {
         ownerEmail: "owner@test.com",
         deployBudgetStartedAtMs: startedAt
       },
-      { vpsProvisioner, remoteExec, now, sleep: async () => undefined }
+      {
+        vpsProvisioner,
+        remoteExec,
+        now,
+        sleep: async () => undefined,
+        // Never a finished deploy, so the poll can only end on its deadline.
+        latestProvisioningStatus: async () => null
+      }
     );
 
     expect(result.vpsId).toBe("123");
-    // 30 min budget - 12 elapsed - 8 reserve = 10 min, under the 28 default.
-    expect(remainingDeployDeadlineMs(12 * 60 * 1000)).toBe(10 * 60 * 1000);
+    expect(result.deploySucceeded).toBe(false);
+    expect(recordProvisioningProgress).toHaveBeenCalledWith(
+      expect.objectContaining({
+        phase: "deploy_failed",
+        message: `deploy-client.sh did not finish within ${expectedDeadlineMs}ms`
+      })
+    );
   });
 
   // Same path with the real clock, which is what production uses.
