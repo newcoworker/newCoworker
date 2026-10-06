@@ -7,6 +7,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { BusyCalendarsCard } from "@/components/dashboard/BusyCalendarsCard";
 import { CalendarFeedCard } from "@/components/dashboard/CalendarFeedCard";
 import { type IntakeQuestion } from "@/components/dashboard/IntakeQuestionsEditor";
 import { MeetingTypesCard } from "@/components/dashboard/MeetingTypesCard";
@@ -378,6 +379,8 @@ export function BookingPageManager({ businessId }: { businessId: string }) {
         ) : null}
         {saveError ? <p className="mt-3 text-sm text-red-400">{saveError}</p> : null}
       </Card>
+
+      {state.calendarProvider === "google" ? <BusyCalendarsCard businessId={businessId} /> : null}
 
       {/* The meetings themselves: each one its own shareable link showing
           only that meeting. This is what owners came here to manage. */}
