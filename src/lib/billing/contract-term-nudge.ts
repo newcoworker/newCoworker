@@ -26,6 +26,8 @@ import { buildContractTermNudgeEmail } from "@/lib/email/templates/contract-term
 import { resolveOwnerUiLocaleForEmail } from "@/lib/i18n/owner-locale";
 import type { BillingPeriod, PlanTier } from "@/lib/plans/tier";
 import { logger } from "@/lib/logger";
+import type { MembershipDiscountState } from "@/lib/billing/membership-discount";
+import { withSignupPromos, type SignupPromoInput } from "@/lib/billing/signup-promo";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -52,13 +54,16 @@ export type ContractTermNudgeCandidate = {
   stripe_current_period_start: string | null;
   stripe_current_period_end: string | null;
   contract_term_nudge_sent_at: string | null;
-};
+  signup_promo?: SignupPromoInput | null;
+} & Partial<MembershipDiscountState>;
 
 const COLUMNS =
   "id,business_id,tier,status,billing_period,cancel_at_period_end,billing_paused," +
   "contract_auto_renew,stripe_subscription_id,renewal_at," +
   "stripe_current_period_start,stripe_current_period_end," +
-  "contract_term_nudge_sent_at";
+  "contract_term_nudge_sent_at,discount_coupon_id,discount_name,discount_percent_off," +
+  "discount_amount_off_cents,discount_duration,discount_duration_in_months," +
+  "discount_started_at,discount_ends_at";
 
 export type ContractTermNudgeSweepDeps = {
   client?: SupabaseClient;
@@ -224,16 +229,18 @@ export async function sweepContractTermNudges(
     errors: []
   };
 
-  const rows = await loadCandidates(db, now);
-  result.scanned = rows.length;
+  const loaded = await loadCandidates(db, now);
+  result.scanned = loaded.length;
 
   if (!apiKey) {
     logger.warn("contract-term-nudge: RESEND_API_KEY missing; skipping sends", {
-      scanned: rows.length
+      scanned: loaded.length
     });
-    result.skipped = rows.length;
+    result.skipped = loaded.length;
     return result;
   }
+
+  const rows = await withSignupPromos(loaded, db);
 
   for (const row of rows) {
     try {
@@ -278,9 +285,13 @@ export async function sweepContractTermNudges(
         tier: row.tier as "starter" | "standard",
         billingPeriod,
         periodEndAt: row.stripe_current_period_end!,
+        periodStartAt: row.stripe_current_period_start,
         recipientEmail: toEmail,
         siteUrl,
-        locale
+        locale,
+        promo: row.signup_promo,
+        discount: row,
+        now
       });
       const messageId = await send(apiKey, toEmail, email.subject, {
         text: email.text,

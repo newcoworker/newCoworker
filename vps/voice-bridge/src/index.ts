@@ -827,6 +827,8 @@ async function sendIntakeLeadSms(params: {
   flowContextNote?: string;
   /** Machine verdict stamps read off the session context. */
   voicemail?: { detected: boolean; messageLeft: boolean; messageBeingLeft?: boolean };
+  /** Outbound place_ai_call clause for a voicemail outcome line. */
+  noAnswerSummaryNote?: string;
 }): Promise<void> {
   const { supabase, businessId, settings, notifyE164, callControlId, transferFromE164, businessName, lead } =
     params;
@@ -873,7 +875,8 @@ async function sendIntakeLeadSms(params: {
     leadE164: params.leadE164,
     known: params.known,
     flowContextNote: params.flowContextNote,
-    voicemail: params.voicemail
+    voicemail: params.voicemail,
+    noAnswerSummaryNote: params.noAnswerSummaryNote
   });
 
   const res = await deliverBridgeOperationalSms({
@@ -1357,6 +1360,10 @@ function main(): void {
       // "no template" still means leave no message: nobody's unapproved copy
       // goes out on a customer's mailbox.
       let intakeVoicemailScript = "";
+      // place_ai_call's owner-summary clause for a voicemail. Read at attach
+      // so a failed hangup re-read can still include it. It is not copied onto
+      // the intake persona: the model must not hear it.
+      let intakeNoAnswerSummaryNote = "";
       // Outbound AiFlow legs are placed by telnyx-voice-originate, which writes
       // the handoff session context with `outbound: true`. Everything else is a
       // customer dialing the DID (inbound). Recorded on the transcript so the
@@ -1418,11 +1425,15 @@ function main(): void {
              * which is what keeps unapproved copy off a customer's mailbox.
              */
             voicemail?: { script?: string } | null;
+            /** Owner-summary clause. Absent when the step did not set one. */
+            no_answer_summary_note?: string;
           };
           if (ctx.outbound === true) callDirection = "outbound";
           intakeStarFrame = ctx.star_alerts === true;
           intakeVoicemailScript =
             typeof ctx.voicemail?.script === "string" ? ctx.voicemail.script.trim() : "";
+          intakeNoAnswerSummaryNote =
+            typeof ctx.no_answer_summary_note === "string" ? ctx.no_answer_summary_note.trim() : "";
           const ai = ctx.ai_takeover ?? undefined;
           intakeNotifyE164 = typeof ai?.notify_e164 === "string" ? ai.notify_e164 : "";
           intakeAlsoNotifyE164 =
@@ -2652,7 +2663,11 @@ function main(): void {
                     detected: alertCtx.machineDetected,
                     messageLeft: alertCtx.voicemailSpoken,
                     messageBeingLeft: alertCtx.voicemailBeingLeft
-                  }
+                  },
+                  // Prefer the live session (the originate write). The attach
+                  // copy covers a re-read that failed before the note was seen.
+                  noAnswerSummaryNote:
+                    alertCtx.noAnswerSummaryNote || intakeNoAnswerSummaryNote || undefined
                 });
               } catch (err) {
                 console.error("voice-bridge: intake SMS error", err, { notifyE164 });

@@ -1445,6 +1445,26 @@ const nonBranchStepMembers = [
      * no turn-taking, and a long message gets cut off by the recording limit.
      */
     voicemailTemplate: z.string().min(1).max(600).optional(),
+    /**
+     * Short clause appended to the owner's call summary when this outbound
+     * call reaches voicemail, which is the summary this product sends when
+     * nobody live answered. Example: "and sent text" turns the outcome line
+     * into "Outcome: reached voicemail, left the scripted message, and sent
+     * text." The same clause is added when the message was not left, or is
+     * still being left: those are no live answer too.
+     *
+     * The summary is sent at hangup, before any later step texts the lead, so
+     * the clause is written as if that text follows. It is templated like the
+     * other step text. It never goes to the AI (that is what contextTemplate
+     * is for, and it is the wrong place). Absent leaves the summary unchanged
+     * and does not send a second owner text. A ring-out never produces this
+     * summary, because the bridge never attaches, so the clause cannot appear
+     * there either.
+     *
+     * 1-200 characters. Keep that cap equal to the clip in
+     * supabase/functions/_shared/voice_outbound.ts and vps/voice-bridge/src/intake.ts.
+     */
+    noAnswerSummaryNote: z.string().min(1).max(200).optional(),
     // Post-call summary recipient: exactly one of notifyE164 / notifyRef /
     // notifyOwner.
     notifyE164: e164.optional(),
@@ -2414,6 +2434,9 @@ function templateStringsForStep(step: FlowStep): string[] {
         step.personaTemplate,
         step.contextTemplate ?? "",
         step.voicemailTemplate ?? "",
+        // The owner-summary clause is ordinary step text. A var no step
+        // produces would otherwise land in the owner's text as a bare token.
+        step.noAnswerSummaryNote ?? "",
         step.transfer?.preSmsTemplate ?? "",
         // The reach ladder's pre-alert was missing here, so alone among this
         // step's templates its vars were never scope-checked: a typo rendered

@@ -3,9 +3,9 @@
  * (PRDs/tier-economics-jul-2026.md) as live code.
  *
  * Revenue is the renewal-aware day-current rate the MRR card uses
- * ({@link dayCurrentSubscriptionRateCents}), less any operator-applied
- * membership discount, plus recurring pack add-ons, priced exactly as
- * computeDayCurrentMrr prices them so the two never
+ * ({@link effectivePlanMonthlyCents}): catalog rate, less a live admin
+ * membership discount or a signup promo, plus recurring pack add-ons,
+ * priced exactly as computeDayCurrentMrr prices them so the two never
  * disagree, or the active enterprise deal's real monthly price. Costs itemize hosting, DID rental, Telnyx
  * usage, Gemini (metered spend actuals, `owner_chat_model_spend` is the
  * single pool for ALL per-tenant Gemini usage, including Gemini Live audio
@@ -26,8 +26,7 @@ import {
   HOSTING_MONTHLY_CENTS_BY_SIZE
 } from "@/lib/plans/enterprise-pricing";
 import { resolveDeployedVpsSize } from "@/lib/vps/size";
-import { dayCurrentSubscriptionRateCents, type MrrSubscriptionInput } from "@/lib/admin/mrr";
-import { applyMembershipDiscountToCents } from "@/lib/billing/membership-discount";
+import { effectivePlanMonthlyCents, type MrrSubscriptionInput } from "@/lib/admin/mrr";
 import {
   listMembershipPackAddonOptions,
   monthlyPackAddonCents,
@@ -169,20 +168,15 @@ export function computeBusinessMargin(
     // Dashboard subtracts cost from.
     const period: BillingPeriod = input.subscription.billing_period ?? "monthly";
     revenueCents =
-      // An operator-applied membership discount comes off the plan line and
-      // nothing else, exactly as computeDayCurrentMrr takes it off. Without
-      // this the two numbers disagree the moment anyone is comped, and the
+      // Promo or admin discount comes off the plan line and nothing else,
+      // exactly as computeDayCurrentMrr takes it off. Without this the two
+      // numbers disagree the moment anyone is discounted, and the
       // disagreement runs the wrong way: margin would report full revenue on
-      // the very tenants whose revenue was cut, hiding a comp that had gone
-      // margin-negative. The Stripe fee line below derives from revenueCents,
-      // so it follows down on its own, which is also correct: Stripe charges
-      // a percentage of what is actually collected.
-      applyMembershipDiscountToCents(
-        dayCurrentSubscriptionRateCents(
-          input.subscription as MrrSubscriptionInput & { tier: "starter" | "standard" },
-          now
-        ),
-        input.subscription,
+      // the very tenants whose revenue was cut. The Stripe fee line below
+      // derives from revenueCents, so it follows down on its own, which is
+      // also correct: Stripe charges a percentage of what is actually collected.
+      effectivePlanMonthlyCents(
+        input.subscription as MrrSubscriptionInput & { tier: "starter" | "standard" },
         now
       ) +
       monthlyPackAddonCents(

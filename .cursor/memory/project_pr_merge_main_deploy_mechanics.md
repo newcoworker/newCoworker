@@ -36,7 +36,7 @@ non-negotiable pre-merge gate.
 itself did not conclude SUCCESS (missing check, NEUTRAL including a spend-cap
 pause, failure, cancelled, timed_out, skipped, or action_required).
 `.github/workflows/lupe.yml` runs only in that case (profile chill, max cost
-2 USD). The Action pin is `newcoworker/lupe/apps/action@v0.2.2-nc.1`, which
+2 USD). The Action pin is `newcoworker/lupe/apps/action@v0.2.2-nc.2`, which // pragma: allowlist secret
 enables Sonnet 5.5. Review, verify, and deep use `claude-sonnet-5-5`.
 Triage stays `claude-haiku-4-5`. A late Bugbot non-success dispatches from
 `lupe-bugbot-wake.yml` only when this head has no in-progress `lupe` check

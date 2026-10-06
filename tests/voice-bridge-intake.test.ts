@@ -491,6 +491,59 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
     expect(live).not.toContain("Outcome:");
   });
 
+  /**
+   * The summary is the owner's one text about the call. When the flow will
+   * text the lead next, the outcome line says so. A live answer does not,
+   * because that follow-up text is gated on no_answer and will not send.
+   */
+  it("appends the no-answer clause to every voicemail outcome, and not to a live answer", () => {
+    const note = "and sent text";
+    const left = composeIntakeLeadSms({
+      ...base,
+      voicemail: { detected: true, messageLeft: true },
+      noAnswerSummaryNote: note
+    });
+    expect(left).toContain("Outcome: reached voicemail, left the scripted message, and sent text.");
+    const inFlight = composeIntakeLeadSms({
+      ...base,
+      voicemail: { detected: true, messageLeft: false, messageBeingLeft: true },
+      noAnswerSummaryNote: "and sent text."
+    });
+    expect(inFlight).toContain(
+      "Outcome: reached voicemail, the scripted message is being left, and sent text."
+    );
+    const silent = composeIntakeLeadSms({
+      ...base,
+      voicemail: { detected: true, messageLeft: false },
+      noAnswerSummaryNote: ", and sent text"
+    });
+    expect(silent).toContain("Outcome: reached voicemail, no message left, and sent text.");
+    const live = composeIntakeLeadSms({
+      ...base,
+      voicemail: { detected: false, messageLeft: false },
+      noAnswerSummaryNote: note
+    });
+    expect(live).not.toContain("Outcome:");
+    expect(live).not.toContain("and sent text");
+    const unchanged = composeIntakeLeadSms({
+      ...base,
+      voicemail: { detected: true, messageLeft: true },
+      noAnswerSummaryNote: "   "
+    });
+    expect(unchanged).toContain("Outcome: reached voicemail, left the scripted message.");
+    expect(unchanged).not.toContain("and sent text");
+  });
+
+  it("clips a long no-answer clause at 200 characters", () => {
+    const text = composeIntakeLeadSms({
+      ...base,
+      voicemail: { detected: true, messageLeft: true },
+      noAnswerSummaryNote: "a".repeat(250)
+    });
+    expect(text).toContain(`Outcome: reached voicemail, left the scripted message, ${"a".repeat(200)}.`);
+    expect(text).not.toContain("a".repeat(201));
+  });
+
   it("a number-only lead still renders when there is no CRM row", () => {
     const text = composeIntakeLeadSms({ ...base, leadE164: "+16025550100" });
     expect(text).toContain("Lead: +16025550100");
@@ -558,6 +611,16 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
     expect(text).toContain("Outcome: reached voicemail, no message left.");
   });
 
+  it("does not append an outbound no-answer clause to an inbound voicemail alert", () => {
+    const text = composeIntakeLeadSms({
+      ...inboundTransfer,
+      voicemail: { detected: true, messageLeft: true },
+      noAnswerSummaryNote: "and sent text"
+    });
+    expect(text).toContain("Outcome: reached voicemail, left the scripted message.");
+    expect(text).not.toContain("and sent text");
+  });
+
   // An INBOUND session's `ai_takeover.context_note` is model-only instruction
   // text stamped from the partner alert, not a summary for a human. Rendering
   // it would push prompt language into an owner SMS this feature is supposed
@@ -603,6 +666,17 @@ describe("extractIntakeAlertContext", () => {
       voicemailSpoken: true,
       voicemailBeingLeft: false
     });
+  });
+
+  it("pulls the no-answer summary clause off the session, and drops a blank one", () => {
+    const ctx = extractIntakeAlertContext({
+      no_answer_summary_note: "  and sent text  ",
+      machine_detected: true
+    });
+    expect(ctx.noAnswerSummaryNote).toBe("and sent text");
+    expect(ctx.machineDetected).toBe(true);
+    const blank = extractIntakeAlertContext({ no_answer_summary_note: "   " });
+    expect(blank.noAnswerSummaryNote).toBeUndefined();
   });
 
   it("reads a held claim without the delivered stamp as being-left", () => {

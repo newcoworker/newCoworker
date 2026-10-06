@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { computeDayCurrentMrr, type MrrSubscriptionInput } from "@/lib/admin/mrr";
+import type { SignupPromoInput } from "@/lib/billing/signup-promo";
 import { getPeriodPricing } from "@/lib/plans/tier";
 
 const NOW = new Date("2026-07-10T12:00:00Z");
@@ -387,6 +388,221 @@ describe("computeDayCurrentMrr, recurring pack add-ons", () => {
         now: NOW
       });
       expect(result.subscriptionCents).toBe(9900);
+    });
+  });
+
+  describe("signup promo", () => {
+    function promo(overrides: Partial<SignupPromoInput> = {}): SignupPromoInput {
+      return {
+        percentOff: 20,
+        amountOffCents: null,
+        duration: "forever",
+        durationInMonths: null,
+        redeemedAt: "2026-06-01T00:00:00Z",
+        tier: "standard",
+        billingPeriod: "biennial",
+        ...overrides
+      };
+    }
+
+    it("prices an in-term plan at the discounted contract rate, packs excluded", () => {
+      const discounted = computeDayCurrentMrr({
+        subscriptions: [sub({ signup_promo: promo() })],
+        enterpriseDeals: [],
+        now: NOW
+      });
+      expect(discounted.subscriptionCents).toBe(7920);
+      expect(discounted.refundExposedCents).toBe(0);
+
+      const exposed = computeDayCurrentMrr({
+        subscriptions: [sub({ signup_promo: promo(), refund_exposed: true })],
+        enterpriseDeals: [],
+        now: NOW
+      });
+      expect(exposed.refundExposedCents).toBe(7920);
+
+      const withPack = computeDayCurrentMrr({
+        subscriptions: [
+          sub({
+            signup_promo: promo(),
+            membership_pack_addons: { addonVoice: "min_30:1:1800" }
+          })
+        ],
+        enterpriseDeals: [],
+        packAddonOptions: options,
+        now: NOW
+      });
+      expect(withPack.subscriptionCents).toBe(7920 + 4800);
+      expect(withPack.refundExposedCents).toBe(0);
+    });
+
+    it("prices a monthly promo off list, not off the intro coupon it replaced", () => {
+      const duringIntro = computeDayCurrentMrr({
+        subscriptions: [
+          sub({
+            billing_period: "monthly",
+            renewal_at: "2026-08-01T00:00:00Z",
+            stripe_current_period_end: "2026-08-01T00:00:00Z",
+            created_at: "2026-07-01T00:00:00Z",
+            signup_promo: promo({
+              billingPeriod: "monthly",
+              duration: "forever",
+              redeemedAt: "2026-07-01T00:00:00Z"
+            })
+          })
+        ],
+        enterpriseDeals: [],
+        now: NOW
+      });
+      // 20% off the $279 renewal, not 20% off the $195 intro.
+      expect(duringIntro.subscriptionCents).toBe(22320);
+
+      const afterIntro = computeDayCurrentMrr({
+        subscriptions: [
+          sub({
+            billing_period: "monthly",
+            renewal_at: "2026-06-01T00:00:00Z",
+            stripe_current_period_end: "2026-08-01T00:00:00Z",
+            created_at: "2026-05-01T00:00:00Z",
+            signup_promo: promo({
+              billingPeriod: "monthly",
+              duration: "forever",
+              redeemedAt: "2026-05-01T00:00:00Z"
+            })
+          })
+        ],
+        enterpriseDeals: [],
+        now: NOW
+      });
+      expect(afterIntro.subscriptionCents).toBe(22320);
+    });
+
+    it("stops a once promo when the checkout renewal stamp has passed, even if Stripe's current period end is still ahead", () => {
+      const spent = computeDayCurrentMrr({
+        subscriptions: [
+          sub({
+            billing_period: "monthly",
+            renewal_at: "2026-06-01T00:00:00Z",
+            stripe_current_period_start: "2026-07-01T00:00:00Z",
+            stripe_current_period_end: "2026-08-01T00:00:00Z",
+            created_at: "2026-05-01T00:00:00Z",
+            signup_promo: promo({
+              billingPeriod: "monthly",
+              duration: "once",
+              redeemedAt: "2026-05-01T00:00:00Z"
+            })
+          })
+        ],
+        enterpriseDeals: [],
+        now: NOW
+      });
+      expect(spent.subscriptionCents).toBe(27900);
+
+      const firstCycle = computeDayCurrentMrr({
+        subscriptions: [
+          sub({
+            billing_period: "monthly",
+            renewal_at: "2026-08-01T00:00:00Z",
+            stripe_current_period_end: "2026-08-01T00:00:00Z",
+            created_at: "2026-07-01T00:00:00Z",
+            signup_promo: promo({
+              billingPeriod: "monthly",
+              duration: "once",
+              redeemedAt: "2026-07-01T00:00:00Z"
+            })
+          })
+        ],
+        enterpriseDeals: [],
+        now: NOW
+      });
+      expect(firstCycle.subscriptionCents).toBe(22320);
+    });
+
+    it("falls back to redemption plus one month when a monthly once promo has no renewal stamp", () => {
+      const spent = computeDayCurrentMrr({
+        subscriptions: [
+          sub({
+            billing_period: "monthly",
+            renewal_at: null,
+            stripe_current_period_end: "2026-08-10T00:00:00Z",
+            created_at: "2026-07-01T00:00:00Z",
+            signup_promo: promo({
+              billingPeriod: "monthly",
+              duration: "once",
+              redeemedAt: "2026-05-01T00:00:00Z"
+            })
+          })
+        ],
+        enterpriseDeals: [],
+        now: NOW
+      });
+      // Still inside the catalog intro month, but the promo replaced that
+      // coupon and its own month has already ended, so the rate is list.
+      expect(spent.subscriptionCents).toBe(27900);
+    });
+
+    it("ignores a promo for a different tier or period", () => {
+      const wrongPeriod = computeDayCurrentMrr({
+        subscriptions: [sub({ signup_promo: promo({ billingPeriod: "annual" }) })],
+        enterpriseDeals: [],
+        now: NOW
+      });
+      expect(wrongPeriod.subscriptionCents).toBe(9900);
+
+      const wrongTier = computeDayCurrentMrr({
+        subscriptions: [sub({ signup_promo: promo({ tier: "starter" }) })],
+        enterpriseDeals: [],
+        now: NOW
+      });
+      expect(wrongTier.subscriptionCents).toBe(9900);
+    });
+
+    it("lets a live admin discount replace the promo instead of stacking", () => {
+      const result = computeDayCurrentMrr({
+        subscriptions: [
+          sub({
+            signup_promo: promo(),
+            discount_coupon_id: "co_1",
+            discount_percent_off: 30,
+            discount_duration: "forever"
+          })
+        ],
+        enterpriseDeals: [],
+        now: NOW
+      });
+      expect(result.subscriptionCents).toBe(Math.round(9900 * 0.7));
+    });
+
+    it("drops a term promo once the commitment has elapsed, and does not carry it onto an auto-renewed term", () => {
+      const elapsed = computeDayCurrentMrr({
+        subscriptions: [
+          sub({
+            renewal_at: "2026-06-15T00:00:00Z",
+            stripe_current_period_start: "2026-06-15T00:00:00Z",
+            stripe_current_period_end: "2026-07-15T00:00:00Z",
+            signup_promo: promo({ duration: "once", redeemedAt: "2024-06-15T00:00:00Z" })
+          })
+        ],
+        enterpriseDeals: [],
+        now: NOW
+      });
+      expect(elapsed.subscriptionCents).toBe(18900);
+
+      // Auto-renew keeps a term-length Stripe period, so the tenant is on
+      // another contract at list. renewal_at stays at the original term end.
+      const renewed = computeDayCurrentMrr({
+        subscriptions: [
+          sub({
+            renewal_at: "2026-06-15T00:00:00Z",
+            stripe_current_period_start: "2026-06-15T00:00:00Z",
+            stripe_current_period_end: "2028-06-15T00:00:00Z",
+            signup_promo: promo({ duration: "once", redeemedAt: "2024-06-15T00:00:00Z" })
+          })
+        ],
+        enterpriseDeals: [],
+        now: NOW
+      });
+      expect(renewed.subscriptionCents).toBe(9900);
     });
   });
 

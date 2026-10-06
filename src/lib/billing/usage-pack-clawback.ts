@@ -30,8 +30,10 @@ export type ClawbackUsagePackGrantParams = {
   kind: UsagePackClawbackKind;
   reason: "refund" | "dispute" | "admin";
   /**
-   * Partial clawback amount (seconds / texts / micros). `null` = full void.
-   * Omit or null for a full void (typical admin manual refund).
+   * Cumulative units this grant should have lost to refunds so far
+   * (seconds / texts / micros). The grant row stores this as a high-water
+   * mark and a repeat at the same or a lower mark claws nothing. `null`
+   * (or omit) is a full void. `0` claws nothing and does not move the mark.
    */
   clawbackAmount?: number | null;
 };
@@ -60,6 +62,10 @@ export function clawbackReasonForNewcoworkerRefund(
  * Prorate a standalone pack grant for a partial charge refund.
  * Returns null (full void) when inputs are missing or a full refund;
  * returns 0 when nothing should be clawed back; otherwise a positive amount.
+ *
+ * `refundedAmountCents` is Stripe's running `amount_refunded`, so the
+ * number returned is the cumulative units that should be gone, not the
+ * delta since the previous event. The void RPC treats it as a watermark.
  */
 export function computeUsagePackClawbackAmount(
   originalAmountCents: number | null,

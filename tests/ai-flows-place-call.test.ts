@@ -924,3 +924,96 @@ describe("place_ai_call: voicemailTemplate", () => {
     ).toBe(false);
   });
 });
+
+/**
+ * The owner's one call summary can say a follow-up text is coming, without
+ * putting that sentence in the AI's prompt (contextTemplate) and without a
+ * second owner text.
+ */
+describe("place_ai_call: noAnswerSummaryNote", () => {
+  const base = {
+    toVar: "lead_phone",
+    personaTemplate: "Hi.",
+    notifyE164: "+16025245719"
+  };
+
+  it("accepts a short templated note and keeps a step that omits it valid", () => {
+    const def = parseAiFlowDefinition(
+      defWith({ ...base, noAnswerSummaryNote: "and sent text about {{vars.lead_name}}" })
+    );
+    const step = def.steps[1] as Extract<UiFlowStep, { type: "place_ai_call" }>;
+    expect(step.noAnswerSummaryNote).toBe("and sent text about {{vars.lead_name}}");
+    expect(issuesOf(defWith(base))).toEqual([]);
+  });
+
+  it("scope-checks the note like any other step text", () => {
+    expect(
+      issuesOf(
+        defWith({ ...base, noAnswerSummaryNote: "and sent {{vars.lead_nam}}" })
+      ).some((i) => i.includes("{{vars.lead_nam}} before any step produces it"))
+    ).toBe(true);
+  });
+
+  it("rejects an empty note and a note past 200 characters, and accepts exactly 200", () => {
+    expect(
+      issuesOf(defWith({ ...base, noAnswerSummaryNote: "" })).some((i) =>
+        i.includes("noAnswerSummaryNote")
+      )
+    ).toBe(true);
+    expect(
+      issuesOf(defWith({ ...base, noAnswerSummaryNote: "a".repeat(201) })).some((i) =>
+        i.includes("noAnswerSummaryNote")
+      )
+    ).toBe(true);
+    expect(issuesOf(defWith({ ...base, noAnswerSummaryNote: "a".repeat(200) }))).toEqual([]);
+  });
+
+  it("renders the note into the plan, clips a long render, and drops an empty one", () => {
+    const step = {
+      id: "call1",
+      type: "place_ai_call",
+      toVar: "lead_phone",
+      personaTemplate: "Hi {{vars.lead_name}}.",
+      noAnswerSummaryNote: "and sent text to {{vars.lead_name}}",
+      notifyE164: "+16025245719",
+      saveAs: "call_outcome"
+    } as unknown as FlowStep;
+    const withName = planStep(step, { vars: { lead_phone: "+14805551212", lead_name: "Marla" } });
+    expect(
+      withName.ok && withName.action.kind === "place_ai_call" ? withName.action : null
+    ).toMatchObject({ noAnswerSummaryNote: "and sent text to Marla" });
+
+    const empty = planStep(
+      { ...step, noAnswerSummaryNote: "{{vars.lead_name}}" } as unknown as FlowStep,
+      { vars: { lead_phone: "+14805551212" } }
+    );
+    expect(
+      empty.ok && empty.action.kind === "place_ai_call" && "noAnswerSummaryNote" in empty.action
+    ).toBe(false);
+
+    const long = planStep(
+      { ...step, noAnswerSummaryNote: "{{vars.blob}}" } as unknown as FlowStep,
+      { vars: { lead_phone: "+14805551212", blob: "a".repeat(250) } }
+    );
+    const clipped =
+      long.ok && long.action.kind === "place_ai_call" ? long.action.noAnswerSummaryNote : "";
+    expect(clipped).toBe("a".repeat(200));
+  });
+
+  it("omits the note entirely when the step configured none", () => {
+    const plan = planStep(
+      {
+        id: "call1",
+        type: "place_ai_call",
+        toVar: "lead_phone",
+        personaTemplate: "Hi.",
+        notifyE164: "+16025245719",
+        saveAs: "call_outcome"
+      } as unknown as FlowStep,
+      { vars: { lead_phone: "+14805551212" } }
+    );
+    expect(
+      plan.ok && plan.action.kind === "place_ai_call" && "noAnswerSummaryNote" in plan.action
+    ).toBe(false);
+  });
+});
