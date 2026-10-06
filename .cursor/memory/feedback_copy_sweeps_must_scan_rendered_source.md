@@ -40,4 +40,13 @@ pinning, and anchor the patterns with `\b`: an unanchored `less one month`
 matches inside `unless one month`, and a guard that fires on innocent copy
 gets deleted by whoever trips it.
 
+Update (2026-10-05): #1874 moved CancelSheet's static sentences onto
+`dashboard.planCard` in both catalogs. What stayed English after that was
+the post-cancel GraceBanner (headlines, wipe copy, and the Resume button),
+period dates formatted with the browser locale, and raw
+`/api/billing/cancel` and `/api/billing/reactivate` messages rendered in
+the sheet and the resume actions. Those now go through the same catalog.
+`tests/cancel-flow-i18n.test.ts` pins it. Change-plan confirm still has
+hardcoded English of its own; that is a different sheet.
+
 Related: [[feedback-verify-the-column-is-written]].

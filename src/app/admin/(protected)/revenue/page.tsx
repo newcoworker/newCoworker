@@ -4,6 +4,7 @@ import { listAllSubscriptions } from "@/lib/db/subscriptions";
 import { listActiveEnterpriseDeals } from "@/lib/db/enterprise-deals";
 import { computeDayCurrentMrr } from "@/lib/admin/mrr";
 import { stampRefundExposureFromDb } from "@/lib/admin/mrr-exposure";
+import { withSignupPromos } from "@/lib/billing/signup-promo";
 import {
   computeArpuCents,
   computeChurnStats,
@@ -51,7 +52,11 @@ export default async function AdminRevenuePage() {
   const margins = fleetCost?.margins ?? null;
   const breakdown = fleetCost?.breakdown ?? null;
 
-  const revenueSubs: RevenueSubscription[] = subscriptions;
+  // Promo redemptions are not on the subscription row. Stamp them before
+  // every MRR-shaped figure (headline, trend, ARPU, top clients) so a
+  // discounted tenant is not counted at list price.
+  const pricedSubscriptions = await withSignupPromos(subscriptions);
+  const revenueSubs: RevenueSubscription[] = pricedSubscriptions;
   const businessName = new Map(businesses.map((b) => [b.id, b.name]));
 
   // Newest row per business for the headline KPI, the same view the admin
@@ -60,7 +65,7 @@ export default async function AdminRevenuePage() {
   // stamping (splits out revenue still inside an open 30-day money-back
   // window) is best effort, mirroring the dashboard card: a profile-read
   // failure degrades to "everything committed" instead of erroring the page.
-  const headlineSubs = dedupeNewestPerBusiness(subscriptions);
+  const headlineSubs = dedupeNewestPerBusiness(pricedSubscriptions);
   const mrrSubscriptions = await stampRefundExposureFromDb(headlineSubs, businesses).catch(
     (err: unknown) => {
       console.error(

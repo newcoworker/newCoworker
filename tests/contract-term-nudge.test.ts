@@ -53,7 +53,7 @@ function candidate(overrides: Partial<ContractTermNudgeCandidate> = {}): Contrac
 
 type QueryResult = { data: unknown; error: { message: string } | null };
 
-function makeDb(opts: { select?: QueryResult; update?: QueryResult }) {
+function makeDb(opts: { select?: QueryResult; update?: QueryResult; promos?: QueryResult }) {
   const selectResult = opts.select ?? { data: [], error: null };
   const updateResult = opts.update ?? { data: { id: SUB }, error: null };
   const updateEq = vi.fn();
@@ -65,6 +65,13 @@ function makeDb(opts: { select?: QueryResult; update?: QueryResult }) {
   }
   chainSelect.then = (resolve: (v: unknown) => unknown, reject?: (e: unknown) => unknown) =>
     Promise.resolve(selectResult).then(resolve, reject);
+
+  const promoChain: Record<string, unknown> = {};
+  for (const m of ["select", "in"]) {
+    promoChain[m] = vi.fn(() => promoChain);
+  }
+  promoChain.then = (resolve: (v: unknown) => unknown, reject?: (e: unknown) => unknown) =>
+    Promise.resolve(opts.promos ?? { data: [], error: null }).then(resolve, reject);
 
   const updateChain = {
     eq: (...args: unknown[]) => {
@@ -81,6 +88,9 @@ function makeDb(opts: { select?: QueryResult; update?: QueryResult }) {
 
   const root = {
     from: vi.fn((table: string) => {
+      if (table === "promotion_redemptions") {
+        return { select: () => promoChain };
+      }
       expect(table).toBe("subscriptions");
       return {
         select: () => chainSelect,
@@ -205,6 +215,50 @@ describe("claimContractTermNudge / sweep", () => {
       "A note about your New Coworker contract",
       expect.objectContaining({ text: expect.stringContaining("12-month") })
     );
+  });
+
+  it("quotes a once promo on the prepaid term and list price on the next term", async () => {
+    const { db } = makeDb({
+      select: { data: [candidate()], error: null },
+      promos: {
+        data: [
+          {
+            business_id: BIZ,
+            tier: "standard",
+            billing_period: "annual",
+            created_at: PERIOD_START,
+            promotion: {
+              percent_off: 20,
+              amount_off_cents: null,
+              duration: "once",
+              duration_in_months: null
+            }
+          }
+        ],
+        error: null
+      }
+    });
+    const sendEmail = vi.fn(
+      async (_key: string, _to: string, _subject: string, _body: { text: string }) => "msg_1"
+    );
+    const getBusinessRow = vi.fn(async () => ownerBiz) as unknown as typeof getBusiness;
+    const resolveLocale = vi.fn(async () => "en") as unknown as typeof resolveOwnerUiLocaleForEmail;
+
+    const result = await sweepContractTermNudges({
+      client: db,
+      sendEmail: sendEmail as unknown as typeof sendOwnerEmail,
+      getBusinessRow,
+      resolveLocale,
+      now: () => NOW,
+      siteUrl: "[REDACTED]",
+      resendApiKey: "re_test"
+    });
+
+    expect(result.sent).toBe(1);
+    const text = sendEmail.mock.calls[0]![3].text;
+    expect(text).toContain("$87.20/mo");
+    expect(text).toContain("$209/mo");
+    expect(text).toContain("lock in another 12-month at $109/mo ($1,308 billed upfront)");
   });
 
   it("skips when RESEND_API_KEY is missing", async () => {
