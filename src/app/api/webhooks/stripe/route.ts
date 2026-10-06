@@ -2704,6 +2704,13 @@ async function resolveDisputedCharge(dispute: Stripe.Dispute): Promise<Stripe.Ch
 /**
  * Claw back an auto-reload grant on a refund or dispute.
  *
+ * `charge.amount_refunded` is Stripe's running total. The prorated unit
+ * count passed to the void RPC is therefore cumulative, and the grant row
+ * keeps that count as a high-water mark. A redelivered webhook claws
+ * nothing, and a later partial refund claws only the increase. Passing the
+ * event's previous_attributes delta instead would still double-apply when
+ * Stripe delivers the same event twice.
+ *
  * Deliberately stricter than the manual-pack policy. Manual packs are
  * non-refundable to customers and disputes leave grants alone, but an
  * auto-reload charge is merchant-initiated, so any refund takes the credit

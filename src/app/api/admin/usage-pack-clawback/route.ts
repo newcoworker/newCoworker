@@ -9,7 +9,12 @@
  *   sourceId: grant key (`cs_...` for Billing top-ups, or
  *             `inv_{id}:{voice|sms|chat}:{packId}` for membership packs)
  *   kind: "voice" | "sms" | "chat"
- *   clawbackAmount?: number | null  (omit/null = full void)
+ *   clawbackAmount?: number | null
+ *     Omit or null: full void.
+ *     Positive: cumulative units this grant should have lost so far
+ *     (seconds, texts, or micros), not an extra increment. Submitting
+ *     the same amount again claws nothing. To claw more, pass the new
+ *     total (already clawed + this refund).
  */
 
 import { z } from "zod";
