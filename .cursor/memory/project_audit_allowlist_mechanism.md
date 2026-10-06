@@ -46,8 +46,16 @@ delete allowlist entries because a 503 run reported them stale.
 
 **Added 2026-10-03 (zapier only):** `GHSA-vfj7-8cjw-p6xm` (`braces`,
 latest 3.0.3, range `<=3.0.3`) and `GHSA-ch52-4w7c-c8xp`
-(`http-cache-semantics`, latest 4.2.0, range `<=4.2.0`). Both are
+(`http-cache-semantics`, then latest 4.2.0, range `<=4.2.0`). Both were
 devDependencies of `zapier-platform-cli`. npm's offered fix for braces is
 a major downgrade of the CLI to 17.9.1, not a patch. No other package tree
-reported them. Delete the rows when a patched release exists. They expire
-2026-11-07.
+reported them.
+
+**Cleared 2026-10-06:** `http-cache-semantics` 4.3.0 patched
+`GHSA-ch52-4w7c-c8xp` (max-stale can disclose a cross-user cached response).
+`npm update http-cache-semantics` moved the zapier lockfile from 4.2.0 to
+4.3.0, and the allowlist row was deleted in the same change. Do not re-add
+it.
+
+`braces` still has no release newer than 3.0.3, so its zapier allowlist row
+stays. It expires 2026-11-07. Delete that row when a patched release exists.
