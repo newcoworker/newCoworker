@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useSyncExternalStore } from "react";
 import { usePathname } from "next/navigation";
 import { useTranslations } from "next-intl";
 
@@ -8,9 +8,21 @@ export type ColorTheme = "light" | "dark";
 
 const STORAGE_KEY = "ncw-theme";
 
+const themeListeners = new Set<() => void>();
+
 function readTheme(): ColorTheme {
-  if (typeof document === "undefined") return "light";
   return document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
+}
+
+function serverTheme(): ColorTheme {
+  return "light";
+}
+
+function subscribeTheme(listener: () => void): () => void {
+  themeListeners.add(listener);
+  return () => {
+    themeListeners.delete(listener);
+  };
 }
 
 function applyTheme(theme: ColorTheme) {
@@ -20,16 +32,16 @@ function applyTheme(theme: ColorTheme) {
   } catch {
     // Private mode can refuse storage. The choice still applies this visit.
   }
+  for (const listener of themeListeners) listener();
 }
 
 /** Switches the whole site between light (default) and the navy dark shell. */
 export function ThemeToggle({ className = "" }: { className?: string }) {
   const t = useTranslations("common");
-  const [theme, setTheme] = useState<ColorTheme>("light");
-
-  useEffect(() => {
-    setTheme(readTheme());
-  }, []);
+  // The inline script in the root layout sets data-theme before paint.
+  // Reading that attribute through a store avoids setState in an effect,
+  // which the lint rule rejects, and still matches the page after hydration.
+  const theme = useSyncExternalStore(subscribeTheme, readTheme, serverTheme);
 
   const label = theme === "light" ? t("themeDark") : t("themeLight");
 
@@ -38,7 +50,6 @@ export function ThemeToggle({ className = "" }: { className?: string }) {
       type="button"
       onClick={() => {
         const next = theme === "light" ? "dark" : "light";
-        setTheme(next);
         applyTheme(next);
       }}
       aria-pressed={theme === "dark"}
