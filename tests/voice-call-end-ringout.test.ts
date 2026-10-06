@@ -1,0 +1,373 @@
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it, vi } from "vitest";
+import { outboundSessionContext } from "../supabase/functions/_shared/voice_outbound";
+import {
+  sendRingoutOwnerSms,
+  type RingoutOwnerSmsDb
+} from "../supabase/functions/_shared/voice_ringout_owner_sms";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const callEndSrc = readFileSync(
+  join(__dirname, "../supabase/functions/telnyx-voice-call-end/index.ts"),
+  "utf8"
+);
+
+const BIZ = "621a5b0d-c2ad-449f-9d74-9d50e7b27fa3";
+const CALL = "v3:ringout-test";
+const OWNER = "+16025245719";
+const LEAD = "+14805551212";
+const FROM = "+16025550999";
+const PROFILE = "40000000-0000-4000-8000-000000000001";
+
+const WITH_NOTE = `AI follow-up call to Thuy Le (${LEAD}): rang out, no answer, and sent text.`;
+const NO_NOTE = `AI follow-up call to Thuy Le (${LEAD}): rang out, no answer.`;
+
+type QueryResult = { data: unknown; error: { message: string } | null };
+
+function sessionContext(note?: string) {
+  return outboundSessionContext({
+    toE164: LEAD,
+    notifyE164: OWNER,
+    persona: null,
+    captureFields: null,
+    ...(note ? { noAnswerSummaryNote: note } : {})
+  });
+}
+
+function harness(over: {
+  alreadyClaimed?: boolean;
+  claim?: "throw" | "error";
+  release?: "throw" | "error";
+  settings?: QueryResult | "throw";
+  contact?: QueryResult | "throw";
+  log?: { error: { message: string } | null } | "throw";
+  fetchStatus?: number;
+  fetchBody?: string;
+  fetchThrow?: boolean;
+} = {}) {
+  const inserts: Record<string, unknown>[] = [];
+  const contactFilters: string[] = [];
+  const rpcs: string[] = [];
+  let claimed = over.alreadyClaimed === true;
+  let fetchAttempts = 0;
+  const fetchImpl = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => {
+    fetchAttempts += 1;
+    const first = fetchAttempts === 1;
+    if (over.fetchThrow && first) throw new Error("network down");
+    if (first && over.fetchStatus && over.fetchStatus >= 400) {
+      return new Response(over.fetchBody ?? "nope", { status: over.fetchStatus });
+    }
+    return new Response(over.fetchBody ?? JSON.stringify({ data: { id: "msg_1" } }), {
+      status: 200
+    });
+  });
+  const supabase: RingoutOwnerSmsDb = {
+    async rpc(fn) {
+      rpcs.push(fn);
+      if (fn === "voice_claim_ringout_owner_sms") {
+        if (over.claim === "throw") throw new Error("claim down");
+        if (over.claim === "error") return { data: null, error: { message: "claim db" } };
+        if (claimed) return { data: false, error: null };
+        claimed = true;
+        return { data: true, error: null };
+      }
+      if (fn === "voice_release_ringout_owner_sms") {
+        if (over.release === "throw") throw new Error("release down");
+        if (over.release === "error") return { data: null, error: { message: "release db" } };
+        claimed = false;
+        return { data: null, error: null };
+      }
+      if (fn === "meter_sms_operational_send") {
+        return { data: { counted: true, source: "plan" }, error: null };
+      }
+      if (fn === "release_sms_outbound_slot") {
+        return { data: null, error: null };
+      }
+      return { data: null, error: { message: `unexpected ${fn}` } };
+    },
+    from(table: string) {
+      const builder = {
+        select() {
+          return builder;
+        },
+        eq() {
+          return builder;
+        },
+        or(filters: string) {
+          contactFilters.push(`${table}:${filters}`);
+          return builder;
+        },
+        async limit(): Promise<QueryResult> {
+          if (over.contact === "throw") throw new Error("contacts down");
+          return over.contact ?? { data: [{ display_name: "Thuy Le" }], error: null };
+        },
+        async maybeSingle(): Promise<QueryResult> {
+          if (over.settings === "throw") throw new Error("settings down");
+          return (
+            over.settings ?? {
+              data: { telnyx_sms_from_e164: FROM, telnyx_messaging_profile_id: PROFILE },
+              error: null
+            }
+          );
+        },
+        async insert(row: Record<string, unknown>) {
+          if (over.log === "throw") throw new Error("log down");
+          inserts.push(row);
+          return over.log ?? { error: null };
+        }
+      };
+      return builder;
+    }
+  };
+  return { supabase, fetchImpl, inserts, contactFilters, rpcs };
+}
+
+function args(over: {
+  context?: unknown;
+  answered?: boolean;
+  businessId?: string;
+  callControlId?: string;
+  leadE164?: string;
+} = {}) {
+  return {
+    businessId: over.businessId ?? BIZ,
+    callControlId: over.callControlId ?? CALL,
+    leadE164: over.leadE164 ?? LEAD,
+    context: "context" in over ? over.context : sessionContext("and sent text"),
+    answered: over.answered ?? false
+  };
+}
+
+async function send(h: ReturnType<typeof harness>, a = args()) {
+  return sendRingoutOwnerSms(
+    { supabase: h.supabase, apiKey: "KEY", fetchImpl: h.fetchImpl as unknown as typeof fetch },
+    a
+  );
+}
+
+function sentText(h: ReturnType<typeof harness>): string {
+  const init = h.fetchImpl.mock.calls[0]?.[1] as RequestInit | undefined;
+  const body = JSON.parse(String(init?.body ?? "{}")) as { text?: string };
+  return body.text ?? "";
+}
+
+describe("sendRingoutOwnerSms", () => {
+  it("texts the owner once, with the note, and logs it as a call summary", async () => {
+    const h = harness();
+    const first = await send(h);
+    const second = await send(h);
+    expect(first).toEqual({ sent: true, reason: "sent" });
+    expect(second).toEqual({ sent: false, reason: "duplicate" });
+    expect(h.fetchImpl).toHaveBeenCalledTimes(1);
+    expect(sentText(h)).toBe(WITH_NOTE);
+    const init = h.fetchImpl.mock.calls[0][1] as RequestInit;
+    expect((init.headers as Record<string, string>)["Idempotency-Key"]).toBe(
+      "ringout-owner-v3-ringout-test"
+    );
+    expect(h.contactFilters).toEqual([
+      `contacts:customer_e164.eq.${LEAD},alias_e164s.cs.{${LEAD}}`
+    ]);
+    expect(h.inserts).toEqual([
+      {
+        business_id: BIZ,
+        to_e164: OWNER,
+        from_e164: FROM,
+        body: WITH_NOTE,
+        source: "voice_owner_summary",
+        run_id: null,
+        flow_id: null,
+        telnyx_message_id: "msg_1",
+        channel: "sms"
+      }
+    ]);
+    expect(h.rpcs.filter((fn) => fn === "voice_claim_ringout_owner_sms")).toHaveLength(2);
+    expect(h.rpcs).not.toContain("voice_release_ringout_owner_sms");
+    expect(h.rpcs).toContain("meter_sms_operational_send");
+  });
+
+  it("texts once without the trailing clause when the session has no note", async () => {
+    const h = harness();
+    const result = await send(h, args({ context: sessionContext() }));
+    expect(result).toEqual({ sent: true, reason: "sent" });
+    expect(sentText(h)).toBe(NO_NOTE);
+    expect(h.inserts[0]?.body).toBe(NO_NOTE);
+    expect(h.fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not text when the call was answered, a machine or voicemail, or transferred", async () => {
+    const machine = sessionContext("and sent text");
+    const cases = [
+      args({ answered: true }),
+      args({ context: { ...machine, machine_detected: true } }),
+      args({ context: { ...machine, voicemail_spoken: true } }),
+      args({ context: { ...machine, transfer_initiated: true } })
+    ];
+    for (const a of cases) {
+      const h = harness();
+      expect(await send(h, a)).toEqual({ sent: false, reason: "skipped" });
+      expect(h.fetchImpl).not.toHaveBeenCalled();
+      expect(h.rpcs).toEqual([]);
+      expect(h.inserts).toEqual([]);
+    }
+  });
+
+  it("does not text when the session has no summary recipient", async () => {
+    const h = harness();
+    const result = await send(h, args({ context: { outbound: true } }));
+    expect(result).toEqual({ sent: false, reason: "skipped" });
+    expect(h.fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("skips a blank business id or call id before claiming", async () => {
+    const blankBiz = harness();
+    expect(await send(blankBiz, args({ businessId: "  " }))).toEqual({
+      sent: false,
+      reason: "skipped"
+    });
+    const blankCall = harness();
+    expect(await send(blankCall, args({ callControlId: "  " }))).toEqual({
+      sent: false,
+      reason: "skipped"
+    });
+    expect(blankBiz.rpcs).toEqual([]);
+    expect(blankCall.fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("does not text without an API key, and does not claim", async () => {
+    const h = harness();
+    const result = await sendRingoutOwnerSms(
+      { supabase: h.supabase, apiKey: "  ", fetchImpl: h.fetchImpl as unknown as typeof fetch },
+      args()
+    );
+    expect(result).toEqual({ sent: false, reason: "no_api_key" });
+    expect(h.rpcs).toEqual([]);
+    expect(h.fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("does not text when tenant SMS settings are missing or unusable", async () => {
+    const thrown = harness({ settings: "throw" });
+    expect(await send(thrown)).toEqual({ sent: false, reason: "settings_error" });
+    const errored = harness({ settings: { data: null, error: { message: "settings db" } } });
+    expect(await send(errored)).toEqual({ sent: false, reason: "no_sms_sender" });
+    const missing = harness({ settings: { data: null, error: null } });
+    expect(await send(missing)).toEqual({ sent: false, reason: "no_sms_sender" });
+    const notObject = harness({ settings: { data: 1, error: null } });
+    expect(await send(notObject)).toEqual({ sent: false, reason: "no_sms_sender" });
+    const noProfile = harness({
+      settings: {
+        data: { telnyx_messaging_profile_id: null, telnyx_sms_from_e164: FROM },
+        error: null
+      }
+    });
+    expect(await send(noProfile)).toEqual({ sent: false, reason: "no_sms_sender" });
+    const blankProfile = harness({
+      settings: {
+        data: { telnyx_messaging_profile_id: "  ", telnyx_sms_from_e164: FROM },
+        error: null
+      }
+    });
+    expect(await send(blankProfile)).toEqual({ sent: false, reason: "no_sms_sender" });
+    const noFrom = harness({
+      settings: {
+        data: { telnyx_messaging_profile_id: PROFILE, telnyx_sms_from_e164: null },
+        error: null
+      }
+    });
+    expect(await send(noFrom)).toEqual({ sent: false, reason: "no_sms_sender" });
+    for (const h of [thrown, errored, missing, notObject, noProfile, blankProfile, noFrom]) {
+      expect(h.fetchImpl).not.toHaveBeenCalled();
+      expect(h.rpcs).not.toContain("voice_claim_ringout_owner_sms");
+    }
+  });
+
+  it("still texts when the lead name cannot be read, using the phone alone", async () => {
+    const cases: Array<QueryResult | "throw"> = [
+      "throw",
+      { data: null, error: { message: "contacts db" } },
+      { data: { display_name: "Thuy Le" }, error: null },
+      { data: [], error: null },
+      { data: [{ display_name: 12 }], error: null },
+      { data: [{ display_name: "   " }], error: null }
+    ];
+    for (const contact of cases) {
+      const h = harness({ contact });
+      const result = await send(h, args({ context: sessionContext() }));
+      expect(result).toEqual({ sent: true, reason: "sent" });
+      expect(sentText(h)).toBe(`AI follow-up call to ${LEAD}: rang out, no answer.`);
+    }
+    const noPhone = harness();
+    expect(await send(noPhone, args({ context: sessionContext(), leadE164: "  " }))).toEqual({
+      sent: true,
+      reason: "sent"
+    });
+    expect(sentText(noPhone)).toBe("AI follow-up call: rang out, no answer.");
+    expect(noPhone.contactFilters).toEqual([]);
+  });
+
+  it("keeps a spaced display name, trimmed", async () => {
+    const h = harness({ contact: { data: [{ display_name: "  Thuy Le  " }], error: null } });
+    expect(await send(h, args({ context: sessionContext() }))).toEqual({ sent: true, reason: "sent" });
+    expect(sentText(h)).toBe(NO_NOTE);
+  });
+
+  it("does not send when the claim fails or another delivery already owns it", async () => {
+    const thrown = harness({ claim: "throw" });
+    expect(await send(thrown)).toEqual({ sent: false, reason: "claim_failed" });
+    const errored = harness({ claim: "error" });
+    expect(await send(errored)).toEqual({ sent: false, reason: "claim_failed" });
+    const owned = harness({ alreadyClaimed: true });
+    expect(await send(owned)).toEqual({ sent: false, reason: "duplicate" });
+    for (const h of [thrown, errored, owned]) {
+      expect(h.fetchImpl).not.toHaveBeenCalled();
+      expect(h.inserts).toEqual([]);
+    }
+  });
+
+  it("releases the claim when Telnyx rejects or the send throws, so a later event can retry", async () => {
+    const rejected = harness({ fetchStatus: 500, fetchBody: "nope" });
+    expect(await send(rejected)).toEqual({ sent: false, reason: "send_failed" });
+    expect(rejected.rpcs).toContain("voice_release_ringout_owner_sms");
+    expect(rejected.inserts).toEqual([]);
+    const retry = await send(rejected);
+    expect(retry).toEqual({ sent: true, reason: "sent" });
+    expect(rejected.fetchImpl).toHaveBeenCalledTimes(2);
+
+    const releaseErr = harness({ fetchStatus: 422, fetchBody: "bad", release: "error" });
+    expect(await send(releaseErr)).toEqual({ sent: false, reason: "send_failed" });
+    expect(releaseErr.inserts).toEqual([]);
+
+    const threw = harness({ fetchThrow: true, release: "throw" });
+    expect(await send(threw)).toEqual({ sent: false, reason: "send_failed" });
+    expect(threw.inserts).toEqual([]);
+  });
+
+  it("still reports sent when the history row fails, and stores a null message id", async () => {
+    const logErr = harness({ log: { error: { message: "log db" } } });
+    expect(await send(logErr)).toEqual({ sent: true, reason: "sent" });
+    const logThrow = harness({ log: "throw" });
+    expect(await send(logThrow)).toEqual({ sent: true, reason: "sent" });
+
+    const bodies = ["not-json", "{}", "{\"data\":{}}", "{\"data\":{\"id\":\"\"}}"];
+    for (const fetchBody of bodies) {
+      const h = harness({ fetchBody });
+      expect(await send(h)).toEqual({ sent: true, reason: "sent" });
+      expect(h.inserts[0]?.telnyx_message_id).toBeNull();
+    }
+  });
+});
+
+describe("telnyx-voice-call-end unanswered hangup", () => {
+  it("sends the ring-out text from the unanswered branch only", () => {
+    const start = callEndSrc.indexOf("if (!answered) {");
+    const end = callEndSrc.indexOf('jsonOk("outbound_no_answer_released")');
+    expect(start).toBeGreaterThan(0);
+    expect(end).toBeGreaterThan(start);
+    const branch = callEndSrc.slice(start, end);
+    expect(branch).toContain("sendRingoutOwnerSms");
+    expect(branch).toContain("voice_release_reservation_on_answer_fail");
+    expect(callEndSrc.slice(end)).not.toContain("sendRingoutOwnerSms");
+    expect(callEndSrc.match(/sendRingoutOwnerSms/g)).toHaveLength(2);
+  });
+});
