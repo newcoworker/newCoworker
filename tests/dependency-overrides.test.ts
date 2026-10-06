@@ -190,6 +190,29 @@ describe("package.json overrides vs direct dependencies", () => {
     }
   });
 
+  it("keeps argparse on 2.x so mammoth cannot pull sprintf-js", () => {
+    // Dependabot alert #76: GHSA-hp3w-g68c-fv3c, sprintf-js <=1.1.3, and
+    // 1.1.3 is the newest release. mammoth@1.13.0 (the current release)
+    // depends on argparse ~1.0.3, which depends on sprintf-js ~1.0.2.
+    // argparse 2.0.1 has no sprintf-js. argparse 3 dropped the camelCase
+    // aliases bin/mammoth still calls, so the override stays on 2.x.
+    const versions = lockedVersions(join(ROOT, "package-lock.json"), "argparse");
+    expect(versions.length, "argparse must be in the root lockfile").toBeGreaterThan(0);
+    const behind: string[] = [];
+    for (const version of versions) {
+      const major = Number(version.split(".")[0]);
+      if (major !== 2 || !versionAtLeast(version, "2.0.1")) {
+        behind.push(`argparse@${version} is outside the 2.x line that drops sprintf-js`);
+      }
+    }
+    expect(behind, behind.join("\n")).toEqual([]);
+    const sprintf = lockedVersions(join(ROOT, "package-lock.json"), "sprintf-js");
+    expect(
+      sprintf,
+      `sprintf-js@${sprintf.join(", ")} is inside GHSA-hp3w-g68c-fv3c (<=1.1.3, no patched release)`
+    ).toEqual([]);
+  });
+
   it("resolves image-size to the GHSA-5p2g-fcmc-qvqq patched floor", () => {
     const lock = JSON.parse(readFileSync(join(ROOT, "package-lock.json"), "utf8")) as {
       packages?: Record<string, { version?: string }>;
