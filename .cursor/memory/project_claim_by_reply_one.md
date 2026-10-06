@@ -318,3 +318,13 @@ on the live path only.
 `ownerFallbackOutcome`, and `stampPostRouteAi` only once a post-route
 communication step is actually starting (after the quiet-hours return).
 Do not measure this window from `updated_at` again.
+
+**Rows already closed.** The engine change does not clear a claim that
+already landed. Summer Lolling (Oct 1) and Abbey Villamil (Sep 28) stayed
+owned by the claimer, with the weekly sleep still pending and the run
+`done`. `repair-late-claimed-followups.ts` requeues only when the action
+log is hand-back, then an AI call, then `lead claimed late`, and a sleep
+after the route step is still pending. It clears contact ownership only
+while that owner is still the claimer, and it deletes `__slept_<stepId>`
+for that sleep. Leaving the marker makes the planner no-op the wait and
+place the next call on the next tick.

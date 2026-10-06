@@ -1417,6 +1417,17 @@ route step for a case where it is not). `tried`/`offered_log` are left intact
 so nobody is re-offered a lead they already passed. Fleet-wide by default; all
 four affected runs were this tenant's. Idempotent.
 
+**Late-claim ladder repair (Oct 4 2026):** `repair-late-claimed-followups.ts`
+restarts a weekly ladder that a late `1` closed after the AI calls had
+already started. The fingerprint requires hand-back, then an AI call, then
+`lead claimed late`, plus a sleep still pending after the route step. A late
+claim with no call in between is left alone. Clears `contacts.owner_employee_id`
+only while it still names the claimer, deletes that sleep's `__slept_<id>`
+marker so the wait arms again (the planner no-ops when the marker is set),
+and requeues on that sleep. It does not rewind to the route step, so the
+team is not asked again. Fleet-wide. The two rows it was written for are
+this tenant's spoke-check runs. Idempotent.
+
 **Transcript repair (Aug 18 2026):** `repair-clobbered-ai-transcripts.ts`
 restores AI transcript rows that the forwarded-call record overwrote on a warm
 transfer (direction, model, and the stamped `summarized_at` that kept the call
