@@ -11,6 +11,10 @@ const { mockStripeCancel } = vi.hoisted(() => ({
   mockStripeCancel: vi.fn().mockResolvedValue({ id: "cancelled_sub", status: "canceled" })
 }));
 
+const { mockStripeSubscriptionUpdate } = vi.hoisted(() => ({
+  mockStripeSubscriptionUpdate: vi.fn().mockResolvedValue({ id: "sub_updated" })
+}));
+
 const { mockStripeScheduleRelease } = vi.hoisted(() => ({
   mockStripeScheduleRelease: vi.fn().mockResolvedValue({})
 }));
@@ -91,7 +95,11 @@ vi.mock("@/lib/stripe/client", () => ({
   ensureCommitmentSchedule: vi.fn(),
   verifyWebhook: vi.fn(),
   getStripe: vi.fn(() => ({
-    subscriptions: { retrieve: mockStripeRetrieve, cancel: mockStripeCancel },
+    subscriptions: {
+      retrieve: mockStripeRetrieve,
+      cancel: mockStripeCancel,
+      update: mockStripeSubscriptionUpdate
+    },
     subscriptionSchedules: { release: mockStripeScheduleRelease },
     checkout: { sessions: { list: mockCheckoutSessionsList } },
     refunds: { list: mockRefundsList },
@@ -270,6 +278,7 @@ import {
   terminatePrioritySupport
 } from "@/lib/billing/priority-support";
 import {
+  getLivePrioritySupportSubscription,
   markPrioritySupportSubscriptionCanceled,
   mirrorPrioritySupportSubscription
 } from "@/lib/db/priority-support";
@@ -301,6 +310,8 @@ describe("stripe webhook route", () => {
     });
     mockStripeCancel.mockClear();
     mockStripeCancel.mockResolvedValue({ id: "cancelled_sub", status: "canceled" });
+    mockStripeSubscriptionUpdate.mockClear();
+    mockStripeSubscriptionUpdate.mockResolvedValue({ id: "sub_updated" });
     mockStripeScheduleRelease.mockClear();
     mockStripeScheduleRelease.mockResolvedValue({});
     mockLoadLifecycleContext.mockReset();
@@ -2365,8 +2376,157 @@ describe("stripe webhook route", () => {
       expect.objectContaining({
         status: "active",
         billing_paused: true,
-        billing_pause_resumes_at: new Date(1790000000 * 1000).toISOString()
+        billing_pause_resumes_at: new Date(1790000000 * 1000).toISOString(),
+        billing_paused_at: expect.any(String)
       })
+    );
+    expect(mockVoiceBonusRpc).toHaveBeenCalledWith(
+      "freeze_billing_pause_entitlements",
+      expect.objectContaining({ p_business_id: "biz_paused" })
+    );
+  });
+
+  it("thaws bundled entitlements when Stripe auto-resumes collection", async () => {
+    vi.mocked(getSubscriptionByStripeSubscriptionId).mockResolvedValue({
+      id: "local_sub_resume",
+      business_id: "biz_resume",
+      status: "active",
+      billing_paused: true,
+      billing_paused_at: "2026-09-01T00:00:00.000Z",
+      stripe_subscription_id: "sub_resume"
+    } as never);
+    vi.mocked(getLivePrioritySupportSubscription).mockResolvedValueOnce({
+      stripe_subscription_id: "sub_priority_resume"
+    } as never);
+    mockStripeRetrieve.mockResolvedValueOnce({
+      id: "sub_priority_resume",
+      pause_collection: { behavior: "void" }
+    });
+    vi.mocked(verifyWebhook).mockReturnValue({
+      id: "evt_resume",
+      type: "customer.subscription.updated",
+      data: {
+        object: {
+          id: "sub_resume",
+          status: "active",
+          cancel_at_period_end: false,
+          pause_collection: null,
+          metadata: { businessId: "biz_resume" }
+        }
+      }
+    } as never);
+
+    expect((await POST(new Request("http://example.com/api/webhooks/stripe", {
+      method: "POST",
+      headers: { "stripe-signature": "sig" },
+      body: "{}"
+    }))).status).toBe(200);
+
+    expect(mockVoiceBonusRpc).toHaveBeenCalledWith(
+      "thaw_billing_pause_entitlements",
+      expect.objectContaining({
+        p_business_id: "biz_resume",
+        p_paused_at: "2026-09-01T00:00:00.000Z"
+      })
+    );
+    expect(mockStripeSubscriptionUpdate).toHaveBeenCalledWith("sub_priority_resume", {
+      pause_collection: null
+    });
+    expect(updateSubscription).toHaveBeenCalledWith(
+      "local_sub_resume",
+      expect.objectContaining({ billing_paused: false, billing_paused_at: null })
+    );
+  });
+
+  it("does not freeze again when a paused membership is updated and the add-on already matches", async () => {
+    vi.mocked(getSubscriptionByStripeSubscriptionId).mockResolvedValue({
+      id: "local_sub_stay",
+      business_id: "biz_stay",
+      status: "active",
+      billing_paused: true,
+      billing_paused_at: "2026-09-01T00:00:00.000Z",
+      stripe_subscription_id: "sub_stay"
+    } as never);
+    vi.mocked(getLivePrioritySupportSubscription).mockResolvedValueOnce({
+      stripe_subscription_id: "sub_priority_stay"
+    } as never);
+    mockStripeRetrieve.mockResolvedValueOnce({
+      id: "sub_priority_stay",
+      pause_collection: { behavior: "void", resumes_at: 1790000000 }
+    });
+    vi.mocked(verifyWebhook).mockReturnValue({
+      id: "evt_stay",
+      type: "customer.subscription.updated",
+      data: {
+        object: {
+          id: "sub_stay",
+          status: "active",
+          cancel_at_period_end: false,
+          pause_collection: { behavior: "void", resumes_at: 1790000000 },
+          metadata: { businessId: "biz_stay" },
+          items: { data: [{ current_period_start: 1700000000, current_period_end: 1702678400 }] }
+        }
+      }
+    } as never);
+
+    expect((await POST(new Request("http://example.com/api/webhooks/stripe", {
+      method: "POST",
+      headers: { "stripe-signature": "sig" },
+      body: "{}"
+    }))).status).toBe(200);
+
+    expect(mockVoiceBonusRpc).not.toHaveBeenCalledWith(
+      "freeze_billing_pause_entitlements",
+      expect.anything()
+    );
+    expect(mockStripeSubscriptionUpdate).not.toHaveBeenCalled();
+    expect(updateSubscription).toHaveBeenCalledWith(
+      "local_sub_stay",
+      expect.objectContaining({ billing_paused_at: "2026-09-01T00:00:00.000Z" })
+    );
+  });
+
+  it("thaws a paused membership when the subscription is deleted", async () => {
+    vi.mocked(getSubscriptionByStripeSubscriptionId).mockResolvedValue({
+      id: "local_sub_del",
+      business_id: "biz_del",
+      status: "active",
+      billing_paused: true,
+      billing_paused_at: "2026-09-01T00:00:00.000Z",
+      stripe_subscription_id: "sub_del",
+      cancel_at_period_end: false
+    } as never);
+    vi.mocked(getSubscription).mockResolvedValue({
+      id: "local_sub_del",
+      business_id: "biz_del",
+      status: "active",
+      stripe_subscription_id: "sub_del"
+    } as never);
+    vi.mocked(verifyWebhook).mockReturnValue({
+      id: "evt_del_paused",
+      type: "customer.subscription.deleted",
+      data: {
+        object: {
+          id: "sub_del",
+          status: "canceled",
+          metadata: { businessId: "biz_del" }
+        }
+      }
+    } as never);
+
+    expect((await POST(new Request("http://example.com/api/webhooks/stripe", {
+      method: "POST",
+      headers: { "stripe-signature": "sig" },
+      body: "{}"
+    }))).status).toBe(200);
+
+    expect(mockVoiceBonusRpc).toHaveBeenCalledWith(
+      "thaw_billing_pause_entitlements",
+      expect.objectContaining({ p_business_id: "biz_del" })
+    );
+    expect(updateSubscription).toHaveBeenCalledWith(
+      "local_sub_del",
+      expect.objectContaining({ billing_paused: false, billing_paused_at: null })
     );
   });
 
@@ -4173,6 +4333,85 @@ describe("stripe webhook route: priority support add-on", () => {
     );
     expect(orchestrateProvisioning).not.toHaveBeenCalled();
     expect(ensureCommitmentSchedule).not.toHaveBeenCalled();
+  });
+
+  it("pauses a priority-support subscription opened while membership billing is paused", async () => {
+    vi.mocked(getSubscription).mockResolvedValue({
+      id: "membership_row",
+      business_id: "biz_ps",
+      status: "active",
+      billing_paused: true,
+      billing_pause_resumes_at: null
+    } as never);
+    vi.mocked(getLivePrioritySupportSubscription).mockResolvedValueOnce({
+      stripe_subscription_id: "sub_priority"
+    } as never);
+    mockStripeRetrieve.mockResolvedValue({
+      id: "sub_priority",
+      pause_collection: null,
+      current_period_end: 1702678400
+    });
+    vi.mocked(verifyWebhook).mockReturnValue({
+      id: "evt_ps_checkout_paused",
+      type: "checkout.session.completed",
+      data: {
+        object: {
+          id: "cs_ps_paused",
+          mode: "subscription",
+          subscription: "sub_priority",
+          customer: "cus_1",
+          metadata: { checkoutKind: "priority_support", businessId: "biz_ps" }
+        }
+      }
+    } as never);
+
+    expect((await POST(new Request("http://example.com/api/webhooks/stripe", {
+      method: "POST",
+      headers: { "stripe-signature": "sig" },
+      body: "{}"
+    }))).status).toBe(200);
+
+    expect(mockStripeSubscriptionUpdate).toHaveBeenCalledWith("sub_priority", {
+      pause_collection: { behavior: "void" }
+    });
+  });
+
+  it("asks Stripe to retry when a priority-support checkout cannot be paused", async () => {
+    vi.mocked(getSubscription).mockResolvedValue({
+      id: "membership_row",
+      business_id: "biz_ps",
+      status: "active",
+      billing_paused: true,
+      billing_pause_resumes_at: null
+    } as never);
+    vi.mocked(getLivePrioritySupportSubscription).mockResolvedValueOnce({
+      stripe_subscription_id: "sub_priority"
+    } as never);
+    mockStripeRetrieve.mockResolvedValue({
+      id: "sub_priority",
+      pause_collection: null
+    });
+    mockStripeSubscriptionUpdate.mockRejectedValueOnce(new Error("stripe down"));
+    vi.mocked(verifyWebhook).mockReturnValue({
+      id: "evt_ps_checkout_pause_fail",
+      type: "checkout.session.completed",
+      data: {
+        object: {
+          id: "cs_ps_pause_fail",
+          mode: "subscription",
+          subscription: "sub_priority",
+          customer: "cus_1",
+          metadata: { checkoutKind: "priority_support", businessId: "biz_ps" }
+        }
+      }
+    } as never);
+
+    expect((await POST(new Request("http://localhost/api/webhooks/stripe", {
+      method: "POST",
+      headers: { "stripe-signature": "sig" },
+      body: "{}"
+    }))).status).toBe(500);
+    expect(recordPrioritySupportCheckout).toHaveBeenCalled();
   });
 
   it("still records the add-on when the subscription retrieve fails", async () => {

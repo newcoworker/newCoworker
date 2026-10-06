@@ -44,6 +44,7 @@ export type PrioritySupportFailure =
   | "not_purchasable_for_tier"
   | "already_subscribed"
   | "no_active_membership"
+  | "membership_billing_paused"
   | "not_subscribed";
 
 export type PrioritySupportResult<T> =
@@ -111,10 +112,23 @@ export async function startPrioritySupport(
   }
 
   const live = await getLiveRow(params.businessId);
-  if (live) {
+  if (live && !live.cancel_at_period_end) {
     // Already renewing: nothing to do, and a second subscription would be
     // double-billing (the partial unique index would reject it anyway).
-    if (!live.cancel_at_period_end) return { ok: false, reason: "already_subscribed" };
+    return { ok: false, reason: "already_subscribed" };
+  }
+
+  const membership = await getSubscriptionRow(params.businessId);
+  if (!membership || membership.status !== "active") {
+    return { ok: false, reason: "no_active_membership" };
+  }
+  // A billing pause voids every subscription charge. Opening or restarting
+  // this add-on would schedule the next $400 invoice.
+  if (membership.billing_paused) {
+    return { ok: false, reason: "membership_billing_paused" };
+  }
+
+  if (live) {
     // Winding down but still inside the paid period: resume in place.
     await resumeSubscription(live.stripe_subscription_id);
     await mirror(live.stripe_subscription_id, {
@@ -123,11 +137,6 @@ export async function startPrioritySupport(
       cancelAtPeriodEnd: false
     });
     return { ok: true, value: { kind: "resumed" } };
-  }
-
-  const membership = await getSubscriptionRow(params.businessId);
-  if (!membership || membership.status !== "active") {
-    return { ok: false, reason: "no_active_membership" };
   }
 
   const session = await createCheckout({
