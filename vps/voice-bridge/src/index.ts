@@ -50,7 +50,7 @@ import {
 } from "./language-prefs.js";
 import { isBridgeToolEnabled } from "./tool-settings.js";
 import { loadVoiceBookingLine } from "./booking-context.js";
-import { loadVoiceSalesModePrompt } from "./sales-mode-context.js";
+import { loadVoiceSalesModePrompt, prewarmVoiceSalesMode } from "./sales-mode-context.js";
 import type { TranscriptAdapter } from "./voice-transcript.js";
 import { startIdleHeartbeatLoop, writeHeartbeat } from "./heartbeat.js";
 import {
@@ -1108,6 +1108,13 @@ function main(): void {
   // so we don't lose health visibility for those edge configurations.
   if (BUSINESS_ID) {
     startIdleHeartbeatLoop(supabase, BUSINESS_ID);
+    // Warm both sales-mode surfaces before the first call. Fire and forget:
+    // a cold miss still fetches during call setup, and a hit skips that hop.
+    prewarmVoiceSalesMode({
+      appBaseUrl: process.env.APP_BASE_URL,
+      gatewayToken: process.env.ROWBOAT_GATEWAY_TOKEN,
+      businessId: BUSINESS_ID
+    });
   }
 
   const server = createServer((_req, res) => {
@@ -2249,7 +2256,8 @@ function main(): void {
           // Sales mode is off for every tenant except the ones who turned it
           // on. The platform returns null in that case. Staff callers skip
           // it: this is a customer conversation, not the owner assistant.
-          // Fail-open, same as the booking line.
+          // Fail-open, same as the booking line. A fresh cache hit resolves
+          // without a network hop. A cold miss still waits on this fetch.
           let salesModeNote: string | undefined;
           if (!callerIsStaff) {
             const salesSurface =
