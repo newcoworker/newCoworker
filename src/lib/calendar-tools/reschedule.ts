@@ -59,7 +59,7 @@ import { logger } from "@/lib/logger";
  * first one standing.
  *
  * Provider coverage:
- *   - Google + Microsoft (Nango proxy): PATCH/DELETE the real event.
+ *   - Google + Microsoft (workspace proxy): PATCH/DELETE the real event.
  *   - Vagaro: PUT/DELETE the appointment on the merchant's book. Resolution
  *     is ledger-only, Vagaro bookings stamp their appointment id into the
  *     dedupe ledger at booking time, and the v1 client has no

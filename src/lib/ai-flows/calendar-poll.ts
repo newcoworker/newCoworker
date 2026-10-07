@@ -7,7 +7,7 @@
  * the business's connected calendar account (resolved exactly like the
  * calendar tools, no connectionId lives in the trigger), evaluates the
  * flow's conditions over the event text, and enqueues a queued ai_flow_run
- * per match. Google/Microsoft calendars poll through the Nango fetchers
+ * per match. Google/Microsoft calendars poll through the workspace fetchers
  * below; Calendly connections poll through the dedicated fetcher in
  * calendly-poll.ts (scheduled events + invitee enrichment, Calendly-only
  * tenants like KYP Ads previously had NO working calendar triggers), and
@@ -1042,7 +1042,7 @@ export async function pollCalendarTriggers(
       const conn = await resolveCalendarConnection(businessId);
       // CalDAV connections have no pollable calendar, not connected for
       // triggers. Calendly, Vagaro and Acuity ARE pollable (dedicated
-      // fetchers below); Google/Microsoft use the Nango fetchers.
+      // fetchers below); Google/Microsoft use the workspace fetchers.
       if (
         !conn ||
         (conn.provider !== "calendly" &&

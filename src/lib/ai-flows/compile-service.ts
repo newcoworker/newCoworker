@@ -46,6 +46,7 @@ import { documentEligibleFor } from "@/lib/documents/core";
 import { listBusinessAgents, type BusinessAgentRow } from "@/lib/agents/db";
 import { connectionEmail } from "@/lib/email/mailbox-options";
 import { isEmailProviderConfigKey } from "@/lib/voice-tools/connections";
+import { isDeadNangoWorkspaceTransport } from "@/lib/workspace/dead-nango";
 import { validateRunAgentSteps } from "@/lib/ai-flows/agent-steps";
 import {
   AiFlowValidationError,
@@ -199,7 +200,12 @@ async function loadCompileMailboxes(
   try {
     const conns = await fetchConnections(businessId);
     return conns
-      .filter((c) => c.is_active === true && isEmailProviderConfigKey(c.provider_config_key))
+      .filter(
+        (c) =>
+          c.is_active === true &&
+          isEmailProviderConfigKey(c.provider_config_key) &&
+          !isDeadNangoWorkspaceTransport(c.transport)
+      )
       .map((c) => {
         const email = connectionEmail(c.metadata);
         return {

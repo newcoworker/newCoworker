@@ -27,10 +27,6 @@ import { z } from "zod";
 import { requireAdmin, findAuthUserIdByEmail, authUserExistsByEmail } from "@/lib/auth";
 import { successResponse, errorResponse, handleRouteError } from "@/lib/api-response";
 import { deleteBusiness, listBusinesses } from "@/lib/db/businesses";
-import {
-  revokeNangoConnectionRows,
-  snapshotNangoConnectionLinks
-} from "@/lib/nango/cleanup";
 import { listBusinessIdsWithStripeLinkedSubscription } from "@/lib/db/subscriptions";
 import { deleteBusinessMembersByEmail } from "@/lib/db/business-members";
 import { revokePushSubscriptionsForAccount } from "@/lib/push/db";
@@ -135,14 +131,9 @@ export async function DELETE(request: Request) {
     // still exists and re-running this same DELETE finishes the job. The
     // opposite order would strand a half-deleted account behind a dead login.
     for (const businessId of businessIds) {
-      // Snapshot the Nango connections BEFORE the row delete (the cascade
-      // removes the rows) but revoke them AFTER it commits, a failed
-      // delete must leave the tenant fully intact, never active with dead
-      // integrations. Nango's side would otherwise outlive the tenant and
-      // burn account-wide quota forever.
-      const nangoSnapshot = await snapshotNangoConnectionLinks(businessId);
+      // The business-row delete cascades workspace connections. A stray
+      // nango-transport row has no remote grant to revoke.
       await deleteBusiness(businessId);
-      await revokeNangoConnectionRows(businessId, nangoSnapshot);
     }
     const membershipsRemoved = await deleteBusinessMembersByEmail(email);
 

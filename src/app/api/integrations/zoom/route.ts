@@ -1,6 +1,6 @@
 /**
  * Owner-facing management for the business's DIRECT Zoom connection
- * (first-party OAuth, the Nango-free path, mirroring
+ * (first-party OAuth, mirroring
  * /api/integrations/calendly).
  *
  *   GET    ?businessId=…       → connection state (masked; no token material)

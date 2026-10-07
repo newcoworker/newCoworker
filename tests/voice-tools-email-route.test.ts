@@ -99,7 +99,7 @@ describe("POST /api/voice/tools/email", () => {
     expect(workspaceProxyForBusiness).not.toHaveBeenCalled();
   });
 
-  it("returns email_not_connected when no Nango connection exists (per require_nango product rule)", async () => {
+  it("returns email_not_connected when no usable mailbox connection exists", async () => {
     vi.mocked(resolveEmailConnection).mockResolvedValue(null);
     const res = await POST(
       makeRequest({

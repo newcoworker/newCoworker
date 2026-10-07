@@ -62,7 +62,6 @@ const LIVE_CREDENTIAL_ENV_VARS = [
   // App-layer secret envelope (flips encrypt-vs-plaintext code paths)
   "SECRETS_ENCRYPTION_KEY",
   // Workspace OAuth / third-party apps
-  "NANGO_SECRET_KEY",
   "MICROSOFT_CLIENT_ID",
   "MICROSOFT_CLIENT_SECRET",
   "SLACK_CLIENT_SECRET",

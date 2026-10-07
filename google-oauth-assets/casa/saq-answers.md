@@ -33,6 +33,12 @@ code. Record drift here so the next reassessment does not copy a stale comment.
   `script-src` (Report-Only only). The report-only policy allows
   `https://connect.facebook.net` on `script-src` and `connect-src`, and
   `https://www.facebook.com` on `connect-src` and `img-src`.
+- **#1, 2026-10-07.** The submitted comment lists the old OAuth broker as a
+  trust boundary. The product no longer calls it. Google and Microsoft
+  workspace tokens are held on our rows. Reassessment must not copy that
+  broker into the boundary list. The Google OAuth client may still list
+  `https://api.nango.dev/oauth/callback` until the June 2027 recert, because
+  removing it changes authorized domains. That URI is not a live callback.
 
 ## The five No answers, and why they were accepted
 

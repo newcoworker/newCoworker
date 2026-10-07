@@ -103,10 +103,10 @@ function connectionPrimaryLabel(
  * The connected-accounts list, with per-row disconnect and the shared cap copy.
  *
  * Shared by the Google and Microsoft 365 tiles. The connect button lives on
- * each page (first-party OAuth). A row still on the Nango transport is listed
- * here the same way: Remove calls DELETE /api/integrations/workspace, which
- * revokes a nango-transport grant, and the page's connect button reconnects
- * that row in place.
+ * each page (first-party OAuth). A leftover nango-transport row is listed
+ * here the same way so the owner can Remove it. Remove deletes the database
+ * row. A nango row has nothing to revoke remotely. Connect flips a matching
+ * row to direct in place.
  */
 export function WorkspaceConnectionList({
   businessId,

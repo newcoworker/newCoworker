@@ -1,7 +1,7 @@
 /**
  * Calendar MCP tools, thin adapters over the shared calendar core in
  * src/lib/calendar-tools/handlers.ts (the same code path the voice bridge
- * and Rowboat tool webhook use), so provider resolution (Vagaro > Acuity > Nango
+ * and Rowboat tool webhook use), so provider resolution (Vagaro > Acuity >
  * Google/Microsoft > Calendly > CalDAV) and booking semantics come free.
  */
 

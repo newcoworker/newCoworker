@@ -1,5 +1,5 @@
 /**
- * First-party Zoom OAuth (authorization-code flow), the Nango-free primary
+ * First-party Zoom OAuth (authorization-code flow), the primary
  * path for Zoom. This module owns everything that talks to zoom.us/oauth:
  *
  *   - the signed `state` parameter binding an authorize redirect to a

@@ -24,14 +24,9 @@ export type TierLimits = {
   /**
    * Max simultaneous workspace connections (Gmail / Outlook / etc.), counted
    * as ONE shared pool across the Google and Microsoft 365 tiles on
-   * /dashboard/integrations, and across BOTH transports: first-party
-   * (direct) rows and any Nango-brokered row still on file. The dashboard
-   * no longer starts new Nango connections. Since Google and Outlook went
-   * first-party (Aug 2026), this is a product tier benefit rather than a
-   * vendor quota: each connection costs email and calendar polling cycles,
-   * and a remaining Nango row still draws from the shared account-wide
-   * Nango pool (src/lib/nango/account-usage.ts).
-   * Infinity = unlimited (enterprise).
+   * /dashboard/integrations. A stray transport = 'nango' row still occupies
+   * a seat until it is removed. Each connection costs email and calendar
+   * polling cycles. Infinity = unlimited (enterprise).
    */
   workspaceConnectionsMax: number;
 };

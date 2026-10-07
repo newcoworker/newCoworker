@@ -2,7 +2,7 @@
  * Internal endpoint that runs one calendar trigger poll.
  *
  * Kicked ~1/min by the ai-flow-worker Edge Function's cron tick (the worker
- * can't poll calendars itself, the Nango client + connection verification
+ * can't poll calendars itself: mailbox tokens and connection verification
  * live in this Next.js runtime), exactly like /api/internal/aiflow-email-poll.
  * Reads recently-created and soon-starting events for every calendar watched
  * by an enabled calendar-triggered flow and enqueues matching ai_flow_runs;

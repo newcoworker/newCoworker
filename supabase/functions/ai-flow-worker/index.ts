@@ -4137,7 +4137,7 @@ function isEmptyVarValue(v: unknown): boolean {
 /**
  * email_extract: read the best-matching recent inbound message from a connected
  * mailbox (via the gateway-guarded /api/internal/aiflow-email-fetch, the worker
- * can't reach Nango) and run the SAME Gemini extraction over it as extract_text.
+ * holds no mailbox tokens) and run the SAME Gemini extraction over it as extract_text.
  * Used as a FALLBACK source for lead details (e.g. HomeLight's "Client Details"
  * email) when a portal browse_extract was delayed/empty: with `fillOnlyEmpty`,
  * it only writes a field whose var is still empty/"none", so the browse wins.
@@ -7466,7 +7466,7 @@ async function ensureMailboxIdentity(
  *
  * `fromConnectionId` path: the owner chose "send as me", the worker calls the
  * app's gateway-guarded /api/aiflows/send-owner-email, which sends through the
- * owner's connected Gmail/Outlook via Nango (plain text only). A 200 ok:false
+ * owner's connected Gmail/Outlook (plain text only). A 200 ok:false
  * means the connection is missing/wrong, a permanent setup error; transport /
  * 5xx failures throw so the run retries.
  */
@@ -12814,7 +12814,7 @@ async function enqueueDueOutboundCalls(
 
 /**
  * Email + calendar triggers: the mailbox/calendar polling needs the app's
- * Nango credentials, so the actual work lives in the Next.js
+ * mailbox tokens, so the actual work lives in the Next.js
  * /api/internal/aiflow-email-poll and /api/internal/aiflow-calendar-poll
  * routes (cron-secret authed, same contract as this worker's own auth); this
  * just kicks one of them once per tick. The routes are cheap no-ops when no

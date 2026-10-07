@@ -48,7 +48,6 @@
   "homepage": "https://github.com/newcoworker/newCoworker#readme",
   "dependencies": {
     "@modelcontextprotocol/server": "^2.3.0",
-    "@nangohq/node": "^0.71.12",
     "@supabase/ssr": "^0.12.7",
     "@supabase/supabase-js": "^2.117.2",
     "@tailwindcss/postcss": "^4.3.3",
@@ -86,7 +85,6 @@
     "@types/web-push": "^3.6.4",
     "@vitest/coverage-v8": "^5.0.3",
     "@vitest/ui": "^5.0.3",
-    "axios": "^1.20.0",
     "eslint": "^9.39.5",
     "eslint-config-next": "^16.3.8",
     "globals": "17.13.0",
@@ -109,7 +107,6 @@
   "overrides": {
     "@hono/node-server": "^2.0.5",
     "argparse": "^2.0.1",
-    "axios": "$axios",
     "fast-uri": "^3.1.5",
     "image-size": "^2.0.4",
     "ip-address": "^10.7.2",

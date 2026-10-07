@@ -7,7 +7,7 @@
  * This module is the only reader/writer of `vps_gateway_tokens` from app code.
  *
  * The token is used two ways by the VPS:
- *   1. Bearer auth on VPS -> app calls (voice tools, nango proxy, custom
+ *   1. Bearer auth on VPS -> app calls (voice tools, workspace proxy, custom
  *      credentials/call, aiflows, provisioning progress), resolved here via
  *      the sha256 index (`resolveGatewayTokenBinding`).
  *   2. The HMAC secret Rowboat signs its tool-call JWT with, AND the API key

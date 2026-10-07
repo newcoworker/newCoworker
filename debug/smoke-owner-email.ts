@@ -7,7 +7,7 @@
  * route (a missing exemption 403s every worker send with
  * "CSRF validation failed" while a browser-shaped test still passes).
  *
- * Sends a REAL email from the owner's Nango-connected mailbox (Google /
+ * Sends a REAL email from the owner's connected mailbox (Google /
  * Microsoft Graph) to the given address.
  *
  * Usage:

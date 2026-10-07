@@ -33,7 +33,7 @@ const connRow = (id: string, providerConfigKey: string): WorkspaceOAuthConnectio
   provider_config_key: providerConfigKey,
   connection_id: `nango-${id}`,
   metadata: {},
-  transport: "nango",
+  transport: "direct",
   is_active: true,
   oauth_scope: null,
   needs_reauth: false,
@@ -157,6 +157,19 @@ describe("validateMailboxConnectionSteps", () => {
     );
     expect(issues).toEqual([]);
     expect(fetchConnections).toHaveBeenCalledWith(BIZ);
+  });
+
+  it("flags an ACTIVE nango-transport mailbox as no longer connected", async () => {
+    const fetchConnections = vi.fn(async () => [
+      { ...connRow(CONN_OUTLOOK, "outlook"), transport: "nango" as const, is_active: true }
+    ]);
+    const issues = await validateMailboxConnectionSteps(
+      BIZ,
+      def([emailStep({ fromConnectionId: CONN_OUTLOOK })]),
+      { fetchConnections }
+    );
+    expect(issues).toHaveLength(1);
+    expect(issues[0]).toContain("no longer connected");
   });
 
   it("flags a binding whose connection does not exist for the business", async () => {

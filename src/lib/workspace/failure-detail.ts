@@ -2,10 +2,10 @@
  * Turning a failed workspace provider call into the fields an operator needs.
  *
  * Every Gmail / Calendar / Microsoft Graph call goes through `./proxy.ts`, and
- * a rejection from it arrives in one of three shapes: an axios error from the
- * Nango branch, a `DirectTransportError` from the first-party branch (built to
- * be duck-compatible with axios, see `./direct-transport.ts`), or a
- * `DirectTransportUnreachable` that carries no HTTP response at all. All three
+ * a rejection from it arrives in one of two shapes: a `DirectTransportError`
+ * (built with `.response.status` and `.response.data`, see
+ * `./direct-transport.ts`), or a `DirectTransportUnreachable` that carries no
+ * HTTP response at all. Both
  * end up in some caller's catch block as a bare `unknown`, and what gets
  * written to `system_logs` there decides whether the row is diagnosable later.
  *

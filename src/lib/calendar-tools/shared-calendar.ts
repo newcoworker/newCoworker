@@ -2,7 +2,7 @@
  * Dedicated "NewCoworker" calendar on the owner's connected account.
  *
  * Bookings move off the owner's primary calendar into a calendar the whole
- * team can see, created lazily via the existing Nango proxy (no new auth),
+ * team can see, created lazily via the workspace proxy (no new auth),
  * with its id persisted in workspace_oauth_connections.metadata:
  *
  * The HOST is resolved independently of who takes the bookings
@@ -127,7 +127,7 @@ export async function getSharedCalendar(businessId: string): Promise<SharedCalen
 /**
  * Get-or-create the shared calendar. Called on first booking and from the
  * Employees page share action. Null on any failure, callers fall back to
- * the primary calendar so a Nango hiccup can't block a live booking.
+ * the primary calendar so a provider hiccup can't block a live booking.
  */
 export async function ensureSharedCalendar(
   businessId: string

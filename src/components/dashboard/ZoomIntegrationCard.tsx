@@ -9,9 +9,8 @@
  * connected, the coworker can create Zoom meetings for booked appointments
  * and text/email customers the join link.
  *
- * Legacy note: Zoom links made through the old Nango workspace flow keep
- * working via the resolver fallback, but every NEW connection comes through
- * this card.
+ * Every connection comes through this card. The old broker path for Zoom
+ * was removed in Aug 2026 and is not a fallback.
  *
  * API contract (/api/integrations/zoom):
  *   GET    ?businessId=…           (state, masked)

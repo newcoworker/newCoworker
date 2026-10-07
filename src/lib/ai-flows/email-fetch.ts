@@ -7,7 +7,7 @@
  * lead details out of an alert email mid-run (e.g. HomeLight's "Client Details"
  * email when the portal contact card is delayed).
  *
- * The ai-flow-worker (Deno) can't reach Nango, so it calls the gateway-guarded
+ * The ai-flow-worker (Deno) holds no mailbox tokens, so it calls the gateway-guarded
  * /api/internal/aiflow-email-fetch route, which invokes this. Matching: the most
  * recent inbox message (within `lookbackMinutes`) whose sender contains
  * `fromContains` AND whose subject+body contains EVERY `bodyContains` term (all

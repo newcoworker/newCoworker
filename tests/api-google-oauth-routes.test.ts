@@ -27,8 +27,8 @@ vi.mock("@/lib/db/workspace-oauth-connections", () => ({
   flipWorkspaceConnectionToDirect: vi.fn(),
   deleteWorkspaceOAuthConnection: vi.fn()
 }));
-vi.mock("@/lib/nango/connection-cap", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/lib/nango/connection-cap")>()),
+vi.mock("@/lib/workspace/connection-cap", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/workspace/connection-cap")>()),
   resolveWorkspaceConnectionCapState: vi.fn(),
   assertWorkspaceConnectionAllowed: vi.fn(),
   settleWorkspaceConnectionInsert: vi.fn()
@@ -39,7 +39,7 @@ vi.mock("@/lib/google/oauth", async (importOriginal) => ({
   fetchGoogleIdentity: vi.fn(),
   revokeGoogleToken: vi.fn()
 }));
-vi.mock("@/lib/nango/account-identity", () => ({
+vi.mock("@/lib/workspace/account-identity", () => ({
   fetchWorkspaceAccountIdentity: vi.fn()
 }));
 
@@ -57,14 +57,14 @@ import {
   resolveWorkspaceConnectionCapState,
   settleWorkspaceConnectionInsert,
   WorkspaceConnectionCapError
-} from "@/lib/nango/connection-cap";
+} from "@/lib/workspace/connection-cap";
 import {
   createGoogleOAuthState,
   exchangeGoogleAuthCode,
   fetchGoogleIdentity,
   revokeGoogleToken
 } from "@/lib/google/oauth";
-import { fetchWorkspaceAccountIdentity } from "@/lib/nango/account-identity";
+import { fetchWorkspaceAccountIdentity } from "@/lib/workspace/account-identity";
 import { findReconnectTarget, GOOGLE_KEYS } from "@/lib/workspace/reconnect";
 import type { WorkspaceOAuthConnectionRow } from "@/lib/db/workspace-oauth-connections";
 
@@ -287,12 +287,10 @@ describe("google callback route", () => {
     expect(args.metadata.connected_via).toBe("google_oauth");
   });
 
-  it("records the Nango connection it replaced, so rollback stays possible", async () => {
-    // The flip overwrites connection_id with a synthetic direct:<uuid>, so this
-    // is the ONLY remaining pointer to the Nango grant, which is left alive.
-    // debug/nango-audit.ts reads it to tell a deliberately-retained rollback
-    // grant from a genuine orphan; without it the audit offers to delete the one
-    // thing that makes this reversible.
+  it("records the nango connection id it replaced as a historical pointer", async () => {
+    // The flip overwrites connection_id with a synthetic direct:<uuid>.
+    // There is no remote grant left to roll back to. The metadata key is a
+    // historical pointer, not a live credential.
     vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([nangoRow()] as never);
 
     await CALLBACK(callbackRequest());
@@ -305,9 +303,8 @@ describe("google callback route", () => {
     expect(args.metadata.migrated_at).toEqual(expect.any(String));
   });
 
-  it("does not claim a rollback pointer when the row was already first-party", async () => {
-    // Re-consenting an already-direct row has no Nango grant behind it, and a
-    // stale pointer would make the audit protect a seat that no longer exists.
+  it("does not write a nango pointer when the row was already direct", async () => {
+    // Re-consenting an already-direct row has no leftover nango id behind it.
     vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
       nangoRow({ transport: "direct", connection_id: "direct:old" })
     ] as never);

@@ -3,7 +3,7 @@
 /**
  * Direct Calendly connection card for /dashboard/integrations.
  *
- * The zero-setup sibling of the Nango OAuth path: paste a Personal Access
+ * The zero-setup Calendly path: paste a Personal Access
  * Token (Calendly → Integrations & apps → API & webhooks) and the server
  * verifies it end-to-end before storing anything, keeping the connected
  * account's name/email for display.

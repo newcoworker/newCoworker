@@ -1,12 +1,11 @@
 /**
- * Resolve the ACTUAL provider account behind a Nango workspace connection.
+ * Resolve the ACTUAL provider account behind a workspace connection.
  *
- * The Connect UI only knows our `end_user` (the dashboard login that started
- * the session), it never learns which Google/Microsoft account the owner
- * picked on the consent screen. Labeling connections with `end_user.email`
- * therefore shows the same login address for every account (and the wrong
- * From address in the email log). This module asks the provider itself, via
- * the workspace proxy, "whose account is this token for?".
+ * The consent screen is where the owner picks which Google or Microsoft
+ * account to grant. Labeling the row with the dashboard login therefore
+ * shows the same address for every account (and the wrong From address in
+ * the email log). This module asks the provider itself, via the workspace
+ * proxy, "whose account is this token for?".
  *
  * Best-effort by design: a failed lookup returns nulls and the connect flow
  * proceeds with the provider-name fallback label, it must never block a
@@ -14,7 +13,7 @@
  */
 
 import { workspaceProxyForBusiness } from "@/lib/workspace/proxy";
-import { nangoProxyForBusiness, type NangoWorkspaceLink } from "./workspace";
+import type { WorkspaceLink } from "@/lib/workspace/types";
 
 export type ProviderAccountIdentity = {
   email: string | null;
@@ -65,7 +64,7 @@ function extractGraphMe(data: unknown): ProviderAccountIdentity | null {
   const email = nonEmpty(o.mail) ?? nonEmpty(o.userPrincipalName);
   const displayName = nonEmpty(o.displayName);
   // An id alone is a FAILED probe, never an identity. Success here feeds the
-  // complete route's wholesale identity replace, so counting a nameless
+  // reconnect's wholesale identity replace, so counting a nameless
   // payload as success would wipe the stored email off a live row on
   // re-complete. The id only ENRICHES a probe that resolved a name.
   if (!email && !displayName) return null;
@@ -127,9 +126,8 @@ export type IdentityProxyFn = (endpoint: string) => Promise<{ data: unknown } | 
 
 /**
  * Run the identity probes for a provider key through an arbitrary proxy
- * transport. Split from `fetchProviderAccountIdentity` so operator scripts
- * (which build their own Nango client rather than importing the Next-coupled
- * business proxy) reuse the exact same probe order and extraction.
+ * function. The connect callbacks pass the workspace proxy; tests pass a
+ * stub. The probe order and extraction stay in one place.
  */
 export async function probeProviderAccountIdentity(
   providerConfigKey: string,
@@ -150,42 +148,16 @@ export async function probeProviderAccountIdentity(
 }
 
 /**
- * Ask the provider (through the Nango proxy, which re-verifies the link
- * belongs to the business) for the connected account's email/display name.
- * Returns nulls when the provider is unknown or every probe fails.
- */
-export async function fetchProviderAccountIdentity(
-  businessId: string,
-  link: NangoWorkspaceLink
-): Promise<ProviderAccountIdentity> {
-  return probeProviderAccountIdentity(link.providerConfigKey, (endpoint) =>
-    nangoProxyForBusiness(businessId, link, { endpoint, method: "GET" })
-  );
-}
-
-/**
- * The same identity probe, over whichever transport actually serves the row.
+ * Ask the provider, through the workspace proxy, whose account this grant is.
  *
- * `fetchProviderAccountIdentity` above goes through `nangoProxyForBusiness`
- * specifically, so it can only ever succeed for a Nango row. That was fine while
- * Nango brokered everything; it is not now. The Google integration was deleted
- * from Nango on 2026-08-13, so a probe of a GOOGLE row through that path can
- * only fail.
- *
- * That is reachable, not theoretical. KYP Ads' Google row carries only
- * `end_user_email`, which makes it "unlabeled" to
- * `findReconnectTarget`; a reconnect there takes the verify branch, and a failed
- * probe resolves to "new". So the owner would get a DUPLICATE row instead of
- * their existing one being adopted, quietly consuming a connection seat.
- *
- * Routing through `workspaceProxyForBusiness` fixes it for both transports at
- * once, because that seam dispatches on the row's own `transport` column. The
- * per-provider probe list is shared and unchanged: what the endpoints are does
- * not depend on who carries the request.
+ * The proxy re-verifies the link belongs to the business and only serves a
+ * direct row. A leftover `transport = 'nango'` row comes back as null from
+ * the proxy, and this probe then returns nulls rather than failing the
+ * connect. Returns nulls when the provider is unknown or every probe fails.
  */
 export async function fetchWorkspaceAccountIdentity(
   businessId: string,
-  link: NangoWorkspaceLink
+  link: WorkspaceLink
 ): Promise<ProviderAccountIdentity> {
   return probeProviderAccountIdentity(link.providerConfigKey, (endpoint) =>
     workspaceProxyForBusiness(businessId, link, { endpoint, method: "GET" })
@@ -209,41 +181,3 @@ export function providerAccountMetadata(
   return meta;
 }
 
-export type NangoIdentityPatchBody = {
-  end_user: { id: string; email?: string; display_name?: string };
-  tags: Record<string, string>;
-};
-
-/**
- * Body for `nango.patchConnection` that makes NANGO's own dashboard show the
- * real provider account instead of the dashboard login that started the
- * session. Nango's connections list displays the `end_user_email` /
- * `end_user_display_name` tags; the legacy `end_user` object is kept in sync
- * (same `id` = businessId, which our complete/verify path reads). Returns
- * null when the probe resolved nothing, leave Nango's record untouched.
- *
- * Note: Nango replaces the whole tag object on patch. Every tag we ever set
- * is included here, so the replace is complete, not lossy.
- */
-export function nangoIdentityPatchBody(
-  businessId: string,
-  identity: ProviderAccountIdentity
-): NangoIdentityPatchBody | null {
-  // Null display name here means the whole identity is empty (email doubles
-  // as the display name when the probe resolved no name).
-  const displayName = identity.displayName ?? identity.email;
-  if (!displayName) return null;
-  const tags: Record<string, string> = {
-    end_user_id: businessId,
-    end_user_display_name: displayName
-  };
-  if (identity.email) tags.end_user_email = identity.email;
-  return {
-    end_user: {
-      id: businessId,
-      display_name: displayName,
-      ...(identity.email ? { email: identity.email } : {})
-    },
-    tags
-  };
-}

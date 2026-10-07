@@ -5,7 +5,7 @@
  * apply, no MFA, so Google's Trust and Safety reviewers hit zero
  * authentication blockers) plus a "Google Review Sandbox (internal)" business
  * owned by that email, so the reviewer's login lands on a real dashboard with
- * the Integrations page and the Google (Nango) connect flow.
+ * the Integrations page and the first-party Google connect flow.
  *
  * NOT created here (manual, once): the reviewer connects THEIR OWN Google
  * account on the sandbox (Dashboard -> Integrations -> Connect Google); that

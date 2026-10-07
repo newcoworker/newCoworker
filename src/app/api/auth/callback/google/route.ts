@@ -26,16 +26,14 @@
  * PROBE BEFORE WRITE, as in the Microsoft callback: the userinfo call happens
  * before any DB write, so by the time anything is written we already know
  * whether this is a reconnect of a live seat (no new seat), a revival of a
- * deactivated row (a new seat), or a genuinely new account. That is
- * what lets this route skip the tentative-row dance the Nango complete route
- * performs, which exists only because Nango's identity probe needs the row to
- * exist first.
+ * deactivated row (a new seat), or a genuinely new account. That is what lets
+ * this route skip the old tentative-row dance. That dance existed only because
+ * the broker's identity probe needed the row to exist first.
  *
- * RECONNECT IS CROSS-TRANSPORT, and that is the point. An owner whose Gmail is
- * still on Nango who connects here gets their EXISTING row flipped to `direct`
- * in place, same row id. Every AiFlow mailbox binding, email trigger, and
- * shared-calendar id survives, and each reconnect quietly migrates one more
- * tenant off Nango.
+ * RECONNECT IS CROSS-TRANSPORT. A stray `transport = 'nango'` Gmail row that
+ * connects here is flipped to `direct` in place, same row id. Every AiFlow
+ * mailbox binding, email trigger, and shared-calendar id survives. The broker
+ * is gone, so that flip replaces a dead row. It does not call out.
  */
 import { NextResponse } from "next/server";
 import { getAuthUser, requireBusinessRole } from "@/lib/auth";
@@ -51,7 +49,7 @@ import {
   settleWorkspaceConnectionInsert,
   workspaceConnectionCapMessage,
   WorkspaceConnectionCapError
-} from "@/lib/nango/connection-cap";
+} from "@/lib/workspace/connection-cap";
 import {
   exchangeGoogleAuthCode,
   fetchGoogleIdentity,
@@ -68,7 +66,7 @@ import {
 import {
   fetchWorkspaceAccountIdentity,
   type ProviderAccountIdentity
-} from "@/lib/nango/account-identity";
+} from "@/lib/workspace/account-identity";
 import { logger } from "@/lib/logger";
 import { randomUUID } from "crypto";
 
@@ -244,14 +242,10 @@ export async function GET(request: Request) {
       // App-owned keys (the shared-calendar id and its ACL) must survive a
       // reconnect, so start from what the row already had.
       ...(existing?.metadata ?? {}),
-      // Coming FROM Nango, record the connection id being replaced.
-      //
-      // The flip overwrites connection_id with a synthetic direct:<uuid>, so
-      // this is the only remaining pointer to the Nango grant, which is left
-      // alive. Two things need it: a rollback has to know what to restore, and
-      // debug/nango-audit.ts uses it to tell a deliberately-retained rollback
-      // grant from a genuine orphan it should reclaim. Without it the audit
-      // offers to delete the one thing that makes this reversible.
+      // Coming FROM a leftover nango row, record the connection id being
+      // replaced. The flip overwrites connection_id with a synthetic
+      // direct:<uuid>. There is no remote grant left to roll back to. The
+      // metadata key is a historical pointer, not a live credential.
       ...(existing?.transport === "nango"
         ? {
             migrated_from_nango_connection_id: existing.connection_id,
@@ -286,7 +280,7 @@ export async function GET(request: Request) {
         businessId: verified.businessId,
         // A direct row's connection_id is synthetic: it exists only to satisfy
         // NOT NULL and the (business, provider, connection) unique key. A fresh
-        // value avoids colliding with the Nango id we are replacing.
+        // value avoids colliding with the connection id we are replacing.
         connectionId: `direct:${randomUUID()}`,
         metadata,
         tokens: directTokens
@@ -345,9 +339,9 @@ export async function GET(request: Request) {
       }
 
       // The cap check above reads a count and inserts without a transaction, so
-      // two parallel callbacks can BOTH pass it. Settle after the insert,
-      // exactly as the Nango complete route does: re-read in deterministic order
-      // and evict our own row if it landed past the cap. Seats belong to the
+      // two parallel callbacks can BOTH pass it. Settle after the insert:
+      // re-read in deterministic order and evict our own row if it landed past
+      // the cap. Seats belong to the
       // earliest rows, so racers can never end above the cap.
       const settlement = await settleWorkspaceConnectionInsert(verified.businessId, inserted.id);
       if (settlement.evictRowId) {

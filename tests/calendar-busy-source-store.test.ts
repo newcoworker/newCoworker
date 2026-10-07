@@ -351,6 +351,27 @@ describe("listSelectedBusyConnections", () => {
     ]);
   });
 
+  it("treats an ACTIVE nango calendar row as unreadable, so a stored ref stays stale", async () => {
+    const nangoId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    stubPage({ data: { busy_source_refs: [`workspace:${nangoId}`] }, error: null });
+    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
+      ws({
+        id: nangoId,
+        provider_config_key: "outlook",
+        connection_id: "nango-dead",
+        transport: "nango",
+        is_active: true,
+        metadata: { provider_account_email: "redacted17@example.com" }
+      })
+    ] as never);
+    const listed = await listBusySourceAccounts(BIZ);
+    expect(listed.accounts).toEqual([]);
+    await expect(listSelectedBusyConnections(BIZ, GOOGLE_BOOKING)).resolves.toEqual({
+      connections: [],
+      stale: true
+    });
+  });
+
   it("does not call a turned-off CalDAV row stale, and does not return it", async () => {
     stubPage({ data: { busy_source_refs: [`caldav:${CAL}`] }, error: null });
     vi.mocked(getPublicCaldavConnection).mockResolvedValue({
