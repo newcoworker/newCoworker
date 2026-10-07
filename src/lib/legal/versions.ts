@@ -12,4 +12,4 @@
  * mechanism Terms section 17 promises.
  */
 export const TERMS_EFFECTIVE_DATE = "August 1, 2026";
-export const PRIVACY_EFFECTIVE_DATE = "August 1, 2026";
+export const PRIVACY_EFFECTIVE_DATE = "October 7, 2026";

@@ -136,11 +136,22 @@ export default function PrivacyPolicyPage() {
         </p>
       </LegalSection>
 
-      <LegalSection title="8. SMS and Calling Disclosures">
+      <LegalSection title="8. Optional Text Message (SMS/MMS) Communications">
+        <p>
+          Text message communications are <strong>optional</strong> and are sent <strong>only to individuals who have separately and affirmatively opted in</strong> by selecting an optional SMS consent checkbox on one of our forms.
+        </p>
+        <p>
+          If you opt in, you consent to receive text messages (SMS/MMS), including messages sent using automated, artificial intelligence-assisted, or prerecorded technologies, at the phone number you provided, regarding the information you requested.
+        </p>
+        <p>
+          If you do <strong>not</strong> opt in to SMS communications, we will <strong>not</strong> send you text messages, and your communications will be limited to phone calls and email only.
+        </p>
+        <p>Message frequency may vary. Message and data rates may apply.</p>
+        <p>Those rates depend on the recipient&apos;s carrier plan.</p>
         <p>
           If you use SMS or calling features, you represent that you have the right to contact each recipient and
           that your campaigns, notifications, and conversational flows comply with applicable telecom, privacy,
-          and marketing laws. Message frequency varies. Message and data rates may apply based on the recipient’s carrier plan.
+          and marketing laws.
         </p>
         <p>
           Recipients may reply <code className="rounded bg-parchment/10 px-1 py-0.5 text-[0.95em] text-parchment">STOP</code>
@@ -150,9 +161,21 @@ export default function PrivacyPolicyPage() {
           <code className="rounded bg-parchment/10 px-1 py-0.5 text-[0.95em] text-parchment">HELP</code>
           {" "}for assistance. Carriers are not liable for delayed or undelivered messages.
         </p>
+        <p>
+          Mobile phone numbers and SMS opt-in data are not shared with or sold to third parties or affiliates for their marketing purposes.
+        </p>
       </LegalSection>
 
-      <LegalSection title="9. Website Chat Widget">
+      <LegalSection title="9. Automated, AI, and Prerecorded Communications">
+        <p>
+          Communications may include the use of automated systems, prerecorded voice messages, or artificial intelligence-assisted technologies, where permitted by law.
+        </p>
+        <p>
+          <strong>Automated or AI-assisted text messages are sent only to individuals who have explicitly opted in to receive SMS communications.</strong>
+        </p>
+      </LegalSection>
+
+      <LegalSection title="10. Website Chat Widget">
         <p>
           Our website (and the websites of businesses that embed the New Coworker chat widget) offers a
           chat window for talking with an AI assistant. When you use the chat widget, in addition to the
@@ -175,7 +198,7 @@ export default function PrivacyPolicyPage() {
         </p>
       </LegalSection>
 
-      <LegalSection title="10. Cookies and Similar Technologies">
+      <LegalSection title="11. Cookies and Similar Technologies">
         <p>
           We and our service providers may use cookies, local storage, session technologies, and similar tools
           to keep users signed in, remember onboarding progress, secure the application, understand usage, and
@@ -189,7 +212,7 @@ export default function PrivacyPolicyPage() {
         </p>
       </LegalSection>
 
-      <LegalSection title="11. Data Retention">
+      <LegalSection title="12. Data Retention">
         <p>
           We retain personal information for as long as reasonably necessary to provide the service, comply with
           legal obligations, resolve disputes, enforce agreements, maintain security, and support legitimate
@@ -201,7 +224,7 @@ export default function PrivacyPolicyPage() {
         </p>
       </LegalSection>
 
-      <LegalSection title="12. Security">
+      <LegalSection title="13. Security">
         <p>
           We use commercially reasonable administrative, technical, and organizational safeguards designed to
           protect information against unauthorized access, loss, misuse, or alteration. No system is completely
@@ -209,7 +232,7 @@ export default function PrivacyPolicyPage() {
         </p>
       </LegalSection>
 
-      <LegalSection title="13. International Processing">
+      <LegalSection title="14. International Processing">
         <p>
           Your information may be processed or stored in the United States and other jurisdictions where we or
           our service providers operate. Those jurisdictions may have data protection laws that differ from the
@@ -218,7 +241,7 @@ export default function PrivacyPolicyPage() {
         </p>
       </LegalSection>
 
-      <LegalSection title="14. Your Rights and Choices">
+      <LegalSection title="15. Your Rights and Choices">
         <p>
           Depending on where you live, you may have rights to request access to, correction of, deletion of, or
           portability of personal information, or to object to or limit certain processing. You may also be able
@@ -232,21 +255,21 @@ export default function PrivacyPolicyPage() {
         </p>
       </LegalSection>
 
-      <LegalSection title="15. Children">
+      <LegalSection title="16. Children">
         <p>
           The service is intended for business use and not directed to children under 13. We do not knowingly
           collect personal information directly from children under 13 through the service.
         </p>
       </LegalSection>
 
-      <LegalSection title="16. Changes to This Policy">
+      <LegalSection title="17. Changes to This Policy">
         <p>
           We may update this Privacy Policy from time to time. If we make material changes, we may post the
           revised version on the site, update the effective date above, and take additional steps if required by law.
         </p>
       </LegalSection>
 
-      <LegalSection title="17. Contact Us">
+      <LegalSection title="18. Contact Us">
         <p>
           Questions, requests, or concerns about this Privacy Policy may be sent to{" "}
           <a className="text-signal-teal hover:text-parchment" href={`mailto:${contactEmail}`}>{contactEmail}</a>.
