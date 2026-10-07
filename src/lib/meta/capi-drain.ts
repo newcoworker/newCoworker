@@ -2,19 +2,28 @@
  * Meta Conversion Leads outbox drain.
  *
  * Called per-minute (pg_cron → Edge `meta-capi-drain` → the internal
- * route): claims a bounded batch of pending `meta_capi_events` rows,
- * resolves each lead's Meta identifiers (the newest `lead_submissions` row
- * carrying a leadgen_id for the contact's numbers/email), and uploads the
- * stage event to the connection's dataset. Terminal states:
+ * route). One tick:
+ *   1. Reclaims `sending` rows whose claim is older than the stale window
+ *      (a crashed drain).
+ *   2. Expires pending rows whose event_time is outside Meta's 7-day
+ *      acceptance window, including rows the claim will not touch.
+ *   3. Claims a fair batch of DUE rows for CAPI-ready connections only
+ *      (`claim_meta_capi_events`): each ready tenant's oldest due event
+ *      before anyone's second, then the batch limit. A business that is
+ *      missing a dataset, paused, mid-reconnect, or has feedback off is
+ *      not read, so its backlog cannot fill the batch. Those rows stay
+ *      pending and send as soon as the connection is ready, until the
+ *      expiry pass retires them.
+ *   4. Uploads what it claimed. Anything it still cannot finish is written
+ *      back to pending with `next_attempt_at` in the future, so the same
+ *      rows do not win the next tick.
+ *
+ * Terminal states:
  *   - sent:    Meta accepted the event;
  *   - skipped: the lead isn't a Meta lead (no submission with identifiers),
  *              a non-event, not an error;
  *   - expired: older than Meta's 7-day acceptance window;
  *   - failed:  exhausted upload retries.
- * Everything transient stays `pending` and retries next tick until it
- * expires: upload errors bump `attempts` (capped), and a not-CAPI-ready
- * connection (missing, paused, mid-reconnect, lookup failure) just waits,
- * a tenant who re-enables the connection within the window loses nothing.
  */
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { getMetaConnection, type MetaConnectionRow } from "@/lib/db/meta-connections";
@@ -30,6 +39,8 @@ type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
 /** Rows per tick, small enough for a route invocation, large enough to keep up. */
 export const CAPI_DRAIN_BATCH = 50;
+/** Pending rows the expiry pass may retire in one tick. */
+export const CAPI_EXPIRE_BATCH = 1000;
 /** Upload attempts before a row is marked failed (it expires at 7d anyway). */
 export const CAPI_MAX_ATTEMPTS = 10;
 /**
@@ -38,6 +49,22 @@ export const CAPI_MAX_ATTEMPTS = 10;
  * have its rows stolen mid-upload.
  */
 export const CAPI_CLAIM_STALE_MS = 10 * 60 * 1000;
+/**
+ * A connection that is not CAPI-ready is a sticky condition (no dataset,
+ * paused, feedback off). Wait this long before the app-level check claims
+ * the row again. The claim RPC already skips businesses that are not ready
+ * in SQL, so this only covers a token that will not decrypt or a connection
+ * that changed between the claim and the lookup.
+ */
+export const CAPI_NOT_READY_BACKOFF_MS = 30 * 60 * 1000;
+/** A transient identifier read. Skip a tick, then try again. */
+export const CAPI_READ_BACKOFF_MS = 2 * 60 * 1000;
+/** First failed upload. Each later attempt doubles this until the cap. */
+export const CAPI_UPLOAD_BACKOFF_BASE_MS = 60 * 1000;
+/** Upload backoff stops growing here, still well inside the 7-day window. */
+export const CAPI_UPLOAD_BACKOFF_CAP_MS = 60 * 60 * 1000;
+/** Attempt count (after the failure) at which upload backoff holds at the cap. */
+export const CAPI_UPLOAD_BACKOFF_CAP_ATTEMPT = 7;
 
 type OutboxRow = {
   id: string;
@@ -55,9 +82,27 @@ export type CapiDrainSummary = {
   skipped: number;
   expired: number;
   failed: number;
-  /** Transient errors left pending for the next tick. */
+  /** Released back to pending with a future next_attempt_at. */
   deferred: number;
 };
+
+function uploadBackoffMs(attemptsAfter: number): number {
+  if (attemptsAfter >= CAPI_UPLOAD_BACKOFF_CAP_ATTEMPT) return CAPI_UPLOAD_BACKOFF_CAP_MS;
+  return CAPI_UPLOAD_BACKOFF_BASE_MS * 2 ** (attemptsAfter - 1);
+}
+
+function deferPending(
+  nowMs: number,
+  backoffMs: number,
+  extra: Record<string, unknown>
+): Record<string, unknown> {
+  return {
+    status: "pending",
+    claimed_at: null,
+    next_attempt_at: new Date(nowMs + backoffMs).toISOString(),
+    ...extra
+  };
+}
 
 async function markRow(
   db: SupabaseClient,
@@ -131,11 +176,29 @@ async function findMetaSubmission(
   return (byEmail as { leadgen_id: string; email: string | null } | null) ?? null;
 }
 
+type SendableConnection = MetaConnectionRow & { dataset_id: string; pageToken: string };
+
+function connectionIsSendable(
+  connection: MetaConnectionRow | null
+): connection is SendableConnection {
+  return Boolean(
+    connection &&
+      connection.dataset_id &&
+      connection.capi_enabled &&
+      connection.is_active &&
+      connection.status === "active" &&
+      connection.pageToken
+  );
+}
+
 /** Drain one batch. Never throws; per-row failures are recorded on the row. */
 export async function drainMetaCapiEvents(
   client?: SupabaseClient
 ): Promise<CapiDrainSummary> {
   const db = client ?? (await createSupabaseServiceClient());
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const minEventIso = new Date(nowMs - CAPI_EVENT_MAX_AGE_MS).toISOString();
   const summary: CapiDrainSummary = {
     claimed: 0,
     sent: 0,
@@ -151,7 +214,7 @@ export async function drainMetaCapiEvents(
       .from("meta_capi_events")
       .update({ status: "pending", claimed_at: null })
       .eq("status", "sending")
-      .lt("claimed_at", new Date(Date.now() - CAPI_CLAIM_STALE_MS).toISOString());
+      .lt("claimed_at", new Date(nowMs - CAPI_CLAIM_STALE_MS).toISOString());
     if (reclaimErr) {
       logger.warn("meta capi drain: stale-claim reclaim failed", {
         error: reclaimErr.message
@@ -159,43 +222,39 @@ export async function drainMetaCapiEvents(
     }
   }
 
-  const { data, error } = await db
-    .from("meta_capi_events")
-    .select("id")
-    .eq("status", "pending")
-    .order("created_at", { ascending: true })
-    .limit(CAPI_DRAIN_BATCH);
-  if (error) {
-    logger.warn("meta capi drain: batch read failed", { error: error.message });
-    return summary;
+  // Retire the window first, including rows the claim will never see
+  // because the business is not CAPI-ready. Otherwise an unconfigured
+  // dataset would leave those rows pending forever.
+  {
+    const { data: expiredCount, error: expireErr } = await db.rpc(
+      "expire_stale_meta_capi_events",
+      { p_min_event_time: minEventIso, p_limit: CAPI_EXPIRE_BATCH }
+    );
+    if (expireErr) {
+      logger.warn("meta capi drain: expire pass failed", { error: expireErr.message });
+    } else if (typeof expiredCount === "number") {
+      summary.expired += expiredCount;
+    }
   }
-  const candidateIds = ((data ?? []) as Array<{ id: string }>).map((r) => r.id);
-  if (candidateIds.length === 0) return summary;
 
-  // Atomic claim: only rows still `pending` flip to `sending`, so
-  // overlapping drain invocations (long tick, manual replay) can never
-  // upload the same row twice, each processes only the rows it won.
-  const { data: claimedData, error: claimErr } = await db
-    .from("meta_capi_events")
-    .update({ status: "sending", claimed_at: new Date().toISOString() })
-    .eq("status", "pending")
-    .in("id", candidateIds)
-    .select("id, business_id, contact_e164, event_name, event_time, dedupe_key, attempts");
+  const { data: claimedData, error: claimErr } = await db.rpc("claim_meta_capi_events", {
+    p_limit: CAPI_DRAIN_BATCH,
+    p_now: nowIso,
+    p_min_event_time: minEventIso
+  });
   if (claimErr) {
     logger.warn("meta capi drain: claim failed", { error: claimErr.message });
     return summary;
   }
-  const rows = (claimedData ?? []) as OutboxRow[];
+  const rows = (Array.isArray(claimedData) ? claimedData : []) as OutboxRow[];
   summary.claimed = rows.length;
   if (rows.length === 0) return summary;
 
-  // One connection lookup per business in the batch.
+  // One connection lookup per business in the batch. The claim already
+  // required a CAPI-ready row; this re-check catches a token that does not
+  // decrypt and a connection that changed after the claim.
   const connections = new Map<string, MetaConnectionRow | null>();
   for (const businessId of new Set(rows.map((r) => r.business_id))) {
-    // A connection with no dataset_id simply defers below: the owner has
-    // not entered their Conversions API dataset yet. There is no discovery
-    // step to run here, see the note in src/lib/meta/client.ts for why the
-    // endpoint we used to call is not one Meta supports.
     const connection = await getMetaConnection(businessId, db).catch((err) => {
       logger.warn("meta capi drain: connection lookup failed", {
         businessId,
@@ -208,31 +267,31 @@ export async function drainMetaCapiEvents(
 
   for (const row of rows) {
     const eventTimeMs = Date.parse(row.event_time);
-    if (Number.isFinite(eventTimeMs) && Date.now() - eventTimeMs > CAPI_EVENT_MAX_AGE_MS) {
-      await markRow(db, row.id, { status: "expired", claimed_at: null });
+    if (Number.isFinite(eventTimeMs) && nowMs - eventTimeMs > CAPI_EVENT_MAX_AGE_MS) {
+      await markRow(db, row.id, {
+        status: "expired",
+        claimed_at: null,
+        next_attempt_at: null
+      });
       summary.expired += 1;
       continue;
     }
 
     // The map was populated for every business in the batch above.
-    const connection = connections.get(row.business_id) as MetaConnectionRow | null;
-    if (
-      !connection ||
-      !connection.dataset_id ||
-      !connection.capi_enabled ||
-      !connection.is_active ||
-      connection.status !== "active" ||
-      !connection.pageToken
-    ) {
+    const connection = connections.get(row.business_id) ?? null;
+    if (!connectionIsSendable(connection)) {
       // Often temporary (paused connection, mid-reconnect, lookup error):
-      // release the claim back to pending, it retries every tick until
-      // the connection comes back or the 7-day window expires it. attempts
-      // is reserved for real upload tries, so waiting never burns the cap.
-      await markRow(db, row.id, {
-        status: "pending",
-        claimed_at: null,
-        last_error: "no capi-ready meta connection"
-      });
+      // release the claim, but not until next_attempt_at, so this row
+      // cannot win the next tick. attempts is reserved for real upload
+      // tries, so waiting never burns the cap. The 7-day expiry still
+      // bounds how long it can wait.
+      await markRow(
+        db,
+        row.id,
+        deferPending(nowMs, CAPI_NOT_READY_BACKOFF_MS, {
+          last_error: "no capi-ready meta connection"
+        })
+      );
       summary.deferred += 1;
       continue;
     }
@@ -244,7 +303,7 @@ export async function drainMetaCapiEvents(
       if (submission) {
         body = buildConversionLeadBody({
           eventName: row.event_name,
-          eventTimeMs: Number.isFinite(eventTimeMs) ? eventTimeMs : Date.now(),
+          eventTimeMs: Number.isFinite(eventTimeMs) ? eventTimeMs : nowMs,
           eventId: row.dedupe_key,
           leadgenId: submission.leadgen_id,
           email: submission.email,
@@ -256,11 +315,13 @@ export async function drainMetaCapiEvents(
       // burning an attempt: `attempts` counts real Graph uploads only, so
       // a flaky read spell can never eat the upload retry budget (the
       // 7-day expiry still bounds how long a row can wait).
-      await markRow(db, row.id, {
-        status: "pending",
-        claimed_at: null,
-        last_error: err instanceof Error ? err.message : String(err)
-      });
+      await markRow(
+        db,
+        row.id,
+        deferPending(nowMs, CAPI_READ_BACKOFF_MS, {
+          last_error: err instanceof Error ? err.message : String(err)
+        })
+      );
       summary.deferred += 1;
       continue;
     }
@@ -268,6 +329,7 @@ export async function drainMetaCapiEvents(
       await markRow(db, row.id, {
         status: "skipped",
         claimed_at: null,
+        next_attempt_at: null,
         last_error: "no meta lead identifiers for this contact"
       });
       summary.skipped += 1;
@@ -283,7 +345,8 @@ export async function drainMetaCapiEvents(
       await markRow(db, row.id, {
         status: "sent",
         claimed_at: null,
-        sent_at: new Date().toISOString(),
+        next_attempt_at: null,
+        sent_at: new Date(nowMs).toISOString(),
         last_error: null
       });
       summary.sent += 1;
@@ -300,17 +363,20 @@ export async function drainMetaCapiEvents(
         await markRow(db, row.id, {
           status: "failed",
           claimed_at: null,
+          next_attempt_at: null,
           attempts,
           last_error: message
         });
         summary.failed += 1;
       } else {
-        await markRow(db, row.id, {
-          status: "pending",
-          claimed_at: null,
-          attempts,
-          last_error: message
-        });
+        await markRow(
+          db,
+          row.id,
+          deferPending(nowMs, uploadBackoffMs(attempts), {
+            attempts,
+            last_error: message
+          })
+        );
         summary.deferred += 1;
       }
     }

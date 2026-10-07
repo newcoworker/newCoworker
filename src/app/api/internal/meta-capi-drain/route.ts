@@ -4,9 +4,10 @@
  * Call chain: pg_cron → Edge `meta-capi-drain` → this route (per-minute).
  * Bearer: `Authorization: Bearer <INTERNAL_CRON_SECRET>`.
  *
- * Drains a bounded batch of pending meta_capi_events rows via
- * drainMetaCapiEvents (identifier resolution → Conversions API upload →
- * terminal-state bookkeeping).
+ * Drains a bounded, per-tenant-fair batch of due meta_capi_events rows
+ * via drainMetaCapiEvents (identifier resolution → Conversions API upload
+ * → terminal-state bookkeeping). Connections that are not CAPI-ready are
+ * not claimed, so they cannot fill the batch.
  */
 
 import { assertCronAuth } from "@/lib/cron-auth";

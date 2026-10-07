@@ -1257,7 +1257,13 @@ src/lib/messenger/worker.ts :: MESSENGER_WORKER_ID
 src/lib/messenger/worker.ts :: ResolvedSendAccount
 src/lib/meta/capi-drain.ts :: CAPI_CLAIM_STALE_MS
 src/lib/meta/capi-drain.ts :: CAPI_DRAIN_BATCH
+src/lib/meta/capi-drain.ts :: CAPI_EXPIRE_BATCH
 src/lib/meta/capi-drain.ts :: CAPI_MAX_ATTEMPTS
+src/lib/meta/capi-drain.ts :: CAPI_NOT_READY_BACKOFF_MS
+src/lib/meta/capi-drain.ts :: CAPI_READ_BACKOFF_MS
+src/lib/meta/capi-drain.ts :: CAPI_UPLOAD_BACKOFF_BASE_MS
+src/lib/meta/capi-drain.ts :: CAPI_UPLOAD_BACKOFF_CAP_ATTEMPT
+src/lib/meta/capi-drain.ts :: CAPI_UPLOAD_BACKOFF_CAP_MS
 src/lib/meta/capi.ts :: CAPI_LEAD_EVENT_SOURCE
 src/lib/meta/capi.ts :: hashedEmail
 src/lib/meta/capi.ts :: hashedPhone
