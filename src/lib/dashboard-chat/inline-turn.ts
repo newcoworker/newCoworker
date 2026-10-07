@@ -921,17 +921,21 @@ export async function runInlineChatTurn(
       // 4000-token cap, "low" keeps tool-choice reasoning while protecting
       // the cap and owner-facing latency (same posture as the messenger
       // engine; the heavyweight reasoning lives in the compile pipeline at
-      // thinking HIGH, not in this loop). Computed per model because the
-      // 404 fallback can swap families mid-turn; Gemini 2.5 rejects it.
+      // thinking HIGH, not in this loop). Named on every model: the client
+      // sends a level on Gemini 3 and a budget on a 2.5 override, including
+      // when the 404 fallback swaps the id mid-turn.
       //
       // The one exception is an ask the classifier says has to read the
       // account before it can answer honestly: that IS the heavyweight case,
       // so it gets the compile pipeline's level rather than this loop's.
       const askThinkingLevel = thinkingLevelForAsk(ask);
+      // Always name the level. The chat client sends thinkingLevel on
+      // Gemini 3 and the mapped thinkingBudget on a 2.5 override, including
+      // when the 404 fallback swaps the id mid-turn.
       const stepFor = (m: string) => ({
         ...stepParams,
         model: m,
-        ...(/^gemini-3/i.test(m) ? { thinkingLevel: askThinkingLevel } : {})
+        thinkingLevel: askThinkingLevel
       });
       try {
         result = await chatStep(stepFor(model));

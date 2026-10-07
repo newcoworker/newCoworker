@@ -2408,7 +2408,7 @@ describe("defaultGeminiSummarize (via ingestWebsite)", () => {
     }
   });
 
-  it("pins thinkingLevel=minimal for Gemini 3 summarizers and omits it for 2.5 overrides", async () => {
+  it("pins thinkingLevel=minimal for Gemini 3 summarizers and a budget for 2.5 overrides", async () => {
     // Regression pin (2026-07-16 probe): Gemini 3.x default thinking counts
     // against the 1500-token cap, gemini-3.5-flash spent 1126 tokens on
     // hidden reasoning and truncated the website summary at MAX_TOKENS.
@@ -2438,11 +2438,14 @@ describe("defaultGeminiSummarize (via ingestWebsite)", () => {
       lookup: publicLookup as never
     });
     expect(res1.ok).toBe(true);
-    expect((bodies[0].generationConfig as Record<string, unknown>).thinkingConfig).toEqual({
-      thinkingLevel: "minimal"
-    });
+    const gemini3 = bodies[0].generationConfig as Record<string, unknown>;
+    expect(gemini3.thinkingConfig).toEqual({ thinkingLevel: "minimal" });
+    expect(gemini3).not.toHaveProperty("temperature");
+    expect(gemini3).not.toHaveProperty("topP");
+    expect(gemini3).not.toHaveProperty("topK");
+    expect(gemini3.thinkingConfig).not.toHaveProperty("thinkingBudget");
 
-    // A 2.5-era override must NOT carry the field (2.5 rejects it).
+    // A 2.5 override gets the mapped budget, not thinkingLevel (2.5 rejects it).
     process.env.GEMINI_SUMMARY_MODEL = "gemini-2.5-flash";
     bodies.length = 0;
     const res2 = await ingestWebsite("https://example.com/", {
@@ -2450,7 +2453,10 @@ describe("defaultGeminiSummarize (via ingestWebsite)", () => {
       lookup: publicLookup as never
     });
     expect(res2.ok).toBe(true);
-    expect((bodies[0].generationConfig as Record<string, unknown>).thinkingConfig).toBeUndefined();
+    const gemini25 = bodies[0].generationConfig as Record<string, unknown>;
+    expect(gemini25.thinkingConfig).toEqual({ thinkingBudget: 0 });
+    expect(gemini25.temperature).toBe(0.2);
+    expect(JSON.stringify(gemini25)).not.toContain("thinkingLevel");
     delete process.env.GEMINI_SUMMARY_MODEL;
   });
 

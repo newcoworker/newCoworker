@@ -549,3 +549,147 @@ export function filterUpstreamHeaders(headers) {
   }
   return out;
 }
+
+// Sampling fields Google's Oct 2026 notice says upcoming Gemini models will
+// reject. Rowboat's OpenAI client may still set them. Gemini 2.5 keeps them.
+const LEGACY_SAMPLING_KEYS = ["temperature", "top_p", "top_k", "topP", "topK"];
+
+/**
+ * Major version of a gemini-* id, or null. Lockstep with geminiModelMajor
+ * in supabase/functions/_shared/gemini_thinking.ts.
+ */
+export function geminiMajorVersion(model) {
+  if (typeof model !== "string") return null;
+  const id = model.trim().replace(/^models\//i, "");
+  const match = /^gemini-(\d+)/i.exec(id);
+  return match ? Number(match[1]) : null;
+}
+
+/**
+ * Map a numeric thinking budget onto a thinking level. Lockstep with
+ * thinkingLevelForBudget in supabase/functions/_shared/gemini_thinking.ts:
+ * 0 → minimal, <=1024 → low, <=8192 → medium, above that or dynamic (-1) → high.
+ */
+export function thinkingLevelForBudget(budget) {
+  if (typeof budget !== "number" || !Number.isFinite(budget)) return null;
+  if (budget < 0) return "high";
+  if (budget === 0) return "minimal";
+  if (budget <= 1024) return "low";
+  if (budget <= 8192) return "medium";
+  return "high";
+}
+
+function readThinkingBudget(thinking) {
+  if (!thinking || typeof thinking !== "object") return null;
+  if (typeof thinking.thinkingBudget === "number" && Number.isFinite(thinking.thinkingBudget)) {
+    return thinking.thinkingBudget;
+  }
+  if (typeof thinking.thinking_budget === "number" && Number.isFinite(thinking.thinking_budget)) {
+    return thinking.thinking_budget;
+  }
+  return null;
+}
+
+/**
+ * Copy `config`, drop sampling fields and a numeric thinking budget.
+ * Returns the original reference when nothing changed.
+ */
+function stripLegacyGenerationConfig(config) {
+  if (!config || typeof config !== "object" || Array.isArray(config)) {
+    return { value: config, budget: null, changed: false };
+  }
+  const next = { ...config };
+  let changed = false;
+  for (const key of LEGACY_SAMPLING_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(next, key)) {
+      delete next[key];
+      changed = true;
+    }
+  }
+  let budget = null;
+  for (const thinkKey of ["thinkingConfig", "thinking_config"]) {
+    const think = next[thinkKey];
+    if (!think || typeof think !== "object") continue;
+    const found = readThinkingBudget(think);
+    if (
+      found === null &&
+      !Object.prototype.hasOwnProperty.call(think, "thinkingBudget") &&
+      !Object.prototype.hasOwnProperty.call(think, "thinking_budget")
+    ) {
+      continue;
+    }
+    const thinkNext = { ...think };
+    if (Object.prototype.hasOwnProperty.call(thinkNext, "thinkingBudget")) {
+      delete thinkNext.thinkingBudget;
+      changed = true;
+    }
+    if (Object.prototype.hasOwnProperty.call(thinkNext, "thinking_budget")) {
+      delete thinkNext.thinking_budget;
+      changed = true;
+    }
+    if (budget === null && found !== null) budget = found;
+    if (Object.keys(thinkNext).length === 0) delete next[thinkKey];
+    else next[thinkKey] = thinkNext;
+  }
+  return { value: changed ? next : config, budget, changed };
+}
+
+/**
+ * Gemini 3+ OpenAI-compat bodies must not carry temperature, top_p, top_k,
+ * or a numeric thinking budget. Drop the sampling fields. If a budget is
+ * present and the body has no reasoning_effort yet, replace it with the
+ * mapped level (Google's OpenAI name for thinkingLevel). Gemini 2.5 and
+ * non-Gemini bodies are returned as the same reference.
+ */
+export function sanitizeGeminiOpenAiBody(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return body;
+  const major = geminiMajorVersion(body.model);
+  if (major === null || major < 3) return body;
+
+  const next = { ...body };
+  let changed = false;
+  for (const key of LEGACY_SAMPLING_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(next, key)) {
+      delete next[key];
+      changed = true;
+    }
+  }
+
+  let budget = readThinkingBudget(next);
+  if (Object.prototype.hasOwnProperty.call(next, "thinkingBudget")) {
+    delete next.thinkingBudget;
+    changed = true;
+  }
+  if (Object.prototype.hasOwnProperty.call(next, "thinking_budget")) {
+    delete next.thinking_budget;
+    changed = true;
+  }
+
+  if (next.extra_body && typeof next.extra_body === "object" && !Array.isArray(next.extra_body)) {
+    const extra = { ...next.extra_body };
+    let extraChanged = false;
+    for (const genKey of ["generationConfig", "generation_config"]) {
+      if (!extra[genKey]) continue;
+      const cleaned = stripLegacyGenerationConfig(extra[genKey]);
+      if (cleaned.changed) {
+        extra[genKey] = cleaned.value;
+        extraChanged = true;
+      }
+      if (budget === null && cleaned.budget !== null) budget = cleaned.budget;
+    }
+    if (extraChanged) {
+      next.extra_body = extra;
+      changed = true;
+    }
+  }
+
+  if (budget !== null && typeof next.reasoning_effort !== "string") {
+    const level = thinkingLevelForBudget(budget);
+    if (level) {
+      next.reasoning_effort = level;
+      changed = true;
+    }
+  }
+
+  return changed ? next : body;
+}

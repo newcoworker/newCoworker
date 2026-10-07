@@ -227,6 +227,10 @@ describe("runWebchatGeminiTurn", () => {
     ]);
     expect(step.tools).toBe(WEBCHAT_TOOL_DECLARATIONS);
     expect(step.model).toBe(WEBCHAT_ENGINE_DEFAULT_MODEL);
+    // 2.5-flash-lite: the client turns "minimal" into thinkingBudget 0 and
+    // keeps temperature 0.3. A 3.x env override gets thinkingLevel instead.
+    expect(step.thinkingLevel).toBe("minimal");
+    expect(step.temperature).toBe(0.3);
 
     // One meter call with the exact billed tokens.
     expect(deps.meter).toHaveBeenCalledTimes(1);

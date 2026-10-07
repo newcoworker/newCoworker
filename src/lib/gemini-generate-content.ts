@@ -1,3 +1,4 @@
+import { geminiTextGenerationConfig } from "../../supabase/functions/_shared/gemini_thinking";
 import {
   geminiAuthHeaders,
   geminiEndpoint,
@@ -27,7 +28,13 @@ export type GeminiGenerateTextParams = {
   model: string;
   systemInstruction: string;
   userText: string;
-  temperature?: number;
+  /**
+   * Sampling temperature. Sent only when the model is Gemini 2.5 or older
+   * (or an id that is not `gemini-<digit>`). Gemini 3 and newer omit it:
+   * those models, and the upcoming ones, reject or ignore the field and
+   * are tuned for Google's default. `null` also omits it on 2.5.
+   */
+  temperature?: number | null;
   maxOutputTokens?: number;
   /**
    * Forces a structured response, e.g. `"application/json"` (Gemini "JSON
@@ -37,12 +44,13 @@ export type GeminiGenerateTextParams = {
    */
   responseMimeType?: string;
   /**
-   * Gemini 3 reasoning budget (`thinkingConfig.thinkingLevel`). Gemini 3 Flash
-   * defaults to `"high"` (dynamic), which can spend nearly the entire
-   * `maxOutputTokens` budget on hidden thinking and truncate the visible
-   * answer. Set `"low"` (or `"minimal"`) for structured-extraction tasks where
-   * the output budget must go to the answer, not reasoning. Only valid on
-   * Gemini 3 models, Gemini 2.5 rejects it (those use a numeric budget).
+   * Desired reasoning. Gemini 3 receives `thinkingConfig.thinkingLevel`.
+   * Gemini 2.5 and older receive the mapped `thinkingConfig.thinkingBudget`
+   * (they reject `thinkingLevel`). Gemini 3 Flash defaults to `"high"`
+   * (dynamic), which can spend nearly the entire `maxOutputTokens` budget
+   * on hidden thinking and truncate the visible answer. Set `"low"` (or
+   * `"minimal"`) for structured-extraction tasks where the output budget
+   * must go to the answer, not reasoning.
    */
   thinkingLevel?: "minimal" | "low" | "medium" | "high";
   /**
@@ -264,7 +272,6 @@ export async function geminiGenerateTextDetailed(
   // callers pass no surface and resolve to exactly the previous URL.
   const surface = params.surface ?? resolveModelSurface(false, params.apiKey);
   const url = geminiEndpoint(surface, params.model);
-  const temperature = params.temperature ?? 0.2;
   const maxOutputTokens = params.maxOutputTokens ?? 1500;
 
   const requestOnce = (thinkingLevel: GeminiGenerateTextParams["thinkingLevel"]) =>
@@ -288,12 +295,13 @@ export async function geminiGenerateTextDetailed(
             ]
           }
         ],
-        generationConfig: {
-          temperature,
+        generationConfig: geminiTextGenerationConfig({
+          model: params.model,
           maxOutputTokens,
-          ...(params.responseMimeType ? { responseMimeType: params.responseMimeType } : {}),
-          ...(thinkingLevel ? { thinkingConfig: { thinkingLevel } } : {})
-        }
+          responseMimeType: params.responseMimeType,
+          temperature: params.temperature,
+          thinkingLevel
+        })
       })
     });
 

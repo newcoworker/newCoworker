@@ -292,23 +292,29 @@ export const MEMORY_EXTRACTION_JSON_SCHEMA = {
  * Build the OpenAI-compatible /v1/chat/completions request body for one
  * extraction call, routed to Gemini through the llm-router sidecar (gemini-*
  * models ⇒ Google). Mirrors buildExtractionRequestBody but in the OpenAI shape:
- * temperature:0 for determinism, stream:false for a single response, and a
- * json_schema response_format instead of Ollama's `format` field.
+ * stream:false for a single response, and a json_schema response_format
+ * instead of Ollama's `format` field. Gemini 2.5 still gets temperature 0
+ * (that family accepts it, and the extraction wants a stable draw). Gemini 3
+ * omits temperature: upcoming models reject it, and Google tunes those
+ * models for the default. `reasoning_effort` is the OpenAI-compat name of
+ * the thinking level, sent only on Gemini 3.
  *
  * @param {string} model
  * @param {string} ownerMessage
  * @param {{ assistantReply?: string, existingBullets?: string[] }} [opts]
  */
 export function buildExtractionRequestBodyOpenAI(model, ownerMessage, opts = {}) {
+  const gemini3 = /^gemini-3/i.test(model);
   return {
     model,
     stream: false,
-    temperature: 0,
+    // Gemini 3 and newer reject temperature. 2.5 and a non-gemini override
+    // keep the deterministic 0 this extractor has always sent.
+    ...(gemini3 ? {} : { temperature: 0 }),
     // Gemini 3 models default to dynamic thinking that bills as output,
     // a strict JSON classification needs none of it. `reasoning_effort` is
-    // the OpenAI-compat mapping of the thinking level; gated on the family
-    // so a 2.5/local override keeps its byte-identical body.
-    ...(/^gemini-3/i.test(model) ? { reasoning_effort: "low" } : {}),
+    // the OpenAI-compat mapping of the thinking level.
+    ...(gemini3 ? { reasoning_effort: "low" } : {}),
     response_format: { type: "json_schema", json_schema: MEMORY_EXTRACTION_JSON_SCHEMA },
     messages: [
       { role: "system", content: OWNER_MEMORY_SYSTEM_PROMPT },

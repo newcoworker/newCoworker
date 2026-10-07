@@ -98,7 +98,8 @@ import {
   injectThoughtSignatures,
   createSseSignatureHarvester,
   chatCompletionHasOutput,
-  createSseEmptyCompletionProbe
+  createSseEmptyCompletionProbe,
+  sanitizeGeminiOpenAiBody
 } from "./routing.js";
 export {
   pickUpstream,
@@ -115,7 +116,8 @@ export {
   injectThoughtSignatures,
   createSseSignatureHarvester,
   chatCompletionHasOutput,
-  createSseEmptyCompletionProbe
+  createSseEmptyCompletionProbe,
+  sanitizeGeminiOpenAiBody
 };
 
 // Gemini 3.x thought-signature LRU (see routing.js). Process-lifetime by
@@ -218,6 +220,9 @@ async function handleRoutedRequest(req, res) {
   //  3) On a Gemini 3.x turn, restore `thought_signature` on replayed
   //     assistant tool calls (cached original, else placeholder) so turn 2+
   //     of tool-calling conversations stops 400ing.
+  //  4) On a Gemini 3.x turn, drop temperature / top_p / top_k and map a
+  //     numeric thinking budget to reasoning_effort. Upcoming models reject
+  //     those legacy fields. Gemini 2.5 and Ollama bodies are left as sent.
   if (parsed) {
     let outgoing = Array.isArray(parsed.messages) ? mergeSystemMessages(parsed) : parsed;
     if (meterGemini && parsed.stream === true) {
@@ -234,6 +239,10 @@ async function handleRoutedRequest(req, res) {
         );
       }
       outgoing = result.body;
+    }
+    if (upstream === "gemini") {
+      const sanitized = sanitizeGeminiOpenAiBody(outgoing);
+      if (sanitized !== outgoing) outgoing = sanitized;
     }
     if (outgoing !== parsed) {
       bodyBuf = Buffer.from(JSON.stringify(outgoing), "utf8");

@@ -121,10 +121,14 @@ async function askGemini(
         // and is also the fastest option under the 3s voice deadline
         // (~1.1-1.4s measured vs MAX_TOKENS truncation before). 300 keeps
         // the read-aloud backstop with headroom for list-style answers.
-        // Gated on the model family: Gemini 2.5 rejects `thinkingLevel`
-        // (numeric budgets only), and GEMINI_ROWBOAT_MODEL is operator-set.
+        // GEMINI_ROWBOAT_MODEL is operator-set and may be a 2.5 id, which
+        // rejects thinkingLevel; the client maps the level to a budget.
         maxOutputTokens: 300,
-        ...(/^gemini-3/i.test(model) ? { thinkingLevel: "minimal" as const } : {}),
+        // The client sends thinkingLevel on Gemini 3 and the mapped
+        // thinkingBudget on 2.5. Always name the level: a 2.5 override of
+        // GEMINI_ROWBOAT_MODEL must not receive a field it rejects, and
+        // must not fall back to that model's dynamic default.
+        thinkingLevel: "minimal",
         signal: controller.signal
       });
       return { answer: text, model, usage, inputChars };
