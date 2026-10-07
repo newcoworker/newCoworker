@@ -325,8 +325,9 @@ v1.0.0's review is complete, so the freeze for that snapshot is lifted. Adding
 or re-annotating a tool still does not appear in the directory until a new
 version is scanned, submitted, approved, and published.
 
-The dashboard card and `/integrations/chatgpt` lead with the directory
-install. The pasted URL stays as the developer-mode fallback.
+The dashboard card and `/integrations/chatgpt` tell customers to open Plugins
+in ChatGPT, search for New Coworker, and install it. The ChatGPT card does
+not show the pasted server URL.
 
 ---
 

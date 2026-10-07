@@ -7,9 +7,10 @@ import {
 } from "@/lib/mcp/routes";
 
 describe("MCP route registry", () => {
-  it("pins the URL owners paste into each assistant", () => {
-    // These are published in the dashboard card and in the OpenAI submission,
-    // so a change here breaks connectors that are already installed.
+  it("pins the URL each assistant's MCP server is mounted at", () => {
+    // Claude's dashboard card shows its URL. ChatGPT's published plugin does
+    // not; the route is still the server the listing calls. A change here
+    // breaks connectors that are already installed.
     expect(MCP_ROUTES).toEqual({
       claude: "/api/mcp",
       chatgpt: "/api/mcp/chatgpt"
