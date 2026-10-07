@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 // @ts-expect-error, sidecar is plain JS without types; importing the pure
 // helper module avoids booting the HTTP server that index.js binds at load.
 // prettier-ignore, single line so the ts-expect-error covers the untyped import
-import { pickUpstream, filterUpstreamHeaders, mergeSystemMessages, addToolCallIndices, createSseToolCallIndexNormalizer, isAiBudgetModel, extractOpenAiUsage, createSseUsageCollector } from "../vps/llm-router/src/routing.js";
+import { pickUpstream, filterUpstreamHeaders, mergeSystemMessages, addToolCallIndices, createSseToolCallIndexNormalizer, isAiBudgetModel, extractOpenAiUsage, createSseUsageCollector, sanitizeGeminiOpenAiBody, thinkingLevelForBudget } from "../vps/llm-router/src/routing.js";
 
 describe("llm-router pickUpstream", () => {
   it("routes gemini-* models to Gemini", () => {
@@ -389,5 +389,77 @@ describe("llm-router createSseToolCallIndexNormalizer", () => {
     const n = createSseToolCallIndexNormalizer();
     const input = "data: {not json}\n";
     expect(n.transform(input)).toBe(input);
+  });
+});
+
+describe("sanitizeGeminiOpenAiBody", () => {
+  it("strips temperature, top_p, and top_k on Gemini 3 and leaves the rest", () => {
+    const body = {
+      model: "gemini-3.8-flash",
+      temperature: 0.7,
+      top_p: 1,
+      top_k: 40,
+      messages: [{ role: "user", content: "hi" }]
+    };
+    const out = sanitizeGeminiOpenAiBody(body);
+    expect(out).toEqual({
+      model: "gemini-3.8-flash",
+      messages: [{ role: "user", content: "hi" }]
+    });
+    expect(out).not.toHaveProperty("temperature");
+    expect(out).not.toHaveProperty("top_p");
+    expect(out).not.toHaveProperty("top_k");
+    expect(JSON.stringify(out)).not.toMatch(/thinkingBudget|thinking_budget/);
+  });
+
+  it("maps a nested thinking budget to reasoning_effort and drops the number", () => {
+    const out = sanitizeGeminiOpenAiBody({
+      model: "gemini-3.5-flash-lite",
+      temperature: 0,
+      extra_body: {
+        generationConfig: {
+          temperature: 0,
+          topP: 0.9,
+          thinkingConfig: { thinkingBudget: 0, includeThoughts: false }
+        }
+      }
+    });
+    expect(out.temperature).toBeUndefined();
+    expect(out.reasoning_effort).toBe("minimal");
+    expect(out.extra_body.generationConfig).toEqual({
+      thinkingConfig: { includeThoughts: false }
+    });
+    expect(JSON.stringify(out)).not.toMatch(/thinkingBudget|thinking_budget|"topP"|"temperature"/);
+  });
+
+  it("does not overwrite an existing reasoning_effort when mapping a budget", () => {
+    const out = sanitizeGeminiOpenAiBody({
+      model: "gemini-3.5-flash-lite",
+      reasoning_effort: "low",
+      thinking_budget: 24576
+    });
+    expect(out.reasoning_effort).toBe("low");
+    expect(out).not.toHaveProperty("thinking_budget");
+  });
+
+  it("leaves Gemini 2.5 and Ollama bodies unchanged, including temperature", () => {
+    const flash = { model: "gemini-2.5-flash-lite", temperature: 0, top_p: 1 };
+    expect(sanitizeGeminiOpenAiBody(flash)).toBe(flash);
+    const ollama = { model: "qwen3:4b-instruct", temperature: 0 };
+    expect(sanitizeGeminiOpenAiBody(ollama)).toBe(ollama);
+    expect(sanitizeGeminiOpenAiBody(null)).toBeNull();
+  });
+
+  it("returns the same object when a Gemini 3 body has nothing legacy to strip", () => {
+    const clean = { model: "gemini-3.8-flash", messages: [] };
+    expect(sanitizeGeminiOpenAiBody(clean)).toBe(clean);
+  });
+
+  it("matches the shared budget-to-level cutoffs", () => {
+    expect(thinkingLevelForBudget(0)).toBe("minimal");
+    expect(thinkingLevelForBudget(1024)).toBe("low");
+    expect(thinkingLevelForBudget(8192)).toBe("medium");
+    expect(thinkingLevelForBudget(-1)).toBe("high");
+    expect(thinkingLevelForBudget(24576)).toBe("high");
   });
 });

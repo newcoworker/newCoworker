@@ -12,6 +12,7 @@ import {
   type ContactTimelineEvent
 } from "../../supabase/functions/_shared/contact_context";
 import { currentDateTimeLine } from "../../supabase/functions/_shared/datetime_line";
+import { geminiTextGenerationConfig } from "../../supabase/functions/_shared/gemini_thinking";
 import {
   REASONING_PROMPT_INSTRUCTION,
   splitReplyReasoning
@@ -185,17 +186,15 @@ async function smsStep(contents: Content[]): Promise<{
           systemInstruction: { parts: [{ text: SYSTEM }] },
           contents,
           tools: [{ functionDeclarations: DECLARATIONS }],
-          generationConfig: {
+          generationConfig: geminiTextGenerationConfig({
+            model: SMS_TOOLS_MODEL,
+            // Gemini 3 drops temperature (Google's default). 2.5 still
+            // sends 0. "low" keeps some reasoning for tool choice without
+            // letting hidden thinking truncate the visible reply.
             temperature: 0,
             maxOutputTokens: 1500,
-            // Same posture as the voice-tools harness: "low" keeps some
-            // reasoning for tool choice without letting hidden thinking
-            // truncate the visible reply. Gated on the family: Gemini 2.5
-            // rejects thinkingLevel.
-            ...(/^gemini-3/i.test(SMS_TOOLS_MODEL)
-              ? { thinkingConfig: { thinkingLevel: "low" } }
-              : {})
-          }
+            thinkingLevel: "low"
+          })
         })
       });
       const transient = res.status === 429 || res.status >= 500;

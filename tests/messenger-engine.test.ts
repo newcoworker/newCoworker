@@ -236,14 +236,14 @@ describe("messengerEngineModel", () => {
 });
 
 describe("runMessengerGeminiTurn", () => {
-  it("omits thinkingLevel for a non-Gemini-3 model override (2.5 rejects it)", async () => {
+  it("still names thinkingLevel low for a 2.5 override (the client maps it to a budget)", async () => {
     const deps = makeDeps({
       env: { GOOGLE_API_KEY: "k", MESSENGER_GEMINI_ENGINE_MODEL: "gemini-2.5-flash" }
     });
     await runMessengerGeminiTurn(ARGS, deps);
     const step = vi.mocked(deps.chatStep).mock.calls[0][0];
     expect(step.model).toBe("gemini-2.5-flash");
-    expect(step.thinkingLevel).toBeUndefined();
+    expect(step.thinkingLevel).toBe("low");
   });
 
   it("throws messenger_engine_no_key without a Google key (GEMINI_API_KEY accepted)", async () => {

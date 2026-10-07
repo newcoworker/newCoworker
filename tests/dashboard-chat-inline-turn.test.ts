@@ -213,12 +213,12 @@ describe("runInlineChatTurn, plain turns", () => {
     expect(chatStep.mock.calls[0][0].thinkingLevel).toBe("low");
   });
 
-  it("omits thinkingLevel for a non-Gemini-3 model override (2.5 rejects it)", async () => {
+  it("still names thinkingLevel for a 2.5 override (the client maps it to a budget)", async () => {
     process.env.DASHBOARD_CHAT_MODEL = "gemini-2.5-flash";
     const chatStep = vi.fn(async (_p: GeminiChatStepParams) => textStep("ok"));
     await runInlineChatTurn(baseArgs(), { chatStep });
     expect(chatStep.mock.calls[0][0].model).toBe("gemini-2.5-flash");
-    expect(chatStep.mock.calls[0][0].thinkingLevel).toBeUndefined();
+    expect(chatStep.mock.calls[0][0].thinkingLevel).toBe("low");
   });
 
   it("declares the knowledge tool by default and omits it when the toggle is off", async () => {

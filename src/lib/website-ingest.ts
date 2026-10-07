@@ -919,10 +919,13 @@ async function defaultGeminiSummarize(
         // spent 1126 tokens thinking and truncated the summary at MAX_TOKENS
         // (probed 2026-07-16). `minimal` hands the whole budget to the
         // summary (probe: STOP, 0 thought tokens, fuller output, fastest),
-        // a structured summarization needs no chain-of-thought. Same guard
-        // pattern as knowledge-tools (#658); 2.5-era models reject the field.
+        // a structured summarization needs no chain-of-thought. Same posture
+        // as knowledge-tools (#658). A 2.5 override gets the mapped budget.
         maxOutputTokens: 1500,
-        ...(/^gemini-3/i.test(model) ? { thinkingLevel: "minimal" as const } : {}),
+        // The client sends thinkingLevel on Gemini 3 and the mapped
+        // thinkingBudget on 2.5, so a GEMINI_SUMMARY_MODEL override of
+        // either family gets a thinking config it accepts.
+        thinkingLevel: "minimal",
         signal: controller.signal
       });
       if (meterBusinessId) {

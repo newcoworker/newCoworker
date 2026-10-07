@@ -458,13 +458,13 @@ describe("lookupBusinessKnowledge", () => {
     expect(gemini.mock.calls[0][0].apiKey).toBe("alt-key");
   });
 
-  it("omits thinkingLevel for non-Gemini-3 model overrides (2.5 rejects the field)", async () => {
+  it("still names thinkingLevel minimal for a 2.5 override (the client maps it to a budget)", async () => {
     process.env.GEMINI_ROWBOAT_MODEL = "gemini-2.5-flash";
     gemini.mockResolvedValue(geminiOk("answer", null));
     const result = await lookupBusinessKnowledge(BIZ, "hours?");
     expect(result.ok).toBe(true);
     expect(gemini.mock.calls[0][0].model).toBe("gemini-2.5-flash");
-    expect(gemini.mock.calls[0][0].thinkingLevel).toBeUndefined();
+    expect(gemini.mock.calls[0][0].thinkingLevel).toBe("minimal");
     expect(gemini.mock.calls[0][0].maxOutputTokens).toBe(300);
   });
 

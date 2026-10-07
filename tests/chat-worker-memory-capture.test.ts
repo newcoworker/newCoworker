@@ -245,11 +245,16 @@ describe("buildExtractionRequestBodyOpenAI", () => {
     expect(body.messages[1].content).toContain("Never discuss budget");
   });
 
-  it("constrains Gemini 3 thinking via reasoning_effort; 2.5/local bodies stay byte-identical", () => {
+  it("constrains Gemini 3 thinking via reasoning_effort and omits legacy sampling fields", () => {
     const g3 = buildExtractionRequestBodyOpenAI("gemini-3.5-flash-lite", "never discuss budget");
     expect(g3.reasoning_effort).toBe("low");
+    expect(g3).not.toHaveProperty("temperature");
+    expect(g3).not.toHaveProperty("top_p");
+    expect(g3).not.toHaveProperty("top_k");
+    expect(JSON.stringify(g3)).not.toMatch(/thinkingBudget|thinking_budget/);
     const g25 = buildExtractionRequestBodyOpenAI("gemini-2.5-flash-lite", "never discuss budget");
     expect("reasoning_effort" in g25).toBe(false);
+    expect(g25.temperature).toBe(0);
   });
 });
 

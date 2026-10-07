@@ -239,6 +239,68 @@ describe("geminiGenerateText", () => {
     });
   });
 
+  it("omits temperature, topP, topK, and thinkingBudget for a Gemini 3 model", async () => {
+    const fetchStub = vi.fn(
+      async (): Promise<Response> =>
+        new Response(
+          JSON.stringify({ candidates: [{ content: { parts: [{ text: "ok" }] } }] }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        )
+    );
+    vi.stubGlobal("fetch", fetchStub);
+
+    await geminiGenerateText({
+      apiKey: "k",
+      model: "gemini-3.5-flash-lite",
+      systemInstruction: "s",
+      userText: "u",
+      temperature: 0,
+      responseMimeType: "application/json",
+      thinkingLevel: "minimal"
+    });
+
+    const [, init] = fetchStub.mock.calls[0] as unknown as [string, RequestInit];
+    const parsed = JSON.parse(String(init?.body ?? "{}"));
+    expect(parsed.generationConfig).toEqual({
+      maxOutputTokens: 1500,
+      responseMimeType: "application/json",
+      thinkingConfig: { thinkingLevel: "minimal" }
+    });
+    expect(parsed.generationConfig).not.toHaveProperty("temperature");
+    expect(parsed.generationConfig).not.toHaveProperty("topP");
+    expect(parsed.generationConfig).not.toHaveProperty("topK");
+    expect(parsed.generationConfig.thinkingConfig).not.toHaveProperty("thinkingBudget");
+  });
+
+  it("maps thinkingLevel to thinkingBudget for a Gemini 2.5 model", async () => {
+    const fetchStub = vi.fn(
+      async (): Promise<Response> =>
+        new Response(
+          JSON.stringify({ candidates: [{ content: { parts: [{ text: "ok" }] } }] }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        )
+    );
+    vi.stubGlobal("fetch", fetchStub);
+
+    await geminiGenerateText({
+      apiKey: "k",
+      model: "gemini-2.5-flash-lite",
+      systemInstruction: "s",
+      userText: "u",
+      temperature: 0.3,
+      thinkingLevel: "low"
+    });
+
+    const [, init] = fetchStub.mock.calls[0] as unknown as [string, RequestInit];
+    const parsed = JSON.parse(String(init?.body ?? "{}"));
+    expect(parsed.generationConfig).toEqual({
+      temperature: 0.3,
+      maxOutputTokens: 1500,
+      thinkingConfig: { thinkingBudget: 1024 }
+    });
+    expect(JSON.stringify(parsed)).not.toContain("thinkingLevel");
+  });
+
   it("forwards thinkingLevel into generationConfig.thinkingConfig when provided", async () => {
     const fetchStub = vi.fn(
       async (): Promise<Response> =>
@@ -555,6 +617,10 @@ describe("thinking-level rejection retry", () => {
     const second = JSON.parse(String((fetchStub.mock.calls[1] as [string, RequestInit])[1].body));
     expect(first.generationConfig.thinkingConfig).toEqual({ thinkingLevel: "minimal" });
     expect(second.generationConfig.thinkingConfig).toEqual({ thinkingLevel: "low" });
+    expect(first.generationConfig).not.toHaveProperty("temperature");
+    expect(second.generationConfig).not.toHaveProperty("temperature");
+    expect(first.generationConfig).not.toHaveProperty("topP");
+    expect(first.generationConfig.thinkingConfig).not.toHaveProperty("thinkingBudget");
   });
 
   it("drops thinkingConfig on retry when a non-minimal level is rejected", async () => {

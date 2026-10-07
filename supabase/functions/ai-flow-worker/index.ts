@@ -21,6 +21,7 @@
  *     then dead-letter as failed.
  *   - approval_gate (not yet approved) → awaiting_approval, run paused.
  */
+import { geminiTextGenerationConfig } from "../_shared/gemini_thinking.ts";
 import { serve } from "https://deno.land/std@0.208.0/http/server.ts";
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2.45.0";
 import { assertCronAuth } from "../_shared/cron_auth.ts";
@@ -5461,27 +5462,29 @@ async function geminiJsonForPrompt(
   //
   // Structured extraction/classify needs no chain-of-thought, and Gemini 3
   // thinking tokens BILL as output: "minimal" keeps the spend on the answer
-  // (same posture as knowledge lookups). Gated on the family: Gemini 2.5
-  // rejects thinkingLevel. Which values a model accepts ALSO varies within
-  // the family (live-verified 2026-08-14: gemini-3.7-flash 400s on "minimal"
-  // while 3.5-flash-lite accepts it), so a thinking-level 400 retries once
-  // at "low" instead of failing the run. Lockstep with
+  // (same posture as knowledge lookups). geminiTextGenerationConfig sends
+  // thinkingLevel on Gemini 3 and the mapped thinkingBudget on 2.5, and
+  // omits temperature on Gemini 3 (Google's default; temperature 0 used to
+  // pin these draws). Which thinkingLevel values a model accepts varies
+  // within the family (live-verified 2026-08-14: gemini-3.7-flash 400s on
+  // "minimal" while 3.5-flash-lite accepts it), so a thinking-level 400
+  // retries once at "low" instead of failing the run. Lockstep with
   // isThinkingLevelRejection in src/lib/gemini-generate-content.ts.
-  const wantsThinking = /^gemini-3/i.test(GEMINI_MODEL);
   const requestInit = (thinkingLevel: "minimal" | "low" | null): RequestInit => ({
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       contents: [{ role: "user", parts: [{ text: prompt }] }],
-      generationConfig: {
+      generationConfig: geminiTextGenerationConfig({
+        model: GEMINI_MODEL,
         temperature: 0,
         responseMimeType: "application/json",
-        ...(thinkingLevel ? { thinkingConfig: { thinkingLevel } } : {})
-      }
+        thinkingLevel
+      })
     })
   });
-  let res = await fetchWithTransientRetry(url, requestInit(wantsThinking ? "minimal" : null));
-  if (!res.ok && wantsThinking && res.status === 400) {
+  let res = await fetchWithTransientRetry(url, requestInit("minimal"));
+  if (!res.ok && res.status === 400) {
     const errText = await res.text().catch(() => "");
     if (/thinking[\s_-]?(level|config)/i.test(errText)) {
       res = await fetchWithTransientRetry(url, requestInit("low"));
