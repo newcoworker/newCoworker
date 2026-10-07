@@ -12,7 +12,7 @@
  * A real out-of-office event is read separately by the caller.
  */
 
-export type BusyCalendarWarningReason = "not_shared" | "unreadable";
+type BusyCalendarWarningReason = "not_shared" | "unreadable";
 
 export type BusyCalendarWarning = {
   id: string;
