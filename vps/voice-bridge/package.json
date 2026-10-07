@@ -10,14 +10,14 @@
     "dev": "tsx watch src/index.ts"
   },
   "dependencies": {
-    "@google/genai": "^2.24.0",
+    "@google/genai": "^2.27.0",
     "@supabase/supabase-js": "^2.117.2",
-    "dotenv": "^18.0.4",
+    "dotenv": "^18.0.5",
     "ws": "^8.22.0"
   },
   "devDependencies": {
-    "@types/node": "^26.6.3",
-    "@types/ws": "^8.5.13",
+    "@types/node": "^26.6.4",
+    "@types/ws": "^8.18.2",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2"
   }
