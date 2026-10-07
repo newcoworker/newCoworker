@@ -61,20 +61,27 @@ export async function GET(request: Request) {
     // result is the worst ordering: they granted access we then threw away. So
     // refuse early WHEN WE CAN.
     //
-    // We cannot always. A reconnect consumes no seat (the callback updates the
-    // existing row in place), and which account they will pick is unknowable
-    // until after consent. Refusing every at-cap owner would block the single
-    // most important case this whole migration depends on: a Starter tenant
-    // whose cap is 1, already holding one Nango Outlook row, trying to move it
-    // to first-party. They would be permanently stuck on Nango.
+    // We cannot always. Reconnecting a row that is already a seat consumes
+    // none (the callback updates that row in place), and which account they
+    // will pick is unknowable until after consent. Refusing every at-cap
+    // owner would block the single most important case this whole migration
+    // depends on: a Starter tenant whose cap is 1, already holding one Nango
+    // Outlook row, trying to move it to first-party. They would be
+    // permanently stuck on Nango.
     //
-    // So: refuse early only when the business has NO Outlook row at all, where
-    // the request can only be a new connection. Otherwise let the flow run and
-    // let the callback settle it against the real account identity.
+    // An inactive row is not a seat, so reviving it is a new connection.
+    // Counting it here would send an at-cap owner through consent only to
+    // refuse them, and would let the callback land an 11th active row.
+    //
+    // So: refuse early when the business has no active Outlook row. When one
+    // exists, the request might be a reconnect of a seat they already hold,
+    // so let the flow run and let the callback settle the real account.
     const capState = await resolveWorkspaceConnectionCapState(parsed.data);
     if (capState.atCap) {
       const rows = await listWorkspaceOAuthConnections(parsed.data);
-      const couldBeReconnect = rows.some((r) => r.provider_config_key === OUTLOOK_KEY);
+      const couldBeReconnect = rows.some(
+        (r) => r.provider_config_key === OUTLOOK_KEY && r.is_active === true
+      );
       if (!couldBeReconnect) {
         return dashboardRedirect(request, {
           error: workspaceConnectionCapMessage(capState)

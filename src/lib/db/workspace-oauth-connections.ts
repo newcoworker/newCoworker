@@ -69,6 +69,13 @@ export type WorkspaceOAuthConnectionRow = {
 const CONNECTION_COLUMNS =
   "id, business_id, provider_config_key, connection_id, metadata, transport, is_active, needs_reauth, last_healthy_at, reauth_email_count, reauth_email_last_sent_at, oauth_scope, created_at, updated_at";
 
+/**
+ * Every connection row for the business, including `is_active = false`.
+ *
+ * Cleanup, reconnect-in-place, and anything that must reuse a deactivated
+ * row call this. Surfaces that mean "connected" call
+ * {@link listActiveWorkspaceOAuthConnections} instead.
+ */
 export async function listWorkspaceOAuthConnections(
   businessId: string,
   client?: SupabaseClient
@@ -84,6 +91,29 @@ export async function listWorkspaceOAuthConnections(
   return ((data ?? []) as WorkspaceOAuthConnectionRow[]).map((row) =>
     withReauthColumnDefaults(row)
   );
+}
+
+/**
+ * Connections the product treats as connected.
+ *
+ * Dashboard tiles and the connection cap, the send-from picker, the AiFlow
+ * From picker, and the flow compiler read this. A row with `is_active =
+ * false` stays in the table (reconnect reuses it when a seat is free, and
+ * cleanup, admin, and reauth reads still use
+ * {@link listWorkspaceOAuthConnections}) but it is not a seat and not a
+ * choice. `needs_reauth` stays in this list: the owner
+ * still has the account, they just have to reconnect it.
+ *
+ * Voice-tool resolution and the Bookings busy-calendar checkboxes already
+ * skip inactive rows on their own and still read the full list. The busy
+ * picker has to tell a turned-off account from a missing one.
+ */
+export async function listActiveWorkspaceOAuthConnections(
+  businessId: string,
+  client?: SupabaseClient
+): Promise<WorkspaceOAuthConnectionRow[]> {
+  const rows = await listWorkspaceOAuthConnections(businessId, client);
+  return rows.filter((row) => row.is_active === true);
 }
 
 export async function getWorkspaceOAuthConnection(

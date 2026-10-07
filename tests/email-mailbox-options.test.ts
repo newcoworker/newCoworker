@@ -12,16 +12,17 @@ vi.mock("@/lib/email/tenant-mailbox", () => ({
 }));
 
 vi.mock("@/lib/db/workspace-oauth-connections", () => ({
-  listWorkspaceOAuthConnections: vi.fn()
+  listActiveWorkspaceOAuthConnections: vi.fn()
 }));
 
 import {
   connectionEmail,
+  listConnectedMailboxes,
   listOutreachSendFromOptions,
   listSendFromOptions
 } from "@/lib/email/mailbox-options";
 import { getTenantMailbox } from "@/lib/email/tenant-mailbox";
-import { listWorkspaceOAuthConnections } from "@/lib/db/workspace-oauth-connections";
+import { listActiveWorkspaceOAuthConnections } from "@/lib/db/workspace-oauth-connections";
 
 const BIZ = "ABCD1234-1111-4111-8111-111111111111";
 
@@ -88,7 +89,7 @@ describe("listSendFromOptions", () => {
       created_at: "",
       updated_at: ""
     });
-    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
+    vi.mocked(listActiveWorkspaceOAuthConnections).mockResolvedValue([
       conn({ id: "g1", provider_config_key: "gmail", metadata: { email: "amy@gmail.com" } }),
       conn({ id: "o1", provider_config_key: "outlook", metadata: {} }),
       conn({ id: "cal", provider_config_key: "google-calendar", metadata: {} })
@@ -103,7 +104,7 @@ describe("listSendFromOptions", () => {
 
   it("derives the coworker address from the business id when no mailbox is reserved", async () => {
     vi.mocked(getTenantMailbox).mockResolvedValue(null);
-    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([]);
+    vi.mocked(listActiveWorkspaceOAuthConnections).mockResolvedValue([]);
 
     await expect(listSendFromOptions(BIZ)).resolves.toEqual([
       {
@@ -123,7 +124,7 @@ describe("listOutreachSendFromOptions (cold email is a shorter list)", () => {
     // every tenant. The prospecting send path only speaks Gmail/Outlook for
     // the same reason, so offering the coworker mailbox would be a dropdown
     // entry that cannot send.
-    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
+    vi.mocked(listActiveWorkspaceOAuthConnections).mockResolvedValue([
       conn({ id: "c1", metadata: { provider_account_email: "sales@acme.test" } }),
       // Not a mailbox: a calendar-only grant cannot send, so it is not offered.
       conn({ id: "c2", provider_config_key: "google-calendar" }),
@@ -139,11 +140,21 @@ describe("listOutreachSendFromOptions (cold email is a shorter list)", () => {
     expect(getTenantMailbox).not.toHaveBeenCalled();
   });
 
+  it("does not offer a deactivated mailbox", async () => {
+    vi.mocked(listActiveWorkspaceOAuthConnections).mockResolvedValue([
+      conn({ id: "g1", metadata: { provider_account_email: "live@acme.test" } })
+    ]);
+    expect(await listConnectedMailboxes(BIZ)).toEqual([
+      { id: "g1", label: "Gmail: live@acme.test", email: "live@acme.test" }
+    ]);
+    expect(listActiveWorkspaceOAuthConnections).toHaveBeenCalledWith(BIZ);
+  });
+
   it("returns nothing at all when no mailbox is connected", async () => {
     // Not even the Automatic entry: on its own it would read as though
     // outreach were ready to send, when there is no send path at all. The
     // caller turns the empty list into a blocker.
-    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
+    vi.mocked(listActiveWorkspaceOAuthConnections).mockResolvedValue([
       conn({ id: "c2", provider_config_key: "google-calendar" })
     ]);
     expect(await listOutreachSendFromOptions(BIZ)).toEqual([]);

@@ -18,7 +18,7 @@ import {
   getTenantMailbox,
   tenantMailboxAddress
 } from "@/lib/email/tenant-mailbox";
-import { listWorkspaceOAuthConnections } from "@/lib/db/workspace-oauth-connections";
+import { listActiveWorkspaceOAuthConnections } from "@/lib/db/workspace-oauth-connections";
 
 export type SendFromOption = {
   /** "" = the AI coworker mailbox; otherwise a workspace_oauth_connections.id. */
@@ -79,7 +79,7 @@ export async function listSendFromOptions(
  * offer the coworker mailbox: see `listOutreachSendFromOptions`.
  */
 export async function listConnectedMailboxes(businessId: string): Promise<SendFromOption[]> {
-  const conns = await listWorkspaceOAuthConnections(businessId);
+  const conns = await listActiveWorkspaceOAuthConnections(businessId);
   const options: SendFromOption[] = [];
   for (const c of conns) {
     if (!isEmailProviderConfigKey(c.provider_config_key)) continue;

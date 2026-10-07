@@ -13,7 +13,7 @@ import { getAuthUser } from "@/lib/auth";
 import { can } from "@/lib/authz/policy";
 import { resolveActiveBusinessContext } from "@/lib/dashboard/active-business";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
-import { listWorkspaceOAuthConnections } from "@/lib/db/workspace-oauth-connections";
+import { listActiveWorkspaceOAuthConnections } from "@/lib/db/workspace-oauth-connections";
 import {
   workspaceConnectionCapState,
   type WorkspaceConnectionCapState
@@ -48,7 +48,7 @@ export type IntegrationsContext = {
   canManageApiKeys: boolean;
   /** False on starter: Zapier/API webhooks are a Standard-tier perk. */
   webhooksEnabled: boolean;
-  workspaceConnections: Awaited<ReturnType<typeof listWorkspaceOAuthConnections>>;
+  workspaceConnections: Awaited<ReturnType<typeof listActiveWorkspaceOAuthConnections>>;
   /** Tier cap on Nango workspace connections (max null = unlimited). */
   workspaceConnectionCap: WorkspaceConnectionCapState;
   customIntegrations: Awaited<ReturnType<typeof listCustomIntegrations>>;
@@ -123,7 +123,7 @@ export async function loadIntegrationsContext(
   const businessId = businessRow?.id ?? null;
 
   const workspaceConnections = businessId
-    ? await listWorkspaceOAuthConnections(businessId)
+    ? await listActiveWorkspaceOAuthConnections(businessId)
     : [];
 
   return {

@@ -3,7 +3,7 @@ import {
   deleteWorkspaceOAuthConnection,
   getWorkspaceConnectionSecrets,
   getWorkspaceOAuthConnection,
-  listWorkspaceOAuthConnections
+  listActiveWorkspaceOAuthConnections
 } from "@/lib/db/workspace-oauth-connections";
 import { errorResponse, handleRouteError, successResponse } from "@/lib/api-response";
 import {
@@ -38,7 +38,7 @@ export async function GET(request: Request) {
     }
 
     await requireBusinessRole(parsed.data, "manage_settings");
-    const rows = await listWorkspaceOAuthConnections(parsed.data);
+    const rows = await listActiveWorkspaceOAuthConnections(parsed.data);
     return successResponse(
       rows.map((r) => ({
         id: r.id,
