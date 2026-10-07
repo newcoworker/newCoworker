@@ -113,8 +113,8 @@ Submission Approved" for the ChatGPT app (v1.0.0), app id
 `asdk_app_6a7eba8aeff08191bb01050c2f6d4ab5`. The Plugins page now reads
 Published, with View in Directory at
 https://chatgpt.com/plugins/plugin_asdk_app_6a7eba8aeff08191bb01050c2f6d4ab5.
-Customer copy leads with the directory and keeps the pasted URL as the
-developer-mode fallback.
+Customer copy tells people to open Plugins, search, and install. The
+dashboard ChatGPT card does not show the pasted URL.
 
 **No MCP, OAuth, WAF, or sandbox change is required for this approval.** The
 server at `/api/mcp/chatgpt` is already live. Changing tools, names, or
@@ -124,10 +124,13 @@ in place for the next version. Reviewer test texts to Brian from
 `+16023131823` can still happen while the listing is public, and they are
 still by design.
 
-**Customer copy was flipped with the publish.** Dashboard card and
-`/integrations/chatgpt` lead with the directory install and keep the pasted
-URL as the developer-mode fallback. The app is searchable by the verbatim
-name; category placement on the directory's main pages is not guaranteed.
+**Customer copy leads with Plugins.** Dashboard card and
+`/integrations/chatgpt` say open Plugins in ChatGPT, search, and install.
+The ChatGPT card does not show the server URL or a developer-mode paste
+step. Claude's card still does. The public page still says a paid ChatGPT
+plan is required, because OpenAI says some plugins need one and the old
+custom-connector UI did not work on Free. The app is searchable by the
+verbatim name.
 
 See [[project-mcp-annotate-what-a-call-sets-in-motion]] and
 [[project-supabase-oauth-server-capabilities]].

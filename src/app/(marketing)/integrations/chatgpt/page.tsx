@@ -47,7 +47,7 @@ export default async function ChatGptIntegrationPage() {
     { icon: MessageSquareText, title: t("featureMessageTitle"), body: t("featureMessageBody") },
     { icon: CalendarCheck, title: t("featureBookTitle"), body: t("featureBookBody") }
   ];
-  const steps = [t("step1"), t("step2"), t("step3")];
+  const steps = [t("step1"), t("step2")];
 
   return (
     <div className="min-h-screen bg-deep-ink text-parchment">

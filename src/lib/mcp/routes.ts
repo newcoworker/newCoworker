@@ -33,6 +33,15 @@ export function mcpResourceMetadataPath(client: McpClient): string {
 }
 
 /**
+ * Whether the dashboard connector card shows the MCP URL and the step that
+ * pastes it. ChatGPT is a published plugin, so customers open Plugins,
+ * search, and install. Claude is still a custom connector and needs the URL.
+ */
+export function mcpConnectorCardShowsEndpoint(client: McpClient): boolean {
+  return client !== "chatgpt";
+}
+
+/**
  * Is this pathname one of our MCP endpoints?
  *
  * Deliberately an exact match against the known routes rather than a
