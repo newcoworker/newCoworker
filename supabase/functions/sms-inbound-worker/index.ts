@@ -343,6 +343,43 @@ async function fetchContactBookingLine(
   }
 }
 
+/** Sales-mode prompt block, or null when the toggle is off or the platform is quiet. */
+async function fetchSalesModePrompt(businessId: string): Promise<string | null> {
+  const base = (
+    Deno.env.get("AIFLOW_PLATFORM_URL") ??
+    Deno.env.get("NEXT_PUBLIC_APP_URL") ??
+    ""
+  )
+    .trim()
+    .replace(/\/$/, "");
+  const secret = Deno.env.get("INTERNAL_CRON_SECRET") ?? "";
+  if (!base || !secret) return null;
+  try {
+    const res = await fetch(`${base}/api/internal/sales-mode-context`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${secret}`
+      },
+      body: JSON.stringify({ businessId, surface: "sms" }),
+      signal: AbortSignal.timeout(BOOKING_CONTEXT_TIMEOUT_MS)
+    });
+    if (!res.ok) {
+      console.error("sales mode context answered", res.status);
+      await res.body?.cancel();
+      return null;
+    }
+    const payload = (await res.json().catch(() => null)) as {
+      data?: { prompt?: string | null };
+    } | null;
+    const prompt = payload?.data?.prompt;
+    return typeof prompt === "string" && prompt.trim() ? prompt.trim() : null;
+  } catch (e) {
+    console.error("sales mode context unreachable", e);
+    return null;
+  }
+}
+
 // --- Agent-invocable AiFlows (the start_aiflow_for_contact discovery block) --
 // The customer-facing model may enroll the CURRENT texter into flows the
 // owner explicitly flagged `options.agentInvocable`, and it can only target
@@ -1763,6 +1800,10 @@ serve(async (req: Request) => {
         ? null
         : await fetchContactBookingLine(job.business_id, fromE164, businessTimezone);
       const bookingStatus = bookingLine ? `Booking status: ${bookingLine}` : null;
+      // Sales mode is null for every tenant who leaves the toggle off, so
+      // the preamble stays byte-identical. Skipped on cached re-sends for
+      // the same reason as the booking line.
+      const salesMode = cachedResend ? null : await fetchSalesModePrompt(job.business_id);
       // Agent-invocable flows discovery ("Automations you may start"), the
       // visibility half of the start_aiflow_for_contact gate. Null (and a
       // byte-identical preamble) for every tenant with no flagged flows;
@@ -1828,7 +1869,7 @@ serve(async (req: Request) => {
       const dateAndPhoneLines = [identityLine, groundedActionsLine, conversationQualityLine, SMS_TIMEZONE_LINE, SMS_TIME_HONESTY_LINE, emojiIntensityLine, NO_EM_DASH_PROMPT_LINE, US_SPELLING_PROMPT_LINE, dateLine, phoneLine, languageLine]
         .filter(Boolean)
         .join("\n\n");
-      customerPreamble = [dateAndPhoneLines, memoryPreamble, bookingStatus, agentFlowsBlock, contactTimeline, flowContext]
+      customerPreamble = [dateAndPhoneLines, salesMode, memoryPreamble, bookingStatus, agentFlowsBlock, contactTimeline, flowContext]
         .filter((part): part is string => Boolean(part))
         .join("\n\n");
       // Decision-engine capture (PRD Ch. 6): ask the model to end its reply
