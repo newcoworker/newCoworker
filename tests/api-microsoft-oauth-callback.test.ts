@@ -147,6 +147,25 @@ describe("microsoft callback: the identity's aliases reach the matcher", () => {
   });
 });
 
+describe("microsoft callback: a deactivated row reconnects in place", () => {
+  it("flips the inactive row instead of inserting a second connection", async () => {
+    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
+      outlookRow({
+        is_active: false,
+        metadata: { provider_account_email: REAL }
+      })
+    ] as never);
+
+    const res = await CALLBACK(callbackRequest());
+
+    expect(flipWorkspaceConnectionToDirect).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "row-1" })
+    );
+    expect(insertDirectWorkspaceConnection).not.toHaveBeenCalled();
+    expect(res.headers.get("location")).toContain("workspace=connected");
+  });
+});
+
 describe("microsoft callback: the verify path probes through the transport seam", () => {
   const unlabeled = () => outlookRow({ metadata: {} });
 

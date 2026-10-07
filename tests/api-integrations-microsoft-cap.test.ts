@@ -128,6 +128,22 @@ describe("microsoft connect: cap gate before consent", () => {
     );
   });
 
+  it("ALLOWS an at-cap owner through when the only Outlook row is inactive", async () => {
+    // Deactivating a row frees its seat, but reconnect must still find that
+    // row. The early cap refusal looks at the full list, not the active one.
+    vi.mocked(resolveWorkspaceConnectionCapState).mockResolvedValue(AT_CAP);
+    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
+      outlookRow({ is_active: false })
+    ]);
+
+    const res = await CONNECT(connectRequest());
+
+    expect(res.status).toBe(307);
+    expect(res.headers.get("location") ?? "").toContain(
+      "login.microsoftonline.com/common/oauth2/v2.0/authorize"
+    );
+  });
+
   it("does not even read the rows when under the cap", async () => {
     vi.mocked(resolveWorkspaceConnectionCapState).mockResolvedValue(UNDER_CAP);
 

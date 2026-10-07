@@ -9,7 +9,10 @@ vi.mock("@/lib/supabase/server", () => ({
 }));
 
 vi.mock("@/lib/db/workspace-oauth-connections", () => ({
-  listWorkspaceOAuthConnections: (...a: unknown[]) => mockListConnections(...a)
+  listActiveWorkspaceOAuthConnections: async (...a: unknown[]) => {
+    const rows = (await mockListConnections(...a)) as { is_active?: boolean }[];
+    return rows.filter((row) => row.is_active === true);
+  }
 }));
 
 import {
@@ -103,7 +106,10 @@ describe("resolveWorkspaceConnectionCapState", () => {
   it("reads tier + enterprise override and counts rows", async () => {
     const db = mockDb({ tier: "enterprise", enterprise_limits: { workspaceConnectionsMax: 2 } });
     mockCreateClient.mockResolvedValue(db);
-    mockListConnections.mockResolvedValue([{ id: "a" }, { id: "b" }]);
+    mockListConnections.mockResolvedValue([
+      { id: "a", is_active: true },
+      { id: "b", is_active: true }
+    ]);
 
     const state = await resolveWorkspaceConnectionCapState("biz-1");
     expect(state).toEqual({ used: 2, max: 2, atCap: true });
@@ -126,15 +132,27 @@ describe("resolveWorkspaceConnectionCapState", () => {
       resolveWorkspaceConnectionCapState("biz-1", db as never)
     ).rejects.toThrow("resolveWorkspaceConnectionCapState: boom");
   });
+
+  it("does not count an inactive row toward the cap", async () => {
+    const db = mockDb({ tier: "standard", enterprise_limits: null });
+    mockListConnections.mockResolvedValue([
+      { id: "live", is_active: true, created_at: "2026-07-02T00:00:00Z" },
+      { id: "off", is_active: false, created_at: "2026-06-01T00:00:00Z" }
+    ]);
+
+    const state = await resolveWorkspaceConnectionCapState("biz-1", db as never);
+    expect(state).toEqual({ used: 1, max: 10, atCap: false });
+  });
 });
 
 describe("settleWorkspaceConnectionInsert (post-insert race settle)", () => {
-  function rows(specs: Array<{ id: string; at: string; key?: string; conn?: string }>) {
+  function rows(specs: Array<{ id: string; at: string; key?: string; conn?: string; active?: boolean }>) {
     return specs.map((s) => ({
       id: s.id,
       created_at: s.at,
       provider_config_key: s.key ?? "google-mail",
-      connection_id: s.conn ?? s.id
+      connection_id: s.conn ?? s.id,
+      is_active: s.active !== false
     }));
   }
 
@@ -229,18 +247,31 @@ describe("settleWorkspaceConnectionInsert (post-insert race settle)", () => {
       settleWorkspaceConnectionInsert("biz-1", "r1", db as never)
     ).rejects.toThrow("settleWorkspaceConnectionInsert: boom");
   });
+
+  it("does not let an inactive row hold a seat ahead of a new active row", async () => {
+    const db = mockDb({ tier: "starter", enterprise_limits: null });
+    mockListConnections.mockResolvedValue(
+      rows([
+        { id: "off", at: "2026-06-01T00:00:00Z", active: false },
+        { id: "live", at: "2026-07-02T00:00:00Z", conn: "c-new" }
+      ])
+    );
+    const settlement = await settleWorkspaceConnectionInsert("biz-1", "live", db as never);
+    expect(settlement.state).toEqual({ used: 1, max: 1, atCap: true });
+    expect(settlement.evictRowId).toBeNull();
+  });
 });
 
 describe("assertWorkspaceConnectionAllowed", () => {
   it("passes below the cap", async () => {
     const db = mockDb({ tier: "standard", enterprise_limits: null });
-    mockListConnections.mockResolvedValue([{ id: "a" }]);
+    mockListConnections.mockResolvedValue([{ id: "a", is_active: true }]);
     await expect(assertWorkspaceConnectionAllowed("biz-1", db as never)).resolves.toBeUndefined();
   });
 
   it("throws a typed error with the owner-facing message at the cap", async () => {
     const db = mockDb({ tier: "starter", enterprise_limits: null });
-    mockListConnections.mockResolvedValue([{ id: "a" }]);
+    mockListConnections.mockResolvedValue([{ id: "a", is_active: true }]);
 
     const err = await assertWorkspaceConnectionAllowed("biz-1", db as never).catch((e) => e);
     expect(err).toBeInstanceOf(WorkspaceConnectionCapError);

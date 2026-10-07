@@ -23,7 +23,7 @@
  */
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
-import { listWorkspaceOAuthConnections } from "@/lib/db/workspace-oauth-connections";
+import { listActiveWorkspaceOAuthConnections } from "@/lib/db/workspace-oauth-connections";
 import { getTierLimits } from "@/lib/plans/limits";
 import type { PlanTier } from "@/lib/plans/tier";
 
@@ -87,7 +87,10 @@ export async function resolveWorkspaceConnectionCapState(
     .maybeSingle();
   if (error) throw new Error(`resolveWorkspaceConnectionCapState: ${error.message}`);
   const row = data as { tier?: string | null; enterprise_limits?: unknown } | null;
-  const rows = await listWorkspaceOAuthConnections(businessId, db);
+  // Inactive rows are not seats. Reconnect still finds them on the full list
+  // and flips is_active back on, so a deactivated account can be restored
+  // without consuming a new seat.
+  const rows = await listActiveWorkspaceOAuthConnections(businessId, db);
   return workspaceConnectionCapState(row?.tier, rows.length, row?.enterprise_limits ?? undefined);
 }
 
@@ -136,7 +139,7 @@ export async function settleWorkspaceConnectionInsert(
     .maybeSingle();
   if (error) throw new Error(`settleWorkspaceConnectionInsert: ${error.message}`);
   const row = data as { tier?: string | null; enterprise_limits?: unknown } | null;
-  const rows = await listWorkspaceOAuthConnections(businessId, db);
+  const rows = await listActiveWorkspaceOAuthConnections(businessId, db);
   const state = workspaceConnectionCapState(row?.tier, rows.length, row?.enterprise_limits ?? undefined);
   if (state.max === null) return { state, evictRowId: null };
 
