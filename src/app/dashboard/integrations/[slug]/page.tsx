@@ -5,7 +5,6 @@ import { Card } from "@/components/ui/Card";
 import { IntegrationCard } from "@/components/dashboard/IntegrationCard";
 import { GoogleConnectButton } from "@/components/dashboard/GoogleConnectButton";
 import { MicrosoftConnectButton } from "@/components/dashboard/MicrosoftConnectButton";
-import { NangoEmailIntegrationActions } from "@/components/dashboard/NangoEmailIntegrationActions";
 import { WorkspaceConnectionList } from "@/components/dashboard/WorkspaceConnectionList";
 import { CustomIntegrationsCard } from "@/components/dashboard/CustomIntegrationsCard";
 import { VagaroIntegrationCard } from "@/components/dashboard/VagaroIntegrationCard";
@@ -30,7 +29,11 @@ import {
   loadIntegrationsContext,
   type IntegrationsContext
 } from "@/lib/dashboard/integrations-context";
-import { getIntegration, type IntegrationSlug } from "@/lib/integrations/registry";
+import {
+  getIntegration,
+  retiredIntegrationHref,
+  type IntegrationSlug
+} from "@/lib/integrations/registry";
 import {
   groupByWorkspaceFamily,
   type WorkspaceFamily
@@ -46,8 +49,10 @@ type SearchParams = Promise<{ error?: string; workspace?: string; meta?: string;
  * The rows one workspace tile owns, in the shape its client components take.
  *
  * Every tile reads the SAME loaded list and filters it here rather than
- * issuing its own query: the plan cap counts one shared pool, so the three
- * pages have to be looking at one snapshot of it.
+ * issuing its own query: the plan cap counts one shared pool, so the
+ * Google and Microsoft 365 pages have to be looking at one snapshot of it.
+ * The split is by provider key, not transport, so a nango-transport
+ * `outlook` row is listed on Microsoft 365 with the direct ones.
  */
 function workspaceRowsFor(ctx: IntegrationsContext, family: WorkspaceFamily) {
   const grouped = groupByWorkspaceFamily(ctx.workspaceConnections, (r) => r.provider_config_key);
@@ -166,23 +171,6 @@ function IntegrationBody({
               reconnectHref={`/api/integrations/microsoft/connect?businessId=${encodeURIComponent(businessId)}&reconnect=1`}
             />
           </div>
-        </IntegrationCard>
-      );
-    }
-    case "workspace": {
-      const rows = workspaceRowsFor(ctx, "other");
-      return (
-        <IntegrationCard
-          title="Other 3rd Party Connections"
-          description="OneDrive, 1Password, and the rest of the long tail connections set up here through Nango. Google and Microsoft 365 have their own pages, and so do Slack and Zoom."
-          icon={getIntegration("workspace")!.icon}
-          status={rows.length > 0 ? "connected" : "disconnected"}
-        >
-          <NangoEmailIntegrationActions
-            businessId={businessId}
-            connections={rows}
-            cap={workspaceCap(ctx)}
-          />
         </IntegrationCard>
       );
     }
@@ -316,10 +304,22 @@ export default async function IntegrationDetailPage({
   searchParams: SearchParams;
 }) {
   const { slug } = await params;
+  const q = await searchParams;
+  // Retired tile: "Other 3rd Party Connections" (`workspace`) used to start
+  // Nango Connect. Send old bookmarks to the hub. Unknown slugs still 404.
+  const retired = retiredIntegrationHref(slug);
+  if (retired) {
+    const forwarded = new URLSearchParams();
+    if (q.error) forwarded.set("error", q.error);
+    if (q.workspace) forwarded.set("workspace", q.workspace);
+    if (q.meta) forwarded.set("meta", q.meta);
+    const qs = forwarded.toString();
+    redirect(`${retired}${qs ? `?${qs}` : ""}`);
+  }
+
   const integration = getIntegration(slug);
   if (!integration) notFound();
 
-  const q = await searchParams;
   const ctx = await loadIntegrationsContext(`/dashboard/integrations/${integration.slug}`);
   if (!ctx.businessId || (integration.ownerOnly && !ctx.canManageApiKeys)) {
     // Forward the OAuth-callback banner params so the hub still shows the
@@ -369,9 +369,7 @@ export default async function IntegrationDetailPage({
       )}
 
       {/* Generic success banner: the Google, Outlook, and Zoom callbacks all
-          land with workspace=connected on their own detail page. The Nango
-          flow lands on the hub instead, because the Connect UI can broker a
-          grant that belongs to one of the other tiles. */}
+          land with workspace=connected on their own detail page. */}
       {q.workspace === "connected" && (
         <Card className="border-claw-green/40 bg-claw-green/5">
           <p className="text-sm text-claw-green">Connected successfully.</p>

@@ -5,7 +5,7 @@ import { useTranslations } from "next-intl";
 import { Button } from "@/components/ui/Button";
 import { Badge } from "@/components/ui/Badge";
 
-export type WorkspaceConnectionClient = {
+type WorkspaceConnectionClient = {
   id: string;
   providerConfigKey: string;
   connectionId: string;
@@ -14,11 +14,11 @@ export type WorkspaceConnectionClient = {
   needsReauth?: boolean;
 };
 
-export type WorkspaceConnectionCapClient = {
+type WorkspaceConnectionCapClient = {
   /**
    * Seats used across the WHOLE table, not just the rows below. The cap is one
-   * shared pool spanning the Google, Microsoft 365, and Other tiles, so each
-   * page reports the same total and the copy says so.
+   * shared pool spanning Google and Microsoft 365 (and any leftover long-tail
+   * row that no longer has a tile), so each page reports the same total.
    */
   used: number;
   /** null = unlimited (enterprise). */
@@ -102,10 +102,11 @@ function connectionPrimaryLabel(
 /**
  * The connected-accounts list, with per-row disconnect and the shared cap copy.
  *
- * Shared by all three workspace tiles (Google, Microsoft 365, and Other 3rd
- * Party Connections). Only the CONNECT action differs between them, so it
- * lives on each page rather than here: first-party OAuth buttons for Google
- * and Microsoft, the Nango Connect UI for the long tail.
+ * Shared by the Google and Microsoft 365 tiles. The connect button lives on
+ * each page (first-party OAuth). A row still on the Nango transport is listed
+ * here the same way: Remove calls DELETE /api/integrations/workspace, which
+ * revokes a nango-transport grant, and the page's connect button reconnects
+ * that row in place.
  */
 export function WorkspaceConnectionList({
   businessId,

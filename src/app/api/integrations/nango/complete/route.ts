@@ -67,10 +67,10 @@ export async function POST(request: Request) {
       parsed.connectionId
     );
 
-    // Defensive tier-cap re-check for NEW connections only (the session
-    // route is the primary gate, but a Connect UI opened before the cap was
-    // reached could complete after it). Re-completing an EXISTING row must
-    // stay allowed: that's the reconnect path.
+    // Defensive tier-cap re-check for NEW connections only. The dashboard
+    // no longer mints a Nango connect session, so this route is not a
+    // customer entry point. Re-completing an EXISTING row must stay
+    // allowed: that's the reconnect path.
     //
     // At the cap the request is NOT refused yet: a reconnect of an
     // already-connected account nets ZERO rows (the continuity consolidation
