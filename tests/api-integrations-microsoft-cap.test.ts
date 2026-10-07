@@ -18,8 +18,8 @@ vi.mock("@/lib/db/workspace-oauth-connections", () => ({
   flipWorkspaceConnectionToDirect: vi.fn(),
   deleteWorkspaceOAuthConnection: vi.fn()
 }));
-vi.mock("@/lib/nango/connection-cap", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/lib/nango/connection-cap")>()),
+vi.mock("@/lib/workspace/connection-cap", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/workspace/connection-cap")>()),
   resolveWorkspaceConnectionCapState: vi.fn(),
   assertWorkspaceConnectionAllowed: vi.fn(),
   settleWorkspaceConnectionInsert: vi.fn()
@@ -44,7 +44,7 @@ import {
   resolveWorkspaceConnectionCapState,
   settleWorkspaceConnectionInsert,
   WorkspaceConnectionCapError
-} from "@/lib/nango/connection-cap";
+} from "@/lib/workspace/connection-cap";
 import {
   createMicrosoftOAuthState,
   exchangeMicrosoftAuthCode,

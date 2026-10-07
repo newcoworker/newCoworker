@@ -51,8 +51,9 @@ type SearchParams = Promise<{ error?: string; workspace?: string; meta?: string;
  * Every tile reads the SAME loaded list and filters it here rather than
  * issuing its own query: the plan cap counts one shared pool, so the
  * Google and Microsoft 365 pages have to be looking at one snapshot of it.
- * The split is by provider key, not transport, so a nango-transport
- * `outlook` row is listed on Microsoft 365 with the direct ones.
+ * The split is by provider key, not transport, so a leftover nango-transport
+ * `outlook` row is listed on Microsoft 365 with the direct ones, where the
+ * owner can Remove it. It is not offered as a working mailbox.
  */
 function workspaceRowsFor(ctx: IntegrationsContext, family: WorkspaceFamily) {
   const grouped = groupByWorkspaceFamily(ctx.workspaceConnections, (r) => r.provider_config_key);
@@ -89,7 +90,7 @@ function IntegrationBody({
       const rows = workspaceRowsFor(ctx, "google");
       // Mirrors the connect route exactly: at the cap is not enough, because a
       // reconnect consumes no seat. Any Google-family key counts, since the
-      // Nango era left four of them and a tenant on `google-mail` reconnects
+      // The old connect flow left four of them and a tenant on `google-mail` reconnects
       // onto their existing row just like one on `google`. Matched against the
       // route's own key list rather than the displayed rows, same as Outlook
       // below. Computed ONCE so the button and the cap copy beneath it cannot
@@ -137,7 +138,7 @@ function IntegrationBody({
       const rows = workspaceRowsFor(ctx, "microsoft");
       // Same reasoning as Google: at the cap is not enough, because a reconnect
       // consumes no seat. An at-cap tenant holding an Outlook row is precisely
-      // who needs this button, to migrate off Nango.
+      // who needs this button, to replace a dead nango row with a direct grant.
       //
       // Matched against OUTLOOK_KEYS, not against the rows this tile DISPLAYS.
       // The tile also shows legacy `outlook-calendar` rows, but the connect
@@ -306,7 +307,7 @@ export default async function IntegrationDetailPage({
   const { slug } = await params;
   const q = await searchParams;
   // Retired tile: "Other 3rd Party Connections" (`workspace`) used to start
-  // Nango Connect. Send old bookmarks to the hub. Unknown slugs still 404.
+  // a broker connect. Send old bookmarks to the hub. Unknown slugs still 404.
   const retired = retiredIntegrationHref(slug);
   if (retired) {
     const forwarded = new URLSearchParams();

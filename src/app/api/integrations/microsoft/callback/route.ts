@@ -11,10 +11,9 @@
  * callback URL alone cannot attach a mailbox to someone else's workspace.
  *
  * PROBE BEFORE WRITE. The /v1.0/me call happens before any DB write, which is
- * what lets this route skip the TENTATIVE-ROW dance the Nango complete route
- * performs (inserting first, then consolidating, with
- * over-cap-awaiting-consolidation bookkeeping). That complexity exists only
- * because Nango's identity probe needs the row to already exist. We own the
+ * what lets this route skip the old tentative-row dance (insert first, then
+ * consolidate). That complexity existed only because the broker's identity
+ * probe needed the row to already exist. We own the
  * whole flow, so by the time anything is written we already know whether this
  * is a reconnect of a live seat (no new seat), a revival of a deactivated
  * row (a new seat), or a genuinely new mailbox.
@@ -25,11 +24,10 @@
  * callbacks can both pass it. The settlement after the insert is what keeps a
  * tenant from ending up above their cap.
  *
- * RECONNECT IS CROSS-TRANSPORT, and that is the point. An owner whose Outlook
- * is still on Nango who connects here gets their EXISTING row flipped to
- * `direct` in place, same row id. Every AiFlow mailbox binding, email trigger,
- * and shared-calendar id survives, and each reconnect quietly migrates one
- * more tenant off Nango.
+ * RECONNECT IS CROSS-TRANSPORT. A stray `transport = 'nango'` Outlook row
+ * that connects here is flipped to `direct` in place, same row id. Every
+ * AiFlow mailbox binding, email trigger, and shared-calendar id survives.
+ * The broker is gone, so that flip replaces a dead row. It does not call out.
  */
 import { NextResponse } from "next/server";
 import { getAuthUser, requireBusinessRole } from "@/lib/auth";
@@ -45,7 +43,7 @@ import {
   settleWorkspaceConnectionInsert,
   workspaceConnectionCapMessage,
   WorkspaceConnectionCapError
-} from "@/lib/nango/connection-cap";
+} from "@/lib/workspace/connection-cap";
 import {
   exchangeMicrosoftAuthCode,
   fetchMicrosoftIdentity,
@@ -62,7 +60,7 @@ import {
 import {
   fetchWorkspaceAccountIdentity,
   type ProviderAccountIdentity
-} from "@/lib/nango/account-identity";
+} from "@/lib/workspace/account-identity";
 import { logger } from "@/lib/logger";
 import { randomUUID } from "crypto";
 
@@ -173,9 +171,9 @@ export async function GET(request: Request) {
       // duplicate is recoverable, re-pointing a live flow at a different
       // mailbox is not.
       const candidate = decision.row;
-      // Through the transport seam, not the Nango-only proxy: the probe must
-      // follow the row's own transport, and an unlabeled DIRECT row probed
-      // through Nango could only ever fail.
+      // Through the workspace proxy. A leftover nango row comes back null,
+      // and the probe then treats the row as unlabeled rather than failing
+      // the connect.
       let probed: ProviderAccountIdentity | null = null;
       try {
         probed = await fetchWorkspaceAccountIdentity(verified.businessId, {
@@ -228,7 +226,7 @@ export async function GET(request: Request) {
         businessId: verified.businessId,
         // A direct row's connection_id is synthetic: it exists only to satisfy
         // NOT NULL and the (business, provider, connection) unique key. A fresh
-        // value avoids colliding with the Nango id we are replacing.
+        // value avoids colliding with the connection id we are replacing.
         connectionId: `direct:${randomUUID()}`,
         metadata,
         tokens
@@ -287,9 +285,9 @@ export async function GET(request: Request) {
       }
 
       // The cap check above reads a count and inserts without a transaction, so
-      // two parallel callbacks can BOTH pass it. Settle after the insert,
-      // exactly as the Nango complete route does: re-read in deterministic
-      // order and evict our own row if it landed past the cap. Seats belong to
+      // two parallel callbacks can BOTH pass it. Settle after the insert:
+      // re-read in deterministic order and evict our own row if it landed past
+      // the cap. Seats belong to
       // the earliest rows, so racers can never end above the cap.
       const settlement = await settleWorkspaceConnectionInsert(verified.businessId, inserted.id);
       if (settlement.evictRowId) {

@@ -27,7 +27,7 @@ export const enterpriseLimitsOverrideSchema = z.preprocess(
       smsPerMonth: z.number().positive().finite(),
       maxConcurrentCalls: z.number().int().min(1).max(1000),
       smsThrottled: z.boolean(),
-      /** Per-deal cap on Nango workspace connections (default: unlimited on enterprise). */
+      /** Per-deal cap on workspace connections (default: unlimited on enterprise). */
       workspaceConnectionsMax: z.number().int().min(0).max(1000)
     })
     .partial()

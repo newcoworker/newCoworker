@@ -25,8 +25,8 @@ vi.mock("@/lib/db/workspace-oauth-connections", () => ({
   flipWorkspaceConnectionToDirect: vi.fn(),
   deleteWorkspaceOAuthConnection: vi.fn()
 }));
-vi.mock("@/lib/nango/connection-cap", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/lib/nango/connection-cap")>()),
+vi.mock("@/lib/workspace/connection-cap", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/workspace/connection-cap")>()),
   resolveWorkspaceConnectionCapState: vi.fn(),
   assertWorkspaceConnectionAllowed: vi.fn(),
   settleWorkspaceConnectionInsert: vi.fn()
@@ -36,7 +36,7 @@ vi.mock("@/lib/microsoft/oauth", async (importOriginal) => ({
   exchangeMicrosoftAuthCode: vi.fn(),
   fetchMicrosoftIdentity: vi.fn()
 }));
-vi.mock("@/lib/nango/account-identity", () => ({
+vi.mock("@/lib/workspace/account-identity", () => ({
   fetchWorkspaceAccountIdentity: vi.fn()
 }));
 
@@ -51,13 +51,13 @@ import {
   assertWorkspaceConnectionAllowed,
   resolveWorkspaceConnectionCapState,
   settleWorkspaceConnectionInsert
-} from "@/lib/nango/connection-cap";
+} from "@/lib/workspace/connection-cap";
 import {
   createMicrosoftOAuthState,
   exchangeMicrosoftAuthCode,
   fetchMicrosoftIdentity
 } from "@/lib/microsoft/oauth";
-import { fetchWorkspaceAccountIdentity } from "@/lib/nango/account-identity";
+import { fetchWorkspaceAccountIdentity } from "@/lib/workspace/account-identity";
 import { findReconnectTarget, OUTLOOK_KEYS } from "@/lib/workspace/reconnect";
 import type { WorkspaceOAuthConnectionRow } from "@/lib/db/workspace-oauth-connections";
 

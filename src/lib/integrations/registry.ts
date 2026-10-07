@@ -229,7 +229,7 @@ export function getIntegration(slug: string): IntegrationDef | null {
 /**
  * Slugs that used to be tiles. The detail page redirects these to the hub.
  *
- * `workspace` was "Other 3rd Party Connections", the Nango Connect entry.
+ * `workspace` was "Other 3rd Party Connections", the retired broker connect entry.
  * New connections are no longer started from the dashboard. Bookmarks and
  * old reauth links for that slug land on the hub instead of a 404.
  */

@@ -1,7 +1,6 @@
 /**
  * Owner-facing management for the business's DIRECT Calendly connections
- * (Personal Access Tokens, the zero-setup alternative to the Nango OAuth
- * path, mirroring /api/integrations/vagaro).
+ * (Personal Access Tokens, mirroring /api/integrations/vagaro).
  *
  * A business can link SEVERAL Calendly accounts (one row per account):
  * teammates who book on their own Calendly connect their own PAT and the

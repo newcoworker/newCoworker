@@ -17,7 +17,7 @@ import { listActiveWorkspaceOAuthConnections } from "@/lib/db/workspace-oauth-co
 import {
   workspaceConnectionCapState,
   type WorkspaceConnectionCapState
-} from "@/lib/nango/connection-cap";
+} from "@/lib/workspace/connection-cap";
 import { listCustomIntegrations } from "@/lib/db/custom-integrations";
 import { getPublicVagaroConnection } from "@/lib/db/vagaro-connections";
 import { getPublicAcuityConnection } from "@/lib/db/acuity-connections";
@@ -49,7 +49,7 @@ export type IntegrationsContext = {
   /** False on starter: Zapier/API webhooks are a Standard-tier perk. */
   webhooksEnabled: boolean;
   workspaceConnections: Awaited<ReturnType<typeof listActiveWorkspaceOAuthConnections>>;
-  /** Tier cap on Nango workspace connections (max null = unlimited). */
+  /** Tier cap on workspace connections (max null = unlimited). */
   workspaceConnectionCap: WorkspaceConnectionCapState;
   customIntegrations: Awaited<ReturnType<typeof listCustomIntegrations>>;
   vagaroConnection: Awaited<ReturnType<typeof getPublicVagaroConnection>>;

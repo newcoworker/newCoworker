@@ -24,14 +24,15 @@ does this where it matters, and those are the shapes to copy:
 
 **Use it as a compare-and-swap, not just a check.** Putting the precondition in
 the `.eq()` match and verifying a row came back turns the write into a CAS. In
-Aug 2026 `scripts/oneshot/import-google-nango-tokens.ts` flipped connection rows
-from Nango to first-party while the dashboard connect button was live, so an
-owner could reconnect mid-run and write a fresher grant. Without
-`.eq("transport", "nango")` in the match the one-shot would have overwritten it
-with an older token; without `.select()` it would have reported that as migrated
-and written a ledger row. Bugbot caught both halves on #1328.
+Aug 2026 a one-shot (since removed with the OAuth broker) flipped connection
+rows from the broker transport to first-party while the dashboard connect
+button was live, so an owner could reconnect mid-run and write a fresher
+grant. Without `.eq("transport", "nango")` in the match the one-shot would
+have overwritten it with an older token; without `.select()` it would have
+reported that as migrated and written a ledger row. Bugbot caught both
+halves on #1328.
 
 The damage multiplier is what a false success unlocks next: that script's own
-next step was reclaiming the Nango seat, which destroys the rollback path. Ask
+next step was reclaiming the remote seat, which destroys the rollback path. Ask
 what a wrongly-reported success authorizes, not just whether the row changed.
 Related: [[feedback_verify_the_column_is_written]].

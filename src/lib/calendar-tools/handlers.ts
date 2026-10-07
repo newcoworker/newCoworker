@@ -87,7 +87,7 @@ function bookedLeadIdentity(
  *   - sms + dashboard → /api/rowboat/tool-call (Rowboat project webhook)
  *
  * Both operate on the FIRST connected calendar (Google FreeBusy / Microsoft
- * Graph getSchedule + event create via the Nango proxy). When no calendar is
+ * Graph getSchedule + event create via the workspace proxy). When no calendar is
  * connected we return `calendar_not_connected` so the model can gracefully
  * offer an alternative instead of pretending it booked something.
  *

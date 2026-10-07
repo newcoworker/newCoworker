@@ -461,7 +461,7 @@ GEMINI_ROWBOAT_MODEL=${GEMINI_ROWBOAT_MODEL:-${GEMINI_ROWBOAT_MODEL_DEFAULT}}
 OLLAMA_MODEL=${OLLAMA_MODEL}
 
 # Where Rowboat should POST voice-tool calls from the voice_task agent.
-# Routed through the platform Next.js app which proxies to Nango / Telnyx /
+# Routed through the platform Next.js app which proxies to the workspace connection / Telnyx /
 # CRM loggers. ROWBOAT_GATEWAY_TOKEN authenticates these calls.
 APP_BASE_URL=${APP_BASE_URL:-}
 

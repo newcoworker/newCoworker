@@ -109,7 +109,7 @@ async function refreshAndPersist(row: WorkspaceConnectionSecrets): Promise<strin
 
 /**
  * A live Google access token for one direct connection, or null when there is
- * no usable connection: the row is missing, is a Nango row, is soft-disabled,
+ * no usable connection: the row is missing, is a leftover nango row, is soft-disabled,
  * carries no stored pair, or its refresh grant was rejected. Transient refresh
  * failures throw.
  *

@@ -22,7 +22,7 @@ import {
   settleWorkspaceConnectionInsert,
   workspaceConnectionCapMessage,
   workspaceConnectionCapState
-} from "@/lib/nango/connection-cap";
+} from "@/lib/workspace/connection-cap";
 
 function mockDb(row: unknown, error: { message: string } | null = null) {
   const db = {

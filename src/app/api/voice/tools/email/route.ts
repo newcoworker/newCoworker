@@ -19,7 +19,7 @@ import { logger } from "@/lib/logger";
  * call lives in src/lib/email/owner-mailbox.ts (shared with the dashboard
  * chat email adapter).
  *
- * Per product decision: if no Nango email connection exists we return
+ * Per product decision: if no usable email connection exists we return
  * `email_not_connected` so Gemini Live switches to an SMS follow-up path.
  * If the owner disabled the tool (Settings → Coworker tools) we return
  * `tool_disabled` for the same graceful-degradation reason.

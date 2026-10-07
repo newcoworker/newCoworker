@@ -100,8 +100,11 @@ How the pieces fit:
   probe through the transport-aware seam: a Nango-only probe cannot resolve this
   row any more, and a failed probe inserts a DUPLICATE rather than adopting the
   existing row. **There is no rollback path:** the `google` integration was
-  deleted from Nango on 2026-08-13 and took its connections with it, so
+  deleted from the old broker on 2026-08-13 and took its connections with it, so
   `70df3986-...64cdbe` is gone and the dangling pointer was cleared the same day.
+  The leftover Outlook row for sam@kypads.com (`transport = 'nango'`) was
+  deleted from production in Oct 2026. The code still treats any stray
+  `transport = 'nango'` row as dead. There is no migration for those rows.
 - **VFM booking visibility:** VFM books on Liz's own Calendly
   (`calendly.com/elizabethastone/30min`). Historically invisible to this
   tenant (one Calendly connection per business, James's), so the T-60

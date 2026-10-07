@@ -73,7 +73,7 @@ export type ScheduleTrigger = {
 
 /**
  * Inbound-email trigger: the app polls the owner's connected mailbox
- * (workspace_oauth_connections.id via Nango Gmail/Outlook) for recent
+ * (workspace_oauth_connections.id, direct Gmail/Outlook) for recent
  * messages and evaluates the same condition set over subject + body text
  * (`from_matches` tests the sender address). Trigger scope: windowText =
  * subject + body, url = first link in it, from = sender address.
@@ -556,10 +556,10 @@ export type FlowStep =
       id: string;
       /**
        * Read a recent message from a connected mailbox (workspace_oauth_connections.id
-       * via Nango Gmail/Outlook, the same connections the email trigger uses) and
+       * direct Gmail/Outlook, the same connections the email trigger uses) and
        * run the SAME Gemini extraction as extract_text over it. The worker calls
-       * back into the app (/api/internal/aiflow-email-fetch, which holds the Nango
-       * client) to find the most recent inbox message whose sender contains
+       * back into the app (/api/internal/aiflow-email-fetch, which holds the
+       * mailbox tokens) to find the most recent inbox message whose sender contains
        * `fromContains` AND whose text contains EVERY rendered `matchTemplates`
        * term, within `lookbackMinutes`. Used to backfill lead details from an alert
        * email when a portal/browse extraction was delayed or empty. Produces
@@ -754,7 +754,7 @@ export type FlowStep =
       brandedSignature?: boolean;
       /**
        * Send from the owner's connected mailbox (workspace_oauth_connections.id,
-       * via Nango Gmail/Outlook) instead of the platform Resend sender. The
+       * direct Gmail/Outlook) instead of the platform Resend sender. The
        * worker calls back into the app's /api/aiflows/send-owner-email, which
        * verifies the connection belongs to this business.
        */
@@ -765,7 +765,7 @@ export type FlowStep =
       id: string;
       /**
        * Organize a triggering email: label / move / archive / mark read in a
-       * connected mailbox (Nango) or the AI coworker's email_log. The worker
+       * connected mailbox or the AI coworker's email_log. The worker
        * POSTs to /api/aiflows/organize-email.
        */
       type: "email_organize";

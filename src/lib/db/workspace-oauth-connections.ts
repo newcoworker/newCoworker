@@ -10,8 +10,8 @@ type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 /**
  * Which side holds the OAuth grant for a connection row.
  *
- * - `nango`: Nango holds the tokens; we store only a pointer
- *   (provider_config_key + connection_id) and proxy through them.
+ * - `nango`: a leftover value. The broker is gone, so the row is dead even
+ *   when is_active is true. Nothing calls out, and Remove deletes the row.
  * - `direct`: we hold the token pair ourselves, encrypted on this row.
  *
  * The provider_config_key is IDENTICAL across both (an Outlook mailbox is
@@ -44,8 +44,9 @@ export type WorkspaceOAuthConnectionRow = {
   reauth_email_last_sent_at: string | null;
   /**
    * Scopes the owner ACTUALLY granted, space delimited, as the provider
-   * reported them. Null on Nango rows, which is why every consumer must treat
-   * null as "unknown" rather than "none": see `canServe` in
+   * reported them. Null on a leftover nango row and on any row that never
+   * recorded a grant, which is why every consumer must treat null as
+   * "unknown" rather than "none": see `canServe` in
    * src/lib/voice-tools/connections.ts.
    *
    * Not a secret (it is a list of capability names), so unlike the token
@@ -133,7 +134,13 @@ export async function getWorkspaceOAuthConnection(
   return data ? withReauthColumnDefaults(data as WorkspaceOAuthConnectionRow) : null;
 }
 
-/** Verifies a Nango connection belongs to the business (for proxy / token helpers). */
+/**
+ * Looks up one connection by provider key and connection id.
+ *
+ * Those two columns are the row's identity. Direct rows use the same pair
+ * (a synthetic `direct:<uuid>` connection id). The function name still says
+ * Nango because that is what the columns were named for.
+ */
 export async function getWorkspaceOAuthConnectionByNangoIds(
   businessId: string,
   providerConfigKey: string,
@@ -181,39 +188,6 @@ export async function upsertWorkspaceOAuthConnection(
     .single();
 
   if (error) throw new Error(`upsertWorkspaceOAuthConnection: ${error.message}`);
-  return data as WorkspaceOAuthConnectionRow;
-}
-
-/**
- * Re-point an existing connection row at a NEW Nango connection id
- * (reconnect continuity): the row id, which AiFlow mailbox bindings and
- * email triggers reference, stays stable while the underlying OAuth grant
- * is replaced. Metadata is written wholesale; callers merge app-owned keys
- * (e.g. the shared-calendar id) before calling.
- */
-export async function updateWorkspaceOAuthConnectionLink(
-  args: {
-    businessId: string;
-    id: string;
-    connectionId: string;
-    metadata: Record<string, unknown>;
-  },
-  client?: SupabaseClient
-): Promise<WorkspaceOAuthConnectionRow> {
-  const db = client ?? (await createSupabaseServiceClient());
-  const { data, error } = await db
-    .from("workspace_oauth_connections")
-    .update({
-      connection_id: args.connectionId,
-      metadata: args.metadata,
-      updated_at: new Date().toISOString()
-    })
-    .eq("business_id", args.businessId)
-    .eq("id", args.id)
-    .select(CONNECTION_COLUMNS)
-    .single();
-
-  if (error) throw new Error(`updateWorkspaceOAuthConnectionLink: ${error.message}`);
   return data as WorkspaceOAuthConnectionRow;
 }
 
@@ -274,8 +248,8 @@ function directTokenColumns(tokens: WorkspaceDirectTokens) {
 /**
  * The token pair for one direct row, decrypted.
  *
- * Returns null when the row is missing, is a Nango row (no tokens by
- * definition), or carries an incomplete pair. A wiped pair is NOT a usable
+ * Returns null when the row is missing, is a leftover nango row (no tokens
+ * by definition), or carries an incomplete pair. A wiped pair is NOT a usable
  * connection even if the row was later force-reactivated: never send an empty
  * bearer.
  */
@@ -427,11 +401,11 @@ export async function insertDirectWorkspaceConnection(
 /**
  * Re-point an EXISTING row at a fresh first-party grant, keeping its id.
  *
- * This is the whole reconnect story, and it works across transports: a row
- * that is still on Nango flips to `direct` in place. The id is what AiFlow
+ * This is the whole reconnect story, and it works across transports: a stray
+ * `transport = 'nango'` row flips to `direct` in place. The id is what AiFlow
  * mailbox bindings and email triggers reference, so keeping it means a
- * reconnect never breaks a flow, and every reconnect quietly migrates one more
- * tenant off Nango.
+ * reconnect never breaks a flow. The old broker is gone, so the flip only
+ * replaces a dead row with a grant we hold ourselves.
  *
  * Metadata is written wholesale; callers merge app-owned keys (the
  * shared-calendar id and its ACL) before calling.

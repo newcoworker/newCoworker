@@ -29,9 +29,11 @@ follow the direct pin, and Dependabot only bumps the direct entry.
 `"foo": "$foo"`. Keep literal version pins for packages that are NOT
 direct deps (orphaned safety pins, sub-tree pins). Raise the direct floor
 when the missed bump is a real patch. `docs/DEPENDENCY-OVERRIDES.md` and
-`tests/dependency-overrides.test.ts` must stay in step. Do not delete the
-override: without it, Next.js / Nango nested copies can stay on the
-vulnerable range.
+`tests/dependency-overrides.test.ts` must stay in step. Do not delete a
+`$name` override while something in the tree still nests that package:
+without it, nested copies can stay on the vulnerable range. Axios left with
+`@nangohq/node` in Oct 2026 (direct dep and `$axios` override both removed).
+Do not re-add it unless a new dependency nests an unpatched axios.
 
 **Exception, file: dependencies:** do not put a `file:` spec in `overrides`,
 and do not point `$name` at a `file:` direct dependency. npm re-resolves

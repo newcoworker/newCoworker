@@ -165,7 +165,7 @@ export default function GoogleReviewTestPlanPage() {
         <h2 className="mt-10 text-lg font-semibold text-parchment">Notes for reviewers</h2>
         <ul className="mt-3 list-disc space-y-1 pl-5 text-sm text-parchment/60">
           <li>
-            OAuth is brokered by Nango (redirect URI on api.nango.dev); tokens are stored
+            OAuth connects directly to Google. Tokens are stored
             encrypted and used exclusively server-side. All endpoints are HTTPS-only (TLS 1.2+).
           </li>
           <li>

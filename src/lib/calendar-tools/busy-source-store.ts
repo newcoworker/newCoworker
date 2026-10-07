@@ -10,6 +10,7 @@
  */
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { listWorkspaceOAuthConnections } from "@/lib/db/workspace-oauth-connections";
+import { isDeadNangoWorkspaceTransport } from "@/lib/workspace/dead-nango";
 import { getPublicCaldavConnection } from "@/lib/db/caldav-connections";
 import { connectionEmail } from "@/lib/email/mailbox-options";
 import {
@@ -100,6 +101,10 @@ async function loadCapableAccounts(
   // one is not "missing". The owner turned that account off.
   const suppressedRefs = new Set<string>();
   for (const row of rows) {
+    // A stray nango row is not a calendar we can read, active or not. Leaving
+    // it out of suppressedRefs makes a stored ref stale, so availability does
+    // not pretend that calendar was checked.
+    if (isDeadNangoWorkspaceTransport(row.transport)) continue;
     const shape = {
       provider_config_key: row.provider_config_key,
       oauth_scope: row.oauth_scope,

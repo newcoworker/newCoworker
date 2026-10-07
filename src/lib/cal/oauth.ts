@@ -1,5 +1,5 @@
 /**
- * First-party Cal.com OAuth (authorization-code flow). No Nango.
+ * First-party Cal.com OAuth (authorization-code flow).
  *
  * Credentials are CAL_CO_CLIENT_ID / CAL_CO_CLIENT_SECRET. The redirect URI
  * is derived from NEXT_PUBLIC_APP_URL and must match the URI registered on

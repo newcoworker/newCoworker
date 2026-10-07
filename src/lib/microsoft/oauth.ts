@@ -1,6 +1,6 @@
 /**
- * First-party Microsoft OAuth (authorization-code flow), the Nango-free path
- * for Outlook mail and calendar. This module owns everything that talks to
+ * First-party Microsoft OAuth (authorization-code flow) for Outlook mail and
+ * calendar. This module owns everything that talks to
  * login.microsoftonline.com:
  *
  *   - the signed `state` parameter binding an authorize redirect to a business
@@ -364,7 +364,7 @@ export type MicrosoftAccountIdentity = {
    * the synthetic `outlook_<CID>@outlook.com` UPN.
    *
    * Reconnect matching needs this, not just the primary. A mailbox connected
-   * through Nango before this existed was labeled with whatever that probe
+   * through the old broker before this existed was labeled with whatever that probe
    * resolved, which for a personal account is the synthetic UPN. Now that we
    * resolve the owner's real address instead, the two representations of one
    * account no longer compare equal, and matching on the primary alone would
@@ -381,7 +381,7 @@ export type MicrosoftAccountIdentity = {
  * an owner can connect a mailbox that is not their own login.
  *
  * `mail` is null on accounts with no Exchange mailbox, so fall back to
- * userPrincipalName, matching what the Nango identity probe already does.
+ * userPrincipalName, matching what the identity probe already does.
  * Returns null on 401/403 (token rejected); throws on other failures.
  */
 export async function fetchMicrosoftIdentity(

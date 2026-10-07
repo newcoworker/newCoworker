@@ -41,8 +41,8 @@
  *   - `drive.readonly`, which the direct-Google code deleted in Apr 2026 used to
  *     request. It is not in the approved set and must not come back with it.
  *
- * The values below were read from the live Nango integration config on
- * 2026-08-11 via `debug/google-nango-export-audit.ts` and cross-checked against
+ * The values below were read from the integration config on
+ * 2026-08-11 and cross-checked against
  * the Cloud Console, rather than retyped from a doc. `tests/google-workspace-scopes.test.ts`
  * freezes them so a well-meaning edit fails CI instead of quietly invalidating
  * the verification.

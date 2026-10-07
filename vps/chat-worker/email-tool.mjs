@@ -13,7 +13,7 @@
 //
 // and this module extracts those blocks from the reply, POSTs each one to the
 // platform adapter (/api/voice/tools/dashboard-email, gateway-token authed,
-// re-checks the Settings toggle authoritatively, sends via the owner's Nango
+// re-checks the Settings toggle authoritatively, sends via the owner's connected
 // mailbox), strips the raw blocks from the visible reply, and appends an
 // HONEST per-email delivery result. The model is explicitly told never to
 // claim an email was sent, only the lines appended here report outcomes.
@@ -279,7 +279,7 @@ export async function fulfillEmailSends({
       }
       logger("info", "email_send_attempt", { to: request.to, subject: request.subject });
       // Sequential by design: preserves the model's intended order and keeps
-      // the adapter (and Nango) from seeing a burst from one reply.
+      // the adapter from seeing a burst from one reply.
       const result = await postEmailSend({ url, bearer, businessId, request, fetchImpl, timeoutMs });
       logger(result.ok ? "info" : "warn", "email_send_result", {
         to: request.to,

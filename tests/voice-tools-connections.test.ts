@@ -46,7 +46,12 @@ const businessId = "11111111-1111-4111-8111-111111111111";
 function fakeRow(
   provider_config_key: string,
   connection_id = `cx-${provider_config_key}`,
-  over: { is_active?: boolean; oauth_scope?: string | null; needs_reauth?: boolean } = {}
+  over: {
+    is_active?: boolean;
+    oauth_scope?: string | null;
+    needs_reauth?: boolean;
+    transport?: "nango" | "direct";
+  } = {}
 ) {
   // Realistic defaults: a live row with no recorded scope, which is what every
   // Nango row looks like. Cases that exercise the capability gate override them.
@@ -55,7 +60,8 @@ function fakeRow(
     connection_id,
     is_active: over.is_active ?? true,
     needs_reauth: over.needs_reauth ?? false,
-    oauth_scope: over.oauth_scope ?? null
+    oauth_scope: over.oauth_scope ?? null,
+    transport: over.transport
   } as never;
 }
 
@@ -98,6 +104,23 @@ describe("resolveVoiceConnection", () => {
     ]);
     const res = await resolveEmailConnection(businessId);
     expect(res?.provider).toBe("google");
+  });
+
+  it("resolveEmailConnection skips an ACTIVE nango mailbox and uses a direct sibling", async () => {
+    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
+      fakeRow("gmail", "nango-gmail", { transport: "nango", is_active: true }),
+      fakeRow("outlook", "direct-outlook", { transport: "direct", is_active: true })
+    ]);
+    const res = await resolveEmailConnection(businessId);
+    expect(res?.providerConfigKey).toBe("outlook");
+    expect(res?.connectionId).toBe("direct-outlook");
+  });
+
+  it("resolveEmailConnection returns null when the only mailbox is an active nango row", async () => {
+    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
+      fakeRow("outlook", "nango-only", { transport: "nango", is_active: true })
+    ]);
+    await expect(resolveEmailConnection(businessId)).resolves.toBeNull();
   });
 
   it("resolveEmailConnection falls back to Microsoft when Google is absent", async () => {

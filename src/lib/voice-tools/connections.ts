@@ -1,4 +1,5 @@
 import { listWorkspaceOAuthConnections } from "@/lib/db/workspace-oauth-connections";
+import { isDeadNangoWorkspaceTransport } from "@/lib/workspace/dead-nango";
 import { getActiveVagaroConnectionId } from "@/lib/db/vagaro-connections";
 import { getActiveAcuityConnectionId } from "@/lib/db/acuity-connections";
 import { getActiveCalConnectionId } from "@/lib/db/cal-connections";
@@ -11,8 +12,8 @@ import { getActiveCaldavConnectionId } from "@/lib/db/caldav-connections";
 /**
  * Provider-config key groupings for voice tools.
  *
- * Nango uses its own identifier per provider config; we stored these when the
- * owner completed the Connect UI. For each logical capability (calendar,
+ * Each provider config key is the value stored when the owner connected.
+ * For each logical capability (calendar,
  * email) we prefer Google if connected, otherwise fall back to Microsoft.
  */
 // Dedicated calendar connections first; the broad full-scope "google" /
@@ -127,10 +128,10 @@ const MAIL_SCOPES: Record<"google" | "microsoft", readonly string[]> = {
  *    mailboxes, and every implicit email resolution for them returned a mailbox
  *    that answers 403.
  *
- * `oauth_scope` is NULL on Nango rows, and null means UNKNOWN, never "none".
- * Treating it as none would refuse every Nango mailbox on the fleet, which is
- * the opposite of the bug being fixed. Unknown stays eligible and fails later at
- * the API call, exactly as it does today.
+ * `oauth_scope` null means UNKNOWN, never "none". Unknown stays eligible and
+ * fails later at the API call. A `transport = 'nango'` row is the exception:
+ * the broker is gone, so the row cannot serve anything even when it is still
+ * marked active.
  */
 function canServe(row: WorkspaceRow, need: "mail" | "any"): boolean {
   // `=== false`, not `!row.is_active`: reject only when the row PROVES it is
@@ -138,6 +139,7 @@ function canServe(row: WorkspaceRow, need: "mail" | "any"): boolean {
   // arises there, but the rule this function follows is "never treat unknown as
   // known", and a truthiness check would quietly reject a row that merely did
   // not carry the field.
+  if (isDeadNangoWorkspaceTransport(row.transport)) return false;
   if (row.is_active === false) return false;
   if (row.needs_reauth === true) return false;
   if (need === "any") return true;
@@ -171,7 +173,7 @@ export async function resolveCalendarConnection(
   businessId: string
 ): Promise<ResolvedVoiceConnection | null> {
   // Vagaro is the business's REAL book when connected (dedicated scheduling
-  // platform, not a workspace side calendar), it wins over every Nango
+  // platform, not a workspace side calendar), it wins over every workspace
   // connection. Id-only probe: no secret decryption on this hot path. The
   // probe still returns a needs_reauth row so we stay on this book and pause
   // rather than silently switching to Acuity or Google.

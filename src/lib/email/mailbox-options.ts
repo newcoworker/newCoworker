@@ -19,6 +19,7 @@ import {
   tenantMailboxAddress
 } from "@/lib/email/tenant-mailbox";
 import { listActiveWorkspaceOAuthConnections } from "@/lib/db/workspace-oauth-connections";
+import { isDeadNangoWorkspaceTransport } from "@/lib/workspace/dead-nango";
 
 export type SendFromOption = {
   /** "" = the AI coworker mailbox; otherwise a workspace_oauth_connections.id. */
@@ -30,9 +31,9 @@ export type SendFromOption = {
 };
 
 /**
- * Pull the connected mailbox's address from Nango metadata.
+ * Pull the connected mailbox's address from connection metadata.
  * `provider_account_email` is the REAL account behind the OAuth grant (probed
- * from the provider after connect, see lib/nango/account-identity). The
+ * from the provider after connect, see lib/workspace/account-identity). The
  * `end_user_*` keys are only who was logged into OUR dashboard when the
  * session started (identical across every account the owner connects), so
  * they are last-resort fallbacks for legacy rows.
@@ -49,7 +50,7 @@ export function connectionEmail(metadata: Record<string, unknown>): string | nul
   return candidate ? candidate : null;
 }
 
-/** Friendly provider name for a Nango provider-config key. */
+/** Friendly provider name for a workspace provider-config key. */
 function providerLabel(providerConfigKey: string): string {
   return providerFromKey(providerConfigKey) === "google" ? "Gmail" : "Outlook";
 }
@@ -83,6 +84,7 @@ export async function listConnectedMailboxes(businessId: string): Promise<SendFr
   const options: SendFromOption[] = [];
   for (const c of conns) {
     if (!isEmailProviderConfigKey(c.provider_config_key)) continue;
+    if (isDeadNangoWorkspaceTransport(c.transport)) continue;
     const email = connectionEmail(c.metadata);
     options.push({
       id: c.id,

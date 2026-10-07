@@ -1,6 +1,6 @@
 /**
- * Send a plain-text email from the owner's connected mailbox (Nango Workspace
- * connection, Gmail or Microsoft 365/Outlook).
+ * Send a plain-text email from the owner's connected mailbox (direct Gmail
+ * or Microsoft 365/Outlook).
  *
  * Extracted from /api/voice/tools/email so the dashboard-chat email adapter
  * (/api/voice/tools/dashboard-email, called by the VPS chat-worker) and the
@@ -188,7 +188,7 @@ function graphSenderOverride(sendAs: string | null) {
 }
 
 /**
- * Returns `email_not_connected` when there is no usable Nango email
+ * Returns `email_not_connected` when there is no usable mailbox
  * connection. Upstream provider failures THROW (callers map them to their
  * own error contract, the tool adapters return `email_send_failed`).
  */

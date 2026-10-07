@@ -113,8 +113,8 @@ export default function PrivacyPolicyPage() {
           Supabase (authentication and database), Stripe (billing and payments), Telnyx (telephony: voice, SMS,
           and RCS), Resend (email delivery), Hostinger and OVHcloud (infrastructure hosting), Vercel
           (application hosting), Cloudflare (network services and email routing), Google (Gemini AI models,
-          including real-time voice processing, and the Places directory used for optional prospect discovery),
-          and Nango (Microsoft integration authentication; Google connects directly to us). On the public
+          including real-time voice processing, and the Places directory used for optional prospect discovery).
+          On the public
           marketing pages of this website, Meta Platforms receives page-view events through the Meta Pixel
           so we can measure our own advertising. If you turn on
           push notifications, the browser or operating system you use determines the push delivery service

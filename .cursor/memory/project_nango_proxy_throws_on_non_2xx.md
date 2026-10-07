@@ -1,44 +1,41 @@
 ---
 name: project_nango_proxy_throws_on_non_2xx
-description: "nangoProxyForBusiness throws on any non-2xx; branch on status via nangoProxyStatusForBusiness, and never normalize globally"
+description: "The workspace proxy throws on any non-2xx; branch on status via workspaceProxyStatusForBusiness. A transport=nango row is dead."
 metadata: 
   node_type: memory
   type: project
   originSessionId: a33400a3-40c6-4248-a4e5-c352d47a66d4
-  modified: 2026-08-18T21:26:53.444Z
+  modified: 2026-10-07T06:50:00.000Z
 ---
 
-`nangoProxyForBusiness` (`src/lib/nango/workspace.ts`) **throws** on any
-non-2xx. Nango builds its axios instance with no `validateStatus` override, so
-axios's 2xx-only default applies. A Gmail 403 or Graph 429 arrives as a
-rejection carrying `response.status`, never as a returned `{ status }`.
+The OAuth broker is gone. Do not look for `src/lib/nango`, `@nangohq/node`,
+`nangoProxyForBusiness`, or `NANGO_*` env vars. Direct Google and Microsoft
+OAuth are the only workspace transports.
 
-To branch on a status code, use the SEAM's `workspaceProxyStatusForBusiness`
-(`src/lib/workspace/proxy.ts`), which returns `{ status, data }` for a provider
-error and rethrows a transport failure that carries no status. The seam is the
-entry point since the first-party OAuth migration landed: it dispatches on the
-connection row's `transport` column, and its direct arm throws a
-`DirectTransportError` deliberately shaped like an axios error so both arms
-normalize identically. `nangoProxyStatusForBusiness` (added in PR #1282) is the
-Nango arm underneath; only the seam should import `@/lib/nango/workspace`.
+`workspaceProxyForBusiness` (`src/lib/workspace/proxy.ts`) **throws** on any
+non-2xx. `directProviderRequest` throws `DirectTransportError` with
+`.response.status` and `.response.data`. A Gmail 403 or Graph 429 arrives as
+a rejection, never as a returned `{ status }`.
 
-**Why not normalize inside the base function:** all 13 production consumers
-null-check the link and then read `res.data`, relying on the throw for
-everything else. Returning error responses globally would make
-`sendFromMailboxConnection` report `{ ok: true }` for a send Gmail refused, and
-make `email-poll` read a 500 as "no new mail". Silent success is worse than a
-vague error.
+To branch on a status code, use `workspaceProxyStatusForBusiness`. It returns
+`{ status, data }` for a provider error and rethrows a transport failure that
+carries no status. `null` means no usable connection: missing row, a leftover
+`transport = 'nango'` row (even when `is_active` is true), or a direct row
+whose grant is dead.
+
+**Why not normalize inside the base function:** callers null-check the link
+and then read `res.data`, relying on the throw for everything else. Returning
+error responses globally would make a refused send look successful.
 
 **How to apply:** reach for the status variant only where the code actually
-branches on the number. Where it does not, keep the raw proxy so a failure
-stays loud, and say why in a comment.
+branches on the number. A stray `transport = 'nango'` row is unusable. Do not
+call out, do not offer it to the AI or to pickers, and Remove deletes the
+database row only. The `transport` column stays. There is no migration that
+rewrites those rows. Production had the last one deleted; the guard stays.
 
-A new transport behind the seam must keep the throw/normalize split. The old
-HTTP pass-through route `POST /api/integrations/nango/proxy` was deleted in PR
-#1365 after an audit proved it never had a caller (full-history `git log -S`,
-SSH sweep of all four boxes including inside containers, one-hour live log
-tail): do not resurrect it.
+The old HTTP pass-through route `POST /api/integrations/nango/proxy` was
+deleted in PR #1365. Do not resurrect it.
 
-Related: [[feedback_assert_the_producer_not_the_fixture]] (the tests that hid
-this resolved a status the producer cannot emit),
+Related: [[feedback_assert_the_producer_not_the_fixture]] (a fixture that
+returns `{ status: 403 }` from the throwing proxy proves nothing),
 [[feedback_verify_the_column_is_written]].

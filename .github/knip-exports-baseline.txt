@@ -1303,12 +1303,6 @@ src/lib/microsoft/oauth.ts :: MicrosoftOAuthConfig
 src/lib/microsoft/oauth.ts :: buildMicrosoftAdminConsentUrl
 src/lib/microsoft/oauth.ts :: getMicrosoftOAuthConfig
 src/lib/microsoft/oauth.ts :: microsoftOAuthConfigured
-src/lib/nango/account-identity.ts :: IdentityProxyFn
-src/lib/nango/account-identity.ts :: identityAttemptsForProviderKey
-src/lib/nango/account-identity.ts :: probeProviderAccountIdentity
-src/lib/nango/account-usage.ts :: DEFAULT_NANGO_ACCOUNT_CONNECTION_LIMIT
-src/lib/nango/account-usage.ts :: NANGO_ACCOUNT_ALERT_RATIO
-src/lib/nango/account-usage.ts :: nangoAccountConnectionLimit
 src/lib/notes/core.ts :: NOTE_AUTHOR_LABEL_MAX
 src/lib/notes/db.ts :: CONTACT_NOTES_LIST_LIMIT
 src/lib/notifications/dispatch.ts :: DispatchChannelResult
@@ -1772,6 +1766,10 @@ src/lib/white-glove/intake.ts :: WHITE_GLOVE_APPLY_LEASE_MS
 src/lib/white-glove/intake.ts :: WhiteGloveIntakeStatus
 src/lib/white-glove/template.ts :: DocSection
 src/lib/white-glove/template.ts :: INDUSTRY_PRESETS
+src/lib/workspace/account-identity.ts :: IdentityProxyFn
+src/lib/workspace/account-identity.ts :: identityAttemptsForProviderKey
+src/lib/workspace/account-identity.ts :: probeProviderAccountIdentity
+src/lib/workspace/account-identity.ts :: providerAccountMetadata
 src/lib/workspace/direct-transport.ts :: DIRECT_TRANSPORT_TIMEOUT_MS
 src/lib/workspace/direct-transport.ts :: DirectTransportError
 src/lib/workspace/direct-transport.ts :: DirectTransportUnreachable

@@ -203,7 +203,7 @@ export async function proxy(request: NextRequest, event?: NextFetchEvent) {
     // /api/aiflows/send-owner-email is a server-to-server endpoint authenticated
     // solely by a gateway-token bearer bound to the businessId (gatewayBusinessGuard), the
     // ai-flow-worker Edge Function POSTs it to send email from an owner's
-    // Nango-connected mailbox (send_email.fromConnectionId / SMS quiet-hours
+    // connected mailbox (send_email.fromConnectionId / SMS quiet-hours
     // email fallback). It sends no Origin header, so CSRF would 403 every send.
     // Same rationale as the exemptions above.
     pathname !== "/api/aiflows/send-owner-email" &&

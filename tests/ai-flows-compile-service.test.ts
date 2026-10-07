@@ -843,7 +843,7 @@ describe("mailbox bindings (fromConnectionId)", () => {
     provider_config_key: "outlook",
     connection_id: "nango-outlook-1",
     metadata: {},
-    transport: "nango" as const,
+    transport: "direct" as const,
     is_active: true,
     oauth_scope: null,
     needs_reauth: false,
@@ -945,7 +945,7 @@ describe("mailbox bindings (fromConnectionId)", () => {
         provider_config_key: "outlook",
         connection_id: "n1",
         metadata: { provider_account_email: "sam@example.com" },
-        transport: "nango" as const,
+        transport: "direct" as const,
         is_active: true,
         oauth_scope: null,
         needs_reauth: false,
@@ -961,7 +961,7 @@ describe("mailbox bindings (fromConnectionId)", () => {
         provider_config_key: "gmail",
         connection_id: "n2",
         metadata: {},
-        transport: "nango" as const,
+        transport: "direct" as const,
         is_active: true,
         oauth_scope: null,
         needs_reauth: false,
@@ -988,12 +988,28 @@ describe("mailbox bindings (fromConnectionId)", () => {
         updated_at: "2026-07-04T00:00:00Z"
       },
       {
+        id: "99999999-9999-4999-8999-999999999999",
+        business_id: BIZ,
+        provider_config_key: "outlook",
+        connection_id: "nango-dead",
+        metadata: { provider_account_email: "sam@kypads.com" },
+        transport: "nango" as const,
+        is_active: true,
+        oauth_scope: null,
+        needs_reauth: false,
+        last_healthy_at: null,
+        reauth_email_count: 0,
+        reauth_email_last_sent_at: null,
+        created_at: "2026-07-05T00:00:00Z",
+        updated_at: "2026-07-05T00:00:00Z"
+      },
+      {
         id: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
         business_id: BIZ,
         provider_config_key: "zoom",
         connection_id: "n3",
         metadata: {},
-        transport: "nango" as const,
+        transport: "direct" as const,
         is_active: true,
         oauth_scope: null,
         needs_reauth: false,
@@ -1021,6 +1037,9 @@ describe("mailbox bindings (fromConnectionId)", () => {
     // A deactivated mailbox is not a choice the model may bind.
     expect(userText).not.toContain("ffffffff-ffff-4fff-8fff-ffffffffffff");
     expect(userText).not.toContain("old@example.com");
+    // An ACTIVE nango-transport mailbox is dead and is not offered to the model.
+    expect(userText).not.toContain("99999999-9999-4999-8999-999999999999");
+    expect(userText).not.toContain("sam@kypads.com");
   });
 
   it("compiles without mailboxes when the connections read fails (edit path shows the sentinel)", async () => {

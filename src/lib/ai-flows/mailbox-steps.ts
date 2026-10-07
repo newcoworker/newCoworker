@@ -19,6 +19,7 @@ import {
   type WorkspaceOAuthConnectionRow
 } from "@/lib/db/workspace-oauth-connections";
 import { isEmailProviderConfigKey } from "@/lib/voice-tools/connections";
+import { isDeadNangoWorkspaceTransport } from "@/lib/workspace/dead-nango";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 
 export type MailboxConnectionRef = {
@@ -81,7 +82,7 @@ export async function validateMailboxConnectionSteps(
   const issues: string[] = [];
   for (const ref of refs) {
     const conn = byId.get(ref.connectionId);
-    if (!conn) {
+    if (!conn || isDeadNangoWorkspaceTransport(conn.transport)) {
       issues.push(
         ref.use === "email_organize"
           ? `Step "${ref.stepId}" organizes a mailbox that is no longer connected, pick a connected mailbox (or leave it as your AI coworker's mailbox), reconnecting under Settings → Integrations if needed.`

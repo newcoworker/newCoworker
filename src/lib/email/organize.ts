@@ -541,7 +541,7 @@ async function resolveOutlookFolderId(
     }
     const next = data["@odata.nextLink"];
     if (!next || typeof next !== "string") break;
-    // Graph nextLink is absolute; Nango proxy wants a path. Strip origin.
+    // Graph nextLink is absolute; the workspace proxy wants a path. Strip origin.
     try {
       const u = new URL(next);
       endpoint = `${u.pathname}${u.search}`;

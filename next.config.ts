@@ -64,7 +64,7 @@ const cspReportOnly = [
   "font-src 'self' data:",
   // www.facebook.com/tr is the PageView beacon (image and sendBeacon).
   // connect.facebook.net is also fetched as XHR for the pixel config.
-  `connect-src 'self' https://*.supabase.co wss://*.supabase.co https://api.nango.dev ${META_PIXEL_SCRIPT_ORIGIN} ${META_PIXEL_CONNECT_ORIGIN}`,
+  `connect-src 'self' https://*.supabase.co wss://*.supabase.co ${META_PIXEL_SCRIPT_ORIGIN} ${META_PIXEL_CONNECT_ORIGIN}`,
   "form-action 'self' https://checkout.stripe.com",
   "frame-ancestors 'none'",
   "base-uri 'self'",
@@ -162,21 +162,6 @@ const nextConfig: NextConfig = {
       afterFiles: [],
       fallback: []
     };
-  },
-  async redirects() {
-    return [
-      // OAuth callback forwarder for LEGACY Nango-brokered connections
-      // (Google/Microsoft/Calendly, plus any Zoom link made before the
-      // first-party Zoom OAuth shipped). Providers redirect to our domain so
-      // only newcoworker.com ever appears in their consoles/verification
-      // flows; Nango completes the token exchange. 308 preserves the method
-      // and Next forwards the query string (code, state) automatically.
-      {
-        source: "/oauth-callback",
-        destination: "https://api.nango.dev/oauth/callback",
-        permanent: true
-      }
-    ];
   },
   async headers() {
     return [
