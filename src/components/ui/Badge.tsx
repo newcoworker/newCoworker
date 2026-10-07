@@ -24,7 +24,9 @@ const variantClasses: Record<Variant, string> = {
   urgent: "bg-spark-orange text-deep-ink border-spark-orange/80",
   pending: "bg-signal-teal/20 text-signal-teal border-signal-teal/30",
   info: "bg-signal-teal/15 text-signal-teal/90 border-signal-teal/25",
-  neutral: "bg-soft-stone/20 text-soft-stone border-soft-stone/30"
+  // soft-stone is a fixed light beige, so this badge vanished on the light
+  // page (the KVM2 pill). parchment is the type color in both themes.
+  neutral: "bg-parchment/10 text-parchment border-parchment/25"
 };
 
 export function Badge({ variant = "neutral", className = "", children }: BadgeProps) {
