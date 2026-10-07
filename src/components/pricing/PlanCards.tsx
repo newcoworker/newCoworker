@@ -58,7 +58,7 @@ export function PlanCards({
       <div className="space-y-4">
         <div className="flex justify-center">
           <div
-            className={`grid w-full max-w-3xl grid-cols-3 gap-1 rounded-2xl border p-1.5 md:inline-flex md:w-auto ${light ? "border-parchment/10 bg-white" : "border-parchment/15 bg-parchment/5 shadow-[0_12px_32px_rgba(0,0,0,0.18)]"}`}
+            className={`grid w-full max-w-3xl grid-cols-3 gap-1 rounded-2xl border p-1.5 md:inline-flex md:w-auto ${light ? "border-parchment/10 bg-surface-card" : "border-parchment/15 bg-parchment/5 shadow-[0_12px_32px_rgba(0,0,0,0.18)]"}`}
           >
             {periodOptions.map((opt) => (
               <button
@@ -98,7 +98,7 @@ export function PlanCards({
 
         <div
           key={period}
-          className={`animate-fade-slide-up rounded-2xl border px-4 py-4 sm:px-5 ${light ? "border-parchment/10 bg-white" : "border-signal-teal/22 bg-parchment/4"}`}
+          className={`animate-fade-slide-up rounded-2xl border px-4 py-4 sm:px-5 ${light ? "border-parchment/10 bg-surface-card" : "border-signal-teal/22 bg-parchment/4"}`}
         >
           <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
             <div className="min-w-0">
@@ -164,7 +164,7 @@ export function PlanCards({
       {/* White-glove onboarding (Phase C5). Deliberately unpriced here:
           public pages route interest to /contact as a sales lead, and the
           specialist quotes from there. Purchase happens from Billing. */}
-      <div className={`rounded-2xl border px-5 py-5 ${light ? "border-parchment/10 bg-white" : "border-parchment/15 bg-parchment/4"}`}>
+      <div className={`rounded-2xl border px-5 py-5 ${light ? "border-parchment/10 bg-surface-card" : "border-parchment/15 bg-parchment/4"}`}>
         <h2 className={`text-lg font-bold ${light ? "text-parchment" : "text-parchment"}`}>
           {t("whiteGloveTitle")}
         </h2>

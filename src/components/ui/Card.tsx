@@ -17,7 +17,7 @@ export function Card({ padding = "md", tone = "dark", className = "", children, 
     <div
       className={[
         tone === "light"
-          ? "rounded-xl border border-deep-ink/10 bg-white"
+          ? "rounded-xl border border-deep-ink/10 bg-surface-card"
           : "rounded-xl border border-parchment/10 bg-deep-ink/75 backdrop-blur-sm",
         paddingClasses[padding],
         className

@@ -190,7 +190,7 @@ export default async function HomePage() {
       />
 
       <section id="try-it" className="mx-auto max-w-6xl scroll-mt-24 px-4 pb-16 sm:px-6">
-        <div className="rounded-2xl border border-parchment/10 bg-white p-6 text-center sm:p-10">
+        <div className="rounded-2xl border border-parchment/10 bg-surface-card p-6 text-center sm:p-10">
           <p className="mb-3 text-xs font-semibold uppercase tracking-[0.22em] text-parchment/55">
             {t("home.tryNow")}
           </p>
@@ -298,7 +298,7 @@ export default async function HomePage() {
               {OUTCOME_DEFS.map(({ title, body, points, Icon }) => (
                 <article
                   key={title}
-                  className="row-span-4 grid grid-rows-subgrid gap-y-0 rounded-2xl border border-parchment/10 bg-white p-6"
+                  className="row-span-4 grid grid-rows-subgrid gap-y-0 rounded-2xl border border-parchment/10 bg-surface-card p-6"
                 >
                   <div className="mb-4 flex h-11 w-11 items-center justify-center rounded-full bg-claw-green text-deep-ink">
                     <Icon className="h-5 w-5" aria-hidden />
@@ -333,7 +333,7 @@ export default async function HomePage() {
             <FeatureGrid features={features} tone="light" />
           </section>
 
-          <div className="border-y border-parchment/10 bg-white/70">
+          <div className="border-y border-parchment/10 bg-surface-card">
             <section className="mx-auto max-w-6xl px-4 sm:px-6 py-20">
               <SectionHeading
                 tone="light"
@@ -345,7 +345,7 @@ export default async function HomePage() {
                 {STEP_KEYS.map((key, index) => (
                   <div
                     key={key}
-                    className="marketing-reveal rounded-xl border border-parchment/10 bg-white p-6"
+                    className="marketing-reveal rounded-xl border border-parchment/10 bg-surface-card p-6"
                   >
                     <div className="mb-4 flex h-9 w-9 items-center justify-center rounded-full bg-claw-green text-sm font-bold text-deep-ink">
                       {index + 1}
@@ -361,7 +361,7 @@ export default async function HomePage() {
           </div>
 
           <section className="mx-auto max-w-6xl px-4 sm:px-6 py-20">
-            <div className="rounded-2xl border border-parchment/10 bg-white p-8 sm:p-10">
+            <div className="rounded-2xl border border-parchment/10 bg-surface-card p-8 sm:p-10">
               <div className="grid grid-cols-1 items-center gap-8 lg:grid-cols-2">
                 <div>
                   <p className="mb-3 text-xs font-semibold uppercase tracking-[0.22em] text-parchment/55">

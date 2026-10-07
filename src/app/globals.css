@@ -62,9 +62,14 @@
 :root[data-theme="light"] .bg-deep-ink\/70:not(.fixed.inset-0),
 :root[data-theme="light"] .bg-deep-ink\/75:not(.fixed.inset-0),
 :root[data-theme="light"] .bg-deep-ink\/80:not(.fixed.inset-0),
-:root[data-theme="light"] .bg-deep-ink\/85:not(.fixed.inset-0),
-:root[data-theme="light"] .bg-white,
-:root[data-theme="light"] .bg-white\/70 {
+:root[data-theme="light"] .bg-deep-ink\/85:not(.fixed.inset-0) {
+  background-color: #fffcf8;
+}
+
+/* Themed cards only. Do not retint Tailwind's bg-white: the intake
+   document, the MFA QR quiet zone, email HTML, and the video play
+   button need a real white. */
+.bg-surface-card {
   background-color: #fffcf8;
 }
 
@@ -86,8 +91,7 @@
 :root[data-theme="light"] .fixed.inset-0.bg-deep-ink\/80 { background-color: rgb(42 65 84 / 0.45); }
 :root[data-theme="light"] .fixed.inset-0.bg-deep-ink\/85 { background-color: rgb(42 65 84 / 0.48); }
 
-:root[data-theme="dark"] .bg-white,
-:root[data-theme="dark"] .bg-white\/70 {
+:root[data-theme="dark"] .bg-surface-card {
   background-color: color-mix(in srgb, var(--parchment) 7%, var(--deep-ink));
 }
 

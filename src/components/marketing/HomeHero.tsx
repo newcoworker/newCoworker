@@ -29,7 +29,7 @@ const CHIP_ICONS: ChipIcon[] = [Phone, Users, InstagramMark, Mail, CalendarCheck
 
 function Chip({ chip, icon: Icon }: { chip: HeroChip; icon: ChipIcon }) {
   return (
-    <li className="flex min-w-0 items-center gap-2.5 rounded-xl border border-parchment/10 bg-white px-3 py-2.5 shadow-sm">
+    <li className="flex min-w-0 items-center gap-2.5 rounded-xl border border-parchment/10 bg-surface-card px-3 py-2.5 shadow-sm">
       <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-claw-green text-deep-ink">
         <Icon className="h-4 w-4" aria-hidden />
       </span>

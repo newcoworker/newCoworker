@@ -64,7 +64,7 @@ export function StatBand({
             key={s.label}
             className={
               light
-                ? "rounded-xl border border-parchment/10 bg-white px-4 py-5 text-center sm:px-5 sm:py-6"
+                ? "rounded-xl border border-parchment/10 bg-surface-card px-4 py-5 text-center sm:px-5 sm:py-6"
                 : "rounded-xl border border-parchment/10 bg-parchment/[0.03] px-5 py-6 text-center"
             }
           >
@@ -104,7 +104,7 @@ export function FeatureCard({
     <div
       className={
         light
-          ? "marketing-reveal h-full rounded-xl border border-parchment/10 bg-white p-6 transition-[border-color,background-color,transform,box-shadow] duration-200 hover:border-parchment/20 hover:shadow-[0_8px_30px_rgba(13,34,53,0.08)] motion-safe:hover:-translate-y-0.5"
+          ? "marketing-reveal h-full rounded-xl border border-parchment/10 bg-surface-card p-6 transition-[border-color,background-color,transform,box-shadow] duration-200 hover:border-parchment/20 hover:shadow-[0_8px_30px_rgba(13,34,53,0.08)] motion-safe:hover:-translate-y-0.5"
           : "marketing-reveal h-full rounded-xl border border-parchment/10 bg-parchment/[0.02] p-6 transition-[border-color,background-color,transform,box-shadow] duration-200 hover:border-signal-teal/40 hover:bg-parchment/[0.04] hover:shadow-[0_8px_30px_rgba(0,0,0,0.35)] motion-safe:hover:-translate-y-0.5"
       }
     >
@@ -251,7 +251,7 @@ export function CtaBanner({
       <div
         className={
           light
-            ? "rounded-2xl border border-parchment/10 bg-white p-6 sm:p-10"
+            ? "rounded-2xl border border-parchment/10 bg-surface-card p-6 sm:p-10"
             : "rounded-2xl border border-claw-green/20 bg-claw-green/5 p-10"
         }
       >
@@ -312,7 +312,7 @@ export function FaqAccordion({
           key={item.question}
           className={
             light
-              ? "group rounded-xl border border-parchment/10 bg-white open:border-parchment/25"
+              ? "group rounded-xl border border-parchment/10 bg-surface-card open:border-parchment/25"
               : "group rounded-xl border border-parchment/10 bg-parchment/[0.02] open:border-signal-teal/30"
           }
         >

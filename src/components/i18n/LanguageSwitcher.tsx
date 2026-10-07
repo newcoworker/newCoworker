@@ -76,7 +76,7 @@ export function LanguageSwitcher({ persist = false, className = "", tone = "dark
         value={locale}
         disabled={pending}
         onChange={(e) => void setLocale(e.target.value as AppLocale)}
-        className={`rounded-md border px-2 py-1 text-xs ${tone === "light" ? "border-parchment/15 bg-white text-parchment" : "border-parchment/15 bg-deep-ink/50 text-parchment/80"}`}
+        className={`rounded-md border px-2 py-1 text-xs ${tone === "light" ? "border-parchment/15 bg-surface-card text-parchment" : "border-parchment/15 bg-deep-ink/50 text-parchment/80"}`}
       >
         <option value="en">{t("english")}</option>
         <option value="es">{t("spanish")}</option>
