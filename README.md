@@ -3885,8 +3885,10 @@ Graph API reference and answers every caller with `(#200) App does not have
 page_events permission on the Page`, identically for a page token and for a
 user token holding `ads_management` + `business_management`, and
 `page_events` belongs to no use case and appears nowhere in this app's
-privilege list. Without a dataset the stage events simply defer, then expire
-at Meta's 7-day window; nothing errors.
+privilege list. Without a dataset the stage events stay pending until
+Meta's 7-day window, then expire. The drain does not claim them while the
+connection is not ready, so one tenant's missing dataset cannot fill the
+batch and starve every other tenant. Nothing errors.
 
 ### When a Meta token dies, somebody gets told
 

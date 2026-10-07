@@ -338,3 +338,33 @@ no app role involved. ALSO: KIN Integrated Child Health (a912aff5) started
 a Meta connect Aug 25 02:26 UTC and sits PENDING with no page picked, a
 real customer stalled at the page-pick step on /dashboard/integrations/meta
 since the day approval landed; Brian may want to nudge them.
+
+## CAPI upload token and drain fairness (2026-10-07)
+
+The drain uploads with the Page token (`connection.pageToken` into
+`POST /{dataset_id}/events`). Meta's "Conversions API for CRM: Integrate as
+a Platform" (updated May 5, 2026) documents two partner credentials, and
+both are system user tokens: one minted by Meta Business Extension, or one
+the advertiser generates under Events Manager, Settings, Conversions API
+and hands to the partner. A Page token is not on that list.
+
+It is still the credential this product can send today, and it is expected
+to be accepted when that Page token carries `ads_management` and can read
+the dataset. The Aug 13 probe showed the Page token we store does both
+(`GET /{dataset_id}` 200; the same scopes ride the Page token). Graph's own
+rule for the events edge is "a token with access to the dataset," and the
+edge takes no Page permission. A platform system user would not see a
+tenant's dataset unless that advertiser shared it with our Business
+Manager, which we do not collect. Do not swap the token in place. The
+failure mode we already handle remains: code 190 when the authorizing
+person changes their password or loses access.
+
+The per-minute drain used to claim the oldest 50 pending
+`meta_capi_events` and write not-ready rows straight back to pending, so
+the same 50 won every tick. Production on 2026-10-07: 279 rows for one
+business expired with last_error `no capi-ready meta connection`, then 94
+skipped once that connection's dataset was saved at 07:02 UTC. The claim
+RPC now skips businesses that are not CAPI-ready, round-robins due rows
+across ready tenants, and defers with `next_attempt_at` so a row that
+cannot be sent does not sit at the head. Expiry is still event_time older
+than 7 days, including rows the claim never reads.
