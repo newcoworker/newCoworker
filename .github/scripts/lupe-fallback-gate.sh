@@ -1,26 +1,18 @@
 #!/usr/bin/env bash
 # Decide whether Loupe should review this pull request.
 #
-# Loupe is fallback-only. Cursor Bugbot SUCCESS means exit without calling
-# the model. A missing Bugbot check, or a finished non-success conclusion
-# (neutral, failure, cancelled, timed_out, skipped, action_required), means
-# review. While Bugbot is still queued or in progress, poll until
-# WAIT_SECONDS (default 9 minutes) and then review anyway if it has not
-# reached SUCCESS.
+# Loupe reviews every pull request. Cursor Bugbot SUCCESS does not skip the
+# review and does not short-circuit it. A missing Bugbot check, a finished
+# non-success conclusion, and an in-progress Bugbot run are the same
+# decision: review. Drafts, forks, Dependabot, and a stale head SHA still
+# skip, and those runs exit without calling the model.
 #
 # Prints a single word on stdout: "skip" or "review". Diagnostics go to
 # stderr so the workflow can capture the decision with command substitution.
 #
 # Expected env: GH_TOKEN, REPO, PR (pull request number).
 # SHA, when set, must still be the PR head or the run is stale and skips.
-# WAIT_SECONDS defaults to 540. POLL_SECONDS defaults to 15 and doubles up
-# to MAX_POLL_SECONDS (60). Tests set WAIT_SECONDS=0 and POLL_SECONDS=0.
 set -euo pipefail
-
-BUGBOT_CHECK="${BUGBOT_CHECK:-Cursor Bugbot}"
-WAIT_SECONDS="${WAIT_SECONDS:-540}"
-POLL_SECONDS="${POLL_SECONDS:-15}"
-MAX_POLL_SECONDS="${MAX_POLL_SECONDS:-60}"
 
 : "${REPO:?REPO is required}"
 : "${PR:?PR is required}"
@@ -68,65 +60,6 @@ if [ -n "${SHA:-}" ] && [ "$SHA" != "$sha" ]; then
   exit 0
 fi
 
-# skip: Bugbot already SUCCESS. review: terminal non-success or missing.
-# wait: at least one Bugbot run is not completed, and none succeeded.
-classify() {
-  local raw runs success pending
-  raw=$(gh api --paginate "repos/$REPO/commits/$sha/check-runs" \
-    --jq '.check_runs[] | {name, status, conclusion}')
-  if [ -z "$raw" ]; then
-    runs='[]'
-  else
-    runs=$(printf '%s\n' "$raw" | jq -s -c --arg n "$BUGBOT_CHECK" \
-      '[.[] | select(.name == $n)]')
-  fi
-  success=$(echo "$runs" | jq -r '[.[] | select(.status == "completed" and .conclusion == "success")] | length')
-  if [ "${success:-0}" -gt 0 ]; then
-    echo skip
-    return 0
-  fi
-  pending=$(echo "$runs" | jq -r '[.[] | select(.status != "completed")] | length')
-  if [ "${pending:-0}" -gt 0 ]; then
-    echo wait
-    return 0
-  fi
-  echo review
-}
-
-deadline=$(( $(date +%s) + WAIT_SECONDS ))
-poll="$POLL_SECONDS"
-while true; do
-  decision=$(classify)
-  case "$decision" in
-    skip)
-      log "Cursor Bugbot concluded SUCCESS on $sha; skipping Loupe."
-      echo skip
-      exit 0
-      ;;
-    review)
-      log "Cursor Bugbot is not SUCCESS on $sha; Loupe will review."
-      echo review
-      exit 0
-      ;;
-    wait)
-      now=$(date +%s)
-      if [ "$now" -ge "$deadline" ]; then
-        log "Cursor Bugbot still not finished after ${WAIT_SECONDS}s; Loupe will review."
-        echo review
-        exit 0
-      fi
-      log "Cursor Bugbot still running on $sha; waiting ${poll}s."
-      sleep "$poll"
-      if [ "$poll" -lt "$MAX_POLL_SECONDS" ]; then
-        poll=$(( poll * 2 ))
-        if [ "$poll" -gt "$MAX_POLL_SECONDS" ]; then
-          poll="$MAX_POLL_SECONDS"
-        fi
-      fi
-      ;;
-    *)
-      log "Unexpected gate decision '${decision:-<empty>}'."
-      exit 1
-      ;;
-  esac
-done
+log "Loupe will review PR #$PR ($sha)."
+echo review
+exit 0

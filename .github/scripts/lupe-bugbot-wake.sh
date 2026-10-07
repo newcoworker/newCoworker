@@ -12,9 +12,10 @@
 # lupe.yml cancels in-progress runs for the same PR, so a second start aborts
 # the review the pull_request job already began.
 #
-# A succeeded lupe check is not coverage. The gate skip (Bugbot was SUCCESS,
-# or a draft, fork, or Dependabot PR) also concludes success and never calls
-# the model. Coverage is the commit status context loupe-reviewed, which the
+# A succeeded lupe check is not coverage. The gate skip (a draft, fork, or
+# Dependabot PR, or a stale head) also concludes success and never calls
+# the model. Bugbot SUCCESS is not a skip. Coverage is the commit status
+# context loupe-reviewed, which the
 # workflow writes only after the model review step succeeds. That status is
 # on the head SHA, so it does not depend on workflow-run head_sha or on
 # matching a step name.

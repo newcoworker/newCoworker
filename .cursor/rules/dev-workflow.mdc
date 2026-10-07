@@ -38,9 +38,9 @@ The full flow, for every code change, however small:
 
    Cloud Agent PRs (branch starts with `cursor/`, not a draft) are
    squash-merged by `.github/workflows/cursor-automerge.yml` once the merge
-   policy is satisfied: Cursor Bugbot SUCCESS, or lupe SUCCESS when Bugbot
-   did not conclude SUCCESS, `mergeStateStatus` CLEAN on two reads, every
-   other check green, zero unresolved threads.
+   policy is satisfied: lupe SUCCESS (Bugbot SUCCESS is not a substitute),
+   `mergeStateStatus` CLEAN on two reads, every other check green, zero
+   unresolved threads.
    You do not `gh pr merge`. Mark the PR ready and keep working. Draft is
    the hold: convert back to draft to stop a merge. Do not stop the
    session at "the PR is open, waiting for a human to merge." The Action
