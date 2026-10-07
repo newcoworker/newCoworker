@@ -20,6 +20,13 @@ const HQ_SLUG = "newcoworker"; // pragma: allowlist secret
 
 const OTHER = "621a5b0d-c2ad-449f-9d74-9d50e7b27fa3";
 
+/** A playbook of an exact length, marked at both ends so a cut is visible. */
+function markedPlaybook(length: number): string {
+  const start = "STARTPLAY ";
+  const end = " ENDPLAY";
+  return start + "x".repeat(length - start.length - end.length) + end;
+}
+
 function facts(overrides: Partial<SalesModeFacts> = {}): SalesModeFacts {
   return {
     businessId: OTHER,
@@ -132,6 +139,7 @@ describe("playbooks", () => {
     expect(text).toContain("transfer_to_owner");
     expect(text).not.toContain("\u2014");
     expect(text.length).toBeLessThan(SALES_PLAYBOOK_MAX_CHARS);
+    expect(SALES_PLAYBOOK_MAX_CHARS).toBe(32_000);
   });
 
   it("does not invent an HQ booking link when none is on file", () => {
@@ -255,8 +263,51 @@ describe("prompt", () => {
     expect(text).toContain(`Do not text a ${SALES_MODE_BRAND} signup link.`);
   });
 
-  it("shortens a long playbook and still keeps the rules", () => {
-    const huge = `STARTPLAY ${"word ".repeat(8000)} ENDPLAY`;
+  it("keeps a 24180 character playbook whole on a call and in a text", () => {
+    const playbook = markedPlaybook(24_180);
+    const hq = facts({
+      businessId: HQ_BUSINESS_ID,
+      isHq: true,
+      voiceBooks: true,
+      smsBooks: true,
+      bookingUrl: siteUrl("/book/example"),
+      warmTransfer: true,
+      websiteUrl: `https://example.com/${"w".repeat(2_000)}`
+    });
+    for (const surface of ["voice_inbound", "voice_outbound", "sms"] as const) {
+      const text = composeSalesModePrompt({
+        enabled: true,
+        playbook,
+        facts: hq,
+        surface
+      })!;
+      const rulesAt = text.indexOf("SALES MODE IS ON");
+      const factsAt = text.indexOf("LIVE FACTS");
+      const playbookAt = text.indexOf("PLAYBOOK:\n");
+      expect(rulesAt).toBeGreaterThanOrEqual(0);
+      expect(factsAt).toBeGreaterThan(rulesAt);
+      expect(playbookAt).toBeGreaterThan(factsAt);
+      expect(text).toContain(playbook);
+      expect(text).not.toContain("shortened for prompt size");
+    }
+  });
+
+  it("keeps a playbook at the storage cap whole on a call and in a text", () => {
+    const playbook = markedPlaybook(SALES_PLAYBOOK_MAX_CHARS);
+    for (const surface of ["voice_inbound", "sms"] as const) {
+      const text = composeSalesModePrompt({
+        enabled: true,
+        playbook,
+        facts: facts({ isHq: true, businessId: HQ_BUSINESS_ID, smsBooks: true, voiceBooks: true }),
+        surface
+      })!;
+      expect(text).toContain(playbook);
+      expect(text).not.toContain("shortened for prompt size");
+    }
+  });
+
+  it("shortens a playbook past the storage cap and still keeps the rules", () => {
+    const huge = markedPlaybook(SALES_PLAYBOOK_MAX_CHARS + 5_000);
     const text = composeSalesModePrompt({
       enabled: true,
       playbook: huge,
@@ -267,17 +318,20 @@ describe("prompt", () => {
     expect(text).toContain("STARTPLAY");
     expect(text).not.toContain("ENDPLAY");
     expect(text).toContain("shortened for prompt size");
+    expect(text.indexOf("LIVE FACTS")).toBeLessThan(text.indexOf("PLAYBOOK:"));
   });
 
   it("drops the playbook when the live facts already fill the budget", () => {
     const text = composeSalesModePrompt({
       enabled: true,
       playbook: "SHOULD NOT APPEAR",
-      facts: facts({ websiteUrl: `https://example.com/${"a".repeat(8000)}` }),
-      surface: "voice_inbound"
+      facts: facts({ websiteUrl: `https://example.com/${"a".repeat(80_000)}` }),
+      surface: "sms"
     })!;
     expect(text).toContain("SALES MODE IS ON");
+    expect(text).toContain("LIVE FACTS");
     expect(text).not.toContain("SHOULD NOT APPEAR");
+    expect(text).not.toContain("PLAYBOOK:");
   });
 });
 

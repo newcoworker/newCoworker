@@ -1,20 +1,25 @@
 /**
  * The block appended to a coworker prompt when sales mode is on.
  *
- * Rules and live facts are kept whole. The owner playbook is what gets
- * shortened, because a phone prompt shares a tight budget with the vault
- * and a text prompt does not. Off means null, so a tenant who never
+ * Rules and live facts stay whole and come first. A playbook up to the
+ * storage cap rides after them in full, on a call and in a text. Anything
+ * longer is shortened, with a note. Off means null, so a tenant who never
  * enables this gets a byte-identical prompt.
  */
 import { findAgentToolDefinition } from "@/lib/agent-tools/registry";
 import { SALES_MODE_BRAND } from "@/lib/sales-mode/brand";
+import { SALES_PLAYBOOK_MAX_CHARS } from "@/lib/sales-mode/playbook";
 import { approvedHqPricingBlock } from "@/lib/sales-mode/pricing";
 import type { SalesModeFacts, SalesModeSurface, SalesModeToolOverride } from "@/lib/sales-mode/types";
 
-/** Phone prompts share the vault's budget. Keep the sales block short. */
-const SALES_MODE_VOICE_MAX_CHARS = 4_500;
-/** Text prompts can carry more of the owner's playbook. */
-const SALES_MODE_SMS_MAX_CHARS = 8_000;
+/**
+ * Room for the rules, the surface note, the tool note, and the live facts
+ * (the full HQ pricing block included) on top of a saved playbook. Both
+ * channels use it: the playbook is the same document on a call and in a text.
+ */
+const SALES_MODE_FACTS_ALLOWANCE_CHARS = 16_000;
+const SALES_MODE_VOICE_MAX_CHARS = SALES_PLAYBOOK_MAX_CHARS + SALES_MODE_FACTS_ALLOWANCE_CHARS;
+const SALES_MODE_SMS_MAX_CHARS = SALES_PLAYBOOK_MAX_CHARS + SALES_MODE_FACTS_ALLOWANCE_CHARS;
 
 const TRUNCATION_NOTE =
   "\n\n[... playbook shortened for prompt size. The rules and live facts above still apply. ...]";
@@ -133,7 +138,8 @@ function surfaceAgnosticOptOut(): string {
 
 /**
  * Prompt block, or null when sales mode is off.
- * The returned string is capped for the surface. Rules and live facts survive the cap.
+ * Rules and live facts stay whole. A playbook at the storage cap is kept
+ * whole. A longer one is shortened into the leftover room.
  */
 export function composeSalesModePrompt(input: {
   enabled: boolean;
@@ -151,7 +157,12 @@ export function composeSalesModePrompt(input: {
   ].join("\n\n");
   const playbook = input.playbook.trim();
   if (!playbook) return head;
-  const room = cap - head.length - TRUNCATION_NOTE.length - 2;
+  // Never spend the playbook's own cap on the rules and facts. Shrink it
+  // only when those facts themselves crowd the ceiling.
+  const room = Math.min(
+    SALES_PLAYBOOK_MAX_CHARS,
+    cap - head.length - TRUNCATION_NOTE.length - 2
+  );
   if (room < 200 || playbook.length <= room) {
     const body = room < 200 ? "" : playbook;
     return body ? `${head}\n\nPLAYBOOK:\n${body}` : head;

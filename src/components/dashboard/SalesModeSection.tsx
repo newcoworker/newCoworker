@@ -6,6 +6,7 @@ import { useTranslations } from "next-intl";
 import { Button } from "@/components/ui/Button";
 import { Card } from "@/components/ui/Card";
 import { parseEnvelope } from "@/lib/client/api-envelope";
+import { SALES_PLAYBOOK_MAX_CHARS } from "@/lib/sales-mode/playbook";
 
 type Props = {
   businessId: string;
@@ -21,8 +22,10 @@ export function SalesModeSection({ businessId, initialEnabled, initialPlaybook }
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
+  const overLimit = playbook.length > SALES_PLAYBOOK_MAX_CHARS;
 
   async function save(nextEnabled: boolean, nextPlaybook: string) {
+    if (nextPlaybook.length > SALES_PLAYBOOK_MAX_CHARS) return;
     setError(null);
     setSaved(false);
     setSaving(true);
@@ -69,6 +72,7 @@ export function SalesModeSection({ businessId, initialEnabled, initialPlaybook }
             size="sm"
             variant={enabled ? "primary" : "secondary"}
             loading={saving}
+            disabled={overLimit}
             onClick={() => save(!enabled, playbook)}
           >
             {enabled ? t("salesModeOn") : t("salesModeOff")}
@@ -93,9 +97,28 @@ export function SalesModeSection({ businessId, initialEnabled, initialPlaybook }
             rows={16}
             className="w-full rounded-lg border border-parchment/15 bg-ink/40 p-3 text-sm text-parchment placeholder:text-parchment/30 focus:outline-none focus:ring-2 focus:ring-signal-teal"
           />
+          <p className="mt-2 text-xs text-parchment/40">
+            {t("salesModePlaybookCount", {
+              count: playbook.length.toLocaleString("en-US"),
+              max: SALES_PLAYBOOK_MAX_CHARS.toLocaleString("en-US")
+            })}
+          </p>
+          {overLimit && (
+            <p className="mt-2 text-sm text-rose-300 border border-rose-500/40 rounded-lg px-3 py-2 bg-rose-950/30">
+              {t("salesModePlaybookTooLong", {
+                max: SALES_PLAYBOOK_MAX_CHARS.toLocaleString("en-US")
+              })}
+            </p>
+          )}
         </div>
         <div className="flex items-center gap-3">
-          <Button type="button" size="sm" loading={saving} onClick={() => save(enabled, playbook)}>
+          <Button
+            type="button"
+            size="sm"
+            loading={saving}
+            disabled={overLimit}
+            onClick={() => save(enabled, playbook)}
+          >
             {t("salesModeSave")}
           </Button>
           {saved && <span className="text-xs text-parchment/60">{t("salesModeSaved")}</span>}
