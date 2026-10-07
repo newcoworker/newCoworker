@@ -553,6 +553,12 @@ export const config = {
     // logs. Neither path reads the session or needs a rate limit, and
     // next.config.ts headers() is a separate matcher that still applies the
     // full security baseline to both.
-    "/((?!_next/static|_next/image|favicon.ico|logo.png|logo-\\d+.png|sw\\.js|manifest\\.webmanifest|.*\\.svg).*)",
+    //
+    // mp4 and webm skip for the homepage demo clip (public/marketing/demo.mp4).
+    // A video element asks for many byte ranges. Running those through this
+    // proxy rewrites the response, and the browser then reports a format
+    // error on a file that plays fine on its own. The same per-IP rate limit
+    // that broke sw.js would also cut a clip off mid-play.
+    "/((?!_next/static|_next/image|favicon.ico|logo.png|logo-\\d+.png|sw\\.js|manifest\\.webmanifest|.*\\.svg|.*\\.mp4|.*\\.webm).*)",
   ],
 };
