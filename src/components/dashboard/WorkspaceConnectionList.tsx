@@ -5,7 +5,7 @@ import { useTranslations } from "next-intl";
 import { Button } from "@/components/ui/Button";
 import { Badge } from "@/components/ui/Badge";
 
-export type WorkspaceConnectionClient = {
+type WorkspaceConnectionClient = {
   id: string;
   providerConfigKey: string;
   connectionId: string;
@@ -14,7 +14,7 @@ export type WorkspaceConnectionClient = {
   needsReauth?: boolean;
 };
 
-export type WorkspaceConnectionCapClient = {
+type WorkspaceConnectionCapClient = {
   /**
    * Seats used across the WHOLE table, not just the rows below. The cap is one
    * shared pool spanning Google and Microsoft 365 (and any leftover long-tail
