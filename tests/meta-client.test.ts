@@ -923,15 +923,21 @@ describe("fetchLead", () => {
         created_time: "2026-07-14T00:00:00+0000",
         form_id: "form-1",
         ad_id: "ad-1",
-        field_data: [{ name: "email", values: ["j@x.com"] }]
+        field_data: [{ name: "email", values: ["j@x.com"] }],
+        platform: "ig"
       })
     );
     const lead = await fetchLead("lead-1", "page-tok");
+    const [url] = fetchMock.mock.calls[0] as [string];
+    expect(new URL(url).searchParams.get("fields")).toBe(
+      "id,created_time,field_data,form_id,ad_id,platform"
+    );
     expect(lead).toEqual({
       id: "lead-1",
       createdTime: "2026-07-14T00:00:00+0000",
       formId: "form-1",
       adId: "ad-1",
+      platform: "ig",
       fields: { email: "j@x.com" }
     });
   });
@@ -944,8 +950,16 @@ describe("fetchLead", () => {
       createdTime: null,
       formId: null,
       adId: null,
+      platform: null,
       fields: {}
     });
+  });
+
+  it("drops a blank or non-string platform", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { id: "lead-3", platform: "" }));
+    expect((await fetchLead("lead-3", "page-tok")).platform).toBeNull();
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { id: "lead-4", platform: 2 }));
+    expect((await fetchLead("lead-4", "page-tok")).platform).toBeNull();
   });
 });
 

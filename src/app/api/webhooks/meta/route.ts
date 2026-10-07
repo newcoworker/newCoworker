@@ -13,9 +13,12 @@
  *          replies land in seconds, the per-minute cron sweep is only
  *          the retry net.
  *
- * POST always answers 200 for verified deliveries, an unknown page or a
- * failed lead fetch is logged, not 4xx/5xxed, so Meta doesn't back off or
- * disable the subscription over one tenant's bad row.
+ * POST answers 200 once every leadgen id in the delivery has been stored.
+ * A failed insert answers 503 so Meta redelivers that batch. A stored lead
+ * that cannot be fetched yet stays in meta_leadgen_inbox for the drain,
+ * which is why a dead token or a Graph timeout is not a 5xx: Meta's own
+ * retry window is shorter than a reconnect, and a 5xx would also redeliver
+ * every other event in the batch. Message rate limits still answer 429.
  */
 import { after, NextResponse } from "next/server";
 import { errorResponse, successResponse } from "@/lib/api-response";
@@ -95,6 +98,15 @@ export async function POST(request: Request) {
   const result = await processMetaWebhookEvents(events);
   if (result.messagesEnqueued > 0) {
     after(() => kickMessengerWorker());
+  }
+  if (result.leadgenUnrecorded > 0) {
+    // The lead is not durable yet. 503 makes Meta redeliver the batch.
+    // Events already stored (messages, earlier leads) dedupe on replay.
+    return errorResponse(
+      "DB_ERROR",
+      "a leadgen event was not recorded; redeliver",
+      503
+    );
   }
   if (result.messagesRateLimited > 0) {
     // Non-200 makes Meta REDELIVER the shed messages once the window

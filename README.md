@@ -3858,10 +3858,20 @@ picks a Page, and we subscribe it to `leadgen` webhooks
 `INTEGRATIONS_ENCRYPTION_KEY`; the page token is permanent so there is no
 refresh flow). Deliveries land on `/api/webhooks/meta` (GET = Meta's
 `hub.challenge` handshake gated by `META_WEBHOOK_VERIFY_TOKEN`; POST =
-`X-Hub-Signature-256`-verified), which fetches each lead's answers via the
-Graph API and enqueues the same webhook flow event the bridges send —
-`source: "facebook_lead_ads"`, leadgen id as the idempotency key — so
-existing flows work unchanged (`src/lib/meta/*`). Meta's App Review cleared
+`X-Hub-Signature-256`-verified). Each verified leadgen event is inserted
+into `meta_leadgen_inbox` (unique on `leadgen_id`) before any Graph fetch
+or flow start. The insert is the acknowledgement: a failed insert answers
+503 so Meta redelivers, and a successful insert answers 200. The handler
+then fetches the lead (`platform` included, so Facebook and Instagram are
+distinguishable) and enqueues the same webhook flow event the bridges send,
+`source: "facebook_lead_ads"`, leadgen id as the idempotency key, so
+existing flows work unchanged (`src/lib/meta/*`). Graph timeouts, 5xx, and
+rate limits leave the row pending. A per-minute drain (`meta-leadgen-drain`)
+retries it with backoff. A connection that needs reauth holds the lead
+until the owner reconnects. Exhausted or permanent failures are written to
+`system_logs` (`meta_leadgen_failed`). The existing dedupe keys
+(`webhook:<leadgen_id>` and `lead_submissions`) keep a retry from starting
+the same flow twice. Meta's App Review cleared
 Aug 11, 2026 with Advanced Access for `leads_retrieval`, the `pages_*` set,
 Messenger, Instagram DM, and both WhatsApp permissions, so ANY Facebook
 account can connect; the bridges remain as the fallback path. A second

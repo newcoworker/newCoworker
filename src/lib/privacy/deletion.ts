@@ -1108,17 +1108,32 @@ export async function deleteEndUserData(
   // residual scan of the raw fields jsonb: extraction is best-effort, and a
   // form whose phone key was not recognized leaves the number only inside
   // `fields` under an arbitrary key.
+  //
+  // Meta leadgen receipts (`meta_leadgen_inbox`) store the same leadgen_id
+  // and no name, phone, or answers. A leftover pending row would let the
+  // drain re-fetch the lead from Graph after this erasure, so those receipts
+  // go with the submissions that name them.
   {
     let central = 0;
+    const leadgenIds = new Set<string>();
+    const rememberLeadgen = (row: Record<string, unknown>): void => {
+      const id = row.leadgen_id;
+      if (typeof id === "string" && id.length > 0) leadgenIds.add(id);
+    };
+    const rememberRows = (data: unknown): void => {
+      if (!Array.isArray(data)) return;
+      for (const row of data) rememberLeadgen(row as Record<string, unknown>);
+    };
     if (linkedNumbers.size > 0) {
       const { data, error } = await db
         .from("lead_submissions")
         .delete()
         .eq("business_id", businessId)
         .in("phone_e164", [...linkedNumbers])
-        .select("id");
+        .select("id, leadgen_id");
       if (error) throw new EndUserDeletionError(`lead_submissions (phone): ${error.message}`);
       central += count(data);
+      rememberRows(data);
     }
     for (const em of linkedEmails) {
       const { data, error } = await db
@@ -1126,20 +1141,25 @@ export async function deleteEndUserData(
         .delete()
         .eq("business_id", businessId)
         .ilike("email", escapeLikeLiteral(em))
-        .select("id");
+        .select("id, leadgen_id");
       if (error) throw new EndUserDeletionError(`lead_submissions (email): ${error.message}`);
       central += count(data);
+      rememberRows(data);
     }
     const ids = await pageMatchIds(
       "lead_submissions",
       (offset, limit) =>
         db
           .from("lead_submissions")
-          .select("id, fields")
+          .select("id, fields, leadgen_id")
           .eq("business_id", businessId)
           .order("id", { ascending: true })
           .range(offset, offset + limit - 1),
-      (row) => jsonValueMatches(row.fields)
+      (row) => {
+        const hit = jsonValueMatches(row.fields);
+        if (hit) rememberLeadgen(row);
+        return hit;
+      }
     );
     if (ids.length > 0) {
       const { data, error } = await db
@@ -1152,6 +1172,16 @@ export async function deleteEndUserData(
       central += count(data);
     }
     results.push({ table: "lead_submissions", central, box: null });
+    if (leadgenIds.size > 0) {
+      const { data, error } = await db
+        .from("meta_leadgen_inbox")
+        .delete()
+        .eq("business_id", businessId)
+        .in("leadgen_id", [...leadgenIds])
+        .select("id");
+      if (error) throw new EndUserDeletionError(`meta_leadgen_inbox: ${error.message}`);
+      results.push({ table: "meta_leadgen_inbox", central: count(data), box: null });
+    }
   }
 
   // ── booking_waitlist (queued slot offers keyed to the person) ───────────
