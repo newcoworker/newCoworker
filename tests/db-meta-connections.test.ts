@@ -23,6 +23,7 @@ import {
   getActiveMetaConnectionByInstagramId,
   getActiveMetaConnectionByPageId,
   getMetaConnection,
+  getMetaConnectionByPageId,
   getMetaPageClaim,
   getPublicMetaConnection,
   savePendingMetaConnection,
@@ -176,6 +177,31 @@ describe("getActiveMetaConnectionByPageId", () => {
     await expect(getActiveMetaConnectionByPageId("page-9", makeDb(c2))).rejects.toThrow(
       /down/
     );
+  });
+});
+
+describe("getMetaConnectionByPageId", () => {
+  it("returns the page's connection even when it needs reconnect", async () => {
+    const c = chain();
+    c.maybeSingle.mockResolvedValue({
+      data: { ...ACTIVE, needs_reauth: true },
+      error: null
+    });
+    const row = await getMetaConnectionByPageId("page-9", makeDb(c));
+    expect(row?.pageToken).toBe("page-token");
+    expect(row?.needs_reauth).toBe(true);
+    expect(c.eq).toHaveBeenCalledTimes(1);
+    expect(c.eq).toHaveBeenCalledWith("page_id", "page-9");
+  });
+
+  it("returns null when absent and throws on error", async () => {
+    const c = chain();
+    c.maybeSingle.mockResolvedValue({ data: null, error: null });
+    expect(await getMetaConnectionByPageId("page-9", makeDb(c))).toBeNull();
+
+    const c2 = chain();
+    c2.maybeSingle.mockResolvedValue({ data: null, error: { message: "down" } });
+    await expect(getMetaConnectionByPageId("page-9", makeDb(c2))).rejects.toThrow(/down/);
   });
 });
 
@@ -469,6 +495,7 @@ describe("default service client", () => {
     expect(await getMetaConnection(BIZ)).toBeNull();
     expect(await getPublicMetaConnection(BIZ)).toBeNull();
     expect(await getActiveMetaConnectionByPageId("page-9")).toBeNull();
+    expect(await getMetaConnectionByPageId("page-9")).toBeNull();
     expect(await getActiveMetaConnectionByInstagramId("ig-9")).toBeNull();
     expect(await getMetaPageClaim("page-9")).toBeNull();
     await savePendingMetaConnection({ businessId: BIZ, userToken: "t", accountName: null });
@@ -485,7 +512,7 @@ describe("default service client", () => {
     await deleteMetaConnectionById("mc-1");
     await setMetaConnectionUserId("mc-1", "asid-1");
     await setMetaTokenInvalid(BIZ, false);
-    expect(defaultClientSpy).toHaveBeenCalledTimes(14);
+    expect(defaultClientSpy).toHaveBeenCalledTimes(15);
   });
 });
 

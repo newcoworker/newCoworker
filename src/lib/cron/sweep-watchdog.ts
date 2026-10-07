@@ -65,6 +65,7 @@ export const SWEEP_EXPECTATIONS: Record<
   "email-campaign-sweep": { maxGapMinutes: 15, schedule: "* * * * *" },
   "messenger-worker": { maxGapMinutes: 15, schedule: "* * * * *", slowMs: LONG_RUN_SLOW_MS[300] },
   "meta-capi-drain": { maxGapMinutes: 15, schedule: "* * * * *" },
+  "meta-leadgen-drain": { maxGapMinutes: 15, schedule: "* * * * *" },
   "coworker-worker": { maxGapMinutes: 15, schedule: "* * * * *", slowMs: LONG_RUN_SLOW_MS[300] },
   // residency-replay is deliberately absent: 20260812000200 unscheduled the
   // job while zero tenants use residency, so "no run recorded" is its

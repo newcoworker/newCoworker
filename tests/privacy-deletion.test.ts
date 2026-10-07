@@ -219,6 +219,65 @@ describe("deleteEndUserData, central-only tenants", () => {
     ]);
   });
 
+  it("deletes Meta leadgen receipts for the erased lead and ignores blank ids", async () => {
+    const db = makeCentralDb({
+      // Phone delete returns the ids we can erase by, including blanks.
+      "lead_submissions#1": {
+        data: [
+          { id: "a", leadgen_id: "lg-phone" },
+          { id: "b", leadgen_id: "" },
+          { id: "c", leadgen_id: null },
+          { id: "d" }
+        ],
+        error: null
+      },
+      // Email delete returned no rows (null data, not an array).
+      "lead_submissions#2": { data: null, error: null },
+      // Residual scan: one miss, one hit with a leadgen id, one hit without.
+      "lead_submissions#3": {
+        data: [
+          { id: "s1", fields: { note: "nope" }, leadgen_id: "lg-skip" },
+          { id: "s2", fields: { phone: E164 }, leadgen_id: "lg-res" },
+          { id: "s3", fields: { phone: E164 }, leadgen_id: 4 }
+        ],
+        error: null
+      },
+      "lead_submissions#4": { data: [{ id: "s2" }, { id: "s3" }], error: null },
+      meta_leadgen_inbox: { data: [{ id: "in-1" }, { id: "in-2" }], error: null }
+    });
+    const res = await deleteEndUserData(
+      BIZ,
+      { e164: E164, email: EMAIL },
+      { client: db as never }
+    );
+    const byTable = Object.fromEntries(res.tables.map((t) => [t.table, t]));
+    expect(byTable.lead_submissions).toEqual({
+      table: "lead_submissions",
+      central: 6,
+      box: null
+    });
+    expect(byTable.meta_leadgen_inbox).toEqual({
+      table: "meta_leadgen_inbox",
+      central: 2,
+      box: null
+    });
+    const inboxIdx = db.from.mock.calls.findIndex((c) => c[0] === "meta_leadgen_inbox");
+    const chain = db.from.mock.results[inboxIdx]?.value as {
+      in: { mock: { calls: unknown[][] } };
+    };
+    expect(chain.in.mock.calls).toContainEqual(["leadgen_id", ["lg-phone", "lg-res"]]);
+  });
+
+  it("fails loudly when the Meta leadgen inbox delete errors", async () => {
+    const db = makeCentralDb({
+      "lead_submissions#1": { data: [{ id: "a", leadgen_id: "lg-1" }], error: null },
+      meta_leadgen_inbox: { data: null, error: { message: "inbox down" } }
+    });
+    await expect(
+      deleteEndUserData(BIZ, { e164: E164 }, { client: db as never })
+    ).rejects.toThrow(/meta_leadgen_inbox: inbox down/);
+  });
+
   it("deletes unsigned signature requests but only REDACTS signed ones (legal evidence)", async () => {
     const db = makeCentralDb({
       // Phone axis: #1 = delete unsigned, #2 = redact signed.

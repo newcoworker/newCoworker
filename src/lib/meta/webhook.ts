@@ -30,7 +30,10 @@ import {
   getActiveMetaConnectionByPageId
 } from "@/lib/db/meta-connections";
 import { getActiveWhatsAppConnectionByPhoneNumberId } from "@/lib/db/whatsapp-connections";
-import { fetchLead } from "@/lib/meta/client";
+import {
+  ingestMetaLeadgenEvent,
+  type MetaLeadgenOutcome
+} from "@/lib/meta/leadgen-inbox";
 import {
   appendMessengerMessage,
   deleteMessengerMessage,
@@ -41,7 +44,6 @@ import {
 import { processWebhookFlowEvent } from "@/lib/ai-flows/webhook-events";
 import { rateLimit } from "@/lib/rate-limit";
 import { logger } from "@/lib/logger";
-import { clearMetaTokenInvalid, reportMetaCallFailure } from "@/lib/meta/token-health";
 import {
   processMetaEchoEvent,
   processMetaReferralEvent,
@@ -216,7 +218,20 @@ const whatsappChangeValueSchema = z
 export type MetaLeadgenEvent = {
   pageId: string;
   leadgenId: string;
+  /** Form id from the webhook, when Meta included one. Null when it did not. */
+  formId: string | null;
 };
+
+/** Form id carried on the leadgen change, before any Graph fetch. */
+function leadgenFormId(value: object): string | null {
+  const raw = (value as { form_id?: unknown }).form_id;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  if (typeof raw === "number") return String(raw);
+  return null;
+}
 
 export type CommentPlatform = "instagram" | "facebook";
 
@@ -508,7 +523,11 @@ export function parseMetaWebhookBody(json: unknown): MetaWebhookEvents | null {
           const pageId = String(change.value.page_id ?? entry.id ?? "");
           const leadgenId = String(change.value.leadgen_id ?? "");
           if (!pageId || !leadgenId) continue;
-          events.leadgen.push({ pageId, leadgenId });
+          events.leadgen.push({
+            pageId,
+            leadgenId,
+            formId: leadgenFormId(change.value)
+          });
           continue;
         }
         if (change.field !== "feed") continue;
@@ -631,73 +650,22 @@ export function parseMetaWebhookBody(json: unknown): MetaWebhookEvents | null {
 }
 
 /**
- * Resolve, fetch, and enqueue one leadgen event. Never throws: a failure
- * for one lead must not fail the delivery batch (Meta redelivers, and the
- * dedupe key makes the retry safe). Returns true when a lead reached the
- * flow engine.
+ * Record, then try, one leadgen event. Never throws. "unrecorded" means
+ * the inbox insert failed and the route must answer 503 so Meta
+ * redelivers. Every other outcome is already durable.
  */
 export async function processMetaLeadgenEvent(
   event: MetaLeadgenEvent
-): Promise<boolean> {
-  const { pageId, leadgenId } = event;
-
-  const limiter = rateLimit(`meta-webhook:${pageId}`, META_WEBHOOK_RATE);
-  if (!limiter.success) {
-    logger.warn("meta webhook rate limited", { pageId });
-    return false;
-  }
-
-  const connection = await getActiveMetaConnectionByPageId(pageId).catch((err) => {
-    logger.warn("meta webhook connection lookup failed", {
-      pageId,
-      error: err instanceof Error ? err.message : String(err)
-    });
-    return null;
-  });
-  if (!connection?.pageToken) {
-    // Unknown/disabled page: acknowledge so Meta doesn't retry forever.
-    logger.warn("meta webhook for unconnected page", { pageId });
-    return false;
-  }
-
+): Promise<MetaLeadgenOutcome> {
   try {
-    const lead = await fetchLead(leadgenId, connection.pageToken);
-    const result = await processWebhookFlowEvent(connection.business_id, {
-      source: "facebook_lead_ads",
-      eventId: leadgenId,
-      data: {
-        ...lead.fields,
-        leadgen_id: lead.id,
-        ...(lead.formId ? { form_id: lead.formId } : {}),
-        ...(lead.adId ? { ad_id: lead.adId } : {}),
-        ...(lead.createdTime ? { created_time: lead.createdTime } : {}),
-        page_id: pageId
-      }
-    });
-    // The token demonstrably works, so heal the card without waiting for the
-    // owner to notice. Cheap: the write is a no-op when nothing was flagged.
-    await clearMetaTokenInvalid(connection.business_id);
-    logger.info("meta lead processed", {
-      businessId: connection.business_id,
-      pageId,
-      leadgenId,
-      enqueued: result.enqueued,
-      flowsMatched: result.flowsMatched
-    });
-    return true;
+    return await ingestMetaLeadgenEvent(event);
   } catch (err) {
-    // A dead token here loses the lead permanently: Meta gets a 200 and never
-    // redelivers, and there is no dead-letter row to replay from. Awaited, not
-    // fire-and-forget: this runs in a serverless handler that may freeze the
-    // moment it returns.
-    await reportMetaCallFailure(connection.business_id, err, { surface: "lead_fetch" });
-    logger.warn("meta lead processing failed", {
-      businessId: connection.business_id,
-      pageId,
-      leadgenId,
+    logger.error("meta leadgen ingest threw", {
+      pageId: event.pageId,
+      leadgenId: event.leadgenId,
       error: err instanceof Error ? err.message : String(err)
     });
-    return false;
+    return "unrecorded";
   }
 }
 
@@ -940,12 +908,19 @@ export async function processMetaMessageEvent(
  * many message events were shed by the rate limiter (the route answers
  * non-200 when any were, so Meta redelivers them).
  */
-export async function processMetaWebhookEvents(
-  events: MetaWebhookEvents
-): Promise<{ handled: number; messagesEnqueued: number; messagesRateLimited: number }> {
+export async function processMetaWebhookEvents(events: MetaWebhookEvents): Promise<{
+  handled: number;
+  messagesEnqueued: number;
+  messagesRateLimited: number;
+  /** Leadgen events that were not stored. The route answers 503 so Meta redelivers. */
+  leadgenUnrecorded: number;
+}> {
   let handled = 0;
+  let leadgenUnrecorded = 0;
   for (const event of events.leadgen) {
-    if (await processMetaLeadgenEvent(event)) handled += 1;
+    const outcome = await processMetaLeadgenEvent(event);
+    if (outcome === "processed") handled += 1;
+    else if (outcome === "unrecorded") leadgenUnrecorded += 1;
   }
   for (const event of events.comments) {
     if (await processMetaCommentEvent(event)) handled += 1;
@@ -972,5 +947,5 @@ export async function processMetaWebhookEvents(
   for (const event of events.messageStatuses) {
     if (await processMetaMessageStatusEvent(event)) handled += 1;
   }
-  return { handled, messagesEnqueued, messagesRateLimited };
+  return { handled, messagesEnqueued, messagesRateLimited, leadgenUnrecorded };
 }
