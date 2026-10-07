@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { STRIPE_API_VERSION } from "@/lib/stripe/api-version";
 import {
   getStripe,
   verifyWebhook,
@@ -22,6 +23,7 @@ import {
 } from "@/lib/stripe/client";
 
 const mockConstructEvent = vi.fn();
+const mockStripeCtor = vi.fn();
 const mockSessionCreate = vi.fn();
 const mockPortalSessionCreate = vi.fn();
 const mockSubscriptionRetrieve = vi.fn();
@@ -34,6 +36,9 @@ const mockPaymentIntentCreate = vi.fn();
 
 vi.mock("stripe", () => {
   class MockStripe {
+    constructor(...args: unknown[]) {
+      mockStripeCtor(...args);
+    }
     checkout = {
       sessions: {
         create: mockSessionCreate
@@ -124,9 +129,13 @@ describe("stripe/client", () => {
     vi.clearAllMocks();
   });
 
-  it("getStripe returns a Stripe instance with configured key", () => {
+  it("getStripe returns a Stripe instance pinned to the endive API version", () => {
     const stripe = getStripe();
     expect(stripe).toBeDefined();
+    expect(STRIPE_API_VERSION).toBe("2026-09-30.endive");
+    expect(mockStripeCtor).toHaveBeenCalledWith("sk_test_mock", {
+      apiVersion: "2026-09-30.endive"
+    });
   });
 
   it("getStripe throws when no key configured", () => {
@@ -154,6 +163,10 @@ describe("stripe/client", () => {
   it("verifyWebhook returns event on valid signature", () => {
     const event = verifyWebhook("payload", "signature");
     expect(event.type).toBe("checkout.session.completed");
+    // Omit tolerance. stripe-node 23 treats an explicit 0 as "skip the
+    // timestamp check"; the omitted argument keeps DEFAULT_TOLERANCE.
+    expect(mockConstructEvent).toHaveBeenCalledWith("payload", "signature", "whsec_mock");
+    expect(mockConstructEvent.mock.calls[0]).toHaveLength(3);
   });
 
   it("verifyWebhook throws when STRIPE_WEBHOOK_SECRET missing", () => {
@@ -1497,7 +1510,8 @@ describe("stripe/client", () => {
       const args = mockSessionCreate.mock.calls[0][0];
       expect(args.mode).toBe("setup");
       expect(args.customer).toBe("cus_1");
-      expect(args.payment_method_types).toEqual(["card"]);
+      expect(args.allowed_payment_method_types).toEqual(["card"]);
+      expect(args.payment_method_types).toBeUndefined();
       expect(args.metadata).toMatchObject({
         checkoutKind: "auto_reload_setup",
         businessId: "biz-1"

@@ -26,6 +26,7 @@
  */
 import Stripe from "stripe";
 
+import { STRIPE_API_VERSION } from "../src/lib/stripe/api-version";
 import { getCommitmentMonths, getPeriodPricing, type BillingPeriod } from "../src/lib/plans/tier";
 import { loadEnv } from "./_shared";
 
@@ -36,7 +37,7 @@ if (!key.startsWith("sk_")) {
   console.error("STRIPE_SECRET_KEY missing from the environment.");
   process.exit(2);
 }
-const stripe = new Stripe(key);
+const stripe = new Stripe(key, { apiVersion: STRIPE_API_VERSION });
 
 type Tier = "starter" | "standard";
 const TIERS: Tier[] = ["starter", "standard"];
