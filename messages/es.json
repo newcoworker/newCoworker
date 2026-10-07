@@ -165,7 +165,7 @@
       "faqNumberQ": "¿Puedo conservar mi número de teléfono?",
       "faqNumberA": "Sí. Los planes Standard y Enterprise permiten traer tu número. Cada plan también incluye un número dedicado que funciona desde el primer día.",
       "faqDataQ": "¿Mis datos de negocio están seguros?",
-      "faqDataA": "Tu coworker corre en un servidor privado dedicado a tu negocio. Las conversaciones y los registros quedan aislados por negocio, nunca se comparten con otras empresas, y puedes exportarlos cuando quieras.",
+      "faqDataA": "Tu coworker corre en un servidor privado dedicado a tu negocio. Tus conversaciones y registros se mantienen separados de los de cualquier otro negocio y nunca se venden ni se muestran a otros clientes.",
       "startFor": "Desde {price}",
       "seePricing": "Ver precios",
       "comparePlans": "Comparar planes",
