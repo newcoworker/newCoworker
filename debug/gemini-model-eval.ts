@@ -14,6 +14,7 @@
 import { writeFileSync } from "node:fs";
 import { loadEnv } from "./_shared.ts";
 import { GEMINI_PRICES_PER_1M } from "../src/lib/billing/ai-spend-meter.ts";
+import { geminiUsesThinkingLevel } from "../supabase/functions/_shared/gemini_thinking.ts";
 import { GEMINI_MODEL_PINS } from "../src/lib/gemini-model-pins.ts";
 import {
   classifyThinkingProbe,
@@ -86,8 +87,11 @@ async function probeGenerate(
     body: JSON.stringify({
       contents: [{ role: "user", parts: [{ text: "Reply with the single word pong." }] }],
       generationConfig: {
-        temperature: 0,
         maxOutputTokens: 16,
+        // Upcoming models reject temperature. The thinking probe still
+        // sends thinkingLevel on purpose: this call is measuring whether
+        // the id accepts that field, including on a 2.5 id that should 400.
+        ...(geminiUsesThinkingLevel(model) ? {} : { temperature: 0 }),
         ...(thinkingLevel ? { thinkingConfig: { thinkingLevel } } : {})
       }
     })
@@ -107,7 +111,7 @@ async function probeOpenAi(apiKey: string, model: string): Promise<{ status: num
       model,
       messages: [{ role: "user", content: "Reply with the single word pong." }],
       max_tokens: 16,
-      temperature: 0
+      ...(geminiUsesThinkingLevel(model) ? {} : { temperature: 0 })
     })
   });
   const body = await res.text().catch(() => "");

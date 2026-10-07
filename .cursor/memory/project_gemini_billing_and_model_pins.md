@@ -41,6 +41,19 @@ at 3.7-flash is safe now. The Vercel `GEMINI_ROWBOAT_MODEL` cleanup still
 needs Brian (hidden value, only he can read/delete it). See
 [[project-fleet-redeploy-check]].
 
+**Oct 2026 sampling fields.** Google told us requests that still send
+`thinkingBudget`, `temperature`, `topP`, or `topK` will fail on upcoming
+models. `geminiTextGenerationConfig` in
+`supabase/functions/_shared/gemini_thinking.ts` is the wire format:
+Gemini 3+ gets `thinkingLevel` and no sampling fields; Gemini 2.5 and
+older get a mapped `thinkingBudget` and may still send `temperature`
+(the public widget stays at 0.3, because the 2.5 default is 1). Budget
+to level: 0 minimal, 1024 low, 8192 medium, 24576 or dynamic -1 high.
+The llm-router strips the same sampling fields on Gemini 3 OpenAI-compat
+bodies (Rowboat) and maps a numeric budget to `reasoning_effort`. The
+#1372 retry still wraps the level. Image generation and Gemini Live do
+not send these fields. Voice bridge must still not set `thinkingConfig`.
+
 ## project-gemini-billed-vs-metered-gap
 
 **The name:** Google's Cloud Billing export labels Gemini spend

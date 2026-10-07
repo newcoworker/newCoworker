@@ -294,7 +294,14 @@ export async function runWebchatGeminiTurn(
         // Withhold tools on the last round so the model MUST produce text
         // instead of requesting a call nobody will execute.
         tools: isFinalRound ? [] : WEBCHAT_TOOL_DECLARATIONS,
+        // 2.5-flash-lite does not think unless asked. "minimal" becomes
+        // thinkingBudget 0 on this default (explicit off, same cost as
+        // today) and thinkingLevel minimal if WEBCHAT_GEMINI_ENGINE_MODEL
+        // points at a 3.x id. temperature stays at 0.3: the Gemini 2.5
+        // default is 1, and this public widget has always run cooler than
+        // that. The client drops temperature when the model is Gemini 3.
         temperature: 0.3,
+        thinkingLevel: "minimal",
         signal: abort.signal
       });
       if (step.usage) {

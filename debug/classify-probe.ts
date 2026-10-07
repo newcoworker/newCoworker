@@ -14,6 +14,7 @@
  *
  * Usage: tsx debug/classify-probe.ts
  */
+import { geminiTextGenerationConfig } from "../supabase/functions/_shared/gemini_thinking.ts";
 import { loadEnv } from "./_shared.ts";
 import { buildClassifyPrompt } from "../supabase/functions/_shared/ai_flows/engine.ts";
 
@@ -21,6 +22,8 @@ loadEnv();
 
 const KEY = process.env.GOOGLE_API_KEY ?? "";
 if (!KEY) throw new Error("GOOGLE_API_KEY missing");
+
+const CLASSIFY_MODEL = "gemini-2.5-flash-lite";
 
 const CATS = [
   {
@@ -57,13 +60,17 @@ const CASES: Array<[string, string, string]> = [
 async function classify(question: string, msg: string, attempt = 0): Promise<string> {
   const prompt = buildClassifyPrompt(CATS, msg, question);
   const res = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent?key=${encodeURIComponent(KEY)}`,
+    `https://generativelanguage.googleapis.com/v1beta/models/${CLASSIFY_MODEL}:generateContent?key=${encodeURIComponent(KEY)}`,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         contents: [{ role: "user", parts: [{ text: prompt }] }],
-        generationConfig: { temperature: 0, responseMimeType: "application/json" }
+        generationConfig: geminiTextGenerationConfig({
+          model: CLASSIFY_MODEL,
+          temperature: 0,
+          responseMimeType: "application/json"
+        })
       })
     }
   );

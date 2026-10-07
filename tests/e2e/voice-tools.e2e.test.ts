@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { systemInstructionForBusiness } from "../../vps/voice-bridge/src/system-instruction";
 import { buildVoiceToolDeclarations } from "../../vps/voice-bridge/src/tool-declarations";
+import { geminiTextGenerationConfig } from "../../supabase/functions/_shared/gemini_thinking";
 import { requireGeminiKey, transientBackoffMs } from "./gemini";
 import { judgeReply, type JudgeVerdict } from "./judge";
 import { recordRawUsage, type RawUsageMetadata } from "./usage-log";
@@ -95,18 +96,15 @@ async function voiceStep(contents: Content[]): Promise<{
           systemInstruction: { parts: [{ text: SYSTEM }] },
           contents,
           tools: [{ functionDeclarations: DECLARATIONS }],
-          generationConfig: {
+          generationConfig: geminiTextGenerationConfig({
+            model: VOICE_TOOLS_MODEL,
+            // Gemini 3 drops temperature. "low" keeps some reasoning for
+            // tool choice (the same posture as the production Messenger
+            // tool loop) without letting hidden thinking truncate the reply.
             temperature: 0,
             maxOutputTokens: 1500,
-            // Gemini 3 thinking bills as output AND counts against the 1500
-            // cap, "low" keeps some reasoning for tool choice (the same
-            // posture as the production Messenger tool loop) without letting
-            // hidden thinking truncate the visible reply. Gated on the
-            // family: Gemini 2.5 rejects thinkingLevel.
-            ...(/^gemini-3/i.test(VOICE_TOOLS_MODEL)
-              ? { thinkingConfig: { thinkingLevel: "low" } }
-              : {})
-          }
+            thinkingLevel: "low"
+          })
         })
       });
       const transient = res.status === 429 || res.status >= 500;

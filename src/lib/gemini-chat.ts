@@ -18,6 +18,7 @@ import {
   thinkingLevelFallback,
   type GeminiUsage
 } from "@/lib/gemini-generate-content";
+import { geminiTextGenerationConfig } from "../../supabase/functions/_shared/gemini_thinking";
 import {
   geminiAuthHeaders,
   geminiEndpoint,
@@ -67,15 +68,20 @@ export type GeminiChatStepParams = {
   systemInstruction: string;
   contents: GeminiChatContent[];
   tools: GeminiFunctionDeclaration[];
-  temperature?: number;
+  /**
+   * Sampling temperature. Sent only for Gemini 2.5 and older. Gemini 3 and
+   * newer omit it (Google's default). `null` also omits it on 2.5.
+   */
+  temperature?: number | null;
   maxOutputTokens?: number;
   /**
-   * Gemini 3 reasoning budget (`thinkingConfig.thinkingLevel`). Gemini 3
-   * models default to dynamic (medium+) thinking which BILLS as output and
-   * counts against `maxOutputTokens`, under a small cap the hidden
-   * reasoning can consume the whole budget and yield an empty step. Only
-   * valid on Gemini 3 models (Gemini 2.5 rejects it); callers gate on the
-   * model family.
+   * Desired reasoning. Gemini 3 receives `thinkingConfig.thinkingLevel`.
+   * Gemini 2.5 and older receive the mapped `thinkingConfig.thinkingBudget`
+   * (they reject `thinkingLevel`). Gemini 3 models default to dynamic
+   * thinking which BILLS as output and counts against `maxOutputTokens`;
+   * under a small cap the hidden reasoning can consume the whole budget
+   * and yield an empty step. A thinking-level 400 retries once at
+   * {@link thinkingLevelFallback}.
    */
   thinkingLevel?: "minimal" | "low" | "medium" | "high";
   signal?: AbortSignal;
@@ -139,11 +145,12 @@ export async function geminiChatStep(params: GeminiChatStepParams): Promise<Gemi
         ...(params.tools.length > 0
           ? { tools: [{ functionDeclarations: params.tools }] }
           : {}),
-        generationConfig: {
-          temperature: params.temperature ?? 0.2,
+        generationConfig: geminiTextGenerationConfig({
+          model: params.model,
           maxOutputTokens: params.maxOutputTokens ?? 1500,
-          ...(thinkingLevel ? { thinkingConfig: { thinkingLevel } } : {})
-        }
+          temperature: params.temperature,
+          thinkingLevel
+        })
       })
     });
 

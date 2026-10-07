@@ -5,6 +5,7 @@ import {
   SMS_IDENTITY_LINE,
   SMS_TIMEZONE_LINE
 } from "../../supabase/functions/_shared/sms_prompt_lines";
+import { geminiTextGenerationConfig } from "../../supabase/functions/_shared/gemini_thinking";
 import { requireGeminiKey, transientBackoffMs } from "./gemini";
 import { judgeReply, type JudgeVerdict } from "./judge";
 import { recordRawUsage, type RawUsageMetadata } from "./usage-log";
@@ -124,7 +125,14 @@ async function step(
           systemInstruction: { parts: [{ text: system }] },
           contents,
           ...(declarations ? { tools: [{ functionDeclarations: declarations }] } : {}),
-          generationConfig: { temperature, maxOutputTokens: 1500 }
+          generationConfig: geminiTextGenerationConfig({
+            model: MODEL,
+            // Gemini 3 drops temperature (Google's default). 2.5 still
+            // sends the caller's value, 0 in this file unless a case
+            // overrides it.
+            temperature,
+            maxOutputTokens: 1500
+          })
         })
       });
       const transient = res.status === 429 || res.status >= 500;

@@ -79,13 +79,41 @@ describe("geminiChatStep", () => {
     expect(body.generationConfig).toEqual({ temperature: 0.7, maxOutputTokens: 99 });
   });
 
-  it("threads thinkingLevel into generationConfig.thinkingConfig when set", async () => {
+  it("maps thinkingLevel to thinkingBudget on the 2.5 widget model", async () => {
     fetchMock.mockResolvedValueOnce(
       okResponse({ candidates: [{ content: { parts: [{ text: "ok" }] } }] })
     );
-    await geminiChatStep({ ...BASE, thinkingLevel: "low" });
+    await geminiChatStep({ ...BASE, temperature: 0.3, thinkingLevel: "minimal" });
     const body = JSON.parse(String((fetchMock.mock.calls[0] as [string, RequestInit])[1].body));
-    expect(body.generationConfig.thinkingConfig).toEqual({ thinkingLevel: "low" });
+    expect(body.generationConfig).toEqual({
+      temperature: 0.3,
+      maxOutputTokens: 1500,
+      thinkingConfig: { thinkingBudget: 0 }
+    });
+    expect(JSON.stringify(body)).not.toContain("thinkingLevel");
+    expect(body.generationConfig).not.toHaveProperty("topP");
+    expect(body.generationConfig).not.toHaveProperty("topK");
+  });
+
+  it("omits temperature, topP, topK, and thinkingBudget on a Gemini 3 model", async () => {
+    fetchMock.mockResolvedValueOnce(
+      okResponse({ candidates: [{ content: { parts: [{ text: "ok" }] } }] })
+    );
+    await geminiChatStep({
+      ...BASE,
+      model: "gemini-3.8-flash",
+      temperature: 0,
+      thinkingLevel: "low"
+    });
+    const body = JSON.parse(String((fetchMock.mock.calls[0] as [string, RequestInit])[1].body));
+    expect(body.generationConfig).toEqual({
+      maxOutputTokens: 1500,
+      thinkingConfig: { thinkingLevel: "low" }
+    });
+    expect(body.generationConfig).not.toHaveProperty("temperature");
+    expect(body.generationConfig).not.toHaveProperty("topP");
+    expect(body.generationConfig).not.toHaveProperty("topK");
+    expect(body.generationConfig.thinkingConfig).not.toHaveProperty("thinkingBudget");
   });
 
   it("extracts functionCall parts and coerces malformed args to {}", async () => {
@@ -201,6 +229,9 @@ describe("geminiChatStep thinking-level rejection retry", () => {
     const second = JSON.parse(String((fetchMock.mock.calls[1] as [string, RequestInit])[1].body));
     expect(first.generationConfig.thinkingConfig).toEqual({ thinkingLevel: "minimal" });
     expect(second.generationConfig.thinkingConfig).toEqual({ thinkingLevel: "low" });
+    expect(first.generationConfig).not.toHaveProperty("temperature");
+    expect(second.generationConfig).not.toHaveProperty("temperature");
+    expect(first.generationConfig.thinkingConfig).not.toHaveProperty("thinkingBudget");
   });
 
   it("does not retry a 400 unrelated to thinking config", async () => {

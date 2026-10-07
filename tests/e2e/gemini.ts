@@ -7,15 +7,19 @@
  * marker). Only a live call catches that class. These helpers mirror the
  * production call shapes:
  *
- *  - `geminiJson`, byte-matches ai-flow-worker's geminiJsonForPrompt config
- *    (temperature 0, responseMimeType application/json, same default model)
- *    so classify/extract e2e results are what the worker would get.
+ *  - `geminiJson`, matches ai-flow-worker's geminiJsonForPrompt config
+ *    (responseMimeType application/json, thinking minimal, same default
+ *    model) so classify/extract e2e results are what the worker would get.
+ *    Gemini 3 omits temperature (Google's default). Gemini 2.5 still sends
+ *    temperature 0 and a mapped thinkingBudget.
  *  - `geminiChatReply`, a system-instructed multi-turn text reply, the shape
- *    of the SMS assistant turn (temperature 0 for CI stability).
+ *    of the SMS assistant turn. Callers may pass temperature 0 for CI
+ *    stability; Gemini 3 drops it, Gemini 2.5 still sends it.
  *
  * Bounded transient retry mirrors the worker's fetchWithTransientRetry.
  */
 
+import { geminiTextGenerationConfig } from "../../supabase/functions/_shared/gemini_thinking";
 import { recordRawUsage, type RawUsageMetadata } from "./usage-log";
 
 /**
@@ -121,17 +125,15 @@ async function generateContent(
 export async function geminiJson(prompt: string): Promise<string> {
   return generateContent({
     contents: [{ role: "user", parts: [{ text: prompt }] }],
-    generationConfig: {
+    generationConfig: geminiTextGenerationConfig({
+      model: E2E_GEMINI_MODEL,
       temperature: 0,
       responseMimeType: "application/json",
-      // Byte-matches the worker: structured extraction/classify needs no
-      // chain-of-thought, and Gemini 3 thinking tokens BILL as output,
-      // "minimal" keeps the spend on the answer. Gated on the family:
-      // Gemini 2.5 rejects thinkingLevel.
-      ...(/^gemini-3/i.test(E2E_GEMINI_MODEL)
-        ? { thinkingConfig: { thinkingLevel: "minimal" } }
-        : {})
-    }
+      // Same posture as the worker: structured extraction/classify needs no
+      // chain-of-thought. Gemini 3 gets thinkingLevel, 2.5 gets the mapped
+      // thinkingBudget.
+      thinkingLevel: "minimal"
+    })
   });
 }
 
@@ -155,7 +157,10 @@ export async function geminiChatReply(
     {
       systemInstruction: { parts: [{ text: systemInstruction }] },
       contents: turns.map((t) => ({ role: t.role, parts: [{ text: t.text }] })),
-      generationConfig: { temperature: opts.temperature ?? 0 }
+      generationConfig: geminiTextGenerationConfig({
+        model: model ?? E2E_GEMINI_MODEL,
+        temperature: opts.temperature ?? 0
+      })
     },
     model,
     { retryEmptyOnce: true }

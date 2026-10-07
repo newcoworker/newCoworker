@@ -13,6 +13,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { geminiTextGenerationConfig } from "../supabase/functions/_shared/gemini_thinking.ts";
 import { loadEnv } from "./_shared.ts";
 import { buildPrompt, scoreReply, QUESTION, type Msg } from "./bench-prompts.ts";
 
@@ -92,7 +93,11 @@ async function callGemini(messages: Msg[]): Promise<CallResult> {
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: systemInstruction }] },
         contents,
-        generationConfig: { temperature: 0.2, maxOutputTokens: 512 }
+        generationConfig: geminiTextGenerationConfig({
+          model: GEMINI_MODEL,
+          temperature: 0.2,
+          maxOutputTokens: 512
+        })
       })
     });
     const wallMs = Date.now() - t0;
