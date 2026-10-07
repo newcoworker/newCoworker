@@ -6,9 +6,7 @@
  * and the accounts being checked can be any of those. Disconnecting the
  * booking account must not throw away the other checks, so the refs live
  * on `booking_pages.busy_source_refs` rather than on one connection row.
- *
- * `metadata.busy_calendar_ids` is unchanged. That list is calendar ids the
- * booking token can already see. These refs are other tokens.
+ * These refs are other tokens. The booking account is read separately.
  */
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { listWorkspaceOAuthConnections } from "@/lib/db/workspace-oauth-connections";
