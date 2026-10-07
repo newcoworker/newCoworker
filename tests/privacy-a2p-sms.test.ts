@@ -14,13 +14,18 @@ const page = readFileSync(
   "utf8"
 );
 
-/** Tags and JSX whitespace removed, so a sentence split by <strong> still matches. */
+/**
+ * Emphasis tags and the JSX space token removed, so a sentence split by
+ * strong still matches as prose. Literal replacements only: this is a
+ * source-text check, not HTML sanitization.
+ */
 function prose(source: string): string {
   return source
-    .replace(/<[^>]+>/g, "")
-    .replace(/\{" "\}/g, " ")
-    .replace(/&apos;/g, "'")
-    .replace(/\s+/g, " ");
+    .replaceAll("<strong>", "")
+    .replaceAll("</strong>", "")
+    .replaceAll('{" "}', " ")
+    .replaceAll("&apos;", "'")
+    .replaceAll(/\s+/g, " ");
 }
 
 const REQUIRED_HEADINGS = [
