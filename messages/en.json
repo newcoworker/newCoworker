@@ -165,7 +165,7 @@
       "faqNumberQ": "Can I keep my existing phone number?",
       "faqNumberA": "Yes. Standard and Enterprise plans support bring-your-own-number porting. Every plan also includes a dedicated number that works from day one.",
       "faqDataQ": "Is my business data secure?",
-      "faqDataA": "Your coworker runs on a private server dedicated to your business. Conversations and records stay isolated per business, are never shared with other companies, and you can export them any time.",
+      "faqDataA": "Your coworker runs on a private server dedicated to your business. Your conversations and records are kept separate from every other business and are never sold or shown to other customers.",
       "startFor": "Start for {price}",
       "seePricing": "See pricing",
       "comparePlans": "Compare plans",
