@@ -242,6 +242,21 @@ describe("db/configs", () => {
     expect(updateCall.soul_md).toBeUndefined();
   });
 
+  it("patchBusinessConfig forwards sales mode and can clear the playbook", async () => {
+    const { db, updateChain } = raceSafeDb();
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
+
+    await patchBusinessConfig("biz-uuid-1", {
+      sales_mode_enabled: true,
+      sales_playbook: null
+    });
+
+    const updateCall = updateChain.update.mock.calls[0][0] as Record<string, unknown>;
+    expect(updateCall.sales_mode_enabled).toBe(true);
+    expect(updateCall.sales_playbook).toBeNull();
+    expect(updateCall.soul_md).toBeUndefined();
+  });
+
   it("patchBusinessConfig with an empty patch still runs the skeleton upsert and a no-op update", async () => {
     // Exercises the false branch of every `patch.* !== undefined` check so the
     // partial-update payload is literally just `{ updated_at }`. This path

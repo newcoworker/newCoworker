@@ -7,6 +7,8 @@ import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { getBusinessConfig } from "@/lib/db/configs";
 import { Card } from "@/components/ui/Card";
 import { MemoryEditor } from "@/components/dashboard/MemoryEditor";
+import { SalesModeSection } from "@/components/dashboard/SalesModeSection";
+import { loadSalesModeState } from "@/lib/sales-mode/load";
 
 export const dynamic = "force-dynamic";
 
@@ -31,6 +33,7 @@ export default async function MemoryPage() {
   const businessId = business?.id ?? null;
   const tier = business?.tier ?? null;
   const config = businessId ? await getBusinessConfig(businessId) : null;
+  const sales = businessId ? await loadSalesModeState(businessId) : null;
 
   return (
     <div className="space-y-6 max-w-3xl">
@@ -47,6 +50,13 @@ export default async function MemoryPage() {
         </Card>
       ) : (
         <>
+          {sales && (
+            <SalesModeSection
+              businessId={businessId!}
+              initialEnabled={sales.enabled}
+              initialPlaybook={sales.playbook}
+            />
+          )}
           <MemoryEditor
             businessId={businessId!}
             tier={tier ?? undefined}

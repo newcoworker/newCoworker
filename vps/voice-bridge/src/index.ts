@@ -50,6 +50,7 @@ import {
 } from "./language-prefs.js";
 import { isBridgeToolEnabled } from "./tool-settings.js";
 import { loadVoiceBookingLine } from "./booking-context.js";
+import { loadVoiceSalesModePrompt } from "./sales-mode-context.js";
 import type { TranscriptAdapter } from "./voice-transcript.js";
 import { startIdleHeartbeatLoop, writeHeartbeat } from "./heartbeat.js";
 import {
@@ -2245,6 +2246,23 @@ function main(): void {
             if (bookingLine) bookingStatusNote = `Booking status: ${bookingLine}`;
           }
 
+          // Sales mode is off for every tenant except the ones who turned it
+          // on. The platform returns null in that case. Staff callers skip
+          // it: this is a customer conversation, not the owner assistant.
+          // Fail-open, same as the booking line.
+          let salesModeNote: string | undefined;
+          if (!callerIsStaff) {
+            const salesSurface =
+              callDirection === "outbound" || intake ? "voice_outbound" : "voice_inbound";
+            const salesPrompt = await loadVoiceSalesModePrompt({
+              appBaseUrl: process.env.APP_BASE_URL,
+              gatewayToken: process.env.ROWBOAT_GATEWAY_TOKEN,
+              businessId,
+              surface: salesSurface
+            });
+            if (salesPrompt) salesModeNote = salesPrompt;
+          }
+
           // Language: the caller's stored preference, else the tenant default.
           // Every other channel already reads these two columns; voice used to
           // hardcode English, so a Spanish-speaking caller was greeted in the
@@ -2339,6 +2357,7 @@ function main(): void {
             dtmf,
             detachMedia,
             direction: callDirection,
+            salesModeNote,
             vault,
             // Trusted number only: this flows into the transcript's caller_e164
             // and record_customer_interaction. A spoofed v1 caller resolves to
