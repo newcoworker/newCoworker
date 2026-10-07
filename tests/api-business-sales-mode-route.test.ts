@@ -8,7 +8,7 @@ import { POST } from "@/app/api/business/sales-mode/route";
 import { getAuthUser, requireBusinessRole } from "@/lib/auth";
 import { patchBusinessConfig } from "@/lib/db/configs";
 import { loadSalesModeState } from "@/lib/sales-mode/load";
-import { renderSalesPlaybook } from "@/lib/sales-mode/playbook";
+import { renderSalesPlaybook, SALES_PLAYBOOK_MAX_CHARS } from "@/lib/sales-mode/playbook";
 import type { SalesModeFacts } from "@/lib/sales-mode/types";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
@@ -86,5 +86,28 @@ describe("POST /api/business/sales-mode", () => {
     await expect(res.json()).resolves.toMatchObject({
       data: { enabled: true, playbook: "Custom.", customized: true }
     });
+  });
+
+  it("saves a 24180 character playbook and a playbook at the storage cap", async () => {
+    for (const length of [24_180, SALES_PLAYBOOK_MAX_CHARS]) {
+      const playbook = "P".repeat(length);
+      const res = await POST(post({ businessId: BIZ, enabled: true, playbook }));
+      expect(res.status).toBe(200);
+      expect(patchBusinessConfig).toHaveBeenCalledWith(BIZ, {
+        sales_mode_enabled: true,
+        sales_playbook: playbook
+      });
+      await expect(res.json()).resolves.toMatchObject({
+        data: { enabled: true, playbook, customized: true }
+      });
+    }
+  });
+
+  it("rejects a playbook over the storage cap", async () => {
+    const res = await POST(
+      post({ businessId: BIZ, enabled: true, playbook: "P".repeat(SALES_PLAYBOOK_MAX_CHARS + 1) })
+    );
+    expect(res.status).toBe(400);
+    expect(patchBusinessConfig).not.toHaveBeenCalled();
   });
 });
