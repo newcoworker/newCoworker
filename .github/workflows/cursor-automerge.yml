@@ -6,8 +6,9 @@ name: Cursor auto-merge
 # + label gate cannot see them.
 #
 # Extra gates Dependabot does not use:
-#   - An AI reviewer must conclude SUCCESS. Cursor Bugbot SUCCESS is primary.
-#     lupe SUCCESS is the fallback when Bugbot is missing or not SUCCESS
+#   - Loupe (the lupe check) must conclude SUCCESS. That Anthropic review
+#     is the auto-merge reviewer. Bugbot SUCCESS is not a substitute.
+#     A non-success Bugbot does not fail the gate once lupe is SUCCESS
 #     (the ruleset omits Bugbot so Dependabot is not deadlocked).
 #   - mergeStateStatus CLEAN on two reads 30s apart (required checks appear
 #     in waves; a one-shot all-success list is a false green).
@@ -19,8 +20,9 @@ name: Cursor auto-merge
 # this file from the default branch.
 #
 # Same trigger shape as Dependabot: workflow_run after CI/CodeQL/audit,
-# status (Vercel), schedule, plus check_run so a Bugbot SUCCESS or a lupe
-# SUCCESS that lands after the last Actions job still re-evaluates.
+# status (Vercel), schedule, plus check_run so a Bugbot completion or a
+# lupe SUCCESS that lands after the last Actions job still re-evaluates.
+# Re-checking after Bugbot SUCCESS is not approval by itself.
 
 on:
   workflow_run:

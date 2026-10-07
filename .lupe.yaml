@@ -1,4 +1,4 @@
-# Fallback AI review when Cursor Bugbot does not conclude SUCCESS.
+# Anthropic review for every pull request. Bugbot SUCCESS does not skip it.
 # .github/workflows/lupe.yml passes the same values as Action inputs, which
 # win over this file. The file is what a local `lupe` run and the Action's
 # checkout both see, so the two cannot drift.

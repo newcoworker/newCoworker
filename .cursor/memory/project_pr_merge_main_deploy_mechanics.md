@@ -32,24 +32,27 @@ stop the merge chain there rather than stacking more unmergeable work. Resume
 only on Brian's explicit signal. See [[feedback-testing]] for the other
 non-negotiable pre-merge gate.
 
-**Update (Loupe fallback):** Loupe is the approved substitute when Bugbot
-itself did not conclude SUCCESS (missing check, NEUTRAL including a spend-cap
-pause, failure, cancelled, timed_out, skipped, or action_required).
-`.github/workflows/lupe.yml` runs only in that case (profile chill, max cost
-2 USD). The Action pin is `newcoworker/lupe/apps/action@v0.2.2-nc.2`, which // pragma: allowlist secret
-enables Sonnet 5.5. Review, verify, and deep use `claude-sonnet-5-5`.
-Triage stays `claude-haiku-4-5`. A late Bugbot non-success dispatches from
-`lupe-bugbot-wake.yml` only when this head has no in-progress `lupe` check
-and no `loupe-reviewed` commit status. That status is written only after the
-review step succeeds. A gate skip concludes the `lupe` check success and
-does not write it, so check success is not coverage and a workflow-run
-`head_sha` lookup is not how coverage is decided.
+**Update (Loupe reviews every PR):** Loupe's Anthropic review runs on every
+pull request. Bugbot SUCCESS does not skip it and is not a substitute for
+the cursor-automerge gate. Loupe still runs when Bugbot is missing, NEUTRAL
+(including a spend-cap pause), failure, cancelled, timed_out, skipped, or
+action_required. `.github/workflows/lupe.yml` is that review (profile chill,
+max cost 2 USD). The Action pin is `newcoworker/lupe/apps/action@v0.2.2-nc.2`, which // pragma: allowlist secret
+enables Sonnet 5.5. Review, verify, and deep use
+`claude-sonnet-5-5`. Triage stays `claude-haiku-4-5`. Provider stays
+`anthropic`. A late Bugbot non-success dispatches from `lupe-bugbot-wake.yml`
+only when this head has no in-progress `lupe` check and no `loupe-reviewed`
+commit status. That status is written only after the review step succeeds. A
+gate skip (draft, fork, Dependabot, stale head) concludes the `lupe` check
+success and does not write it, so check success is not coverage and a
+workflow-run `head_sha` lookup is not how coverage is decided. Bugbot SUCCESS
+is not one of those skips.
 The review check stays named `lupe` (a skipped job in the same workflow would
 erase it). Dependabot pull requests skip the model and still report the job
-success. `cursor-automerge.sh` then accepts lupe SUCCESS plus zero
-unresolved review threads, and it ignores a non-success Bugbot on that path
-only. Still do not merge when neither reviewer concluded SUCCESS, and still
-do not treat "the other checks are green" as the review.
+success. `cursor-automerge.sh` requires lupe SUCCESS plus zero unresolved
+review threads. Bugbot SUCCESS is not a substitute. It ignores a non-success
+Bugbot once lupe is SUCCESS. Still do not merge when Loupe did not conclude
+SUCCESS, and still do not treat "the other checks are green" as the review.
 
 ## label-dependabot-check-skips
 
@@ -151,8 +154,9 @@ Cloud Agent PRs are authored as the human who started the run, on a
 bot author and the `dependabot-automerge` label).
 `.github/workflows/cursor-automerge.yml` squash-merges those PRs when the
 repo merge policy is satisfied, including the two extras the GitHub
-ruleset does not require: Cursor Bugbot SUCCESS, and `mergeStateStatus`
-CLEAN on two consecutive reads. Forks and drafts are skipped. Convert
+ruleset does not require: lupe SUCCESS (Bugbot SUCCESS is not a
+substitute), and `mergeStateStatus` CLEAN on two consecutive reads.
+Forks and drafts are skipped. Convert
 back to draft to stop a merge. The workflow file always loads from the
 default branch; do not add a `pull_request` trigger that would run the
 copy from the PR under evaluation.
