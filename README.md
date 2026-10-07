@@ -1511,11 +1511,8 @@ page.
   the server-side `eventTypes=outOfOffice` filter, every calendar in the
   free/busy set, business-local midnights for date-form events). A failed
   out-of-office read on the primary calendar or the shared write calendar
-  marks the answer incomplete (`complete: false`). A failed out-of-office
-  read on an extra busy calendar does not: that calendar is often shared
-  as free/busy only, so listing events is forbidden while free/busy still
-  reports opaque spans. Running out of page budget still marks the answer
-  incomplete on every calendar. Microsoft follows the same
+  marks the answer incomplete (`complete: false`). Running out of page
+  budget does the same. Microsoft follows the same
   convention via `showAs`: the calendarView paths already skipped
   free/workingElsewhere, and getSchedule items are now status-filtered the
   same way. The platform's OWN time-off mirror writes Busy events
@@ -1541,16 +1538,6 @@ page.
   OAuth and no `calendarList` scope. Scheduling platforms that own their
   own booking page (Vagaro, Acuity, Cal.com, Calendly) are not listed:
   this setting does not change their book.
-- **Pasted calendar ids (power user).** Google availability also checks
-  ids in `workspace_oauth_connections.metadata.busy_calendar_ids` on the
-  booking connection, using that connection's token. This is the collapsed
-  control on **Dashboard, Bookings**, for a calendar the booking account
-  can already see. It is not the primary path. Listing every calendar an
-  account can see needs a Google scope outside the frozen verified set
-  (`src/lib/google/workspace-scopes.ts`). A person's own calendar id is
-  their email address. A secondary calendar's id ends in
-  `group.calendar.google.com`. Events marked Free do not block. Events
-  marked Busy do. The write calendar does not change.
 - Submission re-verifies the slot against live availability before the
   write; the dedupe ledger + attendee guard make the write idempotent, so a
   visitor race re-offers slots instead of double-booking.

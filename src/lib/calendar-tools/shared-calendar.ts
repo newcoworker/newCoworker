@@ -14,12 +14,11 @@
  *
  *   metadata.shared_calendar_id, provider calendar id (bookings are written here)
  *   metadata.shared_calendar_acl, emails already granted read access
- *   metadata.busy_calendar_ids, extra Google calendars the booking
- *     account can already see (see busy-calendar-store.ts). Writers must
- *     keep spreading the existing metadata object so this list survives.
- *     Connected accounts chosen on Bookings are NOT stored here. They
- *     live on booking_pages.busy_source_refs and are read with their own
- *     tokens.
+ *
+ * Connected accounts chosen on Bookings are NOT stored here. They live on
+ * booking_pages.busy_source_refs and are read with their own tokens.
+ * Writers must keep spreading the existing metadata object so the shared
+ * calendar id and its ACL survive.
  *
  * Consumers:
  *   - bookCalendarAppointment  → ensureSharedCalendar (creates on first booking)
