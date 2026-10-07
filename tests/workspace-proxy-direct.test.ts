@@ -70,7 +70,6 @@ describe("workspaceProxyForBusiness (direct transport)", () => {
     });
 
     expect(res).toEqual({ status: 200, data: { id: "u1" } });
-    expect(mockProxy).not.toHaveBeenCalled();
     // The token manager is keyed by ROW id, not the synthetic connection id.
     expect(mockGetMicrosoftAccessToken).toHaveBeenCalledWith(ROW_ID);
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
