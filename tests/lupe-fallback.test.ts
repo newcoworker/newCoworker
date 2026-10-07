@@ -5,9 +5,10 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 /**
- * Loupe is the Bugbot fallback reviewer. The gate script decides whether to
- * call the model. The wake script dispatches that review when Bugbot finishes
- * non-success after the pull_request run has already exited.
+ * Loupe reviews every pull request. Bugbot SUCCESS does not skip the model
+ * and does not short-circuit the gate. Drafts, forks, Dependabot, and a
+ * stale head still skip. The wake script dispatches that review when Bugbot
+ * finishes non-success after the pull_request run has already exited.
  */
 
 const GATE = join(__dirname, "..", ".github", "scripts", "lupe-fallback-gate.sh");
@@ -226,69 +227,54 @@ describe("lupe-fallback-gate.sh", () => {
     expect(res.stderr).toMatch(/Stale run/);
   });
 
-  it("skips when Cursor Bugbot concluded success", () => {
+  it("reviews when Cursor Bugbot concluded success, without reading checks", () => {
     const sb = makeSandbox();
     writeJson(sb.dir, "pr.json", openPr());
     writeJson(sb.dir, "check-runs.json", {
       check_runs: [{ name: "Cursor Bugbot", status: "completed", conclusion: "success" }]
     });
-    const res = runScript(GATE, sb.dir, sb.bin, { PR: "13", SHA, WAIT_SECONDS: "0" });
+    const res = runScript(GATE, sb.dir, sb.bin, { PR: "13", SHA });
     expect(res.status).toBe(0);
-    expect(res.stdout.trim()).toBe("skip");
-    expect(res.stderr).toMatch(/SUCCESS/);
+    expect(res.stdout.trim()).toBe("review");
+    expect(res.stderr).toMatch(/will review/);
+    expect(res.stderr).not.toMatch(/skipping Loupe/);
+    expect(res.log).not.toMatch(/check-runs/);
   });
 
-  it("reviews when Cursor Bugbot is missing, neutral, or failed", () => {
-    const cases: Array<string | null> = [null, "neutral", "failure", "cancelled", "timed_out", "skipped"];
+  it("reviews when Cursor Bugbot is missing, neutral, failed, or still running", () => {
+    const cases: Array<string | null> = [
+      null,
+      "neutral",
+      "failure",
+      "cancelled",
+      "timed_out",
+      "skipped",
+      "in_progress"
+    ];
     for (const conclusion of cases) {
       const sb = makeSandbox();
       writeJson(sb.dir, "pr.json", openPr());
-      // null means the check is absent, which is a different input from a null conclusion.
       writeJson(
         sb.dir,
         "check-runs.json",
         conclusion === null
           ? { check_runs: [{ name: "Tests", status: "completed", conclusion: "success" }] }
           : {
-              check_runs: [{ name: "Cursor Bugbot", status: "completed", conclusion }]
+              check_runs: [
+                {
+                  name: "Cursor Bugbot",
+                  status: conclusion === "in_progress" ? "in_progress" : "completed",
+                  conclusion: conclusion === "in_progress" ? null : conclusion
+                }
+              ]
             }
       );
-      const res = runScript(GATE, sb.dir, sb.bin, { PR: "14", SHA, WAIT_SECONDS: "0" });
+      const res = runScript(GATE, sb.dir, sb.bin, { PR: "14", SHA, WAIT_SECONDS: "30", POLL_SECONDS: "0" });
       expect(res.status, String(conclusion)).toBe(0);
       expect(res.stdout.trim(), String(conclusion)).toBe("review");
+      expect(res.stderr, String(conclusion)).not.toMatch(/skipping Loupe/);
+      expect(res.log, String(conclusion)).not.toMatch(/check-runs/);
     }
-  });
-
-  it("reviews immediately when Bugbot is still running and the wait budget is zero", () => {
-    const sb = makeSandbox();
-    writeJson(sb.dir, "pr.json", openPr());
-    writeJson(sb.dir, "check-runs.json", {
-      check_runs: [{ name: "Cursor Bugbot", status: "in_progress", conclusion: null }]
-    });
-    const res = runScript(GATE, sb.dir, sb.bin, { PR: "15", SHA, WAIT_SECONDS: "0", POLL_SECONDS: "30" });
-    expect(res.status).toBe(0);
-    expect(res.stdout.trim()).toBe("review");
-    expect(res.stderr).toMatch(/still not finished/);
-  });
-
-  it("waits out an in-progress Bugbot and skips once it succeeds", () => {
-    const sb = makeSandbox();
-    writeJson(sb.dir, "pr.json", openPr());
-    writeJson(sb.dir, "check-runs-1.json", {
-      check_runs: [{ name: "Cursor Bugbot", status: "queued", conclusion: null }]
-    });
-    writeJson(sb.dir, "check-runs-2.json", {
-      check_runs: [{ name: "Cursor Bugbot", status: "completed", conclusion: "success" }]
-    });
-    const res = runScript(GATE, sb.dir, sb.bin, {
-      PR: "16",
-      SHA,
-      WAIT_SECONDS: "30",
-      POLL_SECONDS: "0"
-    });
-    expect(res.status).toBe(0);
-    expect(res.stdout.trim()).toBe("skip");
-    expect(readFileSync(join(sb.dir, "check-calls"), "utf8").trim()).toBe("2");
   });
 });
 
@@ -560,5 +546,14 @@ describe("Loupe workflow pins", () => {
     expect(wakeScript).toContain('context == "loupe-reviewed"');
     expect(wakeScript).not.toContain("Loupe review");
     expect(workflow).toContain("head.repo.full_name != github.repository");
+    expect(workflow).toContain("Decide whether Loupe reviews");
+    expect(workflow).not.toContain("Skip when Cursor Bugbot already succeeded");
+    expect(workflow).not.toContain("WAIT_SECONDS");
+    const gate = readFileSync(GATE, "utf8");
+    expect(gate).not.toContain("Cursor Bugbot concluded SUCCESS");
+    expect(gate).not.toContain("fallback-only");
+    expect(gate).toContain("Bugbot SUCCESS does not skip");
+    expect(config).toContain("provider: anthropic");
+    expect(config).not.toContain("when Cursor Bugbot does not conclude SUCCESS");
   });
 });

@@ -10,8 +10,8 @@ import { afterEach, describe, expect, it } from "vitest";
  * human who started the run, on a cursor/ branch, so the Dependabot author
  * + label gate cannot see them. This script squash-merges only when the
  * repo merge policy is satisfied, including the two extras the GitHub
- * ruleset does not require: Cursor Bugbot SUCCESS, and mergeStateStatus
- * CLEAN on two consecutive reads.
+ * ruleset does not require: lupe SUCCESS (Bugbot SUCCESS is not a
+ * substitute), and mergeStateStatus CLEAN on two consecutive reads.
  *
  * `gh` is stubbed so the real bash runs against scripted API responses.
  */
@@ -167,6 +167,7 @@ function greenChecks(extra: Array<{ name: string; status: string; conclusion: st
     check_runs: [
       { name: "Tests", status: "completed", conclusion: "success" },
       { name: "Cursor Bugbot", status: "completed", conclusion: "success" },
+      { name: "lupe", status: "completed", conclusion: "success" },
       { name: "label-dependabot", status: "completed", conclusion: "skipped" },
       { name: "auto-merge", status: "completed", conclusion: "skipped" },
       { name: "cursor-auto-merge", status: "completed", conclusion: "skipped" },
@@ -311,8 +312,10 @@ describe("cursor-automerge.sh", () => {
     });
     const res = run(sb);
     expect(res.status).toBe(0);
-    expect(res.out).toMatch(/no AI reviewer SUCCESS/);
+    expect(res.out).toMatch(/no lupe SUCCESS/);
+    expect(res.out).toMatch(/Bugbot SUCCESS is not a substitute/);
     expect(res.out).toMatch(/Cursor Bugbot: missing/);
+    expect(res.out).toMatch(/lupe: missing/);
     expect(res.merges).toBe("");
   });
 
@@ -327,8 +330,10 @@ describe("cursor-automerge.sh", () => {
     });
     const res = run(sb);
     expect(res.status).toBe(0);
-    expect(res.out).toMatch(/no AI reviewer SUCCESS/);
+    expect(res.out).toMatch(/no lupe SUCCESS/);
+    expect(res.out).toMatch(/Bugbot SUCCESS is not a substitute/);
     expect(res.out).toMatch(/Cursor Bugbot: completed\/neutral/);
+    expect(res.out).toMatch(/lupe: missing/);
     expect(res.merges).toBe("");
   });
 
@@ -345,7 +350,8 @@ describe("cursor-automerge.sh", () => {
     });
     const res = run(sb);
     expect(res.status).toBe(0);
-    expect(res.out).toMatch(/lupe SUCCESS \(Cursor Bugbot fallback\)/);
+    expect(res.out).toMatch(/lupe SUCCESS/);
+    expect(res.out).not.toMatch(/fallback/);
     expect(res.merges).toMatch(/pr merge 30 .*--squash/);
     expect(res.workflows).toMatch(/workflow run CI /);
   });
@@ -361,7 +367,8 @@ describe("cursor-automerge.sh", () => {
     });
     const res = run(sb);
     expect(res.status).toBe(0);
-    expect(res.out).toMatch(/lupe SUCCESS \(Cursor Bugbot fallback\)/);
+    expect(res.out).toMatch(/lupe SUCCESS/);
+    expect(res.out).not.toMatch(/fallback/);
     expect(res.merges).toMatch(/pr merge 31 /);
   });
 
@@ -440,7 +447,25 @@ describe("cursor-automerge.sh", () => {
     });
     const res = run(sb);
     expect(res.status).toBe(0);
-    expect(res.out).toMatch(/no AI reviewer SUCCESS/);
+    expect(res.out).toMatch(/no lupe SUCCESS/);
+    expect(res.merges).toBe("");
+  });
+
+  it("does not treat Cursor Bugbot SUCCESS as a substitute for lupe", () => {
+    const sb = makeSandbox();
+    seedGreenPr(sb, 41);
+    writeJson(sb, "check-runs.json", {
+      check_runs: [
+        { name: "Tests", status: "completed", conclusion: "success" },
+        { name: "Cursor Bugbot", status: "completed", conclusion: "success" }
+      ]
+    });
+    const res = run(sb);
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/no lupe SUCCESS/);
+    expect(res.out).toMatch(/Bugbot SUCCESS is not a substitute/);
+    expect(res.out).toMatch(/Cursor Bugbot: completed\/success/);
+    expect(res.out).toMatch(/lupe: missing/);
     expect(res.merges).toBe("");
   });
 
@@ -537,8 +562,9 @@ describe("cursor-automerge.sh", () => {
     const res = run(sb);
     expect(res.status).toBe(0);
     expect(res.out).toMatch(/Squash-merging PR #22/);
-    expect(res.out).toMatch(/Bugbot SUCCESS/);
+    expect(res.out).toMatch(/lupe SUCCESS/);
     expect(res.out).not.toMatch(/fallback/);
+    expect(res.out).not.toMatch(/Bugbot SUCCESS,/);
     expect(res.merges).toMatch(/pr merge 22 .*--squash.*--delete-branch/);
     expect(res.workflows).toMatch(/workflow run CI /);
     const views = readFileSync(join(sb.dir, "view-count"), "utf8").trim();
@@ -636,5 +662,13 @@ describe("cursor auto-merge wiring", () => {
     expect(flow).toContain("waiting for a human to merge");
     expect(policy).toContain("cursor-automerge.yml");
     expect(policy).toContain("must not stop to ask for a merge");
+    expect(flow).toContain("Bugbot SUCCESS is not a substitute");
+    expect(policy).toContain("Bugbot SUCCESS is not a substitute");
+    const readme = readFileSync(join(__dirname, "..", "README.md"), "utf8");
+    expect(readme).toContain("Bugbot SUCCESS is not a substitute");
+    expect(readme).not.toContain("lupe SUCCESS when Bugbot did not conclude SUCCESS");
+    const merger = readFileSync(SCRIPT, "utf8");
+    expect(merger).toContain("Bugbot SUCCESS is not a substitute");
+    expect(merger).not.toContain('AI_REVIEWER="bugbot"');
   });
 });
