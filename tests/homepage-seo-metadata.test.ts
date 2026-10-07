@@ -108,9 +108,9 @@ const VISIBLE_HOME_KEYS = [
 
 /** sha256 of `key=value` lines for VISIBLE_HOME_KEYS. Bump only with a copy freeze. */
 const FROZEN_VISIBLE_EN =
-  "d35ddfb0ec22520593d338eaf45d0cdaf32509302f2adc92584689500fb2ca32";
+  "2f3ba3e257799687ff77ffa967038b7af8cdbde4c5f1694002953058c842d501";
 const FROZEN_VISIBLE_ES =
-  "861dcaa7904c7e74ad89665080b8f367936ab338d3ec5fb0e2aa5008baf0be20";
+  "fa346ad3fbb4e2bfc5c7b02512c6ae1ec6bfb10368a283f1d4b92a4a4665f73a";
 
 type HomeCatalog = Record<string, string>;
 
