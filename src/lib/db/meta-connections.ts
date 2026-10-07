@@ -180,6 +180,27 @@ export async function getActiveMetaConnectionByPageId(
 }
 
 /**
+ * The connection that holds this Page, including ones that need reconnect,
+ * are paused, or are mid-OAuth. Leadgen receipts must not use the active-only
+ * lookup: a needs_reauth row is exactly the case we have to keep, not drop.
+ * Messaging still uses getActiveMetaConnectionByPageId.
+ */
+export async function getMetaConnectionByPageId(
+  pageId: string,
+  client?: SupabaseClient
+): Promise<MetaConnectionRow | null> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { data, error } = await db
+    .from("meta_connections")
+    .select(ALL_COLUMNS)
+    .eq("page_id", pageId)
+    .maybeSingle();
+  if (error) throw new Error(`getMetaConnectionByPageId: ${error.message}`);
+  if (!data) return null;
+  return toDecryptedRow(data as unknown as StoredMetaConnectionRow);
+}
+
+/**
  * Webhook routing for `object: "instagram"` entries: the ACTIVE connection
  * whose linked IG professional account matches, with the page token
  * decrypted (IG DMs send through the same page-token edge). Enforced

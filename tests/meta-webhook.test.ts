@@ -25,6 +25,11 @@ vi.mock("@/lib/db/meta-connections", () => ({
     getActiveMetaConnectionByInstagramIdMock(igId)
 }));
 
+const ingestMetaLeadgenEventMock = vi.fn();
+vi.mock("@/lib/meta/leadgen-inbox", () => ({
+  ingestMetaLeadgenEvent: (event: unknown) => ingestMetaLeadgenEventMock(event)
+}));
+
 const getActiveWhatsAppConnectionByPhoneNumberIdMock = vi.fn();
 vi.mock("@/lib/db/whatsapp-connections", () => ({
   getActiveWhatsAppConnectionByPhoneNumberId: (id: string) =>
@@ -93,6 +98,7 @@ const BIZ = "11111111-1111-4111-8111-111111111111";
 
 beforeEach(() => {
   rateLimitMock.mockReset().mockReturnValue({ success: true });
+  ingestMetaLeadgenEventMock.mockReset().mockResolvedValue("processed");
   getActiveMetaConnectionByPageIdMock.mockReset();
   getActiveMetaConnectionByInstagramIdMock.mockReset();
   getActiveWhatsAppConnectionByPhoneNumberIdMock.mockReset();
@@ -138,8 +144,10 @@ describe("parseMetaWebhookBody", () => {
         {
           id: "entry-page",
           changes: [
-            { field: "leadgen", value: { leadgen_id: 123, page_id: 456 } },
-            { field: "leadgen", value: { leadgen_id: "lg-2" } },
+            { field: "leadgen", value: { leadgen_id: 123, page_id: 456, form_id: 789 } },
+            { field: "leadgen", value: { leadgen_id: "lg-2", form_id: " form-2 " } },
+            { field: "leadgen", value: { leadgen_id: "lg-blank", form_id: "   " } },
+            { field: "leadgen", value: { leadgen_id: "lg-weird", form_id: { no: true } } },
             // No leadgen id at all → skipped.
             { field: "leadgen", value: {} }
           ]
@@ -151,8 +159,10 @@ describe("parseMetaWebhookBody", () => {
       ]
     });
     expect(parsed?.leadgen).toEqual([
-      { pageId: "456", leadgenId: "123" },
-      { pageId: "entry-page", leadgenId: "lg-2" }
+      { pageId: "456", leadgenId: "123", formId: "789" },
+      { pageId: "entry-page", leadgenId: "lg-2", formId: "form-2" },
+      { pageId: "entry-page", leadgenId: "lg-blank", formId: null },
+      { pageId: "entry-page", leadgenId: "lg-weird", formId: null }
     ]);
     expect(parsed?.messages).toEqual([]);
   });
@@ -384,85 +394,20 @@ describe("parseMetaWebhookBody", () => {
 });
 
 describe("processMetaLeadgenEvent", () => {
-  const EVENT = { pageId: "p1", leadgenId: "lg-1" };
-  const CONNECTION = { business_id: BIZ, pageToken: "page-tok", page_id: "p1" };
-  const LEAD = {
-    id: "lg-1",
-    createdTime: "2026-07-14T00:00:00+0000",
-    formId: "form-1",
-    adId: "ad-1",
-    fields: { full_name: "Jane Doe", email: "j@x.com" }
-  };
+  const EVENT = { pageId: "p1", leadgenId: "lg-1", formId: "form-1" };
 
-  it("fetches the lead and enqueues a flow event with the leadgen id as the dedupe key", async () => {
-    getActiveMetaConnectionByPageIdMock.mockResolvedValue(CONNECTION);
-    fetchLeadMock.mockResolvedValue(LEAD);
-    processWebhookFlowEventMock.mockResolvedValue({ enqueued: 1, flowsMatched: 1 });
-
-    expect(await processMetaLeadgenEvent(EVENT)).toBe(true);
-    expect(fetchLeadMock).toHaveBeenCalledWith("lg-1", "page-tok");
-    expect(processWebhookFlowEventMock).toHaveBeenCalledWith(BIZ, {
-      source: "facebook_lead_ads",
-      eventId: "lg-1",
-      data: {
-        full_name: "Jane Doe",
-        email: "j@x.com",
-        leadgen_id: "lg-1",
-        form_id: "form-1",
-        ad_id: "ad-1",
-        created_time: "2026-07-14T00:00:00+0000",
-        page_id: "p1"
-      }
-    });
+  it("returns whatever the inbox ingest decided", async () => {
+    ingestMetaLeadgenEventMock.mockResolvedValue("deferred");
+    expect(await processMetaLeadgenEvent(EVENT)).toBe("deferred");
+    expect(ingestMetaLeadgenEventMock).toHaveBeenCalledWith(EVENT);
   });
 
-  it("omits null lead metadata from the flow payload", async () => {
-    getActiveMetaConnectionByPageIdMock.mockResolvedValue(CONNECTION);
-    fetchLeadMock.mockResolvedValue({
-      ...LEAD,
-      formId: null,
-      adId: null,
-      createdTime: null
-    });
-    processWebhookFlowEventMock.mockResolvedValue({ enqueued: 0, flowsMatched: 0 });
+  it("answers unrecorded when ingest throws, so the route can ask Meta to redeliver", async () => {
+    ingestMetaLeadgenEventMock.mockRejectedValue(new Error("inbox down"));
+    expect(await processMetaLeadgenEvent(EVENT)).toBe("unrecorded");
 
-    await processMetaLeadgenEvent(EVENT);
-    const [, payload] = processWebhookFlowEventMock.mock.calls[0] as [
-      string,
-      { data: Record<string, unknown> }
-    ];
-    expect(payload.data).not.toHaveProperty("form_id");
-    expect(payload.data).not.toHaveProperty("ad_id");
-    expect(payload.data).not.toHaveProperty("created_time");
-  });
-
-  it("refuses when rate limited", async () => {
-    rateLimitMock.mockReturnValue({ success: false });
-    expect(await processMetaLeadgenEvent(EVENT)).toBe(false);
-    expect(getActiveMetaConnectionByPageIdMock).not.toHaveBeenCalled();
-  });
-
-  it("acknowledges (false) for an unknown page and for a lookup failure", async () => {
-    getActiveMetaConnectionByPageIdMock.mockResolvedValue(null);
-    expect(await processMetaLeadgenEvent(EVENT)).toBe(false);
-
-    getActiveMetaConnectionByPageIdMock.mockRejectedValue(new Error("db down"));
-    expect(await processMetaLeadgenEvent(EVENT)).toBe(false);
-
-    // Non-Error rejection exercises the String(err) logging branch.
-    getActiveMetaConnectionByPageIdMock.mockRejectedValue("db string failure");
-    expect(await processMetaLeadgenEvent(EVENT)).toBe(false);
-    expect(fetchLeadMock).not.toHaveBeenCalled();
-  });
-
-  it("acknowledges (false) when the lead fetch or enqueue fails, without throwing", async () => {
-    getActiveMetaConnectionByPageIdMock.mockResolvedValue(CONNECTION);
-    fetchLeadMock.mockRejectedValue(new Error("graph 500"));
-    expect(await processMetaLeadgenEvent(EVENT)).toBe(false);
-
-    fetchLeadMock.mockResolvedValue(LEAD);
-    processWebhookFlowEventMock.mockRejectedValue("string failure");
-    expect(await processMetaLeadgenEvent(EVENT)).toBe(false);
+    ingestMetaLeadgenEventMock.mockRejectedValue("inbox string");
+    expect(await processMetaLeadgenEvent(EVENT)).toBe("unrecorded");
   });
 });
 
@@ -722,11 +667,11 @@ describe("processMetaMessageEvent", () => {
 
 describe("processMetaWebhookEvents", () => {
   it("counts leadgen, comment, and message events independently", async () => {
+    ingestMetaLeadgenEventMock
+      .mockResolvedValueOnce("processed")
+      .mockResolvedValueOnce("unrecorded")
+      .mockResolvedValueOnce("deferred");
     getActiveMetaConnectionByPageIdMock
-      // leadgen p1 → connected
-      .mockResolvedValueOnce({ business_id: BIZ, pageToken: "tok", page_id: "p1" })
-      // leadgen p2 → unknown
-      .mockResolvedValueOnce(null)
       // message p1 → connected
       .mockResolvedValueOnce({ business_id: BIZ, pageToken: "tok", page_id: "p1" })
       // message p3 → unknown (counts as not enqueued)
@@ -769,8 +714,9 @@ describe("processMetaWebhookEvents", () => {
       referrals: [],
       templateStatuses: [],
       leadgen: [
-        { pageId: "p1", leadgenId: "lg-1" },
-        { pageId: "p2", leadgenId: "lg-2" }
+        { pageId: "p1", leadgenId: "lg-1", formId: null },
+        { pageId: "p2", leadgenId: "lg-2", formId: null },
+        { pageId: "p3", leadgenId: "lg-3", formId: "form-3" }
       ],
       comments: [
         {
@@ -797,7 +743,12 @@ describe("processMetaWebhookEvents", () => {
         { platform: "messenger", accountId: "p3", senderId: "psid-2", mid: "m2", text: "yo" }
       ]
     });
-    expect(result).toEqual({ handled: 2, messagesEnqueued: 1, messagesRateLimited: 0 });
+    expect(result).toEqual({
+      handled: 2,
+      messagesEnqueued: 1,
+      messagesRateLimited: 0,
+      leadgenUnrecorded: 1
+    });
   });
 
   it("counts rate-limited message events separately (route flips to 429)", async () => {
@@ -813,7 +764,12 @@ describe("processMetaWebhookEvents", () => {
         { platform: "messenger", accountId: "p1", senderId: "psid-1", mid: "m1", text: "hi" }
       ]
     });
-    expect(result).toEqual({ handled: 0, messagesEnqueued: 0, messagesRateLimited: 1 });
+    expect(result).toEqual({
+      handled: 0,
+      messagesEnqueued: 0,
+      messagesRateLimited: 1,
+      leadgenUnrecorded: 0
+    });
   });
 });
 
@@ -1066,40 +1022,11 @@ describe("Facebook Page comments (object page, field feed)", () => {
         }
       ]
     }))!;
-    expect(events.leadgen).toEqual([{ pageId: PAGE, leadgenId: "lg-1" }]);
+    expect(events.leadgen).toEqual([{ pageId: PAGE, leadgenId: "lg-1", formId: null }]);
     expect(events.comments).toHaveLength(1);
   });
 });
 
-describe("a dead Meta token during a lead fetch", () => {
-  it("escalates, because Meta 200s and the lead is gone for good", async () => {
-    // There is no dead-letter row and Meta never redelivers, so this is the
-    // costliest place a silent token failure can happen.
-    const { reportMetaCallFailure, clearMetaTokenInvalid } = await import(
-      "@/lib/meta/token-health"
-    );
-    vi.mocked(reportMetaCallFailure).mockClear();
-    getActiveMetaConnectionByPageIdMock.mockResolvedValue({
-      business_id: BIZ,
-      pageToken: "tok"
-    });
-    fetchLeadMock.mockRejectedValue(new Error("Session has expired"));
-
-    expect(await processMetaLeadgenEvent({ pageId: "p1", leadgenId: "lg-1" })).toBe(false);
-    expect(vi.mocked(reportMetaCallFailure)).toHaveBeenCalledWith(
-      BIZ,
-      expect.any(Error),
-      { surface: "lead_fetch" }
-    );
-
-    // And a successful fetch heals the flag without waiting for the owner.
-    vi.mocked(clearMetaTokenInvalid).mockClear();
-    fetchLeadMock.mockResolvedValue({ id: "lg-1", fields: {}, formId: null, adId: null, createdTime: null });
-    processWebhookFlowEventMock.mockResolvedValue({ enqueued: 1, flowsMatched: 1 });
-    await processMetaLeadgenEvent({ pageId: "p1", leadgenId: "lg-1" });
-    expect(vi.mocked(clearMetaTokenInvalid)).toHaveBeenCalledWith(BIZ);
-  });
-});
 
 describe("Page-side echoes: a colleague in Meta's inbox", () => {
   const PAGE = "p1";

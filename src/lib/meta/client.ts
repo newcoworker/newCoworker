@@ -1217,6 +1217,11 @@ export type MetaLead = {
   createdTime: string | null;
   formId: string | null;
   adId: string | null;
+  /**
+   * Where the form was submitted. Meta sends `fb` or `ig`. Null when the
+   * lead payload omitted it.
+   */
+  platform: string | null;
   /** Instant-form answers, flattened to `{question_key: answer}`. */
   fields: Record<string, string>;
 };
@@ -1242,7 +1247,7 @@ export function flattenLeadFields(fieldData: unknown): Record<string, string> {
 /** Fetch a lead's submitted answers by the webhook's `leadgen_id`. */
 export async function fetchLead(leadgenId: string, pageToken: string): Promise<MetaLead> {
   const payload = await graphRequest(`/${leadgenId}`, {
-    fields: "id,created_time,field_data,form_id,ad_id",
+    fields: "id,created_time,field_data,form_id,ad_id,platform",
     access_token: pageToken
   });
   const row = payload as {
@@ -1251,12 +1256,15 @@ export async function fetchLead(leadgenId: string, pageToken: string): Promise<M
     field_data?: unknown;
     form_id?: unknown;
     ad_id?: unknown;
+    platform?: unknown;
   } | null;
+  const platform = row?.platform;
   return {
     id: typeof row?.id === "string" ? row.id : leadgenId,
     createdTime: typeof row?.created_time === "string" ? row.created_time : null,
     formId: typeof row?.form_id === "string" ? row.form_id : null,
     adId: typeof row?.ad_id === "string" ? row.ad_id : null,
+    platform: typeof platform === "string" && platform.length > 0 ? platform : null,
     fields: flattenLeadFields(row?.field_data)
   };
 }
