@@ -53,6 +53,7 @@ import {
   type IvrPressSource
 } from "./ivr-gate-press.js";
 import { decideTransferStart } from "./transfer-gate.js";
+import { createChunkHold, parseGoAwayTimeLeftMs } from "./early-session.js";
 
 export { readLiveUsage, type GeminiLiveUsage };
 
@@ -406,7 +407,8 @@ import { createCallerSpeechLog } from "./caller-speech.js";
 import { resolveInterpretDecision } from "./translator-gate.js";
 
 export type GeminiBridgeOptions = {
-  ws: WebSocket;
+  /** Null while the phone is still ringing and the media socket does not exist yet. */
+  ws: WebSocket | null;
   businessId: string;
   callControlId: string;
   apiKey: string;
@@ -609,6 +611,21 @@ export type GeminiBridgeOptions = {
    * voicemail speaker.
    */
   onBeepDetected?: (info: { detectedAtMs: number; speak: boolean }) => Promise<void> | void;
+  /**
+   * Wall clock when the phone call started (dial or call.initiated). Used for
+   * the setupComplete timing log. Defaults to now.
+   */
+  callStartedAtMs?: number;
+  /**
+   * When true, the session cap, IVR fallback, brief poll, and heartbeat wait
+   * until attachTelnyxSocket. A pre-opened session must not burn the call
+   * budget or press IVR digits while the phone is still ringing.
+   */
+  deferSessionClockUntilMedia?: boolean;
+  onSetupComplete?: (info: { msFromCallStart: number }) => void;
+  /** timeLeftMs is null when the GoAway duration could not be parsed. */
+  onGoAway?: (timeLeftMs: number | null) => void;
+  onLiveClose?: () => void;
 };
 
 function extractModelAudioParts(message: LiveServerMessage): Array<{ dataB64: string; mimeType?: string }> {
@@ -801,6 +818,8 @@ async function callVoiceTool(
 export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promise<{
   onTelnyxMessage: (rawUtf8: string) => void;
   teardown: () => Promise<void>;
+  /** Hand a pre-opened session the Telnyx socket once the call is answered. */
+  attachTelnyxSocket: (socket: WebSocket) => void;
   /** Lead fields captured during a HomeLight intake call (empty otherwise). */
   getLead: () => CapturedLead;
   /**
@@ -894,7 +913,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
    * Live billing until someone hangs up. The exit re-arms from this.
    */
   let sessionCapDeferredByTranslator = false;
-  const sessionStartedAtMs = Date.now();
+  let sessionClockStartedAtMs = Date.now();
   /** Grace given back to the colleague when the cap already lapsed mid-interpretation. */
   const TRANSLATOR_EXIT_GRACE_MS = 90_000;
   const timers: ReturnType<typeof setTimeout>[] = [];
@@ -976,6 +995,50 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
     } catch (err) {
       console.error("gemini-bridge: recordDiag threw", err);
     }
+  };
+
+  // Media socket is null while Gemini is pre-opened during ring. Caller audio
+  // waits for setupComplete (sending it earlier closes the socket with 1007).
+  // Model audio waits for an open Telnyx socket so the greeting is not dropped.
+  let mediaWs: WebSocket | null = opts.ws;
+  let answeredAtMs: number | null = opts.ws ? Date.now() : null;
+  let firstAiAudioLogged = false;
+  const callStartedAtMs = opts.callStartedAtMs ?? Date.now();
+  const uplinkHold = createChunkHold<string>(2_000, "drop-oldest");
+  const downlinkHold = createChunkHold<Int16Array>(800, "drop-newest");
+  let flushBufferedCallerAudio: () => void = () => {};
+
+  const openMediaSocket = (): WebSocket | null => {
+    if (!mediaWs || mediaWs.readyState !== WebSocket.OPEN) return null;
+    return mediaWs;
+  };
+
+  const noteFirstAiAudio = (): void => {
+    if (firstAiAudioLogged) return;
+    firstAiAudioLogged = true;
+    const nowMs = Date.now();
+    const msFromAnswer = answeredAtMs === null ? null : nowMs - answeredAtMs;
+    const msFromCallStart = nowMs - callStartedAtMs;
+    console.log("gemini-bridge: first ai audio", {
+      callControlId: opts.callControlId,
+      msFromAnswer,
+      msFromCallStart
+    });
+    emitDiag("voice_bridge_first_ai_audio", {
+      ms_from_answer: msFromAnswer,
+      ms_from_call_start: msFromCallStart
+    });
+  };
+
+  const deliverDownlink = (samples: Int16Array): void => {
+    const sock = openMediaSocket();
+    if (!sock) {
+      // Copy: the resampler may reuse its output buffer on the next chunk.
+      downlinkHold.push(new Int16Array(samples));
+      return;
+    }
+    sendPcmToTelnyx(sock, samples, downlinkTelemetry);
+    noteFirstAiAudio();
   };
 
   // Compact, bounded trail of Gemini Live message/send tags. The 1007
@@ -1069,7 +1132,8 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   const handleNumberViolations = (violations: SpokenNumberViolation[]): void => {
     suppressTurnAudio = true;
     try {
-      if (opts.ws.readyState === WebSocket.OPEN) opts.ws.send(telnyxClearMessage());
+      const clearSock = openMediaSocket();
+      if (clearSock) clearSock.send(telnyxClearMessage());
     } catch (err) {
       console.error("gemini-bridge: telnyx clear failed", err);
     }
@@ -1824,7 +1888,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
     },
     callbacks: {
       onmessage: (message: LiveServerMessage) => {
-        if (ended || opts.ws.readyState !== WebSocket.OPEN) return;
+        if (ended) return;
         // Capture cumulative token usage for billing. Gemini Live reports
         // running session totals, so keep the frame with the largest total,
         // metered once at teardown by index.ts (see getUsage()).
@@ -1856,9 +1920,15 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
           if (m.toolCallCancellation) pushTrail("toolCancel");
           if (m.goAway) {
             pushTrail("goAway");
+            const timeLeftMs = parseGoAwayTimeLeftMs(m.goAway.timeLeft);
             emitDiag("voice_bridge_gemini_go_away", {
               time_left: typeof m.goAway.timeLeft === "string" ? m.goAway.timeLeft : JSON.stringify(m.goAway.timeLeft ?? null)
             });
+            try {
+              opts.onGoAway?.(timeLeftMs);
+            } catch (err) {
+              console.error("gemini-bridge: onGoAway threw", err);
+            }
           }
           const sc = m.serverContent;
           if (sc) {
@@ -1871,8 +1941,19 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         }
         if (!diag.setupCompleteLogged && message.setupComplete) {
           diag.setupCompleteLogged = true;
-          console.log("gemini-bridge: setupComplete", { callControlId: opts.callControlId });
-          emitDiag("voice_bridge_gemini_setup_complete");
+          const msFromCallStart = Date.now() - callStartedAtMs;
+          console.log("gemini-bridge: setupComplete", {
+            callControlId: opts.callControlId,
+            msFromCallStart
+          });
+          emitDiag("voice_bridge_gemini_setup_complete", {
+            ms_from_call_start: msFromCallStart
+          });
+          try {
+            opts.onSetupComplete?.({ msFromCallStart });
+          } catch (err) {
+            console.error("gemini-bridge: onSetupComplete threw", err);
+          }
           // Gemini Live waits for the user to speak by default. On a phone
           // call the caller expects the assistant to greet first, without
           // this nudge they hear silence after ringback (no audio activity
@@ -1888,6 +1969,9 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
           // resolves otherwise.
           if (sessionAssigned) {
             sendGreetingCue();
+            // Greeting cue first, then any caller audio that arrived early,
+            // so the model still opens the call instead of answering speech.
+            flushBufferedCallerAudio();
           } else {
             greetingPending = true;
           }
@@ -1955,7 +2039,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
               }
               diag.downlinkFrames += 1;
               diag.downlinkBytesPostHeader += outSamples.byteLength;
-              sendPcmToTelnyx(opts.ws, outSamples, downlinkTelemetry);
+              deliverDownlink(outSamples);
             } catch (e) {
               console.error("gemini-bridge: downlink chunk", e);
             }
@@ -1998,6 +2082,11 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
           send_trail: sendTrail.slice(-16).join(",")
         });
         ended = true;
+        try {
+          opts.onLiveClose?.();
+        } catch (err) {
+          console.error("gemini-bridge: onLiveClose threw", err);
+        }
         abortTransfer();
         clearTimers();
         // Kick the recorder finalize as soon as the Live session closes.
@@ -2210,7 +2299,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
             // its bounds are now gone. Re-arm: whatever is left of the original
             // budget, or a short grace when interpreting outlasted it.
             sessionCapDeferredByTranslator = false;
-            const remainingMs = opts.sessionMaxMs - (Date.now() - sessionStartedAtMs);
+            const remainingMs = opts.sessionMaxMs - (Date.now() - sessionClockStartedAtMs);
             const capMs = remainingMs > 0 ? remainingMs : TRANSLATOR_EXIT_GRACE_MS;
             timers.push(scheduleSessionCapTeardown(capMs));
             emitDiag("voice_bridge_session_cap_rearmed", { cap_ms: capMs });
@@ -2579,7 +2668,8 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
           }
           modelAudioMuted = true;
           try {
-            if (opts.ws.readyState === WebSocket.OPEN) opts.ws.send(telnyxClearMessage());
+            const vmClear = openMediaSocket();
+            if (vmClear) vmClear.send(telnyxClearMessage());
           } catch (err) {
             console.error("gemini-bridge: telnyx clear failed (voicemail)", err);
           }
@@ -2818,123 +2908,6 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
     ? `[Coordinator, speak aloud] Wrap up immediately. Say one short, friendly goodbye, the owner isn't available right now, so invite them to text ${name}, and thank them for calling.`
     : `[Coordinator, speak aloud] Session time limit reached. Say one short, friendly goodbye and thank them for calling ${name}.`;
 
-  // Diagnostic heartbeat so production logs show the audio pipeline is still
-  // alive throughout the call (or, more usefully, when it stalls). Fires
-  // every 15s and is suppressed when no frames moved since the last tick,
-  // so a healthy call produces ≤1 heartbeat per 15s and an idle/closing
-  // session produces zero. Cleared with the rest of the timers in
-  // `clearTimers()`.
-  const heartbeat = setInterval(() => {
-    if (ended) return;
-    const uplinkDelta = diag.uplinkFrames - diag.lastHeartbeatUplinkFrames;
-    const downlinkDelta = diag.downlinkFrames - diag.lastHeartbeatDownlinkFrames;
-    if (uplinkDelta === 0 && downlinkDelta === 0) return;
-    console.log("gemini-bridge: heartbeat", {
-      callControlId: opts.callControlId,
-      setupComplete: diag.setupCompleteLogged,
-      greetingTriggered: diag.greetingTriggered,
-      uplinkFrames: diag.uplinkFrames,
-      uplinkBytes: diag.uplinkBytesPostHeader,
-      uplinkPeakSinceLast: diag.uplinkPeakSampleWindow,
-      downlinkFrames: diag.downlinkFrames,
-      downlinkBytes: diag.downlinkBytesPostHeader
-    });
-    diag.lastHeartbeatUplinkFrames = diag.uplinkFrames;
-    diag.lastHeartbeatDownlinkFrames = diag.downlinkFrames;
-    diag.uplinkPeakSampleWindow = 0;
-  }, 15000);
-  timers.push(heartbeat as unknown as NodeJS.Timeout);
-
-  // IVR gate backstop. The model pressing on cue is the good path; this covers
-  // the recording being worded unusually, or the model simply not calling the
-  // tool. Not pressing at all forfeits the referral, so a blind press is
-  // strictly better than waiting.
-  if (ivrGate) {
-    // Default 20s, not 12: HomeLight's announcement routinely outlasts 12s
-    // and a blind press mid-announcement lands before the menu listens
-    // (Amy forfeited a referral to exactly this; the fallback-20 one-shot
-    // moved her live flow and this default follows it).
-    const fallbackMs = Math.min(Math.max(ivrGate.fallbackMs ?? 20000, 1000), 60000);
-    timers.push(
-      setTimeout(() => {
-        if (acceptPressed || ended) return;
-        void pressAcceptDigit(ivrGate.digit, "fallback");
-      }, fallbackMs)
-    );
-  }
-
-  // Mid-call brief: an AI-first call answers within seconds of the partner's
-  // alert, so the details its own flow extracts land while the AI is already
-  // talking. Poll the session's note and, when it changes, hand it over as a
-  // NON-spoken cue: the model weaves it in and acknowledges it arrived, which is
-  // the whole point: the customer must not be asked to repeat what we now have.
-  // Suppressed during translator mode (the AI is interpreting two humans, not
-  // running an intake) and after the session ends.
-  if (intake?.pollBrief) {
-    const pollBrief = intake.pollBrief;
-    let briefedNote = (intake.contextNote ?? "").trim();
-    let briefPollInFlight = false;
-    const briefPoll = setInterval(() => {
-      if (ended || translatorActive || briefPollInFlight) return;
-      briefPollInFlight = true;
-      void pollBrief()
-        .then((note) => {
-          const next = (note ?? "").trim();
-          if (!next || next === briefedNote || ended || translatorActive) return;
-          // voice_set_call_brief APPENDS, so the field holds everything the model
-          // has ever been told. Send only what is new: announcing the pre-call
-          // alert text as having "just arrived" would have the AI tell the
-          // customer their details came through when nothing actually changed.
-          const delta = next.startsWith(briefedNote)
-            ? next.slice(briefedNote.length).trim()
-            : next;
-          briefedNote = next;
-          if (!delta) return;
-          session.sendRealtimeInput({
-            text:
-              `[Coordinator, do NOT read this aloud] The office just received the client's details: ${delta} ` +
-              "Use them from now on and never ask for anything they cover. If the customer already gave you one of these, or you had to ask because we did not have them, briefly acknowledge that their information has now come through so they never repeat themselves. Then carry on naturally from wherever the conversation is."
-          });
-          console.log("gemini-bridge: mid-call brief delivered", {
-            callControlId: opts.callControlId,
-            chars: delta.length
-          });
-          emitDiag("voice_bridge_midcall_brief", { chars: delta.length });
-        })
-        .catch((err) => {
-          console.warn("gemini-bridge: mid-call brief poll failed (non-fatal)", err);
-        })
-        .finally(() => {
-          briefPollInFlight = false;
-        });
-    }, 15000);
-    timers.push(briefPoll as unknown as NodeJS.Timeout);
-  }
-
-  // Every wind-down cue is suppressed once translator mode takes over: they are
-  // written for an AI-led call ("you need to start wrapping up", "say goodbye"),
-  // and firing one mid-interpretation would have the interpreter announce a
-  // session limit to two people having their own conversation. The interpreted
-  // stretch is bounded by scheduleTranslatorCeiling() instead. The diagnostics
-  // heartbeat deliberately keeps running, so an interpreted call stays as
-  // observable as any other.
-  timers.push(
-    setTimeout(() => {
-      if (ended || translatorActive) return;
-      // Realtime text (not sendClientContent) so this coordinator cue stays in
-      // the same auto-VAD turn regime as the caller's audio; a manual turn here
-      // would make the caller's next reply close the session with 1007.
-      session.sendRealtimeInput({ text: warnText });
-    }, warnAt)
-  );
-
-  timers.push(
-    setTimeout(() => {
-      if (ended || translatorActive) return;
-      session.sendRealtimeInput({ text: nudgeText });
-    }, nudgeAt)
-  );
-
   /**
    * The session cap's wind-down and teardown. A function declaration so the
    * translator exit (defined earlier in the file, called later in time) can
@@ -2955,26 +2928,154 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
     }, delayMs);
   }
 
-  timers.push(
-    setTimeout(() => {
+  let sessionClockArmed = false;
+  const armSessionClock = (): void => {
+    if (sessionClockArmed || ended) return;
+    sessionClockArmed = true;
+    // A ring must not consume the call cap or press IVR digits before answer.
+    if (opts.deferSessionClockUntilMedia) sessionClockStartedAtMs = Date.now();
+    // Diagnostic heartbeat so production logs show the audio pipeline is still
+    // alive throughout the call (or, more usefully, when it stalls). Fires
+    // every 15s and is suppressed when no frames moved since the last tick,
+    // so a healthy call produces ≤1 heartbeat per 15s and an idle/closing
+    // session produces zero. Cleared with the rest of the timers in
+    // `clearTimers()`.
+    const heartbeat = setInterval(() => {
       if (ended) return;
-      if (translatorActive) {
-        // Consumed: remember so the exit can re-arm rather than leaving the
-        // call uncapped once the interpreter ceiling is also gone.
-        sessionCapDeferredByTranslator = true;
-        return;
-      }
-      void (async () => {
-        try {
-          session.sendRealtimeInput({ text: finalText });
-          await new Promise((r) => setTimeout(r, 1200));
-        } catch {
-          /* ignore */
+      const uplinkDelta = diag.uplinkFrames - diag.lastHeartbeatUplinkFrames;
+      const downlinkDelta = diag.downlinkFrames - diag.lastHeartbeatDownlinkFrames;
+      if (uplinkDelta === 0 && downlinkDelta === 0) return;
+      console.log("gemini-bridge: heartbeat", {
+        callControlId: opts.callControlId,
+        setupComplete: diag.setupCompleteLogged,
+        greetingTriggered: diag.greetingTriggered,
+        uplinkFrames: diag.uplinkFrames,
+        uplinkBytes: diag.uplinkBytesPostHeader,
+        uplinkPeakSinceLast: diag.uplinkPeakSampleWindow,
+        downlinkFrames: diag.downlinkFrames,
+        downlinkBytes: diag.downlinkBytesPostHeader
+      });
+      diag.lastHeartbeatUplinkFrames = diag.uplinkFrames;
+      diag.lastHeartbeatDownlinkFrames = diag.downlinkFrames;
+      diag.uplinkPeakSampleWindow = 0;
+    }, 15000);
+    timers.push(heartbeat as unknown as NodeJS.Timeout);
+
+    // IVR gate backstop. The model pressing on cue is the good path; this covers
+    // the recording being worded unusually, or the model simply not calling the
+    // tool. Not pressing at all forfeits the referral, so a blind press is
+    // strictly better than waiting.
+    if (ivrGate) {
+      // Default 20s, not 12: HomeLight's announcement routinely outlasts 12s
+      // and a blind press mid-announcement lands before the menu listens
+      // (Amy forfeited a referral to exactly this; the fallback-20 one-shot
+      // moved her live flow and this default follows it).
+      const fallbackMs = Math.min(Math.max(ivrGate.fallbackMs ?? 20000, 1000), 60000);
+      timers.push(
+        setTimeout(() => {
+          if (acceptPressed || ended) return;
+          void pressAcceptDigit(ivrGate.digit, "fallback");
+        }, fallbackMs)
+      );
+    }
+
+    // Mid-call brief: an AI-first call answers within seconds of the partner's
+    // alert, so the details its own flow extracts land while the AI is already
+    // talking. Poll the session's note and, when it changes, hand it over as a
+    // NON-spoken cue: the model weaves it in and acknowledges it arrived, which is
+    // the whole point: the customer must not be asked to repeat what we now have.
+    // Suppressed during translator mode (the AI is interpreting two humans, not
+    // running an intake) and after the session ends.
+    if (intake?.pollBrief) {
+      const pollBrief = intake.pollBrief;
+      let briefedNote = (intake.contextNote ?? "").trim();
+      let briefPollInFlight = false;
+      const briefPoll = setInterval(() => {
+        if (ended || translatorActive || briefPollInFlight) return;
+        briefPollInFlight = true;
+        void pollBrief()
+          .then((note) => {
+            const next = (note ?? "").trim();
+            if (!next || next === briefedNote || ended || translatorActive) return;
+            // voice_set_call_brief APPENDS, so the field holds everything the model
+            // has ever been told. Send only what is new: announcing the pre-call
+            // alert text as having "just arrived" would have the AI tell the
+            // customer their details came through when nothing actually changed.
+            const delta = next.startsWith(briefedNote)
+              ? next.slice(briefedNote.length).trim()
+              : next;
+            briefedNote = next;
+            if (!delta) return;
+            session.sendRealtimeInput({
+              text:
+                `[Coordinator, do NOT read this aloud] The office just received the client's details: ${delta} ` +
+                "Use them from now on and never ask for anything they cover. If the customer already gave you one of these, or you had to ask because we did not have them, briefly acknowledge that their information has now come through so they never repeat themselves. Then carry on naturally from wherever the conversation is."
+            });
+            console.log("gemini-bridge: mid-call brief delivered", {
+              callControlId: opts.callControlId,
+              chars: delta.length
+            });
+            emitDiag("voice_bridge_midcall_brief", { chars: delta.length });
+          })
+          .catch((err) => {
+            console.warn("gemini-bridge: mid-call brief poll failed (non-fatal)", err);
+          })
+          .finally(() => {
+            briefPollInFlight = false;
+          });
+      }, 15000);
+      timers.push(briefPoll as unknown as NodeJS.Timeout);
+    }
+
+    // Every wind-down cue is suppressed once translator mode takes over: they are
+    // written for an AI-led call ("you need to start wrapping up", "say goodbye"),
+    // and firing one mid-interpretation would have the interpreter announce a
+    // session limit to two people having their own conversation. The interpreted
+    // stretch is bounded by scheduleTranslatorCeiling() instead. The diagnostics
+    // heartbeat deliberately keeps running, so an interpreted call stays as
+    // observable as any other.
+    timers.push(
+      setTimeout(() => {
+        if (ended || translatorActive) return;
+        // Realtime text (not sendClientContent) so this coordinator cue stays in
+        // the same auto-VAD turn regime as the caller's audio; a manual turn here
+        // would make the caller's next reply close the session with 1007.
+        session.sendRealtimeInput({ text: warnText });
+      }, warnAt)
+    );
+
+    timers.push(
+      setTimeout(() => {
+        if (ended || translatorActive) return;
+        session.sendRealtimeInput({ text: nudgeText });
+      }, nudgeAt)
+    );
+
+
+
+    timers.push(
+      setTimeout(() => {
+        if (ended) return;
+        if (translatorActive) {
+          // Consumed: remember so the exit can re-arm rather than leaving the
+          // call uncapped once the interpreter ceiling is also gone.
+          sessionCapDeferredByTranslator = true;
+          return;
         }
-        await teardown();
-      })();
-    }, sessionMaxMs)
-  );
+        void (async () => {
+          try {
+            session.sendRealtimeInput({ text: finalText });
+            await new Promise((r) => setTimeout(r, 1200));
+          } catch {
+            /* ignore */
+          }
+          await teardown();
+        })();
+      }, sessionMaxMs)
+    );
+
+  };
+  if (!opts.deferSessionClockUntilMedia) armSessionClock();
 
   // Track which non-media event names we've already logged so that
   // start/stop/error/mark frames each surface exactly once per call. Without
@@ -2984,6 +3085,11 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   const seenNonMediaEvents = new Set<string>();
   const onTelnyxMessage = (rawUtf8: string) => {
     if (ended) return;
+    // Caller audio before setupComplete is a 1007. Keep the latest speech.
+    if (!diag.setupCompleteLogged) {
+      uplinkHold.push(rawUtf8);
+      return;
+    }
     // Always JSON.parse and route by event name. A previous fast-path used
     // `rawUtf8.includes('"event":"media"')` to skip the parse, but that
     // substring check breaks the moment Telnyx serializes the frame with
@@ -3114,9 +3220,28 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
     }
   };
 
+  flushBufferedCallerAudio = () => {
+    if (!diag.setupCompleteLogged || ended) return;
+    for (const raw of uplinkHold.drain()) onTelnyxMessage(raw);
+  };
+  if (diag.setupCompleteLogged) flushBufferedCallerAudio();
+
+  const attachTelnyxSocket = (socket: WebSocket): void => {
+    mediaWs = socket;
+    if (answeredAtMs === null) answeredAtMs = Date.now();
+    if (socket.readyState === WebSocket.OPEN) {
+      for (const samples of downlinkHold.drain()) {
+        sendPcmToTelnyx(socket, samples, downlinkTelemetry);
+        noteFirstAiAudio();
+      }
+    }
+    armSessionClock();
+  };
+
   return {
     onTelnyxMessage,
     teardown,
+    attachTelnyxSocket,
     getLead: () => ({ ...leadData }),
     getUsage: () => latestUsage
   };
