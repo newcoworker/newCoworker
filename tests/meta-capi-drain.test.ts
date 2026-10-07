@@ -33,11 +33,19 @@ vi.mock("@/lib/meta/capi", () => ({
 }));
 
 import {
+  CAPI_DRAIN_BATCH,
+  CAPI_EXPIRE_BATCH,
   CAPI_MAX_ATTEMPTS,
+  CAPI_NOT_READY_BACKOFF_MS,
+  CAPI_READ_BACKOFF_MS,
+  CAPI_UPLOAD_BACKOFF_BASE_MS,
+  CAPI_UPLOAD_BACKOFF_CAP_ATTEMPT,
+  CAPI_UPLOAD_BACKOFF_CAP_MS,
   drainMetaCapiEvents
 } from "@/lib/meta/capi-drain";
 
 const BIZ = "00000000-0000-0000-0000-000000000001";
+const OTHER_BIZ = "00000000-0000-0000-0000-000000000002";
 
 const READY_CONNECTION = {
   status: "active",
@@ -104,24 +112,42 @@ function makeDb(queues: Record<string, Scripted[]>) {
     };
     return builder;
   };
-  return { db: { from }, updates, calls };
+  const rpc = async (fn: string, args: unknown) => {
+    calls.push({ table: "rpc", name: fn, args: [args] });
+    return next(`rpc:${fn}`);
+  };
+  return { db: { from, rpc }, updates, calls };
+}
+
+function expectNextAttempt(
+  fields: Record<string, unknown>,
+  backoffMs: number,
+  before: number,
+  after: number
+) {
+  const next = Date.parse(String(fields.next_attempt_at));
+  expect(next).toBeGreaterThanOrEqual(before + backoffMs);
+  expect(next).toBeLessThanOrEqual(after + backoffMs);
 }
 
 /**
- * The standard outbox scripts for one drain tick over `rows`: the id read,
- * then the update stream, stale reclaim, atomic claim (returns the rows),
- * and any extra scripted markRow results.
+ * The standard outbox scripts for one drain tick over `rows`: stale
+ * reclaim, the expiry pass, the fair claim (returns the rows), and any
+ * extra scripted markRow results.
  */
-function outboxQueues(rows: Array<Record<string, unknown>>, markRowResults: Scripted[] = []) {
+function outboxQueues(
+  rows: Array<Record<string, unknown>>,
+  markRowResults: Scripted[] = [],
+  extras: Record<string, Scripted[]> = {}
+) {
   return {
-    meta_capi_events: [
-      { data: rows.map((r) => ({ id: r.id })), error: null }
-    ],
     "meta_capi_events:update": [
       { data: null, error: null }, // stale-claim reclaim
-      { data: rows, error: null }, // atomic claim returns the won rows
       ...markRowResults
-    ]
+    ],
+    "rpc:expire_stale_meta_capi_events": [{ data: 0, error: null }],
+    "rpc:claim_meta_capi_events": [{ data: rows, error: null }],
+    ...extras
   };
 }
 
@@ -136,7 +162,7 @@ beforeEach(() => {
 
 describe("drainMetaCapiEvents", () => {
   it("sends a resolvable row and marks it sent", async () => {
-    const { db, updates } = makeDb({
+    const { db, updates, calls } = makeDb({
       ...outboxQueues([outboxRow()]),
       contacts: [
         { data: { alias_e164s: ["+16025550000"], email: "jane@x.co" }, error: null }
@@ -149,8 +175,26 @@ describe("drainMetaCapiEvents", () => {
     buildConversionLeadBody.mockReturnValue('{"data":[…]}');
     sendConversionLeadBody.mockResolvedValue({ eventsReceived: 1 });
 
+    const before = Date.now();
     const summary = await drainMetaCapiEvents(db as never);
+    const after = Date.now();
     expect(summary).toMatchObject({ claimed: 1, sent: 1, skipped: 0, failed: 0 });
+    const claim = calls.find((c) => c.name === "claim_meta_capi_events");
+    const expire = calls.find((c) => c.name === "expire_stale_meta_capi_events");
+    const claimArgs = claim?.args[0] as {
+      p_limit: number;
+      p_now: string;
+      p_min_event_time: string;
+    };
+    const expireArgs = expire?.args[0] as { p_min_event_time: string; p_limit: number };
+    expect(claimArgs.p_limit).toBe(CAPI_DRAIN_BATCH);
+    expect(expireArgs.p_limit).toBe(CAPI_EXPIRE_BATCH);
+    expect(claimArgs.p_min_event_time).toBe(expireArgs.p_min_event_time);
+    const windowMs =
+      Date.parse(claimArgs.p_now) - Date.parse(claimArgs.p_min_event_time);
+    expect(windowMs).toBe(7 * 24 * 60 * 60 * 1000);
+    expect(Date.parse(claimArgs.p_now)).toBeGreaterThanOrEqual(before);
+    expect(Date.parse(claimArgs.p_now)).toBeLessThanOrEqual(after);
     expect(buildConversionLeadBody).toHaveBeenCalledWith(
       expect.objectContaining({
         eventName: "Booked",
@@ -164,64 +208,81 @@ describe("drainMetaCapiEvents", () => {
     expect(updates).toEqual([
       {
         id: "evt-1",
-        fields: expect.objectContaining({ status: "sent", last_error: null })
+        fields: expect.objectContaining({
+          status: "sent",
+          last_error: null,
+          next_attempt_at: null
+        })
       }
     ]);
     // sent > 0 → summary log.
     expect(infoSpy).toHaveBeenCalled();
   });
 
-  it("returns an empty summary on batch-read error or zero rows", async () => {
-    const err = makeDb({ meta_capi_events: [{ data: null, error: { message: "down" } }] });
-    expect(await drainMetaCapiEvents(err.db as never)).toMatchObject({
+  it("counts an expiry pass and treats an empty or non-array claim as nothing to do", async () => {
+    const expired = makeDb({
+      "meta_capi_events:update": [{ data: null, error: null }],
+      "rpc:expire_stale_meta_capi_events": [{ data: 4, error: null }],
+      "rpc:claim_meta_capi_events": [{ data: [], error: null }]
+    });
+    expect(await drainMetaCapiEvents(expired.db as never)).toMatchObject({
       claimed: 0,
+      expired: 4,
       sent: 0
     });
-    expect(warnSpy).toHaveBeenCalled();
 
-    const empty = makeDb({ meta_capi_events: [{ data: [], error: null }] });
-    expect(await drainMetaCapiEvents(empty.db as never)).toMatchObject({ claimed: 0 });
-
-    const nullData = makeDb({ meta_capi_events: [{ data: null, error: null }] });
-    expect(await drainMetaCapiEvents(nullData.db as never)).toMatchObject({ claimed: 0 });
+    // A null claim payload reads as zero rows, and a non-numeric expire
+    // count does not invent expirations.
+    const nullClaim = makeDb({
+      "meta_capi_events:update": [{ data: null, error: null }],
+      "rpc:expire_stale_meta_capi_events": [{ data: null, error: null }],
+      "rpc:claim_meta_capi_events": [{ data: null, error: null }]
+    });
+    expect(await drainMetaCapiEvents(nullClaim.db as never)).toMatchObject({
+      claimed: 0,
+      expired: 0
+    });
+    expect(getMetaConnection).not.toHaveBeenCalled();
   });
 
-  it("claims atomically: rows lost to a concurrent drain are not processed", async () => {
+  it("keeps claiming when the expiry pass fails", async () => {
     const { db } = makeDb({
-      meta_capi_events: [{ data: [{ id: "evt-1" }], error: null }],
-      "meta_capi_events:update": [
-        { data: null, error: null }, // reclaim
-        { data: [], error: null } // claim: another invocation won the row
+      ...outboxQueues(
+        [outboxRow()],
+        [],
+        {
+          "rpc:expire_stale_meta_capi_events": [
+            { data: null, error: { message: "expire down" } }
+          ]
+        }
+      ),
+      contacts: [{ data: null, error: null }],
+      lead_submissions: [
+        { data: { leadgen_id: "1993202861289031", email: null }, error: null }
       ]
     });
     getMetaConnection.mockResolvedValue(READY_CONNECTION);
+    buildConversionLeadBody.mockReturnValue("{}");
+    sendConversionLeadBody.mockResolvedValue({ eventsReceived: 1 });
     const summary = await drainMetaCapiEvents(db as never);
-    expect(summary).toMatchObject({ claimed: 0, sent: 0 });
-    expect(getMetaConnection).not.toHaveBeenCalled();
-
-    // A null claim payload reads as zero rows too.
-    const nullClaim = makeDb({
-      meta_capi_events: [{ data: [{ id: "evt-1" }], error: null }],
-      "meta_capi_events:update": [
-        { data: null, error: null },
-        { data: null, error: null }
-      ]
-    });
-    expect(await drainMetaCapiEvents(nullClaim.db as never)).toMatchObject({
-      claimed: 0
-    });
+    expect(summary).toMatchObject({ claimed: 1, sent: 1, expired: 0 });
+    expect(warnSpy).toHaveBeenCalledWith(
+      "meta capi drain: expire pass failed",
+      expect.objectContaining({ error: "expire down" })
+    );
   });
 
   it("survives reclaim and claim errors (warn + empty summary)", async () => {
     const claimErr = makeDb({
-      meta_capi_events: [{ data: [{ id: "evt-1" }], error: null }],
       "meta_capi_events:update": [
-        { data: null, error: { message: "reclaim down" } }, // reclaim: warn only
-        { data: null, error: { message: "claim down" } } // claim: abort tick
-      ]
+        { data: null, error: { message: "reclaim down" } }
+      ],
+      "rpc:expire_stale_meta_capi_events": [{ data: 2, error: null }],
+      "rpc:claim_meta_capi_events": [{ data: null, error: { message: "claim down" } }]
     });
     expect(await drainMetaCapiEvents(claimErr.db as never)).toMatchObject({
-      claimed: 0
+      claimed: 0,
+      expired: 2
     });
     expect(warnSpy).toHaveBeenCalledWith(
       "meta capi drain: stale-claim reclaim failed",
@@ -257,20 +318,25 @@ describe("drainMetaCapiEvents", () => {
     ];
     for (const connection of badConnections) {
       getMetaConnection.mockReset().mockResolvedValue(connection);
+      const before = Date.now();
       const { db, updates } = makeDb({
         ...outboxQueues([outboxRow()])
       });
       const summary = await drainMetaCapiEvents(db as never);
+      const after = Date.now();
       // Paused/mid-reconnect states are often temporary: the row must stay
       // pending (no terminal status, no attempt burned) so a re-enabled
-      // connection inside the 7-day window still gets the event.
+      // connection inside the 7-day window still gets the event. The next
+      // attempt is pushed out so this row cannot win the following tick.
       expect(summary.deferred, JSON.stringify(connection)).toBe(1);
       expect(summary.skipped, JSON.stringify(connection)).toBe(0);
-      expect(updates[0].fields).toEqual({
+      expect(updates[0].fields).toMatchObject({
         status: "pending",
         claimed_at: null,
         last_error: "no capi-ready meta connection"
       });
+      expect(updates[0].fields).not.toHaveProperty("attempts");
+      expectNextAttempt(updates[0].fields, CAPI_NOT_READY_BACKOFF_MS, before, after);
     }
 
     // A throwing connection lookup degrades to the same deferral, Error
@@ -294,17 +360,20 @@ describe("drainMetaCapiEvents", () => {
     buildConversionLeadBody.mockImplementation(() => {
       throw "build boom";
     });
+    const before = Date.now();
     const { db, updates } = makeDb({
       ...outboxQueues([outboxRow()]),
       contacts: [{ data: null, error: null }],
       lead_submissions: [{ data: { leadgen_id: "1993202861289031", email: null }, error: null }]
     });
     expect((await drainMetaCapiEvents(db as never)).deferred).toBe(1);
-    expect(updates[0].fields).toEqual({
+    const after = Date.now();
+    expect(updates[0].fields).toMatchObject({
       status: "pending",
       claimed_at: null,
       last_error: "build boom"
     });
+    expectNextAttempt(updates[0].fields, CAPI_READ_BACKOFF_MS, before, after);
   });
 
   it("skips leads with no Meta-identified submission (phone AND email misses)", async () => {
@@ -420,19 +489,23 @@ describe("drainMetaCapiEvents", () => {
       }
     ]) {
       getMetaConnection.mockReset().mockResolvedValue(READY_CONNECTION);
+      const before = Date.now();
       const { db, updates } = makeDb({
         ...outboxQueues([outboxRow()]),
         ...scripts
       });
       const summary = await drainMetaCapiEvents(db as never);
+      const after = Date.now();
       expect(summary.deferred).toBe(1);
       // The claim is released (back to pending) WITHOUT burning an upload
       // attempt, flaky reads must never eat the Graph retry budget.
-      expect(updates[0].fields).toEqual({
+      expect(updates[0].fields).toMatchObject({
         status: "pending",
         claimed_at: null,
         last_error: expect.stringContaining("read down")
       });
+      expect(updates[0].fields).not.toHaveProperty("attempts");
+      expectNextAttempt(updates[0].fields, CAPI_READ_BACKOFF_MS, before, after);
     }
   });
 
@@ -441,12 +514,14 @@ describe("drainMetaCapiEvents", () => {
     buildConversionLeadBody.mockReturnValue("{}");
     sendConversionLeadBody.mockRejectedValue(new Error("graph 500"));
 
+    const before = Date.now();
     const retried = makeDb({
       ...outboxQueues([outboxRow({ attempts: 0 })]),
       contacts: [{ data: null, error: null }],
       lead_submissions: [{ data: { leadgen_id: "1993202861289031", email: null }, error: null }]
     });
     const first = await drainMetaCapiEvents(retried.db as never);
+    const after = Date.now();
     expect(first.deferred).toBe(1);
     expect(retried.updates[0].fields).toMatchObject({
       status: "pending",
@@ -454,6 +529,32 @@ describe("drainMetaCapiEvents", () => {
       attempts: 1,
       last_error: "graph 500"
     });
+    expectNextAttempt(
+      retried.updates[0].fields,
+      CAPI_UPLOAD_BACKOFF_BASE_MS,
+      before,
+      after
+    );
+
+    const backedOff = makeDb({
+      ...outboxQueues([outboxRow({ attempts: CAPI_UPLOAD_BACKOFF_CAP_ATTEMPT - 1 })]),
+      contacts: [{ data: null, error: null }],
+      lead_submissions: [{ data: { leadgen_id: "1993202861289031", email: null }, error: null }]
+    });
+    const beforeCap = Date.now();
+    const cappedWait = await drainMetaCapiEvents(backedOff.db as never);
+    const afterCap = Date.now();
+    expect(cappedWait.deferred).toBe(1);
+    expect(backedOff.updates[0].fields).toMatchObject({
+      status: "pending",
+      attempts: CAPI_UPLOAD_BACKOFF_CAP_ATTEMPT
+    });
+    expectNextAttempt(
+      backedOff.updates[0].fields,
+      CAPI_UPLOAD_BACKOFF_CAP_MS,
+      beforeCap,
+      afterCap
+    );
 
     const capped = makeDb({
       ...outboxQueues([outboxRow({ attempts: CAPI_MAX_ATTEMPTS - 1 })]),
@@ -464,7 +565,8 @@ describe("drainMetaCapiEvents", () => {
     expect(last.failed).toBe(1);
     expect(capped.updates[0].fields).toMatchObject({
       status: "failed",
-      attempts: CAPI_MAX_ATTEMPTS
+      attempts: CAPI_MAX_ATTEMPTS,
+      next_attempt_at: null
     });
     expect(infoSpy).toHaveBeenCalled(); // failed > 0 also logs the summary
   });
@@ -507,6 +609,37 @@ describe("drainMetaCapiEvents", () => {
     const summary = await drainMetaCapiEvents();
     expect(summary.deferred).toBe(1);
     expect(updates[0].fields.last_error).toBe("string boom");
+  });
+
+  it("still sends a ready tenant when an unready row shares the claimed batch", async () => {
+    const before = Date.now();
+    const { db, updates } = makeDb({
+      ...outboxQueues([
+        outboxRow({ id: "evt-blocked", business_id: OTHER_BIZ }),
+        outboxRow({ id: "evt-ready" })
+      ]),
+      contacts: [{ data: null, error: null }],
+      lead_submissions: [
+        { data: { leadgen_id: "1993202861289031", email: null }, error: null }
+      ]
+    });
+    getMetaConnection.mockImplementation(async (businessId: string) =>
+      businessId === BIZ ? READY_CONNECTION : null
+    );
+    buildConversionLeadBody.mockReturnValue("{}");
+    sendConversionLeadBody.mockResolvedValue({ eventsReceived: 1 });
+    const summary = await drainMetaCapiEvents(db as never);
+    const after = Date.now();
+    expect(summary).toMatchObject({ claimed: 2, sent: 1, deferred: 1, skipped: 0 });
+    expect(sendConversionLeadBody).toHaveBeenCalledTimes(1);
+    const deferred = updates.find((u) => u.id === "evt-blocked");
+    const sent = updates.find((u) => u.id === "evt-ready");
+    expect(deferred?.fields).toMatchObject({
+      status: "pending",
+      last_error: "no capi-ready meta connection"
+    });
+    expectNextAttempt(deferred!.fields, CAPI_NOT_READY_BACKOFF_MS, before, after);
+    expect(sent?.fields).toMatchObject({ status: "sent", next_attempt_at: null });
   });
 
 });
