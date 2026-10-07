@@ -125,7 +125,7 @@ const DOWNLINK_BACKPRESSURE_HIGH_WATERMARK_BYTES = 256 * 1024;
  * Maximum time a single Gemini Live tool handler is allowed to take before we
  * respond to the model with `ok: false, detail: "timeout"`. The call is still
  * live and the caller hears silence while we wait, so we keep this tight.
- * 3.5s is a compromise that allows most Nango/Telnyx round trips (typically
+ * 3.5s is a compromise that allows most app/Telnyx round trips (typically
  * 200–1200 ms) while still leaving room for a warm-up retry on the app side.
  */
 const TOOL_CALL_TIMEOUT_MS = 3500;
@@ -135,7 +135,7 @@ const TOOL_CALL_TIMEOUT_MS = 3500;
  * than the default budget, aborting them early is worse than the wait:
  *
  *  - `calendar_book_appointment` COMMITS a provider write. A cold booking
- *    (shared-calendar ensure + Nango proxy to Google/Microsoft) can take
+ *    (shared-calendar ensure + workspace proxy to Google/Microsoft) can take
  *    5–10s, and the bridge's abort is client-side only, the app keeps
  *    going and the event gets created anyway. On a real Truly Insurance
  *    call (2026-07-15) the 3.5s abort made the model tell the caller their
@@ -361,11 +361,11 @@ export type { CapturedLead } from "./intake.js";
 /**
  * Configuration for the voice tool suite, a small set of HTTP adapters the
  * platform Next.js app exposes under `/api/voice/tools/*`. The bridge passes
- * every Gemini Live tool call through these adapters, which in turn broker
- * Nango (calendar/email), Telnyx (SMS), and CRM logging.
+ * every Gemini Live tool call through these adapters, which in turn reach
+ * the workspace connection (calendar/email), Telnyx (SMS), and CRM logging.
  *
  * Keeping the integrations server-side means:
- *   - Nango secrets never touch the VPS.
+ *   - Workspace OAuth tokens never touch the VPS.
  *   - The adapters can enforce multi-tenant auth from one place.
  *   - A single deploy rolls out behavior changes without rebuilding the bridge.
  */
@@ -2120,7 +2120,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
    * `transfer_to_owner` stays bridge-local because its latency matters most
    * (the caller is being put through to a human) and the wrapper is a direct
    * Telnyx call. Everything else delegates to the platform app via an HTTP
-   * adapter so that Nango credentials, calendar logic, and CRM writes live
+   * adapter so that workspace credentials, calendar logic, and CRM writes live
    * in one place.
    */
   function handleModelToolCalls(message: LiveServerMessage): void {

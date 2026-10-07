@@ -230,8 +230,8 @@ email / SMS / CRM / knowledge lookups.
   else to Ollama. Declared as a compose service (`llm-router`) in
   `bootstrap.sh`, reachable internally at `http://llm-router:11435/v1`.
 - **Voice tool adapters** — `src/app/api/voice/tools/{knowledge,calendar/find-slots,calendar/book,email,sms,capture}/route.ts`.
-  Authenticated via `ROWBOAT_GATEWAY_TOKEN`; calendar/email proxy via
-  Nango, SMS via the existing metered Telnyx helper, capture via
+  Authenticated via `ROWBOAT_GATEWAY_TOKEN`; calendar/email go through the
+  workspace connection on the app, SMS via the existing metered Telnyx helper, capture via
   `coworker_logs`.
 
 ### Rollout order for Phase 2

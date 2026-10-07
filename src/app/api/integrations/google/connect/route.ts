@@ -20,7 +20,7 @@ import {
   resolveWorkspaceConnectionCapState,
   workspaceConnectionCapMessage,
   WorkspaceConnectionCapError
-} from "@/lib/nango/connection-cap";
+} from "@/lib/workspace/connection-cap";
 import {
   buildGoogleAuthorizeUrl,
   createGoogleOAuthState,
@@ -64,12 +64,13 @@ export async function GET(request: Request) {
     // is the worst ordering: they granted access we then threw away. So refuse
     // early WHEN WE CAN.
     //
-    // We cannot always. Reconnecting a row that is already a seat consumes
-    // none (the callback updates that row in place), and which account they
-    // will pick is unknowable until after consent. Refusing every at-cap
-    // owner would block the case this migration depends on most: a Starter
-    // tenant whose cap is 1, already holding one Nango Google row, trying to
-    // move it to first-party. They would be permanently stuck on Nango.
+    // We cannot always. A reconnect consumes no seat (the callback updates the
+    // existing row in place), and which account they will pick is unknowable
+    // until after consent. Refusing every at-cap owner would block the case this
+    // path depends on most: a Starter tenant whose cap is 1, already
+    // holding one leftover nango Google row, trying to replace it with a
+    // first-party grant. Refusing here would leave that dead row occupying
+    // the only seat.
     //
     // An inactive row is not a seat, so reviving it is a new connection.
     // Counting it here would send an at-cap owner through consent only to

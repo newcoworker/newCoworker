@@ -11,8 +11,8 @@ type Props = {
    *
    * NOT simply "at cap". A reconnect consumes no seat, so the route lets an
    * at-cap owner through when they already hold a Google row. Disabling on the
-   * cap alone would lock a Starter tenant (cap 1, one Nango Google row) out of
-   * the very migration this button exists for, with the server happily allowing
+   * cap alone would lock a Starter tenant (cap 1, one leftover nango Google
+   * row) out of replacing that dead row, with the server happily allowing
    * what the UI forbids.
    */
   blocked: boolean;
@@ -25,9 +25,9 @@ type Props = {
  * Google's consent screen, so the browser has to follow it. Same shape as the
  * Outlook and Zoom connect actions.
  *
- * An owner still on the Nango-brokered Google connection can use this: the
- * callback flips their EXISTING row to first-party in place, keeping the row id
- * every AiFlow mailbox binding references, so nothing they built breaks.
+ * An owner with a leftover nango Google row can use this: the callback flips
+ * that existing row to direct in place, keeping the row id every AiFlow
+ * mailbox binding references. It does not call the old broker.
  */
 export function GoogleConnectButton({ businessId, blocked }: Props) {
   const t = useTranslations("dashboard.integrationsWorkspace");

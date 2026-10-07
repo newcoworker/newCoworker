@@ -3,7 +3,7 @@
  *
  * Every business owns ONE address at the platform email domain, the AI
  * coworker's own inbox, distinct from the platform team inbox and from the
- * owner's Nango-connected Gmail/Outlook. The default local-part is the
+ * owner's connected Gmail/Outlook. The default local-part is the
  * business UUID (guaranteed-unique, zero setup); standard/enterprise tiers
  * may personalize it to a friendly handle.
  *

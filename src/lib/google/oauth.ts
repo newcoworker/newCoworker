@@ -16,9 +16,9 @@
  * ## The client is shared, and that is the main hazard
  *
  * `GOOGLE_CLIENT_ID` names the SAME OAuth client that backs "Log in
- * with Google" through Supabase Auth (`src/app/(auth)/login/LoginForm.tsx`) and,
- * until its Google rows finish migrating, Nango's `google` integration. Three
- * consumers, one client, one secret. Changing that client's configuration in the
+ * with Google" through Supabase Auth (`src/app/(auth)/login/LoginForm.tsx`).
+ * Two consumers, one client, one secret. The old broker was a third consumer
+ * until 2026-08-13. Changing that client's configuration in the
  * Cloud Console can break site login, not just integrations.
  *
  * Two console facts, confirmed 2026-08-11, that the callback route depends on:
@@ -28,9 +28,9 @@
  *     Apr 2026, so no console change is needed to ship this.
  *   - Authorized domains are DERIVED from the redirect URI list. Adding a URI
  *     under an existing domain is therefore client config and safe; removing
- *     `https://api.nango.dev/oauth/callback` is a consent-screen change and is
- *     deferred to the June 2027 recertification window, even after the last
- *     Google row goes direct.
+ *     the old broker callback (`api.nango.dev`) is a consent-screen change and
+ *     is deferred to the June 2027 recertification window. The product no
+ *     longer calls that host. Leave the URI on the client until that window.
  *
  * ## Refresh tokens do not rotate
  *
@@ -329,7 +329,7 @@ export type GoogleAccountIdentity = {
  *
  * The owner's dashboard login is not a substitute: they may well connect a
  * different Google account than the one they signed in with, which is exactly
- * the case that produced the mislabeled rows `debug/backfill-nango-account-identity.ts`
+ * the case that produced the mislabeled rows the 2026 identity backfill
  * had to repair.
  *
  * Returns null on 401/403, meaning the token cannot see its own account, which

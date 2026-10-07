@@ -11,8 +11,8 @@ type Props = {
    *
    * NOT simply "at cap". A reconnect consumes no seat, so the route lets an
    * at-cap owner through when they already hold an Outlook row. Disabling on
-   * the cap alone would lock a Starter tenant (cap 1, one Nango Outlook row)
-   * out of the very migration this button exists for, with the server happily
+   * the cap alone would lock a Starter tenant (cap 1, one leftover nango
+   * Outlook row) out of replacing that dead row, with the server happily
    * allowing what the UI forbids.
    */
   blocked: boolean;
@@ -25,9 +25,9 @@ type Props = {
  * login.microsoftonline.com, so the browser has to follow it. Same shape as
  * the Zoom card's connect action.
  *
- * An owner whose Outlook row is still on the Nango transport uses this same
- * button. The callback flips that existing row to first-party in place,
- * keeping the row id every AiFlow mailbox binding references.
+ * An owner whose Outlook row is a leftover nango row uses this same button.
+ * The callback flips that existing row to direct in place, keeping the row
+ * id every AiFlow mailbox binding references. It does not call the old broker.
  */
 export function MicrosoftConnectButton({ businessId, blocked }: Props) {
   const t = useTranslations("dashboard.integrationsWorkspace");

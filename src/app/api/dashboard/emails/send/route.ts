@@ -17,7 +17,7 @@
  *   - empty/omitted → the business's AI coworker mailbox (Resend transport,
  *     logged as 'tenant_mailbox_outbound', labelled "AI Mailbox");
  *   - a workspace_oauth_connections.id → the owner's connected Gmail/Outlook
- *     (Nango, logged as 'owner_manual', labelled "You").
+ *     (logged as 'owner_manual', labelled "You").
  * Either way we log to email_log so it renders inline with the rest of the
  * email activity.
  *

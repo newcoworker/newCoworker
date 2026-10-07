@@ -1,7 +1,7 @@
 /**
  * Which existing row a first-party connect should RECONNECT rather than duplicate.
  *
- * This is the hinge of the whole Nango-to-first-party migration, and it has two
+ * This decides whether a first-party connect reuses a row, and it has two
  * opposite failure modes, both bad:
  *
  *  - MISS a reconnect and we insert a second row. The flows keep pointing at
@@ -18,11 +18,9 @@
  *
  * ## Why unlabeled rows exist at all
  *
- * `/api/integrations/nango/complete` only writes
- * `metadata.provider_account_email` when the identity probe SUCCEEDS
- * (`if (Object.keys(identityMetadata).length > 0)`), and rows created before
- * that probe existed were labeled with the dashboard login instead, which is
- * why `debug/backfill-nango-account-identity.ts` had to be written. Unlabeled
+ * The old connect route only wrote `metadata.provider_account_email` when
+ * the identity probe succeeded, and rows created before that probe existed
+ * were labeled with the dashboard login instead. Unlabeled
  * Outlook rows are a real, existing shape belonging to precisely the tenants a
  * migration most needs to carry across.
  *
@@ -46,7 +44,7 @@ export const OUTLOOK_KEY = "outlook";
 /**
  * Provider keys that mean "this provider", for matching purposes.
  *
- * Google has FOUR, because the Nango era accumulated `google` (the broad
+ * Google has FOUR, because the old connect flow accumulated `google` (the broad
  * Gmail + Calendar integration), `gmail` and `google-mail` (mail only) and
  * `google-calendar` (calendar only). A reconnect has to consider all of them
  * or a tenant on a legacy key gets a duplicate row and the
@@ -173,7 +171,7 @@ export function findReconnectTarget(
   // owner never chose.
   //
   // So when BOTH sides carry an id and they differ, that row is out. Rows with
-  // no id at all stay eligible, which is what keeps the legacy Nango migration
+  // no id at all stay eligible, which is what keeps a leftover-row reconnect
   // working: those rows never got one.
   const candidates = accountId
     ? providerRows.filter((r) => {
@@ -304,7 +302,7 @@ export function findDuplicateRow(
   // personal mailbox can label their rows with different representations of
   // the account (the real address vs the synthetic outlook_<CID> UPN), so a
   // single-string label compare is not enough. Id equality is conclusive, and
-  // the alias set catches id-less rows written by the Nango-era path.
+  // the alias set catches id-less rows written by the old connect path.
   const sameAccount = oldestFirst(
     rows.filter((r) => {
       if (!providerKeys.includes(r.provider_config_key)) return false;

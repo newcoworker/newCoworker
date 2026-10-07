@@ -59,7 +59,7 @@
     {
       "id": "voice_task",
       "type": "task",
-      "description": "Proxy agent for voice tool calls originating from the Telnyx <-> Gemini Live media bridge. Runs on Gemini so it can reason over the full vault and emit structured tool invocations. The bridge calls this agent's /chat endpoint; Rowboat in turn posts to the platform Next.js /api/voice/tools/* adapters for Nango / Telnyx / CRM work.",
+      "description": "Proxy agent for voice tool calls originating from the Telnyx <-> Gemini Live media bridge. Runs on Gemini so it can reason over the full vault and emit structured tool invocations. The bridge calls this agent's /chat endpoint; Rowboat in turn posts to the platform Next.js /api/voice/tools/* adapters for calendar, email, Telnyx, and CRM work.",
       "model": "{{GEMINI_ROWBOAT_MODEL}}",
       "knowledge_vault": {
         "soul_md": "/opt/rowboat/vault/soul.md",

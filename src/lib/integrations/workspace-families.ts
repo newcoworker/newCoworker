@@ -8,15 +8,15 @@
  * they are not listed under Microsoft.
  *
  * The split is by provider key, never by transport. An Outlook mailbox is
- * `outlook` on both the Nango transport and the first-party one, so both
- * show on the Microsoft 365 tile. Disconnect and reconnect for that row
- * live on that tile.
+ * `outlook` on both a leftover nango row and a direct one, so both show on
+ * the Microsoft 365 tile. Remove and reconnect for that row live on that
+ * tile. A nango row is dead: listing it is how the owner deletes it.
  *
  * ## Why this is not `providerFromKey`
  *
  * `src/lib/voice-tools/connections.ts` already maps a provider key to a
  * provider, but it is a BINARY resolver fallback: anything that is not
- * Google is Microsoft, so OneDrive and a stray Nango row both come back as
+ * Google is Microsoft, so OneDrive and a stray long-tail row both come back as
  * "microsoft". That is right for "which API dialect do I speak to this
  * grant", and wrong for "which tile does this row appear under", where a
  * OneDrive row must stay out of the Microsoft tile. It also lives in a
@@ -28,8 +28,8 @@ import { GOOGLE_KEYS, OUTLOOK_KEYS } from "@/lib/workspace/reconnect";
 export type WorkspaceFamily = "google" | "microsoft" | "other";
 
 /**
- * Google's four keys, reused verbatim from the reconnect matcher: the Nango
- * era accumulated `google`, `gmail`, `google-mail`, and `google-calendar`,
+ * Google's four keys, reused verbatim from the reconnect matcher: the old
+ * connect flow accumulated `google`, `gmail`, `google-mail`, and `google-calendar`,
  * and a tenant on any of them holds a Google connection.
  */
 export const GOOGLE_FAMILY_KEYS = GOOGLE_KEYS;

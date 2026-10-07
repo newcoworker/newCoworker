@@ -1,8 +1,8 @@
 #!/usr/bin/env tsx
 /**
  * Cancel a ghost calendar booking: delete ONE provider event (Microsoft
- * Graph via the tenant's Nango connection, the same `/v1.0/me/events/{id}`
- * DELETE the production cancel core uses) and drop its
+ * Graph via the tenant's direct workspace connection, the same
+ * `/v1.0/me/events/{id}` DELETE the production cancel core uses) and drop its
  * `calendar_booking_dedupe` ledger row.
  *
  * Why this exists (Truly Insurance, Jul 21 2026): the SMS assistant booked
@@ -28,7 +28,10 @@
  */
 import { loadEnv } from "./_shared.ts";
 import { createClient } from "@supabase/supabase-js";
-import { getNangoClient } from "../src/lib/nango/server.ts";
+import {
+  workspaceProxyForBusiness,
+  workspaceProxyStatusForBusiness
+} from "../src/lib/workspace/proxy.ts";
 
 loadEnv();
 const url = process.env.NEXT_PUBLIC_SUPABASE_URL ?? process.env.SUPABASE_URL ?? "";
@@ -94,7 +97,6 @@ async function cancelGhost(): Promise<void> {
   if (!businessId || !attendeeKey || !startIsoArg) {
     throw new Error("Required: --business <uuid> --attendee <key> --start <ISO> (or --audit)");
   }
-  if (!process.env.NANGO_SECRET_KEY) throw new Error("Missing NANGO_SECRET_KEY");
   const startIso = new Date(startIsoArg).toISOString();
 
   // 1. The ledger row is the source of truth for WHICH event dies: the
@@ -120,34 +122,37 @@ async function cancelGhost(): Promise<void> {
   //    proxy binding checks) and verify the event actually exists.
   const { data: conns, error: connErr } = await db
     .from("workspace_oauth_connections")
-    .select("provider_config_key, connection_id")
+    .select("provider_config_key, connection_id, transport")
     .eq("business_id", businessId);
   if (connErr) throw new Error(`connections read: ${connErr.message}`);
-  const conn = (conns ?? []).find((c) =>
-    /microsoft|outlook/i.test(String(c.provider_config_key))
+  const conn = (conns ?? []).find(
+    (c) =>
+      /microsoft|outlook/i.test(String(c.provider_config_key)) && c.transport === "direct"
   );
   if (!conn) {
     throw new Error(
-      `No Microsoft workspace connection for ${businessId}, found: ${(conns ?? [])
-        .map((c) => c.provider_config_key)
+      `No direct Microsoft workspace connection for ${businessId}, found: ${(conns ?? [])
+        .map((c) => `${c.provider_config_key}/${c.transport}`)
         .join(", ") || "(none)"}`
     );
   }
-  console.log(`  via Nango ${conn.provider_config_key} / ${String(conn.connection_id).slice(-6)}`);
+  console.log(`  via ${conn.provider_config_key} / ${String(conn.connection_id).slice(-6)}`);
 
-  const nango = getNangoClient();
+  const link = {
+    providerConfigKey: String(conn.provider_config_key),
+    connectionId: String(conn.connection_id)
+  };
   const eventPath = `/v1.0/me/events/${encodeURIComponent(row.event_id)}`;
-  const got = await nango.proxy({
+  const got = await workspaceProxyStatusForBusiness(businessId, link, {
     method: "GET",
     endpoint: `${eventPath}?$select=subject,start,end,attendees,isCancelled`,
-    providerConfigKey: String(conn.provider_config_key),
-    connectionId: String(conn.connection_id),
     // Graph otherwise reports start.dateTime as naive local time in the
     // event's own (named) timezone, which cannot be compared to the ledger
     // instant without a zone conversion, force UTC so the start guard
     // below ALWAYS runs (Bugbot Medium on PR #814).
     headers: { Prefer: 'outlook.timezone="UTC"' }
   });
+  if (!got) throw new Error("No usable Microsoft connection for this event");
   const ev = got.data as {
     subject?: string;
     start?: { dateTime?: string; timeZone?: string };
@@ -187,11 +192,9 @@ async function cancelGhost(): Promise<void> {
 
   // 3. Delete the provider event (Graph emails the attendee ONE
   //    cancellation, they hold this invite), then the ledger row.
-  await nango.proxy({
+  await workspaceProxyForBusiness(businessId, link, {
     method: "DELETE",
-    endpoint: eventPath,
-    providerConfigKey: String(conn.provider_config_key),
-    connectionId: String(conn.connection_id)
+    endpoint: eventPath
   });
   console.log("\nProvider event deleted.");
 

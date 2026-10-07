@@ -278,7 +278,7 @@ if (finalStatus === "queued" || finalStatus === "running") {
 }
 
 // Owner-mailbox sends log `source: "owner_mailbox"` with from_email set to
-// the PROVIDER label (the Nango send API doesn't echo the address back),
+// the PROVIDER label (the provider send API doesn't echo the address back),
 // that source value, not the from address, is the proof the send went
 // through the connected mailbox rather than the platform Resend path.
 const { data: emailRows } = await db

@@ -19,7 +19,8 @@ const UUID_PATTERN =
 
 /**
  * Workspace keys that are calendar connections when the granted scope is
- * unknown (Nango rows store a null scope). Mail-only keys are not.
+ * unknown (a leftover nango row, and any row that never recorded a grant,
+ * stores a null scope). Mail-only keys are not.
  */
 const CALENDAR_KEYS_WHEN_SCOPE_UNKNOWN = new Set([
   "google",

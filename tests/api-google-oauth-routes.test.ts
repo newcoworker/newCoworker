@@ -27,8 +27,8 @@ vi.mock("@/lib/db/workspace-oauth-connections", () => ({
   flipWorkspaceConnectionToDirect: vi.fn(),
   deleteWorkspaceOAuthConnection: vi.fn()
 }));
-vi.mock("@/lib/nango/connection-cap", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/lib/nango/connection-cap")>()),
+vi.mock("@/lib/workspace/connection-cap", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/workspace/connection-cap")>()),
   resolveWorkspaceConnectionCapState: vi.fn(),
   assertWorkspaceConnectionAllowed: vi.fn(),
   settleWorkspaceConnectionInsert: vi.fn()
@@ -39,7 +39,7 @@ vi.mock("@/lib/google/oauth", async (importOriginal) => ({
   fetchGoogleIdentity: vi.fn(),
   revokeGoogleToken: vi.fn()
 }));
-vi.mock("@/lib/nango/account-identity", () => ({
+vi.mock("@/lib/workspace/account-identity", () => ({
   fetchWorkspaceAccountIdentity: vi.fn()
 }));
 
@@ -57,14 +57,14 @@ import {
   resolveWorkspaceConnectionCapState,
   settleWorkspaceConnectionInsert,
   WorkspaceConnectionCapError
-} from "@/lib/nango/connection-cap";
+} from "@/lib/workspace/connection-cap";
 import {
   createGoogleOAuthState,
   exchangeGoogleAuthCode,
   fetchGoogleIdentity,
   revokeGoogleToken
 } from "@/lib/google/oauth";
-import { fetchWorkspaceAccountIdentity } from "@/lib/nango/account-identity";
+import { fetchWorkspaceAccountIdentity } from "@/lib/workspace/account-identity";
 import { findReconnectTarget, GOOGLE_KEYS } from "@/lib/workspace/reconnect";
 import type { WorkspaceOAuthConnectionRow } from "@/lib/db/workspace-oauth-connections";
 

@@ -157,17 +157,18 @@ with a verification step in hand.
 
 ### OAuth client inventory
 
-One client serves three consumers, which is the main hazard when editing it:
-Supabase Auth "Log in with Google", our first-party workspace OAuth, and (until
-its rows finish migrating) the Nango broker. A careless edit breaks **site
-login**, not just integrations.
+One client serves two consumers, which is the main hazard when editing it:
+Supabase Auth "Log in with Google" and our first-party workspace OAuth. The
+old broker was a third consumer until its Google integration was deleted on
+2026-08-13, and the product stopped calling it entirely in Oct 2026. A
+careless edit breaks **site login**, not just integrations.
 
 | Field | Value |
 | --- | --- |
 | Client | `354099628168-j492f9g632aaoa6p851gojcq5g4rhu58.apps.googleusercontent.com`, created Apr 2 2026 |
-| Authorized redirect URIs | `https://www.newcoworker.com/api/auth/callback/google` (first-party), `https://api.nango.dev/oauth/callback` (broker), `https://glwmorjxzkzpcfffwvkk.supabase.co/auth/v1/callback` (Supabase sign-in) |
+| Authorized redirect URIs | first-party `/api/auth/callback/google`, Supabase Auth `/auth/v1/callback`, and the retired broker callback `https://api.nango.dev/oauth/callback` (leave it until the June 2027 recert; the product does not call that host) |
 | Authorized JavaScript origins | none |
-| Client secret | Not viewable in the console ("Viewing and downloading client secrets is no longer available"). The value is held in Vercel, in the Supabase Auth Google provider config, and in the Nango integration config. |
+| Client secret | Not viewable in the console ("Viewing and downloading client secrets is no longer available"). The value is held in Vercel and in the Supabase Auth Google provider config. |
 
 **Authorized domains are DERIVED from the redirect URI list**, which the console
 states explicitly. That is what makes the two cases different:
@@ -176,8 +177,8 @@ states explicitly. That is what makes the two cases different:
   is safe. This is how the first-party callback shipped with no console change.
 - **Removing** `https://api.nango.dev/oauth/callback` drops `nango.dev` out of
   authorized domains, which IS a consent-screen change. Do it inside a
-  recertification window, when a re-review costs nothing extra, rather than
-  opportunistically after the last Google row goes direct.
+  recertification window, when a re-review costs nothing extra. The product
+  no longer calls that host. Do not remove the URI outside that window.
 
 **Rotating the secret** is supported without downtime: add a second secret, set
 it everywhere it is consumed (Vercel AND the Supabase Auth provider config),

@@ -397,7 +397,7 @@ const scheduleTriggerSchema = z
   });
 
 /**
- * Inbound-email trigger: poll the owner's connected mailbox (the same Nango
+ * Inbound-email trigger: poll the owner's connected mailbox (the same
  * connections the send_email "From" dropdown offers) and match conditions
  * over subject + body (`from_matches` tests the sender address).
  */
@@ -896,7 +896,7 @@ const nonBranchStepMembers = [
     fields: z.array(extractFieldSchema).min(1).max(MAX_EXTRACT_FIELDS),
     when: whenSchema.optional()
   }),
-  // Read a recent message from a connected mailbox (the same Nango Gmail/Outlook
+  // Read a recent message from a connected mailbox (the same Gmail/Outlook
   // connections the email trigger + send_email "From" dropdown use) and run the
   // SAME Gemini extraction over it as extract_text; for pulling lead details out
   // of an alert email mid-flow (e.g. HomeLight's "Client Details" email as a
@@ -1119,7 +1119,7 @@ const nonBranchStepMembers = [
   }),
   // Organize the triggering email (or a templated message id): apply labels,
   // move to a folder, archive, and/or mark read/unread. Connected mailbox
-  // writes go through Nango (Gmail modify / Graph move); AI-mailbox writes
+  // writes go through the workspace connection (Gmail modify / Graph move); AI-mailbox writes
   // update email_log. Pair with classify → branch for inbox triage.
   z
     .object({
@@ -3193,7 +3193,7 @@ export function validateDefinitionSemantics(def: AiFlowDefinition): string[] {
       }
     }
 
-    // The owner-mailbox send path is plain text (Nango Gmail/Outlook);
+    // The owner-mailbox send path is plain text (connected Gmail/Outlook);
     // attachments (screenshot or document) only exist on the AI coworker's
     // own Resend path.
     if (

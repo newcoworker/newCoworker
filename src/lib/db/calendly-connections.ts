@@ -1,7 +1,7 @@
 /**
  * Per-business direct Calendly connections (`calendly_connections`).
  *
- * The zero-setup alternative to the Nango OAuth path: rows hold a Calendly
+ * The zero-setup Calendly path: rows hold a Calendly
  * Personal Access Token (encrypted at rest via `@/lib/integrations/secrets`,
  * same crypto as vagaro_connections) plus the connected account's identity
  * captured at verify time.

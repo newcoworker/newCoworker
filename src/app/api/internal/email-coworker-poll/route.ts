@@ -2,8 +2,8 @@
  * Internal endpoint that runs one email coworker pass.
  *
  * Kicked ~1/min by the ai-flow-worker Edge Function's cron tick, alongside
- * the AiFlow email/calendar trigger polls, for the same reason: the Nango
- * client and connection verification live in this Next.js runtime, not in
+ * the AiFlow email/calendar trigger polls, for the same reason: mailbox
+ * tokens and connection verification live in this Next.js runtime, not in
  * the worker. A pass is a cheap no-op for every business that owns no
  * active email thread.
  *

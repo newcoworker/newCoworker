@@ -31,7 +31,7 @@ a value at one end of a seam, consumed it at the other, and wrote a test that
 
 The mirror image, found Aug 10 2026 in `tests/email-organize.test.ts`: a
 fixture that emits what the producer **cannot**. 17 mocks resolved
-`{ status: 403 }` from the Nango proxy, which rejects on any non-2xx, so all
+`{ status: 403 }` from the workspace proxy, which rejects on any non-2xx, so all
 ~14 `res.status >= 400` branches in `src/lib/email/organize.ts` were dead code
 and every assertion on them was vacuous. Same tell as the cases above (green,
 specific, realistic) and coverage read 100% because the branches ran under the

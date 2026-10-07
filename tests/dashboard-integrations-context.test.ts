@@ -350,8 +350,9 @@ describe("computeIntegrationStatuses", () => {
   });
 
   it("counts a nango-transport Outlook row on the Microsoft 365 tile", () => {
-    // provider key `outlook` is Microsoft on either transport. The remaining
-    // production Nango mailbox has to stay visible here, disconnect included.
+    // provider key `outlook` is Microsoft on either transport. A leftover
+    // nango row stays visible here so the owner can Remove it. It is not a
+    // working mailbox.
     const s = computeIntegrationStatuses(
       baseCtx({
         workspaceConnections: [

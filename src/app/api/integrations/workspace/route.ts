@@ -10,7 +10,6 @@ import {
   connectionInUseMessage,
   flowsReferencingWorkspaceConnection
 } from "@/lib/ai-flows/mailbox-steps";
-import { getNangoClient } from "@/lib/nango/server";
 import { revokeGoogleToken } from "@/lib/google/oauth";
 import { providerFromKey } from "@/lib/voice-tools/connections";
 import { logger } from "@/lib/logger";
@@ -80,20 +79,9 @@ export async function DELETE(request: Request) {
       return errorResponse("CONFLICT", connectionInUseMessage(referencingFlows), 409);
     }
 
-    // Only a Nango row has anything on Nango's side to revoke. A direct row's
-    // connection_id is a synthetic `direct:<uuid>` that Nango has never heard
-    // of, so calling deleteConnection with it fails and would 500 every single
-    // direct disconnect.
-    if (row.transport === "nango" && process.env.NANGO_SECRET_KEY) {
-      try {
-        const nango = getNangoClient();
-        await nango.deleteConnection(row.provider_config_key, row.connection_id);
-      } catch (err) {
-        console.error("deleteConnection failed:", err);
-        return errorResponse("INTERNAL_SERVER_ERROR", "Could not revoke connection with provider");
-      }
-    }
-
+    // A stray nango-transport row has nothing to revoke remotely. Deleting
+    // the database row is the whole Remove path.
+    //
     // A direct row's tokens have to be read BEFORE the row goes away, because
     // deleting the row deletes the only copy of the ciphertext. Google publishes
     // a scoped revoke endpoint, so for Google "disconnected" can mean revoked
@@ -113,12 +101,11 @@ export async function DELETE(request: Request) {
       return errorResponse("NOT_FOUND", "Connection not found");
     }
 
-    // Revoke AFTER the row is gone, never before, matching the snapshot-then-
-    // delete-then-revoke ordering in src/lib/nango/cleanup.ts: a failed delete
-    // must leave the tenant fully intact rather than holding a row whose grant
-    // we already killed. Best-effort by design, so a Google outage cannot stop
-    // an owner from disconnecting. Revoking the refresh token kills the whole
-    // grant, access token included.
+    // Revoke AFTER the row is gone, never before: a failed delete must leave
+    // the tenant fully intact rather than holding a row whose grant we already
+    // killed. Best-effort by design, so a Google outage cannot stop an owner
+    // from disconnecting. Revoking the refresh token kills the whole grant,
+    // access token included.
     if (revocable) {
       const revoked = await revokeGoogleToken(revocable.refreshToken);
       if (!revoked) {

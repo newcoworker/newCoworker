@@ -15,7 +15,7 @@ import {
   resolveWorkspaceConnectionCapState,
   workspaceConnectionCapMessage,
   WorkspaceConnectionCapError
-} from "@/lib/nango/connection-cap";
+} from "@/lib/workspace/connection-cap";
 import {
   buildMicrosoftAuthorizeUrl,
   createMicrosoftOAuthState,
@@ -61,13 +61,12 @@ export async function GET(request: Request) {
     // result is the worst ordering: they granted access we then threw away. So
     // refuse early WHEN WE CAN.
     //
-    // We cannot always. Reconnecting a row that is already a seat consumes
-    // none (the callback updates that row in place), and which account they
-    // will pick is unknowable until after consent. Refusing every at-cap
-    // owner would block the single most important case this whole migration
-    // depends on: a Starter tenant whose cap is 1, already holding one Nango
-    // Outlook row, trying to move it to first-party. They would be
-    // permanently stuck on Nango.
+    // We cannot always. A reconnect consumes no seat (the callback updates the
+    // existing row in place), and which account they will pick is unknowable
+    // until after consent. Refusing every at-cap owner would block the single
+    // most important case: a Starter tenant whose cap is 1, already holding
+    // one leftover nango Outlook row, trying to replace it with a first-party
+    // grant. Refusing here would leave that dead row occupying the only seat.
     //
     // An inactive row is not a seat, so reviving it is a new connection.
     // Counting it here would send an at-cap owner through consent only to

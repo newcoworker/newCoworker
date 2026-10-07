@@ -67,7 +67,7 @@ export type McpToolAnnotations = {
  *
  * Deliberately NOT derived from the tool name, for the same reason. A prefix
  * heuristic gets wrong exactly the cases that matter: `calendar_find_slots` is
- * read-only but reaches Vagaro/Nango/Calendly/CalDAV, and `create_contact`
+ * read-only but reaches Vagaro, the workspace calendar, Calendly, and CalDAV, and `create_contact`
  * looks like the most innocuous write in the set.
  */
 export const TOOL_BEHAVIOR = {

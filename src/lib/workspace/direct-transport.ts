@@ -1,35 +1,28 @@
 /**
  * The direct (first-party OAuth) half of the workspace proxy.
  *
- * Given a base URL, a bearer token, and the same request shape the Nango
- * branch takes, this calls the provider itself. It is provider-agnostic: the
- * Microsoft client supplies `https://graph.microsoft.com`, and a later
- * Google-direct rollout supplies `https://www.googleapis.com` without touching
- * this file.
+ * Given a base URL, a bearer token, and the workspace request shape, this
+ * calls the provider itself. It is provider-agnostic: the Microsoft client
+ * supplies `https://graph.microsoft.com` and the Google client supplies
+ * `https://www.googleapis.com`.
  *
- * IT MUST BE BEHAVIORALLY INDISTINGUISHABLE FROM `nango.proxy()`, because the
- * ~58 call sites are shared and cannot tell which transport served them. Four
- * details that are easy to get subtly wrong, all taken from what Nango's axios
- * client actually does:
+ * Callers cannot tell which provider served them. Four details are easy to
+ * get subtly wrong, carried over from the old broker's HTTP client:
  *
  * 1. QUERY MERGING. Params are merged onto the endpoint with
  *    `URL.searchParams.set`, so an endpoint that ALREADY carries a query
- *    string keeps it. Several callers build their own (`?$select=...`) and
- *    then pass `params` too.
- * 2. HEADERS ARRIVE BARE. Nango transmits custom headers as `Nango-Proxy-<k>`
- *    and its server strips the prefix before forwarding. Here there is no
- *    middleman, so `Prefer: outlook.timezone="UTC"` must be sent as-is.
+ *    string keeps it, matching the previous client. Several callers build
+ *    their own (`?$select=...`) and then pass `params` too.
+ * 2. HEADERS ARRIVE BARE. There is no middleman, so
+ *    `Prefer: outlook.timezone="UTC"` must be sent as-is.
  * 3. `data: {}` STILL SENDS A BODY. axios serializes an empty object to `{}`;
  *    treating it as "no body" makes Graph reject the call.
  * 4. AN EMPTY 204 BODY IS `""`, NOT `null`. That is axios's default
  *    `transformResponse`, and Graph 204s on event delete.
  *
- * Deliberately built on `fetch`, not axios. axios is only a devDependency in
- * this repo (it reaches production transitively through `@nangohq/node`), and
- * being able to drop `@nangohq/node` entirely is the point of the exercise. So
- * the error thrown here is duck-compatible with the axios shape rather than an
- * actual AxiosError: `proxyErrorResponse` in ./proxy.ts reads `.response.status`
- * and `.response.data`, which is exactly what this provides.
+ * Deliberately built on `fetch`. The error thrown here carries
+ * `.response.status` and `.response.data`, which is what
+ * `directErrorResponse` in ./proxy.ts reads.
  */
 
 import type { WorkspaceProxyResponse } from "./types";
@@ -47,7 +40,8 @@ export type DirectRequestSpec = {
 };
 
 /**
- * A non-2xx provider response, thrown to match the Nango branch.
+ * A non-2xx provider response. The proxy throws on those, and this error is
+ * the shape that throw uses.
  *
  * `response` is the axios-shaped payload `proxyErrorResponse` destructures, so
  * `workspaceProxyStatusForBusiness` can turn a 403 back into `{ status, data }`
@@ -87,7 +81,7 @@ function buildUrl(
   params: DirectRequestSpec["params"]
 ): string {
   // `endpoint` may already carry a query string; URL keeps it and
-  // searchParams.set merges on top, matching Nango.
+  // searchParams.set merges on top, matching the previous client.
   const url = new URL(`${baseUrl.replace(/\/+$/, "")}${endpoint}`);
   for (const [key, value] of Object.entries(params ?? {})) {
     url.searchParams.set(key, String(value));
@@ -113,8 +107,8 @@ async function readBody(res: Response): Promise<unknown> {
  * Performs one authenticated provider request.
  *
  * Returns `{ status, data }` on 2xx. Throws `DirectTransportError` on any
- * other status (matching Nango, whose axios client has no `validateStatus`
- * override) and `DirectTransportUnreachable` when no response arrived at all.
+ * other status (a non-2xx is a failure, not a returned body) and
+ * `DirectTransportUnreachable` when no response arrived at all.
  */
 export async function directProviderRequest(
   baseUrl: string,

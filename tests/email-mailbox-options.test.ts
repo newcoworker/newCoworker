@@ -26,14 +26,21 @@ import { listActiveWorkspaceOAuthConnections } from "@/lib/db/workspace-oauth-co
 
 const BIZ = "ABCD1234-1111-4111-8111-111111111111";
 
-function conn(over: Partial<{ id: string; provider_config_key: string; metadata: Record<string, unknown> }>) {
+function conn(
+  over: Partial<{
+    id: string;
+    provider_config_key: string;
+    metadata: Record<string, unknown>;
+    transport: "nango" | "direct";
+  }>
+) {
   return {
     id: over.id ?? "c1",
     business_id: BIZ,
     provider_config_key: over.provider_config_key ?? "gmail",
     connection_id: "cx",
     metadata: over.metadata ?? {},
-    transport: "nango" as const,
+    transport: over.transport ?? ("direct" as const),
     is_active: true,
     oauth_scope: null,
     needs_reauth: false,
@@ -100,6 +107,22 @@ describe("listSendFromOptions", () => {
       { id: "g1", label: "Gmail: amy@gmail.com", email: "amy@gmail.com" },
       { id: "o1", label: "Outlook", email: null }
     ]);
+  });
+
+  it("omits an ACTIVE nango-transport mailbox from the send-from picker", async () => {
+    vi.mocked(getTenantMailbox).mockResolvedValue(null);
+    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
+      conn({
+        id: "dead",
+        provider_config_key: "outlook",
+        metadata: { provider_account_email: "sam@kypads.com" },
+        transport: "nango"
+      }),
+      conn({ id: "live", provider_config_key: "gmail", metadata: { email: "live@gmail.com" } })
+    ]);
+    const options = await listSendFromOptions(BIZ);
+    expect(options.map((o) => o.id)).toEqual(["", "live"]);
+    expect(options.some((o) => o.email === "sam@kypads.com")).toBe(false);
   });
 
   it("derives the coworker address from the business id when no mailbox is reserved", async () => {

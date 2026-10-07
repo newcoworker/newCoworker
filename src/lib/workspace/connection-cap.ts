@@ -3,12 +3,11 @@
  *
  * Why: the cap is a product tier benefit with a real per-connection cost
  * behind it. Every connected mailbox or calendar consumes email and calendar
- * polling cycles, and connections brokered by Nango (the long tail; Google
- * and Outlook are first-party since Aug 2026) also consume the platform's
- * ACCOUNT-WIDE Nango quota (10 on the free plan). Direct rows count against
- * the cap too, on purpose: exempting them would silently hand lower tiers
- * unlimited mailboxes, a tier regression nobody decided to make. Starter
- * gets 1, Standard 10, Enterprise unlimited, per-deal overridable via
+ * polling cycles. Direct rows count against the cap, and a leftover
+ * `transport = 'nango'` row does too: exempting either would silently hand
+ * lower tiers extra seats. Those nango rows are dead (nothing calls the
+ * broker), so the owner frees the seat by removing the row. Starter gets 1,
+ * Standard 10, Enterprise unlimited, per-deal overridable via
  * `businesses.enterprise_limits.workspaceConnectionsMax` (same patch
  * mechanism as the other enterprise limits).
  *
@@ -20,9 +19,8 @@
  *
  * The gate lives server-side (same pattern as src/lib/residency/tier-gate.ts)
  * so a connect cannot slip past whatever the UI shows. The Google and
- * Microsoft callbacks call `assertWorkspaceConnectionAllowed`. The Nango
- * complete route settles the cap itself after insert. The dashboard no
- * longer mints Nango connect sessions.
+ * Microsoft callbacks call `assertWorkspaceConnectionAllowed`, then
+ * `settleWorkspaceConnectionInsert` after the upsert.
  */
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";

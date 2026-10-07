@@ -122,7 +122,8 @@ justifications are built around this set.
 - CONFIRMED (Jul 27): Supabase-Auth "Log in with Google" (PR #942) uses
   this same client, so sign-in usage is stated in the reply and shown as a
   beat in the video; keep its redirect URI on the client config.
-- Known risk: `nango.dev` sits in authorized domains via the
-  `api.nango.dev` redirect. If reviewers demand Search Console ownership,
-  the fix is Nango's custom callback domain or a Zoom-style direct OAuth
-  migration. Do not do preemptively.
+- Known leftover: `nango.dev` may still sit in authorized domains via the
+  `api.nango.dev` redirect registered on the OAuth client. The product no
+  longer calls that host. Removing the URI is a consent-screen change, so
+  leave it until the June 2027 recertification window. Do not configure the
+  retired broker.

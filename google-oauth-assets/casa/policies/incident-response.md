@@ -16,7 +16,7 @@ fails its first audit.
 The production web application at `https://www.newcoworker.com`, its Supabase
 project (Postgres, Auth, Storage, Edge Functions), the per-tenant VPS fleet,
 the Cloudflare zone, and the third-party integrations that hold customer data
-on our behalf (Nango for Google and Microsoft OAuth tokens, Stripe for
+on our behalf (we hold Google and Microsoft OAuth tokens ourselves, Stripe for
 payments, Telnyx for voice and SMS).
 
 ## 2. Severity levels

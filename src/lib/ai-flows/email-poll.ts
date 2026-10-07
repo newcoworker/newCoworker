@@ -4,7 +4,7 @@
  * Driven by /api/internal/aiflow-email-poll (which the ai-flow-worker's cron
  * tick kicks ~1/min): finds every ENABLED flow whose trigger channel is
  * "email", reads the watched mailbox's recent inbox messages through the same
- * Nango connection the send path uses, evaluates the flow's conditions over
+ * workspace connection the send path uses, evaluates the flow's conditions over
  * subject + body, and enqueues a queued ai_flow_run per match.
  *
  * Exactly-once: the run's dedupe_key is `email:<provider message id>` and

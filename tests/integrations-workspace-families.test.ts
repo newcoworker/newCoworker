@@ -47,9 +47,9 @@ describe("workspaceFamilyOf", () => {
   });
 
   it("files a nango-transport outlook row under Microsoft, same as a direct one", () => {
-    // The tile split looks at provider_config_key only. Transport is how the
-    // proxy reaches the mailbox, so the last production Nango Outlook row
-    // (provider key `outlook`) stays on the Microsoft 365 tile.
+    // The tile split looks at provider_config_key only. A leftover nango
+    // Outlook row stays on the Microsoft 365 tile so the owner can Remove it.
+    // The proxy does not serve that row.
     const row = {
       id: "cbf9816a-0000-4000-8000-000000000001",
       provider_config_key: "outlook",

@@ -1,26 +1,19 @@
 /**
  * The transport dispatcher's DIRECT arm.
  *
- * The Nango arm is covered by tests/nango-workspace.test.ts through the
- * compatibility re-export. What matters here is that a direct row behaves
- * identically from the caller's side: same `null` semantics for "no usable
- * connection", same throw-on-non-2xx, and the same `{status, data}`
- * normalization through the status wrapper.
+ * A direct row keeps the same `null` semantics for "no usable connection",
+ * the same throw-on-non-2xx, and the same `{status, data}` normalization
+ * through the status wrapper. A nango-transport row is covered in
+ * tests/workspace-proxy.test.ts: it returns null and never calls a provider.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mockGetByNangoIds = vi.fn();
-const mockProxy = vi.fn();
-const mockProxyStatus = vi.fn();
 const mockGetMicrosoftAccessToken = vi.fn();
 const mockGetGoogleAccessToken = vi.fn();
 
 vi.mock("@/lib/db/workspace-oauth-connections", () => ({
   getWorkspaceOAuthConnectionByNangoIds: (...a: unknown[]) => mockGetByNangoIds(...a)
-}));
-vi.mock("@/lib/nango/workspace", () => ({
-  nangoProxyForBusiness: (...a: unknown[]) => mockProxy(...a),
-  nangoProxyStatusForBusiness: (...a: unknown[]) => mockProxyStatus(...a)
 }));
 vi.mock("@/lib/microsoft/client", () => ({
   getMicrosoftAccessToken: (...a: unknown[]) => mockGetMicrosoftAccessToken(...a)
@@ -167,16 +160,16 @@ describe("workspaceProxyForBusiness (direct transport)", () => {
     ).rejects.toMatchObject({ response: { status: 404 } });
   });
 
-  it("still routes a NANGO row through Nango", async () => {
-    mockGetByNangoIds.mockResolvedValue(directRow({ transport: "nango", connection_id: "nango-1" }));
-    mockProxy.mockResolvedValue({ status: 200, data: { ok: true } });
+  it("returns null for an ACTIVE nango row instead of calling the provider", async () => {
+    mockGetByNangoIds.mockResolvedValue(
+      directRow({ transport: "nango", connection_id: "nango-1", is_active: true })
+    );
 
-    await workspaceProxyForBusiness("biz", link, { endpoint: "/v1.0/me" });
-
-    // Falls through to the Nango transport untouched, with the caller's own
-    // args: the direct arm must not rewrite the request on its way past.
-    expect(mockProxy).toHaveBeenCalledWith("biz", link, { endpoint: "/v1.0/me" });
+    await expect(
+      workspaceProxyForBusiness("biz", link, { endpoint: "/v1.0/me" })
+    ).resolves.toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
+    expect(mockGetMicrosoftAccessToken).not.toHaveBeenCalled();
   });
 });
 
@@ -273,8 +266,6 @@ describe("workspaceProxyForBusiness (direct transport, Google)", () => {
     expect(url).toBe("https://www.googleapis.com/gmail/v1/users/me/messages");
     expect((init.headers as Record<string, string>).Authorization).toBe("Bearer at-google");
     expect(res).toEqual({ status: 200, data: { messages: [] } });
-    // The Nango arm must not be consulted for a direct row.
-    expect(mockProxy).not.toHaveBeenCalled();
   });
 
   it("keys the token lookup on the connection ROW id, not the business", async () => {
@@ -296,20 +287,18 @@ describe("workspaceProxyForBusiness (direct transport, Google)", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("still routes a Nango-transport google row through Nango", async () => {
-    // The provider key is identical across transports, which is what keeps every
-    // resolver transport-blind. Only the column decides.
+  it("returns null for an ACTIVE nango-transport google row", async () => {
     mockGetByNangoIds.mockResolvedValue(
-      googleRow({ transport: "nango", connection_id: "nango-conn" })
+      googleRow({ transport: "nango", connection_id: "nango-conn", is_active: true })
     );
-    mockProxy.mockResolvedValue({ status: 200, data: { ok: true } });
     const res = await workspaceProxyForBusiness(
       "biz",
       { connectionId: "nango-conn", providerConfigKey: "google" },
       { endpoint: "/gmail/v1/users/me/profile" }
     );
-    expect(res).toEqual({ status: 200, data: { ok: true } });
+    expect(res).toBeNull();
     expect(mockGetGoogleAccessToken).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("normalizes a Google error response through the status wrapper", async () => {

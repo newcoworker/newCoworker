@@ -47,6 +47,7 @@ import {
   providerFromKey,
   resolveEmailConnection
 } from "@/lib/voice-tools/connections";
+import { isDeadNangoWorkspaceTransport } from "@/lib/workspace/dead-nango";
 import { rememberSentThread } from "@/lib/email-coworker/threads";
 import { processWebhookFlowEvent } from "@/lib/ai-flows/webhook-events";
 import { PROSPECT_OUTREACH_SOURCE } from "@/lib/ai-flows/templates";
@@ -917,7 +918,11 @@ async function outreachMailboxMissing(
     return conn ? null : "no mailbox connected to send from";
   }
   const row = await r.getMailboxConnection(settings.business_id, chosen);
-  if (!row || !isEmailProviderConfigKey(row.provider_config_key)) {
+  if (
+    !row ||
+    !isEmailProviderConfigKey(row.provider_config_key) ||
+    isDeadNangoWorkspaceTransport(row.transport)
+  ) {
     return "the mailbox chosen for outreach is no longer connected";
   }
   return null;
@@ -950,7 +955,11 @@ async function sendThroughConfiguredMailbox(
   // A deleted or reconnected mailbox leaves a stale id. Falling back to the
   // default would send from an address the owner did not choose, so this fails
   // instead and the ledger records why.
-  if (!row || !isEmailProviderConfigKey(row.provider_config_key)) {
+  if (
+    !row ||
+    !isEmailProviderConfigKey(row.provider_config_key) ||
+    isDeadNangoWorkspaceTransport(row.transport)
+  ) {
     return { ok: false, detail: "email_not_connected" };
   }
   return r.sendFromConnection(

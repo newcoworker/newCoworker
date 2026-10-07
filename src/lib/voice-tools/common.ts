@@ -11,7 +11,7 @@ import type { AgentKey } from "@/lib/agent-tools/registry";
  * `ROWBOAT_GATEWAY_TOKEN` bearer that Rowboat uses to call the app from the
  * VPS. Keeping the adapters server-side lets us:
  *
- *   - Keep Nango secrets off the VPS.
+ *   - Keep workspace OAuth tokens off the VPS.
  *   - Share one shape for every voice tool call (auth + log correlation).
  *   - Add rate limits or tenant allowlists in one place later.
  *

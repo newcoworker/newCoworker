@@ -22,7 +22,7 @@ const {
   deleteTelnyxVoiceRouteMock,
   upsertBusinessTelnyxSettingsMock,
   sendOpsDidReleaseFailedEmailMock,
-  revokeNangoConnectionsForBusinessMock
+  deleteWorkspaceConnectionsForBusinessMock
 } = vi.hoisted(() => ({
   updateSubscriptionMock: vi.fn(),
   markRefundUsedMock: vi.fn(),
@@ -36,7 +36,7 @@ const {
   deleteTelnyxVoiceRouteMock: vi.fn(),
   upsertBusinessTelnyxSettingsMock: vi.fn(),
   sendOpsDidReleaseFailedEmailMock: vi.fn(),
-  revokeNangoConnectionsForBusinessMock: vi.fn()
+  deleteWorkspaceConnectionsForBusinessMock: vi.fn()
 }));
 
 vi.mock("@/lib/email/ops-notify", () => ({
@@ -64,8 +64,8 @@ vi.mock("@/lib/db/businesses", () => ({
   updateBusinessStatus: updateBusinessStatusMock
 }));
 
-vi.mock("@/lib/nango/cleanup", () => ({
-  revokeNangoConnectionsForBusiness: revokeNangoConnectionsForBusinessMock
+vi.mock("@/lib/workspace/cleanup", () => ({
+  deleteWorkspaceConnectionsForBusiness: deleteWorkspaceConnectionsForBusinessMock
 }));
 
 // Keep the module's PURE selectors real and only stub the DB write: the
@@ -1182,11 +1182,11 @@ describe("executeLifecyclePlan refund handling", () => {
     expect(hostinger.disableBillingAutoRenewal).toHaveBeenCalledWith("hbs_1");
     expect(hostinger.enableBillingAutoRenewal).toHaveBeenCalledWith("hbs_1");
     expect(updateBusinessStatusMock).toHaveBeenCalledWith("biz_1", "wiped");
-    // The wipe keeps the business row, so this is the only hook that ever
-    // revokes the tenant's Nango workspace connections, and it runs AFTER
-    // the stamp commits, so a failed stamp leaves integrations untouched.
-    expect(revokeNangoConnectionsForBusinessMock).toHaveBeenCalledWith("biz_1");
-    expect(revokeNangoConnectionsForBusinessMock.mock.invocationCallOrder[0]).toBeGreaterThan(
+    // The wipe keeps the business row, so this is the hook that deletes
+    // workspace connection rows, and it runs AFTER the stamp commits, so a
+    // failed stamp leaves integrations untouched.
+    expect(deleteWorkspaceConnectionsForBusinessMock).toHaveBeenCalledWith("biz_1");
+    expect(deleteWorkspaceConnectionsForBusinessMock.mock.invocationCallOrder[0]).toBeGreaterThan(
       updateBusinessStatusMock.mock.invocationCallOrder[0]
     );
     expect(deleteBusinessBackupMock).toHaveBeenCalledWith("biz_1");

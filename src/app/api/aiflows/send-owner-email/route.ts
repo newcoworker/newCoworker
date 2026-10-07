@@ -1,6 +1,6 @@
 /**
  * Internal AiFlow adapter: send a plain-text email from a SPECIFIC connected
- * owner mailbox (workspace_oauth_connections.id → Nango Gmail/Outlook).
+ * owner mailbox (workspace_oauth_connections.id, direct Gmail or Outlook).
  *
  * Called by the ai-flow-worker when a `send_email` step (or a send_sms
  * quiet-hours email fallback) carries `fromConnectionId`, the owner picked

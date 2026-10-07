@@ -12,10 +12,6 @@ vi.mock("@/lib/db/workspace-oauth-connections", () => ({
   getWorkspaceConnectionSecrets: vi.fn()
 }));
 
-vi.mock("@/lib/nango/server", () => ({
-  getNangoClient: vi.fn()
-}));
-
 vi.mock("@/lib/google/oauth", () => ({
   revokeGoogleToken: vi.fn()
 }));
@@ -33,7 +29,6 @@ import {
   getWorkspaceOAuthConnection,
   listActiveWorkspaceOAuthConnections
 } from "@/lib/db/workspace-oauth-connections";
-import { getNangoClient } from "@/lib/nango/server";
 import { revokeGoogleToken } from "@/lib/google/oauth";
 import { getAuthUser, requireBusinessRole } from "@/lib/auth";
 
@@ -78,7 +73,7 @@ describe("api/integrations/workspace", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    process.env = { ...OLD, NANGO_SECRET_KEY: "sec" };
+    process.env = { ...OLD };
     vi.mocked(getAuthUser).mockResolvedValue({
       userId: "u1",
       email: "owner@example.com",
@@ -119,51 +114,15 @@ describe("api/integrations/workspace", () => {
     expect(json.data[0].metadata).toEqual({});
   });
 
-  it("DELETE revokes and removes row", async () => {
-    vi.mocked(getWorkspaceOAuthConnection).mockResolvedValue({
-      id: connectionRowId,
-      business_id: businessId,
-      provider_config_key: "gmail",
-      connection_id: "c1",
-      metadata: {},
-      transport: "nango" as const,
-      is_active: true,
-      oauth_scope: null,
-      needs_reauth: false,
-      last_healthy_at: null,
-      reauth_email_count: 0,
-      reauth_email_last_sent_at: null,
-      created_at: "2026-01-01T00:00:00Z",
-      updated_at: "2026-01-01T00:00:00Z"
-    });
-    const mockDeleteNango = vi.fn().mockResolvedValue(undefined);
-    vi.mocked(getNangoClient).mockReturnValue({ deleteConnection: mockDeleteNango } as never);
-    vi.mocked(deleteWorkspaceOAuthConnection).mockResolvedValue({
-      id: connectionRowId,
-      business_id: businessId,
-      provider_config_key: "gmail",
-      connection_id: "c1",
-      metadata: {},
-      transport: "nango" as const,
-      is_active: true,
-      oauth_scope: null,
-      needs_reauth: false,
-      last_healthy_at: null,
-      reauth_email_count: 0,
-      reauth_email_last_sent_at: null,
-      created_at: "2026-01-01T00:00:00Z",
-      updated_at: "2026-01-01T00:00:00Z"
-    });
+  it("DELETE of an ACTIVE nango row deletes the database row and does not revoke remotely", async () => {
+    vi.mocked(getWorkspaceOAuthConnection).mockResolvedValue(row({ is_active: true }));
+    vi.mocked(deleteWorkspaceOAuthConnection).mockResolvedValue(row({ is_active: true }));
 
-    const res = await DELETE(
-      new Request("http://localhost/api/integrations/workspace", {
-        method: "DELETE",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ businessId, id: connectionRowId })
-      })
-    );
+    const res = await DELETE(deleteRequest());
     expect(res.status).toBe(200);
-    expect(mockDeleteNango).toHaveBeenCalledWith("gmail", "c1");
+    expect(deleteWorkspaceOAuthConnection).toHaveBeenCalledWith(businessId, connectionRowId);
+    expect(revokeGoogleToken).not.toHaveBeenCalled();
+    expect(getWorkspaceConnectionSecrets).not.toHaveBeenCalled();
   });
 
   it("DELETE refuses (409) while flows still reference the connection", async () => {
@@ -199,8 +158,7 @@ describe("api/integrations/workspace", () => {
     const json = await res.json();
     expect(json.error.message).toContain('"Booking confirmation"');
     expect(json.error.message).toContain('"Old outreach" (disabled)');
-    // Fail closed BEFORE any provider revoke or row delete.
-    expect(getNangoClient).not.toHaveBeenCalled();
+    // Fail closed BEFORE any row delete.
     expect(deleteWorkspaceOAuthConnection).not.toHaveBeenCalled();
   });
 
@@ -219,89 +177,7 @@ describe("api/integrations/workspace", () => {
     expect(res.status).toBe(404);
   });
 
-  it("DELETE skips provider revoke when NANGO_SECRET_KEY unset", async () => {
-    delete process.env.NANGO_SECRET_KEY;
-    vi.mocked(getWorkspaceOAuthConnection).mockResolvedValue({
-      id: connectionRowId,
-      business_id: businessId,
-      provider_config_key: "gmail",
-      connection_id: "c1",
-      metadata: {},
-      transport: "nango" as const,
-      is_active: true,
-      oauth_scope: null,
-      needs_reauth: false,
-      last_healthy_at: null,
-      reauth_email_count: 0,
-      reauth_email_last_sent_at: null,
-      created_at: "2026-01-01T00:00:00Z",
-      updated_at: "2026-01-01T00:00:00Z"
-    });
-    vi.mocked(deleteWorkspaceOAuthConnection).mockResolvedValue({
-      id: connectionRowId,
-      business_id: businessId,
-      provider_config_key: "gmail",
-      connection_id: "c1",
-      metadata: {},
-      transport: "nango" as const,
-      is_active: true,
-      oauth_scope: null,
-      needs_reauth: false,
-      last_healthy_at: null,
-      reauth_email_count: 0,
-      reauth_email_last_sent_at: null,
-      created_at: "2026-01-01T00:00:00Z",
-      updated_at: "2026-01-01T00:00:00Z"
-    });
-
-    const res = await DELETE(
-      new Request("http://localhost/api/integrations/workspace", {
-        method: "DELETE",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ businessId, id: connectionRowId })
-      })
-    );
-    expect(res.status).toBe(200);
-    expect(getNangoClient).not.toHaveBeenCalled();
-  });
-
-  it("DELETE returns 500 when provider revoke fails", async () => {
-    vi.mocked(getWorkspaceOAuthConnection).mockResolvedValue({
-      id: connectionRowId,
-      business_id: businessId,
-      provider_config_key: "gmail",
-      connection_id: "c1",
-      metadata: {},
-      transport: "nango" as const,
-      is_active: true,
-      oauth_scope: null,
-      needs_reauth: false,
-      last_healthy_at: null,
-      reauth_email_count: 0,
-      reauth_email_last_sent_at: null,
-      created_at: "2026-01-01T00:00:00Z",
-      updated_at: "2026-01-01T00:00:00Z"
-    });
-    vi.mocked(getNangoClient).mockReturnValue({
-      deleteConnection: vi.fn().mockRejectedValue(new Error("nango down"))
-    } as never);
-
-    const res = await DELETE(
-      new Request("http://localhost/api/integrations/workspace", {
-        method: "DELETE",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ businessId, id: connectionRowId })
-      })
-    );
-    expect(res.status).toBe(500);
-  });
-
-  it("does NOT call Nango when removing a DIRECT row", async () => {
-    // A direct row's connection_id is a synthetic `direct:<uuid>` that Nango
-    // has never seen. Calling deleteConnection with it fails, and before the
-    // transport check that failure returned a 500, wedging every single direct
-    // disconnect. The teardown for a direct row is deleting the ciphertext.
-    process.env.NANGO_SECRET_KEY = "nango-secret";
+  it("removes a DIRECT Outlook row by deleting the ciphertext", async () => {
     vi.mocked(getWorkspaceOAuthConnection).mockResolvedValue({
       id: connectionRowId,
       business_id: businessId,
@@ -320,8 +196,6 @@ describe("api/integrations/workspace", () => {
     } as never);
     vi.mocked(flowsReferencingWorkspaceConnection).mockResolvedValue([]);
     vi.mocked(deleteWorkspaceOAuthConnection).mockResolvedValue({ id: connectionRowId } as never);
-    const deleteNango = vi.fn().mockResolvedValue(undefined);
-    vi.mocked(getNangoClient).mockReturnValue({ deleteConnection: deleteNango } as never);
 
     const res = await DELETE(
       new Request("http://localhost/api/integrations/workspace", {
@@ -332,7 +206,6 @@ describe("api/integrations/workspace", () => {
     );
 
     expect(res.status).toBe(200);
-    expect(deleteNango).not.toHaveBeenCalled();
     expect(deleteWorkspaceOAuthConnection).toHaveBeenCalled();
     // Microsoft publishes no scoped revoke endpoint, so there is nothing to
     // read the ciphertext FOR on an Outlook row.
@@ -368,11 +241,10 @@ describe("api/integrations/workspace", () => {
 
       expect(res.status).toBe(200);
       expect(revokeGoogleToken).toHaveBeenCalledWith("rt");
-      expect(getNangoClient).not.toHaveBeenCalled();
     });
 
     it("revokes AFTER the row is deleted, never before", async () => {
-      // Ordering contract, same as src/lib/nango/cleanup.ts: a failed delete
+      // Ordering contract: a failed delete
       // must leave the tenant intact rather than holding a row whose grant we
       // already killed. The read has to precede the delete, though, because
       // deleting the row destroys the only copy of the ciphertext.
@@ -435,19 +307,18 @@ describe("api/integrations/workspace", () => {
       expect(revokeGoogleToken).not.toHaveBeenCalled();
     });
 
-    it("does not revoke for a Google row still on the Nango transport", async () => {
-      // Nango holds those tokens; deleteConnection above is what revokes them.
-      // We have no ciphertext of our own to present.
+    it("deletes an ACTIVE nango Google row without reading or revoking a token", async () => {
       vi.mocked(getWorkspaceOAuthConnection).mockResolvedValue(
-        row({ provider_config_key: "google", transport: "nango" as const }) as never
+        row({ provider_config_key: "google", transport: "nango", is_active: true }) as never
       );
-      vi.mocked(getNangoClient).mockReturnValue({
-        deleteConnection: vi.fn().mockResolvedValue(undefined)
-      } as never);
+      vi.mocked(deleteWorkspaceOAuthConnection).mockResolvedValue(
+        row({ provider_config_key: "google", transport: "nango", is_active: true }) as never
+      );
 
       const res = await DELETE(deleteRequest());
 
       expect(res.status).toBe(200);
+      expect(deleteWorkspaceOAuthConnection).toHaveBeenCalledWith(businessId, connectionRowId);
       expect(revokeGoogleToken).not.toHaveBeenCalled();
       expect(getWorkspaceConnectionSecrets).not.toHaveBeenCalled();
     });

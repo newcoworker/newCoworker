@@ -1,16 +1,17 @@
 # Outlook integration: Entra app setup and operations
 
 Outlook mail and calendar connect through **our own Microsoft OAuth**, not
-through Nango. This doc carries the Entra app registration, the env contract,
+through a third-party broker. This doc carries the Entra app registration, the env contract,
 the rollout order, and the operational notes. Product behavior lives in code;
 this is the runbook.
 
-The dashboard no longer offers a Nango Connect tile. Google and Microsoft 365
-each have a first-party connect button. An existing nango-transport Outlook
-row still appears on the Microsoft 365 tile
-(`/dashboard/integrations/microsoft`), where the owner can disconnect it or
-reconnect it through Connect Outlook. That reconnect flips the same row to
-direct transport. A bookmark to the old tile
+The dashboard no longer offers a broker connect tile. Google and Microsoft 365
+each have a first-party connect button. A leftover `transport = 'nango'`
+Outlook row still appears on the Microsoft 365 tile
+(`/dashboard/integrations/microsoft`) so the owner can Remove it. Remove
+deletes the database row. It does not call out. Connect Outlook can flip
+that same row to direct transport. The row is not a working mailbox until
+that happens. A bookmark to the old tile
 (`/dashboard/integrations/workspace`) redirects to the integrations hub.
 
 ## Architecture map
@@ -19,9 +20,9 @@ direct transport. A bookmark to the old tile
 | --- | --- |
 | OAuth (state, authorize, exchange, refresh, identity) | `src/lib/microsoft/oauth.ts` |
 | Access-token manager (refresh, single-flight, fence) | `src/lib/microsoft/client.ts` |
-| Direct HTTP transport (the `nango.proxy()` equivalent) | `src/lib/workspace-oauth/direct-transport.ts` |
-| Transport dispatcher (picks nango vs direct per row) | `src/lib/workspace-oauth/proxy.ts` |
-| Connection store (shared with Nango rows) | `src/lib/db/workspace-oauth-connections.ts`, table `workspace_oauth_connections` |
+| Direct HTTP transport | `src/lib/workspace/direct-transport.ts` |
+| Transport dispatcher (a nango row returns null) | `src/lib/workspace/proxy.ts` |
+| Connection store | `src/lib/db/workspace-oauth-connections.ts`, table `workspace_oauth_connections` |
 | Connect / callback routes | `src/app/api/integrations/microsoft/{connect,callback}/route.ts` |
 | Dashboard button | `src/components/dashboard/MicrosoftConnectButton.tsx` |
 
@@ -173,9 +174,9 @@ app routes.
   (AES-256-GCM, `enc:v1:` envelope) and keys the OAuth state HMAC.
 
 **Unset means new Outlook connects are refused.** The connect route reports
-"Outlook is not configured on this server". There is no Nango Connect
-fallback on the dashboard. An existing nango-transport row keeps working
-through the proxy until the owner reconnects it here.
+"Outlook is not configured on this server". There is no broker fallback.
+A leftover nango-transport row does not keep working. The proxy returns
+null for it. The owner Removes it or reconnects through Connect Outlook.
 
 ## Rollout order
 
@@ -186,11 +187,10 @@ through the proxy until the owner reconnects it here.
    dashboard login).
 3. Exercise send, inbox poll, and a calendar booking before inviting anyone
    else.
-4. The product no longer mints Nango connect sessions, so a customer cannot
-   start a new Nango connection from the dashboard. Disabling the `outlook`
-   and `outlook-calendar` integrations in the **Nango dashboard** is still
-   worth doing: it stops a connection being created outside this app.
-5. Existing Nango Outlook tenants migrate themselves: see reconnect below.
+4. The product no longer mints broker connect sessions, and it no longer
+   calls the broker at all. A customer cannot start a broker connection
+   from the dashboard.
+5. A leftover nango Outlook row is dead. Reconnect replaces it: see below.
 
 ## Reconnect is cross-transport, and migrates tenants for free
 
@@ -198,14 +198,13 @@ The callback probes `/v1.0/me` **before** any DB write, so it knows which
 mailbox was connected and can match an existing row by
 `metadata.provider_account_email`, **regardless of transport**.
 
-An owner whose Outlook is still on Nango who clicks Connect Outlook gets their
-existing row flipped to `direct` **in place**: same row `id`, so every AiFlow
-mailbox binding, email trigger, and shared-calendar id survives. Each reconnect
-quietly moves one more tenant off Nango, with no flow breakage and no seat
-consumed.
-
-That is the intended migration path. There is no bulk token export: Nango
-cannot hand over refresh tokens, so every tenant re-consents eventually.
+An owner whose Outlook row is still `transport = 'nango'` who clicks Connect
+Outlook gets that row flipped to `direct` **in place**: same row `id`, so
+every AiFlow mailbox binding, email trigger, and shared-calendar id survives.
+The flip does not call the broker. Production no longer has a live nango
+row (the last one, KYP's sam@ mailbox, was deleted). The code stays
+defensive so a stray row cannot be offered or proxied. There is no migration
+that rewrites those rows.
 
 ## Operational notes
 
