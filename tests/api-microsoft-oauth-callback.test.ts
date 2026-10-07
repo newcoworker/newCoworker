@@ -158,6 +158,7 @@ describe("microsoft callback: a deactivated row reconnects in place", () => {
 
     const res = await CALLBACK(callbackRequest());
 
+    expect(assertWorkspaceConnectionAllowed).toHaveBeenCalledWith(BIZ);
     expect(flipWorkspaceConnectionToDirect).toHaveBeenCalledWith(
       expect.objectContaining({ id: "row-1" })
     );

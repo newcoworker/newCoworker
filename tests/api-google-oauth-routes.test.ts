@@ -55,7 +55,8 @@ import {
 import {
   assertWorkspaceConnectionAllowed,
   resolveWorkspaceConnectionCapState,
-  settleWorkspaceConnectionInsert
+  settleWorkspaceConnectionInsert,
+  WorkspaceConnectionCapError
 } from "@/lib/nango/connection-cap";
 import {
   createGoogleOAuthState,
@@ -181,6 +182,21 @@ describe("google connect route", () => {
     }
   );
 
+  it("refuses at the cap when the only Google row is inactive", async () => {
+    vi.mocked(resolveWorkspaceConnectionCapState).mockResolvedValue({
+      atCap: true,
+      used: 10,
+      max: 10
+    } as never);
+    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
+      nangoRow({ is_active: false })
+    ] as never);
+    const res = await CONNECT(connectRequest());
+    const loc = res.headers.get("location") ?? "";
+    expect(loc).toContain("error=");
+    expect(loc).not.toContain("accounts.google.com");
+  });
+
   it("sends an unauthenticated visitor to login and back", async () => {
     vi.mocked(getAuthUser).mockResolvedValue(null as never);
     const res = await CONNECT(connectRequest());
@@ -211,6 +227,41 @@ describe("google callback route", () => {
     // No seat consumed, so the cap is never asserted on this path.
     expect(assertWorkspaceConnectionAllowed).not.toHaveBeenCalled();
     expect(res.headers.get("location")).toContain("workspace=connected");
+  });
+
+  it("checks the cap before reviving an inactive row, then reuses it", async () => {
+    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
+      nangoRow({ is_active: false })
+    ] as never);
+    vi.mocked(assertWorkspaceConnectionAllowed).mockResolvedValueOnce(undefined as never);
+
+    const res = await CALLBACK(callbackRequest());
+
+    expect(assertWorkspaceConnectionAllowed).toHaveBeenCalledWith(BIZ);
+    expect(flipWorkspaceConnectionToDirect).toHaveBeenCalledWith(
+      expect.objectContaining({ id: ROW_ID })
+    );
+    expect(insertDirectWorkspaceConnection).not.toHaveBeenCalled();
+    expect(revokeGoogleToken).not.toHaveBeenCalled();
+    expect(res.headers.get("location")).toContain("workspace=connected");
+  });
+
+  it("refuses to revive an inactive row at cap and hands the grant back", async () => {
+    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
+      nangoRow({ is_active: false })
+    ] as never);
+    vi.mocked(assertWorkspaceConnectionAllowed).mockRejectedValueOnce(
+      new WorkspaceConnectionCapError({ used: 10, max: 10, atCap: true })
+    );
+
+    const res = await CALLBACK(callbackRequest());
+
+    expect(flipWorkspaceConnectionToDirect).not.toHaveBeenCalled();
+    expect(insertDirectWorkspaceConnection).not.toHaveBeenCalled();
+    expect(revokeGoogleToken).toHaveBeenCalledWith("rt");
+    const loc = res.headers.get("location") ?? "";
+    expect(loc).toContain("error=");
+    expect(loc).not.toContain("workspace=connected");
   });
 
   it("preserves app-owned metadata across the flip", async () => {

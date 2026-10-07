@@ -98,9 +98,10 @@ export async function listWorkspaceOAuthConnections(
  *
  * Dashboard tiles and the connection cap, the send-from picker, the AiFlow
  * From picker, and the flow compiler read this. A row with `is_active =
- * false` stays in the table (reconnect reuses it, and cleanup, admin, and
- * reauth reads still use {@link listWorkspaceOAuthConnections}) but it is
- * not a seat and not a choice. `needs_reauth` stays in this list: the owner
+ * false` stays in the table (reconnect reuses it when a seat is free, and
+ * cleanup, admin, and reauth reads still use
+ * {@link listWorkspaceOAuthConnections}) but it is not a seat and not a
+ * choice. `needs_reauth` stays in this list: the owner
  * still has the account, they just have to reconnect it.
  *
  * Voice-tool resolution and the Bookings busy-calendar checkboxes already

@@ -42,7 +42,8 @@ import {
 import {
   assertWorkspaceConnectionAllowed,
   resolveWorkspaceConnectionCapState,
-  settleWorkspaceConnectionInsert
+  settleWorkspaceConnectionInsert,
+  WorkspaceConnectionCapError
 } from "@/lib/nango/connection-cap";
 import {
   createMicrosoftOAuthState,
@@ -128,9 +129,9 @@ describe("microsoft connect: cap gate before consent", () => {
     );
   });
 
-  it("ALLOWS an at-cap owner through when the only Outlook row is inactive", async () => {
-    // Deactivating a row frees its seat, but reconnect must still find that
-    // row. The early cap refusal looks at the full list, not the active one.
+  it("refuses at cap when the only Outlook row is inactive", async () => {
+    // An inactive row is not a seat. Letting this through would revive it
+    // into an 11th connection. Under the cap, the callback still reuses it.
     vi.mocked(resolveWorkspaceConnectionCapState).mockResolvedValue(AT_CAP);
     vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
       outlookRow({ is_active: false })
@@ -139,9 +140,9 @@ describe("microsoft connect: cap gate before consent", () => {
     const res = await CONNECT(connectRequest());
 
     expect(res.status).toBe(307);
-    expect(res.headers.get("location") ?? "").toContain(
-      "login.microsoftonline.com/common/oauth2/v2.0/authorize"
-    );
+    const loc = res.headers.get("location") ?? "";
+    expect(loc).toContain("error=");
+    expect(loc).not.toContain("login.microsoftonline.com");
   });
 
   it("does not even read the rows when under the cap", async () => {
@@ -231,6 +232,54 @@ describe("microsoft callback: insert race settlement", () => {
     expect(assertWorkspaceConnectionAllowed).not.toHaveBeenCalled();
     expect(settleWorkspaceConnectionInsert).not.toHaveBeenCalled();
     expect(res.headers.get("location") ?? "").toContain("workspace=connected");
+  });
+
+  it("checks the cap before reviving an inactive row, then reuses it", async () => {
+    vi.mocked(fetchMicrosoftIdentity).mockResolvedValue({
+      accountId: "u1",
+      email: "sam@acme.com",
+      displayName: "Sam",
+      aliases: []
+    });
+    vi.mocked(resolveWorkspaceConnectionCapState).mockResolvedValue(UNDER_CAP);
+    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
+      outlookRow({ is_active: false })
+    ]);
+    vi.mocked(flipWorkspaceConnectionToDirect).mockResolvedValue(
+      outlookRow({ transport: "direct", is_active: true }) as never
+    );
+
+    const res = await CALLBACK(callbackRequest());
+
+    expect(assertWorkspaceConnectionAllowed).toHaveBeenCalledWith(BIZ);
+    expect(flipWorkspaceConnectionToDirect).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "row-1" })
+    );
+    expect(insertDirectWorkspaceConnection).not.toHaveBeenCalled();
+    expect(res.headers.get("location") ?? "").toContain("workspace=connected");
+  });
+
+  it("refuses to revive an inactive row when the business is already at cap", async () => {
+    vi.mocked(fetchMicrosoftIdentity).mockResolvedValue({
+      accountId: "u1",
+      email: "sam@acme.com",
+      displayName: "Sam",
+      aliases: []
+    });
+    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
+      outlookRow({ is_active: false })
+    ]);
+    vi.mocked(assertWorkspaceConnectionAllowed).mockRejectedValue(
+      new WorkspaceConnectionCapError(AT_CAP)
+    );
+
+    const res = await CALLBACK(callbackRequest());
+
+    expect(flipWorkspaceConnectionToDirect).not.toHaveBeenCalled();
+    expect(insertDirectWorkspaceConnection).not.toHaveBeenCalled();
+    const loc = res.headers.get("location") ?? "";
+    expect(loc).toContain("error=");
+    expect(loc).not.toContain("workspace=connected");
   });
 
 describe("connecting a SECOND, different Outlook account", () => {

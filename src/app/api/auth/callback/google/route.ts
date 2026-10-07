@@ -25,7 +25,8 @@
  *
  * PROBE BEFORE WRITE, as in the Microsoft callback: the userinfo call happens
  * before any DB write, so by the time anything is written we already know
- * whether this is a reconnect (no new seat) or a genuinely new account. That is
+ * whether this is a reconnect of a live seat (no new seat), a revival of a
+ * deactivated row (a new seat), or a genuinely new account. That is
  * what lets this route skip the tentative-row dance the Nango complete route
  * performs, which exists only because Nango's identity probe needs the row to
  * exist first.
@@ -266,8 +267,21 @@ export async function GET(request: Request) {
     };
 
     if (existing) {
-      // Reconnect: same row id, so every AiFlow binding survives. No cap check,
-      // this consumes no new seat.
+      // Reconnect of a live seat: same row id, so every AiFlow binding
+      // survives, and the cap is not consulted. Reviving a deactivated row
+      // is a new seat (inactive rows are no longer counted), so check first.
+      // A refusal hands the grant back: Google has a revoke endpoint, and
+      // nothing on our side will point at this token.
+      if (existing.is_active === false) {
+        try {
+          await assertWorkspaceConnectionAllowed(verified.businessId);
+        } catch (err) {
+          if (err instanceof WorkspaceConnectionCapError) {
+            await revokeGoogleToken(tokens.refreshToken ?? tokens.accessToken);
+          }
+          throw err;
+        }
+      }
       await flipWorkspaceConnectionToDirect({
         id: existing.id,
         businessId: verified.businessId,
