@@ -14,7 +14,8 @@ import { SALES_MODE_BRAND } from "@/lib/sales-mode/brand";
 import { approvedHqPricingBlock } from "@/lib/sales-mode/pricing";
 import type { SalesModeFacts } from "@/lib/sales-mode/types";
 
-export const SALES_PLAYBOOK_MAX_CHARS = 16_000;
+/** Same ceiling as Soul and Identity in the coworker vault. */
+export const SALES_PLAYBOOK_MAX_CHARS = 32_000;
 
 function clean(value: string | null | undefined): string {
   return (value ?? "").trim();

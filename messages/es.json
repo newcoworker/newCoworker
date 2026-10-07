@@ -3118,6 +3118,8 @@
       "salesModeSave": "Guardar guía",
       "salesModeSaved": "Guardado",
       "salesModeSaveError": "No se pudo guardar el modo de ventas. Inténtalo de nuevo.",
+      "salesModePlaybookCount": "{count} / {max} caracteres",
+      "salesModePlaybookTooLong": "La guía de ventas supera {max} caracteres. Recorta el texto antes de guardar.",
       "emojiIntensityLabel": "Intensidad de emojis",
       "emojiIntensity0": "Ninguno",
       "emojiIntensity1": "Raro",

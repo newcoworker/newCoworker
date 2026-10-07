@@ -3118,6 +3118,8 @@
       "salesModeSave": "Save playbook",
       "salesModeSaved": "Saved",
       "salesModeSaveError": "Could not save sales mode. Try again.",
+      "salesModePlaybookCount": "{count} / {max} characters",
+      "salesModePlaybookTooLong": "Sales playbook exceeds {max} characters. Trim the text before saving.",
       "emojiIntensityLabel": "Emoji intensity",
       "emojiIntensity0": "None",
       "emojiIntensity1": "Rare",
