@@ -16,7 +16,8 @@
  * over-cap-awaiting-consolidation bookkeeping). That complexity exists only
  * because Nango's identity probe needs the row to already exist. We own the
  * whole flow, so by the time anything is written we already know whether this
- * is a reconnect (no new seat) or a genuinely new mailbox.
+ * is a reconnect of a live seat (no new seat), a revival of a deactivated
+ * row (a new seat), or a genuinely new mailbox.
  *
  * It does NOT skip `settleWorkspaceConnectionInsert`. Knowing the account up
  * front removes the consolidation bookkeeping, but not the insert race: the
@@ -216,8 +217,12 @@ export async function GET(request: Request) {
     };
 
     if (existing) {
-      // Reconnect: same row id, so every AiFlow binding survives. No cap check,
-      // this consumes no new seat.
+      // Reconnect of a live seat: same row id, so every AiFlow binding
+      // survives, and the cap is not consulted. Reviving a deactivated row
+      // is a new seat (inactive rows are no longer counted), so check first.
+      if (existing.is_active === false) {
+        await assertWorkspaceConnectionAllowed(verified.businessId);
+      }
       await flipWorkspaceConnectionToDirect({
         id: existing.id,
         businessId: verified.businessId,

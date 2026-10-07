@@ -12,10 +12,11 @@
  * `businesses.enterprise_limits.workspaceConnectionsMax` (same patch
  * mechanism as the other enterprise limits).
  *
- * Grandfathering: the cap gates NEW connects only. Existing rows keep
+ * Grandfathering: the cap gates NEW seats only. Existing active rows keep
  * working (the proxy / email / calendar paths are untouched) and
- * re-completing an EXISTING connection is always allowed, so a tenant
+ * re-completing an already-active connection is always allowed, so a tenant
  * already over a lowered cap is never wedged: they just can't add more.
+ * A deactivated row is not a seat, so turning it back on is a new seat.
  *
  * The gate lives server-side (same pattern as src/lib/residency/tier-gate.ts)
  * so the connect-session and connect-complete routes enforce it regardless
@@ -23,7 +24,7 @@
  */
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
-import { listWorkspaceOAuthConnections } from "@/lib/db/workspace-oauth-connections";
+import { listActiveWorkspaceOAuthConnections } from "@/lib/db/workspace-oauth-connections";
 import { getTierLimits } from "@/lib/plans/limits";
 import type { PlanTier } from "@/lib/plans/tier";
 
@@ -87,7 +88,10 @@ export async function resolveWorkspaceConnectionCapState(
     .maybeSingle();
   if (error) throw new Error(`resolveWorkspaceConnectionCapState: ${error.message}`);
   const row = data as { tier?: string | null; enterprise_limits?: unknown } | null;
-  const rows = await listWorkspaceOAuthConnections(businessId, db);
+  // Inactive rows are not seats. The Google and Microsoft callbacks check
+  // this count before flipping one back on. Reconnecting a row that is
+  // already active does not come through here.
+  const rows = await listActiveWorkspaceOAuthConnections(businessId, db);
   return workspaceConnectionCapState(row?.tier, rows.length, row?.enterprise_limits ?? undefined);
 }
 
@@ -136,7 +140,7 @@ export async function settleWorkspaceConnectionInsert(
     .maybeSingle();
   if (error) throw new Error(`settleWorkspaceConnectionInsert: ${error.message}`);
   const row = data as { tier?: string | null; enterprise_limits?: unknown } | null;
-  const rows = await listWorkspaceOAuthConnections(businessId, db);
+  const rows = await listActiveWorkspaceOAuthConnections(businessId, db);
   const state = workspaceConnectionCapState(row?.tier, rows.length, row?.enterprise_limits ?? undefined);
   if (state.max === null) return { state, evictRowId: null };
 

@@ -8,6 +8,7 @@ import {
   updateWorkspaceConnectionTokens,
   getWorkspaceOAuthConnection,
   getWorkspaceOAuthConnectionByNangoIds,
+  listActiveWorkspaceOAuthConnections,
   listWorkspaceOAuthConnections,
   updateWorkspaceOAuthConnectionLink,
   upsertWorkspaceOAuthConnection
@@ -276,6 +277,27 @@ describe("db/workspace-oauth-connections", () => {
     const db = { ...mockDb(), order: vi.fn().mockResolvedValue({ data: [], error: null }) };
     await listWorkspaceOAuthConnections("biz-1", db as never);
     expect(createSupabaseServiceClient).not.toHaveBeenCalled();
+  });
+
+  it("listActiveWorkspaceOAuthConnections hides is_active false and keeps needs_reauth", async () => {
+    const active = { ...MOCK, id: "live", is_active: true, needs_reauth: false };
+    const reauth = { ...MOCK, id: "reauth", is_active: true, needs_reauth: true };
+    const inactive = { ...MOCK, id: "off", is_active: false, needs_reauth: false };
+    const db = {
+      ...mockDb(),
+      order: vi.fn().mockResolvedValue({
+        data: [active, reauth, inactive],
+        error: null
+      })
+    };
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
+
+    const all = await listWorkspaceOAuthConnections("biz-1");
+    expect(all.map((row) => row.id)).toEqual(["live", "reauth", "off"]);
+
+    const shown = await listActiveWorkspaceOAuthConnections("biz-1", db as never);
+    expect(shown.map((row) => row.id)).toEqual(["live", "reauth"]);
+    expect(createSupabaseServiceClient).toHaveBeenCalledTimes(1);
   });
 });
 

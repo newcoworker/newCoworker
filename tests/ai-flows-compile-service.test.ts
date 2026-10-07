@@ -972,6 +972,22 @@ describe("mailbox bindings (fromConnectionId)", () => {
         updated_at: "2026-07-02T00:00:00Z"
       },
       {
+        id: "ffffffff-ffff-4fff-8fff-ffffffffffff",
+        business_id: BIZ,
+        provider_config_key: "outlook",
+        connection_id: "n-off",
+        metadata: { provider_account_email: "old@example.com" },
+        transport: "direct" as const,
+        is_active: false,
+        oauth_scope: null,
+        needs_reauth: false,
+        last_healthy_at: null,
+        reauth_email_count: 0,
+        reauth_email_last_sent_at: null,
+        created_at: "2026-07-04T00:00:00Z",
+        updated_at: "2026-07-04T00:00:00Z"
+      },
+      {
         id: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
         business_id: BIZ,
         provider_config_key: "zoom",
@@ -1002,6 +1018,9 @@ describe("mailbox bindings (fromConnectionId)", () => {
     expect(userText).toContain("- connectionId: dddddddd-dddd-4ddd-8ddd-dddddddddddd, gmail");
     // Non-email connections never reach the mailbox block.
     expect(userText).not.toContain("eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee");
+    // A deactivated mailbox is not a choice the model may bind.
+    expect(userText).not.toContain("ffffffff-ffff-4fff-8fff-ffffffffffff");
+    expect(userText).not.toContain("old@example.com");
   });
 
   it("compiles without mailboxes when the connections read fails (edit path shows the sentinel)", async () => {

@@ -6,7 +6,7 @@ vi.mock("@/lib/auth", () => ({
 }));
 
 vi.mock("@/lib/db/workspace-oauth-connections", () => ({
-  listWorkspaceOAuthConnections: vi.fn(),
+  listActiveWorkspaceOAuthConnections: vi.fn(),
   getWorkspaceOAuthConnection: vi.fn(),
   deleteWorkspaceOAuthConnection: vi.fn(),
   getWorkspaceConnectionSecrets: vi.fn()
@@ -31,7 +31,7 @@ import {
   deleteWorkspaceOAuthConnection,
   getWorkspaceConnectionSecrets,
   getWorkspaceOAuthConnection,
-  listWorkspaceOAuthConnections
+  listActiveWorkspaceOAuthConnections
 } from "@/lib/db/workspace-oauth-connections";
 import { getNangoClient } from "@/lib/nango/server";
 import { revokeGoogleToken } from "@/lib/google/oauth";
@@ -88,7 +88,7 @@ describe("api/integrations/workspace", () => {
     vi.mocked(flowsReferencingWorkspaceConnection).mockResolvedValue([]);
     vi.mocked(getWorkspaceConnectionSecrets).mockResolvedValue(null);
     vi.mocked(revokeGoogleToken).mockResolvedValue(true);
-    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
+    vi.mocked(listActiveWorkspaceOAuthConnections).mockResolvedValue([
       {
         id: connectionRowId,
         business_id: businessId,

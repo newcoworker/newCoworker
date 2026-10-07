@@ -15,7 +15,7 @@ vi.mock("@/lib/dashboard/active-business", () => ({
 vi.mock("@/lib/supabase/server", () => ({ createSupabaseServiceClient: vi.fn() }));
 
 vi.mock("@/lib/db/workspace-oauth-connections", () => ({
-  listWorkspaceOAuthConnections: vi.fn()
+  listActiveWorkspaceOAuthConnections: vi.fn()
 }));
 vi.mock("@/lib/db/custom-integrations", () => ({ listCustomIntegrations: vi.fn() }));
 vi.mock("@/lib/db/vagaro-connections", () => ({ getPublicVagaroConnection: vi.fn() }));
@@ -44,7 +44,7 @@ import { redirect } from "next/navigation";
 import { getAuthUser } from "@/lib/auth";
 import { resolveActiveBusinessContext } from "@/lib/dashboard/active-business";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
-import { listWorkspaceOAuthConnections } from "@/lib/db/workspace-oauth-connections";
+import { listActiveWorkspaceOAuthConnections } from "@/lib/db/workspace-oauth-connections";
 import { listCustomIntegrations } from "@/lib/db/custom-integrations";
 import { getPublicVagaroConnection } from "@/lib/db/vagaro-connections";
 import { getPublicAcuityConnection } from "@/lib/db/acuity-connections";
@@ -89,7 +89,7 @@ beforeEach(() => {
     accessible: []
   } as never);
   vi.mocked(createSupabaseServiceClient).mockResolvedValue(mockDb([{ id: BIZ }]) as never);
-  vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([]);
+  vi.mocked(listActiveWorkspaceOAuthConnections).mockResolvedValue([]);
   vi.mocked(listCustomIntegrations).mockResolvedValue([]);
   vi.mocked(getPublicVagaroConnection).mockResolvedValue(null);
   vi.mocked(getPublicAcuityConnection).mockResolvedValue(null);
@@ -129,7 +129,7 @@ describe("loadIntegrationsContext", () => {
     expect(ctx.canManageApiKeys).toBe(true);
     // No tier on the row → conservative starter cap (1).
     expect(ctx.workspaceConnectionCap).toEqual({ used: 0, max: 1, atCap: false });
-    expect(listWorkspaceOAuthConnections).toHaveBeenCalledWith(BIZ);
+    expect(listActiveWorkspaceOAuthConnections).toHaveBeenCalledWith(BIZ);
     expect(listCustomIntegrations).toHaveBeenCalledWith(BIZ);
     expect(getPublicVagaroConnection).toHaveBeenCalledWith(BIZ);
     expect(listPublicCalendlyConnections).toHaveBeenCalledWith(BIZ);
@@ -189,7 +189,7 @@ describe("loadIntegrationsContext", () => {
     vi.mocked(createSupabaseServiceClient).mockResolvedValue(
       mockDb([{ id: BIZ, tier: "standard" }]) as never
     );
-    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue(
+    vi.mocked(listActiveWorkspaceOAuthConnections).mockResolvedValue(
       Array.from({ length: 10 }, (_, i) => ({ id: `row-${i}` })) as never
     );
     const ctx = await loadIntegrationsContext("/dashboard/integrations");
@@ -202,9 +202,34 @@ describe("loadIntegrationsContext", () => {
         { id: BIZ, tier: "enterprise", enterprise_limits: { workspaceConnectionsMax: 2 } }
       ]) as never
     );
-    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([{ id: "a" }] as never);
+    vi.mocked(listActiveWorkspaceOAuthConnections).mockResolvedValue([{ id: "a" }] as never);
     const ent = await loadIntegrationsContext("/dashboard/integrations");
     expect(ent.workspaceConnectionCap).toEqual({ used: 1, max: 2, atCap: false });
+  });
+
+  it("lists and counts only active workspace connections", async () => {
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(
+      mockDb([{ id: BIZ, tier: "standard" }]) as never
+    );
+    vi.mocked(listActiveWorkspaceOAuthConnections).mockResolvedValue([
+      {
+        id: "live",
+        provider_config_key: "outlook",
+        is_active: true,
+        needs_reauth: false
+      }
+    ] as never);
+
+    const ctx = await loadIntegrationsContext("/dashboard/integrations/microsoft");
+
+    expect(listActiveWorkspaceOAuthConnections).toHaveBeenCalledWith(BIZ);
+    expect(ctx.workspaceConnections.map((row) => row.id)).toEqual(["live"]);
+    expect(ctx.workspaceConnectionCap).toEqual({ used: 1, max: 10, atCap: false });
+    expect(computeIntegrationStatuses(ctx).microsoft).toEqual({
+      state: "connected",
+      label: "Connected"
+    });
+    expect(computeIntegrationStatuses(ctx).google.state).toBe("disconnected");
   });
 
   it("never loads API key metadata for a manager (no manage_billing)", async () => {
@@ -240,7 +265,7 @@ describe("loadIntegrationsContext", () => {
     expect(ctx.slackConnection).toBeNull();
     expect(ctx.apiKeys).toEqual([]);
     expect(ctx.activeHooks).toEqual([]);
-    expect(listWorkspaceOAuthConnections).not.toHaveBeenCalled();
+    expect(listActiveWorkspaceOAuthConnections).not.toHaveBeenCalled();
   });
 
   it("treats a missing role as no active business", async () => {

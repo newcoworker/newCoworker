@@ -57,7 +57,7 @@ import { validateShareDocumentSteps } from "@/lib/ai-flows/document-steps";
 import { validateMailboxConnectionSteps } from "@/lib/ai-flows/mailbox-steps";
 import { validateBrowseActionSteps } from "@/lib/ai-flows/browse-action-steps";
 import {
-  listWorkspaceOAuthConnections,
+  listActiveWorkspaceOAuthConnections,
   type WorkspaceOAuthConnectionRow
 } from "@/lib/db/workspace-oauth-connections";
 import { recordSystemLog } from "@/lib/db/system-logs";
@@ -199,7 +199,7 @@ async function loadCompileMailboxes(
   try {
     const conns = await fetchConnections(businessId);
     return conns
-      .filter((c) => isEmailProviderConfigKey(c.provider_config_key))
+      .filter((c) => c.is_active === true && isEmailProviderConfigKey(c.provider_config_key))
       .map((c) => {
         const email = connectionEmail(c.metadata);
         return {
@@ -228,7 +228,7 @@ export async function compileAiFlowFromDescription(
   const generate = deps.generate ?? geminiGenerateTextDetailed;
   const fetchDocuments = deps.fetchDocuments ?? listBusinessDocuments;
   const fetchAgents = deps.fetchAgents ?? listBusinessAgents;
-  const fetchConnections = deps.fetchConnections ?? listWorkspaceOAuthConnections;
+  const fetchConnections = deps.fetchConnections ?? listActiveWorkspaceOAuthConnections;
   /* c8 ignore stop */
 
   // Same key resolution as every other Gemini surface (document ingest, the
@@ -502,7 +502,7 @@ export async function editAiFlowDefinition(
   const generate = deps.generate ?? geminiGenerateTextDetailed;
   const fetchDocuments = deps.fetchDocuments ?? listBusinessDocuments;
   const fetchAgents = deps.fetchAgents ?? listBusinessAgents;
-  const fetchConnections = deps.fetchConnections ?? listWorkspaceOAuthConnections;
+  const fetchConnections = deps.fetchConnections ?? listActiveWorkspaceOAuthConnections;
   /* c8 ignore stop */
 
   const apiKey = process.env.GOOGLE_API_KEY ?? process.env.GEMINI_API_KEY ?? "";
