@@ -25,8 +25,9 @@ if (!testKey.startsWith("sk_test_")) {
 process.env.STRIPE_SECRET_KEY = testKey;
 
 import Stripe from "stripe";
+import { STRIPE_API_VERSION } from "@/lib/stripe/api-version";
 
-const stripe = new Stripe(testKey, { apiVersion: "2026-08-26.dahlia" });
+const stripe = new Stripe(testKey, { apiVersion: STRIPE_API_VERSION });
 
 type Rec = { interval: "day" | "week" | "month" | "year"; interval_count?: number };
 

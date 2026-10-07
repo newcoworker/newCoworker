@@ -1,4 +1,5 @@
 import type Stripe from "stripe";
+import { STRIPE_API_VERSION } from "@/lib/stripe/api-version";
 
 /**
  * Shared builders for fake Stripe objects and webhook events.
@@ -227,7 +228,7 @@ export function makeEvent<T>(
     id: `evt_test_${eventSeq}`,
     object: "event",
     type,
-    api_version: "2026-08-26.dahlia",
+    api_version: STRIPE_API_VERSION,
     created: nowSec(),
     livemode: false,
     data: { object },

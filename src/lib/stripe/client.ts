@@ -1,4 +1,5 @@
 import Stripe from "stripe";
+import { STRIPE_API_VERSION } from "@/lib/stripe/api-version";
 import type { BillingPeriod } from "@/lib/plans/tier";
 import { getCommitmentMonths } from "@/lib/plans/tier";
 import { CARRIER_REGISTRATION_FEE_NAME } from "@/lib/plans/carrier-fee";
@@ -14,13 +15,16 @@ import {
 export function getStripe(secretKey?: string): Stripe {
   const key = secretKey ?? process.env.STRIPE_SECRET_KEY;
   if (!key) throw new Error("STRIPE_SECRET_KEY is not configured");
-  return new Stripe(key, { apiVersion: "2026-08-26.dahlia" });
+  return new Stripe(key, { apiVersion: STRIPE_API_VERSION });
 }
 
 export function verifyWebhook(payload: string, signature: string, secret?: string): Stripe.Event {
   const webhookSecret = secret ?? process.env.STRIPE_WEBHOOK_SECRET;
   if (!webhookSecret) throw new Error("STRIPE_WEBHOOK_SECRET is not configured");
   try {
+    // Three arguments on purpose. stripe-node 23 applies Webhook.DEFAULT_TOLERANCE
+    // (300 seconds) when tolerance is omitted. Passing 0 now SKIPS the timestamp
+    // check. A replayed event should still fail, so this call must not pass 0.
     return getStripe().webhooks.constructEvent(payload, signature, webhookSecret);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -690,6 +694,13 @@ export async function resumePrioritySupportSubscription(
  * `off_session`, which is the mandate we need, so we do not set it here (the
  * pinned API version does not accept it on `setup_intent_data` anyway).
  *
+ * API `2026-09-30.endive` removed `payment_method_types` from Checkout Session
+ * create params: passing it returns 400. `allowed_payment_method_types: ["card"]`
+ * is the replacement and still offers only cards. This session saves a payment
+ * method for later off-session pack charges, which need a card, so it must not
+ * fall through to the dashboard's dynamic method list the way membership
+ * Checkout does (those sessions omit the parameter on purpose).
+ *
  * Hosted Checkout rather than Elements: no card form, no Stripe.js, and no new
  * PCI surface in this app, matching every other payment path in the repo.
  */
@@ -724,7 +735,7 @@ export async function createAutoReloadSetupSession(params: {
   const session = await stripe.checkout.sessions.create({
     mode: "setup",
     customer: params.customerId,
-    payment_method_types: ["card"],
+    allowed_payment_method_types: ["card"],
     success_url: params.successUrl,
     cancel_url: params.cancelUrl,
     metadata,
