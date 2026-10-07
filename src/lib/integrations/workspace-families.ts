@@ -2,11 +2,15 @@
  * Which integrations tile a `workspace_oauth_connections` row belongs to.
  *
  * Every workspace connection lives in ONE table and counts against ONE plan
- * cap, but /dashboard/integrations now shows three separate tiles: Google,
- * Microsoft 365, and "Other 3rd Party Connections" (the Nango long tail:
- * Drive, OneDrive, and anything else the Connect UI can broker). This module
- * is the single place that decides which row belongs to which, so the hub
- * tile counts and the detail pages can never disagree about it.
+ * cap. /dashboard/integrations shows two tiles for that table: Google and
+ * Microsoft 365. `other` is everything else (OneDrive, and any leftover
+ * long-tail key). Those rows have no tile. They stay in their own bucket so
+ * they are not listed under Microsoft.
+ *
+ * The split is by provider key, never by transport. An Outlook mailbox is
+ * `outlook` on both the Nango transport and the first-party one, so both
+ * show on the Microsoft 365 tile. Disconnect and reconnect for that row
+ * live on that tile.
  *
  * ## Why this is not `providerFromKey`
  *
@@ -15,8 +19,9 @@
  * Google is Microsoft, so OneDrive and a stray Nango row both come back as
  * "microsoft". That is right for "which API dialect do I speak to this
  * grant", and wrong for "which tile does this row appear under", where a
- * OneDrive row belongs in Other. It also lives in a module that reaches into
- * the database on import. Hence a separate, client-safe, three-way split.
+ * OneDrive row must stay out of the Microsoft tile. It also lives in a
+ * module that reaches into the database on import. Hence a separate,
+ * client-safe, three-way split.
  */
 import { GOOGLE_KEYS, OUTLOOK_KEYS } from "@/lib/workspace/reconnect";
 
@@ -37,8 +42,8 @@ export const GOOGLE_FAMILY_KEYS = GOOGLE_KEYS;
  * "connected" with nothing that can send mail (see the docstring in
  * `@/lib/workspace/reconnect`). That reasoning is about which row a connect
  * may overwrite. Display has the opposite requirement: an `outlook-calendar`
- * row IS a Microsoft connection the owner made, and hiding it in "Other 3rd
- * Party Connections" would strand it somewhere they would never look for it.
+ * row IS a Microsoft connection the owner made, and filing it under `other`
+ * would hide it, because that bucket has no tile.
  */
 export const MICROSOFT_FAMILY_KEYS = [...OUTLOOK_KEYS, "outlook-calendar"] as const;
 

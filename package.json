@@ -48,7 +48,6 @@
   "homepage": "https://github.com/newcoworker/newCoworker#readme",
   "dependencies": {
     "@modelcontextprotocol/server": "^2.3.0",
-    "@nangohq/frontend": "^0.71.12",
     "@nangohq/node": "^0.71.12",
     "@supabase/ssr": "^0.12.7",
     "@supabase/supabase-js": "^2.117.2",

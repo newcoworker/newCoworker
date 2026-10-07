@@ -25,9 +25,9 @@ type Props = {
  * login.microsoftonline.com, so the browser has to follow it. Same shape as
  * the Zoom card's connect action.
  *
- * This sits ABOVE the Nango actions on the workspace card, and both remain
- * usable: Outlook comes through here, while Google, OneDrive and the long tail
- * still go through the Nango Connect UI below.
+ * An owner whose Outlook row is still on the Nango transport uses this same
+ * button. The callback flips that existing row to first-party in place,
+ * keeping the row id every AiFlow mailbox binding references.
  */
 export function MicrosoftConnectButton({ businessId, blocked }: Props) {
   const t = useTranslations("dashboard.integrationsWorkspace");

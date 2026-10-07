@@ -25,14 +25,12 @@ import {
   Megaphone,
   MessageCircle,
   MessagesSquare,
-  Plug,
   Video
 } from "lucide-react";
 
 export type IntegrationSlug =
   | "google"
   | "microsoft"
-  | "workspace"
   | "slack"
   | "telegram"
   | "teams"
@@ -166,16 +164,6 @@ export const INTEGRATIONS: IntegrationDef[] = [
     icon: CalendarDays
   },
   {
-    // Last in the Workspace section on purpose: it is the catch-all for
-    // everything the named tiles above do not cover.
-    slug: "workspace",
-    name: "Other 3rd Party Connections",
-    category: "Workspace",
-    benefit:
-      "Connect OneDrive, 1Password, and the rest of the long tail connections through the Nango Connect flow. Google and Microsoft 365 have their own pages.",
-    icon: Plug
-  },
-  {
     slug: "meta",
     name: "Meta Lead Ads",
     category: "Lead sources",
@@ -236,6 +224,20 @@ export const INTEGRATIONS: IntegrationDef[] = [
 
 export function getIntegration(slug: string): IntegrationDef | null {
   return INTEGRATIONS.find((i) => i.slug === slug) ?? null;
+}
+
+/**
+ * Slugs that used to be tiles. The detail page redirects these to the hub.
+ *
+ * `workspace` was "Other 3rd Party Connections", the Nango Connect entry.
+ * New connections are no longer started from the dashboard. Bookmarks and
+ * old reauth links for that slug land on the hub instead of a 404.
+ */
+const RETIRED_INTEGRATION_SLUGS = ["workspace"] as const;
+
+export function retiredIntegrationHref(slug: string): string | null {
+  if (!(RETIRED_INTEGRATION_SLUGS as readonly string[]).includes(slug)) return null;
+  return "/dashboard/integrations";
 }
 
 /** Tile/status display state for an integration. */

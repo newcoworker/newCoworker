@@ -32,7 +32,8 @@ describe("workspaceFamilyOf", () => {
 
   it("sends the long tail to other, including keys a binary resolver calls Microsoft", () => {
     // providerFromKey (voice-tools) answers "microsoft" for all of these,
-    // because it only has two answers. Display needs a third.
+    // because it only has two answers. The `other` bucket keeps them off
+    // the Microsoft 365 tile. That bucket has no dashboard tile of its own.
     expect(workspaceFamilyOf("onedrive")).toBe("other");
     expect(workspaceFamilyOf("slack")).toBe("other");
     expect(workspaceFamilyOf("zoom")).toBe("other");
@@ -44,10 +45,26 @@ describe("workspaceFamilyOf", () => {
     expect(workspaceFamilyOf("  GOOGLE-Mail ")).toBe("google");
     expect(workspaceFamilyOf("Outlook")).toBe("microsoft");
   });
+
+  it("files a nango-transport outlook row under Microsoft, same as a direct one", () => {
+    // The tile split looks at provider_config_key only. Transport is how the
+    // proxy reaches the mailbox, so the last production Nango Outlook row
+    // (provider key `outlook`) stays on the Microsoft 365 tile.
+    const row = {
+      id: "cbf9816a-0000-4000-8000-000000000001",
+      provider_config_key: "outlook",
+      transport: "nango" as const
+    };
+    const grouped = groupByWorkspaceFamily([row], (r) => r.provider_config_key);
+    expect(grouped.microsoft).toEqual([row]);
+    expect(grouped.google).toEqual([]);
+    expect(grouped.other).toEqual([]);
+    expect(workspaceFamilyOf(row.provider_config_key)).toBe("microsoft");
+  });
 });
 
 describe("groupByWorkspaceFamily", () => {
-  it("splits rows into the three tiles and keeps input order within each", () => {
+  it("splits rows into the three buckets and keeps input order within each", () => {
     const rows = [
       { id: "g1", key: "google" },
       { id: "o1", key: "onedrive" },
