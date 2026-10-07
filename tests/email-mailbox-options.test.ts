@@ -111,7 +111,7 @@ describe("listSendFromOptions", () => {
 
   it("omits an ACTIVE nango-transport mailbox from the send-from picker", async () => {
     vi.mocked(getTenantMailbox).mockResolvedValue(null);
-    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
+    vi.mocked(listActiveWorkspaceOAuthConnections).mockResolvedValue([
       conn({
         id: "dead",
         provider_config_key: "outlook",
