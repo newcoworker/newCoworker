@@ -20,8 +20,10 @@ import { localizedMarketingHref } from "@/lib/i18n/es-routes";
 const VARIANT_CLASSES = {
   /** Filled claw-green: the primary action. */
   primary: "bg-claw-green text-deep-ink hover:bg-claw-green/90",
-  /** Quiet outline: the secondary action beside a primary. */
+  /** Quiet outline: the secondary action beside a primary, on a dark page. */
   secondary: "border border-parchment/20 text-parchment hover:bg-parchment/10",
+  /** Outline for a light page, where parchment text would disappear. */
+  outline: "border border-parchment/40 text-parchment hover:bg-parchment/10",
   /** Filled signal-teal: the highlighted plan's action. */
   accent: "bg-signal-teal text-deep-ink hover:bg-signal-teal/90"
 } as const;

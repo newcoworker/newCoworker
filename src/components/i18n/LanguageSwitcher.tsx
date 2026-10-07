@@ -11,9 +11,11 @@ type Props = {
   /** When true, POST /api/account/locale after change (signed-in dashboard). */
   persist?: boolean;
   className?: string;
+  /** Homepage passes light so the control is readable on parchment. */
+  tone?: "dark" | "light";
 };
 
-export function LanguageSwitcher({ persist = false, className = "" }: Props) {
+export function LanguageSwitcher({ persist = false, className = "", tone = "dark" }: Props) {
   const t = useTranslations("common");
   const locale = useLocale() as AppLocale;
   const router = useRouter();
@@ -74,7 +76,7 @@ export function LanguageSwitcher({ persist = false, className = "" }: Props) {
         value={locale}
         disabled={pending}
         onChange={(e) => void setLocale(e.target.value as AppLocale)}
-        className="rounded-md border border-parchment/15 bg-deep-ink/50 px-2 py-1 text-xs text-parchment/80"
+        className={`rounded-md border px-2 py-1 text-xs ${tone === "light" ? "border-parchment/15 bg-surface-card text-parchment" : "border-parchment/15 bg-deep-ink/50 text-parchment/80"}`}
       >
         <option value="en">{t("english")}</option>
         <option value="es">{t("spanish")}</option>

@@ -8,6 +8,7 @@ import { Menu, X } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import type { ReactNode } from "react";
 import { SignOutButton } from "@/components/auth/SignOutButton";
+import { ThemeToggle } from "@/components/marketing/ThemeToggle";
 
 interface SidebarItem {
   label: string;
@@ -196,14 +197,17 @@ export function Sidebar({ items, userEmail, renderTrailing, brand }: SidebarProp
           })}
         </nav>
 
-        {userEmail && (
-          <div className="border-t border-parchment/10 px-4 pt-3 pb-6">
+        <div className="border-t border-parchment/10 px-4 pt-3 pb-6">
+          <ThemeToggle className="mb-3" />
+          {userEmail && (
+            <>
             <p className="text-xs text-parchment/40 truncate mb-2">{userEmail}</p>
             <SignOutButton className="w-full rounded-lg px-3 py-2 text-xs font-medium text-parchment/60 bg-parchment/5 hover:bg-parchment/10 hover:text-parchment transition-colors text-left border border-parchment/10">
               Sign out
             </SignOutButton>
+            </>
+          )}
           </div>
-        )}
       </aside>
     </>
   );

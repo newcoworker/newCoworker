@@ -48,7 +48,10 @@ export function SiteChatWidget() {
       script.setAttribute("data-key", siteKey);
       // Brand accent (claw-green) for the bubble; the frame itself themes
       // from the tenant's chat_widget_settings.theme.
-      script.setAttribute("data-color", "#1BD96A");
+      script.setAttribute(
+        "data-color",
+        document.documentElement.getAttribute("data-theme") === "dark" ? "#1BD96A" : "#0C7A3A"
+      );
       document.body.appendChild(script);
     }
 

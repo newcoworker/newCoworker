@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { ArrowUpRight } from "lucide-react";
+import { ArrowUpRight, Phone } from "lucide-react";
 import type { ComponentType, ReactNode, SVGProps } from "react";
 import { TrackedCtaLink } from "./TrackedCtaLink";
 
@@ -28,7 +28,7 @@ export function PageHero({
       {glow && (
         <div
           aria-hidden
-          className="pointer-events-none absolute inset-x-0 -top-16 -z-10 h-[26rem] bg-[radial-gradient(60%_60%_at_50%_0%,rgba(27,217,106,0.09),transparent_70%)]"
+          className="pointer-events-none absolute inset-x-0 -top-16 -z-10 h-[26rem] bg-[radial-gradient(60%_60%_at_50%_0%,color-mix(in_srgb,var(--claw-green)_9%,transparent),transparent_70%)]"
         />
       )}
       {eyebrow && (
@@ -45,17 +45,38 @@ export function PageHero({
 
 export type Stat = { value: string; label: string };
 
-export function StatBand({ stats }: { stats: Stat[] }) {
+export function StatBand({
+  stats,
+  tone = "dark",
+  className
+}: {
+  stats: Stat[];
+  /** Light bands use white cards and ink figures. Bright green text disappears on parchment. */
+  tone?: "dark" | "light";
+  className?: string;
+}) {
+  const light = tone === "light";
   return (
-    <section className="mx-auto max-w-6xl px-6 pb-16">
+    <section className={["mx-auto max-w-6xl px-4 pb-16 sm:px-6", className].filter(Boolean).join(" ")}>
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
         {stats.map((s) => (
           <div
             key={s.label}
-            className="rounded-xl border border-parchment/10 bg-parchment/[0.03] px-5 py-6 text-center"
+            className={
+              light
+                ? "rounded-xl border border-parchment/10 bg-surface-card px-4 py-5 text-center sm:px-5 sm:py-6"
+                : "rounded-xl border border-parchment/10 bg-parchment/[0.03] px-5 py-6 text-center"
+            }
           >
-            <p className="text-2xl font-bold text-claw-green sm:text-3xl">{s.value}</p>
-            <p className="mt-2 text-xs leading-snug text-parchment/55 sm:text-sm">{s.label}</p>
+            {light && <div aria-hidden className="mx-auto mb-3 h-1 w-8 rounded-full bg-claw-green" />}
+            <p className={`text-2xl font-bold sm:text-3xl ${light ? "text-parchment" : "text-claw-green"}`}>
+              {s.value}
+            </p>
+            <p
+              className={`mt-2 text-xs leading-snug sm:text-sm ${light ? "text-parchment/65" : "text-parchment/55"}`}
+            >
+              {s.label}
+            </p>
           </div>
         ))}
       </div>
@@ -71,17 +92,36 @@ export type Feature = {
   href?: string;
 };
 
-export function FeatureCard({ feature }: { feature: Feature }) {
+export function FeatureCard({
+  feature,
+  tone = "dark"
+}: {
+  feature: Feature;
+  tone?: "dark" | "light";
+}) {
+  const light = tone === "light";
   const card = (
-    <div className="marketing-reveal h-full rounded-xl border border-parchment/10 bg-parchment/[0.02] p-6 transition-[border-color,background-color,transform,box-shadow] duration-200 hover:border-signal-teal/40 hover:bg-parchment/[0.04] hover:shadow-[0_8px_30px_rgba(0,0,0,0.35)] motion-safe:hover:-translate-y-0.5">
+    <div
+      className={
+        light
+          ? "marketing-reveal h-full rounded-xl border border-parchment/10 bg-surface-card p-6 transition-[border-color,background-color,transform,box-shadow] duration-200 hover:border-parchment/20 hover:shadow-[0_8px_30px_rgba(13,34,53,0.08)] motion-safe:hover:-translate-y-0.5"
+          : "marketing-reveal h-full rounded-xl border border-parchment/10 bg-parchment/[0.02] p-6 transition-[border-color,background-color,transform,box-shadow] duration-200 hover:border-signal-teal/40 hover:bg-parchment/[0.04] hover:shadow-[0_8px_30px_rgba(0,0,0,0.35)] motion-safe:hover:-translate-y-0.5"
+      }
+    >
+      {light && <div aria-hidden className="mb-3 h-1 w-8 rounded-full bg-claw-green" />}
       <div className="mb-2 flex items-center gap-2">
         <feature.Icon className="h-5 w-5 shrink-0 text-claw-green" />
-        <h3 className="font-semibold text-parchment">{feature.title}</h3>
+        <h3 className={`font-semibold ${light ? "text-parchment" : "text-parchment"}`}>{feature.title}</h3>
         {feature.href && (
-          <ArrowUpRight aria-hidden className="ml-auto h-4 w-4 shrink-0 text-parchment/35" />
+          <ArrowUpRight
+            aria-hidden
+            className={`ml-auto h-4 w-4 shrink-0 ${light ? "text-parchment/35" : "text-parchment/35"}`}
+          />
         )}
       </div>
-      <p className="text-sm leading-relaxed text-parchment/50">{feature.description}</p>
+      <p className={`text-sm leading-relaxed ${light ? "text-parchment/65" : "text-parchment/50"}`}>
+        {feature.description}
+      </p>
     </div>
   );
 
@@ -89,7 +129,7 @@ export function FeatureCard({ feature }: { feature: Feature }) {
     return (
       <Link
         href={feature.href}
-        className="block h-full rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-claw-green/60 focus-visible:ring-offset-2 focus-visible:ring-offset-deep-ink"
+        className={`block h-full rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-claw-green/60 focus-visible:ring-offset-2 ${light ? "focus-visible:ring-offset-parchment" : "focus-visible:ring-offset-deep-ink"}`}
       >
         {card}
       </Link>
@@ -101,19 +141,21 @@ export function FeatureCard({ feature }: { feature: Feature }) {
 export function FeatureGrid({
   features,
   columns = 3,
-  centerLastRow = false
+  centerLastRow = false,
+  tone = "dark"
 }: {
   features: Feature[];
   columns?: 2 | 3;
   /** Centers a short final row instead of stranding it bottom-left (the features page turns this on). */
   centerLastRow?: boolean;
+  tone?: "dark" | "light";
 }) {
   if (!centerLastRow) {
     const cols = columns === 3 ? "sm:grid-cols-2 lg:grid-cols-3" : "sm:grid-cols-2";
     return (
       <div className={`grid grid-cols-1 gap-6 ${cols}`}>
         {features.map((f) => (
-          <FeatureCard key={f.title} feature={f} />
+          <FeatureCard key={f.title} feature={f} tone={tone} />
         ))}
       </div>
     );
@@ -141,7 +183,7 @@ export function FeatureGrid({
     <div className={`grid grid-cols-1 gap-6 ${cols}`}>
       {features.map((f, index) => (
         <div key={f.title} className={`sm:col-span-2 ${placement(index)}`.trim()}>
-          <FeatureCard feature={f} />
+          <FeatureCard feature={f} tone={tone} />
         </div>
       ))}
     </div>
@@ -151,20 +193,33 @@ export function FeatureGrid({
 export function SectionHeading({
   eyebrow,
   title,
-  subtitle
+  subtitle,
+  tone = "dark"
 }: {
   eyebrow?: string;
   title: ReactNode;
   subtitle?: ReactNode;
+  tone?: "dark" | "light";
 }) {
+  const light = tone === "light";
   return (
     <div className="mb-10 text-center">
       {eyebrow && (
-        <p className="mb-3 text-xs font-semibold uppercase tracking-[0.22em] text-signal-teal">{eyebrow}</p>
+        <p
+          className={`mb-3 text-xs font-semibold uppercase tracking-[0.22em] ${light ? "text-parchment/60" : "text-signal-teal"}`}
+        >
+          {eyebrow}
+        </p>
       )}
-      <h2 className="font-display text-2xl font-bold text-parchment text-balance sm:text-3xl">{title}</h2>
+      <h2
+        className={`font-display text-2xl font-bold text-balance sm:text-3xl ${light ? "text-parchment" : "text-parchment"}`}
+      >
+        {title}
+      </h2>
       {subtitle && (
-        <p className="mx-auto mt-4 max-w-2xl text-parchment/55">{subtitle}</p>
+        <p className={`mx-auto mt-4 max-w-2xl ${light ? "text-parchment/65" : "text-parchment/55"}`}>
+          {subtitle}
+        </p>
       )}
     </div>
   );
@@ -174,21 +229,61 @@ export function CtaBanner({
   title,
   subtitle,
   ctaLabel = "Get Started",
-  ctaHref = "/onboard"
+  ctaHref = "/onboard",
+  secondaryLabel,
+  secondaryHref,
+  className,
+  tone = "dark"
 }: {
   title: string;
   subtitle?: string;
   ctaLabel?: string;
   ctaHref?: string;
+  /** Optional second action, used by the homepage to keep the demo call. */
+  secondaryLabel?: string;
+  secondaryHref?: string;
+  className?: string;
+  tone?: "dark" | "light";
 }) {
+  const light = tone === "light";
   return (
-    <section className="mx-auto max-w-3xl px-6 pb-24 text-center">
-      <div className="rounded-2xl border border-claw-green/20 bg-claw-green/5 p-10">
-        <h2 className="mb-3 font-display text-2xl font-bold text-parchment">{title}</h2>
-        {subtitle && <p className="mb-8 text-parchment/50">{subtitle}</p>}
-        <TrackedCtaLink href={ctaHref} event="cta_get_started" eventProps={{ source: "banner" }}>
-          {ctaLabel}
-        </TrackedCtaLink>
+    <section className={["mx-auto max-w-3xl px-4 pb-24 text-center sm:px-6", className].filter(Boolean).join(" ")}>
+      <div
+        className={
+          light
+            ? "rounded-2xl border border-parchment/10 bg-surface-card p-6 sm:p-10"
+            : "rounded-2xl border border-claw-green/20 bg-claw-green/5 p-10"
+        }
+      >
+        <h2 className={`mb-3 font-display text-2xl font-bold ${light ? "text-parchment" : "text-parchment"}`}>
+          {title}
+        </h2>
+        {subtitle && (
+          <p className={`mb-8 ${light ? "text-parchment/65" : "text-parchment/50"}`}>{subtitle}</p>
+        )}
+        <div className="flex flex-col items-stretch justify-center gap-3 sm:flex-row sm:items-center">
+          <TrackedCtaLink
+            href={ctaHref}
+            event="cta_get_started"
+            eventProps={{ source: "banner" }}
+            className="w-full text-center sm:w-auto"
+          >
+            {ctaLabel}
+          </TrackedCtaLink>
+          {secondaryLabel && secondaryHref && (
+            <TrackedCtaLink
+              href={secondaryHref}
+              asAnchor
+              variant={light ? "outline" : "secondary"}
+              event="demo_call_click"
+              eventProps={{ source: "banner" }}
+              className="w-full text-center sm:w-auto"
+            >
+              <Phone className="mr-2 inline h-4 w-4 align-text-bottom" aria-hidden />
+              {secondaryLabel}
+            </TrackedCtaLink>
+          )}
+        </div>
       </div>
     </section>
   );
@@ -200,21 +295,41 @@ export type FaqItem = { question: string; answer: ReactNode };
  * Server-rendered accordion via native details/summary, no client JS, and
  * the answers stay in the HTML for SEO.
  */
-export function FaqAccordion({ items }: { items: FaqItem[] }) {
+export function FaqAccordion({
+  items,
+  tone = "dark",
+  columns = 1
+}: {
+  items: FaqItem[];
+  tone?: "dark" | "light";
+  columns?: 1 | 2;
+}) {
+  const light = tone === "light";
   return (
-    <div className="space-y-3">
+    <div className={columns === 2 ? "grid grid-cols-1 items-start gap-3 lg:grid-cols-2" : "space-y-3"}>
       {items.map((item) => (
         <details
           key={item.question}
-          className="group rounded-xl border border-parchment/10 bg-parchment/[0.02] open:border-signal-teal/30"
+          className={
+            light
+              ? "group rounded-xl border border-parchment/10 bg-surface-card open:border-parchment/25"
+              : "group rounded-xl border border-parchment/10 bg-parchment/[0.02] open:border-signal-teal/30"
+          }
         >
-          <summary className="flex cursor-pointer list-none items-center justify-between gap-4 px-5 py-4 text-sm font-semibold text-parchment [&::-webkit-details-marker]:hidden">
+          <summary
+            className={`flex cursor-pointer list-none items-center justify-between gap-4 px-5 py-4 text-left text-sm font-semibold [&::-webkit-details-marker]:hidden ${light ? "text-parchment" : "text-parchment"}`}
+          >
             {item.question}
-            <span aria-hidden className="text-parchment/40 transition-transform group-open:rotate-45">
+            <span
+              aria-hidden
+              className={`transition-transform group-open:rotate-45 ${light ? "text-parchment/40" : "text-parchment/40"}`}
+            >
               +
             </span>
           </summary>
-          <div className="px-5 pb-5 text-sm leading-relaxed text-parchment/60">{item.answer}</div>
+          <div className={`px-5 pb-5 text-sm leading-relaxed ${light ? "text-parchment/70" : "text-parchment/60"}`}>
+            {item.answer}
+          </div>
         </details>
       ))}
     </div>

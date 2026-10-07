@@ -8,6 +8,7 @@ import { useEffect, useRef, useState } from "react";
 import { Menu, X } from "lucide-react";
 import { LanguageSwitcher } from "@/components/i18n/LanguageSwitcher";
 import { CtaLink } from "@/components/marketing/CtaLink";
+import { ThemeToggle } from "@/components/marketing/ThemeToggle";
 import type { AppLocale } from "@/i18n/routing";
 import { localizedMarketingHref } from "@/lib/i18n/es-routes";
 import { getSupabaseBrowserClient } from "@/lib/supabase/browser";
@@ -23,7 +24,8 @@ export const MARKETING_NAV_LINKS: NavLink[] = [
   { href: "/about", labelKey: "about" }
 ];
 
-export function MarketingNav() {
+export function MarketingNav({ tone = "dark" }: { tone?: "dark" | "light" } = {}) {
+  const light = tone === "light";
   const t = useTranslations("marketing.nav");
   const locale = useLocale() as AppLocale;
   const [open, setOpen] = useState(false);
@@ -72,7 +74,7 @@ export function MarketingNav() {
         setOpen(false);
       }
     };
-    const desktop = window.matchMedia("(min-width: 768px)");
+    const desktop = window.matchMedia(light ? "(min-width: 1024px)" : "(min-width: 768px)");
     const onBreakpoint = (e: MediaQueryListEvent) => {
       if (e.matches) setOpen(false);
     };
@@ -87,33 +89,36 @@ export function MarketingNav() {
       desktop.removeEventListener("change", onBreakpoint);
       document.body.style.overflow = prevOverflow;
     };
-  }, [open]);
+  }, [open, light]);
 
   return (
     <header
       ref={headerRef}
-      className="sticky top-0 z-40 border-b border-parchment/10 bg-deep-ink/85 backdrop-blur-md"
+      className={`sticky top-0 z-40 border-b backdrop-blur-md ${light ? "border-parchment/10 bg-deep-ink/90" : "border-parchment/10 bg-deep-ink/85"}`}
     >
       <nav className="mx-auto flex max-w-6xl items-center justify-between gap-3 px-6 py-4">
         <Link href={localizedMarketingHref("/", locale)} className="flex items-center gap-3" onClick={() => setOpen(false)}>
           <Image src="/logo.png" alt={t("brand")} width={34} height={34} className="rounded-full" />
-          <span className="font-display text-lg font-bold tracking-tight text-parchment">{t("brand")}</span>
+          <span className={`font-display text-lg font-bold tracking-tight ${light ? "text-parchment" : "text-parchment"}`}>
+            {t("brand")}
+          </span>
         </Link>
 
-        <div className="hidden items-center gap-7 md:flex">
+        <div className={`hidden items-center gap-5 xl:gap-7 ${light ? "lg:flex" : "md:flex"}`}>
           {MARKETING_NAV_LINKS.map((l) => (
             <Link
               key={l.href}
               href={localizedMarketingHref(l.href, locale)}
-              className="text-sm font-medium text-parchment/65 transition-colors hover:text-parchment"
+              className={`text-sm font-medium transition-colors ${light ? "text-parchment/70 hover:text-parchment" : "text-parchment/65 hover:text-parchment"}`}
             >
               {t(l.labelKey)}
             </Link>
           ))}
         </div>
 
-        <div className="hidden items-center gap-4 md:flex">
-          <LanguageSwitcher />
+        <div className={`hidden items-center gap-3 xl:gap-4 ${light ? "lg:flex" : "md:flex"}`}>
+          <ThemeToggle />
+          <LanguageSwitcher tone={tone} />
           {authed ? (
             <CtaLink href={localizedMarketingHref("/dashboard", locale)} size="md">
               {t("dashboard")}
@@ -122,7 +127,7 @@ export function MarketingNav() {
             <>
               <Link
                 href={localizedMarketingHref("/login", locale)}
-                className="text-sm text-parchment/60 transition-colors hover:text-parchment"
+                className={`text-sm transition-colors ${light ? "text-parchment/70 hover:text-parchment" : "text-parchment/60 hover:text-parchment"}`}
               >
                 {t("signIn")}
               </Link>
@@ -137,23 +142,30 @@ export function MarketingNav() {
           )}
         </div>
 
-        <button
+        <div className={`flex items-center gap-2 ${light ? "lg:hidden" : "md:hidden"}`}>
+          <ThemeToggle />
+          <button
           ref={menuButtonRef}
           type="button"
           aria-label={open ? t("closeMenu") : t("openMenu")}
           aria-expanded={open}
           aria-controls="marketing-mobile-menu"
           onClick={() => setOpen((v) => !v)}
-          className="rounded-lg border border-parchment/15 p-2 text-parchment md:hidden"
+          className="rounded-lg border border-parchment/15 p-2 text-parchment"
         >
           {open ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
         </button>
+        </div>
       </nav>
 
       {open && (
-        <div id="marketing-mobile-menu" className="border-t border-parchment/10 px-6 pb-6 pt-3 md:hidden">
-          <div className="mb-3">
-            <LanguageSwitcher />
+        <div
+          id="marketing-mobile-menu"
+          className={`border-t border-parchment/10 bg-deep-ink px-4 pb-6 pt-3 sm:px-6 ${light ? "lg:hidden" : "md:hidden"}`}
+        >
+          <div className="mb-3 flex items-center gap-3">
+            <LanguageSwitcher tone={tone} />
+            <ThemeToggle />
           </div>
           <div className="flex flex-col gap-1">
             {MARKETING_NAV_LINKS.map((l) => (
@@ -161,7 +173,7 @@ export function MarketingNav() {
                 key={l.href}
                 href={localizedMarketingHref(l.href, locale)}
                 onClick={() => setOpen(false)}
-                className="rounded-lg px-3 py-2.5 text-sm font-medium text-parchment/75 transition-colors hover:bg-parchment/5 hover:text-parchment"
+                className={`rounded-lg px-3 py-2.5 text-sm font-medium transition-colors ${light ? "text-parchment/80 hover:bg-parchment/5 hover:text-parchment" : "text-parchment/75 hover:bg-parchment/5 hover:text-parchment"}`}
               >
                 {t(l.labelKey)}
               </Link>
@@ -180,7 +192,7 @@ export function MarketingNav() {
                 <Link
                   href={localizedMarketingHref("/login", locale)}
                   onClick={() => setOpen(false)}
-                  className="rounded-lg px-3 py-2.5 text-sm font-medium text-parchment/75 transition-colors hover:bg-parchment/5 hover:text-parchment"
+                  className={`rounded-lg px-3 py-2.5 text-sm font-medium transition-colors ${light ? "text-parchment/80 hover:bg-parchment/5 hover:text-parchment" : "text-parchment/75 hover:bg-parchment/5 hover:text-parchment"}`}
                 >
                   {t("signIn")}
                 </Link>

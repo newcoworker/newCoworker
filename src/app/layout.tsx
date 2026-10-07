@@ -9,6 +9,7 @@ import {
   pickMessages
 } from "@/i18n/client-messages";
 import { JsonLd } from "@/components/marketing/JsonLd";
+import { ThemeToggleFallback } from "@/components/marketing/ThemeToggle";
 import "./globals.css";
 import { SITE_URL } from "@/lib/marketing/site-url";
 
@@ -141,8 +142,19 @@ export default async function RootLayout({
   const messages = await getMessages();
 
   return (
-    <html lang={locale} className={`${inter.variable} ${geist.variable}`}>
+    <html
+      lang={locale}
+      data-theme="light"
+      className={`${inter.variable} ${geist.variable}`}
+      suppressHydrationWarning
+    >
       <body>
+        <script
+          dangerouslySetInnerHTML={{
+            __html:
+              "try{var t=localStorage.getItem('ncw-theme');if(t==='dark'||t==='light')document.documentElement.setAttribute('data-theme',t);}catch(e){}"
+          }}
+        />
         {/*
           Only the global client subset (~465 bytes) ships from here. Handing
           this provider the full `messages` catalog would serialize all ~165KB
@@ -157,6 +169,7 @@ export default async function RootLayout({
           <JsonLd data={ORGANIZATION_JSON_LD} />
           <JsonLd data={WEBSITE_JSON_LD} />
           {children}
+          <ThemeToggleFallback />
         </NextIntlClientProvider>
         <Analytics />
         <SpeedInsights />

@@ -2,7 +2,7 @@
  * Homepage SEO metadata (title / meta / OG) vs frozen visible copy.
  *
  * Buyer search terms (AI receptionist, 24/7 answering, booking) belong in
- * metadata only. Visible H1 and body stay "AI employee" / "AI coworker".
+ * metadata only. Visible H1 and body stay coworker / employee copy.
  * Source-level on generateMetadata, matching metadata-brand-suffix.test.ts:
  * the homepage is an async server component, cheaper to read than to render.
  */
@@ -24,15 +24,72 @@ const METADATA_KEYS = [
 ] as const;
 
 const VISIBLE_HOME_KEYS = [
+  "heroEyebrow",
   "heroTitle",
   "heroHighlight",
   "heroSubtitle",
+  "seeItInAction",
+  "callAiNow",
+  "imageAlt",
+  "trustSetup",
+  "trustGuarantee",
+  "trustServer",
+  "chipCall",
+  "chipCallStatus",
+  "chipLead",
+  "chipLeadStatus",
+  "chipInstagram",
+  "chipInstagramStatus",
+  "chipEmail",
+  "chipEmailStatus",
+  "chipBooking",
+  "chipBookingStatus",
+  "industryEyebrow",
+  "outcomesEyebrow",
+  "outcomesTitle",
+  "outcomesSubtitle",
+  "outcomeMissTitle",
+  "outcomeMissBody",
+  "outcomeMissPoints",
+  "outcomeLeadsTitle",
+  "outcomeLeadsBody",
+  "outcomeLeadsPoints",
+  "outcomeDoneTitle",
+  "outcomeDoneBody",
+  "outcomeDonePoints",
+  "outcomeKnowTitle",
+  "outcomeKnowBody",
+  "outcomeKnowPoints",
+  "pricingEyebrow",
+  "pricingTitle",
+  "faqEyebrow",
+  "faqTitle",
+  "faqAll",
+  "faqSoundQ",
+  "faqSoundA",
+  "faqHumanQ",
+  "faqHumanA",
+  "faqBusinessQ",
+  "faqBusinessA",
+  "faqToolsQ",
+  "faqToolsA",
+  "faqNumberQ",
+  "faqNumberA",
+  "faqDataQ",
+  "faqDataA",
   "startFor",
   "seePricing",
   "comparePlans",
   "tryNow",
   "callDemoTitle",
   "callDemoBody",
+  "demoEyebrow",
+  "demoTitle",
+  "demoHighlight",
+  "demoBody",
+  "demoOverlay",
+  "demoCta",
+  "demoPlay",
   "featuresTitle",
   "featuresHighlight",
   "featuresSubtitle",
@@ -51,9 +108,9 @@ const VISIBLE_HOME_KEYS = [
 
 /** sha256 of `key=value` lines for VISIBLE_HOME_KEYS. Bump only with a copy freeze. */
 const FROZEN_VISIBLE_EN =
-  "b200d27bed37ebd85cfde81a8e543c497c11ce6bb21bfab603bcd1833b1daf89";
+  "d35ddfb0ec22520593d338eaf45d0cdaf32509302f2adc92584689500fb2ca32";
 const FROZEN_VISIBLE_ES =
-  "361abf50ea17fe492f2efa8db203da4595eb358f83bb6ed99ffd53bc9a21743d";
+  "861dcaa7904c7e74ad89665080b8f367936ab338d3ec5fb0e2aa5008baf0be20";
 
 type HomeCatalog = Record<string, string>;
 
@@ -91,15 +148,15 @@ describe("homepage generateMetadata wires title and social tags", () => {
 });
 
 describe("homepage visible copy stays frozen", () => {
-  it("keeps the English H1 as the AI employee slogan", () => {
+  it("keeps the English H1 as the clone-your-best-employee line", () => {
     expect(`${enHome.heroTitle} ${enHome.heroHighlight}`).toBe(
-      "Your AI employee that never sleeps"
+      "Imagine cloning your best employee, and putting them to work 24/7."
     );
   });
 
-  it("keeps the Spanish H1 as the matching employee slogan", () => {
+  it("keeps the Spanish H1 as the matching employee line", () => {
     expect(`${esHome.heroTitle} ${esHome.heroHighlight}`).toBe(
-      "Tu empleado de IA que nunca duerme"
+      "Imagina clonar a tu mejor empleado, y ponerlo a trabajar 24/7."
     );
   });
 
