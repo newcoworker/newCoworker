@@ -49,21 +49,31 @@
 
 /* Light mode: translucent navy fills would disappear on a light page.
    Lift them to a pale panel instead. Dark mode keeps the original glass.
-   Full-screen scrims (fixed inset-0) are excluded: those must stay a
-   dimming layer, not a solid cream sheet. */
-:root[data-theme="light"] .bg-deep-ink\/14:not(.fixed.inset-0),
-:root[data-theme="light"] .bg-deep-ink\/20:not(.fixed.inset-0),
-:root[data-theme="light"] .bg-deep-ink\/25:not(.fixed.inset-0),
-:root[data-theme="light"] .bg-deep-ink\/30:not(.fixed.inset-0),
-:root[data-theme="light"] .bg-deep-ink\/40:not(.fixed.inset-0),
-:root[data-theme="light"] .bg-deep-ink\/45:not(.fixed.inset-0),
-:root[data-theme="light"] .bg-deep-ink\/50:not(.fixed.inset-0),
-:root[data-theme="light"] .bg-deep-ink\/60:not(.fixed.inset-0),
-:root[data-theme="light"] .bg-deep-ink\/70:not(.fixed.inset-0),
-:root[data-theme="light"] .bg-deep-ink\/75:not(.fixed.inset-0),
-:root[data-theme="light"] .bg-deep-ink\/80:not(.fixed.inset-0),
-:root[data-theme="light"] .bg-deep-ink\/85:not(.fixed.inset-0) {
+   Full-screen scrims (fixed or absolute inset-0) are excluded: those must
+   stay a dimming layer, not a solid cream sheet. 90% and 95% are included
+   so sticky bars and floating controls are solid too. */
+:root[data-theme="light"] .bg-deep-ink\/14:not(:is(.fixed, .absolute).inset-0),
+:root[data-theme="light"] .bg-deep-ink\/20:not(:is(.fixed, .absolute).inset-0),
+:root[data-theme="light"] .bg-deep-ink\/25:not(:is(.fixed, .absolute).inset-0),
+:root[data-theme="light"] .bg-deep-ink\/30:not(:is(.fixed, .absolute).inset-0),
+:root[data-theme="light"] .bg-deep-ink\/40:not(:is(.fixed, .absolute).inset-0),
+:root[data-theme="light"] .bg-deep-ink\/45:not(:is(.fixed, .absolute).inset-0),
+:root[data-theme="light"] .bg-deep-ink\/50:not(:is(.fixed, .absolute).inset-0),
+:root[data-theme="light"] .bg-deep-ink\/60:not(:is(.fixed, .absolute).inset-0),
+:root[data-theme="light"] .bg-deep-ink\/70:not(:is(.fixed, .absolute).inset-0),
+:root[data-theme="light"] .bg-deep-ink\/75:not(:is(.fixed, .absolute).inset-0),
+:root[data-theme="light"] .bg-deep-ink\/80:not(:is(.fixed, .absolute).inset-0),
+:root[data-theme="light"] .bg-deep-ink\/85:not(:is(.fixed, .absolute).inset-0),
+:root[data-theme="light"] .bg-deep-ink\/90:not(:is(.fixed, .absolute).inset-0),
+:root[data-theme="light"] .bg-deep-ink\/95:not(:is(.fixed, .absolute).inset-0) {
   background-color: #fffcf8;
+}
+
+/* hover:bg-deep-ink/90 is its own class, so the panel rule above does not
+   cover it. Tint the pale panel on hover so the change still shows.
+   Dark mode keeps the original glass hover. */
+:root[data-theme="light"] .hover\:bg-deep-ink\/90:hover {
+  background-color: color-mix(in srgb, var(--parchment) 8%, #fffcf8);
 }
 
 /* Themed cards only. Do not retint Tailwind's bg-white: the intake
@@ -78,18 +88,20 @@
    type color instead, at a softer opacity than the dark shell, so the
    page stays light and the dialog (also a light panel) still separates.
    Dark mode is untouched: those classes stay translucent navy. */
-:root[data-theme="light"] .fixed.inset-0.bg-deep-ink\/14 { background-color: rgb(42 65 84 / 0.1); }
-:root[data-theme="light"] .fixed.inset-0.bg-deep-ink\/20 { background-color: rgb(42 65 84 / 0.12); }
-:root[data-theme="light"] .fixed.inset-0.bg-deep-ink\/25 { background-color: rgb(42 65 84 / 0.15); }
-:root[data-theme="light"] .fixed.inset-0.bg-deep-ink\/30 { background-color: rgb(42 65 84 / 0.18); }
-:root[data-theme="light"] .fixed.inset-0.bg-deep-ink\/40 { background-color: rgb(42 65 84 / 0.22); }
-:root[data-theme="light"] .fixed.inset-0.bg-deep-ink\/45 { background-color: rgb(42 65 84 / 0.24); }
-:root[data-theme="light"] .fixed.inset-0.bg-deep-ink\/50 { background-color: rgb(42 65 84 / 0.28); }
-:root[data-theme="light"] .fixed.inset-0.bg-deep-ink\/60 { background-color: rgb(42 65 84 / 0.32); }
-:root[data-theme="light"] .fixed.inset-0.bg-deep-ink\/70 { background-color: rgb(42 65 84 / 0.4); }
-:root[data-theme="light"] .fixed.inset-0.bg-deep-ink\/75 { background-color: rgb(42 65 84 / 0.42); }
-:root[data-theme="light"] .fixed.inset-0.bg-deep-ink\/80 { background-color: rgb(42 65 84 / 0.45); }
-:root[data-theme="light"] .fixed.inset-0.bg-deep-ink\/85 { background-color: rgb(42 65 84 / 0.48); }
+:root[data-theme="light"] :is(.fixed, .absolute).inset-0.bg-deep-ink\/14 { background-color: rgb(42 65 84 / 0.1); }
+:root[data-theme="light"] :is(.fixed, .absolute).inset-0.bg-deep-ink\/20 { background-color: rgb(42 65 84 / 0.12); }
+:root[data-theme="light"] :is(.fixed, .absolute).inset-0.bg-deep-ink\/25 { background-color: rgb(42 65 84 / 0.15); }
+:root[data-theme="light"] :is(.fixed, .absolute).inset-0.bg-deep-ink\/30 { background-color: rgb(42 65 84 / 0.18); }
+:root[data-theme="light"] :is(.fixed, .absolute).inset-0.bg-deep-ink\/40 { background-color: rgb(42 65 84 / 0.22); }
+:root[data-theme="light"] :is(.fixed, .absolute).inset-0.bg-deep-ink\/45 { background-color: rgb(42 65 84 / 0.24); }
+:root[data-theme="light"] :is(.fixed, .absolute).inset-0.bg-deep-ink\/50 { background-color: rgb(42 65 84 / 0.28); }
+:root[data-theme="light"] :is(.fixed, .absolute).inset-0.bg-deep-ink\/60 { background-color: rgb(42 65 84 / 0.32); }
+:root[data-theme="light"] :is(.fixed, .absolute).inset-0.bg-deep-ink\/70 { background-color: rgb(42 65 84 / 0.4); }
+:root[data-theme="light"] :is(.fixed, .absolute).inset-0.bg-deep-ink\/75 { background-color: rgb(42 65 84 / 0.42); }
+:root[data-theme="light"] :is(.fixed, .absolute).inset-0.bg-deep-ink\/80 { background-color: rgb(42 65 84 / 0.45); }
+:root[data-theme="light"] :is(.fixed, .absolute).inset-0.bg-deep-ink\/85 { background-color: rgb(42 65 84 / 0.48); }
+:root[data-theme="light"] :is(.fixed, .absolute).inset-0.bg-deep-ink\/90 { background-color: rgb(42 65 84 / 0.5); }
+:root[data-theme="light"] :is(.fixed, .absolute).inset-0.bg-deep-ink\/95 { background-color: rgb(42 65 84 / 0.52); }
 
 :root[data-theme="dark"] .bg-surface-card {
   background-color: color-mix(in srgb, var(--parchment) 7%, var(--deep-ink));
