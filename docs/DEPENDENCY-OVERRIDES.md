@@ -37,6 +37,50 @@ pin regresses to a literal.
 | `postcss: $postcss` | PR #217 (Jun 18, 2026, originally `>=8.5.10`; `$name` form Sep 2026) | Moderate parsing advisory; the override dedupes Next.js's nested older copy onto the patched version. Direct pin is `^8.5.26`. | **Live.** Nested copies follow the direct dep (`next`, `@tailwindcss/postcss`, `sanitize-html`, `vite`). |
 | `sharp: $sharp` | PR #812 (Jul 21, 2026; `$name` form Sep 2026) | GHSA-f88m-g3jw-g9cj: libvips advisory. `next` optionally pins a vulnerable range (16.3.4 requires `^0.35.4` for AVIF). Direct pin is `^0.35.4`. | **Live.** Nested copies follow the direct dep. |
 
+## Direct file replacement: `micromatch` (not an override)
+
+Dependabot alerts #72 (root) and #73 (`zapier/`) are GHSA-vfj7-8cjw-p6xm /
+CVE-2026-93687: `braces` <=3.0.3 stack-overflows on a deeply nested pattern,
+and 3.0.3 is the newest release. Do not pin a `braces` version.
+
+`micromatch` 4.0.8 is the only parent in both trees, and it is still the
+latest release. It depends on `braces`. Nothing we can upgrade has dropped
+that edge:
+
+- Root, dev only: `@next/eslint-plugin-next` (via `eslint-config-next`) →
+  `fast-glob@3.3.1` → `micromatch@^4.0.4` → `braces`. `fast-glob` calls
+  `braces` (expand), `scan`, and `makeRe`.
+- `zapier/`, dev only, through `zapier-platform-cli`: `yeoman-environment` →
+  `globby` → `fast-glob@3.3.3` → `micromatch`, and `yeoman-environment` →
+  `which-package-manager` → `micromatch.isMatch`. `yeoman-generator`'s
+  `mem-fs-editor` reaches the same `fast-glob`.
+
+Both package.json files depend on `micromatch` directly at
+`file:overrides/micromatch-picomatch` (the zapier spec is
+`file:../overrides/micromatch-picomatch`). That folder is version 4.0.8, so
+it satisfies those ranges and dedupes. Matching goes through picomatch
+2.3.2 (the `scan` / `makeRe` micromatch 4.0.8 already delegates to; picomatch
+4 returns different `scan().parts` and breaks fast-glob). Expansion goes
+through `brace-expansion` >=5.0.12, which already caps nesting depth.
+
+This is intentionally not an `overrides` entry. A `file:` override,
+including the `$micromatch` form, is re-resolved relative to each parent.
+npm then records a link such as
+`node_modules/fast-glob/overrides/micromatch-picomatch`, which is not on
+disk, and `npm ls` reports the tree invalid. A direct dependency of the
+same version dedupes to one copy. `install-links=true` in the root `.npmrc`
+and in `zapier/.npmrc` packs that copy into `node_modules` instead of
+symlinking it: the zapier package lives outside `overrides/`, and a symlink
+would look for picomatch from the real folder rather than from
+`zapier/node_modules`.
+
+The drop-in test imports the installed package, so knip counts the direct
+pin as used. That test also loads transitive `fast-glob` and checks that
+`braces` cannot be resolved; those two are ignored as unlisted in
+`knip.json` because `fast-glob` stays transitive and `braces` must not be
+installed. Drop the pin, the folder, and both `install-links` lines when
+`fast-glob` or `micromatch` stops depending on `braces`.
+
 ## Rules of thumb
 
 - Prefer an override over waiting on an upstream release only when the
