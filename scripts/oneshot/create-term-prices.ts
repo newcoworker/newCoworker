@@ -27,6 +27,7 @@
  * printed ids in Vercel env + local .env (the script prints the exact lines).
  */
 import Stripe from "stripe";
+import { STRIPE_API_VERSION } from "@/lib/stripe/api-version";
 import { getPeriodPricing, getCommitmentMonths, type BillingPeriod } from "@/lib/plans/tier";
 
 const APPLY = process.argv.includes("--apply");
@@ -57,7 +58,7 @@ async function main(): Promise<void> {
     console.error("STRIPE_SECRET_KEY is not set (source .env first)");
     process.exit(2);
   }
-  const stripe = new Stripe(secret, { apiVersion: "2026-08-26.dahlia" });
+  const stripe = new Stripe(secret, { apiVersion: STRIPE_API_VERSION });
   const isLive = secret.startsWith("sk_live");
   console.log(`[term-prices] mode=${APPLY ? "APPLY" : "dry-run"} stripe=${isLive ? "LIVE" : "test"}`);
 
