@@ -55,6 +55,16 @@ export type ConfigRow = {
    * ran won't have it; normalize with normalizeEmojiIntensity.
    */
   emoji_intensity?: number;
+  /**
+   * Sales mode. Default false. Optional on the type so a row read before
+   * the sales_mode migration still typechecks. Absent means off.
+   */
+  sales_mode_enabled?: boolean;
+  /**
+   * Owner-edited sales playbook. Null or absent means the generated
+   * default for this business.
+   */
+  sales_playbook?: string | null;
   rowboat_project_id?: string | null;
   updated_at: string;
 };
@@ -100,6 +110,9 @@ export async function patchBusinessConfig(
     profile_md?: string;
     website_crawl_report?: WebsiteCrawlReport;
     emoji_intensity?: number;
+    sales_mode_enabled?: boolean;
+    /** Null clears a customized playbook back to the generated default. */
+    sales_playbook?: string | null;
   },
   client?: SupabaseClient
 ): Promise<void> {
@@ -120,7 +133,7 @@ export async function patchBusinessConfig(
     );
   if (insertError) throw new Error(`patchBusinessConfig(ensure): ${insertError.message}`);
 
-  const updatePayload: Record<string, string | number | WebsiteCrawlReport> = {
+  const updatePayload: Record<string, string | number | boolean | null | WebsiteCrawlReport> = {
     updated_at: new Date().toISOString()
   };
   if (patch.soul_md !== undefined) updatePayload.soul_md = patch.soul_md;
@@ -139,6 +152,12 @@ export async function patchBusinessConfig(
   }
   if (patch.emoji_intensity !== undefined) {
     updatePayload.emoji_intensity = patch.emoji_intensity;
+  }
+  if (patch.sales_mode_enabled !== undefined) {
+    updatePayload.sales_mode_enabled = patch.sales_mode_enabled;
+  }
+  if (patch.sales_playbook !== undefined) {
+    updatePayload.sales_playbook = patch.sales_playbook;
   }
 
   const { error: updateError } = await db

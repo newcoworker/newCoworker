@@ -207,7 +207,12 @@ export function intakeSystemInstruction(
    * delivery): the tool rule then describes the report-and-stay-silent
    * contract instead of the read-the-script one.
    */
-  deterministicVoicemail = false
+  deterministicVoicemail = false,
+  /**
+   * Sales-mode block from the platform. Empty leaves this intake prompt
+   * unchanged. The flow script still wins where the block says so.
+   */
+  salesModeNote?: string
 ): string {
   const opener = intakeOpener(
     businessName,
@@ -399,6 +404,7 @@ export function intakeSystemInstruction(
     NO_INVENTED_FIGURE_LINE
   );
   lines.push(currentDateTimeLine(new Date(), businessTimezone));
+  if (salesModeNote?.trim()) lines.push(salesModeNote.trim());
   return lines.join(" ");
 }
 

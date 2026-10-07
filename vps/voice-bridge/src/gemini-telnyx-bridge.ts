@@ -461,6 +461,11 @@ export type GeminiBridgeOptions = {
    */
   direction?: "inbound" | "outbound";
   /**
+   * Sales-mode prompt block from the platform. Undefined when the toggle
+   * is off, so the system instruction stays byte-identical.
+   */
+  salesModeNote?: string;
+  /**
    * When set, the session runs the HomeLight lead-intake persona instead of the
    * normal receptionist/staff personas (the live client was connected after both
    * Dave and Amy missed the warm transfer). Mutually exclusive with the customer
@@ -1786,7 +1791,8 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         hasVoicemailTool,
         Boolean(ivrGate),
         intake.voicemailScript,
-        Boolean(opts.deterministicVoicemail)
+        Boolean(opts.deterministicVoicemail),
+        opts.salesModeNote
       )
     : systemInstructionForBusiness(
         opts.businessName,
@@ -1802,7 +1808,8 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         opts.bookingStatusNote,
         opts.languagePrefs,
         // Only teach the tool when it was actually declared above.
-        declarations.some((d) => d.name === "start_translator_mode")
+        declarations.some((d) => d.name === "start_translator_mode"),
+        opts.salesModeNote
       );
   numberGuard?.allowText(systemInstructionText);
 

@@ -112,7 +112,13 @@ export function systemInstructionForBusiness(
    * behavior or stall. Defaults false, which keeps the prompt byte-identical to
    * before the tool existed.
    */
-  hasTranslatorOnRequest = false
+  hasTranslatorOnRequest = false,
+  /**
+   * Sales-mode block from the platform, already capped. Omitted (or empty)
+   * leaves the instruction byte-identical. Ignored for staff callers: sales
+   * mode is a customer conversation, not an owner assistant turn.
+   */
+  salesModeNote?: string
 ): string {
   // Identity: present as a member of the team, never as software. The owner
   // wants callers to hear "the assistant", not "the AI assistant". Shared by
@@ -385,6 +391,10 @@ export function systemInstructionForBusiness(
         defaultLang: languagePrefs?.defaultLang ?? "en"
       })
     );
+  }
+
+  if (!isStaff && salesModeNote?.trim()) {
+    base.push("\n" + salesModeNote.trim());
   }
 
   return base.join(" ");

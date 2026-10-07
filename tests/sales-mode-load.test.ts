@@ -1,0 +1,229 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("@/lib/supabase/server", () => ({
+  createSupabaseServiceClient: vi.fn()
+}));
+
+import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import { HQ_BUSINESS_ID } from "@/lib/vps/shared-hardware";
+import { siteUrl } from "@/lib/marketing/site-url";
+import { loadSalesModePrompt, loadSalesModeState } from "@/lib/sales-mode/load";
+import { SALES_MODE_BRAND } from "@/lib/sales-mode/brand";
+
+const HQ_SITE = "https://www.newcoworker.com"; // pragma: allowlist secret
+const HQ_SLUG = "newcoworker"; // pragma: allowlist secret
+
+const OTHER = "621a5b0d-c2ad-449f-9d74-9d50e7b27fa3";
+
+type TableResult = { data: unknown; error: { message: string } | null };
+
+function db(tables: Record<string, TableResult>) {
+  return {
+    from(table: string) {
+      const result = tables[table] ?? { data: null, error: null };
+      const builder = {
+        select: () => builder,
+        eq: () => builder,
+        limit: () => Promise.resolve(result),
+        maybeSingle: () => Promise.resolve(result)
+      };
+      return builder;
+    }
+  };
+}
+
+const quiet = db({});
+
+describe("loadSalesModeState", () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it("is off with the generated playbook when no rows exist", async () => {
+    const state = await loadSalesModeState(OTHER, quiet as never);
+    expect(state.enabled).toBe(false);
+    expect(state.customized).toBe(false);
+    expect(state.storedPlaybook).toBeNull();
+    expect(state.facts.businessName).toBe("this business");
+    expect(state.facts.isHq).toBe(false);
+    expect(state.facts.voiceBooks).toBe(true);
+    expect(state.facts.warmTransfer).toBe(false);
+    expect(state.facts.bookingUrl).toBeNull();
+    expect(state.playbook).toContain("SALES PLAYBOOK");
+  });
+
+  it("turns HQ on from the config flag and fills the booking link and transfer", async () => {
+    const client = db({
+      business_configs: {
+        data: { sales_mode_enabled: true, sales_playbook: "  " },
+        error: null
+      },
+      businesses: {
+        data: {
+          name: SALES_MODE_BRAND,
+          business_type: "software",
+          website_url: HQ_SITE
+        },
+        error: null
+      },
+      booking_pages: {
+        data: { enabled: true, slug: HQ_SLUG, token: "tok" },
+        error: null
+      },
+      business_telnyx_settings: {
+        data: { transfer_enabled: true, forward_to_e164: "+16023131823" },
+        error: null
+      },
+      agent_tool_settings: { data: [], error: null }
+    });
+    const state = await loadSalesModeState(HQ_BUSINESS_ID, client as never);
+    expect(state.enabled).toBe(true);
+    expect(state.facts.isHq).toBe(true);
+    expect(state.facts.bookingUrl).toBe(siteUrl(`/book/${HQ_SLUG}`));
+    expect(state.facts.warmTransfer).toBe(true);
+    expect(state.facts.businessType).toBe("software");
+    expect(state.playbook).toContain(`${SALES_MODE_BRAND.toUpperCase()} SALES PLAYBOOK`);
+    expect(state.storedPlaybook).toBeNull();
+  });
+
+  it("keeps a customized playbook and honors an explicit booking opt-out", async () => {
+    const client = db({
+      business_configs: {
+        data: { sales_mode_enabled: false, sales_playbook: "Owner text." },
+        error: null
+      },
+      businesses: {
+        data: { name: "  ", business_type: "  ", website_url: "  " },
+        error: null
+      },
+      booking_pages: {
+        data: { enabled: true, slug: "", token: "abc" },
+        error: null
+      },
+      business_telnyx_settings: {
+        data: { transfer_enabled: false, forward_to_e164: "+16025550100" },
+        error: null
+      },
+      agent_tool_settings: {
+        data: [
+          { agent_key: "voice", tool_key: "calendar_book_appointment", enabled: false },
+          { nope: true },
+          "bad",
+          null
+        ],
+        error: null
+      }
+    });
+    const state = await loadSalesModeState(OTHER, client as never);
+    expect(state.enabled).toBe(false);
+    expect(state.customized).toBe(true);
+    expect(state.playbook).toBe("Owner text.");
+    expect(state.facts.businessName).toBe("this business");
+    expect(state.facts.businessType).toBeNull();
+    expect(state.facts.websiteUrl).toBeNull();
+    expect(state.facts.bookingUrl).toBe(siteUrl("/book/abc"));
+    expect(state.facts.warmTransfer).toBe(false);
+    expect(state.facts.voiceBooks).toBe(false);
+  });
+
+  it("treats a disabled page and a blank forward number as unavailable", async () => {
+    const client = db({
+      booking_pages: { data: { enabled: false, slug: "x", token: "y" }, error: null },
+      business_telnyx_settings: {
+        data: { transfer_enabled: null, forward_to_e164: "  " },
+        error: null
+      },
+      agent_tool_settings: { data: "nope", error: null }
+    });
+    const state = await loadSalesModeState(OTHER, client as never);
+    expect(state.facts.bookingUrl).toBeNull();
+    expect(state.facts.warmTransfer).toBe(false);
+    expect(state.facts.voiceBooks).toBe(true);
+  });
+
+  it("uses the token when the page is enabled without a slug", async () => {
+    const client = db({
+      booking_pages: { data: { enabled: true, slug: "  ", token: "" }, error: null }
+    });
+    const state = await loadSalesModeState(OTHER, client as never);
+    expect(state.facts.bookingUrl).toBeNull();
+  });
+
+  it("ignores non-string columns and still reads an enabled tool row", async () => {
+    const client = db({
+      business_configs: {
+        data: { sales_mode_enabled: true, sales_playbook: 12 },
+        error: null
+      },
+      businesses: { data: { name: 1, business_type: 2, website_url: 3 }, error: null },
+      booking_pages: { data: { enabled: true, slug: 4, token: 5 }, error: null },
+      business_telnyx_settings: {
+        data: { transfer_enabled: null, forward_to_e164: 6 },
+        error: null
+      },
+      agent_tool_settings: {
+        data: [
+          { agent_key: "sms", tool_key: "calendar_find_slots", enabled: true },
+          { agent_key: "voice", tool_key: 9, enabled: true }
+        ],
+        error: null
+      }
+    });
+    const state = await loadSalesModeState(OTHER, client as never);
+    expect(state.enabled).toBe(true);
+    expect(state.storedPlaybook).toBeNull();
+    expect(state.facts.businessName).toBe("this business");
+    expect(state.facts.businessType).toBeNull();
+    expect(state.facts.websiteUrl).toBeNull();
+    expect(state.facts.bookingUrl).toBeNull();
+    expect(state.facts.warmTransfer).toBe(false);
+    expect(state.facts.smsBooks).toBe(true);
+  });
+
+  it("treats a non-object config payload as missing", async () => {
+    const client = db({
+      business_configs: { data: ["not-a-row"], error: null },
+      businesses: { data: 4, error: null }
+    });
+    const state = await loadSalesModeState(OTHER, client as never);
+    expect(state.enabled).toBe(false);
+    expect(state.facts.businessName).toBe("this business");
+  });
+
+  it("throws when a read fails", async () => {
+    const client = db({
+      business_configs: { data: null, error: { message: "boom" } }
+    });
+    await expect(loadSalesModeState(OTHER, client as never)).rejects.toThrow("sales-mode business_configs: boom");
+  });
+
+  it("throws when the tool-settings read fails", async () => {
+    const client = db({
+      agent_tool_settings: { data: null, error: { message: "tools down" } }
+    });
+    await expect(loadSalesModeState(OTHER, client as never)).rejects.toThrow(
+      "sales-mode agent_tool_settings: tools down"
+    );
+  });
+
+  it("opens its own client when one is not passed", async () => {
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(quiet as never);
+    const state = await loadSalesModeState(OTHER);
+    expect(createSupabaseServiceClient).toHaveBeenCalled();
+    expect(state.enabled).toBe(false);
+  });
+});
+
+describe("loadSalesModePrompt", () => {
+  it("returns null while the toggle is off and the block once it is on", async () => {
+    const off = await loadSalesModePrompt(OTHER, "sms", quiet as never);
+    expect(off).toBeNull();
+    const on = await loadSalesModePrompt(
+      OTHER,
+      "voice_inbound",
+      db({
+        business_configs: { data: { sales_mode_enabled: true, sales_playbook: null }, error: null }
+      }) as never
+    );
+    expect(on).toContain("SALES MODE IS ON");
+    expect(on).toContain("inbound call");
+  });
+});
