@@ -1155,9 +1155,11 @@ the OAuth, and the per-business role checks above carry over unchanged.
 
 **Live since 2026-08-11**, verified end to end against production: discovery,
 dynamic client registration, consent, token exchange, and tool calls returning
-real data in a ChatGPT conversation. Adding it needs a **paid** ChatGPT plan
-(developer mode under Settings, Connectors, Advanced); the connector UI does
-not work on Free.
+real data in a ChatGPT conversation. **Published 2026-09-23** (v1.0.0).
+Customers install it from Plugins in ChatGPT (chatgpt.com/plugins): search
+for New Coworker, install it, click Connect, and sign in. The dashboard
+ChatGPT card does not show the server URL. The public page still notes that
+a paid ChatGPT plan is required.
 
 A route per client rather than one shared endpoint, because in stateless
 Streamable HTTP only `initialize` carries `clientInfo`: every later tool call

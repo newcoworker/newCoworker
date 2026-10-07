@@ -24,12 +24,11 @@ described below. Build the sandbox first.
 > `Look up and message customers` (30-character cap on Info; a longer phrase
 > blocks Submit even when Testing is complete).
 >
-> **Approved 2026-09-15.** OpenAI email for the ChatGPT app (v1.0.0), app id
-> `asdk_app_6a7eba8aeff08191bb01050c2f6d4ab5`. Status is Approved, ready to
-> publish, not Published. Click Publish in the OpenAI plugins dashboard. No
-> MCP or sandbox change is required for that click. Flip the dashboard and
-> `/integrations/chatgpt` install copy to "install from the ChatGPT directory"
-> only after Publish lands.
+> **Approved 2026-09-15. Published 2026-09-23.** OpenAI email for the ChatGPT
+> app (v1.0.0), app id `asdk_app_6a7eba8aeff08191bb01050c2f6d4ab5`. Customer
+> install copy points at Plugins in ChatGPT (search New Coworker), not the
+> old app directory and not developer mode. No MCP or sandbox change was
+> required to publish.
 
 ### Build it with the script
 

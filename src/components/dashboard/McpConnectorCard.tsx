@@ -3,10 +3,13 @@
 /**
  * The connector card on /dashboard/integrations, for any MCP client.
  *
- * One card serves Claude and ChatGPT because the story is identical: the
- * assistant authenticates as a New Coworker login through OAuth (no key to
- * mint), and once it has made an authorized call ON THIS BUSINESS the card
- * shows Connected with the last-used time and who it belongs to.
+ * One card serves Claude and ChatGPT. Both authenticate as a New Coworker
+ * login through OAuth (no key to mint), and once the assistant has made an
+ * authorized call ON THIS BUSINESS the card shows Connected with the
+ * last-used time and who it belongs to.
+ *
+ * ChatGPT is a published plugin, so that card does not show the MCP URL or
+ * a paste step. Claude is still a custom connector and needs both.
  *
  * The stamp is call-time, not consent-time, so a green badge means the WHOLE
  * path works. That distinction was earned: OAuth can succeed while the
@@ -29,6 +32,7 @@ import { useTranslations } from "next-intl";
 import { Button } from "@/components/ui/Button";
 import { Card } from "@/components/ui/Card";
 import { LocalDateTime } from "@/components/dashboard/LocalDateTime";
+import { mcpConnectorCardShowsEndpoint } from "@/lib/mcp/routes";
 
 export type McpConnectorCardStatus = {
   firstConnectedAt: string;
@@ -53,6 +57,7 @@ type Props = {
 export function McpConnectorCard({ client, businessId, mcpUrl, status = null }: Props) {
   const t = useTranslations("dashboard.integrationsMcp");
   const router = useRouter();
+  const showsEndpoint = mcpConnectorCardShowsEndpoint(client);
   const [copied, setCopied] = useState(false);
   const [removing, setRemoving] = useState(false);
   const [banner, setBanner] = useState<string | null>(null);
@@ -128,19 +133,21 @@ export function McpConnectorCard({ client, businessId, mcpUrl, status = null }: 
 
       {status?.stale && <p className="mt-2 text-xs text-spark-orange">{t("quietHint")}</p>}
 
-      <div className="mt-3 flex items-center gap-2">
-        <code className="flex-1 min-w-0 break-all text-xs text-signal-teal bg-deep-ink/60 rounded px-2 py-1.5 font-mono select-all">
-          {mcpUrl}
-        </code>
-        <Button type="button" variant="secondary" size="sm" onClick={copyUrl}>
-          {copied ? t("copied") : t("copy")}
-        </Button>
-      </div>
+      {showsEndpoint && (
+        <div className="mt-3 flex items-center gap-2">
+          <code className="flex-1 min-w-0 break-all text-xs text-signal-teal bg-deep-ink/60 rounded px-2 py-1.5 font-mono select-all">
+            {mcpUrl}
+          </code>
+          <Button type="button" variant="secondary" size="sm" onClick={copyUrl}>
+            {copied ? t("copied") : t("copy")}
+          </Button>
+        </div>
+      )}
 
       <ol className="mt-3 space-y-1 text-xs text-parchment/60 list-decimal list-inside">
         <li>{t(`${client}.step1`)}</li>
         <li>{t(`${client}.step2`)}</li>
-        <li>{t(`${client}.step3`)}</li>
+        {showsEndpoint && <li>{t(`${client}.step3`)}</li>}
       </ol>
 
       {!status && <p className="mt-2 text-xs text-parchment/50">{t("notYetHint")}</p>}
