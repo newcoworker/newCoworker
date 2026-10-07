@@ -18,8 +18,10 @@
  * already over a lowered cap is never wedged: they just can't add more.
  *
  * The gate lives server-side (same pattern as src/lib/residency/tier-gate.ts)
- * so the connect-session and connect-complete routes enforce it regardless
- * of what the UI shows.
+ * so a connect cannot slip past whatever the UI shows. The Google and
+ * Microsoft callbacks call `assertWorkspaceConnectionAllowed`. The Nango
+ * complete route settles the cap itself after insert. The dashboard no
+ * longer mints Nango connect sessions.
  */
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";

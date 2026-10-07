@@ -276,10 +276,11 @@ export function computeIntegrationStatuses(
   const customCount = ctx.customIntegrations.length;
   const keyCount = ctx.apiKeys.length;
 
-  // Google, Microsoft 365, and the Nango long tail are three tiles over one
-  // table, so each tile counts only the rows it actually shows. Counting the
-  // whole table on each would light up all three the moment a tenant connected
-  // any one of them.
+  // Google and Microsoft 365 are two tiles over one table, so each tile
+  // counts only the rows it shows. The split is by provider key, not
+  // transport: a nango-transport `outlook` row counts on Microsoft 365.
+  // A long-tail key (OneDrive and the rest) is in the `other` bucket and
+  // lights neither tile.
   const families = groupByWorkspaceFamily(
     ctx.workspaceConnections,
     (r) => r.provider_config_key
@@ -312,7 +313,6 @@ export function computeIntegrationStatuses(
   return {
     google: countStatus(families.google),
     microsoft: countStatus(families.microsoft),
-    workspace: countStatus(families.other),
     vagaro: connectedOrReconnect(ctx.vagaroConnection, connected, disconnected),
     acuity: connectedOrReconnect(ctx.acuityConnection, connected, disconnected),
     cal:

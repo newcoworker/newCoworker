@@ -5,9 +5,13 @@ through Nango. This doc carries the Entra app registration, the env contract,
 the rollout order, and the operational notes. Product behavior lives in code;
 this is the runbook.
 
-Google, OneDrive, and the long tail still connect through the Nango Connect UI
-on the same workspace card. Nango is not going away here, it is being demoted
-off the two heavy providers.
+The dashboard no longer offers a Nango Connect tile. Google and Microsoft 365
+each have a first-party connect button. An existing nango-transport Outlook
+row still appears on the Microsoft 365 tile
+(`/dashboard/integrations/microsoft`), where the owner can disconnect it or
+reconnect it through Connect Outlook. That reconnect flips the same row to
+direct transport. A bookmark to the old tile
+(`/dashboard/integrations/workspace`) redirects to the integrations hub.
 
 ## Architecture map
 
@@ -168,23 +172,24 @@ app routes.
 - `INTEGRATIONS_ENCRYPTION_KEY`: already set; encrypts the stored token pair
   (AES-256-GCM, `enc:v1:` envelope) and keys the OAuth state HMAC.
 
-**Unset is a safe state.** The connect route reports "Outlook is not
-configured on this server" and Outlook keeps going through Nango. That is why
-the server-side PR could merge before the credentials existed.
+**Unset means new Outlook connects are refused.** The connect route reports
+"Outlook is not configured on this server". There is no Nango Connect
+fallback on the dashboard. An existing nango-transport row keeps working
+through the proxy until the owner reconnects it here.
 
 ## Rollout order
 
 1. Create the registration, set both env values in Vercel, redeploy.
 2. Connect one Outlook account yourself from
-   `/dashboard/integrations/workspace` and confirm the card labels it with the
+   `/dashboard/integrations/microsoft` and confirm the card labels it with the
    right address (that label comes from the `/v1.0/me` probe, not from your
    dashboard login).
 3. Exercise send, inbox poll, and a calendar booking before inviting anyone
    else.
-4. Only then disable the `outlook` and `outlook-calendar` integrations in the
-   **Nango dashboard**, which is what stops new Outlook connections being made
-   through the Connect UI's card grid. That grid is served by Nango and is not
-   configurable from this repo.
+4. The product no longer mints Nango connect sessions, so a customer cannot
+   start a new Nango connection from the dashboard. Disabling the `outlook`
+   and `outlook-calendar` integrations in the **Nango dashboard** is still
+   worth doing: it stops a connection being created outside this app.
 5. Existing Nango Outlook tenants migrate themselves: see reconnect below.
 
 ## Reconnect is cross-transport, and migrates tenants for free

@@ -297,7 +297,7 @@ describe("computeIntegrationStatuses", () => {
     const s = computeIntegrationStatuses(baseCtx());
     expect(s.google).toEqual({ state: "disconnected", label: "Not connected" });
     expect(s.microsoft).toEqual({ state: "disconnected", label: "Not connected" });
-    expect(s.workspace).toEqual({ state: "disconnected", label: "Not connected" });
+    expect(s).not.toHaveProperty("workspace");
     expect(s.vagaro.state).toBe("disconnected");
     expect(s.calendly.state).toBe("disconnected");
     expect(s.caldav.state).toBe("disconnected");
@@ -310,29 +310,42 @@ describe("computeIntegrationStatuses", () => {
     expect(s.claude).toEqual({ state: "disconnected", label: "Available" });
   });
 
-  it("labels a single long-tail connection Connected and counts multiples", () => {
+  it("leaves a long-tail key off both workspace tiles", () => {
+    // OneDrive and the rest of the Nango long tail used to have their own
+    // tile. That tile is gone. Those keys must not light up Google or
+    // Microsoft 365, which would claim a mailbox the tenant does not have.
     const one = computeIntegrationStatuses(
       baseCtx({
         workspaceConnections: [{ id: "a", provider_config_key: "onedrive" }] as never
       })
     );
-    expect(one.workspace).toEqual({ state: "connected", label: "Connected" });
+    expect(one).not.toHaveProperty("workspace");
+    expect(one.google.state).toBe("disconnected");
+    expect(one.microsoft.state).toBe("disconnected");
+  });
 
-    const two = computeIntegrationStatuses(
+  it("counts a nango-transport Outlook row on the Microsoft 365 tile", () => {
+    // provider key `outlook` is Microsoft on either transport. The remaining
+    // production Nango mailbox has to stay visible here, disconnect included.
+    const s = computeIntegrationStatuses(
       baseCtx({
         workspaceConnections: [
-          { id: "a", provider_config_key: "onedrive" },
-          { id: "b", provider_config_key: "some-crm" }
+          {
+            id: "cbf9816a-0000-4000-8000-000000000001",
+            provider_config_key: "outlook",
+            transport: "nango"
+          }
         ] as never
       })
     );
-    expect(two.workspace).toEqual({ state: "connected", label: "2 connected" });
+    expect(s.microsoft).toEqual({ state: "connected", label: "Connected" });
+    expect(s.google.state).toBe("disconnected");
+    expect(s).not.toHaveProperty("workspace");
   });
 
   it("counts each workspace tile from only the rows it shows", () => {
-    // One table, one plan cap, three tiles. Counting the whole table per tile
-    // would light all three up the moment a tenant connected any one of them,
-    // which is exactly what the old single Workspace tile did.
+    // One table, one plan cap, two tiles. Counting the whole table per tile
+    // would light both up the moment a tenant connected either of them.
     const s = computeIntegrationStatuses(
       baseCtx({
         workspaceConnections: [
@@ -345,10 +358,10 @@ describe("computeIntegrationStatuses", () => {
     );
     expect(s.google).toEqual({ state: "connected", label: "2 connected" });
     expect(s.microsoft).toEqual({ state: "connected", label: "Connected" });
-    expect(s.workspace).toEqual({ state: "connected", label: "Connected" });
+    expect(s).not.toHaveProperty("workspace");
   });
 
-  it("leaves the other two tiles disconnected when only Google is connected", () => {
+  it("leaves Microsoft disconnected when only Google is connected", () => {
     const s = computeIntegrationStatuses(
       baseCtx({
         workspaceConnections: [{ id: "g1", provider_config_key: "google" }] as never
@@ -356,10 +369,10 @@ describe("computeIntegrationStatuses", () => {
     );
     expect(s.google).toEqual({ state: "connected", label: "Connected" });
     expect(s.microsoft.state).toBe("disconnected");
-    expect(s.workspace.state).toBe("disconnected");
+    expect(s).not.toHaveProperty("workspace");
   });
 
-  it("shows a legacy outlook-calendar row on the Microsoft tile, not the long tail", () => {
+  it("shows a legacy outlook-calendar row on the Microsoft tile", () => {
     const s = computeIntegrationStatuses(
       baseCtx({
         workspaceConnections: [
@@ -368,7 +381,7 @@ describe("computeIntegrationStatuses", () => {
       })
     );
     expect(s.microsoft).toEqual({ state: "connected", label: "Connected" });
-    expect(s.workspace.state).toBe("disconnected");
+    expect(s.google.state).toBe("disconnected");
   });
 
   it("marks direct calendar connections connected when a row exists", () => {
