@@ -26,7 +26,6 @@ import {
   googleFreeBusyCalendarIds,
   type FreeBusyCalendarEntry
 } from "@/lib/calendar-tools/busy-calendars";
-import { readGoogleBusyCalendarConfig } from "@/lib/calendar-tools/busy-calendar-store";
 import { createCalendlyBookingLink, findCalendlySlots } from "@/lib/calendar-tools/calendly";
 import { bookVagaroAppointment, findVagaroSlots } from "@/lib/calendar-tools/vagaro";
 import { bookAcuityAppointment, findAcuitySlots } from "@/lib/calendar-tools/acuity";
@@ -412,12 +411,11 @@ export function computeFreeSlots(
 /**
  * Raw busy blocks for a Google/Microsoft workspace connection.
  *
- * Google checks the connected account's primary calendar, the shared
- * write calendar, and any extra busy calendars stored on the
- * connection (`metadata.busy_calendar_ids`). Microsoft checks the mailbox
- * schedule plus the shared calendar. Checked accounts from Integrations
- * are then read with their own tokens (`withSelectedBusySources`).
- * Returns null when the proxy yields nothing (treat as calendar_not_connected).
+ * Google checks the connected account's primary calendar and the shared
+ * write calendar. Microsoft checks the mailbox schedule plus the shared
+ * calendar. Checked accounts from Integrations are then read with their
+ * own tokens (`withSelectedBusySources`). Returns null when the proxy
+ * yields nothing (treat as calendar_not_connected).
  *
  * Callers pass google/microsoft connections only (the resolver's vagaro /
  * calendly / caldav providers never reach this fetch).
@@ -430,12 +428,9 @@ export function computeFreeSlots(
  * The platform's own time-off mirror writes Busy events on purpose (see
  * mirrorTimeOffEvent), so marked-off days block through this same read.
  *
- * An out-of-office read that fails on an EXTRA calendar does not mark the
- * answer incomplete. That calendar is often shared as free/busy only, so
- * events.list is forbidden while freeBusy still reports opaque spans.
- * A failure on primary or the shared write calendar still marks the answer
+ * A failure on primary or the shared write calendar marks the answer
  * incomplete, and so does an out-of-office read that runs out of page
- * budget on any calendar.
+ * budget.
  */
 export async function getWorkspaceBusyBlocks(
   businessId: string,
@@ -452,24 +447,10 @@ export async function getWorkspaceBusyBlocks(
     // Date-form out-of-office events resolve at business-local midnights:
     // the day grid every consumer offers from is business-local, and "out
     // Friday" means THAT Friday wherever the calendar's zone setting sits.
-    const [timeZone, busyConfig] = await Promise.all([
-      resolveToolTimezone(businessId, undefined),
-      readGoogleBusyCalendarConfig(businessId, link)
-    ]);
+    const timeZone = await resolveToolTimezone(businessId, undefined);
     const calendarIds = googleFreeBusyCalendarIds({
-      sharedCalendarId: shared?.calendarId ?? null,
-      extraCalendarIds: busyConfig.extraIds,
-      accountEmail: busyConfig.accountEmail
+      sharedCalendarId: shared?.calendarId ?? null
     });
-    // Primary and the shared write calendar are the ones we can fully read.
-    // An extra calendar shared as free/busy only will refuse events.list.
-    const coreIds = new Set(
-      googleFreeBusyCalendarIds({
-        sharedCalendarId: shared?.calendarId ?? null,
-        extraCalendarIds: [],
-        accountEmail: null
-      }).map((id) => id.toLowerCase())
-    );
     // freeBusy and the per-calendar out-of-office reads are independent, and
     // a public page load sits behind this fetch, so they run concurrently.
     const [res, ...oooReads] = await Promise.all([
@@ -485,9 +466,7 @@ export async function getWorkspaceBusyBlocks(
       ...calendarIds.map(async (calendarId): Promise<WorkspaceBusyRead | null> => {
         // A failed out-of-office read must not take down the freeBusy answer
         // it supplements. On primary and the shared write calendar that
-        // failure is an under-report (`complete: false`). On an extra
-        // calendar it is often just a free/busy-only share, which cannot
-        // list events; the opaque blocks already came back from freeBusy.
+        // failure is an under-report (`complete: false`).
         try {
           return await readGoogleOutOfOfficeBusy(
             businessId,
@@ -519,18 +498,9 @@ export async function getWorkspaceBusyBlocks(
     // from it, so those events do not block.
     const busy = blocks.map((b) => ({ start: new Date(b.start), end: new Date(b.end) }));
     let complete = true;
-    for (let i = 0; i < oooReads.length; i += 1) {
-      const read = oooReads[i];
-      const calendarId = calendarIds[i];
+    for (const read of oooReads) {
       if (read === null) {
-        if (coreIds.has(calendarId.toLowerCase())) {
-          complete = false;
-        } else {
-          logger.warn("google out-of-office read skipped for an extra busy calendar", {
-            businessId,
-            calendarId
-          });
-        }
+        complete = false;
         continue;
       }
       busy.push(...read.busy);

@@ -9,9 +9,7 @@
  * mailbox default is the calendar the existing grants can already read.
  *
  * Stored refs live on `booking_pages.busy_source_refs` as
- * `workspace:<uuid>` or `caldav:<uuid>`. Pasted calendar ids
- * (`metadata.busy_calendar_ids`) stay a separate power-user list of
- * calendars the booking account can already see.
+ * `workspace:<uuid>` or `caldav:<uuid>`.
  */
 
 export const BUSY_SOURCE_REF_MAX = 10;

@@ -366,7 +366,7 @@ describe("shareSharedCalendarWithEmployees", () => {
         metadata: {
           shared_calendar_id: "cal-9",
           shared_calendar_acl: ["old@x.com"],
-          busy_calendar_ids: ["person@gmail.com"]
+          provider_account_email: "owner@example.com"
         }
       })
     ]);
@@ -401,7 +401,7 @@ describe("shareSharedCalendarWithEmployees", () => {
         metadata: expect.objectContaining({
           shared_calendar_id: "cal-9",
           shared_calendar_acl: ["old@x.com", "sam@example.com"],
-          busy_calendar_ids: ["person@gmail.com"]
+          provider_account_email: "owner@example.com"
         })
       })
     );

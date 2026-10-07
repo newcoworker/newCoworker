@@ -2,11 +2,10 @@
  * Busy time from accounts the owner checked, read with each account's
  * own token.
  *
- * The booking connection's read (primary, shared write calendar, pasted
- * calendar ids) stays where it is. This only adds the main calendar of
- * each OTHER selected account. A failure here marks the merged answer
- * incomplete. It does not discard the booking account's blocks, and it
- * does not tell the owner to share a calendar and paste an id.
+ * The booking connection's read (primary and the shared write calendar)
+ * stays where it is. This only adds the main calendar of each OTHER
+ * selected account. A failure here marks the merged answer incomplete.
+ * It does not discard the booking account's blocks.
  */
 import { graphTimeIso } from "@/lib/ai-flows/calendar-poll";
 import { getCaldavBusyBlocks } from "@/lib/calendar-tools/caldav";
