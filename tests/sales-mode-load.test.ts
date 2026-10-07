@@ -17,13 +17,16 @@ const OTHER = "621a5b0d-c2ad-449f-9d74-9d50e7b27fa3";
 
 type TableResult = { data: unknown; error: { message: string } | null };
 
-function db(tables: Record<string, TableResult>) {
+function db(tables: Record<string, TableResult>, filters?: Array<{ table: string; column: string }>) {
   return {
     from(table: string) {
       const result = tables[table] ?? { data: null, error: null };
       const builder = {
         select: () => builder,
-        eq: () => builder,
+        eq: (column: string) => {
+          filters?.push({ table, column });
+          return builder;
+        },
         limit: () => Promise.resolve(result),
         maybeSingle: () => Promise.resolve(result)
       };
@@ -36,6 +39,18 @@ const quiet = db({});
 
 describe("loadSalesModeState", () => {
   beforeEach(() => vi.clearAllMocks());
+
+  it("reads businesses by id and the other tables by business_id", async () => {
+    const filters: Array<{ table: string; column: string }> = [];
+    await loadSalesModeState(OTHER, db({}, filters) as never);
+    expect(filters).toEqual([
+      { table: "business_configs", column: "business_id" },
+      { table: "businesses", column: "id" },
+      { table: "booking_pages", column: "business_id" },
+      { table: "business_telnyx_settings", column: "business_id" },
+      { table: "agent_tool_settings", column: "business_id" }
+    ]);
+  });
 
   it("is off with the generated playbook when no rows exist", async () => {
     const state = await loadSalesModeState(OTHER, quiet as never);

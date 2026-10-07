@@ -32,13 +32,8 @@ function asRows(data: unknown): SalesModeToolOverride[] {
   });
 }
 
-async function one(db: Db, table: string, columns: string, businessId: string): Promise<Row> {
-  const { data, error } = await db
-    .from(table)
-    .select(columns)
-    .eq("business_id", businessId)
-    .maybeSingle();
-  if (error) throw new Error(`sales-mode ${table}: ${error.message}`);
+function rowFrom(label: string, data: unknown, error: { message: string } | null): Row {
+  if (error) throw new Error(`sales-mode ${label}: ${error.message}`);
   return asRow(data);
 }
 
@@ -83,13 +78,35 @@ export async function loadSalesModeState(
   client?: Db
 ): Promise<SalesModeState> {
   const db = client ?? (await createSupabaseServiceClient());
-  const [config, business, page, telnyx, tools] = await Promise.all([
-    one(db, "business_configs", "sales_mode_enabled, sales_playbook", businessId),
-    one(db, "businesses", "name, business_type, website_url", businessId),
-    one(db, "booking_pages", "enabled, slug, token", businessId),
-    one(db, "business_telnyx_settings", "transfer_enabled, forward_to_e164", businessId),
+  // Table names stay literals. A helper that did `.from(table)` is invisible
+  // to the residency scan, which has to know exactly which tables are read.
+  const [configRes, businessRes, pageRes, telnyxRes, tools] = await Promise.all([
+    db
+      .from("business_configs")
+      .select("sales_mode_enabled, sales_playbook")
+      .eq("business_id", businessId)
+      .maybeSingle(),
+    db
+      .from("businesses")
+      .select("name, business_type, website_url")
+      .eq("id", businessId)
+      .maybeSingle(),
+    db
+      .from("booking_pages")
+      .select("enabled, slug, token")
+      .eq("business_id", businessId)
+      .maybeSingle(),
+    db
+      .from("business_telnyx_settings")
+      .select("transfer_enabled, forward_to_e164")
+      .eq("business_id", businessId)
+      .maybeSingle(),
     toolOverrides(db, businessId)
   ]);
+  const config = rowFrom("business_configs", configRes.data, configRes.error);
+  const business = rowFrom("businesses", businessRes.data, businessRes.error);
+  const page = rowFrom("booking_pages", pageRes.data, pageRes.error);
+  const telnyx = rowFrom("business_telnyx_settings", telnyxRes.data, telnyxRes.error);
 
   const storedRaw = config && typeof config.sales_playbook === "string" ? config.sales_playbook : null;
   const facts: SalesModeFacts = {
