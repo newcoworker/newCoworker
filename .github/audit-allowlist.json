@@ -1,9 +1,1 @@
-[
-  {
-    "advisory": "GHSA-vfj7-8cjw-p6xm",
-    "package": "braces",
-    "dir": "zapier",
-    "reason": "No release newer than 3.0.3, and that version is the whole affected range (stack exhaustion on deeply nested patterns). It is a devDependency of zapier-platform-cli through micromatch. npm's suggested fix is a major downgrade of the CLI to 17.9.1, not a patch. The published integration does not expand untrusted brace patterns.",
-    "expires": "2026-11-07"
-  }
-]
+[]
