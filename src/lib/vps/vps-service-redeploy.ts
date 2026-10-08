@@ -142,7 +142,7 @@ echo "${container} is up"`;
   return `set -euo pipefail
 DEST=${destDir}
 COMMIT='${source.commit}'
-echo "== installing ${key} from admin commit \\${COMMIT} =="
+echo "== installing ${key} from admin commit \${COMMIT} =="
 if [ ! -f "$DEST/.env" ]; then
   echo "ERROR: $DEST/.env missing, this box never provisioned ${key}. Aborting so we don't deploy without its secrets." >&2
   exit 1
@@ -175,7 +175,7 @@ cd "$DEST"
 docker compose up -d --build --force-recreate ${container}
 sleep 5
 ${healthCheck}
-echo "== ${key} installed from admin commit \\${COMMIT} =="
+echo "== ${key} installed from admin commit \${COMMIT} =="
 `;
 }
 

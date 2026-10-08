@@ -127,7 +127,7 @@ export async function handleServiceRedeploy(
 
     if (!result.ok) {
       return errorResponse(
-        "DEPLOY_FAILED",
+        "INTERNAL_SERVER_ERROR",
         `${spec.key} redeploy failed: ${result.outputTail ?? "unknown error"}`
       );
     }
