@@ -20,9 +20,18 @@ vi.mock("@/lib/hostinger/client", () => ({
   HostingerClient: vi.fn()
 }));
 
-vi.mock("@/lib/vps/voice-bridge-redeploy", () => ({
-  redeployVoiceBridgeToBox: vi.fn(),
-  deploymentCommitSha: vi.fn(() => "abc1234")
+vi.mock("@/lib/vps/vps-service-redeploy", () => ({
+  redeployVpsService: vi.fn(),
+  deploymentCommitSha: vi.fn(() => "abc1234"),
+  VPS_SERVICES: {
+    "voice-bridge": {
+      key: "voice-bridge",
+      sourceDir: "vps/voice-bridge",
+      destDir: "/opt/voice-bridge",
+      container: "voice-bridge",
+      healthPort: 8090
+    }
+  }
 }));
 
 import { POST } from "@/app/api/admin/vps/[businessId]/redeploy-voice-bridge/route";
@@ -31,7 +40,7 @@ import { getBusiness } from "@/lib/db/businesses";
 import { getActiveVpsSshKeyForBusiness } from "@/lib/db/vps-ssh-keys";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { HostingerClient } from "@/lib/hostinger/client";
-import { redeployVoiceBridgeToBox } from "@/lib/vps/voice-bridge-redeploy";
+import { redeployVpsService } from "@/lib/vps/vps-service-redeploy";
 
 const BIZ_ID = "11111111-1111-4111-8111-111111111111";
 
@@ -82,7 +91,7 @@ beforeEach(() => {
           Promise.resolve({ ipv4: [{ address: "203.0.113.10" }] })
       }) as never
   );
-  vi.mocked(redeployVoiceBridgeToBox).mockResolvedValue({
+  vi.mocked(redeployVpsService).mockResolvedValue({
     ok: true,
     commit: "abc1234",
     archiveSha256: "deadbeef"
@@ -125,7 +134,7 @@ describe("POST /api/admin/vps/:businessId/redeploy-voice-bridge", () => {
     } as never);
     const res = await POST(makeRequest({}), ctx());
     expect(res.status).toBe(409);
-    expect(vi.mocked(redeployVoiceBridgeToBox)).not.toHaveBeenCalled();
+    expect(vi.mocked(redeployVpsService)).not.toHaveBeenCalled();
   });
 
   it("redeploys when no call is live", async () => {
@@ -133,8 +142,8 @@ describe("POST /api/admin/vps/:businessId/redeploy-voice-bridge", () => {
     expect(res.status).toBe(200);
     const json = await res.json();
     expect(json.data.commit).toBe("abc1234");
-    expect(vi.mocked(redeployVoiceBridgeToBox)).toHaveBeenCalledTimes(1);
-    const target = vi.mocked(redeployVoiceBridgeToBox).mock.calls[0][0].target;
+    expect(vi.mocked(redeployVpsService)).toHaveBeenCalledTimes(1);
+    const target = vi.mocked(redeployVpsService).mock.calls[0][0].target;
     expect(target.host).toBe("203.0.113.10");
     expect(target.username).toBe("root");
   });
@@ -162,11 +171,11 @@ describe("POST /api/admin/vps/:businessId/redeploy-voice-bridge", () => {
     } as never);
     const res = await POST(makeRequest({ force: true }), ctx());
     expect(res.status).toBe(200);
-    expect(vi.mocked(redeployVoiceBridgeToBox)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(redeployVpsService)).toHaveBeenCalledTimes(1);
   });
 
   it("returns 500-shaped error when the redeploy fails", async () => {
-    vi.mocked(redeployVoiceBridgeToBox).mockResolvedValue({
+    vi.mocked(redeployVpsService).mockResolvedValue({
       ok: false,
       commit: "abc1234",
       archiveSha256: "deadbeef",

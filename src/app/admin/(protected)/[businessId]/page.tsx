@@ -51,6 +51,7 @@ import { AiFlowRunsCard } from "@/components/admin/AiFlowRunsCard";
 import { HardwareSizePanel } from "@/components/admin/HardwareSizePanel";
 import { ReleaseVpsPoolButton } from "@/components/admin/ReleaseVpsPoolButton";
 import { RedeployVoiceBridgeButton } from "@/components/admin/RedeployVoiceBridgeButton";
+import { RedeployVpsServiceButton } from "@/components/admin/RedeployVpsServiceButton";
 import { WhiteGloveOffersPanel } from "@/components/admin/WhiteGloveOffersPanel";
 import { ByosEnrollmentPanel } from "@/components/admin/ByosEnrollmentPanel";
 import { VpsProviderPanel } from "@/components/admin/VpsProviderPanel";
@@ -968,6 +969,22 @@ export default async function BusinessDetailPage({
               <RedeployVoiceBridgeButton
                 businessId={businessId}
                 businessName={business.name}
+              />
+            </div>
+          )}
+        {business.hostinger_vps_id &&
+          (business.vps_provider ?? "hostinger") === "hostinger" &&
+          business.status !== "wiped" && (
+            <div className="mt-4 flex flex-col gap-2">
+              <RedeployVpsServiceButton
+                businessId={businessId}
+                businessName={business.name}
+                service="chat-worker"
+              />
+              <RedeployVpsServiceButton
+                businessId={businessId}
+                businessName={business.name}
+                service="aiflow-render"
               />
             </div>
           )}
