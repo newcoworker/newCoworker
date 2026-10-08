@@ -72,36 +72,34 @@ export async function packServiceSource(
   }
 
   const excludes = [...DEFAULT_EXCLUDES, ...(spec.extraExcludes ?? [])];
-  const { PassThrough } = await import("node:stream");
-  const out = new PassThrough();
-  const bufs: Buffer[] = [];
-  out.on("data", (c: Buffer) => bufs.push(c));
-  const done = new Promise<void>((resolve, reject) => {
-    out.on("end", () => resolve());
-    out.on("error", reject);
-  });
-  tar
-    .c(
+  const { tmpdir } = await import("node:os");
+  const tmpFile = path.join(
+    tmpdir(),
+    `vps-service-${spec.key}-${Date.now()}-${Math.floor(Math.random() * 1e6)}.tar`
+  );
+  try {
+    await tar.c(
       {
         gzip: false,
         cwd: process.cwd(),
+        file: tmpFile,
         filter: (p) => {
           const rel = path.relative(spec.sourceDir, p);
           return !excludes.some((e) => rel === e || rel.startsWith(`${e}/`));
         }
       },
       [spec.sourceDir]
-    )
-    .pipe(out);
-  await done;
-
-  const archive = Buffer.concat(bufs);
-  if (archive.length === 0)
-    throw new Error(`packed ${spec.key} archive is empty`);
-  return {
-    archiveBase64: archive.toString("base64"),
-    archiveSha256: createHash("sha256").update(archive).digest("hex")
-  };
+    );
+    const archive = await fs.readFile(tmpFile);
+    if (archive.length === 0)
+      throw new Error(`packed ${spec.key} archive is empty`);
+    return {
+      archiveBase64: archive.toString("base64"),
+      archiveSha256: createHash("sha256").update(archive).digest("hex")
+    };
+  } finally {
+    await fs.unlink(tmpFile).catch(() => {});
+  }
 }
 
 export function buildServiceRemoteScript(
