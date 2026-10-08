@@ -10,13 +10,9 @@
  * Chromium beside the stack); the remote script will fail the health
  * check there, which is the correct signal.
  */
-import {
-  handleServiceRedeploy,
-  serviceSpec,
-  REDEPLOY_MAX_DURATION
-} from "@/lib/vps/redeploy-shared";
+import { handleServiceRedeploy, serviceSpec } from "@/lib/vps/redeploy-shared";
 
-export const maxDuration = REDEPLOY_MAX_DURATION;
+export const maxDuration = 300;
 
 export async function POST(
   request: Request,

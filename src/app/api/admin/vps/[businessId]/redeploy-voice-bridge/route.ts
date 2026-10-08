@@ -7,13 +7,9 @@
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { partitionVoiceSessions, VOICE_SESSION_MAX_AGE_MS } from "@/lib/telnyx/active-session";
 import { logger } from "@/lib/logger";
-import {
-  handleServiceRedeploy,
-  serviceSpec,
-  REDEPLOY_MAX_DURATION
-} from "@/lib/vps/redeploy-shared";
+import { handleServiceRedeploy, serviceSpec } from "@/lib/vps/redeploy-shared";
 
-export const maxDuration = REDEPLOY_MAX_DURATION;
+export const maxDuration = 300;
 
 async function liveCallCount(businessId: string): Promise<number | null> {
   try {

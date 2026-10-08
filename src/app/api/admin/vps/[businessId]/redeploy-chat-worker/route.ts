@@ -9,13 +9,9 @@
  * The chat-worker is a background worker (no live-call concept); the
  * rebuild is quick and safe to run anytime.
  */
-import {
-  handleServiceRedeploy,
-  serviceSpec,
-  REDEPLOY_MAX_DURATION
-} from "@/lib/vps/redeploy-shared";
+import { handleServiceRedeploy, serviceSpec } from "@/lib/vps/redeploy-shared";
 
-export const maxDuration = REDEPLOY_MAX_DURATION;
+export const maxDuration = 300;
 
 export async function POST(
   request: Request,

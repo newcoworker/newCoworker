@@ -20,7 +20,8 @@ import {
 import { logger } from "@/lib/logger";
 import { errorResponse, successResponse, handleRouteError } from "@/lib/api-response";
 
-export const REDEPLOY_MAX_DURATION = 300;
+/** Redeploy route config: maxDuration must be a literal 300 in each route
+ * file (Next.js requires statically analyzable segment configs). */
 
 const paramsSchema = z.object({
   businessId: z.string().uuid()
