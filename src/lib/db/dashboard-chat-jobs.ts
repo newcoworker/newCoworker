@@ -74,13 +74,13 @@ export type DashboardChatJobRow = {
    */
   rowboat_state: unknown | null;
   /**
-   * Token of the per-thread turn lease this job holds, when the caller
-   * claimed one. Omitted from the insert unless the caller passes it, so
-   * a database that does not have the column yet still accepts the row.
-   * The job-finish trigger releases that lease when status becomes done
-   * or error.
+   * Token of the per-thread turn lease this job holds. Null when the job
+   * was inserted without a lease. The finish trigger releases the matching
+   * lease when status becomes done or error. Omitted from the insert
+   * unless the caller passes it, so a database that does not have the
+   * column yet still accepts the row.
    */
-  turn_lease_token?: string | null;
+  turn_lease_token: string | null;
   error_code: string | null;
   error_detail: string | null;
   /**
@@ -245,6 +245,7 @@ export async function getInFlightChatJobForThread(
  *                                      user already sees inline)
  *   - rowboat_conversation_id        (Rowboat-internal)
  *   - attempts                       (worker-internal)
+ *   - turn_lease_token               (thread lock; not a client concern)
  *
  * What survives is the minimum the client needs to render "thinking…"
  * vs "done" vs "error", and on error to surface a friendly message.

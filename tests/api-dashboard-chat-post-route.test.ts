@@ -47,6 +47,17 @@ vi.mock("@/lib/db/dashboard-chat-jobs", () => ({
   failHeldChatJob: vi.fn(async () => true)
 }));
 
+vi.mock("@/lib/db/dashboard-chat-turn-lease", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/db/dashboard-chat-turn-lease")>(
+    "@/lib/db/dashboard-chat-turn-lease"
+  );
+  return {
+    ...actual,
+    claimDashboardChatTurn: vi.fn(),
+    releaseDashboardChatTurn: vi.fn()
+  };
+});
+
 vi.mock("@/lib/customer-memory/db", () => ({
   // listCustomerMemories is the only thing the route currently
   // imports from this module. Default to an empty list so existing
@@ -145,7 +156,7 @@ vi.mock("@/lib/db/telnyx-routes", () => ({
   getTelnyxVoiceRouteForBusiness: vi.fn(async () => null)
 }));
 
-import { POST, renderTailTranscript } from "@/app/api/dashboard/chat/route";
+import { maxDuration, POST, renderTailTranscript } from "@/app/api/dashboard/chat/route";
 import { getViewAsBusinessId } from "@/lib/admin/view-as";
 import { getTelnyxVoiceRouteForBusiness } from "@/lib/db/telnyx-routes";
 import { getAgentToolStates } from "@/lib/db/agent-tool-settings";
@@ -181,6 +192,12 @@ import {
 } from "@/lib/dashboard-chat/inline-background";
 import { logger } from "@/lib/logger";
 import { captureOwnerRuleInline } from "@/lib/dashboard-chat/memory-capture";
+import {
+  claimDashboardChatTurn,
+  DASHBOARD_CHAT_TURN_BUSY_MESSAGE,
+  DASHBOARD_CHAT_TURN_LEASE_SECONDS,
+  releaseDashboardChatTurn
+} from "@/lib/db/dashboard-chat-turn-lease";
 import { listCustomerMemories } from "@/lib/customer-memory/db";
 import { getChatSpendSnapshotForBusiness } from "@/lib/db/chat-usage";
 import {
@@ -195,6 +212,7 @@ import {
 } from "@/lib/voice-tools/connections";
 import { getBusinessRoleForEmail } from "@/lib/db/business-members";
 
+const releaseBackgroundTurnLease = inlineBackground.releaseBackgroundTurnLease;
 const releaseTurnLeaseSpy = vi.spyOn(inlineBackground, "releaseBackgroundTurnLease");
 const BUDGET_REPLY =
   "I couldn't finish that in time. Please send it again and I'll continue from here.";
@@ -225,6 +243,7 @@ const ARCHIVED_THREAD = {
 };
 
 const FAKE_JOB_ID = "55555555-5555-4555-8555-555555555555";
+const LEASE_TOKEN = "66666666-6666-4666-8666-666666666666";
 const FAKE_USER_MSG = { id: 99, role: "user" as const, content: "hi", created_at: "now" };
 
 function jsonRequest(body: unknown): Request {
@@ -247,6 +266,9 @@ async function readEnvelope(res: Response): Promise<{
 beforeEach(() => {
   vi.clearAllMocks();
   afterCallbacks.length = 0;
+  // resetAllMocks drops the spy's call-through. The detached runner's
+  // release is the real helper, which calls the token-matched callback.
+  releaseTurnLeaseSpy.mockImplementation(releaseBackgroundTurnLease);
   vi.mocked(raceInlineTurn).mockImplementation(async (turn) => ({
     status: "ready",
     result: await turn
@@ -289,6 +311,11 @@ beforeEach(() => {
   vi.mocked(listMessages).mockResolvedValue([] as never);
   vi.mocked(appendMessage).mockResolvedValue(FAKE_USER_MSG as never);
   vi.mocked(touchChatActivity).mockResolvedValue(undefined as never);
+  vi.mocked(claimDashboardChatTurn).mockImplementation(async (threadId: string) => ({
+    threadId,
+    token: LEASE_TOKEN
+  }));
+  vi.mocked(releaseDashboardChatTurn).mockResolvedValue(true);
   vi.mocked(insertChatJob).mockResolvedValue({
     id: FAKE_JOB_ID,
     business_id: BIZ,
@@ -327,6 +354,9 @@ describe("POST /api/dashboard/chat, enqueue-and-return contract (PR #79)", () =>
       userMessageId: FAKE_USER_MSG.id
     });
     expect(Array.isArray(env.data?.messages)).toBe(true);
+    // The worker still owns the turn, so the HTTP handler must not release.
+    expect(releaseDashboardChatTurn).not.toHaveBeenCalled();
+    expect(vi.mocked(insertChatJob).mock.calls[0][0].turnLeaseToken).toBe(LEASE_TOKEN);
   });
 
   it("response is plain JSON, not NDJSON, the streaming surface from PR #76-#78 is gone", async () => {
@@ -359,6 +389,11 @@ describe("POST /api/dashboard/chat, enqueue-and-return contract (PR #79)", () =>
       .mock.calls.find((c) => c[1] === "user");
     expect(userAppendCall?.[0]).toBe(ACTIVE_THREAD_ID);
     expect(userAppendCall?.[2]).toBe("save me");
+    // The job never landed, so the lease is not handed off and must release.
+    expect(releaseDashboardChatTurn).toHaveBeenCalledWith({
+      threadId: ACTIVE_THREAD_ID,
+      token: LEASE_TOKEN
+    });
   });
 
   it("forwards the rowboat_conversation_id from the thread row to the job, worker uses it as the first-attempt continuation", async () => {
@@ -807,6 +842,7 @@ describe("POST /api/dashboard/chat, pre-flight errors (no enqueue)", () => {
     expect(res.status).toBe(401);
     expect(insertChatJob).not.toHaveBeenCalled();
     expect(appendMessage).not.toHaveBeenCalled();
+    expect(claimDashboardChatTurn).not.toHaveBeenCalled();
   });
 
   it("returns 409 when the business is paused", async () => {
@@ -819,6 +855,7 @@ describe("POST /api/dashboard/chat, pre-flight errors (no enqueue)", () => {
     const env = await readEnvelope(res);
     expect(env.error?.message).toMatch(/paused/i);
     expect(insertChatJob).not.toHaveBeenCalled();
+    expect(claimDashboardChatTurn).not.toHaveBeenCalled();
   });
 
   it("returns 429 + 'too many messages' when the rate limiter rejects (preserves the streaming-version status; CONFLICT error code stays for backwards compat)", async () => {
@@ -838,6 +875,7 @@ describe("POST /api/dashboard/chat, pre-flight errors (no enqueue)", () => {
     expect(env.error?.code).toBe("CONFLICT");
     expect(env.error?.message).toMatch(/too many/i);
     expect(insertChatJob).not.toHaveBeenCalled();
+    expect(claimDashboardChatTurn).not.toHaveBeenCalled();
   });
 });
 
@@ -902,6 +940,14 @@ describe("POST /api/dashboard/chat, inline (central Gemini) primary path", () =>
     expect(insertChatJob).not.toHaveBeenCalled();
     const assistantAppend = vi.mocked(appendMessage).mock.calls.find((c) => c[1] === "assistant");
     expect(assistantAppend?.[2]).toBe("Inline reply");
+    expect(claimDashboardChatTurn).toHaveBeenCalledWith(
+      ACTIVE_THREAD_ID,
+      DASHBOARD_CHAT_TURN_LEASE_SECONDS
+    );
+    expect(releaseDashboardChatTurn).toHaveBeenCalledWith({
+      threadId: ACTIVE_THREAD_ID,
+      token: LEASE_TOKEN
+    });
     // Prompt parity: the inline call received the same system blocks and
     // the [Dashboard]-marked user turn.
     const inlineArgs = vi.mocked(runInlineChatTurn).mock.calls[0][0];
@@ -1235,6 +1281,8 @@ describe("POST /api/dashboard/chat, inline (central Gemini) primary path", () =>
     const env = await readEnvelope(res);
     expect(env.data).toMatchObject({ mode: "worker", jobId: FAKE_JOB_ID });
     expect(insertChatJob).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(insertChatJob).mock.calls[0][0].turnLeaseToken).toBe(LEASE_TOKEN);
+    expect(releaseDashboardChatTurn).not.toHaveBeenCalled();
   });
 
   it("routes to the worker WITHOUT an inline attempt when spend is over the cap", async () => {
@@ -1316,6 +1364,10 @@ describe("POST /api/dashboard/chat, inline (central Gemini) primary path", () =>
     expect(insertChatJob).not.toHaveBeenCalled();
     const assistantAppend = vi.mocked(appendMessage).mock.calls.find((c) => c[1] === "assistant");
     expect(assistantAppend?.[2]).toContain("couldn't read that attachment");
+    expect(releaseDashboardChatTurn).toHaveBeenCalledWith({
+      threadId: ACTIVE_THREAD_ID,
+      token: LEASE_TOKEN
+    });
   });
 
   it("fires memory capture (fire-and-forget) after a real inline reply", async () => {
@@ -1392,7 +1444,11 @@ describe("POST /api/dashboard/chat, inline (central Gemini) primary path", () =>
     });
     expect(env.data?.assistantMessageId).toBeUndefined();
     expect(insertChatJob).toHaveBeenCalledWith(
-      expect.objectContaining({ holdForPlatform: true, userMessageId: FAKE_USER_MSG.id })
+      expect.objectContaining({
+        holdForPlatform: true,
+        userMessageId: FAKE_USER_MSG.id,
+        turnLeaseToken: LEASE_TOKEN
+      })
     );
     expect(logger.info).toHaveBeenCalledWith(
       "dashboard chat: inline turn still running, finishing after the response",
@@ -1400,6 +1456,9 @@ describe("POST /api/dashboard/chat, inline (central Gemini) primary path", () =>
     );
     expect(vi.mocked(appendMessage).mock.calls.filter((c) => c[1] === "assistant")).toHaveLength(0);
     expect(afterCallbacks).toHaveLength(1);
+    // The response is already back to the browser. The lease stays held
+    // until the detached runner finishes the turn.
+    expect(releaseDashboardChatTurn).not.toHaveBeenCalled();
 
     const drafts = [
       { kind: "aiflow" as const, definition: { version: 1 }, warnings: ["check the trigger"] }
@@ -1422,7 +1481,22 @@ describe("POST /api/dashboard/chat, inline (central Gemini) primary path", () =>
       })
     );
     expect(scheduleCaptureOwnerRuleInline).not.toHaveBeenCalled();
-    expect(releaseTurnLeaseSpy).toHaveBeenCalledWith(null);
+    // The HTTP handler returned without releasing. The detached runner
+    // releases the same token only after the assistant row is stored.
+    expect(releaseDashboardChatTurn).toHaveBeenCalledTimes(1);
+    expect(releaseDashboardChatTurn).toHaveBeenCalledWith({
+      threadId: ACTIVE_THREAD_ID,
+      token: LEASE_TOKEN
+    });
+    expect(releaseTurnLeaseSpy).toHaveBeenCalledTimes(1);
+    const releaseArg = releaseTurnLeaseSpy.mock.calls[0][0];
+    expect(releaseArg).toEqual(expect.any(Function));
+    const assistantIndex = vi
+      .mocked(appendMessage)
+      .mock.calls.findIndex((c) => c[1] === "assistant");
+    expect(vi.mocked(appendMessage).mock.invocationCallOrder[assistantIndex]).toBeLessThan(
+      vi.mocked(releaseDashboardChatTurn).mock.invocationCallOrder[0]
+    );
   });
 
   it("stores the budget reply on a detached turn instead of handing it to the worker", async () => {
@@ -1438,6 +1512,16 @@ describe("POST /api/dashboard/chat, inline (central Gemini) primary path", () =>
     });
     expect(releaseHeldChatJob).not.toHaveBeenCalled();
     expect(captureOwnerRuleInline).not.toHaveBeenCalled();
+    expect(releaseDashboardChatTurn).toHaveBeenCalledWith({
+      threadId: ACTIVE_THREAD_ID,
+      token: LEASE_TOKEN
+    });
+    const assistantIndex = vi
+      .mocked(appendMessage)
+      .mock.calls.findIndex((c) => c[1] === "assistant");
+    expect(vi.mocked(appendMessage).mock.invocationCallOrder[assistantIndex]).toBeLessThan(
+      vi.mocked(releaseDashboardChatTurn).mock.invocationCallOrder[0]
+    );
   });
 
   it("releases a detached text failure onto the same job so the worker can finish it", async () => {
@@ -1452,6 +1536,7 @@ describe("POST /api/dashboard/chat, inline (central Gemini) primary path", () =>
     // The worker keeps the thread lease. Releasing here would let a second
     // send overlap the job this handoff just queued.
     expect(releaseTurnLeaseSpy).not.toHaveBeenCalled();
+    expect(releaseDashboardChatTurn).not.toHaveBeenCalled();
   });
 
   it("fails the held job when stamping it done throws, and still finishes post-turn work", async () => {
@@ -1482,7 +1567,13 @@ describe("POST /api/dashboard/chat, inline (central Gemini) primary path", () =>
         assistantReply: "Done."
       })
     );
-    expect(releaseTurnLeaseSpy).toHaveBeenCalledWith(null);
+    expect(releaseDashboardChatTurn).toHaveBeenCalledWith({
+      threadId: ACTIVE_THREAD_ID,
+      token: LEASE_TOKEN
+    });
+    expect(vi.mocked(failHeldChatJob).mock.invocationCallOrder[0]).toBeLessThan(
+      vi.mocked(releaseDashboardChatTurn).mock.invocationCallOrder[0]
+    );
   });
 
   it("marks the held job failed when the detached turn throws", async () => {
@@ -1496,6 +1587,13 @@ describe("POST /api/dashboard/chat, inline (central Gemini) primary path", () =>
       "boom"
     );
     expect(completeChatJob).not.toHaveBeenCalled();
+    expect(releaseDashboardChatTurn).toHaveBeenCalledWith({
+      threadId: ACTIVE_THREAD_ID,
+      token: LEASE_TOKEN
+    });
+    expect(vi.mocked(failHeldChatJob).mock.invocationCallOrder[0]).toBeLessThan(
+      vi.mocked(releaseDashboardChatTurn).mock.invocationCallOrder[0]
+    );
   });
 
   it("stores the attachment failure on a detached turn", async () => {
@@ -1514,6 +1612,228 @@ describe("POST /api/dashboard/chat, inline (central Gemini) primary path", () =>
     expect(assistantAppend?.[2]).toContain("couldn't read that attachment");
     expect(releaseHeldChatJob).not.toHaveBeenCalled();
     expect(completeChatJob).toHaveBeenCalled();
+    expect(releaseDashboardChatTurn).toHaveBeenCalledWith({
+      threadId: ACTIVE_THREAD_ID,
+      token: LEASE_TOKEN
+    });
+  });
+
+  it("rejects a second send with JSON while a background turn still holds the lease", async () => {
+    let held = false;
+    vi.mocked(claimDashboardChatTurn).mockImplementation(async (threadId: string) => {
+      if (held) return null;
+      held = true;
+      return { threadId, token: LEASE_TOKEN };
+    });
+    vi.mocked(releaseDashboardChatTurn).mockImplementation(async () => {
+      held = false;
+      return true;
+    });
+    const pending = deferTurn();
+    const first = await POST(jsonRequest({ businessId: BIZ, message: "change the promo" }));
+    expect((await readEnvelope(first)).data).toMatchObject({ mode: "background" });
+    expect(releaseDashboardChatTurn).not.toHaveBeenCalled();
+
+    const second = await POST(jsonRequest({ businessId: BIZ, message: "change the promo" }));
+    expect(second.status).toBe(409);
+    expect(second.headers.get("content-type") ?? "").toMatch(/application\/json/);
+    expect((await readEnvelope(second)).error).toEqual({
+      code: "CONFLICT",
+      message: DASHBOARD_CHAT_TURN_BUSY_MESSAGE
+    });
+    expect(vi.mocked(appendMessage).mock.calls.filter((c) => c[1] === "user")).toHaveLength(1);
+    expect(runInlineChatTurn).toHaveBeenCalledTimes(1);
+    expect(insertChatJob).toHaveBeenCalledTimes(1);
+
+    pending.resolveTurn({ ok: true, content: "The promo is live.", drafts: [] });
+    await afterCallbacks[0]();
+    expect(releaseDashboardChatTurn).toHaveBeenCalledWith({
+      threadId: ACTIVE_THREAD_ID,
+      token: LEASE_TOKEN
+    });
+
+    vi.mocked(runInlineChatTurn).mockResolvedValue({
+      ok: true,
+      content: "noted",
+      drafts: []
+    });
+    const third = await POST(jsonRequest({ businessId: BIZ, message: "what changed" }));
+    expect(third.status).toBe(200);
+    expect((await readEnvelope(third)).data).toMatchObject({ mode: "inline" });
+  });
+});
+
+describe("POST /api/dashboard/chat, one in-flight turn per thread", () => {
+  it("keeps the lease longer than maxDuration so a live inline turn is not overtaken", () => {
+    // Background completion is about 240s, inside maxDuration. The lease
+    // has to outlive whichever budget the turn is actually running under.
+    expect(DASHBOARD_CHAT_TURN_LEASE_SECONDS).toBeGreaterThan(maxDuration);
+    expect(DASHBOARD_CHAT_TURN_BUSY_MESSAGE).not.toContain("\u2014");
+  });
+
+  it("rejects a second send with JSON and does not start another turn or store the message", async () => {
+    vi.mocked(claimDashboardChatTurn).mockResolvedValueOnce(null);
+    const res = await POST(jsonRequest({ businessId: BIZ, message: "try again" }));
+    expect(res.status).toBe(409);
+    expect(res.headers.get("content-type") ?? "").toMatch(/application\/json/);
+    const env = await readEnvelope(res);
+    expect(env.ok).toBe(false);
+    expect(env.error).toEqual({
+      code: "CONFLICT",
+      message: DASHBOARD_CHAT_TURN_BUSY_MESSAGE
+    });
+    expect(appendMessage).not.toHaveBeenCalled();
+    expect(listMessages).not.toHaveBeenCalled();
+    expect(runInlineChatTurn).not.toHaveBeenCalled();
+    expect(insertChatJob).not.toHaveBeenCalled();
+    expect(releaseDashboardChatTurn).not.toHaveBeenCalled();
+  });
+
+  it("returns JSON when the lease claim itself fails, and does not start a turn", async () => {
+    vi.mocked(claimDashboardChatTurn).mockRejectedValueOnce(new Error("db down"));
+    const res = await POST(jsonRequest({ businessId: BIZ, message: "hi" }));
+    expect(res.status).toBe(500);
+    expect(res.headers.get("content-type") ?? "").toMatch(/application\/json/);
+    const env = await readEnvelope(res);
+    expect(env.ok).toBe(false);
+    expect(appendMessage).not.toHaveBeenCalled();
+    expect(releaseDashboardChatTurn).not.toHaveBeenCalled();
+  });
+
+  it("keeps the lease when the response read fails after the job is queued", async () => {
+    delete process.env.GOOGLE_API_KEY;
+    vi.mocked(listMessages)
+      .mockResolvedValueOnce([] as never)
+      .mockRejectedValueOnce(new Error("read failed"));
+    const res = await POST(jsonRequest({ businessId: BIZ, message: "hi" }));
+    expect(res.status).toBe(500);
+    expect(res.headers.get("content-type") ?? "").toMatch(/application\/json/);
+    expect(insertChatJob).toHaveBeenCalledTimes(1);
+    expect(releaseDashboardChatTurn).not.toHaveBeenCalled();
+  });
+
+  it("holds the worker lease so a second send cannot start another turn", async () => {
+    delete process.env.GOOGLE_API_KEY;
+    let held = false;
+    vi.mocked(claimDashboardChatTurn).mockImplementation(async (threadId: string) => {
+      if (held) return null;
+      held = true;
+      return { threadId, token: LEASE_TOKEN };
+    });
+
+    const first = await POST(jsonRequest({ businessId: BIZ, message: "first" }));
+    expect(first.status).toBe(200);
+    const firstEnv = await readEnvelope(first);
+    expect(firstEnv.data).toMatchObject({ mode: "worker" });
+    expect(releaseDashboardChatTurn).not.toHaveBeenCalled();
+    expect(appendMessage).toHaveBeenCalledTimes(1);
+
+    const second = await POST(jsonRequest({ businessId: BIZ, message: "second" }));
+    expect(second.status).toBe(409);
+    const secondEnv = await readEnvelope(second);
+    expect(secondEnv.error?.message).toBe(DASHBOARD_CHAT_TURN_BUSY_MESSAGE);
+    expect(appendMessage).toHaveBeenCalledTimes(1);
+    expect(insertChatJob).toHaveBeenCalledTimes(1);
+  });
+
+  it("answers a later inline turn only after the earlier one stored its reply and released", async () => {
+    process.env.GOOGLE_API_KEY = "test-key";
+    let held = false;
+    let releaseGate: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    vi.mocked(claimDashboardChatTurn).mockImplementation(async (threadId: string) => {
+      if (held) return null;
+      held = true;
+      return { threadId, token: LEASE_TOKEN };
+    });
+    vi.mocked(releaseDashboardChatTurn).mockImplementation(async () => {
+      held = false;
+      return true;
+    });
+    vi.mocked(appendMessage).mockImplementation(async (_threadId: string, role: string, content: string) => {
+      return { id: role === "user" ? 99 : 100, role, content, created_at: "now" } as never;
+    });
+    vi.mocked(runInlineChatTurn).mockImplementation(async () => {
+      await gate;
+      return { ok: true, content: "first reply", drafts: [] };
+    });
+
+    const pending = POST(jsonRequest({ businessId: BIZ, message: "first" }));
+    try {
+      await vi.waitFor(
+        () => {
+          expect(runInlineChatTurn).toHaveBeenCalledTimes(1);
+        },
+        { timeout: 5000 }
+      );
+      const second = await POST(jsonRequest({ businessId: BIZ, message: "second" }));
+      expect(second.status).toBe(409);
+      expect(second.headers.get("content-type") ?? "").toMatch(/application\/json/);
+      expect((await readEnvelope(second)).error?.message).toBe(DASHBOARD_CHAT_TURN_BUSY_MESSAGE);
+      // The overlapping send did not store a message or start a model call.
+      expect(vi.mocked(appendMessage).mock.calls.filter((c) => c[1] === "user")).toHaveLength(1);
+      expect(runInlineChatTurn).toHaveBeenCalledTimes(1);
+      expect(releaseDashboardChatTurn).not.toHaveBeenCalled();
+
+      releaseGate();
+      const first = await pending;
+      expect(first.status).toBe(200);
+      expect((await readEnvelope(first)).data).toMatchObject({
+        mode: "inline",
+        assistantMessageId: 100
+      });
+      const assistantIndex = vi
+        .mocked(appendMessage)
+        .mock.calls.findIndex((c) => c[1] === "assistant");
+      const assistantOrder = vi.mocked(appendMessage).mock.invocationCallOrder[assistantIndex];
+      const releaseOrder = vi.mocked(releaseDashboardChatTurn).mock.invocationCallOrder[0];
+      expect(assistantOrder).toBeLessThan(releaseOrder);
+
+      // Let the first turn's fire-and-forget summary read finish so the
+      // next history read is the later turn, not that summary.
+      await new Promise((r) => setTimeout(r, 0));
+      const historyBeforeLaterTurn = vi.mocked(listMessages).mock.calls.length;
+      const third = await POST(jsonRequest({ businessId: BIZ, message: "third" }));
+      expect(third.status).toBe(200);
+      expect(vi.mocked(listMessages).mock.calls.length).toBeGreaterThan(historyBeforeLaterTurn);
+      const laterHistory = vi
+        .mocked(listMessages)
+        .mock.invocationCallOrder.slice(historyBeforeLaterTurn);
+      expect(laterHistory[0]).toBeGreaterThan(releaseOrder);
+    } finally {
+      releaseGate();
+      await pending.catch(() => undefined);
+      delete process.env.GOOGLE_API_KEY;
+    }
+  });
+});
+
+describe("POST /api/dashboard/chat, inline lease release failure", () => {
+  beforeEach(() => {
+    process.env.GOOGLE_API_KEY = "test-key";
+    vi.mocked(runInlineChatTurn).mockResolvedValue({
+      ok: true,
+      content: "Inline reply",
+      drafts: []
+    });
+    vi.mocked(appendMessage).mockImplementation(
+      async (_threadId: string, role: string, content: string) =>
+        ({ id: role === "user" ? 99 : 100, role, content, created_at: "now" }) as never
+    );
+  });
+
+  afterEach(() => {
+    delete process.env.GOOGLE_API_KEY;
+  });
+
+  it("still returns the inline reply when releasing the lease fails", async () => {
+    vi.mocked(releaseDashboardChatTurn).mockRejectedValueOnce(new Error("db down"));
+    const res = await POST(jsonRequest({ businessId: BIZ, message: "hi" }));
+    expect(res.status).toBe(200);
+    const env = await readEnvelope(res);
+    expect(env.data).toMatchObject({ mode: "inline", assistantMessageId: 100 });
   });
 });
 
