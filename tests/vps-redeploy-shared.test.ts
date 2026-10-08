@@ -66,13 +66,12 @@ beforeEach(() => {
     private_key_pem: "key",
     ssh_username: "root"
   } as never);
-  vi.mocked(HostingerClient).mockImplementation(
-    () =>
-      ({
-        getVirtualMachine: () =>
-          Promise.resolve({ ipv4: [{ address: "203.0.113.10" }] })
-      }) as never
-  );
+  vi.mocked(HostingerClient).mockImplementation(function (this: unknown) {
+    return {
+      getVirtualMachine: () =>
+        Promise.resolve({ ipv4: [{ address: "203.0.113.10" }] })
+    };
+  } as never);
   vi.mocked(redeployVpsService).mockResolvedValue({
     ok: true,
     commit: "abc1234",
@@ -155,12 +154,11 @@ describe("handleServiceRedeploy", () => {
   });
 
   it("404s when Hostinger has no IP", async () => {
-    vi.mocked(HostingerClient).mockImplementation(
-      () =>
-        ({
-          getVirtualMachine: () => Promise.resolve({ ipv4: [] })
-        }) as never
-    );
+    vi.mocked(HostingerClient).mockImplementation(function (this: unknown) {
+      return {
+        getVirtualMachine: () => Promise.resolve({ ipv4: [] })
+      };
+    } as never);
     const res = (await handleServiceRedeploy(
       makeRequest({}),
       ctx(),
