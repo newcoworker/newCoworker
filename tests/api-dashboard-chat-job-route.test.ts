@@ -99,6 +99,8 @@ describe("GET /api/dashboard/chat/jobs/[jobId], polling endpoint", () => {
     expect(env.data).not.toHaveProperty("rowboat_conversation_id");
     expect(env.data).not.toHaveProperty("rowboat_state");
     expect(env.data).not.toHaveProperty("business_id");
+    expect(env.data).not.toHaveProperty("result_drafts");
+    expect(env.data).toHaveProperty("drafts", null);
   });
 
   it("returns 404 when the job doesn't exist (UUID is bogus or already deleted)", async () => {

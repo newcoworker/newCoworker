@@ -7,9 +7,13 @@ vi.mock("@/lib/supabase/server", () => ({
 
 import {
   insertChatJob,
+  completeChatJob,
+  releaseHeldChatJob,
+  failHeldChatJob,
   getChatJobById,
   getInFlightChatJobForThread,
   IN_FLIGHT_CHAT_JOB_MAX_AGE_MS,
+  INLINE_PLATFORM_JOB_CLAIMED_BY,
   serializeChatJobStatus,
   type DashboardChatJobRow
 } from "@/lib/db/dashboard-chat-jobs";
@@ -24,12 +28,14 @@ type Chain = {
   limit: ReturnType<typeof vi.fn>;
   single: ReturnType<typeof vi.fn>;
   maybeSingle: ReturnType<typeof vi.fn>;
+  update: ReturnType<typeof vi.fn>;
 };
 
 function chain(): Chain {
   const c: Chain = {
     select: vi.fn(() => c),
     insert: vi.fn(() => c),
+    update: vi.fn(() => c),
     eq: vi.fn(() => c),
     in: vi.fn(() => c),
     gte: vi.fn(() => c),
@@ -79,6 +85,7 @@ const ROW_FIXTURE: DashboardChatJobRow = {
   rowboat_state: FAKE_STATE,
   error_code: null,
   error_detail: null,
+  result_drafts: null,
   created_at: "2026-05-08T16:00:00Z",
   started_at: null,
   completed_at: null
@@ -156,6 +163,133 @@ describe("insertChatJob", () => {
         rowboatState: null
       })
     ).rejects.toThrow(/insertChatJob.*boom/);
+  });
+
+  it("holds a platform inline turn as processing so the worker claim (queued only) skips it", async () => {
+    const c = chain();
+    c.single.mockResolvedValue({
+      data: { ...ROW_FIXTURE, status: "processing", claimed_by: INLINE_PLATFORM_JOB_CLAIMED_BY },
+      error: null
+    });
+    defaultClientSpy.mockReturnValue(makeDb(c));
+
+    await insertChatJob({
+      businessId: BIZ,
+      threadId: THREAD,
+      userMessageId: USER_MSG_ID,
+      inputMessages: FAKE_INPUT,
+      statelessInputMessages: null,
+      rowboatConversationId: null,
+      rowboatState: null,
+      holdForPlatform: true
+    });
+
+    const inserted = c.insert.mock.calls[0][0];
+    expect(inserted.status).toBe("processing");
+    expect(inserted.claimed_by).toBe(INLINE_PLATFORM_JOB_CLAIMED_BY);
+    expect(inserted.attempts).toBe(1);
+    expect(inserted.claimed_at).toBe(inserted.started_at);
+    expect(inserted.claimed_at).toEqual(expect.any(String));
+    expect(inserted).not.toHaveProperty("turn_lease_token");
+  });
+
+  it("stores a turn lease token only when the caller holds one", async () => {
+    const c = chain();
+    c.single.mockResolvedValue({ data: ROW_FIXTURE, error: null });
+    defaultClientSpy.mockReturnValue(makeDb(c));
+    const token = "66666666-6666-4666-8666-666666666666";
+
+    await insertChatJob({
+      businessId: BIZ,
+      threadId: THREAD,
+      userMessageId: USER_MSG_ID,
+      inputMessages: FAKE_INPUT,
+      statelessInputMessages: null,
+      rowboatConversationId: null,
+      rowboatState: null,
+      holdForPlatform: true,
+      turnLeaseToken: token
+    });
+
+    expect(c.insert.mock.calls[0][0].turn_lease_token).toBe(token);
+  });
+});
+
+describe("held platform jobs", () => {
+  function heldDb() {
+    const c = chain();
+    defaultClientSpy.mockReturnValue(makeDb(c));
+    return c;
+  }
+
+  it("completes a held job with the assistant id and drafts", async () => {
+    const c = heldDb();
+    c.maybeSingle.mockResolvedValue({ data: { id: JOB_ID }, error: null });
+    const drafts = [{ kind: "agent", name: "Helper" }];
+    const ok = await completeChatJob(JOB_ID, { assistantMessageId: 7, drafts });
+    expect(ok).toBe(true);
+    expect(c.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        status: "done",
+        assistant_message_id: 7,
+        result_drafts: drafts,
+        error_code: null,
+        error_detail: null
+      })
+    );
+    expect(c.eq).toHaveBeenCalledWith("id", JOB_ID);
+    expect(c.eq).toHaveBeenCalledWith("status", "processing");
+    expect(c.eq).toHaveBeenCalledWith("claimed_by", INLINE_PLATFORM_JOB_CLAIMED_BY);
+  });
+
+  it("returns false when the held row is no longer ours", async () => {
+    const c = heldDb();
+    c.maybeSingle.mockResolvedValue({ data: null, error: null });
+    const ok = await completeChatJob(JOB_ID, { assistantMessageId: 7, drafts: null });
+    expect(ok).toBe(false);
+  });
+
+  it("throws when the update errors", async () => {
+    const c = heldDb();
+    c.maybeSingle.mockResolvedValue({ data: null, error: { message: "boom" } });
+    await expect(
+      completeChatJob(JOB_ID, { assistantMessageId: 7, drafts: null })
+    ).rejects.toThrow(/completeChatJob: boom/);
+  });
+
+  it("uses an injected client instead of the service client", async () => {
+    const c = chain();
+    c.maybeSingle.mockResolvedValue({ data: { id: JOB_ID }, error: null });
+    const ok = await completeChatJob(
+      JOB_ID,
+      { assistantMessageId: 7, drafts: null },
+      makeDb(c) as never
+    );
+    expect(ok).toBe(true);
+    expect(defaultClientSpy).not.toHaveBeenCalled();
+  });
+
+  it("releases a held job back to queued for the worker", async () => {
+    const c = heldDb();
+    c.maybeSingle.mockResolvedValue({ data: { id: JOB_ID }, error: null });
+    const ok = await releaseHeldChatJob(JOB_ID);
+    expect(ok).toBe(true);
+    expect(c.update).toHaveBeenCalledWith({
+      status: "queued",
+      claimed_by: null,
+      claimed_at: null
+    });
+  });
+
+  it("marks a held job error and clips the detail", async () => {
+    const c = heldDb();
+    c.maybeSingle.mockResolvedValue({ data: { id: JOB_ID }, error: null });
+    const ok = await failHeldChatJob(JOB_ID, "inline_background_failed", "x".repeat(600));
+    expect(ok).toBe(true);
+    const patch = c.update.mock.calls[0][0];
+    expect(patch.status).toBe("error");
+    expect(patch.error_code).toBe("inline_background_failed");
+    expect(patch.error_detail).toHaveLength(500);
   });
 });
 
@@ -259,8 +393,16 @@ describe("serializeChatJobStatus", () => {
       errorDetail: null,
       createdAt: ROW_FIXTURE.created_at,
       startedAt: null,
-      completedAt: null
+      completedAt: null,
+      drafts: null
     });
+  });
+
+  it("exposes creation drafts when a detached inline turn stored them", () => {
+    const drafts = [{ kind: "aiflow", definition: { version: 1 }, warnings: [] }];
+    const out = serializeChatJobStatus({ ...ROW_FIXTURE, result_drafts: drafts });
+    expect(out.drafts).toEqual(drafts);
+    expect(out).not.toHaveProperty("result_drafts");
   });
 
   it("surfaces error_code + error_detail when the worker reports a failure", async () => {

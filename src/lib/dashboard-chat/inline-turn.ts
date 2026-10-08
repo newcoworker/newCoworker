@@ -747,8 +747,9 @@ export async function runInlineChatTurn(
      * contradicts actions that really happened. When the budget runs out:
      * committed side effects / drafts degrade to the honest ok:true line;
      * a turn that committed nothing fails fast so the fallback stays safe.
-     * Omitted = per-step timeouts only (dashboard chat's own 300s function
-     * budget applies there).
+     * Dashboard chat passes about 240s so the turn stops before the
+     * function's 300s limit and can still store a reply. Omitted means
+     * per-step timeouts only.
      */
     budgetMs?: number;
     /**
@@ -1005,7 +1006,16 @@ export async function runInlineChatTurn(
     // functionResponse turn).
     contents.push(result.modelContent);
     const responses: Array<{ name: string; response: unknown }> = [];
+    // A model step is capped to the time still left, but a tool that
+    // started with time remaining can use the rest of it. Do not start
+    // another tool once the deadline has passed: that is how a compile
+    // or an edit walks into the function limit with no reply stored.
+    let stopForBudget = false;
     for (const call of result.functionCalls) {
+      if (deadlineMs !== null && Date.now() >= deadlineMs) {
+        stopForBudget = true;
+        break;
+      }
       const response = await executeToolCall(
         args.businessId,
         call,
@@ -1021,6 +1031,15 @@ export async function runInlineChatTurn(
       );
       toolFacts.push(toolTurnFact(call.name, response));
       responses.push({ name: call.name, response });
+    }
+    if (stopForBudget) {
+      logger.warn("dashboard-chat inline turn: budget exhausted", {
+        businessId: args.businessId,
+        step,
+        beforeTool: true
+      });
+      if (drafts.length > 0 || sideEffects.happened) break;
+      return { ok: false, error: "model_failed", detail: "budget_exhausted" };
     }
     contents.push(buildFunctionResponseContent(responses));
     // The post-tool step produces the user-facing wrap-up; interim text

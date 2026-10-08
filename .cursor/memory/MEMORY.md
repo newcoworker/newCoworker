@@ -87,6 +87,7 @@ Project memory store. Read the linked file before acting; do not re-derive a kno
 - [Copy sweeps must scan rendered source](feedback_copy_sweeps_must_scan_rendered_source.md) - i18n catalogs miss hardcoded components
 - [Never squash via reset --soft main](feedback_never_squash_via_reset_soft_main.md) - reverts everything merged since branch; rebase --onto
 - [forEach cap is Cloudflare-bound](project_foreach_cap_is_cloudflare_bound.md) - ~6 items PER PASS; worker chains passes until drained
+- [Dashboard chat Cloudflare 524](project_dashboard_chat_cloudflare_524.md) - detach inline turns still running at 45s; 240s turn budget under the 300s function limit; held jobs are processing/vercel-inline so the worker does not double-run them
 - [An empty page reads as "nothing to do"](project_empty_page_reads_as_nothing_to_do.md) - locked-out portal renders 0 rows + 0 errors; leftover-only alerts go silent
 - [Load-state waits are once per document](project_playwright_load_state_once_per_document.md) - networkidle after a click is a NO-OP
 - [Priority support is a SECOND Stripe subscription](project_priority_support_second_stripe_subscription.md) - invoice.paid needs subscriptionKind gate

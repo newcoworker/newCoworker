@@ -1,5 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+const { afterCallbacks } = vi.hoisted(() => ({
+  afterCallbacks: [] as Array<() => Promise<unknown>>
+}));
+
+vi.mock("next/server", async () => {
+  const actual = await vi.importActual<typeof import("next/server")>("next/server");
+  return {
+    ...actual,
+    after: (cb: () => Promise<unknown>) => {
+      afterCallbacks.push(cb);
+    }
+  };
+});
+
 vi.mock("@/lib/auth", () => ({
   getAuthUser: vi.fn(),
   requireBusinessRole: vi.fn()
@@ -27,7 +41,10 @@ vi.mock("@/lib/db/dashboard-chat", async () => {
 });
 
 vi.mock("@/lib/db/dashboard-chat-jobs", () => ({
-  insertChatJob: vi.fn()
+  insertChatJob: vi.fn(),
+  completeChatJob: vi.fn(async () => true),
+  releaseHeldChatJob: vi.fn(async () => true),
+  failHeldChatJob: vi.fn(async () => true)
 }));
 
 vi.mock("@/lib/customer-memory/db", () => ({
@@ -82,6 +99,23 @@ vi.mock("@/lib/dashboard-chat/schedule-memory-capture", () => ({
   scheduleCaptureOwnerRuleInline: vi.fn()
 }));
 
+vi.mock("@/lib/dashboard-chat/memory-capture", () => ({
+  captureOwnerRuleInline: vi.fn(async () => ({ saved: [] }))
+}));
+
+vi.mock("@/lib/dashboard-chat/inline-background", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/dashboard-chat/inline-background")>(
+    "@/lib/dashboard-chat/inline-background"
+  );
+  return {
+    ...actual,
+    raceInlineTurn: vi.fn(async (turn: Promise<unknown>) => ({
+      status: "ready" as const,
+      result: await turn
+    }))
+  };
+});
+
 vi.mock("@/lib/dashboard-chat/summarizer", () => ({
   shouldSummarize: vi.fn(() => false),
   summarizeThread: vi.fn(async () => ({ ok: true, summary: "" }))
@@ -134,10 +168,29 @@ import {
   reactivateThread,
   touchChatActivity
 } from "@/lib/db/dashboard-chat";
-import { insertChatJob } from "@/lib/db/dashboard-chat-jobs";
+import {
+  completeChatJob,
+  failHeldChatJob,
+  insertChatJob,
+  releaseHeldChatJob
+} from "@/lib/db/dashboard-chat-jobs";
+import * as inlineBackground from "@/lib/dashboard-chat/inline-background";
+import {
+  DASHBOARD_CHAT_BUDGET_REPLY,
+  DASHBOARD_CHAT_TURN_BUDGET_MS,
+  raceInlineTurn
+} from "@/lib/dashboard-chat/inline-background";
+import { logger } from "@/lib/logger";
+
+const releaseTurnLeaseSpy = vi.spyOn(inlineBackground, "releaseBackgroundTurnLease");
+import { captureOwnerRuleInline } from "@/lib/dashboard-chat/memory-capture";
 import { listCustomerMemories } from "@/lib/customer-memory/db";
 import { getChatSpendSnapshotForBusiness } from "@/lib/db/chat-usage";
-import { runInlineChatTurn } from "@/lib/dashboard-chat/inline-turn";
+import {
+  runInlineChatTurn,
+  type InlineChatDraft,
+  type InlineTurnResult
+} from "@/lib/dashboard-chat/inline-turn";
 import { scheduleCaptureOwnerRuleInline } from "@/lib/dashboard-chat/schedule-memory-capture";
 import {
   resolveCalendarConnection,
@@ -192,6 +245,11 @@ async function readEnvelope(res: Response): Promise<{
 
 beforeEach(() => {
   vi.clearAllMocks();
+  afterCallbacks.length = 0;
+  vi.mocked(raceInlineTurn).mockImplementation(async (turn) => ({
+    status: "ready",
+    result: await turn
+  }));
   vi.mocked(getTelnyxVoiceRouteForBusiness).mockResolvedValue(null);
   vi.mocked(getAuthUser).mockResolvedValue({
     email: "owner@example.com",
@@ -848,6 +906,7 @@ describe("POST /api/dashboard/chat, inline (central Gemini) primary path", () =>
     const inlineArgs = vi.mocked(runInlineChatTurn).mock.calls[0][0];
     expect(inlineArgs.systemInstruction).toContain("OWNER MODE");
     expect(inlineArgs.userMessage).toBe("[Dashboard] hi");
+    expect(inlineArgs.budgetMs).toBe(DASHBOARD_CHAT_TURN_BUDGET_MS);
     // Knowledge-tool gate: read from Settings (mocked disabled here) and
     // forwarded so the inline turn only declares the tool when allowed.
     expect(vi.mocked(getAgentToolStates)).toHaveBeenCalledWith(
@@ -1286,6 +1345,143 @@ describe("POST /api/dashboard/chat, inline (central Gemini) primary path", () =>
     await POST(new Request("http://localhost/api/dashboard/chat", { method: "POST", body: form }));
     await new Promise((r) => setTimeout(r, 0));
     expect(scheduleCaptureOwnerRuleInline).not.toHaveBeenCalled();
+  });
+
+  it("stores the budget reply in the response when the turn runs out of time inside the sync window", async () => {
+    vi.mocked(runInlineChatTurn).mockResolvedValueOnce({
+      ok: false,
+      error: "model_failed",
+      detail: "budget_exhausted"
+    });
+    const res = await POST(jsonRequest({ businessId: BIZ, message: "change the lead alert" }));
+    const env = await readEnvelope(res);
+    expect(env.data).toMatchObject({ mode: "inline" });
+    expect(insertChatJob).not.toHaveBeenCalled();
+    const assistantAppend = vi.mocked(appendMessage).mock.calls.find((c) => c[1] === "assistant");
+    expect(assistantAppend?.[2]).toBe(DASHBOARD_CHAT_BUDGET_REPLY);
+    expect(scheduleCaptureOwnerRuleInline).not.toHaveBeenCalled();
+  });
+
+  function deferTurn() {
+    let resolveTurn: (value: InlineTurnResult) => void = () => undefined;
+    let rejectTurn: (err: Error) => void = () => undefined;
+    vi.mocked(runInlineChatTurn).mockImplementation(
+      () =>
+        new Promise((resolve, reject) => {
+          resolveTurn = resolve;
+          rejectTurn = reject;
+        })
+    );
+    vi.mocked(raceInlineTurn).mockResolvedValueOnce({ status: "background" });
+    return {
+      resolveTurn: (value: Parameters<typeof resolveTurn>[0]) => resolveTurn(value),
+      rejectTurn: (err: Error) => rejectTurn(err)
+    };
+  }
+
+  it("returns a background job while the inline turn is still running, then persists the reply in after()", async () => {
+    const pending = deferTurn();
+    const res = await POST(jsonRequest({ businessId: BIZ, message: "change the lead alert" }));
+    expect(res.status).toBe(200);
+    const env = await readEnvelope(res);
+    expect(env.data).toMatchObject({
+      mode: "background",
+      jobId: FAKE_JOB_ID,
+      userMessageId: FAKE_USER_MSG.id
+    });
+    expect(env.data?.assistantMessageId).toBeUndefined();
+    expect(insertChatJob).toHaveBeenCalledWith(
+      expect.objectContaining({ holdForPlatform: true, userMessageId: FAKE_USER_MSG.id })
+    );
+    expect(logger.info).toHaveBeenCalledWith(
+      "dashboard chat: inline turn still running, finishing after the response",
+      expect.objectContaining({ jobId: FAKE_JOB_ID, turnLeaseHandoff: true })
+    );
+    expect(vi.mocked(appendMessage).mock.calls.filter((c) => c[1] === "assistant")).toHaveLength(0);
+    expect(afterCallbacks).toHaveLength(1);
+
+    const drafts = [
+      { kind: "aiflow" as const, definition: { version: 1 }, warnings: ["check the trigger"] }
+    ] as unknown as InlineChatDraft[];
+    pending.resolveTurn({ ok: true, content: "I updated the alert.", drafts });
+    await afterCallbacks[0]();
+
+    const assistantAppend = vi.mocked(appendMessage).mock.calls.find((c) => c[1] === "assistant");
+    expect(assistantAppend?.[2]).toBe("I updated the alert.");
+    expect(completeChatJob).toHaveBeenCalledWith(FAKE_JOB_ID, {
+      assistantMessageId: 100,
+      drafts
+    });
+    expect(releaseHeldChatJob).not.toHaveBeenCalled();
+    expect(captureOwnerRuleInline).toHaveBeenCalledWith(
+      expect.objectContaining({
+        businessId: BIZ,
+        ownerMessage: "change the lead alert",
+        assistantReply: "I updated the alert."
+      })
+    );
+    expect(scheduleCaptureOwnerRuleInline).not.toHaveBeenCalled();
+    expect(releaseTurnLeaseSpy).toHaveBeenCalledWith(null);
+  });
+
+  it("stores the budget reply on a detached turn instead of handing it to the worker", async () => {
+    const pending = deferTurn();
+    await POST(jsonRequest({ businessId: BIZ, message: "change the lead alert" }));
+    pending.resolveTurn({ ok: false, error: "model_failed", detail: "budget_exhausted" });
+    await afterCallbacks[0]();
+    const assistantAppend = vi.mocked(appendMessage).mock.calls.find((c) => c[1] === "assistant");
+    expect(assistantAppend?.[2]).toBe(DASHBOARD_CHAT_BUDGET_REPLY);
+    expect(completeChatJob).toHaveBeenCalledWith(FAKE_JOB_ID, {
+      assistantMessageId: 100,
+      drafts: null
+    });
+    expect(releaseHeldChatJob).not.toHaveBeenCalled();
+    expect(captureOwnerRuleInline).not.toHaveBeenCalled();
+  });
+
+  it("releases a detached text failure onto the same job so the worker can finish it", async () => {
+    const pending = deferTurn();
+    await POST(jsonRequest({ businessId: BIZ, message: "hi" }));
+    pending.resolveTurn({ ok: false, error: "model_failed", detail: "gemini_http_500" });
+    await afterCallbacks[0]();
+    expect(releaseHeldChatJob).toHaveBeenCalledWith(FAKE_JOB_ID);
+    expect(completeChatJob).not.toHaveBeenCalled();
+    expect(vi.mocked(appendMessage).mock.calls.filter((c) => c[1] === "assistant")).toHaveLength(0);
+    expect(insertChatJob).toHaveBeenCalledTimes(1);
+    // The worker keeps the thread lease. Releasing here would let a second
+    // send overlap the job this handoff just queued.
+    expect(releaseTurnLeaseSpy).not.toHaveBeenCalled();
+  });
+
+  it("marks the held job failed when the detached turn throws", async () => {
+    const pending = deferTurn();
+    await POST(jsonRequest({ businessId: BIZ, message: "hi" }));
+    pending.rejectTurn(new Error("boom"));
+    await afterCallbacks[0]();
+    expect(failHeldChatJob).toHaveBeenCalledWith(
+      FAKE_JOB_ID,
+      "inline_background_failed",
+      "boom"
+    );
+    expect(completeChatJob).not.toHaveBeenCalled();
+  });
+
+  it("stores the attachment failure on a detached turn", async () => {
+    const pending = deferTurn();
+    const form = new FormData();
+    form.set("businessId", BIZ);
+    form.set("message", "summarize this");
+    form.set("file", new File(["text"], "notes.txt", { type: "text/plain" }));
+    const res = await POST(
+      new Request("http://localhost/api/dashboard/chat", { method: "POST", body: form })
+    );
+    expect((await readEnvelope(res)).data).toMatchObject({ mode: "background" });
+    pending.resolveTurn({ ok: false, error: "model_failed", detail: "gemini_http_500" });
+    await afterCallbacks[0]();
+    const assistantAppend = vi.mocked(appendMessage).mock.calls.find((c) => c[1] === "assistant");
+    expect(assistantAppend?.[2]).toContain("couldn't read that attachment");
+    expect(releaseHeldChatJob).not.toHaveBeenCalled();
+    expect(completeChatJob).toHaveBeenCalled();
   });
 });
 

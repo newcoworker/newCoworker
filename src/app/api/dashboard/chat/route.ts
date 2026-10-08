@@ -68,6 +68,7 @@
  */
 
 import { bookingLinkPromptLine } from "@/lib/booking-page/prompt-line";
+import { after } from "next/server";
 import { z } from "zod";
 import { getAuthUser, requireBusinessRole } from "@/lib/auth";
 import { errorResponse, handleRouteError, successResponse } from "@/lib/api-response";
@@ -86,8 +87,11 @@ import {
   type DashboardChatThreadRow
 } from "@/lib/db/dashboard-chat";
 import {
+  completeChatJob,
+  failHeldChatJob,
   getInFlightChatJobForThread,
   insertChatJob,
+  releaseHeldChatJob,
   type DashboardChatJobInputMessage
 } from "@/lib/db/dashboard-chat-jobs";
 // NOTE: summarizer triggers used to live here. They moved to the
@@ -110,13 +114,22 @@ import { resolveChatTurnRoute } from "@/lib/dashboard-chat/routing";
 import {
   runInlineChatTurn,
   type InlineChatDraft,
-  type InlineTurnAttachment
+  type InlineTurnAttachment,
+  type InlineTurnResult
 } from "@/lib/dashboard-chat/inline-turn";
+import {
+  DASHBOARD_CHAT_TURN_BUDGET_MS,
+  raceInlineTurn,
+  releaseBackgroundTurnLease,
+  settlementForInlineResult,
+  type InlineSettlement
+} from "@/lib/dashboard-chat/inline-background";
 import {
   EMAIL_SEND_OPEN as EMAIL_BLOCK_OPEN,
   EMAIL_SEND_CLOSE as EMAIL_BLOCK_CLOSE,
   fulfillOwnerEmailBlocks
 } from "@/lib/dashboard-chat/email-blocks";
+import { captureOwnerRuleInline } from "@/lib/dashboard-chat/memory-capture";
 import { scheduleCaptureOwnerRuleInline } from "@/lib/dashboard-chat/schedule-memory-capture";
 import {
   buildMcpBridgeExtraTools,
@@ -139,10 +152,14 @@ import { loadBusinessFlowActivity } from "../../../../../supabase/functions/_sha
 
 export const dynamic = "force-dynamic";
 
-// The worker-fallback enqueue still returns in <2s, but the PRIMARY path
-// now answers inline on central Gemini, and its create_aiflow tool can
-// legitimately spend 1-2 minutes compiling + self-repairing a large
-// automation. Budget the worst tool-loop case, not the enqueue case.
+// The worker-fallback enqueue still returns in <2s. The primary path
+// answers on central Gemini. A fast turn returns in the response. A turn
+// still running after DASHBOARD_CHAT_INLINE_SYNC_MS is detached: the
+// response carries a job id (the browser already polls those) and after()
+// finishes the turn. maxDuration stays 300 because after() counts against
+// it. The turn's own budget is 240s so a reply can still be stored before
+// Vercel kills the invocation. Cloudflare in front of the site 524s a
+// silent origin at about 100s, which is why the response cannot wait.
 export const maxDuration = 300;
 
 // 16k chars (~2-3 pages). The old 4000 cap silently clipped a pasted
@@ -488,6 +505,13 @@ async function emitInlineFallbackTelemetry(
 // =====================================================================
 
 export async function POST(request: Request) {
+  // Set when this response hands the turn to after() or a worker job.
+  // The per-thread lease (dashboard_chat_turn_leases) releases in a
+  // finally on the way out of POST unless this is true. A background
+  // runner then releases when its own work ends, or the lease expires
+  // at 360s if the holder dies. The worker path sets the same flag once
+  // that lease claim is on this branch.
+  let turnLeaseHandoff = false;
   try {
     const user = await getAuthUser();
     if (!user) {
@@ -1032,7 +1056,7 @@ export async function POST(request: Request) {
           error: err instanceof Error ? err.message : String(err)
         });
       }
-      const inline = await runInlineChatTurn({
+      const turnPromise = runInlineChatTurn({
         businessId: body.businessId,
         systemInstruction,
         userMessage: `[Dashboard] ${storedUserMessage}`,
@@ -1045,54 +1069,96 @@ export async function POST(request: Request) {
         // answer") need headroom beyond the default 4 steps.
         maxToolSteps: 6,
         flowEditSource: "ai_edit_dashboard",
-        flowEditActor: user.email ?? user.userId
+        flowEditActor: user.email ?? user.userId,
+        // Stops the tool loop before maxDuration. The route turns a
+        // budget miss into a stored reply instead of dying at 300s.
+        budgetMs: DASHBOARD_CHAT_TURN_BUDGET_MS
       });
+      const raced = await raceInlineTurn(turnPromise);
 
-      if (inline.ok) {
-        // Fulfil any EMAIL_SEND blocks platform-side (same protocol the
-        // worker fulfils via the gateway adapter): the send re-checks the
-        // Settings toggle authoritatively, and the stored reply is the
-        // cleaned text + honest per-email outcomes.
-        const emailOutcome = await fulfillOwnerEmailBlocks({
+      if (raced.status === "background") {
+        // Still running. Return now, well under Cloudflare's 100s, and
+        // finish on this invocation. The held job is what the browser
+        // polls, and what a refresh re-attaches as pendingJob.
+        const job = await insertChatJob({
           businessId: body.businessId,
-          content: inline.content,
-          source: "dashboard_chat"
+          threadId: thread.id,
+          userMessageId: userMsg.id,
+          inputMessages,
+          statelessInputMessages,
+          rowboatConversationId: hasContinuation ? thread.rowboat_conversation_id : null,
+          rowboatState: hasContinuation ? thread.rowboat_state ?? null : null,
+          holdForPlatform: true
         });
+        // The HTTP finally must not drop the thread lease: this turn is
+        // still running. releaseTurnLease is null until claimDashboardChatTurn
+        // is on this branch. Once it is, pass
+        // () => releaseDashboardChatTurn(heldLease) and turnLeaseToken on
+        // the job so a later worker handoff keeps the lease until the
+        // finish trigger. A budget miss still releases in the detached path.
+        turnLeaseHandoff = true;
+        logger.info("dashboard chat: inline turn still running, finishing after the response", {
+          businessId: body.businessId,
+          threadId: thread.id,
+          jobId: job.id,
+          turnLeaseHandoff
+        });
+        after(() =>
+          finishDetachedInlineTurn(turnPromise, {
+            businessId: body.businessId,
+            thread,
+            userMsg,
+            ownerMessage: body.message,
+            hasAttachment: attachment !== null,
+            jobId: job.id,
+            releaseTurnLease: null
+          })
+        );
+        const updated = await listMessages(thread.id);
+        return successResponse({
+          threadId: thread.id,
+          activeThreadId: thread.id,
+          mode: "background",
+          jobId: job.id,
+          userMessageId: userMsg.id,
+          messages: serializeChatMessages(updated)
+        });
+      }
+
+      const outcome = await prepareInlineSettlement(
+        raced.result,
+        attachment !== null,
+        body.businessId
+      );
+      if (outcome.kind === "reply") {
         return await finishInlineTurn({
           businessId: body.businessId,
           thread,
           userMsg,
-          content: emailOutcome.content,
-          drafts: inline.drafts,
-          ownerMessageForCapture: body.message
+          content: outcome.content,
+          drafts: outcome.drafts,
+          ownerMessageForCapture: outcome.captureMemory ? body.message : undefined
         });
       }
 
-      // Inline failed. Attachment turns have no fallback (the worker path
-      // is text-only), store an honest failure reply. Text turns fall
-      // through to the worker enqueue below.
+      // Text failure inside the sync window: the worker enqueue below
+      // owns the reply. Attachment and budget misses never reach here.
       logger.warn("dashboard chat: inline turn failed", {
         businessId: body.businessId,
         threadId: thread.id,
-        error: inline.error,
-        detail: inline.detail
+        error: raced.result.ok ? undefined : raced.result.error,
+        detail: raced.result.ok ? undefined : raced.result.detail
       });
-      if (attachment) {
-        return await finishInlineTurn({
-          businessId: body.businessId,
-          thread,
-          userMsg,
-          content:
-            "I couldn't read that attachment right now, please try again in a moment.",
-          drafts: []
-        });
-      }
       // A dying primary path must be LOUD: the July 2026 dead-model id
       // (gemini-3.1-flash) demoted every text turn to the worker for weeks
       // with zero signal. Emitted only for turns that actually fall through
       // to the worker enqueue below (attachment turns store an inline
       // failure reply instead, they never demote). Best-effort.
-      void emitInlineFallbackTelemetry(body.businessId, "inline_failed", inline.detail ?? inline.error);
+      void emitInlineFallbackTelemetry(
+        body.businessId,
+        "inline_failed",
+        raced.result.ok ? undefined : (raced.result.detail ?? raced.result.error)
+      );
     }
 
     // === Worker fallback: enqueue exactly as the pre-inline pipeline ===
@@ -1137,10 +1203,131 @@ export async function POST(request: Request) {
 }
 
 /**
+ * Email fulfilment (inline success only) plus the shared settlement.
+ * A budget miss and an attachment failure become stored replies. Any
+ * other text failure is handed to the worker.
+ */
+async function prepareInlineSettlement(
+  inline: InlineTurnResult,
+  hasAttachment: boolean,
+  businessId: string
+): Promise<InlineSettlement> {
+  if (!inline.ok) return settlementForInlineResult(inline, hasAttachment);
+  // Fulfil any EMAIL_SEND blocks platform-side (same protocol the
+  // worker fulfils via the gateway adapter): the send re-checks the
+  // Settings toggle authoritatively, and the stored reply is the
+  // cleaned text plus honest per-email outcomes.
+  const emailOutcome = await fulfillOwnerEmailBlocks({
+    businessId,
+    content: inline.content,
+    source: "dashboard_chat"
+  });
+  return settlementForInlineResult(
+    { ok: true, content: emailOutcome.content, drafts: inline.drafts },
+    hasAttachment
+  );
+}
+
+/**
+ * The inline turn outlived the sync window. Persist whatever it settles
+ * to, on the job the browser is already polling. A text failure is
+ * released back to `queued` so the VPS worker finishes THAT job (no
+ * second row). That handoff keeps the thread lease on the job. Every
+ * other ending releases it. A thrown turn marks the job error so the
+ * poll stops.
+ */
+async function finishDetachedInlineTurn(
+  turnPromise: Promise<InlineTurnResult>,
+  ctx: {
+    businessId: string;
+    thread: DashboardChatThreadRow;
+    userMsg: { id: number };
+    ownerMessage: string;
+    hasAttachment: boolean;
+    jobId: string;
+    /** Null until this request holds a dashboard_chat_turn_leases token. */
+    releaseTurnLease: (() => Promise<boolean>) | null;
+  }
+): Promise<void> {
+  let assistantWritten = false;
+  // Worker handoff keeps the lease. The job-finish trigger releases it
+  // when that job reaches done or error, and claim_chat_job extends it.
+  let keepTurnLease = false;
+  try {
+    const inline = await turnPromise;
+    const outcome = await prepareInlineSettlement(inline, ctx.hasAttachment, ctx.businessId);
+    if (outcome.kind === "worker") {
+      keepTurnLease = true;
+      logger.warn("dashboard chat: inline turn failed", {
+        businessId: ctx.businessId,
+        threadId: ctx.thread.id,
+        error: inline.ok ? undefined : inline.error,
+        detail: inline.ok ? undefined : inline.detail
+      });
+      void emitInlineFallbackTelemetry(
+        ctx.businessId,
+        "inline_failed",
+        inline.ok ? undefined : (inline.detail ?? inline.error)
+      );
+      const released = await releaseHeldChatJob(ctx.jobId);
+      if (!released) {
+        logger.warn("dashboard chat: could not hand the held job to the worker", {
+          jobId: ctx.jobId
+        });
+      }
+      return;
+    }
+    await finishInlineTurn({
+      businessId: ctx.businessId,
+      thread: ctx.thread,
+      userMsg: ctx.userMsg,
+      content: outcome.content,
+      drafts: outcome.drafts,
+      ownerMessageForCapture: outcome.captureMemory ? ctx.ownerMessage : undefined,
+      awaitPostTasks: true,
+      onAssistantWritten: async (assistantMessageId) => {
+        assistantWritten = true;
+        const stamped = await completeChatJob(ctx.jobId, {
+          assistantMessageId,
+          drafts: outcome.drafts.length > 0 ? outcome.drafts : null
+        });
+        if (!stamped) {
+          logger.warn("dashboard chat: held job was no longer ours when the reply was ready", {
+            jobId: ctx.jobId
+          });
+        }
+      }
+    });
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    logger.error("dashboard chat: detached inline turn failed", {
+      businessId: ctx.businessId,
+      jobId: ctx.jobId,
+      error: detail
+    });
+    if (!assistantWritten) {
+      await failHeldChatJob(ctx.jobId, "inline_background_failed", detail).catch((failErr) => {
+        logger.warn("dashboard chat: could not mark the held job failed", {
+          jobId: ctx.jobId,
+          error: failErr instanceof Error ? failErr.message : String(failErr)
+        });
+      });
+    }
+  } finally {
+    if (!keepTurnLease) {
+      await releaseBackgroundTurnLease(ctx.releaseTurnLease);
+    }
+  }
+}
+
+/**
  * Persist an inline turn's assistant reply and run the post-turn tasks the
  * worker path performs after its own insert: thread bump, keep-warm touch,
- * fire-and-forget rolling-summary check, and (for real model replies)
- * fire-and-forget owner-rule memory capture. Returns the POST response.
+ * rolling-summary check, and (for real model replies) owner-rule memory
+ * capture. Returns the POST response. `awaitPostTasks` is for the detached
+ * path: that work runs inside `after()`, so a floating promise would be
+ * frozen when the callback returns. The in-request path keeps the old
+ * fire-and-forget shape (memory capture goes through `after()` itself).
  */
 async function finishInlineTurn(args: {
   businessId: string;
@@ -1150,8 +1337,13 @@ async function finishInlineTurn(args: {
   drafts: InlineChatDraft[];
   /** The owner's raw message, presence enables memory capture. */
   ownerMessageForCapture?: string;
+  /** Detached turns await summary and capture. The in-request path does not. */
+  awaitPostTasks?: boolean;
+  /** Fires once the assistant row exists, before the slower post tasks. */
+  onAssistantWritten?: (assistantMessageId: number) => Promise<void>;
 }): Promise<Response> {
   const assistantMsg = await appendMessage(args.thread.id, "assistant", args.content);
+  if (args.onAssistantWritten) await args.onAssistantWritten(assistantMsg.id);
 
   const db = await createSupabaseServiceClient();
   const { error: threadErr } = await db
@@ -1168,11 +1360,12 @@ async function finishInlineTurn(args: {
   // path touches at claim AND completion).
   await touchChatActivity(args.businessId).catch(() => undefined);
 
-  // Fire-and-forget rolling-summary check: both turns are persisted, so
-  // this sees the complete exchange (the exact ordering the PR #79 worker
-  // handoff was built to preserve). Self-healing, a dropped check just
-  // runs on the next turn.
-  void (async () => {
+  // Rolling-summary check: both turns are persisted, so this sees the
+  // complete exchange (the exact ordering the PR #79 worker handoff was
+  // built to preserve). Self-healing, a dropped check just runs on the
+  // next turn. The in-request path leaves it floating. The detached path
+  // awaits it, because after() freezes leftover promises when it returns.
+  const summaryTask = (async () => {
     try {
       const freshThread = await getThreadById(args.thread.id);
       if (!freshThread) return;
@@ -1189,18 +1382,25 @@ async function finishInlineTurn(args: {
       });
     }
   })();
+  if (args.awaitPostTasks) await summaryTask;
 
   // Owner-rule capture (silent, best-effort, worker parity; see
-  // src/lib/dashboard-chat/memory-capture.ts). Deferred via after() so the
-  // capture (and the graph ingest it chains into) reliably completes on
-  // Vercel; a bare fire-and-forget promise is frozen when the response
-  // flushes (same rationale as scheduleVaultSync).
+  // src/lib/dashboard-chat/memory-capture.ts). The in-request path defers
+  // via after() so the capture (and the graph ingest it chains into)
+  // reliably completes on Vercel. The detached path is already inside
+  // after(), and a nested after() throws once the response has flushed,
+  // so it awaits the capture directly.
   if (args.ownerMessageForCapture) {
-    scheduleCaptureOwnerRuleInline({
+    const captureArgs = {
       businessId: args.businessId,
       ownerMessage: args.ownerMessageForCapture,
       assistantReply: args.content
-    });
+    };
+    if (args.awaitPostTasks) {
+      await captureOwnerRuleInline(captureArgs);
+    } else {
+      scheduleCaptureOwnerRuleInline(captureArgs);
+    }
   }
 
   const updated = await listMessages(args.thread.id);

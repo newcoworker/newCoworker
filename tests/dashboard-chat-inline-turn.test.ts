@@ -1560,19 +1560,95 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
     );
     expect(res).toEqual({ ok: false, error: "model_failed", detail: "budget_exhausted" });
     // Only the first step ran; the second was refused by the budget check.
+    // The tool the late step asked for must not start either: the deadline
+    // already passed while the model was thinking.
+    expect(chatStep).toHaveBeenCalledTimes(1);
+    expect(runActionTool).not.toHaveBeenCalled();
+  });
+
+  it("fails the next model step when a read tool already spent the budget and nothing was committed", async () => {
+    // The tool itself starts with time left, so the per-tool check lets it
+    // finish. The following model step is the one that must stop, and with
+    // no draft and no committed side effect the turn fails fast.
+    const lookupKnowledge = vi.fn(async () => {
+      await new Promise((r) => setTimeout(r, 40));
+      return { ok: true as const, data: { answer: "We open at 9." } };
+    });
+    const chatStep = vi.fn(async () =>
+      toolStep("business_knowledge_lookup", { question: "hours?" })
+    );
+    const res = await runInlineChatTurn(baseArgs({ budgetMs: 25 }), {
+      chatStep,
+      lookupKnowledge
+    });
+    expect(res).toEqual({ ok: false, error: "model_failed", detail: "budget_exhausted" });
+    expect(lookupKnowledge).toHaveBeenCalledTimes(1);
     expect(chatStep).toHaveBeenCalledTimes(1);
   });
 
   it("budget exhaustion AFTER a committed side effect degrades to the honest ok:true line", async () => {
-    const runActionTool = vi.fn(async () => ({ ok: true, messageId: "m1", toE164: "+15145188192" }));
-    const chatStep = vi.fn(async (_p: GeminiChatStepParams) => {
-      await new Promise((r) => setTimeout(r, 10));
-      return toolStep("send_sms", { toE164: "+15145188192", body: "hi" });
+    const runActionTool = vi.fn(async () => {
+      await new Promise((r) => setTimeout(r, 40));
+      return { ok: true, messageId: "m1", toE164: "+15145188192" };
     });
+    const chatStep = vi.fn(async (_p: GeminiChatStepParams) =>
+      toolStep("send_sms", { toE164: "+15145188192", body: "hi" })
+    );
     const res = await runInlineChatTurn(
-      baseArgs({ actionToolGates: ALL_ON, budgetMs: 5 }),
+      baseArgs({ actionToolGates: ALL_ON, budgetMs: 25 }),
       { chatStep, runActionTool }
     );
+    expect(res.ok).toBe(true);
+    if (res.ok) expect(res.content).toContain("Text sent to +15145188192");
+    expect(chatStep).toHaveBeenCalledTimes(1);
+    expect(runActionTool).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not start a later tool once the budget is spent, and keeps a draft already produced", async () => {
+    const compileFlow = vi.fn(async () => {
+      await new Promise((r) => setTimeout(r, 40));
+      return { ok: true as const, definition: VALID_DEFINITION, warnings: ["check step 2"] };
+    });
+    const chatStep = vi.fn(async (_p: GeminiChatStepParams) => ({
+      text: null,
+      functionCalls: [
+        { name: "create_aiflow", args: { description: "text every new lead" } },
+        { name: "create_agent", args: { name: "Helper", instructions: "Help.", output_format: "markdown" } }
+      ],
+      modelContent: { role: "model" as const, parts: [{ text: "" }] },
+      usage: { promptTokens: 10, outputTokens: 10 }
+    }));
+    const res = await runInlineChatTurn(baseArgs({ budgetMs: 25 }), { chatStep, compileFlow });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.drafts).toEqual([
+        { kind: "aiflow", definition: VALID_DEFINITION, warnings: ["check step 2"] }
+      ]);
+      expect(res.content).toContain("prepared a draft");
+    }
+    expect(compileFlow).toHaveBeenCalledTimes(1);
+    expect(chatStep).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not start a later tool after a committed side effect once the budget is spent", async () => {
+    const runActionTool = vi.fn(async () => {
+      await new Promise((r) => setTimeout(r, 40));
+      return { ok: true, messageId: "m1", toE164: "+15145188192" };
+    });
+    const chatStep = vi.fn(async (_p: GeminiChatStepParams) => ({
+      text: null,
+      functionCalls: [
+        { name: "send_sms", args: { toE164: "+15145188192", body: "one" } },
+        { name: "send_sms", args: { toE164: "+15145188192", body: "two" } }
+      ],
+      modelContent: { role: "model" as const, parts: [{ text: "" }] },
+      usage: { promptTokens: 10, outputTokens: 10 }
+    }));
+    const res = await runInlineChatTurn(
+      baseArgs({ actionToolGates: ALL_ON, budgetMs: 25 }),
+      { chatStep, runActionTool }
+    );
+    expect(runActionTool).toHaveBeenCalledTimes(1);
     expect(res.ok).toBe(true);
     if (res.ok) expect(res.content).toContain("Text sent to +15145188192");
     expect(chatStep).toHaveBeenCalledTimes(1);
