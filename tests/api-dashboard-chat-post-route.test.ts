@@ -176,13 +176,10 @@ import {
 } from "@/lib/db/dashboard-chat-jobs";
 import * as inlineBackground from "@/lib/dashboard-chat/inline-background";
 import {
-  DASHBOARD_CHAT_BUDGET_REPLY,
   DASHBOARD_CHAT_TURN_BUDGET_MS,
   raceInlineTurn
 } from "@/lib/dashboard-chat/inline-background";
 import { logger } from "@/lib/logger";
-
-const releaseTurnLeaseSpy = vi.spyOn(inlineBackground, "releaseBackgroundTurnLease");
 import { captureOwnerRuleInline } from "@/lib/dashboard-chat/memory-capture";
 import { listCustomerMemories } from "@/lib/customer-memory/db";
 import { getChatSpendSnapshotForBusiness } from "@/lib/db/chat-usage";
@@ -197,6 +194,10 @@ import {
   resolveEmailConnection
 } from "@/lib/voice-tools/connections";
 import { getBusinessRoleForEmail } from "@/lib/db/business-members";
+
+const releaseTurnLeaseSpy = vi.spyOn(inlineBackground, "releaseBackgroundTurnLease");
+const BUDGET_REPLY =
+  "I couldn't finish that in time. Please send it again and I'll continue from here.";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
 const OTHER_BIZ = "22222222-2222-4222-8222-222222222222";
@@ -1358,7 +1359,7 @@ describe("POST /api/dashboard/chat, inline (central Gemini) primary path", () =>
     expect(env.data).toMatchObject({ mode: "inline" });
     expect(insertChatJob).not.toHaveBeenCalled();
     const assistantAppend = vi.mocked(appendMessage).mock.calls.find((c) => c[1] === "assistant");
-    expect(assistantAppend?.[2]).toBe(DASHBOARD_CHAT_BUDGET_REPLY);
+    expect(assistantAppend?.[2]).toBe(BUDGET_REPLY);
     expect(scheduleCaptureOwnerRuleInline).not.toHaveBeenCalled();
   });
 
@@ -1430,7 +1431,7 @@ describe("POST /api/dashboard/chat, inline (central Gemini) primary path", () =>
     pending.resolveTurn({ ok: false, error: "model_failed", detail: "budget_exhausted" });
     await afterCallbacks[0]();
     const assistantAppend = vi.mocked(appendMessage).mock.calls.find((c) => c[1] === "assistant");
-    expect(assistantAppend?.[2]).toBe(DASHBOARD_CHAT_BUDGET_REPLY);
+    expect(assistantAppend?.[2]).toBe(BUDGET_REPLY);
     expect(completeChatJob).toHaveBeenCalledWith(FAKE_JOB_ID, {
       assistantMessageId: 100,
       drafts: null

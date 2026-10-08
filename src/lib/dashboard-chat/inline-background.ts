@@ -29,11 +29,11 @@ export const DASHBOARD_CHAT_TURN_BUDGET_MS = 240_000;
 export const DASHBOARD_CHAT_INLINE_SYNC_MS = 45_000;
 
 /** Stored when the 240s budget runs out before an answer. No em dash. */
-export const DASHBOARD_CHAT_BUDGET_REPLY =
+const DASHBOARD_CHAT_BUDGET_REPLY =
   "I couldn't finish that in time. Please send it again and I'll continue from here.";
 
 /** Stored when an attachment turn cannot run. Same sentence the route has always used. */
-export const DASHBOARD_CHAT_ATTACHMENT_FAILURE =
+const DASHBOARD_CHAT_ATTACHMENT_FAILURE =
   "I couldn't read that attachment right now, please try again in a moment.";
 
 export type InlineSettlement =

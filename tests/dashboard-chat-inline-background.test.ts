@@ -1,13 +1,16 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  DASHBOARD_CHAT_ATTACHMENT_FAILURE,
-  DASHBOARD_CHAT_BUDGET_REPLY,
   DASHBOARD_CHAT_INLINE_SYNC_MS,
   DASHBOARD_CHAT_TURN_BUDGET_MS,
   raceInlineTurn,
   releaseBackgroundTurnLease,
   settlementForInlineResult
 } from "@/lib/dashboard-chat/inline-background";
+
+const BUDGET_REPLY =
+  "I couldn't finish that in time. Please send it again and I'll continue from here.";
+const ATTACHMENT_FAILURE =
+  "I couldn't read that attachment right now, please try again in a moment.";
 import { logger } from "@/lib/logger";
 
 vi.mock("@/lib/logger", () => ({
@@ -54,11 +57,11 @@ describe("settlementForInlineResult", () => {
     );
     expect(missed).toEqual({
       kind: "reply",
-      content: DASHBOARD_CHAT_BUDGET_REPLY,
+      content: BUDGET_REPLY,
       drafts: [],
       captureMemory: false
     });
-    expect(DASHBOARD_CHAT_BUDGET_REPLY).not.toContain("\u2014");
+    expect(BUDGET_REPLY).not.toContain("\u2014");
   });
 
   it("stores the attachment failure instead of handing the turn to the worker", () => {
@@ -66,7 +69,7 @@ describe("settlementForInlineResult", () => {
       settlementForInlineResult({ ok: false, error: "model_failed", detail: "gemini_http_500" }, true)
     ).toEqual({
       kind: "reply",
-      content: DASHBOARD_CHAT_ATTACHMENT_FAILURE,
+      content: ATTACHMENT_FAILURE,
       drafts: [],
       captureMemory: false
     });

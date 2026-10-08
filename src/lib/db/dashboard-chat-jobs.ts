@@ -27,7 +27,7 @@ export type DashboardChatJobStatus = "queued" | "processing" | "done" | "error";
  * under this name is not run a second time on the VPS. reclaim_stale_chat_jobs
  * can still return it to the queue if the function dies.
  */
-export const INLINE_PLATFORM_JOB_CLAIMED_BY = "vercel-inline";
+const INLINE_PLATFORM_JOB_CLAIMED_BY = "vercel-inline";
 
 /**
  * One pre-built Rowboat input message. The Vercel route assembles the

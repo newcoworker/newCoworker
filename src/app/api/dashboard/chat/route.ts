@@ -118,6 +118,7 @@ import {
   type InlineTurnResult
 } from "@/lib/dashboard-chat/inline-turn";
 import {
+  DASHBOARD_CHAT_INLINE_SYNC_MS,
   DASHBOARD_CHAT_TURN_BUDGET_MS,
   raceInlineTurn,
   releaseBackgroundTurnLease,
@@ -1074,7 +1075,7 @@ export async function POST(request: Request) {
         // budget miss into a stored reply instead of dying at 300s.
         budgetMs: DASHBOARD_CHAT_TURN_BUDGET_MS
       });
-      const raced = await raceInlineTurn(turnPromise);
+      const raced = await raceInlineTurn(turnPromise, DASHBOARD_CHAT_INLINE_SYNC_MS);
 
       if (raced.status === "background") {
         // Still running. Return now, well under Cloudflare's 100s, and

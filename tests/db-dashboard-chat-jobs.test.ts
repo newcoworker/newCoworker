@@ -13,7 +13,6 @@ import {
   getChatJobById,
   getInFlightChatJobForThread,
   IN_FLIGHT_CHAT_JOB_MAX_AGE_MS,
-  INLINE_PLATFORM_JOB_CLAIMED_BY,
   serializeChatJobStatus,
   type DashboardChatJobRow
 } from "@/lib/db/dashboard-chat-jobs";
@@ -168,7 +167,7 @@ describe("insertChatJob", () => {
   it("holds a platform inline turn as processing so the worker claim (queued only) skips it", async () => {
     const c = chain();
     c.single.mockResolvedValue({
-      data: { ...ROW_FIXTURE, status: "processing", claimed_by: INLINE_PLATFORM_JOB_CLAIMED_BY },
+      data: { ...ROW_FIXTURE, status: "processing", claimed_by: "vercel-inline" },
       error: null
     });
     defaultClientSpy.mockReturnValue(makeDb(c));
@@ -186,7 +185,7 @@ describe("insertChatJob", () => {
 
     const inserted = c.insert.mock.calls[0][0];
     expect(inserted.status).toBe("processing");
-    expect(inserted.claimed_by).toBe(INLINE_PLATFORM_JOB_CLAIMED_BY);
+    expect(inserted.claimed_by).toBe("vercel-inline");
     expect(inserted.attempts).toBe(1);
     expect(inserted.claimed_at).toBe(inserted.started_at);
     expect(inserted.claimed_at).toEqual(expect.any(String));
@@ -239,7 +238,7 @@ describe("held platform jobs", () => {
     );
     expect(c.eq).toHaveBeenCalledWith("id", JOB_ID);
     expect(c.eq).toHaveBeenCalledWith("status", "processing");
-    expect(c.eq).toHaveBeenCalledWith("claimed_by", INLINE_PLATFORM_JOB_CLAIMED_BY);
+    expect(c.eq).toHaveBeenCalledWith("claimed_by", "vercel-inline");
   });
 
   it("returns false when the held row is no longer ours", async () => {
