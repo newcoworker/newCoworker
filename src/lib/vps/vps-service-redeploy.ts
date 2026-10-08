@@ -13,8 +13,11 @@
 import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import * as path from "node:path";
-import * as tar from "tar";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { sshExec } from "@/lib/hostinger/ssh";
+
+const execFileAsync = promisify(execFile);
 
 export type VpsServiceSpec = {
   /** Key used in API routes and logs, e.g. "voice-bridge". */
@@ -78,18 +81,14 @@ async function packServiceSource(
     `vps-service-${spec.key}-${Date.now()}-${Math.floor(Math.random() * 1e6)}.tar`
   );
   try {
-    await tar.c(
-      {
-        gzip: false,
-        cwd: process.cwd(),
-        file: tmpFile,
-        filter: (p) => {
-          const rel = path.relative(spec.sourceDir, p);
-          return !excludes.some((e) => rel === e || rel.startsWith(`${e}/`));
-        }
-      },
-      [spec.sourceDir]
-    );
+    // Build the tar via the system tar binary (available on Vercel and in
+    // CI). Avoids bundling the npm `tar` package into the server function.
+    const args = ["-cf", tmpFile, "--exclude=.git"];
+    for (const e of excludes) {
+      if (e !== ".git") args.push(`--exclude=${e}`);
+    }
+    args.push("-C", process.cwd(), spec.sourceDir);
+    await execFileAsync("tar", args);
     const archive = await fs.readFile(tmpFile);
     if (archive.length === 0)
       throw new Error(`packed ${spec.key} archive is empty`);
