@@ -1,0 +1,87 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("@/lib/hostinger/ssh", () => ({ sshExec: vi.fn() }));
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return { ...actual, execFile: vi.fn() };
+});
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...actual,
+    promises: {
+      ...actual.promises,
+      readFile: vi.fn(),
+      unlink: vi.fn()
+    }
+  };
+});
+
+import { redeployVpsService, VPS_SERVICES } from "@/lib/vps/vps-service-redeploy";
+import { sshExec } from "@/lib/hostinger/ssh";
+import { execFile } from "node:child_process";
+import { promises as fs } from "node:fs";
+
+const TARGET = {
+  host: "203.0.113.10",
+  username: "root",
+  privateKeyPem: "key"
+};
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  vi.mocked(fs.readFile).mockResolvedValue(Buffer.from("fake-tar-bytes"));
+  vi.mocked(fs.unlink).mockResolvedValue(undefined as never);
+  vi.mocked(execFile).mockImplementation(((...args: unknown[]) => {
+    const cb = args[args.length - 1] as (err: null, stdout: string, stderr: string) => void;
+    cb(null, "", "");
+  }) as never);
+  vi.mocked(sshExec).mockResolvedValue({
+    ok: true,
+    stdout: "done",
+    stderr: "",
+    exitCode: 0
+  } as never);
+});
+
+describe("redeployVpsService", () => {
+  it("packs, builds script, and runs via ssh", async () => {
+    const onLog = vi.fn();
+    const result = await redeployVpsService({
+      spec: VPS_SERVICES["voice-bridge"],
+      target: TARGET,
+      onLog
+    });
+    expect(result.ok).toBe(true);
+    expect(result.commit).toBeDefined();
+    expect(result.archiveSha256).toBeDefined();
+    expect(vi.mocked(execFile)).toHaveBeenCalled();
+    expect(vi.mocked(sshExec)).toHaveBeenCalledTimes(1);
+    const sshArgs = vi.mocked(sshExec).mock.calls[0][0] as { stdin: string };
+    expect(sshArgs.stdin).toContain("voice-bridge");
+  });
+
+  it("returns failure when ssh fails", async () => {
+    vi.mocked(sshExec).mockResolvedValue({
+      ok: false,
+      stdout: "",
+      stderr: "ssh error",
+      exitCode: 1
+    } as never);
+    const result = await redeployVpsService({
+      spec: VPS_SERVICES["chat-worker"],
+      target: TARGET
+    });
+    expect(result.ok).toBe(false);
+  });
+
+  it("throws when archive is empty", async () => {
+    vi.mocked(fs.readFile).mockResolvedValue(Buffer.from(""));
+    await expect(
+      redeployVpsService({
+        spec: VPS_SERVICES["aiflow-render"],
+        target: TARGET
+      })
+    ).rejects.toThrow("empty");
+  });
+});
