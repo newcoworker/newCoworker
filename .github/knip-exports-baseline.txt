@@ -1582,6 +1582,8 @@ src/lib/stripe/subscription-discount.ts :: planProductIdFromSubscription
 src/lib/team/tier-gate.ts :: TEAM_ACCESS_TIER_MESSAGE
 src/lib/teams/auth.ts :: resetTeamsJwksStateForTests
 src/lib/teams/client.ts :: resetTeamsTokenStateForTests
+src/lib/telnyx/active-session.ts :: VoiceSessionLiveness
+src/lib/telnyx/active-session.ts :: classifyVoiceSession
 src/lib/telnyx/alpha-sender.ts :: ALPHA_NO_REPLY_LINE
 src/lib/telnyx/assign-did.ts :: resolveDefaultForwardToE164
 src/lib/telnyx/bridge-health.ts :: BRIDGE_FRESHNESS_THRESHOLD_MS
@@ -1682,6 +1684,7 @@ src/lib/vps/term-renewal-sweep.ts :: findCatalogFirstPeriodCents
 src/lib/vps/term-renewal-sweep.ts :: latestPurchaseStamp
 src/lib/vps/term-renewal-sweep.ts :: meetsRenewalSavingsThreshold
 src/lib/vps/term-renewal-sweep.ts :: renewalSavingsRatio
+src/lib/vps/vps-service-redeploy.ts :: buildServiceRemoteScript
 src/lib/webchat/db.ts :: WEBCHAT_ENGINE_HISTORY_MARKER
 src/lib/webchat/db.ts :: WEBCHAT_PLATFORM_RECLAIM_AFTER_MS
 src/lib/webchat/db.ts :: WEBCHAT_PLATFORM_WORKER_ID
