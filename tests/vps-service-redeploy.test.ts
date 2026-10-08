@@ -71,6 +71,16 @@ beforeEach(() => {
 describe("redeployVpsService", () => {
   it("packs, builds script, and runs via ssh", async () => {
     const onLog = vi.fn();
+    // Make sshExec invoke the onStdout callback to cover onChunk.
+    vi.mocked(sshExec).mockImplementation(async (opts: unknown) => {
+      const o = opts as {
+        onStdout?: (c: string) => void;
+        onStderr?: (c: string) => void;
+      };
+      o.onStdout?.("out-chunk");
+      o.onStderr?.("err-chunk");
+      return { ok: true, stdout: "done", stderr: "", exitCode: 0 };
+    });
     const result = await redeployVpsService({
       spec: VPS_SERVICES["voice-bridge"],
       target: TARGET,
@@ -83,6 +93,8 @@ describe("redeployVpsService", () => {
     expect(vi.mocked(sshExec)).toHaveBeenCalledTimes(1);
     const sshArgs = vi.mocked(sshExec).mock.calls[0][0] as { stdin: string };
     expect(sshArgs.stdin).toContain("voice-bridge");
+    expect(onLog).toHaveBeenCalledWith("out-chunk");
+    expect(onLog).toHaveBeenCalledWith("err-chunk");
   });
 
   it("returns failure when ssh fails", async () => {
@@ -109,5 +121,31 @@ describe("redeployVpsService", () => {
         target: TARGET
       })
     ).rejects.toThrow("empty");
+  });
+
+  it("throws when marker file is missing", async () => {
+    vi.mocked(fs.readFile).mockImplementation(((path: unknown) =>
+      isMarkerFile(String(path))
+        ? Promise.reject(new Error("ENOENT"))
+        : Promise.resolve(Buffer.from("fake-tar-bytes"))) as never);
+    await expect(
+      redeployVpsService({
+        spec: VPS_SERVICES["voice-bridge"],
+        target: TARGET
+      })
+    ).rejects.toThrow("not found in this deployment bundle");
+  });
+
+  it("throws when marker is missing from source", async () => {
+    vi.mocked(fs.readFile).mockImplementation(((path: unknown) =>
+      isMarkerFile(String(path))
+        ? Promise.resolve('{"name":"x"} no marker here')
+        : Promise.resolve(Buffer.from("fake-tar-bytes"))) as never);
+    await expect(
+      redeployVpsService({
+        spec: VPS_SERVICES["voice-bridge"],
+        target: TARGET
+      })
+    ).rejects.toThrow("missing its code marker");
   });
 });
