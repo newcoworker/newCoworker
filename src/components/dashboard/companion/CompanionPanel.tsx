@@ -110,8 +110,11 @@ function CompanionChatBody({ businessId, onClose }: { businessId: string; onClos
     error,
     isPaused,
     viewingThreadId,
+    awaitingLateReply,
+    canCheckAgain,
     setError,
     send,
+    checkAgain,
     selectThread,
     deleteThread,
     startNewConversation
@@ -227,9 +230,22 @@ function CompanionChatBody({ businessId, onClose }: { businessId: string; onClos
       </div>
 
       {error && (
-        <p className="border-b border-spark-orange/30 bg-spark-orange/10 px-4 py-2 text-xs text-spark-orange">
-          {error}
-        </p>
+        <div className="border-b border-spark-orange/30 bg-spark-orange/10 px-4 py-2">
+          <p className="text-xs text-spark-orange">{error}</p>
+          {canCheckAgain && (
+            <button
+              type="button"
+              onClick={() => {
+                void checkAgain().then((outcome) => {
+                  if (outcome.restoreInput) setInput(outcome.text);
+                });
+              }}
+              className="mt-1 text-xs font-semibold text-spark-orange underline"
+            >
+              {t("panel.checkAgain")}
+            </button>
+          )}
+        </div>
       )}
 
       {tab === "history" ? (
@@ -331,7 +347,9 @@ function CompanionChatBody({ businessId, onClose }: { businessId: string; onClos
             ))
           )}
           {sending && (
-            <p className="self-start text-xs italic text-parchment/40">{t("panel.thinking")}</p>
+            <p className="self-start text-xs italic text-parchment/40">
+              {awaitingLateReply ? t("panel.savedWaiting") : t("panel.thinking")}
+            </p>
           )}
           {drafts.length > 0 && (
             <div className="flex max-w-[92%] flex-col gap-2 self-start">

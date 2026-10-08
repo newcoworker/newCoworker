@@ -5,8 +5,10 @@
  * `{ ok: false, error: { code, message } }` on failure. Every browser fetch
  * against our own Next.js API routes goes through `parseEnvelope`, which
  * (a) always returns the envelope shape (never throws) and
- * (b) synthesises a canonical INTERNAL_SERVER_ERROR when the body is missing
- *     or not JSON, so callers can narrow on `ok` without a try/catch.
+ * (b) synthesises a canonical error when the body is missing or not JSON,
+ *     so callers can narrow on `ok` without a try/catch. A non-JSON 5xx
+ *     uses GATEWAY_TIMEOUT_ERROR_CODE; any other non-JSON body stays
+ *     INTERNAL_SERVER_ERROR.
  *
  * Kept separate from `api-response.ts` because that file imports
  * `next/server` (Node-only) and cannot be pulled into a `"use client"`
@@ -16,6 +18,13 @@
 export type ApiEnvelope<T> =
   | { ok: true; data: T }
   | { ok: false; error: { code: string; message: string } };
+
+/**
+ * Non-JSON 5xx (Cloudflare 524, Vercel/HTML 502, empty body). Distinct from
+ * a JSON INTERNAL_SERVER_ERROR so dashboard chat can wait for a turn the
+ * server already saved instead of asking the owner to resend.
+ */
+export const GATEWAY_TIMEOUT_ERROR_CODE = "GATEWAY_TIMEOUT";
 
 export async function parseEnvelope<T>(res: Response): Promise<ApiEnvelope<T>> {
   try {
@@ -35,7 +44,7 @@ export async function parseEnvelope<T>(res: Response): Promise<ApiEnvelope<T>> {
       return {
         ok: false,
         error: {
-          code: "INTERNAL_SERVER_ERROR",
+          code: GATEWAY_TIMEOUT_ERROR_CODE,
           message: "Your coworker is taking longer than usual to reply. Please try again in a moment."
         }
       };

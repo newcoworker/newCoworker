@@ -18,6 +18,10 @@ import { Badge } from "@/components/ui/Badge";
 import { ChatMarkdown, chatImageFromLine, CHAT_TEXT_WRAP_CLASS } from "@/components/ui/ChatMarkdown";
 import { parseEnvelope } from "@/lib/client/api-envelope";
 import {
+  LATE_REPLY_CHECK_AGAIN_LABEL,
+  LATE_REPLY_PENDING_MESSAGE
+} from "@/lib/client/chat-late-reply";
+import {
   useDashboardChatTransport,
   type ChatDraft
 } from "@/components/dashboard/useDashboardChatTransport";
@@ -100,8 +104,11 @@ export function DashboardChat({ businessId, businessName }: Props) {
     isPaused,
     safeMode,
     viewingThreadId,
+    awaitingLateReply,
+    canCheckAgain,
     setError,
     send,
+    checkAgain,
     selectThread,
     deleteThread,
     startNewConversation
@@ -433,7 +440,7 @@ export function DashboardChat({ businessId, businessName }: Props) {
             )}
             {sending && (
               <div className="self-start text-xs text-parchment/40 italic">
-                Your coworker is thinking…
+                {awaitingLateReply ? LATE_REPLY_PENDING_MESSAGE : "Your coworker is thinking…"}
               </div>
             )}
             {drafts.length > 0 && (
@@ -590,6 +597,21 @@ export function DashboardChat({ businessId, businessName }: Props) {
       {error && (
         <Card className="border-spark-orange/50 bg-spark-orange/10">
           <p className="text-sm text-spark-orange">{error}</p>
+          {canCheckAgain && (
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              className="mt-2"
+              onClick={() => {
+                void checkAgain().then((outcome) => {
+                  if (outcome.restoreInput) setInput(outcome.text);
+                });
+              }}
+            >
+              {LATE_REPLY_CHECK_AGAIN_LABEL}
+            </Button>
+          )}
         </Card>
       )}
     </div>
