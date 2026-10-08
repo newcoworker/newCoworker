@@ -16,7 +16,7 @@ describe("buildServiceRemoteScript", () => {
     });
     expect(script).toContain(`COMMIT='${COMMIT}'`);
     expect(script).toContain(ARCHIVE);
-    expect(script).toContain("/opt/voice-bridge/.env");
+    expect(script).toContain('$DEST/.env');
     expect(script).toContain("--exclude .env");
     expect(script).toContain('from("contacts")');
     expect(script).toContain(
