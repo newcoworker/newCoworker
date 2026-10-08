@@ -50,6 +50,7 @@ import { NotificationMutesPanel } from "@/components/admin/NotificationMutesPane
 import { AiFlowRunsCard } from "@/components/admin/AiFlowRunsCard";
 import { HardwareSizePanel } from "@/components/admin/HardwareSizePanel";
 import { ReleaseVpsPoolButton } from "@/components/admin/ReleaseVpsPoolButton";
+import { RedeployVoiceBridgeButton } from "@/components/admin/RedeployVoiceBridgeButton";
 import { WhiteGloveOffersPanel } from "@/components/admin/WhiteGloveOffersPanel";
 import { ByosEnrollmentPanel } from "@/components/admin/ByosEnrollmentPanel";
 import { VpsProviderPanel } from "@/components/admin/VpsProviderPanel";
@@ -955,6 +956,18 @@ export default async function BusinessDetailPage({
                 businessId={businessId}
                 businessName={business.name}
                 vpsId={business.hostinger_vps_id}
+              />
+            </div>
+          )}
+        {business.hostinger_vps_id &&
+          (business.vps_provider ?? "hostinger") === "hostinger" &&
+          business.status !== "wiped" && (
+            /* Redeploy the voice bridge from the latest merged code. The API
+               refuses while a call is live unless forced. */
+            <div className="mt-4">
+              <RedeployVoiceBridgeButton
+                businessId={businessId}
+                businessName={business.name}
               />
             </div>
           )}
