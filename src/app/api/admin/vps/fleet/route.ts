@@ -14,6 +14,8 @@ import {
 import { getBusiness } from "@/lib/db/businesses";
 import { successResponse, handleRouteError } from "@/lib/api-response";
 
+export const dynamic = "force-dynamic";
+
 export async function GET() {
   try {
     await requireAdmin();
