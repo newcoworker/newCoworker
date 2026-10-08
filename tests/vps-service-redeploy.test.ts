@@ -18,7 +18,11 @@ vi.mock("node:fs", async (importOriginal) => {
 });
 
 import { redeployVpsService, VPS_SERVICES } from "@/lib/vps/vps-service-redeploy";
-import { sshExec } from "@/lib/hostinger/ssh";
+import {
+  sshExec,
+  type SshExecOptions,
+  type SshExecResult
+} from "@/lib/hostinger/ssh";
 import { execFile } from "node:child_process";
 import { promises as fs } from "node:fs";
 
@@ -61,26 +65,24 @@ beforeEach(() => {
     cb(null, "", "");
   }) as never);
   vi.mocked(sshExec).mockResolvedValue({
-    ok: true,
+    exitCode: 0,
+    signal: null,
     stdout: "done",
-    stderr: "",
-    exitCode: 0
-  } as never);
+    stderr: ""
+  });
 });
 
 describe("redeployVpsService", () => {
   it("packs, builds script, and runs via ssh", async () => {
     const onLog = vi.fn();
     // Make sshExec invoke the onStdout callback to cover onChunk.
-    vi.mocked(sshExec).mockImplementation(async (opts: unknown) => {
-      const o = opts as {
-        onStdout?: (c: string) => void;
-        onStderr?: (c: string) => void;
-      };
-      o.onStdout?.("out-chunk");
-      o.onStderr?.("err-chunk");
-      return { ok: true, stdout: "done", stderr: "", exitCode: 0 };
-    });
+    vi.mocked(sshExec).mockImplementation(
+      async (opts: SshExecOptions): Promise<SshExecResult> => {
+        opts.onStdout?.("out-chunk");
+        opts.onStderr?.("err-chunk");
+        return { exitCode: 0, signal: null, stdout: "done", stderr: "" };
+      }
+    );
     const result = await redeployVpsService({
       spec: VPS_SERVICES["voice-bridge"],
       target: TARGET,
@@ -99,11 +101,11 @@ describe("redeployVpsService", () => {
 
   it("returns failure when ssh fails", async () => {
     vi.mocked(sshExec).mockResolvedValue({
-      ok: false,
+      exitCode: 1,
+      signal: null,
       stdout: "",
-      stderr: "ssh error",
-      exitCode: 1
-    } as never);
+      stderr: "ssh error"
+    });
     const result = await redeployVpsService({
       spec: VPS_SERVICES["chat-worker"],
       target: TARGET
@@ -134,6 +136,15 @@ describe("redeployVpsService", () => {
         target: TARGET
       })
     ).rejects.toThrow("not found in this deployment bundle");
+  });
+
+  it("still succeeds when removing the temp archive fails", async () => {
+    vi.mocked(fs.unlink).mockRejectedValue(new Error("unlink failed"));
+    const result = await redeployVpsService({
+      spec: VPS_SERVICES["voice-bridge"],
+      target: TARGET
+    });
+    expect(result.ok).toBe(true);
   });
 
   it("throws when marker is missing from source", async () => {
