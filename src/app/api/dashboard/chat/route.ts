@@ -1287,11 +1287,15 @@ async function finishDetachedInlineTurn(
       ownerMessageForCapture: outcome.captureMemory ? ctx.ownerMessage : undefined,
       awaitPostTasks: true,
       onAssistantWritten: async (assistantMessageId) => {
-        assistantWritten = true;
+        // Stamp the job before recording that the reply is durable. If this
+        // update throws, the catch below marks the job error. Leaving it
+        // `processing` would let the stale reclaim hand the same turn to
+        // the worker, which would answer again and could repeat a send.
         const stamped = await completeChatJob(ctx.jobId, {
           assistantMessageId,
           drafts: outcome.drafts.length > 0 ? outcome.drafts : null
         });
+        assistantWritten = true;
         if (!stamped) {
           logger.warn("dashboard chat: held job was no longer ours when the reply was ready", {
             jobId: ctx.jobId

@@ -1454,6 +1454,22 @@ describe("POST /api/dashboard/chat, inline (central Gemini) primary path", () =>
     expect(releaseTurnLeaseSpy).not.toHaveBeenCalled();
   });
 
+  it("marks the held job failed when stamping it done throws after the reply is stored", async () => {
+    vi.mocked(completeChatJob).mockRejectedValueOnce(new Error("db down"));
+    const pending = deferTurn();
+    await POST(jsonRequest({ businessId: BIZ, message: "hi" }));
+    pending.resolveTurn({ ok: true, content: "Done.", drafts: [] });
+    await afterCallbacks[0]();
+    const assistantAppend = vi.mocked(appendMessage).mock.calls.find((c) => c[1] === "assistant");
+    expect(assistantAppend?.[2]).toBe("Done.");
+    expect(failHeldChatJob).toHaveBeenCalledWith(
+      FAKE_JOB_ID,
+      "inline_background_failed",
+      "db down"
+    );
+    expect(releaseTurnLeaseSpy).toHaveBeenCalledWith(null);
+  });
+
   it("marks the held job failed when the detached turn throws", async () => {
     const pending = deferTurn();
     await POST(jsonRequest({ businessId: BIZ, message: "hi" }));
