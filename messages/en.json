@@ -2438,6 +2438,8 @@
         "pausedPlaceholder": "Your coworker is paused. Resume from the dashboard to chat.",
         "send": "Send",
         "thinking": "Your coworker is thinking…",
+        "savedWaiting": "Your message was saved. Your coworker is still working on a reply.",
+        "checkAgain": "Check again",
         "attachHint": "Need to attach a file? Use the full chat.",
         "loading": "Loading…",
         "active": "Active",

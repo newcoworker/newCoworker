@@ -2438,6 +2438,8 @@
         "pausedPlaceholder": "Tu compañero está en pausa. Reactívalo desde el panel para chatear.",
         "send": "Enviar",
         "thinking": "Tu compañero está pensando…",
+        "savedWaiting": "Tu mensaje se guardó. Tu compañero sigue trabajando en la respuesta.",
+        "checkAgain": "Revisar de nuevo",
         "attachHint": "¿Necesitas adjuntar un archivo? Usa el chat completo.",
         "loading": "Cargando…",
         "active": "Activa",

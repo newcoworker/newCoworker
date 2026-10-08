@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { parseEnvelope } from "../src/lib/client/api-envelope";
+import { GATEWAY_TIMEOUT_ERROR_CODE, parseEnvelope } from "../src/lib/client/api-envelope";
 
 function jsonResponse(body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -27,13 +27,13 @@ describe("parseEnvelope", () => {
     });
   });
 
-  it("synthesises a 'taking longer than usual' INTERNAL_SERVER_ERROR for 5xx with non-JSON body", async () => {
+  it("synthesises a gateway-timeout code and 'taking longer than usual' copy for 5xx with non-JSON body", async () => {
     // The 502 case is the live trigger: Vercel returns an HTML error
     // page when the function exceeds maxDuration or upstream returns a
-    // gateway error. Pre-fix the synthesised copy was the literal
-    // "Unexpected server response", which left owners staring at a
-    // dead-end string with no idea whether to retry. The new copy
-    // makes the right action (retry in a moment) obvious.
+    // gateway error. The code is GATEWAY_TIMEOUT, not a generic
+    // INTERNAL_SERVER_ERROR, so the dashboard chat can tell this apart
+    // from a JSON 500: the turn may still finish, and chat must not ask
+    // the owner to resend. Other callers still show the friendly message.
     const r = new Response("<html>504 Gateway Timeout</html>", {
       status: 502,
       headers: { "Content-Type": "text/html" }
@@ -41,12 +41,12 @@ describe("parseEnvelope", () => {
     const parsed = await parseEnvelope(r);
     expect(parsed.ok).toBe(false);
     if (parsed.ok) return;
-    expect(parsed.error.code).toBe("INTERNAL_SERVER_ERROR");
+    expect(parsed.error.code).toBe(GATEWAY_TIMEOUT_ERROR_CODE);
     expect(parsed.error.message).toMatch(/longer than usual/i);
     expect(parsed.error.message).not.toMatch(/unexpected/i);
   });
 
-  it("synthesises 'taking longer than usual' for 500 with non-JSON body, same friendly copy across the 5xx range", async () => {
+  it("synthesises the gateway-timeout code for 500 with non-JSON body, same friendly copy across the 5xx range", async () => {
     const r = new Response("not-json", {
       status: 500,
       headers: { "Content-Type": "text/plain" }
@@ -54,15 +54,27 @@ describe("parseEnvelope", () => {
     const parsed = await parseEnvelope(r);
     expect(parsed.ok).toBe(false);
     if (parsed.ok) return;
+    expect(parsed.error.code).toBe(GATEWAY_TIMEOUT_ERROR_CODE);
     expect(parsed.error.message).toMatch(/longer than usual/i);
   });
 
-  it("synthesises INTERNAL_SERVER_ERROR with the 'taking longer' copy when body is empty (still a 5xx)", async () => {
+  it("synthesises the gateway-timeout code for a Cloudflare 524 HTML page", async () => {
+    const r = new Response("<html>524</html>", {
+      status: 524,
+      headers: { "Content-Type": "text/html" }
+    });
+    const parsed = await parseEnvelope(r);
+    expect(parsed.ok).toBe(false);
+    if (parsed.ok) return;
+    expect(parsed.error.code).toBe(GATEWAY_TIMEOUT_ERROR_CODE);
+  });
+
+  it("synthesises the gateway-timeout code with the 'taking longer' copy when body is empty (still a 5xx)", async () => {
     const r = new Response("", { status: 502 });
     const parsed = await parseEnvelope(r);
     expect(parsed.ok).toBe(false);
     if (parsed.ok) return;
-    expect(parsed.error.code).toBe("INTERNAL_SERVER_ERROR");
+    expect(parsed.error.code).toBe(GATEWAY_TIMEOUT_ERROR_CODE);
     expect(parsed.error.message).toMatch(/longer than usual/i);
   });
 
