@@ -54,10 +54,27 @@ function assertSafeBase64(value: string, what: string): void {
   }
 }
 
+/**
+ * Absolute path of a service tree.
+ *
+ * The `vps` segment is a literal so the file tracer scopes to that directory.
+ * `path.join(process.cwd(), spec.sourceDir)` is fully dynamic, and Turbopack
+ * then traces the whole repository into the route (tests, scripts, docs).
+ * `next.config.ts` `outputFileTracingIncludes` lists the same trees for the
+ * NFT include pass, which does not read this call.
+ */
+function tracedServiceDir(sourceDir: string): string {
+  const prefix = "vps/";
+  if (!sourceDir.startsWith(prefix) || sourceDir.includes("..")) {
+    throw new Error(`unsafe VPS source dir ${JSON.stringify(sourceDir)}`);
+  }
+  return path.join(process.cwd(), "vps", sourceDir.slice(prefix.length));
+}
+
 async function packServiceSource(
   spec: VpsServiceSpec
 ): Promise<{ archiveBase64: string; archiveSha256: string }> {
-  const dir = path.join(process.cwd(), spec.sourceDir);
+  const dir = tracedServiceDir(spec.sourceDir);
   const markerFile = path.join(dir, spec.codeMarker.file);
   let content: string;
   try {
@@ -65,7 +82,7 @@ async function packServiceSource(
   } catch {
     throw new Error(
       `${spec.sourceDir}/${spec.codeMarker.file} not found in this deployment bundle. ` +
-        `Check vercel.json outputFileTracingIncludes.`
+        `Check next.config.ts outputFileTracingIncludes for this route.`
     );
   }
   if (!content.includes(spec.codeMarker.marker)) {

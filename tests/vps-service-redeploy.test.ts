@@ -125,6 +125,24 @@ describe("redeployVpsService", () => {
     ).rejects.toThrow("empty");
   });
 
+  it("refuses a source dir outside vps", async () => {
+    await expect(
+      redeployVpsService({
+        spec: { ...VPS_SERVICES["voice-bridge"], sourceDir: "src/lib" },
+        target: TARGET
+      })
+    ).rejects.toThrow('unsafe VPS source dir "src/lib"');
+  });
+
+  it("refuses a source dir that climbs out of vps", async () => {
+    await expect(
+      redeployVpsService({
+        spec: { ...VPS_SERVICES["voice-bridge"], sourceDir: "vps/../src" },
+        target: TARGET
+      })
+    ).rejects.toThrow('unsafe VPS source dir "vps/../src"');
+  });
+
   it("throws when marker file is missing", async () => {
     vi.mocked(fs.readFile).mockImplementation(((path: unknown) =>
       isMarkerFile(String(path))
@@ -135,7 +153,9 @@ describe("redeployVpsService", () => {
         spec: VPS_SERVICES["voice-bridge"],
         target: TARGET
       })
-    ).rejects.toThrow("not found in this deployment bundle");
+    ).rejects.toThrow(
+      /not found in this deployment bundle[\s\S]*next\.config\.ts outputFileTracingIncludes/
+    );
   });
 
   it("still succeeds when removing the temp archive fails", async () => {

@@ -145,8 +145,25 @@ const nextConfig: NextConfig = {
   // `/api/brand-logo` reads public/logo.png with a path built at runtime, which
   // the bundler cannot trace on its own, so the file would be missing from the
   // deployed function. Force it in.
+  //
+  // The admin redeploy routes tar a `vps/*` tree at request time
+  // (`packServiceSource` in src/lib/vps/vps-service-redeploy.ts). Nothing
+  // imports those files, so the tracer omits them and the route fails with
+  // "not found in this deployment bundle". Next reads this map from
+  // next.config only. Keys are normalized App Router paths: a `*` does not
+  // cross a slash, so `/api/admin/vps/*` would miss `[businessId]`. The fleet
+  // list route does not pack a tree, so it has no entry.
   outputFileTracingIncludes: {
-    "/api/brand-logo": ["./public/logo.png"]
+    "/api/brand-logo": ["./public/logo.png"],
+    "/api/admin/vps/[businessId]/redeploy-voice-bridge": [
+      "./vps/voice-bridge/**/*"
+    ],
+    "/api/admin/vps/[businessId]/redeploy-chat-worker": [
+      "./vps/chat-worker/**/*"
+    ],
+    "/api/admin/vps/[businessId]/redeploy-aiflow-render": [
+      "./vps/aiflow-render/**/*"
+    ]
   },
   async rewrites() {
     return {
