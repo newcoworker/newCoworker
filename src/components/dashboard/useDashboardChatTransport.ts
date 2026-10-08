@@ -15,6 +15,17 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { parseEnvelope } from "@/lib/client/api-envelope";
+import {
+  LATE_REPLY_ABSENT_CONFIRM_MS,
+  LATE_REPLY_POLL_INTERVAL_MS,
+  LATE_REPLY_POLL_TIMEOUT_MS,
+  isChatGatewayTimeout,
+  loadLateReplySnapshot,
+  pollForLateAssistantReply,
+  type LateReplyLoadResult,
+  type LateReplyMessage,
+  type LateReplyWatchResult
+} from "@/lib/client/chat-late-reply";
 import { getSupabaseBrowserClient } from "@/lib/supabase/browser";
 
 type ChatRole = "user" | "assistant" | "system";
@@ -162,12 +173,23 @@ type SendOptions = {
 type SendOutcome = {
   ok: boolean;
   /**
-   * True when the message never reached the server (rate limit, network),
+   * True when the message never reached the server (rate limit, network,
+   * or a gateway timeout whose thread read proves the row was not saved),
    * so the shell should restore the composer text: a fresh Send is the
    * correct retry. False once the turn is committed server-side, a
    * re-send would duplicate it.
    */
   restoreInput: boolean;
+};
+
+type LateReplyContext = {
+  /** Thread we posted to. Null when this send asked the server to mint one. */
+  threadId: string | null;
+  /** Previous active thread to ignore while that new thread is being created. */
+  excludedThreadId: string | null;
+  sentText: string;
+  baselineIds: string[];
+  optimisticUserId: string;
 };
 
 /**
@@ -211,6 +233,13 @@ export function useDashboardChatTransport(businessId: string) {
   // transience as the library's adapt hand-off): the shell stashes the
   // draft into sessionStorage and opens the matching editor for review.
   const [drafts, setDrafts] = useState<ChatDraft[]>([]);
+  // Gateway timeout (non-JSON 5xx): the user message is already saved, so
+  // we stay in a calm pending state and poll for the late assistant reply
+  // instead of putting the text back in the composer.
+  const [awaitingLateReply, setAwaitingLateReply] = useState(false);
+  const [canCheckAgain, setCanCheckAgain] = useState(false);
+  const lateReplyRef = useRef<LateReplyContext | null>(null);
+  const checkAgainBusyRef = useRef(false);
   // Outstanding fetch / poll lifecycle. AbortController fires on unmount,
   // "New conversation", switching threads mid-send, or a fresh send. The
   // poll loop checks signal.aborted each tick so it can exit cleanly.
@@ -262,6 +291,9 @@ export function useDashboardChatTransport(businessId: string) {
     setDrafts([]);
     setError(null);
     setSending(false);
+    setAwaitingLateReply(false);
+    setCanCheckAgain(false);
+    lateReplyRef.current = null;
     setLoadingThread(false);
     // The composer reads as busy until THIS business's hydrate lands
     // (hydrate flips it off in its finally); send() also refuses while
@@ -830,6 +862,116 @@ export function useDashboardChatTransport(businessId: string) {
     [activeThreadId, businessId, engage, loading, loadingThread, sending, viewingThreadId]
   );
 
+  // After a non-JSON 5xx, poll until the assistant row shows up. Owns the
+  // pending copy and the check-again flag. Does not POST again.
+  async function watchLateReply(
+    ctx: LateReplyContext,
+    controller: AbortController,
+    onPersisted?: () => void
+  ): Promise<SendOutcome> {
+    setAwaitingLateReply(true);
+    setCanCheckAgain(false);
+    setError(null);
+    let resolvedThreadId = ctx.threadId;
+    let announced = false;
+    const applySaved = (threadId: string, nextMessages: ChatMessage[]) => {
+      if (businessIdRef.current !== businessId || controller.signal.aborted) return;
+      engage();
+      setMessages(nextMessages);
+      setActiveThreadId(threadId);
+      setViewingThreadId(threadId);
+      resolvedThreadId = threadId;
+      if (lateReplyRef.current && lateReplyRef.current.optimisticUserId === ctx.optimisticUserId) {
+        lateReplyRef.current = { ...lateReplyRef.current, threadId };
+      }
+      if (!announced) {
+        announced = true;
+        onPersisted?.();
+        void fetchThreads();
+      }
+    };
+
+    const outcome: LateReplyWatchResult = await pollForLateAssistantReply({
+      sentText: ctx.sentText,
+      baselineIds: new Set(ctx.baselineIds),
+      excludedThreadId: ctx.excludedThreadId,
+      signal: controller.signal,
+      load: (): Promise<LateReplyLoadResult> =>
+        loadLateReplySnapshot({
+          businessId,
+          threadId: resolvedThreadId,
+          signal: controller.signal,
+          fetchImpl: fetch
+        }),
+      sleep: sleepWithAbort,
+      now: () => Date.now(),
+      intervalMs: LATE_REPLY_POLL_INTERVAL_MS,
+      timeoutMs: LATE_REPLY_POLL_TIMEOUT_MS,
+      absentConfirmMs: LATE_REPLY_ABSENT_CONFIRM_MS,
+      onProgress: (progress: { threadId: string; messages: LateReplyMessage[] }) =>
+        applySaved(progress.threadId, progress.messages)
+    });
+
+    const stillOurs = () => abortRef.current === controller && !controller.signal.aborted;
+    if (!stillOurs()) {
+      if (abortRef.current === controller) {
+        setSending(false);
+        setAwaitingLateReply(false);
+        abortRef.current = null;
+      }
+      return { ok: false, restoreInput: false };
+    }
+
+    if (outcome.status === "reply") {
+      applySaved(outcome.threadId, outcome.messages);
+      setAwaitingLateReply(false);
+      setSending(false);
+      setCanCheckAgain(false);
+      lateReplyRef.current = null;
+      abortRef.current = null;
+      return { ok: true, restoreInput: false };
+    }
+
+    if (outcome.status === "pending-job") {
+      applySaved(outcome.threadId, outcome.messages);
+      await watchJobUntilSettled(outcome.jobId, outcome.threadId, controller);
+      if (abortRef.current === controller) {
+        setAwaitingLateReply(false);
+        lateReplyRef.current = null;
+        setCanCheckAgain(false);
+      }
+      return { ok: true, restoreInput: false };
+    }
+
+    if (outcome.status === "not-saved") {
+      setMessages((prev) => prev.filter((message) => message.id !== ctx.optimisticUserId));
+      setError(outcome.error);
+      setAwaitingLateReply(false);
+      setSending(false);
+      setCanCheckAgain(false);
+      lateReplyRef.current = null;
+      abortRef.current = null;
+      return { ok: false, restoreInput: true };
+    }
+
+    if (outcome.status === "timeout") {
+      if (outcome.messages && outcome.threadId) {
+        applySaved(outcome.threadId, outcome.messages);
+      }
+      setError(outcome.error);
+      setAwaitingLateReply(false);
+      setSending(false);
+      setCanCheckAgain(true);
+      abortRef.current = null;
+      return { ok: false, restoreInput: false };
+    }
+
+    setAwaitingLateReply(false);
+    setSending(false);
+    if (abortRef.current === controller) abortRef.current = null;
+    return { ok: false, restoreInput: false };
+  }
+
   async function send(text: string, options: SendOptions = {}): Promise<SendOutcome> {
     const trimmed = text.trim();
     if (!trimmed || sending || isPaused) return { ok: false, restoreInput: false };
@@ -838,9 +980,19 @@ export function useDashboardChatTransport(businessId: string) {
     // their disabled states make this a rare race, not a normal path.
     if (loading) return { ok: false, restoreInput: true };
 
-    // Optimistic user bubble. Stays even on error because we treat
-    // the user's typed message as committed the moment they hit Send;
-    // restoring the textarea on error makes resending a single click.
+    // Ids already on screen. The gateway-timeout watch uses this to tell
+    // the row this send just saved from an older identical message.
+    const baselineIds = messages.map((message) => String(message.id));
+    // A new send supersedes a previous "check again". The bubble from that
+    // turn stays; we just stop offering another poll of it.
+    lateReplyRef.current = null;
+    setCanCheckAgain(false);
+    setAwaitingLateReply(false);
+
+    // Optimistic user bubble. A rejected send (rate limit, network) drops
+    // it and restores the textarea so resending is one click. A gateway
+    // timeout does the opposite: the row is already saved, so the bubble
+    // stays and the textarea stays empty.
     const optimisticUserId = `local-user-${Date.now()}`;
     const optimisticUser: ChatMessage = {
       id: optimisticUserId,
@@ -903,6 +1055,21 @@ export function useDashboardChatTransport(businessId: string) {
       }
       const env = await parseEnvelope<ChatPostResponse>(res);
       if (!env.ok) {
+        if (isChatGatewayTimeout(res.status, env.error.code)) {
+          // HTML 5xx from Cloudflare or the platform. The route saves the
+          // user message before the slow turn, so keep the bubble and watch
+          // for the assistant reply. Restoring the composer here is what
+          // made owners re-send the same text.
+          const ctx: LateReplyContext = {
+            threadId: targetThreadId,
+            excludedThreadId: isFreshSend ? activeThreadId : null,
+            sentText: trimmed,
+            baselineIds,
+            optimisticUserId
+          };
+          lateReplyRef.current = ctx;
+          return watchLateReply(ctx, controller, options.onPersisted);
+        }
         // Rate limit / paused / not found, surface the server's
         // message verbatim, restore the textarea, drop the optimistic
         // user bubble. The user's typed message never made it to the
@@ -958,6 +1125,24 @@ export function useDashboardChatTransport(businessId: string) {
     // rehydrate paths (mount / thread-select with a pendingJob) attach.
     await watchJobUntilSettled(post.jobId, post.threadId, controller);
     return { ok: true, restoreInput: false };
+  }
+
+  // Poll again for a gateway-timeout turn whose reply has not landed.
+  // Does not POST, so it cannot create a second copy of the user message.
+  async function checkAgain(): Promise<{ restoreInput: boolean; text: string }> {
+    const ctx = lateReplyRef.current;
+    if (!ctx || sending || checkAgainBusyRef.current) return { restoreInput: false, text: "" };
+    checkAgainBusyRef.current = true;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setSending(true);
+    try {
+      const outcome = await watchLateReply(ctx, controller);
+      return { restoreInput: outcome.restoreInput, text: ctx.sentText };
+    } finally {
+      checkAgainBusyRef.current = false;
+    }
   }
 
   // Delete one conversation. Confirmation is the SHELL's job (the page
@@ -1043,8 +1228,11 @@ export function useDashboardChatTransport(businessId: string) {
     safeMode,
     activeThreadId,
     viewingThreadId,
+    awaitingLateReply,
+    canCheckAgain,
     setError,
     send,
+    checkAgain,
     selectThread,
     deleteThread,
     startNewConversation,
