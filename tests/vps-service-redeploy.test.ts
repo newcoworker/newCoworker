@@ -30,7 +30,15 @@ const TARGET = {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  vi.mocked(fs.readFile).mockResolvedValue(Buffer.from("fake-tar-bytes"));
+  // fs.readFile is called for: (1) the code marker file (must contain the
+  // marker string), and (2) the packed tar archive (fake bytes).
+  vi.mocked(fs.readFile).mockImplementation(((path: unknown) => {
+    const p = String(path);
+    if (p.endsWith(".json") || p.includes("package.json")) {
+      return Promise.resolve('{"name":"x"} from("contacts") click_text_while_present');
+    }
+    return Promise.resolve(Buffer.from("fake-tar-bytes"));
+  }) as never);
   vi.mocked(fs.unlink).mockResolvedValue(undefined as never);
   vi.mocked(execFile).mockImplementation(((...args: unknown[]) => {
     const cb = args[args.length - 1] as (err: null, stdout: string, stderr: string) => void;
