@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { NextResponse } from "next/server";
 
 vi.mock("@/lib/vps/redeploy-shared", () => ({
   handleServiceRedeploy: vi.fn(),
@@ -29,12 +30,12 @@ beforeEach(() => {
 describe("POST /api/admin/vps/:businessId/redeploy-voice-bridge", () => {
   it("delegates to handleServiceRedeploy with the voice-bridge spec", async () => {
     vi.mocked(handleServiceRedeploy).mockResolvedValue(
-      new Response(JSON.stringify({ ok: true }), { status: 200 })
+      NextResponse.json({ ok: true }, { status: 200 })
     );
     const res = await POST(makeRequest({ force: true }), ctx());
     expect(res.status).toBe(200);
     expect(vi.mocked(handleServiceRedeploy)).toHaveBeenCalledTimes(1);
-    const opts = vi.mocked(handleServiceRedeploy).mock.calls[0][0] as {
+    const opts = vi.mocked(handleServiceRedeploy).mock.calls[0][0] as unknown as {
       spec: { key: string };
       businessId: string;
       force: boolean;
@@ -46,10 +47,10 @@ describe("POST /api/admin/vps/:businessId/redeploy-voice-bridge", () => {
 
   it("passes force:false by default", async () => {
     vi.mocked(handleServiceRedeploy).mockResolvedValue(
-      new Response(JSON.stringify({ ok: true }), { status: 200 })
+      NextResponse.json({ ok: true }, { status: 200 })
     );
     await POST(makeRequest({}), ctx());
-    const opts = vi.mocked(handleServiceRedeploy).mock.calls[0][0] as {
+    const opts = vi.mocked(handleServiceRedeploy).mock.calls[0][0] as unknown as {
       force: boolean;
     };
     expect(opts.force).toBe(false);
