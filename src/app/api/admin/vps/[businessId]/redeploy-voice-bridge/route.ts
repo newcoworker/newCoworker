@@ -11,7 +11,7 @@ import {
   handleServiceRedeploy,
   serviceSpec,
   REDEPLOY_MAX_DURATION
-} from "../_redeploy-shared";
+} from "@/lib/vps/redeploy-shared";
 
 export const maxDuration = REDEPLOY_MAX_DURATION;
 
