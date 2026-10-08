@@ -3,9 +3,9 @@
  * upserts voice_active_sessions, heartbeats bridge health to Supabase, and pipes audio
  * between Telnyx (L16 @ 16 kHz JSON `media` frames) and Gemini Live when `GOOGLE_API_KEY` is set.
  */
-import { createServer } from "node:http";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { WebSocketServer, type RawData } from "ws";
+import { WebSocketServer, type RawData, type WebSocket } from "ws";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { loadEnv } from "./load-env.js";
 import {
@@ -51,6 +51,15 @@ import {
 import { isBridgeToolEnabled } from "./tool-settings.js";
 import { loadVoiceBookingLine } from "./booking-context.js";
 import { loadVoiceSalesModePrompt, prewarmVoiceSalesMode } from "./sales-mode-context.js";
+import {
+  createEarlySessionRegistry,
+  INBOUND_ANSWER_WAIT_MS,
+  MIN_USEFUL_CALL_MS,
+  OUTBOUND_RING_WAIT_MS,
+  shouldPreopenGeminiSession,
+  verifyEarlySetupMac,
+  type EarlySetupFields
+} from "./early-session.js";
 import type { TranscriptAdapter } from "./voice-transcript.js";
 import { startIdleHeartbeatLoop, writeHeartbeat } from "./heartbeat.js";
 import {
@@ -1091,6 +1100,1354 @@ async function resumeFlowRunWithCallOutcome(
   }
 }
 
+
+type BootedGemini = {
+  geminiReady: boolean;
+  onTelnyxMessage: ((rawUtf8: string) => void) | undefined;
+  teardown: (() => Promise<void>) | undefined;
+  getLead: (() => CapturedLead) | undefined;
+  getUsage: (() => GeminiLiveUsage | null) | undefined;
+  attachTelnyxSocket: ((socket: WebSocket) => void) | undefined;
+  model: string | undefined;
+  intake: IntakeCapability | undefined;
+  intakeNotifyE164: string;
+  intakeAlsoNotifyE164: string;
+  intakeStarFrame: boolean;
+  intakeNoAnswerSummaryNote: string;
+  callDirection: "inbound" | "outbound";
+  tenantSettings: TenantTelnyxSettings;
+  businessName: string;
+};
+
+type EarlyLiveSession = BootedGemini & {
+  geminiReady: true;
+  teardown: () => Promise<void>;
+  onTelnyxMessage: (rawUtf8: string) => void;
+  attachTelnyxSocket: (socket: WebSocket) => void;
+};
+
+const EARLY_BODY_MAX = 16 * 1024;
+
+function readLimitedBody(req: IncomingMessage, max: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    req.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > max) {
+        reject(new Error("too_large"));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks)));
+    req.on("error", reject);
+  });
+}
+
+function readEarlyPayload(body: unknown): { payload: EarlySetupFields; mac: string } | null {
+  if (!body || typeof body !== "object") return null;
+  const o = body as Record<string, unknown>;
+  if (o.v !== 1) return null;
+  if (o.action !== "early_setup" && o.action !== "early_cancel") return null;
+  if (o.direction !== "inbound" && o.direction !== "outbound") return null;
+  if (typeof o.call_control_id !== "string" || !o.call_control_id) return null;
+  if (typeof o.business_id !== "string" || !o.business_id) return null;
+  if (typeof o.to_e164 !== "string") return null;
+  if (typeof o.from_e164 !== "string") return null;
+  if (typeof o.nonce !== "string" || !o.nonce) return null;
+  if (typeof o.exp !== "number" || !Number.isFinite(o.exp)) return null;
+  if (typeof o.mac !== "string" || !o.mac) return null;
+  const payload: EarlySetupFields = {
+    v: 1,
+    action: o.action,
+    call_control_id: o.call_control_id,
+    business_id: o.business_id,
+    to_e164: o.to_e164,
+    from_e164: o.from_e164,
+    direction: o.direction,
+    exp: o.exp,
+    nonce: o.nonce
+  };
+  return { payload, mac: o.mac };
+}
+
+function sendJson(res: ServerResponse, status: number, body: Record<string, unknown>): void {
+  if (res.headersSent || res.writableEnded) return;
+  res.writeHead(status, { "Content-Type": "application/json" });
+  res.end(JSON.stringify(body));
+}
+
+async function bootGeminiCall(args: {
+  supabase: SupabaseClient;
+  ws: WebSocket | null;
+  callControlId: string;
+  businessId: string;
+  toE164: string;
+  fromE164Info: string;
+  trustedFromE164: string;
+  recordDiag: (eventType: string, payload?: Record<string, unknown>) => void;
+  callStartedAtMs: number;
+  deferSessionClock: boolean;
+  notifyMissedCall: boolean;
+  onSetupComplete?: (info: { msFromCallStart: number }) => void;
+  onGoAway?: (timeLeftMs: number | null) => void;
+  onLiveClose?: () => void;
+}): Promise<BootedGemini> {
+  const {
+    supabase,
+    ws,
+    callControlId,
+    businessId,
+    toE164,
+    fromE164Info,
+    trustedFromE164,
+    recordDiag,
+    callStartedAtMs,
+    deferSessionClock,
+    notifyMissedCall,
+    onSetupComplete,
+    onGoAway,
+    onLiveClose
+  } = args;
+
+  let geminiTeardown: (() => Promise<void>) | undefined;
+  let onTelnyxGemini: ((rawUtf8: string) => void) | undefined;
+  let geminiGetLead: (() => CapturedLead) | undefined;
+  // Captured at session end for AI-budget metering (Gemini Live path).
+  let geminiGetUsage: (() => GeminiLiveUsage | null) | undefined;
+  let geminiLiveModel: string | undefined;
+  let attachTelnyxSocket: ((socket: WebSocket) => void) | undefined;
+
+  const geminiFlag = (process.env.GEMINI_LIVE_ENABLED ?? "true").trim().toLowerCase();
+  const geminiLiveEnabled = geminiFlag !== "false" && geminiFlag !== "0";
+  const apiKey = process.env.GOOGLE_API_KEY ?? process.env.GEMINI_API_KEY ?? "";
+
+  recordDiag(ws ? "voice_bridge_ws_attached" : "voice_bridge_early_setup_begin", {
+    gemini_live_enabled: geminiLiveEnabled,
+    has_api_key: Boolean(apiKey)
+  });
+
+  const tenantSettings = await loadTenantTelnyxSettings(supabase, businessId);
+  const rollout = await loadVoiceRolloutEnrollment(supabase, businessId);
+  const { data: biz } = await supabase
+    .from("businesses")
+    .select("name, timezone, owner_name, phone, default_customer_language")
+    .eq("id", businessId)
+    .maybeSingle();
+  const businessName = typeof biz?.name === "string" && biz.name.length > 0 ? biz.name : "your business";
+  const businessTimezone = typeof biz?.timezone === "string" && biz.timezone.length > 0 ? biz.timezone : null;
+
+  // Owner / team / customer gate, same intent as the SMS worker. Owner
+  // numbers are the Safe Mode forward cell, the notification alert phone,
+  // and the business's own number. Resolved up front so it can both pick
+  // the staff persona and suppress customer-CRM side effects below.
+  const { data: notifPrefs } = await supabase
+    .from("notification_preferences")
+    .select("phone_number")
+    .eq("business_id", businessId)
+    .maybeSingle();
+  const callerIdentity = await resolveCallerIdentity(
+    supabase,
+    businessId,
+    // Trusted (v2-signed) number only, a spoofed v1 caller must never get
+    // the staff persona or skip record_customer_interaction.
+    trustedFromE164,
+    [
+      tenantSettings.forwardToE164,
+      (notifPrefs as { phone_number?: string | null } | null)?.phone_number,
+      (biz as { phone?: string | null } | null)?.phone
+    ],
+    (biz as { owner_name?: string | null } | null)?.owner_name
+  );
+  const callerIsStaff = callerIdentity.kind !== "customer";
+  if (callerIsStaff) {
+    console.log("voice-bridge: caller recognized as staff", {
+      callControlId,
+      kind: callerIdentity.kind,
+      name: callerIdentity.name ?? null
+    });
+  }
+
+  // HomeLight AI-takeover intake: telnyx-voice-inbound flips the handoff
+  // session to status='ai_intake' right before attaching this stream. When
+  // that's the case, run the lead-intake persona and remember the notify
+  // number so we can text the owner a summary + transcript at call end.
+  let intake: IntakeCapability | undefined;
+  let intakeNotifyE164 = "";
+  // Optional second recipient of the same summary: the lead details go to
+  // the agent working it and a copy to the owner.
+  let intakeAlsoNotifyE164 = "";
+  // The flow's options.starAlerts, snapshotted on the handoff context by
+  // the edge at chain start: frame the intake summary in asterisks so it
+  // stands out like the rest of this flow's alerts.
+  let intakeStarFrame = false;
+  // place_ai_call live-transfer config + parked-run link, read off the
+  // outbound session context written by telnyx-voice-originate.
+  let intakeTransferConfig:
+    | { toE164: string; preSmsBody: string; agentName: string }
+    | undefined;
+  // place_ai_call reach ladder (reachTeammate): parsed from the same
+  // session context. Supersedes both transfer capabilities below.
+  let intakeReachConfig: ReachLadderConfig | undefined;
+  let intakeFlowRun: FlowRunLink | undefined;
+  // The step's authored voicemailTemplate, snapshotted on the session by
+  // telnyx-voice-originate. Present ONLY when the flow author wrote one, so
+  // "no template" still means leave no message: nobody's unapproved copy
+  // goes out on a customer's mailbox.
+  let intakeVoicemailScript = "";
+  // place_ai_call's owner-summary clause for a voicemail. Read at attach
+  // so a failed hangup re-read can still include it. It is not copied onto
+  // the intake persona: the model must not hear it.
+  let intakeNoAnswerSummaryNote = "";
+  // Outbound AiFlow legs are placed by telnyx-voice-originate, which writes
+  // the handoff session context with `outbound: true`. Everything else is a
+  // customer dialing the DID (inbound). Recorded on the transcript so the
+  // dashboard can tag the call.
+  let callDirection: "inbound" | "outbound" = "inbound";
+  {
+    // The edge already flipped the session to ai_intake and pressed 1 for a
+    // live seller, so getting this read wrong means Gemini would run the
+    // normal receptionist persona (and expose transfer/CRM tools) to that
+    // seller. Retry transient failures (a thrown error or a query error) a few
+    // times before giving up, and log loudly if we never resolve it.
+    let row: { status?: string; context?: unknown } | null = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const { data: sess, error } = await supabase
+          .from("voice_handoff_sessions")
+          .select("status, context")
+          .eq("call_control_id", callControlId)
+          .maybeSingle();
+        if (error) throw new Error(error.message);
+        row = sess as { status?: string; context?: unknown } | null;
+        break;
+      } catch (err) {
+        if (attempt === 2) {
+          console.error(
+            "voice-bridge: handoff session lookup failed after retries",
+            { callControlId, error: err instanceof Error ? err.message : String(err) }
+          );
+          recordDiag("voice_bridge_intake_lookup_failed", {
+            error: err instanceof Error ? err.message : String(err)
+          });
+        } else {
+          await new Promise((r) => setTimeout(r, 150 * (attempt + 1)));
+        }
+      }
+    }
+    if (row?.status === "ai_intake") {
+      const ctx = (row.context ?? {}) as {
+        outbound?: boolean;
+        ai_takeover?: {
+          notify_e164?: string;
+          also_notify_e164?: string;
+          persona?: string;
+          capture_fields?: unknown;
+          context_note?: string;
+          ivr_gate?: { digit?: string; fallback_ms?: number } | null;
+        } | null;
+        transfer?: {
+          to_e164?: string;
+          pre_sms_body?: string;
+          agent_name?: string;
+        } | null;
+        reach_targets?: Record<string, unknown> | null;
+        flow_run?: FlowRunLink | null;
+        star_alerts?: boolean;
+        /**
+         * The step's authored voicemailTemplate, snapshotted by
+         * telnyx-voice-originate. Absent when the author configured none,
+         * which is what keeps unapproved copy off a customer's mailbox.
+         */
+        voicemail?: { script?: string } | null;
+        /** Owner-summary clause. Absent when the step did not set one. */
+        no_answer_summary_note?: string;
+      };
+      if (ctx.outbound === true) callDirection = "outbound";
+      intakeStarFrame = ctx.star_alerts === true;
+      intakeVoicemailScript =
+        typeof ctx.voicemail?.script === "string" ? ctx.voicemail.script.trim() : "";
+      intakeNoAnswerSummaryNote =
+        typeof ctx.no_answer_summary_note === "string" ? ctx.no_answer_summary_note.trim() : "";
+      const ai = ctx.ai_takeover ?? undefined;
+      intakeNotifyE164 = typeof ai?.notify_e164 === "string" ? ai.notify_e164 : "";
+      intakeAlsoNotifyE164 =
+        typeof ai?.also_notify_e164 === "string" ? ai.also_notify_e164.trim() : "";
+      // The partner answered us with a recording, not a person: hold the
+      // greeting and press the accept digit when the announcement asks.
+      const gateDigit =
+        typeof ai?.ivr_gate?.digit === "string" ? ai.ivr_gate.digit.trim() : "";
+      const gateFallbackMs =
+        typeof ai?.ivr_gate?.fallback_ms === "number" && ai.ivr_gate.fallback_ms > 0
+          ? ai.ivr_gate.fallback_ms
+          : undefined;
+      intake = {
+        persona: typeof ai?.persona === "string" ? ai.persona : undefined,
+        ivrGate: gateDigit
+          ? { digit: gateDigit, ...(gateFallbackMs ? { fallbackMs: gateFallbackMs } : {}) }
+          : undefined,
+        captureFields: Array.isArray(ai?.capture_fields)
+          ? (ai!.capture_fields as unknown[]).filter((x): x is string => typeof x === "string")
+          : undefined,
+        contextNote:
+          typeof ai?.context_note === "string" && ai.context_note.trim()
+            ? ai.context_note.trim()
+            : undefined,
+        // Re-read the SAME field the flow's voice_brief step rewrites, so
+        // details extracted after the AI picked up reach the live call.
+        pollBrief: async () => {
+          try {
+            const { data, error } = await supabase
+              .from("voice_handoff_sessions")
+              .select("context")
+              .eq("call_control_id", callControlId)
+              .maybeSingle();
+            if (error) return "";
+            const note = (
+              (data as { context?: { ai_takeover?: { context_note?: unknown } } } | null)
+                ?.context?.ai_takeover?.context_note
+            );
+            return typeof note === "string" ? note : "";
+          } catch {
+            return "";
+          }
+        }
+      };
+      // place_ai_call live-transfer config: the flow explicitly authorized
+      // a mid-call warm transfer (pre-alert SMS + wt: transfer), carried
+      // per session, never inferred from tenant settings.
+      if (typeof ctx.transfer?.to_e164 === "string" && ctx.transfer.to_e164.trim()) {
+        intakeTransferConfig = {
+          toE164: ctx.transfer.to_e164.trim(),
+          preSmsBody:
+            typeof ctx.transfer.pre_sms_body === "string"
+              ? ctx.transfer.pre_sms_body.trim()
+              : "",
+          agentName:
+            typeof ctx.transfer.agent_name === "string" ? ctx.transfer.agent_name.trim() : ""
+        };
+        intake.allowTransfer = true;
+        intake.transferAgentName = intakeTransferConfig.agentName || undefined;
+      }
+      if (ctx.reach_targets) {
+        const parsed = parseReachLadderConfig(ctx.reach_targets);
+        if (parsed) {
+          intakeReachConfig = parsed;
+          intake.allowTransfer = true;
+          intake.transferAgentName = parsed.targets[0]?.name || undefined;
+        } else {
+          // A ladder that cannot dial must not register the tool: the
+          // model would promise a transfer that can only fail.
+          console.error("voice-bridge: reach_targets present but unusable", {
+            callControlId
+          });
+        }
+      }
+      if (ctx.flow_run && typeof ctx.flow_run.run_id === "string") {
+        intakeFlowRun = ctx.flow_run;
+      }
+      console.log("voice-bridge: HomeLight intake mode", {
+        callControlId,
+        notify: intakeNotifyE164 || null,
+        transfer: intakeTransferConfig?.toE164 ?? null
+      });
+    }
+  }
+
+  // DETERMINISTIC VOICEMAIL DELIVERY: outbound leg, authored script, and
+  // the AMD resolution sweep armed for this tenant (the sweep or the
+  // greeting handler is what will speak and end a leg the bridge mutes).
+  // See voicemail-mode.ts for why all three conditions are load-bearing.
+  const deterministicVoicemail = deterministicVoicemailArmed({
+    direction: callDirection,
+    voicemailScript: intakeVoicemailScript,
+    amdResolutionEnrolled: rollout.amdResolution
+  });
+  // The persona names the script's callback number (fabrications happened
+  // exactly where the model held none), and the spoken-number guard learns
+  // the script's numbers through the same field.
+  if (intake && intakeVoicemailScript) {
+    intake.voicemailScript = intakeVoicemailScript;
+  }
+
+  // Let the assistant hang up when the conversation is over. Available on
+  // every call (inbound + outbound) whenever we have a Telnyx API key, the
+  // bridge gates the `end_call` tool on this capability being present.
+  // Stop this call's media fork without hanging the leg up. Wired
+  // unconditionally (not only alongside `transfer`) because translator mode
+  // can be entered by staff on a tenant with no transfer target at all, and
+  // the interpreter ceiling must be able to detach on that path too.
+  const detachMediaApiKey = process.env.TELNYX_API_KEY ?? "";
+  const detachMedia = detachMediaApiKey
+    ? async (): Promise<{ ok: boolean; detail?: string }> => {
+        const result = await telnyxStreamingStop(detachMediaApiKey, callControlId);
+        if (!result.ok) {
+          console.error(
+            "voice-bridge: detachMedia streaming_stop failed",
+            result.status,
+            result.body
+          );
+          return { ok: false, detail: `telnyx ${result.status}` };
+        }
+        console.log("voice-bridge: detachMedia (streaming_stop)", { callControlId });
+        return { ok: true, detail: "streaming stopped" };
+      }
+    : undefined;
+
+  const hangupApiKey = process.env.TELNYX_API_KEY ?? "";
+  const hangup: HangupCapability | undefined = hangupApiKey
+    ? {
+        graceMs: readPositiveMs("VOICE_END_CALL_GRACE_MS", 3000),
+        execute: async ({ reason }) => {
+          const result = await telnyxHangupCall(hangupApiKey, callControlId);
+          if (!result.ok) {
+            console.error("voice-bridge: end_call hangup failed", result.status, result.body);
+            return { ok: false, detail: `telnyx ${result.status}` };
+          }
+          console.log("voice-bridge: end_call hangup", {
+            callControlId,
+            reason: reason ?? ""
+          });
+          return { ok: true, detail: "hung up" };
+        }
+      }
+    : undefined;
+
+  /**
+   * The assistant's own "this is a recording" verdict, for calls WE placed
+   * AND for a partner LIVE TRANSFER (an IVR-gated inbound takeover).
+   *
+   * Carrier AMD is primary and unreliable: it read Jim Inderberg's mailbox
+   * as `human_residence` on 2026-08-17, so nothing stamped the call, the
+   * cadence recorded "spoke with them", and the follow-up text that only
+   * sends on no-answer was skipped. The assistant heard the mailbox; this
+   * is how it says so.
+   *
+   * On a live transfer carrier AMD is not merely unreliable, it is
+   * IMPOSSIBLE. The partner (HomeLight) dials the seller on its own leg
+   * and mixes her audio into the inbound call we already answered, so
+   * Telnyx sees one inbound leg with nothing to analyse and we never arm
+   * detection on it. Measured 2026-08-28 across every HomeLight live
+   * transfer on record: 5 of 8 landed in the seller's mailbox (Aug 11,
+   * 14, 16, 24, 28), the AI ran on into it for 10, 86, 228, 26 and 51
+   * seconds after its first word, and ALL EIGHT carry
+   * `answering_machine_result: null` and `voicemail_left: false`.
+   *
+   * The persona is NOT the gap. It already carries
+   * INBOUND_VOICEMAIL_RECOGNITION_LINE and one approved message, and it
+   * used them: Aug 24 read that message verbatim and Aug 28 was midway
+   * through it when the leg dropped. What was missing is anywhere to PUT
+   * the verdict, so a mailbox settled on the record as an ordinary
+   * conversation and the owner's alert claimed a capture that never
+   * happened. Recognition without a tool also drifts: on Aug 14 the model
+   * read a mailbox tone back as a phone number, on Aug 28 it asked a
+   * recording for its best callback number.
+   *
+   * Two effects, in this order:
+   *   1. Record the machine verdict on the session AND the call row. The
+   *      session stamp is what the hangup path reads to resolve the run's
+   *      outcome to no-answer; the transcript field is what the call page's
+   *      answering-machine badge shows. Both mirror the edge's stampMachine
+   *      exactly, so a call detected here is indistinguishable downstream
+   *      from one AMD caught.
+   *   2. When the step configured a message, CLAIM the right to leave it
+   *      through the same single-winner RPC the edge's own voicemail drop
+   *      uses, and hand the script back to be read aloud. Losing the claim
+   *      means the edge is already speaking it, so the model stays quiet
+   *      rather than talking over a message that is already going out.
+   *
+   * On a live transfer there is no authored template to read: nothing
+   * snapshots a voicemailTemplate onto an inbound session. The tool hands
+   * back the persona's own approved message instead of "no script",
+   * because "say nothing and end the call" and "leave EXACTLY this one
+   * message" cannot both be live in one prompt and the model is told to
+   * read whatever it is handed word for word. Same text, one source
+   * (`inboundVoicemailScript`); inventing fresh copy for a partner's
+   * seller is how [[ai-invents-callback-numbers-on-voicemail]] happens.
+   *
+   * Sweep interaction, both branches: the stamp carries no
+   * `machine_stamped_at` (only the edge's `stampMachine` writes one), so
+   * the AMD resolution sweep skips this row as `no_stamp_time` rather
+   * than speaking or hanging up behind a live bridge, and winning the
+   * claim below sets `voicemail_claimed`, which drops it from the sweep's
+   * query outright.
+   */
+  // Matched to the bridge's own `ivrGate`, which is `opts.dtmf &&
+  // intake.ivrGate`, so the tool can never ship on a session whose gate
+  // the bridge does not see: that pairing would arm `voicemail_reached`
+  // with BOTH the partner-menu carve-out and the pre-accept refusal
+  // switched off, which is the one combination that can end a referral
+  // mid-menu. `dtmf` is built from the same key, further down.
+  const transferGated = Boolean(hangupApiKey) && Boolean(intake?.ivrGate);
+  const transferVoicemailScript = transferGated ? inboundVoicemailScript(businessName) : "";
+  const voicemail: VoicemailCapability | undefined =
+    callDirection === "outbound" || transferGated
+      ? {
+          execute: async () => {
+            // Deterministic mode ages the leg against `machine_stamped_at`
+            // (the AMD resolution sweep's clock). The edge's stampMachine
+            // writes it exactly once on the AMD webhook; only fill it here
+            // when Telnyx never delivered a verdict, and never move an
+            // existing clock (a moved clock restarts the 40s grace).
+            let stampPatch: Record<string, unknown> = { machine_detected: true };
+            if (deterministicVoicemail) {
+              const { data: sessRow } = await supabase
+                .from("voice_handoff_sessions")
+                .select("context")
+                .eq("call_control_id", callControlId)
+                .maybeSingle();
+              const sessCtx = ((sessRow as { context?: unknown } | null)?.context ??
+                {}) as Record<string, unknown>;
+              if (typeof sessCtx.machine_stamped_at !== "string") {
+                stampPatch = {
+                  ...stampPatch,
+                  machine_stamped_at: new Date().toISOString()
+                };
+              }
+            }
+            const { error: stampErr } = await supabase.rpc("voice_session_context_merge", {
+              p_call_control_id: callControlId,
+              p_patch: stampPatch
+            });
+            if (stampErr) {
+              // Without the stamp the run would still resolve "answered",
+              // which is the whole failure this exists to stop. Say so
+              // loudly and leave no message: a lead the cadence believes
+              // was reached AND a voicemail is the worst of both.
+              console.error("voice-bridge: voicemail machine stamp failed", stampErr);
+              return { ok: false, detail: "stamp failed" };
+            }
+            const { error: badgeErr } = await supabase
+              .from("voice_call_transcripts")
+              .update({ answering_machine_result: "machine" })
+              .eq("call_control_id", callControlId);
+            if (badgeErr) {
+              console.error("voice-bridge: voicemail badge write failed", badgeErr);
+            }
+            // Deterministic mode ends here: NO claim and NO script. The
+            // claim is the "I am the one speaking" token, and the speaker
+            // in this mode is the edge (greeting.ended handler, else the
+            // AMD resolution sweep 25s after the stamp), which claims when
+            // it acts. The model's tool winning the claim is exactly what
+            // stood the sweep down on call 5e325829 while the model
+            // betrayed the read with a fabricated number. Delivery is
+            // beep_detected, the uplink beep detector, or the sweep 40s
+            // after the stamp.
+            if (deterministicVoicemail) {
+              return { ok: true, detail: "machine stamped, platform delivers" };
+            }
+            // Authored template first, so a flow author who wrote one for
+            // an outbound step keeps it; the transfer default only fills
+            // the inbound gap, where no template can exist.
+            const script = (intakeVoicemailScript || transferVoicemailScript).trim();
+            if (!script) return { ok: true, detail: "recorded, no message configured" };
+            const { data: claimed, error: claimErr } = await supabase.rpc(
+              "voice_claim_voicemail_speak",
+              { p_call_control_id: callControlId }
+            );
+            if (claimErr) {
+              console.error("voice-bridge: voicemail claim failed", claimErr);
+              return { ok: true, detail: "recorded, claim unavailable" };
+            }
+            if (claimed !== true) {
+              return { ok: true, alreadyBeingLeft: true, detail: "message already being left" };
+            }
+            // `voicemail_spoken` is NOT written here. Winning the claim only
+            // means nobody else may speak; the message still has to be read
+            // by the model, and the hangup path derives its "voicemail_left"
+            // reason from this flag. Stamping now would report a message
+            // that a dropped session never delivered. It is written by
+            // confirmSpoken instead. The edge path writes it after its own
+            // speak succeeds for exactly the same reason.
+            return { ok: true, script, detail: "claimed" };
+          },
+          /**
+           * The message was read. Called from the end_call handler the
+           * instant the model asks to hang up, which is the only moment
+           * both AFTER the script was spoken and BEFORE the line falls
+           * silent: a mailbox hangs up on silence, so a stamp scheduled
+           * behind the playout grace loses to the mailbox's own hangup and
+           * a delivered message reads as never left. Best-effort, and it
+           * errs toward understating like the edge path does.
+           */
+          confirmSpoken: async () => {
+            const { error } = await supabase.rpc("voice_session_context_merge", {
+              p_call_control_id: callControlId,
+              p_patch: { voicemail_spoken: true }
+            });
+            if (error) console.error("voice-bridge: voicemail_spoken stamp failed", error);
+            // The call PAGE is a separate write, and on a live transfer
+            // nothing else makes it: the edge's decorateTranscriptForVoicemail
+            // runs only inside the outbound `flow_run` branch, so an
+            // inbound leg would keep `voicemail_left: false` next to a
+            // message that really went out. Only the row, never a
+            // "[Voicemail]" turn: the edge needs one because its message
+            // goes out through Telnyx `speak` after the media stream
+            // stops, deaf to the transcriber, while here the model reads
+            // the script aloud on the live stream and the turn is already
+            // in the transcript.
+            if (!transferVoicemailScript) return;
+            const { error: rowErr } = await supabase
+              .from("voice_call_transcripts")
+              .update({ answering_machine_result: "machine", voicemail_left: true })
+              .eq("call_control_id", callControlId);
+            if (rowErr) console.error("voice-bridge: transfer voicemail row write failed", rowErr);
+          },
+          /**
+           * What the platform currently believes about this leg's machine
+           * verdict, for the deterministic hold's poll. "speaking" beats
+           * "live" on purpose: once someone holds the voicemail claim the
+           * TTS is (about to be) playing, and unmuting the model under it
+           * is the double-speak the claim exists to prevent. A failed or
+           * empty read is "pending", which keeps the hold: the failsafe
+           * window bounds it regardless.
+           */
+          checkResolution: async () => {
+            try {
+              const { data: sessRow, error } = await supabase
+                .from("voice_handoff_sessions")
+                .select("context")
+                .eq("call_control_id", callControlId)
+                .maybeSingle();
+              if (error || !sessRow) return "pending";
+              const ctx = ((sessRow as { context?: unknown }).context ??
+                {}) as Record<string, unknown>;
+              if (
+                ctx.voicemail_claimed === true ||
+                typeof ctx.voicemail_speak_started_at === "string"
+              ) {
+                return "speaking";
+              }
+              // Withdrawal is EXPLICIT: `clearProvisionalMachine` (edge)
+              // writes `machine_detected: false` and `ios_screening:
+              // true`; it never deletes the key. An ABSENT key means the
+              // stamp has not landed yet (this poll can start before the
+              // execute() write on a slow path), and reading that as
+              // "live" would unmute the model at a mailbox and let it
+              // hang up before the sweep speaks, the exact incident the
+              // hold exists to prevent (Bugbot, PR #1742).
+              if (ctx.ios_screening === true || ctx.machine_detected === false) {
+                return "live";
+              }
+              return "pending";
+            } catch (err) {
+              console.error("voice-bridge: voicemail resolution check threw", err);
+              return "pending";
+            }
+          }
+        }
+      : undefined;
+
+  // Keypad access for the `press_digits` tool. Always provided when we have
+  // an API key; the tool is only DECLARED for a session whose context asked
+  // for the IVR gate, so no other persona gains a keypad.
+  const dtmf: DtmfCapability | undefined = hangupApiKey
+    ? {
+        execute: async (digits: string) => {
+          const result = await telnyxSendDtmf(hangupApiKey, callControlId, digits);
+          if (!result.ok) {
+            console.error("voice-bridge: send_dtmf failed", result.status, result.body);
+            return { ok: false, detail: `telnyx ${result.status}` };
+          }
+          console.log("voice-bridge: send_dtmf", { callControlId, digits });
+          return { ok: true, detail: "pressed" };
+        }
+      }
+    : undefined;
+
+  /** Compose the Gemini tool capability only when admin opted in + a forwarding target exists. */
+  let transfer: TransferCapability | undefined;
+  if (tenantSettings.transferEnabled && tenantSettings.forwardToE164) {
+    const telnyxApiKey = process.env.TELNYX_API_KEY ?? "";
+    const forwardE164 = tenantSettings.forwardToE164;
+    const fromDid = toE164;
+    transfer = {
+      toE164: forwardE164,
+      execute: async ({ reason }) => {
+        if (!telnyxApiKey) {
+          console.warn("voice-bridge: transfer requested but TELNYX_API_KEY missing");
+          return { ok: false, detail: "transfer not configured" };
+        }
+        // Tag the transfer's B leg so telnyx-voice-call-end texts the owner
+        // (recipient here) the warm-transfer outcome. Plain text; the helper
+        // base64-encodes it for Telnyx. Format mirrors encodeWtClientState.
+        const notifyCaller = trustedFromE164 || fromE164Info || "";
+        const result = await telnyxTransferCall(telnyxApiKey, callControlId, {
+          toE164: forwardE164,
+          fromE164: fromDid,
+          clientState: `wt:${businessId}:${notifyCaller}:${forwardE164}`
+        });
+        if (!result.ok) {
+          console.error("voice-bridge: telnyx transfer failed", result.status, result.body);
+          return { ok: false, detail: `telnyx ${result.status}` };
+        }
+        console.log("voice-bridge: transfer initiated", {
+          callControlId,
+          to: forwardE164,
+          reason: reason ?? ""
+        });
+        return { ok: true, detail: "transfer initiated" };
+      },
+      // Translator mode: the tenant opted in AND telnyx-voice-inbound armed
+      // this call's stream at answer time off the same column. Without the
+      // answer-time arming the fork reaches only the caller, so staying on
+      // would talk over them while the human hears nothing.
+      translatorMode: tenantSettings.translatorModeEnabled,
+      humanName:
+        (typeof (biz as { owner_name?: string | null } | null)?.owner_name === "string"
+          ? (biz as { owner_name?: string | null }).owner_name!.trim()
+          : "") || undefined,
+      // After a successful transfer, remove the AI's media fork so the
+      // caller can talk to the human privately. Stops the Telnyx stream
+      // (does NOT hang up the caller leg). Best-effort: even if this fails,
+      // the bridge still closes the Gemini session so the AI goes silent.
+      detach: async () => {
+        if (!telnyxApiKey) return { ok: false, detail: "transfer not configured" };
+        const result = await telnyxStreamingStop(telnyxApiKey, callControlId);
+        if (!result.ok) {
+          console.error("voice-bridge: telnyx streaming_stop failed", result.status, result.body);
+          return { ok: false, detail: `telnyx ${result.status}` };
+        }
+        console.log("voice-bridge: transfer detach (streaming_stop)", { callControlId });
+        return { ok: true, detail: "streaming stopped" };
+      }
+    };
+  }
+
+  // place_ai_call live transfer: the flow's per-session transfer config
+  // SUPERSEDES the tenant-settings forward target, the flow author picked
+  // exactly who this call may be transferred to. Sequence on invoke:
+  //   1. pre-alert SMS to the transfer target (Amy's "LIVE TRANSFER is
+  //      coming, pick up!"), best-effort so an SMS hiccup never blocks
+  //      the actual transfer;
+  //   2. Telnyx warm transfer with the same wt: client_state as the
+  //      receptionist transfer (so forwarded-human-leg metering and the
+  //      warm-transfer outcome notifications work unchanged);
+  //   3. stamp `transfer_initiated` on the session (call-end reads it for
+  //      the outcome) and resume the parked flow run with "transferred"
+  //      immediately, a transferred human conversation can outlive the
+  //      run's wait ceiling, so the outcome must not wait for hangup.
+  if (intake && intakeTransferConfig) {
+    const telnyxApiKey = process.env.TELNYX_API_KEY ?? "";
+    const flowTransfer = intakeTransferConfig;
+    const fromDid = toE164;
+    transfer = {
+      toE164: flowTransfer.toE164,
+      execute: async ({ reason }) => {
+        if (!telnyxApiKey) {
+          console.warn("voice-bridge: flow transfer requested but TELNYX_API_KEY missing");
+          return { ok: false, detail: "transfer not configured" };
+        }
+        if (flowTransfer.preSmsBody) {
+          await sendTransferPreAlertSms({
+            supabase,
+            businessId,
+            settings: tenantSettings,
+            toE164: flowTransfer.toE164,
+            body: flowTransfer.preSmsBody,
+            callControlId
+          });
+        }
+        const notifyCaller = trustedFromE164 || fromE164Info || "";
+        const result = await telnyxTransferCall(telnyxApiKey, callControlId, {
+          toE164: flowTransfer.toE164,
+          fromE164: fromDid,
+          clientState: `wt:${businessId}:${notifyCaller}:${flowTransfer.toE164}`
+        });
+        if (!result.ok) {
+          console.error(
+            "voice-bridge: flow transfer failed",
+            result.status,
+            result.body
+          );
+          return { ok: false, detail: `telnyx ${result.status}` };
+        }
+        console.log("voice-bridge: flow live transfer initiated", {
+          callControlId,
+          to: flowTransfer.toE164,
+          reason: reason ?? ""
+        });
+        // Outcome bookkeeping AFTER the transfer succeeded. Best-effort:
+        // call-end's hangup handler re-derives "transferred" from the
+        // session stamp, and the timeout sweep backstops both.
+        await stampTransferInitiated(supabase, callControlId);
+        if (intakeFlowRun) {
+          await resumeFlowRunWithCallOutcome(supabase, intakeFlowRun, "transferred");
+        }
+        return { ok: true, detail: "transfer initiated" };
+      },
+      // Same tenant opt-in as the receptionist transfer above. This
+      // capability REPLACES that one on a flow-driven call, so without this
+      // line the toggle would silently not apply to a tenant's main voice
+      // flow. Every site that attaches a bridge stream arms off the same
+      // column, so the fork can reach both legs here too.
+      translatorMode: tenantSettings.translatorModeEnabled,
+      humanName: flowTransfer.agentName || undefined,
+      detach: async () => {
+        if (!telnyxApiKey) return { ok: false, detail: "transfer not configured" };
+        const result = await telnyxStreamingStop(telnyxApiKey, callControlId);
+        if (!result.ok) {
+          console.error(
+            "voice-bridge: telnyx streaming_stop failed",
+            result.status,
+            result.body
+          );
+          return { ok: false, detail: `telnyx ${result.status}` };
+        }
+        console.log("voice-bridge: flow transfer detach (streaming_stop)", { callControlId });
+        return { ok: true, detail: "streaming stopped" };
+      }
+    };
+  }
+
+  // reach_teammate: the second-leg warm-transfer ladder. SUPERSEDES both
+  // transfer capabilities above (the flow author picked the ladder, so
+  // neither the tenant forward target nor a single-target transfer
+  // applies). The model still calls the same `transfer_to_owner` tool;
+  // what changes is the topology underneath: the caller stays on the A
+  // leg with the assistant while each teammate's phone rings on a fresh
+  // B leg, and only a teammate who genuinely ANSWERS is bridged in. The
+  // pre-alert SMS goes out per target as their phone starts ringing, so
+  // when nobody answers, the assistant's "I've let the team know" line
+  // is already true.
+  if (intake && intakeReachConfig) {
+    const telnyxApiKey = process.env.TELNYX_API_KEY ?? "";
+    const reachConfig = intakeReachConfig;
+    transfer = {
+      toE164: reachConfig.targets[0]!.e164,
+      execute: async ({ reason, signal }) => {
+        if (!telnyxApiKey) {
+          console.warn("voice-bridge: reach requested but TELNYX_API_KEY missing");
+          return { ok: false, detail: "transfer not configured" };
+        }
+        const result = await runReachLadder(
+          supabase,
+          {
+            dial: (opts) => telnyxDialCall(telnyxApiKey, opts),
+            bridge: (leg, opts) => telnyxBridgeCall(telnyxApiKey, leg, opts),
+            hangup: (leg) => telnyxHangupCall(telnyxApiKey, leg),
+            sendPreSms: async (toE164, body) => {
+              await sendTransferPreAlertSms({
+                supabase,
+                businessId,
+                settings: tenantSettings,
+                toE164,
+                body,
+                callControlId
+              });
+            }
+          },
+          {
+            businessId,
+            aLegCallControlId: callControlId,
+            config: reachConfig,
+            log: (msg, extra) => console.log(`voice-bridge: ${msg}`, extra ?? {}),
+            // B-leg dial refusals become queryable telemetry_events rows
+            // instead of stdout-only lines (a Telnyx capacity 403 on
+            // every rung used to read as "nobody answered").
+            telemetry: recordDiag,
+            signal
+          }
+        );
+        if (!result.ok) {
+          console.log("voice-bridge: reach ladder exhausted", {
+            callControlId,
+            reason: reason ?? "",
+            detail: result.detail
+          });
+          if (result.detail === "caller_gone") {
+            return { ok: false, detail: "caller_gone" };
+          }
+          if (result.detail === "dials_refused") {
+            // Every dial was refused before a phone rang (for example a
+            // carrier channel-limit 403 on each rung): nobody was rung
+            // and no pre-alert went out, so the model must not blame
+            // the team for missing a call that never reached them.
+            return {
+              ok: false,
+              detail:
+                "could not reach the team's phone lines just now; nobody was actually rung, so offer to take a message or try again shortly"
+            };
+          }
+          // The honest failure the persona's script depends on: the
+          // model tells the caller nobody could pick up right now and
+          // that the team has been texted (pre-alerts went out with
+          // each dial that actually rang). The do-not-retry sentence
+          // is what the 2026-09-06 burst lacked: the model called this
+          // tool eight times on one seller call.
+          return {
+            ok: false,
+            detail:
+              "nobody answered; the team was texted the heads-up. Do not call this tool again on this call; close out honestly, someone will call back"
+          };
+        }
+        console.log("voice-bridge: reach ladder bridged", {
+          callControlId,
+          connected: result.connectedName,
+          reason: reason ?? ""
+        });
+        // Same outcome bookkeeping as the single-target flow transfer:
+        // stamp the session and resume the parked run NOW, because a
+        // bridged human conversation can outlive the run's wait ceiling.
+        await stampTransferInitiated(supabase, callControlId);
+        if (intakeFlowRun) {
+          await resumeFlowRunWithCallOutcome(supabase, intakeFlowRun, "transferred");
+        }
+        return { ok: true, detail: `connected to ${result.connectedName}` };
+      },
+      translatorMode: tenantSettings.translatorModeEnabled,
+      humanName: reachConfig.targets[0]?.name || undefined,
+      detach: async () => {
+        if (!telnyxApiKey) return { ok: false, detail: "transfer not configured" };
+        const result = await telnyxStreamingStop(telnyxApiKey, callControlId);
+        if (!result.ok) {
+          console.error(
+            "voice-bridge: telnyx streaming_stop failed",
+            result.status,
+            result.body
+          );
+          return { ok: false, detail: `telnyx ${result.status}` };
+        }
+        console.log("voice-bridge: reach detach (streaming_stop)", { callControlId });
+        return { ok: true, detail: "streaming stopped" };
+      }
+    };
+  }
+
+  const pack = (ready: boolean): BootedGemini => ({
+    geminiReady: ready && Boolean(onTelnyxGemini && geminiTeardown),
+    onTelnyxMessage: onTelnyxGemini,
+    teardown: geminiTeardown,
+    getLead: geminiGetLead,
+    getUsage: geminiGetUsage,
+    attachTelnyxSocket,
+    model: geminiLiveModel,
+    intake,
+    intakeNotifyE164,
+    intakeAlsoNotifyE164,
+    intakeStarFrame,
+    intakeNoAnswerSummaryNote,
+    callDirection,
+    tenantSettings,
+    businessName
+  });
+
+  if (geminiLiveEnabled && apiKey) {
+    try {
+      const envSessionMaxMs = readPositiveMs("GEMINI_LIVE_SESSION_MAX_MS", 14 * 60 * 1000);
+      // Shorten the session when the shared AI budget is nearly gone (mid-call
+      // half of the hard stop). budgetCapped drives the bridge's wind-down
+      // wording ("the owner isn't available right now" vs the normal time cap).
+      const sessionMaxMs = await computeBudgetDerivedSessionMaxMs(
+        supabase,
+        businessId,
+        callControlId,
+        envSessionMaxMs
+      );
+      const budgetCapped = sessionMaxMs < envSessionMaxMs;
+      if (budgetCapped) {
+        console.log("voice-bridge: session shortened by AI budget", {
+          callControlId,
+          envSessionMaxMs,
+          sessionMaxMs
+        });
+      }
+      const warnBeforeMs = readPositiveMs("GEMINI_LIVE_SESSION_WARN_BEFORE_MS", 60 * 1000);
+      const finalNudgeBeforeMs = readPositiveMs("GEMINI_LIVE_SESSION_FINAL_NUDGE_MS", 15 * 1000);
+      const model = process.env.GEMINI_LIVE_MODEL ?? "gemini-3.8-live";
+
+      if (
+        !ws &&
+        !shouldPreopenGeminiSession({
+          sessionMaxMs,
+          waitBudgetMs:
+            callDirection === "outbound" ? OUTBOUND_RING_WAIT_MS : INBOUND_ANSWER_WAIT_MS,
+          minUsefulCallMs: MIN_USEFUL_CALL_MS
+        })
+      ) {
+        console.log("voice-bridge: skip early gemini setup, session cap is shorter than the ring", {
+          callControlId,
+          sessionMaxMs,
+          callDirection
+        });
+        return pack(false);
+      }
+
+      // Prime Gemini's system instruction with the Rowboat vault so
+      // identity/tone/long-term memory/website knowledge is already in
+      // context when the greeting fires. A missing vault directory is
+      // logged but never fatal, the bridge still works with a generic
+      // receptionist persona.
+      const vault = await loadVaultForPrompt().catch((err) => {
+        console.warn("voice-bridge: vault load failed; proceeding without priming", err);
+        return undefined;
+      });
+      if (vault) {
+        console.log("voice-bridge: vault primed", {
+          files: vault.presentFiles,
+          chars: vault.totalChars
+        });
+      }
+
+      const appBaseUrl = process.env.APP_BASE_URL ?? "";
+      const gatewayToken = process.env.ROWBOAT_GATEWAY_TOKEN ?? "";
+      const voiceTools =
+        appBaseUrl && gatewayToken
+          ? {
+              appBaseUrl,
+              gatewayToken,
+              callControlId,
+              // Trusted number only: voice tools (and the interaction
+              // write-through they feed) must not act on a spoofed v1 caller.
+              callerE164: trustedFromE164
+            }
+          : undefined;
+
+      // Transcription is behind a per-VPS flag so rollout can be staged.
+      // Default off for one release; setting it to "true" (any casing)
+      // enables inputAudioTranscription + outputAudioTranscription on the
+      // Live session and persists turn rows.
+      // HomeLight intake calls always need the transcript (we text it to
+      // the owner), so force it on for those regardless of the rollout flag.
+      const transcriptionEnabled =
+        Boolean(intake) ||
+        (process.env.VOICE_TRANSCRIPTION_ENABLED ?? "").toLowerCase() === "true";
+      const transcriptAdapter = transcriptionEnabled
+        ? createSupabaseTranscriptAdapter(supabase, {
+            // Intake leads aren't existing customers and shouldn't bump a
+            // customer_memories row for HomeLight's transfer line.
+            recordCustomerInteraction: !callerIsStaff && !intake
+          })
+        : undefined;
+
+      // Phase 3b: cross-channel customer memory read. If we recognize
+      // this caller from prior SMS or voice interactions, pull the
+      // rolling summary so Gemini Live can pick up where the last
+      // conversation left off. Failure is non-fatal, first-time
+      // callers (no row) and DB hiccups both fall back to the
+      // vault-only prompt that voice has always used.
+      //
+      // The customer_memories table was added in
+      // supabase/migrations/20260507000000_customer_memories.sql.
+      // On VPS instances whose Supabase still predates that
+      // migration, the call returns a 4xx error which we swallow,
+      // again, a degraded prompt is acceptable, a refused call is
+      // not.
+      let customerMemorySummary: string | undefined;
+      // Staff (owner/team) are not customers, don't pull a customer
+      // continuity note for them (mirrors the SMS gate not treating them
+      // as a customer profile).
+      // trustedFromE164 (not fromE164Info): never surface another contact's
+      // rolling summary off a spoofed, unsigned v1 caller number (#268).
+      if (trustedFromE164 && !callerIsStaff) {
+        try {
+          // Alias-aware: a number merged into another profile
+          // (alias_e164s) resolves to the surviving row. On a Supabase
+          // predating the merge migration this errors like a missing
+          // table would, swallowed below, degraded prompt.
+          const { data: memRow } = await supabase
+            .from("contacts")
+            .select("summary_md, pinned_md, display_name, total_interaction_count")
+            .eq("business_id", businessId)
+            .or(`customer_e164.eq.${trustedFromE164},alias_e164s.cs.{${trustedFromE164}}`)
+            .maybeSingle();
+          if (memRow) {
+            const segments: string[] = [];
+            const name = (memRow as { display_name?: string | null }).display_name?.trim();
+            if (name) segments.push(`Caller: ${name}`);
+            const total = (memRow as { total_interaction_count?: number }).total_interaction_count ?? 0;
+            if (total > 0) {
+              segments.push(`Prior interactions with this business: ${total}.`);
+            }
+            const pinned = (memRow as { pinned_md?: string | null }).pinned_md?.trim();
+            if (pinned) segments.push(`Owner-pinned notes: ${pinned}`);
+            const summary = (memRow as { summary_md?: string | null }).summary_md?.trim();
+            if (summary) segments.push(summary);
+            customerMemorySummary = segments.length > 0 ? segments.join("\n") : undefined;
+          }
+        } catch (memErr) {
+          console.warn("voice-bridge: customer_memories lookup failed (non-fatal)", {
+            callControlId,
+            error: memErr instanceof Error ? memErr.message : String(memErr)
+          });
+        }
+      }
+
+      // AiFlow context bridge (voice twin of the SMS worker's block): a
+      // lead an automation recently texted may CALL instead of texting
+      // back, without this the receptionist restarts intake on a caller
+      // whose details the workflow already collected. Best-effort: null
+      // on any failure (loadVoiceFlowContext never throws), degraded
+      // prompt, never a refused call. Staff callers are skipped for the
+      // same reason as the memory note.
+      let flowContextNote: string | undefined;
+      if (trustedFromE164 && !callerIsStaff) {
+        flowContextNote =
+          (await loadVoiceFlowContext(supabase, businessId, trustedFromE164)) ?? undefined;
+      }
+
+      // Cross-channel recent-interactions timeline (contact-context.ts):
+      // the caller's raw SMS thread + recent call summaries from the last
+      // hours. Mid-first-conversation the rolling summary above is still
+      // EMPTY (the summarize sweep runs later), a lead who was texting
+      // minutes ago and now calls would otherwise reach a receptionist
+      // with no idea the exchange happened (the voice twin of the
+      // 2026-07-14 Truly SMS incident). Same best-effort/staff gates.
+      let recentInteractionsNote: string | undefined;
+      if (trustedFromE164 && !callerIsStaff) {
+        recentInteractionsNote =
+          (await loadVoiceContactTimeline(supabase, businessId, trustedFromE164)) ??
+          undefined;
+      }
+
+      // Booking-status line (booking-context.ts): the caller's live
+      // Calendly state, fetched from the platform with this box's own
+      // gateway bearer. Same trusted-number + staff gates; fail-open,
+      // a platform hiccup only costs the line, never the call.
+      let bookingStatusNote: string | undefined;
+      if (trustedFromE164 && !callerIsStaff) {
+        const bookingLine = await loadVoiceBookingLine({
+          appBaseUrl: process.env.APP_BASE_URL,
+          gatewayToken: process.env.ROWBOAT_GATEWAY_TOKEN,
+          businessId,
+          phone: trustedFromE164
+        });
+        if (bookingLine) bookingStatusNote = `Booking status: ${bookingLine}`;
+      }
+
+      // Sales mode is off for every tenant except the ones who turned it
+      // on. The platform returns null in that case. Staff callers skip
+      // it: this is a customer conversation, not the owner assistant.
+      // Fail-open, same as the booking line. A fresh cache hit resolves
+      // without a network hop. A cold miss still waits on this fetch.
+      let salesModeNote: string | undefined;
+      if (!callerIsStaff) {
+        const salesSurface =
+          callDirection === "outbound" || intake ? "voice_outbound" : "voice_inbound";
+        const salesPrompt = await loadVoiceSalesModePrompt({
+          appBaseUrl: process.env.APP_BASE_URL,
+          gatewayToken: process.env.ROWBOAT_GATEWAY_TOKEN,
+          businessId,
+          surface: salesSurface
+        });
+        if (salesPrompt) salesModeNote = salesPrompt;
+      }
+
+      // Language: the caller's stored preference, else the tenant default.
+      // Every other channel already reads these two columns; voice used to
+      // hardcode English, so a Spanish-speaking caller was greeted in the
+      // wrong language on every call. Best-effort by contract: a failed
+      // contact read degrades to the tenant default, never a refused call.
+      // Settings → Coworker tools for the bridge-local translator tool.
+      // HTTP-proxied voice tools are gated app-side by
+      // agentToolDisabledResponse; a bridge-local one has no such
+      // chokepoint, so read the owner's row here or the toggle would be
+      // decoration. Only staff callers can reach the tool at all, so skip
+      // the read entirely for a customer call.
+      // Tier first: the tool toggle is an owner preference, not an
+      // entitlement, and #1028 gated only the post-transfer path. Reuses
+      // the tier read loadTenantTelnyxSettings already did.
+      const translatorOnRequestEnabled = callerIsStaff && tenantSettings.translatorTierAllowed
+        ? await isBridgeToolEnabled(supabase, {
+            businessId,
+            agentKey: "voice",
+            toolKey: "start_translator_mode",
+            // Registry default for this tool (src/lib/agent-tools/registry.ts).
+            defaultEnabled: true
+          })
+        : false;
+
+      const languagePrefs = resolveVoiceLanguagePrefs({
+        contactPreferredLanguage: trustedFromE164
+          ? await loadContactPreferredLanguage(supabase, businessId, trustedFromE164)
+          : null,
+        businessDefaultLanguage: (biz as { default_customer_language?: string | null } | null)
+          ?.default_customer_language
+      });
+
+      // SPOKEN-NUMBER FIREWALL seeds: every number the model could
+      // legitimately speak that does NOT already ride the system
+      // instruction or a tool response. The guard fails toward allowing
+      // (an unseeded legitimate number would be cut as fabricated, the
+      // one failure the guard must never have), so this list leans wide:
+      // party numbers, configured business numbers, transfer and reach
+      // targets, and the authored voicemail script's text.
+      const numberGuardOpts = rollout.numberGuard
+        ? {
+            seedTexts: [
+              intakeVoicemailScript,
+              intake?.persona ?? "",
+              intake?.contextNote ?? ""
+            ],
+            seedNumbers: [
+              trustedFromE164,
+              fromE164Info,
+              tenantSettings.forwardToE164,
+              tenantSettings.smsFromE164,
+              (notifPrefs as { phone_number?: string | null } | null)?.phone_number,
+              (biz as { phone?: string | null } | null)?.phone,
+              intakeNotifyE164,
+              intakeAlsoNotifyE164,
+              intakeTransferConfig?.toE164,
+              intakeReachConfig?.fromE164,
+              ...(intakeReachConfig?.targets.map((t) => t.e164) ?? [])
+            ],
+            // Best-effort context record so the daily call-integrity sweep
+            // reports a cut number as BLOCKED instead of paging a human
+            // about audio nobody heard. Inbound receptionist calls may
+            // have no handoff session row; the merge failing is fine, the
+            // suppression diag and telemetry still carry the event.
+            recordSuppressed: async (numbers: string[]) => {
+              const { error } = await supabase.rpc("voice_session_context_merge", {
+                p_call_control_id: callControlId,
+                p_patch: { suppressed_spoken_numbers: numbers }
+              });
+              if (error) {
+                console.error("voice-bridge: suppressed-number record failed", error);
+              }
+            }
+          }
+        : undefined;
+
+      const bridge = await createGeminiTelnyxBridge({
+        ws,
+        callStartedAtMs,
+        deferSessionClockUntilMedia: deferSessionClock,
+        onSetupComplete,
+        onGoAway,
+        onLiveClose,
+        businessId,
+        callControlId,
+        apiKey,
+        model,
+        sessionMaxMs,
+        budgetCapped,
+        warnBeforeMs,
+        finalNudgeBeforeMs,
+        businessName,
+        businessTimezone,
+        transfer,
+        hangup,
+        voicemail,
+        dtmf,
+        detachMedia,
+        direction: callDirection,
+        salesModeNote,
+        vault,
+        // Trusted number only: this flows into the transcript's caller_e164
+        // and record_customer_interaction. A spoofed v1 caller resolves to
+        // "" → no interaction is written against another contact (#268).
+        callerE164: trustedFromE164,
+        voiceTools,
+        transcriptAdapter,
+        customerMemorySummary,
+        flowContextNote,
+        recentInteractionsNote,
+        bookingStatusNote,
+        languagePrefs,
+        // Per-tenant voice, resolved in the bridge against the box env and
+        // the platform default. Read per call, so an admin change lands on
+        // the next call with no redeploy.
+        tenantVoiceName: tenantSettings.voiceName,
+        translatorOnRequestEnabled,
+        callerIdentity,
+        intake,
+        recordDiag,
+        numberGuard: numberGuardOpts,
+        deterministicVoicemail,
+        onBeepDetected:
+          deterministicVoicemail && hangupApiKey
+            ? async ({ detectedAtMs, speak }) => {
+                let offsetMs: number | null = null;
+                try {
+                  const { data: sessRow } = await supabase
+                    .from("voice_handoff_sessions")
+                    .select("context")
+                    .eq("call_control_id", callControlId)
+                    .maybeSingle();
+                  const ctx = ((sessRow as { context?: unknown } | null)?.context ??
+                    {}) as Record<string, unknown>;
+                  if (typeof ctx.machine_stamped_at === "string") {
+                    const stamped = Date.parse(ctx.machine_stamped_at);
+                    if (Number.isFinite(stamped)) offsetMs = detectedAtMs - stamped;
+                  }
+                } catch (err) {
+                  console.error("voice-bridge: beep stamp read failed", err);
+                }
+                recordDiag("voice_bridge_beep_detected", { offset_ms: offsetMs, speak });
+                if (!speak) return;
+                const outcome = await speakVoicemailOnBridge(
+                  {
+                    rpc: (fn, args) => supabase.rpc(fn, args),
+                    apiKey: hangupApiKey,
+                    fetchImpl: fetch,
+                    nowIso: () => new Date().toISOString()
+                  },
+                  callControlId,
+                  intakeVoicemailScript,
+                  { trigger: "bridge_beep" }
+                );
+                recordDiag("voice_bridge_beep_speak", { outcome });
+              }
+            : undefined
+      });
+      onTelnyxGemini = bridge.onTelnyxMessage;
+      geminiTeardown = bridge.teardown;
+      geminiGetLead = bridge.getLead;
+      geminiGetUsage = bridge.getUsage;
+      attachTelnyxSocket = bridge.attachTelnyxSocket;
+      geminiLiveModel = model;
+    } catch (e) {
+      const reason = e instanceof Error ? e.message : String(e);
+      console.error("voice-bridge: Gemini Live unavailable (continuing without AI audio)", reason);
+      recordDiag("voice_bridge_gemini_init_failed", { reason });
+      // For a HomeLight ai_intake call the missed-call SMS would text the
+      // tenant's forward number and label the caller as HomeLight's transfer
+      // line, wrong recipient and wrong story for a connected live seller.
+      // Skip it; the no-lead intake SMS below still notifies the intake owner.
+      if (notifyMissedCall && !intake) {
+        await sendMissedCallSms({
+          supabase,
+          businessId,
+          settings: tenantSettings,
+          callerE164: fromE164Info || "unknown",
+          businessName,
+          reason: `Gemini Live init failed: ${reason}`
+        });
+      }
+    }
+  } else if (!geminiLiveEnabled) {
+    console.warn("voice-bridge: GEMINI_LIVE_ENABLED=false; AI audio pipe disabled (media stream still accepted)");
+    if (notifyMissedCall && !intake) {
+      await sendMissedCallSms({
+        supabase,
+        businessId,
+        settings: tenantSettings,
+        callerE164: fromE164Info || "unknown",
+        businessName,
+        reason: "AI audio disabled (flag off)"
+      });
+    }
+  } else {
+    console.warn("voice-bridge: GOOGLE_API_KEY or GEMINI_API_KEY unset; AI audio pipe disabled");
+    if (notifyMissedCall && !intake) {
+      await sendMissedCallSms({
+        supabase,
+        businessId,
+        settings: tenantSettings,
+        callerE164: fromE164Info || "unknown",
+        businessName,
+        reason: "AI audio disabled (no API key)"
+      });
+    }
+  }
+
+
+  return pack(Boolean(onTelnyxGemini && geminiTeardown));
+}
+
 function main(): void {
   if (!STREAM_SECRET || !SUPABASE_URL || !SUPABASE_SERVICE_KEY) {
     console.error("voice-bridge: set STREAM_URL_SIGNING_SECRET, SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY");
@@ -1117,7 +2474,157 @@ function main(): void {
     });
   }
 
-  const server = createServer((_req, res) => {
+  const earlySessions = createEarlySessionRegistry<EarlyLiveSession>({
+    onAbandon(info) {
+      const usage = info.session?.getUsage?.() ?? null;
+      console.log("voice-bridge: early gemini session closed without billing", {
+        id: info.id,
+        reason: info.reason,
+        promptTokens: usage?.promptTokens ?? null,
+        outputTokens: usage?.outputTokens ?? null,
+        metered: false
+      });
+    }
+  });
+
+  const recordEarlyDiag = (
+    callControlId: string,
+    businessId: string,
+    fromE164: string,
+    eventType: string,
+    payload: Record<string, unknown> = {}
+  ): void => {
+    void Promise.resolve(
+      supabase.rpc("telemetry_record", {
+        p_event_type: eventType,
+        p_payload: {
+          call_control_id: callControlId,
+          business_id: businessId,
+          caller_e164: fromE164 || null,
+          ts: new Date().toISOString(),
+          ...payload
+        }
+      })
+    ).then(
+      (res) => {
+        const err = (res as { error?: { message?: string } | null } | null)?.error;
+        if (err) console.error("voice-bridge: telemetry_record error", err.message);
+      },
+      (err) =>
+        console.error(
+          "voice-bridge: telemetry_record threw",
+          err instanceof Error ? err.message : String(err)
+        )
+    );
+  };
+
+  const handleEarly = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    pathname: string
+  ): Promise<void> => {
+    let raw: Buffer;
+    try {
+      raw = await readLimitedBody(req, EARLY_BODY_MAX);
+    } catch (err) {
+      const tooLarge = err instanceof Error && err.message === "too_large";
+      sendJson(res, tooLarge ? 413 : 400, { ok: false, error: tooLarge ? "too_large" : "bad_body" });
+      return;
+    }
+    let parsed: unknown;
+    try {
+      parsed = raw.length ? JSON.parse(raw.toString("utf8")) : null;
+    } catch {
+      sendJson(res, 400, { ok: false, error: "bad_json" });
+      return;
+    }
+    const read = readEarlyPayload(parsed);
+    if (!read) {
+      sendJson(res, 400, { ok: false, error: "bad_payload" });
+      return;
+    }
+    const { payload, mac } = read;
+    const want = pathname === "/voice/early-cancel" ? "early_cancel" : "early_setup";
+    if (payload.action !== want) {
+      sendJson(res, 400, { ok: false, error: "bad_action" });
+      return;
+    }
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (payload.exp < nowSec || payload.exp > nowSec + 180) {
+      sendJson(res, 401, { ok: false, error: "expired" });
+      return;
+    }
+    if (!verifyEarlySetupMac(payload, mac, STREAM_SECRET)) {
+      sendJson(res, 401, { ok: false, error: "bad_mac" });
+      return;
+    }
+    if (BUSINESS_ID && payload.business_id !== BUSINESS_ID) {
+      sendJson(res, 403, { ok: false, error: "business_mismatch" });
+      return;
+    }
+    const identity = {
+      businessId: payload.business_id,
+      toE164: payload.to_e164,
+      fromE164: payload.from_e164
+    };
+    if (payload.action === "early_cancel") {
+      void earlySessions.abandon(payload.call_control_id, "remote_cancel");
+      sendJson(res, 202, { ok: true, cancelled: true });
+      return;
+    }
+    const callControlId = payload.call_control_id;
+    const businessId = payload.business_id;
+    const fromE164 = payload.from_e164;
+    const toE164 = payload.to_e164;
+    earlySessions.begin(callControlId, identity, async () => {
+      const booted = await bootGeminiCall({
+        supabase,
+        ws: null,
+        callControlId,
+        businessId,
+        toE164,
+        fromE164Info: fromE164,
+        trustedFromE164: fromE164,
+        recordDiag: (eventType, extra) =>
+          recordEarlyDiag(callControlId, businessId, fromE164, eventType, extra),
+        callStartedAtMs: Date.now(),
+        deferSessionClock: true,
+        notifyMissedCall: false,
+        onSetupComplete: () => earlySessions.noteSetupComplete(callControlId),
+        onGoAway: (timeLeftMs) => earlySessions.noteGoAway(callControlId, timeLeftMs),
+        onLiveClose: () => earlySessions.noteClosed(callControlId)
+      });
+      if (
+        !booted.geminiReady ||
+        !booted.teardown ||
+        !booted.onTelnyxMessage ||
+        !booted.attachTelnyxSocket
+      ) {
+        return { ok: false };
+      }
+      return { ok: true, session: booted as EarlyLiveSession };
+    });
+    sendJson(res, 202, { ok: true, started: true });
+  };
+
+  const server = createServer((req, res) => {
+    const host = req.headers.host ?? "localhost";
+    let pathname = "/";
+    try {
+      pathname = new URL(req.url ?? "/", `http://${host}`).pathname.replace(/\/+$/, "") || "/";
+    } catch {
+      pathname = "/";
+    }
+    if (
+      req.method === "POST" &&
+      (pathname === "/voice/early-setup" || pathname === "/voice/early-cancel")
+    ) {
+      void handleEarly(req, res, pathname).catch((err) => {
+        console.error("voice-bridge: early voice route failed", err);
+        sendJson(res, 500, { ok: false });
+      });
+      return;
+    }
     res.writeHead(200, { "Content-Type": "text/plain" });
     res.end("voice-bridge ok\n");
   });
@@ -1281,1199 +2788,47 @@ function main(): void {
         void writeHeartbeat(supabase, businessId);
       }, 30_000);
 
-      let geminiTeardown: (() => Promise<void>) | undefined;
-      let onTelnyxGemini: ((rawUtf8: string) => void) | undefined;
-      let geminiGetLead: (() => CapturedLead) | undefined;
-      // Captured at session end for AI-budget metering (Gemini Live path).
-      let geminiGetUsage: (() => GeminiLiveUsage | null) | undefined;
-      let geminiLiveModel: string | undefined;
-      // Set when the Live bridge starts, used to estimate spend from call
-      // duration if the session ends without ever reporting usageMetadata.
-      let geminiStartedAtMs: number | undefined;
-
-      const geminiFlag = (process.env.GEMINI_LIVE_ENABLED ?? "true").trim().toLowerCase();
-      const geminiLiveEnabled = geminiFlag !== "false" && geminiFlag !== "0";
-      const apiKey = process.env.GOOGLE_API_KEY ?? process.env.GEMINI_API_KEY ?? "";
-
-      recordDiag("voice_bridge_ws_attached", {
-        gemini_live_enabled: geminiLiveEnabled,
-        has_api_key: Boolean(apiKey)
-      });
-
-      const tenantSettings = await loadTenantTelnyxSettings(supabase, businessId);
-      const rollout = await loadVoiceRolloutEnrollment(supabase, businessId);
-      const { data: biz } = await supabase
-        .from("businesses")
-        .select("name, timezone, owner_name, phone, default_customer_language")
-        .eq("id", businessId)
-        .maybeSingle();
-      const businessName = typeof biz?.name === "string" && biz.name.length > 0 ? biz.name : "your business";
-      const businessTimezone = typeof biz?.timezone === "string" && biz.timezone.length > 0 ? biz.timezone : null;
-
-      // Owner / team / customer gate, same intent as the SMS worker. Owner
-      // numbers are the Safe Mode forward cell, the notification alert phone,
-      // and the business's own number. Resolved up front so it can both pick
-      // the staff persona and suppress customer-CRM side effects below.
-      const { data: notifPrefs } = await supabase
-        .from("notification_preferences")
-        .select("phone_number")
-        .eq("business_id", businessId)
-        .maybeSingle();
-      const callerIdentity = await resolveCallerIdentity(
-        supabase,
-        businessId,
-        // Trusted (v2-signed) number only, a spoofed v1 caller must never get
-        // the staff persona or skip record_customer_interaction.
-        trustedFromE164,
-        [
-          tenantSettings.forwardToE164,
-          (notifPrefs as { phone_number?: string | null } | null)?.phone_number,
-          (biz as { phone?: string | null } | null)?.phone
-        ],
-        (biz as { owner_name?: string | null } | null)?.owner_name
-      );
-      const callerIsStaff = callerIdentity.kind !== "customer";
-      if (callerIsStaff) {
-        console.log("voice-bridge: caller recognized as staff", {
-          callControlId,
-          kind: callerIdentity.kind,
-          name: callerIdentity.name ?? null
+      const booted = await (async (): Promise<BootedGemini> => {
+        const adopted = await earlySessions.adopt(callControlId, {
+          businessId,
+          toE164,
+          fromE164: trustedFromE164
         });
-      }
-
-      // HomeLight AI-takeover intake: telnyx-voice-inbound flips the handoff
-      // session to status='ai_intake' right before attaching this stream. When
-      // that's the case, run the lead-intake persona and remember the notify
-      // number so we can text the owner a summary + transcript at call end.
-      let intake: IntakeCapability | undefined;
-      let intakeNotifyE164 = "";
-      // Optional second recipient of the same summary: the lead details go to
-      // the agent working it and a copy to the owner.
-      let intakeAlsoNotifyE164 = "";
-      // The flow's options.starAlerts, snapshotted on the handoff context by
-      // the edge at chain start: frame the intake summary in asterisks so it
-      // stands out like the rest of this flow's alerts.
-      let intakeStarFrame = false;
-      // place_ai_call live-transfer config + parked-run link, read off the
-      // outbound session context written by telnyx-voice-originate.
-      let intakeTransferConfig:
-        | { toE164: string; preSmsBody: string; agentName: string }
-        | undefined;
-      // place_ai_call reach ladder (reachTeammate): parsed from the same
-      // session context. Supersedes both transfer capabilities below.
-      let intakeReachConfig: ReachLadderConfig | undefined;
-      let intakeFlowRun: FlowRunLink | undefined;
-      // The step's authored voicemailTemplate, snapshotted on the session by
-      // telnyx-voice-originate. Present ONLY when the flow author wrote one, so
-      // "no template" still means leave no message: nobody's unapproved copy
-      // goes out on a customer's mailbox.
-      let intakeVoicemailScript = "";
-      // place_ai_call's owner-summary clause for a voicemail. Read at attach
-      // so a failed hangup re-read can still include it. It is not copied onto
-      // the intake persona: the model must not hear it.
-      let intakeNoAnswerSummaryNote = "";
-      // Outbound AiFlow legs are placed by telnyx-voice-originate, which writes
-      // the handoff session context with `outbound: true`. Everything else is a
-      // customer dialing the DID (inbound). Recorded on the transcript so the
-      // dashboard can tag the call.
-      let callDirection: "inbound" | "outbound" = "inbound";
-      {
-        // The edge already flipped the session to ai_intake and pressed 1 for a
-        // live seller, so getting this read wrong means Gemini would run the
-        // normal receptionist persona (and expose transfer/CRM tools) to that
-        // seller. Retry transient failures (throw OR PostgREST error) a few
-        // times before giving up, and log loudly if we never resolve it.
-        let row: { status?: string; context?: unknown } | null = null;
-        for (let attempt = 0; attempt < 3; attempt++) {
-          try {
-            const { data: sess, error } = await supabase
-              .from("voice_handoff_sessions")
-              .select("status, context")
-              .eq("call_control_id", callControlId)
-              .maybeSingle();
-            if (error) throw new Error(error.message);
-            row = sess as { status?: string; context?: unknown } | null;
-            break;
-          } catch (err) {
-            if (attempt === 2) {
-              console.error(
-                "voice-bridge: handoff session lookup failed after retries",
-                { callControlId, error: err instanceof Error ? err.message : String(err) }
-              );
-              recordDiag("voice_bridge_intake_lookup_failed", {
-                error: err instanceof Error ? err.message : String(err)
-              });
-            } else {
-              await new Promise((r) => setTimeout(r, 150 * (attempt + 1)));
-            }
-          }
+        if (adopted) {
+          adopted.attachTelnyxSocket(ws);
+          console.log("voice-bridge: attached preopened gemini session", { callControlId });
+          recordDiag("voice_bridge_early_setup_attached", {});
+          return adopted;
         }
-        if (row?.status === "ai_intake") {
-          const ctx = (row.context ?? {}) as {
-            outbound?: boolean;
-            ai_takeover?: {
-              notify_e164?: string;
-              also_notify_e164?: string;
-              persona?: string;
-              capture_fields?: unknown;
-              context_note?: string;
-              ivr_gate?: { digit?: string; fallback_ms?: number } | null;
-            } | null;
-            transfer?: {
-              to_e164?: string;
-              pre_sms_body?: string;
-              agent_name?: string;
-            } | null;
-            reach_targets?: Record<string, unknown> | null;
-            flow_run?: FlowRunLink | null;
-            star_alerts?: boolean;
-            /**
-             * The step's authored voicemailTemplate, snapshotted by
-             * telnyx-voice-originate. Absent when the author configured none,
-             * which is what keeps unapproved copy off a customer's mailbox.
-             */
-            voicemail?: { script?: string } | null;
-            /** Owner-summary clause. Absent when the step did not set one. */
-            no_answer_summary_note?: string;
-          };
-          if (ctx.outbound === true) callDirection = "outbound";
-          intakeStarFrame = ctx.star_alerts === true;
-          intakeVoicemailScript =
-            typeof ctx.voicemail?.script === "string" ? ctx.voicemail.script.trim() : "";
-          intakeNoAnswerSummaryNote =
-            typeof ctx.no_answer_summary_note === "string" ? ctx.no_answer_summary_note.trim() : "";
-          const ai = ctx.ai_takeover ?? undefined;
-          intakeNotifyE164 = typeof ai?.notify_e164 === "string" ? ai.notify_e164 : "";
-          intakeAlsoNotifyE164 =
-            typeof ai?.also_notify_e164 === "string" ? ai.also_notify_e164.trim() : "";
-          // The partner answered us with a recording, not a person: hold the
-          // greeting and press the accept digit when the announcement asks.
-          const gateDigit =
-            typeof ai?.ivr_gate?.digit === "string" ? ai.ivr_gate.digit.trim() : "";
-          const gateFallbackMs =
-            typeof ai?.ivr_gate?.fallback_ms === "number" && ai.ivr_gate.fallback_ms > 0
-              ? ai.ivr_gate.fallback_ms
-              : undefined;
-          intake = {
-            persona: typeof ai?.persona === "string" ? ai.persona : undefined,
-            ivrGate: gateDigit
-              ? { digit: gateDigit, ...(gateFallbackMs ? { fallbackMs: gateFallbackMs } : {}) }
-              : undefined,
-            captureFields: Array.isArray(ai?.capture_fields)
-              ? (ai!.capture_fields as unknown[]).filter((x): x is string => typeof x === "string")
-              : undefined,
-            contextNote:
-              typeof ai?.context_note === "string" && ai.context_note.trim()
-                ? ai.context_note.trim()
-                : undefined,
-            // Re-read the SAME field the flow's voice_brief step rewrites, so
-            // details extracted after the AI picked up reach the live call.
-            pollBrief: async () => {
-              try {
-                const { data, error } = await supabase
-                  .from("voice_handoff_sessions")
-                  .select("context")
-                  .eq("call_control_id", callControlId)
-                  .maybeSingle();
-                if (error) return "";
-                const note = (
-                  (data as { context?: { ai_takeover?: { context_note?: unknown } } } | null)
-                    ?.context?.ai_takeover?.context_note
-                );
-                return typeof note === "string" ? note : "";
-              } catch {
-                return "";
-              }
-            }
-          };
-          // place_ai_call live-transfer config: the flow explicitly authorized
-          // a mid-call warm transfer (pre-alert SMS + wt: transfer), carried
-          // per session, never inferred from tenant settings.
-          if (typeof ctx.transfer?.to_e164 === "string" && ctx.transfer.to_e164.trim()) {
-            intakeTransferConfig = {
-              toE164: ctx.transfer.to_e164.trim(),
-              preSmsBody:
-                typeof ctx.transfer.pre_sms_body === "string"
-                  ? ctx.transfer.pre_sms_body.trim()
-                  : "",
-              agentName:
-                typeof ctx.transfer.agent_name === "string" ? ctx.transfer.agent_name.trim() : ""
-            };
-            intake.allowTransfer = true;
-            intake.transferAgentName = intakeTransferConfig.agentName || undefined;
-          }
-          if (ctx.reach_targets) {
-            const parsed = parseReachLadderConfig(ctx.reach_targets);
-            if (parsed) {
-              intakeReachConfig = parsed;
-              intake.allowTransfer = true;
-              intake.transferAgentName = parsed.targets[0]?.name || undefined;
-            } else {
-              // A ladder that cannot dial must not register the tool: the
-              // model would promise a transfer that can only fail.
-              console.error("voice-bridge: reach_targets present but unusable", {
-                callControlId
-              });
-            }
-          }
-          if (ctx.flow_run && typeof ctx.flow_run.run_id === "string") {
-            intakeFlowRun = ctx.flow_run;
-          }
-          console.log("voice-bridge: HomeLight intake mode", {
-            callControlId,
-            notify: intakeNotifyE164 || null,
-            transfer: intakeTransferConfig?.toE164 ?? null
-          });
-        }
-      }
-
-      // DETERMINISTIC VOICEMAIL DELIVERY: outbound leg, authored script, and
-      // the AMD resolution sweep armed for this tenant (the sweep or the
-      // greeting handler is what will speak and end a leg the bridge mutes).
-      // See voicemail-mode.ts for why all three conditions are load-bearing.
-      const deterministicVoicemail = deterministicVoicemailArmed({
-        direction: callDirection,
-        voicemailScript: intakeVoicemailScript,
-        amdResolutionEnrolled: rollout.amdResolution
-      });
-      // The persona names the script's callback number (fabrications happened
-      // exactly where the model held none), and the spoken-number guard learns
-      // the script's numbers through the same field.
-      if (intake && intakeVoicemailScript) {
-        intake.voicemailScript = intakeVoicemailScript;
-      }
-
-      // Let the assistant hang up when the conversation is over. Available on
-      // every call (inbound + outbound) whenever we have a Telnyx API key, the
-      // bridge gates the `end_call` tool on this capability being present.
-      // Stop this call's media fork without hanging the leg up. Wired
-      // unconditionally (not only alongside `transfer`) because translator mode
-      // can be entered by staff on a tenant with no transfer target at all, and
-      // the interpreter ceiling must be able to detach on that path too.
-      const detachMediaApiKey = process.env.TELNYX_API_KEY ?? "";
-      const detachMedia = detachMediaApiKey
-        ? async (): Promise<{ ok: boolean; detail?: string }> => {
-            const result = await telnyxStreamingStop(detachMediaApiKey, callControlId);
-            if (!result.ok) {
-              console.error(
-                "voice-bridge: detachMedia streaming_stop failed",
-                result.status,
-                result.body
-              );
-              return { ok: false, detail: `telnyx ${result.status}` };
-            }
-            console.log("voice-bridge: detachMedia (streaming_stop)", { callControlId });
-            return { ok: true, detail: "streaming stopped" };
-          }
-        : undefined;
-
-      const hangupApiKey = process.env.TELNYX_API_KEY ?? "";
-      const hangup: HangupCapability | undefined = hangupApiKey
-        ? {
-            graceMs: readPositiveMs("VOICE_END_CALL_GRACE_MS", 3000),
-            execute: async ({ reason }) => {
-              const result = await telnyxHangupCall(hangupApiKey, callControlId);
-              if (!result.ok) {
-                console.error("voice-bridge: end_call hangup failed", result.status, result.body);
-                return { ok: false, detail: `telnyx ${result.status}` };
-              }
-              console.log("voice-bridge: end_call hangup", {
-                callControlId,
-                reason: reason ?? ""
-              });
-              return { ok: true, detail: "hung up" };
-            }
-          }
-        : undefined;
-
-      /**
-       * The assistant's own "this is a recording" verdict, for calls WE placed
-       * AND for a partner LIVE TRANSFER (an IVR-gated inbound takeover).
-       *
-       * Carrier AMD is primary and unreliable: it read Jim Inderberg's mailbox
-       * as `human_residence` on 2026-08-17, so nothing stamped the call, the
-       * cadence recorded "spoke with them", and the follow-up text that only
-       * sends on no-answer was skipped. The assistant heard the mailbox; this
-       * is how it says so.
-       *
-       * On a live transfer carrier AMD is not merely unreliable, it is
-       * IMPOSSIBLE. The partner (HomeLight) dials the seller on its own leg
-       * and mixes her audio into the inbound call we already answered, so
-       * Telnyx sees one inbound leg with nothing to analyse and we never arm
-       * detection on it. Measured 2026-08-28 across every HomeLight live
-       * transfer on record: 5 of 8 landed in the seller's mailbox (Aug 11,
-       * 14, 16, 24, 28), the AI ran on into it for 10, 86, 228, 26 and 51
-       * seconds after its first word, and ALL EIGHT carry
-       * `answering_machine_result: null` and `voicemail_left: false`.
-       *
-       * The persona is NOT the gap. It already carries
-       * INBOUND_VOICEMAIL_RECOGNITION_LINE and one approved message, and it
-       * used them: Aug 24 read that message verbatim and Aug 28 was midway
-       * through it when the leg dropped. What was missing is anywhere to PUT
-       * the verdict, so a mailbox settled on the record as an ordinary
-       * conversation and the owner's alert claimed a capture that never
-       * happened. Recognition without a tool also drifts: on Aug 14 the model
-       * read a mailbox tone back as a phone number, on Aug 28 it asked a
-       * recording for its best callback number.
-       *
-       * Two effects, in this order:
-       *   1. Record the machine verdict on the session AND the call row. The
-       *      session stamp is what the hangup path reads to resolve the run's
-       *      outcome to no-answer; the transcript field is what the call page's
-       *      answering-machine badge shows. Both mirror the edge's stampMachine
-       *      exactly, so a call detected here is indistinguishable downstream
-       *      from one AMD caught.
-       *   2. When the step configured a message, CLAIM the right to leave it
-       *      through the same single-winner RPC the edge's own voicemail drop
-       *      uses, and hand the script back to be read aloud. Losing the claim
-       *      means the edge is already speaking it, so the model stays quiet
-       *      rather than talking over a message that is already going out.
-       *
-       * On a live transfer there is no authored template to read: nothing
-       * snapshots a voicemailTemplate onto an inbound session. The tool hands
-       * back the persona's own approved message instead of "no script",
-       * because "say nothing and end the call" and "leave EXACTLY this one
-       * message" cannot both be live in one prompt and the model is told to
-       * read whatever it is handed word for word. Same text, one source
-       * (`inboundVoicemailScript`); inventing fresh copy for a partner's
-       * seller is how [[ai-invents-callback-numbers-on-voicemail]] happens.
-       *
-       * Sweep interaction, both branches: the stamp carries no
-       * `machine_stamped_at` (only the edge's `stampMachine` writes one), so
-       * the AMD resolution sweep skips this row as `no_stamp_time` rather
-       * than speaking or hanging up behind a live bridge, and winning the
-       * claim below sets `voicemail_claimed`, which drops it from the sweep's
-       * query outright.
-       */
-      // Matched to the bridge's own `ivrGate`, which is `opts.dtmf &&
-      // intake.ivrGate`, so the tool can never ship on a session whose gate
-      // the bridge does not see: that pairing would arm `voicemail_reached`
-      // with BOTH the partner-menu carve-out and the pre-accept refusal
-      // switched off, which is the one combination that can end a referral
-      // mid-menu. `dtmf` is built from the same key, further down.
-      const transferGated = Boolean(hangupApiKey) && Boolean(intake?.ivrGate);
-      const transferVoicemailScript = transferGated ? inboundVoicemailScript(businessName) : "";
-      const voicemail: VoicemailCapability | undefined =
-        callDirection === "outbound" || transferGated
-          ? {
-              execute: async () => {
-                // Deterministic mode ages the leg against `machine_stamped_at`
-                // (the AMD resolution sweep's clock). The edge's stampMachine
-                // writes it exactly once on the AMD webhook; only fill it here
-                // when Telnyx never delivered a verdict, and never move an
-                // existing clock (a moved clock restarts the 40s grace).
-                let stampPatch: Record<string, unknown> = { machine_detected: true };
-                if (deterministicVoicemail) {
-                  const { data: sessRow } = await supabase
-                    .from("voice_handoff_sessions")
-                    .select("context")
-                    .eq("call_control_id", callControlId)
-                    .maybeSingle();
-                  const sessCtx = ((sessRow as { context?: unknown } | null)?.context ??
-                    {}) as Record<string, unknown>;
-                  if (typeof sessCtx.machine_stamped_at !== "string") {
-                    stampPatch = {
-                      ...stampPatch,
-                      machine_stamped_at: new Date().toISOString()
-                    };
-                  }
-                }
-                const { error: stampErr } = await supabase.rpc("voice_session_context_merge", {
-                  p_call_control_id: callControlId,
-                  p_patch: stampPatch
-                });
-                if (stampErr) {
-                  // Without the stamp the run would still resolve "answered",
-                  // which is the whole failure this exists to stop. Say so
-                  // loudly and leave no message: a lead the cadence believes
-                  // was reached AND a voicemail is the worst of both.
-                  console.error("voice-bridge: voicemail machine stamp failed", stampErr);
-                  return { ok: false, detail: "stamp failed" };
-                }
-                const { error: badgeErr } = await supabase
-                  .from("voice_call_transcripts")
-                  .update({ answering_machine_result: "machine" })
-                  .eq("call_control_id", callControlId);
-                if (badgeErr) {
-                  console.error("voice-bridge: voicemail badge write failed", badgeErr);
-                }
-                // Deterministic mode ends here: NO claim and NO script. The
-                // claim is the "I am the one speaking" token, and the speaker
-                // in this mode is the edge (greeting.ended handler, else the
-                // AMD resolution sweep 25s after the stamp), which claims when
-                // it acts. The model's tool winning the claim is exactly what
-                // stood the sweep down on call 5e325829 while the model
-                // betrayed the read with a fabricated number. Delivery is
-                // beep_detected, the uplink beep detector, or the sweep 40s
-                // after the stamp.
-                if (deterministicVoicemail) {
-                  return { ok: true, detail: "machine stamped, platform delivers" };
-                }
-                // Authored template first, so a flow author who wrote one for
-                // an outbound step keeps it; the transfer default only fills
-                // the inbound gap, where no template can exist.
-                const script = (intakeVoicemailScript || transferVoicemailScript).trim();
-                if (!script) return { ok: true, detail: "recorded, no message configured" };
-                const { data: claimed, error: claimErr } = await supabase.rpc(
-                  "voice_claim_voicemail_speak",
-                  { p_call_control_id: callControlId }
-                );
-                if (claimErr) {
-                  console.error("voice-bridge: voicemail claim failed", claimErr);
-                  return { ok: true, detail: "recorded, claim unavailable" };
-                }
-                if (claimed !== true) {
-                  return { ok: true, alreadyBeingLeft: true, detail: "message already being left" };
-                }
-                // `voicemail_spoken` is NOT written here. Winning the claim only
-                // means nobody else may speak; the message still has to be read
-                // by the model, and the hangup path derives its "voicemail_left"
-                // reason from this flag. Stamping now would report a message
-                // that a dropped session never delivered. It is written by
-                // confirmSpoken instead. The edge path writes it after its own
-                // speak succeeds for exactly the same reason.
-                return { ok: true, script, detail: "claimed" };
-              },
-              /**
-               * The message was read. Called from the end_call handler the
-               * instant the model asks to hang up, which is the only moment
-               * both AFTER the script was spoken and BEFORE the line falls
-               * silent: a mailbox hangs up on silence, so a stamp scheduled
-               * behind the playout grace loses to the mailbox's own hangup and
-               * a delivered message reads as never left. Best-effort, and it
-               * errs toward understating like the edge path does.
-               */
-              confirmSpoken: async () => {
-                const { error } = await supabase.rpc("voice_session_context_merge", {
-                  p_call_control_id: callControlId,
-                  p_patch: { voicemail_spoken: true }
-                });
-                if (error) console.error("voice-bridge: voicemail_spoken stamp failed", error);
-                // The call PAGE is a separate write, and on a live transfer
-                // nothing else makes it: the edge's decorateTranscriptForVoicemail
-                // runs only inside the outbound `flow_run` branch, so an
-                // inbound leg would keep `voicemail_left: false` next to a
-                // message that really went out. Only the row, never a
-                // "[Voicemail]" turn: the edge needs one because its message
-                // goes out through Telnyx `speak` after the media stream
-                // stops, deaf to the transcriber, while here the model reads
-                // the script aloud on the live stream and the turn is already
-                // in the transcript.
-                if (!transferVoicemailScript) return;
-                const { error: rowErr } = await supabase
-                  .from("voice_call_transcripts")
-                  .update({ answering_machine_result: "machine", voicemail_left: true })
-                  .eq("call_control_id", callControlId);
-                if (rowErr) console.error("voice-bridge: transfer voicemail row write failed", rowErr);
-              },
-              /**
-               * What the platform currently believes about this leg's machine
-               * verdict, for the deterministic hold's poll. "speaking" beats
-               * "live" on purpose: once someone holds the voicemail claim the
-               * TTS is (about to be) playing, and unmuting the model under it
-               * is the double-speak the claim exists to prevent. A failed or
-               * empty read is "pending", which keeps the hold: the failsafe
-               * window bounds it regardless.
-               */
-              checkResolution: async () => {
-                try {
-                  const { data: sessRow, error } = await supabase
-                    .from("voice_handoff_sessions")
-                    .select("context")
-                    .eq("call_control_id", callControlId)
-                    .maybeSingle();
-                  if (error || !sessRow) return "pending";
-                  const ctx = ((sessRow as { context?: unknown }).context ??
-                    {}) as Record<string, unknown>;
-                  if (
-                    ctx.voicemail_claimed === true ||
-                    typeof ctx.voicemail_speak_started_at === "string"
-                  ) {
-                    return "speaking";
-                  }
-                  // Withdrawal is EXPLICIT: `clearProvisionalMachine` (edge)
-                  // writes `machine_detected: false` and `ios_screening:
-                  // true`; it never deletes the key. An ABSENT key means the
-                  // stamp has not landed yet (this poll can start before the
-                  // execute() write on a slow path), and reading that as
-                  // "live" would unmute the model at a mailbox and let it
-                  // hang up before the sweep speaks, the exact incident the
-                  // hold exists to prevent (Bugbot, PR #1742).
-                  if (ctx.ios_screening === true || ctx.machine_detected === false) {
-                    return "live";
-                  }
-                  return "pending";
-                } catch (err) {
-                  console.error("voice-bridge: voicemail resolution check threw", err);
-                  return "pending";
-                }
-              }
-            }
-          : undefined;
-
-      // Keypad access for the `press_digits` tool. Always provided when we have
-      // an API key; the tool is only DECLARED for a session whose context asked
-      // for the IVR gate, so no other persona gains a keypad.
-      const dtmf: DtmfCapability | undefined = hangupApiKey
-        ? {
-            execute: async (digits: string) => {
-              const result = await telnyxSendDtmf(hangupApiKey, callControlId, digits);
-              if (!result.ok) {
-                console.error("voice-bridge: send_dtmf failed", result.status, result.body);
-                return { ok: false, detail: `telnyx ${result.status}` };
-              }
-              console.log("voice-bridge: send_dtmf", { callControlId, digits });
-              return { ok: true, detail: "pressed" };
-            }
-          }
-        : undefined;
-
-      /** Compose the Gemini tool capability only when admin opted in + a forwarding target exists. */
-      let transfer: TransferCapability | undefined;
-      if (tenantSettings.transferEnabled && tenantSettings.forwardToE164) {
-        const telnyxApiKey = process.env.TELNYX_API_KEY ?? "";
-        const forwardE164 = tenantSettings.forwardToE164;
-        const fromDid = toE164;
-        transfer = {
-          toE164: forwardE164,
-          execute: async ({ reason }) => {
-            if (!telnyxApiKey) {
-              console.warn("voice-bridge: transfer requested but TELNYX_API_KEY missing");
-              return { ok: false, detail: "transfer not configured" };
-            }
-            // Tag the transfer's B leg so telnyx-voice-call-end texts the owner
-            // (recipient here) the warm-transfer outcome. Plain text; the helper
-            // base64-encodes it for Telnyx. Format mirrors encodeWtClientState.
-            const notifyCaller = trustedFromE164 || fromE164Info || "";
-            const result = await telnyxTransferCall(telnyxApiKey, callControlId, {
-              toE164: forwardE164,
-              fromE164: fromDid,
-              clientState: `wt:${businessId}:${notifyCaller}:${forwardE164}`
-            });
-            if (!result.ok) {
-              console.error("voice-bridge: telnyx transfer failed", result.status, result.body);
-              return { ok: false, detail: `telnyx ${result.status}` };
-            }
-            console.log("voice-bridge: transfer initiated", {
-              callControlId,
-              to: forwardE164,
-              reason: reason ?? ""
-            });
-            return { ok: true, detail: "transfer initiated" };
-          },
-          // Translator mode: the tenant opted in AND telnyx-voice-inbound armed
-          // this call's stream at answer time off the same column. Without the
-          // answer-time arming the fork reaches only the caller, so staying on
-          // would talk over them while the human hears nothing.
-          translatorMode: tenantSettings.translatorModeEnabled,
-          humanName:
-            (typeof (biz as { owner_name?: string | null } | null)?.owner_name === "string"
-              ? (biz as { owner_name?: string | null }).owner_name!.trim()
-              : "") || undefined,
-          // After a successful transfer, remove the AI's media fork so the
-          // caller can talk to the human privately. Stops the Telnyx stream
-          // (does NOT hang up the caller leg). Best-effort: even if this fails,
-          // the bridge still closes the Gemini session so the AI goes silent.
-          detach: async () => {
-            if (!telnyxApiKey) return { ok: false, detail: "transfer not configured" };
-            const result = await telnyxStreamingStop(telnyxApiKey, callControlId);
-            if (!result.ok) {
-              console.error("voice-bridge: telnyx streaming_stop failed", result.status, result.body);
-              return { ok: false, detail: `telnyx ${result.status}` };
-            }
-            console.log("voice-bridge: transfer detach (streaming_stop)", { callControlId });
-            return { ok: true, detail: "streaming stopped" };
-          }
-        };
-      }
-
-      // place_ai_call live transfer: the flow's per-session transfer config
-      // SUPERSEDES the tenant-settings forward target, the flow author picked
-      // exactly who this call may be transferred to. Sequence on invoke:
-      //   1. pre-alert SMS to the transfer target (Amy's "LIVE TRANSFER is
-      //      coming, pick up!"), best-effort so an SMS hiccup never blocks
-      //      the actual transfer;
-      //   2. Telnyx warm transfer with the same wt: client_state as the
-      //      receptionist transfer (so forwarded-human-leg metering and the
-      //      warm-transfer outcome notifications work unchanged);
-      //   3. stamp `transfer_initiated` on the session (call-end reads it for
-      //      the outcome) and resume the parked flow run with "transferred"
-      //      immediately, a transferred human conversation can outlive the
-      //      run's wait ceiling, so the outcome must not wait for hangup.
-      if (intake && intakeTransferConfig) {
-        const telnyxApiKey = process.env.TELNYX_API_KEY ?? "";
-        const flowTransfer = intakeTransferConfig;
-        const fromDid = toE164;
-        transfer = {
-          toE164: flowTransfer.toE164,
-          execute: async ({ reason }) => {
-            if (!telnyxApiKey) {
-              console.warn("voice-bridge: flow transfer requested but TELNYX_API_KEY missing");
-              return { ok: false, detail: "transfer not configured" };
-            }
-            if (flowTransfer.preSmsBody) {
-              await sendTransferPreAlertSms({
-                supabase,
-                businessId,
-                settings: tenantSettings,
-                toE164: flowTransfer.toE164,
-                body: flowTransfer.preSmsBody,
-                callControlId
-              });
-            }
-            const notifyCaller = trustedFromE164 || fromE164Info || "";
-            const result = await telnyxTransferCall(telnyxApiKey, callControlId, {
-              toE164: flowTransfer.toE164,
-              fromE164: fromDid,
-              clientState: `wt:${businessId}:${notifyCaller}:${flowTransfer.toE164}`
-            });
-            if (!result.ok) {
-              console.error(
-                "voice-bridge: flow transfer failed",
-                result.status,
-                result.body
-              );
-              return { ok: false, detail: `telnyx ${result.status}` };
-            }
-            console.log("voice-bridge: flow live transfer initiated", {
-              callControlId,
-              to: flowTransfer.toE164,
-              reason: reason ?? ""
-            });
-            // Outcome bookkeeping AFTER the transfer succeeded. Best-effort:
-            // call-end's hangup handler re-derives "transferred" from the
-            // session stamp, and the timeout sweep backstops both.
-            await stampTransferInitiated(supabase, callControlId);
-            if (intakeFlowRun) {
-              await resumeFlowRunWithCallOutcome(supabase, intakeFlowRun, "transferred");
-            }
-            return { ok: true, detail: "transfer initiated" };
-          },
-          // Same tenant opt-in as the receptionist transfer above. This
-          // capability REPLACES that one on a flow-driven call, so without this
-          // line the toggle would silently not apply to a tenant's main voice
-          // flow. Every site that attaches a bridge stream arms off the same
-          // column, so the fork can reach both legs here too.
-          translatorMode: tenantSettings.translatorModeEnabled,
-          humanName: flowTransfer.agentName || undefined,
-          detach: async () => {
-            if (!telnyxApiKey) return { ok: false, detail: "transfer not configured" };
-            const result = await telnyxStreamingStop(telnyxApiKey, callControlId);
-            if (!result.ok) {
-              console.error(
-                "voice-bridge: telnyx streaming_stop failed",
-                result.status,
-                result.body
-              );
-              return { ok: false, detail: `telnyx ${result.status}` };
-            }
-            console.log("voice-bridge: flow transfer detach (streaming_stop)", { callControlId });
-            return { ok: true, detail: "streaming stopped" };
-          }
-        };
-      }
-
-      // reach_teammate: the second-leg warm-transfer ladder. SUPERSEDES both
-      // transfer capabilities above (the flow author picked the ladder, so
-      // neither the tenant forward target nor a single-target transfer
-      // applies). The model still calls the same `transfer_to_owner` tool;
-      // what changes is the topology underneath: the caller stays on the A
-      // leg with the assistant while each teammate's phone rings on a fresh
-      // B leg, and only a teammate who genuinely ANSWERS is bridged in. The
-      // pre-alert SMS goes out per target as their phone starts ringing, so
-      // when nobody answers, the assistant's "I've let the team know" line
-      // is already true.
-      if (intake && intakeReachConfig) {
-        const telnyxApiKey = process.env.TELNYX_API_KEY ?? "";
-        const reachConfig = intakeReachConfig;
-        transfer = {
-          toE164: reachConfig.targets[0]!.e164,
-          execute: async ({ reason, signal }) => {
-            if (!telnyxApiKey) {
-              console.warn("voice-bridge: reach requested but TELNYX_API_KEY missing");
-              return { ok: false, detail: "transfer not configured" };
-            }
-            const result = await runReachLadder(
-              supabase,
-              {
-                dial: (opts) => telnyxDialCall(telnyxApiKey, opts),
-                bridge: (leg, opts) => telnyxBridgeCall(telnyxApiKey, leg, opts),
-                hangup: (leg) => telnyxHangupCall(telnyxApiKey, leg),
-                sendPreSms: async (toE164, body) => {
-                  await sendTransferPreAlertSms({
-                    supabase,
-                    businessId,
-                    settings: tenantSettings,
-                    toE164,
-                    body,
-                    callControlId
-                  });
-                }
-              },
-              {
-                businessId,
-                aLegCallControlId: callControlId,
-                config: reachConfig,
-                log: (msg, extra) => console.log(`voice-bridge: ${msg}`, extra ?? {}),
-                // B-leg dial refusals become queryable telemetry_events rows
-                // instead of stdout-only lines (a Telnyx capacity 403 on
-                // every rung used to read as "nobody answered").
-                telemetry: recordDiag,
-                signal
-              }
-            );
-            if (!result.ok) {
-              console.log("voice-bridge: reach ladder exhausted", {
-                callControlId,
-                reason: reason ?? "",
-                detail: result.detail
-              });
-              if (result.detail === "caller_gone") {
-                return { ok: false, detail: "caller_gone" };
-              }
-              if (result.detail === "dials_refused") {
-                // Every dial was refused before a phone rang (for example a
-                // carrier channel-limit 403 on each rung): nobody was rung
-                // and no pre-alert went out, so the model must not blame
-                // the team for missing a call that never reached them.
-                return {
-                  ok: false,
-                  detail:
-                    "could not reach the team's phone lines just now; nobody was actually rung, so offer to take a message or try again shortly"
-                };
-              }
-              // The honest failure the persona's script depends on: the
-              // model tells the caller nobody could pick up right now and
-              // that the team has been texted (pre-alerts went out with
-              // each dial that actually rang). The do-not-retry sentence
-              // is what the 2026-09-06 burst lacked: the model called this
-              // tool eight times on one seller call.
-              return {
-                ok: false,
-                detail:
-                  "nobody answered; the team was texted the heads-up. Do not call this tool again on this call; close out honestly, someone will call back"
-              };
-            }
-            console.log("voice-bridge: reach ladder bridged", {
-              callControlId,
-              connected: result.connectedName,
-              reason: reason ?? ""
-            });
-            // Same outcome bookkeeping as the single-target flow transfer:
-            // stamp the session and resume the parked run NOW, because a
-            // bridged human conversation can outlive the run's wait ceiling.
-            await stampTransferInitiated(supabase, callControlId);
-            if (intakeFlowRun) {
-              await resumeFlowRunWithCallOutcome(supabase, intakeFlowRun, "transferred");
-            }
-            return { ok: true, detail: `connected to ${result.connectedName}` };
-          },
-          translatorMode: tenantSettings.translatorModeEnabled,
-          humanName: reachConfig.targets[0]?.name || undefined,
-          detach: async () => {
-            if (!telnyxApiKey) return { ok: false, detail: "transfer not configured" };
-            const result = await telnyxStreamingStop(telnyxApiKey, callControlId);
-            if (!result.ok) {
-              console.error(
-                "voice-bridge: telnyx streaming_stop failed",
-                result.status,
-                result.body
-              );
-              return { ok: false, detail: `telnyx ${result.status}` };
-            }
-            console.log("voice-bridge: reach detach (streaming_stop)", { callControlId });
-            return { ok: true, detail: "streaming stopped" };
-          }
-        };
-      }
-
-      if (geminiLiveEnabled && apiKey) {
-        try {
-          const envSessionMaxMs = readPositiveMs("GEMINI_LIVE_SESSION_MAX_MS", 14 * 60 * 1000);
-          // Shorten the session when the shared AI budget is nearly gone (mid-call
-          // half of the hard stop). budgetCapped drives the bridge's wind-down
-          // wording ("the owner isn't available right now" vs the normal time cap).
-          const sessionMaxMs = await computeBudgetDerivedSessionMaxMs(
-            supabase,
-            businessId,
-            callControlId,
-            envSessionMaxMs
-          );
-          const budgetCapped = sessionMaxMs < envSessionMaxMs;
-          if (budgetCapped) {
-            console.log("voice-bridge: session shortened by AI budget", {
-              callControlId,
-              envSessionMaxMs,
-              sessionMaxMs
-            });
-          }
-          const warnBeforeMs = readPositiveMs("GEMINI_LIVE_SESSION_WARN_BEFORE_MS", 60 * 1000);
-          const finalNudgeBeforeMs = readPositiveMs("GEMINI_LIVE_SESSION_FINAL_NUDGE_MS", 15 * 1000);
-          const model = process.env.GEMINI_LIVE_MODEL ?? "gemini-3.8-live";
-
-          // Prime Gemini's system instruction with the Rowboat vault so
-          // identity/tone/long-term memory/website knowledge is already in
-          // context when the greeting fires. A missing vault directory is
-          // logged but never fatal, the bridge still works with a generic
-          // receptionist persona.
-          const vault = await loadVaultForPrompt().catch((err) => {
-            console.warn("voice-bridge: vault load failed; proceeding without priming", err);
-            return undefined;
-          });
-          if (vault) {
-            console.log("voice-bridge: vault primed", {
-              files: vault.presentFiles,
-              chars: vault.totalChars
-            });
-          }
-
-          const appBaseUrl = process.env.APP_BASE_URL ?? "";
-          const gatewayToken = process.env.ROWBOAT_GATEWAY_TOKEN ?? "";
-          const voiceTools =
-            appBaseUrl && gatewayToken
-              ? {
-                  appBaseUrl,
-                  gatewayToken,
-                  callControlId,
-                  // Trusted number only: voice tools (and the interaction
-                  // write-through they feed) must not act on a spoofed v1 caller.
-                  callerE164: trustedFromE164
-                }
-              : undefined;
-
-          // Transcription is behind a per-VPS flag so rollout can be staged.
-          // Default off for one release; setting it to "true" (any casing)
-          // enables inputAudioTranscription + outputAudioTranscription on the
-          // Live session and persists turn rows.
-          // HomeLight intake calls always need the transcript (we text it to
-          // the owner), so force it on for those regardless of the rollout flag.
-          const transcriptionEnabled =
-            Boolean(intake) ||
-            (process.env.VOICE_TRANSCRIPTION_ENABLED ?? "").toLowerCase() === "true";
-          const transcriptAdapter = transcriptionEnabled
-            ? createSupabaseTranscriptAdapter(supabase, {
-                // Intake leads aren't existing customers and shouldn't bump a
-                // customer_memories row for HomeLight's transfer line.
-                recordCustomerInteraction: !callerIsStaff && !intake
-              })
-            : undefined;
-
-          // Phase 3b: cross-channel customer memory read. If we recognize
-          // this caller from prior SMS or voice interactions, pull the
-          // rolling summary so Gemini Live can pick up where the last
-          // conversation left off. Failure is non-fatal, first-time
-          // callers (no row) and DB hiccups both fall back to the
-          // vault-only prompt that voice has always used.
-          //
-          // The customer_memories table was added in
-          // supabase/migrations/20260507000000_customer_memories.sql.
-          // On VPS instances whose Supabase still predates that
-          // migration, the call returns a 4xx error which we swallow,
-          // again, a degraded prompt is acceptable, a refused call is
-          // not.
-          let customerMemorySummary: string | undefined;
-          // Staff (owner/team) are not customers, don't pull a customer
-          // continuity note for them (mirrors the SMS gate not treating them
-          // as a customer profile).
-          // trustedFromE164 (not fromE164Info): never surface another contact's
-          // rolling summary off a spoofed, unsigned v1 caller number (#268).
-          if (trustedFromE164 && !callerIsStaff) {
-            try {
-              // Alias-aware: a number merged into another profile
-              // (alias_e164s) resolves to the surviving row. On a Supabase
-              // predating the merge migration this errors like a missing
-              // table would, swallowed below, degraded prompt.
-              const { data: memRow } = await supabase
-                .from("contacts")
-                .select("summary_md, pinned_md, display_name, total_interaction_count")
-                .eq("business_id", businessId)
-                .or(`customer_e164.eq.${trustedFromE164},alias_e164s.cs.{${trustedFromE164}}`)
-                .maybeSingle();
-              if (memRow) {
-                const segments: string[] = [];
-                const name = (memRow as { display_name?: string | null }).display_name?.trim();
-                if (name) segments.push(`Caller: ${name}`);
-                const total = (memRow as { total_interaction_count?: number }).total_interaction_count ?? 0;
-                if (total > 0) {
-                  segments.push(`Prior interactions with this business: ${total}.`);
-                }
-                const pinned = (memRow as { pinned_md?: string | null }).pinned_md?.trim();
-                if (pinned) segments.push(`Owner-pinned notes: ${pinned}`);
-                const summary = (memRow as { summary_md?: string | null }).summary_md?.trim();
-                if (summary) segments.push(summary);
-                customerMemorySummary = segments.length > 0 ? segments.join("\n") : undefined;
-              }
-            } catch (memErr) {
-              console.warn("voice-bridge: customer_memories lookup failed (non-fatal)", {
-                callControlId,
-                error: memErr instanceof Error ? memErr.message : String(memErr)
-              });
-            }
-          }
-
-          // AiFlow context bridge (voice twin of the SMS worker's block): a
-          // lead an automation recently texted may CALL instead of texting
-          // back, without this the receptionist restarts intake on a caller
-          // whose details the workflow already collected. Best-effort: null
-          // on any failure (loadVoiceFlowContext never throws), degraded
-          // prompt, never a refused call. Staff callers are skipped for the
-          // same reason as the memory note.
-          let flowContextNote: string | undefined;
-          if (trustedFromE164 && !callerIsStaff) {
-            flowContextNote =
-              (await loadVoiceFlowContext(supabase, businessId, trustedFromE164)) ?? undefined;
-          }
-
-          // Cross-channel recent-interactions timeline (contact-context.ts):
-          // the caller's raw SMS thread + recent call summaries from the last
-          // hours. Mid-first-conversation the rolling summary above is still
-          // EMPTY (the summarize sweep runs later), a lead who was texting
-          // minutes ago and now calls would otherwise reach a receptionist
-          // with no idea the exchange happened (the voice twin of the
-          // 2026-07-14 Truly SMS incident). Same best-effort/staff gates.
-          let recentInteractionsNote: string | undefined;
-          if (trustedFromE164 && !callerIsStaff) {
-            recentInteractionsNote =
-              (await loadVoiceContactTimeline(supabase, businessId, trustedFromE164)) ??
-              undefined;
-          }
-
-          // Booking-status line (booking-context.ts): the caller's live
-          // Calendly state, fetched from the platform with this box's own
-          // gateway bearer. Same trusted-number + staff gates; fail-open,
-          // a platform hiccup only costs the line, never the call.
-          let bookingStatusNote: string | undefined;
-          if (trustedFromE164 && !callerIsStaff) {
-            const bookingLine = await loadVoiceBookingLine({
-              appBaseUrl: process.env.APP_BASE_URL,
-              gatewayToken: process.env.ROWBOAT_GATEWAY_TOKEN,
-              businessId,
-              phone: trustedFromE164
-            });
-            if (bookingLine) bookingStatusNote = `Booking status: ${bookingLine}`;
-          }
-
-          // Sales mode is off for every tenant except the ones who turned it
-          // on. The platform returns null in that case. Staff callers skip
-          // it: this is a customer conversation, not the owner assistant.
-          // Fail-open, same as the booking line. A fresh cache hit resolves
-          // without a network hop. A cold miss still waits on this fetch.
-          let salesModeNote: string | undefined;
-          if (!callerIsStaff) {
-            const salesSurface =
-              callDirection === "outbound" || intake ? "voice_outbound" : "voice_inbound";
-            const salesPrompt = await loadVoiceSalesModePrompt({
-              appBaseUrl: process.env.APP_BASE_URL,
-              gatewayToken: process.env.ROWBOAT_GATEWAY_TOKEN,
-              businessId,
-              surface: salesSurface
-            });
-            if (salesPrompt) salesModeNote = salesPrompt;
-          }
-
-          // Language: the caller's stored preference, else the tenant default.
-          // Every other channel already reads these two columns; voice used to
-          // hardcode English, so a Spanish-speaking caller was greeted in the
-          // wrong language on every call. Best-effort by contract: a failed
-          // contact read degrades to the tenant default, never a refused call.
-          // Settings → Coworker tools for the bridge-local translator tool.
-          // HTTP-proxied voice tools are gated app-side by
-          // agentToolDisabledResponse; a bridge-local one has no such
-          // chokepoint, so read the owner's row here or the toggle would be
-          // decoration. Only staff callers can reach the tool at all, so skip
-          // the read entirely for a customer call.
-          // Tier first: the tool toggle is an owner preference, not an
-          // entitlement, and #1028 gated only the post-transfer path. Reuses
-          // the tier read loadTenantTelnyxSettings already did.
-          const translatorOnRequestEnabled = callerIsStaff && tenantSettings.translatorTierAllowed
-            ? await isBridgeToolEnabled(supabase, {
-                businessId,
-                agentKey: "voice",
-                toolKey: "start_translator_mode",
-                // Registry default for this tool (src/lib/agent-tools/registry.ts).
-                defaultEnabled: true
-              })
-            : false;
-
-          const languagePrefs = resolveVoiceLanguagePrefs({
-            contactPreferredLanguage: trustedFromE164
-              ? await loadContactPreferredLanguage(supabase, businessId, trustedFromE164)
-              : null,
-            businessDefaultLanguage: (biz as { default_customer_language?: string | null } | null)
-              ?.default_customer_language
-          });
-
-          // SPOKEN-NUMBER FIREWALL seeds: every number the model could
-          // legitimately speak that does NOT already ride the system
-          // instruction or a tool response. The guard fails toward allowing
-          // (an unseeded legitimate number would be cut as fabricated, the
-          // one failure the guard must never have), so this list leans wide:
-          // party numbers, configured business numbers, transfer and reach
-          // targets, and the authored voicemail script's text.
-          const numberGuardOpts = rollout.numberGuard
-            ? {
-                seedTexts: [
-                  intakeVoicemailScript,
-                  intake?.persona ?? "",
-                  intake?.contextNote ?? ""
-                ],
-                seedNumbers: [
-                  trustedFromE164,
-                  fromE164Info,
-                  tenantSettings.forwardToE164,
-                  tenantSettings.smsFromE164,
-                  (notifPrefs as { phone_number?: string | null } | null)?.phone_number,
-                  (biz as { phone?: string | null } | null)?.phone,
-                  intakeNotifyE164,
-                  intakeAlsoNotifyE164,
-                  intakeTransferConfig?.toE164,
-                  intakeReachConfig?.fromE164,
-                  ...(intakeReachConfig?.targets.map((t) => t.e164) ?? [])
-                ],
-                // Best-effort context record so the daily call-integrity sweep
-                // reports a cut number as BLOCKED instead of paging a human
-                // about audio nobody heard. Inbound receptionist calls may
-                // have no handoff session row; the merge failing is fine, the
-                // suppression diag and telemetry still carry the event.
-                recordSuppressed: async (numbers: string[]) => {
-                  const { error } = await supabase.rpc("voice_session_context_merge", {
-                    p_call_control_id: callControlId,
-                    p_patch: { suppressed_spoken_numbers: numbers }
-                  });
-                  if (error) {
-                    console.error("voice-bridge: suppressed-number record failed", error);
-                  }
-                }
-              }
-            : undefined;
-
-          const bridge = await createGeminiTelnyxBridge({
-            ws,
-            businessId,
-            callControlId,
-            apiKey,
-            model,
-            sessionMaxMs,
-            budgetCapped,
-            warnBeforeMs,
-            finalNudgeBeforeMs,
-            businessName,
-            businessTimezone,
-            transfer,
-            hangup,
-            voicemail,
-            dtmf,
-            detachMedia,
-            direction: callDirection,
-            salesModeNote,
-            vault,
-            // Trusted number only: this flows into the transcript's caller_e164
-            // and record_customer_interaction. A spoofed v1 caller resolves to
-            // "" → no interaction is written against another contact (#268).
-            callerE164: trustedFromE164,
-            voiceTools,
-            transcriptAdapter,
-            customerMemorySummary,
-            flowContextNote,
-            recentInteractionsNote,
-            bookingStatusNote,
-            languagePrefs,
-            // Per-tenant voice, resolved in the bridge against the box env and
-            // the platform default. Read per call, so an admin change lands on
-            // the next call with no redeploy.
-            tenantVoiceName: tenantSettings.voiceName,
-            translatorOnRequestEnabled,
-            callerIdentity,
-            intake,
-            recordDiag,
-            numberGuard: numberGuardOpts,
-            deterministicVoicemail,
-            onBeepDetected:
-              deterministicVoicemail && hangupApiKey
-                ? async ({ detectedAtMs, speak }) => {
-                    let offsetMs: number | null = null;
-                    try {
-                      const { data: sessRow } = await supabase
-                        .from("voice_handoff_sessions")
-                        .select("context")
-                        .eq("call_control_id", callControlId)
-                        .maybeSingle();
-                      const ctx = ((sessRow as { context?: unknown } | null)?.context ??
-                        {}) as Record<string, unknown>;
-                      if (typeof ctx.machine_stamped_at === "string") {
-                        const stamped = Date.parse(ctx.machine_stamped_at);
-                        if (Number.isFinite(stamped)) offsetMs = detectedAtMs - stamped;
-                      }
-                    } catch (err) {
-                      console.error("voice-bridge: beep stamp read failed", err);
-                    }
-                    recordDiag("voice_bridge_beep_detected", { offset_ms: offsetMs, speak });
-                    if (!speak) return;
-                    const outcome = await speakVoicemailOnBridge(
-                      {
-                        rpc: (fn, args) => supabase.rpc(fn, args),
-                        apiKey: hangupApiKey,
-                        fetchImpl: fetch,
-                        nowIso: () => new Date().toISOString()
-                      },
-                      callControlId,
-                      intakeVoicemailScript,
-                      { trigger: "bridge_beep" }
-                    );
-                    recordDiag("voice_bridge_beep_speak", { outcome });
-                  }
-                : undefined
-          });
-          onTelnyxGemini = bridge.onTelnyxMessage;
-          geminiTeardown = bridge.teardown;
-          geminiGetLead = bridge.getLead;
-          geminiGetUsage = bridge.getUsage;
-          geminiLiveModel = model;
-          geminiStartedAtMs = Date.now();
-        } catch (e) {
-          const reason = e instanceof Error ? e.message : String(e);
-          console.error("voice-bridge: Gemini Live unavailable (continuing without AI audio)", reason);
-          recordDiag("voice_bridge_gemini_init_failed", { reason });
-          // For a HomeLight ai_intake call the missed-call SMS would text the
-          // tenant's forward number and label the caller as HomeLight's transfer
-          // line, wrong recipient and wrong story for a connected live seller.
-          // Skip it; the no-lead intake SMS below still notifies the intake owner.
-          if (!intake) {
-            await sendMissedCallSms({
-              supabase,
-              businessId,
-              settings: tenantSettings,
-              callerE164: fromE164Info || "unknown",
-              businessName,
-              reason: `Gemini Live init failed: ${reason}`
-            });
-          }
-        }
-      } else if (!geminiLiveEnabled) {
-        console.warn("voice-bridge: GEMINI_LIVE_ENABLED=false; AI audio pipe disabled (media stream still accepted)");
-        if (!intake) {
-          await sendMissedCallSms({
-            supabase,
-            businessId,
-            settings: tenantSettings,
-            callerE164: fromE164Info || "unknown",
-            businessName,
-            reason: "AI audio disabled (flag off)"
-          });
-        }
-      } else {
-        console.warn("voice-bridge: GOOGLE_API_KEY or GEMINI_API_KEY unset; AI audio pipe disabled");
-        if (!intake) {
-          await sendMissedCallSms({
-            supabase,
-            businessId,
-            settings: tenantSettings,
-            callerE164: fromE164Info || "unknown",
-            businessName,
-            reason: "AI audio disabled (no API key)"
-          });
-        }
-      }
+        return bootGeminiCall({
+          supabase,
+          ws,
+          callControlId,
+          businessId,
+          toE164,
+          fromE164Info,
+          trustedFromE164,
+          recordDiag,
+          callStartedAtMs: Date.now(),
+          deferSessionClock: false,
+          notifyMissedCall: true
+        });
+      })();
+      const tenantSettings = booted.tenantSettings;
+      const businessName = booted.businessName;
+      const intake = booted.intake;
+      const intakeNotifyE164 = booted.intakeNotifyE164;
+      const intakeAlsoNotifyE164 = booted.intakeAlsoNotifyE164;
+      const intakeStarFrame = booted.intakeStarFrame;
+      const intakeNoAnswerSummaryNote = booted.intakeNoAnswerSummaryNote;
+      const callDirection = booted.callDirection;
+      const onTelnyxGemini = booted.onTelnyxMessage;
+      const geminiTeardown = booted.teardown;
+      const geminiGetLead = booted.getLead;
+      const geminiGetUsage = booted.getUsage;
+      const geminiLiveModel = booted.model;
+      // Meter from media attach, not from the pre-open. A ring is not audio.
+      const geminiStartedAtMs = booted.geminiReady ? Date.now() : undefined;
 
       let lastLastSeenWriteMs = Date.now();
       ws.on("message", (data: RawData) => {
