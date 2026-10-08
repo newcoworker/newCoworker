@@ -1,1 +1,1 @@
-{"$schema":"https://openapi.vercel.sh/vercel.json","git":{"deploymentEnabled":false},"outputFileTracingIncludes":{"/api/admin/vps/*":["vps/voice-bridge/**/*","vps/chat-worker/**/*","vps/aiflow-render/**/*"]}}
+{"$schema": "https://openapi.vercel.sh/vercel.json", "git": {"deploymentEnabled": false}, "outputFileTracingIncludes": {"/api/admin/vps/**/*": ["vps/voice-bridge/**/*", "vps/chat-worker/**/*", "vps/aiflow-render/**/*"]}}
