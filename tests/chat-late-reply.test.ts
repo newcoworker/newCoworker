@@ -330,7 +330,41 @@ describe("pollForLateAssistantReply", () => {
     expect(result).toMatchObject({ status: "reply", threadId: "new-thread", restoreInput: false });
   });
 
-  it("counts a thread that does not exist yet as not saved, without counting the excluded thread", async () => {
+  it("counts repeated reads of the previous active thread as the fresh send never being saved", async () => {
+    let calls = 0;
+    const time = clock();
+    const result = await pollForLateAssistantReply({
+      sentText: sent,
+      baselineIds: new Set(),
+      excludedThreadId: "old-thread",
+      signal: new AbortController().signal,
+      load: async () => {
+        calls += 1;
+        return {
+          ok: true,
+          threadId: "old-thread",
+          pendingJob: null,
+          messages: [msg(1, "user", sent), msg(2, "assistant", "stale reply")]
+        };
+      },
+      sleep: time.sleep,
+      now: time.now,
+      intervalMs: 1_000,
+      timeoutMs: 60_000,
+      absentConfirmMs: 2_000
+    });
+    expect(result).toEqual({
+      status: "not-saved",
+      error: LATE_REPLY_NOT_SAVED_MESSAGE,
+      restoreInput: true
+    });
+    // Reads at t=1000, 2000, and 3000. The third is 2000ms after the first
+    // excluded snapshot, which is the confirm window. A timeout would have
+    // kept polling until 60s and left the composer empty.
+    expect(calls).toBe(3);
+  });
+
+  it("counts a thread that does not exist yet as not saved", async () => {
     const result = await poll({
       excludedThreadId: "old-thread",
       absentConfirmMs: 2_000,

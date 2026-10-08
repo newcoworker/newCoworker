@@ -9,10 +9,11 @@
  * later one said nothing was applied).
  *
  * Contract: keep the user bubble, do not hand the text back, poll the
- * thread until the assistant row lands. Hand the text back only when a
- * successful read of the target thread shows the user message was never
- * saved. If the reply has not landed when the window ends, surface an
- * error with a check-again action that polls once more and does not POST.
+ * thread until the assistant row lands. Hand the text back when successful
+ * reads show the user message was never saved, including when a fresh send
+ * keeps returning the previous active thread. If the reply has not landed
+ * when the window ends, surface an error with a check-again action that
+ * polls once more and does not POST.
  */
 
 import { GATEWAY_TIMEOUT_ERROR_CODE, parseEnvelope } from "@/lib/client/api-envelope";
@@ -141,7 +142,13 @@ function findAssistantReplyAfter(
 export async function pollForLateAssistantReply(args: {
   sentText: string;
   baselineIds: ReadonlySet<string>;
-  /** Active thread id to ignore while a fresh send mints a new thread. */
+  /**
+   * Previous active thread while a fresh send mints a new one. Its rows are
+   * not this send, but a read of it still counts as the new message being
+   * absent. Skipping it entirely left absentSince null, so a fresh send that
+   * never inserted waited out the full window and then claimed the message
+   * was saved.
+   */
   excludedThreadId: string | null;
   signal: AbortSignal;
   load: () => Promise<LateReplyLoadResult>;
@@ -167,55 +174,56 @@ export async function pollForLateAssistantReply(args: {
     if (args.signal.aborted) return { status: "aborted", restoreInput: false };
 
     if (loaded.ok) {
-      const ignored =
+      const excludedHit =
         args.excludedThreadId !== null &&
         loaded.threadId !== null &&
         loaded.threadId === args.excludedThreadId;
-      if (!ignored) {
-        if (loaded.threadId === null) {
+      // No thread yet, or still the previous active thread: this send's row
+      // is not in the snapshot. Count it. Do not match messages on the
+      // excluded thread, or its old assistant reply would look like ours.
+      if (excludedHit || loaded.threadId === null) {
+        absentSince = noteAbsence(absentSince, args.now());
+        if (absenceConfirmed(absentSince, args.now(), args.absentConfirmMs)) {
+          return notSaved();
+        }
+      } else {
+        const user = findPersistedUserMessage(
+          loaded.messages,
+          args.sentText,
+          args.baselineIds
+        );
+        if (!user) {
           absentSince = noteAbsence(absentSince, args.now());
           if (absenceConfirmed(absentSince, args.now(), args.absentConfirmMs)) {
             return notSaved();
           }
         } else {
-          const user = findPersistedUserMessage(
-            loaded.messages,
-            args.sentText,
-            args.baselineIds
-          );
-          if (!user) {
-            absentSince = noteAbsence(absentSince, args.now());
-            if (absenceConfirmed(absentSince, args.now(), args.absentConfirmMs)) {
-              return notSaved();
-            }
-          } else {
-            absentSince = null;
-            const firstSight = lastSeen === null;
-            lastSeen = { threadId: loaded.threadId, messages: loaded.messages };
-            if (firstSight) {
-              args.onProgress?.({ threadId: loaded.threadId, messages: loaded.messages });
-            }
-            const reply = findAssistantReplyAfter(loaded.messages, String(user.id));
-            if (reply) {
-              return {
-                status: "reply",
-                threadId: loaded.threadId,
-                messages: loaded.messages,
-                restoreInput: false
-              };
-            }
-            if (
-              loaded.pendingJob &&
-              String(loaded.pendingJob.userMessageId) === String(user.id)
-            ) {
-              return {
-                status: "pending-job",
-                threadId: loaded.threadId,
-                jobId: loaded.pendingJob.id,
-                messages: loaded.messages,
-                restoreInput: false
-              };
-            }
+          absentSince = null;
+          const firstSight = lastSeen === null;
+          lastSeen = { threadId: loaded.threadId, messages: loaded.messages };
+          if (firstSight) {
+            args.onProgress?.({ threadId: loaded.threadId, messages: loaded.messages });
+          }
+          const reply = findAssistantReplyAfter(loaded.messages, String(user.id));
+          if (reply) {
+            return {
+              status: "reply",
+              threadId: loaded.threadId,
+              messages: loaded.messages,
+              restoreInput: false
+            };
+          }
+          if (
+            loaded.pendingJob &&
+            String(loaded.pendingJob.userMessageId) === String(user.id)
+          ) {
+            return {
+              status: "pending-job",
+              threadId: loaded.threadId,
+              jobId: loaded.pendingJob.id,
+              messages: loaded.messages,
+              restoreInput: false
+            };
           }
         }
       }
