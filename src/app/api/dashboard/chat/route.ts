@@ -1287,20 +1287,34 @@ async function finishDetachedInlineTurn(
       ownerMessageForCapture: outcome.captureMemory ? ctx.ownerMessage : undefined,
       awaitPostTasks: true,
       onAssistantWritten: async (assistantMessageId) => {
-        // Stamp the job before recording that the reply is durable. If this
-        // update throws, the catch below marks the job error. Leaving it
-        // `processing` would let the stale reclaim hand the same turn to
-        // the worker, which would answer again and could repeat a send.
-        const stamped = await completeChatJob(ctx.jobId, {
-          assistantMessageId,
-          drafts: outcome.drafts.length > 0 ? outcome.drafts : null
-        });
-        assistantWritten = true;
-        if (!stamped) {
-          logger.warn("dashboard chat: held job was no longer ours when the reply was ready", {
-            jobId: ctx.jobId
+        // The assistant row is already stored. A stamp failure must not
+        // abort the thread bump, summary, or memory capture, and it must
+        // not leave the job `processing`: the stale reclaim would hand the
+        // same turn to the worker, which would answer again.
+        try {
+          const stamped = await completeChatJob(ctx.jobId, {
+            assistantMessageId,
+            drafts: outcome.drafts.length > 0 ? outcome.drafts : null
+          });
+          if (!stamped) {
+            logger.warn("dashboard chat: held job was no longer ours when the reply was ready", {
+              jobId: ctx.jobId
+            });
+          }
+        } catch (stampErr) {
+          const detail = stampErr instanceof Error ? stampErr.message : String(stampErr);
+          logger.warn("dashboard chat: could not stamp the held job done", {
+            jobId: ctx.jobId,
+            error: detail
+          });
+          await failHeldChatJob(ctx.jobId, "inline_background_failed", detail).catch((failErr) => {
+            logger.warn("dashboard chat: could not mark the held job failed", {
+              jobId: ctx.jobId,
+              error: failErr instanceof Error ? failErr.message : String(failErr)
+            });
           });
         }
+        assistantWritten = true;
       }
     });
   } catch (err) {

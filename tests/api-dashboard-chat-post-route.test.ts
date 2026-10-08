@@ -1454,7 +1454,7 @@ describe("POST /api/dashboard/chat, inline (central Gemini) primary path", () =>
     expect(releaseTurnLeaseSpy).not.toHaveBeenCalled();
   });
 
-  it("marks the held job failed when stamping it done throws after the reply is stored", async () => {
+  it("fails the held job when stamping it done throws, and still finishes post-turn work", async () => {
     vi.mocked(completeChatJob).mockRejectedValueOnce(new Error("db down"));
     const pending = deferTurn();
     await POST(jsonRequest({ businessId: BIZ, message: "hi" }));
@@ -1462,10 +1462,25 @@ describe("POST /api/dashboard/chat, inline (central Gemini) primary path", () =>
     await afterCallbacks[0]();
     const assistantAppend = vi.mocked(appendMessage).mock.calls.find((c) => c[1] === "assistant");
     expect(assistantAppend?.[2]).toBe("Done.");
+    expect(logger.warn).toHaveBeenCalledWith(
+      "dashboard chat: could not stamp the held job done",
+      { jobId: FAKE_JOB_ID, error: "db down" }
+    );
     expect(failHeldChatJob).toHaveBeenCalledWith(
       FAKE_JOB_ID,
       "inline_background_failed",
       "db down"
+    );
+    expect(logger.error).not.toHaveBeenCalledWith(
+      "dashboard chat: detached inline turn failed",
+      expect.anything()
+    );
+    expect(captureOwnerRuleInline).toHaveBeenCalledWith(
+      expect.objectContaining({
+        businessId: BIZ,
+        ownerMessage: "hi",
+        assistantReply: "Done."
+      })
     );
     expect(releaseTurnLeaseSpy).toHaveBeenCalledWith(null);
   });
