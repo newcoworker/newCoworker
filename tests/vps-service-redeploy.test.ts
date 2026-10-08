@@ -28,17 +28,33 @@ const TARGET = {
   privateKeyPem: "key"
 };
 
+// The stale-code guard reads one marker file per service (each service's
+// codeMarker.file under its sourceDir); every other readFile call is the
+// packed tar archive. The mock must return marker content for the former
+// and archive bytes for the latter, or packServiceSource throws.
+const MARKER_FILES = Object.values(VPS_SERVICES).map((s) => s.codeMarker.file);
+const MARKER_CONTENT =
+  'from("contacts") MEMORY_CAPTURE click_text_while_present';
+
+function isMarkerFile(p: string): boolean {
+  return MARKER_FILES.some((f) => p.endsWith(`/${f}`));
+}
+
+function markerThen(tar: Buffer) {
+  return ((path: unknown) =>
+    isMarkerFile(String(path))
+      ? Promise.resolve(MARKER_CONTENT)
+      : Promise.resolve(tar)) as never;
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
-  // fs.readFile is called for: (1) the code marker file (must contain the
-  // marker string), and (2) the packed tar archive (fake bytes).
-  vi.mocked(fs.readFile).mockImplementation(((path: unknown) => {
-    const p = String(path);
-    if (p.endsWith(".json") || p.includes("package.json")) {
-      return Promise.resolve('{"name":"x"} from("contacts") click_text_while_present');
-    }
-    return Promise.resolve(Buffer.from("fake-tar-bytes"));
-  }) as never);
+  vi.mocked(fs.readFile).mockImplementation(
+    markerThen(Buffer.from("fake-tar-bytes"))
+  );
+  // redeployVpsService takes the commit from the environment; "unknown" is
+  // rejected by buildServiceRemoteScript's hex-sha guard.
+  process.env.VERCEL_GIT_COMMIT_SHA = "abc1234";
   vi.mocked(fs.unlink).mockResolvedValue(undefined as never);
   vi.mocked(execFile).mockImplementation(((...args: unknown[]) => {
     const cb = args[args.length - 1] as (err: null, stdout: string, stderr: string) => void;
@@ -84,7 +100,9 @@ describe("redeployVpsService", () => {
   });
 
   it("throws when archive is empty", async () => {
-    vi.mocked(fs.readFile).mockResolvedValue(Buffer.from(""));
+    // Marker read must still succeed so the failure under test is the empty
+    // archive, not the stale-code guard.
+    vi.mocked(fs.readFile).mockImplementation(markerThen(Buffer.from("")));
     await expect(
       redeployVpsService({
         spec: VPS_SERVICES["aiflow-render"],
