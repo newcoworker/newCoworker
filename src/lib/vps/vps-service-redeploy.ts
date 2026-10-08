@@ -38,7 +38,7 @@ export type VpsServiceSpec = {
 const ARCHIVE_EOF = "VPS_SERVICE_ARCHIVE_EOF";
 const DEFAULT_EXCLUDES = [".env", "node_modules", "dist", ".git"];
 
-export type VpsRedeployResult = {
+type VpsRedeployResult = {
   ok: boolean;
   commit: string;
   archiveSha256: string;
@@ -51,7 +51,7 @@ function assertSafeBase64(value: string, what: string): void {
   }
 }
 
-export async function packServiceSource(
+async function packServiceSource(
   spec: VpsServiceSpec
 ): Promise<{ archiveBase64: string; archiveSha256: string }> {
   const dir = path.join(process.cwd(), spec.sourceDir);
@@ -188,7 +188,7 @@ export function deploymentCommitSha(): string {
   );
 }
 
-export type VpsSshTarget = {
+type VpsSshTarget = {
   host: string;
   username: string;
   privateKeyPem: string;

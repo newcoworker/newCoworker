@@ -30,7 +30,7 @@ const bodySchema = z.object({
   force: z.boolean().optional().default(false)
 });
 
-export type LiveCallChecker = (businessId: string) => Promise<number | null>;
+type LiveCallChecker = (businessId: string) => Promise<number | null>;
 
 export async function handleServiceRedeploy(
   request: Request,
