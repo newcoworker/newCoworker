@@ -386,4 +386,79 @@ describe("createEarlySessionRegistry", () => {
     expect(await pending).toEqual({ closed: true });
     expect(session.teardown).toHaveBeenCalledTimes(1);
   });
+
+  it("tombstones an adopt that beats setup so a late begin opens nothing", async () => {
+    const clock = fakeClock();
+    const reg = createEarlySessionRegistry({
+      now: clock.now,
+      schedule: clock.schedule
+    });
+    // Media attached before early_setup landed: adopt finds no slot.
+    expect(await reg.adopt("cc", identity)).toBeNull();
+    let factories = 0;
+    reg.begin("cc", identity, async () => {
+      factories += 1;
+      return { ok: true, session: { teardown: async () => {} } };
+    });
+    expect(factories).toBe(0);
+    // The answer path already booted its own session; a duplicate adopt
+    // still finds nothing usable.
+    expect(await reg.adopt("cc", identity)).toBeNull();
+  });
+
+  it("evicts an attached slot after the tombstone window", async () => {
+    const clock = fakeClock();
+    const reg = createEarlySessionRegistry<{ teardown: () => Promise<void> }>({
+      now: clock.now,
+      schedule: clock.schedule,
+      tombstoneMs: 1000
+    });
+    const session = { teardown: vi.fn(async () => {}) };
+    reg.begin("cc", identity, async () => ({ ok: true, session }));
+    await Promise.resolve();
+    expect(await reg.adopt("cc", identity)).toBe(session);
+    // Inside the window a duplicate adopt or begin is still rejected.
+    expect(await reg.adopt("cc", identity)).toBeNull();
+    let factories = 0;
+    reg.begin("cc", identity, async () => {
+      factories += 1;
+      return { ok: true, session: { teardown: async () => {} } };
+    });
+    expect(factories).toBe(0);
+    clock.advance(1001);
+    reg.begin("cc", identity, async () => {
+      factories += 1;
+      return { ok: true, session: { teardown: async () => {} } };
+    });
+    expect(factories).toBe(1);
+    expect(session.teardown).not.toHaveBeenCalled();
+  });
+
+  it("evicts a slot whose factory failed after adopt attached", async () => {
+    const clock = fakeClock();
+    const reg = createEarlySessionRegistry({
+      now: clock.now,
+      schedule: clock.schedule,
+      tombstoneMs: 1000
+    });
+    let resolveBoot: (value: { ok: false }) => void = () => {};
+    reg.begin(
+      "cc",
+      identity,
+      () =>
+        new Promise((resolve) => {
+          resolveBoot = resolve;
+        })
+    );
+    const adoptedP = reg.adopt("cc", identity);
+    resolveBoot({ ok: false });
+    expect(await adoptedP).toBeNull();
+    clock.advance(1001);
+    let factories = 0;
+    reg.begin("cc", identity, async () => {
+      factories += 1;
+      return { ok: true, session: { teardown: async () => {} } };
+    });
+    expect(factories).toBe(1);
+  });
 });

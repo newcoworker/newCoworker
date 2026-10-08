@@ -1221,15 +1221,23 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
     setTimeout(tick, VOICEMAIL_RESOLUTION_POLL_MS);
   };
 
-  const transcriptRecorder: TranscriptRecorder | null = opts.transcriptAdapter
-    ? createTranscriptRecorder(opts.transcriptAdapter, {
-        businessId: opts.businessId,
-        callControlId: opts.callControlId,
-        callerE164: opts.callerE164 ?? "",
-        model: opts.model,
-        direction: opts.direction ?? "inbound"
-      })
-    : null;
+  // The recorder inserts its transcript row on creation. For a pre-opened
+  // session (no media socket yet) defer that until the socket attaches: a
+  // ring that never gets answered must not leave a completed transcript row
+  // for a call that never happened.
+  let transcriptRecorder: TranscriptRecorder | null = null;
+  const ensureTranscriptRecorder = (): TranscriptRecorder | null => {
+    if (transcriptRecorder || !opts.transcriptAdapter) return transcriptRecorder;
+    transcriptRecorder = createTranscriptRecorder(opts.transcriptAdapter, {
+      businessId: opts.businessId,
+      callControlId: opts.callControlId,
+      callerE164: opts.callerE164 ?? "",
+      model: opts.model,
+      direction: opts.direction ?? "inbound"
+    });
+    return transcriptRecorder;
+  };
+  if (opts.ws != null) ensureTranscriptRecorder();
 
   const clearTimers = () => {
     for (const t of timers) clearTimeout(t);
@@ -1300,6 +1308,15 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   // connect resolves instead of throwing on an undefined session.
   let sessionAssigned = false;
   let greetingPending = false;
+  /**
+   * A pre-opened session's `setupComplete` can land while the phone is still
+   * ringing. Greeting then would tell the model someone answered when no one
+   * has, and any tool calls in flight (hangup, voicemail_reached, transfer,
+   * press_digits) would act on a ringing leg. Hold both until the media
+   * socket attaches; attachTelnyxSocket flushes them in greeting-first order.
+   */
+  let greetingHeldForMedia = false;
+  const heldPreMediaToolMessages: LiveServerMessage[] = [];
 
   /**
    * Prompt the model to speak its opening line. Idempotent (greetingTriggered)
@@ -1814,8 +1831,10 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   // The spoken-number guard needs the transcription stream even on a session
   // that records no transcript (transcription is what reveals a number in the
   // model's audio before the audio finishes playing), so the guard forces the
-  // config on. Only the RECORDING stays gated on transcriptAdapter.
-  const transcriptionConfig = transcriptRecorder || numberGuard
+  // config on. Only the RECORDING stays gated on transcriptAdapter. Read the
+  // adapter flag, not the recorder instance: a pre-opened session defers the
+  // recorder (and its DB row) until the media socket attaches.
+  const transcriptionConfig = opts.transcriptAdapter || numberGuard
     ? {
         inputAudioTranscription: inputAudioTranscriptionConfig({
           established: opts.languagePrefs?.established,
@@ -1967,7 +1986,14 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
           // calls, Jul 15 2026). Defer to sendGreetingCue(), which runs now
           // when the session is already assigned, or right after connect
           // resolves otherwise.
-          if (sessionAssigned) {
+          //
+          // A pre-opened session adds a second deferral: when the media
+          // socket is not attached yet the phone is still ringing, so hold
+          // the greeting cue until attachTelnyxSocket. Greeting now would
+          // tell the model the person answered when no one has.
+          if (mediaWs === null) {
+            greetingHeldForMedia = true;
+          } else if (sessionAssigned) {
             sendGreetingCue();
             // Greeting cue first, then any caller audio that arrived early,
             // so the model still opens the call instead of answering speech.
@@ -2215,6 +2241,19 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   function handleModelToolCalls(message: LiveServerMessage): void {
     const calls = message.toolCall?.functionCalls;
     if (!calls || calls.length === 0) return;
+    // A pre-opened session's tools must not run while the phone is still
+    // ringing: hangup, voicemail_reached, transfer, and press_digits would
+    // act on a ringing leg (or mark voicemail before anyone answers). Hold
+    // them until the media socket attaches; attachTelnyxSocket replays them
+    // in order so every call still gets its functionResponse.
+    if (mediaWs === null) {
+      heldPreMediaToolMessages.push(message);
+      console.log("gemini-bridge: holding tool calls until media attaches", {
+        callControlId: opts.callControlId,
+        count: calls.length
+      });
+      return;
+    }
     // Whether THIS turn also asks to hang up. The loop below is synchronous
     // but the capabilities it kicks off are not, so a same-turn
     // `voicemail_reached` + `end_call` pair would otherwise start the
@@ -3229,6 +3268,8 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   const attachTelnyxSocket = (socket: WebSocket): void => {
     mediaWs = socket;
     if (answeredAtMs === null) answeredAtMs = Date.now();
+    // The call was answered: a transcript row for it is legitimate now.
+    ensureTranscriptRecorder();
     if (socket.readyState === WebSocket.OPEN) {
       for (const samples of downlinkHold.drain()) {
         sendPcmToTelnyx(socket, samples, downlinkTelemetry);
@@ -3236,6 +3277,21 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
       }
     }
     armSessionClock();
+    // The phone was ringing while the session pre-opened: release what the
+    // setupComplete handler held. Greeting first (same order as the normal
+    // setupComplete path), then the queued tool calls, so the model opens
+    // the answered call before acting on anything it asked for mid-ring.
+    if (greetingHeldForMedia) {
+      greetingHeldForMedia = false;
+      if (sessionAssigned) {
+        sendGreetingCue();
+      } else {
+        greetingPending = true;
+      }
+      flushBufferedCallerAudio();
+    }
+    const held = heldPreMediaToolMessages.splice(0, heldPreMediaToolMessages.length);
+    for (const m of held) handleModelToolCalls(m);
   };
 
   return {

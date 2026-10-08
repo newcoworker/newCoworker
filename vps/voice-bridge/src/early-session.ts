@@ -336,7 +336,29 @@ export function createEarlySessionRegistry<T extends EarlyClosable>(opts?: {
 
     async adopt(id, identity) {
       const slot = slots.get(id);
-      if (!slot) return null;
+      if (!slot) {
+        // Media attached before setup landed (or pre-open was skipped and no
+        // setup is coming). The caller boots a normal session on this null
+        // return; tombstone the call so a late begin() does not open a
+        // second Live session for it.
+        const tombstone: Slot<T> = {
+          id,
+          identity,
+          phase: "abandoned",
+          callStartedAtMs: now(),
+          openedAtMs: null,
+          setupCompleteAtMs: null,
+          goAwayTimeLeftMs: null,
+          closed: false,
+          didClose: true,
+          abandonReason: "attached_without_preopen",
+          promise: Promise.resolve({ ok: false }),
+          timer: null
+        };
+        slots.set(id, tombstone);
+        forgetLater(id, "abandoned");
+        return null;
+      }
       if (slot.phase === "abandoned" || slot.phase === "skipped") return null;
       if (
         slot.identity.businessId !== identity.businessId ||
@@ -355,6 +377,7 @@ export function createEarlySessionRegistry<T extends EarlyClosable>(opts?: {
       // arrives while this await is in flight leaves the live call in charge.
       if (!result.ok) {
         slot.phase = "skipped";
+        forgetLater(id, "skipped");
         return null;
       }
       if (!reusable(slot, now())) {
@@ -368,6 +391,10 @@ export function createEarlySessionRegistry<T extends EarlyClosable>(opts?: {
         forgetLater(id, "abandoned");
         return null;
       }
+      // The session now belongs to the media path. Evict the slot after the
+      // tombstone window so the registry does not grow for the life of the
+      // process; a duplicate begin/adopt inside the window is still rejected.
+      forgetLater(id, "attached");
       return result.session;
     },
 
