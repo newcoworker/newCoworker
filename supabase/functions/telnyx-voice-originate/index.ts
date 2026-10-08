@@ -61,6 +61,7 @@ import {
 import { sendVoiceCapacityAlertOnce } from "../_shared/voice_capacity_alert.ts";
 import type { AiFlowDefinition } from "../_shared/ai_flows/types.ts";
 import { resolveVoiceContactRefs } from "../_shared/ai_flows/contact_ref.ts";
+import { bridgeHttpOrigin, postEarlyVoiceSetup } from "../_shared/voice_early_setup.ts";
 
 const MAX_BODY = 16 * 1024;
 
@@ -200,12 +201,12 @@ serve(async (req: Request) => {
   const [{ data: settingsRow }, { data: routeRow }] = await Promise.all([
     supabase
       .from("business_telnyx_settings")
-      .select("telnyx_connection_id, voice_outbound_dial_headroom")
+      .select("telnyx_connection_id, voice_outbound_dial_headroom, bridge_media_wss_origin")
       .eq("business_id", businessId)
       .maybeSingle(),
     supabase
       .from("telnyx_voice_routes")
-      .select("to_e164")
+      .select("to_e164, media_wss_origin")
       .eq("business_id", businessId)
       .order("created_at", { ascending: true })
       .limit(1)
@@ -214,6 +215,7 @@ serve(async (req: Request) => {
   const settings = settingsRow as {
     telnyx_connection_id?: string | null;
     voice_outbound_dial_headroom?: number | null;
+    bridge_media_wss_origin?: string | null;
   } | null;
   const connectionId = settings?.telnyx_connection_id;
   // Per-tenant reserve for transfer/reach legs; null = platform default.
@@ -221,7 +223,8 @@ serve(async (req: Request) => {
     typeof settings?.voice_outbound_dial_headroom === "number"
       ? settings.voice_outbound_dial_headroom
       : TENANT_OUTBOUND_DIAL_HEADROOM_DEFAULT;
-  const fromDid = (routeRow as { to_e164?: string | null } | null)?.to_e164;
+  const route = routeRow as { to_e164?: string | null; media_wss_origin?: string | null } | null;
+  const fromDid = route?.to_e164;
   if (!connectionId) return json(422, { ok: false, error: "no_telnyx_connection", dialed: false });
   if (!fromDid) return json(422, { ok: false, error: "no_caller_id", dialed: false });
 
@@ -490,6 +493,26 @@ serve(async (req: Request) => {
       call_control_id: callControlId
     });
     return json(500, { ok: false, error: "session_persist_failed" });
+  }
+
+  // The phone is already ringing. Open Gemini while it rings so answer does
+  // not wait on the system instruction. No-answer closes this in call-end.
+  const early = await postEarlyVoiceSetup({
+    origin: bridgeHttpOrigin(
+      route?.media_wss_origin,
+      settings?.bridge_media_wss_origin,
+      Deno.env.get("BRIDGE_MEDIA_WSS_ORIGIN")
+    ),
+    secret: Deno.env.get("STREAM_URL_SIGNING_SECRET") ?? "",
+    action: "early_setup",
+    callControlId,
+    businessId,
+    toE164: fromDid,
+    fromE164: callee,
+    direction: "outbound"
+  });
+  if (early !== "ok" && early !== "skipped") {
+    console.warn("originate: early gemini setup", early, callControlId);
   }
 
   await telemetryRecord(supabase, "voice_outbound_originated", {

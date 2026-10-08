@@ -51,6 +51,7 @@ import {
   type HandoffContext
 } from "../_shared/voice_handoff.ts";
 import { attachAiStream, resolveBridgeTarget } from "../_shared/voice_ai_attach.ts";
+import { bridgeHttpOrigin, postEarlyVoiceSetup } from "../_shared/voice_early_setup.ts";
 import { encodeWtClientState } from "../_shared/warm_transfer_notify.ts";
 import { compileVoiceFlow } from "../_shared/ai_flows/voice.ts";
 import {
@@ -772,6 +773,20 @@ serve(async (req: Request) => {
       return await fallback("session_flip");
     }
 
+    // The session is ai_intake now, so a pre-opened Live session uses the
+    // intake persona. Starting any earlier would boot the receptionist.
+    const earlyOrigin = bridgeHttpOrigin(target.origin);
+    await postEarlyVoiceSetup({
+      origin: earlyOrigin,
+      secret: streamSecret,
+      action: "early_setup",
+      callControlId,
+      businessId,
+      toE164,
+      fromE164: fromE164Informational ?? "",
+      direction: "inbound"
+    });
+
     const attached = await attachAiStream(
       { supabase, apiKey, streamSecret, defaultBridgeOrigin },
       {
@@ -786,6 +801,17 @@ serve(async (req: Request) => {
       }
     );
     if (!attached) {
+      // Media will not attach. Close the pre-opened session so it is not billed.
+      await postEarlyVoiceSetup({
+        origin: earlyOrigin,
+        secret: streamSecret,
+        action: "early_cancel",
+        callControlId,
+        businessId,
+        toE164,
+        fromE164: fromE164Informational ?? "",
+        direction: "inbound"
+      });
       // Put the session back the way the ring chain expects before falling back.
       await supabase
         .from("voice_handoff_sessions")
@@ -1847,6 +1873,23 @@ serve(async (req: Request) => {
     (settings as { translator_mode_enabled?: boolean | null } | null)
       ?.translator_mode_enabled === true &&
     translatorAllowedForTier(gateBiz?.tier);
+  // Overlap Gemini setup with Telnyx answer. The bridge answers as soon as
+  // the connect is scheduled, so this is one short round trip. A dead bridge
+  // times out and the media path opens the session itself.
+  const earlyOrigin = bridgeHttpOrigin(origin);
+  const earlySetup = await postEarlyVoiceSetup({
+    origin: earlyOrigin,
+    secret: streamSecret,
+    action: "early_setup",
+    callControlId,
+    businessId,
+    toE164,
+    fromE164: signedFromE164,
+    direction: "inbound"
+  });
+  if (earlySetup !== "ok" && earlySetup !== "skipped") {
+    console.warn("inbound: early gemini setup", earlySetup, callControlId);
+  }
   const answerRes = await telnyxAnswerWithStream(apiKey, callControlId, {
     streamUrl,
     ...(translatorArmed ? { targetLegs: "both" as const } : {})
@@ -1858,6 +1901,18 @@ serve(async (req: Request) => {
     // is told, and whether Telnyx should try again. See
     // isCallAlreadyEndedResponse for why it keys on the code.
     const callerGone = isCallAlreadyEndedResponse(answerRes.status, errText);
+    // The leg will not stream. A machine that answers is not this path:
+    // voicemail still needs the pre-opened session.
+    await postEarlyVoiceSetup({
+      origin: earlyOrigin,
+      secret: streamSecret,
+      action: "early_cancel",
+      callControlId,
+      businessId,
+      toE164,
+      fromE164: signedFromE164,
+      direction: "inbound"
+    });
     if (callerGone) {
       console.log("answer skipped, caller already hung up", callControlId);
     } else {

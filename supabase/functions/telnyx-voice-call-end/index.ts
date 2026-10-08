@@ -30,6 +30,7 @@ import {
 } from "../_shared/sms_destination_rates.ts";
 import { parseOutboundClientState } from "../_shared/voice_outbound.ts";
 import { sendRingoutOwnerSms } from "../_shared/voice_ringout_owner_sms.ts";
+import { bridgeHttpOrigin, postEarlyVoiceSetup } from "../_shared/voice_early_setup.ts";
 import {
   AMD_DETECTION_EVENTS,
   AMD_SCREENING_EVENTS,
@@ -114,6 +115,64 @@ type HandoffDeps = {
 // telnyx-voice-inbound needed the identical sequence for AI-first answering.
 
 /**
+ * Close a Gemini session that was opened while the phone was still ringing.
+ * Idempotent. A leg that already attached media owns teardown, and a machine
+ * that answered still needs the session, so callers must not use this once
+ * media will stream.
+ */
+async function cancelPreopenedGemini(
+  supabase: SupabaseClient<any, any, any>,
+  args: {
+    businessId: string;
+    callControlId: string;
+    toE164: string;
+    fromE164: string;
+    direction: "inbound" | "outbound";
+  }
+): Promise<void> {
+  try {
+    const secret = Deno.env.get("STREAM_URL_SIGNING_SECRET") ?? "";
+    const fallback = Deno.env.get("BRIDGE_MEDIA_WSS_ORIGIN") ?? "";
+    let routeOrigin: string | null = null;
+    let settingsOrigin: string | null = null;
+    if (args.toE164) {
+      const { data: route } = await supabase
+        .from("telnyx_voice_routes")
+        .select("media_wss_origin")
+        .eq("to_e164", args.toE164)
+        .maybeSingle();
+      routeOrigin =
+        (route as { media_wss_origin?: string | null } | null)?.media_wss_origin ?? null;
+    }
+    if (args.businessId) {
+      const { data: settings } = await supabase
+        .from("business_telnyx_settings")
+        .select("bridge_media_wss_origin")
+        .eq("business_id", args.businessId)
+        .maybeSingle();
+      settingsOrigin =
+        (settings as { bridge_media_wss_origin?: string | null } | null)?.bridge_media_wss_origin ??
+        null;
+    }
+    const status = await postEarlyVoiceSetup({
+      origin: bridgeHttpOrigin(routeOrigin, settingsOrigin, fallback),
+      secret,
+      action: "early_cancel",
+      callControlId: args.callControlId,
+      businessId: args.businessId,
+      toE164: args.toE164,
+      fromE164: args.fromE164,
+      direction: args.direction
+    });
+    if (status !== "ok" && status !== "skipped") {
+      console.warn("early gemini cancel", status, args.callControlId);
+    }
+  } catch (err) {
+    console.error("early gemini cancel failed", err);
+  }
+}
+
+/**
  * Outbound origination: a `call.answered` for an AiFlow-placed call (vob
  * client_state) means the callee picked up. telnyx-voice-originate reserves
  * budget and only then writes an `ai_intake` voice_handoff_sessions row, so that
@@ -148,6 +207,13 @@ async function handleOutboundAnswered(
   // once a stream has attached) so a refused/aborted/raced leg never holds a
   // concurrency slot until the stale-settlement sweep, then hang up.
   const hangUpAnd = async (path: string, extra: Record<string, unknown> = {}): Promise<Response> => {
+    await cancelPreopenedGemini(supabase, {
+      businessId,
+      callControlId,
+      toE164: String(payload["from"] ?? "").trim(),
+      fromE164: String(payload["to"] ?? "").trim(),
+      direction: "outbound"
+    });
     const { error: relErr } = await supabase.rpc("voice_release_reservation_on_answer_fail", {
       p_call_control_id: callControlId
     });
@@ -224,7 +290,15 @@ async function handleOutboundAnswered(
   const target = await resolveBridgeTarget(deps, businessId, ourDid);
   if (!target) {
     // Bridge down / streaming disabled / no origin → release the hold and hang
-    // up cleanly so the callee isn't left on a silent line.
+    // up cleanly so the callee isn't left on a silent line. Media will not
+    // attach, so the pre-opened Gemini session has to close too.
+    await cancelPreopenedGemini(supabase, {
+      businessId,
+      callControlId,
+      toE164: ourDid,
+      fromE164: callee,
+      direction: "outbound"
+    });
     const { error: relErr } = await supabase.rpc("voice_release_reservation_on_answer_fail", {
       p_call_control_id: callControlId
     });
@@ -251,6 +325,13 @@ async function handleOutboundAnswered(
     translatorArmed: target.translatorArmed
   });
   if (!ok) {
+    await cancelPreopenedGemini(supabase, {
+      businessId,
+      callControlId,
+      toE164: ourDid,
+      fromE164: callee,
+      direction: "outbound"
+    });
     const { error: relErr } = await supabase.rpc("voice_release_reservation_on_answer_fail", {
       p_call_control_id: callControlId
     });
@@ -1558,6 +1639,16 @@ async function handleHandoffLifecycle(
       );
     }
     if (!answered) {
+      // A machine that picks up has answer_issued_at set, so it is not this
+      // branch. Voicemail still needs the pre-opened session. Cancel only
+      // when the leg never attached media (no-answer, busy, caller gone).
+      await cancelPreopenedGemini(supabase, {
+        businessId: (obSess?.business_id ?? "").trim() || outbound.businessId,
+        callControlId,
+        toE164: String(payload["from"] ?? "").trim(),
+        fromE164: (obSess?.from_e164 ?? "").trim() || String(payload["to"] ?? "").trim(),
+        direction: "outbound"
+      });
       const { error: relErr } = await supabase.rpc("voice_release_reservation_on_answer_fail", {
         p_call_control_id: callControlId
       });
