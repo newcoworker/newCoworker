@@ -14,7 +14,11 @@ import { z } from "zod";
 import { getAuthUser, requireBusinessRole } from "@/lib/auth";
 import { errorResponse, handleRouteError, successResponse } from "@/lib/api-response";
 import { rateLimit } from "@/lib/rate-limit";
-import { insertEmailCampaign, listEmailCampaigns } from "@/lib/campaigns/db";
+import {
+  insertEmailCampaign,
+  listCampaignEngagementCounts,
+  listEmailCampaigns
+} from "@/lib/campaigns/db";
 import {
   MARKETING_AUTOMATION_UPGRADE_MESSAGE,
   marketingAutomationAllowedForBusiness
@@ -48,8 +52,20 @@ export async function GET(request: Request) {
     if (!businessId.success) return errorResponse("VALIDATION_ERROR", "businessId is required");
     if (!user.isAdmin) await requireBusinessRole(businessId.data, "manage_settings");
 
-    const campaigns = await listEmailCampaigns(businessId.data);
-    return successResponse({ campaigns });
+    const [campaigns, counts] = await Promise.all([
+      listEmailCampaigns(businessId.data),
+      listCampaignEngagementCounts(businessId.data)
+    ]);
+    return successResponse({
+      campaigns: campaigns.map((campaign) => {
+        const engagement = counts.get(campaign.id);
+        return {
+          ...campaign,
+          recipients_opened: engagement?.opened ?? 0,
+          recipients_clicked: engagement?.clicked ?? 0
+        };
+      })
+    });
   } catch (err) {
     return handleRouteError(err);
   }

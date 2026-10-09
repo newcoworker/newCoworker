@@ -17,6 +17,7 @@ import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { Card } from "@/components/ui/Card";
 import { Button } from "@/components/ui/Button";
+import { campaignEngagementTag } from "@/lib/campaigns/tags";
 
 type CampaignItem = {
   id: string;
@@ -30,6 +31,8 @@ type CampaignItem = {
   recipients_sent: number;
   recipients_failed: number;
   recipients_skipped: number;
+  recipients_opened: number;
+  recipients_clicked: number;
   created_at: string;
 };
 
@@ -303,8 +306,13 @@ export function CampaignsManager({
                     {c.recipients_sent}/{c.recipients_total} sent
                     {c.recipients_failed > 0 ? ` · ${c.recipients_failed} failed` : ""}
                     {c.recipients_skipped > 0 ? ` · ${c.recipients_skipped} unsubscribed` : ""}
+                    {` · ${c.recipients_opened} opened (approx.) · ${c.recipients_clicked} clicked`}
                   </span>
                 )}
+                <span className="basis-full text-[11px] text-parchment/40">
+                  Text on open: {campaignEngagementTag(c.id, "opened")} · Text on click:{" "}
+                  {campaignEngagementTag(c.id, "clicked")}
+                </span>
                 <span className="ml-auto flex gap-2">
                   {(c.status === "draft" || c.status === "scheduled") && (
                     <button
