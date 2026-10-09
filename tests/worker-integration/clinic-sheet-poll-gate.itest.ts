@@ -108,6 +108,13 @@ describe("clinic sheet poll gate (lease, gap, backoff)", () => {
     // The driver returns the same instant with a numeric offset, not the Z form we wrote.
     expect(Date.parse(released.started_at ?? "")).toBe(Date.parse(aged));
 
+    // started_at is already older than 45 seconds, so release does not invent a new gap.
+    const afterAgedRelease = await claim();
+    expect(afterAgedRelease.claimed).toBe(true);
+    expect(afterAgedRelease.token).not.toBe(first.token);
+
+    // A fast poll that releases while started_at is still recent must skip the next tick.
+    expect(await release(afterAgedRelease.token ?? "")).toBe(true);
     const tooSoon = await claim();
     expect(tooSoon).toMatchObject({ claimed: false, skip_reason: "overlap" });
 
@@ -120,7 +127,7 @@ describe("clinic sheet poll gate (lease, gap, backoff)", () => {
     const next = await claim();
     expect(next.claimed).toBe(true);
     expect(next.token).toEqual(expect.any(String));
-    expect(next.token).not.toBe(first.token);
+    expect(next.token).not.toBe(afterAgedRelease.token);
   });
 
   it("reports backoff while not_before is in the future, then allows a claim", async () => {
