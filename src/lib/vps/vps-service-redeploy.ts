@@ -13,11 +13,8 @@
 import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import * as path from "node:path";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import { sshExec } from "@/lib/hostinger/ssh";
-
-const execFileAsync = promisify(execFile);
+import { packUstar, type UstarEntry } from "@/lib/vps/ustar";
 
 export type VpsServiceSpec = {
   /** Key used in API routes and logs, e.g. "voice-bridge". */
@@ -40,6 +37,17 @@ export type VpsServiceSpec = {
 
 const ARCHIVE_EOF = "VPS_SERVICE_ARCHIVE_EOF";
 const DEFAULT_EXCLUDES = [".env", "node_modules", "dist", ".git"];
+
+/**
+ * Packing the service tree failed. The admin route returns this message
+ * instead of the generic "An unexpected error occurred" from handleRouteError.
+ */
+export class ServiceSourcePackError extends Error {
+  constructor(key: string, detail: string) {
+    super(`failed to pack ${key} source: ${detail}`);
+    this.name = "ServiceSourcePackError";
+  }
+}
 
 type VpsRedeployResult = {
   ok: boolean;
@@ -71,6 +79,76 @@ function tracedServiceDir(sourceDir: string): string {
   return path.join(process.cwd(), "vps", sourceDir.slice(prefix.length));
 }
 
+/**
+ * Exclude list for the archive. `.git` is always dropped, including when a
+ * caller edits DEFAULT_EXCLUDES. A pattern with no slash matches a single
+ * path segment (tar's `--exclude=node_modules`). A pattern with a slash
+ * matches that path or any suffix of it (tar's `--exclude=src/secret.txt`).
+ */
+function archiveExcludes(spec: VpsServiceSpec): string[] {
+  return [".git", ...DEFAULT_EXCLUDES, ...(spec.extraExcludes ?? [])];
+}
+
+function matchesSlashPattern(archivePath: string, pattern: string): boolean {
+  let rest = archivePath;
+  for (;;) {
+    if (rest === pattern || rest.startsWith(`${pattern}/`)) return true;
+    const slash = rest.indexOf("/");
+    if (slash === -1) return false;
+    rest = rest.slice(slash + 1);
+  }
+}
+
+function isExcluded(archivePath: string, excludes: readonly string[]): boolean {
+  const base = archivePath.slice(archivePath.lastIndexOf("/") + 1);
+  for (const pattern of excludes) {
+    if (pattern.includes("/")) {
+      if (matchesSlashPattern(archivePath, pattern)) return true;
+    } else if (base === pattern) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Walk the traced service directory. Archive paths stay prefixed by
+ * `sourceDir`, the same names `tar -C <cwd> <sourceDir>` wrote.
+ */
+async function collectServiceEntries(
+  absDir: string,
+  archivePrefix: string,
+  excludes: readonly string[]
+): Promise<UstarEntry[]> {
+  const entries: UstarEntry[] = [];
+
+  async function walk(abs: string, archivePath: string): Promise<void> {
+    if (isExcluded(archivePath, excludes)) return;
+    const lst = await fs.lstat(abs);
+    const mtime = Math.floor(lst.mtimeMs / 1000);
+    if (lst.isDirectory()) {
+      entries.push({ path: archivePath, mode: lst.mode & 0o7777, mtime });
+      const names = await fs.readdir(abs);
+      for (const name of names) {
+        await walk(path.join(abs, name), `${archivePath}/${name}`);
+      }
+      return;
+    }
+    if (!lst.isFile()) {
+      throw new Error(`refusing to pack non-regular file ${archivePath}`);
+    }
+    entries.push({
+      path: archivePath,
+      mode: lst.mode & 0o7777,
+      mtime,
+      data: await fs.readFile(abs)
+    });
+  }
+
+  await walk(absDir, archivePrefix);
+  return entries;
+}
+
 async function packServiceSource(
   spec: VpsServiceSpec
 ): Promise<{ archiveBase64: string; archiveSha256: string }> {
@@ -91,31 +169,16 @@ async function packServiceSource(
     );
   }
 
-  const excludes = [...DEFAULT_EXCLUDES, ...(spec.extraExcludes ?? [])];
-  const { tmpdir } = await import("node:os");
-  const tmpFile = path.join(
-    tmpdir(),
-    `vps-service-${spec.key}-${Date.now()}-${Math.floor(Math.random() * 1e6)}.tar`
-  );
-  try {
-    // Build the tar via the system tar binary (available on Vercel and in
-    // CI). Avoids bundling the npm `tar` package into the server function.
-    const args = ["-cf", tmpFile, "--exclude=.git"];
-    for (const e of excludes) {
-      if (e !== ".git") args.push(`--exclude=${e}`);
-    }
-    args.push("-C", process.cwd(), spec.sourceDir);
-    await execFileAsync("tar", args);
-    const archive = await fs.readFile(tmpFile);
-    if (archive.length === 0)
-      throw new Error(`packed ${spec.key} archive is empty`);
-    return {
-      archiveBase64: archive.toString("base64"),
-      archiveSha256: createHash("sha256").update(archive).digest("hex")
-    };
-  } finally {
-    await fs.unlink(tmpFile).catch(() => {});
+  const entries = await collectServiceEntries(dir, spec.sourceDir, archiveExcludes(spec));
+  if (!entries.some((entry) => entry.data !== undefined)) {
+    throw new Error(`packed ${spec.key} archive is empty`);
   }
+  // In-process ustar. Vercel's nodejs24.x runtime has no tar binary.
+  const archive = packUstar(entries);
+  return {
+    archiveBase64: archive.toString("base64"),
+    archiveSha256: createHash("sha256").update(archive).digest("hex")
+  };
 }
 
 export function buildServiceRemoteScript(
@@ -217,7 +280,18 @@ export async function redeployVpsService(opts: {
   timeoutMs?: number;
 }): Promise<VpsRedeployResult> {
   const commit = deploymentCommitSha();
-  const { archiveBase64, archiveSha256 } = await packServiceSource(opts.spec);
+  let archiveBase64: string;
+  let archiveSha256: string;
+  try {
+    const packed = await packServiceSource(opts.spec);
+    archiveBase64 = packed.archiveBase64;
+    archiveSha256 = packed.archiveSha256;
+  } catch (err) {
+    throw new ServiceSourcePackError(
+      opts.spec.key,
+      err instanceof Error ? err.message : String(err)
+    );
+  }
   const remoteScript = buildServiceRemoteScript(opts.spec, {
     commit,
     archiveBase64
