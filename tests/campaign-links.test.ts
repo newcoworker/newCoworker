@@ -7,14 +7,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("@/lib/supabase/server", () => ({
   createSupabaseServiceClient: vi.fn()
 }));
-vi.mock("@/lib/customer-memory/db", () => ({
-  updateCustomerOwnerFields: vi.fn()
-}));
 vi.mock("@/lib/contacts/edit-events", () => ({
   fireTagChangeEvents: vi.fn()
 }));
 
-import { updateCustomerOwnerFields } from "@/lib/customer-memory/db";
 import { fireTagChangeEvents } from "@/lib/contacts/edit-events";
 import { SITE_URL } from "@/lib/marketing/site-url";
 import {
@@ -28,12 +24,10 @@ const CAMPAIGN = "22222222-2222-4222-8222-222222222222";
 const BASE = "https://app.test";
 const UNSUB = "https://app.test/api/marketing/unsubscribe?bid=1&c=2&t=abc";
 
-const updateTags = vi.mocked(updateCustomerOwnerFields);
 const fireTags = vi.mocked(fireTagChangeEvents);
 
 beforeEach(() => {
   vi.clearAllMocks();
-  updateTags.mockResolvedValue(undefined);
   fireTags.mockResolvedValue(undefined);
 });
 
@@ -265,16 +259,31 @@ const LINK = {
   business_id: BIZ
 };
 
+type WriteStep = {
+  data?: unknown;
+  error?: { message: string } | null;
+  throwValue?: unknown;
+};
+
 function clickDb(opts: {
   link?: unknown;
   linkError?: { message: string } | null;
   linkThrow?: unknown;
   stamp?: { data: unknown; error: { message: string } | null };
   contact?: unknown;
+  contactReads?: unknown[];
   contactError?: { message: string } | null;
+  contactWrites?: WriteStep[];
+  clear?: { data: unknown; error: { message: string } | null };
+  clearThrow?: unknown;
   fromThrow?: unknown;
 }) {
   const calls: string[] = [];
+  const recipientUpdates: unknown[] = [];
+  const contactUpdates: unknown[] = [];
+  let recipientAwait = 0;
+  let contactRead = 0;
+  let contactWrite = 0;
   const db = {
     from: (table: string) => {
       calls.push(table);
@@ -289,19 +298,58 @@ function clickDb(opts: {
         };
       }
       if (table === "email_campaign_recipients") {
-        (chain as { then: unknown }).then = (resolve: (value: unknown) => unknown) =>
-          Promise.resolve(opts.stamp ?? { data: [{ id: "r1" }], error: null }).then(resolve);
+        chain.update = vi.fn((payload: unknown) => {
+          recipientUpdates.push(payload);
+          return chain;
+        });
+        (chain as { then: unknown }).then = (
+          resolve: (value: unknown) => unknown,
+          reject?: (reason: unknown) => unknown
+        ) => {
+          recipientAwait += 1;
+          if (recipientAwait > 1 && opts.clearThrow) {
+            reject?.(opts.clearThrow);
+            return;
+          }
+          const result =
+            recipientAwait === 1
+              ? (opts.stamp ?? { data: [{ id: "r1" }], error: null })
+              : (opts.clear ?? { data: [{ id: "r1" }], error: null });
+          resolve(result);
+        };
       }
       if (table === "contacts") {
-        chain.maybeSingle = async () => ({
-          data: opts.contact === undefined ? null : opts.contact,
-          error: opts.contactError ?? null
+        chain.update = vi.fn((payload: unknown) => {
+          contactUpdates.push(payload);
+          return chain;
         });
+        chain.maybeSingle = async () => {
+          if (opts.contactError) return { data: null, error: opts.contactError };
+          const reads = opts.contactReads;
+          const data = reads ? reads[Math.min(contactRead, reads.length - 1)] : opts.contact;
+          contactRead += 1;
+          return { data: data === undefined ? null : data, error: null };
+        };
+        (chain as { then: unknown }).then = (
+          resolve: (value: unknown) => unknown,
+          reject?: (reason: unknown) => unknown
+        ) => {
+          const step = opts.contactWrites?.[Math.min(contactWrite, (opts.contactWrites?.length ?? 1) - 1)] ?? {
+            data: [{ id: "contact-1" }],
+            error: null
+          };
+          contactWrite += 1;
+          if (step.throwValue) {
+            reject?.(step.throwValue);
+            return;
+          }
+          resolve({ data: step.data ?? null, error: step.error ?? null });
+        };
       }
       return chain;
     }
   };
-  return { db: db as never, calls };
+  return { db: db as never, calls, recipientUpdates, contactUpdates };
 }
 
 const HUMAN = { code: "abcdefgh", method: "GET", userAgent: "Mozilla/5.0", appUrl: BASE };
@@ -310,17 +358,19 @@ describe("first click tagging", () => {
   const contact = {
     customer_e164: "+14155550100",
     tags: ["VIP"],
-    alias_e164s: ["+14155550999"]
+    alias_e164s: ["+14155550999"],
+    updated_at: "2026-10-09T18:00:00.000Z"
   };
+  const tag = "campaign:22222222:clicked";
 
   it("stamps the first click and fires tag_changed with a tag that fits 40 characters", async () => {
-    const { db, calls } = clickDb({ contact });
+    const { db, calls, contactUpdates, recipientUpdates } = clickDb({ contact });
     const result = await resolveCampaignClickRedirect(db, HUMAN);
     expect(result).toEqual({ location: LINK.original_url, status: 302 });
     expect(calls).toContain("email_campaign_recipients");
-    const tag = "campaign:22222222:clicked";
     expect(tag.length).toBeLessThanOrEqual(40);
-    expect(updateTags).toHaveBeenCalledWith(BIZ, "+14155550100", { tags: ["VIP", tag] }, db);
+    expect(contactUpdates).toEqual([{ tags: ["VIP", tag], updated_at: expect.any(String) }]);
+    expect(recipientUpdates).toEqual([{ clicked_at: expect.any(String) }]);
     expect(fireTags).toHaveBeenCalledWith(BIZ, {
       canonicalE164: "+14155550100",
       aliasE164s: ["+14155550999"],
@@ -330,75 +380,153 @@ describe("first click tagging", () => {
   });
 
   it("does not tag a repeat click, a missing contact, an existing tag, or a full tag list", async () => {
-    const repeat = await resolveCampaignClickRedirect(
-      clickDb({ stamp: { data: [], error: null } }).db,
-      HUMAN
-    );
-    const nullStamp = await resolveCampaignClickRedirect(
-      clickDb({ stamp: { data: null, error: null } }).db,
-      HUMAN
-    );
-    expect(repeat.status).toBe(302);
-    expect(nullStamp.status).toBe(302);
-    expect(updateTags).not.toHaveBeenCalled();
+    const repeat = clickDb({ stamp: { data: [], error: null }, contact });
+    const nullStamp = clickDb({ stamp: { data: null, error: null }, contact });
+    expect((await resolveCampaignClickRedirect(repeat.db, HUMAN)).status).toBe(302);
+    expect((await resolveCampaignClickRedirect(nullStamp.db, HUMAN)).status).toBe(302);
+    expect(repeat.contactUpdates).toEqual([]);
+    expect(nullStamp.contactUpdates).toEqual([]);
+    expect(fireTags).not.toHaveBeenCalled();
 
-    await resolveCampaignClickRedirect(clickDb({ contact: null }).db, HUMAN);
-    expect(updateTags).not.toHaveBeenCalled();
+    const missing = clickDb({ contact: null });
+    await resolveCampaignClickRedirect(missing.db, HUMAN);
+    expect(missing.contactUpdates).toEqual([]);
 
-    await resolveCampaignClickRedirect(
-      clickDb({
-        contact: {
-          customer_e164: "email:jane@x.test",
-          tags: [" campaign:22222222:clicked "],
-          alias_e164s: null
-        }
-      }).db,
-      HUMAN
-    );
-    expect(updateTags).not.toHaveBeenCalled();
+    const already = clickDb({
+      contact: {
+        customer_e164: "email:jane@x.test",
+        tags: [" campaign:22222222:clicked "],
+        alias_e164s: null,
+        updated_at: "2026-10-09T18:00:00.000Z"
+      }
+    });
+    await resolveCampaignClickRedirect(already.db, HUMAN);
+    expect(already.contactUpdates).toEqual([]);
 
-    await resolveCampaignClickRedirect(
-      clickDb({
-        contact: {
-          customer_e164: "+14155550100",
-          tags: Array.from({ length: 25 }, (_, i) => `t${i}`),
-          alias_e164s: []
-        }
-      }).db,
-      HUMAN
-    );
-    expect(updateTags).not.toHaveBeenCalled();
+    const full = clickDb({
+      contact: {
+        customer_e164: "+14155550100",
+        tags: Array.from({ length: 25 }, (_, i) => `t${i}`),
+        alias_e164s: [],
+        updated_at: "2026-10-09T18:00:00.000Z"
+      }
+    });
+    await resolveCampaignClickRedirect(full.db, HUMAN);
+    expect(full.contactUpdates).toEqual([]);
+    expect(full.recipientUpdates).toHaveLength(1);
   });
 
   it("treats a null tag list as empty and still adds the click tag", async () => {
-    const { db } = clickDb({
-      contact: { customer_e164: "+14155550100", tags: null, alias_e164s: null }
+    const { db, contactUpdates } = clickDb({
+      contact: {
+        customer_e164: "+14155550100",
+        tags: null,
+        alias_e164s: null,
+        updated_at: null
+      }
     });
     await resolveCampaignClickRedirect(db, HUMAN);
-    expect(updateTags).toHaveBeenCalledWith(
-      BIZ,
-      "+14155550100",
-      { tags: ["campaign:22222222:clicked"] },
-      db
-    );
+    expect(contactUpdates).toEqual([{ tags: [tag], updated_at: expect.any(String) }]);
     expect(fireTags).toHaveBeenCalledWith(
       BIZ,
       expect.objectContaining({ aliasE164s: [], previousTags: [] })
     );
   });
 
-  it("still redirects when the stamp or the contact read fails", async () => {
-    const stampFail = await resolveCampaignClickRedirect(
-      clickDb({ stamp: { data: null, error: { message: "stamp" } } }).db,
-      HUMAN
+  it("re-reads after a lost race so a concurrent tag edit is kept", async () => {
+    const { db, contactUpdates } = clickDb({
+      contactReads: [
+        contact,
+        {
+          ...contact,
+          tags: ["VIP", "Owner"],
+          updated_at: "2026-10-09T18:00:01.000Z"
+        }
+      ],
+      contactWrites: [{ data: [], error: null }, { data: [{ id: "contact-1" }], error: null }]
+    });
+    await resolveCampaignClickRedirect(db, HUMAN);
+    expect(contactUpdates).toEqual([
+      { tags: ["VIP", tag], updated_at: expect.any(String) },
+      { tags: ["VIP", "Owner", tag], updated_at: expect.any(String) }
+    ]);
+    expect(fireTags).toHaveBeenCalledTimes(1);
+    expect(fireTags).toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({ previousTags: ["VIP", "Owner"], nextTags: ["VIP", "Owner", tag] })
     );
-    expect(stampFail).toEqual({ location: LINK.original_url, status: 302 });
-    const contactFail = await resolveCampaignClickRedirect(
-      clickDb({ contactError: { message: "contact" } }).db,
-      HUMAN
-    );
-    expect(contactFail).toEqual({ location: LINK.original_url, status: 302 });
-    expect(updateTags).not.toHaveBeenCalled();
+  });
+
+  it("clears the click stamp when the tag write fails, so a later click can retry", async () => {
+    const stampFail = clickDb({ stamp: { data: null, error: { message: "stamp" } }, contact });
+    expect(await resolveCampaignClickRedirect(stampFail.db, HUMAN)).toEqual({
+      location: LINK.original_url,
+      status: 302
+    });
+    expect(stampFail.recipientUpdates).toEqual([{ clicked_at: expect.any(String) }]);
+
+    const contactFail = clickDb({ contactError: { message: "contact" }, contact });
+    expect(await resolveCampaignClickRedirect(contactFail.db, HUMAN)).toEqual({
+      location: LINK.original_url,
+      status: 302
+    });
+    expect(contactFail.recipientUpdates).toEqual([
+      { clicked_at: expect.any(String) },
+      { clicked_at: null }
+    ]);
+
+    const writeFail = clickDb({
+      contact,
+      contactWrites: [{ data: null, error: { message: "write" } }]
+    });
+    expect((await resolveCampaignClickRedirect(writeFail.db, HUMAN)).status).toBe(302);
+    expect(writeFail.recipientUpdates[1]).toEqual({ clicked_at: null });
+
+    const lost = clickDb({
+      contact,
+      contactWrites: [
+        { data: null, error: null },
+        { data: { id: "not-an-array" }, error: null },
+        { data: [], error: null }
+      ]
+    });
+    expect((await resolveCampaignClickRedirect(lost.db, HUMAN)).status).toBe(302);
+    expect(lost.contactUpdates).toHaveLength(3);
+    expect(lost.recipientUpdates[1]).toEqual({ clicked_at: null });
+    expect(fireTags).not.toHaveBeenCalled();
+  });
+
+  it("still redirects when the stamp cannot be cleared", async () => {
+    const clearError = clickDb({
+      contact,
+      contactWrites: [{ throwValue: "string down" }],
+      clear: { data: null, error: { message: "clear" } }
+    });
+    expect(await resolveCampaignClickRedirect(clearError.db, HUMAN)).toEqual({
+      location: LINK.original_url,
+      status: 302
+    });
+
+    const clearEmpty = clickDb({
+      contact,
+      contactWrites: [{ throwValue: new Error("write down") }],
+      clear: { data: [], error: null }
+    });
+    expect((await resolveCampaignClickRedirect(clearEmpty.db, HUMAN)).status).toBe(302);
+
+    const clearMissing = clickDb({
+      contact,
+      contactWrites: [{ throwValue: new Error("write down") }],
+      clear: { data: null, error: null }
+    });
+    expect((await resolveCampaignClickRedirect(clearMissing.db, HUMAN)).status).toBe(302);
+
+    const clearThrow = clickDb({
+      contact,
+      contactWrites: [{ throwValue: new Error("write down") }],
+      clearThrow: "clear down"
+    });
+    expect((await resolveCampaignClickRedirect(clearThrow.db, HUMAN)).status).toBe(302);
   });
 });
 
@@ -486,31 +614,37 @@ describe("resolveCampaignClickRedirect", () => {
     );
     expect(failed).toEqual({ location: LINK.original_url, status: 302 });
 
-    updateTags.mockRejectedValueOnce("string down");
-    const stringFail = await resolveCampaignClickRedirect(clickDb({ contact: {
-      customer_e164: "+14155550100",
-      tags: [],
-      alias_e164s: []
-    } }).db, {
-      code: "abcdefgh",
-      method: "GET",
-      userAgent: "Mozilla/5.0",
-      appUrl: BASE
-    });
+    const stringFail = await resolveCampaignClickRedirect(
+      clickDb({
+        contact: {
+          customer_e164: "+14155550100",
+          tags: [],
+          alias_e164s: [],
+          updated_at: "2026-10-09T18:00:00.000Z"
+        },
+        contactWrites: [{ throwValue: "string down" }]
+      }).db,
+      { code: "abcdefgh", method: "GET", userAgent: "Mozilla/5.0", appUrl: BASE }
+    );
     expect(stringFail).toEqual({ location: LINK.original_url, status: 302 });
   });
 
   it("counts a human GET", async () => {
-    const { db } = clickDb({
-      contact: { customer_e164: "+14155550100", tags: [], alias_e164s: [] }
+    const counted = clickDb({
+      contact: {
+        customer_e164: "+14155550100",
+        tags: [],
+        alias_e164s: [],
+        updated_at: "2026-10-09T18:00:00.000Z"
+      }
     });
-    const result = await resolveCampaignClickRedirect(db, {
+    const result = await resolveCampaignClickRedirect(counted.db, {
       code: "abcdefgh",
       method: "GET",
       userAgent: "Mozilla/5.0",
       appUrl: BASE
     });
     expect(result).toEqual({ location: "https://book.example/visit", status: 302 });
-    expect(updateTags).toHaveBeenCalled();
+    expect(counted.contactUpdates).toHaveLength(1);
   });
 });
