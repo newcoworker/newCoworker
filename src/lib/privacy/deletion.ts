@@ -1272,6 +1272,8 @@ export async function deleteEndUserData(
   }
 
   // ── email_campaign_recipients (campaign send snapshot rows) ─────────────
+  // "email_campaign_links" rows go with the recipient (recipient_id ON DELETE
+  // CASCADE). They are the per-recipient redirect, not a second person record.
   if (linkedEmails.size > 0) {
     let central = 0;
     for (const em of linkedEmails) {

@@ -420,6 +420,81 @@ describe("processCampaignSweep, sending", () => {
     expect(second.errors[0]?.message).toContain("string down");
   });
 
+  it("rewrites body URLs to per-recipient click links, and still sends when that store fails", async () => {
+    const inserts: unknown[] = [];
+    const sendEmail = vi.fn(async () => "resend-id");
+    listSending.mockResolvedValue([
+      campaign({
+        status: "sending",
+        body_md: "Book https://book.example/visit today.\n\nThanks."
+      })
+    ]);
+    listPending.mockResolvedValue([recipient("r1", "jane@x.test")]);
+    const { db: base } = makeDb([]);
+    const db = {
+      from: (table: string) => {
+        if (table === "email_campaign_links") {
+          return {
+            insert: (row: unknown) => {
+              inserts.push(row);
+              return { select: async () => ({ data: [{ id: "link-1" }], error: null }) };
+            }
+          };
+        }
+        return (base as { from: (table: string) => unknown }).from(table);
+      }
+    };
+    const result = await processCampaignSweep({ client: db as never, now: () => NOW, sendEmail });
+    expect(result.sent).toBe(1);
+    expect(result.failed).toBe(0);
+    expect(inserts).toHaveLength(1);
+    expect(inserts[0]).toMatchObject({
+      original_url: "https://book.example/visit",
+      recipient_id: "r1",
+      contact_id: "contact-r1"
+    });
+    const sent = (sendEmail.mock.calls[0] as unknown[])[3] as { html?: string; text?: string };
+    expect(sent.html).toContain('href="https://app.test/c/');
+    expect(sent.html).toContain(">https://book.example/visit</a>");
+    expect(sent.html).toContain("/api/marketing/unsubscribe");
+    expect(sent.text).toContain("https://app.test/c/");
+    expect(sent.text).not.toContain("https://book.example/visit");
+
+    vi.clearAllMocks();
+    const sendEmail2 = vi.fn(async () => "resend-id");
+    listDue.mockResolvedValue([]);
+    listSending.mockResolvedValue([
+      campaign({ status: "sending", body_md: "Book https://book.example/visit today." })
+    ]);
+    listPending.mockResolvedValue([recipient("r1", "jane@x.test")]);
+    claim.mockResolvedValue(true);
+    countByStatus.mockResolvedValue(0);
+    const { db: base2 } = makeDb([]);
+    const failing = {
+      from: (table: string) => {
+        if (table === "email_campaign_links") {
+          return {
+            insert: () => {
+              throw new Error("link store down");
+            }
+          };
+        }
+        return (base2 as { from: (table: string) => unknown }).from(table);
+      }
+    };
+    const second = await processCampaignSweep({
+      client: failing as never,
+      now: () => NOW,
+      sendEmail: sendEmail2
+    });
+    expect(second.sent).toBe(1);
+    expect(second.failed).toBe(0);
+    const fallback = (sendEmail2.mock.calls[0] as unknown[])[3] as { html?: string; text?: string };
+    expect(fallback.html).toContain("https://book.example/visit");
+    expect(fallback.html).not.toContain("/c/");
+    expect(fallback.text).toContain("https://book.example/visit");
+  });
+
   it("skips (without emailing) recipients who unsubscribed after the snapshot", async () => {
     const sendEmail = vi.fn(async () => "resend-id");
     listSending.mockResolvedValue([campaign({ status: "sending" })]);
