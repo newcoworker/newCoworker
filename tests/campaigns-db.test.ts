@@ -19,6 +19,7 @@ import {
   insertCampaignRecipients,
   insertEmailCampaign,
   listDueScheduledCampaigns,
+  listCampaignEngagementCounts,
   listEmailCampaigns,
   listPendingRecipients,
   listSendingCampaigns,
@@ -364,5 +365,38 @@ describe("listCampaignAudienceBoards", () => {
     for (const m of ["select", "eq"]) chain[m] = () => chain;
     chain.order = async () => ({ data: null, error: null });
     expect(await listCampaignAudienceBoards(BIZ, { from: () => chain } as never)).toEqual([]);
+  });
+});
+
+describe("listCampaignEngagementCounts", () => {
+  it("maps opened and clicked totals, including numeric strings", async () => {
+    const rpc = vi.fn(async () => ({
+      data: [
+        { campaign_id: CAMPAIGN, opened: "4", clicked: 1 },
+        { campaign_id: "33333333-3333-4333-8333-333333333333", opened: 0, clicked: 0 }
+      ],
+      error: null
+    }));
+    const counts = await listCampaignEngagementCounts(BIZ, { rpc } as never);
+    expect(rpc).toHaveBeenCalledWith("campaign_engagement_counts", { p_business_id: BIZ });
+    expect(counts.get(CAMPAIGN)).toEqual({ opened: 4, clicked: 1 });
+    expect(counts.get("33333333-3333-4333-8333-333333333333")).toEqual({ opened: 0, clicked: 0 });
+  });
+
+  it("returns an empty map when the call has no rows", async () => {
+    const rpc = vi.fn(async () => ({ data: null, error: null }));
+    expect(await listCampaignEngagementCounts(BIZ, { rpc } as never)).toEqual(new Map());
+  });
+
+  it("throws the database error", async () => {
+    const rpc = vi.fn(async () => ({ data: null, error: { message: "counts down" } }));
+    await expect(listCampaignEngagementCounts(BIZ, { rpc } as never)).rejects.toThrow(/counts down/);
+  });
+
+  it("uses the default service client when none is provided", async () => {
+    const rpc = vi.fn(async () => ({ data: [], error: null }));
+    defaultClientSpy.mockReturnValue({ rpc });
+    expect(await listCampaignEngagementCounts(BIZ)).toEqual(new Map());
+    expect(defaultClientSpy).toHaveBeenCalled();
   });
 });

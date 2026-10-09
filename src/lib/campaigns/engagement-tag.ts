@@ -11,23 +11,13 @@ import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { MAX_CONTACT_TAGS, normalizeContactTags } from "@/lib/customer-memory/types";
 import { fireTagChangeEvents } from "@/lib/contacts/edit-events";
 import { logger } from "@/lib/logger";
+import { campaignEngagementTag } from "@/lib/campaigns/tags";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
 const TAG_WRITE_ATTEMPTS = 3;
 
-/** First 8 hex chars of the campaign id, so the tag fits the 40-char cap. */
-function campaignShortId(campaignId: string): string {
-  return campaignId.replace(/-/g, "").toLowerCase().slice(0, 8);
-}
-
-/** `campaign:<short id>:clicked` or `campaign:<short id>:opened`. */
-export function campaignEngagementTag(
-  campaignId: string,
-  kind: "clicked" | "opened"
-): string {
-  return `campaign:${campaignShortId(campaignId)}:${kind}`;
-}
+export { campaignEngagementTag };
 
 type ContactTagRow = {
   customer_e164: string;
