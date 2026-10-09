@@ -1,7 +1,12 @@
 import { generateKeyPairSync } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
-import { clinicSheetsKeyFromEnv, readClinicSheetTab } from "@/lib/clinic-sheets/read";
-import { CLINIC_SHEET_PAGE_ROWS, clinicSheetRowLimit } from "@/lib/clinic-sheets/rows";
+import {
+  clinicSheetsAccessToken,
+  clinicSheetsKeyFromEnv,
+  readClinicSheetTab,
+  type ClinicSheetTokenCache
+} from "@/lib/clinic-sheets/read";
+import { CLINIC_SHEET_MAX_ROWS, CLINIC_SHEET_PAGE_ROWS, clinicSheetRowLimit } from "@/lib/clinic-sheets/rows";
 
 const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const KEY = {
@@ -229,7 +234,7 @@ describe("readClinicSheetTab", () => {
     });
   });
 
-  it("retries a metadata 503 and a values 429, and does not retry a 403", async () => {
+  it("retries a metadata 503, returns a values 429 without another try, and does not retry a 403", async () => {
     const delays: number[] = [];
     let metaCalls = 0;
     let valuesCalls = 0;
@@ -238,8 +243,7 @@ describe("readClinicSheetTab", () => {
       if (isGoogleTokenUrl(url)) return jsonResponse({ access_token: "tok" });
       if (url.includes("/values/")) {
         valuesCalls += 1;
-        if (valuesCalls === 1) return new Response("slow down", { status: 429 });
-        return jsonResponse({ values: [["First"]] });
+        return new Response("slow down", { status: 429 });
       }
       metaCalls += 1;
       if (metaCalls === 1) return new Response("unavailable", { status: 503 });
@@ -254,10 +258,10 @@ describe("readClinicSheetTab", () => {
         delays.push(ms);
       }
     });
-    expect(read.ok).toBe(true);
+    expect(read).toMatchObject({ ok: false, status: 429, stage: "values" });
     expect(metaCalls).toBe(2);
-    expect(valuesCalls).toBe(2);
-    expect(delays.length).toBe(2);
+    expect(valuesCalls).toBe(1);
+    expect(delays.length).toBe(1);
     expect(delays[0]).toBeGreaterThanOrEqual(250);
     expect(delays[0]).toBeLessThan(350);
 
@@ -556,5 +560,315 @@ describe("readClinicSheetTab", () => {
         (url) => url.includes("O''Brien") && url.includes(`A1%3AZ${CLINIC_SHEET_PAGE_ROWS}`)
       )
     ).toBe(true);
+  });
+
+  it("reads a remembered tab without listing tabs, including a later short page", async () => {
+    const urls: string[] = [];
+    let valuesCalls = 0;
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      urls.push(url);
+      if (url.includes("/values/")) {
+        valuesCalls += 1;
+        if (valuesCalls === 1) {
+          return jsonResponse({ values: Array.from({ length: CLINIC_SHEET_PAGE_ROWS }, () => ["x"]) });
+        }
+        return jsonResponse({ values: [["y"]] });
+      }
+      return new Response("metadata must not be called", { status: 500 });
+    }) as typeof fetch;
+    const read = await readClinicSheetTab({
+      key: KEY,
+      spreadsheetId: "sheet-1",
+      sheetGid: 1,
+      token: "already",
+      knownTitle: "Remembered",
+      fetchImpl
+    });
+    expect(read.ok).toBe(true);
+    if (!read.ok) return;
+    expect(read.grid.title).toBe("Remembered");
+    expect(read.truncated).toBe(false);
+    expect(read.grid.values).toHaveLength(CLINIC_SHEET_PAGE_ROWS + 1);
+    expect(urls.some((url) => url.includes("fields="))).toBe(false);
+    expect(urls.some((url) => isGoogleTokenUrl(url))).toBe(false);
+    expect(urls.some((url) => url.includes("Remembered") && url.includes(`A1%3AZ${CLINIC_SHEET_PAGE_ROWS}`))).toBe(
+      true
+    );
+  });
+
+  it("reports truncation when a remembered tab fills the row cap", async () => {
+    let valuesCalls = 0;
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/values/")) {
+        valuesCalls += 1;
+        return jsonResponse({ values: Array.from({ length: CLINIC_SHEET_PAGE_ROWS }, () => ["x"]) });
+      }
+      return new Response("no", { status: 500 });
+    }) as typeof fetch;
+    const read = await readClinicSheetTab({
+      key: KEY,
+      spreadsheetId: "sheet-1",
+      sheetGid: 1,
+      token: "already",
+      knownTitle: "Remembered",
+      fetchImpl
+    });
+    expect(valuesCalls).toBe(CLINIC_SHEET_MAX_ROWS / CLINIC_SHEET_PAGE_ROWS);
+    expect(read).toMatchObject({ ok: true, truncated: true });
+  });
+
+  it("does not list tabs when a remembered title hits a 429 or a 500", async () => {
+    const limited = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/values/")) return new Response("quota", { status: 429 });
+      return new Response("metadata", { status: 200 });
+    }) as typeof fetch;
+    const read = await readClinicSheetTab({
+      key: KEY,
+      spreadsheetId: "sheet-1",
+      sheetGid: 1,
+      token: "already",
+      knownTitle: "Remembered",
+      fetchImpl: limited,
+      sleepImpl: async () => {
+        throw new Error("429 must not be retried");
+      }
+    });
+    expect(read).toMatchObject({ ok: false, status: 429, stage: "values" });
+
+    let valuesCalls = 0;
+    let metaCalls = 0;
+    const flaky = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("fields=")) {
+        metaCalls += 1;
+        return new Response("metadata", { status: 200 });
+      }
+      valuesCalls += 1;
+      if (valuesCalls === 1) return new Response("down", { status: 500 });
+      return jsonResponse({ values: [["H"]] });
+    }) as typeof fetch;
+    const recovered = await readClinicSheetTab({
+      key: KEY,
+      spreadsheetId: "sheet-1",
+      sheetGid: 1,
+      token: "already",
+      knownTitle: "Remembered",
+      fetchImpl: flaky,
+      sleepImpl: noopSleep
+    });
+    expect(recovered).toMatchObject({ ok: true, truncated: false });
+    expect(valuesCalls).toBe(2);
+    expect(metaCalls).toBe(0);
+  });
+
+  it("refreshes tab metadata when the remembered title is rejected", async () => {
+    const urls: string[] = [];
+    let valuesCalls = 0;
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      urls.push(url);
+      if (url.includes("/values/")) {
+        valuesCalls += 1;
+        if (url.includes("Old%20Name") || url.includes("Old Name")) {
+          return new Response("Unable to parse range", { status: 400 });
+        }
+        return jsonResponse({ values: [["First Name"], ["Ada"]] });
+      }
+      return jsonResponse(metaSheet({ sheetId: 1, title: "New Name", rowCount: 2 }));
+    }) as typeof fetch;
+    const read = await readClinicSheetTab({
+      key: KEY,
+      spreadsheetId: "sheet-1",
+      sheetGid: 1,
+      token: "already",
+      knownTitle: "Old Name",
+      fetchImpl,
+      sleepImpl: async () => {
+        throw new Error("a 400 must not be retried");
+      }
+    });
+    expect(valuesCalls).toBe(2);
+    expect(read).toEqual({
+      ok: true,
+      truncated: false,
+      grid: { title: "New Name", values: [["First Name"], ["Ada"]] }
+    });
+    expect(urls.some((url) => url.includes("fields="))).toBe(true);
+  });
+
+  it("returns the metadata or values failure when a remembered title is rejected", async () => {
+    const metaDenied = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/values/")) return new Response("bad range", { status: 400 });
+      return new Response("no share", { status: 403 });
+    }) as typeof fetch;
+    const denied = await readClinicSheetTab({
+      key: KEY,
+      spreadsheetId: "sheet-1",
+      sheetGid: 1,
+      token: "already",
+      knownTitle: "Old Name",
+      fetchImpl: metaDenied,
+      sleepImpl: noopSleep
+    });
+    expect(denied).toMatchObject({ ok: false, status: 403, stage: "metadata" });
+
+    const valuesDown = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("Old")) return new Response("bad range", { status: 400 });
+      if (url.includes("/values/")) return new Response("down", { status: 500 });
+      return jsonResponse(metaSheet({ sheetId: 1, title: "New Name", rowCount: 2 }));
+    }) as typeof fetch;
+    const failed = await readClinicSheetTab({
+      key: KEY,
+      spreadsheetId: "sheet-1",
+      sheetGid: 1,
+      token: "already",
+      knownTitle: "Old",
+      fetchImpl: valuesDown,
+      sleepImpl: noopSleep
+    });
+    expect(failed).toMatchObject({ ok: false, status: 500, stage: "values" });
+  });
+
+  it("lists tabs when the remembered title is blank", async () => {
+    const urls: string[] = [];
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      urls.push(url);
+      if (url.includes("/values/")) return jsonResponse({ values: [["H"]] });
+      return jsonResponse(metaSheet({ sheetId: 1, title: "Tab", rowCount: 1 }));
+    }) as typeof fetch;
+    const read = await readClinicSheetTab({
+      key: KEY,
+      spreadsheetId: "sheet-1",
+      sheetGid: 1,
+      token: "already",
+      knownTitle: "   ",
+      fetchImpl
+    });
+    expect(read).toMatchObject({ ok: true, grid: { title: "Tab" } });
+    expect(urls.some((url) => url.includes("fields="))).toBe(true);
+  });
+
+  it("does not retry a token 429", async () => {
+    let tokenCalls = 0;
+    const fetchImpl = (async () => {
+      tokenCalls += 1;
+      return new Response("quota", { status: 429 });
+    }) as typeof fetch;
+    const read = await readClinicSheetTab({
+      key: KEY,
+      spreadsheetId: "sheet-1",
+      sheetGid: 1,
+      fetchImpl,
+      sleepImpl: async () => {
+        throw new Error("token 429 must not be retried");
+      }
+    });
+    expect(tokenCalls).toBe(1);
+    expect(read).toMatchObject({ ok: false, status: 429, stage: "token" });
+  });
+});
+
+describe("clinicSheetsAccessToken", () => {
+  const NOW = 1_700_000_000_000;
+
+  function tokenFetch(tokens: string[]): typeof fetch {
+    return (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (!isGoogleTokenUrl(url)) return new Response("not token", { status: 500 });
+      const next = tokens.shift();
+      if (!next) return new Response("empty", { status: 500 });
+      if (next.startsWith("HTTP ")) {
+        return new Response(next, { status: Number(next.slice(5, 8)) });
+      }
+      return jsonResponse({ access_token: next });
+    }) as typeof fetch;
+  }
+
+  it("reuses a token until near expiry and mints again after that", async () => {
+    const cache: ClinicSheetTokenCache = { current: null };
+    const fetchImpl = tokenFetch(["first", "second"]);
+    const first = await clinicSheetsAccessToken({
+      key: KEY,
+      fetchImpl,
+      nowMs: NOW,
+      sleepImpl: noopSleep,
+      cache
+    });
+    expect(first).toEqual({ ok: true, token: "first" });
+    const again = await clinicSheetsAccessToken({
+      key: KEY,
+      fetchImpl,
+      nowMs: NOW + 49 * 60 * 1000,
+      sleepImpl: noopSleep,
+      cache
+    });
+    expect(again).toEqual({ ok: true, token: "first" });
+    const expired = await clinicSheetsAccessToken({
+      key: KEY,
+      fetchImpl,
+      nowMs: cache.current!.freshUntilMs,
+      sleepImpl: noopSleep,
+      cache
+    });
+    expect(expired).toEqual({ ok: true, token: "second" });
+  });
+
+  it("mints a new token for a different robot and when no cache is passed", async () => {
+    const cache: ClinicSheetTokenCache = {
+      current: { email: "other@x", token: "stale", freshUntilMs: NOW + 60_000 }
+    };
+    const fetchImpl = tokenFetch(["fresh"]);
+    const other = await clinicSheetsAccessToken({
+      key: KEY,
+      fetchImpl,
+      nowMs: NOW,
+      cache
+    });
+    expect(other).toEqual({ ok: true, token: "fresh" });
+    expect(cache.current?.email).toBe(KEY.client_email);
+
+    const uncached = tokenFetch(["once", "twice"]);
+    const a = await clinicSheetsAccessToken({
+      key: KEY,
+      fetchImpl: uncached,
+      nowMs: NOW,
+      sleepImpl: noopSleep
+    });
+    const b = await clinicSheetsAccessToken({
+      key: KEY,
+      fetchImpl: uncached,
+      nowMs: NOW,
+      sleepImpl: noopSleep
+    });
+    expect(a).toEqual({ ok: true, token: "once" });
+    expect(b).toEqual({ ok: true, token: "twice" });
+  });
+
+  it("does not store a failed mint, and uses the global fetch when none is passed", async () => {
+    const cache: ClinicSheetTokenCache = { current: null };
+    const denied = await clinicSheetsAccessToken({
+      key: KEY,
+      fetchImpl: tokenFetch(["HTTP 401"]),
+      nowMs: NOW,
+      sleepImpl: async () => {
+        throw new Error("401 must not be retried");
+      },
+      cache
+    });
+    expect(denied).toMatchObject({ ok: false, status: 401, stage: "token" });
+    expect(cache.current).toBeNull();
+
+    const fetchImpl = vi.fn(async () => jsonResponse({ access_token: "global" }));
+    vi.stubGlobal("fetch", fetchImpl);
+    const minted = await clinicSheetsAccessToken({ key: KEY, nowMs: NOW, sleepImpl: noopSleep });
+    expect(minted).toEqual({ ok: true, token: "global" });
+    expect(fetchImpl).toHaveBeenCalled();
+    vi.unstubAllGlobals();
   });
 });

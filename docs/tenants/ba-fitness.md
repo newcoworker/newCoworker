@@ -37,12 +37,21 @@ Two paths, and they must stay apart.
    `10-Day`. The same phone on the same sheet is sent once. Renaming a tab
    does not break the read (the tab is the gid). A new spreadsheet, or a
    renamed name or phone column, does. The read asks for a bounded `A1:Z`
-   window, not an open-ended `A:Z`, and retries a Google Sheets HTTP 408,
-   429, or 5xx before giving up. A 401, 403, or 404 is not retried. A failed
-   read, including the robot being removed from the share, is a system log
-   whose payload has the HTTP status, which request failed (token, metadata,
-   values, or a missing gid), and the response body. The first failed minute in a 15 minute
-   window is a warning. A repeat is an error.
+   window, not an open-ended `A:Z`. A remembered tab title is read directly.
+   Listing tabs happens when that title is missing, or when Google rejects
+   the range (a renamed tab). One access token covers every sheet in the
+   poll and is reused until it is near expiry. HTTP 408 and 5xx are retried.
+   A 429 is not retried in the same second: the poll stores a not-before
+   time at least 60 seconds out, plus jitter, and later ticks skip until
+   then. Overlapping worker ticks skip while a poll holds the lease or one
+   started within the last 45 seconds. A 401, 403, or 404 is not retried.
+   A failed read, including the robot being removed from the share, is a
+   system log whose payload has the HTTP status, which request failed
+   (token, metadata, values, or a missing gid), and the response body. The
+   first failed minute in a 15 minute window is a warning. A repeat is an
+   error. A poll that read at least one sheet writes an info heartbeat
+   (`clinic_sheet_poll_ok`) with row counts, so a quiet stretch is visible
+   without a system error.
 
 ## Flows
 
