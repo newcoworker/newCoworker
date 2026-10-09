@@ -60,6 +60,8 @@ export type CampaignRecipientRow = {
   opened_at: string | null;
   /** First click receipt. Engagement, not a delivery status. */
   clicked_at: string | null;
+  /** Short code for the first-party open pixel. Null until the send embeds one. */
+  open_code: string | null;
   created_at: string;
 };
 

@@ -364,6 +364,10 @@ export function CampaignsManager({
     <div className="space-y-4">
       <Card>
         <h2 className="text-sm font-semibold text-parchment">New campaign</h2>
+        <p className="mt-1 text-xs text-parchment/50">
+          Opens are approximate: some mail apps fetch images before anyone reads
+          the message. A click is the stronger signal.
+        </p>
         <div className="mt-3 space-y-3">
           <div>
             <label className={labelClass}>Subject</label>

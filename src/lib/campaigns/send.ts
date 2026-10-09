@@ -53,6 +53,7 @@ import {
 } from "./db";
 import { selectCampaignAudience } from "./filter";
 import { campaignBodyBlocks, trackCampaignLinks } from "./links";
+import { appendCampaignOpenPixel, assignCampaignOpenCode, campaignOpenPixelUrl } from "./opens";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -387,17 +388,21 @@ export async function processCampaignSweep(
             text: campaign.body_md,
             unsubscribeUrl
           });
-          const html = buildBrandedEmailHtml({
-            siteUrl: appUrl,
-            documentTitle: campaign.subject,
-            heading: campaign.subject,
-            bodyBlocks: campaignBodyBlocks(campaign.body_md, tracked.replacements),
-            unsubscribeUrl,
-            recipientEmail: recipient.email,
-            // Campaign mail goes out under the TENANT's identity (coworker
-            // mailbox From), never show the platform team signature here.
-            platformSignature: false
-          });
+          const openCode = await assignCampaignOpenCode(db, recipient.id);
+          const html = appendCampaignOpenPixel(
+            buildBrandedEmailHtml({
+              siteUrl: appUrl,
+              documentTitle: campaign.subject,
+              heading: campaign.subject,
+              bodyBlocks: campaignBodyBlocks(campaign.body_md, tracked.replacements),
+              unsubscribeUrl,
+              recipientEmail: recipient.email,
+              // Campaign mail goes out under the TENANT's identity (coworker
+              // mailbox From), never show the platform team signature here.
+              platformSignature: false
+            }),
+            openCode ? campaignOpenPixelUrl(appUrl, openCode) : null
+          );
           const providerMessageId = await sendEmail(apiKey, recipient.email, campaign.subject, {
             text: tracked.text,
             html,
