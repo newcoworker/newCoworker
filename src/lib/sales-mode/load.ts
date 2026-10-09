@@ -8,7 +8,11 @@
  */
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { HQ_BUSINESS_ID } from "@/lib/vps/shared-hardware";
-import { siteUrl } from "@/lib/marketing/site-url";
+import {
+  salesBookingMeetingsFromRows,
+  salesBookingUrl,
+  type SalesBookingPageRef
+} from "@/lib/sales-mode/booking-link";
 import { resolveSalesPlaybook, salesPlaybookIsCustom } from "@/lib/sales-mode/playbook";
 import { calendarBookingEnabled, composeSalesModePrompt } from "@/lib/sales-mode/prompt";
 import type { SalesModeFacts, SalesModeSurface, SalesModeToolOverride } from "@/lib/sales-mode/types";
@@ -47,13 +51,13 @@ async function toolOverrides(db: Db, businessId: string): Promise<SalesModeToolO
   return asRows(data);
 }
 
-function bookingUrl(row: Row): string | null {
-  if (!row || row.enabled !== true) return null;
-  const slug = typeof row.slug === "string" ? row.slug.trim() : "";
-  const token = typeof row.token === "string" ? row.token.trim() : "";
-  const ref = slug || token;
-  if (!ref) return null;
-  return siteUrl(`/book/${ref}`);
+function bookingPageRef(row: Row): SalesBookingPageRef | null {
+  if (!row) return null;
+  return {
+    enabled: row.enabled === true,
+    slug: typeof row.slug === "string" ? row.slug : null,
+    token: typeof row.token === "string" ? row.token : null
+  };
 }
 
 function warmTransfer(row: Row): boolean {
@@ -80,7 +84,7 @@ export async function loadSalesModeState(
   const db = client ?? (await createSupabaseServiceClient());
   // Table names stay literals. A helper that did `.from(table)` is invisible
   // to the residency scan, which has to know exactly which tables are read.
-  const [configRes, businessRes, pageRes, telnyxRes, tools] = await Promise.all([
+  const [configRes, businessRes, pageRes, meetingsRes, telnyxRes, tools] = await Promise.all([
     db
       .from("business_configs")
       .select("sales_mode_enabled, sales_playbook")
@@ -96,6 +100,14 @@ export async function loadSalesModeState(
       .select("enabled, slug, token")
       .eq("business_id", businessId)
       .maybeSingle(),
+    // The cap on booking_meeting_types is 10. Read them all.
+    db
+      .from("booking_meeting_types")
+      .select("slug, enabled, hidden, sort_order, created_at")
+      .eq("business_id", businessId)
+      .order("sort_order", { ascending: true })
+      .order("created_at", { ascending: true })
+      .limit(20),
     db
       .from("business_telnyx_settings")
       .select("transfer_enabled, forward_to_e164")
@@ -106,6 +118,9 @@ export async function loadSalesModeState(
   const config = rowFrom("business_configs", configRes.data, configRes.error);
   const business = rowFrom("businesses", businessRes.data, businessRes.error);
   const page = rowFrom("booking_pages", pageRes.data, pageRes.error);
+  if (meetingsRes.error) {
+    throw new Error(`sales-mode booking_meeting_types: ${meetingsRes.error.message}`);
+  }
   const telnyx = rowFrom("business_telnyx_settings", telnyxRes.data, telnyxRes.error);
 
   const storedRaw = config && typeof config.sales_playbook === "string" ? config.sales_playbook : null;
@@ -126,7 +141,10 @@ export async function loadSalesModeState(
     isHq: businessId === HQ_BUSINESS_ID,
     voiceBooks: calendarBookingEnabled(tools, "voice"),
     smsBooks: calendarBookingEnabled(tools, "sms"),
-    bookingUrl: bookingUrl(page),
+    bookingUrl: salesBookingUrl(
+      bookingPageRef(page),
+      salesBookingMeetingsFromRows(meetingsRes.data)
+    ),
     warmTransfer: warmTransfer(telnyx)
   };
 

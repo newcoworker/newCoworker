@@ -22,7 +22,11 @@ export type SalesModeFacts = {
   voiceBooks: boolean;
   /** Same pair, for text. */
   smsBooks: boolean;
-  /** Public booking page URL when that page is enabled. Otherwise null. */
+  /**
+   * Public booking URL when that page is enabled. A page with two or more
+   * meetings on the menu uses the first meeting's direct link instead of
+   * the chooser. Null when the page is off or has no public ref.
+   */
   bookingUrl: string | null;
   /** transfer_to_owner can actually ring a person (enabled and a forward number). */
   warmTransfer: boolean;
