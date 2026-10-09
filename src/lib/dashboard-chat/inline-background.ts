@@ -92,7 +92,9 @@ export function settlementForInlineResult(
  * lease until its finish trigger, and `claim_chat_job` extends it.
  *
  * A failed release must not fail the turn. The lease expires on its own
- * (360s) if the holder never releases.
+ * (360s) if the holder never releases. A false return is logged at info:
+ * the job-finish trigger often deletes the same token first when the row
+ * carries it, and that is a successful release, not a failure.
  */
 export async function releaseBackgroundTurnLease(
   release: (() => Promise<boolean>) | null
@@ -101,7 +103,7 @@ export async function releaseBackgroundTurnLease(
   try {
     const released = await release();
     if (!released) {
-      logger.warn("dashboard chat: background turn lease was already released");
+      logger.info("dashboard chat: background turn lease was already released");
     }
   } catch (err) {
     logger.warn("dashboard chat: background turn lease release failed", {

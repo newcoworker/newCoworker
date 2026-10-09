@@ -50,6 +50,16 @@
  *   5. Browser subscribes to dashboard_chat_messages Realtime keyed
  *      to thread_id and renders the reply the moment it lands.
  *
+ * One in-flight assistant turn per thread. POST claims
+ * dashboard_chat_turn_leases before it reads history or runs the model.
+ * A second send while that lease is held is a JSON 409 and is not stored,
+ * so it cannot start another turn. Inline work releases the lease after
+ * the assistant reply is stored. A worker job (or any background runner
+ * that sets the handoff flag) keeps the lease until the work ends: the
+ * job-finish trigger releases it when the job reaches done or error, and
+ * claim_chat_job extends it on every claim. If the holder crashes, the
+ * lease expires on its own and the thread accepts a new turn.
+ *
  * Wire shape (POST response body, single JSON envelope):
  *   {
  *     "ok": true,
@@ -94,6 +104,13 @@ import {
   releaseHeldChatJob,
   type DashboardChatJobInputMessage
 } from "@/lib/db/dashboard-chat-jobs";
+import {
+  claimDashboardChatTurn,
+  DASHBOARD_CHAT_TURN_BUSY_MESSAGE,
+  DASHBOARD_CHAT_TURN_LEASE_SECONDS,
+  releaseDashboardChatTurn,
+  type DashboardChatTurnLease
+} from "@/lib/db/dashboard-chat-turn-lease";
 // NOTE: summarizer triggers used to live here. They moved to the
 // VPS chat-worker post-PR-#79 (which calls
 // /api/internal/dashboard-chat/maybe-summarize after persisting the
@@ -507,11 +524,10 @@ async function emitInlineFallbackTelemetry(
 
 export async function POST(request: Request) {
   // Set when this response hands the turn to after() or a worker job.
-  // The per-thread lease (dashboard_chat_turn_leases) releases in a
-  // finally on the way out of POST unless this is true. A background
-  // runner then releases when its own work ends, or the lease expires
-  // at 360s if the holder dies. The worker path sets the same flag once
-  // that lease claim is on this branch.
+  // The per-thread lease releases in a finally on the way out of POST
+  // unless this is true. A background runner then releases when its own
+  // work ends, or the lease expires at 360s if the holder dies.
+  let turnLease: DashboardChatTurnLease | null = null;
   let turnLeaseHandoff = false;
   try {
     const user = await getAuthUser();
@@ -678,6 +694,17 @@ export async function POST(request: Request) {
       const title = body.message.slice(0, 140);
       thread = await getOrCreateActiveThread(body.businessId, title);
     }
+
+    // One assistant turn at a time. Claim before reading history or storing
+    // the user message: a second send while a turn is in flight must not
+    // start another model call, and must not leave an unanswered user row
+    // that a later turn would answer out of order. The client already puts
+    // the text back in the composer on a JSON error.
+    turnLease = await claimDashboardChatTurn(thread.id, DASHBOARD_CHAT_TURN_LEASE_SECONDS);
+    if (!turnLease) {
+      return errorResponse("CONFLICT", DASHBOARD_CHAT_TURN_BUSY_MESSAGE, 409);
+    }
+    const heldLease = turnLease;
 
     // Build the Rowboat input off the *persisted* history plus the just-
     // received user turn.
@@ -1089,14 +1116,15 @@ export async function POST(request: Request) {
           statelessInputMessages,
           rowboatConversationId: hasContinuation ? thread.rowboat_conversation_id : null,
           rowboatState: hasContinuation ? thread.rowboat_state ?? null : null,
-          holdForPlatform: true
+          holdForPlatform: true,
+          // A later worker handoff keeps this token. The finish trigger
+          // releases it when that job reaches done or error. Success, a
+          // budget miss, and a thrown turn release from the detached runner.
+          turnLeaseToken: heldLease.token
         });
         // The HTTP finally must not drop the thread lease: this turn is
-        // still running. releaseTurnLease is null until claimDashboardChatTurn
-        // is on this branch. Once it is, pass
-        // () => releaseDashboardChatTurn(heldLease) and turnLeaseToken on
-        // the job so a later worker handoff keeps the lease until the
-        // finish trigger. A budget miss still releases in the detached path.
+        // still running. The detached runner releases it when the reply is
+        // stored, the 240s budget misses, or the turn throws.
         turnLeaseHandoff = true;
         logger.info("dashboard chat: inline turn still running, finishing after the response", {
           businessId: body.businessId,
@@ -1112,7 +1140,7 @@ export async function POST(request: Request) {
             ownerMessage: body.message,
             hasAttachment: attachment !== null,
             jobId: job.id,
-            releaseTurnLease: null
+            releaseTurnLease: () => releaseDashboardChatTurn(heldLease)
           })
         );
         const updated = await listMessages(thread.id);
@@ -1181,8 +1209,14 @@ export async function POST(request: Request) {
       rowboatConversationId: hasContinuation
         ? thread.rowboat_conversation_id
         : null,
-      rowboatState: hasContinuation ? thread.rowboat_state ?? null : null
+      rowboatState: hasContinuation ? thread.rowboat_state ?? null : null,
+      // The worker still owns this turn after the HTTP response. The
+      // job-finish trigger releases the lease when status becomes done or
+      // error. The finally below must not release, or a second send could
+      // overlap this job.
+      turnLeaseToken: heldLease.token
     });
+    turnLeaseHandoff = true;
 
     // The summarizer runs on the worker side (after the assistant
     // message is persisted). We still need the post-user-message thread
@@ -1200,6 +1234,21 @@ export async function POST(request: Request) {
     });
   } catch (err) {
     return handleRouteError(err);
+  } finally {
+    // Inline, refusal, and thrown turns release here, after the assistant
+    // reply (when there is one) has been stored. Handoff leaves the lease
+    // with the job or the background runner. A failed release only means
+    // the next send waits out the expiry; it must not turn a finished
+    // reply into a 500.
+    if (turnLease && !turnLeaseHandoff) {
+      const held = turnLease;
+      await releaseDashboardChatTurn(held).catch((releaseErr: unknown) => {
+        logger.warn("dashboard chat: turn lease release failed", {
+          threadId: held.threadId,
+          error: releaseErr instanceof Error ? releaseErr.message : String(releaseErr)
+        });
+      });
+    }
   }
 }
 
@@ -1246,7 +1295,7 @@ async function finishDetachedInlineTurn(
     ownerMessage: string;
     hasAttachment: boolean;
     jobId: string;
-    /** Null until this request holds a dashboard_chat_turn_leases token. */
+    /** Token-matched release. Null only when this request holds no lease. */
     releaseTurnLease: (() => Promise<boolean>) | null;
   }
 ): Promise<void> {
