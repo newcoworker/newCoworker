@@ -14,6 +14,7 @@ import { HostingerClient } from "@/lib/hostinger/client";
 import {
   redeployVpsService,
   deploymentCommitSha,
+  ServiceSourcePackError,
   VPS_SERVICES,
   type VpsServiceSpec
 } from "@/lib/vps/vps-service-redeploy";
@@ -142,6 +143,14 @@ export async function handleServiceRedeploy(
       forced: force
     });
   } catch (err) {
+    if (err instanceof ServiceSourcePackError) {
+      logger.error("Unhandled route error", {
+        errorMessage: err.message,
+        errorName: err.name,
+        errorStack: err.stack
+      });
+      return errorResponse("INTERNAL_SERVER_ERROR", err.message);
+    }
     return handleRouteError(err);
   }
 }
