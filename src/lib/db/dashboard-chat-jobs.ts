@@ -22,6 +22,14 @@ type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 export type DashboardChatJobStatus = "queued" | "processing" | "done" | "error";
 
 /**
+ * claimed_by for a platform inline turn that is finishing after the HTTP
+ * response. claim_chat_job only selects status = 'queued', so a row held
+ * under this name is not run a second time on the VPS. reclaim_stale_chat_jobs
+ * can still return it to the queue if the function dies.
+ */
+const INLINE_PLATFORM_JOB_CLAIMED_BY = "vercel-inline";
+
+/**
  * One pre-built Rowboat input message. The Vercel route assembles the
  * full list (system preambles + summary + history tail + new user turn)
  * and stores it on the job row so the worker has zero business logic
@@ -65,8 +73,21 @@ export type DashboardChatJobRow = {
    * dashboard_chat_threads.rowboat_state.
    */
   rowboat_state: unknown | null;
+  /**
+   * Token of the per-thread turn lease this job holds, when the caller
+   * claimed one. Omitted from the insert unless the caller passes it, so
+   * a database that does not have the column yet still accepts the row.
+   * The job-finish trigger releases that lease when status becomes done
+   * or error.
+   */
+  turn_lease_token?: string | null;
   error_code: string | null;
   error_detail: string | null;
+  /**
+   * Creation drafts from a platform inline turn that finished after the
+   * HTTP response. Null on worker jobs and on turns with no draft.
+   */
+  result_drafts: unknown[] | null;
   created_at: string;
   started_at: string | null;
   completed_at: string | null;
@@ -104,10 +125,23 @@ export async function insertChatJob(
      * prior stateless retry).
      */
     rowboatState: unknown | null;
+    /**
+     * Platform inline turn that will finish in `after()`. Inserted as
+     * `processing` under {@link INLINE_PLATFORM_JOB_CLAIMED_BY} so the VPS
+     * worker's queued-only claim does not run it in parallel. The browser
+     * still polls this row the same way it polls a worker job.
+     */
+    holdForPlatform?: boolean;
+    /**
+     * Turn lease token to store on the job. Passed only when this request
+     * holds a lease. The column is left out of the insert otherwise.
+     */
+    turnLeaseToken?: string | null;
   },
   client?: SupabaseClient
 ): Promise<DashboardChatJobRow> {
   const db = client ?? (await createSupabaseServiceClient());
+  const heldAt = new Date().toISOString();
   const { data, error } = await db
     .from("dashboard_chat_jobs")
     .insert({
@@ -117,7 +151,19 @@ export async function insertChatJob(
       input_messages: args.inputMessages,
       stateless_input_messages: args.statelessInputMessages,
       rowboat_conversation_id: args.rowboatConversationId,
-      rowboat_state: args.rowboatState
+      rowboat_state: args.rowboatState,
+      ...(args.holdForPlatform
+        ? {
+            status: "processing" as const,
+            claimed_by: INLINE_PLATFORM_JOB_CLAIMED_BY,
+            claimed_at: heldAt,
+            started_at: heldAt,
+            attempts: 1
+          }
+        : {}),
+      // Only when the caller holds a lease. Sending the column before that
+      // migration is applied makes the insert fail.
+      ...(args.turnLeaseToken ? { turn_lease_token: args.turnLeaseToken } : {})
     })
     .select("*")
     .single();
@@ -214,6 +260,92 @@ export function serializeChatJobStatus(row: DashboardChatJobRow) {
     errorDetail: row.error_detail,
     createdAt: row.created_at,
     startedAt: row.started_at,
-    completedAt: row.completed_at
+    completedAt: row.completed_at,
+    drafts: row.result_drafts ?? null
   };
+}
+
+/**
+ * Update a job this process inserted as a platform hold. The claimed_by
+ * and status filters refuse to touch a row the worker has since taken.
+ * Returns false when no row matched (the caller logs and moves on).
+ */
+async function updateHeldPlatformJob(
+  jobId: string,
+  patch: Record<string, unknown>,
+  op: string,
+  client?: SupabaseClient
+): Promise<boolean> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { data, error } = await db
+    .from("dashboard_chat_jobs")
+    .update(patch)
+    .eq("id", jobId)
+    .eq("status", "processing")
+    .eq("claimed_by", INLINE_PLATFORM_JOB_CLAIMED_BY)
+    .select("id")
+    .maybeSingle();
+  if (error) throw new Error(`${op}: ${error.message}`);
+  return data !== null;
+}
+
+/** Stamp the held job done after the assistant message is inserted. */
+export async function completeChatJob(
+  jobId: string,
+  args: { assistantMessageId: number; drafts: unknown[] | null },
+  client?: SupabaseClient
+): Promise<boolean> {
+  return updateHeldPlatformJob(
+    jobId,
+    {
+      status: "done",
+      assistant_message_id: args.assistantMessageId,
+      result_drafts: args.drafts,
+      completed_at: new Date().toISOString(),
+      error_code: null,
+      error_detail: null
+    },
+    "completeChatJob",
+    client
+  );
+}
+
+/**
+ * Hand a held job to the VPS worker. The browser is already polling this
+ * id, so the worker's completion is the reply the owner sees.
+ */
+export async function releaseHeldChatJob(
+  jobId: string,
+  client?: SupabaseClient
+): Promise<boolean> {
+  return updateHeldPlatformJob(
+    jobId,
+    {
+      status: "queued",
+      claimed_by: null,
+      claimed_at: null
+    },
+    "releaseHeldChatJob",
+    client
+  );
+}
+
+/** Terminal error so the poll stops instead of waiting out its timeout. */
+export async function failHeldChatJob(
+  jobId: string,
+  errorCode: string,
+  errorDetail: string,
+  client?: SupabaseClient
+): Promise<boolean> {
+  return updateHeldPlatformJob(
+    jobId,
+    {
+      status: "error",
+      error_code: errorCode,
+      error_detail: errorDetail.slice(0, 500),
+      completed_at: new Date().toISOString()
+    },
+    "failHeldChatJob",
+    client
+  );
 }
