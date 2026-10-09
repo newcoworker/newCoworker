@@ -14,8 +14,7 @@
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { escapeAttr, escapeHtml, type BrandedBodyBlock } from "@/lib/email/branded-html";
 import { SITE_URL } from "@/lib/marketing/site-url";
-import { MAX_CONTACT_TAGS, normalizeContactTags } from "@/lib/customer-memory/types";
-import { fireTagChangeEvents } from "@/lib/contacts/edit-events";
+import { addCampaignContactTag, campaignEngagementTag } from "@/lib/campaigns/engagement-tag";
 import { isLinkPreviewBot } from "@/lib/sms/link-preview-bots";
 import { logger } from "@/lib/logger";
 import {
@@ -30,16 +29,10 @@ const CODE_RE = /^[a-z0-9]{8}$/;
 const HTTP_URL_RE = /https?:\/\/[^\s<>"']+/gi;
 const UNIQUE_VIOLATION = "23505";
 const MAX_CODE_ATTEMPTS = 3;
-const TAG_WRITE_ATTEMPTS = 3;
-
-/** First 8 hex chars of the campaign id, so the tag fits the 40-char cap. */
-function campaignShortId(campaignId: string): string {
-  return campaignId.replace(/-/g, "").toLowerCase().slice(0, 8);
-}
 
 /** Tag a `tag_changed` flow selects to text someone who clicked. */
 function campaignClickedTag(campaignId: string): string {
-  return `campaign:${campaignShortId(campaignId)}:clicked`;
+  return campaignEngagementTag(campaignId, "clicked");
 }
 
 function campaignClickUrl(baseUrl: string, code: string): string {
@@ -234,77 +227,13 @@ function isSafeHttpUrl(url: string): boolean {
   return /^https?:\/\//i.test(url);
 }
 
-type ContactTagRow = {
-  customer_e164: string;
-  tags: string[] | null;
-  alias_e164s: string[] | null;
-  updated_at: string | null;
-};
-
-async function loadCampaignContact(
-  db: SupabaseClient,
-  link: CampaignLinkRow
-): Promise<ContactTagRow | null> {
-  const { data, error } = await db
-    .from("contacts")
-    .select("customer_e164, tags, alias_e164s, updated_at")
-    .eq("id", link.contact_id)
-    .eq("business_id", link.business_id)
-    .maybeSingle();
-  if (error) throw new Error(`addCampaignClickedTag: ${error.message}`);
-  return (data as ContactTagRow | null) ?? null;
-}
-
-/**
- * Write the tag only if the row is still the one we just read. A concurrent
- * owner edit bumps updated_at, this update matches nothing, and the caller
- * reads again instead of replacing the tags they just saved.
- */
-async function writeClickTagIfUnchanged(
-  db: SupabaseClient,
-  link: CampaignLinkRow,
-  contact: ContactTagRow,
-  nextTags: string[]
-): Promise<boolean> {
-  let query = db
-    .from("contacts")
-    .update({ tags: nextTags, updated_at: new Date().toISOString() })
-    .eq("id", link.contact_id)
-    .eq("business_id", link.business_id);
-  query = contact.updated_at
-    ? query.eq("updated_at", contact.updated_at)
-    : query.is("updated_at", null);
-  const { data, error } = await query.select("id");
-  if (error) throw new Error(`addCampaignClickedTag: ${error.message}`);
-  return Array.isArray(data) && data.length > 0;
-}
-
 async function addCampaignClickedTag(db: SupabaseClient, link: CampaignLinkRow): Promise<void> {
-  const tag = campaignClickedTag(link.campaign_id);
-  for (let attempt = 0; attempt < TAG_WRITE_ATTEMPTS; attempt += 1) {
-    const contact = await loadCampaignContact(db, link);
-    if (!contact) return;
-    const previousTags = contact.tags ?? [];
-    if (previousTags.some((t) => t.trim().toLowerCase() === tag.toLowerCase())) return;
-    if (normalizeContactTags(previousTags).length >= MAX_CONTACT_TAGS) {
-      logger.warn("campaign click tag skipped, contact is at the tag cap", {
-        contactId: link.contact_id,
-        campaignId: link.campaign_id
-      });
-      return;
-    }
-    const nextTags = normalizeContactTags([...previousTags, tag]);
-    const won = await writeClickTagIfUnchanged(db, link, contact, nextTags);
-    if (!won) continue;
-    await fireTagChangeEvents(link.business_id, {
-      canonicalE164: contact.customer_e164,
-      aliasE164s: contact.alias_e164s ?? [],
-      previousTags,
-      nextTags
-    });
-    return;
-  }
-  throw new Error("addCampaignClickedTag: tag write lost a concurrent edit");
+  await addCampaignContactTag(db, {
+    businessId: link.business_id,
+    contactId: link.contact_id,
+    campaignId: link.campaign_id,
+    tag: campaignClickedTag(link.campaign_id)
+  });
 }
 
 async function clearCampaignClickStamp(db: SupabaseClient, recipientId: string): Promise<void> {

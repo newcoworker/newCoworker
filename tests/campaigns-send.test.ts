@@ -116,6 +116,7 @@ function recipient(id: string, email: string): CampaignRecipientRow {
     provider_message_id: null,
     opened_at: null,
     clicked_at: null,
+    open_code: null,
     created_at: "2026-07-16T17:00:01Z"
   };
 }
@@ -441,6 +442,14 @@ describe("processCampaignSweep, sending", () => {
             }
           };
         }
+        if (table === "email_campaign_recipients") {
+          const chain: Record<string, unknown> = {};
+          const self = () => chain;
+          for (const method of ["update", "eq", "is", "select"]) chain[method] = vi.fn(self);
+          (chain as { then: unknown }).then = (resolve: (value: unknown) => unknown) =>
+            resolve({ data: [{ id: "r1" }], error: null });
+          return chain;
+        }
         return (base as { from: (table: string) => unknown }).from(table);
       }
     };
@@ -457,6 +466,8 @@ describe("processCampaignSweep, sending", () => {
     expect(sent.html).toContain('href="https://app.test/c/');
     expect(sent.html).toContain(">https://book.example/visit</a>");
     expect(sent.html).toContain("/api/marketing/unsubscribe");
+    expect(sent.html).toContain('src="https://app.test/o/');
+    expect(sent.html).toContain('width="1"');
     expect(sent.text).toContain("https://app.test/c/");
     expect(sent.text).not.toContain("https://book.example/visit");
 
@@ -492,6 +503,7 @@ describe("processCampaignSweep, sending", () => {
     const fallback = (sendEmail2.mock.calls[0] as unknown[])[3] as { html?: string; text?: string };
     expect(fallback.html).toContain("https://book.example/visit");
     expect(fallback.html).not.toContain("/c/");
+    expect(fallback.html).not.toContain("/o/");
     expect(fallback.text).toContain("https://book.example/visit");
   });
 
