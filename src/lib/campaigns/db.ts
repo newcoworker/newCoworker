@@ -51,6 +51,15 @@ export type CampaignRecipientRow = {
   status: CampaignRecipientStatus;
   error_detail: string | null;
   sent_at: string | null;
+  /**
+   * Resend's message id for this send. Null until the sweep stamps it,
+   * and null when Resend returned no id.
+   */
+  provider_message_id: string | null;
+  /** First open receipt. Engagement, not a delivery status. */
+  opened_at: string | null;
+  /** First click receipt. Engagement, not a delivery status. */
+  clicked_at: string | null;
   created_at: string;
 };
 
@@ -289,6 +298,30 @@ export async function claimRecipient(
     .select("id");
   if (error) throw new Error(`claimRecipient: ${error.message}`);
   return Array.isArray(data) && data.length > 0;
+}
+
+/**
+ * Record Resend's message id on a recipient whose send was accepted.
+ * Read the updated row back. A write that matches nothing comes back
+ * with no error, so an empty result fails here instead of looking saved.
+ * The caller logs a stamp failure without downgrading the recipient:
+ * the mail already went out.
+ */
+export async function stampRecipientProviderMessageId(
+  recipientId: string,
+  providerMessageId: string,
+  client?: SupabaseClient
+): Promise<void> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { data, error } = await db
+    .from("email_campaign_recipients")
+    .update({ provider_message_id: providerMessageId })
+    .eq("id", recipientId)
+    .select("id");
+  if (error) throw new Error(`stampRecipientProviderMessageId: ${error.message}`);
+  if (!Array.isArray(data) || data.length === 0) {
+    throw new Error(`stampRecipientProviderMessageId: no row for ${recipientId}`);
+  }
 }
 
 /** Outcome stamp for one recipient (downgrades a claimed row on failure/skip). */

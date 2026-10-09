@@ -21,6 +21,7 @@ vi.mock("@/lib/campaigns/db", async (importOriginal) => ({
   claimRecipient: vi.fn(),
   countRecipientsByStatus: vi.fn(),
   markRecipient: vi.fn(),
+  stampRecipientProviderMessageId: vi.fn(),
   skipAllPendingRecipients: vi.fn(),
   patchEmailCampaign: vi.fn(),
   transitionEmailCampaign: vi.fn()
@@ -54,6 +55,7 @@ import {
   listSendingCampaigns,
   markRecipient,
   patchEmailCampaign,
+  stampRecipientProviderMessageId,
   skipAllPendingRecipients,
   transitionEmailCampaign,
   type CampaignRecipientRow,
@@ -72,6 +74,7 @@ const deletePendings = vi.mocked(deletePendingRecipients);
 const claim = vi.mocked(claimRecipient);
 const countByStatus = vi.mocked(countRecipientsByStatus);
 const mark = vi.mocked(markRecipient);
+const stampMessageId = vi.mocked(stampRecipientProviderMessageId);
 const skipPending = vi.mocked(skipAllPendingRecipients);
 const patch = vi.mocked(patchEmailCampaign);
 const transition = vi.mocked(transitionEmailCampaign);
@@ -110,6 +113,9 @@ function recipient(id: string, email: string): CampaignRecipientRow {
     status: "pending",
     error_detail: null,
     sent_at: null,
+    provider_message_id: null,
+    opened_at: null,
+    clicked_at: null,
     created_at: "2026-07-16T17:00:01Z"
   };
 }
@@ -172,6 +178,7 @@ beforeEach(() => {
   claim.mockResolvedValue(true);
   countByStatus.mockResolvedValue(0);
   mark.mockResolvedValue(undefined);
+  stampMessageId.mockResolvedValue(undefined);
   skipPending.mockResolvedValue(0);
   patch.mockResolvedValue(undefined);
   transition.mockResolvedValue(true);
@@ -342,6 +349,9 @@ describe("processCampaignSweep, sending", () => {
     // Each recipient is claimed atomically BEFORE its send.
     expect(claim).toHaveBeenCalledWith("r1", db);
     expect(claim).toHaveBeenCalledWith("r2", db);
+    // The Resend id is saved on the recipient the send just accepted.
+    expect(stampMessageId).toHaveBeenCalledWith("r1", "resend-id", db);
+    expect(stampMessageId).toHaveBeenCalledWith("r2", "resend-id", db);
     const [apiKey, to, subject, opts] = sendEmail.mock.calls[0] as unknown as [
       string,
       string,
@@ -362,6 +372,52 @@ describe("processCampaignSweep, sending", () => {
       { recipients_sent: 5, recipients_failed: 0, recipients_skipped: 0 },
       db
     );
+  });
+
+  it("leaves the recipient unmatched when Resend returns no message id", async () => {
+    const sendEmail = vi.fn(async () => null);
+    listSending.mockResolvedValue([campaign({ status: "sending" })]);
+    listPending.mockResolvedValue([recipient("r1", "jane@x.test")]);
+    const { db } = makeDb([]);
+    const result = await processCampaignSweep({ client: db, now: () => NOW, sendEmail });
+    expect(result.sent).toBe(1);
+    expect(stampMessageId).not.toHaveBeenCalled();
+    expect(mark).not.toHaveBeenCalled();
+  });
+
+  it("records a stamp failure without downgrading a mail that already went out", async () => {
+    const sendEmail = vi.fn(async () => "resend-id");
+    stampMessageId.mockRejectedValueOnce(new Error("db down"));
+    listSending.mockResolvedValue([campaign({ status: "sending" })]);
+    listPending.mockResolvedValue([recipient("r1", "jane@x.test")]);
+    const { db } = makeDb([]);
+    const result = await processCampaignSweep({ client: db, now: () => NOW, sendEmail });
+    expect(result.sent).toBe(1);
+    expect(result.failed).toBe(0);
+    expect(mark).not.toHaveBeenCalled();
+    expect(result.errors).toEqual([
+      {
+        campaignId: "c-1",
+        message: expect.stringContaining("provider message id was not saved")
+      }
+    ]);
+    expect(result.errors[0]?.message).toContain("db down");
+
+    vi.clearAllMocks();
+    stampMessageId.mockRejectedValueOnce("string down");
+    listDue.mockResolvedValue([]);
+    listSending.mockResolvedValue([campaign({ status: "sending" })]);
+    listPending.mockResolvedValue([recipient("r1", "jane@x.test")]);
+    claim.mockResolvedValue(true);
+    countByStatus.mockResolvedValue(0);
+    const second = await processCampaignSweep({
+      client: makeDb([]).db,
+      now: () => NOW,
+      sendEmail: vi.fn(async () => "resend-id")
+    });
+    expect(second.sent).toBe(1);
+    expect(second.failed).toBe(0);
+    expect(second.errors[0]?.message).toContain("string down");
   });
 
   it("skips (without emailing) recipients who unsubscribed after the snapshot", async () => {
