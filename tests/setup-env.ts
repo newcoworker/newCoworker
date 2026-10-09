@@ -83,6 +83,9 @@ const LIVE_CREDENTIAL_ENV_VARS = [
   "GOOGLE_CHAT_AUDIENCE",
   // Clinic sheet reader. A sourced .env holds the real robot key.
   "CLINIC_SHEETS_SA_KEY_JSON",
+  // Clinic sheet push. A sourced .env would make unit tests compare against
+  // the real shared secret.
+  "CLINIC_SHEET_WEBHOOK_SECRET",
   // First-party Google Workspace OAuth. Shares one client with Supabase
   // "Log in with Google", so a sourced .env holds the REAL verified client:
   // without stripping, any suite touching the authorize URL or a token
