@@ -34,7 +34,8 @@ describe("api/internal/clinic-sheet-poll route", () => {
       sheets: 3,
       baselined: 0,
       enqueued: 1,
-      failed: 0
+      failed: 0,
+      skipped: null
     });
     const res = await POST(req());
     const body = await res.json();

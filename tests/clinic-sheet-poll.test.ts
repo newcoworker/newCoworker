@@ -2,7 +2,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/lib/clinic-sheets/read", () => ({
   clinicSheetsKeyFromEnv: vi.fn(),
-  readClinicSheetTab: vi.fn()
+  readClinicSheetTab: vi.fn(),
+  clinicSheetsAccessToken: vi.fn()
 }));
 vi.mock("@/lib/supabase/server", () => ({
   createSupabaseServiceClient: vi.fn()
@@ -16,7 +17,11 @@ vi.mock("@/lib/db/system-logs", () => ({
 }));
 
 import { pollClinicSheets } from "@/lib/clinic-sheets/poll";
-import { clinicSheetsKeyFromEnv, readClinicSheetTab } from "@/lib/clinic-sheets/read";
+import {
+  clinicSheetsAccessToken,
+  clinicSheetsKeyFromEnv,
+  readClinicSheetTab
+} from "@/lib/clinic-sheets/read";
 import { processWebhookFlowEvent } from "@/lib/ai-flows/webhook-events";
 import { recordFailure, recordSystemLog } from "@/lib/db/system-logs";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
@@ -47,6 +52,26 @@ type DbState = {
   lookupIgnoresSeen: boolean;
   seen: Set<string>;
   deletedBaseline: boolean;
+  gateMode:
+    | "ok"
+    | "skip"
+    | "error"
+    | "throw"
+    | "throw-string"
+    | "empty"
+    | "array"
+    | "bad-claimed"
+    | "no-token"
+    | "empty-token"
+    | "numeric-token";
+  gateToken: string;
+  gateTabTitles: unknown;
+  gateSkipReason: string;
+  gateWrites: Array<Record<string, unknown>>;
+  backoffWriteError: boolean;
+  tabWriteError: boolean;
+  releaseResult: true | false | "error" | "throw" | "throw-string";
+  releaseCalls: string[];
 };
 
 function makeDb(state: DbState) {
@@ -62,6 +87,21 @@ function makeDb(state: DbState) {
   });
   return {
     from(table: string) {
+      if (table === "clinic_sheet_poll_gate") {
+        return {
+          update(patch: Record<string, unknown>) {
+            state.gateWrites.push(patch);
+            return {
+              eq() {
+                const fail =
+                  ("not_before" in patch && state.backoffWriteError) ||
+                  ("tab_titles" in patch && state.tabWriteError);
+                return { error: fail ? { message: "gate write failed" } : null };
+              }
+            };
+          }
+        };
+      }
       if (table === "clinic_sheet_baselines") {
         return {
           insert() {
@@ -143,6 +183,38 @@ function makeDb(state: DbState) {
           return { error: null };
         }
       };
+    },
+    rpc(fn: string, args?: { p_token?: string }) {
+      if (fn === "release_clinic_sheet_poll") {
+        state.releaseCalls.push(String(args?.p_token ?? ""));
+        if (state.releaseResult === "throw") throw new Error("release exploded");
+        if (state.releaseResult === "throw-string") throw "release exploded";
+        if (state.releaseResult === "error") return { data: null, error: { message: "release down" } };
+        if (state.releaseResult === false) return { data: false, error: null };
+        return { data: true, error: null };
+      }
+      if (fn !== "claim_clinic_sheet_poll") {
+        return { data: null, error: { message: `unexpected rpc ${fn}` } };
+      }
+      if (state.gateMode === "throw") throw new Error("claim exploded");
+      if (state.gateMode === "throw-string") throw "claim exploded";
+      if (state.gateMode === "error") return { data: null, error: { message: "claim down" } };
+      if (state.gateMode === "empty") return { data: null, error: null };
+      if (state.gateMode === "array") return { data: [], error: null };
+      if (state.gateMode === "bad-claimed") return { data: { claimed: "yes" }, error: null };
+      if (state.gateMode === "no-token") return { data: { claimed: true }, error: null };
+      if (state.gateMode === "empty-token") return { data: { claimed: true, token: "" }, error: null };
+      if (state.gateMode === "numeric-token") return { data: { claimed: true, token: 4 }, error: null };
+      if (state.gateMode === "skip") {
+        return {
+          data: { claimed: false, skip_reason: state.gateSkipReason, tab_titles: state.gateTabTitles },
+          error: null
+        };
+      }
+      return {
+        data: { claimed: true, token: state.gateToken, tab_titles: state.gateTabTitles },
+        error: null
+      };
     }
   };
 }
@@ -161,6 +233,15 @@ function state(partial: Partial<DbState> = {}): DbState {
     lookupIgnoresSeen: false,
     seen: new Set(),
     deletedBaseline: false,
+    gateMode: "ok",
+    gateToken: "lease-1",
+    gateTabTitles: {},
+    gateSkipReason: "overlap",
+    gateWrites: [],
+    backoffWriteError: false,
+    tabWriteError: false,
+    releaseResult: true,
+    releaseCalls: [],
     ...partial
   };
 }
@@ -171,6 +252,7 @@ describe("pollClinicSheets", () => {
     vi.mocked(clinicSheetsKeyFromEnv).mockImplementation((raw) =>
       raw ? { client_email: "c@x", private_key: "k", project_id: "p" } : null
     );
+    vi.mocked(clinicSheetsAccessToken).mockResolvedValue({ ok: true, token: "shared-token" });
     vi.mocked(recordSystemLog).mockResolvedValue(undefined);
     vi.mocked(recordFailure).mockResolvedValue("warn");
     vi.mocked(processWebhookFlowEvent).mockResolvedValue({
@@ -773,6 +855,483 @@ describe("pollClinicSheets", () => {
         event: "clinic_sheet_read_truncated",
         level: "warn",
         payload: expect.objectContaining({ tab_title: "Tab", clinic_name: "Eros Vitality" })
+      })
+    );
+  });
+
+  const OTHER: ClinicSheetTarget = {
+    spreadsheetId: "sheet-2",
+    sheetGid: 9,
+    clinicName: "Dane Functional Health",
+    require10Day: true
+  };
+
+  it("skips an overlapping tick without reading or logging", async () => {
+    const dbState = state({ gateMode: "skip", gateSkipReason: "overlap" });
+    const result = await pollClinicSheets({
+      keyJson: "key",
+      targets: [TARGET, OTHER],
+      db: makeDb(dbState) as never,
+      log: recordSystemLog
+    });
+    expect(result.skipped).toBe("overlap");
+    expect(result.failed).toBe(0);
+    expect(result.enqueued).toBe(0);
+    expect(readClinicSheetTab).not.toHaveBeenCalled();
+    expect(clinicSheetsAccessToken).not.toHaveBeenCalled();
+    expect(recordSystemLog).not.toHaveBeenCalled();
+    expect(recordFailure).not.toHaveBeenCalled();
+    expect(dbState.releaseCalls).toEqual([]);
+  });
+
+  it("skips a backoff window, including an unexpected skip reason, without reading", async () => {
+    const backoff = state({ gateMode: "skip", gateSkipReason: "backoff" });
+    const paused = await pollClinicSheets({
+      keyJson: "key",
+      targets: [TARGET],
+      db: makeDb(backoff) as never,
+      log: recordSystemLog
+    });
+    expect(paused.skipped).toBe("backoff");
+    expect(readClinicSheetTab).not.toHaveBeenCalled();
+
+    vi.mocked(readClinicSheetTab).mockClear();
+    const other = state({ gateMode: "skip", gateSkipReason: "mystery" });
+    const skipped = await pollClinicSheets({
+      keyJson: "key",
+      targets: [TARGET],
+      db: makeDb(other) as never,
+      log: recordSystemLog
+    });
+    expect(skipped.skipped).toBe("overlap");
+    expect(readClinicSheetTab).not.toHaveBeenCalled();
+  });
+
+  it("logs a claim failure and does not read", async () => {
+    const modes = ["error", "empty", "array", "bad-claimed", "no-token", "empty-token", "numeric-token"] as const;
+    for (const gateMode of modes) {
+      vi.mocked(recordSystemLog).mockClear();
+      vi.mocked(readClinicSheetTab).mockClear();
+      const result = await pollClinicSheets({
+        keyJson: "key",
+        targets: [TARGET],
+        db: makeDb(state({ gateMode })) as never,
+        log: recordSystemLog
+      });
+      expect(result.failed).toBe(1);
+      expect(result.skipped).toBeNull();
+      expect(readClinicSheetTab).not.toHaveBeenCalled();
+      expect(recordSystemLog).toHaveBeenCalledWith(
+        expect.objectContaining({ event: "clinic_sheet_poll_claim_failed", level: "error" })
+      );
+    }
+
+    const thrown = await pollClinicSheets({
+      keyJson: "key",
+      targets: [TARGET],
+      db: makeDb(state({ gateMode: "throw" })) as never,
+      log: recordSystemLog
+    });
+    expect(thrown.failed).toBe(1);
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "clinic_sheet_poll_claim_failed",
+        payload: expect.objectContaining({ detail: "claim exploded" })
+      })
+    );
+
+    const thrownString = await pollClinicSheets({
+      keyJson: "key",
+      targets: [TARGET],
+      db: makeDb(state({ gateMode: "throw-string" })) as never,
+      log: recordSystemLog
+    });
+    expect(thrownString.failed).toBe(1);
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        payload: expect.objectContaining({ detail: "claim exploded" })
+      })
+    );
+  });
+
+  it("mints one access token and passes it to every sheet, reusing the cache across polls", async () => {
+    vi.mocked(readClinicSheetTab).mockResolvedValue({
+      ok: true,
+      truncated: false,
+      grid: { title: "Tab", values: GRID }
+    });
+    const dbState = state({ baseline: true, ready: true });
+    await pollClinicSheets({
+      keyJson: "key",
+      targets: [TARGET, OTHER],
+      db: makeDb(dbState) as never,
+      log: recordSystemLog,
+      enqueue: processWebhookFlowEvent
+    });
+    expect(clinicSheetsAccessToken).toHaveBeenCalledTimes(1);
+    const cache = vi.mocked(clinicSheetsAccessToken).mock.calls[0][0].cache;
+    expect(readClinicSheetTab).toHaveBeenCalledTimes(2);
+    expect(readClinicSheetTab).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ token: "shared-token", spreadsheetId: "sheet-1" })
+    );
+    expect(readClinicSheetTab).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ token: "shared-token", spreadsheetId: "sheet-2" })
+    );
+    expect(dbState.releaseCalls).toEqual(["lease-1"]);
+
+    vi.mocked(clinicSheetsAccessToken).mockClear();
+    await pollClinicSheets({
+      keyJson: "key",
+      targets: [TARGET],
+      db: makeDb(state({ baseline: true, ready: true, seen: dbState.seen })) as never,
+      log: recordSystemLog
+    });
+    expect(vi.mocked(clinicSheetsAccessToken).mock.calls[0][0].cache).toBe(cache);
+  });
+
+  it("reads a remembered tab title and does not rewrite it when it is unchanged", async () => {
+    vi.mocked(readClinicSheetTab).mockResolvedValue({
+      ok: true,
+      truncated: false,
+      grid: { title: "Remembered", values: GRID }
+    });
+    const dbState = state({
+      baseline: true,
+      ready: true,
+      gateTabTitles: { "sheet-1:7": "Remembered", ignore: 4, blank: "  " }
+    });
+    await pollClinicSheets({
+      keyJson: "key",
+      targets: [TARGET],
+      db: makeDb(dbState) as never,
+      log: recordSystemLog,
+      enqueue: processWebhookFlowEvent
+    });
+    expect(readClinicSheetTab).toHaveBeenCalledWith(
+      expect.objectContaining({ knownTitle: "Remembered" })
+    );
+    expect(dbState.gateWrites.some((patch) => "tab_titles" in patch)).toBe(false);
+  });
+
+  it("ignores a tab cache that is not a map of titles", async () => {
+    vi.mocked(readClinicSheetTab).mockResolvedValue({
+      ok: false,
+      status: 403,
+      detail: "permission",
+      stage: "metadata"
+    });
+    for (const gateTabTitles of [null, [], "nope", 1, { "sheet-1:7": "" }]) {
+      vi.mocked(readClinicSheetTab).mockClear();
+      await pollClinicSheets({
+        keyJson: "key",
+        targets: [TARGET],
+        db: makeDb(state({ gateTabTitles })) as never,
+        log: recordSystemLog
+      });
+      expect(vi.mocked(readClinicSheetTab).mock.calls[0][0].knownTitle).toBeUndefined();
+    }
+  });
+
+  it("remembers a new tab title and writes an info heartbeat with row counts", async () => {
+    vi.mocked(readClinicSheetTab).mockResolvedValue({
+      ok: true,
+      truncated: false,
+      grid: { title: "Fresh", values: GRID }
+    });
+    const dbState = state({ baseline: true, ready: true });
+    const result = await pollClinicSheets({
+      keyJson: "key",
+      targets: [TARGET],
+      db: makeDb(dbState) as never,
+      log: recordSystemLog,
+      enqueue: processWebhookFlowEvent
+    });
+    expect(result.skipped).toBeNull();
+    expect(result.enqueued).toBe(1);
+    expect(dbState.gateWrites).toContainEqual({ tab_titles: { "sheet-1:7": "Fresh" } });
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "clinic_sheet_poll_ok",
+        level: "info",
+        message: "Clinic sheet poll read 1 sheets and enqueued 1",
+        payload: expect.objectContaining({
+          enqueued: 1,
+          failed: 0,
+          clinics: [{ clinic_name: "Eros Vitality", rows: 1, tab: "Fresh" }]
+        })
+      })
+    );
+  });
+
+  it("warns when the tab title cannot be stored and still heartbeats", async () => {
+    vi.mocked(readClinicSheetTab).mockResolvedValue({
+      ok: true,
+      truncated: false,
+      grid: { title: "Fresh", values: GRID }
+    });
+    const result = await pollClinicSheets({
+      keyJson: "key",
+      targets: [TARGET],
+      db: makeDb(state({ baseline: true, ready: true, tabWriteError: true })) as never,
+      log: recordSystemLog,
+      enqueue: processWebhookFlowEvent
+    });
+    expect(result.enqueued).toBe(1);
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({ event: "clinic_sheet_tab_cache_failed", level: "warn" })
+    );
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({ event: "clinic_sheet_poll_ok", level: "info" })
+    );
+  });
+
+  it("stores a 429 not-before at least 60 seconds out and does not read the remaining sheets", async () => {
+    const nowMs = 1_700_000_000_000;
+    vi.mocked(readClinicSheetTab).mockResolvedValue({
+      ok: false,
+      status: 429,
+      detail: "quota",
+      stage: "values"
+    });
+    const dbState = state();
+    const before = Date.now();
+    const result = await pollClinicSheets({
+      keyJson: "key",
+      targets: [TARGET, OTHER],
+      db: makeDb(dbState) as never,
+      log: recordSystemLog,
+      nowMs,
+      backoffJitterMs: () => 1234
+    });
+    const after = Date.now();
+    expect(result.failed).toBe(1);
+    expect(result.skipped).toBeNull();
+    expect(readClinicSheetTab).toHaveBeenCalledTimes(1);
+    expect(dbState.gateWrites).toContainEqual({
+      not_before: new Date(nowMs + 60_000 + 1234).toISOString()
+    });
+    expect(dbState.releaseCalls).toEqual(["lease-1"]);
+    expect(recordSystemLog).not.toHaveBeenCalledWith(
+      expect.objectContaining({ event: "clinic_sheet_poll_ok" })
+    );
+
+    const randomSpy = vi.spyOn(Math, "random").mockReturnValue(0.5);
+    const again = state();
+    await pollClinicSheets({
+      keyJson: "key",
+      targets: [TARGET],
+      db: makeDb(again) as never,
+      log: recordSystemLog
+    });
+    const written = again.gateWrites.find((patch) => "not_before" in patch);
+    const notBefore = Date.parse(String(written?.not_before));
+    expect(notBefore).toBeGreaterThanOrEqual(before + 60_000);
+    expect(notBefore).toBeLessThanOrEqual(after + 60_000 + 15_000);
+    randomSpy.mockRestore();
+  });
+
+  it("does not pause the poll for a 500, and heartbeats when another sheet was read", async () => {
+    vi.mocked(readClinicSheetTab)
+      .mockResolvedValueOnce({
+        ok: true,
+        truncated: false,
+        grid: { title: "Tab", values: GRID }
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 500,
+        detail: "down",
+        stage: "values"
+      });
+    const dbState = state({ baseline: true, ready: true });
+    const result = await pollClinicSheets({
+      keyJson: "key",
+      targets: [TARGET, OTHER],
+      db: makeDb(dbState) as never,
+      log: recordSystemLog,
+      enqueue: processWebhookFlowEvent
+    });
+    expect(result.failed).toBe(1);
+    expect(result.enqueued).toBe(1);
+    expect(dbState.gateWrites.some((patch) => "not_before" in patch)).toBe(false);
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "clinic_sheet_poll_ok",
+        payload: expect.objectContaining({
+          failed: 1,
+          clinics: [{ clinic_name: "Eros Vitality", rows: 1, tab: "Tab" }]
+        })
+      })
+    );
+  });
+
+  it("pauses when the shared token is rate limited and still releases the lease", async () => {
+    vi.mocked(clinicSheetsAccessToken).mockResolvedValue({
+      ok: false,
+      status: 429,
+      detail: "quota",
+      stage: "token"
+    });
+    const dbState = state();
+    const result = await pollClinicSheets({
+      keyJson: "key",
+      targets: [TARGET, OTHER],
+      db: makeDb(dbState) as never,
+      log: recordSystemLog,
+      nowMs: 1_700_000_000_000,
+      backoffJitterMs: () => 0
+    });
+    expect(result.failed).toBe(1);
+    expect(readClinicSheetTab).not.toHaveBeenCalled();
+    expect(dbState.gateWrites).toContainEqual({
+      not_before: new Date(1_700_000_000_000 + 60_000).toISOString()
+    });
+    expect(dbState.releaseCalls).toEqual(["lease-1"]);
+    expect(recordFailure).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: "Clinic sheet read failed. Google Sheets rate limited the robot.",
+        payload: expect.objectContaining({ stage: "token", status: 429 })
+      }),
+      undefined,
+      expect.anything()
+    );
+  });
+
+  it("does not pause when the token exchange fails for another reason", async () => {
+    vi.mocked(clinicSheetsAccessToken).mockResolvedValue({
+      ok: false,
+      status: 500,
+      detail: "token down",
+      stage: "token"
+    });
+    const dbState = state();
+    const result = await pollClinicSheets({
+      keyJson: "key",
+      targets: [TARGET],
+      db: makeDb(dbState) as never,
+      log: recordSystemLog
+    });
+    expect(result.failed).toBe(1);
+    expect(readClinicSheetTab).not.toHaveBeenCalled();
+    expect(dbState.gateWrites).toEqual([]);
+    expect(recordFailure).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message:
+          "Clinic sheet read failed. Google Sheets returned HTTP 500 on the token request after retries."
+      }),
+      undefined,
+      expect.anything()
+    );
+  });
+
+  it("logs when the rate-limit pause cannot be stored", async () => {
+    vi.mocked(readClinicSheetTab).mockResolvedValue({
+      ok: false,
+      status: 429,
+      detail: "quota",
+      stage: "values"
+    });
+    const result = await pollClinicSheets({
+      keyJson: "key",
+      targets: [TARGET, OTHER],
+      db: makeDb(state({ backoffWriteError: true })) as never,
+      log: recordSystemLog,
+      backoffJitterMs: () => 0,
+      nowMs: 1_700_000_000_000
+    });
+    expect(result.failed).toBe(1);
+    expect(readClinicSheetTab).toHaveBeenCalledTimes(1);
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "clinic_sheet_backoff_failed",
+        level: "error",
+        payload: expect.objectContaining({ detail: "gate write failed" })
+      })
+    );
+  });
+
+  it("releases the lease when a read throws", async () => {
+    vi.mocked(readClinicSheetTab).mockRejectedValue(new Error("boom"));
+    const dbState = state();
+    await expect(
+      pollClinicSheets({
+        keyJson: "key",
+        targets: [TARGET],
+        db: makeDb(dbState) as never,
+        log: recordSystemLog
+      })
+    ).rejects.toThrow("boom");
+    expect(dbState.releaseCalls).toEqual(["lease-1"]);
+  });
+
+  it("warns when the lease release fails and still returns the poll result", async () => {
+    vi.mocked(readClinicSheetTab).mockResolvedValue({
+      ok: true,
+      truncated: false,
+      grid: { title: "Tab", values: GRID }
+    });
+    const errored = state({ baseline: true, ready: true, releaseResult: "error" });
+    const result = await pollClinicSheets({
+      keyJson: "key",
+      targets: [TARGET],
+      db: makeDb(errored) as never,
+      log: recordSystemLog,
+      enqueue: processWebhookFlowEvent
+    });
+    expect(result.enqueued).toBe(1);
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "clinic_sheet_poll_release_failed",
+        level: "warn",
+        payload: expect.objectContaining({ detail: "release down" })
+      })
+    );
+
+    vi.mocked(recordSystemLog).mockClear();
+    const mismatched = state({ baseline: true, ready: true, releaseResult: false });
+    await pollClinicSheets({
+      keyJson: "key",
+      targets: [TARGET],
+      db: makeDb(mismatched) as never,
+      log: recordSystemLog,
+      enqueue: processWebhookFlowEvent
+    });
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "clinic_sheet_poll_release_failed",
+        payload: expect.objectContaining({ detail: "token did not match" })
+      })
+    );
+
+    vi.mocked(recordSystemLog).mockClear();
+    const thrown = state({ baseline: true, ready: true, releaseResult: "throw" });
+    await pollClinicSheets({
+      keyJson: "key",
+      targets: [TARGET],
+      db: makeDb(thrown) as never,
+      log: recordSystemLog,
+      enqueue: processWebhookFlowEvent
+    });
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        payload: expect.objectContaining({ detail: "release exploded" })
+      })
+    );
+
+    vi.mocked(recordSystemLog).mockClear();
+    const thrownString = state({ baseline: true, ready: true, releaseResult: "throw-string" });
+    await pollClinicSheets({
+      keyJson: "key",
+      targets: [TARGET],
+      db: makeDb(thrownString) as never,
+      log: recordSystemLog,
+      enqueue: processWebhookFlowEvent
+    });
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        payload: expect.objectContaining({ detail: "release exploded" })
       })
     );
   });
