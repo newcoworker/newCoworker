@@ -105,7 +105,8 @@ describe("clinic sheet poll gate (lease, gap, backoff)", () => {
     expect(await release(first.token ?? "")).toBe(true);
     const released = await gate();
     expect(new Date(released.locked_until ?? 0).getTime()).toBeLessThanOrEqual(Date.now() + 2_000);
-    expect(released.started_at).toBe(aged);
+    // The driver returns the same instant with a numeric offset, not the Z form we wrote.
+    expect(Date.parse(released.started_at ?? "")).toBe(Date.parse(aged));
 
     const tooSoon = await claim();
     expect(tooSoon).toMatchObject({ claimed: false, skip_reason: "overlap" });
@@ -153,12 +154,14 @@ describe("clinic sheet poll gate (lease, gap, backoff)", () => {
     const both = await claim();
     expect(both).toMatchObject({ claimed: false, skip_reason: "backoff" });
 
+    // not_before is past, and the lease is older than the 45 second gap, so the next claim can win.
+    const aged = new Date(Date.now() - 10 * 60_000).toISOString();
     const { error: resumeErr } = await db
       .from("clinic_sheet_poll_gate")
       .update({
         not_before: open,
-        started_at: open,
-        locked_until: open
+        started_at: aged,
+        locked_until: aged
       })
       .eq("id", 1);
     if (resumeErr) throw new Error(resumeErr.message);
