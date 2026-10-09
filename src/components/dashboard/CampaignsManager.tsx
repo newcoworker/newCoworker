@@ -306,7 +306,7 @@ export function CampaignsManager({
                     {c.recipients_sent}/{c.recipients_total} sent
                     {c.recipients_failed > 0 ? ` · ${c.recipients_failed} failed` : ""}
                     {c.recipients_skipped > 0 ? ` · ${c.recipients_skipped} unsubscribed` : ""}
-                    {` · ${c.recipients_opened} opened · ${c.recipients_clicked} clicked`}
+                    {` · ${c.recipients_opened} opened (approx.) · ${c.recipients_clicked} clicked`}
                   </span>
                 )}
                 <span className="basis-full text-[11px] text-parchment/40">
