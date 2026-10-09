@@ -26,6 +26,11 @@ import {
   type LateReplyMessage,
   type LateReplyWatchResult
 } from "@/lib/client/chat-late-reply";
+import {
+  chatDraftsFromJobPayload,
+  shouldWatchChatJob,
+  type ClientChatDraft
+} from "@/lib/dashboard-chat/chat-job-client";
 import { getSupabaseBrowserClient } from "@/lib/supabase/browser";
 
 type ChatRole = "user" | "assistant" | "system";
@@ -66,10 +71,12 @@ type ChatPostResponse = {
   messages: ChatMessage[];
   /**
    * "inline": the reply was generated on the platform and is already in
-   * `messages` (plus any creation drafts). "worker"/absent: a job was
-   * enqueued to the VPS worker, watch `jobId` for the reply.
+   * `messages` (plus any creation drafts). "worker": a job was enqueued
+   * to the VPS worker. "background": the platform turn was still running
+   * when the response had to return, and is finishing in after(). Both
+   * of those watch `jobId` for the reply.
    */
-  mode?: "inline" | "worker";
+  mode?: "inline" | "worker" | "background";
   jobId?: string;
   assistantMessageId?: number;
   drafts?: ChatDraft[];
@@ -86,6 +93,8 @@ type ChatJobStatusResponse = {
   createdAt: string;
   startedAt: string | null;
   completedAt: string | null;
+  /** Present when a detached inline turn produced creation drafts. */
+  drafts?: unknown;
 };
 
 type ThreadSummary = {
@@ -321,7 +330,7 @@ export function useDashboardChatTransport(businessId: string) {
   // so the caller doesn't need to know which path won, they just
   // refresh the message list.
   type SettleOutcome =
-    | { ok: true; via: "realtime" | "poll" }
+    | { ok: true; via: "realtime" | "poll"; drafts: ClientChatDraft[] }
     | { ok: false; reason: string };
 
   // Open a Realtime channel scoped to this thread and resolve when
@@ -430,7 +439,11 @@ export function useDashboardChatTransport(businessId: string) {
                 insertedMessageId !== undefined &&
                 String(job.assistantMessageId) === String(insertedMessageId)
               ) {
-                finish({ ok: true, via: "realtime" });
+                finish({
+                  ok: true,
+                  via: "realtime",
+                  drafts: chatDraftsFromJobPayload(job.drafts)
+                });
                 return;
               }
               if (job.status === "done") {
@@ -537,7 +550,7 @@ export function useDashboardChatTransport(businessId: string) {
       }
 
       if (job.status === "done") {
-        return { ok: true, via: "poll" };
+        return { ok: true, via: "poll", drafts: chatDraftsFromJobPayload(job.drafts) };
       }
       if (job.status === "error") {
         return { ok: false, reason: friendlyErrorMessage(job.errorCode) };
@@ -635,6 +648,10 @@ export function useDashboardChatTransport(businessId: string) {
       if (abortRef.current === controller) abortRef.current = null;
       return;
     }
+
+    // Creation drafts ride on the job, not the message row. Apply them
+    // before the message refresh so a slow GET cannot drop the card.
+    setDrafts(result.drafts);
 
     // Worker reported done. Refresh the canonical message list for
     // OUR specific thread (threadId), not whatever thread the route
@@ -1112,8 +1129,10 @@ export function useDashboardChatTransport(businessId: string) {
     void fetchThreads();
 
     // Inline turns already carry the assistant reply (and any creation
-    // drafts) in the response, nothing to watch.
-    if (post.mode === "inline" || !post.jobId) {
+    // drafts) in the response, nothing to watch. Worker jobs and
+    // detached platform turns both come back with a job id.
+    const watchedJobId = post.jobId;
+    if (!watchedJobId || !shouldWatchChatJob(post.mode, watchedJobId)) {
       setDrafts(post.drafts ?? []);
       setSending(false);
       if (abortRef.current === controller) abortRef.current = null;
@@ -1123,7 +1142,7 @@ export function useDashboardChatTransport(businessId: string) {
     // Worker-fallback turns: wait for the worker and render the reply.
     // watchJobUntilSettled owns the same Realtime+poll race that the
     // rehydrate paths (mount / thread-select with a pendingJob) attach.
-    await watchJobUntilSettled(post.jobId, post.threadId, controller);
+    await watchJobUntilSettled(watchedJobId, post.threadId, controller);
     return { ok: true, restoreInput: false };
   }
 
