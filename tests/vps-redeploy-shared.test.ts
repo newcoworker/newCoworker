@@ -7,11 +7,16 @@ vi.mock("@/lib/db/vps-ssh-keys", () => ({
   getActiveVpsSshKeyForBusiness: vi.fn()
 }));
 vi.mock("@/lib/hostinger/client", () => ({ HostingerClient: vi.fn() }));
-vi.mock("@/lib/vps/vps-service-redeploy", () => ({
-  redeployVpsService: vi.fn(),
-  deploymentCommitSha: vi.fn(() => "abc1234"),
-  VPS_SERVICES: {}
-}));
+vi.mock("@/lib/vps/vps-service-redeploy", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("@/lib/vps/vps-service-redeploy")>();
+  return {
+    ...actual,
+    redeployVpsService: vi.fn(),
+    deploymentCommitSha: vi.fn(() => "abc1234"),
+    VPS_SERVICES: {} as typeof actual.VPS_SERVICES
+  };
+});
 vi.mock("@/lib/logger", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
 }));
@@ -25,6 +30,7 @@ import { logger } from "@/lib/logger";
 import {
   redeployVpsService,
   deploymentCommitSha,
+  ServiceSourcePackError,
   VPS_SERVICES,
   type VpsServiceSpec
 } from "@/lib/vps/vps-service-redeploy";
@@ -171,6 +177,38 @@ describe("handleServiceRedeploy", () => {
       {}
     )) as NextResponse;
     expect(res.status).toBe(404);
+  });
+
+  it("returns a clear error when packing the service source fails", async () => {
+    vi.mocked(redeployVpsService).mockRejectedValue(
+      new ServiceSourcePackError("voice-bridge", "spawn tar ENOENT")
+    );
+    const res = (await handleServiceRedeploy(
+      makeRequest({}),
+      ctx(),
+      SPEC,
+      {}
+    )) as NextResponse;
+    expect(res.status).toBe(500);
+    const json = await res.json();
+    expect(json.error.code).toBe("INTERNAL_SERVER_ERROR");
+    expect(json.error.message).toBe(
+      "failed to pack voice-bridge source: spawn tar ENOENT"
+    );
+  });
+
+  it("keeps an unexpected redeploy error generic", async () => {
+    vi.mocked(redeployVpsService).mockRejectedValue(new Error("ssh socket hang up"));
+    const res = (await handleServiceRedeploy(
+      makeRequest({}),
+      ctx(),
+      SPEC,
+      {}
+    )) as NextResponse;
+    expect(res.status).toBe(500);
+    const json = await res.json();
+    expect(json.error.message).toBe("An unexpected error occurred");
+    expect(json.error.message).not.toContain("failed to pack");
   });
 
   it("500s when redeploy fails", async () => {
