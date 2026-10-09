@@ -71,8 +71,13 @@ function toolNote(surface: SalesModeSurface, facts: SalesModeFacts): string {
     const pay = facts.isHq
       ? " send_signup_payment_link is only for someone who already finished the signup questionnaire and is asking how to pay. Otherwise put the signup page URL in your reply."
       : "";
+    const calendar =
+      facts.smsBooks && facts.bookingUrl
+        ? "send the public booking link from live facts and let them pick their own time. Do not book a slot yourself over text. "
+        : "calendar_find_slots and calendar_book_appointment only if live facts say booking is on for text. ";
     return (
-      "Tools on text: calendar_find_slots and calendar_book_appointment only if live facts say booking is on for text. " +
+      "Tools on text: " +
+      calendar +
       "notify_team is how you brief the team and how you record an opt-out. Put the internal summary in the message." +
       pay
     );
@@ -86,15 +91,28 @@ function toolNote(surface: SalesModeSurface, facts: SalesModeFacts): string {
   );
 }
 
+function bookingInstruction(
+  surface: SalesModeSurface,
+  books: boolean,
+  bookingUrl: string | null
+): string {
+  if (!books) {
+    return "Do not offer a time, a calendar link, or a booked appointment. Qualify them and hand off with notify_team.";
+  }
+  // Over text the lead picks the slot. A call still offers real openings.
+  if (surface === "sms" && bookingUrl) {
+    return "Send the public booking link and let them pick their own time. Do not offer a time or book a slot yourself over text.";
+  }
+  return "You may offer a time and book it with the calendar tools. A time is not booked until the book tool succeeds.";
+}
+
 function liveFacts(surface: SalesModeSurface, facts: SalesModeFacts): string {
   const books = surface === "sms" ? facts.smsBooks : facts.voiceBooks;
   const channel = surface === "sms" ? "text" : "phone";
   const lines = [
     "LIVE FACTS (these override the playbook when they disagree):",
     `Calendar booking on this ${channel} channel: ${books ? "ON" : "OFF"}.`,
-    books
-      ? "You may offer a time and book it with the calendar tools. A time is not booked until the book tool succeeds."
-      : "Do not offer a time, a calendar link, or a booked appointment. Qualify them and hand off with notify_team.",
+    bookingInstruction(surface, books, facts.bookingUrl),
     facts.bookingUrl && books
       ? `Public booking link: ${facts.bookingUrl}`
       : "Do not invent a booking link.",

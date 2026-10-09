@@ -27,6 +27,7 @@ function db(tables: Record<string, TableResult>, filters?: Array<{ table: string
           filters?.push({ table, column });
           return builder;
         },
+        order: () => builder,
         limit: () => Promise.resolve(result),
         maybeSingle: () => Promise.resolve(result)
       };
@@ -47,6 +48,7 @@ describe("loadSalesModeState", () => {
       { table: "business_configs", column: "business_id" },
       { table: "businesses", column: "id" },
       { table: "booking_pages", column: "business_id" },
+      { table: "booking_meeting_types", column: "business_id" },
       { table: "business_telnyx_settings", column: "business_id" },
       { table: "agent_tool_settings", column: "business_id" }
     ]);
@@ -201,6 +203,89 @@ describe("loadSalesModeState", () => {
     const state = await loadSalesModeState(OTHER, client as never);
     expect(state.enabled).toBe(false);
     expect(state.facts.businessName).toBe("this business");
+  });
+
+  it("points a menu page at the meeting listed first", async () => {
+    const client = db({
+      business_configs: {
+        data: { sales_mode_enabled: true, sales_playbook: "Stored playbook." },
+        error: null
+      },
+      booking_pages: {
+        data: { enabled: true, slug: HQ_SLUG, token: "tok" },
+        error: null
+      },
+      booking_meeting_types: {
+        data: [
+          {
+            slug: "support-call",
+            enabled: true,
+            hidden: false,
+            sort_order: 1,
+            created_at: "2026-01-01T00:00:00.000Z"
+          },
+          {
+            slug: "discovery-call",
+            enabled: true,
+            hidden: false,
+            sort_order: 0,
+            created_at: "2026-08-01T00:00:00.000Z"
+          },
+          {
+            slug: "white-glove",
+            enabled: true,
+            hidden: true,
+            sort_order: 2,
+            created_at: "2026-08-02T00:00:00.000Z"
+          }
+        ],
+        error: null
+      }
+    });
+    const state = await loadSalesModeState(HQ_BUSINESS_ID, client as never);
+    const link = siteUrl(`/book/${HQ_SLUG}/discovery-call`);
+    expect(state.facts.bookingUrl).toBe(link);
+    expect(state.playbook).toBe("Stored playbook.");
+    const sms = await loadSalesModePrompt(HQ_BUSINESS_ID, "sms", client as never);
+    const voice = await loadSalesModePrompt(HQ_BUSINESS_ID, "voice_inbound", client as never);
+    expect(sms).toContain(link);
+    expect(sms).toContain("let them pick their own time");
+    expect(sms).not.toContain("You may offer a time and book it with the calendar tools.");
+    expect(voice).toContain(link);
+    expect(voice).toContain("You may offer a time and book it with the calendar tools.");
+    expect(voice).not.toContain("pick their own time");
+  });
+
+  it("keeps the page URL when only one meeting is on the menu", async () => {
+    const client = db({
+      booking_pages: {
+        data: { enabled: true, slug: "scarfairy", token: "tok" },
+        error: null
+      },
+      booking_meeting_types: {
+        data: [
+          {
+            slug: "virtual-consultation",
+            enabled: true,
+            hidden: false,
+            sort_order: 0,
+            created_at: "2026-08-01T00:00:00.000Z"
+          }
+        ],
+        error: null
+      }
+    });
+    const state = await loadSalesModeState(OTHER, client as never);
+    expect(state.facts.bookingUrl).toBe(siteUrl("/book/scarfairy"));
+  });
+
+  it("throws when the meeting-type read fails", async () => {
+    const client = db({
+      booking_meeting_types: { data: null, error: { message: "meetings down" } }
+    });
+    await expect(loadSalesModeState(OTHER, client as never)).rejects.toThrow(
+      "sales-mode booking_meeting_types: meetings down"
+    );
   });
 
   it("throws when a read fails", async () => {

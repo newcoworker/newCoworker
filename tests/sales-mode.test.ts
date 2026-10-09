@@ -209,9 +209,12 @@ describe("prompt", () => {
     expect(text).toContain("outbound call");
     expect(text).toContain("Warm transfer: AVAILABLE");
     expect(text).toContain("Calendar booking on this phone channel: ON");
+    expect(text).toContain("You may offer a time and book it with the calendar tools.");
     expect(text).toContain(siteUrl("/book/example"));
+    expect(text).not.toContain("pick their own time");
     expect(text).not.toContain("PLAYBOOK:");
     expect(text).not.toContain("Website you may text");
+    expect(text).not.toContain("\u2014");
   });
 
   it("quotes only monthly prices on an HQ phone call", () => {
@@ -250,6 +253,54 @@ describe("prompt", () => {
     expect(text).toContain("Annual:");
     expect(text).toContain(siteUrl("/signup"));
     expect(text).toContain("Do not invent a booking link.");
+    expect(text).toContain("You may offer a time and book it with the calendar tools.");
+    expect(text).toContain(
+      "calendar_find_slots and calendar_book_appointment only if live facts say booking is on for text."
+    );
+  });
+
+  it("tells a text thread to send the booking link instead of offering times", () => {
+    const link = siteUrl(`/book/${HQ_SLUG}/discovery-call`);
+    const text = composeSalesModePrompt({
+      enabled: true,
+      playbook: "Play body.",
+      facts: facts({
+        smsBooks: true,
+        bookingUrl: link,
+        websiteUrl: null
+      }),
+      surface: "sms"
+    })!;
+    expect(text).toContain("Calendar booking on this text channel: ON.");
+    expect(text).toContain(
+      "Send the public booking link and let them pick their own time. Do not offer a time or book a slot yourself over text."
+    );
+    expect(text).toContain(`Public booking link: ${link}`);
+    expect(text).toContain(
+      "send the public booking link from live facts and let them pick their own time. Do not book a slot yourself over text."
+    );
+    expect(text).not.toContain("You may offer a time and book it with the calendar tools.");
+    expect(text).not.toContain("calendar_find_slots");
+    expect(text).not.toContain("\u2014");
+  });
+
+  it("keeps offering times on a call even when the link names a meeting", () => {
+    const link = siteUrl(`/book/${HQ_SLUG}/discovery-call`);
+    const text = composeSalesModePrompt({
+      enabled: true,
+      playbook: "Call body.",
+      facts: facts({
+        voiceBooks: true,
+        bookingUrl: link,
+        websiteUrl: null
+      }),
+      surface: "voice_inbound"
+    })!;
+    expect(text).toContain("You may offer a time and book it with the calendar tools.");
+    expect(text).toContain(`Public booking link: ${link}`);
+    expect(text).toContain("Book with calendar_find_slots, then calendar_book_appointment");
+    expect(text).not.toContain("pick their own time");
+    expect(text).not.toContain("\u2014");
   });
 
   it("omits the payment-link tool for a non-HQ text", () => {
