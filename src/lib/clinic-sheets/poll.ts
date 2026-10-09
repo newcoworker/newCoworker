@@ -494,7 +494,7 @@ async function rememberPhones(
 }
 
 /** "new" when this phone was not already on the sheet. */
-async function phoneAlreadySeen(
+export async function phoneAlreadySeen(
   db: Db,
   spreadsheetId: string,
   phoneE164: string
@@ -509,7 +509,7 @@ async function phoneAlreadySeen(
   return Boolean(data);
 }
 
-async function rememberPhone(
+export async function rememberPhone(
   db: Db,
   spreadsheetId: string,
   phoneE164: string

@@ -51,7 +51,20 @@ Two paths, and they must stay apart.
    first failed minute in a 15 minute window is a warning. A repeat is an
    error. A poll that read at least one sheet writes an info heartbeat
    (`clinic_sheet_poll_ok`) with row counts, so a quiet stretch is visible
-   without a system error.
+   without a system error. New rows are also pushed. Each of the three
+   spreadsheets runs `scripts/clinic-sheets/clinic-sheet-webhook.gs`
+   (Extensions > Apps Script, one bound project per file). An installable
+   onEdit trigger POSTs the edited row to `POST /api/webhooks/clinic-sheet-row`
+   with header `X-Clinic-Sheet-Secret`. The server compares that header to
+   env `CLINIC_SHEET_WEBHOOK_SECRET` in constant time and refuses every
+   request when the env var is unset. The spreadsheet id and tab gid must
+   match `src/lib/clinic-sheets/config.ts`. Parsing, the Dane `10-Day`
+   rule, the one-time phone ledger, and the baseline (no calls until the
+   first poll has marked the tab ready) are the same as the poll. The
+   minute poll stays up as the backup. Install: paste the script into
+   each spreadsheet, add script property `CLINIC_SHEET_WEBHOOK_SECRET`
+   with the same value as the server env, then run `setupTrigger` once.
+   The steps are at the top of the script.
 
 ## Flows
 
