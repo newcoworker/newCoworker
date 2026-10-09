@@ -82,6 +82,7 @@ const ROW_FIXTURE: DashboardChatJobRow = {
   stateless_input_messages: FAKE_STATELESS,
   rowboat_conversation_id: "rb-conv",
   rowboat_state: FAKE_STATE,
+  turn_lease_token: null,
   error_code: null,
   error_detail: null,
   result_drafts: null,
@@ -120,6 +121,7 @@ describe("insertChatJob", () => {
       rowboat_conversation_id: "rb-conv",
       rowboat_state: FAKE_STATE
     });
+    expect(c.insert.mock.calls[0][0]).not.toHaveProperty("turn_lease_token");
   });
 
   it("passes statelessInputMessages = null through to the row (fresh-thread case has no fallback)", async () => {
@@ -144,6 +146,31 @@ describe("insertChatJob", () => {
     expect(insertedPayload.stateless_input_messages).toBeNull();
     expect(insertedPayload.rowboat_conversation_id).toBeNull();
     expect(insertedPayload.rowboat_state).toBeNull();
+    expect(insertedPayload).not.toHaveProperty("turn_lease_token");
+  });
+
+  it("stores a turn lease token when the caller is holding the thread", async () => {
+    const c = chain();
+    c.single.mockResolvedValue({
+      data: { ...ROW_FIXTURE, turn_lease_token: "66666666-6666-4666-8666-666666666666" },
+      error: null
+    });
+    defaultClientSpy.mockReturnValue(makeDb(c));
+
+    await insertChatJob({
+      businessId: BIZ,
+      threadId: THREAD,
+      userMessageId: USER_MSG_ID,
+      inputMessages: FAKE_INPUT,
+      statelessInputMessages: null,
+      rowboatConversationId: null,
+      rowboatState: null,
+      turnLeaseToken: "66666666-6666-4666-8666-666666666666"
+    });
+
+    expect(c.insert.mock.calls[0][0].turn_lease_token).toBe(
+      "66666666-6666-4666-8666-666666666666"
+    );
   });
 
   it("throws when supabase returns an error, caller can rely on a thrown Error to surface as a 500", async () => {
@@ -377,6 +404,7 @@ describe("serializeChatJobStatus", () => {
     expect(out).not.toHaveProperty("attempts");
     expect(out).not.toHaveProperty("rowboat_conversation_id");
     expect(out).not.toHaveProperty("rowboat_state");
+    expect(out).not.toHaveProperty("turn_lease_token");
     expect(out).not.toHaveProperty("business_id");
   });
 

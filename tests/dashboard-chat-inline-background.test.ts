@@ -143,9 +143,10 @@ describe("raceInlineTurn", () => {
     expect(logger.warn).not.toHaveBeenCalled();
 
     await releaseBackgroundTurnLease(async () => false);
-    expect(logger.warn).toHaveBeenCalledWith(
+    expect(logger.info).toHaveBeenCalledWith(
       "dashboard chat: background turn lease was already released"
     );
+    expect(logger.warn).not.toHaveBeenCalled();
 
     await releaseBackgroundTurnLease(async () => {
       throw new Error("db down");
