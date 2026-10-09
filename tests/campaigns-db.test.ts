@@ -25,6 +25,7 @@ import {
   markRecipient,
   patchEmailCampaign,
   skipAllPendingRecipients,
+  stampRecipientProviderMessageId,
   transitionEmailCampaign,
   listCampaignAudienceBoards
 } from "@/lib/campaigns/db";
@@ -178,6 +179,9 @@ describe("default-client paths", () => {
     ]);
     await markRecipient("r1", "sent", null);
     await claimRecipient("r1");
+    const stampChain = chain({ data: [{ id: "r1" }], error: null });
+    defaultClientSpy.mockReturnValue(makeDb(stampChain));
+    await stampRecipientProviderMessageId("r1", "re_msg_1");
     await countRecipientsByStatus(CAMPAIGN, "sent");
     await deletePendingRecipients(CAMPAIGN);
     await patchEmailCampaign(BIZ, CAMPAIGN, { subject: "t" });
@@ -289,6 +293,33 @@ describe("recipients", () => {
     await expect(
       skipAllPendingRecipients(CAMPAIGN, "x", makeDb(chain({ error: { message: "sp" } })))
     ).rejects.toThrow(/sp/);
+  });
+
+  it("stamps the Resend message id and refuses a write that matches no row", async () => {
+    const stamped = chain({ data: [{ id: "r1" }], error: null });
+    await stampRecipientProviderMessageId("r1", "re_msg_1", makeDb(stamped));
+    expect(stamped.update).toHaveBeenCalledWith({ provider_message_id: "re_msg_1" });
+    expect(stamped.eq).toHaveBeenCalledWith("id", "r1");
+    expect(stamped.select).toHaveBeenCalledWith("id");
+
+    await expect(
+      stampRecipientProviderMessageId(
+        "r1",
+        "re_msg_1",
+        makeDb(chain({ error: { message: "stamp" } }))
+      )
+    ).rejects.toThrow(/stamp/);
+
+    await expect(
+      stampRecipientProviderMessageId("missing", "re_msg_1", makeDb(chain({ data: [], error: null })))
+    ).rejects.toThrow(/no row/);
+    await expect(
+      stampRecipientProviderMessageId(
+        "missing",
+        "re_msg_1",
+        makeDb(chain({ data: null, error: null }))
+      )
+    ).rejects.toThrow(/no row/);
   });
 });
 

@@ -13,7 +13,8 @@
  *      via Resend, FROM the tenant's AI mailbox address, with the RFC 8058
  *      one-click unsubscribe headers + footer pointing at the per-contact
  *      marketing unsubscribe URL. Reply-To is the owner's email so replies
- *      reach a human.
+ *      reach a human. The Resend message id is stamped on the recipient
+ *      row so a later open or click can find it.
  *   3. A campaign with no pending recipients left completes to `sent`.
  *
  * Compliance is structural: suppressed contacts are never snapshotted, and
@@ -44,6 +45,7 @@ import {
   listSendingCampaigns,
   markRecipient,
   patchEmailCampaign,
+  stampRecipientProviderMessageId,
   skipAllPendingRecipients,
   transitionEmailCampaign,
   type CampaignRecipientRow,
@@ -384,13 +386,34 @@ export async function processCampaignSweep(
             // mailbox From), never show the platform team signature here.
             platformSignature: false
           });
-          await sendEmail(apiKey, recipient.email, campaign.subject, {
+          const providerMessageId = await sendEmail(apiKey, recipient.email, campaign.subject, {
             text: campaign.body_md,
             html,
             from,
             unsubscribeUrl,
             ...(replyTo ? { replyTo } : {})
           });
+          // The mail is already accepted. A missing id, or a stamp that
+          // fails, must not downgrade the recipient to failed: that would
+          // count a delivered send as a failure and never retry it (failed
+          // is terminal). Log the miss so the id can be backfilled.
+          if (providerMessageId) {
+            try {
+              await stampRecipientProviderMessageId(recipient.id, providerMessageId, db);
+            } catch (stampErr) {
+              const stampMessage = stampErr instanceof Error ? stampErr.message : String(stampErr);
+              result.errors.push({
+                campaignId: campaign.id,
+                message: `recipient ${recipient.id} sent but provider message id was not saved: ${stampMessage}`
+              });
+              logger.warn("email-campaign-sweep: provider message id stamp failed", {
+                campaignId: campaign.id,
+                recipientId: recipient.id,
+                providerMessageId,
+                error: stampMessage
+              });
+            }
+          }
           result.sent += 1;
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
