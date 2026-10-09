@@ -14,6 +14,9 @@
  *   * Existing contact (primary number OR merged-away alias) → update, but
  *     only with non-empty cells, a blank cell means "leave as is", never
  *     "clear". A CSV name is a deliberate label (name_source='manual').
+ *   * A `tags` column (comma-separated, the same shape the export writes)
+ *     is merged in: new tags are added, tags already on the contact stay,
+ *     and nothing is removed. Each newly added tag fires `tag_changed`.
  *   * New phone whose EMAIL matches exactly ONE existing customer profile →
  *     the same person's second number (CustomerLinker-style email
  *     cross-conflict resolution): the existing profile is updated and the
@@ -34,6 +37,7 @@ import { normalizeContactNumber } from "@/lib/telnyx/format";
 import {
   CONTACT_TYPES,
   SMS_REPLY_MODES,
+  normalizeContactTags,
   type ContactType,
   type CustomerMemoryRow,
   type SmsReplyMode
@@ -134,16 +138,17 @@ export async function exportContactsCsv(
  */
 export function contactsCsvTemplate(): string {
   return serializeCsv([
-    ["phone", "name", "type", "email", "sms_reply_mode", "pinned_notes"],
+    ["phone", "name", "type", "email", "sms_reply_mode", "pinned_notes", "tags"],
     [
       "+16025551234",
       "Jane Doe",
       "customer",
       "jane@example.com",
       "auto",
-      "Prefers texts over calls"
+      "Prefers texts over calls",
+      "Member, VIP"
     ],
-    ["", "Sam Okoye", "customer", "sam@example.com", "auto", "Email only, no number yet"]
+    ["", "Sam Okoye", "customer", "sam@example.com", "auto", "Email only, no number yet", ""]
   ]);
 }
 
@@ -195,6 +200,10 @@ export async function importContactsCsv(
     const type = (row.type ?? "").trim().toLowerCase();
     const replyMode = (row.sms_reply_mode ?? "").trim().toLowerCase();
     const pinned = (row.pinned_notes ?? "").trim();
+    // Absent column, or a blank cell: leave the contact's tags alone.
+    // Present and non-blank: merge these tags in (never remove).
+    const tagCell = parsed.headers.includes("tags") ? row.tags : "";
+    const importedTags = tagCell ? normalizeContactTags(tagCell.split(",")) : [];
 
     // Address validation runs FIRST because the address can be the row's
     // identity, not just one of its fields.
@@ -272,10 +281,29 @@ export async function importContactsCsv(
           email: rowEmail || null,
           ...(type ? { type: type as ContactType } : {}),
           ...(replyMode ? { sms_reply_mode: replyMode as SmsReplyMode } : {}),
-          pinned_md: pinned || null
+          pinned_md: pinned || null,
+          ...(importedTags.length > 0 ? { tags: importedTags } : {})
         },
-        declaredType: type
+        declaredType: type,
+        ...(importedTags.length > 0 ? { readColumns: ["tags"] as const } : {})
       });
+
+      const beforeTags = Array.isArray(result.before?.tags)
+        ? (result.before.tags as string[])
+        : [];
+      const mergedTags = normalizeContactTags([...beforeTags, ...importedTags]);
+      const beforeLower = new Set(normalizeContactTags(beforeTags).map((t) => t.toLowerCase()));
+      const addedTags = mergedTags.filter((t) => !beforeLower.has(t.toLowerCase()));
+      // A plain insert already stored the tags. An update, or a create that
+      // landed on an existing profile, merges them in afterwards.
+      const tagsAlreadyInserted = result.kind === "created" && result.via === "insert";
+      if (!tagsAlreadyInserted && addedTags.length > 0 && result.contactId) {
+        const { error: tagErr } = await db
+          .from("contacts")
+          .update({ tags: mergedTags, updated_at: new Date().toISOString() })
+          .eq("id", result.contactId);
+        if (tagErr) throw new Error(`tag update: ${tagErr.message}`);
+      }
 
       if (result.kind === "created") {
         summary.created += 1;
@@ -285,17 +313,30 @@ export async function importContactsCsv(
         // trigger failure never fails the row. Timestamped like the
         // dashboard add: a re-imported number after a delete is a NEW
         // creation and must refire.
+        const createdTags = tagsAlreadyInserted ? importedTags : mergedTags;
         await fireContactEvent(businessId, {
           kind: "contact_created",
           contact: {
             e164: phone,
             ...(name ? { name } : {}),
-            ...(rowEmail ? { email: rowEmail } : {})
+            ...(rowEmail ? { email: rowEmail } : {}),
+            ...(createdTags.length > 0 ? { tags: createdTags } : {})
           },
           dedupeKey: `ce:created:${phone}:${Date.now()}`
         });
       } else {
         summary.updated += 1;
+        // tag_changed per newly added tag, the dashboard tag-edit
+        // convention, so a flow watching one of these tags runs.
+        for (const tag of addedTags) {
+          await fireContactEvent(businessId, {
+            kind: "tag_changed",
+            contact: { e164: phone, tags: mergedTags },
+            tag,
+            change: "added",
+            dedupeKey: `ce:tag:${phone}:${tag.toLowerCase()}:added:${Date.now()}`
+          });
+        }
       }
     } catch (e) {
       summary.errors.push({

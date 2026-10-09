@@ -194,7 +194,8 @@ describe("contactsCsvTemplate", () => {
       "type",
       "email",
       "sms_reply_mode",
-      "pinned_notes"
+      "pinned_notes",
+      "tags"
     ]);
     expect(parsed.rows).toHaveLength(2);
     expect(parsed.rows[0].phone).toBe("+16025551234");
@@ -751,6 +752,104 @@ describe("importContactsCsv", () => {
     ]);
     const summary = await importContactsCsv(BIZ, "phone\n+16025551234", db);
     expect(summary.errors).toEqual([{ row: 2, message: "Unexpected error" }]);
+  });
+
+  it("stores tags on a new contact", async () => {
+    const { db, log } = makeDb([
+      { data: null, error: null },
+      { data: [], error: null },
+      { data: null, error: null }
+    ]);
+    const summary = await importContactsCsv(
+      BIZ,
+      "phone,name,email,tags\n+16025551234,Jane,jane@example.com,\"Member, VIP\"",
+      db
+    );
+    expect(summary).toMatchObject({ created: 1, updated: 0, skipped: 0 });
+    const insert = log[2].calls.find((c) => c.name === "insert");
+    expect(insert?.args[0]).toMatchObject({ tags: ["Member", "VIP"] });
+    expect(fireContactEvent).toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({
+        kind: "contact_created",
+        contact: expect.objectContaining({ tags: ["Member", "VIP"] })
+      })
+    );
+  });
+
+  it("merges new tags onto an existing contact and fires tag_changed", async () => {
+    const { db, log } = makeDb([
+      { data: { id: "c1", tags: ["VIP"] }, error: null },
+      { data: null, error: null },
+      { data: null, error: null }
+    ]);
+    const summary = await importContactsCsv(BIZ, "phone,tags\n+16025551234,Member", db);
+    expect(summary).toMatchObject({ created: 0, updated: 1, skipped: 0 });
+    const tagUpdate = log[2].calls.find((c) => c.name === "update");
+    expect(tagUpdate?.args[0]).toMatchObject({ tags: ["VIP", "Member"] });
+    expect(fireContactEvent).toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({
+        kind: "tag_changed",
+        tag: "Member",
+        change: "added",
+        contact: { e164: "+16025551234", tags: ["VIP", "Member"] }
+      })
+    );
+  });
+
+  it("does not re-add a tag the contact already has", async () => {
+    const { db, log } = makeDb([
+      { data: { id: "c1", tags: ["member"] }, error: null },
+      { data: null, error: null }
+    ]);
+    const summary = await importContactsCsv(BIZ, "phone,tags\n+16025551234,Member", db);
+    expect(summary).toMatchObject({ updated: 1, skipped: 0 });
+    expect(log).toHaveLength(2);
+    expect(fireContactEvent).not.toHaveBeenCalled();
+  });
+
+  it("leaves tags alone when the tags cell is blank", async () => {
+    const { db, log } = makeDb([
+      { data: { id: "c1", tags: ["VIP"] }, error: null },
+      { data: null, error: null }
+    ]);
+    const summary = await importContactsCsv(BIZ, "phone,name,tags\n+16025551234,Jane,", db);
+    expect(summary).toMatchObject({ updated: 1, skipped: 0 });
+    expect(log).toHaveLength(2);
+    const update = log[1].calls.find((c) => c.name === "update");
+    expect(update?.args[0]).not.toHaveProperty("tags");
+  });
+
+  it("reports a tag-merge failure on that row and keeps going", async () => {
+    const { db } = makeDb([
+      { data: { id: "c1", tags: [] }, error: null },
+      { data: null, error: null },
+      { data: null, error: { message: "tag write failed" } }
+    ]);
+    const summary = await importContactsCsv(BIZ, "phone,tags\n+16025551234,Member", db);
+    expect(summary).toMatchObject({ updated: 0, skipped: 1 });
+    expect(summary.errors[0].message).toMatch(/tag write failed/);
+  });
+
+  it("accepts a 450-row list of name, email, phone, and tags", async () => {
+    const rows = 450;
+    const scripted: Scripted[] = [];
+    for (let i = 0; i < rows; i++) {
+      scripted.push({ data: null, error: null });
+      scripted.push({ data: [], error: null });
+      scripted.push({ data: null, error: null });
+    }
+    const { db, log } = makeDb(scripted);
+    const lines = ["phone,name,email,tags"];
+    for (let i = 0; i < rows; i++) {
+      lines.push(`+1602555${String(1000 + i)},Person ${i},p${i}@example.com,Member`);
+    }
+    const summary = await importContactsCsv(BIZ, lines.join("\n"), db);
+    expect(summary).toMatchObject({ totalRows: rows, created: rows, updated: 0, skipped: 0 });
+    expect(summary.errors).toEqual([]);
+    const insert = log[2].calls.find((c) => c.name === "insert");
+    expect(insert?.args[0]).toMatchObject({ tags: ["Member"], display_name: "Person 0" });
   });
 
   it("falls back to the default service client when none is passed", async () => {

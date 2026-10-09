@@ -26,6 +26,7 @@ import {
   type TriggerCondition
 } from "@/lib/ai-flows/schema";
 import { ownerAllowsFlowDelete } from "@/lib/ai-flows/flow-delete-confirm";
+import { campaignEngagementTagOptions } from "@/lib/campaigns/tags";
 import { AiFlowCanvas } from "@/components/dashboard/AiFlowCanvas";
 import { BrowseActionDemoPanel } from "@/components/dashboard/BrowseActionDemoPanel";
 import { BrowseActionPagePicker } from "@/components/dashboard/BrowseActionPagePicker";
@@ -1136,6 +1137,9 @@ export function AiFlowsManager({
   // Saved-person options for the dynamic-number pickers (live-resolved refs).
   const [rosterPeople, setRosterPeople] = useState<PickerPerson[]>([]);
   const [contactPeople, setContactPeople] = useState<PickerPerson[]>([]);
+  const [campaignTagOptions, setCampaignTagOptions] = useState<
+    Array<{ tag: string; label: string }>
+  >([]);
   const pickerPeople = [...rosterPeople, ...contactPeople];
   // Client-shareable business documents for the share_document step picker.
   const [documents, setDocuments] = useState<DocumentOption[]>([]);
@@ -1429,6 +1433,38 @@ export function AiFlowsManager({
         );
       } catch {
         /* picker stays empty; owners can still type numbers by hand */
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [businessId]);
+
+  // Campaign open/click tags, so a tag_changed flow can pick them without
+  // typing the short id. The list is the campaign subject plus the event.
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch(
+          `/api/dashboard/campaigns?businessId=${encodeURIComponent(businessId)}`,
+          { cache: "no-store" }
+        );
+        const json = (await res.json()) as {
+          ok: boolean;
+          data?: { campaigns?: Array<{ id?: string; subject?: string }> };
+        };
+        if (cancelled || !json.ok || !json.data?.campaigns) return;
+        setCampaignTagOptions(
+          campaignEngagementTagOptions(
+            json.data.campaigns.filter(
+              (c): c is { id: string; subject: string } =>
+                typeof c.id === "string" && typeof c.subject === "string"
+            )
+          )
+        );
+      } catch {
+        /* picker stays empty; the tag can still be typed */
       }
     })();
     return () => {
@@ -2386,8 +2422,16 @@ export function AiFlowsManager({
                     className={inputClass}
                     value={editor.tagChangedTag}
                     placeholder="Appointment Scheduled"
+                    list="campaign-engagement-tags"
                     onChange={(ev) => setEditor({ ...editor, tagChangedTag: ev.target.value })}
                   />
+                  <datalist id="campaign-engagement-tags">
+                    {campaignTagOptions.map((option) => (
+                      <option key={option.tag} value={option.tag}>
+                        {option.label}
+                      </option>
+                    ))}
+                  </datalist>
                 </div>
                 <div>
                   <label className={labelClass}>When it is</label>
@@ -2409,7 +2453,9 @@ export function AiFlowsManager({
               <p className="text-[11px] text-parchment/40">
                 Fires for dashboard tag edits AND tags other workflows set, chain workflows
                 off your lead statuses. A workflow never retriggers itself through its own tag
-                changes.
+                changes. Campaign open and click tags are listed in the field above (the
+                subject tells you which campaign). Opens are approximate: some mail apps
+                fetch images before anyone reads the message. A click is the stronger signal.
               </p>
             </div>
           )}

@@ -68,6 +68,35 @@ export type CampaignRecipientRow = {
 /** Per-campaign audience cap, abuse-safety, not a product tier. */
 export const CAMPAIGN_MAX_RECIPIENTS = 2000;
 
+export type CampaignEngagementCounts = { opened: number; clicked: number };
+
+/**
+ * Opened and clicked recipient totals per campaign. One database call,
+ * so the dashboard list does not page through every recipient row.
+ */
+export async function listCampaignEngagementCounts(
+  businessId: string,
+  client?: SupabaseClient
+): Promise<Map<string, CampaignEngagementCounts>> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { data, error } = await db.rpc("campaign_engagement_counts", {
+    p_business_id: businessId
+  });
+  if (error) throw new Error(`listCampaignEngagementCounts: ${error.message}`);
+  const counts = new Map<string, CampaignEngagementCounts>();
+  for (const row of (data ?? []) as Array<{
+    campaign_id: string;
+    opened: number | string;
+    clicked: number | string;
+  }>) {
+    counts.set(row.campaign_id, {
+      opened: Number(row.opened) || 0,
+      clicked: Number(row.clicked) || 0
+    });
+  }
+  return counts;
+}
+
 export async function listEmailCampaigns(
   businessId: string,
   client?: SupabaseClient
