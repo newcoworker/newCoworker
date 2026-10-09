@@ -52,6 +52,7 @@ import {
   type EmailCampaignRow
 } from "./db";
 import { selectCampaignAudience } from "./filter";
+import { campaignBodyBlocks, trackCampaignLinks } from "./links";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -374,12 +375,23 @@ export async function processCampaignSweep(
           recipient.contact_id
         );
         try {
-          const bodyParagraphs = campaign.body_md.split(/\n\n+/).filter(Boolean);
+          // Per-recipient short links. A tracking failure leaves the
+          // owner's URLs in place and the send still goes out.
+          const tracked = await trackCampaignLinks({
+            db,
+            baseUrl: appUrl,
+            businessId: campaign.business_id,
+            campaignId: campaign.id,
+            recipientId: recipient.id,
+            contactId: recipient.contact_id,
+            text: campaign.body_md,
+            unsubscribeUrl
+          });
           const html = buildBrandedEmailHtml({
             siteUrl: appUrl,
             documentTitle: campaign.subject,
             heading: campaign.subject,
-            bodyBlocks: bodyParagraphs.map((t) => ({ kind: "text" as const, text: t })),
+            bodyBlocks: campaignBodyBlocks(campaign.body_md, tracked.replacements),
             unsubscribeUrl,
             recipientEmail: recipient.email,
             // Campaign mail goes out under the TENANT's identity (coworker
@@ -387,7 +399,7 @@ export async function processCampaignSweep(
             platformSignature: false
           });
           const providerMessageId = await sendEmail(apiKey, recipient.email, campaign.subject, {
-            text: campaign.body_md,
+            text: tracked.text,
             html,
             from,
             unsubscribeUrl,
