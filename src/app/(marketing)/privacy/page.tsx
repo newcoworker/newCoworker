@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { LegalPage, LegalSection } from "@/components/legal/LegalPage";
 import { esAlternates } from "@/lib/i18n/es-routes";
 import { contactEmail as resolveContactEmail } from "@/lib/marketing/contact-email";
+import { LEGAL_ENTITY_ADDRESS, LEGAL_ENTITY_NAME } from "@/lib/legal/entity";
 import { PRIVACY_EFFECTIVE_DATE } from "@/lib/legal/versions";
 
 const EFFECTIVE_DATE = PRIVACY_EFFECTIVE_DATE;
@@ -270,6 +271,11 @@ export default function PrivacyPolicyPage() {
       </LegalSection>
 
       <LegalSection title="18. Contact Us">
+        <p>
+          {LEGAL_ENTITY_NAME}
+          <br />
+          {LEGAL_ENTITY_ADDRESS}
+        </p>
         <p>
           Questions, requests, or concerns about this Privacy Policy may be sent to{" "}
           <a className="text-signal-teal hover:text-parchment" href={`mailto:${contactEmail}`}>{contactEmail}</a>.
