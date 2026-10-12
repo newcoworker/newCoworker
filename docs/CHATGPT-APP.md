@@ -312,6 +312,11 @@ The app is searchable by the verbatim name; category placement on the directory
 main pages is not guaranteed (OpenAI "enhanced distribution"). Adding a tool
 still needs a new version scanned, submitted, approved, and published.
 
+**v2.0.0 was approved 2026-10-08 and published 2026-10-12.** It adds
+`place_call`. The coworker dials and speaks. ChatGPT does not get the audio.
+The same directory URL now serves that tool set. Do not edit the published
+listing to change the short description: that opens another version.
+
 ---
 
 ## Config freeze

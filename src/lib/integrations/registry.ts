@@ -217,7 +217,7 @@ export const INTEGRATIONS: IntegrationDef[] = [
     name: "ChatGPT app",
     category: "AI assistants",
     benefit:
-      "Let ChatGPT work with your coworker: look up contacts, read texts and call summaries, send messages, and book appointments as you.",
+      "Let ChatGPT work with your coworker: look up contacts, read texts and call summaries, send messages, place a call, and book appointments as you.",
     icon: Bot
   }
 ];
