@@ -220,6 +220,50 @@ describe("processMessengerJobs", () => {
     expect(deps3.updateContact).not.toHaveBeenCalled();
   });
 
+  it("does not generate or send a reply when Messenger auto-reply is off", async () => {
+    const deps = makeDeps({
+      resolveSendAccount: vi.fn(async () => ({ token: "page-tok", dmAutoReplyEnabled: false }))
+    });
+    expect(await processMessengerJobs({}, deps)).toMatchObject({ failed: 1, replied: 0 });
+    expect(deps.fail).toHaveBeenCalledWith(
+      "job-1",
+      "dm_auto_reply_off",
+      "meta_dm_auto_reply_disabled",
+      "2026-07-15T20:05:00Z"
+    );
+    expect(deps.runTurn).not.toHaveBeenCalled();
+    expect(deps.runStaffTurn).not.toHaveBeenCalled();
+    expect(deps.send).not.toHaveBeenCalled();
+    expect(deps.fetchProfileName).not.toHaveBeenCalled();
+  });
+
+  it("does not reply to an Instagram DM when auto-reply is off", async () => {
+    const deps = makeDeps({
+      getConversation: vi.fn(async () => ({ ...CONVERSATION, platform: "instagram" as const })),
+      resolveSendAccount: vi.fn(async () => ({ token: "page-tok", dmAutoReplyEnabled: false }))
+    });
+    await processMessengerJobs({}, deps);
+    expect(deps.runTurn).not.toHaveBeenCalled();
+    expect(deps.send).not.toHaveBeenCalled();
+    expect(deps.fail).toHaveBeenCalledWith(
+      "job-1",
+      "dm_auto_reply_off",
+      "meta_dm_auto_reply_disabled",
+      "2026-07-15T20:05:00Z"
+    );
+  });
+
+  it("still replies on WhatsApp when a Meta auto-reply flag is false", async () => {
+    const deps = makeDeps({
+      getConversation: vi.fn(async () => ({ ...CONVERSATION, platform: "whatsapp" as const })),
+      resolveSendAccount: vi.fn(async () => ({ token: "wa-tok", dmAutoReplyEnabled: false }))
+    });
+    expect(await processMessengerJobs({}, deps)).toMatchObject({ replied: 1, failed: 0 });
+    expect(deps.runTurn).toHaveBeenCalled();
+    expect(deps.send).toHaveBeenCalled();
+    expect(deps.fail).not.toHaveBeenCalled();
+  });
+
   it("fails terminal with tier_blocked on Starter (no Gemini, no send)", async () => {
     const starter = makeDeps({ fetchTier: vi.fn(async () => "starter" as const) });
     expect(await processMessengerJobs({}, starter)).toMatchObject({ failed: 1, replied: 0 });

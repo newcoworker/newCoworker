@@ -12,10 +12,13 @@
  *     "instagram" = IG DMs) and `entry[].changes[].value.messages[]`
  *     (object "whatsapp_business_account" = WhatsApp): conversation
  *     messages. Each lands in messenger_conversations/messages (Meta
- *     `mid`/wamid dedupes redeliveries) and enqueues a messenger_jobs
- *     reply job; a NEW conversation also fires a first-contact webhook
- *     flow event (source "facebook_messenger" / "instagram_dm" /
- *     "whatsapp", conversation id as the idempotency key).
+ *     `mid`/wamid dedupes redeliveries) and, unless the business turned
+ *     DM auto-reply off, enqueues a messenger_jobs reply job. A NEW
+ *     conversation also fires a first-contact webhook flow event (source
+ *     "facebook_messenger" / "instagram_dm" / "whatsapp", conversation id
+ *     as the idempotency key). That flow event, lead ads, and comment
+ *     events are NOT gated by the auto-reply switch. WhatsApp is a
+ *     separate connection and always enqueues.
  *   * `entry[].changes[]` with field "comments" (object "instagram") ,
  *     comments on the linked IG professional account's posts. Each becomes
  *     a webhook flow event with source "instagram_comment" and the comment
@@ -42,6 +45,7 @@ import {
   type MessengerPlatform
 } from "@/lib/messenger/db";
 import { processWebhookFlowEvent } from "@/lib/ai-flows/webhook-events";
+import { metaDmAutoReplyEnabled } from "@/lib/meta/dm-auto-reply";
 import { rateLimit } from "@/lib/rate-limit";
 import { logger } from "@/lib/logger";
 import {
@@ -653,6 +657,9 @@ export function parseMetaWebhookBody(json: unknown): MetaWebhookEvents | null {
  * Record, then try, one leadgen event. Never throws. "unrecorded" means
  * the inbox insert failed and the route must answer 503 so Meta
  * redelivers. Every other outcome is already durable.
+ *
+ * Not gated by DM auto-reply. Lead ads keep starting webhook flows when
+ * the owner has turned Messenger and Instagram replies off.
  */
 export async function processMetaLeadgenEvent(
   event: MetaLeadgenEvent
@@ -681,10 +688,14 @@ export const INSTAGRAM_COMMENT_FLOW_SOURCE = "instagram_comment";
 export const FACEBOOK_COMMENT_FLOW_SOURCE = "facebook_comment";
 
 /**
- * Resolve and enqueue one IG comment event as a webhook flow event. Never
- * throws: a failure for one comment must not fail the delivery batch
+ * Resolve and enqueue one IG or Facebook comment as a webhook flow event.
+ * Never throws: a failure for one comment must not fail the delivery batch
  * (Meta redelivers, and the comment-id dedupe key makes the retry safe).
  * Returns true when the comment reached the flow engine.
+ *
+ * Not gated by DM auto-reply. Comment flows are owner-built automations
+ * (a public reply, a private reply, a notification), not the Gemini DM
+ * reply this switch turns off.
  */
 export async function processMetaCommentEvent(event: MetaCommentEvent): Promise<boolean> {
   const { platform, accountId, commentId } = event;
@@ -758,6 +769,11 @@ type ResolvedMessageAccount = {
   businessId: string;
   /** Value stored in messenger_conversations.page_id. */
   accountKey: string;
+  /**
+   * `meta_connections.dm_auto_reply_enabled` for Messenger and Instagram.
+   * WhatsApp has no such column and passes true.
+   */
+  dmAutoReplyEnabled: boolean | null | undefined;
 };
 
 async function resolveMessageAccount(
@@ -767,23 +783,33 @@ async function resolveMessageAccount(
   if (platform === "whatsapp") {
     const connection = await getActiveWhatsAppConnectionByPhoneNumberId(accountId);
     if (!connection?.accessToken) return null;
-    return { businessId: connection.business_id, accountKey: connection.phone_number_id };
+    return {
+      businessId: connection.business_id,
+      accountKey: connection.phone_number_id,
+      dmAutoReplyEnabled: true
+    };
   }
   const connection =
     platform === "instagram"
       ? await getActiveMetaConnectionByInstagramId(accountId)
       : await getActiveMetaConnectionByPageId(accountId);
   if (!connection?.pageToken || !connection.page_id) return null;
-  return { businessId: connection.business_id, accountKey: connection.page_id };
+  return {
+    businessId: connection.business_id,
+    accountKey: connection.page_id,
+    dmAutoReplyEnabled: connection.dm_auto_reply_enabled
+  };
 }
 
 /**
  * Ingest one conversation message: resolve the tenant, upsert the
  * conversation (bumping the 24h-window clock), append the message (Meta
  * `mid` dedupe), enqueue the reply job, and fire the first-contact flow
- * trigger for brand-new conversations. Never throws: one bad message
- * must not fail the delivery batch. Returns true when a reply job was
- * enqueued.
+ * trigger for brand-new conversations. When DM auto-reply is off the
+ * message is still stored and the first-contact flow still fires, but no
+ * reply job is enqueued and the stored row is kept (a redelivery must not
+ * re-ingest it). Never throws: one bad message must not fail the delivery
+ * batch. Returns true when a reply job was enqueued.
  */
 export async function processMetaMessageEvent(
   event: MetaMessageEvent
@@ -846,6 +872,8 @@ export async function processMetaMessageEvent(
       // First contact starts matching webhook flows exactly like a lead-ads
       // event (exactly-once via the conversation-id dedupe key). Reply
       // generation is the conversational engine's job, not the flow's.
+      // Deliberately NOT gated by the DM auto-reply switch: these are
+      // owner-built automations (notify, SMS, email), not the Gemini reply.
       try {
         await processWebhookFlowEvent(account.businessId, {
           source: MESSENGER_FLOW_SOURCES[platform],
@@ -867,6 +895,18 @@ export async function processMetaMessageEvent(
           error: err instanceof Error ? err.message : String(err)
         });
       }
+    }
+
+    if (!metaDmAutoReplyEnabled(platform, account.dmAutoReplyEnabled)) {
+      // Stored for the Messenger inbox. No job, so the engine never runs
+      // and never sends the over-cap "temporarily unavailable" line. The
+      // message row stays: deleting it would let a redelivery re-ingest.
+      logger.info("meta dm auto-reply off; inbound stored without a reply job", {
+        businessId: account.businessId,
+        platform,
+        conversationId: conversation.id
+      });
+      return false;
     }
 
     try {

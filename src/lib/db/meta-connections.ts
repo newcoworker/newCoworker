@@ -62,6 +62,12 @@ type StoredMetaConnectionRow = {
   dataset_id: string | null;
   /** Per-tenant kill switch for the Conversion Leads feedback loop. */
   capi_enabled: boolean;
+  /**
+   * Owner switch for AI replies to Messenger and Instagram DMs. Distinct
+   * from is_active, which pauses the whole connection. Default true.
+   * WhatsApp does not read this column.
+   */
+  dm_auto_reply_enabled: boolean;
   is_active: boolean;
   created_at: string;
   updated_at: string;
@@ -96,7 +102,7 @@ const ALL_COLUMNS =
   "page_token_encrypted,account_name,meta_user_id,token_invalid_at," +
   "needs_reauth,last_healthy_at,reauth_email_count,reauth_email_last_sent_at," +
   "instagram_account_id,instagram_username," +
-  "dataset_id,capi_enabled,is_active,created_at,updated_at";
+  "dataset_id,capi_enabled,dm_auto_reply_enabled,is_active,created_at,updated_at";
 
 function toDecryptedRow(row: StoredMetaConnectionRow): MetaConnectionRow {
   const {
@@ -121,7 +127,10 @@ export function toPublicMetaConnection(
   return {
     ...rest,
     has_page_token: (page_token_encrypted ?? "").length > 0,
-    needs_reconnect: stored.needs_reauth === true || Boolean(stored.token_invalid_at)
+    needs_reconnect: stored.needs_reauth === true || Boolean(stored.token_invalid_at),
+    // Missing column (a fixture, or a read from before the migration) stays
+    // ON. Only an explicit false is off.
+    dm_auto_reply_enabled: stored.dm_auto_reply_enabled !== false
   };
 }
 
@@ -513,6 +522,28 @@ export async function setMetaTokenInvalid(
   const { data, error } = await (invalid ? query.is("token_invalid_at", null) : query).select("id");
   if (error) throw new Error(`setMetaTokenInvalid: ${error.message}`);
   return Array.isArray(data) && data.length > 0;
+}
+
+/**
+ * Turn AI replies to Messenger and Instagram DMs on or off without
+ * disconnecting the Page. Scoped to the business's one connection row.
+ * A missing row throws (the route 404s first); the write selects the row
+ * back so a zero-row update cannot report success.
+ */
+export async function setMetaConnectionDmAutoReply(
+  businessId: string,
+  enabled: boolean,
+  client?: SupabaseClient
+): Promise<PublicMetaConnectionRow> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { data, error } = await db
+    .from("meta_connections")
+    .update({ dm_auto_reply_enabled: enabled, updated_at: new Date().toISOString() })
+    .eq("business_id", businessId)
+    .select(ALL_COLUMNS)
+    .single();
+  if (error) throw new Error(`setMetaConnectionDmAutoReply: ${error.message}`);
+  return toPublicMetaConnection(data as unknown as StoredMetaConnectionRow);
 }
 
 /** Soft-disable / re-enable (webhook deliveries refuse while inactive). */

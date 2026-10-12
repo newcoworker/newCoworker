@@ -8,6 +8,7 @@
  *                               subscribe the Page to leadgen, activate
  *   PATCH  {businessId, isActive} → soft-disable / re-enable
  *   PATCH  {businessId, datasetId} → set/clear the Conversions API dataset
+ *   PATCH  {businessId, dmAutoReply} → AI replies to Messenger and Instagram DMs
  *   DELETE {businessId}       → best-effort unsubscribe, then remove
  *
  * Auth mirrors the other integration routes: owner/manager session with
@@ -23,7 +24,8 @@ import {
   getMetaPageClaim,
   getPublicMetaConnection,
   setMetaConnectionActive,
-  setMetaConnectionDataset
+  setMetaConnectionDataset,
+  setMetaConnectionDmAutoReply
 } from "@/lib/db/meta-connections";
 import {
   getLinkedInstagramAccount,
@@ -41,9 +43,10 @@ const selectPageSchema = z.object({
 });
 
 /**
- * Exactly one of `isActive` (soft-disable/re-enable) or `datasetId` (the
- * owner-entered Conversions API dataset, "" clearing it) per call, so a
- * single PATCH can never half-apply two unrelated intents.
+ * Exactly one of `isActive` (soft-disable/re-enable), `datasetId` (the
+ * owner-entered Conversions API dataset, "" clearing it), or `dmAutoReply`
+ * (AI replies to Messenger and Instagram DMs) per call, so a single PATCH
+ * can never half-apply two unrelated intents.
  */
 const patchSchema = z
   .object({
@@ -51,12 +54,13 @@ const patchSchema = z
     isActive: z.boolean().optional(),
     // Meta dataset (pixel) ids are numeric strings; reject anything else
     // rather than storing a value every upload would 400 on.
-    datasetId: z.union([z.string().regex(/^\d{1,32}$/), z.literal("")]).optional()
+    datasetId: z.union([z.string().regex(/^\d{1,32}$/), z.literal("")]).optional(),
+    dmAutoReply: z.boolean().optional()
   })
-  .refine(
-    (b) => (b.isActive === undefined) !== (b.datasetId === undefined),
-    "Provide exactly one of isActive or datasetId"
-  );
+  .refine((b) => {
+    const intents = [b.isActive, b.datasetId, b.dmAutoReply].filter((v) => v !== undefined);
+    return intents.length === 1;
+  }, "Provide exactly one of isActive, datasetId, or dmAutoReply");
 
 async function authorize(businessId: string) {
   const user = await getAuthUser();
@@ -213,6 +217,11 @@ export async function PATCH(request: Request) {
           "Pick the Page that runs your lead ads first, a dataset attaches to a connected Page"
         );
       }
+      return successResponse(row);
+    }
+
+    if (body.dmAutoReply !== undefined) {
+      const row = await setMetaConnectionDmAutoReply(body.businessId, body.dmAutoReply);
       return successResponse(row);
     }
 

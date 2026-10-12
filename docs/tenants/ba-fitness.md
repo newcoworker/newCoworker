@@ -114,6 +114,18 @@ Quinn must use `info@bafitness.net` (Outlook connection
 `3ddde3c9-0519-4a46-a8ec-4e76e47f2687`). These two flows do not send a Quinn
 email. Quinn's texts come from the business DID.
 
+## Messenger and Instagram DMs
+
+The Meta Page stays connected. `meta_connections.dm_auto_reply_enabled` is
+off for this business (set in
+`20261012195732_meta_dm_auto_reply_enabled.sql`, business id above). Quinn
+does not auto-reply to Facebook Messenger or Instagram DMs. Inbound DMs are
+still stored under Messenger for Brett to answer by hand. Lead ads
+(`facebook_lead_ads`), first-DM webhook flows, and comment flows are not
+gated by that switch. Turning it back on at Dashboard, Integrations, Meta
+resumes automatic replies without reconnecting. A full Disconnect deletes
+the row, so a later connect would start the switch back on.
+
 ## Sharp edges
 
 - The AiFlows trash icon used to delete on one click. He did that and did
