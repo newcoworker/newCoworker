@@ -897,6 +897,7 @@ describe("CONTACT_SCOPED_TASK_TYPES", () => {
     for (const kind of [
       "sms_cap_reached",
       "chat_spend_cap_reached",
+      "chat_spend_cap_warning",
       "missed_call_spike",
       "aiflow_run_failed",
       "provisioning"

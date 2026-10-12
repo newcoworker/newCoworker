@@ -318,7 +318,11 @@ describe("notifications/display", () => {
     });
 
     it("routes spend cap alerts to Billing", () => {
-      for (const taskType of ["sms_cap_reached", "chat_spend_cap_reached"]) {
+      for (const taskType of [
+        "sms_cap_reached",
+        "chat_spend_cap_reached",
+        "chat_spend_cap_warning"
+      ]) {
         expect(notificationLink({ kind: "urgent_alert", payload: { taskType } })).toEqual({
           href: "/dashboard/billing",
           label: "Open Billing"
