@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
   capAlertTaskType,
@@ -28,7 +30,18 @@ describe("capAlertTaskType", () => {
   it("maps cap kinds to the notification task types", () => {
     expect(capAlertTaskType("sms_monthly")).toBe("sms_cap_reached");
     expect(capAlertTaskType("chat_spend")).toBe("chat_spend_cap_reached");
+    expect(capAlertTaskType("chat_spend_warning")).toBe("chat_spend_cap_warning");
     expect(capAlertTaskType("missed_call_spike")).toBe("missed_call_spike");
+  });
+
+  it("locks the owner copy the notifications function sends for the 80% warning", () => {
+    const src = readFileSync(
+      join(__dirname, "../supabase/functions/notifications/index.ts"),
+      "utf8"
+    );
+    expect(src).toContain(
+      "You've used 80% of your AI chat budget this period. Buy a Gemini pack from Billing to avoid slower replies."
+    );
   });
 });
 
@@ -102,6 +115,22 @@ describe("sendCapAlertOnce", () => {
     const body = JSON.parse(init.body) as { record: { task_type: string; log_payload: Record<string, unknown> } };
     expect(body.record.task_type).toBe("chat_spend_cap_reached");
     expect(body.record.log_payload).toEqual({ period_key: "2026-06-01" });
+  });
+
+  it("uses the warning task type for chat_spend_warning", async () => {
+    const { supabase } = stubSupabase({ data: true, error: null });
+    const fetchFn = vi.fn(async () => ({ ok: true, status: 200 })) as unknown as typeof fetch;
+
+    const result = await sendCapAlertOnce(supabase, {
+      ...baseOpts,
+      kind: "chat_spend_warning",
+      fetchFn
+    });
+
+    expect(result).toBe("sent");
+    const init = (fetchFn as unknown as ReturnType<typeof vi.fn>).mock.calls[0][1] as { body: string };
+    const body = JSON.parse(init.body) as { record: { task_type: string } };
+    expect(body.record.task_type).toBe("chat_spend_cap_warning");
   });
 
   it("defaults to global fetch when no fetchFn is injected", async () => {

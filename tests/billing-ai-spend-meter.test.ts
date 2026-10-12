@@ -173,6 +173,7 @@ describe("meterGeminiSpendForBusiness", () => {
   const savedCap = process.env.OWNER_CHAT_SPEND_CAP_MICROS;
   const savedSbUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const savedSvcKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const savedWebhook = process.env.NOTIFICATIONS_WEBHOOK_TOKEN;
 
   beforeEach(() => {
     delete process.env.OWNER_CHAT_SPEND_CAP_MICROS;
@@ -191,6 +192,8 @@ describe("meterGeminiSpendForBusiness", () => {
     else process.env.NEXT_PUBLIC_SUPABASE_URL = savedSbUrl;
     if (savedSvcKey === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
     else process.env.SUPABASE_SERVICE_ROLE_KEY = savedSvcKey;
+    if (savedWebhook === undefined) delete process.env.NOTIFICATIONS_WEBHOOK_TOKEN;
+    else process.env.NOTIFICATIONS_WEBHOOK_TOKEN = savedWebhook;
     vi.clearAllMocks();
     vi.restoreAllMocks();
   });
@@ -443,15 +446,48 @@ describe("meterGeminiSpendForBusiness", () => {
       p_cap_kind: "chat_spend",
       p_period_key: "2026-05-29T21:33:49+00:00"
     });
+    expect(db.rpc.mock.calls.filter((c) => c[0] === "mark_usage_cap_alert")).toHaveLength(1);
     expect(fetchSpy).toHaveBeenCalledWith(
       "https://sb.example/functions/v1/notifications",
-      expect.objectContaining({ method: "POST" })
+      expect.objectContaining({
+        method: "POST",
+        headers: expect.objectContaining({ Authorization: "Bearer svc-key" })
+      })
+    );
+  });
+
+  it("sends the cap alert with the webhook token when that secret is set", async () => {
+    process.env.NEXT_PUBLIC_SUPABASE_URL = "https://sb.example";
+    process.env.SUPABASE_SERVICE_ROLE_KEY = "svc-key";
+    process.env.NOTIFICATIONS_WEBHOOK_TOKEN = "  hook-token  ";
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(new Response(null, { status: 200 }));
+    const db = stubDb({
+      recordResult: { data: [{ spend_micros: 10_000_050, fuse_newly_tripped: true }], error: null },
+      markResult: { data: true, error: null }
+    });
+
+    await meterGeminiSpendForBusiness({
+      businessId: "biz-1",
+      model: "gemini-2.5-flash-lite",
+      surface: "vps_rowboat",
+      usage: { promptTokens: 100, outputTokens: 10 },
+      client: db as never
+    });
+
+    expect(fetchSpy).toHaveBeenCalledWith(
+      "https://sb.example/functions/v1/notifications",
+      expect.objectContaining({
+        headers: expect.objectContaining({ Authorization: "Bearer hook-token" })
+      })
     );
   });
 
   it("tolerates missing notify env and absent spend_micros in the alert payload", async () => {
     delete process.env.NEXT_PUBLIC_SUPABASE_URL;
     delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    delete process.env.NOTIFICATIONS_WEBHOOK_TOKEN;
     const fetchSpy = vi
       .spyOn(globalThis, "fetch")
       .mockResolvedValue(new Response(null, { status: 200 }));
@@ -471,8 +507,16 @@ describe("meterGeminiSpendForBusiness", () => {
 
     expect(fetchSpy).toHaveBeenCalledWith(
       "/functions/v1/notifications",
-      expect.objectContaining({ method: "POST" })
+      expect.objectContaining({
+        method: "POST",
+        headers: expect.objectContaining({ Authorization: "Bearer " })
+      })
     );
+    const init = fetchSpy.mock.calls[0][1] as RequestInit;
+    const body = JSON.parse(init.body as string) as {
+      record: { log_payload: { spend_micros: number | null } };
+    };
+    expect(body.record.log_payload.spend_micros).toBeNull();
   });
 
   it("does not alert when the fuse was already tripped (no new crossing)", async () => {
@@ -493,6 +537,130 @@ describe("meterGeminiSpendForBusiness", () => {
 
     expect(db.rpc).not.toHaveBeenCalledWith("mark_usage_cap_alert", expect.anything());
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("sends one 80% budget warning when this write first crosses that line", async () => {
+    process.env.OWNER_CHAT_SPEND_CAP_MICROS = "10000000";
+    process.env.NEXT_PUBLIC_SUPABASE_URL = "https://sb.example";
+    process.env.NOTIFICATIONS_WEBHOOK_TOKEN = "hook-token";
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(new Response(null, { status: 200 }));
+    const db = stubDb({
+      subscriptionRow: { stripe_current_period_start: "2026-05-29T21:33:49+00:00" },
+      // 7.5M -> 8.5M against a $10 cap: crossed 80% ($8), still under the cap.
+      recordResult: { data: [{ spend_micros: 8_500_000, fuse_newly_tripped: false }], error: null },
+      markResult: { data: true, error: null }
+    });
+
+    await meterGeminiSpendForBusiness({
+      businessId: "biz-1",
+      model: "gemini-2.5-flash-lite",
+      surface: "vps_rowboat",
+      costMicrosOverride: 1_000_000,
+      client: db as never
+    });
+
+    expect(db.rpc).toHaveBeenCalledWith("mark_usage_cap_alert", {
+      p_business_id: "biz-1",
+      p_cap_kind: "chat_spend_warning",
+      p_period_key: "2026-05-29T21:33:49+00:00"
+    });
+    expect(db.rpc.mock.calls.filter((c) => c[0] === "mark_usage_cap_alert")).toHaveLength(1);
+    const init = fetchSpy.mock.calls[0][1] as RequestInit;
+    const body = JSON.parse(init.body as string) as {
+      record: { task_type: string; log_payload: { spend_micros: number; surface: string } };
+    };
+    expect(body.record.task_type).toBe("chat_spend_cap_warning");
+    expect(body.record.log_payload).toMatchObject({
+      surface: "vps_rowboat",
+      spend_micros: 8_500_000
+    });
+    expect((init.headers as Record<string, string>).Authorization).toBe("Bearer hook-token");
+  });
+
+  it("treats a numeric-string spend total as a number for the 80% line", async () => {
+    process.env.OWNER_CHAT_SPEND_CAP_MICROS = "10000000";
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(new Response(null, { status: 200 }));
+    const db = stubDb({
+      recordResult: { data: [{ spend_micros: "8000000", fuse_newly_tripped: false }], error: null },
+      markResult: { data: true, error: null }
+    });
+
+    await meterGeminiSpendForBusiness({
+      businessId: "biz-1",
+      model: "gemini-2.5-flash-lite",
+      surface: "vps_rowboat",
+      costMicrosOverride: 1,
+      client: db as never
+    });
+
+    expect(db.rpc).toHaveBeenCalledWith(
+      "mark_usage_cap_alert",
+      expect.objectContaining({ p_cap_kind: "chat_spend_warning" })
+    );
+    expect(fetchSpy).toHaveBeenCalled();
+  });
+
+  it("does not warn when spend stays under 80% or was already past it", async () => {
+    process.env.OWNER_CHAT_SPEND_CAP_MICROS = "10000000";
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const under = stubDb({
+      recordResult: { data: [{ spend_micros: 7_999_999, fuse_newly_tripped: false }], error: null }
+    });
+    await meterGeminiSpendForBusiness({
+      businessId: "biz-1",
+      model: "gemini-2.5-flash-lite",
+      surface: "vps_rowboat",
+      costMicrosOverride: 1,
+      client: under as never
+    });
+
+    // Already at the 80% line before this write (8.0M -> 8.1M).
+    const already = stubDb({
+      recordResult: { data: [{ spend_micros: 8_100_000, fuse_newly_tripped: false }], error: null }
+    });
+    await meterGeminiSpendForBusiness({
+      businessId: "biz-1",
+      model: "gemini-2.5-flash-lite",
+      surface: "vps_rowboat",
+      costMicrosOverride: 100_000,
+      client: already as never
+    });
+
+    expect(under.rpc).not.toHaveBeenCalledWith("mark_usage_cap_alert", expect.anything());
+    expect(already.rpc).not.toHaveBeenCalledWith("mark_usage_cap_alert", expect.anything());
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("sends only the hard-cap alert when one write crosses 80% and the cap", async () => {
+    process.env.OWNER_CHAT_SPEND_CAP_MICROS = "10000000";
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(new Response(null, { status: 200 }));
+    const db = stubDb({
+      // 7M -> 10.5M: both lines, but the owner should hear that replies
+      // already slowed down, not the earlier warning.
+      recordResult: { data: [{ spend_micros: 10_500_000, fuse_newly_tripped: true }], error: null },
+      markResult: { data: true, error: null }
+    });
+
+    await meterGeminiSpendForBusiness({
+      businessId: "biz-1",
+      model: "gemini-2.5-flash-lite",
+      surface: "vps_rowboat",
+      costMicrosOverride: 3_500_000,
+      client: db as never
+    });
+
+    const marks = db.rpc.mock.calls.filter((c) => c[0] === "mark_usage_cap_alert");
+    expect(marks).toHaveLength(1);
+    expect(marks[0][1]).toMatchObject({ p_cap_kind: "chat_spend" });
+    const init = fetchSpy.mock.calls[0][1] as RequestInit;
+    const body = JSON.parse(init.body as string) as { record: { task_type: string } };
+    expect(body.record.task_type).toBe("chat_spend_cap_reached");
   });
 
   it("uses a flat costMicrosOverride verbatim (image models bill per image)", async () => {

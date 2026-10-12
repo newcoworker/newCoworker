@@ -521,6 +521,7 @@ describe("sendTelnyxSms meterBusinessId (atomic reserve)", () => {
       expect(fetchMock).toHaveBeenCalledTimes(1);
       const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
       expect(url).toBe("https://x.supabase.co/functions/v1/notifications");
+      expect((init.headers as Record<string, string>).Authorization).toBe("Bearer srv-key");
       const body = JSON.parse(init.body as string);
       expect(body.record.task_type).toBe("sms_cap_reached");
       expect(body.record.log_payload.surface).toBe("app_send_sms");
@@ -532,14 +533,54 @@ describe("sendTelnyxSms meterBusinessId (atomic reserve)", () => {
     }
   });
 
+  it("posts the cap alert with the webhook token when that secret is set", async () => {
+    const savedUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+    const savedKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+    const savedWebhook = process.env.NOTIFICATIONS_WEBHOOK_TOKEN;
+    process.env.NEXT_PUBLIC_SUPABASE_URL = "https://x.supabase.co";
+    process.env.SUPABASE_SERVICE_ROLE_KEY = "srv-key";
+    process.env.NOTIFICATIONS_WEBHOOK_TOKEN = "  hook-token  ";
+    try {
+      rpc.mockImplementation((name: string) => {
+        if (name === "try_reserve_sms_outbound_slot") {
+          return Promise.resolve({ data: { ok: false, reason: "monthly_sms_limit" }, error: null });
+        }
+        if (name === "mark_usage_cap_alert") {
+          return Promise.resolve({ data: true, error: null });
+        }
+        return Promise.resolve({ data: null, error: null });
+      });
+      const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200 });
+      await expect(
+        sendTelnyxSms(
+          { apiKey: "k", messagingProfileId: "p" },
+          "+15550001111",
+          "Hi",
+          { fetchImpl: fetchMock as typeof fetch, meterBusinessId: "biz-1" }
+        )
+      ).rejects.toThrow("Monthly SMS limit reached");
+      const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+      expect((init.headers as Record<string, string>).Authorization).toBe("Bearer hook-token");
+    } finally {
+      if (savedUrl === undefined) delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+      else process.env.NEXT_PUBLIC_SUPABASE_URL = savedUrl;
+      if (savedKey === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+      else process.env.SUPABASE_SERVICE_ROLE_KEY = savedKey;
+      if (savedWebhook === undefined) delete process.env.NOTIFICATIONS_WEBHOOK_TOKEN;
+      else process.env.NOTIFICATIONS_WEBHOOK_TOKEN = savedWebhook;
+    }
+  });
+
   it("still posts the cap alert with empty base URL/bearer when the env is unset", async () => {
     // Explicitly exercises the env-UNSET side of the `?? ""` fallbacks so
     // branch coverage doesn't depend on whether the developer's shell has the
     // Supabase env exported (it isn't in CI, it often is locally).
     const savedUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
     const savedKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+    const savedWebhook = process.env.NOTIFICATIONS_WEBHOOK_TOKEN;
     delete process.env.NEXT_PUBLIC_SUPABASE_URL;
     delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    delete process.env.NOTIFICATIONS_WEBHOOK_TOKEN;
     try {
       rpc.mockImplementation((name: string) => {
         if (name === "try_reserve_sms_outbound_slot") {
@@ -560,13 +601,16 @@ describe("sendTelnyxSms meterBusinessId (atomic reserve)", () => {
         )
       ).rejects.toThrow("Monthly SMS limit reached");
       expect(fetchMock).toHaveBeenCalledTimes(1);
-      const [url] = fetchMock.mock.calls[0] as [string, RequestInit];
+      const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
       expect(url).toBe("/functions/v1/notifications");
+      expect((init.headers as Record<string, string>).Authorization).toBe("Bearer ");
     } finally {
       if (savedUrl === undefined) delete process.env.NEXT_PUBLIC_SUPABASE_URL;
       else process.env.NEXT_PUBLIC_SUPABASE_URL = savedUrl;
       if (savedKey === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
       else process.env.SUPABASE_SERVICE_ROLE_KEY = savedKey;
+      if (savedWebhook === undefined) delete process.env.NOTIFICATIONS_WEBHOOK_TOKEN;
+      else process.env.NOTIFICATIONS_WEBHOOK_TOKEN = savedWebhook;
     }
   });
 
