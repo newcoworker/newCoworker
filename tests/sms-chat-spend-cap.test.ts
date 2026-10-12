@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
 import {
   DEFAULT_CHAT_SPEND_CAP_MICROS,
   DEFAULT_GEMINI_PRICE_PER_1M,
   STARTER_CHAT_SPEND_CAP_MICROS,
   capMicrosForTier,
+  effectiveChatCapMicros,
   geminiCostMicrosFromTokens,
   monthStartIso,
   pickSmsTurn,
@@ -160,6 +162,9 @@ type Scenario = {
   creditMicros?: unknown;
   creditError?: string;
   creditThrows?: boolean;
+  // businesses.tier. undefined = no row; null = row with a null tier.
+  tier?: string | null;
+  tierThrows?: boolean;
 };
 
 function makeStub(s: Scenario) {
@@ -200,6 +205,13 @@ function makeStub(s: Scenario) {
           }
           return Promise.resolve({
             data: s.spendMicros == null ? null : { spend_micros: s.spendMicros },
+            error: null
+          });
+        }
+        if (table === "businesses") {
+          if (s.tierThrows) return Promise.reject(new Error("businesses read failed"));
+          return Promise.resolve({
+            data: s.tier === undefined ? null : { tier: s.tier },
             error: null
           });
         }
@@ -335,6 +347,72 @@ describe("readActiveChatCreditMicros", () => {
   it("returns 0 when the rpc throws", async () => {
     const stub = makeStub({ creditThrows: true });
     expect(await readActiveChatCreditMicros(stub, "biz")).toBe(0);
+  });
+});
+
+describe("effectiveChatCapMicros", () => {
+  const BASE = 10_000_000;
+
+  it("credit lifts the cap (base plus purchased credit)", async () => {
+    // BA Fitness: $5 credit on the $10 base is a $15 fuse. $11.99 spent is
+    // under that, so extract/classify must not report the budget as used up.
+    const stub = makeStub({ tier: "standard", creditMicros: 5_000_000 });
+    const cap = await effectiveChatCapMicros(stub, "biz", BASE);
+    expect(cap).toBe(15_000_000);
+    expect(11_990_000 >= cap).toBe(false);
+    expect(15_000_000 >= cap).toBe(true);
+    // Credit lifts a starter the same way, from $5 rather than from $10.
+    const starter = makeStub({ tier: "starter", creditMicros: 5_000_000 });
+    expect(await effectiveChatCapMicros(starter, "biz", BASE)).toBe(10_000_000);
+  });
+
+  it("a starter tier stays $5", async () => {
+    const stub = makeStub({ tier: "starter", creditMicros: 0 });
+    expect(await effectiveChatCapMicros(stub, "biz", BASE)).toBe(STARTER_CHAT_SPEND_CAP_MICROS);
+    expect(await effectiveChatCapMicros(stub, "biz", BASE)).toBe(5_000_000);
+  });
+
+  it("no credit keeps the base", async () => {
+    expect(await effectiveChatCapMicros(makeStub({ tier: "standard" }), "biz", BASE)).toBe(BASE);
+    expect(await effectiveChatCapMicros(makeStub({ tier: "enterprise" }), "biz", BASE)).toBe(BASE);
+    expect(await effectiveChatCapMicros(makeStub({ tier: null }), "biz", BASE)).toBe(BASE);
+    // No businesses row at all is the same as a missing tier: the base cap.
+    expect(await effectiveChatCapMicros(makeStub({}), "biz", BASE)).toBe(BASE);
+  });
+
+  it("a thrown tier read still applies credit on top of the base cap", async () => {
+    const stub = makeStub({ tierThrows: true, creditMicros: 5_000_000 });
+    expect(await effectiveChatCapMicros(stub, "biz", BASE)).toBe(15_000_000);
+  });
+});
+
+describe("ai-flow-worker spend gate uses effectiveChatCapMicros", () => {
+  const src = readFileSync("supabase/functions/ai-flow-worker/index.ts", "utf8");
+
+  function fnBody(name: string): string {
+    const start = src.indexOf(`async function ${name}(`);
+    expect(start).toBeGreaterThan(-1);
+    return src.slice(start, src.indexOf("\nasync function ", start + 10));
+  }
+
+  it("compares spent to the tier cap plus credit, not the bare $10 constant", () => {
+    const body = fnBody("aiFlowSpendOverCap");
+    expect(body).toContain("effectiveChatCapMicros(");
+    expect(body).toContain("spent >= capMicros");
+    expect(body).not.toContain("spent >= CHAT_SPEND_CAP_MICROS");
+  });
+
+  it("passes that same cap as p_cap_micros when metering", () => {
+    const body = fnBody("meterAiFlowSpend");
+    expect(body).toContain("effectiveChatCapMicros(");
+    expect(body).toContain("p_cap_micros: capMicros");
+    expect(body).not.toContain("p_cap_micros: CHAT_SPEND_CAP_MICROS");
+  });
+
+  it("image generation resolves the cap through the same helper", () => {
+    const body = fnBody("generateImageStep");
+    expect(body).toContain("effectiveChatCapMicros(");
+    expect(body).not.toContain("capMicrosForTier(");
   });
 });
 
