@@ -6,6 +6,10 @@ import { useLocale, useTranslations } from "next-intl";
 import { SiteChatWidget } from "@/components/marketing/SiteChatWidget";
 import type { AppLocale } from "@/i18n/routing";
 import { localizedMarketingHref } from "@/lib/i18n/es-routes";
+import { LEGAL_ENTITY_ADDRESS, LEGAL_ENTITY_NAME } from "@/lib/legal/entity";
+
+// Product name on the copyright line. The registered legal name is printed under it.
+const COPYRIGHT_HOLDER = "New Coworker"; // pragma: allowlist secret
 
 type FooterLink = { href: string; labelKey: string; external?: boolean };
 
@@ -108,11 +112,17 @@ export function MarketingFooter({ tone = "dark" }: { tone?: "dark" | "light" } =
           <FooterColumn title={t("legal")} links={LEGAL_LINKS} tNav={tNav} tone={tone} />
         </div>
         <div
-          className={`mt-10 flex flex-col gap-2 border-t pt-6 sm:flex-row sm:items-center sm:justify-between ${light ? "border-parchment/10" : "border-parchment/10"}`}
+          className={`mt-10 flex flex-col gap-3 border-t pt-6 sm:flex-row sm:items-center sm:justify-between ${light ? "border-parchment/10" : "border-parchment/10"}`}
         >
-          <p className={`text-xs ${light ? "text-parchment/50" : "text-parchment/30"}`}>
-            &copy; {new Date().getFullYear()} New Coworker. {t("copyright")}
-          </p>
+          <div className={`space-y-1 text-xs ${light ? "text-parchment/50" : "text-parchment/30"}`}>
+            <p>
+              &copy; {new Date().getFullYear()} {COPYRIGHT_HOLDER}. {t("copyright")}
+            </p>
+            <address className="not-italic">
+              <p>{LEGAL_ENTITY_NAME}</p>
+              <p>{LEGAL_ENTITY_ADDRESS}</p>
+            </address>
+          </div>
           <a
             href={localizedMarketingHref("/llms.txt", locale)}
             className={`text-xs transition-colors ${light ? "text-parchment/50 hover:text-parchment" : "text-parchment/30 hover:text-parchment/60"}`}
