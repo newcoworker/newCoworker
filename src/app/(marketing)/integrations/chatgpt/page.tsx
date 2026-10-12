@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { CalendarCheck, MessageSquareText, PlugZap, Search, ShieldCheck, Trash2 } from "lucide-react";
+import { CalendarCheck, MessageSquareText, Phone, PlugZap, Search, ShieldCheck, Trash2 } from "lucide-react";
 import { getTranslations } from "next-intl/server";
 import { MarketingNav } from "@/components/marketing/MarketingNav";
 import { MarketingFooter } from "@/components/marketing/MarketingFooter";
@@ -38,13 +38,14 @@ export async function generateMetadata(): Promise<Metadata> {
  * asks "what does this touch", and thirty-odd snake_case tool names answer a
  * different question. Ordered least to most consequential.
  */
-const CAPABILITY_COUNT = 7;
+const CAPABILITY_COUNT = 8;
 
 export default async function ChatGptIntegrationPage() {
   const t = await getTranslations("marketing.chatgptPage");
   const features = [
     { icon: Search, title: t("featureFindTitle"), body: t("featureFindBody") },
     { icon: MessageSquareText, title: t("featureMessageTitle"), body: t("featureMessageBody") },
+    { icon: Phone, title: t("featureCallTitle"), body: t("featureCallBody") },
     { icon: CalendarCheck, title: t("featureBookTitle"), body: t("featureBookBody") }
   ];
   const steps = [t("step1"), t("step2")];
@@ -56,7 +57,7 @@ export default async function ChatGptIntegrationPage() {
       <PageHero eyebrow={t("heroEyebrow")} title={t("heroTitle")} subtitle={t("heroSubtitle")} />
 
       <section className="mx-auto max-w-5xl px-6 pb-16">
-        <div className="grid gap-6 md:grid-cols-3">
+        <div className="grid gap-6 md:grid-cols-2">
           {features.map(({ icon: Icon, title, body }) => (
             <div
               key={title}

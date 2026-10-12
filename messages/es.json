@@ -1542,7 +1542,7 @@
       },
       "chatgpt": {
         "title": "Aplicación de ChatGPT",
-        "description": "Deja que ChatGPT trabaje con tu coworker: consultar contactos, leer mensajes y resúmenes de llamadas, enviar mensajes, agendar citas y leer o actualizar tus tablas a medida, todo autenticado como tú mediante OAuth, con permisos que coinciden con tu rol en el panel."
+        "description": "Deja que ChatGPT trabaje con tu coworker: consultar contactos, leer mensajes y resúmenes de llamadas, enviar mensajes, pedir una llamada, agendar citas y leer o actualizar tus tablas a medida, todo autenticado como tú mediante OAuth, con permisos que coinciden con tu rol en el panel."
       },
       "grok": {
         "title": "Conector de Grok",
@@ -1737,16 +1737,18 @@
     },
     "chatgptPage": {
       "metaTitle": "New Coworker para ChatGPT",
-      "metaDescription": "Conecta New Coworker a ChatGPT: consulta clientes, lee mensajes y resúmenes de llamadas, envía mensajes y agenda citas, con tu sesión.",
+      "metaDescription": "Conecta New Coworker a ChatGPT: consulta clientes, lee mensajes y resúmenes de llamadas, envía mensajes, pide una llamada y agenda citas, con tu sesión.",
       "heroEyebrow": "Aplicación de ChatGPT",
       "heroTitle": "Tu coworker, dentro de ChatGPT",
-      "heroSubtitle": "Pregunta a ChatGPT por un cliente, ponte al día con una conversación o agenda una cita, sin salir del chat. Inicia sesión como tú y solo puede hacer lo que tu rol de equipo ya permite.",
+      "heroSubtitle": "Pregunta a ChatGPT por un cliente, ponte al día con una conversación, agenda una cita o pide que tu coworker haga una llamada, sin salir del chat. Inicia sesión como tú y solo puede hacer lo que tu rol de equipo ya permite.",
       "featureFindTitle": "Encuentra a cualquiera rápido",
       "featureFindBody": "Busca clientes por nombre o número y abre el perfil completo, el historial de mensajes o el resumen de una llamada en un solo paso.",
       "featureMessageTitle": "Responde sin cambiar de aplicación",
       "featureMessageBody": "Lee una conversación y envía la respuesta desde ChatGPT. Sale desde el número de tu negocio y aparece en tu historial como cualquier otro mensaje.",
       "featureBookTitle": "Consulta el calendario y agenda",
       "featureBookBody": "Encuentra horarios libres en tu calendario conectado y agenda la cita, ya sea Google, Microsoft 365, Calendly, Vagaro, Acuity o CalDAV.",
+      "featureCallTitle": "Haz una llamada",
+      "featureCallBody": "Pide a ChatGPT que tu coworker marque. El coworker habla desde el número de tu negocio. ChatGPT no escucha la llamada. Un resumen por texto llega a tu teléfono de alerta cuando termina.",
       "addEyebrow": "Configuración",
       "addTitle": "Cómo añadirla a ChatGPT",
       "step1": "En ChatGPT, abre Plugins, busca New Coworker e instálala. Se necesita un plan de pago de ChatGPT.",
@@ -1762,6 +1764,7 @@
       "access5": "Buscar horarios libres y agendar citas en tu calendario conectado.",
       "access6": "Leer, crear y editar tus automatizaciones, y ejecutar una cuando lo pidas. Las automatizaciones pueden enviar mensajes a clientes, por eso ChatGPT tiene instrucciones de confirmar contigo primero.",
       "access7": "Leer y actualizar las tablas a medida que construiste, con cada cambio registrado para poder deshacerlo desde el panel.",
+      "access8": "Pide al coworker que haga una llamada desde el número de tu negocio. Quien habla en la línea es el coworker, y ChatGPT no escucha el audio. Hace falta el plan Standard o superior, y un teléfono de alerta en Configuración, Notificaciones. Ese teléfono recibe un resumen por texto cuando termina la llamada. ChatGPT tiene instrucciones de confirmar contigo primero.",
       "privacyEyebrow": "Privacidad y control",
       "privacyTitle": "Qué hacemos y qué no",
       "privacyRole": "El acceso sigue tu rol de equipo. Una cuenta de personal no puede gestionar automatizaciones desde ChatGPT igual que no puede en la web, y no hay ninguna contraseña ni clave aparte que se pueda filtrar.",
@@ -2704,7 +2707,7 @@
       "chatgpt": {
         "name": "ChatGPT",
         "title": "Aplicación de ChatGPT",
-        "blurb": "Deja que ChatGPT trabaje con tu coworker: buscar contactos, leer mensajes y resúmenes de llamadas, enviar mensajes y agendar citas, con tu sesión y limitado a tu rol.",
+        "blurb": "Deja que ChatGPT trabaje con tu coworker: buscar contactos, leer mensajes y resúmenes de llamadas, enviar mensajes, pedir una llamada y agendar citas, con tu sesión y limitado a tu rol.",
         "lastUsed": "ChatGPT usó esta aplicación por última vez",
         "step1": "En ChatGPT, abre Plugins, busca New Coworker e instálala.",
         "step2": "Haz clic en Conectar. Iniciarás sesión con tu cuenta de New Coworker y aprobarás el acceso una vez.",

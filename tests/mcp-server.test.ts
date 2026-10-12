@@ -22,6 +22,7 @@ vi.mock("@/lib/mcp/connector-status", () => ({
 }));
 
 import {
+  CHATGPT_MCP_INSTRUCTIONS,
   createMcpRouteHandlers,
   MCP_MAX_DURATION_SECONDS,
   withMcpAuthMeta
@@ -166,6 +167,14 @@ describe("createMcpRouteHandlers", () => {
     const res = await POST(post(INITIALIZE, JWT_SHAPED));
     expect(res.status).toBe(200);
     expect(recordMcpConnectorSeen).not.toHaveBeenCalled();
+  });
+
+  it("tells ChatGPT it can place a call, and to confirm first, inside the prioritized prefix", () => {
+    expect(CHATGPT_MCP_INSTRUCTIONS).toContain("place a call");
+    expect(CHATGPT_MCP_INSTRUCTIONS).toContain("placing a call");
+    const confirmEnd = CHATGPT_MCP_INSTRUCTIONS.indexOf("starting an automation.");
+    expect(confirmEnd).toBeGreaterThan(0);
+    expect(confirmEnd).toBeLessThanOrEqual(512);
   });
 
   it("passes server instructions through to initialize", async () => {
