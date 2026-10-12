@@ -518,17 +518,19 @@ serve(async (req: Request) => {
       ? "Monthly SMS limit reached; outbound texting is paused. Buy an SMS pack from Billing to resume."
       : record.task_type === "chat_spend_cap_reached"
         ? "AI chat budget reached; replies switched to the slower local model. Buy a Gemini pack from Billing to restore."
-        : record.task_type === "missed_call_spike"
-          ? `${missedToday || "Several"} callers were turned away today (line busy or out of voice minutes). Check Analytics on your dashboard; a plan upgrade or minutes top-up stops the misses.`
-          : record.task_type === "sms_needs_human"
-            ? truncateAtWord(`Your texting coworker needs you to take over with ${needsHumanLabel}${needsHumanReason ? `, ${needsHumanReason}` : ""}${needsHumanPreview ? `. They said: "${needsHumanPreview}"` : ""}. Reply from Messages on your dashboard.`, 320)
-            : record.task_type === "aiflow_run_failed"
-              ? truncateAtWord(`An AiFlow stopped while handling ${aiflowLeadLabel}${aiflowReason ? `, ${aiflowReason}` : ""}. Follow up with them yourself and check the flow's run history on your dashboard.`, 320)
-              : record.task_type === "sms_customer_reply"
-                ? truncateAtWord(`${replyLabel} texted back${replyPreview ? `: "${replyPreview}"` : ""}. Reply from Messages on your dashboard.`, 320)
-                : record.task_type === "owner_notify_fallback"
-                  ? truncateAtWord(fallbackMessage || "Your AI coworker has an update for you.", 320)
-                  : `URGENT ${record.task_type}`;
+        : record.task_type === "chat_spend_cap_warning"
+          ? "You've used 80% of your AI chat budget this period. Buy a Gemini pack from Billing to avoid slower replies."
+          : record.task_type === "missed_call_spike"
+            ? `${missedToday || "Several"} callers were turned away today (line busy or out of voice minutes). Check Analytics on your dashboard; a plan upgrade or minutes top-up stops the misses.`
+            : record.task_type === "sms_needs_human"
+              ? truncateAtWord(`Your texting coworker needs you to take over with ${needsHumanLabel}${needsHumanReason ? `, ${needsHumanReason}` : ""}${needsHumanPreview ? `. They said: "${needsHumanPreview}"` : ""}. Reply from Messages on your dashboard.`, 320)
+              : record.task_type === "aiflow_run_failed"
+                ? truncateAtWord(`An AiFlow stopped while handling ${aiflowLeadLabel}${aiflowReason ? `, ${aiflowReason}` : ""}. Follow up with them yourself and check the flow's run history on your dashboard.`, 320)
+                : record.task_type === "sms_customer_reply"
+                  ? truncateAtWord(`${replyLabel} texted back${replyPreview ? `: "${replyPreview}"` : ""}. Reply from Messages on your dashboard.`, 320)
+                  : record.task_type === "owner_notify_fallback"
+                    ? truncateAtWord(fallbackMessage || "Your AI coworker has an update for you.", 320)
+                    : `URGENT ${record.task_type}`;
   const kind = "urgent_alert";
   // Strip trailing slash so dashboardUrl never ends up as
   // `https://example.com//dashboard` if the env var was set with one.

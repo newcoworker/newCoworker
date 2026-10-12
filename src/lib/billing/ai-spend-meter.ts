@@ -20,8 +20,30 @@ import type { PlanTier } from "@/lib/plans/tier";
 import type { GeminiUsage } from "@/lib/gemini-generate-content";
 import { sendCapAlertOnce } from "../../../supabase/functions/_shared/cap_alerts";
 import { deriveMonthlyQuotaWindow } from "../../../supabase/functions/_shared/billing_period_window";
+import { notificationsWebhookBearer } from "@/lib/notifications/webhook-bearer";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
+
+/**
+ * True when this write is the one that first took period spend to 80% of the
+ * cap, while still staying under the hard cap.
+ *
+ * Record and settle both return the new total, which already includes
+ * `addedMicros`. A write that also crosses the hard cap returns false so the
+ * caller sends the cap-reached alert instead of this earlier warning.
+ * Once-per-period dedupe is `mark_usage_cap_alert` with kind
+ * `chat_spend_warning`.
+ */
+function chatSpendWarningJustCrossed(
+  spendMicros: number,
+  addedMicros: number,
+  capMicros: number
+): boolean {
+  if (!Number.isFinite(spendMicros)) return false;
+  if (spendMicros >= capMicros) return false;
+  const previous = spendMicros - addedMicros;
+  return spendMicros * 10 >= capMicros * 8 && previous * 10 < capMicros * 8;
+}
 
 /**
  * Per-1M-token prices. `in`/`out` are the TEXT rates. `audioIn`/`audioOut` are
@@ -289,24 +311,43 @@ export async function meterGeminiSpendForBusiness(args: MeterGeminiSpendArgs): P
         });
     if (error) throw new Error(error.message);
 
-    // First crossing of the shared period cap → one urgent owner alert. This is
-    // the SAME shared fuse the chat-worker (owner chat) and SMS worker route
-    // against; the alert used to fire from those workers' estimate-writes, but
-    // metering is now centralized here, so the alert is too. `mark_usage_cap_alert`
-    // dedupes once-per-period (keyed by the subscription period start), so every
-    // surface that meters can call this and the owner still hears about it once.
+    // First crossing of the shared period cap sends one urgent owner alert.
+    // Crossing 80% of that cap, while still under it, sends a separate
+    // once-per-period warning so the owner can buy a pack before replies
+    // slow down. This is the SAME shared fuse the chat-worker (owner chat)
+    // and SMS worker route against; the alert used to fire from those
+    // workers' estimate-writes, but metering is now centralized here, so the
+    // alert is too. `mark_usage_cap_alert` dedupes once-per-period (keyed by
+    // the subscription period start, one row per cap kind), so every surface
+    // that meters can call this and the owner still hears about each once.
     const row = (Array.isArray(data) ? data[0] : data) as
       | { fuse_newly_tripped?: boolean; spend_micros?: number | string }
       | null
       | undefined;
+    const spendMicros = Number(row?.spend_micros);
+    const notifyUrl = `${process.env.NEXT_PUBLIC_SUPABASE_URL ?? ""}/functions/v1/notifications`;
+    const bearer = notificationsWebhookBearer();
+    const alertPayload = { surface: args.surface, spend_micros: spendMicros || null };
+    // Hard-cap alert wins when one write crosses both 80% and the cap.
+    // The warning uses its own cap_kind, so claiming one does not consume
+    // the other.
     if (row?.fuse_newly_tripped) {
       await sendCapAlertOnce(db, {
         businessId: args.businessId,
         kind: "chat_spend",
         periodKey: periodStart,
-        notifyUrl: `${process.env.NEXT_PUBLIC_SUPABASE_URL ?? ""}/functions/v1/notifications`,
-        bearer: process.env.SUPABASE_SERVICE_ROLE_KEY ?? "",
-        payload: { surface: args.surface, spend_micros: Number(row.spend_micros) || null }
+        notifyUrl,
+        bearer,
+        payload: alertPayload
+      });
+    } else if (chatSpendWarningJustCrossed(spendMicros, costMicros, capMicros)) {
+      await sendCapAlertOnce(db, {
+        businessId: args.businessId,
+        kind: "chat_spend_warning",
+        periodKey: periodStart,
+        notifyUrl,
+        bearer,
+        payload: alertPayload
       });
     }
   } catch (err) {

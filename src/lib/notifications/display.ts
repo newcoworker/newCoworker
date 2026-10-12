@@ -213,6 +213,7 @@ export function notificationLink(n: NotificationLike): NotificationLink {
   if (
     taskType === "sms_cap_reached" ||
     taskType === "chat_spend_cap_reached" ||
+    taskType === "chat_spend_cap_warning" ||
     // Auto-reload stopped for some reason the tenant has to act on. Every one
     // of these is fixed from the billing page (new card, raise the limit,
     // turn it back on), so they all land there.

@@ -8,6 +8,7 @@ import {
 } from "@/lib/telnyx/international-gateway";
 import { intlAlphaProfileId } from "@/lib/telnyx/alpha-sender";
 import { sendCapAlertOnce, smsCapPeriodKey } from "../../../supabase/functions/_shared/cap_alerts";
+import { notificationsWebhookBearer } from "@/lib/notifications/webhook-bearer";
 import { retrySmsReserveAfterAutoReload } from "../../../supabase/functions/_shared/sms_cap_recovery";
 import { toTelnyxIdempotencyKey } from "../../../supabase/functions/_shared/telnyx_idempotency_key";
 
@@ -389,7 +390,7 @@ export async function sendTelnyxSms(
           kind: "sms_monthly",
           periodKey: smsCapPeriodKey(gate?.window_start),
           notifyUrl: `${process.env.NEXT_PUBLIC_SUPABASE_URL ?? ""}/functions/v1/notifications`,
-          bearer: process.env.SUPABASE_SERVICE_ROLE_KEY ?? "",
+          bearer: notificationsWebhookBearer(),
           payload: { surface: "app_send_sms" },
           fetchFn: fetchImpl
         });
