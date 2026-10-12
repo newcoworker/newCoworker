@@ -4133,23 +4133,38 @@ the real answer.
 ### Messenger + Instagram DM conversation channel
 
 A connected Page's Messenger (and linked Instagram professional account's DM)
-conversations are answered automatically: `entry[].messaging[]` events arrive
-on the same `/api/webhooks/meta` callback, land in
-`messenger_conversations`/`messenger_messages` (Meta `mid` dedupes
-redeliveries), and enqueue `messenger_jobs` reply jobs. The internal worker
-(`/api/internal/messenger-worker`, kicked inline by the webhook + swept
-per-minute via the `messenger-jobs-sweep` Edge cron) runs the platform Gemini
-engine (`src/lib/messenger/engine.ts` — same persona vault, spend fuse, and
-restricted customer tool surface as webchat, with lead capture landing on the
-conversation + contacts with `last_channel='messenger'`) and replies through
-the Messenger Send API with the tenant's page token. Sends are refused once
-Meta's **24-hour standard messaging window** closes — nudges beyond it ride
-SMS once the AI captures a phone number. A NEW conversation also fires a
-first-contact webhook flow event (`source: "facebook_messenger"` /
-`"instagram_dm"`, conversation id as the idempotency key). The owner's
-Messenger inbox lives at `/dashboard/messenger` (with manual replies through
-the same window-gated send path); its sidebar item only renders for
-businesses with an active Meta connection.
+conversations are stored and, by default, answered automatically.
+`entry[].messaging[]` events arrive on the same `/api/webhooks/meta`
+callback, land in `messenger_conversations`/`messenger_messages` (Meta `mid`
+dedupes redeliveries), and enqueue `messenger_jobs` reply jobs. The owner
+turns that reply off per business from Dashboard, Integrations, Meta
+(`meta_connections.dm_auto_reply_enabled`, default true). Off still stores
+the inbound message for the Messenger inbox and does not enqueue a job, run
+the Gemini engine, or send the over-cap "temporarily unavailable" line. It
+does not disconnect the Page. Lead ads (`facebook_lead_ads`), first-contact
+webhook flows (`facebook_messenger` / `instagram_dm`), and comment flows
+keep firing. WhatsApp is a separate connection and ignores this switch. A
+full Disconnect deletes the row, so connecting again starts the switch back
+on. Reconnect or change Page keeps the switch, because that path updates
+the same row and does not write this column.
+
+The internal worker (`/api/internal/messenger-worker`, kicked inline by the
+webhook and swept per-minute via the `messenger-jobs-sweep` Edge cron) runs
+the platform Gemini engine (`src/lib/messenger/engine.ts`, same persona
+vault, spend fuse, and restricted customer tool surface as webchat, with
+lead capture landing on the conversation and contacts with
+`last_channel='messenger'`) and replies through the Messenger Send API with
+the tenant's page token. A job already queued when the switch flips off is
+failed terminal (`dm_auto_reply_off`) before the engine runs, so it cannot
+send either. Sends are refused once Meta's **24-hour standard messaging
+window** closes. Nudges beyond it ride SMS once the AI captures a phone
+number. A NEW conversation also fires a first-contact webhook flow event
+(`source: "facebook_messenger"` / `"instagram_dm"`, conversation id as the
+idempotency key), including when auto-reply is off. The owner's Messenger
+inbox lives at `/dashboard/messenger` (with manual replies through the same
+window-gated send path). Manual replies are not gated by the auto-reply
+switch. The sidebar item only renders for businesses with an active Meta
+connection.
 
 ### WhatsApp channel (conversations + outbound)
 

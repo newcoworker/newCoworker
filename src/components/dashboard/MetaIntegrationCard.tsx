@@ -14,6 +14,7 @@
  *   GET    ?businessId=…       (state + Page options while pending)
  *   POST   {businessId, pageId} (finish setup: subscribe + activate)
  *   PATCH  {businessId, isActive}
+ *   PATCH  {businessId, dmAutoReply}
  *   DELETE {businessId}
  */
 
@@ -32,6 +33,12 @@ type MetaConnection = {
   account_name: string | null;
   dataset_id: string | null;
   capi_enabled: boolean;
+  /**
+   * AI replies to Messenger and Instagram DMs. Missing means ON, the
+   * column default, so a row from before the field shipped does not flip
+   * the switch off.
+   */
+  dm_auto_reply_enabled?: boolean;
   is_active: boolean;
   /** Meta is refusing the token; the owner must reconnect. */
   needs_reconnect?: boolean;
@@ -58,6 +65,7 @@ export function MetaIntegrationCard({ businessId, initialConnection }: Props) {
   const [datasetInput, setDatasetInput] = useState(initialConnection?.dataset_id ?? "");
   const [savingDataset, setSavingDataset] = useState(false);
   const [datasetMessage, setDatasetMessage] = useState<string | null>(null);
+  const [savingAutoReply, setSavingAutoReply] = useState(false);
 
   const pending = connection?.status === "pending";
 
@@ -157,6 +165,31 @@ export function MetaIntegrationCard({ businessId, initialConnection }: Props) {
     }
   }
 
+  async function setDmAutoReply(enabled: boolean) {
+    setBanner(null);
+    setSavingAutoReply(true);
+    try {
+      const res = await fetch("/api/integrations/meta", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ businessId, dmAutoReply: enabled })
+      });
+      const json = (await res.json()) as {
+        data?: MetaConnection;
+        error?: { message?: string };
+      };
+      if (!res.ok || !json.data) {
+        setBanner(json.error?.message ?? "Could not update auto-reply");
+        return;
+      }
+      applyConnection(json.data);
+    } catch {
+      setBanner("Network error");
+    } finally {
+      setSavingAutoReply(false);
+    }
+  }
+
   async function disconnect() {
     setBanner(null);
     setRemoving(true);
@@ -185,6 +218,7 @@ export function MetaIntegrationCard({ businessId, initialConnection }: Props) {
   // complete, which is exactly why "Connected" here is the wrong thing to
   // show. Same wording and badge tone Zoom and Slack use for a dead grant.
   const needsReconnect = Boolean(connection?.needs_reconnect);
+  const dmAutoReply = connection?.dm_auto_reply_enabled !== false;
   const statusLabel = needsReconnect
     ? "Needs reconnect"
     : connection?.status === "active"
@@ -328,6 +362,36 @@ export function MetaIntegrationCard({ businessId, initialConnection }: Props) {
             ) : null}
           </div>
           <div className="rounded-md border border-parchment/10 bg-deep-ink/20 p-3">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <p className="text-xs font-semibold text-parchment">
+                  Auto-reply to Messenger &amp; Instagram DMs
+                </p>
+                <p className="text-[11px] text-parchment/40 mt-0.5">
+                  Off keeps the Page connected and saves new DMs for you to answer by
+                  hand, with no automatic reply.
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={dmAutoReply}
+                aria-label="Auto-reply to Messenger and Instagram DMs"
+                disabled={savingAutoReply}
+                onClick={() => void setDmAutoReply(!dmAutoReply)}
+                className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:opacity-50 ${
+                  dmAutoReply ? "bg-claw-green" : "bg-parchment/20"
+                }`}
+              >
+                <span
+                  className={`inline-block h-4 w-4 transform rounded-full bg-deep-ink transition-transform ${
+                    dmAutoReply ? "translate-x-6" : "translate-x-1"
+                  }`}
+                />
+              </button>
+            </div>
+          </div>
+          <div className="rounded-md border border-parchment/10 bg-deep-ink/20 p-3">
             <p className="text-[11px] text-parchment/40">
               Ads feedback:{" "}
               {connection.dataset_id && connection.capi_enabled && connection.is_active ? (
@@ -424,13 +488,25 @@ export function MetaIntegrationCard({ businessId, initialConnection }: Props) {
               webhook AiFlows
             </Link>{" "}
             with source <code className="text-parchment/60">facebook_lead_ads</code>,
-            the same shape as the bridge path, so existing flows keep working.
-            On Standard and above, Messenger and Instagram DMs are answered
-            automatically and appear under{" "}
-            <Link href="/dashboard/messenger" className="text-signal-teal hover:underline">
-              Messenger
-            </Link>
-            .
+            the same shape as the bridge path, so existing flows keep working.{" "}
+            {dmAutoReply ? (
+              <>
+                On Standard and above, Messenger and Instagram DMs are answered
+                automatically and appear under{" "}
+                <Link href="/dashboard/messenger" className="text-signal-teal hover:underline">
+                  Messenger
+                </Link>
+                .
+              </>
+            ) : (
+              <>
+                Messenger and Instagram DMs are saved under{" "}
+                <Link href="/dashboard/messenger" className="text-signal-teal hover:underline">
+                  Messenger
+                </Link>{" "}
+                for you to answer by hand. Your coworker does not reply to them.
+              </>
+            )}
           </p>
         </div>
       )}

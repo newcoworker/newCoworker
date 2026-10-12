@@ -21,7 +21,8 @@ vi.mock("@/lib/db/meta-connections", () => ({
   getMetaPageClaim: vi.fn(),
   getPublicMetaConnection: vi.fn(),
   setMetaConnectionActive: vi.fn(),
-  setMetaConnectionDataset: vi.fn()
+  setMetaConnectionDataset: vi.fn(),
+  setMetaConnectionDmAutoReply: vi.fn()
 }));
 
 vi.mock("@/lib/meta/client", () => ({
@@ -38,7 +39,8 @@ import {
   getMetaPageClaim,
   getPublicMetaConnection,
   setMetaConnectionActive,
-  setMetaConnectionDataset
+  setMetaConnectionDataset,
+  setMetaConnectionDmAutoReply
 } from "@/lib/db/meta-connections";
 import { listManagedPages, subscribePageToLeadgen } from "@/lib/meta/client";
 import { getAuthUser, requireBusinessRole } from "@/lib/auth";
@@ -75,6 +77,10 @@ describe("PATCH /api/integrations/meta", () => {
       ...CONNECTED,
       dataset_id: "1234567890123456"
     } as never);
+    vi.mocked(setMetaConnectionDmAutoReply).mockResolvedValue({
+      ...CONNECTED,
+      dm_auto_reply_enabled: false
+    } as never);
   });
 
   it("saves a numeric dataset id and returns the updated row", async () => {
@@ -104,9 +110,12 @@ describe("PATCH /api/integrations/meta", () => {
 
   it("refuses both intents at once, and neither", async () => {
     expect((await patch({ businessId: BIZ, isActive: false, datasetId: "1" })).status).toBe(400);
+    expect((await patch({ businessId: BIZ, isActive: false, dmAutoReply: false })).status).toBe(400);
+    expect((await patch({ businessId: BIZ, datasetId: "1", dmAutoReply: true })).status).toBe(400);
     expect((await patch({ businessId: BIZ })).status).toBe(400);
     expect(setMetaConnectionDataset).not.toHaveBeenCalled();
     expect(setMetaConnectionActive).not.toHaveBeenCalled();
+    expect(setMetaConnectionDmAutoReply).not.toHaveBeenCalled();
   });
 
   it("explains that a dataset needs a connected Page when no ACTIVE row matched", async () => {
@@ -135,6 +144,48 @@ describe("PATCH /api/integrations/meta", () => {
     vi.mocked(getAuthUser).mockResolvedValue(null as never);
     const res = await patch({ businessId: BIZ, datasetId: "1234567890123456" });
     expect(res.status).toBe(401);
+  });
+
+  it("turns DM auto-reply off and on without touching the other intents", async () => {
+    const off = await patch({ businessId: BIZ, dmAutoReply: false });
+    expect(off.status).toBe(200);
+    const offJson = (await off.json()) as { data: { dm_auto_reply_enabled: boolean } };
+    expect(offJson.data.dm_auto_reply_enabled).toBe(false);
+    expect(setMetaConnectionDmAutoReply).toHaveBeenCalledWith(BIZ, false);
+    expect(setMetaConnectionActive).not.toHaveBeenCalled();
+    expect(setMetaConnectionDataset).not.toHaveBeenCalled();
+
+    vi.mocked(setMetaConnectionDmAutoReply).mockResolvedValue({
+      ...CONNECTED,
+      dm_auto_reply_enabled: true
+    } as never);
+    const on = await patch({ businessId: BIZ, dmAutoReply: true });
+    expect(on.status).toBe(200);
+    expect(setMetaConnectionDmAutoReply).toHaveBeenCalledWith(BIZ, true);
+  });
+
+  it("404s a DM auto-reply change when the business has no Meta connection", async () => {
+    vi.mocked(getPublicMetaConnection).mockResolvedValue(null as never);
+    const res = await patch({ businessId: BIZ, dmAutoReply: false });
+    expect(res.status).toBe(404);
+    expect(setMetaConnectionDmAutoReply).not.toHaveBeenCalled();
+  });
+
+  it("refuses a teammate who cannot manage settings", async () => {
+    vi.mocked(requireBusinessRole).mockRejectedValue(
+      Object.assign(new Error("Forbidden"), { status: 403 })
+    );
+    const res = await patch({ businessId: BIZ, dmAutoReply: false });
+    expect(res.status).toBe(403);
+    expect(setMetaConnectionDmAutoReply).not.toHaveBeenCalled();
+  });
+
+  it("lets an admin using view-as change the switch, same as the rest of the card", async () => {
+    vi.mocked(getAuthUser).mockResolvedValue({ ...OWNER, isAdmin: true } as never);
+    const res = await patch({ businessId: BIZ, dmAutoReply: false });
+    expect(res.status).toBe(200);
+    expect(requireBusinessRole).not.toHaveBeenCalled();
+    expect(setMetaConnectionDmAutoReply).toHaveBeenCalledWith(BIZ, false);
   });
 });
 

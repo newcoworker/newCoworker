@@ -121,6 +121,7 @@ function connection(overrides: Partial<MetaConnectionRow> = {}): MetaConnectionR
     instagram_username: "trulyinsurance",
     dataset_id: null,
     capi_enabled: true,
+    dm_auto_reply_enabled: true,
     is_active: true,
     needs_reauth: false,
     last_healthy_at: null,
