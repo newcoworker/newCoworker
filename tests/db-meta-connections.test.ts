@@ -29,6 +29,7 @@ import {
   savePendingMetaConnection,
   setMetaConnectionActive,
   setMetaConnectionDataset,
+  setMetaConnectionDmAutoReply,
   toPublicMetaConnection,
   listMetaConnectionsByMetaUserId,
   deleteMetaConnectionById,
@@ -107,6 +108,12 @@ describe("toPublicMetaConnection", () => {
     expect(pub.has_page_token).toBe(true);
 
     expect(toPublicMetaConnection(PENDING as never).has_page_token).toBe(false);
+    // Missing column stays ON. An explicit false stays off.
+    expect(toPublicMetaConnection(ACTIVE as never).dm_auto_reply_enabled).toBe(true);
+    expect(
+      toPublicMetaConnection({ ...ACTIVE, dm_auto_reply_enabled: false } as never)
+        .dm_auto_reply_enabled
+    ).toBe(false);
   });
 });
 
@@ -435,6 +442,29 @@ describe("setMetaConnectionActive", () => {
   });
 });
 
+describe("setMetaConnectionDmAutoReply", () => {
+  it("writes the switch and returns the masked row", async () => {
+    const c = chain();
+    c.single.mockResolvedValue({
+      data: { ...ACTIVE, dm_auto_reply_enabled: false },
+      error: null
+    });
+    const pub = await setMetaConnectionDmAutoReply(BIZ, false, makeDb(c));
+    expect(pub.dm_auto_reply_enabled).toBe(false);
+    expect(pub).not.toHaveProperty("page_token_encrypted");
+    const patch = c.update.mock.calls[0][0] as Record<string, unknown>;
+    expect(patch.dm_auto_reply_enabled).toBe(false);
+    expect(patch.updated_at).toEqual(expect.any(String));
+    expect(c.eq).toHaveBeenCalledWith("business_id", BIZ);
+
+    const c2 = chain();
+    c2.single.mockResolvedValue({ data: null, error: { message: "auto-reply toggle fail" } });
+    await expect(setMetaConnectionDmAutoReply(BIZ, true, makeDb(c2))).rejects.toThrow(
+      /auto-reply toggle fail/
+    );
+  });
+});
+
 describe("setMetaConnectionDataset", () => {
   it("writes the owner-entered dataset on an ACTIVE row and returns the masked row", async () => {
     const c = chain();
@@ -507,12 +537,13 @@ describe("default service client", () => {
     });
     await setMetaConnectionActive(BIZ, true);
     await setMetaConnectionDataset(BIZ, "ds-new");
+    await setMetaConnectionDmAutoReply(BIZ, false);
     await deleteMetaConnection(BIZ);
     await listMetaConnectionsByMetaUserId("asid-1");
     await deleteMetaConnectionById("mc-1");
     await setMetaConnectionUserId("mc-1", "asid-1");
     await setMetaTokenInvalid(BIZ, false);
-    expect(defaultClientSpy).toHaveBeenCalledTimes(15);
+    expect(defaultClientSpy).toHaveBeenCalledTimes(16);
   });
 });
 
@@ -539,6 +570,10 @@ describe("meta_user_id lookups (the deauthorize / data-deletion join key)", () =
       makeDb(c2)
     );
     expect(c2.update.mock.calls[0][0]).not.toHaveProperty("meta_user_id");
+    // Reconnect restarts the Page picker but must not flip DM auto-reply
+    // back on. The column is omitted, so the stored value survives.
+    expect(c.update.mock.calls[0][0]).not.toHaveProperty("dm_auto_reply_enabled");
+    expect(c2.update.mock.calls[0][0]).not.toHaveProperty("dm_auto_reply_enabled");
   });
 
   it("finds every connection that person authorized, bounded", async () => {

@@ -595,6 +595,55 @@ describe("processMetaMessageEvent", () => {
     expect(await processMetaMessageEvent(event)).toBe(false);
   });
 
+  it("stores the DM and skips the reply job when auto-reply is off", async () => {
+    getActiveMetaConnectionByPageIdMock.mockResolvedValue({
+      ...CONNECTION,
+      dm_auto_reply_enabled: false
+    });
+    upsertMessengerConversationMock.mockResolvedValue({
+      conversation: { ...CONVERSATION, display_name: "Jane" },
+      isNew: true
+    });
+    appendMessengerMessageMock.mockResolvedValue({ id: 11 });
+    processWebhookFlowEventMock.mockResolvedValue({ enqueued: 1, flowsMatched: 1 });
+
+    expect(await processMetaMessageEvent(EVENT)).toBe(false);
+    expect(appendMessengerMessageMock).toHaveBeenCalledWith({
+      conversationId: CONVERSATION.id,
+      businessId: BIZ,
+      role: "user",
+      content: "Hi there",
+      mid: "m1"
+    });
+    // First-DM webhook flows stay on. The switch only stops the AI reply.
+    expect(processWebhookFlowEventMock).toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({ source: "facebook_messenger" })
+    );
+    expect(insertMessengerJobMock).not.toHaveBeenCalled();
+    // Keeping the row is what makes it show in Messenger, and what stops a
+    // redelivery from inserting it again.
+    expect(deleteMessengerMessageMock).not.toHaveBeenCalled();
+  });
+
+  it("stores an Instagram DM without a reply job when auto-reply is off", async () => {
+    getActiveMetaConnectionByInstagramIdMock.mockResolvedValue({
+      ...CONNECTION,
+      dm_auto_reply_enabled: false
+    });
+    upsertMessengerConversationMock.mockResolvedValue({
+      conversation: { ...CONVERSATION, platform: "instagram" },
+      isNew: false
+    });
+    appendMessengerMessageMock.mockResolvedValue({ id: 12 });
+
+    expect(await processMetaMessageEvent(IG_EVENT)).toBe(false);
+    expect(appendMessengerMessageMock).toHaveBeenCalled();
+    expect(insertMessengerJobMock).not.toHaveBeenCalled();
+    expect(deleteMessengerMessageMock).not.toHaveBeenCalled();
+    expect(processWebhookFlowEventMock).not.toHaveBeenCalled();
+  });
+
   it("skips duplicate redeliveries (mid dedupe returned null)", async () => {
     getActiveMetaConnectionByPageIdMock.mockResolvedValue(CONNECTION);
     upsertMessengerConversationMock.mockResolvedValue({
@@ -789,6 +838,20 @@ describe("processMetaCommentEvent", () => {
     page_id: "p1",
     instagram_account_id: "ig-1"
   };
+
+  it("still starts the comment flow when DM auto-reply is off", async () => {
+    getActiveMetaConnectionByInstagramIdMock.mockResolvedValue({
+      ...CONNECTION,
+      dm_auto_reply_enabled: false
+    });
+    processWebhookFlowEventMock.mockResolvedValue({ enqueued: 1, flowsMatched: 1 });
+
+    expect(await processMetaCommentEvent(EVENT)).toBe(true);
+    expect(processWebhookFlowEventMock).toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({ source: "instagram_comment", eventId: "c-1" })
+    );
+  });
 
   it("resolves the tenant and enqueues a flow event keyed by the comment id", async () => {
     getActiveMetaConnectionByInstagramIdMock.mockResolvedValue(CONNECTION);

@@ -49,6 +49,7 @@ import {
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import type { PlanTier } from "@/lib/plans/tier";
 import { messengerAllowedForTier } from "@/lib/messenger/tier-gate";
+import { metaDmAutoReplyEnabled } from "@/lib/meta/dm-auto-reply";
 import { logger } from "@/lib/logger";
 import { isMetaTokenDead } from "@/lib/meta/client";
 import { reportMetaCallFailure } from "@/lib/meta/token-health";
@@ -63,7 +64,14 @@ export const MESSENGER_WORKER_BATCH_LIMIT = 8;
  * (messenger/instagram) or the Cloud API business token (whatsapp), both
  * keyed by the conversation's stored account key (page_id column).
  */
-export type ResolvedSendAccount = { token: string };
+export type ResolvedSendAccount = {
+  token: string;
+  /**
+   * `meta_connections.dm_auto_reply_enabled`. Omitted means ON, matching
+   * the column default. WhatsApp leaves it unset; the gate ignores it.
+   */
+  dmAutoReplyEnabled?: boolean | null;
+};
 
 /* c8 ignore start -- thin resolution over tested db modules; covered via injected deps */
 async function resolveSendAccountDefault(
@@ -75,7 +83,9 @@ async function resolveSendAccountDefault(
     return connection?.accessToken ? { token: connection.accessToken } : null;
   }
   const connection = await getActiveMetaConnectionByPageId(accountKey);
-  return connection?.pageToken ? { token: connection.pageToken } : null;
+  return connection?.pageToken
+    ? { token: connection.pageToken, dmAutoReplyEnabled: connection.dm_auto_reply_enabled }
+    : null;
 }
 
 async function sendDefault(
@@ -232,6 +242,15 @@ export async function processMessengerJobs(
       const account = await resolveSendAccount(conversation.platform, conversation.page_id);
       if (!account) {
         await failJob("not_connected", conversation.page_id);
+        continue;
+      }
+
+      if (!metaDmAutoReplyEnabled(conversation.platform, account.dmAutoReplyEnabled)) {
+        // The owner turned Messenger/Instagram auto-reply off after this job
+        // was queued (or the webhook and the flip raced). Terminal and quiet:
+        // do not run the engine, which is what would send the over-cap
+        // "temporarily unavailable" line, and do not retry.
+        await failJob("dm_auto_reply_off", "meta_dm_auto_reply_disabled");
         continue;
       }
 
