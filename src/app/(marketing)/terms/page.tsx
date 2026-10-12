@@ -3,6 +3,7 @@ import { LegalPage, LegalSection } from "@/components/legal/LegalPage";
 import { esAlternates } from "@/lib/i18n/es-routes";
 import { contactEmail as resolveContactEmail } from "@/lib/marketing/contact-email";
 import { TIER_LIMITS } from "@/lib/plans/limits";
+import { LEGAL_ENTITY_ADDRESS, LEGAL_ENTITY_NAME } from "@/lib/legal/entity";
 import { TERMS_EFFECTIVE_DATE } from "@/lib/legal/versions";
 
 const EFFECTIVE_DATE = TERMS_EFFECTIVE_DATE;
@@ -26,7 +27,7 @@ export default function TermsPage() {
     >
       <LegalSection title="1. Agreement and Eligibility">
         <p>
-          These Terms form a binding agreement between you and New Coworker. If you use the service on behalf
+          These Terms form a binding agreement between you and {LEGAL_ENTITY_NAME}. If you use the service on behalf
           of a company or other entity, you represent that you have authority to bind that entity, and
           references to “you” include that entity.
         </p>
@@ -242,12 +243,17 @@ export default function TermsPage() {
       <LegalSection title="18. General">
         <p>
           These Terms, together with any additional written terms we provide for specific services, are the
-          entire agreement between you and New Coworker regarding the service. If any provision is held
+          entire agreement between you and {LEGAL_ENTITY_NAME} regarding the service. If any provision is held
           unenforceable, the remaining provisions will remain in effect. Failure to enforce a provision is not a waiver.
         </p>
       </LegalSection>
 
       <LegalSection title="19. Contact">
+        <p>
+          {LEGAL_ENTITY_NAME}
+          <br />
+          {LEGAL_ENTITY_ADDRESS}
+        </p>
         <p>
           Questions about these Terms may be sent to{" "}
           <a className="text-signal-teal hover:text-parchment" href={`mailto:${contactEmail}`}>{contactEmail}</a>.
