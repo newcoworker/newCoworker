@@ -6,6 +6,7 @@
  * developer mode or a pasted MCP URL. Claude still uses that pasted URL, so
  * its card copy stays.
  */
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import en from "../messages/en.json";
 import es from "../messages/es.json";
@@ -84,5 +85,33 @@ describe("ChatGPT install copy", () => {
     expect(esPage.addNote).toBe(ES_PAGE_NOTE);
     expect(esPage.privacyRemove).toBe(ES_PAGE_REMOVE);
     expect(esPage).not.toHaveProperty("step3");
+  });
+
+  it("says ChatGPT can ask the coworker to place a call", () => {
+    const page = en.marketing.chatgptPage;
+    expect(page.metaDescription).toContain("place a call");
+    expect(page.heroSubtitle).toContain("place a call");
+    expect(page.featureCallTitle).toBe("Place a call");
+    expect(page.featureCallBody).toContain("does not hear the call");
+    expect(page.access8).toContain("Standard plan");
+    expect(page.access8).toContain("Settings, Notifications");
+    expect(page.access8).toContain("confirm with you first");
+
+    expect(en.marketing.integrationsPage.chatgpt.description).toContain("place a call");
+    expect(en.dashboard.integrationsMcp.chatgpt.blurb).toContain("place a call");
+
+    const esPage = es.marketing.chatgptPage;
+    expect(esPage.metaDescription).toContain("pide una llamada");
+    expect(esPage.heroSubtitle).toContain("haga una llamada");
+    expect(esPage.featureCallTitle).toBe("Haz una llamada");
+    expect(esPage.featureCallBody).toContain("no escucha la llamada");
+    expect(esPage.access8).toContain("plan Standard");
+    expect(esPage.access8).toContain("Configuración, Notificaciones");
+    expect(es.marketing.integrationsPage.chatgpt.description).toContain("pedir una llamada");
+    expect(es.dashboard.integrationsMcp.chatgpt.blurb).toContain("pedir una llamada");
+
+    const source = readFileSync("src/app/(marketing)/integrations/chatgpt/page.tsx", "utf8");
+    expect(source).toContain("CAPABILITY_COUNT = 8");
+    expect(source).toContain('t("featureCallTitle")');
   });
 });

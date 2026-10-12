@@ -1,6 +1,6 @@
 ---
 name: project-chatgpt-app-is-an-mcp-server
-description: "A ChatGPT app IS a remote MCP server at /api/mcp/chatgpt; v1.0.0 PUBLISHED Sep 23 2026; rejected Aug 19 for missing sandbox, rejected Sep 1 because submitted test cases did not match live tool output; reviewer test texts land on Brian's phone AS DESIGNED"
+description: "A ChatGPT app IS a remote MCP server at /api/mcp/chatgpt; v2.0.0 PUBLISHED Oct 12 2026 with place_call; v1.0.0 published Sep 23; rejected Aug 19 for missing sandbox, rejected Sep 1 because submitted test cases did not match live tool output; reviewer test texts land on Brian's phone AS DESIGNED"
 metadata: 
   node_type: memory
   type: project
@@ -110,9 +110,18 @@ calls.", "Find a customer by name and tell me what you know about them."
 
 **Approved Sep 15 2026. Published Sep 23 2026.** Email: "ChatGPT Plugin
 Submission Approved" for the ChatGPT app (v1.0.0), app id
-`asdk_app_6a7eba8aeff08191bb01050c2f6d4ab5`. The Plugins page now reads
+`asdk_app_6a7eba8aeff08191bb01050c2f6d4ab5`. The Plugins page then read
 Published, with View in Directory at
 https://chatgpt.com/plugins/plugin_asdk_app_6a7eba8aeff08191bb01050c2f6d4ab5.
+
+**v2.0.0 adds `place_call` and was published Oct 12 2026.** PR #1905 put
+the tool on the live server Sep 23. OpenAI will not change a published tool
+list in place, so a new draft was scanned and submitted that night. Email
+Oct 8 approved it. Brian published it the morning of Oct 12. The directory
+link is unchanged. Customer copy must say ChatGPT can ask the coworker to
+place a call. A call needs Standard or higher and an alert phone in
+Settings, Notifications. Inbound forwarding to Grok or Muse was never
+started.
 Customer copy tells people to open Plugins, search, and install. The
 dashboard ChatGPT card does not show the pasted URL.
 

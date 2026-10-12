@@ -38,6 +38,7 @@ describe("integrations registry", () => {
     expect(retiredIntegrationHref("workspace")).toBe("/dashboard/integrations");
     expect(retiredIntegrationHref("microsoft")).toBeNull();
     expect(retiredIntegrationHref("not-a-real-integration")).toBeNull();
+    expect(getIntegration("chatgpt")?.benefit).toContain("place a call");
   });
 
   it("marks only the API-key surface as owner-only", () => {

@@ -29,6 +29,12 @@ described below. Build the sandbox first.
 > install copy points at Plugins in ChatGPT (search New Coworker), not the
 > old app directory and not developer mode. No MCP or sandbox change was
 > required to publish.
+>
+> **v2.0.0 approved 2026-10-08, published 2026-10-12.** Adds `place_call`.
+> The submitted case asks the reviewer to call Maria Alvarez on the Cedar
+> Street Dental demo. That demo has no alert phone, so the correct result is
+> the refusal that says to set one in Settings, Notifications. No call is
+> dialed.
 
 ### Build it with the script
 
