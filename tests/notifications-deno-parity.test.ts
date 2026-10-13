@@ -356,3 +356,13 @@ describe("both dispatchers raise the admin alarm when a channel fails", () => {
     ).toMatch(/await reportFailedChannels\(/);
   });
 });
+
+describe("the digest mails each address on its own", () => {
+  it("does not put the whole list on one message", () => {
+    const send = DENO_DIGEST.slice(DENO_DIGEST.indexOf("if (emailWanted)"));
+    expect(send).toContain("for (const recipient of recipients)");
+    expect(send).toContain("recipientEmail: recipient");
+    expect(send).not.toMatch(/to:\s*recipients\b/);
+    expect(send).not.toContain("recipientEmail: recipientLog");
+  });
+});
