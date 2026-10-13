@@ -260,6 +260,34 @@ describe("salvageFlowDefinition: semantic repair loop", () => {
     expect(res!.warnings.join(" ")).toContain("Adjusted step 1");
   });
 
+  it("mends attachScreenshot on send_sms and notify_lead_owner", () => {
+    const res = salvageFlowDefinition({
+      version: 1,
+      trigger: { channel: "manual" },
+      steps: [
+        {
+          id: "t",
+          type: "send_sms",
+          to: "+15555550123",
+          body: "Hi",
+          attachScreenshot: true
+        },
+        {
+          id: "n",
+          type: "notify_lead_owner",
+          message: "Hi",
+          unownedFallback: "team",
+          attachScreenshot: true
+        }
+      ]
+    });
+    const sms = res!.definition.steps[0];
+    const owner = res!.definition.steps[1];
+    expect(sms.type === "send_sms" && sms.attachScreenshot).toBeUndefined();
+    expect(owner.type === "notify_lead_owner" && owner.attachScreenshot).toBeUndefined();
+    expect(owner.type === "notify_lead_owner" && owner.unownedFallback).toBe("team");
+  });
+
   it("mends a sleep with both wait modes by keeping the relative minutes", () => {
     const res = salvageFlowDefinition({
       version: 1,
