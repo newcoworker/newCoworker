@@ -203,6 +203,21 @@ describe("cookie parse and set", () => {
     expect(signupAttributionAuthData(header).signup_attribution?.first.utm_source).toBe("google");
   });
 
+  it("keeps percent-encoded landing pages and referrers after the cookie is read", () => {
+    const landing = "/offer?q=roof%20repair&note=%22quoted%22";
+    const referrer = "https://news.example/a%26b%5C";
+    const attr = visit({ pathname: "/offer", search: "?q=roof%20repair&note=%22quoted%22", referrer });
+    expect(attr.first.landing).toBe(landing);
+    expect(attr.first.referrer).toBe(referrer);
+    const set = formatAttributionSetCookie(attr, false);
+    const value = set.split(";")[0].slice(SIGNUP_ATTRIBUTION_COOKIE.length + 1);
+    const header = `${SIGNUP_ATTRIBUTION_COOKIE}=${value}`;
+    const read = attributionFromCookieHeader(header);
+    expect(read?.first.landing).toBe(landing);
+    expect(read?.first.referrer).toBe(referrer);
+    expect(signupAttributionAuthData(header).signup_attribution?.first.landing).toBe(landing);
+  });
+
   it("rejects junk cookies and ignores a pixel id that is not Meta's shape", () => {
     expect(parseAttributionCookie(null)).toBeNull();
     expect(parseAttributionCookie("not json")).toBeNull();
@@ -235,6 +250,15 @@ describe("cookie parse and set", () => {
       })
     )}"`;
     expect(parseAttributionCookie(quoted)?.first.landing).toBe("/pricing");
+    expect(
+      parseAttributionCookie(
+        JSON.stringify({
+          first: { at: "2026-10-13T18:00:00.000Z" },
+          last: { at: "2026-10-13T18:00:00.000Z" },
+          captured_at: "2026-10-01T00:00:00.000Z"
+        })
+      )?.captured_at
+    ).toBe("2026-10-01T00:00:00.000Z");
     const bare = attributionFromCookieHeader(
       `${SIGNUP_ATTRIBUTION_COOKIE}=${encodeURIComponent(
         JSON.stringify({

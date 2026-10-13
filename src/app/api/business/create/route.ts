@@ -115,7 +115,7 @@ export async function POST(request: Request) {
         await ensureSignupAttribution({
           businessId: existing.id,
           email: ownerEmail,
-          phone: body.phone,
+          phone: coerceOwnerPhoneToE164(body.phone),
           cookieHeader: request.headers.get("cookie")
         });
         return successResponse({ businessId: existing.id, onboardingToken });

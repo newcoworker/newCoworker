@@ -153,6 +153,9 @@ describe("/api/business/create, anonymous Stripe-first flow", () => {
     expect(res.status).toBe(200);
     expect(body.data).toEqual({ businessId: BIZ, onboardingToken: ONBOARDING_TOKEN });
     expect(createBusiness).not.toHaveBeenCalled();
+    expect(ensureSignupAttribution).toHaveBeenCalledWith(
+      expect.objectContaining({ businessId: BIZ, phone: null })
+    );
   });
 
   it("blank/absent phone stays optional, no phone persisted, no rejection", async () => {
@@ -493,7 +496,7 @@ describe("/api/business/create, Step 1 dropdown teamSize → integer mapping", (
     expect(ensureSignupAttribution).toHaveBeenCalledWith({
       businessId: BIZ,
       email: PENDING_EMAIL,
-      phone: "(602) 555-1212",
+      phone: "+16025551212",
       cookieHeader: null
     });
   });

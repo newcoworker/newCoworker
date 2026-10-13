@@ -241,21 +241,7 @@ function metaLeadFromUnknown(value: unknown): SignupMetaLead | null {
   return { leadgen_id: leadgenId, matched_on: matchedOn, submission_id: submissionId };
 }
 
-export function parseAttributionCookie(raw: string | null | undefined): SignupAttribution | null {
-  if (!raw) return null;
-  let text = raw.trim();
-  if (text.startsWith("\"") && text.endsWith("\"")) text = text.slice(1, -1);
-  try {
-    text = decodeURIComponent(text);
-  } catch {
-    // Already decoded, or not a URI component. Parse the raw text.
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    return null;
-  }
+function attributionFromParsed(parsed: unknown): SignupAttribution | null {
   if (!parsed || typeof parsed !== "object") return null;
   const record = parsed as Record<string, unknown>;
   const first = touchFromUnknown(record.first);
@@ -268,6 +254,33 @@ export function parseAttributionCookie(raw: string | null | undefined): SignupAt
     last,
     captured_at: captured || first.at
   };
+}
+
+function parseJsonValue(text: string): { ok: true; value: unknown } | { ok: false } {
+  try {
+    return { ok: true, value: JSON.parse(text) };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export function parseAttributionCookie(raw: string | null | undefined): SignupAttribution | null {
+  if (!raw) return null;
+  let text = raw.trim();
+  if (text.startsWith("\"") && text.endsWith("\"")) text = text.slice(1, -1);
+  // readCookieValue already decoded the cookie. Parsing first keeps a
+  // landing page or referrer that itself contains %20, %22, or %5C.
+  // Decode only when the text is still the encoded cookie blob.
+  const direct = parseJsonValue(text);
+  if (direct.ok) return attributionFromParsed(direct.value);
+  try {
+    text = decodeURIComponent(text);
+  } catch {
+    return null;
+  }
+  const decoded = parseJsonValue(text);
+  if (!decoded.ok) return null;
+  return attributionFromParsed(decoded.value);
 }
 
 export function parseStoredAttribution(value: unknown): SignupAttribution | null {
