@@ -368,6 +368,13 @@ export type StepAction =
        */
       mediaUrl?: string;
       /**
+       * When true, the worker signs `scope.vars.screenshot_path` and sends
+       * that URL as MMS next to `mediaUrl` (if any). Omitted unless the step
+       * asked for it, so a plain text plan stays unchanged. Skip plans omit
+       * it too: there is no send to attach to.
+       */
+      attachScreenshot?: boolean;
+      /**
        * Set when a TEMPLATED recipient resolved to nothing usable (the lead
        * had no phone, or the self-number scrub cleared a bogus extraction).
        * The worker skips the send with an actions_taken note instead of
@@ -540,6 +547,12 @@ export type StepAction =
       unownedFallback?: "owner" | "team";
       /** Rendered tag filter for a team alert ("" = no filter). */
       teamTag?: string;
+      /**
+       * When true, the worker signs the run's latest browse screenshot and
+       * attaches it as MMS on the contact-owner text, the team alert, and
+       * the business-owner fallback. Omitted unless the step asked for it.
+       */
+      attachScreenshot?: boolean;
     }
   // Arm the business's voice_expected_transfers window (see the FlowStep doc).
   // toRef passes through UNRESOLVED, the worker resolves the person's CURRENT
@@ -1076,6 +1089,10 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
         const candidate = typeof rawMedia === "string" ? rawMedia.trim() : "";
         if (/^https?:\/\//i.test(candidate)) mediaUrl = candidate;
       }
+      // One flag for every real send. Skip plans below omit it on purpose:
+      // there is no message to attach the image to.
+      const shot =
+        step.attachScreenshot === true ? { attachScreenshot: true as const } : {};
       let quiet: SendSmsQuietPlan | undefined;
       if (step.quietHours) {
         const q = step.quietHours;
@@ -1108,7 +1125,8 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
             body: step.body,
             toAgentName: step.toAgentName.trim(),
             ...(quiet ? { quiet } : {}),
-            ...(mediaUrl ? { mediaUrl } : {})
+            ...(mediaUrl ? { mediaUrl } : {}),
+            ...shot
           }
         };
       }
@@ -1132,7 +1150,8 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
             body: step.body,
             toAgentNameValue: wanted,
             ...(quiet ? { quiet } : {}),
-            ...(mediaUrl ? { mediaUrl } : {})
+            ...(mediaUrl ? { mediaUrl } : {}),
+            ...shot
           }
         };
       }
@@ -1148,7 +1167,8 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
             body: step.body,
             toRef: step.toRef,
             ...(quiet ? { quiet } : {}),
-            ...(mediaUrl ? { mediaUrl } : {})
+            ...(mediaUrl ? { mediaUrl } : {}),
+            ...shot
           }
         };
       }
@@ -1187,7 +1207,8 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
             recipients,
             body,
             ...(quiet ? { quiet } : {}),
-            ...(mediaUrl ? { mediaUrl } : {})
+            ...(mediaUrl ? { mediaUrl } : {}),
+            ...shot
           }
         };
       }
@@ -1232,7 +1253,8 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
           to,
           body,
           ...(quiet ? { quiet } : {}),
-          ...(mediaUrl ? { mediaUrl } : {})
+          ...(mediaUrl ? { mediaUrl } : {}),
+          ...shot
         }
       };
     }
@@ -1688,7 +1710,8 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
           ...(phone ? { phone } : {}),
           ...(name ? { name } : {}),
           ...(step.unownedFallback ? { unownedFallback: step.unownedFallback } : {}),
-          ...(teamTag ? { teamTag } : {})
+          ...(teamTag ? { teamTag } : {}),
+          ...(step.attachScreenshot === true ? { attachScreenshot: true as const } : {})
         }
       };
     }

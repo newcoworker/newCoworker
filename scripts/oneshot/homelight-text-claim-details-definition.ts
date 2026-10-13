@@ -70,7 +70,13 @@ export type Step = Record<string, unknown> & {
   type?: string;
   body?: string;
   message?: string;
-  when?: { var?: string; equals?: string; notEquals?: string; contains?: string };
+  when?: {
+    var?: string;
+    equals?: string;
+    notEquals?: string;
+    contains?: string;
+    blank?: true;
+  };
   fields?: Array<{ name?: string; description?: string }>;
   branches?: Array<
     Record<string, unknown> & {

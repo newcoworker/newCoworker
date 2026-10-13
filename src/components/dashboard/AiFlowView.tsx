@@ -431,6 +431,7 @@ function StepBody({ step, coworkerEmail }: { step: FlowStep; coworkerEmail?: str
               mono
             />
           )}
+          {step.attachScreenshot && <Chip>Attaches an earlier screenshot</Chip>}
           {step.quietHours && (
             <div className="rounded-md border border-parchment/10 bg-deep-ink/30 p-3 space-y-2">
               <div className="text-xs font-semibold text-parchment/60">Quiet hours</div>
@@ -545,6 +546,14 @@ function StepBody({ step, coworkerEmail }: { step: FlowStep; coworkerEmail?: str
       return <Row label="Approval prompt" value={step.prompt} />;
     case "notify_owner":
       return <Row label="Owner message" value={step.message} />;
+    case "notify_lead_owner":
+      return (
+        <>
+          <Row label="Lead owner message" value={step.message} />
+          {step.unownedFallback === "team" && <Chip>Team alert when nobody owns the lead</Chip>}
+          {step.attachScreenshot && <Chip>Attaches an earlier screenshot</Chip>}
+        </>
+      );
     case "http_call":
       return (
         <>
