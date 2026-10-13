@@ -4,9 +4,14 @@ import { useState, useEffect } from "react";
 import Link from "next/link";
 import { useTranslations } from "next-intl";
 import { Button } from "@/components/ui/Button";
+import { EmailAddressList } from "@/components/dashboard/EmailAddressList";
 import { Input } from "@/components/ui/Input";
 import type { NotificationPreferencesRow } from "@/lib/db/notification-preferences";
 import { allChannelTogglesOff } from "@/lib/notifications/channel-toggles";
+import {
+  emailRowsFromStored,
+  parseNotificationEmailInput
+} from "@/lib/notifications/email-list";
 import { smsReachability } from "@/lib/phone/deliverability";
 
 type Props = {
@@ -97,15 +102,25 @@ export function NotificationPreferences({ businessId, initial, whatsappConnected
   const [categoryTeam, setCategoryTeam] = useState(initial.category_team ?? true);
   const [categorySystem, setCategorySystem] = useState(initial.category_system ?? true);
   const [phone, setPhone] = useState(initial.phone_number ?? "");
-  const [alertEmail, setAlertEmail] = useState(initial.alert_email ?? "");
-  const [digestEmailDaily, setDigestEmailDaily] = useState(initial.digest_email_daily ?? "");
-  const [digestEmailWeekly, setDigestEmailWeekly] = useState(initial.digest_email_weekly ?? "");
+  const [alertEmails, setAlertEmails] = useState(() => emailRowsFromStored(initial.alert_email));
+  const [digestEmailDaily, setDigestEmailDaily] = useState(() =>
+    emailRowsFromStored(initial.digest_email_daily)
+  );
+  const [digestEmailWeekly, setDigestEmailWeekly] = useState(() =>
+    emailRowsFromStored(initial.digest_email_weekly)
+  );
+  const [emailInvalid, setEmailInvalid] = useState({
+    alert: false,
+    daily: false,
+    weekly: false
+  });
   const [unsubscribedAt, setUnsubscribedAt] = useState<string | null>(initial.unsubscribed_at);
   const [loading, setLoading] = useState(false);
   const [unsubscribing, setUnsubscribing] = useState(false);
   const [confirmingUnsub, setConfirmingUnsub] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const tDeliverability = useTranslations("dashboard.phoneDeliverability");
+  const tPage = useTranslations("dashboard.notificationsPage");
 
   // The alert phone is exactly the number that silently goes dark when it
   // is outside NANP (our long codes cannot originate international SMS),
@@ -144,9 +159,10 @@ export function NotificationPreferences({ businessId, initial, whatsappConnected
     setCategoryTeam(initial.category_team ?? true);
     setCategorySystem(initial.category_system ?? true);
     setPhone(initial.phone_number ?? "");
-    setAlertEmail(initial.alert_email ?? "");
-    setDigestEmailDaily(initial.digest_email_daily ?? "");
-    setDigestEmailWeekly(initial.digest_email_weekly ?? "");
+    setAlertEmails(emailRowsFromStored(initial.alert_email));
+    setDigestEmailDaily(emailRowsFromStored(initial.digest_email_daily));
+    setDigestEmailWeekly(emailRowsFromStored(initial.digest_email_weekly));
+    setEmailInvalid({ alert: false, daily: false, weekly: false });
     setUnsubscribedAt(initial.unsubscribed_at);
   }, [initial]);
 
@@ -176,13 +192,27 @@ export function NotificationPreferences({ businessId, initial, whatsappConnected
     setCategoryTeam(prefs.category_team ?? true);
     setCategorySystem(prefs.category_system ?? true);
     setPhone(prefs.phone_number ?? "");
-    setAlertEmail(prefs.alert_email ?? "");
-    setDigestEmailDaily(prefs.digest_email_daily ?? "");
-    setDigestEmailWeekly(prefs.digest_email_weekly ?? "");
+    setAlertEmails(emailRowsFromStored(prefs.alert_email));
+    setDigestEmailDaily(emailRowsFromStored(prefs.digest_email_daily));
+    setDigestEmailWeekly(emailRowsFromStored(prefs.digest_email_weekly));
+    setEmailInvalid({ alert: false, daily: false, weekly: false });
     setUnsubscribedAt(prefs.unsubscribed_at);
   }
 
   async function save() {
+    const alertParsed = parseNotificationEmailInput(alertEmails);
+    const dailyParsed = parseNotificationEmailInput(digestEmailDaily);
+    const weeklyParsed = parseNotificationEmailInput(digestEmailWeekly);
+    if (!alertParsed.ok || !dailyParsed.ok || !weeklyParsed.ok) {
+      setEmailInvalid({
+        alert: !alertParsed.ok,
+        daily: !dailyParsed.ok,
+        weekly: !weeklyParsed.ok
+      });
+      setMessage(tPage("invalidEmail"));
+      return;
+    }
+    setEmailInvalid({ alert: false, daily: false, weekly: false });
     setLoading(true);
     setMessage(null);
     try {
@@ -218,9 +248,9 @@ export function NotificationPreferences({ businessId, initial, whatsappConnected
           category_team: categoryTeam,
           category_system: categorySystem,
           phone_number: phone.trim() || null,
-          alert_email: alertEmail.trim() || "",
-          digest_email_daily: digestEmailDaily.trim() || "",
-          digest_email_weekly: digestEmailWeekly.trim() || ""
+          alert_email: alertParsed.emails,
+          digest_email_daily: dailyParsed.emails,
+          digest_email_weekly: weeklyParsed.emails
         })
       });
       const json = await res.json();
@@ -497,29 +527,50 @@ export function NotificationPreferences({ businessId, initial, whatsappConnected
             </p>
           )}
         </div>
-        <Input
+        <EmailAddressList
+          idPrefix="alert-email"
           label="Alert email"
-          type="email"
-          value={alertEmail}
-          onChange={(e) => setAlertEmail(e.target.value)}
+          rows={alertEmails}
+          onChange={(rows) => {
+            setAlertEmails(rows);
+            setEmailInvalid((current) => ({ ...current, alert: false }));
+          }}
           placeholder="you@company.com"
           disabled={loading || unsubscribing}
+          addLabel={tPage("addAnotherEmail")}
+          removeLabel={tPage("removeEmail")}
+          invalidLabel={tPage("invalidEmail")}
+          showInvalid={emailInvalid.alert}
         />
-        <Input
+        <EmailAddressList
+          idPrefix="digest-email-daily"
           label="Daily digest email (optional)"
-          type="email"
-          value={digestEmailDaily}
-          onChange={(e) => setDigestEmailDaily(e.target.value)}
-          placeholder={alertEmail.trim() || "defaults to alert email"}
+          rows={digestEmailDaily}
+          onChange={(rows) => {
+            setDigestEmailDaily(rows);
+            setEmailInvalid((current) => ({ ...current, daily: false }));
+          }}
+          placeholder={alertEmails.map((row) => row.trim()).find(Boolean) || "defaults to alert email"}
           disabled={loading || unsubscribing}
+          addLabel={tPage("addAnotherEmail")}
+          removeLabel={tPage("removeEmail")}
+          invalidLabel={tPage("invalidEmail")}
+          showInvalid={emailInvalid.daily}
         />
-        <Input
+        <EmailAddressList
+          idPrefix="digest-email-weekly"
           label="Weekly digest email (optional)"
-          type="email"
-          value={digestEmailWeekly}
-          onChange={(e) => setDigestEmailWeekly(e.target.value)}
-          placeholder={alertEmail.trim() || "defaults to alert email"}
+          rows={digestEmailWeekly}
+          onChange={(rows) => {
+            setDigestEmailWeekly(rows);
+            setEmailInvalid((current) => ({ ...current, weekly: false }));
+          }}
+          placeholder={alertEmails.map((row) => row.trim()).find(Boolean) || "defaults to alert email"}
           disabled={loading || unsubscribing}
+          addLabel={tPage("addAnotherEmail")}
+          removeLabel={tPage("removeEmail")}
+          invalidLabel={tPage("invalidEmail")}
+          showInvalid={emailInvalid.weekly}
         />
       </div>
 

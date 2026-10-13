@@ -89,7 +89,7 @@ describe("db/notification-preferences", () => {
       ownerEmail: "owner@biz.com",
       businessPhone: "5551112222"
     });
-    expect(c.alert_email).toBe("u@example.com");
+    expect(c.alert_email).toEqual(["u@example.com"]);
     expect(c.phone_number).toBe("+15551112222");
   });
 
@@ -124,7 +124,7 @@ describe("db/notification-preferences", () => {
         ownerEmail: " fallback@biz.com ",
         businessPhone: " +12225550100 "
       })
-    ).toEqual({ alert_email: "fallback@biz.com", phone_number: "+12225550100" });
+    ).toEqual({ alert_email: ["fallback@biz.com"], phone_number: "+12225550100" });
 
     expect(
       initialNotificationPreferenceContactsFromSeeds({
@@ -143,7 +143,7 @@ describe("db/notification-preferences", () => {
       ownerEmail: "owner@biz.com",
       businessPhone: "5550001111"
     });
-    expect(c.alert_email).toBe("u@prio.com");
+    expect(c.alert_email).toEqual(["u@prio.com"]);
     expect(c.phone_number).toBe("+15550001111");
   });
 
@@ -155,7 +155,7 @@ describe("db/notification-preferences", () => {
         ownerEmail: " owner@biz.com ",
         businessPhone: " \n "
       })
-    ).toEqual({ alert_email: "owner@biz.com", phone_number: null });
+    ).toEqual({ alert_email: ["owner@biz.com"], phone_number: null });
 
     expect(
       initialNotificationPreferenceContactsFromSeeds({
@@ -179,7 +179,7 @@ describe("db/notification-preferences", () => {
       }
     );
     expect(merged).toEqual({
-      alert_email: "u@example.com",
+      alert_email: ["u@example.com"],
       phone_number: "+15551112222"
     });
   });
@@ -195,7 +195,7 @@ describe("db/notification-preferences", () => {
       }
     );
     expect(merged).toEqual({
-      alert_email: "kept@stored.com",
+      alert_email: ["kept@stored.com"],
       phone_number: "+19998887777"
     });
   });
@@ -211,7 +211,7 @@ describe("db/notification-preferences", () => {
       }
     );
     expect(merged).toEqual({
-      alert_email: "owner@biz.com",
+      alert_email: ["owner@biz.com"],
       phone_number: "+15553334444"
     });
   });
@@ -315,7 +315,7 @@ describe("db/notification-preferences", () => {
     expect(insertChain.insert).toHaveBeenCalledWith(
       expect.objectContaining({
         business_id: "biz-1",
-        alert_email: "dash@biz.com",
+        alert_email: ["dash@biz.com"],
         phone_number: "+15550001111"
       })
     );
@@ -350,7 +350,7 @@ describe("db/notification-preferences", () => {
   it("getOrCreateNotificationPreferences ignores contactSeeds when row exists", async () => {
     const seeded = {
       ...PREFS,
-      alert_email: "already@saved.com",
+      alert_email: ["already@saved.com"],
       phone_number: null
     };
     const chain = {
@@ -372,7 +372,7 @@ describe("db/notification-preferences", () => {
         businessPhone: null
       }
     });
-    expect(row.alert_email).toBe("already@saved.com");
+    expect(row.alert_email).toEqual(["already@saved.com"]);
   });
 
   it("getOrCreateNotificationPreferences throws on insert error", async () => {
@@ -587,7 +587,7 @@ describe("db/notification-preferences", () => {
         data: {
           ...PREFS,
           phone_number: "+1",
-          alert_email: "a@b.com",
+          alert_email: ["a@b.com"],
           email_digest: false
         },
         error: null
@@ -604,20 +604,20 @@ describe("db/notification-preferences", () => {
         email_urgent: true,
         dashboard_alerts: false,
         phone_number: "+1",
-        alert_email: "a@b.com",
+        alert_email: ["a@b.com"],
         email_digest: false
       },
       shared as never
     );
     expect(row.phone_number).toBe("+1");
-    expect(row.alert_email).toBe("a@b.com");
+    expect(row.alert_email).toEqual(["a@b.com"]);
     expect(updateChain.update).toHaveBeenCalledWith(
       expect.objectContaining({
         sms_urgent: false,
         email_urgent: true,
         dashboard_alerts: false,
         phone_number: "+1",
-        alert_email: "a@b.com",
+        alert_email: ["a@b.com"],
         email_digest: false
       })
     );
@@ -637,8 +637,8 @@ describe("db/notification-preferences", () => {
       single: vi.fn().mockResolvedValue({
         data: {
           ...PREFS,
-          digest_email_daily: "daily@biz.com",
-          digest_email_weekly: "weekly@biz.com"
+          digest_email_daily: ["daily@biz.com"],
+          digest_email_weekly: ["weekly@biz.com"]
         },
         error: null
       })
@@ -649,15 +649,15 @@ describe("db/notification-preferences", () => {
 
     const row = await updateNotificationPreferences(
       "biz-1",
-      { digest_email_daily: "daily@biz.com", digest_email_weekly: "weekly@biz.com" },
+      { digest_email_daily: ["daily@biz.com"], digest_email_weekly: ["weekly@biz.com"] },
       shared as never
     );
-    expect(row.digest_email_daily).toBe("daily@biz.com");
-    expect(row.digest_email_weekly).toBe("weekly@biz.com");
+    expect(row.digest_email_daily).toEqual(["daily@biz.com"]);
+    expect(row.digest_email_weekly).toEqual(["weekly@biz.com"]);
     expect(updateChain.update).toHaveBeenCalledWith(
       expect.objectContaining({
-        digest_email_daily: "daily@biz.com",
-        digest_email_weekly: "weekly@biz.com"
+        digest_email_daily: ["daily@biz.com"],
+        digest_email_weekly: ["weekly@biz.com"]
       })
     );
   });
@@ -1039,9 +1039,9 @@ describe("db/notification-preferences", () => {
       category_system: false,
       digest_customer_facing_only: true,
       phone_number: "+15551230000",
-      alert_email: "alerts@example.com",
-      digest_email_daily: "daily@example.com",
-      digest_email_weekly: "weekly@example.com",
+      alert_email: ["alerts@example.com"],
+      digest_email_daily: ["daily@example.com"],
+      digest_email_weekly: ["weekly@example.com"],
       unsubscribed_at: "2026-01-02T00:00:00Z"
     };
 

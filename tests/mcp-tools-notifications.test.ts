@@ -14,7 +14,11 @@ vi.mock("@/lib/notifications/preferences-tool", async (importOriginal) => {
 });
 vi.mock("@/lib/db/notification-preferences", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/db/notification-preferences")>();
-  return { ...actual, getNotificationPreferences: vi.fn() };
+  return {
+    ...actual,
+    getNotificationPreferences: vi.fn(),
+    updateNotificationPreferences: vi.fn()
+  };
 });
 
 import { McpToolError, requireMcpBusinessRole } from "@/lib/mcp/auth";
@@ -25,7 +29,8 @@ import {
 import { applyNotificationPreferenceToggles } from "@/lib/notifications/preferences-tool";
 import {
   defaultNotificationPreferencesRow,
-  getNotificationPreferences
+  getNotificationPreferences,
+  updateNotificationPreferences
 } from "@/lib/db/notification-preferences";
 import { runTool } from "./helpers/run-mcp-tool";
 
@@ -70,13 +75,69 @@ describe("update_notification_preferences (MCP)", () => {
     expect(result.updated).toEqual({ customer_reply_alerts: true });
   });
 
-  it("declares boolean toggles only, recipients are not in the schema", () => {
+  it("accepts email lists and still refuses the phone and unsubscribe", () => {
     const keys = Object.keys(updateNotificationPreferencesTool.schema);
     expect(keys).toContain("customer_reply_alerts");
     expect(keys).toContain("sms_urgent");
+    expect(keys).toContain("alert_email");
+    expect(keys).toContain("digest_email_daily");
+    expect(keys).toContain("digest_email_weekly");
     expect(keys).not.toContain("phone_number");
-    expect(keys).not.toContain("alert_email");
     expect(keys).not.toContain("unsubscribed_at");
+  });
+
+  it("stores a single address string and an array, and returns lists", async () => {
+    vi.mocked(updateNotificationPreferences).mockResolvedValue({
+      ...defaultNotificationPreferencesRow("biz-1"),
+      alert_email: ["amy@blshealing.net"],
+      digest_email_weekly: ["amy@blshealing.net", "redacted01@example.com"]
+    });
+    vi.mocked(getNotificationPreferences).mockResolvedValue({
+      ...defaultNotificationPreferencesRow("biz-1"),
+      alert_email: ["amy@blshealing.net"],
+      digest_email_weekly: ["amy@blshealing.net", "redacted01@example.com"]
+    });
+    const result = (await runTool(
+      updateNotificationPreferencesTool,
+      {
+        business_id: "biz-1",
+        alert_email: "Amy@BlsHealing.net",
+        digest_email_weekly: ["amy@blshealing.net", "redacted01@example.com", "redacted01@example.com"]
+      },
+      AUTH
+    )) as { alert_email: string[]; digest_email_weekly: string[] };
+    expect(updateNotificationPreferences).toHaveBeenCalledWith("biz-1", {
+      alert_email: ["amy@blshealing.net"],
+      digest_email_weekly: ["amy@blshealing.net", "redacted01@example.com"]
+    });
+    expect(applyNotificationPreferenceToggles).not.toHaveBeenCalled();
+    expect(result.alert_email).toEqual(["amy@blshealing.net"]);
+    expect(result.digest_email_weekly).toEqual(["amy@blshealing.net", "redacted01@example.com"]);
+  });
+
+  it("answers default lists when the row cannot be reread", async () => {
+    vi.mocked(updateNotificationPreferences).mockResolvedValue(
+      defaultNotificationPreferencesRow("biz-1")
+    );
+    vi.mocked(getNotificationPreferences).mockResolvedValue(null);
+    const result = (await runTool(
+      updateNotificationPreferencesTool,
+      { alert_email: "owner@biz.com" },
+      AUTH
+    )) as { alert_email: string[]; digest_email_daily: string[] };
+    expect(result.alert_email).toEqual([]);
+    expect(result.digest_email_daily).toEqual([]);
+  });
+
+  it("rejects a bad address and a list past the cap", async () => {
+    await expect(
+      runTool(updateNotificationPreferencesTool, { alert_email: "not-an-email" }, AUTH)
+    ).rejects.toThrow(/valid email address/i);
+    const tooMany = Array.from({ length: 11 }, (_, i) => `user${i}@biz.com`);
+    await expect(
+      runTool(updateNotificationPreferencesTool, { digest_email_daily: tooMany }, AUTH)
+    ).rejects.toThrow(/could not save those email addresses/i);
+    expect(updateNotificationPreferences).not.toHaveBeenCalled();
   });
 
   it("surfaces core refusals as tool errors", async () => {
@@ -124,6 +185,25 @@ describe("get_notification_preferences (MCP)", () => {
     expect(result.alert_email_configured).toBe(false);
     expect(result.unsubscribed).toBe(false);
     expect(JSON.stringify(result)).not.toContain("+15555550129");
+  });
+
+  it("returns stored email lists, including a legacy single string", async () => {
+    vi.mocked(getNotificationPreferences).mockResolvedValue({
+      ...defaultNotificationPreferencesRow("biz-1"),
+      alert_email: "legacy@biz.com" as never,
+      digest_email_daily: ["daily@biz.com"],
+      digest_email_weekly: null
+    });
+    const result = (await runTool(getNotificationPreferencesTool, {}, AUTH)) as {
+      alert_email: string[];
+      digest_email_daily: string[];
+      digest_email_weekly: string[];
+      alert_email_configured: boolean;
+    };
+    expect(result.alert_email_configured).toBe(true);
+    expect(result.alert_email).toEqual(["legacy@biz.com"]);
+    expect(result.digest_email_daily).toEqual(["daily@biz.com"]);
+    expect(result.digest_email_weekly).toEqual([]);
   });
 
   it("a business with no prefs row answers the registry defaults", async () => {

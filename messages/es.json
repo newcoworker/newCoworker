@@ -3302,7 +3302,10 @@
       "provisionFirst": "Aprovisiona tu coworker para configurar las preferencias de notificaciones.",
       "getStarted": "Comenzar →",
       "preferences": "Preferencias",
-      "recent": "Notificaciones recientes"
+      "recent": "Notificaciones recientes",
+      "addAnotherEmail": "Agregar otro correo",
+      "removeEmail": "Quitar correo",
+      "invalidEmail": "Introduce una dirección de correo válida."
     },
     "phoneDeliverability": {
       "smsUnreachableMx": "Parece un número mexicano. Nuestras líneas de texto solo pueden entregar SMS a números +1 (EE. UU. y Canadá), así que los mensajes y las alertas por SMS no le llegarán. WhatsApp, el correo y las alertas del panel siguen funcionando.",

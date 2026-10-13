@@ -1,3 +1,4 @@
+import { notificationEmailsFromStored } from "@/lib/notifications/email-list";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { coerceOwnerPhoneToE164 } from "@/lib/telnyx/assign-did";
 
@@ -106,11 +107,15 @@ export type NotificationPreferencesRow = {
    */
   digest_customer_facing_only?: boolean;
   phone_number: string | null;
-  alert_email: string | null;
-  /** Optional daily-digest recipient override; null = alert_email → owner_email chain. */
-  digest_email_daily: string | null;
-  /** Optional weekly-digest recipient override; null = alert_email → owner_email chain. */
-  digest_email_weekly: string | null;
+  /**
+   * Urgent-alert recipients. Null uses the owner email, then the operator
+   * fallback. A legacy single address is stored as a one-element list.
+   */
+  alert_email: string[] | null;
+  /** Optional daily-digest recipients. Null uses alert_email, then owner_email. */
+  digest_email_daily: string[] | null;
+  /** Optional weekly-digest recipients. Null uses alert_email, then owner_email. */
+  digest_email_weekly: string[] | null;
   /**
    * Set when the owner clicks "Unsubscribe from all" or hits a one-click
    * email-link unsubscribe. Cleared automatically when any toggle is flipped
@@ -150,9 +155,9 @@ export type NotificationPreferenceContactSeeds = {
 export function initialNotificationPreferenceContactsFromSeeds(
   sources: NotificationPreferenceContactSeeds
 ): Pick<NotificationPreferencesRow, "alert_email" | "phone_number"> {
+  const seededEmail = trimToNull(sources.userEmail) ?? trimToNull(sources.ownerEmail);
   return {
-    alert_email:
-      trimToNull(sources.userEmail) ?? trimToNull(sources.ownerEmail),
+    alert_email: seededEmail ? [seededEmail.toLowerCase()] : null,
     phone_number:
       coerceOwnerPhoneToE164(sources.authPhone) ??
       coerceOwnerPhoneToE164(sources.businessPhone)
@@ -173,12 +178,13 @@ export function initialNotificationPreferenceContactsFromSeeds(
  * until the owner clicks Save, at which point the shown value is persisted.
  */
 export function mergeNotificationContactsForDisplay(
-  stored: Pick<NotificationPreferencesRow, "alert_email" | "phone_number">,
+  stored: { alert_email: unknown; phone_number: string | null },
   seeds: NotificationPreferenceContactSeeds
 ): Pick<NotificationPreferencesRow, "alert_email" | "phone_number"> {
   const seeded = initialNotificationPreferenceContactsFromSeeds(seeds);
+  const storedList = notificationEmailsFromStored(stored.alert_email);
   return {
-    alert_email: trimToNull(stored.alert_email) ?? seeded.alert_email,
+    alert_email: storedList.length > 0 ? storedList : seeded.alert_email,
     phone_number: trimToNull(stored.phone_number) ?? seeded.phone_number
   };
 }

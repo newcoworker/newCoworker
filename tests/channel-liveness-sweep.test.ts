@@ -228,6 +228,19 @@ describe("the alert audience", () => {
     expect(query("ai_flow_team_members")?.filters).toContainEqual(["eq", "active", true]);
   });
 
+  it("includes every address on the alert list", async () => {
+    const { query } = await judgeOne({
+      business: { data: { owner_email: "owner@biz.com" } },
+      prefs: { data: { alert_email: ["amy@blshealing.net", "redacted01@example.com"] } },
+      roster: { data: [] }
+    });
+    expect(query("email_log")?.filters).toContainEqual([
+      "in",
+      "to_email",
+      ["owner@biz.com", "amy@blshealing.net", "redacted01@example.com"]
+    ]);
+  });
+
   it("issues no reply query at all when there is nobody to match", async () => {
     const { query } = await judgeOne({ business: { data: null }, roster: { data: null } });
     expect(query("sms_inbound_jobs")).toBeUndefined();

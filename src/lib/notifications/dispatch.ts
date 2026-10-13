@@ -33,6 +33,10 @@ import {
   type NotificationStatus
 } from "@/lib/db/notifications";
 import { sendOwnerEmail } from "@/lib/email/client";
+import {
+  alertDeliveryEmails,
+  resolveOwnerAlertEmails
+} from "@/lib/notifications/email-list";
 import { recordNotificationEmail } from "@/lib/db/email-log";
 import { buildBrandedEmailHtml } from "@/lib/email/branded-html";
 import { sendTelnyxSms, getTelnyxMessagingForBusiness } from "@/lib/telnyx/messaging";
@@ -160,7 +164,10 @@ export type DispatchResult = {
 };
 
 export type ResolvedTargets = {
+  /** First of {@link emails}, kept so single-recipient callers stay unchanged. */
   email: string | null;
+  /** Every address the email leg should reach. */
+  emails: string[];
   /**
    * `businesses.hipaa_mode`. UNDEFINED (not false) when the business row could
    * not be read, which notificationMustBePhiFree treats as "redact": see that
@@ -287,7 +294,7 @@ export async function resolveNotificationTargets(
 ): Promise<ResolvedTargets> {
   const fallbackEmail = process.env.ADMIN_EMAIL?.trim() || null;
   const fallbackPhone = coerceOwnerPhoneToE164(process.env.TELNYX_OWNER_PHONE);
-  let prefsEmail: string | null = null;
+  let storedAlertEmail: unknown = null;
   let prefsPhone: string | null = null;
   let smsUrgent = true;
   let whatsappUrgent = true;
@@ -315,7 +322,7 @@ export async function resolveNotificationTargets(
 
   try {
     const prefs = await getOrCreateNotificationPreferences(businessId);
-    prefsEmail = prefs.alert_email?.trim() || null;
+    storedAlertEmail = prefs.alert_email;
     // Normalize to E.164 at READ time, not just at save time: rows written
     // before the preferences route validated (observed live: Amy's
     // "5555550135", saved June 2026, failed its first urgent SMS with Telnyx
@@ -412,7 +419,11 @@ export async function resolveNotificationTargets(
   const teamsState = await teamsAlertTargetState(businessId);
   const googleChatConnected = await googleChatConnectedState(businessId);
 
-  const ownerAlertEmail = prefsEmail ?? ownerEmail ?? fallbackEmail;
+  const ownerAlertEmails = resolveOwnerAlertEmails({
+    alertEmail: storedAlertEmail,
+    ownerEmail,
+    fallbackEmail
+  });
   const ownerAlertPhone = prefsPhone ?? fallbackPhone;
 
   // Contact-scoped alerts belong to whoever owns the lead. Wrapped like the
@@ -443,15 +454,16 @@ export async function resolveNotificationTargets(
       : primaryPhone
         ? [primaryPhone]
         : [];
+  // Email redirects only when the roster row actually has an address;
+  // otherwise it stays with the owner so a redirected alert keeps a second
+  // delivery path (see contact_owner_target's emailTarget).
+  const emails = alertDeliveryEmails(ownerAlertEmails, routing);
 
   return {
     phones,
     hipaaMode,
-    // Email redirects only when the roster row actually has an address;
-    // otherwise it stays with the owner so a redirected alert keeps a second
-    // delivery path (see contact_owner_target's emailTarget).
-    email:
-      routing?.emailTarget === "contact_owner" ? routing.email : ownerAlertEmail,
+    emails,
+    email: emails[0] ?? null,
     ownerEmail,
     phone: phones[0] ?? null,
     routing,
@@ -772,8 +784,10 @@ export async function dispatchUrgentNotification(
     );
   }
 
-  // 2) Email channel.
-  if (!targets.email) {
+  // 2) Email channel. One send per address so a bad mailbox cannot
+  // swallow the rest of the list, and each receipt stays attributable.
+  const alertRecipients = targets.emails;
+  if (alertRecipients.length === 0) {
     results.push(
       await recordRow(
         input.businessId,
@@ -793,12 +807,12 @@ export async function dispatchUrgentNotification(
         "skipped",
         summary,
         kind,
-        { ...payload, recipient: targets.email },
+        { ...payload, recipient: alertRecipients[0] },
         targets.unsubscribed ? "unsubscribed" : "email_urgent_disabled"
       )
     );
   } else {
-    const ownerLocale = await resolveOwnerUiLocaleForEmail(targets.email);
+    const ownerLocale = await resolveOwnerUiLocaleForEmail(alertRecipients[0]);
     const emailCopy = emailMessagesForLocale(ownerLocale);
     // Build off the app origin (not dashboardUrl, which has /dashboard appended)
     // so the link resolves to /api/notifications/unsubscribe, the route the
@@ -830,61 +844,63 @@ export async function dispatchUrgentNotification(
     // button pointing somewhere the other two do not is worse than either.
     const ctaHref =
       !input.ctaPath && templated?.ctaPath ? `${appUrl}${templated.ctaPath}` : dashboardUrl;
-    const html = buildBrandedEmailHtml({
-      siteUrl: appUrl,
-      documentTitle: subject,
-      // Falling back to the subject keeps every existing alert byte-identical.
-      heading: phiFreeEmail?.emailHeading ?? input.emailHeading ?? templated?.heading ?? subject,
-      bodyBlocks: bodyParagraphs.map((t) => ({ kind: "text" as const, text: t })),
-      cta: {
-        label: input.ctaLabel ?? templated?.ctaLabel ?? emailCopy.common.openDashboard,
-        href: ctaHref
-      },
-      unsubscribeUrl,
-      recipientEmail: targets.email
-    });
-    try {
-      // The returned id is the ONLY handle a delivery receipt has on this
-      // message. Discarding it (which this call did until 2026-08-26) is what
-      // made a bounced alert and a delivered one identical in our records.
-      const providerMessageId = await sendOwnerEmail(
-        process.env.RESEND_API_KEY ?? "",
-        targets.email,
-        subject,
-        { text: body, html, unsubscribeUrl }
-      );
-      // Never throws; the mail is already gone, so a logging failure must not
-      // turn a successful alert into a recorded failure.
-      await recordNotificationEmail({
-        businessId: input.businessId,
-        toEmail: targets.email,
-        subject,
-        bodyText: body,
-        providerMessageId,
-        fromEmail: process.env.MAILER_EMAIL ?? null
+    for (const recipient of alertRecipients) {
+      const html = buildBrandedEmailHtml({
+        siteUrl: appUrl,
+        documentTitle: subject,
+        // Falling back to the subject keeps every existing alert byte-identical.
+        heading: phiFreeEmail?.emailHeading ?? input.emailHeading ?? templated?.heading ?? subject,
+        bodyBlocks: bodyParagraphs.map((t) => ({ kind: "text" as const, text: t })),
+        cta: {
+          label: input.ctaLabel ?? templated?.ctaLabel ?? emailCopy.common.openDashboard,
+          href: ctaHref
+        },
+        unsubscribeUrl,
+        recipientEmail: recipient
       });
-      results.push(
-        await recordRow(input.businessId, "email", "sent", summary, kind, {
-          ...payload,
-          recipient: targets.email
-        })
-      );
-    } catch (err) {
-      logger.warn("notifications.dispatch: email send failed", {
-        businessId: input.businessId,
-        error: err instanceof Error ? err.message : String(err)
-      });
-      results.push(
-        await recordRow(
-          input.businessId,
-          "email",
-          "failed",
-          summary,
-          kind,
-          { ...payload, recipient: targets.email },
-          err instanceof Error ? err.message : "send_failed"
-        )
-      );
+      try {
+        // The returned id is the ONLY handle a delivery receipt has on this
+        // message. Discarding it (which this call did until 2026-08-26) is what
+        // made a bounced alert and a delivered one identical in our records.
+        const providerMessageId = await sendOwnerEmail(
+          process.env.RESEND_API_KEY ?? "",
+          recipient,
+          subject,
+          { text: body, html, unsubscribeUrl }
+        );
+        // Never throws; the mail is already gone, so a logging failure must not
+        // turn a successful alert into a recorded failure.
+        await recordNotificationEmail({
+          businessId: input.businessId,
+          toEmail: recipient,
+          subject,
+          bodyText: body,
+          providerMessageId,
+          fromEmail: process.env.MAILER_EMAIL ?? null
+        });
+        results.push(
+          await recordRow(input.businessId, "email", "sent", summary, kind, {
+            ...payload,
+            recipient
+          })
+        );
+      } catch (err) {
+        logger.warn("notifications.dispatch: email send failed", {
+          businessId: input.businessId,
+          error: err instanceof Error ? err.message : String(err)
+        });
+        results.push(
+          await recordRow(
+            input.businessId,
+            "email",
+            "failed",
+            summary,
+            kind,
+            { ...payload, recipient },
+            err instanceof Error ? err.message : "send_failed"
+          )
+        );
+      }
     }
   }
 
