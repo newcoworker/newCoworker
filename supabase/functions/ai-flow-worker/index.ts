@@ -5141,6 +5141,20 @@ async function screenshotMmsUrl(
 }
 
 /**
+ * Picture URLs that can ride to a domestic recipient. International numbers
+ * are text-only (the P2P gateway cannot carry MMS), so the caller sends the
+ * text with no media. An empty list means "plain text".
+ */
+function domesticMmsUrls(
+  e164: string,
+  urls: Array<string | null | undefined>
+): string[] | undefined {
+  if (isInternationalSmsDestination(smsDestinationCountry(e164))) return undefined;
+  const media = urls.filter((u): u is string => typeof u === "string" && u.length > 0);
+  return media.length > 0 ? media : undefined;
+}
+
+/**
  * Fetch a page via the render service.
  *
  * When `authCtx` is supplied the render service logs in with the named custom
@@ -6748,14 +6762,23 @@ async function sendSmsStep(
     };
   }
 
-  // Media to an international destination is refused BEFORE the reserve:
-  // the P2P gateway cannot carry MMS and A2P numbers cannot reach the
-  // destination, so the step skips with a designed reason at zero units
-  // instead of bouncing off Telnyx.
+  // A generate_image attachment to an international destination is refused
+  // BEFORE the reserve: the P2P gateway cannot carry MMS and A2P numbers
+  // cannot reach the destination, so the step skips with a designed reason
+  // at zero units instead of bouncing off Telnyx. A browse screenshot is
+  // context for the text, so that case falls through and the image is
+  // dropped below (the text still goes out).
   const destinationCountry = smsDestinationCountry(toE164);
   if (action.mediaUrl && isInternationalSmsDestination(destinationCountry)) {
     return { kind: "ok", skipped: true, result: { skipped: INTERNATIONAL_MMS_SKIP_REASON } };
   }
+  const screenshotUrl =
+    action.attachScreenshot && !isInternationalSmsDestination(destinationCountry)
+      ? await screenshotMmsUrl(supabase, run, scope)
+      : null;
+  const mediaUrls = [action.mediaUrl, screenshotUrl].filter(
+    (u): u is string => typeof u === "string" && u.length > 0
+  );
   // A TEXT to an international destination with no P2P gateway configured
   // has no route either: it would ride the tenant's A2P long code, which
   // cannot originate outside US/CA at all (Telnyx ticket #557577), into a
@@ -6868,7 +6891,7 @@ async function sendSmsStep(
   // exactly what was reserved.
   const reserveUnits =
     smsTextUnits(prepareSmsBody(bodyText), {
-      mediaCount: action.mediaUrl ? 1 : 0
+      mediaCount: mediaUrls.length
     }) * smsDestinationMultiplier(destinationCountry);
   const { data: reserveRaw, error: reserveErr } = await supabase.rpc(
     "try_reserve_sms_outbound_slot",
@@ -6938,9 +6961,10 @@ async function sendSmsStep(
       fromE164: cfg.from,
       toE164,
       text,
-      // generate_image attachment → MMS. telnyxSendSms itself keeps media
-      // sends off the RCS-first branch (an RCS payload here is text-only).
-      ...(action.mediaUrl ? { mediaUrls: [action.mediaUrl] } : {}),
+      // generate_image and/or the signed browse screenshot. telnyxSendSms
+      // itself keeps media sends off the RCS-first branch (an RCS payload
+      // here is text-only).
+      ...(mediaUrls.length > 0 ? { mediaUrls } : {}),
       idempotencyKey: `aiflow:${run.id}:${index}`,
       // Lead-facing texts go RCS-first for eligible tenants (Enterprise,
       // approved agent) with Telnyx-side SMS fallback. Internal teammate
@@ -7064,6 +7088,15 @@ async function sendGroupSmsStep(
     };
   }
 
+  // Group recipients are domestic by the partition above, so a browse
+  // screenshot can ride as MMS. Signed once and shared across the legs.
+  const groupScreenshot = action.attachScreenshot
+    ? await screenshotMmsUrl(supabase, run, scope)
+    : null;
+  const groupMediaUrls = [action.mediaUrl, groupScreenshot].filter(
+    (u): u is string => typeof u === "string" && u.length > 0
+  );
+
   // Billable units: Telnyx bills a group MMS PER RECIPIENT LEG (and the
   // group_mms endpoint bills as MMS even when text-only), so the reserve
   // charges recipients x MMS units in one atomic call. The old behavior
@@ -7080,7 +7113,7 @@ async function sendGroupSmsStep(
         0
       )
     : smsTextUnits(prepareSmsBody(action.body), {
-        mediaCount: action.mediaUrl ? 1 : 0
+        mediaCount: groupMediaUrls.length
       }) * smsDestinationMultiplier(smsDestinationCountry(recipients[0]));
   const { data: reserveRaw, error: reserveErr } = await supabase.rpc(
     "try_reserve_sms_outbound_slot",
@@ -7148,7 +7181,7 @@ async function sendGroupSmsStep(
         fromE164: own,
         toE164: recipients,
         text,
-        ...(action.mediaUrl ? { mediaUrls: [action.mediaUrl] } : {}),
+        ...(groupMediaUrls.length > 0 ? { mediaUrls: groupMediaUrls } : {}),
         idempotencyKey: `aiflow:${run.id}:${index}`
       });
     } else {
@@ -7158,7 +7191,7 @@ async function sendGroupSmsStep(
         fromE164: cfg.from,
         toE164: recipients[0],
         text,
-        ...(action.mediaUrl ? { mediaUrls: [action.mediaUrl] } : {}),
+        ...(groupMediaUrls.length > 0 ? { mediaUrls: groupMediaUrls } : {}),
         idempotencyKey: `aiflow:${run.id}:${index}`,
         // Degenerate group-of-one is a customer-facing text: RCS-eligible.
         rcsAgentId: await resolveRcsAgentId(supabase, run.business_id)
@@ -7849,7 +7882,8 @@ async function notifyOwnerStep(
   supabase: Supabase,
   run: RunRow,
   index: number,
-  action: Extract<StepAction, { kind: "notify_owner" }>
+  action: Extract<StepAction, { kind: "notify_owner" }>,
+  mediaUrls?: string[]
 ): Promise<StepOutcome> {
   await telemetryRecord(supabase, "ai_flow_notify_owner", {
     run_id: run.id,
@@ -8088,7 +8122,10 @@ async function notifyOwnerStep(
       // Step-indexed, like send_sms: a run whose branches fire two
       // notify_owner steps must not have the second one swallowed by Telnyx
       // as a replay of the first.
-      idempotencyKey: `aiflow-notify:${run.id}:${index}`
+      idempotencyKey: `aiflow-notify:${run.id}:${index}`,
+      // Domestic long-code only. The alpha and email paths above return
+      // before this send, so an international owner never gets the image.
+      ...(mediaUrls && mediaUrls.length > 0 ? { mediaUrls } : {})
     });
     if (!send.ok) {
       // A permanent carrier rejection (4xx, not 408/429) cannot change on
@@ -8262,6 +8299,12 @@ async function notifyLeadOwnerStep(
     });
   };
 
+  // Signed once and reused on every delivery of this step. International
+  // recipients drop it (text-only gateway); a missing shot sends the text.
+  const screenshotUrl = action.attachScreenshot
+    ? await screenshotMmsUrl(supabase, run, scope)
+    : null;
+
   if (member) {
     await recordTarget("contact_owner");
     const cfg = await messagingConfig(supabase, run.business_id);
@@ -8283,6 +8326,7 @@ async function notifyLeadOwnerStep(
       // without this the SAME alert looked different depending on whether a
       // teammate happened to own the contact.
       const text = prepareSmsBody(`[AiFlow] ${shortened.text}`);
+      const ownerMedia = domesticMmsUrls(member.phone, [screenshotUrl]);
       // Same teardown rule as notify_owner: `sent` guards it, so a throw from
       // the bookkeeping AFTER Telnyx accepted the message cannot kill a live
       // short link the teammate already received.
@@ -8296,7 +8340,8 @@ async function notifyLeadOwnerStep(
           fromE164: cfg.from,
           toE164: member.phone,
           text,
-          idempotencyKey: `aiflow-lead-owner:${run.id}:${index}`
+          idempotencyKey: `aiflow-lead-owner:${run.id}:${index}`,
+          ...(ownerMedia ? { mediaUrls: ownerMedia } : {})
         });
         if (!send.ok) throw new Error(`notify_lead_owner telnyx ${send.status}`);
         sent = true;
@@ -8348,7 +8393,14 @@ async function notifyLeadOwnerStep(
   // and the run does not park. route_to_team with broadcastAll is the
   // offer-shaped alternative and a different thing.
   if (action.unownedFallback === "team") {
-    const alerted = await alertBroadcastTeam(supabase, run, index, scope, action);
+    const alerted = await alertBroadcastTeam(
+      supabase,
+      run,
+      index,
+      scope,
+      action,
+      screenshotUrl
+    );
     if (alerted) {
       await recordTarget("team_broadcast");
       return alerted;
@@ -8359,10 +8411,16 @@ async function notifyLeadOwnerStep(
 
   // Business-owner fallback: same delivery as notify_owner.
   await recordTarget("business_owner");
-  const outcome = await notifyOwnerStep(supabase, run, index, {
-    kind: "notify_owner",
-    message: action.message
-  });
+  const outcome = await notifyOwnerStep(
+    supabase,
+    run,
+    index,
+    {
+      kind: "notify_owner",
+      message: action.message
+    },
+    screenshotUrl ? [screenshotUrl] : undefined
+  );
   appendActionTaken(
     scope,
     contactId
@@ -8395,7 +8453,8 @@ async function alertBroadcastTeam(
   run: RunRow,
   index: number,
   scope: Scope,
-  action: Extract<StepAction, { kind: "notify_lead_owner" }>
+  action: Extract<StepAction, { kind: "notify_lead_owner" }>,
+  screenshotUrl: string | null
 ): Promise<StepOutcome | null> {
   const { data, error } = await supabase
     .from("ai_flow_team_members")
@@ -8438,6 +8497,7 @@ async function alertBroadcastTeam(
       tracked: false
     });
     const text = prepareSmsBody(`[AiFlow] ${shortened.text}`);
+    const teamMedia = domesticMmsUrls(phone, [screenshotUrl]);
     let sent = false;
     try {
       const send = await sendOperationalSms(supabase, run.business_id, {
@@ -8448,7 +8508,8 @@ async function alertBroadcastTeam(
         // Per RECIPIENT, so one teammate's failed send cannot suppress the
         // others as a duplicate.
         idempotencyKey: `aiflow-team-alert:${run.id}:${index}:${t.id}`,
-        text
+        text,
+        ...(teamMedia ? { mediaUrls: teamMedia } : {})
       });
       if (!send.ok) throw new Error(`team alert telnyx ${send.status}`);
       sent = true;

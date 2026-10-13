@@ -497,7 +497,8 @@ export type FlowStep =
       /**
        * When true, the render service also captures a screenshot of the page.
        * The worker uploads it to private storage; later steps attach it via
-       * `route_to_team.attachScreenshot` (MMS) or `send_email.attachScreenshot`.
+       * `route_to_team.attachScreenshot` (MMS), `send_sms.attachScreenshot`,
+       * `notify_lead_owner.attachScreenshot`, or `send_email.attachScreenshot`.
        * Requires the render service, a static fetch cannot screenshot.
        */
       screenshot?: boolean;
@@ -661,6 +662,14 @@ export type FlowStep =
        * time degrades to a plain text send.
        */
       mediaUrlVar?: string;
+      /**
+       * Attach the run's latest browse screenshot (`screenshot_path` in
+       * private storage, signed to a short-lived URL) as MMS. A missing shot
+       * sends the text alone. An international recipient cannot take MMS, so
+       * the text still goes out and the image is dropped. Distinct from
+       * `mediaUrlVar`, which skips the whole send internationally.
+       */
+      attachScreenshot?: boolean;
       when?: StepCondition;
     }
   | {
@@ -937,6 +946,13 @@ export type FlowStep =
        * and a filter matching NOBODY falls back to the whole audience.
        */
       teamTagTemplate?: string;
+      /**
+       * Attach the run's latest browse screenshot as MMS on whichever text
+       * actually goes out: the contact's owner, the team alert
+       * (`unownedFallback: "team"`), and the business-owner fallback.
+       * International, alpha-sender, and email fallbacks stay text-only.
+       */
+      attachScreenshot?: boolean;
       when?: StepCondition;
     }
   | {

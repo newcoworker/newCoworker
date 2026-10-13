@@ -1184,6 +1184,44 @@ describe("browse_extract screenshot + send_email step", () => {
     ).toBe(true);
   });
 
+  it("accepts and flags send_sms and notify_lead_owner attachScreenshot the same way", () => {
+    const withShot = JSON.parse(JSON.stringify(emailInput));
+    withShot.steps.push(
+      {
+        id: "txt",
+        type: "send_sms",
+        to: "+15555550123",
+        body: "Seller phone is in. Screenshot attached.",
+        attachScreenshot: true
+      },
+      {
+        id: "own",
+        type: "notify_lead_owner",
+        message: "Seller phone is in.",
+        unownedFallback: "team",
+        attachScreenshot: true
+      }
+    );
+    const parsed = parseAiFlowDefinition(withShot);
+    const sms = parsed.steps.find((s) => s.id === "txt");
+    const owner = parsed.steps.find((s) => s.id === "own");
+    expect(sms?.type === "send_sms" && sms.attachScreenshot).toBe(true);
+    expect(owner?.type === "notify_lead_owner" && owner.attachScreenshot).toBe(true);
+    expect(owner?.type === "notify_lead_owner" && owner.unownedFallback).toBe("team");
+    expect(validateDefinitionSemantics(parsed)).toEqual([]);
+
+    const bad = JSON.parse(JSON.stringify(withShot));
+    delete bad.steps[1].screenshot;
+    const def = aiFlowDefinitionSchema.parse(bad);
+    const issues = validateDefinitionSemantics(def);
+    expect(issues.some((i) => i.includes('"txt"') && i.includes("attaches a screenshot"))).toBe(
+      true
+    );
+    expect(issues.some((i) => i.includes('"own"') && i.includes("attaches a screenshot"))).toBe(
+      true
+    );
+  });
+
   it("validates {{vars.x}} ordering inside send_email to/subject/body", () => {
     const bad = JSON.parse(JSON.stringify(emailInput));
     bad.steps[2].subject = "{{vars.ghost}} BS RX";

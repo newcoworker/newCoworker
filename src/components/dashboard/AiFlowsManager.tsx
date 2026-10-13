@@ -4156,6 +4156,16 @@ function StepFields({
           onChange={(v) => patchStep(index, { mediaUrlVar: v.trim() ? v.trim() : undefined })}
           help="Sends the text as a picture message (MMS). If the image is missing at run time, the text still goes out on its own."
         />
+        <label className="flex items-center gap-2 text-xs text-parchment/70">
+          <input
+            type="checkbox"
+            checked={step.attachScreenshot ?? false}
+            onChange={(ev) =>
+              patchStep(index, { attachScreenshot: ev.target.checked ? true : undefined })
+            }
+          />
+          Attach the screenshot from an earlier browse step (sent as a picture message)
+        </label>
         <div className="rounded-md border border-parchment/10 bg-deep-ink/30 px-3 py-2 space-y-2">
           <label className="flex items-center gap-2 text-xs text-parchment/70">
             <input
@@ -5576,6 +5586,16 @@ function StepFields({
             }
           />
         ) : null}
+        <label className="flex items-center gap-2 text-xs text-parchment/70">
+          <input
+            type="checkbox"
+            checked={step.attachScreenshot ?? false}
+            onChange={(ev) =>
+              patchStep(index, { attachScreenshot: ev.target.checked ? true : undefined })
+            }
+          />
+          Attach the screenshot from an earlier browse step (sent as a picture message)
+        </label>
       </div>
     );
   }

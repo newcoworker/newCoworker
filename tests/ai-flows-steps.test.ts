@@ -1157,6 +1157,25 @@ describe("planStep: send_sms", () => {
       }
     });
   });
+  it("carries attachScreenshot only on a real send", () => {
+    const withShot = planStep(
+      { ...step, attachScreenshot: true },
+      { vars: { seller_phone: "+15555550123" }, trigger: { from: "+15551112222" } }
+    );
+    expect(withShot.ok && withShot.action.kind === "send_sms" && withShot.action.attachScreenshot).toBe(
+      true
+    );
+    const skipped = planStep(
+      { ...step, attachScreenshot: true },
+      { vars: {}, trigger: { from: "+1" } }
+    );
+    expect(skipped.ok && skipped.action.kind === "send_sms" && skipped.action.skipReason).toBe(
+      "no_recipient_phone"
+    );
+    expect(
+      skipped.ok && skipped.action.kind === "send_sms" && "attachScreenshot" in skipped.action
+    ).toBe(false);
+  });
   it("plans a SKIP for 'none'-class templated recipients (extraction answered 'none')", () => {
     for (const none of ["none", "N/A", "unknown", "null", "na"]) {
       const r = planStep(step, { vars: { seller_phone: none }, trigger: { from: "+1" } });
@@ -1787,6 +1806,27 @@ describe("planStep: notify_lead_owner", () => {
     };
     const r = planStep(step, { vars: { lead_phone: "   " } });
     expect(r).toEqual({ ok: true, action: { kind: "notify_lead_owner", message: "hello" } });
+  });
+
+  it("carries attachScreenshot on the team-fallback alert", () => {
+    const step: FlowStep = {
+      id: "f",
+      type: "notify_lead_owner",
+      message: "Phone: {{vars.lead_phone}}",
+      phoneVar: "lead_phone",
+      unownedFallback: "team",
+      attachScreenshot: true
+    };
+    expect(planStep(step, { vars: { lead_phone: "+14805550123" } })).toEqual({
+      ok: true,
+      action: {
+        kind: "notify_lead_owner",
+        message: "Phone: +14805550123",
+        phone: "+14805550123",
+        unownedFallback: "team",
+        attachScreenshot: true
+      }
+    });
   });
 
   it("fails when the message resolves empty", () => {

@@ -1663,6 +1663,20 @@ not the seller. Do not requeue that run. Do not click Claim on a live
 hmlt.co URL. Merge does not apply it:
 `npx tsx scripts/oneshot/homelight-unconfirmed-claim.ts --apply` after merge.
 Pinned by `tests/oneshot-homelight-unconfirmed-claim.test.ts`),
+`homelight-claim-reveal-ladder.ts` +
+`homelight-claim-reveal-ladder-definition.ts` (Oct 13 2026: the email-only
+late, late2, and late_unclaimed ladders each texted the team on their own
+clock. They are replaced by one branch after the agent-report wait, with
+four rungs of 15 minutes: claim retry while the claim is not confirmed,
+contact-card read with a screenshot, mailbox read looking back 240 minutes,
+then one notify_lead_owner team text with that screenshot once the rung
+finds a seller phone. The card read skips HomeLight's already-claimed
+dialog so that page is never the picture. Seller lead_sms and lead_email
+inside the still-ours arm stay as they are. Do not start run
+`ffa8dd0a-56e1-4cd3-b955-33a07f29b92d` (Oct 10, Heather) again. Apply only
+after the attachScreenshot send path is deployed:
+`npx tsx scripts/oneshot/homelight-claim-reveal-ladder.ts --apply`.
+Pinned by `tests/oneshot-homelight-claim-reveal-ladder.test.ts`),
 `amy-homelight-integration-label.ts` (Aug 17 2026: repoints all ten HomeLight
 browse steps from the `Home Light` credential label to `HomeLight` after the
 row was renamed, see below) over the pure builder

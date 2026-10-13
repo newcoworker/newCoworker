@@ -1001,6 +1001,13 @@ const nonBranchStepMembers = [
      */
     mediaUrlVar: varName.optional(),
     /**
+     * Attach the latest browse screenshot (an earlier step with
+     * `screenshot: true`) as MMS. The worker signs the private object.
+     * An international recipient still gets the text; the image is dropped.
+     * Distinct from mediaUrlVar, which skips the whole send internationally.
+     */
+    attachScreenshot: z.boolean().optional(),
+    /**
      * Send to a single named roster member (ai_flow_team_members) instead of a
      * templated address; the worker resolves their current phone at run time,
      * so the number stays correct as the roster changes. When set, the body may
@@ -1332,6 +1339,12 @@ const nonBranchStepMembers = [
      * validating them, so a typo must cost noise rather than silence.
      */
     teamTagTemplate: z.string().min(1).max(200).optional(),
+    /**
+     * Attach the latest browse screenshot as MMS on the contact-owner text,
+     * the team alert (`unownedFallback: "team"`), and the business-owner
+     * fallback. International, alpha-sender, and email fallbacks stay text-only.
+     */
+    attachScreenshot: z.boolean().optional(),
     when: whenSchema.optional()
   }),
   z.object({
@@ -3342,7 +3355,10 @@ export function validateDefinitionSemantics(def: AiFlowDefinition): string[] {
     // attachScreenshot needs a screenshot: an EARLIER browse step with
     // `screenshot: true` (which is what stores the image the worker attaches).
     if (
-      (step.type === "send_email" || step.type === "route_to_team") &&
+      (step.type === "send_email" ||
+        step.type === "route_to_team" ||
+        step.type === "send_sms" ||
+        step.type === "notify_lead_owner") &&
       step.attachScreenshot &&
       !screenshotCaptured
     ) {
