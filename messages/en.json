@@ -3302,7 +3302,10 @@
       "provisionFirst": "Provision your coworker to configure notification preferences.",
       "getStarted": "Get started →",
       "preferences": "Preferences",
-      "recent": "Recent notifications"
+      "recent": "Recent notifications",
+      "addAnotherEmail": "Add another email",
+      "removeEmail": "Remove email",
+      "invalidEmail": "Enter a valid email address."
     },
     "phoneDeliverability": {
       "smsUnreachableMx": "This looks like a Mexican number. Our texting lines can only deliver SMS to +1 (US and Canada) numbers, so texts and SMS alerts will not reach it. WhatsApp, email, and dashboard alerts keep working.",

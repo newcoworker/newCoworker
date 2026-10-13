@@ -27,6 +27,7 @@
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { businessOwnerNumbers } from "@/lib/db/contact-names";
+import { notificationEmailsFromStored } from "@/lib/notifications/email-list";
 import { logger } from "@/lib/logger";
 import {
   LIVENESS_CHANNELS,
@@ -122,7 +123,11 @@ async function loadAlertAudience(
     if (typeof value === "string" && value.trim().length > 0) set.add(value.trim().toLowerCase());
   };
   push(emails, (bizRes.data as { owner_email?: string } | null)?.owner_email);
-  push(emails, (prefsRes.data as { alert_email?: string } | null)?.alert_email);
+  for (const addr of notificationEmailsFromStored(
+    (prefsRes.data as { alert_email?: unknown } | null)?.alert_email
+  )) {
+    emails.add(addr);
+  }
   for (const m of (rosterRes.data as { phone_e164?: string; email?: string }[] | null) ?? []) {
     if (typeof m.phone_e164 === "string" && m.phone_e164.trim().length > 0) {
       phones.add(m.phone_e164.trim());

@@ -104,7 +104,7 @@ await updateNotificationPreferences(
     email_urgent: true,
     aiflow_failure_alerts: true,
     phone_number: BRIAN_E164,
-    alert_email: BRIAN_EMAIL
+    alert_email: [BRIAN_EMAIL]
   },
   db
 );
