@@ -323,6 +323,30 @@ describe("GET /api/dashboard/tasks on a residency tenant", () => {
     expect(pinned.tasks.filter((t: { e164: string }) => t.e164 === already)).toHaveLength(1);
   });
 
+  it("accepts an email contact key longer than a phone number", async () => {
+    const lead = `email:${"first.last".padEnd(40, "x")}@brokerage.example`;
+    expect(lead.length).toBeGreaterThan(40);
+    expect(lead.length).toBeLessThanOrEqual(260);
+    centralDb({ ai_flow_runs: [] });
+    boxRows({
+      contacts: [
+        contactRow({
+          customer_e164: lead,
+          alias_e164s: [],
+          display_name: "Pat Broker",
+          tags: ["Contacted"]
+        })
+      ],
+      ai_flows: []
+    });
+    const res = await tasksGET(
+      new Request(`http://x/?businessId=${BIZ}&lead=${encodeURIComponent(lead)}`)
+    );
+    expect(res.status).toBe(200);
+    const data = await jsonOf(res);
+    expect(data.tasks.map((t: { e164: string }) => t.e164)).toContain(lead);
+  });
+
   it("pages tagged contacts instead of clipping the board", async () => {
     const many = Array.from({ length: 1001 }, (_, i) =>
       contactRow({

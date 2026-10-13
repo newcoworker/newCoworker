@@ -69,8 +69,12 @@ const querySchema = z.object({
   businessId: z.string().uuid(),
   scope: z.enum(["mine", "all", "unowned"]).default("all"),
   cursor: z.string().max(500).optional(),
-  /** `?lead=` deep link. Included on the first page even when it sorts later. */
-  lead: z.string().max(40).optional()
+  /**
+   * `?lead=` deep link. Included on the first page even when it sorts later.
+   * Alias resolution can turn a phone link into `email:` plus an address,
+   * and emailContactKey allows 254 characters in that address.
+   */
+  lead: z.string().max(6 + 254).optional()
 });
 
 /** Rows read per loop while collecting every lead. A short page ends the loop. */
