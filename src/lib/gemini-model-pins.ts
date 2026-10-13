@@ -391,7 +391,7 @@ export const GEMINI_MODEL_PINS: readonly GeminiModelPin[] = [
     sources: [
       {
         file: "src/lib/do-not-contact/classify.ts",
-        mustContain: 'export const DO_NOT_CONTACT_DEFAULT_MODEL = "gemini-3.5-flash-lite"'
+        mustContain: 'const DO_NOT_CONTACT_DEFAULT_MODEL = "gemini-3.5-flash-lite"'
       }
     ]
   },

@@ -10,10 +10,7 @@ vi.mock("@/lib/billing/ai-spend-meter", () => ({
 
 import { GeminiEmptyError, geminiGenerateTextDetailed } from "@/lib/gemini-generate-content";
 import { meterGeminiSpendForBusiness } from "@/lib/billing/ai-spend-meter";
-import {
-  DO_NOT_CONTACT_DEFAULT_MODEL,
-  classifyDoNotContact
-} from "@/lib/do-not-contact/classify";
+import { classifyDoNotContact } from "@/lib/do-not-contact/classify";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
 
@@ -70,7 +67,7 @@ describe("classifyDoNotContact", () => {
       { generate, meter, apiKey: "k", model: "   " }
     );
     expect(no).toEqual({ ok: true, decision: { doNotContact: false, quote: null } });
-    expect(generate.mock.calls[1]?.[0]?.model).toBe(DO_NOT_CONTACT_DEFAULT_MODEL);
+    expect(generate.mock.calls[1]?.[0]?.model).toBe("gemini-3.5-flash-lite");
   });
 
   it("reads the model from the environment and falls back to the default", async () => {
@@ -91,7 +88,7 @@ describe("classifyDoNotContact", () => {
       { text: "hello", businessId: BIZ },
       { generate, meter, apiKey: "k" }
     );
-    expect(generate.mock.calls[1]?.[0]?.model).toBe(DO_NOT_CONTACT_DEFAULT_MODEL);
+    expect(generate.mock.calls[1]?.[0]?.model).toBe("gemini-3.5-flash-lite");
   });
 
   it("does not flag when the model fails, and still meters an empty reply", async () => {

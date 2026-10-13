@@ -140,6 +140,17 @@ function asRows(data: unknown): Record<string, unknown>[] {
 }
 
 /**
+ * A phone can be the primary number on one contact and an alias on another.
+ * Read a few matches and keep a flagged row when one exists, so limit-1
+ * cannot hide the flag behind an unflagged duplicate.
+ */
+const CONTACT_MATCH_LIMIT = 8;
+
+function preferFlagged(rows: Record<string, unknown>[]): Record<string, unknown> | undefined {
+  return rows.find((row) => row.do_not_contact === true) ?? rows[0];
+}
+
+/**
  * True when this number, or a contact that lists it as an alias, is flagged.
  * Throws when the read fails so a caller can fail closed instead of dialing.
  * A non-dialable value is not flagged (there is nothing to look up).
@@ -156,7 +167,7 @@ export async function isContactDoNotContact(
     .select("do_not_contact")
     .eq("business_id", businessId)
     .or(contactMatchOr(phone))
-    .limit(1)) as DbResult;
+    .limit(CONTACT_MATCH_LIMIT)) as DbResult;
   if (error) throw new Error(`do_not_contact lookup: ${error.message}`);
   return asRows(data).some((row) => row.do_not_contact === true);
 }
@@ -185,9 +196,9 @@ export async function readDoNotContactFlag(
       )
       .eq("business_id", businessId)
       .or(contactMatchOr(phone))
-      .limit(1)) as DbResult;
+      .limit(CONTACT_MATCH_LIMIT)) as DbResult;
     if (error) return null;
-    const row = asRows(data)[0];
+    const row = preferFlagged(asRows(data));
     if (!row || row.do_not_contact !== true) return null;
     const text = (value: unknown): string | null =>
       typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
@@ -257,9 +268,9 @@ async function findContact(
     .select("id, customer_e164, alias_e164s, display_name, do_not_contact")
     .eq("business_id", businessId)
     .or(contactMatchOr(phone))
-    .limit(1)) as DbResult;
+    .limit(CONTACT_MATCH_LIMIT)) as DbResult;
   if (error) throw new Error(`do_not_contact contact lookup: ${error.message}`);
-  const row = asRows(data)[0];
+  const row = preferFlagged(asRows(data));
   if (!row || typeof row.id !== "string") return null;
   return {
     id: row.id,
@@ -567,6 +578,13 @@ export async function clearDoNotContact(
 
 export type DoNotContactPostResult = "flagged" | "clear" | "failed" | "skipped";
 
+/**
+ * The review route's maxDuration is 15s and the classifier aborts Gemini at
+ * 8s. Wait a little past that so a real decision finishes, and so a hung
+ * socket cannot hold the SMS worker or the STOP webhook open.
+ */
+const DO_NOT_CONTACT_REVIEW_TIMEOUT_MS = 20_000;
+
 /** Ask the Next.js route to classify (or apply a known STOP) and notify. */
 export async function postDoNotContactReview(args: {
   platformBaseUrl: string;
@@ -584,7 +602,8 @@ export async function postDoNotContactReview(args: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${args.bearer}`
       },
-      body: JSON.stringify(args.body)
+      body: JSON.stringify(args.body),
+      signal: AbortSignal.timeout(DO_NOT_CONTACT_REVIEW_TIMEOUT_MS)
     });
     if (!res.ok) return "failed";
     const json = (await res.json()) as { ok?: unknown; data?: { flagged?: unknown } };
@@ -650,7 +669,9 @@ export async function ensureStopIsDoNotContact(args: {
       sourceId: args.sourceId
     }
   });
-  if (posted === "flagged" || posted === "clear") return "remote";
+  // "clear" on a STOP is a failed apply (the route only returns flagged:false
+  // when the flag was not written). Fall through and set it here.
+  if (posted === "flagged") return "remote";
   try {
     const applied = await applyDoNotContact(args.client, {
       businessId: args.businessId,

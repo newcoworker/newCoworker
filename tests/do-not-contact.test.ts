@@ -26,7 +26,7 @@ const PHONE = "+13025659889";
 const ROOT = join(__dirname, "..");
 
 type DbResult = { data: unknown; error: { message: string; code?: string } | null };
-type Call = { table: string; op: string; payload?: unknown; or?: string };
+type Call = { table: string; op: string; payload?: unknown; or?: string; limit?: number };
 
 function client(results: DbResult[]) {
   const calls: Call[] = [];
@@ -37,6 +37,7 @@ function client(results: DbResult[]) {
       let op = "select";
       let payload: unknown;
       let orFilter: string | undefined;
+      let limitTo: number | undefined;
       const b: Record<string, unknown> = {};
       const self = () => b;
       b.select = self;
@@ -46,7 +47,10 @@ function client(results: DbResult[]) {
       b.lt = self;
       b.gte = self;
       b.order = self;
-      b.limit = self;
+      b.limit = (n: number) => {
+        limitTo = n;
+        return b;
+      };
       b.update = (value: unknown) => {
         op = "update";
         payload = value;
@@ -66,7 +70,7 @@ function client(results: DbResult[]) {
           data: null,
           error: { message: `unscripted ${table} ${op}` }
         };
-        calls.push({ table, op, payload, or: orFilter });
+        calls.push({ table, op, payload, or: orFilter, limit: limitTo });
         return Promise.resolve(result).then(resolve, reject);
       };
       return b;
@@ -154,8 +158,11 @@ describe("isContactDoNotContact and readDoNotContactFlag", () => {
     await expect(isContactDoNotContact(none, BIZ, "stop")).resolves.toBe(false);
     expect(none.calls).toHaveLength(0);
 
-    const yes = client([ok([{ do_not_contact: true }])]);
+    const yes = client([
+      ok([{ do_not_contact: false }, { do_not_contact: true }])
+    ]);
     await expect(isContactDoNotContact(yes, BIZ, PHONE)).resolves.toBe(true);
+    expect(yes.calls[0]?.limit).toBeGreaterThan(1);
 
     const no = client([ok([{ do_not_contact: false }])]);
     await expect(isContactDoNotContact(no, BIZ, PHONE)).resolves.toBe(false);
@@ -205,6 +212,28 @@ describe("isContactDoNotContact and readDoNotContactFlag", () => {
       source: "voice_call",
       sourceId: "call-1"
     });
+    expect(
+      await readDoNotContactFlag(
+        client([
+          ok([
+            {
+              do_not_contact: false,
+              do_not_contact_quote: "still calling"
+            },
+            {
+              do_not_contact: true,
+              do_not_contact_at: "2026-10-11T16:43:00.000Z",
+              do_not_contact_reason: "asked not to be contacted",
+              do_not_contact_quote: "Please stop calling me",
+              do_not_contact_source: "voice_call",
+              do_not_contact_source_id: "call-flagged"
+            }
+          ])
+        ]),
+        BIZ,
+        PHONE
+      )
+    ).toMatchObject({ quote: "Please stop calling me", sourceId: "call-flagged" });
     expect(
       await readDoNotContactFlag(
         client([
@@ -339,6 +368,46 @@ describe("applyDoNotContact", () => {
       canceledRuns: 0
     });
     expect(db.calls[1]).toMatchObject({ table: "contacts", op: "update" });
+  });
+
+  it("flags the contact that already asked to stop when the number matches two rows", async () => {
+    const db = client([
+      ok([
+        {
+          id: "c-open",
+          customer_e164: PHONE,
+          alias_e164s: [],
+          display_name: null,
+          do_not_contact: false
+        },
+        {
+          id: "c-flagged",
+          customer_e164: "+13025550111",
+          alias_e164s: [PHONE],
+          display_name: "Jaki John",
+          do_not_contact: true
+        }
+      ]),
+      ok([{ id: "c-flagged" }]),
+      ok([]),
+      ok([]),
+      ok([]),
+      ok([])
+    ]);
+    const result = await applyDoNotContact(db, {
+      businessId: BIZ,
+      phoneE164: PHONE,
+      source: "sms",
+      sourceId: "job-1",
+      quote: "stop calling",
+      reason: "asked not to be contacted"
+    });
+    expect(result).toMatchObject({
+      ok: true,
+      already: true,
+      contactId: "c-flagged",
+      displayName: "Jaki John"
+    });
   });
 
   it("retries the insert when another writer created the row first", async () => {
@@ -521,6 +590,8 @@ describe("postDoNotContactReview and STOP", () => {
         fetchFn: fetchFn as unknown as typeof fetch
       })
     ).resolves.toBe("flagged");
+    const sent = fetchFn.mock.calls[0]?.[1];
+    expect(sent?.signal).toBeInstanceOf(AbortSignal);
     expect(String(fetchFn.mock.calls[0]?.[0])).toBe(
       "https://app.example/api/internal/do-not-contact"
     );
@@ -616,27 +687,42 @@ describe("postDoNotContactReview and STOP", () => {
     ]);
   }
 
-  it("trusts a remote flagged or clear result", async () => {
-    for (const flagged of [true, false]) {
-      const fetchFn = vi.fn(async () => ({
-        ok: true,
-        json: async () => ({ ok: true, data: { flagged } })
-      }));
-      const db = client([]);
-      await expect(
-        ensureStopIsDoNotContact({
-          client: db,
-          platformBaseUrl: "https://app.example",
-          bearer: "s",
-          businessId: BIZ,
-          fromE164: PHONE,
-          sourceId: "evt",
-          keyword: "STOP",
-          fetchFn: fetchFn as unknown as typeof fetch
-        })
-      ).resolves.toBe("remote");
-      expect(db.calls).toHaveLength(0);
-    }
+  it("trusts a remote flag and applies locally when the route did not", async () => {
+    const fetchFn = vi.fn<typeof fetch>(async () =>
+      Response.json({ ok: true, data: { flagged: true } })
+    );
+    const db = client([]);
+    await expect(
+      ensureStopIsDoNotContact({
+        client: db,
+        platformBaseUrl: "https://app.example",
+        bearer: "s",
+        businessId: BIZ,
+        fromE164: PHONE,
+        sourceId: "evt",
+        keyword: "STOP",
+        fetchFn
+      })
+    ).resolves.toBe("remote");
+    expect(db.calls).toHaveLength(0);
+
+    const missed = vi.fn<typeof fetch>(async () =>
+      Response.json({ ok: true, data: { flagged: false, reason: "flag_write_failed" } })
+    );
+    const local = localDb("Jaki John");
+    await expect(
+      ensureStopIsDoNotContact({
+        client: local,
+        platformBaseUrl: "https://app.example",
+        bearer: "s",
+        businessId: BIZ,
+        fromE164: PHONE,
+        sourceId: "evt",
+        keyword: "STOP",
+        fetchFn: missed
+      })
+    ).resolves.toBe("local");
+    expect(local.calls.some((c) => c.table === "notifications" && c.op === "insert")).toBe(true);
   });
 
   it("sets the flag locally and leaves a dashboard row when the route is down", async () => {

@@ -24,7 +24,7 @@ import {
  * Default model; override with GEMINI_DO_NOT_CONTACT_MODEL.
  * gemini-3.5-flash-lite: the same small JSON model the call summary uses.
  */
-export const DO_NOT_CONTACT_DEFAULT_MODEL = "gemini-3.5-flash-lite";
+const DO_NOT_CONTACT_DEFAULT_MODEL = "gemini-3.5-flash-lite";
 
 const GEMINI_TIMEOUT_MS = 8_000;
 
