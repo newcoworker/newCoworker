@@ -292,6 +292,37 @@ describe("GET /api/dashboard/tasks on a residency tenant", () => {
     expect(seen).toContain("+16025550079");
   });
 
+  it("pins a deep-linked lead that sorts after the first page", async () => {
+    const many = Array.from({ length: 80 }, (_, i) => {
+      return contactRow({
+        customer_e164: `+1${6025550000 + i}`,
+        alias_e164s: [],
+        display_name: `Lead ${i}`,
+        tags: ["Contacted"]
+      });
+    });
+    centralDb({ ai_flow_runs: [] });
+    boxRows({ contacts: many, ai_flows: [] });
+
+    const lead = "+16025550000";
+    const first = await jsonOf(
+      await tasksGET(new Request(`http://x/?businessId=${BIZ}&lead=${encodeURIComponent(lead)}`))
+    );
+    expect(first.tasks).toHaveLength(DASHBOARD_PAGE_SIZE + 1);
+    expect(first.tasks.at(-1).e164).toBe(lead);
+    expect(first.tasks.slice(0, DASHBOARD_PAGE_SIZE).map((t: { e164: string }) => t.e164)).not.toContain(
+      lead
+    );
+    expect(String(first.nextCursor)).not.toContain(lead);
+
+    const already = "+16025550079";
+    const pinned = await jsonOf(
+      await tasksGET(new Request(`http://x/?businessId=${BIZ}&lead=${encodeURIComponent(already)}`))
+    );
+    expect(pinned.tasks).toHaveLength(DASHBOARD_PAGE_SIZE);
+    expect(pinned.tasks.filter((t: { e164: string }) => t.e164 === already)).toHaveLength(1);
+  });
+
   it("pages tagged contacts instead of clipping the board", async () => {
     const many = Array.from({ length: 1001 }, (_, i) =>
       contactRow({

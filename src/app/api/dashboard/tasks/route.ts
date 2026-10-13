@@ -68,7 +68,9 @@ const READ_RATE = { interval: 60 * 1000, maxRequests: 30 };
 const querySchema = z.object({
   businessId: z.string().uuid(),
   scope: z.enum(["mine", "all", "unowned"]).default("all"),
-  cursor: z.string().max(500).optional()
+  cursor: z.string().max(500).optional(),
+  /** `?lead=` deep link. Included on the first page even when it sorts later. */
+  lead: z.string().max(40).optional()
 });
 
 /** Rows read per loop while collecting every lead. A short page ends the loop. */
@@ -272,10 +274,11 @@ export async function GET(request: Request) {
     if (!user) return errorResponse("UNAUTHORIZED", "Authentication required");
 
     const url = new URL(request.url);
-    const { businessId, scope, cursor: cursorRaw } = querySchema.parse({
+    const { businessId, scope, cursor: cursorRaw, lead } = querySchema.parse({
       businessId: url.searchParams.get("businessId") ?? "",
       scope: url.searchParams.get("scope") ?? "all",
-      cursor: url.searchParams.get("cursor") ?? undefined
+      cursor: url.searchParams.get("cursor") ?? undefined,
+      lead: url.searchParams.get("lead")?.trim() || undefined
     });
 
     if (!user.isAdmin) await requireBusinessRole(businessId, "view_dashboard");
@@ -583,9 +586,18 @@ export async function GET(request: Request) {
       ? scoped.findIndex((card) => compareTasks(cursorCard, card) < 0)
       : 0;
     const window = start < 0 ? [] : scoped.slice(start);
-    const tasks = window.slice(0, DASHBOARD_PAGE_SIZE);
+    const page = window.slice(0, DASHBOARD_PAGE_SIZE);
+    // A deep link must mount its card. The card keeps its place in the
+    // sorted list for later pages; this copy is only so the board can
+    // scroll to it before the owner has loaded that far. The cursor stays
+    // on the real page so the next request does not skip the cards between.
+    const pinned =
+      lead && !cursor
+        ? scoped.find((card) => card.e164 === lead && !page.some((row) => row.e164 === card.e164))
+        : undefined;
+    const tasks = pinned ? [...page, pinned] : page;
     await enrichTaskPage(db, businessId, tasks, contactsByPhone, contactNames);
-    const last = tasks[tasks.length - 1];
+    const last = page[page.length - 1];
     const nextCursor =
       window.length > DASHBOARD_PAGE_SIZE && last
         ? encodeKeysetCursor(taskSortAt(last), last.e164)

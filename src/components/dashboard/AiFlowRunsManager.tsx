@@ -241,6 +241,7 @@ export function AiFlowRunsManager({
   const [runs, setRuns] = useState<AiFlowRunRow[]>(initialRuns);
   const [cursor, setCursor] = useState<string | null>(initialCursor);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [moreError, setMoreError] = useState<string | null>(null);
   const [flowList, setFlowList] = useState<AiFlowRef[]>(flows);
   // Kept in state (not just the prop) so a reload() can MERGE in names for
   // newly offered employees that weren't in the initial server snapshot,
@@ -280,6 +281,7 @@ export function AiFlowRunsManager({
     if (runsJson.ok && runsJson.data) {
       setRuns(runsJson.data.runs);
       setCursor(runsJson.data.nextCursor ?? null);
+      setMoreError(null);
       if (runsJson.data.employeeNames) {
         // Merge (don't replace): a name resolved on the first paint stays even
         // if a later reload's snapshot no longer includes that number.
@@ -443,6 +445,7 @@ export function AiFlowRunsManager({
   async function loadMore() {
     if (!cursor || loadingMore) return;
     setLoadingMore(true);
+    setMoreError(null);
     try {
       const params = new URLSearchParams({ businessId, cursor });
       if (flowId) params.set("flowId", flowId);
@@ -451,13 +454,18 @@ export function AiFlowRunsManager({
         ok?: boolean;
         data?: { runs?: AiFlowRunRow[]; nextCursor?: string | null };
       };
-      if (!res.ok || !json.ok || !json.data?.runs) return;
+      if (!res.ok || !json.ok || !json.data?.runs) {
+        setMoreError("load");
+        return;
+      }
       const older = json.data.runs;
       setRuns((prev) => {
         const seen = new Set(prev.map((run) => run.id));
         return [...prev, ...older.filter((run) => !seen.has(run.id))];
       });
       setCursor(json.data.nextCursor ?? null);
+    } catch {
+      setMoreError("load");
     } finally {
       setLoadingMore(false);
     }
@@ -824,7 +832,7 @@ export function AiFlowRunsManager({
         <InfiniteScrollFooter
           hasMore={cursor !== null}
           loading={loadingMore}
-          error={null}
+          error={moreError}
           onLoadMore={() => void loadMore()}
         />
       </section>

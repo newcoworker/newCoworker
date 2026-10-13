@@ -66,6 +66,7 @@ export function CustomTableWorkspace({
   const [rows, setRows] = useState<CustomTableRowWithContact[] | null>(null);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [moreError, setMoreError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [panel, setPanel] = useState<Panel>(openColumns ? "columns" : "none");
   const [history, setHistory] = useState<CustomTableHistoryEntry[] | null>(null);
@@ -81,6 +82,7 @@ export function CustomTableWorkspace({
   const load = useCallback(
     async (search: string) => {
       setLoading(true);
+      setMoreError(null);
       try {
         const params = search.trim() ? `&q=${encodeURIComponent(search.trim())}` : "";
         const data = await fetch(`${base}/rows?${suffix}${params}`, { cache: "no-store" }).then(
@@ -107,6 +109,7 @@ export function CustomTableWorkspace({
   const loadMore = useCallback(async () => {
     if (!nextCursor || loadingMore) return;
     setLoadingMore(true);
+    setMoreError(null);
     try {
       const params = new URLSearchParams();
       params.set("cursor", nextCursor);
@@ -126,12 +129,12 @@ export function CustomTableWorkspace({
         return [...(prev ?? []), ...fresh];
       });
       setNextCursor(data.rows.length === 0 ? null : (data.nextCursor ?? null));
-    } catch (e) {
-      setError(e instanceof Error ? e.message : t("loadFailed"));
+    } catch {
+      setMoreError("load");
     } finally {
       setLoadingMore(false);
     }
-  }, [base, nextCursor, loadingMore, query, suffix, t]);
+  }, [base, nextCursor, loadingMore, query, suffix]);
 
   useEffect(() => {
     void load(query);
@@ -498,7 +501,7 @@ export function CustomTableWorkspace({
           <InfiniteScrollFooter
             hasMore={nextCursor !== null}
             loading={loadingMore}
-            error={null}
+            error={moreError}
             onLoadMore={() => void loadMore()}
           />
         </>

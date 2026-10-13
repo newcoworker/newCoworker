@@ -109,6 +109,7 @@ export function PipelineBoard({
   const [tasks, setTasks] = useState<TaskCardData[] | null>(null);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [moreError, setMoreError] = useState<string | null>(null);
   const [clipped, setClipped] = useState(false);
   const [employees, setEmployees] = useState<RosterOption[]>([]);
   const [implicitOwnerEmployeeId, setImplicitOwnerEmployeeId] = useState<string | null>(null);
@@ -133,15 +134,18 @@ export function PipelineBoard({
     async (nextScope: Scope) => {
       setLoading(true);
       setError(null);
+      setMoreError(null);
       try {
+        const taskParams = new URLSearchParams({
+          businessId,
+          scope: nextScope
+        });
+        if (highlightLead) taskParams.set("lead", highlightLead);
         const [pipelinesData, tasksData] = await Promise.all([
           fetch(`/api/dashboard/pipelines?businessId=${encodeURIComponent(businessId)}`, {
             cache: "no-store"
           }).then((r) => readEnvelope<{ pipelines: Pipeline[] }>(r)),
-          fetch(
-            `/api/dashboard/tasks?businessId=${encodeURIComponent(businessId)}&scope=${nextScope}`,
-            { cache: "no-store" }
-          ).then((r) =>
+          fetch(`/api/dashboard/tasks?${taskParams.toString()}`, { cache: "no-store" }).then((r) =>
             readEnvelope<{
               tasks: TaskCardData[];
               employees: RosterOption[];
@@ -174,12 +178,13 @@ export function PipelineBoard({
         setLoading(false);
       }
     },
-    [businessId]
+    [businessId, highlightLead]
   );
 
   const loadMore = useCallback(async () => {
     if (!nextCursor || loadingMore) return;
     setLoadingMore(true);
+    setMoreError(null);
     try {
       const params = new URLSearchParams({
         businessId,
@@ -200,8 +205,8 @@ export function PipelineBoard({
         return [...(prev ?? []), ...fresh];
       });
       setNextCursor(data.tasks.length === 0 ? null : data.nextCursor);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Couldn't load the board");
+    } catch {
+      setMoreError("load");
     } finally {
       setLoadingMore(false);
     }
@@ -611,7 +616,7 @@ export function PipelineBoard({
         <InfiniteScrollFooter
           hasMore={nextCursor !== null}
           loading={loadingMore}
-          error={null}
+          error={moreError}
           onLoadMore={() => void loadMore()}
         />
       )}

@@ -86,11 +86,13 @@ export function BookingPageManager({ businessId }: { businessId: string }) {
   const [sharedOpen, setSharedOpen] = useState(false);
   const [meetingsKey, setMeetingsKey] = useState(0);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [moreError, setMoreError] = useState<string | null>(null);
 
   const api = `/api/dashboard/booking-page?businessId=${encodeURIComponent(businessId)}`;
 
   const load = useCallback(async () => {
     setLoadFailed(false);
+    setMoreError(null);
     try {
       const res = await fetch(api);
       const body = await res.json();
@@ -751,16 +753,20 @@ export function BookingPageManager({ businessId }: { businessId: string }) {
         <InfiniteScrollFooter
           hasMore={Boolean(state.nextCursor)}
           loading={loadingMore}
-          error={null}
+          error={moreError}
           onLoadMore={() => {
             const cursor = state.nextCursor;
             if (!cursor || loadingMore) return;
             setLoadingMore(true);
+            setMoreError(null);
             void fetch(`${api}&cursor=${encodeURIComponent(cursor)}`)
               .then((res) => res.json())
               .then((body: { ok?: boolean; data?: { upcoming?: UpcomingRow[]; nextCursor?: string | null } }) => {
                 const more = body.data?.upcoming;
-                if (!body.ok || !more) return;
+                if (!body.ok || !more) {
+                  setMoreError("load");
+                  return;
+                }
                 const nextCursor = body.data?.nextCursor ?? null;
                 setState((prev) =>
                   prev
@@ -768,6 +774,7 @@ export function BookingPageManager({ businessId }: { businessId: string }) {
                     : prev
                 );
               })
+              .catch(() => setMoreError("load"))
               .finally(() => setLoadingMore(false));
           }}
         />

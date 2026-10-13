@@ -385,6 +385,7 @@ export function TaskCenter({
   const [tasks, setTasks] = useState<TaskCardData[] | null>(null);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [moreError, setMoreError] = useState<string | null>(null);
   const [clipped, setClipped] = useState(false);
   const [employees, setEmployees] = useState<RosterOption[]>([]);
   const [implicitOwnerEmployeeId, setImplicitOwnerEmployeeId] = useState<string | null>(null);
@@ -395,6 +396,7 @@ export function TaskCenter({
     async (nextScope: Scope) => {
       setLoading(true);
       setError(null);
+      setMoreError(null);
       try {
         const res = await fetch(
           `/api/dashboard/tasks?businessId=${encodeURIComponent(businessId)}&scope=${nextScope}`,
@@ -437,6 +439,7 @@ export function TaskCenter({
   const loadMore = useCallback(async () => {
     if (!nextCursor || loadingMore) return;
     setLoadingMore(true);
+    setMoreError(null);
     try {
       const params = new URLSearchParams({
         businessId,
@@ -458,7 +461,7 @@ export function TaskCenter({
       });
       setNextCursor(data.tasks.length === 0 ? null : data.nextCursor);
     } catch {
-      setError("Couldn't load tasks");
+      setMoreError("load");
     } finally {
       setLoadingMore(false);
     }
@@ -549,7 +552,7 @@ export function TaskCenter({
           <InfiniteScrollFooter
             hasMore={nextCursor !== null}
             loading={loadingMore}
-            error={null}
+            error={moreError}
             onLoadMore={() => void loadMore()}
           />
         </div>
