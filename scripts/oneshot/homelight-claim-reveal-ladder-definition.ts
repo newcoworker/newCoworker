@@ -4,10 +4,25 @@
  *
  * The email-only ladders (late, late2, late_unclaimed) each texted the team
  * on their own clock, so one reveal could page the owner three times. They
- * are replaced by one branch that sits AFTER bp_branch. bp_wait is a
- * wait_for_reply armed when the step starts, so the 15 minute sleeps must
- * not run first or an agent report texted during a sleep would land before
- * the wait exists.
+ * are replaced by one branch that sits where `late` sat: after
+ * unclaimed_notice and BEFORE bp_wait. bp_wait parks a claimed lead for
+ * ETA + 60 minutes. Putting the checks after that wait held the first
+ * seller-phone alert for at least an hour. The old late ladder ran about
+ * 10 minutes after unclaimed_notice.
+ *
+ * A claimed lead's 15 minute gap is a wait_for_reply on
+ * claimed_agent_phone, saved as agent_report, so a follow-up text during
+ * the gap is captured. An unclaimed lead has claimed_agent_phone "none"
+ * (or blank), and that wait would resolve immediately, so those runs sleep
+ * 15 minutes instead. Later rungs wait again only while agent_report is
+ * still no_reply. A real report makes the next gap a plain sleep, so a
+ * timeout cannot overwrite the text. cr_hold_report then sets
+ * cr_report_held, and bp_wait's when skips, for the same reason. When
+ * nobody texted, bp_wait still parks for ETA + 60 after the ladder.
+ *
+ * Rung 4 keeps a plain sleep. It already carries the cr3_status gate, and
+ * one step cannot also gate on the report. A text during that last 15
+ * minutes is still caught by bp_wait when no report was captured.
  *
  * Each rung, inside the previous rung's arm so a "found" phone stops the
  * rest: sleep 15 min, claim-button retry only while claim_state contains
@@ -54,7 +69,7 @@ export const LADDER_ID = "cr_ladder";
 export const LOST_ARM_ID = "cr_lost";
 export const GO_ARM_ID = "cr_go";
 export const REPLACED_TRUNK_IDS = ["late", "late2", "late_unclaimed"] as const;
-export const INSERT_AFTER_ID = "bp_branch";
+export const INSERT_AFTER_ID = "unclaimed_notice";
 export const RUNG_COUNT = 4;
 export const RUNG_SLEEP_MINUTES = 15;
 export const MAIL_LOOKBACK_MINUTES = 240;
@@ -171,6 +186,7 @@ function rungSteps(
   ];
   const auth = card.auth;
   if (!auth || typeof auth !== "object") throw new Error("card.auth is missing");
+  const pace = paceSteps(rung, gate);
   const connectionId = mail.connectionId;
   const fromContains = mail.fromContains;
   const matchTemplates = mail.matchTemplates;
@@ -184,12 +200,7 @@ function rungSteps(
     throw new Error("email_card.matchTemplates is missing");
   }
   return [
-    {
-      id: `cr${rung}_sleep`,
-      type: "sleep",
-      minutes: RUNG_SLEEP_MINUTES,
-      ...(gate ? { when: gate } : {})
-    },
+    ...pace,
     {
       id: `cr${rung}_claim`,
       type: "browse_action",
@@ -231,6 +242,70 @@ function rungSteps(
       unownedFallback: "team",
       attachScreenshot: true,
       when: { var: status, equals: "found" }
+    }
+  ];
+}
+
+/**
+ * 15 minutes between checks.
+ *
+ * Claimed leads spend that gap parked on wait_for_reply so bp_wait is not
+ * the first listener. Unclaimed leads ("none" or blank phone) sleep,
+ * because a wait on a non-number resolves at once and would bunch the
+ * portal reads. Rung 4 already has a status gate, so it stays a sleep.
+ */
+function paceSteps(rung: number, gate: { var: string; notEquals: string } | undefined): Step[] {
+  if (gate) {
+    return [
+      {
+        id: `cr${rung}_sleep`,
+        type: "sleep",
+        minutes: RUNG_SLEEP_MINUTES,
+        when: { ...gate }
+      }
+    ];
+  }
+  const unclaimed: Step[] = [
+    {
+      id: `cr${rung}_sleep`,
+      type: "sleep",
+      minutes: RUNG_SLEEP_MINUTES,
+      when: { var: "claimed_agent_phone", equals: "none" }
+    },
+    {
+      id: `cr${rung}_sleep_unset`,
+      type: "sleep",
+      minutes: RUNG_SLEEP_MINUTES,
+      when: { var: "claimed_agent_phone", blank: true }
+    }
+  ];
+  if (rung === 1) {
+    return [
+      ...unclaimed,
+      {
+        id: "cr1_watch",
+        type: "wait_for_reply",
+        saveAs: "agent_report",
+        phoneVar: "claimed_agent_phone",
+        timeoutMinutes: RUNG_SLEEP_MINUTES
+      }
+    ];
+  }
+  return [
+    ...unclaimed,
+    {
+      id: `cr${rung}_pace`,
+      type: "sleep",
+      minutes: RUNG_SLEEP_MINUTES,
+      when: { var: "agent_report", notEquals: "no_reply" }
+    },
+    {
+      id: `cr${rung}_watch`,
+      type: "wait_for_reply",
+      saveAs: "agent_report",
+      phoneVar: "claimed_agent_phone",
+      timeoutMinutes: RUNG_SLEEP_MINUTES,
+      when: { var: "agent_report", equals: "no_reply" }
     }
   ];
 }
@@ -289,7 +364,19 @@ function buildLadder(card: Step, mail: Step): Step {
         id: GO_ARM_ID,
         label: "Seller phone was not in the first mailbox read",
         condition: { var: "contact_status", notEquals: "found" },
-        steps: [...rungSteps(1, undefined, card, mail), rung2]
+        steps: [
+          ...rungSteps(1, undefined, card, mail),
+          rung2,
+          {
+            id: "cr_hold_report",
+            type: "math",
+            left: "1",
+            right: "0",
+            operation: "add",
+            saveAs: "cr_report_held",
+            when: { var: "agent_report", notEquals: "no_reply" }
+          }
+        ]
       }
     ],
     else: []
@@ -307,6 +394,7 @@ export function patchDefinition(def: Definition): string[] {
   }
   for (const id of REPLACED_TRUNK_IDS) requireTrunk(def, id, "branch");
   requireTrunk(def, INSERT_AFTER_ID);
+  const reportWait = requireTrunk(def, "bp_wait", "wait_for_reply");
   const card = findStep(def, "card");
   const mail = findStep(def, "email_card");
   if (!card || card.type !== "browse_extract") throw new Error('no browse_extract "card"');
@@ -323,8 +411,11 @@ export function patchDefinition(def: Definition): string[] {
   if (at < 0) throw new Error(`${INSERT_AFTER_ID} disappeared while rewriting the trunk`);
   kept.splice(at + 1, 0, ladder);
   def.steps = kept;
+  // A report captured during a rung must not be replaced by bp_wait's
+  // timeout. An unset flag still runs the wait (notEquals passes).
+  reportWait.when = { var: "cr_report_held", notEquals: "1" };
   return [
     `remove ${REPLACED_TRUNK_IDS.join(", ")} (one team text, not three)`,
-    `insert ${LADDER_ID} after ${INSERT_AFTER_ID}: 4 checks, 15 min apart, card screenshot on the team text`
+    `insert ${LADDER_ID} after ${INSERT_AFTER_ID}, before bp_wait: 4 checks, 15 min apart, card screenshot on the team text`
   ];
 }

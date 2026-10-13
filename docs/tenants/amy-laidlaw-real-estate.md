@@ -1666,11 +1666,15 @@ Pinned by `tests/oneshot-homelight-unconfirmed-claim.test.ts`),
 `homelight-claim-reveal-ladder.ts` +
 `homelight-claim-reveal-ladder-definition.ts` (Oct 13 2026: the email-only
 late, late2, and late_unclaimed ladders each texted the team on their own
-clock. They are replaced by one branch after the agent-report wait, with
-four rungs of 15 minutes: claim retry while the claim is not confirmed,
-contact-card read with a screenshot, mailbox read looking back 240 minutes,
-then one notify_lead_owner team text with that screenshot once the rung
-finds a seller phone. The card read skips HomeLight's already-claimed
+clock. They are replaced by one branch after unclaimed_notice and before
+bp_wait, with four rungs of 15 minutes: claim retry while the claim is not
+confirmed, contact-card read with a screenshot, mailbox read looking back
+240 minutes, then one notify_lead_owner team text with that screenshot once
+the rung finds a seller phone. A claimed lead spends each of the first
+three gaps parked on wait_for_reply for claimed_agent_phone, so an agent
+report during the search is kept and bp_wait does not overwrite it. An
+unclaimed lead sleeps those 15 minutes, because a wait on phone "none"
+would resolve immediately. The card read skips HomeLight's already-claimed
 dialog so that page is never the picture. Seller lead_sms and lead_email
 inside the still-ours arm stay as they are. Do not start run
 `ffa8dd0a-56e1-4cd3-b955-33a07f29b92d` (Oct 10, Heather) again. Apply only

@@ -78,7 +78,7 @@ function conditionsOn(def: Definition, varName: string): string[] {
 }
 
 describe("homelight-claim-reveal-ladder", () => {
-  it("replaces the three late ladders with one branch after the agent-report wait", () => {
+  it("replaces the three late ladders with one branch before the agent-report wait", () => {
     const before = liveDefinition();
     const beforeIds = (before.steps ?? []).map((s) => s.id);
     expect(beforeIds).toHaveLength(28);
@@ -108,9 +108,20 @@ describe("homelight-claim-reveal-ladder", () => {
     const afterIds = (before.steps ?? []).map((s) => s.id);
     expect(afterIds).toHaveLength(26);
     expect(afterIds).not.toEqual(expect.arrayContaining([...REPLACED_TRUNK_IDS]));
-    const bp = afterIds.indexOf(INSERT_AFTER_ID);
-    expect(afterIds[bp + 1]).toBe(LADDER_ID);
-    expect(countSteps(before.steps)).toBe(beforeTotal - removed.length + 24);
+    const anchor = afterIds.indexOf(INSERT_AFTER_ID);
+    const ladderAt = afterIds.indexOf(LADDER_ID);
+    const waitAt = afterIds.indexOf("bp_wait");
+    expect(INSERT_AFTER_ID).toBe("unclaimed_notice");
+    expect(afterIds[anchor + 1]).toBe(LADDER_ID);
+    expect(afterIds[ladderAt + 1]).toBe("bp_wait_minutes");
+    expect(ladderAt).toBeLessThan(waitAt);
+    expect(waitAt).toBeLessThan(afterIds.indexOf("bp_branch"));
+    // 4 rungs of claim/card/mail/notify (16) + pacing steps (12) + two nested
+    // branches + the never-found text + the report hold + the ladder itself.
+    expect(countSteps(before.steps)).toBe(beforeTotal - removed.length + 33);
+    const reportWait = byId(before, "bp_wait");
+    expect(reportWait.when).toEqual({ var: "cr_report_held", notEquals: "1" });
+    expect(byId(before, "cr_hold_report").saveAs).toBe("cr_report_held");
     expect(JSON.stringify(byId(before, "lead_sms"))).toBe(leadSms);
     expect(JSON.stringify(byId(before, "lead_email"))).toBe(leadEmail);
     expect(DO_NOT_REQUEUE_RUN_ID).toBe("ffa8dd0a-56e1-4cd3-b955-33a07f29b92d");
@@ -146,6 +157,27 @@ describe("homelight-claim-reveal-ladder", () => {
       const notify = byId(def, `cr${rung}_notify`);
       expect(sleep.type).toBe("sleep");
       expect(sleep.minutes).toBe(RUNG_SLEEP_MINUTES);
+      if (rung < RUNG_COUNT) {
+        expect(sleep.when).toEqual({ var: "claimed_agent_phone", equals: "none" });
+        const unset = byId(def, `cr${rung}_sleep_unset`);
+        expect(unset.type).toBe("sleep");
+        expect(unset.minutes).toBe(RUNG_SLEEP_MINUTES);
+        expect(unset.when).toEqual({ var: "claimed_agent_phone", blank: true });
+        const watch = byId(def, `cr${rung}_watch`);
+        expect(watch.type).toBe("wait_for_reply");
+        expect(watch.phoneVar).toBe("claimed_agent_phone");
+        expect(watch.saveAs).toBe("agent_report");
+        expect(watch.timeoutMinutes).toBe(RUNG_SLEEP_MINUTES);
+        if (rung === 1) {
+          expect(watch.when).toBeUndefined();
+        } else {
+          expect(watch.when).toEqual({ var: "agent_report", equals: "no_reply" });
+          expect(byId(def, `cr${rung}_pace`).when).toEqual({
+            var: "agent_report",
+            notEquals: "no_reply"
+          });
+        }
+      }
       expect(claim.type).toBe("browse_action");
       expect(claim.when).toEqual(CLAIM_WHEN);
       expect(claim.screenshot).toBeUndefined();
@@ -182,6 +214,18 @@ describe("homelight-claim-reveal-ladder", () => {
     expect(byId(def, "cr4_sleep").when).toEqual({ var: "cr3_status", notEquals: "found" });
     expect(byId(def, "cr4_card").when).toEqual({ var: "cr3_status", notEquals: "found" });
     expect(byId(def, "cr4_mail").when).toEqual({ var: "cr3_status", notEquals: "found" });
+    const hold = byId(def, "cr_hold_report");
+    expect(hold.type).toBe("math");
+    expect(hold.when).toEqual({ var: "agent_report", notEquals: "no_reply" });
+    expect(
+      evaluateStepCondition({ var: "cr_report_held", notEquals: "1" }, { vars: {} })
+    ).toBe(true);
+    expect(
+      evaluateStepCondition(
+        { var: "cr_report_held", notEquals: "1" },
+        { vars: { cr_report_held: "1" } }
+      )
+    ).toBe(false);
     const never = byId(def, "cr_never");
     expect(never.attachScreenshot).toBeUndefined();
     expect(never.when).toEqual({ var: "cr4_status", equals: "missing" });
