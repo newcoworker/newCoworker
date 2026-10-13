@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { SortDir } from "@/lib/dashboard/keyset";
+import { dropInFlightPageFetch } from "@/lib/dashboard/page-request";
 
 export type InfinitePage<T> = {
   rows: T[];
@@ -80,7 +81,13 @@ export function useInfinitePage<T>(args: {
   }
 
   useEffect(() => {
-    if (key === appliedKey.current) return;
+    if (dropInFlightPageFetch(request, key, appliedKey.current)) {
+      const dropped = request.current;
+      const clear = setTimeout(() => {
+        if (request.current === dropped) setLoading(false);
+      }, 0);
+      return () => clearTimeout(clear);
+    }
     const id = ++request.current;
     const handle = setTimeout(() => {
       setLoading(true);

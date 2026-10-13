@@ -461,7 +461,11 @@ describe("listSmsThreadPage", () => {
     vi.mocked(readMovedRows).mockResolvedValue([] as never);
     vi.mocked(createSupabaseServiceClient).mockResolvedValue(client as never);
     const capped = await listSmsThreadPage(BIZ, { limit: 1000, sort: "messageCount", dir: "asc" });
-    expect(safety).toBe(1000);
+    expect(safety).toBe(1);
+    expect(client.rpc).toHaveBeenLastCalledWith(
+      "dashboard_sms_threads_page",
+      expect.objectContaining({ p_limit: 5000, p_include_outbound: false, p_cursor_id: null })
+    );
     expect(capped.rows.length).toBeGreaterThan(0);
   });
 
@@ -669,6 +673,68 @@ describe("listSmsThreadPage", () => {
     );
     expect(page.rows).toEqual([]);
     expect(readMovedRows).toHaveBeenCalledTimes(1000);
+  });
+
+  it("reads a name sort's inbound groups in one aggregation", async () => {
+    vi.mocked(isVpsReadMode).mockResolvedValue(true);
+    const client = db({
+      businesses: { data: { owner_name: "Amy" }, error: null },
+      ai_flow_team_members: { data: [], error: null }
+    });
+    const groups = Array.from({ length: 5000 }, (_, i) => ({
+      e164: `+1${String(i).padStart(10, "0")}`,
+      last_at: "2026-10-01",
+      message_count: 1,
+      preview: "in",
+      last_status: "done",
+      display_name: "Ada",
+      badge_kind: null,
+      sort_key: "2026-10-01"
+    }));
+    client.rpc.mockResolvedValue({ data: groups, error: null });
+    vi.mocked(readMovedRows).mockResolvedValue([] as never);
+    const page = await listSmsThreadPage(
+      BIZ,
+      { limit: 1, sort: "name", dir: "asc" },
+      client as never
+    );
+    expect(client.rpc).toHaveBeenCalledTimes(1);
+    expect(client.rpc).toHaveBeenCalledWith(
+      "dashboard_sms_threads_page",
+      expect.objectContaining({ p_limit: 5000, p_include_outbound: false, p_cursor_id: null })
+    );
+    expect(page.rows).toHaveLength(1);
+  });
+
+  it("stops a newest-first inbound scan after 1000 tied pages", async () => {
+    vi.mocked(isVpsReadMode).mockResolvedValue(true);
+    const client = db({
+      businesses: { data: { owner_name: "Amy" }, error: null },
+      ai_flow_team_members: { data: [], error: null }
+    });
+    const tied = Array.from({ length: 100 }, (_, i) => ({
+      e164: `+1555${String(i).padStart(7, "0")}`,
+      last_at: "2026-10-01",
+      message_count: 1,
+      preview: "in",
+      last_status: "done",
+      display_name: "Ada",
+      badge_kind: null,
+      sort_key: "2026-10-01"
+    }));
+    let safety = 0;
+    client.rpc.mockImplementation(async () => {
+      safety += 1;
+      return { data: tied, error: null };
+    });
+    vi.mocked(readMovedRows).mockResolvedValue([] as never);
+    const page = await listSmsThreadPage(
+      BIZ,
+      { limit: 100, sort: "lastMessageAt", dir: "desc" },
+      client as never
+    );
+    expect(safety).toBe(1000);
+    expect(page.rows.length).toBeGreaterThan(0);
   });
 });
 
