@@ -1,12 +1,15 @@
 /**
- * Which connected accounts block booking open times.
+ * Which connected accounts the coworker reads, and which extra accounts
+ * also receive a copy of a new booking.
  *
- * The selection is a property of the business's booking page, not of one
- * Google grant: the booking account can be Google, Microsoft, or CalDAV,
- * and the accounts being checked can be any of those. Disconnecting the
- * booking account must not throw away the other checks, so the refs live
- * on `booking_pages.busy_source_refs` rather than on one connection row.
- * These refs are other tokens. The booking account is read separately.
+ * Reads default to every calendar-capable account. Exclusions live on
+ * `booking_pages.calendar_read_exclusions`. A page that still has the old
+ * opt-in `busy_source_refs` list is folded into exclusions on first read.
+ * An empty legacy list means the owner never chose a subset, so the new
+ * default (read all) applies.
+ *
+ * Slot finding still treats the booking account as the base read. Every
+ * other Google, Microsoft, or CalDAV account is merged in unless excluded.
  */
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { listWorkspaceOAuthConnections } from "@/lib/db/workspace-oauth-connections";
@@ -25,6 +28,10 @@ import {
   type BusySourceAccount,
   type BusySourceProvider
 } from "@/lib/calendar-tools/busy-sources";
+import {
+  exclusionsFromLegacyIncludes,
+  parseCalendarAccessRefList
+} from "@/lib/calendar-tools/calendar-access";
 
 type BookingLink = {
   provider: string;
@@ -44,32 +51,100 @@ type CapableAccount = BusySourceAccount & {
   providerConfigKey: string;
 };
 
-async function readStoredBusySourceRefs(businessId: string): Promise<string[]> {
+type AccessRow = {
+  busy_source_refs?: unknown;
+  calendar_read_exclusions?: unknown;
+  calendar_write_extras?: unknown;
+  calendar_access_migrated?: boolean;
+};
+
+async function readAccessRow(businessId: string): Promise<AccessRow | null> {
   const db = await createSupabaseServiceClient();
   const { data, error } = await db
     .from("booking_pages")
-    .select("busy_source_refs")
+    .select(
+      "busy_source_refs, calendar_read_exclusions, calendar_write_extras, calendar_access_migrated"
+    )
     .eq("business_id", businessId)
     .maybeSingle();
-  if (error) throw new Error(`readStoredBusySourceRefs: ${error.message}`);
-  const row = data as { busy_source_refs?: unknown } | null;
-  return parseBusySourceRefList(row?.busy_source_refs);
+  if (error) throw new Error(`readCalendarAccess: ${error.message}`);
+  return (data as AccessRow | null) ?? null;
 }
 
-export async function saveBusySourceRefs(
+export type CalendarAccessPolicy = {
+  readExclusions: string[];
+  writeExtras: string[];
+  /** Pre-migration include list. Unresolved entries still mean "incomplete". */
+  legacyIncludes: string[];
+};
+
+/**
+ * The read/write policy for this business.
+ *
+ * A page that has not been migrated yet folds `busy_source_refs` into
+ * exclusions and stamps `calendar_access_migrated`. No booking page means
+ * the default: read every calendar, write only to the precedence winner.
+ */
+export async function ensureCalendarAccess(businessId: string): Promise<CalendarAccessPolicy> {
+  const row = await readAccessRow(businessId);
+  if (!row) return { readExclusions: [], writeExtras: [], legacyIncludes: [] };
+  const legacy = parseBusySourceRefList(row.busy_source_refs);
+  if (row.calendar_access_migrated === true) {
+    return {
+      readExclusions: parseCalendarAccessRefList(row.calendar_read_exclusions),
+      writeExtras: parseCalendarAccessRefList(row.calendar_write_extras),
+      legacyIncludes: legacy
+    };
+  }
+  const booking = await resolveCalendarConnection(businessId);
+  const { accounts } = await loadCapableAccounts(businessId, booking, new Set());
+  const bookingRef = accounts.find((account) => account.alwaysIncluded)?.ref ?? null;
+  const exclusions = exclusionsFromLegacyIncludes(
+    legacy,
+    accounts.map((account) => account.ref),
+    bookingRef
+  );
+  await writeCalendarAccess(businessId, {
+    readExclusions: exclusions,
+    writeExtras: [],
+    migrated: true,
+    clearLegacy: false
+  });
+  return { readExclusions: exclusions, writeExtras: [], legacyIncludes: legacy };
+}
+
+async function writeCalendarAccess(
   businessId: string,
-  refs: string[]
+  args: {
+    readExclusions: string[];
+    writeExtras: string[];
+    migrated: boolean;
+    clearLegacy: boolean;
+  }
 ): Promise<{ ok: true } | { ok: false; detail: "no_booking_page" }> {
   const db = await createSupabaseServiceClient();
   const { data, error } = await db
     .from("booking_pages")
-    .update({ busy_source_refs: refs, updated_at: new Date().toISOString() })
+    .update({
+      calendar_read_exclusions: args.readExclusions,
+      calendar_write_extras: args.writeExtras,
+      calendar_access_migrated: args.migrated,
+      ...(args.clearLegacy ? { busy_source_refs: [] } : {}),
+      updated_at: new Date().toISOString()
+    })
     .eq("business_id", businessId)
     .select("id")
     .maybeSingle();
-  if (error) throw new Error(`saveBusySourceRefs: ${error.message}`);
+  if (error) throw new Error(`saveCalendarAccess: ${error.message}`);
   if (!data) return { ok: false, detail: "no_booking_page" };
   return { ok: true };
+}
+
+export async function saveCalendarAccess(
+  businessId: string,
+  args: { readExclusions: string[]; writeExtras: string[] }
+): Promise<{ ok: true } | { ok: false; detail: "no_booking_page" }> {
+  return writeCalendarAccess(businessId, { ...args, migrated: true, clearLegacy: true });
 }
 
 function isBookingRow(
@@ -166,8 +241,9 @@ export async function listBusySourceAccounts(businessId: string): Promise<{
   accounts: BusySourceAccount[];
 }> {
   const booking = await resolveCalendarConnection(businessId);
-  const selected = new Set(await readStoredBusySourceRefs(businessId));
-  const { accounts } = await loadCapableAccounts(businessId, booking, selected);
+  const policy = await ensureCalendarAccess(businessId);
+  const excluded = new Set(policy.readExclusions);
+  const { accounts } = await loadCapableAccounts(businessId, booking, new Set());
   return {
     booking,
     accounts: accounts.map((account) => ({
@@ -176,42 +252,36 @@ export async function listBusySourceAccounts(businessId: string): Promise<{
       label: account.label,
       email: account.email,
       alwaysIncluded: account.alwaysIncluded,
-      selected: account.selected,
+      // Read unless the owner excluded it. The booking calendar stays on.
+      selected: account.alwaysIncluded || !excluded.has(account.ref),
       needsReauth: account.needsReauth
     }))
   };
 }
 
 /**
- * Selected extras to read with their own tokens.
+ * Extra calendars whose busy time is merged into slot finding.
  *
- * A stored ref that no longer matches a calendar-capable account is
- * `stale`: the owner asked that calendar to block, and pretending it is
- * absent would offer times it might still occupy. An inactive row is not
- * stale. The owner turned that account off.
+ * Default: every calendar-capable account except the booking connection
+ * (that one is already the base read). The owner's exclusion list removes
+ * one. A legacy include that points at a calendar we can no longer see is
+ * `stale`: availability stays incomplete instead of pretending that
+ * calendar was checked. An inactive row is not stale.
  */
 export async function listSelectedBusyConnections(
   businessId: string,
   booking: BookingLink
 ): Promise<{ connections: SelectedBusyConnection[]; stale: boolean }> {
-  const selected = await readStoredBusySourceRefs(businessId);
-  if (selected.length === 0) return { connections: [], stale: false };
+  const policy = await ensureCalendarAccess(businessId);
   const { accounts, suppressedRefs } = await loadCapableAccounts(
     businessId,
     booking,
-    new Set(selected)
+    new Set()
   );
-  const byRef = new Map(accounts.map((account) => [account.ref, account]));
+  const excluded = new Set(policy.readExclusions);
   const connections: SelectedBusyConnection[] = [];
-  let stale = false;
-  for (const ref of selected) {
-    if (suppressedRefs.has(ref)) continue;
-    const account = byRef.get(ref);
-    if (!account) {
-      stale = true;
-      continue;
-    }
-    if (account.alwaysIncluded) continue;
+  for (const account of accounts) {
+    if (account.alwaysIncluded || excluded.has(account.ref)) continue;
     connections.push({
       ref: account.ref,
       provider: account.provider,
@@ -219,5 +289,70 @@ export async function listSelectedBusyConnections(
       providerConfigKey: account.providerConfigKey
     });
   }
+  const known = new Set<string>([
+    ...accounts.map((account) => account.ref),
+    ...suppressedRefs
+  ]);
+  const stale = policy.legacyIncludes.some((ref) => !known.has(ref));
   return { connections, stale };
+}
+
+export type EventReadConnection = SelectedBusyConnection & {
+  label: string;
+  needsReauth: boolean;
+};
+
+/**
+ * Every workspace or CalDAV calendar the coworker may search, including
+ * the booking account. Exclusions are omitted. A needs-reauth row is
+ * still returned so the caller can say the search was incomplete.
+ */
+export async function listEventReadConnections(
+  businessId: string
+): Promise<{ booking: BookingLink | null; connections: EventReadConnection[]; policy: CalendarAccessPolicy }> {
+  const booking = await resolveCalendarConnection(businessId);
+  const policy = await ensureCalendarAccess(businessId);
+  const excluded = new Set(policy.readExclusions);
+  const { accounts } = await loadCapableAccounts(businessId, booking, new Set());
+  const connections: EventReadConnection[] = [];
+  for (const account of accounts) {
+    // The booking account stays readable even if a stored exclusion names
+    // it. Its own availability API is the base read.
+    if (excluded.has(account.ref) && !account.alwaysIncluded) continue;
+    connections.push({
+      ref: account.ref,
+      provider: account.provider,
+      connectionId: account.connectionId,
+      providerConfigKey: account.providerConfigKey,
+      label: account.label,
+      needsReauth: account.needsReauth
+    });
+  }
+  return { booking, connections, policy };
+}
+
+/**
+ * Extra Google, Microsoft, or CalDAV calendars that also receive a copy
+ * of a new booking. The booking account is not included: it already got
+ * the event. A needs-reauth row is skipped (the copy would fail).
+ */
+export async function listWriteExtraConnections(
+  businessId: string
+): Promise<SelectedBusyConnection[]> {
+  const booking = await resolveCalendarConnection(businessId);
+  const policy = await ensureCalendarAccess(businessId);
+  if (policy.writeExtras.length === 0) return [];
+  const wanted = new Set(policy.writeExtras);
+  const { accounts } = await loadCapableAccounts(businessId, booking, new Set());
+  const extras: SelectedBusyConnection[] = [];
+  for (const account of accounts) {
+    if (!wanted.has(account.ref) || account.alwaysIncluded || account.needsReauth) continue;
+    extras.push({
+      ref: account.ref,
+      provider: account.provider,
+      connectionId: account.connectionId,
+      providerConfigKey: account.providerConfigKey
+    });
+  }
+  return extras;
 }

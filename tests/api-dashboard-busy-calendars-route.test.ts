@@ -11,7 +11,11 @@ vi.mock("@/lib/calendar-tools/shared-calendar", () => ({ getSharedCalendar: vi.f
 vi.mock("@/lib/calendar-tools/busy-source-store", () => ({
   listBusySourceAccounts: vi.fn(),
   listSelectedBusyConnections: vi.fn(),
-  saveBusySourceRefs: vi.fn()
+  saveCalendarAccess: vi.fn(),
+  ensureCalendarAccess: vi.fn()
+}));
+vi.mock("@/lib/calendar-tools/scheduling-access", () => ({
+  listSchedulingCalendarChoices: vi.fn(async () => [])
 }));
 vi.mock("@/lib/calendar-tools/busy-source-read", () => ({
   readSelectedConnectionPrimaryBusy: vi.fn()
@@ -23,9 +27,10 @@ import { rateLimit } from "@/lib/rate-limit";
 import { resolveCalendarConnection } from "@/lib/voice-tools/connections";
 import { getSharedCalendar } from "@/lib/calendar-tools/shared-calendar";
 import {
+  ensureCalendarAccess,
   listBusySourceAccounts,
   listSelectedBusyConnections,
-  saveBusySourceRefs
+  saveCalendarAccess
 } from "@/lib/calendar-tools/busy-source-store";
 import { readSelectedConnectionPrimaryBusy } from "@/lib/calendar-tools/busy-source-read";
 import { logger } from "@/lib/logger";
@@ -95,7 +100,12 @@ beforeEach(() => {
   vi.mocked(getSharedCalendar).mockResolvedValue({ calendarId: "shared-cal" } as never);
   vi.mocked(listBusySourceAccounts).mockResolvedValue({ booking: GOOGLE, accounts: [] } as never);
   vi.mocked(listSelectedBusyConnections).mockResolvedValue({ connections: [], stale: false });
-  vi.mocked(saveBusySourceRefs).mockResolvedValue({ ok: true });
+  vi.mocked(ensureCalendarAccess).mockResolvedValue({
+    readExclusions: [],
+    writeExtras: [],
+    legacyIncludes: []
+  });
+  vi.mocked(saveCalendarAccess).mockResolvedValue({ ok: true });
   vi.mocked(readSelectedConnectionPrimaryBusy).mockResolvedValue({ busy: [], complete: true });
 });
 
@@ -109,7 +119,10 @@ describe("GET /api/dashboard/booking-page/busy-calendars", () => {
       data: {
         provider: "google",
         accountEmail: "owner@example.com",
-        accounts: accountsWithExtra().accounts,
+        accounts: [
+          { ...accountsWithExtra().accounts[0], write: true, canWrite: false },
+          { ...accountsWithExtra().accounts[1], write: false, canWrite: true }
+        ],
         accountWarnings: [],
         staleAccounts: false,
         writeCalendarId: "shared-cal"
@@ -166,11 +179,17 @@ describe("GET /api/dashboard/booking-page/busy-calendars", () => {
 });
 
 describe("PUT /api/dashboard/booking-page/busy-calendars", () => {
-  it("saves checked accounts", async () => {
+  it("saves read exclusions and write extras", async () => {
     vi.mocked(listBusySourceAccounts).mockResolvedValue(accountsWithExtra() as never);
-    const res = await put({ connectionRefs: [EXTRA_REF, EXTRA_REF] });
+    const res = await put({
+      readExclusions: [EXTRA_REF, EXTRA_REF],
+      writeExtras: []
+    });
     expect(res.status).toBe(200);
-    expect(saveBusySourceRefs).toHaveBeenCalledWith(BIZ, [EXTRA_REF]);
+    expect(saveCalendarAccess).toHaveBeenCalledWith(BIZ, {
+      readExclusions: [EXTRA_REF],
+      writeExtras: []
+    });
     const body = await res.json();
     expect(body.data.accounts).toHaveLength(2);
     expect(body.data.accountEmail).toBe("owner@example.com");
@@ -178,21 +197,35 @@ describe("PUT /api/dashboard/booking-page/busy-calendars", () => {
     expect(body.data.writeCalendarId).toBe("shared-cal");
   });
 
-  it("clears every checked account when the list is empty", async () => {
+  it("reads every calendar and writes only the booking calendar when both lists are empty", async () => {
     vi.mocked(listBusySourceAccounts).mockResolvedValue(accountsWithExtra() as never);
-    const res = await put({ connectionRefs: [] });
+    const res = await put({ readExclusions: [], writeExtras: [] });
     expect(res.status).toBe(200);
-    expect(saveBusySourceRefs).toHaveBeenCalledWith(BIZ, []);
+    expect(saveCalendarAccess).toHaveBeenCalledWith(BIZ, {
+      readExclusions: [],
+      writeExtras: []
+    });
+  });
+
+  it("drops a write target from the exclusion list", async () => {
+    vi.mocked(listBusySourceAccounts).mockResolvedValue(accountsWithExtra() as never);
+    const res = await put({ readExclusions: [EXTRA_REF], writeExtras: [EXTRA_REF] });
+    expect(res.status).toBe(200);
+    expect(saveCalendarAccess).toHaveBeenCalledWith(BIZ, {
+      readExclusions: [],
+      writeExtras: [EXTRA_REF]
+    });
   });
 
   it("refuses the booking account, an unknown account, a pasted id, and a list over the cap", async () => {
     vi.mocked(listBusySourceAccounts).mockResolvedValue(accountsWithExtra() as never);
-    const booking = await put({ connectionRefs: [BOOKING_REF] });
+    const booking = await put({ readExclusions: [BOOKING_REF], writeExtras: [] });
     expect(booking.status).toBe(400);
     expect((await booking.json()).error.message).toBe("That account is not a connected calendar.");
 
     const unknown = await put({
-      connectionRefs: ["workspace:99999999-9999-4999-8999-999999999999"]
+      readExclusions: ["workspace:99999999-9999-4999-8999-999999999999"],
+      writeExtras: []
     });
     expect(unknown.status).toBe(400);
 
@@ -200,24 +233,24 @@ describe("PUT /api/dashboard/booking-page/busy-calendars", () => {
     expect(pasted.status).toBe(400);
     expect((await pasted.json()).error.message).toBe("That account is not a connected calendar.");
 
-    const eleven = Array.from({ length: 11 }, () => EXTRA_REF);
-    const tooMany = await put({ connectionRefs: eleven });
+    const tooManyRefs = Array.from({ length: 31 }, () => EXTRA_REF);
+    const tooMany = await put({ readExclusions: tooManyRefs, writeExtras: [] });
     expect(tooMany.status).toBe(400);
-    expect((await tooMany.json()).error.message).toBe("Ten connected accounts is the limit.");
+    expect((await tooMany.json()).error.message).toBe("30 connected accounts is the limit.");
 
-    const sixteen = Array.from({ length: 16 }, () => EXTRA_REF);
-    const zodCap = await put({ connectionRefs: sixteen });
+    const zodRefs = Array.from({ length: 36 }, () => EXTRA_REF);
+    const zodCap = await put({ readExclusions: zodRefs, writeExtras: [] });
     expect(zodCap.status).toBe(400);
-    expect((await zodCap.json()).error.message).toBe("Ten connected accounts is the limit.");
+    expect((await zodCap.json()).error.message).toBe("30 connected accounts is the limit.");
 
-    const badShape = await put({ connectionRefs: "not-a-list" });
+    const badShape = await put({ readExclusions: "not-a-list", writeExtras: [] });
     expect(badShape.status).toBe(400);
     expect((await badShape.json()).error.message).toBe("That account is not a connected calendar.");
 
     const empty = await put({});
     expect(empty.status).toBe(400);
     expect((await empty.json()).error.message).toBe("That account is not a connected calendar.");
-    expect(saveBusySourceRefs).not.toHaveBeenCalled();
+    expect(saveCalendarAccess).not.toHaveBeenCalled();
   });
 
   it("lets a Microsoft booking check connected accounts", async () => {
@@ -227,15 +260,18 @@ describe("PUT /api/dashboard/booking-page/busy-calendars", () => {
       providerConfigKey: "outlook"
     } as never);
     vi.mocked(listBusySourceAccounts).mockResolvedValue(accountsWithExtra() as never);
-    const saved = await put({ connectionRefs: [EXTRA_REF] });
+    const saved = await put({ readExclusions: [EXTRA_REF], writeExtras: [] });
     expect(saved.status).toBe(200);
-    expect(saveBusySourceRefs).toHaveBeenCalledWith(BIZ, [EXTRA_REF]);
+    expect(saveCalendarAccess).toHaveBeenCalledWith(BIZ, {
+      readExclusions: [EXTRA_REF],
+      writeExtras: []
+    });
   });
 
   it("asks the owner to open Bookings when the page row is missing", async () => {
     vi.mocked(listBusySourceAccounts).mockResolvedValue(accountsWithExtra() as never);
-    vi.mocked(saveBusySourceRefs).mockResolvedValue({ ok: false, detail: "no_booking_page" });
-    const res = await put({ connectionRefs: [EXTRA_REF] });
+    vi.mocked(saveCalendarAccess).mockResolvedValue({ ok: false, detail: "no_booking_page" });
+    const res = await put({ readExclusions: [EXTRA_REF], writeExtras: [] });
     expect(res.status).toBe(404);
     expect((await res.json()).error.message).toBe("Open Bookings once, then try again.");
   });
@@ -273,7 +309,7 @@ describe("PUT /api/dashboard/booking-page/busy-calendars", () => {
     ]);
 
     vi.mocked(readSelectedConnectionPrimaryBusy).mockRejectedValue("string failure");
-    const stringThrown = await put({ connectionRefs: [EXTRA_REF] });
+    const stringThrown = await put({ readExclusions: [EXTRA_REF], writeExtras: [] });
     expect((await stringThrown.json()).data.accountWarnings).toEqual([
       { ref: EXTRA_REF, reason: "unreadable" }
     ]);
@@ -289,7 +325,7 @@ describe("PUT /api/dashboard/booking-page/busy-calendars", () => {
 
   it("rate limits writes", async () => {
     vi.mocked(rateLimit).mockReturnValue({ success: false } as never);
-    expect((await put({ connectionRefs: [] })).status).toBe(429);
-    expect(saveBusySourceRefs).not.toHaveBeenCalled();
+    expect((await put({ readExclusions: [], writeExtras: [] })).status).toBe(429);
+    expect(saveCalendarAccess).not.toHaveBeenCalled();
   });
 });

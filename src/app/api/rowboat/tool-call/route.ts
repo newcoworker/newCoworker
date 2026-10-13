@@ -73,6 +73,7 @@ import {
 } from "@/lib/documents/tool-handlers";
 import { captureWebchatLead } from "@/lib/webchat/lead-capture";
 import { findCalendarSlots, bookCalendarAppointment } from "@/lib/calendar-tools/handlers";
+import { searchCalendarEventsTool } from "@/lib/calendar-tools/event-search-all";
 import {
   listAiFlowsTool,
   runAiFlowTool,
@@ -206,6 +207,11 @@ const findSlotsArgsSchema = z.object({
   timezone: z.string().optional(),
   // Vagaro connections only: explicit service to search.
   serviceId: z.string().max(120).optional()
+});
+const searchEventsArgsSchema = z.object({
+  email: z.string().max(320).optional(),
+  name: z.string().max(200).optional(),
+  days: z.number().int().min(1).max(30).optional()
 });
 const dashboardGenerateImageArgsSchema = z.object({
   prompt: z.string().min(1).max(2000),
@@ -705,6 +711,13 @@ async function dispatch(businessId: string, name: string, args: unknown): Promis
         return { ok: false, detail: `invalid_args:${parsed.error.issues[0]?.message}` };
       }
       return findCalendarSlots(businessId, parsed.data);
+    }
+    case "calendar_search_events": {
+      const parsed = searchEventsArgsSchema.safeParse(args);
+      if (!parsed.success) {
+        return { ok: false, detail: `invalid_args:${parsed.error.issues[0]?.message}` };
+      }
+      return searchCalendarEventsTool(businessId, parsed.data);
     }
     case "calendar_book_appointment": {
       const parsed = bookAppointmentArgsSchema.safeParse(args);

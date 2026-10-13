@@ -617,6 +617,7 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
     // declaration/executor coverage in dashboard-chat-action-tools.test.ts.
     schedule_text: false,
     calendar_find_slots: true,
+    calendar_search_events: true,
     calendar_book_appointment: true,
     calendar_reschedule_appointment: true,
     calendar_cancel_appointment: true,
@@ -658,6 +659,7 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
       "business_knowledge_lookup",
       "send_sms",
       "calendar_find_slots",
+      "calendar_search_events",
       "calendar_book_appointment",
       "calendar_reschedule_appointment",
       "calendar_cancel_appointment",

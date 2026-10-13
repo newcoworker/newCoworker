@@ -183,6 +183,7 @@ describe("runEmailCoworkerTurn", () => {
     const gates = mockTurn.mock.calls[0][0].actionToolGates!;
     expect(gates).toMatchObject({
       calendar_find_slots: true,
+      calendar_search_events: true,
       calendar_book_appointment: true,
       calendar_reschedule_appointment: true,
       calendar_cancel_appointment: true,

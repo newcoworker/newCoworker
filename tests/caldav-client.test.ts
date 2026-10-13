@@ -16,6 +16,7 @@ import {
   extractCalendarData,
   extractHrefInside,
   fetchCaldavBusy,
+  fetchCaldavEvents,
   icalUtcStamp,
   parseCalendarList,
   parseICalBusyBlocks,
@@ -430,6 +431,119 @@ describe("discoverEventCalendars", () => {
       code: "request_failed",
       status: 500
     });
+  });
+});
+
+describe("parseICalEvents", () => {
+  async function eventsFrom(ical: string) {
+    const report =
+      "<multistatus><response><calendar-data>" + ical + "</calendar-data></response></multistatus>";
+    const { impl } = fetchSequence([response(207, report)]);
+    return fetchCaldavEvents(
+      CREDS,
+      "https://cal.example/dav/",
+      new Date("2026-10-01T00:00:00Z"),
+      new Date("2026-11-01T00:00:00Z"),
+      { fetchImpl: impl }
+    );
+  }
+
+  it("keeps attendees, a cancelled flag, and transparent events", async () => {
+    const ical = [
+      "BEGIN:VCALENDAR",
+      "BEGIN:VEVENT",
+      "UID:evt-1",
+      "SUMMARY:Intro\\, call",
+      "DESCRIPTION:Notes",
+      "DTSTART;VALUE=DATE:20261016",
+      "DTEND;VALUE=DATE:20261017",
+      "ATTENDEE;CN=\"Lead Person\":mailto:lead@example.com",
+      "ATTENDEE:mailto:owner@example.com",
+      "END:VEVENT",
+      "BEGIN:VEVENT",
+      "UID:evt-2",
+      "STATUS:CANCELLED",
+      "SUMMARY:Gone",
+      "DTSTART:20261016T170000Z",
+      "DTEND:20261016T173000Z",
+      "END:VEVENT",
+      "BEGIN:VEVENT",
+      "TRANSP:TRANSPARENT",
+      "SUMMARY:Free hold",
+      "DTSTART:20261016T180000Z",
+      "DTEND:20261016T183000Z",
+      "END:VEVENT",
+      "END:VCALENDAR"
+    ].join("\n");
+    const events = await eventsFrom(ical);
+    expect(events).toHaveLength(3);
+    expect(events[0]).toMatchObject({
+      uid: "evt-1",
+      summary: "Intro, call",
+      allDay: true,
+      cancelled: false,
+      attendees: [
+        { name: "Lead Person", email: "lead@example.com" },
+        { name: null, email: "owner@example.com" }
+      ]
+    });
+    expect(events[1].cancelled).toBe(true);
+    expect(events[2].summary).toBe("Free hold");
+    expect(events[2].cancelled).toBe(false);
+  });
+
+  it("drops a nameless attendee line and a stray END, and keeps a name without an email", async () => {
+    const ical = [
+      "END:VEVENT",
+      "BEGIN:VEVENT",
+      "UID:evt-3",
+      "SUMMARY:Room\\nA\\;B\\\\C",
+      "STATUS:CONFIRMED",
+      "ATTENDEE;ROLE=REQ-PARTICIPANT:",
+      "ATTENDEE;CN=\"\":mailto:blank-name@example.com",
+      "ATTENDEE;CN=Conference Room:urn:resource",
+      "DTSTART;VALUE=DATE:20261016T170000Z",
+      "END:VEVENT",
+      "END:VEVENT"
+    ].join("\n");
+    const events = await eventsFrom(ical);
+    expect(events).toHaveLength(1);
+    expect(events[0].summary).toBe("Room\nA;B\\C");
+    expect(events[0].allDay).toBe(false);
+    expect(events[0].cancelled).toBe(false);
+    expect(events[0].attendees).toEqual([
+      { name: null, email: "blank-name@example.com" },
+      { name: "Conference Room", email: null }
+    ]);
+  });
+});
+
+describe("fetchCaldavEvents", () => {
+  const CAL_URL = "https://p42-caldav.icloud.com/123/calendars/home/";
+
+  it("REPORTs the window and returns event details", async () => {
+    const report =
+      "<multistatus><response><calendar-data>" +
+      "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:1\nSUMMARY:Keep\n" +
+      "DTSTART:20260711T090000Z\nDTEND:20260711T100000Z\nEND:VEVENT\nEND:VCALENDAR" +
+      "</calendar-data></response></multistatus>";
+    const { impl, calls } = fetchSequence([response(207, report)]);
+    const events = await fetchCaldavEvents(
+      CREDS,
+      CAL_URL,
+      new Date("2026-07-11T00:00:00Z"),
+      new Date("2026-07-12T00:00:00Z"),
+      { fetchImpl: impl }
+    );
+    expect(events.map((event) => event.uid)).toEqual(["1"]);
+    expect(calls[0].init.method).toBe("REPORT");
+  });
+
+  it("throws on a non-2xx REPORT", async () => {
+    const { impl } = fetchSequence([response(400, "bad")]);
+    await expect(
+      fetchCaldavEvents(CREDS, CAL_URL, new Date(), new Date(), { fetchImpl: impl })
+    ).rejects.toMatchObject({ code: "request_failed", status: 400 });
   });
 });
 

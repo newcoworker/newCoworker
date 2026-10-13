@@ -64,6 +64,7 @@ export const TOOL_GATES: Record<string, { agentKey: AgentKey; toolKey: string }>
   dashboard_generate_image: { agentKey: "dashboard", toolKey: "generate_image" },
   business_knowledge_lookup: { agentKey: "sms", toolKey: "business_knowledge_lookup" },
   calendar_find_slots: { agentKey: "sms", toolKey: "calendar_find_slots" },
+  calendar_search_events: { agentKey: "sms", toolKey: "calendar_search_events" },
   calendar_book_appointment: { agentKey: "sms", toolKey: "calendar_book_appointment" },
   // Appointment lifecycle beyond the initial booking (Truly Issue 4): a
   // reschedule updates the EXISTING provider event and a cancel deletes it,
@@ -80,6 +81,7 @@ export const TOOL_GATES: Record<string, { agentKey: AgentKey; toolKey: string }>
     toolKey: "business_knowledge_lookup"
   },
   dashboard_calendar_find_slots: { agentKey: "dashboard", toolKey: "calendar_find_slots" },
+  dashboard_calendar_search_events: { agentKey: "dashboard", toolKey: "calendar_search_events" },
   dashboard_calendar_book_appointment: {
     agentKey: "dashboard",
     toolKey: "calendar_book_appointment"
@@ -108,6 +110,7 @@ export const TOOL_GATES: Record<string, { agentKey: AgentKey; toolKey: string }>
   },
   webchat_capture_lead: { agentKey: "webchat", toolKey: "capture_lead" },
   webchat_calendar_find_slots: { agentKey: "webchat", toolKey: "calendar_find_slots" },
+  webchat_calendar_search_events: { agentKey: "webchat", toolKey: "calendar_search_events" },
   webchat_calendar_book_appointment: {
     agentKey: "webchat",
     toolKey: "calendar_book_appointment"

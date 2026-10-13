@@ -2,17 +2,18 @@
  * Connected accounts that block booking open times.
  *
  * The booking account's main calendar, and the shared write calendar, are
- * always checked with the booking connection's token. Owners additionally
- * check other accounts already connected under Integrations. Each checked
- * account is read with THAT account's token, against its main calendar.
- * There is no second OAuth and no calendarList scope: "primary" / the
- * mailbox default is the calendar the existing grants can already read.
+ * always checked with the booking connection's token. Every other connected
+ * calendar account is checked too, unless the owner excluded it on the
+ * Bookings page. Each extra account is read with THAT account's token,
+ * against its main calendar. There is no second OAuth and no calendarList
+ * scope: "primary" / the mailbox default is the calendar the existing
+ * grants can already read.
  *
- * Stored refs live on `booking_pages.busy_source_refs` as
- * `workspace:<uuid>` or `caldav:<uuid>`.
+ * The live setting is `booking_pages.calendar_read_exclusions`. The older
+ * `busy_source_refs` include-list is folded into that column on first read.
  */
 
-export const BUSY_SOURCE_REF_MAX = 10;
+const BUSY_SOURCE_REF_MAX = 10;
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -82,38 +83,6 @@ export function parseBusySourceRefList(raw: unknown): string[] {
     if (refs.length >= BUSY_SOURCE_REF_MAX) break;
   }
   return refs;
-}
-
-export type BusySourceSave =
-  | { ok: true; refs: string[] }
-  | { ok: false; detail: "invalid_connection" | "too_many" };
-
-/**
- * Write path. A ref the owner cannot select is an error: dropping it
- * would keep offering times that account blocks, or would look saved
- * when it was not.
- *
- * `selectable` is every calendar-capable account except the booking
- * account (that one is always read and is not stored).
- */
-export function normalizeBusySourceRefsForSave(
-  raw: unknown,
-  selectable: ReadonlySet<string>
-): BusySourceSave {
-  if (!Array.isArray(raw)) return { ok: false, detail: "invalid_connection" };
-  if (raw.length > BUSY_SOURCE_REF_MAX) return { ok: false, detail: "too_many" };
-  const seen = new Set<string>();
-  const refs: string[] = [];
-  for (const item of raw) {
-    const parsed = parseBusySourceRef(item);
-    if (!parsed) return { ok: false, detail: "invalid_connection" };
-    const ref = busySourceRef(parsed.kind, parsed.id);
-    if (!selectable.has(ref)) return { ok: false, detail: "invalid_connection" };
-    if (seen.has(ref)) continue;
-    seen.add(ref);
-    refs.push(ref);
-  }
-  return { ok: true, refs };
 }
 
 /**

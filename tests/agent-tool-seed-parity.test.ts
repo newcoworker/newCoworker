@@ -111,6 +111,7 @@ const WEBCHAT_CANONICAL = [
   "webchat_business_knowledge_lookup",
   "webchat_capture_lead",
   "webchat_calendar_find_slots",
+  "webchat_calendar_search_events",
   "webchat_calendar_book_appointment",
   "webchat_document_share"
 ];

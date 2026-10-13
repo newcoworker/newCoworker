@@ -768,6 +768,7 @@ export async function POST(request: Request) {
       "send_whatsapp",
       "schedule_text",
       "calendar_find_slots",
+      "calendar_search_events",
       "calendar_book_appointment",
       "calendar_reschedule_appointment",
       "calendar_cancel_appointment",
@@ -797,6 +798,7 @@ export async function POST(request: Request) {
       send_whatsapp: whatsappToolEnabled,
       schedule_text: scheduleTextToolEnabled,
       calendar_find_slots: calFindEnabled,
+      calendar_search_events: calSearchEnabled,
       calendar_book_appointment: calBookEnabled,
       calendar_reschedule_appointment: calRescheduleEnabled,
       calendar_cancel_appointment: calCancelEnabled,
@@ -868,6 +870,7 @@ export async function POST(request: Request) {
       // Standard/Enterprise tier gate lives inside the core.
       schedule_text: scheduleTextToolEnabled,
       calendar_find_slots: calFindEnabled,
+      calendar_search_events: calSearchEnabled,
       calendar_book_appointment: calBookEnabled,
       calendar_reschedule_appointment: calRescheduleEnabled,
       calendar_cancel_appointment: calCancelEnabled,

@@ -57,6 +57,9 @@ vi.mock("@/lib/calendar-tools/booking-dedupe", () => ({
 vi.mock("@/lib/calendar-tools/attendee-bookings", () => ({
   findUpcomingBookingsForAttendee: vi.fn()
 }));
+vi.mock("@/lib/calendar-tools/write-extras", () => ({
+  mirrorBookingToWriteExtras: vi.fn(async () => ({ written: [], failures: [] }))
+}));
 vi.mock("@/lib/calendar-tools/unassigned-booking-alert", () => ({
   maybeAlertUnassignedBooking: vi.fn()
 }));
@@ -84,6 +87,7 @@ import {
 import { computePublicSlots } from "@/lib/booking-page/slots";
 import { resolveCalendarConnection } from "@/lib/voice-tools/connections";
 import { resolveWaitlistAfterBooking } from "@/lib/calendar-tools/waitlist-resolve";
+import { mirrorBookingToWriteExtras } from "@/lib/calendar-tools/write-extras";
 import {
   workspaceProxyForBusiness,
   workspaceProxyStatusForBusiness
@@ -185,6 +189,7 @@ beforeEach(() => {
   vi.mocked(getCustomerMemory).mockResolvedValue(null);
   // Default: no Zoom connection, bookings behave exactly as pre-Zoom tests pin.
   vi.mocked(createZoomMeetingForBooking).mockResolvedValue(null);
+  vi.mocked(mirrorBookingToWriteExtras).mockResolvedValue({ written: [], failures: [] });
 });
 
 /**
@@ -1841,6 +1846,37 @@ describe("bookCalendarAppointment", () => {
     } as never);
     await bookCalendarAppointment(BIZ, ARGS);
     expect(vi.mocked(fireGoalEvent)).not.toHaveBeenCalled();
+    expect(vi.mocked(mirrorBookingToWriteExtras)).not.toHaveBeenCalled();
+  });
+
+  it("copies a confirmed booking onto the extra calendars the owner checked", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(CALDAV_CONN);
+    vi.mocked(bookCaldavAppointment).mockResolvedValue({
+      ok: true,
+      data: { eventId: "ev-mirror", provider: "caldav" }
+    } as never);
+    vi.mocked(mirrorBookingToWriteExtras).mockResolvedValue({
+      written: ["workspace:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"],
+      failures: ["workspace:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"]
+    });
+    const result = await bookCalendarAppointment(BIZ, {
+      ...ARGS,
+      attendeeEmail: "joe@acme.com",
+      notes: "gate code"
+    });
+    expect(result.ok).toBe(true);
+    expect(result.data).toMatchObject({
+      eventId: "ev-mirror",
+      alsoWritten: ["workspace:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"],
+      writeExtraFailures: ["workspace:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"]
+    });
+    expect(vi.mocked(mirrorBookingToWriteExtras)).toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({
+        summary: ARGS.summary,
+        description: expect.stringContaining("Email: joe@acme.com")
+      })
+    );
   });
 
   it("a failed CalDAV booking fires no goal event and omits empty description lines", async () => {

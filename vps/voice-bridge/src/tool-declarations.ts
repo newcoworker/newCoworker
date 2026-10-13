@@ -92,6 +92,26 @@ export function buildVoiceToolDeclarations(): VoiceToolDeclaration[] {
       }
     },
     {
+      name: "calendar_search_events",
+      description:
+        "Find upcoming events on the calendars this business reads. Pass an attendee email, a name, or both. days defaults to 14 and cannot exceed 30. Returns title, start, end, attendee names and emails, and which calendar.",
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          email: { type: Type.STRING, description: "Attendee email to match exactly." },
+          name: {
+            type: Type.STRING,
+            description: "Name text to match in the title or attendee names."
+          },
+          days: {
+            type: Type.NUMBER,
+            description: "How many days ahead to search. Defaults to 14. Maximum 30."
+          }
+        },
+        required: []
+      }
+    },
+    {
       name: "calendar_book_appointment",
       description:
         "Book an appointment on the business calendar. Only call AFTER `calendar_find_slots` confirmed a slot AND the caller has said yes to that ONE specific time out loud, never book while they are still choosing between options, and never book more than one slot per caller. On success, confirm the day and time by reading the result's `startLocal` back to the caller, never work out the day yourself. Mention a calendar invite ONLY if the result's `inviteEmail` is set; when it is null the caller gets NO invite, do not promise one (offer a text confirmation via `send_follow_up_sms` instead). If the result has detail `attendee_already_booked`, this caller ALREADY has an upcoming appointment, tell them its `existingStartLocal` time and follow the result's message (keep it, move it with `calendar_reschedule_appointment`, or cancel it); only retry with `allowAdditional` true after they explicitly confirm they want a separate additional appointment. If the result has detail `booking_link_created` with a `bookingLink` (Calendly accounts), the appointment is NOT booked yet, text the link to the caller with `send_follow_up_sms` and tell them to complete the booking there; never describe it as confirmed.",

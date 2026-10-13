@@ -24,8 +24,10 @@ import { getPublicCaldavConnection } from "@/lib/db/caldav-connections";
 import { resolveCalendarConnection } from "@/lib/voice-tools/connections";
 import {
   listBusySourceAccounts,
+  listEventReadConnections,
   listSelectedBusyConnections,
-  saveBusySourceRefs
+  listWriteExtraConnections,
+  saveCalendarAccess
 } from "@/lib/calendar-tools/busy-source-store";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
@@ -80,32 +82,6 @@ beforeEach(() => {
   vi.mocked(getPublicCaldavConnection).mockResolvedValue(null);
   vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([]);
   vi.mocked(resolveCalendarConnection).mockResolvedValue(GOOGLE_BOOKING as never);
-});
-
-describe("saveBusySourceRefs", () => {
-  it("writes the refs onto the booking page", async () => {
-    const { chain } = stubPage({ data: { id: "page-1" }, error: null });
-    await expect(saveBusySourceRefs(BIZ, [`workspace:${EXTRA}`])).resolves.toEqual({ ok: true });
-    expect(chain.update).toHaveBeenCalledWith(
-      expect.objectContaining({ busy_source_refs: [`workspace:${EXTRA}`] })
-    );
-    const payload = chain.update.mock.calls[0][0] as { updated_at: string };
-    expect(payload.updated_at).toEqual(expect.any(String));
-    expect(chain.eq).toHaveBeenCalledWith("business_id", BIZ);
-  });
-
-  it("reports a missing booking page instead of pretending the write landed", async () => {
-    stubPage({ data: null, error: null });
-    await expect(saveBusySourceRefs(BIZ, [])).resolves.toEqual({
-      ok: false,
-      detail: "no_booking_page"
-    });
-  });
-
-  it("throws when the write fails", async () => {
-    stubPage({ data: null, error: { message: "check violation" } });
-    await expect(saveBusySourceRefs(BIZ, [])).rejects.toThrow("saveBusySourceRefs: check violation");
-  });
 });
 
 describe("listBusySourceAccounts", () => {
@@ -259,7 +235,7 @@ describe("listBusySourceAccounts", () => {
     });
   });
 
-  it("treats a page row with no refs column as nothing checked", async () => {
+  it("reads every calendar when the owner never saved a subset", async () => {
     stubPage({ data: {}, error: null });
     vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
       ws({
@@ -272,24 +248,38 @@ describe("listBusySourceAccounts", () => {
     const listed = await listBusySourceAccounts(BIZ);
     expect(listed.accounts[0]).toMatchObject({
       ref: `workspace:${EXTRA}`,
-      selected: false
+      selected: true
     });
   });
 
   it("propagates a failure to read the saved refs", async () => {
     stubPage({ data: null, error: { message: "db down" } });
-    await expect(listBusySourceAccounts(BIZ)).rejects.toThrow("readStoredBusySourceRefs");
+    await expect(listBusySourceAccounts(BIZ)).rejects.toThrow("readCalendarAccess");
   });
 });
 
 describe("listSelectedBusyConnections", () => {
-  it("returns nothing without loading accounts when nothing is checked", async () => {
+  it("reads every extra calendar when the owner never saved a subset", async () => {
     stubPage({ data: { busy_source_refs: [] }, error: null });
+    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
+      ws({
+        id: EXTRA,
+        provider_config_key: "google",
+        connection_id: "nango-extra",
+        metadata: { email: "extra@example.com" }
+      })
+    ] as never);
     await expect(listSelectedBusyConnections(BIZ, GOOGLE_BOOKING)).resolves.toEqual({
-      connections: [],
+      connections: [
+        {
+          ref: `workspace:${EXTRA}`,
+          provider: "google",
+          connectionId: "nango-extra",
+          providerConfigKey: "google"
+        }
+      ],
       stale: false
     });
-    expect(listWorkspaceOAuthConnections).not.toHaveBeenCalled();
   });
 
   it("returns extras only, and treats a missing account as stale", async () => {
@@ -390,7 +380,125 @@ describe("listSelectedBusyConnections", () => {
   it("propagates a failure to read the saved refs", async () => {
     stubPage({ data: null, error: { message: "db down" } });
     await expect(listSelectedBusyConnections(BIZ, GOOGLE_BOOKING)).rejects.toThrow(
-      "readStoredBusySourceRefs"
+      "readCalendarAccess"
+    );
+  });
+});
+
+describe("calendar access migration and write extras", () => {
+  it("uses a migrated exclusion list without rewriting it", async () => {
+    const { chain } = stubPage({
+      data: {
+        calendar_access_migrated: true,
+        calendar_read_exclusions: [`workspace:${EXTRA}`, "not-a-ref"],
+        calendar_write_extras: [`workspace:${OUTLOOK}`],
+        busy_source_refs: [`workspace:${UNKNOWN}`]
+      },
+      error: null
+    });
+    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
+      ws({
+        id: BOOK,
+        provider_config_key: "google",
+        connection_id: "nango-book",
+        metadata: { provider_account_email: "book@example.com" }
+      }),
+      ws({
+        id: EXTRA,
+        provider_config_key: "google",
+        connection_id: "nango-extra",
+        metadata: { email: "extra@example.com" },
+        needs_reauth: true
+      }),
+      ws({
+        id: OUTLOOK,
+        provider_config_key: "outlook",
+        connection_id: "nango-outlook",
+        metadata: { provider_account_email: "sam@example.com" }
+      })
+    ] as never);
+
+    const reads = await listEventReadConnections(BIZ);
+    expect(chain.update).not.toHaveBeenCalled();
+    expect(reads.connections.map((row) => row.ref)).toEqual([
+      `workspace:${BOOK}`,
+      `workspace:${OUTLOOK}`
+    ]);
+    expect(reads.connections[1]).toMatchObject({ label: expect.stringContaining("Microsoft") });
+
+    const extras = await listWriteExtraConnections(BIZ);
+    expect(extras).toEqual([
+      {
+        ref: `workspace:${OUTLOOK}`,
+        provider: "microsoft",
+        connectionId: "nango-outlook",
+        providerConfigKey: "outlook"
+      }
+    ]);
+  });
+
+  it("returns no write extras until the owner checks one, and skips a reauth row", async () => {
+    stubPage({
+      data: {
+        calendar_access_migrated: true,
+        calendar_read_exclusions: [],
+        calendar_write_extras: [`workspace:${EXTRA}`],
+        busy_source_refs: []
+      },
+      error: null
+    });
+    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
+      ws({
+        id: BOOK,
+        provider_config_key: "google",
+        connection_id: "nango-book"
+      }),
+      ws({
+        id: EXTRA,
+        provider_config_key: "google",
+        connection_id: "nango-extra",
+        needs_reauth: true
+      })
+    ] as never);
+    await expect(listWriteExtraConnections(BIZ)).resolves.toEqual([]);
+
+    stubPage({
+      data: {
+        calendar_access_migrated: true,
+        calendar_write_extras: [],
+        busy_source_refs: []
+      },
+      error: null
+    });
+    await expect(listWriteExtraConnections(BIZ)).resolves.toEqual([]);
+  });
+
+  it("saves the owner choice and clears the legacy include list", async () => {
+    const { chain } = stubPage({ data: { id: "page-1" }, error: null });
+    await expect(
+      saveCalendarAccess(BIZ, {
+        readExclusions: [`workspace:${EXTRA}`],
+        writeExtras: [`workspace:${OUTLOOK}`]
+      })
+    ).resolves.toEqual({ ok: true });
+    expect(chain.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        calendar_read_exclusions: [`workspace:${EXTRA}`],
+        calendar_write_extras: [`workspace:${OUTLOOK}`],
+        calendar_access_migrated: true,
+        busy_source_refs: []
+      })
+    );
+
+    stubPage({ data: null, error: null });
+    await expect(saveCalendarAccess(BIZ, { readExclusions: [], writeExtras: [] })).resolves.toEqual({
+      ok: false,
+      detail: "no_booking_page"
+    });
+
+    stubPage({ data: null, error: { message: "check violation" } });
+    await expect(saveCalendarAccess(BIZ, { readExclusions: [], writeExtras: [] })).rejects.toThrow(
+      "saveCalendarAccess: check violation"
     );
   });
 });

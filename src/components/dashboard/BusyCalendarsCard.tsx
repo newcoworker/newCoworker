@@ -1,11 +1,12 @@
 "use client";
 
 /**
- * Bookings setting: which connected accounts block open times.
+ * Bookings setting: which calendars the coworker reads, and which extra
+ * calendars also receive a copy of a new booking.
  *
- * The booking account is always included. Other calendars block only when
- * their Integrations account is checked. New bookings still write to the
- * shared booking calendar.
+ * Read is on for every connected calendar until the owner unchecks it.
+ * Write is on for the booking calendar only, until the owner checks
+ * another Google, Outlook, or CalDAV calendar.
  */
 
 import { useCallback, useEffect, useState } from "react";
@@ -17,11 +18,13 @@ type AccountWarning = { ref: string; reason: "unreadable" };
 
 type Account = {
   ref: string;
-  provider: "google" | "microsoft" | "caldav";
+  provider: string;
   label: string;
   email: string | null;
   alwaysIncluded: boolean;
   selected: boolean;
+  write: boolean;
+  canWrite: boolean;
   needsReauth: boolean;
 };
 
@@ -74,7 +77,7 @@ export function BusyCalendarsCard({ businessId }: { businessId: string }) {
   }, [load]);
 
   const save = useCallback(
-    async (body: { connectionRefs: string[] }) => {
+    async (body: { readExclusions: string[]; writeExtras: string[] }) => {
       setSaving(true);
       setError(null);
       setSavedNote(null);
@@ -100,16 +103,31 @@ export function BusyCalendarsCard({ businessId }: { businessId: string }) {
     [api, applyBody, t]
   );
 
-  const toggleAccount = (account: Account) => {
+  const listsFrom = (accounts: Account[]) => ({
+    readExclusions: accounts.filter((row) => !row.alwaysIncluded && !row.selected).map((row) => row.ref),
+    writeExtras: accounts.filter((row) => row.canWrite && row.write).map((row) => row.ref)
+  });
+
+  const toggleRead = (account: Account) => {
     if (!loaded || account.alwaysIncluded) return;
     if (account.needsReauth && !account.selected) return;
-    const current = loaded.accounts
-      .filter((row) => row.selected && !row.alwaysIncluded)
-      .map((row) => row.ref);
-    const next = account.selected
-      ? current.filter((ref) => ref !== account.ref)
-      : [...current, account.ref];
-    void save({ connectionRefs: next });
+    const accounts = loaded.accounts.map((row) => {
+      if (row.ref !== account.ref) return row;
+      const selected = !row.selected;
+      return { ...row, selected, write: selected ? row.write : false };
+    });
+    void save(listsFrom(accounts));
+  };
+
+  const toggleWrite = (account: Account) => {
+    if (!loaded || !account.canWrite) return;
+    if (account.needsReauth && !account.write) return;
+    const accounts = loaded.accounts.map((row) => {
+      if (row.ref !== account.ref) return row;
+      const write = !row.write;
+      return { ...row, write, selected: write ? true : row.selected };
+    });
+    void save(listsFrom(accounts));
   };
 
   if (loadFailed) {
@@ -127,7 +145,6 @@ export function BusyCalendarsCard({ businessId }: { businessId: string }) {
     );
   }
 
-  const extras = loaded.accounts.filter((account) => !account.alwaysIncluded);
   const warningForAccount = (ref: string) =>
     loaded.accountWarnings.find((warning) => warning.ref === ref);
 
@@ -135,53 +152,76 @@ export function BusyCalendarsCard({ businessId }: { businessId: string }) {
     <Card>
       <h2 className="text-base font-semibold text-parchment">{t("busyCalendarsTitle")}</h2>
       <p className="mt-1 text-sm text-parchment/60">{t("busyCalendarsBody")}</p>
-      <p className="mt-2 text-sm text-parchment/60">{t("busyCalendarsAlways")}</p>
       {loaded.accountEmail ? (
         <p className="mt-2 text-sm text-parchment/80">
           {t("busyCalendarsAccount", { email: loaded.accountEmail })}
         </p>
       ) : null}
 
-      <fieldset className="mt-4 space-y-2" disabled={saving}>
-        <legend className="text-sm font-medium text-parchment">{t("busyCalendarsAccounts")}</legend>
-        {loaded.accounts.map((account) => {
+      {loaded.accounts.length === 0 ? (
+        <p className="mt-3 text-sm text-parchment/60">
+          {t("busyCalendarsNoneConnected")}{" "}
+          <Link href="/dashboard/integrations" className="text-parchment underline">
+            {t("busyCalendarsIntegrations")}
+          </Link>
+        </p>
+      ) : (
+        <fieldset className="mt-4 space-y-2" disabled={saving}>
+          <legend className="text-sm font-medium text-parchment">{t("busyCalendarsAccounts")}</legend>
+          {loaded.accounts.map((account) => {
             const accountWarning = warningForAccount(account.ref);
             return (
-              <label
+              <div
                 key={account.ref}
-                className="flex items-start gap-3 rounded-md border border-parchment/15 px-3 py-2"
+                className="rounded-md border border-parchment/15 px-3 py-2"
               >
-                <input
-                  type="checkbox"
-                  className="mt-1"
-                  checked={account.alwaysIncluded || account.selected}
-                  disabled={
-                    saving || account.alwaysIncluded || (account.needsReauth && !account.selected)
-                  }
-                  onChange={() => toggleAccount(account)}
-                />
-                <span className="min-w-0">
-                  <span className="block truncate text-sm text-parchment">{account.label}</span>
+                <span className="block truncate text-sm text-parchment">{account.label}</span>
+                <label className="mt-2 flex items-center gap-2 text-sm text-parchment/80">
+                  <input
+                    type="checkbox"
+                    checked={account.alwaysIncluded || account.selected}
+                    disabled={
+                      saving || account.alwaysIncluded || (account.needsReauth && !account.selected)
+                    }
+                    onChange={() => toggleRead(account)}
+                  />
+                  {t("busyCalendarsRead")}
                   {account.alwaysIncluded ? (
-                    <span className="mt-1 block text-xs text-parchment/40">
-                      {t("busyCalendarsAlwaysAccount")}
-                    </span>
+                    <span className="text-xs text-parchment/40">{t("busyCalendarsReadLocked")}</span>
                   ) : null}
-                  {account.needsReauth ? (
-                    <span className="mt-1 block text-xs text-red-300">
-                      {t("busyCalendarsNeedsReauth")}
-                    </span>
-                  ) : null}
-                  {accountWarning ? (
-                    <span className="mt-1 block text-xs text-red-300">
-                      {t("busyCalendarsUnreadableAccount")}
-                    </span>
-                  ) : null}
-                </span>
-              </label>
+                </label>
+                {account.canWrite || account.alwaysIncluded ? (
+                  <label className="mt-1 flex items-center gap-2 text-sm text-parchment/80">
+                    <input
+                      type="checkbox"
+                      checked={account.write}
+                      disabled={
+                        saving ||
+                        account.alwaysIncluded ||
+                        !account.canWrite ||
+                        (account.needsReauth && !account.write)
+                      }
+                      onChange={() => toggleWrite(account)}
+                    />
+                    {t("busyCalendarsWrite")}
+                    {account.alwaysIncluded ? (
+                      <span className="text-xs text-parchment/40">{t("busyCalendarsWriteLocked")}</span>
+                    ) : null}
+                  </label>
+                ) : null}
+                {account.needsReauth ? (
+                  <span className="mt-1 block text-xs text-red-300">{t("busyCalendarsNeedsReauth")}</span>
+                ) : null}
+                {accountWarning ? (
+                  <span className="mt-1 block text-xs text-red-300">
+                    {t("busyCalendarsUnreadableAccount")}
+                  </span>
+                ) : null}
+              </div>
             );
           })}
-      </fieldset>
+        </fieldset>
+      )}
 
       {loaded.staleAccounts ? (
         <div className="mt-3">
@@ -189,12 +229,7 @@ export function BusyCalendarsCard({ businessId }: { businessId: string }) {
           <button
             type="button"
             disabled={saving}
-            onClick={() => {
-              const next = loaded.accounts
-                .filter((account) => account.selected && !account.alwaysIncluded)
-                .map((account) => account.ref);
-              void save({ connectionRefs: next });
-            }}
+            onClick={() => void save(listsFrom(loaded.accounts))}
             className="mt-2 rounded-md border border-parchment/20 px-3 py-1.5 text-xs text-parchment/70 hover:border-parchment/40 disabled:opacity-40"
           >
             {t("busyCalendarsClearStale")}
@@ -202,19 +237,8 @@ export function BusyCalendarsCard({ businessId }: { businessId: string }) {
         </div>
       ) : null}
 
-      {extras.length === 0 ? (
-        <p className="mt-3 text-sm text-parchment/60">
-          {loaded.accounts.length === 0
-            ? t("busyCalendarsNoneConnected")
-            : t("busyCalendarsOnlyBooking")}{" "}
-          <Link href="/dashboard/integrations" className="text-claw-green hover:underline">
-            {t("busyCalendarsIntegrations")}
-          </Link>
-        </p>
-      ) : null}
-
-      {error ? <p className="mt-2 text-sm text-red-400">{error}</p> : null}
-      {savedNote ? <p className="mt-2 text-sm text-claw-green">{savedNote}</p> : null}
+      {error ? <p className="mt-3 text-sm text-red-400">{error}</p> : null}
+      {savedNote ? <p className="mt-3 text-sm text-parchment/60">{savedNote}</p> : null}
     </Card>
   );
 }

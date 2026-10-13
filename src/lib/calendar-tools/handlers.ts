@@ -31,6 +31,7 @@ import { bookVagaroAppointment, findVagaroSlots } from "@/lib/calendar-tools/vag
 import { bookAcuityAppointment, findAcuitySlots } from "@/lib/calendar-tools/acuity";
 import { bookCalAppointment, findCalSlots } from "@/lib/calendar-tools/cal";
 import { bookCaldavAppointment, getCaldavBusyBlocks } from "@/lib/calendar-tools/caldav";
+import { mirrorBookingToWriteExtras } from "@/lib/calendar-tools/write-extras";
 import {
   bookingAttendeeKey,
   claimBookingDedupe,
@@ -1029,7 +1030,7 @@ export async function bookCalendarAppointment(
       await releaseBookingDedupe(claim.id);
     }
   }
-  const finalResult = await withStartLocal(result);
+  let finalResult = await withStartLocal(result);
 
   // Waitlist resolution (best-effort by module contract): a fresh CONFIRMED
   // booking for a waitlisted attendee either fulfills their entry (they got
@@ -1090,6 +1091,40 @@ export async function bookCalendarAppointment(
       });
     }
   }
+  // Extra calendars the owner checked on Bookings also get a copy. The
+  // copy has no attendees, so the guest is not emailed twice. A failure
+  // here does not undo the booking.
+  if (finalResult.ok) {
+    const booked = (finalResult.data ?? {}) as Record<string, unknown>;
+    if (typeof booked.eventId === "string" && booked.eventId.length > 0) {
+      const phoneLine = (args.attendeePhone ?? fallbackPhone ?? "").trim();
+      const description = [
+        args.notes ?? "",
+        `Attendee: ${args.attendeeName}`,
+        phoneLine ? `Phone: ${phoneLine}` : "",
+        args.attendeeEmail ? `Email: ${args.attendeeEmail}` : ""
+      ]
+        .filter((line) => line && line.trim().length > 0)
+        .join("\n");
+      const mirror = await mirrorBookingToWriteExtras(businessId, {
+        summary: args.summary,
+        startIso: args.startIso,
+        endIso: args.endIso,
+        description
+      });
+      if (mirror.written.length > 0 || mirror.failures.length > 0) {
+        finalResult = {
+          ...finalResult,
+          data: {
+            ...booked,
+            alsoWritten: mirror.written,
+            writeExtraFailures: mirror.failures
+          }
+        };
+      }
+    }
+  }
+
   return finalResult;
 }
 

@@ -18,8 +18,16 @@ import { resolveCalendarConnection } from "@/lib/voice-tools/connections";
 import {
   listBusySourceAccounts,
   listSelectedBusyConnections,
-  saveBusySourceRefs
+  saveCalendarAccess
 } from "@/lib/calendar-tools/busy-source-store";
+
+async function writeLegacyRefs(businessId: string, refs: string[]): Promise<void> {
+  const { error } = await db
+    .from("booking_pages")
+    .update({ busy_source_refs: refs })
+    .eq("business_id", businessId);
+  if (error) throw new Error(error.message);
+}
 
 async function storedRefs(businessId: string): Promise<unknown> {
   const { data, error } = await db
@@ -147,8 +155,7 @@ describe("booking_pages.busy_source_refs", () => {
     });
 
     const googleRef = `workspace:${googleId}`;
-    const saved = await saveBusySourceRefs(businessId, [googleRef, `workspace:${inactiveId}`]);
-    expect(saved).toEqual({ ok: true });
+    await writeLegacyRefs(businessId, [googleRef, `workspace:${inactiveId}`]);
     await expect(storedRefs(businessId)).resolves.toEqual([
       googleRef,
       `workspace:${inactiveId}`
@@ -185,7 +192,9 @@ describe("booking_pages.busy_source_refs", () => {
     expect(error?.code).toBe("23514");
 
     const bare = await seedBusiness(db, "Busy source refs no page");
-    await expect(saveBusySourceRefs(bare, [])).resolves.toEqual({
+    await expect(
+      saveCalendarAccess(bare, { readExclusions: [], writeExtras: [] })
+    ).resolves.toEqual({
       ok: false,
       detail: "no_booking_page"
     });
@@ -206,7 +215,7 @@ describe("booking_pages.busy_source_refs", () => {
       providerConfigKey: "google"
     });
     const missing = `workspace:${randomUUID()}`;
-    expect(await saveBusySourceRefs(businessId, [missing])).toEqual({ ok: true });
+    await writeLegacyRefs(businessId, [missing]);
     const selected = await listSelectedBusyConnections(businessId, booking!);
     expect(selected).toEqual({ connections: [], stale: true });
   });

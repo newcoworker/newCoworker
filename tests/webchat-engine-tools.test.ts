@@ -16,6 +16,7 @@ function deps(overrides: Partial<WebchatToolExecutorDeps> = {}): WebchatToolExec
     knowledgeLookup: vi.fn(async () => ({ ok: true, data: { answer: "we open at 9" } })),
     captureLead: vi.fn(async () => ({ ok: true as const, data: { logId: "log-1" } })),
     findSlots: vi.fn(async () => ({ ok: true, data: { slots: [] } })),
+    searchEvents: vi.fn(async () => ({ ok: true, data: { events: [], incomplete: false, days: 14 } })),
     bookAppointment: vi.fn(async () => ({ ok: true, data: { eventId: "evt-1" } })),
     shareDocument: vi.fn(async () => ({ ok: true, data: { url: "https://x/d" } })),
     ...overrides
@@ -32,6 +33,7 @@ describe("declaration ↔ gate lockstep", () => {
       "webchat_business_knowledge_lookup",
       "webchat_calendar_book_appointment",
       "webchat_calendar_find_slots",
+      "webchat_calendar_search_events",
       "webchat_capture_lead",
       "webchat_document_share"
     ]);
@@ -107,6 +109,26 @@ describe("executeWebchatEngineTool", () => {
     const res = await executeWebchatEngineTool(BIZ, "webchat_calendar_find_slots", {}, d);
     expect(res.ok).toBe(true);
     expect(d.findSlots).toHaveBeenCalledWith(BIZ, expect.objectContaining({ durationMinutes: 30 }));
+  });
+
+  it("searches events by email and rejects a days value past the cap", async () => {
+    const d = deps();
+    const res = await executeWebchatEngineTool(
+      BIZ,
+      "webchat_calendar_search_events",
+      { email: "lead@example.com", days: 14 },
+      d
+    );
+    expect(res.ok).toBe(true);
+    expect(d.searchEvents).toHaveBeenCalledWith(BIZ, { email: "lead@example.com", days: 14 });
+    const bad = await executeWebchatEngineTool(
+      BIZ,
+      "webchat_calendar_search_events",
+      { days: 90 },
+      d
+    );
+    expect(bad.ok).toBe(false);
+    expect(bad.detail).toMatch(/^invalid_args:/);
   });
 
   it("rejects an out-of-range find_slots duration", async () => {

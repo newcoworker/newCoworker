@@ -747,6 +747,7 @@ WORKFLOW_JSON=$(jq -nc \
         "customer_append_pinned_note",
         "business_knowledge_lookup",
         "calendar_find_slots",
+        "calendar_search_events",
         "calendar_book_appointment",
         "calendar_reschedule_appointment",
         "calendar_cancel_appointment",
@@ -785,6 +786,7 @@ WORKFLOW_JSON=$(jq -nc \
         "customer_append_pinned_note",
         "business_knowledge_lookup",
         "calendar_find_slots",
+        "calendar_search_events",
         "calendar_book_appointment",
         "calendar_reschedule_appointment",
         "calendar_cancel_appointment",
@@ -827,6 +829,7 @@ WORKFLOW_JSON=$(jq -nc \
         "dashboard_schedule_text",
         "dashboard_business_knowledge_lookup",
         "dashboard_calendar_find_slots",
+        "dashboard_calendar_search_events",
         "dashboard_calendar_book_appointment",
         "dashboard_calendar_reschedule_appointment",
         "dashboard_calendar_cancel_appointment",
@@ -879,6 +882,7 @@ WORKFLOW_JSON=$(jq -nc \
         "dashboard_schedule_text",
         "dashboard_business_knowledge_lookup",
         "dashboard_calendar_find_slots",
+        "dashboard_calendar_search_events",
         "dashboard_calendar_book_appointment",
         "dashboard_calendar_reschedule_appointment",
         "dashboard_calendar_cancel_appointment",
@@ -927,6 +931,7 @@ WORKFLOW_JSON=$(jq -nc \
         "webchat_business_knowledge_lookup",
         "webchat_capture_lead",
         "webchat_calendar_find_slots",
+        "webchat_calendar_search_events",
         "webchat_calendar_book_appointment",
         "webchat_document_share"
       ]
@@ -951,6 +956,7 @@ WORKFLOW_JSON=$(jq -nc \
         "webchat_business_knowledge_lookup",
         "webchat_capture_lead",
         "webchat_calendar_find_slots",
+        "webchat_calendar_search_events",
         "webchat_calendar_book_appointment",
         "webchat_document_share"
       ]
@@ -1351,6 +1357,20 @@ WORKFLOW_JSON=$(jq -nc \
       }
     },
     {
+      name: "calendar_search_events",
+      description: "Find events on the calendars this business reads. Pass an attendee email, a name, or both. days defaults to 14 and cannot exceed 30. Returns title, start, end, attendee names and emails, and which calendar.",
+      isWebhook: $toolsAreReal,
+      parameters: {
+        type: "object",
+        properties: {
+          email: { type: "string", description: "Attendee email to match exactly." },
+          name: { type: "string", description: "Name text to match in the title or attendee names." },
+          days: { type: "number", description: "How many days ahead to search. Defaults to 14. Maximum 30." }
+        },
+        required: []
+      }
+    },
+    {
       name: "calendar_book_appointment",
       description: "Book an appointment on the owner connected calendar. This tool is the ONLY way an appointment gets created, never tell the customer an appointment is booked or confirmed unless this call returned success. Confirm the time with the customer before booking. Times must be ISO 8601 with timezone offset. Confirm the booked day and time by quoting the result startLocal field verbatim, never derive the day yourself. If it fails with detail attendee_already_booked, the customer ALREADY has an upcoming appointment: tell them its existingStartLocal time and follow the result message (keep it, move it with calendar_reschedule_appointment, or cancel it); only retry with allowAdditional true after they explicitly confirm they want a separate additional appointment.",
       isWebhook: $toolsAreReal,
@@ -1471,6 +1491,20 @@ WORKFLOW_JSON=$(jq -nc \
           latest: { type: "string", description: "Latest acceptable end, ISO 8601. Defaults to 7 days out." },
           durationMinutes: { type: "number", description: "Appointment length in minutes. Defaults to 30." },
           timezone: { type: "string", description: "IANA timezone, if known." }
+        },
+        required: []
+      }
+    },
+    {
+      name: "dashboard_calendar_search_events",
+      description: "Find events on the calendars this business reads when the owner asks who is booked. Pass an attendee email, a name, or both. days defaults to 14 and cannot exceed 30. Returns title, start, end, attendee names and emails, and which calendar.",
+      isWebhook: $toolsAreReal,
+      parameters: {
+        type: "object",
+        properties: {
+          email: { type: "string", description: "Attendee email to match exactly." },
+          name: { type: "string", description: "Name text to match in the title or attendee names." },
+          days: { type: "number", description: "How many days ahead to search. Defaults to 14. Maximum 30." }
         },
         required: []
       }
@@ -2007,6 +2041,20 @@ WORKFLOW_JSON=$(jq -nc \
           latest: { type: "string", description: "Latest acceptable end, ISO 8601. Defaults to 7 days out." },
           durationMinutes: { type: "number", description: "Appointment length in minutes. Defaults to 30." },
           timezone: { type: "string", description: "IANA timezone of the visitor, if known." }
+        },
+        required: []
+      }
+    },
+    {
+      name: "webchat_calendar_search_events",
+      description: "Find events on the calendars this business reads for a website visitor. Pass an attendee email, a name, or both. days defaults to 14 and cannot exceed 30. Returns title, start, end, attendee names and emails, and which calendar.",
+      isWebhook: $toolsAreReal,
+      parameters: {
+        type: "object",
+        properties: {
+          email: { type: "string", description: "Attendee email to match exactly." },
+          name: { type: "string", description: "Name text to match in the title or attendee names." },
+          days: { type: "number", description: "How many days ahead to search. Defaults to 14. Maximum 30." }
         },
         required: []
       }

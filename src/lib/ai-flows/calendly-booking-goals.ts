@@ -174,7 +174,7 @@ type GoalStep = Extract<FlowStep, { type: "goal" }>;
  * `appointment_booked`. Trunk-only matches the jump semantics: authoring
  * enforces trunk-only goals, and jumpRunToGoal skips nested ones anyway.
  */
-export function definitionWatchesBookingGoal(definition: unknown): boolean {
+function definitionWatchesBookingGoal(definition: unknown): boolean {
   const steps = (definition as { steps?: unknown } | null)?.steps;
   if (!Array.isArray(steps)) return false;
   return steps.some(
