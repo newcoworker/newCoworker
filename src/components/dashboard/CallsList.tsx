@@ -23,9 +23,9 @@ import { SortControl, type SortOption } from "@/components/dashboard/SortControl
 import { SearchControl } from "@/components/dashboard/SearchControl";
 import { ConversationScroll } from "@/components/dashboard/ConversationScroll";
 import { DeleteItemButton } from "@/components/dashboard/DeleteItemButton";
-import { sortRows } from "@/lib/dashboard/sort";
 import { usePersistentSort } from "@/components/dashboard/usePersistentSort";
-import { matchesQuery } from "@/lib/dashboard/search";
+import { InfiniteScrollFooter } from "@/components/dashboard/InfiniteScrollFooter";
+import { fetchDashboardData, useInfinitePage } from "@/components/dashboard/useInfinitePage";
 
 /**
  * One call row, pre-resolved on the server: `label` already accounts for
@@ -68,23 +68,44 @@ const CALL_SORT_OPTIONS: SortOption[] = [
   { key: "status", label: "Status" }
 ];
 
-function sortValue(row: CallListRow, field: string): string | number | null | undefined {
-  if (field === "label") return row.label;
-  if (field === "status") return row.status;
-  if (field === "direction") return row.direction;
-  return row.startedAt;
-}
-
-export function CallsList({ rows, businessId }: { rows: CallListRow[]; businessId: string }) {
+export function CallsList({
+  rows,
+  businessId,
+  initialCursor = null
+}: {
+  rows: CallListRow[];
+  businessId: string;
+  initialCursor?: string | null;
+}) {
   const [sort, setSort] = usePersistentSort(
     "dashboard.calls.sort",
     { field: "startedAt", dir: "desc" },
     CALL_SORT_OPTIONS.map((o) => o.key)
   );
   const [query, setQuery] = useState("");
-
-  const filtered = rows.filter((r) => matchesQuery(query, [r.label, r.e164, r.summary]));
-  const sorted = sortRows(filtered, (r) => sortValue(r, sort.field), sort.dir);
+  const page = useInfinitePage<CallListRow>({
+    initialRows: rows,
+    initialCursor,
+    serverKey: "startedAt|desc|",
+    sortField: sort.field,
+    sortDir: sort.dir,
+    query,
+    idOf: (row) => row.id,
+    load: async ({ cursor, sortField, sortDir, query: q }) => {
+      const params = new URLSearchParams({
+        businessId,
+        sort: sortField,
+        dir: sortDir
+      });
+      if (cursor) params.set("cursor", cursor);
+      if (q.trim()) params.set("q", q.trim());
+      const data = await fetchDashboardData<{ rows: CallListRow[]; nextCursor: string | null }>(
+        `/api/dashboard/calls?${params.toString()}`
+      );
+      return { rows: data.rows, nextCursor: data.nextCursor };
+    }
+  });
+  const sorted = page.rows;
 
   return (
     <div className="space-y-2">
@@ -191,6 +212,12 @@ export function CallsList({ rows, businessId }: { rows: CallListRow[]; businessI
               </li>
             ))}
           </ul>
+          <InfiniteScrollFooter
+            hasMore={page.hasMore}
+            loading={page.loading}
+            error={page.error}
+            onLoadMore={page.loadMore}
+          />
           </ConversationScroll>
         )}
       </Card>

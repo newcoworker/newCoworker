@@ -14,15 +14,16 @@ import { getAuthUser } from "@/lib/auth";
 import { resolveDashboardOwnerEmail } from "@/lib/admin/view-as";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { Card } from "@/components/ui/Card";
-import { getEmailLogRow, listEmailLog } from "@/lib/db/email-log";
+import { getEmailLogRow, listEmailLogPage } from "@/lib/db/email-log";
+import { DASHBOARD_PAGE_SIZE } from "@/lib/dashboard/keyset";
 import {
   coerceEmailsFiltersForMailbox,
   coerceEmailsViewFilter,
   emailListFiltersFromView,
-  parseEmailsViewFilter,
-  withLinkedEmailRow
+  parseEmailsViewFilter
 } from "@/lib/dashboard/email-filters";
 import {
+  connectedMailboxAddress,
   mailboxOptionsFromSendFrom,
   parseMailboxFilter
 } from "@/lib/dashboard/email-mailbox";
@@ -122,22 +123,24 @@ export default async function DashboardEmailsPage({
     folder: folderFilter,
     label: labelFilter,
     mailbox: mailboxFilter,
-    limit: 100
+    limit: DASHBOARD_PAGE_SIZE
   });
+  const ourAddress = connectedMailboxAddress(mailboxFilter, mailboxOptions);
 
-  const [listRows, flows, linkedRow] = await Promise.all([
-    listEmailLog(business.id, listFilters),
+  const [history, flows, linkedRow] = await Promise.all([
+    listEmailLogPage(business.id, { ...listFilters, ourAddress }),
     // Replay targets ("Replay through flow" on unmatched inbox mail): enabled
     // flows that read the AI mailbox. Best-effort, no flows just hides the
     // action.
     listAiFlows(business.id).catch(() => []),
     // The row a deep link names, fetched separately so a link tapped days
-    // later still opens: the list above is capped at the newest 100, and the
-    // reading pane resolves its selection against that array. Best-effort, so
-    // a bad or foreign id just opens the page normally.
+    // later still opens: the list above is the first page, and the reading
+    // pane resolves its selection against that array. Best-effort, so a bad
+    // or foreign id just opens the page normally.
     selectedId ? getEmailLogRow(business.id, selectedId).catch(() => null) : null
   ]);
-  const rows = withLinkedEmailRow(listRows, linkedRow);
+  const rows = history.rows;
+  const pinnedRow = linkedRow && !rows.some((row) => row.id === linkedRow.id) ? linkedRow : null;
   // Same gate as the replay route: only flows that file the lead before any
   // outreach can guarantee a replay never re-texts an existing contact.
   const replayFlows = flows
@@ -175,6 +178,8 @@ export default async function DashboardEmailsPage({
 
       <EmailsList
         rows={rows}
+        pinnedRow={pinnedRow}
+        initialCursor={history.nextCursor}
         businessId={business.id}
         fromOptions={fromOptions}
         emailContacts={emailContacts}

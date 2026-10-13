@@ -54,7 +54,8 @@ vi.mock("@/lib/documents/db", () => ({
 }));
 vi.mock("@/lib/vps/sync-vault", () => ({ syncVaultToVpsAndLog: vi.fn(async () => undefined) }));
 
-import { GET as tasksGET, MAX_TASKS } from "@/app/api/dashboard/tasks/route";
+import { GET as tasksGET } from "@/app/api/dashboard/tasks/route";
+import { DASHBOARD_PAGE_SIZE } from "@/lib/dashboard/keyset";
 import { resolveCallerEmployeeId } from "@/lib/db/caller-employee";
 import { GET as leadsDataGET } from "@/app/api/dashboard/leads-data/route";
 import { GET as scheduleGET } from "@/app/api/dashboard/messages/schedule/route";
@@ -83,14 +84,23 @@ function centralDb(tables: Record<string, unknown[]> = {}) {
   const from = vi.fn((table: string) => {
     asked.push(table);
     const chain: Record<string, unknown> = {};
+    let window: { from: number; to: number } | null = null;
     for (const m of ["select", "eq", "neq", "is", "in", "or", "order", "limit"]) {
       chain[m] = vi.fn(() => chain);
     }
+    chain.range = vi.fn((from: number, to: number) => {
+      window = { from, to };
+      return chain;
+    });
     chain.maybeSingle = vi.fn(async () => ({ data: null, error: null }));
     (chain as { then: unknown }).then = (
       onF: (v: unknown) => unknown,
       onR: (e: unknown) => unknown
-    ) => Promise.resolve({ data: tables[table] ?? [], error: null }).then(onF, onR);
+    ) => {
+      const all = tables[table] ?? [];
+      const data = window ? all.slice(window.from, window.to + 1) : all;
+      return Promise.resolve({ data, error: null }).then(onF, onR);
+    };
     return chain;
   });
   vi.mocked(createSupabaseServiceClient).mockResolvedValue({
@@ -255,27 +265,35 @@ describe("GET /api/dashboard/tasks on a residency tenant", () => {
   });
 
   it("returns every tagged contact, not a 60-lead slice", async () => {
-    expect(MAX_TASKS).toBeGreaterThan(60);
-    const many = Array.from({ length: 80 }, (_, i) =>
-      contactRow({
+    const many = Array.from({ length: 80 }, (_, i) => {
+      return contactRow({
         customer_e164: `+1${6025550000 + i}`,
         alias_e164s: [],
         display_name: `Lead ${i}`,
         tags: ["Contacted"]
-      })
-    );
+      });
+    });
     centralDb({ ai_flow_runs: [] });
     boxRows({ contacts: many, ai_flows: [] });
 
-    const data = await jsonOf(await tasksGET(new Request(`http://x/?businessId=${BIZ}`)));
-    expect(data.tasks).toHaveLength(80);
-    expect(data.clipped).toBe(false);
-    expect(data.tasks.map((t: { e164: string }) => t.e164)).toContain("+16025550000");
-    expect(data.tasks.map((t: { e164: string }) => t.e164)).toContain("+16025550079");
+    const first = await jsonOf(await tasksGET(new Request(`http://x/?businessId=${BIZ}`)));
+    expect(first.tasks).toHaveLength(DASHBOARD_PAGE_SIZE);
+    expect(first.clipped).toBe(false);
+    expect(first.nextCursor).toEqual(expect.any(String));
+    const second = await jsonOf(
+      await tasksGET(
+        new Request(`http://x/?businessId=${BIZ}&cursor=${encodeURIComponent(first.nextCursor)}`)
+      )
+    );
+    const seen = [...first.tasks, ...second.tasks].map((t: { e164: string }) => t.e164);
+    expect(seen).toHaveLength(80);
+    expect(new Set(seen).size).toBe(80);
+    expect(seen).toContain("+16025550000");
+    expect(seen).toContain("+16025550079");
   });
 
-  it("sets clipped when tagged contacts exist past the cap", async () => {
-    const many = Array.from({ length: MAX_TASKS + 1 }, (_, i) =>
+  it("pages tagged contacts instead of clipping the board", async () => {
+    const many = Array.from({ length: 1001 }, (_, i) =>
       contactRow({
         customer_e164: `+1${6025550000 + i}`,
         alias_e164s: [],
@@ -287,13 +305,15 @@ describe("GET /api/dashboard/tasks on a residency tenant", () => {
     boxRows({ contacts: many, ai_flows: [] });
 
     const data = await jsonOf(await tasksGET(new Request(`http://x/?businessId=${BIZ}`)));
-    expect(data.tasks).toHaveLength(MAX_TASKS);
-    expect(data.clipped).toBe(true);
+    expect(data.tasks).toHaveLength(DASHBOARD_PAGE_SIZE);
+    expect(data.clipped).toBe(false);
+    expect(data.nextCursor).toEqual(expect.any(String));
     const taggedReads = boxRequests("contacts").filter((r) =>
       (r as { filters?: Array<{ column: string }> }).filters?.some((f) => f.column === "tags")
     );
-    expect(taggedReads).toHaveLength(2);
-    expect(taggedReads[1]).toMatchObject({ limit: 1, offset: MAX_TASKS });
+    expect(taggedReads.length).toBeGreaterThan(1);
+    expect(taggedReads[0]).toMatchObject({ limit: 200 });
+    expect(taggedReads[1]).toMatchObject({ limit: 200, offset: 200 });
   });
 
   it("narrows the tagged-contact window to mine in SQL", async () => {
@@ -317,7 +337,7 @@ describe("GET /api/dashboard/tasks on a residency tenant", () => {
         { column: "tags", op: "neq", value: "{}" },
         { column: "owner_employee_id", op: "eq", value: "emp-1" }
       ],
-      limit: MAX_TASKS
+      limit: 200
     });
   });
 });

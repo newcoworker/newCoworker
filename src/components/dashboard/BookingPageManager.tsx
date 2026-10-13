@@ -14,6 +14,7 @@ import { MeetingTypesCard } from "@/components/dashboard/MeetingTypesCard";
 import Link from "next/link";
 import { useTranslations } from "next-intl";
 import { Card } from "@/components/ui/Card";
+import { InfiniteScrollFooter } from "@/components/dashboard/InfiniteScrollFooter";
 
 type PageRow = {
   token: string;
@@ -54,6 +55,7 @@ type LoadState = {
   calendarProvider: string | null;
   availability: "ok" | "unreadable" | "unsupported" | "not_connected";
   upcoming: UpcomingRow[];
+  nextCursor: string | null;
   roster: RosterMember[];
   /**
    * Set when the roster is exactly one ACTIVE member who is provably the
@@ -83,6 +85,7 @@ export function BookingPageManager({ businessId }: { businessId: string }) {
   const [linkOpen, setLinkOpen] = useState(false);
   const [sharedOpen, setSharedOpen] = useState(false);
   const [meetingsKey, setMeetingsKey] = useState(0);
+  const [loadingMore, setLoadingMore] = useState(false);
 
   const api = `/api/dashboard/booking-page?businessId=${encodeURIComponent(businessId)}`;
 
@@ -745,6 +748,29 @@ export function BookingPageManager({ businessId }: { businessId: string }) {
             ))}
           </ul>
         )}
+        <InfiniteScrollFooter
+          hasMore={Boolean(state.nextCursor)}
+          loading={loadingMore}
+          error={null}
+          onLoadMore={() => {
+            const cursor = state.nextCursor;
+            if (!cursor || loadingMore) return;
+            setLoadingMore(true);
+            void fetch(`${api}&cursor=${encodeURIComponent(cursor)}`)
+              .then((res) => res.json())
+              .then((body: { ok?: boolean; data?: { upcoming?: UpcomingRow[]; nextCursor?: string | null } }) => {
+                const more = body.data?.upcoming;
+                if (!body.ok || !more) return;
+                const nextCursor = body.data?.nextCursor ?? null;
+                setState((prev) =>
+                  prev
+                    ? { ...prev, upcoming: [...prev.upcoming, ...more], nextCursor }
+                    : prev
+                );
+              })
+              .finally(() => setLoadingMore(false));
+          }}
+        />
       </Card>
 
       {/* Provider-agnostic on purpose: Vagaro/Acuity tenants see the

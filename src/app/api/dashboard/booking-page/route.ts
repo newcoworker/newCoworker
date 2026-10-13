@@ -22,7 +22,7 @@ import { rateLimit } from "@/lib/rate-limit";
 import {
   BookingPageValidationError,
   getBookingPageForBusiness,
-  listUpcomingBookings,
+  listUpcomingBookingsPage,
   rotateBookingPageToken,
   upsertBookingPage
 } from "@/lib/booking-page/db";
@@ -78,16 +78,25 @@ export async function GET(request: Request) {
     if (!limiter.success) {
       return errorResponse("CONFLICT", "Too many requests, please wait a moment.", 429);
     }
+    const cursor = new URL(request.url).searchParams.get("cursor");
+    if (cursor) {
+      const upcomingPage = await listUpcomingBookingsPage(businessId, { cursor });
+      return successResponse({
+        upcoming: upcomingPage.rows,
+        nextCursor: upcomingPage.nextCursor
+      });
+    }
 
-    const [existingPage, conn, upcoming, availability] = await Promise.all([
+    const [existingPage, conn, upcomingPage, availability] = await Promise.all([
       getBookingPageForBusiness(businessId),
       resolveCalendarConnection(businessId),
-      listUpcomingBookings(businessId),
+      listUpcomingBookingsPage(businessId),
       // Live free/busy probe: surfaces a connection that can write events
       // but cannot READ availability (missing Calendar consent scope) to
       // the owner, while the public page keeps failing safe for visitors.
       probeCalendarAvailability(businessId)
     ]);
+    const upcoming = upcomingPage.rows;
 
     // Auto-provision on first view: the link should already exist when the
     // owner lands on Bookings, not sit behind a create button. Enabled from
@@ -149,6 +158,7 @@ export async function GET(request: Request) {
       calendarProvider: provider,
       availability,
       upcoming,
+      nextCursor: upcomingPage.nextCursor,
       roster,
       implicitOwner
     });

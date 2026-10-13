@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { Card } from "@/components/ui/Card";
+import { InfiniteScrollFooter } from "@/components/dashboard/InfiniteScrollFooter";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import {
   formatRunValue,
@@ -223,12 +224,14 @@ function Screenshot({
 export function AiFlowRunsManager({
   businessId,
   initialRuns,
+  initialCursor = null,
   flows,
   flowId,
   employeeNames = {}
 }: {
   businessId: string;
   initialRuns: AiFlowRunRow[];
+  initialCursor?: string | null;
   flows: AiFlowRef[];
   /** When set, the page is scoped to one flow, keep the filter on reload. */
   flowId?: string;
@@ -236,6 +239,8 @@ export function AiFlowRunsManager({
   employeeNames?: Record<string, string>;
 }) {
   const [runs, setRuns] = useState<AiFlowRunRow[]>(initialRuns);
+  const [cursor, setCursor] = useState<string | null>(initialCursor);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [flowList, setFlowList] = useState<AiFlowRef[]>(flows);
   // Kept in state (not just the prop) so a reload() can MERGE in names for
   // newly offered employees that weren't in the initial server snapshot,
@@ -266,10 +271,15 @@ export function AiFlowRunsManager({
     ]);
     const runsJson = (await runsRes.json()) as {
       ok: boolean;
-      data?: { runs: AiFlowRunRow[]; employeeNames?: Record<string, string> };
+      data?: {
+        runs: AiFlowRunRow[];
+        nextCursor?: string | null;
+        employeeNames?: Record<string, string>;
+      };
     };
     if (runsJson.ok && runsJson.data) {
       setRuns(runsJson.data.runs);
+      setCursor(runsJson.data.nextCursor ?? null);
       if (runsJson.data.employeeNames) {
         // Merge (don't replace): a name resolved on the first paint stays even
         // if a later reload's snapshot no longer includes that number.
@@ -429,6 +439,29 @@ export function AiFlowRunsManager({
       setBusy(null);
     }
   };
+
+  async function loadMore() {
+    if (!cursor || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const params = new URLSearchParams({ businessId, cursor });
+      if (flowId) params.set("flowId", flowId);
+      const res = await fetch(`/api/aiflows/runs?${params.toString()}`, { cache: "no-store" });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        data?: { runs?: AiFlowRunRow[]; nextCursor?: string | null };
+      };
+      if (!res.ok || !json.ok || !json.data?.runs) return;
+      const older = json.data.runs;
+      setRuns((prev) => {
+        const seen = new Set(prev.map((run) => run.id));
+        return [...prev, ...older.filter((run) => !seen.has(run.id))];
+      });
+      setCursor(json.data.nextCursor ?? null);
+    } finally {
+      setLoadingMore(false);
+    }
+  }
 
   const pending = runs.filter((r) => r.status === "awaiting_approval");
   const routing = runs.filter((r) => r.status === "awaiting_agent");
@@ -788,6 +821,12 @@ export function AiFlowRunsManager({
             );
           })
         )}
+        <InfiniteScrollFooter
+          hasMore={cursor !== null}
+          loading={loadingMore}
+          error={null}
+          onLoadMore={() => void loadMore()}
+        />
       </section>
     </div>
   );

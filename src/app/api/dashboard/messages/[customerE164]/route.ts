@@ -49,7 +49,8 @@ const querySchema = z.object({
   before: z
     .string()
     .refine((value) => Number.isFinite(Date.parse(value)), "invalid before")
-    .optional()
+    .optional(),
+  cursor: z.string().max(500).optional()
 });
 
 export async function GET(
@@ -75,9 +76,11 @@ export async function GET(
 
     const url = new URL(request.url);
     const beforeRaw = url.searchParams.get("before");
-    const { businessId, before } = querySchema.parse({
+    const cursorRaw = url.searchParams.get("cursor");
+    const { businessId, before, cursor } = querySchema.parse({
       businessId: url.searchParams.get("businessId") ?? "",
-      ...(beforeRaw ? { before: beforeRaw } : {})
+      ...(beforeRaw ? { before: beforeRaw } : {}),
+      ...(cursorRaw ? { cursor: cursorRaw } : {})
     });
 
     if (!user.isAdmin) await requireBusinessRole(businessId, "operate_messages");
@@ -92,17 +95,18 @@ export async function GET(
 
     const page = await listMessagesForCustomerPage(businessId, customerE164, {
       limit: SMS_THREAD_PAGE_SIZE,
-      ...(before ? { before } : {})
+      ...(cursor ? { cursor } : before ? { before } : {})
     });
     // A cursor that walks past the start of the thread is an empty older
     // page, not a missing conversation. 404 is only the first load.
-    if (page.messages.length === 0 && !before) {
+    if (page.messages.length === 0 && !before && !cursor) {
       return errorResponse("NOT_FOUND", "No thread for this customer");
     }
 
     return successResponse({
       customerE164,
       hasMore: page.hasMore,
+      nextCursor: page.nextCursor,
       messages: page.messages.map((m) => ({
         id: m.id,
         jobId: m.jobId,

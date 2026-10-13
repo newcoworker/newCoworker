@@ -9,6 +9,7 @@
  * the dashboard chat module.
  */
 
+import { quotedIlikePattern } from "@/lib/dashboard/keyset";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import type {
   ContactNameSource,
@@ -28,13 +29,13 @@ import {
 // capture-contact.ts importing the flow engine).
 //
 // contactAliasOrFilter is "this key, or a number merged away into it" as a
-// PostgREST filter. Number keys keep the alias-aware `.or()` every call site
+// filter string. Number keys keep the alias-aware `.or()` every call site
 // used before; an EMAIL key returns null and is matched with a plain `.eq()`
 // instead, because `alias_e164s` only ever collects the NUMBERS a merge folded
 // away (so the alias arm can never match an address) and an address is not
 // worth interpolating into a comma-delimited filter string. The branch is
 // spelled out at each call site rather than wrapped in a generic helper: a
-// generic over the PostgREST builder blows TypeScript's instantiation depth.
+// generic over the query builder blows TypeScript's instantiation depth.
 import {
   contactAliasOrFilter,
   contactKeyEmail,
@@ -56,7 +57,7 @@ export async function getCustomerMemory(
   const db = client ?? (await createSupabaseServiceClient());
   // Match the primary number OR any merged-away alias so a profile keeps
   // resolving from its old number after merge_customer_memories(). E.164 is
-  // strictly `+digits`, so the value is safe inside the PostgREST filter
+  // strictly `+digits`, so the value is safe inside the filter
   // string (no commas/dots/braces to escape). `cs` = array contains, served
   // by the GIN index on alias_e164s.
   const base = db.from("contacts").select(ALL_COLUMNS).eq("business_id", businessId);
@@ -78,7 +79,7 @@ export type CreateCustomerInput = {
   type?: ContactType;
 };
 
-/** Postgres unique-violation SQLSTATE, a profile already exists for this number. */
+/** Unique-violation SQLSTATE, a profile already exists for this number. */
 export const PG_UNIQUE_VIOLATION = "23505";
 
 export class CustomerExistsError extends Error {
@@ -286,7 +287,7 @@ export async function findCustomerByEmail(
     .ilike("email", pattern)
     // Deterministic tie-break: if two profiles share an address (no per-business
     // uniqueness on email), always resolve to the same one rather than letting
-    // PostgREST return rows in an arbitrary order.
+    // the client return rows in an arbitrary order.
     .order("customer_e164", { ascending: true })
     .limit(5);
   if (error) throw new Error(`findCustomerByEmail: ${error.message}`);
@@ -401,35 +402,10 @@ export async function listCustomerMemories(
     .limit(limit);
   const search = options.search?.trim();
   if (search) {
-    // PostgREST `.or()` parses commas as condition separators and dots
-    // as field/operator/value delimiters inside the filter string,
-    // so a search like `"Smith, LLC"` or `"127.0"` would split into
-    // multiple malformed conditions and either error or silently
-    // match the wrong rows (Cursor Bugbot Medium on PR #74).
-    //
-    // Per PostgREST docs, values containing reserved chars must be
-    // wrapped in DOUBLE QUOTES inside the filter string, with any
-    // embedded double quotes escaped via backslash. We layer that on
-    // top of the existing SQL `LIKE` wildcard escape so a search of
-    // `100%` matches the literal `100%`, not "anything starting with
-    // 100".
-    //
-    // BOTH `"` AND `\` must be backslash-escaped for the PostgREST
-    // double-quoted value syntax. PostgREST collapses any `\<char>`
-    // sequence inside double-quoted values to `<char>` BEFORE the
-    // value reaches Postgres LIKE, so the single backslash that step 1
-    // injects in front of `%` / `_` would otherwise be eaten by
-    // PostgREST and never reach LIKE, turning a search for `100%`
-    // back into a wildcard match. Doubling the backslash here means
-    // PostgREST collapses `\\` → `\` and LIKE receives the escape it
-    // needs (verified end-to-end against the live REST surface; an
-    // earlier "only escape quote" fix regressed `100%` to also match
-    // `100abc`, see commit history). CodeQL flags this as
-    // "incomplete-string-escaping" precisely because BOTH chars need
-    // covering, we keep the `["\\]` class deliberately.
-    const escapedForLike = search.replace(/[%_]/g, (m) => `\\${m}`);
-    const escapedForPostgrest = escapedForLike.replace(/["\\]/g, "\\$&");
-    const pattern = `"%${escapedForPostgrest}%"`;
+    // quotedIlikePattern quotes the value and LIKE-escapes `%` / `_`.
+    // A search for "Smith, LLC" or "100%" must stay one literal, not a
+    // split filter or a wildcard (PR #74).
+    const pattern = quotedIlikePattern(search);
     // Match either the display name or the raw E.164, owners often
     // remember "Joe" but not the +1555… number, and vice versa.
     query = query.or(`display_name.ilike.${pattern},customer_e164.ilike.${pattern}`);
@@ -462,7 +438,7 @@ export async function recordInteractionAndIncrement(
 ): Promise<CustomerMemoryRow> {
   const db = client ?? (await createSupabaseServiceClient());
   // Single-statement upsert: insert with counters at 1 OR collide and
-  // run the UPDATE branch which increments. Postgres `excluded.*`
+  // run the UPDATE branch which increments. The database `excluded.*`
   // refers to the row we tried to insert; the persisted columns are
   // already in the target row.
   const { data, error } = await db.rpc("record_customer_interaction", {

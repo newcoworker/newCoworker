@@ -26,7 +26,9 @@
  */
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import { decodeKeysetCursor, encodeKeysetCursor } from "@/lib/dashboard/keyset";
 import { isVpsReadMode, readMovedRows } from "@/lib/residency/read";
+import type { DataApiFilter } from "@/lib/residency/contract";
 import { softDeleteContentRows } from "@/lib/residency/row-delete";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
@@ -370,8 +372,10 @@ export async function listConversationsForBusiness(
 
 export type SmsMessagePage = {
   messages: SmsMessage[];
-  /** True when older messages exist behind this page. Pass `before` to read them. */
+  /** True when older messages exist behind this page. Pass `before` or `cursor` to read them. */
   hasMore: boolean;
+  /** Keyset of the oldest message on this page, when another older page exists. */
+  nextCursor: string | null;
 };
 
 export type ListMessagesOptions = {
@@ -381,6 +385,12 @@ export type ListMessagesOptions = {
    * The dashboard thread passes the oldest timestamp it has already shown.
    */
   before?: string;
+  /**
+   * Keyset cursor `timestamp|messageId`. Includes the boundary row so two
+   * bubbles that share a timestamp are not skipped, then drops anything the
+   * caller already has. Prefer this over `before`.
+   */
+  cursor?: string | null;
 };
 
 /**
@@ -405,7 +415,11 @@ export async function listMessagesForCustomerPage(
   const limit = clampLimit(options.limit);
   // One extra row so a full page can be told apart from the end of the thread.
   const fetchCount = limit + 1;
-  const before = options.before;
+  const keyset = options.cursor ? decodeKeysetCursor(options.cursor) : null;
+  const before = keyset ? undefined : options.before;
+  const sourceId = keyset
+    ? keyset.id.replace(/:(inbound|outbound|flow-outbound)$/, "")
+    : null;
   // Newest-first. Sorting ascending would pull the oldest page once a
   // thread crosses the limit, hiding every recent message. Bugbot caught
   // this: see PR #69 discussion_r3192089896.
@@ -418,9 +432,16 @@ export async function listMessagesForCustomerPage(
   // A ternary, not a bare if: v8's implicit-else branch on this reassignment
   // reported as uncovered even when both sides ran.
   inboundQuery = before ? inboundQuery.lt("created_at", before) : inboundQuery;
-  const { data, error } = await inboundQuery
-    .order("created_at", { ascending: false })
-    .limit(fetchCount);
+  if (keyset && sourceId) {
+    const ts = `"${keyset.at}"`;
+    const id = `"${sourceId}"`;
+    inboundQuery = inboundQuery.or(
+      `created_at.lt.${ts},and(created_at.eq.${ts},id.lte.${id})`
+    );
+  }
+  let orderedInbound = inboundQuery.order("created_at", { ascending: false });
+  orderedInbound = keyset ? orderedInbound.order("id", { ascending: false }) : orderedInbound;
+  const { data, error } = await orderedInbound.limit(fetchCount);
   if (error) {
     throw new Error(`listMessagesForCustomer: ${error.message}`);
   }
@@ -428,16 +449,23 @@ export async function listMessagesForCustomerPage(
   let outboundRows: OutboundLogRow[];
   const vpsReadMode = await isVpsReadMode(businessId, db);
   if (vpsReadMode) {
-    const filters: Array<{
-      column: string;
-      op: "eq" | "is" | "lt";
-      value: string | null;
-    }> = [
+    const filters: DataApiFilter[] = [
       { column: "business_id", op: "eq", value: businessId },
       { column: "to_e164", op: "eq", value: customerE164 },
       { column: "deleted_at", op: "is", value: null }
     ];
     if (before) filters.push({ column: "created_at", op: "lt", value: before });
+    if (keyset && sourceId) {
+      filters.push({
+        or: [
+          [{ column: "created_at", op: "lt", value: keyset.at }],
+          [
+            { column: "created_at", op: "eq", value: keyset.at },
+            { column: "id", op: "lte", value: sourceId }
+          ]
+        ]
+      });
+    }
     outboundRows = await readMovedRows<OutboundLogRow>(businessId, {
       table: "sms_outbound_log",
       columns: OUTBOUND_LOG_COLUMNS,
@@ -453,9 +481,18 @@ export async function listMessagesForCustomerPage(
       .eq("to_e164", customerE164)
       .is("deleted_at", null);
     outboundQuery = before ? outboundQuery.lt("created_at", before) : outboundQuery;
-    const { data: outboundData, error: outboundError } = await outboundQuery
-      .order("created_at", { ascending: false })
-      .limit(fetchCount);
+    if (keyset && sourceId) {
+      const ts = `"${keyset.at}"`;
+      const id = `"${sourceId}"`;
+      outboundQuery = outboundQuery.or(
+        `created_at.lt.${ts},and(created_at.eq.${ts},id.lte.${id})`
+      );
+    }
+    let orderedOutbound = outboundQuery.order("created_at", { ascending: false });
+    orderedOutbound = keyset
+      ? orderedOutbound.order("id", { ascending: false })
+      : orderedOutbound;
+    const { data: outboundData, error: outboundError } = await orderedOutbound.limit(fetchCount);
     if (outboundError) {
       throw new Error(`listMessagesForCustomer: ${outboundError.message}`);
     }
@@ -525,12 +562,24 @@ export async function listMessagesForCustomerPage(
   // A reply's timestamp is the job's updated_at, which can sit at or after
   // the cursor even when the job's created_at is older. Drop those so a
   // page never repeats a bubble the caller already has.
-  const older = before ? messages.filter((m) => m.timestamp < before) : messages;
+  const older = keyset
+    ? messages.filter(
+        (m) => m.timestamp < keyset.at || (m.timestamp === keyset.at && m.id < keyset.id)
+      )
+    : before
+      ? messages.filter((m) => m.timestamp < before)
+      : messages;
   const hasMore = older.length > limit;
   // Keep the most recent `limit` expanded messages (slice from the END
   // of the chronological array) so we never drop a reply paired with the
   // row that hit the SQL limit.
-  return { messages: older.slice(-limit), hasMore };
+  const pageMessages = older.slice(-limit);
+  const oldest = pageMessages[0];
+  return {
+    messages: pageMessages,
+    hasMore,
+    nextCursor: hasMore && oldest ? encodeKeysetCursor(oldest.timestamp, oldest.id) : null
+  };
 }
 
 /**

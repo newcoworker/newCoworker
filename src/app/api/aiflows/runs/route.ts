@@ -5,7 +5,8 @@
 import { z } from "zod";
 import { getAuthUser, requireBusinessRole } from "@/lib/auth";
 import { errorResponse, handleRouteError, successResponse } from "@/lib/api-response";
-import { listAiFlowRuns, type AiFlowRunStatus } from "@/lib/ai-flows/db";
+import { listAiFlowRunsPage, type AiFlowRunStatus } from "@/lib/ai-flows/db";
+import { DASHBOARD_PAGE_SIZE } from "@/lib/dashboard/keyset";
 import { resolveContactNames } from "@/lib/db/contact-names";
 
 const idSchema = z.string().uuid();
@@ -37,13 +38,16 @@ export async function GET(request: Request) {
       ? (statusRaw as AiFlowRunStatus)
       : undefined;
     const limitRaw = Number(url.searchParams.get("limit") ?? "");
-    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : undefined;
+    const limit =
+      Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : DASHBOARD_PAGE_SIZE;
 
-    const rows = await listAiFlowRuns(parsed.data, {
+    const runPage = await listAiFlowRunsPage(parsed.data, {
       flowId: flowId && idSchema.safeParse(flowId).success ? flowId : undefined,
       status,
+      cursor: url.searchParams.get("cursor"),
       limit
     });
+    const rows = runPage.rows;
     // Resolve the offered employees' numbers to roster/contact names so the
     // routing card can stay labelled after an in-page reload (not just the
     // initial server render). Best-effort: on failure the UI falls back to the
@@ -54,7 +58,7 @@ export async function GET(request: Request) {
     )
       .then((map) => Object.fromEntries([...map.entries()].map(([e164, c]) => [e164, c.name])))
       .catch(() => ({} as Record<string, string>));
-    return successResponse({ runs: rows, employeeNames });
+    return successResponse({ runs: rows, nextCursor: runPage.nextCursor, employeeNames });
   } catch (err) {
     return handleRouteError(err);
   }

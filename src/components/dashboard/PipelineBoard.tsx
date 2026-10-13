@@ -16,6 +16,8 @@
  * seed the default "Leads" board).
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { InfiniteScrollFooter } from "@/components/dashboard/InfiniteScrollFooter";
+import { fetchDashboardData } from "@/components/dashboard/useInfinitePage";
 import Link from "next/link";
 import { useTranslations } from "next-intl";
 import { Card } from "@/components/ui/Card";
@@ -105,6 +107,8 @@ export function PipelineBoard({
   const [pipelines, setPipelines] = useState<Pipeline[] | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [tasks, setTasks] = useState<TaskCardData[] | null>(null);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [clipped, setClipped] = useState(false);
   const [employees, setEmployees] = useState<RosterOption[]>([]);
   const [implicitOwnerEmployeeId, setImplicitOwnerEmployeeId] = useState<string | null>(null);
@@ -143,12 +147,14 @@ export function PipelineBoard({
               employees: RosterOption[];
               myEmployeeId: string | null;
               implicitOwnerEmployeeId: string | null;
+              nextCursor?: string | null;
               clipped?: boolean;
             }>(r)
           )
         ]);
         setPipelines(pipelinesData.pipelines);
         setTasks(tasksData.tasks);
+        setNextCursor(tasksData.nextCursor ?? null);
         setClipped(tasksData.clipped === true);
         setEmployees(tasksData.employees ?? []);
         setMyEmployeeId(tasksData.myEmployeeId ?? null);
@@ -162,6 +168,7 @@ export function PipelineBoard({
         setError(e instanceof Error ? e.message : "Couldn't load the board");
         setPipelines(null);
         setTasks(null);
+        setNextCursor(null);
         setClipped(false);
       } finally {
         setLoading(false);
@@ -169,6 +176,36 @@ export function PipelineBoard({
     },
     [businessId]
   );
+
+  const loadMore = useCallback(async () => {
+    if (!nextCursor || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const params = new URLSearchParams({
+        businessId,
+        scope,
+        cursor: nextCursor
+      });
+      const data = await fetchDashboardData<{
+        tasks: TaskCardData[];
+        nextCursor: string | null;
+      }>(`/api/dashboard/tasks?${params.toString()}`);
+      setTasks((prev) => {
+        const seen = new Set((prev ?? []).map((task) => task.e164));
+        const fresh = data.tasks.filter((task) => !seen.has(task.e164));
+        if (fresh.length === 0) {
+          setNextCursor(null);
+          return prev;
+        }
+        return [...(prev ?? []), ...fresh];
+      });
+      setNextCursor(data.tasks.length === 0 ? null : data.nextCursor);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Couldn't load the board");
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [businessId, scope, nextCursor, loadingMore]);
 
   useEffect(() => {
     void load(scope);
@@ -569,6 +606,14 @@ export function PipelineBoard({
 
       {clipped && tasks && tasks.length > 0 && (
         <p className="text-xs text-parchment/40">{t("clippedBanner", { shown: tasks.length })}</p>
+      )}
+      {tasks && tasks.length > 0 && (
+        <InfiniteScrollFooter
+          hasMore={nextCursor !== null}
+          loading={loadingMore}
+          error={null}
+          onLoadMore={() => void loadMore()}
+        />
       )}
 
       {pipeline && offBoardCount > 0 && (

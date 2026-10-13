@@ -7,9 +7,9 @@
  * links to its detail page for the unified history view + per-row
  * controls (edit display name, edit pinned notes, delete).
  *
- * Kept deliberately simple at first paint: no per-row JS, no
- * pagination beyond the page-size cap. A search box and pagination
- * are obvious follow-ups but neither is needed for the v1 surface.
+ * The first page is server-rendered. Search, sort, tags, owner, and
+ * Smart Lists run in SQL across the whole directory, and the
+ * list asks for the next page as the owner scrolls.
  */
 
 import { redirect } from "next/navigation";
@@ -19,21 +19,15 @@ import { getAuthUser } from "@/lib/auth";
 import { resolveDashboardOwnerEmail } from "@/lib/admin/view-as";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { Card } from "@/components/ui/Card";
-import { listCustomerMemories, MAX_LIST_LIMIT } from "@/lib/customer-memory/db";
+import { loadContactDirectoryPage } from "@/lib/dashboard/contact-directory";
 import { findDuplicateContactPairs } from "@/lib/customer-memory/dedup";
 import { listTeamMembers } from "@/lib/db/employees";
 import { resolveCallerEmployeeId } from "@/lib/db/caller-employee";
-import { effectiveContactOwner } from "@/lib/contacts/owner-attribution";
 import { resolveImplicitContactOwner } from "@/lib/db/implicit-contact-owner";
-import { resolveContactNames, type ContactName } from "@/lib/db/contact-names";
 import { listContactSegments } from "@/lib/segments/db";
 import { AddCustomerForm } from "@/components/dashboard/AddCustomerForm";
 import { DuplicateContactsCard } from "@/components/dashboard/DuplicateContactsCard";
-import {
-  CustomersList,
-  type CustomerListRow
-} from "@/components/dashboard/CustomersList";
-import { formatContactKey } from "../../../../supabase/functions/_shared/contact_key";
+import { CustomersList } from "@/components/dashboard/CustomersList";
 
 export const dynamic = "force-dynamic";
 
@@ -94,9 +88,7 @@ export default async function DashboardCustomersPage() {
   //   directory page must render even if the segments read fails.
   // - teamMembers: owner badges + the "owned by" filter show the roster
   //   member's NAME; one roster read covers every row (id → name).
-  const [contacts, duplicatePairs, segments, teamMembers, viewerEmployeeId] =
-    await Promise.all([
-      listCustomerMemories(business.id, { limit: MAX_LIST_LIMIT }),
+  const [duplicatePairs, segments, teamMembers, viewerEmployeeId] = await Promise.all([
       findDuplicateContactPairs(business.id).catch(() => []),
       listContactSegments(business.id, db).catch(() => []),
       listTeamMembers(business.id, db).catch(() => []),
@@ -106,55 +98,18 @@ export default async function DashboardCustomersPage() {
       // resolution, so admin view-as sees no button it could only 403 on.
       resolveCallerEmployeeId(business.id, user.email, db)
     ]);
-  const directoryClipped = contacts.length >= MAX_LIST_LIMIT;
+  const directory = await loadContactDirectoryPage(business.id, {
+    sort: "lastInteractionAt",
+    dir: "desc",
+    includeCounts: true,
+    segments
+  });
   // Smart List administration is manager+, same bar as the pipeline boards.
   const canManageSegments = ctx.role === "owner" || ctx.role === "manager";
-  const memberNameById = new Map(teamMembers.map((m) => [m.id, m.name]));
   // One-person team whose only member is the owner: an unclaimed contact is
   // already theirs, so the owner badge and the "owned by" filter say so
   // instead of leaving the whole directory blank. Reuses the roster above.
   const implicitOwner = await resolveImplicitContactOwner(business.id, db, teamMembers);
-  // Owner/employee/manual-label names win over the stored display_name, so the
-  // owner's own number reads "Brian Lane (owner)" instead of a bare number, and
-  // roster members get their names + badges here too.
-  const contactNames = await resolveContactNames(
-    business.id,
-    contacts.map((c) => c.customer_e164),
-    db
-  ).catch(() => new Map<string, ContactName>());
-
-  // Resolve the display name + type badge per row on the server. The overlaid
-  // kind (owner/employee) wins for the badge; otherwise the stored type
-  // (customer/tester/company/other) is shown.
-  const customerRows: CustomerListRow[] = contacts.map((c) => {
-    const contact = contactNames.get(c.customer_e164);
-    const type =
-      contact?.kind === "owner" || contact?.kind === "employee" ? contact.kind : c.type;
-    // `e164` stays the contact KEY (it is the row's link target and its
-    // identity); `label` is the human-readable form of that key, which for an
-    // email-keyed contact is the bare address without the `email:` prefix.
-    const label = formatContactKey(c.customer_e164);
-    // Explicit stamp first, the implicit owner when nobody claimed it. Feeds
-    // the row badge, the owner filter, and Smart List `ownerEmployeeId`
-    // matching, which all run off these two fields.
-    const owner = effectiveContactOwner(c.owner_employee_id, implicitOwner, memberNameById);
-    return {
-      e164: c.customer_e164,
-      label,
-      name: contact?.name ?? c.display_name ?? label,
-      type,
-      lastChannel: c.last_channel,
-      pinned: Boolean(c.pinned_md?.trim()),
-      summary: c.summary_md,
-      totalInteractions: c.total_interaction_count,
-      lastInteractionAt: c.last_interaction_at,
-      tags: c.tags ?? [],
-      ownerEmployeeId: owner?.id ?? null,
-      ownerName: owner?.name ?? null,
-      createdAt: c.created_at,
-      updatedAt: c.updated_at
-    };
-  });
 
   return (
     <div className="space-y-6 max-w-4xl">
@@ -172,14 +127,17 @@ export default async function DashboardCustomersPage() {
       ) : null}
 
       <CustomersList
-        rows={customerRows}
+        rows={directory.rows}
         businessId={business.id}
         segments={segments}
         owners={teamMembers.map((m) => ({ id: m.id, name: m.name }))}
         canManageSegments={canManageSegments}
-        clipped={directoryClipped}
+        clipped={false}
         implicitOwner={implicitOwner}
         canClaim={viewerEmployeeId !== null}
+        initialCursor={directory.nextCursor}
+        segmentCounts={directory.segmentCounts}
+        directoryTags={directory.tags}
       />
     </div>
   );

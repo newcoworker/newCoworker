@@ -17,7 +17,7 @@ vi.mock("@/lib/booking-page/db", async () => {
   return {
     BookingPageValidationError: actual.BookingPageValidationError,
     getBookingPageForBusiness: vi.fn(),
-    listUpcomingBookings: vi.fn(),
+    listUpcomingBookingsPage: vi.fn(),
     rotateBookingPageToken: vi.fn(),
     upsertBookingPage: vi.fn()
   };
@@ -34,7 +34,7 @@ import { getAuthUser, requireBusinessRole } from "@/lib/auth";
 import { rateLimit } from "@/lib/rate-limit";
 import {
   getBookingPageForBusiness,
-  listUpcomingBookings,
+  listUpcomingBookingsPage,
   upsertBookingPage
 } from "@/lib/booking-page/db";
 import { ensureDefaultMeetingType } from "@/lib/booking-page/meeting-types";
@@ -53,7 +53,7 @@ const mockLimit = vi.mocked(rateLimit);
 const mockGetPage = vi.mocked(getBookingPageForBusiness);
 const mockUpsert = vi.mocked(upsertBookingPage);
 const mockEnsureMeeting = vi.mocked(ensureDefaultMeetingType);
-const mockUpcoming = vi.mocked(listUpcomingBookings);
+const mockUpcoming = vi.mocked(listUpcomingBookingsPage);
 const mockProbe = vi.mocked(probeCalendarAvailability);
 const mockConn = vi.mocked(resolveCalendarConnection);
 const mockRoster = vi.mocked(listTeamMembers);
@@ -73,7 +73,7 @@ beforeEach(() => {
   mockGetPage.mockResolvedValue(page);
   mockUpsert.mockResolvedValue(page);
   mockEnsureMeeting.mockResolvedValue({ meetingType: null, pageQuestionsCleared: false });
-  mockUpcoming.mockResolvedValue([]);
+  mockUpcoming.mockResolvedValue({ rows: [], nextCursor: null });
   mockProbe.mockResolvedValue("ok" as never);
   mockConn.mockResolvedValue(null as never);
   mockRoster.mockResolvedValue([]);

@@ -5,7 +5,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 // Pin CENTRAL mode here so these tests exercise the Supabase path unchanged.
 vi.mock("@/lib/residency/read", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/residency/read")>();
-  return { ...actual, isVpsReadMode: vi.fn(async () => false) };
+  return {
+    ...actual,
+    isVpsReadMode: vi.fn(async () => false),
+    readMovedRows: vi.fn()
+  };
 });
 
 const defaultClientSpy = vi.fn();
@@ -27,12 +31,14 @@ import {
   softDeleteSmsConversation
 } from "@/lib/db/sms-history";
 import { softDeleteContentRows } from "@/lib/residency/row-delete";
+import { isVpsReadMode, readMovedRows } from "@/lib/residency/read";
 
 type Chain = {
   select: ReturnType<typeof vi.fn>;
   eq: ReturnType<typeof vi.fn>;
   is: ReturnType<typeof vi.fn>;
   lt: ReturnType<typeof vi.fn>;
+  or: ReturnType<typeof vi.fn>;
   order: ReturnType<typeof vi.fn>;
   limit: ReturnType<typeof vi.fn>;
 };
@@ -43,6 +49,7 @@ function chain(): Chain {
     eq: vi.fn(() => c),
     is: vi.fn(() => c),
     lt: vi.fn(() => c),
+    or: vi.fn(() => c),
     order: vi.fn(() => c),
     limit: vi.fn()
   };
@@ -1274,7 +1281,120 @@ describe("listMessagesForCustomer", () => {
     );
     expect(page.messages.map((m) => m.content)).toEqual(["older inbound"]);
     expect(page.hasMore).toBe(false);
+    expect(page.nextCursor).toBeNull();
     expect(c.lt).toHaveBeenCalledWith("created_at", before);
+  });
+
+  it("keeps the older bubble that shares the cursor timestamp", async () => {
+    const phone = "+15551111111";
+    const stamp = "2026-05-05T00:00:00.000Z";
+    const c = chain();
+    c.limit.mockResolvedValue({
+      data: [
+        {
+          id: "job-a",
+          business_id: "biz",
+          payload: envelope({ from: { phone_number: phone }, text: "same instant, earlier id" }),
+          status: "done",
+          assistant_reply_text: null,
+          rowboat_reply_cached: null,
+          telnyx_outbound_message_id: null,
+          last_error: null,
+          created_at: stamp,
+          updated_at: stamp
+        }
+      ],
+      error: null
+    });
+    const cursor = `${stamp}|job-m:inbound`;
+    const page = await listMessagesForCustomerPage(
+      "biz",
+      phone,
+      { limit: 10, cursor },
+      makeDb(c) as never
+    );
+    expect(c.or).toHaveBeenCalled();
+    expect(c.lt).not.toHaveBeenCalled();
+    expect(page.messages.map((m) => m.id)).toEqual(["job-a:inbound"]);
+    expect(page.hasMore).toBe(false);
+    expect(page.nextCursor).toBeNull();
+  });
+
+  it("returns a keyset cursor when the older page is full, including on a box", async () => {
+    const phone = "+15551111111";
+    const c = chain();
+    c.limit.mockResolvedValue({
+      data: [
+        {
+          id: "job-a",
+          business_id: "biz",
+          payload: envelope({ from: { phone_number: phone }, text: "one" }),
+          status: "done",
+          assistant_reply_text: "two",
+          rowboat_reply_cached: null,
+          telnyx_outbound_message_id: null,
+          last_error: null,
+          created_at: "2026-05-01T00:00:00.000Z",
+          updated_at: "2026-05-01T00:00:01.000Z"
+        }
+      ],
+      error: null
+    });
+    const page = await listMessagesForCustomerPage(
+      "biz",
+      phone,
+      { limit: 1, cursor: "2026-06-01T00:00:00.000Z|job-z:inbound" },
+      makeDb(c) as never
+    );
+    expect(page.hasMore).toBe(true);
+    expect(page.messages).toHaveLength(1);
+    expect(page.nextCursor).toEqual(expect.stringContaining("|"));
+
+    vi.mocked(isVpsReadMode).mockResolvedValueOnce(true);
+    vi.mocked(readMovedRows).mockResolvedValueOnce([] as never);
+    const boxed = await listMessagesForCustomerPage(
+      "biz",
+      phone,
+      { limit: 10, cursor: "2026-06-01T00:00:00.000Z|job-z:flow-outbound" },
+      makeDb(c) as never
+    );
+    expect(readMovedRows).toHaveBeenCalledWith(
+      "biz",
+      expect.objectContaining({
+        table: "sms_outbound_log",
+        filters: expect.arrayContaining([expect.objectContaining({ or: expect.any(Array) })])
+      })
+    );
+    expect(boxed.messages.length).toBeGreaterThan(0);
+  });
+
+  it("filters box outbound by a before cursor and skips the keyset when there is none", async () => {
+    const phone = "+15551111111";
+    const c = chain();
+    c.limit.mockResolvedValue({ data: [], error: null });
+    vi.mocked(isVpsReadMode).mockResolvedValue(true);
+    vi.mocked(readMovedRows).mockResolvedValue([] as never);
+    await listMessagesForCustomerPage(
+      "biz",
+      phone,
+      { before: "2026-05-01T00:00:00.000Z" },
+      makeDb(c) as never
+    );
+    expect(readMovedRows).toHaveBeenCalledWith(
+      "biz",
+      expect.objectContaining({
+        filters: expect.arrayContaining([
+          expect.objectContaining({ column: "created_at", op: "lt" })
+        ])
+      })
+    );
+    vi.mocked(readMovedRows).mockClear();
+    await listMessagesForCustomerPage("biz", phone, { limit: 5 }, makeDb(c) as never);
+    const filters = vi.mocked(readMovedRows).mock.calls.at(-1)?.[1] as {
+      filters: Array<{ or?: unknown; column?: string }>;
+    };
+    expect(filters.filters.some((filter) => filter.or)).toBe(false);
+    expect(filters.filters.some((filter) => filter.column === "created_at")).toBe(false);
   });
 });
 

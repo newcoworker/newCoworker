@@ -1,6 +1,13 @@
 "use client";
 
-import { createContext, useContext, useState, type ReactNode } from "react";
+import {
+  createContext,
+  useContext,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode
+} from "react";
 import { useTranslations } from "next-intl";
 import { Card } from "@/components/ui/Card";
 import { ChatMarkdown, CHAT_TEXT_WRAP_CLASS } from "@/components/ui/ChatMarkdown";
@@ -9,6 +16,8 @@ import { LocalDateTime } from "@/components/dashboard/LocalDateTime";
 import { TrackedLinksPanel } from "@/components/dashboard/TrackedLinksPanel";
 import { smsSourceLabel } from "@/components/dashboard/sms-source-label";
 import { mergeSmsThreadServerPage } from "@/components/dashboard/sms-thread-history-merge";
+import { InfiniteScrollFooter } from "@/components/dashboard/InfiniteScrollFooter";
+import { encodeKeysetCursor } from "@/lib/dashboard/keyset";
 import type { SmsLinkView } from "@/lib/db/sms-links";
 
 export type SmsThreadBubble = {
@@ -62,7 +71,6 @@ export function SmsThreadHistory({
   initialHasMore: boolean;
   children: ReactNode;
 }) {
-  const t = useTranslations("dashboard.pages");
   const [messages, setMessages] = useState(initialMessages);
   const [hasMore, setHasMore] = useState(initialHasMore);
   const [seenPage, setSeenPage] = useState(initialMessages);
@@ -90,7 +98,7 @@ export function SmsThreadHistory({
     try {
       const params = new URLSearchParams({
         businessId,
-        before: oldest.timestamp
+        cursor: encodeKeysetCursor(oldest.timestamp, oldest.id)
       });
       const res = await fetch(
         `/api/dashboard/messages/${encodeURIComponent(customerE164)}?${params.toString()}`
@@ -100,7 +108,7 @@ export function SmsThreadHistory({
         data?: { messages?: SmsThreadBubble[]; hasMore?: boolean };
       };
       if (!res.ok || !json.ok || !json.data?.messages) {
-        setError(t("smsThreadLoadEarlierFailed"));
+        setError("load");
         return;
       }
       const older = json.data.messages;
@@ -111,7 +119,7 @@ export function SmsThreadHistory({
       });
       setHasMore(json.data.hasMore === true);
     } catch {
-      setError(t("smsThreadLoadEarlierFailed"));
+      setError("load");
     } finally {
       setLoading(false);
     }
@@ -147,28 +155,34 @@ export function SmsThreadBubbles({
   inboundLabel: string;
   linksByLogId: Record<string, SmsLinkView[]>;
 }) {
-  const t = useTranslations("dashboard.pages");
   const { messages, hasMore, loading, error, loadEarlier } = useHistory();
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const prev = useRef({ height: 0, count: messages.length, scrollTop: 0 });
+  useLayoutEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const grew = messages.length > prev.current.count;
+    if (grew && prev.current.height > 0 && prev.current.scrollTop < 80) {
+      el.scrollTop += el.scrollHeight - prev.current.height;
+    }
+    prev.current = { height: el.scrollHeight, count: messages.length, scrollTop: el.scrollTop };
+  }, [messages]);
   return (
     <Card padding="md">
       <ConversationScroll
         maxHeightClass="max-h-[60vh]"
         anchorBottom
         className="pr-1"
+        viewportRef={viewportRef}
       >
-        {hasMore ? (
-          <div className="mb-4 flex flex-col items-center gap-1">
-            <button
-              type="button"
-              onClick={loadEarlier}
-              disabled={loading}
-              className="text-xs text-signal-teal hover:underline disabled:opacity-60"
-            >
-              {loading ? t("smsThreadLoadingEarlier") : t("smsThreadLoadEarlier")}
-            </button>
-            {error ? <p className="text-[10px] text-amber-200/80">{error}</p> : null}
-          </div>
-        ) : null}
+        <InfiniteScrollFooter
+          placement="start"
+          hasMore={hasMore}
+          loading={loading}
+          error={error ? "load" : null}
+          onLoadMore={loadEarlier}
+          rootRef={viewportRef}
+        />
         <ul className="space-y-4">
           {messages.map((m) => {
             const isInbound = m.direction === "inbound";

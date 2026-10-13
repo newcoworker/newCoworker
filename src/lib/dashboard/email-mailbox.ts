@@ -151,3 +151,20 @@ export function mailboxSources(mailbox: string): EmailLogSource[] | null {
   if (!mailbox) return null;
   return mailbox === AI_MAILBOX_KEY ? AI_MAILBOX_SOURCES : CONNECTED_MAILBOX_SOURCES;
 }
+
+/**
+ * Address to pin a paged fetch to when several connected mailboxes share the
+ * connected-source set. Null means the source filter is enough (all mailboxes,
+ * the AI mailbox, or the only connected mailbox). "" means the chip was
+ * selected but its address is unknown, so the fetch must match nothing rather
+ * than every connected mailbox.
+ */
+export function connectedMailboxAddress(
+  mailbox: string,
+  options: readonly MailboxOption[]
+): string | null {
+  if (!mailbox || mailbox === AI_MAILBOX_KEY) return null;
+  const connected = options.filter((option) => option.id !== AI_MAILBOX_KEY);
+  if (connected.length < 2) return null;
+  return options.find((option) => option.id === mailbox)?.email ?? "";
+}

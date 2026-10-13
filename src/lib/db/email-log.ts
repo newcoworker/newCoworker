@@ -21,6 +21,17 @@ import { escapeLikeLiteral, isVpsReadMode, readMovedRows } from "@/lib/residency
 import type { DataApiFilter } from "@/lib/residency/contract";
 import type { EmailDeliveryStatus } from "@/lib/email/delivery";
 import { softDeleteContentRows } from "@/lib/residency/row-delete";
+import {
+  DASHBOARD_PAGE_SIZE,
+  decodeKeysetCursor,
+  ilikeOrFilter,
+  keysetOrFilter,
+  quoteFilterLiteral,
+  readNullsLastPage,
+  sliceKeysetPage,
+  type KeysetCursor,
+  type SortDir
+} from "@/lib/dashboard/keyset";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -291,7 +302,7 @@ export async function listEmailLog(
   if (options.folder) q = q.eq("folder", options.folder);
   if (options.sources?.length) q = q.in("source", options.sources);
   if (options.excludeSources?.length) {
-    // `source` is NOT NULL, so PostgREST's NOT-IN excluding NULLs (which the
+    // `source` is NOT NULL, so a NOT-IN that excludes NULLs (which the
     // box mirrors deliberately) cannot drop rows here.
     q = q.not("source", "in", `(${options.excludeSources.join(",")})`);
   }
@@ -299,6 +310,283 @@ export async function listEmailLog(
   const { data, error } = await q.order("created_at", { ascending: false }).limit(limit);
   if (error) throw new Error(`listEmailLog: ${error.message}`);
   return ((data as EmailLogRow[] | null) ?? []).map(normalizeEmailLogRow);
+}
+
+export type EmailLogSort = "created_at" | "subject" | "importance";
+
+export type EmailLogPage = {
+  rows: EmailLogRow[];
+  nextCursor: string | null;
+};
+
+export type ListEmailLogPageOptions = ListEmailLogFilters & {
+  cursor?: string | null;
+  query?: string | null;
+  sort?: EmailLogSort;
+  dir?: SortDir;
+  /**
+   * Connected mailbox address. An empty string means the chip was selected
+   * but the address is unknown and more than one mailbox is connected, so
+   * the page must not widen to every connected mailbox.
+   */
+  ourAddress?: string | null;
+};
+
+const EMAIL_SEARCH_COLUMNS = ["subject", "from_email", "to_email", "body_preview"] as const;
+const NO_MAILBOX_MATCH_ID = "00000000-0000-0000-0000-000000000000";
+
+type EmailQuery = {
+  eq: (column: string, value: unknown) => EmailQuery;
+  is: (column: string, value: null) => EmailQuery;
+  not: (column: string, op: string, value: unknown) => EmailQuery;
+  neq: (column: string, value: string) => EmailQuery;
+  in: (column: string, value: readonly string[]) => EmailQuery;
+  contains: (column: string, value: string[]) => EmailQuery;
+  or: (filters: string) => EmailQuery;
+  order: (column: string, options: { ascending: boolean }) => EmailQuery;
+  limit: (count: number) => PromiseLike<{ data: unknown; error: { message: string } | null }>;
+};
+
+function emailKeysetFilter(column: string, cursor: KeysetCursor, dir: SortDir): string {
+  if (column === "importance" && /^-?\d+(?:\.\d+)?$/.test(cursor.at)) {
+    const op = dir === "desc" ? "lt" : "gt";
+    const id = quoteFilterLiteral(cursor.id);
+    return `importance.${op}.${cursor.at},and(importance.eq.${cursor.at},id.${op}.${id})`;
+  }
+  return keysetOrFilter(column, cursor, dir);
+}
+
+function applyCentralEmailFilters(q: EmailQuery, options: ListEmailLogFilters): EmailQuery {
+  let next = q;
+  if (options.inbox === true) {
+    next = next.eq("direction", "inbound").is("archived_at", null).is("folder", null);
+  } else if (options.direction) {
+    next = next.eq("direction", options.direction);
+  }
+  if (options.inbox === false) next = next.not("archived_at", "is", null);
+  if (options.unreadOnly) next = next.eq("is_read", false);
+  if (options.folder) next = next.eq("folder", options.folder);
+  if (options.sources?.length) next = next.in("source", options.sources);
+  if (options.excludeSources?.length) {
+    next = next.not("source", "in", `(${options.excludeSources.join(",")})`);
+  }
+  if (options.label) next = next.contains("labels", [options.label]);
+  return next;
+}
+
+function emailBoxFilters(businessId: string, options: ListEmailLogFilters): DataApiFilter[] {
+  const filters: DataApiFilter[] = [
+    { column: "business_id", op: "eq", value: businessId },
+    { column: "deleted_at", op: "is", value: null }
+  ];
+  if (options.inbox === true) {
+    filters.push({ column: "direction", op: "eq", value: "inbound" });
+    filters.push({ column: "archived_at", op: "is", value: null });
+    filters.push({ column: "folder", op: "is", value: null });
+  } else if (options.direction) {
+    filters.push({ column: "direction", op: "eq", value: options.direction });
+  }
+  if (options.inbox === false) {
+    filters.push({ column: "archived_at", op: "is", value: null, negate: true });
+  }
+  if (options.unreadOnly) filters.push({ column: "is_read", op: "eq", value: false });
+  if (options.folder) filters.push({ column: "folder", op: "eq", value: options.folder });
+  if (options.sources?.length) {
+    filters.push({ column: "source", op: "in", value: options.sources });
+  }
+  if (options.excludeSources?.length) {
+    filters.push({
+      column: "source",
+      op: "in",
+      value: options.excludeSources,
+      negate: true
+    });
+  }
+  if (options.label) filters.push({ column: "labels", op: "contains", value: [options.label] });
+  return filters;
+}
+
+function pushEmailSearch(filters: DataApiFilter[], options: ListEmailLogPageOptions): void {
+  const query = options.query?.trim() ?? "";
+  if (query) {
+    const pattern = `%${escapeLikeLiteral(query)}%`;
+    filters.push({
+      or: EMAIL_SEARCH_COLUMNS.map((column) => [{ column, op: "ilike" as const, value: pattern }])
+    });
+  }
+  if (options.ourAddress === "") {
+    filters.push({ column: "id", op: "eq", value: NO_MAILBOX_MATCH_ID });
+  } else if (options.ourAddress) {
+    const pattern = `%${escapeLikeLiteral(options.ourAddress)}%`;
+    filters.push({
+      or: (["from_email", "to_email"] as const).map((column) => [
+        { column, op: "ilike" as const, value: pattern }
+      ])
+    });
+  }
+}
+
+/**
+ * One page of the Emails list. Search and sort run here, across the whole
+ * log, not over whatever the browser has already loaded.
+ *
+ * `created_at` is never null. Subject and importance sort nulls (and blank
+ * subjects) last, in either direction, matching the list the page used to
+ * sort in the browser.
+ */
+export async function listEmailLogPage(
+  businessId: string,
+  options: ListEmailLogPageOptions = {},
+  client?: SupabaseClient
+): Promise<EmailLogPage> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const raw = options.limit;
+  const limit = Math.max(
+    1,
+    Math.min(
+      typeof raw === "number" && Number.isFinite(raw) ? raw : DASHBOARD_PAGE_SIZE,
+      100
+    )
+  );
+  const sort: EmailLogSort = options.sort ?? "created_at";
+  const dir: SortDir = options.dir ?? "desc";
+  const ascending = dir === "asc";
+  const cursor = decodeKeysetCursor(options.cursor);
+  const vpsReadMode = await isVpsReadMode(businessId, db);
+  if (vpsReadMode) {
+    const filters = emailBoxFilters(businessId, options);
+    pushEmailSearch(filters, options);
+    const read = async (phaseCursor: KeysetCursor | null, count: number, nulls: boolean) => {
+      const pageFilters = [...filters];
+      if (sort !== "created_at") {
+        if (nulls) {
+          pageFilters.push(
+            sort === "subject"
+              ? {
+                  or: [
+                    [{ column: "subject", op: "is", value: null }],
+                    [{ column: "subject", op: "eq", value: "" }]
+                  ]
+                }
+              : { column: sort, op: "is", value: null }
+          );
+        } else if (sort === "subject") {
+          pageFilters.push({ column: "subject", op: "is", value: null, negate: true });
+          pageFilters.push({ column: "subject", op: "eq", value: "", negate: true });
+        } else {
+          pageFilters.push({ column: sort, op: "is", value: null, negate: true });
+        }
+      }
+      if (nulls && phaseCursor) {
+        pageFilters.push({ column: "id", op: "gt", value: phaseCursor.id });
+      } else if (phaseCursor) {
+        const op = ascending ? "gt" : "lt";
+        const at =
+          sort === "importance" && /^-?\d+(?:\.\d+)?$/.test(phaseCursor.at)
+            ? Number(phaseCursor.at)
+            : phaseCursor.at;
+        pageFilters.push({
+          or: [
+            [{ column: sort, op, value: at }],
+            [
+              { column: sort, op: "eq", value: at },
+              { column: "id", op, value: phaseCursor.id }
+            ]
+          ]
+        });
+      }
+      const rows = await readMovedRows<EmailLogRow>(businessId, {
+        table: "email_log",
+        columns: EMAIL_LOG_BOX_COLUMNS,
+        filters: pageFilters,
+        order: nulls
+          ? [{ column: "id", ascending: true }]
+          : [
+              { column: sort, ascending },
+              { column: "id", ascending }
+            ],
+        limit: count
+      });
+      return rows.map(normalizeEmailLogRow);
+    };
+    if (sort === "created_at") {
+      if (cursor?.at === "") return { rows: [], nextCursor: null };
+      return sliceKeysetPage(await read(cursor, limit + 1, false), limit, (row) => ({
+        at: row.created_at,
+        id: row.id
+      }));
+    }
+    return readNullsLastPage({
+      limit,
+      cursor: options.cursor,
+      readValues: (phaseCursor, count) => read(phaseCursor, count, false),
+      readNulls: (afterId, count) =>
+        read(afterId ? { at: "", id: afterId } : null, count, true),
+      cursorOf: (row) => ({
+        at: sort === "subject" ? row.subject || "" : row.importance == null ? "" : String(row.importance),
+        id: row.id
+      })
+    });
+  }
+
+  const base = () =>
+    applyCentralEmailFilters(
+      db.from("email_log").select(EMAIL_LOG_SELECT).eq("business_id", businessId).is("deleted_at", null) as unknown as EmailQuery,
+      options
+    );
+  const searched = (q: EmailQuery) => {
+    let next = q;
+    const search = ilikeOrFilter(EMAIL_SEARCH_COLUMNS, options.query);
+    if (search) next = next.or(search);
+    if (options.ourAddress === "") next = next.eq("id", NO_MAILBOX_MATCH_ID);
+    else if (options.ourAddress) {
+      next = next.or(ilikeOrFilter(["from_email", "to_email"], options.ourAddress) as string);
+    }
+    return next;
+  };
+  const finish = async (q: EmailQuery) => {
+    const { data, error } = await q
+      .order(sort, { ascending })
+      .order("id", { ascending })
+      .limit(limit + 1);
+    if (error) throw new Error(`listEmailLogPage: ${error.message}`);
+    return ((data as EmailLogRow[] | null) ?? []).map(normalizeEmailLogRow);
+  };
+  if (sort === "created_at") {
+    if (cursor?.at === "") return { rows: [], nextCursor: null };
+    let q = searched(base());
+    if (cursor) q = q.or(emailKeysetFilter("created_at", cursor, dir));
+    return sliceKeysetPage(await finish(q), limit, (row) => ({ at: row.created_at, id: row.id }));
+  }
+  return readNullsLastPage({
+    limit,
+    cursor: options.cursor,
+    readValues: async (phaseCursor, count) => {
+      let q = searched(base());
+      q = sort === "subject" ? q.not("subject", "is", null).neq("subject", "") : q.not(sort, "is", null);
+      if (phaseCursor) q = q.or(emailKeysetFilter(sort, phaseCursor, dir));
+      const { data, error } = await q.order(sort, { ascending }).order("id", { ascending }).limit(count);
+      if (error) throw new Error(`listEmailLogPage: ${error.message}`);
+      return ((data as EmailLogRow[] | null) ?? []).map(normalizeEmailLogRow);
+    },
+    readNulls: async (afterId, count) => {
+      let q = searched(base());
+      q =
+        sort === "subject"
+          ? q.or('subject.is.null,subject.eq.""')
+          : q.is(sort, null);
+      if (afterId) q = q.or(`id.gt.${quoteFilterLiteral(afterId)}`);
+      // The null tail is ordered by id alone. The sort column is null, so
+      // ordering by it would not distinguish the rows.
+      const { data, error } = await q.order("id", { ascending: true }).limit(count);
+      if (error) throw new Error(`listEmailLogPage: ${error.message}`);
+      return ((data as EmailLogRow[] | null) ?? []).map(normalizeEmailLogRow);
+    },
+    cursorOf: (row) => ({
+      at: sort === "subject" ? row.subject || "" : row.importance == null ? "" : String(row.importance),
+      id: row.id
+    })
+  });
 }
 
 /**
@@ -402,7 +690,7 @@ export async function getEmailLogRow(
  *
  * Matching is case-insensitive. The address is wrapped as an anchored,
  * literal `ilike` value, `%`/`_` (legal in local-parts like `joe_smith`) are
- * escaped so they don't act as wildcards, and the PostgREST double-quote +
+ * escaped so they don't act as wildcards, and the double-quote +
  * backslash dance mirrors listCustomerMemories so reserved chars (`.`, `,`)
  * inside the address can't split the filter string.
  */
@@ -449,7 +737,7 @@ export async function listEmailLogForAddress(
       ]
     });
     // Belt-and-braces exact match (case-insensitive): the escaped ILIKE is
-    // already literal under PostgreSQL's default backslash escape, but the
+    // already literal under the database's default backslash escape, but the
     // rollup must never show someone else's mail if a server setting ever
     // changes LIKE escape semantics, mirror findCustomerByEmail's JS
     // re-check.
@@ -460,8 +748,8 @@ export async function listEmailLogForAddress(
   }
   // See listCustomerMemories for the full rationale on this two-step escape.
   const escapedForLike = normalized.replace(/[%_]/g, (m) => `\\${m}`);
-  const escapedForPostgrest = escapedForLike.replace(/["\\]/g, "\\$&");
-  const pattern = `"${escapedForPostgrest}"`;
+  const escapedForFilter = escapedForLike.replace(/["\\]/g, "\\$&");
+  const pattern = `"${escapedForFilter}"`;
   const { data, error } = await db
     .from("email_log")
     .select(EMAIL_LOG_SELECT)
@@ -984,7 +1272,7 @@ export async function setEmailLogImportance(
     .eq("business_id", businessId)
     .is("deleted_at", null);
   q = emailLogId ? q.eq("id", emailLogId) : q.eq("provider_message_id", providerMessageId!);
-  // .select() so a write matching ZERO rows is visible: PostgREST reports no
+  // .select() so a write matching ZERO rows is visible: the client reports no
   // error for an update that matched nothing, and a silent miss here would
   // read as "scored" while the Emails page shows a blank forever.
   const { data, error } = await q.select("id");

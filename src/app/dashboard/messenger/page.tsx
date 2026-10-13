@@ -15,8 +15,9 @@ import { resolveActiveBusinessId } from "@/lib/dashboard/active-business";
 import { getAuthUser } from "@/lib/auth";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { Card } from "@/components/ui/Card";
-import { LocalDateTime } from "@/components/dashboard/LocalDateTime";
-import { listMessengerConversationsForBusiness } from "@/lib/messenger/db";
+import { listMessengerConversationPage } from "@/lib/messenger/db";
+import { ChannelIndexList } from "@/components/dashboard/ChannelIndexList";
+import { messengerIndexRow } from "@/components/dashboard/channel-index-rows";
 import { getPublicMetaConnection } from "@/lib/db/meta-connections";
 import { messengerAllowedForTier } from "@/lib/messenger/tier-gate";
 
@@ -92,9 +93,7 @@ export default async function DashboardMessengerPage() {
     );
   }
 
-  const conversations = await listMessengerConversationsForBusiness(business.id, {
-    limit: 50
-  });
+  const conversations = await listMessengerConversationPage(business.id);
   const aiAllowed = messengerAllowedForTier(
     (business as { tier?: string | null }).tier
   );
@@ -122,56 +121,24 @@ export default async function DashboardMessengerPage() {
         </Card>
       ) : null}
 
-      {conversations.length === 0 ? (
-        <Card>
-          <div className="text-center py-8">
-            <p className="text-parchment/60">No conversations yet.</p>
-            <p className="text-xs text-parchment/40 mt-2">
-              {aiAllowed
-                ? "When someone messages your Facebook Page (or Instagram account), the conversation appears here and your coworker replies automatically."
-                : "When someone messages your Facebook Page (or Instagram account), the conversation appears here so you can reply. Automatic coworker replies need Standard or Enterprise."}
-            </p>
-          </div>
-        </Card>
-      ) : (
-        <Card>
-          <ul className="divide-y divide-parchment/10">
-            {conversations.map((c) => {
-              const who = c.display_name || c.contact_phone || `Lead ${c.psid.slice(-6)}`;
-              return (
-                <li key={c.id}>
-                  <a
-                    href={`/dashboard/messenger/${c.id}`}
-                    className="flex items-center justify-between gap-4 py-3 px-1 hover:bg-parchment/5 rounded-lg transition-colors"
-                  >
-                    <div className="min-w-0">
-                      <p className="text-sm text-parchment truncate">{who}</p>
-                      <p className="text-xs text-parchment/40 truncate">
-                        {c.platform === "instagram"
-                          ? "Instagram"
-                          : c.platform === "whatsapp"
-                            ? "WhatsApp"
-                            : "Messenger"}
-                        {c.contact_phone && c.contact_phone !== who
-                          ? ` · ${c.contact_phone}`
-                          : ""}
-                      </p>
-                    </div>
-                    <div className="text-right shrink-0">
-                      <p className="text-xs text-parchment/60">
-                        {c.message_count} message{c.message_count === 1 ? "" : "s"}
-                      </p>
-                      <p className="text-xs text-parchment/40">
-                        <LocalDateTime iso={c.last_user_message_at} style="list" />
-                      </p>
-                    </div>
-                  </a>
-                </li>
-              );
-            })}
-          </ul>
-        </Card>
-      )}
+      <ChannelIndexList
+        businessId={business.id}
+        rows={conversations.rows.map(messengerIndexRow)}
+        initialCursor={conversations.nextCursor}
+        hrefFor={(id) => `/dashboard/messenger/${id}`}
+        endpoint="messenger"
+        emptyTitle="No conversations yet."
+        emptyDetail={
+          aiAllowed
+            ? "When someone messages your Facebook Page (or Instagram account), the conversation appears here and your coworker replies automatically."
+            : "When someone messages your Facebook Page (or Instagram account), the conversation appears here so you can reply. Automatic coworker replies need Standard or Enterprise."
+        }
+        labels={{
+          loading: t("listLoadingMore"),
+          failed: t("listLoadFailed"),
+          end: t("listEnd")
+        }}
+      />
     </div>
   );
 }

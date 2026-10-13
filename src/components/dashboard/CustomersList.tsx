@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useTranslations } from "next-intl";
@@ -9,9 +9,9 @@ import { LocalDateTime } from "@/components/dashboard/LocalDateTime";
 import { SortControl, type SortOption } from "@/components/dashboard/SortControl";
 import { SearchControl } from "@/components/dashboard/SearchControl";
 import { ConversationScroll } from "@/components/dashboard/ConversationScroll";
-import { sortRows } from "@/lib/dashboard/sort";
 import { usePersistentSort } from "@/components/dashboard/usePersistentSort";
-import { matchesQuery } from "@/lib/dashboard/search";
+import { InfiniteScrollFooter } from "@/components/dashboard/InfiniteScrollFooter";
+import { fetchDashboardData, useInfinitePage } from "@/components/dashboard/useInfinitePage";
 import { contactChannelLabel } from "@/lib/customer-memory/channel-label";
 import {
   describeSegmentFilters,
@@ -70,14 +70,6 @@ const TYPE_BADGE_CLASS: Record<string, string> = {
   other: "text-parchment/60 bg-parchment/10"
 };
 
-function sortValue(row: CustomerListRow, field: string): string | number | null | undefined {
-  if (field === "name") return row.name;
-  if (field === "type") return row.type;
-  if (field === "createdAt") return row.createdAt;
-  if (field === "updatedAt") return row.updatedAt;
-  return row.lastInteractionAt;
-}
-
 /** The activity choices the Smart List creator offers. */
 type ActivityChoice = "any" | "within" | "overdue" | "never";
 
@@ -128,7 +120,10 @@ export function CustomersList({
   canManageSegments = false,
   clipped = false,
   implicitOwner = null,
-  canClaim = false
+  canClaim = false,
+  initialCursor = null,
+  segmentCounts = null,
+  directoryTags = []
 }: {
   rows: CustomerListRow[];
   businessId?: string;
@@ -152,6 +147,11 @@ export function CustomersList({
    * only 403.
    */
   canClaim?: boolean;
+  initialCursor?: string | null;
+  /** Whole-directory Smart List counts from the first page. */
+  segmentCounts?: Record<string, number> | null;
+  /** Every tag in the directory, not just the tags on the loaded page. */
+  directoryTags?: string[];
 }) {
   const tBulk = useTranslations("dashboard.bulk");
   const tClaim = useTranslations("dashboard.leadClaim");
@@ -168,9 +168,9 @@ export function CustomersList({
   const [query, setQuery] = useState("");
   const [tagFilter, setTagFilter] = useState("");
   const [ownerFilter, setOwnerFilter] = useState("");
-  const t = useTranslations("dashboard.segments.actions");
-  const [segments, setSegments] = useState<ContactSegment[]>(initialSegments);
   const [selectedSegmentId, setSelectedSegmentId] = useState<string | null>(null);
+  const [segments, setSegments] = useState<ContactSegment[]>(initialSegments);
+  const t = useTranslations("dashboard.segments.actions");
   const [segmentError, setSegmentError] = useState<string | null>(null);
   const [segmentBusy, setSegmentBusy] = useState(false);
   /** Unsaved nightly-action edits, keyed to the segment they belong to. */
@@ -200,6 +200,49 @@ export function CustomersList({
   const [bulkRemoveTag, setBulkRemoveTag] = useState("");
   const [bulkOwnerId, setBulkOwnerId] = useState("");
   const [bulkBusy, setBulkBusy] = useState(false);
+  const filterRef = useRef({
+    tag: "",
+    owner: "",
+    segmentId: null as string | null,
+    segments: initialSegments
+  });
+  filterRef.current = {
+    tag: tagFilter,
+    owner: ownerFilter,
+    segmentId: selectedSegmentId,
+    segments
+  };
+  const page = useInfinitePage<CustomerListRow>({
+    initialRows: rows,
+    initialCursor,
+    serverKey: "lastInteractionAt|desc|||",
+    sortField: sort.field,
+    sortDir: sort.dir,
+    query,
+    resetKey: `${tagFilter}|${ownerFilter}|${selectedSegmentId ?? ""}`,
+    idOf: (row) => row.e164,
+    load: async ({ cursor, sortField, sortDir, query: q }) => {
+      if (!businessId) return { rows, nextCursor: initialCursor };
+      const current = filterRef.current;
+      const segment = current.segments.find((item) => item.id === current.segmentId) ?? null;
+      const params = new URLSearchParams({
+        businessId,
+        paged: "1",
+        sort: sortField,
+        dir: sortDir
+      });
+      if (cursor) params.set("cursor", cursor);
+      if (q.trim()) params.set("q", q.trim());
+      if (current.tag) params.set("tag", current.tag);
+      if (current.owner) params.set("owner", current.owner);
+      if (segment) params.set("segment", JSON.stringify(segment.filters));
+      const data = await fetchDashboardData<{
+        rows: CustomerListRow[];
+        nextCursor: string | null;
+      }>(`/api/dashboard/customers?${params.toString()}`);
+      return { rows: data.rows, nextCursor: data.nextCursor };
+    }
+  });
   const [bulkOutcome, setBulkOutcome] = useState<null | {
     updated: number;
     failed: number;
@@ -313,12 +356,12 @@ export function CustomersList({
 
   // Filter option lists come from the loaded rows themselves, so they always
   // reflect labels/owners that actually exist (case-insensitive tag identity).
-  const allTags = Array.from(
-    new Map(rows.flatMap((r) => r.tags).map((t) => [t.toLowerCase(), t])).values()
-  ).sort((a, b) => a.localeCompare(b));
-  const allOwners = Array.from(
-    new Set(rows.map((r) => r.ownerName).filter((n): n is string => Boolean(n)))
-  ).sort((a, b) => a.localeCompare(b));
+  const allTags =
+    directoryTags.length > 0
+      ? directoryTags
+      : Array.from(
+          new Map(page.rows.flatMap((r) => r.tags).map((tag) => [tag.toLowerCase(), tag])).values()
+        ).sort((a, b) => a.localeCompare(b));
 
   const selectedSegment = segments.find((s) => s.id === selectedSegmentId) ?? null;
   // The nightly-action draft: unsaved edits for the selected segment, else
@@ -372,27 +415,23 @@ export function CustomersList({
     }
   };
 
-  const nowMs = Date.now();
   const segmentCount = (s: ContactSegment) =>
-    rows.filter((r) => matchesSegment(r, s.filters, nowMs)).length;
+    segmentCounts && s.id in segmentCounts
+      ? segmentCounts[s.id]!
+      : page.rows.filter((r) => matchesSegment(r, s.filters, Date.now())).length;
 
-  const filtered = rows.filter(
-    (r) =>
-      (!selectedSegment || matchesSegment(r, selectedSegment.filters, nowMs)) &&
-      matchesQuery(query, [r.name, r.label, r.e164, r.type, r.summary, r.tags.join(" ")]) &&
-      (!tagFilter || r.tags.some((t) => t.toLowerCase() === tagFilter.toLowerCase())) &&
-      (!ownerFilter || r.ownerName === ownerFilter)
-  );
-  const sorted = sortRows(filtered, (r) => sortValue(r, sort.field), sort.dir);
+  // Search, sort, tag, owner, and the selected Smart List are applied in
+  // SQL. `page.rows` is that page, not a browser filter of a cap.
+  const sorted = page.rows;
 
   // Bulk selection needs a businessId to post against; the customers page
   // always passes one, so this only hides the checkboxes on a mount that
   // could not act on them anyway.
   const bulkEnabled = Boolean(businessId);
-  const selectedRows = rows.filter((r) => selectedKeys.has(r.e164));
+  const selectedRows = page.rows.filter((r) => selectedKeys.has(r.e164));
   const selectedCount = selectedRows.length;
   const allVisibleSelected = sorted.length > 0 && sorted.every((r) => selectedKeys.has(r.e164));
-  const nameByKey = new Map(rows.map((r) => [r.e164, r.name]));
+  const nameByKey = new Map(page.rows.map((r) => [r.e164, r.name]));
   // The remove-tag picker offers only tags that actually exist on the
   // selected rows (case-insensitive identity, first spelling wins).
   const selectedRowTags = Array.from(
@@ -787,7 +826,7 @@ export function CustomersList({
               ))}
             </select>
           )}
-          {allOwners.length > 0 && (
+          {owners.length > 0 && (
             <select
               className="rounded-md border border-parchment/15 bg-deep-ink/40 px-2 py-1.5 text-xs text-parchment"
               value={ownerFilter}
@@ -795,9 +834,9 @@ export function CustomersList({
               aria-label="Filter by owning employee"
             >
               <option value="">Owned by anyone</option>
-              {allOwners.map((n) => (
-                <option key={n} value={n}>
-                  Owned by {n}
+              {owners.map((owner) => (
+                <option key={owner.id} value={owner.id}>
+                  Owned by {owner.name}
                 </option>
               ))}
             </select>
@@ -1097,6 +1136,12 @@ export function CustomersList({
             );
           })}
         </ul>
+        <InfiniteScrollFooter
+          hasMore={page.hasMore}
+          loading={page.loading}
+          error={page.error}
+          onLoadMore={page.loadMore}
+        />
         </ConversationScroll>
       </Card>
         </>

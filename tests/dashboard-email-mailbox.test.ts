@@ -3,6 +3,7 @@ import {
   AI_MAILBOX_KEY,
   AI_MAILBOX_SOURCES,
   CONNECTED_MAILBOX_SOURCES,
+  connectedMailboxAddress,
   mailboxOptionsFromSendFrom,
   mailboxSources,
   parseMailboxFilter,
@@ -170,5 +171,24 @@ describe("email-mailbox", () => {
     expect(mailboxSources("")).toBeNull();
     expect(mailboxSources(AI_MAILBOX_KEY)).toEqual(AI_MAILBOX_SOURCES);
     expect(mailboxSources("conn-1")).toEqual(CONNECTED_MAILBOX_SOURCES);
+  });
+
+  it("pins an address only when several connected mailboxes share a source set", () => {
+    const one = mailboxOptionsFromSendFrom(SEND_FROM);
+    expect(connectedMailboxAddress("", one)).toBeNull();
+    expect(connectedMailboxAddress(AI_MAILBOX_KEY, one)).toBeNull();
+    expect(connectedMailboxAddress("conn-1", one)).toBeNull();
+    const two = [
+      ...one,
+      { id: "conn-2", label: "other@example.com", email: "other@example.com" }
+    ];
+    expect(connectedMailboxAddress("conn-1", two)).toBe("amy@amylaidlaw.com");
+    expect(connectedMailboxAddress("conn-2", two)).toBe("other@example.com");
+    expect(
+      connectedMailboxAddress("conn-3", [
+        ...two,
+        { id: "conn-3", label: "No address", email: null }
+      ])
+    ).toBe("");
   });
 });

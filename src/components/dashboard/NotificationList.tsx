@@ -1,6 +1,8 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { InfiniteScrollFooter } from "@/components/dashboard/InfiniteScrollFooter";
+import { fetchDashboardData } from "@/components/dashboard/useInfinitePage";
 import Link from "next/link";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
@@ -15,6 +17,7 @@ import {
 type Props = {
   businessId: string;
   initial: NotificationRow[];
+  initialCursor?: string | null;
   /**
    * Deep-link target from the activity feeds: the coworker_logs id the
    * alert was dispatched from (every dispatched notification carries it as
@@ -109,8 +112,16 @@ function describeReason(payload: Record<string, unknown>): string | null {
   }
 }
 
-export function NotificationList({ businessId, initial, highlightLogId }: Props) {
+export function NotificationList({
+  businessId,
+  initial,
+  highlightLogId,
+  initialCursor = null
+}: Props) {
   const [items, setItems] = useState<NotificationRow[]>(initial);
+  const [cursor, setCursor] = useState<string | null>(initialCursor);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [moreError, setMoreError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // A ?logId= deep link opens directly on the matching alert. One dispatch
@@ -138,6 +149,37 @@ export function NotificationList({ businessId, initial, highlightLogId }: Props)
   }, []);
 
   const unreadCount = items.filter((it) => !it.read_at).length;
+
+  async function loadMore() {
+    if (!cursor || loadingMore) return;
+    setLoadingMore(true);
+    setMoreError(null);
+    try {
+      const params = new URLSearchParams({
+        businessId,
+        resource: "notifications",
+        cursor
+      });
+      const data = await fetchDashboardData<{
+        rows: NotificationRow[];
+        nextCursor: string | null;
+      }>(`/api/dashboard/lists?${params.toString()}`);
+      setItems((prev) => {
+        const seen = new Set(prev.map((row) => row.id));
+        const fresh = data.rows.filter((row) => !seen.has(row.id));
+        if (fresh.length === 0) {
+          setCursor(null);
+          return prev;
+        }
+        return [...prev, ...fresh];
+      });
+      setCursor(data.rows.length === 0 ? null : data.nextCursor);
+    } catch {
+      setMoreError("load");
+    } finally {
+      setLoadingMore(false);
+    }
+  }
 
   async function markAll() {
     setBusy(true);
@@ -360,6 +402,12 @@ export function NotificationList({ businessId, initial, highlightLogId }: Props)
           );
         })}
       </ul>
+      <InfiniteScrollFooter
+        hasMore={cursor !== null}
+        loading={loadingMore}
+        error={moreError}
+        onLoadMore={() => void loadMore()}
+      />
       </ConversationScroll>
       {error && <p className="text-xs text-spark-orange">{error}</p>}
     </div>

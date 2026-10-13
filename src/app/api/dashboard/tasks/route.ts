@@ -23,6 +23,7 @@
  * acts on.
  */
 import { z } from "zod";
+import { DASHBOARD_PAGE_SIZE, decodeKeysetCursor, encodeKeysetCursor } from "@/lib/dashboard/keyset";
 import { getAuthUser, requireBusinessRole } from "@/lib/auth";
 import { errorResponse, handleRouteError, successResponse } from "@/lib/api-response";
 import { rateLimit } from "@/lib/rate-limit";
@@ -66,20 +67,12 @@ const READ_RATE = { interval: 60 * 1000, maxRequests: 30 };
 
 const querySchema = z.object({
   businessId: z.string().uuid(),
-  scope: z.enum(["mine", "all", "unowned"]).default("all")
+  scope: z.enum(["mine", "all", "unowned"]).default("all"),
+  cursor: z.string().max(500).optional()
 });
 
-/**
- * Most leads one response carries; newest activity first.
- *
- * 60 was a Task Center "in motion" bound. The pipeline board reuses this
- * feed, so a tenant with hundreds of tagged leads (outreach, imports) only
- * saw the newest 60 and empty later columns. 1000 is the Data API's
- * single-page ceiling; past it the response sets `clipped` so the board can
- * say so instead of looking like a complete All-leads view.
- */
-export const MAX_TASKS = 1000;
-const MAX_RUNS = 200;
+/** Rows read per loop while collecting every lead. A short page ends the loop. */
+const TASK_SCAN_PAGE = 200;
 const REASONING_PER_TASK = 3;
 const ACTIVITY_PER_TASK = 3;
 /** Parallel lookups for per-lead reasoning, so 1000 cards do not open 1000 sockets. */
@@ -174,9 +167,10 @@ export async function GET(request: Request) {
     if (!user) return errorResponse("UNAUTHORIZED", "Authentication required");
 
     const url = new URL(request.url);
-    const { businessId, scope } = querySchema.parse({
+    const { businessId, scope, cursor: cursorRaw } = querySchema.parse({
       businessId: url.searchParams.get("businessId") ?? "",
-      scope: url.searchParams.get("scope") ?? "all"
+      scope: url.searchParams.get("scope") ?? "all",
+      cursor: url.searchParams.get("cursor") ?? undefined
     });
 
     if (!user.isAdmin) await requireBusinessRole(businessId, "view_dashboard");
@@ -201,17 +195,24 @@ export async function GET(request: Request) {
     const myEmployeeId = await resolveCallerEmployeeId(businessId, user.email, db);
 
     // 1) Leads in motion: non-terminal runs, newest activity first.
-    const { data: runData, error: runErr } = await db
-      .from("ai_flow_runs")
-      .select(
-        "id, flow_id, status, current_step, context, respond_by_at, earliest_claim_at, created_at, updated_at"
-      )
-      .eq("business_id", businessId)
-      .in("status", [...ACTIVE_RUN_STATUSES])
-      .order("updated_at", { ascending: false })
-      .limit(MAX_RUNS);
-    if (runErr) throw new Error(`tasks: runs: ${runErr.message}`);
-    const runs = (runData ?? []) as RunRow[];
+    // Walk every page. A fixed limit used to hide an older running workflow.
+    const runs: RunRow[] = [];
+    for (let offset = 0; offset < 5000; offset += TASK_SCAN_PAGE) {
+      const { data: runData, error: runErr } = await db
+        .from("ai_flow_runs")
+        .select(
+          "id, flow_id, status, current_step, context, respond_by_at, earliest_claim_at, created_at, updated_at"
+        )
+        .eq("business_id", businessId)
+        .in("status", [...ACTIVE_RUN_STATUSES])
+        .order("updated_at", { ascending: false })
+        .order("id", { ascending: false })
+        .range(offset, offset + TASK_SCAN_PAGE - 1);
+      if (runErr) throw new Error(`tasks: runs: ${runErr.message}`);
+      const batch = (runData ?? []) as RunRow[];
+      runs.push(...batch);
+      if (batch.length < TASK_SCAN_PAGE) break;
+    }
 
     // 2) Their flow definitions (names + step trees for the cursor mapping).
     const flowIds = [...new Set(runs.map((r) => r.flow_id))];
@@ -289,9 +290,9 @@ export async function GET(request: Request) {
     // (an owned lead older than the newest-N business-wide tagged contacts
     // would otherwise never reach the mine filter).
     const implicitOwner = await resolveImplicitContactOwner(businessId, db);
-    // Tagged contacts without an active run round out the board. Cap keeps
-    // the page bounded for tag-heavy tenants; a probe past the cap sets
-    // `clipped` so All leads never looks complete when it is not.
+    // Tagged contacts without an active run round out the board. Read every
+    // page so a later column is not missing the leads that sort after the
+    // first screen.
     const taggedOwner =
       scope === "mine" && myEmployeeId
         ? {
@@ -299,20 +300,18 @@ export async function GET(request: Request) {
             includeUnowned: implicitOwner?.id === myEmployeeId
           }
         : null;
-    const tagged = await listTaggedContacts<ContactRow>(lookup, {
-      columns: CONTACT_COLUMNS,
-      limit: MAX_TASKS,
-      owner: taggedOwner
-    });
+    const tagged: ContactRow[] = [];
     let taggedClipped = false;
-    if (tagged.length === MAX_TASKS) {
-      const extra = await listTaggedContacts<ContactRow>(lookup, {
+    for (let offset = 0; offset < 20000; offset += TASK_SCAN_PAGE) {
+      const batch = await listTaggedContacts<ContactRow>(lookup, {
         columns: CONTACT_COLUMNS,
-        limit: 1,
-        offset: MAX_TASKS,
+        limit: TASK_SCAN_PAGE,
+        offset,
         owner: taggedOwner
       });
-      taggedClipped = extra.length > 0;
+      tagged.push(...batch);
+      if (batch.length < TASK_SCAN_PAGE) break;
+      if (offset + TASK_SCAN_PAGE >= 20000) taggedClipped = true;
     }
     for (const c of tagged) {
       if (!contactsByPhone.has(c.customer_e164)) contactsByPhone.set(c.customer_e164, c);
@@ -552,18 +551,44 @@ export async function GET(request: Request) {
         : scope === "unowned"
           ? cards.filter((c) => c.ownerEmployeeId === null)
           : cards;
-    scoped.sort((a, b) => {
-      const aActive = a.runs.length > 0 ? 1 : 0;
-      const bActive = b.runs.length > 0 ? 1 : 0;
-      if (aActive !== bActive) return bActive - aActive;
-      return a.lastActivityAt < b.lastActivityAt ? 1 : -1;
-    });
+    const taskSortAt = (card: { runs: unknown[]; lastActivityAt: string }) =>
+      `${card.runs.length > 0 ? "1" : "0"}~${card.lastActivityAt}`;
+    const compareTasks = (
+      a: { runs: unknown[]; lastActivityAt: string; e164: string },
+      b: { runs: unknown[]; lastActivityAt: string; e164: string }
+    ) => {
+      const at = taskSortAt(a);
+      const bt = taskSortAt(b);
+      if (at !== bt) return at < bt ? 1 : -1;
+      if (a.e164 === b.e164) return 0;
+      return a.e164 < b.e164 ? 1 : -1;
+    };
+    scoped.sort(compareTasks);
+    const cursor = decodeKeysetCursor(cursorRaw);
+    const cursorCard = cursor
+      ? {
+          runs: cursor.at.startsWith("1~") ? [{}] : [],
+          lastActivityAt: cursor.at.slice(2),
+          e164: cursor.id
+        }
+      : null;
+    const start = cursorCard
+      ? scoped.findIndex((card) => compareTasks(cursorCard, card) < 0)
+      : 0;
+    const window = start < 0 ? [] : scoped.slice(start);
+    const tasks = window.slice(0, DASHBOARD_PAGE_SIZE);
+    const last = tasks[tasks.length - 1];
+    const nextCursor =
+      window.length > DASHBOARD_PAGE_SIZE && last
+        ? encodeKeysetCursor(taskSortAt(last), last.e164)
+        : null;
 
     return successResponse({
-      tasks: scoped.slice(0, MAX_TASKS),
+      tasks,
+      nextCursor,
       employees,
       myEmployeeId,
-      clipped: taggedClipped || scoped.length > MAX_TASKS,
+      clipped: taggedClipped,
       // One-person team whose only member is the owner: the stored owner
       // column would resolve straight back to them, so the quick editor
       // drops its "Unassigned" choice (a control that would do nothing).
