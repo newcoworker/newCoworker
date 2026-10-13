@@ -40,6 +40,7 @@ describe("callOutcomeLabel", () => {
     [CALL_REASON.VOICEMAIL_LEFT, "left them a voicemail"],
     [CALL_REASON.VOICEMAIL_NO_MESSAGE, "reached their voicemail"],
     [CALL_REASON.OPTED_OUT, "did not call: they asked us to stop texting"],
+    [CALL_REASON.DO_NOT_CONTACT, "did not call: they asked not to be contacted"],
     [CALL_REASON.DIAL_CAP, "did not call: already tried them several times today"],
     [CALL_REASON.OUTSIDE_CALL_WINDOW, "did not call: outside calling hours"],
     [CALL_REASON.TIER_BLOCKED, "did not call: outbound calling is not on this plan"],

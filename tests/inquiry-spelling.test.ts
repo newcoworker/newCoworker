@@ -132,7 +132,8 @@ describe('"inquiry", never "enquiry"', () => {
       // Messenger / Instagram DM / WhatsApp conversations.
       "src/lib/messenger/engine.ts",
       // Website webchat.
-      "src/lib/webchat/gemini-engine.ts"
+      "src/lib/webchat/gemini-engine.ts",
+      "supabase/functions/_shared/do_not_contact.ts"
     ];
     // AiFlow field extraction is wired to the SHORT constant, deliberately.
     // Its output is pasted verbatim into owner SMS and send_email bodies, so

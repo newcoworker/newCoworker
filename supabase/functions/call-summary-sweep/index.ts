@@ -10,6 +10,7 @@ import { createClient } from "npm:@supabase/supabase-js@2.45.0";
 import { assertCronAuth } from "../_shared/cron_auth.ts";
 import { telemetryRecord } from "../_shared/telemetry.ts";
 import { processCallSummarySweep } from "../_shared/call_summary_sweep.ts";
+import { processDoNotContactSweep } from "../_shared/do_not_contact_sweep.ts";
 
 serve(async (req: Request) => {
   if (req.method !== "POST") {
@@ -44,7 +45,36 @@ serve(async (req: Request) => {
 
   const supabase = createClient(supabaseUrl, serviceKey);
 
+  // The do-not-contact cron posts {"job":"do_not_contact"}. The summary cron
+  // posts {}. A body we cannot parse stays on the summary path.
+  let job = "";
   try {
+    const parsed = await req.json();
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      (parsed as { job?: unknown }).job === "do_not_contact"
+    ) {
+      job = "do_not_contact";
+    }
+  } catch {
+    job = "";
+  }
+
+  try {
+    if (job === "do_not_contact") {
+      const result = await processDoNotContactSweep(supabase, {
+        platformBaseUrl: platformBase,
+        platformBearer
+      });
+      if (result.dispatched > 0 || result.flagged > 0) {
+        await telemetryRecord(supabase, "do_not_contact_sweep", { ...result });
+      }
+      return new Response(JSON.stringify({ ok: true, ...result }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+    }
     const result = await processCallSummarySweep(supabase, {
       platformBaseUrl: platformBase,
       platformBearer
@@ -59,7 +89,7 @@ serve(async (req: Request) => {
   } catch (err) {
     // Details stay in the function logs; the response body is generic so a
     // (hypothetical) unauthorized caller can't harvest internals.
-    console.error("call-summary-sweep", err);
+    console.error(job === "do_not_contact" ? "do-not-contact-sweep" : "call-summary-sweep", err);
     return new Response(JSON.stringify({ ok: false, error: "sweep_failed" }), {
       status: 500,
       headers: { "Content-Type": "application/json" }

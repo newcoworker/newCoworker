@@ -23,6 +23,8 @@ function fakeClient(opts: {
   count?: number | null;
   countError?: string;
   countThrows?: boolean;
+  doNotContact?: boolean;
+  dncError?: string;
 }) {
   const filters: Record<string, unknown> = {};
   const client = {
@@ -37,6 +39,23 @@ function fakeClient(opts: {
     },
     from: (table: string) => {
       filters.table = table;
+      if (table === "contacts") {
+        const contacts = {
+          select: () => contacts,
+          eq: () => contacts,
+          or: () => contacts,
+          limit: () =>
+            Promise.resolve(
+              opts.dncError
+                ? { data: null, error: { message: opts.dncError } }
+                : {
+                    data: opts.doNotContact ? [{ do_not_contact: true }] : [],
+                    error: null
+                  }
+            )
+        };
+        return contacts;
+      }
       if (opts.countThrows) {
         throw new Error("connection reset");
       }
@@ -108,6 +127,21 @@ describe("callDialGuard: consent", () => {
     ).resolves.toEqual({ allowed: true });
     expect(filters.rpcFn).toBeUndefined();
   });
+
+  it("refuses a contact who asked not to be contacted", async () => {
+    const { client, filters } = fakeClient({ doNotContact: true });
+    await expect(
+      callDialGuard(client, { businessId: BIZ, toE164: LEAD, nowMs: NOW })
+    ).resolves.toEqual({ allowed: false, reason: CALL_REASON.DO_NOT_CONTACT });
+    expect(filters.table).toBe("contacts");
+  });
+
+  it("throws rather than dialing when the do-not-contact lookup errors", async () => {
+    const { client } = fakeClient({ dncError: "db down" });
+    await expect(
+      callDialGuard(client, { businessId: BIZ, toE164: LEAD, nowMs: NOW })
+    ).rejects.toThrow(/do_not_contact lookup: db down/);
+  });
 });
 
 describe("callDialGuard: per-lead dial cap", () => {
@@ -163,7 +197,9 @@ describe("callDialGuard: per-lead dial cap", () => {
     await expect(
       callDialGuard(client, { businessId: BIZ, toE164: LEAD, nowMs: NOW, maxDials: 0 })
     ).resolves.toEqual({ allowed: true });
-    expect(filters.table).toBeUndefined();
+    // The cap is disabled, so the dial log is never read. The do-not-contact
+    // lookup still runs, and it is the last table touched.
+    expect(filters.table).toBe("contacts");
   });
 
   // The one deliberate fail-OPEN: the cap guards against duplicate
