@@ -380,6 +380,22 @@ export const GEMINI_MODEL_PINS: readonly GeminiModelPin[] = [
     ]
   },
   {
+    id: "do-not-contact",
+    workers: ["Do-not-contact classifier (calls and inbound SMS)"],
+    envVar: "GEMINI_DO_NOT_CONTACT_MODEL",
+    defaultModel: "gemini-3.5-flash-lite",
+    family: "mid",
+    acceptsFamilies: ["mid"],
+    needsOpenAiCompat: false,
+    autoAdopt: true,
+    sources: [
+      {
+        file: "src/lib/do-not-contact/classify.ts",
+        mustContain: 'const DO_NOT_CONTACT_DEFAULT_MODEL = "gemini-3.5-flash-lite"'
+      }
+    ]
+  },
+  {
     id: "knowledge-lookup",
     workers: ["business_knowledge_lookup (voice/SMS/dashboard/webchat)"],
     envVar: "GEMINI_ROWBOAT_MODEL",

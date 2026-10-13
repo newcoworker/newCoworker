@@ -20,6 +20,7 @@ import {
 } from "../_shared/ai_flows/claim_owner_gate.ts";
 import { isE164, normalizeNanpToE164 } from "../_shared/ai_flows/engine.ts";
 import { telemetryRecord } from "../_shared/telemetry.ts";
+import { ensureStopIsDoNotContact } from "../_shared/do_not_contact.ts";
 import {
   inboundSmsBody,
   isHelpKeyword,
@@ -2956,6 +2957,33 @@ serve(async (req: Request) => {
         business_id: businessId,
         persisted: Boolean(businessId && from)
       });
+      // STOP already blocks texts. Also flag the contact so follow-up CALLS
+      // stop. Best-effort: a failure here must not 503 the webhook, because
+      // the carrier confirmation was already sent.
+      if (businessId && from) {
+        const platformBase =
+          Deno.env.get("PLATFORM_PUBLIC_BASE_URL") ??
+          Deno.env.get("AIFLOW_PLATFORM_URL") ??
+          Deno.env.get("OWNER_SMS_PLATFORM_URL") ??
+          Deno.env.get("NEXT_PUBLIC_APP_URL") ??
+          "";
+        try {
+          const dnc = await ensureStopIsDoNotContact({
+            client: supabase,
+            platformBaseUrl: platformBase,
+            bearer: Deno.env.get("INTERNAL_CRON_SECRET") ?? "",
+            businessId,
+            fromE164: from,
+            sourceId: eventId,
+            keyword: bodyNorm
+          });
+          if (dnc === "local_failed") {
+            console.error("do_not_contact stop fallback failed", eventId);
+          }
+        } catch (err) {
+          console.error("do_not_contact stop", err);
+        }
+      }
       return new Response(JSON.stringify({ ok: true, compliance: "stop" }), {
         status: 200,
         headers: { "Content-Type": "application/json" }

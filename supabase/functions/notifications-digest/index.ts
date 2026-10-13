@@ -9,7 +9,8 @@
 //
 // For every business where the matching notification_preferences toggle
 // (email_digest / email_digest_weekly) is true and a resolvable email exists
-// (preferences.alert_email > businesses.owner_email > ADMIN_EMAIL), build an
+// (the window's own list, then alert_email, then owner_email, then ADMIN_EMAIL),
+// build an
 // activity digest and send via Resend. Activity is aggregated from the REAL
 // activity tables, dashboard_chat_jobs, sms_inbound_jobs (inbound + cached
 // replies), sms_outbound_log, voice_call_transcripts, ai_flow_runs,
@@ -43,6 +44,7 @@
 import { serve } from "https://deno.land/std@0.208.0/http/server.ts";
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2.45.0";
 import { buildBrandedEmailHtml, type BrandedBodyBlock } from "../_shared/branded_email_html.ts";
+import { resolveDigestRecipientEmails } from "../_shared/notification_email_list.ts";
 import { assertCronAuth } from "../_shared/cron_auth.ts";
 import {
   buildDigestEmailModel,
@@ -71,10 +73,10 @@ type DigestTarget = {
   business_id: string;
   business_name: string | null;
   owner_email: string | null;
-  alert_email: string | null;
-  /** Per-window recipient overrides; null = alert_email → owner_email chain. */
-  digest_email_daily: string | null;
-  digest_email_weekly: string | null;
+  alert_email: unknown;
+  /** Per-window recipient lists. Null uses alert_email, then owner_email. */
+  digest_email_daily: unknown;
+  digest_email_weekly: unknown;
   email_digest: boolean;
   email_digest_weekly: boolean;
   /** One toggle covers both windows on the Slack leg. */
@@ -454,9 +456,9 @@ serve(async (req: Request) => {
   );
   type PrefsRow = {
     business_id: string;
-    alert_email: string | null;
-    digest_email_daily: string | null;
-    digest_email_weekly: string | null;
+    alert_email: unknown;
+    digest_email_daily: unknown;
+    digest_email_weekly: unknown;
     email_digest: boolean;
     email_digest_weekly: boolean;
     slack_digest: boolean | null;
@@ -507,10 +509,19 @@ serve(async (req: Request) => {
 
   for (const t of targets) {
     const toggleOn = window === "weekly" ? t.email_digest_weekly : t.email_digest;
-    // Window-specific recipient override first, then the legacy chain.
-    const windowOverride = window === "weekly" ? t.digest_email_weekly : t.digest_email_daily;
-    const fallbackRecipient = t.alert_email ?? t.owner_email ?? adminEmail;
-    const recipient = (windowOverride ?? fallbackRecipient ?? "").trim();
+    // Window list first, then alert list, then owner, then the operator address.
+    const recipients = resolveDigestRecipientEmails({
+      window,
+      digestDaily: t.digest_email_daily,
+      digestWeekly: t.digest_email_weekly,
+      alertEmail: t.alert_email,
+      ownerEmail: t.owner_email,
+      adminEmail
+    });
+    // Log-only label for a leg that never sends. The send itself addresses
+    // one mailbox at a time, so this joined string never lands in a footer
+    // or a To header.
+    const recipientLog = recipients.join(", ");
 
     // Email leg gating: rows and reasons byte-identical to the pre-Slack
     // behavior, but a refused email leg no longer starves the Slack one.
@@ -521,14 +532,14 @@ serve(async (req: Request) => {
         t.business_id,
         "skipped",
         digestLabel,
-        { window, recipient: windowOverride ?? fallbackRecipient },
+        { window, recipient: recipientLog || null },
         t.unsubscribed_at
           ? "unsubscribed"
           : window === "weekly"
             ? "email_digest_weekly_disabled"
             : "email_digest_disabled"
       );
-    } else if (!recipient) {
+    } else if (!recipientLog) {
       await recordDigestRow(supa, t.business_id, "skipped", digestLabel, { window }, "no_email");
     } else if (!resendKey) {
       await recordDigestRow(
@@ -536,7 +547,7 @@ serve(async (req: Request) => {
         t.business_id,
         "skipped",
         digestLabel,
-        { window, recipient },
+        { window, recipient: recipientLog },
         "resend_unconfigured"
       );
     } else {
@@ -586,7 +597,7 @@ serve(async (req: Request) => {
           t.business_id,
           "failed",
           digestLabel,
-          { window, recipient },
+          { window, recipient: recipientLog },
           `activity_query_failed: ${activityErr}`
         );
       }
@@ -621,7 +632,7 @@ serve(async (req: Request) => {
           t.business_id,
           "skipped",
           digestLabel,
-          { window, recipient },
+          { window, recipient: recipientLog },
           reason
         );
       }
@@ -661,65 +672,93 @@ serve(async (req: Request) => {
       textLines.push(`Don't want these emails? Unsubscribe: ${unsubscribeUrl}`);
       const text = textLines.join("\n");
 
-      const html = buildBrandedEmailHtml({
-        siteUrl: appUrl,
-        documentTitle: model.subject,
-        heading: `${windowLabel(window).title}: ${t.business_name ?? "your business"}`,
-        bodyBlocks,
-        cta: { label: "Open dashboard", href: dashboardUrl },
-        unsubscribeUrl,
-        recipientEmail: recipient
-      });
-
       const headers: Record<string, string> = {
         "List-Unsubscribe": `<${unsubscribeUrl}>`,
         "List-Unsubscribe-Post": "List-Unsubscribe=One-Click"
       };
 
-      // NB: the Resend REST API uses snake_case in the JSON body
-      // (https://resend.com/docs/api-reference/emails/send-email), `reply_to`,
-      // not `replyTo`. The Resend SDK in src/lib/email/client.ts uses the
-      // camelCase form because the SDK transforms it internally; direct REST
-      // calls (here + supabase/functions/notifications/index.ts) must stick
-      // to snake_case or the header is silently dropped.
-      const res = await fetch("https://api.resend.com/emails", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${resendKey}`,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-          from,
-          to: [recipient],
-          subject: model.subject,
-          text,
-          html,
-          ...(replyTo ? { reply_to: replyTo } : {}),
-          headers
-        })
-      });
-
-      if (res.ok) {
-        await recordDigestRow(supa, t.business_id, "sent", model.subject, {
-          window,
-          recipient,
-          activitySummary: model.activitySummary,
-          events
+      // One message per address. A shared To list would show every mailbox
+      // to the others, and one rejection would drop the whole digest.
+      // The footer names only the person this copy was sent to.
+      // The sweep counters stay one per business, matching `total`.
+      // Each address still gets its own sent or failed row below.
+      let emailDelivered = 0;
+      let emailBounced = 0;
+      for (const recipient of recipients) {
+        const html = buildBrandedEmailHtml({
+          siteUrl: appUrl,
+          documentTitle: model.subject,
+          heading: `${windowLabel(window).title}: ${t.business_name ?? "your business"}`,
+          bodyBlocks,
+          cta: { label: "Open dashboard", href: dashboardUrl },
+          unsubscribeUrl,
+          recipientEmail: recipient
         });
-        sent += 1;
-      } else {
-        const body = await res.text().catch(() => "");
-        console.error("digest.resend", t.business_id, res.status, body.slice(0, 500));
-        await recordDigestRow(
-          supa,
-          t.business_id,
-          "failed",
-          model.subject,
-          { window, recipient, activitySummary: model.activitySummary, events },
-          `resend_${res.status}`
-        );
-        failed += 1;
+
+        // NB: the Resend REST API uses snake_case in the JSON body
+        // (https://resend.com/docs/api-reference/emails/send-email), `reply_to`,
+        // not `replyTo`. The Resend SDK in src/lib/email/client.ts uses the
+        // camelCase form because the SDK transforms it internally; direct REST
+        // calls (here + supabase/functions/notifications/index.ts) must stick
+        // to snake_case or the header is silently dropped.
+        try {
+          const res = await fetch("https://api.resend.com/emails", {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${resendKey}`,
+              "Content-Type": "application/json"
+            },
+            body: JSON.stringify({
+              from,
+              to: recipient,
+              subject: model.subject,
+              text,
+              html,
+              ...(replyTo ? { reply_to: replyTo } : {}),
+              headers
+            })
+          });
+
+          if (res.ok) {
+            await recordDigestRow(supa, t.business_id, "sent", model.subject, {
+              window,
+              recipient,
+              activitySummary: model.activitySummary,
+              events
+            });
+            emailDelivered += 1;
+          } else {
+            const body = await res.text().catch(() => "");
+            console.error("digest.resend", t.business_id, res.status, body.slice(0, 500));
+            await recordDigestRow(
+              supa,
+              t.business_id,
+              "failed",
+              model.subject,
+              { window, recipient, activitySummary: model.activitySummary, events },
+              `resend_${res.status}`
+            );
+            emailBounced += 1;
+          }
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          console.error("digest.resend_error", t.business_id, msg);
+          await recordDigestRow(
+            supa,
+            t.business_id,
+            "failed",
+            model.subject,
+            { window, recipient, activitySummary: model.activitySummary, events },
+            msg
+          );
+          emailBounced += 1;
+        }
       }
+      // A delivered copy counts the business as sent. ok stays true when
+      // another address on the same list bounced; that bounce is its own row.
+      // failed moves only when every copy for this business failed.
+      if (emailDelivered > 0) sent += 1;
+      else if (emailBounced > 0) failed += 1;
     }
 
     // Slack leg: the same digest content rendered to mrkdwn and posted to

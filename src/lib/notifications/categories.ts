@@ -26,8 +26,10 @@ export function resolveNotificationCategory(kind: string): NotificationCategory 
     case "meta_connection_broken":
     // A bounced email to a contact is a delivery fault, not a lead event: an
     // owner who muted "leads" to cut chatter (KYP has) still needs to hear
-    // that the coworker could not reach someone.
+    // that the coworker could not reach someone. A do-not-contact request is
+    // the same kind of fact: muting leads must not hide "please stop calling".
     case "contact_email_bounce":
+    case "do_not_contact":
       return "system";
     default:
       return "general";

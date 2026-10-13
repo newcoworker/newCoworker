@@ -60,6 +60,13 @@ export const RESIDENCY_ENGINE_LOOKBACK_WINDOWS = [
     reads: "voice_call_transcripts, calls still awaiting a summary"
   },
   {
+    file: "supabase/functions/_shared/do_not_contact_sweep.ts",
+    constant: "DO_NOT_CONTACT_SWEEP_WINDOW_HOURS",
+    literal: 48,
+    hours: 48,
+    reads: "voice_call_transcripts + turns, calls still awaiting a do-not-contact check"
+  },
+  {
     file: "supabase/functions/_shared/needs_human.ts",
     constant: "NEEDS_HUMAN_REPAGE_HOURS",
     literal: 24,

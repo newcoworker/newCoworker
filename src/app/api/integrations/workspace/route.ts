@@ -44,7 +44,9 @@ export async function GET(request: Request) {
         providerConfigKey: r.provider_config_key,
         connectionId: r.connection_id,
         createdAt: r.created_at,
-        metadata: r.metadata
+        metadata: r.metadata,
+        oauthScope: r.oauth_scope,
+        transport: r.transport
       }))
     );
   } catch (err) {

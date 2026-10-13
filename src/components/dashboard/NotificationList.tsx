@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { InfiniteScrollFooter } from "@/components/dashboard/InfiniteScrollFooter";
 import { fetchDashboardData } from "@/components/dashboard/useInfinitePage";
 import Link from "next/link";
+import { useTranslations } from "next-intl";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
 import { ConversationScroll } from "@/components/dashboard/ConversationScroll";
@@ -118,6 +119,7 @@ export function NotificationList({
   highlightLogId,
   initialCursor = null
 }: Props) {
+  const tDnc = useTranslations("dashboard.doNotContact");
   const [items, setItems] = useState<NotificationRow[]>(initial);
   const [cursor, setCursor] = useState<string | null>(initialCursor);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -136,6 +138,7 @@ export function NotificationList({
   const highlightedId =
     matches.find((n) => n.delivery_channel === "dashboard")?.id ?? matches[0]?.id ?? null;
   const [expandedId, setExpandedId] = useState<string | null>(highlightedId);
+  const [undoingId, setUndoingId] = useState<string | null>(null);
   const highlightRef = useRef<HTMLLIElement | null>(null);
 
   useEffect(() => {
@@ -244,6 +247,22 @@ export function NotificationList({
     }
   }
 
+  async function undoDoNotContact(id: string, phone: string) {
+    setUndoingId(id);
+    setError(null);
+    try {
+      const res = await fetch(
+        `/api/dashboard/customers/${encodeURIComponent(phone)}/do-not-contact?businessId=${encodeURIComponent(businessId)}`,
+        { method: "POST" }
+      );
+      if (!res.ok) setError(tDnc("undoFailed"));
+    } catch {
+      setError(tDnc("undoFailed"));
+    } finally {
+      setUndoingId(null);
+    }
+  }
+
   if (items.length === 0) {
     return <p className="text-sm text-parchment/40">No notifications yet.</p>;
   }
@@ -273,6 +292,10 @@ export function NotificationList({
           const link = notificationLink(n);
           const detailFields = notificationDetailFields(n);
           const eventLinks = notificationEventLinks(n);
+          const dncPhone =
+            n.kind === "do_not_contact" && typeof n.payload?.contact_e164 === "string"
+              ? n.payload.contact_e164
+              : null;
           return (
             <li
               key={n.id}
@@ -336,6 +359,20 @@ export function NotificationList({
                     {reason && <p className="text-xs text-parchment/35 mt-1 italic">{reason}</p>}
                   </div>
                   <div className="flex items-center gap-2">
+                    {dncPhone ? (
+                      <button
+                        type="button"
+                        data-testid="do-not-contact-undo"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          void undoDoNotContact(n.id, dncPhone);
+                        }}
+                        disabled={undoingId === n.id}
+                        className="pointer-events-auto text-xs font-medium text-signal-teal underline decoration-transparent underline-offset-2 hover:decoration-signal-teal disabled:opacity-50"
+                      >
+                        {undoingId === n.id ? tDnc("undoing") : tDnc("undo")}
+                      </button>
+                    ) : null}
                     <Badge variant={statusVariant(n.status)}>{n.status}</Badge>
                     <span className="text-xs text-parchment/40">{isExpanded ? "▾" : "▸"}</span>
                   </div>

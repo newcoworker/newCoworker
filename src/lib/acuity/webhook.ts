@@ -341,7 +341,7 @@ export async function processAcuityAppointmentEvent(
     // fire, which is the correct outcome for a change.
     if (created && !gone && !ev.createdIso) ev.createdIso = nowIso;
     const db = await getDb();
-    result.triggerRunsEnqueued = await fireTriggers(db, businessId, ev, nowMs);
+    result.triggerRunsEnqueued = await fireTriggers(db, businessId, ev, nowMs, conn.id);
   } catch (err) {
     logger.warn("acuity webhook: calendar trigger firing failed", {
       businessId,

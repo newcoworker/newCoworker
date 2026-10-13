@@ -150,6 +150,15 @@ export function notificationLink(n: NotificationLike): NotificationLink {
   // contactE164 branch would open their text thread instead. Payload key is
   // `to_e164` because that is what the per-contact throttle already stamps;
   // contactE164 is accepted too so a future producer cannot miss.
+  if (kind === "do_not_contact") {
+    const optedOut = readE164(p, "contact_e164") ?? readE164(p, "about_e164");
+    if (optedOut) {
+      return {
+        href: `/dashboard/customers/${encodeURIComponent(optedOut)}`,
+        label: "Open contact"
+      };
+    }
+  }
   if (kind === "contact_email_bounce") {
     const bounceE164 = readE164(p, "to_e164") ?? readE164(p, "contactE164");
     if (bounceE164) {
@@ -336,6 +345,19 @@ export function notificationDetailFields(n: NotificationLike): NotificationDetai
     return null;
   };
 
+  if (n.kind === "do_not_contact") {
+    const quote = str(p.quote);
+    if (quote) fields.push({ label: "They said", value: quote });
+    const flows = Array.isArray(p.stopped_flows)
+      ? p.stopped_flows.filter((name): name is string => typeof name === "string" && name.trim().length > 0)
+      : [];
+    if (Array.isArray(p.stopped_flows)) {
+      fields.push({
+        label: "Stopped follow-ups",
+        value: flows.length > 0 ? flows.join(", ") : "None were waiting"
+      });
+    }
+  }
   const windowVal = str(p.window);
   if (windowVal) {
     fields.push({ label: "Window", value: windowVal === "weekly" ? "Weekly" : "Daily" });

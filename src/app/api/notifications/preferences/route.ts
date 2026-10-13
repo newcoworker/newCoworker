@@ -1,11 +1,18 @@
 import { getAuthUser, requireBusinessRole } from "@/lib/auth";
 import {
   getOrCreateNotificationPreferences,
-  updateNotificationPreferences
+  updateNotificationPreferences,
+  type NotificationPreferencesUpdate
 } from "@/lib/db/notification-preferences";
 import { errorResponse, handleRouteError, successResponse } from "@/lib/api-response";
+import {
+  notificationEmailInputError,
+  parseNotificationEmailInput
+} from "@/lib/notifications/email-list";
 import { coerceOwnerPhoneToE164 } from "@/lib/telnyx/assign-did";
 import { z } from "zod";
+
+const emailListInput = z.union([z.string(), z.array(z.string()), z.null()]).optional();
 
 const patchSchema = z.object({
   businessId: z.string().uuid(),
@@ -37,9 +44,9 @@ const patchSchema = z.object({
   category_system: z.boolean().optional(),
   digest_customer_facing_only: z.boolean().optional(),
   phone_number: z.string().max(40).nullable().optional(),
-  alert_email: z.union([z.string().email(), z.literal(""), z.null()]).optional(),
-  digest_email_daily: z.union([z.string().email(), z.literal(""), z.null()]).optional(),
-  digest_email_weekly: z.union([z.string().email(), z.literal(""), z.null()]).optional(),
+  alert_email: emailListInput,
+  digest_email_daily: emailListInput,
+  digest_email_weekly: emailListInput,
   /**
    * Set to "now" to record an "unsubscribe from all" click; null to clear
    * the audit timestamp. Re-enabling any boolean toggle also clears it
@@ -124,18 +131,26 @@ export async function POST(request: Request) {
         resolvedPhone = coerced;
       }
     }
+    const emailPatch: Pick<
+      NotificationPreferencesUpdate,
+      "alert_email" | "digest_email_daily" | "digest_email_weekly"
+    > = {};
+    for (const [key, value] of [
+      ["alert_email", alert_email],
+      ["digest_email_daily", digest_email_daily],
+      ["digest_email_weekly", digest_email_weekly]
+    ] as const) {
+      if (value === undefined) continue;
+      const parsed = parseNotificationEmailInput(value);
+      if (!parsed.ok) {
+        return errorResponse("VALIDATION_ERROR", notificationEmailInputError(parsed.code));
+      }
+      emailPatch[key] = parsed.emails;
+    }
     const patch = {
       ...rest,
       ...(resolvedPhone !== undefined ? { phone_number: resolvedPhone } : {}),
-      ...(alert_email !== undefined
-        ? { alert_email: alert_email?.trim() ? alert_email.trim() : null }
-        : {}),
-      ...(digest_email_daily !== undefined
-        ? { digest_email_daily: digest_email_daily?.trim() ? digest_email_daily.trim() : null }
-        : {}),
-      ...(digest_email_weekly !== undefined
-        ? { digest_email_weekly: digest_email_weekly?.trim() ? digest_email_weekly.trim() : null }
-        : {}),
+      ...emailPatch,
       ...(resolvedUnsubAt !== undefined ? { unsubscribed_at: resolvedUnsubAt } : {})
     };
     const prefs = await updateNotificationPreferences(businessId, patch);

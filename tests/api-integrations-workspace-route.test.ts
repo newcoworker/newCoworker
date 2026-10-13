@@ -112,6 +112,8 @@ describe("api/integrations/workspace", () => {
     expect(json.data).toHaveLength(1);
     expect(json.data[0].connectionId).toBe("c1");
     expect(json.data[0].metadata).toEqual({});
+    expect(json.data[0].oauthScope).toBeNull();
+    expect(json.data[0].transport).toBe("nango");
   });
 
   it("DELETE of an ACTIVE nango row deletes the database row and does not revoke remotely", async () => {

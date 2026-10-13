@@ -71,6 +71,14 @@ describe("variablesPaletteGroups", () => {
     expect(calPlaceholders).toContain("{{trigger.event_title}}");
     expect(calPlaceholders).toContain("{{trigger.starts_at}}");
     expect(calPlaceholders).toContain("{{trigger.ends_at}}");
+    expect(calPlaceholders).toContain("{{trigger.guest_email}}");
+    expect(calPlaceholders).toContain("{{trigger.guest_phone}}");
+    expect(
+      calendar.trigger.find((e) => e.placeholder === "{{trigger.guest_name}}")?.nameParts
+    ).toEqual({
+      first: "{{trigger.guest_name.first}}",
+      last: "{{trigger.guest_name.last}}"
+    });
 
     const tenantEmail = variablesPaletteGroups({
       steps: STEPS,

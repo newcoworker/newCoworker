@@ -114,20 +114,28 @@ export type WebhookTrigger = {
 };
 
 /**
- * Calendar-event trigger: the app polls the business's connected calendar
- * (resolved Google-first like the calendar tools, so no connectionId here)
- * via /api/internal/aiflow-calendar-poll, kicked each worker tick. Fires when
- * an event is created (`on: "event_created"`) or `leadMinutes` before an
- * event's start (`on: "event_start"`). `calendar` scopes which calendar(s)
- * are watched: the account's primary, the shared NewCoworker calendar, or
- * both (default). Trigger scope: windowText = title + description + location
- * + attendees, from = organizer email. Exactly-once per event (or per
- * occurrence in event_start mode) via ai_flow_runs.dedupe_key.
+ * Calendar-event trigger: the app polls a connected calendar via
+ * /api/internal/aiflow-calendar-poll, kicked each worker tick. Fires when an
+ * event is created (`on: "event_created"`) or `leadMinutes` before an event's
+ * start (`on: "event_start"`). `calendar` scopes which calendar(s) are
+ * watched: the account's primary, the shared team calendar, or both
+ * (default). `connectionId` pins one workspace account; omitted keeps the
+ * automatic resolver. `perGuest` enqueues one run per guest. Trigger scope:
+ * windowText = title + description + location + attendees, from = organizer
+ * email, plus guest_email / guest_name / guest_phone on a per-guest run.
+ * Exactly-once per event (or per guest, or per occurrence in event_start
+ * mode) via ai_flow_runs.dedupe_key.
  */
 export type CalendarTrigger = {
   channel: "calendar";
   /** Which calendar(s) to watch. Default "both". */
   calendar?: "primary" | "shared" | "both";
+  /**
+   * Workspace connection row id to watch. Omitted: the automatic account.
+   */
+  connectionId?: string;
+  /** One run per guest. Omitted / false: one run per event. */
+  perGuest?: boolean;
   /** event_canceled fires when a watched event is cancelled/deleted. */
   on: "event_created" | "event_start" | "event_end" | "event_canceled";
   /** event_start only: run this many minutes before the event starts. */
@@ -497,7 +505,8 @@ export type FlowStep =
       /**
        * When true, the render service also captures a screenshot of the page.
        * The worker uploads it to private storage; later steps attach it via
-       * `route_to_team.attachScreenshot` (MMS) or `send_email.attachScreenshot`.
+       * `route_to_team.attachScreenshot` (MMS), `send_sms.attachScreenshot`,
+       * `notify_lead_owner.attachScreenshot`, or `send_email.attachScreenshot`.
        * Requires the render service, a static fetch cannot screenshot.
        */
       screenshot?: boolean;
@@ -661,6 +670,14 @@ export type FlowStep =
        * time degrades to a plain text send.
        */
       mediaUrlVar?: string;
+      /**
+       * Attach the run's latest browse screenshot (`screenshot_path` in
+       * private storage, signed to a short-lived URL) as MMS. A missing shot
+       * sends the text alone. An international recipient cannot take MMS, so
+       * the text still goes out and the image is dropped. Distinct from
+       * `mediaUrlVar`, which skips the whole send internationally.
+       */
+      attachScreenshot?: boolean;
       when?: StepCondition;
     }
   | {
@@ -937,6 +954,13 @@ export type FlowStep =
        * and a filter matching NOBODY falls back to the whole audience.
        */
       teamTagTemplate?: string;
+      /**
+       * Attach the run's latest browse screenshot as MMS on whichever text
+       * actually goes out: the contact's owner, the team alert
+       * (`unownedFallback: "team"`), and the business-owner fallback.
+       * International, alpha-sender, and email fallbacks stay text-only.
+       */
+      attachScreenshot?: boolean;
       when?: StepCondition;
     }
   | {

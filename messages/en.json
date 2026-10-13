@@ -2898,6 +2898,15 @@
       "alert": "Alert",
       "note": "Note"
     },
+    "doNotContact": {
+      "title": "Do not contact",
+      "body": "This person asked not to be contacted. Follow-up calls and automated texts skip them. If they text or call, your AI coworker still answers.",
+      "quoteLabel": "They said",
+      "undo": "Undo",
+      "undoing": "Undoing...",
+      "undoHelp": "Undo lets future follow-ups include them. It does not restart follow-ups that were already stopped.",
+      "undoFailed": "Could not undo. Try again."
+    },
     "billing": {
       "title": "Billing",
       "subtitle": "Plan, voice minutes, and top-up packs",
@@ -3306,7 +3315,10 @@
       "provisionFirst": "Provision your coworker to configure notification preferences.",
       "getStarted": "Get started →",
       "preferences": "Preferences",
-      "recent": "Recent notifications"
+      "recent": "Recent notifications",
+      "addAnotherEmail": "Add another email",
+      "removeEmail": "Remove email",
+      "invalidEmail": "Enter a valid email address."
     },
     "phoneDeliverability": {
       "smsUnreachableMx": "This looks like a Mexican number. Our texting lines can only deliver SMS to +1 (US and Canada) numbers, so texts and SMS alerts will not reach it. WhatsApp, email, and dashboard alerts keep working.",
@@ -4164,6 +4176,20 @@
       "summary": "Email to {name} did not arrive ({address})",
       "sms": "New Coworker Alert: our email to {name} at {address} did not arrive (address rejected it). Reach them another way.",
       "smsWithPhone": "New Coworker Alert: our email to {name} at {address} did not arrive (address rejected it). Reach them at {phone} instead."
+    },
+    "doNotContactAlert": {
+      "subject": "{name} asked not to be contacted",
+      "heading": "{name} asked not to be contacted",
+      "intro": "{name} ({phone}) asked not to be contacted again.",
+      "quoteLine": "They said: \"{quote}\"",
+      "flowsLine": "Follow-ups stopped: {flows}.",
+      "noFlows": "No follow-ups were waiting.",
+      "undoNote": "Undo is on their contact page. It lets future follow-ups include them. It does not restart the ones that were stopped.",
+      "stillAnswers": "If they text or call, your AI coworker still answers.",
+      "cta": "Open contact",
+      "summary": "{name} asked not to be contacted",
+      "sms": "[REDACTED] Alert: {name} asked not to be contacted (\"{quote}\"). Open their contact to undo.",
+      "smsWithFlows": "[REDACTED] Alert: {name} asked not to be contacted (\"{quote}\"). Stopped: {flows}."
     },
     "calendlyReauth": {
       "subject": "Calendly needs a reconnect",

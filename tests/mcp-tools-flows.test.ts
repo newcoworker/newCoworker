@@ -183,6 +183,14 @@ describe("get_flow_schema", () => {
     }
   });
 
+  it("names the calendar account pin and per-guest vars", async () => {
+    schemaHolder.override = null;
+    const result = (await runTool(getFlowSchemaTool, {}, AUTH)) as { notes: string };
+    expect(result.notes).toContain("connectionId");
+    expect(result.notes).toContain("perGuest");
+    expect(result.notes).toContain("guest_phone");
+  });
+
   it("degrades to a null json_schema when derivation throws", async () => {
     schemaHolder.override = 42; // not a zod schema → z.toJSONSchema throws
     try {

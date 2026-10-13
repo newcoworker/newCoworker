@@ -131,6 +131,10 @@ const PURGED_READ_ENGINE_CENTRAL: Record<SiteKey, string> = {
     "alert dedupe on a live failure; a box round trip here can only suppress or duplicate an alert",
   "supabase/functions/_shared/call_summary_sweep.ts::processCallSummarySweep::voice_call_transcripts":
     "sweep claims recent unsummarized calls, well inside the keep-window",
+  "supabase/functions/_shared/do_not_contact_sweep.ts::processDoNotContactSweep::voice_call_transcripts":
+    "sweep claims calls that ended within 48 hours, inside the purge keep-window, and classifies them for a do-not-contact request",
+  "supabase/functions/_shared/do_not_contact_sweep.ts::processDoNotContactSweep::voice_call_transcript_turns":
+    "the turns of those same recent calls; the ask to stop is in the caller's words, and the row is inside the keep-window",
   "supabase/functions/_shared/customer_reply_alert.ts::sendCustomerReplyAlert::notifications":
     "alert dedupe keyed on the live inbound job id",
   "supabase/functions/_shared/forwarded_call_log.ts::readExistingTranscript::voice_call_transcripts":

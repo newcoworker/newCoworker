@@ -22,6 +22,7 @@
  * degrades: see countRecentDials.
  */
 import { isRecipientOptedOut } from "./compliance.ts";
+import { isContactDoNotContact } from "../do_not_contact.ts";
 import { CALL_REASON, type CallOutcomeReason } from "./call_outcome_meta.ts";
 
 // Minimal structural client (matches the _shared convention in reentry.ts and
@@ -111,6 +112,13 @@ export async function callDialGuard(
   // that cannot be answered must not resolve to "go ahead".
   if (await isRecipientOptedOut(client, opts.businessId, toE164)) {
     return { allowed: false, reason: CALL_REASON.OPTED_OUT };
+  }
+
+  // Same fail-closed rule as the opt-out check: a lookup we cannot answer
+  // must not place the call. Inbound calls they start themselves never
+  // come through here.
+  if (await isContactDoNotContact(client, opts.businessId, toE164)) {
+    return { allowed: false, reason: CALL_REASON.DO_NOT_CONTACT };
   }
 
   const maxDials = opts.maxDials ?? DEFAULT_MAX_DIALS_PER_LEAD;

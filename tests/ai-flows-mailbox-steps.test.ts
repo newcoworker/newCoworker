@@ -244,7 +244,8 @@ describe("collectRawWorkspaceConnectionRefs", () => {
       trigger: { channel: "email", connectionId: "trig-1", conditions: [] },
       triggers: [
         { channel: "email", connectionId: "trig-2" },
-        { channel: "webhook" } // no connection, ignored
+        { channel: "webhook" }, // no connection, ignored
+        { channel: "calendar", connectionId: "cal-1" }
       ],
       steps: [
         { id: "a", type: "send_email", fromConnectionId: "send-1" },
@@ -259,7 +260,7 @@ describe("collectRawWorkspaceConnectionRefs", () => {
       ]
     });
     expect(refs.sort()).toEqual(
-      ["trig-1", "trig-2", "send-1", "quiet-1", "extract-1", "arm-1", "else-1"].sort()
+      ["trig-1", "trig-2", "cal-1", "send-1", "quiet-1", "extract-1", "arm-1", "else-1"].sort()
     );
   });
 
@@ -368,6 +369,7 @@ describe("connectionInUseMessage", () => {
   it("names a single automation with singular copy", () => {
     const msg = connectionInUseMessage([{ id: "f1", name: "Booking confirmation", enabled: true }]);
     expect(msg).toContain("1 automation still uses this mailbox");
+    expect(msg).toContain("calendar account");
     expect(msg).toContain('"Booking confirmation"');
     expect(msg).not.toContain("(disabled)");
   });

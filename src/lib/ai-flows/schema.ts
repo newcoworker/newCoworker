@@ -188,7 +188,17 @@ export const ENGINE_PROVIDED_VARS = [
    * one, and refreshed by every `upsert_customer` step for the contact it just
    * keyed (which is when an intake flow first learns the lead's number).
    */
-  "contact_language"
+  "contact_language",
+  /**
+   * Per-guest calendar runs (`perGuest: true`). One run per guest, so these
+   * hold that guest. On every other run, including a calendar event that is
+   * not fanned out, `guest_phone` is the sentinel "none" and the email/name
+   * are empty. A step texts when `guest_phone` is not "none" and emails
+   * `guest_email` when it is.
+   */
+  "guest_email",
+  "guest_name",
+  "guest_phone"
 ] as const;
 
 /** The UI action kinds a browse_action step may perform. */
@@ -266,6 +276,12 @@ export const TRIGGER_SCOPE_KEYS = [
   "starts_at",
   "ends_at",
   "calendar",
+  // Per-guest calendar runs only (`perGuest: true`). One run per guest.
+  // Absent on a one-run-per-event calendar trigger; the matching vars are
+  // seeded empty / "none" so a phone-vs-email branch stays closed.
+  "guest_email",
+  "guest_name",
+  "guest_phone",
   // First image attached to the triggering message: an inbound MMS photo
   // (Telnyx media URL) or an inbound tenant-mailbox email attachment
   // (`email-attachments:<path>` ref). "" on every other channel, used by
@@ -435,19 +451,31 @@ const webhookTriggerSchema = z.object({
 });
 
 /**
- * Calendar-event trigger: the app polls the business's connected calendar
- * (resolved like the calendar tools, Google first, Microsoft fallback; no
- * connectionId stored) and fires when an event is created (`on:
- * "event_created"`) or is about to start (`on: "event_start"`, `leadMinutes`
- * before the start). `calendar` picks which calendar(s) to watch: the
- * connected account's primary, the shared NewCoworker calendar, or both
- * (default). Conditions run over the event text (title + description +
- * location + attendees); `from_matches` tests the organizer email.
+ * Calendar-event trigger: the app polls a connected calendar and fires when
+ * an event is created (`on: "event_created"`) or is about to start (`on:
+ * "event_start"`, `leadMinutes` before the start). `calendar` picks which
+ * calendar(s) to watch: the account's primary, the shared team calendar,
+ * or both (default). `connectionId` (optional workspace connection
+ * row id) pins the account; omitted keeps the automatic resolver, one
+ * preferred account per business. `perGuest` runs the flow once per guest
+ * (not the organizer, not the business's own accounts) with guest_email /
+ * guest_name / guest_phone. Conditions run over the event text (title +
+ * description + location + attendees); `from_matches` tests the organizer
+ * email.
  */
 const calendarTriggerSchema = z
   .object({
     channel: z.literal("calendar"),
     calendar: z.enum(["primary", "shared", "both"]).optional(),
+    /**
+     * Workspace connection ROW id (`workspace_oauth_connections.id`) of the
+     * Google/Microsoft account to watch. Omitted: the automatic account.
+     */
+    connectionId: z.string().uuid().optional(),
+    /**
+     * One run per qualifying guest. Omitted / false: one run per event.
+     */
+    perGuest: z.boolean().optional(),
     on: z.enum(["event_created", "event_start", "event_end", "event_canceled"]),
     // min 1: the due window is [start - leadMinutes, start), so a zero lead
     // would be an empty window that can never fire.
@@ -1001,6 +1029,13 @@ const nonBranchStepMembers = [
      */
     mediaUrlVar: varName.optional(),
     /**
+     * Attach the latest browse screenshot (an earlier step with
+     * `screenshot: true`) as MMS. The worker signs the private object.
+     * An international recipient still gets the text; the image is dropped.
+     * Distinct from mediaUrlVar, which skips the whole send internationally.
+     */
+    attachScreenshot: z.boolean().optional(),
+    /**
      * Send to a single named roster member (ai_flow_team_members) instead of a
      * templated address; the worker resolves their current phone at run time,
      * so the number stays correct as the roster changes. When set, the body may
@@ -1332,6 +1367,12 @@ const nonBranchStepMembers = [
      * validating them, so a typo must cost noise rather than silence.
      */
     teamTagTemplate: z.string().min(1).max(200).optional(),
+    /**
+     * Attach the latest browse screenshot as MMS on the contact-owner text,
+     * the team alert (`unownedFallback: "team"`), and the business-owner
+     * fallback. International, alpha-sender, and email fallbacks stay text-only.
+     */
+    attachScreenshot: z.boolean().optional(),
     when: whenSchema.optional()
   }),
   z.object({
@@ -3342,7 +3383,10 @@ export function validateDefinitionSemantics(def: AiFlowDefinition): string[] {
     // attachScreenshot needs a screenshot: an EARLIER browse step with
     // `screenshot: true` (which is what stores the image the worker attaches).
     if (
-      (step.type === "send_email" || step.type === "route_to_team") &&
+      (step.type === "send_email" ||
+        step.type === "route_to_team" ||
+        step.type === "send_sms" ||
+        step.type === "notify_lead_owner") &&
       step.attachScreenshot &&
       !screenshotCaptured
     ) {

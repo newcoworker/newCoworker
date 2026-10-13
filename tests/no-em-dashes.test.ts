@@ -141,7 +141,8 @@ describe("no em dashes (README writing rule)", () => {
       // shipped whatever the model wrote. (buildClassifyPrompt in the same
       // file needs no line: it can only return one of the flow author's fixed
       // category values, never prose.)
-      "supabase/functions/_shared/ai_flows/engine.ts"
+      "supabase/functions/_shared/ai_flows/engine.ts",
+      "supabase/functions/_shared/do_not_contact.ts"
     ];
     for (const rel of importWired) {
       const text = readFileSync(join(ROOT, rel), "utf8");

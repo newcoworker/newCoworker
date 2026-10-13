@@ -4,8 +4,8 @@
  * Driven by /api/internal/aiflow-calendar-poll (which the ai-flow-worker's
  * cron tick kicks ~1/min, alongside the email poll): finds every ENABLED flow
  * whose trigger channel is "calendar", reads the watched calendar(s) through
- * the business's connected calendar account (resolved exactly like the
- * calendar tools, no connectionId lives in the trigger), evaluates the
+ * the business's connected calendar account (the automatic resolver, unless
+ * the trigger pins `connectionId` to one workspace account), evaluates the
  * flow's conditions over the event text, and enqueues a queued ai_flow_run
  * per match. Google/Microsoft calendars poll through the workspace fetchers
  * below; Calendly connections poll through the dedicated fetcher in
@@ -47,6 +47,15 @@ import {
 } from "@/lib/voice-tools/connections";
 import { getSharedCalendar } from "@/lib/calendar-tools/shared-calendar";
 import { enqueueAiFlowRun } from "@/lib/ai-flows/db";
+import {
+  listBusinessAccountEmails,
+  resolvePinnedCalendarAccount
+} from "@/lib/ai-flows/calendar-account";
+import {
+  CALENDAR_GUEST_FANOUT_MAX,
+  calendarGuestDedupeKey,
+  resolveCalendarGuests
+} from "@/lib/ai-flows/calendar-guests";
 import { fetchCalendlyCandidateEvents } from "@/lib/ai-flows/calendly-poll";
 import { fetchVagaroCandidateEvents } from "@/lib/ai-flows/vagaro-poll";
 import { fetchAcuityCandidateEvents } from "@/lib/ai-flows/acuity-poll";
@@ -190,6 +199,10 @@ export type CalendarFlow = {
   /** event_end only: minutes after the event's actual end (0 = right at it). */
   followMinutes: number;
   conditions: TriggerCondition[];
+  /** Workspace connection row id. Absent: the automatic account. */
+  connectionId?: string;
+  /** One run per guest. Absent: one run per event. */
+  perGuest?: boolean;
 };
 
 export type CalendarPollResult = {
@@ -572,6 +585,8 @@ export function calendarFlowsFrom(
   type RawTrigger = {
     channel?: string;
     calendar?: unknown;
+    connectionId?: unknown;
+    perGuest?: unknown;
     on?: unknown;
     leadMinutes?: unknown;
     followMinutes?: unknown;
@@ -611,11 +626,47 @@ export function calendarFlowsFrom(
         on: trig.on,
         leadMinutes,
         followMinutes,
-        conditions: Array.isArray(trig.conditions) ? (trig.conditions as TriggerCondition[]) : []
+        conditions: Array.isArray(trig.conditions) ? (trig.conditions as TriggerCondition[]) : [],
+        ...(typeof trig.connectionId === "string" && trig.connectionId.length > 0
+          ? { connectionId: trig.connectionId }
+          : {}),
+        ...(trig.perGuest === true ? { perGuest: true } : {})
       });
     }
   }
   return out;
+}
+
+type CalendarFlowBucket = {
+  /** Null: the automatic account. Otherwise one pinned workspace row id. */
+  connectionId: string | null;
+  flows: CalendarFlow[];
+};
+
+/**
+ * Split a business's calendar flows so a pinned account is polled on its own.
+ * Unpinned flows stay in one bucket (the historical resolver). A pin that
+ * fails does not abort the unpinned bucket, and a Calendly pause only skips
+ * the bucket it happened in.
+ */
+function partitionCalendarFlows(flows: CalendarFlow[]): CalendarFlowBucket[] {
+  const unpinned: CalendarFlow[] = [];
+  const pinned = new Map<string, CalendarFlow[]>();
+  for (const flow of flows) {
+    if (!flow.connectionId) {
+      unpinned.push(flow);
+      continue;
+    }
+    const list = pinned.get(flow.connectionId) ?? [];
+    list.push(flow);
+    pinned.set(flow.connectionId, list);
+  }
+  const buckets: CalendarFlowBucket[] = [];
+  if (unpinned.length > 0) buckets.push({ connectionId: null, flows: unpinned });
+  for (const [connectionId, group] of pinned) {
+    buckets.push({ connectionId, flows: group });
+  }
+  return buckets;
 }
 
 // ── Failure logging with escalation ─────────────────────────────────────────
@@ -623,6 +674,78 @@ export function calendarFlowsFrom(
 /** True when the failure detail means the connection itself is broken. */
 function isConnectionFailure(message: string): boolean {
   return CONNECTION_FAILURE_DETAILS.some((detail) => message.includes(detail));
+}
+
+/**
+ * One failure row per business per poll. A pinned account is its own bucket,
+ * and each bucket used to log on its own, so three dead pins in one poll
+ * looked like three consecutive failing polls and the owner alert fired
+ * while the count was still one tick. Source failures and thrown buckets are
+ * folded together here. The owner alert stays off when any bucket actually
+ * polled a calendar, or still receives bookings on its webhook. A bucket
+ * that only paused or had nothing to read does not count: a dead pin beside
+ * that bucket is still an outage.
+ */
+function calendarPollFailureLog(
+  thrown: readonly string[],
+  sourceGroups: ReadonlyArray<{
+    failures: ReadonlyArray<{ source: CalendarSource; message: string }>;
+    targets: number;
+  }>,
+  anyBucketSucceeded: boolean
+): {
+  message: string;
+  payload: Record<string, unknown>;
+  connectionBroken: boolean;
+} | null {
+  const sourceFailures = sourceGroups.flatMap((group) => [...group.failures]);
+  if (thrown.length === 0 && sourceFailures.length === 0) return null;
+
+  const connectionBroken =
+    !anyBucketSucceeded &&
+    thrown.every((message) => isConnectionFailure(message)) &&
+    sourceGroups.every((group) =>
+      group.failures.every((failure) => isConnectionFailure(failure.message))
+    );
+
+  if (thrown.length === 1 && sourceFailures.length === 0) {
+    return {
+      message: `Calendar-trigger poll failed: ${thrown[0]}`,
+      payload: {},
+      connectionBroken
+    };
+  }
+
+  if (thrown.length === 0 && sourceGroups.length === 1) {
+    const group = sourceGroups[0];
+    const detail = group.failures
+      .map((failure) => `${failure.source}: ${failure.message}`)
+      .join("; ");
+    return {
+      message: `Calendar-trigger poll failed for ${
+        group.failures.length === 1
+          ? `the ${group.failures[0].source} calendar`
+          : "both calendars"
+      }: ${detail}`,
+      payload: { calendars: group.failures.map((failure) => failure.source) },
+      connectionBroken
+    };
+  }
+
+  const parts = [
+    ...sourceFailures.map((failure) => `${failure.source}: ${failure.message}`),
+    ...thrown
+  ];
+  return {
+    message: `Calendar-trigger poll failed: ${parts.join("; ")}`,
+    payload: {
+      ...(sourceFailures.length > 0
+        ? { calendars: sourceFailures.map((failure) => failure.source) }
+        : {}),
+      failures: thrown.length + sourceGroups.length
+    },
+    connectionBroken
+  };
 }
 
 /**
@@ -656,7 +779,9 @@ async function logCalendlyPollPaused(businessId: string): Promise<boolean> {
  *   revoked grant/PAT otherwise stops every calendar-triggered flow with NO
  *   owner-facing signal at all. "Consecutive" is real: the window is sized
  *   to the poll cadence and each business writes at most one failure row per
- *   real poll, so a recovery in between resets the count.
+ *   real poll, so a recovery in between resets the count. `connectionBroken`
+ *   is false when another account or calendar in the same poll still
+ *   succeeded, so the owner is not told that every automation paused.
  *
  * All reads/writes are best-effort: log-path trouble degrades toward the
  * old always-error behavior, never toward silence.
@@ -669,13 +794,11 @@ async function logCalendarPollFailure(
   opts: {
     /**
      * Whether this failure is evidence the CONNECTION is broken (owner-alert
-     * eligible). Defaults to the message carrying a connection-class detail;
-     * the per-source aggregation passes false when another calendar on the
-     * same connection still polled fine, "reconnect your calendar, your
-     * automations are paused" must never go out while flows keep firing.
+     * eligible). False when another calendar or account in this poll still
+     * succeeded.
      */
-    connectionBroken?: boolean;
-  } = {}
+    connectionBroken: boolean;
+  }
 ): Promise<void> {
   // Failure-path-only lookback: healthy ticks never pay this query.
   let priorFailures = 0;
@@ -710,7 +833,7 @@ async function logCalendarPollFailure(
     payload
   });
 
-  const connectionBroken = opts.connectionBroken ?? isConnectionFailure(message);
+  const connectionBroken = opts.connectionBroken;
   if (!lookbackFailed && priorFailures >= CALENDAR_POLL_ALERT_PRIOR_FAILURES && connectionBroken) {
     await alertOwnerCalendarBroken(db, businessId);
   }
@@ -766,10 +889,15 @@ async function alertOwnerCalendarBroken(db: SupabaseClient, businessId: string):
 
 /**
  * Due-check + source + conditions + enqueue for one (flow, event). Returns
- * true when a NEW run was enqueued (false on not-due, source mismatch,
- * unmatched conditions, or the dedupe key already claimed by an earlier
- * observation, the poll and the Vagaro webhook share these keys, so
- * double-observation is a benign no-op).
+ * how many NEW runs were enqueued (0 on not-due, source mismatch, account
+ * mismatch, unmatched conditions, no qualifying guests, or the dedupe key
+ * already claimed by an earlier observation). The poll and the provider
+ * webhooks share these keys, so double-observation is a benign no-op.
+ *
+ * `accountId` null means the caller already read this event from the flow's
+ * account (the poll). A string is the webhook's account row id and must
+ * equal a pin. Omitted means the caller did not name an account, so a pinned
+ * flow does not fire (a Vagaro push must not start a Google-pinned flow).
  */
 export async function tryEnqueueCalendarRun(
   db: SupabaseClient,
@@ -777,13 +905,81 @@ export async function tryEnqueueCalendarRun(
   flow: CalendarFlow,
   ev: CalendarEventInput,
   nowMs: number,
-  refValues: Map<string, string[]> | undefined
-): Promise<boolean> {
-  if (!flow.sources.includes(ev.calendar)) return false;
-  if (!flowDueForEvent(flow, ev, nowMs)) return false;
+  refValues: Map<string, string[]> | undefined,
+  ctx?: { accountId?: string | null; ownEmails?: readonly string[] }
+): Promise<number> {
+  if (flow.connectionId) {
+    const accountId = ctx?.accountId;
+    if (accountId === undefined || (accountId !== null && accountId !== flow.connectionId)) {
+      return 0;
+    }
+  }
+  if (!flow.sources.includes(ev.calendar)) return 0;
+  if (!flowDueForEvent(flow, ev, nowMs)) return 0;
   const scope = calendarTriggerScope(ev);
   if (!evaluateTriggerConditions(flow.conditions, scope.windowText, scope.from, refValues)) {
-    return false;
+    return 0;
+  }
+  if (flow.perGuest) {
+    const guests = await resolveCalendarGuests({
+      businessId,
+      attendees: ev.attendees,
+      organizerEmail: ev.organizerEmail,
+      ownEmails: ctx?.ownEmails
+    });
+    if (guests.length === 0) {
+      await recordSystemLog({
+        businessId,
+        source: "aiflow",
+        level: "info",
+        event: "ai_flow_calendar_no_guests",
+        message: `Calendar event "${ev.title}" had no guests to message`,
+        payload: { flow_id: flow.id, event_id: ev.id }
+      });
+      return 0;
+    }
+    const capped = guests.slice(0, CALENDAR_GUEST_FANOUT_MAX);
+    if (guests.length > CALENDAR_GUEST_FANOUT_MAX) {
+      await recordSystemLog({
+        businessId,
+        source: "aiflow",
+        level: "warn",
+        event: "ai_flow_calendar_guest_cap",
+        message: `Calendar event "${ev.title}" has more guests than one run can fan out`,
+        payload: {
+          flow_id: flow.id,
+          event_id: ev.id,
+          guests: guests.length,
+          enqueued_cap: CALENDAR_GUEST_FANOUT_MAX
+        }
+      });
+    }
+    let count = 0;
+    for (const guest of capped) {
+      const run = await enqueueAiFlowRun(
+        {
+          businessId,
+          flowId: flow.id,
+          trigger: {
+            ...scope,
+            guest_email: guest.email,
+            guest_name: guest.name,
+            guest_phone: guest.phone
+          },
+          vars: {
+            guest_email: guest.email,
+            guest_name: guest.name,
+            guest_phone: guest.phone
+          },
+          dedupeKey: calendarGuestDedupeKey(calendarDedupeKey(flow.on, ev), guest.email)
+        },
+        db
+      );
+      if (!run) continue;
+      await logCalendarRunEnqueued(businessId, flow, ev, { guest_email: guest.email });
+      count += 1;
+    }
+    return count;
   }
   const run = await enqueueAiFlowRun(
     {
@@ -794,7 +990,17 @@ export async function tryEnqueueCalendarRun(
     },
     db
   );
-  if (!run) return false; // already enqueued by an earlier observation
+  if (!run) return 0; // already enqueued by an earlier observation
+  await logCalendarRunEnqueued(businessId, flow, ev);
+  return 1;
+}
+
+async function logCalendarRunEnqueued(
+  businessId: string,
+  flow: CalendarFlow,
+  ev: CalendarEventInput,
+  extra?: { guest_email: string }
+): Promise<void> {
   await recordSystemLog({
     businessId,
     source: "aiflow",
@@ -813,10 +1019,10 @@ export async function tryEnqueueCalendarRun(
       event_id: ev.id,
       calendar: ev.calendar,
       starts_at: ev.startIso ?? null,
-      ends_at: ev.endIso ?? null
+      ends_at: ev.endIso ?? null,
+      ...(extra ?? {})
     }
   });
-  return true;
 }
 
 /**
@@ -831,7 +1037,8 @@ export async function fireCalendarTriggersForPushedEvent(
   db: SupabaseClient,
   businessId: string,
   ev: CalendarEventInput,
-  nowMs: number
+  nowMs: number,
+  accountId?: string
 ): Promise<number> {
   // Paged like pollCalendarTriggers' listing so a business with more than
   // one page of calendar-capable flows never silently loses the tail
@@ -861,6 +1068,9 @@ export async function fireCalendarTriggersForPushedEvent(
   }
   const mode = ev.cancelled ? "event_canceled" : "event_created";
   const flows = calendarFlowsFrom(flowRows).filter((f) => f.on === mode);
+  const ownEmails = flows.some((f) => f.perGuest)
+    ? await listBusinessAccountEmails(businessId)
+    : [];
 
   let enqueued = 0;
   for (const flow of flows) {
@@ -877,9 +1087,10 @@ export async function fireCalendarTriggersForPushedEvent(
       console.error("pushed calendar from_matches ref resolution", e);
       refValues = undefined;
     }
-    if (await tryEnqueueCalendarRun(db, businessId, flow, ev, nowMs, refValues)) {
-      enqueued += 1;
-    }
+    enqueued += await tryEnqueueCalendarRun(db, businessId, flow, ev, nowMs, refValues, {
+      accountId,
+      ownEmails
+    });
   }
   return enqueued;
 }
@@ -1036,26 +1247,50 @@ export async function pollCalendarTriggers(
 
   const nowMs = Date.now();
   const createdSinceMs = nowMs - CALENDAR_CREATED_LOOKBACK_MINUTES * 60_000;
-  for (const [businessId, group] of byBusiness) {
+  for (const [businessId, allFlows] of byBusiness) {
     result.businesses += 1;
+    const thrownFailures: string[] = [];
+    const sourceGroups: Array<{
+      failures: Array<{ source: CalendarSource; message: string }>;
+      targets: number;
+    }> = [];
+    let anyBucketSucceeded = false;
+    for (const bucket of partitionCalendarFlows(allFlows)) {
+    const group = bucket.flows;
+    let bucketSourceFailures: Array<{ source: CalendarSource; message: string }> | null = null;
+    let bucketSourceTargets = 0;
+    // True only after a real read. Reaching the end of the try is not enough:
+    // an empty target list, a shared-only flow with no shared calendar, and a
+    // paused Calendly list all finish quietly without polling.
+    let bucketPolled = false;
     try {
-      const conn = await resolveCalendarConnection(businessId);
-      // CalDAV connections have no pollable calendar, not connected for
-      // triggers. Calendly, Vagaro and Acuity ARE pollable (dedicated
-      // fetchers below); Google/Microsoft use the workspace fetchers.
-      if (
-        !conn ||
-        (conn.provider !== "calendly" &&
-          conn.provider !== "vagaro" &&
-          conn.provider !== "acuity" &&
-          conn.provider !== "cal" &&
-          !isWorkspaceCalendarProvider(conn.provider))
-      ) {
-        // Every Calendly PAT on this business needs reconnect: pause honestly
-        // instead of logging calendar_not_connected (which would still look
-        // like a retryable outage and arm the 3-strike owner SMS).
-        if (await logCalendlyPollPaused(businessId)) continue;
-        throw new Error("calendar_not_connected");
+      let conn: ResolvedVoiceConnection;
+      if (bucket.connectionId) {
+        // A pin that does not resolve fails closed. Do not fall through to
+        // another account, and do not let a paused Calendly PAT swallow it.
+        const pinned = await resolvePinnedCalendarAccount(businessId, bucket.connectionId);
+        if (!pinned) throw new Error("calendar_not_connected");
+        conn = pinned;
+      } else {
+        const resolved = await resolveCalendarConnection(businessId);
+        // CalDAV connections have no pollable calendar, not connected for
+        // triggers. Calendly, Vagaro and Acuity ARE pollable (dedicated
+        // fetchers below); Google/Microsoft use the workspace fetchers.
+        if (
+          !resolved ||
+          (resolved.provider !== "calendly" &&
+            resolved.provider !== "vagaro" &&
+            resolved.provider !== "acuity" &&
+            resolved.provider !== "cal" &&
+            !isWorkspaceCalendarProvider(resolved.provider))
+        ) {
+          // Every Calendly PAT on this business needs reconnect: pause honestly
+          // instead of logging calendar_not_connected (which would still look
+          // like a retryable outage and arm the 3-strike owner SMS).
+          if (await logCalendlyPollPaused(businessId)) continue;
+          throw new Error("calendar_not_connected");
+        }
+        conn = resolved;
       }
 
       const eventsBySource = new Map<CalendarSource, CalendarEventInput[]>();
@@ -1153,6 +1388,7 @@ export async function pollCalendarTriggers(
             }
           }
           if (succeeded === 0 && firstError !== null) throw firstError;
+          bucketPolled = true;
           eventsBySource.set("primary", unioned);
           result.events += unioned.length;
           }
@@ -1207,6 +1443,7 @@ export async function pollCalendarTriggers(
             }
             eventsBySource.set("primary", fetched.events);
             result.events += fetched.events.length;
+            bucketPolled = true;
           } catch (err) {
             if (isPermanentConnectionAuthError(err) || String(err).includes("calendar_not_connected")) {
               if (isPermanentConnectionAuthError(err)) {
@@ -1284,6 +1521,7 @@ export async function pollCalendarTriggers(
             }
             eventsBySource.set("primary", fetched.events);
             result.events += fetched.events.length;
+            bucketPolled = true;
           } catch (err) {
             if (isPermanentConnectionAuthError(err) || String(err).includes("calendar_not_connected")) {
               if (isPermanentConnectionAuthError(err)) {
@@ -1312,7 +1550,9 @@ export async function pollCalendarTriggers(
         }
       } else if (conn.provider === "cal") {
         // Bookings arrive on the webhook. Polling Cal.com here would double
-        // fire the same appointment.
+        // fire the same appointment. Those flows are still live, so a sibling
+        // dead pin must not be reported as every automation paused.
+        anyBucketSucceeded = true;
         continue;
       } else {
         const link: WorkspaceLink = {
@@ -1321,7 +1561,15 @@ export async function pollCalendarTriggers(
         };
         // Read-only lookup, polling must never create the shared calendar. A
         // flow watching only a not-yet-created shared calendar is a quiet no-op.
-        const shared = await getSharedCalendar(businessId);
+        // A pinned account only includes the shared calendar when that shared
+        // calendar is hosted on the same provider connection.
+        let shared = await getSharedCalendar(businessId);
+        if (bucket.connectionId && shared) {
+          const sameHost =
+            shared.conn.connectionId === conn.connectionId &&
+            shared.conn.providerConfigKey === conn.providerConfigKey;
+          if (!sameHost) shared = null;
+        }
 
         // One provider query per (source, query kind) regardless of how many
         // flows watch it: created-mode flows share the lookback listing,
@@ -1339,10 +1587,8 @@ export async function pollCalendarTriggers(
           });
         }
 
-        // Per-source failures aggregate into ONE failure row after the loop:
-        // the escalation lookback counts rows as consecutive failing POLLS,
-        // so a business watching both calendars must not double-strike in a
-        // single poll when one broken link fails both sources.
+        // Held until every bucket has run. The escalation lookback counts
+        // rows as consecutive failing polls, so this poll writes one row.
         const sourceFailures: Array<{ source: CalendarSource; message: string }> = [];
         for (const [source, target] of targets) {
         const collected: CalendarEventInput[] = [];
@@ -1424,25 +1670,10 @@ export async function pollCalendarTriggers(
         result.events += collected.length;
         }
         if (sourceFailures.length > 0) {
-          const detail = sourceFailures
-            .map((f) => `${f.source}: ${f.message}`)
-            .join("; ");
-          await logCalendarPollFailure(
-            db,
-            businessId,
-            `Calendar-trigger poll failed for ${sourceFailures.length === 1 ? `the ${sourceFailures[0].source} calendar` : "both calendars"}: ${detail}`,
-            { calendars: sourceFailures.map((f) => f.source) },
-            {
-              // Owner-alert eligible only when EVERY polled calendar failed
-              // with a connection-class detail, one dead shared calendar
-              // beside a healthy primary is not a broken connection, and the
-              // "your automations are paused" alert would be false.
-              connectionBroken:
-                sourceFailures.length === targets.size &&
-                sourceFailures.every((f) => isConnectionFailure(f.message))
-            }
-          );
+          bucketSourceFailures = sourceFailures;
+          bucketSourceTargets = targets.size;
         }
+        if (targets.size > 0 && sourceFailures.length < targets.size) bucketPolled = true;
       }
 
       // Freed-slot hook: every DUE cancellation observed this tick vacates
@@ -1463,6 +1694,10 @@ export async function pollCalendarTriggers(
           }
         }
       }
+
+      const ownEmails = group.some((f) => f.perGuest)
+        ? await listBusinessAccountEmails(businessId)
+        : [];
 
       // Pre-resolve each flow's from_matches saved-contact refs ONCE for this
       // poll (not per event) to live identity values (phones + emails). A
@@ -1489,21 +1724,32 @@ export async function pollCalendarTriggers(
       for (const flow of group) {
         for (const source of flow.sources) {
           for (const ev of eventsBySource.get(source) ?? []) {
-            const enqueued = await tryEnqueueCalendarRun(
+            result.enqueued += await tryEnqueueCalendarRun(
               db,
               businessId,
               flow,
               ev,
               nowMs,
-              refValuesByFlow.get(flow.key)
+              refValuesByFlow.get(flow.key),
+              { accountId: null, ownEmails }
             );
-            if (enqueued) result.enqueued += 1;
           }
         }
       }
+      if (bucketSourceFailures !== null) {
+        sourceGroups.push({ failures: bucketSourceFailures, targets: bucketSourceTargets });
+      }
+      if (bucketPolled) anyBucketSucceeded = true;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      await logCalendarPollFailure(db, businessId, `Calendar-trigger poll failed: ${message}`, {});
+      thrownFailures.push(message);
+    }
+    }
+    const failure = calendarPollFailureLog(thrownFailures, sourceGroups, anyBucketSucceeded);
+    if (failure) {
+      await logCalendarPollFailure(db, businessId, failure.message, failure.payload, {
+        connectionBroken: failure.connectionBroken
+      });
     }
   }
   // Stamp AFTER the poll completed so a thrown listing never consumes a

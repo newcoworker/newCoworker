@@ -528,3 +528,29 @@ Ron's run. Do not `--click` a live `hmlt.co` URL.
 
 See [[homelight-claim-click-silent-noop]], [[homelight-claim-again-missing-control]].
 
+## homelight-reveal-ladder-before-agent-report-wait
+
+**The seller-phone reveal checks have to start before `bp_wait`.**
+`bp_wait` is a `wait_for_reply` on `claimed_agent_phone` for
+`report_wait_minutes` (ETA + 60). A claimed lead who does not text sits
+there for at least an hour. The old `late` ladder slept 10 minutes and
+read the mailbox before that wait. Putting the four reveal rungs after
+`bp_branch` (the first draft of `homelight-claim-reveal-ladder`) held
+check 1 until the wait ended, so the team alert moved from about 10
+minutes to over an hour.
+
+Unclaimed leads are unaffected either way: `claimed_agent_phone` is
+`none`, and the wait resolves immediately.
+
+**How to apply:** the ladder sits after `unclaimed_notice` and before
+`bp_wait_minutes`. Rung 1 waits 15 minutes on `claimed_agent_phone`
+(`saveAs agent_report`) when that phone is a real number, and sleeps 15
+when it is `none` or blank. Rungs 2 and 3 wait again only while
+`agent_report` is still `no_reply`; a real report turns the next gap
+into a sleep so a timeout cannot overwrite it. `cr_hold_report` then
+sets `cr_report_held`, and `bp_wait.when` skips for the same reason. No
+report yet: `bp_wait` still parks for ETA + 60 after the ladder. Rung 4
+listens the same way. A sleep there drops a text, because `bp_wait` only
+matches messages that arrive after it parks. The card read still skips
+once `cr3_status` is found. Do not move the ladder back behind `bp_branch`.
+

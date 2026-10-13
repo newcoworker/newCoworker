@@ -29,6 +29,10 @@
 import { serve } from "https://deno.land/std@0.208.0/http/server.ts";
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2.45.0";
 import { buildBrandedEmailHtml } from "../_shared/branded_email_html.ts";
+import {
+  alertDeliveryEmails,
+  resolveOwnerAlertEmails
+} from "../_shared/notification_email_list.ts";
 import { oneLineSubject } from "../_shared/email_subject.ts";
 import { resendApiBase } from "../_shared/resend_api_base.ts";
 import { normalizeE164 } from "../_shared/normalize_e164.ts";
@@ -78,7 +82,10 @@ type DeliveryChannel =
 type DeliveryStatus = "queued" | "sent" | "failed" | "skipped";
 
 type ResolvedTargets = {
+  /** First of `emails`. */
   email: string | null;
+  /** Every address the email leg should reach. */
+  emails: string[];
   /**
    * `businesses.hipaa_mode`. UNDEFINED (not false) when the row could not be
    * read; notificationMustBePhiFree treats unknown as "redact".
@@ -174,7 +181,7 @@ async function resolveTargets(
 ): Promise<ResolvedTargets> {
   const fallbackEmail = (Deno.env.get("ADMIN_EMAIL") ?? "").trim() || null;
   const fallbackPhone = normalizeE164(Deno.env.get("TELNYX_OWNER_PHONE") ?? "");
-  let prefsEmail: string | null = null;
+  let storedAlertEmail: unknown = null;
   let prefsPhone: string | null = null;
   let smsUrgent = true;
   let whatsappUrgent = true;
@@ -201,7 +208,7 @@ async function resolveTargets(
     .maybeSingle();
 
   if (prefs) {
-    prefsEmail = ((prefs.alert_email as string | null) ?? "").trim() || null;
+    storedAlertEmail = prefs.alert_email;
     // Read-time E.164 normalization, mirroring resolveNotificationTargets in
     // src/lib/notifications/dispatch.ts: pre-validation rows (e.g. a bare
     // "6026951142") must still deliver instead of failing at Telnyx with
@@ -240,7 +247,11 @@ async function resolveTargets(
     hipaaMode = business.hipaa_mode === true;
   }
 
-  const ownerAlertEmail = prefsEmail ?? ownerEmail ?? fallbackEmail;
+  const ownerAlertEmails = resolveOwnerAlertEmails({
+    alertEmail: storedAlertEmail,
+    ownerEmail,
+    fallbackEmail
+  });
   const ownerAlertPhone = prefsPhone ?? fallbackPhone;
 
   // Contact-scoped alerts belong to whoever owns the lead. Never throws;
@@ -252,11 +263,13 @@ async function resolveTargets(
     : null;
   const redirected = routing?.target === "contact_owner";
 
+  const emails = alertDeliveryEmails(ownerAlertEmails, routing);
   return {
     // Email redirects only when the roster row actually has an address;
     // otherwise it stays with the owner so a redirected alert keeps a second
     // delivery path.
-    email: routing?.emailTarget === "contact_owner" ? routing.email : ownerAlertEmail,
+    emails,
+    email: emails[0] ?? null,
     phone: redirected ? routing!.phone : ownerAlertPhone,
     smsUrgent,
     whatsappUrgent,
@@ -1011,9 +1024,11 @@ serve(async (req: Request) => {
     );
   }
 
-  // 3) Email channel via Resend
+  // 3) Email channel via Resend. One send per address so a bad mailbox
+  // cannot swallow the rest of the list.
   const resendKey = Deno.env.get("RESEND_API_KEY");
-  if (!targets.email) {
+  const alertRecipients = targets.emails;
+  if (alertRecipients.length === 0) {
     await recordRow(
       ctx,
       record.business_id,
@@ -1032,7 +1047,7 @@ serve(async (req: Request) => {
       "skipped",
       summary,
       kind,
-      { ...basePayload, recipient: targets.email },
+      { ...basePayload, recipient: alertRecipients[0] },
       targets.unsubscribed ? "unsubscribed" : "email_urgent_disabled"
     );
   } else if (suppressTransports) {
@@ -1043,79 +1058,94 @@ serve(async (req: Request) => {
       "skipped",
       summary,
       kind,
-      { ...basePayload, recipient: targets.email },
+      { ...basePayload, recipient: alertRecipients[0] },
       "recent_team_notify"
     );
   } else if (resendKey) {
-    try {
-      const unsubscribeUrl = buildUnsubscribeUrl(record.business_id, appUrl);
-      const headers: Record<string, string> = {
-        Authorization: `Bearer ${resendKey}`,
-        "Content-Type": "application/json"
-      };
-      const emailHeaders: Record<string, string> = {
-        "List-Unsubscribe": `<${unsubscribeUrl}>`,
-        "List-Unsubscribe-Post": "List-Unsubscribe=One-Click"
-      };
-      // Resend rejects subjects containing newlines (422 validation_error),
-      // and alert summaries can embed multiline provider errors: the KYP
-      // Telnyx 40310 alert email died exactly that way (Aug 1 2026). One
-      // line, clipped; the body keeps the full summary.
-      const subject = phiFree?.emailSubject ?? `Urgent: ${oneLineSubject(summary)}`;
-      // Fallback records append the delivery explanation so the owner
-      // knows why this arrived by email and (only when it is their number
-      // that cannot work) what to change.
-      const noteSuffix =
-        record.task_type === "owner_notify_fallback" ? `\n\n${fallbackNote}` : "";
-      const baseText =
-        phiFree?.emailBody ??
-        `Your AI Coworker flagged an urgent event.\n\nSummary: ${summary}\nBusiness ID: ${record.business_id}${noteSuffix}\n\nView details: ${dashboardUrl}`;
-      const text = `${baseText}\n\n---\nDon't want these alerts? Unsubscribe: ${unsubscribeUrl}`;
-      const html = buildBrandedEmailHtml({
-        siteUrl: appUrl,
-        documentTitle: subject,
-        heading: phiFree?.emailHeading ?? subject,
-        bodyBlocks: phiFree
-          ? [{ kind: "text" as const, text: phiFree.emailBody }]
-          : [
-              { kind: "text", text: "Your AI Coworker flagged an urgent event." },
-              { kind: "text", text: `Summary: ${summary}` },
-              { kind: "text", text: `Business ID: ${record.business_id}` },
-              ...(record.task_type === "owner_notify_fallback"
-                ? [{ kind: "text" as const, text: fallbackNote }]
-                : [])
-            ],
-        cta: { label: "Open dashboard", href: dashboardUrl },
-        unsubscribeUrl,
-        recipientEmail: targets.email
-      });
-      const emailRes = await fetch(`${resendApiBase()}/emails`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          from:
-            Deno.env.get("MAILER_EMAIL") ?? "New Coworker <contact@newcoworker.com>",
-          to: targets.email,
-          reply_to: Deno.env.get("CONTACT_EMAIL") ?? undefined,
-          subject,
-          text,
-          html,
-          headers: emailHeaders
-        })
-      });
-      if (emailRes.ok) {
-        await recordRow(
-          ctx,
-          record.business_id,
-          "email",
-          "sent",
-          summary,
-          kind,
-          { ...basePayload, recipient: targets.email }
-        );
-      } else {
-        const errBody = await emailRes.text().catch(() => "");
-        errors.push(`Email failed: ${emailRes.status}`);
+    const unsubscribeUrl = buildUnsubscribeUrl(record.business_id, appUrl);
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${resendKey}`,
+      "Content-Type": "application/json"
+    };
+    const emailHeaders: Record<string, string> = {
+      "List-Unsubscribe": `<${unsubscribeUrl}>`,
+      "List-Unsubscribe-Post": "List-Unsubscribe=One-Click"
+    };
+    // Resend rejects subjects containing newlines (422 validation_error),
+    // and alert summaries can embed multiline provider errors: the KYP
+    // Telnyx 40310 alert email died exactly that way (Aug 1 2026). One
+    // line, clipped; the body keeps the full summary.
+    const subject = phiFree?.emailSubject ?? `Urgent: ${oneLineSubject(summary)}`;
+    // Fallback records append the delivery explanation so the owner
+    // knows why this arrived by email and (only when it is their number
+    // that cannot work) what to change.
+    const noteSuffix =
+      record.task_type === "owner_notify_fallback" ? `\n\n${fallbackNote}` : "";
+    const baseText =
+      phiFree?.emailBody ??
+      `Your AI Coworker flagged an urgent event.\n\nSummary: ${summary}\nBusiness ID: ${record.business_id}${noteSuffix}\n\nView details: ${dashboardUrl}`;
+    const textBody = `${baseText}\n\n---\nDon't want these alerts? Unsubscribe: ${unsubscribeUrl}`;
+    for (const recipient of alertRecipients) {
+      try {
+        const html = buildBrandedEmailHtml({
+          siteUrl: appUrl,
+          documentTitle: subject,
+          heading: phiFree?.emailHeading ?? subject,
+          bodyBlocks: phiFree
+            ? [{ kind: "text" as const, text: phiFree.emailBody }]
+            : [
+                { kind: "text", text: "Your AI Coworker flagged an urgent event." },
+                { kind: "text", text: `Summary: ${summary}` },
+                { kind: "text", text: `Business ID: ${record.business_id}` },
+                ...(record.task_type === "owner_notify_fallback"
+                  ? [{ kind: "text" as const, text: fallbackNote }]
+                  : [])
+              ],
+          cta: { label: "Open dashboard", href: dashboardUrl },
+          unsubscribeUrl,
+          recipientEmail: recipient
+        });
+        const emailRes = await fetch(`${resendApiBase()}/emails`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            from:
+              Deno.env.get("MAILER_EMAIL") ?? "New Coworker <contact@newcoworker.com>", // pragma: allowlist secret
+            to: recipient,
+            reply_to: Deno.env.get("CONTACT_EMAIL") ?? undefined,
+            subject,
+            text: textBody,
+            html,
+            headers: emailHeaders
+          })
+        });
+        if (emailRes.ok) {
+          await recordRow(
+            ctx,
+            record.business_id,
+            "email",
+            "sent",
+            summary,
+            kind,
+            { ...basePayload, recipient }
+          );
+        } else {
+          const errBody = await emailRes.text().catch(() => "");
+          errors.push(`Email failed: ${emailRes.status}`);
+          await recordRow(
+            ctx,
+            record.business_id,
+            "email",
+            "failed",
+            summary,
+            kind,
+            { ...basePayload, recipient },
+            `resend_${emailRes.status}: ${errBody.slice(0, 200)}`
+          );
+        }
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        errors.push(`Email error: ${msg}`);
         await recordRow(
           ctx,
           record.business_id,
@@ -1123,23 +1153,10 @@ serve(async (req: Request) => {
           "failed",
           summary,
           kind,
-          { ...basePayload, recipient: targets.email },
-          `resend_${emailRes.status}: ${errBody.slice(0, 200)}`
+          { ...basePayload, recipient },
+          msg
         );
       }
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      errors.push(`Email error: ${msg}`);
-      await recordRow(
-        ctx,
-        record.business_id,
-        "email",
-        "failed",
-        summary,
-        kind,
-        { ...basePayload, recipient: targets.email },
-        msg
-      );
     }
   } else {
     await recordRow(
@@ -1149,7 +1166,7 @@ serve(async (req: Request) => {
       "skipped",
       summary,
       kind,
-      { ...basePayload, recipient: targets.email },
+      { ...basePayload, recipient: alertRecipients[0] },
       "resend_unconfigured"
     );
   }

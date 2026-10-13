@@ -106,8 +106,9 @@ export async function validateMailboxConnectionSteps(
 /**
  * Every workspace-connection reference in a RAW (untyped) definition:
  * send_email `fromConnectionId`, send_sms quiet-hours `emailFromConnectionId`,
- * `email_extract` `connectionId`, and email-trigger `connectionId` (primary
- * trigger + the additional `triggers` array), recursing into branch arms.
+ * `email_extract` `connectionId`, email-trigger `connectionId`, and
+ * calendar-trigger `connectionId` (primary trigger + the additional
+ * `triggers` array), recursing into branch arms.
  *
  * Deliberately schema-tolerant: stored definitions can predate the current
  * schema, and a disconnect guard that throws on a legacy flow would block the
@@ -121,7 +122,11 @@ export function collectRawWorkspaceConnectionRefs(definition: unknown): string[]
     steps?: unknown[];
   };
   for (const trig of [def.trigger, ...(Array.isArray(def.triggers) ? def.triggers : [])]) {
-    if (trig?.channel === "email" && typeof trig.connectionId === "string" && trig.connectionId) {
+    if (
+      (trig?.channel === "email" || trig?.channel === "calendar") &&
+      typeof trig.connectionId === "string" &&
+      trig.connectionId
+    ) {
       out.add(trig.connectionId);
     }
   }
@@ -201,6 +206,6 @@ export function connectionInUseMessage(flows: FlowConnectionUsage[]): string {
   const plural = flows.length === 1 ? "automation still uses" : "automations still use";
   return (
     `${flows.length} ${plural} this mailbox: ${names}. ` +
-    "Update those automations first (change the email step's From mailbox, or the email trigger), then disconnect."
+    "Update those automations first (change the email step's From mailbox, the email trigger, or the calendar account), then disconnect."
   );
 }

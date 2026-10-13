@@ -26,6 +26,8 @@ function makeSupabase(overrides: {
   updateResult?: DbResult;
   updateThrows?: unknown;
   insertResult?: DbResult;
+  contacts?: DbResult;
+  contactsThrows?: unknown;
 }) {
   const updateEq =
     overrides.updateThrows !== undefined
@@ -47,6 +49,15 @@ function makeSupabase(overrides: {
   const from = vi.fn((table: string) => ({
     select: vi.fn().mockReturnValue({
       eq: vi.fn().mockReturnValue({
+        or: vi.fn().mockReturnValue({
+          limit: vi.fn(async () => {
+            if (table === "contacts") {
+              if (overrides.contactsThrows !== undefined) throw overrides.contactsThrows;
+              return overrides.contacts ?? { data: [], error: null };
+            }
+            return { data: [], error: null };
+          })
+        }),
         maybeSingle: vi.fn(async () => {
           if (table === "businesses") {
             return overrides.business ?? { data: { tier: "standard" }, error: null };
@@ -407,6 +418,37 @@ describe("scheduled SMS dispatch", () => {
       id: "sched-1",
       status: "failed",
       detail: "opt_out_lookup:rpc down"
+    });
+  });
+
+  it("cancels a contact who asked not to be contacted, and fails closed when that lookup breaks", async () => {
+    const flagged = makeSupabase({
+      contacts: { data: [{ do_not_contact: true }], error: null }
+    });
+    expect((await processDueScheduledSms(flagged.supabase, baseOpts)).outcomes[0]).toEqual({
+      id: "sched-1",
+      status: "canceled",
+      detail: "do_not_contact"
+    });
+    expect(flagged.update).toHaveBeenCalledWith({
+      status: "canceled",
+      error: "do_not_contact"
+    });
+
+    const lookupFail = makeSupabase({
+      contacts: { data: null, error: { message: "db down" } }
+    });
+    expect((await processDueScheduledSms(lookupFail.supabase, baseOpts)).outcomes[0]).toEqual({
+      id: "sched-1",
+      status: "failed",
+      detail: "do_not_contact_lookup:do_not_contact lookup: db down"
+    });
+
+    const threw = makeSupabase({ contactsThrows: "nope" });
+    expect((await processDueScheduledSms(threw.supabase, baseOpts)).outcomes[0]).toEqual({
+      id: "sched-1",
+      status: "failed",
+      detail: "do_not_contact_lookup:nope"
     });
   });
 

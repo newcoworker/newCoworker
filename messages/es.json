@@ -2898,6 +2898,15 @@
       "alert": "Alerta",
       "note": "Nota"
     },
+    "doNotContact": {
+      "title": "No contactar",
+      "body": "Esta persona pidió que no la contacten. Las llamadas de seguimiento y los textos automáticos la omiten. Si escribe o llama, tu coworker de IA sigue respondiendo.",
+      "quoteLabel": "Dijo",
+      "undo": "Deshacer",
+      "undoing": "Deshaciendo...",
+      "undoHelp": "Deshacer permite que los seguimientos futuros la incluyan. No reanuda los que ya se detuvieron.",
+      "undoFailed": "No se pudo deshacer. Inténtalo de nuevo."
+    },
     "billing": {
       "title": "Facturación",
       "subtitle": "Plan, minutos de voz y paquetes de recarga",
@@ -3306,7 +3315,10 @@
       "provisionFirst": "Aprovisiona tu coworker para configurar las preferencias de notificaciones.",
       "getStarted": "Comenzar →",
       "preferences": "Preferencias",
-      "recent": "Notificaciones recientes"
+      "recent": "Notificaciones recientes",
+      "addAnotherEmail": "Agregar otro correo",
+      "removeEmail": "Quitar correo",
+      "invalidEmail": "Introduce una dirección de correo válida."
     },
     "phoneDeliverability": {
       "smsUnreachableMx": "Parece un número mexicano. Nuestras líneas de texto solo pueden entregar SMS a números +1 (EE. UU. y Canadá), así que los mensajes y las alertas por SMS no le llegarán. WhatsApp, el correo y las alertas del panel siguen funcionando.",
@@ -4164,6 +4176,20 @@
       "summary": "El correo a {name} no llegó ({address})",
       "sms": "Alerta de New Coworker: nuestro correo a {name} en {address} no llegó (la dirección lo rechazó). Contáctalo por otro medio.",
       "smsWithPhone": "Alerta de New Coworker: nuestro correo a {name} en {address} no llegó (la dirección lo rechazó). Contáctalo al {phone}."
+    },
+    "doNotContactAlert": {
+      "subject": "{name} pidió que no lo contacten",
+      "heading": "{name} pidió que no lo contacten",
+      "intro": "{name} ({phone}) pidió que no lo volvamos a contactar.",
+      "quoteLine": "Dijo: \"{quote}\"",
+      "flowsLine": "Seguimientos detenidos: {flows}.",
+      "noFlows": "No había seguimientos en espera.",
+      "undoNote": "Deshacer está en su ficha de contacto. Permite que los seguimientos futuros lo incluyan. No reanuda los que ya se detuvieron.",
+      "stillAnswers": "Si escribe o llama, tu coworker de IA sigue respondiendo.",
+      "cta": "Abrir contacto",
+      "summary": "{name} pidió que no lo contacten",
+      "sms": "Alerta de [REDACTED]: {name} pidió que no lo contacten (\"{quote}\"). Abre su ficha para deshacer.",
+      "smsWithFlows": "Alerta de [REDACTED]: {name} pidió que no lo contacten (\"{quote}\"). Detenidos: {flows}."
     },
     "calendlyReauth": {
       "subject": "Calendly necesita reconectarse",
