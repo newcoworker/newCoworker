@@ -245,9 +245,8 @@ import { outboundAiCallsAllowedForTier } from "../_shared/outbound_ai_call_tier.
 import { browseActionRefusal } from "../_shared/browse_action_tier.ts";
 import { scheduleDue, type ScheduleConfig } from "../_shared/ai_flows/schedule.ts";
 import {
-  capMicrosForTier,
+  effectiveChatCapMicros,
   geminiCostMicrosFromTokens,
-  readActiveChatCreditMicros,
   readChatSpendMicros,
   resolveChatPeriodStart,
   type SpendSupabase
@@ -5294,8 +5293,10 @@ async function fetchPage(
 
 /**
  * True when this tenant's shared AI spend (owner chat + SMS + AiFlows) has
- * crossed the period cap. Fails OPEN on any read error, a metering blip must
- * never block a lead flow.
+ * crossed the period cap. The cap is the tier base ($5 starter / $10
+ * otherwise) plus active purchased credit, the same effective cap image
+ * generation and the SMS worker trip against. Fails OPEN on any read error,
+ * a metering blip must never block a lead flow.
  */
 async function aiFlowSpendOverCap(supabase: Supabase, businessId: string): Promise<boolean> {
   if (!AIFLOW_SPEND_METERING_ENABLED) return false;
@@ -5303,7 +5304,8 @@ async function aiFlowSpendOverCap(supabase: Supabase, businessId: string): Promi
   try {
     const periodStart = await resolveChatPeriodStart(spend, businessId);
     const spent = await readChatSpendMicros(spend, businessId, periodStart);
-    return spent >= CHAT_SPEND_CAP_MICROS;
+    const capMicros = await effectiveChatCapMicros(spend, businessId, CHAT_SPEND_CAP_MICROS);
+    return spent >= capMicros;
   } catch {
     return false;
   }
@@ -5348,11 +5350,14 @@ async function meterAiFlowSpend(
           Math.max(0, inputChars) / 4,
           Math.max(0, outputChars) / 4
         );
+    // Same effective cap the pre-call gate uses (tier base + purchased
+    // credit). The fuse trips when the running total crosses this number.
+    const capMicros = await effectiveChatCapMicros(spend, run.business_id, CHAT_SPEND_CAP_MICROS);
     const { data, error } = await supabase.rpc("owner_chat_record_spend", {
       p_business_id: run.business_id,
       p_period_start: periodStart,
       p_cost_micros: costMicros,
-      p_cap_micros: CHAT_SPEND_CAP_MICROS,
+      p_cap_micros: capMicros,
       // Ledger event params (observability only, the fuse math above is
       // untouched). Estimated turns carry their chars/4 token guesses so the
       // admin views stay comparable across pricing sources.
@@ -5748,14 +5753,7 @@ async function generateImageStep(
       const spend = supabase as unknown as SpendSupabase;
       const periodStart = await resolveChatPeriodStart(spend, run.business_id);
       const spent = await readChatSpendMicros(spend, run.business_id, periodStart);
-      const credits = await readActiveChatCreditMicros(spend, run.business_id);
-      const { data: bizRow } = await supabase
-        .from("businesses")
-        .select("tier")
-        .eq("id", run.business_id)
-        .maybeSingle();
-      const tier = (bizRow as { tier?: string | null } | null)?.tier ?? null;
-      const capMicros = capMicrosForTier(tier, CHAT_SPEND_CAP_MICROS) + credits;
+      const capMicros = await effectiveChatCapMicros(spend, run.business_id, CHAT_SPEND_CAP_MICROS);
       overCap = spent + flatCostMicros > capMicros;
     } catch {
       overCap = false;

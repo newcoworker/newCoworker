@@ -272,6 +272,45 @@ export async function readActiveChatCreditMicros(
   }
 }
 
+/**
+ * Effective shared AI budget for one business: the tier base ($5 starter,
+ * otherwise `baseCapMicros`, usually the $10 standard cap) plus active
+ * purchased credit (`chat_spend_credit_grants`). AiFlow's spend gate,
+ * image-generation headroom check, and `owner_chat_record_spend`'s
+ * `p_cap_micros` all use this number, the same total `resolveSmsChatCap`
+ * trips against once the caller has applied the tier base.
+ *
+ * Never throws. A businesses read that throws or returns no tier uses the
+ * caller-supplied base (not the starter cap). Credit failures return 0
+ * inside `readActiveChatCreditMicros`, so a blip cannot mint headroom.
+ */
+async function readBusinessTier(
+  supabase: SpendSupabase,
+  businessId: string
+): Promise<string | null> {
+  try {
+    const { data } = await supabase
+      .from("businesses")
+      .select("tier")
+      .eq("id", businessId)
+      .maybeSingle();
+    const raw = (data as { tier?: unknown } | null)?.tier;
+    return typeof raw === "string" ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function effectiveChatCapMicros(
+  supabase: SpendSupabase,
+  businessId: string,
+  baseCapMicros: number
+): Promise<number> {
+  const tier = await readBusinessTier(supabase, businessId);
+  const credits = await readActiveChatCreditMicros(supabase, businessId);
+  return capMicrosForTier(tier, baseCapMicros) + credits;
+}
+
 export type CapDecision = {
   periodStart: string | null;
   overCap: boolean;
