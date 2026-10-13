@@ -24,6 +24,7 @@ describe("resolveNotificationCategory", () => {
     // owner who muted "leads" to cut chatter still needs to hear that the
     // coworker could not reach someone (KYP has leads off, system on).
     expect(resolveNotificationCategory("contact_email_bounce")).toBe("system");
+    expect(resolveNotificationCategory("do_not_contact")).toBe("system");
   });
 
   it("defaults unknown/future kinds to the ungated general category", () => {

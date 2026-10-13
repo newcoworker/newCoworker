@@ -3,7 +3,7 @@
  * how to say it to a person.
  *
  * The outcome token alone stopped being enough once the dial path grew guards
- * and answering-machine detection. `not_placed` now covers six distinct
+ * and answering-machine detection. `not_placed` now covers several distinct
  * refusals and `no_answer` three distinct endings, and a flow that alerts an
  * owner needs the difference while a flow that just retries does not. Rather
  * than grow the outcome union (which would mean auditing every existing flow
@@ -45,6 +45,8 @@ export const CALL_REASON = {
   VOICEMAIL_NO_MESSAGE: "voicemail_no_message",
   /** The lead has texted STOP (or the owner flagged them). Never dial. */
   OPTED_OUT: "recipient_opted_out",
+  /** The contact asked not to be contacted. Follow-up dials skip them. */
+  DO_NOT_CONTACT: "do_not_contact",
   /** Too many dials to this number recently, across every flow. */
   DIAL_CAP: "dial_cap",
   /** Step has a callWindow with outside:"skip" and it is closed right now. */
@@ -89,6 +91,7 @@ export function callOutcomeLabel(
   if (reason === CALL_REASON.VOICEMAIL_LEFT) return "left them a voicemail";
   if (reason === CALL_REASON.VOICEMAIL_NO_MESSAGE) return "reached their voicemail";
   if (reason === CALL_REASON.OPTED_OUT) return "did not call: they asked us to stop texting";
+  if (reason === CALL_REASON.DO_NOT_CONTACT) return "did not call: they asked not to be contacted";
   if (reason === CALL_REASON.DIAL_CAP) return "did not call: already tried them several times today";
   if (reason === CALL_REASON.OUTSIDE_CALL_WINDOW) return "did not call: outside calling hours";
   if (reason === CALL_REASON.TIER_BLOCKED) return "did not call: outbound calling is not on this plan";

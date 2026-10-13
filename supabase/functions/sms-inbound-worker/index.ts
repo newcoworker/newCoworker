@@ -51,6 +51,7 @@ import { loadContactTimeline } from "../_shared/contact_context.ts";
 import { loadRecentSmsTranscript } from "../_shared/sms_transcript.ts";
 import { escalateToHuman } from "../_shared/needs_human.ts";
 import { sendCustomerReplyAlert } from "../_shared/customer_reply_alert.ts";
+import { postDoNotContactReview } from "../_shared/do_not_contact.ts";
 import {
   NO_EM_DASH_PROMPT_LINE,
   US_SPELLING_PROMPT_LINE,
@@ -1131,6 +1132,34 @@ serve(async (req: Request) => {
         notifyUrl: `${supabaseUrl}/functions/v1/notifications`,
         bearer: serviceKey
       });
+    }
+
+    // Plain-language "please stop calling me" (any language). STOP keywords
+    // never reach this worker. Best-effort and never suppresses the reply:
+    // a conversation they start is still answered. A staff text must not
+    // flag the owner.
+    if (!job.staff_kind && fromE164 && userText.trim()) {
+      const platformBase =
+        Deno.env.get("PLATFORM_PUBLIC_BASE_URL") ??
+        Deno.env.get("AIFLOW_PLATFORM_URL") ??
+        OWNER_SMS_PLATFORM_URL ??
+        Deno.env.get("NEXT_PUBLIC_APP_URL") ??
+        "";
+      try {
+        await postDoNotContactReview({
+          platformBaseUrl: platformBase,
+          bearer: Deno.env.get("INTERNAL_CRON_SECRET") ?? "",
+          body: {
+            source: "sms",
+            businessId: job.business_id,
+            phoneE164: fromE164,
+            message: userText,
+            sourceId: job.id
+          }
+        });
+      } catch (err) {
+        console.error("do_not_contact sms", err);
+      }
     }
 
     // AiFlow suppression: a matched flow with options.suppressDefaultReply owns

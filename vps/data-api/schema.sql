@@ -77,6 +77,12 @@ alter table contacts add column if not exists marketing_unsubscribed_at timestam
 alter table contacts add column if not exists preferred_language text;
 alter table contacts add column if not exists language_source text;
 alter table contacts add column if not exists lead_source text;
+alter table contacts add column if not exists do_not_contact boolean not null default false;
+alter table contacts add column if not exists do_not_contact_at timestamp with time zone;
+alter table contacts add column if not exists do_not_contact_reason text;
+alter table contacts add column if not exists do_not_contact_quote text;
+alter table contacts add column if not exists do_not_contact_source text;
+alter table contacts add column if not exists do_not_contact_source_id text;
 
 do $$ declare c record; begin
   for c in select conname from pg_constraint
@@ -340,6 +346,8 @@ alter table voice_call_transcripts add column if not exists answering_machine_re
 alter table voice_call_transcripts add column if not exists voicemail_left boolean not null default false;
 alter table voice_call_transcripts add column if not exists voicemail_verbatim_score double precision;
 alter table voice_call_transcripts add column if not exists interpreted_from_turn_index integer;
+alter table voice_call_transcripts add column if not exists dnc_checked_at timestamp with time zone;
+alter table voice_call_transcripts add column if not exists dnc_attempts integer not null default 0;
 
 do $$ declare c record; begin
   for c in select conname from pg_constraint
