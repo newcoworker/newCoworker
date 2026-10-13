@@ -23,7 +23,7 @@ import {
   getEmailBody,
   getEmailLogRow,
   threadsAnsweredByFlow,
-  listEmailLog,
+  listEmailLogPage,
   listEmailLogForAddress,
   recordInboundTriggerEmail,
   recordNotificationEmail,
@@ -34,11 +34,13 @@ import {
 } from "@/lib/db/email-log";
 import { softDeleteContentRows } from "@/lib/residency/row-delete";
 
-/** listEmailLog chains select → eq → is(deleted_at) → order → limit. */
+/** listEmailLogPage chains select → eq → is(deleted_at) → order → order → limit. */
 function listChain(result: { data: unknown; error: { message: string } | null }) {
   const limit = vi.fn().mockResolvedValue(result);
-  const order = vi.fn(() => ({ limit }));
-  const is = vi.fn(() => ({ order }));
+  const order = vi.fn();
+  const ordered = { order, limit };
+  order.mockReturnValue(ordered);
+  const is = vi.fn(() => ordered);
   const eq = vi.fn(() => ({ is }));
   const select = vi.fn(() => ({ eq }));
   return { select, eq, is, order, limit };
@@ -93,28 +95,29 @@ describe("email_log importance normalization", () => {
     // The true branch matters: without it a scored row would read back unscored
     // and the Emails page sort would silently do nothing.
     const c = listChain({ data: [{ ...ROW, importance: 7 }], error: null });
-    const [row] = await listEmailLog("biz", {}, makeDb(c) as never);
-    expect(row.importance).toBe(7);
+    const scored = await listEmailLogPage("biz", {}, makeDb(c) as never);
+    expect(scored.rows[0]?.importance).toBe(7);
 
     const c2 = listChain({ data: [{ ...ROW, importance: "7" }], error: null });
-    const [row2] = await listEmailLog("biz", {}, makeDb(c2) as never);
-    expect(row2.importance).toBeNull();
+    const unscored = await listEmailLogPage("biz", {}, makeDb(c2) as never);
+    expect(unscored.rows[0]?.importance).toBeNull();
   });
 });
 
-describe("listEmailLog", () => {
+describe("listEmailLogPage", () => {
   it("excludes alert mail with NOT IN rather than an allowlist", async () => {
     // An allowlist of "every other source" would silently drop any source
     // added later from the Emails page; excluding is the direction that fails
     // safe. `source` is NOT NULL, so PostgREST's NOT-IN dropping NULLs (which
     // the box mirrors) cannot lose rows here.
     const limit = vi.fn().mockResolvedValue({ data: [], error: null });
-    const order = vi.fn(() => ({ limit }));
+    const order = vi.fn();
+    order.mockReturnValue({ order, limit });
     const not = vi.fn(() => ({ order }));
     const is = vi.fn(() => ({ not }));
     const eq = vi.fn(() => ({ is }));
     const select = vi.fn(() => ({ eq }));
-    await listEmailLog(
+    await listEmailLogPage(
       "biz",
       { excludeSources: ["notification"] },
       makeDb({ select }) as never
@@ -124,8 +127,8 @@ describe("listEmailLog", () => {
 
   it("returns rows newest-first with the default limit", async () => {
     const c = listChain({ data: [ROW], error: null });
-    const rows = await listEmailLog("biz", {}, makeDb(c) as never);
-    expect(rows).toEqual([
+    const page = await listEmailLogPage("biz", {}, makeDb(c) as never);
+    expect(page.rows).toEqual([
       {
         ...ROW,
         is_read: false,
@@ -145,32 +148,36 @@ describe("listEmailLog", () => {
     // Soft-deleted mail must never show in the inbox.
     expect(c.is).toHaveBeenCalledWith("deleted_at", null);
     expect(c.order).toHaveBeenCalledWith("created_at", { ascending: false });
-    expect(c.limit).toHaveBeenCalledWith(EMAIL_LOG_DEFAULT_LIMIT);
+    expect(c.order).toHaveBeenCalledWith("id", { ascending: false });
+    expect(c.limit).toHaveBeenCalledWith(41);
   });
 
   it("clamps oversized and tiny limits", async () => {
     const c = listChain({ data: [], error: null });
-    await listEmailLog("biz", { limit: 99999 }, makeDb(c) as never);
-    expect(c.limit).toHaveBeenCalledWith(EMAIL_LOG_MAX_LIMIT);
-    await listEmailLog("biz", { limit: 0 }, makeDb(c) as never);
-    expect(c.limit).toHaveBeenCalledWith(1);
-    await listEmailLog("biz", { limit: Number.NaN }, makeDb(c) as never);
-    expect(c.limit).toHaveBeenCalledWith(EMAIL_LOG_DEFAULT_LIMIT);
+    await listEmailLogPage("biz", { limit: 99999 }, makeDb(c) as never);
+    expect(c.limit).toHaveBeenCalledWith(101);
+    await listEmailLogPage("biz", { limit: 0 }, makeDb(c) as never);
+    expect(c.limit).toHaveBeenCalledWith(2);
+    await listEmailLogPage("biz", { limit: Number.NaN }, makeDb(c) as never);
+    expect(c.limit).toHaveBeenCalledWith(41);
   });
 
   it("handles null data and surfaces query errors", async () => {
     const empty = listChain({ data: null, error: null });
-    await expect(listEmailLog("biz", {}, makeDb(empty) as never)).resolves.toEqual([]);
+    await expect(listEmailLogPage("biz", {}, makeDb(empty) as never)).resolves.toEqual({
+      rows: [],
+      nextCursor: null
+    });
     const broken = listChain({ data: null, error: { message: "boom" } });
-    await expect(listEmailLog("biz", {}, makeDb(broken) as never)).rejects.toThrow(
-      "listEmailLog: boom"
+    await expect(listEmailLogPage("biz", {}, makeDb(broken) as never)).rejects.toThrow(
+      "listEmailLogPage: boom"
     );
   });
 
   it("uses the default service client when none is injected", async () => {
     const c = listChain({ data: [], error: null });
     defaultClientSpy.mockResolvedValueOnce(makeDb(c));
-    await expect(listEmailLog("biz")).resolves.toEqual([]);
+    await expect(listEmailLogPage("biz")).resolves.toEqual({ rows: [], nextCursor: null });
   });
 });
 

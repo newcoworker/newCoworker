@@ -39,11 +39,11 @@ export function decodeKeysetCursor(raw: string | null | undefined): KeysetCursor
  * Which half of a nulls-last keyset the cursor points at.
  * `at === ""` means the client is already walking the null/empty tail.
  */
-export type KeysetPhase =
+type KeysetPhase =
   | { phase: "values"; cursor: KeysetCursor | null }
   | { phase: "nulls"; afterId: string };
 
-export function keysetPhase(raw: string | null | undefined): KeysetPhase {
+function keysetPhase(raw: string | null | undefined): KeysetPhase {
   const cursor = decodeKeysetCursor(raw);
   if (!cursor) return { phase: "values", cursor: null };
   if (cursor.at === "") return { phase: "nulls", afterId: cursor.id };
@@ -166,41 +166,3 @@ export function newestGroupsCoverPage(
   return cutoff !== undefined && cutoff > oldestFetchedAt;
 }
 
-/**
- * Merge several ordered arms, drop duplicate ids, keep the first `limit`.
- *
- * `compare` is the same order each arm was fetched in. An arm longer than
- * `limit` was fetched as `limit + 1`, so it may still hold rows that belong
- * on a later page. The cursor is the last kept row. A follow-up page that
- * comes back empty means that conservative cursor had nothing new behind it.
- */
-export function mergeKeysetArms<T>(
-  arms: readonly (readonly T[])[],
-  limit: number,
-  compare: (a: T, b: T) => number,
-  idOf: (row: T) => string,
-  cursorOf: (row: T) => { at: string | null | undefined; id: string }
-): KeysetPage<T> {
-  const sorted = [...arms.flat()].sort((a, b) => {
-    const byKey = compare(a, b);
-    if (byKey !== 0) return byKey;
-    return idOf(a) < idOf(b) ? -1 : idOf(a) > idOf(b) ? 1 : 0;
-  });
-  const seen = new Set<string>();
-  const unique: T[] = [];
-  for (const row of sorted) {
-    const id = idOf(row);
-    if (seen.has(id)) continue;
-    seen.add(id);
-    unique.push(row);
-  }
-  const armMayHaveMore = arms.some((arm) => arm.length > limit);
-  const page = sliceKeysetPage(unique, limit, cursorOf);
-  if (page.nextCursor !== null) return page;
-  if (armMayHaveMore && page.rows.length > 0) {
-    const last = page.rows[page.rows.length - 1]!;
-    const cursor = cursorOf(last);
-    return { rows: page.rows, nextCursor: encodeKeysetCursor(cursor.at, cursor.id) };
-  }
-  return page;
-}

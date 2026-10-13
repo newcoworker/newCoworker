@@ -227,92 +227,7 @@ function normalizeEmailLogRow(row: EmailLogRow): EmailLogRow {
   };
 }
 
-/** Most-recent-first email activity for a business. */
-export async function listEmailLog(
-  businessId: string,
-  options: ListEmailLogFilters = {},
-  client?: SupabaseClient
-): Promise<EmailLogRow[]> {
-  const db = client ?? (await createSupabaseServiceClient());
-  const raw = options.limit;
-  const limit = Math.max(
-    1,
-    Math.min(
-      typeof raw === "number" && Number.isFinite(raw) ? raw : EMAIL_LOG_DEFAULT_LIMIT,
-      EMAIL_LOG_MAX_LIMIT
-    )
-  );
-  const vpsReadMode = await isVpsReadMode(businessId, db);
-  if (vpsReadMode) {
-    const filters: DataApiFilter[] = [
-      { column: "business_id", op: "eq", value: businessId },
-      { column: "deleted_at", op: "is", value: null }
-    ];
-    if (options.inbox === true) {
-      filters.push({ column: "direction", op: "eq", value: "inbound" });
-      filters.push({ column: "archived_at", op: "is", value: null });
-      filters.push({ column: "folder", op: "is", value: null });
-    } else if (options.direction) {
-      filters.push({ column: "direction", op: "eq", value: options.direction });
-    }
-    if (options.inbox === false) {
-      filters.push({ column: "archived_at", op: "is", value: null, negate: true });
-    }
-    if (options.unreadOnly) {
-      filters.push({ column: "is_read", op: "eq", value: false });
-    }
-    if (options.folder) {
-      filters.push({ column: "folder", op: "eq", value: options.folder });
-    }
-    if (options.sources?.length) {
-      filters.push({ column: "source", op: "in", value: options.sources });
-    }
-    if (options.excludeSources?.length) {
-      filters.push({
-        column: "source",
-        op: "in",
-        value: options.excludeSources,
-        negate: true
-      });
-    }
-    if (options.label) {
-      filters.push({ column: "labels", op: "contains", value: [options.label] });
-    }
-    const rows = await readMovedRows<EmailLogRow>(businessId, {
-      table: "email_log",
-      columns: EMAIL_LOG_BOX_COLUMNS,
-      filters,
-      order: [{ column: "created_at", ascending: false }],
-      limit
-    });
-    return rows.map(normalizeEmailLogRow);
-  }
-  let q = db
-    .from("email_log")
-    .select(EMAIL_LOG_SELECT)
-    .eq("business_id", businessId)
-    .is("deleted_at", null);
-  if (options.inbox === true) {
-    q = q.eq("direction", "inbound").is("archived_at", null).is("folder", null);
-  } else if (options.direction) {
-    q = q.eq("direction", options.direction);
-  }
-  if (options.inbox === false) q = q.not("archived_at", "is", null);
-  if (options.unreadOnly) q = q.eq("is_read", false);
-  if (options.folder) q = q.eq("folder", options.folder);
-  if (options.sources?.length) q = q.in("source", options.sources);
-  if (options.excludeSources?.length) {
-    // `source` is NOT NULL, so a NOT-IN that excludes NULLs (which the
-    // box mirrors deliberately) cannot drop rows here.
-    q = q.not("source", "in", `(${options.excludeSources.join(",")})`);
-  }
-  if (options.label) q = q.contains("labels", [options.label]);
-  const { data, error } = await q.order("created_at", { ascending: false }).limit(limit);
-  if (error) throw new Error(`listEmailLog: ${error.message}`);
-  return ((data as EmailLogRow[] | null) ?? []).map(normalizeEmailLogRow);
-}
-
-export type EmailLogSort = "created_at" | "subject" | "importance";
+type EmailLogSort = "created_at" | "subject" | "importance";
 
 export type EmailLogPage = {
   rows: EmailLogRow[];
@@ -406,6 +321,48 @@ function emailBoxFilters(businessId: string, options: ListEmailLogFilters): Data
   return filters;
 }
 
+/**
+ * Pin a connected mailbox without a substring match.
+ *
+ * Outbound mail is ours on `from_email`. Inbound mail is ours on `to_email`.
+ * Matching both columns, or matching with a bare contains pattern, pulls in
+ * the other mailbox when one address is a suffix of another, and it pulls in
+ * a customer whose address merely contains the mailbox. A bare address matches
+ * exactly. `Name <addr>` matches the bracketed form, which is anchored by `<`
+ * so a longer local-part cannot suffix-match.
+ */
+function ourAddressOrFilter(address: string): string {
+  const exact = quoteFilterLiteral(address);
+  const bracket = quoteFilterLiteral(`%<${escapeLikeLiteral(address)}>`);
+  const outbound = `and(direction.eq.outbound,or(from_email.eq.${exact},from_email.ilike.${bracket}))`;
+  const inbound = `and(direction.eq.inbound,or(to_email.eq.${exact},to_email.ilike.${bracket}))`;
+  return `${outbound},${inbound}`;
+}
+
+function ourAddressBoxFilter(address: string): DataApiFilter {
+  const bracket = `%<${escapeLikeLiteral(address)}>`;
+  return {
+    or: [
+      [
+        { column: "direction", op: "eq", value: "outbound" },
+        { column: "from_email", op: "eq", value: address }
+      ],
+      [
+        { column: "direction", op: "eq", value: "outbound" },
+        { column: "from_email", op: "ilike", value: bracket }
+      ],
+      [
+        { column: "direction", op: "eq", value: "inbound" },
+        { column: "to_email", op: "eq", value: address }
+      ],
+      [
+        { column: "direction", op: "eq", value: "inbound" },
+        { column: "to_email", op: "ilike", value: bracket }
+      ]
+    ]
+  };
+}
+
 function pushEmailSearch(filters: DataApiFilter[], options: ListEmailLogPageOptions): void {
   const query = options.query?.trim() ?? "";
   if (query) {
@@ -417,12 +374,7 @@ function pushEmailSearch(filters: DataApiFilter[], options: ListEmailLogPageOpti
   if (options.ourAddress === "") {
     filters.push({ column: "id", op: "eq", value: NO_MAILBOX_MATCH_ID });
   } else if (options.ourAddress) {
-    const pattern = `%${escapeLikeLiteral(options.ourAddress)}%`;
-    filters.push({
-      or: (["from_email", "to_email"] as const).map((column) => [
-        { column, op: "ilike" as const, value: pattern }
-      ])
-    });
+    filters.push(ourAddressBoxFilter(options.ourAddress));
   }
 }
 
@@ -539,9 +491,7 @@ export async function listEmailLogPage(
     const search = ilikeOrFilter(EMAIL_SEARCH_COLUMNS, options.query);
     if (search) next = next.or(search);
     if (options.ourAddress === "") next = next.eq("id", NO_MAILBOX_MATCH_ID);
-    else if (options.ourAddress) {
-      next = next.or(ilikeOrFilter(["from_email", "to_email"], options.ourAddress) as string);
-    }
+    else if (options.ourAddress) next = next.or(ourAddressOrFilter(options.ourAddress));
     return next;
   };
   const finish = async (q: EmailQuery) => {

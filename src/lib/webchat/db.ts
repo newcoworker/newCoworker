@@ -345,26 +345,7 @@ export async function touchWebchatSession(
 }
 
 /** A session row plus its message count, for the owner's Web chat list. */
-export type WebchatSessionSummary = WebchatSessionRow & { message_count: number };
-
-export async function listWebchatSessionsForBusiness(
-  businessId: string,
-  opts: { limit?: number } = {},
-  client?: SupabaseClient
-): Promise<WebchatSessionSummary[]> {
-  const db = client ?? (await createSupabaseServiceClient());
-  const limit = opts.limit ?? 50;
-  const { data, error } = await db
-    .from("webchat_sessions")
-    .select(
-      "id, business_id, session_token_sha256, visitor_name, visitor_email, visitor_phone, rowboat_conversation_id, rowboat_state, visitor_meta, last_seen_at, created_at, webchat_messages(count)"
-    )
-    .eq("business_id", businessId)
-    .order("last_seen_at", { ascending: false })
-    .limit(limit);
-  if (error) throw new Error(`listWebchatSessionsForBusiness: ${error.message}`);
-  return webchatSummaries(data);
-}
+type WebchatSessionSummary = WebchatSessionRow & { message_count: number };
 
 const WEBCHAT_LIST_SELECT =
   "id, business_id, session_token_sha256, visitor_name, visitor_email, visitor_phone, rowboat_conversation_id, rowboat_state, visitor_meta, last_seen_at, created_at, webchat_messages(count)";

@@ -4,8 +4,6 @@ import {
   encodeKeysetCursor,
   ilikeOrFilter,
   keysetOrFilter,
-  keysetPhase,
-  mergeKeysetArms,
   newestGroupsCoverPage,
   quotedIlikePattern,
   quoteFilterLiteral,
@@ -26,7 +24,6 @@ describe("keyset cursors", () => {
     const raw = encodeKeysetCursor("", "row-9");
     expect(raw.startsWith("|")).toBe(true);
     expect(decodeKeysetCursor(raw)).toEqual({ at: "", id: "row-9" });
-    expect(keysetPhase(raw)).toEqual({ phase: "nulls", afterId: "row-9" });
   });
 
   it("treats a missing cursor as the first values page", () => {
@@ -36,7 +33,6 @@ describe("keyset cursors", () => {
     expect(decodeKeysetCursor("")).toBeNull();
     expect(decodeKeysetCursor("no-separator")).toBeNull();
     expect(decodeKeysetCursor("trailing|")).toBeNull();
-    expect(keysetPhase(undefined)).toEqual({ phase: "values", cursor: null });
   });
 
   it("splits on the last pipe so a sort value can contain one", () => {
@@ -181,82 +177,5 @@ describe("newestGroupsCoverPage", () => {
     expect(newestGroupsCoverPage(["3", "2", "1"], 2, "0")).toBe(true);
     expect(newestGroupsCoverPage(["3", "2", "1"], 2, "1")).toBe(false);
     expect(newestGroupsCoverPage(["3", "2"], 2, "0")).toBe(false);
-  });
-});
-
-describe("mergeKeysetArms", () => {
-  const cursorOf = (row: { at: string; id: string }) => row;
-
-  it("keeps the cursor of the last real row", () => {
-    const page = mergeKeysetArms(
-      [
-        [
-          { at: "3", id: "a" },
-          { at: "1", id: "c" }
-        ],
-        [{ at: "2", id: "b" }]
-      ],
-      2,
-      (a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0),
-      (row) => row.id,
-      cursorOf
-    );
-    expect(page.rows.map((row) => row.id)).toEqual(["a", "b"]);
-    expect(page.nextCursor).toBe("2|b");
-  });
-
-  it("drops a duplicate id and still signals more when an arm was truncated", () => {
-    const page = mergeKeysetArms(
-      [
-        [
-          { at: "3", id: "a" },
-          { at: "1", id: "a" },
-          { at: "0", id: "a" }
-        ]
-      ],
-      2,
-      (a, b) => (a.at < b.at ? 1 : -1),
-      (row) => row.id,
-      cursorOf
-    );
-    expect(page.rows).toEqual([{ at: "3", id: "a" }]);
-    expect(page.nextCursor).toBe("3|a");
-  });
-
-  it("orders tied sort values by id, including a duplicate id", () => {
-    const page = mergeKeysetArms(
-      [
-        [
-          { at: "1", id: "b" },
-          { at: "1", id: "a" },
-          { at: "1", id: "a" }
-        ]
-      ],
-      5,
-      () => 0,
-      (row) => row.id,
-      (row) => row
-    );
-    expect(page.rows.map((row) => row.id)).toEqual(["a", "b"]);
-    expect(page.nextCursor).toBeNull();
-    const greaterFirst = mergeKeysetArms(
-      [[{ at: "1", id: "a" }, { at: "1", id: "z" }]],
-      5,
-      () => 0,
-      (row) => row.id,
-      (row) => row
-    );
-    expect(greaterFirst.rows.map((row) => row.id)).toEqual(["a", "z"]);
-  });
-
-  it("ends when every arm fit and nothing was truncated", () => {
-    const page = mergeKeysetArms(
-      [[{ at: "3", id: "a" }]],
-      2,
-      () => 0,
-      (row) => row.id,
-      cursorOf
-    );
-    expect(page.nextCursor).toBeNull();
   });
 });

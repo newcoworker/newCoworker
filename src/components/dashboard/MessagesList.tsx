@@ -9,7 +9,7 @@ import { SearchControl } from "@/components/dashboard/SearchControl";
 import { ConversationScroll } from "@/components/dashboard/ConversationScroll";
 import { usePersistentSort } from "@/components/dashboard/usePersistentSort";
 import { InfiniteScrollFooter } from "@/components/dashboard/InfiniteScrollFooter";
-import { fetchDashboardData, useInfinitePage } from "@/components/dashboard/useInfinitePage";
+import { fetchDashboardData, infinitePageKey, useInfinitePage } from "@/components/dashboard/useInfinitePage";
 
 /**
  * One conversation row, pre-resolved on the server: `name` already accounts for
@@ -49,7 +49,7 @@ export function MessagesList({
   const page = useInfinitePage<MessageListRow>({
     initialRows: rows,
     initialCursor,
-    serverKey: "lastMessageAt|desc|",
+    serverKey: infinitePageKey({ sortField: "lastMessageAt", sortDir: "desc", query: "" }),
     sortField: sort.field,
     sortDir: sort.dir,
     query,

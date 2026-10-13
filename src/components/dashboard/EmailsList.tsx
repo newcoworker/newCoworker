@@ -14,10 +14,11 @@ import { SearchControl } from "@/components/dashboard/SearchControl";
 import { ConversationScroll } from "@/components/dashboard/ConversationScroll";
 import { usePersistentSort } from "@/components/dashboard/usePersistentSort";
 import { InfiniteScrollFooter } from "@/components/dashboard/InfiniteScrollFooter";
-import { fetchDashboardData, useInfinitePage } from "@/components/dashboard/useInfinitePage";
+import { fetchDashboardData, infinitePageKey, useInfinitePage } from "@/components/dashboard/useInfinitePage";
 import {
   AI_MAILBOX_KEY,
   connectedMailboxAddress,
+  rowMatchesMailbox,
   type MailboxOption
 } from "@/lib/dashboard/email-mailbox";
 import {
@@ -913,7 +914,12 @@ export function EmailsList({
   const mail = useInfinitePage({
     initialRows: rows,
     initialCursor,
-    serverKey: `created_at|desc||${initialView}|${initialFolder}|${initialLabel}|${initialMailbox}`,
+    serverKey: infinitePageKey({
+      sortField: "created_at",
+      sortDir: "desc",
+      query: "",
+      resetKey: `${initialView}|${initialFolder}|${initialLabel}|${initialMailbox}`
+    }),
     sortField: sort.field,
     sortDir: sort.dir,
     query,
@@ -939,7 +945,9 @@ export function EmailsList({
       );
     }
   });
-  const listRows = mail.rows;
+  const listRows = mail.rows.filter((row) =>
+    rowMatchesMailbox(row, mailboxFilter, mailboxOptions)
+  );
   const unmatchedIds = listRows.filter(isUnmatchedInbound).map((row) => row.id);
   const selected =
     listRows.find((row) => row.id === selectedId) ??

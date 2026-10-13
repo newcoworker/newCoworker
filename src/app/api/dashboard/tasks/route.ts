@@ -75,7 +75,7 @@ const querySchema = z.object({
 const TASK_SCAN_PAGE = 200;
 const REASONING_PER_TASK = 3;
 const ACTIVITY_PER_TASK = 3;
-/** Parallel lookups for per-lead reasoning, so 1000 cards do not open 1000 sockets. */
+/** Parallel lookups for the page's reasoning rows, so one page does not open one socket per card. */
 const REASONING_CONCURRENCY = 20;
 
 type RunRow = {
@@ -131,6 +131,111 @@ async function mapPool<T>(
     }
   });
   await Promise.all(workers);
+}
+
+const IN_LIST_CHUNK = 100;
+
+type GoalStepRow = {
+  run_id: string;
+  step_type: string;
+  status: string;
+  result: Record<string, unknown> | null;
+  updated_at: string;
+};
+
+/** Goals, reasoning, and activity for the page only, with `.in()` lists chunked. */
+async function enrichTaskPage(
+  db: Awaited<ReturnType<typeof createSupabaseServiceClient>>,
+  businessId: string,
+  tasks: TaskCardData[],
+  contactsByPhone: Map<string, { alias_e164s: string[] | null }>,
+  contactNames: Map<string, ContactName>
+): Promise<void> {
+  const pageRunIds = [...new Set(tasks.flatMap((task) => task.runs.map((run) => run.id)))];
+  const goalsByRun = new Map<string, GoalTimelineEntry[]>();
+  if (pageRunIds.length > 0) {
+    const goalRows: GoalStepRow[] = [];
+    for (let i = 0; i < pageRunIds.length; i += IN_LIST_CHUNK) {
+      const chunk = pageRunIds.slice(i, i + IN_LIST_CHUNK);
+      const { data, error } = await db
+        .from("ai_flow_run_steps")
+        .select("run_id, step_type, status, result, updated_at")
+        .eq("business_id", businessId)
+        .eq("step_type", "goal")
+        .in("run_id", chunk);
+      if (error) throw new Error(`tasks: goal steps: ${error.message}`);
+      goalRows.push(...((data ?? []) as GoalStepRow[]));
+    }
+    for (const entry of goalTimeline(goalRows)) {
+      const list = goalsByRun.get(entry.runId) ?? [];
+      list.push(entry);
+      goalsByRun.set(entry.runId, list);
+    }
+  }
+
+  const reasoningByPhone = new Map<string, TaskReasoningView[]>();
+  await mapPool(
+    tasks.map((task) => task.e164),
+    REASONING_CONCURRENCY,
+    async (phone) => {
+      const numbers = [phone, ...(contactsByPhone.get(phone)?.alias_e164s ?? [])];
+      const { data, error } = await db
+        .from("ai_reply_reasoning")
+        .select("intent, rationale, escalated, reply_preview, created_at")
+        .eq("business_id", businessId)
+        .in("contact_e164", numbers)
+        .order("created_at", { ascending: false })
+        .limit(REASONING_PER_TASK);
+      if (error) throw new Error(`tasks: reasoning: ${error.message}`);
+      const rows = (data ?? []) as Array<{
+        intent: string;
+        rationale: string;
+        escalated: boolean;
+        reply_preview: string | null;
+        created_at: string;
+      }>;
+      if (rows.length > 0) {
+        reasoningByPhone.set(
+          phone,
+          rows.map((row) => ({
+            intent: row.intent,
+            rationale: row.rationale,
+            escalated: row.escalated,
+            replyPreview: row.reply_preview,
+            at: row.created_at
+          }))
+        );
+      }
+    }
+  );
+
+  const activityNumbers = [
+    ...new Set(
+      tasks.flatMap((task) => [task.e164, ...(contactsByPhone.get(task.e164)?.alias_e164s ?? [])])
+    )
+  ];
+  const activityByPhone = await getActivityForContacts(
+    businessId,
+    activityNumbers,
+    {
+      perContact: ACTIVITY_PER_TASK,
+      contactNames,
+      scanLimit: Math.min(1000, Math.max(200, activityNumbers.length * ACTIVITY_PER_TASK))
+    },
+    db
+  ).catch(() => new Map<string, ActivityItem[]>());
+
+  for (const task of tasks) {
+    const aliases = contactsByPhone.get(task.e164)?.alias_e164s ?? [];
+    task.goals = task.runs.flatMap((run) =>
+      (goalsByRun.get(run.id) ?? []).map((goal) => ({ ...goal, flowName: run.flowName }))
+    );
+    task.reasoning = reasoningByPhone.get(task.e164) ?? [];
+    task.activity = [task.e164, ...aliases]
+      .flatMap((number) => activityByPhone.get(number) ?? [])
+      .sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0))
+      .slice(0, ACTIVITY_PER_TASK);
+  }
 }
 
 export type TaskCardData = {
@@ -347,98 +452,13 @@ export async function GET(request: Request) {
     }));
     const employeeNameById = new Map(employees.map((m) => [m.id, m.name]));
 
-    // 5) Goal checkpoints recorded on the shown runs.
-    const goalsByRun = new Map<string, GoalTimelineEntry[]>();
-    if (runs.length > 0) {
-      const { data: goalData, error: goalErr } = await db
-        .from("ai_flow_run_steps")
-        .select("run_id, step_type, status, result, updated_at")
-        .eq("business_id", businessId)
-        .eq("step_type", "goal")
-        .in("run_id", runs.map((r) => r.id));
-      if (goalErr) throw new Error(`tasks: goal steps: ${goalErr.message}`);
-      for (const entry of goalTimeline(
-        (goalData ?? []) as Array<{
-          run_id: string;
-          step_type: string;
-          status: string;
-          result: Record<string, unknown> | null;
-          updated_at: string;
-        }>
-      )) {
-        const list = goalsByRun.get(entry.runId) ?? [];
-        list.push(entry);
-        goalsByRun.set(entry.runId, list);
-      }
-    }
-
-    // 6) Latest response reasoning per lead. Fetched PER CONTACT (small,
-    // index-served lookups in parallel) rather than one globally-capped
-    // query: a single chatty lead would otherwise exhaust the cap and starve
-    // every other card's reasoning section. Alias-aware: replies to a
-    // merged-away number stored their reasoning under that alias, so each
-    // card reads its primary AND its aliases (keyed back to the primary).
-    const reasoningByPhone = new Map<string, TaskReasoningView[]>();
+    // Display names for the whole board. Reasoning, goals, and the activity
+    // feed wait until the page is chosen: those reads used to run for every
+    // lead, then throw away all but 40.
     const allPhones = [...contactsByPhone.keys()];
-    await mapPool(allPhones, REASONING_CONCURRENCY, async (phone) => {
-      const numbers = [phone, ...(contactsByPhone.get(phone)?.alias_e164s ?? [])];
-      const { data, error } = await db
-        .from("ai_reply_reasoning")
-        .select("intent, rationale, escalated, reply_preview, created_at")
-        .eq("business_id", businessId)
-        .in("contact_e164", numbers)
-        .order("created_at", { ascending: false })
-        .limit(REASONING_PER_TASK);
-      if (error) throw new Error(`tasks: reasoning: ${error.message}`);
-      const rows = (data ?? []) as Array<{
-        intent: string;
-        rationale: string;
-        escalated: boolean;
-        reply_preview: string | null;
-        created_at: string;
-      }>;
-      if (rows.length > 0) {
-        reasoningByPhone.set(
-          phone,
-          rows.map((row) => ({
-            intent: row.intent,
-            rationale: row.rationale,
-            escalated: row.escalated,
-            replyPreview: row.reply_preview,
-            at: row.created_at
-          }))
-        );
-      }
-    });
-
-    // Display names (owner/employee overlays + manual labels win).
     const contactNames = await resolveContactNames(businessId, allPhones, db).catch(
       () => new Map<string, ContactName>()
     );
-
-    // Recent cross-channel activity per lead, batched over every card's
-    // numbers (primary + merge aliases) in one IN() query per source.
-    // Best-effort: a feed error never blocks the board.
-    const activityNumbers = [
-      ...new Set(
-        [...contactsByPhone.values()].flatMap((c) => [
-          c.customer_e164,
-          ...(c.alias_e164s ?? [])
-        ])
-      )
-    ];
-    const activityByPhone = await getActivityForContacts(
-      businessId,
-      activityNumbers,
-      {
-        perContact: ACTIVITY_PER_TASK,
-        contactNames,
-        // Default scan is 200 across ALL leads; with hundreds of cards that
-        // starves everyone after the first chatty few. Size it to the board.
-        scanLimit: Math.min(1000, Math.max(200, activityNumbers.length * ACTIVITY_PER_TASK))
-      },
-      db
-    ).catch(() => new Map<string, ActivityItem[]>());
 
     // ── Compose the cards ──────────────────────────────────────────────────
     const cards: TaskCardData[] = [];
@@ -465,13 +485,6 @@ export async function GET(request: Request) {
           updatedAt: run.updated_at
         };
       });
-
-      const goals = leadRuns.flatMap((run) =>
-        (goalsByRun.get(run.id) ?? []).map((g) => ({
-          ...g,
-          flowName: flowsById.get(run.flow_id)?.name ?? "AiFlow"
-        }))
-      );
 
       // Who claimed the lead (routing state on the newest run that has one).
       let claimedBy: string | null = null;
@@ -504,12 +517,6 @@ export async function GET(request: Request) {
         [contact.updated_at, ...leadRuns.map((r) => r.updated_at)].sort().at(-1) ??
         contact.updated_at;
 
-      // Fold alias-keyed activity into the primary's card (merged profiles).
-      const activity = [phone, ...(contact.alias_e164s ?? [])]
-        .flatMap((n) => activityByPhone.get(n) ?? [])
-        .sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0))
-        .slice(0, ACTIVITY_PER_TASK);
-
       const owner = effectiveContactOwner(
         contact.owner_employee_id,
         implicitOwner,
@@ -528,11 +535,11 @@ export async function GET(request: Request) {
         ownerName: owner?.name ?? null,
         summary: contact.summary_md,
         runs: runViews,
-        goals,
+        goals: [],
         claimedBy,
         vars: vars.slice(0, 20),
-        reasoning: reasoningByPhone.get(phone) ?? [],
-        activity,
+        reasoning: [],
+        activity: [],
         lastActivityAt
       });
     }
@@ -577,6 +584,7 @@ export async function GET(request: Request) {
       : 0;
     const window = start < 0 ? [] : scoped.slice(start);
     const tasks = window.slice(0, DASHBOARD_PAGE_SIZE);
+    await enrichTaskPage(db, businessId, tasks, contactsByPhone, contactNames);
     const last = tasks[tasks.length - 1];
     const nextCursor =
       window.length > DASHBOARD_PAGE_SIZE && last

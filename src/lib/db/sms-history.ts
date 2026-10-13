@@ -154,16 +154,6 @@ export type SmsMessage = {
   channel?: "sms" | "rcs";
 };
 
-export type SmsConversation = {
-  customerE164: string;
-  lastMessageAt: string;
-  /** Preview text, last inbound message, or last outbound if no inbound text recoverable. */
-  lastMessage: string;
-  /** Whether the most recent exchange ended in `done`. */
-  lastStatus: SmsJobRow["status"];
-  messageCount: number;
-};
-
 export const DEFAULT_LIST_LIMIT = 50;
 export const MAX_LIST_LIMIT = 200;
 
@@ -228,10 +218,7 @@ export function customerE164FromPayload(
   const data = (payload as { data?: { payload?: Record<string, unknown> } }).data;
   const inner = data?.payload;
   if (!inner) return null;
-  const from = inner["from"] as
-    | { phone_number?: string }
-    | string
-    | undefined;
+  const from = inner["from"] as { phone_number?: string } | string | undefined;
   if (typeof from === "string" && isRenderableSender(from)) return from;
   if (
     from &&
@@ -242,132 +229,6 @@ export function customerE164FromPayload(
     return from.phone_number;
   }
   return null;
-}
-
-/**
- * Group the most-recent N inbound jobs PLUS worker-initiated outbound sends
- * into per-customer conversations. Sorted by most-recent activity first.
- * Rows without a parseable customer number are skipped (typically Telnyx
- * delivery receipts that landed in the wrong table, defence against schema
- * drift).
- */
-export async function listConversationsForBusiness(
-  businessId: string,
-  options: { limit?: number } = {},
-  client?: SupabaseClient
-): Promise<SmsConversation[]> {
-  const db = client ?? (await createSupabaseServiceClient());
-  const limit = clampLimit(options.limit);
-  // Pull a generous window so a single customer with N inbound bursts
-  // doesn't push other customers off the page. We over-fetch up to 4x
-  // the requested conversation count and dedupe in JS.
-  const { data, error } = await db
-    .from("sms_inbound_jobs")
-    .select(SMS_JOB_SELECT)
-    .eq("business_id", businessId)
-    .is("deleted_at", null)
-    .order("created_at", { ascending: false })
-    .limit(Math.min(limit * 4, MAX_LIST_LIMIT * 4));
-  if (error) {
-    throw new Error(`listConversationsForBusiness: ${error.message}`);
-  }
-  let outboundRows: OutboundLogRow[];
-    const vpsReadMode = await isVpsReadMode(businessId, db);
-  if (vpsReadMode) {
-    outboundRows = await readMovedRows<OutboundLogRow>(businessId, {
-      table: "sms_outbound_log",
-      columns: OUTBOUND_LOG_COLUMNS,
-      filters: [
-        { column: "business_id", op: "eq", value: businessId },
-        { column: "deleted_at", op: "is", value: null }
-      ],
-      order: [{ column: "created_at", ascending: false }],
-      limit: Math.min(limit * 4, MAX_LIST_LIMIT * 4)
-    });
-  } else {
-    const { data: outboundData, error: outboundError } = await db
-      .from("sms_outbound_log")
-      .select(OUTBOUND_LOG_SELECT)
-      .eq("business_id", businessId)
-      .is("deleted_at", null)
-      .order("created_at", { ascending: false })
-      .limit(Math.min(limit * 4, MAX_LIST_LIMIT * 4));
-    if (outboundError) {
-      throw new Error(`listConversationsForBusiness: ${outboundError.message}`);
-    }
-    outboundRows = (outboundData as OutboundLogRow[] | null) ?? [];
-  }
-  const rows = (data as SmsJobRow[] | null) ?? [];
-  const byCustomer = new Map<string, SmsConversation>();
-  for (const row of rows) {
-    const cust = customerE164FromPayload(row.payload);
-    if (!cust) continue;
-    const inboundText = inboundTextFromPayload(row.payload);
-    const outboundText = outboundReplyFromRow(row);
-    const preview = inboundText || outboundText || "(no text)";
-    // Count EXPANDED messages (matching listMessagesForCustomer), so the
-    // "5 msgs" pill on the index page agrees with the message count the
-    // user sees inside the thread. Bugbot caught this mismatch on PR #69:
-    // a job with both inbound text + outbound reply expands to TWO
-    // messages, not one. See discussion_r3192...82.
-    const expandedThisRow =
-      (inboundText ? 1 : 0) + (outboundText ? 1 : 0);
-    if (expandedThisRow === 0) {
-      // Defensive: if neither side parsed, still count one row so the
-      // conversation doesn't accidentally get pruned to zero.
-      const existing0 = byCustomer.get(cust);
-      if (!existing0) {
-        byCustomer.set(cust, {
-          customerE164: cust,
-          lastMessageAt: row.created_at,
-          lastMessage: preview,
-          lastStatus: row.status,
-          messageCount: 1
-        });
-      } else {
-        existing0.messageCount += 1;
-      }
-      continue;
-    }
-    const existing = byCustomer.get(cust);
-    if (!existing) {
-      byCustomer.set(cust, {
-        customerE164: cust,
-        lastMessageAt: row.created_at,
-        lastMessage: preview,
-        lastStatus: row.status,
-        messageCount: expandedThisRow
-      });
-    } else {
-      existing.messageCount += expandedThisRow;
-    }
-  }
-  // Fold worker-initiated sends in: each log row is one outbound message.
-  // Unlike the inbound loop above (which relies on newest-first iteration to
-  // set the preview), these may interleave with inbound rows in time, so the
-  // preview/timestamp only advance when the log row is strictly newer.
-  for (const row of outboundRows) {
-    const existing = byCustomer.get(row.to_e164);
-    if (!existing) {
-      byCustomer.set(row.to_e164, {
-        customerE164: row.to_e164,
-        lastMessageAt: row.created_at,
-        lastMessage: row.body,
-        lastStatus: "done",
-        messageCount: 1
-      });
-      continue;
-    }
-    existing.messageCount += 1;
-    if (row.created_at > existing.lastMessageAt) {
-      existing.lastMessageAt = row.created_at;
-      existing.lastMessage = row.body;
-      existing.lastStatus = "done";
-    }
-  }
-  return Array.from(byCustomer.values())
-    .sort((a, b) => (a.lastMessageAt < b.lastMessageAt ? 1 : -1))
-    .slice(0, limit);
 }
 
 export type SmsMessagePage = {

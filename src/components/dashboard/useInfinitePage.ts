@@ -9,6 +9,21 @@ export type InfinitePage<T> = {
 };
 
 /**
+ * The identity of a loaded page: sort, direction, search, and any extra
+ * reset (tag, mailbox, folder). The server render and the hook must build
+ * this the same way, or the first paint throws away the server rows and
+ * fetches page one again.
+ */
+export function infinitePageKey(args: {
+  sortField: string;
+  sortDir: string;
+  query: string;
+  resetKey?: string;
+}): string {
+  return `${args.sortField}|${args.sortDir}|${args.query}|${args.resetKey ?? ""}`;
+}
+
+/**
  * First page from the server render, then another page when the sentinel
  * scrolls into view. Search and sort changes throw away the loaded rows and
  * ask the server for page one, so the filter covers the whole table.
@@ -48,7 +63,12 @@ export function useInfinitePage<T>(args: {
   }, [args.load, args.idOf]);
   const request = useRef(0);
   const appliedKey = useRef(args.serverKey);
-  const key = `${args.sortField}|${args.sortDir}|${args.query}|${args.resetKey ?? ""}`;
+  const key = infinitePageKey({
+    sortField: args.sortField,
+    sortDir: args.sortDir,
+    query: args.query,
+    resetKey: args.resetKey
+  });
   const [seenRevision, setSeenRevision] = useState(args.revision);
   if (args.revision !== undefined && seenRevision !== args.revision) {
     setSeenRevision(args.revision);

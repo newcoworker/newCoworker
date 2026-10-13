@@ -7,10 +7,16 @@ import {
   mailboxOptionsFromSendFrom,
   mailboxSources,
   parseMailboxFilter,
-  rowMatchesMailbox,
-  type MailboxRow
+  rowMatchesMailbox
 } from "@/lib/dashboard/email-mailbox";
 import type { EmailLogSource } from "@/lib/db/email-log";
+
+type MailboxRow = {
+  direction: "inbound" | "outbound";
+  source: EmailLogSource;
+  from_email: string | null;
+  to_email: string | null;
+};
 
 const SEND_FROM = [
   { id: "", label: "AI coworker: amy@newcoworker.com", email: "amy@newcoworker.com" },

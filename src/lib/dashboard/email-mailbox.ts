@@ -60,7 +60,7 @@ export type MailboxOption = {
 };
 
 /** The subset of a row this module reads (keeps tests free of full rows). */
-export type MailboxRow = {
+type MailboxRow = {
   direction: "inbound" | "outbound";
   source: EmailLogSource;
   from_email: string | null;

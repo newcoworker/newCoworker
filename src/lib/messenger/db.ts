@@ -354,28 +354,9 @@ export async function updateMessengerConversationContact(
 }
 
 /** Conversation rows plus message counts, for the owner's Messenger list. */
-export type MessengerConversationSummary = MessengerConversationRow & {
+type MessengerConversationSummary = MessengerConversationRow & {
   message_count: number;
 };
-
-export async function listMessengerConversationsForBusiness(
-  businessId: string,
-  opts: { limit?: number; platform?: MessengerPlatform } = {},
-  client?: SupabaseClient
-): Promise<MessengerConversationSummary[]> {
-  const db = client ?? (await createSupabaseServiceClient());
-  const limit = opts.limit ?? 50;
-  let query = db
-    .from("messenger_conversations")
-    .select("*, messenger_messages(count)")
-    .eq("business_id", businessId);
-  if (opts.platform) query = query.eq("platform", opts.platform);
-  const { data, error } = await query
-    .order("last_user_message_at", { ascending: false })
-    .limit(limit);
-  if (error) throw new Error(`listMessengerConversationsForBusiness: ${error.message}`);
-  return messengerSummaries(data);
-}
 
 function messengerSummaries(data: unknown): MessengerConversationSummary[] {
   type EmbeddedRow = MessengerConversationRow & {

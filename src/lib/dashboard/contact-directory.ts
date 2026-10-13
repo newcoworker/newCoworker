@@ -25,14 +25,14 @@ import { formatContactKey } from "../../../supabase/functions/_shared/contact_ke
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
-export type ContactDirectorySort =
+type ContactDirectorySort =
   | "lastInteractionAt"
   | "name"
   | "type"
   | "createdAt"
   | "updatedAt";
 
-export type ContactDirectoryRow = {
+type ContactDirectoryRow = {
   e164: string;
   label: string;
   name: string;

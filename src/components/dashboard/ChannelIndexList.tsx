@@ -3,7 +3,7 @@
 import { Card } from "@/components/ui/Card";
 import { LocalDateTime } from "@/components/dashboard/LocalDateTime";
 import { ListScrollSentinel } from "@/components/dashboard/ListScrollSentinel";
-import { fetchDashboardData, useInfinitePage } from "@/components/dashboard/useInfinitePage";
+import { fetchDashboardData, infinitePageKey, useInfinitePage } from "@/components/dashboard/useInfinitePage";
 import type { ChannelIndexRow } from "@/components/dashboard/channel-index-rows";
 
 /**
@@ -34,7 +34,7 @@ export function ChannelIndexList({
   const page = useInfinitePage({
     initialRows: rows,
     initialCursor,
-    serverKey: "last|desc|",
+    serverKey: infinitePageKey({ sortField: "last", sortDir: "desc", query: "" }),
     sortField: "last",
     sortDir: "desc",
     query: "",

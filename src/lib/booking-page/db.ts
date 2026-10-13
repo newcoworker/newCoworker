@@ -412,7 +412,7 @@ export async function rotateBookingPageToken(
   return data as unknown as BookingPageRow;
 }
 
-export type UpcomingBookingRow = {
+type UpcomingBookingRow = {
   /** `phone:+1480...` or `email:x@y`, the ledger's attendee identity. */
   attendee_key: string;
   start_at: string;
@@ -433,24 +433,6 @@ export type UpcomingBookingRow = {
  * calendar free/busy catches up). That row is not an appointment. Listing
  * it showed the owner two bookings for one call.
  */
-export async function listUpcomingBookings(
-  businessId: string,
-  limit = 25,
-  client?: SupabaseClient
-): Promise<UpcomingBookingRow[]> {
-  const db = client ?? (await createSupabaseServiceClient());
-  const { data, error } = await db
-    .from("calendar_booking_dedupe")
-    .select("attendee_key,start_at,event_id,zoom_meeting_id,meet_join_url")
-    .eq("business_id", businessId)
-    .not("event_id", "is", null)
-    .gte("start_at", new Date().toISOString())
-    .order("start_at", { ascending: true })
-    .limit(limit);
-  if (error) throw new Error(`listUpcomingBookings: ${error.message}`);
-  return (data ?? []) as UpcomingBookingRow[];
-}
-
 export type UpcomingBookingPage = {
   rows: Array<UpcomingBookingRow & { id: string }>;
   nextCursor: string | null;

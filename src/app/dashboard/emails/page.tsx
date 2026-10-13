@@ -20,7 +20,8 @@ import {
   coerceEmailsFiltersForMailbox,
   coerceEmailsViewFilter,
   emailListFiltersFromView,
-  parseEmailsViewFilter
+  parseEmailsViewFilter,
+  withLinkedEmailRow
 } from "@/lib/dashboard/email-filters";
 import {
   connectedMailboxAddress,
@@ -140,7 +141,8 @@ export default async function DashboardEmailsPage({
     selectedId ? getEmailLogRow(business.id, selectedId).catch(() => null) : null
   ]);
   const rows = history.rows;
-  const pinnedRow = linkedRow && !rows.some((row) => row.id === linkedRow.id) ? linkedRow : null;
+  const pinnedRow =
+    withLinkedEmailRow(rows, linkedRow) !== rows ? linkedRow : null;
   // Same gate as the replay route: only flows that file the lead before any
   // outreach can guarantee a replay never re-texts an existing contact.
   const replayFlows = flows

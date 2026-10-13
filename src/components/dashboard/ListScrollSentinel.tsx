@@ -39,7 +39,10 @@ export function ListScrollSentinel({
 
   useEffect(() => {
     const el = ref.current;
-    if (!el || !hasMore || loading) return;
+    // A failed load leaves `error` set and `loading` false. The sentinel is
+    // still on screen, so a new observer would fire immediately and retry
+    // the same cursor forever. Wait for a click, which clears the error.
+    if (!el || !hasMore || loading || error) return;
     const observer = new IntersectionObserver(
       (entries) => {
         if (entries.some((entry) => entry.isIntersecting)) onLoadRef.current();
@@ -48,7 +51,7 @@ export function ListScrollSentinel({
     );
     observer.observe(el);
     return () => observer.disconnect();
-  }, [hasMore, loading, rootRef]);
+  }, [hasMore, loading, error, rootRef]);
 
   return (
     <div
@@ -58,7 +61,13 @@ export function ListScrollSentinel({
       {loading ? (
         <p className="text-xs text-parchment/50">{loadingLabel}</p>
       ) : error ? (
-        <p className="text-xs text-amber-200/80">{failedLabel}</p>
+        <button
+          type="button"
+          className="text-xs text-amber-200/80 underline"
+          onClick={() => onLoadRef.current()}
+        >
+          {failedLabel}
+        </button>
       ) : hasMore ? (
         <p className="text-xs text-parchment/40">{loadingLabel}</p>
       ) : (

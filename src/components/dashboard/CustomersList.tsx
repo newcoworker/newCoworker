@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useTranslations } from "next-intl";
@@ -11,7 +11,7 @@ import { SearchControl } from "@/components/dashboard/SearchControl";
 import { ConversationScroll } from "@/components/dashboard/ConversationScroll";
 import { usePersistentSort } from "@/components/dashboard/usePersistentSort";
 import { InfiniteScrollFooter } from "@/components/dashboard/InfiniteScrollFooter";
-import { fetchDashboardData, useInfinitePage } from "@/components/dashboard/useInfinitePage";
+import { fetchDashboardData, infinitePageKey, useInfinitePage } from "@/components/dashboard/useInfinitePage";
 import { contactChannelLabel } from "@/lib/customer-memory/channel-label";
 import {
   describeSegmentFilters,
@@ -189,10 +189,13 @@ export function CustomersList({
     activityDays: 5,
     createdDays: ""
   });
-  // Multi-select + bulk action bar. Selection is keyed by the contact key
-  // and survives filter changes; the count and every action cover ALL
-  // selected rows, visible or not, so "12 selected" always acts on 12.
-  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
+  // Multi-select + bulk action bar. The row is stored when it is checked,
+  // so a later filter, search, or Smart List does not drop it from the
+  // count, the CSV, or the bulk action. "12 selected" acts on those 12
+  // even when only some of them are on the page now showing.
+  const [selectedByKey, setSelectedByKey] = useState<Map<string, CustomerListRow>>(
+    () => new Map()
+  );
   const [bulkMode, setBulkMode] = useState<null | "add_tag" | "remove_tag" | "assign_owner">(
     null
   );
@@ -215,7 +218,12 @@ export function CustomersList({
   const page = useInfinitePage<CustomerListRow>({
     initialRows: rows,
     initialCursor,
-    serverKey: "lastInteractionAt|desc|||",
+    serverKey: infinitePageKey({
+      sortField: "lastInteractionAt",
+      sortDir: "desc",
+      query: "",
+      resetKey: "||"
+    }),
     sortField: sort.field,
     sortDir: sort.dir,
     query,
@@ -428,10 +436,34 @@ export function CustomersList({
   // always passes one, so this only hides the checkboxes on a mount that
   // could not act on them anyway.
   const bulkEnabled = Boolean(businessId);
-  const selectedRows = page.rows.filter((r) => selectedKeys.has(r.e164));
-  const selectedCount = selectedRows.length;
-  const allVisibleSelected = sorted.length > 0 && sorted.every((r) => selectedKeys.has(r.e164));
-  const nameByKey = new Map(page.rows.map((r) => [r.e164, r.name]));
+  // A contact still on screen uses the row the server just sent (tags and
+  // name can change). One that the filter hid keeps the row from when it
+  // was checked.
+  const visibleByKey = new Map(page.rows.map((row) => [row.e164, row]));
+  const selectedRows = [...selectedByKey.values()].map(
+    (row) => visibleByKey.get(row.e164) ?? row
+  );
+  const selectedCount = selectedByKey.size;
+  const allVisibleSelected =
+    sorted.length > 0 && sorted.every((row) => selectedByKey.has(row.e164));
+  const nameByKey = new Map<string, string>();
+  for (const row of selectedRows) nameByKey.set(row.e164, row.name);
+  for (const row of page.rows) nameByKey.set(row.e164, row.name);
+
+  useEffect(() => {
+    setSelectedByKey((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Map(prev);
+      for (const row of page.rows) {
+        if (prev.has(row.e164) && prev.get(row.e164) !== row) {
+          next.set(row.e164, row);
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [page.rows]);
   // The remove-tag picker offers only tags that actually exist on the
   // selected rows (case-insensitive identity, first spelling wins).
   const selectedRowTags = Array.from(
@@ -440,26 +472,26 @@ export function CustomersList({
     ).values()
   ).sort((a, b) => a.localeCompare(b));
 
-  const toggleSelected = (key: string) => {
-    setSelectedKeys((prev) => {
-      const next = new Set(prev);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
+  const toggleSelected = (row: CustomerListRow) => {
+    setSelectedByKey((prev) => {
+      const next = new Map(prev);
+      if (next.has(row.e164)) next.delete(row.e164);
+      else next.set(row.e164, row);
       return next;
     });
   };
 
   const toggleAllVisible = () => {
-    setSelectedKeys((prev) => {
-      const next = new Set(prev);
-      if (allVisibleSelected) for (const r of sorted) next.delete(r.e164);
-      else for (const r of sorted) next.add(r.e164);
+    setSelectedByKey((prev) => {
+      const next = new Map(prev);
+      if (allVisibleSelected) for (const row of sorted) next.delete(row.e164);
+      else for (const row of sorted) next.set(row.e164, row);
       return next;
     });
   };
 
   const clearSelection = () => {
-    setSelectedKeys(new Set());
+    setSelectedByKey(new Map());
     setBulkMode(null);
   };
 
@@ -528,7 +560,14 @@ export function CustomersList({
         }
       }
       setBulkOutcome({ updated, failed: failures.length, failures: failures.slice(0, 3) });
-      setSelectedKeys(new Set(failures.map((f) => f.key)));
+      const failed = new Set(failures.map((f) => f.key));
+      setSelectedByKey((prev) => {
+        const next = new Map<string, CustomerListRow>();
+        for (const [key, row] of prev) {
+          if (failed.has(key)) next.set(key, row);
+        }
+        return next;
+      });
       setBulkMode(null);
       setBulkTag("");
       setBulkRemoveTag("");
@@ -1033,8 +1072,8 @@ export function CustomersList({
                 {bulkEnabled && (
                   <input
                     type="checkbox"
-                    checked={selectedKeys.has(c.e164)}
-                    onChange={() => toggleSelected(c.e164)}
+                    checked={selectedByKey.has(c.e164)}
+                    onChange={() => toggleSelected(c)}
                     disabled={bulkBusy}
                     className="ml-1 h-4 w-4 shrink-0 accent-signal-teal"
                     aria-label={tBulk("selectContact", { name: c.name })}

@@ -25,7 +25,7 @@ import { ConversationScroll } from "@/components/dashboard/ConversationScroll";
 import { DeleteItemButton } from "@/components/dashboard/DeleteItemButton";
 import { usePersistentSort } from "@/components/dashboard/usePersistentSort";
 import { InfiniteScrollFooter } from "@/components/dashboard/InfiniteScrollFooter";
-import { fetchDashboardData, useInfinitePage } from "@/components/dashboard/useInfinitePage";
+import { fetchDashboardData, infinitePageKey, useInfinitePage } from "@/components/dashboard/useInfinitePage";
 
 /**
  * One call row, pre-resolved on the server: `label` already accounts for
@@ -86,7 +86,7 @@ export function CallsList({
   const page = useInfinitePage<CallListRow>({
     initialRows: rows,
     initialCursor,
-    serverKey: "startedAt|desc|",
+    serverKey: infinitePageKey({ sortField: "startedAt", sortDir: "desc", query: "" }),
     sortField: sort.field,
     sortDir: sort.dir,
     query,

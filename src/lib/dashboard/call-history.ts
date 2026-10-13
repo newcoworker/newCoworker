@@ -31,9 +31,9 @@ import type { VoiceCallTranscriptRow } from "@/lib/db/voice-transcripts";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
-export type CallHistorySort = "startedAt" | "label" | "direction" | "status";
+type CallHistorySort = "startedAt" | "label" | "direction" | "status";
 
-export type CallHistoryRow = VoiceCallTranscriptRow & {
+type CallHistoryRow = VoiceCallTranscriptRow & {
   display_name: string | null;
   badge_kind: "owner" | "employee" | null;
   sort_key: string;
@@ -115,17 +115,35 @@ async function listCallHistoryPageOnBox(
     { column: "business_id", op: "eq", value: businessId },
     { column: "deleted_at", op: "is", value: null }
   ];
-  if (args.cursor && args.cursor.at !== "") {
+  if (args.cursor) {
     const op = args.dir === "desc" ? "lt" : "gt";
-    filters.push({
-      or: [
-        [{ column, op, value: args.cursor.at }],
-        [
-          { column, op: "eq", value: args.cursor.at },
-          { column: "id", op, value: args.cursor.id }
+    if (args.cursor.at === "") {
+      // Empty `at` is the nulls-last phase. Skipping the filter here repeated
+      // page one, so the client dropped the duplicates and the empty-label
+      // tail never appeared.
+      filters.push({
+        or: [
+          [
+            { column, op: "is", value: null },
+            { column: "id", op, value: args.cursor.id }
+          ],
+          [
+            { column, op: "eq", value: "" },
+            { column: "id", op, value: args.cursor.id }
+          ]
         ]
-      ]
-    });
+      });
+    } else {
+      filters.push({
+        or: [
+          [{ column, op, value: args.cursor.at }],
+          [
+            { column, op: "eq", value: args.cursor.at },
+            { column: "id", op, value: args.cursor.id }
+          ]
+        ]
+      });
+    }
   }
   if (args.query) {
     const pattern = `%${escapeLikeLiteral(args.query)}%`;

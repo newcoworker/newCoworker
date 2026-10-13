@@ -464,6 +464,77 @@ describe("listSmsThreadPage", () => {
     expect(safety).toBe(1000);
     expect(capped.rows.length).toBeGreaterThan(0);
   });
+
+  it("stops a newest-first box scan once the page is stable and recounts outbound", async () => {
+    vi.mocked(isVpsReadMode).mockResolvedValue(true);
+    const client = db({
+      businesses: { data: { owner_name: "Amy" }, error: null },
+      ai_flow_team_members: { data: [], error: null }
+    });
+    const inbound = Array.from({ length: 100 }, (_, i) => ({
+      e164: `+1555${String(i).padStart(7, "0")}`,
+      last_at: i === 0 ? "9" : i === 1 ? "8" : i === 99 ? "2026-09-01" : "2026-10-02",
+      message_count: 1,
+      preview: "in",
+      last_status: "done",
+      display_name: "Ada",
+      badge_kind: null,
+      sort_key: i === 0 ? "9" : i === 1 ? "8" : i === 99 ? "2026-09-01" : "2026-10-02"
+    }));
+    client.rpc.mockResolvedValue({ data: inbound, error: null });
+    const scan = Array.from({ length: 200 }, (_, i) => ({
+      id: `o${String(i).padStart(3, "0")}`,
+      to_e164: i === 0 ? "+17000000000" : i === 1 ? inbound[0]!.e164 : `+1666${String(i).padStart(7, "0")}`,
+      body: "out",
+      created_at: i === 0 ? "2026-12-01" : i === 199 ? "2026-08-01" : "2026-10-04"
+    }));
+    const recountFull = Array.from({ length: 200 }, (_, i) => ({
+      id: `c${String(i).padStart(3, "0")}`,
+      to_e164: i % 2 === 0 ? inbound[0]!.e164 : "+17000000000",
+      created_at: `2026-10-04T00:00:${String(i).padStart(2, "0")}`
+    }));
+    vi.mocked(readMovedRows)
+      .mockResolvedValueOnce(scan as never)
+      .mockResolvedValueOnce(recountFull as never)
+      .mockResolvedValueOnce([
+        { id: "c-tail", to_e164: inbound[0]!.e164, created_at: "2026-10-03" }
+      ] as never);
+    const page = await listSmsThreadPage(
+      BIZ,
+      { limit: 3, sort: "lastMessageAt", dir: "desc" },
+      client as never
+    );
+    expect(client.rpc).toHaveBeenCalledTimes(1);
+    expect(readMovedRows).toHaveBeenCalledTimes(3);
+    const counted = page.rows.find((row) => row.e164 === inbound[0]!.e164);
+    // Inbound 1, plus 100 of the full recount page and the tail row.
+    expect(counted?.message_count).toBe(102);
+    expect(counted?.sort_key).toBe(String(102).padStart(12, "0"));
+    const outboundOnly = page.rows.find((row) => row.e164 === "+17000000000");
+    expect(outboundOnly?.message_count).toBe(100);
+    expect(outboundOnly?.sort_key).toBe("2026-12-01");
+    const untouched = page.rows.find((row) => row.e164 === inbound[1]!.e164);
+    expect(untouched?.message_count).toBe(1);
+
+    client.rpc.mockResolvedValue({ data: [], error: null });
+    vi.mocked(readMovedRows)
+      .mockResolvedValueOnce(scan as never)
+      .mockResolvedValueOnce([] as never);
+    await listSmsThreadPage(
+      BIZ,
+      { limit: 1, sort: "messageCount", dir: "asc" },
+      client as never
+    );
+
+    vi.mocked(readMovedRows).mockResolvedValueOnce(scan as never);
+    const hidden = await listSmsThreadPage(
+      BIZ,
+      { limit: 1, sort: "lastMessageAt", dir: "desc", query: "zzzz-no-match" },
+      client as never
+    );
+    expect(hidden.rows).toEqual([]);
+    expect(readMovedRows).toHaveBeenCalledTimes(6);
+  });
 });
 
 describe("loadContactDirectoryPage", () => {

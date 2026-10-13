@@ -14,16 +14,20 @@ import type { DataApiFilter } from "@/lib/residency/contract";
 import {
   DASHBOARD_PAGE_SIZE,
   decodeKeysetCursor,
+  newestGroupsCoverPage,
   sliceKeysetPage,
   type SortDir
 } from "@/lib/dashboard/keyset";
-import { listDashboardNameOverrides } from "@/lib/dashboard/name-overrides";
+import {
+  listDashboardNameOverrides,
+  type DashboardNameOverride
+} from "@/lib/dashboard/name-overrides";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
-export type SmsThreadSort = "lastMessageAt" | "name" | "messageCount";
+type SmsThreadSort = "lastMessageAt" | "name" | "messageCount";
 
-export type SmsThreadRow = {
+type SmsThreadRow = {
   e164: string;
   last_at: string;
   message_count: number;
@@ -81,10 +85,11 @@ export async function listSmsThreadPage(
     return sliceKeysetPage(fetched, limit, (row) => ({ at: row.sort_key, id: row.e164 }));
   }
   const [inbound, outbound] = await Promise.all([
-    allInboundThreads(db, businessId, { sort, dir, query, overrides }),
-    allOutboundGroups(businessId)
+    allInboundThreads(db, businessId, { sort, dir, query, overrides, limit, cursor }),
+    allOutboundGroups(businessId, { sort, dir, limit, cursor })
   ]);
-  const merged = mergeThreads(inbound, outbound, sort);
+  const inboundCount = new Map(inbound.map((row) => [row.e164, row.message_count]));
+  const merged = mergeThreads(inbound, outbound.groups, sort, overrides);
   const filtered = query
     ? merged.filter((row) => {
         const hay = `${row.display_name} ${row.e164} ${row.preview}`.toLowerCase();
@@ -99,7 +104,11 @@ export async function listSmsThreadPage(
     ? sorted.findIndex((row) => compareThreads(cursorRow, row, dir) < 0)
     : 0;
   const window = start < 0 ? [] : sorted.slice(start);
-  return sliceKeysetPage(window, limit, (row) => ({ at: row.sort_key, id: row.e164 }));
+  const page = sliceKeysetPage(window, limit, (row) => ({ at: row.sort_key, id: row.e164 }));
+  if (!outbound.complete) {
+    await replaceOutboundCounts(businessId, page.rows, inboundCount);
+  }
+  return page;
 }
 
 function compareThreads(a: SmsThreadRow, b: SmsThreadRow, dir: SortDir): number {
@@ -115,20 +124,23 @@ function compareThreads(a: SmsThreadRow, b: SmsThreadRow, dir: SortDir): number 
 function mergeThreads(
   inbound: SmsThreadRow[],
   outbound: Array<{ e164: string; last_at: string; message_count: number; preview: string }>,
-  sort: SmsThreadSort
+  sort: SmsThreadSort,
+  overrides: DashboardNameOverride[]
 ): SmsThreadRow[] {
+  const named = new Map(overrides.map((row) => [row.e164, row]));
   const byE164 = new Map(inbound.map((row) => [row.e164, { ...row }]));
   for (const row of outbound) {
     const existing = byE164.get(row.e164);
     if (!existing) {
+      const overlay = named.get(row.e164);
       byE164.set(row.e164, {
         e164: row.e164,
         last_at: row.last_at,
         message_count: row.message_count,
         preview: row.preview,
         last_status: "done",
-        display_name: row.e164,
-        badge_kind: null,
+        display_name: overlay?.name ?? row.e164,
+        badge_kind: overlay?.kind ?? null,
         sort_key: ""
       });
       continue;
@@ -179,6 +191,18 @@ async function rpcThreads(
   return (Array.isArray(data) ? data : []) as SmsThreadRow[];
 }
 
+function rowFollowsCursor(
+  row: { sort_key: string; e164: string },
+  cursor: { at: string; id: string } | null,
+  dir: SortDir
+): boolean {
+  if (!cursor) return true;
+  return (
+    compareThreads({ sort_key: cursor.at, e164: cursor.id } as SmsThreadRow, row as SmsThreadRow, dir) <
+    0
+  );
+}
+
 async function allInboundThreads(
   db: SupabaseClient,
   businessId: string,
@@ -187,10 +211,14 @@ async function allInboundThreads(
     dir: SortDir;
     query: string;
     overrides: unknown;
+    limit: number;
+    cursor: { at: string; id: string } | null;
   }
 ): Promise<SmsThreadRow[]> {
   const all: SmsThreadRow[] = [];
+  const passing: string[] = [];
   let cursor: { at: string; id: string } | null = null;
+  const bounded = args.sort === "lastMessageAt" && args.dir === "desc";
   for (let i = 0; i < 1000; i++) {
     const page = await rpcThreads(db, businessId, {
       limit: 100,
@@ -201,9 +229,13 @@ async function allInboundThreads(
       overrides: args.overrides,
       includeOutbound: false
     });
-    all.push(...page);
+    for (const row of page) {
+      all.push(row);
+      if (rowFollowsCursor(row, args.cursor, args.dir)) passing.push(row.sort_key);
+    }
     if (page.length < 100) return all;
     const last = page[page.length - 1]!;
+    if (bounded && newestGroupsCoverPage(passing, args.limit, last.sort_key)) return all;
     cursor = { at: last.sort_key, id: last.e164 };
   }
   return all;
@@ -216,9 +248,18 @@ type OutboundGroup = {
   preview: string;
 };
 
-async function allOutboundGroups(businessId: string): Promise<OutboundGroup[]> {
+async function allOutboundGroups(
+  businessId: string,
+  args: {
+    sort: SmsThreadSort;
+    dir: SortDir;
+    limit: number;
+    cursor: { at: string; id: string } | null;
+  }
+): Promise<{ groups: OutboundGroup[]; complete: boolean }> {
   const groups = new Map<string, OutboundGroup>();
   let cursor: { at: string; id: string } | null = null;
+  const bounded = args.sort === "lastMessageAt" && args.dir === "desc";
   for (let i = 0; i < 1000; i++) {
     const filters: DataApiFilter[] = [
       { column: "business_id", op: "eq", value: businessId },
@@ -263,9 +304,72 @@ async function allOutboundGroups(businessId: string): Promise<OutboundGroup[]> {
         existing.message_count += 1;
       }
     }
-    if (rows.length < 200) break;
+    if (rows.length < 200) return { groups: [...groups.values()], complete: true };
     const last = rows[rows.length - 1]!;
+    if (bounded) {
+      const passing = [...groups.values()]
+        .filter((group) =>
+          rowFollowsCursor({ sort_key: group.last_at, e164: group.e164 }, args.cursor, args.dir)
+        )
+        .map((group) => group.last_at);
+      if (newestGroupsCoverPage(passing, args.limit, last.created_at)) {
+        return { groups: [...groups.values()], complete: false };
+      }
+    }
     cursor = { at: last.created_at, id: last.id };
   }
-  return [...groups.values()];
+  return { groups: [...groups.values()], complete: false };
+}
+
+/** The bounded scan stopped before older sends, so recount just the page's numbers. */
+async function replaceOutboundCounts(
+  businessId: string,
+  rows: SmsThreadRow[],
+  inboundCount: Map<string, number>
+): Promise<void> {
+  const ids = rows.map((row) => row.e164);
+  if (ids.length === 0) return;
+  const counts = new Map<string, number>();
+  let cursor: { at: string; id: string } | null = null;
+  for (let i = 0; i < 1000; i++) {
+    const filters: DataApiFilter[] = [
+      { column: "business_id", op: "eq", value: businessId },
+      { column: "deleted_at", op: "is", value: null },
+      { column: "to_e164", op: "in", value: ids }
+    ];
+    if (cursor) {
+      filters.push({
+        or: [
+          [{ column: "created_at", op: "lt", value: cursor.at }],
+          [
+            { column: "created_at", op: "eq", value: cursor.at },
+            { column: "id", op: "lt", value: cursor.id }
+          ]
+        ]
+      });
+    }
+    const batch = await readMovedRows<{ id: string; to_e164: string; created_at: string }>(
+      businessId,
+      {
+        table: "sms_outbound_log",
+        columns: ["id", "to_e164", "created_at"],
+        filters,
+        order: [
+          { column: "created_at", ascending: false },
+          { column: "id", ascending: false }
+        ],
+        limit: 200
+      }
+    );
+    for (const row of batch) counts.set(row.to_e164, (counts.get(row.to_e164) ?? 0) + 1);
+    if (batch.length < 200) break;
+    const last = batch[batch.length - 1]!;
+    cursor = { at: last.created_at, id: last.id };
+  }
+  for (const row of rows) {
+    row.message_count = (inboundCount.get(row.e164) ?? 0) + (counts.get(row.e164) ?? 0);
+    if (row.sort_key !== "" && /^\d+$/.test(row.sort_key)) {
+      row.sort_key = String(row.message_count).padStart(12, "0");
+    }
+  }
 }
