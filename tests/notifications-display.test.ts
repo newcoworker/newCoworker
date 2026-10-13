@@ -188,6 +188,30 @@ describe("notifications/display", () => {
       });
     });
 
+    it("opens the contact for a do-not-contact alert", () => {
+      expect(
+        notificationLink({
+          kind: "do_not_contact",
+          payload: { contact_e164: "+13025659889", quote: "stop calling me" }
+        })
+      ).toEqual({
+        href: "/dashboard/customers/%2B13025659889",
+        label: "Open contact"
+      });
+      expect(
+        notificationLink({
+          kind: "do_not_contact",
+          payload: { about_e164: "+13025659889" }
+        })
+      ).toEqual({
+        href: "/dashboard/customers/%2B13025659889",
+        label: "Open contact"
+      });
+      expect(notificationLink({ kind: "do_not_contact", payload: {} }).href).not.toBe(
+        "/dashboard/customers/undefined"
+      );
+    });
+
     it("falls back to Emails when a bounce alert carried no phone", () => {
       expect(notificationLink({ kind: "contact_email_bounce", payload: {} })).toEqual({
         href: "/dashboard/emails",
@@ -462,6 +486,32 @@ describe("notifications/display", () => {
         })
       ).toEqual([]);
       expect(notificationDetailFields({ kind: null, payload: null })).toEqual([]);
+    });
+
+    it("shows the quote and which follow-ups were stopped", () => {
+      expect(
+        notificationDetailFields({
+          kind: "do_not_contact",
+          payload: {
+            quote: "Please stop calling me",
+            stopped_flows: ["Cadence", "  ", 3],
+            summary: "Jaki asked not to be contacted"
+          }
+        })
+      ).toEqual([
+        { label: "They said", value: "Please stop calling me" },
+        { label: "Stopped follow-ups", value: "Cadence" },
+        { label: "Detail", value: "Jaki asked not to be contacted" }
+      ]);
+      expect(
+        notificationDetailFields({
+          kind: "do_not_contact",
+          payload: { stopped_flows: [], quote: "   " }
+        })
+      ).toEqual([{ label: "Stopped follow-ups", value: "None were waiting" }]);
+      expect(
+        notificationDetailFields({ kind: "do_not_contact", payload: { quote: "stop" } })
+      ).toEqual([{ label: "They said", value: "stop" }]);
     });
   });
 

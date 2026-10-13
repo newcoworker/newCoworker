@@ -174,6 +174,10 @@ import {
   prepareSmsBody
 } from "../_shared/ai_flows/compliance.ts";
 import {
+  DO_NOT_CONTACT_SKIP_REASON,
+  isContactDoNotContact
+} from "../_shared/do_not_contact.ts";
+import {
   APPROVAL_OPTION_LABELS,
   approvalSmsInstruction,
   buildApprovalGateOptions
@@ -6696,6 +6700,16 @@ async function sendSmsStep(
   if (action.recipients && action.recipients.length > 0) {
     return await sendGroupSmsStep(supabase, run, index, scope, action);
   }
+  // Teammate texts are internal and are not gated by a lead's do-not-contact
+  // flag. A lead who asked to stop is skipped here; a text they send us is
+  // still answered, because this step is outbound follow-up only.
+  if (!internalAgentSend && (await isContactDoNotContact(supabase, run.business_id, toE164))) {
+    return {
+      kind: "ok",
+      skipped: true,
+      result: { skipped: DO_NOT_CONTACT_SKIP_REASON, to: toE164 }
+    };
+  }
   if (await isRecipientOptedOut(supabase, run.business_id, toE164)) {
     return { kind: "ok", skipped: true, result: { skipped: "recipient_opted_out", to: toE164 } };
   }
@@ -7023,15 +7037,26 @@ async function sendGroupSmsStep(
   const own = (cfg.from ?? "").trim();
   const seen = new Set<string>();
   const recipients: string[] = [];
+  let droppedDoNotContact = false;
   for (const r of action.recipients ?? []) {
     const n = r.trim();
     if (!n || n === own || seen.has(n)) continue;
     seen.add(n);
     if (await isRecipientOptedOut(supabase, run.business_id, n)) continue;
+    if (await isContactDoNotContact(supabase, run.business_id, n)) {
+      droppedDoNotContact = true;
+      continue;
+    }
     recipients.push(n);
   }
   if (recipients.length === 0) {
-    return { kind: "ok", skipped: true, result: { skipped: "group_no_recipients" } };
+    return {
+      kind: "ok",
+      skipped: true,
+      result: {
+        skipped: droppedDoNotContact ? DO_NOT_CONTACT_SKIP_REASON : "group_no_recipients"
+      }
+    };
   }
 
   // Group sends are MMS-billed and the P2P gateway is text-only, so

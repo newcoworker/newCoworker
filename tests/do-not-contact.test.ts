@@ -1,0 +1,794 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { LEAD_STOPPABLE_STATUSES } from "@/lib/customer-tools/cancel-lead-runs";
+import {
+  DO_NOT_CONTACT_STOPPABLE_STATUSES,
+  DO_NOT_CONTACT_SYSTEM_INSTRUCTION,
+  applyDoNotContact,
+  clampForDoNotContact,
+  clearDoNotContact,
+  clipQuote,
+  ensureStopIsDoNotContact,
+  isContactDoNotContact,
+  isDialableE164,
+  parseDoNotContactDecision,
+  postDoNotContactReview,
+  readDoNotContactFlag
+} from "../supabase/functions/_shared/do_not_contact";
+import {
+  NO_EM_DASH_PROMPT_LINE,
+  US_SPELLING_PROMPT_LINE
+} from "../supabase/functions/_shared/sms_prompt_lines";
+
+const BIZ = "11111111-1111-4111-8111-111111111111";
+const PHONE = "+13025659889";
+const ROOT = join(__dirname, "..");
+
+type DbResult = { data: unknown; error: { message: string; code?: string } | null };
+type Call = { table: string; op: string; payload?: unknown; or?: string };
+
+function client(results: DbResult[]) {
+  const calls: Call[] = [];
+  let i = 0;
+  return {
+    calls,
+    from(table: string) {
+      let op = "select";
+      let payload: unknown;
+      let orFilter: string | undefined;
+      const b: Record<string, unknown> = {};
+      const self = () => b;
+      b.select = self;
+      b.eq = self;
+      b.is = self;
+      b.in = self;
+      b.lt = self;
+      b.gte = self;
+      b.order = self;
+      b.limit = self;
+      b.update = (value: unknown) => {
+        op = "update";
+        payload = value;
+        return b;
+      };
+      b.insert = (value: unknown) => {
+        op = "insert";
+        payload = value;
+        return b;
+      };
+      b.or = (value: string) => {
+        orFilter = value;
+        return b;
+      };
+      b.then = (resolve: (v: unknown) => unknown, reject?: (e: unknown) => unknown) => {
+        const result = results[i++] ?? {
+          data: null,
+          error: { message: `unscripted ${table} ${op}` }
+        };
+        calls.push({ table, op, payload, or: orFilter });
+        return Promise.resolve(result).then(resolve, reject);
+      };
+      return b;
+    }
+  };
+}
+
+const ok = (data: unknown): DbResult => ({ data, error: null });
+const bad = (message: string, code?: string): DbResult => ({
+  data: null,
+  error: { message, code }
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe("parseDoNotContactDecision", () => {
+  it("accepts a real yes only when the quote is the customer's words", () => {
+    expect(
+      parseDoNotContactDecision(
+        '```json\n{"do_not_contact": true, "quote": "Please stop   calling me"}\n```'
+      )
+    ).toEqual({ doNotContact: true, quote: "Please stop calling me" });
+  });
+
+  it("refuses a yes with no excerpt, a pause, and junk", () => {
+    expect(parseDoNotContactDecision('{"do_not_contact": true, "quote": "   "}')).toEqual({
+      doNotContact: false,
+      quote: null
+    });
+    expect(parseDoNotContactDecision('{"do_not_contact": true}')).toEqual({
+      doNotContact: false,
+      quote: null
+    });
+    expect(parseDoNotContactDecision('{"do_not_contact": false, "quote": "stop"}')).toEqual({
+      doNotContact: false,
+      quote: null
+    });
+    expect(parseDoNotContactDecision("not json")).toEqual({ doNotContact: false, quote: null });
+    expect(parseDoNotContactDecision("{")).toEqual({ doNotContact: false, quote: null });
+    expect(parseDoNotContactDecision('{"do_not_contact": true, "quote":')).toEqual({
+      doNotContact: false,
+      quote: null
+    });
+    expect(parseDoNotContactDecision("{not json}")).toEqual({
+      doNotContact: false,
+      quote: null
+    });
+    expect(
+      parseDoNotContactDecision('[{"do_not_contact": true, "quote": "stop calling"}]')
+    ).toEqual({ doNotContact: false, quote: null });
+    expect(parseDoNotContactDecision('{"do_not_contact": true, "quote": 4}')).toEqual({
+      doNotContact: false,
+      quote: null
+    });
+  });
+
+  it("tells the model which pauses are not a stop request", () => {
+    expect(DO_NOT_CONTACT_SYSTEM_INSTRUCTION).toContain("stop, I'll call you back");
+    expect(DO_NOT_CONTACT_SYSTEM_INSTRUCTION).toContain("call me later");
+    expect(DO_NOT_CONTACT_SYSTEM_INSTRUCTION).toContain(NO_EM_DASH_PROMPT_LINE);
+    expect(DO_NOT_CONTACT_SYSTEM_INSTRUCTION).toContain(US_SPELLING_PROMPT_LINE);
+  });
+});
+
+describe("clip and clamp", () => {
+  it("clips a long quote and keeps the tail of a long transcript", () => {
+    expect(clipQuote("  stop   calling  ")).toBe("stop calling");
+    const long = "a".repeat(200);
+    expect(clipQuote(long).endsWith("...")).toBe(true);
+    expect(clipQuote(long).length).toBeLessThanOrEqual(160);
+    expect(clampForDoNotContact("short")).toBe("short");
+    const huge = "h".repeat(20) + "t".repeat(20_000);
+    const clamped = clampForDoNotContact(huge, 100);
+    expect(clamped).toContain("[... omitted ...]");
+    expect(clamped.endsWith("t")).toBe(true);
+  });
+});
+
+describe("isContactDoNotContact and readDoNotContactFlag", () => {
+  it("matches a flagged number and ignores anything that is not a phone", async () => {
+    expect(isDialableE164("nope")).toBe(false);
+    const none = client([]);
+    await expect(isContactDoNotContact(none, BIZ, "stop")).resolves.toBe(false);
+    expect(none.calls).toHaveLength(0);
+
+    const yes = client([ok([{ do_not_contact: true }])]);
+    await expect(isContactDoNotContact(yes, BIZ, PHONE)).resolves.toBe(true);
+
+    const no = client([ok([{ do_not_contact: false }])]);
+    await expect(isContactDoNotContact(no, BIZ, PHONE)).resolves.toBe(false);
+
+    const weird = client([ok({ do_not_contact: true })]);
+    await expect(isContactDoNotContact(weird, BIZ, PHONE)).resolves.toBe(false);
+
+    const down = client([bad("db down")]);
+    await expect(isContactDoNotContact(down, BIZ, PHONE)).rejects.toThrow(
+      /do_not_contact lookup: db down/
+    );
+  });
+
+  it("returns the flag for the contact page and hides it when the read fails", async () => {
+    expect(await readDoNotContactFlag(client([]), BIZ, "x")).toBeNull();
+    expect(
+      await readDoNotContactFlag(client([bad("nope")]), BIZ, PHONE)
+    ).toBeNull();
+    expect(await readDoNotContactFlag(client([ok([])]), BIZ, PHONE)).toBeNull();
+    const threw = {
+      from() {
+        throw new Error("socket");
+      }
+    };
+    expect(await readDoNotContactFlag(threw, BIZ, PHONE)).toBeNull();
+    expect(
+      await readDoNotContactFlag(
+        client([
+          ok([
+            {
+              do_not_contact: true,
+              do_not_contact_at: "2026-10-11T16:43:00.000Z",
+              do_not_contact_reason: "asked not to be contacted",
+              do_not_contact_quote: "Please stop calling me",
+              do_not_contact_source: "voice_call",
+              do_not_contact_source_id: "call-1"
+            }
+          ])
+        ]),
+        BIZ,
+        PHONE
+      )
+    ).toEqual({
+      at: "2026-10-11T16:43:00.000Z",
+      reason: "asked not to be contacted",
+      quote: "Please stop calling me",
+      source: "voice_call",
+      sourceId: "call-1"
+    });
+    expect(
+      await readDoNotContactFlag(
+        client([
+          ok([
+            {
+              do_not_contact: true,
+              do_not_contact_at: 5,
+              do_not_contact_reason: "  ",
+              do_not_contact_quote: "",
+              do_not_contact_source: null,
+              do_not_contact_source_id: null
+            }
+          ])
+        ]),
+        BIZ,
+        PHONE
+      )
+    ).toEqual({ at: null, reason: null, quote: null, source: null, sourceId: null });
+  });
+});
+
+describe("applyDoNotContact", () => {
+  const contact = {
+    id: "c1",
+    customer_e164: PHONE,
+    alias_e164s: ["+13025550111", 4],
+    display_name: "Jaki John",
+    do_not_contact: false
+  };
+
+  it("rejects a bad phone before any write", async () => {
+    const db = client([]);
+    await expect(
+      applyDoNotContact(db, {
+        businessId: BIZ,
+        phoneE164: "nope",
+        source: "sms",
+        sourceId: "j1",
+        quote: "stop",
+        reason: "asked"
+      })
+    ).resolves.toEqual({ ok: false, reason: "bad_phone" });
+    expect(db.calls).toHaveLength(0);
+  });
+
+  it("flags a new contact, cancels the run, the text, and the outreach", async () => {
+    const db = client([
+      ok([]),
+      ok([{ id: "c-new" }]),
+      ok([
+        {
+          id: "run-1",
+          status: "awaiting_call",
+          context: { trigger: { from: PHONE } },
+          revision: 2,
+          flow_id: "flow-1"
+        },
+        {
+          id: "run-2",
+          status: "queued",
+          context: null,
+          revision: 1,
+          flow_id: "flow-1"
+        },
+        { id: "skip-me", status: "queued", context: {}, revision: "nope", flow_id: "flow-1" },
+        { id: "run-3", status: null, context: "nope", revision: 3, flow_id: null },
+        { id: "run-4", status: "queued", context: {}, revision: 4, flow_id: "missing" }
+      ]),
+      ok([{ id: "flow-1", name: "Follow up" }, { id: "blank", name: "  " }]),
+      ok([{ id: "run-1" }]),
+      ok([]),
+      ok([{ id: "run-3" }]),
+      ok([{ id: "run-4" }]),
+      ok([{ id: "sms-1" }]),
+      ok([{ id: "p1" }]),
+      ok([{ id: "p2" }])
+    ]);
+    const result = await applyDoNotContact(db, {
+      businessId: BIZ,
+      phoneE164: `  ${PHONE}  `,
+      source: "voice_call",
+      sourceId: "call-1",
+      quote: "Please stop fucking calling me",
+      reason: "asked not to be contacted",
+      nowIso: "2026-10-11T20:43:00.000Z"
+    });
+    expect(result).toMatchObject({
+      ok: true,
+      already: false,
+      phoneE164: PHONE,
+      displayName: null,
+      contactId: "c-new",
+      canceledRuns: 3,
+      stoppedFlowNames: ["Follow up"],
+      runsSweepComplete: true,
+      canceledScheduled: 1,
+      unsubscribedProspects: 2
+    });
+    const cancel = db.calls.find((c) => c.table === "ai_flow_runs" && c.op === "update");
+    expect(cancel?.payload).toMatchObject({
+      status: "canceled",
+      context: {
+        trigger: { from: PHONE },
+        canceled: { by: "do_not_contact", from_status: "awaiting_call" }
+      }
+    });
+    expect(db.calls.some((c) => c.table === "contacts" && c.op === "insert")).toBe(true);
+  });
+
+  it("updates an existing flag and does not notify-worthy already when it was set", async () => {
+    const db = client([
+      ok([{ ...contact, do_not_contact: true }]),
+      ok([{ id: "c1" }]),
+      ok([]),
+      ok([]),
+      ok([]),
+      ok([])
+    ]);
+    const result = await applyDoNotContact(db, {
+      businessId: BIZ,
+      phoneE164: PHONE,
+      source: "sms",
+      sourceId: "job-1",
+      quote: "remove me",
+      reason: "asked not to be contacted"
+    });
+    expect(result).toMatchObject({
+      ok: true,
+      already: true,
+      displayName: "Jaki John",
+      contactId: "c1",
+      canceledRuns: 0
+    });
+    expect(db.calls[1]).toMatchObject({ table: "contacts", op: "update" });
+  });
+
+  it("retries the insert when another writer created the row first", async () => {
+    const db = client([
+      ok(null),
+      bad("duplicate", "23505"),
+      ok([contact]),
+      ok([{ id: "c1" }]),
+      ok([]),
+      ok([]),
+      ok([]),
+      ok([])
+    ]);
+    const result = await applyDoNotContact(db, {
+      businessId: BIZ,
+      phoneE164: PHONE,
+      source: "sms_stop",
+      sourceId: "evt",
+      quote: "STOP",
+      reason: "texted STOP"
+    });
+    expect(result).toMatchObject({ ok: true, contactId: "c1", displayName: "Jaki John" });
+  });
+
+  it("cancels nothing when the flag cannot be written", async () => {
+    const cases: DbResult[][] = [
+      [ok([contact]), bad("write")],
+      [ok([contact]), ok([])],
+      [ok([]), bad("nope", "42501")],
+      [ok([]), ok([])],
+      [ok([]), bad("duplicate", "23505"), ok([])]
+    ];
+    for (const script of cases) {
+      const db = client(script);
+      await expect(
+        applyDoNotContact(db, {
+          businessId: BIZ,
+          phoneE164: PHONE,
+          source: "sms",
+          sourceId: "j",
+          quote: "stop",
+          reason: "asked"
+        })
+      ).resolves.toEqual({ ok: false, reason: "flag_write_failed" });
+      expect(db.calls.some((c) => c.table === "ai_flow_runs")).toBe(false);
+    }
+  });
+
+  it("reports partial failures and still returns the flag", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const db = client([
+      ok([contact]),
+      ok([{ id: "c1" }]),
+      bad("runs"),
+      bad("sms"),
+      bad("prospects"),
+      bad("phones")
+    ]);
+    const result = await applyDoNotContact(db, {
+      businessId: BIZ,
+      phoneE164: PHONE,
+      source: "sms",
+      sourceId: "j",
+      quote: "stop",
+      reason: "asked"
+    });
+    expect(result).toMatchObject({
+      ok: true,
+      runsSweepComplete: false,
+      scheduledSweepComplete: false,
+      prospectsSweepComplete: false,
+      canceledRuns: 0
+    });
+  });
+
+  it("keeps going when a run cancel or the flow name lookup fails", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const db = client([
+      ok([{ ...contact, display_name: null, alias_e164s: "nope", customer_e164: null }]),
+      ok([{ id: "c1" }]),
+      ok([
+        {
+          id: "run-1",
+          status: null,
+          context: { vars: {} },
+          revision: 1,
+          flow_id: "flow-1"
+        }
+      ]),
+      bad("names"),
+      bad("cancel")
+    ]);
+    const failed = await applyDoNotContact(db, {
+      businessId: BIZ,
+      phoneE164: PHONE,
+      source: "sms",
+      sourceId: "j",
+      quote: "stop",
+      reason: "asked"
+    });
+    expect(failed).toMatchObject({ ok: true, runsSweepComplete: false, canceledRuns: 0 });
+
+    const raced = client([
+      ok([contact]),
+      ok([{ id: "c1" }]),
+      ok([
+        { id: "run-1", status: "queued", context: {}, revision: 1, flow_id: null }
+      ]),
+      ok([])
+    ]);
+    const lost = await applyDoNotContact(raced, {
+      businessId: BIZ,
+      phoneE164: PHONE,
+      source: "sms",
+      sourceId: "j",
+      quote: "stop",
+      reason: "asked"
+    });
+    expect(lost).toMatchObject({ ok: true, canceledRuns: 0, stoppedFlowNames: [] });
+  });
+
+  it("throws when the contact lookup itself fails", async () => {
+    const db = client([bad("down")]);
+    await expect(
+      applyDoNotContact(db, {
+        businessId: BIZ,
+        phoneE164: PHONE,
+        source: "sms",
+        sourceId: "j",
+        quote: "stop",
+        reason: "asked"
+      })
+    ).rejects.toThrow(/contact lookup/);
+  });
+});
+
+describe("clearDoNotContact", () => {
+  it("clears the flag and does not touch runs", async () => {
+    const db = client([ok([{ id: "c1" }])]);
+    await expect(clearDoNotContact(db, BIZ, PHONE, "2026-10-12T00:00:00.000Z")).resolves.toEqual({
+      ok: true,
+      cleared: true
+    });
+    expect(db.calls).toEqual([
+      expect.objectContaining({
+        table: "contacts",
+        op: "update",
+        payload: expect.objectContaining({ do_not_contact: false, do_not_contact_quote: null })
+      })
+    ]);
+    expect(db.calls.some((c) => c.table === "ai_flow_runs")).toBe(false);
+  });
+
+  it("reports a bad phone, a failed write, and a contact who was not flagged", async () => {
+    expect((await clearDoNotContact(client([]), BIZ, "nope")).ok).toBe(false);
+    const down = client([bad("no")]);
+    await expect(clearDoNotContact(down, BIZ, PHONE)).resolves.toEqual({
+      ok: false,
+      reason: "clear_failed"
+    });
+    await expect(clearDoNotContact(client([ok([])]), BIZ, PHONE)).resolves.toEqual({
+      ok: true,
+      cleared: false
+    });
+  });
+});
+
+describe("postDoNotContactReview and STOP", () => {
+  const body = { source: "sms", businessId: BIZ, phoneE164: PHONE, message: "stop calling", sourceId: "j" };
+
+  it("posts to the Next route and reads the flag", async () => {
+    const fetchFn = vi.fn<typeof fetch>(async () =>
+      Response.json({ ok: true, data: { flagged: true } })
+    );
+    await expect(
+      postDoNotContactReview({
+        platformBaseUrl: "https://app.example/",
+        bearer: "secret",
+        body,
+        fetchFn: fetchFn as unknown as typeof fetch
+      })
+    ).resolves.toBe("flagged");
+    expect(String(fetchFn.mock.calls[0]?.[0])).toBe(
+      "https://app.example/api/internal/do-not-contact"
+    );
+
+    const clear = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ ok: true, data: {} })
+    }));
+    await expect(
+      postDoNotContactReview({
+        platformBaseUrl: "https://app.example",
+        bearer: "secret",
+        body,
+        fetchFn: clear as unknown as typeof fetch
+      })
+    ).resolves.toBe("clear");
+
+    const realFetch = vi.spyOn(globalThis, "fetch").mockResolvedValue({
+      ok: true,
+      json: async () => ({ ok: true, data: { flagged: false } })
+    } as Response);
+    await expect(
+      postDoNotContactReview({
+        platformBaseUrl: "https://app.example",
+        bearer: "secret",
+        body
+      })
+    ).resolves.toBe("clear");
+    expect(String(realFetch.mock.calls[0][0])).toBe(
+      "https://app.example/api/internal/do-not-contact"
+    );
+  });
+
+  it("skips without a destination and fails when the route is down", async () => {
+    await expect(
+      postDoNotContactReview({ platformBaseUrl: "", bearer: "s", body })
+    ).resolves.toBe("skipped");
+    await expect(
+      postDoNotContactReview({ platformBaseUrl: "https://app.example", bearer: "", body })
+    ).resolves.toBe("skipped");
+    const notOk = vi.fn(async () => ({ ok: false, json: async () => ({}) }));
+    await expect(
+      postDoNotContactReview({
+        platformBaseUrl: "https://app.example",
+        bearer: "s",
+        body,
+        fetchFn: notOk as unknown as typeof fetch
+      })
+    ).resolves.toBe("failed");
+    const badJson = vi.fn(async () => ({ ok: true, json: async () => ({ ok: false }) }));
+    await expect(
+      postDoNotContactReview({
+        platformBaseUrl: "https://app.example",
+        bearer: "s",
+        body,
+        fetchFn: badJson as unknown as typeof fetch
+      })
+    ).resolves.toBe("failed");
+    const thrown = vi.fn(async () => {
+      throw new Error("network");
+    });
+    await expect(
+      postDoNotContactReview({
+        platformBaseUrl: "https://app.example",
+        bearer: "s",
+        body,
+        fetchFn: thrown as unknown as typeof fetch
+      })
+    ).resolves.toBe("failed");
+  });
+
+  function localDb(contactName: string | null, notice: DbResult = ok([])) {
+    return client([
+      ok(
+        contactName === null
+          ? []
+          : [
+              {
+                id: "c1",
+                customer_e164: PHONE,
+                alias_e164s: [],
+                display_name: contactName,
+                do_not_contact: false
+              }
+            ]
+      ),
+      contactName === null ? ok([{ id: "c-new" }]) : ok([{ id: "c1" }]),
+      ok([]),
+      ok([]),
+      ok([]),
+      ok([]),
+      notice
+    ]);
+  }
+
+  it("trusts a remote flagged or clear result", async () => {
+    for (const flagged of [true, false]) {
+      const fetchFn = vi.fn(async () => ({
+        ok: true,
+        json: async () => ({ ok: true, data: { flagged } })
+      }));
+      const db = client([]);
+      await expect(
+        ensureStopIsDoNotContact({
+          client: db,
+          platformBaseUrl: "https://app.example",
+          bearer: "s",
+          businessId: BIZ,
+          fromE164: PHONE,
+          sourceId: "evt",
+          keyword: "STOP",
+          fetchFn: fetchFn as unknown as typeof fetch
+        })
+      ).resolves.toBe("remote");
+      expect(db.calls).toHaveLength(0);
+    }
+  });
+
+  it("sets the flag locally and leaves a dashboard row when the route is down", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const fetchFn = vi.fn(async () => ({ ok: false, json: async () => ({}) }));
+    const db = localDb("Jaki John");
+    await expect(
+      ensureStopIsDoNotContact({
+        client: db,
+        platformBaseUrl: "https://app.example",
+        bearer: "s",
+        businessId: BIZ,
+        fromE164: PHONE,
+        sourceId: "evt",
+        keyword: "STOP",
+        fetchFn: fetchFn as unknown as typeof fetch
+      })
+    ).resolves.toBe("local");
+    expect(db.calls.some((c) => c.table === "notifications" && c.op === "insert")).toBe(true);
+    const notice = db.calls.find((c) => c.table === "notifications");
+    expect(notice?.payload).toMatchObject({
+      kind: "do_not_contact",
+      summary: expect.stringContaining("Jaki John")
+    });
+
+    const unnamed = localDb(null, bad("notice"));
+    await expect(
+      ensureStopIsDoNotContact({
+        client: unnamed,
+        platformBaseUrl: "",
+        bearer: "",
+        businessId: BIZ,
+        fromE164: PHONE,
+        sourceId: "evt",
+        keyword: "STOP"
+      })
+    ).resolves.toBe("local");
+  });
+
+  it("does not notify again when the contact was already flagged", async () => {
+    const fetchFn = vi.fn(async () => {
+      throw new Error("down");
+    });
+    const db = client([
+      ok([
+        {
+          id: "c1",
+          customer_e164: PHONE,
+          alias_e164s: [],
+          display_name: "  ",
+          do_not_contact: true
+        }
+      ]),
+      ok([{ id: "c1" }]),
+      ok([]),
+      ok([]),
+      ok([]),
+      ok([])
+    ]);
+    await expect(
+      ensureStopIsDoNotContact({
+        client: db,
+        platformBaseUrl: "https://app.example",
+        bearer: "s",
+        businessId: BIZ,
+        fromE164: PHONE,
+        sourceId: "evt",
+        keyword: "STOP",
+        fetchFn: fetchFn as unknown as typeof fetch
+      })
+    ).resolves.toBe("local");
+    expect(db.calls.some((c) => c.table === "notifications")).toBe(false);
+  });
+
+  it("reports local_failed when the flag cannot be written or the lookup throws", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const fetchFn = vi.fn(async () => ({ ok: false, json: async () => ({}) }));
+    await expect(
+      ensureStopIsDoNotContact({
+        client: client([]),
+        platformBaseUrl: "https://app.example",
+        bearer: "s",
+        businessId: BIZ,
+        fromE164: "nope",
+        sourceId: "evt",
+        keyword: "STOP",
+        fetchFn: fetchFn as unknown as typeof fetch
+      })
+    ).resolves.toBe("local_failed");
+
+    const throwing = {
+      from() {
+        throw new Error("down");
+      }
+    };
+    await expect(
+      ensureStopIsDoNotContact({
+        client: throwing,
+        platformBaseUrl: "",
+        bearer: "",
+        businessId: BIZ,
+        fromE164: PHONE,
+        sourceId: "evt",
+        keyword: "STOP"
+      })
+    ).resolves.toBe("local_failed");
+
+    const stringThrow = {
+      from() {
+        throw "down";
+      }
+    };
+    await expect(
+      ensureStopIsDoNotContact({
+        client: stringThrow,
+        platformBaseUrl: "",
+        bearer: "",
+        businessId: BIZ,
+        fromE164: PHONE,
+        sourceId: "evt",
+        keyword: "STOP"
+      })
+    ).resolves.toBe("local_failed");
+  });
+});
+
+describe("lockstep and wiring", () => {
+  it("cancels the same run states as the owner stop tool", () => {
+    expect([...DO_NOT_CONTACT_STOPPABLE_STATUSES]).toEqual([...LEAD_STOPPABLE_STATUSES]);
+  });
+
+  it("the flow engine, the sweep, STOP, and inbound SMS all call the shared gate", () => {
+    const worker = readFileSync(join(ROOT, "supabase/functions/ai-flow-worker/index.ts"), "utf8");
+    expect(worker).toContain(
+      "!internalAgentSend && (await isContactDoNotContact(supabase, run.business_id, toE164))"
+    );
+    expect(worker).toContain("DO_NOT_CONTACT_SKIP_REASON");
+    expect(worker).toContain("droppedDoNotContact");
+    const sweep = readFileSync(join(ROOT, "supabase/functions/call-summary-sweep/index.ts"), "utf8");
+    expect(sweep).toContain('job === "do_not_contact"');
+    expect(sweep).toContain("processDoNotContactSweep");
+    const inbound = readFileSync(
+      join(ROOT, "supabase/functions/telnyx-sms-inbound/index.ts"),
+      "utf8"
+    );
+    expect(inbound).toContain("ensureStopIsDoNotContact");
+    const sms = readFileSync(join(ROOT, "supabase/functions/sms-inbound-worker/index.ts"), "utf8");
+    const at = sms.indexOf("phoneE164: fromE164");
+    expect(at).toBeGreaterThan(-1);
+    const hook = sms.slice(Math.max(0, at - 500), at + 250);
+    expect(hook).toContain("postDoNotContactReview");
+    expect(hook).toContain('source: "sms"');
+    expect(hook).not.toContain("suppress_reply");
+  });
+});

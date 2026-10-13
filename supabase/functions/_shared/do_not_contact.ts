@@ -1,0 +1,682 @@
+/**
+ * Do-not-contact: a contact who clearly asks to stop being contacted is
+ * removed from follow-up outreach.
+ *
+ * Carrier STOP/START stays on sms_opt_outs (telnyx-sms-inbound). This flag
+ * is the follow-up gate: pending AiFlow runs are canceled, queued texts and
+ * outreach are dropped, and later call/SMS outreach steps skip the contact.
+ * A conversation they start themselves is still answered.
+ *
+ * The model decision is parsed here. The Gemini call lives in Next.js
+ * (src/lib/do-not-contact/classify.ts) because that is where the metered
+ * generateContent client lives. Exact STOP keywords skip the model and
+ * call applyDoNotContact directly.
+ */
+
+import { NO_EM_DASH_PROMPT_LINE, US_SPELLING_PROMPT_LINE } from "./sms_prompt_lines.ts";
+
+// deno-lint-ignore no-explicit-any
+export type DoNotContactClient = any;
+
+/** notifications.kind and the step-skip token. */
+export const DO_NOT_CONTACT_KIND = "do_not_contact";
+
+/** Logged on a skipped call or SMS outreach step. */
+export const DO_NOT_CONTACT_SKIP_REASON = "do_not_contact";
+
+/** How many classifier attempts a call gets before the sweep leaves it. */
+export const DO_NOT_CONTACT_MAX_ATTEMPTS = 3;
+
+/** Verbatim excerpt stored on the contact and shown to the owner. */
+export const DO_NOT_CONTACT_QUOTE_MAX = 160;
+
+/**
+ * Same non-terminal run states as cancelPendingRunsForLead. Kept here
+ * because the Deno webhook cannot import the Node module. A lockstep test
+ * fails if the two lists drift.
+ */
+export const DO_NOT_CONTACT_STOPPABLE_STATUSES = [
+  "queued",
+  "running",
+  "awaiting_reply",
+  "awaiting_call",
+  "awaiting_approval",
+  "awaiting_agent"
+] as const;
+
+/** Outreach rows that have not finished. A sent row can still get one nudge. */
+export const DO_NOT_CONTACT_PROSPECT_STATUSES = [
+  "discovered",
+  "drafted",
+  "queued",
+  "sent"
+] as const;
+
+const E164 = /^\+[1-9]\d{7,14}$/;
+const MAX_RUNS = 25;
+
+export type DoNotContactSource = "voice_call" | "sms" | "sms_stop";
+
+export type DoNotContactDecision =
+  | { doNotContact: true; quote: string }
+  | { doNotContact: false; quote: null };
+
+export const DO_NOT_CONTACT_SYSTEM_INSTRUCTION = `You decide whether the CUSTOMER (the caller or the texter, never the assistant) is clearly asking not to be contacted again.
+
+Return STRICT JSON: {"do_not_contact": boolean, "quote": string | null}
+
+Set do_not_contact to true only when they clearly ask to stop calls, texts, or all contact. That includes "please stop calling me", "stop calling my number", "don't call me again", "remove me", "take me off your list", the same request in any language, and profane variants of that request.
+
+Set do_not_contact to false when they are pausing, deferring, or using those words for something else. Examples that are NOT a request to stop contact: "stop, I'll call you back", "call me later", "stop by the office", "don't stop calling", "hold on", "wait", "I'm busy right now".
+
+A complaint that they have been called a lot is a request to stop only when they also ask you to stop. Frustration alone is not enough.
+
+quote: when do_not_contact is true, copy a short verbatim excerpt of the customer's own words that ask to stop, at most ${DO_NOT_CONTACT_QUOTE_MAX} characters. When do_not_contact is false, quote must be null.
+
+Only the customer's words count. If the assistant offered to stop and the customer did not agree, do_not_contact is false.
+
+${NO_EM_DASH_PROMPT_LINE}
+${US_SPELLING_PROMPT_LINE}`;
+
+/** Collapse whitespace and cap the excerpt. Empty input becomes "". */
+export function clipQuote(raw: string): string {
+  const cleaned = raw.replace(/\s+/g, " ").trim();
+  if (cleaned.length <= DO_NOT_CONTACT_QUOTE_MAX) return cleaned;
+  return `${cleaned.slice(0, DO_NOT_CONTACT_QUOTE_MAX - 3).trimEnd()}...`;
+}
+
+/**
+ * Head plus a longer tail. The ask to stop is usually at the end of the
+ * call ("please stop calling me"), so the tail is the part we keep.
+ */
+export function clampForDoNotContact(text: string, maxChars = 12_000): string {
+  if (text.length <= maxChars) return text;
+  const tail = Math.floor(maxChars * 0.7);
+  const head = maxChars - tail;
+  return `${text.slice(0, head)}\n[... omitted ...]\n${text.slice(text.length - tail)}`;
+}
+
+/**
+ * Conservative parse. True only with a real boolean and a non-empty quote.
+ * Anything else, including a confident true with no excerpt, is not a match:
+ * a missing quote is the false-positive case we refuse to act on.
+ */
+export function parseDoNotContactDecision(raw: string): DoNotContactDecision {
+  const no = (): DoNotContactDecision => ({ doNotContact: false, quote: null });
+  const stripped = raw.replace(/^\s*```(?:json)?\s*/i, "").replace(/\s*```\s*$/, "");
+  // A JSON array is not a decision, even when the first element looks like one.
+  if (stripped.trim().startsWith("[")) return no();
+  const start = stripped.indexOf("{");
+  const end = stripped.lastIndexOf("}");
+  if (start < 0 || end <= start) return no();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stripped.slice(start, end + 1));
+  } catch {
+    return no();
+  }
+  // A slice that starts with "{" only parses as an object, so the cast is safe.
+  const rec = parsed as { do_not_contact?: unknown; quote?: unknown };
+  if (rec.do_not_contact !== true) return no();
+  if (typeof rec.quote !== "string") return no();
+  const quote = clipQuote(rec.quote);
+  if (!quote) return no();
+  return { doNotContact: true, quote };
+}
+
+export function isDialableE164(value: string): boolean {
+  return E164.test(value.trim());
+}
+
+function contactMatchOr(phone: string): string {
+  return `customer_e164.eq.${phone},alias_e164s.cs.{${phone}}`;
+}
+
+type DbError = { message: string; code?: string };
+type DbResult = { data: unknown; error: DbError | null };
+
+function asRows(data: unknown): Record<string, unknown>[] {
+  return Array.isArray(data) ? (data as Record<string, unknown>[]) : [];
+}
+
+/**
+ * True when this number, or a contact that lists it as an alias, is flagged.
+ * Throws when the read fails so a caller can fail closed instead of dialing.
+ * A non-dialable value is not flagged (there is nothing to look up).
+ */
+export async function isContactDoNotContact(
+  client: DoNotContactClient,
+  businessId: string,
+  phoneE164: string
+): Promise<boolean> {
+  const phone = phoneE164.trim();
+  if (!isDialableE164(phone)) return false;
+  const { data, error } = (await client
+    .from("contacts")
+    .select("do_not_contact")
+    .eq("business_id", businessId)
+    .or(contactMatchOr(phone))
+    .limit(1)) as DbResult;
+  if (error) throw new Error(`do_not_contact lookup: ${error.message}`);
+  return asRows(data).some((row) => row.do_not_contact === true);
+}
+
+export type DoNotContactFlagView = {
+  at: string | null;
+  reason: string | null;
+  quote: string | null;
+  source: string | null;
+  sourceId: string | null;
+};
+
+/** The flag as the contact page shows it, or null when it is off or unreadable. */
+export async function readDoNotContactFlag(
+  client: DoNotContactClient,
+  businessId: string,
+  phoneE164: string
+): Promise<DoNotContactFlagView | null> {
+  const phone = phoneE164.trim();
+  if (!isDialableE164(phone)) return null;
+  try {
+    const { data, error } = (await client
+      .from("contacts")
+      .select(
+        "do_not_contact, do_not_contact_at, do_not_contact_reason, do_not_contact_quote, do_not_contact_source, do_not_contact_source_id"
+      )
+      .eq("business_id", businessId)
+      .or(contactMatchOr(phone))
+      .limit(1)) as DbResult;
+    if (error) return null;
+    const row = asRows(data)[0];
+    if (!row || row.do_not_contact !== true) return null;
+    const text = (value: unknown): string | null =>
+      typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+    return {
+      at: text(row.do_not_contact_at),
+      reason: text(row.do_not_contact_reason),
+      quote: text(row.do_not_contact_quote),
+      source: text(row.do_not_contact_source),
+      sourceId: text(row.do_not_contact_source_id)
+    };
+  } catch {
+    return null;
+  }
+}
+
+export type ApplyDoNotContactInput = {
+  businessId: string;
+  phoneE164: string;
+  source: DoNotContactSource;
+  sourceId: string;
+  quote: string;
+  reason: string;
+  nowIso?: string;
+};
+
+export type ApplyDoNotContactResult =
+  | {
+      ok: true;
+      already: boolean;
+      phoneE164: string;
+      displayName: string | null;
+      contactId: string;
+      canceledRuns: number;
+      stoppedFlowNames: string[];
+      runsSweepComplete: boolean;
+      canceledScheduled: number;
+      scheduledSweepComplete: boolean;
+      unsubscribedProspects: number;
+      prospectsSweepComplete: boolean;
+    }
+  | { ok: false; reason: "bad_phone" | "flag_write_failed" };
+
+type ContactHit = {
+  id: string;
+  customer_e164: string;
+  alias_e164s: string[];
+  display_name: string | null;
+  do_not_contact: boolean;
+};
+
+function identityNumbers(phone: string, contact: ContactHit | null): string[] {
+  const raw = [
+    phone,
+    contact?.customer_e164 ?? "",
+    ...(contact?.alias_e164s ?? [])
+  ];
+  return [...new Set(raw.map((n) => n.trim()).filter((n) => isDialableE164(n)))];
+}
+
+async function findContact(
+  client: DoNotContactClient,
+  businessId: string,
+  phone: string
+): Promise<ContactHit | null> {
+  const { data, error } = (await client
+    .from("contacts")
+    .select("id, customer_e164, alias_e164s, display_name, do_not_contact")
+    .eq("business_id", businessId)
+    .or(contactMatchOr(phone))
+    .limit(1)) as DbResult;
+  if (error) throw new Error(`do_not_contact contact lookup: ${error.message}`);
+  const row = asRows(data)[0];
+  if (!row || typeof row.id !== "string") return null;
+  return {
+    id: row.id,
+    customer_e164: typeof row.customer_e164 === "string" ? row.customer_e164 : phone,
+    alias_e164s: Array.isArray(row.alias_e164s)
+      ? row.alias_e164s.filter((n): n is string => typeof n === "string")
+      : [],
+    display_name: typeof row.display_name === "string" ? row.display_name : null,
+    do_not_contact: row.do_not_contact === true
+  };
+}
+
+function flagPatch(input: ApplyDoNotContactInput, nowIso: string): Record<string, unknown> {
+  return {
+    do_not_contact: true,
+    do_not_contact_at: nowIso,
+    do_not_contact_reason: input.reason.slice(0, 200),
+    do_not_contact_quote: clipQuote(input.quote),
+    do_not_contact_source: input.source,
+    do_not_contact_source_id: input.sourceId.slice(0, 80),
+    updated_at: nowIso
+  };
+}
+
+async function writeFlag(
+  client: DoNotContactClient,
+  input: ApplyDoNotContactInput,
+  contact: ContactHit | null,
+  nowIso: string
+): Promise<{ id: string; displayName: string | null } | null> {
+  const patch = flagPatch(input, nowIso);
+  if (contact) {
+    const { data, error } = (await client
+      .from("contacts")
+      .update(patch)
+      .eq("id", contact.id)
+      .select("id")) as DbResult;
+    if (error) return null;
+    const row = asRows(data)[0];
+    if (!row || typeof row.id !== "string") return null;
+    return { id: row.id, displayName: contact.display_name };
+  }
+  const { data, error } = (await client
+    .from("contacts")
+    .insert({
+      business_id: input.businessId,
+      customer_e164: input.phoneE164,
+      ...patch
+    })
+    .select("id")) as DbResult;
+  if (error?.code === "23505") {
+    const raced = await findContact(client, input.businessId, input.phoneE164);
+    if (!raced) return null;
+    return writeFlag(client, input, raced, nowIso);
+  }
+  if (error) return null;
+  const row = asRows(data)[0];
+  if (!row || typeof row.id !== "string") return null;
+  return { id: row.id, displayName: null };
+}
+
+type PendingRun = {
+  id: string;
+  status: string;
+  context: Record<string, unknown> | null;
+  revision: number;
+  flow_id: string | null;
+};
+
+async function cancelRuns(
+  client: DoNotContactClient,
+  businessId: string,
+  numbers: string[],
+  nowIso: string,
+  quote: string
+): Promise<{ canceled: number; names: string[]; complete: boolean }> {
+  const match = numbers
+    .flatMap((n) => [
+      `context->trigger->>from.eq.${n}`,
+      `context->vars->>lead_phone.eq.${n}`,
+      `context->waiting_reply->>from.eq.${n}`,
+      `context->waiting_call->>to.eq.${n}`
+    ])
+    .join(",");
+  const { data, error } = (await client
+    .from("ai_flow_runs")
+    .select("id, status, context, revision, flow_id")
+    .eq("business_id", businessId)
+    .in("status", [...DO_NOT_CONTACT_STOPPABLE_STATUSES])
+    .or(match)
+    .limit(MAX_RUNS)) as DbResult;
+  if (error) {
+    console.error("do_not_contact run lookup", error.message);
+    return { canceled: 0, names: [], complete: false };
+  }
+  const runs = asRows(data).flatMap((row): PendingRun[] => {
+    if (typeof row.id !== "string" || typeof row.revision !== "number") return [];
+    return [
+      {
+        id: row.id,
+        status: typeof row.status === "string" ? row.status : "queued",
+        context:
+          row.context && typeof row.context === "object"
+            ? (row.context as Record<string, unknown>)
+            : null,
+        revision: row.revision,
+        flow_id: typeof row.flow_id === "string" ? row.flow_id : null
+      }
+    ];
+  });
+  const flowIds = [...new Set(runs.flatMap((run) => (run.flow_id ? [run.flow_id] : [])))];
+  const names = new Map<string, string>();
+  if (flowIds.length > 0) {
+    const { data: flowRows, error: flowErr } = (await client
+      .from("ai_flows")
+      .select("id, name")
+      .in("id", flowIds)
+      .limit(MAX_RUNS)) as DbResult;
+    if (flowErr) {
+      console.error("do_not_contact flow names", flowErr.message);
+    } else {
+      for (const row of asRows(flowRows)) {
+        if (typeof row.id === "string" && typeof row.name === "string" && row.name.trim()) {
+          names.set(row.id, row.name.trim());
+        }
+      }
+    }
+  }
+  let canceled = 0;
+  let complete = true;
+  const stopped: string[] = [];
+  for (const run of runs) {
+    const { data: updated, error: updErr } = (await client
+      .from("ai_flow_runs")
+      .update({
+        status: "canceled",
+        context: {
+          ...(run.context ?? {}),
+          canceled: {
+            by: DO_NOT_CONTACT_SKIP_REASON,
+            at: nowIso,
+            from_status: run.status,
+            quote
+          }
+        },
+        claimed_at: null,
+        respond_by_at: null,
+        updated_at: nowIso
+      })
+      .eq("id", run.id)
+      .eq("revision", run.revision)
+      .in("status", [...DO_NOT_CONTACT_STOPPABLE_STATUSES])
+      .select("id")) as DbResult;
+    if (updErr) {
+      console.error("do_not_contact run cancel", updErr.message);
+      complete = false;
+      continue;
+    }
+    if (asRows(updated).length > 0) {
+      canceled += 1;
+      const name = run.flow_id ? names.get(run.flow_id) : undefined;
+      if (name && !stopped.includes(name)) stopped.push(name);
+    }
+  }
+  return { canceled, names: stopped, complete };
+}
+
+async function cancelScheduled(
+  client: DoNotContactClient,
+  businessId: string,
+  numbers: string[]
+): Promise<{ canceled: number; complete: boolean }> {
+  const { data, error } = (await client
+    .from("scheduled_sms")
+    .update({ status: "canceled", error: DO_NOT_CONTACT_SKIP_REASON })
+    .eq("business_id", businessId)
+    .in("to_e164", numbers)
+    .eq("status", "pending")
+    .select("id")) as DbResult;
+  if (error) {
+    console.error("do_not_contact scheduled sms", error.message);
+    return { canceled: 0, complete: false };
+  }
+  return { canceled: asRows(data).length, complete: true };
+}
+
+async function unsubscribeProspects(
+  client: DoNotContactClient,
+  businessId: string,
+  contactId: string,
+  numbers: string[],
+  nowIso: string
+): Promise<{ count: number; complete: boolean }> {
+  const patch = {
+    status: "unsubscribed",
+    status_detail: DO_NOT_CONTACT_SKIP_REASON,
+    updated_at: nowIso
+  };
+  const statuses = [...DO_NOT_CONTACT_PROSPECT_STATUSES];
+  let count = 0;
+  let complete = true;
+  const byContact = (await client
+    .from("outreach_prospects")
+    .update(patch)
+    .eq("business_id", businessId)
+    .eq("contact_id", contactId)
+    .in("status", statuses)
+    .select("id")) as DbResult;
+  if (byContact.error) {
+    console.error("do_not_contact prospects", byContact.error.message);
+    complete = false;
+  } else {
+    count += asRows(byContact.data).length;
+  }
+  const byPhone = (await client
+    .from("outreach_prospects")
+    .update(patch)
+    .eq("business_id", businessId)
+    .in("phone", numbers)
+    .in("status", statuses)
+    .select("id")) as DbResult;
+  if (byPhone.error) {
+    console.error("do_not_contact prospect phones", byPhone.error.message);
+    complete = false;
+  } else {
+    count += asRows(byPhone.data).length;
+  }
+  return { count, complete };
+}
+
+/**
+ * Set the flag and stop follow-up work for this contact. Never throws for a
+ * bad phone. A failed flag write returns ok: false and cancels nothing,
+ * because the step skip would not see the flag. Cancel failures after a
+ * successful flag are reported and do not roll the flag back.
+ */
+export async function applyDoNotContact(
+  client: DoNotContactClient,
+  input: ApplyDoNotContactInput
+): Promise<ApplyDoNotContactResult> {
+  const phone = input.phoneE164.trim();
+  if (!isDialableE164(phone)) return { ok: false, reason: "bad_phone" };
+  const nowIso = input.nowIso ?? new Date().toISOString();
+  const normalized: ApplyDoNotContactInput = { ...input, phoneE164: phone };
+  const contact = await findContact(client, input.businessId, phone);
+  const written = await writeFlag(client, normalized, contact, nowIso);
+  if (!written) return { ok: false, reason: "flag_write_failed" };
+  const numbers = identityNumbers(phone, contact);
+  const quote = clipQuote(input.quote);
+  const runs = await cancelRuns(client, input.businessId, numbers, nowIso, quote);
+  const scheduled = await cancelScheduled(client, input.businessId, numbers);
+  const prospects = await unsubscribeProspects(
+    client,
+    input.businessId,
+    written.id,
+    numbers,
+    nowIso
+  );
+  return {
+    ok: true,
+    already: contact?.do_not_contact === true,
+    phoneE164: phone,
+    displayName: written.displayName,
+    contactId: written.id,
+    canceledRuns: runs.canceled,
+    stoppedFlowNames: runs.names,
+    runsSweepComplete: runs.complete,
+    canceledScheduled: scheduled.canceled,
+    scheduledSweepComplete: scheduled.complete,
+    unsubscribedProspects: prospects.count,
+    prospectsSweepComplete: prospects.complete
+  };
+}
+
+/**
+ * Clear the flag. Does not touch ai_flow_runs, scheduled texts, or
+ * prospects: cancelled follow-ups stay cancelled.
+ */
+export async function clearDoNotContact(
+  client: DoNotContactClient,
+  businessId: string,
+  phoneE164: string,
+  nowIso: string = new Date().toISOString()
+): Promise<{ ok: true; cleared: boolean } | { ok: false; reason: "bad_phone" | "clear_failed" }> {
+  const phone = phoneE164.trim();
+  if (!isDialableE164(phone)) return { ok: false, reason: "bad_phone" };
+  const { data, error } = (await client
+    .from("contacts")
+    .update({
+      do_not_contact: false,
+      do_not_contact_at: null,
+      do_not_contact_reason: null,
+      do_not_contact_quote: null,
+      do_not_contact_source: null,
+      do_not_contact_source_id: null,
+      updated_at: nowIso
+    })
+    .eq("business_id", businessId)
+    .eq("do_not_contact", true)
+    .or(contactMatchOr(phone))
+    .select("id")) as DbResult;
+  if (error) return { ok: false, reason: "clear_failed" };
+  return { ok: true, cleared: asRows(data).length > 0 };
+}
+
+export type DoNotContactPostResult = "flagged" | "clear" | "failed" | "skipped";
+
+/** Ask the Next.js route to classify (or apply a known STOP) and notify. */
+export async function postDoNotContactReview(args: {
+  platformBaseUrl: string;
+  bearer: string;
+  body: Record<string, unknown>;
+  fetchFn?: typeof fetch;
+}): Promise<DoNotContactPostResult> {
+  const base = args.platformBaseUrl.replace(/\/$/, "");
+  if (!base || !args.bearer) return "skipped";
+  const doFetch = args.fetchFn ?? fetch;
+  try {
+    const res = await doFetch(`${base}/api/internal/do-not-contact`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${args.bearer}`
+      },
+      body: JSON.stringify(args.body)
+    });
+    if (!res.ok) return "failed";
+    const json = (await res.json()) as { ok?: unknown; data?: { flagged?: unknown } };
+    if (json.ok !== true) return "failed";
+    return json.data?.flagged === true ? "flagged" : "clear";
+  } catch {
+    return "failed";
+  }
+}
+
+async function insertDashboardNotice(
+  client: DoNotContactClient,
+  input: {
+    businessId: string;
+    phoneE164: string;
+    quote: string;
+    summary: string;
+    stoppedFlowNames: string[];
+  }
+): Promise<void> {
+  const { error } = (await client.from("notifications").insert({
+    business_id: input.businessId,
+    delivery_channel: "dashboard",
+    status: "sent",
+    kind: DO_NOT_CONTACT_KIND,
+    summary: input.summary,
+    payload: {
+      summary: input.summary,
+      quote: input.quote,
+      contact_e164: input.phoneE164,
+      about_e164: input.phoneE164,
+      stopped_flows: input.stoppedFlowNames,
+      source: "sms_stop"
+    }
+  })) as DbResult;
+  if (error) console.error("do_not_contact dashboard notice", error.message);
+}
+
+/**
+ * STOP keyword path. Prefer the Next route so the owner is alerted on every
+ * channel they have on. If that route cannot be reached, still set the flag
+ * and cancel follow-ups here, and leave a dashboard row so the undo is visible.
+ */
+export async function ensureStopIsDoNotContact(args: {
+  client: DoNotContactClient;
+  platformBaseUrl: string;
+  bearer: string;
+  businessId: string;
+  fromE164: string;
+  sourceId: string;
+  keyword: string;
+  fetchFn?: typeof fetch;
+}): Promise<"remote" | "local" | "local_failed"> {
+  const posted = await postDoNotContactReview({
+    platformBaseUrl: args.platformBaseUrl,
+    bearer: args.bearer,
+    fetchFn: args.fetchFn,
+    body: {
+      source: "sms_stop",
+      businessId: args.businessId,
+      fromE164: args.fromE164,
+      message: args.keyword,
+      sourceId: args.sourceId
+    }
+  });
+  if (posted === "flagged" || posted === "clear") return "remote";
+  try {
+    const applied = await applyDoNotContact(args.client, {
+      businessId: args.businessId,
+      phoneE164: args.fromE164,
+      source: "sms_stop",
+      sourceId: args.sourceId,
+      quote: args.keyword,
+      reason: "texted STOP"
+    });
+    if (!applied.ok) return "local_failed";
+    if (!applied.already) {
+      const who = applied.displayName?.trim() || applied.phoneE164;
+      await insertDashboardNotice(args.client, {
+        businessId: args.businessId,
+        phoneE164: applied.phoneE164,
+        quote: clipQuote(args.keyword),
+        stoppedFlowNames: applied.stoppedFlowNames,
+        summary: `${who} asked not to be contacted (${clipQuote(args.keyword)})`
+      });
+    }
+    return "local";
+  } catch (err) {
+    console.error(
+      "do_not_contact local stop",
+      err instanceof Error ? err.message : String(err)
+    );
+    return "local_failed";
+  }
+}

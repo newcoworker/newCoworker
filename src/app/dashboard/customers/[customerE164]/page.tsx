@@ -33,6 +33,8 @@ import { ContactLanguageEditor } from "@/components/dashboard/ContactLanguageEdi
 import { getContactLanguage } from "@/lib/db/contact-language";
 import { contactChannelLabel } from "@/lib/customer-memory/channel-label";
 import { ContactReplyModeToggle } from "@/components/dashboard/ContactReplyModeToggle";
+import { ContactDoNotContactCard } from "@/components/dashboard/ContactDoNotContactCard";
+import { readDoNotContactFlag } from "../../../../../supabase/functions/_shared/do_not_contact";
 import { CustomerEmailComposer } from "@/components/dashboard/CustomerEmailComposer";
 import { CustomerMergeAction } from "@/components/dashboard/CustomerMergeAction";
 import { resolveContactNames, type ContactName } from "@/lib/db/contact-names";
@@ -114,6 +116,7 @@ export default async function CustomerDetailPage({ params }: Props) {
   });
 
   const contactLanguage = await getContactLanguage(business.id, memory.customer_e164);
+  const doNotContact = await readDoNotContactFlag(db, business.id, memory.customer_e164);
 
   // Phase 4 + 4b: pull SMS + voice in parallel so the page hydrates in
   // one round-trip group rather than serial. Voice list is capped at
@@ -320,6 +323,15 @@ export default async function CustomerDetailPage({ params }: Props) {
           belongs here (a lead source texting us is the classic suppress
           target). Only an email-keyed contact, which has no inbound text at
           all, is excluded. */}
+      {doNotContact ? (
+        <ContactDoNotContactCard
+          businessId={business.id}
+          customerE164={memory.customer_e164}
+          quote={doNotContact.quote}
+          at={doNotContact.at}
+        />
+      ) : null}
+
       {!isEmailContactKey(memory.customer_e164) && (
         <ContactReplyModeToggle
           businessId={business.id}

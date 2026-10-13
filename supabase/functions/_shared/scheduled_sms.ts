@@ -29,6 +29,7 @@ import { sendCapAlertOnce, smsCapPeriodKey } from "./cap_alerts.ts";
 import { retrySmsReserveAfterAutoReload } from "./sms_cap_recovery.ts";
 import { smsTextUnits } from "./sms_text_units.ts";
 import { smsDestinationCountry, smsDestinationMultiplier } from "./sms_destination_rates.ts";
+import { isContactDoNotContact } from "./do_not_contact.ts";
 
 type Row = { data: unknown; error: { message: string } | null };
 
@@ -198,6 +199,18 @@ async function dispatchOne(
     if (optedRaw === true) {
       await markRow(supabase, row.id, { status: "canceled", error: "recipient_opted_out" });
       return { id: row.id, status: "canceled", detail: "recipient_opted_out" };
+    }
+
+    // Asked not to be contacted (a call or a plain-language text). Same
+    // posture as opt-out: cancel the row, and a lookup error fails closed.
+    try {
+      if (await isContactDoNotContact(supabase, row.business_id, row.to_e164)) {
+        await markRow(supabase, row.id, { status: "canceled", error: "do_not_contact" });
+        return { id: row.id, status: "canceled", detail: "do_not_contact" };
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return await fail(`do_not_contact_lookup:${message}`);
     }
 
     const { data: tsetData } = await supabase

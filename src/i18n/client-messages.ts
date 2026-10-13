@@ -86,6 +86,7 @@ export const SECTION_CLIENT_MESSAGES = {
       "dashboard.companion",
       "dashboard.contacts",
       "dashboard.deals",
+      "dashboard.doNotContact",
       "dashboard.employeeAvailability",
       "dashboard.fubImport",
       "dashboard.humanHandoff",
