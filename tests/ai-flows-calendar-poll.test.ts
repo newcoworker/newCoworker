@@ -2529,6 +2529,82 @@ describe("calendar account pin and per-guest fan-out", () => {
     });
     expect(dispatchUrgentNotification).not.toHaveBeenCalled();
   });
+
+  it("does not alert when Cal.com bookings still arrive beside a dead pin", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue({
+      provider: "cal",
+      providerConfigKey: "cal",
+      connectionId: "cx-cal"
+    } as never);
+    vi.mocked(resolvePinnedCalendarAccount).mockResolvedValue(null);
+    await pollCalendarTriggers(
+      dbWith(
+        [
+          flowRow("f-auto", createdTrigger()),
+          flowRow("f-pin", createdTrigger({ connectionId: PINNED_ROW }))
+        ],
+        null,
+        [
+          { data: [], error: null },
+          { data: [{ id: 1 }, { id: 2 }], error: null }
+        ]
+      )
+    );
+    const failureLogs = vi
+      .mocked(recordSystemLog)
+      .mock.calls.filter(([input]) => input.event === "ai_flow_calendar_poll_failed");
+    expect(failureLogs).toHaveLength(1);
+    expect(dispatchUrgentNotification).not.toHaveBeenCalled();
+  });
+
+  it("still alerts when the other bucket never read a calendar", async () => {
+    vi.mocked(resolvePinnedCalendarAccount).mockResolvedValue(null);
+    await pollCalendarTriggers(
+      dbWith(
+        [
+          flowRow("f-auto", createdTrigger({ calendar: "shared" })),
+          flowRow("f-pin", createdTrigger({ connectionId: PINNED_ROW }))
+        ],
+        null,
+        [
+          { data: [], error: null },
+          { data: [{ id: 1 }, { id: 2 }], error: null },
+          { data: [], error: null }
+        ]
+      )
+    );
+    expect(dispatchUrgentNotification).toHaveBeenCalledTimes(1);
+  });
+
+  it("still alerts when Calendly is paused and a pinned account is dead", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue({
+      provider: "calendly",
+      providerConfigKey: "calendly-direct",
+      connectionId: "cx-dead"
+    } as never);
+    vi.mocked(listCalendlyCalendarConnections).mockResolvedValue([]);
+    vi.mocked(calendlyCalendarPauseState).mockResolvedValue({
+      pausedCopy: "Paused until Calendly is reconnected.",
+      needingReauth: [{ id: "cx-dead" }] as never
+    });
+    vi.mocked(resolvePinnedCalendarAccount).mockResolvedValue(null);
+    await pollCalendarTriggers(
+      dbWith(
+        [
+          flowRow("f-auto", createdTrigger()),
+          flowRow("f-pin", createdTrigger({ connectionId: PINNED_ROW }))
+        ],
+        null,
+        [
+          { data: [], error: null },
+          { data: [{ id: 1 }, { id: 2 }], error: null },
+          { data: [], error: null }
+        ]
+      )
+    );
+    expect(fetchCalendlyCandidateEvents).not.toHaveBeenCalled();
+    expect(dispatchUrgentNotification).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("poll failure escalation + owner alert", () => {

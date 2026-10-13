@@ -681,9 +681,10 @@ function isConnectionFailure(message: string): boolean {
  * and each bucket used to log on its own, so three dead pins in one poll
  * looked like three consecutive failing polls and the owner alert fired
  * while the count was still one tick. Source failures and thrown buckets are
- * folded together here. The owner alert stays off when any bucket still
- * polled, because "your automations are paused" is false while those flows
- * keep firing.
+ * folded together here. The owner alert stays off when any bucket actually
+ * polled a calendar, or still receives bookings on its webhook. A bucket
+ * that only paused or had nothing to read does not count: a dead pin beside
+ * that bucket is still an outage.
  */
 function calendarPollFailureLog(
   thrown: readonly string[],
@@ -1258,6 +1259,10 @@ export async function pollCalendarTriggers(
     const group = bucket.flows;
     let bucketSourceFailures: Array<{ source: CalendarSource; message: string }> | null = null;
     let bucketSourceTargets = 0;
+    // True only after a real read. Reaching the end of the try is not enough:
+    // an empty target list, a shared-only flow with no shared calendar, and a
+    // paused Calendly list all finish quietly without polling.
+    let bucketPolled = false;
     try {
       let conn: ResolvedVoiceConnection;
       if (bucket.connectionId) {
@@ -1383,6 +1388,7 @@ export async function pollCalendarTriggers(
             }
           }
           if (succeeded === 0 && firstError !== null) throw firstError;
+          bucketPolled = true;
           eventsBySource.set("primary", unioned);
           result.events += unioned.length;
           }
@@ -1437,6 +1443,7 @@ export async function pollCalendarTriggers(
             }
             eventsBySource.set("primary", fetched.events);
             result.events += fetched.events.length;
+            bucketPolled = true;
           } catch (err) {
             if (isPermanentConnectionAuthError(err) || String(err).includes("calendar_not_connected")) {
               if (isPermanentConnectionAuthError(err)) {
@@ -1514,6 +1521,7 @@ export async function pollCalendarTriggers(
             }
             eventsBySource.set("primary", fetched.events);
             result.events += fetched.events.length;
+            bucketPolled = true;
           } catch (err) {
             if (isPermanentConnectionAuthError(err) || String(err).includes("calendar_not_connected")) {
               if (isPermanentConnectionAuthError(err)) {
@@ -1542,7 +1550,9 @@ export async function pollCalendarTriggers(
         }
       } else if (conn.provider === "cal") {
         // Bookings arrive on the webhook. Polling Cal.com here would double
-        // fire the same appointment.
+        // fire the same appointment. Those flows are still live, so a sibling
+        // dead pin must not be reported as every automation paused.
+        anyBucketSucceeded = true;
         continue;
       } else {
         const link: WorkspaceLink = {
@@ -1663,6 +1673,7 @@ export async function pollCalendarTriggers(
           bucketSourceFailures = sourceFailures;
           bucketSourceTargets = targets.size;
         }
+        if (targets.size > 0 && sourceFailures.length < targets.size) bucketPolled = true;
       }
 
       // Freed-slot hook: every DUE cancellation observed this tick vacates
@@ -1728,12 +1739,7 @@ export async function pollCalendarTriggers(
       if (bucketSourceFailures !== null) {
         sourceGroups.push({ failures: bucketSourceFailures, targets: bucketSourceTargets });
       }
-      if (
-        bucketSourceFailures === null ||
-        bucketSourceFailures.length < bucketSourceTargets
-      ) {
-        anyBucketSucceeded = true;
-      }
+      if (bucketPolled) anyBucketSucceeded = true;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       thrownFailures.push(message);
