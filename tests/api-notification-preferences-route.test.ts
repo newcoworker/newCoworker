@@ -258,7 +258,7 @@ describe("api/notifications/preferences route", () => {
     expect(updateNotificationPreferences).toHaveBeenCalledWith(
       PREFS.business_id,
       expect.objectContaining({
-        digest_email_daily: "daily@biz.com",
+        digest_email_daily: ["daily@biz.com"],
         digest_email_weekly: null
       })
     );
@@ -276,6 +276,49 @@ describe("api/notifications/preferences route", () => {
       })
     );
     expect(response.status).toBe(400);
+    const body = await response.json();
+    expect(body.error.message).toBe("Enter a valid email address.");
+  });
+
+  it("stores a single address string as a one-element list and dedupes a list", async () => {
+    const response = await POST(
+      new Request("http://localhost/api/notifications/preferences", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          businessId: PREFS.business_id,
+          alert_email: "Amy@BlsHealing.net",
+          digest_email_weekly: ["amy@blshealing.net", "Amy@BlsHealing.net", "amy@amylaidlaw.com"]
+        })
+      })
+    );
+    expect(response.status).toBe(200);
+    expect(updateNotificationPreferences).toHaveBeenCalledWith(
+      PREFS.business_id,
+      expect.objectContaining({
+        alert_email: ["amy@blshealing.net"],
+        digest_email_weekly: ["amy@blshealing.net", "amy@amylaidlaw.com"]
+      })
+    );
+  });
+
+  it("refuses a list past the cap without naming the cap", async () => {
+    const tooMany = Array.from({ length: 11 }, (_, i) => `user${i}@biz.com`);
+    const response = await POST(
+      new Request("http://localhost/api/notifications/preferences", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          businessId: PREFS.business_id,
+          alert_email: tooMany
+        })
+      })
+    );
+    expect(response.status).toBe(400);
+    const body = await response.json();
+    expect(body.error.message).not.toMatch(/limit/i);
+    expect(body.error.message).not.toMatch(/\b10\b/);
+    expect(updateNotificationPreferences).not.toHaveBeenCalled();
   });
 
   it("translates unsubscribed_at:'now' into an ISO timestamp", async () => {

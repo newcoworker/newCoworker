@@ -285,7 +285,23 @@ describe("notifications/dispatch", () => {
     } as never);
     const t = await resolveNotificationTargets(BIZ);
     expect(t.email).toBe("biz-alert@example.com");
+    expect(t.emails).toEqual(["biz-alert@example.com"]);
     expect(t.phone).toBe("+15555550199");
+  });
+
+  it("delivers an urgent alert to every address on the alert list", async () => {
+    vi.mocked(getOrCreateNotificationPreferences).mockResolvedValue({
+      ...PREFS_ON,
+      alert_email: ["amy@blshealing.net", "Amy@BlsHealing.net", "amy@amylaidlaw.com"]
+    } as never);
+    vi.mocked(sendOwnerEmail).mockResolvedValue("email_id" as never);
+    await dispatchUrgentNotification({
+      businessId: BIZ,
+      summary: "URGENT call",
+      kind: "urgent_alert"
+    });
+    const recipients = vi.mocked(sendOwnerEmail).mock.calls.map((call) => call[1]);
+    expect(recipients).toEqual(["amy@blshealing.net", "amy@amylaidlaw.com"]);
   });
 
   it("resolveNotificationTargets coerces a stored bare 10-digit phone to E.164 at read time (pre-validation rows must still deliver, Amy's '6026951142', July 2026)", async () => {

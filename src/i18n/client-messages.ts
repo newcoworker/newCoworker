@@ -99,6 +99,7 @@ export const SECTION_CLIENT_MESSAGES = {
       "dashboard.leadClaim",
       "dashboard.nav",
       "dashboard.notes",
+      "dashboard.notificationsPage",
       "dashboard.pages",
       "dashboard.phoneDeliverability",
       "dashboard.planCard",

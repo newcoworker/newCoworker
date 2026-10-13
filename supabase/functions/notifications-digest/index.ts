@@ -9,7 +9,8 @@
 //
 // For every business where the matching notification_preferences toggle
 // (email_digest / email_digest_weekly) is true and a resolvable email exists
-// (preferences.alert_email > businesses.owner_email > ADMIN_EMAIL), build an
+// (the window's own list, then alert_email, then owner_email, then ADMIN_EMAIL),
+// build an
 // activity digest and send via Resend. Activity is aggregated from the REAL
 // activity tables, dashboard_chat_jobs, sms_inbound_jobs (inbound + cached
 // replies), sms_outbound_log, voice_call_transcripts, ai_flow_runs,
@@ -43,6 +44,7 @@
 import { serve } from "https://deno.land/std@0.208.0/http/server.ts";
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2.45.0";
 import { buildBrandedEmailHtml, type BrandedBodyBlock } from "../_shared/branded_email_html.ts";
+import { resolveDigestRecipientEmails } from "../_shared/notification_email_list.ts";
 import { assertCronAuth } from "../_shared/cron_auth.ts";
 import {
   buildDigestEmailModel,
@@ -71,10 +73,10 @@ type DigestTarget = {
   business_id: string;
   business_name: string | null;
   owner_email: string | null;
-  alert_email: string | null;
-  /** Per-window recipient overrides; null = alert_email → owner_email chain. */
-  digest_email_daily: string | null;
-  digest_email_weekly: string | null;
+  alert_email: unknown;
+  /** Per-window recipient lists. Null uses alert_email, then owner_email. */
+  digest_email_daily: unknown;
+  digest_email_weekly: unknown;
   email_digest: boolean;
   email_digest_weekly: boolean;
   /** One toggle covers both windows on the Slack leg. */
@@ -454,9 +456,9 @@ serve(async (req: Request) => {
   );
   type PrefsRow = {
     business_id: string;
-    alert_email: string | null;
-    digest_email_daily: string | null;
-    digest_email_weekly: string | null;
+    alert_email: unknown;
+    digest_email_daily: unknown;
+    digest_email_weekly: unknown;
     email_digest: boolean;
     email_digest_weekly: boolean;
     slack_digest: boolean | null;
@@ -507,10 +509,16 @@ serve(async (req: Request) => {
 
   for (const t of targets) {
     const toggleOn = window === "weekly" ? t.email_digest_weekly : t.email_digest;
-    // Window-specific recipient override first, then the legacy chain.
-    const windowOverride = window === "weekly" ? t.digest_email_weekly : t.digest_email_daily;
-    const fallbackRecipient = t.alert_email ?? t.owner_email ?? adminEmail;
-    const recipient = (windowOverride ?? fallbackRecipient ?? "").trim();
+    // Window list first, then alert list, then owner, then the operator address.
+    const recipients = resolveDigestRecipientEmails({
+      window,
+      digestDaily: t.digest_email_daily,
+      digestWeekly: t.digest_email_weekly,
+      alertEmail: t.alert_email,
+      ownerEmail: t.owner_email,
+      adminEmail
+    });
+    const recipient = recipients.join(", ");
 
     // Email leg gating: rows and reasons byte-identical to the pre-Slack
     // behavior, but a refused email leg no longer starves the Slack one.
@@ -521,7 +529,7 @@ serve(async (req: Request) => {
         t.business_id,
         "skipped",
         digestLabel,
-        { window, recipient: windowOverride ?? fallbackRecipient },
+        { window, recipient: recipient || null },
         t.unsubscribed_at
           ? "unsubscribed"
           : window === "weekly"
@@ -690,7 +698,7 @@ serve(async (req: Request) => {
         },
         body: JSON.stringify({
           from,
-          to: [recipient],
+          to: recipients,
           subject: model.subject,
           text,
           html,
