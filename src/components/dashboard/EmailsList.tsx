@@ -12,11 +12,12 @@ import type { EmailLogRow, EmailLogSource } from "@/lib/db/email-log";
 import { SortControl, type SortOption } from "@/components/dashboard/SortControl";
 import { SearchControl } from "@/components/dashboard/SearchControl";
 import { ConversationScroll } from "@/components/dashboard/ConversationScroll";
-import { sortRows } from "@/lib/dashboard/sort";
 import { usePersistentSort } from "@/components/dashboard/usePersistentSort";
-import { matchesQuery } from "@/lib/dashboard/search";
+import { InfiniteScrollFooter } from "@/components/dashboard/InfiniteScrollFooter";
+import { fetchDashboardData, infinitePageKey, useInfinitePage } from "@/components/dashboard/useInfinitePage";
 import {
   AI_MAILBOX_KEY,
+  connectedMailboxAddress,
   rowMatchesMailbox,
   type MailboxOption
 } from "@/lib/dashboard/email-mailbox";
@@ -31,15 +32,6 @@ const EMAIL_SORT_OPTIONS: SortOption[] = [
   { key: "importance", label: "Importance" }
 ];
 
-function emailSortValue(row: EmailLogRow, field: string): string | number | null | undefined {
-  if (field === "subject") return row.subject;
-  // Unscored rows return null, which sortRows always sinks to the bottom. That
-  // is the point: "no flow ever scored this" is not the same as "scored 1", and
-  // burying unscored mail under a descending sort would read as a verdict the
-  // model never gave.
-  if (field === "importance") return row.importance;
-  return row.created_at;
-}
 
 /**
  * Owner-facing email inbox.
@@ -827,6 +819,8 @@ function replyFromId(row: EmailLogRow | undefined, fromOptions: FromOption[]): s
 
 export function EmailsList({
   rows,
+  pinnedRow = null,
+  initialCursor = null,
   businessId,
   fromOptions = [],
   mailboxOptions = [],
@@ -839,6 +833,9 @@ export function EmailsList({
   initialSelectedId = ""
 }: {
   rows: EmailLogRow[];
+  /** Deep-linked message that is not on the first page. */
+  pinnedRow?: EmailLogRow | null;
+  initialCursor?: string | null;
   businessId: string;
   /** Sender options for the composer's "From" picker (coworker mailbox first). */
   fromOptions?: FromOption[];
@@ -874,7 +871,6 @@ export function EmailsList({
   const router = useRouter();
   const [selectedId, setSelectedId] = useState<string | null>(initialSelectedId || null);
   const [composer, setComposer] = useState<ComposerState | null>(null);
-  const unmatchedIds = rows.filter(isUnmatchedInbound).map((r) => r.id);
   const [query, setQuery] = useState("");
   const [sort, setSort] = usePersistentSort(
     "dashboard.emails.sort",
@@ -914,7 +910,48 @@ export function EmailsList({
     label: labelFilter,
     mailbox: mailboxFilter
   });
-  const selected = rows.find((r) => r.id === selectedId) ?? null;
+  const filterKey = `${viewFilter}|${folderFilter}|${labelFilter}|${mailboxFilter}`;
+  const mail = useInfinitePage({
+    initialRows: rows,
+    initialCursor,
+    serverKey: infinitePageKey({
+      sortField: "created_at",
+      sortDir: "desc",
+      query: "",
+      resetKey: `${initialView}|${initialFolder}|${initialLabel}|${initialMailbox}`
+    }),
+    sortField: sort.field,
+    sortDir: sort.dir,
+    query,
+    resetKey: filterKey,
+    revision: `${rows.map((row) => row.id).join(",")}|${initialCursor ?? ""}|${filterKey}`,
+    idOf: (row) => row.id,
+    load: async (input) => {
+      const params = new URLSearchParams({
+        businessId,
+        sort: input.sortField,
+        dir: input.sortDir,
+        view: viewFilter,
+        folder: folderFilter,
+        label: labelFilter,
+        mailbox: mailboxFilter
+      });
+      if (input.query.trim()) params.set("q", input.query.trim());
+      if (input.cursor) params.set("cursor", input.cursor);
+      const address = connectedMailboxAddress(mailboxFilter, mailboxOptions);
+      if (address !== null) params.set("address", address);
+      return fetchDashboardData<{ rows: EmailLogRow[]; nextCursor: string | null }>(
+        `/api/dashboard/emails?${params.toString()}`
+      );
+    }
+  });
+  const listRows = mail.rows.filter((row) =>
+    rowMatchesMailbox(row, mailboxFilter, mailboxOptions)
+  );
+  const unmatchedIds = listRows.filter(isUnmatchedInbound).map((row) => row.id);
+  const selected =
+    listRows.find((row) => row.id === selectedId) ??
+    (pinnedRow?.id === selectedId ? pinnedRow : null);
 
   function navigateFilters(next: {
     view?: ViewFilter;
@@ -938,56 +975,15 @@ export function EmailsList({
 
   const knownFolders = useMemo(() => {
     const set = new Set<string>();
-    for (const r of rows) if (r.folder) set.add(r.folder);
+    for (const r of listRows) if (r.folder) set.add(r.folder);
     return [...set].sort((a, b) => a.localeCompare(b));
-  }, [rows]);
+  }, [listRows]);
   const knownLabels = useMemo(() => {
     const set = new Set<string>();
-    for (const r of rows) for (const l of r.labels ?? []) if (l) set.add(l);
+    for (const r of listRows) for (const l of r.labels ?? []) if (l) set.add(l);
     return [...set].sort((a, b) => a.localeCompare(b));
-  }, [rows]);
-
-  // Filter + sort the already-loaded page in the browser. Selection still
-  // resolves against the full `rows`, so an open message stays open even if a
-  // later query would hide it from the list.
-  const visibleRows = sortRows(
-    rows.filter((r) => {
-      if (!matchesQuery(query, [r.subject, r.from_email, r.to_email, r.body_preview])) return false;
-      if (viewFilter === "sent" && r.direction !== "outbound") return false;
-      if (viewFilter === "received" && r.direction !== "inbound") return false;
-      if (
-        viewFilter === "inbox" &&
-        (!r.source.startsWith("tenant_mailbox") ||
-          r.direction !== "inbound" ||
-          r.archived_at ||
-          r.folder)
-      ) {
-        return false;
-      }
-      if (
-        viewFilter === "archived" &&
-        (!r.archived_at || !r.source.startsWith("tenant_mailbox"))
-      ) {
-        return false;
-      }
-      if (folderFilter && !r.source.startsWith("tenant_mailbox")) return false;
-      // Unread is meaningful for AI-mailbox rows; other sources stay "read".
-      if (
-        viewFilter === "unread" &&
-        (r.is_read || !r.source.startsWith("tenant_mailbox"))
-      ) {
-        return false;
-      }
-      if (!rowMatchesMailbox(r, mailboxFilter, mailboxOptions)) return false;
-      if (folderFilter && (r.folder ?? "") !== folderFilter) return false;
-      if (labelFilter && !(r.labels ?? []).some((l) => l.toLowerCase() === labelFilter.toLowerCase())) {
-        return false;
-      }
-      return true;
-    }),
-    (r) => emailSortValue(r, sort.field),
-    sort.dir
-  );
+  }, [listRows]);
+  const visibleRows = listRows;
 
   // The composer is intentionally independent of which message is open in the
   // reading pane: navigating (open another, close, Escape) never touches an
@@ -1047,7 +1043,8 @@ export function EmailsList({
           initialFromId={
             composer.mode === "reply"
               ? replyFromId(
-                  rows.find((r) => r.id === composer.sourceId),
+                  listRows.find((r) => r.id === composer.sourceId) ??
+                    (pinnedRow?.id === composer.sourceId ? pinnedRow : undefined),
                   fromOptions
                 )
               : ""
@@ -1066,7 +1063,7 @@ export function EmailsList({
           selected ? "hidden md:block md:w-72 lg:w-80 shrink-0" : "w-full"
         ].join(" ")}
       >
-        {(rows.length > 0 || filtersActive) && (
+        {(listRows.length > 0 || filtersActive || query.trim() || mail.loading) && (
           <div className="mb-2 space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <SearchControl
@@ -1200,7 +1197,7 @@ export function EmailsList({
           </div>
         )}
         <Card padding="sm">
-          {rows.length === 0 && !filtersActive && (
+          {listRows.length === 0 && !filtersActive && !query.trim() && !mail.loading && (
             <div className="text-center py-8">
               <p className="text-parchment/60">No email activity yet.</p>
               <p className="text-xs text-parchment/40 mt-2">
@@ -1209,7 +1206,7 @@ export function EmailsList({
               </p>
             </div>
           )}
-          {visibleRows.length === 0 && (rows.length > 0 || filtersActive) && (
+          {visibleRows.length === 0 && (filtersActive || query.trim()) && !mail.loading && (
             <div className="py-6 text-center text-sm text-parchment/50">
               {/* Never "no email activity yet" here: the account HAS mail, this
                   filter just does not match any of it, and saying otherwise
@@ -1309,6 +1306,12 @@ export function EmailsList({
               );
             })}
           </ul>
+          <InfiniteScrollFooter
+            hasMore={mail.hasMore}
+            loading={mail.loading}
+            error={mail.error}
+            onLoadMore={mail.loadMore}
+          />
           </ConversationScroll>
         </Card>
       </div>

@@ -13,10 +13,9 @@ import { getAuthUser } from "@/lib/auth";
 import { resolveDashboardOwnerEmail } from "@/lib/admin/view-as";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { Card } from "@/components/ui/Card";
-import { listTranscriptsForBusiness } from "@/lib/db/voice-transcripts";
+import { listCallHistoryPage } from "@/lib/dashboard/call-history";
 import { callerLabel } from "@/components/dashboard/voice-transcript-helpers";
 import { CallsList, type CallListRow } from "@/components/dashboard/CallsList";
-import { resolveContactNames, type ContactName } from "@/lib/db/contact-names";
 
 export const dynamic = "force-dynamic";
 
@@ -61,27 +60,18 @@ export default async function DashboardCallsPage() {
     );
   }
 
-  const transcripts = await listTranscriptsForBusiness(business.id, { limit: 50 });
-  // Name known callers (owner / roster members / manual overrides) instead of
-  // only pretty-printing the raw E.164.
-  const contactNames = await resolveContactNames(
-    business.id,
-    transcripts.map((t) => t.caller_e164).filter((p): p is string => Boolean(p)),
-    db
-  ).catch(() => new Map<string, ContactName>());
+  const history = await listCallHistoryPage(business.id, {
+    sort: "startedAt",
+    dir: "desc"
+  });
+  const transcripts = history.rows;
 
   const rows: CallListRow[] = transcripts.map((row) => {
-    const contact = row.caller_e164 ? contactNames.get(row.caller_e164) : undefined;
     return {
       id: row.id,
-      label: contact?.name ?? callerLabel(row.caller_e164),
+      label: row.display_name?.trim() || callerLabel(row.caller_e164),
       e164: row.caller_e164,
-      badgeKind:
-        contact?.kind === "employee"
-          ? "employee"
-          : contact?.kind === "owner"
-            ? "owner"
-            : null,
+      badgeKind: row.badge_kind,
       status: row.status,
       direction: row.direction,
       callKind: row.call_kind,
@@ -119,7 +109,11 @@ export default async function DashboardCallsPage() {
           </div>
         </Card>
       ) : (
-        <CallsList rows={rows} businessId={business.id} />
+        <CallsList
+          rows={rows}
+          businessId={business.id}
+          initialCursor={history.nextCursor}
+        />
       )}
     </div>
   );

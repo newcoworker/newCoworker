@@ -11,6 +11,13 @@
  */
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import {
+  DASHBOARD_PAGE_SIZE,
+  decodeKeysetCursor,
+  ilikeOrFilter,
+  keysetOrFilter,
+  sliceKeysetPage
+} from "@/lib/dashboard/keyset";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -347,26 +354,11 @@ export async function updateMessengerConversationContact(
 }
 
 /** Conversation rows plus message counts, for the owner's Messenger list. */
-export type MessengerConversationSummary = MessengerConversationRow & {
+type MessengerConversationSummary = MessengerConversationRow & {
   message_count: number;
 };
 
-export async function listMessengerConversationsForBusiness(
-  businessId: string,
-  opts: { limit?: number; platform?: MessengerPlatform } = {},
-  client?: SupabaseClient
-): Promise<MessengerConversationSummary[]> {
-  const db = client ?? (await createSupabaseServiceClient());
-  const limit = opts.limit ?? 50;
-  let query = db
-    .from("messenger_conversations")
-    .select("*, messenger_messages(count)")
-    .eq("business_id", businessId);
-  if (opts.platform) query = query.eq("platform", opts.platform);
-  const { data, error } = await query
-    .order("last_user_message_at", { ascending: false })
-    .limit(limit);
-  if (error) throw new Error(`listMessengerConversationsForBusiness: ${error.message}`);
+function messengerSummaries(data: unknown): MessengerConversationSummary[] {
   type EmbeddedRow = MessengerConversationRow & {
     messenger_messages?: Array<{ count?: number }> | null;
   };
@@ -377,6 +369,44 @@ export async function listMessengerConversationsForBusiness(
       : 0;
     return { ...rest, message_count: Number.isFinite(count) ? count : 0 };
   });
+}
+
+export type MessengerConversationPage = {
+  rows: MessengerConversationSummary[];
+  nextCursor: string | null;
+};
+
+/** Keyset page of Messenger, Instagram, or WhatsApp threads. */
+export async function listMessengerConversationPage(
+  businessId: string,
+  opts: {
+    limit?: number;
+    cursor?: string | null;
+    query?: string | null;
+    platform?: MessengerPlatform;
+  } = {},
+  client?: SupabaseClient
+): Promise<MessengerConversationPage> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const limit = Math.max(1, Math.min(opts.limit ?? DASHBOARD_PAGE_SIZE, 100));
+  let query = db
+    .from("messenger_conversations")
+    .select("*, messenger_messages(count)")
+    .eq("business_id", businessId);
+  if (opts.platform) query = query.eq("platform", opts.platform);
+  const search = ilikeOrFilter(["display_name", "contact_phone"], opts.query);
+  if (search) query = query.or(search);
+  const cursor = decodeKeysetCursor(opts.cursor);
+  if (cursor) query = query.or(keysetOrFilter("last_user_message_at", cursor, "desc"));
+  const { data, error } = await query
+    .order("last_user_message_at", { ascending: false })
+    .order("id", { ascending: false })
+    .limit(limit + 1);
+  if (error) throw new Error(`listMessengerConversationPage: ${error.message}`);
+  return sliceKeysetPage(messengerSummaries(data), limit, (row) => ({
+    at: row.last_user_message_at,
+    id: row.id
+  }));
 }
 
 /**

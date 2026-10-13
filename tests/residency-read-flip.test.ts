@@ -52,7 +52,7 @@ import {
   SCHEDULED_SMS_PENDING_LIMIT,
   listScheduledSmsForDashboard
 } from "@/lib/db/scheduled-sms";
-import { listEmailLog, listEmailLogForAddress, getEmailBody, getEmailLogRow } from "@/lib/db/email-log";
+import { listEmailLogPage, listEmailLogForAddress, getEmailBody, getEmailLogRow } from "@/lib/db/email-log";
 import { getNotifications, getUnreadNotificationCount } from "@/lib/db/notifications";
 import {
   getTranscriptByCallControlId,
@@ -64,7 +64,6 @@ import {
 } from "@/lib/db/voice-transcripts";
 import {
   DEFAULT_LIST_LIMIT,
-  listConversationsForBusiness,
   listMessagesForCustomer,
   listMessagesForCustomerPage
 } from "@/lib/db/sms-history";
@@ -112,24 +111,27 @@ describe("email-log vps reads", () => {
   it("listEmailLog routes to the box with the projected columns", async () => {
     const rows = [{ id: "e1", created_at: "2026-07-07T00:00:00Z" }];
     vi.mocked(readMovedRows).mockResolvedValue(rows as never);
-    expect(await listEmailLog(BIZ, { limit: 10 }, centralDb({}))).toEqual([
-      {
-        id: "e1",
-        created_at: "2026-07-07T00:00:00Z",
-        is_read: false,
-        archived_at: null,
-        folder: null,
-        labels: [],
-        importance: null,
-        // A box on an image older than the receipts migration returns rows
-        // without these columns; undefined would read as "not null" to a
-        // truthiness check, so they are pinned here.
-        delivery_status: null,
-        delivery_error_code: null,
-        delivery_error_message: null,
-        delivery_updated_at: null
-      }
-    ]);
+    expect(await listEmailLogPage(BIZ, { limit: 10 }, centralDb({}))).toEqual({
+      rows: [
+        {
+          id: "e1",
+          created_at: "2026-07-07T00:00:00Z",
+          is_read: false,
+          archived_at: null,
+          folder: null,
+          labels: [],
+          importance: null,
+          // A box on an image older than the receipts migration returns rows
+          // without these columns; undefined would read as "not null" to a
+          // truthiness check, so they are pinned here.
+          delivery_status: null,
+          delivery_error_code: null,
+          delivery_error_message: null,
+          delivery_updated_at: null
+        }
+      ],
+      nextCursor: null
+    });
     expect(readMovedRows).toHaveBeenCalledWith(BIZ, {
       table: "email_log",
       // importance rides the box projection too. EMAIL_LOG_COLUMNS is a hand
@@ -149,8 +151,11 @@ describe("email-log vps reads", () => {
         { column: "business_id", op: "eq", value: BIZ },
         { column: "deleted_at", op: "is", value: null }
       ],
-      order: [{ column: "created_at", ascending: false }],
-      limit: 10
+      order: [
+        { column: "created_at", ascending: false },
+        { column: "id", ascending: false }
+      ],
+      limit: 11
     });
   });
 
@@ -158,7 +163,7 @@ describe("email-log vps reads", () => {
     // The box compiles a negated `in` to NOT (source IN (...)), matching what
     // PostgREST does centrally. Expressing this as "every source EXCEPT" would
     // silently hide any source added later.
-    await listEmailLog(BIZ, { excludeSources: ["notification"] }, centralDb({}));
+    await listEmailLogPage(BIZ, { excludeSources: ["notification"] }, centralDb({}));
     expect(readMovedRows).toHaveBeenCalledWith(
       BIZ,
       expect.objectContaining({
@@ -1123,42 +1128,6 @@ describe("analytics vps reads", () => {
 });
 
 describe("sms-history vps reads (outbound log only)", () => {
-  it("listConversationsForBusiness folds box outbound sends into the index", async () => {
-    const db = centralDb({ sms_inbound_jobs: [] });
-    vi.mocked(readMovedRows).mockResolvedValueOnce([
-      {
-        id: "o9",
-        business_id: BIZ,
-        to_e164: "+1777",
-        from_e164: null,
-        body: "intro text",
-        source: "ai_flow",
-        run_id: null,
-        flow_id: null,
-        telnyx_message_id: null,
-        channel: "sms",
-        created_at: "2026-07-06T00:00:00Z"
-      }
-    ] as never);
-    const convos = await listConversationsForBusiness(BIZ, {}, db);
-    expect(convos).toEqual([
-      {
-        customerE164: "+1777",
-        lastMessageAt: "2026-07-06T00:00:00Z",
-        lastMessage: "intro text",
-        lastStatus: "done",
-        messageCount: 1
-      }
-    ]);
-    expect(vi.mocked(readMovedRows).mock.calls[0][1]).toMatchObject({
-      table: "sms_outbound_log",
-      filters: [
-        { column: "business_id", op: "eq", value: BIZ },
-        { column: "deleted_at", op: "is", value: null }
-      ]
-    });
-  });
-
   it("listMessagesForCustomer reads inbound jobs centrally and outbound from the box", async () => {
     const db = centralDb({ sms_inbound_jobs: [] });
     vi.mocked(readMovedRows).mockResolvedValueOnce([

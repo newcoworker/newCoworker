@@ -7,9 +7,9 @@ import { LocalDateTime } from "@/components/dashboard/LocalDateTime";
 import { SortControl, type SortOption } from "@/components/dashboard/SortControl";
 import { SearchControl } from "@/components/dashboard/SearchControl";
 import { ConversationScroll } from "@/components/dashboard/ConversationScroll";
-import { sortRows } from "@/lib/dashboard/sort";
 import { usePersistentSort } from "@/components/dashboard/usePersistentSort";
-import { matchesQuery } from "@/lib/dashboard/search";
+import { InfiniteScrollFooter } from "@/components/dashboard/InfiniteScrollFooter";
+import { fetchDashboardData, infinitePageKey, useInfinitePage } from "@/components/dashboard/useInfinitePage";
 
 /**
  * One conversation row, pre-resolved on the server: `name` already accounts for
@@ -31,24 +31,45 @@ const MESSAGE_SORT_OPTIONS: SortOption[] = [
   { key: "messageCount", label: "Messages" }
 ];
 
-function sortValue(row: MessageListRow, field: string): string | number | null | undefined {
-  if (field === "name") return row.name;
-  if (field === "messageCount") return row.messageCount;
-  return row.lastMessageAt;
-}
-
-export function MessagesList({ rows }: { rows: MessageListRow[] }) {
+export function MessagesList({
+  rows,
+  businessId,
+  initialCursor = null
+}: {
+  rows: MessageListRow[];
+  businessId: string;
+  initialCursor?: string | null;
+}) {
   const [sort, setSort] = usePersistentSort(
     "dashboard.messages.sort",
     { field: "lastMessageAt", dir: "desc" },
     MESSAGE_SORT_OPTIONS.map((o) => o.key)
   );
   const [query, setQuery] = useState("");
-
-  const filtered = rows.filter((r) =>
-    matchesQuery(query, [r.name, r.customerE164, r.lastMessage])
-  );
-  const sorted = sortRows(filtered, (r) => sortValue(r, sort.field), sort.dir);
+  const page = useInfinitePage<MessageListRow>({
+    initialRows: rows,
+    initialCursor,
+    serverKey: infinitePageKey({ sortField: "lastMessageAt", sortDir: "desc", query: "" }),
+    sortField: sort.field,
+    sortDir: sort.dir,
+    query,
+    idOf: (row) => row.customerE164,
+    load: async ({ cursor, sortField, sortDir, query: q }) => {
+      const params = new URLSearchParams({
+        businessId,
+        sort: sortField,
+        dir: sortDir
+      });
+      if (cursor) params.set("cursor", cursor);
+      if (q.trim()) params.set("q", q.trim());
+      const data = await fetchDashboardData<{
+        rows: MessageListRow[];
+        nextCursor: string | null;
+      }>(`/api/dashboard/messages?${params.toString()}`);
+      return { rows: data.rows, nextCursor: data.nextCursor };
+    }
+  });
+  const sorted = page.rows;
 
   return (
     <div className="space-y-2">
@@ -119,6 +140,12 @@ export function MessagesList({ rows }: { rows: MessageListRow[] }) {
               </li>
             ))}
           </ul>
+          <InfiniteScrollFooter
+            hasMore={page.hasMore}
+            loading={page.loading}
+            error={page.error}
+            onLoadMore={page.loadMore}
+          />
           </ConversationScroll>
         )}
       </Card>

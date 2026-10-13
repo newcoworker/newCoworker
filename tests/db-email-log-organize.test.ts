@@ -12,7 +12,7 @@ vi.mock("@/lib/supabase/server", () => ({
 
 import {
   coerceEmailImportance,
-  listEmailLog,
+  listEmailLogPage,
   organizeTenantEmailLog,
   setEmailLogImportance
 } from "@/lib/db/email-log";
@@ -155,7 +155,7 @@ describe("organizeTenantEmailLog", () => {
   });
 });
 
-describe("listEmailLog organize filters", () => {
+describe("listEmailLogPage organize filters", () => {
   beforeEach(() => {
     defaultClientSpy.mockReset();
     vi.mocked(isVpsReadMode).mockResolvedValue(false);
@@ -170,7 +170,7 @@ describe("listEmailLog organize filters", () => {
     }
     api.limit = vi.fn().mockResolvedValue({ data: [], error: null });
     defaultClientSpy.mockResolvedValue({ from: vi.fn(() => api) });
-    await listEmailLog(BIZ, { inbox: true });
+    await listEmailLogPage(BIZ, { inbox: true });
     expect(api.eq).toHaveBeenCalledWith("direction", "inbound");
     expect(api.is).toHaveBeenCalledWith("archived_at", null);
     expect(api.is).toHaveBeenCalledWith("folder", null);
@@ -214,14 +214,14 @@ describe("listEmailLog organize filters", () => {
       error: null
     });
     defaultClientSpy.mockResolvedValue({ from: vi.fn(() => api) });
-    const rows = await listEmailLog(BIZ, {
+    const rows = await listEmailLogPage(BIZ, {
       direction: "inbound",
       inbox: false,
       unreadOnly: true,
       folder: "Sales",
       label: "Sales"
     });
-    expect(rows).toHaveLength(1);
+    expect(rows.rows).toHaveLength(1);
     expect(api.not).toHaveBeenCalled();
     expect(api.contains).toHaveBeenCalledWith("labels", ["Sales"]);
   });
@@ -270,7 +270,7 @@ describe("listEmailLog organize filters", () => {
         labels: []
       }
     ] as never);
-    const rows = await listEmailLog(BIZ, {
+    const rows = await listEmailLogPage(BIZ, {
       inbox: false,
       label: "Sales",
       direction: "inbound",
@@ -281,13 +281,13 @@ describe("listEmailLog organize filters", () => {
     // Both rows come back now: the box applied the label filter itself, so
     // whatever it returns IS the answer. Row "b" is only in the stub to prove
     // this function no longer second-guesses the query it sent.
-    expect(rows.map((r) => r.id)).toEqual(["a", "b"]);
+    expect(rows.rows.map((r) => r.id)).toEqual(["a", "b"]);
   });
 
   it("pushes archived_at is null on the VPS inbox filter", async () => {
     vi.mocked(isVpsReadMode).mockResolvedValue(true);
     vi.mocked(readMovedRows).mockResolvedValue([]);
-    await listEmailLog(BIZ, { inbox: true, limit: 5 });
+    await listEmailLogPage(BIZ, { inbox: true, limit: 5 });
     expect(readMovedRows).toHaveBeenCalledWith(
       BIZ,
       expect.objectContaining({
@@ -307,7 +307,7 @@ describe("listEmailLog organize filters", () => {
     // construction rather than by an argument about timestamp ranges.
     vi.mocked(isVpsReadMode).mockResolvedValue(true);
     vi.mocked(readMovedRows).mockResolvedValue([]);
-    await listEmailLog(BIZ, { inbox: false, limit: 5 });
+    await listEmailLogPage(BIZ, { inbox: false, limit: 5 });
     expect(readMovedRows).toHaveBeenCalledWith(
       BIZ,
       expect.objectContaining({
@@ -325,15 +325,16 @@ describe("listEmailLog organize filters", () => {
     // `.contains()` is case-sensitive. Both gone.
     vi.mocked(isVpsReadMode).mockResolvedValue(true);
     vi.mocked(readMovedRows).mockResolvedValue([]);
-    await listEmailLog(BIZ, { label: "Sales", limit: 10 });
+    await listEmailLogPage(BIZ, { label: "Sales", limit: 10 });
     expect(readMovedRows).toHaveBeenCalledWith(
       BIZ,
       expect.objectContaining({
         filters: expect.arrayContaining([
           { column: "labels", op: "contains", value: ["Sales"] }
         ]),
-        // No more limit * 4.
-        limit: 10
+        // No more limit * 4. The page asks for one extra row to know
+        // whether another page exists.
+        limit: 11
       })
     );
   });
@@ -346,7 +347,7 @@ describe("listEmailLog organize filters", () => {
     }
     api.limit = vi.fn().mockResolvedValue({ data: [], error: null });
     defaultClientSpy.mockResolvedValue({ from: vi.fn(() => api) });
-    await listEmailLog(BIZ, {
+    await listEmailLogPage(BIZ, {
       unreadOnly: true,
       sources: ["tenant_mailbox_inbound", "tenant_mailbox_outbound"]
     });
@@ -357,7 +358,7 @@ describe("listEmailLog organize filters", () => {
 
     vi.mocked(isVpsReadMode).mockResolvedValue(true);
     vi.mocked(readMovedRows).mockResolvedValue([]);
-    await listEmailLog(BIZ, {
+    await listEmailLogPage(BIZ, {
       unreadOnly: true,
       sources: ["tenant_mailbox_inbound", "tenant_mailbox_outbound"],
       limit: 5

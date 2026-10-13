@@ -50,7 +50,7 @@ import {
   isWebchatUniqueViolation,
   listWebchatMessages,
   listWebchatMessagesSince,
-  listWebchatSessionsForBusiness,
+  listWebchatSessionPage,
   reclaimStaleWebchatJobForPlatform,
   regenerateWidgetKey,
   serializeWebchatMessages,
@@ -279,28 +279,28 @@ describe("webchat_sessions accessors", () => {
     await expect(touchWebchatSession(SESSION, injected)).rejects.toThrow("touchWebchatSession: x");
   });
 
-  it("listWebchatSessionsForBusiness attaches embed counts defensively", async () => {
+  it("listWebchatSessionPage attaches embed counts defensively", async () => {
     const rows = [
-      { id: "s1", webchat_messages: [{ count: 4 }] },
-      { id: "s2", webchat_messages: null },
-      { id: "s3", webchat_messages: [{ count: "garbage" }] },
-      { id: "s4", webchat_messages: [] }
+      { id: "s1", last_seen_at: "2026-08-01T00:00:00Z", webchat_messages: [{ count: 4 }] },
+      { id: "s2", last_seen_at: "2026-08-01T00:00:00Z", webchat_messages: null },
+      { id: "s3", last_seen_at: "2026-08-01T00:00:00Z", webchat_messages: [{ count: "garbage" }] },
+      { id: "s4", last_seen_at: "2026-08-01T00:00:00Z", webchat_messages: [] }
     ];
     supabaseStub.from.mockReturnValueOnce(makeBuilder({ data: rows, error: null }));
-    const out = await listWebchatSessionsForBusiness(BIZ);
-    expect(out.map((s) => s.message_count)).toEqual([4, 0, 0, 0]);
-    expect(out[0]).not.toHaveProperty("webchat_messages");
+    const out = await listWebchatSessionPage(BIZ);
+    expect(out.rows.map((s) => s.message_count)).toEqual([4, 0, 0, 0]);
+    expect(out.rows[0]).not.toHaveProperty("webchat_messages");
 
-    // Custom limit + null data + error paths.
     const limited = makeBuilder({ data: null, error: null });
     supabaseStub.from.mockReturnValueOnce(limited);
-    expect(await listWebchatSessionsForBusiness(BIZ, { limit: 5 }, injected)).toEqual([]);
-    expect(limited.limit).toHaveBeenCalledWith(5);
+    expect(await listWebchatSessionPage(BIZ, { limit: 5 }, injected)).toEqual({
+      rows: [],
+      nextCursor: null
+    });
+    expect(limited.limit).toHaveBeenCalledWith(6);
 
     supabaseStub.from.mockReturnValueOnce(makeBuilder({ data: null, error: { message: "x" } }));
-    await expect(listWebchatSessionsForBusiness(BIZ)).rejects.toThrow(
-      "listWebchatSessionsForBusiness: x"
-    );
+    await expect(listWebchatSessionPage(BIZ)).rejects.toThrow("listWebchatSessionPage: x");
   });
 
 });

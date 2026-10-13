@@ -9,6 +9,13 @@
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { mintBookingPageToken, parseBookingPageSlug } from "@/lib/booking-page/keys";
 import { parseIntakeQuestions } from "@/lib/booking-page/intake";
+import {
+  DASHBOARD_PAGE_SIZE,
+  decodeKeysetCursor,
+  ilikeOrFilter,
+  keysetOrFilter,
+  sliceKeysetPage
+} from "@/lib/dashboard/keyset";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -405,7 +412,7 @@ export async function rotateBookingPageToken(
   return data as unknown as BookingPageRow;
 }
 
-export type UpcomingBookingRow = {
+type UpcomingBookingRow = {
   /** `phone:+1480...` or `email:x@y`, the ledger's attendee identity. */
   attendee_key: string;
   start_at: string;
@@ -426,22 +433,42 @@ export type UpcomingBookingRow = {
  * calendar free/busy catches up). That row is not an appointment. Listing
  * it showed the owner two bookings for one call.
  */
-export async function listUpcomingBookings(
+export type UpcomingBookingPage = {
+  rows: Array<UpcomingBookingRow & { id: string }>;
+  nextCursor: string | null;
+};
+
+/**
+ * Upcoming confirmed bookings, soonest first, one keyset page at a time.
+ * The cursor is `start_at|id` so two appointments at the same instant both
+ * show up.
+ */
+export async function listUpcomingBookingsPage(
   businessId: string,
-  limit = 25,
+  options: { limit?: number; cursor?: string | null; query?: string | null } = {},
   client?: SupabaseClient
-): Promise<UpcomingBookingRow[]> {
+): Promise<UpcomingBookingPage> {
   const db = client ?? (await createSupabaseServiceClient());
-  const { data, error } = await db
+  const limit = Math.max(1, Math.min(options.limit ?? DASHBOARD_PAGE_SIZE, 100));
+  let q = db
     .from("calendar_booking_dedupe")
-    .select("attendee_key,start_at,event_id,zoom_meeting_id,meet_join_url")
+    .select("id,attendee_key,start_at,event_id,zoom_meeting_id,meet_join_url")
     .eq("business_id", businessId)
     .not("event_id", "is", null)
-    .gte("start_at", new Date().toISOString())
+    .gte("start_at", new Date().toISOString());
+  const search = ilikeOrFilter(["attendee_key"], options.query);
+  if (search) q = q.or(search);
+  const cursor = decodeKeysetCursor(options.cursor);
+  if (cursor) q = q.or(keysetOrFilter("start_at", cursor, "asc"));
+  const { data, error } = await q
     .order("start_at", { ascending: true })
-    .limit(limit);
-  if (error) throw new Error(`listUpcomingBookings: ${error.message}`);
-  return (data ?? []) as UpcomingBookingRow[];
+    .order("id", { ascending: true })
+    .limit(limit + 1);
+  if (error) throw new Error(`listUpcomingBookingsPage: ${error.message}`);
+  return sliceKeysetPage((data ?? []) as UpcomingBookingPage["rows"], limit, (row) => ({
+    at: row.start_at,
+    id: row.id
+  }));
 }
 
 export type PlatformBookingRecord =

@@ -22,7 +22,7 @@ import {
   getMessengerConversationByIdentityPublic,
   insertMessengerJob,
   insertOutboundMessengerConversation,
-  listMessengerConversationsForBusiness,
+  listMessengerConversationPage,
   listMessengerMessages,
   MESSENGER_WINDOW_MS,
   messengerWindowOpen,
@@ -333,7 +333,7 @@ describe("setMessengerConversationLanguage", () => {
   });
 });
 
-describe("listMessengerConversationsForBusiness", () => {
+describe("listMessengerConversationPage", () => {
   it("maps embedded message counts and tolerates malformed embeds", async () => {
     const c = chain({
       data: [
@@ -344,35 +344,36 @@ describe("listMessengerConversationsForBusiness", () => {
       ],
       error: null
     });
-    const rows = await listMessengerConversationsForBusiness(BIZ, {}, makeDb(c));
-    expect(rows.map((r) => r.message_count)).toEqual([4, 0, 0, 0]);
-    expect(rows[0]).not.toHaveProperty("messenger_messages");
+    const page = await listMessengerConversationPage(BIZ, {}, makeDb(c));
+    expect(page.rows.map((r) => r.message_count)).toEqual([4, 0, 0, 0]);
+    expect(page.rows[0]).not.toHaveProperty("messenger_messages");
   });
 
-  it("returns [] when the read produces no data at all", async () => {
+  it("returns no rows when the read produces no data at all", async () => {
     const c = chain({ data: null, error: null });
-    expect(await listMessengerConversationsForBusiness(BIZ, {}, makeDb(c))).toEqual([]);
+    expect(await listMessengerConversationPage(BIZ, {}, makeDb(c))).toEqual({
+      rows: [],
+      nextCursor: null
+    });
   });
 
   it("filters by platform when requested", async () => {
     const c = chain({ data: [], error: null });
-    await listMessengerConversationsForBusiness(BIZ, { platform: "whatsapp" }, makeDb(c));
+    await listMessengerConversationPage(BIZ, { platform: "whatsapp" }, makeDb(c));
     expect(c.eq).toHaveBeenCalledWith("platform", "whatsapp");
 
     const c2 = chain({ data: [], error: null });
-    await listMessengerConversationsForBusiness(BIZ, {}, makeDb(c2));
+    await listMessengerConversationPage(BIZ, {}, makeDb(c2));
     expect(c2.eq).not.toHaveBeenCalledWith("platform", expect.anything());
   });
 
   it("honors the limit and throws on error", async () => {
     const c = chain({ data: [], error: null });
-    await listMessengerConversationsForBusiness(BIZ, { limit: 5 }, makeDb(c));
-    expect(c.limit).toHaveBeenCalledWith(5);
+    await listMessengerConversationPage(BIZ, { limit: 5 }, makeDb(c));
+    expect(c.limit).toHaveBeenCalledWith(6);
 
     const c2 = chain({ data: null, error: { message: "list fail" } });
-    await expect(
-      listMessengerConversationsForBusiness(BIZ, {}, makeDb(c2))
-    ).rejects.toThrow(/list fail/);
+    await expect(listMessengerConversationPage(BIZ, {}, makeDb(c2))).rejects.toThrow(/list fail/);
   });
 });
 
@@ -587,7 +588,7 @@ describe("default service client", () => {
     });
     await upsertMessengerConversation(IDENTITY);
     await updateMessengerConversationContact(CONV_ID, {});
-    await listMessengerConversationsForBusiness(BIZ);
+    await listMessengerConversationPage(BIZ);
     await listMessengerMessages(CONV_ID);
     await appendMessengerMessage({
       conversationId: CONV_ID,

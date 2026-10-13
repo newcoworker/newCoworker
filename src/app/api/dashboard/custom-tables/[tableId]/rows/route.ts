@@ -73,16 +73,40 @@ export async function GET(request: Request, ctx: { params: Promise<{ tableId: st
 
     try {
       const table = await getCustomTable(businessId, tableId);
-      const page = await listCustomTableRowsWithContacts(businessId, tableId, table.fields, {
-        limit: filter.limit,
-        cursor: filter.cursor ?? null,
-        contactId: filter.contactId
-      });
-      // Search runs over the page, not the whole table: the grid is a page
-      // at a time either way, and a server-side jsonb text search over
-      // owner-defined columns would need an index per tenant shape.
-      const rows = filter.q ? matchRowsByQuery(table.fields, page.rows, filter.q) : page.rows;
-      return successResponse({ table, rows, nextCursor: page.nextCursor });
+      const wanted = filter.limit ?? 50;
+      if (!filter.q) {
+        const page = await listCustomTableRowsWithContacts(businessId, tableId, table.fields, {
+          limit: filter.limit,
+          cursor: filter.cursor ?? null,
+          contactId: filter.contactId
+        });
+        return successResponse({ table, rows: page.rows, nextCursor: page.nextCursor });
+      }
+      // Search walks keyset pages until this page of matches is full. The
+      // cursor is the last kept match, so rows that did not match between
+      // it and the raw page end are scanned again on the next request.
+      const kept: Awaited<ReturnType<typeof listCustomTableRowsWithContacts>>["rows"] = [];
+      let cursor = filter.cursor ?? null;
+      let nextCursor: string | null = null;
+      for (let guard = 0; guard < 100 && kept.length < wanted; guard += 1) {
+        const page = await listCustomTableRowsWithContacts(businessId, tableId, table.fields, {
+          limit: 200,
+          cursor,
+          contactId: filter.contactId
+        });
+        const matches = matchRowsByQuery(table.fields, page.rows, filter.q);
+        for (const row of matches) {
+          if (kept.length < wanted) kept.push(row);
+        }
+        if (kept.length >= wanted) {
+          const last = kept[kept.length - 1]!;
+          nextCursor = `${last.createdAt}|${last.id}`;
+          break;
+        }
+        if (!page.nextCursor) break;
+        cursor = page.nextCursor;
+      }
+      return successResponse({ table, rows: kept, nextCursor });
     } catch (err) {
       if (err instanceof CustomTableError) return customTableErrorResponse(err);
       throw err;

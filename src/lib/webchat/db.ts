@@ -11,6 +11,13 @@
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { mintWidgetKey } from "@/lib/webchat/keys";
+import {
+  DASHBOARD_PAGE_SIZE,
+  decodeKeysetCursor,
+  ilikeOrFilter,
+  keysetOrFilter,
+  sliceKeysetPage
+} from "@/lib/dashboard/keyset";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -338,24 +345,12 @@ export async function touchWebchatSession(
 }
 
 /** A session row plus its message count, for the owner's Web chat list. */
-export type WebchatSessionSummary = WebchatSessionRow & { message_count: number };
+type WebchatSessionSummary = WebchatSessionRow & { message_count: number };
 
-export async function listWebchatSessionsForBusiness(
-  businessId: string,
-  opts: { limit?: number } = {},
-  client?: SupabaseClient
-): Promise<WebchatSessionSummary[]> {
-  const db = client ?? (await createSupabaseServiceClient());
-  const limit = opts.limit ?? 50;
-  const { data, error } = await db
-    .from("webchat_sessions")
-    .select(
-      "id, business_id, session_token_sha256, visitor_name, visitor_email, visitor_phone, rowboat_conversation_id, rowboat_state, visitor_meta, last_seen_at, created_at, webchat_messages(count)"
-    )
-    .eq("business_id", businessId)
-    .order("last_seen_at", { ascending: false })
-    .limit(limit);
-  if (error) throw new Error(`listWebchatSessionsForBusiness: ${error.message}`);
+const WEBCHAT_LIST_SELECT =
+  "id, business_id, session_token_sha256, visitor_name, visitor_email, visitor_phone, rowboat_conversation_id, rowboat_state, visitor_meta, last_seen_at, created_at, webchat_messages(count)";
+
+function webchatSummaries(data: unknown): WebchatSessionSummary[] {
   type EmbeddedRow = WebchatSessionRow & {
     webchat_messages?: Array<{ count?: number }> | null;
   };
@@ -366,6 +361,41 @@ export async function listWebchatSessionsForBusiness(
       : 0;
     return { ...rest, message_count: Number.isFinite(count) ? count : 0 };
   });
+}
+
+export type WebchatSessionPage = {
+  rows: WebchatSessionSummary[];
+  nextCursor: string | null;
+};
+
+/** Keyset page of website-chat sessions, newest activity first. */
+export async function listWebchatSessionPage(
+  businessId: string,
+  opts: { limit?: number; cursor?: string | null; query?: string | null } = {},
+  client?: SupabaseClient
+): Promise<WebchatSessionPage> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const limit = Math.max(1, Math.min(opts.limit ?? DASHBOARD_PAGE_SIZE, 100));
+  let query = db
+    .from("webchat_sessions")
+    .select(WEBCHAT_LIST_SELECT)
+    .eq("business_id", businessId);
+  const search = ilikeOrFilter(
+    ["visitor_name", "visitor_email", "visitor_phone"],
+    opts.query
+  );
+  if (search) query = query.or(search);
+  const cursor = decodeKeysetCursor(opts.cursor);
+  if (cursor) query = query.or(keysetOrFilter("last_seen_at", cursor, "desc"));
+  const { data, error } = await query
+    .order("last_seen_at", { ascending: false })
+    .order("id", { ascending: false })
+    .limit(limit + 1);
+  if (error) throw new Error(`listWebchatSessionPage: ${error.message}`);
+  return sliceKeysetPage(webchatSummaries(data), limit, (row) => ({
+    at: row.last_seen_at,
+    id: row.id
+  }));
 }
 
 // ---------------------------------------------------------------------

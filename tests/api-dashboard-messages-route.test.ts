@@ -84,7 +84,7 @@ describe("GET /api/dashboard/messages/:customerE164", () => {
       isAdmin: false
     });
     vi.mocked(requireBusinessRole).mockResolvedValue(undefined as never);
-    vi.mocked(listMessagesForCustomerPage).mockResolvedValue({ hasMore: false, messages: [
+    vi.mocked(listMessagesForCustomerPage).mockResolvedValue({ hasMore: false, nextCursor: null, messages: [
       {
         id: "j1:inbound",
         jobId: "j1",
@@ -106,7 +106,7 @@ describe("GET /api/dashboard/messages/:customerE164", () => {
       email: "a@a.com",
       isAdmin: true
     });
-    vi.mocked(listMessagesForCustomerPage).mockResolvedValue({ hasMore: false, messages: [
+    vi.mocked(listMessagesForCustomerPage).mockResolvedValue({ hasMore: false, nextCursor: null, messages: [
       {
         id: "j1:inbound",
         jobId: "j1",
@@ -154,7 +154,7 @@ describe("GET /api/dashboard/messages/:customerE164", () => {
       isAdmin: false
     });
     vi.mocked(requireBusinessRole).mockResolvedValue(undefined as never);
-    vi.mocked(listMessagesForCustomerPage).mockResolvedValue({ hasMore: false, messages: [] });
+    vi.mocked(listMessagesForCustomerPage).mockResolvedValue({ hasMore: false, nextCursor: null, messages: [] });
     const res = await GET(
       new Request(urlFor(CUSTOMER)),
       params(encodeURIComponent(CUSTOMER))
@@ -169,7 +169,7 @@ describe("GET /api/dashboard/messages/:customerE164", () => {
       isAdmin: false
     });
     vi.mocked(requireBusinessRole).mockResolvedValue(undefined as never);
-    vi.mocked(listMessagesForCustomerPage).mockResolvedValue({ hasMore: false, messages: [
+    vi.mocked(listMessagesForCustomerPage).mockResolvedValue({ hasMore: false, nextCursor: null, messages: [
       {
         id: "j1:inbound",
         jobId: "j1",
@@ -213,6 +213,7 @@ describe("GET /api/dashboard/messages/:customerE164", () => {
     });
     vi.mocked(listMessagesForCustomerPage).mockResolvedValue({
       hasMore: true,
+      nextCursor: "2026-05-01T00:00:00.000Z|old:flow-outbound",
       messages: [
         {
           id: "old:flow-outbound",
@@ -248,7 +249,7 @@ describe("GET /api/dashboard/messages/:customerE164", () => {
       email: "o@o.com",
       isAdmin: true
     });
-    vi.mocked(listMessagesForCustomerPage).mockResolvedValue({ hasMore: false, messages: [] });
+    vi.mocked(listMessagesForCustomerPage).mockResolvedValue({ hasMore: false, nextCursor: null, messages: [] });
     const res = await GET(
       new Request(`${urlFor(CUSTOMER)}&before=${encodeURIComponent("2026-01-01T00:00:00.000Z")}`),
       params(encodeURIComponent(CUSTOMER))
@@ -294,7 +295,7 @@ describe("GET /api/dashboard/messages/:customerE164", () => {
       isAdmin: false
     });
     vi.mocked(requireBusinessRole).mockResolvedValue(undefined as never);
-    vi.mocked(listMessagesForCustomerPage).mockResolvedValue({ hasMore: false, messages: [
+    vi.mocked(listMessagesForCustomerPage).mockResolvedValue({ hasMore: false, nextCursor: null, messages: [
       {
         id: "j1:inbound",
         jobId: "j1",

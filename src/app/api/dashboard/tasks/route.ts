@@ -23,6 +23,7 @@
  * acts on.
  */
 import { z } from "zod";
+import { DASHBOARD_PAGE_SIZE, decodeKeysetCursor, encodeKeysetCursor } from "@/lib/dashboard/keyset";
 import { getAuthUser, requireBusinessRole } from "@/lib/auth";
 import { errorResponse, handleRouteError, successResponse } from "@/lib/api-response";
 import { rateLimit } from "@/lib/rate-limit";
@@ -66,23 +67,21 @@ const READ_RATE = { interval: 60 * 1000, maxRequests: 30 };
 
 const querySchema = z.object({
   businessId: z.string().uuid(),
-  scope: z.enum(["mine", "all", "unowned"]).default("all")
+  scope: z.enum(["mine", "all", "unowned"]).default("all"),
+  cursor: z.string().max(500).optional(),
+  /**
+   * `?lead=` deep link. Included on the first page even when it sorts later.
+   * Alias resolution can turn a phone link into `email:` plus an address,
+   * and emailContactKey allows 254 characters in that address.
+   */
+  lead: z.string().max(6 + 254).optional()
 });
 
-/**
- * Most leads one response carries; newest activity first.
- *
- * 60 was a Task Center "in motion" bound. The pipeline board reuses this
- * feed, so a tenant with hundreds of tagged leads (outreach, imports) only
- * saw the newest 60 and empty later columns. 1000 is the Data API's
- * single-page ceiling; past it the response sets `clipped` so the board can
- * say so instead of looking like a complete All-leads view.
- */
-export const MAX_TASKS = 1000;
-const MAX_RUNS = 200;
+/** Rows read per loop while collecting every lead. A short page ends the loop. */
+const TASK_SCAN_PAGE = 200;
 const REASONING_PER_TASK = 3;
 const ACTIVITY_PER_TASK = 3;
-/** Parallel lookups for per-lead reasoning, so 1000 cards do not open 1000 sockets. */
+/** Parallel lookups for the page's reasoning rows, so one page does not open one socket per card. */
 const REASONING_CONCURRENCY = 20;
 
 type RunRow = {
@@ -140,6 +139,111 @@ async function mapPool<T>(
   await Promise.all(workers);
 }
 
+const IN_LIST_CHUNK = 100;
+
+type GoalStepRow = {
+  run_id: string;
+  step_type: string;
+  status: string;
+  result: Record<string, unknown> | null;
+  updated_at: string;
+};
+
+/** Goals, reasoning, and activity for the page only, with `.in()` lists chunked. */
+async function enrichTaskPage(
+  db: Awaited<ReturnType<typeof createSupabaseServiceClient>>,
+  businessId: string,
+  tasks: TaskCardData[],
+  contactsByPhone: Map<string, { alias_e164s: string[] | null }>,
+  contactNames: Map<string, ContactName>
+): Promise<void> {
+  const pageRunIds = [...new Set(tasks.flatMap((task) => task.runs.map((run) => run.id)))];
+  const goalsByRun = new Map<string, GoalTimelineEntry[]>();
+  if (pageRunIds.length > 0) {
+    const goalRows: GoalStepRow[] = [];
+    for (let i = 0; i < pageRunIds.length; i += IN_LIST_CHUNK) {
+      const chunk = pageRunIds.slice(i, i + IN_LIST_CHUNK);
+      const { data, error } = await db
+        .from("ai_flow_run_steps")
+        .select("run_id, step_type, status, result, updated_at")
+        .eq("business_id", businessId)
+        .eq("step_type", "goal")
+        .in("run_id", chunk);
+      if (error) throw new Error(`tasks: goal steps: ${error.message}`);
+      goalRows.push(...((data ?? []) as GoalStepRow[]));
+    }
+    for (const entry of goalTimeline(goalRows)) {
+      const list = goalsByRun.get(entry.runId) ?? [];
+      list.push(entry);
+      goalsByRun.set(entry.runId, list);
+    }
+  }
+
+  const reasoningByPhone = new Map<string, TaskReasoningView[]>();
+  await mapPool(
+    tasks.map((task) => task.e164),
+    REASONING_CONCURRENCY,
+    async (phone) => {
+      const numbers = [phone, ...(contactsByPhone.get(phone)?.alias_e164s ?? [])];
+      const { data, error } = await db
+        .from("ai_reply_reasoning")
+        .select("intent, rationale, escalated, reply_preview, created_at")
+        .eq("business_id", businessId)
+        .in("contact_e164", numbers)
+        .order("created_at", { ascending: false })
+        .limit(REASONING_PER_TASK);
+      if (error) throw new Error(`tasks: reasoning: ${error.message}`);
+      const rows = (data ?? []) as Array<{
+        intent: string;
+        rationale: string;
+        escalated: boolean;
+        reply_preview: string | null;
+        created_at: string;
+      }>;
+      if (rows.length > 0) {
+        reasoningByPhone.set(
+          phone,
+          rows.map((row) => ({
+            intent: row.intent,
+            rationale: row.rationale,
+            escalated: row.escalated,
+            replyPreview: row.reply_preview,
+            at: row.created_at
+          }))
+        );
+      }
+    }
+  );
+
+  const activityNumbers = [
+    ...new Set(
+      tasks.flatMap((task) => [task.e164, ...(contactsByPhone.get(task.e164)?.alias_e164s ?? [])])
+    )
+  ];
+  const activityByPhone = await getActivityForContacts(
+    businessId,
+    activityNumbers,
+    {
+      perContact: ACTIVITY_PER_TASK,
+      contactNames,
+      scanLimit: Math.min(1000, Math.max(200, activityNumbers.length * ACTIVITY_PER_TASK))
+    },
+    db
+  ).catch(() => new Map<string, ActivityItem[]>());
+
+  for (const task of tasks) {
+    const aliases = contactsByPhone.get(task.e164)?.alias_e164s ?? [];
+    task.goals = task.runs.flatMap((run) =>
+      (goalsByRun.get(run.id) ?? []).map((goal) => ({ ...goal, flowName: run.flowName }))
+    );
+    task.reasoning = reasoningByPhone.get(task.e164) ?? [];
+    task.activity = [task.e164, ...aliases]
+      .flatMap((number) => activityByPhone.get(number) ?? [])
+      .sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0))
+      .slice(0, ACTIVITY_PER_TASK);
+  }
+}
+
 export type TaskCardData = {
   e164: string;
   name: string;
@@ -174,9 +278,11 @@ export async function GET(request: Request) {
     if (!user) return errorResponse("UNAUTHORIZED", "Authentication required");
 
     const url = new URL(request.url);
-    const { businessId, scope } = querySchema.parse({
+    const { businessId, scope, cursor: cursorRaw, lead } = querySchema.parse({
       businessId: url.searchParams.get("businessId") ?? "",
-      scope: url.searchParams.get("scope") ?? "all"
+      scope: url.searchParams.get("scope") ?? "all",
+      cursor: url.searchParams.get("cursor") ?? undefined,
+      lead: url.searchParams.get("lead")?.trim() || undefined
     });
 
     if (!user.isAdmin) await requireBusinessRole(businessId, "view_dashboard");
@@ -201,17 +307,24 @@ export async function GET(request: Request) {
     const myEmployeeId = await resolveCallerEmployeeId(businessId, user.email, db);
 
     // 1) Leads in motion: non-terminal runs, newest activity first.
-    const { data: runData, error: runErr } = await db
-      .from("ai_flow_runs")
-      .select(
-        "id, flow_id, status, current_step, context, respond_by_at, earliest_claim_at, created_at, updated_at"
-      )
-      .eq("business_id", businessId)
-      .in("status", [...ACTIVE_RUN_STATUSES])
-      .order("updated_at", { ascending: false })
-      .limit(MAX_RUNS);
-    if (runErr) throw new Error(`tasks: runs: ${runErr.message}`);
-    const runs = (runData ?? []) as RunRow[];
+    // Walk every page. A fixed limit used to hide an older running workflow.
+    const runs: RunRow[] = [];
+    for (let offset = 0; offset < 5000; offset += TASK_SCAN_PAGE) {
+      const { data: runData, error: runErr } = await db
+        .from("ai_flow_runs")
+        .select(
+          "id, flow_id, status, current_step, context, respond_by_at, earliest_claim_at, created_at, updated_at"
+        )
+        .eq("business_id", businessId)
+        .in("status", [...ACTIVE_RUN_STATUSES])
+        .order("updated_at", { ascending: false })
+        .order("id", { ascending: false })
+        .range(offset, offset + TASK_SCAN_PAGE - 1);
+      if (runErr) throw new Error(`tasks: runs: ${runErr.message}`);
+      const batch = (runData ?? []) as RunRow[];
+      runs.push(...batch);
+      if (batch.length < TASK_SCAN_PAGE) break;
+    }
 
     // 2) Their flow definitions (names + step trees for the cursor mapping).
     const flowIds = [...new Set(runs.map((r) => r.flow_id))];
@@ -289,9 +402,9 @@ export async function GET(request: Request) {
     // (an owned lead older than the newest-N business-wide tagged contacts
     // would otherwise never reach the mine filter).
     const implicitOwner = await resolveImplicitContactOwner(businessId, db);
-    // Tagged contacts without an active run round out the board. Cap keeps
-    // the page bounded for tag-heavy tenants; a probe past the cap sets
-    // `clipped` so All leads never looks complete when it is not.
+    // Tagged contacts without an active run round out the board. Read every
+    // page so a later column is not missing the leads that sort after the
+    // first screen.
     const taggedOwner =
       scope === "mine" && myEmployeeId
         ? {
@@ -299,20 +412,18 @@ export async function GET(request: Request) {
             includeUnowned: implicitOwner?.id === myEmployeeId
           }
         : null;
-    const tagged = await listTaggedContacts<ContactRow>(lookup, {
-      columns: CONTACT_COLUMNS,
-      limit: MAX_TASKS,
-      owner: taggedOwner
-    });
+    const tagged: ContactRow[] = [];
     let taggedClipped = false;
-    if (tagged.length === MAX_TASKS) {
-      const extra = await listTaggedContacts<ContactRow>(lookup, {
+    for (let offset = 0; offset < 20000; offset += TASK_SCAN_PAGE) {
+      const batch = await listTaggedContacts<ContactRow>(lookup, {
         columns: CONTACT_COLUMNS,
-        limit: 1,
-        offset: MAX_TASKS,
+        limit: TASK_SCAN_PAGE,
+        offset,
         owner: taggedOwner
       });
-      taggedClipped = extra.length > 0;
+      tagged.push(...batch);
+      if (batch.length < TASK_SCAN_PAGE) break;
+      if (offset + TASK_SCAN_PAGE >= 20000) taggedClipped = true;
     }
     for (const c of tagged) {
       if (!contactsByPhone.has(c.customer_e164)) contactsByPhone.set(c.customer_e164, c);
@@ -348,98 +459,13 @@ export async function GET(request: Request) {
     }));
     const employeeNameById = new Map(employees.map((m) => [m.id, m.name]));
 
-    // 5) Goal checkpoints recorded on the shown runs.
-    const goalsByRun = new Map<string, GoalTimelineEntry[]>();
-    if (runs.length > 0) {
-      const { data: goalData, error: goalErr } = await db
-        .from("ai_flow_run_steps")
-        .select("run_id, step_type, status, result, updated_at")
-        .eq("business_id", businessId)
-        .eq("step_type", "goal")
-        .in("run_id", runs.map((r) => r.id));
-      if (goalErr) throw new Error(`tasks: goal steps: ${goalErr.message}`);
-      for (const entry of goalTimeline(
-        (goalData ?? []) as Array<{
-          run_id: string;
-          step_type: string;
-          status: string;
-          result: Record<string, unknown> | null;
-          updated_at: string;
-        }>
-      )) {
-        const list = goalsByRun.get(entry.runId) ?? [];
-        list.push(entry);
-        goalsByRun.set(entry.runId, list);
-      }
-    }
-
-    // 6) Latest response reasoning per lead. Fetched PER CONTACT (small,
-    // index-served lookups in parallel) rather than one globally-capped
-    // query: a single chatty lead would otherwise exhaust the cap and starve
-    // every other card's reasoning section. Alias-aware: replies to a
-    // merged-away number stored their reasoning under that alias, so each
-    // card reads its primary AND its aliases (keyed back to the primary).
-    const reasoningByPhone = new Map<string, TaskReasoningView[]>();
+    // Display names for the whole board. Reasoning, goals, and the activity
+    // feed wait until the page is chosen: those reads used to run for every
+    // lead, then throw away all but 40.
     const allPhones = [...contactsByPhone.keys()];
-    await mapPool(allPhones, REASONING_CONCURRENCY, async (phone) => {
-      const numbers = [phone, ...(contactsByPhone.get(phone)?.alias_e164s ?? [])];
-      const { data, error } = await db
-        .from("ai_reply_reasoning")
-        .select("intent, rationale, escalated, reply_preview, created_at")
-        .eq("business_id", businessId)
-        .in("contact_e164", numbers)
-        .order("created_at", { ascending: false })
-        .limit(REASONING_PER_TASK);
-      if (error) throw new Error(`tasks: reasoning: ${error.message}`);
-      const rows = (data ?? []) as Array<{
-        intent: string;
-        rationale: string;
-        escalated: boolean;
-        reply_preview: string | null;
-        created_at: string;
-      }>;
-      if (rows.length > 0) {
-        reasoningByPhone.set(
-          phone,
-          rows.map((row) => ({
-            intent: row.intent,
-            rationale: row.rationale,
-            escalated: row.escalated,
-            replyPreview: row.reply_preview,
-            at: row.created_at
-          }))
-        );
-      }
-    });
-
-    // Display names (owner/employee overlays + manual labels win).
     const contactNames = await resolveContactNames(businessId, allPhones, db).catch(
       () => new Map<string, ContactName>()
     );
-
-    // Recent cross-channel activity per lead, batched over every card's
-    // numbers (primary + merge aliases) in one IN() query per source.
-    // Best-effort: a feed error never blocks the board.
-    const activityNumbers = [
-      ...new Set(
-        [...contactsByPhone.values()].flatMap((c) => [
-          c.customer_e164,
-          ...(c.alias_e164s ?? [])
-        ])
-      )
-    ];
-    const activityByPhone = await getActivityForContacts(
-      businessId,
-      activityNumbers,
-      {
-        perContact: ACTIVITY_PER_TASK,
-        contactNames,
-        // Default scan is 200 across ALL leads; with hundreds of cards that
-        // starves everyone after the first chatty few. Size it to the board.
-        scanLimit: Math.min(1000, Math.max(200, activityNumbers.length * ACTIVITY_PER_TASK))
-      },
-      db
-    ).catch(() => new Map<string, ActivityItem[]>());
 
     // ── Compose the cards ──────────────────────────────────────────────────
     const cards: TaskCardData[] = [];
@@ -466,13 +492,6 @@ export async function GET(request: Request) {
           updatedAt: run.updated_at
         };
       });
-
-      const goals = leadRuns.flatMap((run) =>
-        (goalsByRun.get(run.id) ?? []).map((g) => ({
-          ...g,
-          flowName: flowsById.get(run.flow_id)?.name ?? "AiFlow"
-        }))
-      );
 
       // Who claimed the lead (routing state on the newest run that has one).
       let claimedBy: string | null = null;
@@ -505,12 +524,6 @@ export async function GET(request: Request) {
         [contact.updated_at, ...leadRuns.map((r) => r.updated_at)].sort().at(-1) ??
         contact.updated_at;
 
-      // Fold alias-keyed activity into the primary's card (merged profiles).
-      const activity = [phone, ...(contact.alias_e164s ?? [])]
-        .flatMap((n) => activityByPhone.get(n) ?? [])
-        .sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0))
-        .slice(0, ACTIVITY_PER_TASK);
-
       const owner = effectiveContactOwner(
         contact.owner_employee_id,
         implicitOwner,
@@ -529,11 +542,11 @@ export async function GET(request: Request) {
         ownerName: owner?.name ?? null,
         summary: contact.summary_md,
         runs: runViews,
-        goals,
+        goals: [],
         claimedBy,
         vars: vars.slice(0, 20),
-        reasoning: reasoningByPhone.get(phone) ?? [],
-        activity,
+        reasoning: [],
+        activity: [],
         lastActivityAt
       });
     }
@@ -552,18 +565,54 @@ export async function GET(request: Request) {
         : scope === "unowned"
           ? cards.filter((c) => c.ownerEmployeeId === null)
           : cards;
-    scoped.sort((a, b) => {
-      const aActive = a.runs.length > 0 ? 1 : 0;
-      const bActive = b.runs.length > 0 ? 1 : 0;
-      if (aActive !== bActive) return bActive - aActive;
-      return a.lastActivityAt < b.lastActivityAt ? 1 : -1;
-    });
+    const taskSortAt = (card: { runs: unknown[]; lastActivityAt: string }) =>
+      `${card.runs.length > 0 ? "1" : "0"}~${card.lastActivityAt}`;
+    const compareTasks = (
+      a: { runs: unknown[]; lastActivityAt: string; e164: string },
+      b: { runs: unknown[]; lastActivityAt: string; e164: string }
+    ) => {
+      const at = taskSortAt(a);
+      const bt = taskSortAt(b);
+      if (at !== bt) return at < bt ? 1 : -1;
+      if (a.e164 === b.e164) return 0;
+      return a.e164 < b.e164 ? 1 : -1;
+    };
+    scoped.sort(compareTasks);
+    const cursor = decodeKeysetCursor(cursorRaw);
+    const cursorCard = cursor
+      ? {
+          runs: cursor.at.startsWith("1~") ? [{}] : [],
+          lastActivityAt: cursor.at.slice(2),
+          e164: cursor.id
+        }
+      : null;
+    const start = cursorCard
+      ? scoped.findIndex((card) => compareTasks(cursorCard, card) < 0)
+      : 0;
+    const window = start < 0 ? [] : scoped.slice(start);
+    const page = window.slice(0, DASHBOARD_PAGE_SIZE);
+    // A deep link must mount its card. The card keeps its place in the
+    // sorted list for later pages; this copy is only so the board can
+    // scroll to it before the owner has loaded that far. The cursor stays
+    // on the real page so the next request does not skip the cards between.
+    const pinned =
+      lead && !cursor
+        ? scoped.find((card) => card.e164 === lead && !page.some((row) => row.e164 === card.e164))
+        : undefined;
+    const tasks = pinned ? [...page, pinned] : page;
+    await enrichTaskPage(db, businessId, tasks, contactsByPhone, contactNames);
+    const last = page[page.length - 1];
+    const nextCursor =
+      window.length > DASHBOARD_PAGE_SIZE && last
+        ? encodeKeysetCursor(taskSortAt(last), last.e164)
+        : null;
 
     return successResponse({
-      tasks: scoped.slice(0, MAX_TASKS),
+      tasks,
+      nextCursor,
       employees,
       myEmployeeId,
-      clipped: taggedClipped || scoped.length > MAX_TASKS,
+      clipped: taggedClipped,
       // One-person team whose only member is the owner: the stored owner
       // column would resolve straight back to them, so the quick editor
       // drops its "Unassigned" choice (a control that would do nothing).

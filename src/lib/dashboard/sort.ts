@@ -1,8 +1,9 @@
 /**
- * Client-side list sorting for the dashboard list views (AiFlows, employees,
- * customers, contacts). These lists load a bounded page of rows and sort the
- * already-loaded set in the browser, so the same helper drives every view and
- * no API/query-param plumbing is needed.
+ * In-memory list sorting. History lists (calls, texts, contacts, emails,
+ * and the other paged dashboard tables) sort on the server across every
+ * row. This helper is for arrays that are already the full set, such as a
+ * short roster. Empty values sink last in either direction, and the server
+ * keyset uses the same rule.
  */
 
 export type SortDir = "asc" | "desc";

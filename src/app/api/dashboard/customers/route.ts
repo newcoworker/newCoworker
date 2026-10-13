@@ -30,6 +30,8 @@ import {
 } from "@/lib/customer-memory/db";
 import { CONTACT_TYPES, type CustomerMemoryRow } from "@/lib/customer-memory/types";
 import { fireContactEvent } from "@/lib/ai-flows/contact-event-hooks";
+import { loadContactDirectoryPage } from "@/lib/dashboard/contact-directory";
+import { segmentFiltersSchema } from "@/lib/segments/core";
 
 export const dynamic = "force-dynamic";
 
@@ -105,6 +107,50 @@ export async function GET(request: Request) {
     if (!user) return errorResponse("UNAUTHORIZED", "Authentication required");
 
     const url = new URL(request.url);
+    if (url.searchParams.get("paged") === "1") {
+      const paged = z
+        .object({
+          businessId: z.string().uuid(),
+          cursor: z.string().max(500).optional(),
+          sort: z
+            .enum(["lastInteractionAt", "name", "type", "createdAt", "updatedAt"])
+            .optional(),
+          dir: z.enum(["asc", "desc"]).optional(),
+          q: z.string().max(200).optional(),
+          tag: z.string().max(80).optional(),
+          owner: z.string().max(80).optional(),
+          segment: z.string().max(4000).optional()
+        })
+        .parse({
+          businessId: url.searchParams.get("businessId") ?? "",
+          cursor: url.searchParams.get("cursor") ?? undefined,
+          sort: url.searchParams.get("sort") ?? undefined,
+          dir: url.searchParams.get("dir") ?? undefined,
+          q: url.searchParams.get("q") ?? undefined,
+          tag: url.searchParams.get("tag") ?? undefined,
+          owner: url.searchParams.get("owner") ?? undefined,
+          segment: url.searchParams.get("segment") ?? undefined
+        });
+      if (!user.isAdmin) await requireBusinessRole(paged.businessId, "operate_messages");
+      const limiter = rateLimit(`customers-page:${paged.businessId}`, RATE);
+      if (!limiter.success) {
+        return errorResponse("CONFLICT", "Too many requests, slow down.", 429);
+      }
+      const segment = paged.segment
+        ? segmentFiltersSchema.parse(JSON.parse(paged.segment))
+        : null;
+      const page = await loadContactDirectoryPage(paged.businessId, {
+        cursor: paged.cursor ?? null,
+        sort: paged.sort,
+        dir: paged.dir,
+        search: paged.q ?? null,
+        tag: paged.tag ?? null,
+        ownerEmployeeId: paged.owner ?? null,
+        segment
+      });
+      return successResponse({ rows: page.rows, nextCursor: page.nextCursor });
+    }
+
     const parsed = querySchema.parse({
       businessId: url.searchParams.get("businessId") ?? "",
       search: url.searchParams.get("search") ?? undefined,

@@ -14,6 +14,7 @@ import { MeetingTypesCard } from "@/components/dashboard/MeetingTypesCard";
 import Link from "next/link";
 import { useTranslations } from "next-intl";
 import { Card } from "@/components/ui/Card";
+import { InfiniteScrollFooter } from "@/components/dashboard/InfiniteScrollFooter";
 
 type PageRow = {
   token: string;
@@ -54,6 +55,7 @@ type LoadState = {
   calendarProvider: string | null;
   availability: "ok" | "unreadable" | "unsupported" | "not_connected";
   upcoming: UpcomingRow[];
+  nextCursor: string | null;
   roster: RosterMember[];
   /**
    * Set when the roster is exactly one ACTIVE member who is provably the
@@ -83,11 +85,14 @@ export function BookingPageManager({ businessId }: { businessId: string }) {
   const [linkOpen, setLinkOpen] = useState(false);
   const [sharedOpen, setSharedOpen] = useState(false);
   const [meetingsKey, setMeetingsKey] = useState(0);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [moreError, setMoreError] = useState<string | null>(null);
 
   const api = `/api/dashboard/booking-page?businessId=${encodeURIComponent(businessId)}`;
 
   const load = useCallback(async () => {
     setLoadFailed(false);
+    setMoreError(null);
     try {
       const res = await fetch(api);
       const body = await res.json();
@@ -745,6 +750,34 @@ export function BookingPageManager({ businessId }: { businessId: string }) {
             ))}
           </ul>
         )}
+        <InfiniteScrollFooter
+          hasMore={Boolean(state.nextCursor)}
+          loading={loadingMore}
+          error={moreError}
+          onLoadMore={() => {
+            const cursor = state.nextCursor;
+            if (!cursor || loadingMore) return;
+            setLoadingMore(true);
+            setMoreError(null);
+            void fetch(`${api}&cursor=${encodeURIComponent(cursor)}`)
+              .then((res) => res.json())
+              .then((body: { ok?: boolean; data?: { upcoming?: UpcomingRow[]; nextCursor?: string | null } }) => {
+                const more = body.data?.upcoming;
+                if (!body.ok || !more) {
+                  setMoreError("load");
+                  return;
+                }
+                const nextCursor = body.data?.nextCursor ?? null;
+                setState((prev) =>
+                  prev
+                    ? { ...prev, upcoming: [...prev.upcoming, ...more], nextCursor }
+                    : prev
+                );
+              })
+              .catch(() => setMoreError("load"))
+              .finally(() => setLoadingMore(false));
+          }}
+        />
       </Card>
 
       {/* Provider-agnostic on purpose: Vagaro/Acuity tenants see the

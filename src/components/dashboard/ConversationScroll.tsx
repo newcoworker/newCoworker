@@ -1,11 +1,20 @@
 "use client";
 
-import { useEffect, useLayoutEffect, useRef, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, type ReactNode, type Ref } from "react";
 
 // useLayoutEffect runs before the browser paints, so the pane opens already at
 // the bottom with no top-then-jump flash. Fall back to useEffect during SSR to
 // avoid React's "useLayoutEffect does nothing on the server" warning.
 const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
+
+function assignViewport(target: Ref<HTMLDivElement> | undefined, node: HTMLDivElement | null) {
+  if (!target) return;
+  if (typeof target === "function") {
+    target(node);
+    return;
+  }
+  target.current = node;
+}
 
 /**
  * Bounded, scrollable window for long conversation/message lists.
@@ -28,7 +37,8 @@ export function ConversationScroll({
   children,
   maxHeightClass = "max-h-[60vh]",
   anchorBottom = false,
-  className = ""
+  className = "",
+  viewportRef
 }: {
   children: ReactNode;
   /** Tailwind max-height class bounding the scroll window. */
@@ -36,8 +46,14 @@ export function ConversationScroll({
   /** Keep the pane pinned to the bottom (oldest-first conversations). */
   anchorBottom?: boolean;
   className?: string;
+  /** The scrolling element, so a parent can restore scrollTop after a prepend. */
+  viewportRef?: Ref<HTMLDivElement>;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  const setViewport = (node: HTMLDivElement | null) => {
+    ref.current = node;
+    assignViewport(viewportRef, node);
+  };
   const contentRef = useRef<HTMLDivElement>(null);
   // Whether the user was at the bottom as of the last scroll, sampled from
   // scroll events so it reflects the position BEFORE any content growth. A
@@ -77,7 +93,7 @@ export function ConversationScroll({
     };
   }, [anchorBottom]);
   return (
-    <div ref={ref} className={`${maxHeightClass} overflow-y-auto ${className}`.trim()}>
+    <div ref={setViewport} className={`${maxHeightClass} overflow-y-auto ${className}`.trim()}>
       <div ref={contentRef}>{children}</div>
     </div>
   );
