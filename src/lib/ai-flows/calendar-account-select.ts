@@ -14,7 +14,7 @@ import { isDeadNangoWorkspaceTransport } from "@/lib/workspace/dead-nango";
  * that started the connect, identical for every account, and is not an
  * account address.
  */
-export function emailFromConnectionMetadata(
+function emailFromConnectionMetadata(
   metadata: Record<string, unknown> | null | undefined
 ): string | null {
   if (!metadata) return null;

@@ -63,7 +63,6 @@ import {
   graphTimeIso,
   normalizeGoogleEvent,
   normalizeGraphEvent,
-  partitionCalendarFlows,
   pollCalendarTriggers,
   shouldRunCalendarPoll,
   stampCalendarPollTick,
@@ -2122,21 +2121,6 @@ describe("calendar account pin and per-guest fan-out", () => {
     });
   });
 
-  it("partitions unpinned flows ahead of each pinned account", () => {
-    const buckets = partitionCalendarFlows([
-      baseFlow({ id: "u", connectionId: undefined }) as never,
-      baseFlow({ id: "a", connectionId: PINNED_ROW }) as never,
-      baseFlow({ id: "b", connectionId: PINNED_ROW }) as never,
-      baseFlow({ id: "c", connectionId: "44444444-4444-4444-8444-444444444444" }) as never
-    ]);
-    expect(buckets.map((b) => b.connectionId)).toEqual([
-      null,
-      PINNED_ROW,
-      "44444444-4444-4444-8444-444444444444"
-    ]);
-    expect(buckets[1].flows.map((f) => f.id)).toEqual(["a", "b"]);
-  });
-
   it("does not fire a pinned flow when the caller names no account", async () => {
     const n = await tryEnqueueCalendarRun(
       dbWith([]),
@@ -2309,6 +2293,34 @@ describe("calendar account pin and per-guest fan-out", () => {
     expect(resolveCalendarConnection).toHaveBeenCalledTimes(1);
     const links = vi.mocked(workspaceProxyForBusiness).mock.calls.map((c) => c[1].connectionId);
     expect(links).toEqual(["nango-conn-1", "provider-conn-pinned"]);
+  });
+
+  it("polls each pinned account on its own connection, after the automatic account", async () => {
+    const otherRow = "44444444-4444-4444-8444-444444444444";
+    vi.mocked(resolvePinnedCalendarAccount).mockImplementation(async (_biz, rowId) =>
+      rowId === PINNED_ROW
+        ? pinnedProvider
+        : {
+            provider: "google",
+            providerConfigKey: "google-calendar",
+            connectionId: "provider-conn-other"
+          }
+    );
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: { items: [] } } as never);
+    const res = await pollCalendarTriggers(
+      dbWith([
+        flowRow("f-auto", createdTrigger()),
+        flowRow("f-a", createdTrigger({ connectionId: PINNED_ROW })),
+        flowRow("f-b", createdTrigger({ connectionId: otherRow })),
+        flowRow("f-a2", createdTrigger({ connectionId: PINNED_ROW }))
+      ])
+    );
+    expect(res.businesses).toBe(1);
+    expect(resolveCalendarConnection).toHaveBeenCalledTimes(1);
+    expect(resolvePinnedCalendarAccount).toHaveBeenNthCalledWith(1, BIZ, PINNED_ROW);
+    expect(resolvePinnedCalendarAccount).toHaveBeenNthCalledWith(2, BIZ, otherRow);
+    const links = vi.mocked(workspaceProxyForBusiness).mock.calls.map((c) => c[1].connectionId);
+    expect(links).toEqual(["nango-conn-1", "provider-conn-pinned", "provider-conn-other"]);
   });
 
   it("drops the shared calendar when it is hosted on a different account", async () => {

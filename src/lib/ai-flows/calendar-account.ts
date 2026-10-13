@@ -23,12 +23,6 @@ import {
   type ResolvedVoiceConnection
 } from "@/lib/voice-tools/connections";
 
-export {
-  emailFromConnectionMetadata,
-  isSelectableCalendarAccount,
-  ownAccountEmails
-} from "@/lib/ai-flows/calendar-account-select";
-
 type SupabaseClient = Parameters<typeof getWorkspaceOAuthConnection>[2];
 
 /**

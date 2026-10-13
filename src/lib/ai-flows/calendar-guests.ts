@@ -22,7 +22,7 @@ export const CALENDAR_GUEST_FANOUT_MAX = 25;
 
 const ATTENDEE_EMAIL_RE = /[^\s<>,;]+@[^\s<>,;]+/;
 
-export type CalendarGuest = {
+type CalendarGuest = {
   email: string;
   displayName: string;
 };
@@ -43,7 +43,7 @@ function normalizeEmail(raw: string | null | undefined): string {
  * both normalize to that before the poller sees them). No address means the
  * attendee cannot be looked up and is skipped.
  */
-export function parseCalendarAttendee(raw: string): CalendarGuest | null {
+function parseCalendarAttendee(raw: string): CalendarGuest | null {
   const match = raw.match(ATTENDEE_EMAIL_RE);
   if (!match) return null;
   const email = normalizeEmail(match[0]);
@@ -59,7 +59,7 @@ export function parseCalendarAttendee(raw: string): CalendarGuest | null {
  * Guests the flow may message: attendees minus the organizer and the
  * business's own account addresses. First occurrence of an address wins.
  */
-export function selectCalendarGuests(input: {
+function selectCalendarGuests(input: {
   attendees?: readonly string[];
   organizerEmail?: string;
   ownEmails?: readonly string[];
@@ -83,12 +83,12 @@ export function selectCalendarGuests(input: {
 }
 
 /** Dialable contact key, or "none" so a `when` can take the email branch. */
-export function guestPhoneFromContact(customerE164: string | null | undefined): string {
+function guestPhoneFromContact(customerE164: string | null | undefined): string {
   const key = (customerE164 ?? "").trim();
   return isDialableContactKey(key) ? key : "none";
 }
 
-export function guestDisplayName(
+function guestDisplayName(
   contactName: string | null | undefined,
   attendeeName: string
 ): string {

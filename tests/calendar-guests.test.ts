@@ -5,108 +5,59 @@ vi.mock("@/lib/db/contact-emails", () => ({
 }));
 
 import { findContactsByEmails } from "@/lib/db/contact-emails";
-import {
-  calendarGuestDedupeKey,
-  guestDisplayName,
-  guestPhoneFromContact,
-  parseCalendarAttendee,
-  resolveCalendarGuests,
-  selectCalendarGuests
-} from "@/lib/ai-flows/calendar-guests";
-
-describe("parseCalendarAttendee", () => {
-  it("reads Name <email> and a bare address", () => {
-    expect(parseCalendarAttendee("Pat Client <Pat@Example.com>")).toEqual({
-      email: "pat@example.com",
-      displayName: "Pat Client"
-    });
-    expect(parseCalendarAttendee("solo@example.com")).toEqual({
-      email: "solo@example.com",
-      displayName: ""
-    });
-  });
-
-  it("skips a name with no address", () => {
-    expect(parseCalendarAttendee("Conference room")).toBeNull();
-    expect(parseCalendarAttendee("")).toBeNull();
-  });
-});
-
-describe("selectCalendarGuests", () => {
-  const attendees = [
-    "Brett Owner <brett@t3body.com>",
-    "Marketing <bafitnessmarketing@gmail.com>",
-    "Pat Client <pat@example.com>",
-    "Pat again <PAT@example.com>",
-    "No address",
-    "Alex <alex@example.com>"
-  ];
-
-  it("drops the organizer, the business's own accounts, and duplicate addresses", () => {
-    expect(
-      selectCalendarGuests({
-        attendees,
-        organizerEmail: "Brett@t3body.com",
-        ownEmails: ["bafitnessmarketing@gmail.com", "not-an-email", ""]
-      }).map((guest) => guest.email)
-    ).toEqual(["pat@example.com", "alex@example.com"]);
-  });
-
-  it("keeps every addressed attendee when nothing is excluded", () => {
-    expect(selectCalendarGuests({ attendees: ["a@example.com"] })).toEqual([
-      { email: "a@example.com", displayName: "" }
-    ]);
-  });
-
-  it("returns nothing for an empty invite", () => {
-    expect(selectCalendarGuests({})).toEqual([]);
-  });
-});
-
-describe("guestPhoneFromContact / guestDisplayName", () => {
-  it("keeps a dialable number and answers none otherwise", () => {
-    expect(guestPhoneFromContact("+16025551212")).toBe("+16025551212");
-    expect(guestPhoneFromContact("email:pat@example.com")).toBe("none");
-    expect(guestPhoneFromContact("73339")).toBe("none");
-    expect(guestPhoneFromContact(null)).toBe("none");
-    expect(guestPhoneFromContact("  ")).toBe("none");
-  });
-
-  it("prefers the contact's name, then the invite name", () => {
-    expect(guestDisplayName("Pat Contact", "Pat Invite")).toBe("Pat Contact");
-    expect(guestDisplayName("  ", "Pat Invite")).toBe("Pat Invite");
-    expect(guestDisplayName(null, "")).toBe("");
-  });
-});
+import { calendarGuestDedupeKey, resolveCalendarGuests } from "@/lib/ai-flows/calendar-guests";
 
 describe("resolveCalendarGuests", () => {
   beforeEach(() => {
     vi.mocked(findContactsByEmails).mockReset();
   });
 
-  it("returns phone and name from the contact, and none when there is no phone", async () => {
-    const findByEmails = vi.fn(async () =>
-      new Map([
-        ["pat@example.com", { customerE164: "+16025551212", displayName: "Pat" }],
-        ["alex@example.com", { customerE164: "email:alex@example.com", displayName: null }]
-      ])
-    );
+  it("reads Name <email> and a bare address, and skips a name with no address", async () => {
+    const findByEmails = vi.fn(async () => new Map());
     const guests = await resolveCalendarGuests({
       businessId: "biz-1",
-      attendees: ["Pat Invite <pat@example.com>", "Alex <alex@example.com>"],
-      organizerEmail: "brett@t3body.com",
-      ownEmails: ["bafitnessmarketing@gmail.com"],
+      attendees: ["Pat   Client <Pat@Example.com>", "solo@example.com", "Conference room", ""],
       findByEmails
     });
-    expect(findByEmails).toHaveBeenCalledWith("biz-1", ["pat@example.com", "alex@example.com"]);
     expect(guests).toEqual([
-      { email: "pat@example.com", name: "Pat", phone: "+16025551212" },
-      { email: "alex@example.com", name: "Alex", phone: "none" }
+      { email: "pat@example.com", name: "Pat Client", phone: "none" },
+      { email: "solo@example.com", name: "", phone: "none" }
     ]);
   });
 
-  it("does not query when every attendee was excluded", async () => {
+  it("drops the organizer, the business's own accounts, and duplicate addresses", async () => {
+    const findByEmails = vi.fn(async () => new Map());
+    const guests = await resolveCalendarGuests({
+      businessId: "biz-1",
+      attendees: [
+        "Brett Owner <brett@t3body.com>",
+        "Marketing <bafitnessmarketing@gmail.com>",
+        "Pat Client <pat@example.com>",
+        "Pat again <PAT@example.com>",
+        "No address",
+        "Alex <alex@example.com>"
+      ],
+      organizerEmail: "Brett@t3body.com",
+      ownEmails: ["bafitnessmarketing@gmail.com", "not-an-email", ""],
+      findByEmails
+    });
+    expect(guests.map((guest) => guest.email)).toEqual(["pat@example.com", "alex@example.com"]);
+  });
+
+  it("keeps every addressed attendee when nothing is excluded", async () => {
+    const findByEmails = vi.fn(async () => new Map());
+    const guests = await resolveCalendarGuests({
+      businessId: "biz-1",
+      attendees: ["a@example.com"],
+      organizerEmail: "not-an-email",
+      findByEmails
+    });
+    expect(guests).toEqual([{ email: "a@example.com", name: "", phone: "none" }]);
+  });
+
+  it("does not query when the invite has no guests", async () => {
     const findByEmails = vi.fn();
+    await expect(resolveCalendarGuests({ businessId: "biz-1", findByEmails })).resolves.toEqual([]);
     await expect(
       resolveCalendarGuests({
         businessId: "biz-1",
@@ -116,6 +67,44 @@ describe("resolveCalendarGuests", () => {
       })
     ).resolves.toEqual([]);
     expect(findByEmails).not.toHaveBeenCalled();
+  });
+
+  it("keeps a dialable number, answers none otherwise, and prefers the contact name", async () => {
+    const longName = "P".repeat(210);
+    const findByEmails = vi.fn(
+      async () =>
+        new Map([
+          ["pat@example.com", { customerE164: "+16025551212", displayName: longName }],
+          ["alex@example.com", { customerE164: "email:alex@example.com", displayName: null }],
+          ["short@example.com", { customerE164: "73339", displayName: "  " }],
+          ["blank@example.com", { customerE164: "  ", displayName: "" }]
+        ])
+    );
+    const guests = await resolveCalendarGuests({
+      businessId: "biz-1",
+      attendees: [
+        "Pat Invite <pat@example.com>",
+        "Alex <alex@example.com>",
+        "Short <short@example.com>",
+        "Blank <blank@example.com>",
+        "Missing <missing@example.com>"
+      ],
+      findByEmails
+    });
+    expect(findByEmails).toHaveBeenCalledWith("biz-1", [
+      "pat@example.com",
+      "alex@example.com",
+      "short@example.com",
+      "blank@example.com",
+      "missing@example.com"
+    ]);
+    expect(guests).toEqual([
+      { email: "pat@example.com", name: longName.slice(0, 200), phone: "+16025551212" },
+      { email: "alex@example.com", name: "Alex", phone: "none" },
+      { email: "short@example.com", name: "Short", phone: "none" },
+      { email: "blank@example.com", name: "Blank", phone: "none" },
+      { email: "missing@example.com", name: "Missing", phone: "none" }
+    ]);
   });
 
   it("uses the shared contact lookup when no finder is injected", async () => {

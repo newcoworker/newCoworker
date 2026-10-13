@@ -637,7 +637,7 @@ export function calendarFlowsFrom(
   return out;
 }
 
-export type CalendarFlowBucket = {
+type CalendarFlowBucket = {
   /** Null: the automatic account. Otherwise one pinned workspace row id. */
   connectionId: string | null;
   flows: CalendarFlow[];
@@ -649,7 +649,7 @@ export type CalendarFlowBucket = {
  * fails does not abort the unpinned bucket, and a Calendly pause only skips
  * the bucket it happened in.
  */
-export function partitionCalendarFlows(flows: CalendarFlow[]): CalendarFlowBucket[] {
+function partitionCalendarFlows(flows: CalendarFlow[]): CalendarFlowBucket[] {
   const unpinned: CalendarFlow[] = [];
   const pinned = new Map<string, CalendarFlow[]>();
   for (const flow of flows) {

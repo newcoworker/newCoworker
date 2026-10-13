@@ -6,10 +6,11 @@ vi.mock("@/lib/db/workspace-oauth-connections", () => ({
 }));
 
 import {
-  emailFromConnectionMetadata,
   isSelectableCalendarAccount,
+  ownAccountEmails
+} from "@/lib/ai-flows/calendar-account-select";
+import {
   listBusinessAccountEmails,
-  ownAccountEmails,
   resolvePinnedCalendarAccount
 } from "@/lib/ai-flows/calendar-account";
 import {
@@ -34,29 +35,37 @@ function row(over: Record<string, unknown> = {}) {
   };
 }
 
-describe("emailFromConnectionMetadata / ownAccountEmails", () => {
+describe("ownAccountEmails", () => {
   it("prefers the provider account address and ignores the dashboard login", () => {
     expect(
-      emailFromConnectionMetadata({
-        provider_account_email: " Brett@T3Body.com ",
-        email: "other@example.com",
-        end_user_email: "owner@example.com"
-      })
-    ).toBe("brett@t3body.com");
+      ownAccountEmails([
+        {
+          metadata: {
+            provider_account_email: " Brett@T3Body.com ",
+            email: "other@example.com",
+            end_user_email: "owner@example.com"
+          }
+        }
+      ])
+    ).toEqual(["brett@t3body.com"]);
   });
 
   it("falls back to the older email field", () => {
-    expect(emailFromConnectionMetadata({ email: "Ads@Example.com" })).toBe("ads@example.com");
+    expect(ownAccountEmails([{ metadata: { email: "Ads@Example.com" } }])).toEqual([
+      "ads@example.com"
+    ]);
   });
 
-  it("returns null when the metadata has no address", () => {
-    expect(emailFromConnectionMetadata(null)).toBeNull();
-    expect(emailFromConnectionMetadata({})).toBeNull();
-    expect(emailFromConnectionMetadata({ provider_account_email: "not-an-email" })).toBeNull();
-    expect(emailFromConnectionMetadata({ provider_account_email: 12, email: "ok@example.com" })).toBe(
-      "ok@example.com"
-    );
-    expect(emailFromConnectionMetadata({ email: "   " })).toBeNull();
+  it("skips rows with no address", () => {
+    expect(
+      ownAccountEmails([
+        { metadata: null },
+        {},
+        { metadata: { provider_account_email: "not-an-email" } },
+        { metadata: { provider_account_email: 12, email: "ok@example.com" } },
+        { metadata: { email: "   " } }
+      ])
+    ).toEqual(["ok@example.com"]);
   });
 
   it("dedupes account addresses", () => {
