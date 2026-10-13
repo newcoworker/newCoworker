@@ -680,7 +680,10 @@ serve(async (req: Request) => {
       // One message per address. A shared To list would show every mailbox
       // to the others, and one rejection would drop the whole digest.
       // The footer names only the person this copy was sent to.
+      // The sweep counters stay one per business, matching `total`.
+      // Each address still gets its own sent or failed row below.
       let emailDelivered = 0;
+      let emailBounced = 0;
       for (const recipient of recipients) {
         const html = buildBrandedEmailHtml({
           siteUrl: appUrl,
@@ -735,7 +738,7 @@ serve(async (req: Request) => {
               { window, recipient, activitySummary: model.activitySummary, events },
               `resend_${res.status}`
             );
-            failed += 1;
+            emailBounced += 1;
           }
         } catch (e) {
           const msg = e instanceof Error ? e.message : String(e);
@@ -748,10 +751,14 @@ serve(async (req: Request) => {
             { window, recipient, activitySummary: model.activitySummary, events },
             msg
           );
-          failed += 1;
+          emailBounced += 1;
         }
       }
+      // A delivered copy counts the business as sent. ok stays true when
+      // another address on the same list bounced; that bounce is its own row.
+      // failed moves only when every copy for this business failed.
       if (emailDelivered > 0) sent += 1;
+      else if (emailBounced > 0) failed += 1;
     }
 
     // Slack leg: the same digest content rendered to mrkdwn and posted to
