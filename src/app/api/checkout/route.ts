@@ -26,6 +26,8 @@ import { resolveBusinessCountry } from "@/lib/plans/business-country";
 import { getOnboardingDraft } from "@/lib/db/onboarding-drafts";
 import { validatePromotionCode } from "@/lib/promotions/validate";
 import { resolveMembershipPackAddons } from "@/lib/billing/membership-pack-addons";
+import { ensureSignupAttribution } from "@/lib/marketing/signup-attribution-store";
+import { stripeMetadataFromAttribution } from "@/lib/marketing/signup-attribution";
 
 const schema = z.object({
   tier: z.enum(["starter", "standard"]),
@@ -485,7 +487,14 @@ export async function POST(request: Request) {
           ? { promotionId: promotion.promotion.id, promotionCode: promotion.promotion.code }
           : {}),
         ...(customerProfileId ? { customerProfileId } : {}),
-        ...packAddons.metadata
+        ...packAddons.metadata,
+        ...stripeMetadataFromAttribution(
+          await ensureSignupAttribution({
+            businessId: body.businessId,
+            email: customerEmail ?? null,
+            cookieHeader: request.headers.get("cookie")
+          })
+        )
       }
     });
 

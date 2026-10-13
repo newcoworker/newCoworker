@@ -18,6 +18,9 @@ vi.mock("@/lib/onboarding/token", () => ({
 vi.mock("@/lib/logger", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }
 }));
+vi.mock("@/lib/marketing/signup-attribution-store", () => ({
+  ensureSignupAttribution: vi.fn()
+}));
 
 import { POST } from "@/app/api/business/create/route";
 import { getAuthUser, verifySignupIdentity } from "@/lib/auth";
@@ -28,15 +31,19 @@ import {
   updateBusinessPreferredAreaCode
 } from "@/lib/db/businesses";
 import { createOnboardingToken, createPendingOwnerEmail } from "@/lib/onboarding/token";
+import { ensureSignupAttribution } from "@/lib/marketing/signup-attribution-store";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
 const PENDING_EMAIL = `pending+${BIZ}@onboarding.local`;
 const ONBOARDING_TOKEN = "onboard.signed.token";
 
-function jsonRequest(body: unknown): Request {
+function jsonRequest(body: unknown, cookie?: string): Request {
   return new Request("http://localhost/api/business/create", {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: {
+      "content-type": "application/json",
+      ...(cookie ? { cookie } : {})
+    },
     body: JSON.stringify(body)
   });
 }
@@ -66,6 +73,7 @@ beforeEach(() => {
     hostinger_vps_id: null,
     created_at: new Date().toISOString()
   } as never);
+  vi.mocked(ensureSignupAttribution).mockResolvedValue(null);
 });
 
 describe("/api/business/create, anonymous Stripe-first flow", () => {
@@ -145,6 +153,9 @@ describe("/api/business/create, anonymous Stripe-first flow", () => {
     expect(res.status).toBe(200);
     expect(body.data).toEqual({ businessId: BIZ, onboardingToken: ONBOARDING_TOKEN });
     expect(createBusiness).not.toHaveBeenCalled();
+    expect(ensureSignupAttribution).toHaveBeenCalledWith(
+      expect.objectContaining({ businessId: BIZ, phone: null })
+    );
   });
 
   it("blank/absent phone stays optional, no phone persisted, no rejection", async () => {
@@ -456,5 +467,37 @@ describe("/api/business/create, Step 1 dropdown teamSize → integer mapping", (
     expect(res.status).toBe(200);
     const lastCall = vi.mocked(createBusiness).mock.calls.at(-1)?.[0];
     expect(lastCall?.teamSize).toBeUndefined();
+  });
+
+  it("stamps signup attribution on create and on an idempotent retry", async () => {
+    const created = await POST(
+      jsonRequest(baseBody({ phone: "(602) 555-1212" }), "ncw_attr=visit")
+    );
+    expect(created.status).toBe(200);
+    expect(ensureSignupAttribution).toHaveBeenCalledWith({
+      businessId: BIZ,
+      email: PENDING_EMAIL,
+      phone: "+16025551212",
+      cookieHeader: "ncw_attr=visit"
+    });
+
+    vi.mocked(ensureSignupAttribution).mockClear();
+    vi.mocked(getBusiness).mockResolvedValue({
+      id: BIZ,
+      name: "Acme Realty",
+      owner_email: PENDING_EMAIL,
+      tier: "starter",
+      status: "offline",
+      hostinger_vps_id: null,
+      created_at: new Date().toISOString()
+    } as never);
+    const retry = await POST(jsonRequest(baseBody({ phone: "(602) 555-1212" })));
+    expect(retry.status).toBe(200);
+    expect(ensureSignupAttribution).toHaveBeenCalledWith({
+      businessId: BIZ,
+      email: PENDING_EMAIL,
+      phone: "+16025551212",
+      cookieHeader: null
+    });
   });
 });

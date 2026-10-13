@@ -13,6 +13,7 @@ import { normalizePreferredAreaCode } from "@/lib/telnyx/did-search-plan";
 import { teamSizeBucketToInt } from "@/lib/onboarding/intakeOptions";
 import { createOnboardingToken, createPendingOwnerEmail } from "@/lib/onboarding/token";
 import { logger } from "@/lib/logger";
+import { ensureSignupAttribution } from "@/lib/marketing/signup-attribution-store";
 import { z } from "zod";
 
 const schema = z.object({
@@ -111,6 +112,12 @@ export async function POST(request: Request) {
           businessId: body.businessId,
           anonymous: !user
         });
+        await ensureSignupAttribution({
+          businessId: existing.id,
+          email: ownerEmail,
+          phone: coerceOwnerPhoneToE164(body.phone),
+          cookieHeader: request.headers.get("cookie")
+        });
         return successResponse({ businessId: existing.id, onboardingToken });
       }
       logger.warn("business.create blocked: businessId already bound to a different owner", {
@@ -174,6 +181,13 @@ export async function POST(request: Request) {
       // tampered value can never fail business creation.
       timezone: body.timezone && isValidIanaTimezone(body.timezone) ? body.timezone : undefined,
       defaultCustomerLanguage: signupCountry === "MX" ? "es" : undefined
+    });
+
+    await ensureSignupAttribution({
+      businessId: business.id,
+      email: ownerEmail,
+      phone,
+      cookieHeader: request.headers.get("cookie")
     });
 
     return successResponse({ businessId: business.id, onboardingToken });

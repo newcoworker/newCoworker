@@ -577,4 +577,52 @@ describe("api/onboard/set-password route", () => {
     expect(response.status).toBe(200);
     expect(body.data.ownerEmail).toBe(VALID_EMAIL);
   });
+
+  it("copies a stored signup source onto the new auth user", async () => {
+    const stored = {
+      first: { at: "2026-10-01T00:00:00.000Z", utm_source: "facebook", fbclid: "IwAR1abc" },
+      last: { at: "2026-10-02T00:00:00.000Z", utm_source: "facebook" },
+      captured_at: "2026-10-01T00:00:00.000Z"
+    };
+    vi.mocked(getBusiness).mockResolvedValue({
+      id: VALID_BUSINESS_ID,
+      phone: "+16025551212",
+      timezone: "America/Phoenix",
+      signup_attribution: stored
+    } as never);
+    const { client, admin } = fakeServiceClient({
+      createUser: vi
+        .fn()
+        .mockResolvedValue({ data: { user: { id: "user-attr" } }, error: null })
+    });
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(client);
+
+    const response = await POST(
+      makeRequest({ sessionId: VALID_SESSION_ID, password: VALID_PASSWORD })
+    );
+    expect(response.status).toBe(200);
+    expect(admin.createUser).toHaveBeenCalledWith(
+      expect.objectContaining({
+        user_metadata: expect.objectContaining({
+          business_id: VALID_BUSINESS_ID,
+          signup_attribution: stored
+        })
+      })
+    );
+
+    vi.mocked(getBusiness).mockResolvedValue({
+      id: VALID_BUSINESS_ID,
+      phone: "+16025551212",
+      timezone: "America/Phoenix",
+      signup_attribution: { nope: true }
+    } as never);
+    const junk = await POST(
+      makeRequest({ sessionId: VALID_SESSION_ID, password: VALID_PASSWORD })
+    );
+    expect(junk.status).toBe(200);
+    const meta = vi.mocked(admin.createUser).mock.calls.at(-1)?.[0] as {
+      user_metadata?: Record<string, unknown>;
+    };
+    expect(meta.user_metadata?.signup_attribution).toBeUndefined();
+  });
 });

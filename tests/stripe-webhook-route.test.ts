@@ -28,6 +28,10 @@ const { mockRefundsList, mockInvoicesRetrieve } = vi.hoisted(() => ({
   mockInvoicesRetrieve: vi.fn()
 }));
 
+const { mockStripeCustomerUpdate } = vi.hoisted(() => ({
+  mockStripeCustomerUpdate: vi.fn().mockResolvedValue({})
+}));
+
 const {
   mockLoadLifecycleContext,
   mockExecuteLifecyclePlan,
@@ -103,7 +107,8 @@ vi.mock("@/lib/stripe/client", () => ({
     subscriptionSchedules: { release: mockStripeScheduleRelease },
     checkout: { sessions: { list: mockCheckoutSessionsList } },
     refunds: { list: mockRefundsList },
-    invoices: { retrieve: mockInvoicesRetrieve }
+    invoices: { retrieve: mockInvoicesRetrieve },
+    customers: { update: mockStripeCustomerUpdate }
   }))
 }));
 
@@ -328,6 +333,8 @@ describe("stripe webhook route", () => {
     afterCallbacks.length = 0;
     vi.mocked(getBusiness).mockResolvedValue({ status: "pending" } as never);
     vi.mocked(ensureCommitmentSchedule).mockResolvedValue("sub_sched_123");
+    mockStripeCustomerUpdate.mockReset();
+    mockStripeCustomerUpdate.mockResolvedValue({});
   });
 
   it("activates and provisions on checkout.session.completed", async () => {
@@ -395,6 +402,77 @@ describe("stripe webhook route", () => {
       billingPeriod: "annual",
       notifyOpsNewSignup: true
     });
+    // No attr_* keys on this session, so the customer record is left alone.
+    expect(mockStripeCustomerUpdate).not.toHaveBeenCalled();
+  });
+
+  it("copies attr_* checkout metadata onto the Stripe customer and survives a Stripe failure", async () => {
+    vi.mocked(verifyWebhook).mockReturnValue({
+      id: "evt_attr",
+      type: "checkout.session.completed",
+      data: {
+        object: {
+          metadata: {
+            businessId: "biz_1",
+            tier: "starter",
+            billingPeriod: "monthly",
+            attr_ft_source: "facebook",
+            attr_fbclid: "IwAR1abc"
+          },
+          customer: "cus_attr",
+          subscription: "sub_attr",
+          customer_details: { email: "owner@example.com" }
+        }
+      }
+    } as never);
+    vi.mocked(getSubscription).mockResolvedValue({
+      id: "local_sub_attr",
+      status: "pending",
+      stripe_subscription_id: null
+    } as never);
+
+    const response = await POST(
+      new Request("http://localhost:3000/api/webhooks/stripe", { // pragma: allowlist secret
+        method: "POST",
+        headers: { "stripe-signature": "sig" },
+        body: "{}"
+      })
+    );
+    expect(response.status).toBe(200);
+    expect(mockStripeCustomerUpdate).toHaveBeenCalledWith("cus_attr", {
+      metadata: { attr_ft_source: "facebook", attr_fbclid: "IwAR1abc" }
+    });
+
+    mockStripeCustomerUpdate.mockRejectedValueOnce(new Error("stripe down"));
+    vi.mocked(verifyWebhook).mockReturnValue({
+      id: "evt_attr_fail",
+      type: "checkout.session.completed",
+      data: {
+        object: {
+          metadata: {
+            businessId: "biz_1",
+            tier: "starter",
+            billingPeriod: "monthly",
+            attr_ft_source: "facebook"
+          },
+          customer: "cus_attr",
+          subscription: "sub_attr",
+          customer_details: { email: "owner@example.com" }
+        }
+      }
+    } as never);
+    const failed = await POST(
+      new Request("http://localhost:3000/api/webhooks/stripe", { // pragma: allowlist secret
+        method: "POST",
+        headers: { "stripe-signature": "sig" },
+        body: "{}"
+      })
+    );
+    expect(failed.status).toBe(200);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "checkout activation: attribution customer metadata failed (non-fatal)",
+      expect.objectContaining({ businessId: "biz_1", error: "stripe down" })
+    );
   });
 
   it("records the promotion redemption with what Stripe actually discounted", async () => {

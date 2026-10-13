@@ -20,6 +20,7 @@ import {
 } from "@/lib/vps/provider";
 import { createPendingOwnerEmail } from "@/lib/onboarding/token";
 import { attachProspectWhiteGloveOffersToBusiness } from "@/lib/db/white-glove-offers";
+import type { SignupAttribution } from "@/lib/marketing/signup-attribution";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -180,6 +181,12 @@ export type BusinessRow = {
    * coverage window opens so the next lapse warns again.
    */
   priority_support_nudge_sent_at?: string | null;
+  /**
+   * First-touch and last-touch marketing attribution captured at signup.
+   * Null on rows that predate capture, or when the browser sent no cookie
+   * and no Meta lead matched. Shape: src/lib/marketing/signup-attribution.ts.
+   */
+  signup_attribution?: SignupAttribution | null;
 };
 
 /**
