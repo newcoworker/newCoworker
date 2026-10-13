@@ -116,9 +116,9 @@ describe("homelight-claim-reveal-ladder", () => {
     expect(afterIds[ladderAt + 1]).toBe("bp_wait_minutes");
     expect(ladderAt).toBeLessThan(waitAt);
     expect(waitAt).toBeLessThan(afterIds.indexOf("bp_branch"));
-    // 4 rungs of claim/card/mail/notify (16) + pacing steps (12) + two nested
-    // branches + the never-found text + the report hold + the ladder itself.
-    expect(countSteps(before.steps)).toBe(beforeTotal - removed.length + 33);
+    // 4 rungs of claim/card/mail/save/notify (20) + pacing steps (12) + two
+    // nested branches + the never-found text + the report hold + the ladder.
+    expect(countSteps(before.steps)).toBe(beforeTotal - removed.length + 37);
     const reportWait = byId(before, "bp_wait");
     expect(reportWait.when).toEqual({ var: "cr_report_held", notEquals: "1" });
     expect(byId(before, "cr_hold_report").saveAs).toBe("cr_report_held");
@@ -190,6 +190,12 @@ describe("homelight-claim-reveal-ladder", () => {
       expect(mail.fillOnlyEmpty).toBe(true);
       expect(mail.lookbackMinutes).toBe(MAIL_LOOKBACK_MINUTES);
       expect(mail.noMatchVars).toEqual({ [status]: "missing" });
+      const save = byId(def, `cr${rung}_save`);
+      expect(save.type).toBe("upsert_customer");
+      expect(save.phoneVar).toBe("lead_phone");
+      expect(save.nameVar).toBe("lead_name");
+      expect(save.emailVar).toBe("lead_email");
+      expect(save.when).toEqual({ var: status, equals: "found" });
       expect(notify.type).toBe("notify_lead_owner");
       expect(notify.unownedFallback).toBe("team");
       expect(notify.attachScreenshot).toBe(true);

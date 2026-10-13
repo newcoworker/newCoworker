@@ -27,8 +27,10 @@
  * Each rung, inside the previous rung's arm so a "found" phone stops the
  * rest: sleep 15 min, claim-button retry only while claim_state contains
  * NOT CONFIRMED, contact-card read (fillOnlyEmpty, screenshot) plus a
- * mailbox read (lookback 240), then notify_lead_owner with team fallback
- * and attachScreenshot once that rung's status is found.
+ * mailbox read (lookback 240), then upsert_customer and
+ * notify_lead_owner with team fallback and attachScreenshot once that
+ * rung's status is found. The save is what late_save and late2_save did.
+ * Without it the new phone is never filed, and the owner lookup misses.
  *
  * Gates are notEquals "found". An unset status still enters the rung.
  * equals "missing" would skip a rung whose read never wrote a value.
@@ -232,6 +234,14 @@ function rungSteps(
       fields: mailFields,
       noMatchVars: { [status]: "missing" },
       ...(gate ? { when: { ...gate } } : {})
+    },
+    {
+      id: `cr${rung}_save`,
+      type: "upsert_customer",
+      nameVar: "lead_name",
+      emailVar: "lead_email",
+      phoneVar: "lead_phone",
+      when: { var: status, equals: "found" }
     },
     {
       id: `cr${rung}_notify`,

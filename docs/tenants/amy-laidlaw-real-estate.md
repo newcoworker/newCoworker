@@ -1669,8 +1669,10 @@ late, late2, and late_unclaimed ladders each texted the team on their own
 clock. They are replaced by one branch after unclaimed_notice and before
 bp_wait, with four rungs of 15 minutes: claim retry while the claim is not
 confirmed, contact-card read with a screenshot, mailbox read looking back
-240 minutes, then one notify_lead_owner team text with that screenshot once
-the rung finds a seller phone. A claimed lead spends each of the first
+240 minutes, then one upsert of the contact and one notify_lead_owner team text
+with that screenshot once the rung finds a seller phone. The save is
+what the old late ladders did before they texted, so the new phone is
+filed and the owner lookup can see it. A claimed lead spends each of the first
 three gaps parked on wait_for_reply for claimed_agent_phone, so an agent
 report during the search is kept and bp_wait does not overwrite it. An
 unclaimed lead sleeps those 15 minutes, because a wait on phone "none"
