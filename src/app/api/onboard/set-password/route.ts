@@ -8,6 +8,7 @@ import { LOCALE_COOKIE } from "@/i18n/routing";
 import { resolveUiLocale } from "@/lib/i18n/resolve-locale";
 import { setUserUiLocale } from "@/lib/db/user-preferences";
 import { getBusiness } from "@/lib/db/businesses";
+import { parseStoredAttribution } from "@/lib/marketing/signup-attribution";
 import { resolveBusinessCountry } from "@/lib/plans/business-country";
 import { createEmailVerificationToken } from "@/lib/email/verification-token";
 import { logger } from "@/lib/logger";
@@ -155,6 +156,21 @@ export async function POST(request: Request) {
 
     const db = await createSupabaseServiceClient();
 
+    // Read before createUser so the attribution snapshot can ride
+    // user_metadata. This route must not update an existing user, so the
+    // snapshot has to be on the insert. A read failure must not block
+    // account creation.
+    let bizRow: Awaited<ReturnType<typeof getBusiness>> = null;
+    try {
+      bizRow = await getBusiness(businessId);
+    } catch (readErr) {
+      logger.warn("set-password: business read failed (non-fatal)", {
+        businessId,
+        error: readErr instanceof Error ? readErr.message : String(readErr)
+      });
+    }
+    const signupAttribution = parseStoredAttribution(bizRow?.signup_attribution);
+
     // Pure create-only path. This is the ENTIRE behaviour of this route
     // for the happy case: mint a brand-new auth user with the password
     // the customer just typed and `email_confirm: true` so they can
@@ -167,7 +183,8 @@ export async function POST(request: Request) {
       password: body.password,
       email_confirm: true,
       user_metadata: {
-        business_id: businessId
+        business_id: businessId,
+        ...(signupAttribution ? { signup_attribution: signupAttribution } : {})
       }
     });
 
@@ -220,7 +237,6 @@ export async function POST(request: Request) {
       // language card is the corrective either way.
       let seededSpanishUi = false;
       try {
-        const bizRow = await getBusiness(businessId);
         const mexican =
           bizRow !== null &&
           resolveBusinessCountry({

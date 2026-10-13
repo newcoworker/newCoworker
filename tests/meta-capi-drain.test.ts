@@ -32,6 +32,11 @@ vi.mock("@/lib/meta/capi", () => ({
   sendConversionLeadBody: (...a: unknown[]) => sendConversionLeadBody(...a)
 }));
 
+const systemLogSpy = vi.fn();
+vi.mock("@/lib/db/system-logs", () => ({
+  recordSystemLog: (...a: unknown[]) => systemLogSpy(...a)
+}));
+
 import {
   CAPI_DRAIN_BATCH,
   CAPI_EXPIRE_BATCH,
@@ -43,6 +48,10 @@ import {
   CAPI_UPLOAD_BACKOFF_CAP_MS,
   drainMetaCapiEvents
 } from "@/lib/meta/capi-drain";
+
+const REOPEN_BATCH = 200;
+const SKIP_NO_LEAD = "no meta lead identifiers for this contact";
+const SKIP_NO_HASH = "no hashable email or phone";
 
 const BIZ = "00000000-0000-0000-0000-000000000001";
 const OTHER_BIZ = "00000000-0000-0000-0000-000000000002";
@@ -158,6 +167,7 @@ beforeEach(() => {
   getMetaConnection.mockReset();
   buildConversionLeadBody.mockReset();
   sendConversionLeadBody.mockReset();
+  systemLogSpy.mockReset();
 });
 
 describe("drainMetaCapiEvents", () => {
@@ -228,8 +238,16 @@ describe("drainMetaCapiEvents", () => {
     expect(await drainMetaCapiEvents(expired.db as never)).toMatchObject({
       claimed: 0,
       expired: 4,
-      sent: 0
+      sent: 0,
+      reopened: 0
     });
+    expect(warnSpy).toHaveBeenCalledWith(
+      "meta capi drain: events expired outside Meta's 7-day window",
+      expect.objectContaining({ expired: 4 })
+    );
+    expect(systemLogSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ event: "meta_capi_events_expired", level: "warn" })
+    );
 
     // A null claim payload reads as zero rows, and a non-numeric expire
     // count does not invent expirations.
@@ -376,7 +394,63 @@ describe("drainMetaCapiEvents", () => {
     expectNextAttempt(updates[0].fields, CAPI_READ_BACKOFF_MS, before, after);
   });
 
-  it("skips leads with no Meta-identified submission (phone AND email misses)", async () => {
+  it("reopens historical identifier skips that are still inside the 7-day window", async () => {
+    const before = Date.now();
+    const { db, calls } = makeDb({
+      "meta_capi_events:update": [{ data: null, error: null }],
+      "rpc:expire_stale_meta_capi_events": [{ data: 0, error: null }],
+      "rpc:reopen_skipped_meta_capi_events": [{ data: 5, error: null }],
+      "rpc:claim_meta_capi_events": [{ data: [], error: null }]
+    });
+    const summary = await drainMetaCapiEvents(db as never);
+    const after = Date.now();
+    expect(summary.reopened).toBe(5);
+    const reopen = calls.find((c) => c.name === "reopen_skipped_meta_capi_events");
+    const args = reopen?.args[0] as {
+      p_limit: number;
+      p_last_error: string;
+      p_min_event_time: string;
+    };
+    expect(args.p_limit).toBe(REOPEN_BATCH);
+    expect(args.p_last_error).toBe(SKIP_NO_LEAD);
+    const age = Date.parse(new Date(before).toISOString()) - Date.parse(args.p_min_event_time);
+    expect(age).toBeGreaterThanOrEqual(7 * 24 * 60 * 60 * 1000 - 2000);
+    expect(Date.parse(args.p_min_event_time)).toBeLessThanOrEqual(after);
+    expect(systemLogSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ event: "meta_capi_events_reopened", level: "info" })
+    );
+
+    systemLogSpy.mockClear();
+    const failed = makeDb({
+      "meta_capi_events:update": [{ data: null, error: null }],
+      "rpc:expire_stale_meta_capi_events": [{ data: 0, error: null }],
+      "rpc:reopen_skipped_meta_capi_events": [{ data: null, error: { message: "reopen down" } }],
+      "rpc:claim_meta_capi_events": [{ data: [], error: null }]
+    });
+    expect((await drainMetaCapiEvents(failed.db as never)).reopened).toBe(0);
+    expect(warnSpy).toHaveBeenCalledWith(
+      "meta capi drain: reopen pass failed",
+      expect.objectContaining({ error: "reopen down" })
+    );
+  });
+
+  it("skips a contact that has no hashable phone, email, or lead id", async () => {
+    const { db, updates } = makeDb({
+      ...outboxQueues([outboxRow({ contact_e164: "not-a-phone" })]),
+      contacts: [{ data: { alias_e164s: [""], email: "  ", customer_e164: "" }, error: null }],
+      lead_submissions: [{ data: null, error: null }]
+    });
+    getMetaConnection.mockResolvedValue(READY_CONNECTION);
+    buildConversionLeadBody.mockReturnValue(null);
+    const summary = await drainMetaCapiEvents(db as never);
+    expect(summary.skipped).toBe(1);
+    expect(updates[0].fields.last_error).toBe(SKIP_NO_HASH);
+    expect(buildConversionLeadBody).toHaveBeenCalledWith(
+      expect.objectContaining({ leadgenId: null, email: null, phoneE164: null })
+    );
+  });
+
+  it("sends a hashed email and phone when the lead has no leadgen id", async () => {
     const { db, updates } = makeDb({
       ...outboxQueues([outboxRow()]),
       contacts: [{ data: { alias_e164s: null, email: "jane@x.co" }, error: null }],
@@ -386,10 +460,19 @@ describe("drainMetaCapiEvents", () => {
       ]
     });
     getMetaConnection.mockResolvedValue(READY_CONNECTION);
+    buildConversionLeadBody.mockReturnValue("{}");
+    sendConversionLeadBody.mockResolvedValue({ eventsReceived: 1 });
     const summary = await drainMetaCapiEvents(db as never);
-    expect(summary.skipped).toBe(1);
-    expect(updates[0].fields.status).toBe("skipped");
-    expect(buildConversionLeadBody).not.toHaveBeenCalled();
+    expect(summary).toMatchObject({ sent: 1, skipped: 0 });
+    expect(buildConversionLeadBody).toHaveBeenCalledWith(
+      expect.objectContaining({
+        leadgenId: null,
+        email: "jane@x.co",
+        phoneE164: "+16025551234"
+      })
+    );
+    expect(updates[0].fields.status).toBe("sent");
+    expect(systemLogSpy).not.toHaveBeenCalled();
   });
 
   it("resolves an ALIAS-stored contact number onto the surviving profile's phones", async () => {
@@ -401,7 +484,7 @@ describe("drainMetaCapiEvents", () => {
         {
           data: {
             customer_e164: "+16025551234",
-            alias_e164s: ["+16025550000"],
+            alias_e164s: ["+16025550000", ""],
             email: null
           },
           error: null
@@ -443,6 +526,38 @@ describe("drainMetaCapiEvents", () => {
     buildConversionLeadBody.mockReturnValue("{}");
     sendConversionLeadBody.mockResolvedValue({ eventsReceived: 1 });
     expect((await drainMetaCapiEvents(viaEmail.db as never)).sent).toBe(1);
+    expect(buildConversionLeadBody).toHaveBeenCalledWith(
+      expect.objectContaining({
+        leadgenId: "1993202861289031",
+        email: "jane@x.co",
+        phoneE164: "+16025551234"
+      })
+    );
+
+    // The form email wins over the contact email, and a non-dialable outbox
+    // number falls back to the contact's primary.
+    buildConversionLeadBody.mockClear();
+    const formEmail = makeDb({
+      ...outboxQueues([outboxRow({ contact_e164: "not-a-phone" })]),
+      contacts: [
+        {
+          data: { alias_e164s: [""], email: "other@x.co", customer_e164: "+16025550099" },
+          error: null
+        }
+      ],
+      lead_submissions: [
+        { data: null, error: null },
+        { data: { leadgen_id: "1993202861289031", email: "  Lead@X.co  " }, error: null }
+      ]
+    });
+    expect((await drainMetaCapiEvents(formEmail.db as never)).sent).toBe(1);
+    expect(buildConversionLeadBody).toHaveBeenCalledWith(
+      expect.objectContaining({
+        leadgenId: "1993202861289031",
+        email: "lead@x.co",
+        phoneE164: "+16025550099"
+      })
+    );
 
     // Contact row missing entirely → no aliases, no email → phone miss ends it.
     buildConversionLeadBody.mockReset();
@@ -473,6 +588,10 @@ describe("drainMetaCapiEvents", () => {
     const summary = await drainMetaCapiEvents(db as never);
     expect(summary.skipped).toBe(1);
     expect(updates[0].fields.status).toBe("skipped");
+    expect(updates[0].fields.last_error).toBe(SKIP_NO_HASH);
+    expect(systemLogSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ event: "meta_capi_events_skipped", level: "info" })
+    );
   });
 
   it("defers on identifier-resolution read errors (transient), keeping the row pending", async () => {

@@ -9,6 +9,7 @@ import { Input } from "@/components/ui/Input";
 import { Card } from "@/components/ui/Card";
 import type { AppLocale } from "@/i18n/routing";
 import { buildSignupAuthMetadata } from "@/lib/onboarding/auth-metadata";
+import { signupAttributionAuthData } from "@/lib/marketing/signup-attribution";
 import { PRIVACY_EFFECTIVE_DATE, TERMS_EFFECTIVE_DATE } from "@/lib/legal/versions";
 import { ONBOARD_STORAGE_KEY } from "@/lib/onboarding/storage";
 import { getPasswordRules, getPasswordValidationError } from "@/lib/password";
@@ -116,6 +117,7 @@ function SignupForm() {
       options: {
         data: {
           ...buildSignupAuthMetadata(businessName, onboardingDataWithLatestBusinessName),
+          ...signupAttributionAuthData(document.cookie),
           // Clickwrap stamp: which legal versions the checkbox covered.
           // Corroborates the email-keyed terms_acceptances row below.
           terms_version: TERMS_EFFECTIVE_DATE,

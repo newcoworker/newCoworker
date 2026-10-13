@@ -92,6 +92,7 @@ import {
 } from "@/lib/memory/graph-db";
 import { getAdminPlatformSetting } from "@/lib/admin/platform-settings";
 import { getKgAdminSummary } from "@/lib/memory/kg-events";
+import { SignupSourceCard } from "@/components/admin/SignupSourceCard";
 
 export const dynamic = "force-dynamic";
 
@@ -296,6 +297,8 @@ export default async function BusinessDetailPage({
         initialForwardToE164={telnyxSettings?.forward_to_e164 ?? null}
         compact
       />
+
+      <SignupSourceCard attribution={business.signup_attribution} />
 
       {economics && (
         <Card>

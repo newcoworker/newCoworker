@@ -299,4 +299,107 @@ describe("meta capi drain claim (fairness, readiness, expiry)", () => {
     const sending = (data ?? []).filter((row) => (row as { status: string }).status === "sending");
     expect(sending).toHaveLength(ids.length);
   });
+
+  it("reopens only in-window skips that carry the historical identifier error", async () => {
+    const id = await business("CAPI reopen");
+    const freshKey = `fresh-${randomUUID()}`;
+    const secondKey = `second-${randomUUID()}`;
+    const staleKey = `stale-${randomUUID()}`;
+    const otherKey = `other-${randomUUID()}`;
+    const historical = "no meta lead identifiers for this contact";
+    const { error } = await db.from("meta_capi_events").insert([
+      {
+        business_id: id,
+        contact_e164: "+16025550100",
+        event_name: "New Lead",
+        event_time: at(-2 * 24 * 60 * 60_000),
+        dedupe_key: freshKey,
+        created_at: at(-2 * 24 * 60 * 60_000),
+        status: "skipped",
+        last_error: historical
+      },
+      {
+        business_id: id,
+        contact_e164: "+16025550100",
+        event_name: "Contacted",
+        event_time: at(-3 * 24 * 60 * 60_000),
+        dedupe_key: secondKey,
+        created_at: at(-3 * 24 * 60 * 60_000),
+        status: "skipped",
+        last_error: historical
+      },
+      {
+        business_id: id,
+        contact_e164: "+16025550100",
+        event_name: "New Lead",
+        event_time: at(-8 * 24 * 60 * 60_000),
+        dedupe_key: staleKey,
+        created_at: at(-8 * 24 * 60 * 60_000),
+        status: "skipped",
+        last_error: historical
+      },
+      {
+        business_id: id,
+        contact_e164: "+16025550100",
+        event_name: "New Lead",
+        event_time: at(-60_000),
+        dedupe_key: otherKey,
+        created_at: at(-60_000),
+        status: "skipped",
+        last_error: "no hashable email or phone"
+      }
+    ]);
+    if (error) throw new Error(`seed skipped: ${error.message}`);
+
+    const { data: count, error: rpcErr } = await db.rpc("reopen_skipped_meta_capi_events", {
+      p_min_event_time: MIN.toISOString(),
+      p_last_error: historical,
+      p_limit: 1
+    });
+    if (rpcErr) throw new Error(`reopen: ${rpcErr.message}`);
+    expect(count).toBe(1);
+
+    // A zero limit is clamped to 1, so the remaining in-window row still moves.
+    const { data: clamped, error: clampErr } = await db.rpc("reopen_skipped_meta_capi_events", {
+      p_min_event_time: MIN.toISOString(),
+      p_last_error: historical,
+      p_limit: 0
+    });
+    if (clampErr) throw new Error(`reopen clamp: ${clampErr.message}`);
+    expect(clamped).toBe(1);
+
+    const { data: rows, error: readErr } = await db
+      .from("meta_capi_events")
+      .select("dedupe_key, status, last_error, next_attempt_at, claimed_at")
+      .eq("business_id", id);
+    if (readErr) throw new Error(`read: ${readErr.message}`);
+    const byKey = new Map(
+      (rows ?? []).map((row) => [
+        (row as { dedupe_key: string }).dedupe_key,
+        row as {
+          status: string;
+          last_error: string | null;
+          next_attempt_at: string | null;
+          claimed_at: string | null;
+        }
+      ])
+    );
+    expect(byKey.get(freshKey)?.status).toBe("pending");
+    expect(byKey.get(secondKey)?.status).toBe("pending");
+    expect(byKey.get(freshKey)?.last_error).toBeNull();
+    expect(byKey.get(freshKey)?.claimed_at).toBeNull();
+    expect(byKey.get(freshKey)?.next_attempt_at).toBeTruthy();
+    expect(byKey.get(staleKey)?.status).toBe("skipped");
+    expect(byKey.get(staleKey)?.last_error).toBe(historical);
+    expect(byKey.get(otherKey)?.status).toBe("skipped");
+    expect(byKey.get(otherKey)?.last_error).toBe("no hashable email or phone");
+
+    const { data: again, error: againErr } = await db.rpc("reopen_skipped_meta_capi_events", {
+      p_min_event_time: MIN.toISOString(),
+      p_last_error: historical,
+      p_limit: 10000
+    });
+    if (againErr) throw new Error(`reopen again: ${againErr.message}`);
+    expect(again).toBe(0);
+  });
 });
