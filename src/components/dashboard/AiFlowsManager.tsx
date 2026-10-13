@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { isSelectableCalendarAccount } from "@/lib/ai-flows/calendar-account-select";
 import Link from "next/link";
 import { Card } from "@/components/ui/Card";
 import { Plus, Trash2, ArrowUp, ArrowDown, Sparkles, Pencil, Copy } from "lucide-react";
@@ -107,6 +108,9 @@ const EMAIL_CONNECTION_KEYS = ["google-mail", "gmail", "google", "outlook"];
 
 /** A connected owner mailbox the editor can offer as an email "From". */
 export type EmailConnectionOption = { id: string; label: string };
+
+/** A calendar-capable connected account the calendar trigger can watch. */
+export type CalendarAccountOption = { id: string; label: string };
 
 /** A team member with an email, offered in the cc/bcc "Add employee" picker. */
 export type EmployeeEmailOption = { name: string; email: string };
@@ -225,6 +229,10 @@ type EditorState = {
   calendarLeadMinutes: number;
   /** Calendar trigger (event_end): minutes after the ACTUAL end to run (0 = right away). */
   calendarFollowMinutes: number;
+  /** Calendar trigger: workspace connection row id, "" = the automatic account. */
+  calendarConnectionId: string;
+  /** Calendar trigger: one run per guest instead of one run per event. */
+  calendarPerGuest: boolean;
   /** Voice trigger: the E.164 caller id that fires inbound routing. */
   voiceFromE164: string;
   /** Voice trigger: a saved person whose live number matches the caller instead. */
@@ -291,6 +299,8 @@ function emptyEditor(): EditorState {
     calendarOn: "event_created",
     calendarLeadMinutes: 30,
     calendarFollowMinutes: 0,
+    calendarConnectionId: "",
+    calendarPerGuest: false,
     voiceFromE164: "",
     voiceFromRef: null,
     voiceDirection: "inbound",
@@ -345,6 +355,8 @@ function triggerToEditorFields(trigger: FlowTrigger): Pick<
   | "calendarOn"
   | "calendarLeadMinutes"
   | "calendarFollowMinutes"
+  | "calendarConnectionId"
+  | "calendarPerGuest"
   | "voiceFromE164"
   | "voiceFromRef"
   | "voiceDirection"
@@ -368,6 +380,8 @@ function triggerToEditorFields(trigger: FlowTrigger): Pick<
     calendarOn: "event_created" as const,
     calendarLeadMinutes: 30,
     calendarFollowMinutes: 0,
+    calendarConnectionId: "",
+    calendarPerGuest: false,
     voiceFromE164: "",
     voiceFromRef: null as PickerRef | null,
     voiceDirection: "inbound" as const,
@@ -431,7 +445,9 @@ function triggerToEditorFields(trigger: FlowTrigger): Pick<
         calendarSource: trigger.calendar ?? "both",
         calendarOn: trigger.on,
         calendarLeadMinutes: trigger.leadMinutes ?? 30,
-        calendarFollowMinutes: trigger.followMinutes ?? 0
+        calendarFollowMinutes: trigger.followMinutes ?? 0,
+        calendarConnectionId: trigger.connectionId ?? "",
+        calendarPerGuest: trigger.perGuest === true
       };
     case "voice": {
       const scheduled =
@@ -795,6 +811,8 @@ function editorTrigger(s: EditorState): FlowTrigger {
         ...(s.calendarOn === "event_end" && s.calendarFollowMinutes > 0
           ? { followMinutes: s.calendarFollowMinutes }
           : {}),
+        ...(s.calendarConnectionId ? { connectionId: s.calendarConnectionId } : {}),
+        ...(s.calendarPerGuest ? { perGuest: true as const } : {}),
         conditions: sanitizeConditions(s.conditions)
       };
     case "voice":
@@ -1133,6 +1151,7 @@ export function AiFlowsManager({
   // Best-effort salvage notes from the last AI generate (shown until the next).
   const [aiWarnings, setAiWarnings] = useState<string[]>([]);
   const [emailConns, setEmailConns] = useState<EmailConnectionOption[]>([]);
+  const [calendarAccounts, setCalendarAccounts] = useState<CalendarAccountOption[]>([]);
   const [employees, setEmployees] = useState<EmployeeEmailOption[]>([]);
   // Saved-person options for the dynamic-number pickers (live-resolved refs).
   const [rosterPeople, setRosterPeople] = useState<PickerPerson[]>([]);
@@ -1236,9 +1255,35 @@ export function AiFlowsManager({
             providerConfigKey: string;
             connectionId: string;
             metadata?: Record<string, unknown>;
+            oauthScope?: string | null;
+            transport?: string | null;
           }>;
         };
         if (cancelled || !json.ok || !json.data) return;
+        setCalendarAccounts(
+          json.data
+            .filter((c) =>
+              isSelectableCalendarAccount({
+                provider_config_key: c.providerConfigKey,
+                oauth_scope: c.oauthScope ?? null,
+                is_active: true,
+                transport: c.transport ?? null
+              })
+            )
+            .map((c) => {
+              const m = c.metadata ?? {};
+              const email =
+                (typeof m.provider_account_email === "string" && m.provider_account_email) ||
+                (typeof m.email === "string" && m.email) ||
+                (typeof m.provider_account_display_name === "string" &&
+                  m.provider_account_display_name) ||
+                "";
+              return {
+                id: c.id,
+                label: email ? `${c.providerConfigKey}: ${email}` : c.providerConfigKey
+              };
+            })
+        );
         setEmailConns(
           json.data
             .filter((c) => EMAIL_CONNECTION_KEYS.includes(c.providerConfigKey))
@@ -2312,6 +2357,33 @@ export function AiFlowsManager({
           {editor.channel === "calendar" && (
             <div className="space-y-2">
               <div>
+                <label className={labelClass}>Calendar account</label>
+                <select
+                  className={inputClass}
+                  value={editor.calendarConnectionId}
+                  onChange={(ev) =>
+                    setEditor({ ...editor, calendarConnectionId: ev.target.value })
+                  }
+                >
+                  <option value="">Your connected calendar (automatic)</option>
+                  {calendarAccounts.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.label}
+                    </option>
+                  ))}
+                  {editor.calendarConnectionId &&
+                    !calendarAccounts.some((c) => c.id === editor.calendarConnectionId) && (
+                      <option value={editor.calendarConnectionId}>
+                        Connected calendar (disconnected?)
+                      </option>
+                    )}
+                </select>
+                <p className="mt-1 text-[11px] text-parchment/40">
+                  Automatic watches the account bookings go to. Pick a connected Google or
+                  Microsoft account to watch only that one.
+                </p>
+              </div>
+              <div>
                 <label className={labelClass}>Run when</label>
                 <select
                   className={inputClass}
@@ -2398,11 +2470,25 @@ export function AiFlowsManager({
                   <option value="shared">The shared NewCoworker calendar</option>
                 </select>
               </div>
+              <label className="flex items-start gap-2 text-xs text-parchment/80">
+                <input
+                  type="checkbox"
+                  className="mt-0.5"
+                  checked={editor.calendarPerGuest}
+                  onChange={(ev) => setEditor({ ...editor, calendarPerGuest: ev.target.checked })}
+                />
+                <span>
+                  Run once for each guest. Each guest who is not the organizer and not one of
+                  your connected accounts gets their own run, with guest_email, guest_name, and
+                  guest_phone. guest_phone is the contact&apos;s phone, or none when there is no
+                  dialable number, so a later step can text when it is not none and email the
+                  guest when it is none.
+                </span>
+              </label>
               <p className="text-[11px] text-parchment/40">
-                Uses the calendar account connected under Settings → Integrations (the same one
-                bookings go to). The shared NewCoworker calendar is where your AI coworker books
-                appointments; it&apos;s created with the first booking. Conditions below match the
-                event&apos;s title, description, location, and attendees.
+                The shared team calendar is where your AI coworker books appointments;
+                it&apos;s created with the first booking. Conditions below match the event&apos;s
+                title, description, location, and attendees.
               </p>
             </div>
           )}

@@ -72,7 +72,9 @@ export async function POST(request: Request) {
       return errorResponse("VALIDATION_ERROR", "empty event body");
     }
 
-    const result = await processVagaroWebhookEvent(businessId, event);
+    const result = await processVagaroWebhookEvent(businessId, event, {
+      accountId: conn.id
+    });
     return successResponse(result);
   } catch (err) {
     logger.warn("vagaro webhook failed", {

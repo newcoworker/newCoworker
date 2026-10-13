@@ -114,20 +114,28 @@ export type WebhookTrigger = {
 };
 
 /**
- * Calendar-event trigger: the app polls the business's connected calendar
- * (resolved Google-first like the calendar tools, so no connectionId here)
- * via /api/internal/aiflow-calendar-poll, kicked each worker tick. Fires when
- * an event is created (`on: "event_created"`) or `leadMinutes` before an
- * event's start (`on: "event_start"`). `calendar` scopes which calendar(s)
- * are watched: the account's primary, the shared NewCoworker calendar, or
- * both (default). Trigger scope: windowText = title + description + location
- * + attendees, from = organizer email. Exactly-once per event (or per
- * occurrence in event_start mode) via ai_flow_runs.dedupe_key.
+ * Calendar-event trigger: the app polls a connected calendar via
+ * /api/internal/aiflow-calendar-poll, kicked each worker tick. Fires when an
+ * event is created (`on: "event_created"`) or `leadMinutes` before an event's
+ * start (`on: "event_start"`). `calendar` scopes which calendar(s) are
+ * watched: the account's primary, the shared team calendar, or both
+ * (default). `connectionId` pins one workspace account; omitted keeps the
+ * automatic resolver. `perGuest` enqueues one run per guest. Trigger scope:
+ * windowText = title + description + location + attendees, from = organizer
+ * email, plus guest_email / guest_name / guest_phone on a per-guest run.
+ * Exactly-once per event (or per guest, or per occurrence in event_start
+ * mode) via ai_flow_runs.dedupe_key.
  */
 export type CalendarTrigger = {
   channel: "calendar";
   /** Which calendar(s) to watch. Default "both". */
   calendar?: "primary" | "shared" | "both";
+  /**
+   * Workspace connection row id to watch. Omitted: the automatic account.
+   */
+  connectionId?: string;
+  /** One run per guest. Omitted / false: one run per event. */
+  perGuest?: boolean;
   /** event_canceled fires when a watched event is cancelled/deleted. */
   on: "event_created" | "event_start" | "event_end" | "event_canceled";
   /** event_start only: run this many minutes before the event starts. */

@@ -38,6 +38,13 @@ vi.mock("@/lib/connections/reauth", async (importOriginal) => {
 vi.mock("@/lib/db/calendly-connections", () => ({
   calendlyCalendarPauseState: vi.fn(async () => ({ pausedCopy: null, needingReauth: [] }))
 }));
+vi.mock("@/lib/ai-flows/calendar-account", () => ({
+  resolvePinnedCalendarAccount: vi.fn(),
+  listBusinessAccountEmails: vi.fn(async () => [])
+}));
+vi.mock("@/lib/db/contact-emails", () => ({
+  findContactsByEmails: vi.fn(async () => new Map())
+}));
 
 import {
   CALENDAR_CREATED_LOOKBACK_MINUTES,
@@ -56,6 +63,7 @@ import {
   graphTimeIso,
   normalizeGoogleEvent,
   normalizeGraphEvent,
+  partitionCalendarFlows,
   pollCalendarTriggers,
   shouldRunCalendarPoll,
   stampCalendarPollTick,
@@ -83,8 +91,23 @@ import {
   stampConnectionHealthy
 } from "@/lib/connections/reauth";
 import { calendlyCalendarPauseState } from "@/lib/db/calendly-connections";
+import {
+  listBusinessAccountEmails,
+  resolvePinnedCalendarAccount
+} from "@/lib/ai-flows/calendar-account";
+import { findContactsByEmails } from "@/lib/db/contact-emails";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
+const PINNED_ROW = "33333333-3333-4333-8333-333333333333";
+
+function resetGuestAccountMocks() {
+  vi.mocked(resolvePinnedCalendarAccount).mockReset();
+  vi.mocked(resolvePinnedCalendarAccount).mockResolvedValue(null);
+  vi.mocked(listBusinessAccountEmails).mockReset();
+  vi.mocked(listBusinessAccountEmails).mockResolvedValue([]);
+  vi.mocked(findContactsByEmails).mockReset();
+  vi.mocked(findContactsByEmails).mockResolvedValue(new Map());
+}
 const CALENDAR_POLL_PAUSED_REAUTH_EVENT = "ai_flow_calendar_poll_paused_reauth";
 
 const googleConn = {
@@ -447,6 +470,7 @@ describe("normalizeGraphEvent", () => {
 describe("pollCalendarTriggers", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    resetGuestAccountMocks();
     vi.mocked(resolveCalendarConnection).mockResolvedValue(googleConn);
     vi.mocked(getSharedCalendar).mockResolvedValue(null);
     vi.mocked(enqueueAiFlowRun).mockResolvedValue({ id: "run-1" } as never);
@@ -957,7 +981,7 @@ describe("pollCalendarTriggers", () => {
       Date.now(),
       undefined
     );
-    expect(ok).toBe(false);
+    expect(ok).toBe(0);
     expect(enqueueAiFlowRun).not.toHaveBeenCalled();
   });
 
@@ -2056,9 +2080,333 @@ describe("pollCalendarTriggers", () => {
   });
 });
 
+describe("calendar account pin and per-guest fan-out", () => {
+  const pinnedProvider = {
+    provider: "google" as const,
+    providerConfigKey: "google-calendar",
+    connectionId: "provider-conn-pinned"
+  };
+  const dueEvent = () => ({
+    id: "EV1",
+    title: "Session",
+    createdIso: isoIn(-1),
+    calendar: "primary" as const,
+    organizerEmail: "brett@t3body.com",
+    attendees: [
+      "Brett <brett@t3body.com>",
+      "Pat Guest <pat@guest.co>",
+      "No Phone <nophone@guest.co>"
+    ]
+  });
+  const baseFlow = (overrides: Record<string, unknown> = {}) => ({
+    key: "f1:0",
+    id: "f1",
+    business_id: BIZ,
+    sources: ["primary" as const],
+    on: "event_created" as const,
+    leadMinutes: 0,
+    followMinutes: 0,
+    conditions: [] as [],
+    ...overrides
+  });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    resetGuestAccountMocks();
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(googleConn);
+    vi.mocked(getSharedCalendar).mockResolvedValue(null);
+    vi.mocked(enqueueAiFlowRun).mockResolvedValue({ id: "run-1" } as never);
+    vi.mocked(calendlyCalendarPauseState).mockResolvedValue({
+      pausedCopy: null,
+      needingReauth: []
+    });
+  });
+
+  it("partitions unpinned flows ahead of each pinned account", () => {
+    const buckets = partitionCalendarFlows([
+      baseFlow({ id: "u", connectionId: undefined }) as never,
+      baseFlow({ id: "a", connectionId: PINNED_ROW }) as never,
+      baseFlow({ id: "b", connectionId: PINNED_ROW }) as never,
+      baseFlow({ id: "c", connectionId: "44444444-4444-4444-8444-444444444444" }) as never
+    ]);
+    expect(buckets.map((b) => b.connectionId)).toEqual([
+      null,
+      PINNED_ROW,
+      "44444444-4444-4444-8444-444444444444"
+    ]);
+    expect(buckets[1].flows.map((f) => f.id)).toEqual(["a", "b"]);
+  });
+
+  it("does not fire a pinned flow when the caller names no account", async () => {
+    const n = await tryEnqueueCalendarRun(
+      dbWith([]),
+      BIZ,
+      baseFlow({ connectionId: PINNED_ROW }) as never,
+      dueEvent(),
+      Date.now(),
+      undefined
+    );
+    expect(n).toBe(0);
+    expect(enqueueAiFlowRun).not.toHaveBeenCalled();
+  });
+
+  it("fires a pinned flow when the poll already scoped the account", async () => {
+    const n = await tryEnqueueCalendarRun(
+      dbWith([]),
+      BIZ,
+      baseFlow({ connectionId: PINNED_ROW }) as never,
+      dueEvent(),
+      Date.now(),
+      undefined,
+      { accountId: null }
+    );
+    expect(n).toBe(1);
+  });
+
+  it("fires a pinned flow only for the matching push account", async () => {
+    const flow = baseFlow({ connectionId: PINNED_ROW }) as never;
+    const match = await tryEnqueueCalendarRun(dbWith([]), BIZ, flow, dueEvent(), Date.now(), undefined, {
+      accountId: PINNED_ROW
+    });
+    const other = await tryEnqueueCalendarRun(dbWith([]), BIZ, flow, dueEvent(), Date.now(), undefined, {
+      accountId: "99999999-9999-4999-8999-999999999999"
+    });
+    expect(match).toBe(1);
+    expect(other).toBe(0);
+    expect(enqueueAiFlowRun).toHaveBeenCalledTimes(1);
+  });
+
+  it("enqueues one run per guest and skips a duplicate dedupe", async () => {
+    vi.mocked(findContactsByEmails).mockResolvedValue(
+      new Map([["pat@guest.co", { customerE164: "+15555550991", displayName: "Pat Guest" }]])
+    );
+    vi.mocked(enqueueAiFlowRun)
+      .mockResolvedValueOnce(null as never)
+      .mockResolvedValueOnce({ id: "run-2" } as never);
+    const n = await tryEnqueueCalendarRun(
+      dbWith([]),
+      BIZ,
+      baseFlow({ perGuest: true }) as never,
+      dueEvent(),
+      Date.now(),
+      undefined,
+      { accountId: null, ownEmails: ["brett@t3body.com"] }
+    );
+    expect(n).toBe(1);
+    expect(findContactsByEmails).toHaveBeenCalledWith(BIZ, ["pat@guest.co", "nophone@guest.co"]);
+    expect(enqueueAiFlowRun).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        dedupeKey: "cal:EV1:guest:nophone@guest.co",
+        vars: { guest_email: "nophone@guest.co", guest_name: "No Phone", guest_phone: "none" }
+      }),
+      expect.anything()
+    );
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "ai_flow_run_enqueued_calendar",
+        payload: expect.objectContaining({ guest_email: "nophone@guest.co" })
+      })
+    );
+  });
+
+  it("logs and enqueues nothing when every attendee is excluded", async () => {
+    const n = await tryEnqueueCalendarRun(
+      dbWith([]),
+      BIZ,
+      baseFlow({ perGuest: true }) as never,
+      { ...dueEvent(), attendees: ["Brett <brett@t3body.com>"] },
+      Date.now(),
+      undefined
+    );
+    expect(n).toBe(0);
+    expect(findContactsByEmails).not.toHaveBeenCalled();
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({ event: "ai_flow_calendar_no_guests" })
+    );
+  });
+
+  it("caps guest fan-out at 25 and logs the overflow", async () => {
+    const attendees = Array.from({ length: 26 }, (_, i) => `guest${i}@guest.co`);
+    const n = await tryEnqueueCalendarRun(
+      dbWith([]),
+      BIZ,
+      baseFlow({ perGuest: true }) as never,
+      { ...dueEvent(), attendees },
+      Date.now(),
+      undefined,
+      { ownEmails: [] }
+    );
+    expect(n).toBe(25);
+    expect(enqueueAiFlowRun).toHaveBeenCalledTimes(25);
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "ai_flow_calendar_guest_cap",
+        payload: expect.objectContaining({ guests: 26, enqueued_cap: 25 })
+      })
+    );
+  });
+
+  it("polls a pinned account with that provider connection and not the automatic one", async () => {
+    vi.mocked(resolvePinnedCalendarAccount).mockResolvedValue(pinnedProvider);
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({
+      data: { items: [{ id: "ev1", summary: "Session", created: isoIn(-2) }] }
+    } as never);
+    const res = await pollCalendarTriggers(
+      dbWith([
+        flowRow("f1", createdTrigger({ connectionId: PINNED_ROW })),
+        flowRow("f2", createdTrigger({ connectionId: PINNED_ROW }))
+      ])
+    );
+    expect(res.enqueued).toBe(2);
+    expect(resolveCalendarConnection).not.toHaveBeenCalled();
+    expect(resolvePinnedCalendarAccount).toHaveBeenCalledWith(BIZ, PINNED_ROW);
+    expect(workspaceProxyForBusiness).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(workspaceProxyForBusiness).mock.calls[0][1]).toEqual({
+      connectionId: "provider-conn-pinned",
+      providerConfigKey: "google-calendar"
+    });
+  });
+
+  it("fails a dead pin closed without falling through to another account", async () => {
+    vi.mocked(resolvePinnedCalendarAccount).mockResolvedValue(null);
+    await pollCalendarTriggers(dbWith([flowRow("f1", createdTrigger({ connectionId: PINNED_ROW }))]));
+    expect(resolveCalendarConnection).not.toHaveBeenCalled();
+    expect(workspaceProxyForBusiness).not.toHaveBeenCalled();
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "ai_flow_calendar_poll_failed",
+        message: expect.stringContaining("calendar_not_connected")
+      })
+    );
+  });
+
+  it("treats a non-string or empty connectionId as the automatic account", async () => {
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: { items: [] } } as never);
+    await pollCalendarTriggers(
+      dbWith([
+        flowRow("f-num", createdTrigger({ connectionId: 12 })),
+        flowRow("f-empty", createdTrigger({ connectionId: "" }))
+      ])
+    );
+    expect(resolveCalendarConnection).toHaveBeenCalledTimes(1);
+    expect(resolvePinnedCalendarAccount).not.toHaveBeenCalled();
+  });
+
+  it("polls an unpinned flow and a pinned flow as separate accounts", async () => {
+    vi.mocked(resolvePinnedCalendarAccount).mockResolvedValue(pinnedProvider);
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({
+      data: { items: [{ id: "ev1", summary: "Session", created: isoIn(-2) }] }
+    } as never);
+    const res = await pollCalendarTriggers(
+      dbWith([
+        flowRow("f-auto", createdTrigger()),
+        flowRow("f-pin", createdTrigger({ connectionId: PINNED_ROW }))
+      ])
+    );
+    expect(res.businesses).toBe(1);
+    expect(res.enqueued).toBe(2);
+    expect(resolveCalendarConnection).toHaveBeenCalledTimes(1);
+    const links = vi.mocked(workspaceProxyForBusiness).mock.calls.map((c) => c[1].connectionId);
+    expect(links).toEqual(["nango-conn-1", "provider-conn-pinned"]);
+  });
+
+  it("drops the shared calendar when it is hosted on a different account", async () => {
+    vi.mocked(resolvePinnedCalendarAccount).mockResolvedValue(pinnedProvider);
+    vi.mocked(getSharedCalendar).mockResolvedValue({
+      calendarId: "shared-cal",
+      conn: { ...googleConn, connectionId: "other-host" }
+    } as never);
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: { items: [] } } as never);
+    await pollCalendarTriggers(
+      dbWith([flowRow("f1", createdTrigger({ connectionId: PINNED_ROW, calendar: "both" }))])
+    );
+    expect(workspaceProxyForBusiness).toHaveBeenCalledTimes(1);
+    expect(String(vi.mocked(workspaceProxyForBusiness).mock.calls[0][2].endpoint)).toContain(
+      "/calendars/primary/"
+    );
+  });
+
+  it("drops the shared calendar when the provider key differs", async () => {
+    vi.mocked(resolvePinnedCalendarAccount).mockResolvedValue(pinnedProvider);
+    vi.mocked(getSharedCalendar).mockResolvedValue({
+      calendarId: "shared-cal",
+      conn: {
+        provider: "microsoft",
+        providerConfigKey: "outlook-calendar",
+        connectionId: "provider-conn-pinned"
+      }
+    } as never);
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: { items: [] } } as never);
+    await pollCalendarTriggers(
+      dbWith([flowRow("f1", createdTrigger({ connectionId: PINNED_ROW, calendar: "both" }))])
+    );
+    expect(workspaceProxyForBusiness).toHaveBeenCalledTimes(1);
+  });
+
+  it("reads the shared calendar when it is hosted on the pinned account", async () => {
+    vi.mocked(resolvePinnedCalendarAccount).mockResolvedValue(pinnedProvider);
+    vi.mocked(getSharedCalendar).mockResolvedValue({
+      calendarId: "shared-cal",
+      conn: pinnedProvider
+    } as never);
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: { items: [] } } as never);
+    await pollCalendarTriggers(
+      dbWith([flowRow("f1", createdTrigger({ connectionId: PINNED_ROW, calendar: "both" }))])
+    );
+    expect(workspaceProxyForBusiness).toHaveBeenCalledTimes(2);
+    const endpoints = vi.mocked(workspaceProxyForBusiness).mock.calls.map((c) =>
+      String(c[2].endpoint)
+    );
+    expect(endpoints.some((e) => e.includes("/calendars/primary/"))).toBe(true);
+    expect(endpoints.some((e) => e.includes("shared-cal"))).toBe(true);
+  });
+
+  it("loads own account emails and resolves guest phones during a poll", async () => {
+    vi.mocked(listBusinessAccountEmails).mockResolvedValue(["brett@t3body.com"]);
+    vi.mocked(findContactsByEmails).mockResolvedValue(
+      new Map([["pat@guest.co", { customerE164: "+15555550991", displayName: "Pat Guest" }]])
+    );
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({
+      data: {
+        items: [
+          {
+            id: "ev1",
+            summary: "Session",
+            created: isoIn(-2),
+            organizer: { email: "brett@t3body.com" },
+            attendees: [
+              { email: "brett@t3body.com", displayName: "Brett" },
+              { email: "pat@guest.co", displayName: "Pat" },
+              { email: "nophone@guest.co", displayName: "No Phone" }
+            ]
+          }
+        ]
+      }
+    } as never);
+    const res = await pollCalendarTriggers(
+      dbWith([flowRow("f1", createdTrigger({ perGuest: true }))])
+    );
+    expect(res.enqueued).toBe(2);
+    expect(listBusinessAccountEmails).toHaveBeenCalledWith(BIZ);
+    expect(enqueueAiFlowRun).toHaveBeenCalledWith(
+      expect.objectContaining({
+        dedupeKey: "cal:ev1:guest:pat@guest.co",
+        vars: {
+          guest_email: "pat@guest.co",
+          guest_name: "Pat Guest",
+          guest_phone: "+15555550991"
+        }
+      }),
+      expect.anything()
+    );
+  });
+});
+
 describe("poll failure escalation + owner alert", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    resetGuestAccountMocks();
     vi.mocked(resolveCalendarConnection).mockResolvedValue(googleConn);
     vi.mocked(getSharedCalendar).mockResolvedValue(null);
     vi.mocked(enqueueAiFlowRun).mockResolvedValue(null as never);
@@ -2239,6 +2587,7 @@ describe("poll failure escalation + owner alert", () => {
 describe("poll cadence gate (inside pollCalendarTriggers)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    resetGuestAccountMocks();
     vi.mocked(resolveCalendarConnection).mockResolvedValue(googleConn);
     vi.mocked(getSharedCalendar).mockResolvedValue(null);
     vi.mocked(enqueueAiFlowRun).mockResolvedValue(null as never);
@@ -2373,6 +2722,7 @@ describe("fireCalendarTriggersForPushedEvent", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    resetGuestAccountMocks();
     vi.mocked(enqueueAiFlowRun).mockResolvedValue({ id: "run-1" } as never);
   });
 
@@ -2530,5 +2880,73 @@ describe("fireCalendarTriggersForPushedEvent", () => {
       "later page"
     );
     errSpy.mockRestore();
+  });
+
+  it("does not fire a pinned flow from a push that names no account", async () => {
+    const enqueued = await fireCalendarTriggersForPushedEvent(
+      pushedDb([flowRow("f1", createdTrigger({ connectionId: PINNED_ROW }))]),
+      BIZ,
+      { id: "APPT1", title: "t", createdIso: isoIn(-1), cancelled: false, calendar: "primary" },
+      Date.now()
+    );
+    expect(enqueued).toBe(0);
+    expect(enqueueAiFlowRun).not.toHaveBeenCalled();
+  });
+
+  it("fires a pinned flow when the push names that account", async () => {
+    const enqueued = await fireCalendarTriggersForPushedEvent(
+      pushedDb([flowRow("f1", createdTrigger({ connectionId: PINNED_ROW }))]),
+      BIZ,
+      { id: "APPT1", title: "t", createdIso: isoIn(-1), cancelled: false, calendar: "primary" },
+      Date.now(),
+      PINNED_ROW
+    );
+    expect(enqueued).toBe(1);
+  });
+
+  it("skips a pinned flow when the push names a different account", async () => {
+    const enqueued = await fireCalendarTriggersForPushedEvent(
+      pushedDb([flowRow("f1", createdTrigger({ connectionId: PINNED_ROW }))]),
+      BIZ,
+      { id: "APPT1", title: "t", createdIso: isoIn(-1), cancelled: false, calendar: "primary" },
+      Date.now(),
+      "99999999-9999-4999-8999-999999999999"
+    );
+    expect(enqueued).toBe(0);
+    expect(enqueueAiFlowRun).not.toHaveBeenCalled();
+  });
+
+  it("resolves guest phones on a per-guest push", async () => {
+    vi.mocked(listBusinessAccountEmails).mockResolvedValue(["brett@t3body.com"]);
+    vi.mocked(findContactsByEmails).mockResolvedValue(
+      new Map([["pat@guest.co", { customerE164: "+15555550991", displayName: "Pat Guest" }]])
+    );
+    const enqueued = await fireCalendarTriggersForPushedEvent(
+      pushedDb([flowRow("f1", createdTrigger({ perGuest: true, connectionId: PINNED_ROW }))]),
+      BIZ,
+      {
+        id: "APPT1",
+        title: "Session",
+        createdIso: isoIn(-1),
+        cancelled: false,
+        calendar: "primary",
+        organizerEmail: "brett@t3body.com",
+        attendees: ["Brett <brett@t3body.com>", "Pat <pat@guest.co>"]
+      },
+      Date.now(),
+      PINNED_ROW
+    );
+    expect(enqueued).toBe(1);
+    expect(listBusinessAccountEmails).toHaveBeenCalledWith(BIZ);
+    expect(enqueueAiFlowRun).toHaveBeenCalledWith(
+      expect.objectContaining({
+        vars: {
+          guest_email: "pat@guest.co",
+          guest_name: "Pat Guest",
+          guest_phone: "+15555550991"
+        }
+      }),
+      expect.anything()
+    );
   });
 });

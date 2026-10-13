@@ -17,6 +17,7 @@ import {
   filterRosterByAvailability,
   firstUrlInText,
   lastUrlInText,
+  seedCalendarGuestVars,
   hasUnresolvedPlaceholders,
   htmlToText,
   flowTriggers,
@@ -1834,5 +1835,21 @@ describe("buildNowScope", () => {
     expect(buildNowScope(ms).today.iso).toBe("2026-06-17");
     expect(buildNowScope(ms, null).today.iso).toBe("2026-06-17");
     expect(buildNowScope(ms, "   ").today.iso).toBe("2026-06-17");
+  });
+});
+
+describe("seedCalendarGuestVars", () => {
+  it("seeds none and empty strings only when the guest vars are missing", () => {
+    const fresh: Record<string, unknown> = {};
+    seedCalendarGuestVars(fresh);
+    expect(fresh).toEqual({ guest_phone: "none", guest_email: "", guest_name: "" });
+
+    const kept = { guest_phone: "+15555550991", guest_email: "a@b.co", guest_name: "Ada" };
+    seedCalendarGuestVars(kept);
+    expect(kept).toEqual({
+      guest_phone: "+15555550991",
+      guest_email: "a@b.co",
+      guest_name: "Ada"
+    });
   });
 });

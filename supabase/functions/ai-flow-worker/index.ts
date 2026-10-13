@@ -111,6 +111,7 @@ import {
   isE164,
   isExecutableDefinition,
   localClock,
+  seedCalendarGuestVars,
   normalizeMxToE164,
   normalizeNanpToE164,
   parseExtractionJson,
@@ -791,6 +792,10 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   if (scope.vars.claimed_agent_eta_minutes === undefined) {
     scope.vars.claimed_agent_eta_minutes = "0";
   }
+  // Same rule for a calendar guest: "none" / "" until a per-guest enqueue
+  // wrote this run's attendee, so a phone-vs-email branch stays closed on
+  // every other run and a resume keeps the guest already stored.
+  seedCalendarGuestVars(scope.vars);
   // Engine-provided {{vars.group_lead_phone}}: in a group-text trigger (e.g. a
   // referral service's intro thread) the lead's number never appears in the
   // message TEXT, it's the one thread participant who is neither the sender
