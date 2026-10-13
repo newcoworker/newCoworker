@@ -464,7 +464,7 @@ describe("listSmsThreadPage", () => {
     expect(safety).toBe(1);
     expect(client.rpc).toHaveBeenLastCalledWith(
       "dashboard_sms_threads_page",
-      expect.objectContaining({ p_limit: 5000, p_include_outbound: false, p_cursor_id: null })
+      expect.objectContaining({ p_limit: 0, p_include_outbound: false, p_cursor_id: null })
     );
     expect(capped.rows.length).toBeGreaterThan(0);
   });
@@ -681,16 +681,18 @@ describe("listSmsThreadPage", () => {
       businesses: { data: { owner_name: "Amy" }, error: null },
       ai_flow_team_members: { data: [], error: null }
     });
-    const groups = Array.from({ length: 5000 }, (_, i) => ({
-      e164: `+1${String(i).padStart(10, "0")}`,
-      last_at: "2026-10-01",
-      message_count: 1,
-      preview: "in",
-      last_status: "done",
-      display_name: "Ada",
-      badge_kind: null,
-      sort_key: "2026-10-01"
-    }));
+    const groups = [
+      {
+        e164: "+15551110000",
+        last_at: "2026-10-01",
+        message_count: 1,
+        preview: "in",
+        last_status: "done",
+        display_name: "Ada",
+        badge_kind: null,
+        sort_key: "2026-10-01"
+      }
+    ];
     client.rpc.mockResolvedValue({ data: groups, error: null });
     vi.mocked(readMovedRows).mockResolvedValue([] as never);
     const page = await listSmsThreadPage(
@@ -701,7 +703,7 @@ describe("listSmsThreadPage", () => {
     expect(client.rpc).toHaveBeenCalledTimes(1);
     expect(client.rpc).toHaveBeenCalledWith(
       "dashboard_sms_threads_page",
-      expect.objectContaining({ p_limit: 5000, p_include_outbound: false, p_cursor_id: null })
+      expect.objectContaining({ p_limit: 0, p_include_outbound: false, p_cursor_id: null })
     );
     expect(page.rows).toHaveLength(1);
   });

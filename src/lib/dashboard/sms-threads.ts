@@ -45,13 +45,6 @@ export type SmsThreadPage = {
 
 const SORTS = new Set<SmsThreadSort>(["lastMessageAt", "name", "messageCount"]);
 
-/**
- * How many inbound groups one residency read may take. The SQL cap matches.
- * A name, count, or oldest-first sort needs the groups before it can order
- * them, and each call re-aggregates every inbound job, so this is one call.
- */
-const INBOUND_GROUP_CAP = 5000;
-
 function asSort(value: string | undefined): SmsThreadSort {
   return value && SORTS.has(value as SmsThreadSort) ? (value as SmsThreadSort) : "lastMessageAt";
 }
@@ -238,8 +231,11 @@ async function allInboundThreads(
 ): Promise<{ rows: SmsThreadRow[]; complete: boolean }> {
   const bounded = args.sort === "lastMessageAt" && args.dir === "desc";
   if (!bounded) {
+    // One aggregation of every inbound group. A positive page size would
+    // keep only the newest groups, and a name, count, or oldest-first sort
+    // would then drop the rest. Zero asks SQL for no limit.
     const page = await rpcThreads(db, businessId, {
-      limit: INBOUND_GROUP_CAP,
+      limit: 0,
       sort: "lastMessageAt",
       dir: "desc",
       query: args.query,
@@ -247,7 +243,7 @@ async function allInboundThreads(
       overrides: args.overrides,
       includeOutbound: false
     });
-    return { rows: page, complete: page.length < INBOUND_GROUP_CAP };
+    return { rows: page, complete: true };
   }
   const all: SmsThreadRow[] = [];
   const passing: string[] = [];

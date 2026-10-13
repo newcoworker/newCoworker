@@ -195,9 +195,13 @@ security invoker
 set search_path = public
 as $$
 declare
-  -- 5000, not a single page: a residency tenant reads every inbound group in
-  -- one aggregation. Paging 100 groups at a time re-runs this GROUP BY per page.
-  v_limit integer := least(greatest(coalesce(p_limit, 41), 1), 5000);
+  -- A positive limit is one page, capped at 101. Zero or below means every
+  -- group: a residency name, count, or oldest-first sort aggregates once
+  -- instead of re-running this GROUP BY per page, and the tail is not dropped.
+  v_limit integer := case
+    when p_limit is not null and p_limit <= 0 then null
+    else least(greatest(coalesce(p_limit, 41), 1), 101)
+  end;
   v_asc boolean := coalesce(p_ascending, false);
   v_sort text := case
     when p_sort in ('name', 'messageCount', 'lastMessageAt') then p_sort
@@ -387,7 +391,7 @@ end;
 $$;
 
 comment on function public.dashboard_sms_threads_page(uuid, integer, text, boolean, text, text, text, boolean, jsonb, text[]) is
-  'One keyset page of SMS threads for a business. Service-role only. Outbound log rows are optional so a residency tenant can merge the box copy. p_e164s restricts the groups to an exact number list. p_limit is capped at 5000 so that merge can take every inbound group in one aggregation.';
+  'One keyset page of SMS threads for a business. Service-role only. Outbound log rows are optional so a residency tenant can merge the box copy. p_e164s restricts the groups to an exact number list. A positive p_limit is capped at 101. p_limit of 0 returns every group after one aggregation.';
 
 grant execute on function public.dashboard_sms_threads_page(uuid, integer, text, boolean, text, text, text, boolean, jsonb, text[]) to service_role;
 
