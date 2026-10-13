@@ -2413,6 +2413,122 @@ describe("calendar account pin and per-guest fan-out", () => {
       expect.anything()
     );
   });
+
+  it("logs one failure row when several pinned accounts fail in the same poll", async () => {
+    const otherRow = "44444444-4444-4444-8444-444444444444";
+    const thirdRow = "55555555-5555-4555-8555-555555555555";
+    vi.mocked(resolvePinnedCalendarAccount).mockResolvedValue(null);
+    await pollCalendarTriggers(
+      dbWith(
+        [
+          flowRow("f-a", createdTrigger({ connectionId: PINNED_ROW })),
+          flowRow("f-b", createdTrigger({ connectionId: otherRow })),
+          flowRow("f-c", createdTrigger({ connectionId: thirdRow }))
+        ],
+        null,
+        [
+          { data: [], error: null },
+          { data: [], error: null }
+        ]
+      )
+    );
+    const failureLogs = vi
+      .mocked(recordSystemLog)
+      .mock.calls.filter(([input]) => input.event === "ai_flow_calendar_poll_failed");
+    expect(failureLogs).toHaveLength(1);
+    expect(failureLogs[0][0].message).toContain("calendar_not_connected");
+    expect(failureLogs[0][0].payload).toMatchObject({ failures: 3 });
+    expect(dispatchUrgentNotification).not.toHaveBeenCalled();
+  });
+
+  it("still alerts when every pinned account has failed for three polls", async () => {
+    const otherRow = "44444444-4444-4444-8444-444444444444";
+    vi.mocked(resolvePinnedCalendarAccount).mockResolvedValue(null);
+    await pollCalendarTriggers(
+      dbWith(
+        [
+          flowRow("f-a", createdTrigger({ connectionId: PINNED_ROW })),
+          flowRow("f-b", createdTrigger({ connectionId: otherRow }))
+        ],
+        null,
+        [
+          { data: [], error: null },
+          { data: [{ id: 1 }, { id: 2 }], error: null },
+          { data: [], error: null }
+        ]
+      )
+    );
+    const failureLogs = vi
+      .mocked(recordSystemLog)
+      .mock.calls.filter(([input]) => input.event === "ai_flow_calendar_poll_failed");
+    expect(failureLogs).toHaveLength(1);
+    expect(dispatchUrgentNotification).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not tell the owner every calendar stopped when another account still polled", async () => {
+    vi.mocked(resolvePinnedCalendarAccount).mockResolvedValue(null);
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: { items: [] } } as never);
+    await pollCalendarTriggers(
+      dbWith(
+        [
+          flowRow("f-auto", createdTrigger()),
+          flowRow("f-pin", createdTrigger({ connectionId: PINNED_ROW }))
+        ],
+        null,
+        [
+          { data: [], error: null },
+          { data: [{ id: 1 }, { id: 2 }], error: null }
+        ]
+      )
+    );
+    const failureLogs = vi
+      .mocked(recordSystemLog)
+      .mock.calls.filter(([input]) => input.event === "ai_flow_calendar_poll_failed");
+    expect(failureLogs).toHaveLength(1);
+    expect(failureLogs[0][0].message).toContain("calendar_not_connected");
+    expect(dispatchUrgentNotification).not.toHaveBeenCalled();
+  });
+
+  it("folds a failed fetch and a dead pin into the same failure row", async () => {
+    vi.mocked(resolvePinnedCalendarAccount).mockResolvedValue(null);
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue(null as never);
+    await pollCalendarTriggers(
+      dbWith([
+        flowRow("f-auto", createdTrigger()),
+        flowRow("f-pin", createdTrigger({ connectionId: PINNED_ROW }))
+      ])
+    );
+    const failureLogs = vi
+      .mocked(recordSystemLog)
+      .mock.calls.filter(([input]) => input.event === "ai_flow_calendar_poll_failed");
+    expect(failureLogs).toHaveLength(1);
+    expect(failureLogs[0][0].message).toContain("workspace_connection_rejected");
+    expect(failureLogs[0][0].message).toContain("calendar_not_connected");
+    expect(failureLogs[0][0].payload).toMatchObject({
+      calendars: ["primary"],
+      failures: 2
+    });
+  });
+
+  it("folds two accounts whose calendars both failed into one failure row", async () => {
+    vi.mocked(resolvePinnedCalendarAccount).mockResolvedValue(pinnedProvider);
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue(null as never);
+    await pollCalendarTriggers(
+      dbWith([
+        flowRow("f-auto", createdTrigger()),
+        flowRow("f-pin", createdTrigger({ connectionId: PINNED_ROW }))
+      ])
+    );
+    const failureLogs = vi
+      .mocked(recordSystemLog)
+      .mock.calls.filter(([input]) => input.event === "ai_flow_calendar_poll_failed");
+    expect(failureLogs).toHaveLength(1);
+    expect(failureLogs[0][0].payload).toMatchObject({
+      calendars: ["primary", "primary"],
+      failures: 2
+    });
+    expect(dispatchUrgentNotification).not.toHaveBeenCalled();
+  });
 });
 
 describe("poll failure escalation + owner alert", () => {

@@ -677,6 +677,77 @@ function isConnectionFailure(message: string): boolean {
 }
 
 /**
+ * One failure row per business per poll. A pinned account is its own bucket,
+ * and each bucket used to log on its own, so three dead pins in one poll
+ * looked like three consecutive failing polls and the owner alert fired
+ * while the count was still one tick. Source failures and thrown buckets are
+ * folded together here. The owner alert stays off when any bucket still
+ * polled, because "your automations are paused" is false while those flows
+ * keep firing.
+ */
+function calendarPollFailureLog(
+  thrown: readonly string[],
+  sourceGroups: ReadonlyArray<{
+    failures: ReadonlyArray<{ source: CalendarSource; message: string }>;
+    targets: number;
+  }>,
+  anyBucketSucceeded: boolean
+): {
+  message: string;
+  payload: Record<string, unknown>;
+  connectionBroken: boolean;
+} | null {
+  const sourceFailures = sourceGroups.flatMap((group) => [...group.failures]);
+  if (thrown.length === 0 && sourceFailures.length === 0) return null;
+
+  const connectionBroken =
+    !anyBucketSucceeded &&
+    thrown.every((message) => isConnectionFailure(message)) &&
+    sourceGroups.every((group) =>
+      group.failures.every((failure) => isConnectionFailure(failure.message))
+    );
+
+  if (thrown.length === 1 && sourceFailures.length === 0) {
+    return {
+      message: `Calendar-trigger poll failed: ${thrown[0]}`,
+      payload: {},
+      connectionBroken
+    };
+  }
+
+  if (thrown.length === 0 && sourceGroups.length === 1) {
+    const group = sourceGroups[0];
+    const detail = group.failures
+      .map((failure) => `${failure.source}: ${failure.message}`)
+      .join("; ");
+    return {
+      message: `Calendar-trigger poll failed for ${
+        group.failures.length === 1
+          ? `the ${group.failures[0].source} calendar`
+          : "both calendars"
+      }: ${detail}`,
+      payload: { calendars: group.failures.map((failure) => failure.source) },
+      connectionBroken
+    };
+  }
+
+  const parts = [
+    ...sourceFailures.map((failure) => `${failure.source}: ${failure.message}`),
+    ...thrown
+  ];
+  return {
+    message: `Calendar-trigger poll failed: ${parts.join("; ")}`,
+    payload: {
+      ...(sourceFailures.length > 0
+        ? { calendars: sourceFailures.map((failure) => failure.source) }
+        : {}),
+      failures: thrown.length + sourceGroups.length
+    },
+    connectionBroken
+  };
+}
+
+/**
  * Honest pause while every Calendly PAT on the business needs reconnect.
  * Distinct from a poll failure: nothing is retryable, follow-ups stay paused
  * until Reconnect, and the 3-strike owner SMS must not fire.
@@ -707,7 +778,9 @@ async function logCalendlyPollPaused(businessId: string): Promise<boolean> {
  *   revoked grant/PAT otherwise stops every calendar-triggered flow with NO
  *   owner-facing signal at all. "Consecutive" is real: the window is sized
  *   to the poll cadence and each business writes at most one failure row per
- *   real poll, so a recovery in between resets the count.
+ *   real poll, so a recovery in between resets the count. `connectionBroken`
+ *   is false when another account or calendar in the same poll still
+ *   succeeded, so the owner is not told that every automation paused.
  *
  * All reads/writes are best-effort: log-path trouble degrades toward the
  * old always-error behavior, never toward silence.
@@ -720,13 +793,11 @@ async function logCalendarPollFailure(
   opts: {
     /**
      * Whether this failure is evidence the CONNECTION is broken (owner-alert
-     * eligible). Defaults to the message carrying a connection-class detail;
-     * the per-source aggregation passes false when another calendar on the
-     * same connection still polled fine, "reconnect your calendar, your
-     * automations are paused" must never go out while flows keep firing.
+     * eligible). False when another calendar or account in this poll still
+     * succeeded.
      */
-    connectionBroken?: boolean;
-  } = {}
+    connectionBroken: boolean;
+  }
 ): Promise<void> {
   // Failure-path-only lookback: healthy ticks never pay this query.
   let priorFailures = 0;
@@ -761,7 +832,7 @@ async function logCalendarPollFailure(
     payload
   });
 
-  const connectionBroken = opts.connectionBroken ?? isConnectionFailure(message);
+  const connectionBroken = opts.connectionBroken;
   if (!lookbackFailed && priorFailures >= CALENDAR_POLL_ALERT_PRIOR_FAILURES && connectionBroken) {
     await alertOwnerCalendarBroken(db, businessId);
   }
@@ -1177,8 +1248,16 @@ export async function pollCalendarTriggers(
   const createdSinceMs = nowMs - CALENDAR_CREATED_LOOKBACK_MINUTES * 60_000;
   for (const [businessId, allFlows] of byBusiness) {
     result.businesses += 1;
+    const thrownFailures: string[] = [];
+    const sourceGroups: Array<{
+      failures: Array<{ source: CalendarSource; message: string }>;
+      targets: number;
+    }> = [];
+    let anyBucketSucceeded = false;
     for (const bucket of partitionCalendarFlows(allFlows)) {
     const group = bucket.flows;
+    let bucketSourceFailures: Array<{ source: CalendarSource; message: string }> | null = null;
+    let bucketSourceTargets = 0;
     try {
       let conn: ResolvedVoiceConnection;
       if (bucket.connectionId) {
@@ -1498,10 +1577,8 @@ export async function pollCalendarTriggers(
           });
         }
 
-        // Per-source failures aggregate into ONE failure row after the loop:
-        // the escalation lookback counts rows as consecutive failing POLLS,
-        // so a business watching both calendars must not double-strike in a
-        // single poll when one broken link fails both sources.
+        // Held until every bucket has run. The escalation lookback counts
+        // rows as consecutive failing polls, so this poll writes one row.
         const sourceFailures: Array<{ source: CalendarSource; message: string }> = [];
         for (const [source, target] of targets) {
         const collected: CalendarEventInput[] = [];
@@ -1583,24 +1660,8 @@ export async function pollCalendarTriggers(
         result.events += collected.length;
         }
         if (sourceFailures.length > 0) {
-          const detail = sourceFailures
-            .map((f) => `${f.source}: ${f.message}`)
-            .join("; ");
-          await logCalendarPollFailure(
-            db,
-            businessId,
-            `Calendar-trigger poll failed for ${sourceFailures.length === 1 ? `the ${sourceFailures[0].source} calendar` : "both calendars"}: ${detail}`,
-            { calendars: sourceFailures.map((f) => f.source) },
-            {
-              // Owner-alert eligible only when EVERY polled calendar failed
-              // with a connection-class detail, one dead shared calendar
-              // beside a healthy primary is not a broken connection, and the
-              // "your automations are paused" alert would be false.
-              connectionBroken:
-                sourceFailures.length === targets.size &&
-                sourceFailures.every((f) => isConnectionFailure(f.message))
-            }
-          );
+          bucketSourceFailures = sourceFailures;
+          bucketSourceTargets = targets.size;
         }
       }
 
@@ -1664,10 +1725,25 @@ export async function pollCalendarTriggers(
           }
         }
       }
+      if (bucketSourceFailures !== null) {
+        sourceGroups.push({ failures: bucketSourceFailures, targets: bucketSourceTargets });
+      }
+      if (
+        bucketSourceFailures === null ||
+        bucketSourceFailures.length < bucketSourceTargets
+      ) {
+        anyBucketSucceeded = true;
+      }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      await logCalendarPollFailure(db, businessId, `Calendar-trigger poll failed: ${message}`, {});
+      thrownFailures.push(message);
     }
+    }
+    const failure = calendarPollFailureLog(thrownFailures, sourceGroups, anyBucketSucceeded);
+    if (failure) {
+      await logCalendarPollFailure(db, businessId, failure.message, failure.payload, {
+        connectionBroken: failure.connectionBroken
+      });
     }
   }
   // Stamp AFTER the poll completed so a thrown listing never consumes a
