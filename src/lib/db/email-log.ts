@@ -322,44 +322,54 @@ function emailBoxFilters(businessId: string, options: ListEmailLogFilters): Data
 }
 
 /**
+ * Case-insensitive pins for one mailbox address.
+ *
+ * ILIKE with no wildcard is equality, so a stored `Owner@Example.com` matches
+ * the lowercased address the client compares. The other patterns are the
+ * shapes `extractEmailAddresses` accepts: `Name <addr>`, and a comma-separated
+ * list with or without a single space after the comma. The comma is a literal
+ * immediately against the address, so a leading `%` cannot swallow a longer
+ * local-part. A bare `%addr%` is intentionally absent: it also matches a
+ * different mailbox that merely ends with this one.
+ */
+function mailboxAddressPatterns(address: string): string[] {
+  const escaped = escapeLikeLiteral(address.trim().toLowerCase());
+  return [
+    escaped,
+    `%<${escaped}>`,
+    `${escaped},%`,
+    `%,${escaped}`,
+    `%,${escaped},%`,
+    `%, ${escaped}`,
+    `%, ${escaped},%`
+  ];
+}
+
+/**
  * Pin a connected mailbox without a substring match.
  *
  * Outbound mail is ours on `from_email`. Inbound mail is ours on `to_email`.
- * Matching both columns, or matching with a bare contains pattern, pulls in
- * the other mailbox when one address is a suffix of another, and it pulls in
- * a customer whose address merely contains the mailbox. A bare address matches
- * exactly. `Name <addr>` matches the bracketed form, which is anchored by `<`
- * so a longer local-part cannot suffix-match.
+ * Matching both columns pulls in the other mailbox when one address is a
+ * suffix of another.
  */
 function ourAddressOrFilter(address: string): string {
-  const exact = quoteFilterLiteral(address);
-  const bracket = quoteFilterLiteral(`%<${escapeLikeLiteral(address)}>`);
-  const outbound = `and(direction.eq.outbound,or(from_email.eq.${exact},from_email.ilike.${bracket}))`;
-  const inbound = `and(direction.eq.inbound,or(to_email.eq.${exact},to_email.ilike.${bracket}))`;
+  const patterns = mailboxAddressPatterns(address).map((pattern) => quoteFilterLiteral(pattern));
+  const columnMatch = (column: string) =>
+    patterns.map((pattern) => `${column}.ilike.${pattern}`).join(",");
+  const outbound = `and(direction.eq.outbound,or(${columnMatch("from_email")}))`;
+  const inbound = `and(direction.eq.inbound,or(${columnMatch("to_email")}))`;
   return `${outbound},${inbound}`;
 }
 
 function ourAddressBoxFilter(address: string): DataApiFilter {
-  const bracket = `%<${escapeLikeLiteral(address)}>`;
+  const patterns = mailboxAddressPatterns(address);
+  const arms = (direction: "inbound" | "outbound", column: string) =>
+    patterns.map((pattern) => [
+      { column: "direction", op: "eq" as const, value: direction },
+      { column, op: "ilike" as const, value: pattern }
+    ]);
   return {
-    or: [
-      [
-        { column: "direction", op: "eq", value: "outbound" },
-        { column: "from_email", op: "eq", value: address }
-      ],
-      [
-        { column: "direction", op: "eq", value: "outbound" },
-        { column: "from_email", op: "ilike", value: bracket }
-      ],
-      [
-        { column: "direction", op: "eq", value: "inbound" },
-        { column: "to_email", op: "eq", value: address }
-      ],
-      [
-        { column: "direction", op: "eq", value: "inbound" },
-        { column: "to_email", op: "ilike", value: bracket }
-      ]
-    ]
+    or: [...arms("outbound", "from_email"), ...arms("inbound", "to_email")]
   };
 }
 

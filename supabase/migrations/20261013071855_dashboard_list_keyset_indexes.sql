@@ -171,6 +171,9 @@ grant execute on function public.dashboard_call_history_page(uuid, integer, text
 -- Text threads. Groups inbound jobs and (optionally) outbound log rows by
 -- customer number. p_include_outbound is false for a residency tenant: the
 -- outbound log lives on their box, and the app merges that arm itself.
+-- p_e164s, when set, keeps only those numbers. A residency page that stopped
+-- the inbound scan early uses it to recover counts for numbers that still
+-- landed on the page through a newer outbound send.
 -- ---------------------------------------------------------------------------
 
 create or replace function public.dashboard_sms_threads_page(
@@ -182,7 +185,8 @@ create or replace function public.dashboard_sms_threads_page(
   p_cursor_id text,
   p_query text,
   p_include_outbound boolean,
-  p_name_overrides jsonb
+  p_name_overrides jsonb,
+  p_e164s text[] default null
 )
 returns jsonb
 language plpgsql
@@ -254,6 +258,7 @@ begin
       from inbound_events
       where e164 is not null
         and (e164 ~ '^\+[1-9][0-9]{6,14}$' or e164 ~ '^[0-9]{3,8}$')
+        and (p_e164s is null or e164 = any(p_e164s))
     ),
     outbound_events as (
       select
@@ -266,6 +271,7 @@ begin
       where coalesce(p_include_outbound, true)
         and o.business_id = p_business_id
         and o.deleted_at is null
+        and (p_e164s is null or o.to_e164 = any(p_e164s))
     ),
     events as (
       select e164, created_at, status, expanded, preview from inbound_norm
@@ -378,10 +384,10 @@ begin
 end;
 $$;
 
-comment on function public.dashboard_sms_threads_page(uuid, integer, text, boolean, text, text, text, boolean, jsonb) is
-  'One keyset page of SMS threads for a business. Service-role only. Outbound log rows are optional so a residency tenant can merge the box copy.';
+comment on function public.dashboard_sms_threads_page(uuid, integer, text, boolean, text, text, text, boolean, jsonb, text[]) is
+  'One keyset page of SMS threads for a business. Service-role only. Outbound log rows are optional so a residency tenant can merge the box copy. p_e164s restricts the groups to an exact number list.';
 
-grant execute on function public.dashboard_sms_threads_page(uuid, integer, text, boolean, text, text, text, boolean, jsonb) to service_role;
+grant execute on function public.dashboard_sms_threads_page(uuid, integer, text, boolean, text, text, text, boolean, jsonb, text[]) to service_role;
 
 -- ---------------------------------------------------------------------------
 -- Contacts directory. One function serves the page and the Smart List

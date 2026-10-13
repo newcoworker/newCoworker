@@ -86,10 +86,11 @@ export async function listSmsThreadPage(
   }
   const [inbound, outbound] = await Promise.all([
     allInboundThreads(db, businessId, { sort, dir, query, overrides, limit, cursor }),
-    allOutboundGroups(businessId, { sort, dir, limit, cursor })
+    allOutboundGroups(businessId, { sort, dir, query, limit, cursor })
   ]);
-  const inboundCount = new Map(inbound.map((row) => [row.e164, row.message_count]));
-  const merged = mergeThreads(inbound, outbound.groups, sort, overrides);
+  const inboundCount = new Map(inbound.rows.map((row) => [row.e164, row.message_count]));
+  const seenInbound = new Set(inboundCount.keys());
+  const merged = mergeThreads(inbound.rows, outbound.groups, sort, overrides);
   const filtered = query
     ? merged.filter((row) => {
         const hay = `${row.display_name} ${row.e164} ${row.preview}`.toLowerCase();
@@ -105,8 +106,19 @@ export async function listSmsThreadPage(
     : 0;
   const window = start < 0 ? [] : sorted.slice(start);
   const page = sliceKeysetPage(window, limit, (row) => ({ at: row.sort_key, id: row.e164 }));
+  if (!inbound.complete) {
+    await fillMissingInboundCounts(db, businessId, page.rows, inboundCount, overrides);
+  }
   if (!outbound.complete) {
     await replaceOutboundCounts(businessId, page.rows, inboundCount);
+  } else if (!inbound.complete) {
+    for (const row of page.rows) {
+      if (seenInbound.has(row.e164)) continue;
+      row.message_count += inboundCount.get(row.e164) ?? 0;
+      if (/^\d+$/.test(row.sort_key)) {
+        row.sort_key = String(row.message_count).padStart(12, "0");
+      }
+    }
   }
   return page;
 }
@@ -174,6 +186,7 @@ async function rpcThreads(
     cursor: { at: string; id: string } | null;
     overrides: unknown;
     includeOutbound: boolean;
+    e164s?: string[] | null;
   }
 ): Promise<SmsThreadRow[]> {
   const { data, error } = await db.rpc("dashboard_sms_threads_page", {
@@ -185,7 +198,8 @@ async function rpcThreads(
     p_cursor_id: args.cursor?.id ?? null,
     p_query: args.query || null,
     p_include_outbound: args.includeOutbound,
-    p_name_overrides: args.overrides
+    p_name_overrides: args.overrides,
+    p_e164s: args.e164s && args.e164s.length > 0 ? args.e164s : null
   });
   if (error) throw new Error(`listSmsThreadPage: ${error.message}`);
   return (Array.isArray(data) ? data : []) as SmsThreadRow[];
@@ -214,7 +228,7 @@ async function allInboundThreads(
     limit: number;
     cursor: { at: string; id: string } | null;
   }
-): Promise<SmsThreadRow[]> {
+): Promise<{ rows: SmsThreadRow[]; complete: boolean }> {
   const all: SmsThreadRow[] = [];
   const passing: string[] = [];
   let cursor: { at: string; id: string } | null = null;
@@ -233,12 +247,40 @@ async function allInboundThreads(
       all.push(row);
       if (rowFollowsCursor(row, args.cursor, args.dir)) passing.push(row.sort_key);
     }
-    if (page.length < 100) return all;
+    if (page.length < 100) return { rows: all, complete: true };
     const last = page[page.length - 1]!;
-    if (bounded && newestGroupsCoverPage(passing, args.limit, last.sort_key)) return all;
+    if (bounded && newestGroupsCoverPage(passing, args.limit, last.sort_key)) {
+      return { rows: all, complete: false };
+    }
     cursor = { at: last.sort_key, id: last.e164 };
   }
-  return all;
+  return { rows: all, complete: false };
+}
+
+/** Inbound groups the early scan never reached, counted in one exact lookup. */
+async function fillMissingInboundCounts(
+  db: SupabaseClient,
+  businessId: string,
+  rows: SmsThreadRow[],
+  inboundCount: Map<string, number>,
+  overrides: unknown
+): Promise<void> {
+  const missing = rows.map((row) => row.e164).filter((e164) => !inboundCount.has(e164));
+  if (missing.length === 0) return;
+  const found = await rpcThreads(db, businessId, {
+    limit: missing.length,
+    sort: "lastMessageAt",
+    dir: "desc",
+    query: "",
+    cursor: null,
+    overrides,
+    includeOutbound: false,
+    e164s: missing
+  });
+  const wanted = new Set(missing);
+  for (const row of found) {
+    if (wanted.has(row.e164)) inboundCount.set(row.e164, row.message_count);
+  }
 }
 
 type OutboundGroup = {
@@ -253,13 +295,17 @@ async function allOutboundGroups(
   args: {
     sort: SmsThreadSort;
     dir: SortDir;
+    query: string;
     limit: number;
     cursor: { at: string; id: string } | null;
   }
 ): Promise<{ groups: OutboundGroup[]; complete: boolean }> {
   const groups = new Map<string, OutboundGroup>();
   let cursor: { at: string; id: string } | null = null;
-  const bounded = args.sort === "lastMessageAt" && args.dir === "desc";
+  // A search can match a name that is not on the box row, or a preview older
+  // than the newest page. Either match can sit anywhere in the log, so the
+  // scan has to finish. An unfiltered newest-first page can stop early.
+  const bounded = !args.query && args.sort === "lastMessageAt" && args.dir === "desc";
   for (let i = 0; i < 1000; i++) {
     const filters: DataApiFilter[] = [
       { column: "business_id", op: "eq", value: businessId },

@@ -88,7 +88,7 @@ describe("listEmailLogPage", () => {
       {
         limit: 1,
         query: "hello",
-        ourAddress: "owner@example.com",
+        ourAddress: "Owner@Example.com",
         cursor: encodeKeysetCursor(MAIL.created_at, "mail-9"),
         inbox: true,
         excludeSources: ["notification"]
@@ -97,7 +97,20 @@ describe("listEmailLogPage", () => {
     );
     expect(page.rows.map((row) => row.id)).toEqual(["mail-1"]);
     expect(page.nextCursor).toBe(`${MAIL.created_at}|mail-1`);
-    expect(chains[0]?.calls.some((call) => call.method === "or")).toBe(true);
+    const mailboxOr = chains[0]?.calls.find(
+      (call) => call.method === "or" && String(call.args[0]).includes("direction.eq.outbound")
+    );
+    const mailboxFilter = String(mailboxOr?.args[0]);
+    expect(mailboxFilter).toContain('from_email.ilike."owner@example.com"');
+    expect(mailboxFilter).toContain('from_email.ilike."%<owner@example.com>"');
+    expect(mailboxFilter).toContain('from_email.ilike."owner@example.com,%"');
+    expect(mailboxFilter).toContain('from_email.ilike."%,owner@example.com"');
+    expect(mailboxFilter).toContain('from_email.ilike."%,owner@example.com,%"');
+    expect(mailboxFilter).toContain('from_email.ilike."%, owner@example.com"');
+    expect(mailboxFilter).toContain('from_email.ilike."%, owner@example.com,%"');
+    expect(mailboxFilter).toContain('to_email.ilike."%, owner@example.com,%"');
+    expect(mailboxFilter).not.toContain("from_email.eq.");
+    expect(mailboxFilter).not.toContain('"%owner@example.com%"');
     expect(chains[0]?.calls.find((call) => call.method === "limit")?.args).toEqual([2]);
 
     const wide = scripted([{ data: null, error: null }]);
@@ -277,6 +290,32 @@ describe("listEmailLogPage", () => {
       "biz",
       expect.objectContaining({ table: "email_log", limit: 2 })
     );
+    const boxFilters = readMoved.mock.calls[0]?.[1] as {
+      filters: Array<{ or?: Array<Array<{ column: string; op: string; value: string }>> }>;
+    };
+    const mailbox = boxFilters.filters.find((filter) =>
+      filter.or?.some(
+        (arm) =>
+          arm.some((cond) => cond.column === "direction") &&
+          arm.some((cond) => cond.column === "from_email" || cond.column === "to_email")
+      )
+    );
+    expect(mailbox?.or).toEqual(
+      expect.arrayContaining([
+        [
+          { column: "direction", op: "eq", value: "outbound" },
+          { column: "from_email", op: "ilike", value: "owner@example.com" }
+        ],
+        [
+          { column: "direction", op: "eq", value: "inbound" },
+          { column: "to_email", op: "ilike", value: "%, owner@example.com,%" }
+        ]
+      ])
+    );
+    expect(mailbox?.or?.some((arm) => arm.some((cond) => cond.op === "eq" && cond.column === "from_email"))).toBe(
+      false
+    );
+    expect(mailbox?.or?.some((arm) => arm.some((cond) => cond.value === "%owner@example.com%"))).toBe(false);
 
     readMoved.mockResolvedValueOnce([]);
     const none = await listEmailLogPage("biz", { ourAddress: "", inbox: true }, {} as never);

@@ -504,7 +504,16 @@ describe("listSmsThreadPage", () => {
       { limit: 3, sort: "lastMessageAt", dir: "desc" },
       client as never
     );
-    expect(client.rpc).toHaveBeenCalledTimes(1);
+    expect(client.rpc).toHaveBeenCalledTimes(2);
+    expect(client.rpc).toHaveBeenNthCalledWith(
+      2,
+      "dashboard_sms_threads_page",
+      expect.objectContaining({
+        p_e164s: ["+17000000000"],
+        p_include_outbound: false,
+        p_query: null
+      })
+    );
     expect(readMovedRows).toHaveBeenCalledTimes(3);
     const counted = page.rows.find((row) => row.e164 === inbound[0]!.e164);
     // Inbound 1, plus 100 of the full recount page and the tail row.
@@ -526,14 +535,140 @@ describe("listSmsThreadPage", () => {
       client as never
     );
 
-    vi.mocked(readMovedRows).mockResolvedValueOnce(scan as never);
+    vi.mocked(readMovedRows)
+      .mockResolvedValueOnce(scan as never)
+      .mockResolvedValueOnce([] as never);
     const hidden = await listSmsThreadPage(
       BIZ,
       { limit: 1, sort: "lastMessageAt", dir: "desc", query: "zzzz-no-match" },
       client as never
     );
     expect(hidden.rows).toEqual([]);
-    expect(readMovedRows).toHaveBeenCalledTimes(6);
+    expect(readMovedRows).toHaveBeenCalledTimes(7);
+  });
+
+  it("keeps scanning older outbound rows when a search can match a name", async () => {
+    vi.mocked(isVpsReadMode).mockResolvedValue(true);
+    const client = db({
+      businesses: { data: { owner_name: "Zelda" }, error: null },
+      ai_flow_team_members: { data: [], error: null }
+    });
+    client.rpc.mockResolvedValue({ data: [], error: null });
+    const recent = Array.from({ length: 200 }, (_, i) => ({
+      id: `n${String(i).padStart(3, "0")}`,
+      to_e164: `+1666${String(i).padStart(7, "0")}`,
+      body: "hello",
+      created_at: i === 199 ? "2026-08-01" : "2026-10-04"
+    }));
+    vi.mocked(readMovedRows)
+      .mockResolvedValueOnce(recent as never)
+      .mockResolvedValueOnce([
+        {
+          id: "old-1",
+          to_e164: "+15551110000",
+          body: "status update",
+          created_at: "2026-01-01"
+        }
+      ] as never);
+    const page = await listSmsThreadPage(
+      BIZ,
+      { limit: 5, sort: "lastMessageAt", dir: "desc", query: "zelda" },
+      client as never
+    );
+    expect(page.rows.map((row) => row.e164)).toContain("+15551110000");
+    expect(readMovedRows).toHaveBeenCalledTimes(2);
+  });
+
+  it("adds inbound messages the early scan never reached", async () => {
+    vi.mocked(isVpsReadMode).mockResolvedValue(true);
+    const client = db({
+      businesses: { data: { owner_name: "Amy" }, error: null },
+      ai_flow_team_members: { data: [], error: null }
+    });
+    const inbound = Array.from({ length: 100 }, (_, i) => ({
+      e164: `+1555${String(i).padStart(7, "0")}`,
+      last_at: i === 99 ? "2026-09-01" : "2026-10-02",
+      message_count: 1,
+      preview: "in",
+      last_status: "done",
+      display_name: "Ada",
+      badge_kind: null,
+      sort_key: i === 99 ? "2026-09-01" : "2026-10-02"
+    }));
+    const missed = "+19999999999";
+    client.rpc.mockImplementation(async (_name?: string, args?: unknown) => {
+      const e164s = (args as { p_e164s?: string[] | null } | undefined)?.p_e164s;
+      if (e164s?.includes(missed)) {
+        return {
+          data: [
+            {
+              e164: missed,
+              last_at: "2026-01-01",
+              message_count: 4,
+              preview: "old",
+              last_status: "done",
+              display_name: missed,
+              badge_kind: null,
+              sort_key: "2026-01-01"
+            }
+          ],
+          error: null
+        };
+      }
+      return { data: inbound, error: null };
+    });
+    vi.mocked(readMovedRows).mockResolvedValueOnce([
+      { id: "only", to_e164: missed, body: "new", created_at: "9" }
+    ] as never);
+    const found = await listSmsThreadPage(
+      BIZ,
+      { limit: 2, sort: "lastMessageAt", dir: "desc" },
+      client as never
+    );
+    expect(found.rows[0]?.e164).toBe(missed);
+    expect(found.rows[0]?.message_count).toBe(5);
+    expect(found.rows[0]?.sort_key).toBe(String(5).padStart(12, "0"));
+    expect(found.rows[1]?.message_count).toBe(1);
+
+    client.rpc.mockImplementation(async (_name?: string, args?: unknown) => {
+      const e164s = (args as { p_e164s?: string[] | null } | undefined)?.p_e164s;
+      if (e164s?.includes(missed)) return { data: [], error: null };
+      return { data: inbound, error: null };
+    });
+    vi.mocked(readMovedRows).mockResolvedValueOnce([
+      { id: "dated", to_e164: missed, body: "new", created_at: "2026-12-01" }
+    ] as never);
+    const absent = await listSmsThreadPage(
+      BIZ,
+      { limit: 1, sort: "lastMessageAt", dir: "desc" },
+      client as never
+    );
+    expect(absent.rows[0]?.e164).toBe(missed);
+    expect(absent.rows[0]?.message_count).toBe(1);
+    expect(absent.rows[0]?.sort_key).toBe("2026-12-01");
+  });
+
+  it("does not recount outbound when a search matches nothing", async () => {
+    vi.mocked(isVpsReadMode).mockResolvedValue(true);
+    const client = db({
+      businesses: { data: { owner_name: "Amy" }, error: null },
+      ai_flow_team_members: { data: [], error: null }
+    });
+    client.rpc.mockResolvedValue({ data: [], error: null });
+    const scan = Array.from({ length: 200 }, (_, i) => ({
+      id: `s${String(i).padStart(3, "0")}`,
+      to_e164: `+1666${String(i).padStart(7, "0")}`,
+      body: "hello",
+      created_at: "2026-10-04"
+    }));
+    vi.mocked(readMovedRows).mockResolvedValue(scan as never);
+    const page = await listSmsThreadPage(
+      BIZ,
+      { limit: 1, sort: "lastMessageAt", dir: "desc", query: "zzzz-no-match" },
+      client as never
+    );
+    expect(page.rows).toEqual([]);
+    expect(readMovedRows).toHaveBeenCalledTimes(1000);
   });
 });
 
