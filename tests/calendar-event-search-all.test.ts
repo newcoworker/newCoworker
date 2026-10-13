@@ -23,6 +23,9 @@ vi.mock("@/lib/calendar-tools/acuity", () => ({ listAcuityUpcomingForAttendee: v
 vi.mock("@/lib/calendar-tools/attendee-bookings", () => ({
   lookupProviderBookingsForAttendee: vi.fn()
 }));
+vi.mock("@/lib/booking-page/search-horizon", () => ({
+  readBookingSearchHorizonDays: vi.fn(async () => 14)
+}));
 
 import { searchWorkspaceCalendars } from "@/lib/calendar-tools/event-search";
 import { ensureCalendarAccess } from "@/lib/calendar-tools/busy-source-store";
@@ -33,6 +36,7 @@ import {
 import { listCalUpcomingForAttendee } from "@/lib/calendar-tools/cal";
 import { listAcuityUpcomingForAttendee } from "@/lib/calendar-tools/acuity";
 import { lookupProviderBookingsForAttendee } from "@/lib/calendar-tools/attendee-bookings";
+import { readBookingSearchHorizonDays } from "@/lib/booking-page/search-horizon";
 import { searchCalendarEventsTool } from "@/lib/calendar-tools/event-search-all";
 
 async function search(query: { email?: string; name?: string; days?: number }) {
@@ -61,6 +65,7 @@ beforeEach(() => {
     legacyIncludes: []
   });
   vi.mocked(searchWorkspaceCalendars).mockResolvedValue({ events: [], incomplete: false });
+  vi.mocked(readBookingSearchHorizonDays).mockResolvedValue(14);
 });
 
 describe("searchCalendarEventsTool", () => {
@@ -323,5 +328,27 @@ describe("searchCalendarEventsTool", () => {
     const found = await search({ email: "  lead@example.com  " });
     expect(found.incomplete).toBe(true);
     expect(lookupProviderBookingsForAttendee).toHaveBeenCalled();
+  });
+
+  it("defaults the window to Book up to and will not search past it", async () => {
+    vi.mocked(readBookingSearchHorizonDays).mockResolvedValue(60);
+    const wide = await search({ email: "lead@example.com" });
+    expect(wide.days).toBe(60);
+    expect(searchWorkspaceCalendars).toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({ days: 60 })
+    );
+
+    vi.mocked(readBookingSearchHorizonDays).mockResolvedValue(7);
+    const capped = await search({ email: "lead@example.com", days: 30 });
+    expect(capped.days).toBe(7);
+    expect(searchWorkspaceCalendars).toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({ days: 7 })
+    );
+
+    vi.mocked(readBookingSearchHorizonDays).mockResolvedValue(14);
+    const fallback = await search({ name: "Lead" });
+    expect(fallback.days).toBe(14);
   });
 });

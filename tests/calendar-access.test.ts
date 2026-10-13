@@ -1,11 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  BOOKING_HORIZON_FALLBACK_DAYS,
   CALENDAR_ACCESS_REF_MAX,
-  CALENDAR_SEARCH_DEFAULT_DAYS,
-  CALENDAR_SEARCH_MAX_DAYS,
   calendarAccessRef,
   clampCalendarSearchDays,
   exclusionsFromLegacyIncludes,
+  normalizeBookingHorizonDays,
+  resolveSearchWindowDays,
   normalizeCalendarAccessRefsForSave,
   parseCalendarAccessRefList
 } from "@/lib/calendar-tools/calendar-access";
@@ -108,11 +109,28 @@ describe("legacy busy includes become read exclusions", () => {
 });
 
 describe("search window", () => {
-  it("defaults to 14 days and caps at 30", () => {
-    expect(clampCalendarSearchDays(undefined)).toBe(CALENDAR_SEARCH_DEFAULT_DAYS);
-    expect(clampCalendarSearchDays(Number.NaN)).toBe(CALENDAR_SEARCH_DEFAULT_DAYS);
+  it("bounds a raw day count at 60 and defaults an omitted count to 14", () => {
+    expect(clampCalendarSearchDays(undefined)).toBe(BOOKING_HORIZON_FALLBACK_DAYS);
+    expect(clampCalendarSearchDays(Number.NaN)).toBe(BOOKING_HORIZON_FALLBACK_DAYS);
     expect(clampCalendarSearchDays(0)).toBe(1);
     expect(clampCalendarSearchDays(14.9)).toBe(14);
-    expect(clampCalendarSearchDays(90)).toBe(CALENDAR_SEARCH_MAX_DAYS);
+    expect(clampCalendarSearchDays(90)).toBe(60);
+  });
+
+  it("follows Book up to, and will not look past that window", () => {
+    expect(normalizeBookingHorizonDays(undefined)).toBe(BOOKING_HORIZON_FALLBACK_DAYS);
+    expect(normalizeBookingHorizonDays(null)).toBe(BOOKING_HORIZON_FALLBACK_DAYS);
+    expect(normalizeBookingHorizonDays("14")).toBe(BOOKING_HORIZON_FALLBACK_DAYS);
+    expect(normalizeBookingHorizonDays(0)).toBe(BOOKING_HORIZON_FALLBACK_DAYS);
+    expect(normalizeBookingHorizonDays(1.5)).toBe(BOOKING_HORIZON_FALLBACK_DAYS);
+    expect(normalizeBookingHorizonDays(7)).toBe(7);
+    expect(normalizeBookingHorizonDays(60)).toBe(60);
+    expect(normalizeBookingHorizonDays(90)).toBe(60);
+    expect(resolveSearchWindowDays(undefined, 30)).toBe(30);
+    expect(resolveSearchWindowDays(45, 30)).toBe(30);
+    expect(resolveSearchWindowDays(10, 30)).toBe(10);
+    expect(resolveSearchWindowDays(0, 7)).toBe(1);
+    expect(resolveSearchWindowDays(Number.NaN, 60)).toBe(60);
+    expect(resolveSearchWindowDays(undefined, 0)).toBe(BOOKING_HORIZON_FALLBACK_DAYS);
   });
 });

@@ -94,7 +94,7 @@ export function buildVoiceToolDeclarations(): VoiceToolDeclaration[] {
     {
       name: "calendar_search_events",
       description:
-        "Find upcoming events on the calendars this business reads. Pass an attendee email, a name, or both. days defaults to 14 and cannot exceed 30. Returns title, start, end, attendee names and emails, and which calendar.",
+        "Find upcoming events on the calendars this business reads. Pass an attendee email, a name, or both. days defaults to the Book up to setting on Bookings, or 14 when that is not set, and cannot exceed that window or 60. Returns title, start, end, attendee names and emails, and which calendar.",
       parameters: {
         type: Type.OBJECT,
         properties: {
@@ -105,7 +105,7 @@ export function buildVoiceToolDeclarations(): VoiceToolDeclaration[] {
           },
           days: {
             type: Type.NUMBER,
-            description: "How many days ahead to search. Defaults to 14. Maximum 30."
+            description: "How many days ahead to search. Defaults to the Book up to setting, or 14 when that is not set. Cannot exceed that window or 60."
           }
         },
         required: []

@@ -13,7 +13,8 @@ import {
   resolveCalendarConnection
 } from "@/lib/voice-tools/connections";
 import { ensureCalendarAccess } from "@/lib/calendar-tools/busy-source-store";
-import { calendarAccessRef } from "@/lib/calendar-tools/calendar-access";
+import { calendarAccessRef, resolveSearchWindowDays } from "@/lib/calendar-tools/calendar-access";
+import { readBookingSearchHorizonDays } from "@/lib/booking-page/search-horizon";
 import {
   lookupProviderBookingsForAttendee,
   type UpcomingAttendeeBooking
@@ -193,7 +194,10 @@ async function searchAllCalendarEvents(
   return { events, incomplete };
 }
 
-/** Tool entry. Email or name is required. `days` defaults to 14 and caps at 30. */
+/**
+ * Tool entry. Email or name is required. `days` defaults to Book up to
+ * (14 when the business has no booking page) and cannot pass that window.
+ */
 export async function searchCalendarEventsTool(
   businessId: string,
   args: { email?: string; name?: string; days?: number }
@@ -207,13 +211,15 @@ export async function searchCalendarEventsTool(
       message: "Pass an attendee email, a name, or both."
     };
   }
+  const horizon = await readBookingSearchHorizonDays(businessId);
+  const days = resolveSearchWindowDays(args.days, horizon);
   const found = await searchAllCalendarEvents(businessId, {
     email: email || null,
     name: name || null,
-    days: args.days
+    days
   });
   return {
     ok: true,
-    data: { events: found.events, incomplete: found.incomplete, days: args.days ?? 14 }
+    data: { events: found.events, incomplete: found.incomplete, days }
   };
 }

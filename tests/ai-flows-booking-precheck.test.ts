@@ -222,7 +222,55 @@ describe("bookingPrecheckForRun gating", () => {
     );
     expect(result.booked).toBe(true);
     expect(result.reason).toBe("booked");
-    expect(searchReadCalendars).toHaveBeenCalled();
+    expect(searchReadCalendars).toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({ email: "tim@trustyourtalent.ca", days: 14 })
+    );
+  });
+
+  it("looks ahead as far as Book up to, and 14 days when the page has no setting", async () => {
+    const searchReadCalendars = vi.fn(async () => ({ events: [], incomplete: false }));
+    const d = deps({
+      resolveConnection: vi.fn().mockResolvedValue(null),
+      searchReadCalendars
+    });
+    await bookingPrecheckForRun(
+      BIZ,
+      RUN,
+      d,
+      fakeDb({
+        ai_flow_runs: [{ data: runRow() }],
+        ai_flows: [{ data: { definition: GOAL_DEF, enabled: true } }],
+        booking_pages: [{ data: { max_advance_days: 60 } }]
+      })
+    );
+    expect(searchReadCalendars).toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({ days: 60 })
+    );
+
+    searchReadCalendars.mockClear();
+    await bookingPrecheckForRun(BIZ, RUN, d, stdDb());
+    expect(searchReadCalendars).toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({ days: 14 })
+    );
+
+    searchReadCalendars.mockClear();
+    await bookingPrecheckForRun(
+      BIZ,
+      RUN,
+      d,
+      fakeDb({
+        ai_flow_runs: [{ data: runRow() }],
+        ai_flows: [{ data: { definition: GOAL_DEF, enabled: true } }],
+        booking_pages: [{ data: { max_advance_days: 90 } }]
+      })
+    );
+    expect(searchReadCalendars).toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({ days: 60 })
+    );
   });
 
   it("provider_unsupported when nothing is connected, and a Google miss is no_booking_found", async () => {

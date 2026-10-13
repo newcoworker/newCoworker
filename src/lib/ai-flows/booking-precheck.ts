@@ -45,7 +45,7 @@ import {
   type AttendeeAdapterProvider,
   type AttendeeBookingDeps
 } from "@/lib/calendar-tools/attendee-bookings";
-import { CALENDAR_SEARCH_DEFAULT_DAYS } from "@/lib/calendar-tools/calendar-access";
+import { readBookingSearchHorizonDays } from "@/lib/booking-page/search-horizon";
 import { searchWorkspaceCalendars } from "@/lib/calendar-tools/event-search";
 import {
   fireBookingGoalsForInvitees,
@@ -250,13 +250,15 @@ export async function bookingPrecheckForRun(
     refused = "provider_unsupported";
   }
 
-  // Included read calendars, 14 days forward, by email. This is what sees
+  // Included read calendars, out to this business's Book up to window, by
+  // email. 14 days when the booking page has no setting. This is what sees
   // a Google event when the booking account is Cal.com, Vagaro, or Acuity.
   const email = emails[0] ?? "";
   if (!booked && email.includes("@")) {
     try {
+      const horizon = await readBookingSearchHorizonDays(businessId, db);
       const search = deps.searchReadCalendars ?? searchWorkspaceCalendars;
-      const found = await search(businessId, { email, days: CALENDAR_SEARCH_DEFAULT_DAYS });
+      const found = await search(businessId, { email, days: horizon });
       if (found.events.length > 0) {
         booked = true;
         anyOk = true;

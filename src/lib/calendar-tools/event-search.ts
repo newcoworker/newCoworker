@@ -17,10 +17,7 @@ import type { CalendarEventInput } from "@/lib/ai-flows/trigger-eval";
 import { getActiveCaldavConnection } from "@/lib/db/caldav-connections";
 import { fetchCaldavEvents, type ICalEventDetails } from "@/lib/caldav/client";
 import { logger } from "@/lib/logger";
-import {
-  CALENDAR_SEARCH_MAX_DAYS,
-  clampCalendarSearchDays
-} from "@/lib/calendar-tools/calendar-access";
+import { clampCalendarSearchDays } from "@/lib/calendar-tools/calendar-access";
 import {
   listEventReadConnections,
   type EventReadConnection
@@ -312,5 +309,9 @@ export async function searchWorkspaceCalendars(
   return { events, incomplete };
 }
 
-/** How far the book-duplicate guard looks on Google, Microsoft, and CalDAV. */
-export const WORKSPACE_ATTENDEE_SEARCH_DAYS = CALENDAR_SEARCH_MAX_DAYS;
+/**
+ * How far the book-duplicate guard looks on Google, Microsoft, and CalDAV.
+ * Separate from Book up to: a second booking is refused when one already
+ * exists in the next 30 days, even if the page only offers 7.
+ */
+export const WORKSPACE_ATTENDEE_SEARCH_DAYS = 30;

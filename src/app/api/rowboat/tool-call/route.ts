@@ -211,7 +211,7 @@ const findSlotsArgsSchema = z.object({
 const searchEventsArgsSchema = z.object({
   email: z.string().max(320).optional(),
   name: z.string().max(200).optional(),
-  days: z.number().int().min(1).max(30).optional()
+  days: z.number().int().min(1).max(60).optional()
 });
 const dashboardGenerateImageArgsSchema = z.object({
   prompt: z.string().min(1).max(2000),

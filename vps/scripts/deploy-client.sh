@@ -1358,14 +1358,14 @@ WORKFLOW_JSON=$(jq -nc \
     },
     {
       name: "calendar_search_events",
-      description: "Find events on the calendars this business reads. Pass an attendee email, a name, or both. days defaults to 14 and cannot exceed 30. Returns title, start, end, attendee names and emails, and which calendar.",
+      description: "Find events on the calendars this business reads. Pass an attendee email, a name, or both. days defaults to the Book up to setting on Bookings, or 14 when that is not set, and cannot exceed that window or 60. Returns title, start, end, attendee names and emails, and which calendar.",
       isWebhook: $toolsAreReal,
       parameters: {
         type: "object",
         properties: {
           email: { type: "string", description: "Attendee email to match exactly." },
           name: { type: "string", description: "Name text to match in the title or attendee names." },
-          days: { type: "number", description: "How many days ahead to search. Defaults to 14. Maximum 30." }
+          days: { type: "number", description: "How many days ahead to search. Defaults to the Book up to setting, or 14 when that is not set. Cannot exceed that window or 60." }
         },
         required: []
       }
@@ -1497,14 +1497,14 @@ WORKFLOW_JSON=$(jq -nc \
     },
     {
       name: "dashboard_calendar_search_events",
-      description: "Find events on the calendars this business reads when the owner asks who is booked. Pass an attendee email, a name, or both. days defaults to 14 and cannot exceed 30. Returns title, start, end, attendee names and emails, and which calendar.",
+      description: "Find events on the calendars this business reads when the owner asks who is booked. Pass an attendee email, a name, or both. days defaults to the Book up to setting on Bookings, or 14 when that is not set, and cannot exceed that window or 60. Returns title, start, end, attendee names and emails, and which calendar.",
       isWebhook: $toolsAreReal,
       parameters: {
         type: "object",
         properties: {
           email: { type: "string", description: "Attendee email to match exactly." },
           name: { type: "string", description: "Name text to match in the title or attendee names." },
-          days: { type: "number", description: "How many days ahead to search. Defaults to 14. Maximum 30." }
+          days: { type: "number", description: "How many days ahead to search. Defaults to the Book up to setting, or 14 when that is not set. Cannot exceed that window or 60." }
         },
         required: []
       }
@@ -2047,14 +2047,14 @@ WORKFLOW_JSON=$(jq -nc \
     },
     {
       name: "webchat_calendar_search_events",
-      description: "Find events on the calendars this business reads for a website visitor. Pass an attendee email, a name, or both. days defaults to 14 and cannot exceed 30. Returns title, start, end, attendee names and emails, and which calendar.",
+      description: "Find events on the calendars this business reads for a website visitor. Pass an attendee email, a name, or both. days defaults to the Book up to setting on Bookings, or 14 when that is not set, and cannot exceed that window or 60. Returns title, start, end, attendee names and emails, and which calendar.",
       isWebhook: $toolsAreReal,
       parameters: {
         type: "object",
         properties: {
           email: { type: "string", description: "Attendee email to match exactly." },
           name: { type: "string", description: "Name text to match in the title or attendee names." },
-          days: { type: "number", description: "How many days ahead to search. Defaults to 14. Maximum 30." }
+          days: { type: "number", description: "How many days ahead to search. Defaults to the Book up to setting, or 14 when that is not set. Cannot exceed that window or 60." }
         },
         required: []
       }

@@ -104,13 +104,13 @@ export const WEBCHAT_TOOL_DECLARATIONS: GeminiFunctionDeclaration[] = [
   {
     name: "webchat_calendar_search_events",
     description:
-      "Find events on the calendars this business reads for a website visitor. Pass an attendee email, a name, or both. days defaults to 14 and cannot exceed 30. Returns title, start, end, attendee names and emails, and which calendar.",
+      "Find events on the calendars this business reads for a website visitor. Pass an attendee email, a name, or both. days defaults to the Book up to setting on Bookings, or 14 when that is not set, and cannot exceed that window or 60. Returns title, start, end, attendee names and emails, and which calendar.",
     parameters: {
       type: "object",
       properties: {
         email: { type: "string", description: "Attendee email to match exactly." },
         name: { type: "string", description: "Name text to match in the title or attendee names." },
-        days: { type: "number", description: "How many days ahead to search. Defaults to 14. Maximum 30." }
+        days: { type: "number", description: "How many days ahead to search. Defaults to the Book up to setting, or 14 when that is not set. Cannot exceed that window or 60." }
       },
       required: []
     }
@@ -181,7 +181,7 @@ const captureLeadArgsSchema = z.object({
 const searchEventsArgsSchema = z.object({
   email: z.string().max(320).optional(),
   name: z.string().max(200).optional(),
-  days: z.number().int().min(1).max(30).optional()
+  days: z.number().int().min(1).max(60).optional()
 });
 const findSlotsArgsSchema = z.object({
   purpose: z.string().max(200).optional(),

@@ -116,14 +116,45 @@ export function exclusionsFromLegacyIncludes(
   return exclusions;
 }
 
-/** How far the event search looks ahead. The precheck uses the default. */
-export const CALENDAR_SEARCH_DEFAULT_DAYS = 14;
-export const CALENDAR_SEARCH_MAX_DAYS = 30;
+/**
+ * Bookings "Book up to" (`booking_pages.max_advance_days`). The outreach
+ * guard and `calendar_search_events` look this far ahead. 14 is only the
+ * stand-in when the business has no booking page. 60 is the longest
+ * choice that control offers.
+ */
+export const BOOKING_HORIZON_FALLBACK_DAYS = 14;
+const BOOKING_HORIZON_MAX_DAYS = 60;
 
-export function clampCalendarSearchDays(days: number | undefined): number {
-  if (typeof days !== "number" || !Number.isFinite(days)) return CALENDAR_SEARCH_DEFAULT_DAYS;
+/** A stored Book up to value, or 14 when the page did not set one. */
+export function normalizeBookingHorizonDays(raw: unknown): number {
+  if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 1) {
+    return BOOKING_HORIZON_FALLBACK_DAYS;
+  }
+  if (raw > BOOKING_HORIZON_MAX_DAYS) return BOOKING_HORIZON_MAX_DAYS;
+  return raw;
+}
+
+/**
+ * The window a search actually uses. An omitted `days` follows `horizon`.
+ * An explicit `days` cannot see past that horizon.
+ */
+export function resolveSearchWindowDays(days: number | undefined, horizon: number): number {
+  const cap = normalizeBookingHorizonDays(horizon);
+  if (typeof days !== "number" || !Number.isFinite(days)) return cap;
   const rounded = Math.floor(days);
   if (rounded < 1) return 1;
-  if (rounded > CALENDAR_SEARCH_MAX_DAYS) return CALENDAR_SEARCH_MAX_DAYS;
+  if (rounded > cap) return cap;
+  return rounded;
+}
+
+/**
+ * Bound for a caller that already chose the window. Omitted days stay at
+ * the 14-day stand-in. Nothing looks further than 60.
+ */
+export function clampCalendarSearchDays(days: number | undefined): number {
+  if (typeof days !== "number" || !Number.isFinite(days)) return BOOKING_HORIZON_FALLBACK_DAYS;
+  const rounded = Math.floor(days);
+  if (rounded < 1) return 1;
+  if (rounded > BOOKING_HORIZON_MAX_DAYS) return BOOKING_HORIZON_MAX_DAYS;
   return rounded;
 }
