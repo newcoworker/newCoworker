@@ -1547,6 +1547,21 @@ export function extractLinkByText(html: string, matchText: string, baseUrl: stri
 }
 
 /**
+ * Seed the per-guest calendar vars when this run did not arrive as one guest.
+ *
+ * `guest_phone` is "none" until a per-guest enqueue writes a dialable number,
+ * so `when: { var: "guest_phone", notEquals: "none" }` stays closed on a
+ * normal calendar run. The email and name stay "" (send_email skips an empty
+ * recipient). Only fills keys that are still undefined, so a resume never
+ * clobbers the guest the enqueue already stored.
+ */
+export function seedCalendarGuestVars(vars: Record<string, unknown>): void {
+  if (vars.guest_phone === undefined) vars.guest_phone = "none";
+  if (vars.guest_email === undefined) vars.guest_email = "";
+  if (vars.guest_name === undefined) vars.guest_name = "";
+}
+
+/**
  * Runtime guard the worker runs before executing a stored definition (the rich
  * authoring validation lives in src/lib/ai-flows/schema.ts). Confirms the basic
  * shape so a corrupt/legacy row fails fast as `failed` rather than throwing deep

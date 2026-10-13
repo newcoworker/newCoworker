@@ -82,7 +82,20 @@ function channelFields(channel: string): VariablePaletteEntry[] {
       return [
         entry("{{trigger.event_title}}", "the calendar event's title", "event_title"),
         entry("{{trigger.starts_at}}", "when the event starts"),
-        entry("{{trigger.ends_at}}", "when the event ends")
+        entry("{{trigger.ends_at}}", "when the event ends"),
+        entry(
+          "{{trigger.guest_email}}",
+          "this guest's email, when the trigger runs once per guest"
+        ),
+        entry(
+          "{{trigger.guest_name}}",
+          "this guest's name, when the trigger runs once per guest",
+          "guest_name"
+        ),
+        entry(
+          "{{trigger.guest_phone}}",
+          "this guest's phone, or none when there is no dialable number"
+        )
       ];
     case "contact_created":
       return [

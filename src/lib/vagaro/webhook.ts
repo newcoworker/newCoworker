@@ -238,6 +238,11 @@ export type VagaroAppointmentDeps = {
   resolveWaitlist?: typeof resolveWaitlistAfterBooking;
   /** Injectable clock (tests). */
   nowMs?: number;
+  /**
+   * Account row id of the Vagaro connection that received the push. Pinned
+   * calendar flows only fire when this matches their connectionId.
+   */
+  accountId?: string;
 };
 
 const NO_APPOINTMENT_INTELLIGENCE: VagaroAppointmentIntelligence = {
@@ -346,7 +351,13 @@ export async function processVagaroAppointmentEvent(
         ev.createdIso = new Date(nowMs).toISOString();
       }
       const db = await getDb();
-      result.triggerRunsEnqueued = await fireTriggers(db, businessId, ev, nowMs);
+      result.triggerRunsEnqueued = await fireTriggers(
+        db,
+        businessId,
+        ev,
+        nowMs,
+        deps.accountId
+      );
     } catch (err) {
       logger.warn("vagaro webhook: calendar trigger firing failed", {
         businessId,

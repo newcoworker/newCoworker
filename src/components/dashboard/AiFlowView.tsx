@@ -193,6 +193,15 @@ function TriggerView({
             }
           />
           <Row label="Watches" value={CALENDAR_SOURCE_LABELS[trigger.calendar ?? "both"]} />
+          {trigger.connectionId ? (
+            <Row label="Account" value={trigger.connectionId} mono />
+          ) : null}
+          {trigger.perGuest ? (
+            <Row
+              label="Guests"
+              value="One run per guest (guest_email, guest_name, guest_phone)"
+            />
+          ) : null}
           {calendarPausedCopy ? (
             <Row label="Status" value={calendarPausedCopy} />
           ) : null}
