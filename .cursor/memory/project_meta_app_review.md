@@ -368,3 +368,44 @@ RPC now skips businesses that are not CAPI-ready, round-robins due rows
 across ready tenants, and defers with `next_attempt_at` so a row that
 cannot be sent does not sit at the head. Expiry is still event_time older
 than 7 days, including rows the claim never reads.
+
+## Undelivered New Lead events (2026-10-13)
+
+"About 229" is the New Lead count, and Contacted has the same split.
+Production on 2026-10-13, HQ only:
+
+- expired 279, last_error `no capi-ready meta connection`, event_time
+  2026-08-31 through 2026-09-29, zero still inside 7 days. Of those, 138
+  are New Lead and 138 are Contacted. The dataset was not saved until
+  2026-10-07 07:02 UTC, which is after those event times plus 7 days.
+  Do not replay them.
+- skipped 182, last_error `no meta lead identifiers for this contact`,
+  event_time 2026-09-30 through 2026-10-13. 91 New Lead and 91 Contacted.
+  88 of those rows (44 contacts, both stages) were still inside the 7-day
+  window. Every one of those contacts had a dialable phone and zero had
+  a `leadgen_id`. The drain refused to upload unless a lead form id
+  existed, even though `buildConversionLeadBody` already accepts a hashed
+  phone or email with no lead id. That is the bug that kept new events
+  from delivering after the dataset existed.
+- sent 11 (sandbox 6, HQ 5).
+
+The HQ connection is CAPI-ready: active, capi_enabled, dataset prefix
+`956632` matching `META_PIXEL_ID_DEFAULT` (`956632320296778`). No new
+token, pixel, or secret is required while that dataset and Page token
+stay in place. Do not swap the Page token for a system user token.
+
+The drain now uploads with a hashed email or phone when there is no
+leadgen id. A row with neither, and no lead id, is skipped with
+`no hashable email or phone` (a different string, so it cannot be
+reopened in a loop). `reopen_skipped_meta_capi_events` flips only rows
+whose last_error is the old identifier string AND whose event_time is
+still inside the caller's 7-day window. The reopen runs in the drain,
+not in the migration, so the previous app version cannot claim those
+rows and skip them again before this code is live. Stale rows stay
+skipped or expired.
+
+Signup source lives on `businesses.signup_attribution` (first touch,
+last touch, optional Meta lead match by email then phone against HQ
+`lead_submissions` where `leadgen_id` is set). Key fields are copied to
+Stripe customer and subscription metadata under `attr_*`. fbp alone is
+not a Meta ad. The admin client page shows the answer.

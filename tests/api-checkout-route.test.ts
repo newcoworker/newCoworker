@@ -43,6 +43,10 @@ vi.mock("@/lib/promotions/validate", () => ({
   validatePromotionCode: vi.fn()
 }));
 
+vi.mock("@/lib/marketing/signup-attribution-store", () => ({
+  ensureSignupAttribution: vi.fn()
+}));
+
 import { POST } from "@/app/api/checkout/route";
 import { authUserExistsByEmail, getAuthUser, verifySignupIdentity } from "@/lib/auth";
 import { createCheckoutSession, resolveIntroDiscountCouponId, resolvePriceId } from "@/lib/stripe/client";
@@ -57,6 +61,7 @@ import { getOnboardingDraft } from "@/lib/db/onboarding-drafts";
 import { upsertCustomerProfile, getCustomerProfileById } from "@/lib/db/customer-profiles";
 import { verifyOnboardingToken } from "@/lib/onboarding/token";
 import { validatePromotionCode } from "@/lib/promotions/validate";
+import { ensureSignupAttribution } from "@/lib/marketing/signup-attribution-store";
 
 describe("api/checkout route", () => {
   const OLD_ENV = process.env;
@@ -99,6 +104,7 @@ describe("api/checkout route", () => {
       updated_at: new Date().toISOString()
     } as never);
     vi.mocked(setBusinessCustomerProfile).mockResolvedValue(undefined as never);
+    vi.mocked(ensureSignupAttribution).mockResolvedValue(null);
   });
 
   it("blocks checkout once the lifetime subscription cap is reached", async () => {
@@ -1075,6 +1081,65 @@ describe("api/checkout route", () => {
       const response = await POST(request);
       expect(response.status).toBe(422);
       expect(createCheckoutSession).not.toHaveBeenCalled();
+    });
+  });
+
+  it("copies signup attribution into the Checkout Session metadata", async () => {
+    vi.mocked(getAuthUser).mockResolvedValue(null);
+    vi.mocked(verifySignupIdentity).mockResolvedValue(true);
+    vi.mocked(ensureSignupAttribution).mockResolvedValue({
+      first: {
+        at: "2026-10-01T00:00:00.000Z",
+        utm_source: "facebook",
+        utm_medium: "cpc",
+        utm_campaign: "spring",
+        fbclid: "IwAR1abc",
+        landing: "/pricing"
+      },
+      last: {
+        at: "2026-10-02T00:00:00.000Z",
+        utm_source: "facebook",
+        utm_medium: "cpc",
+        utm_campaign: "spring",
+        fbclid: "IwAR1abc"
+      },
+      captured_at: "2026-10-01T00:00:00.000Z",
+      meta_lead: {
+        leadgen_id: "1993202861289031",
+        matched_on: "email",
+        submission_id: "sub-1"
+      }
+    });
+
+    const request = new Request("http://localhost:3000/api/checkout", { // pragma: allowlist secret
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        cookie: "ncw_attr=stored"
+      },
+      body: JSON.stringify({
+        tier: "standard",
+        businessId,
+        billingPeriod: "monthly",
+        ownerEmail: "owner@example.com",
+        signupUserId
+      })
+    });
+
+    const response = await POST(request);
+    expect(response.status).toBe(200);
+    expect(ensureSignupAttribution).toHaveBeenCalledWith({
+      businessId,
+      email: "owner@example.com",
+      cookieHeader: "ncw_attr=stored"
+    });
+    const call = vi.mocked(createCheckoutSession).mock.calls.at(-1)?.[0];
+    expect(call?.metadata).toMatchObject({
+      attr_ft_source: "facebook",
+      attr_lt_campaign: "spring",
+      attr_fbclid: "IwAR1abc",
+      attr_landing: "/pricing",
+      attr_meta_leadgen: "1993202861289031"
     });
   });
 });

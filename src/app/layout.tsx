@@ -1,3 +1,4 @@
+import { Suspense } from "react";
 import type { Metadata, Viewport } from "next";
 import { Geist, Inter } from "next/font/google";
 import { Analytics } from "@vercel/analytics/next";
@@ -9,6 +10,7 @@ import {
   pickMessages
 } from "@/i18n/client-messages";
 import { JsonLd } from "@/components/marketing/JsonLd";
+import { SignupAttributionCapture } from "@/components/marketing/SignupAttributionCapture";
 import { ThemeToggleFallback } from "@/components/marketing/ThemeToggle";
 import "./globals.css";
 import { SITE_URL } from "@/lib/marketing/site-url";
@@ -168,6 +170,9 @@ export default async function RootLayout({
         >
           <JsonLd data={ORGANIZATION_JSON_LD} />
           <JsonLd data={WEBSITE_JSON_LD} />
+          <Suspense fallback={null}>
+            <SignupAttributionCapture />
+          </Suspense>
           {children}
           <ThemeToggleFallback />
         </NextIntlClientProvider>

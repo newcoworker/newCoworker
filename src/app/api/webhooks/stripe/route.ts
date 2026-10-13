@@ -38,6 +38,7 @@ import {
   upsertCustomerProfile
 } from "@/lib/db/customer-profiles";
 import { getBusiness, recordWhiteGlovePurchase, setBusinessCustomerProfile, updateBusinessOwnerEmailIfPending } from "@/lib/db/businesses";
+import { copyAttributionMetadataToCustomer } from "@/lib/marketing/signup-attribution";
 import {
   getWhiteGloveOffer,
   markWhiteGloveOfferPaid,
@@ -1398,6 +1399,17 @@ async function activateCheckoutSession(session: Stripe.Checkout.Session, eventId
 
   const customerId =
     typeof session.customer === "string" ? session.customer : session.customer?.id ?? null;
+  if (customerId) {
+    try {
+      await copyAttributionMetadataToCustomer(getStripe(), customerId, session.metadata);
+    } catch (err) {
+      logger.warn("checkout activation: attribution customer metadata failed (non-fatal)", {
+        businessId,
+        eventId,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
+  }
   const subscriptionId =
     typeof session.subscription === "string"
       ? session.subscription
