@@ -17,8 +17,7 @@ import { getAuthUser } from "@/lib/auth";
 import { resolveDashboardOwnerEmail } from "@/lib/admin/view-as";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { Card } from "@/components/ui/Card";
-import { listConversationsForBusiness } from "@/lib/db/sms-history";
-import { resolveContactNames, type ContactName } from "@/lib/db/contact-names";
+import { listSmsThreadPage } from "@/lib/dashboard/sms-threads";
 import { rcsChannelActiveForBusiness } from "@/lib/telnyx/messaging";
 import { smsToolsAllowedForTier } from "@/lib/plans/sms-tools";
 import { listAiFlows } from "@/lib/ai-flows/db";
@@ -98,14 +97,14 @@ export default async function DashboardMessagesPage() {
   //   next), plus a short tail of recent dispatched/canceled rows for
   //   context (entitled tenants only).
   const [
-    conversations,
+    threadPage,
     rcsEnabled,
     rawFlows,
     { data: templateRows },
     { data: pendingRows },
     { data: historyRows }
   ] = await Promise.all([
-    listConversationsForBusiness(business.id, { limit: 50 }),
+    listSmsThreadPage(business.id, { sort: "lastMessageAt", dir: "desc" }),
     rcsChannelActiveForBusiness(db, business.id),
     listAiFlows(business.id).catch(() => []),
     smsToolsEnabled
@@ -133,10 +132,7 @@ export default async function DashboardMessagesPage() {
       : Promise.resolve({ data: [] })
   ]);
 
-  const contactNames = await resolveContactNames(
-    business.id,
-    conversations.map((c) => c.customerE164)
-  ).catch(() => new Map<string, ContactName>());
+  const threadRows = threadPage.rows;
 
   // Enabled SMS-triggered flows that file the lead before any outreach, the
   // same gate as the replay route, mirroring the Emails page.
@@ -169,22 +165,14 @@ export default async function DashboardMessagesPage() {
     createdBy: s.created_by ?? undefined
   }));
 
-  const rows: MessageListRow[] = conversations.map((c) => {
-    const contact = contactNames.get(c.customerE164);
-    return {
-      customerE164: c.customerE164,
-      name: contact?.name ?? c.customerE164,
-      badgeKind:
-        contact?.kind === "employee"
-          ? "employee"
-          : contact?.kind === "owner"
-            ? "owner"
-            : null,
-      lastMessage: c.lastMessage,
-      lastMessageAt: c.lastMessageAt,
-      messageCount: c.messageCount
-    };
-  });
+  const rows: MessageListRow[] = threadRows.map((c) => ({
+    customerE164: c.e164,
+    name: c.display_name?.trim() || c.e164,
+    badgeKind: c.badge_kind,
+    lastMessage: c.preview,
+    lastMessageAt: c.last_at,
+    messageCount: c.message_count
+  }));
 
   return (
     <div className="space-y-6 max-w-4xl">
@@ -214,7 +202,7 @@ export default async function DashboardMessagesPage() {
         />
       )}
 
-      {conversations.length === 0 ? (
+      {threadRows.length === 0 ? (
         <Card>
           <div className="text-center py-8">
             <p className="text-parchment/60">No texts yet.</p>
@@ -224,7 +212,11 @@ export default async function DashboardMessagesPage() {
           </div>
         </Card>
       ) : (
-        <MessagesList rows={rows} />
+        <MessagesList
+          rows={rows}
+          businessId={business.id}
+          initialCursor={threadPage.nextCursor}
+        />
       )}
     </div>
   );

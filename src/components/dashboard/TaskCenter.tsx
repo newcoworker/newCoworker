@@ -16,6 +16,8 @@ import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useTranslations } from "next-intl";
 import { Card } from "@/components/ui/Card";
+import { InfiniteScrollFooter } from "@/components/dashboard/InfiniteScrollFooter";
+import { fetchDashboardData } from "@/components/dashboard/useInfinitePage";
 import {
   Bell,
   CheckCircle2,
@@ -381,6 +383,9 @@ export function TaskCenter({
   const t = useTranslations("dashboard.tasksData");
   const [scope, setScope] = useState<Scope>(defaultScope);
   const [tasks, setTasks] = useState<TaskCardData[] | null>(null);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [moreError, setMoreError] = useState<string | null>(null);
   const [clipped, setClipped] = useState(false);
   const [employees, setEmployees] = useState<RosterOption[]>([]);
   const [implicitOwnerEmployeeId, setImplicitOwnerEmployeeId] = useState<string | null>(null);
@@ -391,6 +396,7 @@ export function TaskCenter({
     async (nextScope: Scope) => {
       setLoading(true);
       setError(null);
+      setMoreError(null);
       try {
         const res = await fetch(
           `/api/dashboard/tasks?businessId=${encodeURIComponent(businessId)}&scope=${nextScope}`,
@@ -402,6 +408,7 @@ export function TaskCenter({
             tasks: TaskCardData[];
             employees: RosterOption[];
             implicitOwnerEmployeeId: string | null;
+            nextCursor?: string | null;
             clipped?: boolean;
           };
           error?: { message?: string };
@@ -409,9 +416,11 @@ export function TaskCenter({
         if (!res.ok || !json.ok || !json.data) {
           setError(json.error?.message ?? "Couldn't load tasks");
           setTasks(null);
+          setNextCursor(null);
           setClipped(false);
         } else {
           setTasks(json.data.tasks);
+          setNextCursor(json.data.nextCursor ?? null);
           setClipped(json.data.clipped === true);
           setEmployees(json.data.employees ?? []);
           setImplicitOwnerEmployeeId(json.data.implicitOwnerEmployeeId ?? null);
@@ -426,6 +435,37 @@ export function TaskCenter({
     },
     [businessId]
   );
+
+  const loadMore = useCallback(async () => {
+    if (!nextCursor || loadingMore) return;
+    setLoadingMore(true);
+    setMoreError(null);
+    try {
+      const params = new URLSearchParams({
+        businessId,
+        scope,
+        cursor: nextCursor
+      });
+      const data = await fetchDashboardData<{
+        tasks: TaskCardData[];
+        nextCursor: string | null;
+      }>(`/api/dashboard/tasks?${params.toString()}`);
+      setTasks((prev) => {
+        const seen = new Set((prev ?? []).map((task) => task.e164));
+        const fresh = data.tasks.filter((task) => !seen.has(task.e164));
+        if (fresh.length === 0) {
+          setNextCursor(null);
+          return prev;
+        }
+        return [...(prev ?? []), ...fresh];
+      });
+      setNextCursor(data.tasks.length === 0 ? null : data.nextCursor);
+    } catch {
+      setMoreError("load");
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [businessId, scope, nextCursor, loadingMore]);
 
   useEffect(() => {
     void load(scope);
@@ -509,6 +549,12 @@ export function TaskCenter({
               onChanged={() => void load(scope)}
             />
           ))}
+          <InfiniteScrollFooter
+            hasMore={nextCursor !== null}
+            loading={loadingMore}
+            error={moreError}
+            onLoadMore={() => void loadMore()}
+          />
         </div>
       )}
     </div>

@@ -6,7 +6,7 @@ import Link from "next/link";
 import { getAuthUser } from "@/lib/auth";
 import { resolveDashboardOwnerEmail } from "@/lib/admin/view-as";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
-import { listAiFlowRuns, listAiFlows } from "@/lib/ai-flows/db";
+import { listAiFlowRunsPage, listAiFlows } from "@/lib/ai-flows/db";
 import { resolveContactNames } from "@/lib/db/contact-names";
 import { Card } from "@/components/ui/Card";
 import { AiFlowRunsManager } from "@/components/dashboard/AiFlowRunsManager";
@@ -41,12 +41,13 @@ export default async function AiFlowRunsPage({ searchParams }: Props) {
     .limit(1);
   const businessId = businesses?.[0]?.id ?? null;
 
-  const [runs, flows] = businessId
+  const [runPage, flows] = businessId
     ? await Promise.all([
-        listAiFlowRuns(businessId, { flowId, limit: 100 }),
+        listAiFlowRunsPage(businessId, { flowId }),
         listAiFlows(businessId)
       ])
-    : [[], []];
+    : [{ rows: [], nextCursor: null }, []];
+  const runs = runPage.rows;
 
   // Resolve the offered employees' numbers to their roster/contact names so the
   // routing section reads "Offered to Jordan Reyes" instead of a bare E.164.
@@ -96,6 +97,7 @@ export default async function AiFlowRunsPage({ searchParams }: Props) {
           <AiFlowRunsManager
             businessId={businessId}
             initialRuns={runs}
+            initialCursor={runPage.nextCursor}
             flows={flows.map((f) => ({ id: f.id, name: f.name }))}
             flowId={flowId || undefined}
             employeeNames={employeeNames}

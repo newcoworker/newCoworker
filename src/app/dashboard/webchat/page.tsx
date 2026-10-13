@@ -13,8 +13,9 @@ import { resolveActiveBusinessId } from "@/lib/dashboard/active-business";
 import { getAuthUser } from "@/lib/auth";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { Card } from "@/components/ui/Card";
-import { LocalDateTime } from "@/components/dashboard/LocalDateTime";
-import { listWebchatSessionsForBusiness } from "@/lib/webchat/db";
+import { ChannelIndexList } from "@/components/dashboard/ChannelIndexList";
+import { webchatIndexRow } from "@/components/dashboard/channel-index-rows";
+import { listWebchatSessionPage } from "@/lib/webchat/db";
 import { webchatAllowedForTier } from "@/lib/webchat/tier-gate";
 
 export const dynamic = "force-dynamic";
@@ -86,7 +87,7 @@ export default async function DashboardWebchatPage() {
     );
   }
 
-  const sessions = await listWebchatSessionsForBusiness(business.id, { limit: 50 });
+  const sessions = await listWebchatSessionPage(business.id);
 
   return (
     <div className="space-y-6 max-w-4xl">
@@ -100,55 +101,20 @@ export default async function DashboardWebchatPage() {
         </a>
       </div>
 
-      {sessions.length === 0 ? (
-        <Card>
-          <div className="text-center py-8">
-            <p className="text-parchment/60">No web chats yet.</p>
-            <p className="text-xs text-parchment/40 mt-2">
-              Enable the widget under Settings → Channels and paste the snippet into your website,
-              visitor conversations will appear here.
-            </p>
-          </div>
-        </Card>
-      ) : (
-        <Card>
-          <ul className="divide-y divide-parchment/10">
-            {sessions.map((s) => {
-              const who =
-                s.visitor_name ||
-                s.visitor_email ||
-                s.visitor_phone ||
-                "Anonymous visitor";
-              const contactBits = [s.visitor_email, s.visitor_phone]
-                .filter((v) => v && v !== who)
-                .join(" · ");
-              return (
-                <li key={s.id}>
-                  <a
-                    href={`/dashboard/webchat/${s.id}`}
-                    className="flex items-center justify-between gap-4 py-3 px-1 hover:bg-parchment/5 rounded-lg transition-colors"
-                  >
-                    <div className="min-w-0">
-                      <p className="text-sm text-parchment truncate">{who}</p>
-                      <p className="text-xs text-parchment/40 truncate">
-                        {contactBits || "No contact details captured"}
-                      </p>
-                    </div>
-                    <div className="text-right shrink-0">
-                      <p className="text-xs text-parchment/60">
-                        {s.message_count} message{s.message_count === 1 ? "" : "s"}
-                      </p>
-                      <p className="text-xs text-parchment/40">
-                        <LocalDateTime iso={s.last_seen_at} style="list" />
-                      </p>
-                    </div>
-                  </a>
-                </li>
-              );
-            })}
-          </ul>
-        </Card>
-      )}
+      <ChannelIndexList
+        businessId={business.id}
+        rows={sessions.rows.map(webchatIndexRow)}
+        initialCursor={sessions.nextCursor}
+        hrefFor={(id) => `/dashboard/webchat/${id}`}
+        endpoint="webchat"
+        emptyTitle="No web chats yet."
+        emptyDetail="Enable the widget under Settings → Channels and paste the snippet into your website, visitor conversations will appear here."
+        labels={{
+          loading: t("listLoadingMore"),
+          failed: t("listLoadFailed"),
+          end: t("listEnd")
+        }}
+      />
     </div>
   );
 }

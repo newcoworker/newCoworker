@@ -11,7 +11,6 @@ import {
   getEnabledBookingPageBySlug,
   getEnabledBookingPageByToken,
   listBookingStartsBetween,
-  listUpcomingBookings,
   moveManagedBooking,
   recordPlatformBooking,
   rotateBookingPageToken,
@@ -375,48 +374,6 @@ describe("listBookingStartsBetween", () => {
     await expect(
       listBookingStartsBetween(BIZ, "2026-07-25T00:00:00Z", "2026-07-26T00:00:00Z", client)
     ).rejects.toThrow("listBookingStartsBetween: starts boom");
-  });
-});
-
-describe("listUpcomingBookings", () => {
-  const LEDGER = [
-    {
-      attendee_key: "phone:+14805550100",
-      start_at: "2026-07-25T17:00:00Z",
-      event_id: "evt-1",
-      zoom_meeting_id: "123"
-    }
-  ];
-
-  it("lists soonest-first upcoming rows, defaulting an empty payload", async () => {
-    const { client, calls } = fakeDb([
-      { data: LEDGER, error: null },
-      { data: null, error: null }
-    ]);
-    mockClientFactory.mockResolvedValue(client);
-    expect(await listUpcomingBookings(BIZ)).toEqual(LEDGER);
-    const order = calls.find((c) => c.method === "order");
-    expect(order?.args).toEqual(["start_at", { ascending: true }]);
-    const limit = calls.find((c) => c.method === "limit");
-    expect(limit?.args).toEqual([25]);
-    // An unconfirmed slot hold (event_id still null) is not a booking.
-    // The public page leaves `slot:public-booking-page` parked on the
-    // same start, and listing it shows the owner two appointments.
-    expect(calls.filter((c) => c.method === "not").map((c) => c.args)).toEqual([
-      ["event_id", "is", null]
-    ]);
-    expect(await listUpcomingBookings(BIZ, 5, client)).toEqual([]);
-    expect(calls.filter((c) => c.method === "not").map((c) => c.args)).toEqual([
-      ["event_id", "is", null],
-      ["event_id", "is", null]
-    ]);
-  });
-
-  it("throws on read errors", async () => {
-    const { client } = fakeDb([{ data: null, error: { message: "list boom" } }]);
-    await expect(listUpcomingBookings(BIZ, 25, client)).rejects.toThrow(
-      "listUpcomingBookings: list boom"
-    );
   });
 });
 

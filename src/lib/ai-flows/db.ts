@@ -10,6 +10,13 @@
  */
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import {
+  DASHBOARD_PAGE_SIZE,
+  decodeKeysetCursor,
+  keysetOrFilter,
+  sliceKeysetPage,
+  type SortDir
+} from "@/lib/dashboard/keyset";
+import {
   type AiFlowDefinition,
   parseAiFlowDefinition
 } from "@/lib/ai-flows/schema";
@@ -614,6 +621,43 @@ export async function listAiFlowRuns(
     .limit(Math.max(1, Math.min(options.limit ?? 50, 200)));
   if (error) throw new Error(`listAiFlowRuns: ${error.message}`);
   return (data ?? []) as AiFlowRunRow[];
+}
+
+export type AiFlowRunPage = {
+  rows: AiFlowRunRow[];
+  nextCursor: string | null;
+};
+
+/** Keyset page of run history. `created_at` plus id, newest first. */
+export async function listAiFlowRunsPage(
+  businessId: string,
+  options: {
+    flowId?: string;
+    status?: AiFlowRunStatus;
+    cursor?: string | null;
+    limit?: number;
+    dir?: SortDir;
+  } = {},
+  client?: SupabaseClient
+): Promise<AiFlowRunPage> {
+  const db = await resolveDb(client);
+  const limit = Math.max(1, Math.min(options.limit ?? DASHBOARD_PAGE_SIZE, 100));
+  const dir: SortDir = options.dir ?? "desc";
+  const ascending = dir === "asc";
+  let query = db.from("ai_flow_runs").select(RUN_COLS).eq("business_id", businessId);
+  if (options.flowId) query = query.eq("flow_id", options.flowId);
+  if (options.status) query = query.eq("status", options.status);
+  const cursor = decodeKeysetCursor(options.cursor);
+  if (cursor) query = query.or(keysetOrFilter("created_at", cursor, dir));
+  const { data, error } = await query
+    .order("created_at", { ascending })
+    .order("id", { ascending })
+    .limit(limit + 1);
+  if (error) throw new Error(`listAiFlowRunsPage: ${error.message}`);
+  return sliceKeysetPage((data ?? []) as AiFlowRunRow[], limit, (row) => ({
+    at: row.created_at,
+    id: row.id
+  }));
 }
 
 export async function getAiFlowRun(

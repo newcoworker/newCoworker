@@ -5,7 +5,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 // Pin CENTRAL mode here so these tests exercise the Supabase path unchanged.
 vi.mock("@/lib/residency/read", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/residency/read")>();
-  return { ...actual, isVpsReadMode: vi.fn(async () => false) };
+  return {
+    ...actual,
+    isVpsReadMode: vi.fn(async () => false),
+    readMovedRows: vi.fn()
+  };
 });
 
 const defaultClientSpy = vi.fn();
@@ -20,19 +24,20 @@ vi.mock("@/lib/residency/row-delete", () => ({
 import {
   customerE164FromPayload,
   inboundTextFromPayload,
-  listConversationsForBusiness,
   listMessagesForCustomer,
   listMessagesForCustomerPage,
   SMS_THREAD_PAGE_SIZE,
   softDeleteSmsConversation
 } from "@/lib/db/sms-history";
 import { softDeleteContentRows } from "@/lib/residency/row-delete";
+import { isVpsReadMode, readMovedRows } from "@/lib/residency/read";
 
 type Chain = {
   select: ReturnType<typeof vi.fn>;
   eq: ReturnType<typeof vi.fn>;
   is: ReturnType<typeof vi.fn>;
   lt: ReturnType<typeof vi.fn>;
+  or: ReturnType<typeof vi.fn>;
   order: ReturnType<typeof vi.fn>;
   limit: ReturnType<typeof vi.fn>;
 };
@@ -43,6 +48,7 @@ function chain(): Chain {
     eq: vi.fn(() => c),
     is: vi.fn(() => c),
     lt: vi.fn(() => c),
+    or: vi.fn(() => c),
     order: vi.fn(() => c),
     limit: vi.fn()
   };
@@ -227,427 +233,6 @@ describe("inboundTextFromPayload", () => {
     expect(
       inboundTextFromPayload({ data: { payload: { type: "RCS", body: [] } } } as never)
     ).toBe("");
-  });
-});
-
-describe("listConversationsForBusiness", () => {
-  it("groups rows by sender, sorted by most-recent activity", async () => {
-    const c = chain();
-    c.limit.mockResolvedValue({
-      data: [
-        {
-          id: "j2",
-          business_id: "biz",
-          payload: envelope({ from: { phone_number: "+15552222222" }, text: "newer" }),
-          status: "done",
-          rowboat_reply_cached: "ok",
-          telnyx_outbound_message_id: null,
-          last_error: null,
-          created_at: "2026-05-05T01:00:00Z",
-          updated_at: "2026-05-05T01:00:00Z"
-        },
-        {
-          id: "j1",
-          business_id: "biz",
-          payload: envelope({ from: { phone_number: "+15551111111" }, text: "older1" }),
-          status: "done",
-          rowboat_reply_cached: "ok",
-          telnyx_outbound_message_id: null,
-          last_error: null,
-          created_at: "2026-05-05T00:00:00Z",
-          updated_at: "2026-05-05T00:00:00Z"
-        },
-        {
-          id: "j0",
-          business_id: "biz",
-          payload: envelope({ from: { phone_number: "+15551111111" }, text: "older0" }),
-          status: "done",
-          rowboat_reply_cached: "ok",
-          telnyx_outbound_message_id: null,
-          last_error: null,
-          created_at: "2026-05-04T22:00:00Z",
-          updated_at: "2026-05-04T22:00:00Z"
-        }
-      ],
-      error: null
-    });
-    const result = await listConversationsForBusiness("biz", {}, makeDb(c) as never);
-    expect(result.map((r) => r.customerE164)).toEqual([
-      "+15552222222",
-      "+15551111111"
-    ]);
-    // Counts are now EXPANDED (matches listMessagesForCustomer):
-    // each job with both inbound + outbound expands to 2 messages.
-    // +15552222222: 1 job × 2 = 2; +15551111111: 2 jobs × 2 = 4.
-    expect(result[0]?.messageCount).toBe(2);
-    expect(result[1]?.messageCount).toBe(4);
-    expect(result[0]?.lastMessage).toBe("newer");
-    expect(result[1]?.lastMessage).toBe("older1");
-  });
-
-  it("sorts conversations DESC by lastMessageAt across 3+ customers (exercises both comparator branches)", async () => {
-    const c = chain();
-    // Insertion order is intentionally NOT pre-sorted so the comparator
-    // must take both `<` and `>=` branches across multiple sort steps.
-    c.limit.mockResolvedValue({
-      data: [
-        {
-          id: "j1",
-          business_id: "biz",
-          payload: envelope({
-            from: { phone_number: "+15551111111" },
-            text: "older"
-          }),
-          status: "done",
-          rowboat_reply_cached: "ok",
-          telnyx_outbound_message_id: null,
-          last_error: null,
-          created_at: "2026-05-05T00:00:00Z",
-          updated_at: "2026-05-05T00:00:00Z"
-        },
-        {
-          id: "j2",
-          business_id: "biz",
-          payload: envelope({
-            from: { phone_number: "+15552222222" },
-            text: "newest"
-          }),
-          status: "done",
-          rowboat_reply_cached: "ok",
-          telnyx_outbound_message_id: null,
-          last_error: null,
-          created_at: "2026-05-05T02:00:00Z",
-          updated_at: "2026-05-05T02:00:00Z"
-        },
-        {
-          id: "j3",
-          business_id: "biz",
-          payload: envelope({
-            from: { phone_number: "+15553333333" },
-            text: "middle"
-          }),
-          status: "done",
-          rowboat_reply_cached: "ok",
-          telnyx_outbound_message_id: null,
-          last_error: null,
-          created_at: "2026-05-05T01:00:00Z",
-          updated_at: "2026-05-05T01:00:00Z"
-        }
-      ],
-      error: null
-    });
-    const result = await listConversationsForBusiness("biz", {}, makeDb(c) as never);
-    expect(result.map((r) => r.customerE164)).toEqual([
-      "+15552222222",
-      "+15553333333",
-      "+15551111111"
-    ]);
-  });
-
-  it("falls back to messageCount=1 when neither side parses (defensive: never let the row vanish from the index)", async () => {
-    // Two rows from the same customer with NEITHER inbound text NOR
-    // outbound reply (pathological, Telnyx schema drift, partial
-    // failure mid-write). Index must still surface the conversation
-    // with a stable count rather than dropping it.
-    const c = chain();
-    c.limit.mockResolvedValue({
-      data: [
-        {
-          id: "j-empty-1",
-          business_id: "biz",
-          payload: envelope({
-            from: { phone_number: "+15555555555" },
-            text: undefined
-          }),
-          status: "pending",
-          rowboat_reply_cached: null,
-          telnyx_outbound_message_id: null,
-          last_error: null,
-          created_at: "2026-05-05T00:01:00Z",
-          updated_at: "2026-05-05T00:01:00Z"
-        },
-        {
-          id: "j-empty-2",
-          business_id: "biz",
-          payload: envelope({
-            from: { phone_number: "+15555555555" },
-            text: undefined
-          }),
-          status: "pending",
-          rowboat_reply_cached: null,
-          telnyx_outbound_message_id: null,
-          last_error: null,
-          created_at: "2026-05-05T00:00:00Z",
-          updated_at: "2026-05-05T00:00:00Z"
-        }
-      ],
-      error: null
-    });
-    const result = await listConversationsForBusiness(
-      "biz",
-      {},
-      makeDb(c) as never
-    );
-    expect(result[0]?.customerE164).toBe("+15555555555");
-    // Two un-parseable rows = two defensive +1 increments.
-    expect(result[0]?.messageCount).toBe(2);
-    expect(result[0]?.lastMessage).toBe("(no text)");
-  });
-
-  it("messageCount matches what listMessagesForCustomer would expand the same rows to (bugbot regression)", async () => {
-    // PR #69 bugbot: index page showed `3 msgs` while the thread page
-    // rendered `5 messages`. Pin the contract: per-job message count
-    // === inbound-text? + outbound-reply? expanded count.
-    const c = chain();
-    c.limit.mockResolvedValue({
-      data: [
-        // Inbound only, no reply → 1 message
-        {
-          id: "j-in",
-          business_id: "biz",
-          payload: envelope({
-            from: { phone_number: "+15554444444" },
-            text: "hi"
-          }),
-          status: "pending",
-          rowboat_reply_cached: null,
-          telnyx_outbound_message_id: null,
-          last_error: null,
-          created_at: "2026-05-05T00:02:00Z",
-          updated_at: "2026-05-05T00:02:00Z"
-        },
-        // Inbound + reply → 2 messages
-        {
-          id: "j-pair",
-          business_id: "biz",
-          payload: envelope({
-            from: { phone_number: "+15554444444" },
-            text: "hello"
-          }),
-          status: "done",
-          rowboat_reply_cached: "hi back",
-          telnyx_outbound_message_id: "out-1",
-          last_error: null,
-          created_at: "2026-05-05T00:01:00Z",
-          updated_at: "2026-05-05T00:01:01Z"
-        },
-        // Reply only (rare, admin-replied with no inbound text) → 1 message
-        {
-          id: "j-out",
-          business_id: "biz",
-          payload: envelope({
-            from: { phone_number: "+15554444444" },
-            text: undefined
-          }),
-          status: "done",
-          rowboat_reply_cached: "ping",
-          telnyx_outbound_message_id: "out-2",
-          last_error: null,
-          created_at: "2026-05-05T00:00:00Z",
-          updated_at: "2026-05-05T00:00:01Z"
-        }
-      ],
-      error: null
-    });
-    const result = await listConversationsForBusiness(
-      "biz",
-      {},
-      makeDb(c) as never
-    );
-    // 1 (inbound-only) + 2 (paired) + 1 (outbound-only) = 4 expanded.
-    expect(result[0]?.messageCount).toBe(4);
-  });
-
-  it("uses the assistant reply as the preview when no inbound text is parseable", async () => {
-    const c = chain();
-    c.limit.mockResolvedValue({
-      data: [
-        {
-          id: "j1",
-          business_id: "biz",
-          payload: envelope({ from: { phone_number: "+15551111111" } }),
-          status: "done",
-          rowboat_reply_cached: "Hello from the assistant",
-          telnyx_outbound_message_id: null,
-          last_error: null,
-          created_at: "2026-05-05T00:00:00Z",
-          updated_at: "2026-05-05T00:00:00Z"
-        }
-      ],
-      error: null
-    });
-    const result = await listConversationsForBusiness("biz", {}, makeDb(c) as never);
-    expect(result[0]?.lastMessage).toBe("Hello from the assistant");
-  });
-
-  it('falls back to "(no text)" when nothing is recoverable', async () => {
-    const c = chain();
-    c.limit.mockResolvedValue({
-      data: [
-        {
-          id: "j1",
-          business_id: "biz",
-          payload: envelope({ from: { phone_number: "+15551111111" } }),
-          status: "dead_letter",
-          rowboat_reply_cached: null,
-          telnyx_outbound_message_id: null,
-          last_error: "boom",
-          created_at: "2026-05-05T00:00:00Z",
-          updated_at: "2026-05-05T00:00:00Z"
-        }
-      ],
-      error: null
-    });
-    const result = await listConversationsForBusiness("biz", {}, makeDb(c) as never);
-    expect(result[0]?.lastMessage).toBe("(no text)");
-  });
-
-  it("skips rows whose envelope is unparseable", async () => {
-    const c = chain();
-    c.limit.mockResolvedValue({
-      data: [
-        {
-          id: "junk",
-          business_id: "biz",
-          // No `from` at all, must be filtered.
-          payload: { data: { payload: { text: "stray" } } },
-          status: "done",
-          rowboat_reply_cached: null,
-          telnyx_outbound_message_id: null,
-          last_error: null,
-          created_at: "2026-05-05T00:00:00Z",
-          updated_at: "2026-05-05T00:00:00Z"
-        }
-      ],
-      error: null
-    });
-    const result = await listConversationsForBusiness("biz", {}, makeDb(c) as never);
-    expect(result).toEqual([]);
-  });
-
-  it("clamps caller-supplied limit and slices after grouping", async () => {
-    const c = chain();
-    c.limit.mockResolvedValue({ data: [], error: null });
-    await listConversationsForBusiness(
-      "biz",
-      { limit: 99999 },
-      makeDb(c) as never
-    );
-    // 200 max * 4x over-fetch = 800.
-    expect(c.limit).toHaveBeenCalledWith(800);
-  });
-
-  it("clamps tiny / non-numeric limits", async () => {
-    const c = chain();
-    c.limit.mockResolvedValue({ data: [], error: null });
-    await listConversationsForBusiness("biz", { limit: 0 }, makeDb(c) as never);
-    // 1 * 4 = 4.
-    expect(c.limit).toHaveBeenCalledWith(4);
-  });
-
-  it("surfaces query errors", async () => {
-    const c = chain();
-    c.limit.mockResolvedValue({ data: null, error: { message: "db boom" } });
-    await expect(
-      listConversationsForBusiness("biz", {}, makeDb(c) as never)
-    ).rejects.toThrow(/db boom/);
-  });
-
-  it("handles null data (Supabase returns null when nothing matches)", async () => {
-    const c = chain();
-    c.limit.mockResolvedValue({ data: null, error: null });
-    await expect(
-      listConversationsForBusiness("biz", {}, makeDb(c) as never)
-    ).resolves.toEqual([]);
-  });
-
-  it("uses the default service client when none is injected", async () => {
-    const c = chain();
-    c.limit.mockResolvedValue({ data: [], error: null });
-    defaultClientSpy.mockResolvedValueOnce(makeDb(c));
-    await expect(listConversationsForBusiness("biz")).resolves.toEqual([]);
-  });
-
-  it("creates a conversation from worker-initiated sends alone (AiFlow lead with no inbound yet)", async () => {
-    const c = chain();
-    c.limit.mockResolvedValue({ data: [], error: null });
-    const oc = chain();
-    oc.limit.mockResolvedValue({
-      data: [
-        outboundLogRow({ id: "ob1", to: "+14695555555", body: "Hi, I'd love to help you sell." })
-      ],
-      error: null
-    });
-    const result = await listConversationsForBusiness("biz", {}, makeDb(c, oc) as never);
-    expect(result).toHaveLength(1);
-    expect(result[0]).toMatchObject({
-      customerE164: "+14695555555",
-      lastMessage: "Hi, I'd love to help you sell.",
-      lastStatus: "done",
-      messageCount: 1
-    });
-  });
-
-  it("merges worker sends into an existing conversation: newer send takes the preview, older only counts", async () => {
-    const c = chain();
-    c.limit.mockResolvedValue({
-      data: [
-        {
-          id: "j1",
-          business_id: "biz",
-          payload: envelope({ from: { phone_number: "+15551111111" }, text: "inbound hi" }),
-          status: "done",
-          rowboat_reply_cached: "reply",
-          telnyx_outbound_message_id: null,
-          last_error: null,
-          created_at: "2026-05-05T01:00:00Z",
-          updated_at: "2026-05-05T01:00:00Z"
-        }
-      ],
-      error: null
-    });
-    const oc = chain();
-    oc.limit.mockResolvedValue({
-      data: [
-        outboundLogRow({
-          id: "ob-new",
-          body: "newer flow send",
-          created_at: "2026-05-05T02:00:00Z"
-        }),
-        outboundLogRow({
-          id: "ob-old",
-          body: "older flow send",
-          created_at: "2026-05-05T00:00:00Z"
-        })
-      ],
-      error: null
-    });
-    const result = await listConversationsForBusiness("biz", {}, makeDb(c, oc) as never);
-    expect(result).toHaveLength(1);
-    // 2 expanded inbound-job messages + 2 log rows.
-    expect(result[0]?.messageCount).toBe(4);
-    expect(result[0]?.lastMessage).toBe("newer flow send");
-    expect(result[0]?.lastMessageAt).toBe("2026-05-05T02:00:00Z");
-  });
-
-  it("surfaces outbound-log query errors", async () => {
-    const c = chain();
-    c.limit.mockResolvedValue({ data: [], error: null });
-    const oc = chain();
-    oc.limit.mockResolvedValue({ data: null, error: { message: "log boom" } });
-    await expect(
-      listConversationsForBusiness("biz", {}, makeDb(c, oc) as never)
-    ).rejects.toThrow(/log boom/);
-  });
-
-  it("handles null outbound-log data", async () => {
-    const c = chain();
-    c.limit.mockResolvedValue({ data: [], error: null });
-    const oc = chain();
-    oc.limit.mockResolvedValue({ data: null, error: null });
-    await expect(
-      listConversationsForBusiness("biz", {}, makeDb(c, oc) as never)
-    ).resolves.toEqual([]);
   });
 });
 
@@ -1274,7 +859,120 @@ describe("listMessagesForCustomer", () => {
     );
     expect(page.messages.map((m) => m.content)).toEqual(["older inbound"]);
     expect(page.hasMore).toBe(false);
+    expect(page.nextCursor).toBeNull();
     expect(c.lt).toHaveBeenCalledWith("created_at", before);
+  });
+
+  it("keeps the older bubble that shares the cursor timestamp", async () => {
+    const phone = "+15551111111";
+    const stamp = "2026-05-05T00:00:00.000Z";
+    const c = chain();
+    c.limit.mockResolvedValue({
+      data: [
+        {
+          id: "job-a",
+          business_id: "biz",
+          payload: envelope({ from: { phone_number: phone }, text: "same instant, earlier id" }),
+          status: "done",
+          assistant_reply_text: null,
+          rowboat_reply_cached: null,
+          telnyx_outbound_message_id: null,
+          last_error: null,
+          created_at: stamp,
+          updated_at: stamp
+        }
+      ],
+      error: null
+    });
+    const cursor = `${stamp}|job-m:inbound`;
+    const page = await listMessagesForCustomerPage(
+      "biz",
+      phone,
+      { limit: 10, cursor },
+      makeDb(c) as never
+    );
+    expect(c.or).toHaveBeenCalled();
+    expect(c.lt).not.toHaveBeenCalled();
+    expect(page.messages.map((m) => m.id)).toEqual(["job-a:inbound"]);
+    expect(page.hasMore).toBe(false);
+    expect(page.nextCursor).toBeNull();
+  });
+
+  it("returns a keyset cursor when the older page is full, including on a box", async () => {
+    const phone = "+15551111111";
+    const c = chain();
+    c.limit.mockResolvedValue({
+      data: [
+        {
+          id: "job-a",
+          business_id: "biz",
+          payload: envelope({ from: { phone_number: phone }, text: "one" }),
+          status: "done",
+          assistant_reply_text: "two",
+          rowboat_reply_cached: null,
+          telnyx_outbound_message_id: null,
+          last_error: null,
+          created_at: "2026-05-01T00:00:00.000Z",
+          updated_at: "2026-05-01T00:00:01.000Z"
+        }
+      ],
+      error: null
+    });
+    const page = await listMessagesForCustomerPage(
+      "biz",
+      phone,
+      { limit: 1, cursor: "2026-06-01T00:00:00.000Z|job-z:inbound" },
+      makeDb(c) as never
+    );
+    expect(page.hasMore).toBe(true);
+    expect(page.messages).toHaveLength(1);
+    expect(page.nextCursor).toEqual(expect.stringContaining("|"));
+
+    vi.mocked(isVpsReadMode).mockResolvedValueOnce(true);
+    vi.mocked(readMovedRows).mockResolvedValueOnce([] as never);
+    const boxed = await listMessagesForCustomerPage(
+      "biz",
+      phone,
+      { limit: 10, cursor: "2026-06-01T00:00:00.000Z|job-z:flow-outbound" },
+      makeDb(c) as never
+    );
+    expect(readMovedRows).toHaveBeenCalledWith(
+      "biz",
+      expect.objectContaining({
+        table: "sms_outbound_log",
+        filters: expect.arrayContaining([expect.objectContaining({ or: expect.any(Array) })])
+      })
+    );
+    expect(boxed.messages.length).toBeGreaterThan(0);
+  });
+
+  it("filters box outbound by a before cursor and skips the keyset when there is none", async () => {
+    const phone = "+15551111111";
+    const c = chain();
+    c.limit.mockResolvedValue({ data: [], error: null });
+    vi.mocked(isVpsReadMode).mockResolvedValue(true);
+    vi.mocked(readMovedRows).mockResolvedValue([] as never);
+    await listMessagesForCustomerPage(
+      "biz",
+      phone,
+      { before: "2026-05-01T00:00:00.000Z" },
+      makeDb(c) as never
+    );
+    expect(readMovedRows).toHaveBeenCalledWith(
+      "biz",
+      expect.objectContaining({
+        filters: expect.arrayContaining([
+          expect.objectContaining({ column: "created_at", op: "lt" })
+        ])
+      })
+    );
+    vi.mocked(readMovedRows).mockClear();
+    await listMessagesForCustomerPage("biz", phone, { limit: 5 }, makeDb(c) as never);
+    const filters = vi.mocked(readMovedRows).mock.calls.at(-1)?.[1] as {
+      filters: Array<{ or?: unknown; column?: string }>;
+    };
+    expect(filters.filters.some((filter) => filter.or)).toBe(false);
+    expect(filters.filters.some((filter) => filter.column === "created_at")).toBe(false);
   });
 });
 

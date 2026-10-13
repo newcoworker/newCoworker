@@ -9,7 +9,8 @@ import {
   mergeNotificationContactsForDisplay
 } from "@/lib/db/notification-preferences";
 import { getPublicWhatsAppConnection } from "@/lib/db/whatsapp-connections";
-import { getNotifications } from "@/lib/db/notifications";
+import { listDashboardResourcePage } from "@/lib/dashboard/resource-page";
+import type { NotificationRow } from "@/lib/db/notifications";
 import { resolveContactNames, type ContactName } from "@/lib/db/contact-names";
 import { getTranscriptByCallControlId } from "@/lib/db/voice-transcripts";
 import {
@@ -62,7 +63,7 @@ export default async function NotificationsPage(props: {
   // own address and phone), so nothing of the operator's leaks into it.
   // Prefs and the recent list are independent, one parallel group (for
   // residency tenants the notifications read is a tunnel round-trip).
-  const [prefs, recent, whatsappConnected] = await Promise.all([
+  const [prefs, notificationPage, whatsappConnected] = await Promise.all([
     businessId && businessRow
       ? getOrCreateNotificationPreferences(businessId, {
           contactSeeds: {
@@ -73,7 +74,9 @@ export default async function NotificationsPage(props: {
           }
         })
       : Promise.resolve(null),
-    businessId ? getNotifications(businessId, { limit: 25 }) : Promise.resolve([]),
+    businessId
+      ? listDashboardResourcePage(businessId, "notifications")
+      : Promise.resolve({ rows: [] as NotificationRow[], nextCursor: null as string | null }),
     // Gates the "WhatsApp instead of SMS" toggle. ACTIVE, not merely
     // present: an inactive connection cannot deliver, and the dispatcher
     // will not honor the preference for one either. A read blip renders the
@@ -105,6 +108,7 @@ export default async function NotificationsPage(props: {
   // digest is built server-side (Edge) where the names aren't available, so we
   // resolve and substitute at render time; this also retroactively names older
   // notifications. A resolver failure leaves the raw numbers untouched.
+  const recent = notificationPage.rows as NotificationRow[];
   const eventE164s = recent
     .flatMap((n) => notificationEventLinks(n))
     .map((ev) => eventLinkE164(ev.href))
@@ -218,6 +222,7 @@ export default async function NotificationsPage(props: {
             <NotificationList
               businessId={businessId}
               initial={recentWithNames}
+              initialCursor={notificationPage.nextCursor}
               highlightLogId={highlightLogId}
             />
           </Card>

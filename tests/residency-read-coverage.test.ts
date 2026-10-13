@@ -319,7 +319,9 @@ const DYNAMIC_TABLE_SITES: Record<string, string> = {
   "src/lib/connections/reauth.ts::listConnectionReauthBannerState":
     "same eight connection tables as markConnectionNeedsReauth: not residency-moved, central is the only copy",
   "supabase/functions/telnyx-voice-call-end/index.ts::wtLookupName":
-    "generic single-column lookup helper; engine posture"
+    "generic single-column lookup helper; engine posture",
+  "src/lib/dashboard/resource-page.ts::listDashboardResourcePage":
+    "DASHBOARD_RESOURCES. The two purged specs (notifications, scheduled_sms) return through readMovedRows when isVpsReadMode is on, before this from(). Every other spec is not purged. The dynamic from() is the supabase-mode and kept-central path"
 };
 
 /**
@@ -347,7 +349,15 @@ const RPC_SURFACES: Record<string, string> = {
   residency_journal_row:
     "the journal trigger itself: reads the parent row to resolve business_id before journaling",
   residency_backfill_business:
-    "the backfill itself: reads central rows to seed a tenant box before the parity gate"
+    "the backfill itself: reads central rows to seed a tenant box before the parity gate",
+  dashboard_call_history_page:
+    "reads voice_call_transcripts (purged) and contacts (kept). listCallHistoryPage calls it only when isVpsReadMode is false. A vps tenant is read with readMovedRows, so this function never serves a purged copy",
+  dashboard_sms_threads_page:
+    "reads sms_outbound_log (purged) and contacts (kept). The vps caller passes p_include_outbound false, so the outbound arm matches nothing, and box outbound is merged in application code. Supabase-mode callers include outbound because those rows are still central",
+  dashboard_contacts_page:
+    "reads contacts, which is KEPT central, so a central page is the fresh copy",
+  dashboard_contact_tags:
+    "reads contacts, which is KEPT central, so the tag list is the fresh copy"
 };
 
 // ── migration scan for the RPC surface ──────────────────────────────────

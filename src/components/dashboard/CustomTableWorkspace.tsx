@@ -15,6 +15,7 @@ import { useRouter } from "next/navigation";
 import { Columns3, History, Plus, RefreshCw, Search, X } from "lucide-react";
 import { Card } from "@/components/ui/Card";
 import { CustomTableGrid } from "@/components/dashboard/CustomTableGrid";
+import { InfiniteScrollFooter } from "@/components/dashboard/InfiniteScrollFooter";
 import { CustomTableHistory } from "@/components/dashboard/CustomTableHistory";
 import { TableColumnsEditor } from "@/components/dashboard/TableColumnsEditor";
 import { TableRowDrawer } from "@/components/dashboard/TableRowDrawer";
@@ -63,6 +64,9 @@ export function CustomTableWorkspace({
   const router = useRouter();
   const [table, setTable] = useState(initialTable);
   const [rows, setRows] = useState<CustomTableRowWithContact[] | null>(null);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [moreError, setMoreError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [panel, setPanel] = useState<Panel>(openColumns ? "columns" : "none");
   const [history, setHistory] = useState<CustomTableHistoryEntry[] | null>(null);
@@ -78,13 +82,20 @@ export function CustomTableWorkspace({
   const load = useCallback(
     async (search: string) => {
       setLoading(true);
+      setMoreError(null);
       try {
         const params = search.trim() ? `&q=${encodeURIComponent(search.trim())}` : "";
         const data = await fetch(`${base}/rows?${suffix}${params}`, { cache: "no-store" }).then(
-          (r) => readEnvelope<{ table: CustomTable; rows: CustomTableRowWithContact[] }>(r)
+          (r) =>
+            readEnvelope<{
+              table: CustomTable;
+              rows: CustomTableRowWithContact[];
+              nextCursor: string | null;
+            }>(r)
         );
         setTable(data.table);
         setRows(data.rows);
+        setNextCursor(data.nextCursor ?? null);
       } catch (e) {
         setError(e instanceof Error ? e.message : t("loadFailed"));
         setRows(null);
@@ -94,6 +105,36 @@ export function CustomTableWorkspace({
     },
     [base, suffix, t]
   );
+
+  const loadMore = useCallback(async () => {
+    if (!nextCursor || loadingMore) return;
+    setLoadingMore(true);
+    setMoreError(null);
+    try {
+      const params = new URLSearchParams();
+      params.set("cursor", nextCursor);
+      if (query.trim()) params.set("q", query.trim());
+      const data = await fetch(`${base}/rows?${suffix}&${params.toString()}`, {
+        cache: "no-store"
+      }).then((r) =>
+        readEnvelope<{ rows: CustomTableRowWithContact[]; nextCursor: string | null }>(r)
+      );
+      setRows((prev) => {
+        const seen = new Set((prev ?? []).map((row) => row.id));
+        const fresh = data.rows.filter((row) => !seen.has(row.id));
+        if (fresh.length === 0) {
+          setNextCursor(null);
+          return prev;
+        }
+        return [...(prev ?? []), ...fresh];
+      });
+      setNextCursor(data.rows.length === 0 ? null : (data.nextCursor ?? null));
+    } catch {
+      setMoreError("load");
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [base, nextCursor, loadingMore, query, suffix]);
 
   useEffect(() => {
     void load(query);
@@ -447,15 +488,23 @@ export function CustomTableWorkspace({
       )}
 
       {rows !== null && rows.length > 0 && (
-        <CustomTableGrid
-          fields={table.fields}
-          rows={rows}
-          showContactColumn={table.rowLink === "contact"}
-          canEdit
-          onSaveCell={saveCell}
-          onOpenRow={setDrawerRowId}
-          onDeleteRow={(rowId) => void deleteRow(rowId)}
-        />
+        <>
+          <CustomTableGrid
+            fields={table.fields}
+            rows={rows}
+            showContactColumn={table.rowLink === "contact"}
+            canEdit
+            onSaveCell={saveCell}
+            onOpenRow={setDrawerRowId}
+            onDeleteRow={(rowId) => void deleteRow(rowId)}
+          />
+          <InfiniteScrollFooter
+            hasMore={nextCursor !== null}
+            loading={loadingMore}
+            error={moreError}
+            onLoadMore={() => void loadMore()}
+          />
+        </>
       )}
 
       {drawerRow && (

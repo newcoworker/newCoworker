@@ -26,7 +26,9 @@
  */
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import { decodeKeysetCursor, encodeKeysetCursor } from "@/lib/dashboard/keyset";
 import { isVpsReadMode, readMovedRows } from "@/lib/residency/read";
+import type { DataApiFilter } from "@/lib/residency/contract";
 import { softDeleteContentRows } from "@/lib/residency/row-delete";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
@@ -152,16 +154,6 @@ export type SmsMessage = {
   channel?: "sms" | "rcs";
 };
 
-export type SmsConversation = {
-  customerE164: string;
-  lastMessageAt: string;
-  /** Preview text, last inbound message, or last outbound if no inbound text recoverable. */
-  lastMessage: string;
-  /** Whether the most recent exchange ended in `done`. */
-  lastStatus: SmsJobRow["status"];
-  messageCount: number;
-};
-
 export const DEFAULT_LIST_LIMIT = 50;
 export const MAX_LIST_LIMIT = 200;
 
@@ -226,10 +218,7 @@ export function customerE164FromPayload(
   const data = (payload as { data?: { payload?: Record<string, unknown> } }).data;
   const inner = data?.payload;
   if (!inner) return null;
-  const from = inner["from"] as
-    | { phone_number?: string }
-    | string
-    | undefined;
+  const from = inner["from"] as { phone_number?: string } | string | undefined;
   if (typeof from === "string" && isRenderableSender(from)) return from;
   if (
     from &&
@@ -242,136 +231,12 @@ export function customerE164FromPayload(
   return null;
 }
 
-/**
- * Group the most-recent N inbound jobs PLUS worker-initiated outbound sends
- * into per-customer conversations. Sorted by most-recent activity first.
- * Rows without a parseable customer number are skipped (typically Telnyx
- * delivery receipts that landed in the wrong table, defence against schema
- * drift).
- */
-export async function listConversationsForBusiness(
-  businessId: string,
-  options: { limit?: number } = {},
-  client?: SupabaseClient
-): Promise<SmsConversation[]> {
-  const db = client ?? (await createSupabaseServiceClient());
-  const limit = clampLimit(options.limit);
-  // Pull a generous window so a single customer with N inbound bursts
-  // doesn't push other customers off the page. We over-fetch up to 4x
-  // the requested conversation count and dedupe in JS.
-  const { data, error } = await db
-    .from("sms_inbound_jobs")
-    .select(SMS_JOB_SELECT)
-    .eq("business_id", businessId)
-    .is("deleted_at", null)
-    .order("created_at", { ascending: false })
-    .limit(Math.min(limit * 4, MAX_LIST_LIMIT * 4));
-  if (error) {
-    throw new Error(`listConversationsForBusiness: ${error.message}`);
-  }
-  let outboundRows: OutboundLogRow[];
-    const vpsReadMode = await isVpsReadMode(businessId, db);
-  if (vpsReadMode) {
-    outboundRows = await readMovedRows<OutboundLogRow>(businessId, {
-      table: "sms_outbound_log",
-      columns: OUTBOUND_LOG_COLUMNS,
-      filters: [
-        { column: "business_id", op: "eq", value: businessId },
-        { column: "deleted_at", op: "is", value: null }
-      ],
-      order: [{ column: "created_at", ascending: false }],
-      limit: Math.min(limit * 4, MAX_LIST_LIMIT * 4)
-    });
-  } else {
-    const { data: outboundData, error: outboundError } = await db
-      .from("sms_outbound_log")
-      .select(OUTBOUND_LOG_SELECT)
-      .eq("business_id", businessId)
-      .is("deleted_at", null)
-      .order("created_at", { ascending: false })
-      .limit(Math.min(limit * 4, MAX_LIST_LIMIT * 4));
-    if (outboundError) {
-      throw new Error(`listConversationsForBusiness: ${outboundError.message}`);
-    }
-    outboundRows = (outboundData as OutboundLogRow[] | null) ?? [];
-  }
-  const rows = (data as SmsJobRow[] | null) ?? [];
-  const byCustomer = new Map<string, SmsConversation>();
-  for (const row of rows) {
-    const cust = customerE164FromPayload(row.payload);
-    if (!cust) continue;
-    const inboundText = inboundTextFromPayload(row.payload);
-    const outboundText = outboundReplyFromRow(row);
-    const preview = inboundText || outboundText || "(no text)";
-    // Count EXPANDED messages (matching listMessagesForCustomer), so the
-    // "5 msgs" pill on the index page agrees with the message count the
-    // user sees inside the thread. Bugbot caught this mismatch on PR #69:
-    // a job with both inbound text + outbound reply expands to TWO
-    // messages, not one. See discussion_r3192...82.
-    const expandedThisRow =
-      (inboundText ? 1 : 0) + (outboundText ? 1 : 0);
-    if (expandedThisRow === 0) {
-      // Defensive: if neither side parsed, still count one row so the
-      // conversation doesn't accidentally get pruned to zero.
-      const existing0 = byCustomer.get(cust);
-      if (!existing0) {
-        byCustomer.set(cust, {
-          customerE164: cust,
-          lastMessageAt: row.created_at,
-          lastMessage: preview,
-          lastStatus: row.status,
-          messageCount: 1
-        });
-      } else {
-        existing0.messageCount += 1;
-      }
-      continue;
-    }
-    const existing = byCustomer.get(cust);
-    if (!existing) {
-      byCustomer.set(cust, {
-        customerE164: cust,
-        lastMessageAt: row.created_at,
-        lastMessage: preview,
-        lastStatus: row.status,
-        messageCount: expandedThisRow
-      });
-    } else {
-      existing.messageCount += expandedThisRow;
-    }
-  }
-  // Fold worker-initiated sends in: each log row is one outbound message.
-  // Unlike the inbound loop above (which relies on newest-first iteration to
-  // set the preview), these may interleave with inbound rows in time, so the
-  // preview/timestamp only advance when the log row is strictly newer.
-  for (const row of outboundRows) {
-    const existing = byCustomer.get(row.to_e164);
-    if (!existing) {
-      byCustomer.set(row.to_e164, {
-        customerE164: row.to_e164,
-        lastMessageAt: row.created_at,
-        lastMessage: row.body,
-        lastStatus: "done",
-        messageCount: 1
-      });
-      continue;
-    }
-    existing.messageCount += 1;
-    if (row.created_at > existing.lastMessageAt) {
-      existing.lastMessageAt = row.created_at;
-      existing.lastMessage = row.body;
-      existing.lastStatus = "done";
-    }
-  }
-  return Array.from(byCustomer.values())
-    .sort((a, b) => (a.lastMessageAt < b.lastMessageAt ? 1 : -1))
-    .slice(0, limit);
-}
-
 export type SmsMessagePage = {
   messages: SmsMessage[];
-  /** True when older messages exist behind this page. Pass `before` to read them. */
+  /** True when older messages exist behind this page. Pass `before` or `cursor` to read them. */
   hasMore: boolean;
+  /** Keyset of the oldest message on this page, when another older page exists. */
+  nextCursor: string | null;
 };
 
 export type ListMessagesOptions = {
@@ -381,6 +246,12 @@ export type ListMessagesOptions = {
    * The dashboard thread passes the oldest timestamp it has already shown.
    */
   before?: string;
+  /**
+   * Keyset cursor `timestamp|messageId`. Includes the boundary row so two
+   * bubbles that share a timestamp are not skipped, then drops anything the
+   * caller already has. Prefer this over `before`.
+   */
+  cursor?: string | null;
 };
 
 /**
@@ -405,7 +276,11 @@ export async function listMessagesForCustomerPage(
   const limit = clampLimit(options.limit);
   // One extra row so a full page can be told apart from the end of the thread.
   const fetchCount = limit + 1;
-  const before = options.before;
+  const keyset = options.cursor ? decodeKeysetCursor(options.cursor) : null;
+  const before = keyset ? undefined : options.before;
+  const sourceId = keyset
+    ? keyset.id.replace(/:(inbound|outbound|flow-outbound)$/, "")
+    : null;
   // Newest-first. Sorting ascending would pull the oldest page once a
   // thread crosses the limit, hiding every recent message. Bugbot caught
   // this: see PR #69 discussion_r3192089896.
@@ -418,9 +293,16 @@ export async function listMessagesForCustomerPage(
   // A ternary, not a bare if: v8's implicit-else branch on this reassignment
   // reported as uncovered even when both sides ran.
   inboundQuery = before ? inboundQuery.lt("created_at", before) : inboundQuery;
-  const { data, error } = await inboundQuery
-    .order("created_at", { ascending: false })
-    .limit(fetchCount);
+  if (keyset && sourceId) {
+    const ts = `"${keyset.at}"`;
+    const id = `"${sourceId}"`;
+    inboundQuery = inboundQuery.or(
+      `created_at.lt.${ts},and(created_at.eq.${ts},id.lte.${id})`
+    );
+  }
+  let orderedInbound = inboundQuery.order("created_at", { ascending: false });
+  orderedInbound = keyset ? orderedInbound.order("id", { ascending: false }) : orderedInbound;
+  const { data, error } = await orderedInbound.limit(fetchCount);
   if (error) {
     throw new Error(`listMessagesForCustomer: ${error.message}`);
   }
@@ -428,16 +310,23 @@ export async function listMessagesForCustomerPage(
   let outboundRows: OutboundLogRow[];
   const vpsReadMode = await isVpsReadMode(businessId, db);
   if (vpsReadMode) {
-    const filters: Array<{
-      column: string;
-      op: "eq" | "is" | "lt";
-      value: string | null;
-    }> = [
+    const filters: DataApiFilter[] = [
       { column: "business_id", op: "eq", value: businessId },
       { column: "to_e164", op: "eq", value: customerE164 },
       { column: "deleted_at", op: "is", value: null }
     ];
     if (before) filters.push({ column: "created_at", op: "lt", value: before });
+    if (keyset && sourceId) {
+      filters.push({
+        or: [
+          [{ column: "created_at", op: "lt", value: keyset.at }],
+          [
+            { column: "created_at", op: "eq", value: keyset.at },
+            { column: "id", op: "lte", value: sourceId }
+          ]
+        ]
+      });
+    }
     outboundRows = await readMovedRows<OutboundLogRow>(businessId, {
       table: "sms_outbound_log",
       columns: OUTBOUND_LOG_COLUMNS,
@@ -453,9 +342,18 @@ export async function listMessagesForCustomerPage(
       .eq("to_e164", customerE164)
       .is("deleted_at", null);
     outboundQuery = before ? outboundQuery.lt("created_at", before) : outboundQuery;
-    const { data: outboundData, error: outboundError } = await outboundQuery
-      .order("created_at", { ascending: false })
-      .limit(fetchCount);
+    if (keyset && sourceId) {
+      const ts = `"${keyset.at}"`;
+      const id = `"${sourceId}"`;
+      outboundQuery = outboundQuery.or(
+        `created_at.lt.${ts},and(created_at.eq.${ts},id.lte.${id})`
+      );
+    }
+    let orderedOutbound = outboundQuery.order("created_at", { ascending: false });
+    orderedOutbound = keyset
+      ? orderedOutbound.order("id", { ascending: false })
+      : orderedOutbound;
+    const { data: outboundData, error: outboundError } = await orderedOutbound.limit(fetchCount);
     if (outboundError) {
       throw new Error(`listMessagesForCustomer: ${outboundError.message}`);
     }
@@ -525,12 +423,24 @@ export async function listMessagesForCustomerPage(
   // A reply's timestamp is the job's updated_at, which can sit at or after
   // the cursor even when the job's created_at is older. Drop those so a
   // page never repeats a bubble the caller already has.
-  const older = before ? messages.filter((m) => m.timestamp < before) : messages;
+  const older = keyset
+    ? messages.filter(
+        (m) => m.timestamp < keyset.at || (m.timestamp === keyset.at && m.id < keyset.id)
+      )
+    : before
+      ? messages.filter((m) => m.timestamp < before)
+      : messages;
   const hasMore = older.length > limit;
   // Keep the most recent `limit` expanded messages (slice from the END
   // of the chronological array) so we never drop a reply paired with the
   // row that hit the SQL limit.
-  return { messages: older.slice(-limit), hasMore };
+  const pageMessages = older.slice(-limit);
+  const oldest = pageMessages[0];
+  return {
+    messages: pageMessages,
+    hasMore,
+    nextCursor: hasMore && oldest ? encodeKeysetCursor(oldest.timestamp, oldest.id) : null
+  };
 }
 
 /**
