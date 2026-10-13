@@ -34,8 +34,8 @@ function makeSandbox(): { dir: string; bin: string } {
 set -euo pipefail
 {
   printf '%s' "$1"
-  for a in "${@:2}"; do printf '\t%s' "$a"; done
-  printf '\n'
+  for a in "\${@:2}"; do printf '\\t%s' "$a"; done
+  printf '\\n'
 } >> "$STUB_DIR/gh.log"
 
 jq_filter=""
@@ -59,63 +59,63 @@ apply_jq() {
   fi
 }
 
-if [ "${1:-}" = "workflow" ] && [ "${2:-}" = "run" ]; then
-  printf '%s\n' "$*" >> "$STUB_DIR/workflow-runs.txt"
+if [ "\${1:-}" = "workflow" ] && [ "\${2:-}" = "run" ]; then
+  printf '%s\\n' "$*" >> "$STUB_DIR/workflow-runs.txt"
   exit 0
 fi
 
-if [ "${1:-}" = "pr" ] && [ "${2:-}" = "view" ]; then
+if [ "\${1:-}" = "pr" ] && [ "\${2:-}" = "view" ]; then
   if [ -f "$STUB_DIR/pr.json" ]; then
-    apply_jq "$(cat "$STUB_DIR/pr.json")"
+    apply_jq "\$(cat "$STUB_DIR/pr.json")"
   else
     apply_jq '{"headRefName":"","headRefOid":"","isDraft":false,"isCrossRepository":false}'
   fi
   exit 0
 fi
 
-if [[ "$endpoint" == *"/check-runs" ]]; then
-  n=$(cat "$STUB_DIR/check-calls" 2>/dev/null || echo 0)
-  n=$((n + 1))
-  echo "$n" > "$STUB_DIR/check-calls"
-  f="$STUB_DIR/check-runs-${n}.json"
-  if [ ! -f "$f" ]; then f="$STUB_DIR/check-runs.json"; fi
-  if [ ! -f "$f" ]; then
+if [[ "\$endpoint" == *"/check-runs" ]]; then
+  n=\$(cat "$STUB_DIR/check-calls" 2>/dev/null || echo 0)
+  n=\$((n + 1))
+  echo "\$n" > "$STUB_DIR/check-calls"
+  f="$STUB_DIR/check-runs-\${n}.json"
+  if [ ! -f "\$f" ]; then f="$STUB_DIR/check-runs.json"; fi
+  if [ ! -f "\$f" ]; then
     apply_jq '{"check_runs":[]}'
     exit 0
   fi
-  apply_jq "$(cat "$f")"
+  apply_jq "\$(cat "\$f")"
   exit 0
 fi
 
-if [[ "$endpoint" == *"/pulls" ]]; then
-  apply_jq "$(cat "$STUB_DIR/commit-pulls.json")"
+if [[ "\$endpoint" == *"/pulls" ]]; then
+  apply_jq "\$(cat "$STUB_DIR/commit-pulls.json")"
   exit 0
 fi
 
-if [[ "$endpoint" == *"/actions/workflows/"*"/runs"* ]]; then
+if [[ "\$endpoint" == *"/actions/workflows/"*"/runs"* ]]; then
   if [ -f "$STUB_DIR/workflow-runs-api.json" ]; then
-    apply_jq "$(cat "$STUB_DIR/workflow-runs-api.json")"
+    apply_jq "\$(cat "$STUB_DIR/workflow-runs-api.json")"
   else
     apply_jq '{"workflow_runs":[]}'
   fi
   exit 0
 fi
 
-if [[ "$endpoint" == *"/actions/runs/"*"/jobs" ]]; then
-  apply_jq "$(cat "$STUB_DIR/jobs.json")"
+if [[ "\$endpoint" == *"/actions/runs/"*"/jobs" ]]; then
+  apply_jq "\$(cat "$STUB_DIR/jobs.json")"
   exit 0
 fi
 
-if [[ "$endpoint" == */status ]]; then
+if [[ "\$endpoint" == */status ]]; then
   if [ -f "$STUB_DIR/commit-status.json" ]; then
-    apply_jq "$(cat "$STUB_DIR/commit-status.json")"
+    apply_jq "\$(cat "$STUB_DIR/commit-status.json")"
   else
     apply_jq '{"state":"pending","statuses":[],"total_count":0}'
   fi
   exit 0
 fi
 
-if [[ "$endpoint" == *"/contents/"* ]]; then
+if [[ "\$endpoint" == *"/contents/"* ]]; then
   if [ -f "$STUB_DIR/contents-missing" ]; then
     echo "HTTP 404: Not Found" >&2
     exit 1
@@ -412,7 +412,7 @@ describe("lupe-bugbot-wake.sh", () => {
   it("dispatches when a succeeded lupe check only skipped the review step", () => {
     const sb = makeSandbox();
     writeJson(sb.dir, "check-runs.json", {
-      check_runs: [{ name: "lupe", status: "completed", conclusion: "success" }] }
+      check_runs: [{ name: "lupe", status: "completed", conclusion: "success" }]
     });
     writeJson(sb.dir, "workflow-runs-api.json", {
       workflow_runs: [{ id: 11, status: "completed", conclusion: "success" }]
