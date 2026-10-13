@@ -20,9 +20,11 @@
  * cr_report_held, and bp_wait's when skips, for the same reason. When
  * nobody texted, bp_wait still parks for ETA + 60 after the ladder.
  *
- * Rung 4 keeps a plain sleep. It already carries the cr3_status gate, and
- * one step cannot also gate on the report. A text during that last 15
- * minutes is still caught by bp_wait when no report was captured.
+ * Rung 4 listens the same way. A plain sleep there would drop a text:
+ * bp_wait only matches messages that arrive after it parks. The card and
+ * mailbox reads still carry the cr3_status gate, so a phone already found
+ * is not read again. The gap itself is not gated that way, because one
+ * step cannot require both "still missing" and "no report yet".
  *
  * Each rung, inside the previous rung's arm so a "found" phone stops the
  * rest: sleep 15 min, claim-button retry only while claim_state contains
@@ -47,8 +49,8 @@
  * with the old ladders: a phone that arrives on a later rung tells the team
  * and does not send a second seller intro.
  *
- * Rung 4 cannot be its own branch (the depth cap is 3). Its sleep, card,
- * and mailbox steps carry when cr3_status notEquals found. Its claim click
+ * Rung 4 cannot be its own branch (the depth cap is 3). Its card and
+ * mailbox steps carry when cr3_status notEquals found. Its claim click
  * keeps the NOT CONFIRMED when, so an unconfirmed claim still gets one more
  * click after the phone is already in hand, without another owner text.
  *
@@ -188,7 +190,7 @@ function rungSteps(
   ];
   const auth = card.auth;
   if (!auth || typeof auth !== "object") throw new Error("card.auth is missing");
-  const pace = paceSteps(rung, gate);
+  const pace = paceSteps(rung);
   const connectionId = mail.connectionId;
   const fromContains = mail.fromContains;
   const matchTemplates = mail.matchTemplates;
@@ -262,19 +264,11 @@ function rungSteps(
  * Claimed leads spend that gap parked on wait_for_reply so bp_wait is not
  * the first listener. Unclaimed leads ("none" or blank phone) sleep,
  * because a wait on a non-number resolves at once and would bunch the
- * portal reads. Rung 4 already has a status gate, so it stays a sleep.
+ * portal reads. Rung 4 uses the same split. A sleep on that rung would
+ * drop a text that bp_wait, which only hears messages after it parks,
+ * cannot recover.
  */
-function paceSteps(rung: number, gate: { var: string; notEquals: string } | undefined): Step[] {
-  if (gate) {
-    return [
-      {
-        id: `cr${rung}_sleep`,
-        type: "sleep",
-        minutes: RUNG_SLEEP_MINUTES,
-        when: { ...gate }
-      }
-    ];
-  }
+function paceSteps(rung: number): Step[] {
   const unclaimed: Step[] = [
     {
       id: `cr${rung}_sleep`,

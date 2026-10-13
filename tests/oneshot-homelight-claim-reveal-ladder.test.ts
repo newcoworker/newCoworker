@@ -116,9 +116,9 @@ describe("homelight-claim-reveal-ladder", () => {
     expect(afterIds[ladderAt + 1]).toBe("bp_wait_minutes");
     expect(ladderAt).toBeLessThan(waitAt);
     expect(waitAt).toBeLessThan(afterIds.indexOf("bp_branch"));
-    // 4 rungs of claim/card/mail/save/notify (20) + pacing steps (12) + two
+    // 4 rungs of claim/card/mail/save/notify (20) + pacing steps (15) + two
     // nested branches + the never-found text + the report hold + the ladder.
-    expect(countSteps(before.steps)).toBe(beforeTotal - removed.length + 37);
+    expect(countSteps(before.steps)).toBe(beforeTotal - removed.length + 40);
     const reportWait = byId(before, "bp_wait");
     expect(reportWait.when).toEqual({ var: "cr_report_held", notEquals: "1" });
     expect(byId(before, "cr_hold_report").saveAs).toBe("cr_report_held");
@@ -157,26 +157,24 @@ describe("homelight-claim-reveal-ladder", () => {
       const notify = byId(def, `cr${rung}_notify`);
       expect(sleep.type).toBe("sleep");
       expect(sleep.minutes).toBe(RUNG_SLEEP_MINUTES);
-      if (rung < RUNG_COUNT) {
-        expect(sleep.when).toEqual({ var: "claimed_agent_phone", equals: "none" });
-        const unset = byId(def, `cr${rung}_sleep_unset`);
-        expect(unset.type).toBe("sleep");
-        expect(unset.minutes).toBe(RUNG_SLEEP_MINUTES);
-        expect(unset.when).toEqual({ var: "claimed_agent_phone", blank: true });
-        const watch = byId(def, `cr${rung}_watch`);
-        expect(watch.type).toBe("wait_for_reply");
-        expect(watch.phoneVar).toBe("claimed_agent_phone");
-        expect(watch.saveAs).toBe("agent_report");
-        expect(watch.timeoutMinutes).toBe(RUNG_SLEEP_MINUTES);
-        if (rung === 1) {
-          expect(watch.when).toBeUndefined();
-        } else {
-          expect(watch.when).toEqual({ var: "agent_report", equals: "no_reply" });
-          expect(byId(def, `cr${rung}_pace`).when).toEqual({
-            var: "agent_report",
-            notEquals: "no_reply"
-          });
-        }
+      expect(sleep.when).toEqual({ var: "claimed_agent_phone", equals: "none" });
+      const unset = byId(def, `cr${rung}_sleep_unset`);
+      expect(unset.type).toBe("sleep");
+      expect(unset.minutes).toBe(RUNG_SLEEP_MINUTES);
+      expect(unset.when).toEqual({ var: "claimed_agent_phone", blank: true });
+      const watch = byId(def, `cr${rung}_watch`);
+      expect(watch.type).toBe("wait_for_reply");
+      expect(watch.phoneVar).toBe("claimed_agent_phone");
+      expect(watch.saveAs).toBe("agent_report");
+      expect(watch.timeoutMinutes).toBe(RUNG_SLEEP_MINUTES);
+      if (rung === 1) {
+        expect(watch.when).toBeUndefined();
+      } else {
+        expect(watch.when).toEqual({ var: "agent_report", equals: "no_reply" });
+        expect(byId(def, `cr${rung}_pace`).when).toEqual({
+          var: "agent_report",
+          notEquals: "no_reply"
+        });
       }
       expect(claim.type).toBe("browse_action");
       expect(claim.when).toEqual(CLAIM_WHEN);
@@ -217,7 +215,7 @@ describe("homelight-claim-reveal-ladder", () => {
     const rung3 = byId(def, "cr_rung3");
     expect(rung2.branches?.[0].condition).toEqual({ var: "cr1_status", notEquals: "found" });
     expect(rung3.branches?.[0].condition).toEqual({ var: "cr2_status", notEquals: "found" });
-    expect(byId(def, "cr4_sleep").when).toEqual({ var: "cr3_status", notEquals: "found" });
+    expect(byId(def, "cr4_watch").when).toEqual({ var: "agent_report", equals: "no_reply" });
     expect(byId(def, "cr4_card").when).toEqual({ var: "cr3_status", notEquals: "found" });
     expect(byId(def, "cr4_mail").when).toEqual({ var: "cr3_status", notEquals: "found" });
     const hold = byId(def, "cr_hold_report");

@@ -550,6 +550,7 @@ when it is `none` or blank. Rungs 2 and 3 wait again only while
 into a sleep so a timeout cannot overwrite it. `cr_hold_report` then
 sets `cr_report_held`, and `bp_wait.when` skips for the same reason. No
 report yet: `bp_wait` still parks for ETA + 60 after the ladder. Rung 4
-stays a plain sleep because it already has the `cr3_status` gate. Do not
-move the ladder back behind `bp_branch`.
+listens the same way. A sleep there drops a text, because `bp_wait` only
+matches messages that arrive after it parks. The card read still skips
+once `cr3_status` is found. Do not move the ladder back behind `bp_branch`.
 

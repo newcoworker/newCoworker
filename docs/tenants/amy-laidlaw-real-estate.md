@@ -1672,8 +1672,8 @@ confirmed, contact-card read with a screenshot, mailbox read looking back
 240 minutes, then one upsert of the contact and one notify_lead_owner team text
 with that screenshot once the rung finds a seller phone. The save is
 what the old late ladders did before they texted, so the new phone is
-filed and the owner lookup can see it. A claimed lead spends each of the first
-three gaps parked on wait_for_reply for claimed_agent_phone, so an agent
+filed and the owner lookup can see it. A claimed lead spends each
+gap parked on wait_for_reply for claimed_agent_phone, so an agent
 report during the search is kept and bp_wait does not overwrite it. An
 unclaimed lead sleeps those 15 minutes, because a wait on phone "none"
 would resolve immediately. The card read skips HomeLight's already-claimed
