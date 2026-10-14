@@ -183,6 +183,7 @@ describe("runEmailCoworkerTurn", () => {
     const gates = mockTurn.mock.calls[0][0].actionToolGates!;
     expect(gates).toMatchObject({
       calendar_find_slots: true,
+      calendar_search_events: true,
       calendar_book_appointment: true,
       calendar_reschedule_appointment: true,
       calendar_cancel_appointment: true,
@@ -205,6 +206,7 @@ describe("runEmailCoworkerTurn", () => {
     expect(mockTurn.mock.calls[0][0].includeCreationTools).toBe(false);
     // Bounded so the reply send still fits inside the poll route's 60s.
     expect(mockTurn.mock.calls[0][0].budgetMs).toBe(EMAIL_TURN_BUDGET_MS);
+    expect(mockTurn.mock.calls[0][0].calendarSearchAudience).toBe("customer");
     expect(EMAIL_TURN_BUDGET_MS).toBeLessThan(60_000);
     // Gates are read from the EMAIL surface's own toggles, not the owner's.
     for (const call of mockToolEnabled.mock.calls) {

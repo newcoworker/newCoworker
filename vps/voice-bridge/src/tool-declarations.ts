@@ -92,6 +92,26 @@ export function buildVoiceToolDeclarations(): VoiceToolDeclaration[] {
       }
     },
     {
+      name: "calendar_search_events",
+      description:
+        "Find upcoming events for one caller on the calendars this business reads. Pass their email. A name alone is not searched on this channel, and other guests are left off the result. days defaults to the Book up to setting on Bookings, or 14 when that is not set, and cannot exceed that window or 60. Returns the title, start, end, and which calendar.",
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          email: { type: Type.STRING, description: "Attendee email to match exactly." },
+          name: {
+            type: Type.STRING,
+            description: "Not used on this channel. Pass an email."
+          },
+          days: {
+            type: Type.NUMBER,
+            description: "How many days ahead to search. Defaults to the Book up to setting, or 14 when that is not set. Cannot exceed that window or 60."
+          }
+        },
+        required: []
+      }
+    },
+    {
       name: "calendar_book_appointment",
       description:
         "Book an appointment on the business calendar. Only call AFTER `calendar_find_slots` confirmed a slot AND the caller has said yes to that ONE specific time out loud, never book while they are still choosing between options, and never book more than one slot per caller. On success, confirm the day and time by reading the result's `startLocal` back to the caller, never work out the day yourself. Mention a calendar invite ONLY if the result's `inviteEmail` is set; when it is null the caller gets NO invite, do not promise one (offer a text confirmation via `send_follow_up_sms` instead). If the result has detail `attendee_already_booked`, this caller ALREADY has an upcoming appointment, tell them its `existingStartLocal` time and follow the result's message (keep it, move it with `calendar_reschedule_appointment`, or cancel it); only retry with `allowAdditional` true after they explicitly confirm they want a separate additional appointment. If the result has detail `booking_link_created` with a `bookingLink` (Calendly accounts), the appointment is NOT booked yet, text the link to the caller with `send_follow_up_sms` and tell them to complete the booking there; never describe it as confirmed.",

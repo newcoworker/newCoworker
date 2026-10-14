@@ -12,7 +12,7 @@
  *     schemas + per-tool Settings enforcement + the failure-guidance copy).
  *
  * Info + lead gen ONLY: knowledge lookup, lead capture, calendar
- * find/book, inline document share. NO SMS, NO email, NO calls, NO image
+ * find/search/book, inline document share. NO SMS, NO email, NO calls, NO image
  * generation, visitors are untrusted, and an unknown tool name fails
  * closed here exactly like it does on the webhook path. Do NOT add
  * side-effect tools without revisiting that threat model.
@@ -24,6 +24,7 @@ import { isAgentToolEnabled } from "@/lib/db/agent-tool-settings";
 import { lookupBusinessKnowledge } from "@/lib/knowledge-tools/handlers";
 import { captureWebchatLead } from "@/lib/webchat/lead-capture";
 import { findCalendarSlots, bookCalendarAppointment } from "@/lib/calendar-tools/handlers";
+import { searchCalendarEventsTool } from "@/lib/calendar-tools/event-search-all";
 import { shareDocumentTool } from "@/lib/documents/tool-handlers";
 
 export type WebchatToolResult = {
@@ -101,6 +102,20 @@ export const WEBCHAT_TOOL_DECLARATIONS: GeminiFunctionDeclaration[] = [
     }
   },
   {
+    name: "webchat_calendar_search_events",
+    description:
+      "Find upcoming events for one website visitor on the calendars this business reads. Pass their email. A name alone is not searched on this channel, and other guests are left off the result. days defaults to the Book up to setting on Bookings, or 14 when that is not set, and cannot exceed that window or 60. Returns the title, start, end, and which calendar.",
+    parameters: {
+      type: "object",
+      properties: {
+        email: { type: "string", description: "Attendee email to match exactly." },
+        name: { type: "string", description: "Not used on this channel. Pass an email." },
+        days: { type: "number", description: "How many days ahead to search. Defaults to the Book up to setting, or 14 when that is not set. Cannot exceed that window or 60." }
+      },
+      required: []
+    }
+  },
+  {
     name: "webchat_calendar_book_appointment",
     description:
       "Book an appointment on the owner connected calendar for a website visitor. This tool is the ONLY way an appointment gets created, never tell the visitor an appointment is booked unless this call returned success. Confirm the time with the visitor before booking. Times must be ISO 8601 with timezone offset. Confirm the booked day and time by quoting the result startLocal field verbatim. If it fails with detail attendee_already_booked, the visitor ALREADY has an upcoming appointment, tell them its existingStartLocal time and that the team can move or cancel it; do NOT book another one.",
@@ -146,6 +161,7 @@ export const WEBCHAT_ENGINE_TOOL_GATES: Record<string, { toolKey: string }> = {
   webchat_business_knowledge_lookup: { toolKey: "business_knowledge_lookup" },
   webchat_capture_lead: { toolKey: "capture_lead" },
   webchat_calendar_find_slots: { toolKey: "calendar_find_slots" },
+  webchat_calendar_search_events: { toolKey: "calendar_search_events" },
   webchat_calendar_book_appointment: { toolKey: "calendar_book_appointment" },
   webchat_document_share: { toolKey: "document_share" }
 };
@@ -161,6 +177,11 @@ const captureLeadArgsSchema = z.object({
   interest: z.string().max(1000).optional(),
   notes: z.string().max(2000).optional(),
   sessionRef: z.string().max(64).optional()
+});
+const searchEventsArgsSchema = z.object({
+  email: z.string().max(320).optional(),
+  name: z.string().max(200).optional(),
+  days: z.number().int().min(1).max(60).optional()
 });
 const findSlotsArgsSchema = z.object({
   purpose: z.string().max(200).optional(),
@@ -215,6 +236,7 @@ export type WebchatToolExecutorDeps = {
   knowledgeLookup?: typeof lookupBusinessKnowledge;
   captureLead?: typeof captureWebchatLead;
   findSlots?: typeof findCalendarSlots;
+  searchEvents?: typeof searchCalendarEventsTool;
   bookAppointment?: typeof bookCalendarAppointment;
   shareDocument?: typeof shareDocumentTool;
 };
@@ -238,6 +260,7 @@ export async function executeWebchatEngineTool(
   const knowledgeLookup = deps.knowledgeLookup ?? lookupBusinessKnowledge;
   const captureLead = deps.captureLead ?? captureWebchatLead;
   const findSlots = deps.findSlots ?? findCalendarSlots;
+  const searchEvents = deps.searchEvents ?? searchCalendarEventsTool;
   const bookAppointment = deps.bookAppointment ?? bookCalendarAppointment;
   const shareDocument = deps.shareDocument ?? shareDocumentTool;
   /* c8 ignore stop */
@@ -274,6 +297,13 @@ export async function executeWebchatEngineTool(
       }
       return findSlots(businessId, parsed.data);
     }
+    case "webchat_calendar_search_events": {
+      const parsed = searchEventsArgsSchema.safeParse(args);
+      if (!parsed.success) {
+        return { ok: false, detail: `invalid_args:${parsed.error.issues[0]?.message}` };
+      }
+      return searchEvents(businessId, parsed.data, { audience: "customer" });
+    }
     case "webchat_calendar_book_appointment": {
       const parsed = bookAppointmentArgsSchema.safeParse(args);
       if (!parsed.success) {
@@ -293,8 +323,7 @@ export async function executeWebchatEngineTool(
       }
       return booked;
     }
-    // webchat_document_share by exhaustiveness: WEBCHAT_ENGINE_TOOL_GATES
-    // allowlisted the name above, and the other four cases are handled.
+    // webchat_document_share is the remaining allowlisted name.
     default: {
       const parsed = documentShareArgsSchema.safeParse(args);
       if (!parsed.success) {

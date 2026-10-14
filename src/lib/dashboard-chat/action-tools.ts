@@ -55,6 +55,7 @@ import { deliverWhatsApp } from "@/lib/whatsapp/deliver";
 import { normalizeContactNumber } from "@/lib/telnyx/format";
 import { smsReachability } from "@/lib/phone/deliverability";
 import { findCalendarSlots, bookCalendarAppointment } from "@/lib/calendar-tools/handlers";
+import { searchCalendarEventsTool } from "@/lib/calendar-tools/event-search-all";
 import {
   cancelCalendarAppointment,
   rescheduleCalendarAppointment
@@ -95,6 +96,7 @@ export const ACTION_TOOL_NAMES = [
   "send_whatsapp",
   "schedule_text",
   "calendar_find_slots",
+  "calendar_search_events",
   "calendar_book_appointment",
   "calendar_reschedule_appointment",
   "calendar_cancel_appointment",
@@ -148,6 +150,7 @@ export type ActionToolGates = {
    */
   schedule_text: boolean;
   calendar_find_slots: boolean;
+  calendar_search_events: boolean;
   calendar_book_appointment: boolean;
   calendar_reschedule_appointment: boolean;
   calendar_cancel_appointment: boolean;
@@ -348,6 +351,43 @@ const FIND_SLOTS_DECLARATION: GeminiFunctionDeclaration = {
         description: "Appointment length in minutes (default 30)."
       },
       timezone: { type: "string", description: "IANA timezone for interpreting times (optional)." }
+    },
+    required: []
+  }
+};
+
+const SEARCH_EVENTS_DAYS_PARAM = {
+  type: "number",
+  description:
+    "How many days ahead to search. Defaults to the Book up to setting, or 14 when that is not set. Cannot exceed that window or 60."
+} as const;
+
+const SEARCH_EVENTS_DECLARATION: GeminiFunctionDeclaration = {
+  name: "calendar_search_events",
+  description:
+    "Find upcoming events on the calendars this business reads. Pass an attendee email, a name, or both. days defaults to the Book up to setting on Bookings, or 14 when that is not set, and cannot exceed that window or 60. Returns title, start, end, attendee names and emails, and which calendar.",
+  parameters: {
+    type: "object",
+    properties: {
+      email: { type: "string", description: "Attendee email to match exactly." },
+      name: { type: "string", description: "Name text to match in the title or attendee names." },
+      days: SEARCH_EVENTS_DAYS_PARAM
+    },
+    required: []
+  }
+};
+
+/** Email and a non-owner speaker may only search the person they are helping. */
+const CUSTOMER_SEARCH_EVENTS_DECLARATION: GeminiFunctionDeclaration = {
+  name: "calendar_search_events",
+  description:
+    "Find upcoming events for one person on the calendars this business reads. Pass their email. A name alone is not searched on this channel, and other guests are left off the result. days defaults to the Book up to setting on Bookings, or 14 when that is not set, and cannot exceed that window or 60. Returns the title, start, end, and which calendar.",
+  parameters: {
+    type: "object",
+    properties: {
+      email: { type: "string", description: "Attendee email to match exactly." },
+      name: { type: "string", description: "Not used on this channel. Pass an email." },
+      days: SEARCH_EVENTS_DAYS_PARAM
     },
     required: []
   }
@@ -895,6 +935,7 @@ const DECLARATIONS: Record<ActionToolName, GeminiFunctionDeclaration> = {
   send_whatsapp: SEND_WHATSAPP_DECLARATION,
   schedule_text: SCHEDULE_TEXT_DECLARATION,
   calendar_find_slots: FIND_SLOTS_DECLARATION,
+  calendar_search_events: SEARCH_EVENTS_DECLARATION,
   calendar_book_appointment: BOOK_DECLARATION,
   calendar_reschedule_appointment: RESCHEDULE_DECLARATION,
   calendar_cancel_appointment: CANCEL_DECLARATION,
@@ -921,9 +962,21 @@ const DECLARATIONS: Record<ActionToolName, GeminiFunctionDeclaration> = {
   manage_employee: MANAGE_EMPLOYEE_DECLARATION
 };
 
-/** The declarations for every gate that is ON, in stable order. */
-export function actionToolDeclarations(gates: ActionToolGates): GeminiFunctionDeclaration[] {
-  return ACTION_TOOL_NAMES.filter((name) => gates[name]).map((name) => DECLARATIONS[name]);
+/**
+ * The declarations for every gate that is ON, in stable order.
+ * Customer channels (email, and a non-owner speaker) get the search
+ * declaration that requires an email. Owner chat keeps name search.
+ */
+export function actionToolDeclarations(
+  gates: ActionToolGates,
+  options?: { calendarSearchAudience?: "owner" | "customer" }
+): GeminiFunctionDeclaration[] {
+  const customerSearch = options?.calendarSearchAudience === "customer";
+  return ACTION_TOOL_NAMES.filter((name) => gates[name]).map((name) =>
+    name === "calendar_search_events" && customerSearch
+      ? CUSTOMER_SEARCH_EVENTS_DECLARATION
+      : DECLARATIONS[name]
+  );
 }
 
 // ---------------------------------------------------------------------
@@ -1142,6 +1195,13 @@ export type ActionToolDeps = {
    * there; wording changes still go through the same confirm handshake.
    */
   flowEditSurfaceKind?: EditSurfaceKind;
+  /**
+   * Who the calendar search is for. Owner chat sees every guest. A
+   * customer channel (email from a stranger, a texter who is not the
+   * owner) only gets that person's own row. Defaults to the owner view,
+   * because this executor is the owner action surface.
+   */
+  calendarSearchAudience?: "owner" | "customer";
 };
 
 /**
@@ -1425,6 +1485,21 @@ export async function executeActionTool(
           return { ok: false, message: `invalid_args:${parsed.error.issues[0]?.message}` };
         }
         return await findSlots(businessId, parsed.data);
+      }
+      case "calendar_search_events": {
+        const parsed = z
+          .object({
+            email: z.string().max(320).optional(),
+            name: z.string().max(200).optional(),
+            days: z.number().int().min(1).max(60).optional()
+          })
+          .safeParse(call.args);
+        if (!parsed.success) {
+          return { ok: false, message: `invalid_args:${parsed.error.issues[0]?.message}` };
+        }
+        return await searchCalendarEventsTool(businessId, parsed.data, {
+          audience: deps.calendarSearchAudience ?? "owner"
+        });
       }
       case "calendar_book_appointment": {
         const parsed = bookAppointmentArgsSchema.safeParse(call.args);

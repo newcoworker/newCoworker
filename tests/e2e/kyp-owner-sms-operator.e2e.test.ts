@@ -81,6 +81,7 @@ const ALL_GATES: ActionToolGates = {
   // the deferred-send tool in production, so the replay must too.
   schedule_text: true,
   calendar_find_slots: true,
+  calendar_search_events: true,
   calendar_book_appointment: true,
   calendar_reschedule_appointment: true,
   calendar_cancel_appointment: true,

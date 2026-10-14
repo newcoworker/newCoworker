@@ -149,7 +149,8 @@ const TOOL_CALL_TIMEOUT_MS = 3500;
  */
 const TOOL_CALL_TIMEOUT_OVERRIDES_MS: Record<string, number> = {
   calendar_book_appointment: 15_000,
-  calendar_find_slots: 8_000
+  calendar_find_slots: 8_000,
+  calendar_search_events: 8_000
 };
 
 /**
@@ -699,6 +700,8 @@ function voiceToolPath(name: string): string {
       return "/api/voice/tools/knowledge";
     case "calendar_find_slots":
       return "/api/voice/tools/calendar/find-slots";
+    case "calendar_search_events":
+      return "/api/voice/tools/calendar/search-events";
     case "calendar_book_appointment":
       return "/api/voice/tools/calendar/book";
     case "calendar_join_waitlist":

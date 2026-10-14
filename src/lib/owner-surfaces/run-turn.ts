@@ -242,6 +242,7 @@ export async function runOwnerSurfaceTurn(
     // what it DOES needs the owner looking at the flow, so structural edits
     // refuse here and point at the dashboard.
     flowEditSurfaceKind: "text",
+    calendarSearchAudience: speaker.kind === "owner" ? "owner" : "customer",
     onTextDelta: args.onTextDelta,
     actionToolGates: ownerSurfaceToolGates({
       toolStates: context.toolStates,

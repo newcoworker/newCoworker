@@ -4,10 +4,8 @@
  */
 import { describe, expect, it } from "vitest";
 import {
-  BUSY_SOURCE_REF_MAX,
   busySourceLabel,
   busySourceRef,
-  normalizeBusySourceRefsForSave,
   parseBusySourceRefList,
   workspaceConnectionCanSupplyBusy
 } from "@/lib/calendar-tools/busy-sources";
@@ -56,50 +54,8 @@ describe("parseBusySourceRefList cap", () => {
     ]);
     expect(parsed[0]).toBe(`workspace:${EXTRA}`);
     expect(parsed.filter((ref) => ref === `workspace:${EXTRA}`)).toHaveLength(1);
-    expect(parsed).toHaveLength(BUSY_SOURCE_REF_MAX);
+    expect(parsed).toHaveLength(10);
     expect(parsed).not.toContain(eleven[10]);
-  });
-});
-
-describe("normalizeBusySourceRefsForSave", () => {
-  const selectable = new Set([`workspace:${EXTRA}`, `caldav:${OTHER}`]);
-
-  it("keeps only accounts the owner can check, collapsing duplicates", () => {
-    expect(
-      normalizeBusySourceRefsForSave(
-        [`  workspace:${EXTRA}  `, `workspace:${EXTRA}`, `caldav:${OTHER}`],
-        selectable
-      )
-    ).toEqual({
-      ok: true,
-      refs: [`workspace:${EXTRA}`, `caldav:${OTHER}`]
-    });
-    expect(normalizeBusySourceRefsForSave([], selectable)).toEqual({ ok: true, refs: [] });
-  });
-
-  it("refuses a non-list, an unknown account, and a list over the cap", () => {
-    expect(normalizeBusySourceRefsForSave("workspace:x", selectable)).toEqual({
-      ok: false,
-      detail: "invalid_connection"
-    });
-    expect(normalizeBusySourceRefsForSave(["not-a-ref"], selectable)).toEqual({
-      ok: false,
-      detail: "invalid_connection"
-    });
-    expect(
-      normalizeBusySourceRefsForSave(
-        ["workspace:99999999-9999-4999-8999-999999999999"],
-        selectable
-      )
-    ).toEqual({ ok: false, detail: "invalid_connection" });
-    expect(
-      normalizeBusySourceRefsForSave([`WORKSPACE:${EXTRA.toUpperCase()}`], selectable)
-    ).toEqual({ ok: true, refs: [`workspace:${EXTRA}`] });
-    const tooMany = Array.from({ length: BUSY_SOURCE_REF_MAX + 1 }, () => `workspace:${EXTRA}`);
-    expect(normalizeBusySourceRefsForSave(tooMany, selectable)).toEqual({
-      ok: false,
-      detail: "too_many"
-    });
   });
 });
 

@@ -617,6 +617,7 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
     // declaration/executor coverage in dashboard-chat-action-tools.test.ts.
     schedule_text: false,
     calendar_find_slots: true,
+    calendar_search_events: true,
     calendar_book_appointment: true,
     calendar_reschedule_appointment: true,
     calendar_cancel_appointment: true,
@@ -658,6 +659,7 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
       "business_knowledge_lookup",
       "send_sms",
       "calendar_find_slots",
+      "calendar_search_events",
       "calendar_book_appointment",
       "calendar_reschedule_appointment",
       "calendar_cancel_appointment",
@@ -672,6 +674,19 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
       "set_contact_reply_mode",
       "manage_employee"
     ]);
+    const search = chatStep.mock.calls[0][0].tools.find((t) => t.name === "calendar_search_events");
+    expect(search?.description).toMatch(/attendee email, a name, or both/);
+  });
+
+  it("tells a customer channel to pass an email and leave other guests off", async () => {
+    const chatStep = vi.fn(async (_p: GeminiChatStepParams) => textStep("ok"));
+    await runInlineChatTurn(
+      baseArgs({ actionToolGates: ALL_ON, calendarSearchAudience: "customer" }),
+      { chatStep }
+    );
+    const search = chatStep.mock.calls[0][0].tools.find((t) => t.name === "calendar_search_events");
+    expect(search?.description).toMatch(/Pass their email/);
+    expect(search?.description).toMatch(/other guests are left off/);
   });
 
   it("passes the surface's flow-edit provenance to every action tool call", async () => {
@@ -686,13 +701,15 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
       baseArgs({
         actionToolGates: ALL_ON,
         flowEditSource: "ai_edit_sms",
-        flowEditActor: "+15555550100"
+        flowEditActor: "+15555550100", // pragma: allowlist secret
+        calendarSearchAudience: "customer"
       }),
       { chatStep, runActionTool }
     );
     expect(runActionTool.mock.calls[0][2]).toMatchObject({
       flowEditSource: "ai_edit_sms",
-      flowEditActor: "+15555550100"
+      flowEditActor: "+15555550100", // pragma: allowlist secret
+      calendarSearchAudience: "customer"
     });
   });
 
@@ -830,7 +847,12 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
       },
       // Flow-edit provenance rides the deps on EVERY call, so an edit made
       // in a turn is attributable without the model being asked who it is.
-      { flowEditSource: "ai_edit", flowEditActor: null, flowEditSurfaceKind: "rich" }
+      {
+        flowEditSource: "ai_edit",
+        flowEditActor: null,
+        flowEditSurfaceKind: "rich",
+        calendarSearchAudience: "owner"
+      }
     );
     const fr = chatStep.mock.calls[1][0].contents[2].parts[0] as {
       functionResponse: { name: string; response: { result: { messageId: string } } };

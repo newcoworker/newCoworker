@@ -48,6 +48,12 @@ vi.mock("@/lib/ai-flows/db", async (importOriginal) => {
 vi.mock("@/lib/logger", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
 }));
+vi.mock("@/lib/calendar-tools/event-search-all", () => ({
+  searchCalendarEventsTool: vi.fn(async () => ({
+    ok: true,
+    data: { events: [], incomplete: false, days: 14 }
+  }))
+}));
 
 import {
   ACTION_TOOL_NAMES,
@@ -57,6 +63,7 @@ import {
   type ActionToolDeps,
   type ActionToolGates
 } from "@/lib/dashboard-chat/action-tools";
+import { searchCalendarEventsTool } from "@/lib/calendar-tools/event-search-all";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
 
@@ -904,6 +911,48 @@ describe("send_sms", () => {
     const whatsapp = decls.find((d) => d.name === "send_whatsapp");
     expect(sms?.description).toMatch(/timezone/i);
     expect(whatsapp?.description).toMatch(/timezone/i);
+  });
+});
+
+describe("calendar_search_events", () => {
+  it("passes email, name, and days through, and rejects a days value past the cap", async () => {
+    const decl = actionToolDeclarations(ALL_ON).find((d) => d.name === "calendar_search_events");
+    expect(decl?.description).toMatch(/attendee email, a name, or both/i);
+    const customer = actionToolDeclarations(ALL_ON, {
+      calendarSearchAudience: "customer"
+    }).find((d) => d.name === "calendar_search_events");
+    expect(customer?.description).toMatch(/Pass their email/);
+    expect(customer?.description).not.toMatch(/attendee names and emails/);
+    const nameParam = (customer?.parameters.properties as { name?: { description?: string } }).name;
+    expect(nameParam?.description).toMatch(/Not used on this channel/);
+    const res = await executeActionTool(
+      BIZ,
+      { name: "calendar_search_events", args: { email: "lead@example.com", days: 14 } },
+      happyDeps()
+    );
+    expect(res).toMatchObject({ ok: true, data: { days: 14 } });
+    expect(searchCalendarEventsTool).toHaveBeenCalledWith(
+      BIZ,
+      { email: "lead@example.com", days: 14 },
+      { audience: "owner" }
+    );
+    await executeActionTool(
+      BIZ,
+      { name: "calendar_search_events", args: { email: "lead@example.com" } },
+      happyDeps({ calendarSearchAudience: "customer" })
+    );
+    expect(searchCalendarEventsTool).toHaveBeenLastCalledWith(
+      BIZ,
+      { email: "lead@example.com" },
+      { audience: "customer" }
+    );
+    const bad = await executeActionTool(
+      BIZ,
+      { name: "calendar_search_events", args: { days: 0 } },
+      happyDeps()
+    );
+    expect(bad).toMatchObject({ ok: false });
+    expect(String((bad as { message?: string }).message)).toMatch(/^invalid_args:/);
   });
 });
 

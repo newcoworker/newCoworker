@@ -88,8 +88,9 @@ export const EMAIL_TURN_BUDGET_MS = 40_000;
  * anyone, flag a contact, or run an automation.
  */
 async function emailToolGates(businessId: string) {
-  const [find, book, reschedule, cancel, waitlist] = await Promise.all([
+  const [find, search, book, reschedule, cancel, waitlist] = await Promise.all([
     isAgentToolEnabled(businessId, "email", "calendar_find_slots"),
+    isAgentToolEnabled(businessId, "email", "calendar_search_events"),
     isAgentToolEnabled(businessId, "email", "calendar_book_appointment"),
     isAgentToolEnabled(businessId, "email", "calendar_reschedule_appointment"),
     isAgentToolEnabled(businessId, "email", "calendar_cancel_appointment"),
@@ -103,6 +104,7 @@ async function emailToolGates(businessId: string) {
     // for later exactly as it covers sending one now.
     schedule_text: false,
     calendar_find_slots: find,
+    calendar_search_events: search,
     calendar_book_appointment: book,
     calendar_reschedule_appointment: reschedule,
     calendar_cancel_appointment: cancel,
@@ -225,7 +227,8 @@ export async function runEmailCoworkerTurn(args: {
     budgetMs: EMAIL_TURN_BUDGET_MS,
     flowEditSource: "ai_edit_email",
     flowEditActor: message.fromEmail,
-    flowEditSurfaceKind: "text"
+    flowEditSurfaceKind: "text",
+    calendarSearchAudience: "customer"
   });
 
   if (!inline.ok) {

@@ -362,6 +362,119 @@ export function parseICalBusyBlocks(ical: string): BusyBlock[] {
   return blocks;
 }
 
+export type ICalEventDetails = {
+  uid: string | null;
+  summary: string;
+  description: string;
+  start: Date | null;
+  end: Date | null;
+  allDay: boolean;
+  cancelled: boolean;
+  attendees: Array<{ name: string | null; email: string | null }>;
+};
+
+function unescapeICalText(value: string): string {
+  return value
+    .replace(/\\n/gi, "\n")
+    .replace(/\\,/g, ",")
+    .replace(/\\;/g, ";")
+    .replace(/\\\\/g, "\\");
+}
+
+function attendeeFromICal(line: string): { name: string | null; email: string | null } | null {
+  // A declined guest is not on the event. Counting them blocks outreach
+  // and a later booking for someone who already said no.
+  if (/PARTSTAT=DECLINED/i.test(line)) return null;
+  const mailto = line.match(/mailto:([^;\s]+)/i);
+  const email = mailto ? mailto[1].trim().toLowerCase() : null;
+  const cn = line.match(/CN=([^;:]+)/i);
+  const name = cn ? unescapeICalText(cn[1].replace(/^"|"$/g, "").trim()) : null;
+  if (!email && !name) return null;
+  return { name: name || null, email };
+}
+
+/**
+ * VEVENT rows with enough detail for an attendee search. Cancelled events
+ * are returned with `cancelled` set so the caller can drop them. Transparent
+ * events stay: a person can be on an event the calendar marks Free.
+ */
+function parseICalEvents(ical: string): ICalEventDetails[] {
+  const lines = unfoldICalLines(ical);
+  const events: ICalEventDetails[] = [];
+  let current: ICalEventDetails | null = null;
+  for (const line of lines) {
+    if (/^BEGIN:VEVENT/i.test(line)) {
+      current = {
+        uid: null,
+        summary: "",
+        description: "",
+        start: null,
+        end: null,
+        allDay: false,
+        cancelled: false,
+        attendees: []
+      };
+      continue;
+    }
+    if (/^END:VEVENT/i.test(line)) {
+      if (current) events.push(current);
+      current = null;
+      continue;
+    }
+    if (!current) continue;
+    if (/^ATTENDEE/i.test(line)) {
+      const attendee = attendeeFromICal(line);
+      if (attendee) current.attendees.push(attendee);
+      continue;
+    }
+    const prop = line.match(/^(UID|SUMMARY|DESCRIPTION|DTSTART|DTEND|STATUS)(?:;([^:]*))?:(.*)$/i);
+    if (!prop) continue;
+    const name = prop[1].toUpperCase();
+    const params = prop[2] ?? "";
+    const value = unescapeICalText(prop[3].trim());
+    if (name === "UID") current.uid = value;
+    else if (name === "SUMMARY") current.summary = value;
+    else if (name === "DESCRIPTION") current.description = value;
+    else if (name === "STATUS") current.cancelled = /CANCELLED/i.test(value);
+    else if (name === "DTSTART") {
+      current.allDay = /VALUE=DATE/i.test(params) && !value.includes("T");
+      current.start = parseICalDateValue(value);
+    } else current.end = parseICalDateValue(value);
+  }
+  return events;
+}
+
+/** Event details in [windowStart, windowEnd) from one calendar collection. */
+export async function fetchCaldavEvents(
+  creds: CaldavCredentials,
+  calendarUrl: string,
+  windowStart: Date,
+  windowEnd: Date,
+  opts: CaldavRequestOptions = {}
+): Promise<ICalEventDetails[]> {
+  const res = await caldavRequest(
+    creds,
+    {
+      url: calendarUrl,
+      method: "REPORT",
+      headers: {
+        "Content-Type": "application/xml; charset=utf-8",
+        Depth: "1"
+      },
+      body: calendarQueryBody(windowStart, windowEnd)
+    },
+    opts
+  );
+  if (res.status < 200 || res.status > 299) {
+    throw new CaldavApiError(
+      "request_failed",
+      `CalDAV REPORT failed (${res.status})`,
+      res.status
+    );
+  }
+  return extractCalendarData(res.body).flatMap((payload) => parseICalEvents(payload));
+}
+
 /**
  * `<calendar-data>` payloads from a REPORT multistatus. CDATA-wrapped and
  * XML-escaped variants both appear in the wild.

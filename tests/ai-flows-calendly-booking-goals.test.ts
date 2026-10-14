@@ -35,7 +35,6 @@ import {
   BOOKING_GOAL_YOUNG_RUN_MINUTES,
   bookingCreatedRecently,
   bookingStartsInFuture,
-  definitionWatchesBookingGoal,
   fireBookingGoalsForInvitees,
   inviteePhoneE164,
   runIsYoung,
@@ -158,29 +157,6 @@ beforeEach(() => {
   vi.clearAllMocks();
 });
 
-describe("definitionWatchesBookingGoal", () => {
-  it("matches a trunk goal step watching appointment_booked", () => {
-    expect(definitionWatchesBookingGoal(goalFlowRow("f1").definition)).toBe(true);
-  });
-
-  it("rejects goals watching other milestones and malformed definitions", () => {
-    expect(
-      definitionWatchesBookingGoal({
-        steps: [{ id: "g", type: "goal", events: [{ kind: "replied" }] }]
-      })
-    ).toBe(false);
-    expect(
-      definitionWatchesBookingGoal({
-        steps: [{ id: "g", type: "goal", events: [{ kind: "tag_added", tag: "Booked" }] }]
-      })
-    ).toBe(false);
-    expect(definitionWatchesBookingGoal({ steps: [{ id: "s", type: "send_sms" }] })).toBe(false);
-    expect(definitionWatchesBookingGoal({ steps: "nope" })).toBe(false);
-    expect(definitionWatchesBookingGoal({})).toBe(false);
-    expect(definitionWatchesBookingGoal(null)).toBe(false);
-  });
-});
-
 describe("bookingCreatedRecently", () => {
   it("is true only inside the created lookback", () => {
     const now = Date.now();
@@ -275,7 +251,18 @@ describe("sweepCalendlyBookingGoals", () => {
               id: "f1",
               business_id: BIZ,
               definition: { steps: [{ id: "g", type: "goal", events: [{ kind: "replied" }] }] }
-            }
+            },
+            {
+              id: "f2",
+              business_id: BIZ,
+              definition: {
+                steps: [{ id: "g", type: "goal", events: [{ kind: "tag_added", tag: "Booked" }] }]
+              }
+            },
+            { id: "f3", business_id: BIZ, definition: { steps: [{ id: "s", type: "send_sms" }] } },
+            { id: "f4", business_id: BIZ, definition: { steps: "nope" } },
+            { id: "f5", business_id: BIZ, definition: {} },
+            { id: "f6", business_id: BIZ, definition: null }
           ]
         }
       ]
