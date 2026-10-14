@@ -652,19 +652,24 @@ describe("calendar list", () => {
             summary: "Jose Garcia consult",
             attendees: [{ displayName: "Иван Петров", email: "ivan@example.com" }]
           }),
-          googleEvent({ id: "zoe", summary: "Zoë meeting", attendees: [] })
+          googleEvent({ id: "zoe", summary: "Zoë meeting", attendees: [] }),
+          googleEvent({ id: "ann-poss", summary: "Ann's consult", attendees: [] }),
+          googleEvent({ id: "ann-curly", summary: "Ann\u2019s follow-up", attendees: [] }),
+          googleEvent({ id: "jane-poss", summary: "Jane Doe's visit", attendees: [] }),
+          googleEvent({ id: "james", summary: "James' review", attendees: [] }),
+          googleEvent({ id: "osullivan", summary: "O'Sullivan consult", attendees: [] })
         ]
       }
     } as never);
 
     const ann = await searchOneReadConnection(BIZ, connection(), { name: "Ann", now: NOW });
-    expect(ann.events.map((event) => event.id)).toEqual(["ann", "hyphen"]);
+    expect(ann.events.map((event) => event.id)).toEqual(["ann", "hyphen", "ann-poss", "ann-curly"]);
     const dan = await searchOneReadConnection(BIZ, connection(), { name: "Dan", now: NOW });
     expect(dan.events).toEqual([]);
     const sam = await searchOneReadConnection(BIZ, connection(), { name: "Sam", now: NOW });
     expect(sam.events).toEqual([]);
     const jane = await searchOneReadConnection(BIZ, connection(), { name: "Jane Doe", now: NOW });
-    expect(jane.events.map((event) => event.id)).toEqual(["later"]);
+    expect(jane.events.map((event) => event.id)).toEqual(["later", "jane-poss"]);
     const mary = await searchOneReadConnection(BIZ, connection(), { name: "Mary Ann", now: NOW });
     expect(mary.events.map((event) => event.id)).toEqual(["hyphen"]);
     const obrien = await searchOneReadConnection(BIZ, connection(), { name: "O'Brien", now: NOW });
@@ -682,6 +687,13 @@ describe("calendar list", () => {
     expect(ivan.events.map((event) => event.id)).toEqual(["jose"]);
     const zoe = await searchOneReadConnection(BIZ, connection(), { name: "Zoe", now: NOW });
     expect(zoe.events.map((event) => event.id)).toEqual(["zoe"]);
+    const james = await searchOneReadConnection(BIZ, connection(), { name: "James", now: NOW });
+    expect(james.events.map((event) => event.id)).toEqual(["james"]);
+    const osullivan = await searchOneReadConnection(BIZ, connection(), {
+      name: "O'Sullivan",
+      now: NOW
+    });
+    expect(osullivan.events.map((event) => event.id)).toEqual(["osullivan"]);
   });
 
   it("reads every Google calendar, skips free-busy and deleted rows, and labels a nameless calendar by id", async () => {

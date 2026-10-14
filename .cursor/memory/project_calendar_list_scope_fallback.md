@@ -37,7 +37,9 @@ deleted rows are skipped.
 Customer channels accept email, phone, or name. Phone is `coerceDialableE164`,
 then digits-only against title, description, and location, with the NANP
 10-digit national form. Name matches contiguous whole words in the title or
-an attendee display name, so "Ann" does not match "Annual". Accents fold
+an attendee display name, so "Ann" does not match "Annual". A possessive
+at the end of a word is removed first, so "Ann's consult" matches Ann.
+An apostrophe inside a name stays glued (O'Brien, O'Sullivan). Accents fold
 away (José matches Jose). Other scripts stay, so 李伟 still matches. A
 customer name with a one-letter word, a Latin name under 3 letters, or
 only a common word (`the`, `and`) is refused (`name_too_short`) and is

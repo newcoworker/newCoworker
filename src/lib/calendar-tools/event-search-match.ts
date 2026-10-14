@@ -42,11 +42,15 @@ function foldName(value: string): string {
 
 /**
  * Whole words of a name. Hyphens split (Mary-Ann is Mary and Ann).
- * Other punctuation is dropped (O'Brien is obrien). Unicode letters stay,
- * so 李伟 is still 李伟.
+ * A possessive at the end of a word is removed first, so "Ann's consult"
+ * still matches Ann and "Jane Doe's visit" still matches Jane Doe.
+ * An apostrophe inside a name stays glued (O'Brien is obrien, and
+ * O'Sullivan is osullivan, because that s is not at the end of the word).
+ * Unicode letters stay, so 李伟 is still 李伟.
  */
 function nameTokens(value: string): string[] {
   const folded = foldName(value)
+    .replace(/['\u2019\u2018\u02BC]s\b/g, "")
     .replace(/[-/]+/g, " ")
     .replace(/[^\p{L}\p{N}\s]/gu, "")
     .replace(/\s+/g, " ")
