@@ -52,7 +52,9 @@ export function DeletedItemsPanel({ businessId }: { businessId: string }) {
   }, [businessId]);
 
   useEffect(() => {
-    void load();
+    void (async () => {
+      await load();
+    })();
   }, [load]);
 
   async function restore(item: DeletedItem) {

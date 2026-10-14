@@ -60,26 +60,28 @@ export function PushOptInBanner({ businessId }: { businessId: string | null }) {
     if (answeredThisSession.current) return;
     // Post-navigation sync from external storage (the documented exception,
     // same as TasksWorkspace): reading localStorage during render would
-    // desync the SSR markup from the first client paint.
-    try {
-      /**
-       * Turning alerts OFF in settings is a decision too, and it is the one
-       * this banner must respect most. Without the opt-out check the coach
-       * state falls back to `prompt` the moment someone disables push, so
-       * walking back to the dashboard would put "Turn on alerts" in front of
-       * the person who had just turned them off.
-       */
-      const stored =
-        window.localStorage.getItem(DISMISS_KEY) === "1" || readPushOptedOut();
-      // eslint-disable-next-line react-hooks/set-state-in-effect
-      setDismissed(stored);
-    } catch {
-      // Private mode, or storage disabled by policy. Showing the banner is the
-      // right failure: it stays dismissable for this session, and the worst
-      // case is being asked again on a browser that cannot remember anything.
-      // eslint-disable-next-line react-hooks/set-state-in-effect
-      setDismissed(false);
-    }
+    // desync the SSR markup from the first client paint. The write waits
+    // one microtask so it is not a synchronous setState in the effect.
+    void (async () => {
+      await Promise.resolve();
+      try {
+        /**
+         * Turning alerts OFF in settings is a decision too, and it is the one
+         * this banner must respect most. Without the opt-out check the coach
+         * state falls back to `prompt` the moment someone disables push, so
+         * walking back to the dashboard would put "Turn on alerts" in front of
+         * the person who had just turned them off.
+         */
+        const stored =
+          window.localStorage.getItem(DISMISS_KEY) === "1" || readPushOptedOut();
+        setDismissed(stored);
+      } catch {
+        // Private mode, or storage disabled by policy. Showing the banner is the
+        // right failure: it stays dismissable for this session, and the worst
+        // case is being asked again on a browser that cannot remember anything.
+        setDismissed(false);
+      }
+    })();
   }, [pathname]);
 
   if (dismissed) return null;

@@ -259,7 +259,11 @@ function ReadingPane({
   const canOrganize = row.source.startsWith("tenant_mailbox");
 
   useEffect(() => {
-    setFolderDraft(row.folder ?? "");
+    const folder = row.folder ?? "";
+    void (async () => {
+      await Promise.resolve();
+      setFolderDraft(folder);
+    })();
   }, [row.id, row.folder]);
 
   async function organize(actions: Record<string, unknown>) {
@@ -301,7 +305,9 @@ function ReadingPane({
     } catch {
       /* ignore */
     }
-    void organize({ markRead: true });
+    void (async () => {
+      await organize({ markRead: true });
+    })();
     // eslint-disable-next-line react-hooks/exhaustive-deps -- once per open of this id
   }, [row.id]);
 

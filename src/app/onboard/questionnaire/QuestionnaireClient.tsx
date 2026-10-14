@@ -314,7 +314,9 @@ function QuestionnaireForm({
   });
 
   useEffect(() => {
-    hydrateFromStorage();
+    void (async () => {
+      await hydrateFromStorage();
+    })();
   }, []);
 
   useEffect(() => {
@@ -487,7 +489,9 @@ function QuestionnaireForm({
 
   useEffect(() => {
     if (step === 2 && !(form.assistantChat?.messages.length ?? 0)) {
-      void startAssistantInterview();
+      void (async () => {
+        await startAssistantInterview();
+      })();
     }
   }, [step, form.assistantChat?.messages.length]);
 
@@ -855,8 +859,11 @@ function QuestionnaireForm({
   // would show a total that checkout will not honor, and a code scoped to the
   // previous plan would 422 at the click. Drop it and make them re-apply.
   useEffect(() => {
-    setPromoApplied(null);
-    setPromoError(null);
+    void (async () => {
+      await Promise.resolve();
+      setPromoApplied(null);
+      setPromoError(null);
+    })();
   }, [tier, period]);
 
   async function handleAdvanceStep() {

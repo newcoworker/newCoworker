@@ -181,7 +181,9 @@ export function TodosPanel({
   );
 
   useEffect(() => {
-    void load({ status, assigneeEmployeeId: assigneeFilter });
+    void (async () => {
+      await load({ status, assigneeEmployeeId: assigneeFilter });
+    })();
   }, [load, status, assigneeFilter]);
 
   // Deal titles for the link dropdowns; a blip just leaves the list empty

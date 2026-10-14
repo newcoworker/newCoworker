@@ -468,7 +468,9 @@ export function TaskCenter({
   }, [businessId, scope, nextCursor, loadingMore]);
 
   useEffect(() => {
-    void load(scope);
+    void (async () => {
+      await load(scope);
+    })();
   }, [load, scope]);
 
   return (

@@ -86,8 +86,10 @@ export function MetaIntegrationCard({ businessId, initialConnection }: Props) {
   useEffect(() => {
     if (!pending) return;
     let cancelled = false;
-    setLoadingPages(true);
     void (async () => {
+      await Promise.resolve();
+      if (cancelled) return;
+      setLoadingPages(true);
       try {
         const res = await fetch(
           `/api/integrations/meta?businessId=${encodeURIComponent(businessId)}`

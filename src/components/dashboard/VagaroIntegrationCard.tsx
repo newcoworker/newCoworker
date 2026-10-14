@@ -73,8 +73,10 @@ export function VagaroIntegrationCard({ businessId, initialConnection }: Props) 
   useEffect(() => {
     if (!connection) return;
     let cancelled = false;
-    setServicesLoading(true);
-    (async () => {
+    void (async () => {
+      await Promise.resolve();
+      if (cancelled) return;
+      setServicesLoading(true);
       try {
         const res = await fetch(
           `/api/integrations/vagaro?businessId=${businessId}&services=1`

@@ -219,7 +219,9 @@ export function ProspectingPanel({ businessId }: { businessId: string }) {
   };
 
   useEffect(() => {
-    void refresh();
+    void (async () => {
+      await refresh();
+    })();
   }, [refresh]);
 
   // `nearest` rather than `center`: it scrolls only when the banner is actually

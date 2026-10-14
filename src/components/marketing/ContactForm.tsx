@@ -102,23 +102,31 @@ function ContactFormFields({
   // Apply auth / richer topic defaults only into empty fields so a visitor
   // who already typed is not overwritten when the prefill request returns.
   useEffect(() => {
-    if (authPrefill.name) {
-      setName((prev) => prev || authPrefill.name || "");
-    }
-    if (authPrefill.email) {
-      setEmail((prev) => prev || authPrefill.email || "");
-    }
-    if (authPrefill.businessName) {
-      setBusinessName((prev) => prev || authPrefill.businessName || "");
-    }
-    if (topicDef) {
-      setSubject((prev) => (prev === "" || prev === topicSubject ? topicSubject : prev));
-      setMessage((prev) =>
-        prev === "" || prev === topicMessageBase || prev === topicMessageWithBiz
-          ? topicMessageWithBiz
-          : prev
-      );
-    }
+    const prefill = authPrefill;
+    const subjectDefault = topicSubject;
+    const messageBase = topicMessageBase;
+    const messageWithBiz = topicMessageWithBiz;
+    const topicActive = Boolean(topicDef);
+    void (async () => {
+      await Promise.resolve();
+      if (prefill.name) {
+        setName((prev) => prev || prefill.name || "");
+      }
+      if (prefill.email) {
+        setEmail((prev) => prev || prefill.email || "");
+      }
+      if (prefill.businessName) {
+        setBusinessName((prev) => prev || prefill.businessName || "");
+      }
+      if (topicActive) {
+        setSubject((prev) => (prev === "" || prev === subjectDefault ? subjectDefault : prev));
+        setMessage((prev) =>
+          prev === "" || prev === messageBase || prev === messageWithBiz
+            ? messageWithBiz
+            : prev
+        );
+      }
+    })();
     // eslint-disable-next-line react-hooks/exhaustive-deps -- merge only when auth/topic inputs change
   }, [
     authPrefill.name,

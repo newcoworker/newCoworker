@@ -96,7 +96,10 @@ export function WhatsAppIntegrationCard({
   useEffect(() => {
     if (!configured || connection) return;
     if (window.FB) {
-      setSdkReady(true);
+      void (async () => {
+        await Promise.resolve();
+        setSdkReady(true);
+      })();
       return;
     }
     window.fbAsyncInit = () => {

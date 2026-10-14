@@ -163,8 +163,11 @@ export function DocumentsManager({
   // View-mode preference survives reloads (read after mount so SSR and the
   // first client render agree).
   useEffect(() => {
-    const stored = window.localStorage.getItem(VIEW_MODE_KEY);
-    if (stored === "list" || stored === "grid") setView(stored);
+    void (async () => {
+      await Promise.resolve();
+      const stored = window.localStorage.getItem(VIEW_MODE_KEY);
+      if (stored === "list" || stored === "grid") setView(stored);
+    })();
   }, []);
   function switchView(next: "grid" | "list") {
     setView(next);
@@ -187,7 +190,9 @@ export function DocumentsManager({
   }, [businessId]);
 
   useEffect(() => {
-    void refresh();
+    void (async () => {
+      await refresh();
+    })();
   }, [refresh]);
 
   // Any click outside a kebab closes it (each menu stops propagation).

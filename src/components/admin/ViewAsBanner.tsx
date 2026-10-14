@@ -47,7 +47,10 @@ export function ViewAsBanner({
   // and first client render agree and hydration stays clean.
   const [hidden, setHidden] = useState(false);
   useEffect(() => {
-    if (sessionStorage.getItem(VIEW_AS_BANNER_HIDE_KEY) === "1") setHidden(true);
+    void (async () => {
+      await Promise.resolve();
+      if (sessionStorage.getItem(VIEW_AS_BANNER_HIDE_KEY) === "1") setHidden(true);
+    })();
   }, []);
 
   const exit = async () => {

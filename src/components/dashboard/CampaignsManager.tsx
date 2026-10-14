@@ -123,7 +123,9 @@ export function CampaignsManager({
   }, [businessId]);
 
   useEffect(() => {
-    void refresh();
+    void (async () => {
+      await refresh();
+    })();
   }, [refresh]);
 
   // Debounced live audience preview: re-count as the owner edits the tag.

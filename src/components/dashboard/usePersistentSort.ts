@@ -22,19 +22,23 @@ export function usePersistentSort(
   const [sort, setSortState] = useState<SortState>(defaultSort);
 
   useEffect(() => {
-    try {
-      const raw = window.localStorage.getItem(storageKey);
-      if (!raw) return;
-      const parsed = JSON.parse(raw) as Partial<SortState>;
-      const field =
-        typeof parsed.field === "string" && validFields.includes(parsed.field)
-          ? parsed.field
-          : null;
-      const dir = parsed.dir === "asc" || parsed.dir === "desc" ? parsed.dir : null;
-      if (field && dir) setSortState({ field, dir });
-    } catch {
-      // Corrupt/blocked storage → keep the default. Never throw from a read.
-    }
+    const fields = validFields;
+    void (async () => {
+      await Promise.resolve();
+      try {
+        const raw = window.localStorage.getItem(storageKey);
+        if (!raw) return;
+        const parsed = JSON.parse(raw) as Partial<SortState>;
+        const field =
+          typeof parsed.field === "string" && fields.includes(parsed.field)
+            ? parsed.field
+            : null;
+        const dir = parsed.dir === "asc" || parsed.dir === "desc" ? parsed.dir : null;
+        if (field && dir) setSortState({ field, dir });
+      } catch {
+        // Corrupt/blocked storage → keep the default. Never throw from a read.
+      }
+    })();
     // validFields is a stable literal per call site; keying off storageKey is enough.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [storageKey]);

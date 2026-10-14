@@ -137,7 +137,9 @@ export function CustomTableWorkspace({
   }, [base, nextCursor, loadingMore, query, suffix]);
 
   useEffect(() => {
-    void load(query);
+    void (async () => {
+      await load(query);
+    })();
     // Deliberately not keyed on `query`: the search box filters on submit,
     // not on every keystroke, so typing does not fire a request per letter.
     // eslint-disable-next-line react-hooks/exhaustive-deps

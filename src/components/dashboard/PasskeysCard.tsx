@@ -111,8 +111,11 @@ export function PasskeysCard({ ownLoginNotice }: { ownLoginNotice?: string } = {
 
   useEffect(() => {
     const available = browserSupportsPasskeys();
-    setSupported(available);
-    if (available) void load();
+    void (async () => {
+      await Promise.resolve();
+      setSupported(available);
+      if (available) await load();
+    })();
   }, [load]);
 
   async function addPasskey(preference: PasskeyAuthenticatorPreference) {

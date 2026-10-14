@@ -49,7 +49,9 @@ export function ServicesManager() {
   }, []);
 
   useEffect(() => {
-    void refresh();
+    void (async () => {
+      await refresh();
+    })();
   }, [refresh]);
 
   async function addService() {

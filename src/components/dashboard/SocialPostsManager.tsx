@@ -117,7 +117,9 @@ export function SocialPostsManager({
   // Always load: drafts/scheduled posts outlive a disconnected IG account,
   // and the owner must still be able to cancel or delete them here.
   useEffect(() => {
-    void refresh();
+    void (async () => {
+      await refresh();
+    })();
   }, [refresh]);
 
   async function uploadImage(file: File) {

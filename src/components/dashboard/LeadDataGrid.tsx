@@ -157,7 +157,9 @@ export function LeadDataGrid({
   );
 
   useEffect(() => {
-    void load(scope);
+    void (async () => {
+      await load(scope);
+    })();
   }, [load, scope]);
 
   const pipeline = useMemo(

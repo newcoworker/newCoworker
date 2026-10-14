@@ -118,18 +118,23 @@ export function AgentsManager({
         outputFormat?: unknown;
       };
       if (typeof draft.name === "string" && typeof draft.instructions === "string") {
-        sessionStorage.removeItem("agent_create_draft");
-        setCreateName(draft.name.slice(0, 120));
-        setCreateInstructions(draft.instructions.slice(0, 8000));
-        setCreateFormat(
+        const name = draft.name.slice(0, 120);
+        const instructions = draft.instructions.slice(0, 8000);
+        const format =
           draft.outputFormat === "same_as_input" ||
             draft.outputFormat === "pdf" ||
             draft.outputFormat === "docx" ||
             (draft.outputFormat === "pdf_retypeset" && retypesetAvailable)
             ? draft.outputFormat
-            : "markdown"
-        );
-        setShowCreate(true);
+            : "markdown";
+        void (async () => {
+          await Promise.resolve();
+          sessionStorage.removeItem("agent_create_draft");
+          setCreateName(name);
+          setCreateInstructions(instructions);
+          setCreateFormat(format);
+          setShowCreate(true);
+        })();
       }
     } catch {
       /* malformed/absent draft, fall back to the normal list view */
@@ -151,7 +156,9 @@ export function AgentsManager({
   }, [businessId]);
 
   useEffect(() => {
-    void refresh();
+    void (async () => {
+      await refresh();
+    })();
   }, [refresh]);
 
   async function refreshRuns(agentId: string) {
