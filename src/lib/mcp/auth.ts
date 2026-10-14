@@ -2,12 +2,13 @@
  * Authentication + authorization for the Claude connector's MCP server
  * (/api/mcp).
  *
- * Claude obtains a Supabase Auth access token through the OAuth 2.1 flow
- * (Supabase is the authorization server; we host only the consent page at
- * /oauth/consent). Every MCP request presents that token as a bearer, and
- * this module turns it into the SAME authorization context the dashboard
- * uses: a (userId, email) pair role-checked per business through the
- * central permission matrix (src/lib/authz/policy.ts).
+ * Claude obtains an access token through the OAuth 2.1 flow. This app is
+ * the authorization server (src/lib/mcp/oauth-flow.ts) and hosts consent at
+ * /oauth/consent. server.ts verifies tokens this app issued. This module
+ * verifies the Supabase Auth JWTs a connector received before that change,
+ * and turns either identity into the SAME authorization context the
+ * dashboard uses: a (userId, email) pair role-checked per business through
+ * the central permission matrix (src/lib/authz/policy.ts).
  *
  * Verification is delegated to supabase-js `auth.getClaims(token)`, which
  * validates expiry + signature locally against the project JWKS for

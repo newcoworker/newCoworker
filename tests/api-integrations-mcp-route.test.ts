@@ -57,7 +57,7 @@ describe("DELETE /api/integrations/mcp", () => {
       ok: true,
       data: { cleared: 1, revoked: 1, revokeSkippedReason: null }
     });
-    expect(revokeMcpGrantsForClient).toHaveBeenCalledWith(SESSION_CLIENT, "claude");
+    expect(revokeMcpGrantsForClient).toHaveBeenCalledWith(SESSION_CLIENT, "claude", "u1");
     expect(deleteMcpConnectorStatus).toHaveBeenCalledWith(BUSINESS, "claude");
   });
 

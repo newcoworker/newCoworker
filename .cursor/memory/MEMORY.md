@@ -58,6 +58,7 @@ Project memory store. Read the linked file before acting; do not re-derive a kno
 - [MCP outreach queue tools](project_mcp_outreach_drafts.md) - paragraphs only, footer in code; upsert re-pitches only discovered/drafted rows; one write straight to drafted; findings empty so Write it again refuses; auto mode SENDS; five guarded places per new MCP tool; first email asks, no booking link by default since Sep 2026 (include_booking_link per draft, stored); pitch_body is frozen at draft time so flipping the setting needs reassemble-outreach-drafts.ts
 - [HQ postal-address waiver](project_hq_postal_address_waiver.md) - created Standard 2026-07-16, dossier said enterprise with no write, set to enterprise 2026-09-22 without moving the kvm1 box; postal waiver is the plan plus HQ_BUSINESS_ID; do not widen to other Standard tenants
 - [Supabase as an OAuth server](project_supabase_oauth_server_capabilities.md) - userinfo yes, CIMD no, accepts resource; shared aud
+- [MCP OAuth refresh lifetime](project_mcp_oauth_refresh_lifetime.md) - this app is the issuer; 90-day sliding HMAC refresh; older counters replay and do not revoke; existing clients re-authorize once
 - [next build does not typecheck tests](project_next_build_skips_test_typecheck.md) - run npx tsc --noEmit after editing tests
 - [callWindow skip resolves to not_placed](project_call_window_skip_not_placed_trap.md) - use defer, stop ladders on REACHED
 - [Roster member tags](project_roster_member_tags.md) - tags say what a teammate handles; fails safe to everyone

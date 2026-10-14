@@ -79,12 +79,12 @@ describe("buildMcpProtectedResourceMetadata", () => {
   it("advertises the resource, the issuer, and what we actually accept", () => {
     process.env.NEXT_PUBLIC_SUPABASE_URL = ISSUER;
     expect(
-      buildMcpProtectedResourceMetadata(request("https://www.newcoworker.com/.well-known/x"))
+      buildMcpProtectedResourceMetadata(request("https://preview-abc.vercel.app"))
     ).toEqual({
-      resource: "https://www.newcoworker.com/api/mcp",
-      authorization_servers: ["https://proj.supabase.co/auth/v1"],
+      resource: "https://preview-abc.vercel.app/api/mcp",
+      authorization_servers: ["https://preview-abc.vercel.app"],
       bearer_methods_supported: ["header"],
-      scopes_supported: ["openid", "email"]
+      scopes_supported: ["openid", "email", "offline_access"]
     });
   });
 });
@@ -124,12 +124,12 @@ describe("the ChatGPT endpoint's metadata", () => {
   it("names its own endpoint, not the Claude one", async () => {
     process.env.NEXT_PUBLIC_SUPABASE_URL = ISSUER;
     const body = await chatgptMetadataGet(
-      request("https://www.newcoworker.com/.well-known/oauth-protected-resource/api/mcp/chatgpt")
+      request("https://preview-abc.vercel.app")
     ).json();
     // ChatGPT echoes this back as RFC 8707's `resource`, so a document naming
     // the wrong endpoint is the exact mismatch audience validation rejects.
-    expect(body.resource).toBe("https://www.newcoworker.com/api/mcp/chatgpt");
-    expect(body.authorization_servers).toEqual(["https://proj.supabase.co/auth/v1"]);
+    expect(body.resource).toBe("https://preview-abc.vercel.app/api/mcp/chatgpt");
+    expect(body.authorization_servers).toEqual(["https://preview-abc.vercel.app"]);
   });
 
   it("differs from the Claude document in the resource and nothing else", async () => {
