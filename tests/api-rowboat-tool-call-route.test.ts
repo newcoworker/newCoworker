@@ -52,8 +52,17 @@ vi.mock("@/lib/supabase/server", () => ({
 }));
 
 vi.mock("@/lib/email/owner-mailbox", () => ({
-  sendFromOwnerMailbox: vi.fn()
+  sendFromOwnerMailbox: vi.fn(),
+  sendFromMailboxConnection: vi.fn()
 }));
+
+vi.mock("@/lib/voice-tools/connections", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/voice-tools/connections")>();
+  return {
+    ...actual,
+    listMailCapableConnections: vi.fn(async () => [])
+  };
+});
 
 vi.mock("@/lib/db/email-log", () => ({
   recordOutboundAssistantEmail: vi.fn()
@@ -126,7 +135,8 @@ import {
   setCustomerDisplayName
 } from "@/lib/customer-tools/handlers";
 import { getTelnyxMessagingForBusiness, sendTelnyxSms } from "@/lib/telnyx/messaging";
-import { sendFromOwnerMailbox } from "@/lib/email/owner-mailbox";
+import { sendFromMailboxConnection, sendFromOwnerMailbox } from "@/lib/email/owner-mailbox";
+import { listMailCapableConnections } from "@/lib/voice-tools/connections";
 import { recordOutboundAssistantEmail } from "@/lib/db/email-log";
 import { lookupBusinessKnowledge } from "@/lib/knowledge-tools/handlers";
 import { findCalendarSlots, bookCalendarAppointment } from "@/lib/calendar-tools/handlers";
@@ -925,7 +935,7 @@ describe("POST /api/rowboat/tool-call dispatch", () => {
     const res = await POST(makeRequest(content));
     expect(await res.json()).toEqual({
       ok: true,
-      data: { messageId: "m-1", provider: "google" }
+      data: { messageId: "m-1", provider: "google", fromEmail: "owner@biz.com" }
     });
     expect(vi.mocked(isAgentToolEnabled)).toHaveBeenCalledWith(BIZ, "sms", "send_email");
     expect(vi.mocked(sendFromOwnerMailbox)).toHaveBeenCalledWith(BIZ, {
@@ -983,6 +993,51 @@ describe("POST /api/rowboat/tool-call dispatch", () => {
     const res = await POST(makeRequest(content));
     expect(await res.json()).toEqual({ ok: false, detail: "email_not_connected" });
     expect(vi.mocked(recordOutboundAssistantEmail)).not.toHaveBeenCalled();
+  });
+
+  it("sends from a named mailbox and refuses one that is not connected", async () => {
+    vi.mocked(listMailCapableConnections).mockResolvedValueOnce([
+      {
+        provider_config_key: "gmail",
+        connection_id: "cx-quinn",
+        metadata: { provider_account_email: "bafitnessmarketing@gmail.com" }
+      }
+    ] as never);
+    vi.mocked(sendFromMailboxConnection).mockResolvedValue({
+      ok: true,
+      messageId: "m-q",
+      provider: "google",
+      fromEmail: "bafitnessmarketing@gmail.com"
+    } as never);
+    const named = makeContent("send_email", {
+      toEmail: "joe@example.com",
+      subject: "Hi",
+      bodyText: "Body",
+      fromAccount: "BAFitnessMarketing@gmail.com"
+    });
+    vi.mocked(verifyRowboatWebhookJwt).mockReturnValue(claimsFor(named));
+    const res = await POST(makeRequest(named));
+    expect(await res.json()).toEqual({
+      ok: true,
+      data: { messageId: "m-q", provider: "google", fromEmail: "bafitnessmarketing@gmail.com" }
+    });
+    expect(sendFromOwnerMailbox).not.toHaveBeenCalled();
+    expect(sendFromMailboxConnection).toHaveBeenCalledWith(
+      BIZ,
+      { provider: "google", providerConfigKey: "gmail", connectionId: "cx-quinn" },
+      expect.objectContaining({ fromAccount: "BAFitnessMarketing@gmail.com" })
+    );
+
+    vi.mocked(listMailCapableConnections).mockResolvedValueOnce([]);
+    const bad = makeContent("send_email", {
+      toEmail: "joe@example.com",
+      subject: "Hi",
+      bodyText: "Body",
+      fromAccount: "not-an-email"
+    });
+    vi.mocked(verifyRowboatWebhookJwt).mockReturnValue(claimsFor(bad));
+    const refused = await POST(makeRequest(bad));
+    expect(await refused.json()).toEqual({ ok: false, detail: "unknown_from_account:none" });
   });
 
   it("rejects invalid send_email args", async () => {

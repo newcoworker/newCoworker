@@ -56,6 +56,20 @@ describe("buildIntegrationsStatusLine", () => {
       fetchCoworkerDid: noDid()
     });
     expect(nothing).toContain("Email mailbox: not connected");
+
+    const several = await buildIntegrationsStatusLine(BIZ, {
+      resolveCalendar: vi.fn(async () => null) as never,
+      listMailSenders: vi.fn(async () => [
+        { email: "brett@t3body.com" },
+        { email: "bafitnessmarketing@gmail.com" },
+        { email: "brett.douglas.fitness@gmail.com" }
+      ]),
+      fetchCoworkerDid: noDid()
+    });
+    expect(several).toContain("brett@t3body.com");
+    expect(several).toContain("bafitnessmarketing@gmail.com");
+    expect(several).toContain("brett.douglas.fitness@gmail.com");
+    expect(several).toContain("never say only one");
     expect(nothing).toContain("never guess");
     expect(nothing).toContain("Coworker phone: not assigned");
   });

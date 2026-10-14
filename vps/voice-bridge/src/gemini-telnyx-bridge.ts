@@ -411,6 +411,13 @@ export type GeminiBridgeOptions = {
   /** Null while the phone is still ringing and the media socket does not exist yet. */
   ws: WebSocket | null;
   businessId: string;
+  /**
+   * Connected mailbox emails for this call. The send_follow_up_email
+   * description lists them so the model cannot claim only one exists.
+   * Empty when the lookup failed: the description then forbids that claim
+   * unless it was given exactly one address.
+   */
+  mailFromAddresses?: readonly string[];
   callControlId: string;
   apiKey: string;
   model: string;
@@ -1728,7 +1735,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
    */
   const BRIDGE_LOCAL_TOOLS = new Set(["start_translator_mode", "stop_translator_mode"]);
   if (!intake && voiceToolsReady) {
-    for (const decl of buildVoiceToolDeclarations()) {
+    for (const decl of buildVoiceToolDeclarations({ mailFromAddresses: opts.mailFromAddresses })) {
       if (callerIsStaff && STAFF_EXCLUDED_TOOLS.has(decl.name)) continue;
       if (!callerIsStaff && STAFF_ONLY_TOOLS.has(decl.name)) continue;
       if (BRIDGE_LOCAL_TOOLS.has(decl.name)) continue;
@@ -1742,7 +1749,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   if (!intake && callerIsStaff && opts.translatorOnRequestEnabled) {
     // Both halves ship together: Gemini Live cannot add a tool mid-session, so
     // the way OUT of interpreting has to be declared before it ever starts.
-    for (const decl of buildVoiceToolDeclarations()) {
+    for (const decl of buildVoiceToolDeclarations({ mailFromAddresses: opts.mailFromAddresses })) {
       if (decl.name === "start_translator_mode" || decl.name === "stop_translator_mode") {
         declarations.push(decl);
       }

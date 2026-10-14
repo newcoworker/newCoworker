@@ -49,6 +49,21 @@ describe("extractEmailSendRequests", () => {
     expect(out.cleanedContent).not.toContain("```");
   });
 
+  it("keeps from and fromAccount, and drops a blank from", () => {
+    const named = extractEmailSendRequests(
+      block('{"to": "a@b.co", "subject": "S", "body": "B", "from": "Quinn@Biz.com"}')
+    );
+    expect(named.requests[0].fromAccount).toBe("quinn@biz.com");
+    const alias = extractEmailSendRequests(
+      block('{"to": "a@b.co", "subject": "S", "body": "B", "fromAccount": "Other@Biz.com"}')
+    );
+    expect(alias.requests[0].fromAccount).toBe("other@biz.com");
+    const blank = extractEmailSendRequests(
+      block('{"to": "a@b.co", "subject": "S", "body": "B", "from": "   "}')
+    );
+    expect(blank.requests[0]).not.toHaveProperty("fromAccount");
+  });
+
   it("accepts the adapter alias field names (toEmail/bodyText)", () => {
     const content = block(`{"toEmail": "a@b.co", "subject": "S", "bodyText": "B"}`);
     const out = extractEmailSendRequests(content);
@@ -130,6 +145,26 @@ describe("describeEmailOutcome / appendEmailResults", () => {
     expect(describeEmailOutcome({ ok: false, to: "a@b.co", subject: "Hi", detail: "http_502" })).toContain(
       "http_502"
     );
+    expect(describeEmailOutcome({ ok: true, to: "a@b.co", subject: "Hi", fromEmail: "quinn@biz.com" })).toBe(
+      'Email to a@b.co ("Hi"): sent from quinn@biz.com.'
+    );
+    expect(describeEmailOutcome({ ok: true, to: "a@b.co", subject: "Hi", fromEmail: "  " })).toContain(
+      "sent from your connected mailbox"
+    );
+    expect(
+      describeEmailOutcome({ ok: false, to: "a@b.co", subject: "Hi", detail: "unknown_from_account:none" })
+    ).toContain("no mailbox is connected");
+    expect(
+      describeEmailOutcome({ ok: false, to: "a@b.co", subject: "Hi", detail: "unknown_from_account:" })
+    ).toContain("no mailbox is connected");
+    expect(
+      describeEmailOutcome({
+        ok: false,
+        to: "a@b.co",
+        subject: "Hi",
+        detail: "unknown_from_account:a@b.co, c@d.co"
+      })
+    ).toContain("a@b.co, c@d.co");
   });
 
   it("appendEmailResults leaves the reply alone when there are no results", () => {
@@ -173,6 +208,23 @@ describe("postEmailSend", () => {
       businessId: BIZ,
       args: { toEmail: "a@b.co", subject: "Hi", bodyText: "Yo" }
     });
+  });
+
+  it("forwards fromAccount and reports the mailbox the adapter sent from", async () => {
+    const fetchImpl = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ ok: true, data: { fromEmail: " quinn@biz.com " } }))
+    );
+    const out = await postEmailSend({
+      url: "u",
+      bearer: "gw",
+      businessId: BIZ,
+      request: { ...request, fromAccount: "quinn@biz.com" },
+      fetchImpl: fetchImpl as unknown as typeof fetch
+    });
+    expect(out).toEqual({ ok: true, to: "a@b.co", subject: "Hi", fromEmail: "quinn@biz.com" });
+    const [, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
+    expect(JSON.parse(String(init.body)).args.fromAccount).toBe("quinn@biz.com");
   });
 
   it("includes cc/bcc in the args when the request carries them", async () => {

@@ -36,6 +36,7 @@ import {
   isWorkspaceCalendarProvider,
   providerFromKey,
   resolveCalendarConnection,
+  listMailCapableConnections,
   resolveEmailConnection,
   resolveSharedCalendarHost,
   resolveVoiceConnection
@@ -529,5 +530,24 @@ describe("canServe gating in email resolution", () => {
       fakeRow("google-calendar", "cx-gcal", { is_active: false })
     ]);
     await expect(resolveCalendarConnection(businessId)).resolves.toBeNull();
+  });
+});
+
+describe("listMailCapableConnections", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("keeps mail-capable rows in preferred-key order and drops the rest", async () => {
+    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
+      fakeRow("outlook", "cx-out"),
+      fakeRow("google", "cx-cal", { oauth_scope: "https://www.googleapis.com/auth/calendar.events" }),
+      fakeRow("google-mail", "cx-off", { is_active: false }),
+      fakeRow("google", "cx-mail", { oauth_scope: "https://www.googleapis.com/auth/gmail.modify" }),
+      fakeRow("gmail", "cx-gmail", { oauth_scope: "https://www.googleapis.com/auth/gmail.modify" }),
+      fakeRow("google-mail", "cx-nango", { transport: "nango", is_active: true })
+    ]);
+    const rows = await listMailCapableConnections(businessId);
+    expect(rows.map((row) => row.connection_id)).toEqual(["cx-gmail", "cx-mail", "cx-out"]);
   });
 });

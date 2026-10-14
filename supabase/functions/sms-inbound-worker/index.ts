@@ -344,6 +344,47 @@ async function fetchContactBookingLine(
   }
 }
 
+/**
+ * CONNECTED MAILBOXES line for this business, or null. Best-effort: a
+ * platform hiccup leaves the prompt without the line, and the seeded
+ * send_email description still forbids claiming only one mailbox exists.
+ */
+async function fetchConnectedMailboxLine(businessId: string): Promise<string | null> {
+  const base = (
+    Deno.env.get("AIFLOW_PLATFORM_URL") ??
+    Deno.env.get("NEXT_PUBLIC_APP_URL") ??
+    ""
+  )
+    .trim()
+    .replace(/\/$/, "");
+  const secret = Deno.env.get("INTERNAL_CRON_SECRET") ?? "";
+  if (!base || !secret) return null;
+  try {
+    const res = await fetch(`${base}/api/internal/mail-senders`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${secret}`
+      },
+      body: JSON.stringify({ businessId }),
+      signal: AbortSignal.timeout(BOOKING_CONTEXT_TIMEOUT_MS)
+    });
+    if (!res.ok) {
+      console.error("mail senders answered", res.status);
+      await res.body?.cancel();
+      return null;
+    }
+    const payload = (await res.json().catch(() => null)) as {
+      data?: { line?: string | null };
+    } | null;
+    const line = payload?.data?.line;
+    return typeof line === "string" && line.trim() ? line.trim() : null;
+  } catch (e) {
+    console.error("mail senders unreachable", e);
+    return null;
+  }
+}
+
 /** Sales-mode prompt block, or null when the toggle is off or the platform is quiet. */
 async function fetchSalesModePrompt(businessId: string): Promise<string | null> {
   const base = (
@@ -1735,6 +1776,12 @@ serve(async (req: Request) => {
     // when the owner set a timezone; UTC fallback otherwise.
     const dateLine = currentDateTimeLine(new Date(), businessTimezone);
 
+    // Cached re-sends never start a Rowboat turn, so the mailbox lookup
+    // would be pure latency. Staff and customer turns both get the line:
+    // an owner texts "send this from Quinn's email" on the staff path.
+    const cachedResend = (job.rowboat_reply_cached ?? "").trim().length > 0;
+    const mailboxLine = cachedResend ? null : await fetchConnectedMailboxLine(job.business_id);
+
     let customerPreamble: string;
     // Set only on customer turns: an automation just texted this contact and
     // no Rowboat thread exists yet, and/or the inbound is a reaction we let
@@ -1772,6 +1819,7 @@ serve(async (req: Request) => {
         US_SPELLING_PROMPT_LINE,
         dateLine
       ];
+      if (mailboxLine) staffLines.push(mailboxLine);
       customerPreamble = staffLines.join("\n\n");
     } else {
       // Phase 3: customer memory preamble. Pulled from the cross-channel
@@ -1824,7 +1872,6 @@ serve(async (req: Request) => {
       // Skipped entirely on cached re-sends (Telnyx retries), no Rowboat
       // turn runs there, so the preamble is never used and the platform
       // round-trip would be pure added latency.
-      const cachedResend = (job.rowboat_reply_cached ?? "").trim().length > 0;
       const bookingLine = cachedResend
         ? null
         : await fetchContactBookingLine(job.business_id, fromE164, businessTimezone);
@@ -1898,7 +1945,7 @@ serve(async (req: Request) => {
       const dateAndPhoneLines = [identityLine, groundedActionsLine, conversationQualityLine, SMS_TIMEZONE_LINE, SMS_TIME_HONESTY_LINE, emojiIntensityLine, NO_EM_DASH_PROMPT_LINE, US_SPELLING_PROMPT_LINE, dateLine, phoneLine, languageLine]
         .filter(Boolean)
         .join("\n\n");
-      customerPreamble = [dateAndPhoneLines, salesMode, memoryPreamble, bookingStatus, agentFlowsBlock, contactTimeline, flowContext]
+      customerPreamble = [dateAndPhoneLines, salesMode, memoryPreamble, bookingStatus, agentFlowsBlock, contactTimeline, flowContext, mailboxLine]
         .filter((part): part is string => Boolean(part))
         .join("\n\n");
       // Decision-engine capture (PRD Ch. 6): ask the model to end its reply

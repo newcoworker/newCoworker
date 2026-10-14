@@ -46,6 +46,7 @@ vi.mock("@/lib/dashboard-chat/schedule-memory-capture", () => ({
 vi.mock("@/lib/owner-surfaces/preambles", () => ({
   EMAIL_TOOL_DISABLED_PREAMBLE: "EMAIL_DISABLED",
   EMAIL_TOOL_ENABLED_PREAMBLE: "EMAIL_ENABLED",
+  emailToolEnabledPreamble: () => "EMAIL_ENABLED",
   OWNER_PREAMBLE: "OWNER_PREAMBLE"
 }));
 // The EMAIL_SEND sentinels are real, not stubbed: the owner preambles

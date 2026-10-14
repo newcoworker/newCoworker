@@ -47,7 +47,43 @@ export function withBlockingToolBehavior<T extends object>(
   return declarations.map((decl) => ({ ...decl, behavior: LIVE_FUNCTION_BEHAVIOR }));
 }
 
-export function buildVoiceToolDeclarations(): VoiceToolDeclaration[] {
+function followUpEmailDescription(addresses: readonly string[] | undefined): string {
+  const seen = new Set<string>();
+  const list: string[] = [];
+  for (const raw of addresses ?? []) {
+    const email = raw.trim().toLowerCase();
+    if (!email.includes("@") || seen.has(email)) continue;
+    seen.add(email);
+    list.push(email);
+  }
+  const choice =
+    "Optional fromAccount is the connected mailbox email to send from. Omit it to use the default mailbox.";
+  const fallback =
+    "If the tool returns email_not_connected, fall back to SMS or a spoken promise.";
+  if (list.length === 0) {
+    return (
+      "Email the caller a follow-up from a connected mailbox. " +
+      choice +
+      " " +
+      fallback +
+      " Never say there is only one connected mailbox unless you were given exactly one address."
+    );
+  }
+  if (list.length === 1) {
+    return `Email the caller a follow-up from the connected mailbox ${list[0]}. ${choice} ${fallback}`;
+  }
+  return (
+    `Email the caller a follow-up from any of these connected mailboxes: ${list.join(", ")}. ` +
+    "Several mailboxes are connected. Never say that only one mailbox is connected. " +
+    choice +
+    " " +
+    fallback
+  );
+}
+
+export function buildVoiceToolDeclarations(opts?: {
+  mailFromAddresses?: readonly string[];
+}): VoiceToolDeclaration[] {
   return [
     {
       name: "business_knowledge_lookup",
@@ -219,14 +255,18 @@ export function buildVoiceToolDeclarations(): VoiceToolDeclaration[] {
     },
     {
       name: "send_follow_up_email",
-      description:
-        "Email the caller a follow-up. Requires an active workspace connection (Gmail or Outlook). If none is connected the tool returns `email_not_connected`; fall back to SMS or a spoken promise.",
+      description: followUpEmailDescription(opts?.mailFromAddresses),
       parameters: {
         type: Type.OBJECT,
         properties: {
           toEmail: { type: Type.STRING, description: "Recipient email address." },
           subject: { type: Type.STRING, description: "Short subject line." },
           bodyText: { type: Type.STRING, description: "Plain-text email body." },
+          fromAccount: {
+            type: Type.STRING,
+            description:
+              "Optional connected mailbox email to send from. Omit to use the default mailbox."
+          },
           cc: {
             type: Type.ARRAY,
             items: { type: Type.STRING },

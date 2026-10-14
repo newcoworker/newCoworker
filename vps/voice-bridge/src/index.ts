@@ -50,6 +50,7 @@ import {
 } from "./language-prefs.js";
 import { isBridgeToolEnabled } from "./tool-settings.js";
 import { loadVoiceBookingLine } from "./booking-context.js";
+import { loadVoiceMailSenders } from "./mail-senders.js";
 import { loadVoiceSalesModePrompt, prewarmVoiceSalesMode } from "./sales-mode-context.js";
 import {
   createEarlySessionRegistry,
@@ -2311,9 +2312,16 @@ async function bootGeminiCall(args: {
           }
         : undefined;
 
+      const mailFromAddresses = await loadVoiceMailSenders({
+        appBaseUrl: process.env.APP_BASE_URL,
+        gatewayToken: process.env.ROWBOAT_GATEWAY_TOKEN,
+        businessId
+      });
+
       const bridge = await createGeminiTelnyxBridge({
         ws,
         callStartedAtMs,
+        mailFromAddresses,
         deferSessionClockUntilMedia: deferSessionClock,
         onSetupComplete,
         onGoAway,

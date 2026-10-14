@@ -351,9 +351,10 @@ export {
 } from "@/lib/owner-surfaces/preambles";
 import {
   OWNER_PREAMBLE,
-  EMAIL_TOOL_ENABLED_PREAMBLE,
-  EMAIL_TOOL_DISABLED_PREAMBLE
+  EMAIL_TOOL_DISABLED_PREAMBLE,
+  emailToolEnabledPreamble
 } from "@/lib/owner-surfaces/preambles";
+import { listCoworkerMailSenders } from "@/lib/email/coworker-send";
 
 /**
  * Email tool protocol for the dashboard chat agent.
@@ -433,6 +434,8 @@ function buildRowboatChatMessages(args: {
    * was sent).
    */
   emailToolEnabled: boolean;
+  /** Connected mailbox emails for this turn. Empty when the lookup failed. */
+  mailFromAddresses?: readonly string[];
   /** Business IANA timezone for the date/time line; null/undefined = UTC. */
   businessTimezone?: string | null;
   /**
@@ -456,7 +459,9 @@ function buildRowboatChatMessages(args: {
   out.push({ role: "system", content: currentDateTimeLine(new Date(), args.businessTimezone) });
   out.push({
     role: "system",
-    content: args.emailToolEnabled ? EMAIL_TOOL_ENABLED_PREAMBLE : EMAIL_TOOL_DISABLED_PREAMBLE
+    content: args.emailToolEnabled
+      ? emailToolEnabledPreamble(args.mailFromAddresses ?? [])
+      : EMAIL_TOOL_DISABLED_PREAMBLE
   });
   const integrationsLine = args.integrationsLine?.trim();
   if (integrationsLine) {
@@ -984,10 +989,28 @@ export async function POST(request: Request) {
       ? `[Attached: ${attachment.filename}] ${body.message}`
       : body.message;
 
+    // Connected mailboxes for the email-tool block AND the integrations
+    // line. A lookup failure leaves the list empty: the preamble still
+    // forbids claiming only one mailbox, and the turn continues.
+    let mailFromAddresses: string[] = [];
+    try {
+      mailFromAddresses = (await listCoworkerMailSenders(body.businessId)).map(
+        (sender) => sender.email
+      );
+    } catch (err) {
+      logger.warn("dashboard chat: mailbox list failed", {
+        businessId: body.businessId,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
+
     // Connected-integrations ground truth for BOTH turn paths (the worker
     // agent's vault instructions describe the business, not its live
-    // connections). Best-effort; null adds no block.
-    const integrationsLine = await buildIntegrationsStatusLine(body.businessId);
+    // connections). Best-effort; null adds no block. The mailbox half uses
+    // the list just loaded so this turn does not query connections twice.
+    const integrationsLine = await buildIntegrationsStatusLine(body.businessId, {
+      listMailSenders: async () => mailFromAddresses.map((email) => ({ email }))
+    });
     // The public booking link: a delegation email should carry the page,
     // not a list of times that goes stale.
     const bookingLinkLine = await bookingLinkPromptLine(body.businessId);
@@ -999,6 +1022,7 @@ export async function POST(request: Request) {
       includeTailContext: true,
       customerPreamble,
       emailToolEnabled,
+      mailFromAddresses,
       businessTimezone: flags.timezone,
       integrationsLine,
       bookingLinkLine
@@ -1011,6 +1035,7 @@ export async function POST(request: Request) {
           includeTailContext: true,
           customerPreamble,
           emailToolEnabled,
+          mailFromAddresses,
           businessTimezone: flags.timezone,
           integrationsLine,
           bookingLinkLine
