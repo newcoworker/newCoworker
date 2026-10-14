@@ -1,8 +1,8 @@
 # AiFlow render service (headless Chromium). Deploy when lead pages are JS SPAs
 # or login-gated; otherwise the worker's static fetch is sufficient.
 #
-# The base image tag MUST match the Playwright version pinned in package-lock.json
-# (currently 1.62.0) so the bundled browsers match the installed library. A
+# The base image tag MUST match the Playwright version pinned in package.json
+# (currently 1.64.1) so the bundled browsers match the installed library. A
 # mismatch is the classic "Executable doesn't exist" container failure, and it
 # is LATENT: nothing breaks until the next rebuild, which can be weeks after the
 # bump that caused it. It has now bitten twice, PR #226 and again when
