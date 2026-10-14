@@ -564,7 +564,7 @@ describe("searchCalendarEventsTool", () => {
           allDay: false,
           attendees: [{ name: "Lead", email: "  Lead@Example.com" }],
           calendar: { provider: "cal", label: "Cal.com: owner@example.com", ref: "cal:1" }
-        },
+        } as never,
         {
           id: "odd",
           title: "Odd",

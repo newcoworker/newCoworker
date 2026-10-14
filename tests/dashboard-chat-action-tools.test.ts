@@ -917,7 +917,14 @@ describe("send_sms", () => {
 describe("calendar_search_events", () => {
   it("passes email, name, and days through, and rejects a days value past the cap", async () => {
     const decl = actionToolDeclarations(ALL_ON).find((d) => d.name === "calendar_search_events");
-    expect(decl?.description).toMatch(/attendee email/i);
+    expect(decl?.description).toMatch(/attendee email, a name, or both/i);
+    const customer = actionToolDeclarations(ALL_ON, {
+      calendarSearchAudience: "customer"
+    }).find((d) => d.name === "calendar_search_events");
+    expect(customer?.description).toMatch(/Pass their email/);
+    expect(customer?.description).not.toMatch(/attendee names and emails/);
+    const nameParam = (customer?.parameters.properties as { name?: { description?: string } }).name;
+    expect(nameParam?.description).toMatch(/Not used on this channel/);
     const res = await executeActionTool(
       BIZ,
       { name: "calendar_search_events", args: { email: "lead@example.com", days: 14 } },

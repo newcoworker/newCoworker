@@ -812,7 +812,7 @@ export async function runInlineChatTurn(
   if (!apiKey) return { ok: false, error: "model_failed", detail: "not_configured" };
   let model = resolveModel();
   const actionDeclarations = args.actionToolGates
-    ? actionToolDeclarations(args.actionToolGates)
+    ? actionToolDeclarations(args.actionToolGates, { calendarSearchAudience })
     : [];
   const declaredActionTools: ReadonlySet<string> = new Set(
     actionDeclarations.map((d) => d.name)

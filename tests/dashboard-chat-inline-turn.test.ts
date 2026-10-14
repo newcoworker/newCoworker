@@ -674,6 +674,19 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
       "set_contact_reply_mode",
       "manage_employee"
     ]);
+    const search = chatStep.mock.calls[0][0].tools.find((t) => t.name === "calendar_search_events");
+    expect(search?.description).toMatch(/attendee email, a name, or both/);
+  });
+
+  it("tells a customer channel to pass an email and leave other guests off", async () => {
+    const chatStep = vi.fn(async (_p: GeminiChatStepParams) => textStep("ok"));
+    await runInlineChatTurn(
+      baseArgs({ actionToolGates: ALL_ON, calendarSearchAudience: "customer" }),
+      { chatStep }
+    );
+    const search = chatStep.mock.calls[0][0].tools.find((t) => t.name === "calendar_search_events");
+    expect(search?.description).toMatch(/Pass their email/);
+    expect(search?.description).toMatch(/other guests are left off/);
   });
 
   it("passes the surface's flow-edit provenance to every action tool call", async () => {

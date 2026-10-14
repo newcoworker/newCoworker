@@ -356,6 +356,12 @@ const FIND_SLOTS_DECLARATION: GeminiFunctionDeclaration = {
   }
 };
 
+const SEARCH_EVENTS_DAYS_PARAM = {
+  type: "number",
+  description:
+    "How many days ahead to search. Defaults to the Book up to setting, or 14 when that is not set. Cannot exceed that window or 60."
+} as const;
+
 const SEARCH_EVENTS_DECLARATION: GeminiFunctionDeclaration = {
   name: "calendar_search_events",
   description:
@@ -365,7 +371,23 @@ const SEARCH_EVENTS_DECLARATION: GeminiFunctionDeclaration = {
     properties: {
       email: { type: "string", description: "Attendee email to match exactly." },
       name: { type: "string", description: "Name text to match in the title or attendee names." },
-      days: { type: "number", description: "How many days ahead to search. Defaults to the Book up to setting, or 14 when that is not set. Cannot exceed that window or 60." }
+      days: SEARCH_EVENTS_DAYS_PARAM
+    },
+    required: []
+  }
+};
+
+/** Email and a non-owner speaker may only search the person they are helping. */
+const CUSTOMER_SEARCH_EVENTS_DECLARATION: GeminiFunctionDeclaration = {
+  name: "calendar_search_events",
+  description:
+    "Find upcoming events for one person on the calendars this business reads. Pass their email. A name alone is not searched on this channel, and other guests are left off the result. days defaults to the Book up to setting on Bookings, or 14 when that is not set, and cannot exceed that window or 60. Returns the title, start, end, and which calendar.",
+  parameters: {
+    type: "object",
+    properties: {
+      email: { type: "string", description: "Attendee email to match exactly." },
+      name: { type: "string", description: "Not used on this channel. Pass an email." },
+      days: SEARCH_EVENTS_DAYS_PARAM
     },
     required: []
   }
@@ -940,9 +962,21 @@ const DECLARATIONS: Record<ActionToolName, GeminiFunctionDeclaration> = {
   manage_employee: MANAGE_EMPLOYEE_DECLARATION
 };
 
-/** The declarations for every gate that is ON, in stable order. */
-export function actionToolDeclarations(gates: ActionToolGates): GeminiFunctionDeclaration[] {
-  return ACTION_TOOL_NAMES.filter((name) => gates[name]).map((name) => DECLARATIONS[name]);
+/**
+ * The declarations for every gate that is ON, in stable order.
+ * Customer channels (email, and a non-owner speaker) get the search
+ * declaration that requires an email. Owner chat keeps name search.
+ */
+export function actionToolDeclarations(
+  gates: ActionToolGates,
+  options?: { calendarSearchAudience?: "owner" | "customer" }
+): GeminiFunctionDeclaration[] {
+  const customerSearch = options?.calendarSearchAudience === "customer";
+  return ACTION_TOOL_NAMES.filter((name) => gates[name]).map((name) =>
+    name === "calendar_search_events" && customerSearch
+      ? CUSTOMER_SEARCH_EVENTS_DECLARATION
+      : DECLARATIONS[name]
+  );
 }
 
 // ---------------------------------------------------------------------
