@@ -361,6 +361,7 @@ describe("settings", () => {
         auto_feature_enabled: false,
         instagram_business_id: "biz-1",
         instagram_publish_immediately: true,
+        facebook_page_publish_enabled: true,
         extra_column: "ignored"
       },
       error: null
@@ -373,7 +374,8 @@ describe("settings", () => {
       auto_business_tips_enabled: false,
       auto_feature_enabled: false,
       instagram_business_id: "biz-1",
-      instagram_publish_immediately: true
+      instagram_publish_immediately: true,
+      facebook_page_publish_enabled: true
     });
 
     // Pre-migration rows (rotation columns absent) map to the defaults.
@@ -392,6 +394,7 @@ describe("settings", () => {
     expect(mapped.auto_tutorial_enabled).toBe(true);
     expect(mapped.auto_business_tips_enabled).toBe(true);
     expect(mapped.auto_feature_enabled).toBe(true);
+    expect(mapped.facebook_page_publish_enabled).toBe(false);
 
     const bad = chain();
     bad.maybeSingle.mockResolvedValue({ data: null, error: { message: "boom" } });

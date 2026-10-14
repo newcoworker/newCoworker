@@ -471,6 +471,7 @@ src/lib/blog/ai.ts :: DEFAULT_BLOG_AI_IMAGE_MODEL
 src/lib/blog/ai.ts :: DEFAULT_BLOG_AI_TEXT_MODEL
 src/lib/blog/db.ts :: DEFAULT_BLOG_SETTINGS
 src/lib/blog/publish.ts :: postCopyForLocale
+src/lib/blog/social-backfill.ts :: runBlogSocialBackfill
 src/lib/blog/weekly-digest.ts :: ComposeDigest
 src/lib/blog/weekly-digest.ts :: DEFAULT_DIGEST_IMAGE_MODEL
 src/lib/blog/weekly-digest.ts :: DEFAULT_DIGEST_TEXT_MODEL

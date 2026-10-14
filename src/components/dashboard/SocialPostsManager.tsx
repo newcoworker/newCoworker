@@ -30,6 +30,8 @@ export type SocialPostItem = {
   removed_at: string | null;
   error_detail: string | null;
   created_at: string;
+  /** Absent on older payloads. Instagram is the default network. */
+  platform?: "instagram" | "facebook";
 };
 
 const inputClass =
@@ -265,6 +267,9 @@ export function SocialPostsManager({
                       {p.caption.trim() || p.media_url}
                     </span>
                   )}
+                  <span className="rounded border border-parchment/20 px-1.5 py-0.5 text-[11px] text-parchment/70">
+                    {p.platform === "facebook" ? "Facebook" : "Instagram"}
+                  </span>
                   <span className={`rounded border px-1.5 py-0.5 text-[11px] ${badge.tone}`}>
                     {badge.text}
                   </span>

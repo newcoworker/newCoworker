@@ -33,7 +33,7 @@ function Toggle({
 
 /**
  * Automation settings card on /admin/blog: the weekly-digest toggles and
- * the Instagram cross-post target/mode.
+ * the Instagram and Facebook cross-post target/mode.
  */
 export function BlogSettingsCard({ initialSettings }: { initialSettings: BlogSettingsRow }) {
   const t = useTranslations("admin.blogPage");
@@ -119,6 +119,12 @@ export function BlogSettingsCard({ initialSettings }: { initialSettings: BlogSet
           onChange={(v) => set("instagram_publish_immediately", v)}
           label={t("igImmediate")}
           help={t("igImmediateHelp")}
+        />
+        <Toggle
+          checked={settings.facebook_page_publish_enabled}
+          onChange={(v) => set("facebook_page_publish_enabled", v)}
+          label={t("facebookPublish")}
+          help={t("facebookPublishHelp")}
         />
       </div>
       <div className="mt-6 flex items-center gap-3">
