@@ -458,6 +458,7 @@ describe("parseICalEvents", () => {
       "DTSTART;VALUE=DATE:20261016",
       "DTEND;VALUE=DATE:20261017",
       "ATTENDEE;CN=\"Lead Person\":mailto:lead@example.com",
+      "ATTENDEE;PARTSTAT=DECLINED;CN=Gone:mailto:gone@example.com",
       "ATTENDEE:mailto:owner@example.com",
       "END:VEVENT",
       "BEGIN:VEVENT",

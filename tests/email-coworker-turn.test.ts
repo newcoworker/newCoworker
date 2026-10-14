@@ -206,6 +206,7 @@ describe("runEmailCoworkerTurn", () => {
     expect(mockTurn.mock.calls[0][0].includeCreationTools).toBe(false);
     // Bounded so the reply send still fits inside the poll route's 60s.
     expect(mockTurn.mock.calls[0][0].budgetMs).toBe(EMAIL_TURN_BUDGET_MS);
+    expect(mockTurn.mock.calls[0][0].calendarSearchAudience).toBe("customer");
     expect(EMAIL_TURN_BUDGET_MS).toBeLessThan(60_000);
     // Gates are read from the EMAIL surface's own toggles, not the owner's.
     for (const call of mockToolEnabled.mock.calls) {

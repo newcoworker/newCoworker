@@ -149,7 +149,15 @@ async function fetchWorkspacePage(
       });
       if (!res) return { events: [], failed: true, overflowed: false };
       const items = ((res.data as { items?: unknown[] })?.items ?? [])
-        .map((raw) => normalizeGoogleEvent(raw as never, "primary"))
+        .map((raw) => {
+          const source = raw as {
+            attendees?: Array<{ email?: string; displayName?: string; responseStatus?: string }>;
+          };
+          if (Array.isArray(source.attendees)) {
+            source.attendees = source.attendees.filter((person) => person.responseStatus !== "declined");
+          }
+          return normalizeGoogleEvent(raw as never, "primary");
+        })
         .filter((event): event is CalendarEventInput => event !== null);
       return { events: items, failed: false, overflowed: items.length >= SEARCH_PAGE_SIZE };
     }
@@ -163,7 +171,15 @@ async function fetchWorkspacePage(
     });
     if (!res) return { events: [], failed: true, overflowed: false };
     const items = ((res.data as { value?: unknown[] })?.value ?? [])
-      .map((raw) => normalizeGraphEvent(raw as never, "primary"))
+      .map((raw) => {
+        const source = raw as {
+          attendees?: Array<{ status?: { response?: string } }>;
+        };
+        if (Array.isArray(source.attendees)) {
+          source.attendees = source.attendees.filter((person) => person.status?.response !== "declined");
+        }
+        return normalizeGraphEvent(raw as never, "primary");
+      })
       .filter((event): event is CalendarEventInput => event !== null);
     return { events: items, failed: false, overflowed: items.length >= SEARCH_PAGE_SIZE };
   } catch (err) {

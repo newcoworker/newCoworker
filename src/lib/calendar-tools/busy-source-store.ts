@@ -264,9 +264,11 @@ export async function listBusySourceAccounts(businessId: string): Promise<{
  *
  * Default: every calendar-capable account except the booking connection
  * (that one is already the base read). The owner's exclusion list removes
- * one. A legacy include that points at a calendar we can no longer see is
- * `stale`: availability stays incomplete instead of pretending that
- * calendar was checked. An inactive row is not stale.
+ * one. A needs-reauth account is left out: its read would fail and mark
+ * the whole availability answer incomplete. A legacy include that points
+ * at a calendar we can no longer see is `stale`: availability stays
+ * incomplete instead of pretending that calendar was checked. An inactive
+ * row is not stale.
  */
 export async function listSelectedBusyConnections(
   businessId: string,
@@ -281,7 +283,7 @@ export async function listSelectedBusyConnections(
   const excluded = new Set(policy.readExclusions);
   const connections: SelectedBusyConnection[] = [];
   for (const account of accounts) {
-    if (account.alwaysIncluded || excluded.has(account.ref)) continue;
+    if (account.alwaysIncluded || excluded.has(account.ref) || account.needsReauth) continue;
     connections.push({
       ref: account.ref,
       provider: account.provider,

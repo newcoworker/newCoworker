@@ -717,7 +717,9 @@ async function dispatch(businessId: string, name: string, args: unknown): Promis
       if (!parsed.success) {
         return { ok: false, detail: `invalid_args:${parsed.error.issues[0]?.message}` };
       }
-      return searchCalendarEventsTool(businessId, parsed.data);
+      return searchCalendarEventsTool(businessId, parsed.data, {
+        audience: toolSurface(name) === "dashboard" ? "owner" : "customer"
+      });
     }
     case "calendar_book_appointment": {
       const parsed = bookAppointmentArgsSchema.safeParse(args);

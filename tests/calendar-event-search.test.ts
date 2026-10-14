@@ -148,6 +148,27 @@ describe("searchOneReadConnection", () => {
             attendees: [{ emailAddress: { name: "Lead Person", address: "lead@example.com" } }],
             start: { dateTime: "2026-10-16T17:00:00", timeZone: "UTC" },
             end: { dateTime: "2026-10-16T17:30:00", timeZone: "UTC" }
+          },
+          {
+            id: "ms-declined",
+            subject: "No",
+            isCancelled: false,
+            organizer: { emailAddress: { address: "owner@example.com" } },
+            attendees: [
+              {
+                status: { response: "declined" },
+                emailAddress: { name: "Lead Person", address: "lead@example.com" }
+              }
+            ],
+            start: { dateTime: "2026-10-16T18:00:00", timeZone: "UTC" },
+            end: { dateTime: "2026-10-16T18:30:00", timeZone: "UTC" }
+          },
+          {
+            id: "ms-no-guests",
+            subject: "Solo",
+            organizer: { emailAddress: { address: "owner@example.com" } },
+            start: { dateTime: "2026-10-16T19:00:00", timeZone: "UTC" },
+            end: { dateTime: "2026-10-16T19:30:00", timeZone: "UTC" }
           }
         ]
       }
@@ -157,6 +178,7 @@ describe("searchOneReadConnection", () => {
       connection({ provider: "microsoft", providerConfigKey: "outlook", label: "Outlook" }),
       { email: "lead@example.com", now: NOW }
     );
+    expect(microsoft.events.map((event) => event.id)).toEqual(["ms-1"]);
     expect(microsoft.events[0]).toMatchObject({
       id: "ms-1",
       calendar: { provider: "microsoft" }
@@ -306,6 +328,18 @@ describe("searchOneReadConnection", () => {
             attendees: [{ displayName: "Lead Person", email: "lead@example.com" }]
           }),
           googleEvent({
+            id: "declined",
+            summary: "Declined",
+            attendees: [
+              { email: "lead@example.com", displayName: "Lead Person", responseStatus: "declined" }
+            ]
+          }),
+          googleEvent({
+            id: "tentative",
+            summary: "Maybe",
+            attendees: [{ email: "lead@example.com", responseStatus: "tentative" }]
+          }),
+          googleEvent({
             id: "far",
             start: { dateTime: "2026-12-01T17:00:00Z" },
             end: { dateTime: "2026-12-01T17:30:00Z" },
@@ -334,7 +368,7 @@ describe("searchOneReadConnection", () => {
           googleEvent({
             id: "organizer-only",
             summary: "Quiet",
-            attendees: [],
+            attendees: undefined,
             organizer: { email: "lead@example.com" }
           }),
           googleEvent({
@@ -373,7 +407,7 @@ describe("searchOneReadConnection", () => {
       days: 99
     });
     expect(byEmail.events.map((event) => event.id).sort()).toEqual(
-      ["all-day", "angled-blank", "no-organizer", "organizer-only", "same-person", "soon"].sort()
+      ["all-day", "angled-blank", "no-organizer", "organizer-only", "same-person", "soon", "tentative"].sort()
     );
     expect(byEmail.events.find((event) => event.id === "all-day")?.allDay).toBe(true);
     expect(byEmail.events.find((event) => event.id === "angled-blank")?.attendees).toEqual(

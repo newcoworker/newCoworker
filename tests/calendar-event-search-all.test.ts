@@ -26,6 +26,9 @@ vi.mock("@/lib/calendar-tools/attendee-bookings", () => ({
 vi.mock("@/lib/booking-page/search-horizon", () => ({
   readBookingSearchHorizonDays: vi.fn(async () => 14)
 }));
+vi.mock("@/lib/calendar-tools/scheduling-access", () => ({
+  listSchedulingCalendarChoices: vi.fn(async () => [])
+}));
 
 import { searchWorkspaceCalendars } from "@/lib/calendar-tools/event-search";
 import { ensureCalendarAccess } from "@/lib/calendar-tools/busy-source-store";
@@ -37,6 +40,7 @@ import { listCalUpcomingForAttendee } from "@/lib/calendar-tools/cal";
 import { listAcuityUpcomingForAttendee } from "@/lib/calendar-tools/acuity";
 import { lookupProviderBookingsForAttendee } from "@/lib/calendar-tools/attendee-bookings";
 import { readBookingSearchHorizonDays } from "@/lib/booking-page/search-horizon";
+import { listSchedulingCalendarChoices } from "@/lib/calendar-tools/scheduling-access";
 import { searchCalendarEventsTool } from "@/lib/calendar-tools/event-search-all";
 
 async function search(query: { email?: string; name?: string; days?: number }) {
@@ -66,6 +70,7 @@ beforeEach(() => {
   });
   vi.mocked(searchWorkspaceCalendars).mockResolvedValue({ events: [], incomplete: false });
   vi.mocked(readBookingSearchHorizonDays).mockResolvedValue(14);
+  vi.mocked(listSchedulingCalendarChoices).mockResolvedValue([]);
 });
 
 describe("searchCalendarEventsTool", () => {
@@ -350,5 +355,246 @@ describe("searchCalendarEventsTool", () => {
     vi.mocked(readBookingSearchHorizonDays).mockResolvedValue(14);
     const fallback = await search({ name: "Lead" });
     expect(fallback.days).toBe(14);
+  });
+
+  it("drops a scheduling booking past the window and keeps one with no usable start", async () => {
+    const now = new Date("2026-10-14T12:00:00.000Z");
+    vi.mocked(resolveCalendarConnection).mockResolvedValue({
+      provider: "cal",
+      connectionId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+      providerConfigKey: "cal"
+    } as never);
+    vi.mocked(listCalUpcomingForAttendee).mockResolvedValue({
+      ok: true,
+      bookings: [
+        {
+          eventId: "soon",
+          startIso: "2026-10-20T15:00:00.000Z",
+          name: "Soon",
+          customerEmail: "lead@example.com",
+          customerPhone: null
+        },
+        {
+          eventId: "later",
+          startIso: "2026-12-01T15:00:00.000Z",
+          name: "Later",
+          customerEmail: "lead@example.com",
+          customerPhone: null
+        },
+        {
+          eventId: "bad",
+          startIso: "not-a-date",
+          name: "Undated",
+          customerEmail: "lead@example.com",
+          customerPhone: null
+        },
+        {
+          eventId: "blank",
+          startIso: "",
+          name: "Blank",
+          customerEmail: "lead@example.com",
+          customerPhone: null
+        }
+      ]
+    });
+    const found = await searchCalendarEventsTool(
+      BIZ,
+      { email: "lead@example.com", days: 14 },
+      { now }
+    );
+    expect(found.ok).toBe(true);
+    const titles = (found.data as { events: Array<{ title: string }> }).events.map(
+      (event) => event.title
+    );
+    expect(titles).toEqual(["Soon", "Undated", "Blank"]);
+  });
+
+  it("reads a connected scheduling account that is not the precedence winner", async () => {
+    const acuityId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    vi.mocked(resolveCalendarConnection).mockResolvedValue({
+      provider: "google",
+      connectionId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      providerConfigKey: "google"
+    } as never);
+    vi.mocked(listSchedulingCalendarChoices).mockResolvedValue([
+      {
+        ref: `acuity:${acuityId}`,
+        provider: "acuity",
+        label: "Acuity",
+        email: null,
+        needsReauth: false,
+        alwaysIncluded: false
+      }
+    ]);
+    vi.mocked(listAcuityUpcomingForAttendee).mockResolvedValue({
+      ok: true,
+      bookings: [
+        {
+          eventId: "a-1",
+          startIso: "2026-10-18T15:00:00.000Z",
+          name: "Acuity visit",
+          customerEmail: "lead@example.com",
+          customerPhone: null
+        }
+      ]
+    });
+    const found = await searchCalendarEventsTool(
+      BIZ,
+      { email: "lead@example.com" },
+      { now: new Date("2026-10-14T12:00:00.000Z") }
+    );
+    expect(found.ok).toBe(true);
+    expect(
+      (found.data as { events: Array<{ title: string }> }).events.map((event) => event.title)
+    ).toEqual(["Acuity visit"]);
+    expect(listAcuityUpcomingForAttendee).toHaveBeenCalledTimes(1);
+
+    vi.mocked(ensureCalendarAccess).mockResolvedValue({
+      readExclusions: [`acuity:${acuityId}`],
+      writeExtras: [],
+      legacyIncludes: []
+    });
+    vi.mocked(listAcuityUpcomingForAttendee).mockClear();
+    await search({ email: "lead@example.com" });
+    expect(listAcuityUpcomingForAttendee).not.toHaveBeenCalled();
+
+    vi.mocked(ensureCalendarAccess).mockResolvedValue({
+      readExclusions: [],
+      writeExtras: [],
+      legacyIncludes: []
+    });
+    vi.mocked(listSchedulingCalendarChoices).mockResolvedValue([
+      {
+        ref: `acuity:${acuityId}`,
+        provider: "acuity",
+        label: "Acuity",
+        email: null,
+        needsReauth: true,
+        alwaysIncluded: false
+      }
+    ]);
+    await search({ email: "lead@example.com" });
+    expect(listAcuityUpcomingForAttendee).not.toHaveBeenCalled();
+  });
+
+  it("does not query a scheduling account the winner path already read", async () => {
+    const calId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    vi.mocked(resolveCalendarConnection).mockResolvedValue({
+      provider: "cal",
+      connectionId: calId,
+      providerConfigKey: "cal"
+    } as never);
+    vi.mocked(listSchedulingCalendarChoices).mockResolvedValue([
+      {
+        ref: `cal:${calId}`,
+        provider: "cal",
+        label: "Cal.com",
+        email: null,
+        needsReauth: false,
+        alwaysIncluded: true
+      }
+    ]);
+    vi.mocked(listCalUpcomingForAttendee).mockResolvedValue({ ok: true, bookings: [] });
+    await search({ email: "lead@example.com" });
+    expect(listCalUpcomingForAttendee).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the workspace hits when the scheduling account list fails", async () => {
+    vi.mocked(searchWorkspaceCalendars).mockResolvedValue({
+      events: [
+        {
+          id: "g-1",
+          title: "Intro",
+          start: "2026-10-16T17:00:00.000Z",
+          end: null,
+          allDay: false,
+          attendees: [{ name: "Lead", email: "lead@example.com" }],
+          calendar: { provider: "google", label: "Google", ref: "workspace:a" }
+        }
+      ],
+      incomplete: false
+    });
+    vi.mocked(listSchedulingCalendarChoices).mockRejectedValueOnce(new Error("db down"));
+    const failed = await search({ email: "lead@example.com" });
+    expect(failed.incomplete).toBe(true);
+    expect(failed.events.map((event) => event.title)).toEqual(["Intro"]);
+
+    vi.mocked(listSchedulingCalendarChoices).mockRejectedValueOnce("string down");
+    const stringFailed = await search({ email: "lead@example.com" });
+    expect(stringFailed.incomplete).toBe(true);
+  });
+
+  it("on a customer channel returns only that person's row and refuses a name alone", async () => {
+    const refused = await searchCalendarEventsTool(
+      BIZ,
+      { name: "a" },
+      { audience: "customer" }
+    );
+    expect(refused).toMatchObject({ ok: false, detail: "email_required" });
+    expect(searchWorkspaceCalendars).not.toHaveBeenCalled();
+
+    vi.mocked(searchWorkspaceCalendars).mockResolvedValue({
+      events: [
+        {
+          id: "theirs",
+          title: "Other people",
+          start: "2026-10-16T17:00:00.000Z",
+          end: null,
+          allDay: false,
+          attendees: [{ name: "Someone", email: "other@example.com" }],
+          calendar: { provider: "google", label: "Google: owner@example.com", ref: "workspace:a" }
+        },
+        {
+          id: "ours",
+          title: "Intro",
+          start: "2026-10-16T18:00:00.000Z",
+          end: null,
+          allDay: false,
+          attendees: [
+            { name: "Lead", email: "lead@example.com" },
+            { name: "Owner", email: "owner@example.com" }
+          ],
+          calendar: { provider: "google", label: "Google: owner@example.com", ref: "workspace:a" }
+        },
+        {
+          id: "odd",
+          title: "Odd",
+          start: null,
+          end: null,
+          allDay: false,
+          attendees: [{ name: "Lead", email: "lead@example.com" }],
+          calendar: {
+            provider: "custom",
+            label: "Custom: secret@example.com",
+            ref: "workspace:b"
+          }
+        } as never
+      ],
+      incomplete: false
+    });
+    const found = await searchCalendarEventsTool(
+      BIZ,
+      { email: "lead@example.com", name: "a" },
+      { audience: "customer" }
+    );
+    expect(found.ok).toBe(true);
+    expect(searchWorkspaceCalendars).toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({ email: "lead@example.com", name: null })
+    );
+    expect(found.data).toMatchObject({
+      events: [
+        {
+          title: "Intro",
+          attendees: [{ name: "Lead", email: "lead@example.com" }],
+          calendar: { provider: "google", label: "Google", ref: "workspace:a" }
+        },
+        {
+          title: "Odd",
+          attendees: [{ name: "Lead", email: "lead@example.com" }],
+          calendar: { provider: "custom", label: "custom", ref: "workspace:b" }
+        }
+      ]
+    });
   });
 });

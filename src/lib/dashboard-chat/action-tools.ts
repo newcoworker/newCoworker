@@ -1161,6 +1161,13 @@ export type ActionToolDeps = {
    * there; wording changes still go through the same confirm handshake.
    */
   flowEditSurfaceKind?: EditSurfaceKind;
+  /**
+   * Who the calendar search is for. Owner chat sees every guest. A
+   * customer channel (email from a stranger, a texter who is not the
+   * owner) only gets that person's own row. Defaults to the owner view,
+   * because this executor is the owner action surface.
+   */
+  calendarSearchAudience?: "owner" | "customer";
 };
 
 /**
@@ -1456,7 +1463,9 @@ export async function executeActionTool(
         if (!parsed.success) {
           return { ok: false, message: `invalid_args:${parsed.error.issues[0]?.message}` };
         }
-        return await searchCalendarEventsTool(businessId, parsed.data);
+        return await searchCalendarEventsTool(businessId, parsed.data, {
+          audience: deps.calendarSearchAudience ?? "owner"
+        });
       }
       case "calendar_book_appointment": {
         const parsed = bookAppointmentArgsSchema.safeParse(call.args);

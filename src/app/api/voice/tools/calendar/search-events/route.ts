@@ -45,6 +45,8 @@ export async function POST(request: Request) {
     return voiceToolValidationError(parsed.error.issues[0]?.message ?? "invalid args");
   }
 
-  const result = await searchCalendarEventsTool(envelope.businessId, parsed.data);
+  const result = await searchCalendarEventsTool(envelope.businessId, parsed.data, {
+    audience: "customer"
+  });
   return voiceToolResponse(result);
 }

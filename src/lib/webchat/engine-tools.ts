@@ -104,12 +104,12 @@ export const WEBCHAT_TOOL_DECLARATIONS: GeminiFunctionDeclaration[] = [
   {
     name: "webchat_calendar_search_events",
     description:
-      "Find events on the calendars this business reads for a website visitor. Pass an attendee email, a name, or both. days defaults to the Book up to setting on Bookings, or 14 when that is not set, and cannot exceed that window or 60. Returns title, start, end, attendee names and emails, and which calendar.",
+      "Find upcoming events for one website visitor on the calendars this business reads. Pass their email. A name alone is not searched on this channel, and other guests are left off the result. days defaults to the Book up to setting on Bookings, or 14 when that is not set, and cannot exceed that window or 60. Returns the title, start, end, and which calendar.",
     parameters: {
       type: "object",
       properties: {
         email: { type: "string", description: "Attendee email to match exactly." },
-        name: { type: "string", description: "Name text to match in the title or attendee names." },
+        name: { type: "string", description: "Not used on this channel. Pass an email." },
         days: { type: "number", description: "How many days ahead to search. Defaults to the Book up to setting, or 14 when that is not set. Cannot exceed that window or 60." }
       },
       required: []
@@ -302,7 +302,7 @@ export async function executeWebchatEngineTool(
       if (!parsed.success) {
         return { ok: false, detail: `invalid_args:${parsed.error.issues[0]?.message}` };
       }
-      return searchEvents(businessId, parsed.data);
+      return searchEvents(businessId, parsed.data, { audience: "customer" });
     }
     case "webchat_calendar_book_appointment": {
       const parsed = bookAppointmentArgsSchema.safeParse(args);

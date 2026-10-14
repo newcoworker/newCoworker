@@ -14,6 +14,7 @@ import {
 } from "@/lib/voice-tools/connections";
 import { ensureCalendarAccess } from "@/lib/calendar-tools/busy-source-store";
 import { calendarAccessRef, resolveSearchWindowDays } from "@/lib/calendar-tools/calendar-access";
+import { listSchedulingCalendarChoices } from "@/lib/calendar-tools/scheduling-access";
 import { readBookingSearchHorizonDays } from "@/lib/booking-page/search-horizon";
 import {
   lookupProviderBookingsForAttendee,
@@ -75,11 +76,21 @@ function fromBooking(
   };
 }
 
+/** A dated booking past `days` is outside the tool window. A missing start stays. */
+function withinAdvanceWindow(start: string | null, now: Date, days: number): boolean {
+  if (!start) return true;
+  const startMs = Date.parse(start);
+  if (!Number.isFinite(startMs)) return true;
+  return startMs < now.getTime() + days * 24 * 60 * 60 * 1000;
+}
+
 async function schedulingHits(
   businessId: string,
   email: string,
   exclusions: readonly string[],
-  bookingRef: string | null
+  bookingRef: string | null,
+  now: Date,
+  days: number
 ): Promise<{ hits: CalendarSearchHit[]; incomplete: boolean }> {
   const hits: CalendarSearchHit[] = [];
   let incomplete = false;
@@ -103,7 +114,38 @@ async function schedulingHits(
     incomplete = added.incomplete || incomplete;
     hits.push(...added.hits);
   }
-  return { hits, incomplete };
+  // Vagaro, Acuity, and Cal.com are one account each, and that account is
+  // not always the precedence winner. The Bookings card still lists it, so
+  // the search has to read it too. A needs-reauth extra is skipped: the
+  // lookup would fail and mark an otherwise good search incomplete.
+  try {
+    const choices = await listSchedulingCalendarChoices(businessId);
+    for (const choice of choices) {
+      if (seen.has(choice.ref) || choice.needsReauth) continue;
+      if (excluded(exclusions, choice.ref, bookingRef)) continue;
+      seen.add(choice.ref);
+      const connectionId = choice.ref.slice(choice.ref.indexOf(":") + 1);
+      const added = await oneScheduling(
+        businessId,
+        choice.provider,
+        connectionId,
+        email,
+        choice.ref
+      );
+      incomplete = added.incomplete || incomplete;
+      hits.push(...added.hits);
+    }
+  } catch (err) {
+    logger.warn("calendar event search: scheduling account list failed", {
+      businessId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    incomplete = true;
+  }
+  return {
+    hits: hits.filter((hit) => withinAdvanceWindow(hit.start, now, days)),
+    incomplete
+  };
 }
 
 async function oneScheduling(
@@ -174,7 +216,7 @@ async function oneScheduling(
 
 async function searchAllCalendarEvents(
   businessId: string,
-  query: CalendarEventQuery
+  query: CalendarEventQuery & { days: number; now: Date }
 ): Promise<{ events: CalendarSearchHit[]; incomplete: boolean }> {
   const email = query.email?.trim().toLowerCase() ?? "";
   const workspace = await searchWorkspaceCalendars(businessId, query);
@@ -187,23 +229,80 @@ async function searchAllCalendarEvents(
       booking && isScheduling(booking.provider)
         ? calendarAccessRef(booking.provider, booking.connectionId)
         : null;
-    const extra = await schedulingHits(businessId, email, policy.readExclusions, bookingRef);
+    const extra = await schedulingHits(
+      businessId,
+      email,
+      policy.readExclusions,
+      bookingRef,
+      query.now,
+      query.days
+    );
     if (extra.incomplete) incomplete = true;
     events.push(...extra.hits);
   }
   return { events, incomplete };
 }
 
+const CUSTOMER_CALENDAR_LABEL: Record<string, string> = {
+  google: "Google",
+  microsoft: "Microsoft 365",
+  caldav: "CalDAV",
+  cal: "Cal.com",
+  acuity: "Acuity",
+  vagaro: "Vagaro",
+  calendly: "Calendly"
+};
+
+/**
+ * A customer channel may only learn about the person it named. Other
+ * guests, and the address of the connected account, stay off the result.
+ */
+function redactForCustomer(events: CalendarSearchHit[], email: string): CalendarSearchHit[] {
+  const want = email.trim().toLowerCase();
+  const kept: CalendarSearchHit[] = [];
+  for (const event of events) {
+    const self = event.attendees.find((person) => person.email === want);
+    if (!self) continue;
+    kept.push({
+      title: event.title,
+      start: event.start,
+      end: event.end,
+      allDay: event.allDay,
+      attendees: [{ name: self.name, email: want }],
+      calendar: {
+        provider: event.calendar.provider,
+        label: CUSTOMER_CALENDAR_LABEL[event.calendar.provider] ?? event.calendar.provider,
+        ref: event.calendar.ref
+      }
+    });
+  }
+  return kept;
+}
+
 /**
  * Tool entry. Email or name is required. `days` defaults to Book up to
  * (14 when the business has no booking page) and cannot pass that window.
+ *
+ * `audience: "customer"` is the website, phone, text, and email coworkers.
+ * Those calls require an email and return only that person's own row.
+ * Owner chat keeps the full attendee list. The default is the owner view.
  */
 export async function searchCalendarEventsTool(
   businessId: string,
-  args: { email?: string; name?: string; days?: number }
+  args: { email?: string; name?: string; days?: number },
+  options?: { audience?: "owner" | "customer"; now?: Date }
 ): Promise<CalendarToolResult> {
   const email = args.email?.trim() ?? "";
   const name = args.name?.trim() ?? "";
+  const audience = options?.audience ?? "owner";
+  if (audience === "customer" && !email.includes("@")) {
+    return {
+      ok: false,
+      detail: "email_required",
+      message:
+        "Pass the email address of the person you are helping. A name alone cannot be searched on this channel."
+    };
+  }
   if (!email && !name) {
     return {
       ok: false,
@@ -213,13 +312,16 @@ export async function searchCalendarEventsTool(
   }
   const horizon = await readBookingSearchHorizonDays(businessId);
   const days = resolveSearchWindowDays(args.days, horizon);
+  const now = options?.now ?? new Date();
   const found = await searchAllCalendarEvents(businessId, {
     email: email || null,
-    name: name || null,
-    days
+    name: audience === "customer" ? null : name || null,
+    days,
+    now
   });
+  const events = audience === "customer" ? redactForCustomer(found.events, email) : found.events;
   return {
     ok: true,
-    data: { events: found.events, incomplete: found.incomplete, days }
+    data: { events, incomplete: found.incomplete, days }
   };
 }

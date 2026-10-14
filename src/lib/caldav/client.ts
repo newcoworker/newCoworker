@@ -382,6 +382,9 @@ function unescapeICalText(value: string): string {
 }
 
 function attendeeFromICal(line: string): { name: string | null; email: string | null } | null {
+  // A declined guest is not on the event. Counting them blocks outreach
+  // and a later booking for someone who already said no.
+  if (/PARTSTAT=DECLINED/i.test(line)) return null;
   const mailto = line.match(/mailto:([^;\s]+)/i);
   const email = mailto ? mailto[1].trim().toLowerCase() : null;
   const cn = line.match(/CN=([^;:]+)/i);

@@ -120,7 +120,11 @@ describe("executeWebchatEngineTool", () => {
       d
     );
     expect(res.ok).toBe(true);
-    expect(d.searchEvents).toHaveBeenCalledWith(BIZ, { email: "lead@example.com", days: 14 });
+    expect(d.searchEvents).toHaveBeenCalledWith(
+      BIZ,
+      { email: "lead@example.com", days: 14 },
+      { audience: "customer" }
+    );
     const bad = await executeWebchatEngineTool(
       BIZ,
       "webchat_calendar_search_events",

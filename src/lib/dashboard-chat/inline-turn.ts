@@ -780,6 +780,11 @@ export async function runInlineChatTurn(
      * email): structural edits refuse there and point at the dashboard.
      */
     flowEditSurfaceKind?: EditSurfaceKind;
+    /**
+     * Owner chat searches the full calendar. Email and a non-owner
+     * speaker pass "customer" so the result is only that person's event.
+     */
+    calendarSearchAudience?: "owner" | "customer";
   },
   deps: InlineTurnDeps = {}
 ): Promise<InlineTurnResult> {
@@ -793,12 +798,14 @@ export async function runInlineChatTurn(
   const flowEditSource = args.flowEditSource ?? "ai_edit";
   const flowEditActor = args.flowEditActor ?? null;
   const flowEditSurfaceKind = args.flowEditSurfaceKind ?? "rich";
+  const calendarSearchAudience = args.calendarSearchAudience ?? "owner";
   const runActionTool: typeof executeActionTool = (targetBusinessId, call, callDeps) =>
     baseRunActionTool(targetBusinessId, call, {
       ...callDeps,
       flowEditSource,
       flowEditActor,
-      flowEditSurfaceKind
+      flowEditSurfaceKind,
+      calendarSearchAudience
     });
 
   const apiKey = process.env.GOOGLE_API_KEY ?? process.env.GEMINI_API_KEY ?? "";

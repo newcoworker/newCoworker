@@ -924,10 +924,21 @@ describe("calendar_search_events", () => {
       happyDeps()
     );
     expect(res).toMatchObject({ ok: true, data: { days: 14 } });
-    expect(searchCalendarEventsTool).toHaveBeenCalledWith(BIZ, {
-      email: "lead@example.com",
-      days: 14
-    });
+    expect(searchCalendarEventsTool).toHaveBeenCalledWith(
+      BIZ,
+      { email: "lead@example.com", days: 14 },
+      { audience: "owner" }
+    );
+    await executeActionTool(
+      BIZ,
+      { name: "calendar_search_events", args: { email: "lead@example.com" } },
+      happyDeps({ calendarSearchAudience: "customer" })
+    );
+    expect(searchCalendarEventsTool).toHaveBeenLastCalledWith(
+      BIZ,
+      { email: "lead@example.com" },
+      { audience: "customer" }
+    );
     const bad = await executeActionTool(
       BIZ,
       { name: "calendar_search_events", args: { days: 0 } },

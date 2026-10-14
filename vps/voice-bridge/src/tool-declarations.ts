@@ -94,14 +94,14 @@ export function buildVoiceToolDeclarations(): VoiceToolDeclaration[] {
     {
       name: "calendar_search_events",
       description:
-        "Find upcoming events on the calendars this business reads. Pass an attendee email, a name, or both. days defaults to the Book up to setting on Bookings, or 14 when that is not set, and cannot exceed that window or 60. Returns title, start, end, attendee names and emails, and which calendar.",
+        "Find upcoming events for one caller on the calendars this business reads. Pass their email. A name alone is not searched on this channel, and other guests are left off the result. days defaults to the Book up to setting on Bookings, or 14 when that is not set, and cannot exceed that window or 60. Returns the title, start, end, and which calendar.",
       parameters: {
         type: Type.OBJECT,
         properties: {
           email: { type: Type.STRING, description: "Attendee email to match exactly." },
           name: {
             type: Type.STRING,
-            description: "Name text to match in the title or attendee names."
+            description: "Not used on this channel. Pass an email."
           },
           days: {
             type: Type.NUMBER,

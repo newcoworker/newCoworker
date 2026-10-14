@@ -259,6 +259,24 @@ describe("listBusySourceAccounts", () => {
 });
 
 describe("listSelectedBusyConnections", () => {
+  it("skips a needs-reauth extra so a dead account cannot fail slot finding", async () => {
+    stubPage({ data: { busy_source_refs: [] }, error: null });
+    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
+      ws({
+        id: EXTRA,
+        provider_config_key: "google",
+        connection_id: "nango-extra",
+        needs_reauth: true,
+        metadata: { email: "extra@example.com" },
+        oauth_scope: "https://www.googleapis.com/auth/calendar.events"
+      })
+    ] as never);
+    await expect(listSelectedBusyConnections(BIZ, GOOGLE_BOOKING)).resolves.toEqual({
+      connections: [],
+      stale: false
+    });
+  });
+
   it("reads every extra calendar when the owner never saved a subset", async () => {
     stubPage({ data: { busy_source_refs: [] }, error: null });
     vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([

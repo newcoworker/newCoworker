@@ -227,7 +227,8 @@ export async function runEmailCoworkerTurn(args: {
     budgetMs: EMAIL_TURN_BUDGET_MS,
     flowEditSource: "ai_edit_email",
     flowEditActor: message.fromEmail,
-    flowEditSurfaceKind: "text"
+    flowEditSurfaceKind: "text",
+    calendarSearchAudience: "customer"
   });
 
   if (!inline.ok) {

@@ -688,13 +688,15 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
       baseArgs({
         actionToolGates: ALL_ON,
         flowEditSource: "ai_edit_sms",
-        flowEditActor: "+15555550100"
+        flowEditActor: "+15555550100", // pragma: allowlist secret
+        calendarSearchAudience: "customer"
       }),
       { chatStep, runActionTool }
     );
     expect(runActionTool.mock.calls[0][2]).toMatchObject({
       flowEditSource: "ai_edit_sms",
-      flowEditActor: "+15555550100"
+      flowEditActor: "+15555550100", // pragma: allowlist secret
+      calendarSearchAudience: "customer"
     });
   });
 
@@ -832,7 +834,12 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
       },
       // Flow-edit provenance rides the deps on EVERY call, so an edit made
       // in a turn is attributable without the model being asked who it is.
-      { flowEditSource: "ai_edit", flowEditActor: null, flowEditSurfaceKind: "rich" }
+      {
+        flowEditSource: "ai_edit",
+        flowEditActor: null,
+        flowEditSurfaceKind: "rich",
+        calendarSearchAudience: "owner"
+      }
     );
     const fr = chatStep.mock.calls[1][0].contents[2].parts[0] as {
       functionResponse: { name: string; response: { result: { messageId: string } } };
