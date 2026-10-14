@@ -366,6 +366,8 @@ export type ICalEventDetails = {
   uid: string | null;
   summary: string;
   description: string;
+  /** Optional so older callers that build a row by hand can omit it. */
+  location?: string;
   start: Date | null;
   end: Date | null;
   allDay: boolean;
@@ -408,6 +410,7 @@ function parseICalEvents(ical: string): ICalEventDetails[] {
         uid: null,
         summary: "",
         description: "",
+        location: "",
         start: null,
         end: null,
         allDay: false,
@@ -427,7 +430,7 @@ function parseICalEvents(ical: string): ICalEventDetails[] {
       if (attendee) current.attendees.push(attendee);
       continue;
     }
-    const prop = line.match(/^(UID|SUMMARY|DESCRIPTION|DTSTART|DTEND|STATUS)(?:;([^:]*))?:(.*)$/i);
+    const prop = line.match(/^(UID|SUMMARY|DESCRIPTION|LOCATION|DTSTART|DTEND|STATUS)(?:;([^:]*))?:(.*)$/i);
     if (!prop) continue;
     const name = prop[1].toUpperCase();
     const params = prop[2] ?? "";
@@ -435,6 +438,7 @@ function parseICalEvents(ical: string): ICalEventDetails[] {
     if (name === "UID") current.uid = value;
     else if (name === "SUMMARY") current.summary = value;
     else if (name === "DESCRIPTION") current.description = value;
+    else if (name === "LOCATION") current.location = value;
     else if (name === "STATUS") current.cancelled = /CANCELLED/i.test(value);
     else if (name === "DTSTART") {
       current.allDay = /VALUE=DATE/i.test(params) && !value.includes("T");

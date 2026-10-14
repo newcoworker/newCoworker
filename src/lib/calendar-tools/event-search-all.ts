@@ -1,11 +1,11 @@
 /**
- * Coworker tool: search events by attendee email and optional name text
- * across every calendar the business reads.
+ * Coworker tool: search events by attendee email, phone, or name across
+ * every calendar the business reads.
  *
  * Google, Microsoft, and CalDAV come from event search. Cal.com, Acuity,
  * Vagaro, and Calendly come from their booking lookups, and only when an
- * email was given (those APIs do not take a name). A name-only search
- * still covers the workspace calendars.
+ * email was given (those APIs do not take a name or a phone). A name-only
+ * or phone-only search still covers the workspace calendars.
  */
 import { logger } from "@/lib/logger";
 import {
@@ -27,6 +27,8 @@ import {
   type CalendarEventHit,
   type CalendarEventQuery
 } from "@/lib/calendar-tools/event-search";
+import { customerAttendees, customerSearchName } from "@/lib/calendar-tools/event-search-match";
+import { coerceDialableE164 } from "../../../supabase/functions/_shared/ai_flows/engine";
 import type { CalendarToolResult } from "@/lib/calendar-tools/handlers";
 
 type CalendarSearchHit = {
@@ -35,6 +37,9 @@ type CalendarSearchHit = {
   end: string | null;
   allDay: boolean;
   attendees: Array<{ name: string | null; email: string | null }>;
+  /** Used to confirm a phone match. Omitted from the tool result. */
+  description?: string;
+  location?: string;
   calendar: { provider: string; label: string; ref: string };
 };
 
@@ -51,6 +56,20 @@ function excluded(exclusions: readonly string[], ref: string, bookingRef: string
 }
 
 function fromWorkspace(hit: CalendarEventHit): CalendarSearchHit {
+  return {
+    title: hit.title,
+    start: hit.start,
+    end: hit.end,
+    allDay: hit.allDay,
+    attendees: hit.attendees,
+    description: hit.description,
+    location: hit.location,
+    calendar: hit.calendar
+  };
+}
+
+/** Tool results name the event, not its body or location. */
+function presentHit(hit: CalendarSearchHit): CalendarSearchHit {
   return {
     title: hit.title,
     start: hit.start,
@@ -256,21 +275,36 @@ const CUSTOMER_CALENDAR_LABEL: Record<string, string> = {
 /**
  * A customer channel may only learn about the person it named. Other
  * guests, and the address of the connected account, stay off the result.
+ * A phone or a title match still returns the event, with no other guests.
  */
-function redactForCustomer(events: CalendarSearchHit[], email: string): CalendarSearchHit[] {
-  const want = email.trim().toLowerCase();
+function redactForCustomer(
+  events: CalendarSearchHit[],
+  query: CalendarEventQuery
+): CalendarSearchHit[] {
   const kept: CalendarSearchHit[] = [];
   for (const event of events) {
-    const self = event.attendees.find(
-      (person) => person.email?.trim().toLowerCase() === want
+    const attendees = customerAttendees(
+      {
+        title: event.title,
+        description: event.description,
+        location: event.location,
+        attendees: event.attendees
+      },
+      query
     );
-    if (!self) continue;
+    if (!attendees) continue;
     kept.push({
       title: event.title,
       start: event.start,
       end: event.end,
       allDay: event.allDay,
-      attendees: [{ name: self.name, email: want }],
+      attendees: attendees.map((person) => {
+        const email = person.email?.trim().toLowerCase() ?? "";
+        return {
+          name: person.name,
+          email: email.includes("@") ? email : null
+        };
+      }),
       calendar: {
         provider: event.calendar.provider,
         label: CUSTOMER_CALENDAR_LABEL[event.calendar.provider] ?? event.calendar.provider,
@@ -282,46 +316,69 @@ function redactForCustomer(events: CalendarSearchHit[], email: string): Calendar
 }
 
 /**
- * Tool entry. Email or name is required. `days` defaults to Book up to
- * (14 when the business has no booking page) and cannot pass that window.
+ * Tool entry. Email, phone, or name is required. `days` defaults to Book
+ * up to (14 when the business has no booking page) and cannot pass that
+ * window.
  *
  * `audience: "customer"` is the website, phone, text, and email coworkers.
- * Those calls require an email and return only that person's own row.
- * Owner chat keeps the full attendee list. The default is the owner view.
+ * Any one of email, phone, or name is enough, and the result names only
+ * that person. Owner chat keeps the full attendee list. The default is
+ * the owner view.
  */
 export async function searchCalendarEventsTool(
   businessId: string,
-  args: { email?: string; name?: string; days?: number },
+  args: { email?: string; name?: string; phone?: string; days?: number },
   options?: { audience?: "owner" | "customer"; now?: Date }
 ): Promise<CalendarToolResult> {
   const email = args.email?.trim() ?? "";
   const name = args.name?.trim() ?? "";
+  const phoneRaw = args.phone?.trim() ?? "";
+  const phone = phoneRaw ? coerceDialableE164(phoneRaw) : null;
+  const emailOk = email.includes("@");
   const audience = options?.audience ?? "owner";
-  if (audience === "customer" && !email.includes("@")) {
+  const customerName = audience === "customer" ? customerSearchName(name) : null;
+  const nameOk = customerName ? customerName.name !== null : name.length > 0;
+  if (!emailOk && !nameOk && !phone) {
+    if (phoneRaw) {
+      return {
+        ok: false,
+        detail: "phone_unreadable",
+        message:
+          "That phone number could not be read. Pass it with a country code, or pass an email or a name."
+      };
+    }
+    if (customerName?.tooShort) {
+      return {
+        ok: false,
+        detail: "name_too_short",
+        message:
+          "That name is too short or too common to search on. Pass a full name, or pass an email or a phone number."
+      };
+    }
     return {
       ok: false,
-      detail: "email_required",
+      detail: "email_phone_or_name_required",
       message:
-        "Pass the email address of the person you are helping. A name alone cannot be searched on this channel."
-    };
-  }
-  if (!email && !name) {
-    return {
-      ok: false,
-      detail: "email_or_name_required",
-      message: "Pass an attendee email, a name, or both."
+        audience === "customer"
+          ? "Pass the email, phone, or name of the person you are helping."
+          : "Pass an attendee email, a phone number, a name, or any combination."
     };
   }
   const horizon = await readBookingSearchHorizonDays(businessId);
   const days = resolveSearchWindowDays(args.days, horizon);
   const now = options?.now ?? new Date();
-  const found = await searchAllCalendarEvents(businessId, {
-    email: email || null,
-    name: audience === "customer" ? null : name || null,
+  const query: CalendarEventQuery & { days: number; now: Date } = {
+    email: emailOk ? email : null,
+    name: nameOk ? (customerName?.name ?? name) : null,
+    phone,
     days,
     now
-  });
-  const events = audience === "customer" ? redactForCustomer(found.events, email) : found.events;
+  };
+  const found = await searchAllCalendarEvents(businessId, query);
+  const events =
+    audience === "customer"
+      ? redactForCustomer(found.events, query)
+      : found.events.map(presentHit);
   return {
     ok: true,
     data: { events, incomplete: found.incomplete, days }

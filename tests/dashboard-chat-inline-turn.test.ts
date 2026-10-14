@@ -675,7 +675,8 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
       "manage_employee"
     ]);
     const search = chatStep.mock.calls[0][0].tools.find((t) => t.name === "calendar_search_events");
-    expect(search?.description).toMatch(/attendee email, a name, or both/);
+    expect(search?.description).toMatch(/not only the primary calendar/);
+    expect(search?.description).toMatch(/phone number/);
   });
 
   it("tells a customer channel to pass an email and leave other guests off", async () => {
@@ -685,8 +686,8 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
       { chatStep }
     );
     const search = chatStep.mock.calls[0][0].tools.find((t) => t.name === "calendar_search_events");
-    expect(search?.description).toMatch(/Pass their email/);
-    expect(search?.description).toMatch(/other guests are left off/);
+    expect(search?.description).toMatch(/Pass their email, phone, or name/);
+    expect(search?.description).toMatch(/Other people on the event are left off/);
   });
 
   it("passes the surface's flow-edit provenance to every action tool call", async () => {
