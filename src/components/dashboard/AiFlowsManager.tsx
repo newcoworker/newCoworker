@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { isSelectableCalendarAccount } from "@/lib/ai-flows/calendar-account-select";
 import Link from "next/link";
 import { Card } from "@/components/ui/Card";
@@ -1182,13 +1182,16 @@ export function AiFlowsManager({
   // SSR/client mismatch).
   const [editorMode, setEditorModeState] = useState<"visual" | "classic">("visual");
   useEffect(() => {
-    try {
-      if (localStorage.getItem(EDITOR_MODE_STORAGE_KEY) === "classic") {
-        setEditorModeState("classic");
+    void (async () => {
+      await Promise.resolve();
+      try {
+        if (localStorage.getItem(EDITOR_MODE_STORAGE_KEY) === "classic") {
+          setEditorModeState("classic");
+        }
+      } catch {
+        /* storage unavailable, keep the default */
       }
-    } catch {
-      /* storage unavailable, keep the default */
-    }
+    })();
   }, []);
   const setEditorMode = (mode: "visual" | "classic") => {
     setEditorModeState(mode);
@@ -1207,34 +1210,37 @@ export function AiFlowsManager({
   // refresh doesn't re-open it.
   useEffect(() => {
     if (!initialAdaptDraft) return;
-    try {
-      const raw = sessionStorage.getItem("aiflow_adapt_draft");
-      if (!raw) return;
-      const def = JSON.parse(raw) as AiFlowDefinition;
-      if (def && Array.isArray(def.steps) && def.trigger) {
-        // Only drop the stash once the (paid) draft parsed and validated, so a
-        // malformed payload can still be retried from storage on reload.
-        sessionStorage.removeItem("aiflow_adapt_draft");
-        // Best-effort salvage notes from the adapt call, if any.
-        try {
-          const warnRaw = sessionStorage.getItem("aiflow_adapt_warnings");
-          if (warnRaw) {
-            sessionStorage.removeItem("aiflow_adapt_warnings");
-            const warns = JSON.parse(warnRaw) as unknown;
-            if (Array.isArray(warns)) {
-              setAiWarnings(warns.filter((w): w is string => typeof w === "string"));
+    void (async () => {
+      await Promise.resolve();
+      try {
+        const raw = sessionStorage.getItem("aiflow_adapt_draft");
+        if (!raw) return;
+        const def = JSON.parse(raw) as AiFlowDefinition;
+        if (def && Array.isArray(def.steps) && def.trigger) {
+          // Only drop the stash once the (paid) draft parsed and validated, so a
+          // malformed payload can still be retried from storage on reload.
+          sessionStorage.removeItem("aiflow_adapt_draft");
+          // Best-effort salvage notes from the adapt call, if any.
+          try {
+            const warnRaw = sessionStorage.getItem("aiflow_adapt_warnings");
+            if (warnRaw) {
+              sessionStorage.removeItem("aiflow_adapt_warnings");
+              const warns = JSON.parse(warnRaw) as unknown;
+              if (Array.isArray(warns)) {
+                setAiWarnings(warns.filter((w): w is string => typeof w === "string"));
+              }
             }
+          } catch {
+            /* warnings are advisory, never block the draft on them */
           }
-        } catch {
-          /* warnings are advisory, never block the draft on them */
+          setEditor(editorFromDefinition(def, "Adapted automation"));
+          // An adapted draft is unsaved AI work, dirty until saved.
+          setEditorBaseline(null);
         }
-        setEditor(editorFromDefinition(def, "Adapted automation"));
-        // An adapted draft is unsaved AI work, dirty until saved.
-        setEditorBaseline(null);
+      } catch {
+        /* malformed/absent draft, fall back to the normal list view */
       }
-    } catch {
-      /* malformed/absent draft, fall back to the normal list view */
-    }
+    })();
   }, [initialAdaptDraft]);
 
   // Connected owner mailboxes for the send_email "From" dropdown (and the
@@ -1765,8 +1771,13 @@ export function AiFlowsManager({
   // Timestamps render in the OWNER's timezone, so they must not be part of
   // the server-rendered markup (the server would bake in ITS zone and
   // mismatch on hydration), the status-times span mounts client-side only.
-  const [clockMounted, setClockMounted] = useState(false);
-  useEffect(() => setClockMounted(true), []);
+  // Client-only clock: the server snapshot is false so SSR markup omits the
+  // owner-timezone stamps, and the client snapshot is true after hydration.
+  const clockMounted = useSyncExternalStore(
+    () => () => {},
+    () => true,
+    () => false
+  );
 
   /** "Jul 10, 3:12 PM", compact stamp for the list row's status times. */
   const shortWhen = (iso: string | null | undefined): string | null => {

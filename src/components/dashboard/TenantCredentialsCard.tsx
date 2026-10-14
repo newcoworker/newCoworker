@@ -77,7 +77,9 @@ export function TenantCredentialsCard({ tenantEmail }: { tenantEmail: string }) 
   }, []);
 
   useEffect(() => {
-    void loadPasskeys();
+    void (async () => {
+      await loadPasskeys();
+    })();
   }, [loadPasskeys]);
 
   async function sendReset() {

@@ -161,14 +161,15 @@ describe("package.json overrides vs direct dependencies", () => {
     expect(behind, behind.join("\n")).toEqual([]);
   });
 
-  it("resolves next to the Sep 30 2026 security release", () => {
+  it("resolves next at or above the Sep 30 2026 security release", () => {
     // GHSA-vcvr-r3jv-pc5j (critical, next/og ImageResponse RCE) is fixed in
-    // 16.3.6. 16.3.8, published the same day as this pin, also fixes
+    // 16.3.6. 16.3.8, published the same day as this floor, also fixes
     // GHSA-cjq9-62q9-8jv4 (high, image optimization SSRF) and five medium
     // cache and metadata advisories. The direct range is ^16.3.8 so a
-    // lockfile regen cannot land back on 16.3.5.
+    // lockfile regen cannot land back on 16.3.5. Later patch and minor
+    // bumps stay legal as long as every locked copy stays on that floor.
     const versions = lockedVersions(join(ROOT, "package-lock.json"), "next");
-    expect(versions, "next must be in the root lockfile").toContain("16.3.8");
+    expect(versions.length, "next must be in the root lockfile").toBeGreaterThan(0);
     for (const version of versions) {
       expect(versionAtLeast(version, "16.3.8"), `next@${version} is below 16.3.8`).toBe(true);
     }

@@ -97,7 +97,9 @@ export default function AdminMfaForm({ email }: AdminMfaFormProps) {
   }, []);
 
   useEffect(() => {
-    void loadFactors();
+    void (async () => {
+      await loadFactors();
+    })();
     return () => {
       // Invalidate the in-flight run so a late resolve cannot write state
       // into an unmounted or superseded form.

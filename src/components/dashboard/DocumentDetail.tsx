@@ -159,6 +159,8 @@ export function DocumentDetail({
   const [sigRecipient, setSigRecipient] = useState("");
   const [sigMessage, setSigMessage] = useState("");
   const [sigSending, setSigSending] = useState(false);
+  // Captured once per mount so expiry badges stay pure during render.
+  const [now] = useState(() => Date.now());
 
   /**
    * Re-read the document after a save (keeps badges/folder chips honest).
@@ -796,7 +798,7 @@ export function DocumentDetail({
             {signatureRequests.map((r) => {
               const dead =
                 r.status === "void" ||
-                (r.status !== "signed" && Date.parse(r.expires_at) <= Date.now());
+                (r.status !== "signed" && Date.parse(r.expires_at) <= now);
               return (
                 <li
                   key={r.id}
@@ -871,7 +873,7 @@ export function DocumentDetail({
         ) : (
           <ul className="space-y-1">
             {shares.map((s) => {
-              const dead = Boolean(s.revoked_at) || Date.parse(s.expires_at) <= Date.now();
+              const dead = Boolean(s.revoked_at) || Date.parse(s.expires_at) <= now;
               return (
                 <li
                   key={s.id}

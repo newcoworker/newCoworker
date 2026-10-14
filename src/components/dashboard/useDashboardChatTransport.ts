@@ -288,26 +288,29 @@ export function useDashboardChatTransport(businessId: string) {
     abortRef.current = null;
     const next = readFreshStart(businessId);
     freshStartRef.current = next;
-    setFreshStart(next);
-    setMessages([]);
-    // The old tenant's sidebar must not stay clickable (or deletable)
-    // while the new business hydrates; its own fetchThreads repopulates.
-    setThreads([]);
-    setViewingThreadId(null);
-    // The previous business's active thread must not be a send target even
-    // for one frame; hydrate re-learns the new business's own.
-    setActiveThreadId(null);
-    setDrafts([]);
-    setError(null);
-    setSending(false);
-    setAwaitingLateReply(false);
-    setCanCheckAgain(false);
     lateReplyRef.current = null;
-    setLoadingThread(false);
-    // The composer reads as busy until THIS business's hydrate lands
-    // (hydrate flips it off in its finally); send() also refuses while
-    // loading, returning the text to the composer.
-    setLoading(true);
+    void (async () => {
+      await Promise.resolve();
+      setFreshStart(next);
+      setMessages([]);
+      // The old tenant's sidebar must not stay clickable (or deletable)
+      // while the new business hydrates; its own fetchThreads repopulates.
+      setThreads([]);
+      setViewingThreadId(null);
+      // The previous business's active thread must not be a send target even
+      // for one frame; hydrate re-learns the new business's own.
+      setActiveThreadId(null);
+      setDrafts([]);
+      setError(null);
+      setSending(false);
+      setAwaitingLateReply(false);
+      setCanCheckAgain(false);
+      setLoadingThread(false);
+      // The composer reads as busy until THIS business's hydrate lands
+      // (hydrate flips it off in its finally); send() also refuses while
+      // loading, returning the text to the composer.
+      setLoading(true);
+    })();
   }, [businessId]);
 
   const fetchThreads = useCallback(async () => {

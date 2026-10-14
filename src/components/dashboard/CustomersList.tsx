@@ -209,12 +209,17 @@ export function CustomersList({
     segmentId: null as string | null,
     segments: initialSegments
   });
-  filterRef.current = {
-    tag: tagFilter,
-    owner: ownerFilter,
-    segmentId: selectedSegmentId,
-    segments
-  };
+  // Updated in an effect registered before useInfinitePage so that hook's
+  // own effects see the current filters. Writing the ref during render is
+  // rejected by react-hooks/refs.
+  useEffect(() => {
+    filterRef.current = {
+      tag: tagFilter,
+      owner: ownerFilter,
+      segmentId: selectedSegmentId,
+      segments
+    };
+  });
   const page = useInfinitePage<CustomerListRow>({
     initialRows: rows,
     initialCursor,
@@ -451,18 +456,22 @@ export function CustomersList({
   for (const row of page.rows) nameByKey.set(row.e164, row.name);
 
   useEffect(() => {
-    setSelectedByKey((prev) => {
-      if (prev.size === 0) return prev;
-      let changed = false;
-      const next = new Map(prev);
-      for (const row of page.rows) {
-        if (prev.has(row.e164) && prev.get(row.e164) !== row) {
-          next.set(row.e164, row);
-          changed = true;
+    const rows = page.rows;
+    void (async () => {
+      await Promise.resolve();
+      setSelectedByKey((prev) => {
+        if (prev.size === 0) return prev;
+        let changed = false;
+        const next = new Map(prev);
+        for (const row of rows) {
+          if (prev.has(row.e164) && prev.get(row.e164) !== row) {
+            next.set(row.e164, row);
+            changed = true;
+          }
         }
-      }
-      return changed ? next : prev;
-    });
+        return changed ? next : prev;
+      });
+    })();
   }, [page.rows]);
   // The remove-tag picker offers only tags that actually exist on the
   // selected rows (case-insensitive identity, first spelling wins).

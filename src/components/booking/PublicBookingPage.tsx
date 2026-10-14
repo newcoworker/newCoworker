@@ -195,7 +195,9 @@ export function PublicBookingPage({
   }, [token, duration, meetingTypeSlug]);
 
   useEffect(() => {
-    void loadSlots();
+    void (async () => {
+      await loadSlots();
+    })();
   }, [loadSlots]);
 
   const slotsByDay = useMemo(() => {

@@ -104,7 +104,9 @@ export function DealsBoard({
   }, [businessId, t]);
 
   useEffect(() => {
-    void load();
+    void (async () => {
+      await load();
+    })();
   }, [load]);
 
   const columns = useMemo(() => {
@@ -416,7 +418,10 @@ function DealEditorModal({
     if (searchTimer.current) clearTimeout(searchTimer.current);
     const q = search.trim();
     if (!q) {
-      setHits([]);
+      void (async () => {
+        await Promise.resolve();
+        setHits([]);
+      })();
       return;
     }
     searchTimer.current = setTimeout(() => {

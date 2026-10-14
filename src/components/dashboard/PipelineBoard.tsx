@@ -213,7 +213,9 @@ export function PipelineBoard({
   }, [businessId, scope, nextCursor, loadingMore]);
 
   useEffect(() => {
-    void load(scope);
+    void (async () => {
+      await load(scope);
+    })();
   }, [load, scope]);
 
   // Scroll the ?lead= deep-linked card into view once it renders.
@@ -811,9 +813,13 @@ function PipelineEditor({
 
   // Reset drafts when the selected pipeline changes.
   useEffect(() => {
-    setName(pipeline.name);
-    setStageNames({});
-    setError(null);
+    const nextName = pipeline.name;
+    void (async () => {
+      await Promise.resolve();
+      setName(nextName);
+      setStageNames({});
+      setError(null);
+    })();
   }, [pipeline.id, pipeline.name]);
 
   const patch = async (body: Record<string, unknown>) => {

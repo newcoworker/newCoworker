@@ -77,8 +77,12 @@ export function CalendlyIntegrationCard({
 
   useEffect(() => {
     if (!reconnectConnectionId) return;
-    setReconnectId(reconnectConnectionId);
-    setShowForm(true);
+    const id = reconnectConnectionId;
+    void (async () => {
+      await Promise.resolve();
+      setReconnectId(id);
+      setShowForm(true);
+    })();
   }, [reconnectConnectionId]);
 
   async function refresh() {

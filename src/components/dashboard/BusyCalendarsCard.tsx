@@ -73,7 +73,9 @@ export function BusyCalendarsCard({ businessId }: { businessId: string }) {
   }, [api, applyBody]);
 
   useEffect(() => {
-    void load();
+    void (async () => {
+      await load();
+    })();
   }, [load]);
 
   const save = useCallback(
