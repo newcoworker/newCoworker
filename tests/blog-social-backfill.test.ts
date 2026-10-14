@@ -169,6 +169,7 @@ describe("runBlogSocialBackfill", () => {
     expect(result.facebookGateEnabled).toBe(false);
     expect(result.imagesGenerated).toEqual([]);
     expect(result.missingImages).toEqual(["needs-art"]);
+    expect(result.reservedSlots).toEqual([{ slug: "needs-art", publish_at: NEXT_DAY }]);
     expect(result.inserts).toHaveLength(2);
     expect(result.inserts.map((row) => row.platform)).toEqual(["instagram", "facebook"]);
     expect(result.inserts[0]).toMatchObject({
@@ -196,12 +197,13 @@ describe("runBlogSocialBackfill", () => {
       })
     ]);
     expect(result.missingImages).toEqual(["no-url"]);
+    expect(result.reservedSlots).toEqual([]);
     const instagram = result.inserts.filter((row) => row.platform === "instagram");
     expect(instagram.map((row) => row.blog_slug)).toEqual(["kept"]);
     expect(instagram[0].publish_at).toBe(START);
   });
 
-  it("schedules one post per day from 10:00 Phoenix, oldest first, and a missing image does not consume a day", async () => {
+  it("schedules one post per day from 10:00 Phoenix, oldest first, and a missing image reserves its day", async () => {
     const phoenixHour = new Intl.DateTimeFormat("en-US", {
       timeZone: "America/Phoenix",
       hour: "numeric",
@@ -255,10 +257,11 @@ describe("runBlogSocialBackfill", () => {
       .filter((row) => row.platform === "instagram")
       .map((row) => ({ slug: row.blog_slug, at: row.publish_at }));
     expect(result.missingImages).toEqual(["needs-art"]);
+    expect(result.reservedSlots).toEqual([{ slug: "needs-art", publish_at: START }]);
     expect(days.map((row) => row.slug)).toEqual(["early", "alpha", "alpha", "beta", "zeta"]);
-    expect(days[0].at).toBe(START);
-    expect(days[1].at).toBe(NEXT_DAY);
-    expect(days[4].at).toBe("2026-10-18T17:00:00.000Z");
+    expect(days[0].at).toBe(NEXT_DAY);
+    expect(days[1].at).toBe("2026-10-16T17:00:00.000Z");
+    expect(days[4].at).toBe("2026-10-19T17:00:00.000Z");
     const facebook = result.inserts.filter((row) => row.platform === "facebook");
     expect(facebook.map((row) => row.publish_at)).toEqual(days.map((row) => row.at));
   });
@@ -466,6 +469,9 @@ describe("runBlogSocialBackfill", () => {
     expect(saveImage).toHaveBeenNthCalledWith(3, "p3", "generated.png", "Third title");
     expect(result.imagesGenerated).toEqual(["one", "two", "three"]);
     expect(result.missingImages).toEqual(["three"]);
+    expect(result.reservedSlots).toEqual([
+      { slug: "three", publish_at: "2026-10-16T17:00:00.000Z" }
+    ]);
     expect(result.inserts.map((row) => row.blog_slug)).toEqual(["one", "one", "two", "two"]);
     expect(result.wrote).toBe(true);
     expect(insertSocial).toHaveBeenCalledTimes(4);

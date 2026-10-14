@@ -195,7 +195,9 @@ post that lacks one, stamps `blog_slug` on matched legacy Instagram rows, and
 inserts the missing slug+platform pairs. The caption is the excerpt plus the
 public post URL. `publish_at` is one post per day from 2026-10-14 17:00 UTC
 (10:00 America/Phoenix). Instagram and Facebook for the same post share that
-slot. A slug+platform pair already present is skipped. The script does not
+slot. A published post with no featured image still reserves its day, so the
+dry-run times match the rows `--apply` writes after it generates the image.
+A slug+platform pair already present is skipped. The script does not
 turn on `facebook_page_publish_enabled`. Facebook rows stay scheduled until
 that gate is on and the Page token grants `pages_manage_posts`.
 

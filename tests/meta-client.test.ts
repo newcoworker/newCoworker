@@ -1224,9 +1224,28 @@ describe("pageTokenGrantsPermission", () => {
       jsonResponse(200, { data: [{ permission: "email", status: "granted" }] })
     );
     await expect(pageTokenGrantsPermission("page-tok", "pages_manage_posts")).resolves.toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("treats an empty /me/permissions array as unread and asks debug_token", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { data: [] }));
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(200, { data: { scopes: ["pages_manage_posts"] } })
+    );
+    await expect(pageTokenGrantsPermission("page-tok", "pages_manage_posts")).resolves.toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const debugUrl = new URL(fetchMock.mock.calls[1][0] as string);
+    expect(debugUrl.pathname.endsWith("/debug_token")).toBe(true);
 
     fetchMock.mockResolvedValueOnce(jsonResponse(200, { data: [] }));
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(200, { data: { scopes: [], granular_scopes: [] } })
+    );
     await expect(pageTokenGrantsPermission("page-tok", "pages_manage_posts")).resolves.toBe(false);
+
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { data: [] }));
+    fetchMock.mockResolvedValueOnce(jsonResponse(500, { error: { message: "down", code: 1 } }));
+    await expect(pageTokenGrantsPermission("page-tok", "pages_manage_posts")).resolves.toBe(null);
   });
 
   it("falls through to debug_token when /me/permissions is not an array or fails", async () => {

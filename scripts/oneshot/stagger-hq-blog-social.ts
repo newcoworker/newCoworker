@@ -11,6 +11,8 @@
  * Captions are the excerpt, a blank line, and the public post URL.
  * publish_at is one post per day starting 2026-10-14 17:00 UTC (10:00
  * America/Phoenix). Instagram and Facebook for the same post share the slot.
+ * A post with no featured image reserves that day in the dry-run. --apply
+ * generates the image and writes the pair into the same slot.
  *
  * Does not flip facebook_page_publish_enabled. Facebook rows stay scheduled
  * until that gate is on and the Page token grants pages_manage_posts.
@@ -116,6 +118,11 @@ try {
   console.log("[stagger-hq-blog-social] business", result.businessId);
   console.log("[stagger-hq-blog-social] facebook gate", result.facebookGateEnabled);
   console.log("[stagger-hq-blog-social] missing images", result.missingImages);
+  for (const slot of result.reservedSlots) {
+    console.log(
+      `[stagger-hq-blog-social] reserved ${slot.slug} at ${slot.publish_at} (image generated on --apply)`
+    );
+  }
   console.log("[stagger-hq-blog-social] images generated", result.imagesGenerated);
   console.log("[stagger-hq-blog-social] stamps", result.stamps.length);
   for (const row of result.inserts) {

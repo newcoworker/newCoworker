@@ -1097,12 +1097,15 @@ describe("processSocialPostSweep: Facebook Page photos", () => {
     expect(createContainer).toHaveBeenCalledTimes(1);
   });
 
-  it("asks for both platforms when the gate is on", async () => {
+  it("asks for each platform on its own page when the gate is on", async () => {
     const sweep = deps();
     sweep.loadBlogSettings = gateOn();
     await processSocialPostSweep(sweep);
-    expect(listDue).toHaveBeenCalledWith(NOW.toISOString(), db, {
-      platforms: ["instagram", "facebook"]
+    expect(listDue).toHaveBeenNthCalledWith(1, NOW.toISOString(), db, {
+      platforms: ["instagram"]
+    });
+    expect(listDue).toHaveBeenNthCalledWith(2, NOW.toISOString(), db, {
+      platforms: ["facebook"]
     });
   });
 
@@ -1153,6 +1156,36 @@ describe("processSocialPostSweep: Facebook Page photos", () => {
       db
     );
   });
+
+  it.each([
+    ["an Error", new Error("db down"), "db down"],
+    ["a string", "db down", "db down"]
+  ])(
+    "still publishes when the feed id patch throws %s",
+    async (_label, thrown, detail) => {
+      const { reportMetaCallFailure } = await import("@/lib/meta/token-health");
+      const { logger } = await import("@/lib/logger");
+      vi.mocked(reportMetaCallFailure).mockClear();
+      listDue.mockResolvedValue([facebookPost()]);
+      patch.mockRejectedValueOnce(thrown);
+      const sweep = deps();
+      sweep.loadBlogSettings = gateOn();
+      const result = await processSocialPostSweep(sweep);
+      expect(result).toMatchObject({ promoted: 1, published: 1, failed: 0 });
+      expect(reportMetaCallFailure).not.toHaveBeenCalled();
+      expect(logger.warn).toHaveBeenCalledWith(
+        expect.stringContaining("feed id patch failed"),
+        expect.objectContaining({ postId: "p-1", error: detail })
+      );
+      expect(transition).toHaveBeenCalledWith(
+        BIZ,
+        "p-1",
+        "publishing",
+        expect.objectContaining({ status: "published", fb_post_id: "page-1_post-1" }),
+        db
+      );
+    }
+  );
 
   it("publishes Facebook even when the Page has no linked Instagram account", async () => {
     listDue.mockResolvedValue([facebookPost()]);
@@ -1243,6 +1276,28 @@ describe("processSocialPostSweep: Facebook Page photos", () => {
     const result = await processSocialPostSweep(sweep);
     expect(result.promoted).toBe(0);
     expect(result.errors[0]?.message).toBe(FACEBOOK_PERMISSION_UNKNOWN_DETAIL);
+  });
+
+  it("publishes due Instagram when unknown Facebook grants fill their own page", async () => {
+    listDue.mockImplementation(async (_now, _db, options) => {
+      const platforms = options?.platforms ?? [];
+      if (platforms.length === 1 && platforms[0] === "instagram") {
+        return [post({ id: "ig-1" })];
+      }
+      if (platforms.length === 1 && platforms[0] === "facebook") {
+        return Array.from({ length: 20 }, (_, index) => facebookPost({ id: `fb-${index}` }));
+      }
+      return Array.from({ length: 20 }, (_, index) => facebookPost({ id: `fb-${index}` }));
+    });
+    const sweep = deps();
+    sweep.loadBlogSettings = gateOn();
+    sweep.pageTokenGrants = vi.fn(async () => null);
+    const result = await processSocialPostSweep(sweep);
+    expect(result).toMatchObject({ promoted: 1, published: 1, failed: 0 });
+    expect(createContainer).toHaveBeenCalledTimes(1);
+    expect(
+      result.errors.filter((error) => error.message === FACEBOOK_PERMISSION_UNKNOWN_DETAIL)
+    ).toHaveLength(20);
   });
 
   it.each([

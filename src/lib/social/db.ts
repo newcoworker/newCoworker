@@ -185,8 +185,10 @@ export async function deleteSocialPost(
 
 /**
  * Posts whose publish time has passed, oldest first (sweep promotion).
- * `platforms` limits the page so a gated-off network cannot fill the 20-row
- * cap and starve the other one.
+ * `platforms` limits the page so one network cannot fill the 20-row cap and
+ * starve the other. The sweep asks for each network on its own page: a
+ * gated-off network stays out, and Facebook rows left scheduled because the
+ * permission check could not be read cannot crowd Instagram out either.
  */
 export async function listDueScheduledPosts(
   nowIso: string,

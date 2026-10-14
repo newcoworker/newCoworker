@@ -567,9 +567,13 @@ export async function publishFacebookPagePhoto(
  * payload had no scope list, so the caller can retry instead of failing a
  * post on a blip.
  *
- * `/me/permissions` is tried first. A Page token sometimes rejects that
- * edge, and then `/debug_token` is the read of the scopes actually on the
- * token (scopes, or granular_scopes when the token is page-scoped).
+ * `/me/permissions` is tried first. A non-empty array is the answer, granted
+ * or not. An empty array is not a denial: a Page token often returns
+ * `{data:[]}` with HTTP 200, and the scopes on the token are then read from
+ * `/debug_token` (scopes, or granular_scopes when the token is page-scoped).
+ * A thrown permissions call falls through the same way. If that second read
+ * cannot be made, the result is null so the caller retries instead of
+ * failing the post.
  */
 export async function pageTokenGrantsPermission(
   pageToken: string,
@@ -578,7 +582,7 @@ export async function pageTokenGrantsPermission(
   try {
     const payload = await graphRequest("/me/permissions", { access_token: pageToken });
     const data = (payload as { data?: unknown } | null)?.data;
-    if (Array.isArray(data)) {
+    if (Array.isArray(data) && data.length > 0) {
       return data.some((item) => {
         const row = item as { permission?: unknown; status?: unknown };
         return row.permission === permission && row.status === "granted";

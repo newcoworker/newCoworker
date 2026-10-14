@@ -225,7 +225,9 @@ async function stampOutcome(
  * Publish one promoted Facebook Page photo. A single POST, not the
  * Instagram two-step. The feed id is patched onto the row before the
  * status flip, so a crash after Meta accepted the photo still resolves to
- * published. A timeout leaves the row `publishing`: the photo may have
+ * published. A failed patch is not a failed publish: the status stamp
+ * writes the same id, and marking the row failed would invite a duplicate
+ * Page photo. A timeout leaves the row `publishing`: the photo may have
  * landed, and posting again would duplicate it.
  */
 async function publishFacebookOne(
@@ -255,6 +257,7 @@ async function publishFacebookOne(
           "The uploaded image could not be read from storage, re-upload it and re-schedule."
         );
       }
+      let photoAccepted = false;
       try {
         const published = await deps.publishFacebookPhoto(
           connection.page_id,
@@ -263,7 +266,7 @@ async function publishFacebookOne(
           post.caption
         );
         fbPostId = published.postId;
-        await patchSocialPost(post.business_id, post.id, { fb_post_id: fbPostId }, db);
+        photoAccepted = true;
       } catch (err) {
         if (isAmbiguousGraphError(err)) {
           logger.warn(
@@ -273,6 +276,19 @@ async function publishFacebookOne(
           unsettled = true;
         } else {
           throw err;
+        }
+      }
+      if (photoAccepted) {
+        try {
+          await patchSocialPost(post.business_id, post.id, { fb_post_id: fbPostId }, db);
+        } catch (err) {
+          logger.warn(
+            "social-post-sweep: Facebook feed id patch failed after the photo was accepted; the status stamp still writes it",
+            {
+              postId: post.id,
+              error: err instanceof Error ? err.message : String(err)
+            }
+          );
         }
       }
     }
@@ -669,104 +685,109 @@ export async function processSocialPostSweep(
     }
   }
 
-  for (const post of await listDueScheduledPosts(nowIso, db, {
-    platforms: facebookEnabled ? ["instagram", "facebook"] : ["instagram"]
-  })) {
-    try {
-      // Belt and braces: a Facebook row that slipped into this page while
-      // the gate is off stays scheduled. It must not be failed and it must
-      // not publish.
-      if (post.platform === "facebook" && !facebookEnabled) continue;
+  // Each network gets its own 20-row page. Sharing one page would let
+  // Facebook rows that stay scheduled (the permission check could not be
+  // read) fill the cap and delay Instagram. A row whose platform does not
+  // match the page we asked for is ignored.
+  const duePlatforms = facebookEnabled
+    ? (["instagram", "facebook"] as const)
+    : (["instagram"] as const);
+  for (const platform of duePlatforms) {
+    for (const post of await listDueScheduledPosts(nowIso, db, {
+      platforms: [platform]
+    })) {
+      if (post.platform !== platform) continue;
+      try {
+        // A null lookup is a transient blip: leave the row for the next pass.
+        const business = await getBusiness(post.business_id, db);
+        if (!business) continue;
+        if (!marketingAutomationAllowedForTier(business.tier)) {
+          // Same head-of-line hole as the campaign sweep: a row left
+          // `scheduled` stays permanently due and crowds the page. Fail it
+          // with the upgrade message so the owner sees why, and re-posting
+          // after an upgrade is a deliberate act on fresh content.
+          const failed = await transitionSocialPost(
+            post.business_id,
+            post.id,
+            "scheduled",
+            {
+              status: "failed",
+              error_detail: MARKETING_AUTOMATION_UPGRADE_MESSAGE.slice(0, 500)
+            },
+            db
+          );
+          if (failed) result.failed += 1;
+          continue;
+        }
 
-      // A null lookup is a transient blip: leave the row for the next pass.
-      const business = await getBusiness(post.business_id, db);
-      if (!business) continue;
-      if (!marketingAutomationAllowedForTier(business.tier)) {
-        // Same head-of-line hole as the campaign sweep: a row left
-        // `scheduled` stays permanently due and crowds the page. Fail it
-        // with the upgrade message so the owner sees why, and re-posting
-        // after an upgrade is a deliberate act on fresh content.
-        const failed = await transitionSocialPost(
+        // Permission is checked BEFORE the claim. A missing grant fails the
+        // Facebook row in place. An unreadable permissions edge leaves it
+        // scheduled so the next pass can try again. Instagram never waits on
+        // this check. Config gaps (no connection, no Page) still go through
+        // the claim so the row records the same owner guidance as Instagram.
+        if (post.platform === "facebook") {
+          const connection = await loadConnection(post.business_id, db);
+          const token =
+            connection && connection.status === "active" && connection.is_active
+              ? connection.pageToken
+              : null;
+          if (token) {
+            const granted = await cachedGrants(token);
+            if (granted === null) {
+              result.errors.push({ postId: post.id, message: FACEBOOK_PERMISSION_UNKNOWN_DETAIL });
+              continue;
+            }
+            if (!granted) {
+              const failed = await transitionSocialPost(
+                post.business_id,
+                post.id,
+                "scheduled",
+                {
+                  status: "failed",
+                  error_detail: FACEBOOK_PERMISSION_MISSING_DETAIL.slice(0, 500)
+                },
+                db
+              );
+              if (failed) {
+                result.failed += 1;
+                result.errors.push({
+                  postId: post.id,
+                  message: FACEBOOK_PERMISSION_MISSING_DETAIL
+                });
+              }
+              continue;
+            }
+          }
+        }
+
+        // Claim first (single publisher): the guarded transition is the lock,
+        // an overlapping sweep on a stale due-list loses it before any Graph
+        // call, and an owner cancel that landed first wins.
+        const claimed = await transitionSocialPost(
           post.business_id,
           post.id,
           "scheduled",
-          {
-            status: "failed",
-            error_detail: MARKETING_AUTOMATION_UPGRADE_MESSAGE.slice(0, 500)
-          },
+          { status: "publishing", started_at: nowIso },
           db
         );
-        if (failed) result.failed += 1;
-        continue;
-      }
+        if (!claimed) continue;
+        result.promoted += 1;
 
-      // Permission is checked BEFORE the claim. A missing grant fails the
-      // Facebook row in place. An unreadable permissions edge leaves it
-      // scheduled so the next pass can try again. Instagram never waits on
-      // this check. Config gaps (no connection, no Page) still go through
-      // the claim so the row records the same owner guidance as Instagram.
-      if (post.platform === "facebook") {
-        const connection = await loadConnection(post.business_id, db);
-        const token =
-          connection && connection.status === "active" && connection.is_active
-            ? connection.pageToken
-            : null;
-        if (token) {
-          const granted = await cachedGrants(token);
-          if (granted === null) {
-            result.errors.push({ postId: post.id, message: FACEBOOK_PERMISSION_UNKNOWN_DETAIL });
-            continue;
-          }
-          if (!granted) {
-            const failed = await transitionSocialPost(
-              post.business_id,
-              post.id,
-              "scheduled",
-              {
-                status: "failed",
-                error_detail: FACEBOOK_PERMISSION_MISSING_DETAIL.slice(0, 500)
-              },
-              db
-            );
-            if (failed) {
-              result.failed += 1;
-              result.errors.push({
-                postId: post.id,
-                message: FACEBOOK_PERMISSION_MISSING_DETAIL
-              });
-            }
-            continue;
-          }
+        const outcome = await publishOne(db, post, graph, nowIso);
+        if (outcome.kind === "failed") {
+          result.failed += 1;
+          result.errors.push({ postId: post.id, message: outcome.detail });
+        } else if (outcome.kind === "published") {
+          result.published += 1;
+        } else if (outcome.kind === "unsettled") {
+          result.unsettled += 1;
         }
+        // "lost": a concurrent resolver settled the row, nothing to count.
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        logger.error("social-post-sweep: post pass failed", { postId: post.id, message });
+        result.errors.push({ postId: post.id, message });
       }
-
-      // Claim first (single publisher): the guarded transition is the lock,
-      // an overlapping sweep on a stale due-list loses it before any Graph
-      // call, and an owner cancel that landed first wins.
-      const claimed = await transitionSocialPost(
-        post.business_id,
-        post.id,
-        "scheduled",
-        { status: "publishing", started_at: nowIso },
-        db
-      );
-      if (!claimed) continue;
-      result.promoted += 1;
-
-      const outcome = await publishOne(db, post, graph, nowIso);
-      if (outcome.kind === "failed") {
-        result.failed += 1;
-        result.errors.push({ postId: post.id, message: outcome.detail });
-      } else if (outcome.kind === "published") {
-        result.published += 1;
-      } else if (outcome.kind === "unsettled") {
-        result.unsettled += 1;
-      }
-      // "lost": a concurrent resolver settled the row, nothing to count.
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      logger.error("social-post-sweep: post pass failed", { postId: post.id, message });
-      result.errors.push({ postId: post.id, message });
     }
   }
 

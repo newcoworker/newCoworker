@@ -78,8 +78,14 @@ type PlannedSlugStamp = {
   blog_slug: string;
 };
 
+type ReservedSlot = {
+  slug: string;
+  publish_at: string;
+};
+
 type BlogSocialPlan = {
   missingImages: string[];
+  reservedSlots: ReservedSlot[];
   stamps: PlannedSlugStamp[];
   inserts: PlannedSocialInsert[];
 };
@@ -129,14 +135,21 @@ function planBlogSocialBackfill(
   existing: BackfillSocialRow[]
 ): BlogSocialPlan {
   const missingImages: string[] = [];
+  const reservedSlots: ReservedSlot[] = [];
   const stamps: PlannedSlugStamp[] = [];
   const inserts: PlannedSocialInsert[] = [];
   const claimed = new Set<string>();
   let day = 0;
   for (const post of [...posts].sort(byPublishOrder)) {
     const path = post.featured_image_path;
+    // Apply generates an image for a post that has none, then plans again.
+    // Reserving the day here keeps later publish_at values identical in the
+    // dry-run and in that second plan. A path whose public URL cannot be
+    // built is not generated, so it does not take a slot.
     if (!path) {
       missingImages.push(post.slug);
+      reservedSlots.push({ slug: post.slug, publish_at: staggerPublishAt(day) });
+      day += 1;
       continue;
     }
     const mediaUrl = blogImagePublicUrl(path);
@@ -166,7 +179,7 @@ function planBlogSocialBackfill(
       });
     }
   }
-  return { missingImages, stamps, inserts };
+  return { missingImages, reservedSlots, stamps, inserts };
 }
 
 type BlogSocialBackfillDeps = {
