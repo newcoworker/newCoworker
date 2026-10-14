@@ -990,14 +990,18 @@ export async function POST(request: Request) {
       : body.message;
 
     // Connected mailboxes for the email-tool block AND the integrations
-    // line. A lookup failure leaves the list empty: the preamble still
-    // forbids claiming only one mailbox, and the turn continues.
+    // line. A lookup failure leaves the preamble list empty (it still
+    // forbids claiming only one mailbox) and makes the integrations line
+    // omit itself. Passing [] as a successful list would print
+    // "Email mailbox: not connected", which is a false ground-truth line.
     let mailFromAddresses: string[] = [];
+    let mailLookupFailed = false;
     try {
       mailFromAddresses = (await listCoworkerMailSenders(body.businessId)).map(
         (sender) => sender.email
       );
     } catch (err) {
+      mailLookupFailed = true;
       logger.warn("dashboard chat: mailbox list failed", {
         businessId: body.businessId,
         error: err instanceof Error ? err.message : String(err)
@@ -1008,8 +1012,15 @@ export async function POST(request: Request) {
     // agent's vault instructions describe the business, not its live
     // connections). Best-effort; null adds no block. The mailbox half uses
     // the list just loaded so this turn does not query connections twice.
+    // A failed lookup rethrows here so the line is dropped, same as a
+    // resolver throw. An empty successful list falls through to
+    // resolveEmail inside the builder, for mailboxes that send without an
+    // address stored in metadata.
     const integrationsLine = await buildIntegrationsStatusLine(body.businessId, {
-      listMailSenders: async () => mailFromAddresses.map((email) => ({ email }))
+      listMailSenders: async () => {
+        if (mailLookupFailed) throw new Error("mailbox list failed");
+        return mailFromAddresses.map((email) => ({ email }));
+      }
     });
     // The public booking link: a delegation email should carry the page,
     // not a list of times that goes stale.

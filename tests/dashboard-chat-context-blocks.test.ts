@@ -74,6 +74,40 @@ describe("buildIntegrationsStatusLine", () => {
     expect(nothing).toContain("Coworker phone: not assigned");
   });
 
+  it("falls back to the single mailbox when the address list is empty", async () => {
+    // A connection can send with no email stored in its metadata. An empty
+    // address list must not override that into "not connected".
+    const resolveEmail = vi.fn(async () => ({ provider: "google" }));
+    const legacy = await buildIntegrationsStatusLine(BIZ, {
+      resolveCalendar: vi.fn(async () => null) as never,
+      resolveEmail: resolveEmail as never,
+      listMailSenders: vi.fn(async () => []),
+      fetchCoworkerDid: noDid()
+    });
+    expect(legacy).toContain("Email mailbox: Google mailbox connected");
+    expect(resolveEmail).toHaveBeenCalledOnce();
+
+    const stillNone = await buildIntegrationsStatusLine(BIZ, {
+      resolveCalendar: vi.fn(async () => null) as never,
+      resolveEmail: vi.fn(async () => null) as never,
+      listMailSenders: vi.fn(async () => [{ email: "not-an-email" }]),
+      fetchCoworkerDid: noDid()
+    });
+    expect(stillNone).toContain("Email mailbox: not connected");
+  });
+
+  it("omits the line when the mailbox list throws", async () => {
+    const line = await buildIntegrationsStatusLine(BIZ, {
+      resolveCalendar: vi.fn(async () => null) as never,
+      resolveEmail: vi.fn(async () => ({ provider: "google" })) as never,
+      listMailSenders: vi.fn(async () => {
+        throw new Error("db blip");
+      }),
+      fetchCoworkerDid: noDid()
+    });
+    expect(line).toBeNull();
+  });
+
   it("names the coworker DID and refuses to invent one when the lookup fails", async () => {
     const assigned = await buildIntegrationsStatusLine(BIZ, {
       resolveCalendar: vi.fn(async () => null) as never,

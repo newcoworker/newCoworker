@@ -81,6 +81,12 @@ function coworkerPhoneLine(did: string | null, lookupFailed: boolean): string {
  * A caller that passes `listMailSenders` (production, via the default) names
  * every connected mailbox. A caller that only injects `resolveEmail` keeps
  * the single-provider label, so older replays stay on the text they assert.
+ *
+ * An empty address list is not the same as "nothing connected". Legacy
+ * connections can send with no email in their metadata, and
+ * `sendFromOwnerMailbox` still uses `resolveEmail` for those. Fall back to
+ * that check before saying "not connected". A throw from the list is left
+ * to the caller: the whole line is omitted rather than asserted false.
  */
 async function mailboxLabel(
   businessId: string,
@@ -89,7 +95,8 @@ async function mailboxLabel(
 ): Promise<string> {
   if (listMailSenders) {
     const senders = await listMailSenders(businessId);
-    return formatConnectedMailboxes(senders.map((sender) => sender.email));
+    const listed = formatConnectedMailboxes(senders.map((sender) => sender.email));
+    if (listed !== "not connected") return listed;
   }
   const email = await resolveEmail(businessId);
   if (!email) return "not connected";
