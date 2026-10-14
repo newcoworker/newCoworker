@@ -138,6 +138,14 @@ export const AGENT_TOOL_REGISTRY: AgentDefinition[] = [
         configurable: true
       },
       {
+        toolKey: "calendar_search_events",
+        label: "Search calendar events",
+        description:
+          "Find upcoming events by attendee email or name across the calendars this business reads.",
+        defaultEnabled: true,
+        configurable: true
+      },
+      {
         toolKey: "calendar_book_appointment",
         label: "Book appointments",
         description: "Book appointments on your connected calendar from chat.",
@@ -362,6 +370,14 @@ export const AGENT_TOOL_REGISTRY: AgentDefinition[] = [
         configurable: true
       },
       {
+        toolKey: "calendar_search_events",
+        label: "Search calendar events",
+        description:
+          "Find upcoming events by attendee email or name across the calendars this business reads.",
+        defaultEnabled: true,
+        configurable: true
+      },
+      {
         toolKey: "calendar_book_appointment",
         label: "Book appointments",
         description: "Book appointments on your connected calendar.",
@@ -485,6 +501,14 @@ export const AGENT_TOOL_REGISTRY: AgentDefinition[] = [
         toolKey: "calendar_find_slots",
         label: "Find calendar openings",
         description: "Look up free slots on your connected calendar for a texter.",
+        defaultEnabled: true,
+        configurable: true
+      },
+      {
+        toolKey: "calendar_search_events",
+        label: "Search calendar events",
+        description:
+          "Find upcoming events by attendee email or name across the calendars this business reads.",
         defaultEnabled: true,
         configurable: true
       },
@@ -637,6 +661,14 @@ export const AGENT_TOOL_REGISTRY: AgentDefinition[] = [
         configurable: true
       },
       {
+        toolKey: "calendar_search_events",
+        label: "Search calendar events",
+        description:
+          "Find upcoming events by attendee email or name across the calendars this business reads.",
+        defaultEnabled: true,
+        configurable: true
+      },
+      {
         toolKey: "calendar_book_appointment",
         label: "Book appointments",
         description: "Book appointments on your connected calendar for a website visitor.",
@@ -679,6 +711,14 @@ export const AGENT_TOOL_REGISTRY: AgentDefinition[] = [
         toolKey: "calendar_find_slots",
         label: "Find calendar openings",
         description: "Look up free slots on your connected calendar to offer by email.",
+        defaultEnabled: true,
+        configurable: true
+      },
+      {
+        toolKey: "calendar_search_events",
+        label: "Search calendar events",
+        description:
+          "Find upcoming events by attendee email or name across the calendars this business reads.",
         defaultEnabled: true,
         configurable: true
       },
@@ -766,6 +806,14 @@ export const AGENT_TOOL_REGISTRY: AgentDefinition[] = [
         toolKey: "calendar_find_slots",
         label: "Find calendar openings",
         description: "Look up free slots on the connected calendar.",
+        defaultEnabled: true,
+        configurable: true
+      },
+      {
+        toolKey: "calendar_search_events",
+        label: "Search calendar events",
+        description:
+          "Find upcoming events by attendee email or name across the calendars this business reads.",
         defaultEnabled: true,
         configurable: true
       },

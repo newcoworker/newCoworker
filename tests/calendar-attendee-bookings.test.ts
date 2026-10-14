@@ -2,8 +2,8 @@
  * Shared attendee-bookings module (src/lib/calendar-tools/attendee-bookings.ts):
  *
  *  - the provider REGISTRY PARITY guard, every provider key
- *    `resolveCalendarConnection` can return must be registered (adapter or
- *    explicit `ledger_only`), parsed from the connections module's source so
+ *    `resolveCalendarConnection` can return must be registered as an
+ *    adapter, parsed from the connections module's source so
  *    a new provider without a booking-visibility decision fails CI;
  *  - `findUpcomingBookingsForAttendee` (ledger + adapter merge, dedupe,
  *    ordering, fail-open);
@@ -33,6 +33,11 @@ vi.mock("@/lib/db/vagaro-connections", () => ({ getActiveVagaroConnection: vi.fn
 vi.mock("@/lib/vagaro/client", () => ({ listVagaroAppointments: vi.fn() }));
 vi.mock("@/lib/calendar-tools/acuity", () => ({ listAcuityUpcomingForAttendee: vi.fn() }));
 vi.mock("@/lib/calendar-tools/cal", () => ({ listCalUpcomingForAttendee: vi.fn() }));
+vi.mock("@/lib/calendar-tools/event-search", () => ({
+  searchWorkspaceCalendars: vi.fn(async () => ({ events: [], incomplete: false })),
+  searchOneReadConnection: vi.fn(async () => ({ events: [], incomplete: false })),
+  WORKSPACE_ATTENDEE_SEARCH_DAYS: 30
+}));
 vi.mock("@/lib/calendar-tools/booking-dedupe", async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   findUpcomingBookingClaim: vi.fn(),
@@ -59,6 +64,10 @@ import { getActiveVagaroConnection, } from "@/lib/db/vagaro-connections";
 import { listVagaroAppointments } from "@/lib/vagaro/client";
 import { listAcuityUpcomingForAttendee } from "@/lib/calendar-tools/acuity";
 import { listCalUpcomingForAttendee } from "@/lib/calendar-tools/cal";
+import {
+  searchOneReadConnection,
+  searchWorkspaceCalendars
+} from "@/lib/calendar-tools/event-search";
 import { logger } from "@/lib/logger";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
@@ -103,7 +112,7 @@ beforeEach(() => {
 });
 
 describe("provider registry parity (the future-integration guard)", () => {
-  it("every provider resolveCalendarConnection can return is registered, adapter or explicit ledger_only", () => {
+  it("every provider resolveCalendarConnection can return is registered as an adapter", () => {
     // Parse the provider union straight out of the connections module's
     // source (same spirit as the agent-tool seed parity test): a new
     // provider added to ResolvedVoiceConnection without a registry decision
@@ -121,13 +130,14 @@ describe("provider registry parity (the future-integration guard)", () => {
     expect(Object.keys(ATTENDEE_BOOKING_LOOKUPS).sort()).toEqual(declared);
   });
 
-  it("workspace + CalDAV providers are deliberate ledger_only entries; Calendly, Vagaro and Acuity have adapters", () => {
-    expect(ATTENDEE_BOOKING_LOOKUPS.google).toEqual({ kind: "ledger_only" });
-    expect(ATTENDEE_BOOKING_LOOKUPS.microsoft).toEqual({ kind: "ledger_only" });
-    expect(ATTENDEE_BOOKING_LOOKUPS.caldav).toEqual({ kind: "ledger_only" });
+  it("every provider has an adapter, including Google, Microsoft, and CalDAV", () => {
+    expect(ATTENDEE_BOOKING_LOOKUPS.google.kind).toBe("adapter");
+    expect(ATTENDEE_BOOKING_LOOKUPS.microsoft.kind).toBe("adapter");
+    expect(ATTENDEE_BOOKING_LOOKUPS.caldav.kind).toBe("adapter");
     expect(ATTENDEE_BOOKING_LOOKUPS.calendly.kind).toBe("adapter");
     expect(ATTENDEE_BOOKING_LOOKUPS.vagaro.kind).toBe("adapter");
     expect(ATTENDEE_BOOKING_LOOKUPS.acuity.kind).toBe("adapter");
+    expect(ATTENDEE_BOOKING_LOOKUPS.cal.kind).toBe("adapter");
   });
 
   it("ATTENDEE_ADAPTER_PROVIDERS and the narrowing predicate mirror the registry's adapter entries", () => {
@@ -144,7 +154,7 @@ describe("provider registry parity (the future-integration guard)", () => {
       expect(hasAttendeeBookingAdapter(provider)).toBe(true);
     }
     for (const provider of ["google", "microsoft", "caldav"] as const) {
-      expect(hasAttendeeBookingAdapter(provider)).toBe(false);
+      expect(hasAttendeeBookingAdapter(provider)).toBe(true);
     }
   });
 });
@@ -253,7 +263,7 @@ describe("acuity adapter", () => {
 });
 
 describe("lookupProviderBookingsForAttendee", () => {
-  it("answers empty ok for a ledger-only provider (nothing off-platform can exist)", async () => {
+  it("returns no bookings for a workspace calendar when the lead has no email", async () => {
     const d = deps();
     const res = await lookupProviderBookingsForAttendee(
       BIZ,
@@ -419,6 +429,20 @@ describe("lookupProviderBookingsForAttendee", () => {
     vi.mocked(getActiveVagaroConnection).mockResolvedValue({ id: "vg" } as never);
     vi.mocked(listVagaroAppointments).mockResolvedValue([
       {
+        id: "later",
+        startIso: LATER,
+        endIso: null,
+        createdIso: null,
+        updatedIso: null,
+        status: "confirmed",
+        cancelled: false,
+        serviceId: null,
+        serviceName: "Later cut",
+        customerName: null,
+        customerPhone: "+16136067906",
+        customerEmail: null
+      } as never,
+      {
         id: "",
         startIso: FUTURE,
         endIso: null,
@@ -439,11 +463,23 @@ describe("lookupProviderBookingsForAttendee", () => {
       { phones: ["+16136067906"], email: null },
       {}
     );
+    expect(res.ok && res.bookings.map((booking) => booking.eventId)).toEqual([null, "later"]);
     expect(res.ok && res.bookings[0]).toMatchObject({
       provider: "vagaro",
       eventId: null,
       name: null
     });
+  });
+
+  it("detail mode treats a listing with no collection as no bookings", async () => {
+    const res = await lookupProviderBookingsForAttendee(
+      BIZ,
+      CALENDLY_CONN,
+      { phones: ["+16136067906"], email: null },
+      deps({ request: vi.fn(async () => ({ data: null })) as never }),
+      { mode: "detail" }
+    );
+    expect(res).toEqual({ ok: true, bookings: [] });
   });
 });
 
@@ -682,5 +718,152 @@ describe("matchers", () => {
       vagaroAppointmentMatchesAttendee({ customerEmail: null, customerPhone: "6136067906" }, ids)
     ).toBe(true);
     expect(vagaroAppointmentMatchesAttendee({}, ids)).toBe(false);
+  });
+});
+
+describe("workspace attendee adapters", () => {
+  const hit = {
+    id: "g-1",
+    title: "Intro",
+    start: "2026-10-16T17:00:00.000Z",
+    end: "2026-10-16T17:30:00.000Z",
+    allDay: false,
+    attendees: [{ name: "Lead", email: "lead@example.com" }],
+    calendar: { provider: "google" as const, label: "Google", ref: "workspace:g" }
+  };
+
+  it("maps Google, Microsoft, and CalDAV events, and refuses an empty failed read", async () => {
+    await expect(
+      lookupProviderBookingsForAttendee(BIZ, {
+        provider: "google",
+        providerConfigKey: "google",
+        connectionId: "g-1"
+      }, { phones: [], email: null })
+    ).resolves.toEqual({ ok: true, bookings: [] });
+
+    vi.mocked(searchOneReadConnection).mockResolvedValueOnce({
+      events: [hit, { ...hit, id: "g-2", title: "" }],
+      incomplete: true
+    });
+    const google = await lookupProviderBookingsForAttendee(
+      BIZ,
+      { provider: "google", providerConfigKey: "google", connectionId: "g-1" },
+      { phones: [], email: "Lead@Example.com" }
+    );
+    expect(google).toEqual({
+      ok: true,
+      bookings: [
+        {
+          provider: "google",
+          source: "external",
+          eventId: "g-1",
+          startIso: hit.start,
+          name: "Intro",
+          rescheduled: false
+        },
+        {
+          provider: "google",
+          source: "external",
+          eventId: "g-2",
+          startIso: hit.start,
+          name: null,
+          rescheduled: false
+        }
+      ]
+    });
+
+    vi.mocked(searchOneReadConnection).mockResolvedValueOnce({ events: [], incomplete: true });
+    await expect(
+      lookupProviderBookingsForAttendee(
+        BIZ,
+        { provider: "microsoft", providerConfigKey: "outlook", connectionId: "m-1" },
+        { phones: [], email: "lead@example.com" }
+      )
+    ).resolves.toEqual({ ok: false, reason: "refused" });
+
+    vi.mocked(searchOneReadConnection).mockResolvedValueOnce({
+      events: [{ ...hit, id: "g-nostart", start: null, title: "Open" }],
+      incomplete: false
+    });
+    const noStart = await lookupProviderBookingsForAttendee(
+      BIZ,
+      { provider: "google", providerConfigKey: "google", connectionId: "g-1" },
+      { phones: [], email: "lead@example.com" }
+    );
+    expect(noStart.ok && noStart.bookings[0]).toMatchObject({
+      eventId: "g-nostart",
+      startIso: "",
+      name: "Open"
+    });
+
+    vi.mocked(searchOneReadConnection).mockResolvedValueOnce({
+      events: [{ ...hit, calendar: { ...hit.calendar, provider: "caldav" } }],
+      incomplete: false
+    });
+    const caldav = await lookupProviderBookingsForAttendee(
+      BIZ,
+      { provider: "caldav", providerConfigKey: "caldav-direct", connectionId: "c-1" },
+      { phones: ["+15551230000"], email: "lead@example.com" }
+    );
+    expect(caldav.ok).toBe(true);
+    if (caldav.ok) expect(caldav.bookings[0].provider).toBe("caldav");
+  });
+
+  it("merges a workspace hit into the duplicate guard and fails open when the search throws", async () => {
+    const searchReadCalendars = vi.fn(async () => ({
+      events: [
+        hit,
+        { ...hit, id: "evt-existing", title: "Dup" }
+      ],
+      incomplete: false
+    }));
+    const out = await findUpcomingBookingsForAttendee(
+      BIZ,
+      { phones: [], email: "lead@example.com" },
+      {
+        findLedgerClaim: vi.fn(async () => ({
+          id: "claim-1",
+          eventId: "evt-existing",
+          startAt: "2026-10-20 15:00:00+00",
+          zoomMeetingId: null
+        })),
+        findLedgerClaimByPhone: vi.fn(async () => null),
+        resolveConnection: vi.fn(async () => null),
+        searchReadCalendars
+      }
+    );
+    expect(out.map((row) => row.eventId)).toEqual(["g-1", "evt-existing"]);
+
+    const throwing = vi.fn(async () => {
+      throw new Error("search down");
+    });
+    await expect(
+      findUpcomingBookingsForAttendee(
+        BIZ,
+        { phones: [], email: "lead@example.com" },
+        {
+          findLedgerClaim: vi.fn(async () => null),
+          findLedgerClaimByPhone: vi.fn(async () => null),
+          resolveConnection: vi.fn(async () => null),
+          searchReadCalendars: throwing
+        }
+      )
+    ).resolves.toEqual([]);
+
+    const stringThrow = vi.fn(async () => {
+      throw "search string";
+    });
+    await expect(
+      findUpcomingBookingsForAttendee(
+        BIZ,
+        { phones: [], email: "lead@example.com" },
+        {
+          findLedgerClaim: vi.fn(async () => null),
+          findLedgerClaimByPhone: vi.fn(async () => null),
+          resolveConnection: vi.fn(async () => null),
+          searchReadCalendars: stringThrow
+        }
+      )
+    ).resolves.toEqual([]);
   });
 });

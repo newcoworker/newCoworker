@@ -1,8 +1,11 @@
 /**
- * Pre-send booking check for AiFlow runs (Calendly, Vagaro, Acuity, and
- * Cal.com: every provider with an attendee-bookings adapter).
+ * Pre-send booking check for AiFlow runs.
  *
- * A lead who ALREADY booked must get zero flow texts, greeting included.
+ * A lead who ALREADY booked must get zero booking outreach, greeting
+ * included. The check looks at the connected scheduling provider and at
+ * every Google, Microsoft, and CalDAV calendar the business reads, so an
+ * appointment created directly on the owner's Google calendar counts even
+ * when bookings are written to Cal.com.
  * The provider webhooks only observe bookings made while a run exists, so a
  * booking that predates the run (or the observers themselves: Tim Tsai,
  * Jul 18 2026) is invisible to them. On Calendly the 1/min booking-goal
@@ -36,15 +39,15 @@ import {
 } from "@/lib/voice-tools/connections";
 import {
   lookupProviderBookingsForAttendee,
-  hasAttendeeBookingAdapter,
   ATTENDEE_BOOKING_EVENT_SCAN,
   ATTENDEE_BOOKING_INVITEE_FETCH_CAP,
   ATTENDEE_BOOKING_HORIZON_DAYS,
   type AttendeeAdapterProvider,
   type AttendeeBookingDeps
 } from "@/lib/calendar-tools/attendee-bookings";
+import { readBookingSearchHorizonDays } from "@/lib/booking-page/search-horizon";
+import { searchWorkspaceCalendars } from "@/lib/calendar-tools/event-search";
 import {
-  definitionWatchesBookingGoal,
   fireBookingGoalsForInvitees,
   inviteePhoneE164
 } from "@/lib/ai-flows/calendly-booking-goals";
@@ -76,7 +79,10 @@ export type BookingPrecheckResult = {
     | "calendly_refused"
     | "vagaro_refused"
     | "acuity_refused"
-    | "cal_refused";
+    | "cal_refused"
+    | "google_refused"
+    | "microsoft_refused"
+    | "caldav_refused";
 };
 
 /**
@@ -85,6 +91,9 @@ export type BookingPrecheckResult = {
  * typecheck right here until this module decides how it degrades.
  */
 const REFUSED_REASON = {
+  google: "google_refused",
+  microsoft: "microsoft_refused",
+  caldav: "caldav_refused",
   calendly: "calendly_refused",
   vagaro: "vagaro_refused",
   acuity: "acuity_refused",
@@ -92,6 +101,9 @@ const REFUSED_REASON = {
 } as const satisfies Record<AttendeeAdapterProvider, BookingPrecheckResult["reason"]>;
 
 const PROVIDER_LABEL = {
+  google: "Google",
+  microsoft: "Microsoft",
+  caldav: "CalDAV",
   calendly: "Calendly",
   vagaro: "Vagaro",
   acuity: "Acuity",
@@ -171,66 +183,98 @@ export async function bookingPrecheckForRun(
     .eq("id", run.flow_id)
     .maybeSingle();
   const flow = flowRow as { definition?: unknown; enabled?: boolean } | null;
-  if (flowErr || !flow?.enabled || !definitionWatchesBookingGoal(flow.definition)) {
+  // Disabled or missing flows do not send, so they do not pay for a lookup.
+  // A flow with no appointment_booked goal still looks: outreach that is
+  // not a booking pitch should stop too. The worker decides whether to
+  // jump to a goal or only skip lead-facing sends.
+  if (flowErr || !flow?.enabled) {
     return none("flow_without_booking_goal");
   }
-
-  const conn = await resolveConnection(businessId);
-  if (!conn || !hasAttendeeBookingAdapter(conn.provider)) {
-    return none("provider_unsupported");
-  }
-  const refusedReason = REFUSED_REASON[conn.provider];
 
   const { phones, emails } = leadIdentifiersFromContext(run.context);
   if (phones.length === 0 && emails.length === 0) return none("no_lead_identifiers");
 
-  // Calendly: a business can link SEVERAL accounts, and a booking on ANY of
-  // them counts (e.g. a lead booking on a teammate's own Calendly). Other
-  // providers stay single-connection. Never fall back to `[conn]`: that
-  // primary may already be flagged needs_reauth (filtered out of the active
-  // list) and using it would present a dead token.
-  const lookupConns =
-    conn.provider === "calendly" ? await listConnections(businessId) : [conn];
-  if (lookupConns.length === 0) return none(refusedReason);
-
+  const conn = await resolveConnection(businessId);
   let booked = false;
   let anyOk = false;
-  try {
-    for (const lookupConn of lookupConns) {
-      const res = await lookupProviderBookingsForAttendee(
-        businessId,
-        lookupConn,
-        { phones, email: emails[0] ?? null },
-        deps,
-        { mode: "existence" }
-      );
-      // A refused account must not stop the search: another linked account
-      // may hold the booking, and skipping it would fail-open a send to a
-      // lead who already booked (Bugbot High on PR #1349). Only when EVERY
-      // account refused does the whole check degrade to the refusal reason.
-      if (!res.ok) continue;
-      anyOk = true;
-      if (res.bookings.length > 0) {
-        booked = true;
-        break;
+  let refused: BookingPrecheckResult["reason"] | null = null;
+
+  if (conn) {
+    const refusedReason = REFUSED_REASON[conn.provider];
+    // Calendly: a business can link SEVERAL accounts, and a booking on ANY of
+    // them counts (e.g. a lead booking on a teammate's own Calendly). Other
+    // providers stay single-connection. Never fall back to `[conn]`: that
+    // primary may already be flagged needs_reauth (filtered out of the active
+    // list) and using it would present a dead token.
+    const lookupConns =
+      conn.provider === "calendly" ? await listConnections(businessId) : [conn];
+    if (lookupConns.length === 0) {
+      refused = refusedReason;
+    } else {
+      try {
+        for (const lookupConn of lookupConns) {
+          const res = await lookupProviderBookingsForAttendee(
+            businessId,
+            lookupConn,
+            { phones, email: emails[0] ?? null },
+            deps,
+            { mode: "existence" }
+          );
+          // A refused account must not stop the search: another linked account
+          // may hold the booking, and skipping it would fail-open a send to a
+          // lead who already booked (Bugbot High on PR #1349). Only when EVERY
+          // account refused does the whole check degrade to the refusal reason.
+          if (!res.ok) continue;
+          anyOk = true;
+          if (res.bookings.length > 0) {
+            booked = true;
+            break;
+          }
+        }
+        if (!anyOk) refused = refusedReason;
+      } catch (err) {
+        // Vagaro and Acuity transport trouble surfaces as a throw (see the
+        // shared module's failure contract); fail open exactly as before the
+        // extraction. A throwing CALENDLY transport propagates, also as before:
+        // its production transport signals trouble by returning null, so a
+        // throw is an unexpected bug the route's error handling should surface.
+        if (conn.provider === "calendly") throw err;
+        logger.warn(`booking precheck: ${conn.provider} lookup refused (failing open)`, {
+          businessId,
+          error: err instanceof Error ? err.message : String(err)
+        });
+        refused = refusedReason;
       }
     }
-    if (!anyOk) return none(refusedReason);
-  } catch (err) {
-    // Vagaro and Acuity transport trouble surfaces as a throw (see the
-    // shared module's failure contract); fail open exactly as before the
-    // extraction. A throwing CALENDLY transport propagates, also as before:
-    // its production transport signals trouble by returning null, so a
-    // throw is an unexpected bug the route's error handling should surface.
-    if (conn.provider === "calendly") throw err;
-    logger.warn(`booking precheck: ${conn.provider} lookup refused (failing open)`, {
-      businessId,
-      error: err instanceof Error ? err.message : String(err)
-    });
-    return none(refusedReason);
+  } else {
+    refused = "provider_unsupported";
   }
 
-  if (!booked) return none("no_booking_found");
+  // Included read calendars, out to this business's Book up to window, by
+  // email. 14 days when the booking page has no setting. This is what sees
+  // a Google event when the booking account is Cal.com, Vagaro, or Acuity.
+  const email = emails[0] ?? "";
+  if (!booked && email.includes("@")) {
+    try {
+      const horizon = await readBookingSearchHorizonDays(businessId, db);
+      const search = deps.searchReadCalendars ?? searchWorkspaceCalendars;
+      const found = await search(businessId, { email, days: horizon });
+      if (found.events.length > 0) {
+        booked = true;
+        anyOk = true;
+      }
+    } catch (err) {
+      logger.warn("booking precheck: calendar search failed (failing open)", {
+        businessId,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
+  }
+
+  if (!booked) {
+    if (!anyOk && refused) return none(refused);
+    return none("no_booking_found");
+  }
 
   // Fire the standard goal machinery with the run's own lead identity: it
   // fans out over the matched contact row's numbers and jumps every OTHER
@@ -257,7 +301,7 @@ export async function bookingPrecheckForRun(
     level: "info",
     event: "ai_flow_booking_precheck_hit",
     message:
-      `A lead already had an upcoming ${PROVIDER_LABEL[conn.provider]} ` +
+      `A lead already had an upcoming ${conn ? PROVIDER_LABEL[conn.provider] : "calendar"} ` +
       "booking when their flow reached its first message; follow-ups were skipped",
     payload: { run_id: runId, jumped_runs: fired.jumpedRuns }
   });

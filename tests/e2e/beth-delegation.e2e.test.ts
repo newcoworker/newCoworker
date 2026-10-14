@@ -85,6 +85,7 @@ const ALL_GATES: ActionToolGates = {
   send_whatsapp: false,
   schedule_text: true,
   calendar_find_slots: true,
+  calendar_search_events: true,
   calendar_book_appointment: true,
   calendar_reschedule_appointment: true,
   calendar_cancel_appointment: true,

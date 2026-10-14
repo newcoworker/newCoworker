@@ -13,9 +13,9 @@
  *    OFF-PLATFORM visibility, via a per-provider adapter registered in
  *    `ATTENDEE_BOOKING_LOOKUPS`. Calendly and Vagaro take bookings outside
  *    the platform (calendly.com, the merchant's own Vagaro book), so they
- *    need real adapters; Google/Microsoft/CalDAV only ever gain bookings
- *    through our booking core, so they are registered `ledger_only`, an
- *    EXPLICIT statement, so the registry parity test can tell "deliberate"
+ *    need real adapters. Google, Microsoft, and CalDAV also have adapters:
+ *    appointments created directly on those calendars are real bookings
+ *    the ledger never saw. The registry parity test tells "deliberate"
  *    from "forgot to wire the new provider".
  *
  *  - `findUpcomingBookingsForAttendee`, the full picture: the
@@ -24,8 +24,9 @@
  *    off-platform rows), then the provider adapter. This is what the booking
  *    core's duplicate guard consumes.
  *
- * Adding a calendar provider? Register it here (adapter or `ledger_only`)
- * or `tests/calendar-attendee-bookings.test.ts` fails your PR.
+ * Adding a calendar provider? Register an adapter here or
+ * `tests/calendar-attendee-bookings.test.ts` fails your PR. Every
+ * provider can hold a booking the ledger never saw.
  *
  * Adapter modes (both preserved verbatim from the consumers this module was
  * extracted from, so the per-turn API budget did not change):
@@ -66,6 +67,13 @@ import { getActiveVagaroConnection } from "@/lib/db/vagaro-connections";
 import { listVagaroAppointments } from "@/lib/vagaro/client";
 import { listAcuityUpcomingForAttendee } from "@/lib/calendar-tools/acuity";
 import { listCalUpcomingForAttendee } from "@/lib/calendar-tools/cal";
+import {
+  searchOneReadConnection,
+  searchWorkspaceCalendars,
+  WORKSPACE_ATTENDEE_SEARCH_DAYS,
+  type CalendarEventHit,
+  type CalendarEventSearch
+} from "@/lib/calendar-tools/event-search";
 import { calendlyEventUuid } from "@/lib/ai-flows/calendly-poll";
 import { logger } from "@/lib/logger";
 
@@ -89,7 +97,7 @@ export type AttendeeIdentifiers = {
 
 export type UpcomingAttendeeBooking = {
   /** Which source reported it ("ledger" = the platform booking ledger). */
-  provider: "ledger" | "calendly" | "vagaro" | "acuity" | "cal";
+  provider: "ledger" | "calendly" | "vagaro" | "acuity" | "cal" | "google" | "microsoft" | "caldav";
   /** Platform-created / ledger-synced vs discovered on the provider. */
   source: "platform" | "external";
   /** Provider event id; null when the source carries no stable id. */
@@ -134,6 +142,14 @@ export type AttendeeBookingDeps = {
   /** Injectable ledger reads (tests). */
   findLedgerClaim?: typeof findUpcomingBookingClaim;
   findLedgerClaimByPhone?: typeof findUpcomingBookingClaimByPhone;
+  /**
+   * Injectable cross-calendar event search (tests). Production uses
+   * {@link searchWorkspaceCalendars}, which honors read exclusions.
+   */
+  searchReadCalendars?: (
+    businessId: string,
+    query: { email?: string | null; name?: string | null; days?: number }
+  ) => Promise<CalendarEventSearch>;
 };
 
 export type AttendeeBookingLookupOptions = {
@@ -473,40 +489,78 @@ export function acuityAppointmentMatchesAttendee(
   return vagaroAppointmentMatchesAttendee(item, ids);
 }
 
-export type AttendeeBookingLookup =
-  | {
-      kind: "adapter";
-      listUpcomingForAttendee: (
-        businessId: string,
-        conn: ResolvedVoiceConnection,
-        ids: AttendeeIdentifiers,
-        deps: AttendeeBookingDeps,
-        opts: AttendeeBookingLookupOptions
-      ) => Promise<AttendeeBookingLookupResult>;
-    }
-  | {
-      /**
-       * The provider only ever gains bookings through our booking core, so
-       * the platform ledger IS its complete truth, an explicit statement,
-       * not a missing adapter.
-       */
-      kind: "ledger_only";
-    };
+export type AttendeeBookingLookup = {
+  kind: "adapter";
+  listUpcomingForAttendee: (
+    businessId: string,
+    conn: ResolvedVoiceConnection,
+    ids: AttendeeIdentifiers,
+    deps: AttendeeBookingDeps,
+    opts: AttendeeBookingLookupOptions
+  ) => Promise<AttendeeBookingLookupResult>;
+};
+
+type WorkspaceAttendeeProvider = "google" | "microsoft" | "caldav";
+
+function bookingFromWorkspaceHit(
+  hit: CalendarEventHit,
+  provider: WorkspaceAttendeeProvider
+): UpcomingAttendeeBooking {
+  return {
+    provider,
+    source: "external",
+    eventId: hit.id,
+    startIso: hit.start ?? "",
+    name: hit.title.length > 0 ? hit.title : null,
+    rescheduled: false
+  };
+}
+
+/**
+ * One Google, Microsoft, or CalDAV calendar. Email only: a phone number
+ * is not on the event. A dead token or a failed read is `refused` when
+ * nothing came back, so the caller can fail open.
+ */
+async function workspaceListUpcomingForAttendee(
+  businessId: string,
+  conn: ResolvedVoiceConnection,
+  ids: AttendeeIdentifiers
+): Promise<AttendeeBookingLookupResult> {
+  const provider: WorkspaceAttendeeProvider =
+    conn.provider === "microsoft" ? "microsoft" : conn.provider === "caldav" ? "caldav" : "google";
+  const email = ids.email?.trim().toLowerCase() ?? "";
+  if (!email.includes("@")) return { ok: true, bookings: [] };
+  const found = await searchOneReadConnection(
+    businessId,
+    {
+      ref: `${provider}:${conn.connectionId}`,
+      provider,
+      connectionId: conn.connectionId,
+      providerConfigKey: conn.providerConfigKey,
+      label: provider,
+      needsReauth: false
+    },
+    { email, days: WORKSPACE_ATTENDEE_SEARCH_DAYS }
+  );
+  if (found.incomplete && found.events.length === 0) return { ok: false, reason: "refused" };
+  return {
+    ok: true,
+    bookings: found.events.map((hit) => bookingFromWorkspaceHit(hit, provider))
+  };
+}
 
 /**
  * EVERY provider `resolveCalendarConnection` can return must be registered
- * here, adapter for providers that take bookings off-platform, explicit
- * `ledger_only` for providers whose bookings all flow through our core.
- * Pinned by tests/calendar-attendee-bookings.test.ts: adding a provider
- * without deciding its booking-visibility story fails CI.
+ * here. Pinned by tests/calendar-attendee-bookings.test.ts: adding a
+ * provider without deciding its booking-visibility story fails CI.
  */
 export const ATTENDEE_BOOKING_LOOKUPS: Record<
   ResolvedVoiceConnection["provider"],
   AttendeeBookingLookup
 > = {
-  google: { kind: "ledger_only" },
-  microsoft: { kind: "ledger_only" },
-  caldav: { kind: "ledger_only" },
+  google: { kind: "adapter", listUpcomingForAttendee: workspaceListUpcomingForAttendee },
+  microsoft: { kind: "adapter", listUpcomingForAttendee: workspaceListUpcomingForAttendee },
+  caldav: { kind: "adapter", listUpcomingForAttendee: workspaceListUpcomingForAttendee },
   calendly: { kind: "adapter", listUpcomingForAttendee: calendlyListUpcomingForAttendee },
   vagaro: { kind: "adapter", listUpcomingForAttendee: vagaroListUpcomingForAttendee },
   acuity: { kind: "adapter", listUpcomingForAttendee: acuityListUpcomingForAttendee },
@@ -552,7 +606,15 @@ async function calListUpcomingForAttendee(
   };
 }
 
-export const ATTENDEE_ADAPTER_PROVIDERS = ["calendly", "vagaro", "acuity", "cal"] as const;
+export const ATTENDEE_ADAPTER_PROVIDERS = [
+  "google",
+  "microsoft",
+  "caldav",
+  "calendly",
+  "vagaro",
+  "acuity",
+  "cal"
+] as const;
 export type AttendeeAdapterProvider = (typeof ATTENDEE_ADAPTER_PROVIDERS)[number];
 
 /** Narrowing gate for consumers that only operate on adapter providers. */
@@ -564,9 +626,8 @@ export function hasAttendeeBookingAdapter(
 
 /**
  * The connected provider's OFF-PLATFORM upcoming bookings for this
- * attendee (adapter layer only, no ledger read). Ledger-only providers
- * answer an empty ok (nothing off-platform can exist for them). May THROW
- * (Vagaro transport trouble), callers own their fail-open handling.
+ * attendee (adapter layer only, no ledger read). May THROW (Vagaro
+ * transport trouble), callers own their fail-open handling.
  */
 export async function lookupProviderBookingsForAttendee(
   businessId: string,
@@ -576,7 +637,6 @@ export async function lookupProviderBookingsForAttendee(
   opts: AttendeeBookingLookupOptions = {}
 ): Promise<AttendeeBookingLookupResult> {
   const lookup = ATTENDEE_BOOKING_LOOKUPS[conn.provider];
-  if (lookup.kind === "ledger_only") return { ok: true, bookings: [] };
   return lookup.listUpcomingForAttendee(businessId, conn, ids, deps, opts);
 }
 
@@ -636,6 +696,29 @@ export async function findUpcomingBookingsForAttendee(
       businessId,
       error: err instanceof Error ? err.message : String(err)
     });
+  }
+
+  // 3) Every included Google, Microsoft, and CalDAV calendar, not only the
+  //    precedence winner. A Cal.com business can still have the lead on a
+  //    Google calendar the booking account never writes to.
+  if (ids.email?.includes("@")) {
+    try {
+      const search = deps.searchReadCalendars ?? searchWorkspaceCalendars;
+      const found = await search(businessId, {
+        email: ids.email,
+        days: WORKSPACE_ATTENDEE_SEARCH_DAYS
+      });
+      for (const hit of found.events) {
+        const booking = bookingFromWorkspaceHit(hit, hit.calendar.provider);
+        const dup = bookings.some((row) => row.eventId != null && row.eventId === booking.eventId);
+        if (!dup) bookings.push(booking);
+      }
+    } catch (err) {
+      logger.warn("attendee bookings: calendar search failed (fail-open)", {
+        businessId,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
   }
 
   // Unknown starts (the email fast path can answer without one) sort last,

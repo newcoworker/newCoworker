@@ -322,7 +322,8 @@ describe("pre-send booking gate (greeting must not send)", () => {
     expect(run.status).toBe("done");
     expect(run.last_error).toBeNull();
     expect(run.context.vars?.__goal_s_goal).toBe("appointment_booked");
-    expect(run.context.vars?.__booking_precheck).toBe("1");
+    expect(Date.parse(String(run.context.vars?.__booking_precheck))).not.toBeNaN();
+    expect(run.context.vars?.__booking_precheck_booked).toBe("1");
 
     const steps = await getSteps(db, runId);
     const greet = steps.find((s) => s.step_index === 0);
@@ -358,10 +359,43 @@ describe("pre-send booking gate (greeting must not send)", () => {
     const run = await getRun(db, runId);
     expect(run.status).toBe("failed");
     expect(run.last_error).toContain("Telnyx messaging is not configured");
-    expect(run.context.vars?.__booking_precheck).toBe("1");
+    expect(Date.parse(String(run.context.vars?.__booking_precheck))).not.toBeNaN();
+    expect(run.context.vars?.__booking_precheck_booked).toBe("0");
   });
 
-  it("skips the platform round-trip entirely for flows without a booking goal", async () => {
+  it("checks a flow with no booking goal and skips the text when the lead is already booked", async () => {
+    const businessId = await seedBusiness(db, "Booking Gap No Goal Booked");
+    const lead = { phone: "+17805550106", email: "booked-nogoal@example.com" };
+    const flowId = await createFlow(db, businessId, {
+      version: 1,
+      trigger: { channel: "webhook", conditions: [] },
+      steps: [
+        { id: "s_greet", type: "send_sms", to: "{{vars.lead_phone}}", body: "greeting text" }
+      ]
+    });
+    const runId = await enqueueRun(
+      db,
+      flowId,
+      businessId,
+      { channel: "webhook", from: "facebook_lead_ads" },
+      { lead_phone: lead.phone, lead_email: lead.email }
+    );
+
+    fakeApp.scriptPrecheck(true);
+    await tickWorker();
+
+    expect(fakeApp.precheckCalls.filter((c) => c.body.runId === runId)).toHaveLength(1);
+    const run = await getRun(db, runId);
+    expect(run.status).toBe("done");
+    expect(run.context.vars?.__booking_precheck_booked).toBe("1");
+    const steps = await getSteps(db, runId);
+    expect(steps.find((s) => s.step_index === 0)?.status).toBe("skipped");
+    expect((steps.find((s) => s.step_index === 0)?.result as { skipped?: string })?.skipped).toBe(
+      "already_booked"
+    );
+  });
+
+  it("still checks a flow with no booking goal, and sends when nobody is booked", async () => {
     const businessId = await seedBusiness(db, "Booking Gap No Goal");
     const lead = { phone: "+17805550105", email: "nogoal@example.com" };
     const flowId = await createFlow(db, businessId, {
@@ -381,7 +415,8 @@ describe("pre-send booking gate (greeting must not send)", () => {
 
     await tickWorker();
 
-    expect(fakeApp.precheckCalls.filter((c) => c.body.runId === runId)).toHaveLength(0);
+    expect(fakeApp.precheckCalls.filter((c) => c.body.runId === runId)).toHaveLength(1);
+    expect((await getRun(db, runId)).context.vars?.__booking_precheck_booked).toBe("0");
     // The send was attempted as normal (Telnyx-config failure in harness).
     const run = await getRun(db, runId);
     expect(run.status).toBe("failed");

@@ -1070,31 +1070,40 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
         return;
       }
     }
-    // Pre-send booking gate (Calendly, Vagaro or Acuity; once per run,
-    // before the FIRST outward touch, only in flows watching
-    // appointment_booked): a lead who already holds an upcoming booking must
-    // get ZERO texts, greeting included, the part the ~1/min booking-goal
-    // sweep can lose the race on (Tim Tsai, Jul 18 2026). The platform route
-    // answers synchronously; on a hit this run fast-forwards to its goal
-    // step exactly like an external goal jump (the route already jumped the
-    // lead's OTHER parked runs; this claimed run is `running`, which
-    // applyGoalEvent deliberately never touches). Fails OPEN: any
-    // route/transport trouble stamps the marker and sends as normal; on
-    // Calendly the young-run sweep catches the booking within ~1 min, long
-    // before the first nudge.
+    // Pre-send booking gate. Before an outward touch, and again when the
+    // last check is older than 15 minutes, ask whether this lead already
+    // has an appointment on a calendar the business reads. A hit in a flow
+    // that watches appointment_booked jumps to that goal. A hit in any
+    // other flow skips lead-facing sends (the owner is still notified).
+    // Calendar-triggered runs are exempt: a reminder or a no-show follow-up
+    // is about the appointment, not a pitch to book one. Fails OPEN.
+    const precheckStamp = scope.vars[BOOKING_PRECHECK_VAR];
+    const precheckStampMs = typeof precheckStamp === "string" ? Date.parse(precheckStamp) : NaN;
+    const precheckFresh =
+      Number.isFinite(precheckStampMs) &&
+      Date.now() - precheckStampMs < BOOKING_PRECHECK_FRESH_MS;
+    const calendarTriggered = scope.trigger.channel === "calendar";
     if (
       COMM_STEP_TYPES.has(step.type) &&
       !scope.testMode &&
-      scope.vars[BOOKING_PRECHECK_VAR] !== "1" &&
+      !calendarTriggered &&
+      !precheckFresh &&
       // A step whose `when` guard is unmet skips inside runStep anyway,
       // don't spend the platform round-trip on a message that won't send.
       (!step.when || evaluateStepCondition(step.when, scope))
     ) {
-      // The marker rides scope.vars into every later context persist, so
-      // re-claims and later comm steps never re-pay the check.
-      scope.vars[BOOKING_PRECHECK_VAR] = "1";
+      scope.vars[BOOKING_PRECHECK_VAR] = new Date().toISOString();
+      const bookedNow = await bookingPrecheckBooked(run);
+      scope.vars[BOOKING_PRECHECK_BOOKED_VAR] = bookedNow ? "1" : "0";
+    }
+    if (
+      scope.vars[BOOKING_PRECHECK_BOOKED_VAR] === "1" &&
+      COMM_STEP_TYPES.has(step.type) &&
+      !scope.testMode &&
+      !calendarTriggered
+    ) {
       const goalIndex = findBookingGoalAhead(flat, index);
-      if (goalIndex !== null && (await bookingPrecheckBooked(run))) {
+      if (goalIndex !== null) {
         const goalStep = flat[goalIndex].step as Extract<FlowStep, { type: "goal" }>;
         // Record the short-circuited steps exactly like jumpRunToGoal does,
         // so run history shows what the booking saved the lead from.
@@ -1118,8 +1127,27 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
           level: "info",
           event: "ai_flow_booking_precheck_jumped",
           message:
-            "The lead already had an upcoming booking on the connected calendar, so this run skipped its messages and jumped to its goal",
+            "The lead already had an upcoming booking on a calendar this business reads, so this run skipped its messages and jumped to its goal",
           payload: { run_id: run.id, flow_id: run.flow_id, from_step: run.current_step, to_step: index }
+        });
+        continue;
+      }
+      if (LEAD_FACING_PRECHECK_STEPS.has(step.type)) {
+        await recordStep(supabase, run, index, step, "skipped", { skipped: "already_booked" });
+        index += 1;
+        stampResumeMarker(index);
+        await updateRun(supabase, run.id, {
+          current_step: index,
+          context: buildContext(scope, approval, routing)
+        });
+        await systemLog(supabase, {
+          businessId: run.business_id,
+          source: "aiflow",
+          level: "info",
+          event: "ai_flow_booking_precheck_suppressed",
+          message:
+            "The lead already had an upcoming booking, so this step was not sent",
+          payload: { run_id: run.id, flow_id: run.flow_id, step_index: index - 1 }
         });
         continue;
       }
@@ -1864,12 +1892,26 @@ const BYPASS_QUIET_HOURS_VAR = "_bypass_quiet_hours";
 const APPROVAL_NOTE_VAR = "approval_note";
 
 /**
- * Once-per-run marker for the pre-send booking gate. Stamped before
- * the run's first communication step (success OR fail-open), persisted via
- * buildContext like every other var, so re-claims and later comm steps never
- * re-pay the platform round-trip.
+ * When the pre-send booking gate last ran, as an ISO timestamp. A value
+ * the clock cannot parse (the old "1" marker) is stale, so the next comm
+ * step checks again. Steps inside one pass share one check.
  */
 const BOOKING_PRECHECK_VAR = "__booking_precheck";
+/** "1" when that check found an upcoming booking, "0" when it did not. */
+const BOOKING_PRECHECK_BOOKED_VAR = "__booking_precheck_booked";
+/** Recheck a later follow-up once the previous answer is this old. */
+const BOOKING_PRECHECK_FRESH_MS = 15 * 60 * 1000;
+/**
+ * Lead-facing sends a booking suppresses when the flow has no
+ * appointment_booked goal to jump to. Owner notices still go out.
+ */
+const LEAD_FACING_PRECHECK_STEPS = new Set<string>([
+  "send_sms",
+  "send_whatsapp",
+  "send_email",
+  "reply_to_comment",
+  "place_ai_call"
+]);
 
 /**
  * Marker var: the post-extraction lead-dedupe gate (options.dedupeLeadRuns)

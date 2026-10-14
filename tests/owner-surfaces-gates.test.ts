@@ -21,6 +21,7 @@ const ALL_ON: OwnerSurfaceToolStates = {
   send_whatsapp: true,
   schedule_text: true,
   calendar_find_slots: true,
+  calendar_search_events: true,
   calendar_book_appointment: true,
   calendar_reschedule_appointment: true,
   calendar_cancel_appointment: true,
@@ -54,6 +55,7 @@ const OWNER_ONLY = [
 const STAFF_SHARED = [
   "send_sms",
   "calendar_find_slots",
+  "calendar_search_events",
   "calendar_book_appointment",
   "calendar_reschedule_appointment",
   "calendar_cancel_appointment",

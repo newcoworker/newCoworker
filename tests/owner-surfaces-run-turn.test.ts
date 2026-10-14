@@ -42,6 +42,7 @@ function context(overrides: Partial<OwnerSurfaceContext> = {}): OwnerSurfaceCont
       send_whatsapp: true,
       schedule_text: true,
       calendar_find_slots: true,
+      calendar_search_events: true,
       calendar_book_appointment: true,
       calendar_reschedule_appointment: true,
       calendar_cancel_appointment: true,
@@ -181,7 +182,15 @@ describe("the surface's own configuration is what gets applied", () => {
     const turn = vi.mocked(runInlineChatTurn).mock.calls[0][0];
     expect(turn.flowEditSource).toBe("ai_edit_whatsapp");
     expect(turn.flowEditSurfaceKind).toBe("text");
+    expect(turn.calendarSearchAudience).toBe("owner");
     expect(turn.includeCreationTools).toBe(false);
+  });
+
+  it("limits calendar search when the speaker is not the owner", async () => {
+    await runOwnerSurfaceTurn(
+      args({ speaker: { kind: "teammate", name: "Sam", readFailed: false } })
+    );
+    expect(vi.mocked(runInlineChatTurn).mock.calls[0][0].calendarSearchAudience).toBe("customer");
   });
 
   it("files flow edits against the speaker's channel identity", async () => {

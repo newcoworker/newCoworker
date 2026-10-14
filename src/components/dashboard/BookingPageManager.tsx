@@ -385,12 +385,6 @@ export function BookingPageManager({ businessId }: { businessId: string }) {
         {saveError ? <p className="mt-3 text-sm text-red-400">{saveError}</p> : null}
       </Card>
 
-      {state.calendarProvider === "google" ||
-      state.calendarProvider === "microsoft" ||
-      state.calendarProvider === "caldav" ? (
-        <BusyCalendarsCard businessId={businessId} />
-      ) : null}
-
       {/* The meetings themselves: each one its own shareable link showing
           only that meeting. This is what owners came here to manage. */}
       <MeetingTypesCard
@@ -422,6 +416,7 @@ export function BookingPageManager({ businessId }: { businessId: string }) {
         </button>
         {sharedOpen ? (
           <div className="space-y-6 px-5 pb-5">
+            <BusyCalendarsCard businessId={businessId} />
             {/* When people can book: the window every meeting is offered in. */}
             <Card>
               <h2 className="text-base font-semibold text-parchment">{t("rulesTitle")}</h2>

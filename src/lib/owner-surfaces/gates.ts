@@ -23,6 +23,7 @@ export type OwnerSurfaceToolStates = {
   send_whatsapp: boolean;
   schedule_text: boolean;
   calendar_find_slots: boolean;
+  calendar_search_events: boolean;
   calendar_book_appointment: boolean;
   calendar_reschedule_appointment: boolean;
   calendar_cancel_appointment: boolean;
@@ -56,6 +57,7 @@ export const OWNER_SURFACE_TOOL_KEYS = [
   "send_whatsapp",
   "schedule_text",
   "calendar_find_slots",
+  "calendar_search_events",
   "calendar_book_appointment",
   "calendar_reschedule_appointment",
   "calendar_cancel_appointment",
@@ -99,6 +101,7 @@ export function ownerSurfaceToolGates(
     // tier gate lives inside the core, not here).
     schedule_text: t.schedule_text,
     calendar_find_slots: t.calendar_find_slots,
+    calendar_search_events: t.calendar_search_events,
     calendar_book_appointment: t.calendar_book_appointment,
     calendar_reschedule_appointment: t.calendar_reschedule_appointment,
     calendar_cancel_appointment: t.calendar_cancel_appointment,
