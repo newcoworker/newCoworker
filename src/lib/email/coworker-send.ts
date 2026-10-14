@@ -41,7 +41,7 @@ type MailSenderRow = {
 };
 
 /** A metadata address that is actually an email, or null. */
-export function mailboxEmailFromMetadata(
+function mailboxEmailFromMetadata(
   metadata: Record<string, unknown> | null | undefined
 ): string | null {
   const raw = connectionEmail(metadata ?? {});
@@ -51,7 +51,7 @@ export function mailboxEmailFromMetadata(
 }
 
 /** De-duplicated mailbox emails, first occurrence wins, non-emails dropped. */
-export function uniqueMailboxEmails(addresses: readonly string[]): string[] {
+function uniqueMailboxEmails(addresses: readonly string[]): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const raw of addresses) {
@@ -69,7 +69,7 @@ export function uniqueMailboxEmails(addresses: readonly string[]): string[] {
  * them). Preferred-key order is the caller's job; first row for an email
  * wins.
  */
-export function mailSendersFromRows(rows: readonly MailSenderRow[]): CoworkerMailSender[] {
+function mailSendersFromRows(rows: readonly MailSenderRow[]): CoworkerMailSender[] {
   const seen = new Set<string>();
   const out: CoworkerMailSender[] = [];
   for (const row of rows) {

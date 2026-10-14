@@ -22,10 +22,7 @@ import {
   describeCoworkerSendEmail,
   formatConnectedMailboxes,
   listCoworkerMailSenders,
-  mailboxEmailFromMetadata,
-  mailSendersFromRows,
-  sendCoworkerEmail,
-  uniqueMailboxEmails
+  sendCoworkerEmail
 } from "@/lib/email/coworker-send";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
@@ -53,38 +50,6 @@ beforeEach(() => {
   vi.clearAllMocks();
 });
 
-describe("mailbox address helpers", () => {
-  it("keeps a real email and drops display names and blanks", () => {
-    expect(mailboxEmailFromMetadata({ provider_account_email: " Quinn@Gmail.com " })).toBe(
-      "quinn@gmail.com"
-    );
-    expect(mailboxEmailFromMetadata({ provider_account_display_name: "Quinn" })).toBeNull();
-    expect(mailboxEmailFromMetadata(null)).toBeNull();
-    expect(mailboxEmailFromMetadata({})).toBeNull();
-  });
-
-  it("de-duplicates and drops non-emails, first wins", () => {
-    expect(uniqueMailboxEmails([" A@b.co ", "a@b.co", "not-an-email", "c@d.co"])).toEqual([
-      "a@b.co",
-      "c@d.co"
-    ]);
-    expect(uniqueMailboxEmails([])).toEqual([]);
-  });
-
-  it("builds one sender per email and skips rows with no address", () => {
-    const senders = mailSendersFromRows([
-      { provider_config_key: "google", connection_id: "g1", metadata: { provider_account_email: "A@b.co" } },
-      { provider_config_key: "google", connection_id: "g2", metadata: { provider_account_email: "a@b.co" } },
-      { provider_config_key: "outlook", connection_id: "o1", metadata: {} },
-      { provider_config_key: "outlook", connection_id: "o2", metadata: { provider_account_email: "c@d.co" } }
-    ]);
-    expect(senders).toEqual([
-      { email: "a@b.co", provider: "google", providerConfigKey: "google", connectionId: "g1" },
-      { email: "c@d.co", provider: "microsoft", providerConfigKey: "outlook", connectionId: "o2" }
-    ]);
-  });
-});
-
 describe("tool description and integrations label", () => {
   it("forbids the only-one claim when no address or several addresses are known", () => {
     expect(describeCoworkerSendEmail([])).toContain("Never say there is only one connected mailbox");
@@ -106,7 +71,9 @@ describe("tool description and integrations label", () => {
   it("labels none, one, and several mailboxes for the integrations line", () => {
     expect(formatConnectedMailboxes([])).toBe("not connected");
     expect(formatConnectedMailboxes(["A@b.co"])).toBe("connected: a@b.co");
-    expect(formatConnectedMailboxes(["a@b.co", "c@d.co"])).toContain("a@b.co, c@d.co");
+    expect(formatConnectedMailboxes([" A@b.co ", "a@b.co", "not-an-email", "c@d.co"])).toContain(
+      "a@b.co, c@d.co"
+    );
     expect(formatConnectedMailboxes(["a@b.co", "c@d.co"])).toContain("never say only one");
   });
 
@@ -128,9 +95,33 @@ describe("listCoworkerMailSenders", () => {
         oauth_scope: "https://www.googleapis.com/auth/calendar.events"
       }),
       row("google-mail", "gm-off", "old@example.com", { is_active: false }),
-      row("google", "g-quinn", "BAFitnessMarketing@gmail.com", {
+      row("google", "g-quinn", " BAFitnessMarketing@gmail.com ", {
         oauth_scope: "https://www.googleapis.com/auth/gmail.modify"
       }),
+      row("google", "g-dup", "bafitnessmarketing@gmail.com", {
+        oauth_scope: "https://www.googleapis.com/auth/gmail.modify"
+      }),
+      row("google", "g-blank", null, {
+        oauth_scope: "https://www.googleapis.com/auth/gmail.modify"
+      }),
+      {
+        provider_config_key: "gmail",
+        connection_id: "g-null",
+        metadata: null,
+        is_active: true,
+        needs_reauth: false,
+        oauth_scope: "https://www.googleapis.com/auth/gmail.modify",
+        transport: "direct"
+      },
+      {
+        provider_config_key: "gmail",
+        connection_id: "g-name",
+        metadata: { provider_account_display_name: "Quinn" },
+        is_active: true,
+        needs_reauth: false,
+        oauth_scope: "https://www.googleapis.com/auth/gmail.modify",
+        transport: "direct"
+      },
       row("google", "g-brett", "brett@t3body.com", {
         oauth_scope: "https://www.googleapis.com/auth/gmail.modify"
       })
