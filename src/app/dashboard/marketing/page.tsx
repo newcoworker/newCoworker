@@ -73,7 +73,7 @@ type SocialCalendarLabels = {
   scheduled: string;
 };
 
-/** Scheduled/publishing/published IG posts as unified-calendar rows. */
+/** Scheduled/publishing/published social posts as unified-calendar rows. */
 function socialCalendarExtras(
   posts: SocialPostRow[],
   labels: SocialCalendarLabels
@@ -95,7 +95,7 @@ function socialCalendarExtras(
           : p.status === "publishing"
             ? labels.publishing
             : labels.scheduled,
-      channel: "IG"
+      channel: p.platform === "facebook" ? "FB" : "IG"
     });
   }
   return rows;

@@ -186,6 +186,19 @@ the address in product code.
 
 ## One-shots
 
+**Blog posts staggered to Instagram and Facebook (2026-10-14):**
+`stagger-hq-blog-social.ts` schedules one Instagram row and one Facebook row
+for each published platform blog post on the business named by
+`blog_settings.instagram_business_id` (this tenant). Merge does not apply it.
+Dry-run by default. `--apply` generates a featured image for any published
+post that lacks one, stamps `blog_slug` on matched legacy Instagram rows, and
+inserts the missing slug+platform pairs. The caption is the excerpt plus the
+public post URL. `publish_at` is one post per day from 2026-10-14 17:00 UTC
+(10:00 America/Phoenix). Instagram and Facebook for the same post share that
+slot. A slug+platform pair already present is skipped. The script does not
+turn on `facebook_page_publish_enabled`. Facebook rows stay scheduled until
+that gate is on and the Page token grants `pages_manage_posts`.
+
 **Cold outreach leaves as team@ (2026-09-06, send-as override):**
 `outreach_settings.send_as_email` is new (migration `20260906155828`): when
 set, every outreach pitch and follow-up nudge carries that address as its
@@ -327,6 +340,7 @@ instructions because a `run_agent` step never sees `bookingLinkPromptLine`),
 `enable-hq-booking-page.ts`,
 `patch-hq-booking-offer.ts`, `sync-hq-booking-copy.ts`,
 `fix-hq-placeholder-contact-names.ts`, `set-hq-digest-prefs.ts`,
+`stagger-hq-blog-social.ts`,
 `configure-hq-prospecting.ts`, `quiet-hq-prospect-flow.ts`,
 `set-hq-outreach-send-as.ts`,
 `reassemble-outreach-drafts.ts` (generic, takes `--business`; listed here

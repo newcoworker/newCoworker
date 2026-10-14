@@ -1,10 +1,10 @@
 /**
- * Instagram posts, DB access.
+ * Social posts, DB access.
  *
  * `social_posts` holds the post lifecycle (draft → scheduled → publishing →
- * published, or failed / cancelled). Service-role-only (RLS on, no
- * policies), every access flows through the Next.js server after its own
- * auth checks, matching email_campaigns.
+ * published, or failed / cancelled) for Instagram and Facebook. Service-role-only
+ * (RLS on, no policies), every access flows through the Next.js server after
+ * its own auth checks, matching email_campaigns.
  */
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
@@ -19,6 +19,8 @@ export type SocialPostStatus =
   | "failed"
   | "cancelled";
 
+export type SocialPlatform = "instagram" | "facebook";
+
 export type SocialPostRow = {
   id: string;
   business_id: string;
@@ -26,6 +28,8 @@ export type SocialPostRow = {
   media_url: string;
   media_type: "image";
   status: SocialPostStatus;
+  /** instagram: container then media_publish. facebook: Page photos edge. */
+  platform: SocialPlatform;
   publish_at: string | null;
   started_at: string | null;
   published_at: string | null;
@@ -34,6 +38,10 @@ export type SocialPostRow = {
   ig_media_id: string | null;
   /** The live post's public URL, fetched best-effort after publishing. */
   ig_permalink: string | null;
+  /** Facebook feed post id. Null on Instagram rows and until a Page photo is published. */
+  fb_post_id: string | null;
+  /** Platform blog slug when this row is a blog cross-post. Null for owner-composed posts. */
+  blog_slug: string | null;
   /**
    * When the sweep first saw Meta report this media as gone (the owner
    * deleted the post on Instagram). Null while it is still live.
@@ -80,7 +88,7 @@ export async function getSocialPost(
 
 export async function insertSocialPost(
   row: Pick<SocialPostRow, "business_id" | "caption" | "media_url"> &
-    Partial<Pick<SocialPostRow, "status" | "publish_at">>,
+    Partial<Pick<SocialPostRow, "status" | "publish_at" | "platform" | "blog_slug">>,
   client?: SupabaseClient
 ): Promise<SocialPostRow> {
   const db = client ?? (await createSupabaseServiceClient());
@@ -105,6 +113,8 @@ export type SocialPostPatch = Partial<
     | "ig_creation_id"
     | "ig_media_id"
     | "ig_permalink"
+    | "fb_post_id"
+    | "blog_slug"
     | "removed_at"
     | "removed_check_at"
     | "error_detail"
@@ -173,19 +183,26 @@ export async function deleteSocialPost(
   return Array.isArray(data) && data.length > 0;
 }
 
-/** Posts whose publish time has passed, oldest first (sweep promotion). */
+/**
+ * Posts whose publish time has passed, oldest first (sweep promotion).
+ * `platforms` limits the page so a gated-off network cannot fill the 20-row
+ * cap and starve the other one.
+ */
 export async function listDueScheduledPosts(
   nowIso: string,
-  client?: SupabaseClient
+  client?: SupabaseClient,
+  options?: { platforms: readonly SocialPlatform[] }
 ): Promise<SocialPostRow[]> {
   const db = client ?? (await createSupabaseServiceClient());
-  const { data, error } = await db
+  const query = db
     .from("social_posts")
     .select()
     .eq("status", "scheduled")
-    .lte("publish_at", nowIso)
-    .order("publish_at", { ascending: true })
-    .limit(20);
+    .lte("publish_at", nowIso);
+  const filtered = options
+    ? query.in("platform", [...options.platforms])
+    : query;
+  const { data, error } = await filtered.order("publish_at", { ascending: true }).limit(20);
   if (error) throw new Error(`listDueScheduledPosts: ${error.message}`);
   return (data ?? []) as SocialPostRow[];
 }

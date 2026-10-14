@@ -330,7 +330,8 @@ export const DEFAULT_BLOG_SETTINGS: BlogSettingsRow = {
   auto_business_tips_enabled: true,
   auto_feature_enabled: true,
   instagram_business_id: null,
-  instagram_publish_immediately: false
+  instagram_publish_immediately: false,
+  facebook_page_publish_enabled: false
 };
 
 export async function getBlogSettings(client?: SupabaseClient): Promise<BlogSettingsRow> {
@@ -348,7 +349,8 @@ export async function getBlogSettings(client?: SupabaseClient): Promise<BlogSett
     auto_business_tips_enabled: row.auto_business_tips_enabled ?? true,
     auto_feature_enabled: row.auto_feature_enabled ?? true,
     instagram_business_id: row.instagram_business_id,
-    instagram_publish_immediately: row.instagram_publish_immediately
+    instagram_publish_immediately: row.instagram_publish_immediately,
+    facebook_page_publish_enabled: row.facebook_page_publish_enabled ?? false
   };
 }
 

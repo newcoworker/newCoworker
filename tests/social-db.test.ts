@@ -29,7 +29,7 @@ type Chain = Record<string, ReturnType<typeof vi.fn>> & PromiseLike<unknown>;
 
 function chain(terminal?: unknown): Chain {
   const c: Record<string, unknown> = {};
-  const methods = ["select", "insert", "update", "delete", "eq", "neq", "lte", "gte", "is", "not", "or", "order", "limit"];
+  const methods = ["select", "insert", "update", "delete", "eq", "neq", "lte", "gte", "is", "not", "or", "in", "order", "limit"];
   for (const m of methods) {
     c[m] = vi.fn(() => c);
   }
@@ -140,6 +140,13 @@ describe("due / in-flight scans", () => {
     expect(await listDueScheduledPosts("2026-07-18T00:00:00Z", makeDb(due))).toHaveLength(1);
     expect(due.eq).toHaveBeenCalledWith("status", "scheduled");
     expect(due.lte).toHaveBeenCalledWith("publish_at", "2026-07-18T00:00:00Z");
+    expect(due.in).not.toHaveBeenCalled();
+
+    const filtered = chain({ data: [{ id: POST }], error: null });
+    await listDueScheduledPosts("2026-07-18T00:00:00Z", makeDb(filtered), {
+      platforms: ["instagram", "facebook"]
+    });
+    expect(filtered.in).toHaveBeenCalledWith("platform", ["instagram", "facebook"]);
 
     const inFlight = chain({ data: null, error: null });
     expect(await listPublishingPosts(makeDb(inFlight))).toEqual([]);

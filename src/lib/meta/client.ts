@@ -43,6 +43,11 @@ export const META_LOGIN_SCOPES = [
   "pages_read_engagement",
   "pages_manage_metadata",
   "pages_manage_ads",
+  // Page photo posts (blog cross-post to the Facebook Page). App Review has
+  // not approved this scope: Meta grants it to people with a role on the app
+  // and omits it for everyone else. The social sweep reads the stored Page
+  // token at publish time and fails only the Facebook row when it is absent.
+  "pages_manage_posts",
   "pages_messaging",
   "instagram_basic",
   "instagram_manage_messages",
@@ -526,6 +531,78 @@ export async function publishInstagramMedia(
     throw new MetaApiError("request_failed", "Instagram media publish returned no id");
   }
   return id;
+}
+
+/**
+ * Publish one photo to a Facebook Page (`POST /{page_id}/photos`).
+ * Meta downloads `imageUrl`, so it must be a public https URL. Returns the
+ * photo id and the feed story id (`post_id`). When Meta omits `post_id`,
+ * the photo id is the handle we store.
+ */
+export async function publishFacebookPagePhoto(
+  pageId: string,
+  pageToken: string,
+  imageUrl: string,
+  caption: string
+): Promise<{ photoId: string; postId: string }> {
+  const payload = await graphRequest(
+    `/${pageId}/photos`,
+    { url: imageUrl, caption, published: "true", access_token: pageToken },
+    { method: "POST" }
+  );
+  const raw = payload as { id?: unknown; post_id?: unknown } | null;
+  const photoId = typeof raw?.id === "string" ? raw.id : "";
+  if (!photoId) {
+    throw new MetaApiError("request_failed", "Facebook Page photo returned no id");
+  }
+  const postId =
+    typeof raw?.post_id === "string" && raw.post_id.length > 0 ? raw.post_id : photoId;
+  return { photoId, postId };
+}
+
+/**
+ * Does this token grant `permission`?
+ *
+ * True or false when Meta answered. Null when both checks failed or the
+ * payload had no scope list, so the caller can retry instead of failing a
+ * post on a blip.
+ *
+ * `/me/permissions` is tried first. A Page token sometimes rejects that
+ * edge, and then `/debug_token` is the read of the scopes actually on the
+ * token (scopes, or granular_scopes when the token is page-scoped).
+ */
+export async function pageTokenGrantsPermission(
+  pageToken: string,
+  permission: string
+): Promise<boolean | null> {
+  try {
+    const payload = await graphRequest("/me/permissions", { access_token: pageToken });
+    const data = (payload as { data?: unknown } | null)?.data;
+    if (Array.isArray(data)) {
+      return data.some((item) => {
+        const row = item as { permission?: unknown; status?: unknown };
+        return row.permission === permission && row.status === "granted";
+      });
+    }
+  } catch {
+    // Fall through to debug_token.
+  }
+  try {
+    const payload = await graphRequest("/debug_token", {
+      input_token: pageToken,
+      access_token: `${getMetaAppId()}|${getMetaAppSecret()}`
+    });
+    const data = (
+      payload as { data?: { scopes?: unknown; granular_scopes?: unknown } } | null
+    )?.data;
+    if (!data) return null;
+    const scopes = Array.isArray(data.scopes) ? data.scopes : [];
+    if (scopes.some((scope) => scope === permission)) return true;
+    const granular = Array.isArray(data.granular_scopes) ? data.granular_scopes : [];
+    return granular.some((item) => (item as { scope?: unknown }).scope === permission);
+  } catch {
+    return null;
+  }
 }
 
 /**

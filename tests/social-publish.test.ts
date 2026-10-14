@@ -6,6 +6,14 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MetaApiError } from "@/lib/meta/client";
 
+const FACEBOOK_POSTS_PERMISSION = "pages_manage_posts";
+const FACEBOOK_PERMISSION_MISSING_DETAIL =
+  "Facebook publish skipped: the Page token does not grant pages_manage_posts. Grant that permission, reconnect the Page, then re-schedule this post.";
+const FACEBOOK_PERMISSION_UNKNOWN_DETAIL =
+  "Could not verify pages_manage_posts on the Page token. This Facebook row stays scheduled and will be tried again. Instagram is unaffected.";
+const FACEBOOK_INTERRUPTED_DETAIL =
+  "Publishing to Facebook was interrupted. Check the Page for a duplicate photo before re-scheduling.";
+
 vi.mock("@/lib/supabase/server", () => ({
   createSupabaseServiceClient: vi.fn(async () => {
     throw new Error("default client must not be used in tests");
@@ -92,12 +100,15 @@ function post(overrides: Partial<SocialPostRow> = {}): SocialPostRow {
     media_url: "https://cdn.test/photo.jpg",
     media_type: "image",
     status: "scheduled",
+    platform: "instagram",
     publish_at: "2026-07-18T17:00:00Z",
     started_at: null,
     published_at: null,
     ig_creation_id: null,
     ig_media_id: null,
     ig_permalink: null,
+    fb_post_id: null,
+    blog_slug: null,
     removed_at: null,
     removed_check_at: null,
     error_detail: null,
@@ -144,6 +155,9 @@ function deps() {
     mediaPermalink,
     mediaState,
     loadConnection,
+    publishFacebookPhoto: vi.fn(async () => ({ photoId: "ph-1", postId: "page-1_post-1" })),
+    pageTokenGrants: vi.fn(async () => true as boolean | null),
+    loadBlogSettings: vi.fn(async () => ({ facebook_page_publish_enabled: false })),
     sleep,
     now: () => NOW
   };
@@ -1054,5 +1068,382 @@ describe("processSocialPostSweep: deleted-post re-check", () => {
 
     listRecheck.mockRejectedValue("db down, no Error");
     expect((await processSocialPostSweep(deps())).errors).toEqual([]);
+  });
+});
+
+describe("processSocialPostSweep: Facebook Page photos", () => {
+  function facebookPost(overrides: Partial<SocialPostRow> = {}): SocialPostRow {
+    return post({
+      platform: "facebook",
+      blog_slug: "big-feature",
+      ...overrides
+    });
+  }
+
+  function gateOn() {
+    return vi.fn(async () => ({ facebook_page_publish_enabled: true }));
+  }
+
+  it("leaves Facebook rows scheduled while the gate is off, and still publishes Instagram", async () => {
+    listDue.mockResolvedValue([facebookPost(), post({ id: "ig-1" })]);
+    const sweep = deps();
+    const result = await processSocialPostSweep(sweep);
+    expect(result).toMatchObject({ promoted: 1, published: 1, failed: 0 });
+    expect(sweep.publishFacebookPhoto).not.toHaveBeenCalled();
+    expect(sweep.pageTokenGrants).not.toHaveBeenCalled();
+    expect(listDue).toHaveBeenCalledWith(NOW.toISOString(), db, {
+      platforms: ["instagram"]
+    });
+    expect(createContainer).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks for both platforms when the gate is on", async () => {
+    const sweep = deps();
+    sweep.loadBlogSettings = gateOn();
+    await processSocialPostSweep(sweep);
+    expect(listDue).toHaveBeenCalledWith(NOW.toISOString(), db, {
+      platforms: ["instagram", "facebook"]
+    });
+  });
+
+  it.each([
+    ["an Error", new Error("settings down")],
+    ["a string", "settings down"]
+  ])("keeps Instagram moving when blog settings throw %s", async (_label, thrown) => {
+    listDue.mockResolvedValue([post()]);
+    const sweep = deps();
+    sweep.loadBlogSettings = vi.fn(async () => {
+      throw thrown;
+    });
+    const result = await processSocialPostSweep(sweep);
+    expect(result).toMatchObject({ published: 1, failed: 0 });
+    expect(listDue).toHaveBeenCalledWith(NOW.toISOString(), db, {
+      platforms: ["instagram"]
+    });
+  });
+
+  it("publishes a Page photo and stamps the feed id before the status flip", async () => {
+    listDue.mockResolvedValue([facebookPost()]);
+    const sweep = deps();
+    sweep.loadBlogSettings = gateOn();
+    const result = await processSocialPostSweep(sweep);
+    expect(result).toMatchObject({ promoted: 1, published: 1, failed: 0 });
+    expect(sweep.pageTokenGrants).toHaveBeenCalledWith("page-tok", FACEBOOK_POSTS_PERMISSION);
+    expect(sweep.publishFacebookPhoto).toHaveBeenCalledWith(
+      "page-1",
+      "page-tok",
+      "https://cdn.test/photo.jpg",
+      "Spring special!"
+    );
+    expect(createContainer).not.toHaveBeenCalled();
+    expect(patch).toHaveBeenCalledWith(BIZ, "p-1", { fb_post_id: "page-1_post-1" }, db);
+    expect(patch.mock.invocationCallOrder[0]).toBeLessThan(
+      transition.mock.invocationCallOrder[1]
+    );
+    expect(transition).toHaveBeenCalledWith(
+      BIZ,
+      "p-1",
+      "publishing",
+      {
+        status: "published",
+        published_at: NOW.toISOString(),
+        fb_post_id: "page-1_post-1",
+        error_detail: null
+      },
+      db
+    );
+  });
+
+  it("publishes Facebook even when the Page has no linked Instagram account", async () => {
+    listDue.mockResolvedValue([facebookPost()]);
+    loadConnection.mockResolvedValue(connection({ instagram_account_id: null }));
+    const sweep = deps();
+    sweep.loadBlogSettings = gateOn();
+    const result = await processSocialPostSweep(sweep);
+    expect(result).toMatchObject({ published: 1, failed: 0 });
+    expect(sweep.publishFacebookPhoto).toHaveBeenCalled();
+  });
+
+  it("checks the Page token once per pass and publishes every granted row", async () => {
+    listDue.mockResolvedValue([facebookPost(), facebookPost({ id: "p-2" })]);
+    const grants = vi.fn(async () => true);
+    const sweep = deps();
+    sweep.loadBlogSettings = gateOn();
+    sweep.pageTokenGrants = grants;
+    const result = await processSocialPostSweep(sweep);
+    expect(result).toMatchObject({ promoted: 2, published: 2, failed: 0 });
+    expect(grants).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails the Facebook row when pages_manage_posts is missing and still publishes Instagram", async () => {
+    listDue.mockResolvedValue([facebookPost(), post({ id: "ig-1" })]);
+    const grants = vi.fn(async () => false);
+    const sweep = deps();
+    sweep.loadBlogSettings = gateOn();
+    sweep.pageTokenGrants = grants;
+    const result = await processSocialPostSweep(sweep);
+    expect(result).toMatchObject({ promoted: 1, published: 1, failed: 1 });
+    expect(sweep.publishFacebookPhoto).not.toHaveBeenCalled();
+    expect(transition).toHaveBeenCalledWith(
+      BIZ,
+      "p-1",
+      "scheduled",
+      { status: "failed", error_detail: FACEBOOK_PERMISSION_MISSING_DETAIL },
+      db
+    );
+    expect(createContainer).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails every due Facebook row from one denied permissions read", async () => {
+    listDue.mockResolvedValue([facebookPost(), facebookPost({ id: "p-2" })]);
+    const grants = vi.fn(async () => false);
+    const sweep = deps();
+    sweep.loadBlogSettings = gateOn();
+    sweep.pageTokenGrants = grants;
+    const result = await processSocialPostSweep(sweep);
+    expect(result.failed).toBe(2);
+    expect(grants).toHaveBeenCalledTimes(1);
+    expect(sweep.publishFacebookPhoto).not.toHaveBeenCalled();
+  });
+
+  it("does not count a lost permissions-failure stamp", async () => {
+    listDue.mockResolvedValue([facebookPost()]);
+    transition.mockResolvedValue(false);
+    const sweep = deps();
+    sweep.loadBlogSettings = gateOn();
+    sweep.pageTokenGrants = vi.fn(async () => false);
+    const result = await processSocialPostSweep(sweep);
+    expect(result).toMatchObject({ promoted: 0, failed: 0, published: 0 });
+    expect(result.errors).toEqual([]);
+  });
+
+  it("leaves the row scheduled when the permissions edge cannot be read, and caches that", async () => {
+    listDue.mockResolvedValue([facebookPost(), facebookPost({ id: "p-2" })]);
+    const grants = vi.fn(async () => {
+      throw new Error("meta down");
+    });
+    const sweep = deps();
+    sweep.loadBlogSettings = gateOn();
+    sweep.pageTokenGrants = grants;
+    const result = await processSocialPostSweep(sweep);
+    expect(result).toMatchObject({ promoted: 0, failed: 0, published: 0 });
+    expect(grants).toHaveBeenCalledTimes(1);
+    expect(result.errors).toEqual([
+      { postId: "p-1", message: FACEBOOK_PERMISSION_UNKNOWN_DETAIL },
+      { postId: "p-2", message: FACEBOOK_PERMISSION_UNKNOWN_DETAIL }
+    ]);
+    expect(transition).not.toHaveBeenCalled();
+  });
+
+  it("leaves the row scheduled when the permissions read answers null", async () => {
+    listDue.mockResolvedValue([facebookPost()]);
+    const sweep = deps();
+    sweep.loadBlogSettings = gateOn();
+    sweep.pageTokenGrants = vi.fn(async () => null);
+    const result = await processSocialPostSweep(sweep);
+    expect(result.promoted).toBe(0);
+    expect(result.errors[0]?.message).toBe(FACEBOOK_PERMISSION_UNKNOWN_DETAIL);
+  });
+
+  it.each([
+    ["missing", null],
+    ["paused", connection({ is_active: false })],
+    ["pending", connection({ status: "pending" })],
+    ["token-less", connection({ pageToken: null })]
+  ] as const)(
+    "records owner guidance when the connection is %s",
+    async (_label, conn) => {
+      listDue.mockResolvedValue([facebookPost()]);
+      loadConnection.mockResolvedValue(conn);
+      const sweep = deps();
+      sweep.loadBlogSettings = gateOn();
+      const result = await processSocialPostSweep(sweep);
+      expect(result).toMatchObject({ promoted: 1, failed: 1, published: 0 });
+      expect(sweep.pageTokenGrants).not.toHaveBeenCalled();
+      expect(sweep.publishFacebookPhoto).not.toHaveBeenCalled();
+      expect(result.errors[0]?.message).toMatch(/reconnect on the Integrations page/);
+    }
+  );
+
+  it("fails when the connection has no Page id", async () => {
+    listDue.mockResolvedValue([facebookPost()]);
+    loadConnection.mockResolvedValue(connection({ page_id: null }));
+    const sweep = deps();
+    sweep.loadBlogSettings = gateOn();
+    const result = await processSocialPostSweep(sweep);
+    expect(result).toMatchObject({ promoted: 1, failed: 1 });
+    expect(result.errors[0]?.message).toMatch(/no Page/);
+    expect(sweep.publishFacebookPhoto).not.toHaveBeenCalled();
+  });
+
+  it("fails a definite Graph refusal and reports it, without touching Instagram's container calls", async () => {
+    const { reportMetaCallFailure } = await import("@/lib/meta/token-health");
+    vi.mocked(reportMetaCallFailure).mockClear();
+    listDue.mockResolvedValue([facebookPost()]);
+    const sweep = deps();
+    sweep.loadBlogSettings = gateOn();
+    sweep.publishFacebookPhoto = vi.fn(async () => {
+      throw new MetaApiError("request_failed", `nope ${"x".repeat(600)}`, 400, 200);
+    });
+    const result = await processSocialPostSweep(sweep);
+    expect(result).toMatchObject({ promoted: 1, failed: 1, published: 0 });
+    const failedStamp = transition.mock.calls.find(
+      (call) => (call[3] as { status?: string }).status === "failed"
+    );
+    expect((failedStamp?.[3] as { error_detail: string }).error_detail).toHaveLength(500);
+    expect(reportMetaCallFailure).toHaveBeenCalledWith(
+      BIZ,
+      expect.any(MetaApiError),
+      { surface: "facebook_publish" }
+    );
+    expect(createContainer).not.toHaveBeenCalled();
+  });
+
+  it("fails a non-Error throw from the photo call", async () => {
+    listDue.mockResolvedValue([facebookPost()]);
+    const sweep = deps();
+    sweep.loadBlogSettings = gateOn();
+    sweep.publishFacebookPhoto = vi.fn(async () => {
+      throw "socket reset";
+    });
+    const result = await processSocialPostSweep(sweep);
+    expect(result.failed).toBe(1);
+    expect(result.errors[0]?.message).toBe("socket reset");
+  });
+
+  it("leaves a timed-out photo call publishing so a later pass does not duplicate it", async () => {
+    listDue.mockResolvedValue([facebookPost()]);
+    const sweep = deps();
+    sweep.loadBlogSettings = gateOn();
+    sweep.publishFacebookPhoto = vi.fn(async () => {
+      throw new MetaApiError("upstream_timeout", "Meta Graph API timed out");
+    });
+    const result = await processSocialPostSweep(sweep);
+    expect(result).toMatchObject({ promoted: 1, published: 0, failed: 0, unsettled: 1 });
+    expect(patch).not.toHaveBeenCalled();
+    expect(transition).not.toHaveBeenCalledWith(
+      BIZ,
+      "p-1",
+      "publishing",
+      expect.objectContaining({ status: "failed" }),
+      db
+    );
+  });
+
+  it("treats an unreachable Graph host the same way as a timeout", async () => {
+    listDue.mockResolvedValue([facebookPost()]);
+    const sweep = deps();
+    sweep.loadBlogSettings = gateOn();
+    sweep.publishFacebookPhoto = vi.fn(async () => {
+      throw new MetaApiError("upstream_unreachable", "Meta Graph API unreachable");
+    });
+    const result = await processSocialPostSweep(sweep);
+    expect(result.unsettled).toBe(1);
+    expect(result.failed).toBe(0);
+  });
+
+  it("counts nothing when a concurrent resolver stamped the Facebook row first", async () => {
+    listDue.mockResolvedValue([facebookPost()]);
+    transition.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    const sweep = deps();
+    sweep.loadBlogSettings = gateOn();
+    const result = await processSocialPostSweep(sweep);
+    expect(result).toMatchObject({ promoted: 1, published: 0, failed: 0 });
+    expect(result.errors).toEqual([]);
+  });
+
+  it("counts nothing when a concurrent resolver stamped a Facebook failure first", async () => {
+    listDue.mockResolvedValue([facebookPost()]);
+    loadConnection.mockResolvedValue(connection({ page_id: null }));
+    transition.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    const sweep = deps();
+    sweep.loadBlogSettings = gateOn();
+    const result = await processSocialPostSweep(sweep);
+    expect(result).toMatchObject({ promoted: 1, published: 0, failed: 0 });
+    expect(result.errors).toEqual([]);
+  });
+
+  it("fails (not throws) a Facebook post whose uploaded image cannot be signed", async () => {
+    const uploadedRef = `${BIZ}/22222222-2222-4222-8222-222222222222.jpg`;
+    const createSignedUrl = vi.fn(async () => ({ data: null, error: { message: "gone" } }));
+    const storageDb = { storage: { from: vi.fn(() => ({ createSignedUrl })) } } as never;
+    listDue.mockResolvedValue([
+      facebookPost({ media_url: `/api/dashboard/images/${uploadedRef}` })
+    ]);
+    const sweep = deps();
+    sweep.loadBlogSettings = gateOn();
+    const result = await processSocialPostSweep({ ...sweep, client: storageDb });
+    expect(result).toMatchObject({ promoted: 1, failed: 1, published: 0 });
+    expect(sweep.publishFacebookPhoto).not.toHaveBeenCalled();
+  });
+
+  it("settles an in-flight Facebook row that already has a feed id", async () => {
+    listInFlight.mockResolvedValue([
+      facebookPost({
+        status: "publishing",
+        started_at: STARTED_RESUMABLE,
+        fb_post_id: "page-1_post-9"
+      })
+    ]);
+    const result = await processSocialPostSweep(deps());
+    expect(result).toMatchObject({ published: 1, staled: 0 });
+    expect(containerStatus).not.toHaveBeenCalled();
+    expect(transition).toHaveBeenCalledWith(
+      BIZ,
+      "p-1",
+      "publishing",
+      expect.objectContaining({
+        status: "published",
+        fb_post_id: "page-1_post-9"
+      }),
+      db
+    );
+  });
+
+  it("counts nothing when that in-flight stamp loses the race", async () => {
+    listInFlight.mockResolvedValue([
+      facebookPost({
+        status: "publishing",
+        started_at: STARTED_RESUMABLE,
+        fb_post_id: "page-1_post-9"
+      })
+    ]);
+    transition.mockResolvedValue(false);
+    const result = await processSocialPostSweep(deps());
+    expect(result).toMatchObject({ published: 0, staled: 0, failed: 0 });
+  });
+
+  it("waits on an in-flight Facebook row with no feed id until the stale window", async () => {
+    listInFlight.mockResolvedValue([
+      facebookPost({ status: "publishing", started_at: STARTED_RESUMABLE })
+    ]);
+    const result = await processSocialPostSweep(deps());
+    expect(result).toMatchObject({ unsettled: 1, staled: 0, published: 0 });
+    expect(containerStatus).not.toHaveBeenCalled();
+    expect(transition).not.toHaveBeenCalled();
+  });
+
+  it("dead-letters a stale Facebook row that never received a feed id", async () => {
+    listInFlight.mockResolvedValue([
+      facebookPost({ status: "publishing", started_at: STARTED_STALE })
+    ]);
+    const result = await processSocialPostSweep(deps());
+    expect(result).toMatchObject({ staled: 1, published: 0 });
+    expect(transition).toHaveBeenCalledWith(
+      BIZ,
+      "p-1",
+      "publishing",
+      { status: "failed", error_detail: FACEBOOK_INTERRUPTED_DETAIL },
+      db
+    );
+  });
+
+  it("counts nothing when the stale Facebook dead-letter loses the race", async () => {
+    listInFlight.mockResolvedValue([
+      facebookPost({ status: "publishing", started_at: STARTED_STALE })
+    ]);
+    transition.mockResolvedValue(false);
+    const result = await processSocialPostSweep(deps());
+    expect(result).toMatchObject({ staled: 0, published: 0, failed: 0 });
   });
 });

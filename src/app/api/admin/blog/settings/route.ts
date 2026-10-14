@@ -1,6 +1,6 @@
 /**
- * Admin blog settings, the weekly-digest toggles and the Instagram
- * cross-post target/mode (single fixed blog_settings row).
+ * Admin blog settings, the weekly-digest toggles and the Instagram and
+ * Facebook cross-post target/mode (single fixed blog_settings row).
  */
 
 import { z } from "zod";
@@ -16,7 +16,8 @@ const putSchema = z.object({
   auto_business_tips_enabled: z.boolean().optional(),
   auto_feature_enabled: z.boolean().optional(),
   instagram_business_id: z.string().uuid().nullable().optional(),
-  instagram_publish_immediately: z.boolean().optional()
+  instagram_publish_immediately: z.boolean().optional(),
+  facebook_page_publish_enabled: z.boolean().optional()
 });
 
 export async function GET(): Promise<Response> {

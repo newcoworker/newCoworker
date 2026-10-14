@@ -201,7 +201,7 @@ previous submission is in review", while the only submission on record
 DELETE from the staged App Review cart (no code path anywhere; a bloated ask
 invites scope-discrepancy rejection): Instagram Public Content Access,
 Business Asset User Profile Access, pages_read_user_content,
-pages_manage_engagement, pages_manage_posts (we publish to IG only, never a
+pages_manage_engagement, pages_manage_posts (at the time: IG only, never a
 FB Page feed), read_insights, catalog_management, email (we read only
 /me?fields=name), pages_user_gender/timezone/locale, paid_marketing_messages,
 marketing_messages_messenger, pages_utility_messaging (24h window + SMS
@@ -213,6 +213,15 @@ instagram_shopping_tag_products / instagram_manage_upcoming_events /
 instagram_creator_marketplace_discovery, and the whole instagram_business_*
 family (that is the Instagram-Login flavor of the API; we use Instagram via
 Facebook Login, so instagram_* is the correct family).
+
+Update 2026-10-14: Page photo posts now exist (blog cross-post, POST
+/{page_id}/photos). pages_manage_posts is in META_LOGIN_SCOPES so an
+app-role reconnect can grant it. App Review has not approved it, so Meta
+still omits it for people without an app role. The social sweep checks the
+stored Page token (/me/permissions, then debug_token) and fails only the
+Facebook row when the scope is absent. HQ must reconnect after that deploy
+before facebook_page_publish_enabled is turned on. The cart note above is
+historical.
 
 See [[meta-app-review-state]] for review history and the dataset trap.
 

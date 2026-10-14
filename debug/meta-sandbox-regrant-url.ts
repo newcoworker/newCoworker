@@ -30,8 +30,10 @@
  * survive the re-grant; this proved out when the Aug 15 2026 reconnect took
  * the sandbox page token from 15 to 16 scopes without losing any.
  *
- * NEVER paste this URL to a customer and never widen META_LOGIN_SCOPES to
- * replicate it.
+ * NEVER paste this URL to a customer. Do not copy the rest of EXTRA_SCOPES
+ * into META_LOGIN_SCOPES. pages_manage_posts is the exception: Page photo
+ * posts request it at login. App Review has not approved it, so Meta omits
+ * it for people without an app role. The Set below still dedupes it.
  */
 import { loadEnv } from "./_shared.ts";
 

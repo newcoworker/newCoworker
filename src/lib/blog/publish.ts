@@ -15,6 +15,10 @@
  *        aren't clickable in IG captions). Draft by default; the
  *        `instagram_publish_immediately` toggle schedules it now instead,
  *        and the existing social-post-sweep publishes it.
+ *      - Cross-post to Facebook when `facebook_page_publish_enabled` is
+ *        on: a second social_posts row (platform facebook) whose caption
+ *        is the excerpt plus the post URL. The same draft-vs-immediate
+ *        switch applies. A failure here does not undo the Instagram row.
  *      - Ping IndexNow so Bing (and therefore ChatGPT search) can index the
  *        post today instead of on its own recrawl schedule.
  *
@@ -27,7 +31,9 @@ import { sendOwnerEmail } from "@/lib/email/client";
 import { buildBlogNewPostEmail } from "@/lib/email/templates/blog-new-post";
 import { submitToIndexNow } from "@/lib/marketing/indexnow";
 import { insertSocialPost, SOCIAL_CAPTION_MAX_LENGTH } from "@/lib/social/db";
+import { siteUrl as canonicalSiteUrl } from "@/lib/marketing/site-url";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import { buildCrossPostCaption } from "./social-backfill";
 import {
   blogImagePublicUrl,
   getBlogSettings,
@@ -54,6 +60,7 @@ export type BlogPublishFanOut = {
   emailed: number;
   emailErrors: number;
   crossPosted: boolean;
+  facebookCrossPosted: boolean;
   indexNowSubmitted: boolean;
 };
 
@@ -105,6 +112,7 @@ export async function runBlogPublishSideEffects(
     emailed: 0,
     emailErrors: 0,
     crossPosted: false,
+    facebookCrossPosted: false,
     indexNowSubmitted: false
   };
   const siteUrl = appBaseUrl();
@@ -161,7 +169,9 @@ export async function runBlogPublishSideEffects(
     }
   }
 
-  // --- Instagram cross-post ------------------------------------------------
+  // --- Instagram and Facebook cross-post -----------------------------------
+  // Each insert is its own try: a Facebook failure must not drop the
+  // Instagram row, and the other way around.
   try {
     const settings = await loadSettings(db);
     const mediaUrl = blogImagePublicUrl(post.featured_image_path);
@@ -170,27 +180,58 @@ export async function runBlogPublishSideEffects(
         postId: post.id
       });
     } else if (!mediaUrl) {
-      // Instagram feed posts require an image, a post without one skips.
+      // Feed posts require an image. A post without one skips both networks.
       logger.info("blog-publish: post has no featured image, skipping cross-post", {
         postId: post.id
       });
     } else {
-      const caption = post.excerpt.slice(0, SOCIAL_CAPTION_MAX_LENGTH);
-      await insertSocial(
-        {
-          business_id: settings.instagram_business_id,
-          caption,
-          media_url: mediaUrl,
-          ...(settings.instagram_publish_immediately
-            ? { status: "scheduled" as const, publish_at: now().toISOString() }
-            : { status: "draft" as const })
-        },
-        db
-      );
-      result.crossPosted = true;
+      const timing = settings.instagram_publish_immediately
+        ? { status: "scheduled" as const, publish_at: now().toISOString() }
+        : { status: "draft" as const };
+      const igCaption = post.excerpt.slice(0, SOCIAL_CAPTION_MAX_LENGTH);
+      try {
+        await insertSocial(
+          {
+            business_id: settings.instagram_business_id,
+            caption: igCaption,
+            media_url: mediaUrl,
+            platform: "instagram",
+            blog_slug: post.slug,
+            ...timing
+          },
+          db
+        );
+        result.crossPosted = true;
+      } catch (err) {
+        logger.warn("blog-publish: Instagram cross-post failed", {
+          postId: post.id,
+          error: err instanceof Error ? err.message : String(err)
+        });
+      }
+      if (settings.facebook_page_publish_enabled) {
+        try {
+          await insertSocial(
+            {
+              business_id: settings.instagram_business_id,
+              caption: buildCrossPostCaption(post.excerpt, canonicalSiteUrl(`/blog/${post.slug}`)),
+              media_url: mediaUrl,
+              platform: "facebook",
+              blog_slug: post.slug,
+              ...timing
+            },
+            db
+          );
+          result.facebookCrossPosted = true;
+        } catch (err) {
+          logger.warn("blog-publish: Facebook cross-post failed", {
+            postId: post.id,
+            error: err instanceof Error ? err.message : String(err)
+          });
+        }
+      }
     }
   } catch (err) {
-    logger.warn("blog-publish: Instagram cross-post failed", {
+    logger.warn("blog-publish: cross-post settings load failed", {
       postId: post.id,
       error: err instanceof Error ? err.message : String(err)
     });
@@ -222,6 +263,7 @@ export type BlogSweepResult = {
   emailed: number;
   emailErrors: number;
   crossPosted: number;
+  facebookCrossPosted: number;
   indexNowSubmitted: number;
   errors: Array<{ postId: string; message: string }>;
 };
@@ -243,6 +285,7 @@ export async function processBlogPublishSweep(
     emailed: 0,
     emailErrors: 0,
     crossPosted: 0,
+    facebookCrossPosted: 0,
     indexNowSubmitted: 0,
     errors: []
   };
@@ -266,6 +309,7 @@ export async function processBlogPublishSweep(
       result.emailed += fanOut.emailed;
       result.emailErrors += fanOut.emailErrors;
       if (fanOut.crossPosted) result.crossPosted += 1;
+      if (fanOut.facebookCrossPosted) result.facebookCrossPosted += 1;
       if (fanOut.indexNowSubmitted) result.indexNowSubmitted += 1;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
