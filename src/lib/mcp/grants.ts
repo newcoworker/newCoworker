@@ -2,11 +2,12 @@
  * Revoking a connector's OAuth grant, for the Disconnect button on the
  * connector card.
  *
- * Supabase is the authorization server, so the grant is not ours to delete
- * directly: supabase-js exposes `auth.oauth.listGrants()` and
- * `auth.oauth.revokeGrant({ clientId })` on a SESSION-scoped client, acting on
- * the signed-in user's own grants. Revoking marks the consent revoked, drops
- * that client's sessions, and invalidates its refresh tokens.
+ * Two issuers can hold a grant. This app issues the grants new connectors
+ * use (`mcp_oauth_grants`). Supabase Auth still holds grants from before
+ * that change: supabase-js exposes `auth.oauth.listGrants()` and
+ * `auth.oauth.revokeGrant({ clientId })` on a SESSION-scoped client, acting
+ * on the signed-in user's own grants. Revoking marks the consent revoked,
+ * drops that client's sessions, and invalidates its refresh tokens.
  *
  * Two limits follow from "the grant belongs to the login", and the card's copy
  * says both out loud:
@@ -26,6 +27,7 @@
  */
 
 import type { McpClient } from "@/lib/mcp/routes";
+import { revokeStoredMcpOAuthGrants, supabaseMcpOAuthRepo } from "@/lib/mcp/oauth-flow";
 
 /** One registered OAuth client, as `listGrants()` reports it. */
 export type OAuthGrantClient = {
@@ -92,26 +94,58 @@ export type McpGrantRevokeResult = {
  */
 export async function revokeMcpGrantsForClient(
   supabase: GrantsCapableClient,
-  mcpClient: McpClient
+  mcpClient: McpClient,
+  /**
+   * When set, also revoke grants this app issued for the same user. Omitted
+   * by callers that only know about the Supabase session.
+   */
+  userId?: string
 ): Promise<McpGrantRevokeResult> {
+  let matches: Array<{ client: OAuthGrantClient }> = [];
+  let supabaseFailed = false;
   try {
     const { data, error } = await supabase.auth.oauth.listGrants();
-    if (error) return { revoked: 0, skippedReason: "revoke_failed" };
-    const matches = (data ?? []).filter((g) => grantMatchesClient(g.client, mcpClient));
-    if (matches.length === 0) return { revoked: 0, skippedReason: "no_matching_grant" };
-
-    let revoked = 0;
-    for (const grant of matches) {
-      const { error: revokeErr } = await supabase.auth.oauth.revokeGrant({
-        clientId: grant.client.id
-      });
-      if (!revokeErr) revoked += 1;
-    }
-    if (revoked === 0) return { revoked: 0, skippedReason: "revoke_failed" };
-    // A partial failure still counts as revoked: the tenant sees what landed,
-    // and running Disconnect again retries whatever did not.
-    return { revoked, skippedReason: null };
+    if (error) supabaseFailed = true;
+    else matches = (data ?? []).filter((g) => grantMatchesClient(g.client, mcpClient));
   } catch {
-    return { revoked: 0, skippedReason: "revoke_failed" };
+    supabaseFailed = true;
   }
+
+  let revoked = 0;
+  if (!supabaseFailed) {
+    for (const grant of matches) {
+      try {
+        const { error: revokeErr } = await supabase.auth.oauth.revokeGrant({
+          clientId: grant.client.id
+        });
+        if (revokeErr) supabaseFailed = true;
+        else revoked += 1;
+      } catch {
+        supabaseFailed = true;
+      }
+    }
+  }
+
+  if (userId) {
+    try {
+      revoked += await revokeStoredMcpOAuthGrants(
+        userId,
+        mcpClient,
+        supabaseMcpOAuthRepo(),
+        Date.now()
+      );
+    } catch {
+      if (revoked === 0) return { revoked: 0, skippedReason: "revoke_failed" };
+    }
+  }
+
+  if (revoked === 0) {
+    return {
+      revoked: 0,
+      skippedReason: supabaseFailed || matches.length > 0 ? "revoke_failed" : "no_matching_grant"
+    };
+  }
+  // A partial failure still counts as revoked: the tenant sees what landed,
+  // and running Disconnect again retries whatever did not.
+  return { revoked, skippedReason: null };
 }

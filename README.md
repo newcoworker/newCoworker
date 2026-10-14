@@ -1076,16 +1076,28 @@ Owners can add New Coworker to Claude (claude.ai / Claude Desktop) as a
 **custom connector**: a remote MCP server at **`/api/mcp`**
 ([src/app/api/mcp/route.ts](src/app/api/mcp/route.ts), Streamable HTTP only,
 stateless — tool logic lives in `src/lib/mcp/**` under the coverage gate).
-Authentication is **OAuth 2.1 via Supabase Auth's OAuth server**: Claude
-discovers the issuer through the RFC 9728 metadata at
-`/.well-known/oauth-protected-resource`, self-registers (dynamic client
+Authentication is **OAuth 2.1 with this app as the authorization server**
+([src/lib/mcp/oauth-flow.ts](src/lib/mcp/oauth-flow.ts)): Claude discovers the
+issuer through the RFC 9728 metadata at
+`/.well-known/oauth-protected-resource`, then
+`/.well-known/oauth-authorization-server`, self-registers (dynamic client
 registration), and sends the owner through login + consent at
 **`/oauth/consent`** ([src/app/oauth/consent](src/app/oauth/consent/page.tsx);
-decision handler `POST /api/oauth/decision`). Every tool call then presents a
-Supabase access token, verified via `auth.getClaims`
-([src/lib/mcp/auth.ts](src/lib/mcp/auth.ts)) and **role-checked per business
-through the same permission matrix as the dashboard** (`src/lib/authz/policy.ts`)
-— no admin bypass, no separate credential to mint.
+decision handler `POST /api/oauth/decision`). Access tokens last one hour.
+Refresh tokens are not stored. Each grant holds an encrypted HMAC key and a
+counter, and the token the client holds is an HMAC over that counter.
+Presenting an older counter (a retry, or a second agent that still has the
+previous token) returns the current token and slides a 90-day expiry. It does
+not revoke the grant. The grant ends when the owner disconnects it, the client
+calls the revocation endpoint, or the grant sits unused for 90 days. Every
+tool call presents that access token. Tokens this app issued are verified
+locally. Older Supabase Auth tokens still verify via `auth.getClaims`
+([src/lib/mcp/auth.ts](src/lib/mcp/auth.ts)). Either way the caller is
+**role-checked per business through the same permission matrix as the
+dashboard** (`src/lib/authz/policy.ts`), with no admin bypass and no separate
+credential to mint. A connector that is already signed in keeps working until
+its refresh fails. The next sign-in is against this app, and that is the one
+time an existing client must re-authorize.
 
 - Tool set (`src/lib/mcp/tools/*`): reads (businesses, contacts, SMS threads,
   recent events, call transcripts, Task Center), `send_sms` (same metered
@@ -1126,10 +1138,10 @@ through the same permission matrix as the dashboard** (`src/lib/authz/policy.ts`
   impossible), and `update_coworker_tool_settings` (flip a Settings →
   Coworker tools toggle per surface; takes an explicit surface list because
   a policy reaches only the surfaces written).
-- Ops prerequisites (one-time, production Supabase dashboard): enable
-  **Authentication → OAuth Server** with dynamic client registration, and set
-  the authorization path to `/oauth/consent` (local config in
-  `supabase/config.toml` `[auth.oauth_server]`).
+- Ops prerequisites: production still has Supabase Auth's OAuth Server
+  enabled so a connector that has not re-authorized yet can refresh its old
+  grant (local config in `supabase/config.toml` `[auth.oauth_server]`). New
+  clients register with this app and do not need that dashboard toggle.
 - **Cloudflare must not bot-block Anthropic's backend.** The OAuth steps run
   in the user's browser, but the authenticated `initialize`/tool-call POSTs
   come from Anthropic's servers (egress `160.79.104.0/21`, UA `Claude-User`)

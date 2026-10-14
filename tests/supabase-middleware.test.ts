@@ -187,6 +187,20 @@ describe("proxy", () => {
     expect(res.status).not.toBe(403);
   });
 
+  it("allows POST to /api/oauth/token without origin (OAuth client, not a browser)", async () => {
+    mockSupabaseWithUser(null);
+    const req = makeRequest("/api/oauth/token", { method: "POST" });
+    const res = await proxy(req);
+    expect(res.status).not.toBe(403);
+  });
+
+  it("still enforces CSRF on the consent decision (cookie-authed form post)", async () => {
+    mockSupabaseWithUser(null);
+    const req = makeRequest("/api/oauth/decision", { method: "POST" });
+    const res = await proxy(req);
+    expect(res.status).toBe(403);
+  });
+
   it("allows POST to /api/webhooks without origin (skip CSRF)", async () => {
     mockSupabaseWithUser(null);
     const req = makeRequest("/api/webhooks/stripe", { method: "POST" });

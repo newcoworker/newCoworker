@@ -2,8 +2,8 @@
  * /api/mcp, the Claude connector's remote MCP server (Streamable HTTP).
  *
  * Owners add `https://<app>/api/mcp` as a custom connector in Claude; Claude
- * discovers the OAuth authorization server (Supabase Auth, via the 401
- * challenge → the protected-resource metadata), runs the user through login
+ * discovers the OAuth authorization server (this app, via the 401
+ * challenge and the protected-resource metadata), runs the user through login
  * and consent at /oauth/consent, and then presents the issued access token as
  * a bearer on every request here.
  *
