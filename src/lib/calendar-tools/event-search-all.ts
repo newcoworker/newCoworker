@@ -261,7 +261,9 @@ function redactForCustomer(events: CalendarSearchHit[], email: string): Calendar
   const want = email.trim().toLowerCase();
   const kept: CalendarSearchHit[] = [];
   for (const event of events) {
-    const self = event.attendees.find((person) => person.email === want);
+    const self = event.attendees.find(
+      (person) => person.email?.trim().toLowerCase() === want
+    );
     if (!self) continue;
     kept.push({
       title: event.title,

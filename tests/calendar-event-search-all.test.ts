@@ -557,6 +557,15 @@ describe("searchCalendarEventsTool", () => {
           calendar: { provider: "google", label: "Google: owner@example.com", ref: "workspace:a" }
         },
         {
+          id: "cased",
+          title: "Cased",
+          start: "2026-10-16T19:00:00.000Z",
+          end: null,
+          allDay: false,
+          attendees: [{ name: "Lead", email: "  Lead@Example.com" }],
+          calendar: { provider: "cal", label: "Cal.com: owner@example.com", ref: "cal:1" }
+        },
+        {
           id: "odd",
           title: "Odd",
           start: null,
@@ -588,6 +597,11 @@ describe("searchCalendarEventsTool", () => {
           title: "Intro",
           attendees: [{ name: "Lead", email: "lead@example.com" }],
           calendar: { provider: "google", label: "Google", ref: "workspace:a" }
+        },
+        {
+          title: "Cased",
+          attendees: [{ name: "Lead", email: "lead@example.com" }],
+          calendar: { provider: "cal", label: "Cal.com", ref: "cal:1" }
         },
         {
           title: "Odd",
