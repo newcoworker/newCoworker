@@ -141,6 +141,7 @@ describe("leadIdentifiersFromContext", () => {
     });
     expect(out.phones).toEqual(["+17808039935", "+15145188192"]);
     expect(out.emails).toEqual(["tim@example.com"]);
+    expect(out.name).toBeNull();
   });
 
   it("dedupes identical phone identities and drops junk", () => {
@@ -150,13 +151,25 @@ describe("leadIdentifiersFromContext", () => {
     });
     expect(out.phones).toEqual(["+17808039935"]);
     expect(out.emails).toEqual([]);
+    expect(out.name).toBeNull();
   });
 
   it("handles a null context and non-string fields", () => {
-    expect(leadIdentifiersFromContext(null)).toEqual({ phones: [], emails: [] });
+    expect(leadIdentifiersFromContext(null)).toEqual({ phones: [], emails: [], name: null });
     expect(
       leadIdentifiersFromContext({ vars: { lead_phone: 42, lead_email: 7 }, trigger: { from: null } })
-    ).toEqual({ phones: [], emails: [] });
+    ).toEqual({ phones: [], emails: [], name: null });
+  });
+
+  it("reads a real lead name and skips placeholders", () => {
+    expect(
+      leadIdentifiersFromContext({
+        vars: { lead_name: "none", customer_name: "Jane Doe" }
+      }).name
+    ).toBe("Jane Doe");
+    expect(
+      leadIdentifiersFromContext({ vars: { lead_name: "customer", name: "lead" } }).name
+    ).toBeNull();
   });
 });
 
@@ -224,7 +237,12 @@ describe("bookingPrecheckForRun gating", () => {
     expect(result.reason).toBe("booked");
     expect(searchReadCalendars).toHaveBeenCalledWith(
       BIZ,
-      expect.objectContaining({ email: "tim@trustyourtalent.ca", days: 14 })
+      expect.objectContaining({
+        email: "tim@trustyourtalent.ca",
+        phone: ["+17808039935"],
+        name: null,
+        days: 14
+      })
     );
   });
 
@@ -369,15 +387,67 @@ describe("bookingPrecheckForRun gating", () => {
     expect(stringFailed.reason).toBe("no_booking_found");
   });
 
-  it("no_lead_identifiers when the context carries neither phone nor email", async () => {
+  it("no_lead_identifiers when the context carries neither phone nor email nor a real name", async () => {
     const db = stdDb({
-      run: { data: runRow({ vars: {}, trigger: { from: "facebook_lead_ads" } }) }
+      run: { data: runRow({ vars: { lead_name: "none" }, trigger: { from: "facebook_lead_ads" } }) }
     });
     const d = deps();
     expect(await bookingPrecheckForRun(BIZ, RUN, d, db)).toMatchObject({
       reason: "no_lead_identifiers"
     });
     expect(d.request).not.toHaveBeenCalled();
+    expect(d.resolveConnection).not.toHaveBeenCalled();
+  });
+
+  it("searches calendars by name when the lead has no phone or email", async () => {
+    const searchReadCalendars = vi.fn(async () => ({ events: [], incomplete: false }));
+    const d = deps({
+      resolveConnection: vi.fn().mockResolvedValue({
+        provider: "calendly",
+        providerConfigKey: "calendly-direct",
+        connectionId: "cal-1"
+      }),
+      searchReadCalendars
+    });
+    const nameOnlyRun = {
+      data: runRow({
+        vars: { lead_name: "Jane Doe" },
+        trigger: { from: "facebook_lead_ads" }
+      })
+    };
+    const missed = await bookingPrecheckForRun(BIZ, RUN, d, stdDb({ run: nameOnlyRun }));
+    expect(missed.reason).toBe("no_booking_found");
+    expect(d.resolveConnection).not.toHaveBeenCalled();
+    expect(d.request).not.toHaveBeenCalled();
+    expect(searchReadCalendars).toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({
+        email: null,
+        phone: [],
+        name: "Jane Doe",
+        days: 14
+      })
+    );
+
+    searchReadCalendars.mockResolvedValueOnce({
+      events: [
+        {
+          id: "g-1",
+          title: "Jane Doe",
+          start: "2026-10-16T17:00:00.000Z",
+          end: null,
+          allDay: false,
+          attendees: [],
+          calendar: { provider: "google" as const, label: "Google", ref: "workspace:g" }
+        }
+      ],
+      incomplete: false
+    } as never);
+    const hit = await bookingPrecheckForRun(BIZ, RUN, d, stdDb({ run: nameOnlyRun }));
+    expect(hit).toMatchObject({ booked: true, reason: "booked" });
+    expect(d.fireGoals).toHaveBeenCalledWith(expect.anything(), BIZ, [
+      { status: "active", name: "Jane Doe" }
+    ]);
   });
 
   it("uses the service client + production deps when none are injected", async () => {

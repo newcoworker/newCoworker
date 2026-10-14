@@ -47,6 +47,7 @@ import {
 } from "@/lib/calendar-tools/attendee-bookings";
 import { readBookingSearchHorizonDays } from "@/lib/booking-page/search-horizon";
 import { searchWorkspaceCalendars } from "@/lib/calendar-tools/event-search";
+import { extractLeadIdentity } from "../../../supabase/functions/_shared/ai_flows/engine";
 import {
   fireBookingGoalsForInvitees,
   inviteePhoneE164
@@ -127,6 +128,8 @@ type RunRow = {
 export function leadIdentifiersFromContext(context: Record<string, unknown> | null): {
   phones: string[];
   emails: string[];
+  /** A real name, skipping placeholders such as "none" or "customer". */
+  name: string | null;
 } {
   const vars = (context?.vars ?? {}) as Record<string, unknown>;
   const trigger = (context?.trigger ?? {}) as Record<string, unknown>;
@@ -139,7 +142,7 @@ export function leadIdentifiersFromContext(context: Record<string, unknown> | nu
   }
   const email = typeof vars.lead_email === "string" ? vars.lead_email.trim().toLowerCase() : "";
   if (email.includes("@")) emails.add(email);
-  return { phones: [...phones], emails: [...emails] };
+  return { phones: [...phones], emails: [...emails], name: extractLeadIdentity(vars).name };
 }
 
 /**
@@ -191,10 +194,13 @@ export async function bookingPrecheckForRun(
     return none("flow_without_booking_goal");
   }
 
-  const { phones, emails } = leadIdentifiersFromContext(run.context);
-  if (phones.length === 0 && emails.length === 0) return none("no_lead_identifiers");
+  const { phones, emails, name } = leadIdentifiersFromContext(run.context);
+  if (phones.length === 0 && emails.length === 0 && !name) return none("no_lead_identifiers");
 
-  const conn = await resolveConnection(businessId);
+  // Scheduling platforms cannot search by name. A name with no phone and
+  // no email still checks Google, Outlook, and CalDAV below.
+  const canAskProvider = phones.length > 0 || emails.length > 0;
+  const conn = canAskProvider ? await resolveConnection(businessId) : null;
   let booked = false;
   let anyOk = false;
   let refused: BookingPrecheckResult["reason"] | null = null;
@@ -246,19 +252,27 @@ export async function bookingPrecheckForRun(
         refused = refusedReason;
       }
     }
-  } else {
+  } else if (canAskProvider) {
     refused = "provider_unsupported";
   }
 
-  // Included read calendars, out to this business's Book up to window, by
-  // email. 14 days when the booking page has no setting. This is what sees
-  // a Google event when the booking account is Cal.com, Vagaro, or Acuity.
+  // Included read calendars, out to this business's Book up to window.
+  // 14 days when the booking page has no setting. Name, phone, and email
+  // are all checked, whichever the lead actually has. A name matches whole
+  // words, so a lead named Ann is not treated as booked for "Annual review".
+  // This is what sees a Google or Outlook event when the booking account
+  // is Cal.com, Vagaro, or Acuity.
   const email = emails[0] ?? "";
-  if (!booked && email.includes("@")) {
+  if (!booked && (email.includes("@") || phones.length > 0 || name)) {
     try {
       const horizon = await readBookingSearchHorizonDays(businessId, db);
       const search = deps.searchReadCalendars ?? searchWorkspaceCalendars;
-      const found = await search(businessId, { email, days: horizon });
+      const found = await search(businessId, {
+        email: email.includes("@") ? email : null,
+        phone: phones,
+        name,
+        days: horizon
+      });
       if (found.events.length > 0) {
         booked = true;
         anyOk = true;
@@ -284,7 +298,8 @@ export async function bookingPrecheckForRun(
     {
       status: "active",
       ...(emails[0] ? { email: emails[0] } : {}),
-      ...(phones[0] ? { text_reminder_number: phones[0] } : {})
+      ...(phones[0] ? { text_reminder_number: phones[0] } : {}),
+      ...(name ? { name } : {})
     }
   ]).catch((err) => {
     logger.warn("booking precheck: goal firing failed (booked stands)", {

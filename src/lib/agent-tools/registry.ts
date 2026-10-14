@@ -141,7 +141,7 @@ export const AGENT_TOOL_REGISTRY: AgentDefinition[] = [
         toolKey: "calendar_search_events",
         label: "Search calendar events",
         description:
-          "Find upcoming events by attendee email or name across the calendars this business reads.",
+          "Find upcoming events by email, phone, or whole-word name on every calendar this business reads.",
         defaultEnabled: true,
         configurable: true
       },
@@ -373,7 +373,7 @@ export const AGENT_TOOL_REGISTRY: AgentDefinition[] = [
         toolKey: "calendar_search_events",
         label: "Search calendar events",
         description:
-          "Find upcoming events by attendee email or name across the calendars this business reads.",
+          "Find upcoming events by email, phone, or whole-word name on every calendar this business reads.",
         defaultEnabled: true,
         configurable: true
       },
@@ -508,7 +508,7 @@ export const AGENT_TOOL_REGISTRY: AgentDefinition[] = [
         toolKey: "calendar_search_events",
         label: "Search calendar events",
         description:
-          "Find upcoming events by attendee email or name across the calendars this business reads.",
+          "Find upcoming events by email, phone, or whole-word name on every calendar this business reads.",
         defaultEnabled: true,
         configurable: true
       },
@@ -664,7 +664,7 @@ export const AGENT_TOOL_REGISTRY: AgentDefinition[] = [
         toolKey: "calendar_search_events",
         label: "Search calendar events",
         description:
-          "Find upcoming events by attendee email or name across the calendars this business reads.",
+          "Find upcoming events by email, phone, or whole-word name on every calendar this business reads.",
         defaultEnabled: true,
         configurable: true
       },
@@ -718,7 +718,7 @@ export const AGENT_TOOL_REGISTRY: AgentDefinition[] = [
         toolKey: "calendar_search_events",
         label: "Search calendar events",
         description:
-          "Find upcoming events by attendee email or name across the calendars this business reads.",
+          "Find upcoming events by email, phone, or whole-word name on every calendar this business reads.",
         defaultEnabled: true,
         configurable: true
       },
@@ -813,7 +813,7 @@ export const AGENT_TOOL_REGISTRY: AgentDefinition[] = [
         toolKey: "calendar_search_events",
         label: "Search calendar events",
         description:
-          "Find upcoming events by attendee email or name across the calendars this business reads.",
+          "Find upcoming events by email, phone, or whole-word name on every calendar this business reads.",
         defaultEnabled: true,
         configurable: true
       },

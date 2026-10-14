@@ -5,10 +5,13 @@
  * (title, start, end, attendees) on every included Google, Microsoft, and
  * CalDAV calendar. Scheduling platforms keep their own booking lookups.
  *
- * Google `events.list` is covered by the existing `calendar.events` grant.
- * No new OAuth scope.
+ * Google and Outlook accounts are searched calendar by calendar, not only
+ * the primary calendar. `calendarList` (Google) and `/me/calendars`
+ * (Outlook) can need a broader scope than the existing events grant. A 403
+ * there falls back to the primary calendar and is logged. The connection
+ * is not marked for reauth, so an older grant keeps working.
  */
-import { workspaceProxyForBusiness } from "@/lib/workspace/proxy";
+import { workspaceProxyForBusiness, workspaceProxyStatusForBusiness } from "@/lib/workspace/proxy";
 import {
   normalizeGoogleEvent,
   normalizeGraphEvent
@@ -22,11 +25,17 @@ import {
   listEventReadConnections,
   type EventReadConnection
 } from "@/lib/calendar-tools/busy-source-store";
+import {
+  eventMatchesQuery,
+  searchQueryParts
+} from "@/lib/calendar-tools/event-search-match";
 
 /** One page. A full page means the calendar may have more, so the search is incomplete. */
 const SEARCH_PAGE_SIZE = 100;
 /** Matches returned to a tool call or a guard. Further matches set incomplete. */
 const CALENDAR_SEARCH_RESULT_MAX = 25;
+/** Calendar-list pages followed before the rest are reported as unread. */
+const CALENDAR_LIST_PAGE_CAP = 5;
 
 const GRAPH_VIEW_SELECT =
   "id,subject,bodyPreview,location,organizer,attendees,start,end,isCancelled,isAllDay";
@@ -41,6 +50,9 @@ export type CalendarEventHit = {
   end: string | null;
   allDay: boolean;
   attendees: CalendarEventAttendee[];
+  /** Kept for matching. Tool results omit these. */
+  description?: string;
+  location?: string;
   calendar: {
     provider: "google" | "microsoft" | "caldav";
     label: string;
@@ -57,6 +69,8 @@ export type CalendarEventSearch = {
 export type CalendarEventQuery = {
   email?: string | null;
   name?: string | null;
+  /** One phone, or several. Any match counts. */
+  phone?: string | readonly string[] | null;
   days?: number;
   now?: Date;
 };
@@ -86,21 +100,6 @@ function attendeesOf(event: CalendarEventInput): CalendarEventAttendee[] {
   return people;
 }
 
-/**
- * Email is an exact attendee or organizer match. Name is a case-insensitive
- * substring of the title or an attendee display name. Either match counts.
- */
-function calendarEventMatches(
-  event: { title: string; attendees: CalendarEventAttendee[] },
-  query: { email: string | null; name: string | null }
-): boolean {
-  if (query.email && event.attendees.some((person) => person.email === query.email)) return true;
-  const name = query.name;
-  if (!name) return false;
-  if (event.title.toLowerCase().includes(name)) return true;
-  return event.attendees.some((person) => (person.name ?? "").toLowerCase().includes(name));
-}
-
 function overlapsWindow(startIso: string | null, endIso: string | null, startMs: number, endMs: number): boolean {
   if (!startIso) return false;
   const start = Date.parse(startIso);
@@ -122,66 +121,227 @@ function hitFromInput(
     end: event.endIso ?? null,
     allDay: event.allDay === true,
     attendees: attendeesOf(event),
+    description: event.description ?? "",
+    location: event.location ?? "",
     calendar: { provider: connection.provider, label: connection.label, ref: connection.ref }
   };
 }
 
-type Page = { events: CalendarEventInput[]; failed: boolean; overflowed: boolean };
+type ListedCalendar = { id: string; name: string };
+type SearchTarget = { id: string | null; name: string };
+type ListOutcome =
+  | { kind: "listed"; calendars: ListedCalendar[]; truncated: boolean }
+  | { kind: "primary"; incomplete: boolean };
 
-async function fetchWorkspacePage(
+type ParsedList = { calendars: ListedCalendar[]; next: string | null; badNext: boolean };
+
+function googleListEndpoint(pageToken: string | null): string {
+  const base =
+    "/calendar/v3/users/me/calendarList?maxResults=250&showHidden=true&showDeleted=false&minAccessRole=reader";
+  return pageToken ? `${base}&pageToken=${encodeURIComponent(pageToken)}` : base;
+}
+
+function namedCalendar(id: string, name: unknown): ListedCalendar {
+  return { id, name: typeof name === "string" ? name.trim() : "" };
+}
+
+function googleCalendars(data: unknown): ParsedList {
+  const body =
+    data && typeof data === "object"
+      ? (data as { items?: unknown; nextPageToken?: unknown })
+      : null;
+  const items = Array.isArray(body?.items) ? body.items : [];
+  const calendars: ListedCalendar[] = [];
+  for (const raw of items) {
+    if (!raw || typeof raw !== "object") continue;
+    const row = raw as { id?: unknown; summary?: unknown; deleted?: unknown; accessRole?: unknown };
+    if (typeof row.id !== "string" || row.id.length === 0) continue;
+    if (row.deleted === true) continue;
+    if (row.accessRole === "freeBusyReader") continue;
+    calendars.push(namedCalendar(row.id, row.summary));
+  }
+  const next =
+    typeof body?.nextPageToken === "string" && body.nextPageToken.length > 0
+      ? body.nextPageToken
+      : null;
+  return { calendars, next, badNext: false };
+}
+
+/** Graph nextLink is absolute. The proxy wants the path and query only. */
+function graphEndpoint(nextLink: string): string | null {
+  try {
+    const url = new URL(nextLink);
+    return `${url.pathname}${url.search}`;
+  } catch {
+    return null;
+  }
+}
+
+function outlookCalendars(data: unknown): ParsedList {
+  const body =
+    data && typeof data === "object"
+      ? (data as { value?: unknown; "@odata.nextLink"?: unknown })
+      : null;
+  const items = Array.isArray(body?.value) ? body.value : [];
+  const calendars: ListedCalendar[] = [];
+  for (const raw of items) {
+    if (!raw || typeof raw !== "object") continue;
+    const row = raw as { id?: unknown; name?: unknown };
+    if (typeof row.id !== "string" || row.id.length === 0) continue;
+    calendars.push(namedCalendar(row.id, row.name));
+  }
+  const link = body?.["@odata.nextLink"];
+  if (typeof link !== "string" || link.length === 0) {
+    return { calendars, next: null, badNext: false };
+  }
+  const next = graphEndpoint(link);
+  if (!next) return { calendars, next: null, badNext: true };
+  return { calendars, next, badNext: false };
+}
+
+/**
+ * Every calendar on the account. A 403 means the events grant cannot list
+ * calendars: search the primary calendar and do not mark the connection
+ * for reauth. Any other list failure still searches primary, and the
+ * result is incomplete because a calendar may have been missed.
+ */
+async function listAccountCalendars(
   businessId: string,
-  connection: EventReadConnection,
+  connection: EventReadConnection
+): Promise<ListOutcome> {
+  const link = {
+    connectionId: connection.connectionId,
+    providerConfigKey: connection.providerConfigKey
+  };
+  const calendars: ListedCalendar[] = [];
+  let cursor: string | null = null;
+  try {
+    for (let page = 0; page < CALENDAR_LIST_PAGE_CAP; page++) {
+      const endpoint =
+        connection.provider === "google"
+          ? googleListEndpoint(cursor)
+          : (cursor ?? "/v1.0/me/calendars?$top=100");
+      const res = await workspaceProxyStatusForBusiness(businessId, link, {
+        endpoint,
+        method: "GET"
+      });
+      if (!res) {
+        logger.warn(
+          "calendar event search: calendar list unavailable, searching the primary calendar only",
+          { businessId, ref: connection.ref, provider: connection.provider }
+        );
+        return { kind: "primary", incomplete: true };
+      }
+      if (res.status === 403) {
+        logger.warn(
+          "calendar event search: calendar list needs a broader scope, searching the primary calendar only",
+          { businessId, ref: connection.ref, provider: connection.provider, status: res.status }
+        );
+        return { kind: "primary", incomplete: false };
+      }
+      if (res.status < 200 || res.status >= 300) {
+        logger.warn(
+          "calendar event search: calendar list failed, searching the primary calendar only",
+          { businessId, ref: connection.ref, provider: connection.provider, status: res.status }
+        );
+        return { kind: "primary", incomplete: true };
+      }
+      const parsed =
+        connection.provider === "google" ? googleCalendars(res.data) : outlookCalendars(res.data);
+      calendars.push(...parsed.calendars);
+      if (parsed.badNext) return { kind: "listed", calendars, truncated: true };
+      if (!parsed.next) break;
+      if (page === CALENDAR_LIST_PAGE_CAP - 1) {
+        return { kind: "listed", calendars, truncated: true };
+      }
+      cursor = parsed.next;
+    }
+  } catch (err) {
+    logger.warn("calendar event search: calendar list failed, searching the primary calendar only", {
+      businessId,
+      ref: connection.ref,
+      provider: connection.provider,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    return { kind: "primary", incomplete: true };
+  }
+  if (calendars.length === 0) return { kind: "primary", incomplete: false };
+  return { kind: "listed", calendars, truncated: false };
+}
+
+function eventsEndpoint(
+  provider: "google" | "microsoft",
+  calendarId: string | null,
   timeMin: string,
   timeMax: string
-): Promise<Page> {
+): string {
+  if (provider === "google") {
+    const id = encodeURIComponent(calendarId ?? "primary");
+    return (
+      `/calendar/v3/calendars/${id}/events?timeMin=${encodeURIComponent(timeMin)}` +
+      `&timeMax=${encodeURIComponent(timeMax)}&singleEvents=true&orderBy=startTime` +
+      `&maxResults=${SEARCH_PAGE_SIZE}`
+    );
+  }
+  const query =
+    `startDateTime=${encodeURIComponent(timeMin)}` +
+    `&endDateTime=${encodeURIComponent(timeMax)}` +
+    `&$top=${SEARCH_PAGE_SIZE}&$select=${GRAPH_VIEW_SELECT}`;
+  if (calendarId) return `/v1.0/me/calendars/${encodeURIComponent(calendarId)}/calendarView?${query}`;
+  return `/v1.0/me/calendarView?${query}`;
+}
+
+function googleEvents(data: unknown): CalendarEventInput[] {
+  const items = ((data as { items?: unknown[] } | null)?.items ?? []);
+  return items
+    .map((raw) => {
+      const source = raw as {
+        attendees?: Array<{ email?: string; displayName?: string; responseStatus?: string }>;
+      };
+      if (Array.isArray(source.attendees)) {
+        source.attendees = source.attendees.filter((person) => person.responseStatus !== "declined");
+      }
+      return normalizeGoogleEvent(raw as never, "primary");
+    })
+    .filter((event): event is CalendarEventInput => event !== null);
+}
+
+function graphEvents(data: unknown): CalendarEventInput[] {
+  const items = ((data as { value?: unknown[] } | null)?.value ?? []);
+  return items
+    .map((raw) => {
+      const source = raw as { attendees?: Array<{ status?: { response?: string } }> };
+      if (Array.isArray(source.attendees)) {
+        source.attendees = source.attendees.filter((person) => person.status?.response !== "declined");
+      }
+      return normalizeGraphEvent(raw as never, "primary");
+    })
+    .filter((event): event is CalendarEventInput => event !== null);
+}
+
+type EventPage = { events: CalendarEventInput[]; failed: boolean; overflowed: boolean };
+
+async function fetchOneCalendar(
+  businessId: string,
+  connection: EventReadConnection,
+  calendarId: string | null,
+  timeMin: string,
+  timeMax: string
+): Promise<EventPage> {
+  const provider = connection.provider === "microsoft" ? "microsoft" : "google";
   const link = {
     connectionId: connection.connectionId,
     providerConfigKey: connection.providerConfigKey
   };
   try {
-    if (connection.provider === "google") {
-      const res = await workspaceProxyForBusiness(businessId, link, {
-        endpoint:
-          `/calendar/v3/calendars/primary/events?timeMin=${encodeURIComponent(timeMin)}` +
-          `&timeMax=${encodeURIComponent(timeMax)}&singleEvents=true&orderBy=startTime` +
-          `&maxResults=${SEARCH_PAGE_SIZE}`,
-        method: "GET"
-      });
-      if (!res) return { events: [], failed: true, overflowed: false };
-      const items = ((res.data as { items?: unknown[] })?.items ?? [])
-        .map((raw) => {
-          const source = raw as {
-            attendees?: Array<{ email?: string; displayName?: string; responseStatus?: string }>;
-          };
-          if (Array.isArray(source.attendees)) {
-            source.attendees = source.attendees.filter((person) => person.responseStatus !== "declined");
-          }
-          return normalizeGoogleEvent(raw as never, "primary");
-        })
-        .filter((event): event is CalendarEventInput => event !== null);
-      return { events: items, failed: false, overflowed: items.length >= SEARCH_PAGE_SIZE };
-    }
     const res = await workspaceProxyForBusiness(businessId, link, {
-      endpoint:
-        `/v1.0/me/calendarView?startDateTime=${encodeURIComponent(timeMin)}` +
-        `&endDateTime=${encodeURIComponent(timeMax)}` +
-        `&$top=${SEARCH_PAGE_SIZE}&$select=${GRAPH_VIEW_SELECT}`,
+      endpoint: eventsEndpoint(provider, calendarId, timeMin, timeMax),
       method: "GET",
-      headers: GRAPH_UTC_HEADERS
+      ...(provider === "microsoft" ? { headers: GRAPH_UTC_HEADERS } : {})
     });
     if (!res) return { events: [], failed: true, overflowed: false };
-    const items = ((res.data as { value?: unknown[] })?.value ?? [])
-      .map((raw) => {
-        const source = raw as {
-          attendees?: Array<{ status?: { response?: string } }>;
-        };
-        if (Array.isArray(source.attendees)) {
-          source.attendees = source.attendees.filter((person) => person.status?.response !== "declined");
-        }
-        return normalizeGraphEvent(raw as never, "primary");
-      })
-      .filter((event): event is CalendarEventInput => event !== null);
-    return { events: items, failed: false, overflowed: items.length >= SEARCH_PAGE_SIZE };
+    const events = provider === "google" ? googleEvents(res.data) : graphEvents(res.data);
+    return { events, failed: false, overflowed: events.length >= SEARCH_PAGE_SIZE };
   } catch (err) {
     logger.warn("calendar event search: workspace read failed", {
       businessId,
@@ -190,6 +350,42 @@ async function fetchWorkspacePage(
     });
     return { events: [], failed: true, overflowed: false };
   }
+}
+
+function withCalendarName(hit: CalendarEventHit, calendar: SearchTarget): CalendarEventHit {
+  if (calendar.id === null) return hit;
+  const suffix = calendar.name.length > 0 ? calendar.name : calendar.id;
+  return {
+    ...hit,
+    calendar: { ...hit.calendar, label: `${hit.calendar.label} (${suffix})` }
+  };
+}
+
+type WorkspacePage = { hits: CalendarEventHit[]; failed: boolean; overflowed: boolean };
+
+async function fetchWorkspacePage(
+  businessId: string,
+  connection: EventReadConnection,
+  timeMin: string,
+  timeMax: string
+): Promise<WorkspacePage> {
+  const listed = await listAccountCalendars(businessId, connection);
+  const targets: SearchTarget[] =
+    listed.kind === "listed" ? listed.calendars : [{ id: null, name: "" }];
+  let failed = listed.kind === "primary" ? listed.incomplete : false;
+  let overflowed = listed.kind === "listed" ? listed.truncated : false;
+  const hits: CalendarEventHit[] = [];
+  for (const calendar of targets) {
+    const page = await fetchOneCalendar(businessId, connection, calendar.id, timeMin, timeMax);
+    if (page.failed) failed = true;
+    if (page.overflowed) overflowed = true;
+    for (const event of page.events) {
+      const hit = hitFromInput(event, connection);
+      if (!hit) continue;
+      hits.push(withCalendarName(hit, calendar));
+    }
+  }
+  return { hits, failed, overflowed };
 }
 
 function hitFromCaldav(event: ICalEventDetails, connection: EventReadConnection): CalendarEventHit | null {
@@ -203,6 +399,8 @@ function hitFromCaldav(event: ICalEventDetails, connection: EventReadConnection)
     end: event.end ? event.end.toISOString() : null,
     allDay: event.allDay,
     attendees: event.attendees,
+    description: event.description,
+    location: event.location ?? "",
     calendar: { provider: "caldav", label: connection.label, ref: connection.ref }
   };
 }
@@ -240,26 +438,22 @@ async function fetchCaldavPage(
   }
 }
 
-function queryParts(query: CalendarEventQuery): { email: string | null; name: string | null } {
-  const email = query.email?.trim().toLowerCase() ?? "";
-  const name = query.name?.trim().toLowerCase() ?? "";
-  return {
-    email: email.includes("@") ? email : null,
-    name: name.length > 0 ? name : null
-  };
+function hasQuery(query: CalendarEventQuery): boolean {
+  const parts = searchQueryParts(query);
+  return Boolean(parts.email || parts.name || parts.phones.length > 0);
 }
 
 /**
- * Events on one included calendar. Callers that already hold the connection
- * (the Google/Microsoft/CalDAV attendee adapters) use this directly.
+ * Events on one included calendar account. Callers that already hold the
+ * connection (the Google/Microsoft/CalDAV attendee adapters) use this
+ * directly. Google and Outlook accounts are read calendar by calendar.
  */
 export async function searchOneReadConnection(
   businessId: string,
   connection: EventReadConnection,
   query: CalendarEventQuery
 ): Promise<CalendarEventSearch> {
-  const parts = queryParts(query);
-  if (!parts.email && !parts.name) return { events: [], incomplete: false };
+  if (!hasQuery(query)) return { events: [], incomplete: false };
   if (connection.needsReauth) return { events: [], incomplete: true };
   const days = clampCalendarSearchDays(query.days);
   const now = query.now ?? new Date();
@@ -281,15 +475,21 @@ export async function searchOneReadConnection(
       windowEnd.toISOString()
     );
     incomplete = page.failed || page.overflowed;
-    hits = page.events
-      .map((event) => hitFromInput(event, connection))
-      .filter((hit): hit is CalendarEventHit => hit !== null);
+    hits = page.hits;
   }
 
   const matched = hits.filter(
     (hit) =>
       overlapsWindow(hit.start, hit.end, startMs, endMs) &&
-      calendarEventMatches({ title: hit.title, attendees: hit.attendees }, parts)
+      eventMatchesQuery(
+        {
+          title: hit.title,
+          description: hit.description,
+          location: hit.location,
+          attendees: hit.attendees
+        },
+        query
+      )
   );
   return { events: matched, incomplete };
 }
@@ -297,13 +497,15 @@ export async function searchOneReadConnection(
 /**
  * Events on every calendar the coworker reads, soonest first.
  * More than {@link CALENDAR_SEARCH_RESULT_MAX} matches sets `incomplete`.
+ * Read exclusions are already applied by {@link listEventReadConnections}:
+ * an excluded account is omitted, and every calendar inside an included
+ * account is searched.
  */
 export async function searchWorkspaceCalendars(
   businessId: string,
   query: CalendarEventQuery
 ): Promise<CalendarEventSearch> {
-  const parts = queryParts(query);
-  if (!parts.email && !parts.name) return { events: [], incomplete: false };
+  if (!hasQuery(query)) return { events: [], incomplete: false };
   const { connections } = await listEventReadConnections(businessId);
   let incomplete = false;
   const events: CalendarEventHit[] = [];
@@ -312,7 +514,7 @@ export async function searchWorkspaceCalendars(
     const page = await searchOneReadConnection(businessId, connection, query);
     if (page.incomplete) incomplete = true;
     for (const hit of page.events) {
-      const key = `${hit.calendar.ref}:${hit.id}`;
+      const key = `${hit.calendar.ref}:${hit.calendar.label}:${hit.id}`;
       if (seen.has(key)) continue;
       seen.add(key);
       events.push(hit);
