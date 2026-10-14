@@ -60,7 +60,11 @@ export function TelegramIntegrationCard({
   const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
-    setConnection(initialConnection);
+    const next = initialConnection;
+    void (async () => {
+      await Promise.resolve();
+      setConnection(next);
+    })();
   }, [initialConnection]);
 
   const call = useCallback(

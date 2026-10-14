@@ -89,7 +89,10 @@ export function SlackIntegrationCard({ businessId, initialConnection, tierAllowe
   }, [businessId]);
 
   useEffect(() => {
-    if (connectedAndActive) void loadChannels();
+    if (!connectedAndActive) return;
+    void (async () => {
+      await loadChannels();
+    })();
   }, [connectedAndActive, loadChannels]);
 
   function startConnect() {

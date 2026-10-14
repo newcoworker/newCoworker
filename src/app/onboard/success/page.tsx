@@ -51,14 +51,17 @@ function OnboardSuccessContent() {
   const [businessId, setBusinessId] = useState<string | null>(null);
 
   useEffect(() => {
-    const rawOnboarding = localStorage.getItem(ONBOARD_STORAGE_KEY);
-    const onboardingData = rawOnboarding ? JSON.parse(rawOnboarding) as OnboardingData : null;
-    if (onboardingData?.ownerEmail) {
-      setSignupEmail(onboardingData.ownerEmail);
-    }
-    if (onboardingData?.businessId) {
-      setBusinessId(onboardingData.businessId);
-    }
+    void (async () => {
+      await Promise.resolve();
+      const rawOnboarding = localStorage.getItem(ONBOARD_STORAGE_KEY);
+      const onboardingData = rawOnboarding ? JSON.parse(rawOnboarding) as OnboardingData : null;
+      if (onboardingData?.ownerEmail) {
+        setSignupEmail(onboardingData.ownerEmail);
+      }
+      if (onboardingData?.businessId) {
+        setBusinessId(onboardingData.businessId);
+      }
+    })();
   }, []);
 
   useEffect(() => {

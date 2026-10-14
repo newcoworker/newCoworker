@@ -88,7 +88,9 @@ export function PushSetupCard({
     // already overtaken.
     const onSubscribed = () => void refresh();
     window.addEventListener(PUSH_SUBSCRIBED_EVENT, onSubscribed);
-    void refresh();
+    void (async () => {
+      await refresh();
+    })();
     void fetch("/api/push/vapid-key")
       .then((r) => (r.ok ? r.json() : null))
       .then((j) => {

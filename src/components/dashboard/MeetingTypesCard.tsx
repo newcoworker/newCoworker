@@ -117,7 +117,9 @@ export function MeetingTypesCard({
   }, [api, t]);
 
   useEffect(() => {
-    void load();
+    void (async () => {
+      await load();
+    })();
   }, [load, refreshKey]);
 
   /** One write, answering the list it produced (null when it was refused). */
@@ -156,11 +158,14 @@ export function MeetingTypesCard({
   // the latest acknowledged list: two blur saves in flight must compose
   // rather than clobber each other.
   const typesRef = useRef<MeetingTypeRow[] | null>(null);
-  typesRef.current = types;
   const pendingRef = useRef<Record<string, IntakeQuestion[]>>({});
   const inheritedRef = useRef<IntakeQuestion[]>(inheritedQuestions);
-  inheritedRef.current = inheritedQuestions;
   const queueRef = useRef<Promise<void>>(Promise.resolve());
+  // Read from blur handlers, not during render. Keep them current after commit.
+  useEffect(() => {
+    typesRef.current = types;
+    inheritedRef.current = inheritedQuestions;
+  });
   const patchQuestionsFor = useCallback(
     (id: string) => (mutate: (questions: IntakeQuestion[]) => IntakeQuestion[]) => {
       queueRef.current = queueRef.current.then(async () => {

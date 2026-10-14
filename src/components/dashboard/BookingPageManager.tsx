@@ -108,7 +108,9 @@ export function BookingPageManager({ businessId }: { businessId: string }) {
   }, [api]);
 
   useEffect(() => {
-    void load();
+    void (async () => {
+      await load();
+    })();
   }, [load]);
 
   const patch = useCallback(

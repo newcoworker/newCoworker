@@ -47,7 +47,11 @@ export function GoogleChatIntegrationCard({
   const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
-    setConnection(initialConnection);
+    const next = initialConnection;
+    void (async () => {
+      await Promise.resolve();
+      setConnection(next);
+    })();
   }, [initialConnection]);
 
   const call = useCallback(async (init: RequestInit & { method: string }, query = "") => {

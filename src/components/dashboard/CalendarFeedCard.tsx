@@ -36,11 +36,14 @@ export function CalendarFeedCard({ businessId }: { businessId: string }) {
     let cancelled = false;
     // Reset before fetching: a multi-business owner switching businesses
     // must never be shown (and copy, or rotate) the PREVIOUS business's
-    // link while the new one loads.
-    setFeedUrl(null);
-    setError(false);
-    setActionError(false);
-    (async () => {
+    // link while the new one loads. The reset waits one microtask so the
+    // effect itself does not set state synchronously.
+    void (async () => {
+      await Promise.resolve();
+      if (cancelled) return;
+      setFeedUrl(null);
+      setError(false);
+      setActionError(false);
       try {
         const res = await fetch(
           `/api/dashboard/calendar-feed?businessId=${encodeURIComponent(businessId)}`

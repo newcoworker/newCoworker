@@ -397,10 +397,15 @@ export function AiFlowRunsManager({
     const run = runs.find((r) => r.id === deepLinkedRun);
     if (!run) return;
     handledDeepLink.current = deepLinkedRun;
+    const flowId = run.flow_id;
+    const runId = deepLinkedRun;
     // Open the containing flow group (so the run renders) AND the run's detail.
-    setExpandedGroups((prev) => new Set(prev).add(run.flow_id));
-    setExpandedRuns((prev) => new Set(prev).add(deepLinkedRun));
-    void loadSteps(deepLinkedRun);
+    void (async () => {
+      await Promise.resolve();
+      setExpandedGroups((prev) => new Set(prev).add(flowId));
+      setExpandedRuns((prev) => new Set(prev).add(runId));
+      await loadSteps(runId);
+    })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [deepLinkedRun, runs]);
 

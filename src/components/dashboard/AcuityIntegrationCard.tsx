@@ -94,8 +94,10 @@ export function AcuityIntegrationCard({ businessId, initialConnection }: Props) 
 
   useEffect(() => {
     let cancelled = false;
-    setCatalogLoading(connection !== null);
-    (async () => {
+    void (async () => {
+      await Promise.resolve();
+      if (cancelled) return;
+      setCatalogLoading(connection !== null);
       try {
         const res = await fetch(
           `/api/integrations/acuity?businessId=${businessId}${connection ? "&catalog=1" : ""}`

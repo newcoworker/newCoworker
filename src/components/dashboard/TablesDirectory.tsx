@@ -136,7 +136,9 @@ export function TablesDirectory({ businessId, canManage }: Props) {
   }, [businessId, t]);
 
   useEffect(() => {
-    void load();
+    void (async () => {
+      await load();
+    })();
   }, [load]);
 
   const restore = async (tableId: string) => {
