@@ -22,6 +22,7 @@ import { buildCustomTablesDigestMd } from "@/lib/custom-tables/core";
 import { countRowsByTable, listCustomTables } from "@/lib/custom-tables/db";
 import { getBusinessConfig } from "@/lib/db/configs";
 import { getTelnyxVoiceRouteForBusiness } from "@/lib/db/telnyx-routes";
+import { formatConnectedMailboxes, listCoworkerMailSenders } from "@/lib/email/coworker-send";
 import {
   resolveCalendarConnection,
   resolveEmailConnection
@@ -50,6 +51,12 @@ export type ContextBlockDeps = {
   /** Injectable resolvers/reads (tests). */
   resolveCalendar?: typeof resolveCalendarConnection;
   resolveEmail?: typeof resolveEmailConnection;
+  /**
+   * Every connected mailbox. Production lists them. Tests that only inject
+   * `resolveEmail` keep the single-mailbox label those replays were written
+   * against.
+   */
+  listMailSenders?: (businessId: string) => Promise<{ email: string }[]>;
   fetchConfig?: typeof getBusinessConfig;
   /** The business DID customers call. Null when the account has no voice route. */
   fetchCoworkerDid?: (businessId: string) => Promise<{ to_e164: string } | null>;
@@ -68,6 +75,34 @@ function coworkerPhoneLine(did: string | null, lookupFailed: boolean): string {
   );
 }
 
+/**
+ * Email half of the integrations line.
+ *
+ * A caller that passes `listMailSenders` (production, via the default) names
+ * every connected mailbox. A caller that only injects `resolveEmail` keeps
+ * the single-provider label, so older replays stay on the text they assert.
+ *
+ * An empty address list is not the same as "nothing connected". Legacy
+ * connections can send with no email in their metadata, and
+ * `sendFromOwnerMailbox` still uses `resolveEmail` for those. Fall back to
+ * that check before saying "not connected". A throw from the list is left
+ * to the caller: the whole line is omitted rather than asserted false.
+ */
+async function mailboxLabel(
+  businessId: string,
+  listMailSenders: ((businessId: string) => Promise<{ email: string }[]>) | null,
+  resolveEmail: typeof resolveEmailConnection
+): Promise<string> {
+  if (listMailSenders) {
+    const senders = await listMailSenders(businessId);
+    const listed = formatConnectedMailboxes(senders.map((sender) => sender.email));
+    if (listed !== "not connected") return listed;
+  }
+  const email = await resolveEmail(businessId);
+  if (!email) return "not connected";
+  return email.provider === "google" ? "Google mailbox connected" : "Microsoft mailbox connected";
+}
+
 /** Per-turn "what is actually connected" system line. Null on failure. */
 export async function buildIntegrationsStatusLine(
   businessId: string,
@@ -78,11 +113,13 @@ export async function buildIntegrationsStatusLine(
   /* c8 ignore next -- production default; tests inject */
   const resolveEmail = deps.resolveEmail ?? resolveEmailConnection;
   /* c8 ignore next -- production default; tests inject */
+  const listMailSenders = deps.listMailSenders ?? (deps.resolveEmail ? null : listCoworkerMailSenders);
+  /* c8 ignore next -- production default; tests inject */
   const fetchCoworkerDid = deps.fetchCoworkerDid ?? getTelnyxVoiceRouteForBusiness;
   try {
-    const [calendar, email, didResult] = await Promise.all([
+    const [calendar, emailLabel, didResult] = await Promise.all([
       resolveCalendar(businessId),
-      resolveEmail(businessId),
+      mailboxLabel(businessId, listMailSenders, resolveEmail),
       fetchCoworkerDid(businessId)
         .then((route) => ({ did: route?.to_e164 ?? null, lookupFailed: false }))
         .catch((err: unknown) => {
@@ -95,11 +132,6 @@ export async function buildIntegrationsStatusLine(
     ]);
     const calendarLabel = calendar
       ? CALENDAR_PROVIDER_LABELS[calendar.provider] ?? calendar.provider
-      : "not connected";
-    const emailLabel = email
-      ? email.provider === "google"
-        ? "Google mailbox connected"
-        : "Microsoft mailbox connected"
       : "not connected";
     return (
       "CONNECTED INTEGRATIONS (ground truth for THIS turn, answer connection questions from this line, never guess or ask the owner for API details):\n" +

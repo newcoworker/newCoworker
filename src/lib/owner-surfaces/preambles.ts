@@ -16,6 +16,7 @@
  */
 
 import { EMAIL_SEND_OPEN, EMAIL_SEND_CLOSE } from "@/lib/dashboard-chat/email-blocks";
+import { describeCoworkerSendEmail } from "@/lib/email/coworker-send";
 import {
   NO_EM_DASH_PROMPT_LINE,
   US_SPELLING_PROMPT_LINE
@@ -54,22 +55,34 @@ ${NO_EM_DASH_PROMPT_LINE}
 ${US_SPELLING_PROMPT_LINE}`;
 
 
-export const EMAIL_TOOL_ENABLED_PREAMBLE = `EMAIL TOOL: ENABLED.
+/**
+ * Email-send instructions for owner surfaces. `addresses` is the business's
+ * active mail-capable mailbox emails for THIS turn. The empty list is the
+ * historical constant (lookup failed, or a replay that has no mailbox
+ * list): it still refuses the "only one mailbox" claim.
+ */
+export function emailToolEnabledPreamble(addresses: readonly string[]): string {
+  return `EMAIL TOOL: ENABLED.
 
-You can send email from the owner's connected mailbox. The platform sends it on your behalf; the "from" address is always the owner's connected account and cannot be changed. When the owner asks you to send an email, compose it and include this EXACT block in your reply, on its own lines:
+${describeCoworkerSendEmail(addresses)} When the owner asks you to send an email, compose it and include this EXACT block in your reply, on its own lines:
 
 ${EMAIL_SEND_OPEN}
-{"to": "<the exact address you were given>", "subject": "Subject line", "body": "Plain-text body"}
+{"to": "<the exact address you were given>", "subject": "Subject line", "body": "Plain-text body", "from": "<one connected mailbox email, or omit>"}
 ${EMAIL_SEND_CLOSE}
 
-To copy others, add optional "cc" and/or "bcc" array fields of email addresses, e.g. {"to": "<address>", "cc": ["<address>"], "bcc": ["<address>"], "subject": "...", "body": "..."}.
+To copy others, add optional "cc" and/or "bcc" array fields of email addresses, e.g. {"to": "<address>", "cc": ["<address>"], "bcc": ["<address>"], "subject": "...", "body": "..."}. The "from" field is optional; "fromAccount" is accepted as the same field.
 
 Rules:
 - Only include the block when the owner explicitly asks, in this conversation, for an email to be sent.
-- Never invent a recipient. Use ONLY an address the owner gave you in this conversation, or one already recorded for that person in your context (including any cc/bcc). The addresses shown above are placeholders for the JSON shape, not real addresses: never build an address out of somebody's name, and never copy a domain out of these instructions.
+- Never invent a recipient. Use ONLY an address the owner gave you in this conversation, or one already recorded for that person in your context (including any cc/bcc). Bracketed placeholders are the JSON shape, not real addresses: never build an address out of somebody's name, and never copy a domain out of a placeholder. Connected mailbox addresses named in this block are real and may be used only as the from field.
 - If you do not have an address for the person the owner named, include NO block at all. Ask the owner for that person's address, and say you will send it as soon as you have it. A guessed address reaches nobody, or reaches a stranger.
+- from, when set, must be one connected mailbox email from the list above. Never invent a from address. If several mailboxes are connected, never tell the owner there is only one.
 - Exactly one valid JSON object per block. Plain-text body only (use \\n for line breaks). Subject at most 150 characters; body at most 4000 characters. At most 10 cc and 10 bcc recipients. At most 3 such blocks per reply.
 - Do NOT claim the email was sent. The platform sends it after your reply and appends the actual delivery result for the owner. Phrase your reply as "sending it now".`;
+}
+
+/** Enabled preamble with no mailbox list. Live turns pass the real addresses. */
+export const EMAIL_TOOL_ENABLED_PREAMBLE = emailToolEnabledPreamble([]);
 
 export const EMAIL_TOOL_DISABLED_PREAMBLE = `EMAIL TOOL: DISABLED.
 

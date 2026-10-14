@@ -5,7 +5,7 @@ import {
   voiceToolResponse,
   voiceToolValidationError
 } from "@/lib/voice-tools/common";
-import { sendFromOwnerMailbox } from "@/lib/email/owner-mailbox";
+import { sendCoworkerEmail } from "@/lib/email/coworker-send";
 import { normalizeRecipients } from "@/lib/email/recipients";
 import { isAgentToolEnabled } from "@/lib/db/agent-tool-settings";
 import { recordOutboundAssistantEmail } from "@/lib/db/email-log";
@@ -32,7 +32,10 @@ const argsSchema = z.object({
   subject: z.string().min(1).max(150),
   bodyText: z.string().min(1).max(4000),
   cc: recipientList,
-  bcc: recipientList
+  bcc: recipientList,
+  // Not z.string().email(): an unknown mailbox comes back as unknown_from_account
+  // naming the real list, which the model can correct on the next turn.
+  fromAccount: z.string().trim().max(320).optional()
 });
 
 export async function POST(request: Request) {
@@ -62,12 +65,13 @@ export async function POST(request: Request) {
       return voiceToolResponse({ ok: false, detail: "tool_disabled" });
     }
 
-    const result = await sendFromOwnerMailbox(envelope.businessId, {
+    const result = await sendCoworkerEmail(envelope.businessId, {
       toEmail: args.toEmail,
       subject: args.subject,
       bodyText: args.bodyText,
       ccEmails,
-      bccEmails
+      bccEmails,
+      ...(args.fromAccount ? { fromAccount: args.fromAccount } : {})
     });
     if (!result.ok) {
       return voiceToolResponse({ ok: false, detail: result.detail });
@@ -85,7 +89,7 @@ export async function POST(request: Request) {
     });
     return voiceToolResponse({
       ok: true,
-      data: { messageId: result.messageId, provider: result.provider }
+      data: { messageId: result.messageId, provider: result.provider, fromEmail: result.fromEmail }
     });
   } catch (err) {
     logger.warn("voice-tools/email failed", {

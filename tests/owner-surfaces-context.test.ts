@@ -44,6 +44,10 @@ function deps(overrides: OwnerSurfaceContextDeps = {}): OwnerSurfaceContextDeps 
     buildContextBlock: vi.fn(async () => "CONTEXT") as never,
     buildBookingLink: vi.fn(async () => "BOOKING") as never,
     buildBridge: vi.fn(() => ({ declarations: [] })) as never,
+    fetchMailSenders: vi.fn(async () => [
+      { email: "a@b.co", provider: "google" as const, providerConfigKey: "google", connectionId: "g" },
+      { email: "c@d.co", provider: "microsoft" as const, providerConfigKey: "outlook", connectionId: "o" }
+    ]) as never,
     ...overrides
   };
 }
@@ -69,6 +73,7 @@ describe("loadOwnerSurfaceContext", () => {
     expect(ctx.integrationsLine).toBe("INTEGRATIONS");
     expect(ctx.businessContextBlock).toBe("CONTEXT");
     expect(ctx.bookingLinkLine).toBe("BOOKING");
+    expect(ctx.mailFromAddresses).toEqual(["a@b.co", "c@d.co"]);
     expect(ctx.timezone).toBe("America/Toronto");
   });
 
@@ -147,6 +152,20 @@ describe("loadOwnerSurfaceContext", () => {
       })
     );
     expect(ctx.overCap).toBe(false);
+  });
+
+  it("drops the mailbox list when the lookup fails", async () => {
+    const ctx = await loadOwnerSurfaceContext(
+      BIZ,
+      ownerTurnSurface("whatsapp"),
+      OWNER,
+      deps({
+        fetchMailSenders: (async () => {
+          throw new Error("mailboxes down");
+        }) as never
+      })
+    );
+    expect(ctx.mailFromAddresses).toEqual([]);
   });
 
   it("projects the settings into the gate shape", async () => {

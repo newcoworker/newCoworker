@@ -23,6 +23,7 @@ import {
 } from "@/lib/dashboard-chat/context-blocks";
 import { buildMcpBridgeExtraTools } from "@/lib/dashboard-chat/mcp-bridge";
 import { bookingLinkPromptLine } from "@/lib/booking-page/prompt-line";
+import { listCoworkerMailSenders } from "@/lib/email/coworker-send";
 import type { PlanTier } from "@/lib/plans/tier";
 import type { OwnerSurfaceToolStates } from "./gates";
 import type { SurfaceSpeaker } from "./speaker";
@@ -65,6 +66,8 @@ export type OwnerSurfaceContext = {
   ownerEmail: string | null;
   knowledgeToolEnabled: boolean;
   emailToolEnabled: boolean;
+  /** Connected mailbox emails the email tool may send from this turn. */
+  mailFromAddresses: string[];
   toolStates: OwnerSurfaceToolStates;
   whatsappConnected: boolean;
   integrationsLine: string | null;
@@ -84,6 +87,8 @@ export type OwnerSurfaceContextDeps = {
   buildContextBlock?: typeof buildBusinessContextBlock;
   buildBookingLink?: typeof bookingLinkPromptLine;
   buildBridge?: typeof buildMcpBridgeExtraTools;
+  /** Connected mailbox emails. Tests inject; production lists mail-capable rows. */
+  fetchMailSenders?: typeof listCoworkerMailSenders;
 };
 
 export type BusinessMetaRow = {
@@ -150,11 +155,12 @@ export async function loadOwnerSurfaceContext(
   const buildContextBlock = deps.buildContextBlock ?? buildBusinessContextBlock;
   const buildBookingLink = deps.buildBookingLink ?? bookingLinkPromptLine;
   const buildBridge = deps.buildBridge ?? buildMcpBridgeExtraTools;
+  const fetchMailSenders = deps.fetchMailSenders ?? listCoworkerMailSenders;
   /* c8 ignore stop */
 
   const meta = opts.meta ?? (await fetchMeta(businessId));
 
-  const [states, integrationsLine, businessContextBlock, bookingLinkLine, connection, spend] =
+  const [states, integrationsLine, businessContextBlock, bookingLinkLine, connection, spend, mailSenders] =
     await Promise.all([
       fetchToolStates(businessId, surface.toolGateAgentKey, OWNER_SURFACE_SETTING_KEYS),
       buildIntegrations(businessId),
@@ -162,7 +168,10 @@ export async function loadOwnerSurfaceContext(
       buildBookingLink(businessId),
       fetchWhatsAppConnection(businessId).catch(() => null),
       // The read fails OPEN: quality over fuse on a transient blip.
-      fetchSpend(businessId, undefined, meta.tier).catch(() => null)
+      fetchSpend(businessId, undefined, meta.tier).catch(() => null),
+      // A mailbox-list failure must not take down the turn. Empty means the
+      // preamble forbids the "only one mailbox" claim without naming any.
+      fetchMailSenders(businessId).catch(() => [])
     ]);
 
   // MCP-bridge tools are OWNER-only, the same double gate the other
@@ -196,6 +205,7 @@ export async function loadOwnerSurfaceContext(
     ownerEmail: meta.ownerEmail,
     knowledgeToolEnabled: states.business_knowledge_lookup,
     emailToolEnabled: states.send_email,
+    mailFromAddresses: mailSenders.map((sender) => sender.email),
     toolStates: {
       send_sms: states.send_sms,
       send_whatsapp: states.send_whatsapp,

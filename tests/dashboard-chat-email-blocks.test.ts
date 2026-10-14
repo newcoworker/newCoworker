@@ -7,7 +7,14 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/lib/db/agent-tool-settings", () => ({ isAgentToolEnabled: vi.fn() }));
-vi.mock("@/lib/email/owner-mailbox", () => ({ sendFromOwnerMailbox: vi.fn() }));
+vi.mock("@/lib/email/owner-mailbox", () => ({
+  sendFromOwnerMailbox: vi.fn(),
+  sendFromMailboxConnection: vi.fn()
+}));
+vi.mock("@/lib/voice-tools/connections", () => ({
+  listMailCapableConnections: vi.fn(async () => []),
+  providerFromKey: (key: string) => (key === "outlook" ? "microsoft" : "google")
+}));
 vi.mock("@/lib/db/email-log", () => ({ recordOutboundAssistantEmail: vi.fn() }));
 vi.mock("@/lib/email-coworker/threads", () => ({ rememberSentThread: vi.fn() }));
 
@@ -25,12 +32,14 @@ import {
   fulfillOwnerEmailBlocks
 } from "@/lib/dashboard-chat/email-blocks";
 import { isAgentToolEnabled } from "@/lib/db/agent-tool-settings";
-import { sendFromOwnerMailbox } from "@/lib/email/owner-mailbox";
+import { sendFromMailboxConnection, sendFromOwnerMailbox } from "@/lib/email/owner-mailbox";
+import { listMailCapableConnections } from "@/lib/voice-tools/connections";
 import { recordOutboundAssistantEmail } from "@/lib/db/email-log";
 import { rememberSentThread } from "@/lib/email-coworker/threads";
 
 const mockToolEnabled = vi.mocked(isAgentToolEnabled);
 const mockSend = vi.mocked(sendFromOwnerMailbox);
+const mockSendFrom = vi.mocked(sendFromMailboxConnection);
 const mockRecord = vi.mocked(recordOutboundAssistantEmail);
 const mockRemember = vi.mocked(rememberSentThread);
 
@@ -59,6 +68,21 @@ describe("extractEmailSendRequests", () => {
     expect(out.cleanedContent).not.toContain(EMAIL_SEND_OPEN);
     expect(out.cleanedContent).toContain("Sending now.");
     expect(out.invalidCount).toBe(0);
+  });
+
+  it("keeps from and fromAccount as the sender choice, and drops a blank one", () => {
+    const named = extractEmailSendRequests(
+      block('{"to": "a@b.co", "subject": "s", "body": "b", "from": "Quinn@Biz.com"}')
+    );
+    expect(named.requests[0]?.fromAccount).toBe("quinn@biz.com");
+    const alias = extractEmailSendRequests(
+      block('{"to": "a@b.co", "subject": "s", "body": "b", "fromAccount": "Other@Biz.com"}')
+    );
+    expect(alias.requests[0]?.fromAccount).toBe("other@biz.com");
+    const blank = extractEmailSendRequests(
+      block('{"to": "a@b.co", "subject": "s", "body": "b", "from": "  "}')
+    );
+    expect(blank.requests[0]).not.toHaveProperty("fromAccount");
   });
 
   it("accepts the adapter alias field names (toEmail/bodyText)", () => {
@@ -135,6 +159,26 @@ describe("describeEmailOutcome / appendEmailResults", () => {
     expect(describeEmailOutcome({ ok: false, to: "a@b.co", subject: "" })).toContain(
       "unknown error"
     );
+    expect(describeEmailOutcome({ ok: true, to: "a@b.co", subject: "Hi", fromEmail: "quinn@biz.com" })).toBe(
+      'Email to a@b.co ("Hi"): sent from quinn@biz.com.'
+    );
+    expect(describeEmailOutcome({ ok: true, to: "a@b.co", subject: "Hi", fromEmail: "  " })).toContain(
+      "sent from your connected mailbox"
+    );
+    expect(
+      describeEmailOutcome({ ok: false, to: "a@b.co", subject: "Hi", detail: "unknown_from_account:none" })
+    ).toContain("no mailbox is connected");
+    expect(
+      describeEmailOutcome({ ok: false, to: "a@b.co", subject: "Hi", detail: "unknown_from_account:" })
+    ).toContain("no mailbox is connected");
+    expect(
+      describeEmailOutcome({
+        ok: false,
+        to: "a@b.co",
+        subject: "Hi",
+        detail: "unknown_from_account:a@b.co, c@d.co"
+      })
+    ).toContain("a@b.co, c@d.co");
   });
 
   it("appends result lines after a divider (or standalone on an empty reply)", () => {
@@ -277,7 +321,7 @@ describe("fulfillOwnerEmailBlocks", () => {
     );
     expect(out.sentCount).toBe(1);
     expect(out.content).not.toContain(EMAIL_SEND_OPEN);
-    expect(out.content).toContain("sent from your connected mailbox");
+    expect(out.content).toContain("sent from owner@biz.com");
     // Claims the conversation so the email coworker may answer replies on
     // it later; this is the ONLY way a thread becomes eligible.
     expect(mockRemember).toHaveBeenCalledWith(
@@ -334,6 +378,51 @@ describe("fulfillOwnerEmailBlocks", () => {
     expect(mockRecord).not.toHaveBeenCalled();
     expect(out.failedCount).toBe(1);
     expect(out.content).toContain("no email account is connected");
+  });
+
+  it("sends from the named mailbox and refuses one that is not connected", async () => {
+    vi.mocked(listMailCapableConnections).mockResolvedValueOnce([
+      {
+        provider_config_key: "gmail",
+        connection_id: "cx-quinn",
+        metadata: { provider_account_email: "bafitnessmarketing@gmail.com" }
+      }
+    ] as never);
+    mockSendFrom.mockResolvedValue({
+      ok: true,
+      provider: "google",
+      messageId: "m-q",
+      threadId: null,
+      fromEmail: "bafitnessmarketing@gmail.com"
+    });
+    const named = await fulfillOwnerEmailBlocks({
+      businessId: BIZ,
+      content: block(
+        '{"to": "a@b.co", "subject": "s", "body": "b", "from": "BAFitnessMarketing@gmail.com"}'
+      ),
+      source: "dashboard_chat"
+    });
+    expect(mockSend).not.toHaveBeenCalled();
+    expect(mockSendFrom).toHaveBeenCalledWith(
+      BIZ,
+      {
+        provider: "google",
+        providerConfigKey: "gmail",
+        connectionId: "cx-quinn"
+      },
+      expect.objectContaining({ fromAccount: "bafitnessmarketing@gmail.com" })
+    );
+    expect(named.content).toContain("sent from bafitnessmarketing@gmail.com");
+    expect(mockRecord).toHaveBeenCalledTimes(1);
+
+    vi.mocked(listMailCapableConnections).mockResolvedValueOnce([]);
+    const refused = await fulfillOwnerEmailBlocks({
+      businessId: BIZ,
+      content: block('{"to": "a@b.co", "subject": "s", "body": "b", "fromAccount": "nobody@example.com"}'),
+      source: "dashboard_chat"
+    });
+    expect(refused.content).toContain("no mailbox is connected");
+    expect(mockRecord).toHaveBeenCalledTimes(1);
   });
 
   it("leaves a block-free reply untouched (no toggle read, no send)", async () => {

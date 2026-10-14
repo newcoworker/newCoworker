@@ -60,7 +60,7 @@ import { getTelnyxMessagingForBusiness, sendTelnyxSms } from "@/lib/telnyx/messa
 import { checkSmsOptOut } from "@/lib/sms/opt-outs";
 import { deliverWhatsApp } from "@/lib/whatsapp/deliver";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
-import { sendFromOwnerMailbox } from "@/lib/email/owner-mailbox";
+import { sendCoworkerEmail } from "@/lib/email/coworker-send";
 import { normalizeRecipients } from "@/lib/email/recipients";
 import { recordOutboundAssistantEmail } from "@/lib/db/email-log";
 import { lookupBusinessKnowledge } from "@/lib/knowledge-tools/handlers";
@@ -188,7 +188,10 @@ const sendEmailArgsSchema = z.object({
   subject: z.string().min(1).max(150),
   bodyText: z.string().min(1).max(4000),
   cc: z.union([z.string(), z.array(z.string())]).optional(),
-  bcc: z.union([z.string(), z.array(z.string())]).optional()
+  bcc: z.union([z.string(), z.array(z.string())]).optional(),
+  // Not z.string().email(): a bad choice must come back as unknown_from_account
+  // with the real list, not a generic invalid_args the model cannot correct.
+  fromAccount: z.string().trim().max(320).optional()
 });
 const knowledgeArgsSchema = z.object({ question: z.string().min(1).max(500) });
 const captureLeadArgsSchema = z.object({
@@ -876,12 +879,13 @@ async function dispatch(businessId: string, name: string, args: unknown): Promis
       }
       const ccEmails = normalizeRecipients(parsed.data.cc);
       const bccEmails = normalizeRecipients(parsed.data.bcc);
-      const result = await sendFromOwnerMailbox(businessId, {
+      const result = await sendCoworkerEmail(businessId, {
         toEmail: parsed.data.toEmail,
         subject: parsed.data.subject,
         bodyText: parsed.data.bodyText,
         ccEmails,
-        bccEmails
+        bccEmails,
+        ...(parsed.data.fromAccount ? { fromAccount: parsed.data.fromAccount } : {})
       });
       if (!result.ok) {
         return { ok: false, detail: result.detail };
@@ -897,7 +901,10 @@ async function dispatch(businessId: string, name: string, args: unknown): Promis
         ccEmails,
         bccEmails
       });
-      return { ok: true, data: { messageId: result.messageId, provider: result.provider } };
+      return {
+        ok: true,
+        data: { messageId: result.messageId, provider: result.provider, fromEmail: result.fromEmail }
+      };
     }
     case "generate_image": {
       // Two surfaces, one base key: the dashboard twin returns an inline

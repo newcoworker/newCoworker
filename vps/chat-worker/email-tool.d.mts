@@ -16,12 +16,14 @@ export interface EmailSendRequest {
   body: string;
   cc?: string[];
   bcc?: string[];
+  fromAccount?: string;
 }
 
 export interface EmailSendOutcome {
   ok: boolean;
   to: string;
   subject: string;
+  fromEmail?: string;
   detail?: string;
   error?: string;
 }
@@ -36,6 +38,7 @@ export function describeEmailOutcome(result: {
   ok: boolean;
   to: string;
   subject?: string;
+  fromEmail?: string;
   detail?: string;
 }): string;
 

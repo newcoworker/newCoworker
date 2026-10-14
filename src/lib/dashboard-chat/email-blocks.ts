@@ -19,7 +19,7 @@
  */
 
 import { isAgentToolEnabled } from "@/lib/db/agent-tool-settings";
-import { sendFromOwnerMailbox } from "@/lib/email/owner-mailbox";
+import { sendCoworkerEmail } from "@/lib/email/coworker-send";
 import { recordOutboundAssistantEmail } from "@/lib/db/email-log";
 import { rememberSentThread } from "@/lib/email-coworker/threads";
 
@@ -41,12 +41,16 @@ export type EmailSendRequest = {
   body: string;
   cc: string[];
   bcc: string[];
+  /** Connected mailbox email. Absent means the default mailbox. */
+  fromAccount?: string;
 };
 
 export type EmailSendOutcome = {
   ok: boolean;
   to: string;
   subject: string;
+  /** Mailbox the send actually left from, when the sender reported one. */
+  fromEmail?: string | null;
   /** Machine detail on failure (tool_disabled, email_not_connected, …). */
   detail?: string;
 };
@@ -101,12 +105,20 @@ function parseEmailRequest(inner: string): EmailSendRequest | null {
   if (subject.length < 1 || subject.length > SUBJECT_MAX_CHARS) return null;
   const bodyTrimmed = body.trim();
   if (bodyTrimmed.length < 1 || bodyTrimmed.length > BODY_MAX_CHARS) return null;
+  const rawFrom =
+    typeof rec.from === "string"
+      ? rec.from
+      : typeof rec.fromAccount === "string"
+        ? rec.fromAccount
+        : "";
+  const fromAccount = rawFrom.trim().toLowerCase();
   return {
     to: toTrimmed,
     subject,
     body: bodyTrimmed,
     cc: parseRecipients(rec.cc),
-    bcc: parseRecipients(rec.bcc)
+    bcc: parseRecipients(rec.bcc),
+    ...(fromAccount ? { fromAccount } : {})
   };
 }
 
@@ -169,7 +181,16 @@ export function extractEmailSendRequests(content: string): {
 export function describeEmailOutcome(result: EmailSendOutcome): string {
   const target = `Email to ${result.to}${result.subject ? ` ("${result.subject}")` : ""}`;
   if (result.ok) {
+    const from = typeof result.fromEmail === "string" ? result.fromEmail.trim() : "";
+    if (from) return `${target}: sent from ${from}.`;
     return `${target}: sent from your connected mailbox.`;
+  }
+  if (typeof result.detail === "string" && result.detail.startsWith("unknown_from_account:")) {
+    const listed = result.detail.slice("unknown_from_account:".length).trim();
+    if (!listed || listed === "none") {
+      return `${target}: NOT sent, that mailbox is not connected, and no mailbox is connected.`;
+    }
+    return `${target}: NOT sent, that mailbox is not one of the connected mailboxes (${listed}).`;
   }
   switch (result.detail) {
     case "tool_disabled":
@@ -204,7 +225,9 @@ export function appendEmailResults(cleanedContent: string, results: EmailSendOut
 export async function fulfillEmailBlocks(args: {
   content: string;
   /** Executes one send; resolves to the outcome (never throws). */
-  send: (request: EmailSendRequest) => Promise<{ ok: boolean; detail?: string }>;
+  send: (
+    request: EmailSendRequest
+  ) => Promise<{ ok: boolean; detail?: string; fromEmail?: string | null }>;
 }): Promise<{ content: string; sentCount: number; failedCount: number }> {
   const { cleanedContent, requests, invalidCount } = extractEmailSendRequests(args.content);
   if (requests.length === 0 && invalidCount === 0) {
@@ -221,7 +244,7 @@ export async function fulfillEmailBlocks(args: {
       results.push({ ok: false, to: request.to, subject: request.subject, detail: "too_many_emails" });
       continue;
     }
-    let outcome: { ok: boolean; detail?: string };
+    let outcome: { ok: boolean; detail?: string; fromEmail?: string | null };
     try {
       outcome = await args.send(request);
     } catch (err) {
@@ -231,6 +254,7 @@ export async function fulfillEmailBlocks(args: {
       ok: outcome.ok,
       to: request.to,
       subject: request.subject,
+      ...(outcome.fromEmail ? { fromEmail: outcome.fromEmail } : {}),
       ...(outcome.ok ? {} : { detail: outcome.detail ?? "send_failed" })
     });
   }
@@ -279,12 +303,13 @@ export async function fulfillOwnerEmailBlocks(args: {
         "send_email"
       );
       if (!enabled) return { ok: false, detail: "tool_disabled" };
-      const sent = await sendFromOwnerMailbox(args.businessId, {
+      const sent = await sendCoworkerEmail(args.businessId, {
         toEmail: req.to,
         subject: req.subject,
         bodyText: req.body,
         ccEmails: req.cc,
-        bccEmails: req.bcc
+        bccEmails: req.bcc,
+        ...(req.fromAccount ? { fromAccount: req.fromAccount } : {})
       });
       if (!sent.ok) return { ok: false, detail: sent.detail };
       await recordOutboundAssistantEmail({
@@ -314,7 +339,7 @@ export async function fulfillOwnerEmailBlocks(args: {
           sentMessageRef: null
         });
       }
-      return { ok: true };
+      return { ok: true, fromEmail: sent.fromEmail };
     }
   });
 }
