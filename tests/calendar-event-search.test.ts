@@ -645,7 +645,14 @@ describe("calendar list", () => {
             summary: "Visit",
             attendees: [{ displayName: "Mary-Ann Lee", email: "mary@example.com" }]
           }),
-          googleEvent({ id: "obrien", summary: "O'Brien consult", attendees: [] })
+          googleEvent({ id: "obrien", summary: "O'Brien consult", attendees: [] }),
+          googleEvent({ id: "cjk", summary: "李伟 consult", attendees: [] }),
+          googleEvent({
+            id: "jose",
+            summary: "Jose Garcia consult",
+            attendees: [{ displayName: "Иван Петров", email: "ivan@example.com" }]
+          }),
+          googleEvent({ id: "zoe", summary: "Zoë meeting", attendees: [] })
         ]
       }
     } as never);
@@ -667,6 +674,14 @@ describe("calendar list", () => {
       now: NOW
     });
     expect(tooMany.events).toEqual([]);
+    const cjk = await searchOneReadConnection(BIZ, connection(), { name: "李伟", now: NOW });
+    expect(cjk.events.map((event) => event.id)).toEqual(["cjk"]);
+    const jose = await searchOneReadConnection(BIZ, connection(), { name: "José", now: NOW });
+    expect(jose.events.map((event) => event.id)).toEqual(["jose"]);
+    const ivan = await searchOneReadConnection(BIZ, connection(), { name: "Иван", now: NOW });
+    expect(ivan.events.map((event) => event.id)).toEqual(["jose"]);
+    const zoe = await searchOneReadConnection(BIZ, connection(), { name: "Zoe", now: NOW });
+    expect(zoe.events.map((event) => event.id)).toEqual(["zoe"]);
   });
 
   it("reads every Google calendar, skips free-busy and deleted rows, and labels a nameless calendar by id", async () => {

@@ -1362,14 +1362,14 @@ WORKFLOW_JSON=$(jq -nc \
     },
     {
       name: "calendar_search_events",
-      description: "Find upcoming events for one person on every calendar this business reads, not only the primary calendar. Pass their email, phone, or name. Any one of those is enough. A name matches whole words in the event title or an attendee name. Each word must be at least 3 letters. A phone matches the title, description, or location. Other people on the event are left off the result. days defaults to the Book up to setting on Bookings, or 14 when that is not set, and cannot exceed that window or 60. Returns the title, start, end, and which calendar. If incomplete is true, a calendar could not be read, so an empty list is not proof the person is free.",
+      description: "Find upcoming events for one person on every calendar this business reads, not only the primary calendar. Pass their email, phone, or name. Any one of those is enough. A name matches whole words in the event title or an attendee name. A Latin name must be at least 3 letters, and a one-letter word is never enough. A phone matches the title, description, or location. Other people on the event are left off the result. days defaults to the Book up to setting on Bookings, or 14 when that is not set, and cannot exceed that window or 60. Returns the title, start, end, and which calendar. If incomplete is true, a calendar could not be read, so an empty list is not proof the person is free.",
       isWebhook: $toolsAreReal,
       parameters: {
         type: "object",
         properties: {
           email: { type: "string", description: "Attendee email to match exactly." },
           phone: { type: "string", description: "Phone number to match in the title, description, or location. Formatting is fine." },
-          name: { type: "string", description: "Name to match as whole words in the event title or attendee names. Spacing and capitalization do not matter. On a customer channel each word must be at least 3 letters." },
+          name: { type: "string", description: "Name to match as whole words in the event title or attendee names. Spacing, capitalization, and accents do not matter. On a customer channel a Latin name must be at least 3 letters." },
           days: { type: "number", description: "How many days ahead to search. Defaults to the Book up to setting, or 14 when that is not set. Cannot exceed that window or 60." }
         },
         required: []
@@ -1509,7 +1509,7 @@ WORKFLOW_JSON=$(jq -nc \
         properties: {
           email: { type: "string", description: "Attendee email to match exactly." },
           phone: { type: "string", description: "Phone number to match in the title, description, or location. Formatting is fine." },
-          name: { type: "string", description: "Name to match as whole words in the event title or attendee names. Spacing and capitalization do not matter. On a customer channel each word must be at least 3 letters." },
+          name: { type: "string", description: "Name to match as whole words in the event title or attendee names. Spacing, capitalization, and accents do not matter. On a customer channel a Latin name must be at least 3 letters." },
           days: { type: "number", description: "How many days ahead to search. Defaults to the Book up to setting, or 14 when that is not set. Cannot exceed that window or 60." }
         },
         required: []
@@ -2053,14 +2053,14 @@ WORKFLOW_JSON=$(jq -nc \
     },
     {
       name: "webchat_calendar_search_events",
-      description: "Find upcoming events for one website visitor on every calendar this business reads, not only the primary calendar. Pass their email, phone, or name. Any one of those is enough. A name matches whole words in the event title or an attendee name. Each word must be at least 3 letters. A phone matches the title, description, or location. Other people on the event are left off the result. days defaults to the Book up to setting on Bookings, or 14 when that is not set, and cannot exceed that window or 60. Returns the title, start, end, and which calendar. If incomplete is true, a calendar could not be read, so an empty list is not proof the person is free.",
+      description: "Find upcoming events for one website visitor on every calendar this business reads, not only the primary calendar. Pass their email, phone, or name. Any one of those is enough. A name matches whole words in the event title or an attendee name. A Latin name must be at least 3 letters, and a one-letter word is never enough. A phone matches the title, description, or location. Other people on the event are left off the result. days defaults to the Book up to setting on Bookings, or 14 when that is not set, and cannot exceed that window or 60. Returns the title, start, end, and which calendar. If incomplete is true, a calendar could not be read, so an empty list is not proof the person is free.",
       isWebhook: $toolsAreReal,
       parameters: {
         type: "object",
         properties: {
           email: { type: "string", description: "Attendee email to match exactly." },
           phone: { type: "string", description: "Phone number to match in the title, description, or location. Formatting is fine." },
-          name: { type: "string", description: "Name to match as whole words in the event title or attendee names. Spacing and capitalization do not matter. On a customer channel each word must be at least 3 letters." },
+          name: { type: "string", description: "Name to match as whole words in the event title or attendee names. Spacing, capitalization, and accents do not matter. On a customer channel a Latin name must be at least 3 letters." },
           days: { type: "number", description: "How many days ahead to search. Defaults to the Book up to setting, or 14 when that is not set. Cannot exceed that window or 60." }
         },
         required: []

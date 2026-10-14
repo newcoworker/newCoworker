@@ -738,5 +738,20 @@ describe("searchCalendarEventsTool", () => {
       BIZ,
       expect.objectContaining({ name: "li wei" })
     );
+
+    const cjk = await searchCalendarEventsTool(BIZ, { name: "李伟" }, { audience: "customer" });
+    expect(cjk.ok).toBe(true);
+    expect(searchWorkspaceCalendars).toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({ name: "李伟" })
+    );
+    const zoe = await searchCalendarEventsTool(BIZ, { name: "Zoë" }, { audience: "customer" });
+    expect(zoe.ok).toBe(true);
+    expect(searchWorkspaceCalendars).toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({ name: "zoe" })
+    );
+    const oneHan = await searchCalendarEventsTool(BIZ, { name: "李" }, { audience: "customer" });
+    expect(oneHan).toMatchObject({ ok: false, detail: "name_too_short" });
   });
 });

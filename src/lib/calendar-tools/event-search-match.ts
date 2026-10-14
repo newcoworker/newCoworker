@@ -27,19 +27,28 @@ export type CalendarMatchEvent = {
 
 type MatchParts = { email: string | null; name: string | null; phones: string[] };
 
-/** Trimmed, lowercased, internal whitespace collapsed to one space. */
+/**
+ * Trimmed, lowercased, internal whitespace collapsed to one space.
+ * Accents fold away (José and Jose match). Letters from other scripts stay.
+ */
 function foldName(value: string): string {
-  return value.trim().toLowerCase().replace(/\s+/g, " ");
+  return value
+    .normalize("NFKD")
+    .replace(/\p{M}/gu, "")
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, " ");
 }
 
 /**
- * Whole words of a name. Hyphens split ("Mary-Ann" is Mary and Ann).
- * Other punctuation is dropped ("O'Brien" is obrien).
+ * Whole words of a name. Hyphens split (Mary-Ann is Mary and Ann).
+ * Other punctuation is dropped (O'Brien is obrien). Unicode letters stay,
+ * so 李伟 is still 李伟.
  */
 function nameTokens(value: string): string[] {
   const folded = foldName(value)
     .replace(/[-/]+/g, " ")
-    .replace(/[^a-z0-9\s]/g, "")
+    .replace(/[^\p{L}\p{N}\s]/gu, "")
     .replace(/\s+/g, " ")
     .trim();
   if (!folded) return [];
@@ -72,15 +81,17 @@ const CUSTOMER_NAME_STOPWORDS = new Set([
 
 /**
  * Name a customer channel may search, or null. `tooShort` is true when
- * they passed something that is not a usable name: one letter, two
- * letters, or only a common word. The owner channel does not use this.
+ * they passed a one-letter word, a Latin name under 3 letters, or only a
+ * common English word. A two-character name in another script, such as
+ * 李伟, is a real name and is kept. The owner channel does not use this.
  */
 export function customerSearchName(raw: string): { name: string | null; tooShort: boolean } {
   const tokens = nameTokens(raw);
   if (tokens.length === 0) return { name: null, tooShort: false };
+  const latinOnly = tokens.every((token) => /^[a-z0-9]+$/.test(token));
   const tooShort =
     tokens.some((token) => token.length < 2) ||
-    tokens.join("").length < 3 ||
+    (latinOnly && tokens.join("").length < 3) ||
     tokens.every((token) => CUSTOMER_NAME_STOPWORDS.has(token));
   if (tooShort) return { name: null, tooShort: true };
   return { name: tokens.join(" "), tooShort: false };

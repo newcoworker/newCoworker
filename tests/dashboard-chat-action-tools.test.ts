@@ -930,7 +930,7 @@ describe("calendar_search_events", () => {
       name?: { description?: string };
       phone?: { description?: string };
     };
-    expect(props.name?.description).toMatch(/Spacing and capitalization/);
+    expect(props.name?.description).toMatch(/Spacing, capitalization, and accents/);
     expect(props.name?.description).toMatch(/whole words/);
     expect(props.phone?.description).toMatch(/Formatting is fine/);
     const res = await executeActionTool(
