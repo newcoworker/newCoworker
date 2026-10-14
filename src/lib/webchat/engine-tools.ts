@@ -104,12 +104,20 @@ export const WEBCHAT_TOOL_DECLARATIONS: GeminiFunctionDeclaration[] = [
   {
     name: "webchat_calendar_search_events",
     description:
-      "Find upcoming events for one website visitor on the calendars this business reads. Pass their email. A name alone is not searched on this channel, and other guests are left off the result. days defaults to the Book up to setting on Bookings, or 14 when that is not set, and cannot exceed that window or 60. Returns the title, start, end, and which calendar.",
+      "Find upcoming events for one website visitor on every calendar this business reads, not only the primary calendar. Pass their email, phone, or name. Any one of those is enough. A name matches the event title or an attendee name. A phone matches the title, description, or location. Other people on the event are left off the result. days defaults to the Book up to setting on Bookings, or 14 when that is not set, and cannot exceed that window or 60. Returns the title, start, end, and which calendar. If incomplete is true, a calendar could not be read, so an empty list is not proof the person is free.",
     parameters: {
       type: "object",
       properties: {
         email: { type: "string", description: "Attendee email to match exactly." },
-        name: { type: "string", description: "Not used on this channel. Pass an email." },
+        phone: {
+          type: "string",
+          description: "Phone number to match in the title, description, or location. Formatting is fine."
+        },
+        name: {
+          type: "string",
+          description:
+            "Name to match in the event title or attendee names. Spacing and capitalization do not matter."
+        },
         days: { type: "number", description: "How many days ahead to search. Defaults to the Book up to setting, or 14 when that is not set. Cannot exceed that window or 60." }
       },
       required: []
@@ -180,6 +188,7 @@ const captureLeadArgsSchema = z.object({
 });
 const searchEventsArgsSchema = z.object({
   email: z.string().max(320).optional(),
+  phone: z.string().max(40).optional(),
   name: z.string().max(200).optional(),
   days: z.number().int().min(1).max(60).optional()
 });

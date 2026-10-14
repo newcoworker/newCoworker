@@ -72,6 +72,7 @@ import {
   searchWorkspaceCalendars,
   WORKSPACE_ATTENDEE_SEARCH_DAYS,
   type CalendarEventHit,
+  type CalendarEventQuery,
   type CalendarEventSearch
 } from "@/lib/calendar-tools/event-search";
 import { calendlyEventUuid } from "@/lib/ai-flows/calendly-poll";
@@ -148,7 +149,7 @@ export type AttendeeBookingDeps = {
    */
   searchReadCalendars?: (
     businessId: string,
-    query: { email?: string | null; name?: string | null; days?: number }
+    query: Pick<CalendarEventQuery, "email" | "name" | "phone" | "days">
   ) => Promise<CalendarEventSearch>;
 };
 
@@ -517,9 +518,10 @@ function bookingFromWorkspaceHit(
 }
 
 /**
- * One Google, Microsoft, or CalDAV calendar. Email only: a phone number
- * is not on the event. A dead token or a failed read is `refused` when
- * nothing came back, so the caller can fail open.
+ * One Google, Microsoft, or CalDAV calendar. Email only on purpose: this
+ * duplicate guard looks 30 days out, which is not the Book up to window
+ * the search tool and the outreach guard use. A dead token or a failed
+ * read is `refused` when nothing came back, so the caller can fail open.
  */
 async function workspaceListUpcomingForAttendee(
   businessId: string,

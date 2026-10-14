@@ -43,7 +43,7 @@ import { readBookingSearchHorizonDays } from "@/lib/booking-page/search-horizon"
 import { listSchedulingCalendarChoices } from "@/lib/calendar-tools/scheduling-access";
 import { searchCalendarEventsTool } from "@/lib/calendar-tools/event-search-all";
 
-async function search(query: { email?: string; name?: string; days?: number }) {
+async function search(query: { email?: string; name?: string; phone?: string; days?: number }) {
   const result = await searchCalendarEventsTool(BIZ, query);
   expect(result.ok).toBe(true);
   return result.data as {
@@ -74,10 +74,22 @@ beforeEach(() => {
 });
 
 describe("searchCalendarEventsTool", () => {
-  it("requires an email or a name", async () => {
+  it("requires an email, a phone, or a name", async () => {
     const missing = await searchCalendarEventsTool(BIZ, {});
     expect(missing.ok).toBe(false);
-    expect(missing.detail).toBe("email_or_name_required");
+    expect(missing.detail).toBe("email_phone_or_name_required");
+    expect(missing.message).toMatch(/phone number/);
+
+    const customer = await searchCalendarEventsTool(BIZ, { name: "   " }, { audience: "customer" });
+    expect(customer).toMatchObject({
+      ok: false,
+      detail: "email_phone_or_name_required"
+    });
+    expect(customer.message).toMatch(/person you are helping/);
+
+    const unreadable = await searchCalendarEventsTool(BIZ, { phone: "nope" });
+    expect(unreadable).toMatchObject({ ok: false, detail: "phone_unreadable" });
+    expect(searchWorkspaceCalendars).not.toHaveBeenCalled();
   });
 
   it("returns workspace hits and a Cal.com booking for the same email", async () => {
@@ -271,7 +283,9 @@ describe("searchCalendarEventsTool", () => {
     } as never);
     await search({ name: "Lead" });
     expect(listCalUpcomingForAttendee).not.toHaveBeenCalled();
-    await search({ email: "not-an-email" });
+    const junk = await searchCalendarEventsTool(BIZ, { email: "not-an-email" });
+    expect(junk.ok).toBe(false);
+    expect(junk.detail).toBe("email_phone_or_name_required");
     expect(listCalUpcomingForAttendee).not.toHaveBeenCalled();
   });
 
@@ -524,15 +538,7 @@ describe("searchCalendarEventsTool", () => {
     expect(stringFailed.incomplete).toBe(true);
   });
 
-  it("on a customer channel returns only that person's row and refuses a name alone", async () => {
-    const refused = await searchCalendarEventsTool(
-      BIZ,
-      { name: "a" },
-      { audience: "customer" }
-    );
-    expect(refused).toMatchObject({ ok: false, detail: "email_required" });
-    expect(searchWorkspaceCalendars).not.toHaveBeenCalled();
-
+  it("on a customer channel accepts a name or a phone and hides other people", async () => {
     vi.mocked(searchWorkspaceCalendars).mockResolvedValue({
       events: [
         {
@@ -583,13 +589,13 @@ describe("searchCalendarEventsTool", () => {
     });
     const found = await searchCalendarEventsTool(
       BIZ,
-      { email: "lead@example.com", name: "a" },
+      { email: "lead@example.com", name: "Lead" },
       { audience: "customer" }
     );
     expect(found.ok).toBe(true);
     expect(searchWorkspaceCalendars).toHaveBeenCalledWith(
       BIZ,
-      expect.objectContaining({ email: "lead@example.com", name: null })
+      expect.objectContaining({ email: "lead@example.com", name: "Lead" })
     );
     expect(found.data).toMatchObject({
       events: [
@@ -607,6 +613,88 @@ describe("searchCalendarEventsTool", () => {
           title: "Odd",
           attendees: [{ name: "Lead", email: "lead@example.com" }],
           calendar: { provider: "custom", label: "custom", ref: "workspace:b" }
+        }
+      ]
+    });
+  });
+
+  it("returns a phone or title match and leaves other guests off", async () => {
+    vi.mocked(searchWorkspaceCalendars).mockResolvedValue({
+      events: [
+        {
+          id: "phone",
+          title: "Session (480) 555-0100",
+          start: "2026-10-16T17:00:00.000Z",
+          end: null,
+          allDay: false,
+          attendees: [
+            { name: "Owner", email: "owner@example.com" },
+            { name: null, email: "other@example.com" }
+          ],
+          calendar: { provider: "google", label: "Google: secret@example.com", ref: "workspace:a" }
+        },
+        {
+          id: "title",
+          title: "Jane Doe consult",
+          description: "",
+          location: "office",
+          start: "2026-10-16T18:00:00.000Z",
+          end: null,
+          allDay: false,
+          attendees: [
+            { name: "Jane Doe", email: null },
+            { name: null, email: "room@example.com" },
+            { name: "Owner", email: "owner@example.com" }
+          ],
+          calendar: { provider: "microsoft", label: "Outlook: secret", ref: "workspace:b" }
+        },
+        {
+          id: "nope",
+          title: "Staff meeting",
+          description: "no numbers",
+          location: "office",
+          start: "2026-10-16T19:00:00.000Z",
+          end: null,
+          allDay: false,
+          attendees: [{ name: "Owner", email: "owner@example.com" }],
+          calendar: { provider: "google", label: "Google", ref: "workspace:a" }
+        }
+      ],
+      incomplete: false
+    });
+    const byPhone = await searchCalendarEventsTool(
+      BIZ,
+      { phone: "(480) 555-0100" },
+      { audience: "customer" }
+    );
+    expect(byPhone.ok).toBe(true);
+    expect(searchWorkspaceCalendars).toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({ phone: "+14805550100", email: null, name: null })
+    );
+    expect(resolveCalendarConnection).not.toHaveBeenCalled();
+    expect(byPhone.data).toMatchObject({
+      events: [
+        {
+          title: "Session (480) 555-0100",
+          attendees: [],
+          calendar: { label: "Google", ref: "workspace:a" }
+        }
+      ]
+    });
+    expect(JSON.stringify(byPhone.data)).not.toContain("secret@example.com");
+
+    const byName = await searchCalendarEventsTool(
+      BIZ,
+      { name: "Jane Doe" },
+      { audience: "customer" }
+    );
+    expect(byName.data).toMatchObject({
+      events: [
+        {
+          title: "Jane Doe consult",
+          attendees: [{ name: "Jane Doe", email: null }],
+          calendar: { provider: "microsoft", label: "Microsoft 365" }
         }
       ]
     });

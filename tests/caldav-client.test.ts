@@ -455,6 +455,7 @@ describe("parseICalEvents", () => {
       "UID:evt-1",
       "SUMMARY:Intro\\, call",
       "DESCRIPTION:Notes",
+      "LOCATION:Studio A",
       "DTSTART;VALUE=DATE:20261016",
       "DTEND;VALUE=DATE:20261017",
       "ATTENDEE;CN=\"Lead Person\":mailto:lead@example.com",
@@ -481,6 +482,7 @@ describe("parseICalEvents", () => {
     expect(events[0]).toMatchObject({
       uid: "evt-1",
       summary: "Intro, call",
+      location: "Studio A",
       allDay: true,
       cancelled: false,
       attendees: [
@@ -489,6 +491,7 @@ describe("parseICalEvents", () => {
       ]
     });
     expect(events[1].cancelled).toBe(true);
+    expect(events[1].location).toBe("");
     expect(events[2].summary).toBe("Free hold");
     expect(events[2].cancelled).toBe(false);
   });

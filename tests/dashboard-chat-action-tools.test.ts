@@ -917,14 +917,19 @@ describe("send_sms", () => {
 describe("calendar_search_events", () => {
   it("passes email, name, and days through, and rejects a days value past the cap", async () => {
     const decl = actionToolDeclarations(ALL_ON).find((d) => d.name === "calendar_search_events");
-    expect(decl?.description).toMatch(/attendee email, a name, or both/i);
+    expect(decl?.description).toMatch(/not only the primary calendar/);
+    expect(decl?.description).toMatch(/phone number/);
     const customer = actionToolDeclarations(ALL_ON, {
       calendarSearchAudience: "customer"
     }).find((d) => d.name === "calendar_search_events");
-    expect(customer?.description).toMatch(/Pass their email/);
+    expect(customer?.description).toMatch(/Pass their email, phone, or name/);
     expect(customer?.description).not.toMatch(/attendee names and emails/);
-    const nameParam = (customer?.parameters.properties as { name?: { description?: string } }).name;
-    expect(nameParam?.description).toMatch(/Not used on this channel/);
+    const props = customer?.parameters.properties as {
+      name?: { description?: string };
+      phone?: { description?: string };
+    };
+    expect(props.name?.description).toMatch(/Spacing and capitalization/);
+    expect(props.phone?.description).toMatch(/Formatting is fine/);
     const res = await executeActionTool(
       BIZ,
       { name: "calendar_search_events", args: { email: "lead@example.com", days: 14 } },
@@ -945,6 +950,16 @@ describe("calendar_search_events", () => {
       BIZ,
       { email: "lead@example.com" },
       { audience: "customer" }
+    );
+    await executeActionTool(
+      BIZ,
+      { name: "calendar_search_events", args: { phone: "+14805550100" } },
+      happyDeps()
+    );
+    expect(searchCalendarEventsTool).toHaveBeenLastCalledWith(
+      BIZ,
+      { phone: "+14805550100" },
+      { audience: "owner" }
     );
     const bad = await executeActionTool(
       BIZ,

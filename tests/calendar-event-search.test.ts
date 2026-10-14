@@ -4,7 +4,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/lib/logger", () => ({ logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn() } }));
-vi.mock("@/lib/workspace/proxy", () => ({ workspaceProxyForBusiness: vi.fn() }));
+vi.mock("@/lib/workspace/proxy", () => ({
+  workspaceProxyForBusiness: vi.fn(),
+  workspaceProxyStatusForBusiness: vi.fn()
+}));
 vi.mock("@/lib/db/caldav-connections", () => ({ getActiveCaldavConnection: vi.fn() }));
 vi.mock("@/lib/caldav/client", () => ({ fetchCaldavEvents: vi.fn() }));
 vi.mock("@/lib/calendar-tools/busy-source-store", () => ({
@@ -12,7 +15,8 @@ vi.mock("@/lib/calendar-tools/busy-source-store", () => ({
 }));
 
 import * as calendarPoll from "@/lib/ai-flows/calendar-poll";
-import { workspaceProxyForBusiness } from "@/lib/workspace/proxy";
+import { workspaceProxyForBusiness, workspaceProxyStatusForBusiness } from "@/lib/workspace/proxy";
+import { logger } from "@/lib/logger";
 import { getActiveCaldavConnection } from "@/lib/db/caldav-connections";
 import { fetchCaldavEvents } from "@/lib/caldav/client";
 import { listEventReadConnections } from "@/lib/calendar-tools/busy-source-store";
@@ -52,6 +56,16 @@ function googleEvent(over: Record<string, unknown> = {}) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.mocked(workspaceProxyStatusForBusiness).mockImplementation(async (_biz, _link, config) => {
+    const endpoint = config.endpoint;
+    if (endpoint.includes("calendarList")) {
+      return {
+        status: 200,
+        data: { items: [{ id: "primary", summary: "Primary", accessRole: "owner" }] }
+      };
+    }
+    return { status: 200, data: { value: [{ id: "cal-1", name: "Calendar" }] } };
+  });
 });
 
 describe("searchOneReadConnection", () => {
@@ -573,5 +587,402 @@ describe("searchWorkspaceCalendars", () => {
     const found = await searchWorkspaceCalendars(BIZ, { now: NOW });
     expect(found).toEqual({ events: [], incomplete: false });
     expect(listEventReadConnections).not.toHaveBeenCalled();
+  });
+
+  it("keeps the same event on two calendars because the label is part of the key", async () => {
+    vi.mocked(workspaceProxyStatusForBusiness).mockResolvedValue({
+      status: 200,
+      data: {
+        items: [
+          { id: "team", summary: "Team", accessRole: "owner" },
+          { id: "personal", summary: "Personal", accessRole: "writer" }
+        ]
+      }
+    });
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({
+      data: { items: [googleEvent({ id: "shared-event" })] }
+    } as never);
+    vi.mocked(listEventReadConnections).mockResolvedValue({
+      booking: null,
+      connections: [connection()],
+      policy: { readExclusions: [], writeExtras: [], legacyIncludes: [] }
+    });
+    const found = await searchWorkspaceCalendars(BIZ, { email: "lead@example.com", now: NOW });
+    expect(found.events).toHaveLength(2);
+    expect(found.events.map((event) => event.calendar.label).sort()).toEqual([
+      "Google: owner@example.com (Personal)",
+      "Google: owner@example.com (Team)"
+    ]);
+  });
+});
+
+describe("calendar list", () => {
+  function eventEndpoints(): string[] {
+    return vi
+      .mocked(workspaceProxyForBusiness)
+      .mock.calls.map((call) => (call[2] as { endpoint: string }).endpoint);
+  }
+
+  it("reads every Google calendar, skips free-busy and deleted rows, and labels a nameless calendar by id", async () => {
+    vi.mocked(workspaceProxyStatusForBusiness).mockResolvedValue({
+      status: 200,
+      data: {
+        items: [
+          null,
+          "nope",
+          { id: 4 },
+          { id: "" },
+          { id: "gone", deleted: true, summary: "Gone" },
+          { id: "busy", accessRole: "freeBusyReader", summary: "Busy" },
+          { id: "team", summary: "  Team  ", accessRole: "owner" },
+          { id: "bare-id", summary: "   ", accessRole: "reader" },
+          { id: "nosum", accessRole: "owner" }
+        ],
+        nextPageToken: ""
+      }
+    });
+    vi.mocked(workspaceProxyForBusiness).mockImplementation(async (_biz, _link, config) => {
+      const id = decodeURIComponent(config.endpoint.split("/calendars/")[1]?.split("/events")[0] ?? "");
+      return {
+        data: {
+          items: [
+            googleEvent({
+              id,
+              summary: id === "team" ? "Jane Doe consult" : "Other",
+              description: id === "team" ? "Call (480) 555-0100 tomorrow" : undefined,
+              location: id === "bare-id" ? "Ping +61 415 972 868" : undefined,
+              attendees:
+                id === "team"
+                  ? [{ displayName: "Nick  Rivera", email: "nick@example.com" }]
+                  : []
+            })
+          ]
+        }
+      } as never;
+    });
+    const byName = await searchOneReadConnection(BIZ, connection(), {
+      name: "  jane   doe ",
+      now: NOW
+    });
+    expect(byName.events.map((event) => event.id)).toEqual(["team"]);
+    expect(byName.events[0]?.calendar.label).toBe("Google: owner@example.com (Team)");
+    expect(byName.incomplete).toBe(false);
+
+    const byAttendee = await searchOneReadConnection(BIZ, connection(), {
+      name: "nick rivera",
+      now: NOW
+    });
+    expect(byAttendee.events.map((event) => event.id)).toEqual(["team"]);
+
+    const byPhone = await searchOneReadConnection(BIZ, connection(), {
+      phone: ["+1 (480) 555-0100", "+14805550100", "nope", 12 as never],
+      now: NOW
+    });
+    expect(byPhone.events.map((event) => event.id)).toEqual(["team"]);
+
+    const byIntl = await searchOneReadConnection(BIZ, connection(), {
+      phone: "+61 415 972 868",
+      now: NOW
+    });
+    expect(byIntl.events.map((event) => event.id)).toEqual(["bare-id"]);
+    expect(byIntl.events[0]?.calendar.label).toBe("Google: owner@example.com (bare-id)");
+
+    const missed = await searchOneReadConnection(BIZ, connection(), {
+      email: "nope@example.com",
+      name: "zzzz",
+      phone: "+14805550999",
+      now: NOW
+    });
+    expect(missed.events).toEqual([]);
+  });
+
+  it("falls back to the primary calendar when the list is empty or the scope is missing", async () => {
+    vi.mocked(workspaceProxyStatusForBusiness).mockResolvedValueOnce({
+      status: 403,
+      data: { error: "insufficient" }
+    });
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({
+      data: { items: [googleEvent()] }
+    } as never);
+    const scoped = await searchOneReadConnection(BIZ, connection(), {
+      email: "lead@example.com",
+      now: NOW
+    });
+    expect(scoped.incomplete).toBe(false);
+    expect(scoped.events[0]?.calendar.label).toBe("Google: owner@example.com");
+    expect(eventEndpoints()[0]).toContain("/calendars/primary/events");
+    expect(logger.warn).toHaveBeenCalledWith(
+      "calendar event search: calendar list needs a broader scope, searching the primary calendar only",
+      expect.objectContaining({ status: 403, provider: "google" })
+    );
+
+    vi.mocked(workspaceProxyStatusForBusiness).mockResolvedValueOnce(null);
+    const missing = await searchOneReadConnection(BIZ, connection(), {
+      email: "lead@example.com",
+      now: NOW
+    });
+    expect(missing.incomplete).toBe(true);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "calendar event search: calendar list unavailable, searching the primary calendar only",
+      expect.objectContaining({ provider: "google" })
+    );
+
+    vi.mocked(workspaceProxyStatusForBusiness).mockResolvedValueOnce({ status: 500, data: {} });
+    const failed = await searchOneReadConnection(BIZ, connection(), {
+      email: "lead@example.com",
+      now: NOW
+    });
+    expect(failed.incomplete).toBe(true);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "calendar event search: calendar list failed, searching the primary calendar only",
+      expect.objectContaining({ status: 500 })
+    );
+
+    vi.mocked(workspaceProxyStatusForBusiness).mockResolvedValueOnce({
+      status: 200,
+      data: { items: [{ id: "busy", accessRole: "freeBusyReader" }] }
+    });
+    const filtered = await searchOneReadConnection(BIZ, connection(), {
+      email: "lead@example.com",
+      now: NOW
+    });
+    expect(filtered.incomplete).toBe(false);
+    expect(eventEndpoints().at(-1)).toContain("/calendars/primary/events");
+
+    vi.mocked(workspaceProxyStatusForBusiness).mockResolvedValueOnce({ status: 200, data: null });
+    const nullBody = await searchOneReadConnection(BIZ, connection(), {
+      email: "lead@example.com",
+      now: NOW
+    });
+    expect(nullBody.incomplete).toBe(false);
+  });
+
+  it("logs a thrown calendar list and still searches primary", async () => {
+    vi.mocked(workspaceProxyStatusForBusiness).mockRejectedValueOnce(new Error("list down"));
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: { items: [] } } as never);
+    const thrown = await searchOneReadConnection(BIZ, connection(), {
+      email: "lead@example.com",
+      now: NOW
+    });
+    expect(thrown.incomplete).toBe(true);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "calendar event search: calendar list failed, searching the primary calendar only",
+      expect.objectContaining({ error: "list down" })
+    );
+
+    vi.mocked(workspaceProxyStatusForBusiness).mockRejectedValueOnce("list string");
+    const stringThrown = await searchOneReadConnection(BIZ, connection(), {
+      email: "lead@example.com",
+      now: NOW
+    });
+    expect(stringThrown.incomplete).toBe(true);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "calendar event search: calendar list failed, searching the primary calendar only",
+      expect.objectContaining({ error: "list string" })
+    );
+  });
+
+  it("stops after five Google calendar-list pages and marks the search incomplete", async () => {
+    vi.mocked(workspaceProxyStatusForBusiness).mockImplementation(async (_biz, _link, config) => {
+      const token = new URL(`https://calendar.google.com${config.endpoint}`).searchParams.get(
+        "pageToken"
+      );
+      const n = token ? Number(token) : 1;
+      return {
+        status: 200,
+        data: {
+          items: [{ id: `cal-${n}`, summary: `Cal ${n}`, accessRole: "owner" }],
+          nextPageToken: String(n + 1)
+        }
+      };
+    });
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({
+      data: { items: [googleEvent()] }
+    } as never);
+    const found = await searchOneReadConnection(BIZ, connection(), {
+      email: "lead@example.com",
+      now: NOW
+    });
+    expect(workspaceProxyStatusForBusiness).toHaveBeenCalledTimes(5);
+    expect(workspaceProxyForBusiness).toHaveBeenCalledTimes(5);
+    expect(found.incomplete).toBe(true);
+    expect(found.events).toHaveLength(5);
+  });
+
+  it("reads each Outlook calendar, follows nextLink, and falls back when listing is forbidden", async () => {
+    let listCalls = 0;
+    vi.mocked(workspaceProxyStatusForBusiness).mockImplementation(async () => {
+      listCalls += 1;
+      if (listCalls === 1) {
+        return {
+          status: 200,
+          data: {
+            value: [
+              { id: "team-cal", name: "Team" },
+              { id: "" },
+              null,
+              "nope"
+            ],
+            "@odata.nextLink":
+              "https://graph.microsoft.com/v1.0/me/calendars?$top=100&$skiptoken=abc"
+          }
+        };
+      }
+      return {
+        status: 200,
+        data: { value: [{ id: "second", name: "Second" }], "@odata.nextLink": "" }
+      };
+    });
+    vi.mocked(workspaceProxyForBusiness).mockImplementation(async (_biz, _link, config) => {
+      const endpoint = config.endpoint;
+      if (endpoint.includes("/calendars/team-cal/")) throw new Error("team down");
+      return {
+        data: {
+          value: [
+            {
+              id: "ms-phone",
+              subject: "Consult",
+              bodyPreview: "",
+              location: { displayName: "Call (480) 555-0100" },
+              isCancelled: false,
+              organizer: { emailAddress: { address: "owner@example.com" } },
+              attendees: [{ emailAddress: { name: "Lead Person", address: "lead@example.com" } }],
+              start: { dateTime: "2026-10-16T17:00:00", timeZone: "UTC" },
+              end: { dateTime: "2026-10-16T17:30:00", timeZone: "UTC" }
+            }
+          ]
+        }
+      } as never;
+    });
+    const outlook = connection({ provider: "microsoft", providerConfigKey: "outlook", label: "Outlook" });
+    const found = await searchOneReadConnection(BIZ, outlook, {
+      phone: "+14805550100",
+      now: NOW
+    });
+    expect(found.incomplete).toBe(true);
+    expect(found.events.map((event) => event.id)).toEqual(["ms-phone"]);
+    expect(found.events[0]?.calendar.label).toBe("Outlook (Second)");
+    const endpoints = eventEndpoints();
+    expect(endpoints.some((endpoint) => endpoint.includes("/me/calendars/team-cal/calendarView"))).toBe(
+      true
+    );
+    expect(endpoints.some((endpoint) => endpoint.includes("/me/calendars/second/calendarView"))).toBe(
+      true
+    );
+    expect(workspaceProxyForBusiness).toHaveBeenCalledWith(
+      BIZ,
+      expect.anything(),
+      expect.objectContaining({ headers: { Prefer: 'outlook.timezone="UTC"' } })
+    );
+
+    vi.mocked(workspaceProxyStatusForBusiness).mockResolvedValueOnce({ status: 403, data: {} });
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValueOnce({
+      data: { value: [] }
+    } as never);
+    const forbidden = await searchOneReadConnection(BIZ, outlook, {
+      email: "lead@example.com",
+      now: NOW
+    });
+    expect(forbidden.incomplete).toBe(false);
+    expect(eventEndpoints().at(-1)).toContain("/v1.0/me/calendarView?");
+    expect(eventEndpoints().at(-1)).not.toContain("/me/calendars/");
+
+    vi.mocked(workspaceProxyStatusForBusiness).mockResolvedValueOnce({
+      status: 200,
+      data: {
+        value: [{ id: "only", name: "Only" }],
+        "@odata.nextLink": "not a url"
+      }
+    });
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValueOnce({ data: { value: [] } } as never);
+    const badLink = await searchOneReadConnection(BIZ, outlook, {
+      name: "consult",
+      now: NOW
+    });
+    expect(badLink.incomplete).toBe(true);
+
+    vi.mocked(workspaceProxyStatusForBusiness).mockResolvedValueOnce({
+      status: 200,
+      data: null
+    });
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValueOnce({ data: { value: [] } } as never);
+    const nullBody = await searchOneReadConnection(BIZ, outlook, {
+      email: "lead@example.com",
+      now: NOW
+    });
+    expect(nullBody.incomplete).toBe(false);
+
+    vi.mocked(workspaceProxyStatusForBusiness).mockResolvedValueOnce({
+      status: 200,
+      data: "nope"
+    });
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValueOnce({ data: { value: [] } } as never);
+    const badBody = await searchOneReadConnection(BIZ, outlook, {
+      email: "lead@example.com",
+      now: NOW
+    });
+    expect(badBody.incomplete).toBe(false);
+
+    vi.mocked(workspaceProxyStatusForBusiness).mockResolvedValueOnce({
+      status: 200,
+      data: { value: "nope" }
+    });
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValueOnce({ data: { value: [] } } as never);
+    const badValue = await searchOneReadConnection(BIZ, outlook, {
+      email: "lead@example.com",
+      now: NOW
+    });
+    expect(badValue.incomplete).toBe(false);
+    expect(eventEndpoints().at(-1)).toContain("/v1.0/me/calendarView?");
+  });
+
+  it("matches a CalDAV phone in the description or location and ignores an unreadable phone", async () => {
+    const unread = await searchOneReadConnection(BIZ, connection(), { phone: "nope", now: NOW });
+    expect(unread).toEqual({ events: [], incomplete: false });
+    expect(workspaceProxyForBusiness).not.toHaveBeenCalled();
+    expect(workspaceProxyStatusForBusiness).not.toHaveBeenCalled();
+
+    vi.mocked(getActiveCaldavConnection).mockResolvedValue({
+      id: "caldav-1",
+      calendar_url: "https://cal.example/dav/",
+      server_url: "https://cal.example",
+      username: "owner",
+      password: "secret"
+    } as never);
+    vi.mocked(fetchCaldavEvents).mockResolvedValue([
+      {
+        uid: "cd-phone",
+        summary: "Session",
+        description: "reach (480) 555-0199",
+        location: "",
+        start: new Date("2026-10-16T17:00:00Z"),
+        end: new Date("2026-10-16T17:30:00Z"),
+        allDay: false,
+        cancelled: false,
+        attendees: []
+      },
+      {
+        uid: "cd-where",
+        summary: "Other",
+        description: "",
+        location: "Call +61 415 972 868",
+        start: new Date("2026-10-16T18:00:00Z"),
+        end: new Date("2026-10-16T18:30:00Z"),
+        allDay: false,
+        cancelled: false,
+        attendees: [{ name: "Owner", email: "owner@example.com" }]
+      }
+    ]);
+    const caldav = connection({
+      provider: "caldav",
+      connectionId: "caldav-1",
+      providerConfigKey: "caldav-direct",
+      ref: "caldav:caldav-1",
+      label: "CalDAV"
+    });
+    const byDesc = await searchOneReadConnection(BIZ, caldav, { phone: "+14805550199", now: NOW });
+    expect(byDesc.events.map((event) => event.id)).toEqual(["cd-phone"]);
+    const byLoc = await searchOneReadConnection(BIZ, caldav, { phone: "+61415972868", now: NOW });
+    expect(byLoc.events.map((event) => event.id)).toEqual(["cd-where"]);
   });
 });

@@ -16,6 +16,7 @@ import { searchCalendarEventsTool } from "@/lib/calendar-tools/event-search-all"
 
 const argsSchema = z.object({
   email: z.string().max(320).optional(),
+  phone: z.string().max(40).optional(),
   name: z.string().max(200).optional(),
   days: z.number().int().min(1).max(60).optional()
 });

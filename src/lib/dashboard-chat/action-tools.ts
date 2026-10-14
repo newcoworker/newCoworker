@@ -362,15 +362,32 @@ const SEARCH_EVENTS_DAYS_PARAM = {
     "How many days ahead to search. Defaults to the Book up to setting, or 14 when that is not set. Cannot exceed that window or 60."
 } as const;
 
+const SEARCH_EVENTS_EMAIL_PARAM = {
+  type: "string",
+  description: "Attendee email to match exactly."
+} as const;
+
+const SEARCH_EVENTS_PHONE_PARAM = {
+  type: "string",
+  description: "Phone number to match in the title, description, or location. Formatting is fine."
+} as const;
+
+const SEARCH_EVENTS_NAME_PARAM = {
+  type: "string",
+  description:
+    "Name to match in the event title or attendee names. Spacing and capitalization do not matter."
+} as const;
+
 const SEARCH_EVENTS_DECLARATION: GeminiFunctionDeclaration = {
   name: "calendar_search_events",
   description:
-    "Find upcoming events on the calendars this business reads. Pass an attendee email, a name, or both. days defaults to the Book up to setting on Bookings, or 14 when that is not set, and cannot exceed that window or 60. Returns title, start, end, attendee names and emails, and which calendar.",
+    "Find upcoming events on every calendar this business reads, not only the primary calendar. Pass an attendee email, a phone number, a name, or any combination. A name matches the event title or an attendee name. A phone matches the title, description, or location. days defaults to the Book up to setting on Bookings, or 14 when that is not set, and cannot exceed that window or 60. Returns title, start, end, attendee names and emails, and which calendar. If incomplete is true, a calendar could not be read, so an empty list is not proof the person is free.",
   parameters: {
     type: "object",
     properties: {
-      email: { type: "string", description: "Attendee email to match exactly." },
-      name: { type: "string", description: "Name text to match in the title or attendee names." },
+      email: SEARCH_EVENTS_EMAIL_PARAM,
+      phone: SEARCH_EVENTS_PHONE_PARAM,
+      name: SEARCH_EVENTS_NAME_PARAM,
       days: SEARCH_EVENTS_DAYS_PARAM
     },
     required: []
@@ -381,12 +398,13 @@ const SEARCH_EVENTS_DECLARATION: GeminiFunctionDeclaration = {
 const CUSTOMER_SEARCH_EVENTS_DECLARATION: GeminiFunctionDeclaration = {
   name: "calendar_search_events",
   description:
-    "Find upcoming events for one person on the calendars this business reads. Pass their email. A name alone is not searched on this channel, and other guests are left off the result. days defaults to the Book up to setting on Bookings, or 14 when that is not set, and cannot exceed that window or 60. Returns the title, start, end, and which calendar.",
+    "Find upcoming events for one person on every calendar this business reads, not only the primary calendar. Pass their email, phone, or name. Any one of those is enough. A name matches the event title or an attendee name. A phone matches the title, description, or location. Other people on the event are left off the result. days defaults to the Book up to setting on Bookings, or 14 when that is not set, and cannot exceed that window or 60. Returns the title, start, end, and which calendar. If incomplete is true, a calendar could not be read, so an empty list is not proof the person is free.",
   parameters: {
     type: "object",
     properties: {
-      email: { type: "string", description: "Attendee email to match exactly." },
-      name: { type: "string", description: "Not used on this channel. Pass an email." },
+      email: SEARCH_EVENTS_EMAIL_PARAM,
+      phone: SEARCH_EVENTS_PHONE_PARAM,
+      name: SEARCH_EVENTS_NAME_PARAM,
       days: SEARCH_EVENTS_DAYS_PARAM
     },
     required: []
@@ -1490,6 +1508,7 @@ export async function executeActionTool(
         const parsed = z
           .object({
             email: z.string().max(320).optional(),
+            phone: z.string().max(40).optional(),
             name: z.string().max(200).optional(),
             days: z.number().int().min(1).max(60).optional()
           })
