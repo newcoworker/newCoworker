@@ -919,16 +919,19 @@ describe("calendar_search_events", () => {
     const decl = actionToolDeclarations(ALL_ON).find((d) => d.name === "calendar_search_events");
     expect(decl?.description).toMatch(/not only the primary calendar/);
     expect(decl?.description).toMatch(/phone number/);
+    expect(decl?.description).toMatch(/whole words/);
     const customer = actionToolDeclarations(ALL_ON, {
       calendarSearchAudience: "customer"
     }).find((d) => d.name === "calendar_search_events");
     expect(customer?.description).toMatch(/Pass their email, phone, or name/);
+    expect(customer?.description).toMatch(/at least 3 letters/);
     expect(customer?.description).not.toMatch(/attendee names and emails/);
     const props = customer?.parameters.properties as {
       name?: { description?: string };
       phone?: { description?: string };
     };
     expect(props.name?.description).toMatch(/Spacing and capitalization/);
+    expect(props.name?.description).toMatch(/whole words/);
     expect(props.phone?.description).toMatch(/Formatting is fine/);
     const res = await executeActionTool(
       BIZ,

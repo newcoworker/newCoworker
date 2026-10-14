@@ -258,9 +258,10 @@ export async function bookingPrecheckForRun(
 
   // Included read calendars, out to this business's Book up to window.
   // 14 days when the booking page has no setting. Name, phone, and email
-  // are all checked, whichever the lead actually has. This is what sees a
-  // Google or Outlook event when the booking account is Cal.com, Vagaro,
-  // or Acuity.
+  // are all checked, whichever the lead actually has. A name matches whole
+  // words, so a lead named Ann is not treated as booked for "Annual review".
+  // This is what sees a Google or Outlook event when the booking account
+  // is Cal.com, Vagaro, or Acuity.
   const email = emails[0] ?? "";
   if (!booked && (email.includes("@") || phones.length > 0 || name)) {
     try {

@@ -27,7 +27,7 @@ import {
   type CalendarEventHit,
   type CalendarEventQuery
 } from "@/lib/calendar-tools/event-search";
-import { customerAttendees } from "@/lib/calendar-tools/event-search-match";
+import { customerAttendees, customerSearchName } from "@/lib/calendar-tools/event-search-match";
 import { coerceDialableE164 } from "../../../supabase/functions/_shared/ai_flows/engine";
 import type { CalendarToolResult } from "@/lib/calendar-tools/handlers";
 
@@ -335,8 +335,9 @@ export async function searchCalendarEventsTool(
   const phoneRaw = args.phone?.trim() ?? "";
   const phone = phoneRaw ? coerceDialableE164(phoneRaw) : null;
   const emailOk = email.includes("@");
-  const nameOk = name.length > 0;
   const audience = options?.audience ?? "owner";
+  const customerName = audience === "customer" ? customerSearchName(name) : null;
+  const nameOk = customerName ? customerName.name !== null : name.length > 0;
   if (!emailOk && !nameOk && !phone) {
     if (phoneRaw) {
       return {
@@ -344,6 +345,14 @@ export async function searchCalendarEventsTool(
         detail: "phone_unreadable",
         message:
           "That phone number could not be read. Pass it with a country code, or pass an email or a name."
+      };
+    }
+    if (customerName?.tooShort) {
+      return {
+        ok: false,
+        detail: "name_too_short",
+        message:
+          "That name is too short or too common to search on. Pass a full name, or pass an email or a phone number."
       };
     }
     return {
@@ -360,7 +369,7 @@ export async function searchCalendarEventsTool(
   const now = options?.now ?? new Date();
   const query: CalendarEventQuery & { days: number; now: Date } = {
     email: emailOk ? email : null,
-    name: nameOk ? name : null,
+    name: nameOk ? (customerName?.name ?? name) : null,
     phone,
     days,
     now

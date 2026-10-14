@@ -623,6 +623,52 @@ describe("calendar list", () => {
       .mock.calls.map((call) => (call[2] as { endpoint: string }).endpoint);
   }
 
+  it("matches a name as whole words, not as a substring of a longer word", async () => {
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({
+      data: {
+        items: [
+          googleEvent({ id: "annual", summary: "Annual review", attendees: [] }),
+          googleEvent({ id: "dance", summary: "Dance class", attendees: [] }),
+          googleEvent({ id: "samsung", summary: "Samsung demo", attendees: [] }),
+          googleEvent({
+            id: "ann",
+            summary: "Ann Smith consult",
+            attendees: [
+              { displayName: "Ann Smith", email: "ann@example.com" },
+              { displayName: "Owner", email: "owner@example.com" }
+            ]
+          }),
+          googleEvent({ id: "split", summary: "Jane met Doe", attendees: [] }),
+          googleEvent({ id: "later", summary: "Owner Jane Doe", attendees: [] }),
+          googleEvent({
+            id: "hyphen",
+            summary: "Visit",
+            attendees: [{ displayName: "Mary-Ann Lee", email: "mary@example.com" }]
+          }),
+          googleEvent({ id: "obrien", summary: "O'Brien consult", attendees: [] })
+        ]
+      }
+    } as never);
+
+    const ann = await searchOneReadConnection(BIZ, connection(), { name: "Ann", now: NOW });
+    expect(ann.events.map((event) => event.id)).toEqual(["ann", "hyphen"]);
+    const dan = await searchOneReadConnection(BIZ, connection(), { name: "Dan", now: NOW });
+    expect(dan.events).toEqual([]);
+    const sam = await searchOneReadConnection(BIZ, connection(), { name: "Sam", now: NOW });
+    expect(sam.events).toEqual([]);
+    const jane = await searchOneReadConnection(BIZ, connection(), { name: "Jane Doe", now: NOW });
+    expect(jane.events.map((event) => event.id)).toEqual(["later"]);
+    const mary = await searchOneReadConnection(BIZ, connection(), { name: "Mary Ann", now: NOW });
+    expect(mary.events.map((event) => event.id)).toEqual(["hyphen"]);
+    const obrien = await searchOneReadConnection(BIZ, connection(), { name: "O'Brien", now: NOW });
+    expect(obrien.events.map((event) => event.id)).toEqual(["obrien"]);
+    const tooMany = await searchOneReadConnection(BIZ, connection(), {
+      name: "Ann Smith Extra Person",
+      now: NOW
+    });
+    expect(tooMany.events).toEqual([]);
+  });
+
   it("reads every Google calendar, skips free-busy and deleted rows, and labels a nameless calendar by id", async () => {
     vi.mocked(workspaceProxyStatusForBusiness).mockResolvedValue({
       status: 200,

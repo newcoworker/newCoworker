@@ -130,7 +130,7 @@ export function buildVoiceToolDeclarations(opts?: {
     {
       name: "calendar_search_events",
       description:
-        "Find upcoming events for one caller on every calendar this business reads, not only the primary calendar. Pass their email, phone, or name. Any one of those is enough. A name matches the event title or an attendee name. A phone matches the title, description, or location. Other people on the event are left off the result. days defaults to the Book up to setting on Bookings, or 14 when that is not set, and cannot exceed that window or 60. Returns the title, start, end, and which calendar. If incomplete is true, a calendar could not be read, so an empty list is not proof the person is free.",
+        "Find upcoming events for one caller on every calendar this business reads, not only the primary calendar. Pass their email, phone, or name. Any one of those is enough. A name matches whole words in the event title or an attendee name. Each word must be at least 3 letters. A phone matches the title, description, or location. Other people on the event are left off the result. days defaults to the Book up to setting on Bookings, or 14 when that is not set, and cannot exceed that window or 60. Returns the title, start, end, and which calendar. If incomplete is true, a calendar could not be read, so an empty list is not proof the person is free.",
       parameters: {
         type: Type.OBJECT,
         properties: {
@@ -142,7 +142,7 @@ export function buildVoiceToolDeclarations(opts?: {
           name: {
             type: Type.STRING,
             description:
-              "Name to match in the event title or attendee names. Spacing and capitalization do not matter."
+              "Name to match as whole words in the event title or attendee names. Spacing and capitalization do not matter. On a customer channel each word must be at least 3 letters."
           },
           days: {
             type: Type.NUMBER,

@@ -1,10 +1,11 @@
 /**
  * Pure matching for calendar event search.
  *
- * Email is an exact attendee or organizer match. A name is a
- * case-and-whitespace-insensitive substring of the title or an attendee
- * display name. A phone is normalized to E.164 and matched by digits in
- * the title, description, or location. Any one match counts.
+ * Email is an exact attendee or organizer match. A name matches whole
+ * words in the title or an attendee display name, so "Ann" does not match
+ * "Annual" and "a" does not match every title. A phone is normalized to
+ * E.164 and matched by digits in the title, description, or location. Any
+ * one match counts.
  */
 import { coerceDialableE164 } from "../../../supabase/functions/_shared/ai_flows/engine";
 
@@ -29,6 +30,78 @@ type MatchParts = { email: string | null; name: string | null; phones: string[] 
 /** Trimmed, lowercased, internal whitespace collapsed to one space. */
 function foldName(value: string): string {
   return value.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+/**
+ * Whole words of a name. Hyphens split ("Mary-Ann" is Mary and Ann).
+ * Other punctuation is dropped ("O'Brien" is obrien).
+ */
+function nameTokens(value: string): string[] {
+  const folded = foldName(value)
+    .replace(/[-/]+/g, " ")
+    .replace(/[^a-z0-9\s]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!folded) return [];
+  return folded.split(" ");
+}
+
+/**
+ * One-word names a customer must not search. "the" or "and" as a whole
+ * word would still list most of the calendar.
+ */
+const CUSTOMER_NAME_STOPWORDS = new Set([
+  "the",
+  "and",
+  "for",
+  "but",
+  "with",
+  "from",
+  "that",
+  "this",
+  "your",
+  "our",
+  "their",
+  "not",
+  "you",
+  "are",
+  "was",
+  "has",
+  "have"
+]);
+
+/**
+ * Name a customer channel may search, or null. `tooShort` is true when
+ * they passed something that is not a usable name: one letter, two
+ * letters, or only a common word. The owner channel does not use this.
+ */
+export function customerSearchName(raw: string): { name: string | null; tooShort: boolean } {
+  const tokens = nameTokens(raw);
+  if (tokens.length === 0) return { name: null, tooShort: false };
+  const tooShort =
+    tokens.some((token) => token.length < 2) ||
+    tokens.join("").length < 3 ||
+    tokens.every((token) => CUSTOMER_NAME_STOPWORDS.has(token));
+  if (tooShort) return { name: null, tooShort: true };
+  return { name: tokens.join(" "), tooShort: false };
+}
+
+/** True when `text` contains `name` as contiguous whole words. */
+function textHasName(text: string, name: string): boolean {
+  const needles = nameTokens(name);
+  const hay = nameTokens(text);
+  if (hay.length < needles.length) return false;
+  for (let i = 0; i <= hay.length - needles.length; i++) {
+    let same = true;
+    for (let j = 0; j < needles.length; j++) {
+      if (hay[i + j] !== needles[j]) {
+        same = false;
+        break;
+      }
+    }
+    if (same) return true;
+  }
+  return false;
 }
 
 function digitsOnly(value: string): string {
@@ -56,7 +129,7 @@ function textHasPhone(text: string, needles: readonly string[]): boolean {
 /** Email, folded name, and E.164 phones. Empty pieces are dropped. */
 export function searchQueryParts(query: CalendarMatchQuery): MatchParts {
   const email = query.email?.trim().toLowerCase() ?? "";
-  const name = foldName(query.name ?? "");
+  const nameTokensJoined = nameTokens(query.name ?? "").join(" ");
   const rawPhones = Array.isArray(query.phone) ? query.phone : query.phone ? [query.phone] : [];
   const phones: string[] = [];
   for (const raw of rawPhones) {
@@ -67,7 +140,7 @@ export function searchQueryParts(query: CalendarMatchQuery): MatchParts {
   }
   return {
     email: email.includes("@") ? email : null,
-    name: name.length > 0 ? name : null,
+    name: nameTokensJoined.length > 0 ? nameTokensJoined : null,
     phones
   };
 }
@@ -78,8 +151,8 @@ function eventMatches(event: CalendarMatchEvent, parts: MatchParts): boolean {
   }
   const name = parts.name;
   if (name) {
-    if (foldName(event.title).includes(name)) return true;
-    if (event.attendees.some((person) => person.name !== null && foldName(person.name).includes(name))) {
+    if (textHasName(event.title, name)) return true;
+    if (event.attendees.some((person) => person.name !== null && textHasName(person.name, name))) {
       return true;
     }
   }
@@ -108,7 +181,7 @@ export function customerAttendees(
   return event.attendees.filter((person) => {
     const email = person.email?.trim().toLowerCase() ?? "";
     if (parts.email && email === parts.email) return true;
-    if (parts.name && person.name && foldName(person.name).includes(parts.name)) return true;
+    if (parts.name && person.name && textHasName(person.name, parts.name)) return true;
     return false;
   });
 }

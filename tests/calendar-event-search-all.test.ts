@@ -595,7 +595,7 @@ describe("searchCalendarEventsTool", () => {
     expect(found.ok).toBe(true);
     expect(searchWorkspaceCalendars).toHaveBeenCalledWith(
       BIZ,
-      expect.objectContaining({ email: "lead@example.com", name: "Lead" })
+      expect.objectContaining({ email: "lead@example.com", name: "lead" })
     );
     expect(found.data).toMatchObject({
       events: [
@@ -698,5 +698,45 @@ describe("searchCalendarEventsTool", () => {
         }
       ]
     });
+  });
+
+  it("refuses a customer name that is too short or only a common word", async () => {
+    const tooShort = await searchCalendarEventsTool(BIZ, { name: "a" }, { audience: "customer" });
+    expect(tooShort).toMatchObject({ ok: false, detail: "name_too_short" });
+    const twoLetters = await searchCalendarEventsTool(BIZ, { name: "Jo" }, { audience: "customer" });
+    expect(twoLetters).toMatchObject({ ok: false, detail: "name_too_short" });
+    const commonWord = await searchCalendarEventsTool(BIZ, { name: "the" }, { audience: "customer" });
+    expect(commonWord).toMatchObject({ ok: false, detail: "name_too_short" });
+    const andFor = await searchCalendarEventsTool(BIZ, { name: "and for" }, { audience: "customer" });
+    expect(andFor).toMatchObject({ ok: false, detail: "name_too_short" });
+    const punctuation = await searchCalendarEventsTool(BIZ, { name: "..." }, { audience: "customer" });
+    expect(punctuation).toMatchObject({ ok: false, detail: "email_phone_or_name_required" });
+    expect(searchWorkspaceCalendars).not.toHaveBeenCalled();
+
+    const withEmail = await searchCalendarEventsTool(
+      BIZ,
+      { email: "lead@example.com", name: "A Smith" },
+      { audience: "customer" }
+    );
+    expect(withEmail.ok).toBe(true);
+    expect(searchWorkspaceCalendars).toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({ email: "lead@example.com", name: null })
+    );
+
+    vi.mocked(searchWorkspaceCalendars).mockClear();
+    const ownerShort = await searchCalendarEventsTool(BIZ, { name: "Al" });
+    expect(ownerShort.ok).toBe(true);
+    expect(searchWorkspaceCalendars).toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({ name: "Al" })
+    );
+
+    const liWei = await searchCalendarEventsTool(BIZ, { name: "Li Wei" }, { audience: "customer" });
+    expect(liWei.ok).toBe(true);
+    expect(searchWorkspaceCalendars).toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({ name: "li wei" })
+    );
   });
 });

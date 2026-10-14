@@ -36,7 +36,12 @@ deleted rows are skipped.
 
 Customer channels accept email, phone, or name. Phone is `coerceDialableE164`,
 then digits-only against title, description, and location, with the NANP
-10-digit national form. Name is whitespace-folded against title and attendee
-display names. Scheduling platforms stay email-only. The 30-day duplicate
-guard stays email-only. The outreach guard uses Book up to
-(`readBookingSearchHorizonDays`), not the 30-day window.
+10-digit national form. Name matches contiguous whole words in the title or
+an attendee display name, so "Ann" does not match "Annual". A customer name
+with a one-letter word, fewer than 3 letters, or only a common word
+(`the`, `and`) is refused (`name_too_short`) and is not searched. A short
+name passed next to an email or phone is dropped. The owner channel still
+searches short names. Results stay capped at 25. Scheduling platforms stay
+email-only. The 30-day duplicate guard stays email-only. The outreach guard
+uses Book up to (`readBookingSearchHorizonDays`), not the 30-day window, and
+the same whole-word name match.
