@@ -93,6 +93,14 @@ describe("buildOwnerSurfaceSystem, persona", () => {
 describe("buildOwnerSurfaceSystem, email protocol", () => {
   it("teaches the EMAIL_SEND protocol to an owner whose tool is on", () => {
     expect(build()).toContain(EMAIL_TOOL_ENABLED_PREAMBLE);
+    expect(build()).not.toContain("cannot be changed");
+    const listed = build({
+      mailFromAddresses: ["redacted05@example.com", "redacted03@example.com"]
+    });
+    expect(listed).toContain("redacted05@example.com");
+    expect(listed).toContain("redacted03@example.com");
+    expect(listed).toContain("Never say that only one mailbox is connected");
+    expect(listed).not.toContain("cannot be changed");
   });
 
   it("uses the disabled twin when the tool is off, never silence", () => {

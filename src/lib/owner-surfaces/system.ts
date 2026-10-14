@@ -13,7 +13,7 @@ import { mcpBridgeToolsPreamble } from "@/lib/dashboard-chat/mcp-bridge";
 import { currentDateTimeLine } from "../../../supabase/functions/_shared/datetime_line";
 import {
   EMAIL_TOOL_DISABLED_PREAMBLE,
-  EMAIL_TOOL_ENABLED_PREAMBLE,
+  emailToolEnabledPreamble,
   OWNER_PREAMBLE
 } from "./preambles";
 import type { SurfaceSpeaker } from "./speaker";
@@ -25,6 +25,8 @@ export type OwnerSurfaceSystemArgs = {
   /** How to refer to the speaker's channel identity: a number, a handle. */
   speakerRef: string;
   emailToolEnabled: boolean;
+  /** Connected mailbox emails for this turn. Empty when the lookup failed. */
+  mailFromAddresses?: readonly string[];
   timezone: string | null;
   integrationsLine?: string | null;
   bookingLinkLine?: string | null;
@@ -57,7 +59,11 @@ export function buildOwnerSurfaceSystem(args: OwnerSurfaceSystemArgs): string {
     // twin is as load-bearing as the enabled one: without it the model
     // invents tool-call syntax and claims the mail went out.
     ...(isOwner
-      ? [args.emailToolEnabled ? EMAIL_TOOL_ENABLED_PREAMBLE : EMAIL_TOOL_DISABLED_PREAMBLE]
+      ? [
+          args.emailToolEnabled
+            ? emailToolEnabledPreamble(args.mailFromAddresses ?? [])
+            : EMAIL_TOOL_DISABLED_PREAMBLE
+        ]
       : []),
     currentDateTimeLine(args.now ?? new Date(), args.timezone),
     args.integrationsLine ?? "",

@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/lib/voice-tools/connections", () => ({
-  resolveEmailConnection: vi.fn()
+  resolveEmailConnection: vi.fn(),
+  listMailCapableConnections: vi.fn(async () => []),
+  providerFromKey: (key: string) => (key === "outlook" ? "microsoft" : "google")
 }));
 
 vi.mock("@/lib/workspace/proxy", () => ({
@@ -28,7 +30,7 @@ vi.mock("@/lib/db/email-log", () => ({
 }));
 
 import { POST } from "@/app/api/voice/tools/email/route";
-import { resolveEmailConnection } from "@/lib/voice-tools/connections";
+import { listMailCapableConnections, resolveEmailConnection } from "@/lib/voice-tools/connections";
 import { workspaceProxyForBusiness } from "@/lib/workspace/proxy";
 import { verifyGatewayTokenForBusiness } from "@/lib/rowboat/gateway-token";
 import { isAgentToolEnabled } from "@/lib/db/agent-tool-settings";
@@ -130,7 +132,10 @@ describe("POST /api/voice/tools/email", () => {
     );
     expect(res.status).toBe(200);
     const body = await res.json();
-    expect(body).toEqual({ ok: true, data: { messageId: "gmail-abc", provider: "google" } });
+    expect(body).toEqual({
+      ok: true,
+      data: { messageId: "gmail-abc", provider: "google", fromEmail: "owner@biz.com" }
+    });
 
     expect(workspaceProxyForBusiness).toHaveBeenCalledOnce();
     const call = vi.mocked(workspaceProxyForBusiness).mock.calls[0];
@@ -173,12 +178,62 @@ describe("POST /api/voice/tools/email", () => {
       })
     );
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ ok: true, data: { messageId: null, provider: "microsoft" } });
+    expect(await res.json()).toEqual({
+      ok: true,
+      data: { messageId: null, provider: "microsoft", fromEmail: "owner@biz.com" }
+    });
 
     const call = vi.mocked(workspaceProxyForBusiness).mock.calls[0];
     expect(call[2]).toMatchObject({ endpoint: "/v1.0/me/sendMail", method: "POST" });
     const msg = (call[2] as { data: { message: { toRecipients: Array<{ emailAddress: { address: string } }> } } }).data.message;
     expect(msg.toRecipients[0].emailAddress.address).toBe("lead@example.com");
+  });
+
+  it("sends from the named mailbox and refuses an unknown one without invalid_args", async () => {
+    vi.mocked(listMailCapableConnections).mockResolvedValue([
+      {
+        provider_config_key: "google-mail",
+        connection_id: "cx-quinn",
+        metadata: { provider_account_email: "redacted03@example.com" }
+      }
+    ] as never);
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: { id: "gmail-q" } } as never);
+    const res = await POST(
+      makeRequest({
+        businessId,
+        args: {
+          toEmail: "lead@example.com",
+          subject: "Follow-up",
+          bodyText: "Thanks.",
+          fromAccount: "redacted03@example.com"
+        }
+      })
+    );
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      ok: true,
+      data: { messageId: "gmail-q", provider: "google", fromEmail: "owner@biz.com" }
+    });
+    expect(resolveEmailConnection).not.toHaveBeenCalled();
+    expect(vi.mocked(workspaceProxyForBusiness).mock.calls[0][1]).toEqual({
+      connectionId: "cx-quinn",
+      providerConfigKey: "google-mail"
+    });
+
+    vi.mocked(listMailCapableConnections).mockResolvedValue([]);
+    const refused = await POST(
+      makeRequest({
+        businessId,
+        args: {
+          toEmail: "lead@example.com",
+          subject: "Follow-up",
+          bodyText: "Thanks.",
+          fromAccount: "not-an-email"
+        }
+      })
+    );
+    expect(refused.status).toBe(200);
+    expect(await refused.json()).toEqual({ ok: false, detail: "unknown_from_account:none" });
   });
 
   it("returns email_send_failed on upstream error", async () => {

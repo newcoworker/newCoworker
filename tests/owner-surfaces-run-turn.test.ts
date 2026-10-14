@@ -37,6 +37,7 @@ function context(overrides: Partial<OwnerSurfaceContext> = {}): OwnerSurfaceCont
     ownerEmail: "owner@x.co",
     knowledgeToolEnabled: true,
     emailToolEnabled: true,
+    mailFromAddresses: [],
     toolStates: {
       send_sms: true,
       send_whatsapp: true,

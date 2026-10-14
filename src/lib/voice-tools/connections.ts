@@ -310,3 +310,27 @@ export async function resolveEmailConnection(
     "mail"
   )) as ResolvedEmailConnection | null;
 }
+
+/**
+ * Every active mail-capable workspace connection, preferred keys first.
+ *
+ * `resolveEmailConnection` still answers "which mailbox is the default".
+ * This answers "which mailboxes may the coworker send from", so a business
+ * with three Google accounts is not collapsed to the one key that sorts
+ * first. Inactive, needs-reauth, dead-nango, and non-mail grants are out,
+ * the same `canServe(..., "mail")` rule the default resolver uses.
+ */
+export async function listMailCapableConnections(businessId: string) {
+  const rows = await listWorkspaceOAuthConnections(businessId);
+  const capable = rows.filter(
+    (row) => isEmailProviderConfigKey(row.provider_config_key) && canServe(row, "mail")
+  );
+  capable.sort(
+    (a, b) => mailKeyRank(a.provider_config_key) - mailKeyRank(b.provider_config_key)
+  );
+  return capable;
+}
+
+function mailKeyRank(key: string): number {
+  return (EMAIL_PROVIDER_CONFIG_KEYS as readonly string[]).indexOf(key);
+}

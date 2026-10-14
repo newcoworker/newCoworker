@@ -1073,7 +1073,7 @@ WORKFLOW_JSON=$(jq -nc \
     },
     {
       name: "send_email",
-      description: "Send a short plain-text follow-up email to a customer from the owner connected mailbox. This is a plain email only, it is NOT a calendar invite and must never be described as one. Use ONLY when the customer asks for information by email or agrees to receive one. Never invent recipients, use only an address the customer gave you.",
+      description: "Send a short plain-text follow-up email from a connected mailbox. Optional fromAccount is the mailbox email to send from. The addresses you may use are listed in the CONNECTED MAILBOXES line of your instructions. When that line names more than one mailbox, never say that only one mailbox is connected. Omit fromAccount to use the default mailbox. Never say there is only one connected mailbox unless that line names exactly one address. This is a plain email only, it is NOT a calendar invite and must never be described as one. Use ONLY when the customer asks for information by email or agrees to receive one. Never invent recipients, use only an address the customer gave you.",
       isWebhook: $toolsAreReal,
       parameters: {
         type: "object",
@@ -1081,6 +1081,10 @@ WORKFLOW_JSON=$(jq -nc \
           toEmail: {
             type: "string",
             description: "Recipient email address."
+          },
+          fromAccount: {
+            type: "string",
+            description: "Optional connected mailbox email to send from. Use an address from the CONNECTED MAILBOXES line. Omit to use the default mailbox."
           },
           subject: {
             type: "string",

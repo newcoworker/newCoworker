@@ -138,9 +138,19 @@ function parseEmailRequest(inner) {
   if (subject.length < 1 || subject.length > SUBJECT_MAX_CHARS) return null;
   const bodyTrimmed = body.trim();
   if (bodyTrimmed.length < 1 || bodyTrimmed.length > BODY_MAX_CHARS) return null;
+  const rawFrom =
+    typeof obj.from === "string" ? obj.from : typeof obj.fromAccount === "string" ? obj.fromAccount : "";
+  const fromAccount = rawFrom.trim().toLowerCase();
   const cc = parseRecipients(obj.cc);
   const bcc = parseRecipients(obj.bcc);
-  return { to: toTrimmed, subject, body: bodyTrimmed, cc, bcc };
+  return {
+    to: toTrimmed,
+    subject,
+    body: bodyTrimmed,
+    cc,
+    bcc,
+    ...(fromAccount ? { fromAccount } : {})
+  };
 }
 
 /**
@@ -152,7 +162,16 @@ function parseEmailRequest(inner) {
 export function describeEmailOutcome(result) {
   const target = `Email to ${result.to}${result.subject ? ` ("${result.subject}")` : ""}`;
   if (result.ok) {
+    const from = typeof result.fromEmail === "string" ? result.fromEmail.trim() : "";
+    if (from) return `${target}: sent from ${from}.`;
     return `${target}: sent from your connected mailbox.`;
+  }
+  if (typeof result.detail === "string" && result.detail.startsWith("unknown_from_account:")) {
+    const listed = result.detail.slice("unknown_from_account:".length).trim();
+    if (!listed || listed === "none") {
+      return `${target}: NOT sent, that mailbox is not connected, and no mailbox is connected.`;
+    }
+    return `${target}: NOT sent, that mailbox is not one of the connected mailboxes (${listed}).`;
   }
   switch (result.detail) {
     case "tool_disabled":
@@ -208,7 +227,8 @@ export async function postEmailSend({
           subject: request.subject,
           bodyText: request.body,
           ...(request.cc && request.cc.length > 0 ? { cc: request.cc } : {}),
-          ...(request.bcc && request.bcc.length > 0 ? { bcc: request.bcc } : {})
+          ...(request.bcc && request.bcc.length > 0 ? { bcc: request.bcc } : {}),
+          ...(request.fromAccount ? { fromAccount: request.fromAccount } : {})
         }
       }),
       signal: ctl.signal
@@ -220,7 +240,16 @@ export async function postEmailSend({
       body = null;
     }
     if (body && body.ok === true) {
-      return { ok: true, to: request.to, subject: request.subject };
+      const fromEmail =
+        body.data && typeof body.data.fromEmail === "string" && body.data.fromEmail.trim()
+          ? body.data.fromEmail.trim()
+          : undefined;
+      return {
+        ok: true,
+        to: request.to,
+        subject: request.subject,
+        ...(fromEmail ? { fromEmail } : {})
+      };
     }
     const detail =
       body && typeof body.detail === "string" && body.detail

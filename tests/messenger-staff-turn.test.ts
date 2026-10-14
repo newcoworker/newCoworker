@@ -105,7 +105,8 @@ function context(overrides: Partial<OwnerSurfaceContext> = {}): OwnerSurfaceCont
     businessContextBlock: null,
     bridgeExtraTools: null,
     overCap: false,
-    ...overrides
+    ...overrides,
+    mailFromAddresses: overrides.mailFromAddresses ?? []
   };
 }
 

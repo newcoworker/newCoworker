@@ -6,7 +6,13 @@ vi.mock("@/lib/rowboat/gateway-token", () => ({
 }));
 
 vi.mock("@/lib/email/owner-mailbox", () => ({
-  sendFromOwnerMailbox: vi.fn()
+  sendFromOwnerMailbox: vi.fn(),
+  sendFromMailboxConnection: vi.fn()
+}));
+
+vi.mock("@/lib/voice-tools/connections", () => ({
+  listMailCapableConnections: vi.fn(async () => []),
+  providerFromKey: (key: string) => (key === "outlook" ? "microsoft" : "google")
 }));
 
 vi.mock("@/lib/db/agent-tool-settings", () => ({
@@ -23,7 +29,8 @@ vi.mock("@/lib/db/email-log", () => ({
 
 import { POST } from "@/app/api/voice/tools/dashboard-email/route";
 import { verifyGatewayTokenForBusiness } from "@/lib/rowboat/gateway-token";
-import { sendFromOwnerMailbox } from "@/lib/email/owner-mailbox";
+import { sendFromMailboxConnection, sendFromOwnerMailbox } from "@/lib/email/owner-mailbox";
+import { listMailCapableConnections } from "@/lib/voice-tools/connections";
 import { isAgentToolEnabled } from "@/lib/db/agent-tool-settings";
 import { recordOutboundAssistantEmail } from "@/lib/db/email-log";
 
@@ -90,7 +97,7 @@ describe("POST /api/voice/tools/dashboard-email", () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({
       ok: true,
-      data: { messageId: null, provider: "microsoft" }
+      data: { messageId: null, provider: "microsoft", fromEmail: "owner@biz.com" }
     });
     expect(vi.mocked(sendFromOwnerMailbox)).toHaveBeenCalledWith(businessId, {
       toEmail: "lead@example.com",
@@ -110,6 +117,40 @@ describe("POST /api/voice/tools/dashboard-email", () => {
       ccEmails: [],
       bccEmails: []
     });
+  });
+
+  it("sends from the named mailbox and refuses an unknown choice", async () => {
+    vi.mocked(listMailCapableConnections).mockResolvedValueOnce([
+      {
+        provider_config_key: "gmail",
+        connection_id: "cx-quinn",
+        metadata: { provider_account_email: "redacted03@example.com" }
+      }
+    ] as never);
+    vi.mocked(sendFromMailboxConnection).mockResolvedValue({
+      ok: true,
+      provider: "google",
+      messageId: "m-q",
+      threadId: null,
+      fromEmail: "redacted03@example.com"
+    });
+    const res = await POST(
+      makeRequest({
+        businessId,
+        args: { ...validArgs, fromAccount: "redacted03@example.com" }
+      })
+    );
+    expect(await res.json()).toEqual({
+      ok: true,
+      data: { messageId: "m-q", provider: "google", fromEmail: "redacted03@example.com" }
+    });
+    expect(sendFromOwnerMailbox).not.toHaveBeenCalled();
+
+    vi.mocked(listMailCapableConnections).mockResolvedValueOnce([]);
+    const refused = await POST(
+      makeRequest({ businessId, args: { ...validArgs, fromAccount: "nobody@example.com" } })
+    );
+    expect(await refused.json()).toEqual({ ok: false, detail: "unknown_from_account:none" });
   });
 
   it("forwards email_not_connected from the mailbox layer", async () => {

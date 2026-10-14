@@ -136,7 +136,9 @@ vi.mock("@/lib/voice-tools/connections", () => ({
   // Default: nothing connected, the integrations status line still renders
   // (with "not connected" arms); tests that exercise providers override.
   resolveCalendarConnection: vi.fn(async () => null),
-  resolveEmailConnection: vi.fn(async () => null)
+  resolveEmailConnection: vi.fn(async () => null),
+  listMailCapableConnections: vi.fn(async () => []),
+  providerFromKey: (key: string) => (key === "outlook" ? "microsoft" : "google")
 }));
 
 vi.mock("@/lib/db/business-members", () => ({
@@ -207,6 +209,7 @@ import {
 } from "@/lib/dashboard-chat/inline-turn";
 import { scheduleCaptureOwnerRuleInline } from "@/lib/dashboard-chat/schedule-memory-capture";
 import {
+  listMailCapableConnections,
   resolveCalendarConnection,
   resolveEmailConnection
 } from "@/lib/voice-tools/connections";
@@ -556,6 +559,39 @@ describe("POST /api/dashboard/chat, email tool preamble (Settings → Coworker t
     expect(block.content).toContain("include NO block at all");
   });
 
+  it("names every connected mailbox and forbids the only-one claim", async () => {
+    gateStates(true);
+    vi.mocked(listMailCapableConnections).mockResolvedValueOnce([
+      {
+        provider_config_key: "google-mail",
+        connection_id: "cx-1",
+        metadata: { provider_account_email: "redacted05@example.com" }
+      },
+      {
+        provider_config_key: "gmail",
+        connection_id: "cx-2",
+        metadata: { provider_account_email: "redacted03@example.com" }
+      },
+      {
+        provider_config_key: "google",
+        connection_id: "cx-3",
+        metadata: { provider_account_email: "redacted04@example.com" }
+      }
+    ] as never);
+    await POST(jsonRequest({ businessId: BIZ, message: "send this from Quinn's email" }));
+    const { inputMessages } = vi.mocked(insertChatJob).mock.calls[0][0];
+    const block = inputMessages.find(
+      (m) => m.role === "system" && m.content.includes("EMAIL TOOL: ENABLED")
+    )!;
+    expect(block.content).toContain("redacted05@example.com");
+    expect(block.content).toContain("redacted03@example.com");
+    expect(block.content).toContain("redacted04@example.com");
+    expect(block.content).toContain("Never say that only one mailbox is connected");
+    expect(block.content).toContain("<one connected mailbox email, or omit>");
+    const line = inputMessages.find((m) => m.content.includes("CONNECTED INTEGRATIONS"))!;
+    expect(line.content).toContain("never say only one");
+  });
+
   it("keeps OWNER_PREAMBLE first, date line second, email block third", async () => {
     await POST(jsonRequest({ businessId: BIZ, message: "hi" }));
     const { inputMessages } = vi.mocked(insertChatJob).mock.calls[0][0];
@@ -664,11 +700,13 @@ describe("POST /api/dashboard/chat, connected-integrations status line", () => {
       providerConfigKey: "calendly-direct",
       connectionId: "c1"
     } as never);
-    vi.mocked(resolveEmailConnection).mockResolvedValueOnce({
-      provider: "google",
-      providerConfigKey: "google-mail",
-      connectionId: "e1"
-    } as never);
+    vi.mocked(listMailCapableConnections).mockResolvedValueOnce([
+      {
+        provider_config_key: "google-mail",
+        connection_id: "e1",
+        metadata: { provider_account_email: "owner@biz.com" }
+      }
+    ] as never);
     vi.mocked(listMessages).mockResolvedValueOnce([{ role: "user", content: "x" }] as never);
     await POST(jsonRequest({ businessId: BIZ, message: "hi" }));
     const { inputMessages, statelessInputMessages } = vi.mocked(insertChatJob).mock.calls[0][0];
@@ -677,7 +715,7 @@ describe("POST /api/dashboard/chat, connected-integrations status line", () => {
       expect(line).toBeDefined();
       expect(line!.content).toContain("Calendly");
       expect(line!.content).toContain("cannot book on their behalf");
-      expect(line!.content).toContain("Google mailbox connected");
+      expect(line!.content).toContain("connected: owner@biz.com");
     }
   });
 
@@ -687,6 +725,32 @@ describe("POST /api/dashboard/chat, connected-integrations status line", () => {
     expect(res.status).toBe(200);
     const { inputMessages } = vi.mocked(insertChatJob).mock.calls[0][0];
     expect(inputMessages.some((m) => m.content.includes("CONNECTED INTEGRATIONS"))).toBe(false);
+  });
+
+  it("omits the integrations line when the mailbox list fails, instead of saying not connected", async () => {
+    vi.mocked(listMailCapableConnections).mockRejectedValueOnce(new Error("db blip"));
+    const res = await POST(jsonRequest({ businessId: BIZ, message: "hi" }));
+    expect(res.status).toBe(200);
+    const { inputMessages } = vi.mocked(insertChatJob).mock.calls[0][0];
+    expect(inputMessages.some((m) => m.content.includes("CONNECTED INTEGRATIONS"))).toBe(false);
+    expect(inputMessages.some((m) => m.content.includes("Email mailbox: not connected"))).toBe(false);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "dashboard chat: mailbox list failed",
+      expect.objectContaining({ businessId: BIZ, error: "db blip" })
+    );
+  });
+
+  it("keeps a connected mailbox when the address list is empty but the resolver finds one", async () => {
+    vi.mocked(resolveEmailConnection).mockResolvedValueOnce({
+      provider: "google",
+      providerConfigKey: "google",
+      connectionId: "cx-legacy"
+    } as never);
+    await POST(jsonRequest({ businessId: BIZ, message: "hi" }));
+    const { inputMessages } = vi.mocked(insertChatJob).mock.calls[0][0];
+    const line = inputMessages.find((m) => m.content.includes("CONNECTED INTEGRATIONS"));
+    expect(line).toBeDefined();
+    expect(line!.content).toContain("Email mailbox: Google mailbox connected");
   });
 });
 

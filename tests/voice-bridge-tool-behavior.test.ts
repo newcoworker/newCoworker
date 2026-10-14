@@ -19,6 +19,34 @@ describe("withBlockingToolBehavior", () => {
     expect(stamped.map((d) => d.name)).toEqual(decls.map((d) => d.name));
   });
 
+  it("lists every mailbox on send_follow_up_email and forbids the only-one claim", () => {
+    const empty = buildVoiceToolDeclarations().find((d) => d.name === "send_follow_up_email")!;
+    expect(empty.description).toContain("fromAccount");
+    expect(empty.description).toContain("Never say there is only one connected mailbox");
+    const params = empty.parameters as { properties: { fromAccount?: unknown } };
+    expect(params.properties.fromAccount).toBeDefined();
+
+    const one = buildVoiceToolDeclarations({ mailFromAddresses: ["Quinn@Biz.com"] }).find(
+      (d) => d.name === "send_follow_up_email"
+    )!;
+    expect(one.description).toContain("quinn@biz.com");
+    expect(one.description).not.toContain("only one mailbox is connected");
+
+    const many = buildVoiceToolDeclarations({
+      mailFromAddresses: [
+        "redacted05@example.com",
+        "redacted03@example.com",
+        "redacted04@example.com",
+        "redacted05@example.com"
+      ]
+    }).find((d) => d.name === "send_follow_up_email")!;
+    expect(many.description).toContain("redacted05@example.com");
+    expect(many.description).toContain("redacted03@example.com");
+    expect(many.description).toContain("redacted04@example.com");
+    expect(many.description).toContain("Never say that only one mailbox is connected");
+    expect(many.description.match(/redacted05@example.com/g)).toHaveLength(1);
+  });
+
   it("stamps inline bridge tools on the way out to Gemini Live", () => {
     const bridge = readFileSync(
       join(ROOT, "vps/voice-bridge/src/gemini-telnyx-bridge.ts"),

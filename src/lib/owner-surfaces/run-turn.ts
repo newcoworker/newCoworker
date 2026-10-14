@@ -222,6 +222,7 @@ export async function runOwnerSurfaceTurn(
       speaker,
       speakerRef,
       emailToolEnabled: context.emailToolEnabled,
+      mailFromAddresses: context.mailFromAddresses,
       timezone: context.timezone,
       integrationsLine: context.integrationsLine,
       bookingLinkLine: context.bookingLinkLine,
