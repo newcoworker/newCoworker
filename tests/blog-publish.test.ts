@@ -23,6 +23,7 @@ import {
   processBlogPublishSweep,
   runBlogPublishSideEffects
 } from "@/lib/blog/publish";
+import { SITE_URL } from "@/lib/marketing/site-url";
 import {
   listDueScheduledBlogPosts,
   transitionBlogPost,
@@ -135,6 +136,7 @@ describe("runBlogPublishSideEffects", () => {
       emailed: 0,
       emailErrors: 0,
       crossPosted: false,
+      facebookCrossPosted: false,
       indexNowSubmitted: false
     });
     expect(sendEmail).not.toHaveBeenCalled();
@@ -241,10 +243,13 @@ describe("runBlogPublishSideEffects", () => {
         business_id: "biz-1",
         caption: "x".repeat(2200),
         media_url: "https://proj.supabase.co/storage/v1/object/public/blog-images/cover.png",
+        platform: "instagram",
+        blog_slug: "big-feature",
         status: "draft"
       },
       DB
     );
+    expect(insertSocial).toHaveBeenCalledTimes(1);
   });
 
   it("schedules the cross-post immediately when the toggle is on", async () => {
@@ -262,11 +267,71 @@ describe("runBlogPublishSideEffects", () => {
     });
     expect(insertSocial).toHaveBeenCalledWith(
       expect.objectContaining({
+        platform: "instagram",
         status: "scheduled",
         publish_at: "2026-07-20T15:00:00.000Z"
       }),
       DB
     );
+  });
+
+  it("queues a Facebook row with the post URL when the gate is on, and an Instagram failure does not block it", async () => {
+    vi.stubEnv("RESEND_API_KEY", "");
+    const insertSocial = vi
+      .fn()
+      .mockRejectedValueOnce("ig down")
+      .mockResolvedValueOnce({ id: "sp-fb" });
+    const result = await runBlogPublishSideEffects(post({ featured_image_path: "cover.png" }), {
+      client: DB,
+      loadSettings: async () =>
+        settings({
+          instagram_business_id: "biz-1",
+          facebook_page_publish_enabled: true,
+          instagram_publish_immediately: true
+        }),
+      loadSubscribers: async () => [],
+      sendEmail: vi.fn() as never,
+      insertSocial: insertSocial as never,
+      now: () => new Date("2026-07-20T15:00:00.000Z")
+    });
+    expect(result.crossPosted).toBe(false);
+    expect(result.facebookCrossPosted).toBe(true);
+    expect(insertSocial).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        platform: "facebook",
+        blog_slug: "big-feature",
+        status: "scheduled",
+        publish_at: "2026-07-20T15:00:00.000Z",
+        caption: `Your coworker does a new thing.\n\n${SITE_URL}/blog/big-feature`
+      }),
+      DB
+    );
+  });
+
+  it("still records the Instagram row when the Facebook insert fails", async () => {
+    vi.stubEnv("RESEND_API_KEY", "");
+    const insertSocial = vi
+      .fn()
+      .mockResolvedValueOnce({ id: "sp-ig" })
+      .mockRejectedValueOnce(new Error("fb down"));
+    const result = await runBlogPublishSideEffects(
+      post({ featured_image_path: "cover.png", excerpt: "x".repeat(3000) }),
+      {
+        client: DB,
+        loadSettings: async () =>
+          settings({ instagram_business_id: "biz-1", facebook_page_publish_enabled: true }),
+        loadSubscribers: async () => [],
+        sendEmail: vi.fn() as never,
+        insertSocial: insertSocial as never
+      }
+    );
+    expect(result.crossPosted).toBe(true);
+    expect(result.facebookCrossPosted).toBe(false);
+    const fbCall = insertSocial.mock.calls[1][0] as { caption: string; platform: string };
+    expect(fbCall.platform).toBe("facebook");
+    expect(fbCall.caption.length).toBeLessThanOrEqual(2200);
+    expect(fbCall.caption.endsWith(`${SITE_URL}/blog/big-feature`)).toBe(true);
   });
 
   it("degrades gracefully when the cross-post insert or settings load fails", async () => {
@@ -293,6 +358,37 @@ describe("runBlogPublishSideEffects", () => {
       insertSocial: vi.fn() as never
     });
     expect(failedSettings.crossPosted).toBe(false);
+    expect(failedSettings.facebookCrossPosted).toBe(false);
+
+    const failedSettingsError = await runBlogPublishSideEffects(post(), {
+      client: DB,
+      loadSettings: async () => {
+        throw new Error("settings boom");
+      },
+      loadSubscribers: async () => [],
+      sendEmail: vi.fn() as never,
+      insertSocial: vi.fn() as never
+    });
+    expect(failedSettingsError.crossPosted).toBe(false);
+    expect(failedSettingsError.facebookCrossPosted).toBe(false);
+  });
+
+  it("logs a non-Error Facebook insert failure without dropping Instagram", async () => {
+    vi.stubEnv("RESEND_API_KEY", "");
+    const insertSocial = vi
+      .fn()
+      .mockResolvedValueOnce({ id: "sp-ig" })
+      .mockRejectedValueOnce("fb socket");
+    const result = await runBlogPublishSideEffects(post({ featured_image_path: "cover.png" }), {
+      client: DB,
+      loadSettings: async () =>
+        settings({ instagram_business_id: "biz-1", facebook_page_publish_enabled: true }),
+      loadSubscribers: async () => [],
+      sendEmail: vi.fn() as never,
+      insertSocial: insertSocial as never
+    });
+    expect(result.crossPosted).toBe(true);
+    expect(result.facebookCrossPosted).toBe(false);
   });
 });
 
@@ -313,7 +409,8 @@ describe("processBlogPublishSweep", () => {
 
     const result = await processBlogPublishSweep({
       client: DB,
-      loadSettings: async () => settings({ instagram_business_id: "biz-1" }),
+      loadSettings: async () =>
+        settings({ instagram_business_id: "biz-1", facebook_page_publish_enabled: true }),
       loadSubscribers: async () => [subscriber()],
       sendEmail: sendEmail as never,
       insertSocial: insertSocial as never,
@@ -332,6 +429,7 @@ describe("processBlogPublishSweep", () => {
       emailed: 1,
       emailErrors: 0,
       crossPosted: 1,
+      facebookCrossPosted: 1,
       indexNowSubmitted: 1,
       errors: []
     });

@@ -53,6 +53,12 @@ export type BlogSettingsRow = {
   auto_feature_enabled: boolean;
   instagram_business_id: string | null;
   instagram_publish_immediately: boolean;
+  /**
+   * Off: Facebook rows stay scheduled, and a blog publish does not queue one.
+   * On: the social sweep publishes due Facebook Page photos when the Page
+   * token grants pages_manage_posts.
+   */
+  facebook_page_publish_enabled: boolean;
 };
 
 export type BlogSubscriberRow = {
