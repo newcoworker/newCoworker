@@ -2,13 +2,16 @@
  * POST /api/oauth/decision, the consent page's Approve/Deny handler.
  *
  * Session-cookie authenticated (the browser form post from /oauth/consent;
- * CSRF origin checks apply normally). Approve/deny run against Supabase
- * Auth AS THE SIGNED-IN USER, then the browser is redirected back to the
- * OAuth client with the authorization code (or access_denied error).
+ * CSRF origin checks apply normally). An authorization id prefixed `ncwoa_`
+ * is decided by this app. Anything else is an in-flight Supabase Auth grant,
+ * approved or denied AS THE SIGNED-IN USER. The browser is then redirected
+ * back to the OAuth client with the authorization code (or access_denied).
  */
 
 import { NextResponse } from "next/server";
 import { getAuthUser } from "@/lib/auth";
+import { decideMcpAuthorization, supabaseMcpOAuthRepo } from "@/lib/mcp/oauth-flow";
+import { isMcpOAuthAuthorizationId } from "@/lib/mcp/oauth-tokens";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
@@ -36,6 +39,31 @@ export async function POST(request: Request) {
       { error: "VALIDATION_ERROR", message: "decision must be approve or deny" },
       { status: 400 }
     );
+  }
+
+  if (isMcpOAuthAuthorizationId(authorizationId)) {
+    if (!user.email) {
+      return NextResponse.json(
+        { error: "VALIDATION_ERROR", message: "This account has no email" },
+        { status: 400 }
+      );
+    }
+    const outcome = await decideMcpAuthorization(
+      authorizationId,
+      decision,
+      { userId: user.userId, email: user.email },
+      supabaseMcpOAuthRepo(),
+      Date.now()
+    );
+    if (outcome.kind === "error") {
+      return NextResponse.json(
+        { error: "OAUTH_DECISION_FAILED", message: outcome.message },
+        { status: outcome.status }
+      );
+    }
+    // Location is set directly so a private scheme (cursor://) survives.
+    // 303: the browser arrived via form POST; the client callback must be GET.
+    return new NextResponse(null, { status: 303, headers: { location: outcome.url } });
   }
 
   const supabase = await createSupabaseServerClient();

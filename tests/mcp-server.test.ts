@@ -27,6 +27,7 @@ import {
   MCP_MAX_DURATION_SECONDS,
   withMcpAuthMeta
 } from "@/lib/mcp/server";
+import { signMcpAccessToken } from "@/lib/mcp/oauth-tokens";
 import { MCP_ROUTES } from "@/lib/mcp/routes";
 
 const CALLER = { userId: "user-123", email: "owner@example.com" };
@@ -145,6 +146,25 @@ describe("createMcpRouteHandlers", () => {
     const res = await POST(post(INITIALIZE, "obviously-not-a-jwt"));
     expect(res.status).toBe(401);
     expect(verifySupabaseAccessToken).not.toHaveBeenCalled();
+  });
+
+  it("accepts an access token this app issued without asking Supabase", async () => {
+    process.env.INTEGRATIONS_ENCRYPTION_KEY = "mcp-oauth-server-test-key";
+    const token = signMcpAccessToken(
+      {
+        issuer: "https://app.example",
+        userId: CALLER.userId,
+        email: CALLER.email,
+        aud: "https://app.example/api/mcp",
+        scope: "openid email"
+      },
+      Date.now()
+    );
+    const { POST } = createMcpRouteHandlers({ client: "claude" });
+    const res = await POST(post(INITIALIZE, token ?? undefined));
+    expect(res.status).toBe(200);
+    expect(verifySupabaseAccessToken).not.toHaveBeenCalled();
+    delete process.env.INTEGRATIONS_ENCRYPTION_KEY;
   });
 
   it("still asks Supabase about a JWT-shaped bearer", async () => {

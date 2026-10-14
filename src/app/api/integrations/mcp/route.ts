@@ -4,8 +4,9 @@
  * /dashboard/integrations/{claude,chatgpt}.
  *
  *   DELETE {businessId, client}  → best-effort revoke of the CALLER's OAuth
- *                                  grant at Supabase Auth, then clear the
- *                                  business's status rows for that assistant.
+ *                                  grant (this app, and any older Supabase
+ *                                  Auth grant), then clear the business's
+ *                                  status rows for that assistant.
  *
  * There is no connect counterpart: connecting happens inside Claude or
  * ChatGPT, and the tile lights when the assistant makes its first authorized
@@ -64,7 +65,11 @@ export async function DELETE(request: Request) {
     );
     // Session-scoped client on purpose: the service client holds no grants.
     const revoke = callerIsConnectedHere
-      ? await revokeMcpGrantsForClient(await createSupabaseServerClient(), body.client)
+      ? await revokeMcpGrantsForClient(
+          await createSupabaseServerClient(),
+          body.client,
+          user.userId
+        )
       : { revoked: 0, skippedReason: "caller_not_connected_here" as const };
 
     const cleared = await deleteMcpConnectorStatus(body.businessId, body.client);

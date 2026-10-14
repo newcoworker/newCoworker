@@ -4,6 +4,14 @@
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+const revokeStoredMcpOAuthGrants = vi.hoisted(() => vi.fn(async () => 0));
+const supabaseMcpOAuthRepo = vi.hoisted(() => vi.fn(() => ({ id: "repo" })));
+
+vi.mock("@/lib/mcp/oauth-flow", () => ({
+  revokeStoredMcpOAuthGrants,
+  supabaseMcpOAuthRepo
+}));
+
 import { grantMatchesClient, revokeMcpGrantsForClient } from "@/lib/mcp/grants";
 
 type Grant = { client: { id: string; name?: string | null; uri?: string | null } };
@@ -145,6 +153,60 @@ describe("revokeMcpGrantsForClient", () => {
 
   it("swallows a thrown Auth call rather than failing the disconnect", async () => {
     const { supabase } = makeClient([], { throwOnList: true });
+    expect(await revokeMcpGrantsForClient(supabase, "claude")).toEqual({
+      revoked: 0,
+      skippedReason: "revoke_failed"
+    });
+  });
+
+  it("revokes grants this app issued when the caller id is passed", async () => {
+    revokeStoredMcpOAuthGrants.mockResolvedValueOnce(1);
+    const { supabase, revokeGrant } = makeClient([]);
+    expect(await revokeMcpGrantsForClient(supabase, "claude", "user-1")).toEqual({
+      revoked: 1,
+      skippedReason: null
+    });
+    expect(revokeGrant).not.toHaveBeenCalled();
+    expect(revokeStoredMcpOAuthGrants).toHaveBeenCalledWith(
+      "user-1",
+      "claude",
+      { id: "repo" },
+      expect.any(Number)
+    );
+  });
+
+  it("still revokes this app's grants when listing Supabase grants throws", async () => {
+    revokeStoredMcpOAuthGrants.mockResolvedValueOnce(2);
+    const { supabase } = makeClient([], { throwOnList: true });
+    expect(await revokeMcpGrantsForClient(supabase, "chatgpt", "user-1")).toEqual({
+      revoked: 2,
+      skippedReason: null
+    });
+  });
+
+  it("reports revoke_failed when this app's revoke throws and nothing else landed", async () => {
+    revokeStoredMcpOAuthGrants.mockRejectedValueOnce(new Error("db down"));
+    const { supabase } = makeClient([]);
+    expect(await revokeMcpGrantsForClient(supabase, "claude", "user-1")).toEqual({
+      revoked: 0,
+      skippedReason: "revoke_failed"
+    });
+  });
+
+  it("keeps a Supabase revoke that landed when this app's revoke throws", async () => {
+    revokeStoredMcpOAuthGrants.mockRejectedValueOnce(new Error("db down"));
+    const { supabase } = makeClient([{ client: { id: "g1", name: "Claude" } }]);
+    expect(await revokeMcpGrantsForClient(supabase, "claude", "user-1")).toEqual({
+      revoked: 1,
+      skippedReason: null
+    });
+  });
+
+  it("reports revoke_failed when the Supabase revoke itself throws", async () => {
+    const { supabase } = makeClient([{ client: { id: "g1", name: "Claude" } }]);
+    supabase.auth.oauth.revokeGrant = vi.fn(async () => {
+      throw new Error("network");
+    });
     expect(await revokeMcpGrantsForClient(supabase, "claude")).toEqual({
       revoked: 0,
       skippedReason: "revoke_failed"

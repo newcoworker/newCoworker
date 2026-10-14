@@ -11,6 +11,7 @@
 import type { AuthInfo } from "@modelcontextprotocol/server";
 import { createMcpHandler, withMcpAuth } from "mcp-handler";
 import { verifySupabaseAccessToken } from "@/lib/mcp/auth";
+import { verifyIssuedMcpAccessToken } from "@/lib/mcp/oauth-tokens";
 import { mcpResourceMetadataPath, type McpClient } from "@/lib/mcp/routes";
 import { registerMcpTools } from "@/lib/mcp/registry";
 
@@ -121,7 +122,13 @@ export function createMcpRouteHandlers(options: {
     bearerToken?: string
   ): Promise<AuthInfo | undefined> => {
     if (!bearerToken || !looksLikeJwt(bearerToken)) return undefined;
-    const user = await verifySupabaseAccessToken(bearerToken);
+    // Our own access tokens first (local HMAC, no network). A Supabase Auth
+    // JWT falls through so a connector that signed in before this app was
+    // the authorization server keeps working until it signs in again.
+    const issued = verifyIssuedMcpAccessToken(bearerToken);
+    const user = issued
+      ? { userId: issued.userId, email: issued.email }
+      : await verifySupabaseAccessToken(bearerToken);
     if (!user) return undefined;
     // No connection-status stamp here. This point knows the user and the
     // client but NOT the business, and a status row without one is what
