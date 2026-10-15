@@ -8642,7 +8642,7 @@ async function notifyLeadOwnerStep(
         action.message,
         screenshotUrl,
         claimer,
-        action.attachScreenshot
+        action.attachScreenshot === true
       );
     }
   }

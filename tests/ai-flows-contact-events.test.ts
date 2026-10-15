@@ -1007,7 +1007,11 @@ describe("enqueueContactEventRuns hydration", () => {
 
 describe("holdQueuedContactRunsUntil", () => {
   function holdDb(opts: {
-    rows?: { id?: string; earliest_claim_at?: string | null }[] | null;
+    rows?: {
+      id?: string;
+      earliest_claim_at?: string | null;
+      context?: { trigger?: { tag?: unknown } } | null;
+    }[] | null;
     listError?: { message: string } | null;
     updateError?: { message: string } | null;
     throwOn?: "list" | "update";
@@ -1068,12 +1072,15 @@ describe("holdQueuedContactRunsUntil", () => {
   });
 
   it("moves a queued run forward and leaves a later hold alone", async () => {
+    const tag = (name: string) => ({ context: { trigger: { tag: name } } });
     const { db, updates, filters } = holdDb({
       rows: [
-        { id: "sooner", earliest_claim_at: "2026-10-16T12:00:00.000Z" },
-        { id: "later", earliest_claim_at: "2026-10-17T15:00:00.000Z" },
-        { id: "unset", earliest_claim_at: null },
-        { earliest_claim_at: null }
+        { id: "sooner", earliest_claim_at: "2026-10-16T12:00:00.000Z", ...tag("Needs Follow Up") },
+        { id: "later", earliest_claim_at: "2026-10-17T15:00:00.000Z", ...tag("Needs Follow Up") },
+        { id: "unset", earliest_claim_at: null, ...tag("needs follow up") },
+        { id: "other", earliest_claim_at: null, ...tag("VIP") },
+        { id: "blank", earliest_claim_at: null, context: { trigger: { tag: 4 } } },
+        { earliest_claim_at: null, ...tag("Needs Follow Up") }
       ]
     });
     expect(
@@ -1088,8 +1095,7 @@ describe("holdQueuedContactRunsUntil", () => {
     expect(filters).toEqual(
       expect.arrayContaining([
         { col: "context->trigger->>from", val: "+16025550100" },
-        { col: "context->trigger->>channel", val: "tag_changed" },
-        { col: "context->trigger->>tag", val: "Needs Follow Up" }
+        { col: "context->trigger->>channel", val: "tag_changed" }
       ])
     );
     expect(updates.map((u) => u.iso)).toEqual([
@@ -1104,7 +1110,7 @@ describe("holdQueuedContactRunsUntil", () => {
       await holdQueuedContactRunsUntil(listed.db, BIZ, "+16025550100", "2026-10-16T15:00:00.000Z", "Needs Follow Up")
     ).toBe(0);
     const updated = holdDb({
-      rows: [{ id: "run-1", earliest_claim_at: null }],
+      rows: [{ id: "run-1", earliest_claim_at: null, context: { trigger: { tag: "Needs Follow Up" } } }],
       updateError: { message: "nope" }
     });
     expect(

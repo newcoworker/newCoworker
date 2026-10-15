@@ -2325,11 +2325,16 @@ async function tryFollowUpTag(args: FollowUpTagArgs): Promise<Response | null> {
   // An email-keyed contact has nothing to dial. When the paste includes a
   // phone, move that row onto the number (or onto the phone row that already
   // exists) before the tag, so the cadence does not start on `email:`.
-  if (target.phone.startsWith("email:") && parsed.phone) {
-    if (staff.isStaff(parsed.phone)) {
+  const pastedPhone = (parsed.phone ?? "").trim();
+  if (target.phone.startsWith("email:") && pastedPhone) {
+    if (staff.isStaff(pastedPhone, null)) {
       return await ack(followUpStaffBlockedText(target.name || "that contact"), "fu-staff");
     }
-    target = await promoteEmailKeyedFollowUp(supabase, businessId, target, parsed);
+    target = await promoteEmailKeyedFollowUp(supabase, businessId, target, {
+      phone: pastedPhone,
+      email: parsed.email ?? "",
+      name: parsed.name
+    });
   }
   // Already tagged: confirm rather than re-writing. A second write would emit
   // a second tag_changed event and enroll the lead in a second cadence.

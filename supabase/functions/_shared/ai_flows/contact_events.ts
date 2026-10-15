@@ -489,20 +489,28 @@ export async function holdQueuedContactRunsUntil(
   try {
     const { data, error } = await supabase
       .from("ai_flow_runs")
-      .select("id, earliest_claim_at")
+      .select("id, earliest_claim_at, context")
       .eq("business_id", businessId)
       .in("status", ["queued", "running"])
       .eq("context->trigger->>from", key)
       .eq("context->trigger->>channel", "tag_changed")
-      .eq("context->trigger->>tag", tagName)
       .limit(20);
     if (error) {
       console.error("hold follow-up runs", error);
       return 0;
     }
     const iso = new Date(notBeforeMs).toISOString();
+    const wanted = tagName.toLowerCase();
     let held = 0;
-    for (const row of (data ?? []) as { id?: string; earliest_claim_at?: string | null }[]) {
+    for (const row of (data ?? []) as {
+      id?: string;
+      earliest_claim_at?: string | null;
+      context?: { trigger?: { tag?: unknown } } | null;
+    }[]) {
+      // The tag on the run is whatever spelling enrolled the lead. The
+      // already-tagged check is case-insensitive, so this hold is too.
+      const rowTag = typeof row.context?.trigger?.tag === "string" ? row.context.trigger.tag : "";
+      if (rowTag.trim().toLowerCase() !== wanted) continue;
       if (!row.id) continue;
       const current = row.earliest_claim_at ? Date.parse(row.earliest_claim_at) : NaN;
       if (Number.isFinite(current) && current >= notBeforeMs) continue;
