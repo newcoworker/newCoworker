@@ -396,6 +396,7 @@ describe("flow edit step patch prompt", () => {
     expect(text).toContain("patch.clear");
     expect(text).toContain("send only the keys that change");
     expect(text).toContain("must still contain every additional trigger");
+    expect(text).toContain("send both");
   });
 
   it("asks for a patch, the current definition, and the guesses", () => {

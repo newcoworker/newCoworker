@@ -199,7 +199,7 @@ export async function editAiFlowTool(
     return {
       ok: false,
       message:
-        `This change would alter what the automation DOES (${describeRisk(risk, liveStep)}), not just its wording, and that is not something to approve from a text message. NOTHING was changed and nothing was saved anywhere, so there is no pending change waiting. Tell the owner plainly that this one needs to be made where they can see the whole automation: ${dashboardPointer(flow.id)}, or by asking you again from the dashboard chat.`
+        `This change would alter what the automation DOES (${describeRisk(risk, liveStep, diff.topLevelChange)}), not just its wording, and that is not something to approve from a text message. NOTHING was changed and nothing was saved anywhere, so there is no pending change waiting. Tell the owner plainly that this one needs to be made where they can see the whole automation: ${dashboardPointer(flow.id)}, or by asking you again from the dashboard chat.`
     };
   }
 
@@ -247,11 +247,21 @@ export async function editAiFlowTool(
   };
 }
 
-function describeRisk(risk: string, liveStep: number | null): string {
+function describeRisk(
+  risk: string,
+  liveStep: number | null,
+  topLevel: "none" | "options" | "schedule"
+): string {
   // `in_flight` is only ever reached with a non-null liveStep: the class is
   // defined by the divergence sitting at or before a parked run's index.
   if (risk === "in_flight") {
     return `it adds or removes steps ahead of runs already at step ${liveStep}, which would resume them on the wrong instruction`;
+  }
+  if (topLevel === "options") {
+    return "it changes an automation option, such as whether the coworker still replies or whether repeat leads are skipped";
+  }
+  if (topLevel === "schedule") {
+    return "it changes the hours the automation may send, how far apart bulk runs start, or the extra ways it can start";
   }
   if (risk === "behavioral") {
     return "it changes what a step DOES on a web page, or whether a step runs at all, which cannot be checked from the sentence describing it";

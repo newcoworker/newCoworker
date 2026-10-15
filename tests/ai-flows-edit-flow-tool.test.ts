@@ -393,6 +393,50 @@ describe("editAiFlowTool: blast radius", () => {
     expect(deps.stageEdit).not.toHaveBeenCalled();
   });
 
+  it("explains an options or hours refusal in those words, not as a page edit", async () => {
+    const base = {
+      ...DEFINITION,
+      options: { suppressDefaultReply: false },
+      timeWindow: { timezone: "America/Phoenix", start: "09:00", end: "17:00" }
+    } as AiFlowDefinition;
+    const optionsEdit = {
+      ...base,
+      options: { suppressDefaultReply: true }
+    } as AiFlowDefinition;
+    const optionsRes = await editAiFlowTool(
+      BIZ,
+      ARGS,
+      happyDeps({
+        listFlows: vi.fn(async () => [flowRow({ definition: base })]),
+        compileEdit: vi.fn(async () => ({ ok: true as const, definition: optionsEdit, warnings: [] })),
+        surfaceKind: "text"
+      })
+    );
+    expect(optionsRes.ok).toBe(false);
+    if (!optionsRes.ok) {
+      expect(optionsRes.message).toContain("automation option");
+      expect(optionsRes.message).not.toContain("web page");
+    }
+
+    const hoursEdit = {
+      ...base,
+      timeWindow: { timezone: "America/Phoenix", start: "08:00", end: "17:00" }
+    } as AiFlowDefinition;
+    const hoursRes = await editAiFlowTool(
+      BIZ,
+      ARGS,
+      happyDeps({
+        listFlows: vi.fn(async () => [flowRow({ definition: base })]),
+        compileEdit: vi.fn(async () => ({ ok: true as const, definition: hoursEdit, warnings: [] })),
+        surfaceKind: "text"
+      })
+    );
+    expect(hoursRes.ok).toBe(false);
+    if (!hoursRes.ok) {
+      expect(hoursRes.message).toContain("hours the automation may send");
+    }
+  });
+
   it("still STAGES that same browse edit on a rich surface, where the owner can see it", async () => {
     const deps = happyDeps({
       listFlows: vi.fn(async () => [flowRow({ definition: BROWSE_BASE })]),

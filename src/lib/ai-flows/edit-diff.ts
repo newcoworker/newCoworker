@@ -195,7 +195,11 @@ export function diffFlowDefinitions(
   if (renamedTo) summary.push(`Renames the automation to "${renamedTo}".`);
   if (triggerChanged) summary.push("Changes what STARTS the automation (its trigger).");
   if (triggersChanged) summary.push("Changes the extra ways the automation can start.");
-  if (timeWindowChanged) summary.push("Changes the hours when the automation may send.");
+  if (timeWindowChanged) {
+    summary.push(
+      `Hours change from ${describeWindow(before.timeWindow)} to ${describeWindow(after.timeWindow)}.`
+    );
+  }
   if (dripChanged) summary.push("Changes how far apart bulk runs start.");
   for (const key of optionKeys) {
     const beforeOptions = asRecord(before.options);
@@ -295,6 +299,34 @@ type PatchSuccess = { ok: true; definition: unknown };
 
 function isPlainObject(value: unknown): value is StepRecord {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function minutesOfDay(value: unknown): number | null {
+  if (typeof value !== "string") return null;
+  const match = /^(\d{2}):(\d{2})$/.exec(value);
+  if (!match) return null;
+  const hours = Number(match[1]);
+  const minutes = Number(match[2]);
+  if (hours > 23 || minutes > 59) return null;
+  return hours * 60 + minutes;
+}
+
+/** True when the window crosses midnight. Null when it is missing or not a real window. */
+function windowWrapsMidnight(value: unknown): boolean | null {
+  if (!isPlainObject(value)) return null;
+  const start = minutesOfDay(value.start);
+  const end = minutesOfDay(value.end);
+  if (start === null || end === null || start === end) return null;
+  return start > end;
+}
+
+function describeWindow(value: unknown): string {
+  if (!isPlainObject(value)) return "(none)";
+  const start = typeof value.start === "string" ? value.start : "?";
+  const end = typeof value.end === "string" ? value.end : "?";
+  const zone = typeof value.timezone === "string" ? value.timezone : "unknown zone";
+  const days = Array.isArray(value.daysOfWeek) ? ` on days ${value.daysOfWeek.join(", ")}` : "";
+  return `${start}-${end} ${zone}${days}`;
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -540,7 +572,23 @@ export function applyFlowStepPatch(current: unknown, patch: unknown): PatchSucce
   if ("triggers" in patch) definition.triggers = patch.triggers;
   if ("options" in patch) definition.options = mergePlainObject(definition.options, patch.options as StepRecord);
   if ("timeWindow" in patch) {
-    definition.timeWindow = mergePlainObject(definition.timeWindow, patch.timeWindow as StepRecord);
+    const patchWindow = patch.timeWindow as StepRecord;
+    const merged = mergePlainObject(definition.timeWindow, patchWindow);
+    // A one-sided start or end can turn 09:00-17:00 into 18:00-17:00, which
+    // is a real overnight window, not a typo the schema rejects. The owner
+    // did not ask for that. Sending both bounds is an intentional wrap.
+    const setsBothBounds = "start" in patchWindow && "end" in patchWindow;
+    const beforeWraps = windowWrapsMidnight(definition.timeWindow);
+    const afterWraps = windowWrapsMidnight(merged);
+    if (
+      !setsBothBounds &&
+      beforeWraps !== null &&
+      afterWraps !== null &&
+      beforeWraps !== afterWraps
+    ) {
+      return { ok: false, reason: "time_window_order_flipped" };
+    }
+    definition.timeWindow = merged;
   }
   if ("drip" in patch) definition.drip = mergePlainObject(definition.drip, patch.drip as StepRecord);
   for (const name of clearNames) delete definition[name];

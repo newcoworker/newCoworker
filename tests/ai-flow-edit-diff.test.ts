@@ -137,7 +137,20 @@ describe("diffFlowDefinitions", () => {
     };
     const hoursDiff = diffFlowDefinitions(withOptions, hours as never);
     expect(hoursDiff.topLevelChange).toBe("schedule");
-    expect(hoursDiff.summary).toContain("Changes the hours when the automation may send.");
+    expect(hoursDiff.summary).toContain(
+      "Hours change from 09:00-17:00 America/Phoenix on days 1, 2, 3, 4, 5 to 08:00-17:00 America/Phoenix."
+    );
+    const addedHours = diffFlowDefinitions(BASE, {
+      ...BASE,
+      timeWindow: { timezone: "America/Phoenix", start: "09:00", end: "12:00" }
+    } as never);
+    expect(addedHours.summary.join("\n")).toContain("Hours change from (none) to 09:00-12:00 America/Phoenix.");
+    const oddHours = diffFlowDefinitions(
+      { ...BASE, timeWindow: { start: 1, end: "17:00" } } as never,
+      { ...BASE, timeWindow: { timezone: 1, end: 2 } } as never
+    );
+    expect(oddHours.summary.join("\n")).toContain("unknown zone");
+    expect(oddHours.summary.join("\n")).toContain("?");
     expect(classifyEditRisk(hoursDiff, 2)).toBe("structural");
 
     const paced = { ...withOptions, drip: { intervalMinutes: 30 } };
@@ -598,6 +611,38 @@ describe("applyFlowStepPatch", () => {
       { channel: "sms", conditions: [] },
       { channel: "manual" }
     ]);
+
+    expect(
+      applyFlowStepPatch(current, { timeWindow: { start: "20:00" } })
+    ).toEqual({ ok: false, reason: "time_window_order_flipped" });
+
+    const overnight = applyFlowStepPatch(current, {
+      timeWindow: { start: "20:00", end: "06:00" }
+    });
+    expect(overnight.ok).toBe(true);
+    if (!overnight.ok) return;
+    expect((overnight.definition as { timeWindow: { start: string; end: string } }).timeWindow).toMatchObject({
+      start: "20:00",
+      end: "06:00",
+      timezone: "America/Phoenix"
+    });
+
+    const withoutWindow = { ...TREE };
+    delete (withoutWindow as { timeWindow?: unknown }).timeWindow;
+    const created = applyFlowStepPatch(withoutWindow, {
+      timeWindow: { start: "10:00", end: "11:00", timezone: "America/Phoenix" }
+    });
+    expect(created.ok).toBe(true);
+
+    const zeroLength = applyFlowStepPatch(current, { timeWindow: { start: "17:00" } });
+    expect(zeroLength.ok).toBe(true);
+
+    const notAClock = applyFlowStepPatch(current, { timeWindow: { start: "99:99" } });
+    expect(notAClock.ok).toBe(true);
+    const notAString = applyFlowStepPatch(current, { timeWindow: { start: "nope" } });
+    expect(notAString.ok).toBe(true);
+    const numericBound = applyFlowStepPatch(current, { timeWindow: { start: 800 } });
+    expect(numericBound.ok).toBe(true);
   });
 
   it("keeps several adds at the same place in the order the patch listed them", () => {
