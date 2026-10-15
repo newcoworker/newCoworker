@@ -80,6 +80,13 @@ export type ContactEventInput = {
    * instance (e.g. `ce:<runId>:<stepIndex>:<tag>` for worker writes).
    */
   dedupeKey: string;
+  /**
+   * Hold the enqueued run until this instant (a teammate's "start follow up
+   * tomorrow"). The worker's claim skips a run whose earliest_claim_at is
+   * still in the future, which is how every cadence waits without each flow
+   * learning a new step. Invalid values are ignored.
+   */
+  notBeforeIso?: string;
 };
 
 /** Flow-listing page size (paged so no enabled flow is silently skipped). */
@@ -397,7 +404,12 @@ export async function enqueueContactEventRuns(
       // of contacts through THIS path, exactly the burst drip exists for.
       // Best-effort: a read failure enqueues immediately (mirrors the
       // Node-side enqueueAiFlowRun).
-      let earliestClaimAt: string | null = null;
+      //
+      // A follow-up start date (notBeforeIso) holds the run the same way.
+      // When both apply, the later instant wins so a drip slot is never
+      // pulled forward into a delay the teammate asked for, and a delay is
+      // never pulled forward into a drip slot that is already later.
+      let earliestMs: number | null = null;
       const intervalMinutes = def?.drip?.intervalMinutes;
       if (typeof intervalMinutes === "number" && intervalMinutes >= 1) {
         try {
@@ -414,14 +426,20 @@ export async function enqueueContactEventRuns(
             ?.earliest_claim_at;
           const lastMs = lastIso ? Date.parse(lastIso) : NaN;
           const nowMs = Date.now();
-          const nextMs = Number.isFinite(lastMs)
+          earliestMs = Number.isFinite(lastMs)
             ? Math.max(nowMs, lastMs + intervalMinutes * 60_000)
             : nowMs;
-          earliestClaimAt = new Date(nextMs).toISOString();
         } catch (e) {
           console.error("contact_events: drip", e);
         }
       }
+      if (input.notBeforeIso) {
+        const notBeforeMs = Date.parse(input.notBeforeIso);
+        if (Number.isFinite(notBeforeMs)) {
+          earliestMs = earliestMs === null ? notBeforeMs : Math.max(earliestMs, notBeforeMs);
+        }
+      }
+      const earliestClaimAt = earliestMs === null ? null : new Date(earliestMs).toISOString();
 
       const { error: runErr } = await supabase.from("ai_flow_runs").insert({
         flow_id: rowId,
@@ -442,6 +460,71 @@ export async function enqueueContactEventRuns(
     return enqueued;
   } catch (e) {
     console.error("enqueueContactEventRuns", e);
+    return 0;
+  }
+}
+
+/**
+ * Hold an already-enqueued follow-up cadence until a later start.
+ *
+ * A second "F tomorrow" on a lead who is already tagged must not start a
+ * second cadence, and it also must not leave the first one free to claim
+ * tonight. Only runs this tag_changed event started for this contact move,
+ * including a running one so its next claim waits. An SMS reply flow or an
+ * onboarding flow that happens to share `trigger.from` is left alone. A
+ * later delay never pulls an existing hold earlier.
+ */
+export async function holdQueuedContactRunsUntil(
+  // deno-lint-ignore no-explicit-any
+  supabase: any,
+  businessId: string,
+  e164: string,
+  notBeforeIso: string,
+  tag: string
+): Promise<number> {
+  const key = e164.trim();
+  const tagName = tag.trim();
+  const notBeforeMs = Date.parse(notBeforeIso);
+  if (!key || !tagName || !Number.isFinite(notBeforeMs)) return 0;
+  try {
+    const { data, error } = await supabase
+      .from("ai_flow_runs")
+      .select("id, earliest_claim_at, context")
+      .eq("business_id", businessId)
+      .in("status", ["queued", "running"])
+      .eq("context->trigger->>from", key)
+      .eq("context->trigger->>channel", "tag_changed")
+      .limit(20);
+    if (error) {
+      console.error("hold follow-up runs", error);
+      return 0;
+    }
+    const iso = new Date(notBeforeMs).toISOString();
+    const wanted = tagName.toLowerCase();
+    let held = 0;
+    for (const row of (data ?? []) as {
+      id?: string;
+      earliest_claim_at?: string | null;
+      context?: { trigger?: { tag?: unknown } } | null;
+    }[]) {
+      // The tag on the run is whatever spelling enrolled the lead. The
+      // already-tagged check is case-insensitive, so this hold is too.
+      const rowTag = typeof row.context?.trigger?.tag === "string" ? row.context.trigger.tag : "";
+      if (rowTag.trim().toLowerCase() !== wanted) continue;
+      if (!row.id) continue;
+      const current = row.earliest_claim_at ? Date.parse(row.earliest_claim_at) : NaN;
+      if (Number.isFinite(current) && current >= notBeforeMs) continue;
+      const { error: updErr } = await supabase
+        .from("ai_flow_runs")
+        .update({ earliest_claim_at: iso })
+        .eq("id", row.id)
+        .in("status", ["queued", "running"]);
+      if (updErr) console.error("hold follow-up runs", updErr);
+      else held += 1;
+    }
+    return held;
+  } catch (e) {
+    console.error("hold follow-up runs", e);
     return 0;
   }
 }

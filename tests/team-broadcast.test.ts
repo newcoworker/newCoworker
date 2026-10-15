@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   broadcastTagMatched,
+  claimerBroadcastMember,
   filterRosterByLeadTag,
+  resolveClaimerPhone,
   selectBroadcastTeam,
+  withClaimer,
   type BroadcastMemberRow
 } from "../supabase/functions/_shared/team_broadcast";
 
@@ -275,5 +278,56 @@ describe("filterRosterByLeadTag", () => {
       jasonBuyer
     ]);
     expect(out).toEqual([]);
+  });
+});
+
+describe("withClaimer", () => {
+  const AMY = "+15555550135";
+
+  it("reads the claim phone from routing, then from the var, and rejects none", () => {
+    expect(resolveClaimerPhone(AMY, "none")).toBe(AMY);
+    expect(resolveClaimerPhone("none", AMY)).toBe(AMY);
+    expect(resolveClaimerPhone(42, AMY)).toBe(AMY);
+    expect(resolveClaimerPhone("  ", AMY)).toBe(AMY);
+    expect(resolveClaimerPhone("none", "none")).toBe("");
+    expect(resolveClaimerPhone(null, 7)).toBe("");
+  });
+
+  it("builds a claimer recipient, and treats a blank or seeded none as nobody", () => {
+    expect(claimerBroadcastMember(AMY, "Amy Laidlaw")).toEqual({
+      id: `claimer:${AMY}`,
+      name: "Amy Laidlaw",
+      phone: AMY
+    });
+    expect(claimerBroadcastMember(AMY, "none")).toEqual({
+      id: `claimer:${AMY}`,
+      name: null,
+      phone: AMY
+    });
+    expect(claimerBroadcastMember(AMY, "  ")).toEqual({
+      id: `claimer:${AMY}`,
+      name: null,
+      phone: AMY
+    });
+    expect(claimerBroadcastMember("none", "Amy")).toBeNull();
+    expect(claimerBroadcastMember(null, "Amy")).toBeNull();
+    expect(claimerBroadcastMember(undefined)).toBeNull();
+    expect(claimerBroadcastMember(AMY)).toEqual({ id: `claimer:${AMY}`, name: null, phone: AMY });
+    expect(claimerBroadcastMember(AMY, null)).toEqual({
+      id: `claimer:${AMY}`,
+      name: null,
+      phone: AMY
+    });
+  });
+
+  it("adds the claimer even when team broadcast left them out, and never twice", () => {
+    const team = selectBroadcastTeam([row(), amy]);
+    expect(team.map((m) => m.phone)).not.toContain(amy.phone_e164);
+    const claimer = claimerBroadcastMember(amy.phone_e164, amy.name);
+    const withAmy = withClaimer(team, claimer);
+    expect(withAmy.map((m) => m.phone)).toContain(amy.phone_e164);
+    expect(withClaimer(withAmy, claimer)).toHaveLength(withAmy.length);
+    expect(withClaimer(team, null)).toEqual(team);
+    expect(withClaimer([], claimer)).toEqual([claimer]);
   });
 });

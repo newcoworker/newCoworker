@@ -14,6 +14,7 @@ import {
   contactEventTriggerMatches,
   contactEventTriggerScope,
   enqueueContactEventRuns,
+  holdQueuedContactRunsUntil,
   hydrateContactEventContact,
   type ContactEventContact,
   type ContactEventInput
@@ -503,6 +504,77 @@ describe("enqueueContactEventRuns", () => {
       unknown
     >;
     expect(brokenInsert).not.toHaveProperty("earliest_claim_at");
+
+    // A typed start date holds the run. A bad one is ignored. When a drip
+    // slot is already later, the later instant wins.
+    const when = "2026-10-16T15:00:00.000Z";
+    const held = makeDb([
+      { data: [flowRow("f1", { channel: "tag_changed", conditions: [] })], error: null },
+      { data: null, error: null }
+    ]);
+    expect(await enqueueContactEventRuns(held.db, BIZ, input({ notBeforeIso: when }))).toBe(1);
+    const heldInsert = held.calls.find((c) => c.name === "insert")!.args[0] as Record<
+      string,
+      unknown
+    >;
+    expect(heldInsert.earliest_claim_at).toBe(when);
+
+    const ignored = makeDb([
+      { data: [flowRow("f1", { channel: "tag_changed", conditions: [] })], error: null },
+      { data: null, error: null }
+    ]);
+    expect(
+      await enqueueContactEventRuns(ignored.db, BIZ, input({ notBeforeIso: "not-a-date" }))
+    ).toBe(1);
+    const ignoredInsert = ignored.calls.find((c) => c.name === "insert")!.args[0] as Record<
+      string,
+      unknown
+    >;
+    expect(ignoredInsert).not.toHaveProperty("earliest_claim_at");
+
+    const later = new Date(Date.now() + 2 * 60 * 60_000).toISOString();
+    const both = makeDb([
+      { data: [dripFlow], error: null },
+      { data: { earliest_claim_at: lastIso }, error: null },
+      { data: null, error: null }
+    ]);
+    expect(await enqueueContactEventRuns(both.db, BIZ, input({ notBeforeIso: later }))).toBe(1);
+    const bothInsert = both.calls.find((c) => c.name === "insert")!.args[0] as Record<
+      string,
+      unknown
+    >;
+    expect(bothInsert.earliest_claim_at).toBe(later);
+
+    const sooner = new Date(Date.now() + 60_000).toISOString();
+    const dripWins = makeDb([
+      { data: [dripFlow], error: null },
+      { data: { earliest_claim_at: lastIso }, error: null },
+      { data: null, error: null }
+    ]);
+    expect(await enqueueContactEventRuns(dripWins.db, BIZ, input({ notBeforeIso: sooner }))).toBe(1);
+    const dripWinsInsert = dripWins.calls.find((c) => c.name === "insert")!.args[0] as Record<
+      string,
+      unknown
+    >;
+    expect(Date.parse(dripWinsInsert.earliest_claim_at as string)).toBe(
+      Date.parse(lastIso) + 5 * 60_000
+    );
+
+    const badWithDrip = makeDb([
+      { data: [dripFlow], error: null },
+      { data: { earliest_claim_at: lastIso }, error: null },
+      { data: null, error: null }
+    ]);
+    expect(
+      await enqueueContactEventRuns(badWithDrip.db, BIZ, input({ notBeforeIso: "nope" }))
+    ).toBe(1);
+    const badWithDripInsert = badWithDrip.calls.find((c) => c.name === "insert")!.args[0] as Record<
+      string,
+      unknown
+    >;
+    expect(Date.parse(badWithDripInsert.earliest_claim_at as string)).toBe(
+      Date.parse(lastIso) + 5 * 60_000
+    );
     err.mockRestore();
   });
 
@@ -930,5 +1002,127 @@ describe("enqueueContactEventRuns hydration", () => {
       })
     ).toBe(0);
     expect(calls.filter((c) => c.table === "contacts")).toHaveLength(0);
+  });
+});
+
+describe("holdQueuedContactRunsUntil", () => {
+  function holdDb(opts: {
+    rows?: {
+      id?: string;
+      earliest_claim_at?: string | null;
+      context?: { trigger?: { tag?: unknown } } | null;
+    }[] | null;
+    listError?: { message: string } | null;
+    updateError?: { message: string } | null;
+    throwOn?: "list" | "update";
+  }) {
+    const updates: { id: string; iso: string }[] = [];
+    const filters: { col: string; val: string }[] = [];
+    const list = {
+      select() {
+        return this;
+      },
+      eq(col: string, val: string) {
+        filters.push({ col, val });
+        return this;
+      },
+      in() {
+        return this;
+      },
+      limit: async () => {
+        if (opts.throwOn === "list") throw new Error("list down");
+        return { data: opts.rows ?? null, error: opts.listError ?? null };
+      }
+    };
+    const update = {
+      eq() {
+        return this;
+      },
+      in: async () => {
+        if (opts.throwOn === "update") throw new Error("update down");
+        return { error: opts.updateError ?? null };
+      }
+    };
+    const db = {
+      from() {
+        return {
+          select: () => list,
+          update: (patch: { earliest_claim_at: string }) => {
+            updates.push({ id: "pending", iso: patch.earliest_claim_at });
+            return update;
+          }
+        };
+      }
+    };
+    return { db, updates, filters };
+  }
+
+  it("refuses an empty key, an empty tag, or a bad instant", async () => {
+    const { db, updates } = holdDb({});
+    expect(
+      await holdQueuedContactRunsUntil(db, BIZ, "  ", "2026-10-16T15:00:00.000Z", "Needs Follow Up")
+    ).toBe(0);
+    expect(
+      await holdQueuedContactRunsUntil(db, BIZ, "+16025550100", "2026-10-16T15:00:00.000Z", " ")
+    ).toBe(0);
+    expect(
+      await holdQueuedContactRunsUntil(db, BIZ, "+16025550100", "not-a-date", "Needs Follow Up")
+    ).toBe(0);
+    expect(updates).toHaveLength(0);
+  });
+
+  it("moves a queued run forward and leaves a later hold alone", async () => {
+    const tag = (name: string) => ({ context: { trigger: { tag: name } } });
+    const { db, updates, filters } = holdDb({
+      rows: [
+        { id: "sooner", earliest_claim_at: "2026-10-16T12:00:00.000Z", ...tag("Needs Follow Up") },
+        { id: "later", earliest_claim_at: "2026-10-17T15:00:00.000Z", ...tag("Needs Follow Up") },
+        { id: "unset", earliest_claim_at: null, ...tag("needs follow up") },
+        { id: "other", earliest_claim_at: null, ...tag("VIP") },
+        { id: "blank", earliest_claim_at: null, context: { trigger: { tag: 4 } } },
+        { earliest_claim_at: null, ...tag("Needs Follow Up") }
+      ]
+    });
+    expect(
+      await holdQueuedContactRunsUntil(
+        db,
+        BIZ,
+        "+16025550100",
+        "2026-10-16T15:00:00.000Z",
+        "Needs Follow Up"
+      )
+    ).toBe(2);
+    expect(filters).toEqual(
+      expect.arrayContaining([
+        { col: "context->trigger->>from", val: "+16025550100" },
+        { col: "context->trigger->>channel", val: "tag_changed" }
+      ])
+    );
+    expect(updates.map((u) => u.iso)).toEqual([
+      "2026-10-16T15:00:00.000Z",
+      "2026-10-16T15:00:00.000Z"
+    ]);
+  });
+
+  it("returns zero when the list fails, an update fails, or the read throws", async () => {
+    const listed = holdDb({ listError: { message: "nope" } });
+    expect(
+      await holdQueuedContactRunsUntil(listed.db, BIZ, "+16025550100", "2026-10-16T15:00:00.000Z", "Needs Follow Up")
+    ).toBe(0);
+    const updated = holdDb({
+      rows: [{ id: "run-1", earliest_claim_at: null, context: { trigger: { tag: "Needs Follow Up" } } }],
+      updateError: { message: "nope" }
+    });
+    expect(
+      await holdQueuedContactRunsUntil(updated.db, BIZ, "+16025550100", "2026-10-16T15:00:00.000Z", "Needs Follow Up")
+    ).toBe(0);
+    const thrown = holdDb({ throwOn: "list" });
+    expect(
+      await holdQueuedContactRunsUntil(thrown.db, BIZ, "+16025550100", "2026-10-16T15:00:00.000Z", "Needs Follow Up")
+    ).toBe(0);
+    const empty = holdDb({});
+    expect(
+      await holdQueuedContactRunsUntil(empty.db, BIZ, "+16025550100", "2026-10-16T15:00:00.000Z", "Needs Follow Up")
+    ).toBe(0);
   });
 });
