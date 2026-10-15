@@ -917,7 +917,14 @@ export async function tryEnqueueCalendarRun(
   if (!flow.sources.includes(ev.calendar)) return 0;
   if (!flowDueForEvent(flow, ev, nowMs)) return 0;
   const scope = calendarTriggerScope(ev);
-  if (!evaluateTriggerConditions(flow.conditions, scope.windowText, scope.from, refValues)) {
+  // Title on its own, as well as the combined block. An anchored pattern
+  // such as ^Connect$ cannot match "title: Connect\nstarts: ..." (no
+  // multiline flag). Non-anchored contains/regex still see the whole block.
+  if (
+    !evaluateTriggerConditions(flow.conditions, scope.windowText, scope.from, refValues, [
+      ev.title
+    ])
+  ) {
     return 0;
   }
   if (flow.perGuest) {

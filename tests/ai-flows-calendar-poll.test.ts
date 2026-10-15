@@ -2121,6 +2121,58 @@ describe("calendar account pin and per-guest fan-out", () => {
     });
   });
 
+  it("matches ^Connect$ against an event titled Connect, and still matches description text", async () => {
+    // The condition haystack is "title: Connect" plus start, end, guests, and
+    // description. There is no multiline flag, so ^Connect$ cannot match that
+    // block. It has to match the title on its own. A description word still
+    // matches the combined block, and the two conditions AND together.
+    const ev = {
+      id: "EV-CONNECT",
+      title: "Connect",
+      description: "Bring the ladder",
+      startIso: isoIn(60),
+      endIso: isoIn(90),
+      attendees: ["Pat Guest <pat@guest.co>"],
+      organizerEmail: "owner@biz.com",
+      createdIso: isoIn(-1),
+      calendar: "primary" as const
+    };
+    const hit = await tryEnqueueCalendarRun(
+      dbWith([]),
+      BIZ,
+      baseFlow({
+        conditions: [
+          { type: "regex", value: "^Connect$" },
+          { type: "contains", value: "ladder" }
+        ]
+      }) as never,
+      ev,
+      Date.now(),
+      undefined
+    );
+    expect(hit).toBe(1);
+    expect(enqueueAiFlowRun).toHaveBeenCalledWith(
+      expect.objectContaining({
+        trigger: expect.objectContaining({ event_title: "Connect" })
+      }),
+      expect.anything()
+    );
+
+    const miss = await tryEnqueueCalendarRun(
+      dbWith([]),
+      BIZ,
+      baseFlow({
+        id: "f-other",
+        key: "f-other:0",
+        conditions: [{ type: "regex", value: "^Other$" }]
+      }) as never,
+      { ...ev, id: "EV-OTHER" },
+      Date.now(),
+      undefined
+    );
+    expect(miss).toBe(0);
+  });
+
   it("does not fire a pinned flow when the caller names no account", async () => {
     const n = await tryEnqueueCalendarRun(
       dbWith([]),
