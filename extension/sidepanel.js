@@ -151,10 +151,14 @@ async function watchJob(jobId, businessId, generation) {
       return;
     }
     if (job.status === "error") {
-      await loadThread({ keepError: true });
-      if (businessId === activeBusinessId) {
-        showError(chatError, new Error(job.errorDetail || "Your coworker could not finish that."));
+      const jobError = new Error(job.errorDetail || "Your coworker could not finish that.");
+      if (businessId === activeBusinessId) showError(chatError, jobError);
+      try {
+        await loadThread({ keepError: true });
+      } catch {
+        // The job error is already visible. A failed reload must not hide it.
       }
+      if (businessId === activeBusinessId) showError(chatError, jobError);
       return;
     }
   }
@@ -300,7 +304,12 @@ document.querySelector("#composer").addEventListener("submit", (event) => {
     })
     .catch(async (error) => {
       if (businessId !== activeBusinessId) return;
-      await loadThread({ keepError: true });
+      showError(chatError, error);
+      try {
+        await loadThread({ keepError: true });
+      } catch {
+        // The send error is already visible. A failed reload must not hide it.
+      }
       if (businessId === activeBusinessId) showError(chatError, error);
     })
     .finally(() => {
