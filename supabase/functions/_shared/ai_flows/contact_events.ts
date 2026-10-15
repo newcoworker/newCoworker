@@ -80,6 +80,13 @@ export type ContactEventInput = {
    * instance (e.g. `ce:<runId>:<stepIndex>:<tag>` for worker writes).
    */
   dedupeKey: string;
+  /**
+   * Hold the enqueued run until this instant (a teammate's "start follow up
+   * tomorrow"). The worker's claim skips a run whose earliest_claim_at is
+   * still in the future, which is how every cadence waits without each flow
+   * learning a new step. Invalid values are ignored.
+   */
+  notBeforeIso?: string;
 };
 
 /** Flow-listing page size (paged so no enabled flow is silently skipped). */
@@ -397,7 +404,12 @@ export async function enqueueContactEventRuns(
       // of contacts through THIS path, exactly the burst drip exists for.
       // Best-effort: a read failure enqueues immediately (mirrors the
       // Node-side enqueueAiFlowRun).
-      let earliestClaimAt: string | null = null;
+      //
+      // A follow-up start date (notBeforeIso) holds the run the same way.
+      // When both apply, the later instant wins so a drip slot is never
+      // pulled forward into a delay the teammate asked for, and a delay is
+      // never pulled forward into a drip slot that is already later.
+      let earliestMs: number | null = null;
       const intervalMinutes = def?.drip?.intervalMinutes;
       if (typeof intervalMinutes === "number" && intervalMinutes >= 1) {
         try {
@@ -414,14 +426,20 @@ export async function enqueueContactEventRuns(
             ?.earliest_claim_at;
           const lastMs = lastIso ? Date.parse(lastIso) : NaN;
           const nowMs = Date.now();
-          const nextMs = Number.isFinite(lastMs)
+          earliestMs = Number.isFinite(lastMs)
             ? Math.max(nowMs, lastMs + intervalMinutes * 60_000)
             : nowMs;
-          earliestClaimAt = new Date(nextMs).toISOString();
         } catch (e) {
           console.error("contact_events: drip", e);
         }
       }
+      if (input.notBeforeIso) {
+        const notBeforeMs = Date.parse(input.notBeforeIso);
+        if (Number.isFinite(notBeforeMs)) {
+          earliestMs = earliestMs === null ? notBeforeMs : Math.max(earliestMs, notBeforeMs);
+        }
+      }
+      const earliestClaimAt = earliestMs === null ? null : new Date(earliestMs).toISOString();
 
       const { error: runErr } = await supabase.from("ai_flow_runs").insert({
         flow_id: rowId,

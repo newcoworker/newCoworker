@@ -82,14 +82,32 @@ import {
   followUpPendingText,
   followUpRunAmbiguityText,
   followUpRunCandidatesFrom,
+  followUpSavedIdentityFrom,
+  followUpStaffBlockedText,
+  followUpStartInstantIso,
+  finishedFollowUpSinceIso,
+  fullerLeadName,
   matchFollowUpRun,
+  matchFollowUpSavedIdentity,
   matchFollowUpTarget,
   parseFollowUpReply,
+  referralDisplayNameUpgrade,
   withPendingFollowUp,
+  type FollowUpReply,
   type FollowUpRunRow,
   type FollowUpContactRow
 } from "../_shared/ai_flows/follow_up_reply.ts";
-import { isBusinessOwnerPhone, loadStaffMatcher } from "../_shared/ai_flows/staff_numbers.ts";
+import {
+  contactAliasOrFilter,
+  emailContactKey,
+  emailIlikePattern,
+  isFilterSafeEmail
+} from "../_shared/contact_key.ts";
+import {
+  isBusinessOwnerPhone,
+  loadStaffMatcher,
+  type StaffMatcher
+} from "../_shared/ai_flows/staff_numbers.ts";
 import { enqueueContactEventRuns } from "../_shared/ai_flows/contact_events.ts";
 import { applyGoalEvent } from "../_shared/ai_flows/goal_events.ts";
 import { resumeAwaitingReplyRun } from "../_shared/ai_flows/wait_reply_resume.ts";
@@ -2126,8 +2144,11 @@ async function tryFollowUpTag(args: FollowUpTagArgs): Promise<Response | null> {
     smsFromE164
   } = args;
 
-  const parsed = parseFollowUpReply(body);
-  if (!parsed) return null;
+  // The command is recognizable without the business zone. The start date
+  // is not: "tomorrow" is a calendar day in that business's timezone, so
+  // the zone is loaded once we know this text is a follow-up at all.
+  const peeked = parseFollowUpReply(body);
+  if (!peeked) return null;
 
   // Only a teammate may tag a lead. Without this a customer texting "f" would
   // put THEMSELVES into a calling cadence.
@@ -2167,6 +2188,10 @@ async function tryFollowUpTag(args: FollowUpTagArgs): Promise<Response | null> {
     isOwner = ownerCheck.owner;
   }
   if (!memberRow && !isOwner) return null;
+
+  const timeZone = await businessTimeZone(supabase, businessId);
+  const parsed = parseFollowUpReply(body, { nowMs: Date.now(), timeZone }) ?? peeked;
+  const startAt = parsed.startOn ? followUpStartInstantIso(parsed.startOn, timeZone) : null;
 
   const ackProfile = messagingProfileId;
   const ackFrom = ackTo || smsFromE164;
@@ -2208,7 +2233,7 @@ async function tryFollowUpTag(args: FollowUpTagArgs): Promise<Response | null> {
   // ever tagged (Bugbot, PR #1304).
   const { data: rows, error: rowsErr } = await supabase
     .from("contacts")
-    .select("id, display_name, customer_e164, tags, type, updated_at")
+    .select("id, display_name, customer_e164, email, tags, type, updated_at")
     .eq("business_id", businessId)
     .order("updated_at", { ascending: false })
     .limit(FOLLOW_UP_CANDIDATE_SCAN);
@@ -2246,8 +2271,34 @@ async function tryFollowUpTag(args: FollowUpTagArgs): Promise<Response | null> {
     senderE164: from
   }).filter((c) => !staff.isStaff(c.phone, c.type));
 
-  const match = matchFollowUpTarget(candidates, parsed.name);
-  if (match.kind === "none") {
+  const match = matchFollowUpTarget(candidates, parsed.name, {
+    phone: parsed.phone,
+    email: parsed.email
+  });
+  let target: { contactId: string; name: string; phone: string; tags: string[] } | null = null;
+  if (match.kind === "ambiguous") {
+    return await ack(
+      followUpAmbiguityText(match.candidates.map((c) => c.name)),
+      "fu-ambiguous"
+    );
+  }
+  if (match.kind === "one") {
+    target = candidates.find((c) => c.contactId === match.candidate.contactId) ?? null;
+  } else if (parsed.phone || parsed.email) {
+    // A phone or email that matched nobody on file is the lead's own
+    // details, pasted under the command. File the contact from them (and
+    // from a run that finished in the last day, when it saved the same
+    // identity) instead of answering "no contact on file".
+    const filed = await fileFollowUpFromDetail({
+      supabase,
+      businessId,
+      parsed,
+      staff,
+      ack
+    });
+    if (filed.kind === "stop") return filed.response;
+    target = filed.target;
+  } else {
     // No contact matched, which does NOT mean we have never heard of them. A
     // referral network withholds a lead's phone and email until the claim is
     // confirmed on its side, so for the minutes or hours in between, the lead
@@ -2256,21 +2307,23 @@ async function tryFollowUpTag(args: FollowUpTagArgs): Promise<Response | null> {
     // recent lead matches" about a lead we had texted her about four minutes
     // earlier. Park the request on the run instead; the worker applies it the
     // moment it files the contact.
-    return await tryPendingFollowUp({ supabase, businessId, from, parsed, ack });
+    return await tryPendingFollowUp({
+      supabase,
+      businessId,
+      from,
+      parsed,
+      timeZone,
+      ack
+    });
   }
-  if (match.kind === "ambiguous") {
-    return await ack(
-      followUpAmbiguityText(match.candidates.map((c) => c.name)),
-      "fu-ambiguous"
-    );
+  if (!target) {
+    return await tryPendingFollowUp({ supabase, businessId, from, parsed, timeZone, ack });
   }
-
-  const target = candidates.find((c) => c.contactId === match.candidate.contactId)!;
   // Already tagged: confirm rather than re-writing. A second write would emit
   // a second tag_changed event and enroll the lead in a second cadence.
   const already = target.tags.some((t) => t.trim().toLowerCase() === FOLLOW_UP_TAG.toLowerCase());
   if (already) {
-    return await ack(followUpAckText(target.name), "fu-already");
+    return await ack(followUpAckText(target.name, parsed.startOn ?? ""), "fu-already");
   }
 
   const nextTags = [...target.tags, FOLLOW_UP_TAG];
@@ -2292,9 +2345,10 @@ async function tryFollowUpTag(args: FollowUpTagArgs): Promise<Response | null> {
     contact: { e164: target.phone, name: target.name, tags: nextTags },
     tag: FOLLOW_UP_TAG,
     change: "added",
-    dedupeKey: `ce:fu:${eventId}:${target.contactId}`
+    dedupeKey: `ce:fu:${eventId}:${target.contactId}`,
+    ...(startAt ? { notBeforeIso: startAt } : {})
   });
-  return await ack(followUpAckText(target.name), "fu-ok");
+  return await ack(followUpAckText(target.name, parsed.startOn ?? ""), "fu-ok");
 }
 
 /**
@@ -2310,10 +2364,11 @@ async function tryPendingFollowUp(args: {
   supabase: any;
   businessId: string;
   from: string;
-  parsed: { name: string };
+  parsed: FollowUpReply;
+  timeZone: string;
   ack: (text: string, keySuffix: string) => Promise<Response>;
 }): Promise<Response> {
-  const { supabase, businessId, from, parsed, ack } = args;
+  const { supabase, businessId, from, parsed, timeZone, ack } = args;
   const { data: runRows, error: runErr } = await supabase
     .from("ai_flow_runs")
     .select("id, status, revision, context")
@@ -2353,7 +2408,10 @@ async function tryPendingFollowUp(args: {
   // than rewriting, so a second ack never reads as a second enrollment.
   if (target.alreadyPending) {
     return await ack(
-      followUpPendingText(target.leadName, { claimState: target.claimState }),
+      followUpPendingText(target.leadName, {
+        claimState: target.claimState,
+        startOn: parsed.startOn
+      }),
       "fu-pending-already"
     );
   }
@@ -2377,7 +2435,13 @@ async function tryPendingFollowUp(args: {
     .update({
       context: withPendingFollowUp(targetRow.context, {
         requestedBy: from,
-        leadName: target.leadName
+        leadName: target.leadName,
+        ...(parsed.startOn
+          ? {
+              startOn: parsed.startOn,
+              startAt: followUpStartInstantIso(parsed.startOn, timeZone) ?? ""
+            }
+          : {})
       }),
       updated_at: new Date().toISOString()
     })
@@ -2401,9 +2465,269 @@ async function tryPendingFollowUp(args: {
     );
   }
   return await ack(
-    followUpPendingText(target.leadName, { claimState: target.claimState }),
+    followUpPendingText(target.leadName, {
+      claimState: target.claimState,
+      startOn: parsed.startOn
+    }),
     "fu-pending-ok"
   );
+}
+
+/** IANA zone on the business, or UTC when it is missing or the read fails. */
+async function businessTimeZone(
+  // deno-lint-ignore no-explicit-any
+  supabase: any,
+  businessId: string
+): Promise<string> {
+  try {
+    const { data, error } = await supabase
+      .from("businesses")
+      .select("timezone")
+      .eq("id", businessId)
+      .maybeSingle();
+    if (error) return "UTC";
+    const tz = (data as { timezone?: string | null } | null)?.timezone?.trim() ?? "";
+    return tz || "UTC";
+  } catch {
+    return "UTC";
+  }
+}
+
+type FollowUpAck = (text: string, keySuffix: string) => Promise<Response>;
+
+type FiledContact = {
+  contactId: string;
+  name: string;
+  phone: string;
+  tags: string[];
+};
+
+/**
+ * File or update a contact from a phone or email the teammate pasted.
+ *
+ * A finished run from the last 24 hours that saved the same phone or email
+ * supplies the name the referral site used, so "Richard Arvizu" can replace
+ * "Richard R A." and a contact that never made the recent-50 page is still
+ * found. A miss creates the row. A staff number is refused before any write.
+ */
+async function fileFollowUpFromDetail(args: {
+  // deno-lint-ignore no-explicit-any
+  supabase: any;
+  businessId: string;
+  parsed: FollowUpReply;
+  staff: StaffMatcher;
+  ack: FollowUpAck;
+}): Promise<{ kind: "stop"; response: Response } | { kind: "ready"; target: FiledContact }> {
+  const { supabase, businessId, parsed, staff, ack } = args;
+  const saved = await savedFollowUpRun(supabase, businessId, parsed, ack);
+  if (saved.kind === "stop") return saved;
+  const phone = (parsed.phone || saved.run?.phone || "").trim();
+  const email = (parsed.email || saved.run?.email || "").trim().toLowerCase();
+  const name = fullerLeadName(parsed.name, saved.run?.leadName ?? "");
+  const label = name || phone || email;
+
+  if (phone && staff.isStaff(phone, "")) {
+    return { kind: "stop", response: await ack(followUpStaffBlockedText(label), "fu-staff") };
+  }
+
+  let existing: ContactIdentityRow | null = null;
+  try {
+    existing = await findContactByIdentity(supabase, businessId, phone, email);
+  } catch (e) {
+    console.error("follow-up identity lookup", e);
+    return {
+      kind: "stop",
+      response: await ack(
+        "Could not look up that contact just now, so nothing was marked for follow-up. Please try again.",
+        "fu-lookup-error"
+      )
+    };
+  }
+  if (existing && isStaffContact(staff, existing)) {
+    return { kind: "stop", response: await ack(followUpStaffBlockedText(label), "fu-staff") };
+  }
+  if (existing) {
+    const updated = await applyPastedIdentity(supabase, existing, name, email);
+    return { kind: "ready", target: updated };
+  }
+
+  const key = phone || emailContactKey(email);
+  if (!key) {
+    return { kind: "stop", response: await ack(followUpNoLeadText(parsed.name), "fu-none") };
+  }
+  const { data, error } = await supabase.rpc("record_customer_interaction", {
+    p_business_id: businessId,
+    p_customer_e164: key,
+    p_channel: phone ? "sms" : "email",
+    p_display_name: name || null
+  });
+  if (error) {
+    console.error("follow-up file contact", error);
+    return {
+      kind: "stop",
+      response: await ack(
+        "Could not file that contact just now, so nothing was marked for follow-up. Please try again.",
+        "fu-error"
+      )
+    };
+  }
+  const profile = (Array.isArray(data) ? data[0] : data) as ContactIdentityRow | null;
+  if (!profile?.id) {
+    return {
+      kind: "stop",
+      response: await ack(
+        "Could not file that contact just now, so nothing was marked for follow-up. Please try again.",
+        "fu-error"
+      )
+    };
+  }
+  const updated = await applyPastedIdentity(supabase, profile, name, email);
+  return { kind: "ready", target: updated };
+}
+
+type ContactIdentityRow = {
+  id?: string;
+  display_name?: string | null;
+  customer_e164?: string | null;
+  email?: string | null;
+  tags?: string[] | null;
+  type?: string | null;
+};
+
+/** A run finished in the last 24h that saved this phone or email, if any. */
+async function savedFollowUpRun(
+  // deno-lint-ignore no-explicit-any
+  supabase: any,
+  businessId: string,
+  parsed: FollowUpReply,
+  ack: FollowUpAck
+): Promise<
+  | { kind: "stop"; response: Response }
+  | { kind: "one"; run: { phone: string; email: string; leadName: string } | null }
+> {
+  // A failed read is logged and the paste still files the contact. Refusing
+  // the command because this bonus lookup failed would bring back "no
+  // contact on file" for a lead whose number was in the text.
+  let rows: FollowUpRunRow[] = [];
+  try {
+    const { data, error } = await supabase
+      .from("ai_flow_runs")
+      .select("id, status, revision, context")
+      .eq("business_id", businessId)
+      .eq("status", "done")
+      .gte("updated_at", finishedFollowUpSinceIso(Date.now()))
+      .order("updated_at", { ascending: false })
+      .limit(FOLLOW_UP_RUN_SCAN);
+    if (error) console.error("follow-up finished-run lookup", error);
+    else rows = (data ?? []) as FollowUpRunRow[];
+  } catch (e) {
+    console.error("follow-up finished-run lookup", e);
+  }
+  const match = matchFollowUpSavedIdentity(followUpSavedIdentityFrom(rows), {
+    phone: parsed.phone,
+    email: parsed.email
+  });
+  if (match.kind === "ambiguous") {
+    const names = match.runs.map((r) => r.leadName || r.phone || r.email);
+    return {
+      kind: "stop",
+      response: await ack(followUpRunAmbiguityText(names), "fu-pending-ambiguous")
+    };
+  }
+  if (match.kind !== "one") return { kind: "one", run: null };
+  return {
+    kind: "one",
+    run: { phone: match.run.phone, email: match.run.email, leadName: match.run.leadName }
+  };
+}
+
+function isStaffContact(staff: StaffMatcher, row: ContactIdentityRow): boolean {
+  const type = (row.type ?? "").trim().toLowerCase();
+  if (type === "owner" || type === "employee") return true;
+  const phone = (row.customer_e164 ?? "").trim();
+  if (!phone || phone.startsWith("email:")) return false;
+  return staff.isStaff(phone, type);
+}
+
+async function findContactByIdentity(
+  // deno-lint-ignore no-explicit-any
+  supabase: any,
+  businessId: string,
+  phone: string,
+  email: string
+): Promise<ContactIdentityRow | null> {
+  const columns = "id, display_name, customer_e164, email, tags, type";
+  if (phone) {
+    const filter = contactAliasOrFilter(phone);
+    if (filter) {
+      const { data, error } = await supabase
+        .from("contacts")
+        .select(columns)
+        .eq("business_id", businessId)
+        .or(filter)
+        .limit(1)
+        .maybeSingle();
+      if (error) throw error;
+      if (data) return data as ContactIdentityRow;
+    }
+  }
+  if (email && isFilterSafeEmail(email)) {
+    const key = emailContactKey(email);
+    if (key) {
+      const { data, error } = await supabase
+        .from("contacts")
+        .select(columns)
+        .eq("business_id", businessId)
+        .eq("customer_e164", key)
+        .maybeSingle();
+      if (error) throw error;
+      if (data) return data as ContactIdentityRow;
+    }
+    const { data, error } = await supabase
+      .from("contacts")
+      .select(columns)
+      .eq("business_id", businessId)
+      .ilike("email", emailIlikePattern(email))
+      .limit(1)
+      .maybeSingle();
+    if (error) throw error;
+    if (data) return data as ContactIdentityRow;
+  }
+  return null;
+}
+
+/**
+ * Write the fuller name and a missing email onto a contact the paste
+ * identified. An abbreviated referral name ("First L.") is replaced. A name
+ * an owner already wrote in full is left alone.
+ */
+async function applyPastedIdentity(
+  // deno-lint-ignore no-explicit-any
+  supabase: any,
+  row: ContactIdentityRow,
+  name: string,
+  email: string
+): Promise<FiledContact> {
+  const current = (row.display_name ?? "").trim();
+  const upgraded = referralDisplayNameUpgrade(current, name);
+  const nextName = upgraded || current || name;
+  const patch: Record<string, string> = {};
+  if (upgraded) patch.display_name = upgraded;
+  else if (!current && name) patch.display_name = name;
+  if (!(row.email ?? "").trim() && email && isFilterSafeEmail(email)) patch.email = email;
+  if (row.id && Object.keys(patch).length > 0) {
+    const { error } = await supabase
+      .from("contacts")
+      .update({ ...patch, updated_at: new Date().toISOString() })
+      .eq("id", row.id);
+    if (error) console.error("follow-up identity update", error);
+  }
+  return {
+    contactId: row.id ?? "",
+    name: nextName,
+    phone: (row.customer_e164 ?? "").trim(),
+    tags: Array.isArray(row.tags) ? row.tags : []
+  };
 }
 
 type FollowUpTagArgs = {

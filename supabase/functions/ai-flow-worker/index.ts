@@ -58,8 +58,12 @@ import {
 import { alphaOwnerAlertProfile, withAlphaNoReplyLine } from "../_shared/alpha_sender.ts";
 import {
   broadcastTagMatched,
+  claimerBroadcastMember,
   filterRosterByLeadTag,
+  resolveClaimerPhone,
   selectBroadcastTeam,
+  withClaimer,
+  type BroadcastMember,
   type BroadcastMemberRow
 } from "../_shared/team_broadcast.ts";
 import { resolveRotationLeadTag } from "../_shared/contact_owner_target.ts";
@@ -219,7 +223,10 @@ import {
   goalStepMatches
 } from "../_shared/ai_flows/goal_events.ts";
 import { isTestModeTrigger, simulateTestAction } from "../_shared/ai_flows/test_mode.ts";
-import { tenantScreenshotPath } from "../_shared/ai_flows/screenshot_guard.ts";
+import {
+  flowMediaSent,
+  latestScreenshotPath
+} from "../_shared/ai_flows/screenshot_guard.ts";
 import { isBackfillSkipExistingTrigger } from "../_shared/ai_flows/backfill.ts";
 import { enqueueContactEventRuns } from "../_shared/ai_flows/contact_events.ts";
 import {
@@ -231,7 +238,8 @@ import {
   followUpAppliedText,
   followUpNotAppliedText,
   followUpStaffBlockedText,
-  pendingFollowUpFrom
+  pendingFollowUpFrom,
+  referralDisplayNameUpgrade
 } from "../_shared/ai_flows/follow_up_reply.ts";
 import { applyLifecycleStage } from "../_shared/pipelines/lifecycle.ts";
 import { leadSourceLabel } from "../_shared/leads/source_label.ts";
@@ -2839,6 +2847,21 @@ async function enrichCustomerProfile(
     if (emailErr) console.error("record lead email (aiflow lead)", emailErr);
   }
 
+  // Referral networks file "First L." and later release the full name. The
+  // RPC above keeps the first name it ever saw (coalesce), which is right for
+  // an owner edit and wrong for an abbreviation. Replace only that shape.
+  const storedName =
+    profile && typeof profile.display_name === "string" ? profile.display_name : "";
+  const upgradedName = referralDisplayNameUpgrade(storedName, name);
+  if (upgradedName && targetE164) {
+    const { error: nameErr } = await supabase
+      .from("contacts")
+      .update({ display_name: upgradedName, updated_at: new Date().toISOString() })
+      .eq("business_id", businessId)
+      .eq("customer_e164", targetE164);
+    if (nameErr) console.error("referral name upgrade (aiflow lead)", nameErr);
+  }
+
   if (!origin) return;
 
   // Where the lead came from. Fill-only, like the email above and for the
@@ -3526,7 +3549,8 @@ async function applyPendingFollowUp(
         contact: { e164, name: leadLabel, tags: nextTags },
         tag: PENDING_FOLLOW_UP_TAG,
         change: "added",
-        dedupeKey: `ce:fu-pending:${run.id}:${contact.id}`
+        dedupeKey: `ce:fu-pending:${run.id}:${contact.id}`,
+        ...(pending.startAt ? { notBeforeIso: pending.startAt } : {})
       });
     }
     appendActionTaken(
@@ -3537,7 +3561,7 @@ async function applyPendingFollowUp(
       supabase,
       run,
       pending.requestedBy,
-      followUpAppliedText(leadLabel),
+      followUpAppliedText(leadLabel, pending.startOn ?? ""),
       `aiflow-fu-pending:${run.id}:${contact.id}`
     );
   } catch (e) {
@@ -5171,6 +5195,67 @@ function readPageSourceBefore(body: unknown): string | null {
  * ride along as MMS media. Returns null (and logs) when there is no stored
  * screenshot or signing fails, an offer without the image still routes the lead.
  */
+/**
+ * Every screenshot this run stored, plus the scope var, so a later step's
+ * shot wins over an earlier one left in `screenshot_path`. A list failure
+ * falls back to the var: the text still goes out, just without a newer shot
+ * we could not see.
+ */
+async function runScreenshotPaths(supabase: Supabase, run: RunRow, scope: Scope): Promise<unknown[]> {
+  const listed: string[] = [];
+  try {
+    const { data, error } = await supabase.storage
+      .from(SCREENSHOT_BUCKET)
+      .list(`${run.business_id}/${run.id}`, { limit: 100 });
+    if (error) console.error("screenshot list failed", error.message);
+    else {
+      for (const file of data ?? []) {
+        const name = typeof file?.name === "string" ? file.name : "";
+        if (name) listed.push(`${run.business_id}/${run.id}/${name}`);
+      }
+    }
+  } catch (e) {
+    console.error("screenshot list failed", e);
+  }
+  return [...listed, scope.vars.screenshot_path];
+}
+
+/**
+ * Whether this send carried a picture. Logged on every flow text that looked
+ * for one, so a missing screenshot is visible instead of a silent text-only
+ * send (Richard R Arvizu, Oct 15 2026).
+ */
+async function logFlowTextMedia(
+  supabase: Supabase,
+  run: RunRow,
+  args: { to: string; mediaSent: boolean; step: string }
+): Promise<void> {
+  await systemLog(supabase, {
+    businessId: run.business_id,
+    source: "aiflow",
+    level: "info",
+    event: "ai_flow_sms_media",
+    message: args.mediaSent
+      ? `flow text to ${args.to} included the screenshot`
+      : `flow text to ${args.to} was sent without media`,
+    payload: {
+      run_id: run.id,
+      flow_id: run.flow_id,
+      to: args.to,
+      media_sent: args.mediaSent,
+      step: args.step
+    }
+  });
+}
+
+/** Whoever claimed this run, as a text recipient, or null. */
+function runClaimer(run: RunRow, scope: Scope): BroadcastMember | null {
+  const routing = (run.context as { routing?: { claimed_by?: unknown } } | null)?.routing;
+  const phone = resolveClaimerPhone(routing?.claimed_by, scope.vars.claimed_agent_phone);
+  const name = typeof scope.vars.claimed_agent === "string" ? scope.vars.claimed_agent : "";
+  return claimerBroadcastMember(phone, name);
+}
+
 async function screenshotMmsUrl(
   supabase: Supabase,
   run: RunRow,
@@ -5178,8 +5263,12 @@ async function screenshotMmsUrl(
 ): Promise<string | null> {
   // Tenant guard: only a path under THIS run's business prefix is signable,
   // the var shares the scope.vars namespace with extraction outputs, whose
-  // values inbound text controls (see screenshot_guard.ts).
-  const path = tenantScreenshotPath(run.business_id, scope.vars.screenshot_path);
+  // values inbound text controls (see screenshot_guard.ts). The latest stored
+  // shot wins, so a contact-card capture replaces an earlier login page.
+  const path = latestScreenshotPath(
+    run.business_id,
+    await runScreenshotPaths(supabase, run, scope)
+  );
   if (!path) return null;
   const { data: signed, error } = await supabase.storage
     .from(SCREENSHOT_BUCKET)
@@ -6833,8 +6922,12 @@ async function sendSmsStep(
   if (action.mediaUrl && isInternationalSmsDestination(destinationCountry)) {
     return { kind: "ok", skipped: true, result: { skipped: INTERNATIONAL_MMS_SKIP_REASON } };
   }
+  // Team texts carry the latest portal shot whenever one exists. A lead-facing
+  // text only does when the step asked for it: a login page or another
+  // lead's card must not ride a cadence text to the customer.
+  const lookedForMedia = action.attachScreenshot || internalAgentSend;
   const screenshotUrl =
-    action.attachScreenshot && !isInternationalSmsDestination(destinationCountry)
+    lookedForMedia && !isInternationalSmsDestination(destinationCountry)
       ? await screenshotMmsUrl(supabase, run, scope)
       : null;
   const mediaUrls = [action.mediaUrl, screenshotUrl].filter(
@@ -7077,7 +7170,21 @@ async function sendSmsStep(
     if (!internalAgentSend) {
       await recordLeadCustomerProfile(supabase, run, scope, toE164);
     }
-    return { kind: "ok", result: { to: toE164, messageId } };
+    if (lookedForMedia) {
+      await logFlowTextMedia(supabase, run, {
+        to: toE164,
+        mediaSent: flowMediaSent(mediaUrls),
+        step: "send_sms"
+      });
+    }
+    return {
+      kind: "ok",
+      result: {
+        to: toE164,
+        messageId,
+        ...(lookedForMedia ? { media_sent: flowMediaSent(mediaUrls) } : {})
+      }
+    };
   } catch (e) {
     await release();
     await deleteShortLinks(supabase, shortenedLinks);
@@ -7602,10 +7709,14 @@ async function deliverFlowEmail(
     bucket: string;
   }[] = [];
   if (action.attachScreenshot) {
-    // Tenant guard: only a path under THIS run's business prefix is
-    // downloadable (see screenshot_guard.ts), the var shares scope.vars
-    // with extraction outputs, whose values inbound text controls.
-    const path = tenantScreenshotPath(run.business_id, scope.vars.screenshot_path);
+    // Latest stored shot, not whatever an earlier step left in the var.
+    // The same tenant guard applies: a path is usable only under this
+    // business, and extraction values that share scope.vars cannot point
+    // at another tenant's file.
+    const path = latestScreenshotPath(
+      run.business_id,
+      await runScreenshotPaths(supabase, run, scope)
+    );
     if (path) {
       const { data, error } = await supabase.storage.from(SCREENSHOT_BUCKET).download(path);
       if (error || !data) {
@@ -8371,70 +8482,102 @@ async function notifyLeadOwnerStep(
     });
   };
 
-  // Signed once and reused on every delivery of this step. International
-  // recipients drop it (text-only gateway); a missing shot sends the text.
-  const screenshotUrl = action.attachScreenshot
-    ? await screenshotMmsUrl(supabase, run, scope)
-    : null;
+  // Signed once and reused on every delivery of this step. A team text
+  // carries the latest shot whenever the run stored one, not only when the
+  // step set attachScreenshot. International recipients drop it (text-only
+  // gateway); a missing shot sends the text.
+  const screenshotUrl = await screenshotMmsUrl(supabase, run, scope);
 
   if (member) {
     await recordTarget("contact_owner");
     const cfg = await messagingConfig(supabase, run.business_id);
+    // The contact owner, plus whoever claimed the lead when that is a
+    // different phone. The owner who claimed their own referral is included
+    // even when team_broadcast_enabled is false.
+    const recipients = withClaimer(
+      [{ id: member.id, name: member.name, phone: member.phone }],
+      runClaimer(run, scope)
+    );
+    const notified: string[] = [];
+    let mediaSent = false;
     if (cfg) {
-      // Same untracked shortening as notify_owner: a teammate's tap on their
-      // own alert is not lead engagement.
-      const shortened = await shortenSmsBodyUrls(supabase, {
-        businessId: run.business_id,
-        text: action.message,
-        source: "owner_notify",
-        baseUrl: Deno.env.get("NEXT_PUBLIC_APP_URL"),
-        toE164: member.phone,
-        flowId: run.flow_id,
-        runId: run.id,
-        tracked: false
-      });
-      // Prefixed like notify_owner. This step's own business-owner fallback
-      // below routes through notifyOwnerStep and comes out prefixed, so
-      // without this the SAME alert looked different depending on whether a
-      // teammate happened to own the contact.
-      const text = prepareSmsBody(`[AiFlow] ${shortened.text}`);
-      const ownerMedia = domesticMmsUrls(member.phone, [screenshotUrl]);
-      // Same teardown rule as notify_owner: `sent` guards it, so a throw from
-      // the bookkeeping AFTER Telnyx accepted the message cannot kill a live
-      // short link the teammate already received.
-      let sent = false;
-      try {
-        // Operational teammate traffic, like owner notices: metered, never
-        // refused, a forwarded lead reply must not be dropped at the cap.
-        const send = await sendOperationalSms(supabase, run.business_id, {
-          apiKey: cfg.apiKey,
-          messagingProfileId: cfg.profile,
-          fromE164: cfg.from,
-          toE164: member.phone,
-          text,
-          idempotencyKey: `aiflow-lead-owner:${run.id}:${index}`,
-          ...(ownerMedia ? { mediaUrls: ownerMedia } : {})
-        });
-        if (!send.ok) throw new Error(`notify_lead_owner telnyx ${send.status}`);
-        sent = true;
-        const outboundLogId = await logOutboundSms(supabase, run, {
-          to: member.phone,
-          from: cfg.from || null,
-          body: text,
-          // This is an owner/teammate notice, not a route_to_team claim offer:
-          // "agent_offer" here made forwarded-lead texts indistinguishable from
-          // offers in sms_outbound_log and in the per-source reporting.
+      let primary = true;
+      for (const recipient of recipients) {
+        // Same untracked shortening as notify_owner: a teammate's tap on their
+        // own alert is not lead engagement.
+        const shortened = await shortenSmsBodyUrls(supabase, {
+          businessId: run.business_id,
+          text: action.message,
           source: "owner_notify",
-          telnyxMessageId: telnyxMessageIdFromBody(send.body)
+          baseUrl: Deno.env.get("NEXT_PUBLIC_APP_URL"),
+          toE164: recipient.phone,
+          flowId: run.flow_id,
+          runId: run.id,
+          tracked: false
         });
-        await linkSmsLinksToOutboundLog(
-          supabase,
-          shortened.links.map((l) => l.shortCode),
-          outboundLogId
-        );
-      } catch (e) {
-        if (!sent) await deleteShortLinks(supabase, shortened.links);
-        throw e;
+        // Prefixed like notify_owner. This step's own business-owner fallback
+        // below routes through notifyOwnerStep and comes out prefixed, so
+        // without this the SAME alert looked different depending on whether a
+        // teammate happened to own the contact.
+        const text = prepareSmsBody(`[AiFlow] ${shortened.text}`);
+        const ownerMedia = domesticMmsUrls(recipient.phone, [screenshotUrl]);
+        // The contact owner's key stays `aiflow-lead-owner:${run}:${index}` so
+        // a retry does not send them a second copy. An extra claimer gets a
+        // suffix so their send is not swallowed as that duplicate.
+        const idempotencyKey = primary
+          ? `aiflow-lead-owner:${run.id}:${index}`
+          : `aiflow-lead-owner:${run.id}:${index}:claimer`;
+        const isOwner = primary;
+        primary = false;
+        // Same teardown rule as notify_owner: `sent` guards it, so a throw from
+        // the bookkeeping AFTER Telnyx accepted the message cannot kill a live
+        // short link the teammate already received.
+        let sent = false;
+        try {
+          // Operational teammate traffic, like owner notices: metered, never
+          // refused, a forwarded lead reply must not be dropped at the cap.
+          const send = await sendOperationalSms(supabase, run.business_id, {
+            apiKey: cfg.apiKey,
+            messagingProfileId: cfg.profile,
+            fromE164: cfg.from,
+            toE164: recipient.phone,
+            text,
+            idempotencyKey,
+            ...(ownerMedia ? { mediaUrls: ownerMedia } : {})
+          });
+          if (!send.ok) throw new Error(`notify_lead_owner telnyx ${send.status}`);
+          sent = true;
+          const outboundLogId = await logOutboundSms(supabase, run, {
+            to: recipient.phone,
+            from: cfg.from || null,
+            body: text,
+            // This is an owner/teammate notice, not a route_to_team claim offer:
+            // "agent_offer" here made forwarded-lead texts indistinguishable from
+            // offers in sms_outbound_log and in the per-source reporting.
+            source: "owner_notify",
+            telnyxMessageId: telnyxMessageIdFromBody(send.body)
+          });
+          await linkSmsLinksToOutboundLog(
+            supabase,
+            shortened.links.map((l) => l.shortCode),
+            outboundLogId
+          );
+          const thisMedia = flowMediaSent(ownerMedia);
+          mediaSent = mediaSent || thisMedia;
+          await logFlowTextMedia(supabase, run, {
+            to: recipient.phone,
+            mediaSent: thisMedia,
+            step: "notify_lead_owner"
+          });
+          notified.push(recipient.phone);
+        } catch (e) {
+          if (!sent) await deleteShortLinks(supabase, shortened.links);
+          // The contact owner is the step. A claimer copy failing must not
+          // drop the alert the owner already has, or fail a step that already
+          // delivered.
+          if (isOwner) throw e;
+          console.error("notify_lead_owner claimer send", recipient.phone, e);
+        }
       }
     }
     appendActionTaken(
@@ -8447,6 +8590,8 @@ async function notifyLeadOwnerStep(
         target: "contact_owner",
         member_id: member.id,
         notified: member.phone,
+        media_sent: mediaSent,
+        ...(notified.length > 1 ? { also_notified: notified.slice(1) } : {}),
         matched_by: matchedBy,
         ...(cfg ? {} : { note: "messaging not configured; send skipped" })
       }
@@ -8493,6 +8638,36 @@ async function notifyLeadOwnerStep(
     },
     screenshotUrl ? [screenshotUrl] : undefined
   );
+  // The forward number is the business owner. A teammate who claimed this
+  // lead is a different phone, and the owner-fallback path would otherwise
+  // never text them. When the claimer IS that forward number, the send above
+  // already reached them.
+  let claimerNotified: string | null = null;
+  const claimer = runClaimer(run, scope);
+  const ownerTo = outcome.kind === "ok" ? ownerPhoneForLog(outcome.result) : "";
+  if (outcome.kind === "ok" && claimer && claimer.phone !== ownerTo) {
+    const ownerPhone = ownerTo || (await ownerForwardE164(supabase, run.business_id)) || "";
+    if (claimer.phone !== ownerPhone) {
+      claimerNotified = await sendClaimerNotice(
+        supabase,
+        run,
+        index,
+        action.message,
+        screenshotUrl,
+        claimer
+      );
+    }
+  }
+  const ownerMediaSent = ownerTo
+    ? flowMediaSent(domesticMmsUrls(ownerTo, [screenshotUrl]))
+    : false;
+  if (ownerTo) {
+    await logFlowTextMedia(supabase, run, {
+      to: ownerTo,
+      mediaSent: ownerMediaSent,
+      step: "notify_lead_owner"
+    });
+  }
   appendActionTaken(
     scope,
     contactId
@@ -8503,9 +8678,86 @@ async function notifyLeadOwnerStep(
   return outcome.kind === "ok"
     ? {
         ...outcome,
-        result: { ...base, target: "business_owner", matched_by: matchedBy }
+        result: {
+          ...base,
+          target: "business_owner",
+          matched_by: matchedBy,
+          media_sent: ownerMediaSent,
+          ...(claimerNotified ? { claimer_notified: claimerNotified } : {})
+        }
       }
     : outcome;
+}
+
+/** A phone from a notify_owner result, for the media log. */
+function ownerPhoneForLog(result: Record<string, unknown> | undefined): string {
+  const notified = result?.notified;
+  return typeof notified === "string" && notified.startsWith("+") ? notified : "";
+}
+
+/**
+ * One extra copy of a lead-owner alert, to the person who claimed the lead.
+ * Best-effort: the owner already has the text, so a failure here is logged
+ * and does not fail the step.
+ */
+async function sendClaimerNotice(
+  supabase: Supabase,
+  run: RunRow,
+  index: number,
+  message: string,
+  screenshotUrl: string | null,
+  claimer: BroadcastMember
+): Promise<string | null> {
+  const cfg = await messagingConfig(supabase, run.business_id);
+  if (!cfg) return null;
+  const shortened = await shortenSmsBodyUrls(supabase, {
+    businessId: run.business_id,
+    text: message,
+    source: "owner_notify",
+    baseUrl: Deno.env.get("NEXT_PUBLIC_APP_URL"),
+    toE164: claimer.phone,
+    flowId: run.flow_id,
+    runId: run.id,
+    tracked: false
+  });
+  const text = prepareSmsBody(`[AiFlow] ${shortened.text}`);
+  const media = domesticMmsUrls(claimer.phone, [screenshotUrl]);
+  let sent = false;
+  try {
+    const send = await sendOperationalSms(supabase, run.business_id, {
+      apiKey: cfg.apiKey,
+      messagingProfileId: cfg.profile,
+      fromE164: cfg.from,
+      toE164: claimer.phone,
+      text,
+      idempotencyKey: `aiflow-lead-owner:${run.id}:${index}:claimer`,
+      ...(media ? { mediaUrls: media } : {})
+    });
+    if (!send.ok) throw new Error(`notify_lead_owner claimer telnyx ${send.status}`);
+    sent = true;
+    const outboundLogId = await logOutboundSms(supabase, run, {
+      to: claimer.phone,
+      from: cfg.from || null,
+      body: text,
+      source: "owner_notify",
+      telnyxMessageId: telnyxMessageIdFromBody(send.body)
+    });
+    await linkSmsLinksToOutboundLog(
+      supabase,
+      shortened.links.map((l) => l.shortCode),
+      outboundLogId
+    );
+    await logFlowTextMedia(supabase, run, {
+      to: claimer.phone,
+      mediaSent: flowMediaSent(media),
+      step: "notify_lead_owner"
+    });
+    return claimer.phone;
+  } catch (e) {
+    if (!sent) await deleteShortLinks(supabase, shortened.links);
+    console.error("notify_lead_owner claimer send", claimer.phone, e);
+    return null;
+  }
 }
 
 /**
@@ -8541,7 +8793,13 @@ async function alertBroadcastTeam(
   // and the urgent-alert dispatcher cannot drift apart on who counts as the
   // team for an unowned lead.
   const rosterRows = (data ?? []) as BroadcastMemberRow[];
-  const targets = selectBroadcastTeam(rosterRows, action.teamTag);
+  // Eligible teammates, plus the claimer even when their row has
+  // team_broadcast_enabled false. That flag keeps an owner out of unowned
+  // noise. It must not keep them out of a lead they already claimed.
+  const targets = withClaimer(
+    selectBroadcastTeam(rosterRows, action.teamTag),
+    runClaimer(run, scope)
+  );
   if (targets.length === 0) return null;
 
   const cfg = await messagingConfig(supabase, run.business_id);
@@ -8556,6 +8814,7 @@ async function alertBroadcastTeam(
     };
   }
   const notified: string[] = [];
+  let mediaSent = false;
   for (const t of targets) {
     const phone = t.phone;
     const shortened = await shortenSmsBodyUrls(supabase, {
@@ -8597,6 +8856,13 @@ async function alertBroadcastTeam(
         shortened.links.map((l) => l.shortCode),
         outboundLogId
       );
+      const thisMedia = flowMediaSent(teamMedia);
+      mediaSent = mediaSent || thisMedia;
+      await logFlowTextMedia(supabase, run, {
+        to: phone,
+        mediaSent: thisMedia,
+        step: "team_broadcast"
+      });
       notified.push(phone);
     } catch (e) {
       if (!sent) await deleteShortLinks(supabase, shortened.links);
@@ -8614,6 +8880,7 @@ async function alertBroadcastTeam(
     result: {
       target: "team_broadcast",
       notified,
+      media_sent: mediaSent,
       ...(action.teamTag
         ? { tag: action.teamTag, tag_matched: broadcastTagMatched(rosterRows, action.teamTag) }
         : {})

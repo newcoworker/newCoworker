@@ -503,6 +503,77 @@ describe("enqueueContactEventRuns", () => {
       unknown
     >;
     expect(brokenInsert).not.toHaveProperty("earliest_claim_at");
+
+    // A typed start date holds the run. A bad one is ignored. When a drip
+    // slot is already later, the later instant wins.
+    const when = "2026-10-16T15:00:00.000Z";
+    const held = makeDb([
+      { data: [flowRow("f1", { channel: "tag_changed", conditions: [] })], error: null },
+      { data: null, error: null }
+    ]);
+    expect(await enqueueContactEventRuns(held.db, BIZ, input({ notBeforeIso: when }))).toBe(1);
+    const heldInsert = held.calls.find((c) => c.name === "insert")!.args[0] as Record<
+      string,
+      unknown
+    >;
+    expect(heldInsert.earliest_claim_at).toBe(when);
+
+    const ignored = makeDb([
+      { data: [flowRow("f1", { channel: "tag_changed", conditions: [] })], error: null },
+      { data: null, error: null }
+    ]);
+    expect(
+      await enqueueContactEventRuns(ignored.db, BIZ, input({ notBeforeIso: "not-a-date" }))
+    ).toBe(1);
+    const ignoredInsert = ignored.calls.find((c) => c.name === "insert")!.args[0] as Record<
+      string,
+      unknown
+    >;
+    expect(ignoredInsert).not.toHaveProperty("earliest_claim_at");
+
+    const later = new Date(Date.now() + 2 * 60 * 60_000).toISOString();
+    const both = makeDb([
+      { data: [dripFlow], error: null },
+      { data: { earliest_claim_at: lastIso }, error: null },
+      { data: null, error: null }
+    ]);
+    expect(await enqueueContactEventRuns(both.db, BIZ, input({ notBeforeIso: later }))).toBe(1);
+    const bothInsert = both.calls.find((c) => c.name === "insert")!.args[0] as Record<
+      string,
+      unknown
+    >;
+    expect(bothInsert.earliest_claim_at).toBe(later);
+
+    const sooner = new Date(Date.now() + 60_000).toISOString();
+    const dripWins = makeDb([
+      { data: [dripFlow], error: null },
+      { data: { earliest_claim_at: lastIso }, error: null },
+      { data: null, error: null }
+    ]);
+    expect(await enqueueContactEventRuns(dripWins.db, BIZ, input({ notBeforeIso: sooner }))).toBe(1);
+    const dripWinsInsert = dripWins.calls.find((c) => c.name === "insert")!.args[0] as Record<
+      string,
+      unknown
+    >;
+    expect(Date.parse(dripWinsInsert.earliest_claim_at as string)).toBe(
+      Date.parse(lastIso) + 5 * 60_000
+    );
+
+    const badWithDrip = makeDb([
+      { data: [dripFlow], error: null },
+      { data: { earliest_claim_at: lastIso }, error: null },
+      { data: null, error: null }
+    ]);
+    expect(
+      await enqueueContactEventRuns(badWithDrip.db, BIZ, input({ notBeforeIso: "nope" }))
+    ).toBe(1);
+    const badWithDripInsert = badWithDrip.calls.find((c) => c.name === "insert")!.args[0] as Record<
+      string,
+      unknown
+    >;
+    expect(Date.parse(badWithDripInsert.earliest_claim_at as string)).toBe(
+      Date.parse(lastIso) + 5 * 60_000
+    );
     err.mockRestore();
   });
 
