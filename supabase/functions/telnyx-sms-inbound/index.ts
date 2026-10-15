@@ -2337,7 +2337,13 @@ async function tryFollowUpTag(args: FollowUpTagArgs): Promise<Response | null> {
   const already = target.tags.some((t) => t.trim().toLowerCase() === FOLLOW_UP_TAG.toLowerCase());
   if (already) {
     if (startAt) {
-      await holdQueuedContactRunsUntil(supabase, businessId, target.phone, startAt);
+      await holdQueuedContactRunsUntil(
+        supabase,
+        businessId,
+        target.phone,
+        startAt,
+        FOLLOW_UP_TAG
+      );
     }
     return await ack(followUpAckText(target.name, parsed.startOn ?? ""), "fu-already");
   }

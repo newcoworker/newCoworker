@@ -465,23 +465,27 @@ export async function enqueueContactEventRuns(
 }
 
 /**
- * Hold an already-enqueued cadence until a later start.
+ * Hold an already-enqueued follow-up cadence until a later start.
  *
  * A second "F tomorrow" on a lead who is already tagged must not start a
  * second cadence, and it also must not leave the first one free to claim
- * tonight. Only queued and running runs for this contact key move, and only
- * forward: a later delay never pulls an existing hold earlier.
+ * tonight. Only runs this tag_changed event started for this contact move,
+ * including a running one so its next claim waits. An SMS reply flow or an
+ * onboarding flow that happens to share `trigger.from` is left alone. A
+ * later delay never pulls an existing hold earlier.
  */
 export async function holdQueuedContactRunsUntil(
   // deno-lint-ignore no-explicit-any
   supabase: any,
   businessId: string,
   e164: string,
-  notBeforeIso: string
+  notBeforeIso: string,
+  tag: string
 ): Promise<number> {
   const key = e164.trim();
+  const tagName = tag.trim();
   const notBeforeMs = Date.parse(notBeforeIso);
-  if (!key || !Number.isFinite(notBeforeMs)) return 0;
+  if (!key || !tagName || !Number.isFinite(notBeforeMs)) return 0;
   try {
     const { data, error } = await supabase
       .from("ai_flow_runs")
@@ -489,6 +493,8 @@ export async function holdQueuedContactRunsUntil(
       .eq("business_id", businessId)
       .in("status", ["queued", "running"])
       .eq("context->trigger->>from", key)
+      .eq("context->trigger->>channel", "tag_changed")
+      .eq("context->trigger->>tag", tagName)
       .limit(20);
     if (error) {
       console.error("hold follow-up runs", error);

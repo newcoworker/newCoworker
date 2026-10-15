@@ -3559,7 +3559,13 @@ async function applyPendingFollowUp(
       // The tag is already on the contact, so a second event would start a
       // second cadence. The start date still has to hold the one that is
       // already queued, or the ack names a date the calls do not wait for.
-      await holdQueuedContactRunsUntil(supabase, run.business_id, e164, pending.startAt);
+      await holdQueuedContactRunsUntil(
+        supabase,
+        run.business_id,
+        e164,
+        pending.startAt,
+        PENDING_FOLLOW_UP_TAG
+      );
     }
     appendActionTaken(
       scope,
