@@ -1,8 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  FOLLOW_UP_FINISHED_WINDOW_MS,
   FOLLOW_UP_PENDING_BY_VAR,
   FOLLOW_UP_PENDING_DONE_VAR,
   FOLLOW_UP_PENDING_NAME_VAR,
+  FOLLOW_UP_PENDING_START_AT_VAR,
+  FOLLOW_UP_PENDING_START_ON_VAR,
+  finishedFollowUpSinceIso,
   followUpAckText,
   followUpAmbiguityText,
   followUpAppliedText,
@@ -13,11 +17,16 @@ import {
   followUpRunAmbiguityText,
   followUpCandidatesFrom,
   followUpRunCandidatesFrom,
+  followUpSavedIdentityFrom,
+  followUpStartInstantIso,
+  fullerLeadName,
   matchFollowUpRun,
+  matchFollowUpSavedIdentity,
   matchFollowUpTarget,
   meansFollowUp,
   parseFollowUpReply,
   pendingFollowUpFrom,
+  referralDisplayNameUpgrade,
   withPendingFollowUp
 } from "../supabase/functions/_shared/ai_flows/follow_up_reply";
 
@@ -734,5 +743,376 @@ describe("Rhonda J. (Amy Laidlaw, Aug 28 2026)", () => {
       kind: "one",
       candidate: { contactId: "1efff5ec", name: "Rhonda J.", phone: "+14803184130" }
     });
+  });
+});
+
+/**
+ * Richard R Arvizu, Oct 15 2026. Amy pasted a HomeLight card under "F". The
+ * old parser treated every line after the comma as the name and quoted that
+ * paste back. The command is the first line. The rest is a phone and an email.
+ */
+const ARVIZU_CLOCK = Date.parse("2026-10-15T20:00:00.000Z");
+const ARVIZU_ZONE = "America/Phoenix";
+
+describe("parseFollowUpReply first line, phone, email, and delay", () => {
+  it("reads start follow up as the instruction", () => {
+    expect(meansFollowUp("start follow up")).toBe(true);
+    expect(meansFollowUp("start follow-up")).toBe(true);
+  });
+
+  it("keeps a multi-line paste out of the name and pulls phone and email from the rest", () => {
+    const parsed = parseFollowUpReply(
+      [
+        "F, Richard Arvizu",
+        "Phone: (602) 555-0142",
+        "Email: Richard@Example.com",
+        "He said, call tomorrow, and bring the comps"
+      ].join("\n"),
+      { nowMs: ARVIZU_CLOCK, timeZone: ARVIZU_ZONE }
+    );
+    expect(parsed).toEqual({
+      name: "Richard Arvizu",
+      phone: "+16025550142",
+      email: "richard@example.com"
+    });
+    expect(followUpNoLeadText(parsed!.name)).not.toContain("call tomorrow");
+  });
+
+  it("does not treat a phone on the command line as a match key", () => {
+    expect(parseFollowUpReply("F, Richard 602-555-0142")).toEqual({
+      name: "Richard 602-555-0142"
+    });
+  });
+
+  it("reads tomorrow and in N days off the first line, in the business zone", () => {
+    expect(
+      parseFollowUpReply("start follow up tomorrow", {
+        nowMs: ARVIZU_CLOCK,
+        timeZone: ARVIZU_ZONE
+      })
+    ).toEqual({ name: "", startOn: "2026-10-16" });
+    expect(
+      parseFollowUpReply("F, Richard Arvizu in 3 days", {
+        nowMs: ARVIZU_CLOCK,
+        timeZone: ARVIZU_ZONE
+      })
+    ).toEqual({ name: "Richard Arvizu", startOn: "2026-10-18" });
+    expect(
+      parseFollowUpReply("F, Daniel in 1 day", { nowMs: ARVIZU_CLOCK, timeZone: ARVIZU_ZONE })
+    ).toEqual({ name: "Daniel", startOn: "2026-10-16" });
+  });
+
+  it("ignores a delay past 60 days and a delay that is not on the command", () => {
+    expect(parseFollowUpReply("F in 61 days", { nowMs: ARVIZU_CLOCK, timeZone: ARVIZU_ZONE })).toEqual({
+      name: ""
+    });
+    expect(parseFollowUpReply("F\nstart tomorrow", { nowMs: ARVIZU_CLOCK, timeZone: ARVIZU_ZONE })).toEqual({
+      name: ""
+    });
+    expect(parseFollowUpReply("tomorrow")).toBeNull();
+    expect(parseFollowUpReply("F tomorrow")).toEqual({
+      name: "",
+      startOn: expect.any(String)
+    });
+  });
+
+  it("confirms the start date in the ack, the parked reply, and the applied reply", () => {
+    const when = "2026-10-16";
+    expect(followUpAckText("Richard Arvizu", when)).toContain(
+      "The cadence starts October 16, 2026."
+    );
+    expect(followUpAckText("Pat", "not-a-date")).toContain("not-a-date");
+    for (const claimState of ["claimed", "unclaimed", "unknown"] as const) {
+      expect(followUpPendingText("Richard Arvizu", { claimState, startOn: when })).toContain(
+        "The cadence starts October 16, 2026."
+      );
+    }
+    expect(followUpPendingText("Richard Arvizu", { claimState: "claimed" })).not.toContain(
+      "The cadence starts"
+    );
+    expect(followUpAppliedText("Richard Arvizu", when)).toContain(
+      "The cadence starts October 16, 2026."
+    );
+  });
+
+  it("turns the start date into 08:00 local, and starts now when the date or zone cannot", () => {
+    expect(followUpStartInstantIso("2026-10-16", "America/Phoenix")).toBe(
+      "2026-10-16T15:00:00.000Z"
+    );
+    expect(followUpStartInstantIso("2026-10-16", "UTC")).toBe("2026-10-16T08:00:00.000Z");
+    expect(followUpStartInstantIso("2026-10-16", "Pacific/Kiritimati")).toBe(
+      "2026-10-15T18:00:00.000Z"
+    );
+    expect(followUpStartInstantIso("2026-10-16", "Not/AZone")).toBe("2026-10-16T08:00:00.000Z");
+    expect(followUpStartInstantIso("nope", "UTC")).toBeNull();
+    expect(followUpStartInstantIso("2026-13-40", "UTC")).toBeNull();
+    expect(followUpStartInstantIso("2026-10-16", "  ")).toBe("2026-10-16T08:00:00.000Z");
+    expect(parseFollowUpReply("F tomorrow", { nowMs: ARVIZU_CLOCK, timeZone: "" })?.startOn).toBe(
+      "2026-10-16"
+    );
+    expect(
+      parseFollowUpReply("F tomorrow", { nowMs: ARVIZU_CLOCK, timeZone: "Not/AZone" })?.startOn
+    ).toBe("2026-10-16");
+  });
+
+  it("parks the start date only when the teammate named one", () => {
+    const parked = withPendingFollowUp(null, {
+      requestedBy: "+1602",
+      leadName: "Richard Arvizu",
+      startOn: "2026-10-16",
+      startAt: "2026-10-16T15:00:00.000Z"
+    });
+    expect(pendingFollowUpFrom(parked.vars as Record<string, unknown>)).toEqual({
+      requestedBy: "+1602",
+      leadName: "Richard Arvizu",
+      startOn: "2026-10-16",
+      startAt: "2026-10-16T15:00:00.000Z"
+    });
+    expect((parked.vars as Record<string, unknown>)[FOLLOW_UP_PENDING_START_ON_VAR]).toBe(
+      "2026-10-16"
+    );
+    expect((parked.vars as Record<string, unknown>)[FOLLOW_UP_PENDING_START_AT_VAR]).toBe(
+      "2026-10-16T15:00:00.000Z"
+    );
+  });
+});
+
+describe("matchFollowUpTarget by phone, email, then initials", () => {
+  const richard = {
+    contactId: "c-richard",
+    name: "Richard R A.",
+    phone: "+16025550142",
+    email: "richard@example.com"
+  };
+  const other = {
+    contactId: "c-other",
+    name: "Richard Other",
+    phone: "+16025550999",
+    email: "other@example.com"
+  };
+
+  it("matches Richard Arvizu to Richard R A., and prefers a phone or email over the name", () => {
+    expect(matchFollowUpTarget([other, richard], "Richard Arvizu")).toEqual({
+      kind: "one",
+      candidate: richard
+    });
+    expect(matchFollowUpTarget([other, richard], "Somebody Else", { phone: "602-555-0142" })).toEqual({
+      kind: "one",
+      candidate: richard
+    });
+    expect(matchFollowUpTarget([other, richard], "", { email: "Richard@Example.com" })).toEqual({
+      kind: "one",
+      candidate: richard
+    });
+  });
+
+  it("does not fall through to the newest lead when a supplied phone or email misses", () => {
+    expect(matchFollowUpTarget([other, richard], "", { phone: "+16025550000" })).toEqual({
+      kind: "none"
+    });
+    expect(matchFollowUpTarget([other, richard], "", { email: "missing@example.com" })).toEqual({
+      kind: "none"
+    });
+    expect(
+      matchFollowUpTarget([{ contactId: "blank", name: "Blank", phone: "" }], "", {
+        phone: "+16025550142"
+      })
+    ).toEqual({ kind: "none" });
+  });
+
+  it("asks when two contacts share the phone, and still tries email after a phone miss", () => {
+    const twin = { ...richard, contactId: "c-twin", email: "twin@example.com" };
+    expect(matchFollowUpTarget([richard, twin], "Richard", { phone: "+16025550142" }).kind).toBe(
+      "ambiguous"
+    );
+    expect(
+      matchFollowUpTarget(
+        [other, { ...richard, phone: "+16025550001" }],
+        "",
+        { phone: "+19995550000", email: "richard@example.com" }
+      )
+    ).toEqual({
+      kind: "one",
+      candidate: { ...richard, phone: "+16025550001" }
+    });
+  });
+
+  it("matches an email stored as an email: contact key, and asks when two share it", () => {
+    const keyed = {
+      contactId: "c-mail",
+      name: "Pat Mail",
+      phone: "email:pat@example.com"
+    };
+    expect(matchFollowUpTarget([keyed], "", { email: "pat@example.com" })).toEqual({
+      kind: "one",
+      candidate: keyed
+    });
+    const twin = { ...keyed, contactId: "c-mail-2", name: "Pat Two" };
+    expect(matchFollowUpTarget([keyed, twin], "", { email: "pat@example.com" }).kind).toBe(
+      "ambiguous"
+    );
+  });
+
+  it("matches a middle initial the other side lacks, and refuses two different full names", () => {
+    const mary = { contactId: "m", name: "Mary Smith", phone: "+16025550111" };
+    const maryJ = { contactId: "mj", name: "Mary J Smith", phone: "+16025550112" };
+    expect(matchFollowUpTarget([mary], "Mary J Smith")).toEqual({ kind: "one", candidate: mary });
+    expect(matchFollowUpTarget([maryJ], "Mary Smith")).toEqual({ kind: "one", candidate: maryJ });
+    expect(matchFollowUpTarget([richard], "Richard R A.")).toEqual({
+      kind: "one",
+      candidate: richard
+    });
+    const trailingInitial = { contactId: "ti", name: "Richard Arvizu A", phone: "+16025550118" };
+    expect(matchFollowUpTarget([trailingInitial], "Richard Arvizu")).toEqual({
+      kind: "one",
+      candidate: trailingInitial
+    });
+    expect(matchFollowUpTarget([mary], "Mary Smith A")).toEqual({ kind: "one", candidate: mary });
+    const jane = { contactId: "j", name: "Jane Smith", phone: "+16025550113" };
+    expect(matchFollowUpTarget([jane], "Jane Doe")).toEqual({ kind: "none" });
+    const jones = { contactId: "rj", name: "Richard R Smith", phone: "+16025550114" };
+    expect(matchFollowUpTarget([jones], "Richard R Jones")).toEqual({ kind: "none" });
+    const trailing = { contactId: "rt", name: "Richard R A. Smith", phone: "+16025550115" };
+    expect(matchFollowUpTarget([trailing], "Richard Arvizu")).toEqual({ kind: "none" });
+    const blankName = { contactId: "bn", name: "!!!", phone: "+16025550116" };
+    expect(matchFollowUpTarget([blankName], "Richard")).toEqual({ kind: "none" });
+    const noEmail = { contactId: "ne", name: "No Email", phone: "+16025550117" };
+    expect(matchFollowUpTarget([noEmail], "", { email: "a@b.com" })).toEqual({ kind: "none" });
+  });
+
+  it("matches a non-NANP number only when the strings are the same", () => {
+    const uk = { contactId: "uk", name: "London Lead", phone: "+442071234567" };
+    expect(matchFollowUpTarget([uk], "", { phone: "+442071234567" })).toEqual({
+      kind: "one",
+      candidate: uk
+    });
+    expect(matchFollowUpTarget([uk], "", { phone: "+442071234568" })).toEqual({ kind: "none" });
+    expect(matchFollowUpTarget([uk], "", { phone: "not-a-phone" })).toEqual({ kind: "none" });
+  });
+});
+
+describe("referralDisplayNameUpgrade and fullerLeadName", () => {
+  it("replaces First L. with the full name, and never shortens a name we already have", () => {
+    expect(referralDisplayNameUpgrade("First L.", "First Last")).toBe("First Last");
+    expect(referralDisplayNameUpgrade("Richard R A.", "Richard R Arvizu")).toBe("Richard R Arvizu");
+    expect(referralDisplayNameUpgrade("Richard Arvizu", "Richard R A.")).toBeNull();
+    expect(referralDisplayNameUpgrade("Richard R A.", "richard r a")).toBeNull();
+    expect(referralDisplayNameUpgrade("", "First Last")).toBeNull();
+    expect(referralDisplayNameUpgrade("First L.", "")).toBeNull();
+    expect(referralDisplayNameUpgrade("!!!", "First Last")).toBeNull();
+    expect(referralDisplayNameUpgrade("First Last", "!!!")).toBeNull();
+    expect(referralDisplayNameUpgrade("Jane Doe", "Jane Smith")).toBeNull();
+    expect(referralDisplayNameUpgrade("First L.", "Other Person")).toBeNull();
+    expect(referralDisplayNameUpgrade("Ann B.", "Ann")).toBeNull();
+    expect(referralDisplayNameUpgrade(null, "First Last")).toBeNull();
+    expect(referralDisplayNameUpgrade("First L.", undefined)).toBeNull();
+  });
+
+  it("prefers whichever side is the fuller name of the same person", () => {
+    expect(fullerLeadName("Richard Arvizu", "Richard R A.")).toBe("Richard Arvizu");
+    expect(fullerLeadName("Richard R A.", "Richard Arvizu")).toBe("Richard Arvizu");
+    expect(fullerLeadName("", "Richard R A.")).toBe("Richard R A.");
+    expect(fullerLeadName("Jane", "Bob")).toBe("Jane");
+    expect(fullerLeadName("", "")).toBe("");
+  });
+});
+
+describe("finished runs in the last 24h, by saved phone or email", () => {
+  it("bounds the window at 24 hours", () => {
+    const now = Date.parse("2026-10-15T20:00:00.000Z");
+    expect(finishedFollowUpSinceIso(now)).toBe(
+      new Date(now - FOLLOW_UP_FINISHED_WINDOW_MS).toISOString()
+    );
+  });
+
+  const done = (
+    id: string,
+    vars: Record<string, unknown>
+  ): Parameters<typeof followUpSavedIdentityFrom>[0][number] => ({
+    id,
+    revision: 1,
+    status: "done",
+    context: { vars }
+  });
+
+  it("keeps a saved phone or email and drops the flows' own absent spellings", () => {
+    const rows = followUpSavedIdentityFrom([
+      done("r1", { lead_name: "Richard R A.", lead_phone: "+16025550142", lead_email: "Richard@Example.com" }),
+      done("r2", { lead_name: "No Phone", lead_phone: "none", lead_email: "unknown" }),
+      done("r3", { lead_name: "Email Only", lead_phone: "n/a", lead_email: "pat@example.com" }),
+      done("r4", { lead_phone: 42, lead_email: null }),
+      done("r5", { lead_first_name: "Ada", lead_email: "ada@example.com" }),
+      { id: "r6", revision: 1, context: null },
+      { id: "r7", revision: 2, context: { vars: null } }
+    ]);
+    expect(rows.map((r) => r.runId)).toEqual(["r1", "r3", "r5"]);
+    expect(rows[0]).toMatchObject({
+      phone: "+16025550142",
+      email: "richard@example.com",
+      leadName: "Richard R A."
+    });
+    expect(rows[2]!.leadName).toBe("Ada");
+  });
+
+  it("matches the phone first, then the email, and never the name", () => {
+    const runs = followUpSavedIdentityFrom([
+      done("r1", { lead_name: "Richard R A.", lead_phone: "+16025550142", lead_email: "richard@example.com" }),
+      done("r2", { lead_name: "Other", lead_phone: "+16025550999", lead_email: "other@example.com" })
+    ]);
+    expect(matchFollowUpSavedIdentity(runs, {})).toEqual({ kind: "none" });
+    expect(matchFollowUpSavedIdentity(runs, { phone: "602-555-0142" }).kind).toBe("one");
+    expect(matchFollowUpSavedIdentity(runs, { phone: "602-555-0142" })).toMatchObject({
+      run: { runId: "r1" }
+    });
+    expect(matchFollowUpSavedIdentity(runs, { email: "other@example.com" })).toMatchObject({
+      kind: "one",
+      run: { runId: "r2" }
+    });
+    expect(
+      matchFollowUpSavedIdentity(runs, { phone: "+19995550000", email: "richard@example.com" })
+    ).toMatchObject({ kind: "one", run: { runId: "r1" } });
+    const twin = followUpSavedIdentityFrom([
+      done("a", { lead_name: "One", lead_phone: "+16025550142" }),
+      done("b", { lead_name: "Two", lead_phone: "+16025550142" })
+    ]);
+    expect(matchFollowUpSavedIdentity(twin, { phone: "+16025550142" }).kind).toBe("ambiguous");
+    expect(matchFollowUpSavedIdentity(runs, { phone: "+19995550000" })).toEqual({ kind: "none" });
+    expect(matchFollowUpSavedIdentity(runs, { phone: "+1999", email: "missing@example.com" })).toEqual({
+      kind: "none"
+    });
+    const emailTwins = followUpSavedIdentityFrom([
+      done("a", { lead_name: "One", lead_email: "same@example.com" }),
+      done("b", { lead_name: "Two", lead_email: "same@example.com" })
+    ]);
+    expect(matchFollowUpSavedIdentity(emailTwins, { email: "same@example.com" }).kind).toBe(
+      "ambiguous"
+    );
+  });
+});
+
+describe("followUpCandidatesFrom email", () => {
+  it("carries an email when the row has one, and omits it when it does not", () => {
+    const out = followUpCandidatesFrom(
+      [
+        {
+          id: "c1",
+          display_name: "Richard R A.",
+          customer_e164: "+16025550142",
+          email: " Richard@Example.com ",
+          tags: [],
+          type: "customer"
+        },
+        {
+          id: "c2",
+          display_name: "No Mail",
+          customer_e164: "+16025550999",
+          email: "  ",
+          type: "customer"
+        }
+      ],
+      { senderE164: "+16020000000" }
+    );
+    expect(out[0]!.email).toBe("richard@example.com");
+    expect(out[1]).not.toHaveProperty("email");
   });
 });

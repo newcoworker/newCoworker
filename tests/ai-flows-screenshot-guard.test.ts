@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { tenantScreenshotPath } from "../supabase/functions/_shared/ai_flows/screenshot_guard";
+import {
+  flowMediaSent,
+  latestScreenshotPath,
+  tenantScreenshotPath
+} from "../supabase/functions/_shared/ai_flows/screenshot_guard";
 
 /**
  * screenshot_path tenant guard: the var is worker-written in the normal
@@ -37,5 +41,46 @@ describe("tenantScreenshotPath", () => {
     expect(tenantScreenshotPath(BIZ, 42)).toBe("");
     expect(tenantScreenshotPath(BIZ, "")).toBe("");
     expect(tenantScreenshotPath(BIZ, "   ")).toBe("");
+  });
+});
+
+describe("latestScreenshotPath", () => {
+  const run = "run-1";
+  const shot = (step: string) => `${BIZ}/${run}/${step}`;
+
+  it("keeps the later step, and the plain shot over that step's before variant", () => {
+    expect(
+      latestScreenshotPath(BIZ, [
+        shot("step-2.jpg"),
+        shot("step-4-before.jpg"),
+        shot("step-3.jpg"),
+        shot("step-3-before.png")
+      ])
+    ).toBe(shot("step-4-before.jpg"));
+    expect(
+      latestScreenshotPath(BIZ, [shot("step-3-before.jpg"), shot("step-3.jpg"), shot("step-1.jpeg")])
+    ).toBe(shot("step-3.jpg"));
+  });
+
+  it("ignores another tenant, a non-image, and a non-string", () => {
+    expect(
+      latestScreenshotPath(BIZ, [
+        `${OTHER}/run-9/step-9.jpg`,
+        `${BIZ}/${run}/notes.txt`,
+        null,
+        shot("step-2.JPG")
+      ])
+    ).toBe(shot("step-2.JPG"));
+    expect(latestScreenshotPath(BIZ, [])).toBe("");
+  });
+});
+
+describe("flowMediaSent", () => {
+  it("is true only when some url is a non-empty string", () => {
+    expect(flowMediaSent(null)).toBe(false);
+    expect(flowMediaSent(undefined)).toBe(false);
+    expect(flowMediaSent([])).toBe(false);
+    expect(flowMediaSent([null, ""])).toBe(false);
+    expect(flowMediaSent([null, "https://signed.example/shot.jpg"])).toBe(true);
   });
 });

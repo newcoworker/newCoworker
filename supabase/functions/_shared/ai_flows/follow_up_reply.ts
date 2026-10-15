@@ -25,7 +25,10 @@
  * Pure and dependency-free (bar the shared name normalizer) so vitest can pin
  * it without booting Deno.
  */
+import { extractPhones, normalizeNanpToE164 } from "./engine.ts";
 import { normalizeLeadName } from "./offer_identity.ts";
+import { zonedClock } from "./quiet_hours.ts";
+import { zonedDate } from "./schedule.ts";
 
 /**
  * Wordings that mean "the AI should follow up with this lead".
@@ -46,7 +49,10 @@ const FOLLOW_UP_PHRASES = [
   "followup",
   "follow-up",
   "f/u",
-  "fu"
+  "fu",
+  "start follow up",
+  "start followup",
+  "start follow-up"
 ] as const;
 
 /** Strip punctuation people add without thinking ("F.", "F!", "- F"). */
@@ -72,7 +78,93 @@ export function meansFollowUp(text: string): boolean {
 export type FollowUpReply = {
   /** The lead the teammate named, "" when they named none. */
   name: string;
+  /**
+   * A phone pulled from the lines under the command, E.164 when it normalized.
+   * Absent when the paste had none: callers treat a missing field as "".
+   */
+  phone?: string;
+  /** An email pulled from the lines under the command, lowercased. */
+  email?: string;
+  /**
+   * Local calendar date (YYYY-MM-DD) the cadence should wait for.
+   * Absent means start now.
+   */
+  startOn?: string;
 };
+
+/** How far ahead a typed delay may push the cadence. A typo past this is ignored. */
+const MAX_FOLLOW_UP_DELAY_DAYS = 60;
+
+/** Local time the delayed cadence becomes claimable. Quiet hours still defer a call. */
+const FOLLOW_UP_START_MINUTE = 8 * 60;
+
+/**
+ * The command is the first line only. A HomeLight (or any portal) paste puts
+ * the phone, email, and a paragraph of notes under it, and the old parser
+ * treated everything after the first comma, newlines included, as the lead's
+ * name. That name was then quoted back in the "no contact on file" reply
+ * (Richard R Arvizu, Oct 15 2026).
+ */
+function splitFirstLine(text: string): { line: string; rest: string } {
+  const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const idx = normalized.indexOf("\n");
+  if (idx === -1) return { line: normalized, rest: "" };
+  return { line: normalized.slice(0, idx), rest: normalized.slice(idx + 1) };
+}
+
+/**
+ * A delay sitting at the end of the command: "tomorrow" or "in N days".
+ * Returns the command with that tail removed, and how many calendar days to
+ * wait (1 for tomorrow). No delay leaves `days` null.
+ */
+function peelDelay(line: string): { text: string; days: number | null } {
+  const m = /(?:^|[\s,]+)(?:tomorrow|in\s+([1-9]\d*)\s+days?)\s*$/i.exec(line);
+  if (!m) return { text: line, days: null };
+  const days = m[1] ? Number(m[1]) : 1;
+  const text = line.slice(0, m.index).replace(/[\s,]+$/, "");
+  // A huge N is a typo, not a request to wait two months. Keep the command
+  // and start now rather than refusing the whole text.
+  if (days > MAX_FOLLOW_UP_DELAY_DAYS) return { text, days: null };
+  return { text, days };
+}
+
+function addIsoDays(isoDate: string, days: number): string {
+  const [y, m, d] = isoDate.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + days));
+  const mm = String(dt.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(dt.getUTCDate()).padStart(2, "0");
+  return `${dt.getUTCFullYear()}-${mm}-${dd}`;
+}
+
+/** YYYY-MM-DD the cadence should wait for, or "" when the command named no delay. */
+function startOnFromDays(days: number | null, nowMs: number, timeZone: string): string {
+  if (!days) return "";
+  const tz = timeZone.trim() || "UTC";
+  const today = zonedDate(nowMs, tz) ?? zonedDate(nowMs, "UTC");
+  /* c8 ignore next -- UTC always yields a calendar date */
+  if (!today) return "";
+  return addIsoDays(today.isoDate, days);
+}
+
+function phoneFromDetail(text: string): string {
+  return extractPhones(text)[0] ?? "";
+}
+
+function emailFromDetail(text: string): string {
+  const m = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/.exec(text);
+  return m ? m[0].toLowerCase() : "";
+}
+
+function withDetail(
+  name: string,
+  detail: { phone: string; email: string; startOn: string }
+): FollowUpReply {
+  const out: FollowUpReply = { name };
+  if (detail.phone) out.phone = detail.phone;
+  if (detail.email) out.email = detail.email;
+  if (detail.startOn) out.startOn = detail.startOn;
+  return out;
+}
 
 /**
  * Read a teammate's follow-up instruction.
@@ -80,20 +172,39 @@ export type FollowUpReply = {
  * Returns null when the text does not mean follow-up at all, so the caller
  * falls through to every other reply path unchanged.
  *
+ * The COMMAND is the first line. Everything under it is detail: a phone or
+ * an email there is for matching (and, when nobody matches, for filing the
+ * contact), and it is never part of the name we quote back.
+ *
  * Accepted shapes:
- *   "F"                     -> most recent lead
- *   "needs follow up"       -> most recent lead
- *   "Daniel, F"             -> the lead named Daniel
- *   "F, Daniel"             -> same, because people type it both ways
+ *   "F"                          -> most recent lead
+ *   "needs follow up"            -> most recent lead
+ *   "Daniel, F"                  -> the lead named Daniel
+ *   "F, Daniel"                  -> same, because people type it both ways
+ *   "start follow up tomorrow"   -> most recent lead, cadence waits a day
+ *   "F, Daniel in 3 days"        -> Daniel, cadence waits 3 calendar days
  *
  * The name may sit on EITHER side of the comma. The existing claim picker only
  * accepts `1, <name>` because a leading "1" is unambiguous; here both halves
  * are prose, so whichever half is the instruction leaves the other as the name.
+ *
+ * `nowMs` and `timeZone` decide which calendar day "tomorrow" is. Callers pass
+ * the business zone. Tests pass a fixed clock.
  */
-export function parseFollowUpReply(text: string): FollowUpReply | null {
-  const whole = tidy(text);
+export function parseFollowUpReply(
+  text: string,
+  opts?: { nowMs?: number; timeZone?: string }
+): FollowUpReply | null {
+  const { line, rest } = splitFirstLine(text);
+  const peeled = peelDelay(line);
+  const whole = tidy(peeled.text);
   if (!whole) return null;
-  if (meansFollowUp(whole)) return { name: "" };
+  const detail = {
+    phone: phoneFromDetail(rest),
+    email: emailFromDetail(rest),
+    startOn: startOnFromDays(peeled.days, opts?.nowMs ?? Date.now(), opts?.timeZone ?? "UTC")
+  };
+  if (meansFollowUp(whole)) return withDetail("", detail);
 
   const comma = whole.indexOf(",");
   if (comma === -1) return null;
@@ -102,9 +213,54 @@ export function parseFollowUpReply(text: string): FollowUpReply | null {
   if (!left || !right) return null;
   // Exactly one side must be the instruction. Both sides matching ("f, f/u")
   // names no lead and is not worth guessing at.
-  if (meansFollowUp(right) && !meansFollowUp(left)) return { name: left };
-  if (meansFollowUp(left) && !meansFollowUp(right)) return { name: right };
+  if (meansFollowUp(right) && !meansFollowUp(left)) return withDetail(left, detail);
+  if (meansFollowUp(left) && !meansFollowUp(right)) return withDetail(right, detail);
   return null;
+}
+
+/**
+ * UTC instant for 08:00 local on `startOn` in `timeZone`.
+ *
+ * The worker holds the cadence run with earliest_claim_at until this instant.
+ * 08:00 rather than midnight: a run that becomes claimable at 00:01 still
+ * waits out the flow's own calling window, but a tenant without one should
+ * not dial at midnight. An invalid date or zone answers null (start now).
+ */
+export function followUpStartInstantIso(startOn: string, timeZone: string): string | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(startOn)) return null;
+  const zone = timeZone.trim() || "UTC";
+  const ms = localMorningUtc(startOn, zone) ?? localMorningUtc(startOn, "UTC");
+  return ms === null ? null : new Date(ms).toISOString();
+}
+
+/**
+ * UTC millis of 08:00 on `isoDate` in `timeZone`, or null when the zone is
+ * not a zone. Probe noon UTC that calendar day, read the local offset, and
+ * place 08:00 on the same local date.
+ */
+function localMorningUtc(isoDate: string, timeZone: string): number | null {
+  const probe = Date.parse(`${isoDate}T12:00:00Z`);
+  if (!Number.isFinite(probe)) return null;
+  const clock = zonedClock(probe, timeZone);
+  const date = zonedDate(probe, timeZone);
+  if (!clock || !date) return null;
+  // Noon UTC is never the previous local date: no IANA zone is more than 12
+  // hours behind UTC. A later local date (east of UTC) shifts the offset
+  // back one day so 08:00 still falls on the requested calendar date.
+  const dayDelta = date.isoDate > isoDate ? 1 : 0;
+  const offsetMin = dayDelta * 24 * 60 + clock.minutesOfDay - 12 * 60;
+  return Date.parse(`${isoDate}T00:00:00Z`) + (FOLLOW_UP_START_MINUTE - offsetMin) * 60_000;
+}
+
+function formatFollowUpStartDate(isoDate: string): string {
+  const [y, m, d] = isoDate.split("-").map(Number);
+  if (!y || !m || !d) return isoDate;
+  return new Intl.DateTimeFormat("en-US", {
+    month: "long",
+    day: "numeric",
+    year: "numeric",
+    timeZone: "UTC"
+  }).format(new Date(Date.UTC(y, m - 1, d)));
 }
 
 /** A lead this teammate could plausibly have meant. */
@@ -112,7 +268,133 @@ export type FollowUpCandidate = {
   contactId: string;
   name: string;
   phone: string;
+  /** Lowercased address, when the contact row has one. */
+  email?: string;
 };
+
+/** Phone or email pulled off the paste, tried before the name. */
+export type FollowUpMatchHints = {
+  phone?: string;
+  email?: string;
+};
+
+function samePhone(a: string, b: string): boolean {
+  const left = a.trim();
+  const right = b.trim();
+  if (!left || !right) return false;
+  const na = normalizeNanpToE164(left);
+  const nb = normalizeNanpToE164(right);
+  if (na && nb) return na === nb;
+  return left === right;
+}
+
+function sameEmail(a: string, b: string): boolean {
+  const left = a.trim().toLowerCase();
+  const right = b.trim().toLowerCase();
+  return left.length > 0 && left === right;
+}
+
+function candidateEmail(c: FollowUpCandidate): string {
+  const direct = (c.email ?? "").trim().toLowerCase();
+  if (direct) return direct;
+  const key = c.phone.trim().toLowerCase();
+  return key.startsWith("email:") ? key.slice("email:".length) : "";
+}
+
+function nameTokens(value: string): string[] {
+  const n = normalizeLeadName(value);
+  return n ? n.split(" ") : [];
+}
+
+function isInitial(token: string): boolean {
+  return token.length === 1;
+}
+
+/**
+ * Same person, allowing a referral-style abbreviation.
+ *
+ * "Richard Arvizu" matches "Richard R A.": the first name agrees, a leftover
+ * single letter is a middle initial the other side omitted, and a one-letter
+ * token matches a word that starts with it. Exact and single-word matches
+ * stay as they were (a teammate still types just "Villanueva").
+ */
+function leadNamesMatch(typed: string, stored: string): boolean {
+  const needle = nameTokens(typed);
+  const full = nameTokens(stored);
+  if (needle.length === 0 || full.length === 0) return false;
+  if (needle.join(" ") === full.join(" ")) return true;
+  if (needle.length === 1 && full.some((part) => part === needle[0])) return true;
+  return initialsAlign(needle, full);
+}
+
+/**
+ * Walk both token lists. Equal words advance. A one-letter token matches the
+ * start of the other side's word. A middle initial the other side does not
+ * have is skipped. Leftover trailing initials are skipped. A mismatch of two
+ * real words fails.
+ */
+function initialsAlign(a: string[], b: string[]): boolean {
+  // Two full words that merely share a first name are different people.
+  if (!a.some(isInitial) && !b.some(isInitial)) return false;
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    const x = a[i]!;
+    const y = b[j]!;
+    if (x === y) {
+      i += 1;
+      j += 1;
+      continue;
+    }
+    if (isInitial(x) && y.startsWith(x)) {
+      i += 1;
+      j += 1;
+      continue;
+    }
+    if (isInitial(y) && x.startsWith(y)) {
+      i += 1;
+      j += 1;
+      continue;
+    }
+    if (isInitial(x) && i > 0 && i < a.length - 1) {
+      i += 1;
+      continue;
+    }
+    if (isInitial(y) && j > 0 && j < b.length - 1) {
+      j += 1;
+      continue;
+    }
+    return false;
+  }
+  while (i < a.length && isInitial(a[i]!)) i += 1;
+  while (j < b.length && isInitial(b[j]!)) j += 1;
+  return i === a.length && j === b.length;
+}
+
+/**
+ * The display name to store when a later source knows the person more fully.
+ *
+ * Referral networks file "First L." or "Richard R A." and release "First Last"
+ * or "Richard R Arvizu" once the claim clears. Replacing only an abbreviated
+ * form keeps an owner-edited full name, and never shortens a name we already
+ * have. Returns null when the stored name should be left alone.
+ */
+export function referralDisplayNameUpgrade(
+  current: string | null | undefined,
+  incoming: string | null | undefined
+): string | null {
+  const cur = (current ?? "").trim();
+  const next = (incoming ?? "").trim();
+  if (!cur || !next) return null;
+  const curTokens = nameTokens(cur);
+  const nextTokens = nameTokens(next);
+  if (curTokens.length === 0 || nextTokens.length === 0) return null;
+  if (curTokens.join(" ") === nextTokens.join(" ")) return null;
+  if (!curTokens.some((t) => t.length === 1)) return null;
+  if (!initialsAlign(curTokens, nextTokens)) return null;
+  if (nextTokens.join("").length <= curTokens.join("").length) return null;
+  return next;
+}
 
 export type FollowUpTargetMatch =
   | { kind: "none" }
@@ -130,29 +412,46 @@ export type FollowUpTargetMatch =
  */
 export function matchFollowUpTarget(
   candidates: readonly FollowUpCandidate[],
-  name: string
+  name: string,
+  hints?: FollowUpMatchHints
 ): FollowUpTargetMatch {
   if (candidates.length === 0) return { kind: "none" };
+  const phone = (hints?.phone ?? "").trim();
+  const email = (hints?.email ?? "").trim();
+  // Phone, then email. A paste that names the number is about THAT person,
+  // even when two leads share a first name. A supplied phone that matches
+  // nobody does not fall through to "the newest lead".
+  if (phone) {
+    const hits = candidates.filter((c) => samePhone(c.phone, phone));
+    if (hits.length === 1) return { kind: "one", candidate: hits[0]! };
+    if (hits.length > 1) return { kind: "ambiguous", candidates: hits };
+  }
+  if (email) {
+    const hits = candidates.filter((c) => sameEmail(candidateEmail(c), email));
+    if (hits.length === 1) return { kind: "one", candidate: hits[0]! };
+    if (hits.length > 1) return { kind: "ambiguous", candidates: hits };
+  }
   const needle = normalizeLeadName(name);
-  if (!needle) return { kind: "one", candidate: candidates[0]! };
+  if (!needle) {
+    if (phone || email) return { kind: "none" };
+    return { kind: "one", candidate: candidates[0]! };
+  }
 
-  const hits = candidates.filter((c) => {
-    const full = normalizeLeadName(c.name);
-    if (!full) return false;
-    if (full === needle) return true;
-    // Any whole word of the lead's name: "Daniel" and "Villanueva" both reach
-    // Daniel Villanueva, which is how people refer to a lead in practice.
-    return full.split(" ").some((part) => part === needle);
-  });
+  const hits = candidates.filter((c) => leadNamesMatch(name, c.name));
   if (hits.length === 0) return { kind: "none" };
   if (hits.length === 1) return { kind: "one", candidate: hits[0]! };
   return { kind: "ambiguous", candidates: hits };
 }
 
 /** Confirmation text: which lead the teammate just put into follow-up. */
-export function followUpAckText(name: string): string {
+export function followUpAckText(name: string, startOn = ""): string {
   const who = name.trim() || "that lead";
-  return `Got it, ${who} is marked for follow-up. The AI will call every 3 days, leave a voicemail and text if there's no answer, and stop the moment they reply.`;
+  const base =
+    `Got it, ${who} is marked for follow-up. The AI will call every 3 days, ` +
+    "leave a voicemail and text if there's no answer, and stop the moment they reply.";
+  const when = startOn.trim();
+  if (!when) return base;
+  return `${base} The cadence starts ${formatFollowUpStartDate(when)}.`;
 }
 
 /** Ask which lead when a name fit more than one. */
@@ -191,7 +490,7 @@ export function followUpNoLeadText(name: string): string {
  */
 export function followUpPendingText(
   name: string,
-  opts: { claimState: FollowUpClaimState }
+  opts: { claimState: FollowUpClaimState; startOn?: string }
 ): string {
   const noted =
     "I've noted the request: the moment their details land they go straight into " +
@@ -201,14 +500,16 @@ export function followUpPendingText(
   // details, so telling a teammate to sit tight on an unclaimed lead is
   // telling them to do the one thing that guarantees the details never arrive
   // and this parked request never fires (Bugbot, PR #1702).
+  const when = (opts.startOn ?? "").trim();
+  const wait = when ? ` The cadence starts ${formatFollowUpStartDate(when)}.` : "";
   if (opts.claimState === "claimed") {
     return `${name} is claimed but the referral site hasn't released their contact ` +
-      `details to us yet, so there's no one to call yet. ${noted} Nothing else for ` +
+      `details to us yet, so there's no one to call yet. ${noted}${wait} Nothing else for ` +
       "you to do.";
   }
   if (opts.claimState === "unclaimed") {
     return `${name} hasn't been claimed by anyone yet, and the referral site only ` +
-      `releases their contact details once someone claims. ${noted} To make that ` +
+      `releases their contact details once someone claims. ${noted}${wait} To make that ` +
       'happen, claim the lead: reply "1" to the offer, or claim it in the portal.';
   }
   // Not every flow tracks a claim at all, so a third answer that asserts
@@ -216,7 +517,7 @@ export function followUpPendingText(
   // omitting it (a lead that silently never releases) is far higher than the
   // cost of an "if" a teammate can ignore.
   return `${name}'s contact details haven't been released to us yet, so there's no ` +
-    `one to call yet. ${noted} If this one is still unclaimed, claiming it is what ` +
+    `one to call yet. ${noted}${wait} If this one is still unclaimed, claiming it is what ` +
     "releases their details.";
 }
 
@@ -226,10 +527,12 @@ export function followUpPendingText(
  * Sent to the teammate who asked, not the owner. They asked minutes or hours
  * ago and have no other way to learn that the thing they asked for happened.
  */
-export function followUpAppliedText(name: string): string {
+export function followUpAppliedText(name: string, startOn = ""): string {
+  const when = startOn.trim();
+  const wait = when ? ` The cadence starts ${formatFollowUpStartDate(when)}.` : "";
   return `${name}'s contact details just came through, so they're now marked for ` +
     "follow-up as you asked. The AI will call every 3 days, leave a voicemail and " +
-    "text if there's no answer, and stop the moment they reply.";
+    `text if there's no answer, and stop the moment they reply.${wait}`;
 }
 
 /** A contact row as the follow-up lookup reads it. */
@@ -237,6 +540,7 @@ export type FollowUpContactRow = {
   id: string;
   display_name?: string | null;
   customer_e164?: string | null;
+  email?: string | null;
   tags?: string[] | null;
   type?: string | null;
 };
@@ -264,12 +568,14 @@ export function followUpCandidatesFrom(
     // staffNumberCheck, which reads the roster and the business's own derived
     // numbers; duplicating any of that here is how the two would drift apart.
     if (!phone || phone === opts.senderE164) continue;
+    const email = (r.email ?? "").trim().toLowerCase();
     out.push({
       contactId: r.id,
       name: (r.display_name ?? "").trim(),
       phone,
       type: (r.type ?? "").trim().toLowerCase(),
-      tags: Array.isArray(r.tags) ? r.tags : []
+      tags: Array.isArray(r.tags) ? r.tags : [],
+      ...(email ? { email } : {})
     });
   }
   return out;
@@ -335,6 +641,18 @@ export const FOLLOW_UP_PENDING_BY_VAR = "__follow_up_requested_by";
 export const FOLLOW_UP_PENDING_NAME_VAR = "__follow_up_requested_name";
 /** Set once the parked request has been applied, so it can never fire twice. */
 export const FOLLOW_UP_PENDING_DONE_VAR = "__follow_up_requested_applied";
+/** YYYY-MM-DD the cadence should wait for, when the teammate named a delay. */
+export const FOLLOW_UP_PENDING_START_ON_VAR = "__follow_up_start_on";
+/** UTC instant the enqueued cadence run is held until. */
+export const FOLLOW_UP_PENDING_START_AT_VAR = "__follow_up_start_at";
+
+/** Finished runs are still a follow-up target for this long, by saved phone or email. */
+export const FOLLOW_UP_FINISHED_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+/** Inclusive lower bound for "finished in the last 24h". */
+export function finishedFollowUpSinceIso(nowMs: number): string {
+  return new Date(nowMs - FOLLOW_UP_FINISHED_WINDOW_MS).toISOString();
+}
 
 /** A live run as the pending-follow-up lookup reads it. */
 export type FollowUpRunRow = {
@@ -499,12 +817,7 @@ export function matchFollowUpRun(
   if (candidates.length === 0) return { kind: "none" };
   const needle = normalizeLeadName(name);
   if (!needle) return { kind: "one", run: candidates[0]! };
-  const hits = candidates.filter((c) => {
-    const full = normalizeLeadName(c.leadName);
-    if (!full) return false;
-    if (full === needle) return true;
-    return full.split(" ").some((part) => part === needle);
-  });
+  const hits = candidates.filter((c) => leadNamesMatch(name, c.leadName));
   if (hits.length === 0) return { kind: "none" };
   if (hits.length === 1) return { kind: "one", run: hits[0]! };
   return { kind: "ambiguous", runs: hits };
@@ -513,7 +826,7 @@ export function matchFollowUpRun(
 /** The run context with a follow-up request parked on it. */
 export function withPendingFollowUp(
   context: Record<string, unknown> | null | undefined,
-  args: { requestedBy: string; leadName: string }
+  args: { requestedBy: string; leadName: string; startOn?: string; startAt?: string }
 ): Record<string, unknown> {
   const base = context && typeof context === "object" ? { ...context } : {};
   const vars =
@@ -522,6 +835,10 @@ export function withPendingFollowUp(
       : {};
   vars[FOLLOW_UP_PENDING_BY_VAR] = args.requestedBy;
   vars[FOLLOW_UP_PENDING_NAME_VAR] = args.leadName;
+  const startOn = (args.startOn ?? "").trim();
+  const startAt = (args.startAt ?? "").trim();
+  if (startOn) vars[FOLLOW_UP_PENDING_START_ON_VAR] = startOn;
+  if (startAt) vars[FOLLOW_UP_PENDING_START_AT_VAR] = startAt;
   base.vars = vars;
   return base;
 }
@@ -536,12 +853,96 @@ export function withPendingFollowUp(
  */
 export function pendingFollowUpFrom(
   vars: Record<string, unknown> | null | undefined
-): { requestedBy: string; leadName: string } | null {
+): { requestedBy: string; leadName: string; startOn?: string; startAt?: string } | null {
   const v = vars ?? {};
   if (v[FOLLOW_UP_PENDING_DONE_VAR] === true) return null;
   const requestedBy = flowVarText(v[FOLLOW_UP_PENDING_BY_VAR]);
   if (!requestedBy) return null;
-  return { requestedBy, leadName: flowVarText(v[FOLLOW_UP_PENDING_NAME_VAR]) };
+  const startOn = flowVarText(v[FOLLOW_UP_PENDING_START_ON_VAR]);
+  const startAt = flowVarText(v[FOLLOW_UP_PENDING_START_AT_VAR]);
+  return {
+    requestedBy,
+    leadName: flowVarText(v[FOLLOW_UP_PENDING_NAME_VAR]),
+    ...(startOn ? { startOn } : {}),
+    ...(startAt ? { startAt } : {})
+  };
+}
+
+/** A finished run that already saved a phone or email we can file from. */
+export type FollowUpSavedRun = {
+  runId: string;
+  revision: number;
+  leadName: string;
+  phone: string;
+  email: string;
+};
+
+/**
+ * Runs that saved a real phone or email. The caller passes only the finished
+ * rows from the last 24h; this does not look at status, so a test can hand it
+ * the rows the query would have returned.
+ */
+export function followUpSavedIdentityFrom(
+  rows: readonly FollowUpRunRow[]
+): FollowUpSavedRun[] {
+  const out: FollowUpSavedRun[] = [];
+  for (const r of rows) {
+    const vars = r.context?.vars ?? {};
+    const phone = flowVarText(vars.lead_phone);
+    const email = flowVarText(vars.lead_email).toLowerCase();
+    if (!phone && !email) continue;
+    out.push({
+      runId: r.id,
+      revision: r.revision,
+      leadName: flowVarText(vars.lead_name) || flowVarText(vars.lead_first_name),
+      phone,
+      email
+    });
+  }
+  return out;
+}
+
+export type FollowUpSavedMatch =
+  | { kind: "none" }
+  | { kind: "one"; run: FollowUpSavedRun }
+  | { kind: "ambiguous"; runs: FollowUpSavedRun[] };
+
+/**
+ * Match finished runs by the phone or email they saved. Name is not a key
+ * here: the contact path already tried the name, and a finished run is only
+ * useful when it saved the identity the paste is asking about.
+ */
+export function matchFollowUpSavedIdentity(
+  runs: readonly FollowUpSavedRun[],
+  hints: FollowUpMatchHints
+): FollowUpSavedMatch {
+  const phone = (hints.phone ?? "").trim();
+  const email = (hints.email ?? "").trim();
+  if (!phone && !email) return { kind: "none" };
+  if (phone) {
+    const hits = runs.filter((r) => samePhone(r.phone, phone));
+    if (hits.length === 1) return { kind: "one", run: hits[0]! };
+    if (hits.length > 1) return { kind: "ambiguous", runs: hits };
+  }
+  if (email) {
+    const hits = runs.filter((r) => sameEmail(r.email, email));
+    if (hits.length === 1) return { kind: "one", run: hits[0]! };
+    if (hits.length > 1) return { kind: "ambiguous", runs: hits };
+  }
+  return { kind: "none" };
+}
+
+/**
+ * Prefer the fuller of two names for the same person. An abbreviated referral
+ * name loses to the name the teammate typed, and the reverse. When they are
+ * not the same person, the typed name wins if it is non-empty.
+ */
+export function fullerLeadName(typed: string, stored: string): string {
+  const a = typed.trim();
+  const b = stored.trim();
+  const upgraded = referralDisplayNameUpgrade(b, a) ?? referralDisplayNameUpgrade(a, b);
+  if (upgraded) return upgraded;
+  return a || b;
 }
 
 /** Ask which live lead when a name fit more than one. */

@@ -1,3 +1,5 @@
+import { isE164 } from "./ai_flows/engine.ts";
+
 /**
  * Who hears about a lead that NOBODY owns.
  *
@@ -133,6 +135,59 @@ export function filterRosterByLeadTag<T extends { tags?: string[] | null }>(
  * two look identical in the send log and mean very different things: the
  * second one says the roster's tags need fixing.
  */
+/**
+ * The phone of whoever claimed this lead, or "".
+ *
+ * `claimed_by` is the claim reply's own stamp. `claimed_agent_phone` is what
+ * later steps branch on, and the worker seeds it to "none", which is not a
+ * phone. A non-E.164 value is not a person we can text.
+ */
+export function resolveClaimerPhone(claimedBy: unknown, claimedAgentPhone: unknown): string {
+  const fromRouting = typeof claimedBy === "string" ? claimedBy.trim() : "";
+  if (isE164(fromRouting)) return fromRouting;
+  const fromVar = typeof claimedAgentPhone === "string" ? claimedAgentPhone.trim() : "";
+  if (isE164(fromVar)) return fromVar;
+  return "";
+}
+
+/**
+ * A claimer as a broadcast recipient. Blank and the seeded "none" are not
+ * recipients. The id is synthetic so an idempotency key can name them when
+ * they are not on the roster (the owner, opted out of team traffic, who
+ * claimed the lead themselves).
+ */
+export function claimerBroadcastMember(
+  phone: string | null | undefined,
+  name?: string | null
+): BroadcastMember | null {
+  const trimmed = resolveClaimerPhone(phone, null);
+  if (!trimmed) return null;
+  const label = (name ?? "").trim();
+  return {
+    id: `claimer:${trimmed}`,
+    name: label && label.toLowerCase() !== "none" ? label : null,
+    phone: trimmed
+  };
+}
+
+/**
+ * Team-broadcast and notify_lead_owner audiences plus the claimer.
+ *
+ * The claimer is added even when their roster row has team_broadcast_enabled
+ * false. That flag keeps the owner out of unowned-lead noise. It must not
+ * keep them out of a text about a lead they already claimed (Amy Laidlaw
+ * claiming her own HomeLight referral, Oct 15 2026). A claimer already in
+ * the list is not added twice.
+ */
+export function withClaimer(
+  targets: readonly BroadcastMember[],
+  claimer: BroadcastMember | null
+): BroadcastMember[] {
+  if (!claimer) return [...targets];
+  if (targets.some((t) => t.phone === claimer.phone)) return [...targets];
+  return [...targets, claimer];
+}
+
 export function broadcastTagMatched(
   rows: readonly BroadcastMemberRow[],
   tag?: string | null
