@@ -154,6 +154,19 @@ describe("editAiFlowTool: staging (first call)", () => {
     expect(deps.persistUpdate).not.toHaveBeenCalled();
   });
 
+  it("dashboard chat compiles a step patch for every business, keyed by the flow id", async () => {
+    const deps = happyDeps({ editSource: "ai_edit_dashboard", editActor: "owner@example.com" });
+    await editAiFlowTool(BIZ, ARGS, deps);
+    expect(deps.compileEdit).toHaveBeenCalledWith({
+      businessId: BIZ,
+      flowName: "Lead follow-up",
+      currentDefinition: DEFINITION,
+      instructions: ARGS.instructions,
+      mode: "step_patch",
+      flowId: FLOW_ID
+    });
+  });
+
   it("hands the model a diff and an explicit do-not-claim-it-happened note", async () => {
     const res = await editAiFlowTool(BIZ, ARGS, happyDeps());
     expect(res.ok).toBe(true);
@@ -378,6 +391,50 @@ describe("editAiFlowTool: blast radius", () => {
       expect(res.message).toContain("nothing was saved anywhere");
     }
     expect(deps.stageEdit).not.toHaveBeenCalled();
+  });
+
+  it("explains an options or hours refusal in those words, not as a page edit", async () => {
+    const base = {
+      ...DEFINITION,
+      options: { suppressDefaultReply: false },
+      timeWindow: { timezone: "America/Phoenix", start: "09:00", end: "17:00" }
+    } as AiFlowDefinition;
+    const optionsEdit = {
+      ...base,
+      options: { suppressDefaultReply: true }
+    } as AiFlowDefinition;
+    const optionsRes = await editAiFlowTool(
+      BIZ,
+      ARGS,
+      happyDeps({
+        listFlows: vi.fn(async () => [flowRow({ definition: base })]),
+        compileEdit: vi.fn(async () => ({ ok: true as const, definition: optionsEdit, warnings: [] })),
+        surfaceKind: "text"
+      })
+    );
+    expect(optionsRes.ok).toBe(false);
+    if (!optionsRes.ok) {
+      expect(optionsRes.message).toContain("automation option");
+      expect(optionsRes.message).not.toContain("web page");
+    }
+
+    const hoursEdit = {
+      ...base,
+      timeWindow: { timezone: "America/Phoenix", start: "08:00", end: "17:00" }
+    } as AiFlowDefinition;
+    const hoursRes = await editAiFlowTool(
+      BIZ,
+      ARGS,
+      happyDeps({
+        listFlows: vi.fn(async () => [flowRow({ definition: base })]),
+        compileEdit: vi.fn(async () => ({ ok: true as const, definition: hoursEdit, warnings: [] })),
+        surfaceKind: "text"
+      })
+    );
+    expect(hoursRes.ok).toBe(false);
+    if (!hoursRes.ok) {
+      expect(hoursRes.message).toContain("hours the automation may send");
+    }
   });
 
   it("still STAGES that same browse edit on a rich surface, where the owner can see it", async () => {

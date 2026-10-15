@@ -17,6 +17,13 @@
  * builder-review step in between. A definition that would only pass via
  * salvage is refused with humanized issues instead of persisted.
  *
+ * Dashboard chat passes `mode: "step_patch"`. That call asks the model for
+ * only the steps the edit touches, copies everything else off the stored
+ * definition, and validates the result. A patch that does not parse or does
+ * not validate falls back to the full rebuild. Edits of the same flow that
+ * arrive within a few seconds share that one compile. Every business uses
+ * this path: there is no tenant allowlist.
+ *
  * Throws only on unexpected transport failures (non-empty Gemini errors);
  * every expected outcome is a structured result.
  */
@@ -33,7 +40,10 @@ import {
   FLOW_COMPILE_SYSTEM_PROMPT,
   buildFlowCompileUserText,
   buildFlowEditUserText,
+  buildFlowEditPatchUserText,
+  flowEditPatchSystemInstruction,
   splitFlowEditEnvelope,
+  splitFlowEditPatch,
   buildFlowRepairUserText,
   extractFlowJson,
   humanizeCompileIssues,
@@ -62,6 +72,7 @@ import {
   type WorkspaceOAuthConnectionRow
 } from "@/lib/db/workspace-oauth-connections";
 import { recordSystemLog } from "@/lib/db/system-logs";
+import { applyFlowStepPatch } from "@/lib/ai-flows/edit-diff";
 import { logger } from "@/lib/logger";
 
 type GeminiCall = (params: GeminiGenerateTextParams) => Promise<GeminiGenerateTextResult>;
@@ -75,6 +86,11 @@ export type CompileFlowDeps = {
   fetchAgents?: (businessId: string) => Promise<BusinessAgentRow[]>;
   /** Injectable workspace-connections lookup (tests). */
   fetchConnections?: (businessId: string) => Promise<WorkspaceOAuthConnectionRow[]>;
+  /**
+   * Injectable sleep for the dashboard step-patch debounce (tests).
+   * Production waits a few seconds so a second edit of the same flow can join.
+   */
+  wait?: (ms: number) => Promise<void>;
 };
 
 export type CompileFlowResult =
@@ -222,6 +238,41 @@ async function loadCompileMailboxes(
   }
 }
 
+type CompileFetchers = {
+  fetchDocuments: NonNullable<CompileFlowDeps["fetchDocuments"]>;
+  fetchAgents: NonNullable<CompileFlowDeps["fetchAgents"]>;
+  fetchConnections: NonNullable<CompileFlowDeps["fetchConnections"]>;
+};
+
+/**
+ * Shape, semantics, then the DB-backed document/agent/mailbox/browse checks.
+ * Binding problems throw AiFlowValidationError so the self-repair loop (or
+ * the step-patch fallback) sees them. Any other throw is a real lookup
+ * failure and must not be rewritten into a validation issue.
+ */
+async function parseAndValidateDefinition(
+  businessId: string,
+  input: unknown,
+  fetchers: CompileFetchers
+): Promise<AiFlowDefinition> {
+  const definition = parseAiFlowDefinition(input);
+  const documentIssues = await validateShareDocumentSteps(businessId, definition, {
+    fetchDocuments: fetchers.fetchDocuments
+  });
+  const agentIssues = await validateRunAgentSteps(businessId, definition, {
+    fetchAgents: fetchers.fetchAgents
+  });
+  const mailboxIssues = await validateMailboxConnectionSteps(businessId, definition, {
+    fetchConnections: fetchers.fetchConnections
+  });
+  const browseIssues = await validateBrowseActionSteps(businessId, definition);
+  const bindingIssues = [...documentIssues, ...agentIssues, ...mailboxIssues, ...browseIssues];
+  if (bindingIssues.length > 0) {
+    throw new AiFlowValidationError("Invalid AiFlow definition", bindingIssues);
+  }
+  return definition;
+}
+
 /**
  * Compile one description into a validated definition (with self-repair +
  * salvage). See module doc for the contract.
@@ -331,22 +382,12 @@ export async function compileAiFlowFromDescription(
   // parseAiFlowDefinition, then the DB-backed share_document / run_agent /
   // mailbox-binding checks, so an invalid binding feeds the self-repair
   // loop instead of surfacing later as a save failure.
-  const parseAndValidate = async (input: unknown): Promise<AiFlowDefinition> => {
-    const definition = parseAiFlowDefinition(input);
-    const documentIssues = await validateShareDocumentSteps(args.businessId, definition, {
-      fetchDocuments
-    });
-    const agentIssues = await validateRunAgentSteps(args.businessId, definition, { fetchAgents });
-    const mailboxIssues = await validateMailboxConnectionSteps(args.businessId, definition, {
+  const parseAndValidate = (input: unknown): Promise<AiFlowDefinition> =>
+    parseAndValidateDefinition(args.businessId, input, {
+      fetchDocuments,
+      fetchAgents,
       fetchConnections
     });
-    const browseIssues = await validateBrowseActionSteps(args.businessId, definition);
-    const bindingIssues = [...documentIssues, ...agentIssues, ...mailboxIssues, ...browseIssues];
-    if (bindingIssues.length > 0) {
-      throw new AiFlowValidationError("Invalid AiFlow definition", bindingIssues);
-    }
-    return definition;
-  };
 
   try {
     const definition = await parseAndValidate(candidate);
@@ -486,22 +527,35 @@ export async function compileAiFlowFromDescription(
   }
 }
 
+type EditAiFlowArgs = {
+  businessId: string;
+  /** The flow's current display name (prompt context only). */
+  flowName: string;
+  /** The flow's current, stored definition. */
+  currentDefinition: unknown;
+  /** The owner's requested change, plain English. */
+  instructions: string;
+  /**
+   * `step_patch` (dashboard chat) changes only the steps the instruction
+   * touches and falls back to this full rebuild when the patch fails.
+   * Omitted, or `full`, is the historical whole-definition rebuild.
+   */
+  mode?: "full" | "step_patch";
+  /** Same-flow debounce key. Dashboard chat passes the flow id. */
+  flowId?: string;
+};
+
 /**
- * Edit one EXISTING definition per the owner's instruction (with the same
+ * Rebuild the WHOLE definition per the owner's instruction (with the same
  * one-shot self-repair as compile). See module doc: no salvage, the result
  * is applied to a live flow, so anything short of a cleanly validated
  * definition is refused and the caller leaves the flow untouched.
+ *
+ * Also the fallback when a dashboard step patch does not validate. `mode`
+ * and `flowId` are ignored here so the fallback cannot re-enter the patch.
  */
-export async function editAiFlowDefinition(
-  args: {
-    businessId: string;
-    /** The flow's current display name (prompt context only). */
-    flowName: string;
-    /** The flow's current, stored definition. */
-    currentDefinition: unknown;
-    /** The owner's requested change, plain English. */
-    instructions: string;
-  },
+async function editAiFlowDefinitionFull(
+  args: EditAiFlowArgs,
   deps: CompileFlowDeps = {}
 ): Promise<CompileFlowResult> {
   /* c8 ignore start -- production defaults; tests inject */
@@ -595,22 +649,12 @@ export async function editAiFlowDefinition(
 
   // Same validation layering as compile: shape+semantics, then the
   // DB-backed document/agent/mailbox binding checks.
-  const parseAndValidate = async (input: unknown): Promise<AiFlowDefinition> => {
-    const definition = parseAiFlowDefinition(input);
-    const documentIssues = await validateShareDocumentSteps(args.businessId, definition, {
-      fetchDocuments
-    });
-    const agentIssues = await validateRunAgentSteps(args.businessId, definition, { fetchAgents });
-    const mailboxIssues = await validateMailboxConnectionSteps(args.businessId, definition, {
+  const parseAndValidate = (input: unknown): Promise<AiFlowDefinition> =>
+    parseAndValidateDefinition(args.businessId, input, {
+      fetchDocuments,
+      fetchAgents,
       fetchConnections
     });
-    const browseIssues = await validateBrowseActionSteps(args.businessId, definition);
-    const bindingIssues = [...documentIssues, ...agentIssues, ...mailboxIssues, ...browseIssues];
-    if (bindingIssues.length > 0) {
-      throw new AiFlowValidationError("Invalid AiFlow definition", bindingIssues);
-    }
-    return definition;
-  };
 
   try {
     const definition = await parseAndValidate(candidate);
@@ -707,4 +751,224 @@ export async function editAiFlowDefinition(
       issues: repairIssues
     };
   }
+}
+
+/**
+ * How long dashboard chat holds an edit compile open so a second edit of
+ * the same flow, started while the first is still waiting, joins it.
+ * A few seconds: long enough to batch a burst, short enough that a lone
+ * edit is not held up for a whole turn.
+ */
+const FLOW_EDIT_PATCH_DEBOUNCE_MS = 3000;
+
+/**
+ * A patch is a handful of steps, not the whole automation. 8192 covers
+ * several replaced steps (a place_ai_call persona included) and still
+ * refuses a model that tries to echo a 30-step definition. The full
+ * rebuild keeps the 32000 cap.
+ */
+const FLOW_EDIT_PATCH_MAX_OUTPUT_TOKENS = 8192;
+
+type StepPatchBatch = {
+  definitionJson: string;
+  instructions: string[];
+  args: EditAiFlowArgs;
+  deps: CompileFlowDeps;
+  promise: Promise<CompileFlowResult>;
+  resolve: (result: CompileFlowResult) => void;
+  reject: (err: unknown) => void;
+};
+
+/** In-process batches, keyed by business id + flow id. Not a tenant allowlist. */
+const stepPatchBatches = new Map<string, StepPatchBatch>();
+
+function joinEditInstructions(instructions: string[]): string {
+  if (instructions.length === 1) return instructions[0];
+  return instructions.map((text, index) => `${index + 1}. ${text.trim()}`).join("\n");
+}
+
+function notConfiguredEdit(): CompileFlowResult {
+  return {
+    ok: false,
+    error: "not_configured",
+    message: "AI assist is not configured",
+    issues: []
+  };
+}
+
+/**
+ * Ask for a step patch, apply it, validate. Any patch failure (bad JSON,
+ * a patch that does not apply, a definition that fails validation) rebuilds
+ * the whole definition with the same instructions. Transport failures and
+ * billed-but-empty replies are not patch failures: the platform is down,
+ * and a second compile would fail the same way.
+ */
+async function runStepPatchEdit(
+  args: EditAiFlowArgs,
+  deps: CompileFlowDeps,
+  apiKey: string
+): Promise<CompileFlowResult> {
+  /* c8 ignore start -- production defaults; tests inject */
+  const generate = deps.generate ?? geminiGenerateTextDetailed;
+  const fetchDocuments = deps.fetchDocuments ?? listBusinessDocuments;
+  const fetchAgents = deps.fetchAgents ?? listBusinessAgents;
+  const fetchConnections = deps.fetchConnections ?? listActiveWorkspaceOAuthConnections;
+  /* c8 ignore stop */
+
+  const model = flowCompileModel();
+  const compileDocuments = await loadCompileDocuments(args.businessId, fetchDocuments);
+  const compileAgents = await loadCompileAgents(args.businessId, fetchAgents);
+  const compileMailboxes = await loadCompileMailboxes(args.businessId, fetchConnections);
+  const systemInstruction = flowEditPatchSystemInstruction();
+  const userText = buildFlowEditPatchUserText({
+    currentName: args.flowName,
+    currentDefinitionJson: JSON.stringify(args.currentDefinition),
+    instructions: args.instructions,
+    documents: compileDocuments,
+    agents: compileAgents,
+    mailboxes: compileMailboxes
+  });
+
+  let raw: string;
+  let usage: GeminiUsage | null;
+  try {
+    ({ text: raw, usage } = await generate({
+      apiKey,
+      model,
+      systemInstruction,
+      userText,
+      temperature: 0,
+      maxOutputTokens: FLOW_EDIT_PATCH_MAX_OUTPUT_TOKENS,
+      responseMimeType: "application/json",
+      thinkingLevel: FLOW_COMPILE_THINKING_LEVEL
+    }));
+  } catch (err) {
+    if (err instanceof GeminiEmptyError) {
+      await meterGeminiSpendForBusiness({
+        businessId: args.businessId,
+        model,
+        surface: "aiflow_compile",
+        usage: err.usage,
+        inputChars: systemInstruction.length + userText.length,
+        outputChars: 0
+      });
+    }
+    throw err;
+  }
+  await meterGeminiSpendForBusiness({
+    businessId: args.businessId,
+    model,
+    surface: "aiflow_compile",
+    usage,
+    inputChars: systemInstruction.length + userText.length,
+    outputChars: raw.length
+  });
+
+  const fallback = (reason: string, issues?: string[]): Promise<CompileFlowResult> => {
+    void recordSystemLog({
+      businessId: args.businessId,
+      source: "app",
+      level: "warn",
+      event: "aiflow_edit_patch_fallback",
+      message: "Step patch failed; rebuilding the whole automation definition",
+      payload: { reason, issues: issues ?? null, flowId: args.flowId ?? null }
+    });
+    return editAiFlowDefinitionFull(args, deps);
+  };
+
+  const { patch, questions } = splitFlowEditPatch(extractFlowJson(raw));
+  if (patch === null) return fallback("unparseable_patch");
+  const applied = applyFlowStepPatch(args.currentDefinition, patch);
+  if (!applied.ok) return fallback(applied.reason);
+  try {
+    const definition = await parseAndValidateDefinition(args.businessId, applied.definition, {
+      fetchDocuments,
+      fetchAgents,
+      fetchConnections
+    });
+    return { ok: true, definition, warnings: [], questions };
+  } catch (err) {
+    if (!(err instanceof AiFlowValidationError)) throw err;
+    return fallback("invalid_definition", err.issues);
+  }
+}
+
+function enqueueStepPatchEdit(
+  args: EditAiFlowArgs,
+  deps: CompileFlowDeps,
+  flowId: string,
+  apiKey: string
+): Promise<CompileFlowResult> {
+  const key = `${args.businessId}\n${flowId}`;
+  const definitionJson = JSON.stringify(args.currentDefinition);
+  const existing = stepPatchBatches.get(key);
+  if (existing && existing.definitionJson === definitionJson) {
+    existing.instructions.push(args.instructions);
+    return existing.promise;
+  }
+
+  let resolveBatch!: (result: CompileFlowResult) => void;
+  let rejectBatch!: (err: unknown) => void;
+  const promise = new Promise<CompileFlowResult>((resolve, reject) => {
+    resolveBatch = resolve;
+    rejectBatch = reject;
+  });
+  const batch: StepPatchBatch = {
+    definitionJson,
+    instructions: [args.instructions],
+    args,
+    deps,
+    promise,
+    resolve: resolveBatch,
+    reject: rejectBatch
+  };
+  stepPatchBatches.set(key, batch);
+
+  /* c8 ignore start -- production timer; tests inject wait */
+  const wait =
+    deps.wait ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  /* c8 ignore stop */
+
+  void (async () => {
+    try {
+      await wait(FLOW_EDIT_PATCH_DEBOUNCE_MS);
+      // Close before the model call. The instruction list is snapshotted
+      // here, so an edit that arrives while Gemini is running must start
+      // its own compile instead of joining one that cannot see it.
+      const instructions = joinEditInstructions(batch.instructions);
+      if (stepPatchBatches.get(key) === batch) stepPatchBatches.delete(key);
+      const result = await runStepPatchEdit(
+        { ...batch.args, instructions },
+        batch.deps,
+        apiKey
+      );
+      batch.resolve(result);
+    } catch (err) {
+      batch.reject(err);
+    } finally {
+      if (stepPatchBatches.get(key) === batch) stepPatchBatches.delete(key);
+    }
+  })();
+
+  return promise;
+}
+
+/**
+ * Edit one EXISTING definition per the owner's instruction.
+ *
+ * `mode: "step_patch"` is the dashboard path: patch the touched steps, and
+ * rebuild the whole definition if that patch fails. Every business takes
+ * this path when dashboard chat calls it. Other surfaces keep the full
+ * rebuild, which is also the patch fallback.
+ */
+export async function editAiFlowDefinition(
+  args: EditAiFlowArgs,
+  deps: CompileFlowDeps = {}
+): Promise<CompileFlowResult> {
+  if (args.mode !== "step_patch") return editAiFlowDefinitionFull(args, deps);
+  const apiKey = process.env.GOOGLE_API_KEY ?? process.env.GEMINI_API_KEY ?? "";
+  if (!apiKey) return notConfiguredEdit();
+  const flowId = typeof args.flowId === "string" ? args.flowId.trim() : "";
+  if (flowId.length === 0) return runStepPatchEdit(args, deps, apiKey);
+  return enqueueStepPatchEdit(args, deps, flowId, apiKey);
 }

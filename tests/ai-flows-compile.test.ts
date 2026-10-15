@@ -6,7 +6,10 @@ import {
   buildFlowAdaptUserText,
   buildFlowCompileUserText,
   buildFlowEditUserText,
+  buildFlowEditPatchUserText,
+  flowEditPatchSystemInstruction,
   splitFlowEditEnvelope,
+  splitFlowEditPatch,
   buildFlowRepairUserText,
   extractFlowJson,
   humanizeCompileIssues
@@ -380,5 +383,71 @@ describe("buildFlowEditUserText: the questions contract", () => {
     // A question must never replace doing the work: the definition still comes.
     expect(text).toContain("still");
     expect(text).toContain("best definition alongside");
+  });
+});
+
+describe("flow edit step patch prompt", () => {
+  it("overrides the full-definition output rule and still documents the schema", () => {
+    const text = flowEditPatchSystemInstruction();
+    expect(text.startsWith(FLOW_COMPILE_SYSTEM_PROMPT)).toBe(true);
+    expect(text).toContain("STEP PATCH OUTPUT");
+    expect(text).toContain("Do not return the full automation");
+    expect(text).toContain("patch.replace");
+    expect(text).toContain("patch.clear");
+    expect(text).toContain("send only the keys that change");
+    expect(text).toContain("must still contain every additional trigger");
+    expect(text).toContain("send both");
+  });
+
+  it("asks for a patch, the current definition, and the guesses", () => {
+    const text = buildFlowEditPatchUserText({
+      currentName: "Lead follow-up",
+      currentDefinitionJson: '{"version":1}',
+      instructions: "  use their first name  ",
+      documents: [{ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", title: "Price sheet", summary: "Prices." }]
+    });
+    expect(text).toContain('named "Lead follow-up"');
+    expect(text).toContain('{"version":1}');
+    expect(text).toContain("STEP PATCH");
+    expect(text).toContain("do not echo the current definition");
+    expect(text).toContain("Requested changes:\nuse their first name");
+    expect(text).toContain("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+    expect(text).toContain("had to GUESS about");
+    expect(text).toContain('"patch"');
+  });
+
+  it("renders the none-on-file sentinels when no lists are supplied", () => {
+    const text = buildFlowEditPatchUserText({
+      currentName: "F",
+      currentDefinitionJson: "{}",
+      instructions: "x"
+    });
+    expect(text).toContain("AVAILABLE DOCUMENTS: (none on file");
+    expect(text).toContain("AVAILABLE AGENTS: (none saved");
+    expect(text).toContain("AVAILABLE MAILBOXES: (none connected");
+  });
+
+  it("splits a patch envelope and refuses a bare definition", () => {
+    expect(
+      splitFlowEditPatch({
+        patch: { replace: { s1: { id: "s1" } } },
+        questions: ["  Which step?  ", "", 4, "   "]
+      })
+    ).toEqual({
+      patch: { replace: { s1: { id: "s1" } } },
+      questions: ["Which step?"]
+    });
+    expect(splitFlowEditPatch({ patch: { remove: [] } }).questions).toEqual([]);
+    expect(splitFlowEditPatch({ patch: { remove: [] }, questions: "nope" }).questions).toEqual([]);
+    // A full definition is the rebuild shape, not a successful patch.
+    expect(splitFlowEditPatch({ version: 1, steps: [], questions: ["Which?"] })).toEqual({
+      patch: null,
+      questions: ["Which?"]
+    });
+    expect(splitFlowEditPatch({ patch: null, questions: ["Which?"] }).patch).toBeNull();
+    expect(splitFlowEditPatch({ patch: ["s1"] }).patch).toBeNull();
+    expect(splitFlowEditPatch(null)).toEqual({ patch: null, questions: [] });
+    expect(splitFlowEditPatch([1]).patch).toBeNull();
+    expect(splitFlowEditPatch("x").patch).toBeNull();
   });
 });

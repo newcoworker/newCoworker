@@ -96,6 +96,7 @@ export function buildFlowHistory(
     const unchanged =
       diff.renamedTo === null &&
       !diff.triggerChanged &&
+      diff.topLevelChange === "none" &&
       diff.stepsAdded.length === 0 &&
       diff.stepsRemoved.length === 0 &&
       diff.stepsChanged.length === 0;
