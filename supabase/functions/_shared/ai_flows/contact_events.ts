@@ -463,3 +463,54 @@ export async function enqueueContactEventRuns(
     return 0;
   }
 }
+
+/**
+ * Hold an already-enqueued cadence until a later start.
+ *
+ * A second "F tomorrow" on a lead who is already tagged must not start a
+ * second cadence, and it also must not leave the first one free to claim
+ * tonight. Only queued and running runs for this contact key move, and only
+ * forward: a later delay never pulls an existing hold earlier.
+ */
+export async function holdQueuedContactRunsUntil(
+  // deno-lint-ignore no-explicit-any
+  supabase: any,
+  businessId: string,
+  e164: string,
+  notBeforeIso: string
+): Promise<number> {
+  const key = e164.trim();
+  const notBeforeMs = Date.parse(notBeforeIso);
+  if (!key || !Number.isFinite(notBeforeMs)) return 0;
+  try {
+    const { data, error } = await supabase
+      .from("ai_flow_runs")
+      .select("id, earliest_claim_at")
+      .eq("business_id", businessId)
+      .in("status", ["queued", "running"])
+      .eq("context->trigger->>from", key)
+      .limit(20);
+    if (error) {
+      console.error("hold follow-up runs", error);
+      return 0;
+    }
+    const iso = new Date(notBeforeMs).toISOString();
+    let held = 0;
+    for (const row of (data ?? []) as { id?: string; earliest_claim_at?: string | null }[]) {
+      if (!row.id) continue;
+      const current = row.earliest_claim_at ? Date.parse(row.earliest_claim_at) : NaN;
+      if (Number.isFinite(current) && current >= notBeforeMs) continue;
+      const { error: updErr } = await supabase
+        .from("ai_flow_runs")
+        .update({ earliest_claim_at: iso })
+        .eq("id", row.id)
+        .in("status", ["queued", "running"]);
+      if (updErr) console.error("hold follow-up runs", updErr);
+      else held += 1;
+    }
+    return held;
+  } catch (e) {
+    console.error("hold follow-up runs", e);
+    return 0;
+  }
+}

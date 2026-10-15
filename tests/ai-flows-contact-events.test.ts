@@ -14,6 +14,7 @@ import {
   contactEventTriggerMatches,
   contactEventTriggerScope,
   enqueueContactEventRuns,
+  holdQueuedContactRunsUntil,
   hydrateContactEventContact,
   type ContactEventContact,
   type ContactEventInput
@@ -1001,5 +1002,91 @@ describe("enqueueContactEventRuns hydration", () => {
       })
     ).toBe(0);
     expect(calls.filter((c) => c.table === "contacts")).toHaveLength(0);
+  });
+});
+
+describe("holdQueuedContactRunsUntil", () => {
+  function holdDb(opts: {
+    rows?: { id?: string; earliest_claim_at?: string | null }[] | null;
+    listError?: { message: string } | null;
+    updateError?: { message: string } | null;
+    throwOn?: "list" | "update";
+  }) {
+    const updates: { id: string; iso: string }[] = [];
+    const list = {
+      select() {
+        return this;
+      },
+      eq() {
+        return this;
+      },
+      in() {
+        return this;
+      },
+      limit: async () => {
+        if (opts.throwOn === "list") throw new Error("list down");
+        return { data: opts.rows ?? null, error: opts.listError ?? null };
+      }
+    };
+    const update = {
+      eq() {
+        return this;
+      },
+      in: async () => {
+        if (opts.throwOn === "update") throw new Error("update down");
+        return { error: opts.updateError ?? null };
+      }
+    };
+    const db = {
+      from() {
+        return {
+          select: () => list,
+          update: (patch: { earliest_claim_at: string }) => {
+            updates.push({ id: "pending", iso: patch.earliest_claim_at });
+            return update;
+          }
+        };
+      }
+    };
+    return { db, updates };
+  }
+
+  it("refuses an empty key or a bad instant", async () => {
+    const { db, updates } = holdDb({});
+    expect(await holdQueuedContactRunsUntil(db, BIZ, "  ", "2026-10-16T15:00:00.000Z")).toBe(0);
+    expect(await holdQueuedContactRunsUntil(db, BIZ, "+16025550100", "not-a-date")).toBe(0);
+    expect(updates).toHaveLength(0);
+  });
+
+  it("moves a queued run forward and leaves a later hold alone", async () => {
+    const { db, updates } = holdDb({
+      rows: [
+        { id: "sooner", earliest_claim_at: "2026-10-16T12:00:00.000Z" },
+        { id: "later", earliest_claim_at: "2026-10-17T15:00:00.000Z" },
+        { id: "unset", earliest_claim_at: null },
+        { earliest_claim_at: null }
+      ]
+    });
+    expect(
+      await holdQueuedContactRunsUntil(db, BIZ, "+16025550100", "2026-10-16T15:00:00.000Z")
+    ).toBe(2);
+    expect(updates.map((u) => u.iso)).toEqual([
+      "2026-10-16T15:00:00.000Z",
+      "2026-10-16T15:00:00.000Z"
+    ]);
+  });
+
+  it("returns zero when the list fails, an update fails, or the read throws", async () => {
+    const listed = holdDb({ listError: { message: "nope" } });
+    expect(await holdQueuedContactRunsUntil(listed.db, BIZ, "+16025550100", "2026-10-16T15:00:00.000Z")).toBe(0);
+    const updated = holdDb({
+      rows: [{ id: "run-1", earliest_claim_at: null }],
+      updateError: { message: "nope" }
+    });
+    expect(await holdQueuedContactRunsUntil(updated.db, BIZ, "+16025550100", "2026-10-16T15:00:00.000Z")).toBe(0);
+    const thrown = holdDb({ throwOn: "list" });
+    expect(await holdQueuedContactRunsUntil(thrown.db, BIZ, "+16025550100", "2026-10-16T15:00:00.000Z")).toBe(0);
+    const empty = holdDb({});
+    expect(await holdQueuedContactRunsUntil(empty.db, BIZ, "+16025550100", "2026-10-16T15:00:00.000Z")).toBe(0);
   });
 });

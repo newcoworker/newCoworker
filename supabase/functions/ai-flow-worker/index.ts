@@ -228,7 +228,10 @@ import {
   tenantScreenshotPath
 } from "../_shared/ai_flows/screenshot_guard.ts";
 import { isBackfillSkipExistingTrigger } from "../_shared/ai_flows/backfill.ts";
-import { enqueueContactEventRuns } from "../_shared/ai_flows/contact_events.ts";
+import {
+  enqueueContactEventRuns,
+  holdQueuedContactRunsUntil
+} from "../_shared/ai_flows/contact_events.ts";
 import {
   businessSelfNumbers,
   staffNumberCheck
@@ -3552,6 +3555,11 @@ async function applyPendingFollowUp(
         dedupeKey: `ce:fu-pending:${run.id}:${contact.id}`,
         ...(pending.startAt ? { notBeforeIso: pending.startAt } : {})
       });
+    } else if (pending.startAt) {
+      // The tag is already on the contact, so a second event would start a
+      // second cadence. The start date still has to hold the one that is
+      // already queued, or the ack names a date the calls do not wait for.
+      await holdQueuedContactRunsUntil(supabase, run.business_id, e164, pending.startAt);
     }
     appendActionTaken(
       scope,

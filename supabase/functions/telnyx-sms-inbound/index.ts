@@ -108,7 +108,10 @@ import {
   loadStaffMatcher,
   type StaffMatcher
 } from "../_shared/ai_flows/staff_numbers.ts";
-import { enqueueContactEventRuns } from "../_shared/ai_flows/contact_events.ts";
+import {
+  enqueueContactEventRuns,
+  holdQueuedContactRunsUntil
+} from "../_shared/ai_flows/contact_events.ts";
 import { applyGoalEvent } from "../_shared/ai_flows/goal_events.ts";
 import { resumeAwaitingReplyRun } from "../_shared/ai_flows/wait_reply_resume.ts";
 import { applyLifecycleStage } from "../_shared/pipelines/lifecycle.ts";
@@ -2319,10 +2322,23 @@ async function tryFollowUpTag(args: FollowUpTagArgs): Promise<Response | null> {
   if (!target) {
     return await tryPendingFollowUp({ supabase, businessId, from, parsed, timeZone, ack });
   }
+  // An email-keyed contact has nothing to dial. When the paste includes a
+  // phone, move that row onto the number (or onto the phone row that already
+  // exists) before the tag, so the cadence does not start on `email:`.
+  if (target.phone.startsWith("email:") && parsed.phone) {
+    if (staff.isStaff(parsed.phone)) {
+      return await ack(followUpStaffBlockedText(target.name || "that contact"), "fu-staff");
+    }
+    target = await promoteEmailKeyedFollowUp(supabase, businessId, target, parsed);
+  }
   // Already tagged: confirm rather than re-writing. A second write would emit
   // a second tag_changed event and enroll the lead in a second cadence.
+  // A requested start date still holds the cadence that is already queued.
   const already = target.tags.some((t) => t.trim().toLowerCase() === FOLLOW_UP_TAG.toLowerCase());
   if (already) {
+    if (startAt) {
+      await holdQueuedContactRunsUntil(supabase, businessId, target.phone, startAt);
+    }
     return await ack(followUpAckText(target.name, parsed.startOn ?? ""), "fu-already");
   }
 
@@ -2728,6 +2744,54 @@ async function applyPastedIdentity(
     phone: (row.customer_e164 ?? "").trim(),
     tags: Array.isArray(row.tags) ? row.tags : []
   };
+}
+
+/**
+ * An email-keyed contact cannot be called. A pasted phone becomes the key:
+ * the existing phone row when there is one, otherwise this same row moved
+ * onto the number. A failed write leaves the email key in place.
+ */
+async function promoteEmailKeyedFollowUp(
+  // deno-lint-ignore no-explicit-any
+  supabase: any,
+  businessId: string,
+  contact: { contactId: string; name: string; phone: string; tags: string[] },
+  parsed: { phone: string; email: string; name: string }
+): Promise<{ contactId: string; name: string; phone: string; tags: string[] }> {
+  const phone = parsed.phone.trim();
+  if (!phone || !contact.phone.startsWith("email:")) return contact;
+  const phoneRow = await findContactByIdentity(supabase, businessId, phone, "");
+  const phoneKey = (phoneRow?.customer_e164 ?? "").trim();
+  if (phoneRow?.id && phoneKey === phone) {
+    const filed = await applyPastedIdentity(
+      supabase,
+      phoneRow,
+      parsed.name || contact.name,
+      parsed.email
+    );
+    return {
+      contactId: filed.contactId || phoneRow.id,
+      name: filed.name || contact.name,
+      phone,
+      tags: filed.tags.length > 0 ? filed.tags : contact.tags
+    };
+  }
+  const email =
+    parsed.email.trim() ||
+    (contact.phone.startsWith("email:") ? contact.phone.slice("email:".length) : "");
+  const { error } = await supabase
+    .from("contacts")
+    .update({
+      customer_e164: phone,
+      ...(email ? { email } : {}),
+      updated_at: new Date().toISOString()
+    })
+    .eq("id", contact.contactId);
+  if (error) {
+    console.error("follow-up phone promote", error);
+    return contact;
+  }
+  return { ...contact, phone };
 }
 
 type FollowUpTagArgs = {
