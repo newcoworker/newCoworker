@@ -30,6 +30,12 @@ let snapshot = null;
 let businesses = [];
 let activeBusinessId = null;
 let sending = false;
+/** Bumped on every thread load and send so a late response cannot paint over a newer one. */
+let viewGeneration = 0;
+
+function stillCurrent(generation, businessId) {
+  return generation === viewGeneration && businessId === activeBusinessId;
+}
 
 function showError(node, error) {
   node.hidden = false;
@@ -121,31 +127,40 @@ function renderMessages(messages) {
   messagesEl.scrollTop = messagesEl.scrollHeight;
 }
 
-async function loadThread() {
-  clearError(chatError);
-  const view = await api(`/api/extension/chat?businessId=${encodeURIComponent(activeBusinessId)}`);
+async function loadThread(options = {}) {
+  const businessId = activeBusinessId;
+  const generation = ++viewGeneration;
+  if (!options.keepError) clearError(chatError);
+  const view = await api(`/api/extension/chat?businessId=${encodeURIComponent(businessId)}`);
+  if (!stillCurrent(generation, businessId)) return;
   paused.hidden = !view.isPaused;
   renderMessages(view.messages ?? []);
   if (view.pendingJob?.id) {
-    void watchJob(view.pendingJob.id);
+    void watchJob(view.pendingJob.id, businessId, generation);
   }
 }
 
-async function watchJob(jobId) {
+async function watchJob(jobId, businessId, generation) {
   for (let attempt = 0; attempt < 90; attempt += 1) {
     await new Promise((resolve) => setTimeout(resolve, 2000));
+    if (!stillCurrent(generation, businessId)) return;
     const job = await api(`/api/extension/jobs/${jobId}`);
+    if (!stillCurrent(generation, businessId)) return;
     if (job.status === "done") {
       await loadThread();
       return;
     }
     if (job.status === "error") {
-      showError(chatError, new Error(job.errorDetail || "Your coworker could not finish that."));
-      await loadThread();
+      await loadThread({ keepError: true });
+      if (businessId === activeBusinessId) {
+        showError(chatError, new Error(job.errorDetail || "Your coworker could not finish that."));
+      }
       return;
     }
   }
-  showError(chatError, new Error("Your coworker is still working. Open the panel again in a moment."));
+  if (stillCurrent(generation, businessId)) {
+    showError(chatError, new Error("Your coworker is still working. Open the panel again in a moment."));
+  }
 }
 
 async function chooseBusiness(businessId) {
@@ -258,27 +273,32 @@ document.querySelector("#composer").addEventListener("submit", (event) => {
   sendButton.disabled = true;
   clearError(chatError);
   const sentSnapshot = snapshot;
+  const businessId = activeBusinessId;
+  const generation = ++viewGeneration;
   const pageContext = sentSnapshot
     ? { url: sentSnapshot.url, title: sentSnapshot.title, text: sentSnapshot.text }
     : null;
   api("/api/extension/chat", {
     method: "POST",
     body: JSON.stringify({
-      businessId: activeBusinessId,
+      businessId,
       message,
       ...(pageContext ? { pageContext } : {})
     })
   })
     .then(async (data) => {
+      if (!stillCurrent(generation, businessId)) return;
       input.value = "";
       if (snapshot === sentSnapshot) {
         snapshot = null;
         renderPage();
       }
       renderMessages(data.messages ?? []);
-      if (data.jobId && data.mode !== "inline") await watchJob(data.jobId);
+      if (data.jobId && data.mode !== "inline") await watchJob(data.jobId, businessId, generation);
     })
-    .catch((error) => showError(chatError, error))
+    .catch((error) => {
+      if (businessId === activeBusinessId) showError(chatError, error);
+    })
     .finally(() => {
       sending = false;
       sendButton.disabled = false;
