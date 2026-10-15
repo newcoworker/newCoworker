@@ -287,16 +287,20 @@ document.querySelector("#composer").addEventListener("submit", (event) => {
     })
   })
     .then(async (data) => {
-      if (!stillCurrent(generation, businessId)) return;
-      input.value = "";
+      if (stillCurrent(generation, businessId) || input.value.trim() === message) {
+        input.value = "";
+      }
       if (snapshot === sentSnapshot) {
         snapshot = null;
         renderPage();
       }
+      if (!stillCurrent(generation, businessId)) return;
       renderMessages(data.messages ?? []);
       if (data.jobId && data.mode !== "inline") await watchJob(data.jobId, businessId, generation);
     })
-    .catch((error) => {
+    .catch(async (error) => {
+      if (businessId !== activeBusinessId) return;
+      await loadThread({ keepError: true });
       if (businessId === activeBusinessId) showError(chatError, error);
     })
     .finally(() => {
