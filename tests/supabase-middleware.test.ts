@@ -211,6 +211,16 @@ describe("proxy", () => {
   // The browser posts CSP violation reports itself, not from page script, and
   // sends no Origin. Without the exemption the report-only bake would collect
   // nothing while looking like it worked.
+  it("allows POST to /api/extension/chat without a site origin (extension bearer, not a cookie)", async () => {
+    mockSupabaseWithUser(null);
+    const req = makeRequest("/api/extension/chat", {
+      method: "POST",
+      headers: { origin: "chrome-extension://abcdefghijklmnopqrstuvwxyzabcdef" }
+    });
+    const res = await proxy(req);
+    expect(res.status).not.toBe(403);
+  });
+
   it("allows POST to /api/security/csp-report without origin (skip CSRF)", async () => {
     mockSupabaseWithUser(null);
     const req = makeRequest("/api/security/csp-report", { method: "POST" });
