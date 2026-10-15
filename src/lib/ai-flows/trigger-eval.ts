@@ -42,19 +42,28 @@ function textContains(haystack: string, needle: string, caseInsensitive?: boolea
  * `refValues` carries pre-resolved identity values (phones/emails) for any
  * `from_matches` contact refs, keyed `${source}:${id}` (see
  * resolveFromMatchesRefValues), a ref with no entry fails closed.
+ *
+ * `alsoMatch` is extra strings `contains` and `regex` are also tested
+ * against. Calendar triggers pass the event title. The combined block starts
+ * `title: Connect` and the regex has no multiline flag, so `^Connect$` can
+ * never match it. Testing the title on its own lets that pattern match an
+ * event titled Connect. A non-anchored pattern still matches the combined
+ * block, and each condition must pass on at least one of the strings.
  */
 export function evaluateTriggerConditions(
   conditions: TriggerCondition[],
   windowText: string,
   from: string,
-  refValues?: ReadonlyMap<string, string[]>
+  refValues?: ReadonlyMap<string, string[]>,
+  alsoMatch?: readonly string[]
 ): boolean {
+  const texts = alsoMatch ? [windowText, ...alsoMatch] : [windowText];
   return conditions.every((cond) => {
     switch (cond.type) {
       case "contains":
-        return textContains(windowText, cond.value, cond.caseInsensitive);
+        return texts.some((text) => textContains(text, cond.value, cond.caseInsensitive));
       case "regex":
-        return safeRegexTest(cond.value, windowText, cond.caseInsensitive);
+        return texts.some((text) => safeRegexTest(cond.value, text, cond.caseInsensitive));
       case "has_url":
         return firstUrlInText(windowText) !== null;
       case "from_matches": {
