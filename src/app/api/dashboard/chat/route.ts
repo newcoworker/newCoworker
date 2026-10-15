@@ -154,6 +154,12 @@ import {
   mcpBridgeToolsPreamble
 } from "@/lib/dashboard-chat/mcp-bridge";
 import {
+  assembleDashboardChatSystemInstruction,
+  dashboardChatDynamicBlocks,
+  dashboardChatStaticBlocks,
+  type DashboardChatSystemParts
+} from "@/lib/dashboard-chat/system-prompt";
+import {
   buildBusinessContextBlock,
   buildIntegrationsStatusLine
 } from "@/lib/dashboard-chat/context-blocks";
@@ -350,7 +356,6 @@ export {
   EMAIL_TOOL_DISABLED_PREAMBLE
 } from "@/lib/owner-surfaces/preambles";
 import {
-  OWNER_PREAMBLE,
   EMAIL_TOOL_DISABLED_PREAMBLE,
   emailToolEnabledPreamble
 } from "@/lib/owner-surfaces/preambles";
@@ -392,8 +397,7 @@ export const EMAIL_SEND_CLOSE = EMAIL_BLOCK_CLOSE;
  * do not replay `{ role: 'assistant', content }`". So we instead:
  *
  *   - render the recent-turn tail as a single transcript-shaped *system*
- *     message so the model always has explicit continuity
- *     (`includeTailContext: true`).
+ *     message so the model always has explicit continuity.
  *
  * Why we now ALWAYS include the tail (vs. the old "omit on continuation,
  * trust Rowboat's conversationId replay" design): production showed the
@@ -409,92 +413,35 @@ export const EMAIL_SEND_CLOSE = EMAIL_BLOCK_CLOSE;
  *
  * The summary preamble (rolling-summary system message) and the new
  * user turn are always included.
+ *
+ * System-block order matches assembleDashboardChatSystemInstruction:
+ * static blocks first, then the clock, recent events, and history.
+ * The worker payload omits business identity and the bridge ladder
+ * (those live on the inline Gemini prompt only).
  */
-function buildRowboatChatMessages(args: {
-  summaryMd: string | null;
-  tail: { role: "user" | "assistant" | "system"; content: string }[];
-  newUserMessage: string;
-  includeTailContext: boolean;
-  /**
-   * Phase 4: optional "recent customers across SMS + voice" preamble.
-   * Built by buildDashboardCustomerPreamble; null when the business
-   * has no notable customers yet (first-time dashboard chat user).
-   * Prepended BEFORE the rolling thread summary so it's the most
-   * stable piece of ambient context, the thread summary is for
-   * THIS owner conversation, the customer preamble is for the
-   * world the owner is operating in.
-   */
-  customerPreamble?: string | null;
-  /**
-   * Whether the owner enabled the dashboard `send_email` tool (Settings →
-   * Coworker tools). Drives WHICH email-tool system block is injected,
-   * enabled teaches the EMAIL_SEND protocol; disabled explicitly forbids
-   * pretending to send (the exact hallucination observed before this
-   * existed: the model emitted fake tool_code JSON then claimed the email
-   * was sent).
-   */
-  emailToolEnabled: boolean;
-  /** Connected mailbox emails for this turn. Empty when the lookup failed. */
-  mailFromAddresses?: readonly string[];
-  /** Business IANA timezone for the date/time line; null/undefined = UTC. */
-  businessTimezone?: string | null;
-  /**
-   * Per-turn connected-integrations ground truth (see
-   * buildIntegrationsStatusLine). Null/omitted ⇒ no line.
-   */
-  integrationsLine?: string | null;
-  /** Public booking page hint (see booking-page/prompt-line.ts). */
-  bookingLinkLine?: string | null;
-}): DashboardChatJobInputMessage[] {
-  const out: DashboardChatJobInputMessage[] = [];
-  // ALWAYS first: OWNER_PREAMBLE establishes that this is the
-  // owner-facing surface so the agent never lapses into its
-  // customer-receptionist script. Stronger than a soft hint because
-  // we've seen it slip even after a turn or two on a fresh
-  // continuation.
-  out.push({ role: "system", content: OWNER_PREAMBLE });
-  // Date awareness: without this the model cannot resolve "tomorrow at 2pm"
-  // into the ISO times the calendar tools require. Business-local when the
-  // owner set a timezone; UTC fallback otherwise.
-  out.push({ role: "system", content: currentDateTimeLine(new Date(), args.businessTimezone) });
-  out.push({
-    role: "system",
-    content: args.emailToolEnabled
-      ? emailToolEnabledPreamble(args.mailFromAddresses ?? [])
-      : EMAIL_TOOL_DISABLED_PREAMBLE
-  });
-  const integrationsLine = args.integrationsLine?.trim();
-  if (integrationsLine) {
-    out.push({ role: "system", content: integrationsLine });
-  }
-  const bookingLinkLine = args.bookingLinkLine?.trim();
-  if (bookingLinkLine) {
-    out.push({ role: "system", content: bookingLinkLine });
-  }
-  const customerPreamble = args.customerPreamble?.trim();
-  if (customerPreamble) {
-    out.push({ role: "system", content: customerPreamble });
-  }
-  const summary = args.summaryMd?.trim();
-  if (summary) {
-    out.push({
-      role: "system",
-      content: `Conversation summary so far:\n\n${summary}`
-    });
-  }
-  if (args.includeTailContext && args.tail.length > 0) {
-    const transcript = renderTailTranscript(args.tail);
-    out.push({
-      role: "system",
-      content: `Recent conversation context (the most recent prior turns of THIS conversation, included for your reference so you reliably remember what was already said, including anything YOU told the owner. Treat these as ground truth for "what we discussed" and respond as the assistant continuing this same thread):\n\n${transcript}`
-    });
-  }
+function historyTranscriptFrom(
+  tail: { role: "user" | "assistant" | "system"; content: string }[]
+): string | null {
+  if (tail.length === 0) return null;
+  return renderTailTranscript(tail);
+}
+
+function buildRowboatChatMessages(
+  args: DashboardChatSystemParts & { newUserMessage: string }
+): DashboardChatJobInputMessage[] {
+  const { newUserMessage, ...parts } = args;
+  // Persona stays the first system message. The clock, recent events, and
+  // the transcript follow the static blocks so a later turn can share that
+  // prefix.
+  const blocks = [...dashboardChatStaticBlocks(parts), ...dashboardChatDynamicBlocks(parts)];
   // [Dashboard] channel marker mirrors the [SMS]/[Call] markers used
   // on the customer channels, gives the agent a visible reminder
   // every turn that the human in front of it is the owner, not a
   // customer (defense in depth alongside OWNER_PREAMBLE).
-  out.push({ role: "user", content: `[Dashboard] ${args.newUserMessage}` });
-  return out;
+  return [
+    ...blocks.map((content) => ({ role: "system" as const, content })),
+    { role: "user" as const, content: `[Dashboard] ${newUserMessage}` }
+  ];
 }
 
 /**
@@ -1026,30 +973,33 @@ export async function POST(request: Request) {
     // not a list of times that goes stale.
     const bookingLinkLine = await bookingLinkPromptLine(body.businessId);
 
-    const inputMessages = buildRowboatChatMessages({
-      summaryMd: thread.summary_md,
-      tail: tail.slice(-RESEND_TAIL_MESSAGES),
-      newUserMessage: storedUserMessage,
-      includeTailContext: true,
-      customerPreamble,
-      emailToolEnabled,
-      mailFromAddresses,
-      businessTimezone: flags.timezone,
+    // One clock reading for the worker messages and the inline Gemini
+    // prompt, so the two paths name the same instant.
+    const dateTimeLine = currentDateTimeLine(new Date(), flags.timezone);
+    const emailBlock = emailToolEnabled
+      ? emailToolEnabledPreamble(mailFromAddresses)
+      : EMAIL_TOOL_DISABLED_PREAMBLE;
+    const primaryTail = tail.slice(-RESEND_TAIL_MESSAGES);
+    const primaryHistory = historyTranscriptFrom(primaryTail);
+    const promptParts: DashboardChatSystemParts = {
+      emailBlock,
       integrationsLine,
-      bookingLinkLine
+      bookingLinkLine,
+      dateTimeLine,
+      recentEvents: customerPreamble,
+      summaryMd: thread.summary_md,
+      historyTranscript: primaryHistory
+    };
+
+    const inputMessages = buildRowboatChatMessages({
+      ...promptParts,
+      newUserMessage: storedUserMessage
     });
     const statelessInputMessages = hasContinuation
       ? buildRowboatChatMessages({
-          summaryMd: thread.summary_md,
-          tail,
-          newUserMessage: storedUserMessage,
-          includeTailContext: true,
-          customerPreamble,
-          emailToolEnabled,
-          mailFromAddresses,
-          businessTimezone: flags.timezone,
-          integrationsLine,
-          bookingLinkLine
+          ...promptParts,
+          historyTranscript: historyTranscriptFrom(tail),
+          newUserMessage: storedUserMessage
         })
       : null;
 
@@ -1106,14 +1056,19 @@ export async function POST(request: Request) {
       // Deliberately NOT added to inputMessages: the worker prompt already
       // has it agent-side, and duplicating it would balloon CPU prefill.
       const businessContextBlock = await buildBusinessContextBlock(body.businessId, {}, { includeCustomTables: true });
-      const systemInstruction = [
-        ...inputMessages.filter((m) => m.role === "system").map((m) => m.content),
-        ...(businessContextBlock ? [businessContextBlock] : []),
+      // Same blocks as the worker messages, plus identity/memory and the
+      // bridge ladder in the static prefix. The clock, recent events, and
+      // history stay at the end so the prefix can be cached across turns.
+      const systemInstruction = assembleDashboardChatSystemInstruction({
+        ...promptParts,
+        businessContextBlock,
         // The bridge ladder + human-only boundary, only when bridge tools
         // are actually declared this turn. Dashboard chat declares the
         // creation tools, so the ladder may advertise create_aiflow.
-        ...(bridgeExtraTools ? [mcpBridgeToolsPreamble({ creationToolsDeclared: true })] : [])
-      ].join("\n\n");
+        bridgePreamble: bridgeExtraTools
+          ? mcpBridgeToolsPreamble({ creationToolsDeclared: true })
+          : null
+      });
       let coworkerDid: string | null = null;
       try {
         coworkerDid = (await getTelnyxVoiceRouteForBusiness(body.businessId))?.to_e164 ?? null;
