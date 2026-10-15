@@ -18,7 +18,11 @@ falls back to a full rebuild (`aiflow_edit_patch_fallback`). Edits of the same
 business and flow that arrive within 3 seconds (`FLOW_EDIT_PATCH_DEBOUNCE_MS`)
 share that one compile. The batch closes when the wait ends, before the
 model call, so an edit that arrives while Gemini is already running starts
-its own compile. Adds stay in the order the patch listed them. A patch that
+its own compile. Adds stay in the order the patch listed them. Options, timeWindow, and
+drip merge onto the current objects (a null key removes just that key).
+A triggers list that drops an existing trigger fails closed. The
+confirmation diff names option, hours, drip, and extra-trigger changes.
+A patch that
 still needs a step inside a step the same patch already removed or replaced
 fails closed (`replace_id_lost` / `add_after_id_lost`) and the compile
 rebuilds. The compiled bytes are still what confirm applies.

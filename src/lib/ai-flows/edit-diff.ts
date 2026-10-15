@@ -62,6 +62,12 @@ export type FlowEditDiff = {
   firstDivergenceIndex: number | null;
   /** Plain-English lines, in the order they should be read out. */
   summary: string[];
+  /**
+   * Top-level settings outside the step list. `options` changes what a run
+   * does (reply suppression, dedupe, and the rest). `schedule` changes when
+   * it runs or what else can start it (hours, drip pacing, extra triggers).
+   */
+  topLevelChange: "none" | "options" | "schedule";
 };
 
 /** Longest before/after wording pair we inline; longer values are described. */
@@ -171,14 +177,33 @@ export function diffFlowDefinitions(
     }
   }
 
-  const triggerChanged =
-    JSON.stringify(before.trigger) !== JSON.stringify(after.trigger);
+  const triggerChanged = !sameJson(before.trigger, after.trigger);
+  const optionKeys = changedKeys(before.options, after.options);
+  const timeWindowChanged = !sameJson(before.timeWindow, after.timeWindow);
+  const dripChanged = !sameJson(before.drip, after.drip);
+  const triggersChanged = !sameJson(before.triggers, after.triggers);
+  const topLevelChange: FlowEditDiff["topLevelChange"] =
+    timeWindowChanged || dripChanged || triggersChanged
+      ? "schedule"
+      : optionKeys.length > 0
+        ? "options"
+        : "none";
   const renamedTo =
     opts.newName !== undefined && opts.newName !== opts.currentName ? opts.newName : null;
 
   const summary: string[] = [];
   if (renamedTo) summary.push(`Renames the automation to "${renamedTo}".`);
   if (triggerChanged) summary.push("Changes what STARTS the automation (its trigger).");
+  if (triggersChanged) summary.push("Changes the extra ways the automation can start.");
+  if (timeWindowChanged) summary.push("Changes the hours when the automation may send.");
+  if (dripChanged) summary.push("Changes how far apart bulk runs start.");
+  for (const key of optionKeys) {
+    const beforeOptions = asRecord(before.options);
+    const afterOptions = asRecord(after.options);
+    summary.push(
+      `Option "${key}" changes from ${describeValue(beforeOptions[key])} to ${describeValue(afterOptions[key])}.`
+    );
+  }
   if (stepsRemoved.length > 0) {
     summary.push(
       `Removes ${stepsRemoved.length} step${stepsRemoved.length === 1 ? "" : "s"}: ${stepsRemoved.join(", ")}.`
@@ -200,7 +225,8 @@ export function diffFlowDefinitions(
     stepsChanged,
     stepsChangedBeyondWording,
     firstDivergenceIndex,
-    summary
+    summary,
+    topLevelChange
   };
 }
 
@@ -220,6 +246,7 @@ export function classifyEditRisk(
   const structural =
     diff.firstDivergenceIndex !== null ||
     diff.triggerChanged ||
+    diff.topLevelChange === "schedule" ||
     diff.stepsAdded.length > 0 ||
     diff.stepsRemoved.length > 0;
   if (
@@ -235,7 +262,9 @@ export function classifyEditRisk(
   // text surfaces judge on the sentence describing the edit, and "point the
   // claim button at the new label" reads like a trivial fix right up until it
   // silently stops claiming leads.
-  if (diff.stepsChangedBeyondWording.length > 0) return "behavioral";
+  if (diff.stepsChangedBeyondWording.length > 0 || diff.topLevelChange === "options") {
+    return "behavioral";
+  }
   if (diff.stepsChanged.length > 0 || diff.renamedTo !== null) return "wording";
   return "none";
 }
@@ -266,6 +295,37 @@ type PatchSuccess = { ok: true; definition: unknown };
 
 function isPlainObject(value: unknown): value is StepRecord {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return isPlainObject(value) ? value : {};
+}
+
+function sameJson(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+}
+
+/** Keys whose values differ. A missing object counts as no keys. */
+function changedKeys(before: unknown, after: unknown): string[] {
+  const left = isPlainObject(before) ? before : {};
+  const right = isPlainObject(after) ? after : {};
+  const names = new Set([...Object.keys(left), ...Object.keys(right)]);
+  return [...names]
+    .filter((name) => !sameJson(left[name], right[name]))
+    .sort();
+}
+
+/**
+ * Copy current keys, then overlay the patch. A null value removes that key
+ * so one flag can be cleared without restating the others.
+ */
+function mergePlainObject(current: unknown, patchValue: StepRecord): StepRecord {
+  const merged: StepRecord = isPlainObject(current) ? { ...current } : {};
+  for (const [key, value] of Object.entries(patchValue)) {
+    if (value === null) delete merged[key];
+    else merged[key] = value;
+  }
+  return merged;
 }
 
 type LocatedStep = { list: StepRecord[]; index: number };
@@ -403,6 +463,15 @@ export function applyFlowStepPatch(current: unknown, patch: unknown): PatchSucce
   }
   if ("triggers" in patch) {
     if (!Array.isArray(patch.triggers)) return { ok: false, reason: "triggers_not_array" };
+    // A shorter list is not a merge: an omitted trigger would be deleted
+    // with nothing in the confirmation to say so. Reject it and rebuild.
+    if (Array.isArray(definition.triggers)) {
+      const next = patch.triggers;
+      const dropped = definition.triggers.some(
+        (existing) => !next.some((item) => sameJson(item, existing))
+      );
+      if (dropped) return { ok: false, reason: "triggers_dropped" };
+    }
     setKeys.add("triggers");
   }
   if ("options" in patch) {
@@ -469,9 +538,11 @@ export function applyFlowStepPatch(current: unknown, patch: unknown): PatchSucce
   if (appends.length > 0) steps.push(...appends);
   if ("trigger" in patch) definition.trigger = patch.trigger;
   if ("triggers" in patch) definition.triggers = patch.triggers;
-  if ("options" in patch) definition.options = patch.options;
-  if ("timeWindow" in patch) definition.timeWindow = patch.timeWindow;
-  if ("drip" in patch) definition.drip = patch.drip;
+  if ("options" in patch) definition.options = mergePlainObject(definition.options, patch.options as StepRecord);
+  if ("timeWindow" in patch) {
+    definition.timeWindow = mergePlainObject(definition.timeWindow, patch.timeWindow as StepRecord);
+  }
+  if ("drip" in patch) definition.drip = mergePlainObject(definition.drip, patch.drip as StepRecord);
   for (const name of clearNames) delete definition[name];
 
   return { ok: true, definition };

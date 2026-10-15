@@ -105,6 +105,74 @@ describe("diffFlowDefinitions", () => {
     expect(diff.summary[0]).toContain('"first"');
   });
 
+  it("describes an options change, a schedule change, and a dropped flag", () => {
+    const withOptions = def(BASE.steps as unknown[], { channel: "manual" });
+    (withOptions as { options?: unknown }).options = {
+      suppressDefaultReply: true,
+      stopOnResponse: true
+    };
+    (withOptions as { timeWindow?: unknown }).timeWindow = {
+      timezone: "America/Phoenix",
+      start: "09:00",
+      end: "17:00",
+      daysOfWeek: [1, 2, 3, 4, 5]
+    };
+    (withOptions as { drip?: unknown }).drip = { intervalMinutes: 10 };
+    (withOptions as { triggers?: unknown }).triggers = [{ channel: "sms", conditions: [] }];
+
+    const optionsOnly = {
+      ...withOptions,
+      options: { suppressDefaultReply: false, stopOnResponse: true }
+    };
+    const optionsDiff = diffFlowDefinitions(withOptions, optionsOnly as never);
+    expect(optionsDiff.topLevelChange).toBe("options");
+    expect(optionsDiff.summary).toContain(
+      'Option "suppressDefaultReply" changes from true to false.'
+    );
+    expect(classifyEditRisk(optionsDiff, 2)).toBe("behavioral");
+
+    const hours = {
+      ...withOptions,
+      timeWindow: { timezone: "America/Phoenix", start: "08:00", end: "17:00" }
+    };
+    const hoursDiff = diffFlowDefinitions(withOptions, hours as never);
+    expect(hoursDiff.topLevelChange).toBe("schedule");
+    expect(hoursDiff.summary).toContain("Changes the hours when the automation may send.");
+    expect(classifyEditRisk(hoursDiff, 2)).toBe("structural");
+
+    const paced = { ...withOptions, drip: { intervalMinutes: 30 } };
+    const pacedDiff = diffFlowDefinitions(withOptions, paced as never);
+    expect(pacedDiff.summary).toContain("Changes how far apart bulk runs start.");
+    expect(pacedDiff.topLevelChange).toBe("schedule");
+
+    const extraStart = {
+      ...withOptions,
+      triggers: [
+        { channel: "sms", conditions: [] },
+        { channel: "manual" }
+      ]
+    };
+    const triggersDiff = diffFlowDefinitions(withOptions, extraStart as never);
+    expect(triggersDiff.summary).toContain("Changes the extra ways the automation can start.");
+    expect(triggersDiff.topLevelChange).toBe("schedule");
+
+    const added = diffFlowDefinitions(BASE, {
+      ...BASE,
+      options: { agentInvocable: true }
+    } as never);
+    expect(added.summary).toContain('Option "agentInvocable" changes from (nothing) to true.');
+    expect(added.topLevelChange).toBe("options");
+
+    const cleared = { ...withOptions, options: undefined };
+    const clearedDiff = diffFlowDefinitions(withOptions, cleared as never);
+    expect(clearedDiff.summary).toContain(
+      'Option "stopOnResponse" changes from true to (nothing).'
+    );
+    expect(clearedDiff.summary).toContain(
+      'Option "suppressDefaultReply" changes from true to (nothing).'
+    );
+  });
+
   it("flags a trigger change on its own", () => {
     const diff = diffFlowDefinitions(BASE, def(BASE.steps as unknown[], { channel: "sms" }));
     expect(diff.triggerChanged).toBe(true);
@@ -482,6 +550,54 @@ describe("applyFlowStepPatch", () => {
     expect(steps[0].message).toBe("replaced");
     expect(steps[2].message).toBe("second");
     expect(steps[1].minutes).toBe(1);
+  });
+
+  it("merges option and window keys, and refuses a triggers list that drops one", () => {
+    const current = {
+      ...TREE,
+      options: { suppressDefaultReply: true, stopOnResponse: true },
+      triggers: [{ channel: "sms", conditions: [] }],
+      timeWindow: {
+        timezone: "America/Phoenix",
+        start: "09:00",
+        end: "17:00",
+        daysOfWeek: [1, 2, 3, 4, 5]
+      }
+    };
+    const merged = applyFlowStepPatch(current, {
+      options: { suppressDefaultReply: false, stopOnResponse: null },
+      timeWindow: { start: "08:00" }
+    });
+    expect(merged.ok).toBe(true);
+    if (!merged.ok) return;
+    const next = merged.definition as {
+      options: Record<string, unknown>;
+      timeWindow: Record<string, unknown>;
+    };
+    expect(next.options).toEqual({ suppressDefaultReply: false });
+    expect(next.timeWindow).toEqual({
+      timezone: "America/Phoenix",
+      start: "08:00",
+      end: "17:00",
+      daysOfWeek: [1, 2, 3, 4, 5]
+    });
+
+    expect(
+      applyFlowStepPatch(current, { triggers: [{ channel: "manual" }] })
+    ).toEqual({ ok: false, reason: "triggers_dropped" });
+
+    const kept = applyFlowStepPatch(current, {
+      triggers: [
+        { channel: "sms", conditions: [] },
+        { channel: "manual" }
+      ]
+    });
+    expect(kept.ok).toBe(true);
+    if (!kept.ok) return;
+    expect((kept.definition as { triggers: unknown[] }).triggers).toEqual([
+      { channel: "sms", conditions: [] },
+      { channel: "manual" }
+    ]);
   });
 
   it("keeps several adds at the same place in the order the patch listed them", () => {

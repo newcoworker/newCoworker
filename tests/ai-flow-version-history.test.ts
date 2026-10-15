@@ -104,6 +104,19 @@ describe("buildFlowHistory", () => {
     expect(summary).toContain("Adds 1 step: s2.");
   });
 
+  it("reports an options-only edit in the history line", () => {
+    const before = def("same");
+    const after = {
+      ...def("same"),
+      options: { suppressDefaultReply: true }
+    } as AiFlowDefinition;
+    const entries = buildFlowHistory([version({ id: 9, definition: before })], {
+      name: "Lead follow-up",
+      definition: after
+    });
+    expect(entries[0].changeSummary.join(" ")).toContain('Option "suppressDefaultReply"');
+  });
+
   it("reports no lines when the two states are equivalent", () => {
     // An enabled-only write still snapshots (the trigger fires on every
     // update), and diffFlowDefinitions would answer with its prospective
