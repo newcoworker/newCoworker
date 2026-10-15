@@ -9,12 +9,26 @@ Built Aug 18 2026 after tracing that a single SMS to the tenant's own number
 could rewrite live AiFlows with no confirmation step. PRs #1446 (merged and
 deployed), #1447, #1450, #1451.
 
-**The root problem is not the prompt, it is that `edit_aiflow` REGENERATES.**
-It does not patch a definition: `editAiFlowDefinition` sends the whole current
-JSON plus the instruction to Gemini and takes back a whole new definition. So
-(a) unrelated steps can drift, (b) running the same instruction twice gives
-two different results, and (c) an unwanted edit cannot be reversed by
-describing the opposite change, because that writes a THIRD version.
+**Dashboard chat patches the steps an edit touches.** `editAiFlowDefinition`
+with `mode: "step_patch"` (passed for every business when `editSource` is
+`ai_edit_dashboard`) asks Gemini for a step patch, `applyFlowStepPatch` copies
+every unnamed step off the stored definition, and the patched definition is
+validated. A patch that does not parse, does not apply, or fails validation
+falls back to a full rebuild (`aiflow_edit_patch_fallback`). Edits of the same
+business and flow that arrive within 3 seconds (`FLOW_EDIT_PATCH_DEBOUNCE_MS`)
+share that one compile. The batch closes when the wait ends, before the
+model call, so an edit that arrives while Gemini is already running starts
+its own compile. Adds stay in the order the patch listed them. A patch that
+still needs a step inside a step the same patch already removed or replaced
+fails closed (`replace_id_lost` / `add_after_id_lost`) and the compile
+rebuilds. The compiled bytes are still what confirm applies.
+
+**Every other surface still REGENERATES.** SMS, email, Slack, and the rest
+send the whole current JSON plus the instruction and take back a whole new
+definition. So on those surfaces (a) unrelated steps can drift, (b) running
+the same instruction twice gives two different results, and (c) an unwanted
+edit cannot be reversed by describing the opposite change, because that
+writes a THIRD version. Undo remains the way back on every surface.
 
 The layers, and the one-line reason each exists:
 

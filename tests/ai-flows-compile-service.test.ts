@@ -1111,3 +1111,483 @@ describe("mailbox bindings (fromConnectionId)", () => {
     }
   });
 });
+
+const TWO_STEP_DEFINITION = {
+  version: 1,
+  trigger: { channel: "manual" },
+  options: { suppressDefaultReply: true },
+  steps: [
+    { id: "s1", type: "notify_owner", message: "original" },
+    { id: "s2", type: "send_sms", to: "+15551230000", body: "keep me" }
+  ]
+};
+
+function stepPatchJson(patch: unknown, questions: string[] = []): string {
+  return JSON.stringify({ patch, questions });
+}
+
+const S1_PATCH_JSON = stepPatchJson({
+  replace: { s1: { id: "s1", type: "notify_owner", message: "updated" } }
+});
+
+function quietFetchers() {
+  return {
+    fetchDocuments: noDocs,
+    fetchAgents: vi.fn(async () => []),
+    fetchConnections: vi.fn(async () => [])
+  };
+}
+
+function holdWait() {
+  const pending: Array<() => void> = [];
+  const wait = vi.fn(
+    () =>
+      new Promise<void>((resolve) => {
+        pending.push(resolve);
+      })
+  );
+  return {
+    wait,
+    get pendingCount() {
+      return pending.length;
+    },
+    releaseNext() {
+      const release = pending.shift();
+      if (!release) throw new Error("no pending debounce wait");
+      release();
+    }
+  };
+}
+
+describe("editAiFlowDefinition step patch (dashboard chat, every business)", () => {
+  function patchCall(
+    instructions: string,
+    flowId: string,
+    currentDefinition: unknown = TWO_STEP_DEFINITION
+  ) {
+    return {
+      businessId: BIZ,
+      flowName: "Lead follow-up",
+      currentDefinition,
+      instructions,
+      mode: "step_patch" as const,
+      flowId
+    };
+  }
+
+  it("reports not_configured before any debounce, and accepts GEMINI_API_KEY alone", async () => {
+    delete process.env.GOOGLE_API_KEY;
+    delete process.env.GEMINI_API_KEY;
+    const generate = vi.fn();
+    const res = await editAiFlowDefinition(patchCall("change it", "flow-key"), {
+      generate,
+      ...quietFetchers()
+    });
+    expect(res).toMatchObject({ ok: false, error: "not_configured" });
+    expect(generate).not.toHaveBeenCalled();
+
+    process.env.GEMINI_API_KEY = "alt";
+    const ok = generateSeq(S1_PATCH_JSON);
+    const res2 = await editAiFlowDefinition(patchCall("change it", "flow-gemini"), {
+      generate: ok,
+      ...quietFetchers(),
+      wait: async () => undefined
+    });
+    expect(res2.ok).toBe(true);
+  });
+
+  it("patches only the named step, asks for a patch, and caps the output", async () => {
+    const generate = generateSeq(S1_PATCH_JSON);
+    const res = await editAiFlowDefinition(patchCall("change the message to 'updated'", "flow-happy"), {
+      generate,
+      fetchDocuments: vi.fn(async () => [readyDoc()]),
+      fetchAgents: vi.fn(async () => []),
+      fetchConnections: vi.fn(async () => []),
+      wait: async () => undefined
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.definition.steps).toEqual([
+      { id: "s1", type: "notify_owner", message: "updated" },
+      { id: "s2", type: "send_sms", to: "+15551230000", body: "keep me" }
+    ]);
+    expect(res.definition.options).toEqual({ suppressDefaultReply: true });
+    expect(res.questions).toEqual([]);
+    const call = generate.mock.calls[0][0];
+    expect(call.maxOutputTokens).toBe(8192);
+    expect(call.systemInstruction).toContain("STEP PATCH OUTPUT");
+    expect(call.userText).toContain("STEP PATCH");
+    expect(call.userText).toContain(JSON.stringify(TWO_STEP_DEFINITION));
+    expect(call.userText).toContain("change the message to 'updated'");
+    expect(call.userText).toContain(DOC_ID);
+    expect(call.thinkingLevel).toBe(FLOW_COMPILE_THINKING_LEVEL);
+    expect(meter).toHaveBeenCalledWith(
+      expect.objectContaining({ businessId: BIZ, surface: "aiflow_compile" })
+    );
+    expect(systemLog).not.toHaveBeenCalledWith(
+      expect.objectContaining({ event: "aiflow_edit_patch_fallback" })
+    );
+  });
+
+  it("returns the patch's questions without rebuilding", async () => {
+    const generate = generateSeq(
+      stepPatchJson(
+        { replace: { s1: { id: "s1", type: "notify_owner", message: "updated" } } },
+        ["Which teammate should it text?"]
+      )
+    );
+    const res = await editAiFlowDefinition(patchCall("text someone", "flow-questions"), {
+      generate,
+      ...quietFetchers(),
+      wait: async () => undefined
+    });
+    expect(res).toMatchObject({
+      ok: true,
+      questions: ["Which teammate should it text?"]
+    });
+    expect(generate).toHaveBeenCalledTimes(1);
+  });
+
+  it("logs a null flow id when a patch with no flow id falls back", async () => {
+    const generate = generateSeq("not json", VALID_DEFINITION_JSON);
+    const res = await editAiFlowDefinition(
+      { ...editArgs("change the ask"), mode: "step_patch", currentDefinition: TWO_STEP_DEFINITION },
+      { generate, ...quietFetchers() }
+    );
+    expect(res.ok).toBe(true);
+    expect(generate).toHaveBeenCalledTimes(2);
+    expect(systemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "aiflow_edit_patch_fallback",
+        payload: expect.objectContaining({
+          flowId: null,
+          reason: "unparseable_patch",
+          issues: null
+        })
+      })
+    );
+  });
+
+  it("skips the debounce when no flow id is present", async () => {
+    const generate = generateSeq(S1_PATCH_JSON, S1_PATCH_JSON);
+    const wait = vi.fn(async () => undefined);
+    const first = await editAiFlowDefinition(
+      { ...patchCall("one", ""), flowId: "   " },
+      { generate, ...quietFetchers(), wait }
+    );
+    const second = await editAiFlowDefinition(
+      { ...editArgs("two"), mode: "step_patch", currentDefinition: TWO_STEP_DEFINITION },
+      { generate, ...quietFetchers(), wait }
+    );
+    expect(first.ok).toBe(true);
+    expect(second.ok).toBe(true);
+    expect(wait).not.toHaveBeenCalled();
+    expect(generate).toHaveBeenCalledTimes(2);
+  });
+
+  it("falls back to a full rebuild when the patched definition fails validation", async () => {
+    const badPatch = stepPatchJson({
+      replace: { s1: { id: "s1", type: "made_up_step" } }
+    });
+    const generate = generateSeq(badPatch, VALID_DEFINITION_JSON);
+    const res = await editAiFlowDefinition(patchCall("change the first step", "flow-fallback"), {
+      generate,
+      ...quietFetchers(),
+      wait: async () => undefined
+    });
+    expect(res).toMatchObject({ ok: true, warnings: [] });
+    if (!res.ok) return;
+    expect(res.definition.steps).toEqual([{ id: "s1", type: "notify_owner", message: "hi" }]);
+    expect(generate).toHaveBeenCalledTimes(2);
+    expect(generate.mock.calls[0][0].maxOutputTokens).toBe(8192);
+    expect(generate.mock.calls[0][0].userText).toContain("STEP PATCH");
+    expect(generate.mock.calls[1][0].maxOutputTokens).toBe(32000);
+    expect(generate.mock.calls[1][0].userText).toContain("FULL updated");
+    expect(generate.mock.calls[1][0].userText).toContain("change the first step");
+    expect(systemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "aiflow_edit_patch_fallback",
+        payload: expect.objectContaining({
+          reason: "invalid_definition",
+          flowId: "flow-fallback"
+        })
+      })
+    );
+    expect(meter).toHaveBeenCalledTimes(2);
+  });
+
+  it("falls back when the patch does not parse, does not apply, or is a bare definition", async () => {
+    const unparseable = generateSeq("total garbage no json", VALID_DEFINITION_JSON);
+    const res = await editAiFlowDefinition(patchCall("reword it", "flow-garbage"), {
+      generate: unparseable,
+      ...quietFetchers(),
+      wait: async () => undefined
+    });
+    expect(res.ok).toBe(true);
+    expect(unparseable.mock.calls[1][0].userText).toContain("FULL updated");
+    expect(systemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        payload: expect.objectContaining({ reason: "unparseable_patch" })
+      })
+    );
+
+    const missing = generateSeq(
+      stepPatchJson({
+        replace: { missing: { id: "missing", type: "notify_owner", message: "x" } }
+      }),
+      VALID_DEFINITION_JSON
+    );
+    const res2 = await editAiFlowDefinition(patchCall("reword a step", "flow-missing"), {
+      generate: missing,
+      ...quietFetchers(),
+      wait: async () => undefined
+    });
+    expect(res2.ok).toBe(true);
+    expect(systemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        payload: expect.objectContaining({ reason: "replace_id_missing" })
+      })
+    );
+
+    const bare = generateSeq(VALID_DEFINITION_JSON, VALID_DEFINITION_JSON);
+    const res3 = await editAiFlowDefinition(patchCall("reword it again", "flow-bare"), {
+      generate: bare,
+      ...quietFetchers(),
+      wait: async () => undefined
+    });
+    expect(res3.ok).toBe(true);
+    expect(bare).toHaveBeenCalledTimes(2);
+  });
+
+  it("returns the full rebuild's refusal when the fallback also fails validation", async () => {
+    const generate = generateSeq(
+      "not json",
+      INVALID_DEFINITION_JSON,
+      INVALID_DEFINITION_JSON
+    );
+    const res = await editAiFlowDefinition(patchCall("break it", "flow-both-fail"), {
+      generate,
+      ...quietFetchers(),
+      wait: async () => undefined
+    });
+    expect(res).toMatchObject({ ok: false, error: "invalid" });
+    if (!res.ok) expect(res.message).toContain("NOT changed");
+    expect(generate).toHaveBeenCalledTimes(3);
+  });
+
+  it("rethrows a lookup failure while validating the patch, without rebuilding", async () => {
+    const withDoc = stepPatchJson({
+      replace: {
+        s1: {
+          id: "s1",
+          type: "share_document",
+          documentId: DOC_ID,
+          to: "+15551230000",
+          via: "sms",
+          messageTemplate: "Here: {{share_url}}"
+        }
+      }
+    });
+    const fetchDocuments = vi.fn(async () => {
+      throw new Error("db exploded");
+    });
+    const generate = generateSeq(withDoc);
+    await expect(
+      editAiFlowDefinition(patchCall("share the sheet", "flow-db"), {
+        generate,
+        fetchDocuments,
+        fetchAgents: vi.fn(async () => []),
+        fetchConnections: vi.fn(async () => []),
+        wait: async () => undefined
+      })
+    ).rejects.toThrow("db exploded");
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect(systemLog).not.toHaveBeenCalledWith(
+      expect.objectContaining({ event: "aiflow_edit_patch_fallback" })
+    );
+  });
+
+  it("meters a billed-but-empty patch call and rethrows, with no rebuild", async () => {
+    const generate = vi.fn(async () => {
+      throw new GeminiEmptyError({ promptTokens: 500, outputTokens: 100 });
+    });
+    await expect(
+      editAiFlowDefinition(patchCall("change it", "flow-empty"), {
+        generate,
+        ...quietFetchers(),
+        wait: async () => undefined
+      })
+    ).rejects.toThrow("gemini_empty");
+    expect(meter).toHaveBeenCalledWith(expect.objectContaining({ outputChars: 0 }));
+    expect(generate).toHaveBeenCalledTimes(1);
+  });
+
+  it("rethrows a patch transport error unmetered", async () => {
+    const generate = vi.fn(async () => {
+      throw new Error("gemini_http_500");
+    });
+    await expect(
+      editAiFlowDefinition(patchCall("change it", "flow-transport"), {
+        generate,
+        ...quietFetchers(),
+        wait: async () => undefined
+      })
+    ).rejects.toThrow("gemini_http_500");
+    expect(meter).not.toHaveBeenCalled();
+  });
+
+  it("batches edits of the same flow that arrive within the debounce window", async () => {
+    const held = holdWait();
+    const generate = generateSeq(S1_PATCH_JSON);
+    const deps = { generate, ...quietFetchers(), wait: held.wait };
+    const first = editAiFlowDefinition(patchCall("change the greeting", "flow-batch"), deps);
+    const second = editAiFlowDefinition(patchCall("also shorten it", "flow-batch"), deps);
+    expect(held.pendingCount).toBe(1);
+    expect(generate).not.toHaveBeenCalled();
+    held.releaseNext();
+    const [a, b] = await Promise.all([first, second]);
+    expect(a).toEqual(b);
+    expect(a.ok).toBe(true);
+    expect(generate).toHaveBeenCalledTimes(1);
+    const userText = generate.mock.calls[0][0].userText as string;
+    expect(userText).toContain("1. change the greeting");
+    expect(userText).toContain("2. also shorten it");
+    expect(held.wait).toHaveBeenCalledWith(3000);
+  });
+
+  it("does not batch a later edit, a different flow, a different business, or a changed definition", async () => {
+    const held = holdWait();
+    const generate = generateSeq(
+      S1_PATCH_JSON,
+      S1_PATCH_JSON,
+      S1_PATCH_JSON,
+      S1_PATCH_JSON,
+      S1_PATCH_JSON,
+      S1_PATCH_JSON
+    );
+    const deps = { generate, ...quietFetchers(), wait: held.wait };
+
+    const first = editAiFlowDefinition(patchCall("first wording", "flow-window"), deps);
+    held.releaseNext();
+    await first;
+
+    const later = editAiFlowDefinition(patchCall("second wording", "flow-window"), deps);
+    held.releaseNext();
+    await later;
+
+    const otherFlow = editAiFlowDefinition(patchCall("other flow", "flow-other"), deps);
+    const otherBiz = editAiFlowDefinition(
+      { ...patchCall("other business", "flow-other"), businessId: "33333333-3333-4333-8333-333333333333" },
+      deps
+    );
+    expect(held.pendingCount).toBe(2);
+    held.releaseNext();
+    held.releaseNext();
+    await Promise.all([otherFlow, otherBiz]);
+
+    const changed = {
+      ...TWO_STEP_DEFINITION,
+      steps: [
+        { id: "s1", type: "notify_owner", message: "already different" },
+        TWO_STEP_DEFINITION.steps[1]
+      ]
+    };
+    const before = editAiFlowDefinition(patchCall("against the old tree", "flow-drift"), deps);
+    const after = editAiFlowDefinition(patchCall("against the new tree", "flow-drift", changed), deps);
+    expect(held.pendingCount).toBe(2);
+    held.releaseNext();
+    held.releaseNext();
+    await Promise.all([before, after]);
+
+    expect(generate).toHaveBeenCalledTimes(6);
+    const texts = generate.mock.calls.map((call) => call[0].userText as string);
+    expect(texts[0]).toContain("first wording");
+    expect(texts[0]).not.toContain("1. first wording");
+    expect(texts[1]).toContain("second wording");
+    expect(texts[2]).toContain("other flow");
+    expect(texts[3]).toContain("other business");
+    expect(texts[4]).toContain("against the old tree");
+    expect(texts[4]).not.toContain("against the new tree");
+    expect(texts[5]).toContain("against the new tree");
+  });
+
+  it("starts a new compile when an edit arrives while the model call is in flight", async () => {
+    const held = holdWait();
+    let releaseGenerate!: () => void;
+    const generateGate = new Promise<void>((resolve) => {
+      releaseGenerate = resolve;
+    });
+    const generate = vi.fn<(p: GeminiGenerateTextParams) => Promise<{ text: string; usage: { promptTokens: number; outputTokens: number } }>>(
+      async () => {
+        if (generate.mock.calls.length === 1) await generateGate;
+        return { text: S1_PATCH_JSON, usage: { promptTokens: 10, outputTokens: 10 } };
+      }
+    );
+    const deps = { generate, ...quietFetchers(), wait: held.wait };
+    const first = editAiFlowDefinition(patchCall("one", "flow-inflight"), deps);
+    const second = editAiFlowDefinition(patchCall("two", "flow-inflight"), deps);
+    held.releaseNext();
+    await vi.waitFor(() => expect(generate).toHaveBeenCalledTimes(1));
+    const third = editAiFlowDefinition(patchCall("three", "flow-inflight"), deps);
+    expect(held.pendingCount).toBe(1);
+    expect(generate).toHaveBeenCalledTimes(1);
+    releaseGenerate();
+    const [a, b] = await Promise.all([first, second]);
+    expect(a).toEqual(b);
+    expect(a.ok).toBe(true);
+    const firstText = generate.mock.calls[0][0].userText as string;
+    expect(firstText).toContain("1. one");
+    expect(firstText).toContain("2. two");
+    expect(firstText).not.toContain("three");
+    held.releaseNext();
+    const c = await third;
+    expect(c.ok).toBe(true);
+    expect(generate).toHaveBeenCalledTimes(2);
+    const secondText = generate.mock.calls[1][0].userText as string;
+    expect(secondText).toContain("three");
+    expect(secondText).not.toContain("1. one");
+  });
+
+  it("drops the batch when the debounce wait throws, so the next edit is not stuck", async () => {
+    const generate = vi.fn();
+    const wait = vi.fn(async () => {
+      throw new Error("timer failed");
+    });
+    await expect(
+      editAiFlowDefinition(patchCall("one", "flow-wait-throw"), {
+        generate,
+        ...quietFetchers(),
+        wait
+      })
+    ).rejects.toThrow("timer failed");
+    expect(generate).not.toHaveBeenCalled();
+
+    const generate2 = generateSeq(S1_PATCH_JSON);
+    const res = await editAiFlowDefinition(patchCall("two", "flow-wait-throw"), {
+      generate: generate2,
+      ...quietFetchers(),
+      wait: async () => undefined
+    });
+    expect(res.ok).toBe(true);
+    expect(generate2).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects every waiter when the shared compile throws", async () => {
+    const held = holdWait();
+    const generate = vi.fn<(p: GeminiGenerateTextParams) => Promise<{ text: string; usage: null }>>(async () => {
+      throw new Error("gemini_http_503");
+    });
+    const deps = { generate, ...quietFetchers(), wait: held.wait };
+    const first = editAiFlowDefinition(patchCall("one", "flow-throw"), deps);
+    const second = editAiFlowDefinition(patchCall("two", "flow-throw"), deps);
+    held.releaseNext();
+    const settled = await Promise.allSettled([first, second]);
+    expect(settled[0].status).toBe("rejected");
+    expect(settled[1].status).toBe("rejected");
+    if (settled[0].status === "rejected") expect(settled[0].reason).toBeInstanceOf(Error);
+    expect(generate).toHaveBeenCalledTimes(1);
+    const userText = generate.mock.calls[0][0].userText as string;
+    expect(userText).toContain("1. one");
+    expect(userText).toContain("2. two");
+  });
+});

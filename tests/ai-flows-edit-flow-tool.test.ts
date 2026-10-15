@@ -154,6 +154,19 @@ describe("editAiFlowTool: staging (first call)", () => {
     expect(deps.persistUpdate).not.toHaveBeenCalled();
   });
 
+  it("dashboard chat compiles a step patch for every business, keyed by the flow id", async () => {
+    const deps = happyDeps({ editSource: "ai_edit_dashboard", editActor: "owner@example.com" });
+    await editAiFlowTool(BIZ, ARGS, deps);
+    expect(deps.compileEdit).toHaveBeenCalledWith({
+      businessId: BIZ,
+      flowName: "Lead follow-up",
+      currentDefinition: DEFINITION,
+      instructions: ARGS.instructions,
+      mode: "step_patch",
+      flowId: FLOW_ID
+    });
+  });
+
   it("hands the model a diff and an explicit do-not-claim-it-happened note", async () => {
     const res = await editAiFlowTool(BIZ, ARGS, happyDeps());
     expect(res.ok).toBe(true);

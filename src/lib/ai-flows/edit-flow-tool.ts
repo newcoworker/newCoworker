@@ -15,10 +15,11 @@
  * automations in a single turn.
  *
  * Why the compiled definition is stored rather than recompiled on confirm:
- * this tool does not patch a definition, it REGENERATES the whole thing
- * through a model, so the same instruction run twice can produce two
- * different results. Confirming a described change and then applying a
- * freshly generated one would make the confirmation meaningless.
+ * dashboard chat patches the steps an edit touches and falls back to a full
+ * rebuild when that patch fails. Every other surface still rebuilds the
+ * whole definition. Either way a second model pass can differ, so confirming
+ * a described change and then compiling again would make the confirmation
+ * meaningless.
  *
  * Result objects go to the model verbatim, so wording here is model-facing
  * steering, not UI copy.
@@ -146,11 +147,15 @@ export async function editAiFlowTool(
     });
   }
 
+  // Dashboard chat, every business: patch the steps the edit touches.
+  // SMS, email, and the other text surfaces keep the full rebuild.
+  const stepPatch = deps.editSource === "ai_edit_dashboard";
   const compiled = await compileEdit({
     businessId,
     flowName: flow.name,
     currentDefinition: flow.definition,
-    instructions: args.instructions
+    instructions: args.instructions,
+    ...(stepPatch ? { mode: "step_patch" as const, flowId: flow.id } : {})
   });
   if (!compiled.ok) {
     // The pipeline's message already says the flow was NOT changed.

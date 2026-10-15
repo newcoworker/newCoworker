@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { classifyEditRisk, diffFlowDefinitions } from "@/lib/ai-flows/edit-diff";
+import { applyFlowStepPatch, classifyEditRisk, diffFlowDefinitions } from "@/lib/ai-flows/edit-diff";
 import type { AiFlowDefinition } from "@/lib/ai-flows/schema";
 
 function def(steps: unknown[], trigger: unknown = { channel: "manual" }): AiFlowDefinition {
@@ -332,5 +332,274 @@ describe("changes that are not wording", () => {
       { id: "tell_team", type: "notify_owner", message: "claimed" }
     ]);
     expect(classifyEditRisk(diffFlowDefinitions(BROWSE, after), 1)).toBe("behavioral");
+  });
+});
+
+const TREE = {
+  version: 1,
+  trigger: { channel: "manual" },
+  options: { suppressDefaultReply: true },
+  timeWindow: { timezone: "America/Phoenix", start: "09:00", end: "17:00" },
+  steps: [
+    { id: "s1", type: "notify_owner", message: "original" },
+    { id: "s2", type: "send_sms", to: "+15551230000", body: "keep" },
+    {
+      id: "b1",
+      type: "branch",
+      question: "q",
+      branches: [
+        {
+          id: "arm",
+          label: "l",
+          condition: { var: "x", equals: "y" },
+          steps: [{ id: "in", type: "notify_owner", message: "arm" }]
+        },
+        null,
+        { id: "arm-empty" }
+      ],
+      else: [{ id: "el", type: "notify_owner", message: "else" }]
+    },
+    null
+  ]
+};
+
+describe("applyFlowStepPatch", () => {
+  it("replaces only the named steps and clones the rest", () => {
+    const applied = applyFlowStepPatch(TREE, {
+      replace: {
+        s1: { id: "s1", type: "notify_owner", message: "updated" },
+        in: { id: "in", type: "notify_owner", message: "arm-2" },
+        el: { id: "el", type: "notify_owner", message: "else-2" }
+      }
+    });
+    expect(applied.ok).toBe(true);
+    if (!applied.ok) return;
+    const next = applied.definition as typeof TREE;
+    expect(next).not.toBe(TREE);
+    expect(next.steps[0]).toEqual({ id: "s1", type: "notify_owner", message: "updated" });
+    expect(next.steps[1]).toEqual(TREE.steps[1]);
+    expect(next.options).toEqual(TREE.options);
+    expect(next.trigger).toEqual(TREE.trigger);
+    const branch = next.steps[2] as {
+      branches: Array<{ steps?: Array<{ message: string }> }>;
+      else: Array<{ message: string }>;
+    };
+    expect(branch.branches[0].steps?.[0].message).toBe("arm-2");
+    expect(branch.else[0].message).toBe("else-2");
+    // The stored tree is untouched, including the step we replaced.
+    expect(TREE.steps[0]).toEqual({ id: "s1", type: "notify_owner", message: "original" });
+  });
+
+  it("removes, prepends, appends, and inserts inside a branch arm", () => {
+    const applied = applyFlowStepPatch(TREE, {
+      remove: ["s2", "s2"],
+      add: [
+        { afterId: null, step: { id: "pre-a", type: "sleep", minutes: 1 } },
+        { afterId: null, step: { id: "pre-b", type: "sleep", minutes: 2 } },
+        { step: { id: "post", type: "sleep", minutes: 3 } },
+        { afterId: "in", step: { id: "after-in", type: "sleep", minutes: 4 } }
+      ],
+      trigger: { channel: "sms", conditions: [] },
+      triggers: [{ channel: "manual" }],
+      options: { suppressDefaultReply: false },
+      timeWindow: { timezone: "America/Phoenix", start: "08:00", end: "12:00" },
+      drip: { intervalMinutes: 5 }
+    });
+    expect(applied.ok).toBe(true);
+    if (!applied.ok) return;
+    const next = applied.definition as {
+      trigger: { channel: string };
+      triggers: unknown[];
+      drip: { intervalMinutes: number };
+      timeWindow?: unknown;
+      options: unknown;
+      steps: Array<{ id?: string } | null>;
+    };
+    expect(next.steps.map((step) => (step && "id" in step ? step.id : null))).toEqual([
+      "pre-a",
+      "pre-b",
+      "s1",
+      "b1",
+      null,
+      "post"
+    ]);
+    const branch = next.steps[3] as {
+      branches: Array<{ steps?: Array<{ id: string }> }>;
+    };
+    expect(branch.branches[0].steps?.map((step) => step.id)).toEqual(["in", "after-in"]);
+    expect(next.trigger).toEqual({ channel: "sms", conditions: [] });
+    expect(next.triggers).toEqual([{ channel: "manual" }]);
+    expect(next.drip).toEqual({ intervalMinutes: 5 });
+    expect(next.timeWindow).toEqual({ timezone: "America/Phoenix", start: "08:00", end: "12:00" });
+    expect(next.options).toEqual({ suppressDefaultReply: false });
+
+    const cleared = applyFlowStepPatch(TREE, { clear: ["timeWindow"] });
+    expect(cleared.ok).toBe(true);
+    if (cleared.ok) {
+      expect((cleared.definition as { timeWindow?: unknown }).timeWindow).toBeUndefined();
+      expect((cleared.definition as { options?: unknown }).options).toEqual(TREE.options);
+    }
+  });
+
+  it("lets an add reuse an id that this same patch removes, and replaces only the first duplicate", () => {
+    const duplicated = {
+      version: 1,
+      trigger: { channel: "manual" },
+      steps: [
+        { id: "s1", type: "notify_owner", message: "first" },
+        { id: "s1", type: "notify_owner", message: "second" }
+      ]
+    };
+    const applied = applyFlowStepPatch(duplicated, {
+      remove: ["s2"],
+      replace: { s1: { id: "s1", type: "notify_owner", message: "replaced" } },
+      add: [{ step: { id: "s2", type: "sleep", minutes: 1 } }]
+    });
+    // s2 was not in the tree, so the remove fails before the add can reuse it.
+    expect(applied).toEqual({ ok: false, reason: "remove_id_missing" });
+
+    const reused = applyFlowStepPatch(
+      {
+        version: 1,
+        trigger: { channel: "manual" },
+        steps: [
+          { id: "s1", type: "notify_owner", message: "first" },
+          { id: "s1", type: "notify_owner", message: "second" },
+          { id: "s2", type: "sleep", minutes: 9 }
+        ]
+      },
+      {
+        remove: ["s2"],
+        replace: { s1: { id: "s1", type: "notify_owner", message: "replaced" } },
+        add: [{ afterId: "s1", step: { id: "s2", type: "sleep", minutes: 1 } }]
+      }
+    );
+    expect(reused.ok).toBe(true);
+    if (!reused.ok) return;
+    const steps = (reused.definition as { steps: Array<{ id: string; message?: string; minutes?: number }> })
+      .steps;
+    expect(steps.map((step) => step.id)).toEqual(["s1", "s2", "s1"]);
+    expect(steps[0].message).toBe("replaced");
+    expect(steps[2].message).toBe("second");
+    expect(steps[1].minutes).toBe(1);
+  });
+
+  it("keeps several adds at the same place in the order the patch listed them", () => {
+    const applied = applyFlowStepPatch(TREE, {
+      add: [
+        { afterId: "s1", step: { id: "a", type: "sleep", minutes: 1 } },
+        { afterId: "s1", step: { id: "b", type: "sleep", minutes: 2 } },
+        { step: { id: "tail-a", type: "sleep", minutes: 3 } },
+        { step: { id: "tail-b", type: "sleep", minutes: 4 } }
+      ]
+    });
+    expect(applied.ok).toBe(true);
+    if (!applied.ok) return;
+    const ids = (applied.definition as { steps: Array<{ id?: string } | null> }).steps.map((step) =>
+      step && "id" in step ? step.id : null
+    );
+    expect(ids).toEqual(["s1", "a", "b", "s2", "b1", null, "tail-a", "tail-b"]);
+  });
+
+  it("drops a nested remove that went away with its ancestor, and fails a patch that still needs that step", () => {
+    const removed = applyFlowStepPatch(TREE, { remove: ["b1", "in", "el"] });
+    expect(removed.ok).toBe(true);
+    if (removed.ok) {
+      const ids = JSON.stringify(removed.definition);
+      expect(ids).not.toContain('"id":"b1"');
+      expect(ids).not.toContain('"id":"in"');
+      expect(ids).not.toContain('"id":"el"');
+    }
+
+    expect(
+      applyFlowStepPatch(TREE, {
+        remove: ["b1"],
+        replace: { in: { id: "in", type: "notify_owner", message: "gone" } }
+      })
+    ).toEqual({ ok: false, reason: "replace_id_lost" });
+
+    expect(
+      applyFlowStepPatch(TREE, {
+        replace: {
+          b1: { id: "b1", type: "notify_owner", message: "no longer a branch" },
+          in: { id: "in", type: "notify_owner", message: "gone" }
+        }
+      })
+    ).toEqual({ ok: false, reason: "replace_id_lost" });
+
+    expect(
+      applyFlowStepPatch(TREE, {
+        remove: ["b1"],
+        add: [{ afterId: "in", step: { id: "new", type: "sleep", minutes: 1 } }]
+      })
+    ).toEqual({ ok: false, reason: "add_after_id_lost" });
+  });
+
+  it("rejects an empty patch object as a no-op clone, and rejects shapes that cannot be applied", () => {
+    const noop = applyFlowStepPatch(TREE, {});
+    expect(noop.ok).toBe(true);
+    if (noop.ok) {
+      expect(noop.definition).toEqual(TREE);
+      expect(noop.definition).not.toBe(TREE);
+    }
+
+    const circular: Record<string, unknown> = { steps: [] };
+    circular.self = circular;
+    const cases: Array<[unknown, unknown, string]> = [
+      [circular, {}, "current_definition_not_json"],
+      [[], {}, "current_definition_has_no_steps"],
+      [{ version: 1 }, {}, "current_definition_has_no_steps"],
+      [TREE, null, "patch_not_object"],
+      [TREE, [], "patch_not_object"],
+      [TREE, { extra: 1 }, "patch_unknown_key"],
+      [TREE, { replace: [] }, "replace_not_object"],
+      [TREE, { replace: { s1: { id: "other", type: "sleep", minutes: 1 } } }, "replace_id_mismatch"],
+      [TREE, { replace: { missing: { id: "missing", type: "sleep", minutes: 1 } } }, "replace_id_missing"],
+      [TREE, { remove: "s1" }, "remove_not_array"],
+      [TREE, { remove: [1] }, "remove_id_not_string"],
+      [TREE, { remove: [""] }, "remove_id_not_string"],
+      [TREE, { remove: ["missing"] }, "remove_id_missing"],
+      [TREE, { remove: ["s1"], replace: { s1: { id: "s1", type: "sleep", minutes: 1 } } }, "remove_and_replace_same_id"],
+      [TREE, { add: "x" }, "add_not_array"],
+      [TREE, { add: ["x"] }, "add_entry_not_object"],
+      [TREE, { add: [{ step: "x" }] }, "add_step_not_object"],
+      [TREE, { add: [{ step: { type: "sleep", minutes: 1 } }] }, "add_step_missing_id"],
+      [TREE, { add: [{ step: { id: "", type: "sleep", minutes: 1 } }] }, "add_step_missing_id"],
+      [TREE, { add: [{ step: { id: "s1", type: "sleep", minutes: 1 } }] }, "add_id_already_present"],
+      [
+        TREE,
+        {
+          add: [
+            { step: { id: "new", type: "sleep", minutes: 1 } },
+            { step: { id: "new", type: "sleep", minutes: 2 } }
+          ]
+        },
+        "add_id_already_present"
+      ],
+      [TREE, { add: [{ afterId: 3, step: { id: "new", type: "sleep", minutes: 1 } }] }, "add_after_id_not_string"],
+      [TREE, { add: [{ afterId: "", step: { id: "new", type: "sleep", minutes: 1 } }] }, "add_after_id_not_string"],
+      [TREE, { add: [{ afterId: "missing", step: { id: "new", type: "sleep", minutes: 1 } }] }, "add_after_id_missing"],
+      [
+        TREE,
+        {
+          remove: ["s2"],
+          add: [{ afterId: "s2", step: { id: "new", type: "sleep", minutes: 1 } }]
+        },
+        "add_after_id_missing"
+      ],
+      [TREE, { trigger: "sms" }, "trigger_not_object"],
+      [TREE, { triggers: {} }, "triggers_not_array"],
+      [TREE, { options: [] }, "options_not_object"],
+      [TREE, { timeWindow: "9-5" }, "time_window_not_object"],
+      [TREE, { drip: [] }, "drip_not_object"],
+      [TREE, { clear: "timeWindow" }, "clear_not_array"],
+      [TREE, { clear: ["nope"] }, "clear_unknown_name"],
+      [TREE, { clear: [1] }, "clear_unknown_name"],
+      [TREE, { timeWindow: TREE.timeWindow, clear: ["timeWindow"] }, "clear_conflicts_with_set"],
+      [TREE, { options: { suppressDefaultReply: false }, clear: ["options"] }, "clear_conflicts_with_set"]
+    ];
+    for (const [current, patch, reason] of cases) {
+      expect(applyFlowStepPatch(current, patch), reason).toEqual({ ok: false, reason });
+    }
   });
 });
