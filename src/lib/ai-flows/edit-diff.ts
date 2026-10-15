@@ -301,25 +301,6 @@ function isPlainObject(value: unknown): value is StepRecord {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function minutesOfDay(value: unknown): number | null {
-  if (typeof value !== "string") return null;
-  const match = /^(\d{2}):(\d{2})$/.exec(value);
-  if (!match) return null;
-  const hours = Number(match[1]);
-  const minutes = Number(match[2]);
-  if (hours > 23 || minutes > 59) return null;
-  return hours * 60 + minutes;
-}
-
-/** True when the window crosses midnight. Null when it is missing or not a real window. */
-function windowWrapsMidnight(value: unknown): boolean | null {
-  if (!isPlainObject(value)) return null;
-  const start = minutesOfDay(value.start);
-  const end = minutesOfDay(value.end);
-  if (start === null || end === null || start === end) return null;
-  return start > end;
-}
-
 function describeWindow(value: unknown): string {
   if (!isPlainObject(value)) return "(none)";
   const start = typeof value.start === "string" ? value.start : "?";
@@ -573,22 +554,14 @@ export function applyFlowStepPatch(current: unknown, patch: unknown): PatchSucce
   if ("options" in patch) definition.options = mergePlainObject(definition.options, patch.options as StepRecord);
   if ("timeWindow" in patch) {
     const patchWindow = patch.timeWindow as StepRecord;
-    const merged = mergePlainObject(definition.timeWindow, patchWindow);
-    // A one-sided start or end can turn 09:00-17:00 into 18:00-17:00, which
-    // is a real overnight window, not a typo the schema rejects. The owner
-    // did not ask for that. Sending both bounds is an intentional wrap.
-    const setsBothBounds = "start" in patchWindow && "end" in patchWindow;
-    const beforeWraps = windowWrapsMidnight(definition.timeWindow);
-    const afterWraps = windowWrapsMidnight(merged);
-    if (
-      !setsBothBounds &&
-      beforeWraps !== null &&
-      afterWraps !== null &&
-      beforeWraps !== afterWraps
-    ) {
-      return { ok: false, reason: "time_window_order_flipped" };
-    }
-    definition.timeWindow = merged;
+    // One bound at a time can stretch a window across midnight, or turn a
+    // short overnight window into a near-24-hour one, and the schema allows
+    // both. Timezone and days can merge alone. Start and end have to arrive
+    // together.
+    const setsStart = "start" in patchWindow;
+    const setsEnd = "end" in patchWindow;
+    if (setsStart !== setsEnd) return { ok: false, reason: "time_window_partial_bounds" };
+    definition.timeWindow = mergePlainObject(definition.timeWindow, patchWindow);
   }
   if ("drip" in patch) definition.drip = mergePlainObject(definition.drip, patch.drip as StepRecord);
   for (const name of clearNames) delete definition[name];

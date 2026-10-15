@@ -579,7 +579,7 @@ describe("applyFlowStepPatch", () => {
     };
     const merged = applyFlowStepPatch(current, {
       options: { suppressDefaultReply: false, stopOnResponse: null },
-      timeWindow: { start: "08:00" }
+      timeWindow: { start: "08:00", end: "17:00" }
     });
     expect(merged.ok).toBe(true);
     if (!merged.ok) return;
@@ -614,7 +614,17 @@ describe("applyFlowStepPatch", () => {
 
     expect(
       applyFlowStepPatch(current, { timeWindow: { start: "20:00" } })
-    ).toEqual({ ok: false, reason: "time_window_order_flipped" });
+    ).toEqual({ ok: false, reason: "time_window_partial_bounds" });
+    expect(
+      applyFlowStepPatch(current, { timeWindow: { end: "06:00" } })
+    ).toEqual({ ok: false, reason: "time_window_partial_bounds" });
+    const overnightCurrent = {
+      ...current,
+      timeWindow: { timezone: "America/Phoenix", start: "21:00", end: "08:30" }
+    };
+    expect(
+      applyFlowStepPatch(overnightCurrent, { timeWindow: { start: "09:00" } })
+    ).toEqual({ ok: false, reason: "time_window_partial_bounds" });
 
     const overnight = applyFlowStepPatch(current, {
       timeWindow: { start: "20:00", end: "06:00" }
@@ -634,15 +644,17 @@ describe("applyFlowStepPatch", () => {
     });
     expect(created.ok).toBe(true);
 
-    const zeroLength = applyFlowStepPatch(current, { timeWindow: { start: "17:00" } });
-    expect(zeroLength.ok).toBe(true);
-
-    const notAClock = applyFlowStepPatch(current, { timeWindow: { start: "99:99" } });
-    expect(notAClock.ok).toBe(true);
-    const notAString = applyFlowStepPatch(current, { timeWindow: { start: "nope" } });
-    expect(notAString.ok).toBe(true);
-    const numericBound = applyFlowStepPatch(current, { timeWindow: { start: 800 } });
-    expect(numericBound.ok).toBe(true);
+    const zoneOnly = applyFlowStepPatch(current, {
+      timeWindow: { timezone: "America/Denver" }
+    });
+    expect(zoneOnly.ok).toBe(true);
+    if (zoneOnly.ok) {
+      expect((zoneOnly.definition as { timeWindow: { timezone: string; start: string } }).timeWindow).toMatchObject({
+        timezone: "America/Denver",
+        start: "09:00",
+        end: "17:00"
+      });
+    }
   });
 
   it("keeps several adds at the same place in the order the patch listed them", () => {
