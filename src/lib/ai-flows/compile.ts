@@ -581,12 +581,7 @@ export function splitFlowEditEnvelope(candidate: unknown): {
     return { definition: candidate, questions: [] };
   }
   const obj = candidate as Record<string, unknown>;
-  const questions = Array.isArray(obj.questions)
-    ? obj.questions
-        .filter((q): q is string => typeof q === "string")
-        .map((q) => q.trim())
-        .filter((q) => q.length > 0)
-    : [];
+  const questions = readEditQuestions(obj.questions);
 
   if ("definition" in obj) return { definition: obj.definition, questions };
 
@@ -600,6 +595,127 @@ export function splitFlowEditEnvelope(candidate: unknown): {
   }
 
   return { definition: candidate, questions: [] };
+}
+
+/** Owner-facing questions from an edit envelope. Non-strings and blanks drop. */
+function readEditQuestions(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((q): q is string => typeof q === "string")
+    .map((q) => q.trim())
+    .filter((q) => q.length > 0);
+}
+
+/**
+ * System instruction for a dashboard step-patch edit.
+ *
+ * The shared compile prompt still describes every step type (a new step has
+ * to be valid), then this closing block overrides the "return the whole
+ * definition" rule. The platform copies every omitted step from the stored
+ * definition, so the model must not restate them.
+ */
+export function flowEditPatchSystemInstruction(): string {
+  return [
+    FLOW_COMPILE_SYSTEM_PROMPT,
+    "",
+    "STEP PATCH OUTPUT. This overrides the full-definition output rule above",
+    "when the user message asks for a step patch:",
+    "Return ONLY a JSON object with keys \"patch\" and \"questions\".",
+    "Do not return the full automation. \"patch\" describes only the steps",
+    "and top-level fields the requested change touches. Omit every step the",
+    "request does not mention: the platform copies those from the current",
+    "definition unchanged, including their ids and wording.",
+    "patch.replace is an object keyed by an EXISTING step id. Each value is",
+    "the FULL step object that replaces that step, and it must keep the same id.",
+    "patch.remove is an array of existing step ids to delete.",
+    "patch.add is an array of { \"afterId\": \"<existing id, or null>\", \"step\": { ... } }.",
+    "afterId null inserts at the start of the top-level step list. Omit afterId",
+    "to append at the end of the top-level list. To insert inside a branch,",
+    "set afterId to a step that already lives in that arm or in the else list.",
+    "patch.trigger replaces what starts the automation. Omit it to keep the",
+    "current trigger. patch.options, patch.timeWindow, and patch.drip merge",
+    "onto the current objects: send only the keys that change, and set a key",
+    "to null to remove that key. Omitted keys stay. When you change",
+    "timeWindow start or end, send both in the same patch. A start or an end",
+    "on its own is rejected. patch.triggers is the",
+    "FULL list of additional triggers that should exist afterwards, and it",
+    "must still contain every additional trigger you are not removing.",
+    "patch.clear is an array of names among options, timeWindow, drip, and",
+    "triggers, and deletes that whole field.",
+    "questions is an array of short plain-English questions about guesses you",
+    "had to make, or an empty array when you guessed at nothing.",
+    "Never invent connection, document, or agent uuids."
+  ].join("\n");
+}
+
+/**
+ * User text for a dashboard step-patch edit. Same context as a full edit
+ * (current definition, documents, agents, mailboxes, the owner's words) but
+ * the model returns a patch, not a rebuilt definition.
+ */
+export function buildFlowEditPatchUserText(input: {
+  currentName: string;
+  currentDefinitionJson: string;
+  instructions: string;
+  documents?: CompileDocumentOption[];
+  agents?: CompileAgentOption[];
+  mailboxes?: CompileMailboxOption[];
+}): string {
+  return [
+    `Edit the business's EXISTING AiFlow automation named "${input.currentName}".`,
+    "Apply ONLY the requested changes. Return a STEP PATCH, not a full",
+    "definition. The platform copies every step you omit, byte for byte,",
+    "so do not restate untouched steps and do not echo the current definition.",
+    "",
+    "Current definition (context only):",
+    input.currentDefinitionJson,
+    "",
+    buildAvailableDocumentsBlock(input.documents ?? []),
+    "",
+    buildAvailableAgentsBlock(input.agents ?? []),
+    "",
+    buildAvailableMailboxesBlock(input.mailboxes ?? []),
+    "",
+    "Requested changes:",
+    input.instructions.trim(),
+    "",
+    "Output ONLY a JSON object with exactly these two top-level keys:",
+    '  "patch": the step patch described in the system instruction.',
+    '  "questions": an array of short plain-English questions.',
+    "",
+    "Put a question in that array for anything the request left genuinely",
+    "ambiguous that you had to GUESS about: which teammate, which of two",
+    "similarly named steps, how long a wait should be, whether a change",
+    "applies to one branch or all of them. Ask about the guess you actually",
+    "made, phrased for the business owner, not about schema details. Return an",
+    "empty array when the request was specific enough that you guessed at",
+    "nothing. Never use a question as a substitute for doing the work: still",
+    "return your best patch alongside it."
+  ].join("\n");
+}
+
+/**
+ * Split a step-patch response `{ patch, questions }`.
+ *
+ * Anything that is not a JSON object with an object `patch` is a failed
+ * patch (null). The caller then rebuilds the whole definition. A bare
+ * definition is not accepted here: that is the full-rebuild shape, and
+ * treating it as success would skip the fallback the patch path promises.
+ */
+export function splitFlowEditPatch(candidate: unknown): {
+  patch: Record<string, unknown> | null;
+  questions: string[];
+} {
+  if (candidate === null || typeof candidate !== "object" || Array.isArray(candidate)) {
+    return { patch: null, questions: [] };
+  }
+  const obj = candidate as Record<string, unknown>;
+  const questions = readEditQuestions(obj.questions);
+  const patch = obj.patch;
+  if (patch === null || typeof patch !== "object" || Array.isArray(patch)) {
+    return { patch: null, questions };
+  }
+  return { patch: patch as Record<string, unknown>, questions };
 }
 
 /**

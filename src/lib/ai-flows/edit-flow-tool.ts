@@ -15,10 +15,11 @@
  * automations in a single turn.
  *
  * Why the compiled definition is stored rather than recompiled on confirm:
- * this tool does not patch a definition, it REGENERATES the whole thing
- * through a model, so the same instruction run twice can produce two
- * different results. Confirming a described change and then applying a
- * freshly generated one would make the confirmation meaningless.
+ * dashboard chat patches the steps an edit touches and falls back to a full
+ * rebuild when that patch fails. Every other surface still rebuilds the
+ * whole definition. Either way a second model pass can differ, so confirming
+ * a described change and then compiling again would make the confirmation
+ * meaningless.
  *
  * Result objects go to the model verbatim, so wording here is model-facing
  * steering, not UI copy.
@@ -146,11 +147,15 @@ export async function editAiFlowTool(
     });
   }
 
+  // Dashboard chat, every business: patch the steps the edit touches.
+  // SMS, email, and the other text surfaces keep the full rebuild.
+  const stepPatch = deps.editSource === "ai_edit_dashboard";
   const compiled = await compileEdit({
     businessId,
     flowName: flow.name,
     currentDefinition: flow.definition,
-    instructions: args.instructions
+    instructions: args.instructions,
+    ...(stepPatch ? { mode: "step_patch" as const, flowId: flow.id } : {})
   });
   if (!compiled.ok) {
     // The pipeline's message already says the flow was NOT changed.
@@ -194,7 +199,7 @@ export async function editAiFlowTool(
     return {
       ok: false,
       message:
-        `This change would alter what the automation DOES (${describeRisk(risk, liveStep)}), not just its wording, and that is not something to approve from a text message. NOTHING was changed and nothing was saved anywhere, so there is no pending change waiting. Tell the owner plainly that this one needs to be made where they can see the whole automation: ${dashboardPointer(flow.id)}, or by asking you again from the dashboard chat.`
+        `This change would alter what the automation DOES (${describeRisk(risk, liveStep, diff.topLevelChange)}), not just its wording, and that is not something to approve from a text message. NOTHING was changed and nothing was saved anywhere, so there is no pending change waiting. Tell the owner plainly that this one needs to be made where they can see the whole automation: ${dashboardPointer(flow.id)}, or by asking you again from the dashboard chat.`
     };
   }
 
@@ -242,11 +247,21 @@ export async function editAiFlowTool(
   };
 }
 
-function describeRisk(risk: string, liveStep: number | null): string {
+function describeRisk(
+  risk: string,
+  liveStep: number | null,
+  topLevel: "none" | "options" | "schedule"
+): string {
   // `in_flight` is only ever reached with a non-null liveStep: the class is
   // defined by the divergence sitting at or before a parked run's index.
   if (risk === "in_flight") {
     return `it adds or removes steps ahead of runs already at step ${liveStep}, which would resume them on the wrong instruction`;
+  }
+  if (topLevel === "options") {
+    return "it changes an automation option, such as whether the coworker still replies or whether repeat leads are skipped";
+  }
+  if (topLevel === "schedule") {
+    return "it changes the hours the automation may send, how far apart bulk runs start, or the extra ways it can start";
   }
   if (risk === "behavioral") {
     return "it changes what a step DOES on a web page, or whether a step runs at all, which cannot be checked from the sentence describing it";
