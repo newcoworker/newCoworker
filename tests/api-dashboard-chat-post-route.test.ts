@@ -158,6 +158,16 @@ vi.mock("@/lib/db/telnyx-routes", () => ({
   getTelnyxVoiceRouteForBusiness: vi.fn(async () => null)
 }));
 
+vi.mock("@/lib/dashboard-chat/context-blocks", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/dashboard-chat/context-blocks")>(
+    "@/lib/dashboard-chat/context-blocks"
+  );
+  return {
+    ...actual,
+    buildBusinessContextBlock: vi.fn(actual.buildBusinessContextBlock)
+  };
+});
+
 import { maxDuration, POST, renderTailTranscript } from "@/app/api/dashboard/chat/route";
 import { getViewAsBusinessId } from "@/lib/admin/view-as";
 import { getTelnyxVoiceRouteForBusiness } from "@/lib/db/telnyx-routes";
@@ -214,6 +224,7 @@ import {
   resolveEmailConnection
 } from "@/lib/voice-tools/connections";
 import { getBusinessRoleForEmail } from "@/lib/db/business-members";
+import { buildBusinessContextBlock } from "@/lib/dashboard-chat/context-blocks";
 
 const releaseBackgroundTurnLease = inlineBackground.releaseBackgroundTurnLease;
 const releaseTurnLeaseSpy = vi.spyOn(inlineBackground, "releaseBackgroundTurnLease");
@@ -592,14 +603,17 @@ describe("POST /api/dashboard/chat, email tool preamble (Settings → Coworker t
     expect(line.content).toContain("never say only one");
   });
 
-  it("keeps OWNER_PREAMBLE first, date line second, email block third", async () => {
+  it("keeps OWNER_PREAMBLE first and the email block before the clock", async () => {
     await POST(jsonRequest({ businessId: BIZ, message: "hi" }));
     const { inputMessages } = vi.mocked(insertChatJob).mock.calls[0][0];
     expect(inputMessages[0].content).toContain("OWNER MODE");
     expect(inputMessages[1].role).toBe("system");
-    expect(inputMessages[1].content).toContain("Current date/time:");
-    expect(inputMessages[2].role).toBe("system");
-    expect(inputMessages[2].content).toContain("EMAIL TOOL");
+    expect(inputMessages[1].content).toContain("EMAIL TOOL");
+    const dateAt = inputMessages.findIndex((m) => m.content.includes("Current date/time"));
+    const emailAt = inputMessages.findIndex((m) => m.content.includes("EMAIL TOOL"));
+    const userAt = inputMessages.findIndex((m) => m.role === "user");
+    expect(dateAt).toBeGreaterThan(emailAt);
+    expect(dateAt).toBeLessThan(userAt);
   });
 });
 
@@ -1027,6 +1041,65 @@ describe("POST /api/dashboard/chat, inline (central Gemini) primary path", () =>
     );
     expect(inlineArgs.knowledgeToolEnabled).toBe(false);
     expect(inlineArgs.coworkerDid).toBeNull();
+  });
+
+  it("keeps the Gemini system-prompt prefix byte-identical when the clock, events, and history change", async () => {
+    const knowledge =
+      "YOUR BUSINESS CONFIGURATION (identity + memory, the owner's own data; quote from it freely):\n\n# identity.md\nAcme Plumbing";
+    vi.mocked(buildBusinessContextBlock).mockResolvedValue(knowledge);
+    gateStates(true);
+
+    await POST(jsonRequest({ businessId: BIZ, message: "hi" }));
+    const first = vi.mocked(runInlineChatTurn).mock.calls[0][0].systemInstruction;
+
+    vi.mocked(runInlineChatTurn).mockClear();
+    vi.mocked(listMessages).mockResolvedValueOnce([
+      { role: "user", content: "earlier user turn" },
+      { role: "assistant", content: "earlier assistant turn" }
+    ] as never);
+    vi.mocked(listCustomerMemories).mockResolvedValueOnce([
+      {
+        customer_e164: "+15555550987",
+        display_name: "Pat Example",
+        summary_md: "Asked about a leak.",
+        pinned_md: null,
+        total_interaction_count: 2,
+        last_channel: "sms",
+        last_interaction_at: "2026-10-01T00:00:00.000Z"
+      }
+    ] as never);
+    vi.mocked(getOrCreateActiveThread).mockResolvedValueOnce({
+      ...ACTIVE_THREAD,
+      summary_md: "Owner asked about the roof."
+    } as never);
+    await POST(jsonRequest({ businessId: BIZ, message: "and now?" }));
+    const second = vi.mocked(runInlineChatTurn).mock.calls[0][0].systemInstruction;
+
+    const marker = "\n\nCurrent date/time";
+    expect(first.indexOf(marker)).toBeGreaterThan(0);
+    expect(second.indexOf(marker)).toBeGreaterThan(0);
+    const prefixOf = (instruction: string) => instruction.slice(0, instruction.indexOf(marker));
+    const prefix = prefixOf(first);
+    expect(prefix.length).toBeGreaterThan(0);
+    expect(prefix).toBe(prefixOf(second));
+    expect(prefix.startsWith("OWNER MODE")).toBe(true);
+    expect(prefix).toContain("EMAIL TOOL: ENABLED");
+    expect(prefix).toContain("DIRECT BUSINESS TOOLS");
+    expect(prefix).toContain("CONNECTED INTEGRATIONS");
+    expect(prefix).toContain(knowledge);
+    expect(prefix).not.toContain("Current date/time");
+    expect(prefix).not.toContain("Pat Example");
+    expect(prefix).not.toContain("Conversation summary so far:");
+    expect(prefix).not.toContain("Recent conversation context");
+
+    expect(second.indexOf(marker)).toBeLessThan(second.indexOf("Pat Example"));
+    expect(second.indexOf("Pat Example")).toBeLessThan(second.indexOf("Conversation summary so far:"));
+    expect(second.indexOf("Conversation summary so far:")).toBeLessThan(
+      second.indexOf("Recent conversation context")
+    );
+    expect(second).toContain("[Owner]: earlier user turn");
+    expect(first).not.toContain("Pat Example");
+    expect(first.slice(prefix.length)).not.toBe(second.slice(prefix.length));
   });
 
   it("passes the coworker DID into the inline turn so a test-call claim can be checked", async () => {
