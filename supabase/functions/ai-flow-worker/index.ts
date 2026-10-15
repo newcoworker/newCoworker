@@ -225,7 +225,7 @@ import {
 import { isTestModeTrigger, simulateTestAction } from "../_shared/ai_flows/test_mode.ts";
 import {
   flowMediaSent,
-  latestScreenshotPath
+  tenantScreenshotPath
 } from "../_shared/ai_flows/screenshot_guard.ts";
 import { isBackfillSkipExistingTrigger } from "../_shared/ai_flows/backfill.ts";
 import { enqueueContactEventRuns } from "../_shared/ai_flows/contact_events.ts";
@@ -5191,38 +5191,8 @@ function readPageSourceBefore(body: unknown): string | null {
 }
 
 /**
- * Best-effort: sign a short-lived URL for the run's stored screenshot so it can
- * ride along as MMS media. Returns null (and logs) when there is no stored
- * screenshot or signing fails, an offer without the image still routes the lead.
- */
-/**
- * Every screenshot this run stored, plus the scope var, so a later step's
- * shot wins over an earlier one left in `screenshot_path`. A list failure
- * falls back to the var: the text still goes out, just without a newer shot
- * we could not see.
- */
-async function runScreenshotPaths(supabase: Supabase, run: RunRow, scope: Scope): Promise<unknown[]> {
-  const listed: string[] = [];
-  try {
-    const { data, error } = await supabase.storage
-      .from(SCREENSHOT_BUCKET)
-      .list(`${run.business_id}/${run.id}`, { limit: 100 });
-    if (error) console.error("screenshot list failed", error.message);
-    else {
-      for (const file of data ?? []) {
-        const name = typeof file?.name === "string" ? file.name : "";
-        if (name) listed.push(`${run.business_id}/${run.id}/${name}`);
-      }
-    }
-  } catch (e) {
-    console.error("screenshot list failed", e);
-  }
-  return [...listed, scope.vars.screenshot_path];
-}
-
-/**
- * Whether this send carried a picture. Logged on every flow text that looked
- * for one, so a missing screenshot is visible instead of a silent text-only
+ * Whether this send carried a picture. Logged when a step asked for a
+ * screenshot, so a missing one is visible instead of a silent text-only
  * send (Richard R Arvizu, Oct 15 2026).
  */
 async function logFlowTextMedia(
@@ -5256,19 +5226,24 @@ function runClaimer(run: RunRow, scope: Scope): BroadcastMember | null {
   return claimerBroadcastMember(phone, name);
 }
 
+/**
+ * Sign a short-lived URL for the screenshot the flow published.
+ *
+ * The published path is `scope.vars.screenshot_path`. Each step that asks to
+ * publish overwrites it, so the var is already the latest shot the flow chose
+ * to send. Failure pages, login-failure shots, and debug captures are stored
+ * for the timeline and are not published, so they must not replace this path.
+ * Returns null (and logs) when nothing was published or signing fails.
+ */
 async function screenshotMmsUrl(
   supabase: Supabase,
   run: RunRow,
   scope: Scope
 ): Promise<string | null> {
-  // Tenant guard: only a path under THIS run's business prefix is signable,
-  // the var shares the scope.vars namespace with extraction outputs, whose
-  // values inbound text controls (see screenshot_guard.ts). The latest stored
-  // shot wins, so a contact-card capture replaces an earlier login page.
-  const path = latestScreenshotPath(
-    run.business_id,
-    await runScreenshotPaths(supabase, run, scope)
-  );
+  // Tenant guard: only a path under THIS run's business prefix is signable.
+  // The var shares scope.vars with extraction outputs, whose values inbound
+  // text controls (see screenshot_guard.ts).
+  const path = tenantScreenshotPath(run.business_id, scope.vars.screenshot_path);
   if (!path) return null;
   const { data: signed, error } = await supabase.storage
     .from(SCREENSHOT_BUCKET)
@@ -6922,10 +6897,10 @@ async function sendSmsStep(
   if (action.mediaUrl && isInternationalSmsDestination(destinationCountry)) {
     return { kind: "ok", skipped: true, result: { skipped: INTERNATIONAL_MMS_SKIP_REASON } };
   }
-  // Team texts carry the latest portal shot whenever one exists. A lead-facing
-  // text only does when the step asked for it: a login page or another
-  // lead's card must not ride a cadence text to the customer.
-  const lookedForMedia = action.attachScreenshot || internalAgentSend;
+  // Only a step that asked for the screenshot attaches one. A teammate text
+  // with attachScreenshot false is that way on purpose (HomeLight stops
+  // route and route_text from MMS-ing the post-claim overlay).
+  const lookedForMedia = action.attachScreenshot;
   const screenshotUrl =
     lookedForMedia && !isInternationalSmsDestination(destinationCountry)
       ? await screenshotMmsUrl(supabase, run, scope)
@@ -7709,14 +7684,9 @@ async function deliverFlowEmail(
     bucket: string;
   }[] = [];
   if (action.attachScreenshot) {
-    // Latest stored shot, not whatever an earlier step left in the var.
-    // The same tenant guard applies: a path is usable only under this
-    // business, and extraction values that share scope.vars cannot point
-    // at another tenant's file.
-    const path = latestScreenshotPath(
-      run.business_id,
-      await runScreenshotPaths(supabase, run, scope)
-    );
+    // The published path only. A folder listing would also see failure and
+    // debug shots the flow never published (see screenshotMmsUrl).
+    const path = tenantScreenshotPath(run.business_id, scope.vars.screenshot_path);
     if (path) {
       const { data, error } = await supabase.storage.from(SCREENSHOT_BUCKET).download(path);
       if (error || !data) {
@@ -8482,11 +8452,12 @@ async function notifyLeadOwnerStep(
     });
   };
 
-  // Signed once and reused on every delivery of this step. A team text
-  // carries the latest shot whenever the run stored one, not only when the
-  // step set attachScreenshot. International recipients drop it (text-only
-  // gateway); a missing shot sends the text.
-  const screenshotUrl = await screenshotMmsUrl(supabase, run, scope);
+  // Signed once and reused on every delivery of this step, and only when
+  // the step asked. International recipients drop it (text-only gateway);
+  // a missing shot sends the text.
+  const screenshotUrl = action.attachScreenshot
+    ? await screenshotMmsUrl(supabase, run, scope)
+    : null;
 
   if (member) {
     await recordTarget("contact_owner");
@@ -8564,11 +8535,13 @@ async function notifyLeadOwnerStep(
           );
           const thisMedia = flowMediaSent(ownerMedia);
           mediaSent = mediaSent || thisMedia;
-          await logFlowTextMedia(supabase, run, {
-            to: recipient.phone,
-            mediaSent: thisMedia,
-            step: "notify_lead_owner"
-          });
+          if (action.attachScreenshot) {
+            await logFlowTextMedia(supabase, run, {
+              to: recipient.phone,
+              mediaSent: thisMedia,
+              step: "notify_lead_owner"
+            });
+          }
           notified.push(recipient.phone);
         } catch (e) {
           if (!sent) await deleteShortLinks(supabase, shortened.links);
@@ -8654,14 +8627,15 @@ async function notifyLeadOwnerStep(
         index,
         action.message,
         screenshotUrl,
-        claimer
+        claimer,
+        action.attachScreenshot
       );
     }
   }
   const ownerMediaSent = ownerTo
     ? flowMediaSent(domesticMmsUrls(ownerTo, [screenshotUrl]))
     : false;
-  if (ownerTo) {
+  if (ownerTo && action.attachScreenshot) {
     await logFlowTextMedia(supabase, run, {
       to: ownerTo,
       mediaSent: ownerMediaSent,
@@ -8706,7 +8680,8 @@ async function sendClaimerNotice(
   index: number,
   message: string,
   screenshotUrl: string | null,
-  claimer: BroadcastMember
+  claimer: BroadcastMember,
+  lookedForMedia: boolean
 ): Promise<string | null> {
   const cfg = await messagingConfig(supabase, run.business_id);
   if (!cfg) return null;
@@ -8747,11 +8722,13 @@ async function sendClaimerNotice(
       shortened.links.map((l) => l.shortCode),
       outboundLogId
     );
-    await logFlowTextMedia(supabase, run, {
-      to: claimer.phone,
-      mediaSent: flowMediaSent(media),
-      step: "notify_lead_owner"
-    });
+    if (lookedForMedia) {
+      await logFlowTextMedia(supabase, run, {
+        to: claimer.phone,
+        mediaSent: flowMediaSent(media),
+        step: "notify_lead_owner"
+      });
+    }
     return claimer.phone;
   } catch (e) {
     if (!sent) await deleteShortLinks(supabase, shortened.links);
@@ -8858,11 +8835,13 @@ async function alertBroadcastTeam(
       );
       const thisMedia = flowMediaSent(teamMedia);
       mediaSent = mediaSent || thisMedia;
-      await logFlowTextMedia(supabase, run, {
-        to: phone,
-        mediaSent: thisMedia,
-        step: "team_broadcast"
-      });
+      if (action.attachScreenshot) {
+        await logFlowTextMedia(supabase, run, {
+          to: phone,
+          mediaSent: thisMedia,
+          step: "team_broadcast"
+        });
+      }
       notified.push(phone);
     } catch (e) {
       if (!sent) await deleteShortLinks(supabase, shortened.links);
