@@ -1,0 +1,482 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("@/lib/telnyx/messaging", () => ({
+  getTelnyxMessagingForBusiness: vi.fn(),
+  sendTelnyxSms: vi.fn()
+}));
+vi.mock("@/lib/logger", () => ({
+  logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
+}));
+
+import {
+  deliverWarmCallSummary,
+  warmSummaryInstructionFor
+} from "@/lib/call-summaries/warm-delivery";
+import { logger } from "@/lib/logger";
+import {
+  getTelnyxMessagingForBusiness,
+  sendTelnyxSms
+} from "@/lib/telnyx/messaging";
+import { WARM_CALL_SUMMARY_INSTRUCTION } from "../supabase/functions/_shared/ai_flows/warm_call";
+
+const BIZ = "00000000-0000-4000-8000-000000000001";
+const TID = "00000000-0000-4000-8000-000000000002";
+
+type QueryResult = { data: unknown; error: { message: string } | null };
+
+function warmContext(over: Record<string, unknown> = {}): QueryResult {
+  return {
+    data: {
+      context: {
+        warm_call: {
+          role: "owner",
+          owner_leg_id: "leg-owner",
+          lead_e164: "+15551212000",
+          lead_first: "Ada",
+          owner_first: "Brian",
+          owner_e164: "+15557676000",
+          business_name: "North",
+          booking_url: "https://app.example/book/north",
+          follow_up_body: "Hey Ada, it's Brian from North, just tried you.",
+          flow_run: {
+            run_id: "run-1",
+            save_as: "warm_call_outcome",
+            marker: "__warm_s1",
+            step_index: 2
+          },
+          ...over
+        }
+      }
+    },
+    error: null
+  };
+}
+
+function handoffDb(behavior: {
+  session?: QueryResult | Error | string;
+  contact?: QueryResult | Error | string;
+  note?: QueryResult;
+}) {
+  const notes: unknown[] = [];
+  const db = {
+    from(table: string) {
+      if (table === "voice_handoff_sessions") {
+        return {
+          select: () => ({
+            eq: () => ({
+              maybeSingle: async () => {
+                const session = behavior.session;
+                if (session instanceof Error) throw session;
+                if (typeof session === "string") throw session;
+                return session ?? { data: null, error: null };
+              }
+            })
+          })
+        };
+      }
+      if (table === "contacts") {
+        return {
+          select: () => ({
+            eq: () => ({
+              eq: () => ({
+                maybeSingle: async () => {
+                  const contact = behavior.contact;
+                  if (contact instanceof Error) throw contact;
+                  if (typeof contact === "string") throw contact;
+                  return contact ?? { data: null, error: null };
+                }
+              })
+            })
+          })
+        };
+      }
+      if (table === "contact_notes") {
+        return {
+          insert: (row: unknown) => ({
+            select: () => ({
+              single: async () => {
+                notes.push(row);
+                return behavior.note ?? { data: { id: "note-1" }, error: null };
+              }
+            })
+          })
+        };
+      }
+      throw new Error(`unexpected table ${table}`);
+    }
+  };
+  return { db, notes };
+}
+
+const SUMMARY = "Ada wants a quote next week.";
+
+describe("warmSummaryInstructionFor", () => {
+  it("skips a blank call id without querying", async () => {
+    const { db } = handoffDb({ session: new Error("should not query") });
+    expect(await warmSummaryInstructionFor(db, "   ")).toBeNull();
+  });
+
+  it("returns null when the lookup errors or the row is missing", async () => {
+    const erred = handoffDb({
+      session: { data: null, error: { message: "down" } }
+    });
+    expect(await warmSummaryInstructionFor(erred.db, "cc-1")).toBeNull();
+    const missing = handoffDb({});
+    expect(await warmSummaryInstructionFor(missing.db, "cc-1")).toBeNull();
+  });
+
+  it("returns null for a session that is not a warm call", async () => {
+    const { db } = handoffDb({
+      session: { data: { context: { outbound: true } }, error: null }
+    });
+    expect(await warmSummaryInstructionFor(db, "cc-1")).toBeNull();
+  });
+
+  it("switches the summary prompt when the leg is a warm call", async () => {
+    const { db } = handoffDb({ session: warmContext() });
+    expect(await warmSummaryInstructionFor(db, "cc-1")).toBe(WARM_CALL_SUMMARY_INSTRUCTION);
+  });
+
+  it("logs a thrown lookup and returns null", async () => {
+    const boom = handoffDb({ session: new Error("session down") });
+    expect(await warmSummaryInstructionFor(boom.db, "cc-1")).toBeNull();
+    expect(logger.warn).toHaveBeenCalledWith(
+      "warm call summary: session lookup failed",
+      expect.objectContaining({ error: "session down" })
+    );
+    const text = handoffDb({ session: "session text" });
+    expect(await warmSummaryInstructionFor(text.db, "cc-1")).toBeNull();
+    expect(logger.warn).toHaveBeenCalledWith(
+      "warm call summary: session lookup failed",
+      expect.objectContaining({ error: "session text" })
+    );
+  });
+});
+
+describe("deliverWarmCallSummary", () => {
+  const send = vi.fn().mockResolvedValue(undefined);
+
+  beforeEach(() => {
+    send.mockReset();
+    send.mockResolvedValue(undefined);
+    vi.mocked(logger.warn).mockClear();
+  });
+
+  it("returns when the call id is blank", async () => {
+    const { db } = handoffDb({ session: new Error("should not query") });
+    await deliverWarmCallSummary({
+      db,
+      businessId: BIZ,
+      transcriptId: TID,
+      callControlId: "  ",
+      summary: SUMMARY,
+      send
+    });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("returns when the session read throws", async () => {
+    const erred = handoffDb({ session: new Error("read down") });
+    await deliverWarmCallSummary({
+      db: erred.db,
+      businessId: BIZ,
+      transcriptId: TID,
+      callControlId: "cc-1",
+      summary: SUMMARY,
+      send
+    });
+    const text = handoffDb({ session: "read text" });
+    await deliverWarmCallSummary({
+      db: text.db,
+      businessId: BIZ,
+      transcriptId: TID,
+      callControlId: "cc-1",
+      summary: SUMMARY,
+      send
+    });
+    expect(logger.warn).toHaveBeenCalledWith(
+      "warm call summary: session read failed",
+      expect.objectContaining({ error: "read down" })
+    );
+    expect(logger.warn).toHaveBeenCalledWith(
+      "warm call summary: session read failed",
+      expect.objectContaining({ error: "read text" })
+    );
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("returns when the row is missing, errored, or not a warm call", async () => {
+    for (const session of [
+      undefined,
+      { data: null, error: { message: "nope" } } as QueryResult,
+      { data: { context: {} }, error: null } as QueryResult
+    ]) {
+      const { db } = handoffDb({ session });
+      await deliverWarmCallSummary({
+        db,
+        businessId: BIZ,
+        transcriptId: TID,
+        callControlId: "cc-1",
+        summary: SUMMARY,
+        send
+      });
+    }
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("skips an empty summary", async () => {
+    const { db, notes } = handoffDb({ session: warmContext() });
+    await deliverWarmCallSummary({
+      db,
+      businessId: BIZ,
+      transcriptId: TID,
+      callControlId: "cc-1",
+      summary: "   ",
+      send
+    });
+    expect(notes).toEqual([]);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("files the note on the contact and texts the owner", async () => {
+    const { db, notes } = handoffDb({
+      session: warmContext(),
+      contact: { data: { id: "contact-1" }, error: null }
+    });
+    await deliverWarmCallSummary({
+      db,
+      businessId: BIZ,
+      transcriptId: TID,
+      callControlId: "cc-1",
+      summary: SUMMARY,
+      send
+    });
+    expect(notes).toEqual([
+      {
+        business_id: BIZ,
+        contact_id: "contact-1",
+        author_user_id: null,
+        author_label: "Warm call",
+        body: `Warm call with Ada. ${SUMMARY}`
+      }
+    ]);
+    expect(send).toHaveBeenCalledWith("+15557676000", SUMMARY, `warm-summary-${TID}`);
+  });
+
+  it("skips the note when the lead is not a phone, and still texts the owner", async () => {
+    const { db, notes } = handoffDb({
+      session: warmContext({ lead_e164: "email:ada@example.com" }),
+      contact: { data: { id: "contact-1" }, error: null }
+    });
+    await deliverWarmCallSummary({
+      db,
+      businessId: BIZ,
+      transcriptId: TID,
+      callControlId: "cc-1",
+      summary: SUMMARY,
+      send
+    });
+    expect(notes).toEqual([]);
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("skips the owner text when the owner number is not dialable", async () => {
+    const { db, notes } = handoffDb({
+      session: warmContext({ owner_e164: "owner-desk" }),
+      contact: { data: { id: "contact-1" }, error: null }
+    });
+    await deliverWarmCallSummary({
+      db,
+      businessId: BIZ,
+      transcriptId: TID,
+      callControlId: "cc-1",
+      summary: SUMMARY,
+      send
+    });
+    expect(notes).toHaveLength(1);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("logs a contact lookup failure and still texts the owner", async () => {
+    const { db } = handoffDb({
+      session: warmContext(),
+      contact: { data: null, error: { message: "contacts down" } }
+    });
+    await deliverWarmCallSummary({
+      db,
+      businessId: BIZ,
+      transcriptId: TID,
+      callControlId: "cc-1",
+      summary: SUMMARY,
+      send
+    });
+    expect(logger.warn).toHaveBeenCalledWith(
+      "warm call summary: contact note failed",
+      expect.objectContaining({ error: "contacts down" })
+    );
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("logs a thrown contact read, including a non-Error throw", async () => {
+    const text = handoffDb({ session: warmContext(), contact: "contact text" });
+    await deliverWarmCallSummary({
+      db: text.db,
+      businessId: BIZ,
+      transcriptId: TID,
+      callControlId: "cc-1",
+      summary: SUMMARY,
+      send
+    });
+    expect(logger.warn).toHaveBeenCalledWith(
+      "warm call summary: contact note failed",
+      expect.objectContaining({ error: "contact text" })
+    );
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("skips the note when no contact row matches", async () => {
+    const missing = handoffDb({
+      session: warmContext(),
+      contact: { data: null, error: null }
+    });
+    await deliverWarmCallSummary({
+      db: missing.db,
+      businessId: BIZ,
+      transcriptId: TID,
+      callControlId: "cc-1",
+      summary: SUMMARY,
+      send
+    });
+    const blank = handoffDb({
+      session: warmContext(),
+      contact: { data: {}, error: null }
+    });
+    await deliverWarmCallSummary({
+      db: blank.db,
+      businessId: BIZ,
+      transcriptId: TID,
+      callControlId: "cc-1",
+      summary: SUMMARY,
+      send
+    });
+    expect(missing.notes).toEqual([]);
+    expect(blank.notes).toEqual([]);
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+
+  it("logs a note insert failure and still texts the owner", async () => {
+    const { db } = handoffDb({
+      session: warmContext(),
+      contact: { data: { id: "contact-1" }, error: null },
+      note: { data: null, error: { message: "insert failed" } }
+    });
+    await deliverWarmCallSummary({
+      db,
+      businessId: BIZ,
+      transcriptId: TID,
+      callControlId: "cc-1",
+      summary: SUMMARY,
+      send
+    });
+    expect(logger.warn).toHaveBeenCalledWith(
+      "warm call summary: contact note failed",
+      expect.objectContaining({ error: "createContactNote: insert failed" })
+    );
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("logs an owner-text failure for an Error and a non-Error", async () => {
+    const { db } = handoffDb({
+      session: warmContext(),
+      contact: { data: null, error: null }
+    });
+    send.mockRejectedValueOnce(new Error("sms down")).mockRejectedValueOnce("sms text");
+    await deliverWarmCallSummary({
+      db,
+      businessId: BIZ,
+      transcriptId: TID,
+      callControlId: "cc-1",
+      summary: SUMMARY,
+      send
+    });
+    await deliverWarmCallSummary({
+      db,
+      businessId: BIZ,
+      transcriptId: TID,
+      callControlId: "cc-1",
+      summary: SUMMARY,
+      send
+    });
+    expect(logger.warn).toHaveBeenCalledWith(
+      "warm call summary: owner text failed",
+      expect.objectContaining({ error: "sms down" })
+    );
+    expect(logger.warn).toHaveBeenCalledWith(
+      "warm call summary: owner text failed",
+      expect.objectContaining({ error: "sms text" })
+    );
+  });
+
+  it("uses the Telnyx owner-text sender when none is injected", async () => {
+    vi.mocked(getTelnyxMessagingForBusiness).mockResolvedValue({
+      apiKey: "k",
+      messagingProfileId: "p"
+    });
+    vi.mocked(sendTelnyxSms).mockResolvedValue({ ok: true } as never);
+    const { db } = handoffDb({
+      session: warmContext({ lead_e164: "email:ada@example.com" })
+    });
+    await deliverWarmCallSummary({
+      db,
+      businessId: BIZ,
+      transcriptId: `warm:${TID}`,
+      callControlId: "cc-1",
+      summary: SUMMARY
+    });
+    expect(getTelnyxMessagingForBusiness).toHaveBeenCalledWith(BIZ, db);
+    expect(sendTelnyxSms).toHaveBeenCalledWith(
+      { apiKey: "k", messagingProfileId: "p" },
+      "+15557676000",
+      SUMMARY,
+      {
+        idempotencyKey: `warm-summary-warm${TID}`,
+        meterBusinessId: BIZ,
+        meterMode: "operational"
+      }
+    );
+  });
+
+  it("logs when the default owner text throws", async () => {
+    vi.mocked(getTelnyxMessagingForBusiness).mockRejectedValueOnce("no config");
+    vi.mocked(sendTelnyxSms).mockRejectedValueOnce(new Error("telnyx down"));
+    const { db } = handoffDb({
+      session: warmContext({ lead_e164: "email:ada@example.com" })
+    });
+    await deliverWarmCallSummary({
+      db,
+      businessId: BIZ,
+      transcriptId: TID,
+      callControlId: "cc-1",
+      summary: SUMMARY
+    });
+    expect(logger.warn).toHaveBeenCalledWith(
+      "warm call summary: owner text failed",
+      expect.objectContaining({ error: "no config" })
+    );
+    vi.mocked(getTelnyxMessagingForBusiness).mockResolvedValueOnce({
+      apiKey: "k",
+      messagingProfileId: "p"
+    });
+    await deliverWarmCallSummary({
+      db,
+      businessId: BIZ,
+      transcriptId: TID,
+      callControlId: "cc-1",
+      summary: SUMMARY
+    });
+    expect(logger.warn).toHaveBeenCalledWith(
+      "warm call summary: owner text failed",
+      expect.objectContaining({ error: "telnyx down" })
+    );
+  });
+});

@@ -11,6 +11,8 @@ import {
   telnyxWebhookRateAllow
 } from "../_shared/telnyx_edge_guard.ts";
 import {
+  telnyxBridgeCall,
+  telnyxDialCall,
   telnyxHangupCall,
   telnyxSendDtmf,
   telnyxTransferCall
@@ -28,7 +30,23 @@ import {
   smsDestinationCountry,
   smsDestinationMultiplier
 } from "../_shared/sms_destination_rates.ts";
-import { parseOutboundClientState } from "../_shared/voice_outbound.ts";
+import { encodeOutboundClientState, parseOutboundClientState } from "../_shared/voice_outbound.ts";
+import {
+  decideWarmCallHangup,
+  readWarmCallSession,
+  resumeWarmCallRun,
+  warmCallFollowUpIdempotencyKey,
+  warmCallKeepsMachineLeg,
+  warmCallLeadAmd,
+  warmCallLeadDial,
+  warmCallLegFlags,
+  warmCallOnLeadAnswer,
+  warmCallOnOwnerAnswer,
+  warmCallOwnerContext,
+  warmCallResumeContinue,
+  warmFollowUpLanded,
+  type WarmCallSession
+} from "../_shared/ai_flows/warm_call.ts";
 import { sendRingoutOwnerSms } from "../_shared/voice_ringout_owner_sms.ts";
 import { bridgeHttpOrigin, postEarlyVoiceSetup } from "../_shared/voice_early_setup.ts";
 import {
@@ -182,6 +200,166 @@ async function cancelPreopenedGemini(
  * Inbound answers carry no vob state and are ignored. Always returns a 200
  * Response (Telnyx must not retry a delivered webhook).
  */
+/** Dial the lead once the owner has answered, then the lead's own answer bridges. */
+async function dialWarmLead(
+  deps: HandoffDeps,
+  businessId: string,
+  fromDid: string,
+  ownerLegId: string,
+  warm: WarmCallSession
+): Promise<void> {
+  const { supabase, apiKey } = deps;
+  const { data: settingsRow } = await supabase
+    .from("business_telnyx_settings")
+    .select("telnyx_connection_id")
+    .eq("business_id", businessId)
+    .maybeSingle();
+  const connectionId = (settingsRow as { telnyx_connection_id?: string | null } | null)
+    ?.telnyx_connection_id;
+  const fail = async (): Promise<void> => {
+    try {
+      await telnyxHangupCall(apiKey, ownerLegId);
+    } catch (e) {
+      console.error("warm call: owner hangup after lead dial failure", e);
+    }
+    await resumeWarmCallRun(supabase, warm.flow_run, "failed");
+  };
+  if (!connectionId || !warm.lead_e164) {
+    await fail();
+    return;
+  }
+  const sessionId = crypto.randomUUID();
+  const leadDial = warmCallLeadDial();
+  const dialRes = await telnyxDialCall(apiKey, {
+    connectionId,
+    to: warm.lead_e164,
+    from: fromDid,
+    timeoutSecs: leadDial.timeoutSecs,
+    answeringMachineDetection: leadDial.answeringMachineDetection,
+    clientState: encodeOutboundClientState(businessId, sessionId),
+    commandId: `warm-lead-${warm.flow_run.run_id.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 80)}`
+  });
+  if (!dialRes.ok) {
+    console.error("warm call: lead dial failed", dialRes.status);
+    await fail();
+    return;
+  }
+  const dialJson = (await dialRes.json().catch(() => null)) as
+    | { data?: { call_control_id?: string } }
+    | null;
+  const leadLegId = dialJson?.data?.call_control_id ?? "";
+  if (!leadLegId) {
+    await fail();
+    return;
+  }
+  const reserve = await reserveVoiceBudget(supabase, {
+    businessId,
+    callControlId: leadLegId,
+    stripeSecret: Deno.env.get("STRIPE_SECRET_KEY") ?? "",
+    direction: "outbound"
+  });
+  if (!reserve.ok) {
+    try {
+      await telnyxHangupCall(apiKey, leadLegId);
+    } catch (e) {
+      console.error("warm call: lead hangup after refused reservation", e);
+    }
+    await fail();
+    return;
+  }
+  const leadSession: WarmCallSession = { ...warm, role: "lead", owner_leg_id: ownerLegId };
+  const { error: sessErr } = await supabase.from("voice_handoff_sessions").upsert(
+    {
+      call_control_id: leadLegId,
+      business_id: businessId,
+      from_e164: warm.lead_e164,
+      chain_from_e164: warm.lead_e164,
+      status: "ai_intake",
+      current_step: 0,
+      context: warmCallOwnerContext(leadSession)
+    },
+    { onConflict: "call_control_id" }
+  );
+  if (sessErr) {
+    console.error("warm call: lead session upsert failed", sessErr);
+    try {
+      await telnyxHangupCall(apiKey, leadLegId);
+    } catch (e) {
+      console.error("warm call: lead hangup after session failure", e);
+    }
+    await fail();
+    return;
+  }
+  await supabase.rpc("voice_session_context_merge", {
+    p_call_control_id: ownerLegId,
+    p_patch: { lead_dialed: true, lead_leg_id: leadLegId }
+  });
+}
+
+/** True only when the missed-lead text was accepted. A miss must not suppress the booking step. */
+async function sendWarmFollowUp(
+  supabase: HandoffDeps["supabase"],
+  apiKey: string,
+  businessId: string,
+  warm: WarmCallSession
+): Promise<boolean> {
+  const text = warm.follow_up_body.trim();
+  if (!text || !warm.lead_e164) return false;
+  const { data } = await supabase
+    .from("business_telnyx_settings")
+    .select("telnyx_messaging_profile_id, telnyx_sms_from_e164")
+    .eq("business_id", businessId)
+    .maybeSingle();
+  const row = data as {
+    telnyx_messaging_profile_id?: string | null;
+    telnyx_sms_from_e164?: string | null;
+  } | null;
+  const profile = (row?.telnyx_messaging_profile_id ?? "").trim();
+  const from = (row?.telnyx_sms_from_e164 ?? "").trim();
+  if (!profile) {
+    console.error("warm call: no messaging profile for follow-up");
+    return false;
+  }
+  try {
+    const sent = await telnyxSendSms({
+      apiKey,
+      messagingProfileId: profile,
+      ...(from ? { fromE164: from } : {}),
+      toE164: warm.lead_e164,
+      text,
+      idempotencyKey: warmCallFollowUpIdempotencyKey(warm.flow_run.run_id)
+    });
+    if (!warmFollowUpLanded(sent)) {
+      console.error("warm call: follow-up sms rejected", sent.status);
+      return false;
+    }
+    return true;
+  } catch (e) {
+    console.error("warm call: follow-up sms failed", e);
+    return false;
+  }
+}
+
+/**
+ * Mailbox stamps often land a moment after the owner hangs up. Re-read the
+ * lead leg a few times before calling a bridged hangup a live conversation.
+ */
+async function warmMachineStamped(
+  supabase: HandoffDeps["supabase"],
+  callControlId: string
+): Promise<boolean> {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const { data } = await supabase
+      .from("voice_handoff_sessions")
+      .select("context")
+      .eq("call_control_id", callControlId)
+      .maybeSingle();
+    if (warmCallLegFlags((data as { context?: unknown } | null)?.context).machine) return true;
+    if (attempt < 3) await new Promise((r) => setTimeout(r, 350));
+  }
+  return false;
+}
+
 async function handleOutboundAnswered(
   deps: HandoffDeps,
   payload: Record<string, unknown>
@@ -262,6 +440,47 @@ async function handleOutboundAnswered(
     if (sess) break;
     if (attempt < 2) await new Promise((r) => setTimeout(r, 150 * (attempt + 1)));
   }
+  const { data: warmRow } = await supabase
+    .from("voice_handoff_sessions")
+    .select("context")
+    .eq("call_control_id", callControlId)
+    .maybeSingle();
+  const warm = readWarmCallSession((warmRow as { context?: unknown } | null)?.context);
+
+  // Lead leg: join it to the owner. No second Gemini session. A mailbox
+  // stays up so the owner can leave the message live.
+  if (warm?.role === "lead") {
+    const plan = warmCallOnLeadAnswer();
+    const bridged = await telnyxBridgeCall(apiKey, callControlId, {
+      otherCallControlId: warm.owner_leg_id,
+      commandId: `warm-bridge-${callControlId.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 80)}`
+    });
+    if (!bridged.ok || plan.action !== "bridge") {
+      try {
+        await telnyxHangupCall(apiKey, callControlId);
+      } catch (e) {
+        console.error("warm call: lead hangup after bridge failure", e);
+      }
+      try {
+        await telnyxHangupCall(apiKey, warm.owner_leg_id);
+      } catch (e) {
+        console.error("warm call: owner hangup after bridge failure", e);
+      }
+      await resumeWarmCallRun(supabase, warm.flow_run, "failed");
+      return jsonOk("warm_call_bridge_failed");
+    }
+    await supabase.rpc("voice_session_context_merge", {
+      p_call_control_id: callControlId,
+      p_patch: { bridged: true }
+    });
+    await supabase.rpc("voice_session_context_merge", {
+      p_call_control_id: warm.owner_leg_id,
+      p_patch: { bridged: true }
+    });
+    await supabase.rpc("voice_mark_answer_issued", { p_call_control_id: callControlId });
+    return jsonOk("warm_call_bridged", { endpoint: plan.endpoint });
+  }
+
   if (!sess || sess.business_id !== businessId || sess.status !== "ai_intake") {
     console.warn("outbound: no active intake session for answered leg; hanging up", {
       callControlId,
@@ -385,6 +604,9 @@ async function handleOutboundAnswered(
     business_id: businessId,
     call_control_id: callControlId
   });
+  if (warm?.role === "owner" && warmCallOnOwnerAnswer().startListenStream) {
+    await dialWarmLead(deps, businessId, ourDid, callControlId, warm);
+  }
   return jsonOk("outbound_answered");
 }
 
@@ -686,6 +908,40 @@ async function handleMachineDetection(
   const outbound = parseOutboundClientState(payload["client_state"] as string | undefined);
   if (!outbound) {
     return jsonOk("amd_not_outbound");
+  }
+
+  // Warm-call lead leg: a mailbox must stay up so the owner can leave the
+  // message live. Stamp the verdict, never hang the leg up.
+  {
+    const { data: amdRow } = await supabase
+      .from("voice_handoff_sessions")
+      .select("context")
+      .eq("call_control_id", callControlId)
+      .maybeSingle();
+    const amdWarm = readWarmCallSession((amdRow as { context?: unknown } | null)?.context);
+    if (warmCallKeepsMachineLeg(amdWarm?.role ?? null)) {
+      const screening = AMD_SCREENING_EVENTS.has(eventType);
+      const greeting = !screening && !AMD_DETECTION_EVENTS.has(eventType)
+        ? classifyGreetingEvent(payload["result"], {
+            machineStamped: false,
+            screeningDetected: false
+          })
+        : null;
+      const verdict = AMD_DETECTION_EVENTS.has(eventType)
+        ? classifyAmdResult(payload["result"])
+        : null;
+      const action = warmCallLeadAmd({
+        screening,
+        greeting,
+        verdict: verdict === "human" || verdict === "machine" || verdict === "unknown" ? verdict : null
+      });
+      if (action === "clear") {
+        await clearProvisionalMachine(supabase, callControlId, { ios_screening: screening });
+      } else if (action === "stamp") {
+        await stampMachine(supabase, callControlId);
+      }
+      return jsonOk("warm_call_machine_kept");
+    }
   }
 
   // Apple call screening answered (premium_ios_call_screening_detection only).
@@ -1567,7 +1823,70 @@ async function handleHandoffLifecycle(
     // Status-guarded: if the bridge already resumed it with "transferred" at
     // transfer time, this write is a no-op. Best-effort, a miss is
     // backstopped by the resume_overdue_call_waits sweep.
-    if (obCtx.flow_run) {
+    const warmHangup = readWarmCallSession(obSess?.context);
+    if (warmHangup) {
+      const flags = warmCallLegFlags(obSess?.context);
+      // A mailbox stamp on the OWNER session means the owner's own voicemail
+      // answered. A stamp on the LEAD session means the owner left a message.
+      // Those must not share one flag: the second one still needs the
+      // missed-lead text.
+      const ownerMachine = warmHangup.role === "owner" && flags.machine;
+      let machine = ownerMachine ? false : flags.machine;
+      if (!machine && !ownerMachine && flags.bridged) {
+        const leadLegId = warmHangup.role === "lead" ? callControlId : obSess?.context?.lead_leg_id;
+        if (typeof leadLegId === "string" && leadLegId) {
+          machine = await warmMachineStamped(supabase, leadLegId);
+        }
+      }
+      const decision = decideWarmCallHangup({
+        role: warmHangup.role,
+        answered,
+        machine,
+        bridged: flags.bridged,
+        leadDialed: flags.leadDialed,
+        ownerMachine
+      });
+      let followUpLanded = true;
+      if (decision.sendFollowUp) {
+        followUpLanded = await sendWarmFollowUp(
+          supabase,
+          deps.apiKey,
+          (obSess?.business_id ?? "").trim() || outbound.businessId,
+          warmHangup
+        );
+      }
+      if (decision.hangupOwner && warmHangup.owner_leg_id) {
+        try {
+          await telnyxHangupCall(deps.apiKey, warmHangup.owner_leg_id);
+        } catch (e) {
+          console.error("warm call: hang up owner after lead ring-out", e);
+        }
+      }
+      if (decision.hangupLead) {
+        const leadLegId = obSess?.context?.lead_leg_id;
+        if (typeof leadLegId === "string" && leadLegId) {
+          try {
+            await telnyxHangupCall(deps.apiKey, leadLegId);
+          } catch (e) {
+            console.error("warm call: hang up lead after owner dropped", e);
+          }
+        }
+      }
+      if (decision.resume) {
+        await resumeWarmCallRun(
+          supabase,
+          warmHangup.flow_run,
+          decision.resume,
+          warmCallResumeContinue({
+            followUpRequested: decision.sendFollowUp,
+            followUpLanded,
+            bookingUrl: warmHangup.booking_url
+          })
+            ? { continue: "yes" as const }
+            : undefined
+        );
+      }
+    } else if (obCtx.flow_run) {
       // A machine picking up ANSWERS the leg, so answer_issued_at is set and
       // the plain derivation below would report "answered" for a call the lead
       // never heard. The AMD stamp is what tells the two apart. It rides a
@@ -1660,16 +1979,18 @@ async function handleHandoffLifecycle(
       // Voicemail, an answer, and a transfer are refused inside the helper:
       // those legs already have their own owner text.
       try {
-        await sendRingoutOwnerSms(
-          { supabase, apiKey: deps.apiKey },
-          {
-            businessId: (obSess?.business_id ?? "").trim() || outbound.businessId,
-            callControlId,
-            leadE164: (obSess?.from_e164 ?? "").trim() || String(payload["to"] ?? "").trim(),
-            context: obSess?.context,
-            answered
-          }
-        );
+        if (!readWarmCallSession(obSess?.context)) {
+          await sendRingoutOwnerSms(
+            { supabase, apiKey: deps.apiKey },
+            {
+              businessId: (obSess?.business_id ?? "").trim() || outbound.businessId,
+              callControlId,
+              leadE164: (obSess?.from_e164 ?? "").trim() || String(payload["to"] ?? "").trim(),
+              context: obSess?.context,
+              answered
+            }
+          );
+        }
       } catch (err) {
         console.error("outbound: ring-out owner SMS threw", err);
       }

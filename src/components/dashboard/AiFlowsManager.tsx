@@ -578,6 +578,14 @@ function newStep(type: FlowStep["type"], examples: AiFlowExampleCopy): FlowStep 
       return { id, type, message: "", phoneVar: examples.contactVar };
     case "http_call":
       return { id, type, label: "", method: "POST", path: "", bodyTemplate: "", saveAs: "" };
+    case "warm_call":
+      return {
+        id,
+        type,
+        phoneVar: examples.contactVar,
+        nameVar: "lead_name",
+        responseMinutes: 5
+      };
     case "route_to_team":
       return {
         id,
@@ -4808,6 +4816,41 @@ function StepFields({
             </label>
           )}
         </div>
+      </div>
+    );
+  }
+  if (step.type === "warm_call") {
+    return (
+      <div className="space-y-2">
+        <Field
+          label="Lead's phone is in"
+          value={step.phoneVar}
+          onChange={(v) => patchStep(index, { phoneVar: v })}
+          help="The variable an earlier step saved, usually lead_phone."
+        />
+        <Field
+          label="Lead's name is in"
+          value={step.nameVar ?? ""}
+          onChange={(v) => patchStep(index, { nameVar: v.trim() ? v.trim() : undefined })}
+          help="Optional. Used in the offer and in the text sent if the lead does not answer."
+        />
+        <Field
+          label="Offer text"
+          value={step.offerTemplate ?? ""}
+          onChange={(v) => patchStep(index, { offerTemplate: v.trim() ? v : undefined })}
+          textarea
+          help="Leave blank for: Reply 1 and I'll call you, then connect the lead."
+        />
+        <Field
+          label="Minutes to reply 1"
+          value={String(step.responseMinutes ?? 5)}
+          onChange={(v) => {
+            const n = Number(v);
+            patchStep(index, {
+              responseMinutes: Number.isFinite(n) && n >= 1 ? Math.min(Math.round(n), 1440) : 5
+            });
+          }}
+        />
       </div>
     );
   }

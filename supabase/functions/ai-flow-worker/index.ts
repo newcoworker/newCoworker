@@ -313,6 +313,17 @@ import {
 import { parseEtaMinutes } from "../_shared/ai_flows/claim_timeframe.ts";
 import { capturedCallVars, capturedSpoken } from "../_shared/ai_flows/call_capture.ts";
 import { isRunsOnlyRequest } from "../_shared/ai_flows/worker_kick.ts";
+import {
+  WARM_CALL_PARK_MS,
+  decideWarmCallStep,
+  warmCallBookingUrl,
+  warmCallContinueVar,
+  warmCallContinues,
+  warmCallFirstName,
+  warmCallFollowUpBody,
+  warmCallOfferRouting,
+  type WarmCallOutcome
+} from "../_shared/ai_flows/warm_call.ts";
 
 // The actual createClient(url, key) call infers SupabaseClient<any, "public", any>,
 // but `ReturnType<typeof createClient>` resolves to <unknown, never, GenericSchema>
@@ -2522,6 +2533,8 @@ async function runStep(
       return httpCallStep(run, scope, action);
     case "await_approval":
       return approvalStep(approval, scope, index, action);
+    case "warm_call":
+      return warmCallStep(supabase, run, index, scope, action, routing as OfferRouting);
     case "route_to_team":
       // The routing grab-bag is owned by this worker; the typed contract
       // (OfferRouting) makes every field read/write key-checked while the
@@ -9415,6 +9428,130 @@ const PLACE_CALL_BUDGET_RETRY_MINUTES = 240;
  *   - ambiguous no-response from originate → park (a dial and the session
  *     write may have landed; the webhook resumes, the sweep backstops).
  */
+/**
+ * Offer the owner a live bridge to the lead, then place the owner leg.
+ * A timeout, a decline, a missing phone, or a tier block finishes the step
+ * and lets the flow continue. The call itself parks like place_ai_call.
+ */
+async function warmCallStep(
+  supabase: Supabase,
+  run: RunRow,
+  index: number,
+  scope: Scope,
+  action: Extract<StepAction, { kind: "warm_call" }>,
+  routing: OfferRouting
+): Promise<StepOutcome> {
+  const finish = (outcome: WarmCallOutcome): StepOutcome => {
+    scope.vars[action.saveAs] = outcome;
+    scope.vars[warmCallContinueVar(action.saveAs)] = warmCallContinues(outcome);
+    scope.vars[action.marker] = "1";
+    stampOfferEnded(routing, Date.now());
+    delete routing.step_index;
+    delete routing.offered;
+    delete routing.last_event;
+    appendActionTaken(scope, `Warm call: ${outcome}`);
+    return { kind: "ok", result: { warm_call: outcome } };
+  };
+
+  if (scope.vars[action.marker] === "1") {
+    return { kind: "ok", skipped: true, result: { warm_call: "already_done" } };
+  }
+
+  const { data: biz, error: bizErr } = await supabase
+    .from("businesses")
+    .select("tier, name, owner_name")
+    .eq("id", run.business_id)
+    .maybeSingle();
+  if (bizErr) {
+    return { kind: "fail", error: `warm_call: business lookup failed (${bizErr.message})` };
+  }
+  const bizRow = biz as { tier?: string; name?: string | null; owner_name?: string | null } | null;
+  const ownerE164 = (await ownerForwardE164(supabase, run.business_id)) ?? "";
+  const decision = decideWarmCallStep({
+    markerSet: false,
+    lastEvent: routing.last_event,
+    leadPhone: action.leadE164,
+    tierAllowed: outboundAiCallsAllowedForTier(bizRow?.tier),
+    ownerE164,
+    responseMinutes: action.responseMinutes,
+    offerBody: action.offerBody
+  });
+
+  if (decision.kind === "finish") return finish(decision.outcome);
+  if (decision.kind === "done") {
+    return { kind: "ok", skipped: true, result: { warm_call: "already_done" } };
+  }
+
+  if (decision.kind === "offer") {
+    const stamp = warmCallOfferRouting(decision.ownerE164);
+    routing.offered = stamp.offered;
+    routing.offered_name = stamp.offered_name;
+    routing.first_to_claim = false;
+    routing.warm_call = true;
+    delete routing.owner_direct;
+    delete routing.last_event;
+    stampOfferPark(routing, Date.now(), Date.now() + decision.respondByMs);
+    return {
+      kind: "pause_agent",
+      e164: decision.ownerE164,
+      respondByMs: decision.respondByMs,
+      offerText: decision.body,
+      idempotencyKey: `warm-offer-${run.id}`,
+      operational: true
+    };
+  }
+
+  delete routing.last_event;
+  const { data: page } = await supabase
+    .from("booking_pages")
+    .select("enabled, slug, token")
+    .eq("business_id", run.business_id)
+    .maybeSingle();
+  const bookingUrl = warmCallBookingUrl(
+    Deno.env.get("NEXT_PUBLIC_APP_URL"),
+    page as { enabled?: boolean | null; slug?: string | null; token?: string | null } | null
+  );
+  const ownerFirst = warmCallFirstName(bizRow?.owner_name);
+  const businessName = (bizRow?.name ?? "").trim();
+  const followUpBody = warmCallFollowUpBody({
+    leadFirst: action.leadFirst,
+    ownerFirst,
+    businessName,
+    bookingUrl
+  });
+  const supabaseUrl = Deno.env.get("SUPABASE_URL") ?? "";
+  const bearer = Deno.env.get("INTERNAL_CRON_SECRET") ?? "";
+  const placed = await placeOutboundCall(supabaseUrl, bearer, {
+    businessId: run.business_id,
+    flowId: run.flow_id,
+    warmCall: {
+      ownerE164,
+      leadE164: action.leadE164,
+      leadFirst: action.leadFirst,
+      ownerFirst,
+      businessName,
+      bookingUrl,
+      followUpBody,
+      runId: run.id,
+      saveAs: action.saveAs,
+      marker: action.marker,
+      stepIndex: index
+    }
+  });
+  if (!placed.ok || !placed.callControlId) return finish("failed");
+  stampOfferEnded(routing, Date.now());
+  delete routing.step_index;
+  delete routing.offered;
+  return {
+    kind: "pause_call",
+    e164: action.leadE164,
+    respondByMs: WARM_CALL_PARK_MS,
+    saveAs: action.saveAs,
+    marker: action.marker,
+    callControlId: placed.callControlId
+  };
+}
+
 async function placeAiCallStep(
   supabase: Supabase,
   run: RunRow,
@@ -13166,6 +13303,20 @@ async function placeOutboundCall(
       notifyE164: string;
       transfer?: { toE164: string; preSmsBody?: string; agentName?: string };
       flowRun?: { runId: string; saveAs: string; marker: string; stepIndex: number };
+    };
+    /** warm_call: dial the owner, then the lead, and bridge. See parseWarmCallDialRequest. */
+    warmCall?: {
+      ownerE164: string;
+      leadE164: string;
+      leadFirst: string;
+      ownerFirst: string;
+      businessName: string;
+      bookingUrl: string;
+      followUpBody: string;
+      runId: string;
+      saveAs: string;
+      marker: string;
+      stepIndex: number;
     };
   }
 ): Promise<{

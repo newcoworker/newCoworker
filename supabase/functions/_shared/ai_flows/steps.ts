@@ -23,6 +23,13 @@ import { goalReachedVar } from "./goal_events.ts";
 import { withUntextableSmsNote } from "./untextable_sms.ts";
 import { emailContactKey } from "../contact_key.ts";
 import { clipNoAnswerSummaryNote } from "../voice_outbound.ts";
+import {
+  WARM_CALL_DEFAULT_RESPONSE_MINUTES,
+  WARM_CALL_DEFAULT_SAVE_AS,
+  warmCallFirstName,
+  warmCallMarker,
+  warmCallOfferBody
+} from "./warm_call.ts";
 import type {
   BrowseAuth,
   CallWindow,
@@ -666,6 +673,16 @@ export type StepAction =
       };
       /** Append the lead's own words to offers, and text them on claim. */
       shareContactHistory?: boolean;
+    }
+  | {
+      kind: "warm_call";
+      /** Dialable lead number, or "" when the var is missing or not a phone. */
+      leadE164: string;
+      leadFirst: string;
+      offerBody: string;
+      responseMinutes: number;
+      saveAs: string;
+      marker: string;
     }
   | {
       kind: "browse_action";
@@ -1732,6 +1749,31 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
       return {
         ok: true,
         action: { kind: "http_call", label: step.label, method, path, body, saveAs: step.saveAs }
+      };
+    }
+    case "warm_call": {
+      const rawPhone = scope.vars?.[step.phoneVar];
+      const coerced =
+        typeof rawPhone === "string" ? coerceDialableE164(rawPhone) : null;
+      const rawName = step.nameVar ? scope.vars?.[step.nameVar] : "";
+      const leadFirst = warmCallFirstName(typeof rawName === "string" ? rawName : "");
+      const authored = step.offerTemplate?.trim()
+        ? renderTemplate(step.offerTemplate, scope).trim()
+        : "";
+      return {
+        ok: true,
+        action: {
+          kind: "warm_call",
+          leadE164: coerced || "",
+          leadFirst,
+          offerBody: authored || warmCallOfferBody(leadFirst),
+          responseMinutes: Math.min(
+            1440,
+            Math.max(1, Math.round(step.responseMinutes ?? WARM_CALL_DEFAULT_RESPONSE_MINUTES))
+          ),
+          saveAs: step.saveAs?.trim() || WARM_CALL_DEFAULT_SAVE_AS,
+          marker: warmCallMarker(step.id)
+        }
       };
     }
     case "route_to_team": {

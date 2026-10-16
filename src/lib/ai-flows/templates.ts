@@ -83,12 +83,23 @@ export function metaLeadFollowUpTemplate(): AiFlowTemplate {
           emailVar: "lead_email"
         },
         {
+          id: "s_warm_call",
+          type: "warm_call",
+          phoneVar: "lead_phone",
+          nameVar: "lead_name",
+          responseMinutes: 5
+        },
+        {
           id: "s_text_lead",
           type: "send_sms",
           to: "{{vars.lead_phone}}",
           body:
             "Hi {{vars.lead_name}}, thanks for your interest! I got your note and " +
-            "I'm on it. What's the best time to give you a quick call?"
+            "I'm on it. What's the best time to give you a quick call?",
+          // The warm call already includes the booking link when the owner
+          // reached the lead (or their mailbox). This hello only goes out
+          // when that call did not happen.
+          when: { var: "warm_call_outcome_continue", equals: "yes" }
         },
         {
           id: "s_notify_owner",
@@ -99,8 +110,7 @@ export function metaLeadFollowUpTemplate(): AiFlowTemplate {
             // drops the space before an empty var but cannot remove ", " or
             // " / " around one (the live "Bobby, /. Details: none." artifact).
             "New Meta ad lead: {{vars.lead_name}} {{vars.lead_phone}} " +
-            "{{vars.lead_email}}. Details: {{vars.lead_notes}}. I texted them a hello; " +
-            "they're filed in your customers."
+            "{{vars.lead_email}}. Details: {{vars.lead_notes}}. They're filed in your customers."
         }
       ]
     }

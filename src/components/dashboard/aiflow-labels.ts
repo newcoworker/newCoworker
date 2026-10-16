@@ -46,6 +46,7 @@ export const STEP_TYPE_LABELS: Record<StepType, string> = {
   voice_brief: "Brief the AI on a call in progress",
   wait_for_call: "Wait for the AI's call to end",
   route_to_team: "Hand off to team/employees",
+  warm_call: "Offer me a live call with the lead",
   browse_action: "Do something on a web page (click / type)",
   recall_url: "Recall a saved link from an earlier run",
   upsert_customer: "Save / update a customer contact",
@@ -103,6 +104,8 @@ export const STEP_TYPE_HELP: Record<StepType, string> = {
   math:
     "Does arithmetic on numbers and dates from earlier steps (add, subtract, multiply, divide, round, date math) and saves the result - use it for lead scoring or \"renewal within 30 days\" style branching.",
   route_to_team: "Offers the lead to a teammate to claim, and falls back to you if no one does.",
+  warm_call:
+    "Texts you an offer to call the lead yourself. Reply 1 and you are called from the business number, then the lead is called and the two of you are connected. If you do not reply in time, the flow continues.",
   browse_action: "Clicks buttons or types into fields on a web page on your behalf.",
   recall_url:
     "Looks up a link a previous run saved for this same person (by phone) so this run can reuse it.",

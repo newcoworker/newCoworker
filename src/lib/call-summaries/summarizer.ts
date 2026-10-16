@@ -40,6 +40,10 @@ import { logger } from "@/lib/logger";
 // call summary is user-facing copy on the Calls list and this prompt was
 // missing it entirely.
 import { NO_EM_DASH_PROMPT_LINE } from "../../../supabase/functions/_shared/sms_prompt_lines";
+import {
+  deliverWarmCallSummary,
+  warmSummaryInstructionFor
+} from "@/lib/call-summaries/warm-delivery";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -158,7 +162,7 @@ export async function summarizeCallTranscript(
 
   const { data: rowData, error: rowErr } = await db
     .from("voice_call_transcripts")
-    .select("id, business_id, status, summarized_at, summary_attempts")
+    .select("id, business_id, status, summarized_at, summary_attempts, call_control_id")
     .eq("business_id", businessId)
     .eq("id", transcriptId)
     .maybeSingle();
@@ -168,6 +172,7 @@ export async function summarizeCallTranscript(
     status: string;
     summarized_at: string | null;
     summary_attempts: number;
+    call_control_id?: unknown;
   } | null;
   if (!row) return { ok: false, reason: "not_found" };
   if (row.status !== "completed") return { ok: false, reason: "not_completed" };
@@ -248,8 +253,11 @@ export async function summarizeCallTranscript(
   }
   const configured = process.env.GEMINI_CALL_SUMMARY_MODEL?.trim();
   const model = configured?.length ? configured : CALL_SUMMARY_DEFAULT_MODEL;
+  const callControlId = typeof row.call_control_id === "string" ? row.call_control_id : "";
+  const warmInstruction = await warmSummaryInstructionFor(db, callControlId);
+  const systemInstruction = warmInstruction ?? SYSTEM_INSTRUCTION;
   const userText = `Call transcript:\n${clampTranscriptText(transcriptText)}`;
-  const inputChars = SYSTEM_INSTRUCTION.length + userText.length;
+  const inputChars = systemInstruction.length + userText.length;
 
   let text: string;
   let usage: Awaited<ReturnType<typeof geminiGenerateTextDetailed>>["usage"] = null;
@@ -261,7 +269,7 @@ export async function summarizeCallTranscript(
     const res = await generate({
       apiKey,
       model,
-      systemInstruction: SYSTEM_INSTRUCTION,
+      systemInstruction,
       userText,
       temperature: 0.2,
       maxOutputTokens: 800,
@@ -323,6 +331,14 @@ export async function summarizeCallTranscript(
     await recordFailure(`persist:${writeErr.message}`);
     return { ok: false, reason: "db_failed", detail: writeErr.message };
   }
+
+  await deliverWarmCallSummary({
+    db,
+    businessId,
+    transcriptId,
+    callControlId,
+    summary: parsed.summary
+  });
 
   return { ok: true, summary: parsed.summary, sentiment: parsed.sentiment, turnCount: turns.length };
 }
