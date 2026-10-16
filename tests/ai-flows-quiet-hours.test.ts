@@ -411,6 +411,17 @@ describe("calendarReminderSendDecision", () => {
     ).toEqual({ send: false, reason: "reminder_after_event" });
   });
 
+  it("still sends a post-event heads-up that is not pitching the call as upcoming", () => {
+    expect(
+      calendarReminderSendDecision({
+        nowMs: et(17, 18),
+        eventStartMs: et(17, 14),
+        timeZone: ET,
+        body: "Heads up: Tim no-showed."
+      })
+    ).toEqual({ send: true });
+  });
+
   it("still sends a same-day recap after the event", () => {
     expect(
       calendarReminderSendDecision({

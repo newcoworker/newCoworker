@@ -295,10 +295,12 @@ function messageSaysToday(body: string): boolean {
 
 /**
  * The body is still pitching a call or appointment that has not happened
- * yet ("coming up today", "reminder", "heads up"), as opposed to a recap.
+ * yet ("coming up today", "reminder"), as opposed to a recap or a
+ * post-event note. "Heads up" alone is not enough: owner alerts use it
+ * for no-shows and failed calls that are supposed to go out afterward.
  */
 function upcomingReminder(body: string): boolean {
-  return /\b(?:coming up|heads up|reminder|don'?t forget|do not forget|still good to|hop on|today at)\b/i.test(
+  return /\b(?:coming up|reminder|don'?t forget|do not forget|still good to|hop on|today at)\b/i.test(
     body
   );
 }
