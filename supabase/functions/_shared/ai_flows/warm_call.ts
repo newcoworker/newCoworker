@@ -163,6 +163,8 @@ type WarmCallHangupDecision = {
   sendFollowUp: boolean;
   /** Hang the owner leg up. Only the lead's ring-out does this. */
   hangupOwner: boolean;
+  /** Hang the still-ringing lead leg up so it cannot join a dead owner line. */
+  hangupLead: boolean;
 };
 
 /**
@@ -170,11 +172,15 @@ type WarmCallHangupDecision = {
  *
  * - Owner never answered: the flow continues, no follow-up (the booking
  *   step still runs).
- * - Owner answered but hung up before a bridge, and the lead leg is still
- *   the one that will report: do nothing here.
- * - Lead rang out: text the follow-up, hang the owner up, continue.
- * - Bridged call ended: a machine (the owner left the voicemail live) gets
- *   the follow-up; a person does not.
+ * - Owner answered, then hung up before the bridge, and the lead was
+ *   already dialed: drop that lead leg and let its hangup record the
+ *   outcome. Do not leave it ringing into a dead line.
+ * - Lead rang out: text the follow-up, hang the owner up.
+ * - Bridged mailbox: text the follow-up.
+ * - Owner hangs up a bridged call before a mailbox stamp: do not call it
+ *   a live conversation. The lead leg's hangup decides, after call-end
+ *   has re-read the stamp.
+ * - Lead leg of a bridged call with no mailbox stamp: a live conversation.
  */
 export function decideWarmCallHangup(input: {
   role: WarmCallRole;
@@ -185,23 +191,24 @@ export function decideWarmCallHangup(input: {
   leadDialed: boolean;
 }): WarmCallHangupDecision {
   if (input.role === "owner" && !input.answered) {
-    return { resume: "owner_no_answer", sendFollowUp: false, hangupOwner: false };
+    return { resume: "owner_no_answer", sendFollowUp: false, hangupOwner: false, hangupLead: false };
   }
   if (input.role === "owner" && !input.bridged) {
-    // Lead leg is outstanding, or it already resumed the run. Either way
-    // this hangup must not overwrite a lead outcome.
     if (input.leadDialed) {
-      return { resume: null, sendFollowUp: false, hangupOwner: false };
+      return { resume: null, sendFollowUp: false, hangupOwner: false, hangupLead: true };
     }
-    return { resume: "owner_no_answer", sendFollowUp: false, hangupOwner: false };
+    return { resume: "owner_no_answer", sendFollowUp: false, hangupOwner: false, hangupLead: false };
   }
   if (!input.answered) {
-    return { resume: "lead_no_answer", sendFollowUp: true, hangupOwner: true };
+    return { resume: "lead_no_answer", sendFollowUp: true, hangupOwner: true, hangupLead: false };
   }
   if (input.machine) {
-    return { resume: "lead_no_answer", sendFollowUp: true, hangupOwner: false };
+    return { resume: "lead_no_answer", sendFollowUp: true, hangupOwner: false, hangupLead: false };
   }
-  return { resume: "connected", sendFollowUp: false, hangupOwner: false };
+  if (input.role === "owner") {
+    return { resume: null, sendFollowUp: false, hangupOwner: false, hangupLead: false };
+  }
+  return { resume: "connected", sendFollowUp: false, hangupOwner: false, hangupLead: false };
 }
 
 /**
@@ -501,7 +508,8 @@ type AnyClient = any;
 export async function resumeWarmCallRun(
   supabase: AnyClient,
   link: WarmCallSession["flow_run"] | null | undefined,
-  outcome: WarmCallOutcome
+  outcome: WarmCallOutcome,
+  opts?: { continue?: "yes" | "no" }
 ): Promise<boolean> {
   const runId = typeof link?.run_id === "string" ? link.run_id.trim() : "";
   if (!runId) return false;
@@ -541,7 +549,7 @@ export async function resumeWarmCallRun(
       vars: {
         ...prevVars,
         [saveAs]: outcome,
-        [warmCallContinueVar(saveAs)]: warmCallContinues(outcome),
+        [warmCallContinueVar(saveAs)]: opts?.continue ?? warmCallContinues(outcome),
         [marker]: "1"
       },
       waiting_call: {

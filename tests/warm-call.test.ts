@@ -178,7 +178,12 @@ describe("decideWarmCallHangup", () => {
         bridged: false,
         leadDialed: false
       })
-    ).toEqual({ resume: "owner_no_answer", sendFollowUp: false, hangupOwner: false });
+    ).toEqual({
+      resume: "owner_no_answer",
+      sendFollowUp: false,
+      hangupOwner: false,
+      hangupLead: false
+    });
     expect(
       decideWarmCallHangup({
         role: "owner",
@@ -187,7 +192,7 @@ describe("decideWarmCallHangup", () => {
         bridged: false,
         leadDialed: true
       })
-    ).toEqual({ resume: null, sendFollowUp: false, hangupOwner: false });
+    ).toEqual({ resume: null, sendFollowUp: false, hangupOwner: false, hangupLead: true });
     expect(
       decideWarmCallHangup({
         role: "owner",
@@ -196,7 +201,12 @@ describe("decideWarmCallHangup", () => {
         bridged: false,
         leadDialed: false
       })
-    ).toEqual({ resume: "owner_no_answer", sendFollowUp: false, hangupOwner: false });
+    ).toEqual({
+      resume: "owner_no_answer",
+      sendFollowUp: false,
+      hangupOwner: false,
+      hangupLead: false
+    });
   });
 
   it("follows up when the lead rings out or a mailbox answers, and not when a person does", () => {
@@ -208,7 +218,7 @@ describe("decideWarmCallHangup", () => {
         bridged: false,
         leadDialed: true
       })
-    ).toEqual({ resume: "lead_no_answer", sendFollowUp: true, hangupOwner: true });
+    ).toEqual({ resume: "lead_no_answer", sendFollowUp: true, hangupOwner: true, hangupLead: false });
     expect(
       decideWarmCallHangup({
         role: "lead",
@@ -217,7 +227,26 @@ describe("decideWarmCallHangup", () => {
         bridged: true,
         leadDialed: true
       })
-    ).toEqual({ resume: "lead_no_answer", sendFollowUp: true, hangupOwner: false });
+    ).toEqual({
+      resume: "lead_no_answer",
+      sendFollowUp: true,
+      hangupOwner: false,
+      hangupLead: false
+    });
+    expect(
+      decideWarmCallHangup({
+        role: "owner",
+        answered: true,
+        machine: true,
+        bridged: true,
+        leadDialed: true
+      })
+    ).toEqual({
+      resume: "lead_no_answer",
+      sendFollowUp: true,
+      hangupOwner: false,
+      hangupLead: false
+    });
     expect(
       decideWarmCallHangup({
         role: "owner",
@@ -226,7 +255,16 @@ describe("decideWarmCallHangup", () => {
         bridged: true,
         leadDialed: true
       })
-    ).toEqual({ resume: "connected", sendFollowUp: false, hangupOwner: false });
+    ).toEqual({ resume: null, sendFollowUp: false, hangupOwner: false, hangupLead: false });
+    expect(
+      decideWarmCallHangup({
+        role: "lead",
+        answered: true,
+        machine: false,
+        bridged: true,
+        leadDialed: true
+      })
+    ).toEqual({ resume: "connected", sendFollowUp: false, hangupOwner: false, hangupLead: false });
   });
 });
 
@@ -456,6 +494,21 @@ describe("resumeWarmCallRun", () => {
     expect(update.context.vars.__warm_s1).toBe("1");
     expect(update.context.vars.lead_phone).toBe("+1555");
     expect(update.context.waiting_call.result).toBe("connected");
+  });
+
+  it("keeps the booking text when a missed-lead follow-up did not send", async () => {
+    const { db, calls } = makeDb([
+      { data: parked, error: null },
+      { data: [{ id: "run-1" }], error: null }
+    ]);
+    expect(
+      await resumeWarmCallRun(db, SESSION.flow_run, "lead_no_answer", { continue: "yes" })
+    ).toBe(true);
+    const update = calls.find((c) => c.name === "update")!.args[0] as {
+      context: { vars: Record<string, string> };
+    };
+    expect(update.context.vars.warm_call_outcome).toBe("lead_no_answer");
+    expect(update.context.vars.warm_call_outcome_continue).toBe("yes");
   });
 
   it("refuses a missing link, a lookup error, the wrong status, and a lost race", async () => {

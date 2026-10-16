@@ -294,14 +294,15 @@ async function dialWarmLead(
   });
 }
 
+/** True only when the missed-lead text was accepted. A miss must not suppress the booking step. */
 async function sendWarmFollowUp(
   supabase: HandoffDeps["supabase"],
   apiKey: string,
   businessId: string,
   warm: WarmCallSession
-): Promise<void> {
+): Promise<boolean> {
   const text = warm.follow_up_body.trim();
-  if (!text || !warm.lead_e164) return;
+  if (!text || !warm.lead_e164) return false;
   const { data } = await supabase
     .from("business_telnyx_settings")
     .select("telnyx_messaging_profile_id, telnyx_sms_from_e164")
@@ -315,7 +316,7 @@ async function sendWarmFollowUp(
   const from = (row?.telnyx_sms_from_e164 ?? "").trim();
   if (!profile) {
     console.error("warm call: no messaging profile for follow-up");
-    return;
+    return false;
   }
   try {
     await telnyxSendSms({
@@ -326,9 +327,31 @@ async function sendWarmFollowUp(
       text,
       idempotencyKey: warmCallFollowUpIdempotencyKey(warm.flow_run.run_id)
     });
+    return true;
   } catch (e) {
     console.error("warm call: follow-up sms failed", e);
+    return false;
   }
+}
+
+/**
+ * Mailbox stamps often land a moment after the owner hangs up. Re-read the
+ * lead leg a few times before calling a bridged hangup a live conversation.
+ */
+async function warmMachineStamped(
+  supabase: HandoffDeps["supabase"],
+  callControlId: string
+): Promise<boolean> {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const { data } = await supabase
+      .from("voice_handoff_sessions")
+      .select("context")
+      .eq("call_control_id", callControlId)
+      .maybeSingle();
+    if (warmCallLegFlags((data as { context?: unknown } | null)?.context).machine) return true;
+    if (attempt < 3) await new Promise((r) => setTimeout(r, 350));
+  }
+  return false;
 }
 
 async function handleOutboundAnswered(
@@ -1799,18 +1822,13 @@ async function handleHandoffLifecycle(
       const flags = warmCallLegFlags(obSess?.context);
       // The mailbox stamp lives on the LEAD leg. The owner often hangs up
       // first, after leaving the message, and that leg has no stamp of its
-      // own. Without this lookup the run would record a live conversation
-      // and skip the "just tried you" text.
+      // own. Re-read a few times: the AMD webhook can still be in flight,
+      // and a premature "connected" would skip the "just tried you" text.
       let machine = flags.machine;
-      if (!machine && warmHangup.role === "owner" && flags.bridged) {
-        const leadLegId = obSess?.context?.lead_leg_id;
+      if (!machine && flags.bridged) {
+        const leadLegId = warmHangup.role === "lead" ? callControlId : obSess?.context?.lead_leg_id;
         if (typeof leadLegId === "string" && leadLegId) {
-          const { data: leadRow } = await supabase
-            .from("voice_handoff_sessions")
-            .select("context")
-            .eq("call_control_id", leadLegId)
-            .maybeSingle();
-          machine = warmCallLegFlags((leadRow as { context?: unknown } | null)?.context).machine;
+          machine = await warmMachineStamped(supabase, leadLegId);
         }
       }
       const decision = decideWarmCallHangup({
@@ -1820,8 +1838,9 @@ async function handleHandoffLifecycle(
         bridged: flags.bridged,
         leadDialed: flags.leadDialed
       });
+      let followUpLanded = true;
       if (decision.sendFollowUp) {
-        await sendWarmFollowUp(
+        followUpLanded = await sendWarmFollowUp(
           supabase,
           deps.apiKey,
           (obSess?.business_id ?? "").trim() || outbound.businessId,
@@ -1835,8 +1854,23 @@ async function handleHandoffLifecycle(
           console.error("warm call: hang up owner after lead ring-out", e);
         }
       }
+      if (decision.hangupLead) {
+        const leadLegId = obSess?.context?.lead_leg_id;
+        if (typeof leadLegId === "string" && leadLegId) {
+          try {
+            await telnyxHangupCall(deps.apiKey, leadLegId);
+          } catch (e) {
+            console.error("warm call: hang up lead after owner dropped", e);
+          }
+        }
+      }
       if (decision.resume) {
-        await resumeWarmCallRun(supabase, warmHangup.flow_run, decision.resume);
+        await resumeWarmCallRun(
+          supabase,
+          warmHangup.flow_run,
+          decision.resume,
+          decision.sendFollowUp && !followUpLanded ? { continue: "yes" } : undefined
+        );
       }
     } else if (obCtx.flow_run) {
       // A machine picking up ANSWERS the leg, so answer_issued_at is set and
