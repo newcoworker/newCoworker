@@ -43,6 +43,7 @@ import {
   warmCallOnLeadAnswer,
   warmCallOnOwnerAnswer,
   warmCallOwnerContext,
+  warmCallResumeContinue,
   warmFollowUpLanded,
   type WarmCallSession
 } from "../_shared/ai_flows/warm_call.ts";
@@ -938,6 +939,12 @@ async function handleMachineDetection(
         await clearProvisionalMachine(supabase, callControlId, { ios_screening: screening });
       } else if (action === "stamp") {
         await stampMachine(supabase, callControlId);
+      } else if (action === "human") {
+        const { error: humanErr } = await supabase.rpc("voice_session_context_merge", {
+          p_call_control_id: callControlId,
+          p_patch: { warm_party: "human", machine_detected: false }
+        });
+        if (humanErr) console.error("warm call: human stamp failed", humanErr);
       }
       return jsonOk("warm_call_machine_kept");
     }
@@ -1841,7 +1848,9 @@ async function handleHandoffLifecycle(
         answered,
         machine,
         bridged: flags.bridged,
-        leadDialed: flags.leadDialed
+        leadDialed: flags.leadDialed,
+        screening: flags.screening,
+        human: flags.human
       });
       let followUpLanded = true;
       if (decision.sendFollowUp) {
@@ -1874,7 +1883,13 @@ async function handleHandoffLifecycle(
           supabase,
           warmHangup.flow_run,
           decision.resume,
-          decision.sendFollowUp && !followUpLanded ? { continue: "yes" } : undefined
+          warmCallResumeContinue({
+            followUpRequested: decision.sendFollowUp,
+            followUpLanded,
+            bookingUrl: warmHangup.booking_url
+          })
+            ? { continue: "yes" as const }
+            : undefined
         );
       }
     } else if (obCtx.flow_run) {

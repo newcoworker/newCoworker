@@ -189,7 +189,21 @@ export function decideWarmCallHangup(input: {
   bridged: boolean;
   /** True when this hangup is the owner leg and a lead leg was already dialed. */
   leadDialed: boolean;
+  /** Apple call screening answered and a person has not accepted yet. */
+  screening?: boolean;
+  /** AMD said a person took the call. */
+  human?: boolean;
 }): WarmCallHangupDecision {
+  if (input.role === "owner" && input.machine) {
+    // The owner's mailbox picked up. That is not a conversation. Drop the
+    // lead if it was already dialed, and let the flow's hello text go out.
+    return {
+      resume: "owner_no_answer",
+      sendFollowUp: false,
+      hangupOwner: false,
+      hangupLead: input.leadDialed
+    };
+  }
   if (input.role === "owner" && !input.answered) {
     return { resume: "owner_no_answer", sendFollowUp: false, hangupOwner: false, hangupLead: false };
   }
@@ -204,6 +218,16 @@ export function decideWarmCallHangup(input: {
   }
   if (input.machine) {
     return { resume: "lead_no_answer", sendFollowUp: true, hangupOwner: false, hangupLead: false };
+  }
+  if (input.screening === true && input.human !== true) {
+    // Screening answered, then the person never took the call. The owner
+    // should not be left on that line, and the lead still needs the follow-up.
+    return {
+      resume: "lead_no_answer",
+      sendFollowUp: true,
+      hangupOwner: input.role === "lead",
+      hangupLead: false
+    };
   }
   if (input.role === "owner") {
     return { resume: null, sendFollowUp: false, hangupOwner: false, hangupLead: false };
@@ -419,15 +443,19 @@ export function warmCallLegFlags(context: unknown): {
   leadDialed: boolean;
   bridged: boolean;
   machine: boolean;
+  screening: boolean;
+  human: boolean;
 } {
   if (!context || typeof context !== "object") {
-    return { leadDialed: false, bridged: false, machine: false };
+    return { leadDialed: false, bridged: false, machine: false, screening: false, human: false };
   }
   const c = context as Record<string, unknown>;
   return {
     leadDialed: c.lead_dialed === true,
     bridged: c.bridged === true,
-    machine: c.machine_detected === true
+    machine: c.machine_detected === true,
+    screening: c.ios_screening === true,
+    human: c.warm_party === "human"
   };
 }
 
@@ -440,15 +468,22 @@ export function warmCallLeadAmd(input: {
   screening: boolean;
   greeting: "machine_resolved" | "screening_person" | "noted" | null;
   verdict: "machine" | "human" | "not_sure" | "unknown" | null;
-}): "stamp" | "clear" | "ignore" {
+}): "stamp" | "clear" | "human" | "ignore" {
   if (input.screening || input.greeting === "screening_person") return "clear";
   if (input.greeting === "machine_resolved" || input.verdict === "machine") return "stamp";
+  if (input.verdict === "human") return "human";
   return "ignore";
 }
 
-/** Owner leg: ring, no machine detection, no consent, no recording. */
-export function warmCallOwnerDial(): { timeoutSecs: number; answeringMachineDetection: null } {
-  return { timeoutSecs: WARM_CALL_OWNER_RING_SECS, answeringMachineDetection: null };
+/**
+ * Owner leg: detect a mailbox and hang up. A voicemail pickup is not the
+ * owner. No consent line and no recording.
+ */
+export function warmCallOwnerDial(): {
+  timeoutSecs: number;
+  answeringMachineDetection: "premium";
+} {
+  return { timeoutSecs: WARM_CALL_OWNER_RING_SECS, answeringMachineDetection: "premium" };
 }
 
 /** Lead leg: long enough for a mailbox, AMD on so the follow-up knows. */
@@ -469,6 +504,21 @@ export function warmCallLeadDial(): {
  */
 export function warmFollowUpLanded(result: { ok: boolean } | null | undefined): boolean {
   return result?.ok === true;
+}
+
+/**
+ * The hello text should still go out when the missed-lead text did not
+ * land, or when that text had no booking link to stand in for it.
+ * Undefined means the outcome's own continue value.
+ */
+export function warmCallResumeContinue(args: {
+  followUpRequested: boolean;
+  followUpLanded: boolean;
+  bookingUrl: string;
+}): "yes" | undefined {
+  if (!args.followUpRequested) return undefined;
+  if (!args.followUpLanded || !args.bookingUrl.trim()) return "yes";
+  return undefined;
 }
 
 export function warmCallFollowUpIdempotencyKey(runId: string): string {

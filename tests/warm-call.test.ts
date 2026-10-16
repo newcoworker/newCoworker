@@ -33,6 +33,7 @@ import {
   warmCallOwnerDial,
   warmFollowUpLanded,
   warmCallOwnerSummaryText,
+  warmCallResumeContinue,
   warmCallProducedVars,
   warmCallSummaryIdempotencyKey,
   warmCallSummaryNote,
@@ -238,20 +239,6 @@ describe("decideWarmCallHangup", () => {
       decideWarmCallHangup({
         role: "owner",
         answered: true,
-        machine: true,
-        bridged: true,
-        leadDialed: true
-      })
-    ).toEqual({
-      resume: "lead_no_answer",
-      sendFollowUp: true,
-      hangupOwner: false,
-      hangupLead: false
-    });
-    expect(
-      decideWarmCallHangup({
-        role: "owner",
-        answered: true,
         machine: false,
         bridged: true,
         leadDialed: true
@@ -264,6 +251,41 @@ describe("decideWarmCallHangup", () => {
         machine: false,
         bridged: true,
         leadDialed: true
+      })
+    ).toEqual({ resume: "connected", sendFollowUp: false, hangupOwner: false, hangupLead: false });
+    expect(
+      decideWarmCallHangup({
+        role: "owner",
+        answered: true,
+        machine: true,
+        bridged: true,
+        leadDialed: true
+      })
+    ).toEqual({
+      resume: "owner_no_answer",
+      sendFollowUp: false,
+      hangupOwner: false,
+      hangupLead: true
+    });
+    expect(
+      decideWarmCallHangup({
+        role: "lead",
+        answered: true,
+        machine: false,
+        bridged: true,
+        leadDialed: true,
+        screening: true
+      })
+    ).toEqual({ resume: "lead_no_answer", sendFollowUp: true, hangupOwner: true, hangupLead: false });
+    expect(
+      decideWarmCallHangup({
+        role: "lead",
+        answered: true,
+        machine: false,
+        bridged: true,
+        leadDialed: true,
+        screening: true,
+        human: true
       })
     ).toEqual({ resume: "connected", sendFollowUp: false, hangupOwner: false, hangupLead: false });
   });
@@ -335,7 +357,7 @@ describe("warm call dial plan", () => {
     expect(warmCallOnLeadAnswer()).toEqual({ action: "bridge", endpoint: "/actions/bridge" });
     expect(warmCallOwnerDial()).toEqual({
       timeoutSecs: 30,
-      answeringMachineDetection: null
+      answeringMachineDetection: "premium"
     });
     expect(warmCallLeadDial()).toEqual({
       timeoutSecs: 45,
@@ -404,14 +426,41 @@ describe("warm call dial plan", () => {
     });
     expect(infinite?.flow_run.step_index).toBe(0);
     expect(warmCallOwnerContext(SESSION).listen_only).toBe(true);
-    expect(warmCallLegFlags(null)).toEqual({ leadDialed: false, bridged: false, machine: false });
-    expect(warmCallLegFlags(4)).toEqual({ leadDialed: false, bridged: false, machine: false });
+    expect(warmCallLegFlags(null)).toEqual({
+      leadDialed: false,
+      bridged: false,
+      machine: false,
+      screening: false,
+      human: false
+    });
+    expect(warmCallLegFlags(4)).toEqual({
+      leadDialed: false,
+      bridged: false,
+      machine: false,
+      screening: false,
+      human: false
+    });
     expect(warmCallLegFlags({ lead_dialed: true, bridged: true, machine_detected: true })).toEqual({
       leadDialed: true,
       bridged: true,
-      machine: true
+      machine: true,
+      screening: false,
+      human: false
     });
-    expect(warmCallLegFlags({})).toEqual({ leadDialed: false, bridged: false, machine: false });
+    expect(warmCallLegFlags({ ios_screening: true, warm_party: "human" })).toEqual({
+      leadDialed: false,
+      bridged: false,
+      machine: false,
+      screening: true,
+      human: true
+    });
+    expect(warmCallLegFlags({})).toEqual({
+      leadDialed: false,
+      bridged: false,
+      machine: false,
+      screening: false,
+      human: false
+    });
   });
 
   it("stamps a machine only when the lead leg is really a mailbox", () => {
@@ -420,7 +469,7 @@ describe("warm call dial plan", () => {
     expect(warmCallLeadAmd({ screening: false, greeting: "machine_resolved", verdict: null })).toBe("stamp");
     expect(warmCallLeadAmd({ screening: false, greeting: null, verdict: "machine" })).toBe("stamp");
     expect(warmCallLeadAmd({ screening: false, greeting: "noted", verdict: null })).toBe("ignore");
-    expect(warmCallLeadAmd({ screening: false, greeting: null, verdict: "human" })).toBe("ignore");
+    expect(warmCallLeadAmd({ screening: false, greeting: null, verdict: "human" })).toBe("human");
     expect(warmCallLeadAmd({ screening: false, greeting: null, verdict: "not_sure" })).toBe("ignore");
     expect(warmCallLeadAmd({ screening: false, greeting: null, verdict: null })).toBe("ignore");
   });
@@ -430,6 +479,18 @@ describe("warm call dial plan", () => {
     expect(warmFollowUpLanded({ ok: false })).toBe(false);
     expect(warmFollowUpLanded(null)).toBe(false);
     expect(warmFollowUpLanded(undefined)).toBe(false);
+    expect(
+      warmCallResumeContinue({ followUpRequested: true, followUpLanded: true, bookingUrl: "https://x/book/a" })
+    ).toBeUndefined();
+    expect(
+      warmCallResumeContinue({ followUpRequested: true, followUpLanded: true, bookingUrl: "  " })
+    ).toBe("yes");
+    expect(
+      warmCallResumeContinue({ followUpRequested: true, followUpLanded: false, bookingUrl: "https://x/book/a" })
+    ).toBe("yes");
+    expect(
+      warmCallResumeContinue({ followUpRequested: false, followUpLanded: false, bookingUrl: "" })
+    ).toBeUndefined();
   });
 
   it("builds idempotency keys Telnyx will accept", () => {
