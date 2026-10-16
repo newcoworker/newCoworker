@@ -69,7 +69,16 @@ import {
   toolStepsForAsk,
   UNKNOWN_ASK
 } from "@/lib/dashboard-chat/ask-classifier";
-import { groundUncommittedClaims, toolTurnFact, type ToolTurnFact } from "@/lib/dashboard-chat/claim-grounding";
+import {
+  groundUncommittedClaims,
+  phoneCandidates,
+  recipientPhoneFromToolCall,
+  replyMightNameATestNumber,
+  toolTurnFact,
+  type ToolTurnFact
+} from "@/lib/dashboard-chat/claim-grounding";
+import { resolveKnownClaimPhones } from "@/lib/dashboard-chat/known-claim-phones";
+import { recordSystemLog } from "@/lib/db/system-logs";
 import { logger } from "@/lib/logger";
 import { VTT_MIME_TYPE, vttToPlainText } from "@/lib/transcripts/vtt";
 
@@ -251,6 +260,11 @@ export type InlineTurnDeps = {
   runActionTool?: typeof executeActionTool;
   /** Injectable owner-ask classifier (tests). */
   classifyAsk?: typeof classifyOwnerAsk;
+  /**
+   * Injectable stored-phone lookup for the test-number correction.
+   * Production uses contacts, employees, and calendar guests.
+   */
+  resolveKnownPhones?: typeof resolveKnownClaimPhones;
 };
 
 /**
@@ -840,6 +854,7 @@ export async function runInlineChatTurn(
   const drafts: InlineChatDraft[] = [];
   const texts: string[] = [];
   const toolFacts: ToolTurnFact[] = [];
+  const recipientPhones: string[] = [];
   // Set the moment a SIDE_EFFECT_TOOLS call CONFIRMS (ok:true), from then
   // on this turn must never resolve ok:false (the worker fallback would
   // rerun the owner's message and duplicate the send/booking). Notes carry
@@ -1023,6 +1038,8 @@ export async function runInlineChatTurn(
         stopForBudget = true;
         break;
       }
+      const recipient = recipientPhoneFromToolCall(call.name, call.args);
+      if (recipient) recipientPhones.push(recipient);
       const response = await executeToolCall(
         args.businessId,
         call,
@@ -1078,11 +1095,35 @@ export async function runInlineChatTurn(
     }
     fallback = parts.join("\n\n");
   }
+  let knownContactPhones: string[] = [];
+  if (args.coworkerDid && replyMightNameATestNumber(fallback)) {
+    try {
+      const resolveKnown = deps.resolveKnownPhones ?? resolveKnownClaimPhones;
+      knownContactPhones = await resolveKnown(args.businessId, phoneCandidates(fallback));
+    } catch (err) {
+      logger.warn("dashboard-chat known phone lookup failed", {
+        businessId: args.businessId,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
+  }
   fallback = groundUncommittedClaims(fallback, {
     facts: toolFacts,
     draftCount: drafts.length,
     coworkerDid: args.coworkerDid ?? null,
-    canToggleFlows: declaredExtraNames.has("set_flow_enabled")
+    canToggleFlows: declaredExtraNames.has("set_flow_enabled"),
+    recipientPhones,
+    knownContactPhones,
+    onCorrection: (kind) => {
+      void recordSystemLog({
+        businessId: args.businessId,
+        source: "dashboard_chat",
+        level: "info",
+        event: "chat_claim_correction",
+        message: `Appended a ${kind} claim correction`,
+        payload: { kind, business_id: args.businessId }
+      });
+    }
   });
   return { ok: true, content: fallback, drafts };
 }

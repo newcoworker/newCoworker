@@ -202,6 +202,9 @@ import {
 } from "../_shared/sms_short_links.ts";
 import {
   applyResumeJitter,
+  calendarEventStartMs,
+  calendarReminderHoldDecision,
+  calendarReminderSendDecision,
   formatInTimeZone,
   nextTimeOfDayMs,
   offerRespondByMs,
@@ -541,6 +544,12 @@ type Scope = {
   // "MX" makes a Mexican tenant's 10-digit leads read as +52 instead of a
   // random US number. Derived only; buildContext omits it.
   phoneCountry?: PhoneCountry;
+  /**
+   * IANA zone from businesses.timezone, read with the now-scope. Dates a
+   * "today" reminder when the step has no clock of its own. Unset when the
+   * business row has no zone. Never fall back to UTC for that check.
+   */
+  businessTimezone?: string;
   // Does this flow deal in lead phone numbers anywhere in its DEFINITION?
   // Read once per claim (flowDealsInLeadPhone), because the alternative,
   // asking the variable bag, only becomes true once the extracting step has
@@ -899,6 +908,8 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       .eq("id", run.business_id)
       .maybeSingle();
     const biz = bizRow as { timezone?: string | null; phone?: string | null } | null;
+    const businessZone = typeof biz?.timezone === "string" ? biz.timezone.trim() : "";
+    scope.businessTimezone = businessZone || undefined;
     scope.now = buildNowScope(Date.now(), biz?.timezone ?? null);
     scope.phoneCountry = businessDefaultPhoneCountry({
       phone: biz?.phone ?? null,
@@ -2395,11 +2406,25 @@ async function runStep(
   ) {
     const decision = timeWindowDecision(Date.now(), scope.timeWindow);
     if (!decision.allowed) {
-      return {
-        kind: "defer",
-        resumeAtMs: applyResumeJitter(decision.resumeAtMs, WINDOW_RESUME_JITTER_MS),
-        reason: "flow_time_window"
-      };
+      const nowMs = Date.now();
+      const held = calendarReminderHoldDecision({
+        nowMs,
+        heldSendMs: decision.resumeAtMs,
+        eventStartMs: calendarEventStartMs(scope.trigger),
+        timeZone: scope.timeWindow.timezone
+      });
+      // A held 9 AM that is already at or after the event goes out now,
+      // while the event is still ahead, instead of after it has started.
+      if (held.action === "skip") {
+        return { kind: "ok", skipped: true, result: { skipped: held.reason } };
+      }
+      if (held.action === "hold") {
+        return {
+          kind: "defer",
+          resumeAtMs: applyResumeJitter(decision.resumeAtMs, WINDOW_RESUME_JITTER_MS),
+          reason: "flow_time_window"
+        };
+      }
     }
   }
   // A post-route communication step is about to run. Quiet-hours defer and
@@ -2575,6 +2600,42 @@ async function runStep(
 }
 
 /**
+ * Zone a "today" reminder is dated in: the step's clock, else the flow
+ * window, else the business zone. Undefined when none of those is set, so
+ * the day check does not invent UTC.
+ */
+function calendarReminderZone(scope: Scope, explicit?: string): string | undefined {
+  const zone = (explicit || scope.timeWindow?.timezone || scope.businessTimezone || "").trim();
+  return zone || undefined;
+}
+
+/**
+ * Skip a customer-facing send that would call an event "today" on the wrong
+ * day, or would still pitch it as upcoming after it has started.
+ */
+function skipStaleCalendarReminder(
+  scope: Scope,
+  body: string,
+  zone: string | undefined,
+  nowMs = Date.now()
+): StepOutcome | null {
+  const decision = calendarReminderSendDecision({
+    nowMs,
+    eventStartMs: calendarEventStartMs(scope.trigger),
+    timeZone: calendarReminderZone(scope, zone),
+    body
+  });
+  if (decision.send) return null;
+  appendActionTaken(
+    scope,
+    decision.reason === "today_on_another_day"
+      ? "skipped a reminder that says today on a different day than the event"
+      : "skipped a reminder that would arrive at or after the event start"
+  );
+  return { kind: "ok", skipped: true, result: { skipped: decision.reason } };
+}
+
+/**
  * Pause-then-continue: compute the resume instant, stamp the re-entry marker
  * (persisted with the deferred context so the step is a no-op after the
  * wait), and defer the run via earliest_claim_at. Fails OPEN on a bad
@@ -2591,6 +2652,25 @@ function sleepStep(
   } else if (action.untilTime && action.timezone) {
     const target = parseHHMM(action.untilTime);
     const next = target === null ? null : nextTimeOfDayMs(nowMs, action.timezone, target);
+    if (next !== null) {
+      const held = calendarReminderHoldDecision({
+        nowMs,
+        heldSendMs: next,
+        eventStartMs: calendarEventStartMs(scope.trigger),
+        timeZone: action.timezone
+      });
+      // Waiting until 9 AM would land at or after the event. Continue now
+      // so the reminder still goes out before the call, or skip a "today"
+      // line that would name the wrong day.
+      if (held.action === "send_now") {
+        scope.vars[action.marker] = "1";
+        return { kind: "ok", result: { slept: "before_event", until: new Date(nowMs).toISOString() } };
+      }
+      if (held.action === "skip") {
+        scope.vars[action.marker] = "1";
+        return { kind: "ok", skipped: true, result: { skipped: held.reason } };
+      }
+    }
     // Wall-clock waits ("sleep until 08:30") phase-lock every sleeping run
     // onto the same second; spread them (see WINDOW_RESUME_JITTER_MS).
     // minutes/untilIso waits below stay exact.
@@ -6346,6 +6426,11 @@ async function sendWhatsAppStep(
     };
   }
 
+  if (!internalAgentSend) {
+    const stale = skipStaleCalendarReminder(scope, bodyText, undefined);
+    if (stale) return stale;
+  }
+
   const appUrl = (Deno.env.get("NEXT_PUBLIC_APP_URL") ?? "").trim().replace(/\/$/, "");
   const bearer = Deno.env.get("INTERNAL_CRON_SECRET") ?? "";
   if (!appUrl || !bearer) {
@@ -6804,38 +6889,73 @@ async function sendSmsStep(
   // notification that must not be parked until morning or copied to the lead's
   // email with content meant for a roster member.
   if (action.quiet && !internalAgentSend && scope.vars[BYPASS_QUIET_HOURS_VAR] !== true) {
-    const decision = smsQuietDecision(Date.now(), {
+    const nowMs = Date.now();
+    const decision = smsQuietDecision(nowMs, {
       timezone: action.quiet.timezone,
       noSendAfter: action.quiet.noSendAfter,
       resumeAt: action.quiet.resumeAt
     });
     if (!decision.allowed) {
-      // Defer re-runs this same step in the morning, so the email send must be
-      // once-only across re-claims. The marker rides in scope.vars, which the
-      // defer path persists into ai_flow_runs.context.
-      const emailedMarker = afterHoursEmailedMarker(index);
-      if (action.quiet.emailTo && !scope.vars[emailedMarker]) {
-        const sent = await deliverFlowEmail(supabase, run, index, scope, {
-          to: action.quiet.emailTo,
-          subject: action.quiet.emailSubject || "Following up on your inquiry",
-          body: bodyText,
-          attachScreenshot: false,
-          fromConnectionId: action.quiet.emailFromConnectionId
-        });
-        if (sent.kind !== "ok") return sent;
-        scope.vars[emailedMarker] = true;
+      const held = calendarReminderHoldDecision({
+        nowMs,
+        heldSendMs: decision.resumeAtMs,
+        eventStartMs: calendarEventStartMs(scope.trigger),
+        timeZone: action.quiet.timezone,
+        body: bodyText
+      });
+      // Waiting until the morning resume would land at or after the event,
+      // or would name "today" on a different day. Drop that line. Do not
+      // email it either: the fallback would deliver the same wording now.
+      if (held.action === "skip") {
         appendActionTaken(
           scope,
-          `emailed the lead at ${action.quiet.emailTo} (after-hours; text scheduled for ` +
-            `${formatInTimeZone(decision.resumeAtMs, action.quiet.timezone)})`
+          "skipped a reminder that says today on a different day than the event"
         );
+        return { kind: "ok", skipped: true, result: { skipped: held.reason } };
       }
-      return {
-        kind: "defer",
-        resumeAtMs: decision.resumeAtMs,
-        reason: scope.vars[emailedMarker] ? "sms_quiet_hours_emailed" : "sms_quiet_hours"
-      };
+      // send_now: the held clock is already at or after the event, and the
+      // event has not started. Text now instead of parking past the start.
+      if (held.action === "hold") {
+        // Defer re-runs this same step in the morning, so the email send must be
+        // once-only across re-claims. The marker rides in scope.vars, which the
+        // defer path persists into ai_flow_runs.context.
+        // A "today" (or still-upcoming) line is not emailed on the wrong day
+        // or after the event. The text itself still waits for the window.
+        const emailedMarker = afterHoursEmailedMarker(index);
+        const immediate = calendarReminderSendDecision({
+          nowMs,
+          eventStartMs: calendarEventStartMs(scope.trigger),
+          timeZone: action.quiet.timezone,
+          body: bodyText
+        });
+        if (action.quiet.emailTo && !scope.vars[emailedMarker] && immediate.send) {
+          const sent = await deliverFlowEmail(supabase, run, index, scope, {
+            to: action.quiet.emailTo,
+            subject: action.quiet.emailSubject || "Following up on your inquiry",
+            body: bodyText,
+            attachScreenshot: false,
+            fromConnectionId: action.quiet.emailFromConnectionId
+          });
+          if (sent.kind !== "ok") return sent;
+          scope.vars[emailedMarker] = true;
+          appendActionTaken(
+            scope,
+            `emailed the lead at ${action.quiet.emailTo} (after-hours; text scheduled for ` +
+              `${formatInTimeZone(decision.resumeAtMs, action.quiet.timezone)})`
+          );
+        }
+        return {
+          kind: "defer",
+          resumeAtMs: decision.resumeAtMs,
+          reason: scope.vars[emailedMarker] ? "sms_quiet_hours_emailed" : "sms_quiet_hours"
+        };
+      }
     }
+  }
+  // Lead-facing only. A teammate text is not a calendar reminder for the lead.
+  if (!internalAgentSend) {
+    const stale = skipStaleCalendarReminder(scope, bodyText, action.quiet?.timezone);
+    if (stale) return stale;
   }
   // Group reply: one group MMS to every other participant in the inbound thread
   // (the planner already excluded our own DID). Diverges enough from the 1:1
@@ -7548,6 +7668,12 @@ async function sendEmailStep(
     appendActionTaken(scope, `skipped email to "${action.to}" (no valid address)`);
     return { kind: "ok", skipped: true, result: { skipped: "invalid_recipient", to: action.to } };
   }
+  const stale = skipStaleCalendarReminder(
+    scope,
+    `${action.subject}\n${action.body}`,
+    undefined
+  );
+  if (stale) return stale;
   const sent = await deliverFlowEmail(supabase, run, index, scope, action);
   if (sent.kind === "ok") {
     appendActionTaken(scope, `emailed ${action.to}`);
