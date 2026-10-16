@@ -163,9 +163,17 @@ async function originateWarmOwner(
     commandId: `warm-owner-${req.runId.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 80)}`
   });
   if (!dialRes.ok) {
-    const errText = (await dialRes.text()).slice(0, 300);
+    const fullErr = await dialRes.text();
+    const { failure, snippet: errText } = ingestTelnyxDialError(dialRes.status, fullErr);
     console.error("originate warm: dial failed", dialRes.status, errText);
-    const failure = classifyTelnyxDialFailure(dialRes.status, errText);
+    if (failure.badNumber) {
+      return json(200, {
+        ok: false,
+        error: NUMBER_NOT_REACHABLE_ERROR,
+        reason: NUMBER_NOT_REACHABLE_ERROR,
+        dialed: false
+      });
+    }
     return json(failure.capacity ? 503 : 502, {
       ok: false,
       error: failure.capacity ? "capacity" : "dial_failed",

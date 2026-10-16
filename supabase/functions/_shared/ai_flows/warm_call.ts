@@ -462,6 +462,15 @@ export function warmCallLeadDial(): {
   };
 }
 
+/**
+ * telnyxSendSms reports an HTTP rejection as `{ ok: false }`. It does not
+ * throw. A missed-lead text that was not accepted must not count as landed,
+ * or the booking step stays suppressed.
+ */
+export function warmFollowUpLanded(result: { ok: boolean } | null | undefined): boolean {
+  return result?.ok === true;
+}
+
 export function warmCallFollowUpIdempotencyKey(runId: string): string {
   const safe = runId.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 200);
   return `warm-followup-${safe || "run"}`;

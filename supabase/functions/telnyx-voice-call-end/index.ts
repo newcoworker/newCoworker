@@ -43,6 +43,7 @@ import {
   warmCallOnLeadAnswer,
   warmCallOnOwnerAnswer,
   warmCallOwnerContext,
+  warmFollowUpLanded,
   type WarmCallSession
 } from "../_shared/ai_flows/warm_call.ts";
 import { sendRingoutOwnerSms } from "../_shared/voice_ringout_owner_sms.ts";
@@ -319,7 +320,7 @@ async function sendWarmFollowUp(
     return false;
   }
   try {
-    await telnyxSendSms({
+    const sent = await telnyxSendSms({
       apiKey,
       messagingProfileId: profile,
       ...(from ? { fromE164: from } : {}),
@@ -327,6 +328,10 @@ async function sendWarmFollowUp(
       text,
       idempotencyKey: warmCallFollowUpIdempotencyKey(warm.flow_run.run_id)
     });
+    if (!warmFollowUpLanded(sent)) {
+      console.error("warm call: follow-up sms rejected", sent.status);
+      return false;
+    }
     return true;
   } catch (e) {
     console.error("warm call: follow-up sms failed", e);

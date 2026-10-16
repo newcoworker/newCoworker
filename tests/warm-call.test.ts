@@ -31,6 +31,7 @@ import {
   warmCallOnOwnerAnswer,
   warmCallOwnerContext,
   warmCallOwnerDial,
+  warmFollowUpLanded,
   warmCallOwnerSummaryText,
   warmCallProducedVars,
   warmCallSummaryIdempotencyKey,
@@ -422,6 +423,13 @@ describe("warm call dial plan", () => {
     expect(warmCallLeadAmd({ screening: false, greeting: null, verdict: "human" })).toBe("ignore");
     expect(warmCallLeadAmd({ screening: false, greeting: null, verdict: "not_sure" })).toBe("ignore");
     expect(warmCallLeadAmd({ screening: false, greeting: null, verdict: null })).toBe("ignore");
+  });
+
+  it("treats a non-throwing SMS rejection as not landed", () => {
+    expect(warmFollowUpLanded({ ok: true })).toBe(true);
+    expect(warmFollowUpLanded({ ok: false })).toBe(false);
+    expect(warmFollowUpLanded(null)).toBe(false);
+    expect(warmFollowUpLanded(undefined)).toBe(false);
   });
 
   it("builds idempotency keys Telnyx will accept", () => {
