@@ -13,6 +13,13 @@ vi.mock("@/lib/billing/ai-spend-meter", () => ({
 vi.mock("@/lib/logger", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
 }));
+vi.mock("@/lib/telnyx/messaging", () => ({
+  getTelnyxMessagingForBusiness: vi.fn().mockResolvedValue({
+    apiKey: "test-key",
+    messagingProfileId: "test-profile"
+  }),
+  sendTelnyxSms: vi.fn().mockResolvedValue({ ok: true })
+}));
 
 import {
   CALL_SUMMARY_DEFAULT_MODEL,
@@ -32,6 +39,7 @@ import {
 import { meterGeminiSpendForBusiness } from "@/lib/billing/ai-spend-meter";
 import { logger } from "@/lib/logger";
 import { NO_EM_DASH_PROMPT_LINE } from "../supabase/functions/_shared/sms_prompt_lines";
+import { WARM_CALL_SUMMARY_INSTRUCTION } from "../supabase/functions/_shared/ai_flows/warm_call";
 
 type DbResult = { data: unknown; error: { message: string } | null };
 
@@ -55,6 +63,7 @@ function makeDb(overrides: {
   biz?: DbResult;
   turns?: DbResult;
   claim?: DbResult;
+  session?: DbResult;
   onUpdate?: (values: Record<string, unknown>) => DbResult;
 }) {
   const updates: Array<Record<string, unknown>> = [];
@@ -64,10 +73,15 @@ function makeDb(overrides: {
         eq: vi.fn(() => ({
           maybeSingle: async () => overrides.row ?? { data: COMPLETED_ROW, error: null }
         })),
-        maybeSingle: async () =>
-          table === "businesses"
-            ? (overrides.biz ?? { data: { tier: "standard" }, error: null })
-            : { data: null, error: null },
+        maybeSingle: async () => {
+          if (table === "businesses") {
+            return overrides.biz ?? { data: { tier: "standard" }, error: null };
+          }
+          if (table === "voice_handoff_sessions") {
+            return overrides.session ?? { data: null, error: null };
+          }
+          return { data: null, error: null };
+        },
         order: async () => overrides.turns ?? { data: TURNS, error: null }
       }))
     })),
@@ -557,5 +571,48 @@ describe("summarizeCallTranscript", () => {
     expect(createSupabaseServiceClient).toHaveBeenCalled();
     expect(geminiGenerateTextDetailed).toHaveBeenCalled();
     expect(meterGeminiSpendForBusiness).toHaveBeenCalled();
+  });
+
+  it("summarizes a warm call as two people and still returns ok", async () => {
+    const generate = generateOk();
+    const { db } = makeDb({
+      row: {
+        data: { ...COMPLETED_ROW, call_control_id: "cc-warm-1" },
+        error: null
+      },
+      session: {
+        data: {
+          context: {
+            warm_call: {
+              role: "owner",
+              owner_leg_id: "leg-owner",
+              lead_e164: "+15551212000",
+              lead_first: "Ada",
+              owner_first: "Brian",
+              owner_e164: "+15557676000",
+              business_name: "North",
+              booking_url: "https://app.example/book/north",
+              follow_up_body: "Hey Ada, it's Brian from North, just tried you.",
+              flow_run: {
+                run_id: "run-1",
+                save_as: "warm_call_outcome",
+                marker: "__warm_s1",
+                step_index: 2
+              }
+            }
+          }
+        },
+        error: null
+      }
+    });
+    const result = await summarizeCallTranscript(BIZ, TID, {
+      client: db,
+      generate,
+      meter: meterMock
+    });
+    expect(result.ok).toBe(true);
+    expect(generate).toHaveBeenCalledWith(
+      expect.objectContaining({ systemInstruction: WARM_CALL_SUMMARY_INSTRUCTION })
+    );
   });
 });

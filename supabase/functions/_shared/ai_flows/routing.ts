@@ -221,6 +221,13 @@ export type OfferRouting = {
    */
   owner_direct?: boolean;
   /**
+   * This awaiting_agent park is a warm-call offer to the OWNER, not a
+   * teammate route. "1" is still a claim (owner_direct is NOT set, so the
+   * inbound matcher does not turn it into an ack). first_to_claim is false
+   * so a teammate cannot yank it. Set: worker when it texts the offer.
+   */
+  warm_call?: boolean;
+  /**
    * How many owner-direct reminders have gone out (0 → the 10-minute nudge
    * is next; 1 → the 30-minute final nudge is next). Set: worker.
    */

@@ -62,6 +62,13 @@ import { sendVoiceCapacityAlertOnce } from "../_shared/voice_capacity_alert.ts";
 import type { AiFlowDefinition } from "../_shared/ai_flows/types.ts";
 import { resolveVoiceContactRefs } from "../_shared/ai_flows/contact_ref.ts";
 import { bridgeHttpOrigin, postEarlyVoiceSetup } from "../_shared/voice_early_setup.ts";
+import {
+  parseWarmCallDialRequest,
+  warmCallOwnerContext,
+  warmCallOwnerDial,
+  type WarmCallDialRequest,
+  type WarmCallSession
+} from "../_shared/ai_flows/warm_call.ts";
 
 const MAX_BODY = 16 * 1024;
 
@@ -75,6 +82,168 @@ function json(status: number, body: Record<string, unknown>): Response {
 function envVoiceAiStreamEnabled(): boolean {
   const v = (Deno.env.get("VOICE_AI_STREAM_ENABLED") ?? "true").trim().toLowerCase();
   return v !== "false" && v !== "0" && v !== "no";
+}
+
+// deno-lint-ignore no-explicit-any
+type AnyClient = any;
+
+/**
+ * Dial the business owner for a warm call and store the listen-only session.
+ * The lead is not rung here. call.answered on this leg does that, then bridges.
+ */
+async function originateWarmOwner(
+  supabase: AnyClient,
+  apiKey: string,
+  businessId: string,
+  flowId: string,
+  req: WarmCallDialRequest
+): Promise<Response> {
+  const [{ data: settingsRow }, { data: routeRow }] = await Promise.all([
+    supabase
+      .from("business_telnyx_settings")
+      .select("telnyx_connection_id, voice_outbound_dial_headroom, bridge_media_wss_origin")
+      .eq("business_id", businessId)
+      .maybeSingle(),
+    supabase
+      .from("telnyx_voice_routes")
+      .select("to_e164, media_wss_origin")
+      .eq("business_id", businessId)
+      .order("created_at", { ascending: true })
+      .limit(1)
+      .maybeSingle()
+  ]);
+  const settings = settingsRow as {
+    telnyx_connection_id?: string | null;
+    voice_outbound_dial_headroom?: number | null;
+    bridge_media_wss_origin?: string | null;
+  } | null;
+  const connectionId = settings?.telnyx_connection_id;
+  const tenantDialHeadroom =
+    typeof settings?.voice_outbound_dial_headroom === "number"
+      ? settings.voice_outbound_dial_headroom
+      : TENANT_OUTBOUND_DIAL_HEADROOM_DEFAULT;
+  const route = routeRow as { to_e164?: string | null; media_wss_origin?: string | null } | null;
+  const fromDid = route?.to_e164;
+  if (!connectionId) return json(422, { ok: false, error: "no_telnyx_connection", dialed: false });
+  if (!fromDid) return json(422, { ok: false, error: "no_caller_id", dialed: false });
+
+  const capacityConfig = await readTelnyxCapacityConfig(supabase, (name) => Deno.env.get(name));
+  const availability = await checkVoiceBudgetAvailable(supabase, {
+    businessId,
+    platformMaxOutbound: gateFromConfig(capacityConfig),
+    outboundDialHeadroom: tenantDialHeadroom
+  });
+  if (availability.status === "blocked") {
+    return json(200, {
+      ok: false,
+      error: availability.reason === "platform_capacity" || availability.reason === "concurrent_limit"
+        ? "capacity"
+        : "budget",
+      reason: availability.reason,
+      dialed: false
+    });
+  }
+
+  const sessionId = crypto.randomUUID();
+  const clientState = encodeOutboundClientState(businessId, sessionId);
+  const ownerDial = warmCallOwnerDial();
+  const dialRes = await telnyxDialCall(apiKey, {
+    connectionId,
+    to: req.ownerE164,
+    from: fromDid,
+    timeoutSecs: ownerDial.timeoutSecs,
+    clientState,
+    commandId: `warm-owner-${req.runId.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 80)}`
+  });
+  if (!dialRes.ok) {
+    const errText = (await dialRes.text()).slice(0, 300);
+    console.error("originate warm: dial failed", dialRes.status, errText);
+    const failure = classifyTelnyxDialFailure(dialRes.status, errText);
+    return json(failure.capacity ? 503 : 502, {
+      ok: false,
+      error: failure.capacity ? "capacity" : "dial_failed",
+      reason: failure.capacity ? "carrier_channel_limit" : "dial_failed",
+      dialed: false
+    });
+  }
+  const dialJson = (await dialRes.json().catch(() => null)) as
+    | { data?: { call_control_id?: string } }
+    | null;
+  const callControlId = dialJson?.data?.call_control_id ?? "";
+  if (!callControlId) {
+    return json(502, { ok: false, error: "no_call_control_id" });
+  }
+  const reserve = await reserveVoiceBudget(supabase, {
+    businessId,
+    callControlId,
+    stripeSecret: Deno.env.get("STRIPE_SECRET_KEY") ?? "",
+    direction: "outbound"
+  });
+  if (!reserve.ok) {
+    try {
+      await telnyxHangupCall(apiKey, callControlId);
+    } catch (e) {
+      console.error("originate warm: hangup after refused reservation failed", e);
+    }
+    return json(200, { ok: false, error: "budget", reason: reserve.reason });
+  }
+  const session: WarmCallSession = {
+    role: "owner",
+    owner_leg_id: callControlId,
+    lead_e164: req.leadE164,
+    lead_first: req.leadFirst,
+    owner_first: req.ownerFirst,
+    owner_e164: req.ownerE164,
+    business_name: req.businessName,
+    booking_url: req.bookingUrl,
+    follow_up_body: req.followUpBody,
+    listen_only: true,
+    flow_run: {
+      run_id: req.runId,
+      save_as: req.saveAs,
+      marker: req.marker,
+      step_index: req.stepIndex
+    }
+  };
+  const { error: sessErr } = await supabase.from("voice_handoff_sessions").upsert(
+    {
+      call_control_id: callControlId,
+      business_id: businessId,
+      from_e164: req.ownerE164,
+      chain_from_e164: req.ownerE164,
+      status: "ai_intake",
+      current_step: 0,
+      context: warmCallOwnerContext(session)
+    },
+    { onConflict: "call_control_id" }
+  );
+  if (sessErr) {
+    console.error("originate warm: session upsert failed", sessErr);
+    try {
+      await telnyxHangupCall(apiKey, callControlId);
+    } catch (e) {
+      console.error("originate warm: hangup after session failure", e);
+    }
+    return json(500, { ok: false, error: "session_persist_failed" });
+  }
+  const early = await postEarlyVoiceSetup({
+    origin: bridgeHttpOrigin(
+      route?.media_wss_origin,
+      settings?.bridge_media_wss_origin,
+      Deno.env.get("BRIDGE_MEDIA_WSS_ORIGIN")
+    ),
+    secret: Deno.env.get("STREAM_URL_SIGNING_SECRET") ?? "",
+    action: "early_setup",
+    callControlId,
+    businessId,
+    toE164: fromDid,
+    fromE164: req.ownerE164,
+    direction: "outbound"
+  });
+  if (early !== "ok" && early !== "skipped") {
+    console.warn("originate warm: early gemini setup", early, callControlId);
+  }
+  return json(200, { ok: true, callControlId, sessionId, to: req.ownerE164 });
 }
 
 serve(async (req: Request) => {
@@ -110,7 +279,13 @@ serve(async (req: Request) => {
     return new Response("Body too large", { status: 413 });
   }
 
-  let body: { businessId?: unknown; flowId?: unknown; toE164?: unknown; call?: unknown };
+  let body: {
+    businessId?: unknown;
+    flowId?: unknown;
+    toE164?: unknown;
+    call?: unknown;
+    warmCall?: unknown;
+  };
   try {
     body = JSON.parse(rawBody);
   } catch {
@@ -162,6 +337,15 @@ serve(async (req: Request) => {
   const flow = flowRow as { definition?: unknown; enabled?: boolean } | null;
   if (!flow) return json(404, { ok: false, error: "flow_not_found", dialed: false });
   if (flow.enabled !== true) return json(409, { ok: false, error: "flow_disabled", dialed: false });
+
+  // Warm call: dial the OWNER from the business number. The lead leg is
+  // dialed later, when this leg is answered. No machine detection, no
+  // recording, no consent line, no calling-hours window.
+  if (body.warmCall !== undefined) {
+    const warmReq = parseWarmCallDialRequest(body.warmCall);
+    if (!warmReq) return json(422, { ok: false, error: "bad_warm_call", dialed: false });
+    return await originateWarmOwner(supabase, apiKey, businessId, flowId, warmReq);
+  }
 
   const plan = await (async () => {
     if (body.call !== undefined) {

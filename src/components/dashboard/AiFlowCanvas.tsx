@@ -106,6 +106,7 @@ const STEP_TONES: Record<StepType, NodeTone> = {
   goal: "goal",
   math: "read",
   route_to_team: "comm",
+  warm_call: "voice",
   browse_action: "read",
   recall_url: "read",
   upsert_customer: "read",
@@ -154,6 +155,7 @@ const STEP_ICONS: Record<StepType, ReactNode> = {
   goal: <Flag className="h-4 w-4" />,
   math: <Calculator className="h-4 w-4" />,
   route_to_team: <Users className="h-4 w-4" />,
+  warm_call: <Phone className="h-4 w-4" />,
   browse_action: <Globe className="h-4 w-4" />,
   recall_url: <Link2 className="h-4 w-4" />,
   upsert_customer: <UserPlus className="h-4 w-4" />,
@@ -297,6 +299,8 @@ function stepSubtitle(step: FlowStep): string {
       return `waits for the AI's call from ${step.fromE164} to end`;
     case "outbound_call":
       return step.toRef?.label ?? step.toE164 ?? "AI places the call";
+    case "warm_call":
+      return `offers you a call with {{vars.${step.phoneVar}}}`;
     case "place_ai_call": {
       const transferTo = step.transfer?.toRef?.label ?? step.transfer?.toE164;
       return `calls {{vars.${step.toVar}}}${transferTo ? ` · can transfer to ${transferTo}` : ""}`;

@@ -28,6 +28,7 @@ import {
 // and the call-end webhook, so it lives with them and is imported here rather
 // than duplicated into the authoring layer.
 import { callOutcomeCompanionVars } from "../../../supabase/functions/_shared/ai_flows/call_outcome_meta";
+import { warmCallProducedVars } from "../../../supabase/functions/_shared/ai_flows/warm_call";
 // Same arrangement for the vars a forEachLink sweep publishes when it ends
 // (`<id>_updated` / `<id>_left`): the worker writes them, so the worker's
 // module names them and the authoring layer imports the names.
@@ -96,6 +97,10 @@ export const FLOW_STEP_TYPES = [
   "goal",
   "math",
   "route_to_team",
+  // Offer the owner a live bridge to a new lead: text "Reply 1 and I'll call
+  // you, then connect {first}", and on "1" call the owner from the business
+  // number, then the lead, and bridge the two. A timeout continues the flow.
+  "warm_call",
   "browse_action",
   "recall_url",
   "upsert_customer",
@@ -1828,6 +1833,24 @@ const nonBranchStepMembers = [
   }),
   z.object({
     id: stepId,
+    type: z.literal("warm_call"),
+    /** Var holding the lead's phone. No number: the step records no_phone and continues. */
+    phoneVar: varName,
+    /** Var holding the lead's name. Used for the offer and the missed-call text. */
+    nameVar: varName.optional(),
+    /**
+     * Owner offer SMS, without the [AiFlow] prefix the send path adds.
+     * Blank uses "Reply 1 and I'll call you, then connect {first}."
+     */
+    offerTemplate: z.string().min(1).max(1600).optional(),
+    /** Minutes the owner has to reply "1". Default 5. */
+    responseMinutes: z.number().int().min(1).max(1440).optional(),
+    /** Outcome var. Default warm_call_outcome. Companion `<saveAs>_continue` is always produced. */
+    saveAs: varName.optional(),
+    when: whenSchema.optional()
+  }),
+  z.object({
+    id: stepId,
     type: z.literal("browse_action"),
     urlVar: varName,
     auth: browseAuthSchema.optional(),
@@ -2427,6 +2450,8 @@ function templateStringsForStep(step: FlowStep): string[] {
       return [step.message, step.teamTagTemplate ?? ""];
     case "http_call":
       return [step.path ?? "", step.bodyTemplate ?? ""];
+    case "warm_call":
+      return [step.offerTemplate ?? ""];
     case "route_to_team":
       return [
         step.offerTemplate,
@@ -3049,6 +3074,21 @@ export function validateDefinitionSemantics(def: AiFlowDefinition): string[] {
       );
     }
 
+    // warm_call reads the lead phone (required) and name (optional) from
+    // vars an EARLIER step produced. Same scope rule as wait_for_reply.
+    if (step.type === "warm_call") {
+      if (!vars.has(step.phoneVar) && !ENGINE_VARS.has(step.phoneVar)) {
+        issues.push(
+          `Step "${step.id}" calls the lead at {{vars.${step.phoneVar}}} which no earlier step produces.`
+        );
+      }
+      if (step.nameVar && !vars.has(step.nameVar) && !ENGINE_VARS.has(step.nameVar)) {
+        issues.push(
+          `Step "${step.id}" nameVar references {{vars.${step.nameVar}}} which no earlier step produces.`
+        );
+      }
+    }
+
     // notify_lead_owner locates the contact via vars an EARLIER step produced.
     if (step.type === "notify_lead_owner") {
       for (const [field, varRef] of [
@@ -3554,6 +3594,8 @@ export function validateDefinitionSemantics(def: AiFlowDefinition): string[] {
       const outcomeVar = step.saveAs ?? "call_outcome";
       vars.add(outcomeVar);
       for (const v of callOutcomeCompanionVars(outcomeVar)) vars.add(v);
+    } else if (step.type === "warm_call") {
+      for (const v of warmCallProducedVars(step.saveAs)) vars.add(v);
     } else if (step.type === "wait_for_call") {
       const outcomeVar = step.saveAs ?? "call_outcome";
       vars.add(outcomeVar);

@@ -407,9 +407,25 @@ import {
 import { createCallerSpeechLog } from "./caller-speech.js";
 import { resolveInterpretDecision } from "./translator-gate.js";
 
+/**
+ * Listen-only session for a warm call. Duplicated from
+ * supabase/functions/_shared/ai_flows/warm_call.ts because this package
+ * cannot import outside src. tests/warm-call.test.ts locks the sentence.
+ */
+const WARM_CALL_LISTEN_INSTRUCTION =
+  "You are listening to a phone call between the business owner and a lead. " +
+  "Stay completely silent. Do not speak. Do not greet anyone. Do not end the call. " +
+  "Punctuation: never use an em dash in anything you write. Use a comma, " +
+  "a period, or a colon instead.";
+
 export type GeminiBridgeOptions = {
   /** Null while the phone is still ringing and the media socket does not exist yet. */
   ws: WebSocket | null;
+  /**
+   * Warm call: hear both people, never speak, never greet, no tools.
+   * modelAudioMuted starts true and stays the reason audio is dropped.
+   */
+  listenOnly?: boolean;
   businessId: string;
   /**
    * Connected mailbox emails for this call. The send_follow_up_email
@@ -877,7 +893,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   // SPOKEN-NUMBER FIREWALL state. `modelAudioMuted` is permanent for the rest
   // of the call (machine legs); `suppressTurnAudio` drops the remainder of the
   // CURRENT model turn after a violation and resets at turnComplete.
-  let modelAudioMuted = false;
+  let modelAudioMuted = opts.listenOnly === true;
   let suppressTurnAudio = false;
   let guardCuesSent = 0;
   // Set once a warm transfer succeeds so we detach the AI exactly once (a
@@ -1212,7 +1228,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
           emitDiag("voice_bridge_voicemail_resolution_speaking", {});
           return;
         }
-        if (state === "live") {
+        if (state === "live" && !opts.listenOnly) {
           voicemailDeterministicPendingAtMs = 0;
           modelAudioMuted = false;
           iosScreening = true;
@@ -1501,6 +1517,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   };
 
   const sendGreetingCue = (): void => {
+    if (opts.listenOnly) return;
     if (diag.greetingTriggered) return;
     // A gated session greets a recording if it greets now. The opener is armed
     // by sendPostAcceptCue once the accept digit is in.
@@ -1870,7 +1887,11 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   // Hoisted so the spoken-number guard learns every number the instruction
   // legitimately carries (the vault profile phone, flow-context numbers, the
   // voicemail script's callback number) before the model can speak one.
-  const systemInstructionText = intake
+  if (opts.listenOnly) declarations.length = 0;
+
+  const systemInstructionText = opts.listenOnly
+    ? WARM_CALL_LISTEN_INSTRUCTION
+    : intake
     ? intakeSystemInstruction(
         opts.businessName,
         intake.persona,
@@ -2805,7 +2826,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         continue;
       }
 
-      if (name === "end_call" && opts.hangup) {
+      if (name === "end_call" && opts.hangup && !opts.listenOnly) {
         // The platform still owes this mailbox the scripted voicemail: refuse
         // to end the leg. On 2026-08-29 the model's end_call killed the call
         // 9 seconds after its own machine verdict, so no deterministic

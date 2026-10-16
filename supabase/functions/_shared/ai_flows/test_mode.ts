@@ -213,6 +213,13 @@ export function simulateTestAction(
     case "await_approval":
       // Auto-approve so the flow keeps playing; the result says so.
       return { simulated: "approval_gate", decision: "auto_approved_test", prompt: action.prompt };
+    case "warm_call": {
+      // No offer and no dial. The booking text still plays (continue = yes).
+      scope.vars[action.saveAs] = "no_reply";
+      scope.vars[`${action.saveAs}_continue`] = "yes";
+      scope.vars[action.marker] = "1";
+      return { simulated: "warm_call", saved: { [action.saveAs]: "no_reply" } };
+    }
     case "route_to_team": {
       // No offer goes out; the claim sentinel stays "none" so claim-gated
       // later steps show their real (skipped) behavior.

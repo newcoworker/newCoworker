@@ -1,0 +1,574 @@
+/**
+ * Warm call: offer the owner a live bridge to a new lead.
+ *
+ * A `warm_call` step texts the owner "Reply 1 and I'll call you, then
+ * connect {first}", parks on the same `routing.offered` claim match as
+ * `route_to_team`, and on "1" dials the owner from the business number.
+ * Once the owner answers, the lead is dialed with that same caller ID and
+ * the two legs are joined with /actions/bridge. A timeout continues the
+ * flow (the booking text still goes out). The AI listens muted: no tools,
+ * no greeting, no recording, no consent line, no calling-hours window.
+ *
+ * Pure. The worker, the originate function, and call-end all call these
+ * helpers so the wording and the hangup decisions cannot drift.
+ */
+
+import { NO_EM_DASH_PROMPT_LINE } from "../sms_prompt_lines.ts";
+
+/** Minutes the owner has to reply "1" when the step omits responseMinutes. */
+export const WARM_CALL_DEFAULT_RESPONSE_MINUTES = 5;
+
+/** Outcome var when the step omits saveAs. */
+export const WARM_CALL_DEFAULT_SAVE_AS = "warm_call_outcome";
+
+/** How long the run parks while the two legs are in flight (ms). */
+export const WARM_CALL_PARK_MS = 45 * 60_000;
+
+/** Ring the owner this long before treating the leg as no-answer. */
+const WARM_CALL_OWNER_RING_SECS = 30;
+
+/**
+ * Ring the lead long enough for a carrier mailbox to pick up. A pure
+ * ring-out (no mailbox) is the rare case; the common "didn't answer" is
+ * the mailbox answering, which we bridge so the owner can speak.
+ */
+const WARM_CALL_LEAD_RING_SECS = 45;
+
+const WARM_CALL_OUTCOMES = [
+  "no_phone",
+  "no_reply",
+  "declined",
+  "owner_no_answer",
+  "connected",
+  "lead_no_answer",
+  "failed",
+  "tier_blocked"
+] as const;
+
+export type WarmCallOutcome = (typeof WARM_CALL_OUTCOMES)[number];
+
+/** Outcomes after which the flow's booking text should still go out. */
+const CONTINUES = new Set<WarmCallOutcome>([
+  "no_phone",
+  "no_reply",
+  "declined",
+  "owner_no_answer",
+  "failed",
+  "tier_blocked"
+]);
+
+/** Companion var a later step gates on: "yes" means send the booking text. */
+export function warmCallContinueVar(saveAs: string): string {
+  return `${saveAs}_continue`;
+}
+
+export function warmCallContinues(outcome: WarmCallOutcome): "yes" | "no" {
+  return CONTINUES.has(outcome) ? "yes" : "no";
+}
+
+const PLACEHOLDER_NAMES = new Set(["", "none", "unknown", "there", "n/a", "na", "n.a."]);
+
+/** First token of a person name, or "" when it is missing or a stand-in. */
+export function warmCallFirstName(raw: string | null | undefined): string {
+  const token = (raw ?? "").trim().split(/\s+/)[0] || "";
+  const cleaned = token.replace(/[^A-Za-z'.-]/g, "");
+  if (PLACEHOLDER_NAMES.has(cleaned.toLowerCase())) return "";
+  return cleaned;
+}
+
+/** Outcome var plus the companion a later booking text gates on. */
+export function warmCallProducedVars(saveAs: string | undefined): [string, string] {
+  const name = (saveAs ?? "").trim() || WARM_CALL_DEFAULT_SAVE_AS;
+  return [name, warmCallContinueVar(name)];
+}
+
+/**
+ * The offer SMS body, without the `[AiFlow]` prefix the owner-send path
+ * adds. `{first}` is the lead's first name.
+ */
+export function warmCallOfferBody(leadFirst: string): string {
+  const who = leadFirst.trim() || "this lead";
+  return `Reply 1 and I'll call you, then connect ${who}.`;
+}
+
+/**
+ * The text the lead gets when they did not pick up, written as the owner
+ * and sent from the business number. The booking sentence is omitted when
+ * there is no page, rather than inventing a URL.
+ */
+export function warmCallFollowUpBody(args: {
+  leadFirst: string;
+  ownerFirst: string;
+  businessName: string;
+  bookingUrl: string;
+}): string {
+  const owner = args.ownerFirst.trim() || "me";
+  const business = args.businessName.trim() || "our team";
+  const hello = args.leadFirst.trim()
+    ? `Hey ${args.leadFirst.trim()}, it's ${owner} from ${business}, just tried you.`
+    : `Hey, it's ${owner} from ${business}, just tried you.`;
+  const url = args.bookingUrl.trim();
+  if (!url) return hello;
+  return `${hello} Grab a time here: ${url}`;
+}
+
+/** Enabled booking page → absolute /book URL. Anything else is "". */
+export function warmCallBookingUrl(
+  origin: string | null | undefined,
+  page: { enabled?: boolean | null; slug?: string | null; token?: string | null } | null
+): string {
+  if (!page || page.enabled !== true) return "";
+  const key = (page.slug ?? "").trim() || (page.token ?? "").trim();
+  const site = (origin ?? "").trim().replace(/\/$/, "");
+  if (!key || !site) return "";
+  return `${site}/book/${key}`;
+}
+
+/**
+ * System instruction for the muted Gemini session. The model hears both
+ * legs and its audio is dropped (`modelAudioMuted`); this line is why it
+ * does not try to talk, greet, or hang up.
+ */
+const WARM_CALL_LISTEN_INSTRUCTION =
+  "You are listening to a phone call between the business owner and a lead. " +
+  "Stay completely silent. Do not speak. Do not greet anyone. Do not end the call. " +
+  NO_EM_DASH_PROMPT_LINE;
+
+type WarmCallRole = "owner" | "lead";
+
+export type WarmCallSession = {
+  role: WarmCallRole;
+  /** Owner leg call_control_id. Set on both sessions so the lead leg can bridge back. */
+  owner_leg_id: string;
+  lead_e164: string;
+  lead_first: string;
+  owner_first: string;
+  owner_e164: string;
+  business_name: string;
+  booking_url: string;
+  follow_up_body: string;
+  listen_only: true;
+  flow_run: {
+    run_id: string;
+    save_as: string;
+    marker: string;
+    step_index: number;
+  };
+};
+
+/** What call-end should do when a warm-call leg hangs up. */
+type WarmCallHangupDecision = {
+  /** Null when this hangup must not resume (the other leg owns the outcome). */
+  resume: WarmCallOutcome | null;
+  sendFollowUp: boolean;
+  /** Hang the owner leg up. Only the lead's ring-out does this. */
+  hangupOwner: boolean;
+};
+
+/**
+ * Hangup policy.
+ *
+ * - Owner never answered: the flow continues, no follow-up (the booking
+ *   step still runs).
+ * - Owner answered but hung up before a bridge, and the lead leg is still
+ *   the one that will report: do nothing here.
+ * - Lead rang out: text the follow-up, hang the owner up, continue.
+ * - Bridged call ended: a machine (the owner left the voicemail live) gets
+ *   the follow-up; a person does not.
+ */
+export function decideWarmCallHangup(input: {
+  role: WarmCallRole;
+  answered: boolean;
+  machine: boolean;
+  bridged: boolean;
+  /** True when this hangup is the owner leg and a lead leg was already dialed. */
+  leadDialed: boolean;
+}): WarmCallHangupDecision {
+  if (input.role === "owner" && !input.answered) {
+    return { resume: "owner_no_answer", sendFollowUp: false, hangupOwner: false };
+  }
+  if (input.role === "owner" && !input.bridged) {
+    // Lead leg is outstanding, or it already resumed the run. Either way
+    // this hangup must not overwrite a lead outcome.
+    if (input.leadDialed) {
+      return { resume: null, sendFollowUp: false, hangupOwner: false };
+    }
+    return { resume: "owner_no_answer", sendFollowUp: false, hangupOwner: false };
+  }
+  if (!input.answered) {
+    return { resume: "lead_no_answer", sendFollowUp: true, hangupOwner: true };
+  }
+  if (input.machine) {
+    return { resume: "lead_no_answer", sendFollowUp: true, hangupOwner: false };
+  }
+  return { resume: "connected", sendFollowUp: false, hangupOwner: false };
+}
+
+/**
+ * A machine verdict on the LEAD leg must not hang that leg up: the owner
+ * is being bridged into the mailbox so they can leave the message live.
+ * Every other AMD consumer keeps today's hang-up.
+ */
+export function warmCallKeepsMachineLeg(role: WarmCallRole | null): boolean {
+  return role === "lead";
+}
+
+/** What to do when the owner leg is answered. */
+type WarmCallOwnerAnswer = {
+  startListenStream: true;
+  streamTrack: "both_tracks";
+  dialLead: true;
+};
+
+export function warmCallOnOwnerAnswer(): WarmCallOwnerAnswer {
+  return { startListenStream: true, streamTrack: "both_tracks", dialLead: true };
+}
+
+/** Bridge on any lead answer, person or mailbox. Never transfer. */
+export function warmCallOnLeadAnswer(): { action: "bridge"; endpoint: "/actions/bridge" } {
+  return { action: "bridge", endpoint: "/actions/bridge" };
+}
+
+export function warmCallMarker(stepId: string): string {
+  return `__warm_${stepId}`;
+}
+
+/** Last inbound events the warm-call step consumes instead of re-offering. */
+function warmCallParkEvent(
+  lastEvent: string | undefined
+): "claim" | "timeout" | "decline" | "offer" {
+  if (lastEvent === "claim") return "claim";
+  if (lastEvent === "timeout") return "timeout";
+  if (lastEvent === "reject" || lastEvent === "unclaim") return "decline";
+  return "offer";
+}
+
+/**
+ * What the worker does when it enters a warm_call step. Marker means the
+ * step already finished (set only on a terminal outcome, never on the
+ * offer park, or a re-entry would skip the claim).
+ */
+type WarmCallStepDecision =
+  | { kind: "done" }
+  | { kind: "finish"; outcome: WarmCallOutcome }
+  | {
+      kind: "offer";
+      ownerE164: string;
+      body: string;
+      responseMinutes: number;
+      respondByMs: number;
+    }
+  | { kind: "dial" };
+
+export function decideWarmCallStep(input: {
+  markerSet: boolean;
+  lastEvent: string | undefined;
+  leadPhone: string;
+  tierAllowed: boolean;
+  ownerE164: string;
+  responseMinutes: number;
+  offerBody: string;
+}): WarmCallStepDecision {
+  if (input.markerSet) return { kind: "done" };
+  const event = warmCallParkEvent(input.lastEvent);
+  if (event === "timeout") return { kind: "finish", outcome: "no_reply" };
+  if (event === "decline") return { kind: "finish", outcome: "declined" };
+  const leadPhone = input.leadPhone.trim();
+  const ownerE164 = input.ownerE164.trim();
+  if (event === "claim") {
+    if (!leadPhone) return { kind: "finish", outcome: "no_phone" };
+    if (!ownerE164) return { kind: "finish", outcome: "failed" };
+    return { kind: "dial" };
+  }
+  if (!leadPhone) return { kind: "finish", outcome: "no_phone" };
+  if (!input.tierAllowed) return { kind: "finish", outcome: "tier_blocked" };
+  if (!ownerE164) return { kind: "finish", outcome: "failed" };
+  const minutes = Math.min(1440, Math.max(1, Math.round(input.responseMinutes)));
+  return {
+    kind: "offer",
+    ownerE164,
+    body: input.offerBody.trim() || warmCallOfferBody(""),
+    responseMinutes: minutes,
+    respondByMs: minutes * 60_000
+  };
+}
+
+/** Routing stamps for the owner offer. Never sets owner_direct (that makes "1" an ack). */
+export function warmCallOfferRouting(ownerE164: string): {
+  offered: string;
+  offered_name: string;
+  first_to_claim: false;
+  warm_call: true;
+} {
+  return {
+    offered: ownerE164,
+    offered_name: "Owner",
+    first_to_claim: false,
+    warm_call: true
+  };
+}
+
+export type WarmCallDialRequest = {
+  ownerE164: string;
+  leadE164: string;
+  leadFirst: string;
+  ownerFirst: string;
+  businessName: string;
+  bookingUrl: string;
+  followUpBody: string;
+  runId: string;
+  saveAs: string;
+  marker: string;
+  stepIndex: number;
+};
+
+function optString(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+/** Originate payload for the owner leg. Null when a required field is missing. */
+export function parseWarmCallDialRequest(raw: unknown): WarmCallDialRequest | null {
+  if (!raw || typeof raw !== "object") return null;
+  const o = raw as Record<string, unknown>;
+  const ownerE164 = optString(o.ownerE164).trim();
+  const leadE164 = optString(o.leadE164).trim();
+  const runId = optString(o.runId).trim();
+  if (!ownerE164 || !leadE164 || !runId) return null;
+  const stepIndex = o.stepIndex;
+  if (typeof stepIndex !== "number" || !Number.isFinite(stepIndex) || stepIndex < 0) return null;
+  const saveAs = optString(o.saveAs).trim() || WARM_CALL_DEFAULT_SAVE_AS;
+  const marker = optString(o.marker).trim() || warmCallMarker("step");
+  return {
+    ownerE164,
+    leadE164,
+    leadFirst: optString(o.leadFirst),
+    ownerFirst: optString(o.ownerFirst),
+    businessName: optString(o.businessName),
+    bookingUrl: optString(o.bookingUrl),
+    followUpBody: optString(o.followUpBody),
+    runId,
+    saveAs,
+    marker,
+    stepIndex
+  };
+}
+
+const WARM_CALL_STRING_KEYS = [
+  "owner_leg_id",
+  "lead_e164",
+  "lead_first",
+  "owner_first",
+  "owner_e164",
+  "business_name",
+  "booking_url",
+  "follow_up_body"
+] as const;
+
+/** Read a warm_call session off voice_handoff_sessions.context. */
+export function readWarmCallSession(context: unknown): WarmCallSession | null {
+  if (!context || typeof context !== "object") return null;
+  const raw = (context as { warm_call?: unknown }).warm_call;
+  if (!raw || typeof raw !== "object") return null;
+  const w = raw as Record<string, unknown>;
+  if (w.role !== "owner" && w.role !== "lead") return null;
+  const strings: Record<string, string> = {};
+  for (const key of WARM_CALL_STRING_KEYS) {
+    const value = w[key];
+    if (typeof value !== "string") return null;
+    strings[key] = value;
+  }
+  if (!strings.owner_leg_id) return null;
+  const flow = w.flow_run;
+  if (!flow || typeof flow !== "object") return null;
+  const fr = flow as Record<string, unknown>;
+  const runId = optString(fr.run_id).trim();
+  if (!runId) return null;
+  const stepIndex = fr.step_index;
+  return {
+    role: w.role,
+    owner_leg_id: strings.owner_leg_id,
+    lead_e164: strings.lead_e164,
+    lead_first: strings.lead_first,
+    owner_first: strings.owner_first,
+    owner_e164: strings.owner_e164,
+    business_name: strings.business_name,
+    booking_url: strings.booking_url,
+    follow_up_body: strings.follow_up_body,
+    listen_only: true,
+    flow_run: {
+      run_id: runId,
+      save_as: optString(fr.save_as).trim() || WARM_CALL_DEFAULT_SAVE_AS,
+      marker: optString(fr.marker).trim() || warmCallMarker("step"),
+      step_index: typeof stepIndex === "number" && Number.isFinite(stepIndex) ? stepIndex : 0
+    }
+  };
+}
+
+export function warmCallOwnerContext(session: WarmCallSession): Record<string, unknown> {
+  return { outbound: true, listen_only: true, warm_call: { ...session, listen_only: true } };
+}
+
+export function warmCallLegFlags(context: unknown): {
+  leadDialed: boolean;
+  bridged: boolean;
+  machine: boolean;
+} {
+  if (!context || typeof context !== "object") {
+    return { leadDialed: false, bridged: false, machine: false };
+  }
+  const c = context as Record<string, unknown>;
+  return {
+    leadDialed: c.lead_dialed === true,
+    bridged: c.bridged === true,
+    machine: c.machine_detected === true
+  };
+}
+
+/**
+ * AMD on the lead leg. Never a hang-up: the owner is being bridged into
+ * the mailbox. Screening clears a provisional machine stamp (a person is
+ * deciding). A beep or a machine verdict stamps and leaves the leg up.
+ */
+export function warmCallLeadAmd(input: {
+  screening: boolean;
+  greeting: "machine_resolved" | "screening_person" | "noted" | null;
+  verdict: "machine" | "human" | "not_sure" | "unknown" | null;
+}): "stamp" | "clear" | "ignore" {
+  if (input.screening || input.greeting === "screening_person") return "clear";
+  if (input.greeting === "machine_resolved" || input.verdict === "machine") return "stamp";
+  return "ignore";
+}
+
+/** Owner leg: ring, no machine detection, no consent, no recording. */
+export function warmCallOwnerDial(): { timeoutSecs: number; answeringMachineDetection: null } {
+  return { timeoutSecs: WARM_CALL_OWNER_RING_SECS, answeringMachineDetection: null };
+}
+
+/** Lead leg: long enough for a mailbox, AMD on so the follow-up knows. */
+export function warmCallLeadDial(): {
+  timeoutSecs: number;
+  answeringMachineDetection: "premium_ios_call_screening_detection";
+} {
+  return {
+    timeoutSecs: WARM_CALL_LEAD_RING_SECS,
+    answeringMachineDetection: "premium_ios_call_screening_detection"
+  };
+}
+
+export function warmCallFollowUpIdempotencyKey(runId: string): string {
+  const safe = runId.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 200);
+  return `warm-followup-${safe || "run"}`;
+}
+
+export function warmCallSummaryIdempotencyKey(transcriptId: string): string {
+  const safe = transcriptId.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 200);
+  return `warm-summary-${safe || "call"}`;
+}
+
+/**
+ * Two people on the line, not an assistant and a caller. The mixed audio
+ * may label both speakers as Caller.
+ */
+export const WARM_CALL_SUMMARY_INSTRUCTION =
+  "You summarize one phone call between a business owner and a lead. " +
+  "Neither person is an AI assistant.\n\n" +
+  'Return STRICT JSON: {"summary": string, "sentiment": "positive"|"neutral"|"negative"|"mixed"}.\n\n' +
+  "summary: 1-3 plain sentences a busy owner can skim: who the lead is (if stated), " +
+  "what they wanted, what was agreed, and any follow-up still owed. " +
+  "The transcript may label both people as Caller, because both voices share one line. " +
+  "Do not call either of them an assistant. No preamble, no speculation beyond the transcript.\n\n" +
+  NO_EM_DASH_PROMPT_LINE;
+
+export function warmCallSummaryNote(summary: string, leadFirst: string): string {
+  const body = summary.trim();
+  if (!body) return "";
+  const who = leadFirst.trim();
+  return who ? `Warm call with ${who}. ${body}` : `Warm call. ${body}`;
+}
+
+export function warmCallOwnerSummaryText(summary: string): string {
+  return summary.trim();
+}
+
+// deno-lint-ignore no-explicit-any
+type AnyClient = any;
+
+/**
+ * Resume a run parked on the warm call (status awaiting_call). First writer
+ * wins. Writes the outcome and the continue companion, not the place_ai_call
+ * transferred/answered/no_answer tokens.
+ */
+export async function resumeWarmCallRun(
+  supabase: AnyClient,
+  link: WarmCallSession["flow_run"] | null | undefined,
+  outcome: WarmCallOutcome
+): Promise<boolean> {
+  const runId = typeof link?.run_id === "string" ? link.run_id.trim() : "";
+  if (!runId) return false;
+  const saveAs = link?.save_as?.trim() || WARM_CALL_DEFAULT_SAVE_AS;
+  const marker = link?.marker?.trim() || warmCallMarker("step");
+  try {
+    const { data, error } = await supabase
+      .from("ai_flow_runs")
+      .select("id, status, context, revision")
+      .eq("id", runId)
+      .maybeSingle();
+    if (error || !data) {
+      if (error) console.error("warm_call: run lookup", error);
+      return false;
+    }
+    const run = data as {
+      id: string;
+      status: string;
+      context: Record<string, unknown> | null;
+      revision: number;
+    };
+    if (run.status !== "awaiting_call") return false;
+    const waiting = (run.context?.waiting_call ?? {}) as { step_index?: unknown };
+    if (
+      typeof link?.step_index === "number" &&
+      typeof waiting.step_index === "number" &&
+      waiting.step_index !== link.step_index
+    ) {
+      return false;
+    }
+    const prevVars =
+      run.context?.vars && typeof run.context.vars === "object"
+        ? (run.context.vars as Record<string, unknown>)
+        : {};
+    const nextContext = {
+      ...(run.context ?? {}),
+      vars: {
+        ...prevVars,
+        [saveAs]: outcome,
+        [warmCallContinueVar(saveAs)]: warmCallContinues(outcome),
+        [marker]: "1"
+      },
+      waiting_call: {
+        ...((run.context?.waiting_call as Record<string, unknown>) ?? {}),
+        result: outcome
+      }
+    };
+    const { data: updated, error: updErr } = await supabase
+      .from("ai_flow_runs")
+      .update({
+        status: "queued",
+        respond_by_at: null,
+        claimed_at: null,
+        context: nextContext,
+        updated_at: new Date().toISOString()
+      })
+      .eq("id", run.id)
+      .eq("revision", run.revision)
+      .eq("status", "awaiting_call")
+      .select("id");
+    if (updErr) {
+      console.error("warm_call: run resume", updErr);
+      return false;
+    }
+    return ((updated ?? []) as unknown[]).length > 0;
+  } catch (e) {
+    console.error("warm_call: resume threw", e);
+    return false;
+  }
+}

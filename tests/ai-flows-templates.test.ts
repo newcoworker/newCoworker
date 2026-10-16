@@ -39,11 +39,12 @@ describe("metaLeadFollowUpTemplate", () => {
     expect(tpl.name.length).toBeGreaterThan(0);
   });
 
-  it("extracts the lead, files it, texts back, and briefs the owner, in that order", () => {
+  it("extracts the lead, files it, offers a warm call, texts back, and briefs the owner, in that order", () => {
     const def = metaLeadFollowUpTemplate().definition;
     expect(def.steps.map((s) => s.type)).toEqual([
       "extract_text",
       "upsert_customer",
+      "warm_call",
       "send_sms",
       "notify_owner"
     ]);
