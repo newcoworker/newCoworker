@@ -15,7 +15,9 @@
  * has never been set in this project, so from the day this shipped its only
  * output was rows nobody reads, while it advertised itself (and is documented
  * in docs/VOICE-ROLLOUT.md) as paging on a dead bridge. A stale bridge means
- * that tenant's inbound calls are failing right now.
+ * that tenant's inbound calls are forwarded, or sent to voicemail when no
+ * forward number is set. After two consecutive stale checks the cron may
+ * start a stopped Hostinger VM or restart the bridge container.
  *
  * Email is throttled to one per VOICE_HEALTH_ALERT_THROTTLE_MINUTES (default
  * 60). This sweep runs every 5 minutes and re-detects the same stale bridge
@@ -26,7 +28,7 @@
 import { serve } from "https://deno.land/std@0.208.0/http/server.ts";
 import { createClient } from "npm:@supabase/supabase-js@2.45.0";
 import { assertCronAuth } from "../_shared/cron_auth.ts";
-import { telemetryRecord } from "../_shared/telemetry.ts";
+import { telemetryRecord, telemetryRecordOrThrow } from "../_shared/telemetry.ts";
 import { systemLog } from "../_shared/system_log.ts";
 import {
   resolveAdminAlertConfig,
@@ -36,14 +38,28 @@ import {
 import {
   DEFAULT_BRIDGE_STALE_SECONDS,
   DEFAULT_SETTLEMENT_STUCK_SECONDS,
+  attachVmPowerToStaleBridges,
   computeStaleBridges,
   computeStuckSettlements,
   formatAlertEmailBody,
   formatAlertSummary,
+  formatStaleBridgeLogMessage,
   parsePositiveInt,
   postWebhook,
   type AlertPayload
 } from "../_shared/voice_bridge_health.ts";
+import {
+  postHostingerVmAction,
+  readHostingerVm,
+  type HostingerVmRead
+} from "../_shared/hostinger_vm_state.ts";
+import {
+  RECOVERY_ATTEMPT_WINDOW_MS,
+  VOICE_BRIDGE_AUTO_RECOVER_EVENT,
+  requestBridgeContainerRestart,
+  runStaleBridgeRecoveries,
+  type RecoveryRunResult
+} from "../_shared/voice_bridge_recover.ts";
 
 serve(async (req: Request) => {
   if (req.method !== "POST") {
@@ -146,19 +162,181 @@ serve(async (req: Request) => {
     summary: formatAlertSummary(alert)
   });
 
+  // Name a powered-off VM in the alert, then maybe recover. Recovery reads
+  // prior voice_bridge_stale rows, so it runs BEFORE this sweep writes its
+  // own row (that row is the next check's "prior", not this check's).
+  let bridgesForAlert = staleBridges;
+  let recoveryResults: RecoveryRunResult[] = [];
+  if (staleBridges.length > 0) {
+    const vmByBusiness = new Map<string, string | null>();
+    const { data: bizRows, error: bizErr } = await supabase
+      .from("businesses")
+      .select("id, hostinger_vps_id")
+      .in(
+        "id",
+        staleBridges.map((b) => b.business_id)
+      );
+    if (bizErr) {
+      console.error("businesses hostinger id select failed", bizErr);
+    } else {
+      for (const row of (bizRows ?? []) as Array<{
+        id: string;
+        hostinger_vps_id: string | null;
+      }>) {
+        vmByBusiness.set(row.id, row.hostinger_vps_id);
+      }
+    }
+
+    const hostingerToken = Deno.env.get("HOSTINGER_API_TOKEN") ?? "";
+    const hostingerBase = Deno.env.get("HOSTINGER_API_BASE_URL")?.trim() || undefined;
+    const vmReads = new Map<string, HostingerVmRead>();
+    bridgesForAlert = await attachVmPowerToStaleBridges({
+      bridges: staleBridges,
+      hostingerVmIdByBusiness: vmByBusiness,
+      lookup: async (vmId) => {
+        const read = await readHostingerVm({
+          token: hostingerToken,
+          vmId,
+          baseUrl: hostingerBase,
+          fetchImpl: (url, init) => fetch(url, init)
+        });
+        vmReads.set(vmId, read);
+        return read.power;
+      }
+    });
+    alert.stale_bridges = bridgesForAlert;
+
+    const platformBase =
+      Deno.env.get("AIFLOW_PLATFORM_URL") ?? Deno.env.get("APP_BASE_URL") ?? "";
+    const cronBearer = Deno.env.get("INTERNAL_CRON_SECRET") ?? "";
+    try {
+      recoveryResults = await runStaleBridgeRecoveries({
+        bridges: bridgesForAlert.map((bridge) => {
+          const vmId = (vmByBusiness.get(bridge.business_id) ?? "").trim() || null;
+          return {
+            businessId: bridge.business_id,
+            vmId,
+            vmState: vmId ? (vmReads.get(vmId)?.state ?? null) : null
+          };
+        }),
+        nowMs,
+        loadPriorStaleAts: async (businessId) => {
+          const { data, error } = await supabase
+            .from("system_logs")
+            .select("created_at")
+            .eq("business_id", businessId)
+            .eq("event", "voice_bridge_stale")
+            .order("created_at", { ascending: false })
+            .limit(8);
+          if (error) {
+            console.error("voice_bridge_stale history failed", businessId, error);
+            return null;
+          }
+          return ((data ?? []) as Array<{ created_at?: string }>)
+            .map((row) => row.created_at ?? "")
+            .filter((value) => value.length > 0);
+        },
+        loadAttemptAts: async (businessId) => {
+          const since = new Date(nowMs - RECOVERY_ATTEMPT_WINDOW_MS).toISOString();
+          // Filter this tenant in the query, before the limit. A fleet-wide
+          // newest-500 window drops this tenant's cooldown rows when other
+          // businesses fill it, and the cap then does not apply.
+          const { data, error } = await supabase
+            .from("telemetry_events")
+            .select("created_at")
+            .eq("event_type", VOICE_BRIDGE_AUTO_RECOVER_EVENT)
+            .eq("payload->>business_id", businessId)
+            .gte("created_at", since)
+            .order("created_at", { ascending: false })
+            .limit(500);
+          if (error) {
+            console.error("voice_bridge_auto_recover history failed", businessId, error);
+            return null;
+          }
+          return ((data ?? []) as Array<{ created_at?: string }>)
+            .map((row) => row.created_at ?? "")
+            .filter((value) => value.length > 0);
+        },
+        restartContainer: (businessId, vmId) =>
+          requestBridgeContainerRestart({
+            businessId,
+            vmId,
+            platformBaseUrl: platformBase,
+            bearer: cronBearer,
+            fetchImpl: (url, init) => fetch(url, init)
+          }),
+        postVmAction: (vmId, action) =>
+          postHostingerVmAction({
+            token: hostingerToken,
+            vmId,
+            action,
+            baseUrl: hostingerBase,
+            fetchImpl: (url, init) => fetch(url, init)
+          }),
+        recordAttempt: async (row) => {
+          // Must throw. telemetryRecord logs and returns, which would drop
+          // the cooldown row and let the next check act again.
+          await telemetryRecordOrThrow(supabase, VOICE_BRIDGE_AUTO_RECOVER_EVENT, {
+            business_id: row.businessId,
+            vm_id: row.vmId,
+            performed: row.performed,
+            ok: row.ok,
+            detail: row.detail
+          });
+        },
+        logAttempt: async (row) => {
+          await systemLog(supabase, {
+            businessId: row.businessId,
+            source: "voice",
+            level: row.ok ? "info" : "warn",
+            event: VOICE_BRIDGE_AUTO_RECOVER_EVENT,
+            message: row.message,
+            payload: {
+              vm_id: row.vmId,
+              performed: row.performed,
+              ok: row.ok,
+              detail: row.detail
+            }
+          });
+        },
+        notifyOwner: async (message) => {
+          const config = resolveAdminAlertConfig((name) => Deno.env.get(name));
+          if (!config) {
+            console.error("voice-bridge auto-recover: no alert email configured");
+            await telemetryRecord(supabase, "voice_bridge_auto_recover_email_unconfigured", {
+              subject: message.subject
+            });
+            return;
+          }
+          const sent = await sendAdminAlertEmail((url, init) => fetch(url, init), config, message);
+          if (sent !== "sent") {
+            await telemetryRecord(supabase, "voice_bridge_auto_recover_email_failed", {
+              subject: message.subject,
+              result: sent
+            });
+          }
+        }
+      });
+    } catch (err) {
+      console.error("voice-bridge auto-recover failed", err);
+    }
+  }
+
   // Per-tenant rows so a dead bridge shows up on that client's admin page,
   // not just in the fleet-wide webhook. Re-emitted each 5-min sweep while the
-  // condition persists; retention prunes the history.
-  for (const bridge of staleBridges) {
+  // condition persists; retention prunes the history. Written after recovery
+  // so this run is not counted as one of its own prior checks.
+  for (const bridge of bridgesForAlert) {
     await systemLog(supabase, {
       businessId: bridge.business_id,
       source: "voice",
       level: "error",
       event: "voice_bridge_stale",
-      message: `Voice bridge heartbeat stale (last: ${bridge.bridge_last_heartbeat_at ?? "never"}), inbound calls will fail`,
+      message: formatStaleBridgeLogMessage(bridge),
       payload: {
         last_heartbeat_at: bridge.bridge_last_heartbeat_at,
-        threshold_seconds: bridgeStaleSeconds
+        threshold_seconds: bridgeStaleSeconds,
+        vm_power: bridge.vm_power ?? "unknown"
       }
     });
   }
@@ -267,6 +445,12 @@ serve(async (req: Request) => {
       ok: true,
       stale_bridges: staleBridges.length,
       stuck_settlements: stuckSettlements.length,
+      recoveries: recoveryResults.map((r) => ({
+        business_id: r.businessId,
+        action: r.action,
+        performed: r.performed,
+        ok: r.ok
+      })),
       email: emailResult,
       webhook: webhookResponse,
       summary: formatAlertSummary(alert)

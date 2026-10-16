@@ -22,6 +22,8 @@ services:
       - "127.0.0.1:${VOICE_BRIDGE_PUBLISH_PORT:-8090}:8090"
     env_file:
       - .env
+    # Come back after a reboot once systemd starts Docker. A stopped
+    # Hostinger VM is separate: the voice-health cron starts it.
     restart: unless-stopped
     networks:
       - default

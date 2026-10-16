@@ -22,7 +22,7 @@ import {
   DEFAULT_HOSTINGER_BASE_URL
 } from "@/lib/hostinger/client";
 
-const VOICE_BRIDGE_RESTART_CMD =
+export const VOICE_BRIDGE_RESTART_CMD =
   "cd /opt/voice-bridge && (docker compose restart voice-bridge || docker compose up -d voice-bridge)";
 
 export type VoiceBridgeHeartbeatResult = {
