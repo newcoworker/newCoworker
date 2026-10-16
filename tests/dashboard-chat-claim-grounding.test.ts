@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { groundUncommittedClaims, toolTurnFact } from "@/lib/dashboard-chat/claim-grounding";
+import {
+  groundUncommittedClaims,
+  phoneCandidates,
+  recipientPhoneFromToolCall,
+  replyMightNameATestNumber,
+  toolTurnFact
+} from "@/lib/dashboard-chat/claim-grounding";
 
 const DID = "+14808061313";
 
@@ -104,5 +110,114 @@ describe("groundUncommittedClaims", () => {
       facts: [{ name: "set_flow_enabled", ok: true, applied: false, staged: false }]
     });
     expect(text).not.toContain("Correction:");
+  });
+
+  it("does not treat a client preview, a To: line, or a text reminder as a test call", () => {
+    const preview = ground(
+      "Here is the preview of the text messages I would send.\n\n**To:** +19709480263\n\nQuick confirmation for today's coaching call"
+    );
+    expect(preview).not.toContain("Correction:");
+    expect(
+      ground("Would you like me to send this text to Patrick at +16467876436?")
+    ).not.toContain("Correction:");
+    expect(
+      ground("I can send a quick text reminder to his phone (+1 813-695-9464).")
+    ).not.toContain("Correction:");
+  });
+
+  it("does not flag this turn's recipient, a stored contact, a quoted preview, or a To: number", () => {
+    expect(
+      ground("To test the coworker, call +1 970-948-0263.", {
+        recipientPhones: ["+19709480263"]
+      })
+    ).not.toContain("Correction:");
+    expect(
+      ground("To test the coworker, call +1 646-787-6436.", {
+        knownContactPhones: ["+16467876436"]
+      })
+    ).not.toContain("Correction:");
+    expect(
+      ground('To test the coworker, call the draft number: "text Pat at +1 646-787-6436".')
+    ).not.toContain("Correction:");
+    expect(
+      ground("To test the coworker, the preview is below.\n> call +1 612-555-0100")
+    ).not.toContain("Correction:");
+    expect(
+      ground("To test the coworker, call the line in this preview To: +1 612-555-0100.")
+    ).not.toContain("Correction:");
+  });
+
+  it("still corrects an owner-directed test call to the wrong number, and names each correction", () => {
+    const kinds: string[] = [];
+    const text = ground("To test the coworker, call my cell +1 612-555-0100.", {
+      onCorrection: (kind) => kinds.push(kind)
+    });
+    expect(text).toContain(`Correction: to test the coworker, call ${DID}.`);
+    expect(text).toContain("Do not use +1 612-555-0100");
+    expect(kinds).toEqual(["test_number"]);
+    expect(ground("To test Quinn, call +14808061313.")).not.toContain("Correction:");
+    expect(ground("Try it out, dial +1 612-555-0100.")).toContain("Do not use +1 612-555-0100");
+    expect(ground("Hear Quinn: call +1 612-555-0100.")).toContain(DID);
+    expect(ground("Ring (218) 770-2372 to test Quinn.")).not.toContain("Correction:");
+  });
+
+  it("reports a kind for every correction it appends", () => {
+    const kinds: string[] = [];
+    ground(
+      "I updated the automation wording. I staged the SMS. I saved it to memory. Open in AiFlows builder. I cannot toggle workflows from this chat.",
+      { onCorrection: (kind) => kinds.push(kind) }
+    );
+    expect(kinds).toEqual([
+      "automation_write",
+      "automation_stage",
+      "knowledge_write",
+      "draft_create",
+      "flow_toggle"
+    ]);
+  });
+});
+
+describe("phoneCandidates", () => {
+  it("returns each phone in order, and nothing when there is none", () => {
+    expect(phoneCandidates("Call +1 (612) 555-0100 or 813-695-9464.")).toEqual([
+      "+1 (612) 555-0100",
+      "813-695-9464"
+    ]);
+    expect(phoneCandidates("no number here")).toEqual([]);
+  });
+});
+
+describe("replyMightNameATestNumber", () => {
+  it("is true only when test intent, an imperative, and a phone are all present", () => {
+    expect(replyMightNameATestNumber("To test the coworker, call +1 612-555-0100.")).toBe(true);
+    expect(replyMightNameATestNumber("Try it out and dial +16125550100.")).toBe(true);
+    expect(replyMightNameATestNumber("Hear the coworker: text +16125550100.")).toBe(true);
+    expect(replyMightNameATestNumber("A demo: call +16125550100.")).toBe(true);
+    expect(replyMightNameATestNumber("Call +1 612-555-0100.")).toBe(false);
+    expect(replyMightNameATestNumber("To test the coworker, the number is +1 612-555-0100.")).toBe(
+      false
+    );
+    expect(replyMightNameATestNumber("To test the coworker, call me.")).toBe(false);
+  });
+});
+
+describe("recipientPhoneFromToolCall", () => {
+  it("reads to, toE164, or phone from a recipient tool and ignores the rest", () => {
+    expect(recipientPhoneFromToolCall("weather", { to: "+16125550100" })).toBeNull();
+    expect(recipientPhoneFromToolCall("send_sms", null)).toBeNull();
+    expect(recipientPhoneFromToolCall("send_sms", undefined)).toBeNull();
+    expect(recipientPhoneFromToolCall("place_call", { to: "+16125550100" })).toBe("+16125550100");
+    expect(recipientPhoneFromToolCall("send_sms", { toE164: "+19709480263" })).toBe("+19709480263");
+    expect(recipientPhoneFromToolCall("send_whatsapp", { toE164: " +19709480263 " })).toBe(
+      "+19709480263"
+    );
+    expect(recipientPhoneFromToolCall("schedule_text", { phone: "+18136959464" })).toBe(
+      "+18136959464"
+    );
+    expect(
+      recipientPhoneFromToolCall("send_sms", { to: "  ", toE164: " +16125550100 " })
+    ).toBe("+16125550100");
+    expect(recipientPhoneFromToolCall("send_sms", { to: "", toE164: "", phone: "" })).toBeNull();
+    expect(recipientPhoneFromToolCall("send_sms", { to: 12 })).toBeNull();
   });
 });

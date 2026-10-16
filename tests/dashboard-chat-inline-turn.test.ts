@@ -23,8 +23,17 @@ vi.mock("@/lib/gemini-generate-content", () => ({
     throw new Error("no network in unit tests");
   })
 }));
+vi.mock("@/lib/db/system-logs", () => ({
+  recordSystemLog: vi.fn(async () => undefined)
+}));
+vi.mock("@/lib/dashboard-chat/known-claim-phones", () => ({
+  resolveKnownClaimPhones: vi.fn(async () => [])
+}));
 
 import { meterGeminiSpendForBusiness } from "@/lib/billing/ai-spend-meter";
+import { logger } from "@/lib/logger";
+import { recordSystemLog } from "@/lib/db/system-logs";
+import { resolveKnownClaimPhones } from "@/lib/dashboard-chat/known-claim-phones";
 import type { GeminiChatStepParams, GeminiChatStepResult } from "@/lib/gemini-chat";
 import {
   CHAT_ATTACHMENT_MAX_TEXT_CHARS,
@@ -145,6 +154,138 @@ describe("runInlineChatTurn, plain turns", () => {
     if (!res.ok) return;
     expect(res.content).toContain("did not change an automation");
     expect(res.content).toContain("I updated the automation wording.");
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        businessId: BIZ,
+        source: "dashboard_chat",
+        level: "info",
+        event: "chat_claim_correction",
+        payload: { kind: "automation_write", business_id: BIZ }
+      })
+    );
+  });
+
+  it("does not correct a test-number line that names this turn's text recipient", async () => {
+    const runActionTool = vi.fn(async () => ({ ok: true, sentBody: "See you then." }));
+    const chatStep = vi
+      .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
+      .mockResolvedValueOnce(
+        toolStep("send_sms", { toE164: "+19709480263", body: "See you then." })
+      )
+      .mockResolvedValueOnce(textStep("To test the coworker, call +19709480263."));
+    const res = await runInlineChatTurn(
+      baseArgs({
+        coworkerDid: "+14808061313",
+        actionToolGates: {
+          send_sms: true,
+          send_whatsapp: false,
+          schedule_text: false,
+          calendar_find_slots: false,
+          calendar_search_events: false,
+          calendar_book_appointment: false,
+          calendar_reschedule_appointment: false,
+          calendar_cancel_appointment: false,
+          calendar_join_waitlist: false,
+          list_aiflows: false,
+          run_aiflow: false,
+          edit_aiflow: false,
+          undo_aiflow_edit: false,
+          generate_image: false,
+          update_notification_preferences: false,
+          flag_contact_spam: false,
+          set_contact_reply_mode: false,
+          manage_employee: false,
+          custom_table_list: false,
+          custom_table_find_rows: false,
+          custom_table_history: false,
+          custom_table_add_row: false,
+          custom_table_update_row: false,
+          custom_table_delete_row: false,
+          custom_table_undo: false,
+          custom_table_create: false,
+          custom_table_update_schema: false,
+          custom_table_delete: false,
+          custom_table_restore: false
+        }
+      }),
+      { chatStep, runActionTool }
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.content).not.toContain("Correction:");
+    expect(resolveKnownClaimPhones).toHaveBeenCalledWith(BIZ, ["+19709480263"]);
+  });
+
+  it("corrects a test call to an unknown number and logs the correction", async () => {
+    const chatStep = vi.fn(async (_p: GeminiChatStepParams) =>
+      textStep("To test the coworker, call +16125550100.")
+    );
+    const res = await runInlineChatTurn(baseArgs({ coworkerDid: "+14808061313" }), { chatStep });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.content).toContain("call +14808061313");
+    expect(res.content).toContain("Do not use +16125550100");
+    expect(resolveKnownClaimPhones).toHaveBeenCalledWith(BIZ, ["+16125550100"]);
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "chat_claim_correction",
+        payload: { kind: "test_number", business_id: BIZ }
+      })
+    );
+  });
+
+  it("skips the correction when the injected lookup says the number is a contact", async () => {
+    const chatStep = vi.fn(async (_p: GeminiChatStepParams) =>
+      textStep("To test the coworker, call +16125550100.")
+    );
+    const resolveKnownPhones = vi.fn(async () => ["+16125550100"]);
+    const res = await runInlineChatTurn(baseArgs({ coworkerDid: "+14808061313" }), {
+      chatStep,
+      resolveKnownPhones
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.content).not.toContain("Correction:");
+    expect(resolveKnownPhones).toHaveBeenCalledWith(BIZ, ["+16125550100"]);
+    expect(resolveKnownClaimPhones).not.toHaveBeenCalled();
+  });
+
+  it("still corrects when the stored-phone lookup fails", async () => {
+    const chatStep = vi.fn(async (_p: GeminiChatStepParams) =>
+      textStep("To test the coworker, call +16125550100.")
+    );
+    const res = await runInlineChatTurn(baseArgs({ coworkerDid: "+14808061313" }), {
+      chatStep,
+      resolveKnownPhones: async () => {
+        throw new Error("contacts down");
+      }
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.content).toContain("Do not use +16125550100");
+    expect(logger.warn).toHaveBeenCalledWith(
+      "dashboard-chat known phone lookup failed",
+      expect.objectContaining({ businessId: BIZ, error: "contacts down" })
+    );
+  });
+
+  it("logs a non-Error lookup failure the same way", async () => {
+    const chatStep = vi.fn(async (_p: GeminiChatStepParams) =>
+      textStep("To test the coworker, call +16125550100.")
+    );
+    const res = await runInlineChatTurn(baseArgs({ coworkerDid: "+14808061313" }), {
+      chatStep,
+      resolveKnownPhones: async () => {
+        throw "contacts down";
+      }
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.content).toContain("Do not use +16125550100");
+    expect(logger.warn).toHaveBeenCalledWith(
+      "dashboard-chat known phone lookup failed",
+      expect.objectContaining({ error: "contacts down" })
+    );
   });
 
   it("returns the model text and meters the step", async () => {

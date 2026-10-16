@@ -254,6 +254,150 @@ export function applyResumeJitter(
 }
 
 /**
+ * Local calendar date (YYYY-MM-DD) of an instant in an IANA zone, or null
+ * when the zone is invalid. Used to keep a "today" reminder on the event's day.
+ */
+export function zonedCalendarDate(ms: number, timeZone: string): string | null {
+  let parts: Intl.DateTimeFormatPart[];
+  try {
+    parts = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit"
+    }).formatToParts(new Date(ms));
+  } catch {
+    return null;
+  }
+  const read = (type: string): string => {
+    const part = parts.find((p) => p.type === type);
+    /* c8 ignore next -- Intl always emits year/month/day parts for a valid zone */
+    return part ? part.value : "";
+  };
+  const year = read("year");
+  const month = read("month");
+  const day = read("day");
+  /* c8 ignore next -- Intl always emits year/month/day for a valid zone */
+  if (!year || !month || !day) return null;
+  return `${year}-${month}-${day}`;
+}
+
+function sameLocalDay(aMs: number, bMs: number, timeZone: string): boolean {
+  const a = zonedCalendarDate(aMs, timeZone);
+  const b = zonedCalendarDate(bMs, timeZone);
+  return a !== null && a === b;
+}
+
+/** The reply says "today" or "today's" (straight or curly apostrophe). */
+function messageSaysToday(body: string): boolean {
+  return /\btoday(?:['’]s)?\b/i.test(body);
+}
+
+/**
+ * The body is still pitching a call or appointment that has not happened
+ * yet ("coming up today", "reminder"), as opposed to a recap or a
+ * post-event note. "Heads up" alone is not enough: owner alerts use it
+ * for no-shows and failed calls that are supposed to go out afterward.
+ */
+function upcomingReminder(body: string): boolean {
+  return /\b(?:coming up|reminder|don'?t forget|do not forget|still good to|hop on|today at)\b/i.test(
+    body
+  );
+}
+
+/**
+ * A "today" line that is still pitching the event as upcoming. A booking
+ * confirmation or a thank-you can say "today" without being that reminder.
+ */
+function todayUpcoming(body: string | null | undefined): boolean {
+  return typeof body === "string" && messageSaysToday(body) && upcomingReminder(body);
+}
+
+/** Parse trigger.starts_at. Null when this run is not anchored to an event. */
+export function calendarEventStartMs(
+  trigger: { starts_at?: unknown } | null | undefined
+): number | null {
+  const raw = trigger && typeof trigger.starts_at === "string" ? trigger.starts_at : "";
+  if (!raw) return null;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+export type CalendarReminderHold =
+  | { action: "hold" }
+  | { action: "send_now" }
+  | { action: "skip"; reason: "today_on_another_day" };
+
+/**
+ * A flow queued a reminder before an event, then held the send until a
+ * fixed local clock time (a flow window, quiet hours, or sleep untilTime).
+ *
+ * When that clock time is at or after the event start, do not wait: send
+ * now if the event has not started. A body that says "today" is skipped
+ * when the send would land on a different local day than the event.
+ * A follow-up whose event has already started keeps its ordinary hold,
+ * except that same "today" day rule.
+ */
+export function calendarReminderHoldDecision(input: {
+  nowMs: number;
+  heldSendMs: number;
+  eventStartMs: number | null;
+  timeZone: string;
+  body?: string | null;
+}): CalendarReminderHold {
+  const start = input.eventStartMs;
+  if (start === null || !Number.isFinite(start)) return { action: "hold" };
+  const saysToday = todayUpcoming(input.body);
+  if (input.nowMs >= start) {
+    if (saysToday && !sameLocalDay(input.heldSendMs, start, input.timeZone)) {
+      return { action: "skip", reason: "today_on_another_day" };
+    }
+    return { action: "hold" };
+  }
+  if (input.heldSendMs >= start) {
+    if (saysToday && !sameLocalDay(input.nowMs, start, input.timeZone)) {
+      return { action: "skip", reason: "today_on_another_day" };
+    }
+    return { action: "send_now" };
+  }
+  if (saysToday && !sameLocalDay(input.heldSendMs, start, input.timeZone)) {
+    return { action: "skip", reason: "today_on_another_day" };
+  }
+  return { action: "hold" };
+}
+
+export type CalendarReminderSend =
+  | { send: true }
+  | { send: false; reason: "today_on_another_day" | "reminder_after_event" };
+
+/**
+ * Whether a message that is about to go out may name the event as "today"
+ * or still pitch it as upcoming. No event start means this is not that
+ * reminder, so the send proceeds. A missing zone cannot prove the day, so
+ * the day check does not skip. The day check and the after-start check
+ * only apply to a line that says "today" and still pitches the call as
+ * upcoming. A confirmation, a thank-you, or a post-event "reminder" still sends.
+ */
+export function calendarReminderSendDecision(input: {
+  nowMs: number;
+  eventStartMs: number | null;
+  timeZone: string | null | undefined;
+  body: string;
+}): CalendarReminderSend {
+  const start = input.eventStartMs;
+  if (start === null || !Number.isFinite(start)) return { send: true };
+  const zone = input.timeZone?.trim() ?? "";
+  const upcomingToday = todayUpcoming(input.body);
+  if (zone && upcomingToday && !sameLocalDay(input.nowMs, start, zone)) {
+    return { send: false, reason: "today_on_another_day" };
+  }
+  if (input.nowMs >= start && upcomingToday) {
+    return { send: false, reason: "reminder_after_event" };
+  }
+  return { send: true };
+}
+
+/**
  * Human copy for an instant in the owner's zone, e.g. "8:40 AM on Jun 12",
  * what `{{offer.deadline}}` renders to inside offer templates. Falls back to
  * the UTC ISO string when the zone is invalid.
