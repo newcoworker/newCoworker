@@ -37,8 +37,11 @@ fallback. `suspended` is "server powered off" in the alert and is **not**
 started. Cooldown 30 minutes, max 3 attempts per 24 hours, stored as
 telemetry `voice_bridge_auto_recover`. A failed history read does not act.
 Every attempt emails the platform owner, separate from the hourly health
-digest. Write the new stale log **after** planning so this run is not one of
-its own prior checks.
+digest. The attempt row is claimed with `telemetryRecordOrThrow` BEFORE the
+Hostinger or SSH call. A failed claim skips the action. `telemetryRecord`
+swallows RPC errors, and using it here would drop the cooldown and let the
+next check act again. Write the new stale log **after** planning so this run
+is not one of its own prior checks.
 
 Docker is `systemctl enable`d in `deploy-client.sh`. The bridge compose
 service is `restart: unless-stopped`. That brings containers back after a

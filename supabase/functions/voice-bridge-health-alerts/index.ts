@@ -28,7 +28,7 @@
 import { serve } from "https://deno.land/std@0.208.0/http/server.ts";
 import { createClient } from "npm:@supabase/supabase-js@2.45.0";
 import { assertCronAuth } from "../_shared/cron_auth.ts";
-import { telemetryRecord } from "../_shared/telemetry.ts";
+import { telemetryRecord, telemetryRecordOrThrow } from "../_shared/telemetry.ts";
 import { systemLog } from "../_shared/system_log.ts";
 import {
   resolveAdminAlertConfig,
@@ -273,7 +273,9 @@ serve(async (req: Request) => {
             fetchImpl: (url, init) => fetch(url, init)
           }),
         recordAttempt: async (row) => {
-          await telemetryRecord(supabase, VOICE_BRIDGE_AUTO_RECOVER_EVENT, {
+          // Must throw. telemetryRecord logs and returns, which would drop
+          // the cooldown row and let the next check act again.
+          await telemetryRecordOrThrow(supabase, VOICE_BRIDGE_AUTO_RECOVER_EVENT, {
             business_id: row.businessId,
             vm_id: row.vmId,
             performed: row.performed,

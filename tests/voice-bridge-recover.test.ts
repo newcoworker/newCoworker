@@ -556,7 +556,16 @@ describe("runStaleBridgeRecoveries", () => {
     expect(h.postVmAction).toHaveBeenCalledWith("42", "start");
     expect(h.restartContainer).not.toHaveBeenCalled();
     expect(h.recordAttempt).toHaveBeenCalledWith(
-      expect.objectContaining({ businessId: BIZ, vmId: "42", performed: "start_vm", ok: true })
+      expect.objectContaining({
+        businessId: BIZ,
+        vmId: "42",
+        performed: "start_vm",
+        ok: false,
+        detail: "claimed"
+      })
+    );
+    expect(h.recordAttempt.mock.invocationCallOrder[0]).toBeLessThan(
+      h.postVmAction.mock.invocationCallOrder[0]
     );
     expect(h.logAttempt).toHaveBeenCalledWith(
       expect.objectContaining({ message: expect.stringContaining("succeeded") })
@@ -581,10 +590,30 @@ describe("runStaleBridgeRecoveries", () => {
     expect(h.postVmAction).not.toHaveBeenCalled();
   });
 
-  it("still emails when the record and the log throw", async () => {
+  it("does not start the VM when the attempt row cannot be written", async () => {
     const h = harness({
       prior: [iso(NOW - 5 * 60 * 1000)],
-      recordThrows: true,
+      recordThrows: true
+    });
+    const [row] = await runStaleBridgeRecoveries({
+      bridges: [{ businessId: BIZ, vmId: "42", vmState: "stopped" }],
+      nowMs: NOW,
+      ...h
+    });
+    expect(row).toMatchObject({
+      action: "history_unread",
+      performed: "none",
+      ok: false,
+      detail: "attempt_record_failed",
+      notified: false
+    });
+    expect(h.postVmAction).not.toHaveBeenCalled();
+    expect(h.notifyOwner).not.toHaveBeenCalled();
+  });
+
+  it("still emails when the log throws after the attempt was claimed", async () => {
+    const h = harness({
+      prior: [iso(NOW - 5 * 60 * 1000)],
       logThrows: true
     });
     const [row] = await runStaleBridgeRecoveries({
@@ -594,6 +623,7 @@ describe("runStaleBridgeRecoveries", () => {
     });
     expect(row.notified).toBe(true);
     expect(row.ok).toBe(true);
+    expect(h.postVmAction).toHaveBeenCalledTimes(1);
     expect(h.notifyOwner).toHaveBeenCalledTimes(1);
   });
 

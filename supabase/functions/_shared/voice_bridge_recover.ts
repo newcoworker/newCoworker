@@ -256,8 +256,9 @@ export type RecoveryRunResult = {
  * A failed read does not recover: acting without the cooldown history could
  * loop. Throws from those loaders are the same as null.
  *
- * A record, log, or email failure does not cancel the others. The attempt
- * is what the cooldown counts, so it is recorded even when the action failed.
+ * The attempt row is written before the VM is touched. If that write throws,
+ * the action is skipped. A log or email failure after a claimed attempt does
+ * not undo the action. The row is what the cooldown counts.
  */
 export async function runStaleBridgeRecoveries(args: {
   bridges: readonly StaleBridgeRecoveryInput[];
@@ -332,6 +333,23 @@ async function recoverOne(
     return skipped(action, action);
   }
 
+  // Claim the attempt BEFORE starting or restarting. The cooldown and the
+  // 3-per-day cap read these rows. If the write fails and we act anyway, the
+  // next check sees no attempt and does it again. A missed claim skips the
+  // action. The stale-bridge email still goes out, and the next check retries
+  // once telemetry accepts a row.
+  try {
+    await args.recordAttempt({
+      businessId: bridge.businessId,
+      vmId,
+      performed: action,
+      ok: false,
+      detail: "claimed"
+    });
+  } catch {
+    return skipped("history_unread", "attempt_record_failed");
+  }
+
   const outcome = await performPlannedRecovery({
     action,
     vmId,
@@ -345,17 +363,6 @@ async function recoverOne(
     ok: outcome.ok,
     detail: outcome.detail
   });
-  try {
-    await args.recordAttempt({
-      businessId: bridge.businessId,
-      vmId,
-      performed: outcome.performed,
-      ok: outcome.ok,
-      detail: outcome.detail
-    });
-  } catch {
-    // A missed row can allow another attempt next tick. Still tell the owner.
-  }
   try {
     await args.logAttempt({
       businessId: bridge.businessId,
