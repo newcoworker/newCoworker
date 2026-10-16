@@ -43,7 +43,10 @@ import {
   telnyxSpeak,
   telnyxTransferCall
 } from "../_shared/telnyx_call_actions.ts";
-import { inboundBridgeRoute } from "../_shared/inbound_bridge_route.ts";
+import {
+  forwardFailedHangupDelayMs,
+  inboundBridgeRoute
+} from "../_shared/inbound_bridge_route.ts";
 import {
   AI_FIRST_BRIEF_LOOKBACK_MINUTES,
   buildHandoffContext,
@@ -1464,21 +1467,14 @@ serve(async (req: Request) => {
             (await sp.text()).slice(0, 300)
           );
         }
-        // Delay so the apology finishes before we tear down. The failure
-        // message is ~17 words (~6s of Polly TTS), substantially longer than
-        // the "Connecting you now." prompt that sets the pre-transfer delay,
-        // so we can't reuse 2500ms here, the caller would hear a truncated
-        // "We're sorry, we could not con, " and then silence. Tied to the
-        // message content: if VOICE_MSG_SAFE_MODE_FORWARD_FAILED changes,
-        // update this constant in the same commit. We still honor the
-        // transfer-delay env knob so tests that set it to 0 collapse this
-        // delay too.
-        const SAFE_MODE_FAILURE_HANGUP_DELAY_MS = 7000;
-        const delayRawEndOverride = Deno.env.get("VOICE_SAFE_MODE_TRANSFER_DELAY_MS");
-        const delayMsEnd = delayRawEndOverride
-          ? Number(delayRawEndOverride)
-          : SAFE_MODE_FAILURE_HANGUP_DELAY_MS;
-        if (Number.isFinite(delayMsEnd) && delayMsEnd > 0) {
+        // Delay so the apology finishes before we tear down. 2500ms is the
+        // "Connecting you now." pause and is too short here: the caller would
+        // hear a truncated apology and then silence. The wait lives in
+        // forwardFailedHangupDelayMs, including the test override.
+        const delayMsEnd = forwardFailedHangupDelayMs(
+          Deno.env.get("VOICE_SAFE_MODE_TRANSFER_DELAY_MS")
+        );
+        if (delayMsEnd > 0) {
           await new Promise<void>((resolve) => setTimeout(resolve, delayMsEnd));
         }
         const hup = await telnyxHangupCall(apiKey, callControlId);
@@ -1580,6 +1576,14 @@ serve(async (req: Request) => {
       );
       if (!sp.ok) {
         console.error("bridge-down failure speak", sp.status, (await sp.text()).slice(0, 300));
+      }
+      // Same wait as the safe-mode apology. Speak returns when Telnyx queues
+      // TTS, so hanging up immediately cuts the caller off mid-sentence.
+      const delayMs = forwardFailedHangupDelayMs(
+        Deno.env.get("VOICE_SAFE_MODE_TRANSFER_DELAY_MS")
+      );
+      if (delayMs > 0) {
+        await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
       }
       const hup = await telnyxHangupCall(apiKey, callControlId);
       if (!hup.ok) {

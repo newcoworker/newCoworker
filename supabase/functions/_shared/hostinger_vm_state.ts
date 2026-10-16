@@ -42,6 +42,20 @@ type FetchLike = (
   init: { method: string; headers: Record<string, string>; body?: string }
 ) => Promise<{ ok: boolean; status: number; json: () => Promise<unknown> }>;
 
+/**
+ * Hostinger sometimes wraps one VM in `{ data }` and leaves `state` off the
+ * top level. A paginated body also has `meta`, and that `data` is a list,
+ * so it is left alone. Same rule as HostingerClient.request.
+ */
+function stateFromHostingerBody(body: unknown): string | null {
+  if (!body || typeof body !== "object") return null;
+  const record = body as Record<string, unknown>;
+  const resource = "data" in record && !("meta" in record) ? record.data : record;
+  if (!resource || typeof resource !== "object") return null;
+  const state = (resource as { state?: unknown }).state;
+  return typeof state === "string" ? state : null;
+}
+
 function hostingerVmUrl(baseUrl: string | undefined, vmId: string, suffix: string): string {
   const base = (baseUrl ?? HOSTINGER_API_ORIGIN).replace(/\/$/, "");
   return `${base}/api/vps/v1/virtual-machines/${encodeURIComponent(vmId)}${suffix}`;
@@ -73,9 +87,7 @@ export async function readHostingerVm(args: {
       });
       if (res.ok) {
         const body = await res.json().catch(() => null);
-        const state =
-          body && typeof body === "object" ? (body as { state?: unknown }).state : null;
-        const text = typeof state === "string" ? state : null;
+        const text = stateFromHostingerBody(body);
         return { power: vmPowerFromHostingerState(text), state: text };
       }
       read = unknown;

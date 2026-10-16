@@ -155,6 +155,33 @@ describe("readHostingerVm", () => {
     expect(fetchImpl).toHaveBeenCalledTimes(2);
   });
 
+  it("reads state from a { data } envelope and ignores a paginated body", async () => {
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse(200, { data: { state: "stopped" } }))
+      .mockResolvedValueOnce(
+        jsonResponse(200, { data: { state: "stopped" }, meta: { total: 1 } })
+      )
+      .mockResolvedValueOnce(jsonResponse(200, { data: null }))
+      .mockResolvedValueOnce(jsonResponse(200, { data: "stopped" }));
+    await expect(readHostingerVm({ token: "tok", vmId: "9", fetchImpl })).resolves.toEqual({
+      power: "stopped",
+      state: "stopped"
+    });
+    await expect(readHostingerVm({ token: "tok", vmId: "9", fetchImpl })).resolves.toEqual({
+      power: "unknown",
+      state: null
+    });
+    await expect(readHostingerVm({ token: "tok", vmId: "9", fetchImpl })).resolves.toEqual({
+      power: "unknown",
+      state: null
+    });
+    await expect(readHostingerVm({ token: "tok", vmId: "9", fetchImpl })).resolves.toEqual({
+      power: "unknown",
+      state: null
+    });
+  });
+
   it("uses a custom base and strips one trailing slash", async () => {
     const fetchImpl = vi.fn(async (url: string) => {
       void url;

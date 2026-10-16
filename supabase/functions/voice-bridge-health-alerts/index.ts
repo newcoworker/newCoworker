@@ -238,10 +238,14 @@ serve(async (req: Request) => {
         },
         loadAttemptAts: async (businessId) => {
           const since = new Date(nowMs - RECOVERY_ATTEMPT_WINDOW_MS).toISOString();
+          // Filter this tenant in the query, before the limit. A fleet-wide
+          // newest-500 window drops this tenant's cooldown rows when other
+          // businesses fill it, and the cap then does not apply.
           const { data, error } = await supabase
             .from("telemetry_events")
-            .select("created_at, payload")
+            .select("created_at")
             .eq("event_type", VOICE_BRIDGE_AUTO_RECOVER_EVENT)
+            .eq("payload->>business_id", businessId)
             .gte("created_at", since)
             .order("created_at", { ascending: false })
             .limit(500);
@@ -249,12 +253,9 @@ serve(async (req: Request) => {
             console.error("voice_bridge_auto_recover history failed", businessId, error);
             return null;
           }
-          return ((data ?? []) as Array<{
-            created_at?: string;
-            payload?: { business_id?: string } | null;
-          }>)
-            .filter((row) => row.payload?.business_id === businessId && row.created_at)
-            .map((row) => row.created_at as string);
+          return ((data ?? []) as Array<{ created_at?: string }>)
+            .map((row) => row.created_at ?? "")
+            .filter((value) => value.length > 0);
         },
         restartContainer: (businessId, vmId) =>
           requestBridgeContainerRestart({

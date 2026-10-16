@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
   RECOVERY_ATTEMPT_WINDOW_MS,
@@ -644,5 +646,19 @@ describe("runStaleBridgeRecoveries", () => {
     expect(rows[0].notified).toBe(false);
     expect(rows[1].businessId).toBe("other");
     expect(rows[1].performed).toBe("start_vm");
+  });
+});
+
+describe("recovery attempt history query", () => {
+  it("filters telemetry by this tenant before the 500-row limit", () => {
+    const handler = readFileSync(
+      join(__dirname, "../supabase/functions/voice-bridge-health-alerts/index.ts"),
+      "utf8"
+    );
+    const filter = handler.indexOf('.eq("payload->>business_id", businessId)');
+    const limit = handler.indexOf(".limit(500)", filter);
+    expect(filter).toBeGreaterThan(-1);
+    expect(limit).toBeGreaterThan(filter);
+    expect(handler).not.toContain('.select("created_at, payload")');
   });
 });

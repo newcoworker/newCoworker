@@ -43,6 +43,18 @@ swallows RPC errors, and using it here would drop the cooldown and let the
 next check act again. Write the new stale log **after** planning so this run
 is not one of its own prior checks.
 
+The GET sometimes wraps the VM in `{ data }` with no `meta`. Read `state`
+from that object, the same way `HostingerClient.request` does. A body that
+also has `meta` is a list, so leave it alone (power stays unknown). The
+attempt history query filters `payload->>business_id` for this tenant
+before `limit(500)`. A fleet-wide newest-500 window lets other tenants
+push this tenant's cooldown rows out, and the cap then does not apply.
+
+A bridge-down transfer that Telnyx refuses speaks the apology and then
+waits `forwardFailedHangupDelayMs` (7000ms, or `VOICE_SAFE_MODE_TRANSFER_DELAY_MS`)
+before hangup. Speak returns when TTS is queued. Hanging up immediately
+cuts the caller off. The safe-mode failure path uses the same helper.
+
 Docker is `systemctl enable`d in `deploy-client.sh`. The bridge compose
 service is `restart: unless-stopped`. That brings containers back after a
 reboot. It does not power a Hostinger VM on. Only the health cron's start

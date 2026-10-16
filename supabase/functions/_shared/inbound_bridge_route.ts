@@ -23,3 +23,19 @@ export function inboundBridgeRoute(args: {
   if (forward) return { kind: "forward", toE164: forward };
   return { kind: "voicemail" };
 }
+
+/**
+ * Wait after Telnyx accepts the forward-failed apology before hanging up.
+ * Speak returns when TTS is queued, not when the caller has heard it. The
+ * apology is about 17 words (about 6 seconds of Polly), so 7000ms lets it
+ * finish. If VOICE_MSG_SAFE_MODE_FORWARD_FAILED changes, update this constant
+ * in the same commit. VOICE_SAFE_MODE_TRANSFER_DELAY_MS overrides it: tests
+ * set that to 0 to skip the wait. A blank override keeps 7000. A non-numeric
+ * or non-positive override skips the wait.
+ */
+export const FORWARD_FAILED_HANGUP_DELAY_MS = 7000;
+
+export function forwardFailedHangupDelayMs(rawOverride: string | undefined | null): number {
+  const ms = rawOverride ? Number(rawOverride) : FORWARD_FAILED_HANGUP_DELAY_MS;
+  return Number.isFinite(ms) && ms > 0 ? ms : 0;
+}
