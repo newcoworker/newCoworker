@@ -56,6 +56,9 @@ const SESSION: WarmCallSession = {
 describe("warm call copy", () => {
   it("takes a first name and rejects stand-ins", () => {
     expect(warmCallFirstName("Ada Lovelace")).toBe("Ada");
+    expect(warmCallFirstName("José García")).toBe("José");
+    expect(warmCallFirstName("Renée")).toBe("Renée");
+    expect(warmCallFirstName("Иван Петров")).toBe("Иван");
     expect(warmCallFirstName("  O'Brien-Jones  ")).toBe("O'Brien-Jones");
     expect(warmCallFirstName(null)).toBe("");
     expect(warmCallFirstName("")).toBe("");

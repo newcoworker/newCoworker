@@ -71,7 +71,7 @@ const PLACEHOLDER_NAMES = new Set(["", "none", "unknown", "there", "n/a", "na", 
 /** First token of a person name, or "" when it is missing or a stand-in. */
 export function warmCallFirstName(raw: string | null | undefined): string {
   const token = (raw ?? "").trim().split(/\s+/)[0] || "";
-  const cleaned = token.replace(/[^A-Za-z'.-]/g, "");
+  const cleaned = token.replace(/[^\p{L}\p{M}'.-]/gu, "");
   if (PLACEHOLDER_NAMES.has(cleaned.toLowerCase())) return "";
   return cleaned;
 }
