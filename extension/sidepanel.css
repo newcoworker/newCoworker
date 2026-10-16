@@ -11,6 +11,13 @@
 
 * { box-sizing: border-box; }
 
+/*
+ * An id rule such as #chat { display: flex } beats the user-agent
+ * [hidden] { display: none }. The chat section ships hidden, so without
+ * this the chat box and the Use this page bar paint under Sign in.
+ */
+[hidden] { display: none !important; }
+
 body {
   margin: 0;
   background: var(--bg);
