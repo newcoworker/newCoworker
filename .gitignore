@@ -1,5 +1,6 @@
 # Dependencies and builds
 node_modules/
+extension/dist/
 .next/
 coverage/
 # Vitest 5 artifact root (HTML reporter, blob reports, attachments).

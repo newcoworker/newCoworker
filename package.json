@@ -13,6 +13,7 @@
     "knip": "knip --dependencies",
     "knip:exports": "node scripts/knip-exports-ratchet.mjs",
     "tsc": "tsc --noEmit",
+    "extension:zip": "tsx scripts/build-extension.ts",
     "test": "vitest run --coverage",
     "test:fast": "vitest run",
     "test:e2e": "vitest run --config vitest.e2e.config.ts",

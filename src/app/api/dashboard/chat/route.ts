@@ -80,7 +80,7 @@
 import { bookingLinkPromptLine } from "@/lib/booking-page/prompt-line";
 import { after } from "next/server";
 import { z } from "zod";
-import { getAuthUser, requireBusinessRole } from "@/lib/auth";
+import { getAuthUser, requireBusinessRole, type AuthUser } from "@/lib/auth";
 import { errorResponse, handleRouteError, successResponse } from "@/lib/api-response";
 import { rateLimit } from "@/lib/rate-limit";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
@@ -153,12 +153,20 @@ import {
   buildMcpBridgeExtraTools,
   mcpBridgeToolsPreamble
 } from "@/lib/dashboard-chat/mcp-bridge";
+import { DASHBOARD_CHAT_RATE } from "@/lib/dashboard-chat/rate";
 import {
   assembleDashboardChatSystemInstruction,
   dashboardChatDynamicBlocks,
   dashboardChatStaticBlocks,
   type DashboardChatSystemParts
 } from "@/lib/dashboard-chat/system-prompt";
+import { assertCanOperateMessages } from "@/lib/extension/access";
+import {
+  browserPageMarker,
+  formatPageContextBlock,
+  isHttpPageUrl,
+  pageContextSchema
+} from "@/lib/extension/page-context";
 import {
   buildBusinessContextBlock,
   buildIntegrationsStatusLine
@@ -246,8 +254,6 @@ export function renderTailTranscript(
   return picked.reverse().join("\n\n");
 }
 
-const DASHBOARD_CHAT_RATE = { interval: 5 * 60 * 1000, maxRequests: 30 };
-
 const postBodySchema = z.object({
   businessId: z.string().uuid(),
   // Optional: when present, the POST targets that specific thread,
@@ -271,8 +277,18 @@ const postBodySchema = z.object({
   // Optional: run this turn against an existing business document (the
   // stored original is attached to the inline Gemini call). Fresh uploads
   // arrive as multipart form data instead, see POST.
-  documentId: z.string().uuid().optional()
+  documentId: z.string().uuid().optional(),
+  // Optional: one browser-page snapshot from the extension. The page body
+  // is a system block on this turn only. The stored user message keeps a
+  // short marker, not the page text.
+  pageContext: pageContextSchema.optional()
 });
+
+type DashboardChatPostCaller = {
+  user: AuthUser;
+  /** The extension route already counted this turn on the shared bucket. */
+  rateLimitAlreadyChecked?: boolean;
+};
 
 /** Fresh chat attachments share the documents pipeline's 10 MB budget. */
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
@@ -475,6 +491,13 @@ async function emitInlineFallbackTelemetry(
 // =====================================================================
 
 export async function POST(request: Request) {
+  return handleDashboardChatPost(request, null);
+}
+
+export async function handleDashboardChatPost(
+  request: Request,
+  caller: DashboardChatPostCaller | null
+) {
   // Set when this response hands the turn to after() or a worker job.
   // The per-thread lease releases in a finally on the way out of POST
   // unless this is true. A background runner then releases when its own
@@ -482,7 +505,7 @@ export async function POST(request: Request) {
   let turnLease: DashboardChatTurnLease | null = null;
   let turnLeaseHandoff = false;
   try {
-    const user = await getAuthUser();
+    const user = caller?.user ?? (await getAuthUser());
     if (!user) {
       return errorResponse("UNAUTHORIZED", "Authentication required");
     }
@@ -526,21 +549,31 @@ export async function POST(request: Request) {
     } else {
       body = postBodySchema.parse(await request.json());
     }
-    if (!user.isAdmin) await requireBusinessRole(body.businessId, "operate_messages");
+    if (body.pageContext && !isHttpPageUrl(body.pageContext.url)) {
+      return errorResponse("VALIDATION_ERROR", "Page URL must be an http or https address");
+    }
+    if (!user.isAdmin) {
+      // The extension already proved this user. requireBusinessRole reads
+      // the website cookie, which the side panel does not send.
+      if (caller) await assertCanOperateMessages(user, body.businessId);
+      else await requireBusinessRole(body.businessId, "operate_messages");
+    }
 
-    const limiter = rateLimit(`dashboard-chat:${body.businessId}`, DASHBOARD_CHAT_RATE);
-    if (!limiter.success) {
-      // 429 Too Many Requests, preserved from the pre-Option-B
-      // streaming route (Bugbot Low-severity finding on PR #79).
-      // Clients/proxies may implement automatic backoff on 429
-      // semantics that 409 doesn't carry. The CONFLICT error code
-      // string is kept for backwards-compat with any error-code
-      // matching on the client.
-      return errorResponse(
-        "CONFLICT",
-        "Too many messages, please wait a minute.",
-        429
-      );
+    if (!caller?.rateLimitAlreadyChecked) {
+      const limiter = rateLimit(`dashboard-chat:${body.businessId}`, DASHBOARD_CHAT_RATE);
+      if (!limiter.success) {
+        // 429 Too Many Requests, preserved from the pre-Option-B
+        // streaming route (Bugbot Low-severity finding on PR #79).
+        // Clients/proxies may implement automatic backoff on 429
+        // semantics that 409 doesn't carry. The CONFLICT error code
+        // string is kept for backwards-compat with any error-code
+        // matching on the client.
+        return errorResponse(
+          "CONFLICT",
+          "Too many messages, please wait a minute.",
+          429
+        );
+      }
     }
 
     const flags = await loadBusinessFlags(body.businessId);
@@ -932,9 +965,17 @@ export async function POST(request: Request) {
     // The stored user message carries a visible attachment marker so the
     // history tail / summaries reflect what the turn was about (the actual
     // file content only ever feeds the inline Gemini call).
-    const storedUserMessage = attachment
-      ? `[Attached: ${attachment.filename}] ${body.message}`
-      : body.message;
+    // The page body is NOT stored. A later turn's history tail would
+    // otherwise keep replaying the website. The marker is enough for
+    // the owner to see that this message had a page attached.
+    let storedUserMessage = body.message;
+    if (attachment) {
+      storedUserMessage = `[Attached: ${attachment.filename}] ${storedUserMessage}`;
+    }
+    if (body.pageContext) {
+      storedUserMessage = `${browserPageMarker(body.pageContext.title)}\n${storedUserMessage}`;
+    }
+    const pageContextBlock = body.pageContext ? formatPageContextBlock(body.pageContext) : null;
 
     // Connected mailboxes for the email-tool block AND the integrations
     // line. A lookup failure leaves the preamble list empty (it still
@@ -988,7 +1029,8 @@ export async function POST(request: Request) {
       dateTimeLine,
       recentEvents: customerPreamble,
       summaryMd: thread.summary_md,
-      historyTranscript: primaryHistory
+      historyTranscript: primaryHistory,
+      pageContextBlock
     };
 
     const inputMessages = buildRowboatChatMessages({
@@ -1481,6 +1523,25 @@ async function finishInlineTurn(args: {
 // GET / DELETE: unchanged JSON envelope shape
 // =====================================================================
 
+export async function loadDashboardChatView(businessId: string) {
+  const flags = await loadBusinessFlags(businessId);
+  if (!flags) return null;
+  const thread = await getActiveThread(businessId);
+  const messages = thread ? await listMessages(thread.id) : [];
+  // Re-attach the "thinking…" indicator after a refresh / navigation:
+  // if the worker is still chewing on the active thread's latest turn,
+  // surface the live job id so the client can resume watching it
+  // (Realtime + poll) instead of the indicator vanishing on reload.
+  const pendingJob = thread ? await getInFlightChatJobForThread(thread.id) : null;
+  return {
+    threadId: thread?.id ?? null,
+    messages: serializeChatMessages(messages),
+    isPaused: flags.is_paused,
+    customerChannelsEnabled: flags.customer_channels_enabled,
+    pendingJob: pendingJob ? { id: pendingJob.id, threadId: pendingJob.thread_id } : null
+  };
+}
+
 export async function GET(request: Request) {
   try {
     const user = await getAuthUser();
@@ -1489,26 +1550,9 @@ export async function GET(request: Request) {
     const businessId = businessIdFromUrl(request);
     if (!user.isAdmin) await requireBusinessRole(businessId, "operate_messages");
 
-    const flags = await loadBusinessFlags(businessId);
-    if (!flags) return errorResponse("NOT_FOUND", "Business not found");
-
-    const thread = await getActiveThread(businessId);
-    const messages = thread ? await listMessages(thread.id) : [];
-    // Re-attach the "thinking…" indicator after a refresh / navigation:
-    // if the worker is still chewing on the active thread's latest turn,
-    // surface the live job id so the client can resume watching it
-    // (Realtime + poll) instead of the indicator vanishing on reload.
-    const pendingJob = thread ? await getInFlightChatJobForThread(thread.id) : null;
-
-    return successResponse({
-      threadId: thread?.id ?? null,
-      messages: serializeChatMessages(messages),
-      isPaused: flags.is_paused,
-      customerChannelsEnabled: flags.customer_channels_enabled,
-      pendingJob: pendingJob
-        ? { id: pendingJob.id, threadId: pendingJob.thread_id }
-        : null
-    });
+    const view = await loadDashboardChatView(businessId);
+    if (!view) return errorResponse("NOT_FOUND", "Business not found");
+    return successResponse(view);
   } catch (err) {
     return handleRouteError(err);
   }

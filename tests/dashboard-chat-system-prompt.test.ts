@@ -114,6 +114,23 @@ describe("dashboard chat system prompt, Gemini implicit-cache prefix", () => {
     expect(cachePrefix(other)).not.toBe(cachePrefix(turnA));
   });
 
+  it("puts a browser page snapshot after history so the cacheable prefix stays stable", () => {
+    const withPage = assembleDashboardChatSystemInstruction({
+      ...parts({
+        now: new Date("2026-10-15T15:00:00.000Z"),
+        recentEvents: TURN_A_EVENTS,
+        summaryMd: "Owner asked about Pat's leak.",
+        historyTranscript: "[Owner]: how is Pat\n\n[Coworker]: checking"
+      }),
+      pageContextBlock: "BROWSER PAGE THE OWNER ATTACHED TO THIS MESSAGE\nTitle: Lead"
+    });
+    expect(cachePrefix(withPage)).toBe(cachePrefix(turnA));
+    expect(withPage.indexOf("Recent conversation context")).toBeLessThan(
+      withPage.indexOf("BROWSER PAGE THE OWNER ATTACHED")
+    );
+    expect(withPage).toContain("Title: Lead");
+  });
+
   it("drops blank optional blocks so the clock follows the last real static block", () => {
     const dateTimeLine = "Current date/time: 2026-10-15T00:00:00.000Z (Thursday, UTC).";
     const instruction = assembleDashboardChatSystemInstruction({
@@ -125,7 +142,8 @@ describe("dashboard chat system prompt, Gemini implicit-cache prefix", () => {
       dateTimeLine,
       recentEvents: " \n ",
       summaryMd: null,
-      historyTranscript: undefined
+      historyTranscript: undefined,
+      pageContextBlock: "   "
     });
     expect(instruction).toBe([OWNER_PREAMBLE, "EMAIL TOOL: DISABLED.", dateTimeLine].join("\n\n"));
     expect(instruction).not.toContain("\n\n\n");

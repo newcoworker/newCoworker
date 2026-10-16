@@ -4,6 +4,7 @@ import { rateLimit, RATE_LIMITS, type RateLimitConfig } from "@/lib/rate-limit";
 import { LOCALE_COOKIE } from "@/i18n/routing";
 import { isSpanishMarketingPath, stripSpanishPrefix } from "@/lib/i18n/es-routes";
 import { classifyAiTraffic, recordAiTrafficEvent } from "@/lib/marketing/ai-traffic";
+import { isExtensionBearerApiPath } from "@/lib/extension/paths";
 import { isPublicMcpOAuthPath } from "@/lib/mcp/oauth-tokens";
 import { isMcpRoutePath } from "@/lib/mcp/routes";
 
@@ -281,6 +282,12 @@ export async function proxy(request: NextRequest, event?: NextFetchEvent) {
     // silently collect nothing. It authenticates nothing and mutates nothing;
     // it only writes a capped log line. Same rationale as /api/book/ above.
     pathname !== "/api/security/csp-report" &&
+    // /api/extension/* is the browser extension. Chat and token exchange
+    // authenticate with a signed bearer or a one-time PKCE code, never
+    // the website session cookie. The side panel origin is
+    // chrome-extension://, so the site-origin CSRF check would 403 every
+    // call. The sign-in start route is a GET and is not affected.
+    !isExtensionBearerApiPath(pathname) &&
     ["POST", "PUT", "DELETE", "PATCH"].includes(method)
   ) {
     const origin = request.headers.get("origin");

@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>New Coworker</title> <!-- // pragma: allowlist secret -->
+    <link rel="stylesheet" href="sidepanel.css" />
+  </head>
+  <body>
+    <header class="top">
+      <div class="brand">
+        <img src="icons/icon-32.png" width="20" height="20" alt="" />
+        <strong>New Coworker</strong> <!-- // pragma: allowlist secret -->
+      </div>
+      <div class="top-actions">
+        <select id="business" hidden></select>
+        <button id="sign-out" type="button" class="text" hidden>Sign out</button>
+      </div>
+    </header>
+
+    <section id="signed-out" class="gate" hidden>
+      <p>Sign in with your New Coworker account. The extension never asks for your password.</p> <!-- // pragma: allowlist secret -->
+      <button id="sign-in" type="button">Sign in</button>
+      <p id="sign-in-error" class="error" hidden></p>
+    </section>
+
+    <section id="chat" hidden>
+      <div id="page" class="page">
+        <div class="page-copy">
+          <div id="page-title" class="page-title">No page attached</div>
+          <div id="page-url" class="page-url"></div>
+        </div>
+        <div class="page-actions">
+          <button id="use-page" type="button" class="text">Use this page</button>
+          <button id="dismiss-page" type="button" class="text">Don't include</button>
+        </div>
+      </div>
+      <div id="paused" class="banner" hidden>Your coworker is paused. Resume from the dashboard to chat.</div>
+      <div id="messages" class="messages"></div>
+      <form id="composer">
+        <textarea id="input" rows="3" maxlength="16000" placeholder="Message your coworker"></textarea>
+        <button id="send" type="submit">Send</button>
+      </form>
+      <p id="chat-error" class="error" hidden></p>
+    </section>
+
+    <script type="module" src="sidepanel.js"></script>
+  </body>
+</html>
