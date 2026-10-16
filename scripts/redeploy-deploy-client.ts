@@ -5,11 +5,22 @@
  * interactive SSH session).
  *
  * What it does on each host:
- *   1. `git fetch` + `checkout` the requested ref in `/opt/newcoworker-repo`
- *   2. `install` fresh `vps/scripts/deploy-client.sh` → `/opt/deploy-client.sh`
+ *   1. Unpack `vps/` from THIS runner's checkout of `--ref` into the staged
+ *      repo. The box does not contact GitHub. It has no credentials, and a
+ *      fetch there dies asking for a username.
+ *   2. `install` fresh `vps/scripts/deploy-client.sh` to `/opt/deploy-client.sh`
  *   3. Run `/opt/deploy-client.sh` with the **same env injection shape** as
  *      `src/lib/provisioning/orchestrate.ts` (BUSINESS_ID + TIER per row, plus
  *      platform secrets from the caller's process env)
+ *
+ * `--ref` is a commit this checkout already has (`main`, `origin/main`, or a
+ * sha). It is resolved here, before any SSH. A missing ref fails closed.
+ * This script does not fetch. Fetch on the runner first if you want a newer
+ * main. Uncommitted edits under `vps/` are warned about and not shipped.
+ * `deploy-client.sh` is told to skip its own refresh
+ * (`SKIP_STAGED_REPO_GIT_REFRESH=1`) so a checkout of the old origin ref
+ * cannot put the previous tree back. The full deploy still runs, including
+ * the data-api schema refresh.
  *
  * This re-seeds Rowboat Mongo (workflow/agents), rewrites vault, restarts
  * voice-bridge + chat-worker, etc., the same as initial provision's deploy
@@ -72,7 +83,13 @@ import { quoteShellEnvValue } from "@/lib/provisioning/orchestrate";
 import { resolveDeployedVpsSize } from "@/lib/vps/size";
 import { sshExecPinned } from "@/lib/hostinger/ssh-pinned";
 import {
-  assertSafeGitRef,
+  buildDeployClientRemoteScript,
+  deployClientRepoRoot,
+  resolveDeployClientSource,
+  runGit,
+  type DeployClientSource
+} from "./lib/deploy-client-redeploy-source";
+import {
   ensureNextPublicSupabaseUrlOrExit,
   listTenantVpsTargets,
   parseTenantVpsRedeployArgs,
@@ -118,11 +135,10 @@ function buildDeployEnvPrefix(
     // redeploy of a standard-tenant-on-kvm2 box would fall back to the tier
     // default and pull the KVM8 model onto 8GB hardware.
     ["VPS_SIZE", deployVpsSize],
-    // deploy-client.sh re-pins /opt/newcoworker-repo to NEWCOWORKER_REPO_REF
-    // (default "main") before it rsyncs+builds chat-worker / voice-bridge /
-    // aiflow-render. Pass the requested ref through so `--ref` actually controls
-    // what gets BUILT, not just which deploy-client.sh runs, otherwise a branch
-    // redeploy silently builds those components from main.
+    // Logged by deploy-client.sh. The tree that gets built is the archive
+    // this script unpacked, not a checkout of this value. The remote script
+    // sets SKIP_STAGED_REPO_GIT_REFRESH=1 so deploy-client.sh does not replace
+    // that tree.
     ["NEWCOWORKER_REPO_REF", repoRef],
     ["SUPABASE_URL", process.env.NEXT_PUBLIC_SUPABASE_URL ?? process.env.SUPABASE_URL ?? ""],
     ["SUPABASE_SERVICE_KEY", process.env.SUPABASE_SERVICE_ROLE_KEY ?? ""],
@@ -196,42 +212,13 @@ async function resolveBridgeMediaWssOrigin(businessId: string): Promise<string> 
   return settings?.bridge_media_wss_origin?.trim() ?? "";
 }
 
-function buildRedeployCommand(ref: string, envPrefix: string): string {
-  assertSafeGitRef(ref);
-  return `set -euo pipefail
-NEWCOWORKER_REPO_PATH="/opt/newcoworker-repo"
-NEWCOWORKER_REPO_REF='${ref}'
-NEWCOWORKER_REPO_URL="https://github.com/newcoworker/newCoworker.git"
-
-echo "[redeploy-deploy-client] refreshing repo at \${NEWCOWORKER_REPO_PATH} (ref=\${NEWCOWORKER_REPO_REF})"
-if [[ -d "\${NEWCOWORKER_REPO_PATH}/.git" ]]; then
-  git -C "\${NEWCOWORKER_REPO_PATH}" fetch --depth=1 origin "\${NEWCOWORKER_REPO_REF}"
-  git -C "\${NEWCOWORKER_REPO_PATH}" checkout -B "\${NEWCOWORKER_REPO_REF}" "origin/\${NEWCOWORKER_REPO_REF}"
-elif command -v git >/dev/null 2>&1; then
-  mkdir -p "$(dirname "\${NEWCOWORKER_REPO_PATH}")"
-  git clone --depth=1 --branch "\${NEWCOWORKER_REPO_REF}" "\${NEWCOWORKER_REPO_URL}" "\${NEWCOWORKER_REPO_PATH}"
-else
-  echo "git not installed" >&2
-  exit 1
-fi
-
-if [[ ! -f "\${NEWCOWORKER_REPO_PATH}/vps/scripts/deploy-client.sh" ]]; then
-  echo "missing deploy-client.sh at \${NEWCOWORKER_REPO_PATH}/vps/scripts/deploy-client.sh" >&2
-  exit 1
-fi
-
-install -m 0755 "\${NEWCOWORKER_REPO_PATH}/vps/scripts/deploy-client.sh" /opt/deploy-client.sh
-echo "[redeploy-deploy-client] running /opt/deploy-client.sh"
-${envPrefix} /opt/deploy-client.sh
-`;
-}
-
 const DEPLOY_SSH_TIMEOUT_MS = 900_000;
 
 async function redeployOne(
   target: TenantVpsTarget,
   ref: string,
-  hostingerToken: string
+  hostingerToken: string,
+  source: DeployClientSource
 ): Promise<TenantVpsRedeployResult> {
   const key = await getActiveVpsSshKeyForBusiness(target.businessId);
   if (!key) {
@@ -331,16 +318,22 @@ async function redeployOne(
     residencyBackupDestination,
     modelOverrides
   );
-  const command = buildRedeployCommand(ref, envPrefix);
+  const command = buildDeployClientRemoteScript({
+    commit: source.commit,
+    archiveBase64: source.archiveBase64,
+    envPrefix
+  });
   try {
     // Host-key pinning (G7): strict against the key row's recorded
     // fingerprint, TOFU-capture on a row that has none yet.
+    // bash -s + stdin: the archive is larger than the remote argv cap.
     const result = await sshExecPinned(key, {
       host: publicIp,
       port: 22,
       username: key.ssh_username,
       privateKeyPem: key.private_key_pem,
-      command,
+      command: "bash -s",
+      stdin: command,
       timeoutMs: DEPLOY_SSH_TIMEOUT_MS
     });
     const stdoutTail = (result.stdout || "").split("\n").slice(-20).join("\n");
@@ -392,10 +385,28 @@ async function main(): Promise<void> {
     process.exit(0);
   }
 
+  let source: DeployClientSource;
+  try {
+    source = resolveDeployClientSource(args.ref, runGit(deployClientRepoRoot()));
+  } catch (err) {
+    process.stderr.write(
+      `[redeploy-deploy-client] ${err instanceof Error ? err.message : String(err)}\n`
+    );
+    process.exit(1);
+  }
+  process.stderr.write(
+    `[redeploy-deploy-client] source ${source.ref} @ ${source.commit} (this runner's checkout; the box does not fetch)\n`
+  );
+  if (source.worktreeDiffers) {
+    process.stderr.write(
+      `[redeploy-deploy-client] WARN: vps/ in the working tree differs from ${source.commit}. Shipping the committed tree at that ref.\n`
+    );
+  }
+
   const results: TenantVpsRedeployResult[] = [];
   for (const t of targets) {
     process.stderr.write(`\n=== ${t.businessId} (vps=${t.hostingerVpsId}) ===\n`);
-    const r = await redeployOne(t, args.ref, hostingerToken);
+    const r = await redeployOne(t, args.ref, hostingerToken, source);
     results.push(r);
     if (args.json) continue;
     if (r.ok) {

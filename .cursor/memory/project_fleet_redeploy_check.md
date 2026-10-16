@@ -5,7 +5,7 @@ metadata:
   node_type: memory
   type: project
   originSessionId: 362dcc28-eb3a-4e93-bea8-1bd62ac9eec4
-  modified: 2026-10-03T22:30:00.000Z
+  modified: 2026-10-16T20:30:00.000Z
 ---
 
 A merged `vps/` change is not live until the fleet redeploys, and the tracker
@@ -16,13 +16,22 @@ directly instead of reasoning from merge dates:
 tsx debug/vps-exec.ts <businessId> "cd /opt/newcoworker-repo && git log --oneline -1"
 ```
 
-`/opt/newcoworker-repo` HEAD is the main commit the box was last *fully*
-deployed from (chat-worker rollout and `deploy-client.sh` still fetch there),
-so a chat-worker change merged at or before that commit is live and everything
-after is not. It is **not** the voice-bridge version. Since the voice-bridge
-redeploy stopped fetching on the box, that script packs `vps/voice-bridge` from
-the runner's checkout and the box repo does not move. Read the commit the
-script prints (`source <ref> @ <sha>`), or grep the deployed tree, for example
+The staged repo's `git log` is not the commit a full client deploy shipped.
+`scripts/redeploy-deploy-client.ts` packs `vps/` from the runner, extracts it
+over SSH, and removes `.git` so a later checkout cannot put the previous tree
+back. `deploy-client.sh` also skips its own refresh. Read the commit the
+script prints (`source <ref> @ <sha>`).
+
+Chat-worker rollout (`debug/_shared.ts` `UPDATE_WORKER_REMOTE`) still fetches
+on the box. That fetch fails, and because it is not the last command in an
+`&&` list, `set -e` does not stop the script. It then rsyncs whatever
+`vps/chat-worker` is already there.
+After a full client redeploy, that directory is the archive, so a chat-worker
+roll ships the last full-deploy tree rather than a newer GitHub main.
+
+Voice-bridge is separate. That redeploy packs `vps/voice-bridge` from the
+runner's checkout and the box repo does not move. Read the commit the script
+prints (`source <ref> @ <sha>`), or grep the deployed tree, for example
 `grep -c translatorTierAllowed /opt/voice-bridge/src/index.ts`.
 
 `vps-exec.ts` runs as root on a live box, so keep the command read-only.
@@ -79,6 +88,30 @@ key.private_key_pem, command, timeoutMs}`. Wrong field names fail with
 needs the token passed explicitly or every box reports `401 Unauthenticated`.
 
 Related: [[zapier-publish-state]], [[pipe-exit-code-masks-failures]].
+
+## Full client redeploy does not fetch on the box (2026-10-16)
+
+`scripts/redeploy-deploy-client.ts` used to `git fetch` and `checkout` in the
+staged repo on each box. The https remote has no credentials, so every box
+died with `fatal: could not read Username for 'https://github.com'` before
+`deploy-client.sh` ran. The data-api schema refresh never happened, so boxes
+did not pick up `contacts.phone_unreachable_at` or `phone_unreachable_reason`.
+
+The script now packs `vps/` with `git archive` from the runner's checkout of
+`--ref` (default `main`, a ref this checkout already has; it does not fetch)
+and sends that tar on SSH stdin (`bash -s`). It then removes `.git` in the
+staged repo so `deploy-client.sh` cannot check out an old origin ref and
+replace the archive. The remote script also sets
+`SKIP_STAGED_REPO_GIT_REFRESH=1`, which `deploy-client.sh` honors by skipping
+its own fetch. The archive is ustar plus a pax
+global header, which GNU tar on the box extracts. Commit timestamps are what
+make `deploy-client.sh`'s later `rsync -a` copy changed files: an epoch mtime
+with an unchanged size would skip the new bytes (the same trap the in-process
+ustar packer fixed by recording real mtimes). A missing ref, a tree with no
+`deploy-client.sh`, or a `schema.sql` missing those two columns fails before
+any SSH. Uncommitted edits under `vps/` are warned about and not shipped.
+Per-box failure reporting is unchanged. Do not run the fleet redeploy from a
+cloud agent unless asked.
 
 ## Voice-bridge redeploy does not fetch on the box (2026-10-03)
 
