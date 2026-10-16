@@ -2287,6 +2287,17 @@ NEWCOWORKER_REPO_PATH="${NEWCOWORKER_REPO_PATH:-/opt/newcoworker-repo}"
 # and tolerates the "staging skipped / overridden" case silently. If the
 # operator has pointed VOICE_BRIDGE_SRC at a custom path that isn't a git
 # checkout, we leave it alone, their sync discipline, their source of truth.
+#
+# scripts/redeploy-deploy-client.ts unpacks vps/ from the operator machine
+# and sets SKIP_STAGED_REPO_GIT_REFRESH=1. The boxes have no GitHub
+# credentials. A fetch here fails with "could not read Username for
+# 'https://github.com'", and the checkout that follows would replace the
+# unpacked tree with whatever origin ref the box already had. Skip only
+# when the caller says the tree is already the right commit. Provisioning
+# does not set the flag, so a box that still has a checkout keeps refreshing.
+if [[ "${SKIP_STAGED_REPO_GIT_REFRESH:-}" == "1" ]]; then
+  log "Repo git refresh skipped; using the tree already staged"
+else
 if [[ "${VOICE_BRIDGE_SRC}" == "${NEWCOWORKER_REPO_PATH}/vps/voice-bridge" ]]; then
   if [[ -d "${NEWCOWORKER_REPO_PATH}/.git" ]]; then
     log "Refreshing repo at ${NEWCOWORKER_REPO_PATH} (ref=${NEWCOWORKER_REPO_REF})..."
@@ -2301,6 +2312,7 @@ if [[ "${VOICE_BRIDGE_SRC}" == "${NEWCOWORKER_REPO_PATH}/vps/voice-bridge" ]]; t
       "${NEWCOWORKER_REPO_URL}" "${NEWCOWORKER_REPO_PATH}" || \
       log "WARN: git clone failed; voice-bridge sync will be skipped"
   fi
+fi
 fi
 
 if [[ -d "${VOICE_BRIDGE_SRC}" && -f "${VOICE_BRIDGE_SRC}/docker-compose.yml" ]]; then
