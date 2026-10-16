@@ -1,13 +1,18 @@
 import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
 import {
   DEFAULT_OFFER_GRACE_MINUTES,
   applyResumeJitter,
+  calendarEventStartMs,
+  calendarReminderHoldDecision,
+  calendarReminderSendDecision,
   formatInTimeZone,
   inDailyWindow,
   nextTimeOfDayMs,
   offerRespondByMs,
   parseHHMM,
   smsQuietDecision,
+  zonedCalendarDate,
   zonedClock
 } from "../supabase/functions/_shared/ai_flows/quiet_hours";
 
@@ -171,5 +176,279 @@ describe("applyResumeJitter", () => {
     expect(a).not.toBe(b);
     expect(a).toBeGreaterThanOrEqual(base);
     expect(b).toBeLessThanOrEqual(base + 300_000);
+  });
+});
+
+/** 9:00 AM US Eastern on a date. October 2026 is EDT (UTC-4). */
+function et(day: number, hour: number, minute = 0): number {
+  return Date.UTC(2026, 9, day, hour + 4, minute);
+}
+
+const ET = "America/New_York";
+const TODAY_BODY = "Just a heads up that your call is coming up today at 8:00 AM.";
+const RECAP_BODY = "Hope today's call went well.";
+
+describe("zonedCalendarDate", () => {
+  it("returns the local calendar date", () => {
+    expect(zonedCalendarDate(phx(8, 40), PHX)).toBe("2026-06-09");
+  });
+  it("returns null for an invalid zone", () => {
+    expect(zonedCalendarDate(phx(8, 40), "Not/AZone")).toBeNull();
+  });
+});
+
+describe("calendarEventStartMs", () => {
+  it("reads a parseable starts_at and ignores everything else", () => {
+    expect(calendarEventStartMs({ starts_at: "2026-10-17T12:00:00.000Z" })).toBe(
+      Date.parse("2026-10-17T12:00:00.000Z")
+    );
+    expect(calendarEventStartMs(null)).toBeNull();
+    expect(calendarEventStartMs({})).toBeNull();
+    expect(calendarEventStartMs({ starts_at: 12 })).toBeNull();
+    expect(calendarEventStartMs({ starts_at: "not-a-date" })).toBeNull();
+    expect(calendarEventStartMs({ starts_at: "" })).toBeNull();
+  });
+});
+
+describe("calendarReminderHoldDecision", () => {
+  const event8am = et(17, 8);
+  const event10am = et(17, 10);
+  const nineAm = et(17, 9);
+  const nightBefore = et(16, 19);
+
+  it("leaves a hold alone when the run is not tied to an event start", () => {
+    expect(
+      calendarReminderHoldDecision({
+        nowMs: nightBefore,
+        heldSendMs: nineAm,
+        eventStartMs: null,
+        timeZone: ET
+      })
+    ).toEqual({ action: "hold" });
+    expect(
+      calendarReminderHoldDecision({
+        nowMs: nightBefore,
+        heldSendMs: nineAm,
+        eventStartMs: Number.NaN,
+        timeZone: ET
+      })
+    ).toEqual({ action: "hold" });
+  });
+
+  it("sends immediately when the held clock time is at or after the event and the event has not started", () => {
+    expect(
+      calendarReminderHoldDecision({
+        nowMs: nightBefore,
+        heldSendMs: nineAm,
+        eventStartMs: event8am,
+        timeZone: ET
+      })
+    ).toEqual({ action: "send_now" });
+    expect(
+      calendarReminderHoldDecision({
+        nowMs: et(17, 7),
+        heldSendMs: nineAm,
+        eventStartMs: event8am,
+        timeZone: ET,
+        body: TODAY_BODY
+      })
+    ).toEqual({ action: "send_now" });
+  });
+
+  it("keeps a hold that still lands before the event, including a today line on the event's day", () => {
+    expect(
+      calendarReminderHoldDecision({
+        nowMs: nightBefore,
+        heldSendMs: nineAm,
+        eventStartMs: event10am,
+        timeZone: ET,
+        body: TODAY_BODY
+      })
+    ).toEqual({ action: "hold" });
+    expect(
+      calendarReminderHoldDecision({
+        nowMs: nightBefore,
+        heldSendMs: nineAm,
+        eventStartMs: event10am,
+        timeZone: ET
+      })
+    ).toEqual({ action: "hold" });
+  });
+
+  it("skips a today message whose held send day is not the event's day", () => {
+    expect(
+      calendarReminderHoldDecision({
+        nowMs: nightBefore,
+        heldSendMs: nineAm,
+        eventStartMs: et(18, 15),
+        timeZone: ET,
+        body: TODAY_BODY
+      })
+    ).toEqual({ action: "skip", reason: "today_on_another_day" });
+  });
+
+  it("skips sending a today line tonight when waiting would miss an early event", () => {
+    expect(
+      calendarReminderHoldDecision({
+        nowMs: nightBefore,
+        heldSendMs: nineAm,
+        eventStartMs: event8am,
+        timeZone: ET,
+        body: TODAY_BODY
+      })
+    ).toEqual({ action: "skip", reason: "today_on_another_day" });
+  });
+
+  it("does not rewrite a follow-up hold after the event, except a today line on the wrong day", () => {
+    const after = et(17, 23);
+    expect(
+      calendarReminderHoldDecision({
+        nowMs: after,
+        heldSendMs: et(18, 9),
+        eventStartMs: et(17, 14),
+        timeZone: ET
+      })
+    ).toEqual({ action: "hold" });
+    expect(
+      calendarReminderHoldDecision({
+        nowMs: after,
+        heldSendMs: et(17, 23, 30),
+        eventStartMs: et(17, 14),
+        timeZone: ET,
+        body: RECAP_BODY
+      })
+    ).toEqual({ action: "hold" });
+    expect(
+      calendarReminderHoldDecision({
+        nowMs: after,
+        heldSendMs: et(18, 9),
+        eventStartMs: et(17, 14),
+        timeZone: ET,
+        body: RECAP_BODY
+      })
+    ).toEqual({ action: "skip", reason: "today_on_another_day" });
+  });
+
+  it("fails closed on a today line when the zone cannot be dated", () => {
+    expect(
+      calendarReminderHoldDecision({
+        nowMs: nightBefore,
+        heldSendMs: nineAm,
+        eventStartMs: event10am,
+        timeZone: "Not/AZone",
+        body: TODAY_BODY
+      })
+    ).toEqual({ action: "skip", reason: "today_on_another_day" });
+  });
+});
+
+describe("calendarReminderSendDecision", () => {
+  it("sends when there is no event to compare", () => {
+    expect(
+      calendarReminderSendDecision({
+        nowMs: et(16, 10),
+        eventStartMs: null,
+        timeZone: ET,
+        body: TODAY_BODY
+      })
+    ).toEqual({ send: true });
+    expect(
+      calendarReminderSendDecision({
+        nowMs: et(16, 10),
+        eventStartMs: Number.NaN,
+        timeZone: ET,
+        body: TODAY_BODY
+      })
+    ).toEqual({ send: true });
+  });
+
+  it("never sends a today message on a different day than the event", () => {
+    expect(
+      calendarReminderSendDecision({
+        nowMs: et(16, 14),
+        eventStartMs: et(17, 10),
+        timeZone: ET,
+        body: TODAY_BODY
+      })
+    ).toEqual({ send: false, reason: "today_on_another_day" });
+    expect(
+      calendarReminderSendDecision({
+        nowMs: et(18, 9),
+        eventStartMs: et(17, 14),
+        timeZone: ET,
+        body: RECAP_BODY
+      })
+    ).toEqual({ send: false, reason: "today_on_another_day" });
+  });
+
+  it("sends a today reminder on the event's day, before the event", () => {
+    expect(
+      calendarReminderSendDecision({
+        nowMs: et(17, 7),
+        eventStartMs: et(17, 8),
+        timeZone: ET,
+        body: TODAY_BODY
+      })
+    ).toEqual({ send: true });
+  });
+
+  it("skips an upcoming reminder that would go out at or after the event start", () => {
+    expect(
+      calendarReminderSendDecision({
+        nowMs: et(17, 9),
+        eventStartMs: et(17, 8),
+        timeZone: ET,
+        body: TODAY_BODY
+      })
+    ).toEqual({ send: false, reason: "reminder_after_event" });
+    expect(
+      calendarReminderSendDecision({
+        nowMs: et(17, 9),
+        eventStartMs: et(17, 8),
+        timeZone: ET,
+        body: "Reminder: your appointment is at 8:00 AM."
+      })
+    ).toEqual({ send: false, reason: "reminder_after_event" });
+  });
+
+  it("still sends a same-day recap after the event", () => {
+    expect(
+      calendarReminderSendDecision({
+        nowMs: et(17, 18),
+        eventStartMs: et(17, 14),
+        timeZone: ET,
+        body: RECAP_BODY
+      })
+    ).toEqual({ send: true });
+    expect(
+      calendarReminderSendDecision({
+        nowMs: et(17, 7),
+        eventStartMs: et(17, 10),
+        timeZone: ET,
+        body: "See you soon."
+      })
+    ).toEqual({ send: true });
+  });
+
+  it("fails closed when a today line cannot be dated", () => {
+    expect(
+      calendarReminderSendDecision({
+        nowMs: et(17, 7),
+        eventStartMs: et(17, 8),
+        timeZone: "Not/AZone",
+        body: TODAY_BODY
+      })
+    ).toEqual({ send: false, reason: "today_on_another_day" });
+  });
+});
+
+describe("calendar reminder wiring", () => {
+  it("the worker consults the hold and send decisions", () => {
+    const worker = readFileSync("supabase/functions/ai-flow-worker/index.ts", "utf8");
+    expect(worker).toContain("calendarReminderHoldDecision");
+    expect(worker).toContain("calendarReminderSendDecision");
+    expect(worker).toContain("function skipStaleCalendarReminder");
+    const calls = worker.match(/skipStaleCalendarReminder\(/g) ?? [];
+    expect(calls.length).toBeGreaterThanOrEqual(4);
   });
 });
