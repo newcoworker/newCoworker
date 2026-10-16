@@ -288,6 +288,18 @@ describe("varsProducedByStep", () => {
         actions: [{ kind: "click_text", target: "Go" }]
       })
     ).toEqual([]);
+    expect(varsProducedByStep({ id: "s_warm", type: "warm_call", phoneVar: "lead_phone" })).toEqual([
+      "warm_call_outcome",
+      "warm_call_outcome_continue"
+    ]);
+    expect(
+      varsProducedByStep({
+        id: "s_warm",
+        type: "warm_call",
+        phoneVar: "lead_phone",
+        saveAs: "wc"
+      })
+    ).toEqual(["wc", "wc_continue"]);
   });
 });
 

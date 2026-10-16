@@ -726,6 +726,18 @@ function StepBody({ step, coworkerEmail }: { step: FlowStep; coworkerEmail?: str
           <Row label="Saves the result as" value={step.saveAs} mono />
         </>
       );
+    case "warm_call":
+      return (
+        <>
+          <Row label="Lead phone" value={`{{vars.${step.phoneVar}}}`} mono />
+          {step.nameVar && <Row label="Lead name" value={`{{vars.${step.nameVar}}}`} mono />}
+          <Row
+            label="Offer"
+            value={step.offerTemplate ?? "Reply 1 and I'll call you, then connect the lead."}
+          />
+          <Row label="Minutes to reply" value={String(step.responseMinutes ?? 5)} />
+        </>
+      );
     case "place_ai_call":
       return (
         <>

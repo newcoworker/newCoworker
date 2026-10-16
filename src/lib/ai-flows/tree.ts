@@ -15,6 +15,7 @@
  */
 import type { BranchStep, FlowStep } from "@/lib/ai-flows/schema";
 import { callOutcomeCompanionVars } from "../../../supabase/functions/_shared/ai_flows/call_outcome_meta";
+import { warmCallProducedVars } from "../../../supabase/functions/_shared/ai_flows/warm_call";
 import { forEachOutcomeVars } from "../../../supabase/functions/_shared/ai_flows/browse";
 
 /** Where a step list lives: the trunk, one branch arm, or a branch's else. */
@@ -206,6 +207,7 @@ export function varsProducedByStep(step: FlowStep): string[] {
     const outcomeVar = step.saveAs ?? "call_outcome";
     return [outcomeVar, ...callOutcomeCompanionVars(outcomeVar)];
   }
+  if (step.type === "warm_call") return [...warmCallProducedVars(step.saveAs)];
   if (step.type === "classify") return [step.saveAs];
   if (step.type === "generate_image") return [step.saveAs];
   if (step.type === "share_document" && step.saveAs) return [step.saveAs];

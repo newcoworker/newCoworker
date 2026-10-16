@@ -1106,6 +1106,24 @@ export type FlowStep =
     }
   | {
       id: string;
+      type: "warm_call";
+      /** Var holding the lead's phone. */
+      phoneVar: string;
+      /** Var holding the lead's name, for the offer and the missed-call text. */
+      nameVar?: string;
+      /**
+       * Owner offer SMS. Absent: "Reply 1 and I'll call you, then connect {first}."
+       * The [AiFlow] prefix is added by the owner-send path, not this template.
+       */
+      offerTemplate?: string;
+      /** Minutes the owner has to reply "1". Default 5. */
+      responseMinutes?: number;
+      /** Outcome var. Default warm_call_outcome. Also produces `<saveAs>_continue`. */
+      saveAs?: string;
+      when?: StepCondition;
+    }
+  | {
+      id: string;
       type: "browse_action";
       /** Var holding the page URL (usually the same lead URL a browse used). */
       urlVar: string;

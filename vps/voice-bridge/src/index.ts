@@ -1307,6 +1307,7 @@ async function bootGeminiCall(args: {
   // customer dialing the DID (inbound). Recorded on the transcript so the
   // dashboard can tag the call.
   let callDirection: "inbound" | "outbound" = "inbound";
+  let listenOnly = false;
   {
     // The edge already flipped the session to ai_intake and pressed 1 for a
     // live seller, so getting this read wrong means Gemini would run the
@@ -1356,6 +1357,8 @@ async function bootGeminiCall(args: {
         } | null;
         reach_targets?: Record<string, unknown> | null;
         flow_run?: FlowRunLink | null;
+        listen_only?: boolean;
+        warm_call?: { listen_only?: boolean } | null;
         star_alerts?: boolean;
         /**
          * The step's authored voicemailTemplate, snapshotted by
@@ -1367,6 +1370,7 @@ async function bootGeminiCall(args: {
         no_answer_summary_note?: string;
       };
       if (ctx.outbound === true) callDirection = "outbound";
+      if (ctx.listen_only === true || ctx.warm_call?.listen_only === true) listenOnly = true;
       intakeStarFrame = ctx.star_alerts === true;
       intakeVoicemailScript =
         typeof ctx.voicemail?.script === "string" ? ctx.voicemail.script.trim() : "";
@@ -2336,10 +2340,11 @@ async function bootGeminiCall(args: {
         finalNudgeBeforeMs,
         businessName,
         businessTimezone,
-        transfer,
-        hangup,
-        voicemail,
-        dtmf,
+        listenOnly,
+        transfer: listenOnly ? undefined : transfer,
+        hangup: listenOnly ? undefined : hangup,
+        voicemail: listenOnly ? undefined : voicemail,
+        dtmf: listenOnly ? undefined : dtmf,
         detachMedia,
         direction: callDirection,
         salesModeNote,
@@ -2348,7 +2353,7 @@ async function bootGeminiCall(args: {
         // and record_customer_interaction. A spoofed v1 caller resolves to
         // "" → no interaction is written against another contact (#268).
         callerE164: trustedFromE164,
-        voiceTools,
+        voiceTools: listenOnly ? undefined : voiceTools,
         transcriptAdapter,
         customerMemorySummary,
         flowContextNote,
