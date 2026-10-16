@@ -159,6 +159,7 @@ async function originateWarmOwner(
     to: req.ownerE164,
     from: fromDid,
     timeoutSecs: ownerDial.timeoutSecs,
+    answeringMachineDetection: ownerDial.answeringMachineDetection,
     clientState,
     commandId: `warm-owner-${req.runId.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 80)}`
   });

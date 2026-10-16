@@ -257,9 +257,10 @@ describe("decideWarmCallHangup", () => {
       decideWarmCallHangup({
         role: "owner",
         answered: true,
-        machine: true,
-        bridged: true,
-        leadDialed: true
+        machine: false,
+        bridged: false,
+        leadDialed: true,
+        ownerMachine: true
       })
     ).toEqual({
       resume: "owner_no_answer",
@@ -269,25 +270,18 @@ describe("decideWarmCallHangup", () => {
     });
     expect(
       decideWarmCallHangup({
-        role: "lead",
+        role: "owner",
         answered: true,
-        machine: false,
+        machine: true,
         bridged: true,
-        leadDialed: true,
-        screening: true
+        leadDialed: true
       })
-    ).toEqual({ resume: "lead_no_answer", sendFollowUp: true, hangupOwner: true, hangupLead: false });
-    expect(
-      decideWarmCallHangup({
-        role: "lead",
-        answered: true,
-        machine: false,
-        bridged: true,
-        leadDialed: true,
-        screening: true,
-        human: true
-      })
-    ).toEqual({ resume: "connected", sendFollowUp: false, hangupOwner: false, hangupLead: false });
+    ).toEqual({
+      resume: "lead_no_answer",
+      sendFollowUp: true,
+      hangupOwner: false,
+      hangupLead: false
+    });
   });
 });
 
@@ -469,7 +463,7 @@ describe("warm call dial plan", () => {
     expect(warmCallLeadAmd({ screening: false, greeting: "machine_resolved", verdict: null })).toBe("stamp");
     expect(warmCallLeadAmd({ screening: false, greeting: null, verdict: "machine" })).toBe("stamp");
     expect(warmCallLeadAmd({ screening: false, greeting: "noted", verdict: null })).toBe("ignore");
-    expect(warmCallLeadAmd({ screening: false, greeting: null, verdict: "human" })).toBe("human");
+    expect(warmCallLeadAmd({ screening: false, greeting: null, verdict: "human" })).toBe("ignore");
     expect(warmCallLeadAmd({ screening: false, greeting: null, verdict: "not_sure" })).toBe("ignore");
     expect(warmCallLeadAmd({ screening: false, greeting: null, verdict: null })).toBe("ignore");
   });

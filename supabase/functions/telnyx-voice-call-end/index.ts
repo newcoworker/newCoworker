@@ -939,12 +939,6 @@ async function handleMachineDetection(
         await clearProvisionalMachine(supabase, callControlId, { ios_screening: screening });
       } else if (action === "stamp") {
         await stampMachine(supabase, callControlId);
-      } else if (action === "human") {
-        const { error: humanErr } = await supabase.rpc("voice_session_context_merge", {
-          p_call_control_id: callControlId,
-          p_patch: { warm_party: "human", machine_detected: false }
-        });
-        if (humanErr) console.error("warm call: human stamp failed", humanErr);
       }
       return jsonOk("warm_call_machine_kept");
     }
@@ -1832,12 +1826,13 @@ async function handleHandoffLifecycle(
     const warmHangup = readWarmCallSession(obSess?.context);
     if (warmHangup) {
       const flags = warmCallLegFlags(obSess?.context);
-      // The mailbox stamp lives on the LEAD leg. The owner often hangs up
-      // first, after leaving the message, and that leg has no stamp of its
-      // own. Re-read a few times: the AMD webhook can still be in flight,
-      // and a premature "connected" would skip the "just tried you" text.
-      let machine = flags.machine;
-      if (!machine && flags.bridged) {
+      // A mailbox stamp on the OWNER session means the owner's own voicemail
+      // answered. A stamp on the LEAD session means the owner left a message.
+      // Those must not share one flag: the second one still needs the
+      // missed-lead text.
+      const ownerMachine = warmHangup.role === "owner" && flags.machine;
+      let machine = ownerMachine ? false : flags.machine;
+      if (!machine && !ownerMachine && flags.bridged) {
         const leadLegId = warmHangup.role === "lead" ? callControlId : obSess?.context?.lead_leg_id;
         if (typeof leadLegId === "string" && leadLegId) {
           machine = await warmMachineStamped(supabase, leadLegId);
@@ -1849,8 +1844,7 @@ async function handleHandoffLifecycle(
         machine,
         bridged: flags.bridged,
         leadDialed: flags.leadDialed,
-        screening: flags.screening,
-        human: flags.human
+        ownerMachine
       });
       let followUpLanded = true;
       if (decision.sendFollowUp) {
