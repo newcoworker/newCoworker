@@ -908,6 +908,12 @@ set -a && source .env && set +a
 npx tsx scripts/redeploy-deploy-client.ts --business <uuid> --ref main
 ```
 
+`--ref` is a commit the machine running the script already has (`main`,
+`origin/main`, or a sha). The script packs `vps/` at that commit and extracts
+it on the box over SSH. The box does not contact GitHub. A ref this checkout
+does not have fails before any SSH. The full `deploy-client.sh` still runs,
+including the data-api schema refresh.
+
 Because the redeploy injects the **DB** per-tenant token (not the shared env value), a
 routine fleet redeploy never re-stamps the shared secret over a rotated tenant, and
 running it against a legacy box still on the shared token transparently rotates it onto
