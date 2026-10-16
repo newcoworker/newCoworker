@@ -305,6 +305,14 @@ function upcomingReminder(body: string): boolean {
   );
 }
 
+/**
+ * A "today" line that is still pitching the event as upcoming. A booking
+ * confirmation or a thank-you can say "today" without being that reminder.
+ */
+function todayUpcoming(body: string | null | undefined): boolean {
+  return typeof body === "string" && messageSaysToday(body) && upcomingReminder(body);
+}
+
 /** Parse trigger.starts_at. Null when this run is not anchored to an event. */
 export function calendarEventStartMs(
   trigger: { starts_at?: unknown } | null | undefined
@@ -339,7 +347,7 @@ export function calendarReminderHoldDecision(input: {
 }): CalendarReminderHold {
   const start = input.eventStartMs;
   if (start === null || !Number.isFinite(start)) return { action: "hold" };
-  const saysToday = typeof input.body === "string" && messageSaysToday(input.body);
+  const saysToday = todayUpcoming(input.body);
   if (input.nowMs >= start) {
     if (saysToday && !sameLocalDay(input.heldSendMs, start, input.timeZone)) {
       return { action: "skip", reason: "today_on_another_day" };
@@ -366,9 +374,9 @@ export type CalendarReminderSend =
  * Whether a message that is about to go out may name the event as "today"
  * or still pitch it as upcoming. No event start means this is not that
  * reminder, so the send proceeds. A missing zone cannot prove the day, so
- * the day check does not skip. A post-event note that merely says
- * "reminder" or "don't forget" still sends. Only a line that says "today"
- * and still pitches the call as upcoming is dropped once the event has started.
+ * the day check does not skip. The day check and the after-start check
+ * only apply to a line that says "today" and still pitches the call as
+ * upcoming. A confirmation, a thank-you, or a post-event "reminder" still sends.
  */
 export function calendarReminderSendDecision(input: {
   nowMs: number;
@@ -379,14 +387,11 @@ export function calendarReminderSendDecision(input: {
   const start = input.eventStartMs;
   if (start === null || !Number.isFinite(start)) return { send: true };
   const zone = input.timeZone?.trim() ?? "";
-  if (zone && messageSaysToday(input.body) && !sameLocalDay(input.nowMs, start, zone)) {
+  const upcomingToday = todayUpcoming(input.body);
+  if (zone && upcomingToday && !sameLocalDay(input.nowMs, start, zone)) {
     return { send: false, reason: "today_on_another_day" };
   }
-  if (
-    input.nowMs >= start &&
-    messageSaysToday(input.body) &&
-    upcomingReminder(input.body)
-  ) {
+  if (input.nowMs >= start && upcomingToday) {
     return { send: false, reason: "reminder_after_event" };
   }
   return { send: true };

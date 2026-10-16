@@ -326,6 +326,15 @@ describe("calendarReminderHoldDecision", () => {
         timeZone: ET,
         body: RECAP_BODY
       })
+    ).toEqual({ action: "hold" });
+    expect(
+      calendarReminderHoldDecision({
+        nowMs: after,
+        heldSendMs: et(18, 9),
+        eventStartMs: et(17, 14),
+        timeZone: ET,
+        body: TODAY_BODY
+      })
     ).toEqual({ action: "skip", reason: "today_on_another_day" });
   });
 
@@ -371,6 +380,25 @@ describe("calendarReminderSendDecision", () => {
         body: TODAY_BODY
       })
     ).toEqual({ send: false, reason: "today_on_another_day" });
+  });
+
+  it("still sends a confirmation or a thank-you that says today on another day", () => {
+    expect(
+      calendarReminderSendDecision({
+        nowMs: et(16, 14),
+        eventStartMs: et(23, 10),
+        timeZone: ET,
+        body: "Thanks for booking today. Call us today if you need to change it."
+      })
+    ).toEqual({ send: true });
+    expect(
+      calendarReminderSendDecision({
+        nowMs: et(18, 9),
+        eventStartMs: et(17, 14),
+        timeZone: ET,
+        body: "Thanks for coming in today."
+      })
+    ).toEqual({ send: true });
     expect(
       calendarReminderSendDecision({
         nowMs: et(18, 9),
@@ -378,7 +406,7 @@ describe("calendarReminderSendDecision", () => {
         timeZone: ET,
         body: RECAP_BODY
       })
-    ).toEqual({ send: false, reason: "today_on_another_day" });
+    ).toEqual({ send: true });
   });
 
   it("sends a today reminder on the event's day, before the event", () => {
