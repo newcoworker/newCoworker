@@ -25,6 +25,8 @@ function fakeClient(opts: {
   countThrows?: boolean;
   doNotContact?: boolean;
   dncError?: string;
+  unreachable?: boolean;
+  unreachableError?: string;
 }) {
   const filters: Record<string, unknown> = {};
   const client = {
@@ -40,19 +42,36 @@ function fakeClient(opts: {
     from: (table: string) => {
       filters.table = table;
       if (table === "contacts") {
+        let selectColumns = "";
         const contacts = {
-          select: () => contacts,
+          select: (columns: string) => {
+            selectColumns = columns;
+            return contacts;
+          },
           eq: () => contacts,
           or: () => contacts,
-          limit: () =>
-            Promise.resolve(
+          limit: () => {
+            if (selectColumns === "phone_unreachable_at") {
+              return Promise.resolve(
+                opts.unreachableError
+                  ? { data: null, error: { message: opts.unreachableError } }
+                  : {
+                      data: opts.unreachable
+                        ? [{ phone_unreachable_at: "2026-08-06T00:00:00.000Z" }]
+                        : [],
+                      error: null
+                    }
+              );
+            }
+            return Promise.resolve(
               opts.dncError
                 ? { data: null, error: { message: opts.dncError } }
                 : {
                     data: opts.doNotContact ? [{ do_not_contact: true }] : [],
                     error: null
                   }
-            )
+            );
+          }
         };
         return contacts;
       }
@@ -141,6 +160,20 @@ describe("callDialGuard: consent", () => {
     await expect(
       callDialGuard(client, { businessId: BIZ, toE164: LEAD, nowMs: NOW })
     ).rejects.toThrow(/do_not_contact lookup: db down/);
+  });
+
+  it("refuses a number the carrier permanently cannot reach", async () => {
+    const { client } = fakeClient({ unreachable: true });
+    await expect(
+      callDialGuard(client, { businessId: BIZ, toE164: LEAD, nowMs: NOW })
+    ).resolves.toEqual({ allowed: false, reason: CALL_REASON.NUMBER_NOT_REACHABLE });
+  });
+
+  it("throws rather than dialing when the unreachable lookup errors", async () => {
+    const { client } = fakeClient({ unreachableError: "db down" });
+    await expect(
+      callDialGuard(client, { businessId: BIZ, toE164: LEAD, nowMs: NOW })
+    ).rejects.toThrow(/phone_unreachable lookup: db down/);
   });
 });
 

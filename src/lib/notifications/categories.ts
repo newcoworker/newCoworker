@@ -30,6 +30,9 @@ export function resolveNotificationCategory(kind: string): NotificationCategory 
     // the same kind of fact: muting leads must not hide "please stop calling".
     case "contact_email_bounce":
     case "do_not_contact":
+    // A carrier-dead number is the tenant's to act on (call another way,
+    // fix the lead). Muting leads must not hide it.
+    case "number_not_reachable":
       return "system";
     default:
       return "general";

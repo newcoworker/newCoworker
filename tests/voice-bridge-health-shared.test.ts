@@ -4,7 +4,9 @@ import {
   DEFAULT_SETTLEMENT_STUCK_SECONDS,
   computeStaleBridges,
   computeStuckSettlements,
+  attachVmPowerToStaleBridges,
   formatAlertSummary,
+  formatStaleBridgeLogMessage,
   parsePositiveInt,
   postWebhook,
   type AlertPayload,
@@ -472,5 +474,72 @@ describe("formatAlertEmailBody", () => {
     }));
     const body = formatAlertEmailBody({ ...payload, stale_bridges: [], stuck_settlements: many });
     expect(body).toContain("and 15 more");
+  });
+
+  it("says server powered off when Hostinger reports the VM stopped, and bridge stale otherwise", () => {
+    const off = formatAlertEmailBody({
+      ...payload,
+      stale_bridges: [{ ...payload.stale_bridges[0], vm_power: "stopped" }],
+      stuck_settlements: []
+    });
+    expect(off).toContain("server powered off");
+    const stale = formatAlertEmailBody({ ...payload, stuck_settlements: [] });
+    expect(stale).toContain("bridge stale");
+  });
+});
+
+describe("formatStaleBridgeLogMessage", () => {
+  it("names the condition and says calls are forwarded or sent to voicemail", () => {
+    expect(
+      formatStaleBridgeLogMessage({
+        business_id: "biz-1",
+        bridge_last_heartbeat_at: null,
+        age_seconds: -1,
+        vm_power: "stopped"
+      })
+    ).toContain("server powered off");
+    expect(
+      formatStaleBridgeLogMessage({
+        business_id: "biz-1",
+        bridge_last_heartbeat_at: "2026-08-19T11:40:00Z",
+        age_seconds: 1200
+      })
+    ).toContain("bridge stale (last: 2026-08-19T11:40:00Z)");
+  });
+});
+
+describe("attachVmPowerToStaleBridges", () => {
+  it("looks up each distinct vm once, caches a thrown lookup as unknown, and skips a missing id", async () => {
+    const lookup = vi
+      .fn()
+      .mockResolvedValueOnce("stopped")
+      .mockRejectedValueOnce(new Error("down"));
+    const vmIds = new Map<string, string | null>([
+      ["biz-a", "42"],
+      ["biz-b", "42"],
+      ["biz-c", "99"],
+      ["biz-d", "  "],
+      ["biz-e", null]
+    ]);
+    const bridges = ["biz-a", "biz-b", "biz-c", "biz-d", "biz-e"].map((business_id) => ({
+      business_id,
+      bridge_last_heartbeat_at: "2026-08-19T11:40:00Z",
+      age_seconds: 1200
+    }));
+    const out = await attachVmPowerToStaleBridges({
+      bridges,
+      hostingerVmIdByBusiness: vmIds,
+      lookup
+    });
+    expect(out.map((b) => b.vm_power)).toEqual([
+      "stopped",
+      "stopped",
+      "unknown",
+      "unknown",
+      "unknown"
+    ]);
+    expect(lookup).toHaveBeenCalledTimes(2);
+    expect(lookup).toHaveBeenNthCalledWith(1, "42");
+    expect(lookup).toHaveBeenNthCalledWith(2, "99");
   });
 });

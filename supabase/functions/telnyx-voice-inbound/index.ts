@@ -39,9 +39,11 @@ import {
   telnyxAnswerWithStream,
   telnyxHangupCall,
   telnyxSendDtmf,
+  rejectIncomingCall,
   telnyxSpeak,
   telnyxTransferCall
 } from "../_shared/telnyx_call_actions.ts";
+import { inboundBridgeRoute } from "../_shared/inbound_bridge_route.ts";
 import {
   AI_FIRST_BRIEF_LOOKBACK_MINUTES,
   buildHandoffContext,
@@ -1503,6 +1505,119 @@ serve(async (req: Request) => {
     }
   }
 
+  // Bridge liveness, before we reserve. A stale heartbeat or a missing media
+  // origin means the AI cannot take the call. Forward to the business's
+  // configured number, or reject so carrier voicemail can take it. The next
+  // inbound call reads the heartbeat again, so a recovered bridge returns
+  // to the AI path with no sticky flag. This does not reserve: it is not
+  // an AI call.
+  const { data: settings } = await supabase
+    .from("business_telnyx_settings")
+    .select(
+      "bridge_last_heartbeat_at, bridge_media_wss_origin, bridge_media_path, translator_mode_enabled, forward_to_e164"
+    )
+    .eq("business_id", businessId)
+    .maybeSingle();
+
+  const heartbeatTtlSec = (() => {
+    const raw = Number(Deno.env.get("BRIDGE_HEARTBEAT_TTL_SEC") ?? "150");
+    return Number.isFinite(raw) && raw >= 60 ? Math.floor(raw) : 150;
+  })();
+  const hb = settings?.bridge_last_heartbeat_at
+    ? new Date(settings.bridge_last_heartbeat_at as string).getTime()
+    : 0;
+  const originPreview =
+    (routeRow.media_wss_origin as string | null) ??
+    (settings?.bridge_media_wss_origin as string | null) ??
+    defaultBridgeOrigin;
+  const heartbeatFresh = Boolean(hb) && Date.now() - hb <= heartbeatTtlSec * 1000;
+  const bridgeUp = heartbeatFresh && Boolean((originPreview ?? "").trim());
+  const failover = inboundBridgeRoute({
+    bridgeUp,
+    forwardToE164: (settings as { forward_to_e164?: string | null } | null)?.forward_to_e164
+  });
+  if (failover.kind === "forward") {
+    const answered = await telnyxAnswerPlain(apiKey, callControlId);
+    if (!answered.ok) {
+      const answerErr = await answered.text();
+      if (!isCallAlreadyEndedResponse(answered.status, answerErr)) {
+        console.error("bridge-down answer failed", answered.status, answerErr.slice(0, 300));
+      }
+      return jsonOk(isCallAlreadyEndedResponse(answered.status, answerErr)
+        ? "bridge_down_caller_gone"
+        : "bridge_down_answer_failed");
+    }
+    const transferRes = await telnyxTransferCall(apiKey, callControlId, failover.toE164, {
+      clientState: encodeWtClientState({
+        businessId,
+        callerE164: fromE164Informational ?? "",
+        recipientE164: failover.toE164
+      })
+    });
+    if (!transferRes.ok) {
+      const errText = await transferRes.text();
+      console.error("bridge-down transfer failed", transferRes.status, errText.slice(0, 300));
+      await telemetryRecord(supabase, "voice_bridge_down_forward_failed", {
+        business_id: businessId,
+        call_control_id: callControlId,
+        http_status: transferRes.status
+      });
+      await systemLog(supabase, {
+        businessId,
+        source: "voice",
+        level: "error",
+        event: "voice_bridge_down_forward_failed",
+        message: `Bridge-down transfer refused by Telnyx (HTTP ${transferRes.status})`,
+        payload: { call_control_id: callControlId, http_status: transferRes.status }
+      });
+      const sp = await telnyxSpeak(
+        apiKey,
+        callControlId,
+        voiceMessageForLocale("VOICE_MSG_SAFE_MODE_FORWARD_FAILED", voiceLocale),
+        "female",
+        fetch,
+        voiceTtsLang
+      );
+      if (!sp.ok) {
+        console.error("bridge-down failure speak", sp.status, (await sp.text()).slice(0, 300));
+      }
+      const hup = await telnyxHangupCall(apiKey, callControlId);
+      if (!hup.ok) {
+        console.error("bridge-down failure hangup", hup.status, (await hup.text()).slice(0, 300));
+      }
+      return jsonOk("bridge_down_forward_failed");
+    }
+    await telemetryRecord(supabase, "voice_bridge_down_forwarded", {
+      business_id: businessId,
+      call_control_id: callControlId
+    });
+    await systemLog(supabase, {
+      businessId,
+      source: "voice",
+      level: "info",
+      event: "voice_bridge_down_forwarded",
+      message: "Inbound call forwarded because the voice bridge is down",
+      payload: { call_control_id: callControlId, to: failover.toE164 }
+    });
+    return jsonOk("bridge_down_forwarded");
+  }
+  if (failover.kind === "voicemail") {
+    await rejectIncomingCall(apiKey, callControlId, "USER_BUSY");
+    await telemetryRecord(supabase, "voice_bridge_down_voicemail", {
+      business_id: businessId,
+      call_control_id: callControlId
+    });
+    await systemLog(supabase, {
+      businessId,
+      source: "voice",
+      level: "info",
+      event: "voice_bridge_down_voicemail",
+      message: "Inbound call sent to voicemail because the voice bridge is down and no forward number is set",
+      payload: { call_control_id: callControlId }
+    });
+    return jsonOk("bridge_down_voicemail");
+  }
+
   // System-level voice budget gate: every path that will spend Gemini voice
   // minutes reserves through the same helper (telnyx-voice-call-end's AI takeover
   // does too). A non-ok result means we must not open the AI bridge.
@@ -1590,71 +1705,15 @@ serve(async (req: Request) => {
     });
   }
 
-  const { data: settings } = await supabase
-    .from("business_telnyx_settings")
-    .select(
-      "bridge_last_heartbeat_at, bridge_media_wss_origin, bridge_media_path, translator_mode_enabled"
-    )
-    .eq("business_id", businessId)
-    .maybeSingle();
-
-  // Plan §5 health hysteresis: the bridge posts a heartbeat every 30s. A single missed write
-  // (e.g. transient DB hiccup or cold restart) should NOT flip inbound calls to the degraded
-  // path. Default TTL = 150s requires roughly 5 missed beats before we declare the bridge down,
-  // which is a hard-failure signal rather than flap. Operators can tune this via env.
-  const heartbeatTtlSec = (() => {
-    const raw = Number(Deno.env.get("BRIDGE_HEARTBEAT_TTL_SEC") ?? "150");
-    return Number.isFinite(raw) && raw >= 60 ? Math.floor(raw) : 150;
-  })();
-  const hb = settings?.bridge_last_heartbeat_at
-    ? new Date(settings.bridge_last_heartbeat_at as string).getTime()
-    : 0;
-  if (!hb || Date.now() - hb > heartbeatTtlSec * 1000) {
-    await answerThenSpeak(
-      apiKey,
-      callControlId,
-      voiceMessageForLocale("VOICE_MSG_BRIDGE_DEGRADED", voiceLocale),
-      fetch,
-      voiceTtsLang
-    );
-    const { error: relErr } = await supabase.rpc("voice_release_reservation_on_answer_fail", {
-      p_call_control_id: callControlId
-    });
-    if (relErr) console.error("voice_release_reservation_on_answer_fail", relErr);
-    return new Response(JSON.stringify({ ok: true, path: "bridge_down" }), {
-      status: 200,
-      headers: { "Content-Type": "application/json" }
-    });
-  }
-
-  const origin =
-    (routeRow.media_wss_origin as string | null) ??
-    (settings?.bridge_media_wss_origin as string | null) ??
-    defaultBridgeOrigin;
+  // Failover already ran before the reservation when the bridge was down.
+  // Reaching here means the heartbeat is fresh and a media origin exists.
+  const origin = originPreview;
   const pathRaw =
     (routeRow.media_path as string | null) ??
     (settings?.bridge_media_path as string | null) ??
     "/voice/stream";
   const pathTrimmed = pathRaw.trim().replace(/\/+$/, "") || "/voice/stream";
   const path = pathTrimmed.startsWith("/") ? pathTrimmed : `/${pathTrimmed}`;
-
-  if (!origin) {
-    await answerThenSpeak(
-      apiKey,
-      callControlId,
-      voiceMessageForLocale("VOICE_MSG_BRIDGE_DEGRADED", voiceLocale),
-      fetch,
-      voiceTtsLang
-    );
-    const { error: relErr } = await supabase.rpc("voice_release_reservation_on_answer_fail", {
-      p_call_control_id: callControlId
-    });
-    if (relErr) console.error("voice_release_reservation_on_answer_fail", relErr);
-    return new Response(JSON.stringify({ ok: true, path: "no_bridge_origin" }), {
-      status: 200,
-      headers: { "Content-Type": "application/json" }
-    });
-  }
 
   if (!envVoiceAiStreamEnabled()) {
     await answerThenSpeak(

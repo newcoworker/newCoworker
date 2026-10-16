@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   classifyTelnyxDialFailure,
+  ingestTelnyxDialError,
+  NUMBER_NOT_REACHABLE_ERROR,
+  originateAttemptRetryable,
   composeRingoutOwnerSms,
   encodeOutboundClientState,
   buildPlaceCallOriginatePayload,
@@ -497,6 +500,7 @@ describe("classifyTelnyxDialFailure", () => {
     });
     expect(classifyTelnyxDialFailure(403, body)).toEqual({
       capacity: true,
+      badNumber: false,
       code: "90010",
       title: "Channel limit exceeded"
     });
@@ -505,6 +509,7 @@ describe("classifyTelnyxDialFailure", () => {
   it("classifies the SIP-derived wording as capacity even when the body is not JSON", () => {
     const out = classifyTelnyxDialFailure(403, "403 User channel limit exceeded D1");
     expect(out.capacity).toBe(true);
+    expect(out.badNumber).toBe(false);
     expect(out.code).toBeNull();
     expect(out.title).toBeNull();
   });
@@ -515,6 +520,7 @@ describe("classifyTelnyxDialFailure", () => {
     });
     expect(classifyTelnyxDialFailure(403, body)).toEqual({
       capacity: false,
+      badNumber: false,
       code: "10009",
       title: "Authentication failed"
     });
@@ -529,30 +535,96 @@ describe("classifyTelnyxDialFailure", () => {
   it("tolerates malformed bodies (no crash, no capacity)", () => {
     expect(classifyTelnyxDialFailure(403, "<html>gateway error</html>")).toEqual({
       capacity: false,
+      badNumber: false,
       code: null,
       title: null
     });
-    expect(classifyTelnyxDialFailure(403, "")).toEqual({ capacity: false, code: null, title: null });
+    expect(classifyTelnyxDialFailure(403, "")).toEqual({
+      capacity: false,
+      badNumber: false,
+      code: null,
+      title: null
+    });
   });
 
   it("handles valid JSON with no errors array (and a literal null body)", () => {
     expect(classifyTelnyxDialFailure(403, "{}")).toEqual({
       capacity: false,
+      badNumber: false,
       code: null,
       title: null
     });
     expect(classifyTelnyxDialFailure(403, "null")).toEqual({
       capacity: false,
+      badNumber: false,
       code: null,
       title: null
     });
   });
 
-  it("ignores empty/non-string code and title fields", () => {
+  it("keeps a numeric Telnyx code and ignores a blank title", () => {
     const body = JSON.stringify({ errors: [{ code: 90010, title: "  " }] });
     const out = classifyTelnyxDialFailure(403, body);
-    expect(out.code).toBeNull();
-    expect(out.title).toBeNull();
+    expect(out).toEqual({
+      capacity: false,
+      badNumber: false,
+      code: "90010",
+      title: null
+    });
+  });
+
+  it("ignores a code that is neither a string nor a number", () => {
+    const body = JSON.stringify({ errors: [{ code: { n: 1 }, title: "" }] });
+    expect(classifyTelnyxDialFailure(403, body)).toEqual({
+      capacity: false,
+      badNumber: false,
+      code: null,
+      title: null
+    });
+  });
+
+  it("flags Telnyx 10010, including a numeric code, as a permanent bad number", () => {
+    const body = JSON.stringify({ errors: [{ code: 10010, title: "D50" }] });
+    expect(classifyTelnyxDialFailure(422, body)).toEqual({
+      capacity: false,
+      badNumber: true,
+      code: "10010",
+      title: "D50"
+    });
+  });
+});
+
+describe("ingestTelnyxDialError", () => {
+  it("reads 10010 from a body whose first 300 characters are not valid JSON", () => {
+    const detail = "x".repeat(400);
+    const full = JSON.stringify({ errors: [{ detail, code: "10010", title: "No LRN" }] });
+    expect(full.length).toBeGreaterThan(300);
+    const snippetAlone = full.slice(0, 300);
+    expect(() => JSON.parse(snippetAlone)).toThrow();
+    const { failure, snippet } = ingestTelnyxDialError(422, full);
+    expect(failure).toEqual({
+      capacity: false,
+      badNumber: true,
+      code: "10010",
+      title: "No LRN"
+    });
+    expect(snippet).toBe(snippetAlone);
+    expect(snippet.length).toBe(300);
+  });
+});
+
+describe("originateAttemptRetryable", () => {
+  it("retries a dial that never started", () => {
+    expect(originateAttemptRetryable({ dialed: false, error: "budget" })).toBe(true);
+  });
+
+  it("does not retry a 10010, a placed call, or a missing result", () => {
+    expect(originateAttemptRetryable(null)).toBe(false);
+    expect(originateAttemptRetryable({ dialed: true })).toBe(false);
+    expect(originateAttemptRetryable({})).toBe(false);
+    expect(
+      originateAttemptRetryable({ dialed: false, error: NUMBER_NOT_REACHABLE_ERROR })
+    ).toBe(false);
   });
 });
 

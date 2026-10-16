@@ -1,0 +1,46 @@
+---
+name: voice-reliability-10010-and-bridge-recovery
+description: Telnyx 10010 is a permanent bad number; stale bridges auto-recover under a cooldown, and inbound calls forward or go to voicemail
+metadata:
+  type: project
+---
+
+# Voice reliability: dead numbers and a stale bridge (2026-10-16)
+
+Telnyx **10010** (D50, US/CA number with no valid LRN) is permanent. Parse the
+full POST /v2/calls body before truncating it to 300 characters, or `code` and
+`title` come back null. Flag `contacts.phone_unreachable_at` (not
+`do_not_contact`). Originate returns `dialed: false` and
+`error: number_not_reachable`, which is **not** retryable. The ledger stays
+`blocked` so it does not count as a rung and the occurrence does not dial
+again. The flow still continues (`kind: "ok"`, outcome not placed) so a later
+route to the team runs. Log and notify at info, phrase "number not reachable".
+Do not write `voice_outbound_dial_failed` at level error.
+
+`contacts` is one of the residency moved tables. A new column has to land in
+`vps/data-api/schema.sql` in the same PR or the box replay stops. The live
+generator cannot see a column that is not applied yet, so add the
+`create table` column and the `add column if not exists` line by hand in the
+generator's shape.
+
+A stale bridge (health cron, every 5 minutes) does not drop the caller.
+Each inbound call re-reads the heartbeat: forward to
+`business_telnyx_settings.forward_to_e164`, or reject with USER_BUSY so
+carrier voicemail can take it. No reservation on those paths.
+
+Auto-recovery waits for **2 consecutive** `voice_bridge_stale` rows (about 10
+minutes; a prior row within 12 minutes still counts). Then it reads Hostinger
+state. `stopped` calls POST /start. `running` SSHes
+`docker compose restart voice-bridge` through
+`/api/internal/voice-bridge-auto-recover`, and POST /restart is only the
+fallback. `suspended` is "server powered off" in the alert and is **not**
+started. Cooldown 30 minutes, max 3 attempts per 24 hours, stored as
+telemetry `voice_bridge_auto_recover`. A failed history read does not act.
+Every attempt emails the platform owner, separate from the hourly health
+digest. Write the new stale log **after** planning so this run is not one of
+its own prior checks.
+
+Docker is `systemctl enable`d in `deploy-client.sh`. The bridge compose
+service is `restart: unless-stopped`. That brings containers back after a
+reboot. It does not power a Hostinger VM on. Only the health cron's start
+call does that, under the guards above.

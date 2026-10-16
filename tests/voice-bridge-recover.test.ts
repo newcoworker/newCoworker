@@ -1,0 +1,618 @@
+import { describe, expect, it, vi } from "vitest";
+import {
+  RECOVERY_ATTEMPT_WINDOW_MS,
+  RECOVERY_COOLDOWN_MS,
+  RECOVERY_CONSECUTIVE_GAP_MS,
+  RECOVERY_MAX_ATTEMPTS,
+  formatRecoveryAlert,
+  performPlannedRecovery,
+  planBridgeRecovery,
+  requestBridgeContainerRestart,
+  runStaleBridgeRecoveries,
+  staleCheckStreak
+} from "../supabase/functions/_shared/voice_bridge_recover";
+
+const NOW = Date.parse("2026-10-16T18:00:00.000Z");
+const BIZ = "621a5b0d-c2ad-449f-9d74-9d50e7b27fa3";
+
+function iso(ms: number): string {
+  return new Date(ms).toISOString();
+}
+
+describe("staleCheckStreak", () => {
+  it("counts this check as 1 when there is no prior row", () => {
+    expect(staleCheckStreak([], NOW)).toBe(1);
+  });
+
+  it("extends through prior rows inside the gap, newest first, and stops at a gap", () => {
+    const recent = iso(NOW - 5 * 60 * 1000);
+    const also = iso(NOW - 10 * 60 * 1000);
+    const old = iso(NOW - 30 * 60 * 1000);
+    expect(staleCheckStreak([recent, also, old], NOW)).toBe(3);
+    expect(staleCheckStreak([recent, old, also], NOW)).toBe(2);
+  });
+
+  it("counts a prior row that lands exactly on the gap", () => {
+    const edge = iso(NOW - RECOVERY_CONSECUTIVE_GAP_MS);
+    expect(staleCheckStreak([edge], NOW, RECOVERY_CONSECUTIVE_GAP_MS)).toBe(2);
+    expect(staleCheckStreak([iso(NOW - RECOVERY_CONSECUTIVE_GAP_MS - 1)], NOW)).toBe(1);
+  });
+
+  it("skips an unparseable timestamp and still counts a later in-gap row", () => {
+    const recent = iso(NOW - 60 * 1000);
+    expect(staleCheckStreak(["not-a-date", recent], NOW)).toBe(2);
+  });
+});
+
+describe("planBridgeRecovery", () => {
+  const base = {
+    streak: 2,
+    vmId: "42",
+    vmState: "stopped",
+    attemptAts: [] as string[],
+    nowMs: NOW
+  };
+
+  it("observes until the second consecutive check, even if the VM is stopped", () => {
+    expect(planBridgeRecovery({ ...base, streak: 1 })).toBe("observing");
+  });
+
+  it("does nothing without a vm id or a readable state", () => {
+    expect(planBridgeRecovery({ ...base, vmId: null })).toBe("no_vm");
+    expect(planBridgeRecovery({ ...base, vmId: "   " })).toBe("no_vm");
+    expect(planBridgeRecovery({ ...base, vmState: null })).toBe("vm_unknown");
+    expect(planBridgeRecovery({ ...base, vmState: "  " })).toBe("vm_unknown");
+  });
+
+  it("stops after the max attempts in the window, ignoring junk and out-of-window rows", () => {
+    const attempts = [
+      "nope",
+      iso(NOW - RECOVERY_ATTEMPT_WINDOW_MS - 1000),
+      iso(NOW + 1000),
+      iso(NOW - 60 * 60 * 1000),
+      iso(NOW - 2 * 60 * 60 * 1000),
+      iso(NOW - 3 * 60 * 60 * 1000)
+    ];
+    expect(planBridgeRecovery({ ...base, attemptAts: attempts })).toBe("max_attempts");
+    expect(attempts.filter((s) => s !== "nope").length).toBeGreaterThan(RECOVERY_MAX_ATTEMPTS);
+  });
+
+  it("cools down when the latest in-window attempt is under 30 minutes old", () => {
+    const recent = iso(NOW - RECOVERY_COOLDOWN_MS + 1);
+    expect(planBridgeRecovery({ ...base, attemptAts: [recent] })).toBe("cooldown");
+  });
+
+  it("acts again once the cooldown has fully elapsed", () => {
+    const ready = iso(NOW - RECOVERY_COOLDOWN_MS);
+    expect(planBridgeRecovery({ ...base, attemptAts: [ready], vmState: "Stopped" })).toBe(
+      "start_vm"
+    );
+  });
+
+  it("starts a stopped VM and restarts a bridge that is up, and does not touch other states", () => {
+    expect(planBridgeRecovery(base)).toBe("start_vm");
+    expect(planBridgeRecovery({ ...base, vmState: "running" })).toBe("restart_bridge");
+    expect(planBridgeRecovery({ ...base, vmState: "suspended" })).toBe("none");
+    expect(planBridgeRecovery({ ...base, vmState: "installing" })).toBe("none");
+  });
+
+  it("ignores attempts outside the window so an old cap does not stick forever", () => {
+    const ancient = [
+      iso(NOW - RECOVERY_ATTEMPT_WINDOW_MS - 1),
+      iso(NOW - RECOVERY_ATTEMPT_WINDOW_MS - 2),
+      iso(NOW - RECOVERY_ATTEMPT_WINDOW_MS - 3)
+    ];
+    expect(planBridgeRecovery({ ...base, attemptAts: ancient, vmState: "running" })).toBe(
+      "restart_bridge"
+    );
+  });
+});
+
+describe("formatRecoveryAlert", () => {
+  it("names success and failure, and substitutes a blank vm id", () => {
+    const ok = formatRecoveryAlert({
+      businessId: BIZ,
+      vmId: "42",
+      performed: "start_vm",
+      ok: true,
+      detail: "started"
+    });
+    expect(ok.subject).toBe(`Voice bridge auto-recovery succeeded: ${BIZ}`);
+    expect(ok.text).toContain("VM 42.");
+    expect(ok.text).toContain("Action: start_vm.");
+    const failed = formatRecoveryAlert({
+      businessId: BIZ,
+      vmId: "  ",
+      performed: "restart_vm",
+      ok: false,
+      detail: "restart_http_500"
+    });
+    expect(failed.subject).toContain("failed");
+    expect(failed.text).toContain("VM unknown.");
+  });
+});
+
+describe("requestBridgeContainerRestart", () => {
+  it("fails closed when the platform URL or the cron bearer is missing", async () => {
+    const fetchImpl = vi.fn();
+    await expect(
+      requestBridgeContainerRestart({
+        businessId: BIZ,
+        vmId: "42",
+        platformBaseUrl: "  ",
+        bearer: "secret",
+        fetchImpl
+      })
+    ).resolves.toEqual({ ok: false, detail: "platform_unconfigured" });
+    await expect(
+      requestBridgeContainerRestart({
+        businessId: BIZ,
+        vmId: "42",
+        platformBaseUrl: "https://app.example",
+        bearer: "  ",
+        fetchImpl
+      })
+    ).resolves.toEqual({ ok: false, detail: "platform_unconfigured" });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("POSTs the tenant and vm id and strips one trailing slash", async () => {
+    const fetchImpl = vi.fn(async () => ({ ok: true, status: 200, text: async () => "" }));
+    await expect(
+      requestBridgeContainerRestart({
+        businessId: BIZ,
+        vmId: "42",
+        platformBaseUrl: "https://app.example/",
+        bearer: "secret",
+        fetchImpl
+      })
+    ).resolves.toEqual({ ok: true, detail: "container_restart_requested" });
+    expect(fetchImpl).toHaveBeenCalledWith(
+      "https://app.example/api/internal/voice-bridge-auto-recover",
+      {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer secret",
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({ businessId: BIZ, vmId: "42" })
+      }
+    );
+  });
+
+  it("includes a sliced error body when the route refuses", async () => {
+    const fetchImpl = vi.fn(async () => ({
+      ok: false,
+      status: 502,
+      text: async () => "x".repeat(200)
+    }));
+    const out = await requestBridgeContainerRestart({
+      businessId: BIZ,
+      vmId: "42",
+      platformBaseUrl: "https://app.example",
+      bearer: "secret",
+      fetchImpl
+    });
+    expect(out.ok).toBe(false);
+    expect(out.detail).toBe(`http_502:${"x".repeat(120)}`);
+  });
+
+  it("still reports the status when the error body cannot be read", async () => {
+    const fetchImpl = vi.fn(async () => ({
+      ok: false,
+      status: 500,
+      text: async () => {
+        throw new Error("body");
+      }
+    }));
+    await expect(
+      requestBridgeContainerRestart({
+        businessId: BIZ,
+        vmId: "42",
+        platformBaseUrl: "https://app.example",
+        bearer: "secret",
+        fetchImpl
+      })
+    ).resolves.toEqual({ ok: false, detail: "http_500:" });
+  });
+
+  it("returns the thrown message, or a fallback when there is none", async () => {
+    const network = vi.fn(async () => {
+      throw new Error("network");
+    });
+    await expect(
+      requestBridgeContainerRestart({
+        businessId: BIZ,
+        vmId: "42",
+        platformBaseUrl: "https://app.example",
+        bearer: "secret",
+        fetchImpl: network
+      })
+    ).resolves.toEqual({ ok: false, detail: "network" });
+
+    const blank = vi.fn(async () => {
+      throw new Error("");
+    });
+    await expect(
+      requestBridgeContainerRestart({
+        businessId: BIZ,
+        vmId: "42",
+        platformBaseUrl: "https://app.example",
+        bearer: "secret",
+        fetchImpl: blank
+      })
+    ).resolves.toEqual({ ok: false, detail: "container_restart_threw" });
+
+    const text = vi.fn(async () => {
+      throw "reset";
+    });
+    await expect(
+      requestBridgeContainerRestart({
+        businessId: BIZ,
+        vmId: "42",
+        platformBaseUrl: "https://app.example",
+        bearer: "secret",
+        fetchImpl: text
+      })
+    ).resolves.toEqual({ ok: false, detail: "container_restart_threw" });
+  });
+});
+
+describe("performPlannedRecovery", () => {
+  it("starts a stopped VM and reports an HTTP failure", async () => {
+    const post = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true, status: 200 })
+      .mockResolvedValueOnce({ ok: false, status: 500 });
+    await expect(
+      performPlannedRecovery({
+        action: "start_vm",
+        vmId: "42",
+        postVmAction: post,
+        restartContainer: async () => ({ ok: true, detail: "nope" })
+      })
+    ).resolves.toEqual({ performed: "start_vm", ok: true, detail: "started" });
+    expect(post).toHaveBeenCalledWith("42", "start");
+    await expect(
+      performPlannedRecovery({
+        action: "start_vm",
+        vmId: "42",
+        postVmAction: post,
+        restartContainer: async () => ({ ok: true, detail: "nope" })
+      })
+    ).resolves.toEqual({ performed: "start_vm", ok: false, detail: "start_http_500" });
+  });
+
+  it("uses the thrown message when start throws, and a fallback otherwise", async () => {
+    await expect(
+      performPlannedRecovery({
+        action: "start_vm",
+        vmId: "42",
+        postVmAction: async () => {
+          throw new Error("api down");
+        },
+        restartContainer: async () => ({ ok: true, detail: "nope" })
+      })
+    ).resolves.toEqual({ performed: "start_vm", ok: false, detail: "api down" });
+    await expect(
+      performPlannedRecovery({
+        action: "start_vm",
+        vmId: "42",
+        postVmAction: async () => {
+          throw new Error("");
+        },
+        restartContainer: async () => ({ ok: true, detail: "nope" })
+      })
+    ).resolves.toEqual({ performed: "start_vm", ok: false, detail: "start_threw" });
+    await expect(
+      performPlannedRecovery({
+        action: "start_vm",
+        vmId: "42",
+        postVmAction: async () => {
+          throw "reset";
+        },
+        restartContainer: async () => ({ ok: true, detail: "nope" })
+      })
+    ).resolves.toEqual({ performed: "start_vm", ok: false, detail: "start_threw" });
+  });
+
+  it("keeps a successful container restart and does not reboot the VM", async () => {
+    const post = vi.fn();
+    await expect(
+      performPlannedRecovery({
+        action: "restart_bridge",
+        vmId: "42",
+        postVmAction: post,
+        restartContainer: async () => ({ ok: true, detail: "restarted" })
+      })
+    ).resolves.toEqual({ performed: "restart_bridge", ok: true, detail: "restarted" });
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it("falls back to a VM restart when the container restart fails", async () => {
+    const post = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true, status: 200 })
+      .mockResolvedValueOnce({ ok: false, status: 502 });
+    await expect(
+      performPlannedRecovery({
+        action: "restart_bridge",
+        vmId: "42",
+        postVmAction: post,
+        restartContainer: async () => ({ ok: false, detail: "platform_unconfigured" })
+      })
+    ).resolves.toEqual({
+      performed: "restart_vm",
+      ok: true,
+      detail: "container_failed:platform_unconfigured"
+    });
+    expect(post).toHaveBeenCalledWith("42", "restart");
+    await expect(
+      performPlannedRecovery({
+        action: "restart_bridge",
+        vmId: "42",
+        postVmAction: post,
+        restartContainer: async () => ({ ok: false, detail: "exit_1" })
+      })
+    ).resolves.toEqual({
+      performed: "restart_vm",
+      ok: false,
+      detail: "container_failed:exit_1;restart_http_502"
+    });
+  });
+
+  it("treats a thrown container restart as a failure and still tries the VM", async () => {
+    const post = vi.fn(async () => ({ ok: true, status: 200 }));
+    await expect(
+      performPlannedRecovery({
+        action: "restart_bridge",
+        vmId: "42",
+        postVmAction: post,
+        restartContainer: async () => {
+          throw new Error("ssh");
+        }
+      })
+    ).resolves.toEqual({
+      performed: "restart_vm",
+      ok: true,
+      detail: "container_failed:ssh"
+    });
+    await expect(
+      performPlannedRecovery({
+        action: "restart_bridge",
+        vmId: "42",
+        postVmAction: post,
+        restartContainer: async () => {
+          throw "nope";
+        }
+      })
+    ).resolves.toEqual({
+      performed: "restart_vm",
+      ok: true,
+      detail: "container_failed:container_restart_threw"
+    });
+  });
+
+  it("reports a thrown VM restart after the container already failed", async () => {
+    await expect(
+      performPlannedRecovery({
+        action: "restart_bridge",
+        vmId: "42",
+        postVmAction: async () => {
+          throw new Error("boom");
+        },
+        restartContainer: async () => ({ ok: false, detail: "exit_1" })
+      })
+    ).resolves.toEqual({
+      performed: "restart_vm",
+      ok: false,
+      detail: "container_failed:exit_1;boom"
+    });
+    await expect(
+      performPlannedRecovery({
+        action: "restart_bridge",
+        vmId: "42",
+        postVmAction: async () => {
+          throw new Error("");
+        },
+        restartContainer: async () => ({ ok: false, detail: "exit_1" })
+      })
+    ).resolves.toEqual({
+      performed: "restart_vm",
+      ok: false,
+      detail: "container_failed:exit_1;restart_threw"
+    });
+  });
+});
+
+describe("runStaleBridgeRecoveries", () => {
+  function harness(overrides: {
+    prior?: string[] | null;
+    priorThrows?: boolean;
+    attempts?: string[] | null;
+    attemptsThrows?: boolean;
+    post?: { ok: boolean; status: number };
+    container?: { ok: boolean; detail: string };
+    recordThrows?: boolean;
+    logThrows?: boolean;
+    notifyThrows?: boolean;
+  } = {}) {
+    const loadPriorStaleAts = vi.fn(async () => {
+      if (overrides.priorThrows) throw new Error("log down");
+      return overrides.prior === undefined ? [] : overrides.prior;
+    });
+    const loadAttemptAts = vi.fn(async () => {
+      if (overrides.attemptsThrows) throw new Error("telemetry down");
+      return overrides.attempts === undefined ? [] : overrides.attempts;
+    });
+    const postVmAction = vi.fn(async () => overrides.post ?? { ok: true, status: 200 });
+    const restartContainer = vi.fn(async () => overrides.container ?? { ok: true, detail: "restarted" });
+    const recordAttempt = vi.fn(async () => {
+      if (overrides.recordThrows) throw new Error("record");
+    });
+    const logAttempt = vi.fn(async () => {
+      if (overrides.logThrows) throw new Error("log");
+    });
+    const notifyOwner = vi.fn(async () => {
+      if (overrides.notifyThrows) throw new Error("mail");
+    });
+    return {
+      loadPriorStaleAts,
+      loadAttemptAts,
+      postVmAction,
+      restartContainer,
+      recordAttempt,
+      logAttempt,
+      notifyOwner
+    };
+  }
+
+  it("returns no rows when nothing is stale", async () => {
+    const h = harness();
+    await expect(
+      runStaleBridgeRecoveries({ bridges: [], nowMs: NOW, ...h })
+    ).resolves.toEqual([]);
+    expect(h.loadPriorStaleAts).not.toHaveBeenCalled();
+  });
+
+  it("does not start a VM the tenant does not have", async () => {
+    const h = harness({ prior: [iso(NOW - 5 * 60 * 1000)] });
+    const [row] = await runStaleBridgeRecoveries({
+      bridges: [{ businessId: BIZ, vmId: null, vmState: "stopped" }],
+      nowMs: NOW,
+      ...h
+    });
+    expect(row).toMatchObject({ action: "no_vm", performed: "none", notified: false });
+    expect(h.postVmAction).not.toHaveBeenCalled();
+  });
+
+  it("does not act on the first stale check, and does not read attempt history", async () => {
+    const h = harness({ prior: [] });
+    const [row] = await runStaleBridgeRecoveries({
+      bridges: [{ businessId: BIZ, vmId: "42", vmState: "stopped" }],
+      nowMs: NOW,
+      ...h
+    });
+    expect(row).toMatchObject({ action: "observing", performed: "none", notified: false });
+    expect(h.loadAttemptAts).not.toHaveBeenCalled();
+    expect(h.notifyOwner).not.toHaveBeenCalled();
+    expect(h.recordAttempt).not.toHaveBeenCalled();
+  });
+
+  it("does not recover when the stale history cannot be read", async () => {
+    const unread = harness({ prior: null });
+    const [fromNull] = await runStaleBridgeRecoveries({
+      bridges: [{ businessId: BIZ, vmId: "42", vmState: "stopped" }],
+      nowMs: NOW,
+      ...unread
+    });
+    expect(fromNull.action).toBe("history_unread");
+    expect(fromNull.detail).toBe("stale_history_unread");
+
+    const thrown = harness({ priorThrows: true });
+    const [fromThrow] = await runStaleBridgeRecoveries({
+      bridges: [{ businessId: BIZ, vmId: "42", vmState: "stopped" }],
+      nowMs: NOW,
+      ...thrown
+    });
+    expect(fromThrow.detail).toBe("stale_history_unread");
+    expect(thrown.loadAttemptAts).not.toHaveBeenCalled();
+  });
+
+  it("does not recover when the attempt history cannot be read", async () => {
+    const prior = [iso(NOW - 5 * 60 * 1000)];
+    const unread = harness({ prior, attempts: null });
+    const [fromNull] = await runStaleBridgeRecoveries({
+      bridges: [{ businessId: BIZ, vmId: "42", vmState: "stopped" }],
+      nowMs: NOW,
+      ...unread
+    });
+    expect(fromNull.detail).toBe("attempt_history_unread");
+    expect(unread.postVmAction).not.toHaveBeenCalled();
+
+    const thrown = harness({ prior, attemptsThrows: true });
+    const [fromThrow] = await runStaleBridgeRecoveries({
+      bridges: [{ businessId: BIZ, vmId: "42", vmState: "running" }],
+      nowMs: NOW,
+      ...thrown
+    });
+    expect(fromThrow.detail).toBe("attempt_history_unread");
+  });
+
+  it("starts a stopped VM on the second check, records it, logs it, and emails the owner", async () => {
+    const h = harness({ prior: [iso(NOW - 5 * 60 * 1000)] });
+    const [row] = await runStaleBridgeRecoveries({
+      bridges: [{ businessId: BIZ, vmId: " 42 ", vmState: "stopped" }],
+      nowMs: NOW,
+      ...h
+    });
+    expect(row).toMatchObject({
+      action: "start_vm",
+      performed: "start_vm",
+      ok: true,
+      detail: "started",
+      notified: true
+    });
+    expect(h.postVmAction).toHaveBeenCalledWith("42", "start");
+    expect(h.restartContainer).not.toHaveBeenCalled();
+    expect(h.recordAttempt).toHaveBeenCalledWith(
+      expect.objectContaining({ businessId: BIZ, vmId: "42", performed: "start_vm", ok: true })
+    );
+    expect(h.logAttempt).toHaveBeenCalledWith(
+      expect.objectContaining({ message: expect.stringContaining("succeeded") })
+    );
+    expect(h.notifyOwner).toHaveBeenCalledWith(
+      expect.objectContaining({ subject: expect.stringContaining(BIZ) })
+    );
+  });
+
+  it("restarts the container when the VM is running", async () => {
+    const h = harness({
+      prior: [iso(NOW - 5 * 60 * 1000)],
+      container: { ok: true, detail: "restarted" }
+    });
+    const [row] = await runStaleBridgeRecoveries({
+      bridges: [{ businessId: BIZ, vmId: "42", vmState: "running" }],
+      nowMs: NOW,
+      ...h
+    });
+    expect(row.performed).toBe("restart_bridge");
+    expect(h.restartContainer).toHaveBeenCalledWith(BIZ, "42");
+    expect(h.postVmAction).not.toHaveBeenCalled();
+  });
+
+  it("still emails when the record and the log throw", async () => {
+    const h = harness({
+      prior: [iso(NOW - 5 * 60 * 1000)],
+      recordThrows: true,
+      logThrows: true
+    });
+    const [row] = await runStaleBridgeRecoveries({
+      bridges: [{ businessId: BIZ, vmId: "42", vmState: "stopped" }],
+      nowMs: NOW,
+      ...h
+    });
+    expect(row.notified).toBe(true);
+    expect(row.ok).toBe(true);
+    expect(h.notifyOwner).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports notified false when the email throws, and continues with the next tenant", async () => {
+    const h = harness({
+      prior: [iso(NOW - 5 * 60 * 1000)],
+      notifyThrows: true
+    });
+    const rows = await runStaleBridgeRecoveries({
+      bridges: [
+        { businessId: BIZ, vmId: "42", vmState: "stopped" },
+        { businessId: "other", vmId: "9", vmState: "stopped" }
+      ],
+      nowMs: NOW,
+      ...h
+    });
+    expect(rows).toHaveLength(2);
+    expect(rows[0].notified).toBe(false);
+    expect(rows[1].businessId).toBe("other");
+    expect(rows[1].performed).toBe("start_vm");
+  });
+});
