@@ -52,12 +52,19 @@ import { normalizeE164 } from "../_shared/normalize_e164.ts";
 import { telemetryRecord } from "../_shared/telemetry.ts";
 import { systemLog } from "../_shared/system_log.ts";
 import {
-  classifyTelnyxDialFailure,
   encodeOutboundClientState,
+  ingestTelnyxDialError,
+  NUMBER_NOT_REACHABLE_ERROR,
+  NUMBER_NOT_REACHABLE_PHRASE,
   outboundSessionContext,
   parsePlaceCallPayload,
-  resolveOutboundCallPlan
+  resolveOutboundCallPlan,
+  TELNYX_UNREACHABLE_NUMBER_CODE
 } from "../_shared/voice_outbound.ts";
+import {
+  flagContactPhoneUnreachable,
+  numberNotReachableNotification
+} from "../_shared/phone_unreachable.ts";
 import { sendVoiceCapacityAlertOnce } from "../_shared/voice_capacity_alert.ts";
 import type { AiFlowDefinition } from "../_shared/ai_flows/types.ts";
 import { resolveVoiceContactRefs } from "../_shared/ai_flows/contact_ref.ts";
@@ -499,15 +506,72 @@ serve(async (req: Request) => {
     commandId: sessionId
   });
   if (!dialRes.ok) {
-    const errText = (await dialRes.text()).slice(0, 300);
+    // Parse the FULL body, then truncate. Slicing first made code and title
+    // null whenever the JSON ran past 300 characters.
+    const fullErr = await dialRes.text();
+    const { failure, snippet: errText } = ingestTelnyxDialError(dialRes.status, fullErr);
     console.error("originate: dial failed", dialRes.status, errText);
+    if (failure.badNumber) {
+      // 10010 is permanent. Flag the contact, tell the owner in plain
+      // words, and do NOT write a level-error voice_outbound_dial_failed
+      // row (that paints the System Errors card red for a bad lead number).
+      // dialed:false so no leg exists. The worker treats this error as
+      // not retryable and still continues the flow.
+      try {
+        await flagContactPhoneUnreachable(
+          supabase,
+          businessId,
+          callee,
+          TELNYX_UNREACHABLE_NUMBER_CODE
+        );
+      } catch (e) {
+        console.error("originate: flag unreachable phone", e);
+      }
+      const { error: noteErr } = await supabase.from("notifications").insert(
+        numberNotReachableNotification({
+          businessId,
+          toE164: callee,
+          flowId,
+          id: crypto.randomUUID()
+        })
+      );
+      if (noteErr) console.error("originate: number not reachable notice", noteErr);
+      await telemetryRecord(supabase, "voice_outbound_number_unreachable", {
+        business_id: businessId,
+        flow_id: flowId,
+        run_id: plan.flowRun?.runId ?? null,
+        to_e164: callee,
+        http_status: dialRes.status,
+        telnyx_code: failure.code,
+        telnyx_title: failure.title
+      });
+      await systemLog(supabase, {
+        businessId,
+        source: "voice",
+        level: "info",
+        event: "voice_outbound_number_unreachable",
+        message: `${NUMBER_NOT_REACHABLE_PHRASE} (${callee})`,
+        payload: {
+          to: callee,
+          http_status: dialRes.status,
+          telnyx_code: failure.code,
+          telnyx_title: failure.title
+        }
+      });
+      return json(200, {
+        ok: false,
+        error: NUMBER_NOT_REACHABLE_ERROR,
+        reason: NUMBER_NOT_REACHABLE_ERROR,
+        http_status: dialRes.status,
+        dialed: false
+      });
+    }
     // A channel-limit rejection (HTTP 403 + "channel limit exceeded") is a
     // TRANSIENT capacity condition: no leg, no CDR, no webhook. Classified
     // apart from permanent config/auth failures so the worker defers and
     // retries instead of burning the follow-up attempt (2026-08-16 incident:
     // this exact rejection resolved not_placed, cancelled a seller ladder,
     // and false-alerted the owner that "the AI did NOT call").
-    const failure = classifyTelnyxDialFailure(dialRes.status, errText);
     await telemetryRecord(supabase, "voice_outbound_dial_failed", {
       business_id: businessId,
       flow_id: flowId,

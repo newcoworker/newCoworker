@@ -62,7 +62,12 @@ export const CALL_REASON = {
    * deferred and re-dialed first (capacity_retry.ts), so by the time a flow
    * sees this reason the call genuinely could not go out for ~20 minutes.
    */
-  CARRIER_CAPACITY: "carrier_capacity"
+  CARRIER_CAPACITY: "carrier_capacity",
+  /**
+   * Telnyx 10010: the number has no valid LRN. Permanent. The step does
+   * not retry, and later steps in the flow still run.
+   */
+  NUMBER_NOT_REACHABLE: "number_not_reachable"
 } as const;
 
 export type CallOutcomeReason = (typeof CALL_REASON)[keyof typeof CALL_REASON];
@@ -99,6 +104,7 @@ export function callOutcomeLabel(
   if (reason === CALL_REASON.CARRIER_CAPACITY) {
     return "could not call: all phone lines were busy";
   }
+  if (reason === CALL_REASON.NUMBER_NOT_REACHABLE) return "number not reachable";
   switch (outcome) {
     case "transferred":
       return "connected you live";

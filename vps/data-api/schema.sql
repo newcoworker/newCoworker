@@ -40,6 +40,8 @@ create table if not exists contacts (
   preferred_language text,
   language_source text,
   lead_source text,
+  phone_unreachable_at timestamp with time zone,
+  phone_unreachable_reason text,
   constraint customer_memories_business_id_customer_e164_key UNIQUE (business_id, customer_e164),
   constraint customer_memories_pkey PRIMARY KEY (id),
   constraint contacts_email_key_matches_email CHECK (((customer_e164 !~~ 'email:%'::text) OR (lower(COALESCE(email, ''::text)) = SUBSTRING(lower(customer_e164) FROM 7)))),
@@ -83,6 +85,8 @@ alter table contacts add column if not exists do_not_contact_reason text;
 alter table contacts add column if not exists do_not_contact_quote text;
 alter table contacts add column if not exists do_not_contact_source text;
 alter table contacts add column if not exists do_not_contact_source_id text;
+alter table contacts add column if not exists phone_unreachable_at timestamp with time zone;
+alter table contacts add column if not exists phone_unreachable_reason text;
 
 do $$ declare c record; begin
   for c in select conname from pg_constraint
