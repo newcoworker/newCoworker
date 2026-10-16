@@ -18,10 +18,12 @@ function last10(value: string): string {
   return d.length >= 10 ? d.slice(-10) : "";
 }
 
-/** E.164 key we can match against stored rows, or null when it is too short. */
-export function phoneLookupKey(raw: string): string | null {
+/**
+ * E.164 key for a number that already has at least 10 digits. A 10-digit
+ * national number is assumed NANP. Callers drop anything shorter first.
+ */
+function phoneLookupKey(raw: string): string {
   const d = digits(raw);
-  if (d.length < 10) return null;
   if (d.length === 10) return `+1${d}`;
   return `+${d}`;
 }
@@ -42,8 +44,7 @@ export async function resolveKnownClaimPhones(
 ): Promise<string[]> {
   const wanted = candidates.filter((phone) => last10(phone));
   if (wanted.length === 0) return [];
-  // wanted is already 10+ digits, so phoneLookupKey cannot miss.
-  const keys = [...new Set(wanted.map((phone) => phoneLookupKey(phone) as string))];
+  const keys = [...new Set(wanted.map((phone) => phoneLookupKey(phone)))];
   const db = await createSupabaseServiceClient();
   const [contacts, employees, bookings] = await Promise.all([
     db

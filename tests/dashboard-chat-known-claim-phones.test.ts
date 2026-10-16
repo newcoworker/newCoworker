@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/lib/supabase/server", () => ({ createSupabaseServiceClient: vi.fn() }));
 
-import { phoneLookupKey, resolveKnownClaimPhones } from "@/lib/dashboard-chat/known-claim-phones";
+import { resolveKnownClaimPhones } from "@/lib/dashboard-chat/known-claim-phones";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
@@ -29,15 +29,6 @@ function script(results: Scripted[]) {
 
 beforeEach(() => {
   vi.clearAllMocks();
-});
-
-describe("phoneLookupKey", () => {
-  it("builds an E.164 key and refuses a number that is too short", () => {
-    expect(phoneLookupKey("(612) 555-0100")).toBe("+16125550100");
-    expect(phoneLookupKey("+1 612-555-0100")).toBe("+16125550100");
-    expect(phoneLookupKey("+44 20 7946 0958")).toBe("+442079460958");
-    expect(phoneLookupKey("612555010")).toBeNull();
-  });
 });
 
 describe("resolveKnownClaimPhones", () => {
@@ -69,6 +60,7 @@ describe("resolveKnownClaimPhones", () => {
       "+19709480263",
       "+1 646-787-6436",
       "+1 612-555-0199",
+      "+44 20 7946 0958",
       "123"
     ]);
     expect(found).toEqual([
@@ -80,6 +72,7 @@ describe("resolveKnownClaimPhones", () => {
     const filter = calls.find((call) => call.table === "contacts" && call.op === "or")
       ?.args[0] as string;
     expect(filter).toContain("customer_e164.eq.+16125550100");
+    expect(filter).toContain("customer_e164.eq.+442079460958");
     expect(filter).toContain("alias_e164s.cs.{+18136959464}");
     expect(filter.split("+16125550100").length - 1).toBe(2);
     const guestKeys = calls.find(
