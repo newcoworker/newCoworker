@@ -5,7 +5,8 @@
     "supabase/**",
     "vps/**",
     "cloudflare/**",
-    "zapier/**"
+    "zapier/**",
+    "extension/**"
   ],
   "ignoreIssues": {
     "tests/micromatch-picomatch-override.test.ts": ["unlisted"]

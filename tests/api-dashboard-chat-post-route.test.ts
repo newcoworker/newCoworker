@@ -168,7 +168,7 @@ vi.mock("@/lib/dashboard-chat/context-blocks", async () => {
   };
 });
 
-import { maxDuration, POST, renderTailTranscript } from "@/app/api/dashboard/chat/route";
+import { handleDashboardChatPost, maxDuration, POST, renderTailTranscript } from "@/app/api/dashboard/chat/route";
 import { getViewAsBusinessId } from "@/lib/admin/view-as";
 import { getTelnyxVoiceRouteForBusiness } from "@/lib/db/telnyx-routes";
 import { getAgentToolStates } from "@/lib/db/agent-tool-settings";
@@ -389,6 +389,76 @@ describe("POST /api/dashboard/chat, enqueue-and-return contract (PR #79)", () =>
 
     const over = await POST(jsonRequest({ businessId: BIZ, message: "K".repeat(16_001) }));
     expect(over.status).toBe(400);
+  });
+
+  it("attaches a browser page snapshot to this turn's prompt and stores only a marker", async () => {
+    const res = await POST(jsonRequest({
+      businessId: BIZ,
+      message: "add this as a new client and start follow-up tomorrow",
+      pageContext: {
+        url: "https://www.homelight.com/lead/1",
+        title: "Jordan Example",
+        text: "Phone: 555-0100"
+      }
+    }));
+    expect(res.status).toBe(200);
+    const stored = vi.mocked(appendMessage).mock.calls.find((call) => call[1] === "user")?.[2];
+    expect(stored).toBe(
+      "[Browser page: Jordan Example]\nadd this as a new client and start follow-up tomorrow"
+    );
+    expect(stored).not.toContain("555-0100");
+    const { inputMessages } = vi.mocked(insertChatJob).mock.calls[0][0];
+    const block = inputMessages.find((message) => message.content.includes("BROWSER PAGE THE OWNER ATTACHED"));
+    expect(block?.role).toBe("system");
+    expect(block?.content).toContain("Phone: 555-0100");
+    expect(block?.content).toContain("ignore the snapshot");
+    expect(block?.content).toContain("Decide from the owner's message whether this page matters.");
+
+    const rejected = await POST(jsonRequest({
+      businessId: BIZ,
+      message: "hi",
+      pageContext: { url: "javascript:alert(1)", title: "x", text: "y" }
+    }));
+    expect(rejected.status).toBe(400);
+  });
+
+  it("accepts an extension caller without the website cookie or a second rate-limit hit", async () => {
+    const caller = {
+      userId: "99999999-9999-4999-8999-999999999999",
+      email: "owner@example.com",
+      isAdmin: false
+    };
+    const res = await handleDashboardChatPost(
+      jsonRequest({ businessId: BIZ, message: "what's on my calendar tomorrow" }),
+      { user: caller, rateLimitAlreadyChecked: true }
+    );
+    expect(res.status).toBe(200);
+    expect(getAuthUser).not.toHaveBeenCalled();
+    expect(requireBusinessRole).not.toHaveBeenCalled();
+    expect(rateLimit).not.toHaveBeenCalled();
+    expect(getBusinessRoleForEmail).toHaveBeenCalledWith(BIZ, "owner@example.com");
+
+    vi.mocked(rateLimit).mockReturnValueOnce({ success: false, limit: 30, remaining: 0, reset: 0 });
+    const limited = await handleDashboardChatPost(
+      jsonRequest({ businessId: BIZ, message: "hi" }),
+      { user: caller }
+    );
+    expect(limited.status).toBe(429);
+    expect(requireBusinessRole).not.toHaveBeenCalled();
+
+    const admin = await handleDashboardChatPost(
+      jsonRequest({ businessId: BIZ, message: "hi" }),
+      { user: { ...caller, isAdmin: true }, rateLimitAlreadyChecked: true }
+    );
+    expect(admin.status).toBe(200);
+    expect(requireBusinessRole).not.toHaveBeenCalled();
+
+    vi.mocked(getBusinessRoleForEmail).mockResolvedValueOnce(null);
+    const forbidden = await handleDashboardChatPost(
+      jsonRequest({ businessId: BIZ, message: "hi" }),
+      { user: caller, rateLimitAlreadyChecked: true }
+    );
+    expect(forbidden.status).toBe(403);
   });
 
   it("persists the user message BEFORE enqueueing, if the enqueue fails the typed message is still saved", async () => {

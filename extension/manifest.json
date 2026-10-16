@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "__PRODUCT_NAME__",
+  "version": "1.0.0",
+  "description": "Your AI coworker in a side panel on any site. Same dashboard chat, and a page is read only when you ask.",
+  "minimum_chrome_version": "116",
+  "permissions": ["sidePanel", "activeTab", "scripting", "storage", "identity"],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "__PRODUCT_NAME__",
+    "default_icon": {
+      "32": "icons/icon-32.png"
+    }
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "icons": {
+    "32": "icons/icon-32.png",
+    "192": "icons/icon-192.png"
+  }
+}

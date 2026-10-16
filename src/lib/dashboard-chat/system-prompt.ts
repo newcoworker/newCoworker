@@ -34,6 +34,12 @@ export type DashboardChatSystemParts = {
   summaryMd?: string | null;
   /** Rendered tail transcript, without the history label. */
   historyTranscript?: string | null;
+  /**
+   * One browser-page snapshot for this turn. Omitted on dashboard turns
+   * that did not attach a page. It sits after history so it does not
+   * break the cacheable prefix.
+   */
+  pageContextBlock?: string | null;
 };
 
 const HISTORY_INTRO =
@@ -69,7 +75,8 @@ export function dashboardChatDynamicBlocks(parts: DashboardChatSystemParts): str
     parts.dateTimeLine,
     kept(parts.recentEvents),
     summary === null ? null : `Conversation summary so far:\n\n${summary}`,
-    history === null ? null : `${HISTORY_INTRO}${history}`
+    history === null ? null : `${HISTORY_INTRO}${history}`,
+    kept(parts.pageContextBlock)
   ]);
 }
 

@@ -26,6 +26,17 @@ const config = [
     rules: { "no-undef": "error" }
   },
   {
+    // The side panel and its service worker are plain scripts. no-undef is
+    // off for random js by default, and `chrome` is not a browser global.
+    files: ["extension/**/*.js"],
+    languageOptions: {
+      ecmaVersion: "latest",
+      sourceType: "module",
+      globals: { ...globals.browser, ...globals.serviceworker, chrome: "readonly" }
+    },
+    rules: { "no-undef": "error" }
+  },
+  {
     /**
      * public/sw.js has the exact shape the vps block above exists for: plain
      * script, no build step, no typechecker, shipped byte-for-byte to the
