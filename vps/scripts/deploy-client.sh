@@ -2495,6 +2495,13 @@ VBENV_EOF
         "voice-bridge .env missing required keys: ${joined}"
     fi
 
+    # Docker must start on boot. The bridge service is restart:
+    # unless-stopped, which only helps after a reboot when systemd
+    # brings Docker up. bootstrap.sh enables the unit on first install.
+    # A later deploy repeats the enable so a box that lost the setting
+    # still comes back. This does not power the VM on.
+    systemctl enable docker || log "WARN: systemctl enable docker failed"
+
     if docker compose up -d --build --force-recreate; then
       # Poll liveness endpoint. Dockerfile exposes GET / → 200 OK.
       bridge_ok=0

@@ -147,7 +147,12 @@ import {
 } from "../_shared/ai_flows/call_outcome_meta.ts";
 import { waitCallOutcomeFromResume } from "../_shared/ai_flows/wait_for_call_resume.ts";
 import { callDialGuard } from "../_shared/ai_flows/call_guards.ts";
-import { buildPlaceCallOriginatePayload } from "../_shared/voice_outbound.ts";
+import {
+  buildPlaceCallOriginatePayload,
+  NUMBER_NOT_REACHABLE_ERROR,
+  NUMBER_NOT_REACHABLE_PHRASE,
+  originateAttemptRetryable
+} from "../_shared/voice_outbound.ts";
 import { rotateReachOrder } from "../_shared/ai_flows/reach_rotation.ts";
 import { flowDealsInLeadPhone, ownershipLeadPhone } from "../_shared/ai_flows/claim_owner_gate.ts";
 import { resolveContactRef, resolveFromMatchesRefValues } from "../_shared/ai_flows/contact_ref.ts";
@@ -9585,6 +9590,28 @@ async function placeAiCallStep(
     return pause(result.callControlId ?? "");
   }
 
+  if (result.errorCode === NUMBER_NOT_REACHABLE_ERROR) {
+    // Permanent bad number. Keep the ledger (status blocked, so it does not
+    // count as a rung dial and this occurrence will not dial again) and
+    // continue the flow: a later route_to_team (or any other fallback) still
+    // runs. Not a defer, and not a level-error dial failure.
+    const { error: blkErr } = await supabase
+      .from("voice_outbound_dial_log")
+      .update({ status: "blocked", reason: NUMBER_NOT_REACHABLE_ERROR })
+      .eq("flow_id", run.flow_id)
+      .eq("dedupe_key", dedupeKey);
+    if (blkErr) console.error("place_ai_call ledger unreachable", blkErr);
+    setOutcome(CALL_NOT_PLACED_SENTINEL, CALL_REASON.NUMBER_NOT_REACHABLE);
+    appendActionTaken(scope, NUMBER_NOT_REACHABLE_PHRASE);
+    return {
+      kind: "ok",
+      result: {
+        outcome: CALL_NOT_PLACED_SENTINEL,
+        reason: CALL_REASON.NUMBER_NOT_REACHABLE
+      }
+    };
+  }
+
   // Ambiguous no-response: the dial (and even the session write) may have
   // landed. Keep the ledger lock and park, the webhook resumes a placed
   // call, and the timeout sweep backstops a phantom one with no_answer.
@@ -13046,12 +13073,13 @@ async function placeOutboundCall(
       | { ok?: boolean; error?: string; reason?: string; callControlId?: string; dialed?: boolean }
       | null;
     if (res.ok && out?.ok) return { ok: true, callControlId: out.callControlId, retryable: false };
-    // Retry ONLY when originate explicitly reports it never dialed the callee.
+    // Retry ONLY when originate explicitly reports it never dialed the callee,
+    // and the refusal is not a permanent bad number (10010).
     return {
       ok: false,
       reason: out?.reason ?? out?.error ?? `http_${res.status}`,
       errorCode: out?.error,
-      retryable: out?.dialed === false
+      retryable: originateAttemptRetryable(out)
     };
   } catch (e) {
     // No response: a dial MAY have gone through, never retry (could double-dial).
@@ -13160,6 +13188,7 @@ async function enqueueDueOutboundCalls(
       //     this never rings the callee until budget frees; post-dial failures
       //     keep the lock and are not retried.
       const retryable = !result.ok && result.retryable;
+      const unreachable = result.errorCode === NUMBER_NOT_REACHABLE_ERROR;
       if (retryable) {
         const { error: delErr } = await supabase
           .from("voice_outbound_dial_log")
@@ -13168,7 +13197,7 @@ async function enqueueDueOutboundCalls(
           .eq("dedupe_key", dedupeKey);
         if (delErr) console.error("outbound sweep ledger release", delErr);
       } else {
-        const finalStatus = result.ok ? "placed" : "failed";
+        const finalStatus = result.ok ? "placed" : unreachable ? "blocked" : "failed";
         const { error: updErr } = await supabase
           .from("voice_outbound_dial_log")
           .update({
@@ -13185,19 +13214,27 @@ async function enqueueDueOutboundCalls(
         business_id: row.business_id,
         flow_id: row.id,
         scheduled_for: due.scheduledForIso,
-        status: result.ok ? "placed" : retryable ? "retryable" : "failed",
+        status: result.ok
+          ? "placed"
+          : unreachable
+            ? "blocked"
+            : retryable
+              ? "retryable"
+              : "failed",
         reason: result.ok ? null : result.reason ?? null
       });
       await systemLog(supabase, {
         businessId: row.business_id,
         source: "voice",
-        level: result.ok ? "info" : "warn",
+        level: result.ok || unreachable ? "info" : "warn",
         event: "ai_flow_outbound_call_swept",
         message: result.ok
           ? `Scheduled outbound call placed (${due.scheduledForIso})`
-          : retryable
-            ? `Scheduled outbound call not placed (will retry): ${result.reason ?? "error"}`
-            : `Scheduled outbound call not placed: ${result.reason ?? "error"}`,
+          : unreachable
+            ? `Scheduled outbound call not placed: ${NUMBER_NOT_REACHABLE_PHRASE}`
+            : retryable
+              ? `Scheduled outbound call not placed (will retry): ${result.reason ?? "error"}`
+              : `Scheduled outbound call not placed: ${result.reason ?? "error"}`,
         payload: { flow_id: row.id, dedupe_key: dedupeKey }
       });
     }

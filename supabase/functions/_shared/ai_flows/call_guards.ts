@@ -23,6 +23,7 @@
  */
 import { isRecipientOptedOut } from "./compliance.ts";
 import { isContactDoNotContact } from "../do_not_contact.ts";
+import { isContactPhoneUnreachable } from "../phone_unreachable.ts";
 import { CALL_REASON, type CallOutcomeReason } from "./call_outcome_meta.ts";
 
 // Minimal structural client (matches the _shared convention in reentry.ts and
@@ -119,6 +120,12 @@ export async function callDialGuard(
   // come through here.
   if (await isContactDoNotContact(client, opts.businessId, toE164)) {
     return { allowed: false, reason: CALL_REASON.DO_NOT_CONTACT };
+  }
+
+  // Same fail-closed rule: a lookup we cannot answer must not place the
+  // call. A flagged number is permanent, so skipping it is the point.
+  if (await isContactPhoneUnreachable(client, opts.businessId, toE164)) {
+    return { allowed: false, reason: CALL_REASON.NUMBER_NOT_REACHABLE };
   }
 
   const maxDials = opts.maxDials ?? DEFAULT_MAX_DIALS_PER_LEAD;

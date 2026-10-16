@@ -278,6 +278,25 @@ export function outboundSessionContext(plan: OutboundCallPlan): OutboundSessionC
   return ctx;
 }
 
+/**
+ * Telnyx 10010. D50: a US/CA number with no valid LRN. The number cannot be
+ * reached. Retrying the same dial cannot change that.
+ */
+export const TELNYX_UNREACHABLE_NUMBER_CODE = "10010";
+
+/**
+ * Machine error originate returns for {@link TELNYX_UNREACHABLE_NUMBER_CODE}.
+ * The worker must not retry it, and the flow continues so a later step
+ * (route to team, for example) still runs.
+ */
+export const NUMBER_NOT_REACHABLE_ERROR = "number_not_reachable";
+
+/** Owner-facing phrase for that outcome. Same words on the dashboard notice. */
+export const NUMBER_NOT_REACHABLE_PHRASE = "number not reachable";
+
+/** Logged/telemetry snippet length. Applied AFTER the body is parsed. */
+export const TELNYX_DIAL_ERROR_SNIPPET_MAX = 300;
+
 /** What a failed POST /v2/calls response means for the caller. */
 export type TelnyxDialFailure = {
   /**
@@ -289,6 +308,11 @@ export type TelnyxDialFailure = {
    * no-retry semantics, which is right for permanent config errors.
    */
   capacity: boolean;
+  /**
+   * True for Telnyx 10010 (no valid LRN). Permanent: do not retry, and do
+   * not record it as a red dial failure. The flow's fallback still runs.
+   */
+  badNumber: boolean;
   /** Telnyx errors[0].code when the body parsed, else null. */
   code: string | null;
   /** Telnyx errors[0].title when the body parsed, else null. */
@@ -305,6 +329,13 @@ export type TelnyxDialFailure = {
  * ("User channel limit exceeded"). Tolerates a non-JSON body: the wording
  * match runs on the raw text either way.
  */
+/** Telnyx sends error codes as strings. A numeric code is the same fact. */
+function telnyxErrorText(value: unknown): string | null {
+  if (typeof value === "number") return String(value);
+  if (typeof value === "string" && value.trim()) return value.trim();
+  return null;
+}
+
 export function classifyTelnyxDialFailure(
   httpStatus: number,
   bodyText: string
@@ -316,13 +347,48 @@ export function classifyTelnyxDialFailure(
       errors?: { code?: unknown; title?: unknown }[];
     } | null;
     const first = Array.isArray(parsed?.errors) ? parsed?.errors[0] : undefined;
-    if (first && typeof first.code === "string" && first.code.trim()) code = first.code.trim();
-    if (first && typeof first.title === "string" && first.title.trim()) title = first.title.trim();
+    if (first) {
+      code = telnyxErrorText(first.code);
+      title = telnyxErrorText(first.title);
+    }
   } catch {
     // Non-JSON body (HTML error page, plain text): classify on the raw text.
   }
   const capacity = httpStatus === 403 && /channel limit exceeded/i.test(bodyText);
-  return { capacity, code, title };
+  const badNumber = code === TELNYX_UNREACHABLE_NUMBER_CODE;
+  return { capacity, badNumber, code, title };
+}
+
+/**
+ * Classify the FULL Telnyx error body, then cut a snippet for logs.
+ *
+ * Slicing first drops `code` and `title` whenever the JSON runs past 300
+ * characters before those fields (a long `detail` does that), so a real
+ * 10010 was stored as null and retried like a generic dial failure.
+ */
+export function ingestTelnyxDialError(
+  httpStatus: number,
+  fullBody: string
+): { failure: TelnyxDialFailure; snippet: string } {
+  return {
+    failure: classifyTelnyxDialFailure(httpStatus, fullBody),
+    snippet: fullBody.slice(0, TELNYX_DIAL_ERROR_SNIPPET_MAX)
+  };
+}
+
+/**
+ * Whether this occurrence may be dialed again.
+ *
+ * `dialed: false` means no leg was created, so a budget or capacity refusal
+ * is safe to retry. A 10010 is also `dialed: false` and must NOT be retried:
+ * the number will not become reachable.
+ */
+export function originateAttemptRetryable(
+  out: { dialed?: boolean; error?: string } | null
+): boolean {
+  if (!out) return false;
+  if (out.error === NUMBER_NOT_REACHABLE_ERROR) return false;
+  return out.dialed === false;
 }
 
 /**

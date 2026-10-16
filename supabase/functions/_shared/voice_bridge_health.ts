@@ -1,3 +1,5 @@
+import { staleBridgeConditionPhrase, type VmPower } from "./hostinger_vm_state.ts";
+
 /**
  * Pure helpers for the `voice-bridge-health-alerts` Edge cron.
  *
@@ -11,8 +13,10 @@
  *   1. Stale bridge heartbeats, any tenant with voice routing enabled whose
  *      `business_telnyx_settings.bridge_last_heartbeat_at` is older than the
  *      threshold (default 5 min, matching the 30s heartbeat cadence × 10).
- *      A stale heartbeat means the voice-bridge container is down / wedged /
- *      not reporting, and any inbound calls for that DID will fail.
+ *      A stale heartbeat means the voice-bridge container is down or wedged
+ *      or not reporting. Inbound calls are forwarded or sent to voicemail
+ *      until the heartbeat returns. A stopped Hostinger VM is named
+ *      separately from a bridge that simply stopped reporting.
  *   2. Stuck voice_settlements, rows whose `first_signal_at` landed earlier
  *      than the grace window (default 30 min) AND `finalized_at IS NULL`.
  *      This is a liveness check on the settlement sweep itself; it should
@@ -29,6 +33,12 @@ export type StaleBridge = {
   business_id: string;
   bridge_last_heartbeat_at: string | null;
   age_seconds: number;
+  /**
+   * Hostinger VM power, filled in by the health cron when it can read it.
+   * Absent or unknown means we say "bridge stale" rather than guess that
+   * the server is off.
+   */
+  vm_power?: "running" | "stopped" | "unknown";
 };
 
 /** A voice_settlements row that never got finalized. */
@@ -143,6 +153,53 @@ export type AlertPayload = {
   };
 };
 
+/**
+ * system_logs message for one stale bridge. Names "server powered off" when
+ * Hostinger says the VM is stopped, and "bridge stale" otherwise.
+ */
+export function formatStaleBridgeLogMessage(bridge: StaleBridge): string {
+  const last = bridge.bridge_last_heartbeat_at ?? "never";
+  const phrase = staleBridgeConditionPhrase(bridge.vm_power);
+  return (
+    `Voice bridge heartbeat stale: ${phrase} (last: ${last}). ` +
+    "Inbound calls are being forwarded or sent to voicemail."
+  );
+}
+
+/**
+ * Attach a VM power reading to each stale bridge. One lookup per distinct
+ * VM id. A missing id, or a lookup that throws, stays "unknown" so the
+ * alert says "bridge stale" instead of inventing a powered-off server.
+ * Does not start the VM.
+ */
+export async function attachVmPowerToStaleBridges(args: {
+  bridges: StaleBridge[];
+  hostingerVmIdByBusiness: ReadonlyMap<string, string | null>;
+  lookup: (vmId: string) => Promise<VmPower>;
+}): Promise<StaleBridge[]> {
+  const cache = new Map<string, VmPower>();
+  const out: StaleBridge[] = [];
+  for (const bridge of args.bridges) {
+    const vmId = (args.hostingerVmIdByBusiness.get(bridge.business_id) ?? "").trim();
+    let vmPower: VmPower = "unknown";
+    if (vmId) {
+      const cached = cache.get(vmId);
+      if (cached) {
+        vmPower = cached;
+      } else {
+        try {
+          vmPower = await args.lookup(vmId);
+        } catch {
+          vmPower = "unknown";
+        }
+        cache.set(vmId, vmPower);
+      }
+    }
+    out.push({ ...bridge, vm_power: vmPower });
+  }
+  return out;
+}
+
 /** Rows named per section before the body starts counting instead. */
 const EMAIL_MAX_ROWS = 10;
 
@@ -167,12 +224,13 @@ export function formatAlertEmailBody(p: AlertPayload): string {
   if (p.stale_bridges.length > 0) {
     lines.push(
       `Stale bridges (no heartbeat for over ${p.thresholds.bridge_stale_seconds}s).`,
-      "Inbound calls to these tenants are failing right now:"
+      "Inbound calls are forwarded, or sent to voicemail when no forward number is set:"
     );
     for (const b of p.stale_bridges.slice(0, EMAIL_MAX_ROWS)) {
       const age = b.age_seconds < 0 ? "never seen" : `${b.age_seconds}s ago`;
       const last = b.bridge_last_heartbeat_at ?? "never";
-      lines.push(`  - ${b.business_id}: last heartbeat ${last} (${age})`);
+      const phrase = staleBridgeConditionPhrase(b.vm_power);
+      lines.push(`  - ${b.business_id}: last heartbeat ${last} (${age}), ${phrase}`);
     }
     const rest = p.stale_bridges.length - EMAIL_MAX_ROWS;
     if (rest > 0) lines.push(`  - and ${rest} more`);
@@ -244,7 +302,7 @@ export async function postWebhook(
                 .slice(0, 10)
                 .map(
                   (b) =>
-                    `• ${b.business_id}, ${b.age_seconds < 0 ? "never" : `${b.age_seconds}s`}`
+                    `• ${b.business_id}, ${b.age_seconds < 0 ? "never" : `${b.age_seconds}s`}, ${staleBridgeConditionPhrase(b.vm_power)}`
                 )
                 .join("\n") || "none",
               short: false
