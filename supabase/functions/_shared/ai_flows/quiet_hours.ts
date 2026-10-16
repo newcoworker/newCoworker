@@ -365,20 +365,28 @@ export type CalendarReminderSend =
 /**
  * Whether a message that is about to go out may name the event as "today"
  * or still pitch it as upcoming. No event start means this is not that
- * reminder, so the send proceeds.
+ * reminder, so the send proceeds. A missing zone cannot prove the day, so
+ * the day check does not skip. A post-event note that merely says
+ * "reminder" or "don't forget" still sends. Only a line that says "today"
+ * and still pitches the call as upcoming is dropped once the event has started.
  */
 export function calendarReminderSendDecision(input: {
   nowMs: number;
   eventStartMs: number | null;
-  timeZone: string;
+  timeZone: string | null | undefined;
   body: string;
 }): CalendarReminderSend {
   const start = input.eventStartMs;
   if (start === null || !Number.isFinite(start)) return { send: true };
-  if (messageSaysToday(input.body) && !sameLocalDay(input.nowMs, start, input.timeZone)) {
+  const zone = input.timeZone?.trim() ?? "";
+  if (zone && messageSaysToday(input.body) && !sameLocalDay(input.nowMs, start, zone)) {
     return { send: false, reason: "today_on_another_day" };
   }
-  if (input.nowMs >= start && upcomingReminder(input.body)) {
+  if (
+    input.nowMs >= start &&
+    messageSaysToday(input.body) &&
+    upcomingReminder(input.body)
+  ) {
     return { send: false, reason: "reminder_after_event" };
   }
   return { send: true };

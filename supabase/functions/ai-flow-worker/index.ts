@@ -539,6 +539,12 @@ type Scope = {
   // "MX" makes a Mexican tenant's 10-digit leads read as +52 instead of a
   // random US number. Derived only; buildContext omits it.
   phoneCountry?: PhoneCountry;
+  /**
+   * IANA zone from businesses.timezone, read with the now-scope. Dates a
+   * "today" reminder when the step has no clock of its own. Unset when the
+   * business row has no zone. Never fall back to UTC for that check.
+   */
+  businessTimezone?: string;
   // Does this flow deal in lead phone numbers anywhere in its DEFINITION?
   // Read once per claim (flowDealsInLeadPhone), because the alternative,
   // asking the variable bag, only becomes true once the extracting step has
@@ -897,6 +903,8 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       .eq("id", run.business_id)
       .maybeSingle();
     const biz = bizRow as { timezone?: string | null; phone?: string | null } | null;
+    const businessZone = typeof biz?.timezone === "string" ? biz.timezone.trim() : "";
+    scope.businessTimezone = businessZone || undefined;
     scope.now = buildNowScope(Date.now(), biz?.timezone ?? null);
     scope.phoneCountry = businessDefaultPhoneCountry({
       phone: biz?.phone ?? null,
@@ -2586,9 +2594,14 @@ async function runStep(
   }
 }
 
-/** Zone a "today" reminder is dated in: the step's clock, else the flow window. */
-function calendarReminderZone(scope: Scope, explicit?: string): string {
-  return explicit || scope.timeWindow?.timezone || "UTC";
+/**
+ * Zone a "today" reminder is dated in: the step's clock, else the flow
+ * window, else the business zone. Undefined when none of those is set, so
+ * the day check does not invent UTC.
+ */
+function calendarReminderZone(scope: Scope, explicit?: string): string | undefined {
+  const zone = (explicit || scope.timeWindow?.timezone || scope.businessTimezone || "").trim();
+  return zone || undefined;
 }
 
 /**

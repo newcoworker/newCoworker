@@ -406,9 +406,65 @@ describe("calendarReminderSendDecision", () => {
         nowMs: et(17, 9),
         eventStartMs: et(17, 8),
         timeZone: ET,
-        body: "Reminder: your appointment is at 8:00 AM."
+        body: "Reminder: your appointment is today at 8:00 AM."
       })
     ).toEqual({ send: false, reason: "reminder_after_event" });
+  });
+
+  it("still sends a post-event reminder that does not call the appointment today", () => {
+    expect(
+      calendarReminderSendDecision({
+        nowMs: et(17, 18),
+        eventStartMs: et(17, 14),
+        timeZone: ET,
+        body: "Just a reminder to grab another time."
+      })
+    ).toEqual({ send: true });
+    expect(
+      calendarReminderSendDecision({
+        nowMs: et(17, 18),
+        eventStartMs: et(17, 14),
+        timeZone: ET,
+        body: "Don't forget to rebook when you can."
+      })
+    ).toEqual({ send: true });
+  });
+
+  it("dates today in the given zone, and does not invent UTC when the zone is missing", () => {
+    const sevenPm = et(17, 19);
+    const tenPm = et(17, 22);
+    expect(
+      calendarReminderSendDecision({
+        nowMs: sevenPm,
+        eventStartMs: tenPm,
+        timeZone: ET,
+        body: TODAY_BODY
+      })
+    ).toEqual({ send: true });
+    expect(
+      calendarReminderSendDecision({
+        nowMs: sevenPm,
+        eventStartMs: tenPm,
+        timeZone: "UTC",
+        body: TODAY_BODY
+      })
+    ).toEqual({ send: false, reason: "today_on_another_day" });
+    expect(
+      calendarReminderSendDecision({
+        nowMs: sevenPm,
+        eventStartMs: tenPm,
+        timeZone: null,
+        body: TODAY_BODY
+      })
+    ).toEqual({ send: true });
+    expect(
+      calendarReminderSendDecision({
+        nowMs: sevenPm,
+        eventStartMs: tenPm,
+        timeZone: "  ",
+        body: TODAY_BODY
+      })
+    ).toEqual({ send: true });
   });
 
   it("still sends a post-event heads-up that is not pitching the call as upcoming", () => {
