@@ -41,6 +41,7 @@ const {
   BAFITNESS_MORNING_CONNECT_NAMES,
   BAFITNESS_OUTREACH_FLOW_NAMES,
   MISSPELLED_BOOKING_SLUG,
+  memoryFactPatch,
   patchBaFitnessFlow,
   stripMisspelledBookingLink,
   textHasMisspelledBookingLink
@@ -148,17 +149,9 @@ for (const fact of facts ?? []) {
   }
   factIds.push(fact.id);
   if (!APPLY) continue;
-  const nextSource = stripMisspelledBookingLink(source).trim();
-  const nextObject = textHasMisspelledBookingLink(objectValue)
-    ? stripMisspelledBookingLink(objectValue).trim()
-    : objectValue;
-  // A fact whose only text was the bad slug is turned off. A fact that
-  // still has a corrected sentence stays active.
-  const patch = nextSource
-    ? { source_text: nextSource, object_value: nextObject }
-    : nextObject
-      ? { object_value: nextObject }
-      : { active: false };
+  // Remove the bad slug only. Do not paste the current-links block onto
+  // a fact. A fact with nothing left is turned off.
+  const patch = memoryFactPatch(source, objectValue);
   const { data: written, error: writeErr } = await db
     .from("memory_facts")
     .update(patch)

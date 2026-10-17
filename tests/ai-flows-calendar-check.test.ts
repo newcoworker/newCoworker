@@ -24,6 +24,7 @@ import {
   FB_PATIENT_BOOKING_URL,
   insertCalendarCheck,
   isClinicSheetFlow,
+  memoryFactPatch,
   morningConnectEmail,
   morningConnectSms,
   normalizeClinicMissedCallTexts,
@@ -604,6 +605,31 @@ describe("stripMisspelledBookingLink", () => {
       "and https://[::1 " +
       "glp-1-wieght-loss-strategy-call";
     expect(stripMisspelledBookingLink(spoofed)).toContain("Booking links (current):");
+
+    expect(stripMisspelledBookingLink("glp-1-wieght-loss-strategy-call", { appendCurrentLinks: false })).toBe(
+      ""
+    );
+    const factSentence = stripMisspelledBookingLink(
+      "Keep this sentence. glp-1-wieght-loss-strategy-call",
+      { appendCurrentLinks: false }
+    );
+    expect(factSentence).toBe("Keep this sentence.");
+    expect(factSentence).not.toContain("Booking links");
+
+    expect(memoryFactPatch("glp-1-wieght-loss-strategy-call", "still true")).toEqual({
+      source_text: "",
+      object_value: "still true"
+    });
+    expect(memoryFactPatch("glp-1-wieght-loss-strategy-call", "")).toEqual({ active: false });
+    expect(memoryFactPatch("glp-1-wieght-loss-strategy-call", "   ")).toEqual({ active: false });
+    expect(memoryFactPatch("Keep this. glp-1-wieght-loss-strategy-call", "still true")).toEqual({
+      source_text: "Keep this.",
+      object_value: "still true"
+    });
+    expect(memoryFactPatch("Keep this.", "glp-1-wieght-loss-strategy-call")).toEqual({
+      source_text: "Keep this.",
+      object_value: ""
+    });
   });
 });
 

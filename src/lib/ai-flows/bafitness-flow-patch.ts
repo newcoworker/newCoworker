@@ -283,7 +283,10 @@ function textHasExactBookingUrl(text: string, expected: string): boolean {
  * not all still in the text, append them so the removal does not also
  * delete the instruction they belonged to.
  */
-export function stripMisspelledBookingLink(text: string): string {
+export function stripMisspelledBookingLink(
+  text: string,
+  options?: { appendCurrentLinks?: boolean }
+): string {
   if (!text.toLowerCase().includes(MISSPELLED_BOOKING_SLUG)) return text;
   const badUrl = `https://cal.com/coachbrett/${MISSPELLED_BOOKING_SLUG}`;
   let next = text.split(badUrl).join("");
@@ -292,12 +295,32 @@ export function stripMisspelledBookingLink(text: string): string {
   next = next.replace(/[ \t]+\n/g, "\n");
   next = next.replace(/\bNOT\s*([.,]|$)/g, "$1");
   next = next.replace(/\n{3,}/g, "\n\n").trim();
+  // memory_md gets the current links when the removal would drop them.
+  // A memory fact must not: the links block is not what that fact stated,
+  // and it would also keep a slug-only fact from being turned off.
+  if (options?.appendCurrentLinks === false) return next;
   const hasAll =
     textHasExactBookingUrl(next, CLINIC_PATIENT_BOOKING_URL) &&
     textHasExactBookingUrl(next, FB_PATIENT_BOOKING_URL) &&
     textHasExactBookingUrl(next, CLINIC_OWNER_BOOKING_URL);
   if (hasAll) return `${next}\n`;
   return `${next}\n\n${CURRENT_LINKS}\n`;
+}
+
+/**
+ * What to write on one memory_facts row. Removes the bad slug only.
+ * Turns the fact off when both texts are empty afterward.
+ */
+export function memoryFactPatch(
+  source: string,
+  objectValue: string
+): { active: false } | { source_text: string; object_value: string } {
+  const nextSource = stripMisspelledBookingLink(source, { appendCurrentLinks: false }).trim();
+  const nextObject = textHasMisspelledBookingLink(objectValue)
+    ? stripMisspelledBookingLink(objectValue, { appendCurrentLinks: false }).trim()
+    : objectValue;
+  if (!nextSource && !nextObject.trim()) return { active: false };
+  return { source_text: nextSource, object_value: nextObject };
 }
 
 export function textHasMisspelledBookingLink(text: string | null | undefined): boolean {
