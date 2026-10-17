@@ -79,6 +79,7 @@ import { byosBoxId } from "@/lib/provisioning/byos";
 import { getActiveVpsSshKey } from "@/lib/db/vps-ssh-keys";
 import { getLatestVpsPostureReport } from "@/lib/db/vps-posture";
 import {
+  BOX_CAUSE_CONTAINER_NEEDLES,
   BOX_CAUSE_KERNEL_NEEDLES,
   BOX_TIMELINE_ANCHOR_KINDS,
   BOX_TIMELINE_HOSTINGER_KINDS,
@@ -163,7 +164,8 @@ export default async function BusinessDetailPage({
     const weekAgo = new Date(nowMs - 7 * 24 * 60 * 60 * 1000).toISOString();
     const twoHoursAgo = new Date(nowMs - 2 * 60 * 60 * 1000).toISOString();
     const otherSampleKinds = BOX_TIMELINE_SAMPLE_KINDS.filter((kind) => kind !== "host_metrics");
-    const [anchors, repeats, kernel, metrics, otherSamples, hostinger] = await Promise.all([
+    const [anchors, repeats, kernel, metrics, otherSamples, hostinger, containerRestarts] =
+      await Promise.all([
       listBoxEvents(telemetryDb, businessId, weekAgo, {
         limit: 40,
         kinds: BOX_TIMELINE_ANCHOR_KINDS
@@ -188,10 +190,15 @@ export default async function BusinessDetailPage({
       listBoxEvents(telemetryDb, businessId, weekAgo, {
         limit: 12,
         kinds: BOX_TIMELINE_HOSTINGER_KINDS
+      }),
+      listBoxEvents(telemetryDb, businessId, weekAgo, {
+        limit: 20,
+        kinds: ["container_stats"],
+        bodyNeedles: BOX_CAUSE_CONTAINER_NEEDLES
       })
     ]);
     const built = buildAdminTimeline(
-      [...anchors, ...repeats, ...kernel, ...metrics, ...otherSamples, ...hostinger].map((row) => ({
+      [...anchors, ...repeats, ...kernel, ...metrics, ...otherSamples, ...hostinger, ...containerRestarts].map((row) => ({
         observedAt: row.observed_at,
         kind: row.kind,
         body: row.body

@@ -13,6 +13,7 @@ PREV_BOOT_ID=""
 ENV_FILE="/opt/chat-worker/.env"
 LOCK="/tmp/box-telemetry.lock"
 STAGE=""
+RESTART_COUNTS_NEXT=""
 
 log() { echo "[box-telemetry] $*"; }
 
@@ -160,8 +161,10 @@ sample_containers() {
     fi
     inspect="${inspect}${line}"$'\n'
   done < <(docker ps -a --format '{{.Names}}' 2>/dev/null | head -n 20)
+  # Hold the new baseline until the POST succeeds. Saving it now would hide
+  # the rise from the next sample when curl fails.
   if [[ -n "$next_file" && -s "$next_file" ]]; then
-    mv "$next_file" "$prev_file" 2>/dev/null || rm -f "$next_file"
+    RESTART_COUNTS_NEXT="$next_file"
   elif [[ -n "$next_file" ]]; then
     rm -f "$next_file"
   fi
@@ -318,6 +321,14 @@ if [[ "$SKIP_POST" != "1" ]]; then
     if [[ "$MODE" == "boot" ]]; then
       rm -f /var/lib/ncw-box/last-shutdown || true
     fi
+    if [[ -n "$RESTART_COUNTS_NEXT" ]]; then
+      mkdir -p /var/lib/ncw-box
+      mv "$RESTART_COUNTS_NEXT" /var/lib/ncw-box/restart-counts 2>/dev/null || rm -f "$RESTART_COUNTS_NEXT"
+      RESTART_COUNTS_NEXT=""
+    fi
   fi
+fi
+if [[ -n "$RESTART_COUNTS_NEXT" ]]; then
+  rm -f "$RESTART_COUNTS_NEXT"
 fi
 exit 0

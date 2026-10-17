@@ -78,6 +78,7 @@ import {
 } from "../_shared/hostinger_vm_state.ts";
 import {
   BOX_CAUSE_ANCHOR_KINDS,
+  BOX_CAUSE_CONTAINER_NEEDLES,
   BOX_CAUSE_HOSTINGER_KINDS,
   BOX_CAUSE_KERNEL_NEEDLES,
   BOX_CAUSE_REPEAT_KINDS,
@@ -599,14 +600,16 @@ serve(async (req: Request) => {
           return (data ?? []) as { kind: string; body: string }[];
         };
         const kernelFilter = bodyIlikeOrFilter(BOX_CAUSE_KERNEL_NEEDLES);
-        const [anchor, repeat, kernel, snapshot, hostinger] = await Promise.all([
+        const containerFilter = bodyIlikeOrFilter(BOX_CAUSE_CONTAINER_NEEDLES);
+        const [anchor, repeat, kernel, snapshot, hostinger, containerRestart] = await Promise.all([
           load(BOX_CAUSE_ANCHOR_KINDS, 40),
           load(BOX_CAUSE_REPEAT_KINDS, 8),
           load(["kernel_ring"], 20, kernelFilter),
           load(BOX_CAUSE_SNAPSHOT_KINDS, 8),
-          load(BOX_CAUSE_HOSTINGER_KINDS, 4)
+          load(BOX_CAUSE_HOSTINGER_KINDS, 4),
+          load(["container_stats"], 20, containerFilter)
         ]);
-        return [...anchor, ...repeat, ...kernel, ...snapshot, ...hostinger];
+        return [...anchor, ...repeat, ...kernel, ...snapshot, ...hostinger, ...containerRestart];
       };
       for (const mail of planned) {
         if (mail.kind === "outage") {

@@ -14,7 +14,10 @@ import {
   type BoxEvidence
 } from "../../../supabase/functions/_shared/box_outage_cause";
 
-export { BOX_CAUSE_KERNEL_NEEDLES } from "../../../supabase/functions/_shared/box_outage_cause";
+export {
+  BOX_CAUSE_CONTAINER_NEEDLES,
+  BOX_CAUSE_KERNEL_NEEDLES
+} from "../../../supabase/functions/_shared/box_outage_cause";
 
 const BOX_EVENT_RETENTION_DAYS = 30;
 const BOX_EVENT_BODY_MAX = 24_000;
@@ -251,6 +254,7 @@ function spreadEntries(entries: readonly TimelineEntry[], count: number): Timeli
 
 const TIMELINE_ANCHOR_SET = new Set<string>(BOX_TIMELINE_ANCHOR_KINDS);
 const TIMELINE_HOSTINGER_SET = new Set<string>(BOX_TIMELINE_HOSTINGER_KINDS);
+const CONTAINER_RESTART_BODY = /restart_count_increased|exit_code=137|exitcode=137/;
 
 /**
  * The card keeps boots on their own, then a short Hostinger tail, kernel
@@ -262,6 +266,7 @@ export function selectTimelineEntries(entries: readonly TimelineEntry[]): Timeli
   const anchors = entries.filter((entry) => TIMELINE_ANCHOR_SET.has(entry.kind));
   const hostinger = entries.filter((entry) => TIMELINE_HOSTINGER_SET.has(entry.kind));
   const kernels = entries.filter((entry) => entry.kind === "kernel_ring");
+  const containerRestarts = entries.filter((entry) => CONTAINER_RESTART_BODY.test(entry.body));
   const repeats = entries.filter(
     (entry) =>
       !SAMPLE_KIND_SET.has(entry.kind) &&
@@ -276,6 +281,7 @@ export function selectTimelineEntries(entries: readonly TimelineEntry[]): Timeli
     ...anchors.slice(0, 40),
     ...hostinger.slice(0, 12),
     ...kernels.slice(0, 20),
+    ...containerRestarts.slice(0, 20),
     ...repeats.slice(0, 8),
     ...spreadEntries(metrics, 12),
     ...other.slice(0, 8)

@@ -1705,6 +1705,8 @@ describe("voice health cron stays on the auto-recovery path", () => {
     expect(handler).not.toContain("6 * 60 * 60 * 1000");
     expect(handler).toContain("BOX_CAUSE_REPEAT_KINDS");
     expect(handler).toContain("BOX_CAUSE_KERNEL_NEEDLES");
+    expect(handler).toContain("BOX_CAUSE_CONTAINER_NEEDLES");
+    expect(handler).toContain('load(["container_stats"], 20, containerFilter)');
     expect(handler).toContain("BOX_CAUSE_SNAPSHOT_KINDS");
     expect(handler).not.toContain("load(BOX_CAUSE_SIGNAL_KINDS");
     expect(handler).toContain("timeoutMs: ACTIVITY_BOX_TIMEOUT_MS");

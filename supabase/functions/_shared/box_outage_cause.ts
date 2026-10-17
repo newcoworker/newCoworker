@@ -13,8 +13,24 @@ export type BoxEvidence = {
 /** How far back a likely-cause line may look. The admin card can show a longer list. */
 export const BOX_CAUSE_WINDOW_MS = 6 * 60 * 60 * 1000;
 
-/** Written every minute. Kept out of the cause window so a boot or OOM is not pushed off the end. */
+/**
+ * Current state, written every minute. A short tail is enough for disk use
+ * and clock drift. A one-shot container restart is not in this tail: that
+ * phrase is queried on its own across the whole cause window.
+ */
 export const BOX_CAUSE_SNAPSHOT_KINDS = ["ntp", "disk_health", "container_stats"] as const;
+
+/**
+ * container_stats is also a minute sample. These phrases are the restart
+ * the cause function looks for, and they appear on one sample only. The
+ * bridge is not called stale until five minutes of silence, so they must
+ * not share the newest-8 snapshot cap.
+ */
+export const BOX_CAUSE_CONTAINER_NEEDLES = [
+  "restart_count_increased",
+  "exit_code=137",
+  "exitcode=137"
+] as const;
 
 /**
  * One row per boot or stop. Query these on their own limit. They must not

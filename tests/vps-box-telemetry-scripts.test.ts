@@ -31,6 +31,15 @@ describe("box telemetry collector", () => {
     expect(collector).toContain("rm -f /var/lib/ncw-box/last-shutdown");
     expect(collector).toContain('prev_file="${state_dir}/restart-counts"');
     expect(collector).toContain("restart_count_increased=1");
+    const containers = collector.slice(
+      collector.indexOf("sample_containers()"),
+      collector.indexOf("sample_docker_events()")
+    );
+    expect(containers).toContain('RESTART_COUNTS_NEXT="$next_file"');
+    expect(containers).not.toContain("mv ");
+    const posted = collector.slice(collector.indexOf("if post_stage; then"));
+    expect(posted).toContain('mv "$RESTART_COUNTS_NEXT" /var/lib/ncw-box/restart-counts');
+    expect(posted).toContain('rm -f "$RESTART_COUNTS_NEXT"');
   });
 
   it("returns the box POST before the Hostinger snapshot", () => {

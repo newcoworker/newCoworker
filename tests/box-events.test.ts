@@ -310,6 +310,21 @@ describe("selectTimelineEntries", () => {
     expect(picked.filter((row) => row.kind === "kernel_ring")).toHaveLength(20);
     expect(picked.filter((row) => row.kind === "hostinger_state" || row.kind === "hostinger_actions")).toHaveLength(12);
     expect(picked.some((row) => row.kind === "boot")).toBe(true);
+    const samples = Array.from({ length: 10 }, (_, index) =>
+      entry({
+        at: new Date(Date.parse("2026-10-17T12:00:00.000Z") - index * 60_000).toISOString(),
+        kind: "ntp",
+        body: `offset_ms=${index}`
+      })
+    );
+    const restart = entry({
+      at: "2026-10-17T11:40:00.000Z",
+      kind: "container_stats",
+      body: "voice-bridge restart_count=2 restart_count_increased=1"
+    });
+    const withRestart = selectTimelineEntries([...samples, restart]);
+    expect(withRestart.some((row) => row.body.includes("restart_count_increased=1"))).toBe(true);
+    expect(withRestart.filter((row) => row.kind === "ntp")).toHaveLength(8);
   });
 
   it("loads anchors, kernel lines, and two hours of host samples on the admin page", () => {
@@ -320,6 +335,7 @@ describe("selectTimelineEntries", () => {
     expect(page).toContain("BOX_TIMELINE_ANCHOR_KINDS");
     expect(page).toContain("BOX_TIMELINE_HOSTINGER_KINDS");
     expect(page).toContain("BOX_CAUSE_KERNEL_NEEDLES");
+    expect(page).toContain("BOX_CAUSE_CONTAINER_NEEDLES");
     expect(page).toContain("The cause line uses the last 6 hours.");
     expect(page).toContain("limit: 120");
     expect(page).toContain("selectTimelineEntries");

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   BOX_CAUSE_ANCHOR_KINDS,
+  BOX_CAUSE_CONTAINER_NEEDLES,
   BOX_CAUSE_HOSTINGER_KINDS,
   BOX_CAUSE_KERNEL_NEEDLES,
   BOX_CAUSE_REPEAT_KINDS,
@@ -24,6 +25,10 @@ describe("cause query splits", () => {
       [...BOX_CAUSE_ANCHOR_KINDS, ...BOX_CAUSE_REPEAT_KINDS, "kernel_ring"].sort()
     );
     expect(bodyIlikeOrFilter(BOX_CAUSE_KERNEL_NEEDLES)).toContain("body.ilike.*out of memory*");
+    expect(BOX_CAUSE_CONTAINER_NEEDLES).toContain("restart_count_increased");
+    expect(bodyIlikeOrFilter(BOX_CAUSE_CONTAINER_NEEDLES)).toContain(
+      "body.ilike.*restart_count_increased*"
+    );
     expect(bodyIlikeOrFilter(["a,b", "  ", "(panic)"])).toBe("body.ilike.*ab*,body.ilike.*panic*");
     expect(bodyIlikeOrFilter([])).toBe("");
   });
