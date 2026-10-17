@@ -87,6 +87,9 @@ TIER="${TIER:-standard}"
 if [[ -z "${VPS_SIZE:-}" ]]; then
   if [[ "$TIER" == "starter" ]]; then VPS_SIZE="kvm1"; else VPS_SIZE="kvm8"; fi
 fi
+# ensure-host-persistence.sh is a child bash. An unexported fallback
+# (starter to kvm1) would not reach it, and the zram unit would be skipped.
+export VPS_SIZE
 # kvm1 carries no local Ollama model (bootstrap skips the install). Every
 # local-fallback decision below keys on this flag instead of re-testing the
 # size string.

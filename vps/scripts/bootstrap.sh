@@ -27,6 +27,9 @@ if [[ "$VPS_SIZE" != "kvm1" && "$VPS_SIZE" != "kvm2" && "$VPS_SIZE" != "kvm4" &&
   echo "FATAL: VPS_SIZE must be kvm1, kvm2, kvm4, or kvm8 (got '$VPS_SIZE')" >&2
   exit 1
 fi
+# Child scripts (ensure-host-persistence.sh) do not see an unexported
+# fallback. The starter to kvm1 assignment above would otherwise stay here.
+export VPS_SIZE
 CLOUDFLARED_VERSION="2025.4.0"
 LOG_FILE="/var/log/newcoworker-bootstrap.log"
 
