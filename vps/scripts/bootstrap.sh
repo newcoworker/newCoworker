@@ -173,7 +173,7 @@ if [[ "$VPS_SIZE" == "kvm1" || "$VPS_SIZE" == "kvm2" ]]; then
     echo lz4 > /sys/block/zram0/comp_algorithm
     echo 4G > /sys/block/zram0/disksize
     mkswap /dev/zram0
-    swapon /dev/zram0
+    swapon -p 100 /dev/zram0
   fi
 
   log "ZRAM device is active. Persistence is applied below."

@@ -15,7 +15,10 @@ describe("host persistence across reboot", () => {
   const heartbeat = source("vps/scripts/heartbeat.sh");
 
   it("puts a swapfile in fstab and does not cycle the zram unit", () => {
-    expect(persist).toContain("/swapfile none swap sw 0 0");
+    expect(persist).toContain("/swapfile none swap sw,pri=10 0 0");
+    expect(persist).toContain("swapon -p 10");
+    expect(persist).toContain("swapon -p 100 /dev/zram0");
+    expect(bootstrap).toContain("swapon -p 100 /dev/zram0");
     const unitStart = persist.indexOf("[Unit]");
     const unit = persist.slice(unitStart, persist.indexOf("ZRAM_EOF", unitStart));
     expect(unit).toContain("WantedBy=swap.target");

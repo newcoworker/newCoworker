@@ -24,13 +24,27 @@ if ! swapon --show=NAME --noheadings 2>/dev/null | grep -qx "$SWAPFILE"; then
   fi
   chmod 600 "$SWAPFILE"
   mkswap "$SWAPFILE"
-  swapon "$SWAPFILE"
+fi
+# pri=10 is below zram (pri=100). Equal priorities make the kernel
+# round-robin pages onto the disk while compressed RAM still has room.
+swap_prio="$(swapon --show=NAME,PRIO --noheadings 2>/dev/null | awk '$1=="/swapfile" { print $2 }')"
+if [[ "$swap_prio" != "10" ]]; then
+  if [[ -n "$swap_prio" ]]; then
+    swapoff "$SWAPFILE" || true
+  fi
+  swapon -p 10 "$SWAPFILE"
 fi
 if [[ ! -f /etc/fstab ]]; then
   touch /etc/fstab
 fi
-if ! grep -qE '^/swapfile[[:space:]]' /etc/fstab; then
-  echo '/swapfile none swap sw 0 0' >> /etc/fstab
+if grep -qE '^/swapfile[[:space:]]' /etc/fstab; then
+  if ! grep -qE '^/swapfile[[:space:]].*pri=10([[:space:]]|$)' /etc/fstab; then
+    grep -vE '^/swapfile[[:space:]]' /etc/fstab > /tmp/fstab.ncw-swap
+    echo '/swapfile none swap sw,pri=10 0 0' >> /tmp/fstab.ncw-swap
+    mv /tmp/fstab.ncw-swap /etc/fstab
+  fi
+else
+  echo '/swapfile none swap sw,pri=10 0 0' >> /etc/fstab
 fi
 
 write_zram=false
@@ -51,15 +65,19 @@ Before=swap.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/bash -c 'modprobe zram && echo lz4 > /sys/block/zram0/comp_algorithm && echo 4G > /sys/block/zram0/disksize && mkswap /dev/zram0 && swapon /dev/zram0'
+ExecStart=/bin/bash -c 'modprobe zram && echo lz4 > /sys/block/zram0/comp_algorithm && echo 4G > /sys/block/zram0/disksize && mkswap /dev/zram0 && swapon -p 100 /dev/zram0'
 
 [Install]
 WantedBy=swap.target
 ZRAM_EOF
   systemctl daemon-reload
   systemctl enable zram-setup.service
-  if ! swapon --show=NAME --noheadings 2>/dev/null | grep -qx '/dev/zram0'; then
-    systemctl start zram-setup.service || log "WARN: zram-setup did not start"
+  zram_prio="$(swapon --show=NAME,PRIO --noheadings 2>/dev/null | awk '$1=="/dev/zram0" { print $2 }')"
+  if [[ "$zram_prio" != "100" ]]; then
+    if [[ -n "$zram_prio" ]]; then
+      swapoff /dev/zram0 || true
+    fi
+    swapon -p 100 /dev/zram0 2>/dev/null || systemctl start zram-setup.service || log "WARN: zram-setup did not start"
   fi
 fi
 
