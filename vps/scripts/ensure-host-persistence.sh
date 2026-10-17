@@ -55,27 +55,38 @@ if [[ -f /etc/systemd/system/zram-setup.service ]]; then
   write_zram=true
 fi
 if [[ "$write_zram" == "true" ]]; then
-  # Ubuntu's zram-config unit and this one both claim /dev/zram0. Whichever
-  # starts second fails, and the collector then records unit_failure every
-  # minute. Our unit is the one that comes back at pri=100 after reboot.
+  # Ubuntu's zram-config unit and this one both claim /dev/zram0. On
+  # 2026-10-17 Amy's box (VM 1863856) rebooted with both units failed, and
+  # swap fell from 6143 MB (4G zram + the 2G file) to 2047 MB. The disk
+  # file in fstab came back. zram did not: the loser of the disksize race
+  # leaves the device busy, the winner's oneshot has already exited, and
+  # neither swap survives. Mask and purge zram-config so only this unit
+  # runs. ExecStart leaves an already-swapping zram0 alone, and otherwise
+  # swapoff, reset, and retry, because a single && chain dies on the first
+  # busy reset.
   systemctl disable --now zram-config.service || true
+  systemctl mask --now zram-config.service || true
   DEBIAN_FRONTEND=noninteractive apt-get purge -y zram-config || true
+  mkdir -p /etc/modules-load.d
+  echo zram > /etc/modules-load.d/ncw-zram.conf
   cat > /etc/systemd/system/zram-setup.service <<'ZRAM_EOF'
 [Unit]
 Description=ZRAM compressed swap for low-RAM KVM hardware
 DefaultDependencies=no
 After=systemd-modules-load.service
 Before=swap.target
+Conflicts=zram-config.service
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/bash -c 'if swapon --show=NAME --noheadings 2>/dev/null | grep -qx /dev/zram0; then exit 0; fi; modprobe zram && echo 1 > /sys/block/zram0/reset && echo lz4 > /sys/block/zram0/comp_algorithm && echo 4G > /sys/block/zram0/disksize && mkswap /dev/zram0 && swapon -p 100 /dev/zram0'
+ExecStart=/bin/bash -c 'if swapon --show=NAME --noheadings 2>/dev/null | grep -qx /dev/zram0; then exit 0; fi; modprobe zram || true; i=0; while [ "$i" -lt 3 ]; do i=$((i+1)); swapoff /dev/zram0 2>/dev/null || true; echo 1 > /sys/block/zram0/reset && echo lz4 > /sys/block/zram0/comp_algorithm && echo 4G > /sys/block/zram0/disksize && mkswap /dev/zram0 && swapon -p 100 /dev/zram0 && exit 0; sleep 1; done; exit 1'
 
 [Install]
 WantedBy=swap.target
 ZRAM_EOF
   systemctl daemon-reload
+  systemctl reset-failed zram-setup.service zram-config.service || true
   systemctl enable zram-setup.service
   zram_prio="$(swapon --show=NAME,PRIO --noheadings 2>/dev/null | awk '$1=="/dev/zram0" { print $2 }')"
   if [[ "$zram_prio" != "100" ]]; then
@@ -84,7 +95,6 @@ ZRAM_EOF
     fi
     swapon -p 100 /dev/zram0 2>/dev/null || systemctl start zram-setup.service || log "WARN: zram-setup did not start"
   fi
-  systemctl reset-failed zram-setup.service zram-config.service || true
 fi
 
 # sshd -T exits with "Missing privilege separation directory: /run/sshd"

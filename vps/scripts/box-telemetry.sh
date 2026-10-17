@@ -1,8 +1,11 @@
 #!/bin/bash
 # Ship a redacted slice of this box to POST /api/vps/box-telemetry.
 #
-# sample: cron, once a minute. boot: previous-boot journal after a restart.
-# shutdown: last-gasp note when systemd stops the box.
+# sample: cron, once a minute. Snapshots (host, containers, ntp, disk,
+# bridge logs) are stored when their signature changes, and at least once
+# every 15 minutes so a quiet box still has a row. Repeated error lines
+# (failed units, kernel, docker events, ssh, heartbeat) are stored once,
+# then again only when the text changes. boot and shutdown always post.
 # Every path exits 0. A collector failure must not block boot or shutdown.
 set -u
 
@@ -14,6 +17,8 @@ ENV_FILE="/opt/chat-worker/.env"
 LOCK="/tmp/box-telemetry.lock"
 STAGE=""
 RESTART_COUNTS_NEXT=""
+SEEN_DIR="${BOX_TELEMETRY_SEEN_DIR:-/var/lib/ncw-box/telemetry-seen}"
+SNAPSHOT_INTERVAL=900
 
 log() { echo "[box-telemetry] $*"; }
 
@@ -22,12 +27,22 @@ cleanup() {
     rm -rf "$STAGE"
   fi
 }
-trap cleanup EXIT
+
+now_epoch() {
+  if [[ -n "${BOX_TELEMETRY_NOW:-}" ]]; then
+    printf '%s' "$BOX_TELEMETRY_NOW"
+  else
+    date +%s
+  fi
+}
 
 # The minute sample yields when another sample holds the lock. Boot and
 # shutdown must not: a missed oneshot is not retried, and a sample in
 # progress would swallow the only report of that restart.
-if [[ "$MODE" != "boot" && "$MODE" != "shutdown" ]]; then
+take_sample_lock() {
+  if [[ "$MODE" == "boot" || "$MODE" == "shutdown" ]]; then
+    return 0
+  fi
   if ! command -v flock >/dev/null 2>&1; then
     log "WARN: flock missing"
     exit 0
@@ -36,7 +51,7 @@ if [[ "$MODE" != "boot" && "$MODE" != "shutdown" ]]; then
   if ! flock -n 9; then
     exit 0
   fi
-fi
+}
 
 read_env() {
   local key="$1"
@@ -50,10 +65,118 @@ clip() {
   printf '%s' "$text" | head -c "$max"
 }
 
+error_kind() {
+  case "$1" in
+    unit_failure|kernel_ring|docker_event|ssh_auth|heartbeat_error) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+snapshot_kind() {
+  case "$1" in
+    host_metrics|container_stats|ntp|disk_health|bridge_log) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Counters that move every minute are not a change. swap_total is exact:
+# losing zram (6143 -> 2047) must emit immediately.
+signature_of() {
+  local kind="$1"
+  local body="$2"
+  case "$kind" in
+    host_metrics)
+      local swap_total swap_used mem disk cpu load
+      swap_total="$(printf '%s' "$body" | sed -n 's/.*swap_total_mb=\([0-9][0-9]*\).*/\1/p')"
+      swap_used="$(printf '%s' "$body" | sed -n 's/.*swap_used_mb=\([0-9][0-9]*\).*/\1/p')"
+      mem="$(printf '%s' "$body" | sed -n 's/.*mem_available_mb=\([0-9][0-9]*\).*/\1/p')"
+      disk="$(printf '%s' "$body" | sed -n 's/.*use%=\([0-9][0-9]*\).*/\1/p')"
+      cpu="$(printf '%s' "$body" | sed -n 's/.*cpu_pct=\([0-9][0-9]*\).*/\1/p')"
+      load="$(printf '%s' "$body" | sed -n 's/.*load1=\([0-9.][0-9.]*\).*/\1/p')"
+      printf 'swap=%s used=%s mem=%s disk=%s cpu=%s load=%s' \
+        "${swap_total:-0}" "$(( ${swap_used:-0} / 128 ))" "$(( ${mem:-0} / 512 ))" \
+        "${disk:-0}" "$(( ${cpu:-0} / 25 ))" "$(awk -v l="${load:-0}" 'BEGIN { printf "%d", l }')"
+      ;;
+    container_stats)
+      printf '%s' "$body" | sed -E 's/cpu=[^ ]*//g; s/mem=[^ ]*//g; s/net=[^ ]*//g; s/block=[^ ]*//g'
+      ;;
+    ntp)
+      local sync offset
+      sync="$(printf '%s' "$body" | sed -n 's/.*ntp_synchronized=\([^ ]*\).*/\1/p')"
+      offset="$(printf '%s' "$body" | sed -n 's/.*offset_ms=\(-\{0,1\}[0-9][0-9]*\).*/\1/p')"
+      printf 'sync=%s offset=%s' "${sync:-unknown}" "$(( ${offset:-0} / 1000 ))"
+      ;;
+    *)
+      printf '%s' "$body"
+      ;;
+  esac
+}
+
+remember_seen() {
+  local kind="$1"
+  local sig="$2"
+  [[ -n "$STAGE" ]] || return 0
+  mkdir -p "$STAGE/seen"
+  printf '%s' "$sig" > "$STAGE/seen/$kind.sig"
+  now_epoch > "$STAGE/seen/$kind.at"
+}
+
+note_quiet() {
+  local kind="$1"
+  local prev=""
+  [[ -r "$SEEN_DIR/$kind.sig" ]] && prev="$(cat "$SEEN_DIR/$kind.sig" 2>/dev/null || true)"
+  [[ -n "$prev" ]] || return 0
+  remember_seen "$kind" ""
+}
+
+# 0 = store this body. 1 = skip it. Pending signatures commit only after a
+# successful post, or immediately when the only change is an error clearing.
+should_emit() {
+  local kind="$1"
+  local body="$2"
+  local sig prev now prev_at
+  sig="$(signature_of "$kind" "$body")"
+  prev=""
+  [[ -r "$SEEN_DIR/$kind.sig" ]] && prev="$(cat "$SEEN_DIR/$kind.sig" 2>/dev/null || true)"
+  now="$(now_epoch)"
+  if error_kind "$kind"; then
+    [[ "$sig" == "$prev" ]] && return 1
+    remember_seen "$kind" "$sig"
+    return 0
+  fi
+  if snapshot_kind "$kind"; then
+    prev_at=0
+    [[ -r "$SEEN_DIR/$kind.at" ]] && prev_at="$(cat "$SEEN_DIR/$kind.at" 2>/dev/null || true)"
+    prev_at="${prev_at:-0}"
+    if [[ "$sig" != "$prev" ]] || (( now - prev_at >= SNAPSHOT_INTERVAL )); then
+      remember_seen "$kind" "$sig"
+      return 0
+    fi
+    return 1
+  fi
+  return 0
+}
+
+commit_seen() {
+  [[ -n "$STAGE" && -d "$STAGE/seen" ]] || return 0
+  mkdir -p "$SEEN_DIR" || return 0
+  cp -a "$STAGE/seen/." "$SEEN_DIR/" || true
+}
+
 add_event() {
   local kind="$1"
   local body="$2"
-  [[ -n "${body//[[:space:]]/}" ]] || return 0
+  if [[ -z "${body//[[:space:]]/}" ]]; then
+    if [[ "$MODE" != "boot" && "$MODE" != "shutdown" ]] && error_kind "$kind"; then
+      note_quiet "$kind"
+    fi
+    return 0
+  fi
+  if [[ "$MODE" != "boot" && "$MODE" != "shutdown" ]]; then
+    if ! should_emit "$kind" "$body"; then
+      return 0
+    fi
+  fi
   local count
   count="$(find "$STAGE" -name '*.kind' 2>/dev/null | wc -l | tr -d ' ')"
   [[ "${count:-0}" -ge 20 ]] && return 0
@@ -195,8 +318,11 @@ sample_ssh() {
   text="$(journalctl -u ssh -u sshd --since '2 min ago' -n 80 --no-pager 2>/dev/null || true)"
   failed="$(printf '%s\n' "$text" | grep -c -E 'Failed password|Invalid user|authentication failure' || true)"
   accepted="$(printf '%s\n' "$text" | grep -c -E 'Accepted ' || true)"
+  # An empty body clears the last line, so the same counts emit again later.
   if [[ "${failed:-0}" != "0" || "${accepted:-0}" != "0" ]]; then
     add_event ssh_auth "failed=${failed:-0} accepted=${accepted:-0}"
+  else
+    add_event ssh_auth ""
   fi
 }
 
@@ -243,12 +369,17 @@ sample_bridge() {
 
 sample_heartbeat_error() {
   local logf="/var/log/heartbeat-failures.log"
-  [[ -f "$logf" ]] || return 0
-  local now mtime
-  now="$(date +%s)"
-  mtime="$(stat -c %Y "$logf" 2>/dev/null || echo 0)"
-  (( now - mtime < 180 )) || return 0
-  add_event heartbeat_error "$(clip "$(tail -n 20 "$logf" 2>/dev/null || true)" 2000)"
+  local body=""
+  if [[ -f "$logf" ]]; then
+    local now mtime
+    now="$(date +%s)"
+    mtime="$(stat -c %Y "$logf" 2>/dev/null || echo 0)"
+    if (( now - mtime < 180 )); then
+      body="$(clip "$(tail -n 20 "$logf" 2>/dev/null || true)" 2000)"
+    fi
+  fi
+  # Empty when the log is missing or quiet, so a repeated line can emit again.
+  add_event heartbeat_error "$body"
 }
 
 boot_report() {
@@ -285,50 +416,66 @@ shutdown_report() {
   add_event shutdown "$(clip "source=systemd-stop jobs=${jobs}" 2000)"
 }
 
-if [[ -f /var/log/box-telemetry.log ]]; then
-  size="$(wc -c < /var/log/box-telemetry.log 2>/dev/null || echo 0)"
-  if [[ "${size:-0}" -gt 2000000 ]]; then
-    tail -c 200000 /var/log/box-telemetry.log > /tmp/box-telemetry.log.trunc 2>/dev/null \
-      && mv /tmp/box-telemetry.log.trunc /var/log/box-telemetry.log || true
+main() {
+  MODE="${1:-sample}"
+  trap cleanup EXIT
+  take_sample_lock
+  if [[ -f /var/log/box-telemetry.log ]]; then
+    size="$(wc -c < /var/log/box-telemetry.log 2>/dev/null || echo 0)"
+    if [[ "${size:-0}" -gt 2000000 ]]; then
+      tail -c 200000 /var/log/box-telemetry.log > /tmp/box-telemetry.log.trunc 2>/dev/null \
+        && mv /tmp/box-telemetry.log.trunc /var/log/box-telemetry.log || true
+    fi
   fi
-fi
 
-STAGE="$(mktemp -d)"
-case "$MODE" in
-  boot) boot_report ;;
-  shutdown) shutdown_report ;;
-  *)
-    sample_kernel || true
-    sample_units || true
-    sample_ssh || true
-    sample_ntp || true
-    sample_disk || true
-    sample_docker_events || true
-    sample_containers || true
-    sample_bridge || true
-    sample_heartbeat_error || true
-    sample_host || true
-    ;;
-esac
-if [[ "$SKIP_POST" != "1" ]]; then
-  if post_stage; then
-    if [[ -n "$PREV_BOOT_ID" ]]; then
-      mkdir -p /var/lib/ncw-box
-      printf '%s' "$PREV_BOOT_ID" > /var/lib/ncw-box/last-boot-report || true
-    fi
-    # The marker was included in this report. Leave it in place and a later
-    # crash still looks like that older clean stop.
-    if [[ "$MODE" == "boot" ]]; then
-      rm -f /var/lib/ncw-box/last-shutdown || true
-    fi
-    if [[ -n "$RESTART_COUNTS_NEXT" ]]; then
-      mkdir -p /var/lib/ncw-box
-      mv "$RESTART_COUNTS_NEXT" /var/lib/ncw-box/restart-counts 2>/dev/null || rm -f "$RESTART_COUNTS_NEXT"
-      RESTART_COUNTS_NEXT=""
+  STAGE="$(mktemp -d)"
+  case "$MODE" in
+    boot) boot_report ;;
+    shutdown) shutdown_report ;;
+    *)
+      sample_kernel || true
+      sample_units || true
+      sample_ssh || true
+      sample_ntp || true
+      sample_disk || true
+      sample_docker_events || true
+      sample_containers || true
+      sample_bridge || true
+      sample_heartbeat_error || true
+      sample_host || true
+      ;;
+  esac
+  if [[ "$SKIP_POST" != "1" ]]; then
+    local n
+    n="$(find "$STAGE" -name '*.kind' 2>/dev/null | wc -l | tr -d ' ')"
+    # A cleared error has no row to post. Commit that clear anyway so the
+    # same line emits again the next time it appears.
+    if [[ "${n:-0}" == "0" ]]; then
+      commit_seen
+    elif post_stage; then
+      commit_seen
+      if [[ -n "$PREV_BOOT_ID" ]]; then
+        mkdir -p /var/lib/ncw-box
+        printf '%s' "$PREV_BOOT_ID" > /var/lib/ncw-box/last-boot-report || true
+      fi
+      # The marker was included in this report. Leave it in place and a later
+      # crash still looks like that older clean stop.
+      if [[ "$MODE" == "boot" ]]; then
+        rm -f /var/lib/ncw-box/last-shutdown || true
+      fi
+      if [[ -n "$RESTART_COUNTS_NEXT" ]]; then
+        mkdir -p /var/lib/ncw-box
+        mv "$RESTART_COUNTS_NEXT" /var/lib/ncw-box/restart-counts 2>/dev/null || rm -f "$RESTART_COUNTS_NEXT"
+        RESTART_COUNTS_NEXT=""
+      fi
     fi
   fi
+  if [[ -n "$RESTART_COUNTS_NEXT" ]]; then
+    rm -f "$RESTART_COUNTS_NEXT"
+  fi
+  exit 0
+}
+
+if [[ "${BOX_TELEMETRY_SOURCE_ONLY:-}" != "1" ]]; then
+  main "$@"
 fi
-if [[ -n "$RESTART_COUNTS_NEXT" ]]; then
-  rm -f "$RESTART_COUNTS_NEXT"
-fi
-exit 0

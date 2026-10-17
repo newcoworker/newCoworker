@@ -17,7 +17,8 @@ import {
   Network,
   Radar,
   Tag,
-  Boxes
+  Boxes,
+  AlertTriangle
 } from "lucide-react";
 
 const adminNavItems = [
@@ -35,6 +36,7 @@ const adminNavItems = [
   { labelKey: "engagement", href: "/admin/engagement", icon: Activity },
   { labelKey: "provisioning", href: "/admin/provision", icon: Server },
   { labelKey: "fleet", href: "/admin/fleet", icon: Boxes },
+  { labelKey: "outages", href: "/admin/outages", icon: AlertTriangle },
   { labelKey: "system", href: "/admin/system", icon: Settings }
 ] as const;
 

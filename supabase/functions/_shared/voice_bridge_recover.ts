@@ -21,10 +21,18 @@ import {
  *     then POST /restart, then POST /start. The Edge cron often has no
  *     Hostinger token, so "unknown" used to skip every outage. A hung
  *     or stopped box stays on this path. It does not fail over.
+ *   - host metrics missing, or silent for more than 5 minutes, and the VM
+ *     is not Hostinger-stopped: do not restart. The outage is the host.
+ *   - a reporting gap, then samples younger than 12 minutes: wait. The
+ *     box just came back, and docker may still be starting the bridge.
  *
  * A 30 minute cooldown and a cap of 3 attempts per 24 hours stop a loop.
- * Every attempt is logged and the platform owner is emailed, including
- * failures. The email is separate from the throttled health digest.
+ * A Hostinger 403 is busy: the email says deferred, the cooldown row
+ * stays, and the row does not count toward the daily cap. A bridge
+ * restart that returns HTTP 502 does not restart the VM, and the email
+ * says failed. Every attempt is logged and the platform owner is emailed,
+ * including deferred and failed ones. The email is separate from the
+ * throttled health digest.
  */
 
 /** This check plus one prior check. */
@@ -37,6 +45,12 @@ export const RECOVERY_CONSECUTIVE_GAP_MS = 12 * 60 * 1000;
 export const RECOVERY_COOLDOWN_MS = 30 * 60 * 1000;
 export const RECOVERY_MAX_ATTEMPTS = 3;
 export const RECOVERY_ATTEMPT_WINDOW_MS = 24 * 60 * 60 * 1000;
+/** No host_metrics row newer than this means the box itself stopped reporting. */
+export const HOST_REPORT_SILENCE_MS = 5 * 60 * 1000;
+/** After a reporting gap, wait before touching the VM again. */
+export const HOST_RETURN_GRACE_MS = 12 * 60 * 1000;
+/** How far back the health cron reads host_metrics to see the gap. */
+export const HOST_REPORT_LOOKBACK_MS = 40 * 60 * 1000;
 
 export const VOICE_BRIDGE_AUTO_RECOVER_EVENT = "voice_bridge_auto_recover";
 
@@ -50,6 +64,8 @@ export type RecoveryAction =
   | "start_vm"
   | "restart_bridge"
   | "restart_unknown"
+  | "host_dark"
+  | "host_grace"
   | "history_unread";
 
 /**
@@ -80,15 +96,67 @@ export function staleCheckStreak(
 }
 
 /**
+ * Whether host telemetry says we may touch a box that is not Hostinger-stopped.
+ *
+ * Empty or silent for more than 5 minutes: the outage is the host (or the
+ * path off it), not a bridge process. A gap, then a fresh sample younger
+ * than 12 minutes: the box just came back, so wait out docker's own restart
+ * before acting again. No gap in the loaded window means it has been
+ * reporting, and a stopped VM is not gated here.
+ */
+export function hostReportGate(
+  metricsAts: readonly string[],
+  nowMs: number
+): "ok" | "host_dark" | "host_grace" {
+  const parsed: number[] = [];
+  for (const raw of metricsAts) {
+    const t = Date.parse(raw);
+    if (Number.isFinite(t)) parsed.push(t);
+  }
+  parsed.sort((a, b) => b - a);
+  if (parsed.length === 0 || nowMs - parsed[0] > HOST_REPORT_SILENCE_MS) return "host_dark";
+  let start = parsed[0];
+  let sawGap = false;
+  for (let i = 1; i < parsed.length; i++) {
+    if (parsed[i - 1] - parsed[i] > HOST_REPORT_SILENCE_MS) {
+      sawGap = true;
+      break;
+    }
+    start = parsed[i];
+  }
+  if (sawGap && nowMs - start < HOST_RETURN_GRACE_MS) return "host_grace";
+  return "ok";
+}
+
+function attemptsInWindow(raws: readonly string[], nowMs: number): number[] {
+  const windowStart = nowMs - RECOVERY_ATTEMPT_WINDOW_MS;
+  const out: number[] = [];
+  for (const raw of raws) {
+    const t = Date.parse(raw);
+    if (!Number.isFinite(t)) continue;
+    if (t < windowStart || t > nowMs) continue;
+    out.push(t);
+  }
+  return out;
+}
+
+/**
  * What to do for one tenant on this check. Raw Hostinger `state`, not the
  * alert's collapsed power: "suspended" is powered off in the email and is
  * not something we start.
+ *
+ * `hostMetricsAts` omitted keeps the older behavior (tests and a caller
+ * that has not loaded telemetry). An empty array means the box sent nothing.
+ * `capAttemptAts` is the subset that burns the daily cap. A Hostinger 403
+ * stays in `attemptAts` for the cooldown and is left out of the cap.
  */
 export function planBridgeRecovery(args: {
   streak: number;
   vmId: string | null;
   vmState: string | null;
   attemptAts: readonly string[];
+  capAttemptAts?: readonly string[];
+  hostMetricsAts?: readonly string[];
   nowMs: number;
 }): Exclude<RecoveryAction, "history_unread"> {
   if (args.streak < RECOVERY_MIN_STREAK) return "observing";
@@ -102,17 +170,19 @@ export function planBridgeRecovery(args: {
   const actionable = state === "" || state === "stopped" || state === "running";
   if (!actionable) return "none";
 
-  const windowStart = args.nowMs - RECOVERY_ATTEMPT_WINDOW_MS;
-  const inWindow: number[] = [];
-  for (const raw of args.attemptAts) {
-    const t = Date.parse(raw);
-    if (!Number.isFinite(t)) continue;
-    if (t < windowStart || t > args.nowMs) continue;
-    inWindow.push(t);
+  // A stopped VM is dark because it is off. Starting it is the recovery.
+  // A running or unreadable VM that is not reporting is a host-side outage:
+  // do not restart it.
+  if (state !== "stopped" && args.hostMetricsAts !== undefined) {
+    const gate = hostReportGate(args.hostMetricsAts, args.nowMs);
+    if (gate !== "ok") return gate;
   }
-  if (inWindow.length >= RECOVERY_MAX_ATTEMPTS) return "max_attempts";
-  if (inWindow.length > 0) {
-    const latest = Math.max(...inWindow);
+
+  const capped = attemptsInWindow(args.capAttemptAts ?? args.attemptAts, args.nowMs);
+  if (capped.length >= RECOVERY_MAX_ATTEMPTS) return "max_attempts";
+  const cooled = attemptsInWindow(args.attemptAts, args.nowMs);
+  if (cooled.length > 0) {
+    const latest = Math.max(...cooled);
     if (args.nowMs - latest < RECOVERY_COOLDOWN_MS) return "cooldown";
   }
 
@@ -128,7 +198,11 @@ export function formatRecoveryAlert(input: {
   ok: boolean;
   detail: string;
 }): { subject: string; text: string } {
-  const result = input.ok ? "succeeded" : "failed";
+  // A 502 from the bridge restart is an HTML error page from the platform,
+  // not a confirmed restart. A Hostinger 403 is "busy", not a failed restart.
+  const busy = input.detail.includes("hostinger_busy");
+  const unconfirmed = input.detail.includes("http_502");
+  const result = busy ? "deferred" : input.ok && !unconfirmed ? "succeeded" : "failed";
   const vm = input.vmId.trim() || "unknown";
   return {
     subject: `Voice bridge auto-recovery ${result}: ${input.businessId}`,
@@ -320,6 +394,9 @@ export async function performPlannedRecovery(args: {
   if (args.action === "start_vm") {
     try {
       const res = await args.postVmAction(args.vmId, "start");
+      if (res.status === 403) {
+        return { performed: "start_vm", ok: false, detail: "hostinger_busy:403" };
+      }
       return {
         performed: "start_vm",
         ok: res.ok,
@@ -339,10 +416,22 @@ export async function performPlannedRecovery(args: {
   if (container.ok) {
     return { performed: "restart_bridge", ok: true, detail: container.detail };
   }
+  // Cloudflare/platform 502 is not evidence the container restart failed,
+  // and it must not be logged as a successful VM restart.
+  if (container.detail.includes("http_502")) {
+    return { performed: "restart_bridge", ok: false, detail: container.detail };
+  }
   let restartDetail: string;
   let restartOk = false;
   try {
     const res = await args.postVmAction(args.vmId, "restart");
+    if (res.status === 403) {
+      return {
+        performed: "restart_vm",
+        ok: false,
+        detail: `hostinger_busy:403;container_failed:${container.detail}`
+      };
+    }
     restartOk = res.ok;
     restartDetail = res.ok
       ? `container_failed:${container.detail}`
@@ -416,6 +505,15 @@ export async function runStaleBridgeRecoveries(args: {
   nowMs: number;
   loadPriorStaleAts: (businessId: string) => Promise<string[] | null>;
   loadAttemptAts: (businessId: string) => Promise<string[] | null>;
+  /** Attempts that burn the 3-per-day cap. Omit to use every attempt row. */
+  loadCapAttemptAts?: (businessId: string) => Promise<string[] | null>;
+  /**
+   * Newest-first host_metrics times. Null means the read failed.
+   * Omit the callback to skip the host-reporting gate.
+   */
+  loadHostMetricAts?: (businessId: string) => Promise<string[] | null>;
+  /** Drop a Hostinger 403 claim from the daily cap. The cooldown row stays. */
+  releaseCap?: (businessId: string) => Promise<void>;
   restartContainer: (
     businessId: string,
     vmId: string
@@ -464,6 +562,8 @@ async function recoverOne(
 
   const streak = staleCheckStreak(prior, args.nowMs);
   let attempts: string[] = [];
+  let capAttempts: string[] | undefined;
+  let hostMetricsAts: string[] | undefined;
   if (streak >= RECOVERY_MIN_STREAK) {
     let loaded: string[] | null;
     try {
@@ -473,6 +573,26 @@ async function recoverOne(
     }
     if (loaded === null) return skipped("history_unread", "attempt_history_unread");
     attempts = loaded;
+    if (args.loadCapAttemptAts) {
+      let capped: string[] | null;
+      try {
+        capped = await args.loadCapAttemptAts(bridge.businessId);
+      } catch {
+        capped = null;
+      }
+      if (capped === null) return skipped("history_unread", "cap_history_unread");
+      capAttempts = capped;
+    }
+    if (args.loadHostMetricAts) {
+      let metrics: string[] | null;
+      try {
+        metrics = await args.loadHostMetricAts(bridge.businessId);
+      } catch {
+        metrics = null;
+      }
+      if (metrics === null) return skipped("history_unread", "host_metrics_unread");
+      hostMetricsAts = metrics;
+    }
   }
 
   const action = planBridgeRecovery({
@@ -480,6 +600,8 @@ async function recoverOne(
     vmId,
     vmState: bridge.vmState,
     attemptAts: attempts,
+    capAttemptAts: capAttempts,
+    hostMetricsAts,
     nowMs: args.nowMs
   });
   if (action !== "start_vm" && action !== "restart_bridge" && action !== "restart_unknown") {
@@ -509,6 +631,13 @@ async function recoverOne(
     postVmAction: args.postVmAction,
     restartContainer: () => args.restartContainer(bridge.businessId, vmId)
   });
+  if (outcome.detail.includes("hostinger_busy") && args.releaseCap) {
+    try {
+      await args.releaseCap(bridge.businessId);
+    } catch {
+      // The claim still counts toward the cap. The email still goes out.
+    }
+  }
   const alert = formatRecoveryAlert({
     businessId: bridge.businessId,
     vmId,

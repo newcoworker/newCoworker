@@ -2,11 +2,14 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
+  HOST_REPORT_SILENCE_MS,
+  HOST_RETURN_GRACE_MS,
   RECOVERY_ATTEMPT_WINDOW_MS,
   RECOVERY_COOLDOWN_MS,
   RECOVERY_CONSECUTIVE_GAP_MS,
   RECOVERY_MAX_ATTEMPTS,
   formatRecoveryAlert,
+  hostReportGate,
   performPlannedRecovery,
   planBridgeRecovery,
   requestBridgeContainerRestart,
@@ -143,6 +146,24 @@ describe("formatRecoveryAlert", () => {
     });
     expect(failed.subject).toContain("failed");
     expect(failed.text).toContain("VM unknown.");
+    const deferred = formatRecoveryAlert({
+      businessId: BIZ,
+      vmId: "42",
+      performed: "restart_vm",
+      ok: false,
+      detail: "hostinger_busy:403;container_failed:exit_1"
+    });
+    expect(deferred.subject).toContain("deferred");
+    expect(deferred.subject).not.toContain("failed");
+    const page = formatRecoveryAlert({
+      businessId: BIZ,
+      vmId: "42",
+      performed: "restart_vm",
+      ok: true,
+      detail: "container_failed:http_502:<!DOCTYPE html>"
+    });
+    expect(page.subject).toContain("failed");
+    expect(page.subject).not.toContain("succeeded");
   });
 });
 
@@ -550,7 +571,7 @@ describe("runStaleBridgeRecoveries", () => {
     const logAttempt = vi.fn(async () => {
       if (overrides.logThrows) throw new Error("log");
     });
-    const notifyOwner = vi.fn(async () => {
+    const notifyOwner = vi.fn(async (_message: { subject: string; text: string }) => {
       if (overrides.notifyThrows) throw new Error("mail");
     });
     return {
@@ -742,6 +763,99 @@ describe("runStaleBridgeRecoveries", () => {
     expect(rows[1].businessId).toBe("other");
     expect(rows[1].performed).toBe("start_vm");
   });
+
+  it("skips a dark host, releases the cap on a 403, and still emails Brian", async () => {
+    const dark = harness({ prior: [iso(NOW - 5 * 60 * 1000)] });
+    const [skipped] = await runStaleBridgeRecoveries({
+      bridges: [{ businessId: BIZ, vmId: "42", vmState: "running" }],
+      nowMs: NOW,
+      ...dark,
+      loadHostMetricAts: async () => []
+    });
+    expect(skipped).toMatchObject({ action: "host_dark", performed: "none", notified: false });
+    expect(dark.recordAttempt).not.toHaveBeenCalled();
+    expect(dark.postVmAction).not.toHaveBeenCalled();
+
+    const unread = harness({ prior: [iso(NOW - 5 * 60 * 1000)] });
+    const [failedRead] = await runStaleBridgeRecoveries({
+      bridges: [{ businessId: BIZ, vmId: "42", vmState: "running" }],
+      nowMs: NOW,
+      ...unread,
+      loadHostMetricAts: async () => null
+    });
+    expect(failedRead.detail).toBe("host_metrics_unread");
+    const thrownMetrics = harness({ prior: [iso(NOW - 5 * 60 * 1000)] });
+    const [thrownRow] = await runStaleBridgeRecoveries({
+      bridges: [{ businessId: BIZ, vmId: "42", vmState: "running" }],
+      nowMs: NOW,
+      ...thrownMetrics,
+      loadHostMetricAts: async () => {
+        throw new Error("db");
+      }
+    });
+    expect(thrownRow.detail).toBe("host_metrics_unread");
+
+    const capDown = harness({ prior: [iso(NOW - 5 * 60 * 1000)] });
+    const [capRow] = await runStaleBridgeRecoveries({
+      bridges: [{ businessId: BIZ, vmId: "42", vmState: "stopped" }],
+      nowMs: NOW,
+      ...capDown,
+      loadCapAttemptAts: async () => null
+    });
+    expect(capRow.detail).toBe("cap_history_unread");
+    const capThrow = harness({ prior: [iso(NOW - 5 * 60 * 1000)] });
+    const [capThrown] = await runStaleBridgeRecoveries({
+      bridges: [{ businessId: BIZ, vmId: "42", vmState: "stopped" }],
+      nowMs: NOW,
+      ...capThrow,
+      loadCapAttemptAts: async () => {
+        throw new Error("db");
+      }
+    });
+    expect(capThrown.detail).toBe("cap_history_unread");
+
+    const busy = harness({
+      prior: [iso(NOW - 5 * 60 * 1000)],
+      container: { ok: false, detail: "exit_1" },
+      post: { ok: false, status: 403 }
+    });
+    const releaseCap = vi.fn(async () => {
+      throw new Error("update");
+    });
+    const [busyRow] = await runStaleBridgeRecoveries({
+      bridges: [{ businessId: BIZ, vmId: "42", vmState: "running" }],
+      nowMs: NOW,
+      ...busy,
+      loadCapAttemptAts: async () => [],
+      loadHostMetricAts: async () => [iso(NOW - 60 * 1000)],
+      releaseCap
+    });
+    expect(busyRow).toMatchObject({
+      performed: "restart_vm",
+      ok: false,
+      notified: true,
+      detail: "hostinger_busy:403;container_failed:exit_1"
+    });
+    const mailed = busy.notifyOwner.mock.calls[0]?.[0];
+    expect(mailed?.subject).toContain("deferred");
+    expect(releaseCap).toHaveBeenCalledWith(BIZ);
+
+    const released = harness({
+      prior: [iso(NOW - 5 * 60 * 1000)],
+      container: { ok: false, detail: "exit_1" },
+      post: { ok: false, status: 403 }
+    });
+    const releaseOk = vi.fn(async () => undefined);
+    await runStaleBridgeRecoveries({
+      bridges: [{ businessId: BIZ, vmId: "42", vmState: "running" }],
+      nowMs: NOW,
+      ...released,
+      loadCapAttemptAts: async () => [iso(NOW - RECOVERY_COOLDOWN_MS - 60 * 1000)],
+      loadHostMetricAts: async () => [iso(NOW - 60 * 1000)],
+      releaseCap: releaseOk
+    });
+    expect(releaseOk).toHaveBeenCalledWith(BIZ);
+  });
 });
 
 describe("likely cause on the recovery email", () => {
@@ -791,7 +905,11 @@ describe("recovery attempt history query", () => {
     const limit = handler.indexOf(".limit(500)", filter);
     expect(filter).toBeGreaterThan(-1);
     expect(limit).toBeGreaterThan(filter);
-    expect(handler).not.toContain('.select("created_at, payload")');
+    expect(handler).toContain('.select("created_at,payload")');
+    expect(handler).toContain('cap: "yes"');
+    expect(handler).toContain('payload?.cap !== "no"');
+    expect(handler).toContain('eq("kind", "host_metrics")');
+    expect(handler).toContain("HOST_REPORT_LOOKBACK_MS");
     const staleLog = handler.indexOf('event: "voice_bridge_stale"');
     const sweep = handler.lastIndexOf("requestPlatformFailoverSweep");
     expect(sweep).toBeGreaterThan(staleLog);
@@ -1067,5 +1185,118 @@ describe("requestPlatformFailoverSweep", () => {
         fetchImpl: boom
       })
     ).resolves.toEqual({ ok: false, detail: "failover_sweep_threw" });
+  });
+});
+
+describe("host reporting gate", () => {
+  const fresh = iso(NOW - 60 * 1000);
+
+  it("treats silence and an empty history as a dark host", () => {
+    expect(hostReportGate([], NOW)).toBe("host_dark");
+    expect(hostReportGate(["not-a-date"], NOW)).toBe("host_dark");
+    expect(hostReportGate([iso(NOW - HOST_REPORT_SILENCE_MS - 1)], NOW)).toBe("host_dark");
+    expect(hostReportGate([iso(NOW - HOST_REPORT_SILENCE_MS)], NOW)).toBe("ok");
+  });
+
+  it("waits 12 minutes after a reporting gap, then allows action", () => {
+    const back = iso(NOW - 10 * 60 * 1000);
+    const before = iso(NOW - 30 * 60 * 1000);
+    expect(hostReportGate([fresh, back, before], NOW)).toBe("host_grace");
+    // Newest sample is fresh. The cluster reaches back exactly 12 minutes,
+    // with no gap larger than 5 minutes, then an older sample across a gap.
+    const newest = iso(NOW - 2 * 60 * 1000);
+    const mid = iso(NOW - 7 * 60 * 1000);
+    const start = iso(NOW - HOST_RETURN_GRACE_MS);
+    const older = iso(NOW - HOST_RETURN_GRACE_MS - 6 * 60 * 1000);
+    expect(hostReportGate([newest, mid, start, older], NOW)).toBe("ok");
+    expect(hostReportGate([fresh, iso(NOW - 2 * 60 * 1000)], NOW)).toBe("ok");
+  });
+
+  it("does not restart a running box that is dark or just came back, and still starts a stopped one", () => {
+    const base = {
+      streak: 2,
+      vmId: "42",
+      vmState: "running",
+      attemptAts: [] as string[],
+      nowMs: NOW
+    };
+    expect(planBridgeRecovery({ ...base, hostMetricsAts: [] })).toBe("host_dark");
+    expect(planBridgeRecovery({ ...base, vmState: null, hostMetricsAts: [] })).toBe("host_dark");
+    const back = iso(NOW - 2 * 60 * 1000);
+    const before = iso(NOW - 20 * 60 * 1000);
+    expect(planBridgeRecovery({ ...base, hostMetricsAts: [back, before] })).toBe("host_grace");
+    expect(planBridgeRecovery({ ...base, vmState: "stopped", hostMetricsAts: [] })).toBe("start_vm");
+    expect(planBridgeRecovery({ ...base, hostMetricsAts: [fresh] })).toBe("restart_bridge");
+  });
+
+  it("keeps the cooldown for a busy 403 and does not let it burn the daily cap", () => {
+    const recent = iso(NOW - 5 * 60 * 1000);
+    const base = {
+      streak: 2,
+      vmId: "42",
+      vmState: "running",
+      attemptAts: [recent],
+      capAttemptAts: [] as string[],
+      hostMetricsAts: [fresh],
+      nowMs: NOW
+    };
+    expect(planBridgeRecovery(base)).toBe("cooldown");
+    const old = iso(NOW - RECOVERY_COOLDOWN_MS);
+    const capped = [old, iso(NOW - 2 * 60 * 60 * 1000), iso(NOW - 3 * 60 * 60 * 1000)];
+    expect(
+      planBridgeRecovery({
+        ...base,
+        attemptAts: capped,
+        capAttemptAts: [],
+        vmState: "running"
+      })
+    ).toBe("restart_bridge");
+    expect(planBridgeRecovery({ ...base, attemptAts: capped, capAttemptAts: capped })).toBe(
+      "max_attempts"
+    );
+  });
+});
+
+describe("recovery outcomes that must not look successful", () => {
+  it("does not restart the VM when the bridge restart returned a 502", async () => {
+    const post = vi.fn();
+    await expect(
+      performPlannedRecovery({
+        action: "restart_bridge",
+        vmId: "42",
+        postVmAction: post,
+        restartContainer: async () => ({ ok: false, detail: "http_502:<!DOCTYPE html>" })
+      })
+    ).resolves.toEqual({
+      performed: "restart_bridge",
+      ok: false,
+      detail: "http_502:<!DOCTYPE html>"
+    });
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it("treats a Hostinger 403 as busy and does not chain a start after it", async () => {
+    const post = vi.fn(async () => ({ ok: false, status: 403 }));
+    await expect(
+      performPlannedRecovery({
+        action: "restart_unknown",
+        vmId: "42",
+        postVmAction: post,
+        restartContainer: async () => ({ ok: false, detail: "exit_1" })
+      })
+    ).resolves.toEqual({
+      performed: "restart_vm",
+      ok: false,
+      detail: "hostinger_busy:403;container_failed:exit_1"
+    });
+    expect(post).toHaveBeenCalledTimes(1);
+    await expect(
+      performPlannedRecovery({
+        action: "start_vm",
+        vmId: "42",
+        postVmAction: post,
+        restartContainer: async () => ({ ok: true, detail: "nope" })
+      })
+    ).resolves.toEqual({ performed: "start_vm", ok: false, detail: "hostinger_busy:403" });
   });
 });

@@ -13,10 +13,10 @@ describe("box telemetry collector", () => {
   const install = source("vps/scripts/ensure-box-telemetry.sh");
 
   it("lets boot and shutdown run while a sample holds the lock", () => {
-    const gate = collector.indexOf('if [[ "$MODE" != "boot" && "$MODE" != "shutdown" ]]; then');
-    const flock = collector.indexOf("flock -n 9");
-    expect(gate).toBeGreaterThan(-1);
-    expect(flock).toBeGreaterThan(gate);
+    const lock = collector.slice(collector.indexOf("take_sample_lock()"), collector.indexOf("read_env()"));
+    const flock = lock.indexOf("flock -n 9");
+    expect(lock).toContain('"$MODE" == "boot"');
+    expect(flock).toBeGreaterThan(lock.indexOf("boot"));
     const post = collector.slice(collector.indexOf("post_stage()"), collector.indexOf("sample_host()"));
     expect(post).toContain("return 1");
     expect(post).not.toContain("return 0");
@@ -37,7 +37,8 @@ describe("box telemetry collector", () => {
     );
     expect(containers).toContain('RESTART_COUNTS_NEXT="$next_file"');
     expect(containers).not.toContain("mv ");
-    const posted = collector.slice(collector.indexOf("if post_stage; then"));
+    const posted = collector.slice(collector.indexOf("post_stage; then"));
+    expect(posted).toContain("commit_seen");
     expect(posted).toContain('mv "$RESTART_COUNTS_NEXT" /var/lib/ncw-box/restart-counts');
     expect(posted).toContain('rm -f "$RESTART_COUNTS_NEXT"');
   });

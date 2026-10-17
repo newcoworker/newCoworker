@@ -4006,6 +4006,7 @@
     "engagement": "Engagement",
     "provisioning": "Provisioning",
     "fleet": "Fleet",
+    "outages": "Outages",
     "system": "System",
     "pages": {
       "dashboardTitle": "Dashboard",
