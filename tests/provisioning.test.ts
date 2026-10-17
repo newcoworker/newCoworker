@@ -3816,6 +3816,139 @@ describe("provisioning/orchestrate", () => {
       expect(pool.claim).not.toHaveBeenCalled();
     });
 
+    it("adopts a named already-paid vm and does not purchase, even with two assigned rows", async () => {
+      const paid = {
+        ...claimedRow,
+        vm_id: 2071799,
+        hostname: "srv2071799.hstgr.cloud",
+        plan: "kvm2",
+        hostinger_billing_subscription_id: "hbs-paid"
+      };
+      const pool = makePool({
+        claimSpecific: vi.fn().mockResolvedValue(paid)
+      });
+      const vpsAdopter = vi.fn().mockResolvedValue({
+        ...makeVpsStub("2071799"),
+        hostingerBillingSubscriptionId: null
+      });
+      const vpsProvisioner = vi.fn();
+      const countAssignedFor = vi.fn().mockResolvedValue(2);
+
+      const result = await orchestrateProvisioning(
+        {
+          businessId: "biz-adopt-paid",
+          tier: "standard",
+          skipPoolAdopt: true,
+          adoptVmId: 2071799
+        },
+        {
+          vpsProvisioner,
+          vpsAdopter,
+          vpsPool: pool,
+          remoteExec: vi.fn().mockResolvedValue(okExec()),
+          countAssignedFor
+        }
+      );
+
+      expect(result.vpsId).toBe("2071799");
+      expect(pool.claimSpecific).toHaveBeenCalledWith(2071799, "biz-adopt-paid");
+      expect(vpsAdopter).toHaveBeenCalledWith({
+        businessId: "biz-adopt-paid",
+        tier: "standard",
+        vpsSize: "kvm2",
+        virtualMachineId: 2071799
+      });
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+      expect(countAssignedFor).not.toHaveBeenCalled();
+      expect(pool.claim).not.toHaveBeenCalled();
+      expect(pool.retire).not.toHaveBeenCalled();
+      expect(pool.record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          vmId: 2071799,
+          businessId: "biz-adopt-paid",
+          hostingerBillingSubscriptionId: "hbs-paid",
+          notes: "adopted already-paid term box 2071799 for biz-adopt-paid"
+        })
+      );
+    });
+
+    it("leaves the paid box in inventory when adopting it fails", async () => {
+      const paid = { ...claimedRow, vm_id: 2071799 };
+      const pool = makePool({
+        claimSpecific: vi.fn().mockResolvedValue(paid)
+      });
+      const vpsAdopter = vi.fn().mockRejectedValueOnce("adopt string boom");
+      const vpsProvisioner = vi.fn();
+
+      await expect(
+        orchestrateProvisioning(
+          {
+            businessId: "biz-adopt-fail",
+            tier: "starter",
+            skipPoolAdopt: true,
+            adoptVmId: 2071799
+          },
+          {
+            vpsProvisioner,
+            vpsAdopter,
+            vpsPool: pool,
+            remoteExec: vi.fn(),
+            countAssignedFor: vi.fn().mockResolvedValue(2)
+          }
+        )
+      ).rejects.toThrow(/left in inventory/);
+      expect(pool.retire).not.toHaveBeenCalled();
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+      expect(pool.claim).not.toHaveBeenCalled();
+    });
+
+    it("does not purchase when the named box cannot be claimed", async () => {
+      const pool = makePool();
+      const vpsProvisioner = vi.fn();
+      const vpsAdopter = vi.fn();
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-adopt-unclaimed", tier: "starter", adoptVmId: 2071799 },
+          { vpsProvisioner, vpsAdopter, vpsPool: pool, remoteExec: vi.fn() }
+        )
+      ).rejects.toThrow(/did not complete/);
+      expect(pool.claimSpecific).toHaveBeenCalledWith(2071799, "biz-adopt-unclaimed");
+      expect(pool.retire).not.toHaveBeenCalled();
+      expect(vpsAdopter).not.toHaveBeenCalled();
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+
+      const throwing = makePool({
+        claimSpecific: vi.fn().mockRejectedValueOnce(new Error("claim db down"))
+      });
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-adopt-claim-down", tier: "starter", adoptVmId: 2071799 },
+          {
+            vpsProvisioner,
+            vpsAdopter,
+            vpsPool: throwing,
+            remoteExec: vi.fn()
+          }
+        )
+      ).rejects.toThrow(/left in inventory/);
+      expect(throwing.retire).not.toHaveBeenCalled();
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+    });
+
+    it("refuses the named adopt when the pool is disabled, and does not purchase", async () => {
+      const vpsProvisioner = vi.fn();
+      const vpsAdopter = vi.fn();
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-adopt-nopool", tier: "starter", adoptVmId: 2071799 },
+          { vpsProvisioner, vpsAdopter, vpsPool: null, remoteExec: vi.fn() }
+        )
+      ).rejects.toThrow(/already-paid vm 2071799 was not adopted/);
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+      expect(vpsAdopter).not.toHaveBeenCalled();
+    });
+
     it("skipPoolAdopt purchases normally with one assigned row (a first attempt's live box)", async () => {
       // A same-day change-plan term alignment must NOT be refused: the
       // tenant's live box is one assigned row, however recently acquired.

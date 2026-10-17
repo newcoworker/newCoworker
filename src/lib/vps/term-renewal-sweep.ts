@@ -228,6 +228,12 @@ export type TermRenewalSweepDeps = {
     billingPeriod?: SubscriptionRow["billing_period"];
     hostingerTerm?: HostingerBillingTerm | null;
     skipPoolAdopt?: boolean;
+    /**
+     * Already-paid VM to adopt. The admin retry sets this when inventory
+     * holds the box the failed attempt bought. The daily sweep leaves it
+     * unset and purchases.
+     */
+    adoptVmId?: number | null;
     suppressOwnerNotify?: boolean;
     /** Date.now() when the caller's route budget began. */
     deployBudgetStartedAtMs?: number;
@@ -868,12 +874,21 @@ export async function migrateTenantToFreshBox(
     paidThroughAt: string | null;
     /** Date.now() when the sweep route began, for the deploy budget. */
     budgetStartedAtMs: number;
+    /**
+     * When set, the provision adopts this VM instead of purchasing. Closed
+     * over by the orchestrate callback below (that object is rebuilt field
+     * by field). Not written to the job row.
+     */
+    adoptVmId?: number | null;
     /** See {@link TermRenewalSweepOptions.vmLookupRetryDelaysMs}. */
     vmLookupRetryDelaysMs?: number[];
   },
   deps: TermRenewalSweepDeps
 ): Promise<MigrateOutcome> {
   const { businessId, vpsSize, requestedBy } = input;
+  // Captured before the orchestrate callback, whose parameter is also named
+  // `input` and does not carry this field.
+  const adoptVmId = input.adoptVmId ?? null;
   const vmLookupRetryDelaysMs = input.vmLookupRetryDelaysMs ?? VM_LOOKUP_RETRY_DELAYS_MS;
   // The route budget started when the SWEEP did, not when this tenant's
   // migration did: the fleet scan and per-candidate VM lookups above already
@@ -949,10 +964,14 @@ export async function migrateTenantToFreshBox(
     });
   };
 
+  const flowLine =
+    adoptVmId != null
+      ? `Flow: snapshot → backup → adopt already-paid vm ${adoptVmId} → restore → old-box stop + auto-renew off + pool.`
+      : "Flow: snapshot → backup → fresh term purchase → restore → old-box stop + auto-renew off + pool.";
   await notify(
     "started",
     `${economicsDetail} Old box: ${oldVmId !== null ? `srv${oldVmId}`: "none"} (${oldVmIp ?? "no IP"}). ` +
-      "Flow: snapshot → backup → fresh term purchase → restore → old-box stop + auto-renew off + pool."
+      flowLine
   );
 
   if (oldVmId === null || !oldVmIp) {
@@ -1027,6 +1046,7 @@ export async function migrateTenantToFreshBox(
             billingPeriod: input.billingPeriod,
             hostingerTerm: input.hostingerTerm,
             skipPoolAdopt: true,
+            adoptVmId,
             suppressOwnerNotify: true,
             deployBudgetStartedAtMs: budgetStartedAtMs
           });

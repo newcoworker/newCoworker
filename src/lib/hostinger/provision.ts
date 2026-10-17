@@ -701,6 +701,65 @@ export async function provisionVpsForBusiness(
  * Hostinger's post-install-script payload is capped at 48KB so this MUST
  * stay slim, bootstrap.sh on the cloned repo is unbounded.
  */
+
+const PUBLIC_REPO_URL = "https://github.com/newcoworker/newCoworker.git"; // pragma: allowlist secret
+
+/**
+ * Credential for cloning the private repo onto a fresh box.
+ *
+ * `NEWCOWORKER_REPO_READ_TOKEN` is the dedicated read token. Production // pragma: allowlist secret
+ * Vercel does not have that name yet. It does have `GITHUB_DIGEST_TOKEN`,
+ * a classic PAT with `repo` scope, which is what let the weekly digest
+ * read this private repo and what a fresh box needs in order to clone.
+ * A narrower token can replace it by setting the dedicated name. No token
+ * means we refuse the script: an anonymous clone buys a box and then dies
+ * at git's username prompt.
+ */
+function readRepoReadToken(): string | null {
+  const dedicated = process.env.NEWCOWORKER_REPO_READ_TOKEN?.trim(); // pragma: allowlist secret
+  if (dedicated) return dedicated;
+  const digest = process.env.GITHUB_DIGEST_TOKEN?.trim();
+  return digest ? digest : null;
+}
+
+function assertEmbeddableRepoReadToken(token: string): void {
+  if (!/^[A-Za-z0-9_]+$/.test(token)) {
+    throw new Error(
+      "buildDefaultPostInstallScript: repo read token has characters that cannot be embedded in the askpass file"
+    );
+  }
+}
+
+function repoCloneCommand(token: string | null): string {
+  const fatal =
+    'echo "[newcoworker] FATAL: repo clone failed, bootstrap cannot proceed"'; // pragma: allowlist secret
+  if (!token) {
+    return `  git clone --depth=1 --branch "$REPO_REF" "$REPO_URL" "$REPO_PATH" || \\
+    { ${fatal}; exit 1; }`;
+  }
+  // The askpass file is removed even when clone fails. A bare `git clone`
+  // under `set -e` would exit first and leave the token on disk.
+  const askpass = [
+    "#!/bin/sh",
+    'case "$1" in',
+    "  *Username*) printf '%s\\n' x-access-token ;;",
+    `  *) printf '%s\\n' ${bashSingleQuote(token)} ;;`,
+    "esac",
+    ""
+  ].join("\n");
+  return `  askpass=$(mktemp)
+  printf '%s\\n' ${bashSingleQuote(askpass)} > "$askpass"
+  chmod 700 "$askpass"
+  clone_status=0
+  GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 git clone --depth=1 --branch "$REPO_REF" "$REPO_URL" "$REPO_PATH" || clone_status=$?
+  rm -f "$askpass"
+  unset GIT_ASKPASS
+  if [[ $clone_status -ne 0 ]]; then
+    ${fatal}
+    exit 1
+  fi`;
+}
+
 export function buildDefaultPostInstallScript(opts?: {
   repoUrl?: string;
   repoRef?: string;
@@ -738,7 +797,21 @@ export function buildDefaultPostInstallScript(opts?: {
    */
   authorizedSshPublicKey?: string | null;
 }): string {
-  const repoUrl = opts?.repoUrl ?? "https://github.com/newcoworker/newCoworker.git";
+  // The repo has been private since the move in #1940. An anonymous
+  // `git clone` on the box prompts for a username, and with no TTY that
+  // prompt dies as "could not read Username for 'https://github.com':
+  // No such device or address" after the VPS is already paid for (BA
+  // Fitness vm 2071799, 2026-10-17). The credential stays in a one-shot
+  // askpass file so a failed clone's git error does not echo the token.
+  const repoReadToken = opts?.repoUrl ? null : readRepoReadToken();
+  if (!opts?.repoUrl && !repoReadToken) {
+    throw new Error(
+      "buildDefaultPostInstallScript: the repo is private and no GitHub read token is set " +
+        "(NEWCOWORKER_REPO_READ_TOKEN or GITHUB_DIGEST_TOKEN). Refusing an anonymous clone." // pragma: allowlist secret
+    );
+  }
+  if (repoReadToken) assertEmbeddableRepoReadToken(repoReadToken);
+  const repoUrl = opts?.repoUrl ?? PUBLIC_REPO_URL;
   const repoRef = opts?.repoRef ?? "main";
   const tier = opts?.tier ?? "standard";
   const vpsSize = resolveVpsSize(tier, opts?.vpsSize);
@@ -841,8 +914,7 @@ if [[ -d "$REPO_PATH/.git" ]]; then
   git -C "$REPO_PATH" fetch --depth=1 origin "$REPO_REF" || true
   git -C "$REPO_PATH" checkout -B "$REPO_REF" "origin/$REPO_REF" || true
 else
-  git clone --depth=1 --branch "$REPO_REF" "$REPO_URL" "$REPO_PATH" || \\
-    { echo "[newcoworker] FATAL: repo clone failed, bootstrap cannot proceed"; exit 1; }
+${repoCloneCommand(repoReadToken)}
 fi
 
 # Install deploy-client.sh into /opt so the orchestrator's SSH exec finds it

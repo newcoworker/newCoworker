@@ -39,9 +39,10 @@ const LIVE_CREDENTIAL_ENV_VARS = [
   // Web Push (VAPID). The private key signs every push; a test that reaches a
   // real send path must not be able to pick it up from a developer's shell.
   "VAPID_PRIVATE_KEY",
-  // GitHub (weekly blog digest)
+  // GitHub (weekly blog digest, and the fresh-box clone credential)
   "GITHUB_DIGEST_REPO",
   "GITHUB_DIGEST_TOKEN",
+  "NEWCOWORKER_REPO_READ_TOKEN", // pragma: allowlist secret
   // VPS providers
   "HOSTINGER_API_TOKEN",
   "OVH_APP_KEY",
@@ -116,3 +117,9 @@ const LIVE_CREDENTIAL_ENV_VARS = [
 for (const name of LIVE_CREDENTIAL_ENV_VARS) {
   delete process.env[name];
 }
+
+// Fresh-box bootstrap refuses to emit a clone script unless a GitHub read
+// token is set. Unit tests build that script on the purchase and SSH paths.
+// This fixture is not a credential. A test that needs the missing-token
+// throw stubs the variable to an empty string.
+process.env.NEWCOWORKER_REPO_READ_TOKEN = "test_repo_read_token"; // pragma: allowlist secret

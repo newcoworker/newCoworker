@@ -629,6 +629,7 @@ describe("runTermRenewalSweep", () => {
       vpsSize: "kvm2",
       billingPeriod: "biennial",
       skipPoolAdopt: true,
+      adoptVmId: null,
       suppressOwnerNotify: true,
       // Derived from the wall clock (route budget minus time already spent),
       // so pin the shape, not the value. remainingDeployDeadlineMs is covered

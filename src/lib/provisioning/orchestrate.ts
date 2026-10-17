@@ -140,6 +140,14 @@ type ProvisioningInput = {
    * pricing. The purchased box is still recorded in `vps_inventory`.
    */
   skipPoolAdopt?: boolean;
+  /**
+   * Adopt this already-paid VM instead of purchasing. Set by the admin
+   * term-renewal retry when inventory already holds the box the failed
+   * attempt bought. Null or omitted buys (or adopts from the open pool).
+   * A failed adopt throws and does not purchase, so a retry cannot buy a
+   * second box. Not stored on the job row: the retry closure passes it.
+   */
+  adoptVmId?: number | null;
   ownerEmail?: string;
   ownerPhone?: string;
   /**
@@ -1200,6 +1208,9 @@ export async function orchestrateProvisioning(
         // not listed here is silently dropped.
         hostingerTerm: input.hostingerTerm,
         skipPoolAdopt: input.skipPoolAdopt,
+        // Same rebuild. Leaving this off drops a named already-paid VM and
+        // the retry buys another box.
+        adoptVmId: input.adoptVmId ?? null,
         suppressOwnerNotify,
         notifyOpsNewSignup: input.notifyOpsNewSignup,
         // Route-budget start. Same rebuild: leaving this off makes
@@ -1549,6 +1560,12 @@ async function tryAdoptSpecificVm(args: {
   vpsPool: VpsPool;
   vpsAdopter: VpsAdopter;
   notes: string;
+  /**
+   * Fail-but-charge recovery retires a box whose adopt setup failed, then
+   * surfaces the purchase error. An explicit already-paid adopt must leave
+   * that box in inventory: retiring it and falling through would buy again.
+   */
+  retireOnFailure?: boolean;
 }): Promise<ProvisionVpsForBusinessResult | null> {
   const {
     businessId,
@@ -1621,15 +1638,24 @@ async function tryAdoptSpecificVm(args: {
     }
     return adopted;
   } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (args.retireOnFailure === false) {
+      logger.warn("specific orphan adopt failed, leaving the paid box in inventory", {
+        businessId,
+        virtualMachineId,
+        error: message
+      });
+      return null;
+    }
     logger.warn("specific orphan adopt failed, retiring box and surfacing purchase error", {
       businessId,
       virtualMachineId,
-      error: err instanceof Error ? err.message : String(err)
+      error: message
     });
     try {
       await vpsPool.retire(
         virtualMachineId,
-        `specific adopt failed for ${businessId}: ${err instanceof Error ? err.message : String(err)}`
+        `specific adopt failed for ${businessId}: ${message}`
       );
     } catch (retireErr) {
       logger.warn("vps pool retire after specific adopt failure failed (continuing)", {
@@ -1698,6 +1724,11 @@ async function acquireVps(args: {
   /** Explicit purchase term; null falls back to the billingPeriod derivation. */
   hostingerTerm: HostingerBillingTerm | null;
   skipPoolAdopt: boolean;
+  /**
+   * When set, adopt this VM and return. Do not purchase, and do not retire
+   * the box if adopt fails.
+   */
+  adoptVmId: number | null;
   vpsPool: VpsPool | null;
   vpsAdopter: VpsAdopter;
   vpsProvisioner: VpsProvisioner;
@@ -1724,6 +1755,30 @@ async function acquireVps(args: {
   const { businessId, tier, vpsSize, vpsProvider, billingPeriod, hostingerTerm, skipPoolAdopt, vpsPool, vpsAdopter, vpsProvisioner } =
     args;
   const hostingerManaged = providerUsesHostingerLifecycle(vpsProvider);
+  if (args.adoptVmId != null) {
+    if (!vpsPool) {
+      throw new Error(
+        `refusing to buy another VPS for ${businessId}: already-paid vm ${args.adoptVmId} was not adopted`
+      );
+    }
+    const adopted = await tryAdoptSpecificVm({
+      businessId,
+      tier,
+      vpsSize,
+      virtualMachineId: args.adoptVmId,
+      hostingerBillingSubscriptionId: null,
+      vpsPool,
+      vpsAdopter,
+      notes: `adopted already-paid term box ${args.adoptVmId} for ${businessId}`,
+      retireOnFailure: false
+    });
+    if (!adopted) {
+      throw new Error(
+        `refusing to buy another VPS for ${businessId}: adopt of already-paid vm ${args.adoptVmId} did not complete. The paid box was left in inventory.`
+      );
+    }
+    return adopted;
+  }
   /* c8 ignore next -- production default; tests inject sleep */
   const sleep = args.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   /* c8 ignore next -- production default; tests inject now */
@@ -2050,6 +2105,7 @@ async function runOrchestrator(
     billingPeriod: input.billingPeriod ?? null,
     hostingerTerm: input.hostingerTerm ?? null,
     skipPoolAdopt: input.skipPoolAdopt ?? false,
+    adoptVmId: input.adoptVmId ?? null,
     vpsPool,
     vpsAdopter,
     vpsProvisioner,

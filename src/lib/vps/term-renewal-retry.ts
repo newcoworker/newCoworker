@@ -6,11 +6,14 @@
  * that job before Hostinger charges, so the next sweep will not retry it,
  * and the admin same-size migrate route refuses a kvm2 to kvm2 move.
  *
- * This path buys again for the ONE business the operator named. It bypasses
- * the cooldown only when that tenant's latest provisioning_jobs row is
- * purpose term_renewal and status failed, and vps_inventory shows no newer
- * box for them. Any other shape refuses. The purchase itself is
- * migrateTenantToFreshBox, the same engine the sweep uses, so a second
+ * This path continues the ONE business the operator named. It bypasses the
+ * cooldown only when that tenant's latest provisioning_jobs row is purpose
+ * term_renewal and status failed. One non-serving box already tied to that
+ * attempt (bought at or after the enqueue, or still inside the purchase
+ * cooldown, including a notes-only orphan) is adopted. Nothing new is
+ * bought. Zero such boxes purchases. The serving VM, a row with no usable
+ * acquired_at, and more than one stranded box all refuse. The migration
+ * itself is migrateTenantToFreshBox, the same engine the sweep uses, so a
  * payment failure still leaves the old box running and renewing.
  */
 
@@ -83,6 +86,8 @@ type TermRenewalRetryAssessment =
       hostingerTerm: HostingerBillingTerm;
       servingVmId: number;
       billingSubscriptionId: string | null;
+      /** Non-serving VM to adopt. Null means no paid box is waiting. */
+      adoptVmId: number | null;
     }
   | {
       ok: false;
@@ -213,10 +218,26 @@ export async function assessTermRenewalRetry(
   }
 
   const enqueuedAt = parseInstant(job.enqueued_at);
+  const stranded = new Map<number, string>();
   for (const box of boxes) {
     const reason = newerBoxReason(box, businessId, servingVmId, enqueuedAt, now, cooldownHours);
-    if (reason) return refuse(reason, "conflict", business.name);
+    if (!reason) continue;
+    // The live box must not be recreated, and a row we cannot date must
+    // not be guessed into an adopt or a purchase.
+    if (reason.includes("no usable acquired_at") || box.vm_id === servingVmId) {
+      return refuse(reason, "conflict", business.name);
+    }
+    stranded.set(box.vm_id, reason);
   }
+  if (stranded.size > 1) {
+    const ids = [...stranded.keys()].join(", ");
+    return refuse(
+      `more than one paid box is tied to this business (vm ${ids}); not buying another and not choosing one`,
+      "conflict",
+      business.name
+    );
+  }
+  const adoptVmId = stranded.size === 1 ? [...stranded.keys()][0] : null;
 
   if (!subscription || subscription.status !== "active") {
     return refuse("no active subscription", "conflict", business.name);
@@ -249,7 +270,8 @@ export async function assessTermRenewalRetry(
     fromSize,
     hostingerTerm: hostingerTermForBillingPeriod(subscription.billing_period),
     servingVmId,
-    billingSubscriptionId: subscription.hostinger_billing_subscription_id
+    billingSubscriptionId: subscription.hostinger_billing_subscription_id,
+    adoptVmId
   };
 }
 
@@ -332,14 +354,18 @@ export async function retryFailedTermRenewal(
       vpsSize: assessment.vpsSize,
       fromSize: assessment.fromSize,
       economicsDetail:
-        "Admin retry of a failed term_renewal for this tenant only. " +
-        "No newer box is in inventory, so the purchase cooldown is bypassed. " +
+        (assessment.adoptVmId != null
+          ? "Admin retry of a failed term_renewal for this tenant only. " +
+            `Adopting already-paid vm ${assessment.adoptVmId}. No new box is purchased. `
+          : "Admin retry of a failed term_renewal for this tenant only. " +
+            "No newer box is in inventory, so the purchase cooldown is bypassed. ") +
         `Paid through: ${paidThroughAt ?? "unknown"}.`,
       purpose: "term_renewal",
       requestedBy: input.requestedBy,
       hostingerTerm: assessment.hostingerTerm,
       paidThroughAt,
-      budgetStartedAtMs: input.budgetStartedAtMs ?? Date.now()
+      budgetStartedAtMs: input.budgetStartedAtMs ?? Date.now(),
+      adoptVmId: assessment.adoptVmId
     },
     deps as unknown as TermRenewalSweepDeps
   );

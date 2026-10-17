@@ -99,9 +99,30 @@ term-renewal migration". It POSTs
 `/api/admin/vps/<businessId>/retry-term-renewal` (requireAdmin, 202, `after()`).
 
 The cooldown is bypassed only when that tenant's latest `provisioning_jobs`
-row is purpose `term_renewal` and status `failed`, and `vps_inventory` has no
-newer box for them (a second row acquired at or after the failed enqueue, or
-a different box inside the 168h window, including a pooled orphan whose notes
-name the business). Anything else refuses. The purchase is
-`migrateTenantToFreshBox`. A second payment failure leaves the old box
-running and renewing. Do not read a later green sweep as this repair.
+row is purpose `term_renewal` and status `failed`. One non-serving box
+already tied to that attempt is adopted, not refused: a row acquired at or
+after the failed enqueue, or a different box inside the 168h window,
+including a notes-only orphan whose notes name the business. `adoptVmId` is
+closed over into `orchestrateProvisioning` (the input is rebuilt field by
+field, and it is not a job-row column). Adopt runs before the two-assigned-row
+purchase refusal, with `retireOnFailure: false`, so a failed adopt leaves the
+paid box in inventory and does not buy another. Zero such boxes still
+purchases. The serving VM, a row with no usable `acquired_at`, and more than
+one stranded box all refuse. The migration is `migrateTenantToFreshBox`. A
+payment failure leaves the old box running and renewing. Do not read a later
+green sweep as this repair.
+
+## Private repo clone (2026-10-17, BA Fitness vm 2071799)
+
+Fresh-box bootstrap (`buildDefaultPostInstallScript`) clones
+`newcoworker/newCoworker`. That URL has been the target since #1940 // pragma: allowlist secret
+(2026-10-01). The repo is private. An anonymous `git clone` on the box
+prompts for a username, and with no TTY the prompt dies as
+`could not read Username for 'https://github.com': No such device or address`
+after the VPS is already paid for. KYP's 2026-09-29 term renewal cloned the
+previous URL, before that retarget. Existing-box redeploys no longer git-fetch
+on the box. The credential is `NEWCOWORKER_REPO_READ_TOKEN`, falling back to // pragma: allowlist secret
+`GITHUB_DIGEST_TOKEN` (production has the digest token, and it can read the
+repo). It is written to a one-shot `GIT_ASKPASS` file and removed after the
+clone, including when clone fails. No token and no explicit `repoUrl` throws
+before a script is emitted. An explicit `repoUrl` stays anonymous.
