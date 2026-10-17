@@ -21,7 +21,7 @@ export type OpsStepResult = {
   detail: string;
 };
 
-type OpsJobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
+type OpsJobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled" | "pending";
 
 export type OpsJobRow = {
   id: string;
@@ -65,7 +65,14 @@ export type PublicOpsJob = {
   finishedAt: string | null;
 };
 
-const STATUSES: readonly OpsJobStatus[] = ["queued", "running", "succeeded", "failed", "cancelled"];
+const STATUSES: readonly OpsJobStatus[] = [
+  "queued",
+  "running",
+  "succeeded",
+  "failed",
+  "cancelled",
+  "pending"
+];
 
 function asObject(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) return {};
@@ -230,7 +237,7 @@ export async function claimAdminOpsJob(
     .from("admin_ops_jobs")
     .update({ status: "running", lease_until: until, updated_at: nowIso })
     .eq("id", id)
-    .in("status", ["queued", "running"])
+    .in("status", ["queued", "running", "pending"])
     .or(opsLeaseOrFilter(nowIso))
     .select("*")
     .maybeSingle();
@@ -263,6 +270,7 @@ type OpsJobProgress = {
   status: OpsJobStatus;
   log: string;
   step_index: number;
+  params: Record<string, unknown>;
   results: OpsStepResult[];
   inflight_index: number | null;
   error: string | null;
@@ -276,6 +284,7 @@ export async function saveAdminOpsJob(job: OpsJobRow, client?: SupabaseClient): 
     status: job.status,
     log: job.log,
     step_index: job.step_index,
+    params: job.params,
     results: job.results,
     inflight_index: job.inflight_index,
     error: job.error,
@@ -296,6 +305,18 @@ export async function saveAdminOpsJob(job: OpsJobRow, client?: SupabaseClient): 
   return data !== null;
 }
 
+/** Swaps that are queued, running, or waiting on an unreachable VM. */
+export async function listOpenSwapJobs(client?: SupabaseClient): Promise<OpsJobRow[]> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { data, error } = await db
+    .from("admin_ops_jobs")
+    .select("*")
+    .eq("kind", "swap_vps")
+    .in("status", ["queued", "running", "pending"]);
+  if (error) throw new Error(`listOpenSwapJobs: ${error.message}`);
+  return (data ?? []).map((row) => rowToOpsJob(row));
+}
+
 export async function cancelAdminOpsJob(id: string, now: Date, client?: SupabaseClient): Promise<OpsJobRow | null> {
   const db = client ?? (await createSupabaseServiceClient());
   const nowIso = now.toISOString();
@@ -308,7 +329,7 @@ export async function cancelAdminOpsJob(id: string, now: Date, client?: Supabase
       updated_at: nowIso
     })
     .eq("id", id)
-    .in("status", ["queued", "running"])
+    .in("status", ["queued", "running", "pending"])
     .select("*")
     .maybeSingle();
   if (error) throw new Error(`cancelAdminOpsJob: ${error.message}`);

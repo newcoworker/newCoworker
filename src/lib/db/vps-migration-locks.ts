@@ -30,6 +30,25 @@ export async function hasActiveVpsMigrationLock(
   return new Date((data as { locked_until: string }).locked_until).getTime() > Date.now();
 }
 
+/**
+ * Extend a lease this caller already holds. False when the row is missing,
+ * expired, or owned by someone else. An expired row is claimed again with
+ * tryClaimVpsMigration, which is the only path that may take it over.
+ */
+export async function renewVpsMigrationLock(
+  businessId: string,
+  requestedBy: string,
+  client?: SupabaseClient
+): Promise<boolean> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { data, error } = await db.rpc("renew_vps_migration_lock", {
+    p_business_id: businessId,
+    p_requested_by: requestedBy
+  });
+  if (error) throw new Error(`renewVpsMigrationLock: ${error.message}`);
+  return data === true;
+}
+
 /** Returns true when this caller now owns the migration lease. */
 export async function tryClaimVpsMigration(
   businessId: string,

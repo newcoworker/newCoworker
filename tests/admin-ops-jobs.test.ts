@@ -11,6 +11,7 @@ import {
   getAdminOpsJob,
   insertAdminOpsJob,
   listAdminOpsJobs,
+  listOpenSwapJobs,
   markAdminOpsInflight,
   saveAdminOpsJob,
   toPublicOpsJob,
@@ -207,6 +208,7 @@ describe("admin ops job rows", () => {
     expect(qb.or).toHaveBeenCalledWith(
       'lease_until.is.null,lease_until.lt."2026-10-16T00:00:00.000Z"'
     );
+    expect(qb.in).toHaveBeenCalledWith("status", ["queued", "running", "pending"]);
 
     qb.maybeSingle.mockResolvedValueOnce({ data: null, error: null });
     expect(await claimAdminOpsJob(raw.id, 1000, now)).toBeNull();
@@ -273,6 +275,7 @@ describe("admin ops job rows", () => {
     qb.maybeSingle.mockResolvedValueOnce({ data: { id: raw.id }, error: null });
     await expect(saveAdminOpsJob(stored)).resolves.toBe(true);
     expect(qb.in).toHaveBeenCalledWith("status", ["queued", "running"]);
+    expect(qb.update).toHaveBeenCalledWith(expect.objectContaining({ params: stored.params }));
 
     qb.maybeSingle.mockResolvedValueOnce({ data: null, error: null });
     await expect(saveAdminOpsJob(stored)).resolves.toBe(false);
@@ -286,5 +289,25 @@ describe("admin ops job rows", () => {
     expect(await cancelAdminOpsJob(raw.id, new Date())).toBeNull();
     qb.maybeSingle.mockResolvedValueOnce({ data: { ...raw, status: "cancelled" }, error: null });
     expect((await cancelAdminOpsJob(raw.id, new Date()))?.status).toBe("cancelled");
+    expect(qb.in).toHaveBeenCalledWith("status", ["queued", "running", "pending"]);
+  });
+
+  it("parses a pending swap and lists open swaps", async () => {
+    const pending = await read({ ...raw, kind: "swap_vps", status: "pending" });
+    expect(pending.status).toBe("pending");
+    const qb = chain();
+    defaultClient.mockReturnValue({ from: () => qb });
+    qb.in.mockResolvedValueOnce({ data: null, error: { message: "open" } });
+    await expect(listOpenSwapJobs()).rejects.toThrow(/open/);
+    qb.in.mockResolvedValueOnce({ data: null, error: null });
+    await expect(listOpenSwapJobs()).resolves.toEqual([]);
+    qb.in.mockResolvedValueOnce({ data: [{ ...raw, kind: "swap_vps", status: "pending" }], error: null });
+    const rows = await listOpenSwapJobs();
+    expect(rows.map((row) => row.status)).toEqual(["pending"]);
+    expect(qb.eq).toHaveBeenCalledWith("kind", "swap_vps");
+    const explicit = chain();
+    explicit.in.mockResolvedValueOnce({ data: [], error: null });
+    await expect(listOpenSwapJobs({ from: () => explicit } as never)).resolves.toEqual([]);
+    expect(qb.in).toHaveBeenCalledWith("status", ["queued", "running", "pending"]);
   });
 });

@@ -25,6 +25,8 @@ import {
 import { kickAdminOpsWorker } from "@/lib/admin/ops-kick";
 import { applyVpsSizeForOps } from "@/lib/admin/ops-migrate";
 import { OPS_LEASE_MS, type OpsIo, type OpsRunnerDeps } from "@/lib/admin/ops-runner";
+import { runSwapPhase } from "@/lib/vps/swap-tenants";
+import { liveSwapDeps } from "@/lib/vps/swap-live";
 import { secretValuesFromEnv, redactSecrets } from "@/lib/admin/ops-redact";
 import { HostingerClient, DEFAULT_HOSTINGER_BASE_URL } from "@/lib/hostinger/client";
 import { sshExec } from "@/lib/hostinger/ssh";
@@ -223,7 +225,8 @@ function createLiveOpsDeps(): OpsRunnerDeps {
     migratePreview,
     migrateApply,
     redeployPreview,
-    redeployOne
+    redeployOne,
+    swapTick: (job, log) => runSwapPhase(job, liveSwapDeps(log, job.id))
   };
 }
 

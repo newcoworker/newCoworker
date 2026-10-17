@@ -55,7 +55,8 @@ function buildDeployEnvPrefix(
   dataApiTokens: string,
   residencyBackupPassphrase: string,
   residencyBackupDestination: string,
-  modelOverrides: EnterpriseModels | null
+  modelOverrides: EnterpriseModels | null,
+  tunnelToken?: string | null
 ): string {
   const bashQuote = quoteShellEnvValue;
   const appUrl = process.env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000"; // pragma: allowlist secret
@@ -64,6 +65,7 @@ function buildDeployEnvPrefix(
   // so the in-deploy progress callback authenticates via the inbound binding.
   const progressToken = process.env.PROVISIONING_PROGRESS_TOKEN ?? gatewayToken;
 
+  const explicitTunnel = typeof tunnelToken === "string" ? tunnelToken.trim() : "";
   const pairs: Array<[string, string]> = [
     ["BUSINESS_ID", businessId],
     ["TIER", deployTier],
@@ -118,7 +120,7 @@ function buildDeployEnvPrefix(
     ["RESIDENCY_BACKUP_PASSPHRASE", residencyBackupPassphrase],
     // central = ciphertext to central Storage; onbox = dumps stay on the box.
     ["RESIDENCY_BACKUP_DESTINATION", residencyBackupDestination],
-    ["CLOUDFLARE_TUNNEL_TOKEN", process.env.CLOUDFLARE_TUNNEL_TOKEN ?? ""],
+    ["CLOUDFLARE_TUNNEL_TOKEN", explicitTunnel || (process.env.CLOUDFLARE_TUNNEL_TOKEN ?? "")],
     ["PROVISIONING_PROGRESS_URL", progressUrl],
     ["PROVISIONING_PROGRESS_TOKEN", progressToken],
     ["INTERNAL_CRON_SECRET", process.env.INTERNAL_CRON_SECRET ?? ""]
@@ -159,7 +161,8 @@ export async function redeployDeployClientTarget(
     archiveBase64: string;
     ref?: string;
     worktreeDiffers?: boolean;
-  }
+  },
+  options?: { tunnelToken?: string | null }
 ): Promise<TenantVpsRedeployResult> {
   // Two keys exist during maintenance failover (home and temp). The newest
   // key for the business can be the other box. Prefer the key for this VM.
@@ -261,7 +264,8 @@ export async function redeployDeployClientTarget(
     dataApiTokens,
     residencyBackupPassphrase,
     residencyBackupDestination,
-    modelOverrides
+    modelOverrides,
+    options?.tunnelToken
   );
   const command = buildDeployClientRemoteScript({
     commit: source.commit,

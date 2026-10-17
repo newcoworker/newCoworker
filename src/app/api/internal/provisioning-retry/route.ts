@@ -32,6 +32,7 @@ import { getBusiness } from "@/lib/db/businesses";
 import { getSubscription, updateSubscription } from "@/lib/db/subscriptions";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { healPlanChangeAftereffects } from "@/lib/billing/heal-plan-change-aftereffects";
+import { resumePendingSwapsLive } from "@/lib/vps/swap-live";
 
 // Vercel Pro ceiling: a full adopt/purchase provision runs ~8-12 minutes.
 // The Edge bridge / pg_cron may stop awaiting sooner, harmless, the
@@ -148,7 +149,23 @@ async function runSweep(request: Request): Promise<Response> {
       });
     }
 
-    return successResponse({ ...result, stuckScan, planChangeHeal });
+    let swapResume: { kicked: string[]; waiting: string[]; errors: string[] } = {
+      kicked: [],
+      waiting: [],
+      errors: []
+    };
+    try {
+      swapResume = await resumePendingSwapsLive();
+      if (swapResume.kicked.length > 0 || swapResume.errors.length > 0) {
+        logger.info("pending vps swap resume", swapResume);
+      }
+    } catch (err) {
+      logger.warn("pending vps swap resume failed", {
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
+
+    return successResponse({ ...result, stuckScan, planChangeHeal, swapResume });
   } catch (err) {
     return handleRouteError(err);
   }

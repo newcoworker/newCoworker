@@ -13,7 +13,14 @@ import { listActiveVpsSshKeys, newestKeyPerBusiness } from "@/lib/db/vps-ssh-key
 import { recordSystemLog } from "@/lib/db/system-logs";
 import { assessOpsRequest, opsAuditEvent, opsStepTotal } from "@/lib/admin/ops-catalog";
 import { kickAdminOpsWorker } from "@/lib/admin/ops-kick";
-import { insertAdminOpsJob, listAdminOpsJobs, toPublicOpsJob, type OpsTarget } from "@/lib/admin/ops-jobs";
+import {
+  insertAdminOpsJob,
+  listAdminOpsJobs,
+  listOpenSwapJobs,
+  toPublicOpsJob,
+  type OpsTarget
+} from "@/lib/admin/ops-jobs";
+import { swapJobTouches } from "@/lib/vps/swap-tenants";
 import { secretValuesFromEnv } from "@/lib/admin/ops-redact";
 import { successResponse, errorResponse, handleRouteError } from "@/lib/api-response";
 
@@ -57,6 +64,13 @@ export async function POST(request: Request) {
     const body = await request.json().catch(() => null);
     const assessment = assessOpsRequest(body);
     if (!assessment.ok) return errorResponse("VALIDATION_ERROR", assessment.message);
+
+    if (assessment.kind === "swap_vps" && !assessment.dryRun && assessment.businessId) {
+      const other = String(assessment.params.otherBusinessId ?? "");
+      const open = await listOpenSwapJobs();
+      const hit = open.find((job) => swapJobTouches(job, [assessment.businessId as string, other]));
+      if (hit) return errorResponse("CONFLICT", `A swap is already open (${hit.id})`, 409);
+    }
 
     const targets = await loadTargets(assessment.scope, assessment.businessId);
     if (assessment.kind !== "vps_posture_check" && targets.length === 0) {

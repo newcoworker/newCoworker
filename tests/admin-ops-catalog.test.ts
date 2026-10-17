@@ -25,6 +25,7 @@ describe("ops catalog", () => {
     expect(stepIsRetryable("migrate_vps_size", true)).toBe(true);
     expect(stepIsRetryable("redeploy_deploy_client", false)).toBe(true);
     expect(stepIsRetryable("box_verify", false)).toBe(true);
+    expect(stepIsRetryable("swap_vps", false)).toBe(true);
   });
 
   it("counts steps", () => {
@@ -33,6 +34,9 @@ describe("ops catalog", () => {
     expect(opsStepTotal("redeploy_deploy_client", true, 4)).toBe(1);
     expect(opsStepTotal("redeploy_deploy_client", false, 4)).toBe(4);
     expect(opsStepTotal("update_chat_worker", true, 2)).toBe(2);
+    expect(opsStepTotal("swap_vps", false, -1)).toBe(0);
+    expect(opsStepTotal("swap_vps", true, 4)).toBe(1);
+    expect(opsStepTotal("swap_vps", false, 1)).toBe(3);
   });
 
   it("caps the log and keeps the tail", () => {
@@ -196,6 +200,10 @@ describe("ops catalog", () => {
     expect(publicOpsParams("migrate_vps_size", {})).toEqual({ size: "" });
     expect(publicOpsParams("redeploy_deploy_client", { ref: "main" })).toEqual({ ref: "bundle" });
     expect(publicOpsParams("box_verify", { secret: "nope" })).toEqual({});
+    expect(publicOpsParams("swap_vps", { otherBusinessId: BIZ, swap: { secret: "nope" } })).toEqual({
+      otherBusinessId: BIZ
+    });
+    expect(publicOpsParams("swap_vps", {})).toEqual({ otherBusinessId: "" });
   });
 
   it("writes an audit event for destructive runs and skips reads and dry-runs", () => {
@@ -248,5 +256,89 @@ describe("ops catalog", () => {
     });
     expect(redeploy?.event).toBe("admin_ops_queued");
     expect(redeploy?.payload).not.toHaveProperty("size");
+    const swap = opsAuditEvent({
+      ...base,
+      kind: "swap_vps",
+      destructive: true,
+      params: { otherBusinessId: "6cc2d7ba-a007-49d4-93a4-586967e147f1" }
+    });
+    expect(swap?.payload).toMatchObject({ otherBusinessId: "6cc2d7ba-a007-49d4-93a4-586967e147f1" });
+    const bare = opsAuditEvent({
+      ...base,
+      kind: "swap_vps",
+      destructive: true,
+      params: {}
+    });
+    expect(bare?.payload).toMatchObject({ otherBusinessId: "" });
+  });
+
+  it("requires the other tenant id, typed again, and refuses a fleet swap", () => {
+    const other = "6cc2d7ba-a007-49d4-93a4-586967e147f1";
+    expect(assessOpsRequest({ kind: "swap_vps", scope: "fleet", dryRun: true })).toMatchObject({
+      ok: false,
+      message: "Swap is between two tenants. Open one tenant's admin page."
+    });
+    expect(
+      assessOpsRequest({ kind: "swap_vps", scope: "tenant", businessId: BIZ, dryRun: true })
+    ).toMatchObject({ ok: false, message: "The other tenant needs a business id" });
+    expect(
+      assessOpsRequest({
+        kind: "swap_vps",
+        scope: "tenant",
+        businessId: BIZ,
+        otherBusinessId: "nope",
+        dryRun: true
+      })
+    ).toMatchObject({ ok: false });
+    expect(
+      assessOpsRequest({
+        kind: "swap_vps",
+        scope: "tenant",
+        businessId: BIZ,
+        otherBusinessId: BIZ.toUpperCase(),
+        dryRun: true
+      })
+    ).toMatchObject({ ok: false, message: "Pick a different tenant" });
+    const dry = assessOpsRequest({
+      kind: "swap_vps",
+      scope: "tenant",
+      businessId: BIZ,
+      otherBusinessId: `  ${other.toUpperCase()}  `,
+      dryRun: true
+    });
+    expect(dry).toMatchObject({
+      ok: true,
+      dryRun: true,
+      destructive: false,
+      params: { otherBusinessId: other }
+    });
+    expect(
+      assessOpsRequest({
+        kind: "swap_vps",
+        scope: "tenant",
+        businessId: BIZ,
+        otherBusinessId: other,
+        confirm: true
+      })
+    ).toMatchObject({ ok: false, message: "Type the other tenant's business id to confirm the swap" });
+    expect(
+      assessOpsRequest({
+        kind: "swap_vps",
+        scope: "tenant",
+        businessId: BIZ,
+        otherBusinessId: other,
+        confirm: true,
+        swapAck: "wrong"
+      })
+    ).toMatchObject({ ok: false });
+    const live = assessOpsRequest({
+      kind: "swap_vps",
+      scope: "tenant",
+      businessId: BIZ,
+      otherBusinessId: other,
+      confirm: true,
+      swapAck: other.toUpperCase()
+    });
+    expect(live).toMatchObject({ ok: true, destructive: true, params: { otherBusinessId: other } });
   });
 });
