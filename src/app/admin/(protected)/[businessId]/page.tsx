@@ -81,6 +81,7 @@ import { getLatestVpsPostureReport } from "@/lib/db/vps-posture";
 import {
   BOX_CAUSE_KERNEL_NEEDLES,
   BOX_TIMELINE_ANCHOR_KINDS,
+  BOX_TIMELINE_HOSTINGER_KINDS,
   BOX_TIMELINE_REPEAT_KINDS,
   BOX_TIMELINE_SAMPLE_KINDS,
   buildAdminTimeline,
@@ -158,10 +159,11 @@ export default async function BusinessDetailPage({
   let boxTimelineError: string | null = null;
   try {
     const telemetryDb = (await createSupabaseServiceClient()) as unknown as BoxEventListClient;
-    const weekAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
-    const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+    const nowMs = Date.now();
+    const weekAgo = new Date(nowMs - 7 * 24 * 60 * 60 * 1000).toISOString();
+    const twoHoursAgo = new Date(nowMs - 2 * 60 * 60 * 1000).toISOString();
     const otherSampleKinds = BOX_TIMELINE_SAMPLE_KINDS.filter((kind) => kind !== "host_metrics");
-    const [anchors, repeats, kernel, metrics, otherSamples] = await Promise.all([
+    const [anchors, repeats, kernel, metrics, otherSamples, hostinger] = await Promise.all([
       listBoxEvents(telemetryDb, businessId, weekAgo, {
         limit: 40,
         kinds: BOX_TIMELINE_ANCHOR_KINDS
@@ -182,15 +184,20 @@ export default async function BusinessDetailPage({
       listBoxEvents(telemetryDb, businessId, twoHoursAgo, {
         limit: 8,
         kinds: otherSampleKinds
+      }),
+      listBoxEvents(telemetryDb, businessId, weekAgo, {
+        limit: 12,
+        kinds: BOX_TIMELINE_HOSTINGER_KINDS
       })
     ]);
     const built = buildAdminTimeline(
-      [...anchors, ...repeats, ...kernel, ...metrics, ...otherSamples].map((row) => ({
+      [...anchors, ...repeats, ...kernel, ...metrics, ...otherSamples, ...hostinger].map((row) => ({
         observedAt: row.observed_at,
         kind: row.kind,
         body: row.body
       })),
-      timelineMarkers
+      timelineMarkers,
+      nowMs
     );
     boxTimeline = selectTimelineEntries(built.entries);
     boxTimelineCause = built.likelyCause;
@@ -1071,7 +1078,7 @@ export default async function BusinessDetailPage({
         </h2>
         <p className="text-parchment text-sm mb-3">{boxTimelineCause}</p>
         <p className="text-parchment/40 text-xs mb-3">
-          Kept 30 days. Signal rows are the last 7 days. CPU, memory, disk, and network samples are the last 2 hours.
+          Kept 30 days. The cause line uses the last 6 hours. Signal rows on the list are the last 7 days. CPU, memory, disk, and network samples are the last 2 hours.
           {boxTimelineError ? ` Read failed: ${boxTimelineError}` : ""}
         </p>
         {boxTimeline.length === 0 ? (

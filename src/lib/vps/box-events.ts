@@ -9,6 +9,7 @@
 
 import {
   bodyIlikeOrFilter,
+  BOX_CAUSE_WINDOW_MS,
   likelyOutageCause,
   type BoxEvidence
 } from "../../../supabase/functions/_shared/box_outage_cause";
@@ -58,15 +59,18 @@ export const BOX_TIMELINE_SIGNAL_KINDS: readonly BoxEventKind[] = BOX_EVENT_KIND
   (kind) => !SAMPLE_KIND_SET.has(kind)
 );
 
-/** Boot, stop, and Hostinger rows. Their own limit, so SSH noise cannot push them off. */
+/** Boot and stop rows. Their own limit, so SSH noise and Hostinger snapshots cannot push them off. */
 export const BOX_TIMELINE_ANCHOR_KINDS = [
   "shutdown",
   "boot",
   "journal_excerpt",
-  "heartbeat_error",
+  "heartbeat_error"
+] as const satisfies readonly BoxEventKind[];
+
+/** Recent Hostinger snapshots. A small cap, so a 5-minute state row cannot fill the boot list. */
+export const BOX_TIMELINE_HOSTINGER_KINDS = [
   "hostinger_state",
-  "hostinger_actions",
-  "hostinger_metrics"
+  "hostinger_actions"
 ] as const satisfies readonly BoxEventKind[];
 
 /** Kinds the collector writes again every minute. Keep only a short recent tail. */
@@ -245,18 +249,37 @@ function spreadEntries(entries: readonly TimelineEntry[], count: number): Timeli
   return Array.from({ length: count }, (_, index) => entries[Math.round(index * step)]);
 }
 
+const TIMELINE_ANCHOR_SET = new Set<string>(BOX_TIMELINE_ANCHOR_KINDS);
+const TIMELINE_HOSTINGER_SET = new Set<string>(BOX_TIMELINE_HOSTINGER_KINDS);
+
 /**
- * The card shows anchors and a few repeating rows on their own, plus a
- * spread of the two-hour host samples. A single newest-50 slice would be
- * only the last minutes of CPU.
+ * The card keeps boots on their own, then a short Hostinger tail, kernel
+ * lines, and other repeats. Host samples are spread across two hours.
+ * A single newest-N slice of every non-sample row drops a days-old boot
+ * behind the 5-minute Hostinger state.
  */
 export function selectTimelineEntries(entries: readonly TimelineEntry[]): TimelineEntry[] {
-  const signals = entries.filter((entry) => !SAMPLE_KIND_SET.has(entry.kind));
+  const anchors = entries.filter((entry) => TIMELINE_ANCHOR_SET.has(entry.kind));
+  const hostinger = entries.filter((entry) => TIMELINE_HOSTINGER_SET.has(entry.kind));
+  const kernels = entries.filter((entry) => entry.kind === "kernel_ring");
+  const repeats = entries.filter(
+    (entry) =>
+      !SAMPLE_KIND_SET.has(entry.kind) &&
+      !TIMELINE_ANCHOR_SET.has(entry.kind) &&
+      !TIMELINE_HOSTINGER_SET.has(entry.kind) &&
+      entry.kind !== "kernel_ring"
+  );
   const metrics = entries.filter((entry) => entry.kind === "host_metrics");
   const other = entries.filter((entry) => SAMPLE_KIND_SET.has(entry.kind) && entry.kind !== "host_metrics");
   const seen = new Set<string>();
-  const picked = [...signals.slice(0, 40), ...spreadEntries(metrics, 12), ...other.slice(0, 8)].filter(
-    (entry) => {
+  const picked = [
+    ...anchors.slice(0, 40),
+    ...hostinger.slice(0, 12),
+    ...kernels.slice(0, 20),
+    ...repeats.slice(0, 8),
+    ...spreadEntries(metrics, 12),
+    ...other.slice(0, 8)
+  ].filter((entry) => {
       const key = `${entry.kind}\n${entry.at}\n${entry.body.slice(0, 80)}`;
       if (seen.has(key)) return false;
       seen.add(key);
@@ -273,7 +296,8 @@ export function selectTimelineEntries(entries: readonly TimelineEntry[]): Timeli
 
 export function buildAdminTimeline(
   events: readonly { observedAt: string; kind: string; body: string }[],
-  markers: readonly TimelineMarker[]
+  markers: readonly TimelineMarker[],
+  nowMs = Date.now()
 ): { entries: TimelineEntry[]; likelyCause: string } {
   const entries = correlateTimeline(events, markers).sort((a, b) => {
     const left = Date.parse(b.at);
@@ -281,6 +305,12 @@ export function buildAdminTimeline(
     if (!Number.isFinite(left) || !Number.isFinite(right)) return 0;
     return left - right;
   });
-  const evidence: BoxEvidence[] = events.map((event) => ({ kind: event.kind, body: event.body }));
-  return { entries, likelyCause: likelyOutageCause(evidence) };
+  const since = nowMs - BOX_CAUSE_WINDOW_MS;
+  const evidence: BoxEvidence[] = events
+    .filter((event) => {
+      const at = Date.parse(event.observedAt);
+      return Number.isFinite(at) && at >= since && at <= nowMs + 60_000;
+    })
+    .map((event) => ({ kind: event.kind, body: event.body }));
+  return { entries, likelyCause: likelyOutageCause(evidence, nowMs) };
 }

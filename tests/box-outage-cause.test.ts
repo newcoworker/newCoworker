@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   BOX_CAUSE_ANCHOR_KINDS,
+  BOX_CAUSE_HOSTINGER_KINDS,
   BOX_CAUSE_KERNEL_NEEDLES,
   BOX_CAUSE_REPEAT_KINDS,
   BOX_CAUSE_SIGNAL_KINDS,
@@ -8,10 +9,15 @@ import {
   likelyOutageCause
 } from "../supabase/functions/_shared/box_outage_cause";
 
+const NOW = Date.parse("2026-10-17T12:00:00.000Z");
+
 describe("cause query splits", () => {
   it("keeps anchors off the repeating-kind list and builds an ilike filter", () => {
     expect(BOX_CAUSE_ANCHOR_KINDS).toContain("boot");
     expect(BOX_CAUSE_ANCHOR_KINDS).not.toContain("ssh_auth");
+    expect(BOX_CAUSE_ANCHOR_KINDS).not.toContain("hostinger_actions");
+    expect(BOX_CAUSE_ANCHOR_KINDS).not.toContain("hostinger_state");
+    expect(BOX_CAUSE_HOSTINGER_KINDS).toEqual(["hostinger_actions"]);
     expect(BOX_CAUSE_REPEAT_KINDS).toContain("ssh_auth");
     expect(BOX_CAUSE_REPEAT_KINDS).not.toContain("kernel_ring");
     expect([...BOX_CAUSE_SIGNAL_KINDS].sort()).toEqual(
@@ -61,6 +67,12 @@ describe("likelyOutageCause", () => {
     expect(likelyOutageCause([{ kind: "container_stats", body: "exit_code=137" }])).toBe(
       "The voice bridge container restarted."
     );
+    expect(likelyOutageCause([{ kind: "container_stats", body: "restart_count=5 restart_count_increased=1" }])).toBe(
+      "The voice bridge container restarted."
+    );
+    expect(likelyOutageCause([{ kind: "container_stats", body: "restart_count=5" }])).toBe(
+      "No single cause stood out in the shipped evidence."
+    );
     expect(likelyOutageCause([{ kind: "ntp", body: "ntp_synchronized=no offset_ms=1" }])).toBe(
       "The clock was not synced, or it had drifted."
     );
@@ -74,13 +86,45 @@ describe("likelyOutageCause", () => {
       "The clock was not synced, or it had drifted."
     );
     expect(
-      likelyOutageCause([{ kind: "hostinger_actions", body: "name=restart state=success" }])
+      likelyOutageCause(
+        [{ kind: "hostinger_actions", body: "name=restart state=success at=2026-10-17T11:00:00.000Z" }],
+        NOW
+      )
     ).toBe("Hostinger recorded a VM power action in this window.");
     expect(
-      likelyOutageCause([
-        { kind: "hostinger_actions", body: "name=restart state=success" },
-        { kind: "docker_event", body: "2026-10-17T11:00:00Z start voice-bridge" }
-      ])
+      likelyOutageCause(
+        [
+          {
+            kind: "hostinger_actions",
+            body: "id=1 name=start state=success at=2026-10-01T00:00:00.000Z\nid=2 name=restart state=success at=2026-10-17T11:30:00.000Z"
+          }
+        ],
+        NOW
+      )
+    ).toBe("Hostinger recorded a VM power action in this window.");
+    expect(
+      likelyOutageCause(
+        [
+          { kind: "hostinger_actions", body: "name=start state=success at=2026-10-01T00:00:00.000Z" },
+          { kind: "hostinger_actions", body: "name=stop state=success at=2026-10-17T11:50:00.000Z" }
+        ],
+        NOW
+      )
+    ).toBe("Hostinger recorded a VM power action in this window.");
+    expect(
+      likelyOutageCause(
+        [
+          { kind: "hostinger_actions", body: "name=restart state=success at=2026-10-17T11:00:00.000Z" },
+          { kind: "docker_event", body: "2026-10-17T11:00:00Z start voice-bridge" }
+        ],
+        NOW
+      )
+    ).toBe("Hostinger recorded a VM power action in this window.");
+    expect(
+      likelyOutageCause(
+        [{ kind: "hostinger_actions", body: "name=reboot state=success at=2026-10-17T12:00:30.000Z" }],
+        NOW
+      )
     ).toBe("Hostinger recorded a VM power action in this window.");
     expect(likelyOutageCause([{ kind: "ssh_auth", body: "failed=3 accepted=0" }])).toBe(
       "SSH authentication failures were logged."
@@ -100,9 +144,33 @@ describe("likelyOutageCause", () => {
     expect(likelyOutageCause([{ kind: "ssh_auth", body: "failed=0 accepted=1" }])).toBe(
       "No single cause stood out in the shipped evidence."
     );
-    expect(likelyOutageCause([{ kind: "hostinger_actions", body: "actions=0" }])).toBe(
+    expect(likelyOutageCause([{ kind: "hostinger_actions", body: "actions=0" }], NOW)).toBe(
       "No single cause stood out in the shipped evidence."
     );
+    expect(
+      likelyOutageCause([{ kind: "hostinger_actions", body: "name=restart state=success" }], NOW)
+    ).toBe("No single cause stood out in the shipped evidence.");
+    expect(
+      likelyOutageCause([{ kind: "hostinger_actions", body: "name=restart state=success at=" }], NOW)
+    ).toBe("No single cause stood out in the shipped evidence.");
+    expect(
+      likelyOutageCause(
+        [{ kind: "hostinger_actions", body: "name=restart state=success at=not-a-date" }],
+        NOW
+      )
+    ).toBe("No single cause stood out in the shipped evidence.");
+    expect(
+      likelyOutageCause(
+        [{ kind: "hostinger_actions", body: "name=start state=success at=2026-10-16T00:00:00.000Z" }],
+        NOW
+      )
+    ).toBe("No single cause stood out in the shipped evidence.");
+    expect(
+      likelyOutageCause(
+        [{ kind: "hostinger_actions", body: "name=start state=success at=2026-10-17T12:05:00.000Z" }],
+        NOW
+      )
+    ).toBe("No single cause stood out in the shipped evidence.");
     expect(
       likelyOutageCause([
         { kind: "hostinger_actions", body: "actions=0" },

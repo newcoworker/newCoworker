@@ -78,9 +78,11 @@ import {
 } from "../_shared/hostinger_vm_state.ts";
 import {
   BOX_CAUSE_ANCHOR_KINDS,
+  BOX_CAUSE_HOSTINGER_KINDS,
   BOX_CAUSE_KERNEL_NEEDLES,
   BOX_CAUSE_REPEAT_KINDS,
   BOX_CAUSE_SNAPSHOT_KINDS,
+  BOX_CAUSE_WINDOW_MS,
   bodyIlikeOrFilter
 } from "../_shared/box_outage_cause.ts";
 import {
@@ -578,7 +580,7 @@ serve(async (req: Request) => {
       let anyFailed = false;
       let anySent = false;
       const readBoxEvidence = async (businessId: string) => {
-        const since = new Date(nowMs - 6 * 60 * 60 * 1000).toISOString();
+        const since = new Date(nowMs - BOX_CAUSE_WINDOW_MS).toISOString();
         const load = async (kinds: readonly string[], limit: number, orFilter?: string) => {
           let request = supabase
             .from("vps_box_events")
@@ -597,13 +599,14 @@ serve(async (req: Request) => {
           return (data ?? []) as { kind: string; body: string }[];
         };
         const kernelFilter = bodyIlikeOrFilter(BOX_CAUSE_KERNEL_NEEDLES);
-        const [anchor, repeat, kernel, snapshot] = await Promise.all([
+        const [anchor, repeat, kernel, snapshot, hostinger] = await Promise.all([
           load(BOX_CAUSE_ANCHOR_KINDS, 40),
           load(BOX_CAUSE_REPEAT_KINDS, 8),
           load(["kernel_ring"], 20, kernelFilter),
-          load(BOX_CAUSE_SNAPSHOT_KINDS, 8)
+          load(BOX_CAUSE_SNAPSHOT_KINDS, 8),
+          load(BOX_CAUSE_HOSTINGER_KINDS, 4)
         ]);
-        return [...anchor, ...repeat, ...kernel, ...snapshot];
+        return [...anchor, ...repeat, ...kernel, ...snapshot, ...hostinger];
       };
       for (const mail of planned) {
         if (mail.kind === "outage") {

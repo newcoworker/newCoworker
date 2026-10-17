@@ -76,7 +76,7 @@ describe("runHostingerHistorySweep", () => {
     expect(String(dueInsert?.[1]?.[0]?.body)).toContain("[redacted]");
     expect(String(dueInsert?.[1]?.[0]?.body)).toContain("name=restart");
     expect(String(dueInsert?.[1]?.[1]?.body)).toContain("state=running");
-    expect(dueInsert?.[1]?.[2]?.kind).toBe("hostinger_metrics");
+    expect(dueInsert?.[1]?.map((event) => event.kind)).toEqual(["hostinger_actions", "hostinger_state"]);
   });
 
   it("records an empty action list and a failed insert", async () => {

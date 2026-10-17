@@ -1700,6 +1700,9 @@ describe("voice health cron stays on the auto-recovery path", () => {
     expect(handler).toContain("attachLikelyCauses");
     expect(handler).toContain("vps_box_events");
     expect(handler).toContain("BOX_CAUSE_ANCHOR_KINDS");
+    expect(handler).toContain("BOX_CAUSE_HOSTINGER_KINDS");
+    expect(handler).toContain("BOX_CAUSE_WINDOW_MS");
+    expect(handler).not.toContain("6 * 60 * 60 * 1000");
     expect(handler).toContain("BOX_CAUSE_REPEAT_KINDS");
     expect(handler).toContain("BOX_CAUSE_KERNEL_NEEDLES");
     expect(handler).toContain("BOX_CAUSE_SNAPSHOT_KINDS");

@@ -189,7 +189,8 @@ describe("buildAdminTimeline", () => {
         { at: "not-a-date", label: "ignored" },
         { at: "2026-10-17T11:05:00.000Z", label: "voice_bridge_stale" },
         { at: "2026-10-17T11:06:00.000Z", label: "later" }
-      ]
+      ],
+      Date.parse("2026-10-17T12:00:00.000Z")
     );
     expect(built.likelyCause).toBe("The kernel OOM killer ran, or a container was OOM-killed.");
     expect(built.entries[0]).toMatchObject({ kind: "kernel_ring", nearOutage: true, outageLabel: "voice_bridge_stale" });
@@ -219,7 +220,28 @@ describe("buildAdminTimeline", () => {
       []
     );
     expect(built.entries).toHaveLength(2);
-    expect(built.likelyCause).toBe("No single cause stood out in the shipped evidence.");
+    expect(built.likelyCause).toBe("No box evidence has been shipped yet.");
+  });
+
+  it("keeps a days-old boot on the list and out of the cause line", () => {
+    const now = Date.parse("2026-10-17T12:00:00.000Z");
+    const old = buildAdminTimeline(
+      [
+        { observedAt: "2026-10-14T12:00:00.000Z", kind: "boot", body: "packages_pending=yes" },
+        { observedAt: "2026-10-17T13:00:00.000Z", kind: "boot", body: "future" },
+        { observedAt: "2026-10-17T11:30:00.000Z", kind: "host_metrics", body: "cpu_pct=4" }
+      ],
+      [],
+      now
+    );
+    expect(old.entries.filter((entry) => entry.kind === "boot")).toHaveLength(2);
+    expect(old.likelyCause).toBe("No single cause stood out in the shipped evidence.");
+    const recent = buildAdminTimeline(
+      [{ observedAt: "2026-10-17T11:00:00.000Z", kind: "boot", body: "packages_pending=yes" }],
+      [],
+      now
+    );
+    expect(recent.likelyCause).toBe("The box rebooted.");
   });
 });
 
@@ -268,7 +290,26 @@ describe("selectTimelineEntries", () => {
         body: `failed=${index}`
       })
     );
-    expect(selectTimelineEntries(flood).filter((row) => row.kind === "ssh_auth")).toHaveLength(40);
+    const kernels = Array.from({ length: 21 }, (_, index) =>
+      entry({
+        at: new Date(Date.parse("2026-10-17T11:00:00.000Z") - index * 1000).toISOString(),
+        kind: "kernel_ring",
+        body: `oom ${index}`
+      })
+    );
+    const hostinger = Array.from({ length: 13 }, (_, index) =>
+      entry({
+        at: new Date(Date.parse("2026-10-17T11:30:00.000Z") - index * 1000).toISOString(),
+        kind: index % 2 === 0 ? "hostinger_state" : "hostinger_actions",
+        body: `state=${index}`
+      })
+    );
+    const boot = entry({ at: "2026-10-10T12:00:00.000Z", kind: "boot", body: "old boot" });
+    const picked = selectTimelineEntries([boot, ...flood, ...kernels, ...hostinger]);
+    expect(picked.filter((row) => row.kind === "ssh_auth")).toHaveLength(8);
+    expect(picked.filter((row) => row.kind === "kernel_ring")).toHaveLength(20);
+    expect(picked.filter((row) => row.kind === "hostinger_state" || row.kind === "hostinger_actions")).toHaveLength(12);
+    expect(picked.some((row) => row.kind === "boot")).toBe(true);
   });
 
   it("loads anchors, kernel lines, and two hours of host samples on the admin page", () => {
@@ -277,7 +318,9 @@ describe("selectTimelineEntries", () => {
       "utf8"
     );
     expect(page).toContain("BOX_TIMELINE_ANCHOR_KINDS");
+    expect(page).toContain("BOX_TIMELINE_HOSTINGER_KINDS");
     expect(page).toContain("BOX_CAUSE_KERNEL_NEEDLES");
+    expect(page).toContain("The cause line uses the last 6 hours.");
     expect(page).toContain("limit: 120");
     expect(page).toContain("selectTimelineEntries");
     expect(page).not.toContain("boxTimeline.slice(0, 50)");

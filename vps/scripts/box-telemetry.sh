@@ -136,14 +136,35 @@ sample_host() {
 
 sample_containers() {
   command -v docker >/dev/null 2>&1 || { add_event container_stats "docker=unavailable"; return 0; }
-  local stats inspect line name
+  local stats inspect line name count prev state_dir prev_file next_file
+  state_dir="/var/lib/ncw-box"
+  prev_file="${state_dir}/restart-counts"
   stats="$(docker stats --no-stream --format '{{.Name}} cpu={{.CPUPerc}} mem={{.MemUsage}} net={{.NetIO}} block={{.BlockIO}}' 2>/dev/null | head -c 6000 || true)"
   inspect=""
+  next_file="$(mktemp 2>/dev/null || true)"
+  mkdir -p "$state_dir" 2>/dev/null || true
   while IFS= read -r name; do
     [[ -n "$name" ]] || continue
     line="$(docker inspect -f '{{.Name}} restart_count={{.RestartCount}} oomkilled={{.State.OOMKilled}} exit_code={{.State.ExitCode}} status={{.State.Status}}' "$name" 2>/dev/null || true)"
+    count="$(printf '%s\n' "$line" | sed -n 's/.*restart_count=\([0-9][0-9]*\).*/\1/p' | head -n 1)"
+    prev=""
+    if [[ -n "$count" && -r "$prev_file" ]]; then
+      prev="$(awk -v n="$name" '$1 == n { print $2; exit }' "$prev_file" 2>/dev/null || true)"
+    fi
+    # A standing restart_count is not a restart. Flag only a rise since the last sample.
+    if [[ "$count" =~ ^[0-9]+$ && "$prev" =~ ^[0-9]+$ ]] && [[ "$count" -gt "$prev" ]]; then
+      line="${line} restart_count_increased=1"
+    fi
+    if [[ -n "$next_file" && "$count" =~ ^[0-9]+$ ]]; then
+      printf '%s %s\n' "$name" "$count" >> "$next_file" || true
+    fi
     inspect="${inspect}${line}"$'\n'
   done < <(docker ps -a --format '{{.Names}}' 2>/dev/null | head -n 20)
+  if [[ -n "$next_file" && -s "$next_file" ]]; then
+    mv "$next_file" "$prev_file" 2>/dev/null || rm -f "$next_file"
+  elif [[ -n "$next_file" ]]; then
+    rm -f "$next_file"
+  fi
   add_event container_stats "$(clip "${stats}"$'\n'"${inspect}" 8000)"
 }
 

@@ -135,16 +135,10 @@ async function recordHostingerSnapshots(
     }
     try {
       const vm = await deps.getVirtualMachine(vmNum);
-      const facts = formatHostingerState(vm);
       events.push({
         kind: "hostinger_state",
         observedAt,
-        body: redactBoxEventBody(facts)
-      });
-      events.push({
-        kind: "hostinger_metrics",
-        observedAt,
-        body: redactBoxEventBody(facts)
+        body: redactBoxEventBody(formatHostingerState(vm))
       });
     } catch (err) {
       errors.push(`${target.businessId}: state ${err instanceof Error ? err.message : "failed"}`);

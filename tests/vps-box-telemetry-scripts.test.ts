@@ -29,6 +29,20 @@ describe("box telemetry collector", () => {
     expect(collector).toContain("v = int(v * 1000)");
     expect(collector).toContain("previous_boot_ended=");
     expect(collector).toContain("rm -f /var/lib/ncw-box/last-shutdown");
+    expect(collector).toContain('prev_file="${state_dir}/restart-counts"');
+    expect(collector).toContain("restart_count_increased=1");
+  });
+
+  it("returns the box POST before the Hostinger snapshot", () => {
+    const route = source("src/app/api/vps/box-telemetry/route.ts");
+    const afterAt = route.indexOf("after(async () => {");
+    const sweepAt = route.indexOf("await runHostingerHistorySweep");
+    const respondAt = route.indexOf("return successResponse(saved)");
+    expect(afterAt).toBeGreaterThan(-1);
+    expect(sweepAt).toBeGreaterThan(afterAt);
+    expect(respondAt).toBeGreaterThan(sweepAt);
+    expect(route).toContain("export const maxDuration = 60");
+    expect(route).not.toContain("...saved, hostinger");
   });
 
   it("restarts journald only when the file changed, and starts the shutdown unit", () => {

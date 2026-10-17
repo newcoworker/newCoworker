@@ -10,22 +10,28 @@ export type BoxEvidence = {
   body: string;
 };
 
+/** How far back a likely-cause line may look. The admin card can show a longer list. */
+export const BOX_CAUSE_WINDOW_MS = 6 * 60 * 60 * 1000;
+
 /** Written every minute. Kept out of the cause window so a boot or OOM is not pushed off the end. */
 export const BOX_CAUSE_SNAPSHOT_KINDS = ["ntp", "disk_health", "container_stats"] as const;
 
 /**
- * One row per boot, stop, or Hostinger snapshot. Query these on their own
- * limit. They must not share a newest-N cap with minute noise.
+ * One row per boot or stop. Query these on their own limit. They must not
+ * share a newest-N cap with minute noise or with Hostinger snapshots.
  */
 export const BOX_CAUSE_ANCHOR_KINDS = [
   "shutdown",
   "boot",
   "journal_excerpt",
-  "heartbeat_error",
-  "hostinger_state",
-  "hostinger_actions",
-  "hostinger_metrics"
+  "heartbeat_error"
 ] as const;
+
+/**
+ * The actions body already lists recent VM actions. State and the duplicate
+ * fact line are not read by the cause function, so they stay off this query.
+ */
+export const BOX_CAUSE_HOSTINGER_KINDS = ["hostinger_actions"] as const;
 
 /** Emitted again every minute while the condition is still true. */
 export const BOX_CAUSE_REPEAT_KINDS = ["docker_event", "unit_failure", "ssh_auth"] as const;
@@ -77,7 +83,37 @@ function offsetMs(text: string): number | null {
   return Number(match[1]);
 }
 
-export function likelyOutageCause(events: readonly BoxEvidence[]): string {
+const HOSTINGER_POWER_WORD = /\b(restart|stop|start|reboot)\b/;
+
+function actionAtMs(line: string): number | null {
+  const at = /(?:^|\s)at=(\S+)/.exec(line);
+  if (!at) return null;
+  const ms = Date.parse(at[1]);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * A snapshot stores Hostinger's latest actions with no time filter, so an
+ * old provision start stays in the body. It counts only when that action's
+ * own `at=` falls inside the cause window. A missing or unparseable time
+ * does not count.
+ */
+function hostingerPowerInWindow(events: readonly BoxEvidence[], nowMs: number): boolean {
+  const since = nowMs - BOX_CAUSE_WINDOW_MS;
+  const latest = nowMs + 60_000;
+  for (const event of events) {
+    if (event.kind !== "hostinger_actions") continue;
+    for (const line of event.body.split("\n")) {
+      if (!HOSTINGER_POWER_WORD.test(line.toLowerCase())) continue;
+      const at = actionAtMs(line);
+      if (at === null) continue;
+      if (at >= since && at <= latest) return true;
+    }
+  }
+  return false;
+}
+
+export function likelyOutageCause(events: readonly BoxEvidence[], nowMs = Date.now()): string {
   if (events.length === 0) return "No box evidence has been shipped yet.";
   const text = blob(events);
   if (/out of memory|oom-kill|oomkilled=true|killed process/.test(text)) {
@@ -108,10 +144,10 @@ export function likelyOutageCause(events: readonly BoxEvidence[]): string {
   if (/ntp_synchronized=no/.test(text) || (drift !== null && Math.abs(drift) > 5000)) {
     return "The clock was not synced, or it had drifted.";
   }
-  // Power words are read from the Hostinger row only. A docker event in the
-  // same window says "start" or "restart" for a container, which is not a VM action.
-  const hostinger = hasKind(events, "hostinger_actions");
-  if (hostinger && /\b(restart|stop|start|reboot)\b/.test(hostinger.body.toLowerCase())) {
+  // Power words are read from the Hostinger row only, and only when that
+  // action's timestamp is inside the window. A docker event says "start"
+  // or "restart" for a container, which is not a VM action.
+  if (hostingerPowerInWindow(events, nowMs)) {
     return "Hostinger recorded a VM power action in this window.";
   }
   const ssh = hasKind(events, "ssh_auth");
