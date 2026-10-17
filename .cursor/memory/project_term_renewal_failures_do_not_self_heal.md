@@ -89,3 +89,19 @@ Related: [[project_cron_timeout_three_layers]] (the pager only counts what the
 recorder counts), [[project_watchdog_slow_line_is_per_sweep]] (why the Aug 30
 green run's 552s duration is the sweep working, not a fault),
 [[project_provision_fail_cancels_sub_keeps_payment]].
+
+## Admin retry for one failed payment
+
+The sweep still will not retry, and admin migrate-size still refuses a
+same-size move. An operator retries ONE tenant from that business's admin
+page: Infrastructure card, Hardware size panel, button "Retry failed
+term-renewal migration". It POSTs
+`/api/admin/vps/<businessId>/retry-term-renewal` (requireAdmin, 202, `after()`).
+
+The cooldown is bypassed only when that tenant's latest `provisioning_jobs`
+row is purpose `term_renewal` and status `failed`, and `vps_inventory` has no
+newer box for them (a second row acquired at or after the failed enqueue, or
+a different box inside the 168h window, including a pooled orphan whose notes
+name the business). Anything else refuses. The purchase is
+`migrateTenantToFreshBox`. A second payment failure leaves the old box
+running and renewing. Do not read a later green sweep as this repair.

@@ -24,6 +24,7 @@ import {
   claimStalledProvisioningJob,
   enqueueProvisioningJob,
   getLastTermRenewalEnqueuedAt,
+  getProvisioningJob,
   heartbeatProvisioningJob,
   markProvisioningJobOutcome,
   markProvisioningJobRunning,
@@ -212,6 +213,47 @@ describe("getLastTermRenewalEnqueuedAt", () => {
     await expect(getLastTermRenewalEnqueuedAt(BIZ)).rejects.toThrow(
       "getLastEnqueuedAtForPurpose: boom"
     );
+  });
+});
+
+describe("getProvisioningJob", () => {
+  it("reads only this business's job row", async () => {
+    const builder = makeBuilder({
+      data: {
+        business_id: BIZ,
+        purpose: "term_renewal",
+        status: "failed",
+        enqueued_at: "2026-10-17T11:05:00Z"
+      },
+      error: null
+    });
+    supabaseStub.from.mockReturnValueOnce(builder);
+    await expect(getProvisioningJob(BIZ)).resolves.toEqual({
+      business_id: BIZ,
+      purpose: "term_renewal",
+      status: "failed",
+      enqueued_at: "2026-10-17T11:05:00Z"
+    });
+    expect(supabaseStub.from).toHaveBeenCalledWith("provisioning_jobs");
+    expect(builder.select).toHaveBeenCalledWith("business_id, purpose, status, enqueued_at");
+    expect(builder.eq).toHaveBeenCalledTimes(1);
+    expect(builder.eq).toHaveBeenCalledWith("business_id", BIZ);
+  });
+
+  it("returns null when the business has no job", async () => {
+    supabaseStub.from.mockReturnValueOnce(makeBuilder({ data: null, error: null }));
+    await expect(getProvisioningJob(BIZ, injected)).resolves.toBeNull();
+  });
+
+  it("throws on Supabase error", async () => {
+    supabaseStub.from.mockReturnValueOnce(makeBuilder({ data: null, error: { message: "job boom" } }));
+    await expect(getProvisioningJob(BIZ)).rejects.toThrow("getProvisioningJob: job boom");
+  });
+
+  it("uses the default service client when none is provided", async () => {
+    supabaseStub.from.mockReturnValueOnce(makeBuilder({ data: null, error: null }));
+    await expect(getProvisioningJob(BIZ)).resolves.toBeNull();
+    expect(supabaseStub.from).toHaveBeenCalledWith("provisioning_jobs");
   });
 });
 
