@@ -215,6 +215,10 @@ export async function proxy(request: NextRequest, event?: NextFetchEvent) {
     // no Origin header, so CSRF was 403ing every fleet posture report. Same
     // rationale as the /api/voice/tools exemption above.
     pathname !== "/api/vps/posture" &&
+    // /api/vps/box-telemetry is the box collector (metrics, journals, docker,
+    // bridge logs). Same gateway-token bearer as posture, and curl sends no
+    // Origin, so CSRF would drop every sample.
+    pathname !== "/api/vps/box-telemetry" &&
     // /api/email/inbound is the per-tenant AI mailbox webhook authenticated
     // solely by `Authorization: Bearer EMAIL_INBOUND_SECRET` (assertEmailInboundAuth),
     // the Cloudflare Email Worker POSTs every inbound message here with no Origin

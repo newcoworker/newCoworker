@@ -1,0 +1,18 @@
+---
+name: vps-box-telemetry
+description: Per-box telemetry in vps_box_events, 30 days, redacted, admin timeline, likely-cause line. Full client redeploy for the collector.
+metadata:
+  type: project
+---
+
+# Box telemetry
+
+`vps_box_events` is central, service-role only, privacy exempt, and not a residency moved table. Inserts prune rows older than 30 days. Bodies are redacted again on the server (private keys, bearer tokens, and assignment-shaped secrets).
+
+The box ships once a minute through `POST /api/vps/box-telemetry` (gateway token, same as posture): host CPU, memory, swap, disk, and network; per-container stats; docker events; kernel warnings; failed units; ssh auth counts; NTP offset; disk use and SMART; voice-bridge logs; recent heartbeat failures. `vps/scripts/ensure-box-telemetry.sh` turns on persistent journald, enables `ncw-box-boot.service` and `ncw-box-shutdown.service`, and installs the cron. A boot report is sent once per previous boot id, stamped only after the POST succeeds, with `observed_at` at the end of that boot. `reboot_required` in a body is not itself a reboot. The likely-cause line looks for the words reboot, rebooted, rebooting, poweroff, or shutting down.
+
+Hostinger action history, VM state, and the VM fact line (cpu count, memory, disk, bandwidth, plan, no IP) are written by `POST /api/internal/vps-box-history` every 5 minutes and, best effort, by the box POST when that tenant's last snapshot is older than 5 minutes. The Hostinger client has no metrics time series. The on-box samples are the per-minute series.
+
+Alert emails get a `Likely cause:` line from the last 6 hours of rows. The admin business page shows a Box timeline. Empty evidence says none has been shipped yet.
+
+The collector is `vps/scripts`. Existing boxes need a full client redeploy (`deploy-client`). `redeploy-voice-bridge.ts --all` and `update-all-vps.ts` do not install it. The Hostinger cron does not need a box redeploy. New provisions get the collector from `bootstrap.sh`.

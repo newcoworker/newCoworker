@@ -6,6 +6,7 @@ import {
   DEFAULT_SETTLEMENT_STUCK_SECONDS,
   ACTIVITY_BOX_TIMEOUT_MS,
   applyVmState,
+  attachLikelyCauses,
   computeStaleBridges,
   computeStuckSettlements,
   attachVmPowerToStaleBridges,
@@ -444,6 +445,19 @@ describe("formatAlertEmailBody", () => {
     expect(formatAlertEmailBody(payload).toLowerCase()).toContain("inbound calls");
   });
 
+  it("includes a likely cause when the cron loaded box evidence", () => {
+    const body = formatAlertEmailBody({
+      ...payload,
+      stale_bridges: [{ ...payload.stale_bridges[0], likely_cause: "The box rebooted." }]
+    });
+    expect(body).toContain("Likely cause: The box rebooted.");
+    const blank = formatAlertEmailBody({
+      ...payload,
+      stale_bridges: [{ ...payload.stale_bridges[0], likely_cause: "   " }]
+    });
+    expect(blank).not.toContain("Likely cause:");
+  });
+
   it("spells out a bridge that has never heartbeated", () => {
     const body = formatAlertEmailBody({
       ...payload,
@@ -772,6 +786,9 @@ describe("readable voice health email", () => {
     expect(body).toContain("Downtime: 14 min.");
     expect(body).toContain("Last silent heartbeat: Oct 16, 2026, 5:04 AM MST");
     expect(body).toContain("Recovered heartbeat:");
+    expect(
+      formatRecoveryEmail([{ ...one, likely_cause: "The box rebooted." }], "2026-10-16T12:18:00.000Z")
+    ).toContain("Likely cause: The box rebooted.");
     expect(body).toContain(`https://www.newcoworker.com/admin/${BA}`); // pragma: allowlist secret
     const fromAlert = {
       ...one,
@@ -780,6 +797,9 @@ describe("readable voice health email", () => {
       business_name: null,
       plan: null
     };
+    expect(
+      formatRecoveryEmail([{ ...fromAlert, likely_cause: "The box rebooted." }], "2026-10-16T12:18:00.000Z")
+    ).toContain("Likely cause: The box rebooted.");
     const several = formatRecoveryEmail(
       [
         fromAlert,
@@ -1677,10 +1697,33 @@ describe("voice health cron stays on the auto-recovery path", () => {
     expect(handler).toContain("loadBridgeActivityCounts");
     expect(handler).toContain("also_close");
     expect(handler).toContain("withShownBridgeActivity");
+    expect(handler).toContain("attachLikelyCauses");
+    expect(handler).toContain("vps_box_events");
     expect(handler).toContain("timeoutMs: ACTIVITY_BOX_TIMEOUT_MS");
     expect(handler).not.toContain("for (const bridge of mail.stale)");
     expect(handler).toContain("forward_to_e164");
     expect(handler).not.toContain("Voice bridge health:");
     expect(handler).not.toContain("voice_bridge_health_email_sent");
+  });
+});
+
+describe("attachLikelyCauses", () => {
+  it("reads each business once and stamps the line", async () => {
+    const readEvidence = vi.fn(async (businessId: string) =>
+      businessId === "a" ? [{ kind: "boot", body: "reboot" }] : []
+    );
+    const rows = await attachLikelyCauses(
+      [
+        { business_id: "a", name: "one" },
+        { business_id: "a", name: "two" },
+        { business_id: "b", name: "three" }
+      ],
+      readEvidence
+    );
+    expect(readEvidence).toHaveBeenCalledTimes(2);
+    expect(rows[0].likely_cause).toBe("The box rebooted.");
+    expect(rows[1].likely_cause).toBe(rows[0].likely_cause);
+    expect(rows[2].likely_cause).toBe("No box evidence has been shipped yet.");
+    expect(await attachLikelyCauses([], readEvidence)).toEqual([]);
   });
 });

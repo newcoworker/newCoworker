@@ -78,6 +78,14 @@ import { entitlementBillingMismatch } from "@/lib/billing/plan-change-copy";
 import { byosBoxId } from "@/lib/provisioning/byos";
 import { getActiveVpsSshKey } from "@/lib/db/vps-ssh-keys";
 import { getLatestVpsPostureReport } from "@/lib/db/vps-posture";
+import {
+  BOX_TIMELINE_SIGNAL_KINDS,
+  buildAdminTimeline,
+  listBoxEvents,
+  type BoxEventListClient,
+  type TimelineEntry
+} from "@/lib/vps/box-events";
+import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { peakLoadPerCore } from "@/lib/vps/host-metrics";
 import { listHostingerVpsCostsByVmId } from "@/lib/db/platform-costs";
 import { pickLiveBoxSnapshot, summarizeBoxTerm, boxSnapshotStale } from "@/lib/vps/box-term";
@@ -138,6 +146,39 @@ export default async function BusinessDetailPage({
     getLivePrioritySupportSubscription(businessId).catch(() => null)
   ]);
   const postureReport = await getLatestVpsPostureReport(businessId);
+  const timelineMarkers = [...recentSystemLogs, ...problemSystemLogs]
+    .filter((row) => row.event === "voice_bridge_stale" || row.event === "voice_bridge_recovered")
+    .map((row) => ({ at: row.created_at, label: row.event }));
+  let boxTimeline: TimelineEntry[] = [];
+  let boxTimelineCause = "No box evidence has been shipped yet.";
+  let boxTimelineError: string | null = null;
+  try {
+    const telemetryDb = (await createSupabaseServiceClient()) as unknown as BoxEventListClient;
+    const weekAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+    const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+    const [signal, metrics] = await Promise.all([
+      listBoxEvents(telemetryDb, businessId, weekAgo, {
+        limit: 80,
+        kinds: BOX_TIMELINE_SIGNAL_KINDS
+      }),
+      listBoxEvents(telemetryDb, businessId, twoHoursAgo, {
+        limit: 24,
+        kinds: ["host_metrics", "container_stats"]
+      })
+    ]);
+    const built = buildAdminTimeline(
+      [...signal, ...metrics].map((row) => ({
+        observedAt: row.observed_at,
+        kind: row.kind,
+        body: row.body
+      })),
+      timelineMarkers
+    );
+    boxTimeline = built.entries;
+    boxTimelineCause = built.likelyCause;
+  } catch (err) {
+    boxTimelineError = err instanceof Error ? err.message : "timeline unread";
+  }
   // When this box's paid period ends. Read from the daily Hostinger billing
   // snapshot rather than the live API: the admin page must not block on a
   // vendor call, and /admin/costs already keeps this table fresh. Best
@@ -1003,6 +1044,37 @@ export default async function BusinessDetailPage({
               businessName={business.name}
             />
           </div>
+        )}
+      </Card>
+
+      <Card>
+        <h2 className="text-xs font-semibold text-parchment/40 uppercase tracking-wider mb-2">
+          Box timeline
+        </h2>
+        <p className="text-parchment text-sm mb-3">{boxTimelineCause}</p>
+        <p className="text-parchment/40 text-xs mb-3">
+          Kept 30 days. Signal rows are the last 7 days. CPU, memory, disk, and network samples are the last 2 hours.
+          {boxTimelineError ? ` Read failed: ${boxTimelineError}` : ""}
+        </p>
+        {boxTimeline.length === 0 ? (
+          <p className="text-parchment/40 text-xs">No box evidence in this window.</p>
+        ) : (
+          <ul className="space-y-2 max-h-96 overflow-y-auto">
+            {boxTimeline.slice(0, 50).map((entry, index) => (
+              <li key={`${index}:${entry.kind}:${entry.at}`} className="text-xs">
+                <div className="flex items-center gap-2">
+                  <span className="font-mono text-parchment/70">{entry.kind}</span>
+                  <LocalTime iso={entry.at} className="text-parchment/40 font-mono" />
+                  {entry.nearOutage ? (
+                    <Badge variant="error">{entry.outageLabel ?? "outage"}</Badge>
+                  ) : null}
+                </div>
+                <pre className="mt-1 whitespace-pre-wrap text-parchment/80 font-mono">
+                  {entry.body.slice(0, 280)}
+                </pre>
+              </li>
+            ))}
+          </ul>
         )}
       </Card>
 

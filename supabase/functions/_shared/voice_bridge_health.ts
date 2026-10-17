@@ -1,4 +1,5 @@
 import { shouldSendAdminAlert } from "./admin_alert_email.ts";
+import { likelyOutageCause, type BoxEvidence } from "./box_outage_cause.ts";
 import { staleBridgeConditionPhrase, type VmPower } from "./hostinger_vm_state.ts";
 import {
   edgeReadMovedRowsOrNull,
@@ -6,6 +7,27 @@ import {
   type EdgeReadDeps,
   type EdgeResidencyMovedTable
 } from "./residency.ts";
+
+/**
+ * Stamp one likely-cause line onto each row. The same business is read once.
+ * An empty evidence list still produces a line, so the mail says we looked.
+ */
+export async function attachLikelyCauses<T extends { business_id: string }>(
+  rows: readonly T[],
+  readEvidence: (businessId: string) => Promise<readonly BoxEvidence[]>
+): Promise<Array<T & { likely_cause: string }>> {
+  const cache = new Map<string, string>();
+  const out: Array<T & { likely_cause: string }> = [];
+  for (const row of rows) {
+    let cause = cache.get(row.business_id);
+    if (cause === undefined) {
+      cause = likelyOutageCause(await readEvidence(row.business_id));
+      cache.set(row.business_id, cause);
+    }
+    out.push({ ...row, likely_cause: cause });
+  }
+  return out;
+}
 
 /**
  * Pure helpers for the `voice-bridge-health-alerts` Edge cron.
@@ -69,6 +91,8 @@ export type StaleBridge = {
   forward_to_e164?: string | null;
   /** Null when there is no heartbeat to measure from, or the counts were not loaded. */
   activity?: BridgeActivityCounts | null;
+  /** One line from shipped box evidence. Absent when the cron did not load it. */
+  likely_cause?: string | null;
 };
 
 /** A voice_settlements row that never got finalized. */
@@ -401,6 +425,7 @@ function formatStaleBlock(bridge: StaleBridge): string {
     vmPowerLine(bridge),
     inboundRouteLine(bridge),
     activityLine(bridge),
+    ...(bridge.likely_cause?.trim() ? [`Likely cause: ${bridge.likely_cause.trim()}`] : []),
     `Admin: ${adminBusinessUrl(bridge.business_id)}`,
     "Next step: Verify box, then Redeploy voice bridge."
   ].join("\n");
@@ -711,6 +736,8 @@ type PlannedRecovery = {
    * closes all of them. The mail names the business once.
    */
   also_close: string[];
+  /** One line from shipped box evidence. Absent when the cron did not load it. */
+  likely_cause?: string | null;
 };
 
 type PlannedOutageEmail = {
@@ -953,6 +980,7 @@ function formatRecoveryBlock(row: PlannedRecovery): string[] {
       `${who} voice bridge is heartbeating again.`,
       `Downtime: ${down} from the first alert (the bridge had not reported a heartbeat before that).`,
       `Recovered heartbeat: ${recovered}.`,
+      ...(row.likely_cause?.trim() ? [`Likely cause: ${row.likely_cause.trim()}`] : []),
       admin
     ];
   }
@@ -964,6 +992,7 @@ function formatRecoveryBlock(row: PlannedRecovery): string[] {
     `Downtime: ${down}.`,
     `Last silent heartbeat: ${silent}.`,
     `Recovered heartbeat: ${recovered}.`,
+    ...(row.likely_cause?.trim() ? [`Likely cause: ${row.likely_cause.trim()}`] : []),
     admin
   ];
 }

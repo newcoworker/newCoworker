@@ -650,4 +650,8 @@ fi
   { cat; echo "*/2 * * * * /opt/newcoworker/scripts/heartbeat.sh >> /var/log/heartbeat.log 2>&1"; } | \
   crontab -
 
+if [[ -f "$(dirname "$0")/ensure-box-telemetry.sh" ]]; then
+  bash "$(dirname "$0")/ensure-box-telemetry.sh" || log "WARN: box telemetry install failed"
+fi
+
 log "=== Bootstrap complete. Tier=${TIER}, VPS size=${VPS_SIZE}. Reboot recommended. ==="

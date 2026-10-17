@@ -1,0 +1,68 @@
+/**
+ * One line for a stale or recovered voice-bridge email, from the box
+ * evidence shipped to vps_box_events. The caller already limited the
+ * rows to the outage window. Order is most specific first: an OOM that
+ * also rebooted the box is an OOM, not "it rebooted".
+ */
+
+export type BoxEvidence = {
+  kind: string;
+  body: string;
+};
+
+function blob(events: readonly BoxEvidence[]): string {
+  return events.map((event) => `${event.kind}\n${event.body}`).join("\n").toLowerCase();
+}
+
+function hasKind(events: readonly BoxEvidence[], kind: string): BoxEvidence | undefined {
+  return events.find((event) => event.kind === kind && event.body.trim().length > 0);
+}
+
+function offsetMs(text: string): number | null {
+  const match = /offset_ms=(-?\d+)/.exec(text);
+  if (!match) return null;
+  return Number(match[1]);
+}
+
+export function likelyOutageCause(events: readonly BoxEvidence[]): string {
+  if (events.length === 0) return "No box evidence has been shipped yet.";
+  const text = blob(events);
+  if (/out of memory|oom-kill|oomkilled=true|killed process/.test(text)) {
+    return "The kernel OOM killer ran, or a container was OOM-killed.";
+  }
+  if (/kernel panic|hung_task|blocked for more than/.test(text)) {
+    return "The kernel logged a panic or a hung task.";
+  }
+  if (/no space left on device|disk full|use%=9[5-9]|use%=100/.test(text)) {
+    return "The disk was full or nearly full.";
+  }
+  if (/i\/o error|buffer i\/o error|smart_health=fail/.test(text)) {
+    return "The disk reported an I/O or SMART error.";
+  }
+  if (
+    hasKind(events, "shutdown") ||
+    (hasKind(events, "boot") && /\breboot(?:ed|ing)?\b|poweroff|shutting down/.test(text))
+  ) {
+    return "The box rebooted.";
+  }
+  const unit = hasKind(events, "unit_failure");
+  if (unit) return "A systemd unit was in the failed state.";
+  if (/restart_count_increased|exit_code=137|exitcode=137/.test(text)) {
+    return "The voice bridge container restarted.";
+  }
+  const drift = offsetMs(text);
+  if (/ntp_synchronized=no/.test(text) || (drift !== null && Math.abs(drift) > 5000)) {
+    return "The clock was not synced, or it had drifted.";
+  }
+  if (hasKind(events, "hostinger_actions") && /\b(restart|stop|start|reboot)\b/.test(text)) {
+    return "Hostinger recorded a VM power action in this window.";
+  }
+  const ssh = hasKind(events, "ssh_auth");
+  if (ssh && /failed=([1-9]\d*)/.test(ssh.body.toLowerCase())) {
+    return "SSH authentication failures were logged.";
+  }
+  if (hasKind(events, "heartbeat_error")) {
+    return "The box heartbeat could not reach the platform.";
+  }
+  return "No single cause stood out in the shipped evidence.";
+}

@@ -42,6 +42,8 @@ rm -f /swapfile /etc/tmpfiles.d/sshd-privsep.conf 2>/dev/null || true
 
 log "removing cron entries"
 crontab -r 2>/dev/null || true
+systemctl disable --now ncw-box-boot.service 2>/dev/null || true
+systemctl disable --now ncw-box-shutdown.service 2>/dev/null || true
 
 if command -v docker >/dev/null 2>&1; then
   log "tearing down containers, images, and volumes"

@@ -108,6 +108,7 @@ export const SWEEP_EXPECTATIONS: Record<
     schedule: "0 13 * * *",
     slowMs: LONG_RUN_SLOW_MS[300]
   },
+  "vps-box-history": { maxGapMinutes: 20, schedule: "*/5 * * * *" },
   "vps-contract-upgrade-sweep": {
     maxGapMinutes: 1500,
     schedule: "30 10 * * *",
