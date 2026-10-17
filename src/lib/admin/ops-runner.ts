@@ -66,7 +66,7 @@ export type OpsRunnerDeps = {
 export type OpsIo = {
   load: (id: string) => Promise<OpsJobRow | null>;
   claim: (id: string) => Promise<OpsJobRow | null>;
-  save: (job: OpsJobRow) => Promise<void>;
+  save: (job: OpsJobRow) => Promise<boolean>;
   kick: (id: string) => Promise<void>;
   deps: OpsRunnerDeps;
 };
@@ -283,8 +283,10 @@ export async function runAdminOpsInvocation(
   const claimed = await io.claim(jobId);
   if (!claimed) return "busy";
   const outcome = await executeClaimedStep(claimed, io.deps);
-  await io.save(outcome.job);
-  if (!outcome.kickNext) return "done";
+  const saved = await io.save(outcome.job);
+  // False means a cancel (or another terminal write) won the row. Do not
+  // kick the next box: that invocation would otherwise keep going.
+  if (!outcome.kickNext || !saved) return "done";
   await io.kick(outcome.job.id);
   return "kicked";
 }

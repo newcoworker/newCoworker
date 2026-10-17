@@ -270,7 +270,7 @@ type OpsJobProgress = {
   finished_at: string | null;
 };
 
-export async function saveAdminOpsJob(job: OpsJobRow, client?: SupabaseClient): Promise<void> {
+export async function saveAdminOpsJob(job: OpsJobRow, client?: SupabaseClient): Promise<boolean> {
   const db = client ?? (await createSupabaseServiceClient());
   const patch: OpsJobProgress & { updated_at: string } = {
     status: job.status,
@@ -283,8 +283,17 @@ export async function saveAdminOpsJob(job: OpsJobRow, client?: SupabaseClient): 
     finished_at: job.finished_at,
     updated_at: new Date().toISOString()
   };
-  const { error } = await db.from("admin_ops_jobs").update(patch).eq("id", job.id);
+  // A cancel during a long step sets status to cancelled. This update must
+  // not put the row back to running, or the worker would continue the fleet.
+  const { data, error } = await db
+    .from("admin_ops_jobs")
+    .update(patch)
+    .eq("id", job.id)
+    .in("status", ["queued", "running"])
+    .select("id")
+    .maybeSingle();
   if (error) throw new Error(`saveAdminOpsJob: ${error.message}`);
+  return data !== null;
 }
 
 export async function cancelAdminOpsJob(id: string, now: Date, client?: SupabaseClient): Promise<OpsJobRow | null> {

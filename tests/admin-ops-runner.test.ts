@@ -81,6 +81,7 @@ async function runStep(row: OpsJobRow, d: OpsRunnerDeps): Promise<{ job: OpsJobR
     claim: async () => row,
     save: async (job) => {
       saved = job;
+      return true;
     },
     kick: async () => undefined,
     deps: d
@@ -367,7 +368,7 @@ describe("runAdminOpsInvocation", () => {
     return {
       load: vi.fn(async () => existing),
       claim: vi.fn(async () => claimed),
-      save: vi.fn(async () => undefined),
+      save: vi.fn(async () => true),
       kick: vi.fn(async () => undefined),
       deps: deps()
     };
@@ -394,5 +395,13 @@ describe("runAdminOpsInvocation", () => {
     const more = io(job({ kind: "box_verify", step_total: 2 }));
     expect(await runAdminOpsInvocation("id", more)).toBe("kicked");
     expect(more.kick).toHaveBeenCalledWith(job().id);
+  });
+
+  it("does not kick the next box when a cancel won the row", async () => {
+    const more = io(job({ kind: "box_verify", step_total: 2 }));
+    more.save.mockResolvedValue(false);
+    expect(await runAdminOpsInvocation("id", more)).toBe("done");
+    expect(more.save).toHaveBeenCalled();
+    expect(more.kick).not.toHaveBeenCalled();
   });
 });

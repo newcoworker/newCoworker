@@ -246,6 +246,7 @@ describe("admin ops job rows", () => {
     qb.update.mockImplementation(() => qb);
     qb.eq.mockImplementation(() => Promise.resolve({ error: null }));
     await markAdminOpsInflight(raw.id, 1);
+
     const stored: OpsJobRow = {
       id: raw.id,
       kind: "box_verify",
@@ -268,11 +269,16 @@ describe("admin ops job rows", () => {
       started_at: null,
       finished_at: null
     };
-    await saveAdminOpsJob(stored);
+    qb.eq.mockImplementation(() => qb);
+    qb.maybeSingle.mockResolvedValueOnce({ data: { id: raw.id }, error: null });
+    await expect(saveAdminOpsJob(stored)).resolves.toBe(true);
+    expect(qb.in).toHaveBeenCalledWith("status", ["queued", "running"]);
 
-    qb.eq.mockImplementationOnce(() => Promise.resolve({ error: { message: "save" } }));
+    qb.maybeSingle.mockResolvedValueOnce({ data: null, error: null });
+    await expect(saveAdminOpsJob(stored)).resolves.toBe(false);
+
+    qb.maybeSingle.mockResolvedValueOnce({ data: null, error: { message: "save" } });
     await expect(saveAdminOpsJob(stored)).rejects.toThrow(/save/);
-
     qb.eq.mockImplementation(() => qb);
     qb.maybeSingle.mockResolvedValueOnce({ data: null, error: { message: "cancel" } });
     await expect(cancelAdminOpsJob(raw.id, new Date())).rejects.toThrow(/cancel/);
