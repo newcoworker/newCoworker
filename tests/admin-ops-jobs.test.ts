@@ -12,7 +12,10 @@ import {
   insertAdminOpsJob,
   listAdminOpsJobs,
   listOpenSwapJobs,
+  listRunningAdminOpsJobs,
   markAdminOpsInflight,
+  markAdminOpsStallAlerted,
+  recordAdminOpsStallKick,
   saveAdminOpsJob,
   toPublicOpsJob,
   type OpsJobRow
@@ -276,6 +279,9 @@ describe("admin ops job rows", () => {
     await expect(saveAdminOpsJob(stored)).resolves.toBe(true);
     expect(qb.in).toHaveBeenCalledWith("status", ["queued", "running"]);
     expect(qb.update).toHaveBeenCalledWith(expect.objectContaining({ params: stored.params }));
+    const savePatch = qb.update.mock.calls.map((call) => call[0]).find((patch) => patch && "log" in patch);
+    expect(savePatch).not.toHaveProperty("stall_kicks");
+    expect(savePatch).not.toHaveProperty("stall_alerted_at");
 
     qb.maybeSingle.mockResolvedValueOnce({ data: null, error: null });
     await expect(saveAdminOpsJob(stored)).resolves.toBe(false);
@@ -309,5 +315,138 @@ describe("admin ops job rows", () => {
     explicit.in.mockResolvedValueOnce({ data: [], error: null });
     await expect(listOpenSwapJobs({ from: () => explicit } as never)).resolves.toEqual([]);
     expect(qb.in).toHaveBeenCalledWith("status", ["queued", "running", "pending"]);
+  });
+});
+
+describe("admin ops stall rows", () => {
+  const now = new Date("2026-10-17T12:00:00.000Z");
+  const seen = "2026-10-17T11:50:00.000Z";
+
+  beforeEach(() => {
+    defaultClient.mockReset();
+  });
+
+  it("lists running jobs, drops a bad row, and fills defaults", async () => {
+    const qb = chain();
+    defaultClient.mockReturnValue({ from: () => qb });
+    qb.limit.mockImplementationOnce(() =>
+      Promise.resolve({ data: null, error: { message: "list-stall" } })
+    );
+    await expect(listRunningAdminOpsJobs()).rejects.toThrow(/list-stall/);
+
+    qb.limit.mockImplementationOnce(() => Promise.resolve({ data: null, error: null }));
+    await expect(listRunningAdminOpsJobs()).resolves.toEqual([]);
+
+    qb.limit.mockImplementationOnce(() =>
+      Promise.resolve({
+        data: [
+          { id: 1 },
+          { id: "33333333-3333-4333-8333-333333333333" },
+          {
+            id: raw.id,
+            kind: "redeploy_deploy_client",
+            step_index: 4,
+            step_total: 6,
+            stall_kicks: 2,
+            stall_alerted_at: "2026-10-17T11:00:00.000Z",
+            business_id: raw.business_id,
+            updated_at: seen,
+            lease_until: "2026-10-17T11:40:00.000Z",
+            status: "running"
+          }
+        ],
+        error: null
+      })
+    );
+    const rows = await listRunningAdminOpsJobs();
+    expect(rows).toEqual([
+      {
+        id: "33333333-3333-4333-8333-333333333333",
+        kind: "",
+        stepIndex: 0,
+        stepTotal: 0,
+        stallKicks: 0,
+        stallAlertedAt: null,
+        businessId: null,
+        updatedAt: "",
+        leaseUntil: null,
+        status: ""
+      },
+      {
+        id: raw.id,
+        kind: "redeploy_deploy_client",
+        stepIndex: 4,
+        stepTotal: 6,
+        stallKicks: 2,
+        stallAlertedAt: "2026-10-17T11:00:00.000Z",
+        businessId: raw.business_id,
+        updatedAt: seen,
+        leaseUntil: "2026-10-17T11:40:00.000Z",
+        status: "running"
+      }
+    ]);
+    expect(qb.eq).toHaveBeenCalledWith("status", "running");
+    expect(qb.order).toHaveBeenCalledWith("updated_at", { ascending: true });
+    expect(qb.limit).toHaveBeenCalledWith(100);
+    expect(qb.select).toHaveBeenCalledWith(
+      "id, kind, step_index, step_total, stall_kicks, stall_alerted_at, business_id, updated_at, lease_until, status"
+    );
+
+    const explicit = chain();
+    explicit.limit.mockImplementationOnce(() => Promise.resolve({ data: [], error: null }));
+    await expect(listRunningAdminOpsJobs({ from: () => explicit } as never)).resolves.toEqual([]);
+  });
+
+  it("records a stall kick only when the stalled snapshot is still the row", async () => {
+    const qb = chain();
+    defaultClient.mockReturnValue({ from: () => qb });
+    qb.maybeSingle.mockResolvedValueOnce({ data: null, error: { message: "record" } });
+    await expect(recordAdminOpsStallKick(raw.id, 3, seen, now)).rejects.toThrow(/record/);
+    expect(qb.update).toHaveBeenCalledWith({
+      stall_kicks: 4,
+      updated_at: now.toISOString()
+    });
+    expect(qb.eq).toHaveBeenCalledWith("id", raw.id);
+    expect(qb.eq).toHaveBeenCalledWith("status", "running");
+    expect(qb.eq).toHaveBeenCalledWith("stall_kicks", 3);
+    expect(qb.eq).toHaveBeenCalledWith("updated_at", seen);
+    expect(qb.or).toHaveBeenCalledWith(
+      'lease_until.is.null,lease_until.lt."2026-10-17T12:00:00.000Z"'
+    );
+    expect(qb.select).toHaveBeenCalledWith("stall_kicks");
+
+    qb.maybeSingle.mockResolvedValueOnce({ data: null, error: null });
+    await expect(recordAdminOpsStallKick(raw.id, 3, seen, now)).resolves.toBeNull();
+
+    qb.maybeSingle.mockResolvedValueOnce({ data: { stall_kicks: "4" }, error: null });
+    await expect(recordAdminOpsStallKick(raw.id, 3, seen, now)).resolves.toBeNull();
+
+    qb.maybeSingle.mockResolvedValueOnce({ data: { stall_kicks: 4 }, error: null });
+    await expect(recordAdminOpsStallKick(raw.id, 3, seen, now)).resolves.toBe(4);
+
+    const explicit = chain();
+    explicit.maybeSingle.mockResolvedValueOnce({ data: { stall_kicks: 1 }, error: null });
+    await expect(
+      recordAdminOpsStallKick(raw.id, 0, seen, now, { from: () => explicit } as never)
+    ).resolves.toBe(1);
+  });
+
+  it("stamps the stall alert once and surfaces a write error", async () => {
+    const qb = chain();
+    defaultClient.mockReturnValue({ from: () => qb });
+    qb.is.mockImplementationOnce(() => Promise.resolve({ error: { message: "mark" } }));
+    await expect(markAdminOpsStallAlerted(raw.id, now.toISOString())).rejects.toThrow(/mark/);
+    expect(qb.update).toHaveBeenCalledWith({ stall_alerted_at: now.toISOString() });
+    expect(qb.eq).toHaveBeenCalledWith("id", raw.id);
+    expect(qb.is).toHaveBeenCalledWith("stall_alerted_at", null);
+
+    qb.is.mockImplementationOnce(() => Promise.resolve({ error: null }));
+    await expect(markAdminOpsStallAlerted(raw.id, now.toISOString())).resolves.toBeUndefined();
+
+    const explicit = chain();
+    explicit.is.mockImplementationOnce(() => Promise.resolve({ error: null }));
+    await expect(
+      markAdminOpsStallAlerted(raw.id, now.toISOString(), { from: () => explicit } as never)
+    ).resolves.toBeUndefined();
   });
 });
