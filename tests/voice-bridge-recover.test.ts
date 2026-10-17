@@ -1200,16 +1200,33 @@ describe("host reporting gate", () => {
 
   it("waits 12 minutes after a reporting gap, then allows action", () => {
     const back = iso(NOW - 10 * 60 * 1000);
-    const before = iso(NOW - 30 * 60 * 1000);
+    const before = iso(NOW - 10 * 60 * 1000 - HOST_REPORT_SILENCE_MS - 1);
     expect(hostReportGate([fresh, back, before], NOW)).toBe("host_grace");
     // Newest sample is fresh. The cluster reaches back exactly 12 minutes,
-    // with no gap larger than 5 minutes, then an older sample across a gap.
+    // with no gap larger than the silence threshold, then an older sample.
     const newest = iso(NOW - 2 * 60 * 1000);
     const mid = iso(NOW - 7 * 60 * 1000);
     const start = iso(NOW - HOST_RETURN_GRACE_MS);
-    const older = iso(NOW - HOST_RETURN_GRACE_MS - 6 * 60 * 1000);
+    const older = iso(NOW - HOST_RETURN_GRACE_MS - HOST_REPORT_SILENCE_MS - 1);
     expect(hostReportGate([newest, mid, start, older], NOW)).toBe("ok");
+    const younger = iso(NOW - HOST_RETURN_GRACE_MS + 1000);
+    expect(hostReportGate([younger, older], NOW)).toBe("host_grace");
     expect(hostReportGate([fresh, iso(NOW - 2 * 60 * 1000)], NOW)).toBe("ok");
+  });
+
+  it("treats a quiet 15 minute snapshot cadence as still reporting", () => {
+    const script = readFileSync(join(__dirname, "../vps/scripts/box-telemetry.sh"), "utf8");
+    const match = script.match(/SNAPSHOT_INTERVAL=(\d+)/);
+    expect(match).not.toBeNull();
+    const intervalMs = Number(match?.[1]) * 1000;
+    expect(HOST_REPORT_SILENCE_MS).toBeGreaterThan(intervalMs);
+    const quiet = [0, 1, 2].map((n) => iso(NOW - 60 * 1000 - n * intervalMs));
+    expect(hostReportGate(quiet, NOW)).toBe("ok");
+    const returned = [
+      iso(NOW - 60 * 1000),
+      iso(NOW - 60 * 1000 - HOST_REPORT_SILENCE_MS - 1)
+    ];
+    expect(hostReportGate(returned, NOW)).toBe("host_grace");
   });
 
   it("does not restart a running box that is dark or just came back, and still starts a stopped one", () => {
@@ -1223,7 +1240,7 @@ describe("host reporting gate", () => {
     expect(planBridgeRecovery({ ...base, hostMetricsAts: [] })).toBe("host_dark");
     expect(planBridgeRecovery({ ...base, vmState: null, hostMetricsAts: [] })).toBe("host_dark");
     const back = iso(NOW - 2 * 60 * 1000);
-    const before = iso(NOW - 20 * 60 * 1000);
+    const before = iso(NOW - 2 * 60 * 1000 - HOST_REPORT_SILENCE_MS - 1);
     expect(planBridgeRecovery({ ...base, hostMetricsAts: [back, before] })).toBe("host_grace");
     expect(planBridgeRecovery({ ...base, vmState: "stopped", hostMetricsAts: [] })).toBe("start_vm");
     expect(planBridgeRecovery({ ...base, hostMetricsAts: [fresh] })).toBe("restart_bridge");

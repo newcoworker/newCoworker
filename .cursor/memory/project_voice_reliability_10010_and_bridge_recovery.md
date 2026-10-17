@@ -50,11 +50,13 @@ read now records a short reason (`missing_token`, `http_404`,
 detail `state` that still says running.
 
 Do not `restart_vm` when the box has stopped reporting. No `host_metrics`
-row, an unparseable time, or silence longer than 5 minutes is `host_dark`
-(lookback 40 minutes). A gap longer than 5 minutes, then a contiguous
-cluster younger than 12 minutes, is `host_grace`: wait. Exactly 5 minutes
-of silence is still ok, and a cluster that has been back for exactly 12
-minutes is ok. A Hostinger `stopped` VM is still started even when it is
+row, an unparseable time, or silence longer than 20 minutes is `host_dark`
+(lookback 3 hours). Twenty minutes is past the 15 minute snapshot interval,
+so a quiet box is not dark, and a normal 15 minute gap is not a return.
+A gap longer than 20 minutes, then a contiguous cluster younger than 12
+minutes, is `host_grace`: wait. Exactly 20 minutes of silence is still ok,
+and a cluster that has been back for exactly 12 minutes is ok. A Hostinger
+`stopped` VM is still started even when it is
 dark. Those two gates return before the attempt is claimed, so they do not
 email. A Hostinger HTTP 403 is `hostinger_busy`: the email says deferred,
 the claim is updated to `cap: "no"` so it does not burn the daily cap, and

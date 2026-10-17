@@ -18,8 +18,10 @@
  * that tenant's inbound calls are forwarded, or sent to voicemail when no
  * forward number is set. After two consecutive stale checks the cron may
  * restart the bridge over SSH, or start or restart a stopped or unreadable
- * VM. It does not restart a VM that has stopped reporting host metrics, and
- * it waits 12 minutes after a box comes back. A Hostinger 403 is deferred,
+ * VM. It does not restart a VM that has stopped reporting host metrics
+ * (no row for 20 minutes, past the 15 minute snapshot), and it waits 12
+ * minutes after a box comes back. A normal 15 minute gap is not a return.
+ * A Hostinger 403 is deferred,
  * not a failure, and a bridge restart that returns HTTP 502 is not a
  * successful VM restart. Hostinger maintenance is not a power action: that
  * state is handed to the maintenance failover sweep, which is the only path

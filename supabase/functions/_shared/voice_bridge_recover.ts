@@ -21,10 +21,13 @@ import {
  *     then POST /restart, then POST /start. The Edge cron often has no
  *     Hostinger token, so "unknown" used to skip every outage. A hung
  *     or stopped box stays on this path. It does not fail over.
- *   - host metrics missing, or silent for more than 5 minutes, and the VM
+ *   - host metrics missing, or silent for more than 20 minutes, and the VM
  *     is not Hostinger-stopped: do not restart. The outage is the host.
- *   - a reporting gap, then samples younger than 12 minutes: wait. The
- *     box just came back, and docker may still be starting the bridge.
+ *     Twenty minutes is past the collector's 15 minute snapshot, so a quiet
+ *     healthy box is not dark.
+ *   - a gap longer than that 20 minutes, then samples younger than 12
+ *     minutes: wait. The box just came back, and docker may still be
+ *     starting the bridge. A normal 15 minute gap is not a return.
  *
  * A 30 minute cooldown and a cap of 3 attempts per 24 hours stop a loop.
  * A Hostinger 403 is busy: the email says deferred, the cooldown row
@@ -45,12 +48,20 @@ export const RECOVERY_CONSECUTIVE_GAP_MS = 12 * 60 * 1000;
 export const RECOVERY_COOLDOWN_MS = 30 * 60 * 1000;
 export const RECOVERY_MAX_ATTEMPTS = 3;
 export const RECOVERY_ATTEMPT_WINDOW_MS = 24 * 60 * 60 * 1000;
-/** No host_metrics row newer than this means the box itself stopped reporting. */
-export const HOST_REPORT_SILENCE_MS = 5 * 60 * 1000;
+/**
+ * No host_metrics row newer than this means the box itself stopped reporting.
+ * Must stay above the collector snapshot interval (15 minutes in
+ * box-telemetry.sh). A quiet box can go that long with no new row.
+ */
+export const HOST_REPORT_SILENCE_MS = 20 * 60 * 1000;
 /** After a reporting gap, wait before touching the VM again. */
 export const HOST_RETURN_GRACE_MS = 12 * 60 * 1000;
-/** How far back the health cron reads host_metrics to see the gap. */
-export const HOST_REPORT_LOOKBACK_MS = 40 * 60 * 1000;
+/**
+ * How far back the health cron reads host_metrics to see the gap. Long
+ * enough that the sample from before a real outage is still in the window
+ * when snapshots are 15 minutes apart. The query still caps at 40 rows.
+ */
+export const HOST_REPORT_LOOKBACK_MS = 3 * 60 * 60 * 1000;
 
 export const VOICE_BRIDGE_AUTO_RECOVER_EVENT = "voice_bridge_auto_recover";
 
@@ -98,11 +109,13 @@ export function staleCheckStreak(
 /**
  * Whether host telemetry says we may touch a box that is not Hostinger-stopped.
  *
- * Empty or silent for more than 5 minutes: the outage is the host (or the
- * path off it), not a bridge process. A gap, then a fresh sample younger
- * than 12 minutes: the box just came back, so wait out docker's own restart
- * before acting again. No gap in the loaded window means it has been
- * reporting, and a stopped VM is not gated here.
+ * Empty or silent for more than 20 minutes: the outage is the host (or the
+ * path off it), not a bridge process. The same 20 minutes is the gap that
+ * counts as a return. A 15 minute snapshot spacing is normal and is not a
+ * gap. A real gap, then a fresh sample younger than 12 minutes: the box
+ * just came back, so wait out docker's own restart before acting again.
+ * No gap in the loaded window means it has been reporting, and a stopped
+ * VM is not gated here.
  */
 export function hostReportGate(
   metricsAts: readonly string[],
