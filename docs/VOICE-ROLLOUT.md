@@ -176,10 +176,13 @@ every other alert path does (`ADMIN_ALERT_EMAIL` > `ADMIN_EMAIL` >
 `CONTACT_EMAIL`, sent via Resend). Those are already configured, so this
 needs no setup.
 
-The email is throttled to one per `VOICE_HEALTH_ALERT_THROTTLE_MINUTES`
-(default 60), because the sweep re-detects the same stale bridge every 5
-minutes and an unthrottled version would send twelve mails an hour until
-someone muted it.
+The email is one message per outage. The same silent heartbeat does not
+mail again until `VOICE_HEALTH_ALERT_THROTTLE_MINUTES` (default 60), which
+is a reminder interval, not a fleet-wide mute. A different tenant, or the
+same tenant with a newer heartbeat, mails immediately. When the heartbeat
+returns, one recovered mail names the downtime. The subject names the
+business when only one bridge is silent (`BA Fitness voice bridge silent
+9 min`) and the count when several are (`3 voice bridges silent`).
 
 `ALERT_WEBHOOK_URL` additionally POSTs a Slack-compatible alert per run, and
 is optional. It has never been set in this project: until 2026-08 it was the
