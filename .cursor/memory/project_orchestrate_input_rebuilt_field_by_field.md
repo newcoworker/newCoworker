@@ -37,6 +37,14 @@ mocked `orchestrateProvisioning`, stays green. The proof is the poll's
 failure reason (`did not finish within 600000ms` when 12 minutes are already
 spent). The field is now listed on the `runOrchestrator` object.
 
+`adoptVmId` (admin term-renewal retry of an already-paid box) hit the same
+rebuild. It is listed on the `runOrchestrator` object and closed over in
+`migrateTenantToFreshBox`. Signup, the watchdog, migrate-size, and change-plan
+omit it on purpose: only the retry knows which VM was already paid for. A
+test that calls `orchestrateProvisioning({ adoptVmId })` and asserts
+`claimSpecific` must stay, because a mock of `orchestrateProvisioning` only
+proves the caller passed the field.
+
 **Why it stays this way:** the wrappers deliberately override fields
 (`migrate-size` substitutes `targetSize` for `vpsSize`), so a blanket spread
 is not a safe mechanical fix.

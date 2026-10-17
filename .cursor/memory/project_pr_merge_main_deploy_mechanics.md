@@ -232,7 +232,7 @@ blip"; it states how many attempts failed and whether the causes matched.
 conclusion first, since it may already be green from a later attempt. The email
 is accurate about the moment it fired and goes stale the instant anyone
 re-runs. If you need to compare attempts by hand, use
-`gh api repos/brianlane/newCoworker/actions/runs/<id>/attempts/<n>/jobs`; note
+`gh api repos/newcoworker/newCoworker/actions/runs/<id>/attempts/<n>/jobs`; note # pragma: allowlist secret
 that job name, step name, and the `##[error]` marker are all IDENTICAL for
 unrelated failures, so only the lines leading up to the error tell them apart.
 
@@ -308,7 +308,7 @@ returned `SUCCESS` within a minute. Same on PR #1245.
 directly rather than trusting the check text.
 
 ```bash
-gh api graphql -f query='{repository(owner:"brianlane",name:"newCoworker"){pullRequest(number:PR){reviewThreads(first:30){nodes{isResolved}}}}}' --jq '[.data.repository.pullRequest.reviewThreads.nodes[]|select(.isResolved==false)]|length'
+gh api graphql -f query='{repository(owner:"newcoworker",name:"newCoworker"){pullRequest(number:PR){reviewThreads(first:30){nodes{isResolved}}}}}' --jq '[.data.repository.pullRequest.reviewThreads.nodes[]|select(.isResolved==false)]|length' # pragma: allowlist secret
 ```
 
 Zero unresolved plus a lingering NEUTRAL means stale, so re-trigger straight
@@ -336,8 +336,7 @@ head commit too, so it is repo-wide and not caused by a particular branch.
 
 ```bash
 SHA=$(gh pr view <n> --json headRefOid -q .headRefOid)
-gh api "repos/brianlane/newCoworker/commits/$SHA/check-runs" \
- -q '[.check_runs[]|select(.name|test("GitGuardian"))|.conclusion]|join(",")'
+gh api "repos/newcoworker/newCoworker/commits/$SHA/check-runs" -q '[.check_runs[]|select(.name|test("GitGuardian"))|.conclusion]|join(",")' # pragma: allowlist secret
 ```
 
 Empty output = never ran. It is a check-run, not a legacy commit status, so

@@ -86,7 +86,8 @@ const ready = {
   fromSize: "kvm2" as const,
   hostingerTerm: "2y" as const,
   servingVmId: 1800985,
-  billingSubscriptionId: "hbs-old"
+  billingSubscriptionId: "hbs-old",
+  adoptVmId: null
 };
 
 describe("POST /api/admin/vps/:businessId/retry-term-renewal", () => {

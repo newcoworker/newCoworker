@@ -598,6 +598,12 @@ export async function retryStalledProvisioningJob(
     }
   }
 
+  // Early term_renewal and migrate_size failures fall through to a full
+  // orchestrate. adoptVmId is not stored on the job row, so this replay
+  // cannot name the paid box. acquireVps still refuses the purchase when
+  // an available row carries the reconciler's fail-but-charge note for this
+  // business, and when two assigned rows already exist. A box already
+  // returned to the pool does not count. It does not buy a second box.
   try {
     await runProvisioningJob(
       {

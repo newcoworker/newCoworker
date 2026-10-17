@@ -99,9 +99,47 @@ term-renewal migration". It POSTs
 `/api/admin/vps/<businessId>/retry-term-renewal` (requireAdmin, 202, `after()`).
 
 The cooldown is bypassed only when that tenant's latest `provisioning_jobs`
-row is purpose `term_renewal` and status `failed`, and `vps_inventory` has no
-newer box for them (a second row acquired at or after the failed enqueue, or
-a different box inside the 168h window, including a pooled orphan whose notes
-name the business). Anything else refuses. The purchase is
-`migrateTenantToFreshBox`. A second payment failure leaves the old box
-running and renewing. Do not read a later green sweep as this repair.
+row is purpose `term_renewal` and status `failed`. One non-serving box
+already tied to that attempt is adopted, not refused: a row acquired at or
+after the failed enqueue, or a different box inside the 168h window,
+including a notes-only orphan whose notes name the business. `adoptVmId` is
+closed over into `orchestrateProvisioning` (the input is rebuilt field by
+field, and it is not a job-row column). Adopt runs before the two-assigned-row
+purchase refusal, with `retireOnFailure: false`, so a failed adopt leaves the
+paid box in inventory and does not buy another. Zero such boxes still
+purchases. The serving VM, a row with no usable `acquired_at`, and more than
+one stranded box all refuse. The migration is `migrateTenantToFreshBox`. A
+payment failure leaves the old box running and renewing. Do not read a later
+green sweep as this repair.
+
+## Private repo clone (2026-10-17, BA Fitness vm 2071799)
+
+Fresh-box bootstrap (`buildDefaultPostInstallScript`) used to clone the
+private platform repo over HTTPS on the tenant VM. An anonymous `git clone`
+prompts for a username, and with no TTY the prompt dies as
+`could not read Username for 'https://github.com': No such device or address`
+after the VPS is already paid for. KYP's 2026-09-29 term renewal cloned the
+previous URL, before #1940 (2026-10-01) retargeted the checkout. Existing-box
+redeploys no longer git-fetch on the box.
+
+The credential stays on the server. `fetchPrivateRepoTarball` reads a
+dedicated read token, else `GITHUB_DIGEST_TOKEN`, and downloads the tarball
+before any purchase or adopt. The orchestrator pipes those bytes over SSH
+stdin and deletes the one-shot bootstrap script after bash. The script stored
+in Hostinger and written under /tmp contains no token. An explicit `repoUrl`
+stays an anonymous clone. A missing token throws before a box is bought.
+
+The SSH command writes that stdin to a temp file before
+`cloud-init status --wait`. The wait is grouped (`{ ... || true; }`) so a
+failed `cat` is not swallowed. Failover purchase and adopt use the same
+download-then-bootstrap order. When a post-install script is attached, the
+SSH pass waits for Hostinger's own runner first, because cloud-init cannot
+see it. A bootstrap failure after the inventory write does not record the
+VM again: that second upsert would store a null billing subscription id.
+A temp redeploy bootstraps only when
+`/post_install.log` has no `post_install complete` line. The home box is not
+bootstrapped. A watchdog replay of an early term_renewal has no `adoptVmId`.
+`acquireVps` refuses another purchase only when an available row carries
+the reconciler's fail-but-charge note for that business. A box already
+returned to the pool (upgrade, migrate, cancel) also names the business and
+must not block the next term purchase.

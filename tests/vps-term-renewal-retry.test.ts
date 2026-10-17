@@ -232,7 +232,8 @@ describe("term-renewal retry", () => {
       fromSize: "kvm2",
       hostingerTerm: "2y",
       servingVmId: 1800985,
-      billingSubscriptionId: "hbs-old"
+      billingSubscriptionId: "hbs-old",
+      adoptVmId: null
     });
 
     const result = await retryFailedTermRenewal(
@@ -259,6 +260,7 @@ describe("term-renewal retry", () => {
         businessId: BIZ,
         hostingerTerm: "2y",
         skipPoolAdopt: true,
+        adoptVmId: null,
         deployBudgetStartedAtMs: 1_700_000_000_000
       })
     );
@@ -383,7 +385,7 @@ describe("term-renewal retry", () => {
     }
   );
 
-  it("refuses when a different box was bought inside the purchase cooldown", async () => {
+  it("adopts the one non-serving box bought inside the purchase cooldown", async () => {
     const { deps } = makeDeps({
       listInventoryForBusiness: vi.fn(async () => [
         box(),
@@ -396,20 +398,26 @@ describe("term-renewal retry", () => {
       ])
     });
     const assessment = await assessTermRenewalRetry(BIZ, deps, { now: NOW });
-    expect(assessment.ok).toBe(false);
-    if (!assessment.ok) {
-      expect(assessment.detail).toContain("purchase cooldown");
-      expect(assessment.detail).toContain("vm 999");
-      expect(assessment.businessName).toBe("BA Fitness");
-    }
+    expect(assessment).toMatchObject({ ok: true, adoptVmId: 999, businessName: "BA Fitness" });
     const result = await retryFailedTermRenewal(
       { businessId: BIZ, requestedBy: "admin@example.com", now: NOW },
       deps
     );
-    expect(result.ok).toBe(false);
-    expectNoPurchase(deps);
+    expect(result.ok).toBe(true);
+    expect(deps.orchestrateProvisioning).toHaveBeenCalledWith(
+      expect.objectContaining({ businessId: BIZ, adoptVmId: 999, skipPoolAdopt: true })
+    );
     expect(deps.sendOpsEmail).toHaveBeenCalledWith(
-      expect.objectContaining({ businessName: "BA Fitness", phase: "failed" })
+      expect.objectContaining({
+        phase: "started",
+        businessName: "BA Fitness",
+        detail: expect.stringContaining("Adopting already-paid vm 999")
+      })
+    );
+    expect(deps.sendOpsEmail).toHaveBeenCalledWith(
+      expect.objectContaining({
+        detail: expect.stringContaining("No new box is purchased")
+      })
     );
     expectOnlyTenant(deps, BIZ);
   });
@@ -432,12 +440,12 @@ describe("term-renewal retry", () => {
     );
     expect(result.ok).toBe(true);
     expect(deps.orchestrateProvisioning).toHaveBeenCalledWith(
-      expect.objectContaining({ businessId: BIZ })
+      expect.objectContaining({ businessId: BIZ, adoptVmId: null })
     );
     expectOnlyTenant(deps, BIZ);
   });
 
-  it("refuses when a box was acquired at or after the failed enqueue", async () => {
+  it("adopts a box acquired at or after the failed enqueue", async () => {
     const { deps } = makeDeps({
       listInventoryForBusiness: vi.fn(async () => [
         box(),
@@ -445,8 +453,33 @@ describe("term-renewal retry", () => {
       ])
     });
     const assessment = await assessTermRenewalRetry(BIZ, deps, { now: NOW });
+    expect(assessment).toMatchObject({ ok: true, adoptVmId: 999 });
+    const result = await retryFailedTermRenewal(
+      { businessId: BIZ, requestedBy: "admin@example.com", now: NOW },
+      deps
+    );
+    expect(result.ok).toBe(true);
+    expect(deps.orchestrateProvisioning).toHaveBeenCalledWith(
+      expect.objectContaining({ adoptVmId: 999, skipPoolAdopt: true })
+    );
+    expectOnlyTenant(deps, BIZ);
+  });
+
+  it("refuses when more than one paid box is tied to the business", async () => {
+    const { deps } = makeDeps({
+      listInventoryForBusiness: vi.fn(async () => [
+        box(),
+        box({ vm_id: 999, acquired_at: AFTER_ENQUEUE, assigned_business_id: BIZ }),
+        box({ vm_id: 1000, acquired_at: BEFORE_ENQUEUE, assigned_business_id: BIZ })
+      ])
+    });
+    const assessment = await assessTermRenewalRetry(BIZ, deps, { now: NOW });
     expect(assessment.ok).toBe(false);
-    if (!assessment.ok) expect(assessment.detail).toContain("at or after");
+    if (!assessment.ok) {
+      expect(assessment.detail).toContain("vm 999, 1000");
+      expect(assessment.detail).toContain("not choosing one");
+      expect(assessment.businessName).toBe("BA Fitness");
+    }
     const result = await retryFailedTermRenewal(
       { businessId: BIZ, requestedBy: "admin@example.com", now: NOW },
       deps
@@ -464,7 +497,7 @@ describe("term-renewal retry", () => {
     if (!assessment.ok) expect(assessment.detail).toContain("vm 1800985");
   });
 
-  it("refuses a notes-tagged purchase that is no longer assigned", async () => {
+  it("adopts a notes-tagged purchase that is no longer assigned", async () => {
     const { deps } = makeDeps({
       listInventoryForBusiness: vi.fn(async () => [
         box(),
@@ -477,11 +510,10 @@ describe("term-renewal retry", () => {
       ])
     });
     const assessment = await assessTermRenewalRetry(BIZ, deps, { now: NOW });
-    expect(assessment.ok).toBe(false);
-    if (!assessment.ok) expect(assessment.detail).toContain("purchase cooldown");
+    expect(assessment).toMatchObject({ ok: true, adoptVmId: 999 });
   });
 
-  it("still refuses that notes-tagged box when the job has no enqueue time", async () => {
+  it("adopts a cooldown box when the job has no enqueue time", async () => {
     const { deps } = makeDeps({
       getProvisioningJob: vi.fn(async () => job({ enqueued_at: null })),
       listInventoryForBusiness: vi.fn(async () => [
@@ -490,8 +522,7 @@ describe("term-renewal retry", () => {
       ])
     });
     const assessment = await assessTermRenewalRetry(BIZ, deps, { now: NOW });
-    expect(assessment.ok).toBe(false);
-    if (!assessment.ok) expect(assessment.detail).toContain("purchase cooldown");
+    expect(assessment).toMatchObject({ ok: true, adoptVmId: 999 });
   });
 
   it("ignores an unparseable enqueue time and still allows the old serving box", async () => {
