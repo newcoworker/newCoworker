@@ -42,6 +42,7 @@ import {
   DEFAULT_BRIDGE_STALE_SECONDS,
   DEFAULT_SETTLEMENT_STUCK_SECONDS,
   applyVmState,
+  attachLikelyCauses,
   attachVmPowerToStaleBridges,
   computeStaleBridges,
   computeStuckSettlements,
@@ -75,6 +76,16 @@ import {
   readHostingerVm,
   type HostingerVmRead
 } from "../_shared/hostinger_vm_state.ts";
+import {
+  BOX_CAUSE_ANCHOR_KINDS,
+  BOX_CAUSE_CONTAINER_NEEDLES,
+  BOX_CAUSE_HOSTINGER_KINDS,
+  BOX_CAUSE_KERNEL_NEEDLES,
+  BOX_CAUSE_REPEAT_KINDS,
+  BOX_CAUSE_SNAPSHOT_KINDS,
+  BOX_CAUSE_WINDOW_MS,
+  bodyIlikeOrFilter
+} from "../_shared/box_outage_cause.ts";
 import {
   RECOVERY_ATTEMPT_WINDOW_MS,
   VOICE_BRIDGE_AUTO_RECOVER_EVENT,
@@ -569,9 +580,41 @@ serve(async (req: Request) => {
     } else {
       let anyFailed = false;
       let anySent = false;
+      const readBoxEvidence = async (businessId: string) => {
+        const since = new Date(nowMs - BOX_CAUSE_WINDOW_MS).toISOString();
+        const load = async (kinds: readonly string[], limit: number, orFilter?: string) => {
+          let request = supabase
+            .from("vps_box_events")
+            .select("kind, body")
+            .eq("business_id", businessId)
+            .gte("observed_at", since)
+            .in("kind", [...kinds]);
+          if (orFilter) request = request.or(orFilter);
+          const { data, error } = await request
+            .order("observed_at", { ascending: false })
+            .limit(limit);
+          if (error) {
+            console.error("box evidence unread", businessId, error);
+            return [] as { kind: string; body: string }[];
+          }
+          return (data ?? []) as { kind: string; body: string }[];
+        };
+        const kernelFilter = bodyIlikeOrFilter(BOX_CAUSE_KERNEL_NEEDLES);
+        const containerFilter = bodyIlikeOrFilter(BOX_CAUSE_CONTAINER_NEEDLES);
+        const [anchor, repeat, kernel, snapshot, hostinger, containerRestart] = await Promise.all([
+          load(BOX_CAUSE_ANCHOR_KINDS, 40),
+          load(BOX_CAUSE_REPEAT_KINDS, 8),
+          load(["kernel_ring"], 20, kernelFilter),
+          load(BOX_CAUSE_SNAPSHOT_KINDS, 8),
+          load(BOX_CAUSE_HOSTINGER_KINDS, 4),
+          load(["container_stats"], 20, containerFilter)
+        ]);
+        return [...anchor, ...repeat, ...kernel, ...snapshot, ...hostinger, ...containerRestart];
+      };
       for (const mail of planned) {
         if (mail.kind === "outage") {
-          const staleWithActivity = await withShownBridgeActivity(mail.stale, (bridge) => {
+          const staleWithActivity = await attachLikelyCauses(
+            await withShownBridgeActivity(mail.stale, (bridge) => {
             const label = labelByBusiness.get(bridge.business_id);
             return loadBridgeActivityCounts({
               businessId: bridge.business_id,
@@ -583,7 +626,9 @@ serve(async (req: Request) => {
               countBox: (query) =>
                 countBoxRows(supabase, query, { timeoutMs: ACTIVITY_BOX_TIMEOUT_MS })
             });
-          });
+          }),
+            readBoxEvidence
+          );
           const outagePayload: AlertPayload = {
             ...alert,
             stale_bridges: staleWithActivity,
@@ -613,13 +658,14 @@ serve(async (req: Request) => {
             });
           }
         } else {
+          const recoveries = await attachLikelyCauses(mail.recoveries, readBoxEvidence);
           const sent = await sendAdminAlertEmail((url, init) => fetch(url, init), config, {
-            subject: formatRecoverySubject(mail.recoveries),
-            text: formatRecoveryEmail(mail.recoveries, alert.generated_at)
+            subject: formatRecoverySubject(recoveries),
+            text: formatRecoveryEmail(recoveries, alert.generated_at)
           });
           if (sent === "sent") {
             anySent = true;
-            for (const recovery of mail.recoveries) {
+            for (const recovery of recoveries) {
               for (const outageKey of [recovery.outage_key, ...recovery.also_close]) {
                 const item = recoveredTelemetry({ ...recovery, outage_key: outageKey });
                 await telemetryRecord(supabase, item.event, item.payload);
