@@ -43,10 +43,30 @@ only the fallback. `suspended` is "server powered off" in the alert and is
 attempt: that state is the only trigger for a pool or purchased failover
 (see project_vps_maintenance_failover). A hung or stopped box does not fail
 over. Cooldown 30 minutes, max 3 attempts per 24 hours, stored as telemetry
-`voice_bridge_auto_recover`. A failed history read does not act. The unknown
+`voice_bridge_auto_recover`. A failed history read does not act, including a
+failed read of the cap rows or of `host_metrics`. The unknown
 read now records a short reason (`missing_token`, `http_404`,
 `transport:...`, `unrecognized:...`). List `status: maintenance` wins over a
 detail `state` that still says running.
+
+Do not `restart_vm` when the box has stopped reporting. No `host_metrics`
+row, an unparseable time, or silence longer than 20 minutes is `host_dark`
+(lookback 3 hours). Twenty minutes is past the 15 minute snapshot interval,
+so a quiet box is not dark, and a normal 15 minute gap is not a return.
+A gap longer than 20 minutes, then a contiguous cluster younger than 12
+minutes, is `host_grace`: wait. Exactly 20 minutes of silence is still ok,
+and a cluster that has been back for exactly 12 minutes is ok. A Hostinger
+`stopped` VM is still started even when it is
+dark. Those two gates return before the attempt is claimed, so they do not
+email. A Hostinger HTTP 403 is `hostinger_busy`: the email says deferred,
+the claim is updated to `cap: "no"` so it does not burn the daily cap, and
+the row still cools down for 30 minutes. A bridge restart whose body is an HTML `http_502` (a platform error page,
+not our JSON 502 for a real SSH failure) does not call Hostinger restart,
+`ok` is false, and the email says failed even if some other flag said ok.
+Our route's JSON 502 still falls through to the VM restart. A Hostinger
+403 on the fallback start is `hostinger_busy` as well, so it does not burn
+the daily cap. The owner email still
+goes out on every real attempt, including deferred and 502.
 Every attempt emails the platform owner, separate from the per-outage
 health mail (one alert per silent heartbeat, a reminder at
 VOICE_HEALTH_ALERT_THROTTLE_MINUTES, and one recovered mail when the
