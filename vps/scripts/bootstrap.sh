@@ -27,6 +27,9 @@ if [[ "$VPS_SIZE" != "kvm1" && "$VPS_SIZE" != "kvm2" && "$VPS_SIZE" != "kvm4" &&
   echo "FATAL: VPS_SIZE must be kvm1, kvm2, kvm4, or kvm8 (got '$VPS_SIZE')" >&2
   exit 1
 fi
+# Child scripts (ensure-host-persistence.sh) do not see an unexported
+# fallback. The starter to kvm1 assignment above would otherwise stay here.
+export VPS_SIZE
 CLOUDFLARED_VERSION="2025.4.0"
 LOG_FILE="/var/log/newcoworker-bootstrap.log"
 
@@ -173,27 +176,15 @@ if [[ "$VPS_SIZE" == "kvm1" || "$VPS_SIZE" == "kvm2" ]]; then
     echo lz4 > /sys/block/zram0/comp_algorithm
     echo 4G > /sys/block/zram0/disksize
     mkswap /dev/zram0
-    swapon /dev/zram0
+    swapon -p 100 /dev/zram0
   fi
 
-  # Persist ZRAM across reboots
-  cat > /etc/systemd/system/zram-setup.service <<'ZRAM_EOF'
-[Unit]
-Description=ZRAM compressed swap for low-RAM KVM hardware
-After=multi-user.target
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=/bin/bash -c 'modprobe zram && echo lz4 > /sys/block/zram0/comp_algorithm && echo 4G > /sys/block/zram0/disksize && mkswap /dev/zram0 && swapon /dev/zram0'
-
-[Install]
-WantedBy=multi-user.target
-ZRAM_EOF
-  systemctl daemon-reload
-  systemctl enable zram-setup
-  log "ZRAM configured: 4GB lz4-compressed swap active."
+  log "ZRAM device is active. Persistence is applied below."
 fi
+
+# Swapfile in fstab, a zram unit that does not cycle with multi-user.target,
+# and /run/sshd via tmpfiles.d. Idempotent. See ensure-host-persistence.sh.
+bash "$(dirname "$0")/ensure-host-persistence.sh"
 
 # ------------------------------------------------------------------
 # 3. Docker

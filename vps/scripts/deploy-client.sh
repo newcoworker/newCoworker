@@ -87,6 +87,9 @@ TIER="${TIER:-standard}"
 if [[ -z "${VPS_SIZE:-}" ]]; then
   if [[ "$TIER" == "starter" ]]; then VPS_SIZE="kvm1"; else VPS_SIZE="kvm8"; fi
 fi
+# ensure-host-persistence.sh is a child bash. An unexported fallback
+# (starter to kvm1) would not reach it, and the zram unit would be skipped.
+export VPS_SIZE
 # kvm1 carries no local Ollama model (bootstrap skips the install). Every
 # local-fallback decision below keys on this flag instead of re-testing the
 # size string.
@@ -510,6 +513,15 @@ if [[ -f "${HEARTBEAT_SRC}" ]]; then
   log "heartbeat.sh installed/updated (service monitor + posture reporting)"
 else
   log "WARN: ${HEARTBEAT_SRC} missing; heartbeat monitor not installed this deploy"
+fi
+
+# Swapfile, zram unit, and /run/sshd. bootstrap.sh does this once. A box
+# provisioned earlier does not get it until this deploy runs the same script.
+PERSIST_SRC="${HEARTBEAT_SRC%/heartbeat.sh}/ensure-host-persistence.sh"
+if [[ -f "${PERSIST_SRC}" ]]; then
+  bash "${PERSIST_SRC}" || log "WARN: host persistence script failed"
+else
+  log "WARN: ${PERSIST_SRC} missing; swapfile and sshd privsep dir were not refreshed"
 fi
 
 # ------------------------------------------------------------------

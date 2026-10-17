@@ -125,18 +125,26 @@ report_posture() {
     add_check ufw_active false "ufw inactive or missing"
   fi
 
-  # `sshd -T` occasionally produces no output (transient, observed twice on
-  # HQ while the effective config was verifiably correct), which the old
-  # check misread as "allows password auth". Retry, and when the probe never
-  # answers, say THAT instead of inventing a config finding.
-  local sshd_effective="" sshd_try
+  # `sshd -T` fails closed when /run/sshd is missing, which is what a reboot
+  # leaves behind until tmpfiles or the ssh unit creates it. The old probe
+  # discarded stderr, so that looked like "no output" and the check failed
+  # even though PasswordAuthentication was still no. Create the directory,
+  # keep stderr, and retry.
+  if [[ ! -d /run/sshd ]]; then
+    mkdir -p /run/sshd
+    chmod 0755 /run/sshd
+  fi
+  local sshd_effective="" sshd_try sshd_err=""
   for sshd_try in 1 2 3; do
-    sshd_effective="$(sshd -T 2>/dev/null | grep -i '^passwordauthentication' || true)"
+    sshd -T >/tmp/sshd-T.out 2>/tmp/sshd-T.err || true
+    sshd_effective="$(grep -i '^passwordauthentication' /tmp/sshd-T.out 2>/dev/null || true)"
+    sshd_err="$(tr '\n' ' ' < /tmp/sshd-T.err 2>/dev/null | tr -d '"' | cut -c1-160 || true)"
     [[ -n "$sshd_effective" ]] && break
-    sleep 2
+    sleep 1
   done
+  rm -f /tmp/sshd-T.out /tmp/sshd-T.err
   if [[ -z "$sshd_effective" ]]; then
-    add_check ssh_password_auth_disabled false "sshd -T probe failed (no output after 3 tries)"
+    add_check ssh_password_auth_disabled false "sshd -T probe failed (${sshd_err:-no output})"
   elif grep -qi "no" <<< "$sshd_effective"; then
     add_check ssh_password_auth_disabled true "password auth off"
   else
