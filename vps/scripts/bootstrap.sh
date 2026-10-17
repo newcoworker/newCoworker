@@ -601,10 +601,10 @@ log "cloudflared installed (tunnel credentials required via deploy-client.sh)."
 # (see §6 of that script). Clone a shallow copy here so the first deploy for
 # this VPS has a source to rsync from. Operators can override the default
 # path by exporting VOICE_BRIDGE_SRC from the orchestrator, but the 90% case
-# is "public repo checked out at the canonical path" and we handle it here.
+# is "the repo checked out at the canonical path" and we handle it here.
 #
 # Overridable via env for forks / private mirrors:
-#   NEWCOWORKER_REPO_URL, git URL (default: public OSS repo)
+#   NEWCOWORKER_REPO_URL, git URL (default: the private newCoworker repo) // pragma: allowlist secret
 #   NEWCOWORKER_REPO_REF, branch/tag/sha to check out (default: main)
 #   NEWCOWORKER_REPO_PATH, filesystem destination (default: /opt/newcoworker-repo)
 # ------------------------------------------------------------------
@@ -622,9 +622,10 @@ if [[ -d "${NEWCOWORKER_REPO_PATH}/.git" ]]; then
       "origin/${NEWCOWORKER_REPO_REF}" || true
 else
   # `--depth=1 --branch` is much faster and avoids ~100 MB of history we never
-  # need on a VPS. The repo is currently public; if it becomes private, replace
-  # the URL with an HTTPS+token or a deploy-key SSH variant via the env overrides
-  # above, no code changes required here.
+  # need on a VPS. The repo is private. The orchestrator extracts a tarball
+  # into this path before the SSH pass, so this branch is only a missing
+  # checkout. An anonymous clone failure warns and continues. Do not put a
+  # token in this URL.
   git clone --depth=1 --branch "${NEWCOWORKER_REPO_REF}" \
     "${NEWCOWORKER_REPO_URL}" "${NEWCOWORKER_REPO_PATH}" || \
     log "WARN: git clone ${NEWCOWORKER_REPO_URL} failed; voice-bridge source will be missing until deploy-client.sh re-syncs."

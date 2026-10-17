@@ -39,9 +39,10 @@ const LIVE_CREDENTIAL_ENV_VARS = [
   // Web Push (VAPID). The private key signs every push; a test that reaches a
   // real send path must not be able to pick it up from a developer's shell.
   "VAPID_PRIVATE_KEY",
-  // GitHub (weekly blog digest)
+  // GitHub (weekly blog digest, and the fresh-box clone credential)
   "GITHUB_DIGEST_REPO",
   "GITHUB_DIGEST_TOKEN",
+  "NEWCOWORKER_REPO_READ_TOKEN", // pragma: allowlist secret
   // VPS providers
   "HOSTINGER_API_TOKEN",
   "OVH_APP_KEY",

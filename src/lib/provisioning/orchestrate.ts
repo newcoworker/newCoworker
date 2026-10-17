@@ -5,6 +5,8 @@ import {
   chargedVirtualMachineId,
   type ProvisionVpsForBusinessResult
 } from "@/lib/hostinger/provision";
+import { fetchPrivateRepoTarball } from "@/lib/hostinger/repo-archive";
+import { buildBootstrapSshCommand } from "@/lib/hostinger/fresh-box-bootstrap";
 import { adoptVpsForBusiness } from "@/lib/hostinger/adopt";
 import { resolvePaidThroughForBillingSub } from "@/lib/hostinger/paid-through";
 import {
@@ -12,6 +14,7 @@ import {
   countAssignedVpsForBusiness,
   claimSpecificAvailableVps,
   listVpsInventory,
+  listVpsInventoryForBusiness,
   recordVpsAssigned,
   releaseVpsToPool,
   retireVps
@@ -20,6 +23,7 @@ import {
   reconcileOrphanedPurchases,
   reconcileUntilSizeMatch,
   orphanMatchesPurchaseAttempt,
+  reconciledOrphanNotePrefix,
   type ReconciledOrphan
 } from "@/lib/provisioning/reconcile-orphans";
 import { cleanupStaleTenantsForVm } from "@/lib/provisioning/stale-tenant-cleanup";
@@ -140,6 +144,14 @@ type ProvisioningInput = {
    * pricing. The purchased box is still recorded in `vps_inventory`.
    */
   skipPoolAdopt?: boolean;
+  /**
+   * Adopt this already-paid VM instead of purchasing. Set by the admin
+   * term-renewal retry when inventory already holds the box the failed
+   * attempt bought. Null or omitted buys (or adopts from the open pool).
+   * A failed adopt throws and does not purchase, so a retry cannot buy a
+   * second box. Not stored on the job row: the retry closure passes it.
+   */
+  adoptVmId?: number | null;
   ownerEmail?: string;
   ownerPhone?: string;
   /**
@@ -268,6 +280,11 @@ export type RemoteExecutor = (args: {
   privateKeyPem: string;
   command: string;
   /**
+   * Payload for the remote command's stdin. The bootstrap pass sends the
+   * repo tarball here so the token never appears in the command string.
+   */
+  stdin?: string;
+  /**
    * Tenant key row for host-key pinning (G7). When present, the production
    * executor verifies strictly against the row's recorded fingerprint (or
    * captures it on first connect). Injected test executors may ignore it.
@@ -282,49 +299,24 @@ const defaultRemoteExecutor: RemoteExecutor = (args) =>
         host: args.host,
         username: args.username,
         privateKeyPem: args.privateKeyPem,
-        command: args.command
+        command: args.command,
+        stdin: args.stdin
       })
     : sshExec({
         host: args.host,
         username: args.username,
         privateKeyPem: args.privateKeyPem,
-        command: args.command
+        command: args.command,
+        stdin: args.stdin
       });
 /* c8 ignore stop */
 
 /**
- * Build the SSH command that stages and runs the bootstrap script.
- *
- * The leading `cloud-init status --wait` is critical for the PIS-attached
- * path: when Hostinger executes the post-install-script via cloud-init,
- * its `runcmd` phase holds `/var/lib/dpkg/lock-frontend` AND `/var/lib/
- * apt/lists/lock` for the duration of the bootstrap (apt-get update,
- * Docker install, etc.). The orchestrator's SSH-bootstrap pass starts as
- * soon as sshd binds, which can be well before cloud-init's runcmd
- * finishes, and our `apt-get install -y --no-install-recommends git
- * curl ca-certificates` would race the in-flight cloud-init apt and exit
- * non-zero under `set -euo pipefail`, aborting the whole provision.
- *
- * `cloud-init status --wait` blocks (idempotent) until cloud-init signals
- * `done`. On hosts where cloud-init isn't installed or has already
- * finished the call exits ≤2s. The `2>/dev/null || true` belt-and-braces
- * keeps it non-fatal on minimal templates that lack the binary entirely.
- *
- * Belt-and-braces: the slim loader script itself ALSO passes
- * `-o DPkg::Lock::Timeout=300` (see `buildDefaultPostInstallScript` in
- * src/lib/hostinger/provision.ts) so even if a cloud-init module finishes
- * after this wait returns and re-grabs the lock, apt-get blocks for up
- * to 5 minutes instead of failing immediately.
+ * SSH command that stages and runs the bootstrap script. The builder lives
+ * in `fresh-box-bootstrap` so failover uses the same stdin spool: the
+ * tarball is written to disk before `cloud-init status --wait`, and the
+ * wait stays grouped so a failed `cat` is not swallowed by `|| true`.
  */
-function buildBootstrapSshCommand(bootstrapB64: string): string {
-  return (
-    `cloud-init status --wait 2>/dev/null || true; ` +
-    `printf '%s' '${bootstrapB64}' ` +
-    `| base64 -d > /tmp/newcoworker-bootstrap.sh ` +
-    `&& chmod +x /tmp/newcoworker-bootstrap.sh ` +
-    `&& bash /tmp/newcoworker-bootstrap.sh`
-  );
-}
 
 /**
  * Run the bootstrap script on an already-provisioned VPS over SSH.
@@ -354,10 +346,17 @@ async function runRemoteBootstrapInternal(input: {
   /** Key row for host-key pinning (captured on this first connect). */
   sshKeyRow?: HostKeyPinnable;
   sleep?: (ms: number) => Promise<void>;
+  /**
+   * Private-repo snapshot downloaded on the server. Null only when a test
+   * double skips staging. Production always passes the bytes, fetched
+   * before any purchase.
+   */
+  repoArchive: Buffer | null;
 }): Promise<SshExecResult> {
   const script = buildDefaultPostInstallScript({ tier: input.tier, vpsSize: input.vpsSize });
   const b64 = Buffer.from(script, "utf8").toString("base64");
-  const cmd = buildBootstrapSshCommand(b64);
+  const archive = input.repoArchive;
+  const cmd = buildBootstrapSshCommand(b64, archive !== null);
   return runWithSshConnectRetry(
     () =>
       input.remoteExec({
@@ -365,7 +364,8 @@ async function runRemoteBootstrapInternal(input: {
         username: input.username,
         privateKeyPem: input.privateKeyPem,
         command: cmd,
-        sshKeyRow: input.sshKeyRow
+        sshKeyRow: input.sshKeyRow,
+        ...(archive !== null ? { stdin: archive.toString("base64") } : {})
       }),
     input.sleep ? { sleep: input.sleep } : undefined
   );
@@ -1119,6 +1119,12 @@ export async function orchestrateProvisioning(
      */
     /** Repeat-purchase refusal row-count source (tests). */
     countAssignedFor?: typeof countAssignedVpsForBusiness;
+    /**
+     * Inventory rows tied to this business, including notes-only orphans.
+     * The skipPoolAdopt refusal uses it so a watchdog replay cannot buy a
+     * second box when the paid one was pooled unassigned.
+     */
+    listInventoryFor?: typeof listVpsInventoryForBusiness;
     latestProvisioningStatus?: (
       businessId: string
     ) => Promise<LatestProvisioningStatus>;
@@ -1200,6 +1206,9 @@ export async function orchestrateProvisioning(
         // not listed here is silently dropped.
         hostingerTerm: input.hostingerTerm,
         skipPoolAdopt: input.skipPoolAdopt,
+        // Same rebuild. Leaving this off drops a named already-paid VM and
+        // the retry buys another box.
+        adoptVmId: input.adoptVmId ?? null,
         suppressOwnerNotify,
         notifyOpsNewSignup: input.notifyOpsNewSignup,
         // Route-budget start. Same rebuild: leaving this off makes
@@ -1549,6 +1558,12 @@ async function tryAdoptSpecificVm(args: {
   vpsPool: VpsPool;
   vpsAdopter: VpsAdopter;
   notes: string;
+  /**
+   * Fail-but-charge recovery retires a box whose adopt setup failed, then
+   * surfaces the purchase error. An explicit already-paid adopt must leave
+   * that box in inventory: retiring it and falling through would buy again.
+   */
+  retireOnFailure?: boolean;
 }): Promise<ProvisionVpsForBusinessResult | null> {
   const {
     businessId,
@@ -1621,15 +1636,24 @@ async function tryAdoptSpecificVm(args: {
     }
     return adopted;
   } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (args.retireOnFailure === false) {
+      logger.warn("specific orphan adopt failed, leaving the paid box in inventory", {
+        businessId,
+        virtualMachineId,
+        error: message
+      });
+      return null;
+    }
     logger.warn("specific orphan adopt failed, retiring box and surfacing purchase error", {
       businessId,
       virtualMachineId,
-      error: err instanceof Error ? err.message : String(err)
+      error: message
     });
     try {
       await vpsPool.retire(
         virtualMachineId,
-        `specific adopt failed for ${businessId}: ${err instanceof Error ? err.message : String(err)}`
+        `specific adopt failed for ${businessId}: ${message}`
       );
     } catch (retireErr) {
       logger.warn("vps pool retire after specific adopt failure failed (continuing)", {
@@ -1698,6 +1722,11 @@ async function acquireVps(args: {
   /** Explicit purchase term; null falls back to the billingPeriod derivation. */
   hostingerTerm: HostingerBillingTerm | null;
   skipPoolAdopt: boolean;
+  /**
+   * When set, adopt this VM and return. Do not purchase, and do not retire
+   * the box if adopt fails.
+   */
+  adoptVmId: number | null;
   vpsPool: VpsPool | null;
   vpsAdopter: VpsAdopter;
   vpsProvisioner: VpsProvisioner;
@@ -1716,6 +1745,8 @@ async function acquireVps(args: {
    * vps_inventory read.
    */
   countAssignedFor?: typeof countAssignedVpsForBusiness;
+  /** Notes-only orphan lookup for the skipPoolAdopt purchase refusal. */
+  listInventoryFor?: typeof listVpsInventoryForBusiness;
   /** Injectable sleep for the orphan-scan retry loop (tests inject a no-op). */
   sleep?: (ms: number) => Promise<void>;
   /** Injectable clock for the orphan-scan deadline (tests). */
@@ -1724,6 +1755,30 @@ async function acquireVps(args: {
   const { businessId, tier, vpsSize, vpsProvider, billingPeriod, hostingerTerm, skipPoolAdopt, vpsPool, vpsAdopter, vpsProvisioner } =
     args;
   const hostingerManaged = providerUsesHostingerLifecycle(vpsProvider);
+  if (args.adoptVmId != null) {
+    if (!vpsPool) {
+      throw new Error(
+        `refusing to buy another VPS for ${businessId}: already-paid vm ${args.adoptVmId} was not adopted`
+      );
+    }
+    const adopted = await tryAdoptSpecificVm({
+      businessId,
+      tier,
+      vpsSize,
+      virtualMachineId: args.adoptVmId,
+      hostingerBillingSubscriptionId: null,
+      vpsPool,
+      vpsAdopter,
+      notes: `adopted already-paid term box ${args.adoptVmId} for ${businessId}`,
+      retireOnFailure: false
+    });
+    if (!adopted) {
+      throw new Error(
+        `refusing to buy another VPS for ${businessId}: adopt of already-paid vm ${args.adoptVmId} did not complete. The paid box was left in inventory.`
+      );
+    }
+    return adopted;
+  }
   /* c8 ignore next -- production default; tests inject sleep */
   const sleep = args.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   /* c8 ignore next -- production default; tests inject now */
@@ -1760,6 +1815,31 @@ async function acquireVps(args: {
           `${assignedRows} assigned inventory rows (dead-attempt signature; the ` +
           "invariant is one). Reclaim or release the extra box, then retry; the " +
           "billing-posture stale_assigned_row finding names it."
+      );
+    }
+    // A fail-but-charge orphan is pooled unassigned, so the assigned count
+    // stays at one (the live box) and the check above would buy again. A
+    // watchdog replay has no adoptVmId. Refuse only the reconciler's note.
+    // A box this business already returned to the pool (upgrade, migrate,
+    // cancel) also names the business and stays available until it lapses.
+    // That row must not block the next term purchase. Do not adopt here:
+    // adopt recreates hardware, and this path must not guess which box.
+    /* c8 ignore next -- production default; tests inject listInventoryFor */
+    const listInventoryFor = args.listInventoryFor ?? listVpsInventoryForBusiness;
+    const tied = await listInventoryFor(businessId);
+    const orphanPrefix = reconciledOrphanNotePrefix(businessId);
+    const notedOrphans = tied.filter(
+      (row) =>
+        row.state === "available" &&
+        row.assigned_business_id !== businessId &&
+        typeof row.notes === "string" &&
+        row.notes.includes(orphanPrefix)
+    );
+    if (notedOrphans.length > 0) {
+      const ids = notedOrphans.map((row) => row.vm_id).join(", ");
+      throw new Error(
+        `refusing another VPS purchase for ${businessId}: unassigned inventory ` +
+          `vm ${ids} notes this business (paid orphan). Reclaim that box instead of buying another.`
       );
     }
   }
@@ -2036,6 +2116,11 @@ async function runOrchestrator(
     /* c8 ignore stop */
   }
 
+  // Download the private repo before any purchase or adopt. A missing
+  // credential or a GitHub failure must not buy or recreate a box. The
+  // token stays in this process; the box receives the tarball over SSH.
+  const repoArchive = await fetchPrivateRepoTarball();
+
   // Phase 1: get a VPS. Adopt-first (fleet economics Phase B): Hostinger
   // boxes are non-refundable for us until ≈Dec 30 2026, so a pooled
   // matching-size VM is reused via the no-purchase setup/recreate path
@@ -2050,6 +2135,7 @@ async function runOrchestrator(
     billingPeriod: input.billingPeriod ?? null,
     hostingerTerm: input.hostingerTerm ?? null,
     skipPoolAdopt: input.skipPoolAdopt ?? false,
+    adoptVmId: input.adoptVmId ?? null,
     vpsPool,
     vpsAdopter,
     vpsProvisioner,
@@ -2060,6 +2146,7 @@ async function runOrchestrator(
       ((billingSubscriptionId) =>
         resolvePaidThroughForBillingSub(hostinger, billingSubscriptionId, { businessId })),
     countAssignedFor: deps?.countAssignedFor,
+    listInventoryFor: deps?.listInventoryFor,
     sleep: deps?.sleep,
     now: deps?.now
   });
@@ -2088,12 +2175,14 @@ async function runOrchestrator(
   //      accounts that don't already own a VPS. Without this fallback,
   //      first-time provisions would never get past `running`.
   //   2. Idempotent re-runs: when PIS *did* attach + complete, this SSH
-  //      pass is a quick \`git fetch\` + idempotent \`bash bootstrap.sh\`
-  //      verification. When it *didn't*, this pass is the only bootstrap.
+  //      pass extracts the repo tarball and runs idempotent
+  //      \`bash bootstrap.sh\`. When it *didn't*, this pass is the only
+  //      bootstrap.
   //
   // The script content is the slim loader from
-  // `buildDefaultPostInstallScript({ tier })`; it clones the repo, drops
-  // /opt/deploy-client.sh, and exec's the FULL `vps/scripts/bootstrap.sh`
+  // `buildDefaultPostInstallScript({ tier })`. The private tree arrives
+  // as SSH stdin, not as a clone. The loader installs
+  // /opt/deploy-client.sh and execs the FULL `vps/scripts/bootstrap.sh`
   // (system hardening, Docker, Ollama, Rowboat compose, cloudflared
   // install). Failure here is fatal: the deploy phase below needs
   // /opt/deploy-client.sh AND a healthy Rowboat stack to even start, so we
@@ -2161,7 +2250,8 @@ async function runOrchestrator(
     // fingerprint onto the key row; the deploy call below then verifies
     // strictly against it.
     sshKeyRow: provisioned.sshKey,
-    sleep: deps?.sleep
+    sleep: deps?.sleep,
+    repoArchive
   });
 
   if (bootstrapResult.exitCode !== 0) {

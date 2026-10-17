@@ -690,7 +690,7 @@ export async function provisionVpsForBusiness(
  *      `src/lib/provisioning/orchestrate.ts`.
  *
  * Both invocations converge to the same end state because the script is
- * idempotent: it stages git+curl, clones our repo, installs deploy-client.sh
+ * idempotent: it stages git+curl, uses the repo the orchestrator already extracted (an explicit repoUrl is cloned anonymously), installs deploy-client.sh
  * to /opt/, and then *delegates the heavy lifting to the FULL
  * `vps/scripts/bootstrap.sh`* in the repo. Keeping the heavy bootstrap in a
  * tracked file (rather than inlining it here) means changes to system
@@ -701,6 +701,17 @@ export async function provisionVpsForBusiness(
  * Hostinger's post-install-script payload is capped at 48KB so this MUST
  * stay slim, bootstrap.sh on the cloned repo is unbounded.
  */
+
+/** Filesystem path of the staged platform repo on a tenant box. */
+export const VPS_REPO_PATH = "/opt/newcoworker-repo"; // pragma: allowlist secret
+/** One-shot bootstrap script. The SSH command removes it after bash. */
+export const VPS_BOOTSTRAP_SCRIPT_PATH = "/tmp/newcoworker-bootstrap.sh"; // pragma: allowlist secret
+/**
+ * Set only on the orchestrator SSH pass. Hostinger's first-boot hook leaves
+ * it unset and exits before apt when the tree is not there yet.
+ */
+export const REPO_REQUIRED_ENV = "NEWCOWORKER_REPO_REQUIRED"; // pragma: allowlist secret
+const BOOT_LOG_TAG = "[newcoworker]"; // pragma: allowlist secret
 export function buildDefaultPostInstallScript(opts?: {
   repoUrl?: string;
   repoRef?: string;
@@ -738,7 +749,13 @@ export function buildDefaultPostInstallScript(opts?: {
    */
   authorizedSshPublicKey?: string | null;
 }): string {
-  const repoUrl = opts?.repoUrl ?? "https://github.com/newcoworker/newCoworker.git";
+  // The platform repo is private. The script that lands on the box and in
+  // Hostinger's post-install storage must not carry a GitHub token: that
+  // copy is world-readable on the VM and kept by Hostinger. The orchestrator
+  // downloads a tarball with the server-side token and extracts it over SSH
+  // before this script runs. An explicit repoUrl is a public fork and stays
+  // an anonymous clone.
+  const repoUrl = opts?.repoUrl ?? null;
   const repoRef = opts?.repoRef ?? "main";
   const tier = opts?.tier ?? "standard";
   const vpsSize = resolveVpsSize(tier, opts?.vpsSize);
@@ -751,7 +768,7 @@ export function buildDefaultPostInstallScript(opts?: {
   // the single-quote emission below, callers should never reach the script
   // generator with hostile input, but we belt-and-suspenders it because this
   // script runs as root on a fresh VPS.
-  assertSafeRepoUrl(repoUrl);
+  if (repoUrl !== null) assertSafeRepoUrl(repoUrl);
   assertSafeRepoRef(repoRef);
   assertSafeTier(tier);
   if (authorizedKey !== null) {
@@ -759,6 +776,39 @@ export function buildDefaultPostInstallScript(opts?: {
   }
   // vpsSize needs no assert: `resolveVpsSize` whitelists to kvm1|kvm2|kvm4|kvm8
   // (any other input, including hostile strings, falls to the tier default).
+
+  const privateRepoGuard = repoUrl
+    ? ""
+    : `
+REPO_PATH="${VPS_REPO_PATH}"
+# The tree is delivered by the orchestrator over SSH. Hostinger's first-boot
+# hook runs this script before that delivery, with no credential available.
+# Exit before apt so cloud-init can finish and SSH can connect. The SSH pass
+# sets ${REPO_REQUIRED_ENV}=1, so a missing tree there is a hard failure.
+if [[ ! -f "$REPO_PATH/vps/scripts/bootstrap.sh" ]]; then
+  if [[ "\${${REPO_REQUIRED_ENV}:-}" == "1" ]]; then
+    echo "${BOOT_LOG_TAG} FATAL: private repo was not staged before bootstrap"
+    exit 1
+  fi
+  echo "${BOOT_LOG_TAG} repo not staged yet; the orchestrator delivers it over SSH"
+  exit 0
+fi
+`;
+  const forkClone = repoUrl
+    ? `
+REPO_URL=${bashSingleQuote(repoUrl)}
+REPO_REF=${bashSingleQuote(repoRef)}
+REPO_PATH="${VPS_REPO_PATH}"
+mkdir -p "$(dirname "$REPO_PATH")"
+if [[ -d "$REPO_PATH/.git" ]]; then
+  git -C "$REPO_PATH" fetch --depth=1 origin "$REPO_REF" || true
+  git -C "$REPO_PATH" checkout -B "$REPO_REF" "origin/$REPO_REF" || true
+else
+  git clone --depth=1 --branch "$REPO_REF" "$REPO_URL" "$REPO_PATH" || \\
+    { echo "${BOOT_LOG_TAG} FATAL: repo clone failed, bootstrap cannot proceed"; exit 1; }
+fi
+`
+    : "";
 
   return `#!/bin/bash
 # newCoworker VPS bootstrap (slim loader).
@@ -769,7 +819,7 @@ export function buildDefaultPostInstallScript(opts?: {
 #     PIS-eligible (see src/lib/hostinger/provision.ts header).
 #
 # Both paths are idempotent: re-running this script is a no-op except for a
-# fresh \`git fetch\` + \`bash bootstrap.sh\` (which is itself idempotent).
+# \`bash bootstrap.sh\` (itself idempotent). An explicit fork URL also git-fetches.
 set -euo pipefail
 exec > >(tee -a /post_install.log) 2>&1
 echo "[newcoworker] post_install start: $(date -Is)"
@@ -786,6 +836,7 @@ chmod 600 /root/.ssh/authorized_keys
 `
     : ""
 }
+${privateRepoGuard}
 # Race protection for the dual-path bootstrap (Hostinger PIS + orchestrator
 # SSH fallback). When PIS attaches successfully, Hostinger's cloud-init
 # executes THIS script via its \`runcmd\` module during first-boot. We
@@ -829,22 +880,7 @@ apt-get -y -o DPkg::Lock::Timeout=300 update
 wait_for_apt
 apt-get -y -o DPkg::Lock::Timeout=300 install --no-install-recommends git curl ca-certificates
 
-# Stage the newCoworker repo. Values are emitted in single quotes so bash
-# performs NO interpolation on them, this neutralises \`$(...)\`, backticks,
-# and \\ even if the JS-side validators ever regress. Do not switch these
-# back to double quotes.
-REPO_URL=${bashSingleQuote(repoUrl)}
-REPO_REF=${bashSingleQuote(repoRef)}
-REPO_PATH="/opt/newcoworker-repo"
-mkdir -p "$(dirname "$REPO_PATH")"
-if [[ -d "$REPO_PATH/.git" ]]; then
-  git -C "$REPO_PATH" fetch --depth=1 origin "$REPO_REF" || true
-  git -C "$REPO_PATH" checkout -B "$REPO_REF" "origin/$REPO_REF" || true
-else
-  git clone --depth=1 --branch "$REPO_REF" "$REPO_URL" "$REPO_PATH" || \\
-    { echo "[newcoworker] FATAL: repo clone failed, bootstrap cannot proceed"; exit 1; }
-fi
-
+${forkClone}
 # Install deploy-client.sh into /opt so the orchestrator's SSH exec finds it
 # at a stable path. Done BEFORE running the full bootstrap so a partial
 # bootstrap failure still leaves /opt/deploy-client.sh in place, letting

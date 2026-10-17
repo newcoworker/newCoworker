@@ -164,7 +164,8 @@ export function HardwareSizePanel({
           <>
             <p className="text-xs text-parchment/40">
               A failed term renewal is not picked up by the next daily sweep.
-              Retry buys a fresh box for this tenant only.
+              Retry continues that migration for this tenant only. A box
+              already paid for is reused.
             </p>
             {!retryConfirming ? (
               <Button
@@ -181,10 +182,11 @@ export function HardwareSizePanel({
             ) : (
               <div className="space-y-2">
                 <p className="text-xs text-spark-orange">
-                  Buys a fresh box for this tenant only and runs the term-renewal
-                  migration again. Allowed only when their latest provisioning job
-                  is a failed term renewal and inventory has no newer box. The old
-                  box keeps renewing until cutover succeeds.
+                  Runs the migration again for this tenant only. If a paid box
+                  from the failed attempt is already in inventory, that box is
+                  adopted and nothing new is bought. Otherwise a fresh box is
+                  bought. Allowed only when the latest job is a failed term
+                  renewal. The old box keeps renewing until cutover succeeds.
                 </p>
                 <div className="flex gap-2">
                   <Button

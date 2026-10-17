@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -5,6 +6,8 @@ import { describe, expect, it, vi } from "vitest";
 import {
   provisionVpsForBusiness,
   buildDefaultPostInstallScript,
+  REPO_REQUIRED_ENV,
+  VPS_REPO_PATH,
   chargedVirtualMachineId,
   resolvePriceItemId,
   hostingerTermForBillingPeriod,
@@ -1387,16 +1390,24 @@ describe("buildDefaultPostInstallScript", () => {
     expect(s.length).toBeLessThan(48 * 1024);
   });
 
-  it("uses default repo URL + ref + tier when no options are passed", () => {
+  it("does not clone or embed a token when no repoUrl is passed", () => {
     const s = buildDefaultPostInstallScript();
-    expect(s).toContain("https://github.com/newcoworker/newCoworker.git");
-    expect(s).toContain("REPO_REF='main'");
     // Default tier is "standard" (now KVM 2, the Jul 2026 default flip),
     // the bootstrap loader emits `TIER='standard' VPS_SIZE='kvm2' bash …`.
     // Must be single-quoted so the values are delivered to bootstrap.sh
     // exactly as-is even if the loader is later sourced from a context that
     // mangles env propagation.
     expect(s).toContain("TIER='standard' VPS_SIZE='kvm2'");
+    expect(s).toContain(VPS_REPO_PATH);
+    expect(s).toContain(REPO_REQUIRED_ENV);
+    expect(s).toContain("private repo was not staged before bootstrap");
+    expect(s).toContain("repo not staged yet");
+    expect(s.indexOf("repo not staged yet")).toBeLessThan(s.indexOf("apt-get"));
+    expect(s).not.toContain("git clone");
+    expect(s).not.toContain("GIT_ASKPASS");
+    expect(s).not.toContain("github.com");
+    expect(s).not.toContain("test_repo_read_token");
+    execFileSync("bash", ["-n"], { input: s });
   });
 
   it("accepts custom repo URL, ref, and tier (vpsSize follows the tier default)", () => {
@@ -1408,6 +1419,13 @@ describe("buildDefaultPostInstallScript", () => {
     expect(s).toContain("REPO_URL='https://github.com/other/repo.git'");
     expect(s).toContain("REPO_REF='release'");
     expect(s).toContain("TIER='starter' VPS_SIZE='kvm1'");
+    // An explicit URL is a fork. It must stay anonymous and must not
+    // receive the platform token.
+    expect(s).not.toContain("test_repo_read_token");
+    expect(s).not.toContain("GIT_ASKPASS");
+    expect(s).not.toContain(REPO_REQUIRED_ENV);
+    expect(s).toContain('git clone --depth=1 --branch "$REPO_REF" "$REPO_URL" "$REPO_PATH"');
+    execFileSync("bash", ["-n"], { input: s });
   });
 
   it("emits an explicit vpsSize pin independently of tier (standard-on-kvm2)", () => {
@@ -1476,6 +1494,7 @@ describe("buildDefaultPostInstallScript", () => {
     expect(s).toContain("chmod 600 /root/.ssh/authorized_keys");
     // The write must land BEFORE the first apt invocation so SSH access
     // never depends on the (slow, failure-prone) package phase.
+    expect(s.indexOf("/root/.ssh/authorized_keys")).toBeLessThan(s.indexOf("repo not staged yet"));
     expect(s.indexOf("/root/.ssh/authorized_keys")).toBeLessThan(s.indexOf("apt-get"));
     // Idempotence: re-running the script must not duplicate the key line.
     expect(s).toContain(`grep -qF '${pub}' /root/.ssh/authorized_keys`);
@@ -1582,6 +1601,20 @@ describe("buildDefaultPostInstallScript", () => {
     expect(s).toContain("fuser /var/lib/apt/lists/lock /var/lib/dpkg/lock-frontend");
     expect(s.match(/wait_for_apt\napt-get -y -o DPkg::Lock::Timeout=300 update/)).not.toBeNull();
     expect(s.match(/wait_for_apt\napt-get -y -o DPkg::Lock::Timeout=300 install/)).not.toBeNull();
+  });
+
+  it("ignores a server-side token when building the script that lands on the box", () => {
+    vi.stubEnv("NEWCOWORKER_REPO_READ_TOKEN", "dedicated_token_value"); // pragma: allowlist secret
+    vi.stubEnv("GITHUB_DIGEST_TOKEN", "digest_token_value");
+    try {
+      const s = buildDefaultPostInstallScript();
+      expect(s).not.toContain("dedicated_token_value");
+      expect(s).not.toContain("digest_token_value");
+      expect(s).not.toContain("GIT_ASKPASS");
+      expect(s).not.toContain("github.com");
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });
 
