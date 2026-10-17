@@ -33,6 +33,12 @@ log "stopping platform services"
 systemctl disable --now cloudflared 2>/dev/null || true
 systemctl disable --now ollama 2>/dev/null || true
 systemctl disable --now zram-setup 2>/dev/null || true
+swapoff /swapfile 2>/dev/null || true
+if [[ -f /etc/fstab ]]; then
+  grep -vE '^/swapfile[[:space:]]' /etc/fstab > /tmp/fstab.ncw-wipe || true
+  mv /tmp/fstab.ncw-wipe /etc/fstab
+fi
+rm -f /swapfile /etc/tmpfiles.d/sshd-privsep.conf 2>/dev/null || true
 
 log "removing cron entries"
 crontab -r 2>/dev/null || true
