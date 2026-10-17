@@ -254,6 +254,7 @@ describe("admin VPS redeploy file tracing", () => {
       includes?.["/api/admin/vps/[businessId]/redeploy-aiflow-render"]
     ).toEqual(["./vps/aiflow-render/**/*"]);
     expect(includes?.["/api/brand-logo"]).toContain("./public/logo.png");
+    expect(includes?.["/api/internal/admin-ops-worker"]).toEqual(["./vps/**/*"]);
     // The fleet list only names tenants. It does not tar a service tree.
     expect(includes?.["/api/admin/vps/fleet"]).toBeUndefined();
   });
