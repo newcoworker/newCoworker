@@ -4,7 +4,9 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { quoteShellEnvValue } from "@/lib/provisioning/orchestrate";
 import {
-  buildDeployClientRemoteScript,
+  buildDeployClientRemoteScript
+} from "../scripts/lib/deploy-client-remote-script";
+import {
   deployClientRepoRoot,
   resolveDeployClientSource,
   runGit
@@ -314,13 +316,19 @@ describe("deploy-client.sh git refresh", () => {
 
 describe("redeploy-deploy-client script", () => {
   const text = readFileSync(join(__dirname, "../scripts/redeploy-deploy-client.ts"), "utf8");
+  const run = readFileSync(join(__dirname, "../scripts/lib/deploy-client-run.ts"), "utf8");
 
   it("ships the runner archive over stdin and does not fetch on the box", () => {
     expect(text).toContain("resolveDeployClientSource");
-    expect(text).toContain('command: "bash -s"');
-    expect(text).toContain("stdin:");
+    expect(text).toContain("redeployDeployClientTarget");
+    expect(text).toContain("--dry-run");
+    expect(text.indexOf("--dry-run")).toBeLessThan(text.indexOf("redeployDeployClientTarget("));
+    expect(run).toContain('command: "bash -s"');
+    expect(run).toContain("stdin:");
     expect(text).not.toMatch(/git -C/);
+    expect(run).not.toMatch(/git -C/);
     expect(text).not.toMatch(/\bgit\s+fetch\b/);
+    expect(run).not.toMatch(/\bgit\s+fetch\b/);
     expect(text).not.toMatch(/\bgit\s+clone\b/);
     expect(text).toContain("source.ref");
     expect(text).toContain("worktreeDiffers");

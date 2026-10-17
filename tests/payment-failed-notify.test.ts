@@ -3,7 +3,9 @@ import { notifyInvoicePaymentFailed } from "@/lib/billing/payment-failed-notify"
 import type { SubscriptionRow } from "@/lib/db/subscriptions";
 
 const NOW = new Date("2026-09-17T01:04:48.000Z");
-const GRACE = "2026-10-17T01:04:48.000Z";
+// Compared to the real clock by isCanceledInGrace. A fixed stamp expires
+// and the in-grace case stops emailing the owner.
+const GRACE = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
 
 function makeSub(overrides: Partial<SubscriptionRow> = {}): SubscriptionRow {
   return {

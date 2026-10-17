@@ -7,6 +7,7 @@
  * voice-bridge). Tenants with a live call are skipped, not forced, unless
  * the force checkbox is set.
  */
+import { AdminOpsConsole } from "@/components/admin/AdminOpsConsole";
 import { FleetRedeployPanel } from "@/components/admin/FleetRedeployPanel";
 
 export default function FleetPage() {
@@ -21,6 +22,15 @@ export default function FleetPage() {
         </p>
       </div>
       <FleetRedeployPanel />
+      <div className="border-t border-parchment/10 pt-6 space-y-3">
+        <h2 className="text-sm font-semibold">Fleet operations</h2>
+        <p className="text-sm text-gray-400">
+          Chat-worker update, full client redeploy, box verify, billing posture,
+          hardware move, and a root command. Long runs continue one box at a time
+          after this page returns. A fleet change asks you to type FLEET.
+        </p>
+        <AdminOpsConsole scope="fleet" />
+      </div>
     </div>
   );
 }

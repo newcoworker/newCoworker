@@ -332,6 +332,8 @@ const EXEMPT: Record<string, string> = {
   residency_write_journal:
     "replication transit journal; rows delete on confirmation, and journaled deletes propagate erasure to the box",
   system_logs: "operational diagnostics, not person-keyed",
+  admin_ops_jobs:
+    "Admin operator audit of fleet and box actions: who queued the job, the command, and the redacted log. Keyed by the acting admin, not by an end customer. A tenant row records which box was touched. Deleting it when that tenant leaves would erase the record of what an admin did. Same boundary as system_logs.",
   voice_active_sessions: "ephemeral live-call engine state, cleared at call teardown",
   voice_transfer_notifications: "dedupe key + outcome only",
   vps_gateway_tokens: "infrastructure",
