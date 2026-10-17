@@ -264,4 +264,15 @@ describe("job read, cancel, and resume", () => {
     expect(body.data.workerStarted).toBe(false);
     expect(body.data.workerNote).toMatch(/500/);
   });
+
+  it("refuses to resume a step whose lease is still held", async () => {
+    vi.mocked(getAdminOpsJob).mockResolvedValueOnce(
+      row({ status: "running", lease_until: new Date(Date.now() + 60_000).toISOString() })
+    );
+    const res = await resumeJob(new Request("http://localhost", { method: "POST" }), ctx());
+    expect(res.status).toBe(409);
+    const body = await res.json();
+    expect(body.error.message).toMatch(/still running/);
+    expect(kickAdminOpsWorker).not.toHaveBeenCalled();
+  });
 });

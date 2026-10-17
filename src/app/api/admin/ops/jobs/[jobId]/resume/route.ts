@@ -24,6 +24,9 @@ export async function POST(_request: Request, ctx: { params: Promise<{ jobId: st
     if (job.status !== "queued" && job.status !== "running") {
       return errorResponse("CONFLICT", "That job has already finished");
     }
+    if (job.lease_until && Date.parse(job.lease_until) > Date.now()) {
+      return errorResponse("CONFLICT", "That step is still running");
+    }
     const kicked = await kickAdminOpsWorker(job.id);
     return successResponse({
       job: toPublicOpsJob(job, secretValuesFromEnv(process.env)),

@@ -3,7 +3,8 @@
  *
  * Bearer: INTERNAL_CRON_SECRET. Runs one step of an admin ops job, then
  * kicks the next invocation when targets remain. maxDuration covers one
- * box (a full deploy-client SSH is 15 minutes).
+ * box (a full deploy-client SSH is 15 minutes). OPS_LEASE_MS in
+ * src/lib/admin/ops-runner.ts must stay longer than this number.
  */
 import { after } from "next/server";
 import { z } from "zod";

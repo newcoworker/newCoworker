@@ -9,7 +9,13 @@
 import { appendCappedLog, stepIsRetryable, type OpsKind } from "@/lib/admin/ops-catalog";
 import type { OpsJobRow, OpsStepResult, OpsTarget } from "@/lib/admin/ops-jobs";
 
-export const OPS_LEASE_MS = 25 * 60 * 1000;
+/**
+ * How long one invocation owns the row. Must stay longer than
+ * `maxDuration` on the admin ops worker route (1800s). A shorter lease
+ * lets Resume claim the row and start the next box while this invocation
+ * is still inside the function.
+ */
+export const OPS_LEASE_MS = 40 * 60 * 1000;
 const UPDATE_WORKER_TIMEOUT_MS = 12 * 60 * 1000;
 const BOX_VERIFY_TIMEOUT_MS = 60_000;
 const OUTPUT_TAIL = 8_000;

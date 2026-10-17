@@ -1,5 +1,7 @@
+import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  OPS_LEASE_MS,
   runAdminOpsInvocation,
   type OpsIo,
   type OpsRunnerDeps
@@ -360,6 +362,15 @@ describe("executeClaimedStep", () => {
     const done = await runStep(job({ kind: "box_verify", targets: [] }), deps());
     expect(done.job.results[0]?.detail).toContain("no target");
     expect(done.job.status).toBe("failed");
+  });
+});
+
+describe("ops lease", () => {
+  it("outlasts the worker maxDuration so Resume cannot claim a live step", () => {
+    const route = readFileSync("src/app/api/internal/admin-ops-worker/route.ts", "utf8");
+    const match = route.match(/export const maxDuration = (\d+);/);
+    expect(match?.[1]).toBeTruthy();
+    expect(OPS_LEASE_MS).toBeGreaterThan(Number(match?.[1]) * 1000);
   });
 });
 
