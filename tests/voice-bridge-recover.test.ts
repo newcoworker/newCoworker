@@ -10,6 +10,9 @@ import {
   performPlannedRecovery,
   planBridgeRecovery,
   requestBridgeContainerRestart,
+  requestPlatformFailoverSweep,
+  requestPlatformVmPower,
+  requestPlatformVmRead,
   runStaleBridgeRecoveries,
   staleCheckStreak
 } from "../supabase/functions/_shared/voice_bridge_recover";
@@ -62,8 +65,8 @@ describe("planBridgeRecovery", () => {
   it("does nothing without a vm id or a readable state", () => {
     expect(planBridgeRecovery({ ...base, vmId: null })).toBe("no_vm");
     expect(planBridgeRecovery({ ...base, vmId: "   " })).toBe("no_vm");
-    expect(planBridgeRecovery({ ...base, vmState: null })).toBe("vm_unknown");
-    expect(planBridgeRecovery({ ...base, vmState: "  " })).toBe("vm_unknown");
+    expect(planBridgeRecovery({ ...base, vmState: null })).toBe("restart_unknown");
+    expect(planBridgeRecovery({ ...base, vmState: "  " })).toBe("restart_unknown");
   });
 
   it("stops after the max attempts in the window, ignoring junk and out-of-window rows", () => {
@@ -96,6 +99,15 @@ describe("planBridgeRecovery", () => {
     expect(planBridgeRecovery({ ...base, vmState: "running" })).toBe("restart_bridge");
     expect(planBridgeRecovery({ ...base, vmState: "suspended" })).toBe("none");
     expect(planBridgeRecovery({ ...base, vmState: "installing" })).toBe("none");
+    expect(planBridgeRecovery({ ...base, vmState: "starting" })).toBe("none");
+    expect(planBridgeRecovery({ ...base, vmState: "maintenance" })).toBe("none");
+    expect(planBridgeRecovery({ ...base, vmState: " Maintenance " })).toBe("none");
+    const full = [
+      iso(NOW - 60 * 60 * 1000),
+      iso(NOW - 2 * 60 * 60 * 1000),
+      iso(NOW - 3 * 60 * 60 * 1000)
+    ];
+    expect(planBridgeRecovery({ ...base, vmState: "maintenance", attemptAts: full })).toBe("none");
   });
 
   it("ignores attempts outside the window so an old cap does not stick forever", () => {
@@ -425,6 +437,89 @@ describe("performPlannedRecovery", () => {
       detail: "container_failed:exit_1;restart_threw"
     });
   });
+
+  it("chains SSH, restart, and start when the VM state was unreadable", async () => {
+    const post = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: false, status: 409 })
+      .mockResolvedValueOnce({ ok: true, status: 200 });
+    await expect(
+      performPlannedRecovery({
+        action: "restart_unknown",
+        vmId: "42",
+        postVmAction: post,
+        restartContainer: async () => ({ ok: false, detail: "ssh" })
+      })
+    ).resolves.toEqual({
+      performed: "start_vm",
+      ok: true,
+      detail: "container_failed:ssh;restart_http_409;started"
+    });
+    expect(post).toHaveBeenNthCalledWith(1, "42", "restart");
+    expect(post).toHaveBeenNthCalledWith(2, "42", "start");
+
+    const restartOk = vi.fn(async () => ({ ok: true, status: 200 }));
+    await expect(
+      performPlannedRecovery({
+        action: "restart_unknown",
+        vmId: "42",
+        postVmAction: restartOk,
+        restartContainer: async () => ({ ok: false, detail: "ssh" })
+      })
+    ).resolves.toEqual({
+      performed: "restart_vm",
+      ok: true,
+      detail: "container_failed:ssh"
+    });
+    expect(restartOk).toHaveBeenCalledTimes(1);
+
+    await expect(
+      performPlannedRecovery({
+        action: "restart_unknown",
+        vmId: "42",
+        postVmAction: async () => {
+          throw new Error("");
+        },
+        restartContainer: async () => ({ ok: false, detail: "ssh" })
+      })
+    ).resolves.toMatchObject({
+      performed: "start_vm",
+      ok: false,
+      detail: "container_failed:ssh;restart_threw;start_threw"
+    });
+
+    await expect(
+      performPlannedRecovery({
+        action: "restart_unknown",
+        vmId: "42",
+        postVmAction: async (_vm, action) => {
+          if (action === "restart") return { ok: false, status: 500 };
+          throw "nope";
+        },
+        restartContainer: async () => ({ ok: false, detail: "ssh" })
+      })
+    ).resolves.toEqual({
+      performed: "start_vm",
+      ok: false,
+      detail: "container_failed:ssh;restart_http_500;start_threw"
+    });
+
+    await expect(
+      performPlannedRecovery({
+        action: "restart_unknown",
+        vmId: "42",
+        postVmAction: async (_vm, action) => {
+          if (action === "restart") return { ok: false, status: 409 };
+          return { ok: false, status: 503 };
+        },
+        restartContainer: async () => ({ ok: false, detail: "ssh" })
+      })
+    ).resolves.toEqual({
+      performed: "start_vm",
+      ok: false,
+      detail: "container_failed:ssh;restart_http_409;start_http_503"
+    });
+  });
 });
 
 describe("runStaleBridgeRecoveries", () => {
@@ -649,6 +744,43 @@ describe("runStaleBridgeRecoveries", () => {
   });
 });
 
+describe("likely cause on the recovery email", () => {
+  function localHarness() {
+    const notifyOwner = vi.fn(async (_email: { text: string }) => undefined);
+    const restartContainer = vi.fn(async () => ({ ok: true, detail: "restarted" }));
+    return {
+      notifyOwner,
+      restartContainer,
+      loadPriorStaleAts: async () => [iso(NOW - 5 * 60 * 1000)],
+      loadAttemptAts: async () => [] as string[],
+      postVmAction: async () => ({ ok: true, status: 200 }),
+      recordAttempt: async () => undefined,
+      logAttempt: async () => undefined
+    };
+  }
+
+  it("appends a trimmed cause and ignores a blank one", async () => {
+    const named = localHarness();
+    await runStaleBridgeRecoveries({
+      bridges: [{ businessId: BIZ, vmId: "42", vmState: "stopped" }],
+      nowMs: NOW,
+      ...named,
+      likelyCause: () => "  oom killer  "
+    });
+    expect(named.notifyOwner.mock.calls[0][0].text).toContain("Likely cause: oom killer");
+
+    const blank = localHarness();
+    await runStaleBridgeRecoveries({
+      bridges: [{ businessId: BIZ, vmId: "42", vmState: null }],
+      nowMs: NOW,
+      ...blank,
+      likelyCause: () => "   "
+    });
+    expect(blank.notifyOwner.mock.calls[0][0].text).not.toContain("Likely cause");
+    expect(blank.restartContainer).toHaveBeenCalled();
+  });
+});
+
 describe("recovery attempt history query", () => {
   it("filters telemetry by this tenant before the 500-row limit", () => {
     const handler = readFileSync(
@@ -660,5 +792,280 @@ describe("recovery attempt history query", () => {
     expect(filter).toBeGreaterThan(-1);
     expect(limit).toBeGreaterThan(filter);
     expect(handler).not.toContain('.select("created_at, payload")');
+    const staleLog = handler.indexOf('event: "voice_bridge_stale"');
+    const sweep = handler.lastIndexOf("requestPlatformFailoverSweep");
+    expect(sweep).toBeGreaterThan(staleLog);
+    expect(handler).not.toContain("/api/internal/vps-failover");
+    expect(handler).toContain("requestPlatformVmPower");
+    expect(handler).toContain("isHostingerMaintenanceState");
+  });
+});
+
+describe("requestPlatformVmRead", () => {
+  const args = {
+    businessId: BIZ,
+    vmId: "42",
+    platformBaseUrl: "https://app.example/",
+    bearer: "secret"
+  };
+
+  it("fails closed without a platform URL or bearer", async () => {
+    const fetchImpl = vi.fn();
+    await expect(
+      requestPlatformVmRead({ ...args, platformBaseUrl: " ", fetchImpl })
+    ).resolves.toEqual({ power: "unknown", state: null, reason: "platform_unconfigured" });
+    await expect(
+      requestPlatformVmRead({ ...args, bearer: "", fetchImpl })
+    ).resolves.toEqual({ power: "unknown", state: null, reason: "platform_unconfigured" });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("reads the success envelope and a bare body", async () => {
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ data: { state: "running", power: "running" } })
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ state: "stopped", power: "stopped", reason: null })
+      });
+    await expect(requestPlatformVmRead({ ...args, fetchImpl })).resolves.toEqual({
+      power: "running",
+      state: "running",
+      reason: null
+    });
+    await expect(requestPlatformVmRead({ ...args, fetchImpl })).resolves.toEqual({
+      power: "stopped",
+      state: "stopped",
+      reason: null
+    });
+    expect(fetchImpl.mock.calls[0][0]).toBe(
+      "https://app.example/api/internal/voice-bridge-auto-recover"
+    );
+  });
+
+  it("names HTTP errors, unreadable bodies, a missing reason, and transport failures", async () => {
+    const http = vi.fn(async () => ({ ok: false, status: 502, text: async () => "nope" }));
+    await expect(requestPlatformVmRead({ ...args, fetchImpl: http })).resolves.toMatchObject({
+      reason: "platform_http_502:nope"
+    });
+    const textThrow = vi.fn(async () => ({
+      ok: false,
+      status: 500,
+      text: async () => {
+        throw new Error("body");
+      }
+    }));
+    await expect(requestPlatformVmRead({ ...args, fetchImpl: textThrow })).resolves.toMatchObject({
+      reason: "platform_http_500:"
+    });
+    const bad = vi.fn(async () => ({ ok: true, status: 200, text: async () => "not-json" }));
+    await expect(requestPlatformVmRead({ ...args, fetchImpl: bad })).resolves.toMatchObject({
+      reason: "platform_unreadable"
+    });
+    const noReason = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ data: { power: "other", state: 1 } })
+    }));
+    await expect(requestPlatformVmRead({ ...args, fetchImpl: noReason })).resolves.toEqual({
+      power: "unknown",
+      state: null,
+      reason: "platform_no_reason"
+    });
+    const notObject = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      text: async () => "null"
+    }));
+    await expect(requestPlatformVmRead({ ...args, fetchImpl: notObject })).resolves.toEqual({
+      power: "unknown",
+      state: null,
+      reason: "platform_no_reason"
+    });
+    const numberBody = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      text: async () => "4"
+    }));
+    await expect(requestPlatformVmRead({ ...args, fetchImpl: numberBody })).resolves.toEqual({
+      power: "unknown",
+      state: null,
+      reason: "platform_no_reason"
+    });
+    const dataNotObject = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ data: "x" })
+    }));
+    await expect(requestPlatformVmRead({ ...args, fetchImpl: dataNotObject })).resolves.toEqual({
+      power: "unknown",
+      state: null,
+      reason: "platform_no_reason"
+    });
+    const named = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ power: "unknown", state: "maintenance", reason: "maintenance" })
+    }));
+    await expect(requestPlatformVmRead({ ...args, fetchImpl: named })).resolves.toEqual({
+      power: "unknown",
+      state: "maintenance",
+      reason: "maintenance"
+    });
+    const boom = vi.fn(async () => {
+      throw new Error("down");
+    });
+    await expect(requestPlatformVmRead({ ...args, fetchImpl: boom })).resolves.toMatchObject({
+      reason: "platform_transport:down"
+    });
+    const text = vi.fn(async () => {
+      throw "down";
+    });
+    await expect(requestPlatformVmRead({ ...args, fetchImpl: text })).resolves.toMatchObject({
+      reason: "platform_transport:threw"
+    });
+  });
+});
+
+describe("requestPlatformVmPower", () => {
+  const args = {
+    businessId: BIZ,
+    vmId: "42",
+    action: "start" as const,
+    platformBaseUrl: "https://app.example",
+    bearer: "secret"
+  };
+
+  it("fails closed when the platform is not configured", async () => {
+    await expect(
+      requestPlatformVmPower({ ...args, bearer: " ", fetchImpl: vi.fn() })
+    ).resolves.toEqual({ ok: false, status: 0 });
+  });
+
+  it("reads data.ok and data.status, and treats a bad body as a failure", async () => {
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ data: { ok: true, status: 200 } })
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ data: { ok: false } })
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 202,
+        text: async () => JSON.stringify({ ok: true })
+      })
+      .mockResolvedValueOnce({ ok: true, status: 200, text: async () => "nope" })
+      .mockResolvedValueOnce({ ok: false, status: 502, text: async () => "" })
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 500,
+        text: async () => {
+          throw new Error("body");
+        }
+      });
+    await expect(requestPlatformVmPower({ ...args, fetchImpl })).resolves.toEqual({
+      ok: true,
+      status: 200
+    });
+    await expect(requestPlatformVmPower({ ...args, action: "restart", fetchImpl })).resolves.toEqual({
+      ok: false,
+      status: 200
+    });
+    await expect(requestPlatformVmPower({ ...args, fetchImpl })).resolves.toEqual({
+      ok: false,
+      status: 202
+    });
+    await expect(requestPlatformVmPower({ ...args, fetchImpl })).resolves.toEqual({
+      ok: false,
+      status: 200
+    });
+    await expect(requestPlatformVmPower({ ...args, fetchImpl })).resolves.toEqual({
+      ok: false,
+      status: 502
+    });
+    await expect(requestPlatformVmPower({ ...args, fetchImpl })).resolves.toEqual({
+      ok: false,
+      status: 500
+    });
+    const boom = vi.fn(async () => {
+      throw new Error("down");
+    });
+    await expect(requestPlatformVmPower({ ...args, fetchImpl: boom })).resolves.toEqual({
+      ok: false,
+      status: 0
+    });
+  });
+});
+
+describe("requestPlatformFailoverSweep", () => {
+  it("posts candidates and reports configuration, HTTP, and transport failures", async () => {
+    const fetchImpl = vi.fn();
+    await expect(
+      requestPlatformFailoverSweep({
+        platformBaseUrl: "",
+        bearer: "secret",
+        candidates: [],
+        fetchImpl
+      })
+    ).resolves.toEqual({ ok: false, detail: "platform_unconfigured" });
+
+    const ok = vi.fn(async (_url: string) => ({ ok: true, status: 200, text: async () => "" }));
+    await expect(
+      requestPlatformFailoverSweep({
+        platformBaseUrl: "https://app.example/",
+        bearer: "secret",
+        candidates: [{ businessId: BIZ, vmId: "42", vmState: "maintenance", streak: 2 }],
+        fetchImpl: ok
+      })
+    ).resolves.toEqual({ ok: true, detail: "sweep_requested" });
+    expect(ok.mock.calls[0][0]).toBe("https://app.example/api/internal/vps-failover");
+
+    const http = vi.fn(async () => ({ ok: false, status: 500, text: async () => "x".repeat(100) }));
+    const refused = await requestPlatformFailoverSweep({
+      platformBaseUrl: "https://app.example",
+      bearer: "secret",
+      candidates: [],
+      fetchImpl: http
+    });
+    expect(refused.detail).toBe(`http_500:${"x".repeat(80)}`);
+
+    const textThrow = vi.fn(async () => ({
+      ok: false,
+      status: 502,
+      text: async () => {
+        throw new Error("body");
+      }
+    }));
+    await expect(
+      requestPlatformFailoverSweep({
+        platformBaseUrl: "https://app.example",
+        bearer: "secret",
+        candidates: [],
+        fetchImpl: textThrow
+      })
+    ).resolves.toEqual({ ok: false, detail: "http_502:" });
+
+    const boom = vi.fn(async () => {
+      throw new Error("");
+    });
+    await expect(
+      requestPlatformFailoverSweep({
+        platformBaseUrl: "https://app.example",
+        bearer: "secret",
+        candidates: [],
+        fetchImpl: boom
+      })
+    ).resolves.toEqual({ ok: false, detail: "failover_sweep_threw" });
   });
 });

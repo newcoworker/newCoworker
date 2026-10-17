@@ -1,3 +1,8 @@
+import {
+  isHostingerMaintenanceState,
+  type HostingerVmRead
+} from "./hostinger_vm_state.ts";
+
 /**
  * Auto-recovery for a voice bridge that has been stale across checks.
  *
@@ -8,7 +13,14 @@
  *     comes back with the VM.
  *   - Hostinger state "running": restart the bridge container over SSH.
  *     If that cannot be done, POST /restart on the VM as the last resort.
- *   - suspended, installing, error, or an unreadable state: do not guess.
+ *   - Hostinger state "maintenance": do not restart and do not start.
+ *     Failover to another box is a separate path, and only that path
+ *     may run, after the same stale streak.
+ *   - suspended, installing, or any other named state: do not guess.
+ *   - an unreadable state (the read failed): restart the bridge over SSH,
+ *     then POST /restart, then POST /start. The Edge cron often has no
+ *     Hostinger token, so "unknown" used to skip every outage. A hung
+ *     or stopped box stays on this path. It does not fail over.
  *
  * A 30 minute cooldown and a cap of 3 attempts per 24 hours stop a loop.
  * Every attempt is logged and the platform owner is emailed, including
@@ -37,6 +49,7 @@ export type RecoveryAction =
   | "none"
   | "start_vm"
   | "restart_bridge"
+  | "restart_unknown"
   | "history_unread";
 
 /**
@@ -82,7 +95,12 @@ export function planBridgeRecovery(args: {
   const vmId = (args.vmId ?? "").trim();
   if (!vmId) return "no_vm";
   const state = (args.vmState ?? "").trim().toLowerCase();
-  if (!state) return "vm_unknown";
+  // Maintenance is not a power action. The failover sweep owns it.
+  if (isHostingerMaintenanceState(state)) return "none";
+  // An empty read is unknown: still act, after the same caps. A named
+  // state we do not start (suspended, installing, starting) stays put.
+  const actionable = state === "" || state === "stopped" || state === "running";
+  if (!actionable) return "none";
 
   const windowStart = args.nowMs - RECOVERY_ATTEMPT_WINDOW_MS;
   const inWindow: number[] = [];
@@ -100,7 +118,7 @@ export function planBridgeRecovery(args: {
 
   if (state === "stopped") return "start_vm";
   if (state === "running") return "restart_bridge";
-  return "none";
+  return "restart_unknown";
 }
 
 export function formatRecoveryAlert(input: {
@@ -172,10 +190,126 @@ export async function requestBridgeContainerRestart(args: {
   }
 }
 
+type JsonFetch = (
+  url: string,
+  init: { method: string; headers: Record<string, string>; body: string }
+) => Promise<{ ok: boolean; status: number; text: () => Promise<string> }>;
+
+function platformUrl(baseUrl: string): string {
+  return `${baseUrl.trim().replace(/\/$/, "")}/api/internal/voice-bridge-auto-recover`;
+}
+
+/**
+ * Ask the Next.js app, which holds HOSTINGER_API_TOKEN, for one VM's state.
+ * The health cron runs on Supabase Edge, where that token is not set, so a
+ * direct GET from the Edge returns unknown on every tenant.
+ */
+export async function requestPlatformVmRead(args: {
+  businessId: string;
+  vmId: string;
+  platformBaseUrl: string;
+  bearer: string;
+  fetchImpl: JsonFetch;
+}): Promise<HostingerVmRead> {
+  const failed = (reason: string): HostingerVmRead => ({
+    power: "unknown",
+    state: null,
+    reason
+  });
+  const base = args.platformBaseUrl.trim();
+  const bearer = args.bearer.trim();
+  if (!base || !bearer) return failed("platform_unconfigured");
+  try {
+    const res = await args.fetchImpl(platformUrl(base), {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${bearer}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        businessId: args.businessId,
+        vmId: args.vmId,
+        op: "read_state"
+      })
+    });
+    let raw = "";
+    try {
+      raw = await res.text();
+    } catch {
+      raw = "";
+    }
+    if (!res.ok) return failed(`platform_http_${res.status}:${raw.slice(0, 80)}`);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return failed("platform_unreadable");
+    }
+    const envelope = parsed && typeof parsed === "object" ? (parsed as { data?: unknown }) : {};
+    const data = envelope.data && typeof envelope.data === "object" ? envelope.data : envelope;
+    const rec = data as { state?: unknown; power?: unknown; reason?: unknown };
+    const state = typeof rec.state === "string" ? rec.state : null;
+    const power =
+      rec.power === "running" || rec.power === "stopped" || rec.power === "unknown"
+        ? rec.power
+        : "unknown";
+    const reason =
+      typeof rec.reason === "string" ? rec.reason : power === "unknown" ? "platform_no_reason" : null;
+    return { power, state, reason };
+  } catch (err) {
+    return failed(`platform_transport:${thrownDetail(err, "threw")}`);
+  }
+}
+
+/** POST /start or /restart through the Next.js app when the Edge has no token. */
+export async function requestPlatformVmPower(args: {
+  businessId: string;
+  vmId: string;
+  action: "start" | "restart";
+  platformBaseUrl: string;
+  bearer: string;
+  fetchImpl: JsonFetch;
+}): Promise<{ ok: boolean; status: number }> {
+  const base = args.platformBaseUrl.trim();
+  const bearer = args.bearer.trim();
+  if (!base || !bearer) return { ok: false, status: 0 };
+  try {
+    const res = await args.fetchImpl(platformUrl(base), {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${bearer}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        businessId: args.businessId,
+        vmId: args.vmId,
+        op: args.action
+      })
+    });
+    let raw = "";
+    try {
+      raw = await res.text();
+    } catch {
+      raw = "";
+    }
+    if (!res.ok) return { ok: false, status: res.status };
+    try {
+      const parsed = JSON.parse(raw) as { data?: { ok?: unknown; status?: unknown } };
+      const data = parsed.data ?? {};
+      const status = typeof data.status === "number" ? data.status : res.status;
+      return { ok: data.ok === true, status };
+    } catch {
+      return { ok: false, status: res.status };
+    }
+  } catch {
+    return { ok: false, status: 0 };
+  }
+}
+
 export type RecoveryPerformed = "start_vm" | "restart_bridge" | "restart_vm" | "none";
 
 export async function performPlannedRecovery(args: {
-  action: "start_vm" | "restart_bridge";
+  action: "start_vm" | "restart_bridge" | "restart_unknown";
   vmId: string;
   postVmAction: (
     vmId: string,
@@ -205,20 +339,36 @@ export async function performPlannedRecovery(args: {
   if (container.ok) {
     return { performed: "restart_bridge", ok: true, detail: container.detail };
   }
+  let restartDetail: string;
+  let restartOk = false;
   try {
     const res = await args.postVmAction(args.vmId, "restart");
+    restartOk = res.ok;
+    restartDetail = res.ok
+      ? `container_failed:${container.detail}`
+      : `container_failed:${container.detail};restart_http_${res.status}`;
+  } catch (err) {
+    restartDetail = `container_failed:${container.detail};${thrownDetail(err, "restart_threw")}`;
+  }
+  // A known-running VM stops at the restart. An unknown read also tries
+  // start, because the box may be powered off and restart then refuses.
+  if (restartOk || args.action !== "restart_unknown") {
+    return { performed: "restart_vm", ok: restartOk, detail: restartDetail };
+  }
+  try {
+    const started = await args.postVmAction(args.vmId, "start");
     return {
-      performed: "restart_vm",
-      ok: res.ok,
-      detail: res.ok
-        ? `container_failed:${container.detail}`
-        : `container_failed:${container.detail};restart_http_${res.status}`
+      performed: "start_vm",
+      ok: started.ok,
+      detail: started.ok
+        ? `${restartDetail};started`
+        : `${restartDetail};start_http_${started.status}`
     };
   } catch (err) {
     return {
-      performed: "restart_vm",
+      performed: "start_vm",
       ok: false,
-      detail: `container_failed:${container.detail};${thrownDetail(err, "restart_threw")}`
+      detail: `${restartDetail};${thrownDetail(err, "start_threw")}`
     };
   }
 }
@@ -233,7 +383,8 @@ export type StaleBridgeRecoveryInput = {
 export type RecoveryAttemptRecord = {
   businessId: string;
   vmId: string;
-  performed: Exclude<RecoveryPerformed, "none">;
+  /** Planned action. `restart_unknown` is the claim; the log row names what ran. */
+  performed: Exclude<RecoveryPerformed, "none"> | "restart_unknown";
   ok: boolean;
   detail: string;
 };
@@ -276,6 +427,8 @@ export async function runStaleBridgeRecoveries(args: {
   recordAttempt: (row: RecoveryAttemptRecord) => Promise<void>;
   logAttempt: (row: RecoveryLogRecord) => Promise<void>;
   notifyOwner: (message: { subject: string; text: string }) => Promise<void>;
+  /** One line from shipped box evidence, appended to the owner email. */
+  likelyCause?: (businessId: string) => string | null;
 }): Promise<RecoveryRunResult[]> {
   const results: RecoveryRunResult[] = [];
   for (const bridge of args.bridges) {
@@ -329,7 +482,7 @@ async function recoverOne(
     attemptAts: attempts,
     nowMs: args.nowMs
   });
-  if (action !== "start_vm" && action !== "restart_bridge") {
+  if (action !== "start_vm" && action !== "restart_bridge" && action !== "restart_unknown") {
     return skipped(action, action);
   }
 
@@ -363,6 +516,10 @@ async function recoverOne(
     ok: outcome.ok,
     detail: outcome.detail
   });
+  const cause = (args.likelyCause?.(bridge.businessId) ?? "").trim();
+  if (cause) {
+    alert.text = `${alert.text}\nLikely cause: ${cause}`;
+  }
   try {
     await args.logAttempt({
       businessId: bridge.businessId,
@@ -390,4 +547,49 @@ async function recoverOne(
     detail: outcome.detail,
     notified
   };
+}
+
+export type FailoverSweepCandidate = {
+  businessId: string;
+  vmId: string;
+  vmState: string | null;
+  /** Null when the stale-history read failed. The platform must not open. */
+  streak: number | null;
+};
+
+/**
+ * Ask the Next.js app to advance maintenance failovers.
+ * An empty candidate list still runs, so a tenant already on a temp box
+ * can fail back after the stale alert has cleared.
+ * Stopped and hung boxes are not candidates. The platform rejects them.
+ */
+export async function requestPlatformFailoverSweep(args: {
+  platformBaseUrl: string;
+  bearer: string;
+  candidates: readonly FailoverSweepCandidate[];
+  fetchImpl: JsonFetch;
+}): Promise<{ ok: boolean; detail: string }> {
+  const base = args.platformBaseUrl.trim().replace(/\/$/, "");
+  const bearer = args.bearer.trim();
+  if (!base || !bearer) return { ok: false, detail: "platform_unconfigured" };
+  try {
+    const res = await args.fetchImpl(`${base}/api/internal/vps-failover`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${bearer}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ candidates: args.candidates })
+    });
+    let raw = "";
+    try {
+      raw = await res.text();
+    } catch {
+      raw = "";
+    }
+    if (!res.ok) return { ok: false, detail: `http_${res.status}:${raw.slice(0, 80)}` };
+    return { ok: true, detail: "sweep_requested" };
+  } catch (err) {
+    return { ok: false, detail: thrownDetail(err, "failover_sweep_threw") };
+  }
 }
