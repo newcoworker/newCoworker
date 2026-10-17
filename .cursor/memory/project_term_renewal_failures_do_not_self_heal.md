@@ -114,15 +114,17 @@ green sweep as this repair.
 
 ## Private repo clone (2026-10-17, BA Fitness vm 2071799)
 
-Fresh-box bootstrap (`buildDefaultPostInstallScript`) clones
-`newcoworker/newCoworker`. That URL has been the target since #1940 // pragma: allowlist secret
-(2026-10-01). The repo is private. An anonymous `git clone` on the box
+Fresh-box bootstrap (`buildDefaultPostInstallScript`) used to clone the
+private platform repo over HTTPS on the tenant VM. An anonymous `git clone`
 prompts for a username, and with no TTY the prompt dies as
 `could not read Username for 'https://github.com': No such device or address`
 after the VPS is already paid for. KYP's 2026-09-29 term renewal cloned the
-previous URL, before that retarget. Existing-box redeploys no longer git-fetch
-on the box. The credential is `NEWCOWORKER_REPO_READ_TOKEN`, falling back to // pragma: allowlist secret
-`GITHUB_DIGEST_TOKEN` (production has the digest token, and it can read the
-repo). It is written to a one-shot `GIT_ASKPASS` file and removed after the
-clone, including when clone fails. No token and no explicit `repoUrl` throws
-before a script is emitted. An explicit `repoUrl` stays anonymous.
+previous URL, before #1940 (2026-10-01) retargeted the checkout. Existing-box
+redeploys no longer git-fetch on the box.
+
+The credential stays on the server. `fetchPrivateRepoTarball` reads a
+dedicated read token, else `GITHUB_DIGEST_TOKEN`, and downloads the tarball
+before any purchase or adopt. The orchestrator pipes those bytes over SSH
+stdin and deletes the one-shot bootstrap script after bash. The script stored
+in Hostinger and written under /tmp contains no token. An explicit `repoUrl`
+stays an anonymous clone. A missing token throws before a box is bought.

@@ -1,12 +1,13 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import {
   provisionVpsForBusiness,
   buildDefaultPostInstallScript,
+  REPO_REQUIRED_ENV,
+  VPS_REPO_PATH,
   chargedVirtualMachineId,
   resolvePriceItemId,
   hostingerTermForBillingPeriod,
@@ -1389,16 +1390,24 @@ describe("buildDefaultPostInstallScript", () => {
     expect(s.length).toBeLessThan(48 * 1024);
   });
 
-  it("uses default repo URL + ref + tier when no options are passed", () => {
+  it("does not clone or embed a token when no repoUrl is passed", () => {
     const s = buildDefaultPostInstallScript();
-    expect(s).toContain("https://github.com/newcoworker/newCoworker.git");
-    expect(s).toContain("REPO_REF='main'");
     // Default tier is "standard" (now KVM 2, the Jul 2026 default flip),
     // the bootstrap loader emits `TIER='standard' VPS_SIZE='kvm2' bash …`.
     // Must be single-quoted so the values are delivered to bootstrap.sh
     // exactly as-is even if the loader is later sourced from a context that
     // mangles env propagation.
     expect(s).toContain("TIER='standard' VPS_SIZE='kvm2'");
+    expect(s).toContain(VPS_REPO_PATH);
+    expect(s).toContain(REPO_REQUIRED_ENV);
+    expect(s).toContain("private repo was not staged before bootstrap");
+    expect(s).toContain("repo not staged yet");
+    expect(s.indexOf("repo not staged yet")).toBeLessThan(s.indexOf("apt-get"));
+    expect(s).not.toContain("git clone");
+    expect(s).not.toContain("GIT_ASKPASS");
+    expect(s).not.toContain("github.com");
+    expect(s).not.toContain("test_repo_read_token");
+    execFileSync("bash", ["-n"], { input: s });
   });
 
   it("accepts custom repo URL, ref, and tier (vpsSize follows the tier default)", () => {
@@ -1414,7 +1423,9 @@ describe("buildDefaultPostInstallScript", () => {
     // receive the platform token.
     expect(s).not.toContain("test_repo_read_token");
     expect(s).not.toContain("GIT_ASKPASS");
+    expect(s).not.toContain(REPO_REQUIRED_ENV);
     expect(s).toContain('git clone --depth=1 --branch "$REPO_REF" "$REPO_URL" "$REPO_PATH"');
+    execFileSync("bash", ["-n"], { input: s });
   });
 
   it("emits an explicit vpsSize pin independently of tier (standard-on-kvm2)", () => {
@@ -1483,6 +1494,7 @@ describe("buildDefaultPostInstallScript", () => {
     expect(s).toContain("chmod 600 /root/.ssh/authorized_keys");
     // The write must land BEFORE the first apt invocation so SSH access
     // never depends on the (slow, failure-prone) package phase.
+    expect(s.indexOf("/root/.ssh/authorized_keys")).toBeLessThan(s.indexOf("repo not staged yet"));
     expect(s.indexOf("/root/.ssh/authorized_keys")).toBeLessThan(s.indexOf("apt-get"));
     // Idempotence: re-running the script must not duplicate the key line.
     expect(s).toContain(`grep -qF '${pub}' /root/.ssh/authorized_keys`);
@@ -1591,87 +1603,18 @@ describe("buildDefaultPostInstallScript", () => {
     expect(s.match(/wait_for_apt\napt-get -y -o DPkg::Lock::Timeout=300 install/)).not.toBeNull();
   });
 
-  it("clones the private repo through askpass and keeps the token out of the URL", () => {
+  it("ignores a server-side token when building the script that lands on the box", () => {
     vi.stubEnv("NEWCOWORKER_REPO_READ_TOKEN", "dedicated_token_value"); // pragma: allowlist secret
     vi.stubEnv("GITHUB_DIGEST_TOKEN", "digest_token_value");
-    const s = buildDefaultPostInstallScript();
-    expect(s).toContain("GIT_ASKPASS=");
-    expect(s).toContain("GIT_TERMINAL_PROMPT=0");
-    expect(s).toContain("dedicated_token_value");
-    expect(s).not.toContain("digest_token_value");
-    expect(s).not.toContain("x-access-token:dedicated_token_value@");
-    expect(s).toContain("https://github.com/newcoworker/newCoworker.git"); // pragma: allowlist secret
-    expect(s).toContain("|| clone_status=$?");
-    expect(s).toContain('rm -f "$askpass"');
-
-    const start = s.indexOf("askpass=$(mktemp)");
-    const end = s.indexOf("unset GIT_ASKPASS");
-    expect(start).toBeGreaterThan(-1);
-    expect(end).toBeGreaterThan(start);
-    const dir = mkdtempSync(`${tmpdir()}/askpass-`);
-    const out = `${dir}/askpass`;
-    const chunk = s
-      .slice(start, end + "unset GIT_ASKPASS".length)
-      .replace('rm -f "$askpass"', `cp "$askpass" '${out}'\n  rm -f "$askpass"`);
     try {
-      execFileSync(
-        "bash",
-        [
-          "-c",
-          `set -euo pipefail
-REPO_REF=main
-REPO_URL=https://example.com/repo.git
-REPO_PATH=/tmp/repo-does-not-matter
-git() { return 0; }
-${chunk}
-`
-        ],
-        { encoding: "utf8" }
-      );
-      const askpass = readFileSync(out, "utf8");
-      const user = execFileSync(out, ["Username for 'https://github.com': "], {
-        encoding: "utf8"
-      }).trim();
-      const secret = execFileSync(out, ["Password for 'https://x-access-token@github.com': "], {
-        encoding: "utf8"
-      }).trim();
-      expect(user).toBe("x-access-token");
-      expect(secret).toBe("dedicated_token_value");
-      expect(askpass).toContain("dedicated_token_value");
-      expect(askpass).not.toContain("digest_token_value");
+      const s = buildDefaultPostInstallScript();
+      expect(s).not.toContain("dedicated_token_value");
+      expect(s).not.toContain("digest_token_value");
+      expect(s).not.toContain("GIT_ASKPASS");
+      expect(s).not.toContain("github.com");
     } finally {
-      rmSync(dir, { recursive: true, force: true });
       vi.unstubAllEnvs();
     }
-  });
-
-  it("falls back to the digest token when the dedicated name is unset", () => {
-    vi.stubEnv("NEWCOWORKER_REPO_READ_TOKEN", ""); // pragma: allowlist secret
-    vi.stubEnv("GITHUB_DIGEST_TOKEN", "digest_token_value");
-    const s = buildDefaultPostInstallScript();
-    expect(s).toContain("digest_token_value");
-    expect(s).not.toContain("test_repo_read_token");
-    vi.unstubAllEnvs();
-  });
-
-  it("refuses an anonymous clone of the private repo when no token is set", () => {
-    vi.stubEnv("NEWCOWORKER_REPO_READ_TOKEN", ""); // pragma: allowlist secret
-    vi.stubEnv("GITHUB_DIGEST_TOKEN", "   ");
-    expect(() => buildDefaultPostInstallScript()).toThrow(/Refusing an anonymous clone/);
-    vi.unstubAllEnvs();
-  });
-
-  it("refuses a token that cannot be embedded, without echoing the token", () => {
-    vi.stubEnv("NEWCOWORKER_REPO_READ_TOKEN", "sekret$token"); // pragma: allowlist secret
-    let message = "";
-    try {
-      buildDefaultPostInstallScript();
-    } catch (err) {
-      message = err instanceof Error ? err.message : String(err);
-    }
-    expect(message).toMatch(/cannot be embedded/);
-    expect(message).not.toContain("sekret$token");
-    vi.unstubAllEnvs();
   });
 });
 

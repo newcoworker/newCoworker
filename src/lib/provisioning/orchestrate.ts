@@ -3,8 +3,12 @@ import {
   provisionVpsForBusiness,
   buildDefaultPostInstallScript,
   chargedVirtualMachineId,
+  VPS_REPO_PATH,
+  VPS_BOOTSTRAP_SCRIPT_PATH,
+  REPO_REQUIRED_ENV,
   type ProvisionVpsForBusinessResult
 } from "@/lib/hostinger/provision";
+import { fetchPrivateRepoTarball } from "@/lib/hostinger/repo-archive";
 import { adoptVpsForBusiness } from "@/lib/hostinger/adopt";
 import { resolvePaidThroughForBillingSub } from "@/lib/hostinger/paid-through";
 import {
@@ -276,6 +280,11 @@ export type RemoteExecutor = (args: {
   privateKeyPem: string;
   command: string;
   /**
+   * Payload for the remote command's stdin. The bootstrap pass sends the
+   * repo tarball here so the token never appears in the command string.
+   */
+  stdin?: string;
+  /**
    * Tenant key row for host-key pinning (G7). When present, the production
    * executor verifies strictly against the row's recorded fingerprint (or
    * captures it on first connect). Injected test executors may ignore it.
@@ -290,13 +299,15 @@ const defaultRemoteExecutor: RemoteExecutor = (args) =>
         host: args.host,
         username: args.username,
         privateKeyPem: args.privateKeyPem,
-        command: args.command
+        command: args.command,
+        stdin: args.stdin
       })
     : sshExec({
         host: args.host,
         username: args.username,
         privateKeyPem: args.privateKeyPem,
-        command: args.command
+        command: args.command,
+        stdin: args.stdin
       });
 /* c8 ignore stop */
 
@@ -324,13 +335,20 @@ const defaultRemoteExecutor: RemoteExecutor = (args) =>
  * after this wait returns and re-grabs the lock, apt-get blocks for up
  * to 5 minutes instead of failing immediately.
  */
-function buildBootstrapSshCommand(bootstrapB64: string): string {
+function buildBootstrapSshCommand(bootstrapB64: string, stageArchive: boolean): string {
+  // The tarball rides stdin. cloud-init is waited out first so a first-boot
+  // hook can exit before we replace the tree and run the real bootstrap.
+  const stage = stageArchive
+    ? `rm -rf ${VPS_REPO_PATH} && mkdir -p ${VPS_REPO_PATH} && base64 -d | tar -xz --strip-components=1 -C ${VPS_REPO_PATH} && `
+    : "";
   return (
     `cloud-init status --wait 2>/dev/null || true; ` +
+    stage +
     `printf '%s' '${bootstrapB64}' ` +
-    `| base64 -d > /tmp/newcoworker-bootstrap.sh ` +
-    `&& chmod +x /tmp/newcoworker-bootstrap.sh ` +
-    `&& bash /tmp/newcoworker-bootstrap.sh`
+    `| base64 -d > ${VPS_BOOTSTRAP_SCRIPT_PATH} ` +
+    `&& chmod +x ${VPS_BOOTSTRAP_SCRIPT_PATH} ` +
+    `&& ${REPO_REQUIRED_ENV}=1 bash ${VPS_BOOTSTRAP_SCRIPT_PATH}; ` +
+    `bootstrap_status=$?; rm -f ${VPS_BOOTSTRAP_SCRIPT_PATH}; exit $bootstrap_status`
   );
 }
 
@@ -362,10 +380,17 @@ async function runRemoteBootstrapInternal(input: {
   /** Key row for host-key pinning (captured on this first connect). */
   sshKeyRow?: HostKeyPinnable;
   sleep?: (ms: number) => Promise<void>;
+  /**
+   * Private-repo snapshot downloaded on the server. Null only when a test
+   * double skips staging. Production always passes the bytes, fetched
+   * before any purchase.
+   */
+  repoArchive: Buffer | null;
 }): Promise<SshExecResult> {
   const script = buildDefaultPostInstallScript({ tier: input.tier, vpsSize: input.vpsSize });
   const b64 = Buffer.from(script, "utf8").toString("base64");
-  const cmd = buildBootstrapSshCommand(b64);
+  const archive = input.repoArchive;
+  const cmd = buildBootstrapSshCommand(b64, archive !== null);
   return runWithSshConnectRetry(
     () =>
       input.remoteExec({
@@ -373,7 +398,8 @@ async function runRemoteBootstrapInternal(input: {
         username: input.username,
         privateKeyPem: input.privateKeyPem,
         command: cmd,
-        sshKeyRow: input.sshKeyRow
+        sshKeyRow: input.sshKeyRow,
+        ...(archive !== null ? { stdin: archive.toString("base64") } : {})
       }),
     input.sleep ? { sleep: input.sleep } : undefined
   );
@@ -2091,6 +2117,11 @@ async function runOrchestrator(
     /* c8 ignore stop */
   }
 
+  // Download the private repo before any purchase or adopt. A missing
+  // credential or a GitHub failure must not buy or recreate a box. The
+  // token stays in this process; the box receives the tarball over SSH.
+  const repoArchive = await fetchPrivateRepoTarball();
+
   // Phase 1: get a VPS. Adopt-first (fleet economics Phase B): Hostinger
   // boxes are non-refundable for us until ≈Dec 30 2026, so a pooled
   // matching-size VM is reused via the no-purchase setup/recreate path
@@ -2144,12 +2175,14 @@ async function runOrchestrator(
   //      accounts that don't already own a VPS. Without this fallback,
   //      first-time provisions would never get past `running`.
   //   2. Idempotent re-runs: when PIS *did* attach + complete, this SSH
-  //      pass is a quick \`git fetch\` + idempotent \`bash bootstrap.sh\`
-  //      verification. When it *didn't*, this pass is the only bootstrap.
+  //      pass extracts the repo tarball and runs idempotent
+  //      \`bash bootstrap.sh\`. When it *didn't*, this pass is the only
+  //      bootstrap.
   //
   // The script content is the slim loader from
-  // `buildDefaultPostInstallScript({ tier })`; it clones the repo, drops
-  // /opt/deploy-client.sh, and exec's the FULL `vps/scripts/bootstrap.sh`
+  // `buildDefaultPostInstallScript({ tier })`. The private tree arrives
+  // as SSH stdin, not as a clone. The loader installs
+  // /opt/deploy-client.sh and execs the FULL `vps/scripts/bootstrap.sh`
   // (system hardening, Docker, Ollama, Rowboat compose, cloudflared
   // install). Failure here is fatal: the deploy phase below needs
   // /opt/deploy-client.sh AND a healthy Rowboat stack to even start, so we
@@ -2217,7 +2250,8 @@ async function runOrchestrator(
     // fingerprint onto the key row; the deploy call below then verifies
     // strictly against it.
     sshKeyRow: provisioned.sshKey,
-    sleep: deps?.sleep
+    sleep: deps?.sleep,
+    repoArchive
   });
 
   if (bootstrapResult.exitCode !== 0) {

@@ -1,5 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
+vi.mock("@/lib/hostinger/repo-archive", () => ({
+  fetchPrivateRepoTarball: vi.fn(async () => null)
+}));
+
 vi.mock("fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("fs")>();
   return {
@@ -41,6 +45,12 @@ import {
 } from "@/lib/provisioning/progress";
 import * as fs from "fs";
 import type { ProvisionVpsForBusinessResult } from "@/lib/hostinger/provision";
+import {
+  REPO_REQUIRED_ENV,
+  VPS_BOOTSTRAP_SCRIPT_PATH,
+  VPS_REPO_PATH
+} from "@/lib/hostinger/provision";
+import { fetchPrivateRepoTarball } from "@/lib/hostinger/repo-archive";
 import type { SshExecResult } from "@/lib/hostinger/ssh";
 
 vi.mock("@/lib/db/businesses", () => ({
@@ -3336,6 +3346,47 @@ describe("provisioning/orchestrate", () => {
       expect(bootstrapCmd).toContain("|| true");
       // Deploy is the existing /opt/deploy-client.sh path with env injection.
       expect(deployCmd).toContain("/opt/deploy-client.sh");
+      // The script is removed after bash. Staging is skipped when the
+      // archive double returns null, which is the default in this file.
+      expect(bootstrapCmd).toContain(`rm -f ${VPS_BOOTSTRAP_SCRIPT_PATH}`);
+      expect(bootstrapCmd).toContain(`${REPO_REQUIRED_ENV}=1`);
+      expect(bootstrapCmd).not.toContain("tar -xz");
+    });
+
+    it("does not buy or adopt a box when the private repo cannot be downloaded", async () => {
+      vi.mocked(fetchPrivateRepoTarball).mockRejectedValueOnce(
+        new Error("repo tarball HTTP 503")
+      );
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("42"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-no-archive", tier: "starter" },
+          { vpsProvisioner, remoteExec }
+        )
+      ).rejects.toThrow(/repo tarball HTTP 503/);
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+      expect(remoteExec).not.toHaveBeenCalled();
+    });
+
+    it("extracts the repo tarball over SSH stdin and does not put the bytes in the command", async () => {
+      const bytes = Buffer.from("not-a-token");
+      vi.mocked(fetchPrivateRepoTarball).mockResolvedValueOnce(bytes);
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("42"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      await orchestrateProvisioning(
+        { businessId: "biz-archive", tier: "starter" },
+        { vpsProvisioner, remoteExec }
+      );
+      const first = remoteExec.mock.calls[0][0] as { command: string; stdin?: string };
+      expect(first.command).toContain("tar -xz");
+      expect(first.command).toContain(`--strip-components=1 -C ${VPS_REPO_PATH}`);
+      expect(first.command).toContain(`${REPO_REQUIRED_ENV}=1`);
+      expect(first.command).toContain(`rm -f ${VPS_BOOTSTRAP_SCRIPT_PATH}`);
+      expect(first.command).toContain("bootstrap_status=$?");
+      expect(first.stdin).toBe(bytes.toString("base64"));
+      expect(first.command).not.toContain("not-a-token");
+      expect(first.command).not.toContain(bytes.toString("base64"));
     });
 
     it("records `vps_bootstrapping` then `vps_bootstrapped` progress rows", async () => {

@@ -622,10 +622,10 @@ if [[ -d "${NEWCOWORKER_REPO_PATH}/.git" ]]; then
       "origin/${NEWCOWORKER_REPO_REF}" || true
 else
   # `--depth=1 --branch` is much faster and avoids ~100 MB of history we never
-  # need on a VPS. The repo is private. The slim post-install loader clones it
-  # with a one-shot askpass credential before this script runs, so this branch
-  # is only a missing checkout. A failure here warns and continues. Do not put
-  # a token in this URL: the loader already treats a failed clone as fatal.
+  # need on a VPS. The repo is private. The orchestrator extracts a tarball
+  # into this path before the SSH pass, so this branch is only a missing
+  # checkout. An anonymous clone failure warns and continues. Do not put a
+  # token in this URL.
   git clone --depth=1 --branch "${NEWCOWORKER_REPO_REF}" \
     "${NEWCOWORKER_REPO_URL}" "${NEWCOWORKER_REPO_PATH}" || \
     log "WARN: git clone ${NEWCOWORKER_REPO_URL} failed; voice-bridge source will be missing until deploy-client.sh re-syncs."

@@ -690,7 +690,7 @@ export async function provisionVpsForBusiness(
  *      `src/lib/provisioning/orchestrate.ts`.
  *
  * Both invocations converge to the same end state because the script is
- * idempotent: it stages git+curl, clones our repo, installs deploy-client.sh
+ * idempotent: it stages git+curl, uses the repo the orchestrator already extracted (an explicit repoUrl is cloned anonymously), installs deploy-client.sh
  * to /opt/, and then *delegates the heavy lifting to the FULL
  * `vps/scripts/bootstrap.sh`* in the repo. Keeping the heavy bootstrap in a
  * tracked file (rather than inlining it here) means changes to system
@@ -702,64 +702,16 @@ export async function provisionVpsForBusiness(
  * stay slim, bootstrap.sh on the cloned repo is unbounded.
  */
 
-const PUBLIC_REPO_URL = "https://github.com/newcoworker/newCoworker.git"; // pragma: allowlist secret
-
+/** Filesystem path of the staged platform repo on a tenant box. */
+export const VPS_REPO_PATH = "/opt/newcoworker-repo"; // pragma: allowlist secret
+/** One-shot bootstrap script. The SSH command removes it after bash. */
+export const VPS_BOOTSTRAP_SCRIPT_PATH = "/tmp/newcoworker-bootstrap.sh"; // pragma: allowlist secret
 /**
- * Credential for cloning the private repo onto a fresh box.
- *
- * `NEWCOWORKER_REPO_READ_TOKEN` is the dedicated read token. Production // pragma: allowlist secret
- * Vercel does not have that name yet. It does have `GITHUB_DIGEST_TOKEN`,
- * a classic PAT with `repo` scope, which is what let the weekly digest
- * read this private repo and what a fresh box needs in order to clone.
- * A narrower token can replace it by setting the dedicated name. No token
- * means we refuse the script: an anonymous clone buys a box and then dies
- * at git's username prompt.
+ * Set only on the orchestrator SSH pass. Hostinger's first-boot hook leaves
+ * it unset and exits before apt when the tree is not there yet.
  */
-function readRepoReadToken(): string | null {
-  const dedicated = process.env.NEWCOWORKER_REPO_READ_TOKEN?.trim(); // pragma: allowlist secret
-  if (dedicated) return dedicated;
-  const digest = process.env.GITHUB_DIGEST_TOKEN?.trim();
-  return digest ? digest : null;
-}
-
-function assertEmbeddableRepoReadToken(token: string): void {
-  if (!/^[A-Za-z0-9_]+$/.test(token)) {
-    throw new Error(
-      "buildDefaultPostInstallScript: repo read token has characters that cannot be embedded in the askpass file"
-    );
-  }
-}
-
-function repoCloneCommand(token: string | null): string {
-  const fatal =
-    'echo "[newcoworker] FATAL: repo clone failed, bootstrap cannot proceed"'; // pragma: allowlist secret
-  if (!token) {
-    return `  git clone --depth=1 --branch "$REPO_REF" "$REPO_URL" "$REPO_PATH" || \\
-    { ${fatal}; exit 1; }`;
-  }
-  // The askpass file is removed even when clone fails. A bare `git clone`
-  // under `set -e` would exit first and leave the token on disk.
-  const askpass = [
-    "#!/bin/sh",
-    'case "$1" in',
-    "  *Username*) printf '%s\\n' x-access-token ;;",
-    `  *) printf '%s\\n' ${bashSingleQuote(token)} ;;`,
-    "esac",
-    ""
-  ].join("\n");
-  return `  askpass=$(mktemp)
-  printf '%s\\n' ${bashSingleQuote(askpass)} > "$askpass"
-  chmod 700 "$askpass"
-  clone_status=0
-  GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 git clone --depth=1 --branch "$REPO_REF" "$REPO_URL" "$REPO_PATH" || clone_status=$?
-  rm -f "$askpass"
-  unset GIT_ASKPASS
-  if [[ $clone_status -ne 0 ]]; then
-    ${fatal}
-    exit 1
-  fi`;
-}
-
+export const REPO_REQUIRED_ENV = "NEWCOWORKER_REPO_REQUIRED"; // pragma: allowlist secret
+const BOOT_LOG_TAG = "[newcoworker]"; // pragma: allowlist secret
 export function buildDefaultPostInstallScript(opts?: {
   repoUrl?: string;
   repoRef?: string;
@@ -797,21 +749,13 @@ export function buildDefaultPostInstallScript(opts?: {
    */
   authorizedSshPublicKey?: string | null;
 }): string {
-  // The repo has been private since the move in #1940. An anonymous
-  // `git clone` on the box prompts for a username, and with no TTY that
-  // prompt dies as "could not read Username for 'https://github.com':
-  // No such device or address" after the VPS is already paid for (BA
-  // Fitness vm 2071799, 2026-10-17). The credential stays in a one-shot
-  // askpass file so a failed clone's git error does not echo the token.
-  const repoReadToken = opts?.repoUrl ? null : readRepoReadToken();
-  if (!opts?.repoUrl && !repoReadToken) {
-    throw new Error(
-      "buildDefaultPostInstallScript: the repo is private and no GitHub read token is set " +
-        "(NEWCOWORKER_REPO_READ_TOKEN or GITHUB_DIGEST_TOKEN). Refusing an anonymous clone." // pragma: allowlist secret
-    );
-  }
-  if (repoReadToken) assertEmbeddableRepoReadToken(repoReadToken);
-  const repoUrl = opts?.repoUrl ?? PUBLIC_REPO_URL;
+  // The platform repo is private. The script that lands on the box and in
+  // Hostinger's post-install storage must not carry a GitHub token: that
+  // copy is world-readable on the VM and kept by Hostinger. The orchestrator
+  // downloads a tarball with the server-side token and extracts it over SSH
+  // before this script runs. An explicit repoUrl is a public fork and stays
+  // an anonymous clone.
+  const repoUrl = opts?.repoUrl ?? null;
   const repoRef = opts?.repoRef ?? "main";
   const tier = opts?.tier ?? "standard";
   const vpsSize = resolveVpsSize(tier, opts?.vpsSize);
@@ -824,7 +768,7 @@ export function buildDefaultPostInstallScript(opts?: {
   // the single-quote emission below, callers should never reach the script
   // generator with hostile input, but we belt-and-suspenders it because this
   // script runs as root on a fresh VPS.
-  assertSafeRepoUrl(repoUrl);
+  if (repoUrl !== null) assertSafeRepoUrl(repoUrl);
   assertSafeRepoRef(repoRef);
   assertSafeTier(tier);
   if (authorizedKey !== null) {
@@ -832,6 +776,39 @@ export function buildDefaultPostInstallScript(opts?: {
   }
   // vpsSize needs no assert: `resolveVpsSize` whitelists to kvm1|kvm2|kvm4|kvm8
   // (any other input, including hostile strings, falls to the tier default).
+
+  const privateRepoGuard = repoUrl
+    ? ""
+    : `
+REPO_PATH="${VPS_REPO_PATH}"
+# The tree is delivered by the orchestrator over SSH. Hostinger's first-boot
+# hook runs this script before that delivery, with no credential available.
+# Exit before apt so cloud-init can finish and SSH can connect. The SSH pass
+# sets ${REPO_REQUIRED_ENV}=1, so a missing tree there is a hard failure.
+if [[ ! -f "$REPO_PATH/vps/scripts/bootstrap.sh" ]]; then
+  if [[ "\${${REPO_REQUIRED_ENV}:-}" == "1" ]]; then
+    echo "${BOOT_LOG_TAG} FATAL: private repo was not staged before bootstrap"
+    exit 1
+  fi
+  echo "${BOOT_LOG_TAG} repo not staged yet; the orchestrator delivers it over SSH"
+  exit 0
+fi
+`;
+  const forkClone = repoUrl
+    ? `
+REPO_URL=${bashSingleQuote(repoUrl)}
+REPO_REF=${bashSingleQuote(repoRef)}
+REPO_PATH="${VPS_REPO_PATH}"
+mkdir -p "$(dirname "$REPO_PATH")"
+if [[ -d "$REPO_PATH/.git" ]]; then
+  git -C "$REPO_PATH" fetch --depth=1 origin "$REPO_REF" || true
+  git -C "$REPO_PATH" checkout -B "$REPO_REF" "origin/$REPO_REF" || true
+else
+  git clone --depth=1 --branch "$REPO_REF" "$REPO_URL" "$REPO_PATH" || \\
+    { echo "${BOOT_LOG_TAG} FATAL: repo clone failed, bootstrap cannot proceed"; exit 1; }
+fi
+`
+    : "";
 
   return `#!/bin/bash
 # newCoworker VPS bootstrap (slim loader).
@@ -842,7 +819,7 @@ export function buildDefaultPostInstallScript(opts?: {
 #     PIS-eligible (see src/lib/hostinger/provision.ts header).
 #
 # Both paths are idempotent: re-running this script is a no-op except for a
-# fresh \`git fetch\` + \`bash bootstrap.sh\` (which is itself idempotent).
+# \`bash bootstrap.sh\` (itself idempotent). An explicit fork URL also git-fetches.
 set -euo pipefail
 exec > >(tee -a /post_install.log) 2>&1
 echo "[newcoworker] post_install start: $(date -Is)"
@@ -859,6 +836,7 @@ chmod 600 /root/.ssh/authorized_keys
 `
     : ""
 }
+${privateRepoGuard}
 # Race protection for the dual-path bootstrap (Hostinger PIS + orchestrator
 # SSH fallback). When PIS attaches successfully, Hostinger's cloud-init
 # executes THIS script via its \`runcmd\` module during first-boot. We
@@ -902,21 +880,7 @@ apt-get -y -o DPkg::Lock::Timeout=300 update
 wait_for_apt
 apt-get -y -o DPkg::Lock::Timeout=300 install --no-install-recommends git curl ca-certificates
 
-# Stage the newCoworker repo. Values are emitted in single quotes so bash
-# performs NO interpolation on them, this neutralises \`$(...)\`, backticks,
-# and \\ even if the JS-side validators ever regress. Do not switch these
-# back to double quotes.
-REPO_URL=${bashSingleQuote(repoUrl)}
-REPO_REF=${bashSingleQuote(repoRef)}
-REPO_PATH="/opt/newcoworker-repo"
-mkdir -p "$(dirname "$REPO_PATH")"
-if [[ -d "$REPO_PATH/.git" ]]; then
-  git -C "$REPO_PATH" fetch --depth=1 origin "$REPO_REF" || true
-  git -C "$REPO_PATH" checkout -B "$REPO_REF" "origin/$REPO_REF" || true
-else
-${repoCloneCommand(repoReadToken)}
-fi
-
+${forkClone}
 # Install deploy-client.sh into /opt so the orchestrator's SSH exec finds it
 # at a stable path. Done BEFORE running the full bootstrap so a partial
 # bootstrap failure still leaves /opt/deploy-client.sh in place, letting

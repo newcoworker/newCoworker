@@ -117,9 +117,3 @@ const LIVE_CREDENTIAL_ENV_VARS = [
 for (const name of LIVE_CREDENTIAL_ENV_VARS) {
   delete process.env[name];
 }
-
-// Fresh-box bootstrap refuses to emit a clone script unless a GitHub read
-// token is set. Unit tests build that script on the purchase and SSH paths.
-// This fixture is not a credential. A test that needs the missing-token
-// throw stubs the variable to an empty string.
-process.env.NEWCOWORKER_REPO_READ_TOKEN = "test_repo_read_token"; // pragma: allowlist secret
