@@ -1,15 +1,31 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, it, expect, vi, type Mock } from "vitest";
 import {
   DEFAULT_BRIDGE_STALE_SECONDS,
   DEFAULT_SETTLEMENT_STUCK_SECONDS,
+  applyVmState,
   computeStaleBridges,
   computeStuckSettlements,
   attachVmPowerToStaleBridges,
+  countBoxRows,
+  countCentralRows,
   formatAlertSummary,
+  formatHealthAlertSubject,
+  formatRecoveryEmail,
+  formatRecoverySubject,
   formatStaleBridgeLogMessage,
+  loadBridgeActivityCounts,
+  loadVoiceHealthOutageHistory,
+  outageAlertTelemetry,
   parsePositiveInt,
+  planVoiceHealthEmails,
   postWebhook,
+  recoveredTelemetry,
+  withStaleAlertContext,
+  withStuckAlertContext,
   type AlertPayload,
+  type StaleBridge,
   formatAlertEmailBody
 } from "../supabase/functions/_shared/voice_bridge_health";
 
@@ -446,7 +462,7 @@ describe("formatAlertEmailBody", () => {
     }));
     const body = formatAlertEmailBody({ ...payload, stale_bridges: many, stuck_settlements: [] });
     expect(body).toContain("and 30 more");
-    expect(body.length).toBeLessThan(4000);
+    expect(body.length).toBeLessThan(15000);
   });
 
   it("omits a section that has nothing in it", () => {
@@ -541,5 +557,1034 @@ describe("attachVmPowerToStaleBridges", () => {
     expect(lookup).toHaveBeenCalledTimes(2);
     expect(lookup).toHaveBeenNthCalledWith(1, "42");
     expect(lookup).toHaveBeenNthCalledWith(2, "99");
+  });
+});
+
+const BA = "621a5b0d-c2ad-449f-9d74-9d50e7b27fa3";
+const H1 = "2026-10-16T12:04:00.000Z";
+const NOW = Date.parse("2026-10-16T12:13:00.000Z");
+
+function baBridge(over: Partial<StaleBridge> = {}): StaleBridge {
+  return {
+    business_id: BA,
+    business_name: "BA Fitness",
+    plan: "standard",
+    bridge_last_heartbeat_at: H1,
+    age_seconds: 540,
+    vm_power: "running",
+    forward_to_e164: "+16025551234",
+    activity: { calls: 2, reservations: 1, missed_call_texts: 0 },
+    ...over
+  };
+}
+
+describe("readable voice health email", () => {
+  const payload = {
+    generated_at: "2026-10-16T12:13:00.000Z",
+    stale_bridges: [baBridge()],
+    stuck_settlements: [] as AlertPayload["stuck_settlements"],
+    thresholds: { bridge_stale_seconds: 300, settlement_stuck_seconds: 1800 }
+  };
+
+  it("names the business, the MST clock, the masked route, and the next step", () => {
+    const body = formatAlertEmailBody(payload);
+    expect(formatHealthAlertSubject({ stale: payload.stale_bridges, stuck: [], reminder: false })).toBe(
+      "BA Fitness voice bridge silent 9 min"
+    );
+    expect(body).toContain("BA Fitness (621a5b0d, Standard)");
+    expect(body).toContain("silent for 9 min");
+    expect(body).toContain("5:04 AM MST");
+    expect(body).toContain("2026-10-16T12:04:00Z UTC");
+    expect(body).toContain("VM power: running. Condition: bridge stale.");
+    expect(body).toContain("Inbound calls right now: forwarded to ***-***-1234.");
+    expect(body).not.toContain("602555");
+    expect(body).not.toContain("+16025551234");
+    expect(body).toContain("Since that heartbeat: 2 calls, 1 voice reservation, 0 missed-call texts.");
+    expect(body).toContain(`Admin: https://www.newcoworker.com/admin/${BA}`); // pragma: allowlist secret
+    expect(body).toContain("Next step: Verify box, then Redeploy voice bridge.");
+  });
+
+  it("uses a count subject when several bridges are silent, and names a stuck settlement", () => {
+    const stuck = {
+      call_control_id: "v3:abc",
+      business_id: BA,
+      business_name: "BA Fitness",
+      plan: "enterprise",
+      first_signal_at: "2026-10-16T10:00:00.000Z",
+      age_seconds: 7200
+    };
+    expect(
+      formatHealthAlertSubject({
+        stale: [baBridge(), baBridge({ business_id: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", business_name: "Other" })],
+        stuck: [],
+        reminder: false
+      })
+    ).toBe("2 voice bridges silent");
+    expect(
+      formatHealthAlertSubject({
+        stale: [baBridge(), baBridge({ business_id: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb" })],
+        stuck: [stuck, { ...stuck, call_control_id: "v3:def" }],
+        reminder: true
+      })
+    ).toBe("Reminder: 2 voice bridges silent, 2 settlements stuck");
+    expect(formatHealthAlertSubject({ stale: [baBridge()], stuck: [stuck], reminder: false })).toBe(
+      "BA Fitness voice bridge silent 9 min, 1 settlement stuck"
+    );
+    expect(formatHealthAlertSubject({ stale: [], stuck: [stuck], reminder: false })).toBe(
+      "BA Fitness voice settlement stuck 2 hr"
+    );
+    expect(
+      formatHealthAlertSubject({
+        stale: [],
+        stuck: [stuck, { ...stuck, call_control_id: "v3:def", age_seconds: 7500 }],
+        reminder: false
+      })
+    ).toBe("2 voice settlements stuck");
+    expect(formatHealthAlertSubject({ stale: [], stuck: [], reminder: false })).toBe("Voice bridge health");
+    expect(
+      formatHealthAlertSubject({
+        stale: [],
+        stuck: [{ ...stuck, age_seconds: -1 }],
+        reminder: false
+      })
+    ).toBe("BA Fitness voice settlement stuck never reported");
+    const body = formatAlertEmailBody({ ...payload, stale_bridges: [], stuck_settlements: [stuck], reminder: true });
+    expect(body).toContain("Reminder: this outage is still open.");
+    expect(body).toContain("v3:abc for BA Fitness (621a5b0d, Enterprise).");
+    expect(body).toContain("Unfinalized for 2 hr.");
+    expect(body).toContain("3:00 AM MST");
+  });
+
+  it("says voicemail, unknown, or a hidden short number, and spells other plans", () => {
+    const voicemail = formatAlertEmailBody({
+      ...payload,
+      stale_bridges: [baBridge({ forward_to_e164: null, plan: "starter", vm_power: "stopped", vm_state: "suspended" })]
+    });
+    expect(voicemail).toContain("Inbound calls right now: voicemail.");
+    expect(voicemail).toContain("(621a5b0d, Starter)");
+    expect(voicemail).toContain("VM power: suspended. Condition: server powered off.");
+    const unknown = formatAlertEmailBody({
+      ...payload,
+      stale_bridges: [baBridge({ forward_to_e164: "   ", business_name: "  \n", plan: "  ", vm_state: "  " })]
+    });
+    expect(unknown).toContain("Inbound calls right now: voicemail.");
+    expect(unknown).toContain("621a5b0d (621a5b0d, plan unknown)");
+    const unloadedRoute = formatAlertEmailBody({
+      ...payload,
+      stale_bridges: [baBridge({ forward_to_e164: undefined })]
+    });
+    expect(unloadedRoute).toContain("Inbound calls right now: unknown.");
+    expect(unknown).toContain("VM power: running. Condition: bridge stale.");
+    const hidden = formatAlertEmailBody({
+      ...payload,
+      stale_bridges: [baBridge({ forward_to_e164: "+123", plan: "White Glove" })]
+    });
+    expect(hidden).toContain("forwarded to a configured number.");
+    expect(hidden).toContain("White Glove");
+    expect(hidden).not.toContain("+123");
+    const intl = formatAlertEmailBody({
+      ...payload,
+      stale_bridges: [baBridge({ forward_to_e164: "+442079460958", bridge_last_heartbeat_at: "not-a-date" })]
+    });
+    expect(intl).toContain("forwarded to ***0958.");
+    expect(intl).not.toContain("44207946");
+    expect(intl).toContain("Last heartbeat: not-a-date.");
+  });
+
+  it("counts a bridge that never reported as never, and spells capped or unknown activity", () => {
+    const never = formatAlertEmailBody({
+      ...payload,
+      stale_bridges: [baBridge({ bridge_last_heartbeat_at: null, age_seconds: -1, activity: null })]
+    });
+    expect(formatHealthAlertSubject({
+      stale: [baBridge({ bridge_last_heartbeat_at: null, age_seconds: -1, business_name: "Line\nBreak Gym" })],
+      stuck: [],
+      reminder: false
+    })).toBe("Line Break Gym voice bridge silent, never reported");
+    expect(never).toContain("silent for never reported");
+    expect(never).toContain("Last heartbeat: never.");
+    expect(never).toContain("not counted (no heartbeat to measure from)");
+    const unloaded = formatAlertEmailBody({
+      ...payload,
+      stale_bridges: [baBridge({ activity: undefined, age_seconds: 20 })]
+    });
+    expect(unloaded).toContain("Since that heartbeat: not loaded.");
+    expect(formatHealthAlertSubject({ stale: [baBridge({ age_seconds: 20 })], stuck: [], reminder: false })).toBe(
+      "BA Fitness voice bridge silent 1 min"
+    );
+    expect(formatHealthAlertSubject({ stale: [baBridge({ age_seconds: 7500 })], stuck: [], reminder: false })).toBe(
+      "BA Fitness voice bridge silent 2 hr 5 min"
+    );
+    const capped = formatAlertEmailBody({
+      ...payload,
+      stale_bridges: [
+        baBridge({
+          activity: {
+            calls: null,
+            reservations: 0,
+            missed_call_texts: 1000,
+            calls_capped: false,
+            missed_call_texts_capped: true
+          }
+        })
+      ]
+    });
+    expect(capped).toContain("calls unknown, 0 voice reservations, 1000 or more missed-call texts.");
+    const one = formatAlertEmailBody({
+      ...payload,
+      stale_bridges: [baBridge({ activity: { calls: 1, reservations: 1, missed_call_texts: 1 } })]
+    });
+    expect(one).toContain("1 call, 1 voice reservation, 1 missed-call text.");
+    const rawSignal = formatAlertEmailBody({
+      ...payload,
+      stale_bridges: [],
+      stuck_settlements: [
+        {
+          call_control_id: "v3:raw",
+          business_id: "short",
+          first_signal_at: "nope",
+          age_seconds: 3600
+        }
+      ]
+    });
+    expect(rawSignal).toContain("First signal: nope.");
+    expect(rawSignal).toContain("short (short, plan unknown)");
+  });
+
+  it("describes a recovery, including a bridge that had never reported", () => {
+    const one = {
+      outage_key: `stale:${BA}:${H1}`,
+      business_id: BA,
+      business_name: "BA Fitness",
+      plan: "standard",
+      silent_heartbeat_at: H1,
+      recovered_heartbeat_at: "2026-10-16T12:18:00.000Z",
+      downtime_seconds: 840,
+      downtime_from: "heartbeat" as const,
+      opened_at: "2026-10-16T12:09:00.000Z"
+    };
+    expect(formatRecoverySubject([one])).toBe("BA Fitness voice bridge recovered after 14 min");
+    const body = formatRecoveryEmail([one], "2026-10-16T12:18:00.000Z");
+    expect(body).toContain("A voice bridge is heartbeating again.");
+    expect(body).toContain("Downtime: 14 min.");
+    expect(body).toContain("Last silent heartbeat: Oct 16, 2026, 5:04 AM MST");
+    expect(body).toContain("Recovered heartbeat:");
+    expect(body).toContain(`https://www.newcoworker.com/admin/${BA}`); // pragma: allowlist secret
+    const fromAlert = {
+      ...one,
+      silent_heartbeat_at: null,
+      downtime_from: "alert" as const,
+      business_name: null,
+      plan: null
+    };
+    const several = formatRecoveryEmail(
+      [
+        fromAlert,
+        {
+          ...one,
+          business_id: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+          silent_heartbeat_at: "not-a-date",
+          recovered_heartbeat_at: "not-a-date"
+        },
+        { ...one, silent_heartbeat_at: null, downtime_from: "heartbeat" as const }
+      ],
+      "2026-10-16T12:18:00.000Z"
+    );
+    expect(formatRecoverySubject([one, fromAlert])).toBe("2 voice bridges recovered");
+    expect(several).toContain("Voice bridges are heartbeating again.");
+    expect(several).toContain("from the first alert");
+    expect(several).toContain("621a5b0d (621a5b0d, plan unknown)");
+    expect(several).toContain("Last silent heartbeat: not-a-date.");
+    expect(several).toContain("Recovered heartbeat: not-a-date.");
+    expect(several).toContain("Last silent heartbeat: unknown.");
+  });
+});
+
+describe("planVoiceHealthEmails", () => {
+  const stale = baBridge();
+  const freshAt = "2026-10-16T12:12:00.000Z";
+  const row = {
+    business_id: BA,
+    bridge_last_heartbeat_at: H1,
+    bridge_stale_alert_muted: false,
+    business_name: "BA Fitness",
+    plan: "standard"
+  };
+
+  function prior(over: Record<string, unknown> = {}, createdAt = "2026-10-16T12:10:00.000Z") {
+    return {
+      event_type: "voice_bridge_health_outage_alert",
+      created_at: createdAt,
+      payload: {
+        outage_key: `stale:${BA}:${H1}`,
+        business_id: BA,
+        kind: "stale",
+        heartbeat_at: H1,
+        opened_at: "2026-10-16T12:09:00.000Z",
+        business_name: "BA Fitness",
+        plan: "standard",
+        ...over
+      }
+    };
+  }
+
+  it("sends the first alert, then suppresses the same heartbeat inside the reminder window", () => {
+    const first = planVoiceHealthEmails({
+      nowMs: NOW,
+      reminderMinutes: 60,
+      staleSeconds: 300,
+      stale: [stale],
+      stuck: [],
+      history: [],
+      bridgeRows: [row]
+    });
+    expect(first).toHaveLength(1);
+    expect(first[0]).toMatchObject({ kind: "outage", reminder: false });
+    const record = first[0].kind === "outage" ? first[0].records[0] : null;
+    expect(record?.opened_at).toBe(new Date(NOW).toISOString());
+    const stamped = outageAlertTelemetry(record!);
+    expect(stamped.event).toBe("voice_bridge_health_outage_alert");
+    const second = planVoiceHealthEmails({
+      nowMs: NOW,
+      reminderMinutes: 60,
+      staleSeconds: 300,
+      stale: [stale],
+      stuck: [],
+      history: [{ event_type: stamped.event, created_at: new Date(NOW).toISOString(), payload: stamped.payload }],
+      bridgeRows: [row]
+    });
+    expect(second).toEqual([]);
+  });
+
+  it("reminds after the window, and a different heartbeat or tenant is a new outage", () => {
+    const reminded = planVoiceHealthEmails({
+      nowMs: NOW,
+      reminderMinutes: 60,
+      staleSeconds: 300,
+      stale: [stale],
+      stuck: [],
+      history: [prior({}, "2026-10-16T11:00:00.000Z")],
+      bridgeRows: [row]
+    });
+    expect(reminded[0]).toMatchObject({ kind: "outage", reminder: true });
+    expect(reminded[0].kind === "outage" && reminded[0].records[0].opened_at).toBe("2026-10-16T12:09:00.000Z");
+    const missingOpened = planVoiceHealthEmails({
+      nowMs: NOW,
+      reminderMinutes: 60,
+      staleSeconds: 300,
+      stale: [stale],
+      stuck: [],
+      history: [prior({ opened_at: "" }, "2026-10-16T11:00:00.000Z")],
+      bridgeRows: [row]
+    });
+    expect(missingOpened[0].kind === "outage" && missingOpened[0].records[0].opened_at).toBe(
+      new Date(NOW).toISOString()
+    );
+    const otherHeartbeat = planVoiceHealthEmails({
+      nowMs: NOW,
+      reminderMinutes: 60,
+      staleSeconds: 300,
+      stale: [baBridge({ bridge_last_heartbeat_at: "2026-10-16T12:00:00.000Z" })],
+      stuck: [],
+      history: [prior()],
+      bridgeRows: [row]
+    });
+    expect(otherHeartbeat[0]).toMatchObject({ kind: "outage", reminder: false });
+    const otherTenant = baBridge({
+      business_id: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+      business_name: "Other Gym"
+    });
+    const mixed = planVoiceHealthEmails({
+      nowMs: NOW,
+      reminderMinutes: 60,
+      staleSeconds: 300,
+      stale: [stale, otherTenant],
+      stuck: [],
+      history: [prior()],
+      bridgeRows: [row]
+    });
+    expect(mixed[0].kind === "outage" && mixed[0].stale.map((b) => b.business_id)).toEqual([
+      otherTenant.business_id
+    ]);
+    expect(mixed[0]).toMatchObject({ reminder: false });
+  });
+
+  it("sends a stuck settlement on its own key, and does not recover it", () => {
+    const stuck = {
+      call_control_id: "v3:abc",
+      business_id: BA,
+      business_name: "BA Fitness",
+      plan: "standard",
+      first_signal_at: "2026-10-16T10:00:00.000Z",
+      age_seconds: 7200
+    };
+    const first = planVoiceHealthEmails({
+      nowMs: NOW,
+      reminderMinutes: 60,
+      staleSeconds: 300,
+      stale: [],
+      stuck: [stuck],
+      history: [prior()],
+      bridgeRows: [row]
+    });
+    expect(first[0].kind === "outage" && first[0].stuck).toHaveLength(1);
+    expect(first.find((mail) => mail.kind === "recovered")).toBeUndefined();
+    const again = planVoiceHealthEmails({
+      nowMs: NOW,
+      reminderMinutes: 60,
+      staleSeconds: 300,
+      stale: [],
+      stuck: [stuck],
+      history: [
+        {
+          event_type: "voice_bridge_health_outage_alert",
+          created_at: new Date(NOW).toISOString(),
+          payload: { outage_key: "stuck:v3:abc", business_id: BA, kind: "stuck" }
+        }
+      ],
+      bridgeRows: [row]
+    });
+    expect(again).toEqual([]);
+  });
+
+  it("sends one recovered mail when the heartbeat returns, and not when it has not", () => {
+    const recovered = planVoiceHealthEmails({
+      nowMs: NOW,
+      reminderMinutes: 60,
+      staleSeconds: 300,
+      stale: [],
+      stuck: [],
+      history: [prior()],
+      bridgeRows: [{ ...row, bridge_last_heartbeat_at: freshAt }]
+    });
+    expect(recovered).toHaveLength(1);
+    expect(recovered[0].kind === "recovered" && recovered[0].recoveries[0]).toMatchObject({
+      business_name: "BA Fitness",
+      downtime_from: "heartbeat",
+      downtime_seconds: 480,
+      silent_heartbeat_at: H1,
+      recovered_heartbeat_at: freshAt
+    });
+    const stamped = recoveredTelemetry(
+      recovered[0].kind === "recovered" ? recovered[0].recoveries[0] : (null as never)
+    );
+    expect(stamped.event).toBe("voice_bridge_health_recovered");
+    const closed = planVoiceHealthEmails({
+      nowMs: NOW,
+      reminderMinutes: 60,
+      staleSeconds: 300,
+      stale: [],
+      stuck: [],
+      history: [
+        prior(),
+        { event_type: stamped.event, created_at: new Date(NOW).toISOString(), payload: stamped.payload }
+      ],
+      bridgeRows: [{ ...row, bridge_last_heartbeat_at: freshAt }]
+    });
+    expect(closed).toEqual([]);
+    const stillDown = planVoiceHealthEmails({
+      nowMs: NOW,
+      reminderMinutes: 60,
+      staleSeconds: 300,
+      stale: [stale],
+      stuck: [],
+      history: [prior({}, "2026-10-16T11:00:00.000Z")],
+      bridgeRows: [row]
+    });
+    expect(stillDown.find((mail) => mail.kind === "recovered")).toBeUndefined();
+  });
+
+  it("skips a recovery that is muted, unread, still old, or has no positive downtime", () => {
+    const base = {
+      nowMs: NOW,
+      reminderMinutes: 60,
+      staleSeconds: 300,
+      stale: [] as StaleBridge[],
+      stuck: [],
+      history: [prior()]
+    };
+    expect(
+      planVoiceHealthEmails({
+        ...base,
+        bridgeRows: [{ ...row, bridge_stale_alert_muted: true, bridge_last_heartbeat_at: freshAt }]
+      })
+    ).toEqual([]);
+    expect(planVoiceHealthEmails({ ...base, bridgeRows: [] })).toEqual([]);
+    expect(
+      planVoiceHealthEmails({
+        ...base,
+        bridgeRows: [{ ...row, bridge_last_heartbeat_at: H1 }]
+      })
+    ).toEqual([]);
+    expect(
+      planVoiceHealthEmails({
+        ...base,
+        bridgeRows: [{ ...row, bridge_last_heartbeat_at: null }]
+      })
+    ).toEqual([]);
+    expect(
+      planVoiceHealthEmails({
+        ...base,
+        bridgeRows: [{ ...row, bridge_last_heartbeat_at: "nope" }]
+      })
+    ).toEqual([]);
+    expect(
+      planVoiceHealthEmails({
+        ...base,
+        history: [prior({ business_id: "" })],
+        bridgeRows: [{ ...row, bridge_last_heartbeat_at: freshAt }]
+      })
+    ).toEqual([]);
+    expect(
+      planVoiceHealthEmails({
+        ...base,
+        history: [prior({ heartbeat_at: freshAt })],
+        bridgeRows: [{ ...row, bridge_last_heartbeat_at: freshAt }]
+      })
+    ).toEqual([]);
+    expect(planVoiceHealthEmails({ ...base, history: null, bridgeRows: [{ ...row, bridge_last_heartbeat_at: freshAt }], stale: [stale] })[0]).toMatchObject({
+      kind: "outage",
+      reminder: false
+    });
+  });
+
+  it("counts downtime from the first alert when the bridge had never reported", () => {
+    const opened = "2026-10-16T12:00:00.000Z";
+    const planned = planVoiceHealthEmails({
+      nowMs: NOW,
+      reminderMinutes: 60,
+      staleSeconds: 300,
+      stale: [],
+      stuck: [],
+      history: [
+        prior({ heartbeat_at: null, opened_at: opened, business_name: "From payload", plan: "starter" }),
+        { event_type: "noise", created_at: "nope", payload: { outage_key: "" } },
+        {
+          event_type: "voice_bridge_health_outage_alert",
+          created_at: "also-nope",
+          payload: { outage_key: `stale:${BA}:never` }
+        }
+      ],
+      bridgeRows: [{ ...row, business_name: null, plan: null, bridge_last_heartbeat_at: freshAt }]
+    });
+    const recovery = planned.find((mail) => mail.kind === "recovered");
+    expect(recovery && recovery.kind === "recovered" && recovery.recoveries[0]).toMatchObject({
+      downtime_from: "alert",
+      business_name: "From payload",
+      plan: "starter"
+    });
+    const noOpened = planVoiceHealthEmails({
+      nowMs: NOW,
+      reminderMinutes: 60,
+      staleSeconds: 300,
+      stale: [],
+      stuck: [],
+      history: [prior({ heartbeat_at: null, opened_at: "nope" })],
+      bridgeRows: [{ ...row, bridge_last_heartbeat_at: freshAt }]
+    });
+    expect(noOpened).toEqual([]);
+    const reopened = planVoiceHealthEmails({
+      nowMs: NOW,
+      reminderMinutes: 60,
+      staleSeconds: 300,
+      stale: [stale],
+      stuck: [],
+      history: [
+        {
+          event_type: "voice_bridge_health_recovered",
+          created_at: new Date(NOW - 60_000).toISOString(),
+          payload: { outage_key: `stale:${BA}:${H1}`, business_id: BA }
+        }
+      ],
+      bridgeRows: [row]
+    });
+    expect(reopened[0]).toMatchObject({ kind: "outage", reminder: false });
+    const unknownPrior = planVoiceHealthEmails({
+      nowMs: NOW,
+      reminderMinutes: 60,
+      staleSeconds: 300,
+      stale: [stale],
+      stuck: [],
+      history: [
+        {
+          event_type: "something_else",
+          created_at: new Date(NOW).toISOString(),
+          payload: { outage_key: `stale:${BA}:${H1}`, business_id: BA }
+        }
+      ],
+      bridgeRows: [row]
+    });
+    expect(unknownPrior[0]).toMatchObject({ reminder: false });
+    const bare = planVoiceHealthEmails({
+      nowMs: NOW,
+      reminderMinutes: 60,
+      staleSeconds: 300,
+      stale: [baBridge({ bridge_last_heartbeat_at: null, age_seconds: -1, business_name: undefined, plan: undefined })],
+      stuck: [{ call_control_id: "v3:bare", business_id: BA, first_signal_at: H1, age_seconds: 100 }],
+      history: [],
+      bridgeRows: []
+    });
+    expect(bare[0].kind === "outage" && bare[0].records.map((record) => record.outage_key)).toEqual([
+      `stale:${BA}:never`,
+      "stuck:v3:bare"
+    ]);
+    expect(bare[0].kind === "outage" && bare[0].records.map((record) => record.business_name)).toEqual([null, null]);
+    expect(bare[0].kind === "outage" && bare[0].records.map((record) => record.plan)).toEqual([null, null]);
+    const openedFromStamp = planVoiceHealthEmails({
+      nowMs: NOW,
+      reminderMinutes: 60,
+      staleSeconds: 300,
+      stale: [],
+      stuck: [],
+      history: [prior({ opened_at: "" })],
+      bridgeRows: [{ ...row, bridge_last_heartbeat_at: freshAt }]
+    });
+    expect(openedFromStamp[0].kind === "recovered" && openedFromStamp[0].recoveries[0].opened_at).toBe(
+      "2026-10-16T12:10:00.000Z"
+    );
+    expect(
+      planVoiceHealthEmails({
+        nowMs: NOW,
+        reminderMinutes: 60,
+        staleSeconds: 300,
+        stale: [],
+        stuck: [],
+        history: [prior({ heartbeat_at: null, opened_at: null })],
+        bridgeRows: [{ ...row, bridge_last_heartbeat_at: freshAt }]
+      })
+    ).toEqual([]);
+    const newerFirst = planVoiceHealthEmails({
+      nowMs: NOW,
+      reminderMinutes: 60,
+      staleSeconds: 300,
+      stale: [stale],
+      stuck: [],
+      history: [prior({}, "2026-10-16T12:12:00.000Z"), prior({}, "2026-10-16T11:00:00.000Z")],
+      bridgeRows: [row]
+    });
+    expect(newerFirst).toEqual([]);
+  });
+});
+
+describe("voice health activity counts", () => {
+  const since = H1;
+  const texts = ["missed_call_autotext", "voice_missed_live"];
+
+  it("reads calls and missed-call texts from the box only for a vps tenant", async () => {
+    const central: ActivityQuery[] = [];
+    const box: ActivityQuery[] = [];
+    type ActivityQuery = { table: string; sources?: readonly string[] };
+    const counts = await loadBridgeActivityCounts({
+      businessId: BA,
+      sinceIso: since,
+      residencyMode: "vps",
+      countCentral: async (query) => {
+        central.push(query);
+        return { count: 4, capped: false };
+      },
+      countBox: async (query) => {
+        box.push(query);
+        return query.table === "voice_call_transcripts"
+          ? { count: 2, capped: false }
+          : { count: 1000, capped: true };
+      }
+    });
+    expect(central.map((q) => q.table)).toEqual(["voice_reservations"]);
+    expect(box.map((q) => q.table)).toEqual(["voice_call_transcripts", "sms_outbound_log"]);
+    expect(box[1].sources).toEqual(texts);
+    expect(counts).toMatchObject({
+      calls: 2,
+      reservations: 4,
+      missed_call_texts: 1000,
+      missed_call_texts_capped: true,
+      calls_capped: false
+    });
+  });
+
+  it("reads every count centrally for supabase, dual, and a blank mode", async () => {
+    for (const residencyMode of ["supabase", "dual", "", null, undefined]) {
+      const tables: string[] = [];
+      const counts = await loadBridgeActivityCounts({
+        businessId: BA,
+        sinceIso: since,
+        residencyMode,
+        countCentral: async (query) => {
+          tables.push(query.table);
+          return query.table === "voice_reservations" ? null : { count: 0, capped: false };
+        },
+        countBox: async () => {
+          throw new Error("box read is wrong for this mode");
+        }
+      });
+      expect(tables).toEqual(["voice_reservations", "voice_call_transcripts", "sms_outbound_log"]);
+      expect(counts.reservations).toBeNull();
+      expect(counts.calls).toBe(0);
+    }
+  });
+
+  it("hides moved counts when the mode is unrecognized", async () => {
+    const counts = await loadBridgeActivityCounts({
+      businessId: BA,
+      sinceIso: since,
+      residencyMode: "missing",
+      countCentral: async () => ({ count: 3, capped: false }),
+      countBox: async () => {
+        throw new Error("no box");
+      }
+    });
+    expect(counts).toMatchObject({ calls: null, reservations: 3, missed_call_texts: null });
+  });
+
+  it("counts central rows, including a source filter, and returns null on failure", async () => {
+    const seen: string[] = [];
+    let usedIn = false;
+    const chain = {
+      gte() {
+        return chain;
+      },
+      in() {
+        usedIn = true;
+        return chain;
+      },
+      then(resolve: (value: { count: number | null; error: { message: string } | null }) => void) {
+        resolve({ count: usedIn ? 2 : 5, error: null });
+      }
+    };
+    const db = {
+      from(table: string) {
+        usedIn = false;
+        seen.push(table);
+        return { select: () => ({ eq: () => chain }) };
+      }
+    };
+    const calls = await countCentralRows(db as never, {
+      table: "voice_call_transcripts",
+      businessId: BA,
+      sinceIso: since,
+      sinceColumn: "started_at"
+    });
+    expect(calls).toEqual({ count: 5, capped: false });
+    const textCount = await countCentralRows(db as never, {
+      table: "sms_outbound_log",
+      businessId: BA,
+      sinceIso: since,
+      sinceColumn: "created_at",
+      sources: texts
+    });
+    expect(textCount).toEqual({ count: 2, capped: false });
+    const emptySources = await countCentralRows(db as never, {
+      table: "voice_reservations",
+      businessId: BA,
+      sinceIso: since,
+      sinceColumn: "created_at",
+      sources: []
+    });
+    expect(emptySources).toEqual({ count: 5, capped: false });
+    const failed = await countCentralRows(
+      {
+        from: () => ({
+          select: () => ({
+            eq: () => ({
+              gte: () => Promise.resolve({ count: null, error: { message: "nope" } }),
+              in: () => Promise.resolve({ count: null, error: { message: "nope" } })
+            })
+          })
+        })
+      } as never,
+      {
+        table: "voice_reservations",
+        businessId: BA,
+        sinceIso: since,
+        sinceColumn: "created_at"
+      }
+    );
+    expect(failed).toBeNull();
+    const notANumber = await countCentralRows(
+      {
+        from: () => ({
+          select: () => ({
+            eq: () => ({
+              gte: () => Promise.resolve({ count: null, error: null }),
+              in: () => Promise.resolve({ count: null, error: null })
+            })
+          })
+        })
+      } as never,
+      {
+        table: "voice_reservations",
+        businessId: BA,
+        sinceIso: since,
+        sinceColumn: "created_at"
+      }
+    );
+    expect(notANumber).toBeNull();
+    const thrown = await countCentralRows(
+      {
+        from() {
+          throw new Error("down");
+        }
+      },
+      {
+        table: "voice_reservations",
+        businessId: BA,
+        sinceIso: since,
+        sinceColumn: "created_at"
+      }
+    );
+    expect(thrown).toBeNull();
+    expect(seen).toContain("voice_call_transcripts");
+    expect(seen).toContain("sms_outbound_log");
+  });
+
+  it("counts box rows with the residency filters and treats a full page as capped", async () => {
+    const tokenDb = {
+      from: () => ({
+        select: () => ({
+          eq: () => ({
+            is: () => ({
+              not: () => ({
+                order: () => ({
+                  limit: () => ({
+                    maybeSingle: async () => ({ data: { token: "t1" }, error: null })
+                  })
+                })
+              })
+            }),
+            maybeSingle: async () => ({ data: null, error: null })
+          })
+        })
+      })
+    };
+    const fetchImpl = vi.fn(async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      const n = body.table === "voice_call_transcripts" ? 1000 : 1;
+      return new Response(JSON.stringify({ ok: true, rows: Array.from({ length: n }, (_, i) => ({ id: String(i) })) }), {
+        status: 200
+      });
+    });
+    const calls = await countBoxRows(
+      tokenDb as never,
+      {
+        table: "voice_call_transcripts",
+        businessId: BA,
+        sinceIso: since,
+        sinceColumn: "started_at"
+      },
+      { fetchImpl: fetchImpl as never, baseUrl: "https://box.test" }
+    );
+    expect(calls).toEqual({ count: 1000, capped: true });
+    const posted = JSON.parse(String(fetchImpl.mock.calls[0][1].body));
+    expect(posted.filters).toEqual([
+      { column: "business_id", op: "eq", value: BA },
+      { column: "started_at", op: "gte", value: since }
+    ]);
+    expect(posted.limit).toBe(1000);
+    const sms = await countBoxRows(
+      tokenDb as never,
+      {
+        table: "sms_outbound_log",
+        businessId: BA,
+        sinceIso: since,
+        sinceColumn: "created_at",
+        sources: []
+      },
+      { fetchImpl: fetchImpl as never, baseUrl: "https://box.test" }
+    );
+    expect(sms).toEqual({ count: 1, capped: false });
+    const withSources = await countBoxRows(
+      tokenDb as never,
+      {
+        table: "sms_outbound_log",
+        businessId: BA,
+        sinceIso: since,
+        sinceColumn: "created_at",
+        sources: texts
+      },
+      { fetchImpl: fetchImpl as never, baseUrl: "https://box.test" }
+    );
+    expect(withSources?.count).toBe(1);
+    const sourcePost = JSON.parse(String(fetchImpl.mock.calls[2][1].body));
+    expect(sourcePost.filters[2]).toEqual({ column: "source", op: "in", value: texts });
+    const missing = await countBoxRows(
+      tokenDb as never,
+      {
+        table: "voice_call_transcripts",
+        businessId: BA,
+        sinceIso: since,
+        sinceColumn: "started_at"
+      },
+      {
+        fetchImpl: (async () => new Response("nope", { status: 500 })) as never,
+        baseUrl: "https://box.test"
+      }
+    );
+    expect(missing).toBeNull();
+  });
+
+  it("returns null when outage history cannot be read, and the rows when it can", async () => {
+    const ok = await loadVoiceHealthOutageHistory(
+      {
+        from(table: string) {
+          expect(table).toBe("telemetry_events");
+          return {
+            select(columns: string) {
+              expect(columns).toBe("event_type, created_at, payload");
+              return {
+                in(column: string, values: readonly string[]) {
+                  expect(column).toBe("event_type");
+                  expect(values).toEqual([
+                    "voice_bridge_health_outage_alert",
+                    "voice_bridge_health_recovered"
+                  ]);
+                  return {
+                    gte() {
+                      return {
+                        order(_column: string, options: { ascending: boolean }) {
+                          expect(options).toEqual({ ascending: false });
+                          return { limit: async () => ({ data: [{ event_type: "voice_bridge_health_outage_alert", created_at: H1, payload: {} }], error: null }) };
+                        }
+                      };
+                    }
+                  };
+                }
+              };
+            }
+          };
+        }
+      },
+      NOW
+    );
+    expect(ok).toHaveLength(1);
+    const empty = await loadVoiceHealthOutageHistory(
+      {
+        from: () => ({
+          select: () => ({
+            in: () => ({
+              gte: () => ({
+                order: () => ({ limit: async () => ({ data: null, error: null }) })
+              })
+            })
+          })
+        })
+      },
+      NOW
+    );
+    expect(empty).toEqual([]);
+    const failed = await loadVoiceHealthOutageHistory(
+      {
+        from: () => ({
+          select: () => ({
+            in: () => ({
+              gte: () => ({
+                order: () => ({ limit: async () => ({ data: null, error: { message: "down" } }) })
+              })
+            })
+          })
+        })
+      },
+      NOW
+    );
+    expect(failed).toBeNull();
+    const thrown = await loadVoiceHealthOutageHistory(
+      {
+        from() {
+          throw new Error("down");
+        }
+      },
+      NOW
+    );
+    expect(thrown).toBeNull();
+  });
+});
+
+describe("alert context stamps", () => {
+  it("attaches the forward number, plan, and raw VM state that the cron loaded", () => {
+    const bridges = [baBridge({ forward_to_e164: undefined, business_name: undefined, plan: undefined, vm_state: undefined })];
+    const vmState = applyVmState(
+      [baBridge(), baBridge({ business_id: "blank" }), baBridge({ business_id: "missing" })],
+      new Map([
+        [BA, "42"],
+        ["blank", "  "],
+        ["missing", null]
+      ]),
+      new Map([["42", "suspended"]])
+    );
+    expect(vmState.get(BA)).toBe("suspended");
+    expect(vmState.get("blank")).toBeNull();
+    expect(vmState.get("missing")).toBeNull();
+    const unknownVm = applyVmState([baBridge()], new Map([[BA, "99"]]), new Map());
+    expect(unknownVm.get(BA)).toBeNull();
+    const stamped = withStaleAlertContext(bridges, {
+      forwardByBusiness: new Map([[BA, "+16025551234"]]),
+      labelByBusiness: new Map([[BA, { name: "BA Fitness", plan: "standard", residency_mode: "vps" }]]),
+      vmStateByBusiness: vmState
+    });
+    expect(stamped[0]).toMatchObject({
+      business_name: "BA Fitness",
+      plan: "standard",
+      forward_to_e164: "+16025551234",
+      vm_state: "suspended"
+    });
+    const kept = withStaleAlertContext([baBridge({ vm_state: "running" })], {
+      forwardByBusiness: new Map(),
+      labelByBusiness: new Map(),
+      vmStateByBusiness: new Map()
+    });
+    expect(kept[0].forward_to_e164).toBe("+16025551234");
+    expect(kept[0].vm_state).toBe("running");
+    const stuck = withStuckAlertContext(
+      [{ call_control_id: "v3:abc", business_id: BA, first_signal_at: H1, age_seconds: 100 }],
+      new Map([[BA, { name: "BA Fitness", plan: "starter", residency_mode: "supabase" }]])
+    );
+    expect(stuck[0]).toMatchObject({ business_name: "BA Fitness", plan: "starter" });
+    const blank = withStaleAlertContext(
+      [baBridge({ business_name: null, plan: null, vm_state: undefined })],
+      {
+        forwardByBusiness: new Map([[BA, null]]),
+        labelByBusiness: new Map([[BA, { name: null, plan: null, residency_mode: null }]]),
+        vmStateByBusiness: new Map([[BA, null]])
+      }
+    );
+    expect(blank[0]).toMatchObject({
+      business_name: null,
+      plan: null,
+      forward_to_e164: null,
+      vm_state: null
+    });
+    const missingVm = withStaleAlertContext([baBridge({ vm_state: undefined })], {
+      forwardByBusiness: new Map(),
+      labelByBusiness: new Map(),
+      vmStateByBusiness: new Map()
+    });
+    expect(missingVm[0].vm_state).toBeNull();
+    const keptName = withStuckAlertContext(
+      [{ call_control_id: "v3:kept", business_id: "nobody", first_signal_at: H1, age_seconds: 100, business_name: "Kept", plan: "standard" }],
+      new Map()
+    );
+    expect(keptName[0]).toMatchObject({ business_name: "Kept", plan: "standard" });
+    const noName = withStuckAlertContext(
+      [{ call_control_id: "v3:empty", business_id: "nobody", first_signal_at: H1, age_seconds: 100 }],
+      new Map()
+    );
+    expect(noName[0]).toMatchObject({ business_name: null, plan: null });
+  });
+});
+
+describe("voice health cron stays on the auto-recovery path", () => {
+  const handler = readFileSync(
+    join(__dirname, "../supabase/functions/voice-bridge-health-alerts/index.ts"),
+    "utf8"
+  );
+
+  it("plans recovery before it writes this sweep's stale row, and mails per outage", () => {
+    const recover = handler.indexOf("runStaleBridgeRecoveries");
+    const staleLog = handler.indexOf('event: "voice_bridge_stale"');
+    expect(recover).toBeGreaterThan(-1);
+    expect(staleLog).toBeGreaterThan(recover);
+    expect(handler).toContain("planVoiceHealthEmails");
+    expect(handler).toContain("loadBridgeActivityCounts");
+    expect(handler).toContain("forward_to_e164");
+    expect(handler).not.toContain("Voice bridge health:");
+    expect(handler).not.toContain("voice_bridge_health_email_sent");
   });
 });

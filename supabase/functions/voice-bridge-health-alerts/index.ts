@@ -19,11 +19,11 @@
  * forward number is set. After two consecutive stale checks the cron may
  * start a stopped Hostinger VM or restart the bridge container.
  *
- * Email is throttled to one per VOICE_HEALTH_ALERT_THROTTLE_MINUTES (default
- * 60). This sweep runs every 5 minutes and re-detects the same stale bridge
- * each time, so unthrottled it would send twelve mails an hour until someone
- * muted the thread, and a muted alert is the same as no alert. The webhook
- * keeps its original per-run behavior, which is what a chat channel expects.
+ * Email is one message per outage, not one per sweep. The same silent
+ * heartbeat does not mail again until VOICE_HEALTH_ALERT_THROTTLE_MINUTES
+ * (default 60) have passed, and a fresh heartbeat sends one recovered mail
+ * with the downtime. The webhook keeps its original per-run behavior, which
+ * is what a chat channel expects.
  */
 import { serve } from "https://deno.land/std@0.208.0/http/server.ts";
 import { createClient } from "npm:@supabase/supabase-js@2.45.0";
@@ -32,21 +32,36 @@ import { telemetryRecord, telemetryRecordOrThrow } from "../_shared/telemetry.ts
 import { systemLog } from "../_shared/system_log.ts";
 import {
   resolveAdminAlertConfig,
-  sendAdminAlertEmail,
-  shouldSendAdminAlert
+  sendAdminAlertEmail
 } from "../_shared/admin_alert_email.ts";
 import {
   DEFAULT_BRIDGE_STALE_SECONDS,
   DEFAULT_SETTLEMENT_STUCK_SECONDS,
+  applyVmState,
   attachVmPowerToStaleBridges,
   computeStaleBridges,
   computeStuckSettlements,
+  countBoxRows,
+  countCentralRows,
   formatAlertEmailBody,
   formatAlertSummary,
+  formatHealthAlertSubject,
+  formatRecoveryEmail,
+  formatRecoverySubject,
   formatStaleBridgeLogMessage,
+  loadBridgeActivityCounts,
+  loadVoiceHealthOutageHistory,
+  outageAlertTelemetry,
   parsePositiveInt,
+  planVoiceHealthEmails,
   postWebhook,
-  type AlertPayload
+  recoveredTelemetry,
+  withStaleAlertContext,
+  withStuckAlertContext,
+  type AlertPayload,
+  type BusinessAlertLabel,
+  type FreshBridgeRow,
+  type StaleBridge
 } from "../_shared/voice_bridge_health.ts";
 import {
   postHostingerVmAction,
@@ -98,7 +113,7 @@ serve(async (req: Request) => {
   const { data: bridgeRows, error: bridgeErr } = await supabase
     .from("business_telnyx_settings")
     .select(
-      "business_id, bridge_last_heartbeat_at, telnyx_connection_id, bridge_stale_alert_muted"
+      "business_id, bridge_last_heartbeat_at, telnyx_connection_id, bridge_stale_alert_muted, forward_to_e164"
     );
   if (bridgeErr) {
     console.error("business_telnyx_settings select failed", bridgeErr);
@@ -129,6 +144,7 @@ serve(async (req: Request) => {
       bridge_last_heartbeat_at: string | null;
       telnyx_connection_id: string | null;
       bridge_stale_alert_muted: boolean | null;
+      forward_to_e164: string | null;
     }>,
     nowMs,
     bridgeStaleSeconds
@@ -167,8 +183,9 @@ serve(async (req: Request) => {
   // own row (that row is the next check's "prior", not this check's).
   let bridgesForAlert = staleBridges;
   let recoveryResults: RecoveryRunResult[] = [];
+  const vmByBusiness = new Map<string, string | null>();
+  const vmStateByVmId = new Map<string, string | null>();
   if (staleBridges.length > 0) {
-    const vmByBusiness = new Map<string, string | null>();
     const { data: bizRows, error: bizErr } = await supabase
       .from("businesses")
       .select("id, hostinger_vps_id")
@@ -201,6 +218,7 @@ serve(async (req: Request) => {
           fetchImpl: (url, init) => fetch(url, init)
         });
         vmReads.set(vmId, read);
+        vmStateByVmId.set(vmId, read.state);
         return read.power;
       }
     });
@@ -357,62 +375,170 @@ serve(async (req: Request) => {
 
   const hasIssue = staleBridges.length > 0 || stuckSettlements.length > 0;
 
-  // Email the admin, throttled. This is the path that actually reaches a
-  // person; the webhook below is optional and, in this project, unset.
+  // One mail per outage. Bookkeeping lives in telemetry, same as the old
+  // hourly stamp, but the key is the silent heartbeat (or the stuck call)
+  // rather than "any issue in the last hour". A failed history read still
+  // sends: going quiet is worse than one duplicate.
   let emailResult: string | null = null;
-  if (hasIssue) {
-    const throttleMinutes = parsePositiveInt(
-      Deno.env.get("VOICE_HEALTH_ALERT_THROTTLE_MINUTES"),
-      60
-    );
-    // Last send is read back from our own telemetry rather than a new table:
-    // one row per send, already retained, and a duplicate email costs far
-    // less than a migration for bookkeeping.
-    let lastSentAt: string | null = null;
-    const { data: priorRows } = await supabase
-      .from("telemetry_events")
-      .select("created_at")
-      .eq("event_type", "voice_bridge_health_email_sent")
-      .order("created_at", { ascending: false })
-      .limit(1);
-    const prior = (priorRows ?? [])[0] as { created_at?: string } | undefined;
-    if (prior?.created_at) lastSentAt = prior.created_at;
-
-    if (!shouldSendAdminAlert(lastSentAt, nowMs, throttleMinutes)) {
-      emailResult = "throttled";
+  const history = await loadVoiceHealthOutageHistory(supabase, nowMs);
+  const forwardByBusiness = new Map<string, string | null>();
+  for (const row of (bridgeRows ?? []) as Array<{
+    business_id: string;
+    forward_to_e164?: string | null;
+  }>) {
+    forwardByBusiness.set(row.business_id, row.forward_to_e164 ?? null);
+  }
+  const vmStateByBusiness = applyVmState(bridgesForAlert, vmByBusiness, vmStateByVmId);
+  const labelIds = new Set<string>();
+  for (const bridge of bridgesForAlert) labelIds.add(bridge.business_id);
+  for (const settlement of stuckSettlements) labelIds.add(settlement.business_id);
+  if (history) {
+    for (const row of history) {
+      const id = row.payload?.business_id;
+      if (typeof id === "string" && id.length > 0) labelIds.add(id);
+    }
+  }
+  const labelByBusiness = new Map<string, BusinessAlertLabel>();
+  if (labelIds.size > 0) {
+    const { data: labelRows, error: labelErr } = await supabase
+      .from("businesses")
+      .select("id, name, tier, data_residency_mode")
+      .in("id", [...labelIds]);
+    if (labelErr) {
+      console.error("voice-bridge health business labels failed", labelErr);
     } else {
-      const config = resolveAdminAlertConfig((name) => Deno.env.get(name));
-      if (!config) {
-        emailResult = "unconfigured";
-        console.error("voice-bridge-health-alerts: issue detected but no alert email configured");
-        await telemetryRecord(supabase, "voice_bridge_health_email_unconfigured", {
-          stale_bridges: staleBridges.length,
-          stuck_settlements: stuckSettlements.length
+      for (const row of (labelRows ?? []) as Array<{
+        id: string;
+        name: string | null;
+        tier: string | null;
+        data_residency_mode: string | null;
+      }>) {
+        labelByBusiness.set(row.id, {
+          name: row.name,
+          plan: row.tier,
+          residency_mode: row.data_residency_mode
         });
-      } else {
-        emailResult = await sendAdminAlertEmail((url, init) => fetch(url, init), config, {
-          subject:
-            `Voice bridge health: ${staleBridges.length} stale, ` +
-            `${stuckSettlements.length} stuck settlements`,
-          // The EMAIL body, not the chat blurb: it names the affected
-          // tenants. formatAlertSummary is counts only, which is fine beside
-          // Slack attachments and useless in a mail that has none.
-          text: formatAlertEmailBody(alert)
-        });
-        // Stamped only on a real send, so a failed one retries next tick
-        // instead of being throttled out for the next hour.
-        if (emailResult === "sent") {
-          await telemetryRecord(supabase, "voice_bridge_health_email_sent", {
-            stale_bridges: staleBridges.length,
-            stuck_settlements: stuckSettlements.length
+      }
+    }
+  }
+  const contextualStale = withStaleAlertContext(bridgesForAlert, {
+    forwardByBusiness,
+    labelByBusiness,
+    vmStateByBusiness
+  });
+  const contextualStuck = withStuckAlertContext(stuckSettlements, labelByBusiness);
+  const freshRows: FreshBridgeRow[] = (
+    (bridgeRows ?? []) as Array<{
+      business_id: string;
+      bridge_last_heartbeat_at: string | null;
+      bridge_stale_alert_muted: boolean | null;
+    }>
+  ).map((row) => {
+    const label = labelByBusiness.get(row.business_id);
+    return {
+      business_id: row.business_id,
+      bridge_last_heartbeat_at: row.bridge_last_heartbeat_at,
+      bridge_stale_alert_muted: row.bridge_stale_alert_muted,
+      business_name: label?.name ?? null,
+      plan: label?.plan ?? null
+    };
+  });
+  const reminderMinutes = parsePositiveInt(
+    Deno.env.get("VOICE_HEALTH_ALERT_THROTTLE_MINUTES"),
+    60
+  );
+  const planned = planVoiceHealthEmails({
+    nowMs,
+    reminderMinutes,
+    staleSeconds: bridgeStaleSeconds,
+    stale: contextualStale,
+    stuck: contextualStuck,
+    history,
+    bridgeRows: freshRows
+  });
+  if (planned.length === 0) {
+    if (hasIssue) emailResult = "deduped";
+  } else {
+    const config = resolveAdminAlertConfig((name) => Deno.env.get(name));
+    if (!config) {
+      emailResult = "unconfigured";
+      console.error("voice-bridge-health-alerts: issue detected but no alert email configured");
+      await telemetryRecord(supabase, "voice_bridge_health_email_unconfigured", {
+        stale_bridges: staleBridges.length,
+        stuck_settlements: stuckSettlements.length
+      });
+    } else {
+      let anyFailed = false;
+      let anySent = false;
+      for (const mail of planned) {
+        if (mail.kind === "outage") {
+          const staleWithActivity: StaleBridge[] = [];
+          for (const bridge of mail.stale) {
+            if (!bridge.bridge_last_heartbeat_at) {
+              staleWithActivity.push({ ...bridge, activity: null });
+              continue;
+            }
+            const label = labelByBusiness.get(bridge.business_id);
+            const activity = await loadBridgeActivityCounts({
+              businessId: bridge.business_id,
+              sinceIso: bridge.bridge_last_heartbeat_at,
+              // A missing label is not "supabase". A vps tenant's central
+              // call count is empty after the purge, so leave it unknown.
+              residencyMode: label ? label.residency_mode : "missing",
+              countCentral: (query) => countCentralRows(supabase, query),
+              countBox: (query) => countBoxRows(supabase, query, {})
+            });
+            staleWithActivity.push({ ...bridge, activity });
+          }
+          const outagePayload: AlertPayload = {
+            ...alert,
+            stale_bridges: staleWithActivity,
+            stuck_settlements: mail.stuck,
+            reminder: mail.reminder
+          };
+          const sent = await sendAdminAlertEmail((url, init) => fetch(url, init), config, {
+            subject: formatHealthAlertSubject({
+              stale: staleWithActivity,
+              stuck: mail.stuck,
+              reminder: mail.reminder
+            }),
+            text: formatAlertEmailBody(outagePayload)
           });
+          if (sent === "sent") {
+            anySent = true;
+            for (const record of mail.records) {
+              const item = outageAlertTelemetry(record);
+              await telemetryRecord(supabase, item.event, item.payload);
+            }
+          } else {
+            anyFailed = true;
+            await telemetryRecord(supabase, "voice_bridge_health_email_failed", {
+              kind: "outage",
+              stale_bridges: mail.stale.length,
+              stuck_settlements: mail.stuck.length
+            });
+          }
         } else {
-          await telemetryRecord(supabase, "voice_bridge_health_email_failed", {
-            stale_bridges: staleBridges.length,
-            stuck_settlements: stuckSettlements.length
+          const sent = await sendAdminAlertEmail((url, init) => fetch(url, init), config, {
+            subject: formatRecoverySubject(mail.recoveries),
+            text: formatRecoveryEmail(mail.recoveries, alert.generated_at)
           });
+          if (sent === "sent") {
+            anySent = true;
+            for (const recovery of mail.recoveries) {
+              const item = recoveredTelemetry(recovery);
+              await telemetryRecord(supabase, item.event, item.payload);
+            }
+          } else {
+            anyFailed = true;
+            await telemetryRecord(supabase, "voice_bridge_health_email_failed", {
+              kind: "recovered",
+              recoveries: mail.recoveries.length
+            });
+          }
         }
       }
+      emailResult = anyFailed ? "post_failed" : anySent ? "sent" : "post_failed";
     }
   }
 

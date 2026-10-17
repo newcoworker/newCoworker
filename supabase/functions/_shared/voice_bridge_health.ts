@@ -1,4 +1,11 @@
+import { shouldSendAdminAlert } from "./admin_alert_email.ts";
 import { staleBridgeConditionPhrase, type VmPower } from "./hostinger_vm_state.ts";
+import {
+  edgeReadMovedRowsOrNull,
+  type EdgeDataApiFilter,
+  type EdgeReadDeps,
+  type EdgeResidencyMovedTable
+} from "./residency.ts";
 
 /**
  * Pure helpers for the `voice-bridge-health-alerts` Edge cron.
@@ -23,10 +30,21 @@ import { staleBridgeConditionPhrase, type VmPower } from "./hostinger_vm_state.t
  *      never find anything if `edge-voice-settlement-sweep` is firing.
  *
  * Alerts are emitted as telemetry_events (always) and optionally POSTed to a
- * Slack-compatible webhook (`ALERT_WEBHOOK_URL`). Dedup is intentionally
- * lightweight: we post once per run, upstream alert routing should dedupe
- * by event_type + payload hash if it gets noisy.
+ * Slack-compatible webhook (`ALERT_WEBHOOK_URL`). The webhook posts once per
+ * run. The email does not: one mail per outage, a reminder after
+ * VOICE_HEALTH_ALERT_THROTTLE_MINUTES, and one recovered mail when the
+ * heartbeat returns.
  */
+
+/** Calls, reservations, and missed-call texts since the last heartbeat. */
+type BridgeActivityCounts = {
+  calls: number | null;
+  reservations: number | null;
+  missed_call_texts: number | null;
+  /** Box reads stop at ACTIVITY_ROW_CAP, so a full page is a floor, not a total. */
+  calls_capped?: boolean;
+  missed_call_texts_capped?: boolean;
+};
 
 /** A bridge whose last heartbeat is older than `stalenessMs`. */
 export type StaleBridge = {
@@ -39,6 +57,18 @@ export type StaleBridge = {
    * the server is off.
    */
   vm_power?: "running" | "stopped" | "unknown";
+  /** Raw Hostinger state when the health cron read one. Suspended stays visible. */
+  vm_state?: string | null;
+  business_name?: string | null;
+  /** businesses.tier. The email spells Starter, Standard, and Enterprise. */
+  plan?: string | null;
+  /**
+   * Inbound route while the bridge is down. Undefined: the forward number
+   * was not loaded. Null or blank: carrier voicemail (USER_BUSY).
+   */
+  forward_to_e164?: string | null;
+  /** Null when there is no heartbeat to measure from, or the counts were not loaded. */
+  activity?: BridgeActivityCounts | null;
 };
 
 /** A voice_settlements row that never got finalized. */
@@ -47,6 +77,8 @@ export type StuckSettlement = {
   business_id: string;
   first_signal_at: string;
   age_seconds: number;
+  business_name?: string | null;
+  plan?: string | null;
 };
 
 /**
@@ -151,6 +183,8 @@ export type AlertPayload = {
     bridge_stale_seconds: number;
     settlement_stuck_seconds: number;
   };
+  /** True when every item in this mail is a repeat of an outage already sent. */
+  reminder?: boolean;
 };
 
 /**
@@ -203,16 +237,224 @@ export async function attachVmPowerToStaleBridges(args: {
 /** Rows named per section before the body starts counting instead. */
 const EMAIL_MAX_ROWS = 10;
 
+/** Production admin page. The apex 308s to www, so the mail uses www. */
+const ADMIN_BUSINESS_URL_PREFIX = "https://www.newcoworker.com/admin/"; // pragma: allowlist secret
+
+/**
+ * Arizona does not observe daylight saving, so America/Phoenix is MST all
+ * year. The label is written out rather than taken from Intl, which on some
+ * runtimes prints GMT-7.
+ */
+const VOICE_ALERT_TIME_ZONE = "America/Phoenix";
+
+/** Missed-call texts the health mail counts. Other SMS sources are not calls. */
+const MISSED_CALL_TEXT_SOURCES = ["missed_call_autotext", "voice_missed_live"] as const;
+
+/** Box reads page ids. A full page is reported as "N or more", not as N. */
+const ACTIVITY_ROW_CAP = 1000;
+
+const OUTAGE_ALERT_EVENT = "voice_bridge_health_outage_alert";
+const OUTAGE_RECOVERED_EVENT = "voice_bridge_health_recovered";
+const OUTAGE_HISTORY_LIMIT = 1000;
+const OUTAGE_HISTORY_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+
+function adminBusinessUrl(businessId: string): string {
+  return `${ADMIN_BUSINESS_URL_PREFIX}${businessId}`;
+}
+
+function shortBusinessId(businessId: string): string {
+  const trimmed = businessId.trim();
+  return trimmed.length <= 8 ? trimmed : trimmed.slice(0, 8);
+}
+
+/** Starter / Standard / Enterprise. Anything else is shown as stored, or "plan unknown". */
+function formatPlanLabel(plan: string | null | undefined): string {
+  const raw = (plan ?? "").trim();
+  const tier = raw.toLowerCase();
+  if (tier === "starter") return "Starter";
+  if (tier === "standard") return "Standard";
+  if (tier === "enterprise") return "Enterprise";
+  if (!raw) return "plan unknown";
+  return raw;
+}
+
+function cleanDisplayName(name: string | null | undefined, businessId: string): string {
+  const cleaned = (name ?? "").replace(/[\r\n]+/g, " ").trim();
+  return cleaned || shortBusinessId(businessId);
+}
+
+/** Compact duration for subjects. Negative age is a bridge that never reported. */
+function formatSilentDuration(ageSeconds: number): string {
+  if (ageSeconds < 0) return "never reported";
+  const totalMin = Math.max(1, Math.round(ageSeconds / 60));
+  if (totalMin < 60) return `${totalMin} min`;
+  const hours = Math.floor(totalMin / 60);
+  const minutes = totalMin % 60;
+  if (minutes === 0) return `${hours} hr`;
+  return `${hours} hr ${minutes} min`;
+}
+
+/**
+ * Mask a forward number down to the last four digits. NANP numbers keep the
+ * ***-***-1234 shape. Anything shorter than four digits is not shown at all.
+ */
+function maskForwardNumber(e164: string): string | null {
+  const digits = e164.replace(/\D/g, "");
+  if (digits.length < 4) return null;
+  const last4 = digits.slice(-4);
+  if ((digits.length === 11 && digits.startsWith("1")) || digits.length === 10) {
+    return `***-***-${last4}`;
+  }
+  return `***${last4}`;
+}
+
+function formatAlertInstant(iso: string): string | null {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return null;
+  const local = new Intl.DateTimeFormat("en-US", {
+    timeZone: VOICE_ALERT_TIME_ZONE,
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    hour12: true
+  }).format(new Date(ms));
+  const utc = new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
+  return `${local} MST (${utc} UTC)`;
+}
+
+function businessLabel(
+  name: string | null | undefined,
+  businessId: string,
+  plan: string | null | undefined
+): string {
+  return `${cleanDisplayName(name, businessId)} (${shortBusinessId(businessId)}, ${formatPlanLabel(plan)})`;
+}
+
+function formatCountPhrase(
+  count: number | null,
+  capped: boolean | undefined,
+  one: string,
+  many: string
+): string {
+  if (count === null) return `${many} unknown`;
+  if (capped) return `${count} or more ${many}`;
+  if (count === 1) return `1 ${one}`;
+  return `${count} ${many}`;
+}
+
+function vmPowerLine(bridge: StaleBridge): string {
+  const phrase = staleBridgeConditionPhrase(bridge.vm_power);
+  const raw = (bridge.vm_state ?? "").trim();
+  const power = raw || bridge.vm_power || "unknown";
+  return `VM power: ${power}. Condition: ${phrase}.`;
+}
+
+function inboundRouteLine(bridge: StaleBridge): string {
+  if (bridge.forward_to_e164 == null) {
+    return bridge.forward_to_e164 === undefined
+      ? "Inbound calls right now: unknown."
+      : "Inbound calls right now: voicemail.";
+  }
+  const raw = bridge.forward_to_e164.trim();
+  if (!raw) return "Inbound calls right now: voicemail.";
+  const masked = maskForwardNumber(raw);
+  if (!masked) return "Inbound calls right now: forwarded to a configured number.";
+  return `Inbound calls right now: forwarded to ${masked}.`;
+}
+
+function activityLine(bridge: StaleBridge): string {
+  if (bridge.bridge_last_heartbeat_at == null) {
+    return "Since last heartbeat: not counted (no heartbeat to measure from).";
+  }
+  const activity = bridge.activity;
+  if (!activity) return "Since that heartbeat: not loaded.";
+  const calls = formatCountPhrase(activity.calls, activity.calls_capped, "call", "calls");
+  const reservations = formatCountPhrase(activity.reservations, false, "voice reservation", "voice reservations");
+  const texts = formatCountPhrase(
+    activity.missed_call_texts,
+    activity.missed_call_texts_capped,
+    "missed-call text",
+    "missed-call texts"
+  );
+  return `Since that heartbeat: ${calls}, ${reservations}, ${texts}.`;
+}
+
+function formatStaleBlock(bridge: StaleBridge): string {
+  const silent =
+    bridge.age_seconds < 0 ? "never reported" : formatSilentDuration(bridge.age_seconds);
+  const last = bridge.bridge_last_heartbeat_at
+    ? (formatAlertInstant(bridge.bridge_last_heartbeat_at) ?? bridge.bridge_last_heartbeat_at)
+    : "never";
+  return [
+    `${businessLabel(bridge.business_name, bridge.business_id, bridge.plan)} has been silent for ${silent}.`,
+    `Last heartbeat: ${last}.`,
+    vmPowerLine(bridge),
+    inboundRouteLine(bridge),
+    activityLine(bridge),
+    `Admin: ${adminBusinessUrl(bridge.business_id)}`,
+    "Next step: Verify box, then Redeploy voice bridge."
+  ].join("\n");
+}
+
+function formatStuckBlock(settlement: StuckSettlement): string {
+  const who = businessLabel(settlement.business_name, settlement.business_id, settlement.plan);
+  const first = formatAlertInstant(settlement.first_signal_at) ?? settlement.first_signal_at;
+  return [
+    `${settlement.call_control_id} for ${who}.`,
+    `Unfinalized for ${formatSilentDuration(settlement.age_seconds)}. First signal: ${first}.`,
+    `Admin: ${adminBusinessUrl(settlement.business_id)}`
+  ].join("\n");
+}
+
+/**
+ * Subject for one outage mail.
+ *
+ * One silent bridge names the business and how long it has been quiet.
+ * Several bridges share one subject so a fleet outage is one thread.
+ */
+export function formatHealthAlertSubject(args: {
+  stale: StaleBridge[];
+  stuck: StuckSettlement[];
+  reminder: boolean;
+}): string {
+  const staleCount = args.stale.length;
+  const stuckCount = args.stuck.length;
+  let core = "Voice bridge health";
+  if (staleCount === 1) {
+    const bridge = args.stale[0];
+    const name = cleanDisplayName(bridge.business_name, bridge.business_id);
+    core =
+      bridge.age_seconds < 0
+        ? `${name} voice bridge silent, never reported`
+        : `${name} voice bridge silent ${formatSilentDuration(bridge.age_seconds)}`;
+  } else if (staleCount > 1) {
+    core = `${staleCount} voice bridges silent`;
+  } else if (stuckCount === 1) {
+    const settlement = args.stuck[0];
+    const name = cleanDisplayName(settlement.business_name, settlement.business_id);
+    core = `${name} voice settlement stuck ${formatSilentDuration(settlement.age_seconds)}`;
+  } else if (stuckCount > 1) {
+    core = `${stuckCount} voice settlements stuck`;
+  }
+  if (staleCount > 0 && stuckCount > 0) {
+    const stuckBit = stuckCount === 1 ? "1 settlement stuck" : `${stuckCount} settlements stuck`;
+    core = `${core}, ${stuckBit}`;
+  }
+  return args.reminder ? `Reminder: ${core}` : core;
+}
+
 /**
  * The body of the paging EMAIL, as opposed to the chat blurb above.
  *
  * `formatAlertSummary` is counts and thresholds, which is right for a Slack
  * `text` field sitting beside attachments that carry the identities. Email
  * has no attachments, and since ALERT_WEBHOOK_URL has never been set in this
- * project, email is the only path that reaches a person at all. "3 stale
- * bridges" at 2am is not something anyone can act on: a stale bridge means
- * one specific tenant's inbound calls are failing, so the tenant has to be
- * in the message.
+ * project, email is the only path that reaches a person at all. A stale
+ * bridge means one specific tenant's inbound calls are forwarded or sent to
+ * voicemail, so the tenant, the clock in MST, and the current route have to
+ * be in the message.
  *
  * Capped per section, because a fleet-wide outage would otherwise produce a
  * mail too long to read, and the count in the summary line already carries
@@ -220,35 +462,33 @@ const EMAIL_MAX_ROWS = 10;
  */
 export function formatAlertEmailBody(p: AlertPayload): string {
   const lines: string[] = [formatAlertSummary(p), ""];
+  if (p.reminder) {
+    lines.push("Reminder: this outage is still open.", "");
+  }
 
   if (p.stale_bridges.length > 0) {
     lines.push(
       `Stale bridges (no heartbeat for over ${p.thresholds.bridge_stale_seconds}s).`,
-      "Inbound calls are forwarded, or sent to voicemail when no forward number is set:"
+      "Inbound calls are forwarded, or sent to voicemail when no forward number is set.",
+      ""
     );
-    for (const b of p.stale_bridges.slice(0, EMAIL_MAX_ROWS)) {
-      const age = b.age_seconds < 0 ? "never seen" : `${b.age_seconds}s ago`;
-      const last = b.bridge_last_heartbeat_at ?? "never";
-      const phrase = staleBridgeConditionPhrase(b.vm_power);
-      lines.push(`  - ${b.business_id}: last heartbeat ${last} (${age}), ${phrase}`);
+    for (const bridge of p.stale_bridges.slice(0, EMAIL_MAX_ROWS)) {
+      lines.push(formatStaleBlock(bridge), "");
     }
     const rest = p.stale_bridges.length - EMAIL_MAX_ROWS;
-    if (rest > 0) lines.push(`  - and ${rest} more`);
-    lines.push("");
+    if (rest > 0) lines.push(`and ${rest} more`, "");
   }
 
   if (p.stuck_settlements.length > 0) {
     lines.push(
-      `Stuck settlements (unfinalized for over ${p.thresholds.settlement_stuck_seconds}s):`
+      `Stuck settlements (unfinalized for over ${p.thresholds.settlement_stuck_seconds}s):`,
+      ""
     );
-    for (const st of p.stuck_settlements.slice(0, EMAIL_MAX_ROWS)) {
-      lines.push(
-        `  - ${st.call_control_id} (tenant ${st.business_id}, ${st.age_seconds}s since first signal)`
-      );
+    for (const settlement of p.stuck_settlements.slice(0, EMAIL_MAX_ROWS)) {
+      lines.push(formatStuckBlock(settlement), "");
     }
     const rest = p.stuck_settlements.length - EMAIL_MAX_ROWS;
-    if (rest > 0) lines.push(`  - and ${rest} more`);
-    lines.push("");
+    if (rest > 0) lines.push(`and ${rest} more`, "");
   }
 
   lines.push(`Generated ${p.generated_at}.`);
@@ -336,4 +576,596 @@ export async function postWebhook(
       error: err instanceof Error ? err.message : String(err)
     };
   }
+}
+
+export type BusinessAlertLabel = {
+  name: string | null;
+  plan: string | null;
+  residency_mode: string | null;
+};
+
+/** Stamp name, plan, forward number, and raw VM state onto the stale list. */
+export function withStaleAlertContext(
+  bridges: StaleBridge[],
+  ctx: {
+    forwardByBusiness: ReadonlyMap<string, string | null>;
+    labelByBusiness: ReadonlyMap<string, BusinessAlertLabel>;
+    vmStateByBusiness: ReadonlyMap<string, string | null>;
+  }
+): StaleBridge[] {
+  return bridges.map((bridge) => {
+    const label = ctx.labelByBusiness.get(bridge.business_id);
+    const hasForward = ctx.forwardByBusiness.has(bridge.business_id);
+    return {
+      ...bridge,
+      business_name: label?.name ?? bridge.business_name ?? null,
+      plan: label?.plan ?? bridge.plan ?? null,
+      forward_to_e164: hasForward
+        ? (ctx.forwardByBusiness.get(bridge.business_id) ?? null)
+        : bridge.forward_to_e164,
+      vm_state: ctx.vmStateByBusiness.has(bridge.business_id)
+        ? (ctx.vmStateByBusiness.get(bridge.business_id) ?? null)
+        : (bridge.vm_state ?? null)
+    };
+  });
+}
+
+export function withStuckAlertContext(
+  rows: StuckSettlement[],
+  labelByBusiness: ReadonlyMap<string, BusinessAlertLabel>
+): StuckSettlement[] {
+  return rows.map((row) => {
+    const label = labelByBusiness.get(row.business_id);
+    return {
+      ...row,
+      business_name: label?.name ?? row.business_name ?? null,
+      plan: label?.plan ?? row.plan ?? null
+    };
+  });
+}
+
+/**
+ * Raw Hostinger state, keyed by business. A missing VM id stays null so the
+ * mail says unknown instead of borrowing another tenant's VM.
+ */
+export function applyVmState(
+  bridges: StaleBridge[],
+  vmIdByBusiness: ReadonlyMap<string, string | null>,
+  stateByVmId: ReadonlyMap<string, string | null>
+): Map<string, string | null> {
+  const out = new Map<string, string | null>();
+  for (const bridge of bridges) {
+    const vmId = (vmIdByBusiness.get(bridge.business_id) ?? "").trim();
+    if (!vmId) {
+      out.set(bridge.business_id, null);
+      continue;
+    }
+    out.set(bridge.business_id, stateByVmId.get(vmId) ?? null);
+  }
+  return out;
+}
+
+function staleOutageKey(businessId: string, heartbeatAt: string | null): string {
+  return `stale:${businessId}:${heartbeatAt ?? "never"}`;
+}
+
+function stuckOutageKey(callControlId: string): string {
+  return `stuck:${callControlId}`;
+}
+
+type OutageHistoryRow = {
+  event_type: string;
+  created_at: string;
+  payload?: {
+    outage_key?: unknown;
+    business_id?: unknown;
+    kind?: unknown;
+    heartbeat_at?: unknown;
+    call_control_id?: unknown;
+    opened_at?: unknown;
+    business_name?: unknown;
+    plan?: unknown;
+  } | null;
+};
+
+export type FreshBridgeRow = {
+  business_id: string;
+  bridge_last_heartbeat_at: string | null;
+  bridge_stale_alert_muted?: boolean | null;
+  business_name?: string | null;
+  plan?: string | null;
+};
+
+type OutageAlertRecord = {
+  outage_key: string;
+  business_id: string;
+  kind: "stale" | "stuck";
+  heartbeat_at: string | null;
+  call_control_id: string | null;
+  opened_at: string;
+  business_name: string | null;
+  plan: string | null;
+};
+
+type PlannedRecovery = {
+  outage_key: string;
+  business_id: string;
+  business_name: string | null;
+  plan: string | null;
+  silent_heartbeat_at: string | null;
+  recovered_heartbeat_at: string;
+  downtime_seconds: number;
+  /** Heartbeat-to-heartbeat, or from the first alert when the bridge had never reported. */
+  downtime_from: "heartbeat" | "alert";
+  opened_at: string;
+};
+
+type PlannedOutageEmail = {
+  kind: "outage";
+  reminder: boolean;
+  stale: StaleBridge[];
+  stuck: StuckSettlement[];
+  records: OutageAlertRecord[];
+};
+
+type PlannedRecoveryEmail = {
+  kind: "recovered";
+  recoveries: PlannedRecovery[];
+};
+
+type PlannedHealthEmail = PlannedOutageEmail | PlannedRecoveryEmail;
+
+type LatestOutage = { row: OutageHistoryRow; atMs: number };
+
+function payloadString(value: unknown): string | null {
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function latestOutageByKey(history: OutageHistoryRow[]): Map<string, LatestOutage> {
+  const latest = new Map<string, LatestOutage>();
+  for (const row of history) {
+    const key = payloadString(row.payload?.outage_key);
+    if (!key) continue;
+    const atMs = Date.parse(row.created_at);
+    if (!Number.isFinite(atMs)) continue;
+    const prev = latest.get(key);
+    if (prev && prev.atMs >= atMs) continue;
+    latest.set(key, { row, atMs });
+  }
+  return latest;
+}
+
+function openedAtFrom(latest: LatestOutage | undefined, nowIso: string, reminder: boolean): string {
+  if (!reminder || !latest) return nowIso;
+  return payloadString(latest.row.payload?.opened_at) ?? nowIso;
+}
+
+/**
+ * Which emails this sweep should send.
+ *
+ * An outage is one stale heartbeat (or one stuck call). The same heartbeat
+ * does not mail again until `reminderMinutes` have passed. A newer heartbeat
+ * is a new outage. A fresh heartbeat after an open stale outage is one
+ * recovered mail, with downtime from the silent heartbeat to the one that
+ * came back.
+ *
+ * `history === null` means the bookkeeping read failed. Current issues are
+ * sent (a missed mail is worse than a duplicate) and recoveries are skipped
+ * (we cannot tell an open outage from one already closed).
+ */
+export function planVoiceHealthEmails(args: {
+  nowMs: number;
+  reminderMinutes: number;
+  staleSeconds: number;
+  stale: StaleBridge[];
+  stuck: StuckSettlement[];
+  history: OutageHistoryRow[] | null;
+  bridgeRows: FreshBridgeRow[];
+}): PlannedHealthEmail[] {
+  const nowIso = new Date(args.nowMs).toISOString();
+  const latest = args.history === null ? null : latestOutageByKey(args.history);
+  const dueStale: StaleBridge[] = [];
+  const dueStuck: StuckSettlement[] = [];
+  const records: OutageAlertRecord[] = [];
+  let anyNew = false;
+
+  const consider = (
+    key: string,
+    include: () => void,
+    record: (openedAt: string) => OutageAlertRecord
+  ) => {
+    const prior = latest?.get(key);
+    const known =
+      prior?.row.event_type === OUTAGE_ALERT_EVENT ||
+      prior?.row.event_type === OUTAGE_RECOVERED_EVENT;
+    const closed = prior?.row.event_type === OUTAGE_RECOVERED_EVENT;
+    const due =
+      latest === null ||
+      !prior ||
+      !known ||
+      closed ||
+      shouldSendAdminAlert(prior.row.created_at, args.nowMs, args.reminderMinutes);
+    if (!due) return;
+    const reminder = Boolean(prior) && known && !closed && latest !== null;
+    if (!reminder) anyNew = true;
+    include();
+    records.push(record(openedAtFrom(prior, nowIso, reminder)));
+  };
+
+  for (const bridge of args.stale) {
+    const key = staleOutageKey(bridge.business_id, bridge.bridge_last_heartbeat_at);
+    consider(
+      key,
+      () => dueStale.push(bridge),
+      (openedAt) => ({
+        outage_key: key,
+        business_id: bridge.business_id,
+        kind: "stale",
+        heartbeat_at: bridge.bridge_last_heartbeat_at,
+        call_control_id: null,
+        opened_at: openedAt,
+        business_name: bridge.business_name ?? null,
+        plan: bridge.plan ?? null
+      })
+    );
+  }
+
+  for (const settlement of args.stuck) {
+    const key = stuckOutageKey(settlement.call_control_id);
+    consider(
+      key,
+      () => dueStuck.push(settlement),
+      (openedAt) => ({
+        outage_key: key,
+        business_id: settlement.business_id,
+        kind: "stuck",
+        heartbeat_at: null,
+        call_control_id: settlement.call_control_id,
+        opened_at: openedAt,
+        business_name: settlement.business_name ?? null,
+        plan: settlement.plan ?? null
+      })
+    );
+  }
+
+  const planned: PlannedHealthEmail[] = [];
+  if (dueStale.length > 0 || dueStuck.length > 0) {
+    planned.push({
+      kind: "outage",
+      reminder: !anyNew,
+      stale: dueStale,
+      stuck: dueStuck,
+      records
+    });
+  }
+
+  if (latest) {
+    const staleKeys = new Set(
+      args.stale.map((bridge) => staleOutageKey(bridge.business_id, bridge.bridge_last_heartbeat_at))
+    );
+    const bridgeById = new Map(args.bridgeRows.map((row) => [row.business_id, row]));
+    const recoveries: PlannedRecovery[] = [];
+    for (const [key, prior] of latest) {
+      if (!key.startsWith("stale:")) continue;
+      if (prior.row.event_type !== OUTAGE_ALERT_EVENT) continue;
+      if (staleKeys.has(key)) continue;
+      const businessId = payloadString(prior.row.payload?.business_id);
+      if (!businessId) continue;
+      const row = bridgeById.get(businessId);
+      if (!row || row.bridge_stale_alert_muted) continue;
+      const recoveredAt = row.bridge_last_heartbeat_at;
+      if (!recoveredAt) continue;
+      const recoveredMs = Date.parse(recoveredAt);
+      if (!Number.isFinite(recoveredMs)) continue;
+      if (args.nowMs - recoveredMs >= args.staleSeconds * 1000) continue;
+      const silentAt = payloadString(prior.row.payload?.heartbeat_at);
+      const silentMs = silentAt ? Date.parse(silentAt) : NaN;
+      let downtimeSeconds = 0;
+      let downtimeFrom: PlannedRecovery["downtime_from"] = "heartbeat";
+      if (Number.isFinite(silentMs)) {
+        downtimeSeconds = Math.floor((recoveredMs - silentMs) / 1000);
+      } else {
+        const openedMs = Date.parse(payloadString(prior.row.payload?.opened_at) ?? "");
+        if (!Number.isFinite(openedMs)) continue;
+        downtimeSeconds = Math.floor((recoveredMs - openedMs) / 1000);
+        downtimeFrom = "alert";
+      }
+      if (downtimeSeconds <= 0) continue;
+      const payloadName = payloadString(prior.row.payload?.business_name);
+      const payloadPlan = payloadString(prior.row.payload?.plan);
+      recoveries.push({
+        outage_key: key,
+        business_id: businessId,
+        business_name: row.business_name ?? payloadName,
+        plan: row.plan ?? payloadPlan,
+        silent_heartbeat_at: silentAt,
+        recovered_heartbeat_at: recoveredAt,
+        downtime_seconds: downtimeSeconds,
+        downtime_from: downtimeFrom,
+        opened_at: payloadString(prior.row.payload?.opened_at) ?? new Date(prior.atMs).toISOString()
+      });
+    }
+    if (recoveries.length > 0) planned.push({ kind: "recovered", recoveries });
+  }
+
+  return planned;
+}
+
+export function formatRecoverySubject(rows: PlannedRecovery[]): string {
+  if (rows.length === 1) {
+    const row = rows[0];
+    const name = cleanDisplayName(row.business_name, row.business_id);
+    return `${name} voice bridge recovered after ${formatSilentDuration(row.downtime_seconds)}`;
+  }
+  return `${rows.length} voice bridges recovered`;
+}
+
+function formatRecoveryBlock(row: PlannedRecovery): string[] {
+  const who = businessLabel(row.business_name, row.business_id, row.plan);
+  const down = formatSilentDuration(row.downtime_seconds);
+  const recovered = formatAlertInstant(row.recovered_heartbeat_at) ?? row.recovered_heartbeat_at;
+  const admin = `Admin: ${adminBusinessUrl(row.business_id)}`;
+  if (row.downtime_from === "alert") {
+    return [
+      `${who} voice bridge is heartbeating again.`,
+      `Downtime: ${down} from the first alert (the bridge had not reported a heartbeat before that).`,
+      `Recovered heartbeat: ${recovered}.`,
+      admin
+    ];
+  }
+  const silent = row.silent_heartbeat_at
+    ? (formatAlertInstant(row.silent_heartbeat_at) ?? row.silent_heartbeat_at)
+    : "unknown";
+  return [
+    `${who} voice bridge is heartbeating again.`,
+    `Downtime: ${down}.`,
+    `Last silent heartbeat: ${silent}.`,
+    `Recovered heartbeat: ${recovered}.`,
+    admin
+  ];
+}
+
+export function formatRecoveryEmail(rows: PlannedRecovery[], generatedAt: string): string {
+  const lines = [
+    rows.length === 1
+      ? "A voice bridge is heartbeating again."
+      : "Voice bridges are heartbeating again.",
+    ""
+  ];
+  for (const row of rows) lines.push(...formatRecoveryBlock(row), "");
+  lines.push(`Generated ${generatedAt}.`);
+  return lines.join("\n");
+}
+
+export function outageAlertTelemetry(record: OutageAlertRecord): {
+  event: typeof OUTAGE_ALERT_EVENT;
+  payload: Record<string, unknown>;
+} {
+  return {
+    event: OUTAGE_ALERT_EVENT,
+    payload: {
+      outage_key: record.outage_key,
+      business_id: record.business_id,
+      kind: record.kind,
+      heartbeat_at: record.heartbeat_at,
+      call_control_id: record.call_control_id,
+      opened_at: record.opened_at,
+      business_name: record.business_name,
+      plan: record.plan
+    }
+  };
+}
+
+export function recoveredTelemetry(recovery: PlannedRecovery): {
+  event: typeof OUTAGE_RECOVERED_EVENT;
+  payload: Record<string, unknown>;
+} {
+  return {
+    event: OUTAGE_RECOVERED_EVENT,
+    payload: {
+      outage_key: recovery.outage_key,
+      business_id: recovery.business_id,
+      kind: "stale",
+      heartbeat_at: recovery.silent_heartbeat_at,
+      opened_at: recovery.opened_at,
+      business_name: recovery.business_name,
+      plan: recovery.plan,
+      recovered_heartbeat_at: recovery.recovered_heartbeat_at,
+      downtime_seconds: recovery.downtime_seconds
+    }
+  };
+}
+
+type OutageHistoryDb = {
+  from(table: string): {
+    select(columns: string): {
+      in(
+        column: string,
+        values: readonly string[]
+      ): {
+        gte(
+          column: string,
+          value: string
+        ): {
+          order(
+            column: string,
+            options: { ascending: boolean }
+          ): {
+            limit(n: number): PromiseLike<{
+              data: OutageHistoryRow[] | null;
+              error: { message: string } | null;
+            }>;
+          };
+        };
+      };
+    };
+  };
+};
+
+/**
+ * Recent outage and recovery rows. Null when the read fails, which the
+ * planner treats as "send the current issues, do not announce a recovery".
+ */
+export async function loadVoiceHealthOutageHistory(
+  supabase: OutageHistoryDb,
+  nowMs: number
+): Promise<OutageHistoryRow[] | null> {
+  try {
+    const since = new Date(nowMs - OUTAGE_HISTORY_WINDOW_MS).toISOString();
+    const { data, error } = await supabase
+      .from("telemetry_events")
+      .select("event_type, created_at, payload")
+      .in("event_type", [OUTAGE_ALERT_EVENT, OUTAGE_RECOVERED_EVENT])
+      .gte("created_at", since)
+      .order("created_at", { ascending: false })
+      .limit(OUTAGE_HISTORY_LIMIT);
+    if (error) return null;
+    return data ?? [];
+  } catch {
+    return null;
+  }
+}
+
+type ActivityQuery = {
+  table: "voice_call_transcripts" | "voice_reservations" | "sms_outbound_log";
+  businessId: string;
+  sinceIso: string;
+  sinceColumn: "started_at" | "created_at";
+  sources?: readonly string[];
+};
+
+type MovedActivityQuery = ActivityQuery & {
+  table: "voice_call_transcripts" | "sms_outbound_log";
+};
+
+type ActivityCount = { count: number; capped: boolean } | null;
+
+type CountResult = { count: number | null; error: { message: string } | null };
+
+type CountFilter = PromiseLike<CountResult> & {
+  gte(column: string, value: string): CountFilter;
+  in(column: string, values: readonly string[]): CountFilter;
+};
+
+type CentralCountDb = {
+  from(table: string): {
+    select(
+      columns: string,
+      options: { count: "exact"; head: true }
+    ): {
+      eq(column: string, value: string): CountFilter;
+    };
+  };
+};
+
+/** Exact central count. Null on a query error or a thrown client. */
+export async function countCentralRows(
+  supabase: CentralCountDb,
+  query: ActivityQuery
+): Promise<ActivityCount> {
+  try {
+    let chain = supabase
+      .from(query.table)
+      .select("id", { count: "exact", head: true })
+      .eq("business_id", query.businessId)
+      .gte(query.sinceColumn, query.sinceIso);
+    if (query.sources && query.sources.length > 0) {
+      chain = chain.in("source", [...query.sources]);
+    }
+    const { count, error } = await chain;
+    if (error || typeof count !== "number") return null;
+    return { count, capped: false };
+  } catch {
+    return null;
+  }
+}
+
+type ResidencyDb = Parameters<typeof edgeReadMovedRowsOrNull>[0];
+
+/**
+ * Count rows on the tenant box. voice_call_transcripts and sms_outbound_log
+ * are purged from central for a vps tenant, so a central count would read
+ * as zero while the calls were on the box.
+ */
+export async function countBoxRows(
+  supabase: ResidencyDb,
+  query: MovedActivityQuery,
+  deps: EdgeReadDeps
+): Promise<ActivityCount> {
+  const filters: EdgeDataApiFilter[] = [
+    { column: "business_id", op: "eq", value: query.businessId },
+    { column: query.sinceColumn, op: "gte", value: query.sinceIso }
+  ];
+  if (query.sources && query.sources.length > 0) {
+    filters.push({ column: "source", op: "in", value: [...query.sources] });
+  }
+  const rows = await edgeReadMovedRowsOrNull<{ id: string }>(
+    supabase,
+    query.businessId,
+    {
+      table: query.table as EdgeResidencyMovedTable,
+      columns: ["id"],
+      filters,
+      limit: ACTIVITY_ROW_CAP
+    },
+    deps
+  );
+  if (!rows) return null;
+  return { count: rows.length, capped: rows.length >= ACTIVITY_ROW_CAP };
+}
+
+/**
+ * Calls and missed-call texts follow residency. Voice reservations stay
+ * central for every mode. An unrecognized mode hides the moved counts
+ * rather than publishing a central number that a vps purge already deleted.
+ */
+export async function loadBridgeActivityCounts(args: {
+  businessId: string;
+  sinceIso: string;
+  residencyMode: string | null | undefined;
+  countCentral: (query: ActivityQuery) => Promise<ActivityCount>;
+  countBox: (query: MovedActivityQuery) => Promise<ActivityCount>;
+}): Promise<BridgeActivityCounts> {
+  const mode = args.residencyMode ?? "";
+  const moved: "box" | "central" | "unknown" =
+    mode === "vps" ? "box" : mode === "supabase" || mode === "dual" || mode === "" ? "central" : "unknown";
+  const reservationsQuery: ActivityQuery = {
+    table: "voice_reservations",
+    businessId: args.businessId,
+    sinceIso: args.sinceIso,
+    sinceColumn: "created_at"
+  };
+  const callsQuery: MovedActivityQuery = {
+    table: "voice_call_transcripts",
+    businessId: args.businessId,
+    sinceIso: args.sinceIso,
+    sinceColumn: "started_at"
+  };
+  const textsQuery: MovedActivityQuery = {
+    table: "sms_outbound_log",
+    businessId: args.businessId,
+    sinceIso: args.sinceIso,
+    sinceColumn: "created_at",
+    sources: MISSED_CALL_TEXT_SOURCES
+  };
+  const [reservations, calls, texts] = await Promise.all([
+    args.countCentral(reservationsQuery),
+    moved === "box"
+      ? args.countBox(callsQuery)
+      : moved === "central"
+        ? args.countCentral(callsQuery)
+        : Promise.resolve(null),
+    moved === "box"
+      ? args.countBox(textsQuery)
+      : moved === "central"
+        ? args.countCentral(textsQuery)
+        : Promise.resolve(null)
+  ]);
+  return {
+    calls: calls ? calls.count : null,
+    calls_capped: calls?.capped === true,
+    reservations: reservations ? reservations.count : null,
+    missed_call_texts: texts ? texts.count : null,
+    missed_call_texts_capped: texts?.capped === true
+  };
 }
