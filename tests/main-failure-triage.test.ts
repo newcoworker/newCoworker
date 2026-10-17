@@ -127,7 +127,7 @@ function run(sb: Sandbox, attempt: number, env: Record<string, string> = {}) {
       RUN_ATTEMPT: String(attempt),
       RUN_URL: "https://github.com/newcoworker/newCoworker/actions/runs/31068979036",
       RUN_TITLE: "Answer the sales email instead of announcing it (#1209)",
-      REPO: "brianlane/newCoworker",
+      REPO: "newcoworker/newCoworker", // pragma: allowlist secret
       RESEND_API_KEY: "test-key",
       // Pinned so an ambient value cannot change what these assert. Setting it
       // to 2 reproduces the old "failed twice, therefore real" rule, under
