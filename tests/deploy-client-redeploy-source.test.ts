@@ -4,7 +4,9 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { quoteShellEnvValue } from "@/lib/provisioning/orchestrate";
 import {
-  buildDeployClientRemoteScript,
+  buildDeployClientRemoteScript
+} from "../scripts/lib/deploy-client-remote-script";
+import {
   deployClientRepoRoot,
   resolveDeployClientSource,
   runGit

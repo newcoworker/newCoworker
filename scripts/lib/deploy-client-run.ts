@@ -28,10 +28,7 @@ import { cloudflareTunnelProvisionerFromEnv } from "@/lib/cloudflare/tunnel";
 import { quoteShellEnvValue } from "@/lib/provisioning/orchestrate";
 import { resolveDeployedVpsSize } from "@/lib/vps/size";
 import { sshExecPinned } from "@/lib/hostinger/ssh-pinned";
-import {
-  buildDeployClientRemoteScript,
-  type DeployClientSource
-} from "./deploy-client-redeploy-source";
+import { buildDeployClientRemoteScript } from "./deploy-client-remote-script";
 import {
   resolveTenantVpsPublicIp,
   type TenantVpsRedeployResult,
@@ -157,7 +154,12 @@ export async function redeployDeployClientTarget(
   target: TenantVpsTarget,
   ref: string,
   hostingerToken: string,
-  source: DeployClientSource
+  source: {
+    commit: string;
+    archiveBase64: string;
+    ref?: string;
+    worktreeDiffers?: boolean;
+  }
 ): Promise<TenantVpsRedeployResult> {
   const key = await getActiveVpsSshKeyForBusiness(target.businessId);
   if (!key) {
