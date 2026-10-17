@@ -33,6 +33,8 @@ type OpsSshKey = {
   host_key_fingerprint?: string | null;
 };
 
+export type OpsSwapTick = "next" | "again" | "wait";
+
 export type OpsRunnerDeps = {
   now: () => Date;
   redact: (text: string) => string;
@@ -67,6 +69,11 @@ export type OpsRunnerDeps = {
   migrateApply: (target: OpsTarget, size: string, actor: string) => Promise<{ ok: boolean; detail: string }>;
   redeployPreview: (targets: OpsTarget[]) => Promise<string>;
   redeployOne: (target: OpsTarget) => Promise<{ ok: boolean; detail: string; output: string }>;
+  /**
+   * One phase of a two-tenant VPS swap. `again` repeats this step on a
+   * fresh invocation. `wait` parks the job until a later probe.
+   */
+  swapTick: (job: OpsJobRow, log: (line: string) => void) => Promise<OpsSwapTick>;
 };
 
 export type OpsIo = {
@@ -161,20 +168,23 @@ async function runSsh(
   return { ok, detail: ok ? "ok" : `exit ${result.exitCode ?? "signal"}`, output };
 }
 
-async function runOne(job: OpsJobRow, deps: OpsRunnerDeps): Promise<void> {
+async function runOne(job: OpsJobRow, deps: OpsRunnerDeps): Promise<OpsSwapTick> {
   const kind: OpsKind = job.kind;
+  if (kind === "swap_vps") {
+    return deps.swapTick(job, (line) => note(job, deps, line.endsWith("\n") ? line : `${line}\n`));
+  }
   if (kind === "vps_posture_check") {
     const text = await deps.postureReport(job.scope === "tenant" ? job.business_id : null);
     note(job, deps, text.endsWith("\n") ? text : `${text}\n`);
     pushResult(job, { businessId: job.business_id ?? "", ok: true, detail: "report" });
-    return;
+    return "next";
   }
 
   if (kind === "redeploy_deploy_client" && job.dry_run) {
     const text = await deps.redeployPreview(job.targets);
     note(job, deps, text.endsWith("\n") ? text : `${text}\n`);
     pushResult(job, { businessId: "", ok: true, detail: "dry-run" });
-    return;
+    return "next";
   }
 
   const target = currentTarget(job);
@@ -190,13 +200,13 @@ async function runOne(job: OpsJobRow, deps: OpsRunnerDeps): Promise<void> {
     if (job.dry_run) {
       note(job, deps, `[${targetLabel(target)}] dry-run, skipping SSH\n`);
       pushResult(job, { businessId: target.businessId, ok: true, detail: "dry-run" });
-      return;
+      return "next";
     }
     const ran = await runSsh(deps, target, deps.updateWorkerCommand, UPDATE_WORKER_TIMEOUT_MS, false);
     if (ran.output) note(job, deps, `\n[${targetLabel(target)}]\n${ran.output}\n`);
     note(job, deps, `[${targetLabel(target)}] ${ran.detail}\n`);
     pushResult(job, { businessId: target.businessId, ok: ran.ok, detail: ran.detail });
-    return;
+    return "next";
   }
 
   if (kind === "box_verify") {
@@ -204,7 +214,7 @@ async function runOne(job: OpsJobRow, deps: OpsRunnerDeps): Promise<void> {
     if (ran.output) note(job, deps, `\n[${targetLabel(target)}]\n${ran.output}\n`);
     note(job, deps, `[${targetLabel(target)}] ${ran.detail}\n`);
     pushResult(job, { businessId: target.businessId, ok: ran.ok, detail: ran.detail });
-    return;
+    return "next";
   }
 
   if (kind === "vps_exec") {
@@ -215,7 +225,7 @@ async function runOne(job: OpsJobRow, deps: OpsRunnerDeps): Promise<void> {
     if (ran.output) note(job, deps, `${ran.output}\n`);
     note(job, deps, `[${targetLabel(target)}] ${ran.detail}\n`);
     pushResult(job, { businessId: target.businessId, ok: ran.ok, detail: ran.detail });
-    return;
+    return "next";
   }
 
   if (kind === "migrate_vps_size") {
@@ -224,18 +234,19 @@ async function runOne(job: OpsJobRow, deps: OpsRunnerDeps): Promise<void> {
       const text = await deps.migratePreview(target, size);
       note(job, deps, `\n[${targetLabel(target)}]\n${text}\n`);
       pushResult(job, { businessId: target.businessId, ok: true, detail: "dry-run" });
-      return;
+      return "next";
     }
     const outcome = await deps.migrateApply(target, size, job.actor_email);
     note(job, deps, `\n[${targetLabel(target)}] ${outcome.detail}\n`);
     pushResult(job, { businessId: target.businessId, ok: outcome.ok, detail: outcome.detail });
-    return;
+    return "next";
   }
 
   const redeployed = await deps.redeployOne(target);
   if (redeployed.output) note(job, deps, `\n[${targetLabel(target)}]\n${redeployed.output}\n`);
   note(job, deps, `[${targetLabel(target)}] ${redeployed.detail}\n`);
   pushResult(job, { businessId: target.businessId, ok: redeployed.ok, detail: redeployed.detail });
+  return "next";
 }
 
 async function executeClaimedStep(
@@ -265,14 +276,32 @@ async function executeClaimedStep(
     return advance(next, deps);
   }
   if (next.step_index >= next.step_total) return finish(next, deps);
+  let tick: OpsSwapTick = "next";
   try {
-    await runOne(next, deps);
+    tick = await runOne(next, deps);
   } catch (err) {
     const target = next.targets[next.step_index];
     const message = err instanceof Error ? err.message : String(err);
     note(next, deps, `\n[${targetLabel(target)}] ${message}\n`);
     pushResult(next, { businessId: target?.businessId ?? "", ok: false, detail: message });
     next.inflight_index = null;
+  }
+  // A swap can hold for an unreachable VM, or repeat after one side
+  // installs. A failed swap stops so a later phase does not run.
+  if (tick === "wait") {
+    next.status = "pending";
+    next.lease_until = null;
+    next.inflight_index = null;
+    return { job: next, kickNext: false };
+  }
+  if (tick === "again") {
+    next.status = "running";
+    next.lease_until = null;
+    next.inflight_index = null;
+    return { job: next, kickNext: true };
+  }
+  if (next.kind === "swap_vps" && next.results.some((result) => !result.ok)) {
+    return finish(next, deps);
   }
   return advance(next, deps);
 }

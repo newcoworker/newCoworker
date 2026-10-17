@@ -94,6 +94,12 @@ vi.mock("../scripts/lib/deploy-client-run", () => ({
 vi.mock("../scripts/lib/redeploy-tenant-vps", () => ({
   resolveTenantVpsPublicIp: vi.fn(async () => "203.0.113.8")
 }));
+vi.mock("@/lib/vps/swap-live", () => ({
+  liveSwapDeps: vi.fn((log: (line: string) => void) => ({ log }))
+}));
+vi.mock("@/lib/vps/swap-tenants", () => ({
+  runSwapPhase: vi.fn(async () => "next")
+}));
 
 import { getBusiness } from "@/lib/db/businesses";
 import { getAdminOpsJob, markAdminOpsInflight, claimAdminOpsJob, saveAdminOpsJob } from "@/lib/admin/ops-jobs";
@@ -109,6 +115,8 @@ import { HQ_BUSINESS_ID } from "@/lib/vps/shared-hardware";
 import { redeployDeployClientTarget } from "../scripts/lib/deploy-client-run";
 import { resolveTenantVpsPublicIp } from "../scripts/lib/redeploy-tenant-vps";
 import { OPS_LEASE_MS } from "@/lib/admin/ops-runner";
+import { liveSwapDeps } from "@/lib/vps/swap-live";
+import { runSwapPhase } from "@/lib/vps/swap-tenants";
 import { liveOpsIo } from "@/lib/admin/ops-live";
 import type { OpsJobRow } from "@/lib/admin/ops-jobs";
 import type { OpsTarget } from "@/lib/admin/ops-jobs";
@@ -360,5 +368,15 @@ describe("live ops dependencies", () => {
     await io.kick("j");
     expect(kickAdminOpsWorker).toHaveBeenCalledWith("j");
     expect(io.deps.now()).toBeInstanceOf(Date);
+  });
+
+  it("runs a swap step through the engine", async () => {
+    const lines: string[] = [];
+    const tick = await liveOpsIo().deps.swapTick({ id: "j" } as OpsJobRow, (line) => lines.push(line));
+    expect(tick).toBe("next");
+    expect(runSwapPhase).toHaveBeenCalled();
+    const passed = vi.mocked(liveSwapDeps).mock.calls[0]?.[0];
+    passed?.("hello");
+    expect(lines).toEqual(["hello"]);
   });
 });

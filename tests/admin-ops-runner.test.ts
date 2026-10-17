@@ -71,6 +71,7 @@ function deps(partial: Partial<OpsRunnerDeps> = {}): OpsRunnerDeps {
     migrateApply: vi.fn(async () => ({ ok: true, detail: "new vm 1" })),
     redeployPreview: vi.fn(async () => "dry\n"),
     redeployOne: vi.fn(async () => ({ ok: true, detail: "ok abc", output: "deployed" })),
+    swapTick: vi.fn(async () => "next" as const),
     ...partial
   };
 }
@@ -406,6 +407,77 @@ describe("runAdminOpsInvocation", () => {
     const more = io(job({ kind: "box_verify", step_total: 2 }));
     expect(await runAdminOpsInvocation("id", more)).toBe("kicked");
     expect(more.kick).toHaveBeenCalledWith(job().id);
+  });
+
+  it("parks, repeats, and stops a swap without walking into the next phase", async () => {
+    const swap = job({ kind: "swap_vps", step_index: 0, step_total: 3, targets: [], status: "running" });
+    const waiting = await runStep(
+      swap,
+      deps({
+        swapTick: async (_row, log) => {
+          log("SECRET");
+          log("already\n");
+          return "wait";
+        }
+      })
+    );
+    expect(waiting.kickNext).toBe(false);
+    expect(waiting.job.status).toBe("pending");
+    expect(waiting.job.step_index).toBe(0);
+    expect(waiting.job.lease_until).toBeNull();
+    expect(waiting.job.log).toContain("[redacted]");
+    expect(waiting.job.log).not.toContain("SECRET");
+    expect(waiting.job.log).toContain("already\n");
+
+    const again = await runStep(
+      swap,
+      deps({
+        swapTick: async () => "again"
+      })
+    );
+    expect(again.kickNext).toBe(true);
+    expect(again.job.status).toBe("running");
+    expect(again.job.step_index).toBe(0);
+
+    const advanced = await runStep(swap, deps({ swapTick: async () => "next" }));
+    expect(advanced.kickNext).toBe(true);
+    expect(advanced.job.step_index).toBe(1);
+
+    const refused = await runStep(
+      swap,
+      deps({
+        swapTick: async (row) => {
+          row.results = [{ businessId: row.business_id ?? "", ok: false, detail: "no backup" }];
+          return "next";
+        }
+      })
+    );
+    expect(refused.kickNext).toBe(false);
+    expect(refused.job.status).toBe("failed");
+    expect(refused.job.step_index).toBe(0);
+
+    const crashed = await runStep(
+      swap,
+      deps({
+        swapTick: async () => {
+          throw "swap string";
+        }
+      })
+    );
+    expect(crashed.job.status).toBe("failed");
+    expect(crashed.job.step_index).toBe(0);
+    expect(crashed.job.results[0]?.detail).toBe("swap string");
+  });
+
+  it("claims a pending swap instead of treating it as finished", async () => {
+    const pending = job({ kind: "swap_vps", status: "pending", step_total: 3, targets: [] });
+    const handle = io(pending);
+    handle.deps = deps({ swapTick: async () => "wait" });
+    expect(await runAdminOpsInvocation(pending.id, handle)).toBe("done");
+    expect(handle.claim).toHaveBeenCalled();
+    expect(handle.kick).not.toHaveBeenCalled();
+    const saved = handle.save.mock.calls[0][0] as OpsJobRow;
+    expect(saved.status).toBe("pending");
   });
 
   it("does not kick the next box when a cancel won the row", async () => {

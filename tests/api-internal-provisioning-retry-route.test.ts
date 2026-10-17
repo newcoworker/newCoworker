@@ -15,6 +15,9 @@ vi.mock("@/lib/supabase/server", () => ({ createSupabaseServiceClient: vi.fn(asy
 vi.mock("@/lib/billing/heal-plan-change-aftereffects", () => ({
   healPlanChangeAftereffects: vi.fn()
 }));
+vi.mock("@/lib/vps/swap-live", () => ({
+  resumePendingSwapsLive: vi.fn(async () => ({ kicked: [], waiting: [], errors: [] }))
+}));
 vi.mock("@/lib/logger", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }
 }));
@@ -25,6 +28,7 @@ import { retryStalledProvisioningJob } from "@/lib/provisioning/jobs";
 import { orchestrateProvisioning } from "@/lib/provisioning/orchestrate";
 import { scanAndAlertStuckProvisioning } from "@/lib/provisioning/stuck-alert";
 import { healPlanChangeAftereffects } from "@/lib/billing/heal-plan-change-aftereffects";
+import { resumePendingSwapsLive } from "@/lib/vps/swap-live";
 import { logger } from "@/lib/logger";
 
 function makeRequest(): Request {
@@ -45,6 +49,7 @@ describe("api/internal/provisioning-retry route", () => {
     } as never);
     vi.mocked(scanAndAlertStuckProvisioning).mockResolvedValue({ alerted: [] });
     vi.mocked(healPlanChangeAftereffects).mockResolvedValue({ scanned: 0, actions: [] });
+    vi.mocked(resumePendingSwapsLive).mockResolvedValue({ kicked: [], waiting: [], errors: [] });
   });
 
   it("403s without a valid cron bearer", async () => {
@@ -127,6 +132,30 @@ describe("api/internal/provisioning-retry route", () => {
     expect(logger.warn).toHaveBeenCalledWith(
       "plan-change aftereffects heal failed",
       expect.objectContaining({ error: "heal boom" })
+    );
+  });
+
+  it("kicks a pending VPS swap and still finishes when that resume throws", async () => {
+    vi.mocked(resumePendingSwapsLive).mockResolvedValueOnce({
+      kicked: ["job-1"],
+      waiting: [],
+      errors: ["job-2 probe vm 1: down"]
+    });
+    const res = await POST(makeRequest());
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.data.swapResume.kicked).toEqual(["job-1"]);
+    expect(logger.info).toHaveBeenCalledWith(
+      "pending vps swap resume",
+      expect.objectContaining({ kicked: ["job-1"] })
+    );
+
+    vi.mocked(resumePendingSwapsLive).mockRejectedValueOnce("swap string");
+    const failed = await POST(makeRequest());
+    expect(failed.status).toBe(200);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "pending vps swap resume failed",
+      expect.objectContaining({ error: "swap string" })
     );
   });
 });
