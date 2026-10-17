@@ -67,6 +67,12 @@ describe("host persistence across reboot", () => {
     expect(helperWrite).toBeGreaterThan(resetAt);
     expect(helperRun).toBeGreaterThan(helperWrite);
     expect(activateAt).toBeGreaterThan(helperRun);
+    const helperStart = persist.indexOf("<<'ZRAM_MOD_EOF'");
+    const helperEnd = persist.indexOf("\nZRAM_MOD_EOF", helperStart);
+    const helper = persist.slice(helperStart, helperEnd);
+    expect(helper).toContain(
+      "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    );
     expect(persist).toContain('linux-modules-extra-${ver}');
     expect(persist).toContain("DPkg::Lock::Timeout=300");
     expect(persist).toContain("/etc/cron.d/ncw-zram-module");

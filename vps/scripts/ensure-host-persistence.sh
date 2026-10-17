@@ -107,6 +107,11 @@ ZRAM_EOF
 # zram.ko, then start zram if it is not already swapping. Safe to run
 # every hour: once the module is present this only walks /lib/modules.
 set -euo pipefail
+# cron.d jobs get PATH=/usr/bin:/bin. dpkg then refuses to install
+# because ldconfig and start-stop-daemon live in /usr/sbin, and swapon
+# is there too, so the hourly heal would neither install the module
+# nor see an existing zram device.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 log() { echo "[zram-module] $*"; }
 APT_LOCK=(-o DPkg::Lock::Timeout=300)
 updated=0
