@@ -77,7 +77,9 @@ log "Hardening system..."
 APT_LOCK_OPTS=(-o DPkg::Lock::Timeout=300)
 
 apt-get "${APT_LOCK_OPTS[@]}" update -qq
-apt-get "${APT_LOCK_OPTS[@]}" install -y -qq ufw fail2ban unattended-upgrades curl wget git jq zram-config
+# Not zram-config: that package and zram-setup.service both claim zram0,
+# and the loser fails every minute. ensure-host-persistence.sh owns zram.
+apt-get "${APT_LOCK_OPTS[@]}" install -y -qq ufw fail2ban unattended-upgrades curl wget git jq
 
 # UFW firewall, Cloudflare Tunnel (cloudflared) handles all public traffic
 # via an outbound dial, so the only port that needs to be reachable from the

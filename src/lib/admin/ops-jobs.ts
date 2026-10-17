@@ -305,6 +305,105 @@ export async function saveAdminOpsJob(job: OpsJobRow, client?: SupabaseClient): 
   return data !== null;
 }
 
+const STALL_LIST_LIMIT = 100;
+
+type AdminOpsStallRow = {
+  id: string;
+  kind: string;
+  stepIndex: number;
+  stepTotal: number;
+  stallKicks: number;
+  stallAlertedAt: string | null;
+  businessId: string | null;
+  updatedAt: string;
+  leaseUntil: string | null;
+  status: string;
+};
+
+function asStallRow(raw: unknown): AdminOpsStallRow | null {
+  const row = asObject(raw);
+  if (typeof row.id !== "string") return null;
+  return {
+    id: row.id,
+    kind: typeof row.kind === "string" ? row.kind : "",
+    stepIndex: typeof row.step_index === "number" ? row.step_index : 0,
+    stepTotal: typeof row.step_total === "number" ? row.step_total : 0,
+    stallKicks: typeof row.stall_kicks === "number" ? row.stall_kicks : 0,
+    stallAlertedAt: typeof row.stall_alerted_at === "string" ? row.stall_alerted_at : null,
+    businessId: typeof row.business_id === "string" ? row.business_id : null,
+    updatedAt: typeof row.updated_at === "string" ? row.updated_at : "",
+    leaseUntil: typeof row.lease_until === "string" ? row.lease_until : null,
+    status: typeof row.status === "string" ? row.status : ""
+  };
+}
+
+/**
+ * Running jobs, oldest quiet row first. The stall sweep filters lease and
+ * age in process, then recordAdminOpsStallKick re-checks them in SQL so a
+ * row the worker claimed in between is not kicked.
+ */
+export async function listRunningAdminOpsJobs(client?: SupabaseClient): Promise<AdminOpsStallRow[]> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { data, error } = await db
+    .from("admin_ops_jobs")
+    .select(
+      "id, kind, step_index, step_total, stall_kicks, stall_alerted_at, business_id, updated_at, lease_until, status"
+    )
+    .eq("status", "running")
+    .order("updated_at", { ascending: true })
+    .limit(STALL_LIST_LIMIT);
+  if (error) throw new Error(`listRunningAdminOpsJobs: ${error.message}`);
+  return (data ?? []).flatMap((row) => {
+    const parsed = asStallRow(row);
+    return parsed ? [parsed] : [];
+  });
+}
+
+/**
+ * Count one re-kick only while the row is still the stalled snapshot the
+ * sweep read. Does not take the worker lease. A miss returns null and the
+ * sweep does not kick.
+ */
+export async function recordAdminOpsStallKick(
+  id: string,
+  expectedKicks: number,
+  seenUpdatedAt: string,
+  now: Date,
+  client?: SupabaseClient
+): Promise<number | null> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const nowIso = now.toISOString();
+  const { data, error } = await db
+    .from("admin_ops_jobs")
+    .update({ stall_kicks: expectedKicks + 1, updated_at: nowIso })
+    .eq("id", id)
+    .eq("status", "running")
+    .eq("stall_kicks", expectedKicks)
+    .eq("updated_at", seenUpdatedAt)
+    .or(opsLeaseOrFilter(nowIso))
+    .select("stall_kicks")
+    .maybeSingle();
+  if (error) throw new Error(`recordAdminOpsStallKick: ${error.message}`);
+  if (!data) return null;
+  const kicks = asObject(data).stall_kicks;
+  return typeof kicks === "number" ? kicks : null;
+}
+
+/** Stamp the ops alert once. A second sweep does not send the mail again. */
+export async function markAdminOpsStallAlerted(
+  id: string,
+  at: string,
+  client?: SupabaseClient
+): Promise<void> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { error } = await db
+    .from("admin_ops_jobs")
+    .update({ stall_alerted_at: at })
+    .eq("id", id)
+    .is("stall_alerted_at", null);
+  if (error) throw new Error(`markAdminOpsStallAlerted: ${error.message}`);
+}
+
 /** Swaps that are queued, running, or waiting on an unreachable VM. */
 export async function listOpenSwapJobs(client?: SupabaseClient): Promise<OpsJobRow[]> {
   const db = client ?? (await createSupabaseServiceClient());

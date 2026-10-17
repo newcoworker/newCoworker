@@ -239,6 +239,13 @@ verify_jwt = false
 [functions.vps-box-history]
 verify_jwt = false
 
+# Re-kick admin ops jobs whose chain call was lost. Invoked by pg_cron
+# every minute with the plain-hex INTERNAL_CRON_SECRET bearer
+# (assertCronAuth), so the gateway JWT check must stay OFF, same rationale
+# as the cron workers above.
+[functions.admin-ops-stall-sweep]
+verify_jwt = false
+
 # Daily fleet VPS term-renewal sweep. Invoked by pg_cron with the
 # plain-hex INTERNAL_CRON_SECRET bearer (assertCronAuth), so the gateway
 # JWT check must stay OFF: same rationale as the cron workers above.

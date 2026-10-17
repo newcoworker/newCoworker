@@ -22,6 +22,10 @@ describe("host persistence across reboot", () => {
     expect(bootstrap).toContain("export VPS_SIZE");
     expect(deploy).toContain("export VPS_SIZE");
     expect(persist).not.toContain("grep -qx '/dev/zram0'");
+    const zramBlock = persist.slice(persist.indexOf("write_zram=false"), persist.indexOf("cat > /etc/systemd/system/zram-setup.service"));
+    expect(zramBlock).not.toContain("grep -qx");
+    expect(zramBlock).toContain("systemctl disable --now zram-config.service || true");
+    expect(zramBlock).toContain("apt-get purge -y zram-config || true");
     const unitStart = persist.indexOf("[Unit]");
     const unit = persist.slice(unitStart, persist.indexOf("ZRAM_EOF", unitStart));
     expect(unit).toContain("WantedBy=swap.target");
@@ -32,6 +36,22 @@ describe("host persistence across reboot", () => {
     expect(bootstrap).toContain("ensure-host-persistence.sh");
     expect(bootstrap).not.toContain("After=multi-user.target");
     expect(deploy).toContain("ensure-host-persistence.sh");
+    const apt = bootstrap
+      .split("\n")
+      .find((line) => line.includes("apt-get") && line.includes("install") && line.includes("fail2ban"));
+    expect(apt).toBeDefined();
+    expect(apt).not.toContain("zram-config");
+    const serviceStart = persist.indexOf("[Service]");
+    const exec = persist.slice(serviceStart, persist.indexOf("[Install]", serviceStart));
+    expect(exec).toContain("exit 0");
+    expect(exec).toContain("grep -qx /dev/zram0");
+    expect(exec).toContain("modprobe zram");
+    expect(exec).toContain("echo 1 > /sys/block/zram0/reset");
+    expect(exec).toContain("comp_algorithm");
+    expect(exec).toContain("disksize");
+    expect(exec).toContain("mkswap /dev/zram0");
+    expect(exec).toContain("swapon -p 100 /dev/zram0");
+    expect(persist).toContain("systemctl reset-failed zram-setup.service zram-config.service || true");
   });
 
   it("creates /run/sshd and keeps the sshd -T error instead of hiding it", () => {

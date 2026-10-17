@@ -5,6 +5,9 @@
  * step runs in `after()` on that new invocation, so this fetch does not
  * sit inside the previous step's timeout. The cron bearer stays on the
  * server. The browser never sees it.
+ *
+ * A lost response leaves the row running with a free lease. The stall
+ * sweep sends this same kick again. It does not run the step itself.
  */
 
 export type KickResult = { ok: true } | { ok: false; skipped: string };

@@ -62,6 +62,7 @@ export const SWEEP_EXPECTATIONS: Record<
   { maxGapMinutes: number; schedule: string; slowMs?: number }
 > = {
   // Every minute.
+  "admin-ops-stall-sweep": { maxGapMinutes: 15, schedule: "* * * * *" },
   "email-campaign-sweep": { maxGapMinutes: 15, schedule: "* * * * *" },
   "messenger-worker": { maxGapMinutes: 15, schedule: "* * * * *", slowMs: LONG_RUN_SLOW_MS[300] },
   "meta-capi-drain": { maxGapMinutes: 15, schedule: "* * * * *" },
