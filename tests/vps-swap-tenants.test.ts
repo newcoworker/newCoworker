@@ -805,9 +805,21 @@ describe("runSwapPhase", () => {
     };
     const adoptedRow = job();
     expect(await runSwapPhase(adoptedRow, adopted.deps)).toBe("next");
-    expect(adoptedRow.results[0]?.detail).toMatch(/hardware migration/);
-    expect(adopted.calls.some((call) => call.startsWith("renew:"))).toBe(false);
-    expect(adopted.calls.some((call) => call.startsWith("backup:"))).toBe(false);
+    expect(saved(adoptedRow.params)?.backedUp).toBe(true);
+    expect(adopted.calls.filter((call) => call.startsWith("renew:"))).toEqual([
+      `renew:${KYP}`,
+      `renew:${SCAR}`
+    ]);
+    expect(adopted.calls.some((call) => call.startsWith("claim:"))).toBe(false);
+
+    const freshDown = world();
+    freshDown.deps.renewLock = async (id) => {
+      freshDown.calls.push(`renew:${id}`);
+      if (id === SCAR) throw new Error("renew down");
+      return false;
+    };
+    await expect(runSwapPhase(job(), freshDown.deps)).rejects.toThrow(/renew down/);
+    expect(freshDown.calls.filter((call) => call.startsWith("release:"))).toEqual([`release:${KYP}`]);
 
     const reclaim = world();
     const reclaimRow = job();

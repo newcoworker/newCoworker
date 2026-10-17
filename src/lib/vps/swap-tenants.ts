@@ -518,42 +518,26 @@ async function safeRelease(deps: SwapEngineDeps, businessId: string): Promise<vo
 }
 
 /**
- * Take a lease before this swap has written anything. Renew is the wrong
- * call here: it extends whatever row shares our owner key, and Move
- * hardware used to share the admin email. A failed claim releases only
- * the leases this attempt took.
+ * Renew this job's lease, then claim it if that row is not ours.
+ * Renew matches `swap:<job id>`, so a crashed first backup still recognizes
+ * its own row. A Move hardware lease uses the admin email and does not match.
+ * Before a checkpoint exists, a miss releases what this attempt took and
+ * refuses. After that, a miss waits and the other tenant is still renewed.
  */
-async function claimSwapLock(
+async function takeSwapLock(
   id: string,
   deps: SwapEngineDeps,
-  owned: string[]
-): Promise<"owned" | "refused"> {
-  let claimed = false;
-  try {
-    claimed = await deps.claimLock(id);
-  } catch (err) {
-    for (const held of owned) await safeRelease(deps, held);
-    throw err;
-  }
-  if (claimed) {
-    owned.push(id);
-    return "owned";
-  }
-  for (const held of owned) await safeRelease(deps, held);
-  deps.log(`A hardware migration is already in flight for ${id}`);
-  return "refused";
-}
-
-/** Extend this swap's own lease, or take it back if it has expired. */
-async function renewSwapLock(
-  id: string,
-  deps: SwapEngineDeps,
-  owned: string[]
-): Promise<"owned" | "wait"> {
+  owned: string[],
+  onMiss: "wait" | "refused"
+): Promise<"owned" | "wait" | "refused"> {
   let renewed = false;
   try {
     renewed = await deps.renewLock(id);
   } catch (err) {
+    if (onMiss === "refused") {
+      for (const held of owned) await safeRelease(deps, held);
+      throw err;
+    }
     deps.log(
       `migration lock for ${id} could not be renewed: ${errMsg(err)}. Will retry. No VM was stopped.`
     );
@@ -567,6 +551,10 @@ async function renewSwapLock(
   try {
     claimed = await deps.claimLock(id);
   } catch (err) {
+    if (onMiss === "refused") {
+      for (const held of owned) await safeRelease(deps, held);
+      throw err;
+    }
     deps.log(
       `migration lock for ${id} could not be claimed: ${errMsg(err)}. Will retry. No VM was stopped.`
     );
@@ -575,6 +563,11 @@ async function renewSwapLock(
   if (claimed) {
     owned.push(id);
     return "owned";
+  }
+  if (onMiss === "refused") {
+    for (const held of owned) await safeRelease(deps, held);
+    deps.log(`A hardware migration is already in flight for ${id}`);
+    return "refused";
   }
   deps.log(
     `migration lock for ${id} is held by a hardware migration. Will retry. No VM was stopped.`
@@ -598,9 +591,7 @@ export async function ensureSwapLocks(
   const owned: string[] = [];
   let waiting = false;
   for (const id of ids) {
-    const taken = inProgress
-      ? await renewSwapLock(id, deps, owned)
-      : await claimSwapLock(id, deps, owned);
+    const taken = await takeSwapLock(id, deps, owned, inProgress ? "wait" : "refused");
     if (taken === "wait") {
       waiting = true;
       continue;
