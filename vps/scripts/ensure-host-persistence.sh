@@ -64,6 +64,19 @@ if [[ "$write_zram" == "true" ]]; then
   # runs. ExecStart leaves an already-swapping zram0 alone, and otherwise
   # swapoff, reset, and retry, because a single && chain dies on the first
   # busy reset.
+  #
+  # zram.ko is in linux-modules-extra, not linux-modules. Hostinger's
+  # image tracks linux-image-virtual, so an unattended kernel upgrade
+  # installs the new image without the extra package. After the same
+  # reboot the box was on 6.8.0-147-generic, modprobe said "Module zram
+  # not found", and swap stayed at the 2G file. Do not install
+  # linux-image-generic to pull the module: that package also depends
+  # on linux-firmware (hundreds of MB). The helper installs
+  # linux-modules-extra for every installed kernel that is missing
+  # zram.ko, then starts the unit. The hourly cron repeats that after
+  # a later kernel upgrade, including one that already rebooted, so
+  # swap comes back without another reboot. Automatic-Reboot is off
+  # on these images, and a full client deploy may not land first.
   systemctl disable --now zram-config.service || true
   systemctl mask --now zram-config.service || true
   DEBIAN_FRONTEND=noninteractive apt-get purge -y zram-config || true
@@ -80,7 +93,7 @@ Conflicts=zram-config.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/bash -c 'if swapon --show=NAME --noheadings 2>/dev/null | grep -qx /dev/zram0; then exit 0; fi; modprobe zram || true; i=0; while [ "$i" -lt 3 ]; do i=$((i+1)); swapoff /dev/zram0 2>/dev/null || true; echo 1 > /sys/block/zram0/reset && echo lz4 > /sys/block/zram0/comp_algorithm && echo 4G > /sys/block/zram0/disksize && mkswap /dev/zram0 && swapon -p 100 /dev/zram0 && exit 0; sleep 1; done; exit 1'
+ExecStart=/bin/bash -c 'if swapon --show=NAME --noheadings 2>/dev/null | grep -qx /dev/zram0; then exit 0; fi; modprobe zram || exit 1; i=0; while [ "$i" -lt 3 ]; do i=$((i+1)); swapoff /dev/zram0 2>/dev/null || true; echo 1 > /sys/block/zram0/reset && echo lz4 > /sys/block/zram0/comp_algorithm && echo 4G > /sys/block/zram0/disksize && mkswap /dev/zram0 && swapon -p 100 /dev/zram0 && exit 0; sleep 1; done; exit 1'
 
 [Install]
 WantedBy=swap.target
@@ -88,6 +101,48 @@ ZRAM_EOF
   systemctl daemon-reload
   systemctl reset-failed zram-setup.service zram-config.service || true
   systemctl enable zram-setup.service
+  cat > /usr/local/sbin/ncw-ensure-zram-module <<'ZRAM_MOD_EOF'
+#!/bin/bash
+# Install linux-modules-extra for any installed kernel that has no
+# zram.ko, then start zram if it is not already swapping. Safe to run
+# every hour: once the module is present this only walks /lib/modules.
+set -euo pipefail
+# cron.d jobs get PATH=/usr/bin:/bin. dpkg then refuses to install
+# because ldconfig and start-stop-daemon live in /usr/sbin, and swapon
+# is there too, so the hourly heal would neither install the module
+# nor see an existing zram device.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+log() { echo "[zram-module] $*"; }
+APT_LOCK=(-o DPkg::Lock::Timeout=300)
+updated=0
+shopt -s nullglob
+for dir in /lib/modules/*; do
+  ver="$(basename "$dir")"
+  if find "$dir" -name 'zram.ko*' -print -quit | grep -q .; then
+    continue
+  fi
+  if [[ "$updated" -eq 0 ]]; then
+    apt-get "${APT_LOCK[@]}" update -qq || log "WARN: apt-get update failed"
+    updated=1
+  fi
+  if ! apt-cache show "linux-modules-extra-${ver}" >/dev/null 2>&1; then
+    log "WARN: no linux-modules-extra-${ver} in the apt cache"
+    continue
+  fi
+  DEBIAN_FRONTEND=noninteractive apt-get "${APT_LOCK[@]}" install -y "linux-modules-extra-${ver}" \
+    || log "WARN: linux-modules-extra-${ver} did not install"
+done
+if ! swapon --show=NAME --noheadings 2>/dev/null | grep -qx /dev/zram0; then
+  if systemctl is-enabled --quiet zram-setup.service; then
+    systemctl reset-failed zram-setup.service || true
+    systemctl start zram-setup.service || log "WARN: zram-setup did not start"
+  fi
+fi
+ZRAM_MOD_EOF
+  chmod 0755 /usr/local/sbin/ncw-ensure-zram-module
+  echo '17 * * * * root /usr/local/sbin/ncw-ensure-zram-module' > /etc/cron.d/ncw-zram-module
+  chmod 0644 /etc/cron.d/ncw-zram-module
+  /usr/local/sbin/ncw-ensure-zram-module || log "WARN: zram module ensure failed"
   zram_prio="$(swapon --show=NAME,PRIO --noheadings 2>/dev/null | awk '$1=="/dev/zram0" { print $2 }')"
   if [[ "$zram_prio" != "100" ]]; then
     if [[ -n "$zram_prio" ]]; then

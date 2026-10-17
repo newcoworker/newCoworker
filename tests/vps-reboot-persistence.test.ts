@@ -48,7 +48,7 @@ describe("host persistence across reboot", () => {
     const exec = persist.slice(serviceStart, persist.indexOf("[Install]", serviceStart));
     expect(exec).toContain("exit 0");
     expect(exec).toContain("grep -qx /dev/zram0");
-    expect(exec).toContain("modprobe zram");
+    expect(exec).toContain("modprobe zram || exit 1");
     expect(exec).toContain("echo 1 > /sys/block/zram0/reset");
     expect(exec).toContain("comp_algorithm");
     expect(exec).toContain("disksize");
@@ -58,9 +58,26 @@ describe("host persistence across reboot", () => {
     expect(exec).toContain('while [ "$i" -lt 3 ]');
     expect(persist).toContain("systemctl reset-failed zram-setup.service zram-config.service || true");
     const resetAt = persist.indexOf("systemctl reset-failed zram-setup.service");
-    const startAt = persist.indexOf("systemctl start zram-setup.service");
+    const helperWrite = persist.indexOf("cat > /usr/local/sbin/ncw-ensure-zram-module");
+    const helperRun = persist.indexOf("\n  /usr/local/sbin/ncw-ensure-zram-module");
+    const activateAt = persist.indexOf(
+      "swapon -p 100 /dev/zram0 2>/dev/null || systemctl start zram-setup.service"
+    );
     expect(resetAt).toBeGreaterThan(-1);
-    expect(startAt).toBeGreaterThan(resetAt);
+    expect(helperWrite).toBeGreaterThan(resetAt);
+    expect(helperRun).toBeGreaterThan(helperWrite);
+    expect(activateAt).toBeGreaterThan(helperRun);
+    const helperStart = persist.indexOf("<<'ZRAM_MOD_EOF'");
+    const helperEnd = persist.indexOf("\nZRAM_MOD_EOF", helperStart);
+    const helper = persist.slice(helperStart, helperEnd);
+    expect(helper).toContain(
+      "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    );
+    expect(persist).toContain('linux-modules-extra-${ver}');
+    expect(persist).toContain("DPkg::Lock::Timeout=300");
+    expect(persist).toContain("/etc/cron.d/ncw-zram-module");
+    expect(persist).toContain("17 * * * * root /usr/local/sbin/ncw-ensure-zram-module");
+    expect(bootstrap).toContain('linux-modules-extra-$(uname -r)');
   });
 
   it("creates /run/sshd and keeps the sshd -T error instead of hiding it", () => {
