@@ -39,6 +39,7 @@ if [[ -f /etc/fstab ]]; then
   mv /tmp/fstab.ncw-wipe /etc/fstab
 fi
 rm -f /swapfile /etc/tmpfiles.d/sshd-privsep.conf 2>/dev/null || true
+rm -f /etc/cron.d/ncw-zram-module /usr/local/sbin/ncw-ensure-zram-module 2>/dev/null || true
 
 log "removing cron entries"
 crontab -r 2>/dev/null || true
