@@ -706,6 +706,11 @@ type PlannedRecovery = {
   /** Heartbeat-to-heartbeat, or from the first alert when the bridge had never reported. */
   downtime_from: "heartbeat" | "alert";
   opened_at: string;
+  /**
+   * Other open stale keys for this same business. One returning heartbeat
+   * closes all of them. The mail names the business once.
+   */
+  also_close: string[];
 };
 
 type PlannedOutageEmail = {
@@ -753,9 +758,9 @@ function openedAtFrom(latest: LatestOutage | undefined, nowIso: string, reminder
  *
  * An outage is one stale heartbeat (or one stuck call). The same heartbeat
  * does not mail again until `reminderMinutes` have passed. A newer heartbeat
- * is a new outage. A fresh heartbeat after an open stale outage is one
- * recovered mail, with downtime from the silent heartbeat to the one that
- * came back.
+ * is a new outage. A fresh heartbeat is one recovered mail per business,
+ * even when several earlier heartbeats each left an open key. Downtime is
+ * the longest of those spans, and every open key for that business is closed.
  *
  * `history === null` means the bookkeeping read failed. Current issues are
  * sent (a missed mail is worse than a duplicate) and recoveries are skipped
@@ -890,13 +895,43 @@ export function planVoiceHealthEmails(args: {
         recovered_heartbeat_at: recoveredAt,
         downtime_seconds: downtimeSeconds,
         downtime_from: downtimeFrom,
-        opened_at: payloadString(prior.row.payload?.opened_at) ?? new Date(prior.atMs).toISOString()
+        opened_at: payloadString(prior.row.payload?.opened_at) ?? new Date(prior.atMs).toISOString(),
+        also_close: []
       });
     }
-    if (recoveries.length > 0) planned.push({ kind: "recovered", recoveries });
+    const collapsed = collapseRecoveries(recoveries);
+    if (collapsed.length > 0) planned.push({ kind: "recovered", recoveries: collapsed });
   }
 
   return planned;
+}
+
+/**
+ * One row per business. A bridge that heartbeated again while still stale
+ * left more than one open key; the mail reports the longest downtime and
+ * the other keys are closed with it.
+ */
+function collapseRecoveries(rows: PlannedRecovery[]): PlannedRecovery[] {
+  const byBusiness = new Map<string, PlannedRecovery>();
+  const extras = new Map<string, string[]>();
+  for (const row of rows) {
+    const prev = byBusiness.get(row.business_id);
+    if (!prev) {
+      byBusiness.set(row.business_id, row);
+      continue;
+    }
+    const closed = extras.get(row.business_id) ?? [];
+    if (row.downtime_seconds > prev.downtime_seconds) {
+      extras.set(row.business_id, [...closed, prev.outage_key]);
+      byBusiness.set(row.business_id, row);
+    } else {
+      extras.set(row.business_id, [...closed, row.outage_key]);
+    }
+  }
+  return [...byBusiness.values()].map((row) => ({
+    ...row,
+    also_close: extras.get(row.business_id) ?? []
+  }));
 }
 
 export function formatRecoverySubject(rows: PlannedRecovery[]): string {

@@ -1166,6 +1166,63 @@ describe("planVoiceHealthEmails", () => {
     });
     expect(newerFirst).toEqual([]);
   });
+
+  it("recovers a business once when several stale heartbeats were still open", () => {
+    const older = "2026-10-16T11:00:00.000Z";
+    const middle = "2026-10-16T12:00:00.000Z";
+    const other = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+    const open = (businessId: string, heartbeat: string) =>
+      prior(
+        {
+          outage_key: `stale:${businessId}:${heartbeat}`,
+          business_id: businessId,
+          heartbeat_at: heartbeat
+        },
+        heartbeat
+      );
+    const planned = planVoiceHealthEmails({
+      nowMs: NOW,
+      reminderMinutes: 60,
+      staleSeconds: 300,
+      stale: [],
+      stuck: [],
+      history: [open(BA, H1), open(BA, older), open(BA, middle), open(other, H1)],
+      bridgeRows: [
+        { ...row, bridge_last_heartbeat_at: freshAt },
+        {
+          business_id: other,
+          bridge_last_heartbeat_at: freshAt,
+          bridge_stale_alert_muted: false,
+          business_name: "Other Gym",
+          plan: "starter"
+        }
+      ]
+    });
+    const recovered = planned.find((mail) => mail.kind === "recovered");
+    expect(recovered && recovered.kind === "recovered" && recovered.recoveries).toHaveLength(2);
+    const ba = recovered && recovered.kind === "recovered"
+      ? recovered.recoveries.find((item) => item.business_id === BA)
+      : undefined;
+    expect(ba).toMatchObject({
+      outage_key: `stale:${BA}:${older}`,
+      silent_heartbeat_at: older,
+      downtime_seconds: 4320,
+      also_close: [`stale:${BA}:${H1}`, `stale:${BA}:${middle}`]
+    });
+    expect(formatRecoverySubject(recovered && recovered.kind === "recovered" ? recovered.recoveries : [])).toBe(
+      "2 voice bridges recovered"
+    );
+    const stillStale = planVoiceHealthEmails({
+      nowMs: NOW,
+      reminderMinutes: 60,
+      staleSeconds: 300,
+      stale: [baBridge({ bridge_last_heartbeat_at: middle, age_seconds: 780 })],
+      stuck: [],
+      history: [open(BA, older), open(BA, H1)],
+      bridgeRows: [{ ...row, bridge_last_heartbeat_at: middle }]
+    });
+    expect(stillStale.find((mail) => mail.kind === "recovered")).toBeUndefined();
+  });
 });
 
 describe("voice health activity counts", () => {
@@ -1617,6 +1674,7 @@ describe("voice health cron stays on the auto-recovery path", () => {
     expect(staleLog).toBeGreaterThan(recover);
     expect(handler).toContain("planVoiceHealthEmails");
     expect(handler).toContain("loadBridgeActivityCounts");
+    expect(handler).toContain("also_close");
     expect(handler).toContain("withShownBridgeActivity");
     expect(handler).toContain("timeoutMs: ACTIVITY_BOX_TIMEOUT_MS");
     expect(handler).not.toContain("for (const bridge of mail.stale)");

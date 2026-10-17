@@ -523,8 +523,10 @@ serve(async (req: Request) => {
           if (sent === "sent") {
             anySent = true;
             for (const recovery of mail.recoveries) {
-              const item = recoveredTelemetry(recovery);
-              await telemetryRecord(supabase, item.event, item.payload);
+              for (const outageKey of [recovery.outage_key, ...recovery.also_close]) {
+                const item = recoveredTelemetry({ ...recovery, outage_key: outageKey });
+                await telemetryRecord(supabase, item.event, item.payload);
+              }
             }
           } else {
             anyFailed = true;
