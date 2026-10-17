@@ -64,9 +64,9 @@ export function resolveAdminAlertConfig(env: AdminAlertEnv): AdminAlertConfig | 
  * Has enough time passed since the last alert of this kind?
  *
  * The flood guard. `voice-bridge-health-alerts` re-detects the same stale
- * bridge every 5 minutes, so without a window it would send twelve emails an
- * hour until someone muted the thread, and a muted alert is the same as no
- * alert at all.
+ * bridge every 5 minutes. The health planner calls this per outage, so the
+ * first mail goes out immediately and a reminder waits out the window. A
+ * global mute would hide a second tenant that went silent a minute later.
  *
  * An unparseable stamp sends. A stored value we cannot read is a broken
  * bookkeeping row, and the cost of one extra email is far below the cost of
