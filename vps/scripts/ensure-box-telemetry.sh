@@ -28,10 +28,14 @@ SystemMaxUse=200M
 SystemMaxFileSize=25M
 MaxRetentionSec=30day
 '
-old_conf=""
-[[ -f "$journal_conf" ]] && old_conf="$(cat "$journal_conf" 2>/dev/null || true)"
-if [[ "$old_conf" != "$new_conf" ]]; then
-  printf '%s\n' "$new_conf" > "$journal_conf"
+# Command substitution drops trailing newlines on both sides. Comparing the
+# raw assignment kept a newline the file did not have, so journald restarted
+# on every deploy.
+want_cmp="$(printf '%s' "$new_conf")"
+have_cmp=""
+[[ -f "$journal_conf" ]] && have_cmp="$(cat "$journal_conf" 2>/dev/null || true)"
+if [[ "$have_cmp" != "$want_cmp" ]]; then
+  printf '%s\n' "$want_cmp" > "$journal_conf"
   if command -v systemd-tmpfiles >/dev/null 2>&1; then
     systemd-tmpfiles --create --prefix /var/log/journal || true
   fi
@@ -73,6 +77,9 @@ EOF
 systemctl daemon-reload || true
 systemctl enable ncw-box-boot.service || log "WARN: boot reporter was not enabled"
 systemctl enable ncw-box-shutdown.service || log "WARN: shutdown reporter was not enabled"
+# ExecStop runs on halt only after the unit has been started. Enable alone
+# leaves the first reboot with no shutdown note.
+systemctl start ncw-box-shutdown.service || log "WARN: shutdown reporter was not started"
 systemctl start ncw-box-boot.service || true
 
 (crontab -l 2>/dev/null || true) | grep -v 'box-telemetry.sh' | {

@@ -77,6 +77,10 @@ import {
   type HostingerVmRead
 } from "../_shared/hostinger_vm_state.ts";
 import {
+  BOX_CAUSE_SIGNAL_KINDS,
+  BOX_CAUSE_SNAPSHOT_KINDS
+} from "../_shared/box_outage_cause.ts";
+import {
   RECOVERY_ATTEMPT_WINDOW_MS,
   VOICE_BRIDGE_AUTO_RECOVER_EVENT,
   requestBridgeContainerRestart,
@@ -570,23 +574,31 @@ serve(async (req: Request) => {
     } else {
       let anyFailed = false;
       let anySent = false;
+      const readBoxEvidence = async (businessId: string) => {
+        const since = new Date(nowMs - 6 * 60 * 60 * 1000).toISOString();
+        const load = async (kinds: readonly string[], limit: number) => {
+          const { data, error } = await supabase
+            .from("vps_box_events")
+            .select("kind, body")
+            .eq("business_id", businessId)
+            .gte("observed_at", since)
+            .in("kind", [...kinds])
+            .order("observed_at", { ascending: false })
+            .limit(limit);
+          if (error) {
+            console.error("box evidence unread", businessId, error);
+            return [] as { kind: string; body: string }[];
+          }
+          return (data ?? []) as { kind: string; body: string }[];
+        };
+        const [signal, snapshot] = await Promise.all([
+          load(BOX_CAUSE_SIGNAL_KINDS, 80),
+          load(BOX_CAUSE_SNAPSHOT_KINDS, 8)
+        ]);
+        return [...signal, ...snapshot];
+      };
       for (const mail of planned) {
         if (mail.kind === "outage") {
-          const readBoxEvidence = async (businessId: string) => {
-            const since = new Date(nowMs - 6 * 60 * 60 * 1000).toISOString();
-            const { data, error } = await supabase
-              .from("vps_box_events")
-              .select("kind, body")
-              .eq("business_id", businessId)
-              .gte("observed_at", since)
-              .order("observed_at", { ascending: false })
-              .limit(80);
-            if (error) {
-              console.error("box evidence unread", businessId, error);
-              return [];
-            }
-            return (data ?? []) as { kind: string; body: string }[];
-          };
           const staleWithActivity = await attachLikelyCauses(
             await withShownBridgeActivity(mail.stale, (bridge) => {
             const label = labelByBusiness.get(bridge.business_id);
@@ -632,21 +644,6 @@ serve(async (req: Request) => {
             });
           }
         } else {
-          const readBoxEvidence = async (businessId: string) => {
-            const since = new Date(nowMs - 6 * 60 * 60 * 1000).toISOString();
-            const { data, error } = await supabase
-              .from("vps_box_events")
-              .select("kind, body")
-              .eq("business_id", businessId)
-              .gte("observed_at", since)
-              .order("observed_at", { ascending: false })
-              .limit(80);
-            if (error) {
-              console.error("box evidence unread", businessId, error);
-              return [];
-            }
-            return (data ?? []) as { kind: string; body: string }[];
-          };
           const recoveries = await attachLikelyCauses(mail.recoveries, readBoxEvidence);
           const sent = await sendAdminAlertEmail((url, init) => fetch(url, init), config, {
             subject: formatRecoverySubject(recoveries),

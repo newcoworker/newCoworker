@@ -39,6 +39,12 @@ describe("likelyOutageCause", () => {
     expect(likelyOutageCause([{ kind: "ntp", body: "ntp_synchronized=yes offset_ms=9000" }])).toBe(
       "The clock was not synced, or it had drifted."
     );
+    expect(likelyOutageCause([{ kind: "ntp", body: "ntp_synchronized=yes offset_ms=+9000" }])).toBe(
+      "The clock was not synced, or it had drifted."
+    );
+    expect(likelyOutageCause([{ kind: "ntp", body: "ntp_synchronized=yes offset_ms=-9000" }])).toBe(
+      "The clock was not synced, or it had drifted."
+    );
     expect(
       likelyOutageCause([{ kind: "hostinger_actions", body: "name=restart state=success" }])
     ).toBe("Hostinger recorded a VM power action in this window.");
@@ -64,6 +70,12 @@ describe("likelyOutageCause", () => {
       "No single cause stood out in the shipped evidence."
     );
     expect(likelyOutageCause([{ kind: "ntp", body: "ntp_synchronized=yes offset_ms=12" }])).toBe(
+      "No single cause stood out in the shipped evidence."
+    );
+    expect(likelyOutageCause([{ kind: "ntp", body: "ntp_synchronized=yes offset_ms=+12" }])).toBe(
+      "No single cause stood out in the shipped evidence."
+    );
+    expect(likelyOutageCause([{ kind: "ntp", body: "ntp_synchronized=yes offset_ms=+12ms" }])).toBe(
       "No single cause stood out in the shipped evidence."
     );
     expect(likelyOutageCause([{ kind: "ntp", body: "ntp_synchronized=yes" }])).toBe(

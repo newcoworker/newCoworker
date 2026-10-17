@@ -1699,6 +1699,8 @@ describe("voice health cron stays on the auto-recovery path", () => {
     expect(handler).toContain("withShownBridgeActivity");
     expect(handler).toContain("attachLikelyCauses");
     expect(handler).toContain("vps_box_events");
+    expect(handler).toContain("BOX_CAUSE_SIGNAL_KINDS");
+    expect(handler).toContain("BOX_CAUSE_SNAPSHOT_KINDS");
     expect(handler).toContain("timeoutMs: ACTIVITY_BOX_TIMEOUT_MS");
     expect(handler).not.toContain("for (const bridge of mail.stale)");
     expect(handler).toContain("forward_to_e164");

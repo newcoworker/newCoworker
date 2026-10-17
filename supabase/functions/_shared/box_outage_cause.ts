@@ -10,6 +10,24 @@ export type BoxEvidence = {
   body: string;
 };
 
+/** Written every minute. Kept out of the cause window so a boot or OOM is not pushed off the end. */
+export const BOX_CAUSE_SNAPSHOT_KINDS = ["ntp", "disk_health", "container_stats"] as const;
+
+/** Rare rows. The cause query reads these across the whole outage window. */
+export const BOX_CAUSE_SIGNAL_KINDS = [
+  "docker_event",
+  "kernel_ring",
+  "unit_failure",
+  "ssh_auth",
+  "heartbeat_error",
+  "shutdown",
+  "boot",
+  "journal_excerpt",
+  "hostinger_state",
+  "hostinger_actions",
+  "hostinger_metrics"
+] as const;
+
 function blob(events: readonly BoxEvidence[]): string {
   return events.map((event) => `${event.kind}\n${event.body}`).join("\n").toLowerCase();
 }
@@ -19,7 +37,7 @@ function hasKind(events: readonly BoxEvidence[], kind: string): BoxEvidence | un
 }
 
 function offsetMs(text: string): number | null {
-  const match = /offset_ms=(-?\d+)/.exec(text);
+  const match = /offset_ms=([+-]?\d+)/.exec(text);
   if (!match) return null;
   return Number(match[1]);
 }

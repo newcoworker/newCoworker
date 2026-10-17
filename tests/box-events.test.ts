@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  BOX_TIMELINE_SAMPLE_KINDS,
   BOX_TIMELINE_SIGNAL_KINDS,
   buildAdminTimeline,
   insertBoxEvents,
@@ -181,7 +182,18 @@ describe("buildAdminTimeline", () => {
     expect(built.entries.find((entry) => entry.kind === "host_metrics")?.nearOutage).toBe(false);
     expect(built.entries.find((entry) => entry.kind === "boot")?.nearOutage).toBe(false);
     expect(BOX_TIMELINE_SIGNAL_KINDS).not.toContain("host_metrics");
+    expect(BOX_TIMELINE_SIGNAL_KINDS).not.toContain("container_stats");
+    expect(BOX_TIMELINE_SIGNAL_KINDS).not.toContain("ntp");
+    expect(BOX_TIMELINE_SIGNAL_KINDS).not.toContain("disk_health");
+    expect(BOX_TIMELINE_SIGNAL_KINDS).not.toContain("bridge_log");
     expect(BOX_TIMELINE_SIGNAL_KINDS).toContain("boot");
+    expect(BOX_TIMELINE_SAMPLE_KINDS).toEqual([
+      "host_metrics",
+      "container_stats",
+      "ntp",
+      "disk_health",
+      "bridge_log"
+    ]);
   });
 
   it("sorts undated rows without throwing", () => {

@@ -79,6 +79,7 @@ import { byosBoxId } from "@/lib/provisioning/byos";
 import { getActiveVpsSshKey } from "@/lib/db/vps-ssh-keys";
 import { getLatestVpsPostureReport } from "@/lib/db/vps-posture";
 import {
+  BOX_TIMELINE_SAMPLE_KINDS,
   BOX_TIMELINE_SIGNAL_KINDS,
   buildAdminTimeline,
   listBoxEvents,
@@ -163,7 +164,7 @@ export default async function BusinessDetailPage({
       }),
       listBoxEvents(telemetryDb, businessId, twoHoursAgo, {
         limit: 24,
-        kinds: ["host_metrics", "container_stats"]
+        kinds: BOX_TIMELINE_SAMPLE_KINDS
       })
     ]);
     const built = buildAdminTimeline(

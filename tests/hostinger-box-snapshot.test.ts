@@ -52,7 +52,8 @@ describe("runHostingerHistorySweep", () => {
       { business_id: "fresh", observed_at: new Date(NOW - FIVE_MIN + 1).toISOString() },
       { business_id: "fresh", observed_at: "2000-01-01T00:00:00.000Z" },
       { business_id: "due", observed_at: "not-a-date" },
-      { business_id: "act-err", observed_at: new Date(NOW - FIVE_MIN).toISOString() }
+      { business_id: "extra", observed_at: new Date(NOW - 10 * 60 * 1000).toISOString() },
+      { business_id: "overflow", observed_at: new Date(NOW - FIVE_MIN).toISOString() }
     ];
     const result = await runHostingerHistorySweep({
       nowMs: NOW,
@@ -66,6 +67,7 @@ describe("runHostingerHistorySweep", () => {
     expect(result.snapshotted).toBe(8);
     expect(listActions).toHaveBeenCalledTimes(8);
     expect(listActions).not.toHaveBeenCalledWith(22);
+    expect(listActions).not.toHaveBeenCalledWith(21);
     expect(result.errors.some((line) => line.includes("actions down"))).toBe(true);
     expect(result.errors.some((line) => line.includes("actions failed"))).toBe(true);
     expect(result.errors.some((line) => line.includes("state down"))).toBe(true);

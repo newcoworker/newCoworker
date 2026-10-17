@@ -39,9 +39,20 @@ type BoxEventKind = (typeof BOX_EVENT_KINDS)[number];
 
 const KIND_SET = new Set<string>(BOX_EVENT_KINDS);
 
-/** Kinds the admin timeline prefers over the per-minute samples. */
+/** Per-minute rows. The timeline shows a short sample of these, not the 7-day list. */
+export const BOX_TIMELINE_SAMPLE_KINDS = [
+  "host_metrics",
+  "container_stats",
+  "ntp",
+  "disk_health",
+  "bridge_log"
+] as const;
+
+const SAMPLE_KIND_SET = new Set<string>(BOX_TIMELINE_SAMPLE_KINDS);
+
+/** Kinds the admin timeline keeps across days. Minute samples are separate. */
 export const BOX_TIMELINE_SIGNAL_KINDS: readonly BoxEventKind[] = BOX_EVENT_KINDS.filter(
-  (kind) => kind !== "host_metrics" && kind !== "container_stats"
+  (kind) => !SAMPLE_KIND_SET.has(kind)
 );
 
 function isBoxEventKind(value: string): value is BoxEventKind {

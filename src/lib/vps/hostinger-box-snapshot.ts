@@ -55,6 +55,19 @@ function latestObservedAt(
   return out;
 }
 
+function stalenessMs(row: SnapshotCandidate, nowMs: number): number {
+  if (!row.lastObservedAt) return Number.POSITIVE_INFINITY;
+  const at = Date.parse(row.lastObservedAt);
+  if (!Number.isFinite(at)) return Number.POSITIVE_INFINITY;
+  return nowMs - at;
+}
+
+/** Never-seen and unparseable stamps sort ahead of any real age. Infinity minus infinity is NaN, so the rank is a finite ceiling. */
+function stalenessRank(row: SnapshotCandidate, nowMs: number): number {
+  const age = stalenessMs(row, nowMs);
+  return Number.isFinite(age) ? age : Number.MAX_VALUE;
+}
+
 function chooseSnapshotTargets(
   rows: readonly SnapshotCandidate[],
   nowMs: number,
@@ -66,6 +79,7 @@ function chooseSnapshotTargets(
     if (!Number.isFinite(at)) return true;
     return nowMs - at >= HOSTINGER_SNAPSHOT_INTERVAL_MS;
   });
+  due.sort((a, b) => stalenessRank(b, nowMs) - stalenessRank(a, nowMs));
   return due.slice(0, limit);
 }
 

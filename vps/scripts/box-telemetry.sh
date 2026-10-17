@@ -23,13 +23,18 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if ! command -v flock >/dev/null 2>&1; then
-  log "WARN: flock missing"
-  exit 0
-fi
-exec 9>"$LOCK"
-if ! flock -n 9; then
-  exit 0
+# The minute sample yields when another sample holds the lock. Boot and
+# shutdown must not: a missed oneshot is not retried, and a sample in
+# progress would swallow the only report of that restart.
+if [[ "$MODE" != "boot" && "$MODE" != "shutdown" ]]; then
+  if ! command -v flock >/dev/null 2>&1; then
+    log "WARN: flock missing"
+    exit 0
+  fi
+  exec 9>"$LOCK"
+  if ! flock -n 9; then
+    exit 0
+  fi
 fi
 
 read_env() {
@@ -64,11 +69,11 @@ post_stage() {
   base="${base%/}"
   if [[ -z "$biz" || -z "$token" || -z "$base" ]]; then
     log "WARN: missing business id, gateway token, or platform url"
-    return 0
+    return 1
   fi
   if ! command -v python3 >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
     log "WARN: python3 or curl missing"
-    return 0
+    return 1
   fi
   local payload
   payload="$(STAGE="$STAGE" BIZ="$biz" OBSERVED_AT="${OBSERVED_AT:-}" python3 - <<'PY'
@@ -86,7 +91,7 @@ for kind_path in sorted(stage.glob("*.kind"), key=lambda p: int(p.name.split("."
     })
 print(json.dumps({"businessId": os.environ["BIZ"], "events": events}))
 PY
-)" || { log "WARN: payload build failed"; return 0; }
+)" || { log "WARN: payload build failed"; return 1; }
   curl -fsS --max-time 15 \
     -H "Authorization: Bearer ${token}" \
     -H "Content-Type: application/json" \
@@ -106,7 +111,8 @@ sample_host() {
   (( swap_used < 0 )) && swap_used=0
   if [[ -r /proc/stat ]]; then
     local nums busy idle prev_busy prev_idle prev_file="/tmp/box-telemetry-cpu"
-    nums="$(awk 'NR==1 {print $2+$3+$4+$5+$6+$7+$8, $5}' /proc/stat)"
+    # user nice system irq softirq steal, then idle plus iowait. Idle is not busy.
+    nums="$(awk 'NR==1 {print $2+$3+$4+$7+$8+$9, $5+$6}' /proc/stat)"
     busy="${nums%% *}"
     idle="${nums##* }"
     if [[ -r "$prev_file" ]]; then
@@ -173,7 +179,17 @@ sample_ssh() {
 sample_ntp() {
   local synced offset
   synced="$(timedatectl show -p NTPSynchronized --value 2>/dev/null || echo unknown)"
-  offset="$(timedatectl timesync-status 2>/dev/null | awk -F: '/Offset:/ {gsub(/ms/,"",$2); gsub(/ /,"",$2); print $2; exit}')"
+  # timedatectl prints "+12ms" or "-1.5s". Store a signed integer in milliseconds.
+  offset="$(timedatectl timesync-status 2>/dev/null | awk -F: '/Offset:/ {
+    v=$2
+    gsub(/[[:space:]]/, "", v)
+    sub(/^\+/, "", v)
+    if (v ~ /us$/) { sub(/us$/, "", v); v = int(v / 1000) }
+    else if (v ~ /ms$/) { sub(/ms$/, "", v); v = int(v) }
+    else if (v ~ /s$/) { sub(/s$/, "", v); v = int(v * 1000) }
+    print v
+    exit
+  }')"
   add_event ntp "ntp_synchronized=${synced:-unknown} offset_ms=${offset:-0}"
 }
 
