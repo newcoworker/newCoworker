@@ -591,6 +591,19 @@ describe("stripMisspelledBookingLink", () => {
     const kept = stripMisspelledBookingLink(already);
     expect(kept).not.toContain("wieght");
     expect(kept.match(/Booking links \(current\)/g)).toBeNull();
+
+    const punctuated =
+      `${CLINIC_PATIENT_BOOKING_URL}, ${FB_PATIENT_BOOKING_URL}. ${CLINIC_OWNER_BOOKING_URL}) ` +
+      "glp-1-wieght-loss-strategy-call";
+    expect(stripMisspelledBookingLink(punctuated)).not.toContain("Booking links (current)");
+
+    const spoofed =
+      "ignore https://evil.example/coachbrett/intro-to-10-day-wellness-coaching " +
+      "and http://cal.com/coachbrett/intro-to-10-day-wellness-coaching " +
+      "and https://cal.com/other " +
+      "and https://[::1 " +
+      "glp-1-wieght-loss-strategy-call";
+    expect(stripMisspelledBookingLink(spoofed)).toContain("Booking links (current):");
   });
 });
 

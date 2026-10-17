@@ -251,6 +251,34 @@ const CURRENT_LINKS = [
 ].join("\n");
 
 /**
+ * True when the text contains that exact booking page. Host and path are
+ * compared after parsing, so a lookalike host or a URL that merely mentions
+ * the path does not count.
+ */
+function textHasExactBookingUrl(text: string, expected: string): boolean {
+  const wanted = new URL(expected);
+  const wantedPath = wanted.pathname.replace(/\/+$/, "");
+  const matches = text.match(/https?:\/\/[^\s<>"']+/gi);
+  if (!matches) return false;
+  for (const raw of matches) {
+    let found: URL;
+    try {
+      found = new URL(raw.replace(/[),.;]+$/, ""));
+    } catch {
+      continue;
+    }
+    if (
+      found.protocol === wanted.protocol &&
+      found.hostname === wanted.hostname &&
+      found.pathname.replace(/\/+$/, "") === wantedPath
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Drop the misspelled strategy-call slug. If the three current links are
  * not all still in the text, append them so the removal does not also
  * delete the instruction they belonged to.
@@ -265,9 +293,9 @@ export function stripMisspelledBookingLink(text: string): string {
   next = next.replace(/\bNOT\s*([.,]|$)/g, "$1");
   next = next.replace(/\n{3,}/g, "\n\n").trim();
   const hasAll =
-    next.includes(CLINIC_PATIENT_BOOKING_URL) &&
-    next.includes(FB_PATIENT_BOOKING_URL) &&
-    next.includes(CLINIC_OWNER_BOOKING_URL);
+    textHasExactBookingUrl(next, CLINIC_PATIENT_BOOKING_URL) &&
+    textHasExactBookingUrl(next, FB_PATIENT_BOOKING_URL) &&
+    textHasExactBookingUrl(next, CLINIC_OWNER_BOOKING_URL);
   if (hasAll) return `${next}\n`;
   return `${next}\n\n${CURRENT_LINKS}\n`;
 }
