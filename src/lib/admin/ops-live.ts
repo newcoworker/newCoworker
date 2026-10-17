@@ -226,7 +226,7 @@ function createLiveOpsDeps(): OpsRunnerDeps {
     migrateApply,
     redeployPreview,
     redeployOne,
-    swapTick: (job, log) => runSwapPhase(job, liveSwapDeps(log, job.actor_email))
+    swapTick: (job, log) => runSwapPhase(job, liveSwapDeps(log, job.id))
   };
 }
 

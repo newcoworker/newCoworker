@@ -488,16 +488,23 @@ describe("liveSwapDeps", () => {
     await deps.claimLock(BIZ);
     await deps.renewLock(BIZ);
     await deps.releaseLock(BIZ);
-    expect(tryClaimVpsMigration).toHaveBeenCalledWith(BIZ, "swap_vps", "swap");
-    expect(renewVpsMigrationLock).toHaveBeenCalledWith(BIZ, "swap_vps");
+    expect(tryClaimVpsMigration).toHaveBeenCalledWith(BIZ, "swap:unknown", "swap");
+    expect(renewVpsMigrationLock).toHaveBeenCalledWith(BIZ, "swap:unknown");
     expect(releaseVpsMigrationLock).toHaveBeenCalledWith(BIZ);
     vi.mocked(tryClaimVpsMigration).mockClear();
-    const named = liveSwapDeps(() => undefined, " ops@example.com ");
+    const named = liveSwapDeps(() => undefined, " 33333333-3333-4333-8333-333333333333 ");
     await named.claimLock(BIZ);
-    expect(tryClaimVpsMigration).toHaveBeenCalledWith(BIZ, "ops@example.com", "swap");
+    expect(tryClaimVpsMigration).toHaveBeenCalledWith(
+      BIZ,
+      "swap:33333333-3333-4333-8333-333333333333",
+      "swap"
+    );
     const blank = liveSwapDeps(() => undefined, "  ");
     await blank.renewLock(BIZ);
-    expect(renewVpsMigrationLock).toHaveBeenLastCalledWith(BIZ, "swap_vps");
+    expect(renewVpsMigrationLock).toHaveBeenLastCalledWith(BIZ, "swap:unknown");
+    const missing = liveSwapDeps(() => undefined, null);
+    await missing.renewLock(BIZ);
+    expect(renewVpsMigrationLock).toHaveBeenLastCalledWith(BIZ, "swap:unknown");
   });
 
 describe("resumePendingSwapsLive", () => {
@@ -672,22 +679,52 @@ describe("resumePendingSwapsLive", () => {
       status: "pending",
       business_id: BIZ,
       actor_email: "ops@example.com",
-      params: { otherBusinessId: OTHER }
+      params: {
+        otherBusinessId: OTHER,
+        swap: {
+          backedUp: true,
+          assigned: true,
+          sides: [
+            {
+              businessId: BIZ,
+              businessName: "KYP",
+              tier: "standard",
+              fromVm: 1,
+              toVm: 2,
+              toPlan: "kvm2",
+              toBillingSubscriptionId: null,
+              backup: { source: "stored", storagePath: "p", sha256: "s", sizeBytes: 1, createdAt: null },
+              deploy: "not_started"
+            },
+            {
+              businessId: OTHER,
+              businessName: "Scar",
+              tier: "standard",
+              fromVm: 2,
+              toVm: 1,
+              toPlan: "kvm4",
+              toBillingSubscriptionId: null,
+              backup: { source: "stored", storagePath: "p", sha256: "s", sizeBytes: 1, createdAt: null },
+              deploy: "done"
+            }
+          ]
+        }
+      }
     } as never;
     vi.mocked(renewVpsMigrationLock).mockResolvedValue(true);
     vi.mocked(listOpenSwapJobs).mockResolvedValueOnce([pending]);
     const renewed = await resumePendingSwapsLive();
     expect(renewed.errors).toEqual([]);
-    expect(renewVpsMigrationLock).toHaveBeenCalledWith(BIZ, "ops@example.com");
-    expect(renewVpsMigrationLock).toHaveBeenCalledWith(OTHER, "ops@example.com");
+    expect(renewVpsMigrationLock).toHaveBeenCalledWith(BIZ, "swap:pending");
+    expect(renewVpsMigrationLock).toHaveBeenCalledWith(OTHER, "swap:pending");
     expect(tryClaimVpsMigration).not.toHaveBeenCalled();
 
     vi.mocked(renewVpsMigrationLock).mockResolvedValue(false);
     vi.mocked(tryClaimVpsMigration).mockResolvedValue(true);
     vi.mocked(listOpenSwapJobs).mockResolvedValueOnce([pending]);
     await resumePendingSwapsLive();
-    expect(tryClaimVpsMigration).toHaveBeenCalledWith(BIZ, "ops@example.com", "swap");
-    expect(tryClaimVpsMigration).toHaveBeenCalledWith(OTHER, "ops@example.com", "swap");
+    expect(tryClaimVpsMigration).toHaveBeenCalledWith(BIZ, "swap:pending", "swap");
+    expect(tryClaimVpsMigration).toHaveBeenCalledWith(OTHER, "swap:pending", "swap");
 
     vi.mocked(tryClaimVpsMigration).mockResolvedValue(false);
     vi.mocked(listOpenSwapJobs).mockResolvedValueOnce([
@@ -736,7 +773,15 @@ describe("resumePendingSwapsLive", () => {
       if (id === OTHER) throw new Error("lock db");
       return true;
     });
-    vi.mocked(listOpenSwapJobs).mockResolvedValueOnce([pending]);
+    vi.mocked(listOpenSwapJobs).mockResolvedValueOnce([
+      {
+        id: "pending",
+        status: "pending",
+        business_id: BIZ,
+        actor_email: "ops@example.com",
+        params: { otherBusinessId: OTHER }
+      } as never
+    ]);
     await expect(resumePendingSwapsLive()).rejects.toThrow(/lock db/);
     expect(releaseVpsMigrationLock).toHaveBeenCalledWith(BIZ);
   });

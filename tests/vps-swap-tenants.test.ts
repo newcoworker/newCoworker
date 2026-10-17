@@ -765,12 +765,32 @@ describe("runSwapPhase", () => {
     expect(await runSwapPhase(claimRow, claimDown.deps)).toBe("wait");
     expect(claimDown.logs.at(-1)).toMatch(/could not be claimed: claim down/);
 
-    const freshDown = world();
-    freshDown.deps.renewLock = async () => {
-      throw new Error("renew down");
+    const adopted = world();
+    adopted.deps.renewLock = async (id) => {
+      adopted.calls.push(`renew:${id}`);
+      return true;
     };
-    await expect(runSwapPhase(job(), freshDown.deps)).rejects.toThrow(/renew down/);
-    expect(freshDown.calls.some((call) => call.startsWith("release:"))).toBe(false);
+    adopted.deps.claimLock = async (id) => {
+      adopted.calls.push(`claim:${id}`);
+      return false;
+    };
+    const adoptedRow = job();
+    expect(await runSwapPhase(adoptedRow, adopted.deps)).toBe("next");
+    expect(adoptedRow.results[0]?.detail).toMatch(/hardware migration/);
+    expect(adopted.calls.some((call) => call.startsWith("renew:"))).toBe(false);
+    expect(adopted.calls.some((call) => call.startsWith("backup:"))).toBe(false);
+
+    const reclaim = world();
+    const reclaimRow = job();
+    await runSwapPhase(reclaimRow, reclaim.deps);
+    reclaim.heldLocks.clear();
+    reclaim.calls.length = 0;
+    reclaimRow.step_index = 1;
+    expect(await runSwapPhase(reclaimRow, reclaim.deps)).toBe("next");
+    expect(reclaim.calls.filter((call) => call.startsWith("claim:"))).toEqual([
+      `claim:${KYP}`,
+      `claim:${SCAR}`
+    ]);
 
     const half = world();
     half.deps.claimLock = async (id) => {

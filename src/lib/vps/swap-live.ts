@@ -172,8 +172,15 @@ async function reconnectSwapTelnyx(input: {
   });
 }
 
-export function liveSwapDeps(log: (line: string) => void, actor?: string | null): SwapEngineDeps {
-  const requestedBy = actor?.trim() || "swap_vps";
+function swapLeaseOwner(jobId: string | null | undefined): string {
+  const id = jobId?.trim() ?? "";
+  return id.length > 0 ? `swap:${id}` : "swap:unknown";
+}
+
+export function liveSwapDeps(log: (line: string) => void, jobId?: string | null): SwapEngineDeps {
+  // Move hardware claims with the admin email. A swap must not share that
+  // owner, or renew would extend the move's lease and then run on top of it.
+  const requestedBy = swapLeaseOwner(jobId);
   return {
     now: () => new Date(),
     log,
@@ -267,7 +274,7 @@ export async function resumePendingSwapsLive(): Promise<{
   const pending = jobs.filter((job) => job.status === "pending");
   const lockNotes: string[] = [];
   for (const job of pending) {
-    const gate = await ensureSwapLocks(job, liveSwapDeps(() => undefined, job.actor_email));
+    const gate = await ensureSwapLocks(job, liveSwapDeps(() => undefined, job.id));
     if (gate === "held") continue;
     lockNotes.push(`${job.id} migration lock: ${gate}`);
   }
