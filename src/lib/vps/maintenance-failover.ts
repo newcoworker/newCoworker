@@ -16,7 +16,10 @@ const FAILOVER_MIN_STREAK = 2;
 const FAILOVER_MAX_ATTEMPTS = 3;
 const FAILOVER_COOLDOWN_MS = 30 * 60 * 1000;
 const FAILOVER_MAX_PURCHASES = 1;
-export const FAILOVER_LEASE_MS = 20 * 60 * 1000;
+// The failover route's maxDuration is 30 minutes. The lease has to outlive
+// that, or a purchase still running in after() is marked lost and its
+// completion write no longer matches.
+export const FAILOVER_LEASE_MS = 40 * 60 * 1000;
 const FAILOVER_SWEEP_LIMIT = 3;
 const FAILOVER_VERIFY_GRACE_MS = 30 * 60 * 1000;
 
@@ -420,7 +423,43 @@ async function advanceFailover(
   return stepPhase(row, deps, nowMs);
 }
 
+async function closeIfHomeRecovered(
+  row: FailoverRow,
+  deps: FailoverDeps,
+  nowMs: number
+): Promise<FailoverAdvance | null> {
+  const beforeActive =
+    row.phase === "seek" ||
+    row.phase === "purchase" ||
+    row.phase === "adopt" ||
+    row.phase === "deploy_temp" ||
+    row.phase === "repoint" ||
+    row.phase === "verify";
+  if (!beforeActive) return null;
+  const state = await deps.readVmState(row.homeVmId);
+  if (!homeReadyForFailback(state)) return null;
+  // Routing already points at the temp box once we are waiting on its heartbeat.
+  if (row.phase === "verify" && row.tempVmId) {
+    row.phase = "quiesce_temp";
+    const email = withEmail(row, "failback_started", `home state ${state}`);
+    const job = beginJob(row, nowMs);
+    job.email = email ?? job.email;
+    return job;
+  }
+  if (row.tempVmId) {
+    row.phase = "release";
+    return release(row, deps, nowMs);
+  }
+  row.phase = "completed";
+  row.detail = "home_recovered";
+  row.updatedAt = new Date(nowMs).toISOString();
+  const email = withEmail(row, "home_recovered", `home state ${state}`);
+  return { row, email, startJob: null };
+}
+
 async function stepPhase(row: FailoverRow, deps: FailoverDeps, nowMs: number): Promise<FailoverAdvance> {
+  const recovered = await closeIfHomeRecovered(row, deps, nowMs);
+  if (recovered) return recovered;
   if (row.phase === "seek") return seek(row, deps, nowMs);
   if (row.phase === "purchase" || row.phase === "adopt" || row.phase === "deploy_temp" || row.phase === "quiesce_temp" || row.phase === "deploy_home") {
     return beginJob(row, nowMs);
@@ -516,6 +555,16 @@ async function verify(row: FailoverRow, deps: FailoverDeps, nowMs: number): Prom
   const started = Date.parse(since);
   if (Number.isFinite(started) && nowMs - started < FAILOVER_VERIFY_GRACE_MS) {
     return { row, email: null, startJob: null };
+  }
+  // Temp is already quiesced during verify_home. Staying here leaves both
+  // bridges quiet. Send the tenant back to the temp box instead.
+  if (row.phase === "verify_home") {
+    row.phase = "deploy_temp";
+    const reverted = failStep(row, nowMs, "heartbeat_not_fresh", false);
+    if (reverted.row.phase !== "failed") {
+      reverted.email = withEmail(row, "failback_reverted", "heartbeat_not_fresh");
+    }
+    return reverted;
   }
   return failStep(row, nowMs, "heartbeat_not_fresh");
 }

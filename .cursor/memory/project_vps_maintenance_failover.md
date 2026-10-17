@@ -72,7 +72,12 @@ newest key for the business can be the other box.
 The long work (purchase, adopt, redeploy, quiesce) runs in Next `after()`
 after the row is saved as `job:running`. The completion update is
 `where detail = job:running`. The route `maxDuration` is 1800. A job still
-`job:running` after the 20 minute lease is treated as lost and retried.
+`job:running` after the 40 minute lease (longer than the 30 minute route)
+is treated as lost and retried. A home VM that is `running` again before
+the active phase closes the row: no temp box means completed, a temp box
+whose routing never moved is released, and a temp box already taking calls
+starts failback. A `verify_home` heartbeat miss returns to `deploy_temp`
+with no cooldown so the temp bridge comes back.
 
 `vps_failovers` is central only, not a residency moved table. Privacy
 exempt: ops ledger, not person content, with cascade on the business.

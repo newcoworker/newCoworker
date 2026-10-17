@@ -10,13 +10,14 @@ import {
   parseFailoverSpendPolicy,
   quoteMonthlyPriceCents,
   runFailoverSweep,
+  FAILOVER_LEASE_MS,
   type FailoverCandidate,
   type FailoverRow
 } from "@/lib/vps/maintenance-failover";
 
 const NOW = Date.parse("2026-10-17T12:00:00.000Z");
 const BIZ = "621a5b0d-c2ad-449f-9d74-9d50e7b27fa3";
-const LEASE_MS = 20 * 60 * 1000;
+const LEASE_MS = FAILOVER_LEASE_MS;
 const GRACE_MS = 30 * 60 * 1000;
 
 function row(partial: Partial<FailoverRow> = {}): FailoverRow {
@@ -679,6 +680,31 @@ describe("runFailoverSweep", () => {
     expect(gaveUp.outcomes[0].row?.phase).toBe("failed");
     expect(gaveUp.outcomes[0].email?.step).toBe("failed");
 
+    const homeMiss = await sweep({
+      openRows: [
+        row({
+          phase: "verify_home",
+          tempVmId: "200",
+          stepStartedAt: new Date(NOW - GRACE_MS).toISOString()
+        })
+      ]
+    });
+    expect(homeMiss.outcomes[0].row).toMatchObject({ phase: "deploy_temp", cooldownUntil: null });
+    expect(homeMiss.outcomes[0].email?.step).toBe("failback_reverted");
+
+    const homeGaveUp = await sweep({
+      openRows: [
+        row({
+          phase: "verify_home",
+          tempVmId: "200",
+          attemptCount: 2,
+          stepStartedAt: new Date(NOW - GRACE_MS).toISOString()
+        })
+      ]
+    });
+    expect(homeGaveUp.outcomes[0].row?.phase).toBe("failed");
+    expect(homeGaveUp.outcomes[0].email?.step).toBe("failed");
+
     const done = await sweep({
       openRows: [row({ phase: "verify_home", tempVmId: "200" })],
       d: deps({ heartbeatFreshSince: async () => true })
@@ -728,6 +754,43 @@ describe("runFailoverSweep", () => {
       d
     });
     expect(outcomes[0].email?.step).toBe("job:adopt");
+  });
+
+  it("closes an open failover when the home vm is running again", async () => {
+    const claimPool = vi.fn(async () => "200");
+    const recovered = await sweep({
+      openRows: [row({ phase: "seek" })],
+      d: deps({ claimPool, readVmState: async () => "running" })
+    });
+    expect(claimPool).not.toHaveBeenCalled();
+    expect(recovered.outcomes[0].row).toMatchObject({ phase: "completed", detail: "home_recovered" });
+    expect(recovered.outcomes[0].email?.step).toBe("home_recovered");
+
+    const held = await sweep({
+      openRows: [row({ phase: "adopt", tempVmId: "200" })],
+      d: deps({ readVmState: async () => " Running " })
+    });
+    expect(held.outcomes[0].row?.phase).toBe("completed");
+    expect(held.outcomes[0].email?.step).toBe("returned_to_pool");
+
+    const routed = await sweep({
+      openRows: [row({ phase: "verify", tempVmId: "200" })],
+      d: deps({ readVmState: async () => "running", heartbeatFreshSince: async () => false })
+    });
+    expect(routed.outcomes[0].startJob).toBe("quiesce_temp");
+    expect(routed.outcomes[0].email?.step).toBe("failback_started");
+
+    const alreadyMailed = await sweep({
+      openRows: [row({ phase: "verify", tempVmId: "200", lastEmailStep: "failback_started" })],
+      d: deps({ readVmState: async () => "running" })
+    });
+    expect(alreadyMailed.outcomes[0].email?.step).toBe("job:quiesce_temp");
+
+    const verifyNoTemp = await sweep({
+      openRows: [row({ phase: "verify", tempVmId: null })],
+      d: deps({ readVmState: async () => "running" })
+    });
+    expect(verifyNoTemp.outcomes[0].row).toMatchObject({ phase: "completed", detail: "home_recovered" });
   });
 
   it("does not advance a finished row that was passed in", async () => {
