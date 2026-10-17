@@ -107,71 +107,63 @@ import { backupBusinessData, restoreBusinessData } from "@/lib/hostinger/data-mi
 import { TelnyxNumbersClient } from "@/lib/telnyx/numbers";
 import { packDeployClientTree } from "@/lib/vps/deploy-client-bundle";
 import { reassignInventoryForSwap, setBusinessVpsPointer } from "@/lib/vps/swap-writes";
-import { liveSwapDeps, probeHostingerVm, resumePendingSwapsLive, tcpPortOpen } from "@/lib/vps/swap-live";
+import { liveSwapDeps, resumePendingSwapsLive } from "@/lib/vps/swap-live";
 import { redeployDeployClientTarget } from "../scripts/lib/deploy-client-run";
 
 const BIZ = "056034a7-e84c-444d-8d15-747eeb1fa899";
 
-describe("tcpPortOpen", () => {
+describe("live probe", () => {
+  const env = { ...process.env };
+
   beforeEach(() => {
+    process.env = { ...env, HOSTINGER_API_TOKEN: "token" };
     h.mode = "connect";
     h.last = { host: "", port: 0, timeout: 0 };
+    h.getVirtualMachine.mockReset();
   });
 
-  it("resolves from connect, timeout, or error, and ignores a second event", async () => {
-    await expect(tcpPortOpen("203.0.113.8", 22)).resolves.toBe(true);
-    expect(h.last).toMatchObject({ host: "203.0.113.8", port: 22, timeout: 5000 });
-    h.mode = "timeout";
-    await expect(tcpPortOpen("203.0.113.8", 22, 1234)).resolves.toBe(false);
-    expect(h.last.timeout).toBe(1234);
-    h.mode = "error";
-    await expect(tcpPortOpen("203.0.113.8", 22)).resolves.toBe(false);
-    h.mode = "double";
-    await expect(tcpPortOpen("203.0.113.8", 22)).resolves.toBe(true);
-  });
-});
-
-describe("probeHostingerVm", () => {
   it("treats a thrown lookup, a stopped vm, or a closed port as unreachable", async () => {
-    const tcp = vi.fn(async () => true);
-    await expect(
-      probeHostingerVm(1, { getVirtualMachine: async () => { throw new Error("down"); } }, tcp)
-    ).resolves.toEqual({ reachable: false, ipv4: null });
-    await expect(
-      probeHostingerVm(1, { getVirtualMachine: async () => ({}) }, tcp)
-    ).resolves.toEqual({ reachable: false, ipv4: null });
-    await expect(
-      probeHostingerVm(1, { getVirtualMachine: async () => ({ ipv4: [] }) }, tcp)
-    ).resolves.toEqual({ reachable: false, ipv4: null });
-    await expect(
-      probeHostingerVm(1, { getVirtualMachine: async () => ({ ipv4: [{}] }) }, tcp)
-    ).resolves.toEqual({ reachable: false, ipv4: null });
-    await expect(
-      probeHostingerVm(1, { getVirtualMachine: async () => ({ ipv4: [{ address: "  " }] }) }, tcp)
-    ).resolves.toEqual({ reachable: false, ipv4: null });
-    await expect(
-      probeHostingerVm(
-        1,
-        { getVirtualMachine: async () => ({ state: "stopped", ipv4: [{ address: "203.0.113.9" }] }) },
-        tcp
-      )
-    ).resolves.toEqual({ reachable: false, ipv4: "203.0.113.9" });
-    const closed = vi.fn(async () => false);
-    await expect(
-      probeHostingerVm(
-        7,
-        { getVirtualMachine: async () => ({ state: "running", ipv4: [{ address: "203.0.113.9" }] }) },
-        closed
-      )
-    ).resolves.toEqual({ reachable: false, ipv4: "203.0.113.9" });
-    expect(closed).toHaveBeenCalledWith("203.0.113.9", 22);
-    await expect(
-      probeHostingerVm(
-        7,
-        { getVirtualMachine: async () => ({ state: "running", ipv4: [{ address: "203.0.113.9" }] }) },
-        tcp
-      )
-    ).resolves.toEqual({ reachable: true, ipv4: "203.0.113.9" });
+    const deps = liveSwapDeps(() => undefined);
+    h.getVirtualMachine.mockRejectedValueOnce(new Error("down"));
+    await expect(deps.probe(1)).resolves.toEqual({ reachable: false, ipv4: null });
+    h.getVirtualMachine.mockResolvedValueOnce({});
+    await expect(deps.probe(1)).resolves.toEqual({ reachable: false, ipv4: null });
+    h.getVirtualMachine.mockResolvedValueOnce({ ipv4: [] });
+    await expect(deps.probe(1)).resolves.toEqual({ reachable: false, ipv4: null });
+    h.getVirtualMachine.mockResolvedValueOnce({ ipv4: [{}] });
+    await expect(deps.probe(1)).resolves.toEqual({ reachable: false, ipv4: null });
+    h.getVirtualMachine.mockResolvedValueOnce({ ipv4: [{ address: "  " }] });
+    await expect(deps.probe(1)).resolves.toEqual({ reachable: false, ipv4: null });
+    h.getVirtualMachine.mockResolvedValueOnce({
+      state: "stopped",
+      ipv4: [{ address: "203.0.113.9" }]
+    });
+    await expect(deps.probe(1)).resolves.toEqual({ reachable: false, ipv4: "203.0.113.9" });
+    h.mode = "timeout";
+    h.getVirtualMachine.mockResolvedValueOnce({
+      state: "running",
+      ipv4: [{ address: "203.0.113.9" }]
+    });
+    await expect(deps.probe(7)).resolves.toEqual({ reachable: false, ipv4: "203.0.113.9" });
+    expect(h.last).toMatchObject({ host: "203.0.113.9", port: 22, timeout: 5000 });
+    h.mode = "error";
+    h.getVirtualMachine.mockResolvedValueOnce({
+      state: "running",
+      ipv4: [{ address: "203.0.113.9" }]
+    });
+    await expect(deps.probe(7)).resolves.toEqual({ reachable: false, ipv4: "203.0.113.9" });
+    h.mode = "double";
+    h.getVirtualMachine.mockResolvedValueOnce({
+      state: "running",
+      ipv4: [{ address: "203.0.113.9" }]
+    });
+    await expect(deps.probe(7)).resolves.toEqual({ reachable: true, ipv4: "203.0.113.9" });
+    h.mode = "connect";
+    h.getVirtualMachine.mockResolvedValueOnce({
+      state: "running",
+      ipv4: [{ address: "203.0.113.9" }]
+    });
+    await expect(deps.probe(7)).resolves.toEqual({ reachable: true, ipv4: "203.0.113.9" });
   });
 });
 

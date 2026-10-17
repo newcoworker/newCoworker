@@ -39,7 +39,8 @@ type ProbeClient = {
   }>;
 };
 
-export function tcpPortOpen(host: string, port: number, timeoutMs = 5_000): Promise<boolean> {
+function tcpPortOpen(host: string, port: number): Promise<boolean> {
+  const timeoutMs = 5_000;
   return new Promise((resolve) => {
     const socket = new net.Socket();
     let settled = false;
@@ -57,7 +58,7 @@ export function tcpPortOpen(host: string, port: number, timeoutMs = 5_000): Prom
   });
 }
 
-export async function probeHostingerVm(
+async function probeHostingerVm(
   vmId: number,
   client: ProbeClient,
   tcp: (host: string, port: number) => Promise<boolean>

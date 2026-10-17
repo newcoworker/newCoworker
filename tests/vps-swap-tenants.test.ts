@@ -5,19 +5,41 @@ import { describe, expect, it } from "vitest";
 import type { OpsJobRow } from "@/lib/admin/ops-jobs";
 import { HQ_BUSINESS_ID } from "@/lib/vps/shared-hardware";
 import {
-  pendingSwapVmIds,
-  readSwapCheckpoint,
   resumePendingVpsSwaps,
   runSwapPhase,
-  sharedSwapReason,
   swapJobTouches,
-  type SwapBackupRecord,
-  type SwapBusiness,
-  type SwapEngineDeps,
-  type SwapInventory,
-  type SwapKey,
-  type SwapSide
+  type SwapEngineDeps
 } from "@/lib/vps/swap-tenants";
+
+type SwapBusiness = NonNullable<Awaited<ReturnType<SwapEngineDeps["loadBusiness"]>>>;
+type SwapInventory = NonNullable<Awaited<ReturnType<SwapEngineDeps["loadInventory"]>>>;
+type SwapKey = NonNullable<Awaited<ReturnType<SwapEngineDeps["loadKey"]>>>;
+type SwapBackupRecord = {
+  source: "fresh" | "stored";
+  storagePath: string;
+  sha256: string;
+  sizeBytes: number;
+  createdAt: string | null;
+};
+type SwapSide = {
+  businessId: string;
+  businessName: string;
+  tier: string;
+  fromVm: number;
+  toVm: number;
+  toPlan: string;
+  toBillingSubscriptionId: string | null;
+  backup: SwapBackupRecord;
+  deploy: "not_started" | "done";
+};
+
+function saved(params: Record<string, unknown>): {
+  backedUp: boolean;
+  assigned: boolean;
+  sides: SwapSide[];
+} {
+  return params.swap as { backedUp: boolean; assigned: boolean; sides: SwapSide[] };
+}
 
 const KYP = "056034a7-e84c-444d-8d15-747eeb1fa899";
 const SCAR = "6cc2d7ba-a007-49d4-93a4-586967e147f1";
@@ -198,25 +220,37 @@ function world() {
 }
 
 describe("swap checkpoint", () => {
-  it("rejects shapes that are not a finished backup of two sides", () => {
-    expect(readSwapCheckpoint({})).toBeNull();
-    expect(readSwapCheckpoint({ swap: null })).toBeNull();
-    expect(readSwapCheckpoint({ swap: [] })).toBeNull();
-    expect(readSwapCheckpoint({ swap: "no" })).toBeNull();
-    expect(readSwapCheckpoint({ swap: { backedUp: false, assigned: false, sides: [] } })).toBeNull();
-    expect(readSwapCheckpoint({ swap: { backedUp: true, assigned: "yes", sides: [] } })).toBeNull();
-    expect(readSwapCheckpoint({ swap: { backedUp: true, assigned: false, sides: "no" } })).toBeNull();
-    expect(
-      readSwapCheckpoint({ swap: { backedUp: true, assigned: false, sides: [side()] } })
-    ).toBeNull();
+  async function resume(params: Record<string, unknown>, probeResult = false) {
+    const probed: number[] = [];
+    const kicked: string[] = [];
+    const result = await resumePendingVpsSwaps({
+      jobs: [{ id: "shape", params }],
+      probe: async (vmId) => {
+        probed.push(vmId);
+        return probeResult;
+      },
+      kick: async (id) => {
+        kicked.push(id);
+      }
+    });
+    return { probed, kicked, result };
+  }
+
+  it("treats a bad checkpoint as nothing left to deploy", async () => {
+    const shapes: Record<string, unknown>[] = [
+      {},
+      { swap: null },
+      { swap: [] },
+      { swap: "no" },
+      { swap: { backedUp: false, assigned: false, sides: [] } },
+      { swap: { backedUp: true, assigned: "yes", sides: [] } },
+      { swap: { backedUp: true, assigned: false, sides: "no" } },
+      { swap: { backedUp: true, assigned: false, sides: [side()] } }
+    ];
     const good = side();
     const badBackup = side({ backup: { ...backup(), source: "nope" as "fresh" } });
-    expect(
-      readSwapCheckpoint({ swap: { backedUp: true, assigned: false, sides: [badBackup, good] } })
-    ).toBeNull();
-    expect(
-      readSwapCheckpoint({ swap: { backedUp: true, assigned: true, sides: [good, badBackup] } })
-    ).toBeNull();
+    shapes.push({ swap: { backedUp: true, assigned: false, sides: [badBackup, good] } });
+    shapes.push({ swap: { backedUp: true, assigned: true, sides: [good, badBackup] } });
     for (const broken of [
       side({ businessId: 1 as unknown as string }),
       side({ businessName: 1 as unknown as string }),
@@ -232,29 +266,28 @@ describe("swap checkpoint", () => {
       side({ backup: { ...backup(), createdAt: 1 as unknown as string } }),
       side({ backup: { ...backup(), source: "stored", createdAt: false as unknown as null } })
     ]) {
-      expect(
-        readSwapCheckpoint({ swap: { backedUp: true, assigned: false, sides: [broken, good] } })
-      ).toBeNull();
+      shapes.push({ swap: { backedUp: true, assigned: false, sides: [broken, good] } });
     }
-    const storedSide = side({
-      backup: backup({ source: "stored", createdAt: null })
-    });
-    const read = readSwapCheckpoint({
+    for (const params of shapes) {
+      const { probed, kicked } = await resume(params);
+      expect(probed).toEqual([]);
+      expect(kicked).toEqual(["shape"]);
+    }
+    const storedSide = side({ backup: backup({ source: "stored", createdAt: null }) });
+    const pending = await resume({
       swap: { backedUp: true, assigned: true, sides: [good, storedSide] }
     });
-    expect(read?.assigned).toBe(true);
-    expect(read?.sides[1].backup.createdAt).toBeNull();
-    expect(pendingSwapVmIds({})).toEqual([]);
-    expect(pendingSwapVmIds({ swap: { backedUp: true, assigned: true, sides: [good, storedSide] } })).toEqual([
-      2017320,
-      2017320
-    ]);
-    const done = side({ deploy: "done", toVm: 9 });
-    expect(
-      pendingSwapVmIds({
-        swap: { backedUp: true, assigned: true, sides: [done, side({ deploy: "done" })] }
-      })
-    ).toEqual([]);
+    expect(pending.probed).toEqual([2017320, 2017320]);
+    expect(pending.kicked).toEqual([]);
+    const finished = await resume({
+      swap: {
+        backedUp: true,
+        assigned: true,
+        sides: [side({ deploy: "done", toVm: 9 }), side({ deploy: "done" })]
+      }
+    });
+    expect(finished.probed).toEqual([]);
+    expect(finished.kicked).toEqual(["shape"]);
   });
 
   it("matches either tenant, ignoring case", () => {
@@ -265,9 +298,6 @@ describe("swap checkpoint", () => {
     expect(
       swapJobTouches({ business_id: "other", params: { otherBusinessId: SCAR.toUpperCase() } }, [SCAR])
     ).toBe(true);
-    expect(sharedSwapReason(HQ_BUSINESS_ID, 1)).toMatch(/shares VM 1806097/);
-    expect(sharedSwapReason(KYP, 1806097)).toMatch(/shares VM 1806097/);
-    expect(sharedSwapReason(KYP, 2019601)).toBeNull();
   });
 });
 
@@ -282,7 +312,7 @@ describe("runSwapPhase", () => {
     expect(logs.some((line) => line.includes("kyp/latest.tar.gz"))).toBe(true);
     expect(logs.some((line) => line.includes("No VM is stopped"))).toBe(true);
     expect(row.params.otherBusinessId).toBe(SCAR);
-    const checkpoint = readSwapCheckpoint(row.params);
+    const checkpoint = saved(row.params);
     expect(checkpoint?.sides[0]).toMatchObject({
       businessId: KYP,
       fromVm: 2019601,
@@ -321,14 +351,14 @@ describe("runSwapPhase", () => {
     expect(restoreAt).toBeLessThan(tunnelAt);
     expect(tunnelAt).toBeLessThan(redeployAt);
     expect(redeployAt).toBeLessThan(telnyxAt);
-    expect(readSwapCheckpoint(row.params)?.sides.map((item) => item.deploy)).toEqual([
+    expect(saved(row.params)?.sides.map((item) => item.deploy)).toEqual([
       "done",
       "not_started"
     ]);
 
     expect(await runSwapPhase(row, deps)).toBe("wait");
     expect(logs.at(-1)).toMatch(/2019601 not reachable/);
-    expect(readSwapCheckpoint(row.params)?.sides[1].deploy).toBe("not_started");
+    expect(saved(row.params)?.sides[1].deploy).toBe("not_started");
   });
 
   it("swaps the same pair back once both VMs answer", async () => {
@@ -425,6 +455,7 @@ describe("runSwapPhase", () => {
         match: /keeps data on the box/
       },
       { tweak: (box) => (box.businesses.get(KYP)!.id = HQ_BUSINESS_ID), match: /shares VM/ },
+      { tweak: (box) => (box.businesses.get(KYP)!.hostingerVpsId = "1806097"), match: /shares VM/ },
       { tweak: (box) => box.inventory.delete(2017320), match: /no inventory row/ },
       { tweak: (box) => (box.inventory.get(2019601)!.state = "available"), match: /not assigned/ },
       { tweak: (box) => (box.inventory.get(2019601)!.assignedBusinessId = SCAR), match: /not assigned/ },
@@ -456,7 +487,7 @@ describe("runSwapPhase", () => {
     box.businesses.get(KYP)!.residencyMode = null;
     const row = job();
     expect(await runSwapPhase(row, box.deps)).toBe("next");
-    expect(readSwapCheckpoint(row.params)?.backedUp).toBe(true);
+    expect(saved(row.params)?.backedUp).toBe(true);
     expect(row.results).toEqual([]);
   });
 
@@ -481,7 +512,7 @@ describe("runSwapPhase", () => {
     const row = job();
     expect(await runSwapPhase(row, box.deps)).toBe("next");
     expect(box.logs.some((line) => line.includes("unknown time"))).toBe(true);
-    expect(readSwapCheckpoint(row.params)?.sides[0].backup.createdAt).toBeNull();
+    expect(saved(row.params)?.sides[0].backup.createdAt).toBeNull();
   });
 
   it("uses a stored backup when the probe has an address but the box is down", async () => {
@@ -489,15 +520,15 @@ describe("runSwapPhase", () => {
     box.probes.set(2019601, { reachable: false, ipv4: "203.0.113.61" });
     const row = job();
     expect(await runSwapPhase(row, box.deps)).toBe("next");
-    expect(readSwapCheckpoint(row.params)?.sides[0].backup.source).toBe("stored");
+    expect(saved(row.params)?.sides[0].backup.source).toBe("stored");
     box.probes.set(2019601, "throw");
     const thrown = job();
     expect(await runSwapPhase(thrown, box.deps)).toBe("next");
-    expect(readSwapCheckpoint(thrown.params)?.sides[0].backup.source).toBe("stored");
+    expect(saved(thrown.params)?.sides[0].backup.source).toBe("stored");
     box.probes.set(2019601, { reachable: true, ipv4: null });
     const blank = job();
     expect(await runSwapPhase(blank, box.deps)).toBe("next");
-    expect(readSwapCheckpoint(blank.params)?.sides[0].backup.source).toBe("stored");
+    expect(saved(blank.params)?.sides[0].backup.source).toBe("stored");
   });
 
   it("skips a backup or assignment that was already recorded", async () => {
@@ -509,7 +540,7 @@ describe("runSwapPhase", () => {
     expect(box.logs.at(-1)).toBe("backup already recorded");
     expect(box.calls).toEqual([]);
     row.step_index = 1;
-    const checkpoint = readSwapCheckpoint(row.params);
+    const checkpoint = saved(row.params);
     if (!checkpoint) throw new Error("checkpoint");
     checkpoint.assigned = true;
     row.params = { ...row.params, swap: checkpoint };
@@ -526,7 +557,7 @@ describe("runSwapPhase", () => {
       throw "inventory string";
     };
     expect(await runSwapPhase(row, box.deps)).toBe("wait");
-    expect(readSwapCheckpoint(row.params)?.assigned).toBe(false);
+    expect(saved(row.params)?.assigned).toBe(false);
     expect(box.logs.at(-1)).toMatch(/assignment failed: inventory string/);
     box.deps.reassignInventory = async () => {
       throw new Error("inventory failed");
@@ -574,7 +605,7 @@ describe("runSwapPhase", () => {
     row.step_index = 2;
     box.businesses.get(KYP)!.hostingerVpsId = "999";
     expect(await runSwapPhase(row, box.deps)).toBe("wait");
-    expect(readSwapCheckpoint(row.params)?.sides[0].deploy).toBe("not_started");
+    expect(saved(row.params)?.sides[0].deploy).toBe("not_started");
 
     box.businesses.get(KYP)!.hostingerVpsId = "2017320";
     box.deps.redeploy = async () => ({ ok: false, detail: "" });
@@ -593,7 +624,7 @@ describe("runSwapPhase", () => {
       throw new Error("deploy exploded");
     };
     expect(await runSwapPhase(row, box.deps)).toBe("wait");
-    expect(readSwapCheckpoint(row.params)?.sides[0].deploy).toBe("not_started");
+    expect(saved(row.params)?.sides[0].deploy).toBe("not_started");
 
     box.businesses.delete(KYP);
     expect(await runSwapPhase(row, box.deps)).toBe("wait");
@@ -654,7 +685,7 @@ describe("runSwapPhase", () => {
     box.probes.set(2019601, { reachable: true, ipv4: "203.0.113.61" });
     expect(await runSwapPhase(row, box.deps)).toBe("next");
     expect(row.results[0]).toEqual({ businessId: KYP, ok: true, detail: "swapped" });
-    expect(readSwapCheckpoint(row.params)?.sides.every((entry) => entry.deploy === "done")).toBe(true);
+    expect(saved(row.params)?.sides.every((entry) => entry.deploy === "done")).toBe(true);
 
     const unnamed = job();
     await runSwapPhase(unnamed, box.deps);

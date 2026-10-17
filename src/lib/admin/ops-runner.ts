@@ -33,7 +33,7 @@ type OpsSshKey = {
   host_key_fingerprint?: string | null;
 };
 
-export type OpsSwapTick = "next" | "again" | "wait";
+type OpsSwapTick = "next" | "again" | "wait";
 
 export type OpsRunnerDeps = {
   now: () => Date;

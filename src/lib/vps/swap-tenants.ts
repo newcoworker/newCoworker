@@ -14,9 +14,9 @@ import { isVpsSize } from "@/lib/vps/size";
 import { providerUsesHostingerLifecycle, resolveVpsProvider } from "@/lib/vps/provider";
 import { sharedHardwareFor, sharedHardwareForVm } from "@/lib/vps/shared-hardware";
 
-export type SwapTick = "next" | "again" | "wait";
+type SwapTick = "next" | "again" | "wait";
 
-export type SwapBackupRecord = {
+type SwapBackupRecord = {
   source: "fresh" | "stored";
   storagePath: string;
   sha256: string;
@@ -24,7 +24,7 @@ export type SwapBackupRecord = {
   createdAt: string | null;
 };
 
-export type SwapSide = {
+type SwapSide = {
   businessId: string;
   businessName: string;
   tier: string;
@@ -36,13 +36,13 @@ export type SwapSide = {
   deploy: "not_started" | "done";
 };
 
-export type SwapCheckpoint = {
+type SwapCheckpoint = {
   backedUp: true;
   assigned: boolean;
   sides: [SwapSide, SwapSide];
 };
 
-export type SwapBusiness = {
+type SwapBusiness = {
   id: string;
   name: string;
   status: string;
@@ -52,7 +52,7 @@ export type SwapBusiness = {
   hostingerVpsId: string | null;
 };
 
-export type SwapInventory = {
+type SwapInventory = {
   vmId: number;
   plan: string;
   state: string;
@@ -60,7 +60,7 @@ export type SwapInventory = {
   billingSubscriptionId: string | null;
 };
 
-export type SwapKey = {
+type SwapKey = {
   id: string;
   businessId: string;
 };
@@ -132,7 +132,7 @@ function isSide(value: unknown): value is SwapSide {
   );
 }
 
-export function readSwapCheckpoint(params: Record<string, unknown>): SwapCheckpoint | null {
+function readSwapCheckpoint(params: Record<string, unknown>): SwapCheckpoint | null {
   const swap = asRecord(params.swap);
   if (swap.backedUp !== true || typeof swap.assigned !== "boolean") return null;
   if (!Array.isArray(swap.sides) || swap.sides.length !== 2) return null;
@@ -143,7 +143,7 @@ export function readSwapCheckpoint(params: Record<string, unknown>): SwapCheckpo
 }
 
 /** VMs that still need a deploy. Empty when the checkpoint is missing or finished. */
-export function pendingSwapVmIds(params: Record<string, unknown>): number[] {
+function pendingSwapVmIds(params: Record<string, unknown>): number[] {
   const checkpoint = readSwapCheckpoint(params);
   if (!checkpoint) return [];
   return checkpoint.sides.filter((side) => side.deploy !== "done").map((side) => side.toVm);
@@ -161,7 +161,7 @@ export function swapJobTouches(
 }
 
 /** Why this pair cannot be swapped, or null when the box is ours alone. */
-export function sharedSwapReason(businessId: string, vmId: number): string | null {
+function sharedSwapReason(businessId: string, vmId: number): string | null {
   const byBusiness = sharedHardwareFor(businessId);
   if (byBusiness) return `${byBusiness.businessName} shares VM ${byBusiness.vmId}`;
   const byVm = sharedHardwareForVm(vmId);
@@ -500,7 +500,7 @@ export async function runSwapPhase(job: OpsJobRow, deps: SwapEngineDeps): Promis
   return deployPhase(job, deps);
 }
 
-export type SwapResumeJob = {
+type SwapResumeJob = {
   id: string;
   params: Record<string, unknown>;
 };
