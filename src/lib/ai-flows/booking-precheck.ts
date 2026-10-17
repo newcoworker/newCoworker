@@ -135,14 +135,26 @@ export function leadIdentifiersFromContext(context: Record<string, unknown> | nu
   const trigger = (context?.trigger ?? {}) as Record<string, unknown>;
   const phones = new Set<string>();
   const emails = new Set<string>();
-  for (const raw of [vars.lead_phone, trigger.from]) {
+  const phoneKeys = [
+    "lead_phone",
+    "subscriber_phone",
+    "patient_phone",
+    "contact_phone",
+    "invitee_phone",
+    "attendee_phone",
+    "customer_phone",
+    "seller_phone",
+    "buyer_phone",
+    "phone"
+  ];
+  for (const raw of [...phoneKeys.map((key) => vars[key]), trigger.from]) {
     if (typeof raw !== "string") continue;
     const e164 = inviteePhoneE164(raw);
     if (e164) phones.add(e164);
   }
-  const email = typeof vars.lead_email === "string" ? vars.lead_email.trim().toLowerCase() : "";
-  if (email.includes("@")) emails.add(email);
-  return { phones: [...phones], emails: [...emails], name: extractLeadIdentity(vars).name };
+  const identity = extractLeadIdentity(vars);
+  if (identity.email?.includes("@")) emails.add(identity.email);
+  return { phones: [...phones], emails: [...emails], name: identity.name };
 }
 
 /**

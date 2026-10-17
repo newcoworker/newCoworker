@@ -21,6 +21,11 @@
  *     then dead-letter as failed.
  *   - approval_gate (not yet approved) → awaiting_approval, run paused.
  */
+import {
+  applyCalendarCheckResult,
+  BOOKING_PRECHECK_BOOKED_VAR,
+  BOOKING_PRECHECK_STAMP_VAR
+} from "../_shared/ai_flows/calendar_check.ts";
 import { geminiTextGenerationConfig } from "../_shared/gemini_thinking.ts";
 import { serve } from "https://deno.land/std@0.208.0/http/server.ts";
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2.45.0";
@@ -1934,9 +1939,7 @@ const APPROVAL_NOTE_VAR = "approval_note";
  * the clock cannot parse (the old "1" marker) is stale, so the next comm
  * step checks again. Steps inside one pass share one check.
  */
-const BOOKING_PRECHECK_VAR = "__booking_precheck";
-/** "1" when that check found an upcoming booking, "0" when it did not. */
-const BOOKING_PRECHECK_BOOKED_VAR = "__booking_precheck_booked";
+const BOOKING_PRECHECK_VAR = BOOKING_PRECHECK_STAMP_VAR;
 /** Recheck a later follow-up once the previous answer is this old. */
 const BOOKING_PRECHECK_FRESH_MS = 15 * 60 * 1000;
 /**
@@ -2160,6 +2163,78 @@ async function bookingPrecheckBooked(run: RunRow): Promise<boolean> {
     console.error("booking precheck unreachable", e);
     return false;
   }
+}
+
+/**
+ * check_calendar step. Asks the platform whether the rendered person is
+ * already on a calendar this business reads. Fails open ("no") so a
+ * calendar outage does not block outreach. A "yes" stamps the booking
+ * gate vars, and later lead-facing steps are skipped.
+ */
+async function checkCalendarStep(
+  run: RunRow,
+  scope: Scope,
+  action: Extract<StepAction, { kind: "check_calendar" }>
+): Promise<StepOutcome> {
+  const base = (
+    Deno.env.get("AIFLOW_PLATFORM_URL") ??
+    Deno.env.get("NEXT_PUBLIC_APP_URL") ??
+    ""
+  )
+    .trim()
+    .replace(/\/$/, "");
+  const secret = Deno.env.get("INTERNAL_CRON_SECRET") ?? "";
+  let scheduled = false;
+  let reason = "search_failed";
+  if (base && secret) {
+    try {
+      const res = await fetch(`${base}/api/internal/aiflow-calendar-check`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${secret}`
+        },
+        body: JSON.stringify({
+          businessId: run.business_id,
+          email: action.email,
+          phone: action.phone,
+          name: action.name,
+          days: action.days
+        }),
+        signal: AbortSignal.timeout(BOOKING_PRECHECK_TIMEOUT_MS)
+      });
+      if (!res.ok) {
+        console.error("calendar check answered", res.status);
+        await res.body?.cancel();
+      } else {
+        const payload = (await res.json().catch(() => null)) as {
+          data?: { scheduled?: boolean; reason?: string };
+        } | null;
+        scheduled = payload?.data?.scheduled === true;
+        reason = payload?.data?.reason ?? (scheduled ? "scheduled" : "clear");
+      }
+    } catch (e) {
+      console.error("calendar check unreachable", e);
+    }
+  }
+  applyCalendarCheckResult(scope.vars, {
+    saveAs: action.saveAs,
+    scheduled,
+    email: action.email,
+    phone: action.phone,
+    name: action.name,
+    nowIso: new Date().toISOString()
+  });
+  appendActionTaken(
+    scope,
+    scheduled
+      ? "calendar check: already scheduled, later outreach skipped"
+      : "calendar check: not scheduled"
+  );
+  return {
+    kind: "ok",
+    result: { scheduled: scheduled ? "yes" : "no", reason, days: action.days }
+  };
 }
 
 /**
@@ -2531,6 +2606,8 @@ async function runStep(
       return waitForCallStep(supabase, run, index, scope, action);
     case "http_call":
       return httpCallStep(run, scope, action);
+    case "check_calendar":
+      return checkCalendarStep(run, scope, action);
     case "await_approval":
       return approvalStep(approval, scope, index, action);
     case "warm_call":

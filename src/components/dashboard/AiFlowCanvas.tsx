@@ -33,6 +33,7 @@ import {
   Bell,
   Bot,
   Calculator,
+  CalendarDays,
   Copy,
   FileText,
   Flag,
@@ -105,6 +106,7 @@ const STEP_TONES: Record<StepType, NodeTone> = {
   branch: "branch",
   goal: "goal",
   math: "read",
+  check_calendar: "read",
   route_to_team: "comm",
   warm_call: "voice",
   browse_action: "read",
@@ -154,6 +156,7 @@ const STEP_ICONS: Record<StepType, ReactNode> = {
   branch: <GitBranch className="h-4 w-4" />,
   goal: <Flag className="h-4 w-4" />,
   math: <Calculator className="h-4 w-4" />,
+  check_calendar: <CalendarDays className="h-4 w-4" />,
   route_to_team: <Users className="h-4 w-4" />,
   warm_call: <Phone className="h-4 w-4" />,
   browse_action: <Globe className="h-4 w-4" />,
@@ -251,6 +254,8 @@ function stepSubtitle(step: FlowStep): string {
         .join(" / ")}`;
     case "math":
       return `${step.operation}: ${step.left}${step.right !== undefined ? ` · ${step.right}` : ""} → {{vars.${step.saveAs}}}`;
+    case "check_calendar":
+      return `next ${step.days ?? 14} days, saves {{vars.${step.saveAs}}}`;
     case "extract_url":
       return `saves {{vars.${step.saveAs}}}`;
     case "extract_text":

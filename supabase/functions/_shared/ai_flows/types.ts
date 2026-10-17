@@ -1438,6 +1438,25 @@ export type FlowStep =
   | {
       id: string;
       /**
+       * Look this person up on every calendar the business reads, for the
+       * next `days` (default 14). Saves "yes" into {{vars.<saveAs>}} when an
+       * upcoming event matches the rendered email, phone, or name, and "no"
+       * otherwise. A "yes" also stamps the pre-send booking gate, so later
+       * texts, emails, and AI calls are skipped. At least one template is
+       * required. A search that fails saves "no".
+       */
+      type: "check_calendar";
+      emailTemplate?: string;
+      phoneTemplate?: string;
+      nameTemplate?: string;
+      /** 1 to 60. Omitted means 14. */
+      days?: number;
+      saveAs: string;
+      when?: StepCondition;
+    }
+  | {
+      id: string;
+      /**
        * GHL-style Goal Event checkpoint. Reached inline it is a no-op marker;
        * its power is the JUMP: when a watched external event (reply, booking,
        * tag, claim) lands for the run's lead while the run is queued/deferred

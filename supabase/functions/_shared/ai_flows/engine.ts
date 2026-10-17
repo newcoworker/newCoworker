@@ -778,6 +778,8 @@ const LEAD_NAME_KEYS = [
   // his name sat on the junk lead-form number (KYP, Jul 24 2026).
   "invitee_name",
   "attendee_name",
+  "subscriber_name",
+  "patient_name",
   "lead_first_name",
   "seller_first_name",
   "buyer_first_name",
@@ -794,6 +796,8 @@ const LEAD_EMAIL_KEYS = [
   "customer_email",
   "invitee_email",
   "attendee_email",
+  "subscriber_email",
+  "patient_email",
   "email"
 ] as const;
 
@@ -1559,6 +1563,7 @@ export function seedCalendarGuestVars(vars: Record<string, unknown>): void {
   if (vars.guest_phone === undefined) vars.guest_phone = "none";
   if (vars.guest_email === undefined) vars.guest_email = "";
   if (vars.guest_name === undefined) vars.guest_name = "";
+  if (vars.client_first_name === undefined) vars.client_first_name = "";
 }
 
 /**

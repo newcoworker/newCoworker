@@ -19,6 +19,7 @@
  * Real (read-only / pure): set_vars, browse (page read), extract_text,
  * email_extract, classify, recall_url, goal checkpoints.
  */
+import { applyCalendarCheckResult } from "./calendar_check.ts";
 import { NO_REPLY_SENTINEL, type StepAction } from "./steps.ts";
 
 /** Key on the run's trigger scope marking a test run. */
@@ -209,6 +210,26 @@ export function simulateTestAction(
         method: action.method,
         path: action.path,
         body: action.body
+      };
+    case "check_calendar":
+      // A test run must not read a live calendar, and must not skip the
+      // rest of the flow the way a real "yes" would. "no" lets the outreach
+      // play out. The live worker is what actually searches.
+      applyCalendarCheckResult(scope.vars, {
+        saveAs: action.saveAs,
+        scheduled: false,
+        email: action.email,
+        phone: action.phone,
+        name: action.name,
+        nowIso: new Date(0).toISOString()
+      });
+      return {
+        simulated: "check_calendar",
+        scheduled: "no",
+        email: action.email,
+        phone: action.phone,
+        name: action.name,
+        days: action.days
       };
     case "await_approval":
       // Auto-approve so the flow keeps playing; the result says so.
