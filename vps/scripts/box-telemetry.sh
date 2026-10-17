@@ -249,7 +249,7 @@ boot_report() {
     return 0
   fi
   PREV_BOOT_ID="$prev_id"
-  add_event boot "$(clip "packages_pending=${required} previous_shutdown=${marker} ${oom}" 4000)"
+  add_event boot "$(clip "packages_pending=${required} previous_shutdown=${marker} previous_boot_ended=${OBSERVED_AT} ${oom}" 4000)"
   add_event journal_excerpt "$(clip "$prev" 8000)"
 }
 
@@ -291,6 +291,11 @@ if [[ "$SKIP_POST" != "1" ]]; then
     if [[ -n "$PREV_BOOT_ID" ]]; then
       mkdir -p /var/lib/ncw-box
       printf '%s' "$PREV_BOOT_ID" > /var/lib/ncw-box/last-boot-report || true
+    fi
+    # The marker was included in this report. Leave it in place and a later
+    # crash still looks like that older clean stop.
+    if [[ "$MODE" == "boot" ]]; then
+      rm -f /var/lib/ncw-box/last-shutdown || true
     fi
   fi
 fi

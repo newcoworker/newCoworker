@@ -199,8 +199,8 @@ describe("buildAdminTimeline", () => {
   it("sorts undated rows without throwing", () => {
     const built = buildAdminTimeline(
       [
-        { observedAt: "nope", kind: "boot", body: "a" },
-        { observedAt: "also", kind: "boot", body: "b" }
+        { observedAt: "nope", kind: "journal_excerpt", body: "a" },
+        { observedAt: "also", kind: "journal_excerpt", body: "b" }
       ],
       []
     );

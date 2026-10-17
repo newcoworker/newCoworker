@@ -57,10 +57,11 @@ export function likelyOutageCause(events: readonly BoxEvidence[]): string {
   if (/i\/o error|buffer i\/o error|smart_health=fail/.test(text)) {
     return "The disk reported an I/O or SMART error.";
   }
-  if (
-    hasKind(events, "shutdown") ||
-    (hasKind(events, "boot") && /\breboot(?:ed|ing)?\b|poweroff|shutting down/.test(text))
-  ) {
+  // A boot row is written only after a restart, with observed_at at the end of
+  // the previous boot. The body does not have to say "reboot": packages_pending
+  // and a bare timestamp are the normal text. A shutdown row is the same fact
+  // when the stop hook posted before the network dropped.
+  if (hasKind(events, "shutdown") || hasKind(events, "boot")) {
     return "The box rebooted.";
   }
   const unit = hasKind(events, "unit_failure");

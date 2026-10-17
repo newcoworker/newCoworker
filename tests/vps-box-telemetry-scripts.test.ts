@@ -27,6 +27,8 @@ describe("box telemetry collector", () => {
     expect(collector).not.toContain("$2+$3+$4+$5+$6+$7+$8");
     expect(collector).toContain('sub(/^\\+/, "", v)');
     expect(collector).toContain("v = int(v * 1000)");
+    expect(collector).toContain("previous_boot_ended=");
+    expect(collector).toContain("rm -f /var/lib/ncw-box/last-shutdown");
   });
 
   it("restarts journald only when the file changed, and starts the shutdown unit", () => {

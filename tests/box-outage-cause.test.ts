@@ -24,11 +24,17 @@ describe("likelyOutageCause", () => {
     expect(likelyOutageCause([{ kind: "boot", body: "rebooted after a kernel update" }])).toBe(
       "The box rebooted."
     );
-    expect(likelyOutageCause([{ kind: "boot", body: "reboot_required=yes previous_shutdown=" }])).toBe(
-      "No single cause stood out in the shipped evidence."
+    expect(likelyOutageCause([{ kind: "boot", body: "packages_pending=yes previous_shutdown=" }])).toBe(
+      "The box rebooted."
     );
     expect(likelyOutageCause([{ kind: "boot", body: "warm start" }, { kind: "unit_failure", body: "nginx failed" }])).toBe(
+      "The box rebooted."
+    );
+    expect(likelyOutageCause([{ kind: "unit_failure", body: "nginx failed" }])).toBe(
       "A systemd unit was in the failed state."
+    );
+    expect(likelyOutageCause([{ kind: "journal_excerpt", body: "reboot_required=yes" }])).toBe(
+      "No single cause stood out in the shipped evidence."
     );
     expect(likelyOutageCause([{ kind: "container_stats", body: "exit_code=137" }])).toBe(
       "The voice bridge container restarted."
