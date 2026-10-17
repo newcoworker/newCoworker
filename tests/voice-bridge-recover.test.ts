@@ -164,6 +164,15 @@ describe("formatRecoveryAlert", () => {
     });
     expect(page.subject).toContain("failed");
     expect(page.subject).not.toContain("succeeded");
+    const confirmed = formatRecoveryAlert({
+      businessId: BIZ,
+      vmId: "42",
+      performed: "restart_vm",
+      ok: true,
+      detail: 'container_failed:http_502:{"ok":false,"error":{"message":"exit_1"}}'
+    });
+    expect(confirmed.subject).toContain("succeeded");
+    expect(confirmed.subject).not.toContain("failed");
   });
 });
 
@@ -1275,7 +1284,7 @@ describe("host reporting gate", () => {
 });
 
 describe("recovery outcomes that must not look successful", () => {
-  it("does not restart the VM when the bridge restart returned a 502", async () => {
+  it("does not restart the VM when the bridge restart returned an HTML 502", async () => {
     const post = vi.fn();
     await expect(
       performPlannedRecovery({
@@ -1290,6 +1299,44 @@ describe("recovery outcomes that must not look successful", () => {
       detail: "http_502:<!DOCTYPE html>"
     });
     expect(post).not.toHaveBeenCalled();
+
+    const sshFailed = vi.fn(async () => ({ ok: true, status: 200 }));
+    await expect(
+      performPlannedRecovery({
+        action: "restart_bridge",
+        vmId: "42",
+        postVmAction: sshFailed,
+        restartContainer: async () => ({
+          ok: false,
+          detail: 'http_502:{"ok":false,"error":{"message":"exit_1"}}'
+        })
+      })
+    ).resolves.toEqual({
+      performed: "restart_vm",
+      ok: true,
+      detail: 'container_failed:http_502:{"ok":false,"error":{"message":"exit_1"}}'
+    });
+    expect(sshFailed).toHaveBeenCalledTimes(1);
+  });
+
+  it("treats a Hostinger 403 on the fallback start as busy", async () => {
+    const post = vi.fn(async (_vm: string, action: "start" | "restart") => {
+      if (action === "restart") return { ok: false, status: 500 };
+      return { ok: false, status: 403 };
+    });
+    await expect(
+      performPlannedRecovery({
+        action: "restart_unknown",
+        vmId: "42",
+        postVmAction: post,
+        restartContainer: async () => ({ ok: false, detail: "exit_1" })
+      })
+    ).resolves.toEqual({
+      performed: "start_vm",
+      ok: false,
+      detail: "hostinger_busy:403;container_failed:exit_1;restart_http_500"
+    });
+    expect(post).toHaveBeenCalledTimes(2);
   });
 
   it("treats a Hostinger 403 as busy and does not chain a start after it", async () => {

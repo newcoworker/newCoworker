@@ -60,9 +60,12 @@ and a cluster that has been back for exactly 12 minutes is ok. A Hostinger
 dark. Those two gates return before the attempt is claimed, so they do not
 email. A Hostinger HTTP 403 is `hostinger_busy`: the email says deferred,
 the claim is updated to `cap: "no"` so it does not burn the daily cap, and
-the row still cools down for 30 minutes. A bridge restart whose detail
-contains `http_502` does not call Hostinger restart, `ok` is false, and the
-email says failed even if some other flag said ok. The owner email still
+the row still cools down for 30 minutes. A bridge restart whose body is an HTML `http_502` (a platform error page,
+not our JSON 502 for a real SSH failure) does not call Hostinger restart,
+`ok` is false, and the email says failed even if some other flag said ok.
+Our route's JSON 502 still falls through to the VM restart. A Hostinger
+403 on the fallback start is `hostinger_busy` as well, so it does not burn
+the daily cap. The owner email still
 goes out on every real attempt, including deferred and 502.
 Every attempt emails the platform owner, separate from the per-outage
 health mail (one alert per silent heartbeat, a reminder at

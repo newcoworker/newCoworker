@@ -204,6 +204,19 @@ export function planBridgeRecovery(args: {
   return "restart_unknown";
 }
 
+/**
+ * Our route returns HTTP 502 with a JSON body when SSH or docker actually
+ * failed. That is a confirmed container failure, and recovery still falls
+ * back to a VM restart. An HTML body is a platform error page: the restart
+ * never ran, so it must not be called a success and must not reboot the VM.
+ */
+function unconfirmedPlatform502(detail: string): boolean {
+  const marker = "http_502:";
+  const at = detail.indexOf(marker);
+  if (at < 0) return false;
+  return !detail.slice(at + marker.length).trim().startsWith("{");
+}
+
 export function formatRecoveryAlert(input: {
   businessId: string;
   vmId: string;
@@ -211,10 +224,10 @@ export function formatRecoveryAlert(input: {
   ok: boolean;
   detail: string;
 }): { subject: string; text: string } {
-  // A 502 from the bridge restart is an HTML error page from the platform,
-  // not a confirmed restart. A Hostinger 403 is "busy", not a failed restart.
+  // A Hostinger 403 is "busy", not a failed restart. An HTML 502 is an
+  // unconfirmed platform page, not a confirmed restart.
   const busy = input.detail.includes("hostinger_busy");
-  const unconfirmed = input.detail.includes("http_502");
+  const unconfirmed = unconfirmedPlatform502(input.detail);
   const result = busy ? "deferred" : input.ok && !unconfirmed ? "succeeded" : "failed";
   const vm = input.vmId.trim() || "unknown";
   return {
@@ -429,9 +442,10 @@ export async function performPlannedRecovery(args: {
   if (container.ok) {
     return { performed: "restart_bridge", ok: true, detail: container.detail };
   }
-  // Cloudflare/platform 502 is not evidence the container restart failed,
-  // and it must not be logged as a successful VM restart.
-  if (container.detail.includes("http_502")) {
+  // An HTML 502 means the platform never ran the restart. Our own route
+  // uses 502 with a JSON body for a real SSH or docker failure, and that
+  // still falls through to the VM restart.
+  if (unconfirmedPlatform502(container.detail)) {
     return { performed: "restart_bridge", ok: false, detail: container.detail };
   }
   let restartDetail: string;
@@ -459,6 +473,13 @@ export async function performPlannedRecovery(args: {
   }
   try {
     const started = await args.postVmAction(args.vmId, "start");
+    if (started.status === 403) {
+      return {
+        performed: "start_vm",
+        ok: false,
+        detail: `hostinger_busy:403;${restartDetail}`
+      };
+    }
     return {
       performed: "start_vm",
       ok: started.ok,
