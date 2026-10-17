@@ -132,7 +132,11 @@ stays an anonymous clone. A missing token throws before a box is bought.
 The SSH command writes that stdin to a temp file before
 `cloud-init status --wait`. The wait is grouped (`{ ... || true; }`) so a
 failed `cat` is not swallowed. Failover purchase and adopt use the same
-download-then-bootstrap order, and a temp redeploy bootstraps only when
+download-then-bootstrap order. When a post-install script is attached, the
+SSH pass waits for Hostinger's own runner first, because cloud-init cannot
+see it. A bootstrap failure after the inventory write does not record the
+VM again: that second upsert would store a null billing subscription id.
+A temp redeploy bootstraps only when
 `/post_install.log` has no `post_install complete` line. The home box is not
 bootstrapped. A watchdog replay of an early term_renewal has no `adoptVmId`.
 `acquireVps` refuses another purchase only when an available row carries

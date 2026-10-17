@@ -51,11 +51,13 @@ import {
 import { fetchPrivateRepoTarball } from "@/lib/hostinger/repo-archive";
 import { sshExec } from "@/lib/hostinger/ssh";
 import { sshExecPinned } from "@/lib/hostinger/ssh-pinned";
-import { runWithSshConnectRetry } from "@/lib/provisioning/orchestrate";
+import { runWithSshConnectRetry, waitForPostInstallQuiescence } from "@/lib/provisioning/orchestrate";
 import { BRIDGE_FRESHNESS_THRESHOLD_MS, resolveBridgeHealthState } from "@/lib/telnyx/bridge-health";
 import { isVpsSize, resolveDeployedVpsSize, type VpsSize } from "@/lib/vps/size";
 import {
+  bootstrapAfterPostInstall,
   bootstrapUnlessStackPresent,
+  recordUnrecordedCharge,
   redeployFailoverVm,
   stageFreshBox
 } from "@/lib/vps/failover-bootstrap";
@@ -552,6 +554,7 @@ async function purchaseTemp(
   const hostname = failoverPurchaseHostname(defaultPurchaseHostname(businessId));
   if (!isValidHostingerHostname(hostname)) throw new Error("invalid_failover_hostname");
   const tier = provisionTier(biz);
+  let recorded = false;
   try {
     const result = await stageFreshBox({
       fetchArchive: () => fetchPrivateRepoTarball(),
@@ -579,6 +582,7 @@ async function purchaseTemp(
           hostname,
           box.hostingerBillingSubscriptionId
         );
+        recorded = true;
       },
       bootstrap: (box, archive) => bootstrapProvisionedBox(box, tier, plan, archive),
       paidVmId: (box) => {
@@ -590,12 +594,14 @@ async function purchaseTemp(
     return { vmId: String(result.virtualMachineId), spendCents: cents };
   } catch (err) {
     const charged = chargedVmIdFromPurchaseError(err);
-    if (charged && /^\d+$/.test(charged)) {
-      try {
-        await rememberAssigned(db, Number(charged), plan, businessId, hostname, null);
-      } catch (assignErr) {
-        console.error("failover inventory record after charge failed", assignErr);
-      }
+    try {
+      await recordUnrecordedCharge({
+        alreadyRecorded: recorded,
+        chargedVmId: charged,
+        record: (vmId) => rememberAssigned(db, vmId, plan, businessId, hostname, null)
+      });
+    } catch (assignErr) {
+      console.error("failover inventory record after charge failed", assignErr);
     }
     throw err;
   }
@@ -636,22 +642,41 @@ async function bootstrapProvisionedBox(
   archive: Buffer
 ): Promise<void> {
   const target = bootstrapTargetFromProvision(box);
-  await runWithSshConnectRetry(() =>
-    bootstrapFreshBox({
-      ...target,
-      tier,
-      vpsSize,
-      repoArchive: archive,
-      remoteExec: (args) =>
-        sshExecPinned(target.sshKeyRow, {
-          host: args.host,
-          username: args.username,
-          privateKeyPem: args.privateKeyPem,
-          command: args.command,
-          ...(args.stdin !== undefined ? { stdin: args.stdin } : {})
+  const remoteExec = (args: {
+    host: string;
+    username: string;
+    privateKeyPem: string;
+    command: string;
+    stdin?: string;
+  }) =>
+    sshExecPinned(target.sshKeyRow, {
+      host: args.host,
+      username: args.username,
+      privateKeyPem: args.privateKeyPem,
+      command: args.command,
+      ...(args.stdin !== undefined ? { stdin: args.stdin } : {})
+    });
+  await bootstrapAfterPostInstall({
+    wait: box.postInstallScriptId !== null,
+    waitForQuiescence: () =>
+      waitForPostInstallQuiescence({
+        host: target.host,
+        username: target.username,
+        privateKeyPem: target.privateKeyPem,
+        sshKeyRow: target.sshKeyRow,
+        remoteExec
+      }),
+    bootstrap: () =>
+      runWithSshConnectRetry(() =>
+        bootstrapFreshBox({
+          ...target,
+          tier,
+          vpsSize,
+          repoArchive: archive,
+          remoteExec
         })
-    })
-  );
+      )
+  });
 }
 
 async function ensureTempStack(
@@ -675,29 +700,48 @@ async function ensureTempStack(
     command: BOOTSTRAP_COMPLETE_PROBE,
     timeoutMs: 60_000
   });
+  const remoteExec = (args: {
+    host: string;
+    username: string;
+    privateKeyPem: string;
+    command: string;
+    stdin?: string;
+  }) =>
+    sshExecPinned(key, {
+      host: args.host,
+      username: args.username,
+      privateKeyPem: args.privateKeyPem,
+      command: args.command,
+      ...(args.stdin !== undefined ? { stdin: args.stdin } : {})
+    });
   await bootstrapUnlessStackPresent({
     probeExitCode: probe.exitCode,
     fetchArchive: () => fetchPrivateRepoTarball(),
     bootstrap: (archive) =>
-      runWithSshConnectRetry(() =>
-        bootstrapFreshBox({
-          host: ip,
-          username,
-          privateKeyPem: key.private_key_pem,
-          tier,
-          vpsSize: plan,
-          repoArchive: archive,
-          sshKeyRow: key,
-          remoteExec: (args) =>
-            sshExecPinned(key, {
-              host: args.host,
-              username: args.username,
-              privateKeyPem: args.privateKeyPem,
-              command: args.command,
-              ...(args.stdin !== undefined ? { stdin: args.stdin } : {})
+      bootstrapAfterPostInstall({
+        wait: true,
+        waitForQuiescence: () =>
+          waitForPostInstallQuiescence({
+            host: ip,
+            username,
+            privateKeyPem: key.private_key_pem,
+            sshKeyRow: key,
+            remoteExec
+          }),
+        bootstrap: () =>
+          runWithSshConnectRetry(() =>
+            bootstrapFreshBox({
+              host: ip,
+              username,
+              privateKeyPem: key.private_key_pem,
+              tier,
+              vpsSize: plan,
+              repoArchive: archive,
+              sshKeyRow: key,
+              remoteExec
             })
-        })
-      )
+          )
+      })
   });
 }
 

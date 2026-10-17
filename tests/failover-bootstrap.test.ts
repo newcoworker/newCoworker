@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  bootstrapAfterPostInstall,
   bootstrapUnlessStackPresent,
+  recordUnrecordedCharge,
   redeployFailoverVm,
   stageFreshBox
 } from "@/lib/vps/failover-bootstrap";
@@ -154,6 +156,61 @@ describe("bootstrapUnlessStackPresent", () => {
       bootstrapUnlessStackPresent({ probeExitCode: 1, fetchArchive, bootstrap })
     ).rejects.toThrow(/503/);
     expect(bootstrap).not.toHaveBeenCalled();
+  });
+});
+
+describe("bootstrapAfterPostInstall", () => {
+  it("waits for the post-install runner before bootstrap when a script is attached", async () => {
+    const order: string[] = [];
+    const waitForQuiescence = vi.fn(async () => {
+      order.push("wait");
+    });
+    const bootstrap = vi.fn(async () => {
+      order.push("bootstrap");
+    });
+    await bootstrapAfterPostInstall({ wait: true, waitForQuiescence, bootstrap });
+    expect(order).toEqual(["wait", "bootstrap"]);
+  });
+
+  it("bootstraps immediately when no post-install script was attached", async () => {
+    const waitForQuiescence = vi.fn();
+    const bootstrap = vi.fn().mockResolvedValue(undefined);
+    await bootstrapAfterPostInstall({ wait: false, waitForQuiescence, bootstrap });
+    expect(waitForQuiescence).not.toHaveBeenCalled();
+    expect(bootstrap).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not bootstrap when the quiescence wait fails", async () => {
+    const bootstrap = vi.fn();
+    await expect(
+      bootstrapAfterPostInstall({
+        wait: true,
+        waitForQuiescence: vi.fn().mockRejectedValue(new Error("ssh down")),
+        bootstrap
+      })
+    ).rejects.toThrow(/ssh down/);
+    expect(bootstrap).not.toHaveBeenCalled();
+  });
+});
+
+describe("recordUnrecordedCharge", () => {
+  it("does not write again after the billing id was stored", async () => {
+    const record = vi.fn();
+    await recordUnrecordedCharge({ alreadyRecorded: true, chargedVmId: "2071799", record });
+    expect(record).not.toHaveBeenCalled();
+  });
+
+  it("records a numeric charged vm that was never stored", async () => {
+    const record = vi.fn().mockResolvedValue(undefined);
+    await recordUnrecordedCharge({ alreadyRecorded: false, chargedVmId: "2071799", record });
+    expect(record).toHaveBeenCalledWith(2071799);
+  });
+
+  it("skips a missing or non-numeric charged id", async () => {
+    const record = vi.fn();
+    await recordUnrecordedCharge({ alreadyRecorded: false, chargedVmId: null, record });
+    await recordUnrecordedCharge({ alreadyRecorded: false, chargedVmId: "vm-x", record });
+    expect(record).not.toHaveBeenCalled();
   });
 });
 

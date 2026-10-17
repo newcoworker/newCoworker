@@ -50,6 +50,36 @@ export async function bootstrapUnlessStackPresent(deps: {
   return "bootstrapped";
 }
 
+/**
+ * Hostinger runs an attached post-install script on its own runner, which
+ * `cloud-init status --wait` cannot see. Wait for that runner before the
+ * SSH bootstrap, or the two copies of bootstrap.sh race. Skip the wait
+ * when no script was attached.
+ */
+export async function bootstrapAfterPostInstall(args: {
+  wait: boolean;
+  waitForQuiescence: () => Promise<unknown>;
+  bootstrap: () => Promise<void>;
+}): Promise<void> {
+  if (args.wait) await args.waitForQuiescence();
+  await args.bootstrap();
+}
+
+/**
+ * Record a charged VM that never reached the inventory write. A bootstrap
+ * failure after that write must not record again: the second upsert stores
+ * a null billing subscription id and erases the one just saved.
+ */
+export async function recordUnrecordedCharge(args: {
+  alreadyRecorded: boolean;
+  chargedVmId: string | null;
+  record: (vmId: number) => Promise<void>;
+}): Promise<void> {
+  if (args.alreadyRecorded) return;
+  if (!args.chargedVmId || !/^\d+$/.test(args.chargedVmId)) return;
+  await args.record(Number(args.chargedVmId));
+}
+
 export async function redeployFailoverVm<T>(args: {
   vmId: string;
   homeVmId: string;
