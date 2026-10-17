@@ -25,11 +25,14 @@ describe("host persistence across reboot", () => {
     const zramBlock = persist.slice(persist.indexOf("write_zram=false"), persist.indexOf("cat > /etc/systemd/system/zram-setup.service"));
     expect(zramBlock).not.toContain("grep -qx");
     expect(zramBlock).toContain("systemctl disable --now zram-config.service || true");
+    expect(zramBlock).toContain("systemctl mask --now zram-config.service || true");
     expect(zramBlock).toContain("apt-get purge -y zram-config || true");
+    expect(zramBlock).toContain("echo zram > /etc/modules-load.d/ncw-zram.conf");
     const unitStart = persist.indexOf("[Unit]");
     const unit = persist.slice(unitStart, persist.indexOf("ZRAM_EOF", unitStart));
     expect(unit).toContain("WantedBy=swap.target");
     expect(unit).toContain("Before=swap.target");
+    expect(unit).toContain("Conflicts=zram-config.service");
     expect(unit).not.toContain("After=multi-user.target");
     expect(unit).not.toContain("WantedBy=multi-user.target");
     expect(persist).toContain("d /run/sshd 0755 root root -");
@@ -51,7 +54,13 @@ describe("host persistence across reboot", () => {
     expect(exec).toContain("disksize");
     expect(exec).toContain("mkswap /dev/zram0");
     expect(exec).toContain("swapon -p 100 /dev/zram0");
+    expect(exec).toContain("swapoff /dev/zram0");
+    expect(exec).toContain('while [ "$i" -lt 3 ]');
     expect(persist).toContain("systemctl reset-failed zram-setup.service zram-config.service || true");
+    const resetAt = persist.indexOf("systemctl reset-failed zram-setup.service");
+    const startAt = persist.indexOf("systemctl start zram-setup.service");
+    expect(resetAt).toBeGreaterThan(-1);
+    expect(startAt).toBeGreaterThan(resetAt);
   });
 
   it("creates /run/sshd and keeps the sshd -T error instead of hiding it", () => {
