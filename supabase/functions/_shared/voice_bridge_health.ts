@@ -237,6 +237,14 @@ export async function attachVmPowerToStaleBridges(args: {
 /** Rows named per section before the body starts counting instead. */
 const EMAIL_MAX_ROWS = 10;
 
+/**
+ * Box read budget for the counts in the mail. The residency default is 10s,
+ * and a stale bridge is often a box that will not answer. The mail already
+ * says the count is unknown when the read fails, so a short abort keeps the
+ * page from waiting out a dead tunnel.
+ */
+export const ACTIVITY_BOX_TIMEOUT_MS = 2_000;
+
 /** Production admin page. The apex 308s to www, so the mail uses www. */
 const ADMIN_BUSINESS_URL_PREFIX = "https://www.newcoworker.com/admin/"; // pragma: allowlist secret
 
@@ -1119,6 +1127,30 @@ export async function countBoxRows(
  * central for every mode. An unrecognized mode hides the moved counts
  * rather than publishing a central number that a vps purge already deleted.
  */
+/**
+ * Fill activity on the bridges the mail will print, and leave the rest alone.
+ *
+ * The body names EMAIL_MAX_ROWS and then says "and N more". Counting the
+ * rest would wait on boxes that are already the reason for the page. The
+ * shown loads run together, so one dead box costs one timeout, not one per
+ * tenant.
+ */
+export async function withShownBridgeActivity(
+  bridges: StaleBridge[],
+  load: (
+    bridge: StaleBridge & { bridge_last_heartbeat_at: string }
+  ) => Promise<NonNullable<StaleBridge["activity"]>>
+): Promise<StaleBridge[]> {
+  const shown = await Promise.all(
+    bridges.slice(0, EMAIL_MAX_ROWS).map(async (bridge) => {
+      const since = bridge.bridge_last_heartbeat_at;
+      if (!since) return { ...bridge, activity: null };
+      return { ...bridge, activity: await load({ ...bridge, bridge_last_heartbeat_at: since }) };
+    })
+  );
+  return [...shown, ...bridges.slice(EMAIL_MAX_ROWS)];
+}
+
 export async function loadBridgeActivityCounts(args: {
   businessId: string;
   sinceIso: string;

@@ -4,6 +4,7 @@ import { describe, it, expect, vi, type Mock } from "vitest";
 import {
   DEFAULT_BRIDGE_STALE_SECONDS,
   DEFAULT_SETTLEMENT_STUCK_SECONDS,
+  ACTIVITY_BOX_TIMEOUT_MS,
   applyVmState,
   computeStaleBridges,
   computeStuckSettlements,
@@ -22,6 +23,7 @@ import {
   planVoiceHealthEmails,
   postWebhook,
   recoveredTelemetry,
+  withShownBridgeActivity,
   withStaleAlertContext,
   withStuckAlertContext,
   type AlertPayload,
@@ -1570,6 +1572,38 @@ describe("alert context stamps", () => {
   });
 });
 
+describe("withShownBridgeActivity", () => {
+  it("counts only the bridges the mail will print, and loads them together", async () => {
+    expect(ACTIVITY_BOX_TIMEOUT_MS).toBeLessThan(10_000);
+    const bridges: StaleBridge[] = Array.from({ length: 11 }, (_, i) => ({
+      business_id: `biz-${i}`,
+      bridge_last_heartbeat_at: i === 1 ? null : H1,
+      age_seconds: i === 1 ? -1 : 600
+    }));
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const seen: string[] = [];
+    const out = await withShownBridgeActivity(bridges, async (bridge) => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      seen.push(bridge.business_id);
+      await Promise.resolve();
+      inFlight -= 1;
+      return { calls: 1, reservations: 0, missed_call_texts: 0 };
+    });
+    expect(seen.sort()).toEqual(["biz-0", "biz-2", "biz-3", "biz-4", "biz-5", "biz-6", "biz-7", "biz-8", "biz-9"]);
+    expect(maxInFlight).toBe(9);
+    expect(out[1].activity).toBeNull();
+    expect(out[0].activity).toEqual({ calls: 1, reservations: 0, missed_call_texts: 0 });
+    expect(out[10].activity).toBeUndefined();
+    expect(out).toHaveLength(11);
+    const none = await withShownBridgeActivity([], async () => {
+      throw new Error("no bridge to count");
+    });
+    expect(none).toEqual([]);
+  });
+});
+
 describe("voice health cron stays on the auto-recovery path", () => {
   const handler = readFileSync(
     join(__dirname, "../supabase/functions/voice-bridge-health-alerts/index.ts"),
@@ -1583,6 +1617,9 @@ describe("voice health cron stays on the auto-recovery path", () => {
     expect(staleLog).toBeGreaterThan(recover);
     expect(handler).toContain("planVoiceHealthEmails");
     expect(handler).toContain("loadBridgeActivityCounts");
+    expect(handler).toContain("withShownBridgeActivity");
+    expect(handler).toContain("timeoutMs: ACTIVITY_BOX_TIMEOUT_MS");
+    expect(handler).not.toContain("for (const bridge of mail.stale)");
     expect(handler).toContain("forward_to_e164");
     expect(handler).not.toContain("Voice bridge health:");
     expect(handler).not.toContain("voice_bridge_health_email_sent");

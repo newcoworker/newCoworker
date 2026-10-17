@@ -35,6 +35,7 @@ import {
   sendAdminAlertEmail
 } from "../_shared/admin_alert_email.ts";
 import {
+  ACTIVITY_BOX_TIMEOUT_MS,
   DEFAULT_BRIDGE_STALE_SECONDS,
   DEFAULT_SETTLEMENT_STUCK_SECONDS,
   applyVmState,
@@ -56,6 +57,7 @@ import {
   planVoiceHealthEmails,
   postWebhook,
   recoveredTelemetry,
+  withShownBridgeActivity,
   withStaleAlertContext,
   withStuckAlertContext,
   type AlertPayload,
@@ -472,24 +474,19 @@ serve(async (req: Request) => {
       let anySent = false;
       for (const mail of planned) {
         if (mail.kind === "outage") {
-          const staleWithActivity: StaleBridge[] = [];
-          for (const bridge of mail.stale) {
-            if (!bridge.bridge_last_heartbeat_at) {
-              staleWithActivity.push({ ...bridge, activity: null });
-              continue;
-            }
+          const staleWithActivity = await withShownBridgeActivity(mail.stale, (bridge) => {
             const label = labelByBusiness.get(bridge.business_id);
-            const activity = await loadBridgeActivityCounts({
+            return loadBridgeActivityCounts({
               businessId: bridge.business_id,
               sinceIso: bridge.bridge_last_heartbeat_at,
               // A missing label is not "supabase". A vps tenant's central
               // call count is empty after the purge, so leave it unknown.
               residencyMode: label ? label.residency_mode : "missing",
               countCentral: (query) => countCentralRows(supabase, query),
-              countBox: (query) => countBoxRows(supabase, query, {})
+              countBox: (query) =>
+                countBoxRows(supabase, query, { timeoutMs: ACTIVITY_BOX_TIMEOUT_MS })
             });
-            staleWithActivity.push({ ...bridge, activity });
-          }
+          });
           const outagePayload: AlertPayload = {
             ...alert,
             stale_bridges: staleWithActivity,
