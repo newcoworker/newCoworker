@@ -763,7 +763,8 @@ describe("readable voice health email", () => {
       recovered_heartbeat_at: "2026-10-16T12:18:00.000Z",
       downtime_seconds: 840,
       downtime_from: "heartbeat" as const,
-      opened_at: "2026-10-16T12:09:00.000Z"
+      opened_at: "2026-10-16T12:09:00.000Z",
+      also_close: []
     };
     expect(formatRecoverySubject([one])).toBe("BA Fitness voice bridge recovered after 14 min");
     const body = formatRecoveryEmail([one], "2026-10-16T12:18:00.000Z");
