@@ -68,6 +68,10 @@ import {
   buildOpsPaymentFailedEmail,
   type OpsPaymentFailedInput
 } from "@/lib/email/templates/ops-payment-failed";
+import {
+  buildOpsAdminOpsStallEmail,
+  type OpsAdminOpsStallInput
+} from "@/lib/email/templates/ops-admin-ops-stall";
 
 /**
  * Prefix ops subjects for ENTERPRISE tenants so SLA-bound incidents jump
@@ -613,6 +617,43 @@ export async function sendOpsPaymentFailedEmail(
   } catch (err) {
     logger.warn("ops payment-failed email failed", {
       businessId: input.businessId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    return false;
+  }
+}
+
+/**
+ * Fire-and-forget "admin ops job re-kicked too many times" alert. Never
+ * throws. The stall sweep owns dedupe via stall_alerted_at.
+ */
+export async function sendOpsAdminOpsStallEmail(
+  input: Omit<OpsAdminOpsStallInput, "siteUrl">
+): Promise<boolean> {
+  try {
+    const apiKey = process.env.RESEND_API_KEY;
+    if (!apiKey) {
+      logger.warn("ops admin-ops stall email skipped: RESEND_API_KEY missing", {
+        jobId: input.jobId
+      });
+      return false;
+    }
+    const siteUrl = (process.env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000").replace(/\/$/, ""); // pragma: allowlist secret
+    const toEmail = opsNotificationEmail();
+    const built = buildOpsAdminOpsStallEmail({ ...input, siteUrl });
+    const subject = input.businessId
+      ? await tagOpsSubjectForTier(built.subject, input.businessId)
+      : built.subject;
+    await sendOwnerEmail(apiKey, toEmail, subject, { text: built.text, html: built.html });
+    logger.info("ops admin-ops stall email sent", {
+      jobId: input.jobId,
+      stallKicks: input.stallKicks,
+      toEmail
+    });
+    return true;
+  } catch (err) {
+    logger.warn("ops admin-ops stall email failed", {
+      jobId: input.jobId,
       error: err instanceof Error ? err.message : String(err)
     });
     return false;

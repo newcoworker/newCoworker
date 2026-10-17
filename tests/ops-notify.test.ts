@@ -38,7 +38,8 @@ import {
   sendOpsCronSweepHealthEmail,
   sendOpsIntakeCompletedEmail,
   sendOpsSubscriptionCanceledEmail,
-  sendOpsPaymentFailedEmail
+  sendOpsPaymentFailedEmail,
+  sendOpsAdminOpsStallEmail
 } from "@/lib/email/ops-notify";
 import { getBusiness } from "@/lib/db/businesses";
 
@@ -1219,6 +1220,80 @@ describe("sendOpsPaymentFailedEmail", () => {
     await expect(sendOpsPaymentFailedEmail(failedInput)).resolves.toBe(false);
     expect(loggerWarnMock).toHaveBeenCalledWith(
       "ops payment-failed email failed",
+      expect.objectContaining({ error: "smtp string failure" })
+    );
+  });
+});
+
+describe("sendOpsAdminOpsStallEmail", () => {
+  const stallInput = {
+    jobId: "784a7af5-0000-4000-8000-000000000001",
+    kind: "redeploy_deploy_client",
+    stepIndex: 4,
+    stepTotal: 6,
+    stallKicks: 4,
+    businessId: "biz-1" as string | null
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    process.env.RESEND_API_KEY = "resend_test";
+    process.env.NEXT_PUBLIC_APP_URL = "https://www.example.com";
+    delete process.env.OPS_NOTIFICATION_EMAIL;
+    sendOwnerEmailMock.mockResolvedValue(undefined);
+    vi.mocked(getBusiness).mockResolvedValue({ tier: "starter" } as never);
+  });
+
+  it("sends the stall alert for a tenant job", async () => {
+    await expect(sendOpsAdminOpsStallEmail(stallInput)).resolves.toBe(true);
+    expect(sendOwnerEmailMock).toHaveBeenCalledWith(
+      "resend_test",
+      "team@newcoworker.com", // pragma: allowlist secret
+      expect.stringContaining("re-kicked 4 times"),
+      expect.objectContaining({
+        text: expect.stringContaining("Step: 4/6")
+      })
+    );
+    expect(loggerInfoMock).toHaveBeenCalledWith(
+      "ops admin-ops stall email sent",
+      expect.objectContaining({ jobId: stallInput.jobId, stallKicks: 4 })
+    );
+  });
+
+  it("does not look up a tier for a fleet job", async () => {
+    await expect(sendOpsAdminOpsStallEmail({ ...stallInput, businessId: null })).resolves.toBe(true);
+    expect(getBusiness).not.toHaveBeenCalled();
+    expect(sendOwnerEmailMock.mock.calls[0][3].text).toContain("Scope: fleet");
+  });
+
+  it("returns false when RESEND_API_KEY is missing", async () => {
+    delete process.env.RESEND_API_KEY;
+    await expect(sendOpsAdminOpsStallEmail(stallInput)).resolves.toBe(false);
+    expect(sendOwnerEmailMock).not.toHaveBeenCalled();
+    expect(loggerWarnMock).toHaveBeenCalledWith(
+      "ops admin-ops stall email skipped: RESEND_API_KEY missing",
+      expect.objectContaining({ jobId: stallInput.jobId })
+    );
+  });
+
+  it("still sends when NEXT_PUBLIC_APP_URL is unset", async () => {
+    delete process.env.NEXT_PUBLIC_APP_URL;
+    await expect(sendOpsAdminOpsStallEmail(stallInput)).resolves.toBe(true);
+    expect(sendOwnerEmailMock).toHaveBeenCalled();
+  });
+
+  it("returns false when send throws (Error and non-Error)", async () => {
+    sendOwnerEmailMock.mockRejectedValueOnce(new Error("smtp down"));
+    await expect(sendOpsAdminOpsStallEmail(stallInput)).resolves.toBe(false);
+    expect(loggerWarnMock).toHaveBeenCalledWith(
+      "ops admin-ops stall email failed",
+      expect.objectContaining({ error: "smtp down" })
+    );
+
+    sendOwnerEmailMock.mockRejectedValueOnce("smtp string failure");
+    await expect(sendOpsAdminOpsStallEmail(stallInput)).resolves.toBe(false);
+    expect(loggerWarnMock).toHaveBeenCalledWith(
+      "ops admin-ops stall email failed",
       expect.objectContaining({ error: "smtp string failure" })
     );
   });
