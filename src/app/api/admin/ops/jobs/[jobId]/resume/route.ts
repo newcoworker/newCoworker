@@ -21,7 +21,7 @@ export async function POST(_request: Request, ctx: { params: Promise<{ jobId: st
     const { jobId } = paramsSchema.parse(await ctx.params);
     const job = await getAdminOpsJob(jobId);
     if (!job) return errorResponse("NOT_FOUND", "Job not found");
-    if (job.status !== "queued" && job.status !== "running") {
+    if (job.status !== "queued" && job.status !== "running" && job.status !== "pending") {
       return errorResponse("CONFLICT", "That job has already finished");
     }
     if (job.lease_until && Date.parse(job.lease_until) > Date.now()) {

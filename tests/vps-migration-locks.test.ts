@@ -5,7 +5,12 @@ vi.mock("@/lib/supabase/server", () => ({
   createSupabaseServiceClient: vi.fn(async () => defaultClientSpy())
 }));
 
-import { tryClaimVpsMigration, releaseVpsMigrationLock, hasActiveVpsMigrationLock } from "@/lib/db/vps-migration-locks";
+import {
+  tryClaimVpsMigration,
+  releaseVpsMigrationLock,
+  renewVpsMigrationLock,
+  hasActiveVpsMigrationLock
+} from "@/lib/db/vps-migration-locks";
 
 const BIZ_ID = "11111111-1111-4111-8111-111111111111";
 
@@ -84,6 +89,33 @@ describe("vps-migration-locks", () => {
       await expect(hasActiveVpsMigrationLock(BIZ_ID)).rejects.toThrow(
         "hasActiveVpsMigrationLock: read failed"
       );
+    });
+  });
+
+  describe("renewVpsMigrationLock", () => {
+    it("extends a lease this caller already holds", async () => {
+      const db = makeDb({ data: true });
+      defaultClientSpy.mockReturnValue(db);
+      await expect(renewVpsMigrationLock(BIZ_ID, "admin@example.com")).resolves.toBe(true);
+      expect(db.rpc).toHaveBeenCalledWith("renew_vps_migration_lock", {
+        p_business_id: BIZ_ID,
+        p_requested_by: "admin@example.com"
+      });
+    });
+
+    it("returns false when the lease belongs to someone else or has expired", async () => {
+      defaultClientSpy.mockReturnValue(makeDb({ data: false }));
+      await expect(renewVpsMigrationLock(BIZ_ID, "admin@example.com")).resolves.toBe(false);
+    });
+
+    it("throws on RPC error and can use an injected client", async () => {
+      defaultClientSpy.mockReturnValue(makeDb({ error: { message: "db down" } }));
+      await expect(renewVpsMigrationLock(BIZ_ID, "admin@example.com")).rejects.toThrow(
+        "renewVpsMigrationLock: db down"
+      );
+      const db = makeDb({ data: true });
+      await expect(renewVpsMigrationLock(BIZ_ID, "admin@example.com", db as never)).resolves.toBe(true);
+      expect(defaultClientSpy).toHaveBeenCalledTimes(1);
     });
   });
 

@@ -16,6 +16,7 @@ vi.mock("@/lib/admin/ops-jobs", async (importOriginal) => {
     ...actual,
     insertAdminOpsJob: vi.fn(),
     listAdminOpsJobs: vi.fn(),
+    listOpenSwapJobs: vi.fn(async () => []),
     getAdminOpsJob: vi.fn(),
     cancelAdminOpsJob: vi.fn()
   };
@@ -35,6 +36,7 @@ import {
   getAdminOpsJob,
   insertAdminOpsJob,
   listAdminOpsJobs,
+  listOpenSwapJobs,
   type OpsJobRow
 } from "@/lib/admin/ops-jobs";
 
@@ -263,6 +265,90 @@ describe("job read, cancel, and resume", () => {
     const body = await resumed.json();
     expect(body.data.workerStarted).toBe(false);
     expect(body.data.workerNote).toMatch(/500/);
+  });
+
+  it("queues a confirmed swap and refuses a second one while one is open", async () => {
+    const other = "6cc2d7ba-a007-49d4-93a4-586967e147f1";
+    vi.mocked(listOpenSwapJobs).mockResolvedValueOnce([
+      row({
+        kind: "swap_vps",
+        status: "pending",
+        params: { otherBusinessId: other }
+      })
+    ]);
+    const conflict = await createJob(
+      new Request("http://localhost/api/admin/ops/jobs", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          kind: "swap_vps",
+          scope: "tenant",
+          businessId: BIZ,
+          otherBusinessId: other,
+          confirm: true,
+          swapAck: other,
+          dryRun: false
+        })
+      })
+    );
+    expect(conflict.status).toBe(409);
+    expect(insertAdminOpsJob).not.toHaveBeenCalled();
+
+    const dry = await createJob(
+      new Request("http://localhost/api/admin/ops/jobs", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          kind: "swap_vps",
+          scope: "tenant",
+          businessId: BIZ,
+          otherBusinessId: other,
+          dryRun: true
+        })
+      })
+    );
+    expect(dry.status).toBe(202);
+    expect(listOpenSwapJobs).toHaveBeenCalledTimes(1);
+    expect(insertAdminOpsJob).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "swap_vps", dryRun: true, stepTotal: 1 })
+    );
+
+    vi.mocked(insertAdminOpsJob).mockClear();
+    const live = await createJob(
+      new Request("http://localhost/api/admin/ops/jobs", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          kind: "swap_vps",
+          scope: "tenant",
+          businessId: BIZ,
+          otherBusinessId: other,
+          confirm: true,
+          swapAck: other,
+          dryRun: false
+        })
+      })
+    );
+    expect(live.status).toBe(202);
+    expect(insertAdminOpsJob).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: "swap_vps",
+        stepTotal: 3,
+        params: { otherBusinessId: other }
+      })
+    );
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        payload: expect.objectContaining({ otherBusinessId: other })
+      })
+    );
+  });
+
+  it("resumes a swap that is waiting on an unreachable VM", async () => {
+    vi.mocked(getAdminOpsJob).mockResolvedValueOnce(row({ kind: "swap_vps", status: "pending" }));
+    const res = await resumeJob(new Request("http://localhost", { method: "POST" }), ctx());
+    expect(res.status).toBe(200);
+    expect(kickAdminOpsWorker).toHaveBeenCalled();
   });
 
   it("refuses to resume a step whose lease is still held", async () => {

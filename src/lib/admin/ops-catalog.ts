@@ -6,6 +6,9 @@
  * asks. Everything that changes a box requires `confirm: true`, and a fleet
  * run also requires the operator to type FLEET. vps-exec adds a third check:
  * the command must be typed twice, because it is an arbitrary root shell.
+ * A VPS swap is tenant-only: the operator types the other tenant's business
+ * id, then types it again. The swap keeps both VMs running and leaves
+ * renewal as it is.
  */
 
 import { isVpsSize } from "@/lib/vps/size";
@@ -16,7 +19,8 @@ const OPS_KINDS = [
   "migrate_vps_size",
   "vps_posture_check",
   "box_verify",
-  "redeploy_deploy_client"
+  "redeploy_deploy_client",
+  "swap_vps"
 ] as const;
 
 export type OpsKind = (typeof OPS_KINDS)[number];
@@ -40,7 +44,8 @@ function opsKindSupportsDryRun(kind: OpsKind): boolean {
   return (
     kind === "update_chat_worker" ||
     kind === "migrate_vps_size" ||
-    kind === "redeploy_deploy_client"
+    kind === "redeploy_deploy_client" ||
+    kind === "swap_vps"
   );
 }
 
@@ -68,6 +73,7 @@ export function opsStepTotal(kind: OpsKind, dryRun: boolean, targetCount: number
   if (targetCount < 0) return 0;
   if (kind === "vps_posture_check") return 1;
   if (kind === "redeploy_deploy_client" && dryRun) return 1;
+  if (kind === "swap_vps") return dryRun ? 1 : 3;
   return targetCount;
 }
 
@@ -175,12 +181,33 @@ export function assessOpsRequest(body: unknown): OpsAssessment {
     params.ref = "bundle";
   }
 
+  if (kind === "swap_vps") {
+    if (scope !== "tenant") {
+      return { ok: false, message: "Swap is between two tenants. Open one tenant's admin page." };
+    }
+    const other =
+      typeof record.otherBusinessId === "string" ? record.otherBusinessId.trim().toLowerCase() : "";
+    if (!UUID_RE.test(other)) {
+      return { ok: false, message: "The other tenant needs a business id" };
+    }
+    if (other === businessId!.toLowerCase()) {
+      return { ok: false, message: "Pick a different tenant" };
+    }
+    params.otherBusinessId = other;
+  }
+
   const destructive = !opsKindIsReadOnly(kind) && !dryRun;
   if (destructive && record.confirm !== true) {
     return { ok: false, message: "Confirmation required" };
   }
   if (destructive && scope === "fleet" && record.fleetAck !== FLEET_ACK) {
     return { ok: false, message: `Type ${FLEET_ACK} to confirm a fleet run` };
+  }
+  if (destructive && kind === "swap_vps") {
+    const ack = typeof record.swapAck === "string" ? record.swapAck.trim().toLowerCase() : "";
+    if (ack !== params.otherBusinessId) {
+      return { ok: false, message: "Type the other tenant's business id to confirm the swap" };
+    }
   }
 
   return { ok: true, kind, scope, businessId, dryRun, destructive, params };
@@ -193,6 +220,7 @@ export function publicOpsParams(kind: OpsKind, params: Record<string, unknown>):
   }
   if (kind === "migrate_vps_size") return { size: params.size ?? "" };
   if (kind === "redeploy_deploy_client") return { ref: "bundle" };
+  if (kind === "swap_vps") return { otherBusinessId: params.otherBusinessId ?? "" };
   return {};
 }
 
@@ -236,6 +264,7 @@ export function opsAuditEvent(input: OpsAuditInput): {
     };
   }
   if (input.kind === "migrate_vps_size") payload.size = input.params.size ?? "";
+  if (input.kind === "swap_vps") payload.otherBusinessId = input.params.otherBusinessId ?? "";
   return {
     businessId: input.businessId,
     source: "admin-ops",

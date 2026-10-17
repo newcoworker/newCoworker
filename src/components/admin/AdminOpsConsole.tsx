@@ -33,6 +33,16 @@ type PublicJob = {
 
 const SIZES = ["kvm1", "kvm2", "kvm4", "kvm8"] as const;
 
+function jobIsOpen(status: string): boolean {
+  return status === "queued" || status === "running" || status === "pending";
+}
+
+function jobTouchesTenant(job: PublicJob, businessId: string): boolean {
+  if (job.scope === "fleet" || job.businessId === businessId) return true;
+  const other = job.params.otherBusinessId;
+  return typeof other === "string" && other.toLowerCase() === businessId.toLowerCase();
+}
+
 async function readJson(res: Response): Promise<{ ok: boolean; data?: { job?: PublicJob; jobs?: PublicJob[]; workerNote?: string | null }; error?: { message?: string } }> {
   return res.json();
 }
@@ -56,6 +66,8 @@ export function AdminOpsConsole({
   const [commandEcho, setCommandEcho] = useState("");
   const [timeoutSec, setTimeoutSec] = useState(120);
   const [fleetAck, setFleetAck] = useState("");
+  const [otherBusinessId, setOtherBusinessId] = useState("");
+  const [swapAck, setSwapAck] = useState("");
   const [pendingKind, setPendingKind] = useState<string | null>(null);
 
   const active = jobs.find((job) => job.id === activeId) ?? null;
@@ -68,7 +80,7 @@ export function AdminOpsConsole({
     const rows = json.data?.jobs ?? [];
     const mine =
       scope === "tenant" && businessId
-        ? rows.filter((job) => job.scope === "fleet" || job.businessId === businessId)
+        ? rows.filter((job) => jobTouchesTenant(job, businessId))
         : rows.filter((job) => job.scope === "fleet");
     setJobs(mine);
   }
@@ -84,7 +96,7 @@ export function AdminOpsConsole({
   }, [scope, businessId]);
 
   useEffect(() => {
-    if (!active || (active.status !== "queued" && active.status !== "running")) return;
+    if (!active || !jobIsOpen(active.status)) return;
     const timer = setInterval(() => {
       fetch(`/api/admin/ops/jobs/${active.id}`)
         .then((res) => res.json())
@@ -116,6 +128,10 @@ export function AdminOpsConsole({
         payload.timeoutSec = timeoutSec;
       }
       if (scope === "fleet") payload.fleetAck = fleetAck;
+      if (kind === "swap_vps") {
+        payload.otherBusinessId = otherBusinessId;
+        payload.swapAck = swapAck;
+      }
       const res = await fetch("/api/admin/ops/jobs", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -130,6 +146,7 @@ export function AdminOpsConsole({
       setPendingKind(null);
       setCommandEcho("");
       setFleetAck("");
+      setSwapAck("");
       if (json.data?.workerNote) setError(json.data.workerNote);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not start the job");
@@ -189,7 +206,7 @@ export function AdminOpsConsole({
       </p>
       <label className="flex items-center gap-2 text-xs">
         <input type="checkbox" checked={dryRun} onChange={(event) => setDryRun(event.target.checked)} />
-        Dry-run when the action supports one (chat-worker update, full redeploy, hardware move)
+        Dry-run when the action supports one (chat-worker update, full redeploy, hardware move, VPS swap)
       </label>
       <div className="flex flex-wrap gap-2">
         <Button size="sm" variant="secondary" onClick={() => ask("update_chat_worker")} loading={busy}>
@@ -221,6 +238,25 @@ export function AdminOpsConsole({
           Move hardware
         </Button>
       </div>
+      {scope === "tenant" && (
+        <div className="space-y-2">
+          <p className="text-xs text-parchment/70">
+            Swap {who} onto another tenant&apos;s VM, and that tenant onto this VM. A box that
+            answers is backed up first. A box that does not answer keeps that tenant&apos;s latest
+            stored backup and is installed when it answers. Both VMs keep running. Renewal stays
+            as it is.
+          </p>
+          <input
+            className="w-full rounded-md bg-deep-ink/80 border border-parchment/20 text-parchment text-sm px-2 py-1.5 font-mono"
+            placeholder="other tenant business id"
+            value={otherBusinessId}
+            onChange={(event) => setOtherBusinessId(event.target.value)}
+          />
+          <Button size="sm" variant="danger" onClick={() => ask("swap_vps")} loading={busy}>
+            Swap VPS with another tenant
+          </Button>
+        </div>
+      )}
       <div className="space-y-2">
         <p className="text-xs text-spark-orange">
           Root shell on {who}. This is the extra confirm: type the command twice
@@ -255,10 +291,27 @@ export function AdminOpsConsole({
       </div>
       {pendingKind && (
         <div className="space-y-2 rounded-md border border-spark-orange/40 p-3">
-          <p className="text-xs text-spark-orange">
-            {pendingKind} on {who}
-            {dryRun && pendingKind !== "vps_exec" ? " (dry-run)" : ""}. This changes live boxes.
-          </p>
+          {pendingKind === "swap_vps" ? (
+            <p className="text-xs text-spark-orange">
+              Swap {who} with {otherBusinessId || "the other tenant"}. A box that answers is backed
+              up first. A box that does not answer is restored from its latest stored backup when
+              it answers. Both VMs keep running. Renewal stays as it is. Type the other tenant&apos;s
+              business id to confirm.
+            </p>
+          ) : (
+            <p className="text-xs text-spark-orange">
+              {pendingKind} on {who}
+              {dryRun && pendingKind !== "vps_exec" ? " (dry-run)" : ""}. This changes live boxes.
+            </p>
+          )}
+          {pendingKind === "swap_vps" && (
+            <input
+              className="w-full rounded-md bg-deep-ink/80 border border-parchment/20 text-parchment text-sm px-2 py-1.5 font-mono"
+              placeholder="type the other tenant business id"
+              value={swapAck}
+              onChange={(event) => setSwapAck(event.target.value)}
+            />
+          )}
           {scope === "fleet" && (
             <input
               className="rounded-md bg-deep-ink/80 border border-parchment/20 text-parchment text-sm px-2 py-1.5 font-mono"
@@ -295,7 +348,7 @@ export function AdminOpsConsole({
       {active && (
         <div className="space-y-2">
           <div className="flex gap-2">
-            {(active.status === "queued" || active.status === "running") && (
+            {jobIsOpen(active.status) && (
               <>
                 <Button size="sm" variant="secondary" onClick={() => resume(active.id)} loading={busy}>
                   Resume
