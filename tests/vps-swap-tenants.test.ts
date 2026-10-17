@@ -157,6 +157,7 @@ function world() {
   ]);
   const calls: string[] = [];
   const logs: string[] = [];
+  const heldLocks = new Set<string>();
   const deps: SwapEngineDeps = {
     now: () => NOW,
     log: (line) => logs.push(line),
@@ -214,9 +215,22 @@ function world() {
     },
     reconnectTelnyx: async (input) => {
       calls.push(`telnyx:${input.businessId}:${input.voiceHostname}`);
+    },
+    renewLock: async (id) => {
+      calls.push(`renew:${id}`);
+      return heldLocks.has(id);
+    },
+    claimLock: async (id) => {
+      calls.push(`claim:${id}`);
+      heldLocks.add(id);
+      return true;
+    },
+    releaseLock: async (id) => {
+      calls.push(`release:${id}`);
+      heldLocks.delete(id);
     }
   };
-  return { businesses, inventory, keys, probes, stored, calls, logs, deps };
+  return { businesses, inventory, keys, probes, stored, calls, logs, deps, heldLocks };
 }
 
 describe("swap checkpoint", () => {
@@ -538,7 +552,7 @@ describe("runSwapPhase", () => {
     box.calls.length = 0;
     expect(await runSwapPhase(row, box.deps)).toBe("next");
     expect(box.logs.at(-1)).toBe("backup already recorded");
-    expect(box.calls).toEqual([]);
+    expect(box.calls).toEqual([`renew:${KYP}`, `renew:${SCAR}`]);
     row.step_index = 1;
     const checkpoint = saved(row.params);
     if (!checkpoint) throw new Error("checkpoint");
@@ -650,6 +664,10 @@ describe("runSwapPhase", () => {
     });
     expect(await runSwapPhase(row, box.deps)).toBe("next");
     expect(row.results[0]).toMatchObject({ ok: true, detail: "swapped" });
+    expect(box.calls.filter((call) => call.startsWith("release:"))).toEqual([
+      `release:${KYP}`,
+      `release:${SCAR}`
+    ]);
     const missing = job({ step_index: 1, params: { otherBusinessId: SCAR } });
     expect(await runSwapPhase(missing, box.deps)).toBe("next");
     expect(missing.results[0]?.detail).toMatch(/backup checkpoint missing/);
@@ -696,6 +714,101 @@ describe("runSwapPhase", () => {
     unnamed.business_id = null;
     expect(await runSwapPhase(unnamed, box.deps)).toBe("next");
     expect(unnamed.results[0]).toEqual({ businessId: "", ok: true, detail: "swapped" });
+  });
+
+  it("holds the migration lease and will not start over a hardware move", async () => {
+    const box = world();
+    const row = job();
+    expect(await runSwapPhase(row, box.deps)).toBe("next");
+    expect(box.calls.filter((call) => call.startsWith("claim:"))).toEqual([`claim:${KYP}`, `claim:${SCAR}`]);
+    expect(box.calls.some((call) => call.startsWith("release:"))).toBe(false);
+
+    const busy = world();
+    busy.deps.claimLock = async (id) => {
+      busy.calls.push(`claim:${id}`);
+      return id === KYP;
+    };
+    const blocked = job();
+    expect(await runSwapPhase(blocked, busy.deps)).toBe("next");
+    expect(blocked.results[0]?.detail).toMatch(/hardware migration/);
+    expect(busy.calls.some((call) => call.startsWith("backup:"))).toBe(false);
+    expect(busy.calls.filter((call) => call.startsWith("release:"))).toEqual([`release:${KYP}`]);
+
+    const mid = world();
+    const midRow = job();
+    await runSwapPhase(midRow, mid.deps);
+    mid.deps.renewLock = async () => false;
+    mid.deps.claimLock = async () => false;
+    midRow.step_index = 1;
+    expect(await runSwapPhase(midRow, mid.deps)).toBe("wait");
+    expect(mid.logs.at(-1)).toMatch(/held by a hardware migration/);
+    expect(mid.calls.some((call) => call.startsWith("pointer:"))).toBe(false);
+
+    const shaken = world();
+    const shakenRow = job();
+    await runSwapPhase(shakenRow, shaken.deps);
+    shaken.deps.renewLock = async () => {
+      throw new Error("renew down");
+    };
+    shakenRow.step_index = 1;
+    expect(await runSwapPhase(shakenRow, shaken.deps)).toBe("wait");
+    expect(shaken.logs.at(-1)).toMatch(/could not be renewed: renew down/);
+
+    const claimDown = world();
+    const claimRow = job();
+    await runSwapPhase(claimRow, claimDown.deps);
+    claimDown.deps.renewLock = async () => false;
+    claimDown.deps.claimLock = async () => {
+      throw new Error("claim down");
+    };
+    claimRow.step_index = 1;
+    expect(await runSwapPhase(claimRow, claimDown.deps)).toBe("wait");
+    expect(claimDown.logs.at(-1)).toMatch(/could not be claimed: claim down/);
+
+    const freshDown = world();
+    freshDown.deps.renewLock = async () => {
+      throw new Error("renew down");
+    };
+    await expect(runSwapPhase(job(), freshDown.deps)).rejects.toThrow(/renew down/);
+    expect(freshDown.calls.some((call) => call.startsWith("release:"))).toBe(false);
+
+    const half = world();
+    half.deps.claimLock = async (id) => {
+      half.calls.push(`claim:${id}`);
+      if (id === SCAR) throw new Error("lock db");
+      return true;
+    };
+    await expect(runSwapPhase(job(), half.deps)).rejects.toThrow(/lock db/);
+    expect(half.calls.filter((call) => call.startsWith("release:"))).toEqual([`release:${KYP}`]);
+
+    const done = world();
+    done.deps.releaseLock = async (id) => {
+      done.calls.push(`release:${id}`);
+      throw new Error("release down");
+    };
+    const finished = job({
+      step_index: 4,
+      params: {
+        otherBusinessId: SCAR,
+        swap: {
+          backedUp: true,
+          assigned: true,
+          sides: [
+            side({ deploy: "done" }),
+            side({
+              businessId: SCAR,
+              businessName: "Scar Fairy",
+              fromVm: 2017320,
+              toVm: 2019601,
+              deploy: "done"
+            })
+          ]
+        }
+      }
+    });
+    expect(await runSwapPhase(finished, done.deps)).toBe("next");
+    expect(finished.results[0]?.detail).toBe("swapped");
+    expect(done.logs.filter((line) => line.includes("could not release"))).toHaveLength(2);
   });
 
   it("replaces an earlier result when a later guard fails", async () => {

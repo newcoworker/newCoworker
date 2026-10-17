@@ -6,7 +6,9 @@
  * answers, and when a box does not answer it keeps that tenant's latest
  * stored backup. Each tenant is then reinstalled on the other's VM. A VM
  * that still does not answer stays assigned and is deployed later, when a
- * probe can open port 22. Running the same op again swaps them back.
+ * probe can open port 22. Both tenants hold the hardware-migration lease
+ * for the whole job, including while one VM is unreachable, so Move
+ * hardware cannot stop either box. Running the same op again swaps them back.
  */
 
 import type { OpsJobRow } from "@/lib/admin/ops-jobs";
@@ -99,6 +101,9 @@ export type SwapEngineDeps = {
     tunnelToken: string;
   }) => Promise<{ ok: boolean; detail: string }>;
   reconnectTelnyx: (input: { businessId: string; voiceHostname: string }) => Promise<void>;
+  renewLock: (businessId: string) => Promise<boolean>;
+  claimLock: (businessId: string) => Promise<boolean>;
+  releaseLock: (businessId: string) => Promise<void>;
 };
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -493,11 +498,111 @@ async function deployPhase(job: OpsJobRow, deps: SwapEngineDeps): Promise<SwapTi
   return "next";
 }
 
-export async function runSwapPhase(job: OpsJobRow, deps: SwapEngineDeps): Promise<SwapTick> {
-  if (job.dry_run) return dryRun(job, deps);
+function swapLockIds(job: {
+  business_id: string | null;
+  params: Record<string, unknown>;
+}): [string, string] | null {
+  const self = job.business_id?.trim() ?? "";
+  const otherRaw = job.params.otherBusinessId;
+  const other = typeof otherRaw === "string" ? otherRaw.trim() : "";
+  if (!self || !other || self.toLowerCase() === other.toLowerCase()) return null;
+  return [self, other];
+}
+
+async function safeRelease(deps: SwapEngineDeps, businessId: string): Promise<void> {
+  try {
+    await deps.releaseLock(businessId);
+  } catch (err) {
+    deps.log(`could not release the migration lock for ${businessId}: ${errMsg(err)}`);
+  }
+}
+
+/**
+ * Hold the hardware-migration lease for both tenants. A miss before any
+ * write releases only the leases this attempt took. A miss after the
+ * backup is recorded keeps the leases we still hold and asks the caller
+ * to wait, so a hardware move cannot slip in while the swap is open.
+ */
+export async function ensureSwapLocks(
+  job: { business_id: string | null; params: Record<string, unknown> },
+  deps: SwapEngineDeps
+): Promise<"held" | "wait" | "refused"> {
+  const ids = swapLockIds(job);
+  if (!ids) return "held";
+  const inProgress = readSwapCheckpoint(job.params)?.backedUp === true;
+  const owned: string[] = [];
+  for (const id of ids) {
+    let renewed = false;
+    try {
+      renewed = await deps.renewLock(id);
+    } catch (err) {
+      if (!inProgress) throw err;
+      deps.log(
+        `migration lock for ${id} could not be renewed: ${errMsg(err)}. Will retry. No VM was stopped.`
+      );
+      return "wait";
+    }
+    if (renewed) {
+      owned.push(id);
+      continue;
+    }
+    let claimed = false;
+    try {
+      claimed = await deps.claimLock(id);
+    } catch (err) {
+      if (inProgress) {
+        deps.log(
+          `migration lock for ${id} could not be claimed: ${errMsg(err)}. Will retry. No VM was stopped.`
+        );
+        return "wait";
+      }
+      for (const held of owned) await safeRelease(deps, held);
+      throw err;
+    }
+    if (claimed) {
+      owned.push(id);
+      continue;
+    }
+    if (inProgress) {
+      deps.log(
+        `migration lock for ${id} is held by a hardware migration. Will retry. No VM was stopped.`
+      );
+      return "wait";
+    }
+    for (const held of owned) await safeRelease(deps, held);
+    deps.log(`A hardware migration is already in flight for ${id}`);
+    return "refused";
+  }
+  return "held";
+}
+
+async function releaseSwapLocks(job: OpsJobRow, deps: SwapEngineDeps): Promise<void> {
+  const ids = swapLockIds(job);
+  if (!ids) return;
+  for (const id of ids) await safeRelease(deps, id);
+}
+
+async function dispatchSwap(job: OpsJobRow, deps: SwapEngineDeps): Promise<SwapTick> {
   if (job.step_index <= 0) return backupPhase(job, deps);
   if (job.step_index === 1) return assignPhase(job, deps);
   return deployPhase(job, deps);
+}
+
+export async function runSwapPhase(job: OpsJobRow, deps: SwapEngineDeps): Promise<SwapTick> {
+  if (job.dry_run) return dryRun(job, deps);
+  const gate = await ensureSwapLocks(job, deps);
+  if (gate === "wait") return "wait";
+  if (gate === "refused") {
+    return fail(job, deps, "A hardware migration is already in flight for one of these tenants");
+  }
+  try {
+    const tick = await dispatchSwap(job, deps);
+    if (tick === "next" && job.results.length > 0) await releaseSwapLocks(job, deps);
+    return tick;
+  } catch (err) {
+    await releaseSwapLocks(job, deps);
+    throw err;
+  }
 }
 
 type SwapResumeJob = {

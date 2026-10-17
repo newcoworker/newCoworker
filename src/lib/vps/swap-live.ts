@@ -9,6 +9,11 @@
 import net from "node:net";
 
 import { listOpenSwapJobs, type OpsJobRow } from "@/lib/admin/ops-jobs";
+import {
+  releaseVpsMigrationLock,
+  renewVpsMigrationLock,
+  tryClaimVpsMigration
+} from "@/lib/db/vps-migration-locks";
 import { kickAdminOpsWorker } from "@/lib/admin/ops-kick";
 import { cloudflareTunnelProvisionerFromEnv } from "@/lib/cloudflare/tunnel";
 import { getBusiness } from "@/lib/db/businesses";
@@ -26,7 +31,7 @@ import { HostingerClient, DEFAULT_HOSTINGER_BASE_URL } from "@/lib/hostinger/cli
 import { backupBusinessData, restoreBusinessData } from "@/lib/hostinger/data-migration";
 import { TelnyxNumbersClient } from "@/lib/telnyx/numbers";
 import { deployClientBundleDir, packDeployClientTree } from "@/lib/vps/deploy-client-bundle";
-import { resumePendingVpsSwaps, type SwapEngineDeps } from "@/lib/vps/swap-tenants";
+import { ensureSwapLocks, resumePendingVpsSwaps, type SwapEngineDeps } from "@/lib/vps/swap-tenants";
 import { reassignInventoryForSwap, setBusinessVpsPointer } from "@/lib/vps/swap-writes";
 import { redeployDeployClientTarget } from "../../../scripts/lib/deploy-client-run";
 
@@ -167,7 +172,8 @@ async function reconnectSwapTelnyx(input: {
   });
 }
 
-export function liveSwapDeps(log: (line: string) => void): SwapEngineDeps {
+export function liveSwapDeps(log: (line: string) => void, actor?: string | null): SwapEngineDeps {
+  const requestedBy = actor?.trim() || "swap_vps";
   return {
     now: () => new Date(),
     log,
@@ -244,7 +250,10 @@ export function liveSwapDeps(log: (line: string) => void): SwapEngineDeps {
     },
     openTunnel: (businessId, tier) => openSwapTunnel(businessId, tier),
     redeploy: (input) => redeploySwap(input),
-    reconnectTelnyx: (input) => reconnectSwapTelnyx(input)
+    reconnectTelnyx: (input) => reconnectSwapTelnyx(input),
+    renewLock: (businessId) => renewVpsMigrationLock(businessId, requestedBy),
+    claimLock: (businessId) => tryClaimVpsMigration(businessId, requestedBy, "swap"),
+    releaseLock: (businessId) => releaseVpsMigrationLock(businessId)
   };
 }
 
@@ -255,9 +264,16 @@ export async function resumePendingSwapsLive(): Promise<{
   errors: string[];
 }> {
   const jobs: OpsJobRow[] = await listOpenSwapJobs();
+  const pending = jobs.filter((job) => job.status === "pending");
+  const lockNotes: string[] = [];
+  for (const job of pending) {
+    const gate = await ensureSwapLocks(job, liveSwapDeps(() => undefined, job.actor_email));
+    if (gate === "held") continue;
+    lockNotes.push(`${job.id} migration lock: ${gate}`);
+  }
   const client = hostingerClient();
-  return resumePendingVpsSwaps({
-    jobs: jobs.filter((job) => job.status === "pending"),
+  const resumed = await resumePendingVpsSwaps({
+    jobs: pending,
     probe: async (vmId) => {
       if (!client) return false;
       const probed = await probeHostingerVm(vmId, client, tcpPortOpen);
@@ -268,4 +284,5 @@ export async function resumePendingSwapsLive(): Promise<{
       if (!kicked.ok) throw new Error(kicked.skipped);
     }
   });
+  return { ...resumed, errors: [...lockNotes, ...resumed.errors] };
 }

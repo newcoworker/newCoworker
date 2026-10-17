@@ -34,6 +34,11 @@ vi.mock("node:net", () => ({
 }));
 
 vi.mock("@/lib/admin/ops-jobs", () => ({ listOpenSwapJobs: vi.fn() }));
+vi.mock("@/lib/db/vps-migration-locks", () => ({
+  tryClaimVpsMigration: vi.fn(async () => true),
+  renewVpsMigrationLock: vi.fn(async () => true),
+  releaseVpsMigrationLock: vi.fn(async () => undefined)
+}));
 vi.mock("@/lib/admin/ops-kick", () => ({ kickAdminOpsWorker: vi.fn() }));
 vi.mock("@/lib/cloudflare/tunnel", () => ({ cloudflareTunnelProvisionerFromEnv: vi.fn() }));
 vi.mock("@/lib/db/businesses", () => ({ getBusiness: vi.fn() }));
@@ -91,6 +96,11 @@ vi.mock("../scripts/lib/deploy-client-run", () => ({
 
 import { kickAdminOpsWorker } from "@/lib/admin/ops-kick";
 import { listOpenSwapJobs } from "@/lib/admin/ops-jobs";
+import {
+  releaseVpsMigrationLock,
+  renewVpsMigrationLock,
+  tryClaimVpsMigration
+} from "@/lib/db/vps-migration-locks";
 import { cloudflareTunnelProvisionerFromEnv } from "@/lib/cloudflare/tunnel";
 import { getBusiness } from "@/lib/db/businesses";
 import { getDataBackup } from "@/lib/db/data-backups";
@@ -473,6 +483,23 @@ describe("liveSwapDeps", () => {
   });
 });
 
+  it("claims, renews, and releases the migration lease for the actor", async () => {
+    const deps = liveSwapDeps(() => undefined);
+    await deps.claimLock(BIZ);
+    await deps.renewLock(BIZ);
+    await deps.releaseLock(BIZ);
+    expect(tryClaimVpsMigration).toHaveBeenCalledWith(BIZ, "swap_vps", "swap");
+    expect(renewVpsMigrationLock).toHaveBeenCalledWith(BIZ, "swap_vps");
+    expect(releaseVpsMigrationLock).toHaveBeenCalledWith(BIZ);
+    vi.mocked(tryClaimVpsMigration).mockClear();
+    const named = liveSwapDeps(() => undefined, " ops@example.com ");
+    await named.claimLock(BIZ);
+    expect(tryClaimVpsMigration).toHaveBeenCalledWith(BIZ, "ops@example.com", "swap");
+    const blank = liveSwapDeps(() => undefined, "  ");
+    await blank.renewLock(BIZ);
+    expect(renewVpsMigrationLock).toHaveBeenLastCalledWith(BIZ, "swap_vps");
+  });
+
 describe("resumePendingSwapsLive", () => {
   const env = { ...process.env };
 
@@ -632,5 +659,85 @@ describe("resumePendingSwapsLive", () => {
 
     vi.mocked(listOpenSwapJobs).mockRejectedValueOnce(new Error("list down"));
     await expect(resumePendingSwapsLive()).rejects.toThrow(/list down/);
+  });
+
+  it("renews a pending swap lease and claims it again when the lease is gone", async () => {
+    vi.mocked(renewVpsMigrationLock).mockReset();
+    vi.mocked(tryClaimVpsMigration).mockReset();
+    vi.mocked(releaseVpsMigrationLock).mockReset();
+    vi.mocked(kickAdminOpsWorker).mockResolvedValue({ ok: true });
+    const OTHER = "6cc2d7ba-a007-49d4-93a4-586967e147f1";
+    const pending = {
+      id: "pending",
+      status: "pending",
+      business_id: BIZ,
+      actor_email: "ops@example.com",
+      params: { otherBusinessId: OTHER }
+    } as never;
+    vi.mocked(renewVpsMigrationLock).mockResolvedValue(true);
+    vi.mocked(listOpenSwapJobs).mockResolvedValueOnce([pending]);
+    const renewed = await resumePendingSwapsLive();
+    expect(renewed.errors).toEqual([]);
+    expect(renewVpsMigrationLock).toHaveBeenCalledWith(BIZ, "ops@example.com");
+    expect(renewVpsMigrationLock).toHaveBeenCalledWith(OTHER, "ops@example.com");
+    expect(tryClaimVpsMigration).not.toHaveBeenCalled();
+
+    vi.mocked(renewVpsMigrationLock).mockResolvedValue(false);
+    vi.mocked(tryClaimVpsMigration).mockResolvedValue(true);
+    vi.mocked(listOpenSwapJobs).mockResolvedValueOnce([pending]);
+    await resumePendingSwapsLive();
+    expect(tryClaimVpsMigration).toHaveBeenCalledWith(BIZ, "ops@example.com", "swap");
+    expect(tryClaimVpsMigration).toHaveBeenCalledWith(OTHER, "ops@example.com", "swap");
+
+    vi.mocked(tryClaimVpsMigration).mockResolvedValue(false);
+    vi.mocked(listOpenSwapJobs).mockResolvedValueOnce([
+      {
+        id: "pending",
+        status: "pending",
+        business_id: BIZ,
+        actor_email: "ops@example.com",
+        params: {
+          otherBusinessId: OTHER,
+          swap: {
+            backedUp: true,
+            assigned: true,
+            sides: [
+              {
+                businessId: BIZ,
+                businessName: "KYP",
+                tier: "standard",
+                fromVm: 1,
+                toVm: 2,
+                toPlan: "kvm2",
+                toBillingSubscriptionId: null,
+                backup: { source: "stored", storagePath: "p", sha256: "s", sizeBytes: 1, createdAt: null },
+                deploy: "not_started"
+              },
+              {
+                businessId: OTHER,
+                businessName: "Scar",
+                tier: "standard",
+                fromVm: 2,
+                toVm: 1,
+                toPlan: "kvm4",
+                toBillingSubscriptionId: null,
+                backup: { source: "stored", storagePath: "p", sha256: "s", sizeBytes: 1, createdAt: null },
+                deploy: "done"
+              }
+            ]
+          }
+        }
+      } as never
+    ]);
+    const waiting = await resumePendingSwapsLive();
+    expect(waiting.errors).toEqual(["pending migration lock: wait"]);
+
+    vi.mocked(tryClaimVpsMigration).mockImplementation(async (id: string) => {
+      if (id === OTHER) throw new Error("lock db");
+      return true;
+    });
+    vi.mocked(listOpenSwapJobs).mockResolvedValueOnce([pending]);
+    await expect(resumePendingSwapsLive()).rejects.toThrow(/lock db/);
+    expect(releaseVpsMigrationLock).toHaveBeenCalledWith(BIZ);
   });
 });
