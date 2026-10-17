@@ -330,7 +330,7 @@ describe("BA Fitness flow patches", () => {
         {
           id: "s_forward",
           type: "send_sms",
-          to: "{{vars.owner_phone}}",
+          to: "+15555550123",
           body: "Reply from {{trigger.guest_name}}",
           when: { var: "reply_text", notEquals: "no_reply" }
         }
