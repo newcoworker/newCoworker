@@ -21,7 +21,7 @@ describe("host persistence across reboot", () => {
     expect(bootstrap).toContain("swapon -p 100 /dev/zram0");
     expect(bootstrap).toContain("export VPS_SIZE");
     expect(deploy).toContain("export VPS_SIZE");
-    expect(persist).toContain("grep -qx '/dev/zram0'");
+    expect(persist).not.toContain("grep -qx '/dev/zram0'");
     const unitStart = persist.indexOf("[Unit]");
     const unit = persist.slice(unitStart, persist.indexOf("ZRAM_EOF", unitStart));
     expect(unit).toContain("WantedBy=swap.target");

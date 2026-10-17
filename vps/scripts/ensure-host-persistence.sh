@@ -54,11 +54,6 @@ fi
 if [[ -f /etc/systemd/system/zram-setup.service ]]; then
   write_zram=true
 fi
-# bootstrap initializes /dev/zram0 before this script runs. Persist that
-# device even when the size variable did not cross the process boundary.
-if swapon --show=NAME --noheadings 2>/dev/null | grep -qx '/dev/zram0'; then
-  write_zram=true
-fi
 if [[ "$write_zram" == "true" ]]; then
   cat > /etc/systemd/system/zram-setup.service <<'ZRAM_EOF'
 [Unit]
