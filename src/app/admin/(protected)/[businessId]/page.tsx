@@ -1070,7 +1070,7 @@ export default async function BusinessDetailPage({
                     <Badge variant="error">{entry.outageLabel ?? "outage"}</Badge>
                   ) : null}
                 </div>
-                <pre className="mt-1 whitespace-pre-wrap text-parchment/80 font-mono">
+                <pre className="mt-1 whitespace-pre-wrap break-words min-w-0 text-parchment/80 font-mono">
                   {entry.body.slice(0, 280)}
                 </pre>
               </li>
