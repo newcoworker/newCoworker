@@ -57,11 +57,6 @@ export const BOX_TIMELINE_SAMPLE_KINDS = [
 
 const SAMPLE_KIND_SET = new Set<string>(BOX_TIMELINE_SAMPLE_KINDS);
 
-/** Kinds the admin timeline keeps across days. Minute samples are separate. */
-export const BOX_TIMELINE_SIGNAL_KINDS: readonly BoxEventKind[] = BOX_EVENT_KINDS.filter(
-  (kind) => !SAMPLE_KIND_SET.has(kind)
-);
-
 /** Boot and stop rows. Their own limit, so SSH noise and Hostinger snapshots cannot push them off. */
 export const BOX_TIMELINE_ANCHOR_KINDS = [
   "shutdown",

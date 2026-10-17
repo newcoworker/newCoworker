@@ -2,8 +2,9 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  BOX_TIMELINE_ANCHOR_KINDS,
+  BOX_TIMELINE_REPEAT_KINDS,
   BOX_TIMELINE_SAMPLE_KINDS,
-  BOX_TIMELINE_SIGNAL_KINDS,
   buildAdminTimeline,
   insertBoxEvents,
   listBoxEvents,
@@ -196,12 +197,9 @@ describe("buildAdminTimeline", () => {
     expect(built.entries[0]).toMatchObject({ kind: "kernel_ring", nearOutage: true, outageLabel: "voice_bridge_stale" });
     expect(built.entries.find((entry) => entry.kind === "host_metrics")?.nearOutage).toBe(false);
     expect(built.entries.find((entry) => entry.kind === "boot")?.nearOutage).toBe(false);
-    expect(BOX_TIMELINE_SIGNAL_KINDS).not.toContain("host_metrics");
-    expect(BOX_TIMELINE_SIGNAL_KINDS).not.toContain("container_stats");
-    expect(BOX_TIMELINE_SIGNAL_KINDS).not.toContain("ntp");
-    expect(BOX_TIMELINE_SIGNAL_KINDS).not.toContain("disk_health");
-    expect(BOX_TIMELINE_SIGNAL_KINDS).not.toContain("bridge_log");
-    expect(BOX_TIMELINE_SIGNAL_KINDS).toContain("boot");
+    expect(BOX_TIMELINE_ANCHOR_KINDS).toContain("boot");
+    expect(BOX_TIMELINE_ANCHOR_KINDS).not.toContain("host_metrics");
+    expect(BOX_TIMELINE_REPEAT_KINDS).not.toContain("host_metrics");
     expect(BOX_TIMELINE_SAMPLE_KINDS).toEqual([
       "host_metrics",
       "container_stats",
@@ -340,7 +338,7 @@ describe("selectTimelineEntries", () => {
     expect(page).toContain("limit: 120");
     expect(page).toContain("selectTimelineEntries");
     expect(page).not.toContain("boxTimeline.slice(0, 50)");
-    expect(BOX_TIMELINE_SIGNAL_KINDS).toContain("kernel_ring");
+    expect(BOX_TIMELINE_REPEAT_KINDS).toContain("kernel_ring");
     expect(BOX_TIMELINE_SAMPLE_KINDS).toContain("host_metrics");
   });
 });
