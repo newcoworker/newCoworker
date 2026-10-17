@@ -4105,6 +4105,34 @@ describe("provisioning/orchestrate", () => {
           never_renew: false,
           expires_at: null,
           updated_at: "2026-10-03T00:00:00Z"
+        },
+        {
+          vm_id: 5,
+          hostname: null,
+          plan: "kvm2",
+          state: "available",
+          hostinger_billing_subscription_id: null,
+          assigned_business_id: null,
+          acquired_at: "2026-08-01T00:00:00Z",
+          assigned_at: null,
+          notes: `returned by upgrade_switch of business ${businessId}; auto-renew off`,
+          never_renew: false,
+          expires_at: null,
+          updated_at: "2026-08-01T00:00:00Z"
+        },
+        {
+          vm_id: 6,
+          hostname: null,
+          plan: "kvm2",
+          state: "available",
+          hostinger_billing_subscription_id: null,
+          assigned_business_id: businessId,
+          acquired_at: "2026-08-02T00:00:00Z",
+          assigned_at: null,
+          notes: `orphaned purchase reconciled for ${businessId}`,
+          never_renew: false,
+          expires_at: null,
+          updated_at: "2026-08-02T00:00:00Z"
         }
       ]);
       const result = await orchestrateProvisioning(

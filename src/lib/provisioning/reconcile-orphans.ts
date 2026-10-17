@@ -60,6 +60,16 @@ const KNOWN_PLANS: ReadonlySet<string> = new Set(["kvm1", "kvm2", "kvm4", "kvm8"
 export const ORPHAN_MAX_AGE_MS = 30 * 60 * 1000;
 
 /**
+ * Prefix on the inventory note for a fail-but-charge box this reconciler
+ * pooled. Other pool notes also name the business (a finished upgrade, a
+ * migrate, a cancel). Those boxes stay available until they lapse, and a
+ * later term purchase must not treat them as an unpaid-for orphan.
+ */
+export function reconciledOrphanNotePrefix(businessId: string): string {
+  return `orphaned purchase reconciled for ${businessId}`;
+}
+
+/**
  * How long / how often {@link reconcileUntilSizeMatch} re-scans after a
  * purchase failure. Hostinger has been observed to materialize the VM ~58s
  * after returning 402 (Amy Laidlaw, Jul 28 2026); a 5-minute budget with
@@ -248,7 +258,7 @@ export async function reconcileOrphanedPurchases(args: {
       hostname: vm.hostname ?? null,
       hostingerBillingSubscriptionId,
       notes:
-        `orphaned purchase reconciled for ${args.businessId}: Hostinger purchase ` +
+        `${reconciledOrphanNotePrefix(args.businessId)}: Hostinger purchase ` +
         `created VM ${vm.id} (${vm.hostname ?? "no hostname"}, state ${vm.state}) but the ` +
         `call did not return a usable box. Pooled for adopt-first reuse.`
     });

@@ -135,6 +135,7 @@ failed `cat` is not swallowed. Failover purchase and adopt use the same
 download-then-bootstrap order, and a temp redeploy bootstraps only when
 `/post_install.log` has no `post_install complete` line. The home box is not
 bootstrapped. A watchdog replay of an early term_renewal has no `adoptVmId`.
-`acquireVps` refuses another purchase when an unassigned, non-retired
-inventory row's notes name the business, so that replay cannot buy a second
-box for a notes-only orphan.
+`acquireVps` refuses another purchase only when an available row carries
+the reconciler's fail-but-charge note for that business. A box already
+returned to the pool (upgrade, migrate, cancel) also names the business and
+must not block the next term purchase.

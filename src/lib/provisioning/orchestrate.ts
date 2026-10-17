@@ -23,6 +23,7 @@ import {
   reconcileOrphanedPurchases,
   reconcileUntilSizeMatch,
   orphanMatchesPurchaseAttempt,
+  reconciledOrphanNotePrefix,
   type ReconciledOrphan
 } from "@/lib/provisioning/reconcile-orphans";
 import { cleanupStaleTenantsForVm } from "@/lib/provisioning/stale-tenant-cleanup";
@@ -1816,20 +1817,23 @@ async function acquireVps(args: {
           "billing-posture stale_assigned_row finding names it."
       );
     }
-    // An unassigned notes-only orphan (fail-but-charge pooled with this
-    // business id in the note) does not increment the assigned count, so
-    // the check above would buy again. A watchdog replay has no adoptVmId.
-    // Refuse. The admin retry adopts that vm. Do not adopt here: adopt
-    // recreates hardware, and this path must not guess which box.
+    // A fail-but-charge orphan is pooled unassigned, so the assigned count
+    // stays at one (the live box) and the check above would buy again. A
+    // watchdog replay has no adoptVmId. Refuse only the reconciler's note.
+    // A box this business already returned to the pool (upgrade, migrate,
+    // cancel) also names the business and stays available until it lapses.
+    // That row must not block the next term purchase. Do not adopt here:
+    // adopt recreates hardware, and this path must not guess which box.
     /* c8 ignore next -- production default; tests inject listInventoryFor */
     const listInventoryFor = args.listInventoryFor ?? listVpsInventoryForBusiness;
     const tied = await listInventoryFor(businessId);
+    const orphanPrefix = reconciledOrphanNotePrefix(businessId);
     const notedOrphans = tied.filter(
       (row) =>
-        row.state !== "retired" &&
+        row.state === "available" &&
         row.assigned_business_id !== businessId &&
         typeof row.notes === "string" &&
-        row.notes.includes(businessId)
+        row.notes.includes(orphanPrefix)
     );
     if (notedOrphans.length > 0) {
       const ids = notedOrphans.map((row) => row.vm_id).join(", ");
