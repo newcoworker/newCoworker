@@ -143,7 +143,10 @@ if (factErr) {
 const factIds: string[] = [];
 for (const fact of facts ?? []) {
   const source = typeof fact.source_text === "string" ? fact.source_text : "";
-  const objectValue = typeof fact.object_value === "string" ? fact.object_value : "";
+  // Null stays null. An entity-edge fact has object_entity_id set and
+  // object_value NULL. Coercing that to "" and writing it back fails
+  // memory_facts_object_one_of.
+  const objectValue = typeof fact.object_value === "string" ? fact.object_value : null;
   if (!textHasMisspelledBookingLink(source) && !textHasMisspelledBookingLink(objectValue)) {
     continue;
   }

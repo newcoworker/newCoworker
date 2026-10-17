@@ -631,6 +631,20 @@ describe("stripMisspelledBookingLink", () => {
       object_value: ""
     });
   });
+
+  it("leaves object_value off an entity-edge fact and turns a slug-only one off", () => {
+    // object_entity_id is set and object_value is NULL. Writing "" would
+    // fail memory_facts_object_one_of.
+    expect(
+      memoryFactPatch("Keep this. glp-1-wieght-loss-strategy-call", null)
+    ).toEqual({ source_text: "Keep this." });
+    expect(memoryFactPatch("glp-1-wieght-loss-strategy-call", null)).toEqual({
+      active: false
+    });
+    expect(memoryFactPatch("Keep this. glp-1-wieght-loss-strategy-call", "   ")).toEqual({
+      source_text: "Keep this."
+    });
+  });
 });
 
 describe("check_calendar authoring", () => {

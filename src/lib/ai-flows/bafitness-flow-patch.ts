@@ -309,17 +309,32 @@ export function stripMisspelledBookingLink(
 
 /**
  * What to write on one memory_facts row. Removes the bad slug only.
- * Turns the fact off when both texts are empty afterward.
+ * Turns the fact off when nothing meaningful is left.
+ *
+ * object_value is included only when the stored value was a non-empty
+ * string. An entity-edge fact keeps object_value NULL because
+ * object_entity_id is set. Writing "" there fails
+ * memory_facts_object_one_of.
  */
 export function memoryFactPatch(
   source: string,
-  objectValue: string
-): { active: false } | { source_text: string; object_value: string } {
+  objectValue: string | null
+):
+  | { active: false }
+  | { source_text: string }
+  | { source_text: string; object_value: string } {
   const nextSource = stripMisspelledBookingLink(source, { appendCurrentLinks: false }).trim();
-  const nextObject = textHasMisspelledBookingLink(objectValue)
-    ? stripMisspelledBookingLink(objectValue, { appendCurrentLinks: false }).trim()
-    : objectValue;
-  if (!nextSource && !nextObject.trim()) return { active: false };
+  const storedObject =
+    typeof objectValue === "string" && objectValue.trim() !== "" ? objectValue : null;
+  const nextObject =
+    storedObject === null
+      ? null
+      : textHasMisspelledBookingLink(storedObject)
+        ? stripMisspelledBookingLink(storedObject, { appendCurrentLinks: false }).trim()
+        : storedObject;
+  const objectLeft = nextObject !== null && nextObject.trim() !== "";
+  if (!nextSource && !objectLeft) return { active: false };
+  if (nextObject === null) return { source_text: nextSource };
   return { source_text: nextSource, object_value: nextObject };
 }
 
