@@ -339,7 +339,9 @@ const EXEMPT: Record<string, string> = {
   vps_gateway_tokens: "infrastructure",
   vps_migration_locks: "infrastructure",
   vps_posture_reports: "infrastructure",
-  vps_ssh_keys: "infrastructure"
+  vps_ssh_keys: "infrastructure",
+  vps_failovers:
+    "Ops ledger of a Hostinger maintenance failover: home and temp VM ids, phase, and spend. Not person content. Cascades with the business so a deleted tenant does not leave an open failover. Service-role only."
 };
 
 describe("privacy coverage guard", () => {

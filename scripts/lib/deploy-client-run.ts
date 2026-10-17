@@ -6,7 +6,7 @@
  * the deployment bundle on the server). This module does not fetch git
  * and does not read a local .env.
  */
-import { getActiveVpsSshKeyForBusiness } from "@/lib/db/vps-ssh-keys";
+import { getActiveVpsSshKey, getActiveVpsSshKeyForBusiness } from "@/lib/db/vps-ssh-keys";
 import {
   getBusinessTelnyxSettings,
   getTelnyxVoiceRouteForBusiness
@@ -161,7 +161,11 @@ export async function redeployDeployClientTarget(
     worktreeDiffers?: boolean;
   }
 ): Promise<TenantVpsRedeployResult> {
-  const key = await getActiveVpsSshKeyForBusiness(target.businessId);
+  // Two keys exist during maintenance failover (home and temp). The newest
+  // key for the business can be the other box. Prefer the key for this VM.
+  const key =
+    (await getActiveVpsSshKey(target.hostingerVpsId)) ??
+    (await getActiveVpsSshKeyForBusiness(target.businessId));
   if (!key) {
     return { ...target, ok: false, detail: "no_active_ssh_key" };
   }

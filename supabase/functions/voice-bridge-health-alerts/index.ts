@@ -17,7 +17,10 @@
  * in docs/VOICE-ROLLOUT.md) as paging on a dead bridge. A stale bridge means
  * that tenant's inbound calls are forwarded, or sent to voicemail when no
  * forward number is set. After two consecutive stale checks the cron may
- * start a stopped Hostinger VM or restart the bridge container.
+ * restart the bridge over SSH, or start or restart a stopped or unreadable
+ * VM. Hostinger maintenance is not a power action: that state is handed to
+ * the maintenance failover sweep, which is the only path that claims a
+ * pool box or purchases one.
  *
  * Email is one message per outage, not one per sweep. The same silent
  * heartbeat does not mail again until VOICE_HEALTH_ALERT_THROTTLE_MINUTES
@@ -66,6 +69,8 @@ import {
   type StaleBridge
 } from "../_shared/voice_bridge_health.ts";
 import {
+  isHostingerMaintenanceState,
+  pickVmRead,
   postHostingerVmAction,
   readHostingerVm,
   type HostingerVmRead
@@ -74,7 +79,12 @@ import {
   RECOVERY_ATTEMPT_WINDOW_MS,
   VOICE_BRIDGE_AUTO_RECOVER_EVENT,
   requestBridgeContainerRestart,
+  requestPlatformFailoverSweep,
+  requestPlatformVmPower,
+  requestPlatformVmRead,
   runStaleBridgeRecoveries,
+  staleCheckStreak,
+  type FailoverSweepCandidate,
   type RecoveryRunResult
 } from "../_shared/voice_bridge_recover.ts";
 
@@ -187,6 +197,16 @@ serve(async (req: Request) => {
   let recoveryResults: RecoveryRunResult[] = [];
   const vmByBusiness = new Map<string, string | null>();
   const vmStateByVmId = new Map<string, string | null>();
+  const failoverCandidates: FailoverSweepCandidate[] = [];
+  // The Edge function does not have HOSTINGER_API_TOKEN. Reads and power
+  // actions go through the Next.js app, which does. A direct Hostinger call
+  // remains the fallback when the Edge token is set.
+  const platformBase =
+    Deno.env.get("AIFLOW_PLATFORM_URL") ??
+    Deno.env.get("APP_BASE_URL") ??
+    Deno.env.get("NEXT_PUBLIC_APP_URL") ??
+    "";
+  const cronBearer = Deno.env.get("INTERNAL_CRON_SECRET") ?? "";
   if (staleBridges.length > 0) {
     const { data: bizRows, error: bizErr } = await supabase
       .from("businesses")
@@ -209,26 +229,42 @@ serve(async (req: Request) => {
     const hostingerToken = Deno.env.get("HOSTINGER_API_TOKEN") ?? "";
     const hostingerBase = Deno.env.get("HOSTINGER_API_BASE_URL")?.trim() || undefined;
     const vmReads = new Map<string, HostingerVmRead>();
+    const businessForVm = new Map<string, string>();
+    for (const [businessId, vmId] of vmByBusiness) {
+      const trimmed = (vmId ?? "").trim();
+      if (trimmed) businessForVm.set(trimmed, businessId);
+    }
     bridgesForAlert = await attachVmPowerToStaleBridges({
       bridges: staleBridges,
       hostingerVmIdByBusiness: vmByBusiness,
       lookup: async (vmId) => {
-        const read = await readHostingerVm({
-          token: hostingerToken,
-          vmId,
-          baseUrl: hostingerBase,
-          fetchImpl: (url, init) => fetch(url, init)
-        });
+        const businessId = businessForVm.get(vmId) ?? "";
+        let platform: HostingerVmRead | null = null;
+        if (platformBase.trim() && cronBearer.trim()) {
+          platform = await requestPlatformVmRead({
+            businessId,
+            vmId,
+            platformBaseUrl: platformBase,
+            bearer: cronBearer,
+            fetchImpl: (url, init) => fetch(url, init)
+          });
+        }
+        let direct: HostingerVmRead | null = null;
+        if (hostingerToken.trim() && (!platform || platform.power === "unknown")) {
+          direct = await readHostingerVm({
+            token: hostingerToken,
+            vmId,
+            baseUrl: hostingerBase,
+            fetchImpl: (url, init) => fetch(url, init)
+          });
+        }
+        const read = pickVmRead(platform, direct);
         vmReads.set(vmId, read);
         vmStateByVmId.set(vmId, read.state);
         return read.power;
       }
     });
     alert.stale_bridges = bridgesForAlert;
-
-    const platformBase =
-      Deno.env.get("AIFLOW_PLATFORM_URL") ?? Deno.env.get("APP_BASE_URL") ?? "";
-    const cronBearer = Deno.env.get("INTERNAL_CRON_SECRET") ?? "";
     try {
       recoveryResults = await runStaleBridgeRecoveries({
         bridges: bridgesForAlert.map((bridge) => {
@@ -285,14 +321,25 @@ serve(async (req: Request) => {
             bearer: cronBearer,
             fetchImpl: (url, init) => fetch(url, init)
           }),
-        postVmAction: (vmId, action) =>
-          postHostingerVmAction({
-            token: hostingerToken,
+        postVmAction: (vmId, action) => {
+          if (hostingerToken.trim()) {
+            return postHostingerVmAction({
+              token: hostingerToken,
+              vmId,
+              action,
+              baseUrl: hostingerBase,
+              fetchImpl: (url, init) => fetch(url, init)
+            });
+          }
+          return requestPlatformVmPower({
+            businessId: businessForVm.get(vmId) ?? "",
             vmId,
             action,
-            baseUrl: hostingerBase,
+            platformBaseUrl: platformBase,
+            bearer: cronBearer,
             fetchImpl: (url, init) => fetch(url, init)
-          }),
+          });
+        },
         recordAttempt: async (row) => {
           // Must throw. telemetryRecord logs and returns, which would drop
           // the cooldown row and let the next check act again.
@@ -340,6 +387,38 @@ serve(async (req: Request) => {
     } catch (err) {
       console.error("voice-bridge auto-recover failed", err);
     }
+
+    // Streak is counted BEFORE this sweep writes its own stale row.
+    // Only Hostinger maintenance is a failover candidate. Stopped, hung,
+    // and unreadable boxes stay on the recovery path above.
+    for (const bridge of bridgesForAlert) {
+      const vmId = (vmByBusiness.get(bridge.business_id) ?? "").trim();
+      if (!vmId) continue;
+      const state = vmReads.get(vmId)?.state ?? null;
+      if (!isHostingerMaintenanceState(state)) continue;
+      const { data, error } = await supabase
+        .from("system_logs")
+        .select("created_at")
+        .eq("business_id", bridge.business_id)
+        .eq("event", "voice_bridge_stale")
+        .order("created_at", { ascending: false })
+        .limit(8);
+      let streak: number | null = null;
+      if (error) {
+        console.error("maintenance failover streak unread", bridge.business_id, error);
+      } else {
+        const ats = ((data ?? []) as Array<{ created_at?: string }>)
+          .map((row) => row.created_at ?? "")
+          .filter((value) => value.length > 0);
+        streak = staleCheckStreak(ats, nowMs);
+      }
+      failoverCandidates.push({
+        businessId: bridge.business_id,
+        vmId,
+        vmState: state,
+        streak
+      });
+    }
   }
 
   // Per-tenant rows so a dead bridge shows up on that client's admin page,
@@ -373,6 +452,24 @@ serve(async (req: Request) => {
         threshold_seconds: settlementStuckSeconds
       }
     });
+  }
+
+  // Empty candidates still run, so a tenant already on a temp box can
+  // fail back after the stale alert has cleared. The URL lives in the
+  // shared helper, not in this file.
+  let failoverSweep: string | null = null;
+  try {
+    const sweep = await requestPlatformFailoverSweep({
+      platformBaseUrl: platformBase,
+      bearer: cronBearer,
+      candidates: failoverCandidates,
+      fetchImpl: (url, init) => fetch(url, init)
+    });
+    failoverSweep = sweep.detail;
+    if (!sweep.ok) console.error("vps maintenance failover sweep", sweep.detail);
+  } catch (err) {
+    console.error("vps maintenance failover sweep failed", err);
+    failoverSweep = "threw";
   }
 
   const hasIssue = staleBridges.length > 0 || stuckSettlements.length > 0;
@@ -577,6 +674,7 @@ serve(async (req: Request) => {
         ok: r.ok
       })),
       email: emailResult,
+      failover_sweep: failoverSweep,
       webhook: webhookResponse,
       summary: formatAlertSummary(alert)
     }),

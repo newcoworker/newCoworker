@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   HOSTINGER_API_ORIGIN,
+  interpretHostingerFields,
+  hostingerListStatus,
+  pickVmRead,
   postHostingerVmAction,
   readHostingerVm,
   staleBridgeConditionPhrase,
@@ -44,10 +47,10 @@ describe("readHostingerVm", () => {
     const fetchImpl = vi.fn();
     await expect(
       readHostingerVm({ token: "  ", vmId: "1", fetchImpl })
-    ).resolves.toEqual({ power: "unknown", state: null });
+    ).resolves.toEqual({ power: "unknown", state: null, reason: "missing_token" });
     await expect(
       readHostingerVm({ token: "tok", vmId: "  ", fetchImpl })
-    ).resolves.toEqual({ power: "unknown", state: null });
+    ).resolves.toEqual({ power: "unknown", state: null, reason: "missing_vm_id" });
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
@@ -57,7 +60,7 @@ describe("readHostingerVm", () => {
       return jsonResponse(200, { state: "Running " });
     });
     const read = await readHostingerVm({ token: "tok", vmId: "12/3", fetchImpl });
-    expect(read).toEqual({ power: "running", state: "Running " });
+    expect(read).toEqual({ power: "running", state: "Running ", reason: null });
     const call = fetchImpl.mock.calls[0];
     if (!call) throw new Error("fetch was not called");
     expect(call[0].startsWith(`${HOSTINGER_API_ORIGIN}/api/vps/v1/virtual-machines/`)).toBe(true);
@@ -72,7 +75,8 @@ describe("readHostingerVm", () => {
     const fetchImpl = vi.fn(async () => jsonResponse(200, { state: "suspended" }));
     await expect(readHostingerVm({ token: "tok", vmId: "9", fetchImpl })).resolves.toEqual({
       power: "stopped",
-      state: "suspended"
+      state: "suspended",
+      reason: null
     });
   });
 
@@ -83,12 +87,26 @@ describe("readHostingerVm", () => {
       .mockResolvedValueOnce(jsonResponse(200, ["nope"]))
       .mockResolvedValueOnce(jsonResponse(200, { state: 1 }))
       .mockResolvedValueOnce(jsonResponse(200, "hello"));
-    for (let i = 0; i < 4; i++) {
-      await expect(readHostingerVm({ token: "tok", vmId: "9", fetchImpl })).resolves.toEqual({
-        power: "unknown",
-        state: null
-      });
-    }
+    await expect(readHostingerVm({ token: "tok", vmId: "9", fetchImpl })).resolves.toEqual({
+      power: "unknown",
+      state: null,
+      reason: "unreadable_body"
+    });
+    await expect(readHostingerVm({ token: "tok", vmId: "9", fetchImpl })).resolves.toEqual({
+      power: "unknown",
+      state: null,
+      reason: "unreadable_body"
+    });
+    await expect(readHostingerVm({ token: "tok", vmId: "9", fetchImpl })).resolves.toEqual({
+      power: "unknown",
+      state: null,
+      reason: "state_not_string"
+    });
+    await expect(readHostingerVm({ token: "tok", vmId: "9", fetchImpl })).resolves.toEqual({
+      power: "unknown",
+      state: null,
+      reason: "unreadable_body"
+    });
   });
 
   it("returns unknown when the JSON body cannot be parsed", async () => {
@@ -99,7 +117,8 @@ describe("readHostingerVm", () => {
     }));
     await expect(readHostingerVm({ token: "tok", vmId: "9", fetchImpl })).resolves.toEqual({
       power: "unknown",
-      state: null
+      state: null,
+      reason: "unreadable_body"
     });
   });
 
@@ -107,7 +126,8 @@ describe("readHostingerVm", () => {
     const fetchImpl = vi.fn(async () => jsonResponse(404, {}));
     await expect(readHostingerVm({ token: "tok", vmId: "9", fetchImpl })).resolves.toEqual({
       power: "unknown",
-      state: null
+      state: null,
+      reason: "http_404"
     });
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
@@ -119,16 +139,18 @@ describe("readHostingerVm", () => {
       .mockResolvedValueOnce(jsonResponse(200, { state: "stopped" }));
     await expect(readHostingerVm({ token: "tok", vmId: "9", fetchImpl })).resolves.toEqual({
       power: "stopped",
-      state: "stopped"
+      state: "stopped",
+      reason: null
     });
-    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
   });
 
   it("returns unknown after two 5xx responses", async () => {
     const fetchImpl = vi.fn(async () => jsonResponse(503, {}));
     await expect(readHostingerVm({ token: "tok", vmId: "9", fetchImpl })).resolves.toEqual({
       power: "unknown",
-      state: null
+      state: null,
+      reason: "http_503"
     });
     expect(fetchImpl).toHaveBeenCalledTimes(2);
   });
@@ -140,7 +162,8 @@ describe("readHostingerVm", () => {
       .mockResolvedValueOnce(jsonResponse(200, { state: "running" }));
     await expect(readHostingerVm({ token: "tok", vmId: "9", fetchImpl })).resolves.toEqual({
       power: "running",
-      state: "running"
+      state: "running",
+      reason: null
     });
   });
 
@@ -150,15 +173,28 @@ describe("readHostingerVm", () => {
     });
     await expect(readHostingerVm({ token: "tok", vmId: "9", fetchImpl })).resolves.toEqual({
       power: "unknown",
-      state: null
+      state: null,
+      reason: "transport:reset"
     });
     expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("names a non-Error throw as transport:threw", async () => {
+    const fetchImpl = vi.fn(async () => {
+      throw "reset";
+    });
+    await expect(readHostingerVm({ token: "tok", vmId: "9", fetchImpl })).resolves.toEqual({
+      power: "unknown",
+      state: null,
+      reason: "transport:threw"
+    });
   });
 
   it("reads state from a { data } envelope and ignores a paginated body", async () => {
     const fetchImpl = vi
       .fn()
       .mockResolvedValueOnce(jsonResponse(200, { data: { state: "stopped" } }))
+      .mockResolvedValueOnce(jsonResponse(200, []))
       .mockResolvedValueOnce(
         jsonResponse(200, { data: { state: "stopped" }, meta: { total: 1 } })
       )
@@ -166,19 +202,103 @@ describe("readHostingerVm", () => {
       .mockResolvedValueOnce(jsonResponse(200, { data: "stopped" }));
     await expect(readHostingerVm({ token: "tok", vmId: "9", fetchImpl })).resolves.toEqual({
       power: "stopped",
-      state: "stopped"
+      state: "stopped",
+      reason: null
     });
     await expect(readHostingerVm({ token: "tok", vmId: "9", fetchImpl })).resolves.toEqual({
       power: "unknown",
-      state: null
+      state: null,
+      reason: "state_missing"
     });
     await expect(readHostingerVm({ token: "tok", vmId: "9", fetchImpl })).resolves.toEqual({
       power: "unknown",
-      state: null
+      state: null,
+      reason: "unreadable_body"
     });
     await expect(readHostingerVm({ token: "tok", vmId: "9", fetchImpl })).resolves.toEqual({
       power: "unknown",
-      state: null
+      state: null,
+      reason: "unreadable_body"
+    });
+  });
+
+  it("lets a maintenance status win over a running state", async () => {
+    const fetchImpl = vi.fn(async () =>
+      jsonResponse(200, { state: "running", status: "maintenance" })
+    );
+    await expect(readHostingerVm({ token: "tok", vmId: "9", fetchImpl })).resolves.toEqual({
+      power: "unknown",
+      state: "maintenance",
+      reason: "maintenance"
+    });
+  });
+
+  it("lets a list status of maintenance win over a running detail", async () => {
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse(200, { state: "running" }))
+      .mockResolvedValueOnce(
+        jsonResponse(200, {
+          data: [
+            null,
+            "skip",
+            [],
+            { id: 8, status: "maintenance" },
+            { id: 9, status: " Maintenance " }
+          ]
+        })
+      );
+    await expect(
+      readHostingerVm({ token: "tok", vmId: "9", baseUrl: "https://example.test/", fetchImpl })
+    ).resolves.toEqual({
+      power: "unknown",
+      state: " Maintenance ",
+      reason: "maintenance"
+    });
+    expect(fetchImpl.mock.calls[1]?.[0]).toBe("https://example.test/api/vps/v1/virtual-machines");
+
+    const ignored = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse(200, { state: "running" }))
+      .mockResolvedValueOnce(jsonResponse(200, [{ id: 9, status: "running" }]));
+    await expect(readHostingerVm({ token: "tok", vmId: "9", fetchImpl: ignored })).resolves.toEqual({
+      power: "running",
+      state: "running",
+      reason: null
+    });
+
+    const http = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse(200, { state: "stopped" }))
+      .mockResolvedValueOnce(jsonResponse(503, {}));
+    await expect(readHostingerVm({ token: "tok", vmId: "9", fetchImpl: http })).resolves.toEqual({
+      power: "stopped",
+      state: "stopped",
+      reason: null
+    });
+
+    const badJson = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse(200, { state: "running" }))
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: () => Promise.reject(new Error("bad"))
+      });
+    await expect(readHostingerVm({ token: "tok", vmId: "9", fetchImpl: badJson })).resolves.toEqual({
+      power: "running",
+      state: "running",
+      reason: null
+    });
+
+    const boom = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse(200, { state: "running" }))
+      .mockRejectedValueOnce(new Error("list down"));
+    await expect(readHostingerVm({ token: "tok", vmId: "9", fetchImpl: boom })).resolves.toEqual({
+      power: "running",
+      state: "running",
+      reason: null
     });
   });
 
@@ -244,5 +364,110 @@ describe("postHostingerVmAction", () => {
     await expect(
       postHostingerVmAction({ token: "tok", vmId: "9", action: "start", fetchImpl })
     ).resolves.toEqual({ ok: false, status: 0 });
+  });
+});
+
+describe("hostingerListStatus", () => {
+  it("reads status from a bare list or a data envelope, and ignores the rest", () => {
+    expect(hostingerListStatus([{ id: 9, status: "maintenance" }], "9")).toBe("maintenance");
+    expect(hostingerListStatus({ data: [{ id: "9", status: "running" }] }, "9")).toBe("running");
+    expect(hostingerListStatus({ data: { id: 9 } }, "9")).toBeNull();
+    expect(hostingerListStatus(null, "9")).toBeNull();
+    expect(hostingerListStatus(1, "9")).toBeNull();
+    expect(hostingerListStatus([{ id: 9, status: "maintenance" }], " ")).toBeNull();
+    expect(hostingerListStatus([{ id: { nope: true }, status: "maintenance" }], "9")).toBeNull();
+    expect(hostingerListStatus([{ id: 4, status: "maintenance" }], "9")).toBeNull();
+    expect(hostingerListStatus([{ id: 9, status: 1 }], "9")).toBeNull();
+    expect(hostingerListStatus([[{ id: 9, status: "maintenance" }]], "9")).toBeNull();
+  });
+});
+
+describe("interpretHostingerFields", () => {
+  it("prefers maintenance on status, then state, and names a missing or non-string state", () => {
+    expect(interpretHostingerFields({ state: "running", status: " Maintenance " })).toEqual({
+      power: "unknown",
+      state: " Maintenance ",
+      reason: "maintenance"
+    });
+    expect(interpretHostingerFields({ state: "maintenance" })).toEqual({
+      power: "unknown",
+      state: "maintenance",
+      reason: "maintenance"
+    });
+    expect(interpretHostingerFields({ status: "running" })).toEqual({
+      power: "running",
+      state: "running",
+      reason: null
+    });
+    expect(interpretHostingerFields({ state: "" })).toEqual({
+      power: "unknown",
+      state: null,
+      reason: "state_missing"
+    });
+    expect(interpretHostingerFields({ state: 1 })).toEqual({
+      power: "unknown",
+      state: null,
+      reason: "state_not_string"
+    });
+    expect(interpretHostingerFields({})).toEqual({
+      power: "unknown",
+      state: null,
+      reason: "state_missing"
+    });
+    expect(interpretHostingerFields({ state: "starting-and-then-some-extra-words-past-forty" })).toMatchObject({
+      power: "unknown",
+      reason: "unrecognized:starting-and-then-some-extra-words-past-"
+    });
+  });
+});
+
+describe("pickVmRead", () => {
+  const running = { power: "running" as const, state: "running", reason: null };
+  const maintenance = { power: "unknown" as const, state: "maintenance", reason: "maintenance" };
+
+  it("lets maintenance win over a known power from the other source", () => {
+    expect(pickVmRead(maintenance, running)).toEqual({
+      power: "unknown",
+      state: "maintenance",
+      reason: "maintenance"
+    });
+    expect(pickVmRead(running, maintenance)).toEqual({
+      power: "unknown",
+      state: "maintenance",
+      reason: "maintenance"
+    });
+  });
+
+  it("prefers a known power, then combines two unknown reasons", () => {
+    const unknown = { power: "unknown" as const, state: null, reason: "http_503" };
+    expect(pickVmRead(running, unknown)).toEqual(running);
+    expect(pickVmRead(unknown, running)).toEqual(running);
+    expect(pickVmRead(unknown, { power: "unknown", state: "starting", reason: "unrecognized:starting" })).toEqual({
+      power: "unknown",
+      state: "starting",
+      reason: "platform:http_503;edge:unrecognized:starting"
+    });
+    expect(
+      pickVmRead(
+        { power: "unknown", state: "starting", reason: null },
+        { power: "unknown", state: null, reason: null }
+      )
+    ).toEqual({
+      power: "unknown",
+      state: "starting",
+      reason: "platform:unknown;edge:unknown"
+    });
+    expect(pickVmRead(null, null)).toEqual({ power: "unknown", state: null, reason: "missing_token" });
+    expect(pickVmRead(unknown, null)).toEqual(unknown);
+    expect(pickVmRead(null, running)).toEqual(running);
+  });
+
+  it("clips a combined reason at 180 characters", () => {
+    const long = "x".repeat(200);
+    const read = pickVmRead(
+      { power: "unknown", state: null, reason: long },
+      { power: "unknown", state: null, reason: long }
+    );
+    expect(read.reason?.length).toBe(180);
   });
 });

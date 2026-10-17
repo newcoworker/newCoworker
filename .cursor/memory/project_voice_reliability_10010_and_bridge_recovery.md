@@ -30,12 +30,23 @@ carrier voicemail can take it. No reservation on those paths.
 
 Auto-recovery waits for **2 consecutive** `voice_bridge_stale` rows (about 10
 minutes; a prior row within 12 minutes still counts). Then it reads Hostinger
-state. `stopped` calls POST /start. `running` SSHes
-`docker compose restart voice-bridge` through
-`/api/internal/voice-bridge-auto-recover`, and POST /restart is only the
-fallback. `suspended` is "server powered off" in the alert and is **not**
-started. Cooldown 30 minutes, max 3 attempts per 24 hours, stored as
-telemetry `voice_bridge_auto_recover`. A failed history read does not act.
+state. The Edge function does not have `HOSTINGER_API_TOKEN` (that secret
+lives on the Next.js app), so a direct GET from the cron used to return
+`unknown` before any HTTP call and recovery skipped. The cron now asks
+`/api/internal/voice-bridge-auto-recover` (`op: read_state`, `start`, or
+`restart`) using `AIFLOW_PLATFORM_URL`, then `APP_BASE_URL`, then
+`NEXT_PUBLIC_APP_URL`. An empty or unreadable state still acts: SSH restart
+the bridge, then POST /restart, then POST /start. `stopped` calls POST /start.
+`running` SSHes `docker compose restart voice-bridge`, and POST /restart is
+only the fallback. `suspended` is "server powered off" in the alert and is
+**not** started. `maintenance` is not a power action and does not burn an
+attempt: that state is the only trigger for a pool or purchased failover
+(see project_vps_maintenance_failover). A hung or stopped box does not fail
+over. Cooldown 30 minutes, max 3 attempts per 24 hours, stored as telemetry
+`voice_bridge_auto_recover`. A failed history read does not act. The unknown
+read now records a short reason (`missing_token`, `http_404`,
+`transport:...`, `unrecognized:...`). List `status: maintenance` wins over a
+detail `state` that still says running.
 Every attempt emails the platform owner, separate from the per-outage
 health mail (one alert per silent heartbeat, a reminder at
 VOICE_HEALTH_ALERT_THROTTLE_MINUTES, and one recovered mail when the
