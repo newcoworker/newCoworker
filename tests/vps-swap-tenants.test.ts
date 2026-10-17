@@ -737,33 +737,62 @@ describe("runSwapPhase", () => {
     const mid = world();
     const midRow = job();
     await runSwapPhase(midRow, mid.deps);
-    mid.deps.renewLock = async () => false;
-    mid.deps.claimLock = async () => false;
+    mid.calls.length = 0;
+    mid.deps.renewLock = async (id) => {
+      mid.calls.push(`renew:${id}`);
+      return id !== KYP;
+    };
+    mid.deps.claimLock = async (id) => {
+      mid.calls.push(`claim:${id}`);
+      return false;
+    };
     midRow.step_index = 1;
     expect(await runSwapPhase(midRow, mid.deps)).toBe("wait");
+    expect(mid.calls.filter((call) => call.startsWith("renew:"))).toEqual([
+      `renew:${KYP}`,
+      `renew:${SCAR}`
+    ]);
+    expect(mid.calls.filter((call) => call.startsWith("claim:"))).toEqual([`claim:${KYP}`]);
     expect(mid.logs.at(-1)).toMatch(/held by a hardware migration/);
     expect(mid.calls.some((call) => call.startsWith("pointer:"))).toBe(false);
 
     const shaken = world();
     const shakenRow = job();
     await runSwapPhase(shakenRow, shaken.deps);
-    shaken.deps.renewLock = async () => {
-      throw new Error("renew down");
+    shaken.calls.length = 0;
+    shaken.deps.renewLock = async (id) => {
+      shaken.calls.push(`renew:${id}`);
+      if (id === KYP) throw new Error("renew down");
+      return true;
     };
     shakenRow.step_index = 1;
     expect(await runSwapPhase(shakenRow, shaken.deps)).toBe("wait");
-    expect(shaken.logs.at(-1)).toMatch(/could not be renewed: renew down/);
+    expect(shaken.calls.filter((call) => call.startsWith("renew:"))).toEqual([
+      `renew:${KYP}`,
+      `renew:${SCAR}`
+    ]);
+    expect(shaken.logs.some((line) => line.includes("could not be renewed: renew down"))).toBe(true);
 
     const claimDown = world();
     const claimRow = job();
     await runSwapPhase(claimRow, claimDown.deps);
-    claimDown.deps.renewLock = async () => false;
-    claimDown.deps.claimLock = async () => {
-      throw new Error("claim down");
+    claimDown.calls.length = 0;
+    claimDown.deps.renewLock = async (id) => {
+      claimDown.calls.push(`renew:${id}`);
+      return false;
+    };
+    claimDown.deps.claimLock = async (id) => {
+      claimDown.calls.push(`claim:${id}`);
+      if (id === KYP) throw new Error("claim down");
+      return true;
     };
     claimRow.step_index = 1;
     expect(await runSwapPhase(claimRow, claimDown.deps)).toBe("wait");
-    expect(claimDown.logs.at(-1)).toMatch(/could not be claimed: claim down/);
+    expect(claimDown.calls.filter((call) => call.startsWith("claim:"))).toEqual([
+      `claim:${KYP}`,
+      `claim:${SCAR}`
+    ]);
+    expect(claimDown.logs.some((line) => line.includes("could not be claimed: claim down"))).toBe(true);
 
     const adopted = world();
     adopted.deps.renewLock = async (id) => {

@@ -596,13 +596,18 @@ export async function ensureSwapLocks(
   if (!ids) return "held";
   const inProgress = readSwapCheckpoint(job.params)?.backedUp === true;
   const owned: string[] = [];
+  let waiting = false;
   for (const id of ids) {
     const taken = inProgress
       ? await renewSwapLock(id, deps, owned)
       : await claimSwapLock(id, deps, owned);
+    if (taken === "wait") {
+      waiting = true;
+      continue;
+    }
     if (taken !== "owned") return taken;
   }
-  return "held";
+  return waiting ? "wait" : "held";
 }
 
 async function releaseSwapLocks(job: OpsJobRow, deps: SwapEngineDeps): Promise<void> {
