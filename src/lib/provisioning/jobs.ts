@@ -196,6 +196,40 @@ export async function getLastEnqueuedAtForPurpose(
   return Number.isNaN(at.getTime()) ? null : at;
 }
 
+/**
+ * The one provisioning_jobs row for this business, or null when there is none.
+ *
+ * `business_id` is the primary key, so this cannot return another tenant's
+ * job. Callers that decide a retry read `purpose` and `status` off this row
+ * and must ignore a snapshot whose `business_id` does not match the id they
+ * asked for.
+ */
+export async function getProvisioningJob(
+  businessId: string,
+  client?: SupabaseClient
+): Promise<{
+  business_id: string;
+  purpose: string | null;
+  status: string | null;
+  enqueued_at: string | null;
+} | null> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { data, error } = await db
+    .from("provisioning_jobs")
+    .select("business_id, purpose, status, enqueued_at")
+    .eq("business_id", businessId)
+    .maybeSingle();
+  if (error) throw new Error(`getProvisioningJob: ${error.message}`);
+  return (
+    (data as {
+      business_id: string;
+      purpose: string | null;
+      status: string | null;
+      enqueued_at: string | null;
+    } | null) ?? null
+  );
+}
+
 /** Terminal outcome for the business's job row. Best-effort at call sites. */
 export async function markProvisioningJobOutcome(
   businessId: string,

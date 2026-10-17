@@ -39,6 +39,10 @@ export function HardwareSizePanel({
   const [loading, setLoading] = useState(false);
   const [started, setStarted] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [retryConfirming, setRetryConfirming] = useState(false);
+  const [retryLoading, setRetryLoading] = useState(false);
+  const [retryStarted, setRetryStarted] = useState(false);
+  const [retryError, setRetryError] = useState<string | null>(null);
 
   async function handle() {
     if (!target) return;
@@ -63,6 +67,29 @@ export function HardwareSizePanel({
       setConfirming(false);
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function retryTermRenewal() {
+    setRetryLoading(true);
+    setRetryError(null);
+    try {
+      const res = await fetch(`/api/admin/vps/${businessId}/retry-term-renewal`, {
+        method: "POST"
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        setRetryError(json.error?.message ?? "Term-renewal retry failed");
+        setRetryConfirming(false);
+      } else {
+        setRetryStarted(true);
+        setRetryConfirming(false);
+      }
+    } catch {
+      setRetryError("Network error");
+      setRetryConfirming(false);
+    } finally {
+      setRetryLoading(false);
     }
   }
 
@@ -126,6 +153,62 @@ export function HardwareSizePanel({
         </div>
       )}
       {error && <p className="text-xs text-spark-orange">{error}</p>}
+      <div className="border-t border-parchment/10 pt-3 space-y-2">
+        {retryStarted ? (
+          <p className="text-sm text-signal-teal">
+            Term-renewal retry started for this tenant. Watch the ops inbox; a
+            &ldquo;completed&rdquo; or &ldquo;failed&rdquo; email arrives when it finishes
+            (typically 10 to 20 min).
+          </p>
+        ) : (
+          <>
+            <p className="text-xs text-parchment/40">
+              A failed term renewal is not picked up by the next daily sweep.
+              Retry buys a fresh box for this tenant only.
+            </p>
+            {!retryConfirming ? (
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => {
+                  setRetryConfirming(true);
+                  setConfirming(false);
+                  setRetryError(null);
+                }}
+              >
+                Retry failed term-renewal migration
+              </Button>
+            ) : (
+              <div className="space-y-2">
+                <p className="text-xs text-spark-orange">
+                  Buys a fresh box for this tenant only and runs the term-renewal
+                  migration again. Allowed only when their latest provisioning job
+                  is a failed term renewal and inventory has no newer box. The old
+                  box keeps renewing until cutover succeeds.
+                </p>
+                <div className="flex gap-2">
+                  <Button
+                    size="sm"
+                    variant="danger"
+                    onClick={retryTermRenewal}
+                    loading={retryLoading}
+                  >
+                    Confirm retry
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => setRetryConfirming(false)}
+                  >
+                    Back
+                  </Button>
+                </div>
+              </div>
+            )}
+            {retryError && <p className="text-xs text-spark-orange">{retryError}</p>}
+          </>
+        )}
+      </div>
     </div>
   );
 }
