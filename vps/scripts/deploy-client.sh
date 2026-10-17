@@ -524,6 +524,15 @@ else
   log "WARN: ${PERSIST_SRC} missing; swapfile and sshd privsep dir were not refreshed"
 fi
 
+# Journald, the boot reporter, and the per-minute collector. The path is
+# derived from HEARTBEAT_SRC so a fleet deploy refreshes it with the heartbeat.
+TELEMETRY_SRC="${HEARTBEAT_SRC%/heartbeat.sh}/ensure-box-telemetry.sh"
+if [[ -f "${TELEMETRY_SRC}" ]]; then
+  bash "${TELEMETRY_SRC}" || log "WARN: box telemetry install failed"
+else
+  log "WARN: ${TELEMETRY_SRC} missing; journald and the boot reporter were not installed"
+fi
+
 # ------------------------------------------------------------------
 # 2b. Install ollama-keep-warm timer
 #

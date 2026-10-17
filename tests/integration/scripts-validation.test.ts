@@ -9,7 +9,9 @@ const SCRIPTS = [
   "vps/scripts/bootstrap.sh",
   "vps/scripts/deploy-client.sh",
   "vps/scripts/heartbeat.sh",
-  "vps/scripts/ensure-host-persistence.sh"
+  "vps/scripts/ensure-host-persistence.sh",
+  "vps/scripts/box-telemetry.sh",
+  "vps/scripts/ensure-box-telemetry.sh"
 ] as const;
 
 describe("VPS shell scripts (bash -n)", () => {

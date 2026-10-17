@@ -1,0 +1,62 @@
+import { assertCronAuth } from "@/lib/cron-auth";
+import { errorResponse, successResponse, handleRouteError } from "@/lib/api-response";
+import { withSweepRun } from "@/lib/cron/sweep-run";
+import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import { HostingerClient, DEFAULT_HOSTINGER_BASE_URL } from "@/lib/hostinger/client";
+import { insertBoxEvents } from "@/lib/vps/box-events";
+import { runHostingerHistorySweep } from "@/lib/vps/hostinger-box-snapshot";
+
+export const maxDuration = 60;
+export const runtime = "nodejs";
+
+type BizRow = { id: string; hostinger_vps_id: string | null; status: string | null };
+
+async function runSweep(request: Request): Promise<Response> {
+  if (!assertCronAuth(request)) {
+    return errorResponse("FORBIDDEN", "Invalid cron bearer", 403);
+  }
+  try {
+    const token = (process.env.HOSTINGER_API_TOKEN ?? "").trim();
+    if (!token) {
+      return successResponse({ considered: 0, snapshotted: 0, errors: [], skipped: "no_token" });
+    }
+    const db = await createSupabaseServiceClient();
+    const nowMs = Date.now();
+    const client = new HostingerClient({
+      baseUrl: process.env.HOSTINGER_API_BASE_URL ?? DEFAULT_HOSTINGER_BASE_URL,
+      token
+    });
+    const result = await runHostingerHistorySweep({
+      nowMs,
+      listCandidates: async () => {
+        const { data, error } = await db
+          .from("businesses")
+          .select("id, hostinger_vps_id, status")
+          .not("hostinger_vps_id", "is", null)
+          .limit(200);
+        if (error) throw new Error(error.message);
+        return (data ?? []) as BizRow[];
+      },
+      listRecentActions: async () => {
+        const { data, error } = await db
+          .from("vps_box_events")
+          .select("business_id, observed_at")
+          .eq("kind", "hostinger_actions")
+          .order("observed_at", { ascending: false })
+          .limit(500);
+        if (error) throw new Error(error.message);
+        return (data ?? []) as { business_id: string; observed_at: string }[];
+      },
+      listActions: (vmId) => client.listActions(vmId),
+      getVirtualMachine: (vmId) => client.getVirtualMachine(vmId),
+      insert: async (businessId, events) => {
+        await insertBoxEvents(db, businessId, events, nowMs);
+      }
+    });
+    return successResponse(result);
+  } catch (err) {
+    return handleRouteError(err);
+  }
+}
+
+export const POST = withSweepRun("vps-box-history", runSweep);
