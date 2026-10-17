@@ -726,6 +726,16 @@ function StepBody({ step, coworkerEmail }: { step: FlowStep; coworkerEmail?: str
           <Row label="Saves the result as" value={step.saveAs} mono />
         </>
       );
+    case "check_calendar":
+      return (
+        <>
+          {step.emailTemplate && <Row label="Email" value={step.emailTemplate} mono />}
+          {step.phoneTemplate && <Row label="Phone" value={step.phoneTemplate} mono />}
+          {step.nameTemplate && <Row label="Name" value={step.nameTemplate} mono />}
+          <Row label="Days ahead" value={String(step.days ?? 14)} />
+          <Row label="Saves yes or no as" value={step.saveAs} mono />
+        </>
+      );
     case "warm_call":
       return (
         <>

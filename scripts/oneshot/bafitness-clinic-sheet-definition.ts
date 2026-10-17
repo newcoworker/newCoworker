@@ -27,7 +27,7 @@ export const BAFITNESS_CLINIC_FLOW_NAME = "Clinic sheet patient call";
 export const BAFITNESS_STOCK_FOLLOWUP_NAME = "Lead follow-up (white-glove build)";
 export const BAFITNESS_CLINIC_SOURCE = "clinic_google_sheet";
 export const BAFITNESS_BOOKING_URL =
-  "https://cal.com/coachbrett/glp-1-weight-loss-strategy-call";
+  "https://cal.com/coachbrett/intro-to-10-day-wellness-coaching";
 /** Middle of the 5-to-10 minute window he asked for. */
 export const BAFITNESS_CALL_DELAY_MINUTES = 7;
 /**
@@ -96,7 +96,7 @@ Do not open with "Would you like to schedule?" They already have access. Schedul
 
 BOOKING
 Book the appointment while you have them on the phone when you can see open times. If you cannot see the calendar, give them this link and do not say a time was booked: ${BAFITNESS_BOOKING_URL}
-That page is the GLP-1 Weight Loss Strategy Call. Do not give any other booking page.
+That page is the intro to 10-day wellness coaching. Do not give any other booking page.
 Ask: "What usually works better for you, earlier in the day or later?"
 Then offer two available choices when you have them. Two choices beat "When are you available?"
 Verify name, email, appointment date, appointment time, time zone when needed, and the best phone number for Coach Brett to call.

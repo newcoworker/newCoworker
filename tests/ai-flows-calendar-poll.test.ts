@@ -2234,7 +2234,12 @@ describe("calendar account pin and per-guest fan-out", () => {
       2,
       expect.objectContaining({
         dedupeKey: "cal:EV1:guest:nophone@guest.co",
-        vars: { guest_email: "nophone@guest.co", guest_name: "No Phone", guest_phone: "none" }
+        vars: {
+          guest_email: "nophone@guest.co",
+          guest_name: "No Phone",
+          guest_phone: "none",
+          client_first_name: ""
+        }
       }),
       expect.anything()
     );
@@ -2459,7 +2464,8 @@ describe("calendar account pin and per-guest fan-out", () => {
         vars: {
           guest_email: "pat@guest.co",
           guest_name: "Pat Guest",
-          guest_phone: "+15555550991"
+          guest_phone: "+15555550991",
+          client_first_name: "Pat"
         }
       }),
       expect.anything()
@@ -3199,7 +3205,8 @@ describe("fireCalendarTriggersForPushedEvent", () => {
         vars: {
           guest_email: "pat@guest.co",
           guest_name: "Pat Guest",
-          guest_phone: "+15555550991"
+          guest_phone: "+15555550991",
+          client_first_name: "Pat"
         }
       }),
       expect.anything()

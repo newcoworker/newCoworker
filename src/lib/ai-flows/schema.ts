@@ -96,6 +96,9 @@ export const FLOW_STEP_TYPES = [
   "branch",
   "goal",
   "math",
+  // Search the calendars this business reads and save "yes" when the
+  // person already has an upcoming event. A "yes" skips later outreach.
+  "check_calendar",
   "route_to_team",
   // Offer the owner a live bridge to a new lead: text "Reply 1 and I'll call
   // you, then connect {first}", and on "1" call the owner from the business
@@ -203,7 +206,13 @@ export const ENGINE_PROVIDED_VARS = [
    */
   "guest_email",
   "guest_name",
-  "guest_phone"
+  "guest_phone",
+  /**
+   * First name taken from a calendar event title ("Connect - Jane Smith"
+   * yields Jane), falling back to the guest's display name. "" when neither
+   * names a person, so a greeting collapses cleanly.
+   */
+  "client_first_name"
 ] as const;
 
 /** The UI action kinds a browse_action step may perform. */
@@ -287,6 +296,9 @@ export const TRIGGER_SCOPE_KEYS = [
   "guest_email",
   "guest_name",
   "guest_phone",
+  // First name parsed from the event title, else the guest display name.
+  // "" when the title is only "Connect" and the attendee has no real name.
+  "client_first_name",
   // First image attached to the triggering message: an inbound MMS photo
   // (Telnyx media URL) or an inbound tenant-mailbox email attachment
   // (`email-attachments:<path>` ref). "" on every other channel, used by
@@ -1422,6 +1434,19 @@ const nonBranchStepMembers = [
     saveAs: varName,
     when: whenSchema.optional()
   }),
+  // Search every calendar the business reads. "yes" means an upcoming
+  // event matches the rendered email, phone, or name. The worker then
+  // skips later lead-facing sends the same way a pre-send booking hit does.
+  z.object({
+    id: stepId,
+    type: z.literal("check_calendar"),
+    emailTemplate: z.string().min(1).max(300).optional(),
+    phoneTemplate: z.string().min(1).max(300).optional(),
+    nameTemplate: z.string().min(1).max(300).optional(),
+    days: z.number().int().min(1).max(60).optional(),
+    saveAs: varName,
+    when: whenSchema.optional()
+  }),
   // Park the run until the phone in phoneVar texts back (reply lands in
   // {{vars.<saveAs>}}, default reply_text) or timeoutMinutes elapses
   // ({{vars.<saveAs>}} = "no_reply" → the no-reply branch; a named sentinel
@@ -2487,6 +2512,8 @@ function templateStringsForStep(step: FlowStep): string[] {
     // so they get the same scope checking as any other template.
     case "math":
       return [step.left, step.right ?? ""];
+    case "check_calendar":
+      return [step.emailTemplate ?? "", step.phoneTemplate ?? "", step.nameTemplate ?? ""];
     case "sleep":
       return [step.untilDateTemplate ?? "", step.relativeToTemplate ?? ""];
     case "generate_image":
@@ -3062,6 +3089,19 @@ export function validateDefinitionSemantics(def: AiFlowDefinition): string[] {
       }
     }
 
+    // check_calendar: a lookup with no email, phone, or name cannot match
+    // anyone, so reject it at author time instead of saving "no" forever.
+    if (step.type === "check_calendar") {
+      const templates = [step.emailTemplate, step.phoneTemplate, step.nameTemplate].filter(
+        (template) => typeof template === "string" && template.trim().length > 0
+      );
+      if (templates.length === 0) {
+        issues.push(
+          `Step "${step.id}" needs an email, phone, or name to look up on the calendar.`
+        );
+      }
+    }
+
     // wait_for_reply watches the phone an EARLIER step produced (same scope
     // rule as upsert_customer.phoneVar).
     if (
@@ -3623,6 +3663,8 @@ export function validateDefinitionSemantics(def: AiFlowDefinition): string[] {
     } else if (step.type === "generate_image") {
       vars.add(step.saveAs);
     } else if (step.type === "math") {
+      vars.add(step.saveAs);
+    } else if (step.type === "check_calendar") {
       vars.add(step.saveAs);
     } else if (step.type === "share_document" && step.saveAs) {
       vars.add(step.saveAs);

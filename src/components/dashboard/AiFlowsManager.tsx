@@ -669,6 +669,16 @@ function newStep(type: FlowStep["type"], examples: AiFlowExampleCopy): FlowStep 
       return { id, type, label: "Appointment booked", events: [{ kind: "appointment_booked" }] };
     case "math":
       return { id, type, operation: "add", left: "{{vars.lead_score}}", right: "10", saveAs: "lead_score" };
+    case "check_calendar":
+      return {
+        id,
+        type,
+        emailTemplate: "{{vars.lead_email}}",
+        phoneTemplate: "{{vars.lead_phone}}",
+        nameTemplate: "{{vars.lead_name}}",
+        days: 14,
+        saveAs: "already_scheduled"
+      };
     case "branch":
       // Authored via the visual canvas builder; the classic form never offers
       // this type (NON_VOICE_STEP_TYPES filters it) but the switch stays
@@ -6238,6 +6248,49 @@ function StepFields({
           Use the result in later conditions and branches (e.g. lead scoring, &quot;renewal
           within 30 days&quot;). A value that isn&apos;t a number/date saves
           &quot;not_a_number&quot; instead of failing the workflow.
+        </p>
+      </div>
+    );
+  }
+  if (step.type === "check_calendar") {
+    return (
+      <div className="space-y-2">
+        <Field
+          label="Email to look up"
+          value={step.emailTemplate ?? ""}
+          onChange={(v) => patchStep(index, { emailTemplate: v.trim() ? v : undefined })}
+          help="Usually {{vars.lead_email}}."
+        />
+        <Field
+          label="Phone to look up"
+          value={step.phoneTemplate ?? ""}
+          onChange={(v) => patchStep(index, { phoneTemplate: v.trim() ? v : undefined })}
+          help="Usually {{vars.lead_phone}}."
+        />
+        <Field
+          label="Name to look up"
+          value={step.nameTemplate ?? ""}
+          onChange={(v) => patchStep(index, { nameTemplate: v.trim() ? v : undefined })}
+          help="Usually {{vars.lead_name}}. A name matches whole words."
+        />
+        <Field
+          label="Days ahead"
+          value={String(step.days ?? 14)}
+          onChange={(v) => {
+            const n = Number(v);
+            patchStep(index, {
+              days: Number.isFinite(n) ? Math.min(60, Math.max(1, Math.round(n))) : undefined
+            });
+          }}
+        />
+        <Field
+          label="Save yes or no as"
+          value={step.saveAs}
+          onChange={(v) => patchStep(index, { saveAs: v })}
+        />
+        <p className="text-[11px] text-parchment/40">
+          A yes means they already have an appointment on a calendar you have connected, so
+          later texts, emails, and calls in this workflow are skipped.
         </p>
       </div>
     );

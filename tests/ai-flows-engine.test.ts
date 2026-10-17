@@ -1842,14 +1842,25 @@ describe("seedCalendarGuestVars", () => {
   it("seeds none and empty strings only when the guest vars are missing", () => {
     const fresh: Record<string, unknown> = {};
     seedCalendarGuestVars(fresh);
-    expect(fresh).toEqual({ guest_phone: "none", guest_email: "", guest_name: "" });
+    expect(fresh).toEqual({
+      guest_phone: "none",
+      guest_email: "",
+      guest_name: "",
+      client_first_name: ""
+    });
 
-    const kept = { guest_phone: "+15555550991", guest_email: "a@b.co", guest_name: "Ada" };
+    const kept = {
+      guest_phone: "+15555550991",
+      guest_email: "a@b.co",
+      guest_name: "Ada",
+      client_first_name: "Ada"
+    };
     seedCalendarGuestVars(kept);
     expect(kept).toEqual({
       guest_phone: "+15555550991",
       guest_email: "a@b.co",
-      guest_name: "Ada"
+      guest_name: "Ada",
+      client_first_name: "Ada"
     });
   });
 });

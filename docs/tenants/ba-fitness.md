@@ -73,9 +73,13 @@ Read live: `tsx debug/flow-poll.ts d2d421a8-47ef-4a1d-b8af-7e86a02a95f1`.
 | Flow | State | Note |
 | --- | --- | --- |
 | Lead follow-up (white-glove build) | **off** | Stock webhook SMS ("book a visit"). Created disabled with the account. The owner asked the dashboard chat to delete it on 2026-09-23, then deleted it himself from the AiFlows trash icon at 14:24 UTC. It was restored and enabled the same day before we knew the delete was his. `bafitness-clinic-sheet-calls.ts` turns it back off. Do not enable it: the copy is the stock template, and its customer upsert would also fire the welcome email |
-| GLP-1 Google Sheet Automation | on | Not a sheet watcher. Trigger is `contact_created`. It emails `{{vars.lead_email}}` a welcome from Coach Brett Douglas. `{{vars.lead_name.first}}` is a real first-name suffix, so that greeting is fine. It fires for every new contact, which is why the clinic call flow does not create one |
-| FB Patient + Clinic Quinn call | **on** | Webhook, source `facebook_lead_ads` only. Immediate text, then a 7 minute wait for a reply. A clear decline or stop during that wait closes the run and Quinn does not call. If they phone in during that wait, the engine's existing 2 hour pause holds the outbound call. This flow does not add a second wait. Otherwise she calls 09:00-18:00 America/New_York Mon-Fri (`outside: defer`). Texts after 21:00 wait until 09:00. Blank or `none` clinic_type is the patient script (better results from a GLP-1 program). Any other clinic_type is the clinic-owner partnership script. After the call, texts continue for about five days until they book, reply stop / clearly decline, or the last note goes out. An `appointment_booked` goal stops the rest. No email in this flow. No `upsert_customer`. Does not match `clinic_google_sheet` |
-| Clinic sheet patient call | **on** | Webhook, source `clinic_google_sheet` only. If the row has an email, sends Brett's 10-Day Jumpstart letter from `coachbrett@bafitness.net` (Outlook connection `4c8f27c4-fadf-4d6c-b380-090324a1edb4`). Texts Brett's alert cell that a patient was added, waits 7 minutes, then calls. Dane is Pacific. Other named clinics are Eastern. A blank clinic name or `none` notifies the owner and does not text him or dial. After the call, the same follow-up rule as Facebook: continue until booked, a clear decline, or the last note. Does not create a contact. |
+| GLP-1 Google Sheet Automation | **off** | Not a sheet watcher. Trigger is `contact_created`. It emails `{{vars.lead_email}}` a welcome from Coach Brett Douglas. `{{vars.lead_name.first}}` is a real first-name suffix, so that greeting is fine. It would fire for every new contact, which is why the clinic call flow does not create one. Leave it off |
+| FB Patient + Clinic Quinn call | **on** | Webhook, source `facebook_lead_ads` only. A `check_calendar` step looks 14 days ahead and skips the pitch when the person is already scheduled. Immediate text, then a 7 minute wait for a reply. A clear decline or stop during that wait closes the run and Quinn does not call. If they phone in during that wait, the engine's existing 2 hour pause holds the outbound call. This flow does not add a second wait. Otherwise she calls 09:00-18:00 America/New_York Mon-Fri (`outside: defer`). Texts after 21:00 wait until 09:00. Blank or `none` clinic_type is the patient script (better results from a GLP-1 program). Any other clinic_type is the clinic-owner partnership script. After the call, texts continue for about five days until they book, reply stop / clearly decline, or the last note goes out. An `appointment_booked` goal stops the rest. No email in this flow. No `upsert_customer`. Does not match `clinic_google_sheet` |
+| Clinic sheet patient call | **on** | Webhook, source `clinic_google_sheet` only. If the row has an email, sends Brett's 10-Day Jumpstart letter from `coachbrett@bafitness.net` (Outlook connection `4c8f27c4-fadf-4d6c-b380-090324a1edb4`). Texts Brett's alert cell that a patient was added, waits 7 minutes, then calls. Dane is Pacific. Other named clinics are Eastern. A blank clinic name or `none` notifies the owner and does not text him or dial. After a missed, unanswered, or failed call, Quinn texts the patient once from the business DID. A booking or a reply stops the rest. After the call, the same follow-up rule as Facebook: continue until booked, a clear decline, or the last note. Does not create a contact. |
+| BA Fitness Morning Connect | **on** | Calendar `event_start`, 24 hours ahead, then sleeps until 09:00 America/New_York. Fires when the event title contains `Connect` (any casing). The client's first name is the first real word in that title. Email goes out only when the guest has no phone, from Outlook `coachbrett@bafitness.net` (`4c8f27c4-fadf-4d6c-b380-090324a1edb4`). A phone gets a text instead. Both are written as Brett Douglas with BA Fitness. A reply is forwarded by text to the owner's cell. |
+| T3Body Morning Connect | **on** | Same shape as BA Fitness Morning Connect, on the T3 Body Google calendar. Email sends as `brett@t3body.com` (connection `e8c68aa9-ed39-4ca1-a2b1-94c391058af9`) and is signed Brett Douglas with T3 Body. Replies still go to the owner's cell. |
+| Adapted automation (Jersey promo) | **on** | Webhook. Before any booking pitch, `check_calendar` looks 14 days ahead on the calendars the business can read (including `brett.douglas.fitness@gmail.com`) by email, phone, or name. A match skips the outreach. |
+| Holiday Head Start Promo (Quinn Text) | **on** | Webhook, `campaign_engagement`. Same 14-day `check_calendar` step, using the subscriber email, phone, and name. A match skips the texts. |
 
 ## The call
 
@@ -83,11 +87,15 @@ Quinn, on behalf of Coach Brett Douglas. Script is the one he pasted in
 dashboard chat on 2026-09-23: book the intro call, no medical advice, no
 pricing, partner names only if the patient asks (Dane: Fletcher, Eros
 Vitality: Dr. Chris Potter, New Jersey Weight Loss Company: Al and Heidi).
-Patients book `https://cal.com/coachbrett/glp-1-weight-loss-strategy-call`.
-That is the clinic-sheet welcome email, the clinic-sheet texts and script,
-and the Facebook patient texts and script. Clinic owners book
-`https://cal.com/coachbrett/glp-1-clinic-coaching-partnership`. That is the
-Facebook clinic-owner texts and script only.
+Clinic-sheet patients book
+`https://cal.com/coachbrett/intro-to-10-day-wellness-coaching`. That is the
+clinic-sheet welcome email, the clinic-sheet texts, and the clinic-sheet
+script. Facebook ad patient leads still book
+`https://cal.com/coachbrett/glp-1-weight-loss-strategy-call`. Clinic owners
+book `https://cal.com/coachbrett/glp-1-clinic-coaching-partnership`. That is
+the Facebook clinic-owner texts and script only. The misspelled slug
+`glp-1-wieght-loss-strategy-call` is not a link. `bafitness-connect-calendar.ts`
+strips it from Quinn's memory.
 
 Cal.com connected 2026-09-28. Account Coach Brett Douglas, username
 `coachbrett`, email `bafitnessmarketing@gmail.com`. The booking webhook is
@@ -141,6 +149,9 @@ the row, so a later connect would start the switch back on.
 - Do not replay the Facebook test leads from 2026-09-23. They arrived before
   the FB Quinn call was live; replaying them would contact those people now
   that `FB Patient + Clinic Quinn call` is enabled.
+- Morning Connect matches any title that contains the letters Connect, in
+  any casing. A title such as "Reconnecting" or "Disconnected" also matches.
+  That is the rule he asked for.
 - Memory facts stored his three numbers as a bare `phone` predicate. The
   one-shot relabels the DID as `coworker_phone` and the forward number as
   `business_phone`. New owner-chat captures are told to keep the role.
@@ -164,5 +175,15 @@ the row, so a later connect would start the switch back on.
   again 2026-09-28 for the Cal.com booked stop, then again 2026-09-30 so
   patients get the strategy-call link and clinic owners get the partnership
   link.
+- `bafitness-connect-calendar.ts` patches the live rows in place. Morning
+  Connect (BA Fitness and T3 Body) matches any title that contains Connect,
+  greets the first name from the title, and is written as Brett. Clinic
+  sheet, Facebook, Jersey (`Adapted automation`), and Holiday Head Start
+  gain a `check_calendar` step that looks 14 days ahead and skips booking
+  outreach when the person is already scheduled. The clinic-sheet missed or
+  unanswered call gets one Quinn text from the business number. Memory loses
+  the misspelled strategy-call slug. Dry-run by default. Apply after merge:
+  `npx tsx scripts/oneshot/bafitness-connect-calendar.ts --business d2d421a8-47ef-4a1d-b8af-7e86a02a95f1`
+  then the same command with `--apply`. Merging does not write the rows.
 - `mint-kin-zapier-key.ts` minted the Zapier key (shared script, not
   BA-specific). The plaintext was shown once and is not stored here.
