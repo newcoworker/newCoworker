@@ -8,9 +8,12 @@
  */
 
 import {
+  bodyIlikeOrFilter,
   likelyOutageCause,
   type BoxEvidence
 } from "../../../supabase/functions/_shared/box_outage_cause";
+
+export { BOX_CAUSE_KERNEL_NEEDLES } from "../../../supabase/functions/_shared/box_outage_cause";
 
 const BOX_EVENT_RETENTION_DAYS = 30;
 const BOX_EVENT_BODY_MAX = 24_000;
@@ -54,6 +57,25 @@ const SAMPLE_KIND_SET = new Set<string>(BOX_TIMELINE_SAMPLE_KINDS);
 export const BOX_TIMELINE_SIGNAL_KINDS: readonly BoxEventKind[] = BOX_EVENT_KINDS.filter(
   (kind) => !SAMPLE_KIND_SET.has(kind)
 );
+
+/** Boot, stop, and Hostinger rows. Their own limit, so SSH noise cannot push them off. */
+export const BOX_TIMELINE_ANCHOR_KINDS = [
+  "shutdown",
+  "boot",
+  "journal_excerpt",
+  "heartbeat_error",
+  "hostinger_state",
+  "hostinger_actions",
+  "hostinger_metrics"
+] as const satisfies readonly BoxEventKind[];
+
+/** Kinds the collector writes again every minute. Keep only a short recent tail. */
+export const BOX_TIMELINE_REPEAT_KINDS = [
+  "docker_event",
+  "kernel_ring",
+  "unit_failure",
+  "ssh_auth"
+] as const satisfies readonly BoxEventKind[];
 
 function isBoxEventKind(value: string): value is BoxEventKind {
   return KIND_SET.has(value);
@@ -146,6 +168,7 @@ type ListQuery = {
   eq: (column: string, value: string) => ListQuery;
   gte: (column: string, value: string) => ListQuery;
   in: (column: string, values: readonly string[]) => ListQuery;
+  or: (filters: string) => ListQuery;
   order: (column: string, options: { ascending: boolean }) => ListQuery;
   limit: (n: number) => ListResult;
 };
@@ -160,7 +183,7 @@ export async function listBoxEvents(
   db: BoxEventListClient,
   businessId: string,
   sinceIso: string,
-  options?: { limit?: number; kinds?: readonly string[] }
+  options?: { limit?: number; kinds?: readonly string[]; bodyNeedles?: readonly string[] }
 ): Promise<BoxEventRow[]> {
   let query = db
     .from("vps_box_events")
@@ -168,6 +191,8 @@ export async function listBoxEvents(
     .eq("business_id", businessId)
     .gte("observed_at", sinceIso);
   if (options?.kinds && options.kinds.length > 0) query = query.in("kind", options.kinds);
+  const needleFilter = bodyIlikeOrFilter(options?.bodyNeedles ?? []);
+  if (needleFilter) query = query.or(needleFilter);
   const { data, error } = await query
     .order("observed_at", { ascending: false })
     .limit(options?.limit ?? 80);
@@ -211,6 +236,38 @@ function correlateTimeline(
       nearOutage: label !== null,
       outageLabel: label
     };
+  });
+}
+
+function spreadEntries(entries: readonly TimelineEntry[], count: number): TimelineEntry[] {
+  if (entries.length <= count) return [...entries];
+  const step = (entries.length - 1) / (count - 1);
+  return Array.from({ length: count }, (_, index) => entries[Math.round(index * step)]);
+}
+
+/**
+ * The card shows anchors and a few repeating rows on their own, plus a
+ * spread of the two-hour host samples. A single newest-50 slice would be
+ * only the last minutes of CPU.
+ */
+export function selectTimelineEntries(entries: readonly TimelineEntry[]): TimelineEntry[] {
+  const signals = entries.filter((entry) => !SAMPLE_KIND_SET.has(entry.kind));
+  const metrics = entries.filter((entry) => entry.kind === "host_metrics");
+  const other = entries.filter((entry) => SAMPLE_KIND_SET.has(entry.kind) && entry.kind !== "host_metrics");
+  const seen = new Set<string>();
+  const picked = [...signals.slice(0, 40), ...spreadEntries(metrics, 12), ...other.slice(0, 8)].filter(
+    (entry) => {
+      const key = `${entry.kind}\n${entry.at}\n${entry.body.slice(0, 80)}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    }
+  );
+  return picked.sort((a, b) => {
+    const left = Date.parse(b.at);
+    const right = Date.parse(a.at);
+    if (!Number.isFinite(left) || !Number.isFinite(right)) return 0;
+    return left - right;
   });
 }
 

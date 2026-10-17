@@ -13,20 +13,55 @@ export type BoxEvidence = {
 /** Written every minute. Kept out of the cause window so a boot or OOM is not pushed off the end. */
 export const BOX_CAUSE_SNAPSHOT_KINDS = ["ntp", "disk_health", "container_stats"] as const;
 
-/** Rare rows. The cause query reads these across the whole outage window. */
-export const BOX_CAUSE_SIGNAL_KINDS = [
-  "docker_event",
-  "kernel_ring",
-  "unit_failure",
-  "ssh_auth",
-  "heartbeat_error",
+/**
+ * One row per boot, stop, or Hostinger snapshot. Query these on their own
+ * limit. They must not share a newest-N cap with minute noise.
+ */
+export const BOX_CAUSE_ANCHOR_KINDS = [
   "shutdown",
   "boot",
   "journal_excerpt",
+  "heartbeat_error",
   "hostinger_state",
   "hostinger_actions",
   "hostinger_metrics"
 ] as const;
+
+/** Emitted again every minute while the condition is still true. */
+export const BOX_CAUSE_REPEAT_KINDS = ["docker_event", "unit_failure", "ssh_auth"] as const;
+
+/**
+ * kernel_ring is also repeated. These phrases are the lines the cause
+ * function treats as an OOM, a panic, or a disk I/O error, so the query
+ * keeps them across the whole window instead of only the newest warnings.
+ */
+export const BOX_CAUSE_KERNEL_NEEDLES = [
+  "out of memory",
+  "oom-kill",
+  "oomkilled=true",
+  "killed process",
+  "kernel panic",
+  "hung_task",
+  "blocked for more than",
+  "i/o error",
+  "buffer i/o error"
+] as const;
+
+/** Anchors, kernel, and the repeating kinds. Do not query this list with one shared limit. */
+export const BOX_CAUSE_SIGNAL_KINDS = [
+  ...BOX_CAUSE_REPEAT_KINDS,
+  "kernel_ring",
+  ...BOX_CAUSE_ANCHOR_KINDS
+] as const;
+
+/** PostgREST `or` filter. Commas and parentheses would split the filter, so they are stripped. */ // pragma: allowlist secret
+export function bodyIlikeOrFilter(needles: readonly string[]): string {
+  return needles
+    .map((needle) => needle.replace(/[,()]/g, "").trim())
+    .filter((needle) => needle.length > 0)
+    .map((needle) => `body.ilike.*${needle}*`)
+    .join(",");
+}
 
 function blob(events: readonly BoxEvidence[]): string {
   return events.map((event) => `${event.kind}\n${event.body}`).join("\n").toLowerCase();

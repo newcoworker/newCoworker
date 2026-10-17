@@ -79,10 +79,13 @@ import { byosBoxId } from "@/lib/provisioning/byos";
 import { getActiveVpsSshKey } from "@/lib/db/vps-ssh-keys";
 import { getLatestVpsPostureReport } from "@/lib/db/vps-posture";
 import {
+  BOX_CAUSE_KERNEL_NEEDLES,
+  BOX_TIMELINE_ANCHOR_KINDS,
+  BOX_TIMELINE_REPEAT_KINDS,
   BOX_TIMELINE_SAMPLE_KINDS,
-  BOX_TIMELINE_SIGNAL_KINDS,
   buildAdminTimeline,
   listBoxEvents,
+  selectTimelineEntries,
   type BoxEventListClient,
   type TimelineEntry
 } from "@/lib/vps/box-events";
@@ -157,25 +160,39 @@ export default async function BusinessDetailPage({
     const telemetryDb = (await createSupabaseServiceClient()) as unknown as BoxEventListClient;
     const weekAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
     const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
-    const [signal, metrics] = await Promise.all([
+    const otherSampleKinds = BOX_TIMELINE_SAMPLE_KINDS.filter((kind) => kind !== "host_metrics");
+    const [anchors, repeats, kernel, metrics, otherSamples] = await Promise.all([
       listBoxEvents(telemetryDb, businessId, weekAgo, {
-        limit: 80,
-        kinds: BOX_TIMELINE_SIGNAL_KINDS
+        limit: 40,
+        kinds: BOX_TIMELINE_ANCHOR_KINDS
+      }),
+      listBoxEvents(telemetryDb, businessId, weekAgo, {
+        limit: 8,
+        kinds: BOX_TIMELINE_REPEAT_KINDS
+      }),
+      listBoxEvents(telemetryDb, businessId, weekAgo, {
+        limit: 20,
+        kinds: ["kernel_ring"],
+        bodyNeedles: BOX_CAUSE_KERNEL_NEEDLES
       }),
       listBoxEvents(telemetryDb, businessId, twoHoursAgo, {
-        limit: 24,
-        kinds: BOX_TIMELINE_SAMPLE_KINDS
+        limit: 120,
+        kinds: ["host_metrics"]
+      }),
+      listBoxEvents(telemetryDb, businessId, twoHoursAgo, {
+        limit: 8,
+        kinds: otherSampleKinds
       })
     ]);
     const built = buildAdminTimeline(
-      [...signal, ...metrics].map((row) => ({
+      [...anchors, ...repeats, ...kernel, ...metrics, ...otherSamples].map((row) => ({
         observedAt: row.observed_at,
         kind: row.kind,
         body: row.body
       })),
       timelineMarkers
     );
-    boxTimeline = built.entries;
+    boxTimeline = selectTimelineEntries(built.entries);
     boxTimelineCause = built.likelyCause;
   } catch (err) {
     boxTimelineError = err instanceof Error ? err.message : "timeline unread";
@@ -1061,7 +1078,7 @@ export default async function BusinessDetailPage({
           <p className="text-parchment/40 text-xs">No box evidence in this window.</p>
         ) : (
           <ul className="space-y-2 max-h-96 overflow-y-auto">
-            {boxTimeline.slice(0, 50).map((entry, index) => (
+            {boxTimeline.map((entry, index) => (
               <li key={`${index}:${entry.kind}:${entry.at}`} className="text-xs">
                 <div className="flex items-center gap-2">
                   <span className="font-mono text-parchment/70">{entry.kind}</span>

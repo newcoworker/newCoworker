@@ -1,5 +1,27 @@
 import { describe, expect, it } from "vitest";
-import { likelyOutageCause } from "../supabase/functions/_shared/box_outage_cause";
+import {
+  BOX_CAUSE_ANCHOR_KINDS,
+  BOX_CAUSE_KERNEL_NEEDLES,
+  BOX_CAUSE_REPEAT_KINDS,
+  BOX_CAUSE_SIGNAL_KINDS,
+  bodyIlikeOrFilter,
+  likelyOutageCause
+} from "../supabase/functions/_shared/box_outage_cause";
+
+describe("cause query splits", () => {
+  it("keeps anchors off the repeating-kind list and builds an ilike filter", () => {
+    expect(BOX_CAUSE_ANCHOR_KINDS).toContain("boot");
+    expect(BOX_CAUSE_ANCHOR_KINDS).not.toContain("ssh_auth");
+    expect(BOX_CAUSE_REPEAT_KINDS).toContain("ssh_auth");
+    expect(BOX_CAUSE_REPEAT_KINDS).not.toContain("kernel_ring");
+    expect([...BOX_CAUSE_SIGNAL_KINDS].sort()).toEqual(
+      [...BOX_CAUSE_ANCHOR_KINDS, ...BOX_CAUSE_REPEAT_KINDS, "kernel_ring"].sort()
+    );
+    expect(bodyIlikeOrFilter(BOX_CAUSE_KERNEL_NEEDLES)).toContain("body.ilike.*out of memory*");
+    expect(bodyIlikeOrFilter(["a,b", "  ", "(panic)"])).toBe("body.ilike.*ab*,body.ilike.*panic*");
+    expect(bodyIlikeOrFilter([])).toBe("");
+  });
+});
 
 describe("likelyOutageCause", () => {
   it("says when nothing has been shipped", () => {

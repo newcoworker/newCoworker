@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   BOX_TIMELINE_SAMPLE_KINDS,
@@ -6,7 +8,9 @@ import {
   insertBoxEvents,
   listBoxEvents,
   redactBoxEventBody,
-  type BoxEventRow
+  selectTimelineEntries,
+  type BoxEventRow,
+  type TimelineEntry
 } from "@/lib/vps/box-events";
 
 const NOW = Date.parse("2026-10-17T12:00:00.000Z");
@@ -43,6 +47,10 @@ function listDb(result: { data: BoxEventRow[] | null; error: { message: string }
     gte: () => query,
     in: (_column: string, values: readonly string[]) => {
       calls.push(values.join(","));
+      return query;
+    },
+    or: (filter: string) => {
+      calls.push(filter);
       return query;
     },
     order: () => query,
@@ -155,6 +163,12 @@ describe("listBoxEvents", () => {
     expect(db.calls).toEqual(["boot"]);
     const empty = listDb({ data: null, error: null });
     expect(await listBoxEvents(empty, BIZ, "2026-10-01T00:00:00.000Z", { kinds: [] })).toEqual([]);
+    const needles = listDb({ data: [row], error: null });
+    await listBoxEvents(needles, BIZ, "2026-10-01T00:00:00.000Z", {
+      kinds: ["kernel_ring"],
+      bodyNeedles: ["out of memory", ","]
+    });
+    expect(needles.calls).toEqual(["kernel_ring", "body.ilike.*out of memory*"]);
   });
 
   it("throws on a read error", async () => {
@@ -206,5 +220,68 @@ describe("buildAdminTimeline", () => {
     );
     expect(built.entries).toHaveLength(2);
     expect(built.likelyCause).toBe("No single cause stood out in the shipped evidence.");
+  });
+});
+
+function entry(partial: Pick<TimelineEntry, "at" | "kind" | "body">): TimelineEntry {
+  return { nearOutage: false, outageLabel: null, ...partial };
+}
+
+describe("selectTimelineEntries", () => {
+  it("keeps an old boot and spreads two hours of host samples", () => {
+    const metrics = Array.from({ length: 120 }, (_, index) =>
+      entry({
+        at: new Date(Date.parse("2026-10-17T12:00:00.000Z") - index * 60_000).toISOString(),
+        kind: "host_metrics",
+        body: `cpu=${index}`
+      })
+    );
+    const boot = entry({ at: "2026-10-17T06:00:00.000Z", kind: "boot", body: "packages_pending=no" });
+    const logs = Array.from({ length: 10 }, (_, index) =>
+      entry({
+        at: new Date(Date.parse("2026-10-17T11:00:00.000Z") - index * 60_000).toISOString(),
+        kind: "bridge_log",
+        body: `log ${index}`
+      })
+    );
+    const picked = selectTimelineEntries([boot, { ...boot }, ...metrics, ...logs]);
+    const shownMetrics = picked.filter((row) => row.kind === "host_metrics");
+    expect(picked.filter((row) => row.kind === "boot")).toHaveLength(1);
+    expect(shownMetrics).toHaveLength(12);
+    expect(shownMetrics[0]?.body).toBe("cpu=0");
+    expect(shownMetrics.at(-1)?.body).toBe("cpu=119");
+    expect(picked.filter((row) => row.kind === "bridge_log")).toHaveLength(8);
+  });
+
+  it("keeps a short sample and caps a repeating flood", () => {
+    const short = selectTimelineEntries([
+      entry({ at: "nope", kind: "boot", body: "a" }),
+      entry({ at: "2026-10-17T12:00:00.000Z", kind: "host_metrics", body: "cpu=1" }),
+      entry({ at: "2026-10-17T11:00:00.000Z", kind: "host_metrics", body: "cpu=2" })
+    ]);
+    expect(short.filter((row) => row.kind === "host_metrics")).toHaveLength(2);
+    expect(short.some((row) => row.kind === "boot")).toBe(true);
+    const flood = Array.from({ length: 41 }, (_, index) =>
+      entry({
+        at: new Date(Date.parse("2026-10-17T12:00:00.000Z") - index * 1000).toISOString(),
+        kind: "ssh_auth",
+        body: `failed=${index}`
+      })
+    );
+    expect(selectTimelineEntries(flood).filter((row) => row.kind === "ssh_auth")).toHaveLength(40);
+  });
+
+  it("loads anchors, kernel lines, and two hours of host samples on the admin page", () => {
+    const page = readFileSync(
+      join(__dirname, "../src/app/admin/(protected)/[businessId]/page.tsx"),
+      "utf8"
+    );
+    expect(page).toContain("BOX_TIMELINE_ANCHOR_KINDS");
+    expect(page).toContain("BOX_CAUSE_KERNEL_NEEDLES");
+    expect(page).toContain("limit: 120");
+    expect(page).toContain("selectTimelineEntries");
+    expect(page).not.toContain("boxTimeline.slice(0, 50)");
+    expect(BOX_TIMELINE_SIGNAL_KINDS).toContain("kernel_ring");
+    expect(BOX_TIMELINE_SAMPLE_KINDS).toContain("host_metrics");
   });
 });
