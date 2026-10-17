@@ -3,12 +3,10 @@ import {
   provisionVpsForBusiness,
   buildDefaultPostInstallScript,
   chargedVirtualMachineId,
-  VPS_REPO_PATH,
-  VPS_BOOTSTRAP_SCRIPT_PATH,
-  REPO_REQUIRED_ENV,
   type ProvisionVpsForBusinessResult
 } from "@/lib/hostinger/provision";
 import { fetchPrivateRepoTarball } from "@/lib/hostinger/repo-archive";
+import { buildBootstrapSshCommand } from "@/lib/hostinger/fresh-box-bootstrap";
 import { adoptVpsForBusiness } from "@/lib/hostinger/adopt";
 import { resolvePaidThroughForBillingSub } from "@/lib/hostinger/paid-through";
 import {
@@ -16,6 +14,7 @@ import {
   countAssignedVpsForBusiness,
   claimSpecificAvailableVps,
   listVpsInventory,
+  listVpsInventoryForBusiness,
   recordVpsAssigned,
   releaseVpsToPool,
   retireVps
@@ -312,45 +311,11 @@ const defaultRemoteExecutor: RemoteExecutor = (args) =>
 /* c8 ignore stop */
 
 /**
- * Build the SSH command that stages and runs the bootstrap script.
- *
- * The leading `cloud-init status --wait` is critical for the PIS-attached
- * path: when Hostinger executes the post-install-script via cloud-init,
- * its `runcmd` phase holds `/var/lib/dpkg/lock-frontend` AND `/var/lib/
- * apt/lists/lock` for the duration of the bootstrap (apt-get update,
- * Docker install, etc.). The orchestrator's SSH-bootstrap pass starts as
- * soon as sshd binds, which can be well before cloud-init's runcmd
- * finishes, and our `apt-get install -y --no-install-recommends git
- * curl ca-certificates` would race the in-flight cloud-init apt and exit
- * non-zero under `set -euo pipefail`, aborting the whole provision.
- *
- * `cloud-init status --wait` blocks (idempotent) until cloud-init signals
- * `done`. On hosts where cloud-init isn't installed or has already
- * finished the call exits ≤2s. The `2>/dev/null || true` belt-and-braces
- * keeps it non-fatal on minimal templates that lack the binary entirely.
- *
- * Belt-and-braces: the slim loader script itself ALSO passes
- * `-o DPkg::Lock::Timeout=300` (see `buildDefaultPostInstallScript` in
- * src/lib/hostinger/provision.ts) so even if a cloud-init module finishes
- * after this wait returns and re-grabs the lock, apt-get blocks for up
- * to 5 minutes instead of failing immediately.
+ * SSH command that stages and runs the bootstrap script. The builder lives
+ * in `fresh-box-bootstrap` so failover uses the same stdin spool: the
+ * tarball is written to disk before `cloud-init status --wait`, and the
+ * wait stays grouped so a failed `cat` is not swallowed by `|| true`.
  */
-function buildBootstrapSshCommand(bootstrapB64: string, stageArchive: boolean): string {
-  // The tarball rides stdin. cloud-init is waited out first so a first-boot
-  // hook can exit before we replace the tree and run the real bootstrap.
-  const stage = stageArchive
-    ? `rm -rf ${VPS_REPO_PATH} && mkdir -p ${VPS_REPO_PATH} && base64 -d | tar -xz --strip-components=1 -C ${VPS_REPO_PATH} && `
-    : "";
-  return (
-    `cloud-init status --wait 2>/dev/null || true; ` +
-    stage +
-    `printf '%s' '${bootstrapB64}' ` +
-    `| base64 -d > ${VPS_BOOTSTRAP_SCRIPT_PATH} ` +
-    `&& chmod +x ${VPS_BOOTSTRAP_SCRIPT_PATH} ` +
-    `&& ${REPO_REQUIRED_ENV}=1 bash ${VPS_BOOTSTRAP_SCRIPT_PATH}; ` +
-    `bootstrap_status=$?; rm -f ${VPS_BOOTSTRAP_SCRIPT_PATH}; exit $bootstrap_status`
-  );
-}
 
 /**
  * Run the bootstrap script on an already-provisioned VPS over SSH.
@@ -1153,6 +1118,12 @@ export async function orchestrateProvisioning(
      */
     /** Repeat-purchase refusal row-count source (tests). */
     countAssignedFor?: typeof countAssignedVpsForBusiness;
+    /**
+     * Inventory rows tied to this business, including notes-only orphans.
+     * The skipPoolAdopt refusal uses it so a watchdog replay cannot buy a
+     * second box when the paid one was pooled unassigned.
+     */
+    listInventoryFor?: typeof listVpsInventoryForBusiness;
     latestProvisioningStatus?: (
       businessId: string
     ) => Promise<LatestProvisioningStatus>;
@@ -1773,6 +1744,8 @@ async function acquireVps(args: {
    * vps_inventory read.
    */
   countAssignedFor?: typeof countAssignedVpsForBusiness;
+  /** Notes-only orphan lookup for the skipPoolAdopt purchase refusal. */
+  listInventoryFor?: typeof listVpsInventoryForBusiness;
   /** Injectable sleep for the orphan-scan retry loop (tests inject a no-op). */
   sleep?: (ms: number) => Promise<void>;
   /** Injectable clock for the orphan-scan deadline (tests). */
@@ -1841,6 +1814,28 @@ async function acquireVps(args: {
           `${assignedRows} assigned inventory rows (dead-attempt signature; the ` +
           "invariant is one). Reclaim or release the extra box, then retry; the " +
           "billing-posture stale_assigned_row finding names it."
+      );
+    }
+    // An unassigned notes-only orphan (fail-but-charge pooled with this
+    // business id in the note) does not increment the assigned count, so
+    // the check above would buy again. A watchdog replay has no adoptVmId.
+    // Refuse. The admin retry adopts that vm. Do not adopt here: adopt
+    // recreates hardware, and this path must not guess which box.
+    /* c8 ignore next -- production default; tests inject listInventoryFor */
+    const listInventoryFor = args.listInventoryFor ?? listVpsInventoryForBusiness;
+    const tied = await listInventoryFor(businessId);
+    const notedOrphans = tied.filter(
+      (row) =>
+        row.state !== "retired" &&
+        row.assigned_business_id !== businessId &&
+        typeof row.notes === "string" &&
+        row.notes.includes(businessId)
+    );
+    if (notedOrphans.length > 0) {
+      const ids = notedOrphans.map((row) => row.vm_id).join(", ");
+      throw new Error(
+        `refusing another VPS purchase for ${businessId}: unassigned inventory ` +
+          `vm ${ids} notes this business (paid orphan). Reclaim that box instead of buying another.`
       );
     }
   }
@@ -2147,6 +2142,7 @@ async function runOrchestrator(
       ((billingSubscriptionId) =>
         resolvePaidThroughForBillingSub(hostinger, billingSubscriptionId, { businessId })),
     countAssignedFor: deps?.countAssignedFor,
+    listInventoryFor: deps?.listInventoryFor,
     sleep: deps?.sleep,
     now: deps?.now
   });

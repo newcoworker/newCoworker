@@ -145,7 +145,8 @@ vi.mock("@/lib/db/vps-inventory", () => ({
   retireVps: vi.fn().mockResolvedValue(undefined),
   // Consumed only by the default orphanReconciler closure (never invoked in
   // tests, every reconciliation test injects its own reconciler).
-  listVpsInventory: vi.fn().mockResolvedValue([])
+  listVpsInventory: vi.fn().mockResolvedValue([]),
+  listVpsInventoryForBusiness: vi.fn().mockResolvedValue([])
 }));
 
 // Adopt-time stale-tenant cascade (admin release-to-pool flow). Mocked
@@ -3351,6 +3352,7 @@ describe("provisioning/orchestrate", () => {
       expect(bootstrapCmd).toContain(`rm -f ${VPS_BOOTSTRAP_SCRIPT_PATH}`);
       expect(bootstrapCmd).toContain(`${REPO_REQUIRED_ENV}=1`);
       expect(bootstrapCmd).not.toContain("tar -xz");
+      expect(bootstrapCmd).not.toContain("cat >");
     });
 
     it("does not buy or adopt a box when the private repo cannot be downloaded", async () => {
@@ -3379,11 +3381,17 @@ describe("provisioning/orchestrate", () => {
         { vpsProvisioner, remoteExec }
       );
       const first = remoteExec.mock.calls[0][0] as { command: string; stdin?: string };
-      expect(first.command).toContain("tar -xz");
+      const catAt = first.command.indexOf('cat > "$archive_spool"');
+      const waitAt = first.command.indexOf("cloud-init status --wait");
+      const tarAt = first.command.indexOf("tar -xz");
+      expect(catAt).toBeGreaterThanOrEqual(0);
+      expect(waitAt).toBeGreaterThan(catAt);
+      expect(tarAt).toBeGreaterThan(waitAt);
       expect(first.command).toContain(`--strip-components=1 -C ${VPS_REPO_PATH}`);
       expect(first.command).toContain(`${REPO_REQUIRED_ENV}=1`);
       expect(first.command).toContain(`rm -f ${VPS_BOOTSTRAP_SCRIPT_PATH}`);
       expect(first.command).toContain("bootstrap_status=$?");
+      expect(first.command).toContain('rm -f "$archive_spool"');
       expect(first.stdin).toBe(bytes.toString("base64"));
       expect(first.command).not.toContain("not-a-token");
       expect(first.command).not.toContain(bytes.toString("base64"));
@@ -3998,6 +4006,120 @@ describe("provisioning/orchestrate", () => {
       ).rejects.toThrow(/already-paid vm 2071799 was not adopted/);
       expect(vpsProvisioner).not.toHaveBeenCalled();
       expect(vpsAdopter).not.toHaveBeenCalled();
+    });
+
+    it("skipPoolAdopt refuses a purchase when an unassigned notes-only orphan names this business", async () => {
+      const pool = makePool();
+      const vpsProvisioner = vi.fn();
+      const listInventoryFor = vi.fn().mockResolvedValue([
+        {
+          vm_id: 2071799,
+          hostname: null,
+          plan: "kvm2",
+          state: "available",
+          hostinger_billing_subscription_id: null,
+          assigned_business_id: null,
+          acquired_at: "2026-10-17T17:40:00Z",
+          assigned_at: null,
+          notes: "orphaned purchase reconciled for biz-notes-orphan",
+          never_renew: false,
+          expires_at: null,
+          updated_at: "2026-10-17T17:40:00Z"
+        }
+      ]);
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-notes-orphan", tier: "starter", skipPoolAdopt: true },
+          {
+            vpsProvisioner,
+            vpsAdopter: vi.fn(),
+            vpsPool: pool,
+            remoteExec: vi.fn(),
+            countAssignedFor: vi.fn().mockResolvedValue(1),
+            listInventoryFor
+          }
+        )
+      ).rejects.toThrow(/paid orphan/);
+      expect(listInventoryFor).toHaveBeenCalledWith("biz-notes-orphan");
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+      expect(pool.claim).not.toHaveBeenCalled();
+    });
+
+    it("skipPoolAdopt still purchases when the only tied rows are the live box, a retired note, or someone else", async () => {
+      const pool = makePool();
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("780"));
+      const businessId = "biz-notes-clear";
+      const listInventoryFor = vi.fn().mockResolvedValue([
+        {
+          vm_id: 1,
+          hostname: null,
+          plan: "kvm2",
+          state: "retired",
+          hostinger_billing_subscription_id: null,
+          assigned_business_id: null,
+          acquired_at: "2026-10-01T00:00:00Z",
+          assigned_at: null,
+          notes: `orphaned purchase reconciled for ${businessId}`,
+          never_renew: false,
+          expires_at: null,
+          updated_at: "2026-10-01T00:00:00Z"
+        },
+        {
+          vm_id: 2,
+          hostname: null,
+          plan: "kvm2",
+          state: "assigned",
+          hostinger_billing_subscription_id: null,
+          assigned_business_id: businessId,
+          acquired_at: "2026-09-01T00:00:00Z",
+          assigned_at: "2026-09-01T00:00:00Z",
+          notes: `purchased for ${businessId}`,
+          never_renew: false,
+          expires_at: null,
+          updated_at: "2026-09-01T00:00:00Z"
+        },
+        {
+          vm_id: 3,
+          hostname: null,
+          plan: "kvm2",
+          state: "available",
+          hostinger_billing_subscription_id: null,
+          assigned_business_id: null,
+          acquired_at: "2026-10-02T00:00:00Z",
+          assigned_at: null,
+          notes: null,
+          never_renew: false,
+          expires_at: null,
+          updated_at: "2026-10-02T00:00:00Z"
+        },
+        {
+          vm_id: 4,
+          hostname: null,
+          plan: "kvm2",
+          state: "available",
+          hostinger_billing_subscription_id: null,
+          assigned_business_id: null,
+          acquired_at: "2026-10-03T00:00:00Z",
+          assigned_at: null,
+          notes: "orphaned purchase reconciled for someone-else",
+          never_renew: false,
+          expires_at: null,
+          updated_at: "2026-10-03T00:00:00Z"
+        }
+      ]);
+      const result = await orchestrateProvisioning(
+        { businessId, tier: "starter", skipPoolAdopt: true },
+        {
+          vpsProvisioner,
+          vpsAdopter: vi.fn(),
+          vpsPool: pool,
+          remoteExec: vi.fn().mockResolvedValue(okExec()),
+          countAssignedFor: vi.fn().mockResolvedValue(1),
+          listInventoryFor
+        }
+      );
+      expect(result.vpsId).toBe("780");
+      expect(vpsProvisioner).toHaveBeenCalled();
     });
 
     it("skipPoolAdopt purchases normally with one assigned row (a first attempt's live box)", async () => {

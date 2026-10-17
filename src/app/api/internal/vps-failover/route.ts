@@ -37,14 +37,28 @@ import {
 } from "@/lib/hostinger/client";
 import { adoptVpsForBusiness } from "@/lib/hostinger/adopt";
 import {
+  bootstrapFreshBox,
+  bootstrapTargetFromProvision,
+  BOOTSTRAP_COMPLETE_PROBE
+} from "@/lib/hostinger/fresh-box-bootstrap";
+import {
   buildDefaultPostInstallScript,
   defaultPurchaseHostname,
   isValidHostingerHostname,
-  provisionVpsForBusiness
+  provisionVpsForBusiness,
+  type ProvisionVpsForBusinessResult
 } from "@/lib/hostinger/provision";
+import { fetchPrivateRepoTarball } from "@/lib/hostinger/repo-archive";
 import { sshExec } from "@/lib/hostinger/ssh";
+import { sshExecPinned } from "@/lib/hostinger/ssh-pinned";
+import { runWithSshConnectRetry } from "@/lib/provisioning/orchestrate";
 import { BRIDGE_FRESHNESS_THRESHOLD_MS, resolveBridgeHealthState } from "@/lib/telnyx/bridge-health";
 import { isVpsSize, resolveDeployedVpsSize, type VpsSize } from "@/lib/vps/size";
+import {
+  bootstrapUnlessStackPresent,
+  redeployFailoverVm,
+  stageFreshBox
+} from "@/lib/vps/failover-bootstrap";
 import { chargedVmIdFromPurchaseError, runFailoverJob } from "@/lib/vps/failover-job";
 import {
   FAILOVER_LEASE_MS,
@@ -183,7 +197,13 @@ export async function POST(request: Request): Promise<Response> {
           {
             purchase: (plan) => purchaseTemp(jobDb, client, row.businessId, biz, plan),
             adopt: (vmId) => adoptTemp(client, row.businessId, biz, vmId, row.plan),
-            redeploy: (vmId) => redeployVm(row.businessId, biz, vmId, row.plan),
+            redeploy: (vmId) =>
+              redeployFailoverVm({
+                vmId,
+                homeVmId: row.homeVmId,
+                ensureStack: () => ensureTempStack(client, biz, vmId, row.plan),
+                redeploy: () => redeployVm(row.businessId, biz, vmId, row.plan)
+              }),
             quiesce: (vmId) => quiesceVm(client, vmId)
           }
         );
@@ -533,23 +553,41 @@ async function purchaseTemp(
   if (!isValidHostingerHostname(hostname)) throw new Error("invalid_failover_hostname");
   const tier = provisionTier(biz);
   try {
-    const result = await provisionVpsForBusiness(
-      {
-        businessId,
-        tier,
-        vpsSize: plan,
-        hostingerTerm: "1m",
-        hostname,
-        buildPostInstallScript: (authorizedSshPublicKey) =>
-          buildDefaultPostInstallScript({ tier, vpsSize: plan, authorizedSshPublicKey })
+    const result = await stageFreshBox({
+      fetchArchive: () => fetchPrivateRepoTarball(),
+      prepare: () =>
+        provisionVpsForBusiness(
+          {
+            businessId,
+            tier,
+            vpsSize: plan,
+            hostingerTerm: "1m",
+            hostname,
+            buildPostInstallScript: (authorizedSshPublicKey) =>
+              buildDefaultPostInstallScript({ tier, vpsSize: plan, authorizedSshPublicKey })
+          },
+          { client }
+        ),
+      afterPrepare: async (box) => {
+        const vmNum = Number(box.virtualMachineId);
+        if (!Number.isFinite(vmNum)) throw new Error("purchase_vm_id_unreadable");
+        await rememberAssigned(
+          db,
+          vmNum,
+          plan,
+          businessId,
+          hostname,
+          box.hostingerBillingSubscriptionId
+        );
       },
-      { client }
-    );
-    const vmNum = Number(result.virtualMachineId);
-    if (!Number.isFinite(vmNum)) throw new Error("purchase_vm_id_unreadable");
-    await rememberAssigned(db, vmNum, plan, businessId, hostname, result.hostingerBillingSubscriptionId);
+      bootstrap: (box, archive) => bootstrapProvisionedBox(box, tier, plan, archive),
+      paidVmId: (box) => {
+        const vmNum = Number(box.virtualMachineId);
+        return Number.isInteger(vmNum) && vmNum > 0 ? vmNum : null;
+      }
+    });
     const cents = quoteMonthlyPriceCents(await client.listCatalog("VPS"), plan) ?? 0;
-    return { vmId: String(vmNum), spendCents: cents };
+    return { vmId: String(result.virtualMachineId), spendCents: cents };
   } catch (err) {
     const charged = chargedVmIdFromPurchaseError(err);
     if (charged && /^\d+$/.test(charged)) {
@@ -573,15 +611,94 @@ async function adoptTemp(
   if (!isVpsSize(plan)) throw new Error("bad_plan");
   const vmNum = /^\d+$/.test(vmId) ? Number.parseInt(vmId, 10) : Number.NaN;
   if (!Number.isFinite(vmNum)) throw new Error("bad_temp_vm");
-  await adoptVpsForBusiness(
-    {
-      businessId,
-      tier: provisionTier(biz),
-      vpsSize: plan,
-      virtualMachineId: vmNum
-    },
-    { client }
+  const tier = provisionTier(biz);
+  await stageFreshBox({
+    fetchArchive: () => fetchPrivateRepoTarball(),
+    prepare: () =>
+      adoptVpsForBusiness(
+        {
+          businessId,
+          tier,
+          vpsSize: plan,
+          virtualMachineId: vmNum
+        },
+        { client }
+      ),
+    afterPrepare: async () => {},
+    bootstrap: (box, archive) => bootstrapProvisionedBox(box, tier, plan, archive)
+  });
+}
+
+async function bootstrapProvisionedBox(
+  box: ProvisionVpsForBusinessResult,
+  tier: "starter" | "standard",
+  vpsSize: VpsSize,
+  archive: Buffer
+): Promise<void> {
+  const target = bootstrapTargetFromProvision(box);
+  await runWithSshConnectRetry(() =>
+    bootstrapFreshBox({
+      ...target,
+      tier,
+      vpsSize,
+      repoArchive: archive,
+      remoteExec: (args) =>
+        sshExecPinned(target.sshKeyRow, {
+          host: args.host,
+          username: args.username,
+          privateKeyPem: args.privateKeyPem,
+          command: args.command,
+          ...(args.stdin !== undefined ? { stdin: args.stdin } : {})
+        })
+    })
   );
+}
+
+async function ensureTempStack(
+  client: HostingerClient,
+  biz: BizRow | undefined,
+  vmId: string,
+  plan: string
+): Promise<void> {
+  if (!isVpsSize(plan)) throw new Error("bad_plan");
+  const vmNum = /^\d+$/.test(vmId) ? Number.parseInt(vmId, 10) : Number.NaN;
+  if (!Number.isFinite(vmNum)) throw new Error("bad_temp_vm");
+  const [vm, key] = await Promise.all([client.getVirtualMachine(vmNum), getActiveVpsSshKey(vmId)]);
+  const ip = vm.ipv4?.find((addr) => addr?.address)?.address ?? "";
+  if (!ip || !key?.private_key_pem) throw new Error(!ip ? "missing_ip" : "missing_ssh_key");
+  const username = key.ssh_username?.trim() || "root";
+  const tier = provisionTier(biz);
+  const probe = await sshExec({
+    host: ip,
+    username,
+    privateKeyPem: key.private_key_pem,
+    command: BOOTSTRAP_COMPLETE_PROBE,
+    timeoutMs: 60_000
+  });
+  await bootstrapUnlessStackPresent({
+    probeExitCode: probe.exitCode,
+    fetchArchive: () => fetchPrivateRepoTarball(),
+    bootstrap: (archive) =>
+      runWithSshConnectRetry(() =>
+        bootstrapFreshBox({
+          host: ip,
+          username,
+          privateKeyPem: key.private_key_pem,
+          tier,
+          vpsSize: plan,
+          repoArchive: archive,
+          sshKeyRow: key,
+          remoteExec: (args) =>
+            sshExecPinned(key, {
+              host: args.host,
+              username: args.username,
+              privateKeyPem: args.privateKeyPem,
+              command: args.command,
+              ...(args.stdin !== undefined ? { stdin: args.stdin } : {})
+            })
+        })
+      )
+  });
 }
 
 async function redeployVm(

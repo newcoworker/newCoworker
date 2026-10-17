@@ -128,3 +128,13 @@ before any purchase or adopt. The orchestrator pipes those bytes over SSH
 stdin and deletes the one-shot bootstrap script after bash. The script stored
 in Hostinger and written under /tmp contains no token. An explicit `repoUrl`
 stays an anonymous clone. A missing token throws before a box is bought.
+
+The SSH command writes that stdin to a temp file before
+`cloud-init status --wait`. The wait is grouped (`{ ... || true; }`) so a
+failed `cat` is not swallowed. Failover purchase and adopt use the same
+download-then-bootstrap order, and a temp redeploy bootstraps only when
+`/post_install.log` has no `post_install complete` line. The home box is not
+bootstrapped. A watchdog replay of an early term_renewal has no `adoptVmId`.
+`acquireVps` refuses another purchase when an unassigned, non-retired
+inventory row's notes name the business, so that replay cannot buy a second
+box for a notes-only orphan.
