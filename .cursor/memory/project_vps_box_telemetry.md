@@ -13,6 +13,8 @@ The box ships once a minute through `POST /api/vps/box-telemetry` (gateway token
 
 Hostinger action history, VM state, and the VM fact line (cpu count, memory, disk, bandwidth, plan, no IP) are written by `POST /api/internal/vps-box-history` every 5 minutes and, best effort, by the box POST when that tenant's last snapshot is older than 5 minutes. Each sweep takes the 8 stalest due boxes, not the first 8 in list order. The Hostinger client has no metrics time series. The on-box samples are the per-minute series.
 
+A Hostinger power word is read from the `hostinger_actions` body only. A docker `start` or `restart` in the same window is not a VM power action.
+
 Alert emails get a `Likely cause:` line from the last 6 hours of rows. Minute samples (host metrics, container stats, NTP, disk health, bridge logs) are not that window: the cause query reads rare signal kinds plus the latest few snapshots. The admin business page shows a Box timeline the same way. Empty evidence says none has been shipped yet. The collector stores CPU busy time without idle, posts a boot id only after curl succeeds, and starts the shutdown unit so its stop hook runs. NTP offsets are stored as signed milliseconds.
 
 The collector is `vps/scripts`. Existing boxes need a full client redeploy (`deploy-client`). `redeploy-voice-bridge.ts --all` and `update-all-vps.ts` do not install it. The Hostinger cron does not need a box redeploy. New provisions get the collector from `bootstrap.sh`.

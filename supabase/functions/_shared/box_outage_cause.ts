@@ -73,7 +73,10 @@ export function likelyOutageCause(events: readonly BoxEvidence[]): string {
   if (/ntp_synchronized=no/.test(text) || (drift !== null && Math.abs(drift) > 5000)) {
     return "The clock was not synced, or it had drifted.";
   }
-  if (hasKind(events, "hostinger_actions") && /\b(restart|stop|start|reboot)\b/.test(text)) {
+  // Power words are read from the Hostinger row only. A docker event in the
+  // same window says "start" or "restart" for a container, which is not a VM action.
+  const hostinger = hasKind(events, "hostinger_actions");
+  if (hostinger && /\b(restart|stop|start|reboot)\b/.test(hostinger.body.toLowerCase())) {
     return "Hostinger recorded a VM power action in this window.";
   }
   const ssh = hasKind(events, "ssh_auth");

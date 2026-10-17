@@ -54,6 +54,12 @@ describe("likelyOutageCause", () => {
     expect(
       likelyOutageCause([{ kind: "hostinger_actions", body: "name=restart state=success" }])
     ).toBe("Hostinger recorded a VM power action in this window.");
+    expect(
+      likelyOutageCause([
+        { kind: "hostinger_actions", body: "name=restart state=success" },
+        { kind: "docker_event", body: "2026-10-17T11:00:00Z start voice-bridge" }
+      ])
+    ).toBe("Hostinger recorded a VM power action in this window.");
     expect(likelyOutageCause([{ kind: "ssh_auth", body: "failed=3 accepted=0" }])).toBe(
       "SSH authentication failures were logged."
     );
@@ -75,6 +81,18 @@ describe("likelyOutageCause", () => {
     expect(likelyOutageCause([{ kind: "hostinger_actions", body: "actions=0" }])).toBe(
       "No single cause stood out in the shipped evidence."
     );
+    expect(
+      likelyOutageCause([
+        { kind: "hostinger_actions", body: "actions=0" },
+        { kind: "docker_event", body: "2026-10-17T11:00:00Z start voice-bridge" }
+      ])
+    ).toBe("No single cause stood out in the shipped evidence.");
+    expect(
+      likelyOutageCause([
+        { kind: "hostinger_actions", body: "name=backup state=success" },
+        { kind: "docker_event", body: "2026-10-17T11:00:00Z restart voice-bridge" }
+      ])
+    ).toBe("No single cause stood out in the shipped evidence.");
     expect(likelyOutageCause([{ kind: "ntp", body: "ntp_synchronized=yes offset_ms=12" }])).toBe(
       "No single cause stood out in the shipped evidence."
     );
