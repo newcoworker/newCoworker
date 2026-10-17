@@ -531,6 +531,44 @@ export async function getLastAcquiredAtForBusiness(
   return Number.isNaN(at.getTime()) ? null : at;
 }
 
+/**
+ * Inventory rows that could be a purchase for this one business.
+ *
+ * Two filtered reads, never a fleet scan:
+ *   * rows assigned to the business (the serving box, and a second assigned
+ *     row left behind when a purchase was recorded and cutover did not finish);
+ *   * rows whose notes name the business. A fail-but-charge orphan is pooled
+ *     with the business id in the note and `assigned_business_id` cleared, so
+ *     the assigned-only read would miss the stranded paid box.
+ *
+ * The same vm can match both. Callers get it once.
+ */
+export async function listVpsInventoryForBusiness(
+  businessId: string,
+  client?: SupabaseClient
+): Promise<VpsInventoryRow[]> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const [assigned, noted] = await Promise.all([
+    db.from("vps_inventory").select("*").eq("assigned_business_id", businessId),
+    db.from("vps_inventory").select("*").ilike("notes", `%${businessId}%`)
+  ]);
+  if (assigned.error) {
+    throw new Error(`listVpsInventoryForBusiness: ${assigned.error.message}`);
+  }
+  if (noted.error) {
+    throw new Error(`listVpsInventoryForBusiness: ${noted.error.message}`);
+  }
+  const rows = [
+    ...((assigned.data as VpsInventoryRow[] | null) ?? []),
+    ...((noted.data as VpsInventoryRow[] | null) ?? [])
+  ];
+  const byVm = new Map<number, VpsInventoryRow>();
+  for (const row of rows) {
+    if (!byVm.has(row.vm_id)) byVm.set(row.vm_id, row);
+  }
+  return [...byVm.values()];
+}
+
 /** Pool telemetry for the admin dashboard, newest-acquired first. */
 export async function listVpsInventory(client?: SupabaseClient): Promise<VpsInventoryRow[]> {
   const db = client ?? (await createSupabaseServiceClient());

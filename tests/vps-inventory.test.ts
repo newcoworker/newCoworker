@@ -14,6 +14,7 @@ import {
   retireVps,
   retireLapsedPoolVps,
   getLastAcquiredAtForBusiness,
+  listVpsInventoryForBusiness,
   getVpsInventoryByVmId,
   listVpsInventory,
   clearVpsNeverRenew,
@@ -65,6 +66,7 @@ type MockQB = {
   upsert: ReturnType<typeof vi.fn>;
   eq: ReturnType<typeof vi.fn>;
   neq: ReturnType<typeof vi.fn>;
+  ilike: ReturnType<typeof vi.fn>;
   or: ReturnType<typeof vi.fn>;
   order: ReturnType<typeof vi.fn>;
   limit: ReturnType<typeof vi.fn>;
@@ -79,6 +81,7 @@ function makeChain(): MockQB {
     upsert: vi.fn(),
     eq: vi.fn(() => qb),
     neq: vi.fn(() => qb),
+    ilike: vi.fn(() => qb),
     or: vi.fn(() => qb),
     order: vi.fn(() => qb),
     limit: vi.fn(),
@@ -883,6 +886,90 @@ describe("vps_inventory DB layer", () => {
       chain.maybeSingle.mockResolvedValueOnce({ data: null, error: null });
       defaultClientSpy.mockReturnValueOnce(makeDb(chain));
       await expect(getLastAcquiredAtForBusiness("biz-1")).resolves.toBeNull();
+      expect(defaultClientSpy).toHaveBeenCalled();
+    });
+  });
+
+  describe("listVpsInventoryForBusiness", () => {
+    const assignedRow = {
+      ...sampleRow,
+      vm_id: 1800985,
+      state: "assigned" as const,
+      assigned_business_id: "biz-1",
+      notes: "serving"
+    };
+    const notedDuplicate = {
+      ...sampleRow,
+      vm_id: 1800985,
+      notes: "orphaned purchase reconciled for biz-1"
+    };
+    const notedOnly = {
+      ...sampleRow,
+      vm_id: 1900001,
+      assigned_business_id: null,
+      notes: "orphaned purchase reconciled for biz-1"
+    };
+
+    function twoChains() {
+      const assigned = makeChain();
+      const noted = makeChain();
+      const db = {
+        from: vi
+          .fn()
+          .mockReturnValueOnce(assigned)
+          .mockReturnValueOnce(noted)
+      };
+      return { assigned, noted, db };
+    }
+
+    it("returns assigned rows and notes that name this business, once per vm", async () => {
+      const { assigned, noted, db } = twoChains();
+      assigned.eq.mockResolvedValueOnce({
+        data: [assignedRow],
+        error: null
+      });
+      noted.ilike.mockResolvedValueOnce({
+        data: [notedDuplicate, notedOnly],
+        error: null
+      });
+      const rows = await listVpsInventoryForBusiness("biz-1", db as never);
+      expect(rows.map((row) => row.vm_id)).toEqual([1800985, 1900001]);
+      expect(rows[0]?.notes).toBe("serving");
+      expect(db.from).toHaveBeenCalledTimes(2);
+      expect(db.from).toHaveBeenCalledWith("vps_inventory");
+      expect(assigned.eq).toHaveBeenCalledWith("assigned_business_id", "biz-1");
+      expect(noted.ilike).toHaveBeenCalledWith("notes", "%biz-1%");
+    });
+
+    it("treats null payloads as no rows", async () => {
+      const { assigned, noted, db } = twoChains();
+      assigned.eq.mockResolvedValueOnce({ data: null, error: null });
+      noted.ilike.mockResolvedValueOnce({ data: null, error: null });
+      await expect(listVpsInventoryForBusiness("biz-1", db as never)).resolves.toEqual([]);
+    });
+
+    it("throws on the assigned read and on the notes read", async () => {
+      const first = twoChains();
+      first.assigned.eq.mockResolvedValueOnce({ data: null, error: { message: "assigned boom" } });
+      first.noted.ilike.mockResolvedValueOnce({ data: [], error: null });
+      await expect(listVpsInventoryForBusiness("biz-1", first.db as never)).rejects.toThrow(
+        /listVpsInventoryForBusiness: assigned boom/
+      );
+
+      const second = twoChains();
+      second.assigned.eq.mockResolvedValueOnce({ data: [], error: null });
+      second.noted.ilike.mockResolvedValueOnce({ data: null, error: { message: "noted boom" } });
+      await expect(listVpsInventoryForBusiness("biz-1", second.db as never)).rejects.toThrow(
+        /listVpsInventoryForBusiness: noted boom/
+      );
+    });
+
+    it("uses the default service client when none is provided", async () => {
+      const { assigned, noted, db } = twoChains();
+      assigned.eq.mockResolvedValueOnce({ data: [], error: null });
+      noted.ilike.mockResolvedValueOnce({ data: [], error: null });
+      defaultClientSpy.mockReturnValueOnce(db);
+      await expect(listVpsInventoryForBusiness("biz-1")).resolves.toEqual([]);
       expect(defaultClientSpy).toHaveBeenCalled();
     });
   });
