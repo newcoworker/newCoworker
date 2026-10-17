@@ -63,8 +63,13 @@ is safer than buying a third box.
 `assigned_business_id` equal to this business and temp different from home
 before release. Fail back only when the home Hostinger state is exactly
 `running`. Quiesce the temp voice-bridge and cloudflared before redeploying
-home, or both fight the tunnel. A failed failback returns to `deploy_temp`
-with no cooldown so calls come back. After 3 attempts the phase is `failed`.
+home, or both fight the tunnel. A failed failback returns to `restore_temp`
+with no cooldown so calls come back. That phase is not `deploy_temp`: a
+running home VM releases a pre-cutover temp box, and would otherwise return
+the working temp box on the next sweep. `restore_verify` waits for the temp
+heartbeat before `active`. The attempt count is kept across that redeploy
+and the next failback, so a home VM that stays `running` with a dead bridge
+stops after 3 tries instead of looping. After 3 attempts the phase is `failed`.
 
 SSH key lookup for a redeploy is `getActiveVpsSshKey(vmId)` first. The
 newest key for the business can be the other box.
@@ -76,8 +81,9 @@ after the row is saved as `job:running`. The completion update is
 is treated as lost and retried. A home VM that is `running` again before
 the active phase closes the row: no temp box means completed, a temp box
 whose routing never moved is released, and a temp box already taking calls
-starts failback. A `verify_home` heartbeat miss returns to `deploy_temp`
-with no cooldown so the temp bridge comes back.
+starts failback. A `verify_home` heartbeat miss returns to `restore_temp`
+with no cooldown so the temp bridge comes back. The next sweep redeploys
+that box. It does not release it just because the home VM is `running`.
 
 `vps_failovers` is central only, not a residency moved table. Privacy
 exempt: ops ledger, not person content, with cascade on the business.

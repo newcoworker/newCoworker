@@ -34,6 +34,8 @@ const FAILOVER_PHASES = [
   "quiesce_temp",
   "deploy_home",
   "verify_home",
+  "restore_temp",
+  "restore_verify",
   "release",
   "completed",
   "failed"
@@ -401,7 +403,10 @@ async function advanceFailover(
       row.phase === "deploy_home" || row.phase === "quiesce_temp" || row.phase === "verify_home";
     row.detail = "";
     if (row.phase === "purchase") row.phase = row.tempVmId ? "deploy_temp" : "seek";
-    if (reverting) row.phase = "deploy_temp";
+    // deploy_temp means routing never moved, so a running home VM releases
+    // the temp box. A failed failback already cut over. restore_temp keeps
+    // that box until its bridge is heartbeating again.
+    if (reverting) row.phase = "restore_temp";
     const advanced = failStep(row, nowMs, failed, !reverting);
     if (reverting && advanced.row.phase !== "failed") {
       advanced.email = withEmail(row, "failback_reverted", failed);
@@ -410,14 +415,20 @@ async function advanceFailover(
   }
 
   if (jobReady(row.detail)) {
+    const restoring = row.phase === "restore_temp";
     row.detail = "";
-    row.attemptCount = 0;
+    // A successful temp redeploy during failback must not zero the attempt
+    // cap, or a home VM that stays "running" with a dead bridge loops forever.
+    const keepAttempts =
+      restoring || row.phase === "quiesce_temp" || row.phase === "deploy_home";
+    if (!keepAttempts) row.attemptCount = 0;
     row.cooldownUntil = null;
     row.stepStartedAt = new Date(nowMs).toISOString();
     if (row.phase === "purchase" || row.phase === "adopt") row.phase = "deploy_temp";
     else if (row.phase === "deploy_temp") row.phase = "repoint";
     else if (row.phase === "quiesce_temp") row.phase = "deploy_home";
     else if (row.phase === "deploy_home") row.phase = "verify_home";
+    else if (restoring) return repoint(row, deps, nowMs, "restore_verify");
   }
 
   return stepPhase(row, deps, nowMs);
@@ -461,11 +472,20 @@ async function stepPhase(row: FailoverRow, deps: FailoverDeps, nowMs: number): P
   const recovered = await closeIfHomeRecovered(row, deps, nowMs);
   if (recovered) return recovered;
   if (row.phase === "seek") return seek(row, deps, nowMs);
-  if (row.phase === "purchase" || row.phase === "adopt" || row.phase === "deploy_temp" || row.phase === "quiesce_temp" || row.phase === "deploy_home") {
+  if (
+    row.phase === "purchase" ||
+    row.phase === "adopt" ||
+    row.phase === "deploy_temp" ||
+    row.phase === "restore_temp" ||
+    row.phase === "quiesce_temp" ||
+    row.phase === "deploy_home"
+  ) {
     return beginJob(row, nowMs);
   }
   if (row.phase === "repoint") return repoint(row, deps, nowMs);
-  if (row.phase === "verify" || row.phase === "verify_home") return verify(row, deps, nowMs);
+  if (row.phase === "verify" || row.phase === "verify_home" || row.phase === "restore_verify") {
+    return verify(row, deps, nowMs);
+  }
   if (row.phase === "active") return watchHome(row, deps, nowMs);
   return release(row, deps, nowMs);
 }
@@ -508,7 +528,7 @@ async function seek(row: FailoverRow, deps: FailoverDeps, nowMs: number): Promis
 }
 
 function beginJob(row: FailoverRow, nowMs: number): FailoverAdvance {
-  const kind = row.phase as FailoverJobKind;
+  const kind: FailoverJobKind = row.phase === "restore_temp" ? "deploy_temp" : (row.phase as FailoverJobKind);
   if ((kind === "adopt" || kind === "deploy_temp" || kind === "quiesce_temp") && !row.tempVmId) {
     return failStep(row, nowMs, "missing_temp_vm");
   }
@@ -520,16 +540,21 @@ function beginJob(row: FailoverRow, nowMs: number): FailoverAdvance {
   return { row, email, startJob: kind };
 }
 
-async function repoint(row: FailoverRow, deps: FailoverDeps, nowMs: number): Promise<FailoverAdvance> {
+async function repoint(
+  row: FailoverRow,
+  deps: FailoverDeps,
+  nowMs: number,
+  nextPhase: "verify" | "restore_verify" = "verify"
+): Promise<FailoverAdvance> {
   try {
     const pointed = await deps.repointToTemp(row);
     row.homeMediaOrigin = row.homeMediaOrigin ?? pointed.homeMedia;
     row.homeRouteOrigin = row.homeRouteOrigin ?? pointed.homeRoute;
     row.tempMediaOrigin = pointed.origin || row.tempMediaOrigin;
-    row.phase = "verify";
+    row.phase = nextPhase;
     row.stepStartedAt = new Date(nowMs).toISOString();
     row.updatedAt = row.stepStartedAt;
-    row.attemptCount = 0;
+    if (nextPhase === "verify") row.attemptCount = 0;
     const email = withEmail(row, "repointed", pointed.origin || "tunnel hostname unchanged");
     return { row, email, startJob: null };
   } catch (err) {
@@ -545,8 +570,9 @@ async function verify(row: FailoverRow, deps: FailoverDeps, nowMs: number): Prom
       row.phase = "release";
       return release(row, deps, nowMs);
     }
+    const fromRestore = row.phase === "restore_verify";
     row.phase = "active";
-    row.attemptCount = 0;
+    if (!fromRestore) row.attemptCount = 0;
     row.cooldownUntil = null;
     row.updatedAt = new Date(nowMs).toISOString();
     const email = withEmail(row, "active", "temp bridge heartbeated, home VM kept");
@@ -557,9 +583,10 @@ async function verify(row: FailoverRow, deps: FailoverDeps, nowMs: number): Prom
     return { row, email: null, startJob: null };
   }
   // Temp is already quiesced during verify_home. Staying here leaves both
-  // bridges quiet. Send the tenant back to the temp box instead.
-  if (row.phase === "verify_home") {
-    row.phase = "deploy_temp";
+  // bridges quiet. restore_temp is not a pre-cutover deploy: the next sweep
+  // must redeploy that box even though Hostinger still says home is running.
+  if (row.phase === "verify_home" || row.phase === "restore_verify") {
+    row.phase = "restore_temp";
     const reverted = failStep(row, nowMs, "heartbeat_not_fresh", false);
     if (reverted.row.phase !== "failed") {
       reverted.email = withEmail(row, "failback_reverted", "heartbeat_not_fresh");

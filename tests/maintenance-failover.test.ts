@@ -669,7 +669,7 @@ describe("runFailoverSweep", () => {
     const reverted = await sweep({
       openRows: [row({ phase: "deploy_home", detail: "job:failed:ssh", tempVmId: "200" })]
     });
-    expect(reverted.outcomes[0].row).toMatchObject({ phase: "deploy_temp", cooldownUntil: null });
+    expect(reverted.outcomes[0].row).toMatchObject({ phase: "restore_temp", cooldownUntil: null });
     expect(reverted.outcomes[0].email?.step).toBe("failback_reverted");
 
     const gaveUp = await sweep({
@@ -689,7 +689,7 @@ describe("runFailoverSweep", () => {
         })
       ]
     });
-    expect(homeMiss.outcomes[0].row).toMatchObject({ phase: "deploy_temp", cooldownUntil: null });
+    expect(homeMiss.outcomes[0].row).toMatchObject({ phase: "restore_temp", cooldownUntil: null });
     expect(homeMiss.outcomes[0].email?.step).toBe("failback_reverted");
 
     const homeGaveUp = await sweep({
@@ -791,6 +791,91 @@ describe("runFailoverSweep", () => {
       d: deps({ readVmState: async () => "running" })
     });
     expect(verifyNoTemp.outcomes[0].row).toMatchObject({ phase: "completed", detail: "home_recovered" });
+
+    const preCutover = await sweep({
+      openRows: [row({ phase: "deploy_temp", tempVmId: "200" })],
+      d: deps({ readVmState: async () => "running" })
+    });
+    expect(preCutover.outcomes[0].row?.phase).toBe("completed");
+    expect(preCutover.outcomes[0].email?.step).toBe("returned_to_pool");
+  });
+
+  it("keeps the temp box when a failback revert meets a running home vm", async () => {
+    const releaseTemp = vi.fn(async () => ({ ok: true, detail: "pooled" }));
+    const homeRunning = deps({ readVmState: async () => "running", releaseTemp });
+    const missed = await sweep({
+      openRows: [
+        row({
+          phase: "verify_home",
+          tempVmId: "200",
+          attemptCount: 1,
+          homeMediaOrigin: "wss://home.example",
+          stepStartedAt: new Date(NOW - GRACE_MS).toISOString()
+        })
+      ],
+      d: homeRunning
+    });
+    expect(missed.outcomes[0].row).toMatchObject({ phase: "restore_temp", attemptCount: 2 });
+    expect(releaseTemp).not.toHaveBeenCalled();
+
+    const redeploy = await sweep({
+      openRows: [missed.outcomes[0].row!],
+      d: homeRunning
+    });
+    expect(redeploy.outcomes[0]).toMatchObject({ phase: "restore_temp", startJob: "deploy_temp" });
+    expect(releaseTemp).not.toHaveBeenCalled();
+
+    const pointed = await sweep({
+      openRows: [{ ...redeploy.outcomes[0].row!, detail: "job:ready" }],
+      d: homeRunning
+    });
+    expect(pointed.outcomes[0].row).toMatchObject({ phase: "restore_verify", attemptCount: 2 });
+    expect(pointed.outcomes[0].startJob).toBeNull();
+    expect(releaseTemp).not.toHaveBeenCalled();
+
+    const quiet = await sweep({
+      openRows: [
+        row({
+          phase: "restore_verify",
+          tempVmId: "200",
+          attemptCount: 2,
+          stepStartedAt: new Date(NOW).toISOString()
+        })
+      ],
+      d: homeRunning
+    });
+    expect(quiet.outcomes[0].row).toMatchObject({ phase: "restore_verify", attemptCount: 2 });
+    expect(quiet.outcomes[0].startJob).toBeNull();
+
+    const stillDown = await sweep({
+      openRows: [
+        row({
+          phase: "restore_verify",
+          tempVmId: "200",
+          attemptCount: 1,
+          stepStartedAt: new Date(NOW - GRACE_MS).toISOString()
+        })
+      ],
+      d: homeRunning
+    });
+    expect(stillDown.outcomes[0].row).toMatchObject({
+      phase: "restore_temp",
+      attemptCount: 2,
+      cooldownUntil: null
+    });
+    expect(releaseTemp).not.toHaveBeenCalled();
+
+    const back = await sweep({
+      openRows: [pointed.outcomes[0].row!],
+      d: deps({
+        readVmState: async () => "running",
+        releaseTemp,
+        heartbeatFreshSince: async () => true
+      })
+    });
+    expect(back.outcomes[0].row).toMatchObject({ phase: "active", attemptCount: 2 });
+    expect(back.outcomes[0].startJob).toBeNull();
+    expect(releaseTemp).not.toHaveBeenCalled();
   });
 
   it("does not advance a finished row that was passed in", async () => {

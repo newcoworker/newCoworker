@@ -40,6 +40,8 @@ create table public.vps_failovers (
     'quiesce_temp',
     'deploy_home',
     'verify_home',
+    'restore_temp',
+    'restore_verify',
     'release',
     'completed',
     'failed'
