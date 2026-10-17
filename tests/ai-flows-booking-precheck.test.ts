@@ -161,6 +161,21 @@ describe("leadIdentifiersFromContext", () => {
     ).toEqual({ phones: [], emails: [], name: null });
   });
 
+  it("reads subscriber and patient fields, not only lead_*", () => {
+    const out = leadIdentifiersFromContext({
+      vars: {
+        subscriber_phone: "+15555550123",
+        subscriber_email: "Sub@Example.com",
+        subscriber_name: "there",
+        patient_name: "Pat Patient"
+      },
+      trigger: { from: "campaign_engagement" }
+    });
+    expect(out.phones).toEqual(["+15555550123"]);
+    expect(out.emails).toEqual(["sub@example.com"]);
+    expect(out.name).toBe("Pat Patient");
+  });
+
   it("reads a real lead name and skips placeholders", () => {
     expect(
       leadIdentifiersFromContext({

@@ -56,6 +56,7 @@ import {
   calendarGuestDedupeKey,
   resolveCalendarGuests
 } from "@/lib/ai-flows/calendar-guests";
+import { clientFirstNameFromTitle } from "@/lib/ai-flows/calendar-client-name";
 import { fetchCalendlyCandidateEvents } from "@/lib/ai-flows/calendly-poll";
 import { fetchVagaroCandidateEvents } from "@/lib/ai-flows/vagaro-poll";
 import { fetchAcuityCandidateEvents } from "@/lib/ai-flows/acuity-poll";
@@ -963,6 +964,7 @@ export async function tryEnqueueCalendarRun(
     }
     let count = 0;
     for (const guest of capped) {
+      const clientFirstName = clientFirstNameFromTitle(ev.title, guest.name);
       const run = await enqueueAiFlowRun(
         {
           businessId,
@@ -971,12 +973,14 @@ export async function tryEnqueueCalendarRun(
             ...scope,
             guest_email: guest.email,
             guest_name: guest.name,
-            guest_phone: guest.phone
+            guest_phone: guest.phone,
+            client_first_name: clientFirstName
           },
           vars: {
             guest_email: guest.email,
             guest_name: guest.name,
-            guest_phone: guest.phone
+            guest_phone: guest.phone,
+            client_first_name: clientFirstName
           },
           dedupeKey: calendarGuestDedupeKey(calendarDedupeKey(flow.on, ev), guest.email)
         },
@@ -992,7 +996,10 @@ export async function tryEnqueueCalendarRun(
     {
       businessId,
       flowId: flow.id,
-      trigger: scope,
+      trigger: {
+        ...scope,
+        client_first_name: clientFirstNameFromTitle(ev.title)
+      },
       dedupeKey: calendarDedupeKey(flow.on, ev)
     },
     db

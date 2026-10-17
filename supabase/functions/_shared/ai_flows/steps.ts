@@ -618,6 +618,18 @@ export type StepAction =
       saveAs?: string;
     }
   | {
+      /**
+       * Rendered lookup for check_calendar. The worker asks the platform
+       * whether this person is already on a calendar, then stamps saveAs.
+       */
+      kind: "check_calendar";
+      email: string;
+      phone: string;
+      name: string;
+      days: number;
+      saveAs: string;
+    }
+  | {
       // Templates are passed through UNRENDERED: the offer/claimed copy reference
       // {{agent.*}} / {{offer.*}}, which only the worker knows after it selects
       // an agent and resolves the offer deadline.
@@ -2282,6 +2294,21 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
         action: {
           kind: "set_vars",
           vars: { [step.saveAs]: computeMath(step.operation, left, right) }
+        }
+      };
+    }
+    case "check_calendar": {
+      const daysRaw = step.days ?? 14;
+      const days = Math.min(60, Math.max(1, Math.round(daysRaw)));
+      return {
+        ok: true,
+        action: {
+          kind: "check_calendar",
+          email: renderTemplate(step.emailTemplate ?? "", scope, { collapseEmpty: true }).trim(),
+          phone: renderTemplate(step.phoneTemplate ?? "", scope, { collapseEmpty: true }).trim(),
+          name: renderTemplate(step.nameTemplate ?? "", scope, { collapseEmpty: true }).trim(),
+          days,
+          saveAs: step.saveAs
         }
       };
     }

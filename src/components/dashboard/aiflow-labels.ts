@@ -39,6 +39,7 @@ export const STEP_TYPE_LABELS: Record<StepType, string> = {
   branch: "Branch (if / else paths)",
   goal: "Goal (skip ahead when reached)",
   math: "Calculate (numbers & dates)",
+  check_calendar: "Check the calendar (already booked?)",
   sleep: "Wait before continuing",
   wait_for_reply: "Wait for their reply",
   place_ai_call: "Call them (AI talks, can live-transfer)",
@@ -103,6 +104,8 @@ export const STEP_TYPE_HELP: Record<StepType, string> = {
     "A checkpoint tied to a milestone (they reply, an appointment is booked, a tag is added, or a teammate claims the lead). The moment the milestone happens, the workflow jumps straight here - skipping any follow-ups in between - so people who already converted stop getting nudges.",
   math:
     "Does arithmetic on numbers and dates from earlier steps (add, subtract, multiply, divide, round, date math) and saves the result - use it for lead scoring or \"renewal within 30 days\" style branching.",
+  check_calendar:
+    "Looks ahead on the calendars you have connected, by email, phone, or name. Saves yes when they already have an appointment, and later texts, emails, and calls in this workflow are skipped.",
   route_to_team: "Offers the lead to a teammate to claim, and falls back to you if no one does.",
   warm_call:
     "Texts you an offer to call the lead yourself. Reply 1 and you are called from the business number, then the lead is called and the two of you are connected. If you do not reply in time, the flow continues.",
