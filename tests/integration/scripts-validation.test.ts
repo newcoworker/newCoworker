@@ -8,7 +8,8 @@ const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "../..");
 const SCRIPTS = [
   "vps/scripts/bootstrap.sh",
   "vps/scripts/deploy-client.sh",
-  "vps/scripts/heartbeat.sh"
+  "vps/scripts/heartbeat.sh",
+  "vps/scripts/ensure-host-persistence.sh"
 ] as const;
 
 describe("VPS shell scripts (bash -n)", () => {

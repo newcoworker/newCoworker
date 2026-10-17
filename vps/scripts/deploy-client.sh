@@ -512,6 +512,15 @@ else
   log "WARN: ${HEARTBEAT_SRC} missing; heartbeat monitor not installed this deploy"
 fi
 
+# Swapfile, zram unit, and /run/sshd. bootstrap.sh does this once. A box
+# provisioned earlier does not get it until this deploy runs the same script.
+PERSIST_SRC="${HEARTBEAT_SRC%/heartbeat.sh}/ensure-host-persistence.sh"
+if [[ -f "${PERSIST_SRC}" ]]; then
+  bash "${PERSIST_SRC}" || log "WARN: host persistence script failed"
+else
+  log "WARN: ${PERSIST_SRC} missing; swapfile and sshd privsep dir were not refreshed"
+fi
+
 # ------------------------------------------------------------------
 # 2b. Install ollama-keep-warm timer
 #

@@ -48,6 +48,7 @@ describe("wipeByosBox", () => {
     expect(BYOS_WIPE_SCRIPT).toContain('name ".env" -type f -exec shred -u');
     expect(BYOS_WIPE_SCRIPT).toContain("rm -rf /opt/rowboat");
     expect(BYOS_WIPE_SCRIPT).toContain("docker system prune -af --volumes");
+    expect(BYOS_WIPE_SCRIPT).toContain("swapoff /swapfile");
     expect(BYOS_WIPE_SCRIPT).toContain(BYOS_WIPE_DONE_MARKER);
   });
 
