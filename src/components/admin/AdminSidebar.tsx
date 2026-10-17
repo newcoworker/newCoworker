@@ -16,7 +16,8 @@ import {
   Sparkles,
   Network,
   Radar,
-  Tag
+  Tag,
+  Boxes
 } from "lucide-react";
 
 const adminNavItems = [
@@ -33,6 +34,7 @@ const adminNavItems = [
   { labelKey: "aiSearch", href: "/admin/ai-search", icon: Radar },
   { labelKey: "engagement", href: "/admin/engagement", icon: Activity },
   { labelKey: "provisioning", href: "/admin/provision", icon: Server },
+  { labelKey: "fleet", href: "/admin/fleet", icon: Boxes },
   { labelKey: "system", href: "/admin/system", icon: Settings }
 ] as const;
 

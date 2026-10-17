@@ -8,6 +8,7 @@
  *
  * Usage: tsx debug/box-verify.ts [businessId]
  */
+import { BOX_VERIFY_COMMAND } from "../src/lib/vps/box-verify-command.ts";
 import { loadEnv, makeHostingerClient, resolveVpsIp } from "./_shared.ts";
 
 loadEnv();
@@ -28,12 +29,7 @@ const res = await sshExecPinned(key, {
   port: 22,
   username: key.ssh_username,
   privateKeyPem: key.private_key_pem,
-  command: [
-    "grep -E '^(GEMINI_LIVE_SESSION_MAX_MS|GEMINI_LIVE_ENABLED|VOICE_TRANSCRIPTION_ENABLED|BRIDGE_MEDIA_WSS_ORIGIN|BUSINESS_ID)=' /opt/voice-bridge/.env",
-    "docker ps --format '{{.Names}} {{.Status}}'",
-    "curl -s -o /dev/null -w 'bridge http %{http_code}\\n' http://127.0.0.1:8090/",
-    "free -m | head -2"
-  ].join(" && echo --- && ")
+  command: BOX_VERIFY_COMMAND
 });
 console.log(res.stdout);
 if (res.exitCode !== 0) console.error("exit", res.exitCode, res.stderr);

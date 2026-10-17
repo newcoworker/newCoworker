@@ -48,6 +48,7 @@ import { DeletedItemsPanel } from "@/components/admin/DeletedItemsPanel";
 import { SystemLogViewer } from "@/components/admin/SystemLogViewer";
 import { NotificationMutesPanel } from "@/components/admin/NotificationMutesPanel";
 import { AiFlowRunsCard } from "@/components/admin/AiFlowRunsCard";
+import { AdminOpsConsole } from "@/components/admin/AdminOpsConsole";
 import { HardwareSizePanel } from "@/components/admin/HardwareSizePanel";
 import { ReleaseVpsPoolButton } from "@/components/admin/ReleaseVpsPoolButton";
 import { RedeployVoiceBridgeButton } from "@/components/admin/RedeployVoiceBridgeButton";
@@ -991,6 +992,18 @@ export default async function BusinessDetailPage({
               />
             </div>
           )}
+        {business.hostinger_vps_id && business.status !== "wiped" && (
+          <div className="mt-6 border-t border-parchment/10 pt-4 space-y-2">
+            <h3 className="text-xs font-semibold text-parchment/40 uppercase tracking-wider">
+              Box operations
+            </h3>
+            <AdminOpsConsole
+              scope="tenant"
+              businessId={businessId}
+              businessName={business.name}
+            />
+          </div>
+        )}
       </Card>
 
       {/* Web chat widget: status + reply engine (VPS worker vs platform Gemini) */}
