@@ -83,7 +83,10 @@ export type DealsOverview = {
   openValueCents: number;
   bySource: DealsSourceRow[];
   byOwner: DealsOwnerRow[];
-  /** True when any scan filled its cap, counts are partial. */
+  /**
+   * True when the won-deal breakdown stopped early. Headline counts and
+   * values stay complete; the source and teammate lists are the recent wins.
+   */
   clipped: boolean;
 };
 
@@ -101,6 +104,11 @@ export function buildDealsOverview(input: {
   members: { id: string; name: string }[];
   windowDays: number;
   clipped: boolean;
+  /** Headline figures from a database aggregate. The scanned rows still build the lists. */
+  wonCount?: number;
+  wonValueCents?: number;
+  openCount?: number;
+  openValueCents?: number;
 }): DealsOverview {
   const contactById = new Map(input.contacts.map((c) => [c.id, c]));
   const memberName = new Map(input.members.map((m) => [m.id, m.name]));
@@ -158,10 +166,10 @@ export function buildDealsOverview(input: {
   return {
     windowDays: input.windowDays,
     createdCount: input.createdCount,
-    wonCount: input.wonDeals.length,
-    wonValueCents,
-    openCount: input.openDeals.length,
-    openValueCents,
+    wonCount: input.wonCount ?? input.wonDeals.length,
+    wonValueCents: input.wonValueCents ?? wonValueCents,
+    openCount: input.openCount ?? input.openDeals.length,
+    openValueCents: input.openValueCents ?? openValueCents,
     bySource: [...sources.values()].sort(byMoney),
     byOwner: [...owners.values()].sort(byMoney),
     clipped: input.clipped
@@ -182,37 +190,57 @@ export async function getDealsOverview(
   const windowDays = opts.windowDays ?? DEALS_ANALYTICS_WINDOW_DAYS;
   const since = analyticsWindowStart(now, windowDays).toISOString();
 
-  const [createdRes, wonRes, openRes, members] = await Promise.all([
-    db
-      .from("deals")
-      .select("id", { count: "exact", head: true })
-      .eq("business_id", businessId)
-      .gte("created_at", since),
-    db
-      .from("deals")
-      .select("contact_id, value_cents")
-      .eq("business_id", businessId)
-      .eq("status", "won")
-      .gte("won_at", since)
-      .order("won_at", { ascending: false })
-      .limit(DEALS_ANALYTICS_SCAN_LIMIT),
-    db
-      .from("deals")
-      .select("value_cents")
-      .eq("business_id", businessId)
-      .in("status", ["open", "under_contract"])
-      .order("created_at", { ascending: false })
-      .limit(DEALS_ANALYTICS_SCAN_LIMIT),
-    listTeamMembers(businessId, db)
-  ]);
+  const [createdRes, wonCountRes, wonSumRes, openCountRes, openSumRes, wonScanRes, members] =
+    await Promise.all([
+      db
+        .from("deals")
+        .select("id", { count: "exact", head: true })
+        .eq("business_id", businessId)
+        .gte("created_at", since),
+      db
+        .from("deals")
+        .select("id", { count: "exact", head: true })
+        .eq("business_id", businessId)
+        .eq("status", "won")
+        .gte("won_at", since),
+      db
+        .from("deals")
+        .select("value_cents.sum()")
+        .eq("business_id", businessId)
+        .eq("status", "won")
+        .gte("won_at", since),
+      db
+        .from("deals")
+        .select("id", { count: "exact", head: true })
+        .eq("business_id", businessId)
+        .in("status", ["open", "under_contract"]),
+      db
+        .from("deals")
+        .select("value_cents.sum()")
+        .eq("business_id", businessId)
+        .in("status", ["open", "under_contract"]),
+      db
+        .from("deals")
+        .select("contact_id, value_cents")
+        .eq("business_id", businessId)
+        .eq("status", "won")
+        .gte("won_at", since)
+        .order("won_at", { ascending: false })
+        .limit(DEALS_ANALYTICS_SCAN_LIMIT + 1),
+      listTeamMembers(businessId, db)
+    ]);
   if (createdRes.error) {
     throw new Error(`getDealsOverview: created: ${createdRes.error.message}`);
   }
-  if (wonRes.error) throw new Error(`getDealsOverview: won: ${wonRes.error.message}`);
-  if (openRes.error) throw new Error(`getDealsOverview: open: ${openRes.error.message}`);
+  if (wonCountRes.error) throw new Error(`getDealsOverview: won count: ${wonCountRes.error.message}`);
+  if (wonSumRes.error) throw new Error(`getDealsOverview: won sum: ${wonSumRes.error.message}`);
+  if (openCountRes.error) throw new Error(`getDealsOverview: open count: ${openCountRes.error.message}`);
+  if (openSumRes.error) throw new Error(`getDealsOverview: open sum: ${openSumRes.error.message}`);
+  if (wonScanRes.error) throw new Error(`getDealsOverview: won: ${wonScanRes.error.message}`);
 
-  const wonDeals = ((wonRes.data as WonDealRow[] | null) ?? []);
-  const openDeals = ((openRes.data as OpenDealRow[] | null) ?? []);
+  const scanned = (wonScanRes.data as WonDealRow[] | null) ?? [];
+  const clipped = scanned.length > DEALS_ANALYTICS_SCAN_LIMIT;
+  const wonDeals = clipped ? scanned.slice(0, DEALS_ANALYTICS_SCAN_LIMIT) : scanned;
 
   const contactIds = [
     ...new Set(wonDeals.map((d) => d.contact_id).filter((id): id is string => !!id))
@@ -253,13 +281,28 @@ export async function getDealsOverview(
 
   return buildDealsOverview({
     createdCount: createdRes.count ?? 0,
+    wonCount: wonCountRes.count ?? 0,
+    wonValueCents: aggregateCents(wonSumRes.data),
+    openCount: openCountRes.count ?? 0,
+    openValueCents: aggregateCents(openSumRes.data),
     wonDeals,
-    openDeals,
+    openDeals: [],
     contacts,
     members,
     windowDays,
-    clipped:
-      wonDeals.length >= DEALS_ANALYTICS_SCAN_LIMIT ||
-      openDeals.length >= DEALS_ANALYTICS_SCAN_LIMIT
+    clipped
   });
+}
+
+/** `value_cents.sum()` comes back as one row, and a bigint may be a string. */
+function aggregateCents(data: unknown): number {
+  const row = Array.isArray(data) ? data[0] : null;
+  if (!row || typeof row !== "object" || !("sum" in row)) return 0;
+  const sum = (row as { sum: unknown }).sum;
+  if (typeof sum === "number" && Number.isFinite(sum)) return sum;
+  if (typeof sum === "string" && sum.trim() !== "") {
+    const parsed = Number(sum);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return 0;
 }

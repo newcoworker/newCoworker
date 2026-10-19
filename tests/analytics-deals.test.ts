@@ -185,11 +185,14 @@ describe("getDealsOverview", () => {
   const NOW = new Date("2026-08-20T15:00:00.000Z");
   const SINCE = analyticsWindowStart(NOW, DEALS_ANALYTICS_WINDOW_DAYS).toISOString();
 
-  it("scans created/won/open plus the won contacts and folds the overview", async () => {
+  it("aggregates the headlines and scans won deals for the breakdown", async () => {
     const db = mockDb([
       { data: null, error: null, count: 5 },
+      { data: null, error: null, count: 1 },
+      { data: [{ sum: 1000 }], error: null },
+      { data: null, error: null, count: 1 },
+      { data: [{ sum: 500 }], error: null },
       { data: [{ contact_id: "c1", value_cents: 1000 }], error: null },
-      { data: [{ value_cents: 500 }], error: null },
       {
         data: [{ id: "c1", lead_source: "Zillow", owner_employee_id: "emp-1" }],
         error: null
@@ -207,11 +210,11 @@ describe("getDealsOverview", () => {
     ]);
     expect(overview.windowDays).toBe(DEALS_ANALYTICS_WINDOW_DAYS);
     expect(overview.clipped).toBe(false);
-    // Window alignment: both the created count and the won scan share the
-    // UTC day-aligned start every other analytics card uses.
     expect(db.chains[0].gte).toHaveBeenCalledWith("created_at", SINCE);
     expect(db.chains[1].gte).toHaveBeenCalledWith("won_at", SINCE);
-    expect(db.chains[2].in).toHaveBeenCalledWith("status", ["open", "under_contract"]);
+    expect(db.chains[2].select).toHaveBeenCalledWith("value_cents.sum()");
+    expect(db.chains[3].in).toHaveBeenCalledWith("status", ["open", "under_contract"]);
+    expect(db.chains[5].limit).toHaveBeenCalledWith(DEALS_ANALYTICS_SCAN_LIMIT + 1);
     expect(listTeamMembers).toHaveBeenCalledWith("biz-1", db);
   });
 
@@ -224,20 +227,26 @@ describe("getDealsOverview", () => {
     wonDeals.push({ contact_id: null, value_cents: 1 });
     const db = mockDb([
       { data: null, error: null, count: 0 },
+      { data: null, error: null, count: wonDeals.length },
+      { data: [{ sum: wonDeals.length }], error: null },
+      { data: null, error: null, count: 0 },
+      { data: [{ sum: 0 }], error: null },
       { data: wonDeals, error: null },
       { data: [], error: null },
-      { data: [], error: null }, // chunk 1
-      { data: null, error: null } // chunk 2 (null page tolerated)
+      { data: null, error: null }
     ]);
     const overview = await getDealsOverview("biz-1", { client: db as never, now: NOW });
-    expect(db.from).toHaveBeenCalledTimes(5);
-    expect(db.chains[3].in.mock.calls[0][1]).toHaveLength(DEALS_CONTACT_CHUNK);
-    expect(db.chains[4].in.mock.calls[0][1]).toHaveLength(1);
+    expect(db.from).toHaveBeenCalledTimes(8);
+    expect(db.chains[6].in.mock.calls[0][1]).toHaveLength(DEALS_CONTACT_CHUNK);
+    expect(db.chains[7].in.mock.calls[0][1]).toHaveLength(1);
     expect(overview.wonCount).toBe(wonDeals.length);
   });
 
   it("skips the contact lookup when nothing was won, honoring a custom window", async () => {
     const db = mockDb([
+      { data: null, error: null, count: null },
+      { data: null, error: null, count: null },
+      { data: null, error: null },
       { data: null, error: null, count: null },
       { data: null, error: null },
       { data: null, error: null }
@@ -247,7 +256,7 @@ describe("getDealsOverview", () => {
       now: NOW,
       windowDays: 7
     });
-    expect(db.from).toHaveBeenCalledTimes(3);
+    expect(db.from).toHaveBeenCalledTimes(6);
     expect(overview.createdCount).toBe(0);
     expect(overview.wonCount).toBe(0);
     expect(overview.openCount).toBe(0);
@@ -258,28 +267,81 @@ describe("getDealsOverview", () => {
     );
   });
 
-  it("flags a clipped scan on either the won or the open leg", async () => {
-    const filled = Array.from({ length: DEALS_ANALYTICS_SCAN_LIMIT }, () => ({
+  it("keeps headline totals when the won breakdown is clipped", async () => {
+    const probe = Array.from({ length: DEALS_ANALYTICS_SCAN_LIMIT + 1 }, () => ({
       contact_id: null,
       value_cents: 1
     }));
-    const wonFull = mockDb([
+    const db = mockDb([
+      { data: null, error: null, count: 9 },
+      { data: null, error: null, count: 4000 },
+      { data: [{ sum: "999900" }], error: null },
+      { data: null, error: null, count: 3 },
+      { data: [{ sum: 50 }], error: null },
+      { data: probe, error: null }
+    ]);
+    const overview = await getDealsOverview("biz-1", { client: db as never, now: NOW });
+    expect(overview.clipped).toBe(true);
+    expect(overview.wonCount).toBe(4000);
+    expect(overview.wonValueCents).toBe(999900);
+    expect(overview.openCount).toBe(3);
+    expect(overview.openValueCents).toBe(50);
+    expect(overview.bySource).toEqual([
+      { label: DEALS_NO_SOURCE_LABEL, wonCount: DEALS_ANALYTICS_SCAN_LIMIT, wonValueCents: DEALS_ANALYTICS_SCAN_LIMIT }
+    ]);
+  });
+
+  it("does not clip when the won scan fits, however large the open book is", async () => {
+    const db = mockDb([
       { data: null, error: null, count: 1 },
-      { data: filled, error: null },
+      { data: null, error: null, count: 0 },
+      { data: [{ sum: 0 }], error: null },
+      { data: null, error: null, count: 9000 },
+      { data: [{ sum: 100 }], error: null },
       { data: [], error: null }
     ]);
-    expect(
-      (await getDealsOverview("biz-1", { client: wonFull as never, now: NOW })).clipped
-    ).toBe(true);
+    const overview = await getDealsOverview("biz-1", { client: db as never, now: NOW });
+    expect(overview.clipped).toBe(false);
+    expect(overview.openCount).toBe(9000);
+  });
 
-    const openFull = mockDb([
-      { data: null, error: null, count: 1 },
+  it("treats a missing or non-numeric sum as zero", async () => {
+    for (const sum of [Number.NaN, "  ", "nope", null]) {
+      const db = mockDb([
+        { data: null, error: null, count: 0 },
+        { data: null, error: null, count: 0 },
+        { data: [{ sum }], error: null },
+        { data: null, error: null, count: 0 },
+        { data: [{ sum }], error: null },
+        { data: [], error: null }
+      ]);
+      const overview = await getDealsOverview("biz-1", { client: db as never, now: NOW });
+      expect(overview.wonValueCents).toBe(0);
+      expect(overview.openValueCents).toBe(0);
+    }
+    const empty = mockDb([
+      { data: null, error: null, count: 0 },
+      { data: null, error: null, count: 0 },
       { data: [], error: null },
-      { data: filled.map(({ value_cents }) => ({ value_cents })), error: null }
+      { data: null, error: null, count: 0 },
+      { data: [{}], error: null },
+      { data: [], error: null }
     ]);
-    expect(
-      (await getDealsOverview("biz-1", { client: openFull as never, now: NOW })).clipped
-    ).toBe(true);
+    const overview = await getDealsOverview("biz-1", { client: empty as never, now: NOW });
+    expect(overview.wonValueCents).toBe(0);
+    expect(overview.openValueCents).toBe(0);
+
+    const weird = mockDb([
+      { data: null, error: null, count: 0 },
+      { data: null, error: null, count: 0 },
+      { data: [1], error: null },
+      { data: null, error: null, count: 0 },
+      { data: ["no"], error: null },
+      { data: [], error: null }
+    ]);
+    const weirdOverview = await getDealsOverview("biz-1", { client: weird as never, now: NOW });
+    expect(weirdOverview.wonValueCents).toBe(0);
+    expect(weirdOverview.openValueCents).toBe(0);
   });
 
   it("throws distinctly on each failing leg", async () => {
@@ -294,26 +356,61 @@ describe("getDealsOverview", () => {
 
     const won = mockDb([
       { data: null, error: null, count: 0 },
-      { data: null, error: { message: "down" } },
-      { data: [], error: null }
+      { data: null, error: { message: "down" } }
     ]);
     await expect(getDealsOverview("biz-1", { client: won as never })).rejects.toThrow(
-      "getDealsOverview: won: down"
+      "getDealsOverview: won count: down"
+    );
+
+    const wonSum = mockDb([
+      { data: null, error: null, count: 0 },
+      { data: null, error: null, count: 0 },
+      { data: null, error: { message: "down" } }
+    ]);
+    await expect(getDealsOverview("biz-1", { client: wonSum as never })).rejects.toThrow(
+      "getDealsOverview: won sum: down"
     );
 
     const open = mockDb([
       { data: null, error: null, count: 0 },
-      { data: [], error: null },
+      { data: null, error: null, count: 0 },
+      { data: [{ sum: 0 }], error: null },
       { data: null, error: { message: "down" } }
     ]);
     await expect(getDealsOverview("biz-1", { client: open as never })).rejects.toThrow(
-      "getDealsOverview: open: down"
+      "getDealsOverview: open count: down"
+    );
+
+    const openSum = mockDb([
+      { data: null, error: null, count: 0 },
+      { data: null, error: null, count: 0 },
+      { data: [{ sum: 0 }], error: null },
+      { data: null, error: null, count: 0 },
+      { data: null, error: { message: "down" } }
+    ]);
+    await expect(getDealsOverview("biz-1", { client: openSum as never })).rejects.toThrow(
+      "getDealsOverview: open sum: down"
+    );
+
+    const wonScan = mockDb([
+      { data: null, error: null, count: 0 },
+      { data: null, error: null, count: 0 },
+      { data: [{ sum: 0 }], error: null },
+      { data: null, error: null, count: 0 },
+      { data: [{ sum: 0 }], error: null },
+      { data: null, error: { message: "down" } }
+    ]);
+    await expect(getDealsOverview("biz-1", { client: wonScan as never })).rejects.toThrow(
+      "getDealsOverview: won: down"
     );
 
     const contacts = mockDb([
       { data: null, error: null, count: 0 },
+      { data: null, error: null, count: 1 },
+      { data: [{ sum: 1 }], error: null },
+      { data: null, error: null, count: 0 },
+      { data: [{ sum: 0 }], error: null },
       { data: [{ contact_id: "c1", value_cents: 1 }], error: null },
-      { data: [], error: null },
       { data: null, error: { message: "down" } }
     ]);
     await expect(getDealsOverview("biz-1", { client: contacts as never })).rejects.toThrow(
@@ -324,7 +421,10 @@ describe("getDealsOverview", () => {
   it("creates a service client when none is passed", async () => {
     const db = mockDb([
       { data: null, error: null, count: 0 },
-      { data: [], error: null },
+      { data: null, error: null, count: 0 },
+      { data: [{ sum: 0 }], error: null },
+      { data: null, error: null, count: 0 },
+      { data: [{ sum: 0 }], error: null },
       { data: [], error: null }
     ]);
     vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
