@@ -5,15 +5,18 @@ vi.mock("@/lib/supabase/server", () => ({
 }));
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import { encodeKeysetCursor, keysetOrFilter } from "@/lib/dashboard/keyset";
 import {
   countPromotionRedemptions,
   createPromotion,
   deletePromotion,
   getPromotion,
   getPromotionByCode,
-  listPromotionRedemptions,
+  listPromotionDiscountTotals,
+  listPromotionRedemptionsPage,
   listPromotions,
-  listRedemptionsForPromotion,
+  PROMOTION_REDEMPTIONS_PAGE_SIZE,
+  recordPromotionInvoiceDiscount,
   recordPromotionRedemption,
   updatePromotion,
   type PromotionRow
@@ -330,66 +333,188 @@ describe("db/promotions", () => {
     created_at: "2026-07-20T00:00:00Z"
   };
 
-  it("listPromotionRedemptions returns rows and defaults a null payload", async () => {
-    const withRows = mockDb({
-      select: vi.fn().mockReturnValue({
-        order: vi.fn().mockResolvedValue({ data: [REDEMPTION], error: null })
-      })
-    });
-    vi.mocked(createSupabaseServiceClient).mockResolvedValue(withRows as never);
-    await expect(listPromotionRedemptions()).resolves.toEqual([REDEMPTION]);
+  function redemptionPageClient(result: { data: unknown; error: { message: string } | null }) {
+    const limit = vi.fn().mockResolvedValue(result);
+    const order = vi.fn();
+    const or = vi.fn();
+    const eq = vi.fn();
+    const select = vi.fn();
+    const query = { select, eq, or, order, limit };
+    select.mockReturnValue(query);
+    eq.mockReturnValue(query);
+    or.mockReturnValue(query);
+    order.mockReturnValue(query);
+    const from = vi.fn().mockReturnValue(query);
+    return { client: { from } as never, limit, or, eq };
+  }
 
-    const empty = mockDb({
-      select: vi.fn().mockReturnValue({
-        order: vi.fn().mockResolvedValue({ data: null, error: null })
-      })
+  it("listPromotionRedemptionsPage returns one page and a cursor when another row remains", async () => {
+    const older = { ...REDEMPTION, id: "bbbb0000-0000-4000-8000-000000000002" };
+    const { client, limit, eq, or } = redemptionPageClient({
+      data: [REDEMPTION, older],
+      error: null
     });
-    vi.mocked(createSupabaseServiceClient).mockResolvedValue(empty as never);
-    await expect(listPromotionRedemptions()).resolves.toEqual([]);
-  });
-
-  it("listPromotionRedemptions surfaces a DB error", async () => {
-    const db = mockDb({
-      select: vi.fn().mockReturnValue({
-        order: vi.fn().mockResolvedValue({ data: null, error: { message: "bad" } })
-      })
+    await expect(
+      listPromotionRedemptionsPage(PROMO.id, { limit: 1, client })
+    ).resolves.toEqual({
+      rows: [REDEMPTION],
+      nextCursor: encodeKeysetCursor(REDEMPTION.created_at, REDEMPTION.id)
     });
-    vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
-    await expect(listPromotionRedemptions()).rejects.toThrow("listPromotionRedemptions: bad");
-  });
-
-  it("listRedemptionsForPromotion scopes to one promotion", async () => {
-    const eq = vi.fn().mockReturnValue({
-      order: vi.fn().mockResolvedValue({ data: [REDEMPTION], error: null })
-    });
-    const db = mockDb({ select: vi.fn().mockReturnValue({ eq }) });
-    vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
-    await expect(listRedemptionsForPromotion(PROMO.id)).resolves.toEqual([REDEMPTION]);
     expect(eq).toHaveBeenCalledWith("promotion_id", PROMO.id);
+    expect(or).not.toHaveBeenCalled();
+    expect(limit).toHaveBeenCalledWith(2);
   });
 
-  it("listRedemptionsForPromotion defaults a null payload and surfaces errors", async () => {
-    const empty = mockDb({
-      select: vi.fn().mockReturnValue({
-        eq: vi.fn().mockReturnValue({
-          order: vi.fn().mockResolvedValue({ data: null, error: null })
-        })
-      })
-    });
-    vi.mocked(createSupabaseServiceClient).mockResolvedValue(empty as never);
-    await expect(listRedemptionsForPromotion(PROMO.id)).resolves.toEqual([]);
-
-    const failing = mockDb({
-      select: vi.fn().mockReturnValue({
-        eq: vi.fn().mockReturnValue({
-          order: vi.fn().mockResolvedValue({ data: null, error: { message: "gone" } })
-        })
-      })
-    });
-    vi.mocked(createSupabaseServiceClient).mockResolvedValue(failing as never);
-    await expect(listRedemptionsForPromotion(PROMO.id)).rejects.toThrow(
-      "listRedemptionsForPromotion: gone"
+  it("listPromotionRedemptionsPage continues after a cursor and clamps the page size", async () => {
+    const cursor = encodeKeysetCursor(REDEMPTION.created_at, REDEMPTION.id);
+    const continued = redemptionPageClient({ data: [], error: null });
+    await listPromotionRedemptionsPage(PROMO.id, { cursor, limit: 0, client: continued.client });
+    expect(continued.or).toHaveBeenCalledWith(
+      keysetOrFilter("created_at", { at: REDEMPTION.created_at, id: REDEMPTION.id }, "desc")
     );
+    expect(continued.limit).toHaveBeenCalledWith(2);
+
+    const capped = redemptionPageClient({ data: null, error: null });
+    await expect(
+      listPromotionRedemptionsPage(PROMO.id, { cursor: "not-a-cursor", limit: 1000, client: capped.client })
+    ).resolves.toEqual({ rows: [], nextCursor: null });
+    expect(capped.or).not.toHaveBeenCalled();
+    expect(capped.limit).toHaveBeenCalledWith(101);
+  });
+
+  it("listPromotionRedemptionsPage uses the default page size and surfaces a DB error", async () => {
+    const ok = redemptionPageClient({ data: [REDEMPTION], error: null });
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(ok.client);
+    await expect(listPromotionRedemptionsPage(PROMO.id)).resolves.toEqual({
+      rows: [REDEMPTION],
+      nextCursor: null
+    });
+    expect(ok.limit).toHaveBeenCalledWith(PROMOTION_REDEMPTIONS_PAGE_SIZE + 1);
+
+    const failing = redemptionPageClient({ data: null, error: { message: "bad" } });
+    await expect(
+      listPromotionRedemptionsPage(PROMO.id, { client: failing.client })
+    ).rejects.toThrow("listPromotionRedemptionsPage: bad");
+  });
+
+  it("listPromotionDiscountTotals reads the aggregate and defaults a null payload", async () => {
+    const row = {
+      promotion_id: PROMO.id,
+      redemption_count: "1",
+      total_discounted_cents: "5940",
+      last_redeemed_at: REDEMPTION.created_at
+    };
+    const rpc = vi.fn().mockResolvedValue({ data: [row], error: null });
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue({ rpc } as never);
+    await expect(listPromotionDiscountTotals()).resolves.toEqual([row]);
+    expect(rpc).toHaveBeenCalledWith("promotion_discount_totals");
+
+    const empty = vi.fn().mockResolvedValue({ data: null, error: null });
+    await expect(listPromotionDiscountTotals({ rpc: empty } as never)).resolves.toEqual([]);
+    expect(createSupabaseServiceClient).toHaveBeenCalledTimes(1);
+  });
+
+  it("listPromotionDiscountTotals surfaces a DB error", async () => {
+    const rpc = vi.fn().mockResolvedValue({ data: null, error: { message: "missing function" } });
+    await expect(listPromotionDiscountTotals({ rpc } as never)).rejects.toThrow(
+      "listPromotionDiscountTotals: missing function"
+    );
+  });
+
+  it("recordPromotionInvoiceDiscount upserts on the invoice id and skips a non-positive amount", async () => {
+    const select = vi.fn().mockResolvedValue({
+      data: [{ stripe_invoice_id: "in_1" }],
+      error: null
+    });
+    const upsert = vi.fn().mockReturnValue({ select });
+    const from = vi.fn().mockReturnValue({ upsert });
+    await expect(
+      recordPromotionInvoiceDiscount(
+        {
+          promotionId: PROMO.id,
+          businessId: REDEMPTION.business_id,
+          stripeInvoiceId: "in_1",
+          amountDiscountedCents: 1980
+        },
+        { from } as never
+      )
+    ).resolves.toBe(true);
+    expect(from).toHaveBeenCalledWith("promotion_invoice_discounts");
+    expect(upsert).toHaveBeenCalledWith(
+      {
+        stripe_invoice_id: "in_1",
+        promotion_id: PROMO.id,
+        business_id: REDEMPTION.business_id,
+        amount_discounted_cents: 1980
+      },
+      { onConflict: "stripe_invoice_id", ignoreDuplicates: true }
+    );
+    expect(createSupabaseServiceClient).not.toHaveBeenCalled();
+
+    await expect(
+      recordPromotionInvoiceDiscount({
+        promotionId: PROMO.id,
+        businessId: REDEMPTION.business_id,
+        stripeInvoiceId: "in_0",
+        amountDiscountedCents: 0
+      })
+    ).resolves.toBe(false);
+    await expect(
+      recordPromotionInvoiceDiscount({
+        promotionId: PROMO.id,
+        businessId: REDEMPTION.business_id,
+        stripeInvoiceId: "in_neg",
+        amountDiscountedCents: -1
+      })
+    ).resolves.toBe(false);
+    expect(createSupabaseServiceClient).not.toHaveBeenCalled();
+  });
+
+  it("recordPromotionInvoiceDiscount reports a duplicate and a DB error", async () => {
+    const duplicate = vi.fn().mockReturnValue({
+      select: vi.fn().mockResolvedValue({ data: null, error: null })
+    });
+    await expect(
+      recordPromotionInvoiceDiscount(
+        {
+          promotionId: PROMO.id,
+          businessId: REDEMPTION.business_id,
+          stripeInvoiceId: "in_1",
+          amountDiscountedCents: 1980
+        },
+        { from: vi.fn().mockReturnValue({ upsert: duplicate }) } as never
+      )
+    ).resolves.toBe(false);
+
+    const empty = vi.fn().mockReturnValue({
+      select: vi.fn().mockResolvedValue({ data: [], error: null })
+    });
+    await expect(
+      recordPromotionInvoiceDiscount(
+        {
+          promotionId: PROMO.id,
+          businessId: REDEMPTION.business_id,
+          stripeInvoiceId: "in_1",
+          amountDiscountedCents: 1980
+        },
+        { from: vi.fn().mockReturnValue({ upsert: empty }) } as never
+      )
+    ).resolves.toBe(false);
+
+    const failing = vi.fn().mockReturnValue({
+      select: vi.fn().mockResolvedValue({ data: null, error: { message: "no grant" } })
+    });
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue({
+      from: vi.fn().mockReturnValue({ upsert: failing })
+    } as never);
+    await expect(
+      recordPromotionInvoiceDiscount({
+        promotionId: PROMO.id,
+        businessId: REDEMPTION.business_id,
+        stripeInvoiceId: "in_2",
+        amountDiscountedCents: 1980
+      })
+    ).rejects.toThrow("recordPromotionInvoiceDiscount: no grant");
   });
 
   it("countPromotionRedemptions returns the head count, defaulting null to zero", async () => {
