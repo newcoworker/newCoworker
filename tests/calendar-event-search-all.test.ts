@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/lib/logger", () => ({ logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn() } }));
 vi.mock("@/lib/calendar-tools/event-search", () => ({
-  searchWorkspaceCalendars: vi.fn(async () => ({ events: [], incomplete: false }))
+  searchWorkspaceCalendars: vi.fn(async () => ({ events: [], incomplete: false, unreadable: false }))
 }));
 vi.mock("@/lib/calendar-tools/busy-source-store", () => ({
   ensureCalendarAccess: vi.fn(async () => ({
@@ -68,7 +68,7 @@ beforeEach(() => {
     writeExtras: [],
     legacyIncludes: []
   });
-  vi.mocked(searchWorkspaceCalendars).mockResolvedValue({ events: [], incomplete: false });
+  vi.mocked(searchWorkspaceCalendars).mockResolvedValue({ events: [], incomplete: false, unreadable: false });
   vi.mocked(readBookingSearchHorizonDays).mockResolvedValue(14);
   vi.mocked(listSchedulingCalendarChoices).mockResolvedValue([]);
 });
@@ -105,7 +105,7 @@ describe("searchCalendarEventsTool", () => {
           calendar: { provider: "google", label: "Google", ref: "workspace:a" }
         }
       ],
-      incomplete: false
+      incomplete: false, unreadable: false
     });
     vi.mocked(resolveCalendarConnection).mockResolvedValue({
       provider: "cal",
@@ -330,7 +330,7 @@ describe("searchCalendarEventsTool", () => {
   });
 
   it("asks Calendly when the booking account is Google, and reports a partial workspace read", async () => {
-    vi.mocked(searchWorkspaceCalendars).mockResolvedValue({ events: [], incomplete: true });
+    vi.mocked(searchWorkspaceCalendars).mockResolvedValue({ events: [], incomplete: true, unreadable: false });
     vi.mocked(resolveCalendarConnection).mockResolvedValue({
       provider: "google",
       connectionId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
@@ -526,7 +526,7 @@ describe("searchCalendarEventsTool", () => {
           calendar: { provider: "google", label: "Google", ref: "workspace:a" }
         }
       ],
-      incomplete: false
+      incomplete: false, unreadable: false
     });
     vi.mocked(listSchedulingCalendarChoices).mockRejectedValueOnce(new Error("db down"));
     const failed = await search({ email: "lead@example.com" });
@@ -585,7 +585,7 @@ describe("searchCalendarEventsTool", () => {
           }
         } as never
       ],
-      incomplete: false
+      incomplete: false, unreadable: false
     });
     const found = await searchCalendarEventsTool(
       BIZ,
@@ -660,7 +660,7 @@ describe("searchCalendarEventsTool", () => {
           calendar: { provider: "google", label: "Google", ref: "workspace:a" }
         }
       ],
-      incomplete: false
+      incomplete: false, unreadable: false
     });
     const byPhone = await searchCalendarEventsTool(
       BIZ,

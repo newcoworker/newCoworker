@@ -31,8 +31,8 @@ vi.mock("@/lib/db/calendly-connections", () => ({
 }));
 vi.mock("@/lib/db/system-logs", () => ({ recordSystemLog: vi.fn() }));
 vi.mock("@/lib/calendar-tools/event-search", () => ({
-  searchWorkspaceCalendars: vi.fn(async () => ({ events: [], incomplete: false })),
-  searchOneReadConnection: vi.fn(async () => ({ events: [], incomplete: false })),
+  searchWorkspaceCalendars: vi.fn(async () => ({ events: [], incomplete: false, unreadable: false })),
+  searchOneReadConnection: vi.fn(async () => ({ events: [], incomplete: false, unreadable: false })),
   WORKSPACE_ATTENDEE_SEARCH_DAYS: 30
 }));
 vi.mock("@/lib/db/contact-emails", () => ({ findContactsByEmails: vi.fn() }));
@@ -230,7 +230,7 @@ describe("bookingPrecheckForRun gating", () => {
           calendar: { provider: "google" as const, label: "Google", ref: "workspace:x" }
         }
       ],
-      incomplete: false
+      incomplete: false, unreadable: false
     }));
     const d = deps({
       request: vi.fn().mockResolvedValue({ data: { collection: [] } }),
@@ -263,7 +263,7 @@ describe("bookingPrecheckForRun gating", () => {
   });
 
   it("looks ahead as far as Book up to, and 14 days when the page has no setting", async () => {
-    const searchReadCalendars = vi.fn(async () => ({ events: [], incomplete: false }));
+    const searchReadCalendars = vi.fn(async () => ({ events: [], incomplete: false, unreadable: false }));
     const d = deps({
       resolveConnection: vi.fn().mockResolvedValue(null),
       searchReadCalendars
@@ -332,7 +332,11 @@ describe("bookingPrecheckForRun gating", () => {
 
   it("keeps a provider refusal when the calendar search finds nothing, and a hit overrides it", async () => {
     const { searchOneReadConnection } = await import("@/lib/calendar-tools/event-search");
-    vi.mocked(searchOneReadConnection).mockResolvedValue({ events: [], incomplete: true });
+    vi.mocked(searchOneReadConnection).mockResolvedValue({
+      events: [],
+      incomplete: true,
+      unreadable: false
+    });
     const refused = await bookingPrecheckForRun(
       BIZ,
       RUN,
@@ -361,7 +365,7 @@ describe("bookingPrecheckForRun gating", () => {
           calendar: { provider: "google" as const, label: "Google", ref: "workspace:g" }
         }
       ],
-      incomplete: false
+      incomplete: false, unreadable: false
     }));
     const hit = await bookingPrecheckForRun(
       BIZ,
@@ -389,7 +393,7 @@ describe("bookingPrecheckForRun gating", () => {
     expect(failed.calendarUnread).toBe(true);
     expect(failed.booked).toBe(false);
 
-    vi.mocked(searchOneReadConnection).mockResolvedValue({ events: [], incomplete: false });
+    vi.mocked(searchOneReadConnection).mockResolvedValue({ events: [], incomplete: false, unreadable: false });
     searchReadCalendars.mockRejectedValueOnce("search string");
     const stringFailed = await bookingPrecheckForRun(
       BIZ,
@@ -409,8 +413,12 @@ describe("bookingPrecheckForRun gating", () => {
     expect(stringFailed.booked).toBe(false);
   });
 
-  it("holds an incomplete calendar search with no match, and still books when a match came back", async () => {
-    const searchReadCalendars = vi.fn(async () => ({ events: [], incomplete: true }));
+  it("holds an unreadable calendar search with no match, and still books when a match came back", async () => {
+    const searchReadCalendars = vi.fn(async () => ({
+      events: [],
+      incomplete: true,
+      unreadable: true
+    }));
     const heldDeps = deps({
       resolveConnection: vi.fn().mockResolvedValue(null),
       searchReadCalendars
@@ -425,7 +433,11 @@ describe("bookingPrecheckForRun gating", () => {
     expect(heldDeps.fireGoals).not.toHaveBeenCalled();
 
     const { searchOneReadConnection } = await import("@/lib/calendar-tools/event-search");
-    vi.mocked(searchOneReadConnection).mockResolvedValueOnce({ events: [], incomplete: true });
+    vi.mocked(searchOneReadConnection).mockResolvedValueOnce({
+      events: [],
+      incomplete: true,
+      unreadable: true
+    });
     const refusedAndUnread = await bookingPrecheckForRun(
       BIZ,
       RUN,
@@ -457,8 +469,23 @@ describe("bookingPrecheckForRun gating", () => {
           calendar: { provider: "google" as const, label: "Google", ref: "workspace:g" }
         }
       ],
-      incomplete: true
+      incomplete: true,
+      unreadable: true
     } as never);
+    const structural = await bookingPrecheckForRun(
+      BIZ,
+      RUN,
+      deps({
+        resolveConnection: vi.fn().mockResolvedValue(null),
+        searchReadCalendars: vi.fn(async () => ({ events: [], incomplete: true, unreadable: false }))
+      }),
+      stdDb()
+    );
+    expect(structural).toMatchObject({
+      booked: false,
+      reason: "provider_unsupported",
+      calendarUnread: false
+    });
     const hit = await bookingPrecheckForRun(
       BIZ,
       RUN,
@@ -485,7 +512,7 @@ describe("bookingPrecheckForRun gating", () => {
   });
 
   it("searches calendars by name when the lead has no phone or email", async () => {
-    const searchReadCalendars = vi.fn(async () => ({ events: [], incomplete: false }));
+    const searchReadCalendars = vi.fn(async () => ({ events: [], incomplete: false, unreadable: false }));
     const d = deps({
       resolveConnection: vi.fn().mockResolvedValue({
         provider: "calendly",
@@ -526,7 +553,7 @@ describe("bookingPrecheckForRun gating", () => {
           calendar: { provider: "google" as const, label: "Google", ref: "workspace:g" }
         }
       ],
-      incomplete: false
+      incomplete: false, unreadable: false
     } as never);
     const hit = await bookingPrecheckForRun(BIZ, RUN, d, stdDb({ run: nameOnlyRun }));
     expect(hit).toMatchObject({ booked: true, reason: "booked", calendarUnread: false });

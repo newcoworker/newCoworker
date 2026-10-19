@@ -34,8 +34,8 @@ vi.mock("@/lib/vagaro/client", () => ({ listVagaroAppointments: vi.fn() }));
 vi.mock("@/lib/calendar-tools/acuity", () => ({ listAcuityUpcomingForAttendee: vi.fn() }));
 vi.mock("@/lib/calendar-tools/cal", () => ({ listCalUpcomingForAttendee: vi.fn() }));
 vi.mock("@/lib/calendar-tools/event-search", () => ({
-  searchWorkspaceCalendars: vi.fn(async () => ({ events: [], incomplete: false })),
-  searchOneReadConnection: vi.fn(async () => ({ events: [], incomplete: false })),
+  searchWorkspaceCalendars: vi.fn(async () => ({ events: [], incomplete: false, unreadable: false })),
+  searchOneReadConnection: vi.fn(async () => ({ events: [], incomplete: false, unreadable: false })),
   WORKSPACE_ATTENDEE_SEARCH_DAYS: 30
 }));
 vi.mock("@/lib/calendar-tools/booking-dedupe", async (importOriginal) => ({
@@ -743,7 +743,7 @@ describe("workspace attendee adapters", () => {
 
     vi.mocked(searchOneReadConnection).mockResolvedValueOnce({
       events: [hit, { ...hit, id: "g-2", title: "" }],
-      incomplete: true
+      incomplete: true, unreadable: false
     });
     const google = await lookupProviderBookingsForAttendee(
       BIZ,
@@ -772,7 +772,7 @@ describe("workspace attendee adapters", () => {
       ]
     });
 
-    vi.mocked(searchOneReadConnection).mockResolvedValueOnce({ events: [], incomplete: true });
+    vi.mocked(searchOneReadConnection).mockResolvedValueOnce({ events: [], incomplete: true, unreadable: false });
     await expect(
       lookupProviderBookingsForAttendee(
         BIZ,
@@ -783,7 +783,7 @@ describe("workspace attendee adapters", () => {
 
     vi.mocked(searchOneReadConnection).mockResolvedValueOnce({
       events: [{ ...hit, id: "g-nostart", start: null, title: "Open" }],
-      incomplete: false
+      incomplete: false, unreadable: false
     });
     const noStart = await lookupProviderBookingsForAttendee(
       BIZ,
@@ -798,7 +798,7 @@ describe("workspace attendee adapters", () => {
 
     vi.mocked(searchOneReadConnection).mockResolvedValueOnce({
       events: [{ ...hit, calendar: { ...hit.calendar, provider: "caldav" } }],
-      incomplete: false
+      incomplete: false, unreadable: false
     });
     const caldav = await lookupProviderBookingsForAttendee(
       BIZ,
@@ -815,7 +815,7 @@ describe("workspace attendee adapters", () => {
         hit,
         { ...hit, id: "evt-existing", title: "Dup" }
       ],
-      incomplete: false
+      incomplete: false, unreadable: false
     }));
     const out = await findUpcomingBookingsForAttendee(
       BIZ,

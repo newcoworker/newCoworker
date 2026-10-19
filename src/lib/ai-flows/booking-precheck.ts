@@ -30,9 +30,12 @@
  *
  * Provider trouble still FAILS OPEN (booked:false plus a reason): the worker
  * sends, and on Calendly the young-run sweep remains the safety net. An
- * unreadable calendar is different. A thrown search or an incomplete result
- * sets calendarUnread so the worker holds the outreach message and retries
- * for 30 minutes before it sends.
+ * unreadable calendar is different. A thrown search, or a read that failed
+ * (null, thrown, or an error page) with no matching event, sets
+ * calendarUnread so the worker holds the outreach message and retries for
+ * 30 minutes before it sends. A full page and a connection that needs
+ * reauth are incomplete without being unreadable: retrying them cannot
+ * succeed, so those still send.
  */
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import {
@@ -87,10 +90,10 @@ export type BookingPrecheckResult = {
     | "microsoft_refused"
     | "caldav_refused";
   /**
-   * True when a calendar the business reads could not be searched (the
-   * search threw, or it came back incomplete with no matching event). The
-   * worker holds the outreach message and retries. A booking found anyway
-   * stays booked with this flag false.
+   * True when a calendar read failed and no matching event came back (the
+   * search threw, or `unreadable` was set). The worker holds the outreach
+   * message and retries. A full page, a needs-reauth connection, and a
+   * booking found on a partial read do not set this.
    */
   calendarUnread: boolean;
 };
@@ -170,8 +173,9 @@ export function leadIdentifiersFromContext(context: Record<string, unknown> | nu
  * Does this run's lead hold an active future-start booking on the connected
  * provider (Calendly, Vagaro or Acuity)? Fires the `appointment_booked`
  * goal machinery on a hit. A refused scheduling provider degrades to
- * booked:false so the caller sends. An unreadable calendar sets
- * calendarUnread instead, and the worker holds the send.
+ * booked:false so the caller sends. A failed calendar read sets
+ * calendarUnread instead, and the worker holds the send. A full page or a
+ * connection that needs reauth does not.
  */
 export async function bookingPrecheckForRun(
   businessId: string,
@@ -301,9 +305,11 @@ export async function bookingPrecheckForRun(
       if (found.events.length > 0) {
         booked = true;
         anyOk = true;
-      } else if (found.incomplete) {
-        // A failed or partial read with no match is not "nobody is booked".
-        // The worker holds the message and retries the check.
+      } else if (found.unreadable) {
+        // A failed read with no match is not "nobody is booked". The worker
+        // holds the message and retries the check. A full page or a
+        // needs-reauth connection is incomplete without this flag, and still
+        // sends: another try cannot finish that read.
         calendarUnread = true;
       }
     } catch (err) {

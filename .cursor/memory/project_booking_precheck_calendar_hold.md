@@ -33,6 +33,12 @@ Do not treat a Google `calendarList` 403 as unread. That scope miss searches
 primary and must leave `incomplete` false, or every current Google tenant
 holds outreach for 30 minutes. See [[project_calendar_list_scope_fallback]].
 
+`incomplete` is broader than a failed read. `needsReauth`, a full page
+(100 events), and a capped match list set it too. Only `unreadable` (the
+read threw, returned null, or failed) sets `calendarUnread`. Holding the
+other cases would pause every first message for 30 minutes on a busy
+calendar or a disconnected account, and another try cannot succeed.
+
 The worker-integration suite points `AIFLOW_PLATFORM_URL` at port 8978.
 A refused connection is an unread calendar, so `fake-app-setup.ts` starts
 the fake platform for every file and unscripted prechecks answer

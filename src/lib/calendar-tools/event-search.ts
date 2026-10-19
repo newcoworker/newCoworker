@@ -62,8 +62,18 @@ export type CalendarEventHit = {
 
 export type CalendarEventSearch = {
   events: CalendarEventHit[];
-  /** A calendar failed, needed reauth, or returned a full page. */
+  /**
+   * A calendar failed, needed reauth, returned a full page, or the match
+   * list was capped. Callers that only need "might have missed something"
+   * use this. Callers that retry a failed read use `unreadable`.
+   */
   incomplete: boolean;
+  /**
+   * A calendar read failed (thrown, null, or an error page). A connection
+   * that needs reauth, a full page, and a capped match list set
+   * `incomplete` without this: retrying those does not make the read succeed.
+   */
+  unreadable: boolean;
 };
 
 export type CalendarEventQuery = {
@@ -453,8 +463,8 @@ export async function searchOneReadConnection(
   connection: EventReadConnection,
   query: CalendarEventQuery
 ): Promise<CalendarEventSearch> {
-  if (!hasQuery(query)) return { events: [], incomplete: false };
-  if (connection.needsReauth) return { events: [], incomplete: true };
+  if (!hasQuery(query)) return { events: [], incomplete: false, unreadable: false };
+  if (connection.needsReauth) return { events: [], incomplete: true, unreadable: false };
   const days = clampCalendarSearchDays(query.days);
   const now = query.now ?? new Date();
   const windowEnd = new Date(now.getTime() + days * 24 * 60 * 60 * 1000);
@@ -462,10 +472,12 @@ export async function searchOneReadConnection(
   const endMs = windowEnd.getTime();
 
   let incomplete = false;
+  let unreadable = false;
   let hits: CalendarEventHit[] = [];
   if (connection.provider === "caldav") {
     const page = await fetchCaldavPage(businessId, connection, now, windowEnd);
     incomplete = page.failed;
+    unreadable = page.failed;
     hits = page.hits;
   } else {
     const page = await fetchWorkspacePage(
@@ -475,6 +487,7 @@ export async function searchOneReadConnection(
       windowEnd.toISOString()
     );
     incomplete = page.failed || page.overflowed;
+    unreadable = page.failed;
     hits = page.hits;
   }
 
@@ -491,7 +504,7 @@ export async function searchOneReadConnection(
         query
       )
   );
-  return { events: matched, incomplete };
+  return { events: matched, incomplete, unreadable };
 }
 
 /**
@@ -505,14 +518,16 @@ export async function searchWorkspaceCalendars(
   businessId: string,
   query: CalendarEventQuery
 ): Promise<CalendarEventSearch> {
-  if (!hasQuery(query)) return { events: [], incomplete: false };
+  if (!hasQuery(query)) return { events: [], incomplete: false, unreadable: false };
   const { connections } = await listEventReadConnections(businessId);
   let incomplete = false;
+  let unreadable = false;
   const events: CalendarEventHit[] = [];
   const seen = new Set<string>();
   for (const connection of connections) {
     const page = await searchOneReadConnection(businessId, connection, query);
     if (page.incomplete) incomplete = true;
+    if (page.unreadable) unreadable = true;
     for (const hit of page.events) {
       const key = `${hit.calendar.ref}:${hit.calendar.label}:${hit.id}`;
       if (seen.has(key)) continue;
@@ -522,9 +537,9 @@ export async function searchWorkspaceCalendars(
   }
   events.sort((a, b) => Date.parse(a.start as string) - Date.parse(b.start as string));
   if (events.length > CALENDAR_SEARCH_RESULT_MAX) {
-    return { events: events.slice(0, CALENDAR_SEARCH_RESULT_MAX), incomplete: true };
+    return { events: events.slice(0, CALENDAR_SEARCH_RESULT_MAX), incomplete: true, unreadable };
   }
-  return { events, incomplete };
+  return { events, incomplete, unreadable };
 }
 
 /**
