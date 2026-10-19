@@ -832,7 +832,7 @@ export function DealsCard({ view }: { view: DealsOverviewView }) {
       )}
       {view.clipped ? (
         <p className="text-[11px] text-amber-300/80 mt-2">
-          Large book, counts cover the most recent deals only.
+          Large book. Totals are complete. The source and teammate lists cover the most recent wins only.
         </p>
       ) : null}
     </Card>
