@@ -338,9 +338,15 @@ offer ("Reply 1 and I'll call you, then connect <lead>") had closed its
 run of any flow: a contact-form triage parked since Oct 8. It approved
 the gate and an email went out.
 
-**Lead match first.** On a bare digit, `tryLateClaim` runs immediately
-after the live-offer block and before the approval lookup. A "1" answers
-the lead offer. The approval digit only runs when no lead offer matched.
+**Lead match first, unless the approval prompt is newer.** The eligible
+approval is loaded before the live offer and before `tryLateClaim`, and
+the approval decision still runs after both. A bare "1" answers the lead
+offer only when that offer text is strictly newer than the approval
+prompt (`last_offer_sms_at_ms`, or `updated_at` for a mine re-ack or an
+owner-direct ack). An equal or older offer yields, and so does a late,
+mine, or owner-direct match with no clock. A live countdown with no
+offer-SMS stamp does not yield. A named "1, <lead>" does not yield. A
+lookup failure does not invent a yield and does not approve.
 
 **Warm calls use the team claim path.** `warmCallOfferRouting` parks like
 a team offer (`offered`, `first_to_claim: false`, `warm_call: true`) and
@@ -370,9 +376,16 @@ on this filter. The ack names the action when `action_label` is stored
 **Waits.** `resumeAwaitingReplyRun` skips a row whose `respond_by_at` has
 passed, a deadline-less row parked more than 24 hours ago, or a row whose
 prompt is older than a newer prompt to that sender. One text may still
-answer several concurrent waits. A prompt-lookup error fails open (the
-deadline still applies). `waiting_reply.prompted_at` is stamped at park.
+answer several concurrent waits: the wait-resume callers pass
+`countWaitingReplies: false`, so a sibling `waiting_reply` does not count
+as a newer prompt. Offers and owner approvals still do, and the approval
+lookup leaves the flag on so a newer wait still blocks an old gate. A
+prompt-lookup error fails open (the deadline still applies).
+`waiting_reply.prompted_at` is stamped at park.
 
-**How to apply:** do not put the approval digit back in front of
-`tryLateClaim`. Do not delete `step_index` on a warm-call timeout. Do not
-measure approval freshness from `updated_at` once `prompted_at` exists.
+**How to apply:** do not decide the approval digit in front of
+`tryLateClaim`. Do not let an older claim, mine re-ack, or owner-direct
+ack swallow a newer approval. Do not count sibling waits against each
+other on the wait-resume path. Do not delete `step_index` on a warm-call
+timeout. Do not measure approval freshness from `updated_at` once
+`prompted_at` exists.

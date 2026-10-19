@@ -11,6 +11,11 @@
  *
  * Pure except lookupLatestReplyPromptAtMs, which the SMS webhook calls.
  * The worker stamps prompted_at and expires_at when it parks a gate.
+ *
+ * A bare "1" can also be a lead claim. The claim consumes the digit only
+ * when its offer text is strictly newer than the eligible approval prompt.
+ * Sibling wait_for_reply rows do not count as newer prompts on the
+ * wait-resume path, so one text still resumes every open wait.
  */
 
 export const APPROVAL_SMS_TTL_MS = 24 * 60 * 60 * 1000;
@@ -170,6 +175,50 @@ export function pickApprovalSmsRun(
   return null;
 }
 
+/** When the approval prompt was sent. prompted_at wins over the park time. */
+export function approvalPromptAtMs(row: {
+  updated_at?: unknown;
+  context: Record<string, unknown> | null;
+}): number | null {
+  const approval = approvalRecord(row.context);
+  return timeOf(approval?.prompted_at) ?? timeOf(row.updated_at);
+}
+
+/**
+ * When the offer text this reply would answer was sent.
+ * last_offer_sms_at_ms is the clock. A mine re-ack or an owner-direct ack
+ * falls back to updated_at, which is the clock those buckets already use.
+ * A live or late match with no offer stamp returns null.
+ */
+export function offerReplyPromptAtMs(args: {
+  lastOfferSmsAtMs: unknown;
+  updatedAt: unknown;
+  kind: string;
+}): number | null {
+  const sent = timeOf(args.lastOfferSmsAtMs);
+  if (sent != null) return sent;
+  if (args.kind === "mine" || args.kind === "owner_ack") return timeOf(args.updatedAt);
+  return null;
+}
+
+/**
+ * The claim should step aside and let the approval digit run.
+ * The claim wins only when its offer text is strictly newer. An equal
+ * clock yields. A missing approval clock never yields. A missing offer
+ * clock yields only when missingOfferClockYields is set (late, mine, and
+ * owner-direct acks). A live countdown leaves it false so a missing stamp
+ * does not drop the claim.
+ */
+export function claimYieldsToNewerApproval(args: {
+  offerPromptAtMs: number | null;
+  approvalPromptAtMs: number | null;
+  missingOfferClockYields: boolean;
+}): boolean {
+  if (args.approvalPromptAtMs == null) return false;
+  if (args.offerPromptAtMs == null) return args.missingOfferClockYields;
+  return args.offerPromptAtMs <= args.approvalPromptAtMs;
+}
+
 export type ReplyPromptRun = {
   status?: string;
   updated_at?: string | null;
@@ -202,12 +251,16 @@ function consider(best: number | null, value: unknown): number | null {
  * updated_at is the prompt clock only for a legacy awaiting_approval row
  * that never stored prompted_at. Later Slack writes bump updated_at and
  * must not look like a new prompt once prompted_at exists.
+ * countWaitingReplies defaults to true so an approval still sees a newer
+ * wait as a prompt. Wait resume passes false: sibling waits must not
+ * block each other. Offers and owner approvals still close an old wait.
  */
 export function maxReplyPromptAtMs(args: {
   runs: readonly ReplyPromptRun[];
   sender: string;
   ownerPromptAt?: readonly unknown[];
   countOwnerPrompts: boolean;
+  countWaitingReplies?: boolean;
 }): number | null {
   let best: number | null = null;
   for (const run of args.runs) {
@@ -219,10 +272,12 @@ export function maxReplyPromptAtMs(args: {
         includesSender(routing.offered_log, args.sender);
       if (offered) best = consider(best, routing.last_offer_sms_at_ms);
     }
-    const waiting = run.context?.waiting_reply;
-    if (waiting && typeof waiting === "object" && waiting.from === args.sender) {
-      const asked = waiting.prompted_at != null ? waiting.prompted_at : run.updated_at;
-      best = consider(best, asked);
+    if (args.countWaitingReplies !== false) {
+      const waiting = run.context?.waiting_reply;
+      if (waiting && typeof waiting === "object" && waiting.from === args.sender) {
+        const asked = waiting.prompted_at != null ? waiting.prompted_at : run.updated_at;
+        best = consider(best, asked);
+      }
     }
     if (!args.countOwnerPrompts) continue;
     const approval = run.context?.approval;
@@ -253,7 +308,7 @@ export async function lookupLatestReplyPromptAtMs(
   supabase: AnyClient,
   businessId: string,
   sender: string,
-  opts: { countOwnerPrompts: boolean }
+  opts: { countOwnerPrompts: boolean; countWaitingReplies?: boolean }
 ): Promise<{ ok: true; atMs: number | null } | { ok: false }> {
   try {
     const recent = await supabase
@@ -303,7 +358,8 @@ export async function lookupLatestReplyPromptAtMs(
         runs,
         sender,
         ownerPromptAt,
-        countOwnerPrompts: opts.countOwnerPrompts
+        countOwnerPrompts: opts.countOwnerPrompts,
+        countWaitingReplies: opts.countWaitingReplies !== false
       })
     };
   } catch (e) {

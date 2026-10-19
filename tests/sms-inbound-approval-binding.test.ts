@@ -12,12 +12,25 @@ const webhook = readFileSync("supabase/functions/telnyx-sms-inbound/index.ts", "
 const digitBlock = webhook.slice(webhook.indexOf("if (/^[1-9]$/.test(offerReplyBody))"));
 
 describe("bare digit binds to the lead offer before an approval", () => {
-  it("runs tryLateClaim before the awaiting_approval lookup, once", () => {
+  it("loads the eligible approval, then lets a newer offer win, then decides", () => {
+    const lookup = digitBlock.indexOf('.eq("status", "awaiting_approval")');
     const late = digitBlock.indexOf("await tryLateClaim(");
-    const approval = digitBlock.indexOf('.eq("status", "awaiting_approval")');
-    expect(late).toBeGreaterThan(-1);
-    expect(approval).toBeGreaterThan(late);
+    const decide = digitBlock.indexOf("ai_flow_runs approve from owner sms");
+    expect(lookup).toBeGreaterThan(-1);
+    expect(late).toBeGreaterThan(lookup);
+    expect(decide).toBeGreaterThan(late);
     expect(digitBlock.indexOf("await tryLateClaim(", late + 1)).toBe(-1);
+    expect(digitBlock).toContain("yieldToPromptAtMs");
+    expect(digitBlock).toContain("claimYieldsToNewerApproval");
+    expect(digitBlock).toContain("missingOfferClockYields: false");
+  });
+
+  it("does not yield a named comma claim", () => {
+    const comma = webhook.slice(
+      webhook.indexOf("const lateHandled = await tryLateClaim("),
+      webhook.indexOf("if (/^[1-9]$/.test(offerReplyBody))")
+    );
+    expect(comma).not.toContain("yieldToPromptAtMs");
   });
 
   it("filters approvals and names the warm-call claim", () => {
@@ -27,5 +40,6 @@ describe("bare digit binds to the lead offer before an approval", () => {
     expect(digitBlock).toContain("warmCallClaimAck");
     expect(digitBlock).toContain('.limit(10)');
     expect(webhook.split("warmCallClaimAck(").length - 1).toBe(2);
+    expect(webhook.split("countWaitingReplies: false").length - 1).toBe(2);
   });
 });

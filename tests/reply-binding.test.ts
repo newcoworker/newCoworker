@@ -12,9 +12,12 @@ import {
   approvalActionLabel,
   approvalDecisionAck,
   approvalParkStamps,
+  approvalPromptAtMs,
   approvalSmsEligible,
+  claimYieldsToNewerApproval,
   lookupLatestReplyPromptAtMs,
   maxReplyPromptAtMs,
+  offerReplyPromptAtMs,
   pickApprovalSmsRun,
   replyWaitStillOpen,
   timeOf,
@@ -451,6 +454,113 @@ describe("maxReplyPromptAtMs", () => {
     ];
     expect(maxReplyPromptAtMs({ runs, sender, countOwnerPrompts: true })).toBe(NOW - 5000);
   });
+
+  it("ignores sibling waits when countWaitingReplies is false", () => {
+    const runs: ReplyPromptRun[] = [
+      {
+        updated_at: new Date(NOW).toISOString(),
+        context: { waiting_reply: { from: sender, prompted_at: new Date(NOW).toISOString() } }
+      },
+      {
+        context: { routing: { offered: sender, last_offer_sms_at_ms: NOW - 5000 } }
+      }
+    ];
+    expect(
+      maxReplyPromptAtMs({ runs, sender, countOwnerPrompts: false, countWaitingReplies: false })
+    ).toBe(NOW - 5000);
+    expect(
+      maxReplyPromptAtMs({
+        runs: [runs[0]],
+        sender,
+        countOwnerPrompts: false,
+        countWaitingReplies: false
+      })
+    ).toBeNull();
+  });
+});
+
+describe("claim yield versus an approval prompt", () => {
+  it("reads the approval prompt from prompted_at, then the park time", () => {
+    expect(
+      approvalPromptAtMs({
+        updated_at: new Date(NOW).toISOString(),
+        context: { approval: { prompted_at: new Date(NOW - 5000).toISOString() } }
+      })
+    ).toBe(NOW - 5000);
+    expect(
+      approvalPromptAtMs({
+        updated_at: new Date(NOW - 1000).toISOString(),
+        context: {}
+      })
+    ).toBe(NOW - 1000);
+    expect(approvalPromptAtMs({ context: null })).toBeNull();
+    expect(
+      approvalPromptAtMs({
+        updated_at: "nope",
+        context: { approval: ["approve"] as unknown as Record<string, unknown> }
+      })
+    ).toBeNull();
+  });
+
+  it("uses the offer SMS, and updated_at only for mine and owner-direct acks", () => {
+    expect(
+      offerReplyPromptAtMs({ lastOfferSmsAtMs: NOW - 50, updatedAt: NOW, kind: "mine" })
+    ).toBe(NOW - 50);
+    expect(
+      offerReplyPromptAtMs({ lastOfferSmsAtMs: null, updatedAt: new Date(NOW - 10).toISOString(), kind: "mine" })
+    ).toBe(NOW - 10);
+    expect(
+      offerReplyPromptAtMs({ lastOfferSmsAtMs: null, updatedAt: NOW, kind: "owner_ack" })
+    ).toBe(NOW);
+    expect(offerReplyPromptAtMs({ lastOfferSmsAtMs: null, updatedAt: NOW, kind: "late" })).toBeNull();
+    expect(offerReplyPromptAtMs({ lastOfferSmsAtMs: "nope", updatedAt: NOW, kind: "live" })).toBeNull();
+    expect(offerReplyPromptAtMs({ lastOfferSmsAtMs: null, updatedAt: "nope", kind: "mine" })).toBeNull();
+  });
+
+  it("yields unless the offer text is strictly newer than the approval", () => {
+    expect(
+      claimYieldsToNewerApproval({
+        offerPromptAtMs: NOW,
+        approvalPromptAtMs: null,
+        missingOfferClockYields: true
+      })
+    ).toBe(false);
+    expect(
+      claimYieldsToNewerApproval({
+        offerPromptAtMs: NOW,
+        approvalPromptAtMs: NOW - 1,
+        missingOfferClockYields: true
+      })
+    ).toBe(false);
+    expect(
+      claimYieldsToNewerApproval({
+        offerPromptAtMs: NOW - 1,
+        approvalPromptAtMs: NOW,
+        missingOfferClockYields: true
+      })
+    ).toBe(true);
+    expect(
+      claimYieldsToNewerApproval({
+        offerPromptAtMs: NOW,
+        approvalPromptAtMs: NOW,
+        missingOfferClockYields: false
+      })
+    ).toBe(true);
+    expect(
+      claimYieldsToNewerApproval({
+        offerPromptAtMs: null,
+        approvalPromptAtMs: NOW,
+        missingOfferClockYields: true
+      })
+    ).toBe(true);
+    expect(
+      claimYieldsToNewerApproval({
+        offerPromptAtMs: null,
+        approvalPromptAtMs: NOW,
+        missingOfferClockYields: false
+      })
+    ).toBe(false);
+  });
 });
 
 describe("lookupLatestReplyPromptAtMs", () => {
@@ -546,6 +656,26 @@ describe("lookupLatestReplyPromptAtMs", () => {
     expect(await lookupLatestReplyPromptAtMs(owner.db, "biz", OWNER, { countOwnerPrompts: true })).toEqual({
       ok: false
     });
+    const waits = scripted([
+      {
+        data: [
+          {
+            id: "w",
+            status: "awaiting_reply",
+            updated_at: new Date(NOW).toISOString(),
+            context: { waiting_reply: { from: OWNER, prompted_at: new Date(NOW).toISOString() } }
+          }
+        ],
+        error: null
+      },
+      { data: [], error: null }
+    ]);
+    expect(
+      await lookupLatestReplyPromptAtMs(waits.db, "biz", OWNER, {
+        countOwnerPrompts: false,
+        countWaitingReplies: false
+      })
+    ).toEqual({ ok: true, atMs: null });
     expect(
       await lookupLatestReplyPromptAtMs(
         { from: () => { throw new Error("down"); } },
@@ -621,6 +751,36 @@ describe("Oct 19: lapsed warm call versus an old approval", () => {
     ).toBe(false);
     expect(pickApprovalSmsRun([approval], offerSent, NOW)).toBeNull();
     expect(warmCallClaimAck("Pagt")).toBe("Claimed Pagt, calling you now.");
+    expect(
+      claimYieldsToNewerApproval({
+        offerPromptAtMs: offerSent,
+        approvalPromptAtMs: approvalPromptAtMs(approval),
+        missingOfferClockYields: true
+      })
+    ).toBe(false);
+  });
+
+  it("yields the lapsed warm call when the approval prompt is newer", () => {
+    const offerSent = NOW - 13 * 60 * 60 * 1000;
+    const prompted = NOW - 60 * 60 * 1000;
+    const approval: ApprovalSmsRun = {
+      id: "fresh",
+      updated_at: new Date(prompted).toISOString(),
+      context: {
+        approval: {
+          prompted_at: new Date(prompted).toISOString(),
+          expires_at: new Date(prompted + DAY).toISOString()
+        }
+      }
+    };
+    expect(pickApprovalSmsRun([approval], offerSent, NOW)?.id).toBe("fresh");
+    expect(
+      claimYieldsToNewerApproval({
+        offerPromptAtMs: offerSent,
+        approvalPromptAtMs: approvalPromptAtMs(approval),
+        missingOfferClockYields: true
+      })
+    ).toBe(true);
   });
 
   it("does not claim a warm call whose 24 hour window has closed, or one whose dial already deleted the step", () => {
