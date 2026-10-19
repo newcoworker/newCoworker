@@ -12,7 +12,8 @@ import {
   getExistingCustomerMonthlyCents,
   getExistingCustomerMonthlyDisplay,
   getPlanListPriceCents,
-  getPlanDueTodayCents
+  getPlanDueTodayCents,
+  renewalPriceAfterPromo
 } from "@/lib/pricing";
 import { getPeriodPricing, PlanTier, BillingPeriod } from "@/lib/plans/tier";
 
@@ -146,6 +147,74 @@ describe("pricing", () => {
 
     it("returns renewal rate for standard monthly", () => {
       expect(getRenewalRateDisplay("standard", "monthly")).toBe("$279.00/mo");
+    });
+  });
+
+  describe("renewalPriceAfterPromo", () => {
+    const off20 = { discountCents: 5580, duration: "repeating" as const, durationInMonths: 3 };
+
+    it("discounts a monthly renewal only while the coupon is still on", () => {
+      expect(renewalPriceAfterPromo("standard", "monthly", off20)).toBe("$223.20/mo");
+      expect(
+        renewalPriceAfterPromo("standard", "monthly", {
+          discountCents: 5580,
+          duration: "forever"
+        })
+      ).toBe("$223.20/mo");
+    });
+
+    it("keeps the list rate when the coupon ends on or before the renewal", () => {
+      expect(
+        renewalPriceAfterPromo("standard", "monthly", {
+          discountCents: 5580,
+          duration: "once"
+        })
+      ).toBe("$279.00/mo");
+      expect(
+        renewalPriceAfterPromo("standard", "monthly", {
+          discountCents: 5580,
+          duration: "repeating",
+          durationInMonths: 1
+        })
+      ).toBe("$279.00/mo");
+      expect(
+        renewalPriceAfterPromo("standard", "monthly", {
+          discountCents: 5580,
+          duration: "repeating",
+          durationInMonths: null
+        })
+      ).toBe("$279.00/mo");
+      expect(renewalPriceAfterPromo("standard", "monthly", { discountCents: 5580 })).toBe(
+        "$279.00/mo"
+      );
+      expect(renewalPriceAfterPromo("standard", "monthly", null)).toBe("$279.00/mo");
+    });
+
+    it("keeps the list rate on a term plan, including a forever coupon", () => {
+      const forever = { discountCents: 3780, duration: "forever" as const };
+      expect(renewalPriceAfterPromo("standard", "annual", forever)).toBe("$209.00/mo");
+      expect(renewalPriceAfterPromo("standard", "biennial", off20)).toBe("$189.00/mo");
+    });
+
+    it("clamps a stale or non-numeric discount to the list rate", () => {
+      expect(
+        renewalPriceAfterPromo("standard", "monthly", {
+          discountCents: 9_999_999,
+          duration: "forever"
+        })
+      ).toBe("$0.00/mo");
+      expect(
+        renewalPriceAfterPromo("starter", "monthly", {
+          discountCents: -100,
+          duration: "forever"
+        })
+      ).toBe("$26.99/mo");
+      expect(
+        renewalPriceAfterPromo("starter", "monthly", {
+          discountCents: Number.NaN,
+          duration: "forever"
+        })
+      ).toBe("$26.99/mo");
     });
   });
 

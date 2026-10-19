@@ -60,6 +60,50 @@ export function getRenewalRateDisplay(tier: PlanTier, period: BillingPeriod): st
   return formatPricePerMonth(pricing.renewalMonthlyCents);
 }
 
+export type RenewalPromo = {
+  discountCents: number;
+  duration?: "once" | "repeating" | "forever";
+  durationInMonths?: number | null;
+} | null;
+
+/**
+ * Whether the promo is still on the invoice that starts when this
+ * commitment ends.
+ *
+ * Monthly commitment is one month. `forever` is still on. `repeating`
+ * is still on only when it lasts longer than that month: a 1-month
+ * repeating coupon ends on the renewal date. `once`, a missing duration,
+ * and every 12/24-month plan stay off. The post-term phase is a new price,
+ * and the commitment schedule does not copy the coupon onto it.
+ */
+function promoStillAppliesAtRenewal(
+  period: BillingPeriod,
+  promotion: RenewalPromo
+): promotion is NonNullable<RenewalPromo> {
+  if (promotion == null || period !== "monthly") return false;
+  if (promotion.duration === "forever") return true;
+  if (promotion.duration === "repeating") return (promotion.durationInMonths ?? 0) > 1;
+  return false;
+}
+
+/**
+ * Renewal row for the order summary. Discounted only while
+ * {@link promoStillAppliesAtRenewal} is true. The discount is already
+ * priced off the monthly list rate; it is clamped so a stale amount
+ * cannot drive the row negative.
+ */
+export function renewalPriceAfterPromo(
+  tier: PlanTier,
+  period: BillingPeriod,
+  promotion: RenewalPromo
+): string {
+  const list = getPeriodPricing(tier, period).renewalMonthlyCents;
+  if (!promoStillAppliesAtRenewal(period, promotion)) return formatPricePerMonth(list);
+  const raw = promotion.discountCents;
+  const discount = Number.isFinite(raw) ? Math.min(Math.max(raw, 0), list) : 0;
+  return formatPricePerMonth(list - discount);
+}
+
 /**
  * Returns the amount discounted from the first billing cycle.
  * Only the monthly plan uses an intro price today.
