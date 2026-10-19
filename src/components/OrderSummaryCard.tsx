@@ -23,7 +23,8 @@ import {
   getPlanDueTodayCents,
   getPlanListPriceCents,
   getRenewalRateDisplay,
-  hasFirstCycleDiscount
+  hasFirstCycleDiscount,
+  renewalPriceAfterPromo
 } from "@/lib/pricing";
 import {
   MembershipPackAddOns,
@@ -89,6 +90,11 @@ export function OrderSummaryCard({
   const hasIntroDiscount = hasFirstCycleDiscount(tier, period) && promotion === null;
   const firstCyclePrice = getMonthlyRateDisplay(tier, period);
   const renewalPrice = getRenewalRateDisplay(tier, period);
+  // The row under the plan is the rate after this commitment ends. Show
+  // the promo price only when that later invoice is still inside the
+  // coupon. The term note below keeps the list rate: a 12/24-month promo
+  // is not copied onto the month-to-month phase.
+  const renewalAfterPrice = renewalPriceAfterPromo(tier, period, promotion);
   const firstCycleDiscount = getFirstCycleDiscountDisplay(tier, period);
   // 12/24-month plans are charged IN FULL at checkout (the VPS for the whole
   // term is prepaid), so "due today" is the commitment total and the monthly
@@ -208,7 +214,7 @@ export function OrderSummaryCard({
       )}
       <div className="flex justify-between text-parchment/40 text-xs">
         <span>{t("renewalAfter", { plan: planLabel })}</span>
-        <span>{renewalPrice}</span>
+        <span>{renewalAfterPrice}</span>
       </div>
       <div className="flex justify-between text-parchment/40 text-xs">
         <span>{t("commitmentTotal")}</span>
