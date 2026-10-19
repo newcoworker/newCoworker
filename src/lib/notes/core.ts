@@ -44,6 +44,19 @@ export function validateNoteBody(raw: string): NoteBodyValidation {
  * (an auth user always has one of the first two in practice; the fallback
  * keeps the column non-empty by construction).
  */
+/**
+ * Older pages the client loaded itself. A refresh replaces only the first
+ * page, and that page can shift into rows the client already has. Drop
+ * those so a deleted or edited first-page note does not show twice.
+ */
+export function omitNotesOnServerPage<T extends { id: string }>(
+  serverNotes: readonly { id: string }[],
+  older: readonly T[]
+): T[] {
+  const seen = new Set(serverNotes.map((row) => row.id));
+  return older.filter((row) => !seen.has(row.id));
+}
+
 export function noteAuthorLabel(
   memberName: string | null | undefined,
   email: string | null | undefined

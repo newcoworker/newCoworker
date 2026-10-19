@@ -80,8 +80,10 @@ export async function GET(request: Request, ctx: Ctx) {
     const memory = await getCustomerMemory(businessId, customerE164);
     if (!memory) return errorResponse("NOT_FOUND", "Customer not found");
 
-    const notes = await listContactNotes(businessId, memory.id);
-    return successResponse({ notes });
+    const page = await listContactNotes(businessId, memory.id, undefined, {
+      cursor: url.searchParams.get("cursor")
+    });
+    return successResponse({ notes: page.notes, nextCursor: page.nextCursor });
   } catch (err) {
     return handleRouteError(err);
   }

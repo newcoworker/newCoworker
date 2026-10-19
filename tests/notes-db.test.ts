@@ -10,8 +10,8 @@ vi.mock("@/lib/supabase/server", () => ({
   createSupabaseServiceClient: vi.fn(async () => defaultClientSpy())
 }));
 
+import { encodeKeysetCursor, keysetOrFilter } from "@/lib/dashboard/keyset";
 import {
-  CONTACT_NOTES_LIST_LIMIT,
   createContactNote,
   deleteNotesForContact,
   getContactNote,
@@ -31,7 +31,7 @@ type Chain = Record<string, ReturnType<typeof vi.fn>> & PromiseLike<unknown>;
 
 function chain(terminal?: unknown): Chain {
   const c: Record<string, unknown> = {};
-  for (const m of ["select", "insert", "update", "delete", "eq", "in", "is", "order", "limit"]) {
+  for (const m of ["select", "insert", "update", "delete", "eq", "in", "is", "or", "order", "limit"]) {
     c[m] = vi.fn(() => c);
   }
   c.single = vi.fn();
@@ -49,20 +49,52 @@ beforeEach(() => {
 });
 
 describe("listContactNotes", () => {
-  it("lists the contact's live notes newest-first under the explicit cap (explicit client)", async () => {
-    const c = chain({ data: [{ id: NOTE }], error: null });
-    expect(await listContactNotes(BIZ, CONTACT, makeDb(c))).toEqual([{ id: NOTE }]);
+  it("lists the contact's live notes newest-first, one page (explicit client)", async () => {
+    const c = chain({ data: [{ id: NOTE, created_at: "2026-08-01T00:00:00.000Z" }], error: null });
+    expect(await listContactNotes(BIZ, CONTACT, makeDb(c))).toEqual({
+      notes: [{ id: NOTE, created_at: "2026-08-01T00:00:00.000Z" }],
+      nextCursor: null
+    });
     expect(c.eq).toHaveBeenCalledWith("business_id", BIZ);
     expect(c.eq).toHaveBeenCalledWith("contact_id", CONTACT);
     expect(c.is).toHaveBeenCalledWith("deleted_at", null);
     expect(c.order).toHaveBeenCalledWith("created_at", { ascending: false });
-    expect(c.limit).toHaveBeenCalledWith(CONTACT_NOTES_LIST_LIMIT);
+    expect(c.order).toHaveBeenCalledWith("id", { ascending: false });
+    expect(c.limit).toHaveBeenCalledWith(51);
+    expect(c.or).not.toHaveBeenCalled();
   });
 
-  it("returns [] for a null data payload and uses the default client", async () => {
+  it("returns a cursor when another note remains, and continues after one", async () => {
+    const newer = { id: NOTE, created_at: "2026-08-02T00:00:00.000Z" };
+    const older = { id: "older", created_at: "2026-08-01T00:00:00.000Z" };
+    const c = chain({ data: [newer, older], error: null });
+    await expect(listContactNotes(BIZ, CONTACT, makeDb(c), { limit: 1 })).resolves.toEqual({
+      notes: [newer],
+      nextCursor: encodeKeysetCursor(newer.created_at, newer.id)
+    });
+
+    const cursor = encodeKeysetCursor(newer.created_at, newer.id);
+    const next = chain({ data: [older], error: null });
+    await listContactNotes(BIZ, CONTACT, makeDb(next), { cursor });
+    expect(next.or).toHaveBeenCalledWith(
+      keysetOrFilter("created_at", { at: newer.created_at, id: newer.id }, "desc")
+    );
+
+    const capped = chain({ data: [], error: null });
+    await listContactNotes(BIZ, CONTACT, makeDb(capped), { limit: 0 });
+    expect(capped.limit).toHaveBeenCalledWith(2);
+    const huge = chain({ data: null, error: null });
+    await expect(
+      listContactNotes(BIZ, CONTACT, makeDb(huge), { limit: 9999, cursor: "nope" })
+    ).resolves.toEqual({ notes: [], nextCursor: null });
+    expect(huge.limit).toHaveBeenCalledWith(101);
+    expect(huge.or).not.toHaveBeenCalled();
+  });
+
+  it("returns an empty page for a null data payload and uses the default client", async () => {
     const c = chain({ data: null, error: null });
     defaultClientSpy.mockReturnValue(makeDb(c));
-    expect(await listContactNotes(BIZ, CONTACT)).toEqual([]);
+    expect(await listContactNotes(BIZ, CONTACT)).toEqual({ notes: [], nextCursor: null });
   });
 
   it("throws on error", async () => {
