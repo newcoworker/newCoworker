@@ -15,6 +15,7 @@ const BIZ = "11111111-1111-4111-8111-111111111111";
 describe("ops catalog", () => {
   it("recognizes kinds", () => {
     expect(isOpsKind("box_verify")).toBe(true);
+    expect(isOpsKind("deploy_email_worker")).toBe(true);
     expect(isOpsKind("rm")).toBe(false);
     expect(isOpsKind(1)).toBe(false);
   });
@@ -26,6 +27,7 @@ describe("ops catalog", () => {
     expect(stepIsRetryable("redeploy_deploy_client", false)).toBe(true);
     expect(stepIsRetryable("box_verify", false)).toBe(true);
     expect(stepIsRetryable("swap_vps", false)).toBe(true);
+    expect(stepIsRetryable("deploy_email_worker", false)).toBe(true);
   });
 
   it("counts steps", () => {
@@ -37,6 +39,9 @@ describe("ops catalog", () => {
     expect(opsStepTotal("swap_vps", false, -1)).toBe(0);
     expect(opsStepTotal("swap_vps", true, 4)).toBe(1);
     expect(opsStepTotal("swap_vps", false, 1)).toBe(3);
+    expect(opsStepTotal("deploy_email_worker", false, -1)).toBe(0);
+    expect(opsStepTotal("deploy_email_worker", true, 6)).toBe(1);
+    expect(opsStepTotal("deploy_email_worker", false, 0)).toBe(1);
   });
 
   it("caps the log and keeps the tail", () => {
@@ -204,6 +209,11 @@ describe("ops catalog", () => {
       otherBusinessId: BIZ
     });
     expect(publicOpsParams("swap_vps", {})).toEqual({ otherBusinessId: "" });
+    expect(publicOpsParams("deploy_email_worker", {})).toEqual({ versionId: "", deployedAt: "" });
+    expect(publicOpsParams("deploy_email_worker", { versionId: "ver-1", deployedAt: "2026-10-19T00:00:00.000Z", token: "nope" })).toEqual({
+      versionId: "ver-1",
+      deployedAt: "2026-10-19T00:00:00.000Z"
+    });
   });
 
   it("writes an audit event for destructive runs and skips reads and dry-runs", () => {
@@ -340,5 +350,47 @@ describe("ops catalog", () => {
       swapAck: other.toUpperCase()
     });
     expect(live).toMatchObject({ ok: true, destructive: true, params: { otherBusinessId: other } });
+  });
+
+  it("treats the email worker as one fleet deploy", () => {
+    expect(assessOpsRequest({ kind: "deploy_email_worker", scope: "tenant", businessId: BIZ, dryRun: true })).toMatchObject({
+      ok: false,
+      message: "The email worker is one platform worker. Run it from the fleet page."
+    });
+    expect(assessOpsRequest({ kind: "deploy_email_worker", scope: "fleet", dryRun: true })).toMatchObject({
+      ok: true,
+      dryRun: true,
+      destructive: false,
+      businessId: null
+    });
+    expect(assessOpsRequest({ kind: "deploy_email_worker", scope: "fleet", dryRun: false })).toMatchObject({
+      ok: false,
+      message: "Confirmation required"
+    });
+    expect(
+      assessOpsRequest({ kind: "deploy_email_worker", scope: "fleet", dryRun: false, confirm: true, fleetAck: "nope" })
+    ).toMatchObject({ ok: false, message: `Type ${FLEET_ACK} to confirm a fleet run` });
+    const live = assessOpsRequest({
+      kind: "deploy_email_worker",
+      scope: "fleet",
+      dryRun: false,
+      confirm: true,
+      fleetAck: FLEET_ACK
+    });
+    expect(live).toMatchObject({ ok: true, destructive: true, scope: "fleet" });
+    if (!live.ok) return;
+    expect(
+      opsAuditEvent({
+        id: "job",
+        kind: live.kind,
+        scope: live.scope,
+        businessId: live.businessId,
+        actorEmail: "ops@example.com",
+        dryRun: false,
+        destructive: true,
+        params: live.params,
+        targetIds: []
+      })
+    ).toMatchObject({ event: "admin_ops_queued", message: expect.stringContaining("deploy_email_worker") });
   });
 });

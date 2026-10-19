@@ -165,7 +165,15 @@ const nextConfig: NextConfig = {
       "./vps/aiflow-render/**/*"
     ],
     // Full client redeploy packs the whole vps/ tree from this deployment.
-    "/api/internal/admin-ops-worker": ["./vps/**/*"]
+    "/api/internal/admin-ops-worker": [
+      "./vps/**/*",
+      "./cloudflare/email-worker/**/*",
+      "./node_modules/postal-mime/**/*",
+      "./node_modules/esbuild/**/*",
+      "./node_modules/@esbuild/**/*"
+    ],
+    // The fleet page reads wrangler.toml to name the worker it is showing.
+    "/api/admin/ops/email-worker": ["./cloudflare/email-worker/wrangler.toml"]
   },
   async rewrites() {
     return {

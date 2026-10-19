@@ -35,9 +35,12 @@ disturbed") while forward succeeded and the mail arrived. Do **not** try to
 verify this in `wrangler dev`, where `forward()` is a no-op stub that accepts
 even an invalid destination.
 
-**`cloudflare/email-worker` is NOT deployed by push-to-main.** After merging a
-change there, run `cd cloudflare/email-worker && npx wrangler deploy`, the same
-shape as the VPS fleet redeploy.
+**`cloudflare/email-worker` is NOT deployed by push-to-main.** The admin
+fleet page queues `deploy_email_worker`. That uploads a Workers version with
+`CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` (Workers Scripts Read and
+Write; same names as tunnel provisioning), keeps `secret_text` bindings, and
+records the version id plus timestamp. `cd cloudflare/email-worker && npx wrangler deploy`
+still works. Either way, merged is not live until one of them runs.
 
 The worker's local `ForwardableEmailMessage` interface **shadows** the global
 from `@cloudflare/workers-types`. A member missing there means "not used yet",

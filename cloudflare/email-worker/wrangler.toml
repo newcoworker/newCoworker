@@ -4,7 +4,10 @@
 # rule -> "Send to a Worker") and forwards the parsed message to the app's
 # /api/email/inbound webhook.
 #
-# Deploy:
+# Deploy from the admin fleet page (Deploy email worker). That uses
+# CLOUDFLARE_API_TOKEN (Workers Scripts Read and Write) and
+# CLOUDFLARE_ACCOUNT_ID, keeps secret_text bindings, and records the version.
+# This still works from a shell:
 #   cd cloudflare/email-worker
 #   npm install
 #   npx wrangler secret put EMAIL_INBOUND_SECRET        # same value as the app env

@@ -379,4 +379,37 @@ describe("live ops dependencies", () => {
     passed?.("hello");
     expect(lines).toEqual(["hello"]);
   });
+
+  it("previews and deploys the email worker from this checkout", async () => {
+    process.env.CLOUDFLARE_API_TOKEN = "cf-token-value-long";
+    process.env.CLOUDFLARE_ACCOUNT_ID = "accountidaccountidaccountid";
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      const target = String(url);
+      if (target.endsWith("/versions")) {
+        const form = init?.body as FormData;
+        const metadata = JSON.parse(await (form.get("metadata") as Blob).text()) as { keep_bindings: string[] };
+        expect(metadata.keep_bindings).toEqual(["secret_text"]);
+        return new Response(JSON.stringify({
+          success: true,
+          result: { id: "ver-live", metadata: { created_on: "2026-10-19T00:00:00.000Z" } }
+        }));
+      }
+      return new Response(JSON.stringify({
+        success: true,
+        result: { created_on: "2026-10-19T00:01:00.000Z" }
+      }));
+    });
+    try {
+      const preview = await liveOpsIo().deps.emailWorkerPreview();
+      expect(preview.ok).toBe(true);
+      expect(preview.output).toContain("script nc-email-inbound");
+      expect(preview.versionId).toBeNull();
+      const deployed = await liveOpsIo().deps.deployEmailWorker();
+      expect(deployed.ok).toBe(true);
+      expect(deployed.versionId).toBe("ver-live");
+      expect(deployed.deployedAt).toBe("2026-10-19T00:01:00.000Z");
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
 });
