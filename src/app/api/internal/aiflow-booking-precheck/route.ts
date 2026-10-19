@@ -12,9 +12,9 @@
  * `booked` comes back true.
  *
  * Auth: `Authorization: Bearer <INTERNAL_CRON_SECRET>`, same shape as the
- * other /api/internal/* endpoints. Everything inside fails open (booked:
- * false) so a provider hiccup can never block a lead's greeting; on
- * Calendly the young-run booking-goal sweep remains the ~1-min safety net.
+ * other /api/internal/* endpoints. A provider hiccup still answers
+ * booked:false. calendarUnread means the calendar could not be read; the
+ * worker holds that outreach message and retries for 30 minutes.
  */
 import { z } from "zod";
 import { assertCronAuth } from "@/lib/cron-auth";

@@ -41,13 +41,19 @@ describe("api/internal/aiflow-booking-precheck route", () => {
     vi.mocked(bookingPrecheckForRun).mockResolvedValue({
       booked: true,
       jumpedRuns: 2,
-      reason: "booked"
+      reason: "booked",
+      calendarUnread: false
     });
     const res = await POST(req({ businessId: BIZ, runId: RUN }));
     const body = await res.json();
     expect(res.status).toBe(200);
     expect(body.ok).toBe(true);
-    expect(body.data).toEqual({ booked: true, jumpedRuns: 2, reason: "booked" });
+    expect(body.data).toEqual({
+      booked: true,
+      jumpedRuns: 2,
+      reason: "booked",
+      calendarUnread: false
+    });
     expect(bookingPrecheckForRun).toHaveBeenCalledWith(BIZ, RUN);
   });
 

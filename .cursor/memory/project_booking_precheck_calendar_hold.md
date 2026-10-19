@@ -1,0 +1,34 @@
+---
+name: project_booking_precheck_calendar_hold
+description: "An unreadable calendar holds the outreach message for 30 minutes, then sends. A calendarList 403 is not unread."
+metadata:
+  node_type: memory
+  type: project
+  originSessionId: c4b4
+  modified: 2026-10-19T17:10:00.000Z
+---
+
+The pre-send booking gate used to fail open. `bookingPrecheckForRun` ignored
+`incomplete` from `searchWorkspaceCalendars`, and `readBookingPrecheck` in
+`ai-flow-worker` treated a timeout, a throw, and any non-2xx as "not booked",
+so the greeting went out when Google Calendar could not be read.
+
+That is now a hold. Timeout, throw, HTTP 429, HTTP 5xx, an unreadable body,
+or `calendarUnread` (search threw, or `incomplete` with no matching event)
+parks the run on `earliest_claim_at` and retries. Backoff is 1, 2, 4, then 8
+minutes, clamped to 30 minutes from the first unread answer. A later
+successful read proceeds: skip when booked, send when not. At 30 minutes
+still unread, send. The attempt the claim charged is given back, and the
+freshness stamp is not written until the read actually finishes, or the
+budget ends. Logs are `ai_flow_booking_precheck_calendar_hold` on
+`system_logs` (warn while holding or sending unread, info when a retry
+reads). No owner alert, banner, or reconnect prompt.
+
+Missing platform config and any 4xx other than 429 still send immediately.
+A booking found on a partial read is booked, not a hold. A scheduling
+provider refusal still fails open when the workspace calendar search
+completed.
+
+Do not treat a Google `calendarList` 403 as unread. That scope miss searches
+primary and must leave `incomplete` false, or every current Google tenant
+holds outreach for 30 minutes. See [[project_calendar_list_scope_fallback]].

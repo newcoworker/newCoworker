@@ -28,9 +28,11 @@
  * module keeps the run/flow gating, the goal firing, and the fail-open
  * reason mapping.
  *
- * Everything here FAILS OPEN by returning booked:false with a reason: the
- * worker sends as normal, and on Calendly the young-run sweep remains the
- * safety net.
+ * Provider trouble still FAILS OPEN (booked:false plus a reason): the worker
+ * sends, and on Calendly the young-run sweep remains the safety net. An
+ * unreadable calendar is different. A thrown search or an incomplete result
+ * sets calendarUnread so the worker holds the outreach message and retries
+ * for 30 minutes before it sends.
  */
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import {
@@ -84,6 +86,13 @@ export type BookingPrecheckResult = {
     | "google_refused"
     | "microsoft_refused"
     | "caldav_refused";
+  /**
+   * True when a calendar the business reads could not be searched (the
+   * search threw, or it came back incomplete with no matching event). The
+   * worker holds the outreach message and retries. A booking found anyway
+   * stays booked with this flag false.
+   */
+  calendarUnread: boolean;
 };
 
 /**
@@ -160,9 +169,9 @@ export function leadIdentifiersFromContext(context: Record<string, unknown> | nu
 /**
  * Does this run's lead hold an active future-start booking on the connected
  * provider (Calendly, Vagaro or Acuity)? Fires the `appointment_booked`
- * goal machinery on a hit. Never throws for "expected" trouble: a refused
- * transport or missing rows degrade to booked:false so the caller sends as
- * normal.
+ * goal machinery on a hit. A refused scheduling provider degrades to
+ * booked:false so the caller sends. An unreadable calendar sets
+ * calendarUnread instead, and the worker holds the send.
  */
 export async function bookingPrecheckForRun(
   businessId: string,
@@ -175,10 +184,14 @@ export async function bookingPrecheckForRun(
   const fireGoals = deps.fireGoals ?? fireBookingGoalsForInvitees;
   const db = client ?? (await createSupabaseServiceClient());
 
+  // Set when the calendar search throws or returns incomplete with no hit.
+  // Early returns (missing run, no identifiers) leave it false.
+  let calendarUnread = false;
   const none = (reason: BookingPrecheckResult["reason"]): BookingPrecheckResult => ({
     booked: false,
     jumpedRuns: 0,
-    reason
+    reason,
+    calendarUnread
   });
 
   // The run must exist and belong to the business the bearer claims.
@@ -288,9 +301,14 @@ export async function bookingPrecheckForRun(
       if (found.events.length > 0) {
         booked = true;
         anyOk = true;
+      } else if (found.incomplete) {
+        // A failed or partial read with no match is not "nobody is booked".
+        // The worker holds the message and retries the check.
+        calendarUnread = true;
       }
     } catch (err) {
-      logger.warn("booking precheck: calendar search failed (failing open)", {
+      calendarUnread = true;
+      logger.warn("booking precheck: calendar search failed", {
         businessId,
         error: err instanceof Error ? err.message : String(err)
       });
@@ -333,5 +351,5 @@ export async function bookingPrecheckForRun(
     payload: { run_id: runId, jumped_runs: fired.jumpedRuns }
   });
 
-  return { booked: true, jumpedRuns: fired.jumpedRuns, reason: "booked" };
+  return { booked: true, jumpedRuns: fired.jumpedRuns, reason: "booked", calendarUnread: false };
 }

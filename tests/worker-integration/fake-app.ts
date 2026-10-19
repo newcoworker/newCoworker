@@ -6,8 +6,8 @@
  *
  * Endpoints:
  *   - POST /api/internal/aiflow-booking-precheck, scripted per test (FIFO):
- *     answer `{ booked }` in the route's success envelope, or an HTTP error
- *     status for the fail-open path. Unscripted calls answer booked:false so
+ *     answer `{ booked }` in the route's success envelope, an HTTP error
+ *     status, or calendarUnread. Unscripted calls answer booked:false so
  *     unrelated scenarios never hang on this gate.
  *   - POST /api/internal/contact-booking-context, scripted per test (FIFO):
  *     answer `{ line }` in the route's success envelope so the
@@ -53,8 +53,8 @@ export type FakeApp = {
   bookingContextCalls: RecordedBookingContextCall[];
   telnyxSends: RecordedTelnyxSend[];
   resendSends: RecordedResendSend[];
-  /** Queue the NEXT precheck answer (FIFO). */
-  scriptPrecheck(booked: boolean): void;
+  /** Queue the NEXT precheck answer (FIFO). Pass calendarUnread to hold the send. */
+  scriptPrecheck(booked: boolean, calendarUnread?: boolean): void;
   /** Queue an HTTP failure for the NEXT precheck call (FIFO, shared queue). */
   scriptPrecheckError(status: number): void;
   /** Queue the NEXT booking-context answer (FIFO, its own queue). */
@@ -67,7 +67,7 @@ export type FakeApp = {
 /** Fixed port so CI can precompute the container-reachable URL. */
 export const FAKE_APP_PORT = Number(process.env.ITEST_FAKE_APP_PORT ?? 8978);
 
-type Scripted = { booked: boolean } | { status: number };
+type Scripted = { booked: boolean; calendarUnread?: boolean } | { status: number };
 
 export async function startFakeApp(port = FAKE_APP_PORT): Promise<FakeApp> {
   const precheckCalls: RecordedPrecheckCall[] = [];
@@ -100,7 +100,12 @@ export async function startFakeApp(port = FAKE_APP_PORT): Promise<FakeApp> {
         }
         return answer(200, {
           ok: true,
-          data: { booked: next.booked, jumpedRuns: 0, reason: next.booked ? "booked" : "no_booking_found" }
+          data: {
+            booked: next.booked,
+            jumpedRuns: 0,
+            reason: next.booked ? "booked" : "no_booking_found",
+            ...(next.calendarUnread ? { calendarUnread: true } : {})
+          }
         });
       }
       if (req.url === "/api/internal/contact-booking-context") {
@@ -156,8 +161,8 @@ export async function startFakeApp(port = FAKE_APP_PORT): Promise<FakeApp> {
     bookingContextCalls,
     telnyxSends,
     resendSends,
-    scriptPrecheck: (booked: boolean) => {
-      scripted.push({ booked });
+    scriptPrecheck: (booked: boolean, calendarUnread = false) => {
+      scripted.push({ booked, calendarUnread });
     },
     scriptPrecheckError: (status: number) => {
       scripted.push({ status });
