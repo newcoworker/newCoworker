@@ -85,7 +85,15 @@ export const todoListFilterSchema = z.object({
   assigneeEmployeeId: z.string().uuid().optional()
 });
 
-export type TodoListFilter = z.infer<typeof todoListFilterSchema>;
+export type TodoListFilter = z.infer<typeof todoListFilterSchema> & {
+  /** Keyset cursor from the previous page. The route copies this off the query. */
+  cursor?: string | null;
+  /**
+   * Page length for a direct caller. The dashboard route does not accept it,
+   * so a client cannot ask for an unbounded read.
+   */
+  limit?: number;
+};
 
 /** A to-do as the API serves it. */
 export type Todo = {

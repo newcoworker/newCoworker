@@ -5,9 +5,9 @@
  *
  * A flat work list over the business's to-dos: newest due date first, with
  * open / overdue / done filter chips and an assignee filter (the same roster
- * the lead card editor's Owner dropdown offers). Overdue is derived
- * client-side from the shared predicate (due in the past, not completed) and
- * flagged on the row; nothing is stored for it.
+ * the lead card editor's Owner dropdown offers). Overdue is oldest due date
+ * first. Overdue is also derived client-side from the shared predicate (due
+ * in the past, not completed) and flagged on the row; nothing is stored for it.
  *
  * Managers (manage_settings) get a quick-add row (title + optional due,
  * assignee, linked contact/deal), the completion checkbox, and a small modal
@@ -32,6 +32,7 @@ import {
 } from "@/lib/todos/core";
 import type { TodoWithRefs } from "@/lib/todos/db";
 import { TASKS_VIEW_WINDOW_CLASS } from "@/components/dashboard/tasks-view-window";
+import { InfiniteScrollFooter } from "@/components/dashboard/InfiniteScrollFooter";
 
 type ApiEnvelope<T> = { ok: boolean; data?: T; error?: { message?: string } };
 
@@ -128,11 +129,19 @@ export function TodosPanel({
    * always acknowledged even when the row lands under different filters. */
   const [addedNotice, setAddedNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [editing, setEditing] = useState<TodoWithRefs | null>(null);
+  /** The scrolling to-do window. The load-more sentinel watches this, not the page. */
+  const listRef = useRef<HTMLDivElement>(null);
   /** Monotonic fetch counter: only the LATEST load may write state, so a
    * slow earlier response can never overwrite a newer filter's list. */
   const loadSeq = useRef(0);
+  /** The nextCursor the rows on screen were loaded with. A load-more that
+   * started against an older cursor must not append after a refresh. */
+  const servedCursor = useRef<string | null>(null);
   /** The filters on screen RIGHT NOW. A create can resolve after the user
    * has moved to another chip, and the values captured when the form was
    * submitted are stale by then; this is always current. */
@@ -154,7 +163,10 @@ export function TodosPanel({
   const load = useCallback(
     async (filters: TodoListFilters) => {
       const seq = ++loadSeq.current;
+      servedCursor.current = null;
       setLoading(true);
+      setLoadingMore(false);
+      setLoadMoreError(null);
       setError(null);
       try {
         const params = new URLSearchParams({ businessId, status: filters.status });
@@ -163,22 +175,71 @@ export function TodosPanel({
         }
         const data = await fetch(`/api/dashboard/todos?${params.toString()}`, {
           cache: "no-store"
-        }).then((r) => readEnvelope<{ todos: TodoWithRefs[]; employees: RosterOption[] }>(r));
+        }).then((r) =>
+          readEnvelope<{
+            todos: TodoWithRefs[];
+            nextCursor: string | null;
+            employees: RosterOption[];
+          }>(r)
+        );
         if (seq !== loadSeq.current) return;
         // Stamped with the chip THIS fetch asked for, not whatever the chip
         // reads at the moment the rows land.
         setList({ status: filters.status, rows: data.todos });
+        servedCursor.current = data.nextCursor;
+        setNextCursor(data.nextCursor);
+        setLoadMoreError(null);
         setEmployees(data.employees);
       } catch (e) {
         if (seq !== loadSeq.current) return;
         setError(e instanceof Error ? e.message : t("loadFailed"));
         setList(null);
+        setNextCursor(null);
       } finally {
         if (seq === loadSeq.current) setLoading(false);
       }
     },
     [businessId, t]
   );
+
+  const loadMore = useCallback(async () => {
+    const filters = filtersRef.current;
+    const cursor = nextCursor;
+    if (!cursor || loadingMore || servedCursor.current !== cursor) return;
+    const seq = loadSeq.current;
+    setLoadingMore(true);
+    setLoadMoreError(null);
+    try {
+      const params = new URLSearchParams({
+        businessId,
+        status: filters.status,
+        cursor
+      });
+      if (filters.assigneeEmployeeId) params.set("assigneeEmployeeId", filters.assigneeEmployeeId);
+      const data = await fetch(`/api/dashboard/todos?${params.toString()}`, {
+        cache: "no-store"
+      }).then((r) =>
+        readEnvelope<{ todos: TodoWithRefs[]; nextCursor: string | null }>(r)
+      );
+      if (seq !== loadSeq.current || servedCursor.current !== cursor) return;
+      setList((prev) => {
+        if (!prev || prev.status !== filters.status) return prev;
+        const seen = new Set(prev.rows.map((row) => row.id));
+        return {
+          ...prev,
+          rows: [...prev.rows, ...data.todos.filter((row) => !seen.has(row.id))]
+        };
+      });
+      const following = data.todos.length === 0 ? null : data.nextCursor;
+      servedCursor.current = following;
+      setNextCursor(following);
+    } catch (e) {
+      if (seq !== loadSeq.current) return;
+      setLoadMoreError(e instanceof Error ? e.message : t("loadFailed"));
+    } finally {
+      if (seq === loadSeq.current) setLoadingMore(false);
+    }
+  }, [businessId, nextCursor, loadingMore, t]);
 
   useEffect(() => {
     void (async () => {
@@ -416,6 +477,7 @@ export function TodosPanel({
 
       {list !== null && list.rows.length > 0 && (
         <div
+          ref={listRef}
           className={`${TASKS_VIEW_WINDOW_CLASS} divide-y divide-parchment/10 rounded-lg border border-parchment/10 bg-parchment/5`}
         >
           {list.rows.map((todo) => {
@@ -505,6 +567,13 @@ export function TodosPanel({
               </div>
             );
           })}
+          <InfiniteScrollFooter
+            hasMore={nextCursor !== null}
+            loading={loadingMore}
+            error={loadMoreError}
+            onLoadMore={() => void loadMore()}
+            rootRef={listRef}
+          />
         </div>
       )}
 

@@ -15,6 +15,7 @@ vi.mock("@/lib/db/contact-names", () => ({
   resolveContactNames: vi.fn()
 }));
 
+import { encodeKeysetCursor, keysetOrFilter } from "@/lib/dashboard/keyset";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { resolveContactNames } from "@/lib/db/contact-names";
 
@@ -33,6 +34,7 @@ function chain(result: Result) {
     "is",
     "not",
     "lt",
+    "or",
     "order",
     "limit",
     "single",
@@ -131,13 +133,19 @@ beforeEach(() => {
 describe("listTodos", () => {
   it("maps rows onto the camelCase Todo shape, newest due first with nulls last", async () => {
     const db = mockDb([{ data: [ROW], error: null }]);
-    expect(await listTodos("biz-1", {}, db as never)).toEqual([TODO]);
+    expect(await listTodos("biz-1", {}, db as never)).toEqual({
+      todos: [TODO],
+      nextCursor: null
+    });
     expect(db.chains[0].eq).toHaveBeenCalledWith("business_id", "biz-1");
     expect(db.chains[0].order).toHaveBeenCalledWith("due_at", {
       ascending: false,
       nullsFirst: false
     });
-    expect(db.chains[0].order).toHaveBeenCalledWith("created_at", { ascending: false });
+    // created_at is not a sort key: the cursor only carries (due_at, id).
+    expect(db.chains[0].order).not.toHaveBeenCalledWith("created_at", expect.anything());
+    expect(db.chains[0].order).toHaveBeenCalledWith("id", { ascending: false });
+    expect(db.chains[0].limit).toHaveBeenCalledWith(51);
     // No status filter: none of the completion predicates apply.
     expect(db.chains[0].is).not.toHaveBeenCalled();
     expect(db.chains[0].not).not.toHaveBeenCalled();
@@ -164,12 +172,91 @@ describe("listTodos", () => {
     expect(overdue.chains[0].is).toHaveBeenCalledWith("completed_at", null);
     expect(overdue.chains[0].lt).toHaveBeenCalledWith("due_at", now.toISOString());
     expect(overdue.chains[0].eq).toHaveBeenCalledWith("assignee_employee_id", "emp-1");
+    expect(overdue.chains[0].order).toHaveBeenCalledWith("due_at", { ascending: true });
+    expect(overdue.chains[0].order).toHaveBeenCalledWith("id", { ascending: true });
+  });
+
+  it("pages with a cursor, oldest overdue first and undated rows last", async () => {
+    const dated = encodeKeysetCursor(ROW.due_at!, ROW.id);
+    const datedDb = mockDb([{ data: [], error: null }]);
+    await listTodos("biz-1", { cursor: dated }, datedDb as never);
+    expect(datedDb.chains[0].or).toHaveBeenCalledWith(
+      `${keysetOrFilter("due_at", { at: ROW.due_at!, id: ROW.id }, "desc")},due_at.is.null`
+    );
+
+    const now = new Date("2026-08-20T12:00:00.000Z");
+    const overdueDb = mockDb([{ data: [ROW, { ...ROW, id: "todo-2" }], error: null }]);
+    const overdue = await listTodos(
+      "biz-1",
+      { status: "overdue", cursor: dated, limit: 1 },
+      overdueDb as never,
+      now
+    );
+    expect(overdue.todos.map((todo) => todo.id)).toEqual(["todo-1"]);
+    expect(overdue.nextCursor).toBe(dated);
+    expect(overdueDb.chains[0].or).toHaveBeenCalledWith(
+      keysetOrFilter("due_at", { at: ROW.due_at!, id: ROW.id }, "asc")
+    );
+
+    const undatedCursor = encodeKeysetCursor(`undated:${ROW.created_at}`, ROW.id);
+    const undatedDb = mockDb([{ data: [], error: null }]);
+    await listTodos("biz-1", { status: "open", cursor: undatedCursor }, undatedDb as never);
+    expect(undatedDb.chains[0].is).toHaveBeenCalledWith("due_at", null);
+    expect(undatedDb.chains[0].or).toHaveBeenCalledWith(
+      keysetOrFilter("created_at", { at: ROW.created_at, id: ROW.id }, "desc")
+    );
+    expect(undatedDb.chains[0].order).not.toHaveBeenCalledWith(
+      "due_at",
+      expect.anything()
+    );
+
+    const undatedRows = mockDb([
+      {
+        data: [
+          { ...ROW, id: "u1", due_at: null },
+          { ...ROW, id: "u2", due_at: null }
+        ],
+        error: null
+      }
+    ]);
+    const undatedPage = await listTodos("biz-1", { limit: 1 }, undatedRows as never);
+    expect(undatedPage.nextCursor).toBe(encodeKeysetCursor(`undated:${ROW.created_at}`, "u1"));
+
+    const overdueEmpty = mockDb([{ data: null, error: null }]);
+    await expect(
+      listTodos("biz-1", { status: "overdue", cursor: dated }, overdueEmpty as never, now)
+    ).resolves.toEqual({ todos: [], nextCursor: null });
+    const overdueDown = mockDb([{ data: null, error: { message: "down" } }]);
+    await expect(
+      listTodos("biz-1", { status: "overdue", cursor: dated }, overdueDown as never, now)
+    ).rejects.toThrow("listTodos: down");
+
+    const undatedEmpty = mockDb([{ data: null, error: null }]);
+    await expect(
+      listTodos("biz-1", { cursor: undatedCursor }, undatedEmpty as never)
+    ).resolves.toEqual({ todos: [], nextCursor: null });
+    const undatedDown = mockDb([{ data: null, error: { message: "down" } }]);
+    await expect(
+      listTodos("biz-1", { cursor: undatedCursor }, undatedDown as never)
+    ).rejects.toThrow("listTodos: down");
+  });
+
+  it("clamps the page size and ignores a cursor that is not a keyset", async () => {
+    const small = mockDb([{ data: [], error: null }]);
+    await listTodos("biz-1", { limit: 0 }, small as never);
+    expect(small.chains[0].limit).toHaveBeenCalledWith(2);
+    expect(small.chains[0].or).not.toHaveBeenCalled();
+
+    const capped = mockDb([{ data: [], error: null }]);
+    await listTodos("biz-1", { limit: 9999, cursor: "not-a-cursor" }, capped as never);
+    expect(capped.chains[0].limit).toHaveBeenCalledWith(201);
+    expect(capped.chains[0].or).not.toHaveBeenCalled();
   });
 
   it("handles null rows and creates a service client when none is passed", async () => {
     const db = mockDb([{ data: null, error: null }]);
     vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
-    expect(await listTodos("biz-1")).toEqual([]);
+    expect(await listTodos("biz-1")).toEqual({ todos: [], nextCursor: null });
   });
 
   it("throws on a read error", async () => {
@@ -205,7 +292,7 @@ describe("listTodosWithRefs", () => {
       new Map([["+15550001111", { name: "Resolved One", kind: "customer" as const }]])
     );
 
-    const todos = await listTodosWithRefs("biz-1", {}, db as never);
+    const { todos } = await listTodosWithRefs("biz-1", {}, db as never);
     expect(todos.map((t) => [t.id, t.contactE164, t.contactName, t.dealTitle])).toEqual([
       ["t1", "+15550001111", "Resolved One", "Roof job"],
       ["t2", "+15550002222", "Stored Two", null],
@@ -222,7 +309,7 @@ describe("listTodosWithRefs", () => {
 
   it("skips the linkage queries when nothing is linked", async () => {
     const db = mockDb([{ data: [ROW], error: null }]);
-    const todos = await listTodosWithRefs("biz-1", {}, db as never);
+    const { todos } = await listTodosWithRefs("biz-1", {}, db as never);
     expect(todos[0]).toMatchObject({ contactE164: null, contactName: null, dealTitle: null });
     expect(db.from).toHaveBeenCalledTimes(1);
   });
@@ -249,7 +336,7 @@ describe("listTodosWithRefs", () => {
       { data: null, error: null },
       { data: null, error: null }
     ]);
-    const todos = await listTodosWithRefs("biz-1", {}, nullPages as never);
+    const { todos } = await listTodosWithRefs("biz-1", {}, nullPages as never);
     expect(todos[0]).toMatchObject({ contactE164: null, contactName: null, dealTitle: null });
   });
 
@@ -262,7 +349,7 @@ describe("listTodosWithRefs", () => {
       }
     ]);
     vi.mocked(resolveContactNames).mockRejectedValue(new Error("resolver down"));
-    const todos = await listTodosWithRefs("biz-1", {}, db as never);
+    const { todos } = await listTodosWithRefs("biz-1", {}, db as never);
     expect(todos[0]).toMatchObject({
       contactE164: "+15550001111",
       contactName: "Stored One"
@@ -270,8 +357,8 @@ describe("listTodosWithRefs", () => {
   });
 
   it("chunks the contact and deal lookups so the .in() URLs stay bounded", async () => {
-    // A full page can carry TODOS_LIST_LIMIT (500) distinct ids; one .in()
-    // of that many uuids rides the GET URL and blows past URI limits.
+    // A caller can ask for more than one page. One .in() of that many uuids
+    // rides the GET URL and blows past URI limits, so the lookups chunk.
     const linked = Array.from({ length: 151 }, (_, i) => ({
       ...ROW,
       id: `t${i}`,
@@ -300,7 +387,7 @@ describe("listTodosWithRefs", () => {
       { data: [{ id: "d150", title: "Deal 150" }], error: null }
     ]);
 
-    const todos = await listTodosWithRefs("biz-1", {}, db as never);
+    const { todos } = await listTodosWithRefs("biz-1", { limit: 151 }, db as never);
     expect(db.from.mock.calls.map((c) => c[0])).toEqual([
       "todos",
       "contacts",
@@ -321,7 +408,7 @@ describe("listTodosWithRefs", () => {
   it("creates a service client when none is passed", async () => {
     const db = mockDb([{ data: [], error: null }]);
     vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
-    expect(await listTodosWithRefs("biz-1")).toEqual([]);
+    expect(await listTodosWithRefs("biz-1")).toEqual({ todos: [], nextCursor: null });
   });
 });
 
