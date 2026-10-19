@@ -33,6 +33,7 @@ export type UnownedLeadAlertRow = {
   recipients: string[] | null;
   claimed_at: string | null;
   expires_at: string;
+  created_at?: string | null;
 };
 
 /** A live alert this sender could have meant. */
@@ -40,6 +41,8 @@ export type UnownedAlertCandidate = {
   alertId: string;
   leadE164: string;
   leadLabel: string | null;
+  /** When the alert text went out. Null when the row has no created_at. */
+  promptedAt: string | null;
 };
 
 /**
@@ -116,7 +119,7 @@ export async function lookupLiveUnownedAlertsFor(
   try {
     const { data, error } = await supabase
       .from("unowned_lead_alerts")
-      .select("id, lead_e164, lead_label, recipients, claimed_at, expires_at")
+      .select("id, lead_e164, lead_label, recipients, claimed_at, expires_at, created_at")
       .eq("business_id", businessId)
       .is("claimed_at", null)
       .gt("expires_at", nowIso)
@@ -130,7 +133,8 @@ export async function lookupLiveUnownedAlertsFor(
     const mapped = ((data ?? []) as UnownedLeadAlertRow[]).map((r) => ({
       alertId: r.id,
       leadE164: r.lead_e164,
-      leadLabel: (r.lead_label ?? "").trim() || null
+      leadLabel: (r.lead_label ?? "").trim() || null,
+      promptedAt: typeof r.created_at === "string" ? r.created_at : null
     }));
     // Newest-first already. Two live rows for one phone are one lead: each
     // follow-up ping inserts another 24h alert, and listing both makes a

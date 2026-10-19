@@ -345,6 +345,64 @@ describe("answerApprovalFromText + acks + digit parsing", () => {
     ).toBe(true);
   });
 
+  it("names the stored action on the decision and in the ack", async () => {
+    vi.mocked(getAiFlowRun).mockResolvedValue({
+      ...AWAITING,
+      context: {
+        ...AWAITING.context,
+        approval: {
+          ...AWAITING.context.approval,
+          action_label: "email to Eli (contact form)"
+        }
+      }
+    } as never);
+    const named = await applySlackApprovalDecision(
+      { businessId: BIZ, runId: RUN, option: "approve", decidedBy: "slack:U1" },
+      makeDb()
+    );
+    expect(named).toEqual({
+      applied: true,
+      kind: "decision",
+      option: "approve",
+      actionLabel: "email to Eli (contact form)"
+    });
+    expect(slackApprovalAck(named)).toBe("Approved: email to Eli (contact form)");
+
+    vi.mocked(getAiFlowRun).mockResolvedValue({
+      ...AWAITING,
+      context: { approval: { options: ["approve", "skip", "cancel"], action_label: 4 } }
+    } as never);
+    expect(
+      await applySlackApprovalDecision(
+        { businessId: BIZ, runId: RUN, option: "approve", decidedBy: "slack:U1" },
+        makeDb()
+      )
+    ).toEqual({ applied: true, kind: "decision", option: "approve" });
+
+    vi.mocked(getAiFlowRun).mockResolvedValue({
+      ...AWAITING,
+      context: { approval: { options: ["approve", "skip", "cancel"], action_label: "   " } }
+    } as never);
+    const blank = await applySlackApprovalDecision(
+      { businessId: BIZ, runId: RUN, option: "approve", decidedBy: "slack:U1" },
+      makeDb()
+    );
+    expect(blank).toEqual({ applied: true, kind: "decision", option: "approve" });
+    expect(slackApprovalAck(blank)).toContain("Approved, sending it now");
+
+    vi.mocked(getAiFlowRun).mockResolvedValue({
+      id: RUN,
+      status: "awaiting_approval",
+      context: null
+    } as never);
+    expect(
+      await applySlackApprovalDecision(
+        { businessId: BIZ, runId: RUN, option: "approve", decidedBy: "slack:U1" },
+        makeDb()
+      )
+    ).toEqual({ applied: true, kind: "decision", option: "approve" });
+  });
+
   it("acks mirror the SMS wording for every outcome", () => {
     expect(slackApprovalAck({ applied: true, kind: "decision", option: "approve" })).toContain(
       "Approved, sending it now"

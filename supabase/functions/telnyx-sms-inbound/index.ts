@@ -146,6 +146,17 @@ import {
   parseStoredRedraftStepIndex,
   approvalModifyForReply
 } from "../_shared/ai_flows/approval_options.ts";
+import {
+  ambiguousOffersYieldToApproval,
+  approvalDecisionAck,
+  approvalPromptAtMs,
+  claimYieldsToNewerApproval,
+  lookupLatestReplyPromptAtMs,
+  offerReplyPromptAtMs,
+  pickApprovalSmsRun,
+  timeOf,
+  warmCallClaimAck
+} from "../_shared/ai_flows/reply_binding.ts";
 import type {
   AiFlowDefinition,
   CorrelationMessage
@@ -1621,6 +1632,14 @@ type LateClaimArgs = {
   digit: string;
   /** Optional ETA the teammate stated ("1, 2 hours" → "2 hours"); "" when none. */
   timeframe?: string;
+  /**
+   * When this is a number, a matched offer yields (returns null) unless its
+   * offer text is strictly newer than this prompt. A bare digit passes the
+   * eligible approval's prompt time so an older claim, mine re-ack, or
+   * owner-direct ack does not swallow a fresher approval. Named comma
+   * claims omit it: the sender named the lead.
+   */
+  yieldToPromptAtMs?: number | null;
 };
 
 /**
@@ -1758,7 +1777,21 @@ async function tryLateClaim(args: LateClaimArgs): Promise<Response | null> {
   // The typed name fits two of the sender's lapsed leads. Ask rather than
   // guess, exactly as the live path does: handing the wrong lead to the wrong
   // agent is the failure this whole mechanism exists to prevent.
+  // A bare "1" yields when every one of those offer texts is older than or
+  // equal to the eligible approval. A named claim does not carry the clock
+  // fields, so it still asks.
   if (resolved.outcome === "ambiguous") {
+    if (
+      typeof args.yieldToPromptAtMs === "number" &&
+      typeof resolved.unknownOfferClock === "boolean" &&
+      ambiguousOffersYieldToApproval({
+        offerPromptAtMs: resolved.offerPromptAtMs ?? [],
+        unknownOfferClock: resolved.unknownOfferClock,
+        approvalPromptAtMs: args.yieldToPromptAtMs
+      })
+    ) {
+      return null;
+    }
     return await consumeAmbiguousOfferReply({
       supabase,
       businessId,
@@ -1802,6 +1835,26 @@ async function tryLateClaim(args: LateClaimArgs): Promise<Response | null> {
   // zeroes claimed_agent_eta_minutes, which also disables the first-to-claim
   // yank. Mirrors `effectiveTimeframe = ""` on the live path.
   const effectiveTimeframe = matched.namedLabel ? "" : claimTimeframe;
+
+  // A bare "1" can also be the owner's approval digit. The claim wins only
+  // when its offer text is strictly newer than that prompt. This runs
+  // before the mine and owner-direct acks, and before any reopen.
+  if (typeof args.yieldToPromptAtMs === "number") {
+    const offerRouting = parseRouting(match.context?.routing);
+    if (
+      claimYieldsToNewerApproval({
+        offerPromptAtMs: offerReplyPromptAtMs({
+          lastOfferSmsAtMs: offerRouting.last_offer_sms_at_ms,
+          updatedAt: match.updated_at,
+          kind: matched.kind
+        }),
+        approvalPromptAtMs: args.yieldToPromptAtMs,
+        missingOfferClockYields: true
+      })
+    ) {
+      return null;
+    }
+  }
 
   if (matched.kind === "mine") {
     // Re-ack a duplicate claim so the sender gets positive feedback (this path
@@ -1967,11 +2020,16 @@ async function tryLateClaim(args: LateClaimArgs): Promise<Response | null> {
     }
   }
 
-  // A named claim made from several candidates confirms WHICH lead was taken;
-  // that is the one thing the sender cannot infer, and it is why they typed a
-  // name. Everything else stays silent (`logReply`): the offer SMS already
-  // carried the lead details. Exactly one of the two persists the reply job.
-  if (resolved.ackLabel) await ack(claimAckText(resolved.ackLabel), "late-claim-named");
+  // A warm call names the lead and says the call is starting. A named team
+  // claim confirms which lead was taken. Everything else stays silent
+  // (`logReply`): the offer SMS already carried the lead details. Exactly
+  // one of these persists the reply job.
+  if (routing.warm_call === true) {
+    const vars = ((match.context as { vars?: Record<string, unknown> } | null)?.vars ??
+      {}) as Record<string, unknown>;
+    const named = typeof routing.warm_call_lead === "string" ? routing.warm_call_lead : "";
+    await ack(warmCallClaimAck(named.trim() || leadLabelFromVars(vars)), "warm-call-claim");
+  } else if (resolved.ackLabel) await ack(claimAckText(resolved.ackLabel), "late-claim-named");
   else await logReply();
   await telemetryRecord(supabase, "ai_flow_agent_offer_reply", {
     business_id: businessId,
@@ -3827,6 +3885,47 @@ serve(async (req: Request) => {
           ? await findLiveBookingClaimsFor(supabase, businessId, from, new Date().toISOString())
           : [];
 
+        // The owner's eligible SMS approval, resolved before a bare "1"
+        // claims a lead or asks which lead. Loaded once: the decision
+        // below reuses the row. A lookup failure stores null, so the claim
+        // is not suppressed and the gate is not approved.
+        type PendingApproval = {
+          id: string;
+          context: Record<string, unknown> | null;
+          updated_at?: string | null;
+        };
+        let pendingApproval: PendingApproval | null | undefined;
+        const loadPendingApproval = async (): Promise<PendingApproval | null> => {
+          if (pendingApproval !== undefined) return pendingApproval;
+          pendingApproval = null;
+          if (!businessId || !from) return pendingApproval;
+          const ownerForward = normalizeE164(bizSettings?.forward_to_e164 ?? "");
+          if (!ownerForward || from !== ownerForward) return pendingApproval;
+          const { data: apprRows, error: apprErr } = await supabase
+            .from("ai_flow_runs")
+            .select("id, context, updated_at")
+            .eq("business_id", businessId)
+            .eq("status", "awaiting_approval")
+            .order("updated_at", { ascending: false })
+            .limit(10);
+          if (apprErr) {
+            console.error("ai_flow_runs approval sms lookup", apprErr);
+            return pendingApproval;
+          }
+          const latestPrompt = await lookupLatestReplyPromptAtMs(supabase, businessId, from, {
+            countOwnerPrompts: true
+          });
+          if (latestPrompt.ok !== true) return pendingApproval;
+          pendingApproval = pickApprovalSmsRun(
+            (apprRows ?? []) as PendingApproval[],
+            latestPrompt.atMs,
+            Date.now()
+          );
+          return pendingApproval;
+        };
+        const approvalForClaim = bareClaim ? await loadPendingApproval() : null;
+        const approvalPromptMs = approvalForClaim ? approvalPromptAtMs(approvalForClaim) : null;
+
         // A lone "1" while several leads are pending does not say WHICH lead.
         // It used to take whichever run was touched most recently, which is
         // not even reliably the newest offer, and nothing was texted back, so
@@ -3855,7 +3954,26 @@ serve(async (req: Request) => {
               leadPhone: ""
             }))
           ]);
-          if (uniqueLeads.length > 1) {
+          const surfaceClocks: Array<number | null> = [
+            ...liveOffers.map((live) =>
+              offerReplyPromptAtMs({
+                lastOfferSmsAtMs: parseRouting(live.run.context?.routing).last_offer_sms_at_ms,
+                updatedAt: null,
+                kind: "live"
+              })
+            ),
+            ...alertCandidates.map((alert) => timeOf(alert.promptedAt)),
+            ...bookingCandidates.map((booking) => timeOf(booking.promptedAt))
+          ];
+          // Every pending surface is older than the approval, so this "1"
+          // answers the approval. A missing send time keeps the ask or the
+          // claim: that surface may be the newer prompt.
+          const surfacesYield = ambiguousOffersYieldToApproval({
+            offerPromptAtMs: surfaceClocks,
+            unknownOfferClock: surfaceClocks.some((at) => at == null),
+            approvalPromptAtMs: approvalPromptMs
+          });
+          if (uniqueLeads.length > 1 && !surfacesYield) {
             return await consumeAmbiguousOfferReply({
               supabase,
               businessId,
@@ -3872,7 +3990,7 @@ serve(async (req: Request) => {
           const onlyLead = uniqueLeads[0];
           // Exactly one candidate and it is an alert: no run to resume, so
           // claim the alert here. An offer falls through to the paths below.
-          if (onlyLead?.runId.startsWith(ALERT_CANDIDATE_PREFIX)) {
+          if (!surfacesYield && onlyLead?.runId.startsWith(ALERT_CANDIDATE_PREFIX)) {
             const picked = alertCandidates.find(
               (a) => `${ALERT_CANDIDATE_PREFIX}${a.alertId}` === onlyLead.runId
             );
@@ -3892,7 +4010,7 @@ serve(async (req: Request) => {
             }
           }
           // Exactly one candidate and it is a booking invite: same shape.
-          if (onlyLead?.runId.startsWith(BOOKING_CANDIDATE_PREFIX)) {
+          if (!surfacesYield && onlyLead?.runId.startsWith(BOOKING_CANDIDATE_PREFIX)) {
             const picked = bookingCandidates.find(
               (b) => `${BOOKING_CANDIDATE_PREFIX}${b.offerId}` === onlyLead.runId
             );
@@ -3912,7 +4030,23 @@ serve(async (req: Request) => {
             }
           }
         }
-        if (offer && (bareClaim || barePass)) {
+        // A live countdown yields only when its offer text is present and
+        // not strictly newer than the approval. A missing stamp does not
+        // drop the claim. A pass ("2") never yields.
+        const liveOfferYields = Boolean(
+          offer &&
+            bareClaim &&
+            claimYieldsToNewerApproval({
+              offerPromptAtMs: offerReplyPromptAtMs({
+                lastOfferSmsAtMs: parseRouting(offer.context?.routing).last_offer_sms_at_ms,
+                updatedAt: null,
+                kind: "live"
+              }),
+              approvalPromptAtMs: approvalPromptMs,
+              missingOfferClockYields: false
+            })
+        );
+        if (offer && (bareClaim || barePass) && !liveOfferYields) {
           const claimed = bareClaim;
           // Ownership gate (claims only; a pass is always welcome): see
           // contactOwnerBlocking.
@@ -4035,11 +4169,31 @@ serve(async (req: Request) => {
           // A teammate's offer reply is NEVER a customer message: short-circuit
           // regardless of how many rows the guarded update touched.
           //
-          // No claim/pass acknowledgement is texted back: the offer SMS already
-          // carried the lead details, so "you've claimed this lead, we'll send
-          // you the details" only promised a recap that never came. The reply is
-          // still logged (ackSent:null) so the claim/pass shows in the Texts
-          // thread; the owner is still notified of the claim by the worker.
+          // Team offers stay quiet: the offer SMS already carried the lead
+          // details. A warm call is the exception, because the next thing
+          // that happens is a phone call and the owner needs the lead's name.
+          let ackSent: string | null = null;
+          if (claimed && prevRouting.warm_call === true) {
+            const vars = (offer.context?.vars ?? {}) as Record<string, unknown>;
+            const named =
+              typeof prevRouting.warm_call_lead === "string" ? prevRouting.warm_call_lead : "";
+            const text = warmCallClaimAck(named.trim() || leadLabelFromVars(vars));
+            if (canAck) {
+              const send = await sendOperationalSms(supabase, businessId, {
+                apiKey: telnyxApiKey,
+                messagingProfileId: ackProfile,
+                fromE164: ackFrom,
+                toE164: from,
+                text,
+                idempotencyKey: `${eventId}:warm-call-claim`
+              });
+              if (!send.ok) {
+                console.error("warm-call claim ack", send.status, send.body.slice(0, 300));
+              } else {
+                ackSent = text;
+              }
+            }
+          }
           await persistOfferReplyJob({
             supabase,
             businessId,
@@ -4047,7 +4201,7 @@ serve(async (req: Request) => {
             envelope,
             from,
             staffKind: "team",
-            ackSent: null
+            ackSent
           });
           await telemetryRecord(supabase, "ai_flow_agent_offer_reply", {
             business_id: businessId,
@@ -4059,6 +4213,28 @@ serve(async (req: Request) => {
             JSON.stringify({ ok: true, agent_offer: claimed ? "claimed" : "rejected" }),
             { status: 200, headers: { "Content-Type": "application/json" } }
           );
+        }
+
+        // Lead-specific matching runs before the approval decision. A "1"
+        // answers the lead offer, including a warm call whose 5-minute
+        // window closed and whose 24-hour claim window has not, unless the
+        // eligible approval prompt is newer than or equal to that offer.
+        {
+          const lateHandled = await tryLateClaim({
+            supabase,
+            businessId,
+            from,
+            ackTo: to,
+            eventId,
+            envelope,
+            telnyxApiKey,
+            messagingProfileId,
+            smsFromE164,
+            digit: offerReplyBody,
+            timeframe: "",
+            yieldToPromptAtMs: approvalPromptMs
+          });
+          if (lateHandled) return lateHandled;
         }
 
         /**
@@ -4099,25 +4275,17 @@ serve(async (req: Request) => {
         // lead, optional extras like "bypass quiet hours" in between, cancel
         // is always the last digit), mirroring the dashboard buttons
         // (decideAiFlowApproval). Only honored when the reply comes from the
-        // business's configured owner forward number, and only after no agent
+        // business's configured owner forward number, and only after no lead
         // offer matched above (an owner who is also a roster agent
-        // claims/rejects their own offer first). With multiple pending
-        // approvals the reply resolves the most recently updated one, the
-        // owner can always use the dashboard to disambiguate.
+        // claims/rejects their own offer first). The gate must still be
+        // inside its 24-hour window, and its prompt must be the latest
+        // prompt sent to this owner. Dashboard and Slack buttons are not
+        // filtered here. A lookup failure fails closed: do not approve.
+        // The row was already loaded for the claim yield above.
         if (businessId) {
           const ownerForward = normalizeE164(bizSettings?.forward_to_e164 ?? "");
           if (ownerForward && from === ownerForward) {
-            const { data: apprRow } = await supabase
-              .from("ai_flow_runs")
-              .select("id, context, updated_at")
-              .eq("business_id", businessId)
-              .eq("status", "awaiting_approval")
-              .order("updated_at", { ascending: false })
-              .limit(1)
-              .maybeSingle();
-            const appr = apprRow as
-              | { id: string; context: Record<string, unknown> | null; updated_at?: string | null }
-              | null;
+            const appr = await loadPendingApproval();
             const approvalCtx =
               appr?.context?.approval && typeof appr.context.approval === "object"
                 ? (appr.context.approval as Record<string, unknown>)
@@ -4161,15 +4329,11 @@ serve(async (req: Request) => {
               // An owner's approval reply is NEVER a customer message: short-circuit
               // regardless of whether the guarded update raced the dashboard.
               const applied = (updatedRows ?? []).length > 0;
+              const actionLabel =
+                typeof approvalCtx?.action_label === "string" ? approvalCtx.action_label : "";
               const ack = !applied
                 ? "That request was already handled, no change made."
-                : decision === "approve"
-                  ? "Approved, sending it now."
-                  : decision === "bypass_quiet_hours"
-                    ? "Approved, sending now, and I'll skip quiet hours for the rest of this workflow."
-                    : decision === "skip"
-                      ? "Skipped, I won't send that, but the rest of the workflow continues."
-                      : "Canceled, I stopped the whole workflow.";
+                : approvalDecisionAck(decision, actionLabel);
               let ackSent: string | null = null;
               if (canAck) {
                 const send = await sendOperationalSms(supabase, businessId, {
@@ -4307,28 +4471,6 @@ serve(async (req: Request) => {
               );
             }
           }
-        }
-
-        // Retroactive (late) claim on a bare digit: a "1" (or a flow's stamped
-        // legacy late-claim digit) sent AFTER the claim window lapsed simply
-        // claims the lead if it's still unclaimed, seamless, same digit as a
-        // live claim, no ETA required. Runs after the live-offer and owner-
-        // approval checks so it can never shadow either.
-        {
-          const lateHandled = await tryLateClaim({
-            supabase,
-            businessId,
-            from,
-            ackTo: to,
-            eventId,
-            envelope,
-            telnyxApiKey,
-            messagingProfileId,
-            smsFromE164,
-            digit: offerReplyBody,
-            timeframe: ""
-          });
-          if (lateHandled) return lateHandled;
         }
 
         // Stale offer reply (see tryStaleOfferAck): a digit that matched no
@@ -5035,9 +5177,23 @@ serve(async (req: Request) => {
     // and offer replies ("1"/"2"/"86") were already intercepted above, so a
     // claim can never be swallowed by a coincidental wait.
     if (teamMember) {
+      // Fail open on a prompt lookup: the deadline still closes an old
+      // wait, and a blip must not drop a real lead reply.
+      let latestPromptAtMs: number | null = null;
+      if (from) {
+        const latest = await lookupLatestReplyPromptAtMs(supabase, businessId, from, {
+          countOwnerPrompts: teamMemberKind === "owner",
+          // Sibling waits must not block each other. Offers and approvals still do.
+          countWaitingReplies: false
+        });
+        if (latest.ok) latestPromptAtMs = latest.atMs;
+      }
       const staffWaitResumed =
-        (await resumeAwaitingReplyRun(supabase, businessId, from, inboundSmsBody(payload)))
-          .resumedIds.length > 0;
+        (
+          await resumeAwaitingReplyRun(supabase, businessId, from, inboundSmsBody(payload), {
+            latestPromptAtMs
+          })
+        ).resumedIds.length > 0;
       if (staffWaitResumed) {
         const { error: swJobErr } = await supabase.from("sms_inbound_jobs").insert({
           business_id: businessId,
@@ -5175,11 +5331,21 @@ serve(async (req: Request) => {
     // flow set suppressDefaultReply (it will send its own next customer text).
     // A silence-nudge cadence (KIN 2026-09-02) must hand the reply to the
     // coworker: "if they reply the ai worker will nurture".
+    let customerLatestAtMs: number | null = null;
+    if (from) {
+      const latest = await lookupLatestReplyPromptAtMs(supabase, businessId, from, {
+        countOwnerPrompts: false,
+        // Sibling waits must not block each other. Offers and approvals still do.
+        countWaitingReplies: false
+      });
+      if (latest.ok) customerLatestAtMs = latest.atMs;
+    }
     const waitResume = await resumeAwaitingReplyRun(
       supabase,
       businessId,
       from,
-      inboundSmsBody(payload)
+      inboundSmsBody(payload),
+      { latestPromptAtMs: customerLatestAtMs }
     );
     const resumedWaitRunIds = waitResume.resumedIds;
     const waitReplyResumed = resumedWaitRunIds.length > 0;

@@ -30,6 +30,7 @@ export type BookingClaimRow = {
   recipients: string[] | null;
   claimed_at: string | null;
   expires_at: string;
+  created_at?: string | null;
 };
 
 /** A live booking offer this sender could have meant. */
@@ -39,6 +40,8 @@ export type BookingClaimCandidate = {
   summary: string | null;
   startLocal: string | null;
   attendeeName: string | null;
+  /** When the invite text went out. Null when the row has no created_at. */
+  promptedAt: string | null;
 };
 
 /** Bounded like the other candidate lists: the ask-back must stay one SMS. */
@@ -62,7 +65,7 @@ export async function lookupLiveBookingClaimsFor(
   try {
     const { data, error } = await supabase
       .from("booking_claim_offers")
-      .select("id, dedupe_claim_id, event_summary, start_local, attendee_name, recipients, claimed_at, expires_at")
+      .select("id, dedupe_claim_id, event_summary, start_local, attendee_name, recipients, claimed_at, expires_at, created_at")
       .eq("business_id", businessId)
       .is("claimed_at", null)
       .gt("expires_at", nowIso)
@@ -80,7 +83,8 @@ export async function lookupLiveBookingClaimsFor(
         dedupeClaimId: r.dedupe_claim_id,
         summary: (r.event_summary ?? "").trim() || null,
         startLocal: (r.start_local ?? "").trim() || null,
-        attendeeName: (r.attendee_name ?? "").trim() || null
+        attendeeName: (r.attendee_name ?? "").trim() || null,
+        promptedAt: typeof r.created_at === "string" ? r.created_at : null
       }))
     };
   } catch (e) {

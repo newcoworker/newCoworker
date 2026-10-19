@@ -203,6 +203,7 @@ import {
   approvalSmsInstruction,
   buildApprovalGateOptions
 } from "../_shared/ai_flows/approval_options.ts";
+import { approvalActionLabel, approvalParkStamps } from "../_shared/ai_flows/reply_binding.ts";
 import { sendCapAlertOnce, smsCapPeriodKey } from "../_shared/cap_alerts.ts";
 import { retrySmsReserveAfterAutoReload } from "../_shared/sms_cap_recovery.ts";
 import { sendAiflowFailureAlert } from "../_shared/aiflow_failure_alert.ts";
@@ -327,9 +328,11 @@ import { isRunsOnlyRequest } from "../_shared/ai_flows/worker_kick.ts";
 import {
   WARM_CALL_PARK_MS,
   decideWarmCallStep,
+  keepWarmCallClaimable,
   warmCallBookingUrl,
   warmCallContinueVar,
   warmCallContinues,
+  warmCallEntry,
   warmCallFirstName,
   warmCallFollowUpBody,
   warmCallOfferRouting,
@@ -1471,6 +1474,22 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
         // marker (withResumeMarkerVar) and the marker is keyed by step id.
         approval.redraft_step_id = redraftId;
       }
+      // SMS replies expire, and they only match when this prompt is still
+      // the latest thing the owner was asked. prompted_at is the prompt
+      // clock: later Slack writes bump updated_at and must not extend it.
+      const guardCount = Math.max(
+        1,
+        gateStep?.type === "approval_gate" ? (gateStep.guardsNextSteps ?? 1) : 1
+      );
+      const guardedTypes = flat.slice(index + 1, index + 1 + guardCount).map((e) => e.step.type);
+      const stamps = approvalParkStamps(Date.now());
+      approval.prompted_at = stamps.prompted_at;
+      approval.expires_at = stamps.expires_at;
+      approval.action_label = approvalActionLabel({
+        flowName: scope.flowName ?? "",
+        leadName: leadLabelFromVars(scope.vars),
+        guardedTypes
+      });
       stampResumeMarker(index);
       const parked = await updateRun(supabase, run.id, {
         status: "awaiting_approval",
@@ -1774,7 +1793,8 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
             from: outcome.e164,
             save_as: outcome.saveAs,
             marker: outcome.marker,
-            step_index: index
+            step_index: index,
+            prompted_at: new Date().toISOString()
           }
         },
         respond_by_at: respondByIso,
@@ -9613,19 +9633,41 @@ async function warmCallStep(
   action: Extract<StepAction, { kind: "warm_call" }>,
   routing: OfferRouting
 ): Promise<StepOutcome> {
-  const finish = (outcome: WarmCallOutcome): StepOutcome => {
+  const finish = (outcome: WarmCallOutcome, endRun = false): StepOutcome => {
     scope.vars[action.saveAs] = outcome;
     scope.vars[warmCallContinueVar(action.saveAs)] = warmCallContinues(outcome);
     scope.vars[action.marker] = "1";
-    stampOfferEnded(routing, Date.now());
-    delete routing.step_index;
-    delete routing.offered;
-    delete routing.last_event;
+    if (outcome === "no_reply") {
+      // The booking text still goes out. Keep the offer late-claimable
+      // for the 24-hour window so a later "1" dials instead of falling
+      // through to an unrelated approval.
+      keepWarmCallClaimable(routing, Date.now());
+    } else {
+      stampOfferEnded(routing, Date.now());
+      delete routing.step_index;
+      delete routing.offered;
+      delete routing.last_event;
+    }
     appendActionTaken(scope, `Warm call: ${outcome}`);
-    return { kind: "ok", result: { warm_call: outcome } };
+    return {
+      kind: "ok",
+      result: { warm_call: outcome },
+      ...(endRun ? { endRun: true } : {})
+    };
   };
 
-  if (scope.vars[action.marker] === "1") {
+  const entry = warmCallEntry({
+    markerSet: scope.vars[action.marker] === "1",
+    lastEvent: routing.last_event,
+    lateClaim: routing.late_claim === true
+  });
+  if (entry === "end") {
+    // The late-claim call already finished. Ending here keeps the booking
+    // text, which went out on the timeout, from being sent again.
+    delete routing.late_claim;
+    return { kind: "ok", skipped: true, endRun: true, result: { warm_call: "already_done" } };
+  }
+  if (entry === "skip") {
     return { kind: "ok", skipped: true, result: { warm_call: "already_done" } };
   }
 
@@ -9655,11 +9697,15 @@ async function warmCallStep(
   }
 
   if (decision.kind === "offer") {
-    const stamp = warmCallOfferRouting(decision.ownerE164);
+    const stamp = warmCallOfferRouting(decision.ownerE164, action.leadFirst);
     routing.offered = stamp.offered;
     routing.offered_name = stamp.offered_name;
     routing.first_to_claim = false;
     routing.warm_call = true;
+    if (stamp.warm_call_lead) routing.warm_call_lead = stamp.warm_call_lead;
+    else delete routing.warm_call_lead;
+    const log = Array.isArray(routing.offered_log) ? routing.offered_log : [];
+    if (!log.includes(decision.ownerE164)) routing.offered_log = [...log, decision.ownerE164];
     delete routing.owner_direct;
     delete routing.last_event;
     stampOfferPark(routing, Date.now(), Date.now() + decision.respondByMs);
@@ -9710,7 +9756,15 @@ async function warmCallStep(
       stepIndex: index
     }
   });
-  if (!placed.ok || !placed.callControlId) return finish("failed");
+  if (!placed.ok || !placed.callControlId) {
+    // A late claim already sent the booking text on the timeout. Failing
+    // the dial must not run the steps after this one a second time.
+    if (routing.late_claim === true) {
+      delete routing.late_claim;
+      return finish("failed", true);
+    }
+    return finish("failed");
+  }
   stampOfferEnded(routing, Date.now());
   delete routing.step_index;
   delete routing.offered;

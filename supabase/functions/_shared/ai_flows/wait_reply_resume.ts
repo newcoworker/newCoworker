@@ -18,6 +18,7 @@
  * SMS processing.
  */
 import { telemetryRecord } from "../telemetry.ts";
+import { replyWaitStillOpen } from "./reply_binding.ts";
 
 // Minimal structural client (the _shared convention): only the query
 // shapes this module uses, so both the edge runtime client and test fakes fit.
@@ -62,7 +63,8 @@ export async function resumeAwaitingReplyRun(
   supabase: AnyClient,
   businessId: string,
   from: string | null,
-  bodyText: string
+  bodyText: string,
+  opts?: { nowMs?: number; latestPromptAtMs?: number | null }
 ): Promise<WaitReplyResumeResult> {
   if (!from) return EMPTY;
   // Hoisted so a throw after a successful re-queue still reports those ids.
@@ -72,7 +74,7 @@ export async function resumeAwaitingReplyRun(
   try {
     const { data } = await supabase
       .from("ai_flow_runs")
-      .select("id, flow_id, context, revision")
+      .select("id, flow_id, context, revision, respond_by_at, updated_at")
       .eq("business_id", businessId)
       .eq("status", "awaiting_reply")
       .eq("context->waiting_reply->>from", from)
@@ -83,12 +85,32 @@ export async function resumeAwaitingReplyRun(
       flow_id: string | null;
       context: Record<string, unknown> | null;
       revision: number;
+      respond_by_at?: string | null;
+      updated_at?: string | null;
     }>;
     if (rows.length === 0) return EMPTY;
 
+    const nowMs = opts?.nowMs ?? Date.now();
     for (const run of rows) {
+      const waitingRaw = run.context?.waiting_reply;
       const waiting =
-        (run.context?.waiting_reply as { save_as?: unknown; marker?: unknown } | undefined) ?? {};
+        waitingRaw && typeof waitingRaw === "object"
+          ? (waitingRaw as { save_as?: unknown; marker?: unknown; prompted_at?: unknown })
+          : {};
+      // An old wait must not swallow a later text. A passed deadline, a
+      // deadline-less park older than 24 hours, or a newer prompt to this
+      // sender all leave the text for whatever asked most recently.
+      if (
+        !replyWaitStillOpen({
+          respondByAt: run.respond_by_at,
+          promptedAt: waiting.prompted_at,
+          parkedAt: run.updated_at,
+          latestPromptAtMs: opts?.latestPromptAtMs ?? null,
+          nowMs
+        })
+      ) {
+        continue;
+      }
       const saveAs =
         typeof waiting.save_as === "string" && waiting.save_as.trim()
           ? waiting.save_as
