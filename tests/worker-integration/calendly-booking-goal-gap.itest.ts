@@ -14,7 +14,9 @@
  *   2. Pre-send gate (ai-flow-worker + /api/internal/aiflow-booking-precheck):
  *      before a run's FIRST outward touch in a booking-goal flow, the worker
  *      asks the platform; on `booked` the run fast-forwards to its goal and
- *      the greeting NEVER sends. The platform here is the suite's fake app
+ *      the greeting NEVER sends. An unreadable calendar (HTTP 500, or
+ *      calendarUnread) parks the run and retries for 30 minutes, then sends.
+ *      The platform here is the suite's fake app
  *      (tests/worker-integration/fake-app.ts) on AIFLOW_PLATFORM_URL; the
  *      route's own Calendly matching is covered by the unit suite.
  *
@@ -51,6 +53,7 @@ vi.mock("@/lib/calendly/webhook-subscriptions", () => ({
 
 import { sweepCalendlyBookingGoals } from "@/lib/ai-flows/calendly-booking-goals";
 import {
+  ageRun,
   createFlow,
   enqueueRun,
   getRun,
@@ -62,6 +65,10 @@ import {
   tickWorker
 } from "./harness";
 import { startFakeApp, type FakeApp } from "./fake-app";
+import {
+  BOOKING_PRECHECK_UNREAD_ATTEMPTS_VAR,
+  BOOKING_PRECHECK_UNREAD_SINCE_VAR
+} from "../../supabase/functions/_shared/ai_flows/booking_precheck_hold";
 
 const CONN = {
   provider: "calendly" as const,
@@ -333,7 +340,7 @@ describe("pre-send booking gate (greeting must not send)", () => {
     expect(goal?.status).toBe("done");
   });
 
-  it("fails OPEN: a precheck 500 lets the greeting proceed (send attempted)", async () => {
+  it("holds the greeting when the precheck returns 500, then sends once the calendar reads", async () => {
     const businessId = await seedBusiness(db, "Booking Gap Precheck 500");
     const lead = { phone: "+17805550104", email: "failopen@example.com" };
     await seedContact(db, businessId, lead.phone, { email: lead.email });
@@ -352,15 +359,112 @@ describe("pre-send booking gate (greeting must not send)", () => {
     const calls = fakeApp.precheckCalls.filter((c) => c.body.runId === runId);
     expect(calls).toHaveLength(1);
 
-    // The greeting SEND was attempted, in this credential-less harness that
-    // surfaces as the Telnyx-config failure, which is exactly the proof the
-    // gate did not block the flow. The once-per-run marker is persisted so a
-    // retry never re-pays the round-trip.
+    // Nothing was sent. The run is parked until the backoff, with the hold
+    // clock stored and no fresh "not booked" stamp.
+    const held = await getRun(db, runId);
+    expect(held.status).toBe("queued");
+    expect(held.current_step).toBe(0);
+    expect(held.last_error).toBeNull();
+    expect(Date.parse(String(held.earliest_claim_at))).toBeGreaterThan(Date.now());
+    expect(Date.parse(String(held.context.vars?.[BOOKING_PRECHECK_UNREAD_SINCE_VAR]))).not.toBeNaN();
+    expect(held.context.vars?.[BOOKING_PRECHECK_UNREAD_ATTEMPTS_VAR]).toBe(1);
+    expect(held.context.vars?.__booking_precheck).toBeUndefined();
+    expect(held.context.vars?.__booking_precheck_booked).toBeUndefined();
+    expect(await getSteps(db, runId)).toHaveLength(0);
+    const { data: holdLogs } = await db
+      .from("system_logs")
+      .select("level, event, payload")
+      .eq("business_id", businessId)
+      .eq("event", "ai_flow_booking_precheck_calendar_hold");
+    expect(holdLogs).toEqual([
+      expect.objectContaining({
+        level: "warn",
+        payload: expect.objectContaining({ outcome: "retry", cause: "server_error" })
+      })
+    ]);
+
+    // The retry can read the calendar and finds no booking, so the greeting
+    // goes out. In this harness that surfaces as the Telnyx-config failure.
+    await ageRun(db, runId, { earliest_claim_at: new Date(Date.now() - 1000).toISOString() });
+    fakeApp.scriptPrecheck(false);
+    await tickWorker();
+    const sent = await getRun(db, runId);
+    expect(sent.status).toBe("failed");
+    expect(sent.last_error).toContain("Telnyx messaging is not configured");
+    expect(sent.context.vars?.__booking_precheck_booked).toBe("0");
+    expect(sent.context.vars?.[BOOKING_PRECHECK_UNREAD_SINCE_VAR]).toBeUndefined();
+    expect(fakeApp.precheckCalls.filter((c) => c.body.runId === runId)).toHaveLength(2);
+  });
+
+  it("holds the greeting when the calendar result is incomplete", async () => {
+    const businessId = await seedBusiness(db, "Booking Gap Precheck Incomplete");
+    const lead = { phone: "+17805550107", email: "incomplete@example.com" };
+    await seedContact(db, businessId, lead.phone, { email: lead.email });
+    const flowId = await createFlow(db, businessId, followUpDefinition());
+    const runId = await enqueueRun(
+      db,
+      flowId,
+      businessId,
+      { channel: "webhook", from: "facebook_lead_ads" },
+      { lead_phone: lead.phone, lead_email: lead.email }
+    );
+
+    fakeApp.scriptPrecheck(false, true);
+    await tickWorker();
+
+    const held = await getRun(db, runId);
+    expect(held.status).toBe("queued");
+    expect(held.last_error).toBeNull();
+    expect(Date.parse(String(held.earliest_claim_at))).toBeGreaterThan(Date.now());
+    expect(held.context.vars?.__booking_precheck_booked).toBeUndefined();
+    expect(await getSteps(db, runId)).toHaveLength(0);
+    const { data: logs } = await db
+      .from("system_logs")
+      .select("payload")
+      .eq("business_id", businessId)
+      .eq("event", "ai_flow_booking_precheck_calendar_hold");
+    expect(logs).toEqual([
+      expect.objectContaining({ payload: expect.objectContaining({ outcome: "retry", cause: "incomplete" }) })
+    ]);
+  });
+
+  it("sends after 30 minutes of unreadable calendar checks", async () => {
+    const businessId = await seedBusiness(db, "Booking Gap Precheck Budget");
+    const lead = { phone: "+17805550108", email: "budget@example.com" };
+    await seedContact(db, businessId, lead.phone, { email: lead.email });
+    const flowId = await createFlow(db, businessId, followUpDefinition());
+    const runId = await enqueueRun(
+      db,
+      flowId,
+      businessId,
+      { channel: "webhook", from: "facebook_lead_ads" },
+      {
+        lead_phone: lead.phone,
+        lead_email: lead.email,
+        [BOOKING_PRECHECK_UNREAD_SINCE_VAR]: new Date(Date.now() - 31 * 60_000).toISOString(),
+        [BOOKING_PRECHECK_UNREAD_ATTEMPTS_VAR]: 4
+      }
+    );
+
+    fakeApp.scriptPrecheckError(500);
+    await tickWorker();
+
     const run = await getRun(db, runId);
     expect(run.status).toBe("failed");
     expect(run.last_error).toContain("Telnyx messaging is not configured");
-    expect(Date.parse(String(run.context.vars?.__booking_precheck))).not.toBeNaN();
     expect(run.context.vars?.__booking_precheck_booked).toBe("0");
+    expect(run.context.vars?.[BOOKING_PRECHECK_UNREAD_SINCE_VAR]).toBeUndefined();
+    const { data: logs } = await db
+      .from("system_logs")
+      .select("level, payload")
+      .eq("business_id", businessId)
+      .eq("event", "ai_flow_booking_precheck_calendar_hold");
+    expect(logs).toEqual([
+      expect.objectContaining({
+        level: "warn",
+        payload: expect.objectContaining({ outcome: "send_unread", cause: "server_error" })
+      })
+    ]);
   });
 
   it("checks a flow with no booking goal and skips the text when the lead is already booked", async () => {

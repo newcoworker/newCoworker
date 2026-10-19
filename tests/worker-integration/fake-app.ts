@@ -6,9 +6,12 @@
  *
  * Endpoints:
  *   - POST /api/internal/aiflow-booking-precheck, scripted per test (FIFO):
- *     answer `{ booked }` in the route's success envelope, or an HTTP error
- *     status for the fail-open path. Unscripted calls answer booked:false so
- *     unrelated scenarios never hang on this gate.
+ *     answer `{ booked }` in the route's success envelope, an HTTP error
+ *     status, or calendarUnread. Unscripted calls answer booked:false so
+ *     unrelated scenarios never hang on this gate. The suite starts one
+ *     server for every file (fake-app-setup.ts). A second startFakeApp in
+ *     the same process reuses it: a refused connection is an unread
+ *     calendar, and the worker would otherwise hold the send for 30 minutes.
  *   - POST /api/internal/contact-booking-context, scripted per test (FIFO):
  *     answer `{ line }` in the route's success envelope so the
  *     sms-inbound-worker's booking-status preamble line is assertable on the
@@ -53,8 +56,8 @@ export type FakeApp = {
   bookingContextCalls: RecordedBookingContextCall[];
   telnyxSends: RecordedTelnyxSend[];
   resendSends: RecordedResendSend[];
-  /** Queue the NEXT precheck answer (FIFO). */
-  scriptPrecheck(booked: boolean): void;
+  /** Queue the NEXT precheck answer (FIFO). Pass calendarUnread to hold the send. */
+  scriptPrecheck(booked: boolean, calendarUnread?: boolean): void;
   /** Queue an HTTP failure for the NEXT precheck call (FIFO, shared queue). */
   scriptPrecheckError(status: number): void;
   /** Queue the NEXT booking-context answer (FIFO, its own queue). */
@@ -67,9 +70,36 @@ export type FakeApp = {
 /** Fixed port so CI can precompute the container-reachable URL. */
 export const FAKE_APP_PORT = Number(process.env.ITEST_FAKE_APP_PORT ?? 8978);
 
-type Scripted = { booked: boolean } | { status: number };
+type Scripted = { booked: boolean; calendarUnread?: boolean } | { status: number };
 
-export async function startFakeApp(port = FAKE_APP_PORT): Promise<FakeApp> {
+/**
+ * One listener per process. close() drops it so the next start can bind.
+ * A second close (the setup file and a test file both close) is a no-op,
+ * and it must not clear a newer listener that already replaced this one.
+ */
+let opening: Promise<FakeApp> | null = null;
+let generation = 0;
+
+export function startFakeApp(port = FAKE_APP_PORT): Promise<FakeApp> {
+  if (!opening) {
+    const gen = ++generation;
+    const release = () => {
+      if (generation === gen) opening = null;
+    };
+    opening = openFakeApp(port, release).catch((err: unknown) => {
+      release();
+      throw err;
+    });
+  }
+  return opening.then((app) => {
+    if (app.port !== port) {
+      throw new Error(`fake app already listening on ${app.port}, not ${port}`);
+    }
+    return app;
+  });
+}
+
+async function openFakeApp(port: number, release: () => void): Promise<FakeApp> {
   const precheckCalls: RecordedPrecheckCall[] = [];
   const scripted: Scripted[] = [];
   const bookingContextCalls: RecordedBookingContextCall[] = [];
@@ -100,7 +130,12 @@ export async function startFakeApp(port = FAKE_APP_PORT): Promise<FakeApp> {
         }
         return answer(200, {
           ok: true,
-          data: { booked: next.booked, jumpedRuns: 0, reason: next.booked ? "booked" : "no_booking_found" }
+          data: {
+            booked: next.booked,
+            jumpedRuns: 0,
+            reason: next.booked ? "booked" : "no_booking_found",
+            ...(next.calendarUnread ? { calendarUnread: true } : {})
+          }
         });
       }
       if (req.url === "/api/internal/contact-booking-context") {
@@ -150,14 +185,15 @@ export async function startFakeApp(port = FAKE_APP_PORT): Promise<FakeApp> {
     server.listen(port, "0.0.0.0", resolve);
   });
 
+  let closed = false;
   return {
     port,
     precheckCalls,
     bookingContextCalls,
     telnyxSends,
     resendSends,
-    scriptPrecheck: (booked: boolean) => {
-      scripted.push({ booked });
+    scriptPrecheck: (booked: boolean, calendarUnread = false) => {
+      scripted.push({ booked, calendarUnread });
     },
     scriptPrecheckError: (status: number) => {
       scripted.push({ status });
@@ -171,8 +207,14 @@ export async function startFakeApp(port = FAKE_APP_PORT): Promise<FakeApp> {
       bookingContextScripted.length = 0;
     },
     close: () =>
-      new Promise<void>((resolve, reject) =>
-        server.close((err) => (err ? reject(err) : resolve()))
-      )
+      new Promise<void>((resolve, reject) => {
+        if (closed) {
+          resolve();
+          return;
+        }
+        closed = true;
+        release();
+        server.close((err) => (err ? reject(err) : resolve()));
+      })
   };
 }

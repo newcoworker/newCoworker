@@ -71,7 +71,7 @@ beforeEach(() => {
 describe("searchOneReadConnection", () => {
   it("returns nothing when neither email nor name is given", async () => {
     const found = await searchOneReadConnection(BIZ, connection(), { now: NOW });
-    expect(found).toEqual({ events: [], incomplete: false });
+    expect(found).toEqual({ events: [], incomplete: false, unreadable: false });
     expect(workspaceProxyForBusiness).not.toHaveBeenCalled();
   });
 
@@ -80,7 +80,7 @@ describe("searchOneReadConnection", () => {
       email: "lead@example.com",
       now: NOW
     });
-    expect(found).toEqual({ events: [], incomplete: true });
+    expect(found).toEqual({ events: [], incomplete: true, unreadable: false });
     expect(workspaceProxyForBusiness).not.toHaveBeenCalled();
   });
 
@@ -122,7 +122,7 @@ describe("searchOneReadConnection", () => {
       email: "lead@example.com",
       now: NOW
     });
-    expect(missing).toEqual({ events: [], incomplete: true });
+    expect(missing).toEqual({ events: [], incomplete: true, unreadable: true });
 
     vi.mocked(workspaceProxyForBusiness).mockRejectedValueOnce(new Error("down"));
     const thrown = await searchOneReadConnection(BIZ, connection(), {
@@ -130,6 +130,7 @@ describe("searchOneReadConnection", () => {
       now: NOW
     });
     expect(thrown.incomplete).toBe(true);
+    expect(thrown.unreadable).toBe(true);
 
     vi.mocked(workspaceProxyForBusiness).mockRejectedValueOnce("string down");
     const stringThrown = await searchOneReadConnection(BIZ, connection(), {
@@ -137,6 +138,7 @@ describe("searchOneReadConnection", () => {
       now: NOW
     });
     expect(stringThrown.incomplete).toBe(true);
+    expect(stringThrown.unreadable).toBe(true);
 
     const full = Array.from({ length: 100 }, (_, i) => googleEvent({ id: `ev-${i}` }));
     vi.mocked(workspaceProxyForBusiness).mockResolvedValueOnce({ data: { items: full } } as never);
@@ -146,6 +148,7 @@ describe("searchOneReadConnection", () => {
       days: 30
     });
     expect(overflow.incomplete).toBe(true);
+    expect(overflow.unreadable).toBe(false);
     expect(overflow.events.length).toBeGreaterThan(0);
   });
 
@@ -451,7 +454,7 @@ describe("searchOneReadConnection", () => {
       email: "not-an-email",
       now: NOW
     });
-    expect(notEmail).toEqual({ events: [], incomplete: false });
+    expect(notEmail).toEqual({ events: [], incomplete: false, unreadable: false });
 
     vi.mocked(workspaceProxyForBusiness).mockResolvedValueOnce({ data: null } as never);
     const emptyPage = await searchOneReadConnection(
@@ -459,7 +462,7 @@ describe("searchOneReadConnection", () => {
       connection({ provider: "microsoft" }),
       { email: "lead@example.com", now: NOW }
     );
-    expect(emptyPage).toEqual({ events: [], incomplete: false });
+    expect(emptyPage).toEqual({ events: [], incomplete: false, unreadable: false });
 
     vi.mocked(workspaceProxyForBusiness).mockRejectedValueOnce(new Error("graph down"));
     const graphDown = await searchOneReadConnection(
@@ -484,13 +487,13 @@ describe("searchOneReadConnection", () => {
       email: "lead@example.com",
       now: NOW
     });
-    expect(googleNull).toEqual({ events: [], incomplete: false });
+    expect(googleNull).toEqual({ events: [], incomplete: false, unreadable: false });
 
     vi.mocked(workspaceProxyForBusiness).mockResolvedValueOnce({ data: {} } as never);
     const googleEmpty = await searchOneReadConnection(BIZ, connection(), {
       email: "lead@example.com"
     });
-    expect(googleEmpty).toEqual({ events: [], incomplete: false });
+    expect(googleEmpty).toEqual({ events: [], incomplete: false, unreadable: false });
 
     const real = calendarPoll.normalizeGoogleEvent;
     const spy = vi.spyOn(calendarPoll, "normalizeGoogleEvent").mockImplementation((raw, calendar) => {
@@ -551,6 +554,7 @@ describe("searchWorkspaceCalendars", () => {
     const capped = await searchWorkspaceCalendars(BIZ, { name: "intro", now: NOW });
     expect(capped.events).toHaveLength(25);
     expect(capped.incomplete).toBe(true);
+    expect(capped.unreadable).toBe(false);
   });
 
   it("sorts soonest first and keeps going when one calendar fails", async () => {
@@ -570,6 +574,7 @@ describe("searchWorkspaceCalendars", () => {
     });
     const found = await searchWorkspaceCalendars(BIZ, { email: "lead@example.com", now: NOW });
     expect(found.incomplete).toBe(true);
+    expect(found.unreadable).toBe(true);
     expect(found.events.map((event) => event.id)).toEqual(["early", "late"]);
   });
 
@@ -580,12 +585,12 @@ describe("searchWorkspaceCalendars", () => {
       policy: { readExclusions: [], writeExtras: [], legacyIncludes: [] }
     });
     const found = await searchWorkspaceCalendars(BIZ, { email: "lead@example.com", now: NOW });
-    expect(found).toEqual({ events: [], incomplete: false });
+    expect(found).toEqual({ events: [], incomplete: false, unreadable: false });
   });
 
   it("returns nothing without a query", async () => {
     const found = await searchWorkspaceCalendars(BIZ, { now: NOW });
-    expect(found).toEqual({ events: [], incomplete: false });
+    expect(found).toEqual({ events: [], incomplete: false, unreadable: false });
     expect(listEventReadConnections).not.toHaveBeenCalled();
   });
 
@@ -1011,7 +1016,7 @@ describe("calendar list", () => {
 
   it("matches a CalDAV phone in the description or location and ignores an unreadable phone", async () => {
     const unread = await searchOneReadConnection(BIZ, connection(), { phone: "nope", now: NOW });
-    expect(unread).toEqual({ events: [], incomplete: false });
+    expect(unread).toEqual({ events: [], incomplete: false, unreadable: false });
     expect(workspaceProxyForBusiness).not.toHaveBeenCalled();
     expect(workspaceProxyStatusForBusiness).not.toHaveBeenCalled();
 
