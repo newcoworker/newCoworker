@@ -328,3 +328,51 @@ after the route step is still pending. It clears contact ownership only
 while that owner is still the claimer, and it deletes `__slept_<stepId>`
 for that sleep. Leaving the marker makes the planner no-op the wait and
 place the next call on the next tick.
+
+## project_warm_call_reply_is_a_lead_claim
+
+Observed 2026-10-19. An owner replied "1" about 13 hours after a warm-call
+offer ("Reply 1 and I'll call you, then connect <lead>") had closed its
+5-minute window. No call was placed. The owner-approval branch in
+`telnyx-sms-inbound` matched that "1" to the newest `awaiting_approval`
+run of any flow: a contact-form triage parked since Oct 8. It approved
+the gate and an email went out.
+
+**Lead match first.** On a bare digit, `tryLateClaim` runs immediately
+after the live-offer block and before the approval lookup. A "1" answers
+the lead offer. The approval digit only runs when no lead offer matched.
+
+**Warm calls use the team claim path.** `warmCallOfferRouting` parks like
+a team offer (`offered`, `first_to_claim: false`, `warm_call: true`) and
+keeps `warm_call_lead` for the confirmation. The 5-minute window is the
+live countdown. On timeout, `keepWarmCallClaimable` moves `offered` into
+`offered_log`, stamps the offer end, and keeps `step_index`. The booking
+text still goes out, which advances `current_step` and stamps
+`post_route_ai`. `classifyCandidate` does not hard-close `warm_call`, so
+a "1" inside `LATE_CLAIM_WINDOW_MS` (24 hours from the offer end) is a
+late claim and dials the owner, then the lead. After that call, the run
+ends so the booking text is not sent again. A dial deletes `step_index`,
+so a second "1" does not match. The confirmation is
+`Claimed <lead>, calling you now.`
+
+**Approvals expire.** Default 24 hours. The worker stores
+`approval.prompted_at`, `approval.expires_at`, and `approval.action_label`
+when the gate parks. The SMS lookup loads up to 10 `awaiting_approval`
+rows and keeps one only when `approvalSmsEligible` says the gate is
+inside the window and its prompt is still the latest prompt to that
+owner (`lookupLatestReplyPromptAtMs`, owner prompts included). A missing
+`expires_at` falls back to `updated_at` plus 24 hours, so a deploy does
+not drop an in-flight gate, and the Oct 8 run does not match. A lookup
+error fails closed: do not approve. Dashboard and Slack buttons are not
+on this filter. The ack names the action when `action_label` is stored
+(`Approved: email to Eli (contact form)`).
+
+**Waits.** `resumeAwaitingReplyRun` skips a row whose `respond_by_at` has
+passed, a deadline-less row parked more than 24 hours ago, or a row whose
+prompt is older than a newer prompt to that sender. One text may still
+answer several concurrent waits. A prompt-lookup error fails open (the
+deadline still applies). `waiting_reply.prompted_at` is stamped at park.
+
+**How to apply:** do not put the approval digit back in front of
+`tryLateClaim`. Do not delete `step_index` on a warm-call timeout. Do not
+measure approval freshness from `updated_at` once `prompted_at` exists.

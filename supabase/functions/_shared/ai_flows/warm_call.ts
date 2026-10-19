@@ -6,14 +6,20 @@
  * `route_to_team`, and on "1" dials the owner from the business number.
  * Once the owner answers, the lead is dialed with that same caller ID and
  * the two legs are joined with /actions/bridge. A timeout continues the
- * flow (the booking text still goes out). The AI listens muted: no tools,
- * no greeting, no recording, no consent line, no calling-hours window.
+ * flow (the booking text still goes out) and leaves the offer
+ * late-claimable for 24 hours, the same window as a team lead claim. A
+ * "1" inside that window, measured from the offer end, dials the owner
+ * and then the lead. The 5-minute response window is only the live
+ * countdown. The AI listens muted: no tools, no greeting, no recording,
+ * no consent line, no calling-hours window.
  *
  * Pure. The worker, the originate function, and call-end all call these
  * helpers so the wording and the hangup decisions cannot drift.
  */
 
 import { NO_EM_DASH_PROMPT_LINE } from "../sms_prompt_lines.ts";
+import { stampOfferEnded } from "./late_claim.ts";
+import type { OfferRouting } from "./routing.ts";
 
 /** Minutes the owner has to reply "1" when the step omits responseMinutes. */
 export const WARM_CALL_DEFAULT_RESPONSE_MINUTES = 5;
@@ -316,19 +322,66 @@ export function decideWarmCallStep(input: {
   };
 }
 
-/** Routing stamps for the owner offer. Never sets owner_direct (that makes "1" an ack). */
-export function warmCallOfferRouting(ownerE164: string): {
+/**
+ * Routing stamps for the owner offer. Never sets owner_direct (that makes
+ * "1" an ack). A lead label is kept so the claim confirmation can name
+ * the person after the 5-minute window lapses.
+ */
+export function warmCallOfferRouting(
+  ownerE164: string,
+  leadLabel?: string
+): {
   offered: string;
   offered_name: string;
   first_to_claim: false;
   warm_call: true;
+  warm_call_lead?: string;
 } {
+  const lead = (leadLabel ?? "").trim();
   return {
     offered: ownerE164,
     offered_name: "Owner",
     first_to_claim: false,
-    warm_call: true
+    warm_call: true,
+    ...(lead ? { warm_call_lead: lead } : {})
   };
+}
+
+/**
+ * The 5-minute window closed and the flow is continuing (booking text).
+ * Keep the rewind target and the fact that this owner was offered, so a
+ * "1" inside the 24-hour claim window still dials. offered itself is
+ * cleared: the live matcher must not treat the lapsed window as live.
+ */
+export function keepWarmCallClaimable(routing: OfferRouting, nowMs: number): void {
+  const offered = typeof routing.offered === "string" ? routing.offered : "";
+  if (offered) {
+    const log = Array.isArray(routing.offered_log) ? routing.offered_log : [];
+    if (!log.includes(offered)) routing.offered_log = [...log, offered];
+  }
+  stampOfferEnded(routing, nowMs);
+  delete routing.offered;
+  delete routing.offered_name;
+  delete routing.last_event;
+}
+
+/**
+ * How the worker enters a warm_call step.
+ * "dial": the owner just claimed, including after the timeout marker.
+ * "end": the late-claim call already finished, so later steps must not run
+ * again (the booking text went out when the 5-minute window closed).
+ * "skip": the step already finished on a path that should continue.
+ * "decide": first entry, or a timeout/decline the step itself consumes.
+ */
+export function warmCallEntry(input: {
+  markerSet: boolean;
+  lastEvent: string | undefined;
+  lateClaim: boolean;
+}): "dial" | "end" | "skip" | "decide" {
+  if (input.lastEvent === "claim") return "dial";
+  if (input.markerSet && input.lateClaim) return "end";
+  if (input.markerSet) return "skip";
+  return "decide";
 }
 
 export type WarmCallDialRequest = {

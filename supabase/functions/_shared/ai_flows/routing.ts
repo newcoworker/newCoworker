@@ -224,9 +224,17 @@ export type OfferRouting = {
    * This awaiting_agent park is a warm-call offer to the OWNER, not a
    * teammate route. "1" is still a claim (owner_direct is NOT set, so the
    * inbound matcher does not turn it into an ack). first_to_claim is false
-   * so a teammate cannot yank it. Set: worker when it texts the offer.
+   * so a teammate cannot yank it. A timeout keeps the offer late-claimable
+   * for 24 hours: the booking text goes out, and a later "1" still dials.
+   * Set: worker when it texts the offer. Kept until the call is placed.
    */
   warm_call?: boolean;
+  /**
+   * Lead label for the warm-call claim confirmation ("Claimed Pagt, calling
+   * you now."). Set when the offer is texted. Kept after the 5-minute
+   * window lapses so a late "1" can name the lead.
+   */
+  warm_call_lead?: string;
   /**
    * How many owner-direct reminders have gone out (0 → the 10-minute nudge
    * is next; 1 → the 30-minute final nudge is next). Set: worker.
@@ -280,7 +288,8 @@ const STRING_FIELDS = [
   "claim_timeframe",
   "pass_reason",
   "route_step_id",
-  "owner_direct_e164"
+  "owner_direct_e164",
+  "warm_call_lead"
 ] as const;
 const NUMBER_FIELDS = [
   "step_index",
@@ -356,6 +365,9 @@ export function parseRouting(raw: unknown): OfferRouting {
   }
   if ("solo_owner" in out && typeof out.solo_owner !== "boolean") {
     delete out.solo_owner;
+  }
+  if ("warm_call" in out && typeof out.warm_call !== "boolean") {
+    delete out.warm_call;
   }
   return out as OfferRouting;
 }

@@ -262,7 +262,11 @@ function classifyCandidate(args: {
   // Hard-close is evaluated first so a row with no step_index still exercises
   // the stamp checks (owner fallback / post-route AI) the same way.
   const stepIndex = routing.step_index ?? -1;
-  const closed = lateClaimHardClosed(row, routing);
+  // A warm call's 5-minute window is the live countdown. The booking text
+  // is supposed to go out when it lapses, which advances current_step and
+  // stamps post_route_ai. That must not hard-close the offer: a "1" inside
+  // the 24-hour claim window still dials. step_index stays until the dial.
+  const closed = routing.warm_call === true ? false : lateClaimHardClosed(row, routing);
   if (stepIndex < 0) return null;
   const offered = routing.offered ?? "";
   // Broadcast fan-out (route_to_team agentNames): the live offerees are in

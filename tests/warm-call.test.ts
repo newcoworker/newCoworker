@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { AiFlowValidationError, parseAiFlowDefinition } from "@/lib/ai-flows/schema";
+import type { OfferRouting } from "../supabase/functions/_shared/ai_flows/routing";
 import { metaLeadFollowUpTemplate } from "@/lib/ai-flows/templates";
 import { planStep } from "../supabase/functions/_shared/ai_flows/steps";
 import { simulateTestAction } from "../supabase/functions/_shared/ai_flows/test_mode";
@@ -17,6 +18,7 @@ import {
   warmCallBookingUrl,
   warmCallContinueVar,
   warmCallContinues,
+  warmCallEntry,
   warmCallFirstName,
   warmCallFollowUpBody,
   warmCallFollowUpIdempotencyKey,
@@ -25,6 +27,7 @@ import {
   warmCallLeadDial,
   warmCallLegFlags,
   warmCallMarker,
+  keepWarmCallClaimable,
   warmCallOfferBody,
   warmCallOfferRouting,
   warmCallOnLeadAnswer,
@@ -498,6 +501,19 @@ describe("warm call dial plan", () => {
       first_to_claim: false,
       warm_call: true
     });
+    expect(warmCallOfferRouting("+1555", "  ")).toEqual({
+      offered: "+1555",
+      offered_name: "Owner",
+      first_to_claim: false,
+      warm_call: true
+    });
+    expect(warmCallOfferRouting("+1555", "Pagt")).toEqual({
+      offered: "+1555",
+      offered_name: "Owner",
+      first_to_claim: false,
+      warm_call: true,
+      warm_call_lead: "Pagt"
+    });
   });
 
   it("files a contact note and an owner text from the summary", () => {
@@ -507,6 +523,62 @@ describe("warm call dial plan", () => {
     expect(warmCallSummaryNote("They want a quote.", "  ")).toBe("Warm call. They want a quote.");
     expect(warmCallSummaryNote("  ", "Ada")).toBe("");
     expect(warmCallOwnerSummaryText("  Hello.  ")).toBe("Hello.");
+  });
+});
+
+describe("warm-call claim window", () => {
+  it("dials a claim even after the timeout marker, and ends a finished late claim", () => {
+    expect(warmCallEntry({ markerSet: true, lastEvent: "claim", lateClaim: true })).toBe("dial");
+    expect(warmCallEntry({ markerSet: false, lastEvent: "claim", lateClaim: false })).toBe("dial");
+    expect(warmCallEntry({ markerSet: true, lastEvent: "timeout", lateClaim: true })).toBe("end");
+    expect(warmCallEntry({ markerSet: true, lastEvent: undefined, lateClaim: false })).toBe("skip");
+    expect(warmCallEntry({ markerSet: false, lastEvent: undefined, lateClaim: false })).toBe("decide");
+  });
+
+  it("keeps the rewind target and records who was offered when the 5 minute window closes", () => {
+    const routing: OfferRouting = {
+      offered: "+1555",
+      offered_name: "Owner",
+      offered_log: ["+1555"],
+      step_index: 4,
+      route_step_index: 4,
+      warm_call: true,
+      warm_call_lead: "Pagt",
+      last_event: "timeout",
+      offer_deadline_ms: 1_000
+    };
+    keepWarmCallClaimable(routing, 5_000);
+    expect(routing.offered_log).toEqual(["+1555"]);
+    expect(routing.step_index).toBe(4);
+    expect(routing.route_step_index).toBe(4);
+    expect(routing.warm_call).toBe(true);
+    expect(routing.warm_call_lead).toBe("Pagt");
+    expect(routing.offer_ended_at_ms).toBe(1_000);
+    expect("offered" in routing).toBe(false);
+    expect("offered_name" in routing).toBe(false);
+    expect("last_event" in routing).toBe(false);
+    keepWarmCallClaimable(routing, 9_000);
+    expect(routing.offer_ended_at_ms).toBe(1_000);
+
+    const fresh: OfferRouting = { offered: "+1555", step_index: 2, warm_call: true };
+    keepWarmCallClaimable(fresh, 8_000);
+    expect(fresh.offered_log).toEqual(["+1555"]);
+    expect(fresh.offer_ended_at_ms).toBe(8_000);
+    expect(fresh.step_index).toBe(2);
+
+    const numbered: OfferRouting = {
+      offered: 4 as unknown as string,
+      step_index: 1,
+      offered_log: "nope" as unknown as string[]
+    };
+    keepWarmCallClaimable(numbered, 3_000);
+    expect(numbered.offered_log as unknown).toBe("nope");
+    expect(numbered.step_index).toBe(1);
+    expect(numbered.offer_ended_at_ms).toBe(3_000);
+
+    const messy: OfferRouting = { offered: "+1555", offered_log: "nope" as unknown as string[] };
+    keepWarmCallClaimable(messy, 1);
+    expect(messy.offered_log).toEqual(["+1555"]);
   });
 });
 

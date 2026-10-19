@@ -112,7 +112,10 @@ const PURGED_READ_CENTRAL_BY_DESIGN: Record<SiteKey, string> = {
  *     would leave the claim guarding a row it did not read, which is the
  *     lost-update hazard, and both sites also sit in `serve()` with no
  *     try/catch, so a throw would 500 the webhook into a Telnyx redelivery
- *     loop. Read and write must move together, or neither.
+ *     loop. Read and write must move together, or neither. A third read,
+ *     in reply binding, only compares the newest prompt timestamp and
+ *     stays central for the same reason: the write that answers the
+ *     prompt is central.
  *   * ONE `sms_outbound_log` read RESOLVES the businessId (the international
  *     gateway's inbound router), so there is no tenant to route to yet.
  *
@@ -169,6 +172,8 @@ const PURGED_READ_ENGINE_CENTRAL: Record<SiteKey, string> = {
     "compares the live owner prompt against the newest one; unanswered prompts are never purged",
   "supabase/functions/telnyx-sms-inbound/index.ts::tryOwnerReplyRelay::sms_owner_reply_prompts":
     "relays against the open owner prompt; unanswered prompts are never purged",
+  "supabase/functions/_shared/ai_flows/reply_binding.ts::lookupLatestReplyPromptAtMs::sms_owner_reply_prompts":
+    "newest owner prompt timestamp for SMS approval binding; unanswered prompts are never purged, and the write that answers the prompt stays central, so this read stays with that write",
   "supabase/functions/telnyx-voice-call-end/index.ts::decorateTranscriptForVoicemail::voice_call_transcript_turns":
     "decorates the turns of the call that just ended"
 };

@@ -1104,6 +1104,44 @@ describe("matchLateClaimReply, offer-end clock and hard close (Amy)", () => {
     expect(resolve([summer]).outcome).toBe("none");
   });
 
+  it("still late-claims a warm call after the booking text advanced the run", () => {
+    const warm = row({
+      status: "queued",
+      current_step: 8,
+      routing: {
+        warm_call: true,
+        warm_call_lead: "Pagt",
+        offered_log: [JASON],
+        first_to_claim: false,
+        step_index: 5,
+        offer_ended_at_ms: NOW - 13 * 60 * 60 * 1000,
+        post_route_ai_at_ms: NOW - 12 * 60 * 60 * 1000
+      },
+      vars: { lead_name: "Pagt" }
+    });
+    const r = resolve([warm]);
+    expect(r.outcome).toBe("match");
+    if (r.outcome !== "match") return;
+    expect(r.match.kind).toBe("late");
+    expect(r.match.stepIndex).toBe(5);
+  });
+
+  it("does not late-claim a warm call once the 24 hour window has closed", () => {
+    const warm = row({
+      status: "queued",
+      current_step: 8,
+      routing: {
+        warm_call: true,
+        offered_log: [JASON],
+        step_index: 5,
+        offer_ended_at_ms: NOW - DAY_MS - 60_000,
+        post_route_ai_at_ms: NOW - DAY_MS
+      },
+      vars: { lead_name: "Pagt" }
+    });
+    expect(resolve([warm]).outcome).toBe("none");
+  });
+
   it("picks the newer offer-end when two runs are the same grace lead", () => {
     const olderTouch = grace(
       { name: "Summer Lolling", phone: "+14805550101" },
