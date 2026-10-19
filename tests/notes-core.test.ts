@@ -8,8 +8,29 @@ import {
   NOTE_BODY_MAX,
   noteAuthorLabel,
   noteRelativeTime,
+  omitNotesOnServerPage,
   validateNoteBody
 } from "@/lib/notes/core";
+
+describe("omitNotesOnServerPage", () => {
+  it("drops older rows the refreshed first page now includes", () => {
+    expect(
+      omitNotesOnServerPage(
+        [{ id: "a" }, { id: "b" }],
+        [
+          { id: "b", body: "shifted" },
+          { id: "c", body: "still older" }
+        ]
+      )
+    ).toEqual([{ id: "c", body: "still older" }]);
+  });
+
+  it("keeps the older page when nothing overlaps", () => {
+    expect(omitNotesOnServerPage([{ id: "a" }], [{ id: "c", body: "older" }])).toEqual([
+      { id: "c", body: "older" }
+    ]);
+  });
+});
 
 describe("validateNoteBody", () => {
   it("trims and accepts a normal body", () => {

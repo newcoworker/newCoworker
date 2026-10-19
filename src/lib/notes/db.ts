@@ -15,6 +15,7 @@
  */
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import { decodeKeysetCursor, keysetOrFilter, sliceKeysetPage } from "@/lib/dashboard/keyset";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -35,29 +36,47 @@ export type ContactNoteRow = {
 };
 
 /**
- * Cap on one contact's listed notes. Explicit so the query never leans on
- * PostgREST's silent 1000-row default; far above any realistic per-contact
- * volume.
+ * One page of a contact's notes. An unlimited select is silently truncated
+ * at 1000 rows, so the list is a cursor instead of a cap.
  */
-export const CONTACT_NOTES_LIST_LIMIT = 200;
+const CONTACT_NOTES_PAGE_SIZE = 50;
+const CONTACT_NOTES_PAGE_MAX = 100;
+
+type ContactNotePage = {
+  notes: ContactNoteRow[];
+  nextCursor: string | null;
+};
 
 /** Newest-first notes for one contact, excluding soft-deleted rows. */
 export async function listContactNotes(
   businessId: string,
   contactId: string,
-  client?: SupabaseClient
-): Promise<ContactNoteRow[]> {
+  client?: SupabaseClient,
+  options: { cursor?: string | null; limit?: number } = {}
+): Promise<ContactNotePage> {
   const db = client ?? (await createSupabaseServiceClient());
-  const { data, error } = await db
+  const limit = Math.min(
+    CONTACT_NOTES_PAGE_MAX,
+    Math.max(1, options.limit ?? CONTACT_NOTES_PAGE_SIZE)
+  );
+  let query = db
     .from("contact_notes")
     .select()
     .eq("business_id", businessId)
     .eq("contact_id", contactId)
-    .is("deleted_at", null)
+    .is("deleted_at", null);
+  const cursor = decodeKeysetCursor(options.cursor);
+  if (cursor) query = query.or(keysetOrFilter("created_at", cursor, "desc"));
+  const { data, error } = await query
     .order("created_at", { ascending: false })
-    .limit(CONTACT_NOTES_LIST_LIMIT);
+    .order("id", { ascending: false })
+    .limit(limit + 1);
   if (error) throw new Error(`listContactNotes: ${error.message}`);
-  return (data ?? []) as ContactNoteRow[];
+  const page = sliceKeysetPage((data ?? []) as ContactNoteRow[], limit, (row) => ({
+    at: row.created_at,
+    id: row.id
+  }));
+  return { notes: page.rows, nextCursor: page.nextCursor };
 }
 
 /** One note by id, scoped to its business + contact. Soft-deleted rows included (callers branch on deleted_at). */
