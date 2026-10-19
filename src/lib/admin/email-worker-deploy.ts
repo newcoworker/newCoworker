@@ -16,7 +16,6 @@
 import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import * as path from "node:path";
-import * as esbuild from "esbuild";
 import PostalMime from "postal-mime";
 import { redactSecrets, secretValuesFromEnv } from "@/lib/admin/ops-redact";
 
@@ -255,6 +254,7 @@ function uploadMetadata(config: EmailWorkerConfig): Record<string, unknown> {
 }
 
 async function defaultBuild(entryPath: string): Promise<{ outputFiles?: BuiltFile[] }> {
+  const esbuild = await import("esbuild");
   const result = await esbuild.build({
     entryPoints: [entryPath],
     bundle: true,

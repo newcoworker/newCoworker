@@ -264,6 +264,7 @@ describe("admin VPS redeploy file tracing", () => {
     expect(includes?.["/api/admin/ops/email-worker"]).toEqual([
       "./cloudflare/email-worker/wrangler.toml"
     ]);
+    expect(nextConfig.serverExternalPackages).toEqual(["ssh2", "esbuild"]);
     // The fleet list only names tenants. It does not tar a service tree.
     expect(includes?.["/api/admin/vps/fleet"]).toBeUndefined();
   });

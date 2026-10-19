@@ -141,7 +141,10 @@ const nextConfig: NextConfig = {
   // `crypto.js` file that Turbopack cannot statically analyse for ESM. It must
   // stay as a runtime `require()` on the server, it is only reached from
   // server-only routes (orchestrator / provisioning), never from the browser.
-  serverExternalPackages: ["ssh2"],
+  // `esbuild` is the same shape: its package require()s a platform binary and
+  // a README that Turbopack tries to parse. The email-worker deploy loads it
+  // at runtime on the server only.
+  serverExternalPackages: ["ssh2", "esbuild"],
   // `/api/brand-logo` reads public/logo.png with a path built at runtime, which
   // the bundler cannot trace on its own, so the file would be missing from the
   // deployed function. Force it in.
