@@ -9,7 +9,7 @@
  * double-count. The checkout amount on that row is only the first invoice.
  * Later invoices (a repeating coupon) land in promotion_invoice_discounts,
  * keyed by invoice id, and promotion_discount_totals() sums them. See
- * migrations 20260821204012_promotions and 20261019165705_promotion_invoice_discounts.
+ * migrations 20260821204012_promotions and 20261019181741_promotion_invoice_discounts.
  */
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import {
