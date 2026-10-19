@@ -33,6 +33,14 @@ type PublicJob = {
 
 const SIZES = ["kvm1", "kvm2", "kvm4", "kvm8"] as const;
 
+type EmailWorkerStatus = {
+  scriptName: string;
+  versionId: string | null;
+  deployedAt: string | null;
+  missingEnv: string[];
+  error: string | null;
+};
+
 function jobIsOpen(status: string): boolean {
   return status === "queued" || status === "running" || status === "pending";
 }
@@ -69,6 +77,7 @@ export function AdminOpsConsole({
   const [otherBusinessId, setOtherBusinessId] = useState("");
   const [swapAck, setSwapAck] = useState("");
   const [pendingKind, setPendingKind] = useState<string | null>(null);
+  const [emailStatus, setEmailStatus] = useState<EmailWorkerStatus | null>(null);
 
   const active = jobs.find((job) => job.id === activeId) ?? null;
 
@@ -94,6 +103,41 @@ export function AdminOpsConsole({
     // The list is loaded once per page. Later refreshes are explicit.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scope, businessId]);
+
+  useEffect(() => {
+    if (scope !== "fleet") return;
+    let cancelled = false;
+    // The last deploy lives on Cloudflare. Load it after mount and after a job finishes.
+    fetch("/api/admin/ops/email-worker")
+      .then((res) => res.json().then((json) => ({ res, json })))
+      .then(({ res, json }) => {
+        if (cancelled) return;
+        if (!res.ok || !json.data) {
+          setEmailStatus({
+            scriptName: "",
+            versionId: null,
+            deployedAt: null,
+            missingEnv: [],
+            error: json.error?.message ?? "Could not read the email worker"
+          });
+          return;
+        }
+        setEmailStatus(json.data as EmailWorkerStatus);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setEmailStatus({
+          scriptName: "",
+          versionId: null,
+          deployedAt: null,
+          missingEnv: [],
+          error: "Could not read the email worker"
+        });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [scope, active?.id, active?.status]);
 
   useEffect(() => {
     if (!active || !jobIsOpen(active.status)) return;
@@ -206,7 +250,7 @@ export function AdminOpsConsole({
       </p>
       <label className="flex items-center gap-2 text-xs">
         <input type="checkbox" checked={dryRun} onChange={(event) => setDryRun(event.target.checked)} />
-        Dry-run when the action supports one (chat-worker update, full redeploy, hardware move, VPS swap)
+        Dry-run when the action supports one (chat-worker update, full redeploy, hardware move, VPS swap, email worker)
       </label>
       <div className="flex flex-wrap gap-2">
         <Button size="sm" variant="secondary" onClick={() => ask("update_chat_worker")} loading={busy}>
@@ -222,6 +266,35 @@ export function AdminOpsConsole({
           Billing posture
         </Button>
       </div>
+      {scope === "fleet" && (
+        <div className="space-y-2 rounded-md border border-parchment/15 p-3">
+          <p className="text-xs font-semibold">Email worker</p>
+          <p className="text-xs text-parchment/70">
+            nc-email-inbound receives every tenant mailbox. Deploy sends the code in this deployment to Cloudflare. Secrets already on the worker stay. Vars come from wrangler.toml.
+          </p>
+          {emailStatus === null ? (
+            <p className="text-xs text-parchment/50">Checking the last deploy...</p>
+          ) : emailStatus.missingEnv.length > 0 ? (
+            <p className="text-xs text-spark-orange">
+              Set {emailStatus.missingEnv.join(" and ")} on this deployment. The token needs Workers Scripts Read and Write.
+            </p>
+          ) : emailStatus.error ? (
+            <p className="text-xs text-spark-orange">{emailStatus.error}</p>
+          ) : emailStatus.versionId ? (
+            <p className="text-xs text-parchment/80">
+              Last deployed version {emailStatus.versionId}
+              {emailStatus.deployedAt ? ` at ${emailStatus.deployedAt}` : ""}.
+            </p>
+          ) : (
+            <p className="text-xs text-parchment/80">
+              No deployment recorded for {emailStatus.scriptName || "the email worker"}.
+            </p>
+          )}
+          <Button size="sm" variant="secondary" onClick={() => ask("deploy_email_worker")} loading={busy}>
+            Deploy email worker
+          </Button>
+        </div>
+      )}
       <div className="flex flex-wrap items-center gap-2">
         <select
           className="rounded-md bg-deep-ink/80 border border-parchment/20 text-parchment text-sm px-2 py-1.5"
@@ -291,7 +364,11 @@ export function AdminOpsConsole({
       </div>
       {pendingKind && (
         <div className="space-y-2 rounded-md border border-spark-orange/40 p-3">
-          {pendingKind === "swap_vps" ? (
+          {pendingKind === "deploy_email_worker" ? (
+            <p className="text-xs text-spark-orange">
+              Deploy nc-email-inbound from this deployment. Secrets already on the worker stay. Vars are replaced from wrangler.toml. Type {FLEET_ACK} to confirm.
+            </p>
+          ) : pendingKind === "swap_vps" ? (
             <p className="text-xs text-spark-orange">
               Swap {who} with {otherBusinessId || "the other tenant"}. A box that answers is backed
               up first. A box that does not answer is restored from its latest stored backup when
@@ -341,7 +418,11 @@ export function AdminOpsConsole({
             onClick={() => setActiveId(job.id)}
           >
             {job.status} {job.kind} {job.scope}
-            {job.dryRun ? " dry-run" : ""} {job.createdAt.slice(0, 16)}
+            {job.dryRun ? " dry-run" : ""}
+            {job.kind === "deploy_email_worker" && typeof job.params.versionId === "string" && job.params.versionId
+              ? ` version ${job.params.versionId}`
+              : ""}{" "}
+            {job.createdAt.slice(0, 16)}
           </button>
         ))}
       </div>

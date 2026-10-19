@@ -26,8 +26,9 @@ export default function FleetPage() {
         <h2 className="text-sm font-semibold">Fleet operations</h2>
         <p className="text-sm text-gray-400">
           Chat-worker update, full client redeploy, box verify, billing posture,
-          hardware move, and a root command. Long runs continue one box at a time
-          after this page returns. A fleet change asks you to type FLEET.
+          hardware move, a root command, and the Cloudflare email worker. Long runs
+          continue one box at a time after this page returns. A fleet change asks
+          you to type FLEET. The email worker is one platform script, not a box.
         </p>
         <AdminOpsConsole scope="fleet" />
       </div>

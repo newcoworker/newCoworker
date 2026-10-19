@@ -72,6 +72,20 @@ function deps(partial: Partial<OpsRunnerDeps> = {}): OpsRunnerDeps {
     redeployPreview: vi.fn(async () => "dry\n"),
     redeployOne: vi.fn(async () => ({ ok: true, detail: "ok abc", output: "deployed" })),
     swapTick: vi.fn(async () => "next" as const),
+    emailWorkerPreview: vi.fn(async () => ({
+      ok: true,
+      detail: "dry-run",
+      output: "preview",
+      versionId: null,
+      deployedAt: null
+    })),
+    deployEmailWorker: vi.fn(async () => ({
+      ok: true,
+      detail: "version ver-1",
+      output: "uploaded",
+      versionId: "ver-1",
+      deployedAt: "2026-10-19T00:00:00.000Z"
+    })),
     ...partial
   };
 }
@@ -357,6 +371,44 @@ describe("executeClaimedStep", () => {
     );
     expect(quiet.job.log).not.toContain("deployed");
     expect(quiet.job.status).toBe("failed");
+  });
+
+  it("deploys the email worker as one step and records the version", async () => {
+    const d = deps();
+    const dry = await runStep(job({ kind: "deploy_email_worker", dry_run: true, targets: [] }), d);
+    expect(dry.job.status).toBe("succeeded");
+    expect(dry.job.results[0]).toMatchObject({ businessId: "platform", detail: "dry-run" });
+    expect(dry.job.log).toContain("preview");
+    expect(dry.job.params).toEqual({});
+    expect(d.deployEmailWorker).not.toHaveBeenCalled();
+    expect(d.markInflight).not.toHaveBeenCalled();
+
+    const live = await runStep(job({ kind: "deploy_email_worker", dry_run: false, targets: [] }), deps());
+    expect(live.job.status).toBe("succeeded");
+    expect(live.job.params).toEqual({ versionId: "ver-1", deployedAt: "2026-10-19T00:00:00.000Z" });
+    expect(live.job.log).toContain("uploaded");
+
+    const quiet = await runStep(
+      job({ kind: "deploy_email_worker", dry_run: false }),
+      deps({
+        deployEmailWorker: vi.fn(async () => ({
+          ok: true,
+          detail: "version only",
+          output: "",
+          versionId: "ver-2",
+          deployedAt: null
+        }))
+      })
+    );
+    expect(quiet.job.params).toEqual({ versionId: "ver-2" });
+    expect(quiet.job.log.startsWith("version only\n")).toBe(true);
+
+    const failed = await runStep(
+      job({ kind: "deploy_email_worker" }),
+      deps({ deployEmailWorker: vi.fn(async () => { throw new Error("cf down"); }) })
+    );
+    expect(failed.job.status).toBe("failed");
+    expect(failed.job.results[0]?.detail).toBe("cf down");
   });
 
   it("turns a missing target into a failed step", async () => {

@@ -20,7 +20,8 @@ const OPS_KINDS = [
   "vps_posture_check",
   "box_verify",
   "redeploy_deploy_client",
-  "swap_vps"
+  "swap_vps",
+  "deploy_email_worker"
 ] as const;
 
 export type OpsKind = (typeof OPS_KINDS)[number];
@@ -45,7 +46,8 @@ function opsKindSupportsDryRun(kind: OpsKind): boolean {
     kind === "update_chat_worker" ||
     kind === "migrate_vps_size" ||
     kind === "redeploy_deploy_client" ||
-    kind === "swap_vps"
+    kind === "swap_vps" ||
+    kind === "deploy_email_worker"
   );
 }
 
@@ -71,7 +73,7 @@ export function stepIsRetryable(kind: OpsKind, dryRun: boolean): boolean {
  */
 export function opsStepTotal(kind: OpsKind, dryRun: boolean, targetCount: number): number {
   if (targetCount < 0) return 0;
-  if (kind === "vps_posture_check") return 1;
+  if (kind === "vps_posture_check" || kind === "deploy_email_worker") return 1;
   if (kind === "redeploy_deploy_client" && dryRun) return 1;
   if (kind === "swap_vps") return dryRun ? 1 : 3;
   return targetCount;
@@ -181,6 +183,10 @@ export function assessOpsRequest(body: unknown): OpsAssessment {
     params.ref = "bundle";
   }
 
+  if (kind === "deploy_email_worker" && scope !== "fleet") {
+    return { ok: false, message: "The email worker is one platform worker. Run it from the fleet page." };
+  }
+
   if (kind === "swap_vps") {
     if (scope !== "tenant") {
       return { ok: false, message: "Swap is between two tenants. Open one tenant's admin page." };
@@ -221,6 +227,12 @@ export function publicOpsParams(kind: OpsKind, params: Record<string, unknown>):
   if (kind === "migrate_vps_size") return { size: params.size ?? "" };
   if (kind === "redeploy_deploy_client") return { ref: "bundle" };
   if (kind === "swap_vps") return { otherBusinessId: params.otherBusinessId ?? "" };
+  if (kind === "deploy_email_worker") {
+    return {
+      versionId: typeof params.versionId === "string" ? params.versionId : "",
+      deployedAt: typeof params.deployedAt === "string" ? params.deployedAt : ""
+    };
+  }
   return {};
 }
 

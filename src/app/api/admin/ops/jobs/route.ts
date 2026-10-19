@@ -72,8 +72,15 @@ export async function POST(request: Request) {
       if (hit) return errorResponse("CONFLICT", `A swap is already open (${hit.id})`, 409);
     }
 
-    const targets = await loadTargets(assessment.scope, assessment.businessId);
-    if (assessment.kind !== "vps_posture_check" && targets.length === 0) {
+    const targets =
+      assessment.kind === "deploy_email_worker"
+        ? [{ businessId: "platform", businessName: "nc-email-inbound", vpsId: "" }]
+        : await loadTargets(assessment.scope, assessment.businessId);
+    if (
+      assessment.kind !== "vps_posture_check" &&
+      assessment.kind !== "deploy_email_worker" &&
+      targets.length === 0
+    ) {
       return errorResponse("NOT_FOUND", "No active VPS for that scope");
     }
 
