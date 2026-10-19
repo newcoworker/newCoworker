@@ -2,15 +2,23 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 
 vi.mock("@/lib/db/promotions", () => ({
   listPromotions: vi.fn(),
-  listPromotionRedemptions: vi.fn()
+  listPromotionDiscountTotals: vi.fn(),
+  listPromotionRedemptionsPage: vi.fn()
 }));
 
-import { listPromotionRedemptions, listPromotions } from "@/lib/db/promotions";
-import type { PromotionRedemptionRow, PromotionRow } from "@/lib/db/promotions";
-import { aggregatePromotionStats, listPromotionsWithStats } from "@/lib/promotions/stats";
+import {
+  listPromotionDiscountTotals,
+  listPromotionRedemptionsPage,
+  listPromotions
+} from "@/lib/db/promotions";
+import type { PromotionRow } from "@/lib/db/promotions";
+import { listPromotionsWithStats } from "@/lib/promotions/stats";
 
 const PROMO_A = "aaaa0000-0000-4000-8000-000000000001";
 const PROMO_B = "aaaa0000-0000-4000-8000-000000000002";
+const PROMO_C = "aaaa0000-0000-4000-8000-000000000003";
+const PROMO_D = "aaaa0000-0000-4000-8000-000000000004";
+const PROMO_E = "aaaa0000-0000-4000-8000-000000000005";
 
 function promo(id: string, overrides: Partial<PromotionRow> = {}): PromotionRow {
   return {
@@ -36,90 +44,112 @@ function promo(id: string, overrides: Partial<PromotionRow> = {}): PromotionRow 
   };
 }
 
-function redemption(
-  promotionId: string,
-  createdAt: string,
-  amountCents: number
-): PromotionRedemptionRow {
-  return {
-    id: `r-${promotionId}-${createdAt}`,
-    promotion_id: promotionId,
-    business_id: "cccc0000-0000-4000-8000-000000000001",
-    tier: "standard",
-    billing_period: "biennial",
-    stripe_session_id: `cs_${createdAt}`,
-    amount_discounted_cents: amountCents,
-    created_at: createdAt
-  };
-}
-
 describe("promotions/stats", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-  });
-
-  describe("aggregatePromotionStats", () => {
-    it("counts, sums, and keeps the latest redemption per promotion", () => {
-      const stats = aggregatePromotionStats([
-        redemption(PROMO_A, "2026-07-20T00:00:00Z", 47520),
-        redemption(PROMO_A, "2026-07-22T00:00:00Z", 10000),
-        redemption(PROMO_B, "2026-07-01T00:00:00Z", 500)
-      ]);
-      expect(stats.get(PROMO_A)).toEqual({
-        redemptionCount: 2,
-        totalDiscountedCents: 57520,
-        lastRedeemedAt: "2026-07-22T00:00:00Z"
-      });
-      expect(stats.get(PROMO_B)).toEqual({
-        redemptionCount: 1,
-        totalDiscountedCents: 500,
-        lastRedeemedAt: "2026-07-01T00:00:00Z"
-      });
-    });
-
-    it("keeps the newest timestamp even when the rows arrive newest first", () => {
-      const stats = aggregatePromotionStats([
-        redemption(PROMO_A, "2026-07-22T00:00:00Z", 100),
-        redemption(PROMO_A, "2026-07-20T00:00:00Z", 100)
-      ]);
-      expect(stats.get(PROMO_A)?.lastRedeemedAt).toBe("2026-07-22T00:00:00Z");
-    });
-
-    it("returns an empty map for no redemptions", () => {
-      expect(aggregatePromotionStats([]).size).toBe(0);
-    });
+    vi.mocked(listPromotionRedemptionsPage).mockResolvedValue({ rows: [], nextCursor: null });
+    vi.mocked(listPromotionDiscountTotals).mockResolvedValue([]);
   });
 
   describe("listPromotionsWithStats", () => {
-    it("attaches stats and the live lifecycle to every promotion", async () => {
+    it("reads counts from the database aggregate, including bigint strings", async () => {
       vi.mocked(listPromotions).mockResolvedValue([
         promo(PROMO_A),
-        promo(PROMO_B, { active: false })
+        promo(PROMO_B, { active: false }),
+        promo(PROMO_C),
+        promo(PROMO_D),
+        promo(PROMO_E)
       ]);
-      vi.mocked(listPromotionRedemptions).mockResolvedValue([
-        redemption(PROMO_A, "2026-07-20T00:00:00Z", 47520)
+      vi.mocked(listPromotionDiscountTotals).mockResolvedValue([
+        {
+          promotion_id: PROMO_A,
+          redemption_count: "2",
+          total_discounted_cents: "5940",
+          last_redeemed_at: "2026-08-01T00:00:00Z"
+        },
+        {
+          promotion_id: PROMO_B,
+          redemption_count: Number.NaN,
+          total_discounted_cents: "  ",
+          last_redeemed_at: null
+        },
+        {
+          promotion_id: PROMO_C,
+          redemption_count: 1,
+          total_discounted_cents: 1980,
+          last_redeemed_at: null
+        }
       ]);
+      vi.mocked(listPromotionRedemptionsPage).mockImplementation(async (promotionId) => {
+        if (promotionId === PROMO_A) {
+          return {
+            rows: [
+              {
+                id: "r1",
+                promotion_id: PROMO_A,
+                business_id: "cccc0000-0000-4000-8000-000000000001",
+                tier: "standard",
+                billing_period: "monthly",
+                stripe_session_id: "cs_1",
+                amount_discounted_cents: 1980,
+                created_at: "2026-07-20T00:00:00Z"
+              }
+            ],
+            nextCursor: "2026-07-20T00:00:00Z|r1"
+          };
+        }
+        return { rows: [], nextCursor: null };
+      });
 
       const rows = await listPromotionsWithStats(new Date("2026-07-25T00:00:00Z"));
       expect(rows[0].stats).toEqual({
-        redemptionCount: 1,
-        totalDiscountedCents: 47520,
-        lastRedeemedAt: "2026-07-20T00:00:00Z"
+        redemptionCount: 2,
+        totalDiscountedCents: 5940,
+        lastRedeemedAt: "2026-08-01T00:00:00Z"
       });
       expect(rows[0].lifecycle).toBe("active");
+      expect(rows[0].redemptions).toHaveLength(1);
+      expect(rows[0].redemptionsNextCursor).toBe("2026-07-20T00:00:00Z|r1");
       expect(rows[1].stats).toEqual({
         redemptionCount: 0,
         totalDiscountedCents: 0,
         lastRedeemedAt: null
       });
       expect(rows[1].lifecycle).toBe("off");
+      expect(rows[2].stats).toEqual({
+        redemptionCount: 1,
+        totalDiscountedCents: 1980,
+        lastRedeemedAt: null
+      });
+      // A promotion with no totals row gets its own empty stats object.
+      expect(rows[3].stats).toEqual({
+        redemptionCount: 0,
+        totalDiscountedCents: 0,
+        lastRedeemedAt: null
+      });
+      expect(rows[4].stats).toEqual(rows[3].stats);
+      expect(rows[3].stats).not.toBe(rows[4].stats);
+    });
+
+    it("treats a non-numeric count string as zero", async () => {
+      vi.mocked(listPromotions).mockResolvedValue([promo(PROMO_A)]);
+      vi.mocked(listPromotionDiscountTotals).mockResolvedValue([
+        {
+          promotion_id: PROMO_A,
+          redemption_count: "nope",
+          total_discounted_cents: null as unknown as number,
+          last_redeemed_at: null
+        }
+      ]);
+      const rows = await listPromotionsWithStats(new Date("2026-07-25T00:00:00Z"));
+      expect(rows[0].stats.redemptionCount).toBe(0);
+      expect(rows[0].stats.totalDiscountedCents).toBe(0);
     });
 
     it("defaults the clock to now", async () => {
       vi.mocked(listPromotions).mockResolvedValue([
         promo(PROMO_A, { ends_at: "2020-01-01T00:00:00Z" })
       ]);
-      vi.mocked(listPromotionRedemptions).mockResolvedValue([]);
       const rows = await listPromotionsWithStats();
       expect(rows[0].lifecycle).toBe("expired");
     });

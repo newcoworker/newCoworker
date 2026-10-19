@@ -11,7 +11,8 @@ vi.mock("@/lib/db/promotions", async (importOriginal) => {
     getPromotionByCode: vi.fn(),
     updatePromotion: vi.fn(),
     deletePromotion: vi.fn(),
-    countPromotionRedemptions: vi.fn()
+    countPromotionRedemptions: vi.fn(),
+    listPromotionRedemptionsPage: vi.fn()
   };
 });
 
@@ -33,6 +34,7 @@ import {
   deletePromotion,
   getPromotion,
   getPromotionByCode,
+  listPromotionRedemptionsPage,
   updatePromotion,
   type PromotionRow
 } from "@/lib/db/promotions";
@@ -238,6 +240,7 @@ describe("api/admin/promotions route", () => {
           ...PROMO,
           lifecycle: "active",
           stats: { redemptionCount: 1, totalDiscountedCents: 47520, lastRedeemedAt: "x" },
+          redemptionsNextCursor: null,
           redemptions: [
             {
               id: "r1",
@@ -266,6 +269,7 @@ describe("api/admin/promotions route", () => {
           ...PROMO,
           lifecycle: "active",
           stats: { redemptionCount: 1, totalDiscountedCents: 0, lastRedeemedAt: "x" },
+          redemptionsNextCursor: "2026-07-20T00:00:00Z|r1",
           redemptions: [
             {
               id: "r1",
@@ -282,9 +286,60 @@ describe("api/admin/promotions route", () => {
       ]);
       vi.mocked(listBusinesses).mockResolvedValue([]);
       const json = (await (await GET()).json()) as {
-        data: { promotions: Array<{ redemptions: Array<{ business_name: string | null }> }> };
+        data: {
+          promotions: Array<{
+            redemptions: Array<{ business_name: string | null }>;
+            redemptionsNextCursor: string | null;
+          }>;
+        };
       };
       expect(json.data.promotions[0].redemptions[0].business_name).toBeNull();
+      expect(json.data.promotions[0].redemptionsNextCursor).toBe("2026-07-20T00:00:00Z|r1");
+    });
+
+    it("returns one redemption page when promotionId is set", async () => {
+      vi.mocked(listPromotionRedemptionsPage).mockResolvedValue({
+        rows: [
+          {
+            id: "r2",
+            promotion_id: PROMO_ID,
+            business_id: BIZ_ID,
+            tier: "standard",
+            billing_period: "monthly",
+            stripe_session_id: "cs_2",
+            amount_discounted_cents: 1980,
+            created_at: "2026-06-01T00:00:00Z"
+          }
+        ],
+        nextCursor: null
+      });
+      vi.mocked(listBusinesses).mockResolvedValue([{ id: BIZ_ID, name: "Acme" }] as never);
+      const res = await GET(
+        new Request(
+          `http://localhost/api/admin/promotions?promotionId=${PROMO_ID}&cursor=2026-07-01T00%3A00%3A00Z%7Cr1`
+        )
+      );
+      expect(res.status).toBe(200);
+      expect(listPromotionRedemptionsPage).toHaveBeenCalledWith(PROMO_ID, {
+        cursor: "2026-07-01T00:00:00Z|r1"
+      });
+      const json = (await res.json()) as {
+        data: { redemptions: Array<{ business_name: string | null }>; nextCursor: string | null };
+      };
+      expect(json.data.redemptions[0].business_name).toBe("Acme");
+      expect(json.data.nextCursor).toBeNull();
+      expect(listPromotionsWithStats).not.toHaveBeenCalled();
+    });
+
+    it("rejects a promotionId that is not a uuid", async () => {
+      const res = await GET(
+        new Request("http://localhost/api/admin/promotions?promotionId=nope")
+      );
+      expect(res.status).toBe(400);
+      const json = (await res.json()) as { error: { code: string; message: string } };
+      expect(json.error.code).toBe("VALIDATION_ERROR");
+      expect(json.error.message).toBe("Invalid promotion");
+      expect(listPromotionRedemptionsPage).not.toHaveBeenCalled();
     });
   });
 

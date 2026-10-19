@@ -10,6 +10,12 @@ import {
   type SubscriptionPeriodStripeCache
 } from "@/lib/db/subscriptions";
 import { recordPromotionRedemption } from "@/lib/db/promotions";
+import {
+  invoiceDiscountCents,
+  invoiceDiscountsNeedExpand,
+  promoDiscountCents,
+  recordPaidInvoicePromotionDiscount
+} from "@/lib/promotions/invoice-discount";
 import { successResponse, errorResponse } from "@/lib/api-response";
 import { membershipPackAddonsForRow } from "@/lib/billing/membership-pack-addons";
 import { logger } from "@/lib/logger";
@@ -1110,6 +1116,41 @@ export async function POST(request: Request) {
                 });
               }
             }
+          }
+
+          // Repeating coupons discount later invoices. File each one by
+          // invoice id. A stats miss must not fail the webhook: the
+          // membership is already paid. subscription_create is the checkout
+          // amount already stored on the redemption, so it is not filed again.
+          try {
+            if (invoice.billing_reason !== "subscription_create" && invoiceDiscountCents(invoice) > 0) {
+              const priced =
+                invoice.id && invoiceDiscountsNeedExpand(invoice)
+                  ? await stripe.invoices.retrieve(invoice.id, {
+                      expand: [
+                        "discounts.source.coupon",
+                        "total_discount_amounts.discount.source.coupon"
+                      ]
+                    })
+                  : invoice;
+              // Unresolved coupon ids and operator membership comps are not
+              // promo dollars. The recorder also requires the checkout coupon
+              // id when that stamp is present.
+              if (promoDiscountCents(priced, null) > 0) {
+                await recordPaidInvoicePromotionDiscount({
+                  invoice: priced,
+                  subscription: stripeSub,
+                  businessId: existing?.business_id ?? null
+                });
+              }
+            }
+          } catch (err) {
+            logger.warn("promotion invoice discount not recorded (non-fatal)", {
+              eventId: event.id,
+              subscriptionId,
+              invoiceId: invoice.id,
+              error: err instanceof Error ? err.message : String(err)
+            });
           }
         }
         break;

@@ -482,9 +482,16 @@ export async function POST(request: Request) {
         ...(canadian ? { canadianMessagingFee: "1" } : {}),
         ...(mexican ? { mexicanMessagingFee: "1" } : {}),
         // The webhook files the redemption from this id; the code rides along
-        // so a Stripe session is legible without a join.
+        // so a Stripe session is legible without a join. The coupon id is how
+        // a later invoice tells this promo from an operator comp on the same
+        // subscription: admin edits mint a new coupon, and this sub keeps
+        // the one it checked out with.
         ...(promotion?.ok
-          ? { promotionId: promotion.promotion.id, promotionCode: promotion.promotion.code }
+          ? {
+              promotionId: promotion.promotion.id,
+              promotionCode: promotion.promotion.code,
+              promotionCouponId: promotion.promotion.stripe_coupon_id
+            }
           : {}),
         ...(customerProfileId ? { customerProfileId } : {}),
         ...packAddons.metadata,

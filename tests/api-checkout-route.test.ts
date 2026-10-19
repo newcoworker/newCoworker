@@ -969,6 +969,7 @@ describe("api/checkout route", () => {
         promotion: {
           id: "44444444-4444-4444-8444-444444444444",
           code: "SUMMER20",
+          stripe_coupon_id: "coupon_summer",
           stripe_promotion_code_id: "promo_stripe_1"
         } as never,
         discountCents: 47520,
@@ -987,7 +988,8 @@ describe("api/checkout route", () => {
       expect(call?.discountPromotionCodeId).toBe("promo_stripe_1");
       expect(call?.metadata).toMatchObject({
         promotionId: "44444444-4444-4444-8444-444444444444",
-        promotionCode: "SUMMER20"
+        promotionCode: "SUMMER20",
+        promotionCouponId: "coupon_summer"
       });
     });
 
