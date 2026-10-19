@@ -412,6 +412,7 @@ describe("analytics vps reads", () => {
    */
   function analyticsCentralDb(resultsByTable: Record<string, unknown> = {}) {
     const builder = (table: string) => {
+      const marks = { select: "", head: false, gte: "" };
       const chain: Record<string, unknown> = {};
       // `or` / `in` are here so a read that WRONGLY goes central still
       // resolves to an empty result set instead of crashing on a missing
@@ -431,7 +432,15 @@ describe("analytics vps reads", () => {
         "or",
         "in"
       ]) {
-        chain[m] = vi.fn(() => chain);
+        chain[m] = vi.fn((...args: unknown[]) => {
+          if (m === "select") {
+            marks.select = String(args[0] ?? "");
+            const opts = args[1] as { head?: boolean } | undefined;
+            marks.head = opts?.head === true;
+          }
+          if (m === "gte") marks.gte = String(args[0] ?? "");
+          return chain;
+        });
       }
       chain.maybeSingle = vi.fn(async () => ({
         data: (resultsByTable[table] as Record<string, unknown>) ?? null,
@@ -440,13 +449,44 @@ describe("analytics vps reads", () => {
       (chain as { then: unknown }).then = (
         onF: (v: unknown) => unknown,
         onR: (e: unknown) => unknown
-      ) =>
-        Promise.resolve(
-          resultsByTable[table] ?? { data: [], count: 1, error: null }
-        ).then(onF, onR);
+      ) => {
+        const scripted = resultsByTable[table] as
+          | { data?: unknown; count?: number; error?: unknown }
+          | undefined;
+        const rows = scripted && Array.isArray(scripted.data) ? scripted.data : null;
+        // Deals headlines are counts and sums, and the breakdown is a row
+        // scan. One scripted row list has to answer all six shapes.
+        let payload: unknown = scripted ?? { data: [], count: 1, error: null };
+        if (table === "deals" && rows) {
+          if (marks.head && marks.gte === "created_at") {
+            payload = { data: null, count: scripted?.count ?? 0, error: null };
+          } else if (marks.head) {
+            payload = { data: null, count: rows.length, error: null };
+          } else if (marks.select.includes(".sum()")) {
+            const sum = rows.reduce((total, row) => {
+              const cents = (row as { value_cents?: unknown }).value_cents;
+              return total + (typeof cents === "number" ? cents : 0);
+            }, 0);
+            payload = { data: [{ sum }], error: null };
+          } else {
+            payload = { data: rows, error: null };
+          }
+        }
+        return Promise.resolve(payload).then(onF, onR);
+      };
       return chain;
     };
-    return { from: vi.fn((t: string) => builder(t)) } as never;
+    const rpc = vi.fn(async (fn: string) => {
+      if (fn !== "deals_value_sums") return { data: [], error: null };
+      const scripted = resultsByTable.deals as { data?: unknown } | undefined;
+      const rows = scripted && Array.isArray(scripted.data) ? scripted.data : [];
+      const sum = rows.reduce((total, row) => {
+        const cents = (row as { value_cents?: unknown }).value_cents;
+        return total + (typeof cents === "number" ? cents : 0);
+      }, 0);
+      return { data: [{ won_value_cents: sum, open_value_cents: sum }], error: null };
+    });
+    return { from: vi.fn((t: string) => builder(t)), rpc } as never;
   }
 
   /** readMovedRows stub dispatching per moved table. */
@@ -1072,8 +1112,9 @@ describe("analytics vps reads", () => {
       vi.mocked(listTeamMembers).mockResolvedValue([
         { id: "m-dave", name: "Dave" }
       ] as never);
-      // All three `deals` reads share one scripted result (the stub keys by
-      // table): 2 created, one won deal worth $50, one open deal worth $50.
+      // Every deals read shares one scripted result (the stub keys by table).
+      // Created uses the scripted count (2). Won and open counts use the row
+      // length (1). Sums add value_cents ($50). The breakdown scans that row.
       const db = analyticsCentralDb({
         deals: { data: [{ contact_id: "c1", value_cents: 5000 }], count: 2, error: null }
       });
