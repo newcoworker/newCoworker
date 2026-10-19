@@ -190,7 +190,7 @@ export async function getDealsOverview(
   const windowDays = opts.windowDays ?? DEALS_ANALYTICS_WINDOW_DAYS;
   const since = analyticsWindowStart(now, windowDays).toISOString();
 
-  const [createdRes, wonCountRes, wonSumRes, openCountRes, openSumRes, wonScanRes, members] =
+  const [createdRes, wonCountRes, openCountRes, sumsRes, wonScanRes, members] =
     await Promise.all([
       db
         .from("deals")
@@ -205,20 +205,10 @@ export async function getDealsOverview(
         .gte("won_at", since),
       db
         .from("deals")
-        .select("value_cents.sum()")
-        .eq("business_id", businessId)
-        .eq("status", "won")
-        .gte("won_at", since),
-      db
-        .from("deals")
         .select("id", { count: "exact", head: true })
         .eq("business_id", businessId)
         .in("status", ["open", "under_contract"]),
-      db
-        .from("deals")
-        .select("value_cents.sum()")
-        .eq("business_id", businessId)
-        .in("status", ["open", "under_contract"]),
+      db.rpc("deals_value_sums", { p_business_id: businessId, p_since: since }),
       db
         .from("deals")
         .select("contact_id, value_cents")
@@ -233,11 +223,11 @@ export async function getDealsOverview(
     throw new Error(`getDealsOverview: created: ${createdRes.error.message}`);
   }
   if (wonCountRes.error) throw new Error(`getDealsOverview: won count: ${wonCountRes.error.message}`);
-  if (wonSumRes.error) throw new Error(`getDealsOverview: won sum: ${wonSumRes.error.message}`);
   if (openCountRes.error) throw new Error(`getDealsOverview: open count: ${openCountRes.error.message}`);
-  if (openSumRes.error) throw new Error(`getDealsOverview: open sum: ${openSumRes.error.message}`);
+  if (sumsRes.error) throw new Error(`getDealsOverview: sums: ${sumsRes.error.message}`);
   if (wonScanRes.error) throw new Error(`getDealsOverview: won: ${wonScanRes.error.message}`);
 
+  const sums = valueSums(sumsRes.data);
   const scanned = (wonScanRes.data as WonDealRow[] | null) ?? [];
   const clipped = scanned.length > DEALS_ANALYTICS_SCAN_LIMIT;
   const wonDeals = clipped ? scanned.slice(0, DEALS_ANALYTICS_SCAN_LIMIT) : scanned;
@@ -282,9 +272,9 @@ export async function getDealsOverview(
   return buildDealsOverview({
     createdCount: createdRes.count ?? 0,
     wonCount: wonCountRes.count ?? 0,
-    wonValueCents: aggregateCents(wonSumRes.data),
+    wonValueCents: sums.won,
     openCount: openCountRes.count ?? 0,
-    openValueCents: aggregateCents(openSumRes.data),
+    openValueCents: sums.open,
     wonDeals,
     openDeals: [],
     contacts,
@@ -294,15 +284,24 @@ export async function getDealsOverview(
   });
 }
 
-/** `value_cents.sum()` comes back as one row, and a bigint may be a string. */
-function aggregateCents(data: unknown): number {
-  const row = Array.isArray(data) ? data[0] : null;
-  if (!row || typeof row !== "object" || !("sum" in row)) return 0;
-  const sum = (row as { sum: unknown }).sum;
-  if (typeof sum === "number" && Number.isFinite(sum)) return sum;
-  if (typeof sum === "string" && sum.trim() !== "") {
-    const parsed = Number(sum);
+/** One headline field. A bigint may arrive as a string. */
+function centsField(row: object, key: string): number {
+  if (!(key in row)) return 0;
+  const value = (row as Record<string, unknown>)[key];
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim() !== "") {
+    const parsed = Number(value);
     if (Number.isFinite(parsed)) return parsed;
   }
   return 0;
+}
+
+/** `deals_value_sums` returns one row, or a one-element array. */
+function valueSums(data: unknown): { won: number; open: number } {
+  const row = Array.isArray(data) ? data[0] : data;
+  if (!row || typeof row !== "object") return { won: 0, open: 0 };
+  return {
+    won: centsField(row, "won_value_cents"),
+    open: centsField(row, "open_value_cents")
+  };
 }

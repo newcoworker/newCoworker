@@ -476,7 +476,17 @@ describe("analytics vps reads", () => {
       };
       return chain;
     };
-    return { from: vi.fn((t: string) => builder(t)) } as never;
+    const rpc = vi.fn(async (fn: string) => {
+      if (fn !== "deals_value_sums") return { data: [], error: null };
+      const scripted = resultsByTable.deals as { data?: unknown } | undefined;
+      const rows = scripted && Array.isArray(scripted.data) ? scripted.data : [];
+      const sum = rows.reduce((total, row) => {
+        const cents = (row as { value_cents?: unknown }).value_cents;
+        return total + (typeof cents === "number" ? cents : 0);
+      }, 0);
+      return { data: [{ won_value_cents: sum, open_value_cents: sum }], error: null };
+    });
+    return { from: vi.fn((t: string) => builder(t)), rpc } as never;
   }
 
   /** readMovedRows stub dispatching per moved table. */
