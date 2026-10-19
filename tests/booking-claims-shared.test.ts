@@ -63,7 +63,8 @@ describe("findLiveBookingClaimsFor", () => {
         dedupeClaimId: "dedupe-1",
         summary: null,
         startLocal: null,
-        attendeeName: "Pat Visitor"
+        attendeeName: "Pat Visitor",
+        promptedAt: null
       }
     ]);
     // The reader's exact predicate: unclaimed, unexpired, addressed to the
@@ -71,6 +72,17 @@ describe("findLiveBookingClaimsFor", () => {
     expect(calls.some((c) => c.method === "is" && c.args[0] === "claimed_at")).toBe(true);
     expect(calls.some((c) => c.method === "contains" && String(c.args[1]) === DAVE)).toBe(true);
     expect(calls.some((c) => c.method === "gt" && c.args[0] === "expires_at")).toBe(true);
+  });
+
+  it("keeps created_at as the invite prompt time", async () => {
+    const sent = "2026-10-19T12:00:00.000Z";
+    const out = await findLiveBookingClaimsFor(
+      makeDb([{ data: [offerRow({ created_at: sent })] }]).db,
+      BIZ,
+      DAVE,
+      "2026-01-05T00:00:00Z"
+    );
+    expect(out[0]?.promptedAt).toBe(sent);
   });
 
   it("answers [] on a read error, null data, or a throw", async () => {

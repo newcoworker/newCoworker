@@ -107,6 +107,18 @@ describe("parseRouting", () => {
     expect(bad.owner_direct_e164).toBeUndefined();
   });
 
+  it("keeps a warm-call marker and its lead label, and drops malformed ones", () => {
+    const good = parseRouting({ warm_call: true, warm_call_lead: "Pagt" });
+    expect(good.warm_call).toBe(true);
+    expect(good.warm_call_lead).toBe("Pagt");
+    expect(parseRouting({ warm_call: false }).warm_call).toBe(false);
+    const bad = parseRouting({ warm_call: "yes", warm_call_lead: 4 });
+    expect(bad.warm_call).toBeUndefined();
+    expect(bad.warm_call_lead).toBeUndefined();
+    expect(parseRouting({}).warm_call).toBeUndefined();
+    expect(parseRouting({}).warm_call_lead).toBeUndefined();
+  });
+
   it("keeps a well-typed solo_owner marker and drops malformed ones", () => {
     expect(parseRouting({ solo_owner: true }).solo_owner).toBe(true);
     expect(parseRouting({ solo_owner: false }).solo_owner).toBe(false);

@@ -27,6 +27,7 @@ import {
   type ApprovalGateOption
 } from "../../../supabase/functions/_shared/ai_flows/approval_options";
 import { withResumeMarkerVar } from "../../../supabase/functions/_shared/ai_flows/branching";
+import { approvalDecisionAck } from "../../../supabase/functions/_shared/ai_flows/reply_binding";
 import { logger } from "@/lib/logger";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
@@ -64,7 +65,7 @@ export function slackApprovalButtons(input: {
 }
 
 export type SlackApprovalOutcome =
-  | { applied: true; kind: "decision"; option: ApprovalGateOption }
+  | { applied: true; kind: "decision"; option: ApprovalGateOption; actionLabel?: string }
   | { applied: true; kind: "modify" }
   | { applied: false; reason: "already_handled" | "unknown_option" | "not_modifiable" };
 
@@ -110,7 +111,15 @@ export async function applySlackApprovalDecision(
     }
     throw err;
   }
-  return { applied: true, kind: "decision", option };
+  const rawLabel = (run.context as { approval?: { action_label?: unknown } } | null)?.approval
+    ?.action_label;
+  const actionLabel = typeof rawLabel === "string" && rawLabel.trim() ? rawLabel : "";
+  return {
+    applied: true,
+    kind: "decision",
+    option,
+    ...(actionLabel ? { actionLabel } : {})
+  };
 }
 
 /**
@@ -232,6 +241,9 @@ export function slackApprovalAck(outcome: SlackApprovalOutcome): string {
   }
   if (outcome.kind === "modify") {
     return "Got it, redoing that with your changes. I'll send the new draft over.";
+  }
+  if (outcome.actionLabel) {
+    return approvalDecisionAck(APPROVAL_OPTION_DECISIONS[outcome.option], outcome.actionLabel);
   }
   switch (outcome.option) {
     case "approve":

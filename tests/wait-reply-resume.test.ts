@@ -350,6 +350,86 @@ describe("resumeAwaitingReplyRun", () => {
     });
   });
 
+  it("does not resume a wait whose deadline passed, or one older than 24 hours with no deadline", async () => {
+    const nowMs = Date.parse("2026-10-19T18:00:00.000Z");
+    const expired = makeDb([
+      {
+        data: [parkedRun({ respond_by_at: "2026-10-19T17:00:00.000Z", updated_at: "2026-10-19T16:00:00.000Z" })],
+        error: null
+      }
+    ]);
+    expect(
+      await resumeAwaitingReplyRun(expired.db, BIZ, FROM, "1", { nowMs })
+    ).toEqual({ resumedIds: [], suppressCoworker: false });
+    expect(expired.calls.some((c) => c.name === "update")).toBe(false);
+
+    const stale = makeDb([
+      {
+        data: [parkedRun({ respond_by_at: null, updated_at: "2026-10-17T18:00:00.000Z" })],
+        error: null
+      }
+    ]);
+    expect(await resumeAwaitingReplyRun(stale.db, BIZ, FROM, "hi", { nowMs })).toEqual({
+      resumedIds: [],
+      suppressCoworker: false
+    });
+  });
+
+  it("does not resume a wait when a newer prompt was sent to this sender", async () => {
+    const nowMs = Date.parse("2026-10-19T18:00:00.000Z");
+    const { db, calls } = makeDb([
+      {
+        data: [
+          parkedRun({
+            respond_by_at: "2026-10-19T20:00:00.000Z",
+            updated_at: "2026-10-19T16:00:00.000Z",
+            context: {
+              vars: {},
+              waiting_reply: { from: FROM, prompted_at: "2026-10-19T16:00:00.000Z" }
+            }
+          })
+        ],
+        error: null
+      }
+    ]);
+    expect(
+      await resumeAwaitingReplyRun(db, BIZ, FROM, "1", {
+        nowMs,
+        latestPromptAtMs: Date.parse("2026-10-19T17:00:00.000Z")
+      })
+    ).toEqual({ resumedIds: [], suppressCoworker: false });
+    expect(calls.some((c) => c.name === "update")).toBe(false);
+  });
+
+  it("resumes an open wait and skips a closed one in the same batch", async () => {
+    const nowMs = Date.parse("2026-10-19T18:00:00.000Z");
+    const openId = "00000000-0000-0000-0000-0000000000cc";
+    const { db, calls } = makeDb([
+      {
+        data: [
+          parkedRun({
+            respond_by_at: "2026-10-19T12:00:00.000Z",
+            context: { waiting_reply: "not-an-object" }
+          }),
+          parkedRun({
+            id: openId,
+            respond_by_at: "2026-10-19T20:00:00.000Z",
+            updated_at: "2026-10-19T16:00:00.000Z"
+          })
+        ],
+        error: null
+      },
+      { data: [{ id: openId }], error: null },
+      { error: null },
+      { data: [{ id: FLOW_ID, definition: {} }], error: null }
+    ]);
+    expect(
+      await resumeAwaitingReplyRun(db, BIZ, FROM, "still here", { nowMs, latestPromptAtMs: null })
+    ).toEqual({ resumedIds: [openId], suppressCoworker: false });
+    const updates = calls.filter((c) => c.name === "update");
+    expect(updates).toHaveLength(1);
+  });
+
   it("a null flow-lookup payload is treated as no rows", async () => {
     const { db } = makeDb([
       { data: [parkedRun()], error: null },
