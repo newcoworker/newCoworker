@@ -9,6 +9,7 @@ import { describe, expect, it, vi } from "vitest";
 import { matchLateClaimReply } from "../supabase/functions/_shared/ai_flows/late_claim";
 import {
   APPROVAL_SMS_TTL_MS,
+  ambiguousOffersYieldToApproval,
   approvalActionLabel,
   approvalDecisionAck,
   approvalParkStamps,
@@ -560,6 +561,67 @@ describe("claim yield versus an approval prompt", () => {
         missingOfferClockYields: false
       })
     ).toBe(false);
+  });
+});
+
+describe("ambiguous offers versus an approval prompt", () => {
+  it("yields only when every known offer text is older than or equal to the approval", () => {
+    expect(
+      ambiguousOffersYieldToApproval({
+        offerPromptAtMs: [NOW],
+        unknownOfferClock: true,
+        approvalPromptAtMs: NOW + 1
+      })
+    ).toBe(false);
+    expect(
+      ambiguousOffersYieldToApproval({
+        offerPromptAtMs: [NOW - 1],
+        unknownOfferClock: false,
+        approvalPromptAtMs: null
+      })
+    ).toBe(false);
+    expect(
+      ambiguousOffersYieldToApproval({
+        offerPromptAtMs: [null, null],
+        unknownOfferClock: false,
+        approvalPromptAtMs: NOW
+      })
+    ).toBe(true);
+    expect(
+      ambiguousOffersYieldToApproval({
+        offerPromptAtMs: [NOW - 50, null, NOW - 10],
+        unknownOfferClock: false,
+        approvalPromptAtMs: NOW
+      })
+    ).toBe(true);
+    expect(
+      ambiguousOffersYieldToApproval({
+        offerPromptAtMs: [NOW - 50, NOW],
+        unknownOfferClock: false,
+        approvalPromptAtMs: NOW
+      })
+    ).toBe(true);
+    expect(
+      ambiguousOffersYieldToApproval({
+        offerPromptAtMs: [NOW, NOW - 10],
+        unknownOfferClock: false,
+        approvalPromptAtMs: NOW
+      })
+    ).toBe(true);
+    expect(
+      ambiguousOffersYieldToApproval({
+        offerPromptAtMs: [NOW - 50, NOW + 1],
+        unknownOfferClock: false,
+        approvalPromptAtMs: NOW
+      })
+    ).toBe(false);
+    expect(
+      ambiguousOffersYieldToApproval({
+        offerPromptAtMs: [],
+        unknownOfferClock: false,
+        approvalPromptAtMs: NOW
+      })
+    ).toBe(true);
   });
 });
 

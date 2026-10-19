@@ -82,6 +82,7 @@ function resolve(
     timeframe?: string;
     /** Alerts, bookings, or a live claim path for a different lead are still open. */
     otherPendingSurfaces?: boolean;
+    otherSurfacePromptAtMs?: readonly (number | null)[];
   } = {}
 ) {
   return matchLateClaimReply({
@@ -91,7 +92,8 @@ function resolve(
     timeframe: opts.timeframe ?? "",
     nowMs: NOW,
     windowMs: DAY_MS,
-    ...(opts.otherPendingSurfaces ? { otherPendingSurfaces: true } : {})
+    ...(opts.otherPendingSurfaces ? { otherPendingSurfaces: true } : {}),
+    ...(opts.otherSurfacePromptAtMs ? { otherSurfacePromptAtMs: opts.otherSurfacePromptAtMs } : {})
   });
 }
 
@@ -499,6 +501,7 @@ describe("matchLateClaimReply, a NAMED claim after the offer lapsed", () => {
     expect(r.outcome).toBe("ambiguous");
     if (r.outcome !== "ambiguous") return;
     expect(r.labels).toEqual(["Daniel Villanueva", "Daniela Reyes"]);
+    expect(r.unknownOfferClock).toBeUndefined();
   });
 
   it("disambiguates two same-named leads by phone rather than repeating itself", () => {
@@ -1035,6 +1038,51 @@ describe("matchLateClaimReply, offer-end clock and hard close (Amy)", () => {
     expect(r.outcome).toBe("ambiguous");
     if (r.outcome !== "ambiguous") return;
     expect(r.labels).toEqual(["Abbey Villamil", "Summer Lolling"]);
+    expect(r.unknownOfferClock).toBe(false);
+    expect(r.offerPromptAtMs).toEqual([null, null]);
+  });
+
+  it("records each grace lead's offer text so an older pair can yield to a newer approval", () => {
+    const abbey = row({
+      status: "awaiting_agent",
+      current_step: 5,
+      routing: {
+        offered_log: [JASON],
+        tried: [JASON],
+        step_index: 5,
+        offer_ended_at_ms: NOW - 5 * 60 * 1000,
+        last_offer_sms_at_ms: NOW - 30 * 60 * 1000
+      },
+      vars: { lead_name: "Abbey Villamil", lead_phone: "+14805550303" }
+    });
+    const summer = row({
+      status: "done",
+      current_step: 5,
+      routing: {
+        offered_log: [JASON],
+        tried: [JASON],
+        step_index: 5,
+        offer_ended_at_ms: NOW - 40 * 60 * 1000,
+        last_offer_sms_at_ms: NOW - 50 * 60 * 1000
+      },
+      vars: { lead_name: "Summer Lolling", lead_phone: "+14805550101" }
+    });
+    const r = resolve([summer, abbey]);
+    expect(r.outcome).toBe("ambiguous");
+    if (r.outcome !== "ambiguous") return;
+    expect(r.unknownOfferClock).toBe(false);
+    expect(r.offerPromptAtMs).toEqual([NOW - 50 * 60 * 1000, NOW - 30 * 60 * 1000]);
+  });
+
+  it("keeps a timed pending surface on the ambiguous reply, and an untimed one unknown", () => {
+    const summer = grace({ name: "Summer Lolling", phone: "+14805550101" }, NOW - 20 * 60 * 1000);
+    const timed = resolve([summer], { otherSurfacePromptAtMs: [NOW - 1000, null] });
+    expect(timed.outcome).toBe("ambiguous");
+    if (timed.outcome !== "ambiguous") return;
+    expect(timed.unknownOfferClock).toBe(true);
+    expect(timed.offerPromptAtMs).toEqual([null, NOW - 1000]);
+    const open = resolve([summer], { otherSurfacePromptAtMs: [] });
+    expect(open.outcome).toBe("match");
   });
 
   it("does not auto-claim the only grace late lead when another claim surface is pending", () => {
@@ -1043,6 +1091,7 @@ describe("matchLateClaimReply, offer-end clock and hard close (Amy)", () => {
     expect(r.outcome).toBe("ambiguous");
     if (r.outcome !== "ambiguous") return;
     expect(r.labels).toEqual(["Summer Lolling"]);
+    expect(r.unknownOfferClock).toBe(true);
   });
 
   it("still late-claims a named grace lead when another surface is pending", () => {
@@ -1513,15 +1562,33 @@ describe("matchInboundLateClaim, other pending surfaces", () => {
     expect(r.outcome).toBe("ambiguous");
     if (r.outcome !== "ambiguous") return;
     expect(r.labels).toEqual(["Summer Lolling"]);
+    expect(r.unknownOfferClock).toBe(true);
   });
 
-  it("does not auto-claim when a booking invite is still pending", async () => {
+  it("times an alert from created_at when one grace lead is also open", async () => {
+    const sent = new Date(NOW - 60 * 60 * 1000).toISOString();
     const { resolved } = inbound(
       [graceLead()],
-      [quiet[0], { data: [bookingRow] }, quiet[2], quiet[3]]
+      [{ data: [{ ...alertRow, created_at: sent }] }, ...quiet.slice(1)]
     );
     const r = await resolved;
     expect(r.outcome).toBe("ambiguous");
+    if (r.outcome !== "ambiguous") return;
+    expect(r.unknownOfferClock).toBe(false);
+    expect(r.offerPromptAtMs).toContain(NOW - 60 * 60 * 1000);
+  });
+
+  it("does not auto-claim when a booking invite is still pending", async () => {
+    const sent = new Date(NOW - 10 * 60 * 1000).toISOString();
+    const { resolved } = inbound(
+      [graceLead()],
+      [quiet[0], { data: [{ ...bookingRow, created_at: sent }] }, quiet[2], quiet[3]]
+    );
+    const r = await resolved;
+    expect(r.outcome).toBe("ambiguous");
+    if (r.outcome !== "ambiguous") return;
+    expect(r.unknownOfferClock).toBe(false);
+    expect(r.offerPromptAtMs).toContain(NOW - 10 * 60 * 1000);
   });
 
   it("does not treat the grace run itself as another live offer", async () => {
@@ -1539,10 +1606,27 @@ describe("matchInboundLateClaim, other pending surfaces", () => {
   it("does not auto-claim when a live offer sits outside the candidate scan", async () => {
     const { resolved } = inbound(
       [graceLead()],
-      [quiet[0], quiet[1], { data: [] }, { data: [{ id: "live-outside-scan" }] }]
+      [
+        quiet[0],
+        quiet[1],
+        { data: [{ id: "" }, { id: 4 }, { context: "nope" }] },
+        {
+          data: [
+            { id: "live-outside-scan" },
+            { id: "bad-context", context: "nope" },
+            {
+              id: "timed-outside",
+              context: { routing: { last_offer_sms_at_ms: NOW - 15 * 60 * 1000 } }
+            }
+          ]
+        }
+      ]
     );
     const r = await resolved;
     expect(r.outcome).toBe("ambiguous");
+    if (r.outcome !== "ambiguous") return;
+    expect(r.unknownOfferClock).toBe(true);
+    expect(r.offerPromptAtMs).toContain(NOW - 15 * 60 * 1000);
   });
 
   it("fails closed when the alert lookup errors or throws", async () => {

@@ -176,8 +176,8 @@ describe("findLiveUnownedAlertsFor", () => {
     ]);
     const out = await findLiveUnownedAlertsFor(db, BIZ, DAVE, NOW_ISO);
     expect(out).toEqual([
-      { alertId: "a2", leadE164: LEAD, leadLabel: "Richard" },
-      { alertId: "a1", leadE164: "+15550000000", leadLabel: null }
+      { alertId: "a2", leadE164: LEAD, leadLabel: "Richard", promptedAt: null },
+      { alertId: "a1", leadE164: "+15550000000", leadLabel: null, promptedAt: null }
     ]);
   });
 
@@ -191,8 +191,8 @@ describe("findLiveUnownedAlertsFor", () => {
       }
     ]);
     expect(await findLiveUnownedAlertsFor(db, BIZ, DAVE, NOW_ISO)).toEqual([
-      { alertId: "junk", leadE164: "73339", leadLabel: "shortcode" },
-      { alertId: "also", leadE164: "not-a-phone", leadLabel: "x" }
+      { alertId: "junk", leadE164: "73339", leadLabel: "shortcode", promptedAt: null },
+      { alertId: "also", leadE164: "not-a-phone", leadLabel: "x", promptedAt: null }
     ]);
   });
 
@@ -206,7 +206,7 @@ describe("findLiveUnownedAlertsFor", () => {
       }
     ]);
     expect(await findLiveUnownedAlertsFor(db, BIZ, DAVE, NOW_ISO)).toEqual([
-      { alertId: "e164", leadE164: "+14803813509", leadLabel: "Christopher Ackermann" }
+      { alertId: "e164", leadE164: "+14803813509", leadLabel: "Christopher Ackermann", promptedAt: null }
     ]);
   });
 
@@ -221,8 +221,18 @@ describe("findLiveUnownedAlertsFor", () => {
       }
     ]);
     expect(await findLiveUnownedAlertsFor(db, BIZ, DAVE, NOW_ISO)).toEqual([
-      { alertId: "new", leadE164: LEAD, leadLabel: "Christopher Ackermann" },
-      { alertId: "other", leadE164: "+16025703299", leadLabel: "Jeffrey Cutler" }
+      { alertId: "new", leadE164: LEAD, leadLabel: "Christopher Ackermann", promptedAt: null },
+      { alertId: "other", leadE164: "+16025703299", leadLabel: "Jeffrey Cutler", promptedAt: null }
+    ]);
+  });
+
+  it("keeps created_at as the alert prompt time", async () => {
+    const sent = "2026-10-19T12:00:00.000Z";
+    const { db } = makeDb([
+      { data: [{ id: "a1", lead_e164: LEAD, lead_label: "Eli", created_at: sent }] }
+    ]);
+    expect(await findLiveUnownedAlertsFor(db, BIZ, DAVE, NOW_ISO)).toEqual([
+      { alertId: "a1", leadE164: LEAD, leadLabel: "Eli", promptedAt: sent }
     ]);
   });
 

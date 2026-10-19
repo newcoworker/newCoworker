@@ -346,7 +346,13 @@ prompt (`last_offer_sms_at_ms`, or `updated_at` for a mine re-ack or an
 owner-direct ack). An equal or older offer yields, and so does a late,
 mine, or owner-direct match with no clock. A live countdown with no
 offer-SMS stamp does not yield. A named "1, <lead>" does not yield. A
-lookup failure does not invent a yield and does not approve.
+lookup failure does not invent a yield and does not approve. A bare "1"
+that matches two grace leads, or one grace lead plus an alert, a
+booking invite, or another live offer, asks which lead only when one of
+those offer texts is newer than the approval or a pending surface has no
+readable clock. When every one of them is older or equal, the digit
+approves instead of asking. A named "1, <lead>" that fits two leads still
+asks.
 
 **Warm calls use the team claim path.** `warmCallOfferRouting` parks like
 a team offer (`offered`, `first_to_claim: false`, `warm_call: true`) and

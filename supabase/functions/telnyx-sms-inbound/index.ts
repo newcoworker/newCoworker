@@ -147,12 +147,14 @@ import {
   approvalModifyForReply
 } from "../_shared/ai_flows/approval_options.ts";
 import {
+  ambiguousOffersYieldToApproval,
   approvalDecisionAck,
   approvalPromptAtMs,
   claimYieldsToNewerApproval,
   lookupLatestReplyPromptAtMs,
   offerReplyPromptAtMs,
   pickApprovalSmsRun,
+  timeOf,
   warmCallClaimAck
 } from "../_shared/ai_flows/reply_binding.ts";
 import type {
@@ -1775,7 +1777,21 @@ async function tryLateClaim(args: LateClaimArgs): Promise<Response | null> {
   // The typed name fits two of the sender's lapsed leads. Ask rather than
   // guess, exactly as the live path does: handing the wrong lead to the wrong
   // agent is the failure this whole mechanism exists to prevent.
+  // A bare "1" yields when every one of those offer texts is older than or
+  // equal to the eligible approval. A named claim does not carry the clock
+  // fields, so it still asks.
   if (resolved.outcome === "ambiguous") {
+    if (
+      typeof args.yieldToPromptAtMs === "number" &&
+      typeof resolved.unknownOfferClock === "boolean" &&
+      ambiguousOffersYieldToApproval({
+        offerPromptAtMs: resolved.offerPromptAtMs ?? [],
+        unknownOfferClock: resolved.unknownOfferClock,
+        approvalPromptAtMs: args.yieldToPromptAtMs
+      })
+    ) {
+      return null;
+    }
     return await consumeAmbiguousOfferReply({
       supabase,
       businessId,
@@ -3869,95 +3885,10 @@ serve(async (req: Request) => {
           ? await findLiveBookingClaimsFor(supabase, businessId, from, new Date().toISOString())
           : [];
 
-        // A lone "1" while several leads are pending does not say WHICH lead.
-        // It used to take whichever run was touched most recently, which is
-        // not even reliably the newest offer, and nothing was texted back, so
-        // the wrong lead could be claimed silently. Ask instead. A pass is
-        // exempt: "2" retires the sender from an offer rather than assigning
-        // anyone, so picking the newest cannot mis-assign a lead.
-        //
-        // Offers and alerts are counted TOGETHER, because from the phone they
-        // are indistinguishable: two texts, both about a lead, both answered
-        // with "1".
-        if (bareClaim && (offer || alertCandidates.length > 0 || bookingCandidates.length > 0)) {
-          const liveOffers = offer ? await findLiveOfferRunsFor(supabase, businessId, from) : [];
-          // Offers, alerts, and bookings are counted TOGETHER, then collapsed
-          // to one row per lead. Stacked alerts about the same phone used to
-          // make a lone "1" ask "Christopher or Christopher".
-          const uniqueLeads = collapseOfferCandidates([
-            ...liveOffers.map((o) => o.candidate),
-            ...alertCandidates.map((a) => ({
-              runId: `${ALERT_CANDIDATE_PREFIX}${a.alertId}`,
-              leadLabel: a.leadLabel ?? "",
-              leadPhone: a.leadE164
-            })),
-            ...bookingCandidates.map((b) => ({
-              runId: `${BOOKING_CANDIDATE_PREFIX}${b.offerId}`,
-              leadLabel: bookingClaimLabel(b),
-              leadPhone: ""
-            }))
-          ]);
-          if (uniqueLeads.length > 1) {
-            return await consumeAmbiguousOfferReply({
-              supabase,
-              businessId,
-              from,
-              ackTo: to,
-              eventId,
-              envelope,
-              telnyxApiKey,
-              messagingProfileId,
-              smsFromE164,
-              text: bareDigitAmbiguityText(askBackLabels(uniqueLeads))
-            });
-          }
-          const onlyLead = uniqueLeads[0];
-          // Exactly one candidate and it is an alert: no run to resume, so
-          // claim the alert here. An offer falls through to the paths below.
-          if (onlyLead?.runId.startsWith(ALERT_CANDIDATE_PREFIX)) {
-            const picked = alertCandidates.find(
-              (a) => `${ALERT_CANDIDATE_PREFIX}${a.alertId}` === onlyLead.runId
-            );
-            if (picked) {
-              return await consumeAlertClaim({
-                supabase,
-                businessId,
-                from,
-                ackTo: to,
-                eventId,
-                envelope,
-                telnyxApiKey,
-                messagingProfileId,
-                smsFromE164,
-                candidate: picked
-              });
-            }
-          }
-          // Exactly one candidate and it is a booking invite: same shape.
-          if (onlyLead?.runId.startsWith(BOOKING_CANDIDATE_PREFIX)) {
-            const picked = bookingCandidates.find(
-              (b) => `${BOOKING_CANDIDATE_PREFIX}${b.offerId}` === onlyLead.runId
-            );
-            if (picked) {
-              return await consumeBookingClaim({
-                supabase,
-                businessId,
-                from,
-                ackTo: to,
-                eventId,
-                envelope,
-                telnyxApiKey,
-                messagingProfileId,
-                smsFromE164,
-                candidate: picked
-              });
-            }
-          }
-        }
         // The owner's eligible SMS approval, resolved before a bare "1"
-        // claims a lead. Loaded once: the decision below reuses the row.
-        // A lookup failure stores null, so the claim is not suppressed and
-        // the gate is not approved.
+        // claims a lead or asks which lead. Loaded once: the decision
+        // below reuses the row. A lookup failure stores null, so the claim
+        // is not suppressed and the gate is not approved.
         type PendingApproval = {
           id: string;
           context: Record<string, unknown> | null;
@@ -3994,6 +3925,111 @@ serve(async (req: Request) => {
         };
         const approvalForClaim = bareClaim ? await loadPendingApproval() : null;
         const approvalPromptMs = approvalForClaim ? approvalPromptAtMs(approvalForClaim) : null;
+
+        // A lone "1" while several leads are pending does not say WHICH lead.
+        // It used to take whichever run was touched most recently, which is
+        // not even reliably the newest offer, and nothing was texted back, so
+        // the wrong lead could be claimed silently. Ask instead. A pass is
+        // exempt: "2" retires the sender from an offer rather than assigning
+        // anyone, so picking the newest cannot mis-assign a lead.
+        //
+        // Offers and alerts are counted TOGETHER, because from the phone they
+        // are indistinguishable: two texts, both about a lead, both answered
+        // with "1".
+        if (bareClaim && (offer || alertCandidates.length > 0 || bookingCandidates.length > 0)) {
+          const liveOffers = offer ? await findLiveOfferRunsFor(supabase, businessId, from) : [];
+          // Offers, alerts, and bookings are counted TOGETHER, then collapsed
+          // to one row per lead. Stacked alerts about the same phone used to
+          // make a lone "1" ask "Christopher or Christopher".
+          const uniqueLeads = collapseOfferCandidates([
+            ...liveOffers.map((o) => o.candidate),
+            ...alertCandidates.map((a) => ({
+              runId: `${ALERT_CANDIDATE_PREFIX}${a.alertId}`,
+              leadLabel: a.leadLabel ?? "",
+              leadPhone: a.leadE164
+            })),
+            ...bookingCandidates.map((b) => ({
+              runId: `${BOOKING_CANDIDATE_PREFIX}${b.offerId}`,
+              leadLabel: bookingClaimLabel(b),
+              leadPhone: ""
+            }))
+          ]);
+          const surfaceClocks: Array<number | null> = [
+            ...liveOffers.map((live) =>
+              offerReplyPromptAtMs({
+                lastOfferSmsAtMs: parseRouting(live.run.context?.routing).last_offer_sms_at_ms,
+                updatedAt: null,
+                kind: "live"
+              })
+            ),
+            ...alertCandidates.map((alert) => timeOf(alert.promptedAt)),
+            ...bookingCandidates.map((booking) => timeOf(booking.promptedAt))
+          ];
+          // Every pending surface is older than the approval, so this "1"
+          // answers the approval. A missing send time keeps the ask or the
+          // claim: that surface may be the newer prompt.
+          const surfacesYield = ambiguousOffersYieldToApproval({
+            offerPromptAtMs: surfaceClocks,
+            unknownOfferClock: surfaceClocks.some((at) => at == null),
+            approvalPromptAtMs: approvalPromptMs
+          });
+          if (uniqueLeads.length > 1 && !surfacesYield) {
+            return await consumeAmbiguousOfferReply({
+              supabase,
+              businessId,
+              from,
+              ackTo: to,
+              eventId,
+              envelope,
+              telnyxApiKey,
+              messagingProfileId,
+              smsFromE164,
+              text: bareDigitAmbiguityText(askBackLabels(uniqueLeads))
+            });
+          }
+          const onlyLead = uniqueLeads[0];
+          // Exactly one candidate and it is an alert: no run to resume, so
+          // claim the alert here. An offer falls through to the paths below.
+          if (!surfacesYield && onlyLead?.runId.startsWith(ALERT_CANDIDATE_PREFIX)) {
+            const picked = alertCandidates.find(
+              (a) => `${ALERT_CANDIDATE_PREFIX}${a.alertId}` === onlyLead.runId
+            );
+            if (picked) {
+              return await consumeAlertClaim({
+                supabase,
+                businessId,
+                from,
+                ackTo: to,
+                eventId,
+                envelope,
+                telnyxApiKey,
+                messagingProfileId,
+                smsFromE164,
+                candidate: picked
+              });
+            }
+          }
+          // Exactly one candidate and it is a booking invite: same shape.
+          if (!surfacesYield && onlyLead?.runId.startsWith(BOOKING_CANDIDATE_PREFIX)) {
+            const picked = bookingCandidates.find(
+              (b) => `${BOOKING_CANDIDATE_PREFIX}${b.offerId}` === onlyLead.runId
+            );
+            if (picked) {
+              return await consumeBookingClaim({
+                supabase,
+                businessId,
+                from,
+                ackTo: to,
+                eventId,
+                envelope,
+                telnyxApiKey,
+                messagingProfileId,
+                smsFromE164,
+                candidate: picked
+              });
+            }
+          }
+        }
         // A live countdown yields only when its offer text is present and
         // not strictly newer than the approval. A missing stamp does not
         // drop the claim. A pass ("2") never yields.

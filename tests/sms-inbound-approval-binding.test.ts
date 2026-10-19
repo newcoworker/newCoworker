@@ -23,6 +23,12 @@ describe("bare digit binds to the lead offer before an approval", () => {
     expect(digitBlock).toContain("yieldToPromptAtMs");
     expect(digitBlock).toContain("claimYieldsToNewerApproval");
     expect(digitBlock).toContain("missingOfferClockYields: false");
+    expect(digitBlock).toContain("ambiguousOffersYieldToApproval");
+    const amb = webhook.indexOf('if (resolved.outcome === "ambiguous")');
+    const yieldCall = webhook.indexOf("ambiguousOffersYieldToApproval(", amb);
+    const consume = webhook.indexOf("consumeAmbiguousOfferReply(", amb);
+    expect(yieldCall).toBeGreaterThan(amb);
+    expect(consume).toBeGreaterThan(yieldCall);
   });
 
   it("does not yield a named comma claim", () => {

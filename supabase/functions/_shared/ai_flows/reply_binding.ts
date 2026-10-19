@@ -219,6 +219,32 @@ export function claimYieldsToNewerApproval(args: {
   return args.offerPromptAtMs <= args.approvalPromptAtMs;
 }
 
+/**
+ * A bare "1" that could mean more than one lead should step aside for an
+ * approval. Yields only when every known offer text is not strictly newer
+ * than the approval. A null clock in the list is a lapsed lead with no
+ * stamp and does not block the yield. unknownOfferClock means a pending
+ * alert, booking, or live offer could not be timed, or a read failed:
+ * the ask stays, because that surface may be the newer prompt.
+ */
+export function ambiguousOffersYieldToApproval(args: {
+  offerPromptAtMs: readonly (number | null)[];
+  unknownOfferClock: boolean;
+  approvalPromptAtMs: number | null;
+}): boolean {
+  if (args.unknownOfferClock) return false;
+  let newest: number | null = null;
+  for (const at of args.offerPromptAtMs) {
+    if (at == null) continue;
+    if (newest == null || at > newest) newest = at;
+  }
+  return claimYieldsToNewerApproval({
+    offerPromptAtMs: newest,
+    approvalPromptAtMs: args.approvalPromptAtMs,
+    missingOfferClockYields: true
+  });
+}
+
 export type ReplyPromptRun = {
   status?: string;
   updated_at?: string | null;

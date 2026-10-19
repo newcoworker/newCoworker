@@ -33,6 +33,7 @@ import { looksLikeTimeframe } from "./claim_timeframe.ts";
 import { OWNER_DIRECT_ACK_WINDOW_MS } from "./owner_direct.ts";
 import { lookupLiveUnownedAlertsFor } from "../unowned_lead_alerts.ts";
 import { lookupLiveBookingClaimsFor } from "../booking_claims.ts";
+import { offerReplyPromptAtMs, timeOf } from "./reply_binding.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyClient = any;
@@ -104,7 +105,22 @@ export type LateClaimResolution =
        */
       ackLabel?: string;
     }
-  | { outcome: "ambiguous"; labels: string[] }
+  | {
+      outcome: "ambiguous";
+      labels: string[];
+      /**
+       * Bare-digit ambiguity only. Offer-text times of the leads and
+       * surfaces that made the "1" ambiguous. A null entry is a lapsed
+       * lead with no send stamp. Named ambiguity omits these fields.
+       */
+      offerPromptAtMs?: (number | null)[];
+      /**
+       * True when an alert, booking, or outside live offer could not be
+       * timed, or that read failed. The caller must not yield to an
+       * approval in that case. Omitted for a named ambiguity.
+       */
+      unknownOfferClock?: boolean;
+    }
   /**
    * The sender named a lead that is not among the ones they can claim, and
    * the text does not read as an ETA either. Distinct from "none" because
@@ -450,8 +466,15 @@ export function matchLateClaimReply(args: {
    * the live-offer query returns it too, and it is the same lead.
    */
   otherPendingSurfaces?: boolean;
+  /**
+   * Send times of alerts, bookings, or live offers outside this scan.
+   * A null entry has no readable clock. Omit the array and set
+   * otherPendingSurfaces when the other surface is pending but untimed.
+   */
+  otherSurfacePromptAtMs?: readonly (number | null)[];
 }): LateClaimResolution {
   const { candidates, from, digit, timeframe, nowMs, windowMs, otherPendingSurfaces } = args;
+  const surfaceClocks = args.otherSurfacePromptAtMs;
   const typed = timeframe.trim();
 
   if (typed) {
@@ -514,8 +537,21 @@ export function matchLateClaimReply(args: {
   const ranked = rankMatches({ candidates, from, digit, timeframe, nowMs, windowMs });
   // A bare "1" with only late leads does not say which one. Ask, unless
   // there is exactly one grace lead and no other claim surface is pending.
-  if (!typed && ranked.winner?.kind === "late" && (ranked.lateLabels.length > 1 || otherPendingSurfaces)) {
-    return { outcome: "ambiguous", labels: ranked.lateLabels };
+  const surfacesPending =
+    otherPendingSurfaces === true || (surfaceClocks != null && surfaceClocks.length > 0);
+  if (!typed && ranked.winner?.kind === "late" && (ranked.lateLabels.length > 1 || surfacesPending)) {
+    const untimedSurface =
+      (otherPendingSurfaces === true && surfaceClocks == null) ||
+      (surfaceClocks ?? []).some((at) => at == null);
+    return {
+      outcome: "ambiguous",
+      labels: ranked.lateLabels,
+      offerPromptAtMs: [
+        ...ranked.lateOfferPromptAtMs,
+        ...(surfaceClocks ?? []).filter((at): at is number => typeof at === "number")
+      ],
+      unknownOfferClock: untimedSurface
+    };
   }
   return ranked.winner ? { outcome: "match", match: ranked.winner } : { outcome: "none" };
 }
@@ -526,15 +562,33 @@ export function matchLateClaimReply(args: {
  * `awaiting_agent` with `offered` set. Only an id the scan did not see is
  * another surface.
  */
+type LiveOfferPrompt = { id: string; promptAtMs: number | null };
+
+function liveOfferPrompt(row: { id?: unknown; context?: unknown }): LiveOfferPrompt | null {
+  if (typeof row?.id !== "string" || row.id.length === 0) return null;
+  const context =
+    row.context && typeof row.context === "object" && !Array.isArray(row.context)
+      ? (row.context as Record<string, unknown>)
+      : null;
+  return {
+    id: row.id,
+    promptAtMs: offerReplyPromptAtMs({
+      lastOfferSmsAtMs: routingOfContext(context)?.last_offer_sms_at_ms,
+      updatedAt: null,
+      kind: "live"
+    })
+  };
+}
+
 async function lookupSenderLiveOfferIds(
   supabase: AnyClient,
   businessId: string,
   from: string
-): Promise<{ ok: true; ids: string[] } | { ok: false }> {
+): Promise<{ ok: true; rows: LiveOfferPrompt[] } | { ok: false }> {
   const base = () =>
     supabase
       .from("ai_flow_runs")
-      .select("id")
+      .select("id, context")
       .eq("business_id", businessId)
       .in("status", ["awaiting_agent", "queued"])
       .order("updated_at", { ascending: false })
@@ -554,12 +608,16 @@ async function lookupSenderLiveOfferIds(
       console.error("late-claim live offer lookup", broadcast.error);
       return { ok: false };
     }
-    const ids = new Set<string>();
-    const rows = [...(single.data ?? []), ...(broadcast.data ?? [])] as Array<{ id?: unknown }>;
+    const byId = new Map<string, LiveOfferPrompt>();
+    const rows = [...(single.data ?? []), ...(broadcast.data ?? [])] as Array<{
+      id?: unknown;
+      context?: unknown;
+    }>;
     for (const row of rows) {
-      if (typeof row?.id === "string" && row.id.length > 0) ids.add(row.id);
+      const parsed = liveOfferPrompt(row);
+      if (parsed && !byId.has(parsed.id)) byId.set(parsed.id, parsed);
     }
-    return { ok: true, ids: [...ids] };
+    return { ok: true, rows: [...byId.values()] };
   } catch (e) {
     console.error("late-claim live offer lookup threw", e);
     return { ok: false };
@@ -614,8 +672,21 @@ export async function matchInboundLateClaim(args: {
   const live = await lookupSenderLiveOfferIds(args.supabase, args.businessId, args.from);
   if (!live.ok) return decide(true);
   const seen = new Set(args.candidates.map((c) => c.id));
-  const outsideScan = live.ids.some((id) => !seen.has(id));
-  return decide(alerts.alerts.length > 0 || bookings.claims.length > 0 || outsideScan);
+  const surfacePrompts: (number | null)[] = [];
+  for (const alert of alerts.alerts) surfacePrompts.push(timeOf(alert.promptedAt));
+  for (const booking of bookings.claims) surfacePrompts.push(timeOf(booking.promptedAt));
+  for (const row of live.rows) {
+    if (!seen.has(row.id)) surfacePrompts.push(row.promptAtMs);
+  }
+  return matchLateClaimReply({
+    candidates: args.candidates,
+    from: args.from,
+    digit: args.digit,
+    timeframe: args.timeframe,
+    nowMs: args.nowMs,
+    windowMs: args.windowMs,
+    otherSurfacePromptAtMs: surfacePrompts
+  });
 }
 
 /**
@@ -631,7 +702,7 @@ function rankMatches(args: {
   timeframe: string;
   nowMs: number;
   windowMs: number;
-}): { winner: LateClaimMatch | null; lateLabels: string[] } {
+}): { winner: LateClaimMatch | null; lateLabels: string[]; lateOfferPromptAtMs: (number | null)[] } {
   const { candidates, from, digit, timeframe, nowMs, windowMs } = args;
   // Computed for every row, including ones with no routing, so the clock
   // helper stays total. Ineligible rows simply never win a bucket.
@@ -643,6 +714,7 @@ function rankMatches(args: {
   let yank: { m: LateClaimMatch; at: number } | null = null;
   let mine: { m: LateClaimMatch; at: number } | null = null;
   const lates: LateClaimMatch[] = [];
+  const lateOfferPromptAtMs: (number | null)[] = [];
 
   const keep = (
     current: { m: LateClaimMatch; at: number } | null,
@@ -663,6 +735,13 @@ function rankMatches(args: {
     if (m.kind === "mine") mine = keep(mine, m, at);
     else if (m.kind === "late") {
       lates.push(m);
+      lateOfferPromptAtMs.push(
+        offerReplyPromptAtMs({
+          lastOfferSmsAtMs: routingOfContext(row.context)?.last_offer_sms_at_ms,
+          updatedAt: row.updated_at,
+          kind: "late"
+        })
+      );
       late = keep(late, m, at);
     } else if (m.kind === "live") live = keep(live, m, at);
     else if (m.kind === "owner_ack") ownerAck = keep(ownerAck, m, at);
@@ -678,7 +757,7 @@ function rankMatches(args: {
   const lateLabels = collapseByLead(
     [...lates].sort((a, b) => offerRecencyMs(b.row) - offerRecencyMs(a.row))
   ).map((m, i) => offerCandidateOf(m).leadLabel || `lead ${i + 1} (no name on file)`);
-  return { winner, lateLabels };
+  return { winner, lateLabels, lateOfferPromptAtMs };
 }
 
 /**
