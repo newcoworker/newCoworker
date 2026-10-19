@@ -1,10 +1,11 @@
 /**
  * To-dos (assignable follow-up work).
  *
- * GET  /api/dashboard/todos?businessId=<uuid>[&status=open|overdue|done][&assigneeEmployeeId=<uuid>]
- *        → { todos: TodoWithRefs[], employees: {id,name}[] } (newest due
- *          first; employees is the same roster the lead card editor's Owner
- *          dropdown offers, for the assignee filter and quick-add)
+ * GET  /api/dashboard/todos?businessId=<uuid>[&status=open|overdue|done][&assigneeEmployeeId=<uuid>][&cursor=]
+ *        → { todos: TodoWithRefs[], nextCursor, employees: {id,name}[] }
+ *          (newest due first, overdue oldest first; employees is the same
+ *          roster the lead card editor's Owner dropdown offers, for the
+ *          assignee filter and quick-add)
  *
  * POST /api/dashboard/todos?businessId=<uuid>
  *        body: todoCreateSchema → { todo }
@@ -47,10 +48,12 @@ export async function GET(request: Request) {
     const { businessId } = querySchema.parse({
       businessId: url.searchParams.get("businessId") ?? ""
     });
-    const filter = todoListFilterSchema.parse({
+    const parsed = todoListFilterSchema.parse({
       status: url.searchParams.get("status") ?? undefined,
       assigneeEmployeeId: url.searchParams.get("assigneeEmployeeId") ?? undefined
     });
+    const cursor = url.searchParams.get("cursor");
+    const filter = cursor ? { ...parsed, cursor } : parsed;
     if (!user.isAdmin) await requireBusinessRole(businessId, "view_dashboard");
 
     const limiter = rateLimit(`todos:${businessId}:${user.userId}`, READ_RATE);
@@ -58,12 +61,13 @@ export async function GET(request: Request) {
       return errorResponse("CONFLICT", "Too many requests, slow down.", 429);
     }
 
-    const [todos, members] = await Promise.all([
+    const [page, members] = await Promise.all([
       listTodosWithRefs(businessId, filter),
       listTeamMembers(businessId)
     ]);
     return successResponse({
-      todos,
+      todos: page.todos,
+      nextCursor: page.nextCursor,
       employees: members.map((m) => ({ id: m.id, name: m.name }))
     });
   } catch (err) {

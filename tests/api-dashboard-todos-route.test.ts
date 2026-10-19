@@ -87,7 +87,7 @@ describe("api/dashboard/todos routes", () => {
     vi.clearAllMocks();
     vi.mocked(getAuthUser).mockResolvedValue(USER as never);
     vi.mocked(requireBusinessRole).mockResolvedValue(USER as never);
-    vi.mocked(listTodosWithRefs).mockResolvedValue([TODO] as never);
+    vi.mocked(listTodosWithRefs).mockResolvedValue({ todos: [TODO], nextCursor: null } as never);
     vi.mocked(listTeamMembers).mockResolvedValue([
       { id: EMP, name: "Gabby", phone_e164: "+15550009999" }
     ] as never);
@@ -109,12 +109,31 @@ describe("api/dashboard/todos routes", () => {
     const body = await res.json();
     expect(res.status).toBe(200);
     expect(body.data.todos).toHaveLength(1);
+    expect(body.data.nextCursor).toBeNull();
     // Roster trimmed to the Owner-dropdown shape: no phone numbers leak out.
     expect(body.data.employees).toEqual([{ id: EMP, name: "Gabby" }]);
     expect(requireBusinessRole).toHaveBeenCalledWith(BIZ, "view_dashboard");
     expect(listTodosWithRefs).toHaveBeenCalledWith(BIZ, {
       status: "overdue",
       assigneeEmployeeId: EMP
+    });
+  });
+
+  it("GET passes a cursor and returns the next one", async () => {
+    vi.mocked(listTodosWithRefs).mockResolvedValue({
+      todos: [TODO],
+      nextCursor: "2026-08-01T00:00:00.000Z|todo-9"
+    } as never);
+    const res = await GET(
+      new Request(
+        `http://localhost/api/dashboard/todos?businessId=${BIZ}&cursor=${encodeURIComponent("2026-08-01T00:00:00.000Z|todo-1")}`
+      )
+    );
+    const body = await res.json();
+    expect(res.status).toBe(200);
+    expect(body.data.nextCursor).toBe("2026-08-01T00:00:00.000Z|todo-9");
+    expect(listTodosWithRefs).toHaveBeenCalledWith(BIZ, {
+      cursor: "2026-08-01T00:00:00.000Z|todo-1"
     });
   });
 

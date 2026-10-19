@@ -7,6 +7,7 @@
  */
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { resolveContactNames } from "@/lib/db/contact-names";
+import { decodeKeysetCursor, keysetOrFilter, sliceKeysetPage } from "@/lib/dashboard/keyset";
 import {
   todoCompletionStamps,
   type Todo,
@@ -18,17 +19,26 @@ import {
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
 /**
- * Explicit list cap: PostgREST silently truncates un-limited selects at
- * 1000 rows, so the cap is stated where the reader can see it.
+ * One page of the to-do list. An unlimited select is silently truncated
+ * at 1000 rows, so the list is a cursor instead of a cap.
  */
-export const TODOS_LIST_LIMIT = 500;
+const TODOS_PAGE_SIZE = 50;
+const TODOS_PAGE_MAX = 200;
 
 /**
- * Linked ids per .in() chunk: a PostgREST .in() rides the GET URL, and a
- * full page of to-dos can carry TODOS_LIST_LIMIT (500) distinct uuids, which
- * blows past common URI limits. Same bound the deals board uses.
+ * Linked ids per .in() chunk: an .in() filter rides the GET URL, and a
+ * caller that asks for a long page can carry more uuids than common URI
+ * limits allow. Same bound the deals board uses.
  */
 const REF_CHUNK = 150;
+
+/** Cursor `at` prefix once the page has moved into to-dos with no due date. */
+const UNDATED_CURSOR = "undated:";
+
+type TodoPage<T extends Todo = Todo> = {
+  todos: T[];
+  nextCursor: string | null;
+};
 
 /** Typed failure the API routes map onto 4xx responses. */
 export class TodoError extends Error {
@@ -78,9 +88,27 @@ function toTodo(row: TodoRow): Todo {
   };
 }
 
+function pageLimit(limit: number | undefined): number {
+  return Math.min(TODOS_PAGE_MAX, Math.max(1, limit ?? TODOS_PAGE_SIZE));
+}
+
+function todoPage(rows: TodoRow[], limit: number, overdue: boolean): TodoPage {
+  const page = sliceKeysetPage(rows.map(toTodo), limit, (todo) => {
+    if (!overdue && todo.dueAt == null) {
+      return { at: `${UNDATED_CURSOR}${todo.createdAt}`, id: todo.id };
+    }
+    return { at: todo.dueAt, id: todo.id };
+  });
+  return { todos: page.rows, nextCursor: page.nextCursor };
+}
+
 /**
- * A business's to-dos, newest due date first (no due date sorts last, ties
- * break newest created first), filtered server-side:
+ * A business's to-dos, one cursor page at a time.
+ *
+ * Open, done, and the unfiltered list are newest due date first. A to-do
+ * with no due date sorts last, newest created first. Overdue is the
+ * opposite: oldest due date first, so the longest-waiting work is at the
+ * top. Overdue rows always have a due date.
  *
  *   open    - not completed (includes overdue rows; the UI derives the flag)
  *   overdue - not completed AND due before `now` (the ./core predicate,
@@ -88,31 +116,68 @@ function toTodo(row: TodoRow): Todo {
  *   done    - completed
  *
  * plus an optional assignee filter. No status filter = everything.
+ * `limit` is for callers that need a longer page than the dashboard; the
+ * HTTP route does not accept it.
  */
 export async function listTodos(
   businessId: string,
   filter: TodoListFilter = {},
   client?: SupabaseClient,
   now: Date = new Date()
-): Promise<Todo[]> {
+): Promise<TodoPage> {
   const db = client ?? (await createSupabaseServiceClient());
+  const limit = pageLimit(filter.limit);
+  const overdue = filter.status === "overdue";
+  const cursor = decodeKeysetCursor(filter.cursor);
+
   let query = db.from("todos").select(TODO_COLUMNS).eq("business_id", businessId);
   if (filter.status === "open") {
     query = query.is("completed_at", null);
   } else if (filter.status === "done") {
     query = query.not("completed_at", "is", null);
-  } else if (filter.status === "overdue") {
+  } else if (overdue) {
     query = query.is("completed_at", null).lt("due_at", now.toISOString());
   }
   if (filter.assigneeEmployeeId) {
     query = query.eq("assignee_employee_id", filter.assigneeEmployeeId);
   }
+
+  if (overdue) {
+    if (cursor) query = query.or(keysetOrFilter("due_at", cursor, "asc"));
+    const { data, error } = await query
+      .order("due_at", { ascending: true })
+      .order("id", { ascending: true })
+      .limit(limit + 1);
+    if (error) throw new Error(`listTodos: ${error.message}`);
+    return todoPage((data ?? []) as TodoRow[], limit, true);
+  }
+
+  if (cursor && cursor.at.startsWith(UNDATED_CURSOR)) {
+    query = query.is("due_at", null).or(
+      keysetOrFilter(
+        "created_at",
+        { at: cursor.at.slice(UNDATED_CURSOR.length), id: cursor.id },
+        "desc"
+      )
+    );
+    const { data, error } = await query
+      .order("created_at", { ascending: false })
+      .order("id", { ascending: false })
+      .limit(limit + 1);
+    if (error) throw new Error(`listTodos: ${error.message}`);
+    return todoPage((data ?? []) as TodoRow[], limit, false);
+  }
+
+  if (cursor) {
+    query = query.or(`${keysetOrFilter("due_at", cursor, "desc")},due_at.is.null`);
+  }
   const { data, error } = await query
     .order("due_at", { ascending: false, nullsFirst: false })
     .order("created_at", { ascending: false })
-    .limit(TODOS_LIST_LIMIT);
+    .order("id", { ascending: false })
+    .limit(limit + 1);
   if (error) throw new Error(`listTodos: ${error.message}`);
-  return ((data ?? []) as TodoRow[]).map(toTodo);
+  return todoPage((data ?? []) as TodoRow[], limit, false);
 }
 
 /** A to-do plus the display facts the list needs about its links. */
@@ -135,9 +200,10 @@ export async function listTodosWithRefs(
   businessId: string,
   filter: TodoListFilter = {},
   client?: SupabaseClient
-): Promise<TodoWithRefs[]> {
+): Promise<TodoPage<TodoWithRefs>> {
   const db = client ?? (await createSupabaseServiceClient());
-  const todos = await listTodos(businessId, filter, db);
+  const page = await listTodos(businessId, filter, db);
+  const todos = page.todos;
   const contactIds = [
     ...new Set(todos.map((t) => t.contactId).filter((id): id is string => !!id))
   ];
@@ -181,17 +247,20 @@ export async function listTodosWithRefs(
     db
   ).catch(() => new Map<string, { name: string }>());
 
-  return todos.map((todo) => {
-    const contact = todo.contactId ? contacts.get(todo.contactId) ?? null : null;
-    return {
-      ...todo,
-      contactE164: contact?.e164 ?? null,
-      contactName: contact
-        ? names.get(contact.e164)?.name ?? contact.displayName ?? contact.e164
-        : null,
-      dealTitle: todo.dealId ? dealTitles.get(todo.dealId) ?? null : null
-    };
-  });
+  return {
+    nextCursor: page.nextCursor,
+    todos: todos.map((todo) => {
+      const contact = todo.contactId ? contacts.get(todo.contactId) ?? null : null;
+      return {
+        ...todo,
+        contactE164: contact?.e164 ?? null,
+        contactName: contact
+          ? names.get(contact.e164)?.name ?? contact.displayName ?? contact.e164
+          : null,
+        dealTitle: todo.dealId ? dealTitles.get(todo.dealId) ?? null : null
+      };
+    })
+  };
 }
 
 /**
