@@ -41,7 +41,7 @@ import { resolveContactNames, type ContactName } from "@/lib/db/contact-names";
 import { listTeamMembers } from "@/lib/db/employees";
 import { resolveImplicitContactOwner } from "@/lib/db/implicit-contact-owner";
 import { listBusinessDocumentsForContact } from "@/lib/documents/db";
-import { listContactNotes } from "@/lib/notes/db";
+import { listContactNotes, type ContactNoteRow } from "@/lib/notes/db";
 import { getBusinessRoleForEmail } from "@/lib/db/business-members";
 import { ContactNotesPanel } from "@/components/dashboard/ContactNotesPanel";
 import { RequestDocumentsAction } from "@/components/dashboard/RequestDocumentsAction";
@@ -175,7 +175,10 @@ export default async function CustomerDetailPage({ params }: Props) {
       listBusinessDocumentsForContact(business.id, memory.id, db).catch(() => []),
       // The team's authored notes on this person; tolerated so a notes-table
       // error never blocks the profile page.
-      listContactNotes(business.id, memory.id, db).catch(() => []),
+      listContactNotes(business.id, memory.id, db).catch(() => ({
+        notes: [] as ContactNoteRow[],
+        nextCursor: null
+      })),
       // The caller's role, for the notes panel's delete-any affordance (the
       // owner may clear anyone's note; the API enforces it authoritatively).
       // Under admin view-as, ownerEmail is the tenant owner's address, which
@@ -372,7 +375,7 @@ export default async function CustomerDetailPage({ params }: Props) {
       <ContactNotesPanel
         businessId={business.id}
         customerE164={memory.customer_e164}
-        notes={contactNotes.map((n) => ({
+        notes={contactNotes.notes.map((n) => ({
           id: n.id,
           authorUserId: n.author_user_id,
           authorLabel: n.author_label,
@@ -380,6 +383,7 @@ export default async function CustomerDetailPage({ params }: Props) {
           createdAt: n.created_at,
           updatedAt: n.updated_at
         }))}
+        initialNextCursor={contactNotes.nextCursor}
         currentUserId={user.userId}
         canDeleteAny={callerRole === "owner"}
       />

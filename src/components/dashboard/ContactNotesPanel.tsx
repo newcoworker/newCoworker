@@ -6,6 +6,7 @@ import { useTranslations } from "next-intl";
 import { Card } from "@/components/ui/Card";
 import { LocalDateTime } from "@/components/dashboard/LocalDateTime";
 import { NOTE_BODY_MAX, noteRelativeTime } from "@/lib/notes/core";
+import { InfiniteScrollFooter } from "@/components/dashboard/InfiniteScrollFooter";
 
 export type ContactNoteView = {
   id: string;
@@ -20,8 +21,10 @@ type Props = {
   businessId: string;
   /** The contact KEY the API route addresses (E.164 / short code / email: key). */
   customerE164: string;
-  /** Newest-first, server-fetched. */
+  /** Newest-first, server-fetched first page. */
   notes: ContactNoteView[];
+  /** Cursor for the next older page, or null when the first page is the last. */
+  initialNextCursor?: string | null;
   /** The signed-in user's auth id; edit/delete show on their own notes. */
   currentUserId: string;
   /** Business owner / platform admin: may delete anyone's note (not edit). */
@@ -92,11 +95,71 @@ export function ContactNotesPanel(props: Props) {
   const [editDraft, setEditDraft] = useState("");
   const [busyId, setBusyId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [extra, setExtra] = useState<ContactNoteView[]>([]);
+  const [cursor, setCursor] = useState<string | null>(props.initialNextCursor ?? null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+  const serverKey = props.notes[0]?.id ?? "";
+  const [seenKey, setSeenKey] = useState(serverKey);
+  if (seenKey !== serverKey) {
+    setSeenKey(serverKey);
+    setExtra([]);
+    setCursor(props.initialNextCursor ?? null);
+  }
+  const notes = [...props.notes, ...extra];
 
   const apiBase = `/api/dashboard/customers/${encodeURIComponent(
     props.customerE164
   )}/notes`;
   const query = `businessId=${encodeURIComponent(props.businessId)}`;
+
+  async function loadMore() {
+    if (!cursor || loadingMore) return;
+    setLoadingMore(true);
+    setLoadMoreError(null);
+    try {
+      const params = new URLSearchParams({
+        businessId: props.businessId,
+        cursor
+      });
+      const res = await fetch(`${apiBase}?${params.toString()}`);
+      const json = (await res.json()) as {
+        ok?: boolean;
+        data?: {
+          notes?: Array<{
+            id: string;
+            author_user_id: string | null;
+            author_label: string;
+            body: string;
+            created_at: string;
+            updated_at: string;
+          }>;
+          nextCursor?: string | null;
+        };
+      };
+      if (!res.ok || !json.ok || !json.data?.notes) {
+        setLoadMoreError("failed");
+        return;
+      }
+      const older = json.data.notes.map((row) => ({
+        id: row.id,
+        authorUserId: row.author_user_id,
+        authorLabel: row.author_label,
+        body: row.body,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at
+      }));
+      setExtra((prev) => {
+        const seen = new Set(props.notes.map((row) => row.id).concat(prev.map((row) => row.id)));
+        return [...prev, ...older.filter((row) => !seen.has(row.id))];
+      });
+      setCursor(json.data.nextCursor ?? null);
+    } catch {
+      setLoadMoreError("failed");
+    } finally {
+      setLoadingMore(false);
+    }
+  }
 
   async function request(path: string, init: RequestInit): Promise<boolean> {
     setErrorMsg(null);
@@ -183,11 +246,11 @@ export function ContactNotesPanel(props: Props) {
         {errorMsg && <span className="text-xs text-red-300">{errorMsg}</span>}
       </div>
 
-      {props.notes.length === 0 ? (
+      {notes.length === 0 ? (
         <p className="text-xs text-parchment/50 mt-4">{t("empty")}</p>
       ) : (
         <ul className="mt-4 divide-y divide-parchment/10">
-          {props.notes.map((note) => {
+          {notes.map((note) => {
             const own = note.authorUserId === props.currentUserId;
             const editing = editingId === note.id;
             const busy = busyId === note.id;
@@ -269,6 +332,14 @@ export function ContactNotesPanel(props: Props) {
             );
           })}
         </ul>
+      )}
+      {notes.length > 0 && (
+        <InfiniteScrollFooter
+          hasMore={cursor !== null}
+          loading={loadingMore}
+          error={loadMoreError}
+          onLoadMore={() => void loadMore()}
+        />
       )}
     </Card>
   );
