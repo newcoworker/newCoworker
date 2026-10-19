@@ -1,11 +1,13 @@
 -- Per-invoice promo discounts.
 --
 -- promotion_redemptions stores the checkout session's amount_discount, which
--- is only the first invoice. A repeating coupon (3 months at 20% off) kept
--- reporting that first slice. Each paid invoice writes one row here, keyed by
--- the Stripe invoice id so a redelivered invoice.paid cannot double-count.
--- The admin total is the sum of these rows, plus a checkout amount only for
--- a redemption that has no invoice rows yet (history from before this table).
+-- is the first invoice. A repeating coupon (3 months at 20% off) kept
+-- reporting that first slice. Each later paid invoice writes one row here,
+-- keyed by the Stripe invoice id so a redelivered invoice.paid cannot
+-- double-count. The webhook does not file billing_reason
+-- subscription_create, because that invoice is the checkout amount already
+-- stored on the redemption. The admin total adds every checkout amount to
+-- every invoice row. A single later invoice must not hide the first one.
 
 create table if not exists public.promotion_invoice_discounts (
   stripe_invoice_id text primary key,
@@ -29,10 +31,10 @@ comment on table public.promotion_invoice_discounts is
   'One row per Stripe invoice that a signup promo discounted. Unique on the invoice id so invoice.paid retries cannot double-count. The admin discounted total sums this table.';
 
 -- Totals for the admin table. redemption_count and last_redeemed_at come from
--- signups. total_discounted_cents sums invoice rows, and adds a redemption's
--- checkout amount only when that business has no invoice rows yet, so a
--- deploy before the backfill does not drop historical first invoices and a
--- later invoice.paid does not count the same dollars twice.
+-- signups. total_discounted_cents is every redemption's checkout amount plus
+-- every invoice row. Invoice rows are later cycles only, so the first invoice
+-- stays on the redemption even when one later invoice.paid has already landed,
+-- and a second redemption by the same business keeps its own checkout amount.
 create or replace function public.promotion_discount_totals()
 returns table (
   promotion_id uuid,
@@ -45,29 +47,13 @@ stable
 security invoker
 set search_path = public
 as $$
-  with redemption_flags as (
-    select
-      r.promotion_id,
-      r.amount_discounted_cents,
-      r.created_at,
-      exists (
-        select 1
-        from public.promotion_invoice_discounts d
-        where d.promotion_id = r.promotion_id
-          and d.business_id = r.business_id
-      ) as has_invoices
-    from public.promotion_redemptions r
-  ),
-  redemption_totals as (
+  with redemption_totals as (
     select
       promotion_id,
       count(*)::bigint as redemption_count,
       max(created_at) as last_redeemed_at,
-      coalesce(
-        sum(amount_discounted_cents) filter (where not has_invoices),
-        0
-      )::bigint as unbacked_cents
-    from redemption_flags
+      coalesce(sum(amount_discounted_cents), 0)::bigint as checkout_cents
+    from public.promotion_redemptions
     group by promotion_id
   ),
   invoice_totals as (
@@ -80,7 +66,7 @@ as $$
   select
     p.id as promotion_id,
     coalesce(rt.redemption_count, 0)::bigint as redemption_count,
-    (coalesce(it.invoice_cents, 0) + coalesce(rt.unbacked_cents, 0))::bigint
+    (coalesce(it.invoice_cents, 0) + coalesce(rt.checkout_cents, 0))::bigint
       as total_discounted_cents,
     rt.last_redeemed_at
   from public.promotions p
@@ -93,4 +79,4 @@ $$;
 grant execute on function public.promotion_discount_totals() to service_role;
 
 comment on function public.promotion_discount_totals() is
-  'Per-promotion redemption count, last signup, and discounted cents. Discounted cents sum promotion_invoice_discounts, plus checkout amounts for redemptions that have no invoice rows yet.';
+  'Per-promotion redemption count, last signup, and discounted cents. Discounted cents add every promotion_redemptions checkout amount to every promotion_invoice_discounts row.';

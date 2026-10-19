@@ -18,7 +18,7 @@ import { promotionLifecycle, type PromotionLifecycle } from "./validate";
 
 export type PromotionStats = {
   redemptionCount: number;
-  /** What Stripe actually took off, across every paid invoice. */
+  /** Checkout discount plus each later paid invoice. */
   totalDiscountedCents: number;
   lastRedeemedAt: string | null;
 };

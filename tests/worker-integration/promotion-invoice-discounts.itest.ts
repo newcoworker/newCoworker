@@ -7,10 +7,10 @@ import { seedBusiness, serviceDb } from "./harness";
  * promotion_discount_totals() against the real stack.
  *
  * A mock query builder will sum whatever array the test handed it, so it
- * cannot prove the rule this function exists for: invoice rows replace the
- * checkout amount for that signup (no double count), a signup with no
- * invoice rows still contributes its checkout amount, and the invoice id
- * is unique so a redelivered invoice.paid cannot insert twice.
+ * cannot prove the rule this function exists for: every checkout amount is
+ * kept, later invoice rows add to it, a second redemption by the same
+ * business keeps its own checkout amount, and the invoice id is unique so a
+ * redelivered invoice.paid cannot insert twice.
  */
 
 const PROMO_ID = randomUUID();
@@ -72,7 +72,7 @@ describe("promotion invoice discounts", () => {
     if (businessB) await db.from("businesses").delete().eq("id", businessB);
   });
 
-  it("sums invoice discounts once and keeps an unbacked checkout amount", async () => {
+  it("adds later invoices on top of every checkout amount", async () => {
     const { error: redemptionError } = await db.from("promotion_redemptions").insert([
       {
         promotion_id: PROMO_ID,
@@ -101,16 +101,38 @@ describe("promotion invoice discounts", () => {
       business_id: businessA,
       amount_discounted_cents: 1980
     }));
-    const { error: invoiceError } = await db.from("promotion_invoice_discounts").insert(invoices);
-    if (invoiceError) throw new Error(invoiceError.message);
+    const { error: firstInvoiceError } = await db
+      .from("promotion_invoice_discounts")
+      .insert(invoices[0]);
+    if (firstInvoiceError) throw new Error(firstInvoiceError.message);
 
-    // 3 x 1980 from invoices, plus B's checkout 1000. A's checkout 1980 is
-    // not added again once A has invoice rows.
-    await expect(totals(db, PROMO_ID)).resolves.toEqual({ count: 2, cents: 6940 });
+    // One later invoice must not hide A's checkout. 1980 + 1000 + 1980.
+    await expect(totals(db, PROMO_ID)).resolves.toEqual({ count: 2, cents: 4960 });
+
+    const { error: restError } = await db
+      .from("promotion_invoice_discounts")
+      .insert(invoices.slice(1));
+    if (restError) throw new Error(restError.message);
+
+    // Both checkouts (2980) plus three later invoices (5940).
+    await expect(totals(db, PROMO_ID)).resolves.toEqual({ count: 2, cents: 8920 });
+
+    const { error: secondRedemptionError } = await db.from("promotion_redemptions").insert({
+      promotion_id: PROMO_ID,
+      business_id: businessA,
+      tier: "standard",
+      billing_period: "monthly",
+      stripe_session_id: `cs_a2_${PROMO_ID}`,
+      amount_discounted_cents: 500
+    });
+    if (secondRedemptionError) throw new Error(secondRedemptionError.message);
+
+    // A second signup by the same business keeps its checkout amount.
+    await expect(totals(db, PROMO_ID)).resolves.toEqual({ count: 3, cents: 9420 });
 
     const { error: duplicate } = await db.from("promotion_invoice_discounts").insert(invoices[0]);
     expect(duplicate?.code).toBe("23505");
-    await expect(totals(db, PROMO_ID)).resolves.toEqual({ count: 2, cents: 6940 });
+    await expect(totals(db, PROMO_ID)).resolves.toEqual({ count: 3, cents: 9420 });
 
     const { data: ignored, error: upsertError } = await db
       .from("promotion_invoice_discounts")
@@ -126,6 +148,6 @@ describe("promotion invoice discounts", () => {
       amount_discounted_cents: 0
     });
     expect(zero).not.toBeNull();
-    await expect(totals(db, PROMO_ID)).resolves.toEqual({ count: 2, cents: 6940 });
+    await expect(totals(db, PROMO_ID)).resolves.toEqual({ count: 3, cents: 9420 });
   });
 });

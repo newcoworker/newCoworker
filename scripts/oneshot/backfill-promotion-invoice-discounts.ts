@@ -14,7 +14,7 @@
  *   npx tsx scripts/oneshot/backfill-promotion-invoice-discounts.ts --apply
  */
 import { pathToFileURL } from "node:url";
-import { invoiceDiscountCents, type PaidInvoiceDiscountInput } from "../../src/lib/promotions/invoice-discount.ts";
+import { promoDiscountCents, type PaidInvoiceDiscountInput } from "../../src/lib/promotions/invoice-discount.ts";
 
 export type BackfillInvoice = PaidInvoiceDiscountInput & {
   status?: string | null;
@@ -41,9 +41,13 @@ export function checkoutSubscriptionId(session: {
 }
 
 /**
- * Invoice rows to file for one signup. Skips unpaid invoices, zero discounts,
- * and a repeated invoice id in the same list. A missing status counts as
- * paid, because the caller already asked Stripe for paid invoices.
+ * Invoice rows to file for one signup. Skips the subscription_create invoice
+ * (that discount is already the checkout amount), unpaid invoices, operator
+ * membership comps, unresolved coupon ids, zero discounts, and a repeated
+ * invoice id in the same list. A missing status counts as paid, because the
+ * caller already asked Stripe for paid invoices. The coupon filter does not
+ * require the promotion's current coupon id: an admin edit mints a new
+ * coupon, and invoices from before that edit still used the old one.
  */
 export function invoiceDiscountWrites(
   invoices: readonly BackfillInvoice[],
@@ -52,9 +56,10 @@ export function invoiceDiscountWrites(
   const seen = new Set<string>();
   const writes: InvoiceDiscountWrite[] = [];
   for (const invoice of invoices) {
+    if (invoice.billing_reason === "subscription_create") continue;
     if (invoice.status != null && invoice.status !== "paid") continue;
     const stripeInvoiceId = invoice.id?.trim() ?? "";
-    const amountDiscountedCents = invoiceDiscountCents(invoice);
+    const amountDiscountedCents = promoDiscountCents(invoice, null);
     if (!stripeInvoiceId || amountDiscountedCents <= 0 || seen.has(stripeInvoiceId)) continue;
     seen.add(stripeInvoiceId);
     writes.push({
@@ -79,6 +84,7 @@ export type BackfillStripe = {
       status: "paid";
       limit: number;
       starting_after?: string;
+      expand?: string[];
     }) => Promise<{ data: BackfillInvoice[]; has_more: boolean }>;
   };
 };
@@ -98,6 +104,10 @@ export async function discountsForRedemption(
       subscription: subscriptionId,
       status: "paid",
       limit: 100,
+      // data.discounts.source.coupon is four levels, the deepest Stripe
+      // expand allows. The amount line's discount id is matched to that
+      // expanded coupon so an operator comp is not filed as the promo.
+      expand: ["data.discounts.source.coupon"],
       ...(startingAfter ? { starting_after: startingAfter } : {})
     });
     invoices.push(...page.data);

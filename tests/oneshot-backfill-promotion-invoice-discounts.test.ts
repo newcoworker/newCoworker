@@ -9,6 +9,16 @@ import {
 const PROMO = "aaaa0000-0000-4000-8000-000000000001";
 const BIZ = "cccc0000-0000-4000-8000-000000000001";
 
+function promoLine(amount: number, couponId = "coupon_promo") {
+  return {
+    amount,
+    discount: {
+      id: `di_${couponId}`,
+      source: { coupon: { id: couponId, metadata: {} } }
+    }
+  };
+}
+
 describe("backfill promotion invoice discounts", () => {
   it("reads a subscription id off a string or an expanded object", () => {
     expect(checkoutSubscriptionId({ subscription: " sub_1 " })).toBe("sub_1");
@@ -22,10 +32,38 @@ describe("backfill promotion invoice discounts", () => {
   it("keeps paid discounts and drops the rest, once per invoice", () => {
     const writes = invoiceDiscountWrites(
       [
-        { id: "in_1", status: "paid", total_discount_amounts: [{ amount: 1980 }] },
-        { id: "in_1", status: "paid", total_discount_amounts: [{ amount: 1980 }] },
+        {
+          id: "in_1",
+          status: "paid",
+          billing_reason: "subscription_cycle",
+          total_discount_amounts: [
+            promoLine(1980),
+            {
+              amount: 5000,
+              discount: {
+                id: "di_admin",
+                source: {
+                  coupon: { id: "coupon_admin", metadata: { source: "admin_membership_discount" } }
+                }
+              }
+            }
+          ]
+        },
+        { id: "in_1", status: "paid", total_discount_amounts: [promoLine(1980)] },
         { id: "in_2", status: "paid", amount_discount: 1980 },
-        { id: "in_3", status: "paid", total_discount_amounts: [{ amount: 1980 }] },
+        { id: "in_3", status: "paid", total_discount_amounts: [promoLine(1980)] },
+        {
+          id: "in_create",
+          status: "paid",
+          billing_reason: "subscription_create",
+          total_discount_amounts: [promoLine(1980)]
+        },
+        {
+          id: "in_unresolved",
+          status: "paid",
+          billing_reason: "subscription_cycle",
+          total_discount_amounts: [{ amount: 1980, discount: "di_raw" }]
+        },
         { id: "in_draft", status: "draft", amount_discount: 1980 },
         { id: "in_zero", status: "paid", total_discount_amounts: [] },
         { id: "  ", status: "paid", amount_discount: 1980 },
@@ -49,8 +87,8 @@ describe("backfill promotion invoice discounts", () => {
         return {
           has_more: true,
           data: [
-            { id: "in_1", total_discount_amounts: [{ amount: 1980 }] },
-            { id: "in_2", total_discount_amounts: [{ amount: 1980 }] }
+            { id: "in_1", total_discount_amounts: [promoLine(1980)] },
+            { id: "in_2", total_discount_amounts: [promoLine(1980)] }
           ]
         };
       }
@@ -71,12 +109,14 @@ describe("backfill promotion invoice discounts", () => {
     expect(list).toHaveBeenNthCalledWith(1, {
       subscription: "sub_1",
       status: "paid",
-      limit: 100
+      limit: 100,
+      expand: ["data.discounts.source.coupon"]
     });
     expect(list).toHaveBeenNthCalledWith(2, {
       subscription: "sub_1",
       status: "paid",
       limit: 100,
+      expand: ["data.discounts.source.coupon"],
       starting_after: "in_2"
     });
     expect(writes.reduce((sum, row) => sum + row.amountDiscountedCents, 0)).toBe(5940);
