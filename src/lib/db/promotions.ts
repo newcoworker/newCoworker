@@ -6,9 +6,17 @@
  * redemption cap, allowed tiers and periods); the Stripe coupon it points at
  * only prices the discount. `promotion_redemptions` records one row per
  * redeemed checkout, keyed by the Stripe session id so webhook retries cannot
- * double-count. See migration 20260821204012_promotions.
+ * double-count. The checkout amount on that row is only the first invoice.
+ * Later invoices (a repeating coupon) land in promotion_invoice_discounts,
+ * keyed by invoice id, and promotion_discount_totals() sums them. See
+ * migrations 20260821204012_promotions and 20261019181741_promotion_invoice_discounts.
  */
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import {
+  decodeKeysetCursor,
+  keysetOrFilter,
+  sliceKeysetPage
+} from "@/lib/dashboard/keyset";
 import type { BillingPeriod } from "@/lib/plans/tier";
 import type { PromotionDuration, PromotionTier } from "@/lib/stripe/promotions";
 
@@ -222,32 +230,96 @@ export async function deletePromotion(
   return ((data as unknown[] | null) ?? []).length > 0;
 }
 
-/** Every redemption, newest first. Small table: the admin page aggregates in memory. */
-export async function listPromotionRedemptions(
-  client?: SupabaseClient
-): Promise<PromotionRedemptionRow[]> {
-  const db = client ?? (await createSupabaseServiceClient());
-  const { data, error } = await db
+/** One page of a promotion's redemptions, newest first. */
+const PROMOTION_REDEMPTIONS_PAGE_SIZE = 40;
+const PROMOTION_REDEMPTIONS_PAGE_MAX = 100;
+
+export type PromotionRedemptionPage = {
+  rows: PromotionRedemptionRow[];
+  nextCursor: string | null;
+};
+
+/**
+ * Redemptions for one promotion, newest first, one cursor page at a time.
+ * Totals are NOT computed from this page: they come from
+ * {@link listPromotionDiscountTotals}, so a short page cannot undercount.
+ */
+export async function listPromotionRedemptionsPage(
+  promotionId: string,
+  options: { cursor?: string | null; limit?: number; client?: SupabaseClient } = {}
+): Promise<PromotionRedemptionPage> {
+  const db = options.client ?? (await createSupabaseServiceClient());
+  const limit = Math.min(
+    PROMOTION_REDEMPTIONS_PAGE_MAX,
+    Math.max(1, options.limit ?? PROMOTION_REDEMPTIONS_PAGE_SIZE)
+  );
+  let query = db
     .from("promotion_redemptions")
     .select("*")
-    .order("created_at", { ascending: false });
-  if (error) throw new Error(`listPromotionRedemptions: ${error.message}`);
-  return (data ?? []) as PromotionRedemptionRow[];
+    .eq("promotion_id", promotionId);
+  const cursor = decodeKeysetCursor(options.cursor);
+  if (cursor) query = query.or(keysetOrFilter("created_at", cursor, "desc"));
+  const { data, error } = await query
+    .order("created_at", { ascending: false })
+    .order("id", { ascending: false })
+    .limit(limit + 1);
+  if (error) throw new Error(`listPromotionRedemptionsPage: ${error.message}`);
+  const page = sliceKeysetPage((data ?? []) as PromotionRedemptionRow[], limit, (row) => ({
+    at: row.created_at,
+    id: row.id
+  }));
+  return { rows: page.rows, nextCursor: page.nextCursor };
 }
 
-/** Redemptions for ONE promotion, newest first (the per-promotion detail view). */
-export async function listRedemptionsForPromotion(
-  promotionId: string,
+/** One row of promotion_discount_totals(). Bigints may arrive as strings. */
+export type PromotionDiscountTotal = {
+  promotion_id: string;
+  redemption_count: number | string;
+  total_discounted_cents: number | string;
+  last_redeemed_at: string | null;
+};
+
+/** Signup counts and discounted cents, aggregated in the database. */
+export async function listPromotionDiscountTotals(
   client?: SupabaseClient
-): Promise<PromotionRedemptionRow[]> {
+): Promise<PromotionDiscountTotal[]> {
   const db = client ?? (await createSupabaseServiceClient());
-  const { data, error } = await db
-    .from("promotion_redemptions")
-    .select("*")
-    .eq("promotion_id", promotionId)
-    .order("created_at", { ascending: false });
-  if (error) throw new Error(`listRedemptionsForPromotion: ${error.message}`);
-  return (data ?? []) as PromotionRedemptionRow[];
+  const { data, error } = await db.rpc("promotion_discount_totals");
+  if (error) throw new Error(`listPromotionDiscountTotals: ${error.message}`);
+  return (data ?? []) as PromotionDiscountTotal[];
+}
+
+/**
+ * Record one invoice's promo discount. Idempotent on stripe_invoice_id.
+ * A non-positive amount is not a row: a zero row would hide the checkout
+ * fallback in promotion_discount_totals() without adding any dollars.
+ * Returns true when this call inserted the row.
+ */
+export async function recordPromotionInvoiceDiscount(
+  data: {
+    promotionId: string;
+    businessId: string;
+    stripeInvoiceId: string;
+    amountDiscountedCents: number;
+  },
+  client?: SupabaseClient
+): Promise<boolean> {
+  if (data.amountDiscountedCents <= 0) return false;
+  const db = client ?? (await createSupabaseServiceClient());
+  const { data: rows, error } = await db
+    .from("promotion_invoice_discounts")
+    .upsert(
+      {
+        stripe_invoice_id: data.stripeInvoiceId,
+        promotion_id: data.promotionId,
+        business_id: data.businessId,
+        amount_discounted_cents: data.amountDiscountedCents
+      },
+      { onConflict: "stripe_invoice_id", ignoreDuplicates: true }
+    )
+    .select("stripe_invoice_id");
+  if (error) throw new Error(`recordPromotionInvoiceDiscount: ${error.message}`);
+  return ((rows as unknown[] | null) ?? []).length > 0;
 }
 
 /**

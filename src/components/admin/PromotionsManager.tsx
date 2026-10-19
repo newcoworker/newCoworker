@@ -347,6 +347,39 @@ export function PromotionsManager({ initialPromotions }: { initialPromotions: Ad
 
 function PromotionDetail({ promotion }: { promotion: AdminPromotion }) {
   const t = useTranslations("admin.promotionsPage");
+  const [extra, setExtra] = useState<AdminPromotionRedemption[]>([]);
+  const [cursor, setCursor] = useState<string | null>(promotion.redemptionsNextCursor);
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const redemptions = [...promotion.redemptions, ...extra];
+
+  async function loadMore() {
+    if (!cursor || loading) return;
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const params = new URLSearchParams({ promotionId: promotion.id, cursor });
+      const res = await fetch(`/api/admin/promotions?${params.toString()}`);
+      const json = (await res.json()) as ApiResponse & {
+        data?: { redemptions?: AdminPromotionRedemption[]; nextCursor?: string | null };
+      };
+      if (!res.ok || !json.ok || !json.data?.redemptions) {
+        setLoadError(t("loadMoreFailed"));
+        return;
+      }
+      const older = json.data.redemptions;
+      setExtra((prev) => {
+        const seen = new Set(promotion.redemptions.map((row) => row.id).concat(prev.map((row) => row.id)));
+        return [...prev, ...older.filter((row) => !seen.has(row.id))];
+      });
+      setCursor(json.data.nextCursor ?? null);
+    } catch {
+      setLoadError(t("loadMoreFailed"));
+    } finally {
+      setLoading(false);
+    }
+  }
+
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap gap-6 text-xs text-parchment/60">
@@ -368,11 +401,11 @@ function PromotionDetail({ promotion }: { promotion: AdminPromotion }) {
           </strong>
         </span>
       </div>
-      {promotion.redemptions.length === 0 ? (
+      {redemptions.length === 0 ? (
         <p className="text-xs text-parchment/40">{t("noRedemptions")}</p>
       ) : (
         <ul className="space-y-1 text-xs text-parchment/60">
-          {promotion.redemptions.map((redemption) => (
+          {redemptions.map((redemption) => (
             <li key={redemption.id}>
               <span className="text-parchment">
                 {redemption.business_name ?? redemption.business_id}
@@ -386,6 +419,17 @@ function PromotionDetail({ promotion }: { promotion: AdminPromotion }) {
           ))}
         </ul>
       )}
+      {cursor && (
+        <button
+          type="button"
+          onClick={() => void loadMore()}
+          disabled={loading}
+          className="text-xs text-claw-green hover:underline disabled:opacity-50"
+        >
+          {loading ? t("loadingMore") : t("loadMore")}
+        </button>
+      )}
+      {loadError && <p className="text-xs text-red-300">{loadError}</p>}
     </div>
   );
 }

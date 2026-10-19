@@ -165,7 +165,8 @@ vi.mock("@/lib/billing/priority-support", async (importOriginal) => {
 });
 
 vi.mock("@/lib/db/promotions", () => ({
-  recordPromotionRedemption: vi.fn()
+  recordPromotionRedemption: vi.fn(),
+  recordPromotionInvoiceDiscount: vi.fn()
 }));
 
 vi.mock("@/lib/db/white-glove-offers", () => ({
@@ -267,7 +268,7 @@ import {
   cancelUnpaidPendingSiblings
 } from "@/lib/db/subscriptions";
 import { getBusiness, recordWhiteGlovePurchase, updateBusinessOwnerEmailIfPending } from "@/lib/db/businesses";
-import { recordPromotionRedemption } from "@/lib/db/promotions";
+import { recordPromotionInvoiceDiscount, recordPromotionRedemption } from "@/lib/db/promotions";
 import {
   getWhiteGloveOffer,
   markWhiteGloveOfferPaid,
@@ -3993,6 +3994,302 @@ describe("stripe webhook route", () => {
         stripe_subscription_cached_at: expect.any(String)
       })
     );
+    expect(recordPromotionInvoiceDiscount).not.toHaveBeenCalled();
+  });
+
+  it("records each paid invoice's promo discount from invoice.paid", async () => {
+    vi.mocked(recordPromotionInvoiceDiscount).mockResolvedValue(true);
+    mockStripeRetrieve.mockResolvedValueOnce({
+      id: "sub_promo",
+      metadata: { promotionId: "promo-from-sub", businessId: "biz-from-sub" },
+      current_period_start: 1700000000,
+      current_period_end: 1702678400
+    });
+    vi.mocked(verifyWebhook).mockReturnValue({
+      id: "evt_promo_invoice",
+      type: "invoice.paid",
+      data: {
+        object: {
+          id: "in_promo_1",
+          billing_reason: "subscription_cycle",
+          total_discount_amounts: [
+            {
+              amount: 1980,
+              discount: {
+                id: "di_promo",
+                source: { coupon: { id: "coupon_promo", metadata: {} } }
+              }
+            },
+            {
+              amount: 700,
+              discount: {
+                id: "di_other",
+                source: { coupon: { id: "coupon_other", metadata: {} } }
+              }
+            },
+            {
+              amount: 500,
+              discount: {
+                id: "di_admin",
+                source: {
+                  coupon: {
+                    id: "coupon_admin",
+                    metadata: { source: "admin_membership_discount" }
+                  }
+                }
+              }
+            }
+          ],
+          parent: {
+            subscription_details: {
+              subscription: "sub_promo",
+              metadata: { promotionId: " promo-1 ", promotionCouponId: " coupon_promo " }
+            }
+          }
+        }
+      }
+    } as never);
+    vi.mocked(getSubscriptionByStripeSubscriptionId).mockResolvedValue({
+      id: "local_sub_promo",
+      business_id: "biz_promo"
+    } as never);
+
+    const response = await POST(
+      new Request("http://127.0.0.1:3000/api/webhooks/stripe", {
+        method: "POST",
+        headers: { "stripe-signature": "sig" },
+        body: "{}"
+      })
+    );
+
+    expect(response.status).toBe(200);
+    expect(recordPromotionInvoiceDiscount).toHaveBeenCalledWith({
+      promotionId: "promo-1",
+      businessId: "biz_promo",
+      stripeInvoiceId: "in_promo_1",
+      amountDiscountedCents: 1980
+    });
+    expect(mockInvoicesRetrieve).not.toHaveBeenCalled();
+  });
+
+  it("still acks invoice.paid when the promo discount insert fails", async () => {
+    vi.mocked(recordPromotionInvoiceDiscount).mockRejectedValue(new Error("no grant"));
+    mockStripeRetrieve.mockResolvedValueOnce({
+      metadata: { promotionId: "promo-1", businessId: "biz_promo" },
+      current_period_start: 1700000000,
+      current_period_end: 1702678400
+    });
+    vi.mocked(verifyWebhook).mockReturnValue({
+      id: "evt_promo_invoice_fail",
+      type: "invoice.paid",
+      data: {
+        object: {
+          id: "in_promo_fail",
+          amount_discount: 1980,
+          parent: { subscription_details: { subscription: "sub_promo_fail" } }
+        }
+      }
+    } as never);
+    vi.mocked(getSubscriptionByStripeSubscriptionId).mockResolvedValue({
+      id: "local_sub_promo_fail",
+      business_id: "biz_promo"
+    } as never);
+
+    const response = await POST(
+      new Request("http://127.0.0.1:3000/api/webhooks/stripe", {
+        method: "POST",
+        headers: { "stripe-signature": "sig" },
+        body: "{}"
+      })
+    );
+
+    expect(response.status).toBe(200);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "promotion invoice discount not recorded (non-fatal)",
+      expect.objectContaining({ invoiceId: "in_promo_fail", error: "no grant" })
+    );
+  });
+
+  it("does not file the checkout invoice as a second promo discount", async () => {
+    vi.mocked(verifyWebhook).mockReturnValue({
+      id: "evt_promo_create",
+      type: "invoice.paid",
+      data: {
+        object: {
+          id: "in_promo_create",
+          billing_reason: "subscription_create",
+          total_discount_amounts: [
+            {
+              amount: 1980,
+              discount: {
+                id: "di_promo",
+                source: { coupon: { id: "coupon_promo", metadata: {} } }
+              }
+            }
+          ],
+          parent: {
+            subscription_details: {
+              subscription: "sub_promo_create",
+              metadata: { promotionId: "promo-1", promotionCouponId: "coupon_promo" }
+            }
+          }
+        }
+      }
+    } as never);
+    vi.mocked(getSubscriptionByStripeSubscriptionId).mockResolvedValue({
+      id: "local_sub_promo_create",
+      business_id: "biz_promo"
+    } as never);
+
+    const response = await POST(
+      new Request("http://127.0.0.1:3000/api/webhooks/stripe", {
+        method: "POST",
+        headers: { "stripe-signature": "sig" },
+        body: "{}"
+      })
+    );
+
+    expect(response.status).toBe(200);
+    expect(recordPromotionInvoiceDiscount).not.toHaveBeenCalled();
+    expect(mockInvoicesRetrieve).not.toHaveBeenCalled();
+  });
+
+  it("expands a bare discount id before filing the promo coupon", async () => {
+    vi.mocked(recordPromotionInvoiceDiscount).mockResolvedValue(true);
+    mockInvoicesRetrieve.mockResolvedValueOnce({
+      id: "in_expand",
+      billing_reason: "subscription_cycle",
+      total_discount_amounts: [
+        {
+          amount: 2500,
+          discount: {
+            id: "di_1",
+            source: { coupon: { id: "coupon_promo", metadata: {} } }
+          }
+        }
+      ],
+      parent: {
+        subscription_details: {
+          subscription: "sub_expand",
+          metadata: { promotionId: "promo-expand", promotionCouponId: "coupon_promo" }
+        }
+      }
+    });
+    vi.mocked(verifyWebhook).mockReturnValue({
+      id: "evt_promo_expand",
+      type: "invoice.paid",
+      data: {
+        object: {
+          id: "in_expand",
+          billing_reason: "subscription_cycle",
+          total_discount_amounts: [{ amount: 2500, discount: "di_1" }],
+          parent: { subscription_details: { subscription: "sub_expand" } }
+        }
+      }
+    } as never);
+    vi.mocked(getSubscriptionByStripeSubscriptionId).mockResolvedValue({
+      id: "local_sub_expand",
+      business_id: "biz_expand"
+    } as never);
+
+    const response = await POST(
+      new Request("http://127.0.0.1:3000/api/webhooks/stripe", {
+        method: "POST",
+        headers: { "stripe-signature": "sig" },
+        body: "{}"
+      })
+    );
+
+    expect(response.status).toBe(200);
+    expect(mockInvoicesRetrieve).toHaveBeenCalledWith("in_expand", {
+      expand: ["discounts.source.coupon", "total_discount_amounts.discount.source.coupon"]
+    });
+    expect(recordPromotionInvoiceDiscount).toHaveBeenCalledWith({
+      promotionId: "promo-expand",
+      businessId: "biz_expand",
+      stripeInvoiceId: "in_expand",
+      amountDiscountedCents: 2500
+    });
+  });
+
+  it("does not file an operator comp and still acks when coupon expansion fails", async () => {
+    vi.mocked(recordPromotionInvoiceDiscount).mockResolvedValue(true);
+    vi.mocked(verifyWebhook).mockReturnValue({
+      id: "evt_promo_admin",
+      type: "invoice.paid",
+      data: {
+        object: {
+          id: "in_admin_only",
+          billing_reason: "subscription_cycle",
+          total_discount_amounts: [
+            {
+              amount: 5000,
+              discount: {
+                id: "di_admin",
+                source: {
+                  coupon: {
+                    id: "coupon_admin",
+                    metadata: { source: "admin_membership_discount" }
+                  }
+                }
+              }
+            }
+          ],
+          parent: {
+            subscription_details: {
+              subscription: "sub_admin_only",
+              metadata: { promotionId: "promo-1" }
+            }
+          }
+        }
+      }
+    } as never);
+    vi.mocked(getSubscriptionByStripeSubscriptionId).mockResolvedValue({
+      id: "local_sub_admin",
+      business_id: "biz_promo"
+    } as never);
+
+    const adminResponse = await POST(
+      new Request("http://127.0.0.1:3000/api/webhooks/stripe", {
+        method: "POST",
+        headers: { "stripe-signature": "sig" },
+        body: "{}"
+      })
+    );
+    expect(adminResponse.status).toBe(200);
+    expect(recordPromotionInvoiceDiscount).not.toHaveBeenCalled();
+
+    mockInvoicesRetrieve.mockRejectedValueOnce(new Error("expand failed"));
+    vi.mocked(verifyWebhook).mockReturnValue({
+      id: "evt_promo_expand_fail",
+      type: "invoice.paid",
+      data: {
+        object: {
+          id: "in_expand_fail",
+          billing_reason: "subscription_update",
+          total_discount_amounts: [{ amount: 1980, discount: "di_raw" }],
+          parent: { subscription_details: { subscription: "sub_expand_fail" } }
+        }
+      }
+    } as never);
+    vi.mocked(getSubscriptionByStripeSubscriptionId).mockResolvedValue({
+      id: "local_sub_expand_fail",
+      business_id: "biz_promo"
+    } as never);
+
+    const expandResponse = await POST(
+      new Request("http://127.0.0.1:3000/api/webhooks/stripe", {
+        method: "POST",
+        headers: { "stripe-signature": "sig" },
+        body: "{}"
+      })
+    );
+    expect(expandResponse.status).toBe(200);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "promotion invoice discount not recorded (non-fatal)",
+      expect.objectContaining({ invoiceId: "in_expand_fail", error: "expand failed" })
+    );
+    expect(recordPromotionInvoiceDiscount).not.toHaveBeenCalled();
   });
 
   it("clears the contract-term nudge stamp when invoice.paid starts the next prepaid term", async () => {

@@ -301,6 +301,8 @@ const EXEMPT: Record<string, string> = {
   priority_support_subscriptions:
     "the tenant's own $400/month priority support subscription: business_id, Stripe subscription/customer/session ids, status, and period dates. No end-customer identifiers. `created_by` is the OWNER or the ADMIN who started it, i.e. account-scope evidence of who authorized the charge, the same boundary usage_pack_auto_reload_cards draws. Cascades with the business.",
   promotion_redemptions: "billing",
+  promotion_invoice_discounts:
+    "billing: one row per Stripe invoice a signup promo discounted (invoice id, promotion id, business id, cents). No end-customer identifiers. Cascades with the business.",
   sms_bonus_grants: "billing",
   sms_outbound_rate: "rate limiting state",
   subscriptions: "billing",

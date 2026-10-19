@@ -21,6 +21,7 @@ import {
   deletePromotion,
   getPromotion,
   getPromotionByCode,
+  listPromotionRedemptionsPage,
   updatePromotion,
   PROMOTION_AMOUNT_MAX_CENTS,
   PROMOTION_AMOUNT_MIN_CENTS,
@@ -276,9 +277,29 @@ export async function POST(request: Request) {
   }
 }
 
-export async function GET() {
+export async function GET(request?: Request) {
   try {
     await requireAdmin();
+    const url = request ? new URL(request.url) : null;
+    const promotionId = url?.searchParams.get("promotionId") ?? null;
+    if (promotionId) {
+      const parsed = z.string().uuid().safeParse(promotionId);
+      if (!parsed.success) return errorResponse("VALIDATION_ERROR", "Invalid promotion");
+      const [page, businesses] = await Promise.all([
+        listPromotionRedemptionsPage(parsed.data, {
+          cursor: url?.searchParams.get("cursor")
+        }),
+        listBusinesses()
+      ]);
+      const nameById = new Map(businesses.map((b) => [b.id, b.name]));
+      return successResponse({
+        redemptions: page.rows.map((row) => ({
+          ...row,
+          business_name: nameById.get(row.business_id) ?? null
+        })),
+        nextCursor: page.nextCursor
+      });
+    }
     const [promotions, businesses] = await Promise.all([
       listPromotionsWithStats(),
       listBusinesses()
