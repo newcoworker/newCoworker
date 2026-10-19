@@ -142,7 +142,8 @@ describe("listTodos", () => {
       ascending: false,
       nullsFirst: false
     });
-    expect(db.chains[0].order).toHaveBeenCalledWith("created_at", { ascending: false });
+    // created_at is not a sort key: the cursor only carries (due_at, id).
+    expect(db.chains[0].order).not.toHaveBeenCalledWith("created_at", expect.anything());
     expect(db.chains[0].order).toHaveBeenCalledWith("id", { ascending: false });
     expect(db.chains[0].limit).toHaveBeenCalledWith(51);
     // No status filter: none of the completion predicates apply.

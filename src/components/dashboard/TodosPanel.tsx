@@ -134,9 +134,14 @@ export function TodosPanel({
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [editing, setEditing] = useState<TodoWithRefs | null>(null);
+  /** The scrolling to-do window. The load-more sentinel watches this, not the page. */
+  const listRef = useRef<HTMLDivElement>(null);
   /** Monotonic fetch counter: only the LATEST load may write state, so a
    * slow earlier response can never overwrite a newer filter's list. */
   const loadSeq = useRef(0);
+  /** The nextCursor the rows on screen were loaded with. A load-more that
+   * started against an older cursor must not append after a refresh. */
+  const servedCursor = useRef<string | null>(null);
   /** The filters on screen RIGHT NOW. A create can resolve after the user
    * has moved to another chip, and the values captured when the form was
    * submitted are stale by then; this is always current. */
@@ -158,7 +163,10 @@ export function TodosPanel({
   const load = useCallback(
     async (filters: TodoListFilters) => {
       const seq = ++loadSeq.current;
+      servedCursor.current = null;
       setLoading(true);
+      setLoadingMore(false);
+      setLoadMoreError(null);
       setError(null);
       try {
         const params = new URLSearchParams({ businessId, status: filters.status });
@@ -178,6 +186,7 @@ export function TodosPanel({
         // Stamped with the chip THIS fetch asked for, not whatever the chip
         // reads at the moment the rows land.
         setList({ status: filters.status, rows: data.todos });
+        servedCursor.current = data.nextCursor;
         setNextCursor(data.nextCursor);
         setLoadMoreError(null);
         setEmployees(data.employees);
@@ -196,7 +205,7 @@ export function TodosPanel({
   const loadMore = useCallback(async () => {
     const filters = filtersRef.current;
     const cursor = nextCursor;
-    if (!cursor || loadingMore) return;
+    if (!cursor || loadingMore || servedCursor.current !== cursor) return;
     const seq = loadSeq.current;
     setLoadingMore(true);
     setLoadMoreError(null);
@@ -212,7 +221,7 @@ export function TodosPanel({
       }).then((r) =>
         readEnvelope<{ todos: TodoWithRefs[]; nextCursor: string | null }>(r)
       );
-      if (seq !== loadSeq.current) return;
+      if (seq !== loadSeq.current || servedCursor.current !== cursor) return;
       setList((prev) => {
         if (!prev || prev.status !== filters.status) return prev;
         const seen = new Set(prev.rows.map((row) => row.id));
@@ -221,7 +230,9 @@ export function TodosPanel({
           rows: [...prev.rows, ...data.todos.filter((row) => !seen.has(row.id))]
         };
       });
-      setNextCursor(data.todos.length === 0 ? null : data.nextCursor);
+      const following = data.todos.length === 0 ? null : data.nextCursor;
+      servedCursor.current = following;
+      setNextCursor(following);
     } catch (e) {
       if (seq !== loadSeq.current) return;
       setLoadMoreError(e instanceof Error ? e.message : t("loadFailed"));
@@ -466,6 +477,7 @@ export function TodosPanel({
 
       {list !== null && list.rows.length > 0 && (
         <div
+          ref={listRef}
           className={`${TASKS_VIEW_WINDOW_CLASS} divide-y divide-parchment/10 rounded-lg border border-parchment/10 bg-parchment/5`}
         >
           {list.rows.map((todo) => {
@@ -555,16 +567,14 @@ export function TodosPanel({
               </div>
             );
           })}
+          <InfiniteScrollFooter
+            hasMore={nextCursor !== null}
+            loading={loadingMore}
+            error={loadMoreError}
+            onLoadMore={() => void loadMore()}
+            rootRef={listRef}
+          />
         </div>
-      )}
-
-      {list !== null && list.rows.length > 0 && (
-        <InfiniteScrollFooter
-          hasMore={nextCursor !== null}
-          loading={loadingMore}
-          error={loadMoreError}
-          onLoadMore={() => void loadMore()}
-        />
       )}
 
       {editing && (

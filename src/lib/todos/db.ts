@@ -171,9 +171,10 @@ export async function listTodos(
   if (cursor) {
     query = query.or(`${keysetOrFilter("due_at", cursor, "desc")},due_at.is.null`);
   }
+  // Tie-break on id only. The cursor compares (due_at, id). A created_at
+  // tie-break would skip or repeat rows that share a due date.
   const { data, error } = await query
     .order("due_at", { ascending: false, nullsFirst: false })
-    .order("created_at", { ascending: false })
     .order("id", { ascending: false })
     .limit(limit + 1);
   if (error) throw new Error(`listTodos: ${error.message}`);
