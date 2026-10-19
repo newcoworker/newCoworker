@@ -5548,13 +5548,18 @@ team@newcoworker.com — production has not updated until that run is green.
   box's `vps/aiflow-render` sidecar (per box, and it deliberately preserves
   that box's `.env`), and voice-bridge has its own redeploy. A render change
   shipped via `update-all-vps.ts` silently does nothing.
-- `cloudflare/email-worker/` redeploys the same way (merged is not live):
-  `cd cloudflare/email-worker && npx wrangler deploy`, then verify with a
-  probe mail to an unclaimed `@newcoworker.com` address, which must arrive at
-  `FALLBACK_FORWARD_ADDRESS`. All inbound tenant mail routes through this
-  worker, and it has NO deploy step in CI; on 2026-08-27 the deployed copy
-  was three weeks behind main, including a postal-mime MAJOR bump in the
-  parser it depends on.
+- `cloudflare/email-worker/` is one platform script, not a box. The admin
+  fleet page button **Deploy email worker** publishes the copy in that
+  deployment through the Cloudflare API. It needs `CLOUDFLARE_API_TOKEN`
+  (Workers Scripts Read and Write) and `CLOUDFLARE_ACCOUNT_ID` on the
+  deployment. Secret bindings stay; plain-text vars come from `wrangler.toml`.
+  The page records the version id and the time Cloudflare is serving.
+  `cd cloudflare/email-worker && npx wrangler deploy` still works, then verify
+  with a probe mail to an unclaimed address on the platform mail domain, which must
+  arrive at `FALLBACK_FORWARD_ADDRESS`. All inbound tenant mail routes through
+  this worker. Push-to-main still has no deploy step for it; on 2026-08-27 the
+  deployed copy was three weeks behind main, including a postal-mime MAJOR
+  bump in the parser it depends on.
 - Seeds / one-shot scripts (`scripts/oneshot/`, ledger-recorded).
 - `tsx debug/read-cron-jobs.ts` when the change touched any `cron.schedule` /
   `cron.unschedule`. The green main run proves the migration executed, not

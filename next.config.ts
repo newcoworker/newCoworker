@@ -141,7 +141,10 @@ const nextConfig: NextConfig = {
   // `crypto.js` file that Turbopack cannot statically analyse for ESM. It must
   // stay as a runtime `require()` on the server, it is only reached from
   // server-only routes (orchestrator / provisioning), never from the browser.
-  serverExternalPackages: ["ssh2"],
+  // `esbuild` is the same shape: its package require()s a platform binary and
+  // a README that Turbopack tries to parse. The email-worker deploy loads it
+  // at runtime on the server only.
+  serverExternalPackages: ["ssh2", "esbuild"],
   // `/api/brand-logo` reads public/logo.png with a path built at runtime, which
   // the bundler cannot trace on its own, so the file would be missing from the
   // deployed function. Force it in.
@@ -165,7 +168,15 @@ const nextConfig: NextConfig = {
       "./vps/aiflow-render/**/*"
     ],
     // Full client redeploy packs the whole vps/ tree from this deployment.
-    "/api/internal/admin-ops-worker": ["./vps/**/*"]
+    "/api/internal/admin-ops-worker": [
+      "./vps/**/*",
+      "./cloudflare/email-worker/**/*",
+      "./node_modules/postal-mime/**/*",
+      "./node_modules/esbuild/**/*",
+      "./node_modules/@esbuild/**/*"
+    ],
+    // The fleet page reads wrangler.toml to name the worker it is showing.
+    "/api/admin/ops/email-worker": ["./cloudflare/email-worker/wrangler.toml"]
   },
   async rewrites() {
     return {

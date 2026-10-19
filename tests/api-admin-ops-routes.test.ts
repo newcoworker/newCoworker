@@ -23,6 +23,7 @@ vi.mock("@/lib/admin/ops-jobs", async (importOriginal) => {
 });
 
 import { GET as listJobs, POST as createJob } from "@/app/api/admin/ops/jobs/route";
+import { GET as emailWorkerStatus } from "@/app/api/admin/ops/email-worker/route";
 import { GET as getJob } from "@/app/api/admin/ops/jobs/[jobId]/route";
 import { POST as cancelJob } from "@/app/api/admin/ops/jobs/[jobId]/cancel/route";
 import { POST as resumeJob } from "@/app/api/admin/ops/jobs/[jobId]/resume/route";
@@ -223,6 +224,47 @@ describe("POST /api/admin/ops/jobs", () => {
       dryRun: false
     }));
     expect(recordSystemLog).toHaveBeenCalledWith(expect.objectContaining({ event: "admin_ops_queued" }));
+  });
+
+  it("queues the email worker without a tenant box", async () => {
+    vi.mocked(listActiveVpsSshKeys).mockClear();
+    const dry = await createJob(
+      new Request("http://localhost/api/admin/ops/jobs", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ kind: "deploy_email_worker", scope: "fleet", dryRun: true })
+      })
+    );
+    expect(dry.status).toBe(202);
+    const dryBody = await dry.json();
+    expect(dryBody.data.job.params).toEqual({ versionId: "", deployedAt: "" });
+    expect(insertAdminOpsJob).toHaveBeenCalledWith(expect.objectContaining({
+      kind: "deploy_email_worker",
+      stepTotal: 1,
+      dryRun: true,
+      targets: [{ businessId: "platform", businessName: "nc-email-inbound", vpsId: "" }]
+    }));
+    expect(listActiveVpsSshKeys).not.toHaveBeenCalled();
+
+    const tenant = await createJob(
+      new Request("http://localhost/api/admin/ops/jobs", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ kind: "deploy_email_worker", scope: "tenant", businessId: BIZ, dryRun: true })
+      })
+    );
+    expect(tenant.status).toBe(400);
+
+    delete process.env.CLOUDFLARE_API_TOKEN;
+    delete process.env.CLOUDFLARE_ACCOUNT_ID;
+    const status = await emailWorkerStatus();
+    expect(status.status).toBe(200);
+    const statusBody = await status.json();
+    expect(statusBody.data.scriptName).toBe("nc-email-inbound");
+    expect(statusBody.data.missingEnv).toEqual(["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"]);
+
+    vi.mocked(requireAdmin).mockRejectedValueOnce(Object.assign(new Error("mfa"), { status: 403 }));
+    expect((await emailWorkerStatus()).status).toBe(403);
   });
 });
 

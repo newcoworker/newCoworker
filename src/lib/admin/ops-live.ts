@@ -5,6 +5,8 @@
  * The browser only receives redacted logs.
  */
 
+import { promises as fs } from "node:fs";
+import * as path from "node:path";
 import {
   getBusiness,
   listBusinesses,
@@ -47,6 +49,12 @@ import { runReadOnlyPostureReport } from "@/lib/vps/posture-report";
 import { redeployDeployClientTarget } from "../../../scripts/lib/deploy-client-run";
 import { resolveTenantVpsPublicIp } from "../../../scripts/lib/redeploy-tenant-vps";
 import { UPDATE_WORKER_REMOTE } from "@/lib/vps/update-worker-command";
+import {
+  bundleEmailWorker,
+  emailWorkerDir,
+  publishEmailWorker,
+  type EmailWorkerOutcome
+} from "@/lib/admin/email-worker-deploy";
 
 function hostinger(): HostingerClient {
   return new HostingerClient({
@@ -173,6 +181,19 @@ async function redeployOne(target: OpsTarget): Promise<{ ok: boolean; detail: st
   };
 }
 
+async function runEmailWorker(dryRun: boolean): Promise<EmailWorkerOutcome> {
+  const dir = emailWorkerDir();
+  const toml = await fs.readFile(path.join(dir, "wrangler.toml"), "utf8");
+  const script = await bundleEmailWorker(path.join(dir, "src", "index.ts"));
+  return publishEmailWorker({
+    toml,
+    script,
+    env: process.env,
+    fetchImpl: globalThis.fetch,
+    dryRun
+  });
+}
+
 function createLiveOpsDeps(): OpsRunnerDeps {
   return {
     now: () => new Date(),
@@ -226,7 +247,9 @@ function createLiveOpsDeps(): OpsRunnerDeps {
     migrateApply,
     redeployPreview,
     redeployOne,
-    swapTick: (job, log) => runSwapPhase(job, liveSwapDeps(log, job.id))
+    swapTick: (job, log) => runSwapPhase(job, liveSwapDeps(log, job.id)),
+    emailWorkerPreview: () => runEmailWorker(true),
+    deployEmailWorker: () => runEmailWorker(false)
   };
 }
 

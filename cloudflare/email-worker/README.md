@@ -18,6 +18,24 @@ catch-all, so platform mail is untouched.
 
 ## Deploy
 
+The admin fleet page (**Deploy email worker**) publishes the copy that is in
+that deployment. It calls the Cloudflare API, keeps `secret_text` bindings
+already on the script, replaces plain-text vars from `wrangler.toml`, then
+sets 100% of traffic to the new version. The page shows the version id and
+time Cloudflare is serving.
+
+The deployment needs:
+
+- `CLOUDFLARE_API_TOKEN`: Workers Scripts Read and Write. Read is the last
+  deployed line. Write uploads the version.
+- `CLOUDFLARE_ACCOUNT_ID`: the account that owns `nc-email-inbound`.
+
+These are the same variables the tunnel provisioner uses. A tunnel-only token
+can list the worker and still be refused on upload until Workers Scripts Write
+is added.
+
+`npx wrangler deploy` from this directory still works:
+
 ```bash
 cd cloudflare/email-worker
 npm install

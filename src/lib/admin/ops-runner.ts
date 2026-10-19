@@ -74,6 +74,20 @@ export type OpsRunnerDeps = {
    * fresh invocation. `wait` parks the job until a later probe.
    */
   swapTick: (job: OpsJobRow, log: (line: string) => void) => Promise<OpsSwapTick>;
+  emailWorkerPreview: () => Promise<{
+    ok: boolean;
+    detail: string;
+    output: string;
+    versionId: string | null;
+    deployedAt: string | null;
+  }>;
+  deployEmailWorker: () => Promise<{
+    ok: boolean;
+    detail: string;
+    output: string;
+    versionId: string | null;
+    deployedAt: string | null;
+  }>;
 };
 
 export type OpsIo = {
@@ -177,6 +191,19 @@ async function runOne(job: OpsJobRow, deps: OpsRunnerDeps): Promise<OpsSwapTick>
     const text = await deps.postureReport(job.scope === "tenant" ? job.business_id : null);
     note(job, deps, text.endsWith("\n") ? text : `${text}\n`);
     pushResult(job, { businessId: job.business_id ?? "", ok: true, detail: "report" });
+    return "next";
+  }
+
+  if (kind === "deploy_email_worker") {
+    const outcome = job.dry_run ? await deps.emailWorkerPreview() : await deps.deployEmailWorker();
+    note(job, deps, outcome.output ? `\n${outcome.output}\n` : "");
+    note(job, deps, `${outcome.detail}\n`);
+    if (outcome.versionId) {
+      const params: Record<string, unknown> = { ...job.params, versionId: outcome.versionId };
+      if (outcome.deployedAt) params.deployedAt = outcome.deployedAt;
+      job.params = params;
+    }
+    pushResult(job, { businessId: "platform", ok: outcome.ok, detail: outcome.detail });
     return "next";
   }
 
