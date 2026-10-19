@@ -5,6 +5,7 @@
  * parks the run and retries with backoff for 30 minutes, then sends.
  */
 import { readFileSync } from "node:fs";
+import { startFakeApp } from "./worker-integration/fake-app";
 import { describe, expect, it } from "vitest";
 import {
   BOOKING_PRECHECK_BOOKED_VAR,
@@ -294,5 +295,25 @@ describe("worker wiring", () => {
     expect(gate).not.toContain("BOOKING_PRECHECK_VAR] = new Date");
     expect(src).toContain("booking_precheck_hold.ts");
     expect(src).toContain("bookingPrecheckReadFromFetch");
+  });
+
+  it("keeps the fake platform listening for every worker-integration file", () => {
+    const config = readFileSync("vitest.worker-integration.config.ts", "utf8");
+    const setup = readFileSync("tests/worker-integration/fake-app-setup.ts", "utf8");
+    expect(config).toContain("./tests/worker-integration/fake-app-setup.ts");
+    expect(setup).toContain("startFakeApp");
+  });
+});
+
+describe("fake platform listener", () => {
+  it("reuses one server per process and lets a second close finish", async () => {
+    const first = await startFakeApp(0);
+    const again = await startFakeApp(0);
+    expect(again).toBe(first);
+    await first.close();
+    await first.close();
+    const restarted = await startFakeApp(0);
+    expect(restarted).not.toBe(first);
+    await restarted.close();
   });
 });

@@ -8,7 +8,10 @@
  *   - POST /api/internal/aiflow-booking-precheck, scripted per test (FIFO):
  *     answer `{ booked }` in the route's success envelope, an HTTP error
  *     status, or calendarUnread. Unscripted calls answer booked:false so
- *     unrelated scenarios never hang on this gate.
+ *     unrelated scenarios never hang on this gate. The suite starts one
+ *     server for every file (fake-app-setup.ts). A second startFakeApp in
+ *     the same process reuses it: a refused connection is an unread
+ *     calendar, and the worker would otherwise hold the send for 30 minutes.
  *   - POST /api/internal/contact-booking-context, scripted per test (FIFO):
  *     answer `{ line }` in the route's success envelope so the
  *     sms-inbound-worker's booking-status preamble line is assertable on the
@@ -69,7 +72,34 @@ export const FAKE_APP_PORT = Number(process.env.ITEST_FAKE_APP_PORT ?? 8978);
 
 type Scripted = { booked: boolean; calendarUnread?: boolean } | { status: number };
 
-export async function startFakeApp(port = FAKE_APP_PORT): Promise<FakeApp> {
+/**
+ * One listener per process. close() drops it so the next start can bind.
+ * A second close (the setup file and a test file both close) is a no-op,
+ * and it must not clear a newer listener that already replaced this one.
+ */
+let opening: Promise<FakeApp> | null = null;
+let generation = 0;
+
+export function startFakeApp(port = FAKE_APP_PORT): Promise<FakeApp> {
+  if (!opening) {
+    const gen = ++generation;
+    const release = () => {
+      if (generation === gen) opening = null;
+    };
+    opening = openFakeApp(port, release).catch((err: unknown) => {
+      release();
+      throw err;
+    });
+  }
+  return opening.then((app) => {
+    if (app.port !== port) {
+      throw new Error(`fake app already listening on ${app.port}, not ${port}`);
+    }
+    return app;
+  });
+}
+
+async function openFakeApp(port: number, release: () => void): Promise<FakeApp> {
   const precheckCalls: RecordedPrecheckCall[] = [];
   const scripted: Scripted[] = [];
   const bookingContextCalls: RecordedBookingContextCall[] = [];
@@ -155,6 +185,7 @@ export async function startFakeApp(port = FAKE_APP_PORT): Promise<FakeApp> {
     server.listen(port, "0.0.0.0", resolve);
   });
 
+  let closed = false;
   return {
     port,
     precheckCalls,
@@ -176,8 +207,14 @@ export async function startFakeApp(port = FAKE_APP_PORT): Promise<FakeApp> {
       bookingContextScripted.length = 0;
     },
     close: () =>
-      new Promise<void>((resolve, reject) =>
-        server.close((err) => (err ? reject(err) : resolve()))
-      )
+      new Promise<void>((resolve, reject) => {
+        if (closed) {
+          resolve();
+          return;
+        }
+        closed = true;
+        release();
+        server.close((err) => (err ? reject(err) : resolve()));
+      })
   };
 }

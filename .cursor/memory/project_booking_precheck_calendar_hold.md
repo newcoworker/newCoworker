@@ -32,3 +32,10 @@ completed.
 Do not treat a Google `calendarList` 403 as unread. That scope miss searches
 primary and must leave `incomplete` false, or every current Google tenant
 holds outreach for 30 minutes. See [[project_calendar_list_scope_fallback]].
+
+The worker-integration suite points `AIFLOW_PLATFORM_URL` at port 8978.
+A refused connection is an unread calendar, so `fake-app-setup.ts` starts
+the fake platform for every file and unscripted prechecks answer
+`booked: false`. `startFakeApp` reuses that listener in-process. Closing
+it twice is safe. Do not drop the setup file, or every send in a file that
+does not start its own fake app stays `queued`.
