@@ -231,7 +231,7 @@ export async function deletePromotion(
 }
 
 /** One page of a promotion's redemptions, newest first. */
-export const PROMOTION_REDEMPTIONS_PAGE_SIZE = 40;
+const PROMOTION_REDEMPTIONS_PAGE_SIZE = 40;
 const PROMOTION_REDEMPTIONS_PAGE_MAX = 100;
 
 export type PromotionRedemptionPage = {

@@ -10,7 +10,10 @@ import {
   type SubscriptionPeriodStripeCache
 } from "@/lib/db/subscriptions";
 import { recordPromotionRedemption } from "@/lib/db/promotions";
-import { recordPaidInvoicePromotionDiscount } from "@/lib/promotions/invoice-discount";
+import {
+  invoiceDiscountCents,
+  recordPaidInvoicePromotionDiscount
+} from "@/lib/promotions/invoice-discount";
 import { successResponse, errorResponse } from "@/lib/api-response";
 import { membershipPackAddonsForRow } from "@/lib/billing/membership-pack-addons";
 import { logger } from "@/lib/logger";
@@ -1117,11 +1120,15 @@ export async function POST(request: Request) {
           // invoice id. A stats miss must not fail the webhook: the
           // membership is already paid.
           try {
-            await recordPaidInvoicePromotionDiscount({
-              invoice,
-              subscription: stripeSub,
-              businessId: existing?.business_id ?? null
-            });
+            // invoiceDiscountCents is the same read the backfill script uses,
+            // so a zero-discount invoice never reaches the ledger.
+            if (invoiceDiscountCents(invoice) > 0) {
+              await recordPaidInvoicePromotionDiscount({
+                invoice,
+                subscription: stripeSub,
+                businessId: existing?.business_id ?? null
+              });
+            }
           } catch (err) {
             logger.warn("promotion invoice discount not recorded (non-fatal)", {
               eventId: event.id,

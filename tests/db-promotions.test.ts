@@ -15,7 +15,6 @@ import {
   listPromotionDiscountTotals,
   listPromotionRedemptionsPage,
   listPromotions,
-  PROMOTION_REDEMPTIONS_PAGE_SIZE,
   recordPromotionInvoiceDiscount,
   recordPromotionRedemption,
   updatePromotion,
@@ -389,7 +388,7 @@ describe("db/promotions", () => {
       rows: [REDEMPTION],
       nextCursor: null
     });
-    expect(ok.limit).toHaveBeenCalledWith(PROMOTION_REDEMPTIONS_PAGE_SIZE + 1);
+    expect(ok.limit).toHaveBeenCalledWith(41);
 
     const failing = redemptionPageClient({ data: null, error: { message: "bad" } });
     await expect(
