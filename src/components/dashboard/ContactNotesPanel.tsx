@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation";
 import { useTranslations } from "next-intl";
 import { Card } from "@/components/ui/Card";
 import { LocalDateTime } from "@/components/dashboard/LocalDateTime";
-import { NOTE_BODY_MAX, noteRelativeTime } from "@/lib/notes/core";
+import { NOTE_BODY_MAX, noteRelativeTime, omitNotesOnServerPage } from "@/lib/notes/core";
 import { InfiniteScrollFooter } from "@/components/dashboard/InfiniteScrollFooter";
 
 export type ContactNoteView = {
@@ -101,12 +101,15 @@ export function ContactNotesPanel(props: Props) {
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
   const serverKey = props.notes[0]?.id ?? "";
   const [seenKey, setSeenKey] = useState(serverKey);
-  if (seenKey !== serverKey) {
+  const serverPageChanged = seenKey !== serverKey;
+  if (serverPageChanged) {
     setSeenKey(serverKey);
     setExtra([]);
     setCursor(props.initialNextCursor ?? null);
   }
-  const notes = [...props.notes, ...extra];
+  const older = serverPageChanged ? [] : omitNotesOnServerPage(props.notes, extra);
+  if (!serverPageChanged && older.length !== extra.length) setExtra(older);
+  const notes = [...props.notes, ...older];
 
   const apiBase = `/api/dashboard/customers/${encodeURIComponent(
     props.customerE164
@@ -199,16 +202,26 @@ export function ContactNotesPanel(props: Props) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ body: editDraft })
     });
-    if (ok) setEditingId(null);
+    if (ok) {
+      setEditingId(null);
+      const savedBody = editDraft.trim();
+      const savedAt = new Date().toISOString();
+      setExtra((prev) =>
+        prev.map((row) =>
+          row.id === noteId ? { ...row, body: savedBody, updatedAt: savedAt } : row
+        )
+      );
+    }
     setBusyId(null);
   }
 
   async function deleteNote(noteId: string) {
     if (!window.confirm(t("deleteConfirm"))) return;
     setBusyId(noteId);
-    await request(`${apiBase}/${encodeURIComponent(noteId)}?${query}`, {
+    const ok = await request(`${apiBase}/${encodeURIComponent(noteId)}?${query}`, {
       method: "DELETE"
     });
+    if (ok) setExtra((prev) => prev.filter((row) => row.id !== noteId));
     setBusyId(null);
   }
 
