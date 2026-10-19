@@ -76,7 +76,7 @@ export type RenewalPromo = {
  * and every 12/24-month plan stay off. The post-term phase is a new price,
  * and the commitment schedule does not copy the coupon onto it.
  */
-export function promoStillAppliesAtRenewal(
+function promoStillAppliesAtRenewal(
   period: BillingPeriod,
   promotion: RenewalPromo
 ): promotion is NonNullable<RenewalPromo> {

@@ -13,7 +13,6 @@ import {
   getExistingCustomerMonthlyDisplay,
   getPlanListPriceCents,
   getPlanDueTodayCents,
-  promoStillAppliesAtRenewal,
   renewalPriceAfterPromo
 } from "@/lib/pricing";
 import { getPeriodPricing, PlanTier, BillingPeriod } from "@/lib/plans/tier";
@@ -162,7 +161,6 @@ describe("pricing", () => {
           duration: "forever"
         })
       ).toBe("$223.20/mo");
-      expect(promoStillAppliesAtRenewal("monthly", off20)).toBe(true);
     });
 
     it("keeps the list rate when the coupon ends on or before the renewal", () => {
@@ -190,14 +188,12 @@ describe("pricing", () => {
         "$279.00/mo"
       );
       expect(renewalPriceAfterPromo("standard", "monthly", null)).toBe("$279.00/mo");
-      expect(promoStillAppliesAtRenewal("monthly", null)).toBe(false);
     });
 
     it("keeps the list rate on a term plan, including a forever coupon", () => {
       const forever = { discountCents: 3780, duration: "forever" as const };
       expect(renewalPriceAfterPromo("standard", "annual", forever)).toBe("$209.00/mo");
       expect(renewalPriceAfterPromo("standard", "biennial", off20)).toBe("$189.00/mo");
-      expect(promoStillAppliesAtRenewal("annual", forever)).toBe(false);
     });
 
     it("clamps a stale or non-numeric discount to the list rate", () => {
