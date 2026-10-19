@@ -78,7 +78,7 @@ describe("calendarCheckForLead", () => {
   });
 
   it("reports a hit, a miss, and a thrown search", async () => {
-    const search = vi.fn().mockResolvedValueOnce({ events: [{ id: "e1" }], incomplete: false });
+    const search = vi.fn().mockResolvedValueOnce({ events: [{ id: "e1" }], incomplete: false, unreadable: false });
     const hit = await calendarCheckForLead(
       BIZ,
       { email: " Jane@Example.com ", phone: "none", name: "" },
@@ -92,7 +92,7 @@ describe("calendarCheckForLead", () => {
       days: 14
     });
 
-    search.mockResolvedValueOnce({ events: [], incomplete: false });
+    search.mockResolvedValueOnce({ events: [], incomplete: false, unreadable: false });
     const miss = await calendarCheckForLead(BIZ, { phone: "+15555550123", days: 7 }, { search });
     expect(miss).toEqual({ scheduled: false, reason: "clear" });
 
@@ -100,7 +100,7 @@ describe("calendarCheckForLead", () => {
     const failed = await calendarCheckForLead(BIZ, { name: "Jane Doe" }, { search });
     expect(failed).toEqual({ scheduled: false, reason: "search_failed" });
 
-    search.mockResolvedValue({ events: [], incomplete: false });
+    search.mockResolvedValue({ events: [], incomplete: false, unreadable: false });
     await calendarCheckForLead(BIZ, { email: "a@b.co", days: 99 }, { search });
     await calendarCheckForLead(BIZ, { email: "a@b.co", days: 0 }, { search });
     await calendarCheckForLead(BIZ, { email: "a@b.co", days: Number.NaN }, { search });
@@ -110,7 +110,7 @@ describe("calendarCheckForLead", () => {
   });
 
   it("uses the workspace calendar search when no search is injected", async () => {
-    vi.mocked(searchWorkspaceCalendars).mockResolvedValue({ events: [], incomplete: false });
+    vi.mocked(searchWorkspaceCalendars).mockResolvedValue({ events: [], incomplete: false, unreadable: false });
     const answer = await calendarCheckForLead(BIZ, { email: "a@b.co", days: 14 });
     expect(answer).toEqual({ scheduled: false, reason: "clear" });
     expect(searchWorkspaceCalendars).toHaveBeenCalledWith(BIZ, {

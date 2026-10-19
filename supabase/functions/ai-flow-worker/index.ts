@@ -26,6 +26,12 @@ import {
   BOOKING_PRECHECK_BOOKED_VAR,
   BOOKING_PRECHECK_STAMP_VAR
 } from "../_shared/ai_flows/calendar_check.ts";
+import {
+  applyBookingPrecheckHoldVars,
+  bookingPrecheckHoldState,
+  bookingPrecheckReadFromFetch,
+  decideBookingPrecheckHold
+} from "../_shared/ai_flows/booking_precheck_hold.ts";
 import { geminiTextGenerationConfig } from "../_shared/gemini_thinking.ts";
 import { serve } from "https://deno.land/std@0.208.0/http/server.ts";
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2.45.0";
@@ -1119,7 +1125,8 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
     // that watches appointment_booked jumps to that goal. A hit in any
     // other flow skips lead-facing sends (the owner is still notified).
     // Calendar-triggered runs are exempt: a reminder or a no-show follow-up
-    // is about the appointment, not a pitch to book one. Fails OPEN.
+    // is about the appointment, not a pitch to book one. When the calendar
+    // cannot be read, hold this message and retry for 30 minutes, then send.
     const precheckStamp = scope.vars[BOOKING_PRECHECK_VAR];
     const precheckStampMs = typeof precheckStamp === "string" ? Date.parse(precheckStamp) : NaN;
     const precheckFresh =
@@ -1135,9 +1142,56 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       // don't spend the platform round-trip on a message that won't send.
       (!step.when || evaluateStepCondition(step.when, scope))
     ) {
-      scope.vars[BOOKING_PRECHECK_VAR] = new Date().toISOString();
-      const bookedNow = await bookingPrecheckBooked(run);
-      scope.vars[BOOKING_PRECHECK_BOOKED_VAR] = bookedNow ? "1" : "0";
+      const nowMs = Date.now();
+      const read = await readBookingPrecheck(run);
+      const decision = decideBookingPrecheckHold(read, bookingPrecheckHoldState(scope.vars, nowMs));
+      applyBookingPrecheckHoldVars(scope.vars, decision, new Date(nowMs).toISOString());
+      if (decision.action === "hold") {
+        // Do not stamp a fresh "not booked" answer. The next claim rechecks.
+        const resumeIso = new Date(decision.resumeAtMs).toISOString();
+        stampResumeMarker(index);
+        const held = await updateRun(supabase, run.id, {
+          status: "queued",
+          current_step: index,
+          context: buildContext(scope, approval, routing),
+          earliest_claim_at: resumeIso,
+          claimed_at: null,
+          attempt_count: Math.max(0, run.attempt_count - 1)
+        });
+        if (!held) {
+          await stoppedMidExecutionLog(supabase, run, index);
+          return;
+        }
+        await systemLog(supabase, {
+          businessId: run.business_id,
+          source: "aiflow",
+          level: decision.log.level,
+          event: decision.log.event,
+          message: decision.log.message,
+          payload: {
+            run_id: run.id,
+            flow_id: run.flow_id,
+            step_index: index,
+            ...decision.log.payload
+          }
+        });
+        return;
+      }
+      if (decision.log) {
+        await systemLog(supabase, {
+          businessId: run.business_id,
+          source: "aiflow",
+          level: decision.log.level,
+          event: decision.log.event,
+          message: decision.log.message,
+          payload: {
+            run_id: run.id,
+            flow_id: run.flow_id,
+            step_index: index,
+            ...decision.log.payload
+          }
+        });
+      }
     }
     if (
       scope.vars[BOOKING_PRECHECK_BOOKED_VAR] === "1" &&
@@ -2096,7 +2150,7 @@ async function threadActiveSince(
   }
 }
 
-/** The pre-send gate must answer well inside a tick; beyond this, fail open. */
+/** The pre-send gate must answer well inside a tick. Past this, the read is unread and the send waits. */
 const BOOKING_PRECHECK_TIMEOUT_MS = 8_000;
 
 /**
@@ -2125,12 +2179,13 @@ function findBookingGoalAhead(
 
 /**
  * Ask the platform whether this run's lead already holds an active
- * future-start booking on the connected provider (Calendly, Vagaro or
- * Acuity) via POST /api/internal/aiflow-booking-precheck. Fails OPEN
- * (false) on missing config, timeout, non-2xx, or malformed payload; on
- * Calendly the young-run booking-goal sweep remains the safety net.
+ * future-start booking, via POST /api/internal/aiflow-booking-precheck.
+ * A timeout, a thrown request, HTTP 429 or 5xx, a body that will not parse,
+ * or calendarUnread holds the message. Missing config and any other 4xx
+ * stay clear so the send proceeds. On Calendly the young-run sweep remains
+ * the safety net for a provider that answered and found nothing.
  */
-async function bookingPrecheckBooked(run: RunRow): Promise<boolean> {
+async function readBookingPrecheck(run: RunRow) {
   const base = (
     Deno.env.get("AIFLOW_PLATFORM_URL") ??
     Deno.env.get("NEXT_PUBLIC_APP_URL") ??
@@ -2139,7 +2194,16 @@ async function bookingPrecheckBooked(run: RunRow): Promise<boolean> {
     .trim()
     .replace(/\/$/, "");
   const secret = Deno.env.get("INTERNAL_CRON_SECRET") ?? "";
-  if (!base || !secret) return false;
+  if (!base || !secret) {
+    return bookingPrecheckReadFromFetch({
+      configured: false,
+      error: null,
+      httpStatus: null,
+      booked: false,
+      calendarUnread: false,
+      bodyUnreadable: false
+    });
+  }
   try {
     const res = await fetch(`${base}/api/internal/aiflow-booking-precheck`, {
       method: "POST",
@@ -2153,15 +2217,46 @@ async function bookingPrecheckBooked(run: RunRow): Promise<boolean> {
     if (!res.ok) {
       console.error("booking precheck answered", res.status);
       await res.body?.cancel();
-      return false;
+      return bookingPrecheckReadFromFetch({
+        configured: true,
+        error: null,
+        httpStatus: res.status,
+        booked: false,
+        calendarUnread: false,
+        bodyUnreadable: false
+      });
     }
-    const payload = (await res.json().catch(() => null)) as {
-      data?: { booked?: boolean };
-    } | null;
-    return payload?.data?.booked === true;
+    const payload = (await res.json().catch(() => undefined)) as
+      | { data?: { booked?: boolean; calendarUnread?: boolean } }
+      | undefined;
+    if (!payload || typeof payload !== "object") {
+      return bookingPrecheckReadFromFetch({
+        configured: true,
+        error: null,
+        httpStatus: res.status,
+        booked: false,
+        calendarUnread: false,
+        bodyUnreadable: true
+      });
+    }
+    return bookingPrecheckReadFromFetch({
+      configured: true,
+      error: null,
+      httpStatus: res.status,
+      booked: payload.data?.booked === true,
+      calendarUnread: payload.data?.calendarUnread === true,
+      bodyUnreadable: false
+    });
   } catch (e) {
     console.error("booking precheck unreachable", e);
-    return false;
+    return bookingPrecheckReadFromFetch({
+      configured: true,
+      error: e,
+      httpStatus: null,
+      booked: false,
+      calendarUnread: false,
+      bodyUnreadable: false
+    });
   }
 }
 

@@ -42,6 +42,11 @@ import { fileURLToPath } from "node:url";
  *
  * No coverage (the code under test runs in the edge runtime container, not
  * this process). Serial: scenarios share one worker and tick it globally.
+ *
+ * fake-app-setup.ts listens on 8978 for the whole file. The worker's
+ * booking precheck holds a send when that port refuses the connection, so
+ * every file needs the default booked:false answer, not only the suites
+ * that script a precheck.
  */
 export default defineConfig({
   resolve: {
@@ -56,6 +61,7 @@ export default defineConfig({
     // Fails fast with an actionable message when the local stack itself is the
     // problem (unreachable, no key, or missing the Data API grants).
     globalSetup: ["./tests/worker-integration/preflight.ts"],
+    setupFiles: ["./tests/worker-integration/fake-app-setup.ts"],
     testTimeout: 120_000,
     hookTimeout: 60_000,
     fileParallelism: false,

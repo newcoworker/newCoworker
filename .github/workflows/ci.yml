@@ -269,8 +269,9 @@ jobs:
             echo "ROWBOAT_CHAT_URL_TEMPLATE=http://${GW}:8977/chat"
             echo "ROWBOAT_DEFAULT_PROJECT_ID=itest-project"
             echo "ROWBOAT_VPS_CHAT_BEARER=itest-rowboat-bearer"
-            # The calendly-booking-goal-gap suite runs a fake platform app
-            # (port 8978) for the worker's pre-send booking precheck; the
+            # The worker-integration suite listens on 8978 (fake-app-setup.ts)
+            # for the pre-send booking precheck. A refused connection holds
+            # the send, so the listener has to be up for every file. The
             # per-tick email/calendar poll kicks answer 200 there too.
             echo "AIFLOW_PLATFORM_URL=http://${GW}:8978"
             # sms-reply-short-links suite: the shortener needs a base URL
