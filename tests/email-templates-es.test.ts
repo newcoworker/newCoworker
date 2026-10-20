@@ -255,4 +255,18 @@ describe("Spanish payment-declined email", () => {
     expect(text).toMatch(/octubre/i);
     expect(text).toMatch(/Reanudar/);
   });
+
+  it("localizes the retry notice without saying the workspace is paused", () => {
+    const { text } = buildPaymentDeclinedEmail({
+      recipientEmail: TO,
+      siteUrl: SITE,
+      failureDetail: "Visa ending 4242",
+      retrying: true,
+      nextRetryLabel: "22 de octubre de 2026, 9:25 a.m. MST",
+      locale: "es"
+    });
+    expect(text).toContain("22 de octubre de 2026, 9:25 a.m. MST");
+    expect(text).toMatch(/sigue activo/i);
+    expect(text).not.toMatch(/en pausa/i);
+  });
 });

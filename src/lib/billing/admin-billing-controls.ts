@@ -11,9 +11,10 @@
  * PAUSE uses `pause_collection` with behavior "void": Stripe keeps generating
  * invoices on schedule but voids them, so the tenant is comped and no payment
  * is attempted (no dunning, no `invoice.payment_failed`). Critically,
- * `pause_collection` leaves `subscription.status` alone, the Stripe webhook
- * tears a tenant down when the status becomes past_due/unpaid/paused, and a
- * comped tenant must never hit that path.
+ * `pause_collection` leaves `subscription.status` alone. The Stripe webhook
+ * tears a tenant down when the status becomes unpaid or paused. past_due is
+ * Stripe's retry window and does not cancel. A comped tenant must never hit
+ * the unpaid or paused path.
  *
  * A pause freezes the rest of billing too (Brian, 2026-10-05): bundled pack
  * expiry, priority-support coverage, and the priority-support subscription's

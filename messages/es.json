@@ -4244,7 +4244,10 @@
       "whatFailed": "El cargo falló: {detail}.",
       "grace": "Tu espacio permanece en pausa. Conservamos tus datos hasta el {date}. El servicio puede detenerse después de esa fecha si no actualizas el pago.",
       "graceGeneric": "Tu espacio permanece en pausa. Conservamos tus datos durante 30 días. El servicio puede detenerse después de esa fecha si no actualizas el pago.",
-      "next": "Actualiza tu tarjeta y paga desde facturación para restaurar el acceso. Reanudar está ahí; el acceso vuelve cuando el pago se complete."
+      "next": "Actualiza tu tarjeta y paga desde facturación para restaurar el acceso. Reanudar está ahí; el acceso vuelve cuando el pago se complete.",
+      "retryWhen": "El próximo intento de cobro es {when}.",
+      "retryWhenUnknown": "Stripe reintentará este cargo. Tu suscripción sigue activa.",
+      "retryNext": "Puedes actualizar tu tarjeta desde facturación antes del próximo intento. Tu espacio sigue activo mientras se reintentan los cobros."
     },
     "cancelConfirmation": {
       "periodEndSubject": "Tu suscripción de NewCoworker está programada para terminar",

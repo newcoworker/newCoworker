@@ -22,9 +22,10 @@ export type SubscriptionRow = {
   stripe_subscription_id: string | null;
   tier: "starter" | "standard" | "enterprise";
   /**
-   * DB status enum. App code never writes `past_due`, payment failures flip
-   * directly to `canceled` with `grace_ends_at` set, per the lifecycle plan.
-   * `past_due` is kept in the type for back-compat with historical rows.
+   * DB status enum. App code never writes `past_due`. A retryable decline
+   * leaves the row active while Stripe retries. A terminal failure flips
+   * the row to `canceled` with `grace_ends_at` set. `past_due` stays in
+   * the type for historical rows.
    */
   status: "active" | "past_due" | "canceled" | "pending";
   billing_period: BillingPeriod | null;

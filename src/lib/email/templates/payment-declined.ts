@@ -16,8 +16,12 @@ export type PaymentDeclinedInput = {
   siteUrl: string;
   /** Human summary of what failed, e.g. "Amex ending 3042, declined (do_not_honor)". */
   failureDetail: string;
-  /** ISO grace deadline when known. */
+  /** ISO grace deadline when known. Ignored when `retrying` is true. */
   graceEndsAt?: string | null;
+  /** Stripe is still retrying. The workspace stays active. */
+  retrying?: boolean;
+  /** Already formatted in the business timezone, e.g. "October 22, 2026, 9:25 AM MST". */
+  nextRetryLabel?: string | null;
   timeZone?: string;
   locale?: AppLocale;
 };
@@ -37,12 +41,21 @@ export function buildPaymentDeclinedEmail(input: PaymentDeclinedInput): PaymentD
   const graceEnds = input.graceEndsAt
     ? emailDate(new Date(input.graceEndsAt), locale, input.timeZone)
     : null;
-  const textLines = [
-    c.lead,
-    fmtEmail(c.whatFailed, { detail: input.failureDetail }),
-    graceEnds ? fmtEmail(c.grace, { date: graceEnds }) : c.graceGeneric,
-    c.next
-  ];
+  const textLines = input.retrying
+    ? [
+        c.lead,
+        fmtEmail(c.whatFailed, { detail: input.failureDetail }),
+        input.nextRetryLabel
+          ? fmtEmail(c.retryWhen, { when: input.nextRetryLabel })
+          : c.retryWhenUnknown,
+        c.retryNext
+      ]
+    : [
+        c.lead,
+        fmtEmail(c.whatFailed, { detail: input.failureDetail }),
+        graceEnds ? fmtEmail(c.grace, { date: graceEnds }) : c.graceGeneric,
+        c.next
+      ];
   const text = [...textLines, copy.ncSignoff].join("\n\n");
   const html = buildBrandedEmailHtml({
     siteUrl: normalizedSite,

@@ -11,6 +11,7 @@
 import { after as nextAfter } from "next/server";
 import { logger } from "@/lib/logger";
 import { sendOwnerEmail } from "@/lib/email/client";
+import { recordBillingOwnerEmail } from "@/lib/db/email-log";
 import { sendOpsSubscriptionCanceledEmail } from "@/lib/email/ops-notify";
 import { buildCancelConfirmationEmail } from "@/lib/email/templates/cancel-confirmation";
 import { resolveOwnerUiLocaleForEmail } from "@/lib/i18n/owner-locale";
@@ -172,8 +173,10 @@ async function notifyExternalCancelEmails(args: {
   const siteUrl = (process.env.NEXT_PUBLIC_APP_URL ?? "[REDACTED]").replace(/\/$/, "");
   const apiKey = process.env.RESEND_API_KEY;
   if (apiKey && ownerEmail) {
+    let subject = "";
+    let text = "";
     try {
-      const { subject, text, html } = buildCancelConfirmationEmail({
+      const built = buildCancelConfirmationEmail({
         reason: "stripe_external",
         effectiveAt: existing.canceled_at ?? now.toISOString(),
         graceEndsAt: existing.grace_ends_at,
@@ -185,11 +188,38 @@ async function notifyExternalCancelEmails(args: {
         locale: await resolveOwnerUiLocaleForEmail(ownerEmail),
         ...(business?.timezone ? { timeZone: business.timezone } : {})
       });
-      await sendOwnerEmail(apiKey, ownerEmail, subject, { text, html });
+      subject = built.subject;
+      text = built.text;
+      const providerMessageId = await sendOwnerEmail(apiKey, ownerEmail, subject, {
+        text,
+        html: built.html
+      });
+      await recordBillingOwnerEmail({
+        businessId: existing.business_id,
+        toEmail: ownerEmail,
+        template: "cancel-confirmation",
+        subject,
+        bodyText: text,
+        providerMessageId: providerMessageId ?? null,
+        status: "sent"
+      });
     } catch (err) {
+      const errorMessage = err instanceof Error ? err.message : String(err);
+      if (subject) {
+        await recordBillingOwnerEmail({
+          businessId: existing.business_id,
+          toEmail: ownerEmail,
+          template: "cancel-confirmation",
+          subject,
+          bodyText: text,
+          providerMessageId: null,
+          status: "failed",
+          errorMessage
+        });
+      }
       logger.warn("owner cancel-confirmation email failed on stripe_external notify-only", {
         businessId: existing.business_id,
-        error: err instanceof Error ? err.message : String(err)
+        error: errorMessage
       });
     }
   } else if (!apiKey) {

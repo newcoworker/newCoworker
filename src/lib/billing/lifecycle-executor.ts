@@ -64,6 +64,7 @@ import { resolvePaidThroughForBillingSub } from "@/lib/hostinger/paid-through";
 import type { VpsSize } from "@/lib/vps/size";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { sendOwnerEmail } from "@/lib/email/client";
+import { recordBillingOwnerEmail } from "@/lib/db/email-log";
 import { sendOpsDidReleaseFailedEmail } from "@/lib/email/ops-notify";
 import { buildCancelConfirmationEmail } from "@/lib/email/templates/cancel-confirmation";
 import { buildRefundIssuedEmail } from "@/lib/email/templates/refund-issued";
@@ -832,7 +833,16 @@ async function runEmailOp(
         hostingerExpiresAt: op.hostingerExpiresAt ?? null,
         nowMs: Date.now()
       });
-      await send(apiKey, op.toEmail, subject, { text, html });
+      await sendBillingOwnerEmail({
+        apiKey,
+        send,
+        businessId: op.businessId,
+        toEmail: op.toEmail,
+        template: "cancel-confirmation",
+        subject,
+        text,
+        html
+      });
       return;
     }
     case "send_ops_subscription_canceled": {
@@ -879,7 +889,16 @@ async function runEmailOp(
         siteUrl,
         locale: await resolveOwnerUiLocaleForEmail(op.toEmail)
       });
-      await send(apiKey, op.toEmail, subject, { text, html });
+      await sendBillingOwnerEmail({
+        apiKey,
+        send,
+        businessId: op.businessId,
+        toEmail: op.toEmail,
+        template: "refund-issued",
+        subject,
+        text,
+        html
+      });
       return;
     }
     case "send_ops_vps_deletion_request": {
@@ -908,6 +927,46 @@ async function runEmailOp(
       });
       return;
     }
+  }
+}
+
+async function sendBillingOwnerEmail(args: {
+  apiKey: string;
+  send: typeof sendOwnerEmail;
+  businessId: string;
+  toEmail: string;
+  template: "cancel-confirmation" | "refund-issued";
+  subject: string;
+  text: string;
+  html: string;
+}): Promise<void> {
+  try {
+    const providerMessageId = await args.send(args.apiKey, args.toEmail, args.subject, {
+      text: args.text,
+      html: args.html
+    });
+    await recordBillingOwnerEmail({
+      businessId: args.businessId,
+      toEmail: args.toEmail,
+      template: args.template,
+      subject: args.subject,
+      bodyText: args.text,
+      providerMessageId: providerMessageId ?? null,
+      status: "sent"
+    });
+  } catch (err) {
+    const errorMessage = err instanceof Error ? err.message : String(err);
+    await recordBillingOwnerEmail({
+      businessId: args.businessId,
+      toEmail: args.toEmail,
+      template: args.template,
+      subject: args.subject,
+      bodyText: args.text,
+      providerMessageId: null,
+      status: "failed",
+      errorMessage
+    });
+    throw err;
   }
 }
 
