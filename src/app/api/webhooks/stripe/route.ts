@@ -80,7 +80,15 @@ import {
   dispatchExternalStripeCancel,
   stripeCancellationDetailsLabel
 } from "@/lib/billing/external-stripe-cancel";
-import { stampPaymentFailedCancel, canceledMirrorPatch } from "@/lib/billing/payment-failed";
+import {
+  stampPaymentFailedCancel,
+  canceledMirrorPatch,
+  decidePaymentFailureAction,
+  loadPaymentFailureSnapshot,
+  subscriptionStatusRequiresPaymentFailureCancel,
+  type InvoiceLike,
+  type PaymentFailureLookup
+} from "@/lib/billing/payment-failed";
 import { notifyInvoicePaymentFailed } from "@/lib/billing/payment-failed-notify";
 import {
   applyPrioritySupportInvoicePaid,
@@ -270,18 +278,32 @@ export async function POST(request: Request) {
               eventId: event.id
             });
           }
-          // Lifecycle rewrite: `past_due` / `unpaid` / `paused` are NOT
-          // valid app states. When Stripe reports those we dispatch the
-          // auto-cancel-on-payment-failure action, which walks the normal
-          // cancel flow (backup, stop VM, cancel Hostinger billing, grace
-          // window). For everything else we keep the existing status
-          // mirror since it's already correct.
-          const lifecycleCancelStatuses: ReadonlySet<Stripe.Subscription.Status> = new Set([
-            "past_due",
-            "unpaid",
-            "paused"
-          ]);
-          if (lifecycleCancelStatuses.has(sub.status) && existing.status === "active") {
+          // past_due is Stripe's Smart Retries window. Canceling on that
+          // status is what stopped Scar Fairy's retries on Oct 20 2026.
+          // unpaid and paused mean collection has stopped, so those still
+          // dispatch auto-cancel (backup, stop VM, cancel Hostinger billing,
+          // grace). An admin pause_collection comp stays status active and
+          // does not enter this branch. For everything else we keep the
+          // existing status mirror.
+          if (sub.status === "past_due") {
+            logger.info(
+              existing.status === "active"
+                ? "subscription past_due during Stripe retries; not auto-canceling"
+                : "Ignoring Stripe past_due for non-active lifecycle row",
+              {
+                businessId: existing.business_id,
+                stripeSubscriptionId: sub.id,
+                stripeStatus: sub.status,
+                dbStatus: existing.status,
+                eventId: event.id
+              }
+            );
+            break;
+          }
+          if (
+            subscriptionStatusRequiresPaymentFailureCancel(sub.status) &&
+            existing.status === "active"
+          ) {
             // Schedule the autoCancel plan to run AFTER the 200 ack so we
             // don't exceed Stripe's ~30s webhook ack window (which would
             // trigger a retry and double-dispatch the plan). Must use
@@ -313,7 +335,7 @@ export async function POST(request: Request) {
             });
             break;
           }
-          if (lifecycleCancelStatuses.has(sub.status)) {
+          if (subscriptionStatusRequiresPaymentFailureCancel(sub.status)) {
             logger.info("Ignoring Stripe dunning status for non-active lifecycle row", {
               businessId: existing.business_id,
               stripeSubscriptionId: sub.id,
@@ -1156,7 +1178,8 @@ export async function POST(request: Request) {
         break;
       }
 
-      case "invoice.payment_failed": {
+      case "invoice.payment_failed":
+      case "invoice.marked_uncollectible": {
         const invoice = event.data.object as Stripe.Invoice;
         const subscriptionId = getInvoiceSubscriptionId(invoice);
 
@@ -1165,32 +1188,32 @@ export async function POST(request: Request) {
         const existing = await getSubscriptionByStripeSubscriptionId(subscriptionId);
         if (!existing) break;
 
-        // Lifecycle policy (blocker B2): there is no `past_due` state any more.
-        //  - `active` subs → `autoCancelOnPaymentFailure` (backup, stop VM,
-        //    cancel Hostinger billing, grace window, NO refund).
-        //  - `pending` subs (never activated) → leave UNTOUCHED. The PR
-        //    design treats `pending → discard` as the correct semantic:
-        //    the parallel `checkout.session.async_payment_failed` handler
-        //    above intentionally takes no DB action and lets the
-        //    abandoned-signup sweep prune the row + business.
-        //    Flipping `status="canceled"` here would create a row whose
-        //    appearance on the dashboard (PlanCard `status === "canceled"`
-        //    branch) misleads a user who never actually had an active
-        //    workspace into thinking they had service that was taken
-        //    away. We emit a single info log so operators can still
-        //    correlate failed-first-payment Stripe events to the row.
-        //  - `canceled` / `canceled_in_grace` → ignore; this is likely the
-        //    dunning tail for an already-canceled subscription and we've
-        //    already run the teardown.
+        // A first soft decline stays active so Stripe Smart Retries can run.
+        // Cancel (backup, stop VM, cancel Hostinger billing, grace, no
+        // refund) only for a hard decline, exhausted retries, or an
+        // uncollectible invoice. Pending rows stay pending for the
+        // abandoned-signup sweep: flipping them to canceled would show a
+        // "canceled" plan card for a workspace that was never provisioned.
+        // Already-canceled rows are the dunning tail; teardown already ran.
         if (existing.status === "active") {
           const dispatchBusinessId = existing.business_id;
           const dispatchEventId = event.id;
+          const snapshot = await loadPaymentFailureSnapshot(
+            invoice as InvoiceLike,
+            stripePaymentFailureLookup()
+          );
+          if (event.type === "invoice.marked_uncollectible") {
+            snapshot.invoiceStatus = "uncollectible";
+          }
+          const decision = decidePaymentFailureAction(snapshot);
+          const willAutoCancel = decision.action === "cancel";
           try {
             await notifyInvoicePaymentFailed({
               existing,
               invoice,
               stripeSubscriptionId: subscriptionId,
-              willAutoCancel: true
+              willAutoCancel,
+              snapshot
             });
           } catch (err) {
             logger.error("invoice.payment_failed notify threw", {
@@ -1199,21 +1222,36 @@ export async function POST(request: Request) {
               error: err instanceof Error ? err.message : String(err)
             });
           }
-          after(async () => {
-            try {
-              await dispatchAutoCancelOnPaymentFailure({
-                businessId: dispatchBusinessId,
-                reason: "invoice.payment_failed",
-                eventId: dispatchEventId
-              });
-            } catch (err) {
-              logger.error("autoCancelOnPaymentFailure dispatcher threw (background)", {
-                businessId: dispatchBusinessId,
-                eventId: dispatchEventId,
-                error: err instanceof Error ? err.message : String(err)
-              });
-            }
-          });
+          if (willAutoCancel) {
+            const dispatchReason =
+              event.type === "invoice.marked_uncollectible"
+                ? "invoice.marked_uncollectible"
+                : `invoice.payment_failed:${decision.reason}`;
+            after(async () => {
+              try {
+                await dispatchAutoCancelOnPaymentFailure({
+                  businessId: dispatchBusinessId,
+                  reason: dispatchReason,
+                  eventId: dispatchEventId
+                });
+              } catch (err) {
+                logger.error("autoCancelOnPaymentFailure dispatcher threw (background)", {
+                  businessId: dispatchBusinessId,
+                  eventId: dispatchEventId,
+                  error: err instanceof Error ? err.message : String(err)
+                });
+              }
+            });
+          } else {
+            logger.info("invoice.payment_failed left for Stripe retries", {
+              businessId: dispatchBusinessId,
+              invoiceId: invoice.id,
+              reason: decision.reason,
+              attemptCount: snapshot.attemptCount,
+              nextPaymentAttemptUnix: snapshot.nextPaymentAttemptUnix,
+              eventId: dispatchEventId
+            });
+          }
         } else if (existing.status === "pending") {
           // Match `checkout.session.async_payment_failed` above: leave
           // the pending row untouched and let the abandoned-subs
@@ -1253,9 +1291,10 @@ export async function POST(request: Request) {
 
 /**
  * Fire the lifecycle `autoCancelOnPaymentFailure` plan for a business. Used by
- * both `invoice.payment_failed` (dunning exhausted) and
- * `customer.subscription.updated` when Stripe moves the sub into a terminal
- * dunning state (`past_due`, `unpaid`, `paused`). Never refunds.
+ * `invoice.payment_failed` / `invoice.marked_uncollectible` once the
+ * decision table says cancel, and `customer.subscription.updated` when
+ * Stripe moves the sub to unpaid or paused. past_due is the retry window
+ * and does not dispatch. Never refunds.
  *
  * Call sites invoke this WITHOUT `await` (fire-and-forget) because the
  * plan includes minutes-long SSH backup + Hostinger teardown that would
@@ -1268,6 +1307,19 @@ export async function POST(request: Request) {
  * Stripe will retry, and by the time we get here the subscription is already
  * canceled on the Stripe side.
  */
+function stripePaymentFailureLookup(): PaymentFailureLookup {
+  const stripe = getStripe();
+  return {
+    retrieveInvoice: (id) =>
+      stripe.invoices.retrieve(id, {
+        expand: ["payments.data.payment.payment_intent"]
+      }),
+    retrievePaymentIntent: (id) =>
+      stripe.paymentIntents.retrieve(id, { expand: ["latest_charge"] }),
+    retrieveCharge: (id) => stripe.charges.retrieve(id)
+  };
+}
+
 async function dispatchAutoCancelOnPaymentFailure(params: {
   businessId: string;
   reason: string;

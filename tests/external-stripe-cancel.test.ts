@@ -13,7 +13,8 @@ const {
   sendOpsCanceledMock,
   loggerWarnMock,
   loggerInfoMock,
-  loggerErrorMock
+  loggerErrorMock,
+  recordBillingOwnerEmailMock
 } = vi.hoisted(() => ({
   loadLifecycleContextMock: vi.fn(),
   executeFastMock: vi.fn(),
@@ -25,7 +26,8 @@ const {
   sendOpsCanceledMock: vi.fn(),
   loggerWarnMock: vi.fn(),
   loggerInfoMock: vi.fn(),
-  loggerErrorMock: vi.fn()
+  loggerErrorMock: vi.fn(),
+  recordBillingOwnerEmailMock: vi.fn().mockResolvedValue(undefined)
 }));
 
 vi.mock("@/lib/billing/lifecycle-loader", () => ({
@@ -52,6 +54,10 @@ vi.mock("@/lib/db/businesses", () => ({
 
 vi.mock("@/lib/email/client", () => ({
   sendOwnerEmail: sendOwnerEmailMock
+}));
+
+vi.mock("@/lib/db/email-log", () => ({
+  recordBillingOwnerEmail: recordBillingOwnerEmailMock
 }));
 
 vi.mock("@/lib/email/ops-notify", () => ({
@@ -81,6 +87,7 @@ import {
   dispatchExternalStripeCancel,
   stripeCancellationDetailsLabel
 } from "@/lib/billing/external-stripe-cancel";
+import { resolveOwnerUiLocaleForEmail } from "@/lib/i18n/owner-locale";
 
 function makeSub(overrides: Partial<SubscriptionRow> = {}): SubscriptionRow {
   return {
@@ -393,6 +400,7 @@ describe("dispatchExternalStripeCancel", () => {
   });
 
   it("stamps stripe_external and emails owner plus ops for a canceled null-reason row", async () => {
+    sendOwnerEmailMock.mockResolvedValueOnce("re_ext_1");
     const existing = makeSub({
       status: "canceled",
       cancel_reason: null,
@@ -434,6 +442,15 @@ describe("dispatchExternalStripeCancel", () => {
         cancelReason: "stripe_external",
         cancelPath: "stripe_external",
         stripeCancellationDetails: "cancellation_requested"
+      })
+    );
+    expect(recordBillingOwnerEmailMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        businessId: "biz-1",
+        toEmail: "selena@example.com",
+        template: "cancel-confirmation",
+        status: "sent",
+        providerMessageId: "re_ext_1"
       })
     );
   });
@@ -540,6 +557,54 @@ describe("dispatchExternalStripeCancel", () => {
       expect.objectContaining({ error: "string fail" })
     );
     expect(sendOpsCanceledMock).toHaveBeenCalledTimes(2);
+    expect(recordBillingOwnerEmailMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        businessId: "biz-1",
+        toEmail: "selena@example.com",
+        template: "cancel-confirmation",
+        status: "failed",
+        errorMessage: "smtp down"
+      })
+    );
+    expect(recordBillingOwnerEmailMock).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "failed", errorMessage: "string fail" })
+    );
+  });
+
+  it("sends the owner email without a timezone when the business has none", async () => {
+    getBusinessMock.mockResolvedValueOnce({
+      name: "Scar Fairy",
+      owner_name: "Selena",
+      owner_email: "selena@example.com"
+    });
+    await dispatchExternalStripeCancel({
+      existing: makeSub({ status: "canceled" }),
+      eventId: "evt_notz",
+      stripeSubscriptionId: "sub_stripe_1",
+      cancellationDetails: null,
+      now: NOW
+    });
+    expect(sendOwnerEmailMock).toHaveBeenCalled();
+    expect(recordBillingOwnerEmailMock).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "sent", template: "cancel-confirmation" })
+    );
+  });
+
+  it("does not log an email when the locale lookup throws before the message is built", async () => {
+    vi.mocked(resolveOwnerUiLocaleForEmail).mockRejectedValueOnce(new Error("locale down"));
+    await dispatchExternalStripeCancel({
+      existing: makeSub({ status: "canceled" }),
+      eventId: "evt_locale",
+      stripeSubscriptionId: "sub_stripe_1",
+      cancellationDetails: null,
+      now: NOW
+    });
+    expect(recordBillingOwnerEmailMock).not.toHaveBeenCalled();
+    expect(loggerWarnMock).toHaveBeenCalledWith(
+      "owner cancel-confirmation email failed on stripe_external notify-only",
+      expect.objectContaining({ error: "locale down" })
+    );
+    expect(sendOpsCanceledMock).toHaveBeenCalled();
   });
 
   it("falls back to localhost site URL and a missing business row", async () => {

@@ -20,7 +20,8 @@
  *   * cancelAtPeriodEnd, stops auto-renew; stays active till period end
  *   * undoCancelAtPeriodEnd, re-enables auto-renew; must still be active
  *   * reactivate, user produces a fresh checkout during grace
- *   * autoCancelOnPaymentFailure, webhook dispatch on invoice.payment_failed
+ *   * autoCancelOnPaymentFailure, terminal payment failure only: hard
+ *     decline, retries exhausted, uncollectible, or Stripe unpaid/paused
  *   * adminForceCancel, operator-triggered immediate wipe, no grace
  *   * graceExpiredWipe, cron-triggered at grace_ends_at
  *

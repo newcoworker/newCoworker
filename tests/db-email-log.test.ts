@@ -27,6 +27,7 @@ import {
   listEmailLogForAddress,
   recordInboundTriggerEmail,
   recordNotificationEmail,
+  recordBillingOwnerEmail,
   recordOutboundAssistantEmail,
   linkTenantMailboxInboundRun,
   recordTenantMailboxInbound,
@@ -714,6 +715,99 @@ describe("recordNotificationEmail", () => {
     defaultClientSpy.mockResolvedValue({ from: vi.fn(() => ({ insert })) });
     await recordNotificationEmail(input);
     expect(insert).toHaveBeenCalled();
+  });
+});
+
+describe("recordBillingOwnerEmail", () => {
+  const input = {
+    businessId: "6cc2d7ba-a007-49d4-93a4-586967e147f1",
+    toEmail: "selena@example.com",
+    template: "payment-declined",
+    subject: "Your subscription payment was declined",
+    bodyText: "z".repeat(600),
+    providerMessageId: "re_1",
+    status: "sent" as const
+  };
+
+  beforeEach(() => {
+    delete process.env.MAILER_EMAIL;
+  });
+
+  it("logs a sent billing email under source notification with billing labels", async () => {
+    process.env.MAILER_EMAIL = "  billing@example.com  ";
+    const insert = vi.fn().mockResolvedValue({ error: null });
+    const db = { from: vi.fn(() => ({ insert })) };
+    await recordBillingOwnerEmail(input, db as never);
+    expect(db.from).toHaveBeenCalledWith("email_log");
+    expect(insert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        business_id: "6cc2d7ba-a007-49d4-93a4-586967e147f1",
+        to_email: "selena@example.com",
+        from_email: "billing@example.com",
+        source: "notification",
+        labels: ["billing", "payment-declined"],
+        provider_message_id: "re_1",
+        delivery_status: "sent",
+        is_read: true,
+        body_preview: "z".repeat(500)
+      })
+    );
+    expect(insert.mock.calls[0][0]).not.toHaveProperty("delivery_error_code");
+  });
+
+  it("leaves delivery unknown when the send returned no id", async () => {
+    process.env.MAILER_EMAIL = "";
+    const insert = vi.fn().mockResolvedValue({ error: null });
+    await recordBillingOwnerEmail(
+      { ...input, providerMessageId: null },
+      { from: vi.fn(() => ({ insert })) } as never
+    );
+    expect(insert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        from_email: null,
+        provider_message_id: null,
+        delivery_status: null
+      })
+    );
+  });
+
+  it("records a failed send with the error", async () => {
+    const insert = vi.fn().mockResolvedValue({ error: null });
+    await recordBillingOwnerEmail(
+      { ...input, providerMessageId: null, status: "failed", errorMessage: "smtp down" },
+      { from: vi.fn(() => ({ insert })) } as never
+    );
+    const row = insert.mock.calls[0][0];
+    expect(row.delivery_status).toBe("failed");
+    expect(row.delivery_error_code).toBe("send_failed");
+    expect(row.delivery_error_message).toBe("smtp down");
+    expect(row.from_email).toBeNull();
+    expect(typeof row.delivery_updated_at).toBe("string");
+  });
+
+  it("only logs on failure, so a logging error never fails the billing mail", async () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const insert = vi.fn().mockResolvedValue({ error: { message: "down" } });
+    await recordBillingOwnerEmail(input, { from: vi.fn(() => ({ insert })) } as never);
+    expect(errSpy).toHaveBeenCalledWith("recordBillingOwnerEmail", "down");
+
+    const thrower = { from: vi.fn(() => { throw new Error("boom"); }) };
+    await recordBillingOwnerEmail(input, thrower as never);
+    expect(errSpy).toHaveBeenCalledWith("recordBillingOwnerEmail", "boom");
+
+    const nonError = { from: vi.fn(() => { throw "nope"; }) };
+    await recordBillingOwnerEmail(input, nonError as never);
+    expect(errSpy).toHaveBeenCalledWith("recordBillingOwnerEmail", "nope");
+    errSpy.mockRestore();
+  });
+
+  it("falls back to the service client when none is injected", async () => {
+    const insert = vi.fn().mockResolvedValue({ error: null });
+    defaultClientSpy.mockResolvedValue({ from: vi.fn(() => ({ insert })) });
+    await recordBillingOwnerEmail({ ...input, errorMessage: null, status: "failed", providerMessageId: null });
+    expect(insert).toHaveBeenCalledWith(
+      expect.objectContaining({ delivery_status: "failed", delivery_error_message: null })
+    );
   });
 });
 

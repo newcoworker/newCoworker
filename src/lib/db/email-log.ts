@@ -1091,6 +1091,68 @@ export async function recordNotificationEmail(
   }
 }
 
+export type RecordBillingOwnerEmailInput = {
+  businessId: string;
+  toEmail: string;
+  /** payment-declined, cancel-confirmation, or refund-issued. */
+  template: string;
+  subject: string;
+  bodyText: string;
+  providerMessageId: string | null;
+  status: "sent" | "failed";
+  errorMessage?: string | null;
+};
+
+/**
+ * Record an owner billing email sent through Resend (payment declined,
+ * cancel confirmation, refund issued).
+ *
+ * source stays `notification`: platform mail to the owner, excluded from
+ * the customer Emails page. `email_log.source` has no `billing` value, and
+ * widening that check would also require a residency box schema regen.
+ * The template rides in `labels` as ["billing", template].
+ *
+ * Best-effort, matching recordNotificationEmail. The message is already
+ * out (or the send already failed), so a logging failure must not change
+ * the billing outcome.
+ */
+export async function recordBillingOwnerEmail(
+  input: RecordBillingOwnerEmailInput,
+  client?: SupabaseClient
+): Promise<void> {
+  try {
+    const db = client ?? (await createSupabaseServiceClient());
+    const failed = input.status === "failed";
+    const fromEmail = process.env.MAILER_EMAIL?.trim() || null;
+    const { error } = await db.from("email_log").insert({
+      business_id: input.businessId,
+      direction: "outbound",
+      to_email: input.toEmail,
+      from_email: fromEmail,
+      subject: input.subject,
+      body_preview: input.bodyText.slice(0, 500),
+      body_full: input.bodyText,
+      source: "notification",
+      run_id: null,
+      flow_id: null,
+      provider_message_id: input.providerMessageId ?? null,
+      labels: ["billing", input.template],
+      is_read: true,
+      delivery_status: failed ? "failed" : input.providerMessageId ? "sent" : null,
+      ...(failed
+        ? {
+            delivery_error_message: input.errorMessage ?? null,
+            delivery_error_code: "send_failed",
+            delivery_updated_at: new Date().toISOString()
+          }
+        : {})
+    });
+    if (error) console.error("recordBillingOwnerEmail", error.message);
+  } catch (err) {
+    console.error("recordBillingOwnerEmail", err instanceof Error ? err.message : err);
+  }
+}
+
 export type OrganizeTenantEmailInput = {
   businessId: string;
   emailLogId?: string | null;
