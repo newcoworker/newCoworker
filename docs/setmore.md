@@ -57,6 +57,11 @@ Deliveries upsert `setmore_busy_blocks` (`source = zapier`) on
 reads that table and treats a failed read as incomplete, so an unread
 appointment cannot become an open slot.
 
+A privacy erasure deletes busy rows whose customer phone or email matches
+the person. A row that only has a name has no identifier and stays. The
+settings row (URL, secret, feed cursor) is the owner's configuration, not a
+customer record, and goes away with the business.
+
 Side effects, skipped by the dashboard test button:
 
 - AiFlow webhook channel, `source: "setmore"`, on every action.

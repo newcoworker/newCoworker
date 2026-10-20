@@ -93,6 +93,7 @@ export const SECTION_CLIENT_MESSAGES = {
       "dashboard.integrationsCalendly",
       "dashboard.integrationsGoogleMeet",
       "dashboard.integrationsMcp",
+      "dashboard.integrationsSetmore",
       "dashboard.integrationsSlack",
       "dashboard.integrationsWorkspace",
       "dashboard.integrationsZoom",

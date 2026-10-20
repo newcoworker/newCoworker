@@ -283,6 +283,8 @@ const EXEMPT: Record<string, string> = {
     "which of the business's OWN people a chat account belongs to (owner or roster row), plus the phone/email that proved it; staff identity, not end-customer data, and it cascades with the business and with the roster row it names",
   coworker_channel_link_codes:
     "short-lived hashed enrolment codes for connecting a staff member's chat account; single-use, expire in 15 minutes, hold no end-customer data, and cascade with the business",
+  setmore_settings:
+    "per-tenant Setmore free-tier configuration (booking page URL, webhook secret, iCal feed URL and fetch cursor). No end-customer person columns. The row cascades when the business is deleted",
   vagaro_connections: "tenant credentials",
   whatsapp_connections: "the tenant's own WABA connection",
   workspace_oauth_connections: "tenant OAuth grants",

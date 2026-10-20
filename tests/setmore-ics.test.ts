@@ -93,7 +93,7 @@ describe("parseIcs", () => {
       "END:VEVENT",
       "END:VCALENDAR"
     ].join("\r\n");
-    const parsed = parseIcs(text.replace("SUMMARY:Folded \r\n long", "SUMMARY:Folded \r\n long"), "UTC");
+    const parsed = parseIcs(text, "UTC");
     expect(parsed.readable).toBe(true);
     expect(parsed.events.map((event) => event.uid)).toEqual(["one", "two", "day"]);
     expect(parsed.events[0]).toMatchObject({

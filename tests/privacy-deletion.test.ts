@@ -212,6 +212,7 @@ describe("deleteEndUserData, central-only tenants", () => {
       "ai_flow_runs",
       "lead_submissions",
       "booking_waitlist",
+      "setmore_busy_blocks",
       "calendar_booking_dedupe",
       "email_coworker_threads",
       "email_campaign_recipients",
@@ -419,6 +420,8 @@ describe("deleteEndUserData, central-only tenants", () => {
     ["lead_submissions#2", /lead_submissions \(scan\): boom/, { e164: E164 }],
     ["booking_waitlist#1", /booking_waitlist \(phone\): boom/, { e164: E164 }],
     ["booking_waitlist#1", /booking_waitlist \(email\): boom/, { email: EMAIL }],
+    ["setmore_busy_blocks#1", /setmore_busy_blocks \(scan\): boom/, { e164: E164 }],
+    ["setmore_busy_blocks#1", /setmore_busy_blocks \(email\): boom/, { email: EMAIL }],
     ["calendar_booking_dedupe#1", /calendar_booking_dedupe \(key\): boom/, { e164: E164 }],
     ["calendar_booking_dedupe#1", /calendar_booking_dedupe \(key\): boom/, { email: EMAIL }],
     ["calendar_booking_dedupe#2", /calendar_booking_dedupe \(email\): boom/, { email: EMAIL }],
@@ -925,6 +928,7 @@ describe("deleteEndUserData, expanded coverage stores", () => {
     expect(byTable.meta_capi_events.central).toBe(1);
     expect(byTable.voice_handoff_sessions.central).toBe(2);
     expect(byTable.booking_waitlist.central).toBe(1);
+    expect(byTable.setmore_busy_blocks.central).toBe(0);
     expect(byTable.calendar_booking_dedupe.central).toBe(1);
     expect(byTable.email_coworker_threads).toBeUndefined();
     expect(byTable.email_campaign_recipients).toBeUndefined();
@@ -944,11 +948,59 @@ describe("deleteEndUserData, expanded coverage stores", () => {
     expect(byTable.email_coworker_threads.central).toBe(1);
     expect(byTable.email_campaign_recipients.central).toBe(2);
     expect(byTable.booking_waitlist.central).toBe(1);
+    expect(byTable.setmore_busy_blocks.central).toBe(0);
     expect(byTable.sms_inbound_jobs).toBeUndefined();
     expect(byTable.missed_call_autotexts).toBeUndefined();
     expect(byTable.meta_capi_events).toBeUndefined();
     expect(byTable.voice_handoff_sessions).toBeUndefined();
     expect(byTable.messenger_conversations).toBeUndefined();
+  });
+
+  it("deletes Setmore busy rows by raw phone digits and by email", async () => {
+    const db = makeCentralDb({
+      "setmore_busy_blocks#1": {
+        data: [
+          { id: "s-hit", customer_phone: "(555) 123-4567" },
+          { id: "s-miss", customer_phone: "+19998887777" },
+          { id: "s-blank", customer_phone: null },
+          { id: "s-short", customer_phone: "123" }
+        ],
+        error: null
+      },
+      "setmore_busy_blocks#2": { data: [{ id: "s-hit" }], error: null },
+      "setmore_busy_blocks#3": { data: [{ id: "s-mail" }], error: null }
+    });
+    const res = await deleteEndUserData(
+      BIZ,
+      { e164: E164, email: EMAIL },
+      { client: db as never }
+    );
+    const byTable = Object.fromEntries(res.tables.map((t) => [t.table, t]));
+    expect(byTable.setmore_busy_blocks).toEqual({
+      table: "setmore_busy_blocks",
+      central: 2,
+      box: null
+    });
+    const deleteIdx = db.from.mock.calls.findIndex(
+      (call, i) => call[0] === "setmore_busy_blocks" && i > 0 && db.from.mock.calls[i - 1]?.[0] === "setmore_busy_blocks"
+    );
+    const chain = db.from.mock.results[deleteIdx]?.value as {
+      in: { mock: { calls: unknown[][] } };
+    };
+    expect(chain.in.mock.calls).toContainEqual(["id", ["s-hit"]]);
+  });
+
+  it("fails loudly when the Setmore phone delete errors", async () => {
+    const db = makeCentralDb({
+      "setmore_busy_blocks#1": {
+        data: [{ id: "s-hit", customer_phone: "+15551234567" }],
+        error: null
+      },
+      "setmore_busy_blocks#2": { data: null, error: { message: "busy down" } }
+    });
+    await expect(
+      deleteEndUserData(BIZ, { e164: E164 }, { client: db as never })
+    ).rejects.toThrow(/setmore_busy_blocks \(phone\): busy down/);
   });
 
   it("outreach: redacts on both axes instead of deleting, so suppression survives", async () => {
