@@ -165,6 +165,12 @@ import {
   originateAttemptRetryable
 } from "../_shared/voice_outbound.ts";
 import { rotateReachOrder } from "../_shared/ai_flows/reach_rotation.ts";
+import {
+  availableHandoffTargets,
+  availableSummaryRecipients,
+  handoffTargetAvailable,
+  loadRosterAvailability
+} from "../_shared/ai_flows/roster_availability.ts";
 import { flowDealsInLeadPhone, ownershipLeadPhone } from "../_shared/ai_flows/claim_owner_gate.ts";
 import { resolveContactRef, resolveFromMatchesRefValues } from "../_shared/ai_flows/contact_ref.ts";
 import { matchRosterName } from "../_shared/ai_flows/roster_match.ts";
@@ -9247,6 +9253,40 @@ async function armVoiceTransferStep(
   if (!toE164) {
     return { kind: "fail", error: "arm_voice_transfer: no target number" };
   }
+  // Same availability rule as the team text offer. A person on time off is
+  // not armed, including the account owner: the owner exception is for
+  // alert texts, not for ringing them. A lookup failure throws so the run
+  // retries instead of arming a number we could not check.
+  let availability;
+  try {
+    availability = await loadRosterAvailability(supabase, run.business_id, new Date());
+  } catch (err) {
+    throw new Error(
+      `arm_voice_transfer: availability lookup failed (${err instanceof Error ? err.message : String(err)})`
+    );
+  }
+  if (!handoffTargetAvailable(toE164, availability)) {
+    await systemLog(supabase, {
+      businessId: run.business_id,
+      source: "aiflow",
+      level: "warn",
+      event: "ai_flow_handoff_unavailable",
+      message: `arm_voice_transfer: ${targetLabel} is not on the active, available roster; skipped`,
+      payload: {
+        run_id: run.id,
+        flow_id: run.flow_id,
+        skipped: [toE164],
+        rung: [],
+        notify_e164: "",
+        owner_alert_kept: false
+      }
+    });
+    appendActionTaken(
+      scope,
+      `expected-call window skipped: ${targetLabel} is not on the active, available roster`
+    );
+    return { kind: "ok", skipped: true, result: { skipped: "unavailable" } };
+  }
   const expiresAt = new Date(Date.now() + action.windowMinutes * 60_000).toISOString();
   const { error } = await supabase.from("voice_expected_transfers").upsert(
     {
@@ -9875,6 +9915,20 @@ async function placeAiCallStep(
     return { kind: "fail", error: "place_ai_call: voice origination is not configured" };
   }
 
+  // Time off, weekly schedule, and the named-routing opt-out. Loaded once
+  // and reused for the ring list, the single transfer, and the summary.
+  // Throw (retry) on a lookup failure: a swallowed error would ring the
+  // person whose vacation we failed to read. This is before the dial
+  // ledger, so a retry does not double-dial.
+  let availability;
+  try {
+    availability = await loadRosterAvailability(supabase, run.business_id, new Date());
+  } catch (err) {
+    throw new Error(
+      `place_ai_call: availability lookup failed (${err instanceof Error ? err.message : String(err)})`
+    );
+  }
+
   // Resolve dynamic refs to live numbers (resolve-before-dial). Failures are
   // config errors, fail loudly rather than calling with a wrong target.
   let notifyE164 = action.notifyE164 ?? "";
@@ -9892,7 +9946,7 @@ async function placeAiCallStep(
   // carry a call step). Resolved to the owner's configured alert number, the
   // same one notify_owner texts.
   if (action.notifyOwner === true) {
-    const owner = await ownerForwardE164(supabase, run.business_id);
+    const owner = availability.ownerE164;
     if (!owner) {
       return {
         kind: "fail",
@@ -9906,6 +9960,7 @@ async function placeAiCallStep(
   // notifyFirstReachTarget resolves its recipient from the rotated ladder,
   // which does not exist yet at this point.
   let transfer: { toE164: string; preSmsBody?: string; agentName?: string } | undefined;
+  const skippedE164: string[] = [];
   if (action.transferToE164 || action.transferToRef) {
     let transferTo = action.transferToE164 ?? "";
     let agentName = action.transferToRef?.label ?? "";
@@ -9920,11 +9975,24 @@ async function placeAiCallStep(
       transferTo = resolved.phone;
       agentName = resolved.name || agentName;
     }
-    transfer = {
-      toE164: transferTo,
-      ...(action.preSmsBody ? { preSmsBody: action.preSmsBody } : {}),
-      ...(agentName ? { agentName } : {})
-    };
+    // A single transfer target on time off is omitted. The call still
+    // places, and nobody is rung or texted a heads-up. The owner is not
+    // put back onto the ring list.
+    const keptTransfer = availableHandoffTargets(
+      [{ e164: transferTo, name: agentName }],
+      availability.roster,
+      availability.offIds,
+      availability.clock
+    );
+    if (keptTransfer.length > 0) {
+      transfer = {
+        toE164: transferTo,
+        ...(action.preSmsBody ? { preSmsBody: action.preSmsBody } : {}),
+        ...(agentName ? { agentName } : {})
+      };
+    } else if (transferTo.trim()) {
+      skippedE164.push(transferTo.trim());
+    }
   }
   // The reach ladder: resolve every ref NOW, in order, so the bridge gets
   // plain numbers and names and never touches the roster tables mid-call. A
@@ -9936,7 +10004,12 @@ async function placeAiCallStep(
   // once the dial is genuinely going to happen (after the ledger insert).
   let reachStampRefId: string | undefined;
   if (action.reachRefs && action.reachRefs.length > 0) {
-    let targets: { name: string; e164: string; refId: string }[] = [];
+    let targets: {
+      name: string;
+      e164: string;
+      refId: string;
+      source: "employee" | "contact";
+    }[] = [];
     for (const ref of action.reachRefs) {
       const resolved = await resolveContactRef(supabase, run.business_id, ref);
       if (!resolved) {
@@ -9945,7 +10018,12 @@ async function placeAiCallStep(
           error: `place_ai_call: reachTeammate ${ref.source} reference "${ref.label ?? ref.id}" could not be resolved (removed or no phone)`
         };
       }
-      targets.push({ name: resolved.name || ref.label || "", e164: resolved.phone, refId: ref.id });
+      targets.push({
+        name: resolved.name || ref.label || "",
+        e164: resolved.phone,
+        refId: ref.id,
+        source: ref.source
+      });
     }
     // Round-robin the first N targets by who least recently rang FIRST, so
     // two teammates take turns while the last resort stays last. Any
@@ -9985,19 +10063,102 @@ async function placeAiCallStep(
         );
       }
     }
-    reach = {
-      targets: targets.map((t) => ({ name: t.name, e164: t.e164 })),
-      ...(typeof action.reachRingSeconds === "number"
-        ? { ringSeconds: action.reachRingSeconds }
-        : {}),
-      ...(action.reachPreSmsBody ? { preSmsBody: action.reachPreSmsBody } : {})
-    };
-    // The summary follows whoever rings first on THIS call, which is only
-    // knowable after rotation. Authored as exactly-one with the other
-    // notify sources, so nothing is overwritten here.
-    if (action.notifyFirstReachTarget === true) {
-      notifyE164 = reach.targets[0].e164;
+    // Rotate the full authored list first, then drop anyone not on the
+    // active, available roster. Filtering first would pull the last resort
+    // into the rotation window. Preferred windows do not reshuffle this
+    // order. The stamp goes to whoever actually rings first, and only when
+    // rotation itself succeeded. An empty ladder still places the call.
+    // memberId only for employees. A saved contact's id is a contacts row,
+    // which is never on the roster, so passing it would drop the contact
+    // every time. Contacts are matched by phone: no roster match means keep
+    // the number (an answering service), a roster match still honors time off.
+    const tagged = targets.map((t) => ({
+      memberId: t.source === "employee" ? t.refId : undefined,
+      e164: t.e164,
+      name: t.name
+    }));
+    const rung = availableHandoffTargets(
+      tagged,
+      availability.roster,
+      availability.offIds,
+      availability.clock
+    );
+    if (reachStampRefId) reachStampRefId = rung[0]?.memberId;
+    const kept = new Set<typeof tagged[number]>(rung);
+    for (const target of tagged) {
+      if (!kept.has(target)) skippedE164.push(target.e164);
     }
+    if (rung.length > 0) {
+      reach = {
+        targets: rung.map((t) => ({ name: t.name ?? "", e164: t.e164 })),
+        ...(typeof action.reachRingSeconds === "number"
+          ? { ringSeconds: action.reachRingSeconds }
+          : {}),
+        ...(action.reachPreSmsBody ? { preSmsBody: action.reachPreSmsBody } : {})
+      };
+    }
+    // The summary follows whoever rings first on THIS call. If nobody
+    // remains, fall back to the owner alert number rather than failing the
+    // call or texting the person on time off. Authored as exactly-one with
+    // the other notify sources, so nothing is overwritten here.
+    if (action.notifyFirstReachTarget === true) {
+      notifyE164 = rung[0]?.e164 || availability.ownerE164 || "";
+    }
+  }
+  // Summary texts use the same roster check. notifyOwner is the owner-only
+  // case: the owner still receives the alert while on time off. A teammate
+  // who is the only configured recipient and is unavailable falls back to
+  // the owner alert number. That fallback is not filtered again.
+  let ownerAlertKept = false;
+  if (notifyE164) {
+    const beforeNotify = notifyE164;
+    const summary = availableSummaryRecipients({
+      roster: availability.roster,
+      offIds: availability.offIds,
+      clock: availability.clock,
+      ownerE164: availability.ownerE164,
+      recipients: [notifyE164]
+    });
+    if (summary.recipients.length > 0) {
+      notifyE164 = summary.recipients[0]!;
+      ownerAlertKept = summary.ownerKeptDespiteTimeOff;
+    } else if (availability.ownerE164) {
+      notifyE164 = availability.ownerE164;
+      ownerAlertKept = availableSummaryRecipients({
+        roster: availability.roster,
+        offIds: availability.offIds,
+        clock: availability.clock,
+        ownerE164: availability.ownerE164,
+        recipients: [availability.ownerE164]
+      }).ownerKeptDespiteTimeOff;
+    } else {
+      notifyE164 = "";
+    }
+    if (notifyE164 !== beforeNotify && !skippedE164.includes(beforeNotify)) {
+      skippedE164.push(beforeNotify);
+    }
+  }
+  if (skippedE164.length > 0 || ownerAlertKept) {
+    const message =
+      skippedE164.length > 0
+        ? `place_ai_call: ${skippedE164.join(", ")} is not on the active, available roster; skipped`
+        : "place_ai_call: owner alert still sent; the owner is not on the active, available roster";
+    await systemLog(supabase, {
+      businessId: run.business_id,
+      source: "aiflow",
+      level: "warn",
+      event: "ai_flow_handoff_unavailable",
+      message,
+      payload: {
+        run_id: run.id,
+        flow_id: run.flow_id,
+        skipped: skippedE164,
+        rung: reach?.targets.map((t) => t.e164) ?? [],
+        notify_e164: notifyE164,
+        owner_alert_kept: ownerAlertKept
+      }
+    });
+    appendActionTaken(scope, message);
   }
   if (!notifyE164) {
     return { kind: "fail", error: "place_ai_call: no notify number configured" };
