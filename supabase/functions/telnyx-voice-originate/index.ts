@@ -68,6 +68,11 @@ import {
 import { sendVoiceCapacityAlertOnce } from "../_shared/voice_capacity_alert.ts";
 import type { AiFlowDefinition } from "../_shared/ai_flows/types.ts";
 import { resolveVoiceContactRefs } from "../_shared/ai_flows/contact_ref.ts";
+import {
+  availableHandoffTargets,
+  availableSummaryRecipients,
+  loadRosterAvailability
+} from "../_shared/ai_flows/roster_availability.ts";
 import { bridgeHttpOrigin, postEarlyVoiceSetup } from "../_shared/voice_early_setup.ts";
 import {
   parseWarmCallDialRequest,
@@ -363,7 +368,7 @@ serve(async (req: Request) => {
     return await originateWarmOwner(supabase, apiKey, businessId, flowId, warmReq);
   }
 
-  const plan = await (async () => {
+  let plan = await (async () => {
     if (body.call !== undefined) {
       // Per-call payload (place_ai_call). A malformed payload is a caller
       // bug, refuse (dialed:false) rather than dialing a half-read config.
@@ -389,6 +394,59 @@ serve(async (req: Request) => {
       error: body.call !== undefined ? "bad_call_payload" : "not_an_outbound_flow",
       dialed: false
     });
+  }
+
+  // place_ai_call already filtered body.call. The legacy outbound_call path
+  // still reads the flow here, so apply the same summary and transfer skip.
+  // A lookup failure leaves the plan unchanged: this dial is not a live
+  // inbound caller we can fall through for, and refusing the whole call
+  // because time off could not be read is worse than the worker's retry
+  // (this function has no run to retry).
+  if (body.call === undefined) {
+    try {
+      const availability = await loadRosterAvailability(supabase, businessId, new Date());
+      const summary = availableSummaryRecipients({
+        roster: availability.roster,
+        offIds: availability.offIds,
+        clock: availability.clock,
+        ownerE164: availability.ownerE164,
+        recipients: [plan.notifyE164]
+      });
+      let notifyE164 = plan.notifyE164;
+      if (summary.recipients.length > 0) notifyE164 = summary.recipients[0]!;
+      else if (availability.ownerE164) notifyE164 = availability.ownerE164;
+      else notifyE164 = "";
+      let transfer = plan.transfer;
+      if (transfer) {
+        const kept = availableHandoffTargets(
+          [{ e164: transfer.toE164, name: transfer.agentName }],
+          availability.roster,
+          availability.offIds,
+          availability.clock
+        );
+        if (kept.length === 0) transfer = undefined;
+      }
+      if (notifyE164 !== plan.notifyE164 || transfer !== plan.transfer) {
+        await systemLog(supabase, {
+          businessId,
+          source: "voice",
+          level: "warn",
+          event: "voice_handoff_unavailable",
+          message: "Outbound call skipped a teammate who is not on the active, available roster",
+          payload: {
+            flow_id: flowId,
+            notify_e164: notifyE164,
+            transfer_to: transfer?.toE164 ?? null
+          }
+        });
+        plan = { ...plan, notifyE164, transfer };
+      }
+    } catch (err) {
+      console.error(
+        "originate: availability lookup failed; leaving notify unchanged",
+        err instanceof Error ? err.message : err
+      );
+    }
   }
 
   // Callee: per-call override wins, else the step default.

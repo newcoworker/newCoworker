@@ -60,6 +60,12 @@ import { bridgeHttpOrigin, postEarlyVoiceSetup } from "../_shared/voice_early_se
 import { encodeWtClientState } from "../_shared/warm_transfer_notify.ts";
 import { compileVoiceFlow } from "../_shared/ai_flows/voice.ts";
 import {
+  filterHandoffContext,
+  handoffTargetAvailable,
+  loadRosterAvailability,
+  type RosterAvailability
+} from "../_shared/ai_flows/roster_availability.ts";
+import {
   matchVoiceFlowByCaller,
   resolveVoiceContactRefs
 } from "../_shared/ai_flows/contact_ref.ts";
@@ -137,6 +143,15 @@ function envVoiceAiStreamEnabled(): boolean {
 /** Wait inside the handler (accept-digit pacing, safe-mode whisper spacing). */
 function sleepMs(ms: number): Promise<void> {
   return new Promise<void>((resolve) => setTimeout(resolve, ms));
+}
+
+/** True when availability dropped a ring or changed who the summary texts. */
+function handoffRosterChanged(before: HandoffContext, after: HandoffContext): boolean {
+  const steps = (ctx: HandoffContext) => ctx.steps.map((step) => step.to_e164).join(",");
+  if (steps(before) !== steps(after)) return true;
+  const notify = (ctx: HandoffContext) =>
+    `${ctx.ai_takeover?.notify_e164 ?? ""}|${ctx.ai_takeover?.also_notify_e164 ?? ""}`;
+  return notify(before) !== notify(after);
 }
 
 function jsonOk(path: string, extra: Record<string, unknown> = {}): Response {
@@ -481,6 +496,23 @@ serve(async (req: Request) => {
 
   const businessId = routeRow.business_id as string;
 
+  // One lookup per inbound call. A failure leaves the authored targets in
+  // place: dropping the caller, or falling through to a legacy chain that
+  // still rings the person on time off, is worse than a missed vacation row.
+  let availabilityLoaded: Promise<RosterAvailability | null> | null = null;
+  const rosterAvailability = (): Promise<RosterAvailability | null> => {
+    if (!availabilityLoaded) {
+      availabilityLoaded = loadRosterAvailability(supabase, businessId, new Date()).catch((err) => {
+        console.error(
+          "voice: availability lookup failed; leaving handoff targets unchanged",
+          err instanceof Error ? err.message : err
+        );
+        return null;
+      });
+    }
+    return availabilityLoaded;
+  };
+
   // "Customer Called" pause (Lead Management PRD): a lead who phones instead
   // of texting must not keep receiving automated follow-ups mid-call. Resolve
   // their parked wait_for_reply runs with the customer_called sentinel, defer
@@ -600,7 +632,30 @@ serve(async (req: Request) => {
     ctx: HandoffContext,
     stage: string
   ): Promise<Response> => {
-    const first = ctx.steps[0]!;
+    const first = ctx.steps[0];
+    if (!first) {
+      // AI-first answered, then failed, and every human is unavailable.
+      // Hang up. Do not ring a person on time off, and do not crash on a
+      // missing step.
+      console.warn("handoff: no available teammate to ring", {
+        businessId,
+        from: fromE164Informational
+      });
+      await supabase
+        .from("voice_handoff_sessions")
+        .update({ status: "done" })
+        .eq("call_control_id", callControlId);
+      await telnyxHangupCall(apiKey, callControlId);
+      await systemLog(supabase, {
+        businessId,
+        source: "voice",
+        level: "warn",
+        event: "voice_handoff_unavailable",
+        message: "Live transfer skipped: nobody on the active, available roster",
+        payload: { call_control_id: callControlId, from: fromE164Informational }
+      });
+      return jsonOk("handoff_no_available_teammate");
+    }
     // Normalize the ring window the same way planHandoffAdvance does for later
     // steps: a 0/missing ring_secs must NOT omit timeout_secs (Telnyx would then
     // ring the first human forever and the chain would never advance).
@@ -862,10 +917,11 @@ serve(async (req: Request) => {
    * AI path.
    */
   const runHandoffChain = async (ctx: HandoffContext): Promise<Response | null> => {
+    const aiFirst = ctx.ai_takeover?.answer_first === true;
     const first = ctx.steps[0];
-    if (!first) {
-      // No ringable human, make the misconfiguration observable, then fall
-      // through (AI-only chains aren't supported; we always ring a human first).
+    if (!first && !aiFirst) {
+      // No ringable human and the AI is not answering first. Make the
+      // misconfiguration observable, then fall through.
       console.warn("handoff: chain has no usable steps; falling through", {
         businessId,
         from: fromE164Informational,
@@ -880,8 +936,9 @@ serve(async (req: Request) => {
     }
     // AI-first chains brief the AI from the partner's own alert text, which is
     // the only thing available this early: the referral SMS lands seconds before
-    // the call and the batch worker has not run a single step yet.
-    const aiFirst = ctx.ai_takeover?.answer_first === true;
+    // the call and the batch worker has not run a single step yet. An AI-first
+    // chain whose humans are all unavailable still starts: the AI answers, and
+    // a later fallback hangs up instead of ringing someone on time off.
     const briefed = aiFirst ? await withPreCallBrief(ctx) : ctx;
     // Persist the session FIRST, the chain can only advance (call.bridged /
     // call.hangup → telnyx-voice-call-end) if a session row keyed by this A-leg
@@ -1087,22 +1144,51 @@ serve(async (req: Request) => {
         console.error("compileVoiceFlow", e);
       }
       if (plan?.kind === "transfer") {
-        await telemetryRecord(supabase, "voice_flow_matched", {
-          business_id: businessId,
-          call_control_id: callControlId,
-          flow_id: flowRow.id,
-          kind: "transfer"
-        });
-        return await runBlindTransfer(plan.toE164, plan.whisper);
+        const availability = await rosterAvailability();
+        if (availability && !handoffTargetAvailable(plan.toE164, availability)) {
+          await systemLog(supabase, {
+            businessId,
+            source: "voice",
+            level: "warn",
+            event: "voice_handoff_unavailable",
+            message: `Live transfer to ${plan.toE164} skipped: not on the active, available roster`,
+            payload: { call_control_id: callControlId, to: plan.toE164, flow_id: flowRow.id }
+          });
+        } else {
+          await telemetryRecord(supabase, "voice_flow_matched", {
+            business_id: businessId,
+            call_control_id: callControlId,
+            flow_id: flowRow.id,
+            kind: "transfer"
+          });
+          return await runBlindTransfer(plan.toE164, plan.whisper);
+        }
       }
       if (plan?.kind === "handoff") {
+        const availability = await rosterAvailability();
+        const ctx = availability ? filterHandoffContext(plan.context, availability) : plan.context;
+        if (availability && handoffRosterChanged(plan.context, ctx)) {
+          await systemLog(supabase, {
+            businessId,
+            source: "voice",
+            level: "warn",
+            event: "voice_handoff_unavailable",
+            message: "Warm-handoff chain skipped teammates who are not on the active, available roster",
+            payload: {
+              call_control_id: callControlId,
+              flow_id: flowRow.id,
+              steps: ctx.steps.map((step) => step.to_e164),
+              notify_e164: ctx.ai_takeover?.notify_e164 ?? ""
+            }
+          });
+        }
         await telemetryRecord(supabase, "voice_flow_matched", {
           business_id: businessId,
           call_control_id: callControlId,
           flow_id: flowRow.id,
           kind: "handoff"
         });
-        const handled = await runHandoffChain(plan.context);
+        const handled = await runHandoffChain(ctx);
         if (handled) return handled;
         // Could not start (no steps / session write), fall through to legacy.
       }
@@ -1127,11 +1213,27 @@ serve(async (req: Request) => {
       | { steps?: unknown; ai_takeover?: unknown; enabled?: boolean }
       | null;
     if (chain?.enabled) {
-      const ctx = buildHandoffContext({
+      const built = buildHandoffContext({
         toE164,
         steps: chain.steps,
         aiTakeover: chain.ai_takeover
       });
+      const availability = await rosterAvailability();
+      const ctx = availability ? filterHandoffContext(built, availability) : built;
+      if (availability && handoffRosterChanged(built, ctx)) {
+        await systemLog(supabase, {
+          businessId,
+          source: "voice",
+          level: "warn",
+          event: "voice_handoff_unavailable",
+          message: "Warm-handoff chain skipped teammates who are not on the active, available roster",
+          payload: {
+            call_control_id: callControlId,
+            steps: ctx.steps.map((step) => step.to_e164),
+            notify_e164: ctx.ai_takeover?.notify_e164 ?? ""
+          }
+        });
+      }
       const handled = await runHandoffChain(ctx);
       if (handled) return handled;
     }
@@ -1154,7 +1256,19 @@ serve(async (req: Request) => {
     }
     const rule = ruleRow as { to_e164?: string; whisper?: string | null } | null;
     if (rule?.to_e164) {
-      return await runBlindTransfer(rule.to_e164, (rule.whisper ?? "").trim());
+      const availability = await rosterAvailability();
+      if (availability && !handoffTargetAvailable(rule.to_e164, availability)) {
+        await systemLog(supabase, {
+          businessId,
+          source: "voice",
+          level: "warn",
+          event: "voice_handoff_unavailable",
+          message: `Caller-rule transfer to ${rule.to_e164} skipped: not on the active, available roster`,
+          payload: { call_control_id: callControlId, to: rule.to_e164 }
+        });
+      } else {
+        return await runBlindTransfer(rule.to_e164, (rule.whisper ?? "").trim());
+      }
     }
   }
 
@@ -1182,39 +1296,53 @@ serve(async (req: Request) => {
     }
     const claimed = windowRow as { to_e164?: string; whisper?: string | null } | null;
     if (claimed?.to_e164) {
-      await telemetryRecord(supabase, "voice_expected_transfer_matched", {
-        business_id: businessId,
-        call_control_id: callControlId,
-        from: fromE164Informational ?? null
-      });
-      await systemLog(supabase, {
-        businessId,
-        source: "voice",
-        level: "info",
-        event: "voice_expected_transfer_matched",
-        message: `Expected-call window claimed by ${fromE164Informational || "an unknown caller"}; transferring to ${claimed.to_e164}`,
-        payload: { call_control_id: callControlId, from: fromE164Informational, to: claimed.to_e164 }
-      });
-      const transferRes = await runBlindTransfer(claimed.to_e164, (claimed.whisper ?? "").trim());
-      // A refused answer/bridge must not burn the one-shot window, the
-      // concierge may retry within the armed period, and that retry should
-      // still reach a human. Re-open the window on failure (keyed to OUR
-      // claim stamp, so a newer re-arm is never clobbered); the conditional
-      // claim above still guarantees at most one transfer at a time.
-      try {
-        const body = (await transferRes.clone().json()) as { path?: string };
-        if (body.path !== "caller_transfer") {
-          const { error: releaseErr } = await supabase
-            .from("voice_expected_transfers")
-            .update({ consumed_at: null, consumed_call_control_id: null })
-            .eq("business_id", businessId)
-            .eq("consumed_call_control_id", callControlId);
-          if (releaseErr) console.error("voice_expected_transfers release", releaseErr);
+      const availability = await rosterAvailability();
+      // Leave the window consumed when the target is unavailable. Re-opening
+      // it would hand the next caller the same person on time off.
+      if (availability && !handoffTargetAvailable(claimed.to_e164, availability)) {
+        await systemLog(supabase, {
+          businessId,
+          source: "voice",
+          level: "warn",
+          event: "voice_handoff_unavailable",
+          message: `Expected-call window to ${claimed.to_e164} skipped: not on the active, available roster`,
+          payload: { call_control_id: callControlId, to: claimed.to_e164 }
+        });
+      } else {
+        await telemetryRecord(supabase, "voice_expected_transfer_matched", {
+          business_id: businessId,
+          call_control_id: callControlId,
+          from: fromE164Informational ?? null
+        });
+        await systemLog(supabase, {
+          businessId,
+          source: "voice",
+          level: "info",
+          event: "voice_expected_transfer_matched",
+          message: `Expected-call window claimed by ${fromE164Informational || "an unknown caller"}; transferring to ${claimed.to_e164}`,
+          payload: { call_control_id: callControlId, from: fromE164Informational, to: claimed.to_e164 }
+        });
+        const transferRes = await runBlindTransfer(claimed.to_e164, (claimed.whisper ?? "").trim());
+        // A refused answer/bridge must not burn the one-shot window, the
+        // concierge may retry within the armed period, and that retry should
+        // still reach a human. Re-open the window on failure (keyed to OUR
+        // claim stamp, so a newer re-arm is never clobbered); the conditional
+        // claim above still guarantees at most one transfer at a time.
+        try {
+          const body = (await transferRes.clone().json()) as { path?: string };
+          if (body.path !== "caller_transfer") {
+            const { error: releaseErr } = await supabase
+              .from("voice_expected_transfers")
+              .update({ consumed_at: null, consumed_call_control_id: null })
+              .eq("business_id", businessId)
+              .eq("consumed_call_control_id", callControlId);
+            if (releaseErr) console.error("voice_expected_transfers release", releaseErr);
+          }
+        } catch (e) {
+          console.error("voice_expected_transfers release", e);
         }
-      } catch (e) {
-        console.error("voice_expected_transfers release", e);
+        return transferRes;
       }
-      return transferRes;
     }
   }
 
