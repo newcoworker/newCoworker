@@ -22,7 +22,8 @@ const {
   deleteTelnyxVoiceRouteMock,
   upsertBusinessTelnyxSettingsMock,
   sendOpsDidReleaseFailedEmailMock,
-  deleteWorkspaceConnectionsForBusinessMock
+  deleteWorkspaceConnectionsForBusinessMock,
+  recordBillingOwnerEmailMock
 } = vi.hoisted(() => ({
   updateSubscriptionMock: vi.fn(),
   markRefundUsedMock: vi.fn(),
@@ -36,7 +37,8 @@ const {
   deleteTelnyxVoiceRouteMock: vi.fn(),
   upsertBusinessTelnyxSettingsMock: vi.fn(),
   sendOpsDidReleaseFailedEmailMock: vi.fn(),
-  deleteWorkspaceConnectionsForBusinessMock: vi.fn()
+  deleteWorkspaceConnectionsForBusinessMock: vi.fn(),
+  recordBillingOwnerEmailMock: vi.fn().mockResolvedValue(undefined)
 }));
 
 vi.mock("@/lib/email/ops-notify", () => ({
@@ -97,6 +99,10 @@ vi.mock("@/lib/stripe/client", () => ({
 
 vi.mock("@/lib/email/client", () => ({
   sendOwnerEmail: sendOwnerEmailMock
+}));
+
+vi.mock("@/lib/db/email-log", () => ({
+  recordBillingOwnerEmail: recordBillingOwnerEmailMock
 }));
 
 vi.mock("@/lib/logger", () => ({
@@ -489,7 +495,7 @@ describe("executeLifecyclePlan refund handling", () => {
   });
 
   it("renders the cancel email date in the business timezone", async () => {
-    const send = vi.fn().mockResolvedValue(null);
+    const send = vi.fn().mockResolvedValue("re_cancel_1");
     await executeLifecyclePlan(
       {
         stripeOps: [],
@@ -516,6 +522,15 @@ describe("executeLifecyclePlan refund handling", () => {
     const text = (send.mock.calls[0][3] as { text: string }).text;
     expect(text).toContain("June 1, 2026");
     expect(text).not.toContain("June 2, 2026");
+    expect(recordBillingOwnerEmailMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        businessId: "biz_1",
+        toEmail: "owner@example.com",
+        template: "cancel-confirmation",
+        status: "sent",
+        providerMessageId: "re_cancel_1"
+      })
+    );
   });
 
   it("uses localhost base URL for refund email when NEXT_PUBLIC_APP_URL is unset", async () => {
@@ -1655,6 +1670,20 @@ describe("executeLifecyclePlan refund handling", () => {
       { businessId: "biz_1", vpsHost: null },
       { stripe: {} as never, sendEmail: vi.fn().mockRejectedValue("smtp string down") }
     );
+    expect(recordBillingOwnerEmailMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        template: "cancel-confirmation",
+        status: "failed",
+        errorMessage: "smtp down"
+      })
+    );
+    expect(recordBillingOwnerEmailMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        template: "cancel-confirmation",
+        status: "failed",
+        errorMessage: "smtp string down"
+      })
+    );
   });
 
   it("surfaces non-tolerated Hostinger failures and tolerates backup deletion failures", async () => {
@@ -1873,6 +1902,15 @@ describe("executeLifecyclePlanFastPhase / executeLifecyclePlanSlowPhase", () => 
       expect.objectContaining({
         text: expect.stringContaining("$42.00"),
         html: expect.stringContaining("$42.00")
+      })
+    );
+    expect(recordBillingOwnerEmailMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        businessId: "biz_fastslow",
+        toEmail: "owner@example.com",
+        template: "refund-issued",
+        status: "sent",
+        providerMessageId: null
       })
     );
   });

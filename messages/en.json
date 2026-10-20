@@ -4244,7 +4244,10 @@
       "whatFailed": "The charge failed: {detail}.",
       "grace": "Your workspace stays paused. We keep your data until {date}. Service may stop after that if payment is not updated.",
       "graceGeneric": "Your workspace stays paused. We keep your data for 30 days. Service may stop after that if payment is not updated.",
-      "next": "Update your card and pay from billing to restore access. Resume is available there; access returns after the payment succeeds."
+      "next": "Update your card and pay from billing to restore access. Resume is available there; access returns after the payment succeeds.",
+      "retryWhen": "The next charge attempt is {when}.",
+      "retryWhenUnknown": "Stripe will retry this charge. Your subscription stays active.",
+      "retryNext": "You can update your card from billing before the next attempt. Your workspace stays active while retries run."
     },
     "cancelConfirmation": {
       "periodEndSubject": "Your NewCoworker subscription is scheduled to end",

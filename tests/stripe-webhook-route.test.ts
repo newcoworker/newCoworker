@@ -23,10 +23,13 @@ const { mockCheckoutSessionsList } = vi.hoisted(() => ({
   mockCheckoutSessionsList: vi.fn()
 }));
 
-const { mockRefundsList, mockInvoicesRetrieve } = vi.hoisted(() => ({
-  mockRefundsList: vi.fn().mockResolvedValue({ data: [] }),
-  mockInvoicesRetrieve: vi.fn()
-}));
+const { mockRefundsList, mockInvoicesRetrieve, mockPaymentIntentsRetrieve, mockChargesRetrieve } =
+  vi.hoisted(() => ({
+    mockRefundsList: vi.fn().mockResolvedValue({ data: [] }),
+    mockInvoicesRetrieve: vi.fn(),
+    mockPaymentIntentsRetrieve: vi.fn(),
+    mockChargesRetrieve: vi.fn()
+  }));
 
 const { mockStripeCustomerUpdate } = vi.hoisted(() => ({
   mockStripeCustomerUpdate: vi.fn().mockResolvedValue({})
@@ -108,6 +111,8 @@ vi.mock("@/lib/stripe/client", () => ({
     checkout: { sessions: { list: mockCheckoutSessionsList } },
     refunds: { list: mockRefundsList },
     invoices: { retrieve: mockInvoicesRetrieve },
+    paymentIntents: { retrieve: mockPaymentIntentsRetrieve },
+    charges: { retrieve: mockChargesRetrieve },
     customers: { update: mockStripeCustomerUpdate }
   }))
 }));
@@ -240,6 +245,14 @@ const { mockNotifyInvoicePaymentFailed } = vi.hoisted(() => ({
   mockNotifyInvoicePaymentFailed: vi.fn().mockResolvedValue(undefined)
 }));
 
+vi.mock("@/lib/db/email-log", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/db/email-log")>();
+  return {
+    ...actual,
+    recordBillingOwnerEmail: vi.fn().mockResolvedValue(undefined)
+  };
+});
+
 vi.mock("@/lib/billing/payment-failed-notify", () => ({
   notifyInvoicePaymentFailed: mockNotifyInvoicePaymentFailed
 }));
@@ -332,6 +345,8 @@ describe("stripe webhook route", () => {
     mockRunResubscribeFromCheckout.mockClear();
     mockRunResubscribeFromCheckout.mockResolvedValue(undefined);
     afterCallbacks.length = 0;
+    mockPaymentIntentsRetrieve.mockReset();
+    mockChargesRetrieve.mockReset();
     vi.mocked(getBusiness).mockResolvedValue({ status: "pending" } as never);
     vi.mocked(ensureCommitmentSchedule).mockResolvedValue("sub_sched_123");
     mockStripeCustomerUpdate.mockReset();
@@ -2612,7 +2627,7 @@ describe("stripe webhook route", () => {
   it("does NOT tear down a tenant whose collection is paused (pause is a comp, not dunning)", async () => {
     // The admin pause lever sets `pause_collection` while leaving the Stripe
     // status `active`, precisely so this handler's dunning branch
-    // (past_due / unpaid / paused, which dispatches
+    // (unpaid / paused, which dispatches
     // autoCancelOnPaymentFailure) never fires on a comped tenant. If a
     // future change ever keyed the teardown on the
     // presence of a pause rather than on the status, a comped customer would
@@ -3588,7 +3603,7 @@ describe("stripe webhook route", () => {
     //      `afterCallbacks`).
     //   3. After flushing the `after()` queue, the dispatcher / orchestrator
     //      actually runs.
-    it("schedules autoCancelOnPaymentFailure via after() on subscription.updated→past_due", async () => {
+    it("schedules autoCancelOnPaymentFailure via after() on subscription.updated→unpaid", async () => {
       mockLoadLifecycleContext.mockResolvedValue({
         ok: true,
         context: {
@@ -3611,7 +3626,7 @@ describe("stripe webhook route", () => {
         data: {
           object: {
             id: "sub_pd",
-            status: "past_due",
+            status: "unpaid",
             cancel_at_period_end: false,
             metadata: { businessId: "biz_pd" }
           }
@@ -3638,6 +3653,40 @@ describe("stripe webhook route", () => {
 
       // Now the dispatcher actually executed.
       expect(mockLoadLifecycleContext).toHaveBeenCalledWith("biz_pd");
+    });
+
+    it("does not auto-cancel an active subscription that Stripe marks past_due", async () => {
+      vi.mocked(getSubscriptionByStripeSubscriptionId).mockResolvedValue({
+        id: "local_sub_pd_retry",
+        business_id: "biz_pd_retry",
+        status: "active",
+        stripe_subscription_id: "sub_pd_retry"
+      } as never);
+      vi.mocked(verifyWebhook).mockReturnValue({
+        id: "evt_pd_retry",
+        type: "customer.subscription.updated",
+        data: {
+          object: {
+            id: "sub_pd_retry",
+            status: "past_due",
+            cancel_at_period_end: false,
+            metadata: { businessId: "biz_pd_retry" }
+          }
+        }
+      } as never);
+
+      const response = await POST(
+        new Request("http://localhost:3000/api/webhooks/stripe", { // pragma: allowlist secret
+          method: "POST",
+          headers: { "stripe-signature": "sig" },
+          body: "{}"
+        })
+      );
+
+      expect(response.status).toBe(200);
+      expect(afterCallbacks.length).toBe(0);
+      expect(mockLoadLifecycleContext).not.toHaveBeenCalled();
+      expect(updateSubscription).not.toHaveBeenCalled();
     });
 
     it("schedules autoCancelOnPaymentFailure via after() on invoice.payment_failed for active subs", async () => {
@@ -3667,6 +3716,10 @@ describe("stripe webhook route", () => {
             // `getInvoiceSubscriptionId` helper reads.
             parent: {
               subscription_details: { subscription: "sub_invfail" }
+            },
+            charge: {
+              failure_code: "stolen_card",
+              payment_method_details: { card: { brand: "visa", last4: "4242" } }
             }
           }
         }
@@ -3726,7 +3779,11 @@ describe("stripe webhook route", () => {
         data: {
           object: {
             id: "in_notify_fail",
-            parent: { subscription_details: { subscription: "sub_notify_fail" } }
+            parent: { subscription_details: { subscription: "sub_notify_fail" } },
+            charge: {
+              failure_code: "expired_card",
+              payment_method_details: { card: { brand: "visa", last4: "1111" } }
+            }
           }
         }
       } as never);
@@ -3743,6 +3800,167 @@ describe("stripe webhook route", () => {
       expect(logger.error).toHaveBeenCalledWith(
         "invoice.payment_failed notify threw",
         expect.objectContaining({ error: "resend down" })
+      );
+    });
+
+    it("leaves a first soft decline for Stripe retries (Scar Fairy, Oct 20 2026)", async () => {
+      vi.mocked(getSubscriptionByStripeSubscriptionId).mockResolvedValue({
+        id: "local_sub_soft",
+        business_id: "6cc2d7ba-a007-49d4-93a4-586967e147f1",
+        status: "active",
+        stripe_subscription_id: "sub_1UHmb8Fv205jOP2fgiVIVR1e"
+      } as never);
+      vi.mocked(verifyWebhook).mockReturnValue({
+        id: "evt_soft",
+        type: "invoice.payment_failed",
+        data: {
+          object: {
+            id: "in_1USeuRFv205jOP2f185Iplds",
+            attempt_count: 1,
+            next_payment_attempt: null,
+            parent: {
+              subscription_details: { subscription: "sub_1UHmb8Fv205jOP2fgiVIVR1e" }
+            },
+            charge: {
+              failure_code: "card_declined",
+              outcome: { reason: "insufficient_funds", advice_code: "try_again_later" },
+              payment_method_details: {
+                card: { brand: "visa", last4: "4242", exp_month: 8, exp_year: 2028 }
+              }
+            }
+          }
+        }
+      } as never);
+
+      const response = await POST(
+        new Request("http://localhost:3000/api/webhooks/stripe", { // pragma: allowlist secret
+          method: "POST",
+          headers: { "stripe-signature": "sig" },
+          body: "{}"
+        })
+      );
+      expect(response.status).toBe(200);
+      expect(afterCallbacks.length).toBe(0);
+      expect(mockPaymentIntentsRetrieve).not.toHaveBeenCalled();
+      expect(mockNotifyInvoicePaymentFailed).toHaveBeenCalledWith(
+        expect.objectContaining({
+          willAutoCancel: false,
+          snapshot: expect.objectContaining({
+            declineCode: "insufficient_funds",
+            adviceCode: "try_again_later",
+            cardLast4: "4242",
+            attemptCount: 1
+          })
+        })
+      );
+    });
+
+    it("fetches the PaymentIntent when the webhook invoice has no decline details", async () => {
+      mockPaymentIntentsRetrieve.mockResolvedValue({
+        id: "pi_123",
+        last_payment_error: {
+          code: "card_declined",
+          decline_code: "insufficient_funds",
+          message: "Your card has insufficient funds.",
+          advice_code: "try_again_later",
+          payment_method: {
+            card: { brand: "visa", last4: "4242", exp_month: 8, exp_year: 2028 }
+          }
+        },
+        latest_charge: {
+          id: "ch_123",
+          failure_code: "card_declined",
+          payment_method_details: {
+            card: { brand: "visa", last4: "4242", exp_month: 8, exp_year: 2028 }
+          },
+          outcome: { reason: "insufficient_funds", advice_code: "try_again_later" }
+        }
+      });
+      vi.mocked(getSubscriptionByStripeSubscriptionId).mockResolvedValue({
+        id: "local_sub_fetch",
+        business_id: "biz_fetch",
+        status: "active",
+        stripe_subscription_id: "sub_fetch"
+      } as never);
+      vi.mocked(verifyWebhook).mockReturnValue({
+        id: "evt_fetch",
+        type: "invoice.payment_failed",
+        data: {
+          object: {
+            id: "in_fetch",
+            attempt_count: 1,
+            parent: { subscription_details: { subscription: "sub_fetch" } },
+            payments: { data: [{ payment: { payment_intent: "pi_123" } }] }
+          }
+        }
+      } as never);
+
+      const response = await POST(
+        new Request("http://localhost:3000/api/webhooks/stripe", { // pragma: allowlist secret
+          method: "POST",
+          headers: { "stripe-signature": "sig" },
+          body: "{}"
+        })
+      );
+      expect(response.status).toBe(200);
+      expect(mockPaymentIntentsRetrieve).toHaveBeenCalledWith("pi_123", {
+        expand: ["latest_charge"]
+      });
+      expect(afterCallbacks.length).toBe(0);
+      expect(mockNotifyInvoicePaymentFailed).toHaveBeenCalledWith(
+        expect.objectContaining({
+          willAutoCancel: false,
+          snapshot: expect.objectContaining({
+            declineCode: "insufficient_funds",
+            cardLast4: "4242"
+          })
+        })
+      );
+    });
+
+    it("cancels when Stripe marks the invoice uncollectible", async () => {
+      mockLoadLifecycleContext.mockResolvedValue({
+        ok: true,
+        context: {
+          subscription: { id: "sub_row_uncol", status: "active", customer_profile_id: null },
+          profile: null,
+          now: new Date(),
+          vpsHost: null
+        },
+        vpsHost: null
+      } as never);
+      vi.mocked(getSubscriptionByStripeSubscriptionId).mockResolvedValue({
+        id: "local_sub_uncol",
+        business_id: "biz_uncol",
+        status: "active",
+        stripe_subscription_id: "sub_uncol"
+      } as never);
+      vi.mocked(verifyWebhook).mockReturnValue({
+        id: "evt_uncol",
+        type: "invoice.marked_uncollectible",
+        data: {
+          object: {
+            id: "in_uncol",
+            parent: { subscription_details: { subscription: "sub_uncol" } }
+          }
+        }
+      } as never);
+
+      const response = await POST(
+        new Request("http://localhost:3000/api/webhooks/stripe", { // pragma: allowlist secret
+          method: "POST",
+          headers: { "stripe-signature": "sig" },
+          body: "{}"
+        })
+      );
+      expect(response.status).toBe(200);
+      expect(mockInvoicesRetrieve).toHaveBeenCalled();
+      expect(afterCallbacks.length).toBe(1);
+      expect(mockNotifyInvoicePaymentFailed).toHaveBeenCalledWith(
+        expect.objectContaining({
+          willAutoCancel: true,
+          snapshot: expect.objectContaining({ invoiceStatus: "uncollectible" })
+        })
       );
     });
 

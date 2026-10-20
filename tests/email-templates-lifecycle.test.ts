@@ -585,6 +585,30 @@ describe("payment-declined email", () => {
     });
     expect(text).toMatch(/30 days/);
   });
+
+  it("names the next retry and keeps the workspace active", () => {
+    const { text } = buildPaymentDeclinedEmail({
+      recipientEmail: "selena@example.com",
+      siteUrl: "[REDACTED]",
+      failureDetail: "Visa ending 4242, declined (insufficient_funds)",
+      retrying: true,
+      nextRetryLabel: "October 22, 2026, 9:25 AM MST"
+    });
+    expect(text).toContain("October 22, 2026, 9:25 AM MST");
+    expect(text).toMatch(/stays active/i);
+    expect(text).not.toMatch(/stays paused/i);
+  });
+
+  it("says Stripe will retry when the next attempt time is unknown", () => {
+    const { text } = buildPaymentDeclinedEmail({
+      recipientEmail: "selena@example.com",
+      siteUrl: "[REDACTED]",
+      failureDetail: "the charge was declined",
+      retrying: true
+    });
+    expect(text).toMatch(/Stripe will retry/i);
+    expect(text).not.toMatch(/30 days/);
+  });
 });
 
 describe("ops payment-failed email", () => {
@@ -621,6 +645,7 @@ describe("ops payment-failed email", () => {
       invoiceId: "in_x",
       stripeSubscriptionId: null,
       failureDetail: "declined",
+      failureCode: "",
       dbStatus: "pending",
       willAutoCancel: false,
       siteUrl: "[REDACTED]"
@@ -628,5 +653,37 @@ describe("ops payment-failed email", () => {
     expect(text).toContain("(unnamed)");
     expect(text).toContain("(none)");
     expect(text).toMatch(/auto-cancel was not dispatched/);
+    expect(text).not.toContain("Failure code:");
+  });
+
+  it("says Stripe will retry when the row is still active", () => {
+    const { text } = buildOpsPaymentFailedEmail({
+      businessId: "biz-1",
+      businessName: "Scar Fairy",
+      ownerName: "Selena",
+      ownerEmail: "selena@example.com",
+      tier: "standard",
+      invoiceId: "in_retry",
+      stripeSubscriptionId: "sub_retry",
+      failureDetail: "Visa ending 4242, declined (insufficient_funds)",
+      dbStatus: "active",
+      willAutoCancel: false,
+      failureCode: "card_declined",
+      declineCode: "insufficient_funds",
+      adviceCode: "try_again_later",
+      failureMessage: "Your card has insufficient funds.",
+      cardLine: "Visa ending 4242 (exp 08/2028)",
+      attemptCount: 1,
+      nextRetryLabel: "October 22, 2026, 9:25 AM MST",
+      siteUrl: "[REDACTED]"
+    });
+    expect(text).toContain("Decline code: insufficient_funds");
+    expect(text).toContain("Decline reason: Your card has insufficient funds.");
+    expect(text).toContain("Advice: try_again_later");
+    expect(text).toContain("Card: Visa ending 4242 (exp 08/2028)");
+    expect(text).toContain("Attempt: 1");
+    expect(text).toContain("Next retry: October 22, 2026, 9:25 AM MST");
+    expect(text).toContain("Stripe will retry this invoice");
+    expect(text).toContain("autoCancelOnPaymentFailure was not dispatched");
   });
 });
