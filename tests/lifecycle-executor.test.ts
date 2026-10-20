@@ -2630,4 +2630,52 @@ describe("payment_failed cancel does not clobber a reinstate", () => {
     );
     expect(hostinger.stopVirtualMachine).toHaveBeenCalledWith(9);
   });
+
+  it("stops the slow phase before VPS teardown when a reinstate lands during the backup", async () => {
+    getSubscriptionByIdMock
+      .mockResolvedValueOnce(pendingRow)
+      .mockResolvedValueOnce({ cancel_reason: null, stripe_subscription_id: "sub_new" });
+    const hostinger = hostingerClient();
+    await executeLifecyclePlanSlowPhase(
+      paymentFailedPlan(),
+      {},
+      { hostinger: hostinger as never, sendEmail: sendOwnerEmailMock }
+    );
+    expect(backupBusinessDataMock).toHaveBeenCalled();
+    expect(hostinger.stopVirtualMachine).not.toHaveBeenCalled();
+    expect(hostinger.disableBillingAutoRenewal).not.toHaveBeenCalled();
+    expect(releaseVpsToPoolMock).not.toHaveBeenCalled();
+    expect(sendOwnerEmailMock).not.toHaveBeenCalled();
+    expect(logger.info).toHaveBeenCalledWith(
+      "payment_failed cancel slow phase stopped before VPS teardown: subscription was reinstated",
+      { subscriptionId: "local_sub" }
+    );
+  });
+
+  it("restarts the VPS when a reinstate lands during the slow-phase teardown", async () => {
+    getSubscriptionByIdMock
+      .mockResolvedValueOnce(pendingRow)
+      .mockResolvedValueOnce(pendingRow)
+      .mockResolvedValueOnce({
+        cancel_reason: "payment_failed",
+        stripe_subscription_id: "sub_new"
+      });
+    const hostinger = hostingerClient();
+    await executeLifecyclePlanSlowPhase(
+      paymentFailedPlan(),
+      {},
+      { hostinger: hostinger as never, sendEmail: sendOwnerEmailMock }
+    );
+    expect(backupBusinessDataMock).toHaveBeenCalled();
+    expect(hostinger.stopVirtualMachine).toHaveBeenCalledWith(9);
+    expect(hostinger.disableBillingAutoRenewal).toHaveBeenCalledWith("hbs_9");
+    expect(hostinger.startVirtualMachine).toHaveBeenCalledWith(9);
+    expect(hostinger.enableBillingAutoRenewal).toHaveBeenCalledWith("hbs_9");
+    expect(releaseVpsToPoolMock).not.toHaveBeenCalled();
+    expect(sendOwnerEmailMock).not.toHaveBeenCalled();
+    expect(logger.info).toHaveBeenCalledWith(
+      "payment_failed cancel slow phase undid VPS teardown: subscription was reinstated",
+      { subscriptionId: "local_sub" }
+    );
+  });
 });

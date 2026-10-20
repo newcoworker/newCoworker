@@ -447,6 +447,15 @@ export async function executeLifecyclePlanSlowPhase(
       });
     }
   }
+  // SSH backup is minutes long. A payment during it recreates the
+  // subscription. Do not stop the VPS after that.
+  if (paymentFailedTarget && !(await paymentFailedCancelStillPending(paymentFailedTarget))) {
+    logger.info(
+      "payment_failed cancel slow phase stopped before VPS teardown: subscription was reinstated",
+      { subscriptionId: paymentFailedTarget.subscriptionId }
+    );
+    return;
+  }
   for (const op of plan.hostingerOps) {
     try {
       await runHostingerOp(op, hostinger);
@@ -473,6 +482,14 @@ export async function executeLifecyclePlanSlowPhase(
   // backup so a mid-teardown crash retried by the grace sweep re-runs them.
   for (const op of plan.telnyxOps) {
     await runTelnyxOp(op, deps.telnyxNumbers);
+  }
+  if (paymentFailedTarget && !(await paymentFailedCancelStillPending(paymentFailedTarget))) {
+    await restoreVpsAfterReinstatedCancel(plan, hostinger);
+    logger.info(
+      "payment_failed cancel slow phase undid VPS teardown: subscription was reinstated",
+      { subscriptionId: paymentFailedTarget.subscriptionId }
+    );
+    return;
   }
   // Pool returns run here, AFTER backup + stop_vm, because a box marked
   // `available` is immediately claimable by a concurrent signup, whose
