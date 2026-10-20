@@ -44,7 +44,7 @@ export const calendarFindSlotsTool = defineMcpTool({
     durationMinutes: z.number().optional()
   }),
   description:
-    "Find open appointment slots on the business's connected calendar (Google, Microsoft 365, Calendly, Vagaro, Acuity Scheduling, or CalDAV). Returns up to 3 bookable start/end times.",
+    "Find open appointment slots on the business's connected calendar (Google, Microsoft 365, Calendly, Vagaro, Acuity Scheduling, CalDAV, or a saved Setmore booking page). Returns up to 3 bookable start/end times. A Setmore booking page returns no held slots: text bookingLink and do not describe a time as reserved.",
   schema: {
     business_id: businessIdField,
     durationMinutes: z
@@ -97,7 +97,7 @@ export const calendarBookAppointmentTool = defineMcpTool({
     schedulingUrl: z.string().optional()
   }),
   description:
-    "Book an appointment on the business's connected calendar. Use calendar_find_slots first and book one of the returned slots. Confirm the booked day/time from the result's startLocal field verbatim. If it fails because the person already has an upcoming appointment (attendee_already_booked), offer to keep, reschedule, or cancel the existing one instead of booking again. Note: with Calendly, this returns a single-use scheduling link to send the customer instead of a confirmed booking.",
+    "Book an appointment on the business's connected calendar. Use calendar_find_slots first and book one of the returned slots. Confirm the booked day/time from the result's startLocal field verbatim. If it fails because the person already has an upcoming appointment (attendee_already_booked), offer to keep, reschedule, or cancel the existing one instead of booking again. Note: with Calendly, or a saved Setmore booking page, this returns a scheduling link to send the customer instead of a confirmed booking. Text bookingLink and do not say the appointment is booked.",
   schema: {
     business_id: businessIdField,
     startIso: z.string().describe("Appointment start, ISO 8601 with timezone offset."),

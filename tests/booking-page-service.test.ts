@@ -84,7 +84,21 @@ vi.mock("@/lib/calendar-tools/waitlist-resolve", () => ({
 vi.mock("@/lib/logger", () => ({
   logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn() }
 }));
+vi.mock("@/lib/setmore/link", () => ({
+  nativeBookingSuppressed: vi.fn(async () => false),
+  readSetmoreLinkMode: vi.fn(async () => null)
+}));
+vi.mock("@/lib/setmore/busy", () => ({
+  mergeSetmoreBusy: vi.fn(
+    async (
+      _businessId: string,
+      base: { busy: Array<{ start: Date; end: Date }>; complete: boolean }
+    ) => base
+  )
+}));
 
+import { nativeBookingSuppressed } from "@/lib/setmore/link";
+import { mergeSetmoreBusy } from "@/lib/setmore/busy";
 import {
   BOOKING_PAGE_SOURCE_TAG,
   PUBLIC_SLOT_CLAIM_KEY,
@@ -261,6 +275,8 @@ function ledgerDb(result: { data?: unknown; error?: { message: string } | null }
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.mocked(nativeBookingSuppressed).mockResolvedValue(false);
+  vi.mocked(mergeSetmoreBusy).mockImplementation(async (_businessId, base) => base);
   vi.useFakeTimers();
   vi.setSystemTime(NOW);
   mockPage.mockResolvedValue({ ...PAGE });
@@ -2171,5 +2187,13 @@ describe("submitPublicBooking: broadcast resubmit", () => {
       BIZ,
       expect.objectContaining({ bookingAssigneeMemberId: "m-owner" })
     );
+  });
+});
+
+describe("Setmore native page suppression", () => {
+  it("404s the public page when the owner turned the native page off", async () => {
+    mockPage.mockResolvedValue({ ...PAGE });
+    vi.mocked(nativeBookingSuppressed).mockResolvedValue(true);
+    expect(await getBookingPageContext(TOKEN)).toEqual({ ok: false, detail: "not_found" });
   });
 });

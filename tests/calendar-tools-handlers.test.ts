@@ -73,6 +73,22 @@ vi.mock("@/lib/zoom/meetings", () => ({
   createZoomMeetingForBooking: vi.fn(),
   deleteZoomMeetingForBooking: vi.fn()
 }));
+vi.mock("@/lib/setmore/link", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/setmore/link")>("@/lib/setmore/link");
+  return {
+    ...actual,
+    readSetmoreLinkMode: vi.fn(async () => null),
+    nativeBookingSuppressed: vi.fn(async () => false)
+  };
+});
+vi.mock("@/lib/setmore/busy", () => ({
+  mergeSetmoreBusy: vi.fn(
+    async (
+      _businessId: string,
+      base: { busy: Array<{ start: Date; end: Date }>; complete: boolean }
+    ) => base
+  )
+}));
 
 import {
   bookCalendarAppointment,
@@ -104,6 +120,8 @@ import {
   findCalendlySlots
 } from "@/lib/calendar-tools/calendly";
 import { bookVagaroAppointment, findVagaroSlots } from "@/lib/calendar-tools/vagaro";
+import { mergeSetmoreBusy } from "@/lib/setmore/busy";
+import { readSetmoreLinkMode } from "@/lib/setmore/link";
 import { bookAcuityAppointment, findAcuitySlots } from "@/lib/calendar-tools/acuity";
 import { bookCalAppointment, findCalSlots } from "@/lib/calendar-tools/cal";
 import { bookCaldavAppointment, getCaldavBusyBlocks } from "@/lib/calendar-tools/caldav";
@@ -164,6 +182,8 @@ const CALDAV_CONN = {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.mocked(readSetmoreLinkMode).mockResolvedValue(null);
+  vi.mocked(mergeSetmoreBusy).mockImplementation(async (_businessId, base) => base);
   vi.mocked(getBusinessTimezone).mockResolvedValue(null);
   // Default: no shared NewCoworker calendar → pre-shared-calendar behavior.
   vi.mocked(getSharedCalendar).mockResolvedValue(null);
@@ -3416,5 +3436,89 @@ describe("bookCalendarAppointment, Google Meet decorator", () => {
     const result = await bookCalendarAppointment(BIZ, ARGS, "+15551230000");
 
     expect(result).toEqual({ ok: false, detail: "calendar_not_connected" });
+  });
+});
+
+describe("Setmore link mode", () => {
+  const WINDOW = {
+    earliest: "2026-06-12T09:00:00.000Z",
+    latest: "2026-06-12T12:00:00.000Z",
+    durationMinutes: 30
+  };
+  const BOOK = {
+    startIso: "2026-06-12T17:00:00.000Z",
+    endIso: "2026-06-12T17:30:00.000Z",
+    summary: "Estimate",
+    attendeeName: "Joe Plumber"
+  };
+
+  it("texts the Setmore link instead of offering slots when no calendar is connected", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(null as never);
+    vi.mocked(readSetmoreLinkMode).mockResolvedValue({ url: "https://setmore.com/book/scar" });
+    const result = await findCalendarSlots(BIZ, WINDOW);
+    expect(result.detail).toBe("setmore_link_only");
+    expect(result.data).toMatchObject({
+      bookingLink: "https://setmore.com/book/scar",
+      slots: []
+    });
+  });
+
+  it("prefers the Setmore link over a Google calendar", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(GOOGLE_CONN);
+    vi.mocked(readSetmoreLinkMode).mockResolvedValue({ url: "https://setmore.com/book/scar" });
+    const result = await findCalendarSlots(BIZ, WINDOW);
+    expect(result.detail).toBe("setmore_link_only");
+    expect(vi.mocked(workspaceProxyForBusiness)).not.toHaveBeenCalled();
+  });
+
+  it("keeps Vagaro in charge when a Setmore link is also saved", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(VAGARO_CONN);
+    vi.mocked(readSetmoreLinkMode).mockResolvedValue({ url: "https://setmore.com/book/scar" });
+    vi.mocked(findVagaroSlots).mockResolvedValue({ ok: true, data: { slots: [] } } as never);
+    const result = await findCalendarSlots(BIZ, WINDOW);
+    expect(vi.mocked(findVagaroSlots)).toHaveBeenCalled();
+    expect(result.detail).not.toBe("setmore_link_only");
+    expect(vi.mocked(readSetmoreLinkMode)).not.toHaveBeenCalled();
+  });
+
+  it("returns booking_link_created and does not claim a Setmore visit is booked", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(null as never);
+    vi.mocked(readSetmoreLinkMode).mockResolvedValue({ url: "https://setmore.com/book/scar" });
+    const result = await bookCalendarAppointment(BIZ, BOOK);
+    expect(result.detail).toBe("booking_link_created");
+    expect(result.data).toMatchObject({
+      eventId: null,
+      provider: "setmore",
+      bookingLink: "https://setmore.com/book/scar"
+    });
+  });
+
+  it("still books on Vagaro when a Setmore link is saved", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(VAGARO_CONN);
+    vi.mocked(readSetmoreLinkMode).mockResolvedValue({ url: "https://setmore.com/book/scar" });
+    const booked = { ok: true, data: { eventId: "appt-1", provider: "vagaro" } };
+    vi.mocked(bookVagaroAppointment).mockResolvedValue(booked as never);
+    const result = await bookCalendarAppointment(BIZ, BOOK);
+    expect(result.ok).toBe(true);
+    expect(result.data).toMatchObject({ eventId: "appt-1", provider: "vagaro" });
+    expect(vi.mocked(readSetmoreLinkMode)).not.toHaveBeenCalled();
+  });
+
+  it("refuses CalDAV slots when the Setmore busy read is incomplete", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(CALDAV_CONN);
+    vi.mocked(getCaldavBusyBlocks).mockResolvedValue({ ok: true, busy: [] } as never);
+    vi.mocked(mergeSetmoreBusy).mockResolvedValueOnce({ busy: [], complete: false });
+    const result = await findCalendarSlots(BIZ, WINDOW);
+    expect(result).toEqual({ ok: false, detail: "calendar_lookup_failed" });
+  });
+
+  it("refuses workspace slots when the Setmore busy read is incomplete", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(GOOGLE_CONN);
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({
+      data: { calendars: { primary: {} } }
+    } as never);
+    vi.mocked(mergeSetmoreBusy).mockResolvedValueOnce({ busy: [], complete: false });
+    const result = await findCalendarSlots(BIZ, WINDOW);
+    expect(result).toEqual({ ok: false, detail: "calendar_lookup_failed" });
   });
 });

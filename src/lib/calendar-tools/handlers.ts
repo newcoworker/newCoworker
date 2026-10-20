@@ -51,6 +51,8 @@ import {
 } from "@/lib/zoom/meetings";
 import { graphTimeIso } from "@/lib/ai-flows/calendar-poll";
 import { withSelectedBusySources } from "@/lib/calendar-tools/busy-source-read";
+import { mergeSetmoreBusy } from "@/lib/setmore/busy";
+import { readSetmoreLinkMode, setmoreLinkBookResult, setmoreLinkFindResult } from "@/lib/setmore/link";
 import { readGoogleOutOfOfficeBusy } from "@/lib/calendar-tools/google-ooo";
 import {
   GRAPH_FREE_SHOW_AS,
@@ -664,11 +666,8 @@ export async function findCalendarSlots(
 
   try {
     const conn = await resolveCalendarConnection(businessId);
-    if (!conn) {
-      return { ok: false, detail: "calendar_not_connected" };
-    }
 
-    if (conn.provider === "vagaro") {
+    if (conn?.provider === "vagaro") {
       const timezone = await resolveToolTimezone(businessId, args.timezone);
       return findVagaroSlots(businessId, {
         windowStart,
@@ -680,7 +679,7 @@ export async function findCalendarSlots(
       });
     }
 
-    if (conn.provider === "acuity") {
+    if (conn?.provider === "acuity") {
       const timezone = await resolveToolTimezone(businessId, args.timezone);
       return findAcuitySlots(businessId, {
         windowStart,
@@ -692,7 +691,7 @@ export async function findCalendarSlots(
       });
     }
 
-    if (conn.provider === "cal") {
+    if (conn?.provider === "cal") {
       const timezone = await resolveToolTimezone(businessId, args.timezone);
       return findCalSlots(businessId, {
         windowStart,
@@ -702,6 +701,13 @@ export async function findCalendarSlots(
         serviceId: args.serviceId,
         timezone
       });
+    }
+
+    const setmoreLink = await readSetmoreLinkMode(businessId);
+    if (setmoreLink) return setmoreLinkFindResult(setmoreLink.url);
+
+    if (!conn) {
+      return { ok: false, detail: "calendar_not_connected" };
     }
 
     if (conn.provider === "calendly") {
@@ -732,7 +738,14 @@ export async function findCalendarSlots(
       // Same rule as the workspace path: an unread selected account must
       // not become an open slot.
       if (!mergedCaldav.complete) return { ok: false, detail: "calendar_lookup_failed" };
-      busy = mergedCaldav.busy;
+      const withSetmore = await mergeSetmoreBusy(
+        businessId,
+        mergedCaldav,
+        windowStart,
+        windowEnd
+      );
+      if (!withSetmore.complete) return { ok: false, detail: "calendar_lookup_failed" };
+      busy = withSetmore.busy;
       const timezone = await resolveToolTimezone(businessId, args.timezone);
       const slots = computeFreeSlots(windowStart, windowEnd, busy, durationMs, 3, timezone);
       return {
@@ -754,7 +767,14 @@ export async function findCalendarSlots(
     // source to fall back on, so offering from a partial busy list means
     // offering a time that is only free because its event went unread.
     if (!workspaceBusy.complete) return { ok: false, detail: "calendar_lookup_failed" };
-    busy = workspaceBusy.busy;
+    const withSetmore = await mergeSetmoreBusy(
+      businessId,
+      workspaceBusy,
+      windowStart,
+      windowEnd
+    );
+    if (!withSetmore.complete) return { ok: false, detail: "calendar_lookup_failed" };
+    busy = withSetmore.busy;
 
     // Resolved BEFORE the slot walk: quarter-hour candidates prefer :00/:30
     // in the requester's local clock, and the echo lets the model present
@@ -1139,11 +1159,8 @@ async function bookOnProvider(
   let orphanZoomMeetingId: string | null = null;
   try {
     const conn = await resolveCalendarConnection(businessId);
-    if (!conn) {
-      return { ok: false, detail: "calendar_not_connected" };
-    }
 
-    if (conn.provider === "vagaro") {
+    if (conn?.provider === "vagaro") {
       // Real booking on the merchant's Vagaro book (direct API, no Nango).
       const vagaroResult = await bookVagaroAppointment(businessId, args, fallbackPhone);
       // Same confirmed-event rule as the Google/Microsoft paths: only a
@@ -1160,7 +1177,7 @@ async function bookOnProvider(
       return vagaroResult;
     }
 
-    if (conn.provider === "acuity") {
+    if (conn?.provider === "acuity") {
       // Real booking on the merchant's Acuity book (direct API, no Nango).
       const timezone = await resolveToolTimezone(businessId, args.timezone);
       const acuityResult = await bookAcuityAppointment(
@@ -1182,7 +1199,7 @@ async function bookOnProvider(
       return acuityResult;
     }
 
-    if (conn.provider === "cal") {
+    if (conn?.provider === "cal") {
       const timezone = await resolveToolTimezone(businessId, args.timezone);
       const calResult = await bookCalAppointment(businessId, { ...args, timezone }, fallbackPhone);
       const calEventId = (calResult.data as { eventId?: unknown } | undefined)?.eventId;
@@ -1195,6 +1212,13 @@ async function bookOnProvider(
         });
       }
       return calResult;
+    }
+
+    const setmoreLink = await readSetmoreLinkMode(businessId);
+    if (setmoreLink) return setmoreLinkBookResult(setmoreLink.url);
+
+    if (!conn) {
+      return { ok: false, detail: "calendar_not_connected" };
     }
 
     if (conn.provider === "calendly") {

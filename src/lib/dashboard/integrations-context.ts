@@ -23,6 +23,8 @@ import { getPublicVagaroConnection } from "@/lib/db/vagaro-connections";
 import { getPublicAcuityConnection } from "@/lib/db/acuity-connections";
 import { getPublicCalConnection } from "@/lib/db/cal-connections";
 import { listPublicCalendlyConnections } from "@/lib/db/calendly-connections";
+import { getSetmoreSettings, type SetmoreSettingsRow } from "@/lib/setmore/db";
+import { setmoreSettingsActive } from "@/lib/setmore/link";
 import { getPublicCaldavConnection } from "@/lib/db/caldav-connections";
 import { getPublicMetaConnection } from "@/lib/db/meta-connections";
 import { getPublicWhatsAppConnection } from "@/lib/db/whatsapp-connections";
@@ -57,6 +59,8 @@ export type IntegrationsContext = {
   calConnection: Awaited<ReturnType<typeof getPublicCalConnection>>;
   /** ALL direct Calendly connections, oldest (primary) first. */
   calendlyConnections: Awaited<ReturnType<typeof listPublicCalendlyConnections>>;
+  /** Null until the owner opens Setmore. A secret-only row stays disconnected. */
+  setmoreSettings: SetmoreSettingsRow | null;
   caldavConnection: Awaited<ReturnType<typeof getPublicCaldavConnection>>;
   metaConnection: Awaited<ReturnType<typeof getPublicMetaConnection>>;
   whatsappConnection: Awaited<ReturnType<typeof getPublicWhatsAppConnection>>;
@@ -141,6 +145,7 @@ export async function loadIntegrationsContext(
     acuityConnection: businessId ? await getPublicAcuityConnection(businessId) : null,
     calConnection: businessId ? await getPublicCalConnection(businessId) : null,
     calendlyConnections: businessId ? await listPublicCalendlyConnections(businessId) : [],
+    setmoreSettings: businessId ? await getSetmoreSettings(businessId) : null,
     caldavConnection: businessId ? await getPublicCaldavConnection(businessId) : null,
     metaConnection: businessId ? await getPublicMetaConnection(businessId) : null,
     whatsappConnection: businessId ? await getPublicWhatsAppConnection(businessId) : null,
@@ -320,6 +325,7 @@ export function computeIntegrationStatuses(
         ? disconnected
         : connectedOrReconnect(ctx.calConnection, connected, disconnected),
     calendly: calendlyTileStatus(ctx.calendlyConnections),
+    setmore: setmoreSettingsActive(ctx.setmoreSettings ?? null) ? connected : disconnected,
     caldav: connectedOrReconnect(ctx.caldavConnection, connected, disconnected),
     meta: metaStatus,
     whatsapp: whatsappStatus,

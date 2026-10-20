@@ -11,6 +11,7 @@ import { VagaroIntegrationCard } from "@/components/dashboard/VagaroIntegrationC
 import { AcuityIntegrationCard } from "@/components/dashboard/AcuityIntegrationCard";
 import { CalIntegrationCard } from "@/components/dashboard/CalIntegrationCard";
 import { CalendlyIntegrationCard } from "@/components/dashboard/CalendlyIntegrationCard";
+import { SetmoreIntegrationCard } from "@/components/dashboard/SetmoreIntegrationCard";
 import { CaldavIntegrationCard } from "@/components/dashboard/CaldavIntegrationCard";
 import { MetaIntegrationCard } from "@/components/dashboard/MetaIntegrationCard";
 import { WhatsAppIntegrationCard } from "@/components/dashboard/WhatsAppIntegrationCard";
@@ -193,6 +194,8 @@ function IntegrationBody({
           reconnectConnectionId={reconnectConnectionId}
         />
       );
+    case "setmore":
+      return <SetmoreIntegrationCard businessId={businessId} />;
     case "caldav":
       return (
         <CaldavIntegrationCard businessId={businessId} initialConnection={ctx.caldavConnection} />

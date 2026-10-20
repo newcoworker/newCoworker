@@ -84,6 +84,8 @@ import {
 } from "@/lib/calendar-tools/handlers";
 import { getCaldavBusyBlocks } from "@/lib/calendar-tools/caldav";
 import { withSelectedBusySources } from "@/lib/calendar-tools/busy-source-read";
+import { nativeBookingSuppressed } from "@/lib/setmore/link";
+import { mergeSetmoreBusy } from "@/lib/setmore/busy";
 import { getBusiness, isGoogleMeetEnabled } from "@/lib/db/businesses";
 import { listTeamMembers, listTimeOff, markMemberOffered } from "@/lib/db/employees";
 import { getActiveZoomConnectionId } from "@/lib/db/zoom-connections";
@@ -235,6 +237,9 @@ export async function getBookingPageContext(
     ? getEnabledBookingPageByToken(ref.value)
     : getEnabledBookingPageBySlug(ref.value));
   if (!page) return { ok: false, detail: "not_found" };
+  if (await nativeBookingSuppressed(page.business_id)) {
+    return { ok: false, detail: "not_found" };
+  }
 
   const business = await getBusiness(page.business_id);
   if (!business) return { ok: false, detail: "not_found" };
@@ -297,15 +302,18 @@ async function fetchBusyBlocks(
     if (!res.ok) return null;
     // CalDAV itself is one response. Selected accounts can still fail, and
     // that has to come back incomplete rather than as a full answer.
-    return withSelectedBusySources(
+    const merged = await withSelectedBusySources(
       businessId,
       conn,
       { busy: res.busy, complete: true },
       windowStart,
       windowEnd
     );
+    return mergeSetmoreBusy(businessId, merged, windowStart, windowEnd);
   }
-  return getWorkspaceBusyBlocks(businessId, conn, windowStart, windowEnd);
+  const workspace = await getWorkspaceBusyBlocks(businessId, conn, windowStart, windowEnd);
+  if (!workspace) return null;
+  return mergeSetmoreBusy(businessId, workspace, windowStart, windowEnd);
 }
 
 export type CalendarAvailabilityProbe = "ok" | "unreadable" | "unsupported" | "platform";
