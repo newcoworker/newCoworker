@@ -10004,7 +10004,12 @@ async function placeAiCallStep(
   // once the dial is genuinely going to happen (after the ledger insert).
   let reachStampRefId: string | undefined;
   if (action.reachRefs && action.reachRefs.length > 0) {
-    let targets: { name: string; e164: string; refId: string }[] = [];
+    let targets: {
+      name: string;
+      e164: string;
+      refId: string;
+      source: "employee" | "contact";
+    }[] = [];
     for (const ref of action.reachRefs) {
       const resolved = await resolveContactRef(supabase, run.business_id, ref);
       if (!resolved) {
@@ -10013,7 +10018,12 @@ async function placeAiCallStep(
           error: `place_ai_call: reachTeammate ${ref.source} reference "${ref.label ?? ref.id}" could not be resolved (removed or no phone)`
         };
       }
-      targets.push({ name: resolved.name || ref.label || "", e164: resolved.phone, refId: ref.id });
+      targets.push({
+        name: resolved.name || ref.label || "",
+        e164: resolved.phone,
+        refId: ref.id,
+        source: ref.source
+      });
     }
     // Round-robin the first N targets by who least recently rang FIRST, so
     // two teammates take turns while the last resort stays last. Any
@@ -10058,15 +10068,25 @@ async function placeAiCallStep(
     // into the rotation window. Preferred windows do not reshuffle this
     // order. The stamp goes to whoever actually rings first, and only when
     // rotation itself succeeded. An empty ladder still places the call.
+    // memberId only for employees. A saved contact's id is a contacts row,
+    // which is never on the roster, so passing it would drop the contact
+    // every time. Contacts are matched by phone: no roster match means keep
+    // the number (an answering service), a roster match still honors time off.
+    const tagged = targets.map((t) => ({
+      memberId: t.source === "employee" ? t.refId : undefined,
+      e164: t.e164,
+      name: t.name
+    }));
     const rung = availableHandoffTargets(
-      targets.map((t) => ({ memberId: t.refId, e164: t.e164, name: t.name })),
+      tagged,
       availability.roster,
       availability.offIds,
       availability.clock
     );
     if (reachStampRefId) reachStampRefId = rung[0]?.memberId;
-    for (const target of targets) {
-      if (!rung.some((row) => row.memberId === target.refId)) skippedE164.push(target.e164);
+    const kept = new Set<typeof tagged[number]>(rung);
+    for (const target of tagged) {
+      if (!kept.has(target)) skippedE164.push(target.e164);
     }
     if (rung.length > 0) {
       reach = {

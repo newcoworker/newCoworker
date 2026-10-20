@@ -81,8 +81,10 @@ function availableIds(
 /**
  * Keep ladder order. A member id that is not on the active roster is
  * dropped (the employee was removed). A phone with no roster match is kept
- * (an external number the flow typed in). A preferred window does not move
- * anyone ahead of the person the flow listed first.
+ * (an external number, or a saved contact: that id lives on contacts, not
+ * on the roster, so the caller must omit memberId and let the phone path
+ * decide). A preferred window does not move anyone ahead of the person the
+ * flow listed first.
  */
 export function availableHandoffTargets<T extends { memberId?: string; e164: string }>(
   targets: readonly T[],

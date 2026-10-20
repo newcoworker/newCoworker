@@ -65,6 +65,20 @@ describe("availableHandoffTargets", () => {
     ).toEqual(["Dave Lane"]);
   });
 
+  it("keeps a saved contact, which has no roster member id, and still drops the teammate on time off", () => {
+    expect(
+      availableHandoffTargets(
+        [
+          { memberId: "gabby", e164: GABBY, name: "Gabrielle Mota" },
+          { e164: EXTERNAL, name: "answering service" }
+        ],
+        ROSTER,
+        new Set(["gabby"]),
+        CLOCK
+      ).map((t) => t.e164)
+    ).toEqual([EXTERNAL]);
+  });
+
   it("keeps a number that is not on the roster", () => {
     expect(
       availableHandoffTargets(

@@ -31,6 +31,7 @@ const LEAD = "+14165550181";
 const DAVE = "+14165550981";
 const GABBY = "+14165550982";
 const AMY = "+14165550983";
+const SERVICE = "+14165550984";
 
 let db: SupabaseClient;
 
@@ -222,6 +223,74 @@ describe("live transfer skips time off (real worker)", () => {
     expect(log.payload.notify_e164).toBe(AMY);
     expect(log.message).toContain("not on the active, available roster");
 
+    const run = await getRun(db, runId);
+    expect(run.last_error ?? "").not.toContain("no notify number");
+  }, 120_000);
+
+  it("keeps a saved contact on the ladder when every roster teammate is on time off", async () => {
+    const biz = await seedBusiness(db, "IT reach contact survives time off");
+    const ids = await seedRoster(biz);
+    await seedContact(db, biz, LEAD);
+    await seedContact(db, biz, SERVICE, { display_name: "Answering service" });
+    await insertTimeOff(biz, ids.dave);
+    await insertTimeOff(biz, ids.gabby);
+    const { data: contact, error: contactErr } = await db
+      .from("contacts")
+      .select("id")
+      .eq("business_id", biz)
+      .eq("customer_e164", SERVICE)
+      .single();
+    if (contactErr) throw new Error(contactErr.message);
+    const contactId = (contact as { id: string }).id;
+
+    const ref = (source: "employee" | "contact", id: string, label: string) => ({
+      source,
+      id,
+      label
+    });
+    const def = {
+      version: 1,
+      trigger: { channel: "sms", conditions: [] },
+      steps: [
+        {
+          id: "extract",
+          type: "extract_text",
+          fields: [{ name: "lead_phone", description: "The lead's phone number" }]
+        },
+        {
+          id: "ai_call_1",
+          type: "place_ai_call",
+          toVar: "lead_phone",
+          personaTemplate: "Hi, is now a good time?",
+          notifyFirstReachTarget: true,
+          reachTeammate: {
+            refs: [
+              ref("employee", ids.dave, "Dave Lane"),
+              ref("employee", ids.gabby, "Gabrielle Mota"),
+              ref("contact", contactId, "Answering service")
+            ],
+            rotateFirst: 2,
+            ringSeconds: 20
+          },
+          saveAs: "call_outcome"
+        }
+      ]
+    };
+    parseAiFlowDefinition(def);
+    const flowId = await createFlow(db, biz, def);
+    const runId = await enqueueRun(db, flowId, biz, {
+      channel: "sms",
+      from: LEAD,
+      windowText: `New seller lead. Phone: ${LEAD}. Wants to sell.`
+    });
+    await tickWorker();
+
+    expect(await cursorOf(ids.dave)).toBeNull();
+    expect(await cursorOf(ids.gabby)).toBeNull();
+    const log = await handoffLog(biz);
+    expect(log.payload.rung).toEqual([SERVICE]);
+    expect(log.payload.skipped).toEqual(expect.arrayContaining([DAVE, GABBY]));
+    expect(log.payload.notify_e164).toBe(SERVICE);
     const run = await getRun(db, runId);
     expect(run.last_error ?? "").not.toContain("no notify number");
   }, 120_000);
