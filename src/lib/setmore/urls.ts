@@ -56,9 +56,9 @@ function isBlockedIpv4(ip: string): boolean {
 
 function isBlockedIpv6(ip: string): boolean {
   if (ip === "::1" || ip === "::") return true;
-  if (ip.startsWith("fe80:") || ip.startsWith("fc") || ip.startsWith("fd") || ip.startsWith("ff")) {
-    return true;
-  }
+  // fe80::/10 link-local (fe80-febf) and fec0::/10 site-local (fec0-feff).
+  if (/^fe[8-9a-f]/.test(ip)) return true;
+  if (ip.startsWith("fc") || ip.startsWith("fd") || ip.startsWith("ff")) return true;
   return false;
 }
 

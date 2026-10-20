@@ -254,64 +254,166 @@ describe("setmore busy blocks", () => {
     await expect(listSetmoreBusyBlocks(BIZ, new Date(), new Date())).rejects.toThrow(/read/);
   });
 
-  it("replaces ical blocks by deleting the old set, earliest first", async () => {
-    const removed = chain({ error: null });
-    const upserts = chain({ error: null });
-    use(removed, upserts);
-    await replaceSetmoreIcalBlocks(BIZ, [
-      {
-        source: "zapier",
-        externalId: "later",
-        status: "active",
-        startsAt: "2026-06-01T16:00:00Z",
-        endsAt: "2026-06-01T17:00:00Z",
-        title: "Later",
-        customerName: "Ada",
-        customerEmail: "ada@example.com",
-        customerPhone: "+1555",
-        serviceName: "Cut",
-        staffName: "Sam"
-      },
-      {
-        source: "ical",
-        externalId: "sooner",
-        status: "active",
-        startsAt: "2026-06-01T15:00:00Z",
-        endsAt: "2026-06-01T16:00:00Z"
-      }
-    ]);
-    expect(removed.delete).toHaveBeenCalled();
-    expect(removed.eq).toHaveBeenCalledWith("source", "ical");
-    expect(upserts.upsert).toHaveBeenCalledWith(
+  it("replaces ical blocks in one call, soonest upcoming first", async () => {
+    const rpc = vi.fn(async () => ({ error: null }));
+    client.mockImplementation(() => ({ rpc }));
+    const now = new Date("2026-06-15T12:00:00.000Z");
+    await replaceSetmoreIcalBlocks(
+      BIZ,
       [
-        expect.objectContaining({ external_id: "sooner", source: "ical" }),
-        expect.objectContaining({ external_id: "later", source: "ical" })
-      ],
-      { onConflict: "business_id,source,external_id" }
-    );
-
-    const cleared = chain({ error: null });
-    use(cleared);
-    await replaceSetmoreIcalBlocks(BIZ, []);
-    expect(cleared.delete).toHaveBeenCalled();
-    expect(cleared.upsert).not.toHaveBeenCalled();
-  });
-
-  it("throws when the ical delete or the rewrite fails", async () => {
-    use(chain({ error: { message: "del" } }));
-    await expect(replaceSetmoreIcalBlocks(BIZ, [])).rejects.toThrow(/del/);
-
-    use(chain({ error: null }), chain({ error: { message: "up" } }));
-    await expect(
-      replaceSetmoreIcalBlocks(BIZ, [
+        {
+          source: "zapier",
+          externalId: "later",
+          status: "active",
+          startsAt: "2026-07-02T16:00:00.000Z",
+          endsAt: "2026-07-02T17:00:00.000Z",
+          title: "Later",
+          customerName: "Ada",
+          customerEmail: "ada@example.com",
+          customerPhone: "+1555",
+          serviceName: "Cut",
+          staffName: "Sam"
+        },
         {
           source: "ical",
-          externalId: "keep",
+          externalId: "sooner",
           status: "active",
-          startsAt: "2026-06-01T15:00:00Z",
-          endsAt: "2026-06-01T16:00:00Z"
+          startsAt: "2026-07-01T15:00:00.000Z",
+          endsAt: "2026-07-01T16:00:00.000Z"
+        },
+        {
+          source: "ical",
+          externalId: "   ",
+          status: "active",
+          startsAt: "2026-07-01T15:00:00.000Z",
+          endsAt: "2026-07-01T16:00:00.000Z"
+        },
+        {
+          source: "ical",
+          externalId: "bad",
+          status: "active",
+          startsAt: "nope",
+          endsAt: "2026-07-01T16:00:00.000Z"
+        },
+        {
+          source: "ical",
+          externalId: "zero",
+          status: "active",
+          startsAt: "2026-07-01T15:00:00.000Z",
+          endsAt: "2026-07-01T15:00:00.000Z"
         }
-      ])
-    ).rejects.toThrow(/up/);
+      ],
+      now
+    );
+    expect(rpc).toHaveBeenCalledWith("replace_setmore_ical_blocks", {
+      p_business_id: BIZ,
+      p_blocks: [
+        expect.objectContaining({ external_id: "sooner", title: null, customer_name: null }),
+        expect.objectContaining({
+          external_id: "later",
+          title: "Later",
+          customer_name: "Ada",
+          customer_email: "ada@example.com",
+          customer_phone: "+1555",
+          service_name: "Cut",
+          staff_name: "Sam"
+        })
+      ]
+    });
+
+    rpc.mockClear();
+    await replaceSetmoreIcalBlocks(BIZ, []);
+    expect(rpc).toHaveBeenCalledWith("replace_setmore_ical_blocks", {
+      p_business_id: BIZ,
+      p_blocks: []
+    });
+  });
+
+  it("keeps a repeated id once per start, and prefers upcoming visits when capped", async () => {
+    const rpc = vi.fn(async () => ({ error: null }));
+    client.mockImplementation(() => ({ rpc }));
+    const now = new Date("2026-06-15T12:00:00.000Z");
+    const start = "2026-07-02T15:00:00.000Z";
+    const end = "2026-07-02T16:00:00.000Z";
+    const visit = (externalId: string, startsAt = start, endsAt = end) => ({
+      source: "ical" as const,
+      externalId,
+      status: "active" as const,
+      startsAt,
+      endsAt
+    });
+    await replaceSetmoreIcalBlocks(
+      BIZ,
+      [
+        visit("dup", "2026-07-01T15:00:00.000Z", "2026-07-01T16:00:00.000Z"),
+        visit(`dup:${start}`),
+        visit(`dup:${start}:3`),
+        visit("dup"),
+        visit("L".repeat(300), "2026-07-04T15:00:00.000Z", "2026-07-04T16:00:00.000Z"),
+        visit("L".repeat(300), "2026-07-05T15:00:00.000Z", "2026-07-05T16:00:00.000Z")
+      ],
+      now
+    );
+    const ids = (
+      rpc.mock.calls[0]?.[1] as { p_blocks: Array<{ external_id: string }> }
+    ).p_blocks.map((row) => row.external_id);
+    expect(ids).toContain("dup");
+    expect(ids).toContain(`dup:${start}`);
+    expect(ids).toContain(`3:dup:${start}`);
+    expect(ids.filter((id) => id.startsWith("L")).every((id) => id.length <= 300)).toBe(true);
+    expect(new Set(ids).size).toBe(ids.length);
+
+    const ancient = Array.from({ length: 1000 }, (_, i) => ({
+      source: "ical" as const,
+      externalId: `old-${String(i).padStart(4, "0")}`,
+      status: "active" as const,
+      startsAt: new Date(Date.UTC(2020, 0, 1, 0, i)).toISOString(),
+      endsAt: new Date(Date.UTC(2020, 0, 1, 1, i)).toISOString()
+    }));
+    rpc.mockClear();
+    await replaceSetmoreIcalBlocks(
+      BIZ,
+      [
+        ...ancient,
+        {
+          source: "ical",
+          externalId: "future",
+          status: "active",
+          startsAt: "2026-07-01T15:00:00.000Z",
+          endsAt: "2026-07-01T16:00:00.000Z"
+        }
+      ],
+      now
+    );
+    const capped = (
+      rpc.mock.calls[0]?.[1] as { p_blocks: Array<{ external_id: string }> }
+    ).p_blocks.map((row) => row.external_id);
+    expect(capped).toHaveLength(1000);
+    expect(capped[0]).toBe("future");
+    expect(capped).not.toContain("old-0000");
+    expect(capped).toContain("old-0999");
+
+    const upcoming = Array.from({ length: 1001 }, (_, i) => ({
+      source: "ical" as const,
+      externalId: `up-${String(i).padStart(4, "0")}`,
+      status: "active" as const,
+      startsAt: new Date(Date.UTC(2026, 6, 1, 0, i)).toISOString(),
+      endsAt: new Date(Date.UTC(2026, 6, 1, 1, i)).toISOString()
+    }));
+    rpc.mockClear();
+    await replaceSetmoreIcalBlocks(BIZ, upcoming, now);
+    const soon = (
+      rpc.mock.calls[0]?.[1] as { p_blocks: Array<{ external_id: string }> }
+    ).p_blocks.map((row) => row.external_id);
+    expect(soon).toHaveLength(1000);
+    expect(soon[0]).toBe("up-0000");
+    expect(soon).not.toContain("up-1000");
+  });
+
+  it("throws when the ical replace fails", async () => {
+    client.mockImplementation(() => ({
+      rpc: vi.fn(async () => ({ error: { message: "replace down" } }))
+    }));
+    await expect(replaceSetmoreIcalBlocks(BIZ, [])).rejects.toThrow(/replace down/);
   });
 });

@@ -63,6 +63,7 @@ export async function refreshSetmoreFeed(
   // Claim this feed before the write. The sweep always starts with the
   // stalest row, and a 60s budget. Stamping first means a slow replace
   // cannot be selected again on the next pass and starve every other tenant.
+  // The replace is one transaction: a failure leaves the previous busy rows.
   // The previous etag stays until the write finishes, so a failed replace
   // is fetched again after the poll interval.
   await markSetmoreFeedFetched(row.business_id, row.ical_etag);
