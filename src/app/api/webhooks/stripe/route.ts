@@ -76,6 +76,7 @@ import {
 } from "@/lib/billing/change-plan-orchestrator";
 import { PRIORITY_SUPPORT_CHECKOUT_KIND } from "@/lib/plans/priority-support";
 import { isUpgradeSwitchDeletion } from "@/lib/billing/upgrade-switch";
+import { applyInvoicePaidReinstate } from "@/lib/billing/retry-payment-reinstate";
 import {
   dispatchExternalStripeCancel,
   stripeCancellationDetailsLabel
@@ -1086,23 +1087,35 @@ export async function POST(request: Request) {
           }
 
           if (existing) {
-            const periodCache = stripeSub
-              ? stripeSubscriptionPeriodCache(stripeSub)
-              : await fetchSubscriptionPeriodCacheOrEmpty(
-                  subscriptionId,
-                  "Stripe subscription retrieve failed on invoice.paid"
-                );
-            await updateSubscription(existing.id, {
-              status: "active",
-              ...periodCache,
-              ...contractTermNudgeRenewalClear(existing, periodCache)
+            // A payment-failed cancel that the owner just paid (hosted
+            // invoice) is reinstated here: new subscription through the
+            // paid period, or a clear of failure stamps if Stripe is still
+            // live. A normal renewal leaves both skip flags false.
+            const reinstateGate = await applyInvoicePaidReinstate({
+              existing,
+              invoice,
+              stripeSubscription: stripeSub,
+              eventId: event.id
             });
+            if (!reinstateGate.skipDefaultWrite) {
+              const periodCache = stripeSub
+                ? stripeSubscriptionPeriodCache(stripeSub)
+                : await fetchSubscriptionPeriodCacheOrEmpty(
+                    subscriptionId,
+                    "Stripe subscription retrieve failed on invoice.paid"
+                  );
+              await updateSubscription(existing.id, {
+                status: "active",
+                ...periodCache,
+                ...contractTermNudgeRenewalClear(existing, periodCache)
+              });
+            }
 
             // Anchor the 30-day lifetime refund window on the very first
             // successful invoice for this customer_profile. Subsequent paid
             // invoices are no-ops because `markFirstPaidIfUnset` only writes
             // when the column is still NULL.
-            if (existing.customer_profile_id) {
+            if (!reinstateGate.skipBookkeeping && existing.customer_profile_id) {
               try {
                 await markFirstPaidIfUnset(existing.customer_profile_id, new Date());
               } catch (err) {
@@ -1118,7 +1131,7 @@ export async function POST(request: Request) {
             // (first + renewals). Idempotent on invoice id + pack id. Grant
             // months come from the live Stripe plan interval (so term→monthly
             // rollover does not keep multiplying by 12/24).
-            if (stripeSub) {
+            if (!reinstateGate.skipBookkeeping && stripeSub) {
               try {
                 const { applyMembershipPackAddonsFromInvoice } = await import(
                   "@/lib/billing/membership-pack-addon-grants"

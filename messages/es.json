@@ -4249,6 +4249,12 @@
       "retryWhenUnknown": "Stripe reintentará este cargo. Tu suscripción sigue activa.",
       "retryNext": "Puedes actualizar tu tarjeta desde facturación antes del próximo intento. Tu espacio sigue activo mientras se reintentan los cobros."
     },
+    "paymentReceived": {
+      "subject": "Pago recibido, ya quedó todo listo",
+      "lead": "Recibimos el pago de tu suscripción.",
+      "period": "Este pago cubre del {start} al {end}.",
+      "next": "Tu espacio volvió a estar activo. No hay otro cargo por este periodo."
+    },
     "cancelConfirmation": {
       "periodEndSubject": "Tu suscripción de NewCoworker está programada para terminar",
       "periodEnd1": "Tu cancelación está programada.",

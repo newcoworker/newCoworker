@@ -4249,6 +4249,12 @@
       "retryWhenUnknown": "Stripe will retry this charge. Your subscription stays active.",
       "retryNext": "You can update your card from billing before the next attempt. Your workspace stays active while retries run."
     },
+    "paymentReceived": {
+      "subject": "Payment received, you're all set",
+      "lead": "We received your subscription payment.",
+      "period": "This payment covers {start} through {end}.",
+      "next": "Your workspace is active again. Nothing else is due for this period."
+    },
     "cancelConfirmation": {
       "periodEndSubject": "Your NewCoworker subscription is scheduled to end",
       "periodEnd1": "Your cancellation is scheduled.",

@@ -2281,5 +2281,33 @@ describe("executeLifecyclePlanFastPhase / executeLifecyclePlanSlowPhase", () => 
       expect(del).toHaveBeenCalledWith("+16025550100");
       expect(deleteTelnyxVoiceRouteMock).toHaveBeenCalledWith("+16025550100");
     });
+
+    it("starts a Hostinger VM and does not treat a 404 as success", async () => {
+      const startVirtualMachine = vi.fn().mockResolvedValue({ id: 1 });
+      const hostinger = { startVirtualMachine };
+      const plan: LifecyclePlan = {
+        stripeOps: [],
+        hostingerOps: [{ type: "start_vm", virtualMachineId: 42 }],
+        sshOps: [],
+        telnyxOps: [],
+        dbUpdates: [],
+        emailsToSend: []
+      };
+      await executeLifecyclePlan(
+        plan,
+        { businessId: "biz_1", vpsHost: null },
+        { stripe: {} as never, hostinger: hostinger as never, sendEmail: sendOwnerEmailMock }
+      );
+      expect(startVirtualMachine).toHaveBeenCalledWith(42);
+
+      startVirtualMachine.mockRejectedValue(new HostingerApiError("/start", 404, {}, "gone"));
+      await expect(
+        executeLifecyclePlan(
+          plan,
+          { businessId: "biz_1", vpsHost: null },
+          { stripe: {} as never, hostinger: hostinger as never, sendEmail: sendOwnerEmailMock }
+        )
+      ).rejects.toBeInstanceOf(HostingerApiError);
+    });
   });
 });

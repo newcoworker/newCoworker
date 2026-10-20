@@ -552,6 +552,15 @@ async function runHostingerOp(op: HostingerOp, client: HostingerClient): Promise
         /* tolerate404 */ true
       );
       return;
+    case "start_vm":
+      // Do not tolerate 404. Payment-failure reinstate only starts a box
+      // the tenant still owns. A missing VM has to surface, or the admin
+      // is told the coworker is back when the box is gone.
+      await safeHostinger(
+        () => client.startVirtualMachine(op.virtualMachineId),
+        "start_vm"
+      );
+      return;
     case "disable_billing_auto_renewal":
       // Hostinger's public cancel-subscription endpoint is gone (404), so
       // disabling auto-renewal is the strongest automated stop-payment we
