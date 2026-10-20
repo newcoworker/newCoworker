@@ -8,9 +8,12 @@ import {
 import type { LifecyclePlan } from "@/lib/billing/lifecycle";
 import { HostingerApiError } from "@/lib/hostinger/client";
 import { TelnyxApiError, type TelnyxNumbersClient } from "@/lib/telnyx/numbers";
+import { logger } from "@/lib/logger";
 
 const {
   updateSubscriptionMock,
+  getSubscriptionByIdMock,
+  updateSubscriptionIfPaymentFailedCancelMock,
   markRefundUsedMock,
   recordSubscriptionRefundMock,
   sendOwnerEmailMock,
@@ -26,6 +29,8 @@ const {
   recordBillingOwnerEmailMock
 } = vi.hoisted(() => ({
   updateSubscriptionMock: vi.fn(),
+  getSubscriptionByIdMock: vi.fn(),
+  updateSubscriptionIfPaymentFailedCancelMock: vi.fn(),
   markRefundUsedMock: vi.fn(),
   recordSubscriptionRefundMock: vi.fn(),
   sendOwnerEmailMock: vi.fn(),
@@ -51,7 +56,9 @@ vi.mock("@/lib/db/telnyx-routes", () => ({
 }));
 
 vi.mock("@/lib/db/subscriptions", () => ({
-  updateSubscription: updateSubscriptionMock
+  updateSubscription: updateSubscriptionMock,
+  getSubscriptionById: getSubscriptionByIdMock,
+  updateSubscriptionIfPaymentFailedCancel: updateSubscriptionIfPaymentFailedCancelMock
 }));
 
 vi.mock("@/lib/db/customer-profiles", () => ({
@@ -2281,5 +2288,394 @@ describe("executeLifecyclePlanFastPhase / executeLifecyclePlanSlowPhase", () => 
       expect(del).toHaveBeenCalledWith("+16025550100");
       expect(deleteTelnyxVoiceRouteMock).toHaveBeenCalledWith("+16025550100");
     });
+
+    it("starts a Hostinger VM and does not treat a 404 as success", async () => {
+      const startVirtualMachine = vi.fn().mockResolvedValue({ id: 1 });
+      const hostinger = { startVirtualMachine };
+      const plan: LifecyclePlan = {
+        stripeOps: [],
+        hostingerOps: [{ type: "start_vm", virtualMachineId: 42 }],
+        sshOps: [],
+        telnyxOps: [],
+        dbUpdates: [],
+        emailsToSend: []
+      };
+      await executeLifecyclePlan(
+        plan,
+        { businessId: "biz_1", vpsHost: null },
+        { stripe: {} as never, hostinger: hostinger as never, sendEmail: sendOwnerEmailMock }
+      );
+      expect(startVirtualMachine).toHaveBeenCalledWith(42);
+
+      startVirtualMachine.mockRejectedValue(new HostingerApiError("/start", 404, {}, "gone"));
+      await expect(
+        executeLifecyclePlan(
+          plan,
+          { businessId: "biz_1", vpsHost: null },
+          { stripe: {} as never, hostinger: hostinger as never, sendEmail: sendOwnerEmailMock }
+        )
+      ).rejects.toBeInstanceOf(HostingerApiError);
+    });
+  });
+});
+
+describe("payment_failed cancel does not clobber a reinstate", () => {
+  const pendingRow = {
+    cancel_reason: "payment_failed",
+    stripe_subscription_id: "sub_old"
+  };
+
+  function stripeClient() {
+    return {
+      subscriptions: {
+        retrieve: vi.fn().mockResolvedValue({ status: "active", schedule: null }),
+        cancel: vi.fn().mockResolvedValue({})
+      }
+    };
+  }
+
+  function hostingerClient() {
+    return {
+      createSnapshot: vi.fn().mockResolvedValue({}),
+      stopVirtualMachine: vi.fn().mockResolvedValue({}),
+      startVirtualMachine: vi.fn().mockResolvedValue({}),
+      disableBillingAutoRenewal: vi.fn().mockResolvedValue({}),
+      enableBillingAutoRenewal: vi.fn().mockResolvedValue({})
+    };
+  }
+
+  function paymentFailedPlan(hostingerOps?: LifecyclePlan["hostingerOps"]): LifecyclePlan {
+    return {
+      stripeOps: [
+        { type: "cancel_subscription", stripeSubscriptionId: "sub_old", releaseSchedule: false }
+      ],
+      sshOps: [{ type: "backup_durable_data", businessId: "biz_pf", vpsHost: "1.2.3.4" }],
+      hostingerOps: hostingerOps ?? [
+        { type: "create_snapshot", virtualMachineId: 9 },
+        { type: "stop_vm", virtualMachineId: 9 },
+        { type: "disable_billing_auto_renewal", hostingerBillingSubscriptionId: "hbs_9" }
+      ],
+      telnyxOps: [],
+      dbUpdates: [
+        {
+          type: "update_subscription",
+          subscriptionId: "local_sub",
+          patch: {
+            status: "canceled",
+            cancel_reason: "payment_failed",
+            grace_ends_at: "2026-11-19T00:00:00.000Z"
+          }
+        },
+        {
+          type: "return_vps_to_pool",
+          virtualMachineId: 9,
+          plan: "kvm2",
+          hostingerBillingSubscriptionId: "hbs_9",
+          notes: "returned by payment_failed"
+        }
+      ],
+      emailsToSend: [
+        {
+          type: "send_cancel_confirmation",
+          toEmail: "owner@example.com",
+          businessId: "biz_pf",
+          reason: "payment_failed",
+          effectiveAt: "2026-10-20T00:00:00.000Z",
+          graceEndsAt: "2026-11-19T00:00:00.000Z",
+          timeZone: null
+        }
+      ]
+    };
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    process.env.RESEND_API_KEY = "resend_test";
+    process.env.NEXT_PUBLIC_APP_URL = "https://www.example.com";
+    backupBusinessDataMock.mockResolvedValue({});
+    getSubscriptionByIdMock.mockReset();
+    updateSubscriptionIfPaymentFailedCancelMock.mockReset();
+    releaseVpsToPoolMock.mockResolvedValue(undefined);
+    sendOwnerEmailMock.mockResolvedValue(undefined);
+  });
+
+  it("does not guard a subscription write that is not a payment-failure cancel", async () => {
+    const stripe = stripeClient();
+    await executeLifecyclePlan(
+      {
+        stripeOps: [
+          { type: "cancel_subscription", stripeSubscriptionId: "sub_1", releaseSchedule: false }
+        ],
+        sshOps: [],
+        hostingerOps: [],
+        telnyxOps: [],
+        dbUpdates: [
+          { type: "update_subscription", subscriptionId: "row", patch: { status: "active" } }
+        ],
+        emailsToSend: []
+      },
+      { businessId: "biz_pf", vpsHost: null },
+      { stripe: stripe as never, hostinger: hostingerClient() as never }
+    );
+    expect(getSubscriptionByIdMock).not.toHaveBeenCalled();
+    expect(updateSubscriptionMock).toHaveBeenCalledWith("row", { status: "active" });
+    expect(stripe.subscriptions.cancel).toHaveBeenCalled();
+  });
+
+  it("skips Stripe cancel when the row was already reinstated", async () => {
+    getSubscriptionByIdMock.mockResolvedValue({
+      cancel_reason: null,
+      stripe_subscription_id: "sub_old"
+    });
+    const stripe = stripeClient();
+    const hostinger = hostingerClient();
+    await executeLifecyclePlan(
+      paymentFailedPlan(),
+      { businessId: "biz_pf", vpsHost: "1.2.3.4" },
+      { stripe: stripe as never, hostinger: hostinger as never }
+    );
+    expect(stripe.subscriptions.cancel).not.toHaveBeenCalled();
+    expect(hostinger.stopVirtualMachine).not.toHaveBeenCalled();
+    expect(updateSubscriptionIfPaymentFailedCancelMock).not.toHaveBeenCalled();
+    expect(sendOwnerEmailMock).not.toHaveBeenCalled();
+
+    getSubscriptionByIdMock.mockResolvedValue(null);
+    await executeLifecyclePlan(
+      paymentFailedPlan(),
+      { businessId: "biz_pf", vpsHost: null },
+      { stripe: stripe as never, hostinger: hostinger as never }
+    );
+    expect(stripe.subscriptions.cancel).not.toHaveBeenCalled();
+
+    getSubscriptionByIdMock.mockResolvedValue({
+      cancel_reason: "payment_failed",
+      stripe_subscription_id: "sub_new"
+    });
+    await executeLifecyclePlan(
+      paymentFailedPlan(),
+      { businessId: "biz_pf", vpsHost: null },
+      { stripe: stripe as never, hostinger: hostinger as never }
+    );
+    expect(stripe.subscriptions.cancel).not.toHaveBeenCalled();
+  });
+
+  it("stops before VPS teardown when a reinstate lands during the backup", async () => {
+    getSubscriptionByIdMock
+      .mockResolvedValueOnce(pendingRow)
+      .mockResolvedValueOnce({ cancel_reason: null, stripe_subscription_id: "sub_new" });
+    const stripe = stripeClient();
+    const hostinger = hostingerClient();
+    await executeLifecyclePlan(
+      paymentFailedPlan(),
+      { businessId: "biz_pf", vpsHost: "1.2.3.4" },
+      { stripe: stripe as never, hostinger: hostinger as never }
+    );
+    expect(stripe.subscriptions.cancel).toHaveBeenCalledWith("sub_old", {
+      prorate: false,
+      invoice_now: false
+    });
+    expect(backupBusinessDataMock).toHaveBeenCalled();
+    expect(hostinger.stopVirtualMachine).not.toHaveBeenCalled();
+    expect(updateSubscriptionIfPaymentFailedCancelMock).not.toHaveBeenCalled();
+    expect(releaseVpsToPoolMock).not.toHaveBeenCalled();
+  });
+
+  it("restarts the VPS when the row moves on during teardown", async () => {
+    getSubscriptionByIdMock
+      .mockResolvedValueOnce(pendingRow)
+      .mockResolvedValueOnce(pendingRow)
+      .mockResolvedValueOnce({
+        cancel_reason: "payment_failed",
+        stripe_subscription_id: "sub_new"
+      });
+    const stripe = stripeClient();
+    const hostinger = hostingerClient();
+    await executeLifecyclePlan(
+      paymentFailedPlan(),
+      { businessId: "biz_pf", vpsHost: "1.2.3.4" },
+      { stripe: stripe as never, hostinger: hostinger as never }
+    );
+    expect(hostinger.stopVirtualMachine).toHaveBeenCalledWith(9);
+    expect(hostinger.disableBillingAutoRenewal).toHaveBeenCalledWith("hbs_9");
+    expect(hostinger.startVirtualMachine).toHaveBeenCalledWith(9);
+    expect(hostinger.enableBillingAutoRenewal).toHaveBeenCalledWith("hbs_9");
+    expect(updateSubscriptionIfPaymentFailedCancelMock).not.toHaveBeenCalled();
+    expect(releaseVpsToPoolMock).not.toHaveBeenCalled();
+    expect(sendOwnerEmailMock).not.toHaveBeenCalled();
+  });
+
+  it("restarts the VPS when the conditional cancel write loses, and logs hostinger undo failures", async () => {
+    getSubscriptionByIdMock.mockResolvedValue(pendingRow);
+    updateSubscriptionIfPaymentFailedCancelMock.mockResolvedValue(false);
+    const stripe = stripeClient();
+    const hostinger = hostingerClient();
+    hostinger.startVirtualMachine.mockRejectedValue(new Error("start down"));
+    hostinger.enableBillingAutoRenewal.mockRejectedValue("enable down");
+    await executeLifecyclePlan(
+      paymentFailedPlan(),
+      { businessId: "biz_pf", vpsHost: "1.2.3.4" },
+      { stripe: stripe as never, hostinger: hostinger as never }
+    );
+    expect(updateSubscriptionIfPaymentFailedCancelMock).toHaveBeenCalledWith(
+      "local_sub",
+      "sub_old",
+      expect.objectContaining({ status: "canceled", cancel_reason: "payment_failed" })
+    );
+    expect(updateSubscriptionMock).not.toHaveBeenCalled();
+    expect(releaseVpsToPoolMock).not.toHaveBeenCalled();
+    expect(sendOwnerEmailMock).not.toHaveBeenCalled();
+    expect(logger.error).toHaveBeenCalledWith(
+      "payment_failed cancel could not restart the VPS after a reinstate",
+      expect.objectContaining({ error: "start down" })
+    );
+    expect(logger.error).toHaveBeenCalledWith(
+      "payment_failed cancel could not re-enable Hostinger renewal after a reinstate",
+      expect.objectContaining({ error: "enable down" })
+    );
+  });
+
+  it("writes the canceled row only while it is still the payment_failed subscription", async () => {
+    getSubscriptionByIdMock.mockResolvedValue(pendingRow);
+    updateSubscriptionIfPaymentFailedCancelMock.mockResolvedValue(true);
+    const stripe = stripeClient();
+    const hostinger = hostingerClient();
+    await executeLifecyclePlan(
+      paymentFailedPlan(),
+      { businessId: "biz_pf", vpsHost: "1.2.3.4" },
+      { stripe: stripe as never, hostinger: hostinger as never }
+    );
+    expect(updateSubscriptionIfPaymentFailedCancelMock).toHaveBeenCalled();
+    expect(updateSubscriptionMock).not.toHaveBeenCalled();
+    expect(hostinger.stopVirtualMachine).toHaveBeenCalled();
+    expect(hostinger.startVirtualMachine).not.toHaveBeenCalled();
+    expect(releaseVpsToPoolMock).toHaveBeenCalled();
+    expect(sendOwnerEmailMock).toHaveBeenCalled();
+  });
+
+  it("aborts when the subscription re-read throws", async () => {
+    getSubscriptionByIdMock.mockRejectedValueOnce(new Error("db down"));
+    const stripe = stripeClient();
+    await executeLifecyclePlan(
+      paymentFailedPlan([]),
+      { businessId: "biz_pf", vpsHost: null },
+      { stripe: stripe as never, hostinger: hostingerClient() as never }
+    );
+    expect(stripe.subscriptions.cancel).not.toHaveBeenCalled();
+    expect(logger.error).toHaveBeenCalledWith(
+      "payment_failed cancel could not re-read the subscription; leaving it in place",
+      expect.objectContaining({ error: "db down" })
+    );
+
+    getSubscriptionByIdMock.mockRejectedValueOnce("db string");
+    await executeLifecyclePlanFastPhase(
+      paymentFailedPlan([]),
+      { businessId: "biz_pf", vpsHost: null },
+      { stripe: stripe as never }
+    );
+    expect(stripe.subscriptions.cancel).not.toHaveBeenCalled();
+    expect(logger.error).toHaveBeenCalledWith(
+      "payment_failed cancel could not re-read the subscription; leaving it in place",
+      expect.objectContaining({ error: "db string" })
+    );
+  });
+
+  it("skips the fast-phase write and the slow-phase stop after a reinstate", async () => {
+    getSubscriptionByIdMock.mockResolvedValue({
+      cancel_reason: null,
+      stripe_subscription_id: "sub_new"
+    });
+    const stripe = stripeClient();
+    const hostinger = hostingerClient();
+    const plan = paymentFailedPlan();
+    await executeLifecyclePlanFastPhase(
+      plan,
+      { businessId: "biz_pf", vpsHost: null },
+      { stripe: stripe as never }
+    );
+    expect(stripe.subscriptions.cancel).not.toHaveBeenCalled();
+
+    await executeLifecyclePlanSlowPhase(plan, {}, { hostinger: hostinger as never });
+    expect(hostinger.stopVirtualMachine).not.toHaveBeenCalled();
+    expect(releaseVpsToPoolMock).not.toHaveBeenCalled();
+  });
+
+  it("fast phase uses the conditional write and still skips the pool return", async () => {
+    getSubscriptionByIdMock.mockResolvedValue(pendingRow);
+    updateSubscriptionIfPaymentFailedCancelMock.mockResolvedValueOnce(false);
+    const stripe = stripeClient();
+    const lost = await executeLifecyclePlanFastPhase(
+      paymentFailedPlan(),
+      { businessId: "biz_pf", vpsHost: null },
+      { stripe: stripe as never }
+    );
+    expect(lost).toEqual({});
+    expect(stripe.subscriptions.cancel).toHaveBeenCalled();
+    expect(updateSubscriptionIfPaymentFailedCancelMock).toHaveBeenCalled();
+    expect(releaseVpsToPoolMock).not.toHaveBeenCalled();
+
+    updateSubscriptionIfPaymentFailedCancelMock.mockResolvedValueOnce(true);
+    await executeLifecyclePlanFastPhase(
+      paymentFailedPlan(),
+      { businessId: "biz_pf", vpsHost: null },
+      { stripe: stripe as never }
+    );
+    expect(releaseVpsToPoolMock).not.toHaveBeenCalled();
+
+    getSubscriptionByIdMock.mockResolvedValue(pendingRow);
+    const hostinger = hostingerClient();
+    await executeLifecyclePlanSlowPhase(
+      paymentFailedPlan(),
+      {},
+      { hostinger: hostinger as never, sendEmail: sendOwnerEmailMock }
+    );
+    expect(hostinger.stopVirtualMachine).toHaveBeenCalledWith(9);
+  });
+
+  it("stops the slow phase before VPS teardown when a reinstate lands during the backup", async () => {
+    getSubscriptionByIdMock
+      .mockResolvedValueOnce(pendingRow)
+      .mockResolvedValueOnce({ cancel_reason: null, stripe_subscription_id: "sub_new" });
+    const hostinger = hostingerClient();
+    await executeLifecyclePlanSlowPhase(
+      paymentFailedPlan(),
+      {},
+      { hostinger: hostinger as never, sendEmail: sendOwnerEmailMock }
+    );
+    expect(backupBusinessDataMock).toHaveBeenCalled();
+    expect(hostinger.stopVirtualMachine).not.toHaveBeenCalled();
+    expect(hostinger.disableBillingAutoRenewal).not.toHaveBeenCalled();
+    expect(releaseVpsToPoolMock).not.toHaveBeenCalled();
+    expect(sendOwnerEmailMock).not.toHaveBeenCalled();
+    expect(logger.info).toHaveBeenCalledWith(
+      "payment_failed cancel slow phase stopped before VPS teardown: subscription was reinstated",
+      { subscriptionId: "local_sub" }
+    );
+  });
+
+  it("restarts the VPS when a reinstate lands during the slow-phase teardown", async () => {
+    getSubscriptionByIdMock
+      .mockResolvedValueOnce(pendingRow)
+      .mockResolvedValueOnce(pendingRow)
+      .mockResolvedValueOnce({
+        cancel_reason: "payment_failed",
+        stripe_subscription_id: "sub_new"
+      });
+    const hostinger = hostingerClient();
+    await executeLifecyclePlanSlowPhase(
+      paymentFailedPlan(),
+      {},
+      { hostinger: hostinger as never, sendEmail: sendOwnerEmailMock }
+    );
+    expect(backupBusinessDataMock).toHaveBeenCalled();
+    expect(hostinger.stopVirtualMachine).toHaveBeenCalledWith(9);
+    expect(hostinger.disableBillingAutoRenewal).toHaveBeenCalledWith("hbs_9");
+    expect(hostinger.startVirtualMachine).toHaveBeenCalledWith(9);
+    expect(hostinger.enableBillingAutoRenewal).toHaveBeenCalledWith("hbs_9");
+    expect(releaseVpsToPoolMock).not.toHaveBeenCalled();
+    expect(sendOwnerEmailMock).not.toHaveBeenCalled();
+    expect(logger.info).toHaveBeenCalledWith(
+      "payment_failed cancel slow phase undid VPS teardown: subscription was reinstated",
+      { subscriptionId: "local_sub" }
+    );
   });
 });

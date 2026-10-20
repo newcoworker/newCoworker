@@ -15,6 +15,10 @@ const { mockStripeSubscriptionUpdate } = vi.hoisted(() => ({
   mockStripeSubscriptionUpdate: vi.fn().mockResolvedValue({ id: "sub_updated" })
 }));
 
+const { mockStripeSubscriptionCreate } = vi.hoisted(() => ({
+  mockStripeSubscriptionCreate: vi.fn().mockResolvedValue({ id: "sub_created", status: "active" })
+}));
+
 const { mockStripeScheduleRelease } = vi.hoisted(() => ({
   mockStripeScheduleRelease: vi.fn().mockResolvedValue({})
 }));
@@ -105,7 +109,8 @@ vi.mock("@/lib/stripe/client", () => ({
     subscriptions: {
       retrieve: mockStripeRetrieve,
       cancel: mockStripeCancel,
-      update: mockStripeSubscriptionUpdate
+      update: mockStripeSubscriptionUpdate,
+      create: mockStripeSubscriptionCreate
     },
     subscriptionSchedules: { release: mockStripeScheduleRelease },
     checkout: { sessions: { list: mockCheckoutSessionsList } },
@@ -122,6 +127,7 @@ vi.mock("@/lib/db/subscriptions", async (importOriginal) => {
   return {
     ...actual,
     getSubscription: vi.fn(),
+    getSubscriptionById: vi.fn(),
     getSubscriptionByStripeSubscriptionId: vi.fn(),
     updateSubscription: vi.fn(),
     cancelUnpaidPendingSiblings: vi.fn().mockResolvedValue(0)
@@ -276,6 +282,7 @@ import {
 import { ensureCommitmentSchedule, verifyWebhook } from "@/lib/stripe/client";
 import {
   getSubscription,
+  getSubscriptionById,
   getSubscriptionByStripeSubscriptionId,
   updateSubscription,
   cancelUnpaidPendingSiblings
@@ -312,6 +319,7 @@ describe("stripe webhook route", () => {
     // would silently make later tests take the plan-change path. Reset it to a
     // known state and let each test opt in.
     vi.mocked(getSubscription).mockResolvedValue(null as never);
+    vi.mocked(getSubscriptionById).mockReset();
     mockVoiceBonusRpc.mockClear();
     mockVoiceBonusRpc.mockImplementation((name: string) => {
       if (name === "apply_voice_bonus_grant_from_checkout") {
@@ -331,6 +339,8 @@ describe("stripe webhook route", () => {
     mockStripeCancel.mockResolvedValue({ id: "cancelled_sub", status: "canceled" });
     mockStripeSubscriptionUpdate.mockClear();
     mockStripeSubscriptionUpdate.mockResolvedValue({ id: "sub_updated" });
+    mockStripeSubscriptionCreate.mockReset();
+    mockStripeSubscriptionCreate.mockResolvedValue({ id: "sub_created", status: "active" });
     mockStripeScheduleRelease.mockClear();
     mockStripeScheduleRelease.mockResolvedValue({});
     mockLoadLifecycleContext.mockReset();
@@ -3178,6 +3188,52 @@ describe("stripe webhook route", () => {
     );
   });
 
+  it("does not mirror a deleted subscription onto a row that was reinstated onto a new id", async () => {
+    vi.mocked(getSubscriptionByStripeSubscriptionId).mockResolvedValue({
+      id: "local_sub_reinstated",
+      business_id: "biz_reinstated",
+      status: "active",
+      cancel_reason: "payment_failed",
+      cancel_at_period_end: false,
+      stripe_subscription_id: "sub_old",
+      grace_ends_at: null,
+      canceled_at: null,
+      wiped_at: null
+    } as never);
+    vi.mocked(getSubscriptionById).mockResolvedValue({
+      id: "local_sub_reinstated",
+      business_id: "biz_reinstated",
+      status: "active",
+      cancel_reason: null,
+      cancel_at_period_end: false,
+      stripe_subscription_id: "sub_new",
+      grace_ends_at: null,
+      canceled_at: null,
+      wiped_at: null
+    } as never);
+    vi.mocked(verifyWebhook).mockReturnValue({
+      id: "evt_reinstated_deleted",
+      type: "customer.subscription.deleted",
+      data: {
+        object: {
+          id: "sub_old",
+          metadata: { businessId: "biz_reinstated" },
+          cancellation_details: { reason: "cancellation_requested" }
+        }
+      }
+    } as never);
+
+    const response = await POST(
+      new Request("http://example.com/api/webhooks/stripe", {
+        method: "POST",
+        headers: { "stripe-signature": "sig" },
+        body: "{}"
+      })
+    );
+    expect(response.status).toBe(200);
+    expect(updateSubscription).not.toHaveBeenCalled();
+  });
+
   it("runs externalStripeCancel on subscription.updated active to canceled without cancel_at_period_end", async () => {
     const existing = {
       id: "local_sub_portal",
@@ -4213,6 +4269,100 @@ describe("stripe webhook route", () => {
       })
     );
     expect(recordPromotionInvoiceDiscount).not.toHaveBeenCalled();
+  });
+
+  it("reinstates a payment-failed subscription when invoice.paid arrives during grace", async () => {
+    const businessId = "6cc2d7ba-a007-49d4-93a4-586967e147f1";
+    const invoiceId = "in_1USeuRFv205jOP2f185Iplds";
+    const oldSub = "sub_1UHmb8Fv205jOP2fgiVIVR1e";
+    const periodEnd = Math.floor(Date.now() / 1000) + 30 * 24 * 3600;
+    mockStripeRetrieve.mockResolvedValueOnce({
+      id: oldSub,
+      status: "canceled",
+      metadata: { promotionId: "promo_1", tier: "standard", billingPeriod: "monthly" },
+      items: { data: [{ price: { id: "price_standard_monthly" }, quantity: 1 }] }
+    });
+    mockStripeSubscriptionCreate.mockResolvedValueOnce({
+      id: "sub_new_scar",
+      status: "trialing",
+      current_period_start: periodEnd - 30 * 24 * 3600,
+      current_period_end: periodEnd
+    });
+    vi.mocked(getBusiness).mockResolvedValue({
+      id: businessId,
+      name: "Scar Fairy",
+      status: "offline",
+      tier: "standard"
+    } as never);
+    vi.mocked(verifyWebhook).mockReturnValue({
+      id: "evt_scar_paid",
+      type: "invoice.paid",
+      data: {
+        object: {
+          id: invoiceId,
+          status: "paid",
+          amount_paid: 27900,
+          currency: "usd",
+          billing_reason: "subscription_cycle",
+          period_start: periodEnd - 30 * 24 * 3600,
+          period_end: periodEnd,
+          customer: "cus_scar",
+          parent: { subscription_details: { subscription: oldSub } }
+        }
+      }
+    } as never);
+    vi.mocked(getSubscriptionByStripeSubscriptionId).mockResolvedValue({
+      id: "local_scar",
+      business_id: businessId,
+      stripe_customer_id: "cus_scar",
+      stripe_subscription_id: oldSub,
+      tier: "standard",
+      status: "canceled",
+      billing_period: "monthly",
+      commitment_months: null,
+      cancel_reason: "payment_failed",
+      canceled_at: "2026-10-20T16:26:00.000Z",
+      grace_ends_at: new Date(Date.now() + 20 * 24 * 3600 * 1000).toISOString(),
+      wiped_at: null,
+      vps_stopped_at: null,
+      cancel_at_period_end: false
+    } as never);
+
+    const response = await POST(
+      new Request("http://127.0.0.1:3000/api/webhooks/stripe", {
+        method: "POST",
+        headers: { "stripe-signature": "sig" },
+        body: "{}"
+      })
+    );
+
+    expect(response.status).toBe(200);
+    expect(mockStripeSubscriptionCreate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        customer: "cus_scar",
+        trial_end: periodEnd,
+        proration_behavior: "none",
+        items: [{ price: "price_standard_monthly", quantity: 1 }],
+        metadata: expect.objectContaining({
+          businessId,
+          tier: "standard",
+          billingPeriod: "monthly",
+          promotionId: "promo_1"
+        })
+      }),
+      { idempotencyKey: `reinstate-sub_${businessId}_${invoiceId}` }
+    );
+    expect(updateSubscription).toHaveBeenCalledWith(
+      "local_scar",
+      expect.objectContaining({
+        status: "active",
+        stripe_subscription_id: "sub_new_scar",
+        cancel_reason: null,
+        canceled_at: null,
+        grace_ends_at: null,
+        cancel_at_period_end: false
+      })
+    );
   });
 
   it("records each paid invoice's promo discount from invoice.paid", async () => {
@@ -5353,6 +5503,7 @@ describe("stripe webhook route: plan change vs real cancellation", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(getSubscription).mockResolvedValue(null as never);
+    vi.mocked(getSubscriptionById).mockReset();
     vi.mocked(verifyWebhook).mockReturnValue(DELETED as never);
   });
 
@@ -5459,6 +5610,7 @@ describe("stripe webhook route: plan change vs real cancellation", () => {
       OLD_ROW_MID_ORCHESTRATION as never
     );
     vi.mocked(getSubscription).mockResolvedValue(null as never);
+    vi.mocked(getSubscriptionById).mockReset();
     mockDisableAutoReloadForBusiness.mockRejectedValueOnce(new Error("rpc down"));
 
     expect((await fire()).status).toBe(200);

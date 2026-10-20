@@ -3,6 +3,7 @@ import {
   createSubscription,
   findCheckoutBlockingSubscription,
   getSubscription,
+  getSubscriptionById,
   getSubscriptionByStripeSubscriptionId,
   isCheckoutBlockingSubscription,
   isCommitmentElapsed,
@@ -15,6 +16,7 @@ import {
   subscriptionPeriodCacheFromStripe,
   updateSubscription,
   updateSubscriptionIfNotWiped,
+  updateSubscriptionIfPaymentFailedCancel,
   type SubscriptionPeriodStripeCache
 } from "@/lib/db/subscriptions";
 
@@ -604,6 +606,104 @@ describe("db/subscriptions", () => {
       order: vi.fn().mockResolvedValue({ data: null, error: { message: "boom" } })
     });
     await expect(listAllSubscriptions(bad as never)).rejects.toThrow("listAllSubscriptions: boom");
+  });
+
+  it("getSubscriptionById returns the row, null when missing, and throws on error", async () => {
+    const found = {
+      from: vi.fn().mockReturnThis(),
+      select: vi.fn().mockReturnThis(),
+      eq: vi.fn().mockReturnThis(),
+      maybeSingle: vi.fn().mockResolvedValue({ data: MOCK_SUB, error: null })
+    };
+    expect(await getSubscriptionById("sub-uuid-1", found as never)).toEqual(MOCK_SUB);
+    expect(found.eq).toHaveBeenCalledWith("id", "sub-uuid-1");
+    expect(createSupabaseServiceClient).not.toHaveBeenCalled();
+
+    const missing = {
+      from: vi.fn().mockReturnThis(),
+      select: vi.fn().mockReturnThis(),
+      eq: vi.fn().mockReturnThis(),
+      maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null })
+    };
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(missing as never);
+    expect(await getSubscriptionById("missing")).toBeNull();
+
+    const bad = {
+      from: vi.fn().mockReturnThis(),
+      select: vi.fn().mockReturnThis(),
+      eq: vi.fn().mockReturnThis(),
+      maybeSingle: vi.fn().mockResolvedValue({ data: null, error: { message: "boom" } })
+    };
+    await expect(getSubscriptionById("sub-uuid-1", bad as never)).rejects.toThrow(
+      "getSubscriptionById: boom"
+    );
+  });
+
+  it("updateSubscriptionIfPaymentFailedCancel matches only the in-flight payment_failed row", async () => {
+    const eq = vi.fn().mockReturnThis();
+    const select = vi.fn().mockResolvedValue({ data: [{ id: "sub-uuid-1" }], error: null });
+    const db = {
+      from: vi.fn().mockReturnThis(),
+      update: vi.fn().mockReturnThis(),
+      eq,
+      select
+    };
+    const won = await updateSubscriptionIfPaymentFailedCancel(
+      "sub-uuid-1",
+      "sub_old",
+      { status: "canceled", cancel_reason: "payment_failed" },
+      db as never
+    );
+    expect(won).toBe(true);
+    expect(db.update).toHaveBeenCalledWith({
+      status: "canceled",
+      cancel_reason: "payment_failed"
+    });
+    expect(eq).toHaveBeenCalledWith("id", "sub-uuid-1");
+    expect(eq).toHaveBeenCalledWith("cancel_reason", "payment_failed");
+    expect(eq).toHaveBeenCalledWith("stripe_subscription_id", "sub_old");
+    expect(createSupabaseServiceClient).not.toHaveBeenCalled();
+
+    const lost = {
+      from: vi.fn().mockReturnThis(),
+      update: vi.fn().mockReturnThis(),
+      eq: vi.fn().mockReturnThis(),
+      select: vi.fn().mockResolvedValue({ data: [], error: null })
+    };
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(lost as never);
+    expect(
+      await updateSubscriptionIfPaymentFailedCancel("sub-uuid-1", "sub_old", { status: "canceled" })
+    ).toBe(false);
+
+    const empty = {
+      from: vi.fn().mockReturnThis(),
+      update: vi.fn().mockReturnThis(),
+      eq: vi.fn().mockReturnThis(),
+      select: vi.fn().mockResolvedValue({ data: null, error: null })
+    };
+    expect(
+      await updateSubscriptionIfPaymentFailedCancel(
+        "sub-uuid-1",
+        "sub_old",
+        { status: "canceled" },
+        empty as never
+      )
+    ).toBe(false);
+
+    const bad = {
+      from: vi.fn().mockReturnThis(),
+      update: vi.fn().mockReturnThis(),
+      eq: vi.fn().mockReturnThis(),
+      select: vi.fn().mockResolvedValue({ data: null, error: { message: "boom" } })
+    };
+    await expect(
+      updateSubscriptionIfPaymentFailedCancel(
+        "sub-uuid-1",
+        "sub_old",
+        { status: "canceled" },
+        bad as never
+      )
+    ).rejects.toThrow("updateSubscriptionIfPaymentFailedCancel: boom");
   });
 
   it("updateSubscriptionIfNotWiped returns updated row when wiped_at IS NULL matches", async () => {

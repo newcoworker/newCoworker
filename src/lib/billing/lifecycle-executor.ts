@@ -54,7 +54,11 @@ import {
   backupBusinessData,
   deleteBusinessBackup
 } from "@/lib/hostinger/data-migration";
-import { updateSubscription } from "@/lib/db/subscriptions";
+import {
+  getSubscriptionById,
+  updateSubscription,
+  updateSubscriptionIfPaymentFailedCancel
+} from "@/lib/db/subscriptions";
 import { markRefundUsed } from "@/lib/db/customer-profiles";
 import { recordSubscriptionRefund } from "@/lib/db/subscription-refunds";
 import { updateBusinessStatus } from "@/lib/db/businesses";
@@ -135,6 +139,129 @@ export type ExecutorResult = {
   };
 };
 
+type PaymentFailedCancelTarget = {
+  subscriptionId: string;
+  stripeSubscriptionId: string;
+};
+
+function isPaymentFailedCancelUpdate(
+  op: DbUpdateOp
+): op is Extract<DbUpdateOp, { type: "update_subscription" }> {
+  return (
+    op.type === "update_subscription" &&
+    op.patch.status === "canceled" &&
+    op.patch.cancel_reason === "payment_failed"
+  );
+}
+
+/**
+ * The Stripe subscription id this plan will cancel, when the plan is a
+ * payment-failure teardown. Other cancels return null and run unchanged.
+ */
+function isCancelSubscriptionOp(
+  op: StripeOp
+): op is Extract<StripeOp, { type: "cancel_subscription" }> {
+  return op.type === "cancel_subscription";
+}
+
+function paymentFailedCancelTarget(plan: LifecyclePlan): PaymentFailedCancelTarget | null {
+  const cancel = plan.stripeOps.find(isCancelSubscriptionOp);
+  const update = plan.dbUpdates.find(isPaymentFailedCancelUpdate);
+  if (!cancel || !update) return null;
+  return {
+    subscriptionId: update.subscriptionId,
+    stripeSubscriptionId: cancel.stripeSubscriptionId
+  };
+}
+
+/**
+ * True only while the row is still the payment_failed cancel of the
+ * subscription this plan captured. A reinstate clears the reason or
+ * stores a new Stripe id; either one means the teardown must stop.
+ * A read failure is treated as "not ours": canceling Stripe or stopping
+ * the VPS without a fresh row can clobber a restore we failed to see.
+ */
+async function paymentFailedCancelStillPending(target: PaymentFailedCancelTarget): Promise<boolean> {
+  try {
+    const row = await getSubscriptionById(target.subscriptionId);
+    if (!row) return false;
+    return (
+      row.cancel_reason === "payment_failed" &&
+      row.stripe_subscription_id === target.stripeSubscriptionId
+    );
+  } catch (err) {
+    logger.error("payment_failed cancel could not re-read the subscription; leaving it in place", {
+      subscriptionId: target.subscriptionId,
+      stripeSubscriptionId: target.stripeSubscriptionId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    return false;
+  }
+}
+
+async function bestEffortHostinger(
+  label: string,
+  context: Record<string, unknown>,
+  run: () => Promise<unknown>
+): Promise<void> {
+  try {
+    await run();
+  } catch (err) {
+    logger.error(label, {
+      ...context,
+      error: err instanceof Error ? err.message : String(err)
+    });
+  }
+}
+
+/**
+ * Undo a payment-failure teardown that already stopped the VM or turned
+ * Hostinger renewal off, after a reinstate won the row.
+ */
+async function restoreVpsAfterReinstatedCancel(
+  plan: LifecyclePlan,
+  hostinger: HostingerClient
+): Promise<void> {
+  for (const op of plan.hostingerOps) {
+    if (op.type === "stop_vm") {
+      await bestEffortHostinger(
+        "payment_failed cancel could not restart the VPS after a reinstate",
+        { virtualMachineId: op.virtualMachineId },
+        () => hostinger.startVirtualMachine(op.virtualMachineId)
+      );
+    } else if (op.type === "disable_billing_auto_renewal") {
+      await bestEffortHostinger(
+        "payment_failed cancel could not re-enable Hostinger renewal after a reinstate",
+        { hostingerBillingSubscriptionId: op.hostingerBillingSubscriptionId },
+        () => hostinger.enableBillingAutoRenewal(op.hostingerBillingSubscriptionId)
+      );
+    }
+  }
+}
+
+async function applyPlanDbUpdates(
+  plan: LifecyclePlan,
+  extra: ExecutorExtra,
+  result: ExecutorResult,
+  resolvePaidThrough: PaidThroughResolver,
+  options: { skipPoolReturn: boolean; paymentFailedTarget: PaymentFailedCancelTarget | null }
+): Promise<{ outcome: "applied" } | { outcome: "reinstated"; subscriptionId: string }> {
+  for (const op of plan.dbUpdates) {
+    if (options.skipPoolReturn && op.type === "return_vps_to_pool") continue;
+    if (options.paymentFailedTarget && isPaymentFailedCancelUpdate(op)) {
+      const won = await updateSubscriptionIfPaymentFailedCancel(
+        options.paymentFailedTarget.subscriptionId,
+        options.paymentFailedTarget.stripeSubscriptionId,
+        op.patch
+      );
+      if (!won) return { outcome: "reinstated", subscriptionId: op.subscriptionId };
+      continue;
+    }
+    await runDbOp(op, extra, result, resolvePaidThrough);
+  }
+  return { outcome: "applied" };
+}
+
 export async function executeLifecyclePlan(
   plan: LifecyclePlan,
   extra: ExecutorExtra,
@@ -145,12 +272,32 @@ export async function executeLifecyclePlan(
   const hostinger = deps.hostinger ?? defaultHostingerClient();
   const emailer = deps.sendEmail ?? sendOwnerEmail;
   const result: ExecutorResult = {};
+  const paymentFailedTarget = paymentFailedCancelTarget(plan);
+  // Re-read before Stripe cancel. A hosted or admin payment can clear
+  // payment_failed while this plan is queued; canceling that subscription
+  // would void the payment.
+  if (paymentFailedTarget && !(await paymentFailedCancelStillPending(paymentFailedTarget))) {
+    logger.info("payment_failed cancel skipped: subscription was already reinstated", {
+      businessId: extra.businessId,
+      subscriptionId: paymentFailedTarget.subscriptionId
+    });
+    return result;
+  }
 
   for (const op of plan.stripeOps) {
     await runStripeOp(op, stripe, result);
   }
   for (const op of plan.sshOps) {
     await runSshOp(op);
+  }
+  // SSH backup is minutes long. A payment during it recreates the
+  // subscription and writes active. Do not stop the VPS after that.
+  if (paymentFailedTarget && !(await paymentFailedCancelStillPending(paymentFailedTarget))) {
+    logger.info("payment_failed cancel stopped before VPS teardown: subscription was reinstated", {
+      businessId: extra.businessId,
+      subscriptionId: paymentFailedTarget.subscriptionId
+    });
+    return result;
   }
   for (const op of plan.hostingerOps) {
     await runHostingerOp(op, hostinger);
@@ -161,8 +308,28 @@ export async function executeLifecyclePlan(
   for (const op of plan.telnyxOps) {
     await runTelnyxOp(op, deps.telnyxNumbers);
   }
-  for (const op of plan.dbUpdates) {
-    await runDbOp(op, extra, result, paidThroughResolverFor(deps, extra.businessId));
+  if (paymentFailedTarget && !(await paymentFailedCancelStillPending(paymentFailedTarget))) {
+    await restoreVpsAfterReinstatedCancel(plan, hostinger);
+    logger.info("payment_failed cancel undid VPS teardown: subscription was reinstated", {
+      businessId: extra.businessId,
+      subscriptionId: paymentFailedTarget.subscriptionId
+    });
+    return result;
+  }
+  const dbOutcome = await applyPlanDbUpdates(
+    plan,
+    extra,
+    result,
+    paidThroughResolverFor(deps, extra.businessId),
+    { skipPoolReturn: false, paymentFailedTarget }
+  );
+  if (dbOutcome.outcome === "reinstated") {
+    await restoreVpsAfterReinstatedCancel(plan, hostinger);
+    logger.info("payment_failed cancel did not mark the row canceled: a reinstate owns it", {
+      businessId: extra.businessId,
+      subscriptionId: dbOutcome.subscriptionId
+    });
+    return result;
   }
   // Emails last and tolerant, don't block the user's cancel path on SMTP.
   for (const op of plan.emailsToSend) {
@@ -210,19 +377,34 @@ export async function executeLifecyclePlanFastPhase(
   /* v8 ignore next -- production dependency default; tests inject a Stripe client. */
   const stripe = deps.stripe ?? getStripe();
   const result: ExecutorResult = {};
+  const paymentFailedTarget = paymentFailedCancelTarget(plan);
+  if (paymentFailedTarget && !(await paymentFailedCancelStillPending(paymentFailedTarget))) {
+    logger.info("payment_failed cancel fast phase skipped: subscription was reinstated", {
+      businessId: extra.businessId,
+      subscriptionId: paymentFailedTarget.subscriptionId
+    });
+    return result;
+  }
   for (const op of plan.stripeOps) {
     await runStripeOp(op, stripe, result);
   }
-  for (const op of plan.dbUpdates) {
-    // Pool returns are deferred to the slow phase: marking the box
-    // `available` before the SSH backup and stop_vm have run would let a
-    // concurrent signup claim + recreate a VM whose tenant data hasn't
-    // been backed up yet.
-    if (op.type === "return_vps_to_pool") continue;
-    // The `continue` above means no fast-phase op actually resolves a
-    // paid-through today. Pass the real resolver anyway rather than a stub,
-    // so this stays correct if a future db op wants one.
-    await runDbOp(op, extra, result, paidThroughResolverFor(deps, extra.businessId));
+  // Pool returns are deferred to the slow phase: marking the box
+  // `available` before the SSH backup and stop_vm have run would let a
+  // concurrent signup claim + recreate a VM whose tenant data hasn't
+  // been backed up yet. The payment-failed subscription write is
+  // conditional so a reinstate that landed first is not marked canceled.
+  const dbOutcome = await applyPlanDbUpdates(
+    plan,
+    extra,
+    result,
+    paidThroughResolverFor(deps, extra.businessId),
+    { skipPoolReturn: true, paymentFailedTarget }
+  );
+  if (dbOutcome.outcome === "reinstated") {
+    logger.info("payment_failed cancel fast phase left the row alone: a reinstate owns it", {
+      businessId: extra.businessId,
+      subscriptionId: dbOutcome.subscriptionId
+    });
   }
   return result;
 }
@@ -248,6 +430,13 @@ export async function executeLifecyclePlanSlowPhase(
   const emailer = deps.sendEmail ?? sendOwnerEmail;
   /* v8 ignore stop */
   const result: ExecutorResult = { ...priorResult };
+  const paymentFailedTarget = paymentFailedCancelTarget(plan);
+  if (paymentFailedTarget && !(await paymentFailedCancelStillPending(paymentFailedTarget))) {
+    logger.info("payment_failed cancel slow phase skipped: subscription was reinstated", {
+      subscriptionId: paymentFailedTarget.subscriptionId
+    });
+    return;
+  }
   for (const op of plan.sshOps) {
     try {
       await runSshOp(op);
@@ -257,6 +446,15 @@ export async function executeLifecyclePlanSlowPhase(
         error: err instanceof Error ? err.message : String(err)
       });
     }
+  }
+  // SSH backup is minutes long. A payment during it recreates the
+  // subscription. Do not stop the VPS after that.
+  if (paymentFailedTarget && !(await paymentFailedCancelStillPending(paymentFailedTarget))) {
+    logger.info(
+      "payment_failed cancel slow phase stopped before VPS teardown: subscription was reinstated",
+      { subscriptionId: paymentFailedTarget.subscriptionId }
+    );
+    return;
   }
   for (const op of plan.hostingerOps) {
     try {
@@ -284,6 +482,14 @@ export async function executeLifecyclePlanSlowPhase(
   // backup so a mid-teardown crash retried by the grace sweep re-runs them.
   for (const op of plan.telnyxOps) {
     await runTelnyxOp(op, deps.telnyxNumbers);
+  }
+  if (paymentFailedTarget && !(await paymentFailedCancelStillPending(paymentFailedTarget))) {
+    await restoreVpsAfterReinstatedCancel(plan, hostinger);
+    logger.info(
+      "payment_failed cancel slow phase undid VPS teardown: subscription was reinstated",
+      { subscriptionId: paymentFailedTarget.subscriptionId }
+    );
+    return;
   }
   // Pool returns run here, AFTER backup + stop_vm, because a box marked
   // `available` is immediately claimable by a concurrent signup, whose
@@ -550,6 +756,15 @@ async function runHostingerOp(op: HostingerOp, client: HostingerClient): Promise
         () => client.stopVirtualMachine(op.virtualMachineId),
         "stop_vm",
         /* tolerate404 */ true
+      );
+      return;
+    case "start_vm":
+      // Do not tolerate 404. Payment-failure reinstate only starts a box
+      // the tenant still owns. A missing VM has to surface, or the admin
+      // is told the coworker is back when the box is gone.
+      await safeHostinger(
+        () => client.startVirtualMachine(op.virtualMachineId),
+        "start_vm"
       );
       return;
     case "disable_billing_auto_renewal":
