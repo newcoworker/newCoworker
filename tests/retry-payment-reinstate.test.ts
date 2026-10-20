@@ -1455,6 +1455,228 @@ describe("confirmRetryPayment", () => {
     });
     expect(noPrice.stripe.subscriptions.create).not.toHaveBeenCalled();
   });
+
+  it("uses the subscription line period, not the invoice-level lookback, as trial_end", async () => {
+    const previousStart = Math.floor(Date.parse("2026-09-20T00:00:00.000Z") / 1000);
+    const previousEnd = Math.floor(Date.parse("2026-10-20T00:00:00.000Z") / 1000);
+    const shorterEnd = Math.floor(Date.parse("2026-11-01T00:00:00.000Z") / 1000);
+    const invoice = openInvoice({
+      period_start: previousStart,
+      period_end: previousEnd,
+      lines: {
+        data: [
+          null,
+          {
+            period: { start: previousEnd, end: previousEnd + 3600 },
+            parent: {
+              type: "subscription_item_details",
+              subscription_item_details: {
+                proration: true,
+                subscription: OLD_SUB,
+                subscription_item: "si_prorate"
+              }
+            }
+          },
+          {
+            type: "invoiceitem",
+            period: { start: previousEnd, end: shorterEnd }
+          },
+          {
+            period: { start: PERIOD_START, end: shorterEnd },
+            parent: {
+              type: "subscription_item_details",
+              subscription_item_details: {
+                proration: false,
+                subscription: OLD_SUB,
+                subscription_item: "si_addon"
+              }
+            },
+            proration: true
+          },
+          {
+            period: { start: PERIOD_START },
+            parent: { type: "subscription_item_details" }
+          },
+          {
+            period: { end: PERIOD_END },
+            parent: {
+              subscription_item_details: {
+                subscription: OLD_SUB,
+                subscription_item: "si_partial"
+              }
+            }
+          },
+          {
+            period: { start: PERIOD_START, end: shorterEnd },
+            parent: {
+              type: "subscription_item_details",
+              subscription_item_details: {
+                proration: false,
+                subscription: OLD_SUB,
+                subscription_item: "si_short"
+              }
+            }
+          },
+          {
+            period: { start: PERIOD_START, end: PERIOD_END },
+            parent: {
+              type: "subscription_item_details",
+              subscription_item_details: {
+                proration: false,
+                subscription: OLD_SUB,
+                subscription_item: "si_base"
+              }
+            }
+          },
+          {
+            period: { start: PERIOD_START, end: shorterEnd },
+            parent: {
+              type: "subscription_item_details",
+              subscription_item_details: {
+                proration: false,
+                subscription: OLD_SUB,
+                subscription_item: "si_later_shorter"
+              }
+            }
+          }
+        ]
+      }
+    });
+    const h = harness({
+      invoice,
+      created: { id: "sub_new", status: "trialing" }
+    });
+    const result = await confirmRetryPayment(confirmInput(), h.deps);
+    expect(result).toMatchObject({ ok: true, outcome: "reinstated", mode: "recreated" });
+    expect(h.stripe.subscriptions.create).toHaveBeenCalledWith(
+      expect.objectContaining({ trial_end: PERIOD_END }),
+      expect.any(Object)
+    );
+    expect(h.writeSubscription).toHaveBeenCalledWith(
+      "local-sub",
+      expect.objectContaining({
+        stripe_current_period_start: "2026-10-20T00:00:00.000Z",
+        stripe_current_period_end: "2026-11-20T00:00:00.000Z"
+      })
+    );
+    const ownerBody = h.recordEmail.mock.calls[0][0] as { bodyText: string };
+    expect(ownerBody.bodyText).toContain("November");
+    expect(ownerBody.bodyText).not.toContain("September");
+  });
+
+  it("falls back to a legacy subscription line, then the invoice period, then any line", async () => {
+    const legacyEnd = Math.floor(Date.parse("2026-12-20T00:00:00.000Z") / 1000);
+    const legacy = harness({
+      invoice: openInvoice({
+        period_start: undefined,
+        period_end: undefined,
+        lines: {
+          data: [
+            {
+              type: "subscription",
+              proration: false,
+              period: { start: PERIOD_START, end: legacyEnd }
+            }
+          ]
+        }
+      }),
+      created: { id: "sub_new", status: "trialing" }
+    });
+    await confirmRetryPayment(confirmInput(), legacy.deps);
+    expect(legacy.stripe.subscriptions.create.mock.calls[0][0]).toMatchObject({
+      trial_end: legacyEnd
+    });
+
+    const topLevel = harness({
+      invoice: openInvoice({
+        lines: { data: [{ type: "subscription", proration: true, period: { start: PERIOD_START } }] }
+      })
+    });
+    await confirmRetryPayment(confirmInput(), topLevel.deps);
+    expect(topLevel.stripe.subscriptions.create.mock.calls[0][0]).toMatchObject({
+      trial_end: PERIOD_END
+    });
+
+    const lineOnlyEnd = Math.floor(Date.parse("2026-11-15T00:00:00.000Z") / 1000);
+    const lineOnly = harness({
+      invoice: openInvoice({
+        period_start: undefined,
+        period_end: undefined,
+        lines: { data: [{ period: { start: PERIOD_START, end: lineOnlyEnd } }] }
+      }),
+      created: { id: "sub_new", status: "trialing" }
+    });
+    await confirmRetryPayment(confirmInput(), lineOnly.deps);
+    expect(lineOnly.stripe.subscriptions.create.mock.calls[0][0]).toMatchObject({
+      trial_end: lineOnlyEnd
+    });
+
+    const notLines = harness({
+      invoice: openInvoice({ lines: { data: "not-an-array" } })
+    });
+    await confirmRetryPayment(confirmInput(), notLines.deps);
+    expect(notLines.stripe.subscriptions.create.mock.calls[0][0]).toMatchObject({
+      trial_end: PERIOD_END
+    });
+  });
+
+  it("copies the service period onto a pay() payload that only has the lookback period", async () => {
+    const previousStart = Math.floor(Date.parse("2026-09-20T00:00:00.000Z") / 1000);
+    const previousEnd = Math.floor(Date.parse("2026-10-20T00:00:00.000Z") / 1000);
+    const invoice = openInvoice({
+      period_start: previousStart,
+      period_end: previousEnd,
+      lines: {
+        data: [
+          {
+            type: "subscription",
+            period: { start: PERIOD_START, end: PERIOD_END }
+          }
+        ]
+      }
+    });
+    const h = harness({ invoice, created: { id: "sub_new", status: "trialing" } });
+    h.stripe.invoices.pay.mockResolvedValue({
+      status: "paid",
+      period_start: previousStart,
+      period_end: previousEnd
+    });
+    await confirmRetryPayment(confirmInput(), h.deps);
+    expect(h.stripe.subscriptions.create.mock.calls[0][0]).toMatchObject({
+      trial_end: PERIOD_END
+    });
+  });
+
+  it("still writes the restored subscription when claiming the pooled VPS throws", async () => {
+    const h = harness({
+      inventory: { state: "available", assigned_business_id: null, never_renew: false }
+    });
+    h.claimVm.mockRejectedValue(new Error("claim down"));
+    const result = await confirmRetryPayment(confirmInput(), h.deps);
+    expect(h.stripe.subscriptions.create).toHaveBeenCalled();
+    expect(h.writeSubscription).toHaveBeenCalledWith(
+      "local-sub",
+      expect.objectContaining({ status: "active", stripe_subscription_id: "sub_new" })
+    );
+    expect(result).toMatchObject({
+      ok: true,
+      outcome: "reinstated",
+      vpsRestarted: false,
+      vpsWarning: "claim down"
+    });
+
+    const stringClaim = harness({
+      inventory: { state: "available", assigned_business_id: null, never_renew: false }
+    });
+    stringClaim.claimVm.mockRejectedValue("claim string");
+    const stringResult = await confirmRetryPayment(confirmInput(), stringClaim.deps);
+    expect(stringResult).toMatchObject({
+      ok: true,
+      vpsRestarted: false,
+      vpsWarning: "claim string"
+    });
+    expect(stringClaim.writeSubscription).toHaveBeenCalled();
+  });
 });
 
 describe("applyInvoicePaidReinstate", () => {

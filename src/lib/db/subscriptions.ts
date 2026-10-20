@@ -320,6 +320,16 @@ export async function cancelUnpaidPendingSiblings(
   return canceled;
 }
 
+export async function getSubscriptionById(
+  id: string,
+  client?: SupabaseClient
+): Promise<SubscriptionRow | null> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { data, error } = await db.from("subscriptions").select().eq("id", id).maybeSingle();
+  if (error) throw new Error(`getSubscriptionById: ${error.message}`);
+  return (data as SubscriptionRow | null) ?? null;
+}
+
 export async function getSubscriptionByStripeSubscriptionId(
   stripeSubscriptionId: string,
   client?: SupabaseClient
@@ -634,6 +644,32 @@ export async function updateSubscription(
  * overwrite the wipe stamp and leave us with a row that claims active
  * service on a fresh VPS that has none of the customer's data.
  */
+/**
+ * Conditional canceled-write for a payment-failure teardown.
+ *
+ * Matches only while the row is still the payment_failed cancel of
+ * `stripeSubscriptionId`. A reinstate that cleared the reason or stored
+ * a new Stripe subscription id updates zero rows, so the in-flight
+ * cancel cannot mark that restore canceled.
+ */
+export async function updateSubscriptionIfPaymentFailedCancel(
+  id: string,
+  stripeSubscriptionId: string,
+  update: Parameters<typeof updateSubscription>[1],
+  client?: SupabaseClient
+): Promise<boolean> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { data, error } = await db
+    .from("subscriptions")
+    .update(update)
+    .eq("id", id)
+    .eq("cancel_reason", "payment_failed")
+    .eq("stripe_subscription_id", stripeSubscriptionId)
+    .select("id");
+  if (error) throw new Error(`updateSubscriptionIfPaymentFailedCancel: ${error.message}`);
+  return ((data ?? []) as Array<{ id: string }>).length > 0;
+}
+
 export async function updateSubscriptionIfNotWiped(
   id: string,
   update: Parameters<typeof updateSubscription>[1],

@@ -13,8 +13,11 @@
  * nothing. A paid invoice (including one that was already paid) either
  * clears failure stamps on a subscription that is still active or
  * past_due, or creates a new subscription on the same customer and price
- * with trial_end at the paid period end so that period is not billed
- * twice. A wiped workspace is refused before any charge.
+ * with trial_end at the paid service period end so that period is not
+ * billed twice. The service period is the subscription line's period.
+ * Invoice-level period_start and period_end look back one cycle on a
+ * subscription invoice, so they are only a fallback. A wiped workspace
+ * is refused before any charge.
  */
 
 import { logger } from "@/lib/logger";
@@ -302,14 +305,56 @@ function invoiceAmountCents(invoice: unknown): number {
   return 0;
 }
 
+function invoiceLines(invoice: unknown): unknown[] {
+  const data = asRecord(asRecord(invoice)?.lines)?.data;
+  return Array.isArray(data) ? data : [];
+}
+
+/**
+ * Period covered by a non-proration subscription line.
+ *
+ * Stripe's invoice-level period_start / period_end are the usage window
+ * during which items were added. On a subscription invoice that window
+ * looks back one cycle, so a renewal's top-level period is the previous
+ * one. The line's period is the service period just paid for. Prorations
+ * share the subscription parent but their period starts mid-cycle, so
+ * they are not the paid term. Legacy invoices still mark the line with
+ * type "subscription" instead of parent.subscription_item_details.
+ */
+function subscriptionServicePeriod(line: unknown): { start: number; end: number } | null {
+  const rec = asRecord(line);
+  if (!rec) return null;
+  const parent = asRecord(rec.parent);
+  const details = asRecord(parent?.subscription_item_details);
+  const modern = parent?.type === "subscription_item_details" || details != null;
+  const legacy = rec.type === "subscription";
+  if (!modern && !legacy) return null;
+  if (details?.proration === true || rec.proration === true) return null;
+  const period = asRecord(rec.period);
+  const start = asUnix(period?.start);
+  const end = asUnix(period?.end);
+  if (start == null || end == null) return null;
+  return { start, end };
+}
+
+function bestSubscriptionServicePeriod(invoice: unknown): { start: number; end: number } | null {
+  let best: { start: number; end: number } | null = null;
+  for (const line of invoiceLines(invoice)) {
+    const period = subscriptionServicePeriod(line);
+    if (!period) continue;
+    if (!best || period.end > best.end) best = period;
+  }
+  return best;
+}
+
 function invoicePeriodUnix(invoice: unknown): { start: number | null; end: number | null } {
+  const service = bestSubscriptionServicePeriod(invoice);
+  if (service) return service;
   const rec = asRecord(invoice);
   const start = asUnix(rec?.period_start);
   const end = asUnix(rec?.period_end);
   if (start != null && end != null) return { start, end };
-  const lines = asRecord(rec?.lines);
-  const data = Array.isArray(lines?.data) ? lines.data : [];
-  const period = asRecord(asRecord(data[0])?.period);
+  const period = asRecord(asRecord(invoiceLines(invoice)[0])?.period);
   return { start: asUnix(period?.start), end: asUnix(period?.end) };
 }
 
@@ -434,15 +479,24 @@ function declineFromPayError(err: unknown): Omit<DeclineView, "invoiceId" | "hos
 }
 
 function withPaidPeriod(paid: unknown, original: unknown): unknown {
-  if (invoicePeriodUnix(paid).end != null) return paid;
+  // A pay() payload can keep the invoice-level period (the previous cycle)
+  // and drop lines. That top-level pair is not the service period, so copy
+  // the original invoice's lines and resolved period unless the paid
+  // payload already has a subscription service line.
+  if (bestSubscriptionServicePeriod(paid)) return paid;
   const originalPeriod = invoicePeriodUnix(original);
   if (originalPeriod.end == null) return paid;
+  const paidRec = asRecord(paid) ?? {};
+  // original has a period, so it is a non-array object. asRecord's null
+  // branch cannot be reached here.
+  const originalRec = original as LooseRecord;
   return {
-    ...(asRecord(paid) ?? {}),
-    id: asString(asRecord(paid)?.id) ?? asString(asRecord(original)?.id),
+    ...paidRec,
+    id: asString(paidRec.id) ?? asString(originalRec.id),
     period_start: originalPeriod.start,
     period_end: originalPeriod.end,
-    status: asString(asRecord(paid)?.status) ?? asString(asRecord(original)?.status)
+    lines: originalRec.lines ?? paidRec.lines,
+    status: asString(paidRec.status) ?? asString(originalRec.status)
   };
 }
 
@@ -686,7 +740,12 @@ async function restartStoppedVps(args: {
     return { started: false, warning: BOX_TAKEN };
   }
   if (inventory?.state === "available") {
-    const claimed = await args.deps.claimVm(vmId, args.row.business_id);
+    let claimed: VpsInventoryRow | null = null;
+    try {
+      claimed = await args.deps.claimVm(vmId, args.row.business_id);
+    } catch (err) {
+      return { started: false, warning: errorText(err) };
+    }
     if (!claimed) return { started: false, warning: BOX_UNCLAIMED };
   }
 

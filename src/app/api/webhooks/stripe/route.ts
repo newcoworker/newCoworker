@@ -3,6 +3,7 @@ import { ensureCommitmentSchedule, getStripe, verifyWebhook } from "@/lib/stripe
 import {
   createSubscription,
   getSubscription,
+  getSubscriptionById,
   getSubscriptionByStripeSubscriptionId,
   stripeSubscriptionPeriodCache,
   updateSubscription,
@@ -936,9 +937,31 @@ export async function POST(request: Request) {
           // overwrite payment_failed to null (Scar Fairy, Sep 16 2026).
           const latest =
             (await getSubscriptionByStripeSubscriptionId(sub.id)) ?? existing;
+          // Re-read by row id. A reinstate during this handler stores a
+          // new Stripe subscription id, and a lookup by the deleted id
+          // then misses, falling back to the stale `existing` row. Writing
+          // that stale mirror would mark the restored row canceled.
+          const rowNow = await getSubscriptionById(existing.id);
+          const mirrorRow = rowNow ?? latest;
+          if (
+            mirrorRow.stripe_subscription_id &&
+            mirrorRow.stripe_subscription_id !== sub.id
+          ) {
+            logger.info(
+              "customer.subscription.deleted: row now points at a different subscription; not mirroring",
+              {
+                businessId,
+                subscriptionId: existing.id,
+                deletedStripeSubscriptionId: sub.id,
+                rowStripeSubscriptionId: mirrorRow.stripe_subscription_id,
+                eventId: event.id
+              }
+            );
+            break;
+          }
           await updateSubscription(
             existing.id,
-            canceledMirrorPatch({ now, existing: latest })
+            canceledMirrorPatch({ now, existing: mirrorRow })
           );
         } else {
           logger.info("customer.subscription.deleted: no local subscription row for Stripe sub", {
