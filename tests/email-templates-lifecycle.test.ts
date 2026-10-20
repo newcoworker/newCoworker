@@ -14,6 +14,8 @@ import { buildOpsDidReleaseFailedEmail } from "@/lib/email/templates/ops-did-rel
 import { buildOpsSubscriptionCanceledEmail } from "@/lib/email/templates/ops-subscription-canceled";
 import { buildOpsPaymentFailedEmail } from "@/lib/email/templates/ops-payment-failed";
 import { buildPaymentDeclinedEmail } from "@/lib/email/templates/payment-declined";
+import { buildPaymentReceivedEmail } from "@/lib/email/templates/payment-received";
+import { buildOpsPaymentReinstatedEmail } from "@/lib/email/templates/ops-payment-reinstated";
 
 const mailCtx = {
   recipientEmail: "owner@example.com",
@@ -685,5 +687,73 @@ describe("ops payment-failed email", () => {
     expect(text).toContain("Next retry: October 22, 2026, 9:25 AM MST");
     expect(text).toContain("Stripe will retry this invoice");
     expect(text).toContain("autoCancelOnPaymentFailure was not dispatched");
+  });
+});
+
+describe("payment-received email", () => {
+  it("tells the owner the payment is in and the period is covered", () => {
+    const { subject, text, html } = buildPaymentReceivedEmail({
+      recipientEmail: "owner@example.com",
+      siteUrl: "https://app.example.com/",
+      periodStart: "2026-10-20T00:00:00.000Z",
+      periodEnd: "2026-11-20T00:00:00.000Z",
+      timeZone: "America/Phoenix"
+    });
+    expect(subject).toBe("Payment received, you're all set");
+    expect(text).toContain("We received your subscription payment.");
+    expect(text).toContain("This payment covers");
+    expect(text).toContain("Nothing else is due for this period.");
+    expect(text).not.toContain("\u2014");
+    expect(html).toContain("/dashboard/billing");
+  });
+
+  it("omits the period line when either date is missing", () => {
+    const { text } = buildPaymentReceivedEmail({
+      recipientEmail: "owner@example.com",
+      siteUrl: "https://app.example.com",
+      periodEnd: "2026-11-20T00:00:00.000Z"
+    });
+    expect(text).not.toContain("This payment covers");
+  });
+});
+
+describe("ops payment-reinstated email", () => {
+  it("names a restored business and a refusal", () => {
+    const restored = buildOpsPaymentReinstatedEmail({
+      businessId: "biz-1",
+      businessName: "Scar Fairy",
+      ownerName: "Scar Owner",
+      ownerEmail: "owner@example.com",
+      tier: "standard",
+      invoiceId: "in_1",
+      previousSubscriptionId: "sub_old",
+      stripeSubscriptionId: "sub_new",
+      mode: "already",
+      source: "admin",
+      note: "box restarted",
+      siteUrl: "https://app.example.com"
+    });
+    expect(restored.subject).toContain("Scar Fairy");
+    expect(restored.text).toContain("Mode: already");
+    expect(restored.text).toContain("admin retry");
+    expect(restored.text).toContain("box restarted");
+
+    const refused = buildOpsPaymentReinstatedEmail({
+      businessId: "biz-1",
+      businessName: "",
+      ownerName: null,
+      ownerEmail: "",
+      tier: "standard",
+      invoiceId: "in_1",
+      previousSubscriptionId: null,
+      stripeSubscriptionId: null,
+      mode: "refused",
+      source: "webhook",
+      note: null,
+      siteUrl: "https://app.example.com"
+    });
+    expect(refused.subject).toContain("was not restored");
+    expect(refused.text).toContain("(unnamed)");
+    expect(refused.text).toContain("invoice.paid");
   });
 });

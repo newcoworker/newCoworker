@@ -24,6 +24,7 @@ import { PaymentLinkButton } from "@/components/admin/PaymentLinkButton";
 import { ResubscribeCheckoutButton } from "@/components/admin/ResubscribeCheckoutButton";
 import { ForceRefundButton } from "@/components/admin/ForceRefundButton";
 import { BillingControlsPanel } from "@/components/admin/BillingControlsPanel";
+import { RetryPaymentReinstatePanel } from "@/components/admin/RetryPaymentReinstatePanel";
 import { MembershipDiscountPanel } from "@/components/admin/MembershipDiscountPanel";
 import { NudgeOwnerButton } from "@/components/admin/NudgeOwnerButton";
 import { computeOnboardingNudgeItems } from "@/lib/admin/onboarding-nudge";
@@ -807,6 +808,13 @@ export default async function BusinessDetailPage({
                   }}
                 />
               </div>
+            </div>
+          )}
+        {subscription?.stripe_customer_id &&
+          !subscription.wiped_at &&
+          subscription.status !== "pending" && (
+            <div className="mt-4 border-t border-parchment/10 pt-4">
+              <RetryPaymentReinstatePanel businessId={businessId} />
             </div>
           )}
         {/* Nudge the owner about unfinished onboarding (checkout, website,

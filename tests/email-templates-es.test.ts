@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 
 import { buildCancelConfirmationEmail } from "@/lib/email/templates/cancel-confirmation";
 import { buildPaymentDeclinedEmail } from "@/lib/email/templates/payment-declined";
+import { buildPaymentReceivedEmail } from "@/lib/email/templates/payment-received";
 import { buildRefundIssuedEmail } from "@/lib/email/templates/refund-issued";
 import { buildEmailVerificationMessage } from "@/lib/email/templates/email-verification";
 import { buildTeamInviteEmail } from "@/lib/email/templates/team-invite";
@@ -268,5 +269,23 @@ describe("Spanish payment-declined email", () => {
     expect(text).toContain("22 de octubre de 2026, 9:25 a.m. MST");
     expect(text).toMatch(/sigue activo/i);
     expect(text).not.toMatch(/en pausa/i);
+  });
+});
+
+describe("Spanish payment-received email", () => {
+  it("localizes the all-set notice and the covered period", () => {
+    const { subject, text } = buildPaymentReceivedEmail({
+      recipientEmail: TO,
+      siteUrl: SITE,
+      periodStart: "2026-10-20T00:00:00.000Z",
+      periodEnd: "2026-11-20T00:00:00.000Z",
+      timeZone: "UTC",
+      locale: "es"
+    });
+    expect(subject).toBe("Pago recibido, ya quedó todo listo");
+    expect(text).toContain("Recibimos el pago de tu suscripción.");
+    expect(text).toContain("Este pago cubre");
+    expect(text).toMatch(/noviembre/i);
+    expect(text).not.toContain("\u2014");
   });
 });

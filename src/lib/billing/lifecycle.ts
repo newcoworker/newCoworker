@@ -100,6 +100,16 @@ export type HostingerOp =
   | { type: "stop_vm"; virtualMachineId: number }
   | {
       /**
+       * Start a VM that a payment-failure cancel stopped. The caller
+       * (retry payment and reinstate) only emits this after it has confirmed
+       * the box still belongs to the tenant. A 404 is a real failure: the
+       * VM is gone, and swallowing it would look like service came back.
+       */
+      type: "start_vm";
+      virtualMachineId: number;
+    }
+  | {
+      /**
        * Hostinger removed the public cancel-subscription endpoint (DELETE
        * /api/billing/v1/subscriptions/{id} now 404s, verified Jul 2026), so
        * the closest automated stop-payment we have is disabling auto-renewal.
