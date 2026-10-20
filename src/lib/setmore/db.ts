@@ -10,6 +10,8 @@ import { createSupabaseServiceClient } from "@/lib/supabase/server";
 
 const SETMORE_BUSY_READ_CAP = 500;
 const SETMORE_ICAL_SWEEP_CAP = 25;
+const SETMORE_ICAL_WRITE_CAP = 1000;
+const SETMORE_ICAL_WRITE_CHUNK = 200;
 
 const SETTINGS_COLUMNS =
   "business_id, booking_page_url, disable_native_booking, ical_feed_url, ical_etag, ical_fetched_at, webhook_secret, last_webhook_at, created_at, updated_at";
@@ -236,26 +238,36 @@ export async function replaceSetmoreIcalBlocks(
   businessId: string,
   blocks: SetmoreBusyWrite[]
 ): Promise<void> {
-  for (const block of blocks) {
-    await upsertSetmoreBusyBlock(businessId, { ...block, source: "ical" });
-  }
   const db = await client();
-  const { data, error } = await db
-    .from("setmore_busy_blocks")
-    .select("external_id")
-    .eq("business_id", businessId)
-    .eq("source", "ical");
-  if (error) throw new Error(`replaceSetmoreIcalBlocks: ${error.message}`);
-  const keep = new Set(blocks.map((block) => block.externalId));
-  const stale = ((data as Array<{ external_id: string }> | null) ?? [])
-    .map((row) => row.external_id)
-    .filter((id) => !keep.has(id));
-  if (stale.length === 0) return;
+  // Clear this business's previous iCal rows, then write the new set.
+  // Listing ids first is capped, so removed appointments would stay busy.
   const removed = await db
     .from("setmore_busy_blocks")
     .delete()
     .eq("business_id", businessId)
-    .eq("source", "ical")
-    .in("external_id", stale);
+    .eq("source", "ical");
   if (removed.error) throw new Error(`replaceSetmoreIcalBlocks: ${removed.error.message}`);
+  const kept = [...blocks].sort((a, b) => a.startsAt.localeCompare(b.startsAt)).slice(0, SETMORE_ICAL_WRITE_CAP);
+  for (let i = 0; i < kept.length; i += SETMORE_ICAL_WRITE_CHUNK) {
+    const slice = kept.slice(i, i + SETMORE_ICAL_WRITE_CHUNK);
+    const { error } = await db.from("setmore_busy_blocks").upsert(
+      slice.map((block) => ({
+        business_id: businessId,
+        source: "ical",
+        external_id: block.externalId,
+        status: block.status,
+        starts_at: block.startsAt,
+        ends_at: block.endsAt,
+        title: block.title ?? null,
+        customer_name: block.customerName ?? null,
+        customer_email: block.customerEmail ?? null,
+        customer_phone: block.customerPhone ?? null,
+        service_name: block.serviceName ?? null,
+        staff_name: block.staffName ?? null,
+        updated_at: new Date().toISOString()
+      })),
+      { onConflict: "business_id,source,external_id" }
+    );
+    if (error) throw new Error(`replaceSetmoreIcalBlocks: ${error.message}`);
+  }
 }

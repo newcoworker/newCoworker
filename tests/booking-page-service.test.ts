@@ -816,6 +816,28 @@ describe("listPublicSlots", () => {
     expect(starts).not.toContain("2026-01-05T16:00:00.000Z");
     expect(starts).not.toContain("2026-01-05T16:30:00.000Z");
     expect(starts).toContain("2026-01-05T17:00:00.000Z");
+    expect(mergeSetmoreBusy).toHaveBeenCalled();
+  });
+
+  it("platform mode subtracts Setmore busy and refuses an unread list", async () => {
+    mockConn.mockResolvedValue(null);
+    mockListStarts.mockResolvedValue([]);
+    vi.mocked(mergeSetmoreBusy).mockResolvedValueOnce({
+      busy: [
+        { start: new Date("2026-01-05T16:00:00Z"), end: new Date("2026-01-05T17:00:00Z") }
+      ],
+      complete: true
+    });
+    const out = await listPublicSlots(TOKEN, 30);
+    expect(out.ok).toBe(true);
+    if (!out.ok) throw new Error("unreachable");
+    const starts = out.slots.map((slot) => slot.startIso);
+    expect(starts).not.toContain("2026-01-05T16:00:00.000Z");
+    expect(starts).not.toContain("2026-01-05T16:30:00.000Z");
+    expect(starts).toContain("2026-01-05T17:00:00.000Z");
+
+    vi.mocked(mergeSetmoreBusy).mockResolvedValueOnce({ busy: [], complete: false });
+    expect(await listPublicSlots(TOKEN, 30)).toEqual({ ok: false, detail: "booking_failed" });
   });
 
   it("reports booking_failed on unexpected errors (non-Error shapes included)", async () => {

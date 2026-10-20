@@ -60,6 +60,7 @@ describe("refreshSetmoreFeed", () => {
       detail: "calendar feed could not be read"
     });
     expect(replaceSetmoreIcalBlocks).not.toHaveBeenCalled();
+    expect(markSetmoreFeedFetched).toHaveBeenCalledTimes(1);
   });
 
   it("stores active events and drops cancelled ones", async () => {
@@ -87,7 +88,13 @@ describe("refreshSetmoreFeed", () => {
     expect(replaceSetmoreIcalBlocks).toHaveBeenCalledWith("biz", [
       expect.objectContaining({ externalId: "keep", source: "ical", title: "Keep" })
     ]);
-    expect(markSetmoreFeedFetched).toHaveBeenCalledWith("biz", "new");
+    expect(markSetmoreFeedFetched).toHaveBeenNthCalledWith(1, "biz", "old");
+    expect(markSetmoreFeedFetched).toHaveBeenNthCalledWith(2, "biz", "new");
+    const claimedAt = vi.mocked(markSetmoreFeedFetched).mock.invocationCallOrder[0];
+    const wroteAt = vi.mocked(replaceSetmoreIcalBlocks).mock.invocationCallOrder[0];
+    const finishedAt = vi.mocked(markSetmoreFeedFetched).mock.invocationCallOrder[1];
+    expect(claimedAt).toBeLessThan(wroteAt);
+    expect(wroteAt).toBeLessThan(finishedAt);
   });
 
   it("uses UTC when the business zone is missing or unusable", async () => {

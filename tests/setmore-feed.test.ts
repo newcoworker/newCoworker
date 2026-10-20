@@ -25,6 +25,10 @@ describe("assertPublicFeedUrl", () => {
       /public/
     );
     await expect(assertPublicFeedUrl("https://setmore.com/feed.ics", async () => [])).rejects.toThrow(/public/);
+    await expect(
+      assertPublicFeedUrl("https://setmore.com/feed.ics", async () => ["::ffff:169.254.169.254"])
+    ).rejects.toThrow(/public/);
+    await expect(assertPublicFeedUrl("https://[::ffff:127.0.0.1]/secret.ics", PUBLIC)).rejects.toThrow(/public/);
   });
 
   it("accepts a public host and a public IP literal without DNS", async () => {

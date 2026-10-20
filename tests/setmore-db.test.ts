@@ -220,8 +220,7 @@ describe("setmore busy blocks", () => {
         externalId: "1",
         status: "active",
         startsAt: "2026-06-01T15:00:00Z",
-        endsAt: "2026-06-01T15:30:00Z",
-        title: "Visit"
+        endsAt: "2026-06-01T15:30:00Z"
       })
     ).rejects.toThrow(/up/);
     use(chain({ error: { message: "cancel" } }));
@@ -255,47 +254,64 @@ describe("setmore busy blocks", () => {
     await expect(listSetmoreBusyBlocks(BIZ, new Date(), new Date())).rejects.toThrow(/read/);
   });
 
-  it("replaces ical blocks and deletes the ones that left the feed", async () => {
-    const upserts = chain({ error: null });
-    const listed = chain({ data: [{ external_id: "keep" }, { external_id: "stale" }], error: null });
+  it("replaces ical blocks by deleting the old set, earliest first", async () => {
     const removed = chain({ error: null });
-    use(upserts, listed, removed);
+    const upserts = chain({ error: null });
+    use(removed, upserts);
     await replaceSetmoreIcalBlocks(BIZ, [
       {
         source: "zapier",
-        externalId: "keep",
+        externalId: "later",
         status: "active",
-        startsAt: "2026-06-01T15:00:00Z",
-        endsAt: "2026-06-01T16:00:00Z"
-      }
-    ]);
-    expect(removed.in).toHaveBeenCalledWith("external_id", ["stale"]);
-
-    const listedEmpty = chain({ data: [{ external_id: "keep" }], error: null });
-    use(chain({ error: null }), listedEmpty);
-    await replaceSetmoreIcalBlocks(BIZ, [
+        startsAt: "2026-06-01T16:00:00Z",
+        endsAt: "2026-06-01T17:00:00Z",
+        title: "Later",
+        customerName: "Ada",
+        customerEmail: "ada@example.com",
+        customerPhone: "+1555",
+        serviceName: "Cut",
+        staffName: "Sam"
+      },
       {
         source: "ical",
-        externalId: "keep",
+        externalId: "sooner",
         status: "active",
         startsAt: "2026-06-01T15:00:00Z",
         endsAt: "2026-06-01T16:00:00Z"
       }
     ]);
-    expect(listedEmpty.delete).not.toHaveBeenCalled();
+    expect(removed.delete).toHaveBeenCalled();
+    expect(removed.eq).toHaveBeenCalledWith("source", "ical");
+    expect(upserts.upsert).toHaveBeenCalledWith(
+      [
+        expect.objectContaining({ external_id: "sooner", source: "ical" }),
+        expect.objectContaining({ external_id: "later", source: "ical" })
+      ],
+      { onConflict: "business_id,source,external_id" }
+    );
 
-    const cleared = chain({ data: null, error: null });
+    const cleared = chain({ error: null });
     use(cleared);
     await replaceSetmoreIcalBlocks(BIZ, []);
-    expect(cleared.delete).not.toHaveBeenCalled();
+    expect(cleared.delete).toHaveBeenCalled();
+    expect(cleared.upsert).not.toHaveBeenCalled();
   });
 
-  it("throws when the replace list or delete fails", async () => {
-    use(chain({ error: { message: "list" } }));
-    await expect(replaceSetmoreIcalBlocks(BIZ, [])).rejects.toThrow(/list/);
-
-    const listed = chain({ data: [{ external_id: "stale" }], error: null });
-    use(listed, chain({ error: { message: "del" } }));
+  it("throws when the ical delete or the rewrite fails", async () => {
+    use(chain({ error: { message: "del" } }));
     await expect(replaceSetmoreIcalBlocks(BIZ, [])).rejects.toThrow(/del/);
+
+    use(chain({ error: null }), chain({ error: { message: "up" } }));
+    await expect(
+      replaceSetmoreIcalBlocks(BIZ, [
+        {
+          source: "ical",
+          externalId: "keep",
+          status: "active",
+          startsAt: "2026-06-01T15:00:00Z",
+          endsAt: "2026-06-01T16:00:00Z"
+        }
+      ])
+    ).rejects.toThrow(/up/);
   });
 });

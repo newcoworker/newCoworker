@@ -74,13 +74,19 @@ Setmore appointment on Google.
 
 Paste an `https://` or `webcal://` iCal URL. `webcal://` is stored as
 `https://`. The URL must be a public host. Private, loopback, link-local,
-and metadata addresses are refused, including after DNS, and every redirect
-is checked again (3 redirects max, 10 second timeout, 2MB cap).
+and metadata addresses are refused, including after DNS and in IPv4-mapped
+IPv6 form (`::ffff:127.0.0.1`, `::ffff:7f00:1`). Every redirect is checked
+again (3 redirects max, 10 second timeout, 2MB cap).
 
 A sweep runs every 15 minutes (`edge-setmore-ical-sweep`, 25 feeds per pass,
-stalest first). Saving a URL fetches it immediately. A failed fetch, or a
-body that contains events we cannot place, keeps the previous blocks. An
-empty calendar replaces them. Slot search reads the table only.
+stalest first). A feed is stamped as fetched before its blocks are replaced,
+so one slow feed cannot stay at the front of the queue. At most 1000 events
+are stored, earliest first, by deleting the previous iCal rows and writing
+the new set. Saving a URL fetches it immediately. A failed fetch, or a body
+that contains events we cannot place, keeps the previous blocks. An empty
+calendar replaces them. Slot search reads the table only. The public booking
+page subtracts these blocks in platform mode too (no Google or Microsoft
+calendar). An unread Setmore list refuses slots.
 
 Setmore's own feed can lag an hour or more. Our poll can add another 15
 minutes. Use the Zapier webhook when busy time has to block slots within

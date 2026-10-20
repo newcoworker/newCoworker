@@ -24,12 +24,23 @@ export class SetmoreSettingsError extends Error {
   }
 }
 
-export function isBlockedIp(address: string): boolean {
-  const ip = address.trim().toLowerCase().replace(/^\[|\]$/g, "");
-  if (ip.length === 0) return true;
-  if (ip === "::1" || ip === "0.0.0.0" || ip === "::") return true;
-  if (ip.startsWith("fe80:") || ip.startsWith("fc") || ip.startsWith("fd")) return true;
-  if (ip.includes(":")) return false;
+/** IPv4-mapped IPv6 (`::ffff:127.0.0.1` and `::ffff:7f00:1`) back to a dotted quad. */
+function mappedIpv4(ip: string): { kind: "no" } | { kind: "bad" } | { kind: "v4"; address: string } {
+  const prefix = /^(?:::ffff:|0:0:0:0:0:ffff:)(.+)$/.exec(ip);
+  if (!prefix) return { kind: "no" };
+  const rest = prefix[1];
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(rest)) return { kind: "v4", address: rest };
+  const hex = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(rest);
+  if (!hex) return { kind: "bad" };
+  const hi = Number.parseInt(hex[1], 16);
+  const lo = Number.parseInt(hex[2], 16);
+  return {
+    kind: "v4",
+    address: `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`
+  };
+}
+
+function isBlockedIpv4(ip: string): boolean {
   const parts = ip.split(".");
   if (parts.length !== 4) return true;
   const nums = parts.map((part) => Number(part));
@@ -41,6 +52,24 @@ export function isBlockedIp(address: string): boolean {
   if (a === 192 && b === 168) return true;
   if (a === 100 && b >= 64 && b <= 127) return true;
   return false;
+}
+
+function isBlockedIpv6(ip: string): boolean {
+  if (ip === "::1" || ip === "::") return true;
+  if (ip.startsWith("fe80:") || ip.startsWith("fc") || ip.startsWith("fd") || ip.startsWith("ff")) {
+    return true;
+  }
+  return false;
+}
+
+export function isBlockedIp(address: string): boolean {
+  const ip = address.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (ip.length === 0) return true;
+  const mapped = mappedIpv4(ip);
+  if (mapped.kind === "bad") return true;
+  if (mapped.kind === "v4") return isBlockedIpv4(mapped.address);
+  if (ip.includes(":")) return isBlockedIpv6(ip);
+  return isBlockedIpv4(ip);
 }
 
 function isBlockedHostname(hostname: string): boolean {

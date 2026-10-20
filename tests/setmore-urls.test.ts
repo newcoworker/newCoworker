@@ -30,7 +30,15 @@ describe("isBlockedIp", () => {
       "100.127.1.1",
       "1.2.3",
       "1.2.3.999",
-      "[::1]"
+      "[::1]",
+      "::ffff:127.0.0.1",
+      "::FFFF:10.0.0.1",
+      "::ffff:169.254.169.254",
+      "::ffff:7f00:1",
+      "::ffff:a9fe:a9fe",
+      "0:0:0:0:0:ffff:192.168.0.1",
+      "::ffff:not-an-ip",
+      "ff02::1"
     ]) {
       expect(isBlockedIp(blocked), blocked).toBe(true);
     }
@@ -47,7 +55,9 @@ describe("isBlockedIp", () => {
       "100.63.0.1",
       "100.128.0.1",
       "169.253.1.1",
-      "2001:db8::1"
+      "2001:db8::1",
+      "::ffff:8.8.8.8",
+      "::ffff:808:808"
     ]) {
       expect(isBlockedIp(open), open).toBe(false);
     }

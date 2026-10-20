@@ -478,7 +478,18 @@ async function listSlotsForContext(
 
     let busy: BusyBlock[];
     if (context.mode === "platform") {
-      busy = ledgerBusy;
+      // No workspace calendar. Setmore Zapier and iCal blocks are still real
+      // appointments, so they have to come out of the offered slots. An
+      // unread Setmore list refuses the page rather than offering a time
+      // that may already be booked there.
+      const withSetmore = await mergeSetmoreBusy(
+        context.businessId,
+        { busy: ledgerBusy, complete: true },
+        now,
+        windowEnd
+      );
+      if (!withSetmore.complete) return { ok: false, detail: "booking_failed" };
+      busy = withSetmore.busy;
     } else {
       const conn = await resolveCalendarConnection(context.businessId);
       /* c8 ignore next 3 -- context resolution above already vetted the connection */
