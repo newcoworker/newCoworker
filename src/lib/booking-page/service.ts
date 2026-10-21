@@ -124,7 +124,8 @@ const PROVIDER_OWNS_BOOKING_PAGE = new Set<ResolvedVoiceConnection["provider"]>(
   "vagaro",
   "calendly",
   "acuity",
-  "cal"
+  "cal",
+  "setmore"
 ]);
 
 /** The providers whose free/busy this page can actually read. */

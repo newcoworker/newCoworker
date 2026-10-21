@@ -23,6 +23,8 @@ vi.mock("@/lib/db/acuity-connections", () => ({ getPublicAcuityConnection: vi.fn
 vi.mock("@/lib/db/cal-connections", () => ({ getPublicCalConnection: vi.fn() }));
 vi.mock("@/lib/db/calendly-connections", () => ({ listPublicCalendlyConnections: vi.fn() }));
 vi.mock("@/lib/setmore/db", () => ({ getSetmoreSettings: vi.fn() }));
+vi.mock("@/lib/db/setmore-connections", () => ({ getPublicSetmoreConnection: vi.fn() }));
+vi.mock("@/lib/setmore/flag", () => ({ isSetmoreProEnabled: vi.fn(() => false) }));
 vi.mock("@/lib/db/caldav-connections", () => ({ getPublicCaldavConnection: vi.fn() }));
 vi.mock("@/lib/db/meta-connections", () => ({ getPublicMetaConnection: vi.fn() }));
 vi.mock("@/lib/db/whatsapp-connections", () => ({ getPublicWhatsAppConnection: vi.fn() }));
@@ -52,6 +54,8 @@ import { getPublicAcuityConnection } from "@/lib/db/acuity-connections";
 import { getPublicCalConnection } from "@/lib/db/cal-connections";
 import { listPublicCalendlyConnections } from "@/lib/db/calendly-connections";
 import { getSetmoreSettings } from "@/lib/setmore/db";
+import { getPublicSetmoreConnection } from "@/lib/db/setmore-connections";
+import { isSetmoreProEnabled } from "@/lib/setmore/flag";
 import { getPublicCaldavConnection } from "@/lib/db/caldav-connections";
 import { getPublicMetaConnection } from "@/lib/db/meta-connections";
 import { getPublicWhatsAppConnection } from "@/lib/db/whatsapp-connections";
@@ -98,6 +102,8 @@ beforeEach(() => {
   vi.mocked(getPublicCalConnection).mockResolvedValue(null);
   vi.mocked(listPublicCalendlyConnections).mockResolvedValue([]);
   vi.mocked(getSetmoreSettings).mockResolvedValue(null);
+  vi.mocked(getPublicSetmoreConnection).mockResolvedValue(null);
+  vi.mocked(isSetmoreProEnabled).mockReturnValue(false);
   vi.mocked(getPublicCaldavConnection).mockResolvedValue(null);
   vi.mocked(getPublicMetaConnection).mockResolvedValue(null);
   vi.mocked(getPublicZoomConnection).mockResolvedValue(null);
@@ -135,6 +141,8 @@ describe("loadIntegrationsContext", () => {
     expect(listActiveWorkspaceOAuthConnections).toHaveBeenCalledWith(BIZ);
     expect(listCustomIntegrations).toHaveBeenCalledWith(BIZ);
     expect(getPublicVagaroConnection).toHaveBeenCalledWith(BIZ);
+    expect(getPublicSetmoreConnection).not.toHaveBeenCalled();
+    expect(ctx.setmoreConnection).toBeNull();
     expect(listPublicCalendlyConnections).toHaveBeenCalledWith(BIZ);
     expect(getPublicCaldavConnection).toHaveBeenCalledWith(BIZ);
     expect(getPublicMetaConnection).toHaveBeenCalledWith(BIZ);
@@ -468,6 +476,38 @@ describe("computeIntegrationStatuses", () => {
       })
     );
     expect(secretOnly.setmore.state).toBe("disconnected");
+
+    const pro = computeIntegrationStatuses(
+      baseCtx({
+        setmoreConnection: { is_active: true, has_refresh_token: true } as never
+      })
+    );
+    expect(pro.setmore).toEqual({ state: "connected", label: "Connected" });
+
+    const inactive = computeIntegrationStatuses(
+      baseCtx({
+        setmoreConnection: { is_active: false, has_refresh_token: true } as never
+      })
+    );
+    expect(inactive.setmore.state).toBe("disconnected");
+
+    const noToken = computeIntegrationStatuses(
+      baseCtx({
+        setmoreConnection: { is_active: true, has_refresh_token: false } as never
+      })
+    );
+    expect(noToken.setmore.state).toBe("disconnected");
+  });
+
+  it("loads the Setmore Pro row only while Pro is enabled", async () => {
+    vi.mocked(isSetmoreProEnabled).mockReturnValue(true);
+    vi.mocked(getPublicSetmoreConnection).mockResolvedValue({
+      is_active: true,
+      has_refresh_token: true
+    } as never);
+    const ctx = await loadIntegrationsContext("/dashboard/integrations");
+    expect(getPublicSetmoreConnection).toHaveBeenCalledWith(BIZ);
+    expect(ctx.setmoreConnection).toMatchObject({ has_refresh_token: true });
   });
 
   it("flags needs_reauth on Zoom, Vagaro, Acuity, WhatsApp, Slack, Meta, and Google without touching a healthy sibling", () => {

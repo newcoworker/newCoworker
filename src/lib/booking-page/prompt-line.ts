@@ -152,7 +152,14 @@ export async function schedulingLink(businessId: string): Promise<SchedulingLink
   }
   // Vagaro and Acuity merchants book on their own site, and we do not hold
   // its URL, so there is no link to hand out at all.
-  if (conn?.provider === "vagaro" || conn?.provider === "acuity" || conn?.provider === "cal") return null;
+  if (
+    conn?.provider === "vagaro" ||
+    conn?.provider === "acuity" ||
+    conn?.provider === "cal" ||
+    conn?.provider === "setmore"
+  ) {
+    return null;
+  }
   const setmore = await readSetmoreLinkMode(businessId);
   if (setmore) {
     return {

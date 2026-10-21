@@ -4,14 +4,15 @@ Any tenant can use Setmore. Nothing here writes a live tenant row. The first
 business this was built for is Scar Fairy
 (`6cc2d7ba-a007-49d4-93a4-586967e147f1`). Do not hardcode that id.
 
-Free tier is on for every business. Pro (a real Setmore book inside the
-conversation) stays off until Setmore approves API access. Setmore has no
-sandbox. The gate, when Pro ships, is the env var `SETMORE_PRO_ENABLED`.
+Free tier is on for every business. Pro books a real appointment, and it
+stays dormant until `SETMORE_PRO_ENABLED` is exactly `true`. Setmore has no
+sandbox. Tests mock HTTP.
 
-A connected Vagaro, Acuity, or Cal.com book stays in charge even when a
-Setmore link is saved. The Setmore link wins over Google, Microsoft, CalDAV,
-Calendly, and no calendar. Clearing the link returns booking to the previous
-calendar.
+A connected Vagaro, Acuity, or Cal.com book stays in charge. Setmore Pro, when
+the flag is on and a refresh token is saved, beats a saved Setmore link and
+beats Google, Microsoft, CalDAV, and Calendly. The free-tier link, when Pro
+is not connected, wins over those same calendars. Clearing the link returns
+booking to the previous calendar.
 
 Open it at `/dashboard/integrations/setmore`.
 
@@ -102,13 +103,63 @@ Setmore's own feed can lag an hour or more. Our poll can add another 15
 minutes. Use the Zapier webhook when busy time has to block slots within
 minutes.
 
-## Pro, not in this release
+## Pro
 
-A later change adds `setmore_connections` (encrypted refresh token), a client
-under `src/lib/setmore/` for services, staff, slots, and create, reschedule,
-and cancel, and a place in the booking order after Cal.com and before native
-Google. It stays dormant until `SETMORE_PRO_ENABLED` is set and Setmore has
-issued credentials. Tests mock HTTP. There is no sandbox to call.
+`setmore_connections` stores one encrypted refresh token per business, plus
+optional default service and staff keys. The access token is cached in the
+server process and is not written down. RLS is on with no policies. Only the
+service role can read the table. The public dashboard payload has
+`has_refresh_token` and never the token.
+
+Booking order: Vagaro, then Acuity, then Cal.com, then Setmore Pro, then
+native Google or Outlook. A connected Setmore account is a real book:
+`calendar_find_slots`, `calendar_book_appointment`, reschedule, and cancel
+call the Setmore API. The result carries `eventId` and `provider: "setmore"`,
+so the booking ledger, goals, waitlist, and the team-calendar mirror run.
+A saved booking-page URL is still link-only, and only when Pro is not the
+winning book. The built-in booking page refuses while Setmore Pro is the
+winning book, the same way it refuses for Vagaro.
+
+The live busy read, when the flag is on and a row is active, is folded into
+the same merge the Zapier and iCal blocks use. A failed live read marks the
+window incomplete so an unread appointment cannot become an open slot. Slot
+search on the Setmore book itself uses the slots API and does not depend on
+that merge. Calendar-trigger polling does not list Setmore appointments,
+because the coworker tools already create them and a poll would double-fire.
+
+This slice does not search Setmore by attendee for the outreach precheck.
+Bookings the coworker creates are still on the ledger, which blocks a second
+tool booking for the same person and time.
+
+### Approval
+
+Setmore Pro accounts request API access by emailing api@setmore.com with the
+owner's name, the email on the Setmore account, and the use case (a coworker
+that books, moves, and cancels appointments, and reads services, staff, and
+open times). There is no sandbox. Setmore recommends a separate Setmore
+account for trials. Docs live on the Setmore developers page after approval.
+Rate limits exist. The client paths are constants in `src/lib/setmore/client.ts`
+so the first approved merchant can adjust them:
+
+- Host `https://developer.setmore.com/api/v1` (`SETMORE_API_BASE_URL` overrides it)
+- Refresh `GET /o/oauth2/token?refreshToken=`
+- Access token read from `data.token.access_token`, then `data.access_token`, then a top-level `access_token`
+- Services `GET /bookingapi/services`
+- Staff `GET /bookingapi/staffs`
+- Slots `POST /bookingapi/slots`
+- Create customer `POST /bookingapi/customer/create`
+- Create appointment `POST /bookingapi/appointment/create`
+- Reschedule `PUT /bookingapi/appointments/{key}`
+- Cancel `DELETE /bookingapi/appointments/{key}`
+- List appointments `GET /bookingapi/appointments`
+
+### Env
+
+- `SETMORE_PRO_ENABLED=true` turns the dashboard form, the resolver, and the client on. Any other value, including unset, keeps Pro dormant. The id probe does not touch the database while the flag is off.
+- `SETMORE_API_BASE_URL` optional. Default `https://developer.setmore.com/api/v1`.
+- `INTEGRATIONS_ENCRYPTION_KEY` encrypts the refresh token, same as other integration secrets.
+
+While the flag is off, saving a connection returns an error and the card keeps the static Pro explanation. No live tenant data is written by shipping this code.
 
 ## What an owner does
 
@@ -117,4 +168,6 @@ issued credentials. Tests mock HTTP. There is no sandbox to call.
 3. Optional: in Zapier, POST appointment triggers to the webhook URL. Press
    "Send a test event" first.
 4. Optional: paste the iCal feed when a lag of an hour or more is acceptable.
-5. Pro: nothing to connect until Setmore approves API access.
+5. Pro, after Setmore approves API access and the platform flag is on: paste
+   the refresh token, and optional service and staff keys, then connect.
+   Disconnect removes the row. Until that flag is on, there is nothing to paste.

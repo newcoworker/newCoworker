@@ -1296,6 +1296,7 @@ export async function pollCalendarTriggers(
             resolved.provider !== "vagaro" &&
             resolved.provider !== "acuity" &&
             resolved.provider !== "cal" &&
+            resolved.provider !== "setmore" &&
             !isWorkspaceCalendarProvider(resolved.provider))
         ) {
           // Every Calendly PAT on this business needs reconnect: pause honestly
@@ -1566,6 +1567,11 @@ export async function pollCalendarTriggers(
         // Bookings arrive on the webhook. Polling Cal.com here would double
         // fire the same appointment. Those flows are still live, so a sibling
         // dead pin must not be reported as every automation paused.
+        anyBucketSucceeded = true;
+        continue;
+      } else if (conn.provider === "setmore") {
+        // Bookings are created by the coworker tools. Polling Setmore here
+        // would double-fire the same appointment.
         anyBucketSucceeded = true;
         continue;
       } else {

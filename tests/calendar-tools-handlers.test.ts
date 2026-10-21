@@ -44,6 +44,10 @@ vi.mock("@/lib/calendar-tools/cal", () => ({
   findCalSlots: vi.fn(),
   bookCalAppointment: vi.fn()
 }));
+vi.mock("@/lib/calendar-tools/setmore", () => ({
+  findSetmoreSlots: vi.fn(),
+  bookSetmoreAppointment: vi.fn()
+}));
 vi.mock("@/lib/calendar-tools/caldav", () => ({
   getCaldavBusyBlocks: vi.fn(),
   bookCaldavAppointment: vi.fn()
@@ -120,6 +124,7 @@ import {
   findCalendlySlots
 } from "@/lib/calendar-tools/calendly";
 import { bookVagaroAppointment, findVagaroSlots } from "@/lib/calendar-tools/vagaro";
+import { bookSetmoreAppointment, findSetmoreSlots } from "@/lib/calendar-tools/setmore";
 import { mergeSetmoreBusy } from "@/lib/setmore/busy";
 import { readSetmoreLinkMode } from "@/lib/setmore/link";
 import { bookAcuityAppointment, findAcuitySlots } from "@/lib/calendar-tools/acuity";
@@ -173,6 +178,11 @@ const CAL_CONN = {
   provider: "cal",
   connectionId: "cal-row-1",
   providerConfigKey: "cal"
+} as never;
+const SETMORE_CONN = {
+  provider: "setmore",
+  connectionId: "setmore-row-1",
+  providerConfigKey: "setmore"
 } as never;
 const CALDAV_CONN = {
   provider: "caldav",
@@ -3471,6 +3481,21 @@ describe("Setmore link mode", () => {
     expect(vi.mocked(workspaceProxyForBusiness)).not.toHaveBeenCalled();
   });
 
+  it("books real Setmore slots when Pro is the winning connection", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(SETMORE_CONN);
+    vi.mocked(readSetmoreLinkMode).mockResolvedValue({ url: "https://setmore.com/book/scar" });
+    vi.mocked(getBusinessTimezone).mockResolvedValue("America/Phoenix");
+    const delegated = { ok: true, data: { slots: [], provider: "setmore" } };
+    vi.mocked(findSetmoreSlots).mockResolvedValue(delegated as never);
+    const result = await findCalendarSlots(BIZ, { ...WINDOW, serviceId: "svc-1", purpose: "consult" });
+    expect(result).toBe(delegated);
+    expect(vi.mocked(readSetmoreLinkMode)).not.toHaveBeenCalled();
+    expect(vi.mocked(findSetmoreSlots)).toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({ serviceId: "svc-1", purpose: "consult", timezone: "America/Phoenix" })
+    );
+  });
+
   it("keeps Vagaro in charge when a Setmore link is also saved", async () => {
     vi.mocked(resolveCalendarConnection).mockResolvedValue(VAGARO_CONN);
     vi.mocked(readSetmoreLinkMode).mockResolvedValue({ url: "https://setmore.com/book/scar" });
@@ -3491,6 +3516,33 @@ describe("Setmore link mode", () => {
       provider: "setmore",
       bookingLink: "https://setmore.com/book/scar"
     });
+  });
+
+  it("confirms a Setmore Pro booking and does not treat it as a link", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(SETMORE_CONN);
+    vi.mocked(readSetmoreLinkMode).mockResolvedValue({ url: "https://setmore.com/book/scar" });
+    const booked = { ok: true, data: { eventId: "appt-setmore", provider: "setmore" } };
+    vi.mocked(bookSetmoreAppointment).mockResolvedValue(booked as never);
+    vi.mocked(claimBookingDedupe).mockResolvedValue({ kind: "claimed", id: "claim-setmore" } as never);
+    const result = await bookCalendarAppointment(BIZ, BOOK, "+15551230000");
+    expect(result.data).toMatchObject({ eventId: "appt-setmore", provider: "setmore" });
+    expect(vi.mocked(readSetmoreLinkMode)).not.toHaveBeenCalled();
+    expect(vi.mocked(fireGoalEvent)).toHaveBeenCalledWith(BIZ, "+15551230000", {
+      kind: "appointment_booked"
+    });
+    expect(vi.mocked(confirmBookingDedupe)).toHaveBeenCalledWith(
+      "claim-setmore",
+      "appt-setmore",
+      expect.objectContaining({ sharedCalendarEventId: null })
+    );
+  });
+
+  it("does not fire a goal when Setmore Pro returns no appointment id", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(SETMORE_CONN);
+    vi.mocked(bookSetmoreAppointment).mockResolvedValue({ ok: false, detail: "setmore_auth_failed" } as never);
+    const result = await bookCalendarAppointment(BIZ, BOOK);
+    expect(result).toMatchObject({ ok: false, detail: "setmore_auth_failed" });
+    expect(vi.mocked(fireGoalEvent)).not.toHaveBeenCalled();
   });
 
   it("still books on Vagaro when a Setmore link is saved", async () => {

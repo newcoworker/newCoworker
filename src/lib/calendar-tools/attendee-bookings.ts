@@ -491,7 +491,7 @@ export function acuityAppointmentMatchesAttendee(
 }
 
 export type AttendeeBookingLookup = {
-  kind: "adapter";
+  kind: "adapter" | "ledger";
   listUpcomingForAttendee: (
     businessId: string,
     conn: ResolvedVoiceConnection,
@@ -566,7 +566,10 @@ export const ATTENDEE_BOOKING_LOOKUPS: Record<
   calendly: { kind: "adapter", listUpcomingForAttendee: calendlyListUpcomingForAttendee },
   vagaro: { kind: "adapter", listUpcomingForAttendee: vagaroListUpcomingForAttendee },
   acuity: { kind: "adapter", listUpcomingForAttendee: acuityListUpcomingForAttendee },
-  cal: { kind: "adapter", listUpcomingForAttendee: calListUpcomingForAttendee }
+  cal: { kind: "adapter", listUpcomingForAttendee: calListUpcomingForAttendee },
+  // Setmore Pro books through the tools and the ledger. This slice does not
+  // search Setmore by attendee, so off-platform visits are not an adapter.
+  setmore: { kind: "ledger", listUpcomingForAttendee: setmoreLedgerOnlyLookup }
 };
 
 /**
@@ -577,6 +580,10 @@ export const ATTENDEE_BOOKING_LOOKUPS: Record<
  * are keyed exhaustively on this type, so registering a future adapter
  * provider fails typecheck there until every consumer handles it.
  */
+async function setmoreLedgerOnlyLookup(): Promise<AttendeeBookingLookupResult> {
+  return { ok: true, bookings: [] };
+}
+
 async function calListUpcomingForAttendee(
   businessId: string,
   _conn: ResolvedVoiceConnection,
