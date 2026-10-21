@@ -40,6 +40,7 @@ Fix lives in the render service, not in Amy's flow:
   still sends.
 
 A merged `vps/aiflow-render` change is not live until
-`tsx debug/redeploy-aiflow-render.ts` runs per tenant. The redeploy script
-greps for both function names and exits non-zero if either is missing.
+`tsx debug/redeploy-aiflow-render.ts` runs per tenant (`--all` for the fleet).
+The script packs the tree from the runner. The box is not a git checkout.
+It greps for both function names and exits non-zero if either is missing.
 Do not edit the live AiFlow to work around the modal.
