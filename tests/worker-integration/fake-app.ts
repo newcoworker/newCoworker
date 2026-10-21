@@ -214,6 +214,10 @@ async function openFakeApp(port: number, release: () => void): Promise<FakeApp> 
         }
         closed = true;
         release();
+        // The edge runtime keeps a socket open after the tests finish.
+        // server.close() waits for that socket, and afterAll then hits the
+        // 60s hook timeout even though every test already passed.
+        server.closeAllConnections();
         server.close((err) => (err ? reject(err) : resolve()));
       })
   };
