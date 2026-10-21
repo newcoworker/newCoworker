@@ -1,7 +1,7 @@
 /**
  * The booking write account and the owner's busy-read account.
  *
- * A shared shared calendar on one Google account must be reused.
+ * A shared calendar on one Google account must be reused.
  * When busy times are read from a different account, that account gets a
  * copy of the booking unless the owner turned the copy off. The copy is
  * not added to the busy-read list.
@@ -108,7 +108,7 @@ describe("pickStoredSharedCalendar", () => {
     expect(picked?.calendarId).toBe("owner-cal");
   });
 
-  it("skips a dead broker row and an empty id, then falls back to an inactive stored id", () => {
+  it("skips a dead broker row, an empty id, and a row that cannot be written", () => {
     expect(
       pickStoredSharedCalendar(
         [row({ transport: "nango", metadata: { shared_calendar_id: "dead" } })],
@@ -118,14 +118,35 @@ describe("pickStoredSharedCalendar", () => {
     expect(
       pickStoredSharedCalendar([row({ metadata: { shared_calendar_id: "" } })], team)
     ).toBeNull();
-    const inactive = pickStoredSharedCalendar(
-      [
-        row({ is_active: false, metadata: { shared_calendar_id: "old-cal" } }),
-        row({ metadata: null, connection_id: "other", id: "x" })
-      ],
-      null
+    expect(
+      pickStoredSharedCalendar(
+        [row({ is_active: false, metadata: { shared_calendar_id: "old-cal" } })],
+        null
+      )
+    ).toBeNull();
+    expect(
+      pickStoredSharedCalendar(
+        [row({ needs_reauth: true, metadata: { shared_calendar_id: "stale" } })],
+        team
+      )
+    ).toBeNull();
+    expect(pickStoredSharedCalendar([row()], null)?.calendarId).toBe(
+      "8362f0db@group.calendar.google.com"
     );
-    expect(inactive?.calendarId).toBe("old-cal");
+  });
+
+  it("does not reuse a stored id from the other provider", () => {
+    const picked = pickStoredSharedCalendar(
+      [
+        row({
+          provider_config_key: "outlook-calendar",
+          connection_id: "ms-conn",
+          metadata: { shared_calendar_id: "outlook-cal" }
+        })
+      ],
+      { connectionId: "owner-conn", providerConfigKey: "google" }
+    );
+    expect(picked).toBeNull();
   });
 
   it("prefers a live row over an inactive one when the preferred host has no id", () => {

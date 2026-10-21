@@ -1444,7 +1444,13 @@ async function bookOnProvider(
         error: err instanceof Error ? err.message : String(err)
       });
     }
-    const shared = plan.skipSharedCreate ? null : await ensureSharedCalendar(businessId);
+    const sharedCandidate = plan.skipSharedCreate ? null : await ensureSharedCalendar(businessId);
+    // The request shape follows the booking connection. A shared calendar
+    // on the other provider would send a Google path through an Outlook
+    // token (or the reverse) and fail the booking. Ignore it and use the
+    // booking account's primary calendar.
+    const shared =
+      sharedCandidate && sharedCandidate.conn.provider === conn.provider ? sharedCandidate : null;
     const canonical =
       plan.canonical && plan.canonical.provider === conn.provider ? plan.canonical : null;
     const writeLink = canonical

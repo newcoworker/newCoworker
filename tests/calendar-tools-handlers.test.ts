@@ -3687,6 +3687,25 @@ describe("bookCalendarAppointment write account", () => {
     );
   });
 
+  it("ignores a shared calendar on the other provider and books the primary", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(GOOGLE_CONN);
+    vi.mocked(ensureSharedCalendar).mockResolvedValue({
+      calendarId: "outlook-cal",
+      conn: {
+        provider: "microsoft",
+        connectionId: "ms-conn",
+        providerConfigKey: "outlook-calendar"
+      }
+    } as never);
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: { id: "ev-primary" } } as never);
+    await bookCalendarAppointment(BIZ, ARGS);
+    expect(vi.mocked(workspaceProxyForBusiness)).toHaveBeenCalledWith(
+      BIZ,
+      { connectionId: "conn-1", providerConfigKey: "google-calendar" },
+      expect.objectContaining({ endpoint: "/calendar/v3/calendars/primary/events" })
+    );
+  });
+
   it("uses an explicit account's primary and does not create a shared calendar", async () => {
     vi.mocked(resolveCalendarConnection).mockResolvedValue(GOOGLE_CONN);
     vi.mocked(loadBookingWritePlan).mockResolvedValue({

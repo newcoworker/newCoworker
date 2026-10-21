@@ -86,8 +86,9 @@ function hostFromPicked(picked: PickedSharedCalendar): ResolvedCalendarHost {
  * A shared calendar already stored on ANY connection.
  *
  * The resolved host is preferred when it has the id. Another account's
- * stored id is reused so this function never creates a second calendar
- * of the same name.
+ * stored id is reused when that account is the same provider and can
+ * still be written, so this function never creates a second calendar of
+ * the same name on a token that cannot update the old one.
  */
 async function findStoredSharedCalendar(
   businessId: string,

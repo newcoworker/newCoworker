@@ -12,11 +12,14 @@
  * a second busy check: that calendar is already read, and overlapping
  * intervals from the shared calendar and the copy are one appointment.
  *
- * Creating a "shared" calendar must reuse a stored shared_calendar_id
- * on any connection. A second account must not grow another calendar of
- * the same name.
+ * Creating a shared calendar must reuse a stored shared_calendar_id on
+ * another live connection of the same provider. A second account must not
+ * grow another calendar of the same name. An inactive row, a row that
+ * needs reauth, or a row on the other provider is not a calendar this
+ * token can write, so it does not block creating one on the live host.
  */
 
+import { providerFromKey } from "@/lib/voice-tools/connections";
 import { isDeadNangoWorkspaceTransport } from "@/lib/workspace/dead-nango";
 
 export type CalendarAccountLink = {
@@ -38,6 +41,7 @@ type SharedCalendarRow = {
   provider_config_key: string;
   metadata: Record<string, unknown> | null;
   is_active?: boolean;
+  needs_reauth?: boolean;
   transport?: string | null;
 };
 
@@ -54,20 +58,25 @@ export function sharedCalendarIdFromMetadata(
 export type PickedSharedCalendar = SharedCalendarRow & { calendarId: string };
 
 /**
- * The stored shared calendar, if any connection already has one.
+ * The stored shared calendar, if a connection can still be written.
  *
  * Prefer the connection the resolver would write on when THAT row already
- * stores an id. Otherwise reuse the first live row that stores one, then
- * any remaining row. A dead broker row is not a calendar we can write, so
- * it does not block creating one on a live account.
+ * stores an id. Otherwise reuse the first other row of the same provider
+ * that is still active and does not need reauth. A dead broker row, a
+ * disabled row, a row that needs reauth, or a row on the other provider
+ * is not a calendar this token can write, so it does not block creating
+ * one on the live host.
  */
 export function pickStoredSharedCalendar(
   rows: readonly SharedCalendarRow[],
   preferred: CalendarAccountLink | null
 ): PickedSharedCalendar | null {
+  const wantedProvider = preferred ? providerFromKey(preferred.providerConfigKey) : null;
   const usable: PickedSharedCalendar[] = [];
   for (const row of rows) {
     if (isDeadNangoWorkspaceTransport(row.transport)) continue;
+    if (row.is_active === false || row.needs_reauth === true) continue;
+    if (wantedProvider && providerFromKey(row.provider_config_key) !== wantedProvider) continue;
     const calendarId = sharedCalendarIdFromMetadata(row.metadata);
     if (!calendarId) continue;
     usable.push({ ...row, calendarId });
@@ -77,8 +86,7 @@ export function pickStoredSharedCalendar(
     const onPreferred = usable.find((row) => sameCalendarAccount(rowToLink(row), preferred));
     if (onPreferred) return onPreferred;
   }
-  const active = usable.find((row) => row.is_active !== false);
-  return active ?? usable[0];
+  return usable[0];
 }
 
 function rowToLink(row: SharedCalendarRow): CalendarAccountLink {
