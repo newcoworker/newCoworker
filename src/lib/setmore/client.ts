@@ -286,6 +286,16 @@ function daysInWindow(start: Date, end: Date, timeZone: string): string[] {
     }
     cursor += SLOT_STEP_MS;
   }
+  // The 12-hour step can stop before a window that only spills a few hours
+  // into the next local day. Ask for that last day too. The end is exclusive,
+  // so the instant that still belongs to the window is one millisecond earlier.
+  if (last > start.getTime() && dates.length < MAX_SLOT_DAYS) {
+    const key = formatDay(last - 1, timeZone);
+    if (!seen.has(key)) {
+      seen.add(key);
+      dates.push(key);
+    }
+  }
   return dates;
 }
 

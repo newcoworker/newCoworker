@@ -249,6 +249,26 @@ describe("Setmore resource calls", () => {
     expect(posted.selected_date).toBe("2026-06-02");
 
     clearSetmoreTokenCache();
+    const beforeTail = fetchImpl.mock.calls.filter((call) => !String(call[0]).includes("oauth2")).length;
+    await searchSetmoreSlots(
+      CONN,
+      {
+        staffKey: "st",
+        serviceKey: "svc",
+        windowStart: new Date("2026-06-02T14:00:00.000Z"),
+        windowEnd: new Date("2026-06-02T16:00:00.000Z"),
+        timeZone: "Asia/Tokyo",
+        durationMinutes: 30
+      },
+      fetchImpl
+    );
+    const tailDays = fetchImpl.mock.calls
+      .filter((call) => !String(call[0]).includes("oauth2"))
+      .slice(beforeTail)
+      .map((call) => JSON.parse(String((call[1] as RequestInit).body)).selected_date as string);
+    expect(tailDays).toEqual(["2026-06-02", "2026-06-03"]);
+
+    clearSetmoreTokenCache();
     const none = await searchSetmoreSlots(
       CONN,
       {

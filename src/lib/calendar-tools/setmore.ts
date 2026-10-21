@@ -181,11 +181,11 @@ export async function rescheduleSetmoreAppointmentForBusiness(
   const conn = await getActiveSetmoreConnection(businessId);
   if (!conn) return { ok: false, detail: "calendar_not_connected" };
   try {
+    // Time only. Sending the owner's current defaults would move a visit that
+    // was booked with a different service or staff member onto those defaults.
     await rescheduleSetmoreAppointment(conn, appointmentId, {
       startIso: new Date(newStartIso).toISOString(),
-      endIso: new Date(newEndIso).toISOString(),
-      staffKey: conn.default_staff_key,
-      serviceKey: conn.default_service_key
+      endIso: new Date(newEndIso).toISOString()
     });
     return {
       ok: true,

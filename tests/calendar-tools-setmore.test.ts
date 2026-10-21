@@ -237,11 +237,10 @@ describe("book, move, and cancel", () => {
     });
     const moved = await rescheduleSetmoreAppointmentForBusiness(BIZ, "appt-1", BOOK.startIso, BOOK.endIso);
     expect(moved).toMatchObject({ ok: true, data: { eventId: "appt-1", provider: "setmore", rescheduled: true } });
-    expect(rescheduleSetmoreAppointment).toHaveBeenCalledWith(
-      expect.anything(),
-      "appt-1",
-      expect.objectContaining({ staffKey: "st", serviceKey: "svc" })
-    );
+    expect(rescheduleSetmoreAppointment).toHaveBeenCalledWith(expect.anything(), "appt-1", {
+      startIso: new Date(BOOK.startIso).toISOString(),
+      endIso: new Date(BOOK.endIso).toISOString()
+    });
     vi.mocked(rescheduleSetmoreAppointment).mockRejectedValueOnce(new SetmoreApiError("disabled", "off"));
     expect(await rescheduleSetmoreAppointmentForBusiness(BIZ, "appt-1", BOOK.startIso, BOOK.endIso)).toEqual({
       ok: false,
