@@ -248,6 +248,7 @@ describe("booking write account columns", () => {
       async () => {}
     );
     expect(failed).toEqual([booking, owner]);
+    if (!failed) throw new Error("copy sync unread");
 
     await parkFailedCopyRows(businessId, "primary-evt", failed, async () => {});
     const { data: parked, error: parkError } = await db

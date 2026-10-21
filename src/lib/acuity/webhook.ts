@@ -367,19 +367,24 @@ export async function processAcuityAppointmentEvent(
       const kept = await writtenCalendarsAfterProviderChange(businessId, appt.id, {
         kind: "cancel"
       });
-      if (unresolvedCopies(kept).length > 0) {
+      if (kept === null) {
+        logger.warn("acuity webhook: copy ledger unread, leaving the claim", {
+          businessId,
+          appointmentId: appt.id
+        });
+      } else if (unresolvedCopies(kept).length > 0) {
         await parkFailedCopyRows(businessId, appt.id, kept);
+        result.ledgerSynced = true;
       } else {
         await deleteClaims(businessId, appt.id);
+        result.ledgerSynced = true;
       }
-      result.ledgerSynced = true;
     } else {
       const attendeeKey = bookingAttendeeKey(
         appt.customerPhone,
         appt.customerEmail,
         appt.customerName
       );
-      let kept: Awaited<ReturnType<typeof writtenCalendarsAfterProviderChange>> = [];
       if (!created) {
         // A move vacates exactly the old slot(s); capture them first.
         //
@@ -393,24 +398,41 @@ export async function processAcuityAppointmentEvent(
         vacatedStarts = (await claimStarts(businessId, appt.id)).filter(
           (startIso) => Date.parse(startIso) !== currentMs
         );
-        kept = await writtenCalendarsAfterProviderChange(
+        const kept = await writtenCalendarsAfterProviderChange(
           businessId,
           appt.id,
           vacatedStarts.length > 0
             ? { kind: "move", startIso: appt.startIso, endIso: appt.endIso }
             : { kind: "keep" }
         );
-        await deleteClaims(businessId, appt.id);
+        if (kept === null) {
+          logger.warn("acuity webhook: copy ledger unread, leaving the claim", {
+            businessId,
+            appointmentId: appt.id
+          });
+        } else {
+          await deleteClaims(businessId, appt.id);
+          await recordClaimPreservingCalendars(
+            recordClaim,
+            businessId,
+            attendeeKey,
+            appt.startIso,
+            appt.id,
+            kept
+          );
+          result.ledgerSynced = true;
+        }
+      } else {
+        await recordClaimPreservingCalendars(
+          recordClaim,
+          businessId,
+          attendeeKey,
+          appt.startIso,
+          appt.id,
+          []
+        );
+        result.ledgerSynced = true;
       }
-      await recordClaimPreservingCalendars(
-        recordClaim,
-        businessId,
-        attendeeKey,
-        appt.startIso,
-        appt.id,
-        kept
-      );
-      result.ledgerSynced = true;
     }
   } catch (err) {
     logger.warn("acuity webhook: booking ledger sync failed", {

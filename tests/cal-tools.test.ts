@@ -332,6 +332,32 @@ describe("Cal.com webhook processor", () => {
     ]);
   });
 
+  it("still accepts the delivery when copy sync throws", async () => {
+    vi.mocked(syncWrittenCalendarsForEvent).mockRejectedValueOnce(new Error("copy down"));
+    const cancelled = JSON.stringify({
+      triggerEvent: "BOOKING_CANCELLED",
+      payload: { uid: "bk_throw", attendees: [{ email: "a@b.co" }] }
+    });
+    const sig = createHmac("sha256", "secret").update(cancelled).digest("hex");
+    await expect(processCalWebhook(BIZ, cancelled, sig, "secret")).resolves.toEqual({ ok: true });
+    expect(logger.warn).toHaveBeenCalledWith(
+      "cal webhook: copy sync failed",
+      expect.objectContaining({ bookingUid: "bk_throw", error: "copy down" })
+    );
+
+    vi.mocked(syncWrittenCalendarsForEvent).mockRejectedValueOnce("copy string");
+    const again = JSON.stringify({
+      triggerEvent: "BOOKING_CANCELLED",
+      payload: { uid: "bk_throw_2", attendees: [{ email: "a@b.co" }] }
+    });
+    const againSig = createHmac("sha256", "secret").update(again).digest("hex");
+    await expect(processCalWebhook(BIZ, again, againSig, "secret")).resolves.toEqual({ ok: true });
+    expect(logger.warn).toHaveBeenCalledWith(
+      "cal webhook: copy sync failed",
+      expect.objectContaining({ error: "copy string" })
+    );
+  });
+
   it("moves copies when a reschedule names both ends, and leaves them when the end is missing", async () => {
     const moved = JSON.stringify({
       triggerEvent: "BOOKING_RESCHEDULED",

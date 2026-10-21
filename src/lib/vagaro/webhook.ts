@@ -387,12 +387,18 @@ export async function processVagaroAppointmentEvent(
       const kept = await writtenCalendarsAfterProviderChange(businessId, appointmentId, {
         kind: "cancel"
       });
-      if (unresolvedCopies(kept).length > 0) {
+      if (kept === null) {
+        logger.warn("vagaro webhook: copy ledger unread, leaving the claim", {
+          businessId,
+          appointmentId
+        });
+      } else if (unresolvedCopies(kept).length > 0) {
         await parkFailedCopyRows(businessId, appointmentId, kept);
+        result.ledgerSynced = true;
       } else {
         await deleteClaims(businessId, appointmentId);
+        result.ledgerSynced = true;
       }
-      result.ledgerSynced = true;
     } else if (appt && (action === "created" || action === "updated")) {
       const customer = extractVagaroCustomer(event.payload);
       const attendeeKey = bookingAttendeeKey(
@@ -416,19 +422,27 @@ export async function processVagaroAppointmentEvent(
             ? { kind: "move", startIso: appt.startIso, endIso: appt.endIso }
             : { kind: "keep" }
         );
-        await deleteClaims(businessId, appointmentId);
-        await recordClaimPreservingCalendars(
-          recordClaim,
-          businessId,
-          attendeeKey,
-          appt.startIso,
-          appointmentId,
-          kept
-        );
+        if (kept === null) {
+          logger.warn("vagaro webhook: copy ledger unread, leaving the claim", {
+            businessId,
+            appointmentId
+          });
+        } else {
+          await deleteClaims(businessId, appointmentId);
+          await recordClaimPreservingCalendars(
+            recordClaim,
+            businessId,
+            attendeeKey,
+            appt.startIso,
+            appointmentId,
+            kept
+          );
+          result.ledgerSynced = true;
+        }
       } else {
         await recordClaim(businessId, attendeeKey, appt.startIso, appointmentId);
+        result.ledgerSynced = true;
       }
-      result.ledgerSynced = true;
     }
   } catch (err) {
     logger.warn("vagaro webhook: booking ledger sync failed", {

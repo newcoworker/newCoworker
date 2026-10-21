@@ -77,6 +77,7 @@ import {
   parkFailedCopyRows,
   writtenCalendarsAfterProviderChange
 } from "@/lib/calendar-tools/written-calendar-sync";
+import { logger } from "@/lib/logger";
 import { processWebhookFlowEvent } from "@/lib/ai-flows/webhook-events";
 import {
   createCustomerMemory,
@@ -270,6 +271,44 @@ describe("processAcuityAppointmentEvent", () => {
     expect((d as never as { deleteClaims: { mock: { calls: unknown[] } } }).deleteClaims.mock.calls)
       .toHaveLength(0);
     expect(result.ledgerSynced).toBe(true);
+  });
+
+  it("leaves the claim when the copy ledger cannot be read", async () => {
+    vi.mocked(writtenCalendarsAfterProviderChange).mockResolvedValueOnce(null);
+    const canceled = deps({ hydrate: vi.fn().mockResolvedValue(appt({ canceled: true })) });
+    const canceledResult = await processAcuityAppointmentEvent(
+      BIZ,
+      CONN,
+      { ...EVENT, action: "canceled" },
+      canceled
+    );
+    expect(
+      (canceled as never as { deleteClaims: { mock: { calls: unknown[] } } }).deleteClaims.mock.calls
+    ).toHaveLength(0);
+    expect(canceledResult.ledgerSynced).toBe(false);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "acuity webhook: copy ledger unread, leaving the claim",
+      { businessId: BIZ, appointmentId: "500" }
+    );
+
+    vi.mocked(writtenCalendarsAfterProviderChange).mockResolvedValueOnce(null);
+    const moved = deps({
+      hydrate: vi.fn().mockResolvedValue(appt({ startIso: "2026-08-06T19:00:00.000Z" })),
+      claimStarts: vi.fn().mockResolvedValue(["2026-08-05T17:00:00.000Z"])
+    });
+    const movedResult = await processAcuityAppointmentEvent(
+      BIZ,
+      CONN,
+      { ...EVENT, action: "rescheduled" },
+      moved
+    );
+    expect(
+      (moved as never as { deleteClaims: { mock: { calls: unknown[] } } }).deleteClaims.mock.calls
+    ).toHaveLength(0);
+    expect(
+      (moved as never as { recordClaim: { mock: { calls: unknown[] } } }).recordClaim.mock.calls
+    ).toHaveLength(0);
+    expect(movedResult.ledgerSynced).toBe(false);
   });
 
   it("fires booking goals only for a NEW standing appointment", async () => {

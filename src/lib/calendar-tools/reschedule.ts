@@ -504,7 +504,7 @@ async function syncCopies(
   businessId: string,
   eventId: string,
   change: WrittenCalendarChange
-): Promise<WrittenCalendarRecord[]> {
+): Promise<WrittenCalendarRecord[] | null> {
   try {
     return await syncWrittenCalendarsForEvent(businessId, eventId, change);
   } catch (err) {
@@ -513,20 +513,29 @@ async function syncCopies(
       eventId,
       error: err instanceof Error ? err.message : String(err)
     });
-    return [];
+    return null;
   }
 }
 
 /**
  * Drop the claim when every copy is gone. A copy that failed to delete
- * stays on a parked row instead, so the delete cannot orphan it.
+ * stays on a parked row instead, so the delete cannot orphan it. A null
+ * list means the ledger could not be read, which is not "no copies": the
+ * claim stays so the next attempt can still find them.
  */
 async function dropClaimOrParkCopies(
   businessId: string,
   eventId: string,
-  kept: readonly WrittenCalendarRecord[],
+  kept: readonly WrittenCalendarRecord[] | null,
   drop: () => Promise<void>
 ): Promise<void> {
+  if (kept === null) {
+    logger.warn("written calendar copy: ledger unread, leaving the claim", {
+      businessId,
+      eventId
+    });
+    return;
+  }
   if (unresolvedCopies(kept).length > 0) {
     await parkFailedCopyRows(businessId, eventId, kept);
     return;
@@ -733,6 +742,11 @@ export async function rescheduleCalendarAppointment(
         located.claimId,
         startInstant.toISOString()
       );
+    } else if (keptCalendars === null) {
+      logger.warn("written calendar copy: ledger unread, leaving the claim", {
+        businessId,
+        eventId: located.eventId
+      });
     } else {
       await deleteBookingClaimsByEvent(businessId, located.eventId);
       await recordClaimPreservingCalendars(

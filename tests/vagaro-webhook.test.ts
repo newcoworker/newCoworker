@@ -658,6 +658,35 @@ describe("processVagaroAppointmentEvent", () => {
     expect(result.ledgerSynced).toBe(true);
   });
 
+  it("deleted and updated: an unread ledger leaves the claim", async () => {
+    vi.mocked(writtenCalendarsAfterProviderChange).mockResolvedValueOnce(null);
+    const deleted = deps();
+    const deletedResult = await processVagaroAppointmentEvent(
+      BIZ,
+      apptEvent({ action: "deleted" }),
+      deleted
+    );
+    expect(deleted.deleteClaims).not.toHaveBeenCalled();
+    expect(deletedResult.ledgerSynced).toBe(false);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "vagaro webhook: copy ledger unread, leaving the claim",
+      { businessId: BIZ, appointmentId: "appt-1" }
+    );
+
+    vi.mocked(writtenCalendarsAfterProviderChange).mockResolvedValueOnce(null);
+    const updated = deps({
+      claimStarts: vi.fn().mockResolvedValue(["2026-07-21T13:00:00.000Z"])
+    });
+    const updatedResult = await processVagaroAppointmentEvent(
+      BIZ,
+      apptEvent({ action: "updated" }),
+      updated
+    );
+    expect(updated.deleteClaims).not.toHaveBeenCalled();
+    expect(updated.recordClaim).not.toHaveBeenCalled();
+    expect(updatedResult.ledgerSynced).toBe(false);
+  });
+
   it("deleted: keeps the payload's own modification timestamp when present", async () => {
     const d = deps();
     await processVagaroAppointmentEvent(

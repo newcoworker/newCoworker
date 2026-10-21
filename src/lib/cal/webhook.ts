@@ -61,24 +61,35 @@ function calWebhookAccepted(payload: CalWebhookPayload): boolean {
 
 /** Move or delete copies when Cal.com changes a booking we also wrote. */
 async function syncCalBookingCopies(businessId: string, payload: CalWebhookPayload): Promise<void> {
-  if (!payload.bookingUid) return;
-  if (payload.triggerEvent === "BOOKING_CANCELLED") {
-    await syncWrittenCalendarsForEvent(businessId, payload.bookingUid, { kind: "cancel" });
-    return;
-  }
-  if (payload.triggerEvent !== "BOOKING_RESCHEDULED") return;
-  if (payload.startTime && payload.endTime) {
-    await syncWrittenCalendarsForEvent(businessId, payload.bookingUid, {
-      kind: "reschedule",
-      startIso: payload.startTime,
-      endIso: payload.endTime
+  try {
+    if (!payload.bookingUid) return;
+    if (payload.triggerEvent === "BOOKING_CANCELLED") {
+      await syncWrittenCalendarsForEvent(businessId, payload.bookingUid, { kind: "cancel" });
+      return;
+    }
+    if (payload.triggerEvent !== "BOOKING_RESCHEDULED") return;
+    if (payload.startTime && payload.endTime) {
+      await syncWrittenCalendarsForEvent(businessId, payload.bookingUid, {
+        kind: "reschedule",
+        startIso: payload.startTime,
+        endIso: payload.endTime
+      });
+      return;
+    }
+    logger.warn("cal webhook: reschedule has no window, copies stay", {
+      businessId,
+      bookingUid: payload.bookingUid
     });
-    return;
+  } catch (err) {
+    // A recognized delivery must still answer success. A throw here would
+    // fail the HTTP response, and repeated failures make Cal.com disable
+    // the subscription.
+    logger.warn("cal webhook: copy sync failed", {
+      businessId,
+      bookingUid: payload.bookingUid,
+      error: err instanceof Error ? err.message : String(err)
+    });
   }
-  logger.warn("cal webhook: reschedule has no window, copies stay", {
-    businessId,
-    bookingUid: payload.bookingUid
-  });
 }
 
 export async function processCalWebhook(

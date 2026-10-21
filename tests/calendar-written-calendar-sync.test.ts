@@ -403,21 +403,21 @@ describe("syncWrittenCalendarsForEvent", () => {
     expect(createSupabaseServiceClient).not.toHaveBeenCalled();
 
     scriptClient([{ data: null, error: { message: "nope" } }]);
-    expect(await syncWrittenCalendarsForEvent(BIZ, "evt-1", RESCHEDULE, sleep)).toEqual([]);
+    expect(await syncWrittenCalendarsForEvent(BIZ, "evt-1", RESCHEDULE, sleep)).toBeNull();
     expect(logger.warn).toHaveBeenCalledWith(
       "written calendar copy: ledger read failed",
       expect.objectContaining({ error: "nope" })
     );
 
     vi.mocked(createSupabaseServiceClient).mockRejectedValueOnce(new Error("no env"));
-    expect(await syncWrittenCalendarsForEvent(BIZ, "evt-1", RESCHEDULE, sleep)).toEqual([]);
+    expect(await syncWrittenCalendarsForEvent(BIZ, "evt-1", RESCHEDULE, sleep)).toBeNull();
     expect(logger.warn).toHaveBeenCalledWith(
       "written calendar copy: ledger read threw",
       expect.objectContaining({ error: "no env" })
     );
 
     vi.mocked(createSupabaseServiceClient).mockRejectedValueOnce("raw read");
-    expect(await syncWrittenCalendarsForEvent(BIZ, "evt-1", RESCHEDULE, sleep)).toEqual([]);
+    expect(await syncWrittenCalendarsForEvent(BIZ, "evt-1", RESCHEDULE, sleep)).toBeNull();
     expect(logger.warn).toHaveBeenCalledWith(
       "written calendar copy: ledger read threw",
       expect.objectContaining({ error: "raw read" })
@@ -579,11 +579,11 @@ describe("writtenCalendarsAfterProviderChange", () => {
     );
   });
 
-  it("returns nothing when the read of an unchanged appointment fails", async () => {
+  it("returns null when the read of an unchanged appointment fails", async () => {
     scriptClient([{ data: null, error: { message: "down" } }]);
     expect(
       await writtenCalendarsAfterProviderChange(BIZ, "evt-1", { kind: "keep" }, sleep)
-    ).toEqual([]);
+    ).toBeNull();
   });
 });
 

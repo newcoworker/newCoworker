@@ -402,19 +402,22 @@ export async function parkFailedCopyRows(
 /**
  * Move or delete every copy listed for this provider event, and rewrite
  * written_calendars on each matching ledger row. Returns the records that
- * should be stored if the caller replaces the row. Empty when the event id
- * is blank or the ledger cannot be read.
+ * should be stored if the caller replaces the row.
+ *
+ * Null means the ledger could not be read. That is not an empty list: an
+ * empty list is a successful read with nothing left to store, and callers
+ * replace the row. A null must leave the existing row alone.
  */
 export async function syncWrittenCalendarsForEvent(
   businessId: string,
   eventId: string,
   change: WrittenCalendarChange,
   sleep: Sleep = defaultSleep
-): Promise<WrittenCalendarRecord[]> {
+): Promise<WrittenCalendarRecord[] | null> {
   const id = eventId.trim();
   if (!id) return [];
   const rows = await loadRows(businessId, id);
-  if (!rows) return [];
+  if (!rows) return null;
   const kept: WrittenCalendarRecord[] = [];
   for (const row of rows) {
     const raw = row.written_calendars;
@@ -434,14 +437,15 @@ export async function syncWrittenCalendarsForEvent(
  * Cancel deletes the copies. A move updates their times when the new end is
  * known. A change that does not move the appointment, or a move with no end,
  * leaves the copies where they are and returns the current list so a
- * delete-and-rerecord of the ledger row does not drop it.
+ * delete-and-rerecord of the ledger row does not drop it. Null means the
+ * ledger could not be read, and the caller must not replace the row.
  */
 export async function writtenCalendarsAfterProviderChange(
   businessId: string,
   eventId: string,
   change: ProviderCalendarChange,
   sleep?: Sleep
-): Promise<WrittenCalendarRecord[]> {
+): Promise<WrittenCalendarRecord[] | null> {
   const id = eventId.trim();
   if (!id) return [];
   if (change.kind === "cancel") {
@@ -462,7 +466,7 @@ export async function writtenCalendarsAfterProviderChange(
     });
   }
   const rows = await loadRows(businessId, id);
-  if (!rows) return [];
+  if (!rows) return null;
   return mergeWrittenCalendars(
     rows.flatMap((row) =>
       Array.isArray(row.written_calendars) ? row.written_calendars : []

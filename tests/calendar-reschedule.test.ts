@@ -1905,6 +1905,39 @@ describe("written calendar copies follow the primary change", () => {
     expect(parkFailedCopyRows).toHaveBeenCalledTimes(1);
   });
 
+  it("leaves the claim in place when the copy ledger cannot be read", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(CALDAV_CONN);
+    vi.mocked(findUpcomingBookingClaim).mockResolvedValue(CLAIM);
+    const canceled = { ok: true, data: { eventId: "evt-1", provider: "caldav", canceled: true } };
+    vi.mocked(cancelCaldavAppointment).mockResolvedValue(canceled as never);
+    vi.mocked(syncWrittenCalendarsForEvent).mockResolvedValueOnce(null);
+
+    expect(await cancelCalendarAppointment(BIZ, CANCEL_ARGS)).toBe(canceled);
+    expect(deleteBookingClaim).not.toHaveBeenCalled();
+    expect(parkFailedCopyRows).not.toHaveBeenCalled();
+    expect(logger.warn).toHaveBeenCalledWith(
+      "written calendar copy: ledger unread, leaving the claim",
+      { businessId: BIZ, eventId: "evt-1" }
+    );
+
+    vi.mocked(findUpcomingBookingClaim).mockResolvedValue(null);
+    vi.mocked(syncWrittenCalendarsForEvent).mockResolvedValueOnce(null);
+    vi.mocked(workspaceProxyForBusiness).mockReset();
+    vi.mocked(workspaceProxyForBusiness)
+      .mockResolvedValueOnce({
+        data: { value: [{ id: "evt-search", bodyPreview: `Phone: ${PHONE}` }] }
+      } as never)
+      .mockResolvedValueOnce({ data: {} } as never);
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(MS_CONN);
+    expect((await rescheduleCalendarAppointment(BIZ, RESCHEDULE_ARGS)).ok).toBe(true);
+    expect(deleteBookingClaimsByEvent).not.toHaveBeenCalled();
+    expect(recordExternalBookingClaim).not.toHaveBeenCalled();
+    expect(logger.warn).toHaveBeenCalledWith(
+      "written calendar copy: ledger unread, leaving the claim",
+      { businessId: BIZ, eventId: "evt-search" }
+    );
+  });
+
   it("deletes copies on a searched Google cancel before the ledger row goes", async () => {
     vi.mocked(resolveCalendarConnection).mockResolvedValue(GOOGLE_CONN);
     vi.mocked(workspaceProxyForBusiness)
