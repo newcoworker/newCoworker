@@ -29,12 +29,15 @@ async function reserve(db: SupabaseClient, businessId: string, periodStart: stri
     p_business_id: businessId,
     p_call_control_id: callControlId,
     p_tier: "standard",
-    p_max_concurrent: 3,
+    // The suite holds several in-flight legs at once (a finished one, a live
+    // one, and an aged grant). 3 is the old probe cap and refuses the fourth.
+    p_max_concurrent: 10,
     p_stripe_period_start: periodStart,
     p_tier_cap_seconds: TIER_CAP_SECONDS
   });
   if (error) throw new Error(`reserve ${label}: ${error.message}`);
-  expect((data as { ok: boolean }).ok).toBe(true);
+  const row = data as { ok?: boolean; reason?: string } | null;
+  if (!row?.ok) throw new Error(`reserve ${label}: ${row?.reason ?? "not ok"}`);
   return callControlId;
 }
 
