@@ -578,6 +578,20 @@ describe("pollCalendarTriggers", () => {
     );
   });
 
+  it("does not poll Setmore, because the coworker tools already created the booking", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValueOnce({
+      provider: "setmore",
+      providerConfigKey: "setmore",
+      connectionId: "cx-setmore"
+    } as never);
+    const res = await pollCalendarTriggers(dbWith([flowRow("f1", createdTrigger())]));
+    expect(res).toEqual({ flows: 1, businesses: 1, events: 0, enqueued: 0 });
+    expect(workspaceProxyForBusiness).not.toHaveBeenCalled();
+    expect(recordSystemLog).not.toHaveBeenCalledWith(
+      expect.objectContaining({ event: "ai_flow_calendar_poll_failed" })
+    );
+  });
+
   it("does not poll Cal.com, because bookings arrive on the webhook", async () => {
     vi.mocked(resolveCalendarConnection).mockResolvedValueOnce({
       provider: "cal",

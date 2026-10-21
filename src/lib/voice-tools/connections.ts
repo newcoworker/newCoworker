@@ -3,6 +3,7 @@ import { isDeadNangoWorkspaceTransport } from "@/lib/workspace/dead-nango";
 import { getActiveVagaroConnectionId } from "@/lib/db/vagaro-connections";
 import { getActiveAcuityConnectionId } from "@/lib/db/acuity-connections";
 import { getActiveCalConnectionId } from "@/lib/db/cal-connections";
+import { getActiveSetmoreConnectionId } from "@/lib/db/setmore-connections";
 import {
   getActiveCalendlyConnectionId,
   listActiveCalendlyConnections
@@ -55,7 +56,7 @@ export const EMAIL_PROVIDER_CONFIG_KEYS = ["google-mail", "gmail", "google", "ou
 const EMAIL_KEYS = EMAIL_PROVIDER_CONFIG_KEYS;
 
 export type ResolvedVoiceConnection = {
-  provider: "google" | "microsoft" | "calendly" | "vagaro" | "acuity" | "cal" | "caldav";
+  provider: "google" | "microsoft" | "calendly" | "vagaro" | "acuity" | "cal" | "setmore" | "caldav";
   providerConfigKey: string;
   connectionId: string;
 };
@@ -202,6 +203,18 @@ export async function resolveCalendarConnection(
   const calId = await getActiveCalConnectionId(businessId);
   if (calId) {
     return { provider: "cal", providerConfigKey: "cal", connectionId: calId };
+  }
+
+  // Setmore Pro is a deliberate book, so it beats an incidental Google or
+  // Outlook calendar. It sits behind Vagaro, Acuity, and Cal.com so those
+  // tenants do not silently switch. The probe returns null before any
+  // database call while SETMORE_PRO_ENABLED is off, and this check repeats
+  // the flag so a mocked id cannot switch a tenant while the feature is dormant.
+  if (process.env.SETMORE_PRO_ENABLED === "true") {
+    const setmoreId = await getActiveSetmoreConnectionId(businessId);
+    if (setmoreId) {
+      return { provider: "setmore", providerConfigKey: "setmore", connectionId: setmoreId };
+    }
   }
 
   const rows = await listWorkspaceOAuthConnections(businessId);

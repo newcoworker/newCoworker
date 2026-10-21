@@ -82,6 +82,8 @@ export const SMS_GROUNDED_ACTIONS_LINE =
   "send the texter that link and ask them to complete the booking " +
   "there; never describe it as confirmed. detail setmore_link_only means the same: " +
   "text bookingLink and do not offer times as if they were held. " +
+  "When the result has provider setmore and an eventId, the appointment IS booked in Setmore. " +
+  "A saved booking page with no eventId is still only a link. " +
   "send_email sends a plain text email; it is NOT a calendar invite, so " +
   "never call it one. A real calendar invite only goes out when the " +
   "booking succeeded WITH the texter's email address on it. If they " +

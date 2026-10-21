@@ -3,9 +3,9 @@
 /**
  * Setmore card for /dashboard/integrations.
  *
- * Free tier only: a booking-page URL the coworker texts, a Zapier webhook
- * for busy time, and an iCal feed. Pro (real bookings through Setmore's API)
- * stays off until Setmore approves access. There is no sandbox.
+ * Free tier: a booking-page URL the coworker texts, a Zapier webhook for
+ * busy time, and an iCal feed. Pro (real bookings) renders only when the
+ * server says the platform flag is on. There is no sandbox.
  */
 import { useEffect, useState } from "react";
 import { useTranslations } from "next-intl";
@@ -32,6 +32,13 @@ const inputClass =
   "w-full rounded-md bg-ink-black/40 border border-parchment/15 px-3 py-2 text-sm " +
   "text-parchment placeholder:text-parchment/30 focus:outline-none focus:border-signal-teal/60";
 
+type ProConnection = {
+  has_refresh_token: boolean;
+  default_service_key: string | null;
+  default_staff_key: string | null;
+  is_active: boolean;
+};
+
 function isActive(row: SetmoreSettings | null): boolean {
   if (!row) return false;
   if ((row.booking_page_url ?? "").trim().length > 0) return true;
@@ -39,7 +46,13 @@ function isActive(row: SetmoreSettings | null): boolean {
   return Boolean(row.last_webhook_at);
 }
 
-export function SetmoreIntegrationCard({ businessId }: { businessId: string }) {
+export function SetmoreIntegrationCard({
+  businessId,
+  proEnabled = false
+}: {
+  businessId: string;
+  proEnabled?: boolean;
+}) {
   const t = useTranslations("dashboard.integrationsSetmore");
   const [settings, setSettings] = useState<SetmoreSettings | null>(null);
   const [bookingPageUrl, setBookingPageUrl] = useState("");
@@ -51,6 +64,11 @@ export function SetmoreIntegrationCard({ businessId }: { businessId: string }) {
   const [banner, setBanner] = useState<string | null>(null);
   const [bannerTone, setBannerTone] = useState<"ok" | "warn">("warn");
   const [copied, setCopied] = useState<"url" | "secret" | null>(null);
+  const [proConnection, setProConnection] = useState<ProConnection | null>(null);
+  const [refreshToken, setRefreshToken] = useState("");
+  const [serviceKey, setServiceKey] = useState("");
+  const [staffKey, setStaffKey] = useState("");
+  const [proSaving, setProSaving] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -82,6 +100,27 @@ export function SetmoreIntegrationCard({ businessId }: { businessId: string }) {
     };
   }, [businessId, t]);
 
+  useEffect(() => {
+    if (!proEnabled) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await fetch(`/api/integrations/setmore/connection?businessId=${businessId}`);
+        const json = (await res.json()) as { data?: { connection?: ProConnection | null } };
+        if (cancelled || !res.ok) return;
+        const connection = json.data?.connection ?? null;
+        setProConnection(connection);
+        setServiceKey(connection?.default_service_key ?? "");
+        setStaffKey(connection?.default_staff_key ?? "");
+      } catch {
+        if (!cancelled) setProConnection(null);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [businessId, proEnabled]);
+
   const webhookUrl =
     settings && typeof window !== "undefined"
       ? `${window.location.origin}/api/webhooks/setmore?business=${settings.business_id}&token=${settings.webhook_secret}`
@@ -102,6 +141,66 @@ export function SetmoreIntegrationCard({ businessId }: { businessId: string }) {
     if (feed.kind === "not_modified") return t("feedNotModified");
     if (feed.kind === "error") return t("feedError", { detail: feed.detail ?? "" });
     return t("feedSkipped");
+  }
+
+  async function savePro() {
+    setProSaving(true);
+    setBanner(null);
+    try {
+      const res = await fetch("/api/integrations/setmore/connection", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          businessId,
+          refreshToken,
+          defaultServiceKey: serviceKey,
+          defaultStaffKey: staffKey
+        })
+      });
+      const json = (await res.json()) as { data?: { connection?: ProConnection | null } };
+      if (!res.ok || !json.data?.connection) {
+        setBanner(t("proSaveError"));
+        setBannerTone("warn");
+        return;
+      }
+      setProConnection(json.data.connection);
+      setRefreshToken("");
+      setBanner(t("proConnected"));
+      setBannerTone("ok");
+    } catch {
+      setBanner(t("proSaveError"));
+      setBannerTone("warn");
+    } finally {
+      setProSaving(false);
+    }
+  }
+
+  async function disconnectPro() {
+    setProSaving(true);
+    setBanner(null);
+    try {
+      const res = await fetch("/api/integrations/setmore/connection", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ businessId })
+      });
+      if (!res.ok) {
+        setBanner(t("proSaveError"));
+        setBannerTone("warn");
+        return;
+      }
+      setProConnection(null);
+      setRefreshToken("");
+      setServiceKey("");
+      setStaffKey("");
+      setBanner(t("proDisconnected"));
+      setBannerTone("ok");
+    } catch {
+      setBanner(t("proSaveError"));
+      setBannerTone("warn");
+    } finally {
+      setProSaving(false);
+    }
   }
 
   async function save() {
@@ -172,8 +271,16 @@ export function SetmoreIntegrationCard({ businessId }: { businessId: string }) {
           <h3 className="text-sm font-semibold text-parchment">{t("title")}</h3>
           <p className="text-xs text-parchment/50 mt-1">{t("intro")}</p>
         </div>
-        <Badge variant={isActive(settings) ? "success" : "neutral"}>
-          {isActive(settings) ? t("statusConnected") : t("statusNotConnected")}
+        <Badge
+          variant={
+            isActive(settings) || (proConnection?.is_active && proConnection.has_refresh_token)
+              ? "success"
+              : "neutral"
+          }
+        >
+          {isActive(settings) || (proConnection?.is_active && proConnection.has_refresh_token)
+            ? t("statusConnected")
+            : t("statusNotConnected")}
         </Badge>
       </div>
 
@@ -190,8 +297,58 @@ export function SetmoreIntegrationCard({ businessId }: { businessId: string }) {
           <span className="font-semibold text-parchment">{t("freeTitle")}</span> {t("freeBody")}
         </p>
         <p>
-          <span className="font-semibold text-parchment">{t("proTitle")}</span> {t("proBody")}
+          <span className="font-semibold text-parchment">{t("proTitle")}</span>{" "}
+          {proEnabled ? t("proFormIntro") : t("proBody")}
         </p>
+        {proEnabled ? (
+          <div className="space-y-3 rounded-md border border-parchment/10 p-3">
+            {proConnection?.is_active && proConnection.has_refresh_token ? (
+              <p className="text-xs text-claw-green">{t("proConnected")}</p>
+            ) : null}
+            <label className="block text-xs text-parchment/50" htmlFor="setmore-refresh-token">
+              {t("proRefreshLabel")}
+            </label>
+            <input
+              id="setmore-refresh-token"
+              className={inputClass}
+              type="password"
+              value={refreshToken}
+              placeholder={proConnection?.has_refresh_token ? t("proRefreshSaved") : t("proRefreshPlaceholder")}
+              onChange={(event) => setRefreshToken(event.target.value)}
+              autoComplete="off"
+            />
+            <label className="block text-xs text-parchment/50" htmlFor="setmore-service-key">
+              {t("proServiceLabel")}
+            </label>
+            <input
+              id="setmore-service-key"
+              className={inputClass}
+              value={serviceKey}
+              onChange={(event) => setServiceKey(event.target.value)}
+            />
+            <p className="text-xs text-parchment/50">{t("proServiceHint")}</p>
+            <label className="block text-xs text-parchment/50" htmlFor="setmore-staff-key">
+              {t("proStaffLabel")}
+            </label>
+            <input
+              id="setmore-staff-key"
+              className={inputClass}
+              value={staffKey}
+              onChange={(event) => setStaffKey(event.target.value)}
+            />
+            <p className="text-xs text-parchment/50">{t("proStaffHint")}</p>
+            <div className="flex gap-2">
+              <Button type="button" disabled={proSaving} onClick={() => void savePro()}>
+                {t("proConnect")}
+              </Button>
+              {proConnection ? (
+                <Button type="button" variant="secondary" disabled={proSaving} onClick={() => void disconnectPro()}>
+                  {t("proDisconnect")}
+                </Button>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
         <p>{t("dedicatedNote")}</p>
       </div>
 

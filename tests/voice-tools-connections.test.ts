@@ -12,6 +12,9 @@ vi.mock("@/lib/db/acuity-connections", () => ({
 vi.mock("@/lib/db/cal-connections", () => ({
   getActiveCalConnectionId: vi.fn()
 }));
+vi.mock("@/lib/db/setmore-connections", () => ({
+  getActiveSetmoreConnectionId: vi.fn()
+}));
 vi.mock("@/lib/db/calendly-connections", () => ({
   getActiveCalendlyConnectionId: vi.fn(),
   listActiveCalendlyConnections: vi.fn()
@@ -24,6 +27,7 @@ import { listWorkspaceOAuthConnections } from "@/lib/db/workspace-oauth-connecti
 import { getActiveVagaroConnectionId } from "@/lib/db/vagaro-connections";
 import { getActiveAcuityConnectionId } from "@/lib/db/acuity-connections";
 import { getActiveCalConnectionId } from "@/lib/db/cal-connections";
+import { getActiveSetmoreConnectionId } from "@/lib/db/setmore-connections";
 import {
   getActiveCalendlyConnectionId,
   listActiveCalendlyConnections
@@ -72,6 +76,8 @@ describe("resolveVoiceConnection", () => {
     vi.mocked(getActiveVagaroConnectionId).mockResolvedValue(null);
     vi.mocked(getActiveAcuityConnectionId).mockResolvedValue(null);
     vi.mocked(getActiveCalConnectionId).mockResolvedValue(null);
+    vi.mocked(getActiveSetmoreConnectionId).mockResolvedValue(null);
+    delete process.env.SETMORE_PRO_ENABLED;
     vi.mocked(getActiveCalendlyConnectionId).mockResolvedValue(null);
     vi.mocked(getActiveCaldavConnectionId).mockResolvedValue(null);
   });
@@ -241,6 +247,35 @@ describe("resolveVoiceConnection", () => {
     const acuityWins = await resolveCalendarConnection(businessId);
     expect(acuityWins?.provider).toBe("acuity");
     expect(getActiveCalConnectionId).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps Setmore dormant unless the flag is on, and then it beats Google but not Cal.com", async () => {
+    vi.mocked(getActiveSetmoreConnectionId).mockResolvedValue("setmore-row-1");
+    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([fakeRow("google-calendar")]);
+    const dormant = await resolveCalendarConnection(businessId);
+    expect(dormant?.provider).toBe("google");
+    expect(getActiveSetmoreConnectionId).not.toHaveBeenCalled();
+
+    process.env.SETMORE_PRO_ENABLED = "true";
+    const setmore = await resolveCalendarConnection(businessId);
+    expect(setmore).toEqual({
+      provider: "setmore",
+      providerConfigKey: "setmore",
+      connectionId: "setmore-row-1"
+    });
+    expect(listWorkspaceOAuthConnections).toHaveBeenCalledTimes(1);
+
+    vi.mocked(getActiveCalConnectionId).mockResolvedValue("cal-row-1");
+    const calWins = await resolveCalendarConnection(businessId);
+    expect(calWins?.provider).toBe("cal");
+    expect(getActiveSetmoreConnectionId).toHaveBeenCalledTimes(1);
+
+    vi.mocked(getActiveCalConnectionId).mockResolvedValue(null);
+    vi.mocked(getActiveSetmoreConnectionId).mockResolvedValue(null);
+    const google = await resolveCalendarConnection(businessId);
+    expect(google?.provider).toBe("google");
+    expect(getActiveSetmoreConnectionId).toHaveBeenCalledTimes(2);
+    delete process.env.SETMORE_PRO_ENABLED;
   });
 
   it("resolveCalendarConnection puts an active Acuity connection ahead of the workspace calendars", async () => {

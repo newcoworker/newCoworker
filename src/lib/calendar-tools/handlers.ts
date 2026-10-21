@@ -28,6 +28,7 @@ import {
 } from "@/lib/calendar-tools/busy-calendars";
 import { createCalendlyBookingLink, findCalendlySlots } from "@/lib/calendar-tools/calendly";
 import { bookVagaroAppointment, findVagaroSlots } from "@/lib/calendar-tools/vagaro";
+import { bookSetmoreAppointment, findSetmoreSlots } from "@/lib/calendar-tools/setmore";
 import { bookAcuityAppointment, findAcuitySlots } from "@/lib/calendar-tools/acuity";
 import { bookCalAppointment, findCalSlots } from "@/lib/calendar-tools/cal";
 import { bookCaldavAppointment, getCaldavBusyBlocks } from "@/lib/calendar-tools/caldav";
@@ -703,6 +704,18 @@ export async function findCalendarSlots(
       });
     }
 
+    if (conn?.provider === "setmore") {
+      const timezone = await resolveToolTimezone(businessId, args.timezone);
+      return findSetmoreSlots(businessId, {
+        windowStart,
+        windowEnd,
+        durationMinutes: args.durationMinutes,
+        purpose: args.purpose,
+        serviceId: args.serviceId,
+        timezone
+      });
+    }
+
     const setmoreLink = await readSetmoreLinkMode(businessId);
     if (setmoreLink) return setmoreLinkFindResult(setmoreLink.url);
 
@@ -1212,6 +1225,20 @@ async function bookOnProvider(
         });
       }
       return calResult;
+    }
+
+    if (conn?.provider === "setmore") {
+      const setmoreResult = await bookSetmoreAppointment(businessId, args, fallbackPhone);
+      const setmoreEventId = (setmoreResult.data as { eventId?: unknown } | undefined)?.eventId;
+      if (setmoreResult.ok && setmoreEventId) {
+        await fireGoalEvent(businessId, bookedLeadIdentity(args, fallbackPhone), {
+          kind: "appointment_booked"
+        });
+        await fireLifecycleStage(businessId, args.attendeePhone ?? fallbackPhone, "booked", {
+          dedupeSuffix: String(setmoreEventId)
+        });
+      }
+      return setmoreResult;
     }
 
     const setmoreLink = await readSetmoreLinkMode(businessId);

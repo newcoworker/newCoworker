@@ -307,6 +307,49 @@ describe("bookingPrecheckForRun gating", () => {
     );
   });
 
+  it("treats a Setmore connection as a calendar search, not an unsupported provider", async () => {
+    const setmore = {
+      provider: "setmore" as const,
+      providerConfigKey: "setmore",
+      connectionId: "s1"
+    };
+    const miss = await bookingPrecheckForRun(
+      BIZ,
+      RUN,
+      deps({ resolveConnection: vi.fn().mockResolvedValue(setmore) }),
+      stdDb()
+    );
+    expect(miss).toMatchObject({ reason: "no_booking_found", booked: false });
+
+    const searchReadCalendars = vi.fn(async () => ({
+      events: [
+        {
+          id: "g-1",
+          title: "Already",
+          start: "2026-10-16T17:00:00.000Z",
+          end: "2026-10-16T17:30:00.000Z",
+          allDay: false,
+          attendees: [],
+          calendar: { provider: "google" as const, label: "Google", ref: "workspace:g" }
+        }
+      ],
+      incomplete: false,
+      unreadable: false
+    }));
+    const hit = await bookingPrecheckForRun(
+      BIZ,
+      RUN,
+      deps({
+        resolveConnection: vi.fn().mockResolvedValue(setmore),
+        searchReadCalendars
+      }),
+      stdDb()
+    );
+    expect(hit).toMatchObject({ booked: true, reason: "booked" });
+    expect(vi.mocked(recordSystemLog).mock.calls.at(-1)?.[0].message).toContain("calendar");
+    expect(vi.mocked(recordSystemLog).mock.calls.at(-1)?.[0].message).not.toContain("Setmore");
+  });
+
   it("provider_unsupported when nothing is connected, and a Google miss is no_booking_found", async () => {
     expect(
       await bookingPrecheckForRun(

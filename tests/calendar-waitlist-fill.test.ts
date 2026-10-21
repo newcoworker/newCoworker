@@ -14,6 +14,7 @@ vi.mock("@/lib/calendar-tools/busy-source-read", () => ({
 vi.mock("@/lib/calendar-tools/vagaro", () => ({ findVagaroSlots: vi.fn() }));
 vi.mock("@/lib/calendar-tools/acuity", () => ({ findAcuitySlots: vi.fn() }));
 vi.mock("@/lib/calendar-tools/cal", () => ({ findCalSlots: vi.fn() }));
+vi.mock("@/lib/calendar-tools/setmore", () => ({ findSetmoreSlots: vi.fn() }));
 vi.mock("@/lib/db/booking-waitlist", async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   getWaitlistSettings: vi.fn(),
@@ -56,6 +57,7 @@ import { withSelectedBusySources } from "@/lib/calendar-tools/busy-source-read";
 import { findVagaroSlots } from "@/lib/calendar-tools/vagaro";
 import { findAcuitySlots } from "@/lib/calendar-tools/acuity";
 import { findCalSlots } from "@/lib/calendar-tools/cal";
+import { findSetmoreSlots } from "@/lib/calendar-tools/setmore";
 import {
   findLiveWaitlistEntriesForAttendee,
   getWaitlistSettings,
@@ -90,6 +92,7 @@ const CALDAV = { provider: "caldav", connectionId: "d", providerConfigKey: "dk" 
 const VAGARO = { provider: "vagaro", connectionId: "v", providerConfigKey: "vk" } as never;
 const ACUITY = { provider: "acuity", connectionId: "a", providerConfigKey: "acuity" } as never;
 const CAL = { provider: "cal", connectionId: "cal", providerConfigKey: "cal" } as never;
+const SETMORE = { provider: "setmore", connectionId: "s", providerConfigKey: "setmore" } as never;
 const CALENDLY = { provider: "calendly", connectionId: "y", providerConfigKey: "yk" } as never;
 
 const mockConn = vi.mocked(resolveCalendarConnection);
@@ -99,6 +102,7 @@ const mockSelected = vi.mocked(withSelectedBusySources);
 const mockVagaro = vi.mocked(findVagaroSlots);
 const mockAcuity = vi.mocked(findAcuitySlots);
 const mockCal = vi.mocked(findCalSlots);
+const mockSetmore = vi.mocked(findSetmoreSlots);
 const mockSettings = vi.mocked(getWaitlistSettings);
 const mockList = vi.mocked(listLiveWaitlistEntries);
 const mockExpired = vi.mocked(listExpiredWaitlistOffers);
@@ -289,6 +293,23 @@ describe("verifyFreedSlotOpen", () => {
     // A result carrying no data at all reads as no slots.
     mockVagaro.mockResolvedValue({ ok: false, detail: "vagaro_auth_failed" });
     expect(await verifyFreedSlotOpen(BIZ, VAGARO, SLOT_MS, END_MS)).toBe(false);
+  });
+
+  it("Setmore: confirms an exact slot from the connected account", async () => {
+    mockSetmore.mockResolvedValue({
+      ok: true,
+      data: { slots: [{ startIso: new Date(SLOT_MS).toISOString() }] }
+    } as never);
+    expect(await verifyFreedSlotOpen(BIZ, SETMORE, SLOT_MS, END_MS)).toBe(true);
+    expect(mockSetmore.mock.calls[0][1]).toMatchObject({ timezone: "America/Phoenix" });
+    expect(mockCal).not.toHaveBeenCalled();
+    expect(mockVagaro).not.toHaveBeenCalled();
+
+    mockSetmore.mockResolvedValue({
+      ok: true,
+      data: { slots: [{ startIso: new Date(SLOT_MS + 60_000).toISOString() }] }
+    } as never);
+    expect(await verifyFreedSlotOpen(BIZ, SETMORE, SLOT_MS, END_MS)).toBe(false);
   });
 
   it("Cal.com: confirms an exact slot from the Cal.com book", async () => {

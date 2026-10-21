@@ -31,6 +31,10 @@ import {
 } from "@/lib/calendar-tools/acuity";
 import { cancelCalAppointment, rescheduleCalAppointment } from "@/lib/calendar-tools/cal";
 import {
+  cancelSetmoreAppointmentForBusiness,
+  rescheduleSetmoreAppointmentForBusiness
+} from "@/lib/calendar-tools/setmore";
+import {
   cancelCaldavAppointment,
   rescheduleCaldavAppointment
 } from "@/lib/calendar-tools/caldav";
@@ -497,7 +501,10 @@ export async function rescheduleCalendarAppointment(
   try {
     const conn = await resolveCalendarConnection(businessId);
     const dedicated =
-      conn?.provider === "vagaro" || conn?.provider === "acuity" || conn?.provider === "cal";
+      conn?.provider === "vagaro" ||
+      conn?.provider === "acuity" ||
+      conn?.provider === "cal" ||
+      conn?.provider === "setmore";
     if (!dedicated) {
       const setmoreLink = await readSetmoreLinkMode(businessId);
       if (setmoreLink) return setmoreLinkChangeResult(setmoreLink.url, "move");
@@ -521,6 +528,7 @@ export async function rescheduleCalendarAppointment(
       conn.provider === "vagaro" ||
       conn.provider === "acuity" ||
       conn.provider === "cal" ||
+      conn.provider === "setmore" ||
       conn.provider === "caldav"
     ) {
       const claim = await findLedgerOnlyClaim(businessId, attendeeKey, phone);
@@ -545,6 +553,14 @@ export async function rescheduleCalendarAppointment(
           break;
         case "cal":
           moved = await rescheduleCalAppointment(businessId, claim.eventId, args.newStartIso);
+          break;
+        case "setmore":
+          moved = await rescheduleSetmoreAppointmentForBusiness(
+            businessId,
+            claim.eventId,
+            args.newStartIso,
+            args.newEndIso
+          );
           break;
         default:
           moved = await rescheduleCaldavAppointment(
@@ -718,7 +734,10 @@ export async function cancelCalendarAppointment(
   try {
     const conn = await resolveCalendarConnection(businessId);
     const dedicated =
-      conn?.provider === "vagaro" || conn?.provider === "acuity" || conn?.provider === "cal";
+      conn?.provider === "vagaro" ||
+      conn?.provider === "acuity" ||
+      conn?.provider === "cal" ||
+      conn?.provider === "setmore";
     if (!dedicated) {
       const setmoreLink = await readSetmoreLinkMode(businessId);
       if (setmoreLink) return setmoreLinkChangeResult(setmoreLink.url, "cancel");
@@ -752,6 +771,7 @@ export async function cancelCalendarAppointment(
       conn.provider === "vagaro" ||
       conn.provider === "acuity" ||
       conn.provider === "cal" ||
+      conn.provider === "setmore" ||
       conn.provider === "caldav"
     ) {
       const claim = await findLedgerOnlyClaim(businessId, attendeeKey, phone);
@@ -770,6 +790,9 @@ export async function cancelCalendarAppointment(
           break;
         case "cal":
           canceled = await cancelCalAppointment(businessId, claim.eventId);
+          break;
+        case "setmore":
+          canceled = await cancelSetmoreAppointmentForBusiness(businessId, claim.eventId);
           break;
         default:
           canceled = await cancelCaldavAppointment(businessId, claim.eventId);

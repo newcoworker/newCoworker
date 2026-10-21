@@ -35,6 +35,10 @@ vi.mock("@/lib/calendar-tools/cal", () => ({
   cancelCalAppointment: vi.fn(),
   rescheduleCalAppointment: vi.fn()
 }));
+vi.mock("@/lib/calendar-tools/setmore", () => ({
+  cancelSetmoreAppointmentForBusiness: vi.fn(),
+  rescheduleSetmoreAppointmentForBusiness: vi.fn()
+}));
 vi.mock("@/lib/calendar-tools/caldav", () => ({
   cancelCaldavAppointment: vi.fn(),
   rescheduleCaldavAppointment: vi.fn()
@@ -92,6 +96,10 @@ import {
 } from "@/lib/calendar-tools/acuity";
 import { cancelCalAppointment, rescheduleCalAppointment } from "@/lib/calendar-tools/cal";
 import {
+  cancelSetmoreAppointmentForBusiness,
+  rescheduleSetmoreAppointmentForBusiness
+} from "@/lib/calendar-tools/setmore";
+import {
   cancelCaldavAppointment,
   rescheduleCaldavAppointment
 } from "@/lib/calendar-tools/caldav";
@@ -130,6 +138,7 @@ const VAGARO_CONN = { provider: "vagaro", connectionId: "v", providerConfigKey: 
 const ACUITY_CONN = { provider: "acuity", connectionId: "a", providerConfigKey: "acuity" } as never;
 const CAL_CONN = { provider: "cal", connectionId: "c", providerConfigKey: "cal" } as never;
 const CALDAV_CONN = { provider: "caldav", connectionId: "d", providerConfigKey: "dk" } as never;
+const SETMORE_CONN = { provider: "setmore", connectionId: "s", providerConfigKey: "setmore" } as never;
 
 const RESCHEDULE_ARGS = {
   newStartIso: "2026-07-15T20:00:00.000Z",
@@ -1668,5 +1677,42 @@ describe("Setmore link mode on move and cancel", () => {
     vi.mocked(rescheduleVagaroAppointment).mockResolvedValue(moved as never);
     expect(await rescheduleCalendarAppointment(BIZ, RESCHEDULE_ARGS)).toBe(moved);
     expect(vi.mocked(readSetmoreLinkMode)).not.toHaveBeenCalled();
+  });
+
+  it("moves a connected Setmore appointment and skips the saved booking link", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(SETMORE_CONN);
+    vi.mocked(readSetmoreLinkMode).mockResolvedValue({ url: "https://setmore.com/book/scar" });
+    vi.mocked(findUpcomingBookingClaim).mockResolvedValue(CLAIM);
+    const moved = { ok: true, data: { eventId: "evt-1", provider: "setmore", rescheduled: true } };
+    vi.mocked(rescheduleSetmoreAppointmentForBusiness).mockResolvedValue(moved as never);
+    expect(await rescheduleCalendarAppointment(BIZ, RESCHEDULE_ARGS)).toBe(moved);
+    expect(vi.mocked(rescheduleSetmoreAppointmentForBusiness)).toHaveBeenCalledWith(
+      BIZ,
+      "evt-1",
+      RESCHEDULE_ARGS.newStartIso,
+      RESCHEDULE_ARGS.newEndIso
+    );
+    expect(vi.mocked(readSetmoreLinkMode)).not.toHaveBeenCalled();
+    expect(vi.mocked(rescheduleBookingClaim)).toHaveBeenCalled();
+  });
+
+  it("does not call Setmore when the ledger has no claim to move", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(SETMORE_CONN);
+    vi.mocked(findUpcomingBookingClaim).mockResolvedValue(null);
+    const result = await rescheduleCalendarAppointment(BIZ, RESCHEDULE_ARGS);
+    expect(result).toMatchObject({ ok: false, detail: "booking_not_found" });
+    expect(vi.mocked(rescheduleSetmoreAppointmentForBusiness)).not.toHaveBeenCalled();
+  });
+
+  it("cancels a connected Setmore appointment and skips the saved booking link", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(SETMORE_CONN);
+    vi.mocked(readSetmoreLinkMode).mockResolvedValue({ url: "https://setmore.com/book/scar" });
+    vi.mocked(findUpcomingBookingClaim).mockResolvedValue(CLAIM);
+    const canceled = { ok: true, data: { eventId: "evt-1", provider: "setmore", canceled: true } };
+    vi.mocked(cancelSetmoreAppointmentForBusiness).mockResolvedValue(canceled as never);
+    expect(await cancelCalendarAppointment(BIZ, { attendeePhone: PHONE })).toBe(canceled);
+    expect(vi.mocked(cancelSetmoreAppointmentForBusiness)).toHaveBeenCalledWith(BIZ, "evt-1");
+    expect(vi.mocked(readSetmoreLinkMode)).not.toHaveBeenCalled();
+    expect(vi.mocked(deleteBookingClaim)).toHaveBeenCalledWith("claim-1");
   });
 });

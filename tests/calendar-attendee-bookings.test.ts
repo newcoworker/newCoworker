@@ -140,6 +140,18 @@ describe("provider registry parity (the future-integration guard)", () => {
     expect(ATTENDEE_BOOKING_LOOKUPS.cal.kind).toBe("adapter");
   });
 
+  it("Setmore is ledger-only and returns no off-platform bookings", async () => {
+    expect(ATTENDEE_BOOKING_LOOKUPS.setmore.kind).toBe("ledger");
+    expect(hasAttendeeBookingAdapter("setmore")).toBe(false);
+    await expect(
+      lookupProviderBookingsForAttendee(
+        BIZ,
+        { provider: "setmore", providerConfigKey: "setmore", connectionId: "s" },
+        { phones: ["+15551234567"], email: "sam@example.org" }
+      )
+    ).resolves.toEqual({ ok: true, bookings: [] });
+  });
+
   it("ATTENDEE_ADAPTER_PROVIDERS and the narrowing predicate mirror the registry's adapter entries", () => {
     // The booking-intelligence consumers (precheck, contact booking context)
     // gate on this predicate, so the const array must track the registry: a
