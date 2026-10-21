@@ -1,6 +1,10 @@
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { digitsOf, phoneDigitsMatch } from "@/lib/calendar-tools/phone-match";
 import { logger } from "@/lib/logger";
+import {
+  mergeWrittenCalendars,
+  type WrittenCalendarRecord
+} from "@/lib/calendar-tools/write-account";
 
 /**
  * Idempotency ledger for calendar_book_appointment (table
@@ -181,6 +185,8 @@ export type ConfirmBookingExtras = {
   sharedCalendarEventId?: string | null;
   /** Google Meet join URL, stored outright because it has no lifecycle. */
   meetJoinUrl?: string | null;
+  /** Every calendar this event was written to. Empty omits the column. */
+  writtenCalendars?: readonly (Partial<WrittenCalendarRecord> | null | undefined)[] | null;
 };
 
 export async function confirmBookingDedupe(
@@ -193,6 +199,7 @@ export async function confirmBookingDedupe(
   extras: ConfirmBookingExtras = {}
 ): Promise<void> {
   const { zoomMeetingId, sharedCalendarEventId, meetJoinUrl } = extras;
+  const writtenCalendars = mergeWrittenCalendars(extras.writtenCalendars ?? []);
   for (let attempt = 1; attempt <= CONFIRM_MAX_ATTEMPTS; attempt += 1) {
     try {
       const supabase = await createSupabaseServiceClient();
@@ -213,7 +220,8 @@ export async function confirmBookingDedupe(
           // above: not to be called later, but to be QUOTED later. Reminders
           // and the manage page need the URL, and unlike Zoom there is no
           // handle to re-read it from.
-          ...(meetJoinUrl ? { meet_join_url: meetJoinUrl } : {})
+          ...(meetJoinUrl ? { meet_join_url: meetJoinUrl } : {}),
+          ...(writtenCalendars.length > 0 ? { written_calendars: writtenCalendars } : {})
         })
         .eq("id", claimId);
       if (!error) return;

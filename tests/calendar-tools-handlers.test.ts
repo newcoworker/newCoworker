@@ -62,7 +62,14 @@ vi.mock("@/lib/calendar-tools/attendee-bookings", () => ({
   findUpcomingBookingsForAttendee: vi.fn()
 }));
 vi.mock("@/lib/calendar-tools/write-extras", () => ({
-  mirrorBookingToWriteExtras: vi.fn(async () => ({ written: [], failures: [] }))
+  mirrorBookingToWriteExtras: vi.fn(async () => ({ written: [], failures: [], events: [] }))
+}));
+vi.mock("@/lib/calendar-tools/booking-write-target", () => ({
+  loadBookingWritePlan: vi.fn(async () => ({
+    canonical: null,
+    inviteEmail: null,
+    skipSharedCreate: false
+  }))
 }));
 vi.mock("@/lib/calendar-tools/unassigned-booking-alert", () => ({
   maybeAlertUnassignedBooking: vi.fn()
@@ -108,6 +115,7 @@ import { computePublicSlots } from "@/lib/booking-page/slots";
 import { resolveCalendarConnection } from "@/lib/voice-tools/connections";
 import { resolveWaitlistAfterBooking } from "@/lib/calendar-tools/waitlist-resolve";
 import { mirrorBookingToWriteExtras } from "@/lib/calendar-tools/write-extras";
+import { loadBookingWritePlan } from "@/lib/calendar-tools/booking-write-target";
 import {
   workspaceProxyForBusiness,
   workspaceProxyStatusForBusiness
@@ -195,6 +203,7 @@ beforeEach(() => {
   vi.mocked(readSetmoreLinkMode).mockResolvedValue(null);
   vi.mocked(mergeSetmoreBusy).mockImplementation(async (_businessId, base) => base);
   vi.mocked(getBusinessTimezone).mockResolvedValue(null);
+  vi.mocked(isGoogleMeetEnabled).mockResolvedValue(false);
   // Default: no shared NewCoworker calendar → pre-shared-calendar behavior.
   vi.mocked(getSharedCalendar).mockResolvedValue(null);
   // Default: nothing mirrored, so the ledger confirm carries a null handle.
@@ -219,7 +228,12 @@ beforeEach(() => {
   vi.mocked(getCustomerMemory).mockResolvedValue(null);
   // Default: no Zoom connection, bookings behave exactly as pre-Zoom tests pin.
   vi.mocked(createZoomMeetingForBooking).mockResolvedValue(null);
-  vi.mocked(mirrorBookingToWriteExtras).mockResolvedValue({ written: [], failures: [] });
+  vi.mocked(mirrorBookingToWriteExtras).mockResolvedValue({ written: [], failures: [], events: [] });
+  vi.mocked(loadBookingWritePlan).mockResolvedValue({
+    canonical: null,
+    inviteEmail: null,
+    skipSharedCreate: false
+  });
 });
 
 /**
@@ -1566,6 +1580,245 @@ describe("getWorkspaceBusyBlocks, Google out-of-office read", () => {
   });
 });
 
+describe("getWorkspaceBusyBlocks, shared calendar on another account", () => {
+  const WINDOW_START = new Date("2026-08-20T00:00:00.000Z");
+  const WINDOW_END = new Date("2026-08-21T00:00:00.000Z");
+  const OWNER = {
+    provider: "google",
+    connectionId: "conn-owner",
+    providerConfigKey: "google-calendar"
+  };
+  const PRIMARY_BUSY = {
+    start: new Date("2026-08-20T17:00:00.000Z"),
+    end: new Date("2026-08-20T18:00:00.000Z")
+  };
+
+  function proxyByAccount(foreign: unknown) {
+    vi.mocked(workspaceProxyForBusiness).mockImplementation(async (_biz, link, config) => {
+      const cfg = config as { endpoint: string };
+      const id = (link as { connectionId: string }).connectionId;
+      if (cfg.endpoint !== "/calendar/v3/freeBusy") return { data: { items: [] } } as never;
+      if (id === "conn-owner") return foreign as never;
+      return {
+        data: {
+          calendars: {
+            primary: {
+              busy: [{ start: "2026-08-20T17:00:00.000Z", end: "2026-08-20T18:00:00.000Z" }]
+            }
+          }
+        }
+      } as never;
+    });
+  }
+
+  function freeBusyCalls() {
+    return vi.mocked(workspaceProxyForBusiness).mock.calls.filter((call) => {
+      return (call[2] as { endpoint: string }).endpoint === "/calendar/v3/freeBusy";
+    });
+  }
+
+  it("reads a shared calendar on another Google account with that account's token", async () => {
+    vi.mocked(getSharedCalendar).mockResolvedValue({
+      calendarId: "shared-cal",
+      conn: OWNER
+    } as never);
+    proxyByAccount({
+      data: {
+        calendars: {
+          "shared-cal": {
+            busy: [{ start: "2026-08-20T19:00:00.000Z", end: "2026-08-20T20:00:00.000Z" }]
+          },
+          extra: {}
+        }
+      }
+    });
+    const read = await getWorkspaceBusyBlocks(BIZ, GOOGLE_CONN, WINDOW_START, WINDOW_END);
+    expect(read).toEqual({
+      busy: [
+        PRIMARY_BUSY,
+        {
+          start: new Date("2026-08-20T19:00:00.000Z"),
+          end: new Date("2026-08-20T20:00:00.000Z")
+        }
+      ],
+      complete: true
+    });
+    const freeBusy = freeBusyCalls();
+    expect(freeBusy).toHaveLength(2);
+    expect(freeBusy[0]?.[1]).toMatchObject({ connectionId: "conn-1", providerConfigKey: "google-calendar" });
+    expect((freeBusy[0]?.[2] as { data: { items: Array<{ id: string }> } }).data.items).toEqual([
+      { id: "primary" }
+    ]);
+    expect(freeBusy[1]?.[1]).toMatchObject({
+      connectionId: "conn-owner",
+      providerConfigKey: "google-calendar"
+    });
+    expect((freeBusy[1]?.[2] as { data: { items: Array<{ id: string }> } }).data.items).toEqual([
+      { id: "shared-cal" }
+    ]);
+  });
+
+  it("keeps a stored shared calendar on the booking token when no host was recorded", async () => {
+    vi.mocked(getSharedCalendar).mockResolvedValue({ calendarId: "shared-cal" } as never);
+    proxyByAccount(null);
+    const read = await getWorkspaceBusyBlocks(BIZ, GOOGLE_CONN, WINDOW_START, WINDOW_END);
+    expect(read?.complete).toBe(true);
+    const freeBusy = freeBusyCalls();
+    expect(freeBusy).toHaveLength(1);
+    expect((freeBusy[0]?.[2] as { data: { items: Array<{ id: string }> } }).data.items).toEqual([
+      { id: "primary" },
+      { id: "shared-cal" }
+    ]);
+  });
+
+  it("reads a shared calendar on the other provider with that account's token", async () => {
+    vi.mocked(getSharedCalendar).mockResolvedValue({
+      calendarId: "ms-cal",
+      conn: MS_CONN
+    } as never);
+    vi.mocked(workspaceProxyForBusiness).mockImplementation(async (_biz, link, config) => {
+      const cfg = config as { endpoint: string };
+      const id = (link as { connectionId: string }).connectionId;
+      if (cfg.endpoint === "/calendar/v3/freeBusy") {
+        return {
+          data: {
+            calendars: {
+              primary: {
+                busy: [{ start: "2026-08-20T17:00:00.000Z", end: "2026-08-20T18:00:00.000Z" }]
+              }
+            }
+          }
+        } as never;
+      }
+      if (id === "conn-2") {
+        return {
+          data: {
+            value: [
+              {
+                start: { dateTime: "2026-08-20T19:00:00.000Z" },
+                end: { dateTime: "2026-08-20T20:00:00.000Z" }
+              }
+            ]
+          }
+        } as never;
+      }
+      return { data: { items: [] } } as never;
+    });
+    const read = await getWorkspaceBusyBlocks(BIZ, GOOGLE_CONN, WINDOW_START, WINDOW_END);
+    expect(read).toEqual({
+      busy: [
+        PRIMARY_BUSY,
+        {
+          start: new Date("2026-08-20T19:00:00.000Z"),
+          end: new Date("2026-08-20T20:00:00.000Z")
+        }
+      ],
+      complete: true
+    });
+    const view = vi.mocked(workspaceProxyForBusiness).mock.calls.find((call) =>
+      (call[2] as { endpoint: string }).endpoint.includes("calendarView")
+    );
+    expect(view?.[1]).toMatchObject({ connectionId: "conn-2", providerConfigKey: "microsoft-calendar" });
+  });
+
+  it("marks the answer incomplete when the other provider's calendar cannot be read", async () => {
+    vi.mocked(getSharedCalendar).mockResolvedValue({
+      calendarId: "ms-cal",
+      conn: MS_CONN
+    } as never);
+    vi.mocked(workspaceProxyForBusiness).mockImplementation(async (_biz, _link, config) => {
+      const endpoint = (config as { endpoint: string }).endpoint;
+      if (endpoint === "/calendar/v3/freeBusy") {
+        return { data: { calendars: { primary: { busy: [] } } } } as never;
+      }
+      if (endpoint.includes("calendarView") || endpoint.includes("skiptoken")) return null;
+      return { data: { items: [] } } as never;
+    });
+    const missing = await getWorkspaceBusyBlocks(BIZ, GOOGLE_CONN, WINDOW_START, WINDOW_END);
+    expect(missing).toEqual({ busy: [], complete: false });
+
+    vi.mocked(workspaceProxyForBusiness).mockImplementation(async (_biz, _link, config) => {
+      const endpoint = (config as { endpoint: string }).endpoint;
+      if (endpoint === "/calendar/v3/freeBusy") {
+        return {
+          data: {
+            calendars: {
+              primary: {
+                busy: [{ start: "2026-08-20T17:00:00.000Z", end: "2026-08-20T18:00:00.000Z" }]
+              }
+            }
+          }
+        } as never;
+      }
+      if (endpoint.includes("calendarView") || endpoint.includes("skiptoken")) {
+        return {
+          data: {
+            value: [],
+            "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/calendarView?$skiptoken=X"
+          }
+        } as never;
+      }
+      return { data: { items: [] } } as never;
+    });
+    const partial = await getWorkspaceBusyBlocks(BIZ, GOOGLE_CONN, WINDOW_START, WINDOW_END);
+    expect(partial).toEqual({ busy: [PRIMARY_BUSY], complete: false });
+  });
+
+  it("marks the answer incomplete when the other account's freeBusy returns nothing", async () => {
+    vi.mocked(getSharedCalendar).mockResolvedValue({
+      calendarId: "shared-cal",
+      conn: OWNER
+    } as never);
+    proxyByAccount(null);
+    const read = await getWorkspaceBusyBlocks(BIZ, GOOGLE_CONN, WINDOW_START, WINDOW_END);
+    expect(read).toEqual({ busy: [PRIMARY_BUSY], complete: false });
+  });
+
+  it("marks the answer incomplete when the other account's freeBusy throws", async () => {
+    vi.mocked(getSharedCalendar).mockResolvedValue({
+      calendarId: "shared-cal",
+      conn: OWNER
+    } as never);
+    vi.mocked(workspaceProxyForBusiness).mockImplementation(async (_biz, link, config) => {
+      const cfg = config as { endpoint: string };
+      const id = (link as { connectionId: string }).connectionId;
+      if (cfg.endpoint !== "/calendar/v3/freeBusy") return { data: { items: [] } } as never;
+      if (id === "conn-owner") throw new Error("owner down");
+      return {
+        data: {
+          calendars: {
+            primary: {
+              busy: [{ start: "2026-08-20T17:00:00.000Z", end: "2026-08-20T18:00:00.000Z" }]
+            }
+          }
+        }
+      } as never;
+    });
+    const read = await getWorkspaceBusyBlocks(BIZ, GOOGLE_CONN, WINDOW_START, WINDOW_END);
+    expect(read?.complete).toBe(false);
+
+    vi.mocked(workspaceProxyForBusiness).mockImplementation(async (_biz, link, config) => {
+      const cfg = config as { endpoint: string };
+      const id = (link as { connectionId: string }).connectionId;
+      if (cfg.endpoint !== "/calendar/v3/freeBusy") return { data: { items: [] } } as never;
+      if (id === "conn-owner") throw "owner string";
+      return { data: { calendars: { primary: { busy: [] } } } } as never;
+    });
+    const stringThrown = await getWorkspaceBusyBlocks(BIZ, GOOGLE_CONN, WINDOW_START, WINDOW_END);
+    expect(stringThrown?.complete).toBe(false);
+  });
+
+  it("keeps the primary answer when the other account's freeBusy body is empty", async () => {
+    vi.mocked(getSharedCalendar).mockResolvedValue({
+      calendarId: "shared-cal",
+      conn: OWNER
+    } as never);
+    proxyByAccount({ data: null });
+    const read = await getWorkspaceBusyBlocks(BIZ, GOOGLE_CONN, WINDOW_START, WINDOW_END);
+    expect(read).toEqual({ busy: [PRIMARY_BUSY], complete: true });
+  });
+});
+
 describe("bookCalendarAppointment, unassigned-booking owner alert (Truly, Jul 21 2026)", () => {
   const ARGS = {
     startIso: "2026-06-12T17:00:00.000Z",
@@ -1887,7 +2140,8 @@ describe("bookCalendarAppointment", () => {
     } as never);
     vi.mocked(mirrorBookingToWriteExtras).mockResolvedValue({
       written: ["workspace:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"],
-      failures: ["workspace:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"]
+      failures: ["workspace:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"],
+      events: []
     });
     const result = await bookCalendarAppointment(BIZ, {
       ...ARGS,
@@ -1905,8 +2159,27 @@ describe("bookCalendarAppointment", () => {
       expect.objectContaining({
         summary: ARGS.summary,
         description: expect.stringContaining("Email: joe@acme.com")
-      })
+      }),
+      null
     );
+  });
+
+  it("reports write failures when no extra calendar was written", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(CALDAV_CONN);
+    vi.mocked(bookCaldavAppointment).mockResolvedValue({
+      ok: true,
+      data: { eventId: "ev-fail", provider: "caldav" }
+    } as never);
+    vi.mocked(mirrorBookingToWriteExtras).mockResolvedValue({
+      written: [],
+      failures: ["workspace:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"]
+    } as never);
+    const result = await bookCalendarAppointment(BIZ, ARGS);
+    expect(result.data).toMatchObject({
+      eventId: "ev-fail",
+      alsoWritten: [],
+      writeExtraFailures: ["workspace:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"]
+    });
   });
 
   it("a failed CalDAV booking fires no goal event and omits empty description lines", async () => {
@@ -1969,7 +2242,19 @@ describe("bookCalendarAppointment", () => {
     expect(vi.mocked(confirmBookingDedupe)).toHaveBeenCalledWith("claim-9", "appt-1", {
       zoomMeetingId: null,
       sharedCalendarEventId: "mirror-1",
-      meetJoinUrl: null
+      meetJoinUrl: null,
+      writtenCalendars: [
+        {
+          role: "mirror",
+          provider: "shared",
+          calendarId: "shared",
+          eventId: "mirror-1",
+          accountRef: null,
+          accountEmail: null,
+          connectionId: null,
+          providerConfigKey: null
+        }
+      ]
     });
   });
 
@@ -2496,7 +2781,19 @@ describe("bookCalendarAppointment, retry idempotency guard (2026-07-13 quadruple
     expect(vi.mocked(confirmBookingDedupe)).toHaveBeenCalledWith("claim-1", "ev-1", {
       zoomMeetingId: null,
       sharedCalendarEventId: null,
-      meetJoinUrl: null
+      meetJoinUrl: null,
+      writtenCalendars: [
+        {
+          role: "booking",
+          provider: "google",
+          calendarId: "primary",
+          eventId: "ev-1",
+          accountRef: null,
+          accountEmail: null,
+          connectionId: "conn-1",
+          providerConfigKey: "google-calendar"
+        }
+      ]
     });
     expect(vi.mocked(releaseBookingDedupe)).not.toHaveBeenCalled();
   });
@@ -2573,7 +2870,19 @@ describe("bookCalendarAppointment, Zoom decorator", () => {
     expect(vi.mocked(confirmBookingDedupe)).toHaveBeenCalledWith("claim-1", "ev-1", {
       zoomMeetingId: "zm-1",
       sharedCalendarEventId: null,
-      meetJoinUrl: null
+      meetJoinUrl: null,
+      writtenCalendars: [
+        {
+          role: "booking",
+          provider: "google",
+          calendarId: "primary",
+          eventId: "ev-1",
+          accountRef: null,
+          accountEmail: null,
+          connectionId: "conn-1",
+          providerConfigKey: "google-calendar"
+        }
+      ]
     });
     expect(vi.mocked(deleteZoomMeetingForBooking)).not.toHaveBeenCalled();
   });
@@ -3198,6 +3507,86 @@ describe("getWorkspaceBusyBlocks: calendarView paging", () => {
 
     await expect(getWorkspaceBusyBlocks("biz", conn, windowStart, windowEnd)).resolves.toBeNull();
   });
+
+  it("reads a shared Google calendar with the account that owns it", async () => {
+    vi.mocked(getSharedCalendar).mockResolvedValue({
+      calendarId: "shared-g",
+      conn: { provider: "google", connectionId: "conn-g", providerConfigKey: "google-calendar" }
+    } as never);
+    vi.mocked(workspaceProxyForBusiness).mockImplementation(async (_biz, link, config) => {
+      const endpoint = (config as { endpoint: string }).endpoint;
+      const id = (link as { connectionId: string }).connectionId;
+      if (endpoint === "/calendar/v3/freeBusy" && id === "conn-g") {
+        return {
+          data: {
+            calendars: {
+              "shared-g": {
+                busy: [{ start: "2026-08-20T11:00:00.000Z", end: "2026-08-20T12:00:00.000Z" }]
+              },
+              extra: {}
+            }
+          }
+        } as never;
+      }
+      return {
+        status: 200,
+        data: {
+          value: [
+            {
+              scheduleItems: [
+                { start: { dateTime: "2026-08-20T09:30:00" }, end: { dateTime: "2026-08-20T10:00:00" } }
+              ]
+            }
+          ]
+        }
+      } as never;
+    });
+    await expect(getWorkspaceBusyBlocks("biz", conn, windowStart, windowEnd)).resolves.toEqual({
+      busy: [
+        { start: new Date("2026-08-20T09:30:00Z"), end: new Date("2026-08-20T10:00:00Z") },
+        { start: new Date("2026-08-20T11:00:00.000Z"), end: new Date("2026-08-20T12:00:00.000Z") }
+      ],
+      complete: true
+    });
+    const freeBusy = vi.mocked(workspaceProxyForBusiness).mock.calls.find(
+      (call) => (call[2] as { endpoint: string }).endpoint === "/calendar/v3/freeBusy"
+    );
+    expect(freeBusy?.[1]).toMatchObject({ connectionId: "conn-g", providerConfigKey: "google-calendar" });
+
+    vi.mocked(workspaceProxyForBusiness).mockImplementation(async (_biz, link, config) => {
+      const endpoint = (config as { endpoint: string }).endpoint;
+      const id = (link as { connectionId: string }).connectionId;
+      if (endpoint === "/calendar/v3/freeBusy" && id === "conn-g") return null;
+      return { status: 200, data: { value: [{ scheduleItems: [] }] } } as never;
+    });
+    await expect(getWorkspaceBusyBlocks("biz", conn, windowStart, windowEnd)).resolves.toBeNull();
+  });
+
+  it("reads a shared calendar with the Microsoft account that owns it", async () => {
+    vi.mocked(getSharedCalendar).mockResolvedValue({
+      calendarId: "shared-ms",
+      conn: {
+        provider: "microsoft",
+        connectionId: "conn-host",
+        providerConfigKey: "outlook-calendar"
+      }
+    } as never);
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({
+      status: 200,
+      data: { value: [] }
+    } as never);
+    await expect(getWorkspaceBusyBlocks("biz", conn, windowStart, windowEnd)).resolves.toEqual({
+      busy: [],
+      complete: true
+    });
+    const view = vi.mocked(workspaceProxyForBusiness).mock.calls.find((call) =>
+      (call[2] as { endpoint: string }).endpoint.includes("calendarView")
+    );
+    expect(view?.[1]).toMatchObject({
+      connectionId: "conn-host",
+      providerConfigKey: "outlook-calendar"
+    });
+  });
 });
 
 describe("bookCalendarAppointment, Google Meet decorator", () => {
@@ -3251,7 +3640,19 @@ describe("bookCalendarAppointment, Google Meet decorator", () => {
     expect(vi.mocked(confirmBookingDedupe)).toHaveBeenCalledWith("claim-1", "ev-1", {
       zoomMeetingId: null,
       sharedCalendarEventId: null,
-      meetJoinUrl: MEET_URL
+      meetJoinUrl: MEET_URL,
+      writtenCalendars: [
+        {
+          role: "booking",
+          provider: "google",
+          calendarId: "primary",
+          eventId: "ev-1",
+          accountRef: null,
+          accountEmail: null,
+          connectionId: "conn-1",
+          providerConfigKey: "google-calendar"
+        }
+      ]
     });
   });
 
@@ -3572,5 +3973,251 @@ describe("Setmore link mode", () => {
     vi.mocked(mergeSetmoreBusy).mockResolvedValueOnce({ busy: [], complete: false });
     const result = await findCalendarSlots(BIZ, WINDOW);
     expect(result).toEqual({ ok: false, detail: "calendar_lookup_failed" });
+  });
+});
+
+describe("bookCalendarAppointment write account", () => {
+  const ARGS = {
+    startIso: "2026-06-12T17:00:00.000Z",
+    endIso: "2026-06-12T17:30:00.000Z",
+    summary: "Estimate",
+    attendeeName: "Joe Plumber",
+    attendeeEmail: "guest@x.co"
+  };
+
+  it("writes the shared calendar with the account that owns it", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(GOOGLE_CONN);
+    vi.mocked(ensureSharedCalendar).mockResolvedValue({
+      calendarId: "8362f0db@group.calendar.google.com",
+      conn: {
+        provider: "google",
+        connectionId: "team-conn",
+        providerConfigKey: "google-calendar"
+      }
+    } as never);
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: { id: "ev-team" } } as never);
+    const result = await bookCalendarAppointment(BIZ, ARGS);
+    expect(result.data).not.toHaveProperty("writtenCalendars");
+    expect(vi.mocked(workspaceProxyForBusiness)).toHaveBeenCalledWith(
+      BIZ,
+      { connectionId: "team-conn", providerConfigKey: "google-calendar" },
+      expect.objectContaining({
+        endpoint: "/calendar/v3/calendars/8362f0db%40group.calendar.google.com/events"
+      })
+    );
+  });
+
+  it("ignores a shared calendar on the other provider and books the primary", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(GOOGLE_CONN);
+    vi.mocked(ensureSharedCalendar).mockResolvedValue({
+      calendarId: "outlook-cal",
+      conn: {
+        provider: "microsoft",
+        connectionId: "ms-conn",
+        providerConfigKey: "outlook-calendar"
+      }
+    } as never);
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: { id: "ev-primary" } } as never);
+    await bookCalendarAppointment(BIZ, ARGS);
+    expect(vi.mocked(workspaceProxyForBusiness)).toHaveBeenCalledWith(
+      BIZ,
+      { connectionId: "conn-1", providerConfigKey: "google-calendar" },
+      expect.objectContaining({ endpoint: "/calendar/v3/calendars/primary/events" })
+    );
+  });
+
+  it("uses an explicit account's primary and does not create a shared calendar", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(GOOGLE_CONN);
+    vi.mocked(loadBookingWritePlan).mockResolvedValue({
+      canonical: {
+        connectionId: "owner-conn",
+        providerConfigKey: "google",
+        provider: "google",
+        calendarId: "primary",
+        accountRef: "workspace:owner",
+        accountEmail: "owner@example.com",
+        usesStoredCalendar: false
+      },
+      inviteEmail: null,
+      skipSharedCreate: true
+    });
+    vi.mocked(claimBookingDedupe).mockResolvedValue({ kind: "claimed", id: "claim-own" } as never);
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: { id: "ev-own" } } as never);
+    await bookCalendarAppointment(BIZ, ARGS);
+    expect(vi.mocked(ensureSharedCalendar)).not.toHaveBeenCalled();
+    expect(vi.mocked(workspaceProxyForBusiness)).toHaveBeenCalledWith(
+      BIZ,
+      { connectionId: "owner-conn", providerConfigKey: "google" },
+      expect.objectContaining({ endpoint: "/calendar/v3/calendars/primary/events" })
+    );
+    expect(vi.mocked(confirmBookingDedupe)).toHaveBeenCalledWith(
+      "claim-own",
+      "ev-own",
+      expect.objectContaining({
+        writtenCalendars: [
+          expect.objectContaining({
+            role: "booking",
+            calendarId: "primary",
+            accountRef: "workspace:owner",
+            accountEmail: "owner@example.com",
+            connectionId: "owner-conn"
+          })
+        ]
+      })
+    );
+  });
+
+  it("keeps the booking connection when the chosen account is a different provider", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(GOOGLE_CONN);
+    vi.mocked(loadBookingWritePlan).mockResolvedValue({
+      canonical: {
+        connectionId: "ms-conn",
+        providerConfigKey: "outlook-calendar",
+        provider: "microsoft",
+        calendarId: "primary",
+        accountRef: "workspace:ms",
+        accountEmail: "owner@contoso.com",
+        usesStoredCalendar: false
+      },
+      inviteEmail: null,
+      skipSharedCreate: true
+    });
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: { id: "ev-g" } } as never);
+    await bookCalendarAppointment(BIZ, ARGS);
+    expect(vi.mocked(ensureSharedCalendar)).not.toHaveBeenCalled();
+    expect(vi.mocked(workspaceProxyForBusiness)).toHaveBeenCalledWith(
+      BIZ,
+      { connectionId: "conn-1", providerConfigKey: "google-calendar" },
+      expect.objectContaining({ endpoint: "/calendar/v3/calendars/primary/events" })
+    );
+  });
+
+  it("invites the owner when a copy cannot be written, without replacing the guest invite", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(GOOGLE_CONN);
+    vi.mocked(loadBookingWritePlan).mockResolvedValue({
+      canonical: null,
+      inviteEmail: "owner@example.com",
+      skipSharedCreate: false
+    });
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: { id: "ev-inv" } } as never);
+    const result = await bookCalendarAppointment(BIZ, ARGS);
+    expect(result.data).toMatchObject({ inviteEmail: "guest@x.co" });
+    const payload = vi.mocked(workspaceProxyForBusiness).mock.calls[0][2] as {
+      data: { attendees: Array<{ email: string }> };
+    };
+    expect(payload.data.attendees.map((row) => row.email)).toEqual([
+      "guest@x.co",
+      "owner@example.com"
+    ]);
+
+    vi.mocked(loadBookingWritePlan).mockResolvedValue({
+      canonical: null,
+      inviteEmail: "Guest@x.co",
+      skipSharedCreate: false
+    });
+    await bookCalendarAppointment(BIZ, ARGS);
+    const same = vi.mocked(workspaceProxyForBusiness).mock.calls[1][2] as {
+      data: { attendees: Array<{ email: string }> };
+    };
+    expect(same.data.attendees).toEqual([{ email: "guest@x.co", displayName: "Joe Plumber" }]);
+  });
+
+  it("invites the owner on a Microsoft event when there is no guest", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(MS_CONN);
+    vi.mocked(loadBookingWritePlan).mockResolvedValue({
+      canonical: null,
+      inviteEmail: "owner@example.com",
+      skipSharedCreate: false
+    });
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: { id: "ms-inv" } } as never);
+    const result = await bookCalendarAppointment(BIZ, {
+      startIso: ARGS.startIso,
+      endIso: ARGS.endIso,
+      summary: ARGS.summary,
+      attendeeName: ARGS.attendeeName
+    });
+    expect(result.data).toMatchObject({ inviteEmail: null });
+    const payload = vi.mocked(workspaceProxyForBusiness).mock.calls[0][2] as {
+      data: { attendees: Array<{ emailAddress: { address: string } }> };
+    };
+    expect(payload.data.attendees).toEqual([
+      { emailAddress: { address: "owner@example.com" }, type: "required" }
+    ]);
+  });
+
+  it("stores the owner copy on the same ledger confirm and still reports it to the caller", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(GOOGLE_CONN);
+    vi.mocked(claimBookingDedupe).mockResolvedValue({ kind: "claimed", id: "claim-copy" } as never);
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: { id: "ev-1" } } as never);
+    vi.mocked(mirrorBookingToWriteExtras).mockResolvedValue({
+      written: ["workspace:owner"],
+      failures: [],
+      events: [
+        {
+          role: "owner",
+          provider: "google",
+          calendarId: "primary",
+          eventId: "copy-1",
+          accountRef: "workspace:owner",
+          accountEmail: null,
+          connectionId: "owner-conn",
+          providerConfigKey: "google"
+        }
+      ]
+    });
+    const result = await bookCalendarAppointment(BIZ, ARGS);
+    expect(result.data).toMatchObject({ alsoWritten: ["workspace:owner"] });
+    expect(result.data).not.toHaveProperty("writtenCalendars");
+    expect(vi.mocked(confirmBookingDedupe)).toHaveBeenCalledWith(
+      "claim-copy",
+      "ev-1",
+      expect.objectContaining({
+        writtenCalendars: [
+          expect.objectContaining({ role: "booking", eventId: "ev-1" }),
+          expect.objectContaining({ role: "owner", eventId: "copy-1" })
+        ]
+      })
+    );
+  });
+
+  it("records the shared calendar id on a mirror when that calendar already exists", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(VAGARO_CONN);
+    vi.mocked(bookVagaroAppointment).mockResolvedValue({
+      ok: true,
+      data: { eventId: "appt-9", provider: "vagaro" }
+    } as never);
+    vi.mocked(claimBookingDedupe).mockResolvedValue({ kind: "claimed", id: "claim-m" } as never);
+    vi.mocked(mirrorBookingToSharedCalendar).mockResolvedValue("mirror-9");
+    vi.mocked(getSharedCalendar).mockResolvedValue({
+      calendarId: "cal-real",
+      conn: { provider: "google", connectionId: "team", providerConfigKey: "google-calendar" }
+    } as never);
+    await bookCalendarAppointment(BIZ, ARGS);
+    expect(vi.mocked(confirmBookingDedupe)).toHaveBeenCalledWith(
+      "claim-m",
+      "appt-9",
+      expect.objectContaining({
+        writtenCalendars: [
+          expect.objectContaining({
+            role: "mirror",
+            provider: "google",
+            calendarId: "cal-real",
+            connectionId: "team",
+            providerConfigKey: "google-calendar",
+            eventId: "mirror-9"
+          })
+        ]
+      })
+    );
+  });
+
+  it("still books when the write plan cannot be loaded", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(GOOGLE_CONN);
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: { id: "ev-1" } } as never);
+    vi.mocked(loadBookingWritePlan).mockRejectedValueOnce(new Error("plan down"));
+    expect((await bookCalendarAppointment(BIZ, ARGS)).ok).toBe(true);
+    vi.mocked(loadBookingWritePlan).mockRejectedValueOnce("plan string");
+    expect((await bookCalendarAppointment(BIZ, ARGS)).ok).toBe(true);
+    expect(vi.mocked(workspaceProxyForBusiness)).toHaveBeenCalledTimes(2);
   });
 });

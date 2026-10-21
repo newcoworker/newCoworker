@@ -56,14 +56,22 @@ type AccessRow = {
   calendar_read_exclusions?: unknown;
   calendar_write_extras?: unknown;
   calendar_access_migrated?: boolean;
+  calendar_write_account_ref?: unknown;
+  calendar_owner_write_suppressed?: unknown;
 };
+
+function cleanWriteAccountRef(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
 
 async function readAccessRow(businessId: string): Promise<AccessRow | null> {
   const db = await createSupabaseServiceClient();
   const { data, error } = await db
     .from("booking_pages")
     .select(
-      "busy_source_refs, calendar_read_exclusions, calendar_write_extras, calendar_access_migrated"
+      "busy_source_refs, calendar_read_exclusions, calendar_write_extras, calendar_access_migrated, calendar_write_account_ref, calendar_owner_write_suppressed"
     )
     .eq("business_id", businessId)
     .maybeSingle();
@@ -76,6 +84,10 @@ export type CalendarAccessPolicy = {
   writeExtras: string[];
   /** Pre-migration include list. Unresolved entries still mean "incomplete". */
   legacyIncludes: string[];
+  /** Explicit account that receives the booking. Null keeps the default. */
+  writeAccountRef?: string | null;
+  /** Owner turned off the copy onto the busy-read account. */
+  ownerWriteSuppressed?: boolean;
 };
 
 /**
@@ -87,13 +99,25 @@ export type CalendarAccessPolicy = {
  */
 export async function ensureCalendarAccess(businessId: string): Promise<CalendarAccessPolicy> {
   const row = await readAccessRow(businessId);
-  if (!row) return { readExclusions: [], writeExtras: [], legacyIncludes: [] };
+  if (!row) {
+    return {
+      readExclusions: [],
+      writeExtras: [],
+      legacyIncludes: [],
+      writeAccountRef: null,
+      ownerWriteSuppressed: false
+    };
+  }
   const legacy = parseBusySourceRefList(row.busy_source_refs);
+  const writeAccountRef = cleanWriteAccountRef(row.calendar_write_account_ref);
+  const ownerWriteSuppressed = row.calendar_owner_write_suppressed === true;
   if (row.calendar_access_migrated === true) {
     return {
       readExclusions: parseCalendarAccessRefList(row.calendar_read_exclusions),
       writeExtras: parseCalendarAccessRefList(row.calendar_write_extras),
-      legacyIncludes: legacy
+      legacyIncludes: legacy,
+      writeAccountRef,
+      ownerWriteSuppressed
     };
   }
   const booking = await resolveCalendarConnection(businessId);
@@ -110,7 +134,13 @@ export async function ensureCalendarAccess(businessId: string): Promise<Calendar
     migrated: true,
     clearLegacy: false
   });
-  return { readExclusions: exclusions, writeExtras: [], legacyIncludes: legacy };
+  return {
+    readExclusions: exclusions,
+    writeExtras: [],
+    legacyIncludes: legacy,
+    writeAccountRef,
+    ownerWriteSuppressed
+  };
 }
 
 async function writeCalendarAccess(
@@ -120,6 +150,8 @@ async function writeCalendarAccess(
     writeExtras: string[];
     migrated: boolean;
     clearLegacy: boolean;
+    writeAccountRef?: string | null;
+    ownerWriteSuppressed?: boolean;
   }
 ): Promise<{ ok: true } | { ok: false; detail: "no_booking_page" }> {
   const db = await createSupabaseServiceClient();
@@ -130,6 +162,14 @@ async function writeCalendarAccess(
       calendar_write_extras: args.writeExtras,
       calendar_access_migrated: args.migrated,
       ...(args.clearLegacy ? { busy_source_refs: [] } : {}),
+      // Omit these unless the caller set them, so a migration of the old
+      // include list does not wipe an explicit write account or the copy flag.
+      ...(args.writeAccountRef !== undefined
+        ? { calendar_write_account_ref: args.writeAccountRef }
+        : {}),
+      ...(args.ownerWriteSuppressed !== undefined
+        ? { calendar_owner_write_suppressed: args.ownerWriteSuppressed }
+        : {}),
       updated_at: new Date().toISOString()
     })
     .eq("business_id", businessId)
@@ -142,7 +182,12 @@ async function writeCalendarAccess(
 
 export async function saveCalendarAccess(
   businessId: string,
-  args: { readExclusions: string[]; writeExtras: string[] }
+  args: {
+    readExclusions: string[];
+    writeExtras: string[];
+    writeAccountRef?: string | null;
+    ownerWriteSuppressed?: boolean;
+  }
 ): Promise<{ ok: true } | { ok: false; detail: "no_booking_page" }> {
   return writeCalendarAccess(businessId, { ...args, migrated: true, clearLegacy: true });
 }
@@ -357,4 +402,14 @@ export async function listWriteExtraConnections(
     });
   }
   return extras;
+}
+
+/** Every Google, Microsoft, or CalDAV account that can take a booking copy. */
+export async function listCapableCalendarAccounts(businessId: string): Promise<{
+  booking: BookingLink | null;
+  accounts: CapableAccount[];
+}> {
+  const booking = await resolveCalendarConnection(businessId);
+  const { accounts } = await loadCapableAccounts(businessId, booking, new Set());
+  return { booking, accounts };
 }

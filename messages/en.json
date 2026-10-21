@@ -2680,7 +2680,15 @@
       "busyCalendarsClearStale": "Save and clear the old list",
       "busyCalendarsSaved": "Saved.",
       "busyCalendarsLoadFailed": "Could not load calendars. Refresh to try again.",
-      "busyCalendarsSaveFailed": "Could not save those calendar settings. Try again."
+      "busyCalendarsSaveFailed": "Could not save those calendar settings. Try again.",
+      "busyCalendarsWriteTo": "Bookings are written to {calendar} on {email}.",
+      "busyCalendarsWriteToPrimary": "Bookings are written to the primary calendar on {email}.",
+      "busyCalendarsWriteUnknown": "Bookings are written to the connected booking calendar.",
+      "busyCalendarsWriteChoose": "Write bookings to this account",
+      "busyCalendarsWriteDefault": "Use the stored booking calendar",
+      "busyCalendarsMismatch": "Busy times are read from a different account than the one that receives bookings. A copy is placed on the busy-read account so it shows up there. That copy is not a second busy check.",
+      "busyCalendarsOwnerCopy": "The account busy times are read from also gets a copy, unless you uncheck Also write on it.",
+      "busyCalendarsCalendarId": "Calendar id: {id}"
     },
     "integrationsMcp": {
       "connectedBadge": "Connected",

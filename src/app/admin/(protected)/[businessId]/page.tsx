@@ -109,6 +109,7 @@ import {
 import { getAdminPlatformSetting } from "@/lib/admin/platform-settings";
 import { getKgAdminSummary } from "@/lib/memory/kg-events";
 import { SignupSourceCard } from "@/components/admin/SignupSourceCard";
+import { CalendarWriteMismatch } from "@/components/admin/CalendarWriteMismatch";
 
 export const dynamic = "force-dynamic";
 
@@ -374,6 +375,7 @@ export default async function BusinessDetailPage({
       />
 
       <SignupSourceCard attribution={business.signup_attribution} />
+      <CalendarWriteMismatch businessId={businessId} />
 
       {economics && (
         <Card>
