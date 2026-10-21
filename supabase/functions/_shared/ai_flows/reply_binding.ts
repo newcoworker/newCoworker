@@ -130,10 +130,13 @@ export function approvalDecisionAck(decision: string, actionLabel: string): stri
   return "That request was already handled, no change made.";
 }
 
-/** Owner text after a warm-call "1": names the lead, then places the call. */
+/**
+ * Owner text after a warm-call "1". The dial is still ahead of this text
+ * (and may have to wait out a busy line), so it does not promise "now".
+ */
 export function warmCallClaimAck(leadLabel: string): string {
   const who = leadLabel.trim() || "this lead";
-  return `Claimed ${who}, calling you now.`;
+  return `Claimed ${who}, calling you shortly.`;
 }
 
 export type ApprovalSmsRun = {

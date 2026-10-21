@@ -32,6 +32,27 @@ export function clampConcurrentCallsToHardware(
   return concurrent;
 }
 
+/**
+ * Slots a pre-dial probe may use.
+ *
+ * Headroom reserves lines for warm transfers and reach legs. On a 2-call
+ * kvm1 the default headroom of 3 used to compute max(1, 2 - 3) = 1, so one
+ * stuck leg blocked the next warm call. A box with two or fewer lines keeps
+ * the full cap. A warm or transfer dial passes usesReservedHeadroom and sees
+ * that full cap on every size, because those calls are what the reserve is for.
+ */
+export function dialProbeConcurrency(
+  hardwareCap: number,
+  headroom: number,
+  usesReservedHeadroom = false
+): number {
+  const cap = Math.max(1, Math.floor(Number.isFinite(hardwareCap) ? hardwareCap : 1));
+  if (usesReservedHeadroom) return cap;
+  const requested = Number.isFinite(headroom) && headroom > 0 ? Math.floor(headroom) : 0;
+  const scaled = cap <= 2 ? 0 : Math.min(requested, cap - 1);
+  return Math.max(1, cap - scaled);
+}
+
 export const VOICE_RES_LIMITS = {
   starter: {
     // 10 → 25 min in the Jul 2026 starter rebalance: voice is the cheapest

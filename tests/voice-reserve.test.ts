@@ -6,7 +6,10 @@ import {
   maxConcurrent,
   STRIPE_JIT_FETCH_MS
 } from "../supabase/functions/_shared/voice_reserve";
-import { VOICE_RES_LIMITS } from "../supabase/functions/_shared/voice_reservation_limits";
+import {
+  VOICE_RES_LIMITS,
+  dialProbeConcurrency
+} from "../supabase/functions/_shared/voice_reservation_limits";
 
 type Result<T> = { data: T; error: { message: string } | null };
 
@@ -942,14 +945,30 @@ describe("checkVoiceBudgetAvailable: tenant dial headroom", () => {
     });
   });
 
-  it("clamps a standard kvm1 probe to 2 before headroom, then floors at 1", async () => {
+  it("keeps a standard kvm1 probe at the proven 2 calls when headroom is 3", async () => {
     const { supabase, availabilityArgs } = makeSupabase({
       business: { data: { tier: "standard", enterprise_limits: null, vps_size: "kvm1" }, error: null },
       subscription: freshSub(),
       availability: okAvail
     });
     await checkVoiceBudgetAvailable(supabase, { businessId: "b1", outboundDialHeadroom: 3 });
-    expect(availabilityArgs[0]).toMatchObject({ p_max_concurrent: 1 });
+    expect(availabilityArgs[0]).toMatchObject({ p_max_concurrent: 2 });
+  });
+
+  it("lets a warm or transfer dial use the full hardware cap the headroom reserved", async () => {
+    const { supabase, availabilityArgs } = makeSupabase({
+      business: bizStandard,
+      subscription: freshSub(),
+      availability: okAvail
+    });
+    await checkVoiceBudgetAvailable(supabase, {
+      businessId: "b1",
+      outboundDialHeadroom: 3,
+      usesReservedHeadroom: true
+    });
+    expect(availabilityArgs[0]).toMatchObject({
+      p_max_concurrent: VOICE_RES_LIMITS.standard.maxConcurrentCalls
+    });
   });
 
   it("never reduces below one dial slot (starter cap 1 minus headroom 3)", async () => {
@@ -989,5 +1008,23 @@ describe("checkVoiceBudgetAvailable: tenant dial headroom", () => {
     expect(availabilityArgs[0]).toMatchObject({
       p_max_concurrent: VOICE_RES_LIMITS.standard.maxConcurrentCalls - 2
     });
+  });
+});
+
+describe("dialProbeConcurrency", () => {
+  it("scales headroom to zero on a 1- or 2-call box and floors a large box at one slot", () => {
+    expect(dialProbeConcurrency(Number.NaN, 3)).toBe(1);
+    expect(dialProbeConcurrency(Number.POSITIVE_INFINITY, 3)).toBe(1);
+    expect(dialProbeConcurrency(-4, 3)).toBe(1);
+    expect(dialProbeConcurrency(2, 3)).toBe(2);
+    expect(dialProbeConcurrency(1, 3)).toBe(1);
+    expect(dialProbeConcurrency(10, 3)).toBe(7);
+    expect(dialProbeConcurrency(10, 3.9)).toBe(7);
+    expect(dialProbeConcurrency(10, 0)).toBe(10);
+    expect(dialProbeConcurrency(10, -2)).toBe(10);
+    expect(dialProbeConcurrency(10, Number.NaN)).toBe(10);
+    expect(dialProbeConcurrency(10, 20)).toBe(1);
+    expect(dialProbeConcurrency(10, 3, true)).toBe(10);
+    expect(dialProbeConcurrency(2, 3, true)).toBe(2);
   });
 });

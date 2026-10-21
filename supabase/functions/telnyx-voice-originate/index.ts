@@ -143,7 +143,9 @@ async function originateWarmOwner(
   const availability = await checkVoiceBudgetAvailable(supabase, {
     businessId,
     platformMaxOutbound: gateFromConfig(capacityConfig),
-    outboundDialHeadroom: tenantDialHeadroom
+    outboundDialHeadroom: tenantDialHeadroom,
+    // The headroom exists so this dial can use a line an AI flow left free.
+    usesReservedHeadroom: true
   });
   if (availability.status === "blocked") {
     return json(200, {
