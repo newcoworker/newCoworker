@@ -37,11 +37,17 @@ import {
   upsertWorkspaceOAuthConnection
 } from "@/lib/db/workspace-oauth-connections";
 import {
+  providerFromKey,
   resolveSharedCalendarHost,
   type ResolvedCalendarHost
 } from "@/lib/voice-tools/connections";
 import { listTeamMembers } from "@/lib/db/employees";
 import { logger } from "@/lib/logger";
+import {
+  pickStoredSharedCalendar,
+  sharedCalendarIdFromMetadata,
+  type PickedSharedCalendar
+} from "@/lib/calendar-tools/write-account";
 
 export const SHARED_CALENDAR_NAME = "NewCoworker";
 
@@ -68,6 +74,31 @@ type ConnectionMeta = {
   acl: string[];
 };
 
+function hostFromPicked(picked: PickedSharedCalendar): ResolvedCalendarHost {
+  return {
+    provider: providerFromKey(picked.provider_config_key),
+    providerConfigKey: picked.provider_config_key,
+    connectionId: picked.connection_id
+  };
+}
+
+/**
+ * A shared calendar already stored on ANY connection.
+ *
+ * The resolved host is preferred when it has the id. Another account's
+ * stored id is reused so this function never creates a second calendar
+ * of the same name.
+ */
+async function findStoredSharedCalendar(
+  businessId: string,
+  preferred: ResolvedCalendarHost | null
+): Promise<SharedCalendarInfo | null> {
+  const rows = await listWorkspaceOAuthConnections(businessId);
+  const picked = pickStoredSharedCalendar(rows, preferred);
+  if (!picked) return null;
+  return { calendarId: picked.calendarId, conn: hostFromPicked(picked) };
+}
+
 /** Read shared-calendar state stored on the connection row's metadata. */
 async function readConnectionMeta(
   businessId: string,
@@ -79,10 +110,7 @@ async function readConnectionMeta(
       r.provider_config_key === conn.providerConfigKey && r.connection_id === conn.connectionId
   );
   const metadata = (row?.metadata ?? {}) as Record<string, unknown>;
-  const calendarId =
-    typeof metadata.shared_calendar_id === "string" && metadata.shared_calendar_id
-      ? metadata.shared_calendar_id
-      : null;
+  const calendarId = sharedCalendarIdFromMetadata(metadata);
   const acl = Array.isArray(metadata.shared_calendar_acl)
     ? (metadata.shared_calendar_acl as unknown[]).filter(
         (e): e is string => typeof e === "string"
@@ -113,8 +141,7 @@ export async function getSharedCalendar(businessId: string): Promise<SharedCalen
   try {
     const conn = await resolveSharedCalendarHost(businessId);
     if (!conn) return null;
-    const meta = await readConnectionMeta(businessId, conn);
-    return meta.calendarId ? { calendarId: meta.calendarId, conn } : null;
+    return await findStoredSharedCalendar(businessId, conn);
   } catch (err) {
     logger.warn("shared-calendar: read failed", {
       businessId,
@@ -135,8 +162,8 @@ export async function ensureSharedCalendar(
   try {
     const conn = await resolveSharedCalendarHost(businessId);
     if (!conn) return null;
-    const meta = await readConnectionMeta(businessId, conn);
-    if (meta.calendarId) return { calendarId: meta.calendarId, conn };
+    const existing = await findStoredSharedCalendar(businessId, conn);
+    if (existing) return existing;
 
     const proxyTarget = { connectionId: conn.connectionId, providerConfigKey: conn.providerConfigKey };
     let calendarId: string | null = null;
@@ -161,17 +188,19 @@ export async function ensureSharedCalendar(
 
     // Concurrent first-bookings (or "Set up & share" racing a booking) can
     // both pass the calendarId-null check above and each create a provider
-    // calendar. Re-read before persisting: if another caller already stored
-    // an id, prefer theirs and best-effort delete the one we just created so
-    // it doesn't linger as an orphan on the owner's account.
-    const recheck = await readConnectionMeta(businessId, conn);
-    if (recheck.calendarId && recheck.calendarId !== calendarId) {
+    // calendar. Re-read every connection before persisting: if another
+    // caller already stored an id, on this account or another, prefer
+    // theirs and best-effort delete the one we just created so it doesn't
+    // linger as an orphan.
+    const recheck = await findStoredSharedCalendar(businessId, conn);
+    if (recheck && recheck.calendarId !== calendarId) {
       await deleteProviderCalendar(businessId, conn, calendarId);
-      return { calendarId: recheck.calendarId, conn };
+      return recheck;
     }
 
+    const meta = await readConnectionMeta(businessId, conn);
     await writeConnectionMeta(businessId, conn, {
-      ...recheck.rowMetadata,
+      ...meta.rowMetadata,
       shared_calendar_id: calendarId
     });
     return { calendarId, conn };
@@ -211,8 +240,10 @@ export async function sharedCalendarStatus(businessId: string): Promise<SharedCa
   try {
     const conn = await resolveSharedCalendarHost(businessId);
     if (!conn) return { calendarId: null, sharedWith: [] };
-    const meta = await readConnectionMeta(businessId, conn);
-    return { calendarId: meta.calendarId, sharedWith: meta.acl };
+    const stored = await findStoredSharedCalendar(businessId, conn);
+    if (!stored) return { calendarId: null, sharedWith: [] };
+    const meta = await readConnectionMeta(businessId, stored.conn);
+    return { calendarId: meta.calendarId ?? stored.calendarId, sharedWith: meta.acl };
   } catch (err) {
     logger.warn("shared-calendar: status read failed", {
       businessId,

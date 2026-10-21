@@ -214,6 +214,41 @@ describe("claimBookingDedupe", () => {
 });
 
 describe("confirmBookingDedupe", () => {
+  it("stores the calendars an event was written to and drops a blank record", async () => {
+    const calls = scriptClient([{ data: null, error: null }]);
+    await confirmBookingDedupe("row-1", "evt-9", {
+      writtenCalendars: [
+        {
+          role: "booking",
+          provider: "google",
+          calendarId: "8362f0db@group.calendar.google.com",
+          eventId: "evt-9",
+          accountRef: null,
+          accountEmail: "booking-team@example.com",
+          connectionId: "team",
+          providerConfigKey: "google-calendar"
+        },
+        { role: "booking", provider: " ", calendarId: "primary", eventId: "evt-9" }
+      ]
+    });
+    const update = calls.find((c) => c.name === "update");
+    expect(update?.args[0]).toEqual({
+      event_id: "evt-9",
+      written_calendars: [
+        {
+          role: "booking",
+          provider: "google",
+          calendarId: "8362f0db@group.calendar.google.com",
+          eventId: "evt-9",
+          accountRef: null,
+          accountEmail: "booking-team@example.com",
+          connectionId: "team",
+          providerConfigKey: "google-calendar"
+        }
+      ]
+    });
+  });
+
   it("stamps the event id on the claim row (first attempt, no retries)", async () => {
     const calls = scriptClient([{ data: null, error: null }]);
     await confirmBookingDedupe("row-1", "evt-9");

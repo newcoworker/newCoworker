@@ -2680,7 +2680,15 @@
       "busyCalendarsClearStale": "Guardar y quitar la lista anterior",
       "busyCalendarsSaved": "Guardado.",
       "busyCalendarsLoadFailed": "No se pudieron cargar los calendarios. Recarga para intentarlo de nuevo.",
-      "busyCalendarsSaveFailed": "No se pudieron guardar esos ajustes de calendario. Inténtalo de nuevo."
+      "busyCalendarsSaveFailed": "No se pudieron guardar esos ajustes de calendario. Inténtalo de nuevo.",
+      "busyCalendarsWriteTo": "Las reservas se escriben en {calendar} de {email}.",
+      "busyCalendarsWriteToPrimary": "Las reservas se escriben en el calendario principal de {email}.",
+      "busyCalendarsWriteUnknown": "Las reservas se escriben en el calendario de reservas conectado.",
+      "busyCalendarsWriteChoose": "Escribir las reservas en esta cuenta",
+      "busyCalendarsWriteDefault": "Usar el calendario de reservas guardado",
+      "busyCalendarsMismatch": "Los horarios ocupados se leen de una cuenta distinta de la que recibe las reservas. Se copia el evento en la cuenta de lectura para que aparezca allí. Esa copia no es una segunda comprobación de disponibilidad.",
+      "busyCalendarsOwnerCopy": "La cuenta de la que se leen los horarios ocupados también recibe una copia, salvo que quites También escribir en ella.",
+      "busyCalendarsCalendarId": "Id del calendario: {id}"
     },
     "integrationsMcp": {
       "connectedBadge": "Conectado",

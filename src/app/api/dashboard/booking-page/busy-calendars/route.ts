@@ -18,7 +18,12 @@ import { errorResponse, handleRouteError, successResponse } from "@/lib/api-resp
 import { rateLimit } from "@/lib/rate-limit";
 import { logger } from "@/lib/logger";
 import { resolveCalendarConnection } from "@/lib/voice-tools/connections";
-import { getSharedCalendar } from "@/lib/calendar-tools/shared-calendar";
+import { getSharedCalendar, SHARED_CALENDAR_NAME } from "@/lib/calendar-tools/shared-calendar";
+import {
+  describeBookingWrite,
+  type BookingWriteChoice,
+  type BookingWriteDescription
+} from "@/lib/calendar-tools/booking-write-target";
 import { readSelectedConnectionPrimaryBusy } from "@/lib/calendar-tools/busy-source-read";
 import {
   CALENDAR_ACCESS_REF_MAX,
@@ -41,7 +46,9 @@ const querySchema = z.object({ businessId: z.string().uuid() });
 
 const putSchema = z.object({
   readExclusions: z.array(z.string()).max(CALENDAR_ACCESS_REF_MAX + 5),
-  writeExtras: z.array(z.string()).max(CALENDAR_ACCESS_REF_MAX + 5)
+  writeExtras: z.array(z.string()).max(CALENDAR_ACCESS_REF_MAX + 5),
+  writeAccountRef: z.string().max(80).nullable().optional(),
+  ownerWriteSuppressed: z.boolean().optional()
 });
 
 async function authedBusinessId(request: Request): Promise<string> {
@@ -102,7 +109,14 @@ async function probeSelectedAccounts(
   return { warnings, stale };
 }
 
-async function accountViews(businessId: string): Promise<{
+function writableProvider(provider: string): boolean {
+  return provider === "google" || provider === "microsoft" || provider === "caldav";
+}
+
+async function accountViews(
+  businessId: string,
+  described: BookingWriteDescription
+): Promise<{
   accounts: AccountView[];
   accountEmail: string | null;
 }> {
@@ -115,17 +129,23 @@ async function accountViews(businessId: string): Promise<{
   const excluded = new Set(policy.readExclusions);
   const bookingAccount = listed.accounts.find((account) => account.alwaysIncluded) ?? null;
   const accounts: AccountView[] = [
-    ...listed.accounts.map((account) => ({
-      ref: account.ref,
-      provider: account.provider,
-      label: account.label,
-      email: account.email,
-      alwaysIncluded: account.alwaysIncluded,
-      selected: account.selected,
-      write: account.alwaysIncluded || writes.has(account.ref),
-      canWrite: !account.alwaysIncluded,
-      needsReauth: account.needsReauth
-    })),
+    ...listed.accounts.map((account) => {
+      const locked = described.writeAccountRef
+        ? account.ref === described.writeAccountRef
+        : account.alwaysIncluded;
+      const ownerChecked = described.ownerCopy && account.ref === described.busyReadRef;
+      return {
+        ref: account.ref,
+        provider: account.provider,
+        label: account.label,
+        email: account.email,
+        alwaysIncluded: account.alwaysIncluded,
+        selected: account.selected,
+        write: locked || writes.has(account.ref) || ownerChecked,
+        canWrite: !locked && writableProvider(account.provider),
+        needsReauth: account.needsReauth
+      };
+    }),
     ...scheduling.map((account) => ({
       ref: account.ref,
       provider: account.provider,
@@ -141,10 +161,15 @@ async function accountViews(businessId: string): Promise<{
   return { accounts, accountEmail: bookingAccount?.email ?? null };
 }
 
+function writeChoiceRefs(described: BookingWriteDescription): BookingWriteChoice[] {
+  return described.writeAccountChoices;
+}
+
 async function busyCalendarPayload(businessId: string, probe: AccountProbe) {
   const conn = await resolveCalendarConnection(businessId);
+  const described = await describeBookingWrite(businessId);
   const [views, shared] = await Promise.all([
-    accountViews(businessId),
+    accountViews(businessId, described),
     getSharedCalendar(businessId)
   ]);
   return {
@@ -153,7 +178,19 @@ async function busyCalendarPayload(businessId: string, probe: AccountProbe) {
     accounts: views.accounts,
     accountWarnings: probe.warnings,
     staleAccounts: probe.stale,
-    writeCalendarId: shared?.calendarId ?? null
+    writeCalendarId: described.writeCalendarId ?? shared?.calendarId ?? null,
+    writeCalendarName:
+      described.writeCalendarName ?? (shared?.calendarId ? SHARED_CALENDAR_NAME : null),
+    writeAccountEmail: described.writeAccountEmail,
+    writeAccountRef: described.writeAccountRef,
+    chosenWriteAccountRef: described.chosenWriteAccountRef,
+    busyReadEmail: described.busyReadEmail,
+    busyReadRef: described.busyReadRef,
+    mismatch: described.mismatch,
+    ownerCopy: described.ownerCopy,
+    ownerWriteSuppressed: described.ownerWriteSuppressed,
+    writeAccountChoices: writeChoiceRefs(described),
+    inviteEmail: described.inviteEmail
   };
 }
 
@@ -190,7 +227,8 @@ export async function PUT(request: Request) {
       return errorResponse("VALIDATION_ERROR", validationMessage("invalid_connection"));
     }
 
-    const views = await accountViews(businessId);
+    const described = await describeBookingWrite(businessId);
+    const views = await accountViews(businessId, described);
     const exclusionAllowed = new Set(
       views.accounts.filter((account) => !account.alwaysIncluded).map((account) => account.ref)
     );
@@ -207,6 +245,12 @@ export async function PUT(request: Request) {
         validationMessage(exclusions.detail === "too_many" ? "too_many_accounts" : "invalid_connection")
       );
     }
+    if (parsed.data.writeAccountRef) {
+      const allowed = new Set(writeChoiceRefs(described).map((choice) => choice.ref));
+      if (!allowed.has(parsed.data.writeAccountRef)) {
+        return errorResponse("VALIDATION_ERROR", validationMessage("invalid_connection"));
+      }
+    }
     const extras = normalizeCalendarAccessRefsForSave(parsed.data.writeExtras, writeAllowed);
     if (!extras.ok) {
       return errorResponse(
@@ -219,7 +263,13 @@ export async function PUT(request: Request) {
     const readExclusions = exclusions.refs.filter((ref) => !extraSet.has(ref));
     const saved = await saveCalendarAccess(businessId, {
       readExclusions,
-      writeExtras: extras.refs
+      writeExtras: extras.refs,
+      ...(parsed.data.writeAccountRef !== undefined
+        ? { writeAccountRef: parsed.data.writeAccountRef }
+        : {}),
+      ...(parsed.data.ownerWriteSuppressed !== undefined
+        ? { ownerWriteSuppressed: parsed.data.ownerWriteSuppressed }
+        : {})
     });
     if (!saved.ok) {
       return errorResponse("NOT_FOUND", "Open Bookings once, then try again.");

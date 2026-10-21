@@ -23,6 +23,10 @@ describe("BusyCalendarsCard", () => {
     expect(card).toContain("busyCalendarsNoneConnected");
     expect(card).toContain("busyCalendarsRead");
     expect(card).toContain("busyCalendarsWrite");
+    expect(card).toContain("busyCalendarsWriteTo");
+    expect(card).toContain("busyCalendarsMismatch");
+    expect(card).toContain("busyCalendarsWriteChoose");
+    expect(card).toContain("<select");
     expect(card).toContain("readExclusions");
     expect(card).toContain("writeExtras");
     expect(card).toContain("busyCalendarsUnreadableAccount");
@@ -67,6 +71,14 @@ describe("BusyCalendarsCard", () => {
       expect(catalog).toContain("busyCalendarsIntegrations");
       expect(catalog).toContain("busyCalendarsRead");
       expect(catalog).toContain("busyCalendarsWrite");
+      expect(catalog).toContain("busyCalendarsWriteTo");
+      expect(catalog).toContain("busyCalendarsWriteToPrimary");
+      expect(catalog).toContain("busyCalendarsWriteUnknown");
+      expect(catalog).toContain("busyCalendarsWriteChoose");
+      expect(catalog).toContain("busyCalendarsWriteDefault");
+      expect(catalog).toContain("busyCalendarsMismatch");
+      expect(catalog).toContain("busyCalendarsOwnerCopy");
+      expect(catalog).toContain("busyCalendarsCalendarId");
       expect(catalog).toContain("busyCalendarsUnreadableAccount");
       expect(catalog).not.toContain("Connect another Google");
       expect(catalog).not.toContain("google-busy");

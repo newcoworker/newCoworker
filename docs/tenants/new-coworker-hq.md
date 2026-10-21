@@ -143,8 +143,12 @@ personal calendar. The shared booking calendar was nearly empty, so the
 page treated the afternoon as open. The personal Google account is
 already connected under Integrations (the "2 connected" Google tile).
 On Bookings, check that account under "Calendars that block open times".
-New bookings still write to the shared booking calendar. Do not hardcode
-the address in product code.
+New bookings still write to the stored shared booking calendar. When that
+calendar's account is not the account busy times are read from, the booking
+is also copied onto the busy-read account, or the owner is invited, unless
+Bookings turns that copy off. Creating another "shared" calendar reuses
+the stored shared_calendar_id instead of making a second calendar of the
+same name. Do not hardcode the address in product code.
 
 ## Sharp edges
 

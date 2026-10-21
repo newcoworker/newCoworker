@@ -7,7 +7,13 @@ vi.mock("@/lib/auth", () => ({ getAuthUser: vi.fn(), requireBusinessRole: vi.fn(
 vi.mock("@/lib/rate-limit", () => ({ rateLimit: vi.fn(() => ({ success: true })) }));
 vi.mock("@/lib/logger", () => ({ logger: { warn: vi.fn(), error: vi.fn(), info: vi.fn() } }));
 vi.mock("@/lib/voice-tools/connections", () => ({ resolveCalendarConnection: vi.fn() }));
-vi.mock("@/lib/calendar-tools/shared-calendar", () => ({ getSharedCalendar: vi.fn() }));
+vi.mock("@/lib/calendar-tools/shared-calendar", () => ({
+  getSharedCalendar: vi.fn(),
+  SHARED_CALENDAR_NAME: "shared"
+}));
+vi.mock("@/lib/calendar-tools/booking-write-target", () => ({
+  describeBookingWrite: vi.fn()
+}));
 vi.mock("@/lib/calendar-tools/busy-source-store", () => ({
   listBusySourceAccounts: vi.fn(),
   listSelectedBusyConnections: vi.fn(),
@@ -26,6 +32,7 @@ import { getAuthUser, requireBusinessRole } from "@/lib/auth";
 import { rateLimit } from "@/lib/rate-limit";
 import { resolveCalendarConnection } from "@/lib/voice-tools/connections";
 import { getSharedCalendar } from "@/lib/calendar-tools/shared-calendar";
+import { describeBookingWrite } from "@/lib/calendar-tools/booking-write-target";
 import {
   ensureCalendarAccess,
   listBusySourceAccounts,
@@ -49,6 +56,40 @@ const EXTRA_LINK = {
   provider: "google" as const,
   connectionId: "nango-extra",
   providerConfigKey: "google"
+};
+
+function quietWrite() {
+  return {
+    canonical: null,
+    inviteEmail: null,
+    skipSharedCreate: false,
+    writeCalendarId: null,
+    writeCalendarName: null,
+    writeAccountEmail: null,
+    writeAccountRef: null,
+    chosenWriteAccountRef: null,
+    busyReadEmail: null,
+    busyReadRef: null,
+    mismatch: false,
+    ownerCopy: false,
+    ownerCopyRef: null,
+    ownerWriteSuppressed: false,
+    writeAccountChoices: [] as Array<{ ref: string; email: string | null; provider: string; label: string }>
+  };
+}
+
+const QUIET_PAYLOAD = {
+  writeCalendarName: "shared",
+  writeAccountEmail: null,
+  writeAccountRef: null,
+  chosenWriteAccountRef: null,
+  busyReadEmail: null,
+  busyReadRef: null,
+  mismatch: false,
+  ownerCopy: false,
+  ownerWriteSuppressed: false,
+  writeAccountChoices: [],
+  inviteEmail: null
 };
 
 function accountsWithExtra() {
@@ -107,6 +148,7 @@ beforeEach(() => {
   });
   vi.mocked(saveCalendarAccess).mockResolvedValue({ ok: true });
   vi.mocked(readSelectedConnectionPrimaryBusy).mockResolvedValue({ busy: [], complete: true });
+  vi.mocked(describeBookingWrite).mockResolvedValue(quietWrite());
 });
 
 describe("GET /api/dashboard/booking-page/busy-calendars", () => {
@@ -125,7 +167,8 @@ describe("GET /api/dashboard/booking-page/busy-calendars", () => {
         ],
         accountWarnings: [],
         staleAccounts: false,
-        writeCalendarId: "shared-cal"
+        writeCalendarId: "shared-cal",
+        ...QUIET_PAYLOAD
       }
     });
     expect(requireBusinessRole).toHaveBeenCalledWith(BIZ, "manage_settings");
@@ -153,7 +196,8 @@ describe("GET /api/dashboard/booking-page/busy-calendars", () => {
       accounts: [],
       accountWarnings: [],
       staleAccounts: false,
-      writeCalendarId: "shared-cal"
+      writeCalendarId: "shared-cal",
+      ...QUIET_PAYLOAD
     });
 
     vi.mocked(listSelectedBusyConnections).mockClear();
@@ -327,5 +371,60 @@ describe("PUT /api/dashboard/booking-page/busy-calendars", () => {
     vi.mocked(rateLimit).mockReturnValue({ success: false } as never);
     expect((await put({ readExclusions: [], writeExtras: [] })).status).toBe(429);
     expect(saveCalendarAccess).not.toHaveBeenCalled();
+  });
+});
+
+describe("busy calendar write account choice", () => {
+  it("locks the account bookings are written to and warns when it is not the busy-read account", async () => {
+    vi.mocked(listBusySourceAccounts).mockResolvedValue(accountsWithExtra() as never);
+    vi.mocked(describeBookingWrite).mockResolvedValue({
+      ...quietWrite(),
+      writeCalendarId: "shared-cal",
+      writeCalendarName: "shared",
+      writeAccountEmail: "other@example.com",
+      writeAccountRef: EXTRA_REF,
+      busyReadEmail: "owner@example.com",
+      busyReadRef: BOOKING_REF,
+      mismatch: true,
+      ownerCopy: true,
+      writeAccountChoices: [
+        { ref: BOOKING_REF, email: "owner@example.com", provider: "google", label: "Owner" },
+        { ref: EXTRA_REF, email: "other@example.com", provider: "google", label: "Team" }
+      ]
+    });
+    const body = (await (await get()).json()).data;
+    expect(body.mismatch).toBe(true);
+    expect(body.accounts[0]).toMatchObject({ ref: BOOKING_REF, write: true, canWrite: true });
+    expect(body.accounts[1]).toMatchObject({ ref: EXTRA_REF, write: true, canWrite: false });
+  });
+
+  it("saves an explicit write account and the owner-copy switch", async () => {
+    vi.mocked(listBusySourceAccounts).mockResolvedValue(accountsWithExtra() as never);
+    vi.mocked(describeBookingWrite).mockResolvedValue({
+      ...quietWrite(),
+      writeAccountChoices: [
+        { ref: BOOKING_REF, email: "owner@example.com", provider: "google", label: "Owner" }
+      ]
+    });
+    const res = await put({
+      readExclusions: [],
+      writeExtras: [],
+      writeAccountRef: BOOKING_REF,
+      ownerWriteSuppressed: true
+    });
+    expect(res.status).toBe(200);
+    expect(saveCalendarAccess).toHaveBeenCalledWith(BIZ, {
+      readExclusions: [],
+      writeExtras: [],
+      writeAccountRef: BOOKING_REF,
+      ownerWriteSuppressed: true
+    });
+
+    const rejected = await put({
+      readExclusions: [],
+      writeExtras: [],
+      writeAccountRef: EXTRA_REF
+    });
+    expect(rejected.status).toBe(400);
   });
 });
