@@ -642,7 +642,7 @@ describe("dismissReferralExchangeAnnouncements", () => {
 describe("the lead screenshot path dismisses before it captures", () => {
   const server = readFileSync(new URL("../vps/aiflow-render/server.mjs", import.meta.url), "utf8");
   const redeploy = readFileSync(
-    new URL("../debug/redeploy-aiflow-render.ts", import.meta.url),
+    new URL("../debug/aiflow-render-redeploy-source.ts", import.meta.url),
     "utf8"
   );
 

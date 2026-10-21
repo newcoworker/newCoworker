@@ -133,6 +133,12 @@ Uncommitted edits in the working tree are warned about and not shipped.
 command under `set -e`, so the same auth error fails closed, but the box is
 still the git client. Do not use it for a fleet roll.
 
-`debug/_shared.ts` `UPDATE_WORKER_REMOTE` and `debug/redeploy-aiflow-render.ts`
-still use the `fetch && reset` pattern. That is a different container. Same
-`set -e` hole if their fetch fails.
+`debug/_shared.ts` `UPDATE_WORKER_REMOTE` still uses the `fetch && reset`
+pattern. That is a different container. Same `set -e` hole if that fetch fails.
+
+`debug/redeploy-aiflow-render.ts` no longer fetches on the box (2026-10-21).
+Full client deploys remove `.git`, so the old fetch died with
+`not a git repository` and the render container stayed on the previous tree.
+The script now packs `vps/aiflow-render` from the runner's checkout of `--ref`
+(default `origin/main`) and sends that tar over SSH stdin. A ref the runner
+does not have fails before SSH. It does not fetch on the runner either.

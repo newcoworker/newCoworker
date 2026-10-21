@@ -1,6 +1,6 @@
 /**
  * Render-only redeploy of the per-tenant AiFlow render service (headless
- * Chromium) to the latest `origin/main`.
+ * Chromium) to a ref this runner already has (default `origin/main`).
  *
  * WHY a dedicated script instead of `scripts/redeploy-deploy-client.ts`:
  * the full deploy-client run rewrites the render container's `.env` from the
@@ -12,18 +12,26 @@
  * unauthenticated. The token now lives in the local `.env` (synced from the
  * Vercel app env, same value as the Supabase Edge secret), so full redeploys
  * write it correctly again; this script remains the light-touch path:
- *   - refreshes /opt/newcoworker-repo to origin/main,
- *   - rsyncs ONLY vps/aiflow-render → /opt/aiflow-render (excluding .env), so the
- *     existing AIFLOW_RENDER_TOKEN / AIFLOW_PLATFORM_URL / AIFLOW_GATEWAY_TOKEN
- *     are preserved untouched,
- *   - verifies the Clever-engine code landed (click_text_while_present) and
- *     that the dry-run responder is present, and
+ *   - packs vps/aiflow-render from THIS runner's checkout of the intended ref
+ *     (the box is not a git client: full client deploys remove `.git`, and
+ *     the https remote has no credentials),
+ *   - extracts that archive into /opt/aiflow-render (excluding .env and
+ *     node_modules), so the existing AIFLOW_RENDER_TOKEN / AIFLOW_PLATFORM_URL
+ *     / AIFLOW_GATEWAY_TOKEN are preserved untouched,
+ *   - verifies the Clever-engine code, the dry-run responder, demo mode, and
+ *     the ReferralExchange announcement dismisser all landed, and
  *   - rebuilds ONLY the aiflow-render container.
  *
  * Usage:
  *   tsx debug/redeploy-aiflow-render.ts                       # Amy's business (default)
  *   tsx debug/redeploy-aiflow-render.ts --business-id <uuid>
+ *   tsx debug/redeploy-aiflow-render.ts --all                 # every current box
  *   tsx debug/redeploy-aiflow-render.ts --dry-run             # resolve target only
+ *   tsx debug/redeploy-aiflow-render.ts --ref <sha-or-ref>    # a ref this checkout has
+ *
+ * `--all` deploys to each tenant's CURRENT box (the newest unrotated key).
+ * A live voice call skips that tenant: recreating a container on a busy box
+ * is the fleet rule, and `--force` overrides it. A skip is not a success.
  *
  * `--seed-token`: additionally REPLACE the AIFLOW_RENDER_TOKEN line in the
  * box's EXISTING /opt/aiflow-render/.env with the caller's env value before
@@ -43,9 +51,18 @@
  * test); production starter boxes stay render-free by policy.
  *   AIFLOW_RENDER_TOKEN=<token> tsx debug/redeploy-aiflow-render.ts --business-id <cloneId> --init-env
  *
- * Exit code: 0 on a clean rebuild, 1 otherwise.
+ * Exit code: 0 only when every targeted tenant rebuilt cleanly. A skipped
+ * tenant exits 1, since it is still running the old render service.
  */
 import { loadEnv, makeHostingerClient, resolveVpsIp } from "./_shared.ts";
+import {
+  aiflowRenderRefFromArgv,
+  aiflowRenderRepoRoot,
+  buildAiflowRenderRemoteScript,
+  resolveAiflowRenderSource,
+  runGit,
+  type AiflowRenderSource
+} from "./aiflow-render-redeploy-source.ts";
 
 loadEnv();
 
@@ -53,6 +70,8 @@ const DEFAULT_BUSINESS_ID = "621a5b0d-c2ad-449f-9d74-9d50e7b27fa3";
 const DRY_RUN = process.argv.includes("--dry-run");
 const INIT_ENV = process.argv.includes("--init-env");
 const SEED_TOKEN = process.argv.includes("--seed-token");
+const ALL = process.argv.includes("--all");
+const FORCE = process.argv.includes("--force");
 
 function parseBusinessId(): string {
   const i = process.argv.indexOf("--business-id");
@@ -61,7 +80,7 @@ function parseBusinessId(): string {
 }
 const BUSINESS_ID = parseBusinessId();
 
-/** shlex-style single-quote so env values can't break out of the heredoc. */
+/** shlex-style single-quote so env values can't break out of the remote script. */
 function bashSingleQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
@@ -114,136 +133,175 @@ fi
 `;
 }
 
-// Render-only remote sequence. `set -euo pipefail` so a failed fetch/rsync/build
-// aborts instead of falsely reporting success. The `.env` exclusion is what
-// preserves the render bearer the worker authenticates with.
-//
-// Built lazily (not at module load) so `--init-env`/`--seed-token`'s
-// AIFLOW_RENDER_TOKEN requirement doesn't abort a `--dry-run`, which never
-// SSHes or seeds anything.
-const buildRemoteCommand = (): string => `
-set -euo pipefail
-REPO=/opt/newcoworker-repo
-DEST=/opt/aiflow-render
-echo "== refreshing repo =="
-git -C "$REPO" fetch --depth=1 origin main && git -C "$REPO" reset --hard FETCH_HEAD
-git -C "$REPO" log --oneline -1
-if [ ! -d "$REPO/vps/aiflow-render" ]; then
-  echo "ERROR: $REPO/vps/aiflow-render missing in repo" >&2
-  exit 1
-fi
-${INIT_ENV ? buildInitEnvBlock() : ""}
-if [ ! -f "$DEST/.env" ]; then
-  echo "ERROR: $DEST/.env missing, this box never ran deploy-client.sh for render (starter tier?). Re-run with --init-env to seed it for a capability experiment, or use a render-capable tier." >&2
-  exit 1
-fi
-${SEED_TOKEN ? buildSeedTokenBlock() : ""}
-echo "== rsync aiflow-render (preserve .env + node_modules) =="
-rsync -a --delete --exclude .env --exclude node_modules "$REPO/vps/aiflow-render/" "$DEST/"
-echo "== verify Clever-engine code landed =="
-# The ACTION-mode engine moved out of server.mjs into actions.mjs so it could be
-# unit-tested. Check BOTH: actions.mjs must exist and carry the verb, and
-# server.mjs must import it, so a partial rsync (or a box still on the old
-# single-file build) fails loudly instead of silently serving stale code.
-if ! grep -q click_text_while_present "$DEST/actions.mjs"; then
-  echo "ERROR: click_text_while_present not found in synced actions.mjs" >&2
-  exit 1
-fi
-if ! grep -q 'from "./actions.mjs"' "$DEST/server.mjs"; then
-  echo "ERROR: server.mjs does not import ./actions.mjs, stale build?" >&2
-  exit 1
-fi
-# The dashboard's "Try these actions" button calls the dry-run responder. A box
-# without it answers checkOnly requests by RUNNING the actions, so a stale box
-# would turn a safety check into a real click on a live portal. Verify the
-# responder and the engine it calls both landed.
-if ! grep -q checkActions "$DEST/actions.mjs"; then
-  echo "ERROR: checkActions not found in synced actions.mjs (dry run would not work)" >&2
-  exit 1
-fi
-if ! grep -q respondWithActionChecks "$DEST/server.mjs"; then
-  echo "ERROR: server.mjs has no dry-run responder; a checkOnly request would PERFORM the actions" >&2
-  exit 1
-fi
-# Demonstration mode is its own set of PATHS (same stale-box rule as the dry
-# run). A box missing any of these answers /demo/* with 404, which the app
-# reads honestly as "not updated"; a PARTIAL sync (server.mjs new, demo.mjs
-# missing, or the Dockerfile not copying it) instead kills the container at
-# startup with ERR_MODULE_NOT_FOUND, the 2026-08-17 login.mjs failure mode.
-# Verify all the pieces landed together before the rebuild.
-if ! grep -q 'from "./demo.mjs"' "$DEST/server.mjs"; then
-  echo "ERROR: server.mjs does not import ./demo.mjs, stale build?" >&2
-  exit 1
-fi
-if ! grep -q '"/demo/act"' "$DEST/server.mjs"; then
-  echo "ERROR: server.mjs has no /demo routes; the dashboard demo panel would get 404s forever" >&2
-  exit 1
-fi
-if ! grep -q deriveDemoCandidates "$DEST/demo.mjs"; then
-  echo "ERROR: deriveDemoCandidates not found in synced demo.mjs" >&2
-  exit 1
-fi
-if ! grep -q 'demo\.mjs' "$DEST/Dockerfile"; then
-  echo "ERROR: Dockerfile does not COPY demo.mjs; the image would die at startup (ERR_MODULE_NOT_FOUND)" >&2
-  exit 1
-fi
-# ReferralExchange lead screenshots dismiss the QuickConnect "NEW FEATURE"
-# announcement before capture. A box missing either half still ships the modal
-# on top of the lead page and looks like the redeploy worked.
-if ! grep -q dismissReferralExchangeAnnouncements "$DEST/actions.mjs"; then
-  echo "ERROR: dismissReferralExchangeAnnouncements not found in synced actions.mjs" >&2
-  exit 1
-fi
-if ! grep -q dismissAnnouncementsBeforeCapture "$DEST/server.mjs"; then
-  echo "ERROR: server.mjs does not dismiss announcements before the lead screenshot" >&2
-  exit 1
-fi
-echo "click_text_while_present present in actions.mjs, server.mjs imports it"
-echo "dry-run responder present, so a checkOnly request cannot fall through to a real click"
-echo "demo responder present (demo.mjs synced, routed, and copied into the image)"
-echo "== confirm render token (redacted; len=0 means the auth gate is OFF) =="
-awk -F= '/^AIFLOW_RENDER_TOKEN=/{print "AIFLOW_RENDER_TOKEN len=" length($2); found=1} END{if(!found) print "WARN: AIFLOW_RENDER_TOKEN line missing in .env, auth gate OFF"}' "$DEST/.env" || true
-echo "== rebuild aiflow-render container only =="
-cd "$DEST" && docker compose up -d --build --force-recreate
-sleep 4
-echo "== render logs (tail) =="
-docker logs aiflow-render --tail 25 2>&1 | tail -25
-echo "== render health =="
-curl -fsS -m 5 http://127.0.0.1:8080/health || echo "(health check not ready yet)"
-`;
-
-const { getActiveVpsSshKeyForBusiness } = await import("../src/lib/db/vps-ssh-keys.ts");
-const { sshExecPinned } = await import("../src/lib/hostinger/ssh-pinned.ts");
-
-const key = await getActiveVpsSshKeyForBusiness(BUSINESS_ID);
-if (!key) {
-  console.error(`No active VPS SSH key for business ${BUSINESS_ID}`);
+// Resolve the tree BEFORE any Hostinger or SSH call, including a dry-run.
+// A missing ref exits here so we never rsync the copy already on a box.
+// --init-env / --seed-token need the caller env, so resolve those before the
+// archive too: a dry-run must not SSH, but it also must not hide a missing token.
+let source: AiflowRenderSource;
+try {
+  source = resolveAiflowRenderSource(
+    aiflowRenderRefFromArgv(process.argv),
+    runGit(aiflowRenderRepoRoot())
+  );
+} catch (err) {
+  console.error(
+    `[redeploy-aiflow-render] ${err instanceof Error ? err.message : String(err)}`
+  );
   process.exit(1);
+}
+console.log(
+  `[redeploy-aiflow-render] source ${source.ref} @ ${source.commit} (this runner's checkout; the box is not the git source)`
+);
+if (source.worktreeDiffers) {
+  console.warn(
+    `[redeploy-aiflow-render] WARN: vps/aiflow-render in the working tree differs from ${source.commit}. Shipping the committed tree at that ref.`
+  );
+}
+
+const remoteScript = buildAiflowRenderRemoteScript(source, {
+  beforeEnvCheck: INIT_ENV ? buildInitEnvBlock() : "",
+  afterEnvCheck: SEED_TOKEN ? buildSeedTokenBlock() : ""
+});
+
+const { getActiveVpsSshKeyForBusiness, listActiveVpsSshKeys, newestKeyPerBusiness } =
+  await import("../src/lib/db/vps-ssh-keys.ts");
+const { sshExecPinned } = await import("../src/lib/hostinger/ssh-pinned.ts");
+const { createSupabaseServiceClient } = await import("../src/lib/supabase/server.ts");
+const { VOICE_SESSION_MAX_AGE_MS, partitionVoiceSessions } = await import(
+  "../src/lib/telnyx/active-session.ts"
+);
+
+type KeyRow = Awaited<ReturnType<typeof getActiveVpsSshKeyForBusiness>>;
+
+let targets: NonNullable<KeyRow>[];
+if (ALL) {
+  targets = newestKeyPerBusiness(await listActiveVpsSshKeys());
+  if (targets.length === 0) {
+    console.error("No active VPS SSH keys: nothing to redeploy.");
+    process.exit(1);
+  }
+  console.log(`Targets  : ${targets.length} tenant(s) (--all)\n`);
+} else {
+  const one = await getActiveVpsSshKeyForBusiness(BUSINESS_ID);
+  if (!one) {
+    console.error(`No active VPS SSH key for business ${BUSINESS_ID}`);
+    process.exit(1);
+  }
+  targets = [one];
+}
+
+/**
+ * Calls actually in progress on this tenant right now.
+ *
+ * The render container is not the voice bridge, but the fleet rule is the
+ * same: do not recreate a container while a call is live. An unended row
+ * with no heartbeat for over two hours is a leak, not a call, and does not
+ * block. If the read itself fails, treat the tenant as busy.
+ */
+async function liveCallCount(businessId: string): Promise<number | null> {
+  try {
+    const db = await createSupabaseServiceClient();
+    const { data, error } = await db
+      .from("voice_active_sessions")
+      .select("call_control_id, ended_at, last_seen_at, media_started_at")
+      .eq("business_id", businessId)
+      .is("ended_at", null);
+    if (error) throw new Error(error.message);
+    const { live, stale } = partitionVoiceSessions(data ?? []);
+    if (stale.length > 0) {
+      console.warn(
+        `  [warn] ignoring ${stale.length} leaked voice_active_sessions row(s) with no heartbeat ` +
+          `for over ${Math.round(VOICE_SESSION_MAX_AGE_MS / 60_000)} minutes ` +
+          `(e.g. ${stale[0].call_control_id}). The 5-minute maintenance sweep should have ` +
+          `reaped these: check the voice_maintenance_sweep telemetry event.`
+      );
+    }
+    return live.length;
+  } catch (err) {
+    console.error(
+      `  [warn] could not read voice_active_sessions: ${err instanceof Error ? err.message : String(err)}`
+    );
+    return null;
+  }
 }
 
 const client = makeHostingerClient();
-const ip = await resolveVpsIp(client, key);
+const results: Array<{ businessId: string; status: "ok" | "failed" | "skipped"; note?: string }> =
+  [];
 
-console.log(`Business : ${BUSINESS_ID}`);
-console.log(`VPS      : ${key.hostinger_vps_id} @ ${ip}`);
-console.log(`User     : ${key.ssh_username || "root"}`);
+const errText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
-if (DRY_RUN) {
-  console.log("\n[dry-run] target resolved; not connecting.");
-  process.exit(0);
+async function redeployOne(key: NonNullable<KeyRow>): Promise<(typeof results)[number]> {
+  const businessId = key.business_id;
+
+  let ip: string;
+  try {
+    ip = await resolveVpsIp(client, key);
+  } catch (err) {
+    console.error(`\n========== ${businessId} (vps ${key.hostinger_vps_id}) ==========`);
+    console.error(`[fail] could not resolve the box's IP: ${errText(err)}`);
+    return { businessId, status: "failed", note: `ip-resolve-failed: ${errText(err)}` };
+  }
+
+  console.log(`\n========== ${businessId} (vps ${key.hostinger_vps_id} @ ${ip}) ==========`);
+  console.log(`User     : ${key.ssh_username || "root"}`);
+  console.log(`Commit   : ${source.commit} (runner checkout, not a fetch on this box)`);
+
+  if (DRY_RUN) {
+    console.log("[dry-run] target resolved; not connecting.");
+    return { businessId, status: "skipped", note: "dry-run" };
+  }
+
+  if (!FORCE) {
+    const live = await liveCallCount(businessId);
+    if (live === null || live > 0) {
+      const why =
+        live === null ? "could not check for calls in progress" : `${live} call(s) in progress`;
+      console.log(`[skip] ${why}. Re-run for this tenant later, or pass --force.`);
+      return { businessId, status: "skipped", note: why };
+    }
+  }
+
+  try {
+    const res = await sshExecPinned(key, {
+      host: ip,
+      username: key.ssh_username || "root",
+      privateKeyPem: key.private_key_pem,
+      command: "bash -s",
+      stdin: remoteScript,
+      timeoutMs: 12 * 60 * 1000,
+      onStdout: (c) => process.stdout.write(c),
+      onStderr: (c) => process.stderr.write(c)
+    });
+    console.log(
+      `\n[redeploy-aiflow-render] exitCode=${res.exitCode} signal=${res.signal ?? "none"}`
+    );
+    return res.exitCode === 0
+      ? { businessId, status: "ok" }
+      : {
+          businessId,
+          status: "failed",
+          note: `exitCode=${res.exitCode} signal=${res.signal ?? "none"}`
+        };
+  } catch (err) {
+    console.error(`\n[fail] ssh failed for ${businessId}: ${errText(err)}`);
+    return { businessId, status: "failed", note: `ssh-failed: ${errText(err)}` };
+  }
 }
 
-// Pinned SSH (debug/README security rules): strict host-key verification
-// against the key row's stored fingerprint; first connect captures it.
-const res = await sshExecPinned(key, {
-  host: ip,
-  username: key.ssh_username || "root",
-  privateKeyPem: key.private_key_pem,
-  command: buildRemoteCommand(),
-  timeoutMs: 12 * 60 * 1000,
-  onStdout: (c) => process.stdout.write(c),
-  onStderr: (c) => process.stderr.write(c)
-});
+for (const key of targets) {
+  results.push(await redeployOne(key));
+}
 
-console.log(`\n[redeploy-aiflow-render] exitCode=${res.exitCode} signal=${res.signal ?? "none"}`);
-process.exit(res.exitCode === 0 ? 0 : 1);
+if (ALL || results.length > 1) {
+  console.log("\n================ SUMMARY ================");
+  for (const r of results) {
+    const label = r.status === "ok" ? "OK  " : r.status === "failed" ? "FAIL" : "SKIP";
+    console.log(`  [${label}] ${r.businessId}${r.note ? `: ${r.note}` : ""}`);
+  }
+  const okCount = results.filter((r) => r.status === "ok").length;
+  console.log(`[redeploy-aiflow-render] ${okCount}/${results.length} redeployed`);
+}
+
+const clean = results.every((r) => r.status === "ok" || r.note === "dry-run");
+process.exit(clean ? 0 : 1);
