@@ -98,8 +98,11 @@ function infoFromPicked(picked: PickedSharedCalendar | null): SharedCalendarInfo
 
 /**
  * One list, two answers. The writable calendar is a token we can book on.
- * The readable calendar is any stored id, including one we cannot write,
- * so a later create does not grow a second calendar of the same name.
+ * Busy checks and the employees page use that calendar when it exists,
+ * so open times match the calendar new bookings land on. The readable
+ * calendar is any stored id, including one we cannot write, and is used
+ * only when nothing can be written. A later create does not grow a
+ * second calendar of the same name beside it.
  */
 async function storedSharedCalendars(
   businessId: string,
@@ -155,7 +158,7 @@ export async function getSharedCalendar(businessId: string): Promise<SharedCalen
     const conn = await resolveSharedCalendarHost(businessId);
     if (!conn) return null;
     const stored = await storedSharedCalendars(businessId, conn);
-    return stored.readable;
+    return stored.writable ?? stored.readable;
   } catch (err) {
     logger.warn("shared-calendar: read failed", {
       businessId,
@@ -261,7 +264,8 @@ export async function sharedCalendarStatus(businessId: string): Promise<SharedCa
   try {
     const conn = await resolveSharedCalendarHost(businessId);
     if (!conn) return { calendarId: null, sharedWith: [] };
-    const stored = (await storedSharedCalendars(businessId, conn)).readable;
+    const listed = await storedSharedCalendars(businessId, conn);
+    const stored = listed.writable ?? listed.readable;
     if (!stored) return { calendarId: null, sharedWith: [] };
     const meta = await readConnectionMeta(businessId, stored.conn);
     return { calendarId: meta.calendarId ?? stored.calendarId, sharedWith: meta.acl };

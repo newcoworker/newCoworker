@@ -117,6 +117,59 @@ describe("pickReadableSharedCalendar", () => {
       )?.calendarId
     ).toBe("only");
   });
+
+  it("reads the same calendar a new booking is written to when both providers store one", () => {
+    const preferred = { connectionId: "owner-conn", providerConfigKey: "google" };
+    const both = [
+      row({
+        provider_config_key: "outlook-calendar",
+        connection_id: "ms-conn",
+        metadata: { shared_calendar_id: "outlook-cal" }
+      }),
+      row({
+        connection_id: "team-conn",
+        provider_config_key: "google-calendar",
+        metadata: { shared_calendar_id: "team-cal" }
+      })
+    ];
+    expect(pickReadableSharedCalendar(both, preferred)?.calendarId).toBe("team-cal");
+    expect(pickStoredSharedCalendar(both, preferred)?.calendarId).toBe("team-cal");
+
+    const preferredLive = [
+      row({
+        provider_config_key: "outlook-calendar",
+        connection_id: "ms-conn",
+        metadata: { shared_calendar_id: "outlook-cal" }
+      }),
+      row({
+        connection_id: "other-google",
+        provider_config_key: "google",
+        metadata: { shared_calendar_id: "other-cal" }
+      }),
+      row({
+        connection_id: "owner-conn",
+        provider_config_key: "google",
+        metadata: { shared_calendar_id: "owner-cal" }
+      })
+    ];
+    expect(pickReadableSharedCalendar(preferredLive, preferred)?.calendarId).toBe("owner-cal");
+
+    const stalePreferred = [
+      row({
+        connection_id: "owner-conn",
+        provider_config_key: "google",
+        needs_reauth: true,
+        metadata: { shared_calendar_id: "old" }
+      }),
+      row({
+        connection_id: "team-conn",
+        provider_config_key: "google-calendar",
+        metadata: { shared_calendar_id: "live" }
+      })
+    ];
+    expect(pickReadableSharedCalendar(stalePreferred, preferred)?.calendarId).toBe("live");
+    expect(pickStoredSharedCalendar(stalePreferred, preferred)?.calendarId).toBe("live");
+  });
 });
 
 describe("pickStoredSharedCalendar", () => {

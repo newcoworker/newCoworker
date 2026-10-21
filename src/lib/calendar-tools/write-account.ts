@@ -15,9 +15,10 @@
  * Creating a shared calendar must reuse a stored shared_calendar_id.
  * A second account must not grow another calendar of the same name.
  * An inactive row, a row that needs reauth, or a row on the other
- * provider is not a token this host can write. It still counts as a
- * calendar that already exists, so busy checks keep reading it and a
- * new calendar is not created beside it.
+ * provider is not a token this host can write. When both providers
+ * already store an id, busy checks read the same calendar new bookings
+ * are written to. A stored id that cannot be written is still read
+ * when it is the only one, and a new calendar is not created beside it.
  */
 
 import { providerFromKey } from "@/lib/voice-tools/connections";
@@ -58,13 +59,20 @@ export function sharedCalendarIdFromMetadata(
 
 export type PickedSharedCalendar = SharedCalendarRow & { calendarId: string };
 
+function canWriteSharedRow(row: PickedSharedCalendar): boolean {
+  return row.is_active !== false && row.needs_reauth !== true;
+}
+
 /**
  * A stored shared calendar busy checks must still see.
  *
- * Includes a row that needs reauth, an inactive row, and a row on the
- * other provider. A dead broker row is not a calendar we can read.
- * Prefer the resolved host when it already stores an id, then a row
- * that can still be written, then any remaining stored id.
+ * Prefer a calendar this host can write, so open times are read from
+ * the same calendar new bookings land on. The preferred host's own id
+ * wins when that row can be written. Otherwise the first same-provider
+ * row that can be written. A preferred id that cannot be written is
+ * kept when nothing else on that provider can be written. Then any
+ * row that can be written, then any remaining stored id. A dead broker
+ * row is not a calendar we can read.
  */
 export function pickReadableSharedCalendar(
   rows: readonly SharedCalendarRow[],
@@ -78,11 +86,22 @@ export function pickReadableSharedCalendar(
     stored.push({ ...row, calendarId });
   }
   if (stored.length === 0) return null;
+  const wantedProvider = preferred ? providerFromKey(preferred.providerConfigKey) : null;
+  if (preferred) {
+    const onPreferred = stored.find((row) => sameCalendarAccount(rowToLink(row), preferred));
+    if (onPreferred && canWriteSharedRow(onPreferred)) return onPreferred;
+  }
+  if (wantedProvider) {
+    const sameProvider = stored.find(
+      (row) => providerFromKey(row.provider_config_key) === wantedProvider && canWriteSharedRow(row)
+    );
+    if (sameProvider) return sameProvider;
+  }
   if (preferred) {
     const onPreferred = stored.find((row) => sameCalendarAccount(rowToLink(row), preferred));
     if (onPreferred) return onPreferred;
   }
-  const writable = stored.find((row) => row.is_active !== false && row.needs_reauth !== true);
+  const writable = stored.find((row) => canWriteSharedRow(row));
   return writable ?? stored[0];
 }
 

@@ -137,9 +137,11 @@ Availability reads the booking account's main calendar and the main
 calendar of each account checked on Dashboard, Bookings. A checked
 account is read with its own token. The shared booking calendar
 (`metadata.shared_calendar_id`) is read with the booking token when it
-lives on that same account. When it lives on another account of the
-same provider, that account's token is used. A stored calendar on the
-other provider is not queried with the booking token. On 2026-10-05 the public Discovery Call page
+lives on that same account. When it lives on another account, that
+account's token is used, including when the account is the other
+provider. When both providers already store a calendar id, open times
+use the same calendar new bookings are written to. A stored id that
+cannot be written is still read when it is the only one. On 2026-10-05 the public Discovery Call page
 offered Friday Oct 9 afternoon slots (60 minutes) over a FORM Glamping
 block, 2:30 to 7:30 PM America/Phoenix, that lived only on Brian's
 personal calendar. The shared booking calendar was nearly empty, so the

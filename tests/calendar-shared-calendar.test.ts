@@ -320,6 +320,32 @@ describe("ensureSharedCalendar", () => {
     expect(vi.mocked(workspaceProxyForBusiness)).not.toHaveBeenCalled();
   });
 
+  it("reads the calendar new bookings are written to when both providers store one", async () => {
+    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
+      connRow(),
+      connRow({
+        id: "row-ms",
+        connection_id: "conn-ms",
+        provider_config_key: "outlook-calendar",
+        metadata: { shared_calendar_id: "outlook-cal" }
+      }),
+      connRow({
+        id: "row-team",
+        connection_id: "conn-team",
+        provider_config_key: "google",
+        metadata: { shared_calendar_id: "team-cal" }
+      })
+    ]);
+    const expected = {
+      calendarId: "team-cal",
+      conn: { provider: "google", connectionId: "conn-team", providerConfigKey: "google" }
+    };
+    expect(await getSharedCalendar(BIZ)).toEqual(expected);
+    expect(await ensureSharedCalendar(BIZ)).toEqual(expected);
+    expect(await sharedCalendarStatus(BIZ)).toEqual({ calendarId: "team-cal", sharedWith: [] });
+    expect(vi.mocked(workspaceProxyForBusiness)).not.toHaveBeenCalled();
+  });
+
   it("does not create a second calendar when a stored id cannot be written", async () => {
     vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
       connRow(),
@@ -344,6 +370,10 @@ describe("ensureSharedCalendar", () => {
         connectionId: "conn-ms",
         providerConfigKey: "outlook-calendar"
       }
+    });
+    expect(await sharedCalendarStatus(BIZ)).toEqual({
+      calendarId: "outlook-cal",
+      sharedWith: []
     });
     expect(await ensureSharedCalendar(BIZ)).toBeNull();
     expect(vi.mocked(workspaceProxyForBusiness)).not.toHaveBeenCalled();
