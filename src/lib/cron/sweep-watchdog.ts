@@ -83,6 +83,8 @@ export const SWEEP_EXPECTATIONS: Record<
     slowMs: LONG_RUN_SLOW_MS[1800]
   },
   "tendlc-attach-retry": { maxGapMinutes: 60, schedule: "*/5 * * * *" },
+  // Every fifteen minutes. Setmore's own feed can lag much longer than this.
+  "setmore-ical-sweep": { maxGapMinutes: 60, schedule: "*/15 * * * *" },
   // Hourly.
   "aiflow-library-refresh": { maxGapMinutes: 150, schedule: "7 * * * *" },
   // Daily.

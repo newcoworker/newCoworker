@@ -49,11 +49,19 @@ vi.mock("@/lib/calendar-tools/waitlist-resolve", () => ({
   resolveWaitlistAfterBooking: vi.fn()
 }));
 vi.mock("@/lib/logger", () => ({ logger: { warn: vi.fn() } }));
+vi.mock("@/lib/setmore/link", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/setmore/link")>("@/lib/setmore/link");
+  return {
+    ...actual,
+    readSetmoreLinkMode: vi.fn(async () => null)
+  };
+});
 
 import {
   cancelCalendarAppointment,
   rescheduleCalendarAppointment
 } from "@/lib/calendar-tools/reschedule";
+import { readSetmoreLinkMode } from "@/lib/setmore/link";
 import { resolveCalendarConnection } from "@/lib/voice-tools/connections";
 import { workspaceProxyForBusiness } from "@/lib/workspace/proxy";
 import { getSharedCalendar } from "@/lib/calendar-tools/shared-calendar";
@@ -140,6 +148,7 @@ const MIRROR_CLAIM = { ...CLAIM, sharedCalendarEventId: "mirror-1" };
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.mocked(readSetmoreLinkMode).mockResolvedValue(null);
   // Full reset (not just clear): clearAllMocks leaves mockResolvedValueOnce
   // queues intact, so a test that queues more responses than it consumes
   // would silently shift the next test's queue.
@@ -1626,5 +1635,38 @@ describe("resolution by attendee name", () => {
     expect(ambiguous.detail).toBe("multiple_matches");
     // Nothing was deleted while the model still has to ask.
     expect(vi.mocked(workspaceProxyForBusiness)).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("Setmore link mode on move and cancel", () => {
+  it("tells the model to text the Setmore link instead of moving a Google event", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue({
+      provider: "google",
+      connectionId: "g",
+      providerConfigKey: "google"
+    } as never);
+    vi.mocked(readSetmoreLinkMode).mockResolvedValue({ url: "https://setmore.com/book/scar" });
+    const result = await rescheduleCalendarAppointment(BIZ, RESCHEDULE_ARGS);
+    expect(result.detail).toBe("setmore_link_only");
+    expect(result.data).toMatchObject({ changed: false, bookingLink: "https://setmore.com/book/scar" });
+    expect(vi.mocked(workspaceProxyForBusiness)).not.toHaveBeenCalled();
+  });
+
+  it("tells the model to text the Setmore link instead of canceling", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(null as never);
+    vi.mocked(readSetmoreLinkMode).mockResolvedValue({ url: "https://setmore.com/book/scar" });
+    const result = await cancelCalendarAppointment(BIZ, { attendeePhone: PHONE });
+    expect(result.detail).toBe("setmore_link_only");
+    expect(String(result.message)).toContain("cancel");
+  });
+
+  it("does not short-circuit a Vagaro move", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(VAGARO_CONN);
+    vi.mocked(readSetmoreLinkMode).mockResolvedValue({ url: "https://setmore.com/book/scar" });
+    vi.mocked(findUpcomingBookingClaim).mockResolvedValue(CLAIM);
+    const moved = { ok: true, data: { eventId: "evt-1", provider: "vagaro", rescheduled: true } };
+    vi.mocked(rescheduleVagaroAppointment).mockResolvedValue(moved as never);
+    expect(await rescheduleCalendarAppointment(BIZ, RESCHEDULE_ARGS)).toBe(moved);
+    expect(vi.mocked(readSetmoreLinkMode)).not.toHaveBeenCalled();
   });
 });

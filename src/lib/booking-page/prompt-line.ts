@@ -24,6 +24,7 @@ import { listMeetingTypes, visibleMeetingTypes } from "@/lib/booking-page/meetin
 import { getBusiness } from "@/lib/db/businesses";
 import { resolveCalendarConnection } from "@/lib/voice-tools/connections";
 import { pickCalendlyEventType } from "@/lib/calendar-tools/calendly";
+import { nativeBookingSuppressed, readSetmoreLinkMode } from "@/lib/setmore/link";
 import { logger } from "@/lib/logger";
 
 /**
@@ -58,7 +59,7 @@ export type PublicBookingLink = {
 
 export type SchedulingLink = PublicBookingLink & {
   /** Which surface actually takes the booking. */
-  kind: "booking_page" | "calendly";
+  kind: "booking_page" | "calendly" | "setmore";
 };
 
 /**
@@ -81,6 +82,7 @@ export async function publicBookingLink(
   businessId: string,
   opts: { provisionIfMissing?: boolean } = {}
 ): Promise<PublicBookingLink | null> {
+  if (await nativeBookingSuppressed(businessId)) return null;
   let page = await getBookingPageForBusiness(businessId);
   if (!page && opts.provisionIfMissing) {
     try {
@@ -151,6 +153,15 @@ export async function schedulingLink(businessId: string): Promise<SchedulingLink
   // Vagaro and Acuity merchants book on their own site, and we do not hold
   // its URL, so there is no link to hand out at all.
   if (conn?.provider === "vagaro" || conn?.provider === "acuity" || conn?.provider === "cal") return null;
+  const setmore = await readSetmoreLinkMode(businessId);
+  if (setmore) {
+    return {
+      url: setmore.url,
+      title: "Setmore",
+      meetings: [],
+      kind: "setmore"
+    };
+  }
   // Provision on first need: the same rule as the dashboard's first view,
   // and only reachable for the providers the page supports (the Vagaro,
   // Acuity and Calendly branches above never get here).
@@ -211,7 +222,11 @@ export function formatBookingLinkPromptLine(link: SchedulingLink): string {
   // takes the booking and no branch needs a made-up default.
   const [only] = link.meetings;
   const surface =
-    link.kind === "calendly"
+    link.kind === "setmore"
+      ? `This business schedules through Setmore: ${link.url}. The appointment is NOT booked ` +
+        `until the person finishes on that page. Text them that exact link. Never say the ` +
+        `booking is confirmed, and never invent a held time.`
+      : link.kind === "calendly"
       ? `This business schedules through Calendly: ${link.url} (the event is called ` +
         `"${link.title}"${only ? ` and runs ${only.durationMinutes} minutes` : ""}).`
       : link.meetings.length > 1

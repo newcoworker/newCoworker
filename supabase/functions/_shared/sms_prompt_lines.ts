@@ -78,9 +78,10 @@ export const SMS_GROUNDED_ACTIONS_LINE =
   "cancel an existing appointment ONLY with calendar_reschedule_appointment " +
   "or calendar_cancel_appointment, never by booking another appointment. If " +
   "calendar_book_appointment returns detail booking_link_created with a " +
-  "bookingLink (Calendly accounts), the appointment is NOT booked yet: " +
+  "bookingLink (Calendly, or a saved Setmore booking page), the appointment is NOT booked yet: " +
   "send the texter that link and ask them to complete the booking " +
-  "there; never describe it as confirmed. " +
+  "there; never describe it as confirmed. detail setmore_link_only means the same: " +
+  "text bookingLink and do not offer times as if they were held. " +
   "send_email sends a plain text email; it is NOT a calendar invite, so " +
   "never call it one. A real calendar invite only goes out when the " +
   "booking succeeded WITH the texter's email address on it. If they " +

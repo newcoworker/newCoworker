@@ -20,6 +20,10 @@ vi.mock("@/lib/db/businesses", () => ({ getBusiness: vi.fn() }));
 vi.mock("@/lib/voice-tools/connections", () => ({ resolveCalendarConnection: vi.fn() }));
 vi.mock("@/lib/calendar-tools/calendly", () => ({ pickCalendlyEventType: vi.fn() }));
 vi.mock("@/lib/logger", () => ({ logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn() } }));
+vi.mock("@/lib/setmore/link", () => ({
+  nativeBookingSuppressed: vi.fn(async () => false),
+  readSetmoreLinkMode: vi.fn(async () => null)
+}));
 
 import {
   bookingLinkPromptLine,
@@ -34,6 +38,7 @@ import { getBusiness } from "@/lib/db/businesses";
 import { resolveCalendarConnection } from "@/lib/voice-tools/connections";
 import { pickCalendlyEventType } from "@/lib/calendar-tools/calendly";
 import { logger } from "@/lib/logger";
+import { nativeBookingSuppressed, readSetmoreLinkMode } from "@/lib/setmore/link";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
 const mockPage = vi.mocked(getBookingPageForBusiness);
@@ -63,6 +68,8 @@ function meeting(name: string, over: Record<string, unknown> = {}) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.mocked(nativeBookingSuppressed).mockResolvedValue(false);
+  vi.mocked(readSetmoreLinkMode).mockResolvedValue(null);
   vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://www.newcoworker.com/");
   mockPage.mockResolvedValue(PAGE as never);
   mockUpsert.mockResolvedValue(PAGE as never);
@@ -468,5 +475,43 @@ describe("outreachSchedulingLink (a cold email names the meeting)", () => {
 
     mockConn.mockResolvedValue({ provider: "cal" } as never);
     expect(await outreachSchedulingLink(BIZ, "m-discovery")).toBeNull();
+  });
+});
+
+describe("Setmore scheduling link", () => {
+  it("hides the native page when the owner turned it off", async () => {
+    vi.mocked(nativeBookingSuppressed).mockResolvedValue(true);
+    expect(await publicBookingLink(BIZ)).toBeNull();
+    expect(mockUpsert).not.toHaveBeenCalled();
+  });
+
+  it("prefers the Setmore URL over the native page", async () => {
+    vi.mocked(readSetmoreLinkMode).mockResolvedValue({ url: "https://setmore.com/book/scar" });
+    expect(await schedulingLink(BIZ)).toEqual({
+      url: "https://setmore.com/book/scar",
+      title: "Setmore",
+      meetings: [],
+      kind: "setmore"
+    });
+    expect(mockUpsert).not.toHaveBeenCalled();
+  });
+
+  it("tells the model the Setmore visit is not a booking", () => {
+    const line = formatBookingLinkPromptLine({
+      url: "https://setmore.com/book/scar",
+      title: "Setmore",
+      meetings: [],
+      kind: "setmore"
+    });
+    expect(line).toContain("NOT booked");
+    expect(line).toContain("https://setmore.com/book/scar");
+    expect(line).not.toContain("minutes");
+  });
+
+  it("keeps Vagaro silent even if a Setmore URL is saved", async () => {
+    mockConn.mockResolvedValue({ provider: "vagaro" } as never);
+    vi.mocked(readSetmoreLinkMode).mockResolvedValue({ url: "https://setmore.com/book/scar" });
+    expect(await schedulingLink(BIZ)).toBeNull();
+    expect(vi.mocked(readSetmoreLinkMode)).not.toHaveBeenCalled();
   });
 });
