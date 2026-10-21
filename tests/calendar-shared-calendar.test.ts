@@ -320,7 +320,7 @@ describe("ensureSharedCalendar", () => {
     expect(vi.mocked(workspaceProxyForBusiness)).not.toHaveBeenCalled();
   });
 
-  it("does not reuse a stored calendar from the other provider or a row that needs reauth", async () => {
+  it("does not create a second calendar when a stored id cannot be written", async () => {
     vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
       connRow(),
       connRow({
@@ -337,13 +337,54 @@ describe("ensureSharedCalendar", () => {
         metadata: { shared_calendar_id: "stale-cal" }
       })
     ]);
-    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: { id: "fresh-cal" } } as never);
-    expect(await ensureSharedCalendar(BIZ)).toEqual({ calendarId: "fresh-cal", conn: GOOGLE_CONN });
+    expect(await getSharedCalendar(BIZ)).toEqual({
+      calendarId: "outlook-cal",
+      conn: {
+        provider: "microsoft",
+        connectionId: "conn-ms",
+        providerConfigKey: "outlook-calendar"
+      }
+    });
+    expect(await ensureSharedCalendar(BIZ)).toBeNull();
+    expect(vi.mocked(workspaceProxyForBusiness)).not.toHaveBeenCalled();
+
+    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
+      connRow(),
+      connRow({
+        id: "row-stale",
+        connection_id: "conn-stale",
+        provider_config_key: "google",
+        needs_reauth: true,
+        metadata: { shared_calendar_id: "stale-cal" }
+      })
+    ]);
+    expect(await getSharedCalendar(BIZ)).toEqual({
+      calendarId: "stale-cal",
+      conn: { provider: "google", connectionId: "conn-stale", providerConfigKey: "google" }
+    });
+    expect(await ensureSharedCalendar(BIZ)).toBeNull();
+  });
+
+  it("deletes a calendar it just created when the only stored id cannot be written", async () => {
+    vi.mocked(listWorkspaceOAuthConnections)
+      .mockResolvedValueOnce([connRow()])
+      .mockResolvedValueOnce([
+        connRow(),
+        connRow({
+          connection_id: "conn-stale",
+          provider_config_key: "google",
+          needs_reauth: true,
+          metadata: { shared_calendar_id: "stale-cal" }
+        })
+      ]);
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: { id: "cal-dup" } } as never);
+    expect(await ensureSharedCalendar(BIZ)).toBeNull();
     expect(vi.mocked(workspaceProxyForBusiness)).toHaveBeenCalledWith(
       BIZ,
       { connectionId: "conn-1", providerConfigKey: "google-calendar" },
-      expect.objectContaining({ method: "POST", data: { summary: SHARED_CALENDAR_NAME } })
+      { endpoint: "/calendar/v3/calendars/cal-dup", method: "DELETE" }
     );
+    expect(vi.mocked(upsertWorkspaceOAuthConnection)).not.toHaveBeenCalled();
   });
 
   it("does not reuse a dead broker row's calendar id", async () => {

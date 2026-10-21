@@ -12,11 +12,12 @@
  * a second busy check: that calendar is already read, and overlapping
  * intervals from the shared calendar and the copy are one appointment.
  *
- * Creating a shared calendar must reuse a stored shared_calendar_id on
- * another live connection of the same provider. A second account must not
- * grow another calendar of the same name. An inactive row, a row that
- * needs reauth, or a row on the other provider is not a calendar this
- * token can write, so it does not block creating one on the live host.
+ * Creating a shared calendar must reuse a stored shared_calendar_id.
+ * A second account must not grow another calendar of the same name.
+ * An inactive row, a row that needs reauth, or a row on the other
+ * provider is not a token this host can write. It still counts as a
+ * calendar that already exists, so busy checks keep reading it and a
+ * new calendar is not created beside it.
  */
 
 import { providerFromKey } from "@/lib/voice-tools/connections";
@@ -58,14 +59,41 @@ export function sharedCalendarIdFromMetadata(
 export type PickedSharedCalendar = SharedCalendarRow & { calendarId: string };
 
 /**
+ * A stored shared calendar busy checks must still see.
+ *
+ * Includes a row that needs reauth, an inactive row, and a row on the
+ * other provider. A dead broker row is not a calendar we can read.
+ * Prefer the resolved host when it already stores an id, then a row
+ * that can still be written, then any remaining stored id.
+ */
+export function pickReadableSharedCalendar(
+  rows: readonly SharedCalendarRow[],
+  preferred: CalendarAccountLink | null
+): PickedSharedCalendar | null {
+  const stored: PickedSharedCalendar[] = [];
+  for (const row of rows) {
+    if (isDeadNangoWorkspaceTransport(row.transport)) continue;
+    const calendarId = sharedCalendarIdFromMetadata(row.metadata);
+    if (!calendarId) continue;
+    stored.push({ ...row, calendarId });
+  }
+  if (stored.length === 0) return null;
+  if (preferred) {
+    const onPreferred = stored.find((row) => sameCalendarAccount(rowToLink(row), preferred));
+    if (onPreferred) return onPreferred;
+  }
+  const writable = stored.find((row) => row.is_active !== false && row.needs_reauth !== true);
+  return writable ?? stored[0];
+}
+
+/**
  * The stored shared calendar, if a connection can still be written.
  *
  * Prefer the connection the resolver would write on when THAT row already
  * stores an id. Otherwise reuse the first other row of the same provider
  * that is still active and does not need reauth. A dead broker row, a
  * disabled row, a row that needs reauth, or a row on the other provider
- * is not a calendar this token can write, so it does not block creating
- * one on the live host.
+ * is not a calendar this token can write.
  */
 export function pickStoredSharedCalendar(
   rows: readonly SharedCalendarRow[],

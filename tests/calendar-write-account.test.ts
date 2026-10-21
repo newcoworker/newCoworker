@@ -9,6 +9,7 @@
 import { describe, expect, it } from "vitest";
 import {
   alreadyWrittenLink,
+  pickReadableSharedCalendar,
   canonicalFromChoice,
   effectiveWriteTargets,
   mergeWrittenCalendars,
@@ -75,6 +76,46 @@ describe("sharedCalendarIdFromMetadata", () => {
     expect(sharedCalendarIdFromMetadata({ shared_calendar_id: 4 })).toBeNull();
     expect(sharedCalendarIdFromMetadata(null)).toBeNull();
     expect(sharedCalendarIdFromMetadata(undefined)).toBeNull();
+  });
+});
+
+describe("pickReadableSharedCalendar", () => {
+  it("keeps a stored id busy checks must still see", () => {
+    expect(pickReadableSharedCalendar([], null)).toBeNull();
+    expect(
+      pickReadableSharedCalendar(
+        [row({ transport: "nango", metadata: { shared_calendar_id: "dead" } })],
+        null
+      )
+    ).toBeNull();
+    expect(
+      pickReadableSharedCalendar([row({ metadata: { shared_calendar_id: "  " } })], team)
+    ).toBeNull();
+    expect(
+      pickReadableSharedCalendar(
+        [row({ needs_reauth: true, metadata: { shared_calendar_id: "stale" }, connection_id: "owner-conn", provider_config_key: "google" })],
+        { connectionId: "owner-conn", providerConfigKey: "google" }
+      )?.calendarId
+    ).toBe("stale");
+    expect(
+      pickReadableSharedCalendar(
+        [
+          row({ needs_reauth: true, metadata: { shared_calendar_id: "stale" }, connection_id: "stale" }),
+          row({
+            provider_config_key: "outlook-calendar",
+            connection_id: "ms-conn",
+            metadata: { shared_calendar_id: "outlook-cal" }
+          })
+        ],
+        { connectionId: "owner-conn", providerConfigKey: "google" }
+      )?.calendarId
+    ).toBe("outlook-cal");
+    expect(
+      pickReadableSharedCalendar(
+        [row({ is_active: false, needs_reauth: true, metadata: { shared_calendar_id: "only" }, connection_id: "only" })],
+        null
+      )?.calendarId
+    ).toBe("only");
   });
 });
 
