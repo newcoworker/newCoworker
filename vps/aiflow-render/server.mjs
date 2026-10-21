@@ -57,8 +57,12 @@
  * /api/integrations/custom/credentials endpoint), reusing a per-tenant browser
  * context so the session cookie is cached across calls.
  *
- * EXTRACT mode (no `actions`) only READS the page, it fills + submits the
- * login form and never clicks lead-page buttons. ACTION mode (the worker's
+ * EXTRACT mode (no `actions`) only READS the page: it fills + submits the
+ * login form and never clicks lead-page buttons. The one exception is a known
+ * ReferralExchange announcement (the QuickConnect "NEW FEATURE" dialog): before
+ * the lead text is read and the screenshot is taken, that dialog is closed via
+ * its X, "I'll Do This Later", or Escape. A miss does not fail the browse.
+ * ACTION mode (the worker's
  * browse_action step) performs an owner-authored ordered click/fill sequence,
  * e.g. posting a "still trying to contact" update on a lead timeline, and
  * returns { finalUrl, actionsCompleted, text, html } (+ screenshotBase64 when
@@ -97,7 +101,8 @@ import {
   parseActions,
   performActions,
   waitForExpectedText,
-  checkActions
+  checkActions,
+  dismissReferralExchangeAnnouncements
 } from "./actions.mjs";
 // Same reasoning for the login form: see the Clever 2026-08-17 incident in
 // login.mjs for why the submit control needs an enabled check and a blur, and
@@ -678,6 +683,21 @@ async function readPageText(page) {
   }
 }
 
+/**
+ * Close a ReferralExchange announcement (the QuickConnect "NEW FEATURE"
+ * dialog) before the lead page is read or screenshotted. Best-effort: no
+ * modal, a missed click, and a thrown page error must not stop the lead
+ * text or the screenshot from going out.
+ */
+async function dismissAnnouncementsBeforeCapture(page) {
+  try {
+    await dismissReferralExchangeAnnouncements(page);
+  } catch {
+    // dismissReferralExchangeAnnouncements already swallows its own errors.
+    // This catch is the backstop so a future throw still cannot fail the browse.
+  }
+}
+
 /** Capture a height-capped full-width JPEG of the page as base64, or null. */
 async function captureScreenshot(page) {
   try {
@@ -912,6 +932,10 @@ async function respondWithActions(
   // Return the post-action page text/html alongside the count so the worker can
   // extract lead fields in the SAME credentialed pass that accepted the lead
   // (no second navigation). Best-effort: a read failure still reports success.
+  // Dismiss announcement dialogs first so the attached lead screenshot is the
+  // page, not a "NEW FEATURE" modal. Failure shots above stay as they were:
+  // a stuck dialog is the evidence. A miss here must not fail the action.
+  await dismissAnnouncementsBeforeCapture(page);
   let text = "";
   let html = "";
   await settlePage(page);
@@ -1096,6 +1120,7 @@ const renderHandler = async (req, res) => {
               forEachMatch,
               expectText
             );
+      await dismissAnnouncementsBeforeCapture(page);
       const html = await page.content();
       const text = await readPageText(page);
       const screenshotBase64 =
@@ -1196,6 +1221,7 @@ const renderHandler = async (req, res) => {
             expectText
           );
 
+    await dismissAnnouncementsBeforeCapture(page);
     const html = await page.content();
     const text = await readPageText(page);
     const screenshotBase64 =
