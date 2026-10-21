@@ -133,10 +133,13 @@ copy said 15, the click path booked 60, and the reply path booked 30.
 visitor actually books.
 
 **Personal calendars block the page when that account is checked.**
-Availability reads the booking account's main calendar, the shared
-booking calendar (`metadata.shared_calendar_id`), and the main calendar
-of each account checked on Dashboard, Bookings. A checked account is
-read with its own token. On 2026-10-05 the public Discovery Call page
+Availability reads the booking account's main calendar and the main
+calendar of each account checked on Dashboard, Bookings. A checked
+account is read with its own token. The shared booking calendar
+(`metadata.shared_calendar_id`) is read with the booking token when it
+lives on that same account. When it lives on another account of the
+same provider, that account's token is used. A stored calendar on the
+other provider is not queried with the booking token. On 2026-10-05 the public Discovery Call page
 offered Friday Oct 9 afternoon slots (60 minutes) over a FORM Glamping
 block, 2:30 to 7:30 PM America/Phoenix, that lived only on Brian's
 personal calendar. The shared booking calendar was nearly empty, so the

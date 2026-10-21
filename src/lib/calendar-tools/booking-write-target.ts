@@ -84,9 +84,18 @@ export async function describeBookingWrite(businessId: string): Promise<BookingW
         calendarId: shared.calendarId
       }
     : null;
+  const bookingProvider = capable.booking?.provider ?? null;
+  const matchesBookingProvider = (provider: string) =>
+    bookingProvider === null || provider === bookingProvider;
   const rawChosen = policy.writeAccountRef ?? null;
   const chosenAccount = rawChosen ? accounts.find((account) => account.ref === rawChosen) : null;
-  const chosenRef = chosenAccount && !chosenAccount.needsReauth ? rawChosen : null;
+  // A choice the booking connection cannot write (the other provider) is
+  // ignored. Treating it as canonical would skip the stored shared calendar
+  // and then discard the choice, so the booking would miss that calendar.
+  const chosenRef =
+    chosenAccount && !chosenAccount.needsReauth && matchesBookingProvider(chosenAccount.provider)
+      ? rawChosen
+      : null;
   const write = resolveWriteAccount(accounts, chosenRef, stored, booking);
   const busy = pickBusyReadAccount(accounts, ownerEmail, booking);
   const visibility = planOwnerVisibility({
@@ -126,7 +135,7 @@ export async function describeBookingWrite(businessId: string): Promise<BookingW
     ownerCopyRef: visibility.copyRef,
     ownerWriteSuppressed: policy.ownerWriteSuppressed === true,
     writeAccountChoices: accounts
-      .filter((account) => !account.needsReauth)
+      .filter((account) => !account.needsReauth && matchesBookingProvider(account.provider))
       .map((account) => ({
         ref: account.ref,
         email: account.email,

@@ -140,13 +140,17 @@ export function BusyCalendarsCard({ businessId }: { businessId: string }) {
     [api, applyBody, t]
   );
 
-  const listsFrom = (accounts: Account[]) => ({
+  const listsFrom = (accounts: Account[], busyReadRef: string | null) => ({
     readExclusions: accounts.filter((row) => !row.alwaysIncluded && !row.selected).map((row) => row.ref),
-    writeExtras: accounts.filter((row) => row.canWrite && row.write).map((row) => row.ref)
+    // The busy-read account's checkbox is the owner-copy switch. It is not
+    // a write extra, or a later choice of that account would book it twice.
+    writeExtras: accounts
+      .filter((row) => row.canWrite && row.write && row.ref !== busyReadRef)
+      .map((row) => row.ref)
   });
 
   const settingsFrom = (accounts: Account[], loadedNow: Loaded) => ({
-    ...listsFrom(accounts),
+    ...listsFrom(accounts, loadedNow.busyReadRef),
     writeAccountRef: loadedNow.chosenWriteAccountRef,
     ownerWriteSuppressed: loadedNow.ownerWriteSuppressed
   });
@@ -175,7 +179,7 @@ export function BusyCalendarsCard({ businessId }: { businessId: string }) {
         ? !turningOn
         : loaded.ownerWriteSuppressed;
     void save({
-      ...listsFrom(accounts),
+      ...listsFrom(accounts, loaded.busyReadRef),
       writeAccountRef: loaded.chosenWriteAccountRef,
       ownerWriteSuppressed
     });
@@ -184,7 +188,7 @@ export function BusyCalendarsCard({ businessId }: { businessId: string }) {
   const chooseWriteAccount = (ref: string) => {
     if (!loaded) return;
     void save({
-      ...listsFrom(loaded.accounts),
+      ...listsFrom(loaded.accounts, loaded.busyReadRef),
       writeAccountRef: ref.length > 0 ? ref : null,
       ownerWriteSuppressed: loaded.ownerWriteSuppressed
     });

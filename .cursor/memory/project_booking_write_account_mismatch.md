@@ -7,3 +7,5 @@ The booking page can read busy time from the owner's Google account and write th
 `calendar_booking_dedupe.written_calendars` records each calendar the event was written to. `shared_calendar_event_id` stays the non-Google mirror only. A Google booking has `event_id` set and `shared_calendar_event_id` null.
 
 Reschedule and cancel still do not move the owner copy or the extra copies. The ids are stored so a later change can.
+
+Busy reads use the shared calendar's own token when that calendar is on another account of the same provider. A shared calendar on the other provider is not queried with the booking token. The owner-copy checkbox is not stored in `calendar_write_extras`. A copy is skipped when that connection already received the booking. A write choice whose provider does not match the booking connection is ignored, so the stored shared calendar is still used.

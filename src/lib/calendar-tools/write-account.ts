@@ -259,6 +259,30 @@ export type WrittenCalendarRecord = {
   providerConfigKey: string | null;
 };
 
+/**
+ * The connection that already received the booking event.
+ *
+ * A later copy onto that same connection would insert the event twice.
+ * The first booking record wins. Anything else in the list is ignored.
+ */
+export function alreadyWrittenLink(
+  records: readonly unknown[]
+): { connectionId: string; providerConfigKey: string } | null {
+  for (const raw of records) {
+    if (!raw || typeof raw !== "object") continue;
+    const record = raw as Partial<WrittenCalendarRecord>;
+    if (record.role !== "booking") continue;
+    if (typeof record.connectionId !== "string" || typeof record.providerConfigKey !== "string") {
+      continue;
+    }
+    const connectionId = record.connectionId.trim();
+    const providerConfigKey = record.providerConfigKey.trim();
+    if (!connectionId || !providerConfigKey) continue;
+    return { connectionId, providerConfigKey };
+  }
+  return null;
+}
+
 const WRITTEN_ROLES = new Set(["booking", "owner", "extra", "mirror"]);
 const WRITTEN_CALENDAR_CAP = 20;
 

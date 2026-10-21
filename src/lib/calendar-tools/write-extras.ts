@@ -6,7 +6,8 @@
  * These copies carry no attendees and ask Google not to email anyone, so
  * the guest is not invited twice. A copy failure does not undo the booking.
  * The event ids are stored on the booking row. Reschedule and cancel still
- * do not move these copies.
+ * do not move these copies. A connection that already received the booking
+ * is not copied again.
  */
 import { workspaceProxyForBusiness } from "@/lib/workspace/proxy";
 import { bookCaldavAppointment } from "@/lib/calendar-tools/caldav";
@@ -42,7 +43,8 @@ type WriteTarget = {
 
 export async function mirrorBookingToWriteExtras(
   businessId: string,
-  event: WriteExtraEvent
+  event: WriteExtraEvent,
+  alreadyWritten?: { connectionId: string; providerConfigKey: string } | null
 ): Promise<WriteExtraMirror> {
   const written: string[] = [];
   const failures: string[] = [];
@@ -81,9 +83,16 @@ export async function mirrorBookingToWriteExtras(
       if (extra.ref === ref) targets.push(extra);
     }
   }
+  const pending = targets.filter((target) => {
+    if (!alreadyWritten) return true;
+    return (
+      target.connectionId !== alreadyWritten.connectionId ||
+      target.providerConfigKey !== alreadyWritten.providerConfigKey
+    );
+  });
   const start = new Date(event.startIso);
   const end = new Date(event.endIso);
-  for (const extra of targets) {
+  for (const extra of pending) {
     try {
       const eventId = await writeOne(businessId, extra, event, start, end);
       if (eventId) {

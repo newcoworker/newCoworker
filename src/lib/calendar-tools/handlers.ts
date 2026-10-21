@@ -38,7 +38,9 @@ import {
   type BookingWritePlan
 } from "@/lib/calendar-tools/booking-write-target";
 import {
+  alreadyWrittenLink,
   mergeWrittenCalendars,
+  sameCalendarAccount,
   writtenCalendarRecord
 } from "@/lib/calendar-tools/write-account";
 import {
@@ -442,7 +444,9 @@ export function computeFreeSlots(
  *
  * A failure on primary or the shared write calendar marks the answer
  * incomplete, and so does an out-of-office read that runs out of page
- * budget.
+ * budget. A shared calendar on another account of the same provider is
+ * read with that account's token. A shared calendar on the other
+ * provider is not queried with this token.
  */
 export async function getWorkspaceBusyBlocks(
   businessId: string,
@@ -460,9 +464,26 @@ export async function getWorkspaceBusyBlocks(
     // the day grid every consumer offers from is business-local, and "out
     // Friday" means THAT Friday wherever the calendar's zone setting sits.
     const timeZone = await resolveToolTimezone(businessId, undefined);
+    // This token can see the shared calendar only when that calendar is on
+    // this same account, or when no host was stored. Another account is
+    // read below with its own token. The other provider is left out.
+    const sharedOnThisToken =
+      !!shared &&
+      (!shared.conn ||
+        (shared.conn.provider === conn.provider && sameCalendarAccount(shared.conn, conn)));
     const calendarIds = googleFreeBusyCalendarIds({
-      sharedCalendarId: shared?.calendarId ?? null
+      sharedCalendarId: shared && sharedOnThisToken ? shared.calendarId : null
     });
+    const foreignShared =
+      shared?.conn &&
+      shared.conn.provider === conn.provider &&
+      !sameCalendarAccount(shared.conn, conn)
+        ? {
+            connectionId: shared.conn.connectionId,
+            providerConfigKey: shared.conn.providerConfigKey,
+            calendarId: shared.calendarId
+          }
+        : null;
     // freeBusy and the per-calendar out-of-office reads are independent, and
     // a public page load sits behind this fetch, so they run concurrently.
     const [res, ...oooReads] = await Promise.all([
@@ -517,6 +538,43 @@ export async function getWorkspaceBusyBlocks(
       }
       busy.push(...read.busy);
       complete = complete && read.complete;
+    }
+    if (foreignShared) {
+      try {
+        const foreign = await workspaceProxyForBusiness(
+          businessId,
+          {
+            connectionId: foreignShared.connectionId,
+            providerConfigKey: foreignShared.providerConfigKey
+          },
+          {
+            endpoint: "/calendar/v3/freeBusy",
+            method: "POST",
+            data: {
+              timeMin: windowStart.toISOString(),
+              timeMax: windowEnd.toISOString(),
+              items: [{ id: foreignShared.calendarId }]
+            }
+          }
+        );
+        if (!foreign) {
+          complete = false;
+        } else {
+          const foreignData = (foreign.data ?? {}) as FreeBusyBody;
+          const foreignBlocks = Object.values(foreignData.calendars ?? {}).flatMap(
+            (entry) => entry.busy ?? []
+          );
+          for (const block of foreignBlocks) {
+            busy.push({ start: new Date(block.start), end: new Date(block.end) });
+          }
+        }
+      } catch (err) {
+        logger.warn("google freeBusy could not read the shared calendar on its own account", {
+          businessId,
+          error: err instanceof Error ? err.message : String(err)
+        });
+        complete = false;
+      }
     }
     return withSelectedBusySources(businessId, conn, { busy, complete }, windowStart, windowEnd);
   }
@@ -599,12 +657,21 @@ export async function getWorkspaceBusyBlocks(
       }));
   }
 
-  // getSchedule only covers the default calendar; pull the shared
-  // NewCoworker calendar's events separately and merge them in.
-  if (shared) {
+  // getSchedule only covers the default calendar. Read the shared
+  // calendar with the account that owns it. A calendar on the other
+  // provider cannot be read with this token, so it is left out. A
+  // missing host keeps the booking token, which still fails closed
+  // when that read returns nothing.
+  if (shared && (!shared.conn || shared.conn.provider === conn.provider)) {
+    const sharedLink = shared.conn
+      ? {
+          connectionId: shared.conn.connectionId,
+          providerConfigKey: shared.conn.providerConfigKey
+        }
+      : conn;
     const sharedBusy = await readCalendarViewBusy(
       businessId,
-      conn,
+      sharedLink,
       `/v1.0/me/calendars/${encodeURIComponent(shared.calendarId)}/calendarView`,
       windowStart,
       windowEnd
@@ -1054,12 +1121,16 @@ export async function bookCalendarAppointment(
     ]
       .filter((line) => line && line.trim().length > 0)
       .join("\n");
-    const copied = await mirrorBookingToWriteExtras(businessId, {
-      summary: args.summary,
-      startIso: args.startIso,
-      endIso: args.endIso,
-      description
-    });
+    const copied = await mirrorBookingToWriteExtras(
+      businessId,
+      {
+        summary: args.summary,
+        startIso: args.startIso,
+        endIso: args.endIso,
+        description
+      },
+      alreadyWrittenLink(bookingRecords)
+    );
     extraMirror = {
       written: copied.written,
       failures: copied.failures,

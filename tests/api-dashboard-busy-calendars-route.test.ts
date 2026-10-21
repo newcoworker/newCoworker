@@ -427,4 +427,26 @@ describe("busy calendar write account choice", () => {
     });
     expect(rejected.status).toBe(400);
   });
+
+  it("does not store the busy-read account as a write extra", async () => {
+    vi.mocked(listBusySourceAccounts).mockResolvedValue(accountsWithExtra() as never);
+    vi.mocked(describeBookingWrite).mockResolvedValue({
+      ...quietWrite(),
+      writeAccountRef: "workspace:44444444-4444-4444-8444-444444444444",
+      busyReadRef: BOOKING_REF,
+      writeAccountChoices: [
+        { ref: BOOKING_REF, email: "owner@example.com", provider: "google", label: "Owner" },
+        { ref: EXTRA_REF, email: "other@example.com", provider: "google", label: "Team" }
+      ]
+    });
+    const res = await put({
+      readExclusions: [],
+      writeExtras: [BOOKING_REF, EXTRA_REF]
+    });
+    expect(res.status).toBe(200);
+    expect(saveCalendarAccess).toHaveBeenCalledWith(BIZ, {
+      readExclusions: [],
+      writeExtras: [EXTRA_REF]
+    });
+  });
 });

@@ -258,12 +258,18 @@ export async function PUT(request: Request) {
         validationMessage(extras.detail === "too_many" ? "too_many_accounts" : "invalid_connection")
       );
     }
+    // The busy-read account's copy is the owner-copy switch, not a write
+    // extra. Storing it here would write the event twice once that account
+    // is also the chosen write target, and it would ignore a later opt-out.
+    const extraRefs = described.busyReadRef
+      ? extras.refs.filter((ref) => ref !== described.busyReadRef)
+      : extras.refs;
     // Writing a calendar implies reading it.
-    const extraSet = new Set(extras.refs);
+    const extraSet = new Set(extraRefs);
     const readExclusions = exclusions.refs.filter((ref) => !extraSet.has(ref));
     const saved = await saveCalendarAccess(businessId, {
       readExclusions,
-      writeExtras: extras.refs,
+      writeExtras: extraRefs,
       ...(parsed.data.writeAccountRef !== undefined
         ? { writeAccountRef: parsed.data.writeAccountRef }
         : {}),

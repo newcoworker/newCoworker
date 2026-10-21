@@ -8,6 +8,7 @@
  */
 import { describe, expect, it } from "vitest";
 import {
+  alreadyWrittenLink,
   canonicalFromChoice,
   effectiveWriteTargets,
   mergeWrittenCalendars,
@@ -315,6 +316,30 @@ describe("canonicalFromChoice", () => {
     expect(
       canonicalFromChoice({ chosenRef: OWNER_REF, accounts: [owner], stored: null })
     ).toMatchObject({ calendarId: "primary", usesStoredCalendar: false });
+  });
+});
+
+describe("alreadyWrittenLink", () => {
+  it("returns the booking connection and ignores everything else", () => {
+    expect(alreadyWrittenLink([])).toBeNull();
+    expect(alreadyWrittenLink([null, "nope", 1])).toBeNull();
+    expect(
+      alreadyWrittenLink([{ role: "owner", connectionId: "c", providerConfigKey: "google" }])
+    ).toBeNull();
+    expect(
+      alreadyWrittenLink([{ role: "booking", connectionId: "  ", providerConfigKey: "google" }])
+    ).toBeNull();
+    expect(alreadyWrittenLink([{ role: "booking", connectionId: "c", providerConfigKey: "  " }])).toBeNull();
+    expect(alreadyWrittenLink([{ role: "booking", connectionId: 1, providerConfigKey: "google" }])).toBeNull();
+    expect(alreadyWrittenLink([{ role: "booking", connectionId: "c", providerConfigKey: 2 }])).toBeNull();
+    expect(alreadyWrittenLink([{ role: "booking" }])).toBeNull();
+    expect(
+      alreadyWrittenLink([
+        { role: "extra", connectionId: "skip", providerConfigKey: "google" },
+        { role: "booking", connectionId: " c ", providerConfigKey: " google " },
+        { role: "booking", connectionId: "later", providerConfigKey: "google" }
+      ])
+    ).toEqual({ connectionId: "c", providerConfigKey: "google" });
   });
 });
 

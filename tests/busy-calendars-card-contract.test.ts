@@ -29,6 +29,7 @@ describe("BusyCalendarsCard", () => {
     expect(card).toContain("<select");
     expect(card).toContain("readExclusions");
     expect(card).toContain("writeExtras");
+    expect(card).toContain("row.ref !== busyReadRef");
     expect(card).toContain("busyCalendarsUnreadableAccount");
     expect(card).toContain("busyCalendarsStale");
     expect(card).toContain("busyCalendarsClearStale");

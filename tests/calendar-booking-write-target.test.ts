@@ -223,6 +223,46 @@ describe("describeBookingWrite", () => {
     expect(view.canonical).toBeNull();
   });
 
+  it("keeps the stored shared calendar when the chosen account is a different provider", async () => {
+    const outlookRef = "workspace:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const outlook = account({
+      ref: outlookRef,
+      provider: "microsoft",
+      label: "Outlook",
+      email: "outlook@example.com",
+      connectionId: "outlook-conn",
+      providerConfigKey: "outlook-calendar",
+      alwaysIncluded: false
+    });
+    prime({
+      accounts: [owner, team, outlook],
+      policy: { writeAccountRef: outlookRef }
+    });
+    const view = await describeBookingWrite(BIZ);
+    expect(view.canonical).toBeNull();
+    expect(view.skipSharedCreate).toBe(false);
+    expect(view.writeCalendarId).toBe(STORED_ID);
+    expect(view.writeAccountRef).toBe(TEAM_REF);
+    expect(view.chosenWriteAccountRef).toBeNull();
+    expect(view.writeAccountChoices.map((choice) => choice.ref)).toEqual([OWNER_REF, TEAM_REF]);
+  });
+
+  it("honors a write choice when no booking connection is resolved", async () => {
+    prime({
+      booking: null,
+      policy: { writeAccountRef: OWNER_REF }
+    });
+    const view = await describeBookingWrite(BIZ);
+    expect(view.canonical).toMatchObject({
+      connectionId: "owner-conn",
+      calendarId: "primary",
+      usesStoredCalendar: false
+    });
+    expect(view.skipSharedCreate).toBe(true);
+    expect(view.chosenWriteAccountRef).toBe(OWNER_REF);
+    expect(view.writeAccountChoices.map((choice) => choice.ref)).toEqual([OWNER_REF, TEAM_REF]);
+  });
+
   it("tolerates a policy saved before these columns existed", async () => {
     vi.mocked(ensureCalendarAccess).mockResolvedValue({
       readExclusions: [],

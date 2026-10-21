@@ -216,4 +216,40 @@ describe("mirrorBookingToWriteExtras", () => {
     expect(missing.written).toEqual([]);
     expect(missing.failures).toEqual(["caldav:cccccccc-cccc-4ccc-8ccc-cccccccccccc"]);
   });
+
+  it("does not copy a connection that already received the booking", async () => {
+    const owner = {
+      ref: "workspace:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      provider: "google" as const,
+      connectionId: "g-1",
+      providerConfigKey: "google"
+    };
+    const other = {
+      ref: "workspace:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      provider: "google" as const,
+      connectionId: "g-2",
+      providerConfigKey: "google"
+    };
+    const sameIdOtherKey = {
+      ref: "workspace:cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+      provider: "microsoft" as const,
+      connectionId: "g-1",
+      providerConfigKey: "outlook"
+    };
+    vi.mocked(ownerCopyConnection).mockResolvedValue(owner);
+    vi.mocked(listWriteExtraConnections).mockResolvedValue([other, sameIdOtherKey]);
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: { id: "copy" } } as never);
+    const result = await mirrorBookingToWriteExtras(BIZ, EVENT, {
+      connectionId: "g-1",
+      providerConfigKey: "google"
+    });
+    expect(result.written).toEqual([other.ref, sameIdOtherKey.ref]);
+    expect(result.events.map((event) => event.role)).toEqual(["extra", "extra"]);
+    expect(vi.mocked(workspaceProxyForBusiness)).toHaveBeenCalledTimes(2);
+
+    vi.mocked(workspaceProxyForBusiness).mockClear();
+    const skipped = await mirrorBookingToWriteExtras(BIZ, EVENT, null);
+    expect(skipped.written).toEqual([other.ref, sameIdOtherKey.ref, owner.ref]);
+    expect(vi.mocked(workspaceProxyForBusiness)).toHaveBeenCalledTimes(3);
+  });
 });
