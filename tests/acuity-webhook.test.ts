@@ -45,6 +45,14 @@ vi.mock("@/lib/calendar-tools/booking-dedupe", () => ({
   deleteBookingClaimsByEvent: (...a: unknown[]) => deleteClaimsMock(...a),
   findBookingClaimStartsByEvent: (...a: unknown[]) => claimStartsMock(...a)
 }));
+vi.mock("@/lib/calendar-tools/written-calendar-sync", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/calendar-tools/written-calendar-sync")>();
+  return {
+    ...actual,
+    writtenCalendarsAfterProviderChange: vi.fn(async () => []),
+    parkFailedCopyRows: vi.fn(async () => {})
+  };
+});
 vi.mock("@/lib/calendar-tools/waitlist-fill", () => ({
   offerFreedSlot: (...a: unknown[]) => offerSlotMock(...a)
 }));
@@ -65,6 +73,11 @@ vi.mock("@/lib/customer-memory/db", async () => {
 });
 
 import { acuityAppointmentToCalendarEvent } from "@/lib/ai-flows/acuity-poll";
+import {
+  parkFailedCopyRows,
+  writtenCalendarsAfterProviderChange
+} from "@/lib/calendar-tools/written-calendar-sync";
+import { logger } from "@/lib/logger";
 import { processWebhookFlowEvent } from "@/lib/ai-flows/webhook-events";
 import {
   createCustomerMemory,
@@ -153,6 +166,10 @@ function deps(over: Record<string, unknown> = {}) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.mocked(writtenCalendarsAfterProviderChange).mockReset();
+  vi.mocked(writtenCalendarsAfterProviderChange).mockResolvedValue([]);
+  vi.mocked(parkFailedCopyRows).mockReset();
+  vi.mocked(parkFailedCopyRows).mockResolvedValue(undefined);
   vi.mocked(processWebhookFlowEvent).mockResolvedValue({ enqueued: 2 } as never);
 });
 
@@ -231,6 +248,67 @@ describe("processAcuityAppointmentEvent", () => {
     expect(ev.cancelled).toBe(true);
     expect((d as never as { deleteClaims: { mock: { calls: unknown[] } } }).deleteClaims.mock.calls)
       .toHaveLength(1);
+    expect(parkFailedCopyRows).not.toHaveBeenCalled();
+  });
+
+  it("parks a copy that failed to delete and does not drop the claim", async () => {
+    const kept = [
+      {
+        role: "owner" as const,
+        provider: "google",
+        calendarId: "primary",
+        eventId: "copy-1",
+        accountRef: null,
+        accountEmail: null,
+        connectionId: "conn-owner",
+        providerConfigKey: "google-calendar"
+      }
+    ];
+    vi.mocked(writtenCalendarsAfterProviderChange).mockResolvedValueOnce(kept);
+    const d = deps({ hydrate: vi.fn().mockResolvedValue(appt({ canceled: true })) });
+    const result = await processAcuityAppointmentEvent(BIZ, CONN, { ...EVENT, action: "canceled" }, d);
+    expect(parkFailedCopyRows).toHaveBeenCalledWith(BIZ, "500", kept);
+    expect((d as never as { deleteClaims: { mock: { calls: unknown[] } } }).deleteClaims.mock.calls)
+      .toHaveLength(0);
+    expect(result.ledgerSynced).toBe(true);
+  });
+
+  it("leaves the claim when the copy ledger cannot be read", async () => {
+    vi.mocked(writtenCalendarsAfterProviderChange).mockResolvedValueOnce(null);
+    const canceled = deps({ hydrate: vi.fn().mockResolvedValue(appt({ canceled: true })) });
+    const canceledResult = await processAcuityAppointmentEvent(
+      BIZ,
+      CONN,
+      { ...EVENT, action: "canceled" },
+      canceled
+    );
+    expect(
+      (canceled as never as { deleteClaims: { mock: { calls: unknown[] } } }).deleteClaims.mock.calls
+    ).toHaveLength(0);
+    expect(canceledResult.ledgerSynced).toBe(false);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "acuity webhook: copy ledger unread, leaving the claim",
+      { businessId: BIZ, appointmentId: "500" }
+    );
+
+    vi.mocked(writtenCalendarsAfterProviderChange).mockResolvedValueOnce(null);
+    const moved = deps({
+      hydrate: vi.fn().mockResolvedValue(appt({ startIso: "2026-08-06T19:00:00.000Z" })),
+      claimStarts: vi.fn().mockResolvedValue(["2026-08-05T17:00:00.000Z"])
+    });
+    const movedResult = await processAcuityAppointmentEvent(
+      BIZ,
+      CONN,
+      { ...EVENT, action: "rescheduled" },
+      moved
+    );
+    expect(
+      (moved as never as { deleteClaims: { mock: { calls: unknown[] } } }).deleteClaims.mock.calls
+    ).toHaveLength(0);
+    expect(
+      (moved as never as { recordClaim: { mock: { calls: unknown[] } } }).recordClaim.mock.calls
+    ).toHaveLength(0);
+    expect(movedResult.ledgerSynced).toBe(false);
   });
 
   it("fires booking goals only for a NEW standing appointment", async () => {
@@ -297,6 +375,11 @@ describe("processAcuityAppointmentEvent", () => {
     expect(
       (d as never as { recordClaim: { mock: { calls: unknown[][] } } }).recordClaim.mock.calls[0][2]
     ).toBe("2026-08-06T19:00:00.000Z");
+    expect(writtenCalendarsAfterProviderChange).toHaveBeenCalledWith(BIZ, "500", {
+      kind: "move",
+      startIso: "2026-08-06T19:00:00.000Z",
+      endIso: "2026-08-05T17:30:00.000Z"
+    });
   });
 
   it("offers NOTHING to the waitlist when an edit did not move the appointment", async () => {
@@ -310,6 +393,7 @@ describe("processAcuityAppointmentEvent", () => {
     await processAcuityAppointmentEvent(BIZ, CONN, { ...EVENT, action: "changed" }, d);
     expect((d as never as { offerSlot: { mock: { calls: unknown[] } } }).offerSlot.mock.calls)
       .toHaveLength(0);
+    expect(writtenCalendarsAfterProviderChange).toHaveBeenCalledWith(BIZ, "500", { kind: "keep" });
   });
 
   it("offers only the starts an edit actually vacated", async () => {

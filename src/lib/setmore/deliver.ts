@@ -21,6 +21,10 @@ import {
 } from "@/lib/setmore/db";
 import { rateLimit } from "@/lib/rate-limit";
 import type { ParsedSetmoreWebhook } from "@/lib/setmore/webhook-parse";
+import {
+  syncWrittenCalendarsForEvent,
+  type WrittenCalendarChange
+} from "@/lib/calendar-tools/written-calendar-sync";
 import { logger } from "@/lib/logger";
 
 const SETMORE_WEBHOOK_RATE = { interval: 60 * 1000, maxRequests: 120 };
@@ -70,9 +74,11 @@ export async function deliverSetmoreWebhook(
   const endsAt = event.endsAt;
 
   let stored = false;
+  let copyChange: WrittenCalendarChange | null = null;
   if (!startsAt || !endsAt) {
     if (event.action !== "cancelled") return { ok: false, detail: "missing_times" };
     stored = await cancelSetmoreBusyBlock(businessId, "zapier", event.externalId);
+    copyChange = { kind: "cancel" };
   } else {
     await upsertSetmoreBusyBlock(businessId, {
       source: "zapier",
@@ -88,6 +94,10 @@ export async function deliverSetmoreWebhook(
       staffName: event.staffName
     });
     stored = true;
+    if (event.action === "cancelled") copyChange = { kind: "cancel" };
+    else if (event.action === "rescheduled") {
+      copyChange = { kind: "reschedule", startIso: startsAt, endIso: endsAt };
+    }
   }
   await touchSetmoreWebhook(businessId);
 
@@ -104,6 +114,10 @@ export async function deliverSetmoreWebhook(
       goalsFired,
       triggerRuns
     };
+  }
+
+  if (copyChange) {
+    await syncWrittenCalendarsForEvent(businessId, event.externalId, copyChange);
   }
 
   try {

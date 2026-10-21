@@ -40,6 +40,12 @@ import {
   findBookingClaimStartsByEvent,
   recordExternalBookingClaim
 } from "@/lib/calendar-tools/booking-dedupe";
+import {
+  parkFailedCopyRows,
+  recordClaimPreservingCalendars,
+  unresolvedCopies,
+  writtenCalendarsAfterProviderChange
+} from "@/lib/calendar-tools/written-calendar-sync";
 import { offerFreedSlot } from "@/lib/calendar-tools/waitlist-fill";
 import {
   cancelWaitlistForAttendee,
@@ -378,8 +384,21 @@ export async function processVagaroAppointmentEvent(
       // delete so the waitlist below can offer them (Bugbot Medium on
       // PR #903).
       vacatedStarts = await claimStarts(businessId, appointmentId);
-      await deleteClaims(businessId, appointmentId);
-      result.ledgerSynced = true;
+      const kept = await writtenCalendarsAfterProviderChange(businessId, appointmentId, {
+        kind: "cancel"
+      });
+      if (kept === null) {
+        logger.warn("vagaro webhook: copy ledger unread, leaving the claim", {
+          businessId,
+          appointmentId
+        });
+      } else if (unresolvedCopies(kept).length > 0) {
+        await parkFailedCopyRows(businessId, appointmentId, kept);
+        result.ledgerSynced = true;
+      } else {
+        await deleteClaims(businessId, appointmentId);
+        result.ledgerSynced = true;
+      }
     } else if (appt && (action === "created" || action === "updated")) {
       const customer = extractVagaroCustomer(event.payload);
       const attendeeKey = bookingAttendeeKey(
@@ -390,14 +409,40 @@ export async function processVagaroAppointmentEvent(
       if (action === "updated") {
         // A moved appointment: capture the stale claim start(s) FIRST (the
         // move vacates exactly those slots, and the waitlist below must
-        // hear about them; Bugbot Medium on PR #903), then drop the claims
-        // and re-record at the new start (Vagaro bookings carry no Zoom
-        // meeting to preserve).
+        // hear about them; Bugbot Medium on PR #903), then move or read
+        // the copies, drop the claims, and re-record at the new start
+        // (Vagaro bookings carry no Zoom meeting to preserve).
         vacatedStarts = await claimStarts(businessId, appointmentId);
-        await deleteClaims(businessId, appointmentId);
+        const currentMs = Date.parse(appt.startIso);
+        const timeChanged = vacatedStarts.some((start) => Date.parse(start) !== currentMs);
+        const kept = await writtenCalendarsAfterProviderChange(
+          businessId,
+          appointmentId,
+          timeChanged
+            ? { kind: "move", startIso: appt.startIso, endIso: appt.endIso }
+            : { kind: "keep" }
+        );
+        if (kept === null) {
+          logger.warn("vagaro webhook: copy ledger unread, leaving the claim", {
+            businessId,
+            appointmentId
+          });
+        } else {
+          await deleteClaims(businessId, appointmentId);
+          await recordClaimPreservingCalendars(
+            recordClaim,
+            businessId,
+            attendeeKey,
+            appt.startIso,
+            appointmentId,
+            kept
+          );
+          result.ledgerSynced = true;
+        }
+      } else {
+        await recordClaim(businessId, attendeeKey, appt.startIso, appointmentId);
+        result.ledgerSynced = true;
       }
-      await recordClaim(businessId, attendeeKey, appt.startIso, appointmentId);
-      result.ledgerSynced = true;
     }
   } catch (err) {
     logger.warn("vagaro webhook: booking ledger sync failed", {

@@ -744,6 +744,40 @@ describe("recordExternalBookingClaim (pre-ledger bookings discovered via provide
     expect(logger.warn).not.toHaveBeenCalled();
   });
 
+  it("stores the copies that still exist and drops a blank or invalid list", async () => {
+    const owner = {
+      role: "owner" as const,
+      provider: "google",
+      calendarId: "primary",
+      eventId: "copy-1",
+      accountRef: null,
+      accountEmail: "owner@example.com",
+      connectionId: "conn-owner",
+      providerConfigKey: "google-calendar"
+    };
+    const calls = scriptClient([{ data: null, error: null }]);
+    await recordExternalBookingClaim(BIZ, KEY, START, "evt-9", [
+      owner,
+      { role: "extra", provider: " ", calendarId: "primary", eventId: "nope" }
+    ]);
+    expect(calls.find((call) => call.name === "insert")?.args[0]).toEqual({
+      business_id: BIZ,
+      attendee_key: KEY,
+      start_at: START,
+      event_id: "evt-9",
+      written_calendars: [owner]
+    });
+
+    const empty = scriptClient([{ data: null, error: null }]);
+    await recordExternalBookingClaim(BIZ, KEY, START, "evt-9", []);
+    expect(empty.find((call) => call.name === "insert")?.args[0]).toEqual({
+      business_id: BIZ,
+      attendee_key: KEY,
+      start_at: START,
+      event_id: "evt-9"
+    });
+  });
+
   it("ignores unique-index conflicts (an existing claim already covers the slot)", async () => {
     scriptClient([{ data: null, error: { code: "23505", message: "dup" } }]);
     await recordExternalBookingClaim(BIZ, KEY, START, "evt-9");

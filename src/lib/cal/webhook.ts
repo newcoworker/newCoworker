@@ -7,6 +7,7 @@
 import { fireBookingGoalsForIdentities } from "@/lib/ai-flows/booking-goal-fire";
 import { processWebhookFlowEvent } from "@/lib/ai-flows/webhook-events";
 import { calBookingPhone, verifyCalWebhookSignature } from "@/lib/cal/client";
+import { syncWrittenCalendarsForEvent } from "@/lib/calendar-tools/written-calendar-sync";
 import { logger } from "@/lib/logger";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 
@@ -21,6 +22,7 @@ type CalWebhookPayload = {
   bookingUid: string | null;
   title: string | null;
   startTime: string | null;
+  endTime: string | null;
   attendeeName: string | null;
   attendeeEmail: string | null;
   attendeePhone: string | null;
@@ -46,6 +48,7 @@ function parseCalWebhookPayload(rawBody: string): CalWebhookPayload | null {
     bookingUid: typeof uid === "string" || typeof uid === "number" ? String(uid) : null,
     title: typeof payload.title === "string" ? payload.title : null,
     startTime: typeof payload.startTime === "string" ? payload.startTime : null,
+    endTime: typeof payload.endTime === "string" ? payload.endTime : null,
     attendeeName: typeof first.name === "string" ? first.name : null,
     attendeeEmail: typeof first.email === "string" ? first.email : null,
     attendeePhone: calBookingPhone(payload)
@@ -54,6 +57,39 @@ function parseCalWebhookPayload(rawBody: string): CalWebhookPayload | null {
 
 function calWebhookAccepted(payload: CalWebhookPayload): boolean {
   return (CAL_WEBHOOK_TRIGGERS as readonly string[]).includes(payload.triggerEvent);
+}
+
+/** Move or delete copies when Cal.com changes a booking we also wrote. */
+async function syncCalBookingCopies(businessId: string, payload: CalWebhookPayload): Promise<void> {
+  try {
+    if (!payload.bookingUid) return;
+    if (payload.triggerEvent === "BOOKING_CANCELLED") {
+      await syncWrittenCalendarsForEvent(businessId, payload.bookingUid, { kind: "cancel" });
+      return;
+    }
+    if (payload.triggerEvent !== "BOOKING_RESCHEDULED") return;
+    if (payload.startTime && payload.endTime) {
+      await syncWrittenCalendarsForEvent(businessId, payload.bookingUid, {
+        kind: "reschedule",
+        startIso: payload.startTime,
+        endIso: payload.endTime
+      });
+      return;
+    }
+    logger.warn("cal webhook: reschedule has no window, copies stay", {
+      businessId,
+      bookingUid: payload.bookingUid
+    });
+  } catch (err) {
+    // A recognized delivery must still answer success. A throw here would
+    // fail the HTTP response, and repeated failures make Cal.com disable
+    // the subscription.
+    logger.warn("cal webhook: copy sync failed", {
+      businessId,
+      bookingUid: payload.bookingUid,
+      error: err instanceof Error ? err.message : String(err)
+    });
+  }
 }
 
 export async function processCalWebhook(
@@ -102,5 +138,6 @@ export async function processCalWebhook(
       }
     }
   }
+  await syncCalBookingCopies(businessId, payload);
   return { ok: true };
 }

@@ -5,8 +5,8 @@
  *
  * These copies carry no attendees and ask Google not to email anyone, so
  * the guest is not invited twice. A copy failure does not undo the booking.
- * The event ids are stored on the booking row. Reschedule and cancel still
- * do not move these copies. A connection that already received the booking
+ * The event ids are stored on the booking row. Reschedule moves every copy
+ * and cancel deletes it. A connection that already received the booking
  * is not copied again.
  */
 import { workspaceProxyForBusiness } from "@/lib/workspace/proxy";
