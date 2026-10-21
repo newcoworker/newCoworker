@@ -187,6 +187,17 @@ if ! grep -q 'demo\.mjs' "$DEST/Dockerfile"; then
   echo "ERROR: Dockerfile does not COPY demo.mjs; the image would die at startup (ERR_MODULE_NOT_FOUND)" >&2
   exit 1
 fi
+# ReferralExchange lead screenshots dismiss the QuickConnect "NEW FEATURE"
+# announcement before capture. A box missing either half still ships the modal
+# on top of the lead page and looks like the redeploy worked.
+if ! grep -q dismissReferralExchangeAnnouncements "$DEST/actions.mjs"; then
+  echo "ERROR: dismissReferralExchangeAnnouncements not found in synced actions.mjs" >&2
+  exit 1
+fi
+if ! grep -q dismissAnnouncementsBeforeCapture "$DEST/server.mjs"; then
+  echo "ERROR: server.mjs does not dismiss announcements before the lead screenshot" >&2
+  exit 1
+fi
 echo "click_text_while_present present in actions.mjs, server.mjs imports it"
 echo "dry-run responder present, so a checkOnly request cannot fall through to a real click"
 echo "demo responder present (demo.mjs synced, routed, and copied into the image)"

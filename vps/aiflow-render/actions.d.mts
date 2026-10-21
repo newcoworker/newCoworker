@@ -67,6 +67,73 @@ export function resolveClickTarget(
   opts?: { allowExactTextAnywhere?: boolean; appearTimeoutMs?: number }
 ): Promise<unknown>;
 export function dismissBlockingOverlays(page: RenderPage, protectTarget?: string): Promise<number>;
+
+/** ReferralExchange announcement dismissal. See actions.mjs. */
+export const ANNOUNCEMENT_DISMISS_WAIT_MS: number;
+export const MIN_ANNOUNCEMENT_AREA: number;
+export const ANNOUNCEMENT_TEXT_RE: RegExp;
+export const OVERLAY_HINT_RE: RegExp;
+export const ANNOUNCEMENT_CLOSE_SELECTORS: readonly string[];
+export const ANNOUNCEMENT_DEFER_SELECTORS: readonly string[];
+
+export interface AnnouncementControl {
+  path: number[];
+  tag?: string;
+  role?: string;
+  text?: string;
+  ariaLabel?: string;
+  title?: string;
+  className?: string;
+  id?: string;
+  testId?: string;
+  dataTest?: string;
+  dataDismiss?: string;
+  iconOnly?: boolean;
+  disabled?: boolean;
+}
+
+export interface AnnouncementOverlay {
+  text?: string;
+  area?: number;
+  semantic?: boolean;
+  position?: string;
+  fullViewport?: boolean;
+  controls?: AnnouncementControl[];
+}
+
+export interface AnnouncementSnapshot {
+  overlays?: AnnouncementOverlay[];
+}
+
+export interface AnnouncementDismissChoice {
+  path: number[];
+  via: string;
+  selector: string;
+}
+
+export interface AnnouncementDismissResult {
+  dismissed: boolean;
+  verified: boolean;
+  via: string;
+  reason: string;
+}
+
+export function isReferralExchangeUrl(url: unknown): boolean;
+export function hasKnownAnnouncement(snapshot: AnnouncementSnapshot): boolean;
+export function chooseAnnouncementDismiss(
+  snapshot: AnnouncementSnapshot,
+  strategy: string
+): AnnouncementDismissChoice | null;
+export function snapshotAnnouncementOverlays(cfg?: {
+  doc?: unknown;
+  hintRe?: string;
+  minArea?: number;
+}): AnnouncementSnapshot;
+export function clickControlAtPath(cfg?: { doc?: unknown; path?: number[] }): boolean;
+export function dispatchEscape(cfg?: { doc?: unknown }): boolean;
+export function dismissReferralExchangeAnnouncements(
+  page: RenderPage
+): Promise<AnnouncementDismissResult>;
 export function performActions(
   page: RenderPage,
   actions: readonly RenderAction[]

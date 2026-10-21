@@ -379,7 +379,9 @@ export const CLOSE_ICON_RE = /^(times|xmark|close|x|times-circle|circle-xmark)$/
  * anchors (navigation) and never consequential labels like "Accept"/"Submit"/
  * "OK", so a wizard dialog the actions opened on purpose can never be
  * advanced, only genuinely dismissable layers closed. EXTRACT mode never calls
- * this (reads don't need pointer events). Returns how many layers were
+ * this (reads don't need pointer events). The lead screenshot path calls
+ * dismissReferralExchangeAnnouncements instead, which only runs on
+ * ReferralExchange hosts and only closes known announcement dialogs. Returns how many layers were
  * dismissed; 0 means "nothing here looked like a blocking modal".
  *
  * `protectTarget` is the CURRENT action's protect hint, the string identifying
@@ -512,6 +514,551 @@ export async function dismissBlockingOverlays(page, protectTarget = "") {
     await page.waitForLoadState("networkidle", { timeout: 5000 }).catch(() => {});
   }
   return dismissed;
+}
+
+// How long to wait after a dismiss click or Escape before checking that the
+// dialog is gone. Long enough for it to unmount, short enough that a lead
+// whose modal will not close is not held up.
+export const ANNOUNCEMENT_DISMISS_WAIT_MS = Number(
+  process.env.AIFLOW_ANNOUNCEMENT_DISMISS_WAIT_MS ?? 400
+);
+// A dialog smaller than this is a badge or a toast, not a modal covering the
+// lead. 240x140 CSS pixels.
+export const MIN_ANNOUNCEMENT_AREA = 240 * 140;
+// Copy that marks a ReferralExchange announcement. The QuickConnect
+// "NEW FEATURE" dialog (Oct 2026) is the case that forced the list.
+export const ANNOUNCEMENT_TEXT_RE =
+  /quickconnect email templates|contact referrals faster|i['’]ll do this later|\bnew feature\b/i;
+// Class, id, and test-id tokens that mean "this element is a dialog layer".
+export const OVERLAY_HINT_RE = /modal|dialog|overlay|announcement|popup|popover|lightbox/i;
+/**
+ * Close signals, most specific first. chooseAnnouncementDismiss tries them in
+ * order inside a known announcement only. An X with an accessible name wins
+ * over an unlabeled svg, which wins over nothing (the defer list is next).
+ */
+export const ANNOUNCEMENT_CLOSE_SELECTORS = [
+  '[aria-label="Close" i]',
+  '[aria-label="Dismiss" i]',
+  '[aria-label="Close dialog" i]',
+  '[aria-label="Close modal" i]',
+  '[title="Close" i]',
+  '[title="Dismiss" i]',
+  '[data-dismiss="modal"]',
+  '[data-testid*="close" i]',
+  '[data-test*="close" i]',
+  "button.close",
+  '[class*="close" i]',
+  '[id*="close" i]',
+  "text/×",
+  "button:has(svg)"
+];
+/** Defer / "not now" signals. "I'll Do This Later" is the QuickConnect button. */
+export const ANNOUNCEMENT_DEFER_SELECTORS = [
+  'button:has-text("I\'ll Do This Later")',
+  '[role="button"]:has-text("I\'ll Do This Later")',
+  'a:has-text("I\'ll Do This Later")',
+  "text=/^maybe later$/i",
+  "text=/^not now$/i",
+  "text=/^no thanks$/i",
+  "text=/^got it$/i",
+  "text=/^skip$/i",
+  "text=/^do this later$/i"
+];
+
+const REFERRALEXCHANGE_HOSTS = ["referralexchange.com", "realestateagents.com"];
+const FORBIDDEN_ANNOUNCEMENT_RE =
+  /create a quickconnect|quickconnect template|^email\b|\bsend\b|\bsubmit\b|\baccept\b|\bclaim\b|^continue$/i;
+
+/** True when the URL is a ReferralExchange or RealEstateAgents.com page. */
+export function isReferralExchangeUrl(url) {
+  try {
+    const host = new URL(String(url)).hostname.toLowerCase().replace(/\.$/, "");
+    return REFERRALEXCHANGE_HOSTS.some((root) => host === root || host.endsWith(`.${root}`));
+  } catch {
+    return false;
+  }
+}
+
+function announcementControlText(control) {
+  return String(control?.text ?? "").replace(/\s+/g, " ").trim();
+}
+
+function isAnnouncementButton(control) {
+  const tag = String(control?.tag ?? "").toLowerCase();
+  const role = String(control?.role ?? "").toLowerCase();
+  return tag === "button" || role === "button" || tag === "input";
+}
+
+function isForbiddenAnnouncementControl(control) {
+  const text = announcementControlText(control);
+  const aria = String(control?.ariaLabel ?? "").replace(/\s+/g, " ").trim();
+  return FORBIDDEN_ANNOUNCEMENT_RE.test(text) || FORBIDDEN_ANNOUNCEMENT_RE.test(aria);
+}
+
+function controlMatchesCloseSelector(control, selector) {
+  const aria = String(control?.ariaLabel ?? "").replace(/\s+/g, " ").trim();
+  const title = String(control?.title ?? "").replace(/\s+/g, " ").trim();
+  const text = announcementControlText(control);
+  const className = String(control?.className ?? "");
+  const id = String(control?.id ?? "");
+  switch (selector) {
+    case '[aria-label="Close" i]':
+      return /^close$/i.test(aria);
+    case '[aria-label="Dismiss" i]':
+      return /^dismiss$/i.test(aria);
+    case '[aria-label="Close dialog" i]':
+      return /^close dialog$/i.test(aria);
+    case '[aria-label="Close modal" i]':
+      return /^close modal$/i.test(aria);
+    case '[title="Close" i]':
+      return /^close$/i.test(title);
+    case '[title="Dismiss" i]':
+      return /^dismiss$/i.test(title);
+    case '[data-dismiss="modal"]':
+      return String(control?.dataDismiss ?? "") === "modal";
+    case '[data-testid*="close" i]':
+      return CLOSE_ATTR_RE.test(String(control?.testId ?? ""));
+    case '[data-test*="close" i]':
+      return CLOSE_ATTR_RE.test(String(control?.dataTest ?? ""));
+    case "button.close":
+      return (
+        String(control?.tag ?? "").toLowerCase() === "button" && /(^|\s)close(\s|$)/i.test(className)
+      );
+    case '[class*="close" i]':
+      return isAnnouncementButton(control) && CLOSE_ATTR_RE.test(className) && text.length <= 12;
+    case '[id*="close" i]':
+      return isAnnouncementButton(control) && CLOSE_ATTR_RE.test(id) && text.length <= 12;
+    case "text/×":
+      return /^(×|✕|✖|✗|x)$/i.test(text);
+    case "button:has(svg)":
+      return control?.iconOnly === true && isAnnouncementButton(control) && text === "" && aria === "";
+    default:
+      return false;
+  }
+}
+
+function controlMatchesDeferSelector(control, selector) {
+  const text = announcementControlText(control);
+  const tag = String(control?.tag ?? "").toLowerCase();
+  const role = String(control?.role ?? "").toLowerCase();
+  const later = /i['’]ll do this later/i.test(text);
+  switch (selector) {
+    case 'button:has-text("I\'ll Do This Later")':
+      return tag === "button" && later;
+    case '[role="button"]:has-text("I\'ll Do This Later")':
+      return role === "button" && later;
+    case 'a:has-text("I\'ll Do This Later")':
+      return tag === "a" && later;
+    case "text=/^maybe later$/i":
+      return /^maybe later$/i.test(text);
+    case "text=/^not now$/i":
+      return /^not now$/i.test(text);
+    case "text=/^no thanks$/i":
+      return /^no thanks$/i.test(text);
+    case "text=/^got it$/i":
+      return /^got it$/i.test(text);
+    case "text=/^skip$/i":
+      return /^skip$/i.test(text);
+    case "text=/^do this later$/i":
+      return /^do this later$/i.test(text);
+    default:
+      return false;
+  }
+}
+
+function isKnownAnnouncementOverlay(overlay) {
+  if (!overlay) return false;
+  if (!ANNOUNCEMENT_TEXT_RE.test(String(overlay.text ?? ""))) return false;
+  if (Number(overlay.area) < MIN_ANNOUNCEMENT_AREA) return false;
+  if (overlay.semantic) return true;
+  const position = String(overlay.position ?? "");
+  return (position === "fixed" || position === "absolute") && !overlay.fullViewport;
+}
+
+function knownAnnouncementOverlays(snapshot) {
+  const overlays = Array.isArray(snapshot?.overlays) ? snapshot.overlays : [];
+  return overlays.filter(isKnownAnnouncementOverlay);
+}
+
+/** True when the snapshot still shows a known announcement dialog. */
+export function hasKnownAnnouncement(snapshot) {
+  return knownAnnouncementOverlays(snapshot).length > 0;
+}
+
+/**
+ * Pick the dismiss control inside the smallest known announcement.
+ * `strategy` is "close" (the X) or "defer" ("I'll Do This Later" and the
+ * other not-now labels). Returns null when nothing safe matches. Never
+ * returns Create a QuickConnect Template, Email, Submit, Accept, or Claim.
+ */
+export function chooseAnnouncementDismiss(snapshot, strategy) {
+  const selectors =
+    strategy === "defer" ? ANNOUNCEMENT_DEFER_SELECTORS : ANNOUNCEMENT_CLOSE_SELECTORS;
+  const match = strategy === "defer" ? controlMatchesDeferSelector : controlMatchesCloseSelector;
+  const hits = [];
+  for (const overlay of knownAnnouncementOverlays(snapshot)) {
+    let found = null;
+    for (const selector of selectors) {
+      for (const control of overlay.controls ?? []) {
+        if (!control || control.disabled) continue;
+        if (!Array.isArray(control.path)) continue;
+        if (isForbiddenAnnouncementControl(control)) continue;
+        if (!match(control, selector)) continue;
+        found = { path: control.path, selector };
+        break;
+      }
+      if (found) break;
+    }
+    if (found) hits.push({ area: Number(overlay.area) || Number.MAX_SAFE_INTEGER, found });
+  }
+  hits.sort((a, b) => a.area - b.area);
+  if (!hits.length) return null;
+  return { path: hits[0].found.path, via: strategy, selector: hits[0].found.selector };
+}
+
+/**
+ * Walk a document and return the dialogs that could be announcements, plus
+ * the controls inside each one. Self-contained on purpose: page.evaluate
+ * stringifies this function, so it must not call anything defined outside it.
+ *
+ * cfg.doc is only for tests. In the browser, cfg.doc is absent and the live
+ * document is used.
+ */
+export function snapshotAnnouncementOverlays(cfg) {
+  const doc = (cfg && cfg.doc) || globalThis.document;
+  if (!doc || !doc.body) return { overlays: [] };
+  const hintRe = new RegExp(
+    (cfg && cfg.hintRe) || "modal|dialog|overlay|announcement|popup|popover|lightbox",
+    "i"
+  );
+  const minArea = typeof cfg?.minArea === "number" ? cfg.minArea : 240 * 140;
+  const view = doc.defaultView || {};
+  const vw = view.innerWidth || 1280;
+  const vh = view.innerHeight || 800;
+
+  function styleOf(el) {
+    try {
+      if (typeof getComputedStyle === "function") {
+        const live = getComputedStyle(el);
+        if (live && live.position) return live;
+      }
+    } catch {
+      // A test double is not a live element. Fall through to its style bag.
+    }
+    return el.style || { position: "static", display: "block", visibility: "visible", opacity: "1" };
+  }
+
+  function rectOf(el) {
+    try {
+      if (typeof el.getBoundingClientRect === "function") return el.getBoundingClientRect();
+    } catch {
+      return { width: 0, height: 0 };
+    }
+    return { width: 0, height: 0 };
+  }
+
+  function classText(el) {
+    const c = el.className;
+    if (typeof c === "string") return c;
+    if (c && typeof c.baseVal === "string") return c.baseVal;
+    const attr = el.getAttribute && el.getAttribute("class");
+    return typeof attr === "string" ? attr : "";
+  }
+
+  function elementText(el) {
+    const inner = el.innerText;
+    const raw = inner != null && inner !== "" ? inner : el.textContent || "";
+    return String(raw).replace(/\s+/g, " ").trim();
+  }
+
+  function isVisible(el) {
+    const r = rectOf(el);
+    if (!r || r.width < 8 || r.height < 8) return false;
+    const s = styleOf(el);
+    if (!s || s.display === "none" || s.visibility === "hidden") return false;
+    if (s.opacity != null && s.opacity !== "" && Number(s.opacity) === 0) return false;
+    return true;
+  }
+
+  function isSemantic(el) {
+    const role = String((el.getAttribute && el.getAttribute("role")) || "").toLowerCase();
+    if (role === "dialog" || role === "alertdialog") return true;
+    if (el.getAttribute && el.getAttribute("aria-modal") === "true") return true;
+    const id = el.id || "";
+    const testId = (el.getAttribute && el.getAttribute("data-testid")) || "";
+    const dataTest = (el.getAttribute && el.getAttribute("data-test")) || "";
+    return hintRe.test(classText(el) + " " + id + " " + testId + " " + dataTest);
+  }
+
+  function hasSvg(el) {
+    if (String(el.tagName || "").toLowerCase() === "svg") return true;
+    const kids = el.children ? [...el.children] : [];
+    for (let i = 0; i < kids.length; i++) {
+      if (hasSvg(kids[i])) return true;
+    }
+    return false;
+  }
+
+  function isControl(el) {
+    const tag = String(el.tagName || "").toLowerCase();
+    const role = String((el.getAttribute && el.getAttribute("role")) || "").toLowerCase();
+    if (tag === "button" || tag === "a" || role === "button" || role === "link") return true;
+    if (tag === "input") {
+      const t = String((el.getAttribute && el.getAttribute("type")) || "").toLowerCase();
+      if (t === "button" || t === "submit") return true;
+    }
+    const aria = String((el.getAttribute && el.getAttribute("aria-label")) || "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (/^(close|dismiss|close dialog|close modal)$/i.test(aria)) return true;
+    const text = elementText(el);
+    return /^(×|✕|✖|✗|x)$/i.test(text);
+  }
+
+  function pathFromBody(el) {
+    const path = [];
+    let cur = el;
+    while (cur && cur !== doc.body) {
+      const parent = cur.parentElement;
+      if (!parent) return null;
+      const kids = parent.children ? [...parent.children] : [];
+      const idx = kids.indexOf(cur);
+      if (idx < 0) return null;
+      path.push(idx);
+      cur = parent;
+    }
+    return path.reverse();
+  }
+
+  function describe(el, path) {
+    const tag = String(el.tagName || "").toLowerCase();
+    const role = String((el.getAttribute && el.getAttribute("role")) || "");
+    const text = elementText(el);
+    const ariaLabel = String((el.getAttribute && el.getAttribute("aria-label")) || "");
+    const buttonLike = tag === "button" || role.toLowerCase() === "button" || tag === "input";
+    return {
+      path,
+      tag,
+      role,
+      text,
+      ariaLabel,
+      title: String((el.getAttribute && el.getAttribute("title")) || ""),
+      className: classText(el),
+      id: el.id || "",
+      testId: String((el.getAttribute && el.getAttribute("data-testid")) || ""),
+      dataTest: String((el.getAttribute && el.getAttribute("data-test")) || ""),
+      dataDismiss: String((el.getAttribute && el.getAttribute("data-dismiss")) || ""),
+      iconOnly: buttonLike && text === "" && ariaLabel.trim() === "" && hasSvg(el),
+      disabled:
+        el.disabled === true || (el.getAttribute && el.getAttribute("aria-disabled") === "true")
+    };
+  }
+
+  function collectControls(overlay, out) {
+    const walkC = (el) => {
+      const kids = el.children ? [...el.children] : [];
+      for (let i = 0; i < kids.length; i++) {
+        const child = kids[i];
+        if (isVisible(child) && isControl(child)) {
+          const path = pathFromBody(child);
+          if (path) out.push(describe(child, path));
+        }
+        walkC(child);
+      }
+    };
+    walkC(overlay);
+  }
+
+  const overlays = [];
+  const consider = (el) => {
+    if (el === doc.body || !isVisible(el)) return;
+    const r = rectOf(el);
+    const area = r.width * r.height;
+    if (area < minArea) return;
+    const semantic = isSemantic(el);
+    const position = styleOf(el).position || "static";
+    const fullViewport = r.width >= vw * 0.9 && r.height >= vh * 0.9;
+    const card = (position === "fixed" || position === "absolute") && !fullViewport;
+    if (!semantic && !card) return;
+    const controls = [];
+    collectControls(el, controls);
+    overlays.push({
+      text: elementText(el),
+      area,
+      semantic,
+      position,
+      fullViewport,
+      controls
+    });
+  };
+  const walk = (el) => {
+    consider(el);
+    const kids = el.children ? [...el.children] : [];
+    for (let i = 0; i < kids.length; i++) walk(kids[i]);
+  };
+  walk(doc.body);
+  return { overlays };
+}
+
+/** Click the element at a child-index path from document.body. Self-contained. */
+export function clickControlAtPath(cfg) {
+  const doc = (cfg && cfg.doc) || globalThis.document;
+  const path = cfg && cfg.path;
+  if (!doc || !doc.body || !Array.isArray(path)) return false;
+  let node = doc.body;
+  for (let i = 0; i < path.length; i++) {
+    const kids = node.children ? [...node.children] : [];
+    node = kids[path[i]];
+    if (!node) return false;
+  }
+  try {
+    if (typeof node.click === "function") {
+      node.click();
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+/**
+ * Keydown Escape on the focused node and on the body. Self-contained.
+ * keyboard.press is the primary fallback; this covers a listener that is not
+ * on the focused element. No-op where KeyboardEvent does not exist (tests).
+ */
+export function dispatchEscape(cfg) {
+  const doc = (cfg && cfg.doc) || globalThis.document;
+  if (!doc || typeof KeyboardEvent !== "function") return false;
+  try {
+    const ev = new KeyboardEvent("keydown", {
+      key: "Escape",
+      code: "Escape",
+      bubbles: true,
+      cancelable: true
+    });
+    const target = doc.activeElement || doc.body || doc;
+    if (target && typeof target.dispatchEvent === "function") target.dispatchEvent(ev);
+    if (doc.body && target !== doc.body && typeof doc.body.dispatchEvent === "function") {
+      doc.body.dispatchEvent(ev);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function readAnnouncementSnapshot(page) {
+  try {
+    const snap = await page.evaluate(snapshotAnnouncementOverlays, {
+      hintRe: OVERLAY_HINT_RE.source,
+      minArea: MIN_ANNOUNCEMENT_AREA
+    });
+    if (!snap || !Array.isArray(snap.overlays)) return { overlays: [] };
+    return snap;
+  } catch {
+    return null;
+  }
+}
+
+async function clickAnnouncementPath(page, path) {
+  try {
+    return (await page.evaluate(clickControlAtPath, { path })) === true;
+  } catch {
+    return false;
+  }
+}
+
+async function pauseForAnnouncement(page) {
+  try {
+    if (typeof page.waitForTimeout === "function") {
+      await page.waitForTimeout(ANNOUNCEMENT_DISMISS_WAIT_MS);
+    }
+  } catch {
+    // A missed wait must not block the lead.
+  }
+}
+
+/**
+ * Close a known ReferralExchange announcement (the QuickConnect "NEW FEATURE"
+ * dialog and the same family) before the lead page is read or screenshotted.
+ *
+ * Order: the X / close control, then "I'll Do This Later" (and the other
+ * not-now labels), then Escape. After each attempt, wait briefly and check
+ * the dialog is gone. Other hosts are left untouched. No modal, a failed
+ * click, and a thrown page error all return a result and never throw, so the
+ * lead text and the screenshot still go out.
+ */
+export async function dismissReferralExchangeAnnouncements(page) {
+  try {
+    let url = "";
+    try {
+      url = typeof page?.url === "function" ? page.url() : "";
+    } catch {
+      return { dismissed: false, verified: false, via: "", reason: "error" };
+    }
+    if (!isReferralExchangeUrl(url)) {
+      return { dismissed: false, verified: true, via: "", reason: "not_referralexchange" };
+    }
+
+    let lastVia = "";
+    for (const strategy of ["close", "defer"]) {
+      const snap = await readAnnouncementSnapshot(page);
+      if (snap == null) {
+        return { dismissed: false, verified: false, via: lastVia, reason: "error" };
+      }
+      if (!hasKnownAnnouncement(snap)) {
+        return {
+          dismissed: lastVia !== "",
+          verified: true,
+          via: lastVia,
+          reason: lastVia ? "dismissed" : "none"
+        };
+      }
+      const pick = chooseAnnouncementDismiss(snap, strategy);
+      if (!pick) continue;
+      const clicked = await clickAnnouncementPath(page, pick.path);
+      if (!clicked) continue;
+      lastVia = strategy;
+      await pauseForAnnouncement(page);
+    }
+
+    const after = await readAnnouncementSnapshot(page);
+    if (after == null) {
+      return { dismissed: false, verified: false, via: lastVia, reason: "error" };
+    }
+    if (!hasKnownAnnouncement(after)) {
+      return {
+        dismissed: lastVia !== "",
+        verified: true,
+        via: lastVia,
+        reason: lastVia ? "dismissed" : "none"
+      };
+    }
+
+    try {
+      if (typeof page.keyboard?.press === "function") await page.keyboard.press("Escape");
+    } catch {
+      // The in-page Escape event below is the second attempt.
+    }
+    try {
+      await page.evaluate(dispatchEscape);
+    } catch {
+      // Escape is a fallback. Missing it must not fail the lead.
+    }
+    await pauseForAnnouncement(page);
+
+    const escaped = await readAnnouncementSnapshot(page);
+    if (escaped == null) {
+      return { dismissed: false, verified: false, via: lastVia, reason: "error" };
+    }
+    if (!hasKnownAnnouncement(escaped)) {
+      return { dismissed: true, verified: true, via: "escape", reason: "dismissed" };
+    }
+    return { dismissed: false, verified: false, via: lastVia, reason: "still_present" };
+  } catch {
+    return { dismissed: false, verified: false, via: "", reason: "error" };
+  }
 }
 
 /**
