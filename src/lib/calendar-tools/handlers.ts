@@ -34,6 +34,16 @@ import { bookCalAppointment, findCalSlots } from "@/lib/calendar-tools/cal";
 import { bookCaldavAppointment, getCaldavBusyBlocks } from "@/lib/calendar-tools/caldav";
 import { mirrorBookingToWriteExtras } from "@/lib/calendar-tools/write-extras";
 import {
+  loadBookingWritePlan,
+  type BookingWritePlan
+} from "@/lib/calendar-tools/booking-write-target";
+import {
+  alreadyWrittenLink,
+  mergeWrittenCalendars,
+  sameCalendarAccount,
+  writtenCalendarRecord
+} from "@/lib/calendar-tools/write-account";
+import {
   bookingAttendeeKey,
   claimBookingDedupe,
   confirmBookingDedupe,
@@ -434,8 +444,63 @@ export function computeFreeSlots(
  *
  * A failure on primary or the shared write calendar marks the answer
  * incomplete, and so does an out-of-office read that runs out of page
- * budget.
+ * budget. A shared calendar on another account is read with that
+ * account's token, including when the provider differs. A failure there
+ * marks the answer incomplete so those bookings still block.
  */
+
+/**
+ * Busy time on a shared calendar that does not live on the booking token.
+ *
+ * Google uses freeBusy. Microsoft uses calendarView. Null means the
+ * calendar could not be read, which callers treat as an under-report.
+ */
+async function readOwnedSharedBusy(
+  businessId: string,
+  shared: {
+    calendarId: string;
+    conn: { provider: string; connectionId: string; providerConfigKey: string };
+  },
+  windowStart: Date,
+  windowEnd: Date
+): Promise<WorkspaceBusyRead | null> {
+  const link = {
+    connectionId: shared.conn.connectionId,
+    providerConfigKey: shared.conn.providerConfigKey
+  };
+  if (shared.conn.provider === "google") {
+    try {
+      const foreign = await workspaceProxyForBusiness(businessId, link, {
+        endpoint: "/calendar/v3/freeBusy",
+        method: "POST",
+        data: {
+          timeMin: windowStart.toISOString(),
+          timeMax: windowEnd.toISOString(),
+          items: [{ id: shared.calendarId }]
+        }
+      });
+      if (!foreign) return null;
+      const foreignData = (foreign.data ?? {}) as FreeBusyBody;
+      const busy = Object.values(foreignData.calendars ?? {})
+        .flatMap((entry) => entry.busy ?? [])
+        .map((block) => ({ start: new Date(block.start), end: new Date(block.end) }));
+      return { busy, complete: true };
+    } catch (err) {
+      logger.warn("google freeBusy could not read the shared calendar on its own account", {
+        businessId,
+        error: err instanceof Error ? err.message : String(err)
+      });
+      return null;
+    }
+  }
+  return readCalendarViewBusy(
+    businessId,
+    link,
+    `/v1.0/me/calendars/${encodeURIComponent(shared.calendarId)}/calendarView`,
+    windowStart,
+    windowEnd
+  );
+}
 export async function getWorkspaceBusyBlocks(
   businessId: string,
   conn: { provider: string; connectionId: string; providerConfigKey: string },
@@ -452,9 +517,17 @@ export async function getWorkspaceBusyBlocks(
     // the day grid every consumer offers from is business-local, and "out
     // Friday" means THAT Friday wherever the calendar's zone setting sits.
     const timeZone = await resolveToolTimezone(businessId, undefined);
+    // This token can see the shared calendar only when that calendar is on
+    // this same account, or when no host was stored. Another account,
+    // including the other provider, is read below with its own token.
+    const sharedOnThisToken =
+      !!shared &&
+      (!shared.conn ||
+        (shared.conn.provider === conn.provider && sameCalendarAccount(shared.conn, conn)));
     const calendarIds = googleFreeBusyCalendarIds({
-      sharedCalendarId: shared?.calendarId ?? null
+      sharedCalendarId: shared && sharedOnThisToken ? shared.calendarId : null
     });
+    const foreignShared = shared?.conn && !sameCalendarAccount(shared.conn, conn) ? shared : null;
     // freeBusy and the per-calendar out-of-office reads are independent, and
     // a public page load sits behind this fetch, so they run concurrently.
     const [res, ...oooReads] = await Promise.all([
@@ -509,6 +582,11 @@ export async function getWorkspaceBusyBlocks(
       }
       busy.push(...read.busy);
       complete = complete && read.complete;
+    }
+    if (foreignShared) {
+      const owned = await readOwnedSharedBusy(businessId, foreignShared, windowStart, windowEnd);
+      if (!owned || !owned.complete) complete = false;
+      if (owned) busy.push(...owned.busy);
     }
     return withSelectedBusySources(businessId, conn, { busy, complete }, windowStart, windowEnd);
   }
@@ -591,12 +669,20 @@ export async function getWorkspaceBusyBlocks(
       }));
   }
 
-  // getSchedule only covers the default calendar; pull the shared
-  // NewCoworker calendar's events separately and merge them in.
-  if (shared) {
+  // getSchedule only covers the default calendar. Read the shared
+  // calendar with the account that owns it. A missing host keeps the
+  // booking token, which still fails closed when that read returns
+  // nothing. The other provider is read with its own token.
+  if (shared && (!shared.conn || shared.conn.provider === conn.provider)) {
+    const sharedLink = shared.conn
+      ? {
+          connectionId: shared.conn.connectionId,
+          providerConfigKey: shared.conn.providerConfigKey
+        }
+      : conn;
     const sharedBusy = await readCalendarViewBusy(
       businessId,
-      conn,
+      sharedLink,
       `/v1.0/me/calendars/${encodeURIComponent(shared.calendarId)}/calendarView`,
       windowStart,
       windowEnd
@@ -609,6 +695,12 @@ export async function getWorkspaceBusyBlocks(
     busy = busy.concat(sharedBusy.busy);
     // Partial on either calendar makes the merged answer partial.
     complete = complete && sharedBusy.complete;
+  } else if (shared?.conn) {
+    const owned = await readOwnedSharedBusy(businessId, shared, windowStart, windowEnd);
+    // freeBusy on the other provider is one response. A miss fails the
+    // lookup. There is no partial page to merge.
+    if (!owned) return null;
+    busy = busy.concat(owned.busy);
   }
   return withSelectedBusySources(businessId, conn, { busy, complete }, windowStart, windowEnd);
 }
@@ -1017,18 +1109,53 @@ export async function bookCalendarAppointment(
   }
 
   const result = await bookOnProvider(businessId, args, fallbackPhone);
+  const booked = (result.data ?? {}) as {
+    eventId?: unknown;
+    zoomMeetingId?: unknown;
+    provider?: unknown;
+    videoJoinUrl?: unknown;
+    videoProvider?: unknown;
+    writtenCalendars?: unknown;
+  };
+  const bookedEventId = booked.eventId;
+  const bookingRecords = Array.isArray(booked.writtenCalendars) ? booked.writtenCalendars : [];
+
+  // Copies land before the ledger confirm so one row records every calendar.
+  // The copy has no attendees, so the guest is not emailed twice. A failure
+  // here does not undo the booking.
+  let extraMirror: { written: string[]; failures: string[]; events: unknown[] } = {
+    written: [],
+    failures: [],
+    events: []
+  };
+  if (result.ok && typeof bookedEventId === "string" && bookedEventId.length > 0) {
+    const phoneLine = (args.attendeePhone ?? fallbackPhone ?? "").trim();
+    const description = [
+      args.notes ?? "",
+      `Attendee: ${args.attendeeName}`,
+      phoneLine ? `Phone: ${phoneLine}` : "",
+      args.attendeeEmail ? `Email: ${args.attendeeEmail}` : ""
+    ]
+      .filter((line) => line && line.trim().length > 0)
+      .join("\n");
+    const copied = await mirrorBookingToWriteExtras(
+      businessId,
+      {
+        summary: args.summary,
+        startIso: args.startIso,
+        endIso: args.endIso,
+        description
+      },
+      alreadyWrittenLink(bookingRecords)
+    );
+    extraMirror = {
+      written: copied.written,
+      failures: copied.failures,
+      events: Array.isArray(copied.events) ? copied.events : []
+    };
+  }
 
   if (claim?.kind === "claimed") {
-    const booked = result.data as
-      | {
-          eventId?: unknown;
-          zoomMeetingId?: unknown;
-          provider?: unknown;
-          videoJoinUrl?: unknown;
-          videoProvider?: unknown;
-        }
-      | undefined;
-    const bookedEventId = booked?.eventId;
     if (result.ok && typeof bookedEventId === "string" && bookedEventId.length > 0) {
       // Put the booking on the shared "NewCoworker" calendar so the whole
       // team sees it. Only for providers that are NOT the calendar host:
@@ -1038,7 +1165,7 @@ export async function bookCalendarAppointment(
       // same reason the Zoom meeting id does: without a handle, reschedule
       // and cancel cannot keep it in step, and a mirror left behind after a
       // cancellation shows the team an appointment that is not happening.
-      const bookedProvider = typeof booked?.provider === "string" ? booked.provider : "";
+      const bookedProvider = typeof booked.provider === "string" ? booked.provider : "";
       const mirrorEventId = await mirrorBookingToSharedCalendar(businessId, bookedProvider, {
         summary: args.summary,
         startIso: args.startIso,
@@ -1048,22 +1175,41 @@ export async function bookCalendarAppointment(
         attendeeEmail: args.attendeeEmail ?? null,
         notes: args.notes ?? null
       });
+      const sharedForMirror = mirrorEventId ? await getSharedCalendar(businessId) : null;
+      const mirrorRecord = mirrorEventId
+        ? writtenCalendarRecord({
+            role: "mirror",
+            provider: sharedForMirror?.conn.provider ?? "shared",
+            calendarId: sharedForMirror?.calendarId ?? "shared",
+            eventId: mirrorEventId,
+            accountRef: null,
+            accountEmail: null,
+            connectionId: sharedForMirror?.conn.connectionId ?? null,
+            providerConfigKey: sharedForMirror?.conn.providerConfigKey ?? null
+          })
+        : null;
+      const writtenCalendars = mergeWrittenCalendars([
+        ...bookingRecords,
+        ...extraMirror.events,
+        mirrorRecord
+      ]);
       await confirmBookingDedupe(claim.id, bookedEventId, {
-        zoomMeetingId: typeof booked?.zoomMeetingId === "string" ? booked.zoomMeetingId : null,
+        zoomMeetingId: typeof booked.zoomMeetingId === "string" ? booked.zoomMeetingId : null,
         sharedCalendarEventId: mirrorEventId,
         // Gated on the provider, not just on the URL being present: this
         // column is Meet-only by design, and a Zoom URL landing in it would
         // make reminders quote a link that never gets its live `?pwd=`.
         meetJoinUrl:
-          booked?.videoProvider === "google_meet" && typeof booked.videoJoinUrl === "string"
+          booked.videoProvider === "google_meet" && typeof booked.videoJoinUrl === "string"
             ? booked.videoJoinUrl
-            : null
+            : null,
+        ...(writtenCalendars.length > 0 ? { writtenCalendars } : {})
       });
     } else {
       await releaseBookingDedupe(claim.id);
     }
   }
-  let finalResult = await withStartLocal(result);
+  let finalResult = await withStartLocal(stripWrittenCalendars(result));
 
   // Waitlist resolution (best-effort by module contract): a fresh CONFIRMED
   // booking for a waitlisted attendee either fulfills their entry (they got
@@ -1124,41 +1270,28 @@ export async function bookCalendarAppointment(
       });
     }
   }
-  // Extra calendars the owner checked on Bookings also get a copy. The
-  // copy has no attendees, so the guest is not emailed twice. A failure
-  // here does not undo the booking.
-  if (finalResult.ok) {
-    const booked = (finalResult.data ?? {}) as Record<string, unknown>;
-    if (typeof booked.eventId === "string" && booked.eventId.length > 0) {
-      const phoneLine = (args.attendeePhone ?? fallbackPhone ?? "").trim();
-      const description = [
-        args.notes ?? "",
-        `Attendee: ${args.attendeeName}`,
-        phoneLine ? `Phone: ${phoneLine}` : "",
-        args.attendeeEmail ? `Email: ${args.attendeeEmail}` : ""
-      ]
-        .filter((line) => line && line.trim().length > 0)
-        .join("\n");
-      const mirror = await mirrorBookingToWriteExtras(businessId, {
-        summary: args.summary,
-        startIso: args.startIso,
-        endIso: args.endIso,
-        description
-      });
-      if (mirror.written.length > 0 || mirror.failures.length > 0) {
-        finalResult = {
-          ...finalResult,
-          data: {
-            ...booked,
-            alsoWritten: mirror.written,
-            writeExtraFailures: mirror.failures
-          }
-        };
+  if (extraMirror.written.length > 0 || extraMirror.failures.length > 0) {
+    // data is present: the copy only runs after a confirmed event id, and
+    // withStartLocal copies that object forward.
+    const bookedAfter = finalResult.data as Record<string, unknown>;
+    finalResult = {
+      ...finalResult,
+      data: {
+        ...bookedAfter,
+        alsoWritten: extraMirror.written,
+        writeExtraFailures: extraMirror.failures
       }
-    }
+    };
   }
 
   return finalResult;
+}
+
+function stripWrittenCalendars(result: CalendarToolResult): CalendarToolResult {
+  const data = result.data;
+  if (!data || typeof data !== "object" || !("writtenCalendars" in data)) return result;
+  const { writtenCalendars: _omit, ...rest } = data as Record<string, unknown>;
+  return { ...result, data: rest };
 }
 
 async function bookOnProvider(
@@ -1381,28 +1514,72 @@ async function bookOnProvider(
     const endInstant = new Date(args.endIso);
 
     // Book onto the shared NewCoworker calendar (created here on first
-    // booking). Null = creation failed → book primary; never lose a booking.
-    const shared = await ensureSharedCalendar(businessId);
-    const googleCalendarPath = shared
-      ? `/calendar/v3/calendars/${encodeURIComponent(shared.calendarId)}/events`
+    // booking). A failed create books the primary calendar, so a provider
+    // hiccup cannot drop the appointment. The token is the account that
+    // owns that calendar, which can differ from the busy-read account.
+    // An explicit choice of a different account writes that account's
+    // primary and does not create a second shared calendar.
+    let plan: BookingWritePlan = {
+      canonical: null,
+      inviteEmail: null,
+      skipSharedCreate: false
+    };
+    try {
+      plan = await loadBookingWritePlan(businessId);
+    } catch (err) {
+      logger.warn("calendar-tools/book write plan failed", {
+        businessId,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
+    const sharedCandidate = plan.skipSharedCreate ? null : await ensureSharedCalendar(businessId);
+    // The request shape follows the booking connection. A shared calendar
+    // on the other provider would send a Google path through an Outlook
+    // token (or the reverse) and fail the booking. Ignore it and use the
+    // booking account's primary calendar.
+    const shared =
+      sharedCandidate && sharedCandidate.conn.provider === conn.provider ? sharedCandidate : null;
+    const canonical =
+      plan.canonical && plan.canonical.provider === conn.provider ? plan.canonical : null;
+    const writeLink = canonical
+      ? {
+          connectionId: canonical.connectionId,
+          providerConfigKey: canonical.providerConfigKey
+        }
+      : shared
+        ? {
+            connectionId: shared.conn.connectionId,
+            providerConfigKey: shared.conn.providerConfigKey
+          }
+        : {
+            connectionId: conn.connectionId,
+            providerConfigKey: conn.providerConfigKey
+          };
+    const calendarId = canonical ? canonical.calendarId : (shared?.calendarId ?? "primary");
+    const onShared = calendarId !== "primary";
+    const googleCalendarPath = onShared
+      ? `/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events`
       : "/calendar/v3/calendars/primary/events";
-    const microsoftEventsPath = shared
-      ? `/v1.0/me/calendars/${encodeURIComponent(shared.calendarId)}/events`
+    const microsoftEventsPath = onShared
+      ? `/v1.0/me/calendars/${encodeURIComponent(calendarId)}/events`
       : "/v1.0/me/events";
+    const guestEmail = args.attendeeEmail?.trim() || "";
+    const ownerInvite = plan.inviteEmail?.trim() || "";
+    const inviteOwner =
+      ownerInvite.length > 0 && ownerInvite.toLowerCase() !== guestEmail.toLowerCase();
 
     if (conn.provider === "google") {
-      const googleLink = {
-        connectionId: conn.connectionId,
-        providerConfigKey: conn.providerConfigKey
-      };
+      const googleLink = writeLink;
+      const googleAttendees = [
+        ...(guestEmail ? [{ email: guestEmail, displayName: args.attendeeName }] : []),
+        ...(inviteOwner ? [{ email: ownerInvite }] : [])
+      ];
       const googleEvent = {
         summary: args.summary,
         description,
         start: { dateTime: startInstant.toISOString(), timeZone: eventTimezone },
         end: { dateTime: endInstant.toISOString(), timeZone: eventTimezone },
-        attendees: args.attendeeEmail
-          ? [{ email: args.attendeeEmail, displayName: args.attendeeName }]
-          : undefined
+        attendees: googleAttendees.length > 0 ? googleAttendees : undefined
       };
 
       let res: Awaited<ReturnType<typeof workspaceProxyForBusiness>>;
@@ -1492,28 +1669,30 @@ async function bookOnProvider(
         }
       }
     } else {
-      const res = await workspaceProxyForBusiness(
-        businessId,
-        { connectionId: conn.connectionId, providerConfigKey: conn.providerConfigKey },
-        {
-          endpoint: microsoftEventsPath,
-          method: "POST",
-          data: {
-            subject: args.summary,
-            body: { contentType: "Text", content: description },
-            start: { dateTime: wallClockInZone(startInstant, eventTimezone), timeZone: eventTimezone },
-            end: { dateTime: wallClockInZone(endInstant, eventTimezone), timeZone: eventTimezone },
-            attendees: args.attendeeEmail
-              ? [
-                  {
-                    emailAddress: { address: args.attendeeEmail, name: args.attendeeName },
-                    type: "required"
-                  }
-                ]
-              : undefined
-          }
+      const microsoftAttendees = [
+        ...(guestEmail
+          ? [
+              {
+                emailAddress: { address: guestEmail, name: args.attendeeName },
+                type: "required" as const
+              }
+            ]
+          : []),
+        ...(inviteOwner
+          ? [{ emailAddress: { address: ownerInvite }, type: "required" as const }]
+          : [])
+      ];
+      const res = await workspaceProxyForBusiness(businessId, writeLink, {
+        endpoint: microsoftEventsPath,
+        method: "POST",
+        data: {
+          subject: args.summary,
+          body: { contentType: "Text", content: description },
+          start: { dateTime: wallClockInZone(startInstant, eventTimezone), timeZone: eventTimezone },
+          end: { dateTime: wallClockInZone(endInstant, eventTimezone), timeZone: eventTimezone },
+          attendees: microsoftAttendees.length > 0 ? microsoftAttendees : undefined
         }
-      );
+      });
       if (!res) {
         if (zoomMeeting) {
           await deleteZoomMeetingForBooking(businessId, zoomMeeting.meetingId);
@@ -1549,17 +1728,31 @@ async function bookOnProvider(
       await deleteZoomMeetingForBooking(businessId, zoomMeeting.meetingId);
     }
     orphanZoomMeetingId = null;
+    const bookingLedger = eventId
+      ? writtenCalendarRecord({
+          role: "booking",
+          provider: conn.provider,
+          calendarId,
+          eventId,
+          accountRef: canonical?.accountRef ?? null,
+          accountEmail: canonical?.accountEmail ?? null,
+          connectionId: writeLink.connectionId,
+          providerConfigKey: writeLink.providerConfigKey
+        })
+      : null;
     return {
       ok: true,
       data: {
         eventId,
         htmlLink,
         provider: conn.provider,
-        calendar: shared ? "shared" : "primary",
+        calendar: onShared ? "shared" : "primary",
         // Ground truth for "will a calendar invite go out": the provider
-        // emails an invitation ONLY when the event has an attendee. The
-        // model must not promise an invite when this is null.
-        inviteEmail: eventId ? args.attendeeEmail?.trim() || null : null,
+        // emails an invitation ONLY when the event has the guest as an
+        // attendee. The model must not promise an invite when this is null.
+        // An owner invite, used when a copy cannot be written, is not this.
+        inviteEmail: eventId ? guestEmail || null : null,
+        ...(bookingLedger ? { writtenCalendars: [bookingLedger] } : {}),
         ...(eventId ? videoData() : {})
       }
     };

@@ -133,18 +133,27 @@ copy said 15, the click path booked 60, and the reply path booked 30.
 visitor actually books.
 
 **Personal calendars block the page when that account is checked.**
-Availability reads the booking account's main calendar, the shared
-booking calendar (`metadata.shared_calendar_id`), and the main calendar
-of each account checked on Dashboard, Bookings. A checked account is
-read with its own token. On 2026-10-05 the public Discovery Call page
+Availability reads the booking account's main calendar and the main
+calendar of each account checked on Dashboard, Bookings. A checked
+account is read with its own token. The shared booking calendar
+(`metadata.shared_calendar_id`) is read with the booking token when it
+lives on that same account. When it lives on another account, that
+account's token is used, including when the account is the other
+provider. When both providers already store a calendar id, open times
+use the same calendar new bookings are written to. A stored id that
+cannot be written is still read when it is the only one. On 2026-10-05 the public Discovery Call page
 offered Friday Oct 9 afternoon slots (60 minutes) over a FORM Glamping
 block, 2:30 to 7:30 PM America/Phoenix, that lived only on Brian's
 personal calendar. The shared booking calendar was nearly empty, so the
 page treated the afternoon as open. The personal Google account is
 already connected under Integrations (the "2 connected" Google tile).
 On Bookings, check that account under "Calendars that block open times".
-New bookings still write to the shared booking calendar. Do not hardcode
-the address in product code.
+New bookings still write to the stored shared booking calendar. When that
+calendar's account is not the account busy times are read from, the booking
+is also copied onto the busy-read account, or the owner is invited, unless
+Bookings turns that copy off. Creating another "shared" calendar reuses
+the stored shared_calendar_id instead of making a second calendar of the
+same name. Do not hardcode the address in product code.
 
 ## Sharp edges
 

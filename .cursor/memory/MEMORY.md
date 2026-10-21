@@ -54,6 +54,7 @@ Project memory store. Read the linked file before acting; do not re-derive a kno
 - [Stash is repo-global in worktrees](project_stash_is_repo_global_in_worktrees.md) - a no-op stash + pop grabs another session's entry
 - [Workspace proxy throws on non-2xx](project_nango_proxy_throws_on_non_2xx.md) - branch via workspaceProxyStatusForBusiness; a transport=nango row is dead; never normalize globally
 - [Calendar list scope fallback](project_calendar_list_scope_fallback.md) - calendar.events cannot list calendars; a 403 searches primary and must not set needs_reauth or incomplete
+- [Booking write account mismatch](project_booking_write_account_mismatch.md) - busy-read account can differ from the connection that stores shared_calendar_id; reuse that id; empty calendar_write_extras does not put the booking on the owner's phone; written_calendars lists every calendar
 - [Booking precheck calendar hold](project_booking_precheck_calendar_hold.md) - an unreadable calendar holds outreach for 30 minutes with backoff, then sends; a scope-miss 403 is not unread
 - [A ChatGPT app IS an MCP server](project_chatgpt_app_is_an_mcp_server.md) - v2.0.0 PUBLISHED Oct 12 2026 with place_call; v1.0.0 published Sep 23; customers install from Plugins (search the product name); the ChatGPT dashboard card does not show the pasted URL; sandbox texts Brian BY DESIGN
 - [Annotate what a call sets in motion](project_mcp_annotate_what_a_call_sets_in_motion.md) - create_contact fires automations that text

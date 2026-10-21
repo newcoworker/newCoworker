@@ -26,6 +26,7 @@ import {
   listBusySourceAccounts,
   listEventReadConnections,
   listSelectedBusyConnections,
+  listCapableCalendarAccounts,
   listWriteExtraConnections,
   saveCalendarAccess
 } from "@/lib/calendar-tools/busy-source-store";
@@ -507,6 +508,22 @@ describe("calendar access migration and write extras", () => {
         busy_source_refs: []
       })
     );
+    expect(chain.update.mock.calls[0][0]).not.toHaveProperty("calendar_write_account_ref");
+    expect(chain.update.mock.calls[0][0]).not.toHaveProperty("calendar_owner_write_suppressed");
+
+    const explicit = stubPage({ data: { id: "page-1" }, error: null });
+    await saveCalendarAccess(BIZ, {
+      readExclusions: [],
+      writeExtras: [],
+      writeAccountRef: `workspace:${BOOK}`,
+      ownerWriteSuppressed: true
+    });
+    expect(explicit.chain.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        calendar_write_account_ref: `workspace:${BOOK}`,
+        calendar_owner_write_suppressed: true
+      })
+    );
 
     stubPage({ data: null, error: null });
     await expect(saveCalendarAccess(BIZ, { readExclusions: [], writeExtras: [] })).resolves.toEqual({
@@ -518,5 +535,53 @@ describe("calendar access migration and write extras", () => {
     await expect(saveCalendarAccess(BIZ, { readExclusions: [], writeExtras: [] })).rejects.toThrow(
       "saveCalendarAccess: check violation"
     );
+  });
+
+  it("reads the write account and lists capable calendars with their connection ids", async () => {
+    stubPage({
+      data: {
+        calendar_access_migrated: true,
+        calendar_read_exclusions: [],
+        calendar_write_extras: [],
+        calendar_write_account_ref: `  workspace:${BOOK}  `,
+        calendar_owner_write_suppressed: true
+      },
+      error: null
+    });
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(GOOGLE_BOOKING as never);
+    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
+      ws({
+        id: BOOK,
+        provider_config_key: "google",
+        connection_id: "nango-book",
+        metadata: { provider_account_email: "book@example.com" }
+      })
+    ] as never);
+    const reads = await listEventReadConnections(BIZ);
+    expect(reads.policy.writeAccountRef).toBe(`workspace:${BOOK}`);
+    expect(reads.policy.ownerWriteSuppressed).toBe(true);
+
+    stubPage({
+      data: {
+        calendar_access_migrated: true,
+        calendar_write_account_ref: "   ",
+        calendar_owner_write_suppressed: false
+      },
+      error: null
+    });
+    const blank = await listEventReadConnections(BIZ);
+    expect(blank.policy.writeAccountRef).toBeNull();
+    expect(blank.policy.ownerWriteSuppressed).toBe(false);
+
+    stubPage({
+      data: { calendar_access_migrated: true, calendar_write_account_ref: 12 },
+      error: null
+    });
+    const odd = await listEventReadConnections(BIZ);
+    expect(odd.policy.writeAccountRef).toBeNull();
+
+    const capable = await listCapableCalendarAccounts(BIZ);
+    expect(capable.booking).toEqual(GOOGLE_BOOKING);
+    expect(capable.accounts.map((account) => account.connectionId)).toEqual(["nango-book"]);
   });
 });
