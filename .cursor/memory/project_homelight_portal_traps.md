@@ -554,3 +554,9 @@ listens the same way. A sleep there drops a text, because `bp_wait` only
 matches messages that arrive after it parks. The card read still skips
 once `cr3_status` is found. Do not move the ladder back behind `bp_branch`.
 
+## homelight-claim-failure-pages-the-owner
+
+A claim step that does not succeed (run `51ffe613`, step `claim_click`, HTTP 404 on the HomeLight invitation plus "no matching control") dead-letters the run before the flow's own notify steps. The generic failure alert is opt-in and does not cover an SMS-triggered run, so nobody was told.
+
+`sendClaimByHandAlert` in `supabase/functions/_shared/ai_flows/claim_failure_alert.ts` runs when a partner-lead claim step fails for good (a `browse_action` whose id is `claim*`, `claim-*`, or `accept`, or whose click target says claim or is exactly Accept). It marks nothing itself: the worker still `failRun`s. It writes `ai_flow_claim_by_hand` at error, a dashboard notification, and an SMS to the team-broadcast roster for the lead type plus the account owner, after `flowAlertRecipients`. A thrown (retried) failure alerts once, on the attempt that dead-letters. The generic opt-in page is skipped once this alert was recorded, so the owner is not texted twice. `continueWhenText` / `skipWhenText` still skip and do not alert. Do not fail a step because a diagnostic 404 (manifest, analytics) showed up in the render log. Do not change the live Amy flow from this code path.
+
