@@ -32,9 +32,13 @@ import {
 } from "../_shared/sms_destination_rates.ts";
 import { encodeOutboundClientState, parseOutboundClientState } from "../_shared/voice_outbound.ts";
 import {
+  alertWarmCallFailed,
   decideWarmCallHangup,
   readWarmCallSession,
   resumeWarmCallRun,
+  warmCallFailureLegIdempotencyKey,
+  warmCallFailurePhrase,
+  warmCallPlaceFailureText,
   warmCallFollowUpIdempotencyKey,
   warmCallKeepsMachineLeg,
   warmCallLeadAmd,
@@ -82,6 +86,7 @@ import {
   type WtOutcome
 } from "../_shared/warm_transfer_notify.ts";
 import { telnyxSendSms } from "../_shared/telnyx_sms_compliance.ts";
+import { sendOperationalSms } from "../_shared/sms_operational_meter.ts";
 import { starBlock } from "../_shared/star_block.ts";
 import { sendCapAlertOnce, smsCapPeriodKey } from "../_shared/cap_alerts.ts";
 import { retrySmsReserveAfterAutoReload } from "../_shared/sms_cap_recovery.ts";
@@ -95,7 +100,10 @@ import { maybeSendMissedCallSpikeAlert } from "../_shared/missed_call_spike.ts";
 import { systemLog } from "../_shared/system_log.ts";
 import { meterForwardedCallSeconds } from "../_shared/forwarded_call_meter.ts";
 import { parseCallDurationSeconds } from "../_shared/telnyx_call_duration.ts";
-import { isNeverAnsweredReservation } from "../_shared/voice_settlement.ts";
+import {
+  answeredWithoutMediaStream,
+  isNeverAnsweredReservation
+} from "../_shared/voice_settlement.ts";
 import { settlementMeteringFromHangupPayload } from "../_shared/voice_settlement_lrn.ts";
 
 const MAX_BODY = 256 * 1024;
@@ -200,6 +208,66 @@ async function cancelPreopenedGemini(
  * Inbound answers carry no vob state and are ignored. Always returns a 200
  * Response (Telnyx must not retry a delivered webhook).
  */
+/**
+ * The owner was told a call was coming and it did not connect. Text them
+ * once per run and page the platform admin. A later "1" still matches
+ * because resumeWarmCallRun puts step_index back on a failed outcome.
+ */
+async function notifyWarmCallUnplaced(
+  deps: HandoffDeps,
+  businessId: string,
+  warm: WarmCallSession,
+  errorCode: string,
+  reason: string
+): Promise<void> {
+  const { supabase, apiKey } = deps;
+  try {
+    await alertWarmCallFailed((name) => Deno.env.get(name), (url, init) => fetch(url, init), {
+      businessId,
+      runId: warm.flow_run.run_id,
+      leadLabel: warm.lead_first,
+      reason,
+      errorCode
+    });
+  } catch (err) {
+    console.error("warm call: failed alert threw", err);
+  }
+  const text = warmCallPlaceFailureText(warm.lead_first, warmCallFailurePhrase(errorCode, reason));
+  const to = warm.owner_e164.trim();
+  if (!to) return;
+  const { data } = await supabase
+    .from("business_telnyx_settings")
+    .select("telnyx_messaging_profile_id, telnyx_sms_from_e164")
+    .eq("business_id", businessId)
+    .maybeSingle();
+  const row = data as {
+    telnyx_messaging_profile_id?: string | null;
+    telnyx_sms_from_e164?: string | null;
+  } | null;
+  const profile = (row?.telnyx_messaging_profile_id ?? "").trim();
+  const from = (row?.telnyx_sms_from_e164 ?? "").trim();
+  if (!profile) {
+    console.error("warm call: no messaging profile for failure notice");
+    return;
+  }
+  try {
+    const sent = await sendOperationalSms(supabase, businessId, {
+      apiKey,
+      messagingProfileId: profile,
+      ...(from ? { fromE164: from } : {}),
+      toE164: to,
+      text,
+      idempotencyKey: warmCallFailureLegIdempotencyKey(
+        warm.flow_run.run_id,
+        warm.owner_leg_id
+      )
+    });
+    if (!sent.ok) console.error("warm call: failure notice rejected", sent.status);
+  } catch (err) {
+    console.error("warm call: failure notice threw", err);
+  }
+}
+
 /** Dial the lead once the owner has answered, then the lead's own answer bridges. */
 async function dialWarmLead(
   deps: HandoffDeps,
@@ -216,16 +284,17 @@ async function dialWarmLead(
     .maybeSingle();
   const connectionId = (settingsRow as { telnyx_connection_id?: string | null } | null)
     ?.telnyx_connection_id;
-  const fail = async (): Promise<void> => {
+  const fail = async (reason: string): Promise<void> => {
     try {
       await telnyxHangupCall(apiKey, ownerLegId);
     } catch (e) {
       console.error("warm call: owner hangup after lead dial failure", e);
     }
     await resumeWarmCallRun(supabase, warm.flow_run, "failed");
+    await notifyWarmCallUnplaced(deps, businessId, warm, "dial_failed", reason);
   };
   if (!connectionId || !warm.lead_e164) {
-    await fail();
+    await fail("no_connection");
     return;
   }
   const sessionId = crypto.randomUUID();
@@ -241,7 +310,7 @@ async function dialWarmLead(
   });
   if (!dialRes.ok) {
     console.error("warm call: lead dial failed", dialRes.status);
-    await fail();
+    await fail("lead_dial_failed");
     return;
   }
   const dialJson = (await dialRes.json().catch(() => null)) as
@@ -249,7 +318,7 @@ async function dialWarmLead(
     | null;
   const leadLegId = dialJson?.data?.call_control_id ?? "";
   if (!leadLegId) {
-    await fail();
+    await fail("no_lead_leg");
     return;
   }
   const reserve = await reserveVoiceBudget(supabase, {
@@ -264,7 +333,7 @@ async function dialWarmLead(
     } catch (e) {
       console.error("warm call: lead hangup after refused reservation", e);
     }
-    await fail();
+    await fail(reserve.reason);
     return;
   }
   const leadSession: WarmCallSession = { ...warm, role: "lead", owner_leg_id: ownerLegId };
@@ -287,7 +356,7 @@ async function dialWarmLead(
     } catch (e) {
       console.error("warm call: lead hangup after session failure", e);
     }
-    await fail();
+    await fail("session_persist_failed");
     return;
   }
   await supabase.rpc("voice_session_context_merge", {
@@ -467,6 +536,7 @@ async function handleOutboundAnswered(
         console.error("warm call: owner hangup after bridge failure", e);
       }
       await resumeWarmCallRun(supabase, warm.flow_run, "failed");
+      await notifyWarmCallUnplaced(deps, businessId, warm, "bridge_failed", "bridge_failed");
       return jsonOk("warm_call_bridge_failed");
     }
     await supabase.rpc("voice_session_context_merge", {
@@ -2861,9 +2931,15 @@ serve(async (req: Request) => {
     return new Response("Settlement write failed", { status: 500 });
   }
 
+  // An answered leg with no media stream (bridged warm-call lead, including
+  // a mailbox) never stamps bridge_media_ended_at. One-sided finalize closes
+  // the reservation now instead of leaving it active until a sweep.
+  const noMedia = answeredWithoutMediaStream(
+    resv as { ws_connected_at?: string | null; answer_issued_at?: string | null }
+  );
   const { error: finErr, data: fin } = await supabase.rpc("voice_try_finalize_settlement", {
     p_call_control_id: callControlId,
-    p_allow_one_sided: false
+    p_allow_one_sided: noMedia
   });
   if (finErr) {
     console.error("voice_try_finalize_settlement", finErr);

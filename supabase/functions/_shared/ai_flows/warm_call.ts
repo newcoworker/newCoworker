@@ -17,7 +17,14 @@
  * helpers so the wording and the hangup decisions cannot drift.
  */
 
+import {
+  resolveAdminAlertConfig,
+  sendAdminAlertEmail,
+  type AdminAlertEnv,
+  type AdminAlertFetch
+} from "../admin_alert_email.ts";
 import { NO_EM_DASH_PROMPT_LINE } from "../sms_prompt_lines.ts";
+import { capacityRetryPlan } from "./capacity_retry.ts";
 import { stampOfferEnded } from "./late_claim.ts";
 import type { OfferRouting } from "./routing.ts";
 
@@ -600,6 +607,176 @@ export function warmCallOwnerSummaryText(summary: string): string {
   return summary.trim();
 }
 
+/**
+ * Short parenthetical for the owner's failure text.
+ * Capacity (the Oct 20 busy-line incident) reads as "line busy".
+ */
+export function warmCallFailurePhrase(errorCode: string | undefined, reason: string | undefined): string {
+  const code = (errorCode ?? "").trim().toLowerCase();
+  const why = (reason ?? "").trim().toLowerCase();
+  if (
+    code === "capacity" ||
+    why === "concurrent_limit" ||
+    why === "platform_capacity" ||
+    why === "carrier_channel_limit"
+  ) {
+    return "line busy";
+  }
+  if (code === "budget" || why === "quota_exhausted") return "out of call minutes";
+  return "couldn't connect";
+}
+
+/** Owner text when the warm call cannot be placed. A later "1" dials again. */
+export function warmCallPlaceFailureText(leadLabel: string, phrase: string): string {
+  const who = leadLabel.trim() || "this lead";
+  const why = phrase.trim() || "couldn't connect";
+  return `Couldn't call you about ${who} (${why}). Reply 1 to retry.`;
+}
+
+/** Who hears that the call did not go out: the person who replied, else the dial target. */
+export function warmCallFailureRecipient(replyFrom: unknown, ownerE164: unknown): string {
+  const reply = typeof replyFrom === "string" ? replyFrom.trim() : "";
+  if (reply) return reply;
+  return typeof ownerE164 === "string" ? ownerE164.trim() : "";
+}
+
+/** Telnyx Idempotency-Key charset is [A-Za-z0-9_-]. Generation distinguishes a later retry. */
+export function warmCallFailureIdempotencyKey(runId: string, generation: number): string {
+  const id = runId.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 80) || "run";
+  const gen = Number.isFinite(generation) && generation > 0 ? Math.floor(generation) : 1;
+  return `warm-fail-${id}-${gen}`;
+}
+
+/**
+ * Post-dial failure notice. Keyed by the owner leg so a webhook retry of the
+ * same attempt dedupes, and a later Reply 1 (a new leg, or the worker's
+ * numeric generation) is not swallowed by warm-fail-{run}-1.
+ */
+export function warmCallFailureLegIdempotencyKey(runId: string, legId: string): string {
+  const id = runId.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 80) || "run";
+  const leg = legId.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 80) || "leg";
+  return `warm-fail-${id}-leg-${leg}`;
+}
+
+/** Next notice number. Garbage and non-positive stored values start at 1. */
+export function warmCallFailureGeneration(stored: unknown): number {
+  const n = typeof stored === "number" ? stored : Number(stored);
+  const prev = Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+  return prev + 1;
+}
+
+export type WarmCallDialAttempt = {
+  ok: boolean;
+  retryable: boolean;
+  errorCode?: string;
+  reason?: string;
+};
+
+export type WarmCallDialFailurePlan =
+  | {
+      kind: "retry";
+      delayMs: number;
+      retriesSoFar: number;
+      reason: string;
+      errorCode: string;
+    }
+  | {
+      kind: "stop";
+      reason: string;
+      errorCode: string;
+      notice: string;
+    };
+
+/**
+ * What the warm-call step does when originate refuses.
+ * Capacity and budget with dialed:false (retryable) use capacityRetryPlan,
+ * the same 2, 5, 12 minute backoff as place_ai_call. Anything else, and a
+ * plan that has given up, stops and tells the owner to reply 1.
+ */
+export function decideWarmCallDialFailure(
+  attempt: WarmCallDialAttempt,
+  args: { retriesSoFar: number; leadLabel: string; rand?: () => number }
+): WarmCallDialFailurePlan | null {
+  if (attempt.ok) return null;
+  const errorCode = (attempt.errorCode ?? "").trim();
+  const reason = (attempt.reason ?? "").trim() || errorCode || "dial_failed";
+  const notice = warmCallPlaceFailureText(args.leadLabel, warmCallFailurePhrase(errorCode, reason));
+  if (attempt.retryable && (errorCode === "capacity" || errorCode === "budget")) {
+    const plan = capacityRetryPlan(args.retriesSoFar, args.rand);
+    if (plan.kind === "defer") {
+      return {
+        kind: "retry",
+        delayMs: plan.delayMs,
+        retriesSoFar: plan.retriesSoFar,
+        reason,
+        errorCode
+      };
+    }
+  }
+  return { kind: "stop", reason, errorCode, notice };
+}
+
+function warmCallFailedAlertMessage(args: {
+  businessId: string;
+  runId: string;
+  leadLabel: string;
+  reason: string;
+  errorCode: string;
+}): { subject: string; text: string } {
+  const who = args.leadLabel.trim() || "a lead";
+  const reason = args.reason.trim() || "unknown";
+  const code = args.errorCode.trim() || "unknown";
+  return {
+    subject: `Warm call failed: ${who}`,
+    text: [
+      "A warm call could not be placed.",
+      `Lead: ${who}`,
+      `Business: ${args.businessId.trim() || "unknown"}`,
+      `Run: ${args.runId.trim() || "unknown"}`,
+      `Reason: ${reason}`,
+      `Code: ${code}`
+    ].join("\n")
+  };
+}
+
+export type WarmCallFailedAlertResult = "sent" | "unconfigured" | "post_failed";
+
+/** Platform admin email when a warm call ends failed. */
+export async function alertWarmCallFailed(
+  env: AdminAlertEnv,
+  fetchImpl: AdminAlertFetch,
+  args: {
+    businessId: string;
+    runId: string;
+    leadLabel: string;
+    reason: string;
+    errorCode: string;
+  }
+): Promise<WarmCallFailedAlertResult> {
+  const config = resolveAdminAlertConfig(env);
+  if (!config) return "unconfigured";
+  const result = await sendAdminAlertEmail(fetchImpl, config, warmCallFailedAlertMessage(args));
+  return result === "sent" ? "sent" : "post_failed";
+}
+
+/**
+ * A failed warm call must stay claimable. The successful dial deletes
+ * step_index, which is why a second "1" used to miss. Put it back, keep
+ * warm_call set, and stamp the offer end once so the reply is a late claim.
+ */
+function warmCallFailedReopenRouting(
+  routing: Record<string, unknown> | null | undefined,
+  stepIndex: number | null | undefined,
+  nowMs: number
+): Record<string, unknown> | null {
+  if (typeof stepIndex !== "number" || !Number.isFinite(stepIndex) || stepIndex < 0) return null;
+  const next: Record<string, unknown> = routing && !Array.isArray(routing) ? { ...routing } : {};
+  next.step_index = stepIndex;
+  next.warm_call = true;
+  if (typeof next.offer_ended_at_ms !== "number") next.offer_ended_at_ms = nowMs;
+  return next;
+}
+
 // deno-lint-ignore no-explicit-any
 type AnyClient = any;
 
@@ -647,6 +824,14 @@ export async function resumeWarmCallRun(
       run.context?.vars && typeof run.context.vars === "object"
         ? (run.context.vars as Record<string, unknown>)
         : {};
+    const prevRouting =
+      run.context?.routing && typeof run.context.routing === "object"
+        ? (run.context.routing as Record<string, unknown>)
+        : null;
+    const reopen =
+      outcome === "failed"
+        ? warmCallFailedReopenRouting(prevRouting, link?.step_index, Date.now())
+        : null;
     const nextContext = {
       ...(run.context ?? {}),
       vars: {
@@ -658,7 +843,8 @@ export async function resumeWarmCallRun(
       waiting_call: {
         ...((run.context?.waiting_call as Record<string, unknown>) ?? {}),
         result: outcome
-      }
+      },
+      ...(reopen ? { routing: reopen } : {})
     };
     const { data: updated, error: updErr } = await supabase
       .from("ai_flow_runs")

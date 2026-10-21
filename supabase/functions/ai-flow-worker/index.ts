@@ -333,13 +333,20 @@ import { capturedCallVars, capturedSpoken } from "../_shared/ai_flows/call_captu
 import { isRunsOnlyRequest } from "../_shared/ai_flows/worker_kick.ts";
 import {
   WARM_CALL_PARK_MS,
+  alertWarmCallFailed,
+  decideWarmCallDialFailure,
   decideWarmCallStep,
   keepWarmCallClaimable,
   warmCallBookingUrl,
   warmCallContinueVar,
   warmCallContinues,
   warmCallEntry,
+  warmCallFailureGeneration,
+  warmCallFailureIdempotencyKey,
+  warmCallFailurePhrase,
+  warmCallFailureRecipient,
   warmCallFirstName,
+  warmCallPlaceFailureText,
   warmCallFollowUpBody,
   warmCallOfferRouting,
   type WarmCallOutcome
@@ -1899,7 +1906,8 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       const resumeIso = new Date(outcome.resumeAtMs).toISOString();
       await recordStep(supabase, run, index, step, "pending", {
         deferred_until: resumeIso,
-        reason: outcome.reason
+        reason: outcome.reason,
+        ...(outcome.detail ?? {})
       });
       // Park the whole run until the resume time: the claim RPC skips queued
       // runs whose earliest_claim_at is in the future. Give back the attempt
@@ -2459,7 +2467,14 @@ type StepOutcome =
   // burned, nothing sent. `event` overrides the telemetry/system-log event
   // name for defers that are not a quiet-hours wait, so ops queries on the
   // quiet-hours event stop matching sweep continuations.
-  | { kind: "defer"; resumeAtMs: number; reason: string; event?: string }
+  | {
+      kind: "defer";
+      resumeAtMs: number;
+      reason: string;
+      event?: string;
+      /** Extra fields stored on the pending step row (placed reason, error code). */
+      detail?: Record<string, unknown>;
+    }
   // wait_for_reply: park until `e164` texts back (the inbound webhook writes
   // the reply into context.vars[saveAs] and re-queues) or respond_by_at lapses
   // (resume_overdue_reply_waits writes the no_reply sentinel and re-queues).
@@ -9661,9 +9676,80 @@ const PLACE_CALL_BUDGET_RETRY_MINUTES = 240;
  *     write may have landed; the webhook resumes, the sweep backstops).
  */
 /**
+ * Text the person who claimed (else the dial target) that the warm call
+ * did not go out. The generation is stored before the send so a replay of
+ * this same failure reuses the Telnyx idempotency key, and a later Reply 1
+ * that also fails gets a new key. Never throws: a text failure must not
+ * replay the dial.
+ */
+async function sendWarmCallFailureSms(
+  supabase: Supabase,
+  run: RunRow,
+  scope: Scope,
+  routing: OfferRouting,
+  marker: string,
+  ownerE164: string,
+  notice: string
+): Promise<void> {
+  const to = warmCallFailureRecipient(routing.reply_from, ownerE164);
+  if (!to) {
+    await systemLog(supabase, {
+      businessId: run.business_id,
+      source: "aiflow",
+      level: "warn",
+      event: "ai_flow_warm_call_fail_notice_skipped",
+      message: "Warm call failed and there was no number to text",
+      payload: { run_id: run.id }
+    });
+    return;
+  }
+  const cfg = await messagingConfig(supabase, run.business_id);
+  if (!cfg) {
+    await systemLog(supabase, {
+      businessId: run.business_id,
+      source: "aiflow",
+      level: "warn",
+      event: "ai_flow_warm_call_fail_notice_skipped",
+      message: "Warm call failed and this business has no messaging profile",
+      payload: { run_id: run.id, to }
+    });
+    return;
+  }
+  const genVar = `${marker}_fail_notices`;
+  const generation = warmCallFailureGeneration(scope.vars[genVar]);
+  scope.vars[genVar] = String(generation);
+  try {
+    const send = await sendOperationalSms(supabase, run.business_id, {
+      apiKey: cfg.apiKey,
+      messagingProfileId: cfg.profile,
+      fromE164: cfg.from,
+      toE164: to,
+      text: notice,
+      idempotencyKey: warmCallFailureIdempotencyKey(run.id, generation)
+    });
+    if (!send.ok) {
+      console.error("warm call failure sms", send.status, send.body.slice(0, 200));
+      return;
+    }
+    await logOutboundSms(supabase, run, {
+      to,
+      from: cfg.from || null,
+      body: notice,
+      source: "owner_notify",
+      telnyxMessageId: telnyxMessageIdFromBody(send.body)
+    });
+  } catch (e) {
+    console.error("warm call failure sms", e);
+  }
+}
+
+/**
  * Offer the owner a live bridge to the lead, then place the owner leg.
  * A timeout, a decline, a missing phone, or a tier block finishes the step
  * and lets the flow continue. The call itself parks like place_ai_call.
+ * A capacity or budget refusal that never dialed retries on the same
+ * 2, 5, 12 minute backoff as place_ai_call. A terminal failure keeps the
+ * offer claimable and texts the owner to reply 1.
  */
 async function warmCallStep(
   supabase: Supabase,
@@ -9759,7 +9845,6 @@ async function warmCallStep(
     };
   }
 
-  delete routing.last_event;
   const { data: page } = await supabase
     .from("booking_pages")
     .select("enabled, slug, token")
@@ -9797,14 +9882,84 @@ async function warmCallStep(
     }
   });
   if (!placed.ok || !placed.callControlId) {
+    // last_event stays "claim" across a defer so the resume dials again
+    // instead of re-offering. It is cleared only when the dial lands, or
+    // by keepWarmCallClaimable when we give up.
+    const countVar = capacityRetryCountVar(action.marker);
+    const soFarRaw = Number(scope.vars[countVar] ?? "0");
+    const plan = decideWarmCallDialFailure(
+      {
+        ok: false,
+        retryable: placed.retryable,
+        errorCode: placed.errorCode,
+        reason: placed.reason
+      },
+      {
+        retriesSoFar: Number.isFinite(soFarRaw) ? soFarRaw : 0,
+        leadLabel: action.leadFirst
+      }
+    );
+    if (plan?.kind === "retry") {
+      scope.vars[countVar] = String(plan.retriesSoFar + 1);
+      appendActionTaken(
+        scope,
+        `Warm call waiting on ${plan.errorCode} (retry ${plan.retriesSoFar + 1})`
+      );
+      return {
+        kind: "defer",
+        resumeAtMs: Date.now() + plan.delayMs,
+        reason: `warm call ${plan.errorCode} (retry ${plan.retriesSoFar + 1})`,
+        event: "ai_flow_warm_call_capacity_retry",
+        detail: { placedReason: plan.reason, errorCode: plan.errorCode }
+      };
+    }
+    const stopReason = plan?.kind === "stop" ? plan.reason : placed.reason ?? "dial_failed";
+    const stopCode = plan?.kind === "stop" ? plan.errorCode : placed.errorCode ?? "";
+    const notice =
+      plan?.kind === "stop"
+        ? plan.notice
+        : warmCallPlaceFailureText(
+            action.leadFirst,
+            warmCallFailurePhrase(placed.errorCode, placed.reason)
+          );
     // A late claim already sent the booking text on the timeout. Failing
     // the dial must not run the steps after this one a second time.
-    if (routing.late_claim === true) {
-      delete routing.late_claim;
-      return finish("failed", true);
+    const endRun = routing.late_claim === true;
+    delete scope.vars[countVar];
+    scope.vars[action.saveAs] = "failed";
+    scope.vars[warmCallContinueVar(action.saveAs)] = warmCallContinues("failed");
+    scope.vars[action.marker] = "1";
+    keepWarmCallClaimable(routing, Date.now());
+    if (endRun) delete routing.late_claim;
+    appendActionTaken(scope, `Warm call failed (${stopReason})`);
+    await sendWarmCallFailureSms(
+      supabase,
+      run,
+      scope,
+      routing,
+      action.marker,
+      ownerE164,
+      notice
+    );
+    try {
+      await alertWarmCallFailed((name) => Deno.env.get(name), (url, init) => fetch(url, init), {
+        businessId: run.business_id,
+        runId: run.id,
+        leadLabel: action.leadFirst,
+        reason: stopReason,
+        errorCode: stopCode
+      });
+    } catch (err) {
+      console.error("warm call: failed alert threw", err);
     }
-    return finish("failed");
+    return {
+      kind: "ok",
+      result: { warm_call: "failed", reason: stopReason, errorCode: stopCode },
+      ...(endRun ? { endRun: true } : {})
+    };
   }
+  delete scope.vars[capacityRetryCountVar(action.marker)];
+  delete routing.last_event;
   stampOfferEnded(routing, Date.now());
   delete routing.step_index;
   delete routing.offered;

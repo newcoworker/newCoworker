@@ -363,9 +363,13 @@ text still goes out, which advances `current_step` and stamps
 `post_route_ai`. `classifyCandidate` does not hard-close `warm_call`, so
 a "1" inside `LATE_CLAIM_WINDOW_MS` (24 hours from the offer end) is a
 late claim and dials the owner, then the lead. After that call, the run
-ends so the booking text is not sent again. A dial deletes `step_index`,
-so a second "1" does not match. The confirmation is
-`Claimed <lead>, calling you now.`
+ends so the booking text is not sent again. A successful dial deletes
+`step_index`, so a second "1" does not match. A failed dial puts
+`step_index` back (`warmCallFailedReopenRouting`) so Reply 1 retries.
+The confirmation is `Claimed <lead>, calling you shortly.` A dial that
+cannot be placed texts `Couldn't call you about <lead> (line busy). Reply 1
+to retry.` Capacity and budget refusals that never dialed retry first, on
+the same 2, 5, 12 minute backoff as place_ai_call.
 
 **Approvals expire.** Default 24 hours. The worker stores
 `approval.prompted_at`, `approval.expires_at`, and `approval.action_label`

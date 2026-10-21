@@ -5,7 +5,7 @@ metadata:
   node_type: memory
   type: project
   originSessionId: 5dc6ee4d-f476-4bac-b65a-b95c717c4ecd
-  modified: 2026-09-01T04:30:00.000Z
+  modified: 2026-10-21T05:00:00.000Z
 ---
 
 Telnyx caps concurrent OUTBOUND calls at three layers; the MINIMUM wins: each Call Control app's `outbound.channel_limit`, each outbound voice profile's `concurrent_call_limit`, and the ACCOUNT pool (support-ticket-only, invisible to the API; the granted number lives in admin_platform_settings key `telnyx_capacity`, currently 500 from ticket #624702, was 100 from ticket #582143; env is fallback). The 2026-08-16 incident: the connection sat at 2 while the profile said 10, and the 08:30 Phoenix burst 403'd a lead call.
@@ -16,7 +16,7 @@ Defenses in order: per-tenant carrier caps -> pre-dial fleet gate (`voice_check_
 
 **Why:** isolation without pool growth adds zero capacity (min rule), so the account raise ticket matters; and per-tenant caps make the "up to 10 concurrent calls" marketing promise carrier-enforced per tenant instead of a shared fiction.
 
-**How to apply:** inspect with `tsx debug/telnyx-capacity.ts` (read-only, all limits + in-flight). After Telnyx grants a raise, ONE row update: jsonb_set on admin_platform_settings key telnyx_capacity; everything derives. Per-tenant dial headroom: business_telnyx_settings.voice_outbound_dial_headroom (default 3, owner-editable on the dashboard phone card) reserves the tenant own lines for transfers/reach legs; the Monday monitor enforces pool >= 2x committed caps. Reach ladder is honest since PR #1411: pre-alerts follow the dial, dials_refused vs nobody_answered. README runbook: "Telnyx outbound call capacity".
+**How to apply:** inspect with `tsx debug/telnyx-capacity.ts` (read-only, all limits + in-flight). After Telnyx grants a raise, ONE row update: jsonb_set on admin_platform_settings key telnyx_capacity; everything derives. Per-tenant dial headroom: business_telnyx_settings.voice_outbound_dial_headroom (default 3, owner-editable on the dashboard phone card) reserves the tenant own lines for transfers/reach legs; the Monday monitor enforces pool >= 2x committed caps. The probe scales that headroom with the box: a kvm1 proven cap of 2 used to compute max(1, 2 - 3) = 1 and block the warm call the headroom was saved for. Headroom is 0 when the hardware cap is 1 or 2, and at most cap - 1 on a larger box. Warm and transfer originate passes usesReservedHeadroom and probes at the full hardware cap. Warm-call capacity and budget refusals with dialed false use capacityRetryPlan (the 2, 5, 12 minute backoff), not the 240-minute place_ai_call budget defer. Reach ladder is honest since PR #1411: pre-alerts follow the dial, dials_refused vs nobody_answered. README runbook: "Telnyx outbound call capacity".
 
 ## telnyx-carrier-capacity-defer
 

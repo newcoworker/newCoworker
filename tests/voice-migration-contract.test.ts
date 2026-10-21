@@ -705,3 +705,43 @@ describe("voice allowance duration-gated weight (contract)", () => {
   });
 });
 
+const warmCallReservationSettleMigration = readFileSync(
+  join(repoRoot, "supabase/migrations/20261021045822_warm_call_reservation_settle.sql"),
+  "utf8"
+);
+
+describe("warm-call reservation settle migration", () => {
+  it("settles a finished session without changing the maintenance signature", () => {
+    expect(warmCallReservationSettleMigration).toMatch(
+      /create or replace function voice_sweep_finished_reservations\(\)/
+    );
+    expect(warmCallReservationSettleMigration).toMatch(
+      /grant execute on function voice_sweep_finished_reservations\(\) to service_role/
+    );
+    expect(warmCallReservationSettleMigration).toMatch(
+      /v_finished := voice_sweep_finished_reservations\(\)/
+    );
+    expect(warmCallReservationSettleMigration).toMatch(
+      /'finished_reservation_ids', coalesce\(v_finished->'ids', '\[\]'::jsonb\)/
+    );
+    expect(warmCallReservationSettleMigration).toMatch(
+      /create or replace function voice_run_maintenance_sweeps\(\s*p_settlement_min_age text default '15 minutes',\s*p_session_stale text default '15 minutes',\s*p_res_unanswered text default '3 minutes',\s*p_res_no_ws text default '10 minutes',\s*p_sms_stale text default '15 minutes'\s*\)/s
+    );
+    expect(warmCallReservationSettleMigration).toMatch(
+      /grant execute on function voice_run_maintenance_sweeps\(text, text, text, text, text\) to service_role/
+    );
+    expect(warmCallReservationSettleMigration).toMatch(
+      /comment on function voice_sweep_finished_reservations\(\)/
+    );
+    expect(warmCallReservationSettleMigration).not.toMatch(
+      /created_at \+ \(r\.reserved_total_seconds/
+    );
+    expect(warmCallReservationSettleMigration).toMatch(
+      /live\.ended_at is null/
+    );
+    expect(warmCallReservationSettleMigration).toMatch(
+      /comment on function voice_run_maintenance_sweeps\(text, text, text, text, text\)/
+    );
+  });
+});
+

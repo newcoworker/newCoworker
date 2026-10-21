@@ -288,8 +288,8 @@ describe("approvalDecisionAck", () => {
 
 describe("warmCallClaimAck", () => {
   it("names the lead, and falls back when the offer stored none", () => {
-    expect(warmCallClaimAck("Pagt")).toBe("Claimed Pagt, calling you now.");
-    expect(warmCallClaimAck("  ")).toBe("Claimed this lead, calling you now.");
+    expect(warmCallClaimAck("Pagt")).toBe("Claimed Pagt, calling you shortly.");
+    expect(warmCallClaimAck("  ")).toBe("Claimed this lead, calling you shortly.");
   });
 });
 
@@ -812,7 +812,7 @@ describe("Oct 19: lapsed warm call versus an old approval", () => {
       })
     ).toBe(false);
     expect(pickApprovalSmsRun([approval], offerSent, NOW)).toBeNull();
-    expect(warmCallClaimAck("Pagt")).toBe("Claimed Pagt, calling you now.");
+    expect(warmCallClaimAck("Pagt")).toBe("Claimed Pagt, calling you shortly.");
     expect(
       claimYieldsToNewerApproval({
         offerPromptAtMs: offerSent,
