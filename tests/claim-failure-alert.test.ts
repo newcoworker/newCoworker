@@ -461,12 +461,11 @@ describe("sendClaimByHandAlert", () => {
     expect(sendSms).not.toHaveBeenCalled();
   });
 
-  it("still alerts when the dashboard insert fails and a text throws", async () => {
+  it("reports failed when the dashboard row is rejected and no text is accepted", async () => {
     const { db, inserts } = claimDb(
       loadedTables({
         "notifications:insert": { error: { message: "row rejected" } }
-      }),
-      { throwInsert: false }
+      })
     );
     const sendSms = vi.fn(async (to: string, _text: string) => {
       if (to === DAVE) throw new Error("telnyx down");
@@ -482,12 +481,29 @@ describe("sendClaimByHandAlert", () => {
         now: NOW,
         sendSms
       })
-    ).resolves.toBe("alerted");
+    ).resolves.toBe("failed");
     expect(inserts.some((row) => row.table === "system_logs")).toBe(true);
     expect(sendSms).toHaveBeenCalledTimes(2);
   });
 
-  it("still alerts when the dashboard insert throws, and when no SMS sender is wired", async () => {
+  it("still alerts when the dashboard insert throws but a text is accepted", async () => {
+    const { db } = claimDb(loadedTables(), { throwInsert: true });
+    const sendSms = vi.fn(async (to: string, _text: string) => ({ ok: to === AMY }));
+    await expect(
+      sendClaimByHandAlert(db, {
+        businessId: BIZ,
+        runId: RUN,
+        flowId: FLOW,
+        vars: { lead_name: "Maria", lead_type: "seller" },
+        trigger: { channel: "webhook" },
+        now: NOW,
+        sendSms
+      })
+    ).resolves.toBe("alerted");
+    expect(sendSms.mock.calls.map((call) => call[0])).toEqual([DAVE, AMY]);
+  });
+
+  it("reports failed when the dashboard insert throws and no SMS sender is wired", async () => {
     const { db } = claimDb(loadedTables(), { throwInsert: true });
     await expect(
       sendClaimByHandAlert(db, {
@@ -498,7 +514,7 @@ describe("sendClaimByHandAlert", () => {
         trigger: { windowText: "plain text, no url" },
         now: NOW
       })
-    ).resolves.toBe("alerted");
+    ).resolves.toBe("failed");
   });
 
   it("logs with nobody to text when the roster cannot be read and there is no owner number", async () => {

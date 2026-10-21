@@ -6615,7 +6615,7 @@ async function filterFlowAlertPhones(
   });
 }
 
-/** Dashboard row plus SMS. True when the claim page was recorded. */
+/** True when the dashboard row landed or a text was accepted. */
 async function alertClaimFailure(
   supabase: Supabase,
   run: RunRow,

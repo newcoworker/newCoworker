@@ -147,9 +147,13 @@ async function readOwnerE164(db: ClaimAlertDb, businessId: string): Promise<stri
 
 /**
  * Log the failure, write a dashboard notification, and text whoever can
- * act. Never throws: a dead alert must not hide the failed run. Returns
- * "failed" only when the audience could not be resolved at all, so the
- * caller can still send the generic opt-in failure page.
+ * act. Never throws: a dead alert must not hide the failed run.
+ *
+ * "alerted" means a person can see it: the dashboard row landed, or at
+ * least one text was accepted. A missing messaging profile is not a
+ * failure by itself, because the dashboard row is the page. "failed"
+ * means neither landed (or the audience could not be resolved at all),
+ * so the caller can still send the generic opt-in failure page.
  */
 export async function sendClaimByHandAlert(
   db: ClaimAlertDb,
@@ -201,6 +205,7 @@ export async function sendClaimByHandAlert(
     }
   });
 
+  let dashboardOk = false;
   try {
     const inserted = await db.from("notifications").insert({
       id: crypto.randomUUID(),
@@ -217,19 +222,22 @@ export async function sendClaimByHandAlert(
       }
     });
     if (inserted.error) console.error("claim_by_hand notification", inserted.error.message);
+    else dashboardOk = true;
   } catch (err) {
     console.error("claim_by_hand notification", err);
   }
 
+  let smsOk = false;
   const text = `[AiFlow] ${message}`;
   if (input.sendSms) {
     for (const to of audience.recipients) {
       try {
-        await input.sendSms(to, text);
+        const sent = await input.sendSms(to, text);
+        if (sent.ok) smsOk = true;
       } catch (err) {
         console.error("claim_by_hand sms", to, err);
       }
     }
   }
-  return "alerted";
+  return dashboardOk || smsOk ? "alerted" : "failed";
 }
