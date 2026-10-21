@@ -642,7 +642,7 @@ describe("booking mirror", () => {
     // Google and Microsoft are absent on purpose: when they host the shared
     // calendar, bookOnProvider already wrote the event onto it, so mirroring
     // would give every one of those tenants duplicate events.
-    for (const p of ["vagaro", "acuity", "calendly", "caldav"]) {
+    for (const p of ["vagaro", "acuity", "cal", "setmore", "calendly", "caldav"]) {
       expect(bookingNeedsSharedCalendarMirror(p)).toBe(true);
     }
     for (const p of ["google", "microsoft", "", "platform"]) {

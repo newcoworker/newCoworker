@@ -307,6 +307,7 @@ const PROVIDERS_NEEDING_MIRROR = new Set([
   "vagaro",
   "acuity",
   "cal",
+  "setmore",
   "calendly",
   "caldav"
 ]);

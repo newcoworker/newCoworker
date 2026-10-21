@@ -508,6 +508,13 @@ describe("Setmore scheduling link", () => {
     expect(line).not.toContain("minutes");
   });
 
+  it("stays silent for a connected Setmore account even when a URL is saved", async () => {
+    mockConn.mockResolvedValue({ provider: "setmore" } as never);
+    vi.mocked(readSetmoreLinkMode).mockResolvedValue({ url: "https://setmore.com/book/scar" });
+    expect(await schedulingLink(BIZ)).toBeNull();
+    expect(vi.mocked(readSetmoreLinkMode)).not.toHaveBeenCalled();
+  });
+
   it("keeps Vagaro silent even if a Setmore URL is saved", async () => {
     mockConn.mockResolvedValue({ provider: "vagaro" } as never);
     vi.mocked(readSetmoreLinkMode).mockResolvedValue({ url: "https://setmore.com/book/scar" });

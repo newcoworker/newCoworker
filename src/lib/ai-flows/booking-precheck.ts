@@ -44,6 +44,7 @@ import {
 } from "@/lib/voice-tools/connections";
 import {
   lookupProviderBookingsForAttendee,
+  hasAttendeeBookingAdapter,
   ATTENDEE_BOOKING_EVENT_SCAN,
   ATTENDEE_BOOKING_INVITEE_FETCH_CAP,
   ATTENDEE_BOOKING_HORIZON_DAYS,
@@ -234,7 +235,7 @@ export async function bookingPrecheckForRun(
   let anyOk = false;
   let refused: BookingPrecheckResult["reason"] | null = null;
 
-  if (conn) {
+  if (conn && hasAttendeeBookingAdapter(conn.provider)) {
     const refusedReason = REFUSED_REASON[conn.provider];
     // Calendly: a business can link SEVERAL accounts, and a booking on ANY of
     // them counts (e.g. a lead booking on a teammate's own Calendly). Other
@@ -281,7 +282,7 @@ export async function bookingPrecheckForRun(
         refused = refusedReason;
       }
     }
-  } else if (canAskProvider) {
+  } else if (!conn && canAskProvider) {
     refused = "provider_unsupported";
   }
 
@@ -352,7 +353,9 @@ export async function bookingPrecheckForRun(
     level: "info",
     event: "ai_flow_booking_precheck_hit",
     message:
-      `A lead already had an upcoming ${conn ? PROVIDER_LABEL[conn.provider] : "calendar"} ` +
+      `A lead already had an upcoming ${
+        conn && hasAttendeeBookingAdapter(conn.provider) ? PROVIDER_LABEL[conn.provider] : "calendar"
+      } ` +
       "booking when their flow reached its first message; follow-ups were skipped",
     payload: { run_id: runId, jumped_runs: fired.jumpedRuns }
   });
