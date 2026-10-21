@@ -22,6 +22,7 @@ vi.mock("@/lib/db/vagaro-connections", () => ({ getPublicVagaroConnection: vi.fn
 vi.mock("@/lib/db/acuity-connections", () => ({ getPublicAcuityConnection: vi.fn() }));
 vi.mock("@/lib/db/cal-connections", () => ({ getPublicCalConnection: vi.fn() }));
 vi.mock("@/lib/db/calendly-connections", () => ({ listPublicCalendlyConnections: vi.fn() }));
+vi.mock("@/lib/setmore/db", () => ({ getSetmoreSettings: vi.fn() }));
 vi.mock("@/lib/db/caldav-connections", () => ({ getPublicCaldavConnection: vi.fn() }));
 vi.mock("@/lib/db/meta-connections", () => ({ getPublicMetaConnection: vi.fn() }));
 vi.mock("@/lib/db/whatsapp-connections", () => ({ getPublicWhatsAppConnection: vi.fn() }));
@@ -50,6 +51,7 @@ import { getPublicVagaroConnection } from "@/lib/db/vagaro-connections";
 import { getPublicAcuityConnection } from "@/lib/db/acuity-connections";
 import { getPublicCalConnection } from "@/lib/db/cal-connections";
 import { listPublicCalendlyConnections } from "@/lib/db/calendly-connections";
+import { getSetmoreSettings } from "@/lib/setmore/db";
 import { getPublicCaldavConnection } from "@/lib/db/caldav-connections";
 import { getPublicMetaConnection } from "@/lib/db/meta-connections";
 import { getPublicWhatsAppConnection } from "@/lib/db/whatsapp-connections";
@@ -95,6 +97,7 @@ beforeEach(() => {
   vi.mocked(getPublicAcuityConnection).mockResolvedValue(null);
   vi.mocked(getPublicCalConnection).mockResolvedValue(null);
   vi.mocked(listPublicCalendlyConnections).mockResolvedValue([]);
+  vi.mocked(getSetmoreSettings).mockResolvedValue(null);
   vi.mocked(getPublicCaldavConnection).mockResolvedValue(null);
   vi.mocked(getPublicMetaConnection).mockResolvedValue(null);
   vi.mocked(getPublicZoomConnection).mockResolvedValue(null);
@@ -441,6 +444,30 @@ describe("computeIntegrationStatuses", () => {
       })
     );
     expect(broken.calendly).toEqual({ state: "attention", label: "Needs reconnect" });
+  });
+
+  it("lights Setmore only after a booking URL, a feed, or a webhook delivery", () => {
+    expect(computeIntegrationStatuses(baseCtx()).setmore.state).toBe("disconnected");
+    const url = computeIntegrationStatuses(
+      baseCtx({
+        setmoreSettings: {
+          booking_page_url: "https://setmore.com/book",
+          ical_feed_url: null,
+          last_webhook_at: null
+        } as never
+      })
+    );
+    expect(url.setmore).toEqual({ state: "connected", label: "Connected" });
+    const secretOnly = computeIntegrationStatuses(
+      baseCtx({
+        setmoreSettings: {
+          booking_page_url: null,
+          ical_feed_url: "  ",
+          last_webhook_at: null
+        } as never
+      })
+    );
+    expect(secretOnly.setmore.state).toBe("disconnected");
   });
 
   it("flags needs_reauth on Zoom, Vagaro, Acuity, WhatsApp, Slack, Meta, and Google without touching a healthy sibling", () => {

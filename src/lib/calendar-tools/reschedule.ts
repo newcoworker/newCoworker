@@ -48,6 +48,7 @@ import {
   resolveWaitlistAfterBooking
 } from "@/lib/calendar-tools/waitlist-resolve";
 import { graphTimeIso } from "@/lib/ai-flows/calendar-poll";
+import { readSetmoreLinkMode, setmoreLinkChangeResult } from "@/lib/setmore/link";
 import { logger } from "@/lib/logger";
 
 /**
@@ -495,6 +496,12 @@ export async function rescheduleCalendarAppointment(
   }
   try {
     const conn = await resolveCalendarConnection(businessId);
+    const dedicated =
+      conn?.provider === "vagaro" || conn?.provider === "acuity" || conn?.provider === "cal";
+    if (!dedicated) {
+      const setmoreLink = await readSetmoreLinkMode(businessId);
+      if (setmoreLink) return setmoreLinkChangeResult(setmoreLink.url, "move");
+    }
     if (!conn) return { ok: false, detail: "calendar_not_connected" };
 
     const phone = (args.attendeePhone ?? fallbackPhone ?? "").trim();
@@ -710,6 +717,12 @@ export async function cancelCalendarAppointment(
 ): Promise<CalendarToolResult> {
   try {
     const conn = await resolveCalendarConnection(businessId);
+    const dedicated =
+      conn?.provider === "vagaro" || conn?.provider === "acuity" || conn?.provider === "cal";
+    if (!dedicated) {
+      const setmoreLink = await readSetmoreLinkMode(businessId);
+      if (setmoreLink) return setmoreLinkChangeResult(setmoreLink.url, "cancel");
+    }
     if (!conn) return { ok: false, detail: "calendar_not_connected" };
 
     const phone = (args.attendeePhone ?? fallbackPhone ?? "").trim();

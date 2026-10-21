@@ -84,7 +84,21 @@ vi.mock("@/lib/calendar-tools/waitlist-resolve", () => ({
 vi.mock("@/lib/logger", () => ({
   logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn() }
 }));
+vi.mock("@/lib/setmore/link", () => ({
+  nativeBookingSuppressed: vi.fn(async () => false),
+  readSetmoreLinkMode: vi.fn(async () => null)
+}));
+vi.mock("@/lib/setmore/busy", () => ({
+  mergeSetmoreBusy: vi.fn(
+    async (
+      _businessId: string,
+      base: { busy: Array<{ start: Date; end: Date }>; complete: boolean }
+    ) => base
+  )
+}));
 
+import { nativeBookingSuppressed } from "@/lib/setmore/link";
+import { mergeSetmoreBusy } from "@/lib/setmore/busy";
 import {
   BOOKING_PAGE_SOURCE_TAG,
   PUBLIC_SLOT_CLAIM_KEY,
@@ -261,6 +275,8 @@ function ledgerDb(result: { data?: unknown; error?: { message: string } | null }
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.mocked(nativeBookingSuppressed).mockResolvedValue(false);
+  vi.mocked(mergeSetmoreBusy).mockImplementation(async (_businessId, base) => base);
   vi.useFakeTimers();
   vi.setSystemTime(NOW);
   mockPage.mockResolvedValue({ ...PAGE });
@@ -800,6 +816,28 @@ describe("listPublicSlots", () => {
     expect(starts).not.toContain("2026-01-05T16:00:00.000Z");
     expect(starts).not.toContain("2026-01-05T16:30:00.000Z");
     expect(starts).toContain("2026-01-05T17:00:00.000Z");
+    expect(mergeSetmoreBusy).toHaveBeenCalled();
+  });
+
+  it("platform mode subtracts Setmore busy and refuses an unread list", async () => {
+    mockConn.mockResolvedValue(null);
+    mockListStarts.mockResolvedValue([]);
+    vi.mocked(mergeSetmoreBusy).mockResolvedValueOnce({
+      busy: [
+        { start: new Date("2026-01-05T16:00:00Z"), end: new Date("2026-01-05T17:00:00Z") }
+      ],
+      complete: true
+    });
+    const out = await listPublicSlots(TOKEN, 30);
+    expect(out.ok).toBe(true);
+    if (!out.ok) throw new Error("unreachable");
+    const starts = out.slots.map((slot) => slot.startIso);
+    expect(starts).not.toContain("2026-01-05T16:00:00.000Z");
+    expect(starts).not.toContain("2026-01-05T16:30:00.000Z");
+    expect(starts).toContain("2026-01-05T17:00:00.000Z");
+
+    vi.mocked(mergeSetmoreBusy).mockResolvedValueOnce({ busy: [], complete: false });
+    expect(await listPublicSlots(TOKEN, 30)).toEqual({ ok: false, detail: "booking_failed" });
   });
 
   it("reports booking_failed on unexpected errors (non-Error shapes included)", async () => {
@@ -2171,5 +2209,13 @@ describe("submitPublicBooking: broadcast resubmit", () => {
       BIZ,
       expect.objectContaining({ bookingAssigneeMemberId: "m-owner" })
     );
+  });
+});
+
+describe("Setmore native page suppression", () => {
+  it("404s the public page when the owner turned the native page off", async () => {
+    mockPage.mockResolvedValue({ ...PAGE });
+    vi.mocked(nativeBookingSuppressed).mockResolvedValue(true);
+    expect(await getBookingPageContext(TOKEN)).toEqual({ ok: false, detail: "not_found" });
   });
 });

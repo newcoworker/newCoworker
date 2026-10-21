@@ -1210,6 +1210,48 @@ export async function deleteEndUserData(
     results.push({ table: "booking_waitlist", central, box: null });
   }
 
+  // ── setmore_busy_blocks (Zapier and iCal appointment cache) ─────────────
+  // customer_phone is whatever the feed or Zapier sent ("(555) 123-4567"),
+  // so digit comparison catches it. customer_email matches literally.
+  // A row that only has a name has no identifier and stays as residual.
+  {
+    let central = 0;
+    if (linkedNumbers.size > 0) {
+      const ids = await pageMatchIds(
+        "setmore_busy_blocks",
+        (offset, limit) =>
+          db
+            .from("setmore_busy_blocks")
+            .select("id, customer_phone")
+            .eq("business_id", businessId)
+            .order("id", { ascending: true })
+            .range(offset, offset + limit - 1),
+        (row) => phoneMatches(row.customer_phone)
+      );
+      if (ids.length > 0) {
+        const { data, error } = await db
+          .from("setmore_busy_blocks")
+          .delete()
+          .eq("business_id", businessId)
+          .in("id", ids)
+          .select("id");
+        if (error) throw new EndUserDeletionError(`setmore_busy_blocks (phone): ${error.message}`);
+        central += count(data);
+      }
+    }
+    for (const em of linkedEmails) {
+      const { data, error } = await db
+        .from("setmore_busy_blocks")
+        .delete()
+        .eq("business_id", businessId)
+        .ilike("customer_email", escapeLikeLiteral(em))
+        .select("id");
+      if (error) throw new EndUserDeletionError(`setmore_busy_blocks (email): ${error.message}`);
+      central += count(data);
+    }
+    results.push({ table: "setmore_busy_blocks", central, box: null });
+  }
+
   // ── calendar_booking_dedupe (attendee idempotency ledger) ───────────────
   // attendee_key is phone when known, else email, else name; attendee_email
   // rides the reminder columns. Name-keyed rows are unreachable by

@@ -16,6 +16,7 @@ import {
   CalendarCheck,
   CalendarClock,
   CalendarDays,
+  CalendarPlus,
   CalendarRange,
   Hash,
   Send,
@@ -39,6 +40,7 @@ export type IntegrationSlug =
   | "acuity"
   | "cal"
   | "calendly"
+  | "setmore"
   | "caldav"
   | "meta"
   | "whatsapp"
@@ -154,6 +156,14 @@ export const INTEGRATIONS: IntegrationDef[] = [
     benefit:
       "Let your coworker offer your Calendly availability and text customers a booking link they confirm on your Calendly page.",
     icon: CalendarRange
+  },
+  {
+    slug: "setmore",
+    name: "Setmore",
+    category: "Workspace",
+    benefit:
+      "Text customers your Setmore booking page, and block busy time from Setmore appointments.",
+    icon: CalendarPlus
   },
   {
     slug: "caldav",
