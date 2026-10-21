@@ -30,6 +30,14 @@ vi.mock("@/lib/calendar-tools/booking-dedupe", async (importOriginal) => ({
   recordExternalBookingClaim: vi.fn(),
   deleteBookingClaimsByEvent: vi.fn()
 }));
+vi.mock("@/lib/calendar-tools/written-calendar-sync", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/calendar-tools/written-calendar-sync")>();
+  return {
+    ...actual,
+    writtenCalendarsAfterProviderChange: vi.fn(async () => []),
+    parkFailedCopyRows: vi.fn(async () => {})
+  };
+});
 
 import {
   extractVagaroAppointment,
@@ -51,6 +59,10 @@ import {
   updateCustomerOwnerFields
 } from "@/lib/customer-memory/db";
 import { recordSystemLog } from "@/lib/db/system-logs";
+import {
+  parkFailedCopyRows,
+  writtenCalendarsAfterProviderChange
+} from "@/lib/calendar-tools/written-calendar-sync";
 import { logger } from "@/lib/logger";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
@@ -71,6 +83,10 @@ function customerEvent(
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.mocked(writtenCalendarsAfterProviderChange).mockReset();
+  vi.mocked(writtenCalendarsAfterProviderChange).mockResolvedValue([]);
+  vi.mocked(parkFailedCopyRows).mockReset();
+  vi.mocked(parkFailedCopyRows).mockResolvedValue(undefined);
   vi.mocked(processWebhookFlowEvent).mockResolvedValue({
     enqueued: 1,
     flowsEvaluated: 2,
@@ -579,6 +595,7 @@ describe("processVagaroAppointmentEvent", () => {
       "2026-07-22T10:00:00.000Z",
       "appt-1"
     );
+    expect(writtenCalendarsAfterProviderChange).toHaveBeenCalledWith(BIZ, "appt-1", { kind: "keep" });
     expect(result.ledgerSynced).toBe(true);
   });
 
@@ -597,6 +614,11 @@ describe("processVagaroAppointmentEvent", () => {
     });
     expect(d.deleteClaims).toHaveBeenCalledWith(BIZ, "appt-1");
     expect(d.recordClaim).not.toHaveBeenCalled();
+    expect(writtenCalendarsAfterProviderChange).toHaveBeenCalledWith(BIZ, "appt-1", { kind: "cancel" });
+    expect(parkFailedCopyRows).not.toHaveBeenCalled();
+    expect(vi.mocked(writtenCalendarsAfterProviderChange).mock.invocationCallOrder[0]).toBeLessThan(
+      vi.mocked(d.deleteClaims).mock.invocationCallOrder[0]
+    );
     // The canceler's own entries drop, then the vacated slot is offered
     // with the canceler excluded (platform cancel-core parity).
     expect(d.cancelWaitlist).toHaveBeenCalledWith(BIZ, {
@@ -613,6 +635,56 @@ describe("processVagaroAppointmentEvent", () => {
       triggerRunsEnqueued: 2,
       ledgerSynced: true
     });
+  });
+
+  it("deleted: parks a copy that failed to delete and does not drop the claim", async () => {
+    const kept = [
+      {
+        role: "owner" as const,
+        provider: "google",
+        calendarId: "primary",
+        eventId: "copy-1",
+        accountRef: null,
+        accountEmail: null,
+        connectionId: "conn-owner",
+        providerConfigKey: "google-calendar"
+      }
+    ];
+    vi.mocked(writtenCalendarsAfterProviderChange).mockResolvedValueOnce(kept);
+    const d = deps();
+    const result = await processVagaroAppointmentEvent(BIZ, apptEvent({ action: "deleted" }), d);
+    expect(parkFailedCopyRows).toHaveBeenCalledWith(BIZ, "appt-1", kept);
+    expect(d.deleteClaims).not.toHaveBeenCalled();
+    expect(result.ledgerSynced).toBe(true);
+  });
+
+  it("deleted and updated: an unread ledger leaves the claim", async () => {
+    vi.mocked(writtenCalendarsAfterProviderChange).mockResolvedValueOnce(null);
+    const deleted = deps();
+    const deletedResult = await processVagaroAppointmentEvent(
+      BIZ,
+      apptEvent({ action: "deleted" }),
+      deleted
+    );
+    expect(deleted.deleteClaims).not.toHaveBeenCalled();
+    expect(deletedResult.ledgerSynced).toBe(false);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "vagaro webhook: copy ledger unread, leaving the claim",
+      { businessId: BIZ, appointmentId: "appt-1" }
+    );
+
+    vi.mocked(writtenCalendarsAfterProviderChange).mockResolvedValueOnce(null);
+    const updated = deps({
+      claimStarts: vi.fn().mockResolvedValue(["2026-07-21T13:00:00.000Z"])
+    });
+    const updatedResult = await processVagaroAppointmentEvent(
+      BIZ,
+      apptEvent({ action: "updated" }),
+      updated
+    );
+    expect(updated.deleteClaims).not.toHaveBeenCalled();
+    expect(updated.recordClaim).not.toHaveBeenCalled();
+    expect(updatedResult.ledgerSynced).toBe(false);
   });
 
   it("deleted: keeps the payload's own modification timestamp when present", async () => {
@@ -740,7 +812,45 @@ describe("processVagaroAppointmentEvent", () => {
       phones: ["6025550000"],
       email: "dana@example.com"
     });
+    expect(writtenCalendarsAfterProviderChange).toHaveBeenCalledWith(BIZ, "appt-1", {
+      kind: "move",
+      startIso: "2026-07-21T15:00:00.000Z",
+      endIso: "2026-07-21T15:30:00.000Z"
+    });
     expect(d.cancelWaitlist).not.toHaveBeenCalled();
+  });
+
+  it("updated: a same-time edit keeps copies, and a move re-records the ones that remain", async () => {
+    const same = deps({
+      claimStarts: vi.fn().mockResolvedValue(["2026-07-21T15:00:00.000Z"])
+    });
+    await processVagaroAppointmentEvent(BIZ, apptEvent({ action: "updated" }), same);
+    expect(writtenCalendarsAfterProviderChange).toHaveBeenCalledWith(BIZ, "appt-1", { kind: "keep" });
+
+    const kept = [
+      {
+        role: "owner" as const,
+        provider: "google",
+        calendarId: "primary",
+        eventId: "copy-1",
+        accountRef: null,
+        accountEmail: null,
+        connectionId: "conn-owner",
+        providerConfigKey: "google-calendar"
+      }
+    ];
+    vi.mocked(writtenCalendarsAfterProviderChange).mockResolvedValueOnce(kept);
+    const moved = deps({
+      claimStarts: vi.fn().mockResolvedValue(["2026-07-21T13:00:00.000Z"])
+    });
+    await processVagaroAppointmentEvent(BIZ, apptEvent({ action: "updated" }), moved);
+    expect(moved.recordClaim).toHaveBeenCalledWith(
+      BIZ,
+      "phone:6025550000",
+      "2026-07-21T15:00:00.000Z",
+      "appt-1",
+      kept
+    );
   });
 
   it("created: the customer's live entries resolve against the new booking; no identity skips it", async () => {

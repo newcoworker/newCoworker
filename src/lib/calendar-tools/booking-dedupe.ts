@@ -704,15 +704,18 @@ export async function recordExternalBookingClaim(
   businessId: string,
   attendeeKey: string,
   startAtIso: string,
-  eventId: string
+  eventId: string,
+  writtenCalendars?: readonly (Partial<WrittenCalendarRecord> | null | undefined)[] | null
 ): Promise<void> {
+  const calendars = mergeWrittenCalendars(writtenCalendars ?? []);
   try {
     const supabase = await createSupabaseServiceClient();
     const { error } = await supabase.from("calendar_booking_dedupe").insert({
       business_id: businessId,
       attendee_key: attendeeKey,
       start_at: startAtIso,
-      event_id: eventId
+      event_id: eventId,
+      ...(calendars.length > 0 ? { written_calendars: calendars } : {})
     });
     if (error && (error as { code?: string }).code !== "23505") {
       logger.warn("booking-dedupe: external claim record failed", {

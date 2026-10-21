@@ -12,6 +12,9 @@ vi.mock("@/lib/setmore/db", () => ({
   upsertSetmoreBusyBlock: vi.fn()
 }));
 vi.mock("@/lib/logger", () => ({ logger: { warn: vi.fn() } }));
+vi.mock("@/lib/calendar-tools/written-calendar-sync", () => ({
+  syncWrittenCalendarsForEvent: vi.fn(async () => [])
+}));
 
 import { processWebhookFlowEvent } from "@/lib/ai-flows/webhook-events";
 import { fireBookingGoalsForIdentities } from "@/lib/ai-flows/booking-goal-fire";
@@ -23,6 +26,7 @@ import {
   touchSetmoreWebhook,
   upsertSetmoreBusyBlock
 } from "@/lib/setmore/db";
+import { syncWrittenCalendarsForEvent } from "@/lib/calendar-tools/written-calendar-sync";
 import {
   consumeSetmoreWebhookRate,
   deliverSetmoreWebhook,
@@ -79,6 +83,7 @@ describe("deliverSetmoreWebhook", () => {
     expect(trigger.createdIso).toBeTruthy();
     expect(trigger.title).toBe("Visit");
     expect(trigger.attendees).toEqual(["ada@example.com"]);
+    expect(syncWrittenCalendarsForEvent).not.toHaveBeenCalled();
   });
 
   it("cancels by id when no times are sent, and skips side effects on a test", async () => {
@@ -90,6 +95,7 @@ describe("deliverSetmoreWebhook", () => {
     expect(result).toMatchObject({ ok: true, stored: true, flowsEnqueued: 0, goalsFired: 0, triggerRuns: 0 });
     expect(cancelSetmoreBusyBlock).toHaveBeenCalled();
     expect(processWebhookFlowEvent).not.toHaveBeenCalled();
+    expect(syncWrittenCalendarsForEvent).not.toHaveBeenCalled();
 
     vi.mocked(cancelSetmoreBusyBlock).mockResolvedValue(false);
     const missing = await deliverSetmoreWebhook(
@@ -103,6 +109,7 @@ describe("deliverSetmoreWebhook", () => {
   it("stores a timed cancellation and does not re-fire a goal", async () => {
     const result = await deliverSetmoreWebhook(BIZ, event({ action: "cancelled", title: null, serviceName: null }));
     expect(result).toMatchObject({ ok: true, goalsFired: 0, triggerRuns: 3 });
+    expect(syncWrittenCalendarsForEvent).toHaveBeenCalledWith(BIZ, "apt-1", { kind: "cancel" });
     expect(upsertSetmoreBusyBlock).toHaveBeenCalledWith(
       BIZ,
       expect.objectContaining({ status: "cancelled" })
@@ -121,6 +128,7 @@ describe("deliverSetmoreWebhook", () => {
     expect(oneTime).toMatchObject({ ok: true, stored: true, triggerRuns: 3 });
     expect(cancelSetmoreBusyBlock).toHaveBeenCalled();
     expect(upsertSetmoreBusyBlock).not.toHaveBeenCalled();
+    expect(syncWrittenCalendarsForEvent).toHaveBeenCalledWith(BIZ, "apt-1", { kind: "cancel" });
 
     const bare = await deliverSetmoreWebhook(
       BIZ,
@@ -166,6 +174,11 @@ describe("deliverSetmoreWebhook", () => {
     expect(result).toMatchObject({ goalsFired: 0, triggerRuns: 0, flowsEnqueued: 2 });
     expect(fireCalendarTriggersForPushedEvent).not.toHaveBeenCalled();
     expect(fireBookingGoalsForIdentities).not.toHaveBeenCalled();
+    expect(syncWrittenCalendarsForEvent).toHaveBeenCalledWith(BIZ, "apt-1", {
+      kind: "reschedule",
+      startIso: "2026-06-01T15:00:00.000Z",
+      endIso: "2026-06-01T15:30:00.000Z"
+    });
   });
 
   it("keeps the block when a side effect throws", async () => {
@@ -191,6 +204,7 @@ describe("runSetmoreWebhookTest", () => {
     expect(ensureSetmoreSettings).toHaveBeenCalledWith(BIZ);
     expect(deleteSetmoreBusyBlock).toHaveBeenCalledWith(BIZ, "zapier", result.externalId);
     expect(processWebhookFlowEvent).not.toHaveBeenCalled();
+    expect(syncWrittenCalendarsForEvent).not.toHaveBeenCalled();
   });
 });
 
