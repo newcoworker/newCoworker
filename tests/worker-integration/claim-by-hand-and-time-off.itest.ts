@@ -470,8 +470,13 @@ describe("flow alerts skip time off", () => {
     expect(String(run.context.vars?.actions_taken ?? "")).toContain(
       `redirected the teammate text from ${GABBY} to ${AMY}`
     );
-    const result = (await getSteps(db, runId))[0].result as { skipped?: string; notified?: string };
-    expect(result.skipped).not.toBe("unavailable");
+    // The harness has no Telnyx profile, so the send fails after the
+    // redirect. A failed step stores a null result. An unavailable skip
+    // would have finished the run as done instead.
+    expect(run.status).toBe("failed");
+    expect(run.last_error ?? "").toContain("Telnyx messaging is not configured");
+    const result = (await getSteps(db, runId))[0].result as { skipped?: string } | null;
+    expect(result?.skipped).not.toBe("unavailable");
   });
 
   it("does not filter a text to the lead", async () => {
