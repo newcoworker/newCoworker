@@ -46,7 +46,9 @@ import {
   recordExternalBookingClaim
 } from "@/lib/calendar-tools/booking-dedupe";
 import {
+  parkFailedCopyRows,
   recordClaimPreservingCalendars,
+  unresolvedCopies,
   writtenCalendarsAfterProviderChange
 } from "@/lib/calendar-tools/written-calendar-sync";
 import { offerFreedSlot } from "@/lib/calendar-tools/waitlist-fill";
@@ -362,8 +364,14 @@ export async function processAcuityAppointmentEvent(
       // Read the vacated start(s) BEFORE the delete, so the waitlist below
       // can still offer them. Copies are deleted in that same window.
       vacatedStarts = await claimStarts(businessId, appt.id);
-      await writtenCalendarsAfterProviderChange(businessId, appt.id, { kind: "cancel" });
-      await deleteClaims(businessId, appt.id);
+      const kept = await writtenCalendarsAfterProviderChange(businessId, appt.id, {
+        kind: "cancel"
+      });
+      if (unresolvedCopies(kept).length > 0) {
+        await parkFailedCopyRows(businessId, appt.id, kept);
+      } else {
+        await deleteClaims(businessId, appt.id);
+      }
       result.ledgerSynced = true;
     } else {
       const attendeeKey = bookingAttendeeKey(

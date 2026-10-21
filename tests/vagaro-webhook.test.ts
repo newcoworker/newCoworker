@@ -34,7 +34,8 @@ vi.mock("@/lib/calendar-tools/written-calendar-sync", async (importOriginal) => 
   const actual = await importOriginal<typeof import("@/lib/calendar-tools/written-calendar-sync")>();
   return {
     ...actual,
-    writtenCalendarsAfterProviderChange: vi.fn(async () => [])
+    writtenCalendarsAfterProviderChange: vi.fn(async () => []),
+    parkFailedCopyRows: vi.fn(async () => {})
   };
 });
 
@@ -58,7 +59,10 @@ import {
   updateCustomerOwnerFields
 } from "@/lib/customer-memory/db";
 import { recordSystemLog } from "@/lib/db/system-logs";
-import { writtenCalendarsAfterProviderChange } from "@/lib/calendar-tools/written-calendar-sync";
+import {
+  parkFailedCopyRows,
+  writtenCalendarsAfterProviderChange
+} from "@/lib/calendar-tools/written-calendar-sync";
 import { logger } from "@/lib/logger";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
@@ -81,6 +85,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(writtenCalendarsAfterProviderChange).mockReset();
   vi.mocked(writtenCalendarsAfterProviderChange).mockResolvedValue([]);
+  vi.mocked(parkFailedCopyRows).mockReset();
+  vi.mocked(parkFailedCopyRows).mockResolvedValue(undefined);
   vi.mocked(processWebhookFlowEvent).mockResolvedValue({
     enqueued: 1,
     flowsEvaluated: 2,
@@ -609,6 +615,7 @@ describe("processVagaroAppointmentEvent", () => {
     expect(d.deleteClaims).toHaveBeenCalledWith(BIZ, "appt-1");
     expect(d.recordClaim).not.toHaveBeenCalled();
     expect(writtenCalendarsAfterProviderChange).toHaveBeenCalledWith(BIZ, "appt-1", { kind: "cancel" });
+    expect(parkFailedCopyRows).not.toHaveBeenCalled();
     expect(vi.mocked(writtenCalendarsAfterProviderChange).mock.invocationCallOrder[0]).toBeLessThan(
       vi.mocked(d.deleteClaims).mock.invocationCallOrder[0]
     );
@@ -628,6 +635,27 @@ describe("processVagaroAppointmentEvent", () => {
       triggerRunsEnqueued: 2,
       ledgerSynced: true
     });
+  });
+
+  it("deleted: parks a copy that failed to delete and does not drop the claim", async () => {
+    const kept = [
+      {
+        role: "owner" as const,
+        provider: "google",
+        calendarId: "primary",
+        eventId: "copy-1",
+        accountRef: null,
+        accountEmail: null,
+        connectionId: "conn-owner",
+        providerConfigKey: "google-calendar"
+      }
+    ];
+    vi.mocked(writtenCalendarsAfterProviderChange).mockResolvedValueOnce(kept);
+    const d = deps();
+    const result = await processVagaroAppointmentEvent(BIZ, apptEvent({ action: "deleted" }), d);
+    expect(parkFailedCopyRows).toHaveBeenCalledWith(BIZ, "appt-1", kept);
+    expect(d.deleteClaims).not.toHaveBeenCalled();
+    expect(result.ledgerSynced).toBe(true);
   });
 
   it("deleted: keeps the payload's own modification timestamp when present", async () => {

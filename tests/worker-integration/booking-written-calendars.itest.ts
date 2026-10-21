@@ -22,7 +22,10 @@ import { seedBusiness, serviceDb, SUPABASE_URL } from "./harness";
 import { useLocalStackEnv } from "./guarded-fetch";
 import { saveCalendarAccess } from "@/lib/calendar-tools/busy-source-store";
 import { confirmBookingDedupe } from "@/lib/calendar-tools/booking-dedupe";
-import { syncWrittenCalendarsForEvent } from "@/lib/calendar-tools/written-calendar-sync";
+import {
+  parkFailedCopyRows,
+  syncWrittenCalendarsForEvent
+} from "@/lib/calendar-tools/written-calendar-sync";
 import { workspaceProxyStatusForBusiness } from "@/lib/workspace/proxy";
 
 let db: SupabaseClient;
@@ -199,5 +202,80 @@ describe("booking write account columns", () => {
       .single();
     if (cancelError) throw new Error(cancelError.message);
     expect(afterCancel.written_calendars).toEqual([booking]);
+  });
+
+  it("parks a copy that fails to delete, then retries that copy on the next cancel", async () => {
+    const businessId = await seedBusiness(db, "Written calendar park");
+    const { data: claim, error: claimError } = await db
+      .from("calendar_booking_dedupe")
+      .insert({
+        business_id: businessId,
+        attendee_key: "lead@example.com",
+        start_at: "2026-11-04T15:00:00.000Z",
+        manage_token: "ncbm_park"
+      })
+      .select("id")
+      .single();
+    if (claimError) throw new Error(claimError.message);
+
+    const booking = {
+      role: "booking" as const,
+      provider: "google",
+      calendarId: "primary",
+      eventId: "primary-evt",
+      accountRef: null,
+      accountEmail: null,
+      connectionId: "team",
+      providerConfigKey: "google-calendar"
+    };
+    const owner = {
+      role: "owner" as const,
+      provider: "google",
+      calendarId: "primary",
+      eventId: "owner-copy",
+      accountRef: null,
+      accountEmail: "owner@example.com",
+      connectionId: "conn-owner",
+      providerConfigKey: "google-calendar"
+    };
+    await confirmBookingDedupe(claim.id, "primary-evt", { writtenCalendars: [booking, owner] });
+
+    vi.mocked(workspaceProxyStatusForBusiness).mockResolvedValue({ status: 500, data: null });
+    const failed = await syncWrittenCalendarsForEvent(
+      businessId,
+      "primary-evt",
+      { kind: "cancel" },
+      async () => {}
+    );
+    expect(failed).toEqual([booking, owner]);
+
+    await parkFailedCopyRows(businessId, "primary-evt", failed, async () => {});
+    const { data: parked, error: parkError } = await db
+      .from("calendar_booking_dedupe")
+      .select("event_id, attendee_key, start_at, manage_token, written_calendars")
+      .eq("id", claim.id)
+      .single();
+    if (parkError) throw new Error(parkError.message);
+    expect(parked.event_id).toBe("primary-evt");
+    expect(parked.attendee_key).toBe(`copy-retry:${claim.id}`);
+    expect(Date.parse(parked.start_at)).toBe(Date.parse("1970-01-01T00:00:00.000Z"));
+    expect(parked.manage_token).toBeNull();
+    expect(parked.written_calendars).toEqual([owner]);
+
+    vi.mocked(workspaceProxyStatusForBusiness).mockResolvedValue({ status: 404, data: null });
+    const retried = await syncWrittenCalendarsForEvent(
+      businessId,
+      "primary-evt",
+      { kind: "cancel" },
+      async () => {}
+    );
+    expect(retried).toEqual([]);
+    const { data: cleared, error: clearError } = await db
+      .from("calendar_booking_dedupe")
+      .select("written_calendars")
+      .eq("id", claim.id)
+      .single();
+    if (clearError) throw new Error(clearError.message);
+    expect(cleared.written_calendars).toEqual([]);
   });
 });

@@ -17,7 +17,8 @@
  *
  * Afterwards the ledger list matches what still exists. A moved copy stays.
  * A deleted copy, or one that was already gone, comes off the list. A copy
- * that could not be changed stays, so a later cancel can try again.
+ * that could not be deleted is parked on its ledger row, off the live slot,
+ * so a later sync of the same event can try again.
  */
 import { workspaceProxyStatusForBusiness } from "@/lib/workspace/proxy";
 import {
@@ -29,12 +30,15 @@ import {
   mergeWrittenCalendars,
   type WrittenCalendarRecord
 } from "@/lib/calendar-tools/write-account";
+import { deleteBookingClaim } from "@/lib/calendar-tools/booking-dedupe";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { logger } from "@/lib/logger";
 
 const COPY_ATTEMPTS = 3;
 const COPY_RETRY_MS = 250;
 const GONE_STATUS = new Set([404, 410]);
+/** Far enough in the past that a parked row cannot block a live slot. */
+const PARKED_START = "1970-01-01T00:00:00.000Z";
 
 export type WrittenCalendarChange =
   | { kind: "reschedule"; startIso: string; endIso: string }
@@ -61,6 +65,13 @@ function defaultSleep(ms: number): Promise<void> {
 
 function isCopy(record: WrittenCalendarRecord): boolean {
   return record.role === "owner" || record.role === "extra" || record.role === "mirror";
+}
+
+/** Copies still listed after a cancel. Those are the ones that failed to delete. */
+export function unresolvedCopies(
+  records: readonly WrittenCalendarRecord[]
+): WrittenCalendarRecord[] {
+  return records.filter(isCopy);
 }
 
 /** Keep a record when the copy still exists, or when it was never a copy. */
@@ -286,6 +297,106 @@ async function persist(
     if (attempt < COPY_ATTEMPTS) await sleep(COPY_RETRY_MS);
   }
   logger.warn("written calendar copy: ledger update gave up", { claimId });
+}
+
+function copiesOnRow(raw: unknown): WrittenCalendarRecord[] {
+  return unresolvedCopies(
+    mergeWrittenCalendars(
+      (Array.isArray(raw) ? raw : []) as readonly StoredCalendar[]
+    )
+  );
+}
+
+async function parkOne(
+  claimId: string,
+  copies: WrittenCalendarRecord[],
+  sleep: Sleep
+): Promise<void> {
+  const patch = {
+    written_calendars: copies,
+    start_at: PARKED_START,
+    attendee_key: `copy-retry:${claimId}`,
+    manage_token: null
+  };
+  for (let attempt = 1; attempt <= COPY_ATTEMPTS; attempt += 1) {
+    try {
+      const supabase = await createSupabaseServiceClient();
+      const { error } = await supabase
+        .from("calendar_booking_dedupe")
+        .update(patch)
+        .eq("id", claimId);
+      if (!error) {
+        logger.warn("written calendar copy: parked copies that failed to delete", {
+          claimId,
+          copyEventIds: copies.map((copy) => copy.eventId)
+        });
+        return;
+      }
+      logger.warn("written calendar copy: park update failed", {
+        claimId,
+        attempt,
+        error: error.message
+      });
+    } catch (err) {
+      logger.warn("written calendar copy: park update threw", {
+        claimId,
+        attempt,
+        error: errorText(err)
+      });
+    }
+    if (attempt < COPY_ATTEMPTS) await sleep(COPY_RETRY_MS);
+  }
+  logger.warn("written calendar copy: could not park failed copies", {
+    claimId,
+    copyEventIds: copies.map((copy) => copy.eventId)
+  });
+}
+
+/**
+ * Keep a copy the cancel could not delete, without leaving the slot booked.
+ *
+ * The row stays, keyed by the same provider event id, so a later sync can
+ * retry the delete. Its start moves to the past and its attendee key becomes
+ * `copy-retry:<row id>`, so upcoming lookups, the slot ledger, and the
+ * customer manage link no longer treat the cancelled booking as live.
+ * Rows for that event with nothing left to retry are deleted.
+ */
+export async function parkFailedCopyRows(
+  businessId: string,
+  eventId: string,
+  records: readonly WrittenCalendarRecord[],
+  sleep: Sleep = defaultSleep
+): Promise<void> {
+  const pending = unresolvedCopies(records);
+  if (pending.length === 0) return;
+  const id = eventId.trim();
+  if (!id) {
+    logger.warn("written calendar copy: cancel left copies with no event id", {
+      businessId,
+      copyEventIds: pending.map((copy) => copy.eventId)
+    });
+    return;
+  }
+  const rows = await loadRows(businessId, id);
+  if (!rows || rows.length === 0) {
+    logger.warn("written calendar copy: cancel left copies but no ledger row", {
+      businessId,
+      eventId: id,
+      copyEventIds: pending.map((copy) => copy.eventId)
+    });
+    return;
+  }
+  const owned = rows.map((row) => ({ id: row.id, copies: copiesOnRow(row.written_calendars) }));
+  const withCopies = owned.filter((row) => row.copies.length > 0);
+  if (withCopies.length === 0) {
+    await parkOne(rows[0].id, pending, sleep);
+    for (const row of owned.slice(1)) await deleteBookingClaim(row.id);
+    return;
+  }
+  for (const row of withCopies) await parkOne(row.id, row.copies, sleep);
+  for (const row of owned) {
+    if (row.copies.length === 0) await deleteBookingClaim(row.id);
+  }
 }
 
 /**

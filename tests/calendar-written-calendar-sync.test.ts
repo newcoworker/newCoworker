@@ -12,6 +12,7 @@ import { cancelCaldavAppointment, rescheduleCaldavAppointment } from "@/lib/cale
 import { wallClockInZone } from "@/lib/calendar-tools/wall-clock";
 import type { WrittenCalendarRecord } from "@/lib/calendar-tools/write-account";
 import {
+  parkFailedCopyRows,
   recordClaimPreservingCalendars,
   syncWrittenCalendarsForEvent,
   writtenCalendarsAfterProviderChange
@@ -48,7 +49,7 @@ function makeDb(results: Scripted[]) {
   const next = () => results[idx++] ?? { data: null, error: null };
   const from = (table: string) => {
     const builder: Record<string, unknown> = {};
-    for (const name of ["select", "update", "eq"]) {
+    for (const name of ["select", "update", "delete", "eq"]) {
       builder[name] = (...args: unknown[]) => {
         calls.push({ table, name, args });
         return builder;
@@ -583,6 +584,150 @@ describe("writtenCalendarsAfterProviderChange", () => {
     expect(
       await writtenCalendarsAfterProviderChange(BIZ, "evt-1", { kind: "keep" }, sleep)
     ).toEqual([]);
+  });
+});
+
+describe("parkFailedCopyRows", () => {
+  const parked = {
+    start_at: "1970-01-01T00:00:00.000Z",
+    manage_token: null
+  };
+
+  it("does nothing when every remaining record is the booking itself", async () => {
+    await parkFailedCopyRows(BIZ, "evt-1", [record({ role: "booking" })], sleep);
+    expect(createSupabaseServiceClient).not.toHaveBeenCalled();
+  });
+
+  it("logs and skips when the event id is blank", async () => {
+    await parkFailedCopyRows(BIZ, "  ", [record()], sleep);
+    expect(createSupabaseServiceClient).not.toHaveBeenCalled();
+    expect(logger.warn).toHaveBeenCalledWith(
+      "written calendar copy: cancel left copies with no event id",
+      expect.objectContaining({ businessId: BIZ, copyEventIds: ["copy-1"] })
+    );
+  });
+
+  it("logs when the ledger read fails or finds no row", async () => {
+    scriptClient([{ data: null, error: { message: "read down" } }]);
+    await parkFailedCopyRows(BIZ, "evt-1", [record()], sleep);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "written calendar copy: cancel left copies but no ledger row",
+      expect.objectContaining({ eventId: "evt-1", copyEventIds: ["copy-1"] })
+    );
+
+    scriptClient([{ data: [], error: null }]);
+    await parkFailedCopyRows(BIZ, "evt-1", [record()], sleep);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "written calendar copy: ledger read failed",
+      expect.objectContaining({ error: "read down" })
+    );
+  });
+
+  it("parks the row's own copies and deletes a sibling that has none", async () => {
+    const own = record({ eventId: "on-row" });
+    const memory = record({ eventId: "in-memory" });
+    const booking = record({ role: "booking", eventId: "evt-1" });
+    const { calls } = scriptClient([
+      {
+        data: [
+          { id: "row-copy", written_calendars: [booking, own] },
+          { id: "row-clear", written_calendars: [booking] }
+        ],
+        error: null
+      },
+      { error: null },
+      { error: null }
+    ]);
+
+    await parkFailedCopyRows(BIZ, " evt-1 ", [memory], sleep);
+
+    expect(calls.find((call) => call.name === "update")?.args[0]).toEqual({
+      ...parked,
+      written_calendars: [own],
+      attendee_key: "copy-retry:row-copy"
+    });
+    expect(calls.find((call) => call.name === "delete")).toBeTruthy();
+    expect(calls.filter((call) => call.name === "eq").some((call) => call.args[0] === "id" && call.args[1] === "row-clear")).toBe(true);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "written calendar copy: parked copies that failed to delete",
+      { claimId: "row-copy", copyEventIds: ["on-row"] }
+    );
+  });
+
+  it("parks the in-memory copies when the row has not stored them yet", async () => {
+    const pending = record({ eventId: "in-memory" });
+    const { calls } = scriptClient([
+      {
+        data: [
+          { id: "row-1", written_calendars: null },
+          { id: "row-2", written_calendars: "junk" }
+        ],
+        error: null
+      },
+      { error: null },
+      { error: null }
+    ]);
+
+    await parkFailedCopyRows(BIZ, "evt-1", [pending], sleep);
+
+    expect(calls.find((call) => call.name === "update")?.args[0]).toEqual({
+      ...parked,
+      written_calendars: [pending],
+      attendee_key: "copy-retry:row-1"
+    });
+    expect(calls.filter((call) => call.name === "eq").some((call) => call.args[1] === "row-2")).toBe(true);
+  });
+
+  it("retries a failed park update, a thrown Error, and a thrown string", async () => {
+    const owner = record();
+    const made = makeDb([
+      { data: [{ id: "row-1", written_calendars: [owner] }], error: null },
+      { error: null }
+    ]);
+    vi.mocked(createSupabaseServiceClient)
+      .mockResolvedValueOnce(made.db as never)
+      .mockRejectedValueOnce(new Error("down"))
+      .mockRejectedValueOnce("down-string")
+      .mockResolvedValue(made.db as never);
+
+    await parkFailedCopyRows(BIZ, "evt-1", [owner], sleep);
+
+    expect(sleep).toHaveBeenCalledTimes(2);
+    expect(sleep).toHaveBeenCalledWith(250);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "written calendar copy: park update threw",
+      expect.objectContaining({ error: "down", attempt: 1 })
+    );
+    expect(logger.warn).toHaveBeenCalledWith(
+      "written calendar copy: park update threw",
+      expect.objectContaining({ error: "down-string", attempt: 2 })
+    );
+    expect(logger.warn).toHaveBeenCalledWith(
+      "written calendar copy: parked copies that failed to delete",
+      { claimId: "row-1", copyEventIds: ["copy-1"] }
+    );
+  });
+
+  it("retries a park error and gives up after three failures", async () => {
+    const owner = record();
+    scriptClient([
+      { data: [{ id: "row-1", written_calendars: [owner] }], error: null },
+      { error: { message: "busy" } },
+      { error: { message: "busy" } },
+      { error: { message: "busy" } }
+    ]);
+
+    await parkFailedCopyRows(BIZ, "evt-1", [owner], sleep);
+
+    expect(sleep).toHaveBeenCalledTimes(2);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "written calendar copy: park update failed",
+      expect.objectContaining({ error: "busy", attempt: 3 })
+    );
+    expect(logger.warn).toHaveBeenCalledWith(
+      "written calendar copy: could not park failed copies",
+      { claimId: "row-1", copyEventIds: ["copy-1"] }
+    );
   });
 });
 

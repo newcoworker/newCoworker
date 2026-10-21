@@ -54,8 +54,10 @@ import {
 import { graphTimeIso } from "@/lib/ai-flows/calendar-poll";
 import { readSetmoreLinkMode, setmoreLinkChangeResult } from "@/lib/setmore/link";
 import {
+  parkFailedCopyRows,
   recordClaimPreservingCalendars,
   syncWrittenCalendarsForEvent,
+  unresolvedCopies,
   type WrittenCalendarChange
 } from "@/lib/calendar-tools/written-calendar-sync";
 import type { WrittenCalendarRecord } from "@/lib/calendar-tools/write-account";
@@ -516,6 +518,23 @@ async function syncCopies(
 }
 
 /**
+ * Drop the claim when every copy is gone. A copy that failed to delete
+ * stays on a parked row instead, so the delete cannot orphan it.
+ */
+async function dropClaimOrParkCopies(
+  businessId: string,
+  eventId: string,
+  kept: readonly WrittenCalendarRecord[],
+  drop: () => Promise<void>
+): Promise<void> {
+  if (unresolvedCopies(kept).length > 0) {
+    await parkFailedCopyRows(businessId, eventId, kept);
+    return;
+  }
+  await drop();
+}
+
+/**
  * Move the attendee's upcoming appointment to a new time IN PLACE. The
  * provider sends the attendee an UPDATED invitation for the same event,
  * never a second invite plus a lingering original.
@@ -648,11 +667,13 @@ export async function rescheduleCalendarAppointment(
         // with it: the appointment it represents no longer exists, and a
         // surviving mirror is what the team plans around. Copies go first,
         // while the row still names the event.
-        await syncCopies(businessId, claim.eventId, { kind: "cancel" });
+        const kept = await syncCopies(businessId, claim.eventId, { kind: "cancel" });
         if (claim.sharedCalendarEventId) {
           await removeSharedCalendarMirror(businessId, claim.sharedCalendarEventId);
         }
-        await deleteBookingClaim(claim.id);
+        await dropClaimOrParkCopies(businessId, claim.eventId, kept, () =>
+          deleteBookingClaim(claim.id)
+        );
       }
       return moved;
     }
@@ -843,8 +864,10 @@ export async function cancelCalendarAppointment(
           canceled = await cancelCaldavAppointment(businessId, claim.eventId);
       }
       if (canceled.ok) {
-        await syncCopies(businessId, claim.eventId, { kind: "cancel" });
-        await deleteBookingClaim(claim.id);
+        const kept = await syncCopies(businessId, claim.eventId, { kind: "cancel" });
+        await dropClaimOrParkCopies(businessId, claim.eventId, kept, () =>
+          deleteBookingClaim(claim.id)
+        );
         // Delete the booking's Zoom meeting with it (best-effort; only
         // CalDAV bookings carry one here, Vagaro bookings are Zoom-free).
         if (claim.zoomMeetingId) {
@@ -872,11 +895,13 @@ export async function cancelCalendarAppointment(
         // mirror representing a booking the provider cannot find is showing
         // the team something that does not exist. Copies go first, while
         // the row still names the event.
-        await syncCopies(businessId, claim.eventId, { kind: "cancel" });
+        const kept = await syncCopies(businessId, claim.eventId, { kind: "cancel" });
         if (claim.sharedCalendarEventId) {
           await removeSharedCalendarMirror(businessId, claim.sharedCalendarEventId);
         }
-        await deleteBookingClaim(claim.id);
+        await dropClaimOrParkCopies(businessId, claim.eventId, kept, () =>
+          deleteBookingClaim(claim.id)
+        );
       }
       return canceled;
     }
@@ -910,12 +935,14 @@ export async function cancelCalendarAppointment(
     // (provider-search hit), a canceled slot must never survive as a
     // "booked" ledger entry under any key. Copies are deleted first, while
     // those rows still exist to name them.
-    await syncCopies(businessId, located.eventId, { kind: "cancel" });
-    if (located.claimId) {
-      await deleteBookingClaim(located.claimId);
-    } else {
-      await deleteBookingClaimsByEvent(businessId, located.eventId);
-    }
+    const kept = await syncCopies(businessId, located.eventId, { kind: "cancel" });
+    await dropClaimOrParkCopies(businessId, located.eventId, kept, async () => {
+      if (located.claimId) {
+        await deleteBookingClaim(located.claimId);
+      } else {
+        await deleteBookingClaimsByEvent(businessId, located.eventId);
+      }
+    });
 
     // Delete the booking's Zoom meeting with the event (best-effort).
     if (located.zoomMeetingId) {

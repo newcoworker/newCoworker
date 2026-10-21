@@ -57,7 +57,8 @@ vi.mock("@/lib/calendar-tools/written-calendar-sync", async (importOriginal) => 
   const actual = await importOriginal<typeof import("@/lib/calendar-tools/written-calendar-sync")>();
   return {
     ...actual,
-    syncWrittenCalendarsForEvent: vi.fn(async () => [])
+    syncWrittenCalendarsForEvent: vi.fn(async () => []),
+    parkFailedCopyRows: vi.fn(async () => {})
   };
 });
 vi.mock("@/lib/setmore/link", async () => {
@@ -72,7 +73,10 @@ import {
   cancelCalendarAppointment,
   rescheduleCalendarAppointment
 } from "@/lib/calendar-tools/reschedule";
-import { syncWrittenCalendarsForEvent } from "@/lib/calendar-tools/written-calendar-sync";
+import {
+  parkFailedCopyRows,
+  syncWrittenCalendarsForEvent
+} from "@/lib/calendar-tools/written-calendar-sync";
 import { logger } from "@/lib/logger";
 import { readSetmoreLinkMode } from "@/lib/setmore/link";
 import { resolveCalendarConnection } from "@/lib/voice-tools/connections";
@@ -173,6 +177,8 @@ beforeEach(() => {
   vi.mocked(workspaceProxyForBusiness).mockReset();
   vi.mocked(syncWrittenCalendarsForEvent).mockReset();
   vi.mocked(syncWrittenCalendarsForEvent).mockResolvedValue([]);
+  vi.mocked(parkFailedCopyRows).mockReset();
+  vi.mocked(parkFailedCopyRows).mockResolvedValue(undefined);
   vi.mocked(getSharedCalendar).mockResolvedValue(null);
   vi.mocked(findUpcomingBookingClaim).mockResolvedValue(null);
   vi.mocked(findUpcomingBookingClaimByPhone).mockResolvedValue(null);
@@ -1878,6 +1884,25 @@ describe("written calendar copies follow the primary change", () => {
     expect(vi.mocked(syncWrittenCalendarsForEvent).mock.invocationCallOrder[0]).toBeLessThan(
       vi.mocked(deleteBookingClaim).mock.invocationCallOrder[0]
     );
+  });
+
+  it("parks a copy that failed to delete instead of dropping the claim", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(CALDAV_CONN);
+    vi.mocked(findUpcomingBookingClaim).mockResolvedValue(CLAIM);
+    const canceled = { ok: true, data: { eventId: "evt-1", provider: "caldav", canceled: true } };
+    vi.mocked(cancelCaldavAppointment).mockResolvedValue(canceled as never);
+    vi.mocked(syncWrittenCalendarsForEvent).mockResolvedValueOnce(KEPT);
+
+    expect(await cancelCalendarAppointment(BIZ, CANCEL_ARGS)).toBe(canceled);
+    expect(parkFailedCopyRows).toHaveBeenCalledWith(BIZ, "evt-1", KEPT);
+    expect(deleteBookingClaim).not.toHaveBeenCalled();
+
+    vi.mocked(syncWrittenCalendarsForEvent).mockResolvedValueOnce([
+      { ...KEPT[0], role: "booking", eventId: "evt-1" }
+    ]);
+    expect(await cancelCalendarAppointment(BIZ, CANCEL_ARGS)).toBe(canceled);
+    expect(deleteBookingClaim).toHaveBeenCalledWith("claim-1");
+    expect(parkFailedCopyRows).toHaveBeenCalledTimes(1);
   });
 
   it("deletes copies on a searched Google cancel before the ledger row goes", async () => {

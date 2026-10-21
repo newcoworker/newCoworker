@@ -41,7 +41,9 @@ import {
   recordExternalBookingClaim
 } from "@/lib/calendar-tools/booking-dedupe";
 import {
+  parkFailedCopyRows,
   recordClaimPreservingCalendars,
+  unresolvedCopies,
   writtenCalendarsAfterProviderChange
 } from "@/lib/calendar-tools/written-calendar-sync";
 import { offerFreedSlot } from "@/lib/calendar-tools/waitlist-fill";
@@ -382,8 +384,14 @@ export async function processVagaroAppointmentEvent(
       // delete so the waitlist below can offer them (Bugbot Medium on
       // PR #903).
       vacatedStarts = await claimStarts(businessId, appointmentId);
-      await writtenCalendarsAfterProviderChange(businessId, appointmentId, { kind: "cancel" });
-      await deleteClaims(businessId, appointmentId);
+      const kept = await writtenCalendarsAfterProviderChange(businessId, appointmentId, {
+        kind: "cancel"
+      });
+      if (unresolvedCopies(kept).length > 0) {
+        await parkFailedCopyRows(businessId, appointmentId, kept);
+      } else {
+        await deleteClaims(businessId, appointmentId);
+      }
       result.ledgerSynced = true;
     } else if (appt && (action === "created" || action === "updated")) {
       const customer = extractVagaroCustomer(event.payload);
