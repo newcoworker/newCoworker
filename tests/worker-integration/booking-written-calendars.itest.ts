@@ -6,13 +6,24 @@
  * This seeds a booking page, saves the write account through the store, then
  * confirms a dedupe row with the calendars the event was written to.
  */
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
+
+vi.mock("@/lib/workspace/proxy", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/workspace/proxy")>();
+  return {
+    ...actual,
+    workspaceProxyStatusForBusiness: vi.fn()
+  };
+});
+
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { randomUUID } from "node:crypto";
 import { seedBusiness, serviceDb, SUPABASE_URL } from "./harness";
 import { useLocalStackEnv } from "./guarded-fetch";
 import { saveCalendarAccess } from "@/lib/calendar-tools/busy-source-store";
 import { confirmBookingDedupe } from "@/lib/calendar-tools/booking-dedupe";
+import { syncWrittenCalendarsForEvent } from "@/lib/calendar-tools/written-calendar-sync";
+import { workspaceProxyStatusForBusiness } from "@/lib/workspace/proxy";
 
 let db: SupabaseClient;
 
@@ -102,5 +113,91 @@ describe("booking write account columns", () => {
         providerConfigKey: "google-calendar"
       }
     ]);
+  });
+
+  it("moves an owner copy onto the new time and drops it when the copy is already gone", async () => {
+    const businessId = await seedBusiness(db, "Written calendar sync");
+    const { data: claim, error: claimError } = await db
+      .from("calendar_booking_dedupe")
+      .insert({
+        business_id: businessId,
+        attendee_key: "lead@example.com",
+        start_at: "2026-11-02T15:00:00.000Z"
+      })
+      .select("id")
+      .single();
+    if (claimError) throw new Error(claimError.message);
+
+    const booking = {
+      role: "booking" as const,
+      provider: "google",
+      calendarId: "8362f0db@group.calendar.google.com",
+      eventId: "primary-evt",
+      accountRef: null,
+      accountEmail: "booking-team@example.com",
+      connectionId: "team",
+      providerConfigKey: "google-calendar"
+    };
+    const owner = {
+      role: "owner" as const,
+      provider: "google",
+      calendarId: "primary",
+      eventId: "owner-copy",
+      accountRef: null,
+      accountEmail: "owner@example.com",
+      connectionId: "conn-owner",
+      providerConfigKey: "google-calendar"
+    };
+    await confirmBookingDedupe(claim.id, "primary-evt", { writtenCalendars: [booking, owner] });
+
+    vi.mocked(workspaceProxyStatusForBusiness).mockImplementation(async (_business, _link, config) => {
+      if (config.method === "DELETE") return { status: 404, data: null };
+      return { status: 200, data: {} };
+    });
+
+    const moved = await syncWrittenCalendarsForEvent(
+      businessId,
+      "primary-evt",
+      { kind: "reschedule", startIso: "2026-11-03T15:00:00.000Z", endIso: "2026-11-03T15:30:00.000Z" },
+      async () => {}
+    );
+    expect(moved).toEqual([booking, owner]);
+    const patch = vi.mocked(workspaceProxyStatusForBusiness).mock.calls.find(
+      (call) => (call[2] as { method?: string }).method === "PATCH"
+    );
+    expect(patch?.[1]).toEqual({ connectionId: "conn-owner", providerConfigKey: "google-calendar" });
+    expect(patch?.[2]).toMatchObject({
+      endpoint: "/calendar/v3/calendars/primary/events/owner-copy",
+      method: "PATCH",
+      params: { sendUpdates: "none" }
+    });
+    expect(
+      vi.mocked(workspaceProxyStatusForBusiness).mock.calls.some((call) =>
+        String((call[2] as { endpoint?: string }).endpoint).includes("primary-evt")
+      )
+    ).toBe(false);
+
+    const { data: afterMove, error: moveError } = await db
+      .from("calendar_booking_dedupe")
+      .select("written_calendars")
+      .eq("id", claim.id)
+      .single();
+    if (moveError) throw new Error(moveError.message);
+    expect(afterMove.written_calendars).toEqual([booking, owner]);
+
+    const cancelled = await syncWrittenCalendarsForEvent(
+      businessId,
+      "primary-evt",
+      { kind: "cancel" },
+      async () => {}
+    );
+    expect(cancelled).toEqual([booking]);
+    const { data: afterCancel, error: cancelError } = await db
+      .from("calendar_booking_dedupe")
+      .select("written_calendars")
+      .eq("id", claim.id)
+      .single();
+    if (cancelError) throw new Error(cancelError.message);
+    expect(afterCancel.written_calendars).toEqual([booking]);
   });
 });

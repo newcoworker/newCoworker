@@ -53,6 +53,12 @@ import {
 } from "@/lib/calendar-tools/waitlist-resolve";
 import { graphTimeIso } from "@/lib/ai-flows/calendar-poll";
 import { readSetmoreLinkMode, setmoreLinkChangeResult } from "@/lib/setmore/link";
+import {
+  recordClaimPreservingCalendars,
+  syncWrittenCalendarsForEvent,
+  type WrittenCalendarChange
+} from "@/lib/calendar-tools/written-calendar-sync";
+import type { WrittenCalendarRecord } from "@/lib/calendar-tools/write-account";
 import { logger } from "@/lib/logger";
 
 /**
@@ -486,6 +492,30 @@ async function findLedgerOnlyClaim(businessId: string, attendeeKey: string, phon
 }
 
 /**
+ * Move or delete the copies listed on written_calendars.
+ *
+ * The primary event is already changed by the caller. A copy failure is
+ * logged and retried inside the helper. It must not turn a succeeded
+ * reschedule or cancel into a failure.
+ */
+async function syncCopies(
+  businessId: string,
+  eventId: string,
+  change: WrittenCalendarChange
+): Promise<WrittenCalendarRecord[]> {
+  try {
+    return await syncWrittenCalendarsForEvent(businessId, eventId, change);
+  } catch (err) {
+    logger.warn("written calendar copy: sync threw", {
+      businessId,
+      eventId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    return [];
+  }
+}
+
+/**
  * Move the attendee's upcoming appointment to a new time IN PLACE. The
  * provider sends the attendee an UPDATED invitation for the same event,
  * never a second invite plus a lingering original.
@@ -571,6 +601,11 @@ export async function rescheduleCalendarAppointment(
           );
       }
       if (moved.ok) {
+        await syncCopies(businessId, claim.eventId, {
+          kind: "reschedule",
+          startIso: new Date(args.newStartIso).toISOString(),
+          endIso: new Date(args.newEndIso).toISOString()
+        });
         await rescheduleBookingClaim(
           businessId,
           // The row's own key when the phone-tolerant fallback resolved it,
@@ -611,7 +646,9 @@ export async function rescheduleCalendarAppointment(
         // survived, drop it so the stale claim can't shadow the slot or
         // resolve future lifecycle calls to a dead event. Its mirror goes
         // with it: the appointment it represents no longer exists, and a
-        // surviving mirror is what the team plans around.
+        // surviving mirror is what the team plans around. Copies go first,
+        // while the row still names the event.
+        await syncCopies(businessId, claim.eventId, { kind: "cancel" });
         if (claim.sharedCalendarEventId) {
           await removeSharedCalendarMirror(businessId, claim.sharedCalendarEventId);
         }
@@ -661,7 +698,13 @@ export async function rescheduleCalendarAppointment(
     // check / reschedule / cancel resolves without a provider search. For a
     // provider-search hit (no ledger row under OUR key), first drop any row
     // the event holds under a DIFFERENT attendee key, its old start would
-    // otherwise linger as a phantom booked slot.
+    // otherwise linger as a phantom booked slot. Copies move before that
+    // drop, because the drop is what the re-record has to carry forward.
+    const keptCalendars = await syncCopies(businessId, located.eventId, {
+      kind: "reschedule",
+      startIso: startInstant.toISOString(),
+      endIso: endInstant.toISOString()
+    });
     if (located.claimId) {
       await rescheduleBookingClaim(
         businessId,
@@ -671,11 +714,13 @@ export async function rescheduleCalendarAppointment(
       );
     } else {
       await deleteBookingClaimsByEvent(businessId, located.eventId);
-      await recordExternalBookingClaim(
+      await recordClaimPreservingCalendars(
+        recordExternalBookingClaim,
         businessId,
         attendeeKey,
         startInstant.toISOString(),
-        located.eventId
+        located.eventId,
+        keptCalendars
       );
     }
 
@@ -798,6 +843,7 @@ export async function cancelCalendarAppointment(
           canceled = await cancelCaldavAppointment(businessId, claim.eventId);
       }
       if (canceled.ok) {
+        await syncCopies(businessId, claim.eventId, { kind: "cancel" });
         await deleteBookingClaim(claim.id);
         // Delete the booking's Zoom meeting with it (best-effort; only
         // CalDAV bookings carry one here, Vagaro bookings are Zoom-free).
@@ -824,7 +870,9 @@ export async function cancelCalendarAppointment(
         // stale: drop it so it cannot shadow future lifecycle calls, and
         // take its mirror with it, matching the reschedule path above. A
         // mirror representing a booking the provider cannot find is showing
-        // the team something that does not exist.
+        // the team something that does not exist. Copies go first, while
+        // the row still names the event.
+        await syncCopies(businessId, claim.eventId, { kind: "cancel" });
         if (claim.sharedCalendarEventId) {
           await removeSharedCalendarMirror(businessId, claim.sharedCalendarEventId);
         }
@@ -860,7 +908,9 @@ export async function cancelCalendarAppointment(
     // Ledger cleanup covers BOTH resolution paths: the caller's own claim row
     // (ledger hit) and any row recorded under a different attendee key
     // (provider-search hit), a canceled slot must never survive as a
-    // "booked" ledger entry under any key.
+    // "booked" ledger entry under any key. Copies are deleted first, while
+    // those rows still exist to name them.
+    await syncCopies(businessId, located.eventId, { kind: "cancel" });
     if (located.claimId) {
       await deleteBookingClaim(located.claimId);
     } else {

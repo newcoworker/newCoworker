@@ -45,6 +45,13 @@ vi.mock("@/lib/calendar-tools/booking-dedupe", () => ({
   deleteBookingClaimsByEvent: (...a: unknown[]) => deleteClaimsMock(...a),
   findBookingClaimStartsByEvent: (...a: unknown[]) => claimStartsMock(...a)
 }));
+vi.mock("@/lib/calendar-tools/written-calendar-sync", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/calendar-tools/written-calendar-sync")>();
+  return {
+    ...actual,
+    writtenCalendarsAfterProviderChange: vi.fn(async () => [])
+  };
+});
 vi.mock("@/lib/calendar-tools/waitlist-fill", () => ({
   offerFreedSlot: (...a: unknown[]) => offerSlotMock(...a)
 }));
@@ -65,6 +72,7 @@ vi.mock("@/lib/customer-memory/db", async () => {
 });
 
 import { acuityAppointmentToCalendarEvent } from "@/lib/ai-flows/acuity-poll";
+import { writtenCalendarsAfterProviderChange } from "@/lib/calendar-tools/written-calendar-sync";
 import { processWebhookFlowEvent } from "@/lib/ai-flows/webhook-events";
 import {
   createCustomerMemory,
@@ -153,6 +161,8 @@ function deps(over: Record<string, unknown> = {}) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.mocked(writtenCalendarsAfterProviderChange).mockReset();
+  vi.mocked(writtenCalendarsAfterProviderChange).mockResolvedValue([]);
   vi.mocked(processWebhookFlowEvent).mockResolvedValue({ enqueued: 2 } as never);
 });
 
@@ -297,6 +307,11 @@ describe("processAcuityAppointmentEvent", () => {
     expect(
       (d as never as { recordClaim: { mock: { calls: unknown[][] } } }).recordClaim.mock.calls[0][2]
     ).toBe("2026-08-06T19:00:00.000Z");
+    expect(writtenCalendarsAfterProviderChange).toHaveBeenCalledWith(BIZ, "500", {
+      kind: "move",
+      startIso: "2026-08-06T19:00:00.000Z",
+      endIso: "2026-08-05T17:30:00.000Z"
+    });
   });
 
   it("offers NOTHING to the waitlist when an edit did not move the appointment", async () => {
@@ -310,6 +325,7 @@ describe("processAcuityAppointmentEvent", () => {
     await processAcuityAppointmentEvent(BIZ, CONN, { ...EVENT, action: "changed" }, d);
     expect((d as never as { offerSlot: { mock: { calls: unknown[] } } }).offerSlot.mock.calls)
       .toHaveLength(0);
+    expect(writtenCalendarsAfterProviderChange).toHaveBeenCalledWith(BIZ, "500", { kind: "keep" });
   });
 
   it("offers only the starts an edit actually vacated", async () => {

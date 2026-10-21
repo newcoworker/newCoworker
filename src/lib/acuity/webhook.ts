@@ -45,6 +45,10 @@ import {
   findBookingClaimStartsByEvent,
   recordExternalBookingClaim
 } from "@/lib/calendar-tools/booking-dedupe";
+import {
+  recordClaimPreservingCalendars,
+  writtenCalendarsAfterProviderChange
+} from "@/lib/calendar-tools/written-calendar-sync";
 import { offerFreedSlot } from "@/lib/calendar-tools/waitlist-fill";
 import {
   cancelWaitlistForAttendee,
@@ -356,8 +360,9 @@ export async function processAcuityAppointmentEvent(
   try {
     if (gone) {
       // Read the vacated start(s) BEFORE the delete, so the waitlist below
-      // can still offer them.
+      // can still offer them. Copies are deleted in that same window.
       vacatedStarts = await claimStarts(businessId, appt.id);
+      await writtenCalendarsAfterProviderChange(businessId, appt.id, { kind: "cancel" });
       await deleteClaims(businessId, appt.id);
       result.ledgerSynced = true;
     } else {
@@ -366,6 +371,7 @@ export async function processAcuityAppointmentEvent(
         appt.customerEmail,
         appt.customerName
       );
+      let kept: Awaited<ReturnType<typeof writtenCalendarsAfterProviderChange>> = [];
       if (!created) {
         // A move vacates exactly the old slot(s); capture them first.
         //
@@ -374,14 +380,28 @@ export async function processAcuityAppointmentEvent(
         // alongside `scheduled`. Any recorded start that equals where the
         // appointment still sits was never vacated, so drop it: offering it
         // would text a waitlisted customer that a slot opened while it is
-        // very much still booked.
+        // very much still booked. Those edits keep the copies where they are.
         const currentMs = Date.parse(appt.startIso);
         vacatedStarts = (await claimStarts(businessId, appt.id)).filter(
           (startIso) => Date.parse(startIso) !== currentMs
         );
+        kept = await writtenCalendarsAfterProviderChange(
+          businessId,
+          appt.id,
+          vacatedStarts.length > 0
+            ? { kind: "move", startIso: appt.startIso, endIso: appt.endIso }
+            : { kind: "keep" }
+        );
         await deleteClaims(businessId, appt.id);
       }
-      await recordClaim(businessId, attendeeKey, appt.startIso, appt.id);
+      await recordClaimPreservingCalendars(
+        recordClaim,
+        businessId,
+        attendeeKey,
+        appt.startIso,
+        appt.id,
+        kept
+      );
       result.ledgerSynced = true;
     }
   } catch (err) {

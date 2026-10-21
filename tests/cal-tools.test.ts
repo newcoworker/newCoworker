@@ -25,6 +25,10 @@ vi.mock("@/lib/ai-flows/booking-goal-fire", () => ({
 vi.mock("@/lib/supabase/server", () => ({
   createSupabaseServiceClient: vi.fn(async () => ({ from: vi.fn() }))
 }));
+vi.mock("@/lib/logger", () => ({ logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn() } }));
+vi.mock("@/lib/calendar-tools/written-calendar-sync", () => ({
+  syncWrittenCalendarsForEvent: vi.fn(async () => [])
+}));
 
 import { getCalConnectionByBusiness } from "@/lib/db/cal-connections";
 import {
@@ -45,6 +49,8 @@ import {
   rescheduleCalAppointment
 } from "@/lib/calendar-tools/cal";
 import { processCalWebhook } from "@/lib/cal/webhook";
+import { syncWrittenCalendarsForEvent } from "@/lib/calendar-tools/written-calendar-sync";
+import { logger } from "@/lib/logger";
 import { processWebhookFlowEvent } from "@/lib/ai-flows/webhook-events";
 import { fireBookingGoalsForIdentities } from "@/lib/ai-flows/booking-goal-fire";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
@@ -287,6 +293,8 @@ describe("Cal.com webhook processor", () => {
     const cancelledSig = createHmac("sha256", "secret").update(cancelled).digest("hex");
     await processCalWebhook(BIZ, cancelled, cancelledSig, "secret");
     expect(fireBookingGoalsForIdentities).toHaveBeenCalledTimes(1);
+    expect(syncWrittenCalendarsForEvent).toHaveBeenCalledTimes(1);
+    expect(syncWrittenCalendarsForEvent).toHaveBeenCalledWith(BIZ, "bk_9", { kind: "cancel" });
     vi.mocked(fireBookingGoalsForIdentities).mockRejectedValueOnce("goal down");
     const again = JSON.stringify({
       triggerEvent: "BOOKING_RESCHEDULED",
@@ -294,6 +302,11 @@ describe("Cal.com webhook processor", () => {
     });
     const againSig = createHmac("sha256", "secret").update(again).digest("hex");
     await expect(processCalWebhook(BIZ, again, againSig, "secret")).resolves.toEqual({ ok: true });
+    expect(syncWrittenCalendarsForEvent).toHaveBeenCalledTimes(1);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "cal webhook: reschedule has no window, copies stay",
+      expect.objectContaining({ businessId: BIZ, bookingUid: "bk_3" })
+    );
     vi.mocked(fireBookingGoalsForIdentities).mockRejectedValueOnce(new Error("goal down"));
     const createdAgain = JSON.stringify({
       triggerEvent: "BOOKING_CREATED",
@@ -317,6 +330,42 @@ describe("Cal.com webhook processor", () => {
     expect(fireBookingGoalsForIdentities).toHaveBeenCalledWith(expect.anything(), BIZ, [
       { email: "tia@truhealthpc.com", phone: "+17706306281", name: "Tia Jordan" }
     ]);
+  });
+
+  it("moves copies when a reschedule names both ends, and leaves them when the end is missing", async () => {
+    const moved = JSON.stringify({
+      triggerEvent: "BOOKING_RESCHEDULED",
+      payload: {
+        uid: "bk_move",
+        startTime: "2026-09-01T15:00:00.000Z",
+        endTime: "2026-09-01T15:30:00.000Z",
+        attendees: [{ email: "a@b.co" }]
+      }
+    });
+    const movedSig = createHmac("sha256", "secret").update(moved).digest("hex");
+    await expect(processCalWebhook(BIZ, moved, movedSig, "secret")).resolves.toEqual({ ok: true });
+    expect(syncWrittenCalendarsForEvent).toHaveBeenCalledWith(BIZ, "bk_move", {
+      kind: "reschedule",
+      startIso: "2026-09-01T15:00:00.000Z",
+      endIso: "2026-09-01T15:30:00.000Z"
+    });
+
+    vi.mocked(syncWrittenCalendarsForEvent).mockClear();
+    const noEnd = JSON.stringify({
+      triggerEvent: "BOOKING_RESCHEDULED",
+      payload: {
+        uid: "bk_no_end",
+        startTime: "2026-09-01T15:00:00.000Z",
+        attendees: [{ email: "a@b.co" }]
+      }
+    });
+    const noEndSig = createHmac("sha256", "secret").update(noEnd).digest("hex");
+    await expect(processCalWebhook(BIZ, noEnd, noEndSig, "secret")).resolves.toEqual({ ok: true });
+    expect(syncWrittenCalendarsForEvent).not.toHaveBeenCalled();
+    expect(logger.warn).toHaveBeenCalledWith(
+      "cal webhook: reschedule has no window, copies stay",
+      expect.objectContaining({ bookingUid: "bk_no_end" })
+    );
   });
 });
 
