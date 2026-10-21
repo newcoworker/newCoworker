@@ -64,7 +64,7 @@
     "next": "^16.4.0",
     "next-intl": "^4.14.9",
     "pdf-lib": "^1.17.1",
-    "postal-mime": "4.0.5",
+    "postal-mime": "4.0.8",
     "postcss": "^8.5.29",
     "pptxgenjs": "^4.0.1",
     "react": "^19.3.0",
