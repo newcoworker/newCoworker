@@ -329,6 +329,11 @@ describe("setmore busy blocks", () => {
     });
   });
 
+  function sentIds(rpc: { mock: { calls: ReadonlyArray<ReadonlyArray<unknown>> } }): string[] {
+    const args = rpc.mock.calls[0]?.[1] as { p_blocks?: Array<{ external_id: string }> } | undefined;
+    return (args?.p_blocks ?? []).map((row) => row.external_id);
+  }
+
   it("keeps a repeated id once per start, and prefers upcoming visits when capped", async () => {
     const rpc = vi.fn(async () => ({ error: null }));
     client.mockImplementation(() => ({ rpc }));
@@ -350,13 +355,15 @@ describe("setmore busy blocks", () => {
         visit(`dup:${start}:3`),
         visit("dup"),
         visit("L".repeat(300), "2026-07-04T15:00:00.000Z", "2026-07-04T16:00:00.000Z"),
-        visit("L".repeat(300), "2026-07-05T15:00:00.000Z", "2026-07-05T16:00:00.000Z")
+        visit("L".repeat(300), "2026-07-05T15:00:00.000Z", "2026-07-05T16:00:00.000Z"),
+        visit("repeat", "2026-07-01T10:00:00.000Z", "2026-07-01T11:00:00.000Z"),
+        visit("repeat", "2026-07-06T10:00:00.000Z", "2026-07-06T11:00:00.000Z")
       ],
       now
     );
-    const ids = (
-      rpc.mock.calls[0]?.[1] as { p_blocks: Array<{ external_id: string }> }
-    ).p_blocks.map((row) => row.external_id);
+    const ids = sentIds(rpc);
+    expect(ids).toContain("repeat");
+    expect(ids).toContain("repeat:2026-07-06T10:00:00.000Z");
     expect(ids).toContain("dup");
     expect(ids).toContain(`dup:${start}`);
     expect(ids).toContain(`3:dup:${start}`);
@@ -385,9 +392,7 @@ describe("setmore busy blocks", () => {
       ],
       now
     );
-    const capped = (
-      rpc.mock.calls[0]?.[1] as { p_blocks: Array<{ external_id: string }> }
-    ).p_blocks.map((row) => row.external_id);
+    const capped = sentIds(rpc);
     expect(capped).toHaveLength(1000);
     expect(capped[0]).toBe("future");
     expect(capped).not.toContain("old-0000");
@@ -402,9 +407,7 @@ describe("setmore busy blocks", () => {
     }));
     rpc.mockClear();
     await replaceSetmoreIcalBlocks(BIZ, upcoming, now);
-    const soon = (
-      rpc.mock.calls[0]?.[1] as { p_blocks: Array<{ external_id: string }> }
-    ).p_blocks.map((row) => row.external_id);
+    const soon = sentIds(rpc);
     expect(soon).toHaveLength(1000);
     expect(soon[0]).toBe("up-0000");
     expect(soon).not.toContain("up-1000");
