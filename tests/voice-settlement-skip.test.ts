@@ -2,11 +2,20 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { isNeverAnsweredReservation } from "../supabase/functions/_shared/voice_settlement";
+import {
+  alertStuckReservations,
+  answeredWithoutMediaStream,
+  isNeverAnsweredReservation,
+  stuckReservationIds
+} from "../supabase/functions/_shared/voice_settlement";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const callEndSrc = readFileSync(
   join(__dirname, "../supabase/functions/telnyx-voice-call-end/index.ts"),
+  "utf8"
+);
+const sweepSrc = readFileSync(
+  join(__dirname, "../supabase/functions/voice-settlement-sweep/index.ts"),
   "utf8"
 );
 
@@ -42,12 +51,138 @@ describe("isNeverAnsweredReservation", () => {
   });
 });
 
+describe("answeredWithoutMediaStream", () => {
+  it("is true only when answer was issued and the media websocket never attached", () => {
+    expect(answeredWithoutMediaStream(null)).toBe(false);
+    expect(answeredWithoutMediaStream(undefined)).toBe(false);
+    expect(answeredWithoutMediaStream({})).toBe(false);
+    expect(
+      answeredWithoutMediaStream({ answer_issued_at: null, ws_connected_at: null })
+    ).toBe(false);
+    expect(
+      answeredWithoutMediaStream({
+        answer_issued_at: "2026-10-20T16:00:00.000Z",
+        ws_connected_at: null
+      })
+    ).toBe(true);
+    expect(
+      answeredWithoutMediaStream({
+        answer_issued_at: "2026-10-20T16:00:00.000Z",
+        ws_connected_at: "   "
+      })
+    ).toBe(true);
+    expect(
+      answeredWithoutMediaStream({
+        answer_issued_at: "2026-10-20T16:00:00.000Z",
+        ws_connected_at: "2026-10-20T16:00:01.000Z"
+      })
+    ).toBe(false);
+    expect(
+      answeredWithoutMediaStream({
+        answer_issued_at: "",
+        ws_connected_at: null
+      })
+    ).toBe(false);
+    expect(
+      answeredWithoutMediaStream({
+        answer_issued_at: null,
+        ws_connected_at: "2026-10-20T16:00:01.000Z"
+      })
+    ).toBe(false);
+    // Empty string is not "absent" for the never-answered guard.
+    expect(
+      isNeverAnsweredReservation({ answer_issued_at: "", ws_connected_at: null })
+    ).toBe(false);
+  });
+});
+
+describe("stuck reservation alerts", () => {
+  it("reads only non-blank call ids from the sweep summary", () => {
+    expect(stuckReservationIds(null)).toEqual([]);
+    expect(stuckReservationIds(undefined)).toEqual([]);
+    expect(stuckReservationIds({})).toEqual([]);
+    expect(stuckReservationIds({ finished_reservation_ids: "v3:abc" })).toEqual([]);
+    expect(
+      stuckReservationIds({
+        finished_reservation_ids: [" v3:one ", "", "   ", 4, null, "v3:two"]
+      })
+    ).toEqual(["v3:one", "v3:two"]);
+  });
+
+  const env = (name: string) =>
+    ({
+      RESEND_API_KEY: "re_test",
+      ADMIN_EMAIL: "admin@example.com",
+      MAILER_EMAIL: "alerts@example.com"
+    })[name];
+
+  it("emails one or many ids, and reports a missing mailbox or a rejected post", async () => {
+    expect(await alertStuckReservations(env, async () => ({ ok: true, status: 200, text: async () => "" }), [])).toBe(
+      "none"
+    );
+    let subject = "";
+    const one = await alertStuckReservations(
+      env,
+      async (_url, init) => {
+        subject = (JSON.parse(String(init?.body ?? "{}")) as { subject: string }).subject;
+        return { ok: true, status: 200, text: async () => "" };
+      },
+      ["v3:one"]
+    );
+    expect(one).toBe("sent");
+    expect(subject).toBe("1 voice reservation still active after the call ended");
+    const two = await alertStuckReservations(
+      env,
+      async (_url, init) => {
+        subject = (JSON.parse(String(init?.body ?? "{}")) as { subject: string }).subject;
+        return { ok: true, status: 200, text: async () => "" };
+      },
+      ["v3:one", "v3:two"]
+    );
+    expect(two).toBe("sent");
+    expect(subject).toBe("2 voice reservations still active after the call ended");
+    expect(
+      await alertStuckReservations(
+        () => undefined,
+        async () => ({ ok: true, status: 200, text: async () => "" }),
+        ["v3:one"]
+      )
+    ).toBe("unconfigured");
+    expect(
+      await alertStuckReservations(
+        env,
+        async () => ({ ok: false, status: 500, text: async () => "no" }),
+        ["v3:one"]
+      )
+    ).toBe("post_failed");
+  });
+});
+
 describe("telnyx-voice-call-end skips settlement on never-answered hangup", () => {
   it("selects the connect timestamps and returns skip never_answered", () => {
     expect(callEndSrc).toContain('select("business_id, id, ws_connected_at, answer_issued_at")');
     expect(callEndSrc).toContain("isNeverAnsweredReservation");
     expect(callEndSrc).toContain('skip: "never_answered"');
     expect(callEndSrc).toContain("voice_settlement_skipped_never_answered");
+  });
+
+  it("one-side finalizes an answered leg that never opened a media stream", () => {
+    expect(callEndSrc).toContain("answeredWithoutMediaStream");
+    expect(callEndSrc).toContain("p_allow_one_sided: noMedia");
+    expect(callEndSrc).toContain("notifyWarmCallUnplaced");
+  });
+});
+
+describe("voice-settlement-sweep pages when it closes a stuck reservation", () => {
+  it("looks up the last alert before writing one, then emails", () => {
+    const lookup = sweepSrc.indexOf('eq("event", "voice_reservation_stuck_alert")');
+    const write = sweepSrc.indexOf('event: "voice_reservation_stuck_alert"');
+    expect(lookup).toBeGreaterThan(-1);
+    expect(write).toBeGreaterThan(lookup);
+    expect(sweepSrc).toContain("stuckReservationIds");
+    expect(sweepSrc).toContain("alertStuckReservations");
+    expect(sweepSrc).toContain("shouldSendAdminAlert");
+    expect(sweepSrc).toContain("voice_reservation_stuck_active");
   });
 });
 

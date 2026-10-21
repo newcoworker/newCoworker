@@ -17,7 +17,11 @@
  * Deno edge module: imported by telnyx-voice-inbound and telnyx-voice-call-end.
  */
 import { resolveEnterpriseVoiceReservation } from "./enterprise_limits.ts";
-import { clampConcurrentCallsToHardware, VOICE_RES_LIMITS } from "./voice_reservation_limits.ts";
+import {
+  clampConcurrentCallsToHardware,
+  dialProbeConcurrency,
+  VOICE_RES_LIMITS
+} from "./voice_reservation_limits.ts";
 import { telemetryRecord } from "./telemetry.ts";
 import { deriveMonthlyQuotaWindow } from "./billing_period_window.ts";
 import {
@@ -414,10 +418,16 @@ export async function checkVoiceBudgetAvailable(
     platformMaxOutbound?: number;
     /**
      * Per-tenant slots reserved for warm transfers and reach legs: the
-     * tenant's concurrency cap is REDUCED by this much for AI flow dials
-     * (never below 1). Omitted or invalid = no reduction.
+     * tenant's concurrency cap is REDUCED by this much for AI flow dials.
+     * Scaled to the box (a 2-call kvm1 does not collapse to 1). Omitted or
+     * invalid = no reduction.
      */
     outboundDialHeadroom?: number;
+    /**
+     * This dial IS a warm call or transfer, so it may use the slots the
+     * headroom exists to protect. The probe then sees the full hardware cap.
+     */
+    usesReservedHeadroom?: boolean;
   }
 ): Promise<VoiceAvailability> {
   const { businessId } = opts;
@@ -436,21 +446,19 @@ export async function checkVoiceBudgetAvailable(
   const tier = String(bizRow.tier ?? "starter");
   const entRaw = tier === "enterprise" ? bizRow.enterprise_limits : null;
   const cap = tierCapSeconds(tier, entRaw);
-  // The probe gates AI FLOW DIALS only, so it sees a cap reduced by the
-  // tenant's transfer/reach headroom (never below 1). The authoritative
-  // post-dial reserve keeps the FULL cap: transfers, reach legs, and
-  // inbound answers must always be able to claim the reserved slots.
-  // Hardware clamp applies to the full cap first, then headroom, then the
-  // floor of 1. A kvm1 Standard box is 2 calls, not the plan's 10.
+  // AI flow dials see a cap reduced by the tenant's transfer/reach headroom.
+  // The reduction scales with the box: a 2-call kvm1 used to compute
+  // max(1, 2 - 3) = 1 and block the warm call the headroom was saved for.
+  // Warm and transfer dials pass usesReservedHeadroom and see the full
+  // hardware cap. The post-dial reserve also keeps that full cap.
   const headroomRaw = opts.outboundDialHeadroom;
   const headroom =
-    typeof headroomRaw === "number" && Number.isFinite(headroomRaw) && headroomRaw > 0
-      ? Math.floor(headroomRaw)
-      : 0;
+    typeof headroomRaw === "number" && Number.isFinite(headroomRaw) ? headroomRaw : 0;
   const vpsSize = typeof bizRow.vps_size === "string" ? bizRow.vps_size : null;
-  const concurrent = Math.max(
-    1,
-    clampConcurrentCallsToHardware(maxConcurrent(tier, entRaw), vpsSize) - headroom
+  const concurrent = dialProbeConcurrency(
+    clampConcurrentCallsToHardware(maxConcurrent(tier, entRaw), vpsSize),
+    headroom,
+    opts.usesReservedHeadroom === true
   );
 
   const { data: sub, error: subErr } = await supabase

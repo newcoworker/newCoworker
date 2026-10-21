@@ -1,4 +1,6 @@
 import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { AiFlowValidationError, parseAiFlowDefinition } from "@/lib/ai-flows/schema";
 import type { OfferRouting } from "../supabase/functions/_shared/ai_flows/routing";
@@ -10,6 +12,8 @@ import {
   WARM_CALL_DEFAULT_SAVE_AS,
   WARM_CALL_PARK_MS,
   WARM_CALL_SUMMARY_INSTRUCTION,
+  alertWarmCallFailed,
+  decideWarmCallDialFailure,
   decideWarmCallHangup,
   decideWarmCallStep,
   parseWarmCallDialRequest,
@@ -19,7 +23,12 @@ import {
   warmCallContinueVar,
   warmCallContinues,
   warmCallEntry,
+  warmCallFailureGeneration,
+  warmCallFailureIdempotencyKey,
+  warmCallFailurePhrase,
+  warmCallFailureRecipient,
   warmCallFirstName,
+  warmCallPlaceFailureText,
   warmCallFollowUpBody,
   warmCallFollowUpIdempotencyKey,
   warmCallKeepsMachineLeg,
@@ -725,6 +734,340 @@ describe("resumeWarmCallRun", () => {
       )
     ).toBe(true);
     expect(await resumeWarmCallRun(makeDb([], true).db, SESSION.flow_run, "failed")).toBe(false);
+  });
+
+  it("puts step_index back when the call failed so a later 1 can dial", async () => {
+    const withClock = makeDb([
+      {
+        data: {
+          ...parked,
+          context: {
+            vars: {},
+            waiting_call: { step_index: 2 },
+            routing: { offer_ended_at_ms: 123, offered_log: ["+15557676"] }
+          }
+        },
+        error: null
+      },
+      { data: [{ id: "run-1" }], error: null }
+    ]);
+    expect(await resumeWarmCallRun(withClock.db, SESSION.flow_run, "failed")).toBe(true);
+    const kept = withClock.calls.find((c) => c.name === "update")!.args[0] as {
+      context: { routing: Record<string, unknown> };
+    };
+    expect(kept.context.routing).toMatchObject({
+      step_index: 2,
+      warm_call: true,
+      offer_ended_at_ms: 123,
+      offered_log: ["+15557676"]
+    });
+
+    const created = makeDb([
+      { data: parked, error: null },
+      { data: [{ id: "run-1" }], error: null }
+    ]);
+    expect(await resumeWarmCallRun(created.db, SESSION.flow_run, "failed")).toBe(true);
+    const made = created.calls.find((c) => c.name === "update")!.args[0] as {
+      context: { routing: Record<string, unknown> };
+    };
+    expect(made.context.routing.step_index).toBe(2);
+    expect(made.context.routing.warm_call).toBe(true);
+    expect(typeof made.context.routing.offer_ended_at_ms).toBe("number");
+
+    const arrayRouting = makeDb([
+      {
+        data: {
+          ...parked,
+          context: { waiting_call: { step_index: 2 }, routing: ["not", "a", "map"] }
+        },
+        error: null
+      },
+      { data: [{ id: "run-1" }], error: null }
+    ]);
+    expect(await resumeWarmCallRun(arrayRouting.db, SESSION.flow_run, "failed")).toBe(true);
+    const replaced = arrayRouting.calls.find((c) => c.name === "update")!.args[0] as {
+      context: { routing: Record<string, unknown> };
+    };
+    expect(replaced.context.routing).toMatchObject({ step_index: 2, warm_call: true });
+    expect(Array.isArray(replaced.context.routing)).toBe(false);
+
+    const zero = makeDb([
+      {
+        data: { ...parked, context: { waiting_call: { step_index: 0 } } },
+        error: null
+      },
+      { data: [{ id: "run-1" }], error: null }
+    ]);
+    expect(
+      await resumeWarmCallRun(
+        zero.db,
+        { run_id: "run-1", save_as: "warm_call_outcome", marker: "__warm_s1", step_index: 0 },
+        "failed"
+      )
+    ).toBe(true);
+    const atZero = zero.calls.find((c) => c.name === "update")!.args[0] as {
+      context: { routing: { step_index: number } };
+    };
+    expect(atZero.context.routing.step_index).toBe(0);
+
+    const closed = makeDb([
+      {
+        data: {
+          ...parked,
+          context: { waiting_call: { step_index: -1 }, routing: { step_index: 4, warm_call: false } }
+        },
+        error: null
+      },
+      { data: [{ id: "run-1" }], error: null }
+    ]);
+    expect(
+      await resumeWarmCallRun(
+        closed.db,
+        { run_id: "run-1", save_as: "warm_call_outcome", marker: "__warm_s1", step_index: -1 },
+        "failed"
+      )
+    ).toBe(true);
+    const untouched = closed.calls.find((c) => c.name === "update")!.args[0] as {
+      context: { routing: { step_index: number; warm_call: boolean } };
+    };
+    expect(untouched.context.routing).toEqual({ step_index: 4, warm_call: false });
+
+    const nanLink = makeDb([
+      {
+        data: {
+          ...parked,
+          context: { waiting_call: {}, routing: { step_index: 4 } }
+        },
+        error: null
+      },
+      { data: [{ id: "run-1" }], error: null }
+    ]);
+    expect(
+      await resumeWarmCallRun(
+        nanLink.db,
+        {
+          run_id: "run-1",
+          save_as: "warm_call_outcome",
+          marker: "__warm_s1",
+          step_index: Number.NaN
+        },
+        "failed"
+      )
+    ).toBe(true);
+    const nanRouting = nanLink.calls.find((c) => c.name === "update")!.args[0] as {
+      context: { routing: { step_index: number } };
+    };
+    expect(nanRouting.context.routing).toEqual({ step_index: 4 });
+
+    const missingIndex = makeDb([
+      {
+        data: {
+          ...parked,
+          context: { waiting_call: { step_index: 2 }, routing: { step_index: 4, warm_call: true } }
+        },
+        error: null
+      },
+      { data: [{ id: "run-1" }], error: null }
+    ]);
+    expect(
+      await resumeWarmCallRun(
+        missingIndex.db,
+        {
+          run_id: "run-1",
+          save_as: "warm_call_outcome",
+          marker: "__warm_s1",
+          step_index: undefined as unknown as number
+        },
+        "failed"
+      )
+    ).toBe(true);
+    const keptIndex = missingIndex.calls.find((c) => c.name === "update")!.args[0] as {
+      context: { routing: { step_index: number; warm_call: boolean } };
+    };
+    expect(keptIndex.context.routing).toEqual({ step_index: 4, warm_call: true });
+  });
+});
+
+describe("warm call dial failure", () => {
+  const noJitter = () => 0;
+
+  it("retries capacity and budget that never dialed, on the place_ai_call backoff", () => {
+    expect(
+      decideWarmCallDialFailure(
+        { ok: true, retryable: true, errorCode: "capacity" },
+        { retriesSoFar: 0, leadLabel: "Ada", rand: noJitter }
+      )
+    ).toBeNull();
+    expect(
+      decideWarmCallDialFailure(
+        { ok: false, retryable: true, errorCode: "capacity", reason: "concurrent_limit" },
+        { retriesSoFar: 0, leadLabel: "Ada", rand: noJitter }
+      )
+    ).toEqual({
+      kind: "retry",
+      delayMs: 120_000,
+      retriesSoFar: 0,
+      reason: "concurrent_limit",
+      errorCode: "capacity"
+    });
+    expect(
+      decideWarmCallDialFailure(
+        { ok: false, retryable: true, errorCode: "budget", reason: "quota_exhausted" },
+        { retriesSoFar: 1, leadLabel: "Ada", rand: noJitter }
+      )
+    ).toMatchObject({ kind: "retry", delayMs: 300_000, retriesSoFar: 1, errorCode: "budget" });
+    const exhausted = decideWarmCallDialFailure(
+      { ok: false, retryable: true, errorCode: "capacity", reason: "platform_capacity" },
+      { retriesSoFar: 3, leadLabel: "Ada", rand: noJitter }
+    );
+    expect(exhausted).toEqual({
+      kind: "stop",
+      reason: "platform_capacity",
+      errorCode: "capacity",
+      notice: "Couldn't call you about Ada (line busy). Reply 1 to retry."
+    });
+  });
+
+  it("stops immediately when the leg may already exist, or the error is not capacity or budget", () => {
+    expect(
+      decideWarmCallDialFailure(
+        { ok: false, retryable: false, errorCode: "capacity", reason: "concurrent_limit" },
+        { retriesSoFar: 0, leadLabel: "Ada", rand: noJitter }
+      )
+    ).toMatchObject({
+      kind: "stop",
+      notice: "Couldn't call you about Ada (line busy). Reply 1 to retry."
+    });
+    expect(
+      decideWarmCallDialFailure(
+        { ok: false, retryable: true, errorCode: "no_caller_id", reason: "no_caller_id" },
+        { retriesSoFar: 0, leadLabel: "  ", rand: noJitter }
+      )
+    ).toEqual({
+      kind: "stop",
+      reason: "no_caller_id",
+      errorCode: "no_caller_id",
+      notice: "Couldn't call you about this lead (couldn't connect). Reply 1 to retry."
+    });
+    expect(
+      decideWarmCallDialFailure(
+        { ok: false, retryable: false },
+        { retriesSoFar: 0, leadLabel: "Ada" }
+      )
+    ).toMatchObject({ kind: "stop", reason: "dial_failed", errorCode: "", notice: expect.stringContaining("couldn't connect") });
+  });
+
+  it("names the failure the owner should read", () => {
+    expect(warmCallFailurePhrase("capacity", "whatever")).toBe("line busy");
+    expect(warmCallFailurePhrase("", "concurrent_limit")).toBe("line busy");
+    expect(warmCallFailurePhrase(undefined, "platform_capacity")).toBe("line busy");
+    expect(warmCallFailurePhrase("CAPACITY", "carrier_channel_limit")).toBe("line busy");
+    expect(warmCallFailurePhrase("budget", "")).toBe("out of call minutes");
+    expect(warmCallFailurePhrase(undefined, "quota_exhausted")).toBe("out of call minutes");
+    expect(warmCallFailurePhrase(undefined, undefined)).toBe("couldn't connect");
+    expect(warmCallPlaceFailureText("  ", "  ")).toBe(
+      "Couldn't call you about this lead (couldn't connect). Reply 1 to retry."
+    );
+    expect(warmCallFailureRecipient(" +15551111 ", "+15552222")).toBe("+15551111");
+    expect(warmCallFailureRecipient("  ", "+15552222")).toBe("+15552222");
+    expect(warmCallFailureRecipient(null, 12)).toBe("");
+    expect(warmCallFailureIdempotencyKey("run:abc/1", 2.9)).toBe("warm-fail-runabc1-2");
+    expect(warmCallFailureIdempotencyKey("", 0)).toBe("warm-fail-run-1");
+    expect(warmCallFailureIdempotencyKey("ok", Number.NaN)).toBe("warm-fail-ok-1");
+    expect(warmCallFailureGeneration(undefined)).toBe(1);
+    expect(warmCallFailureGeneration("2")).toBe(3);
+    expect(warmCallFailureGeneration(-1)).toBe(1);
+    expect(warmCallFailureGeneration("nope")).toBe(1);
+    expect(warmCallFailureGeneration(1.2)).toBe(2);
+  });
+
+  it("pages the admin when a warm call ends failed", async () => {
+    const env = (name: string) =>
+      ({
+        RESEND_API_KEY: "re_test",
+        ADMIN_EMAIL: "admin@example.com",
+        MAILER_EMAIL: "alerts@example.com"
+      })[name];
+    let body = "";
+    const sent = await alertWarmCallFailed(
+      env,
+      async (_url, init) => {
+        body = String(init?.body ?? "");
+        return { ok: true, status: 200, text: async () => "" };
+      },
+      { businessId: "biz", runId: "run", leadLabel: "  ", reason: "", errorCode: "" }
+    );
+    expect(sent).toBe("sent");
+    const parsed = JSON.parse(body) as { subject: string; text: string };
+    expect(parsed.subject).toBe("Warm call failed: a lead");
+    expect(parsed.text).toContain("Lead: a lead");
+    expect(parsed.text).toContain("Business: biz");
+    expect(parsed.text).toContain("Run: run");
+    expect(parsed.text).toContain("Reason: unknown");
+    expect(parsed.text).toContain("Code: unknown");
+
+    let blankBody = "";
+    const blanks = await alertWarmCallFailed(
+      env,
+      async (_url, init) => {
+        blankBody = String(init?.body ?? "");
+        return { ok: true, status: 200, text: async () => "" };
+      },
+      { businessId: "  ", runId: "  ", leadLabel: "Ada", reason: "x", errorCode: "y" }
+    );
+    expect(blanks).toBe("sent");
+    const blankParsed = JSON.parse(blankBody) as { text: string };
+    expect(blankParsed.text).toContain("Business: unknown");
+    expect(blankParsed.text).toContain("Run: unknown");
+    expect(blankParsed.text).toContain("Lead: Ada");
+
+    const named = await alertWarmCallFailed(
+      env,
+      async () => ({ ok: true, status: 200, text: async () => "" }),
+      {
+        businessId: "biz-1",
+        runId: "run-1",
+        leadLabel: "Ada",
+        reason: "concurrent_limit",
+        errorCode: "capacity"
+      }
+    );
+    expect(named).toBe("sent");
+    expect(await alertWarmCallFailed(() => undefined, async () => ({ ok: true, status: 200, text: async () => "" }), {
+      businessId: "b",
+      runId: "r",
+      leadLabel: "Ada",
+      reason: "x",
+      errorCode: "y"
+    })).toBe("unconfigured");
+    expect(
+      await alertWarmCallFailed(
+        env,
+        async () => ({ ok: false, status: 500, text: async () => "no" }),
+        { businessId: "b", runId: "r", leadLabel: "Ada", reason: "x", errorCode: "y" }
+      )
+    ).toBe("post_failed");
+  });
+});
+
+describe("warm call worker and originate wiring", () => {
+  const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+  const worker = readFileSync(join(root, "supabase/functions/ai-flow-worker/index.ts"), "utf8");
+  const originate = readFileSync(
+    join(root, "supabase/functions/telnyx-voice-originate/index.ts"),
+    "utf8"
+  );
+
+  it("retries a warm-call capacity refusal instead of finishing failed", () => {
+    expect(worker).toContain("decideWarmCallDialFailure");
+    expect(worker).toContain("ai_flow_warm_call_capacity_retry");
+    expect(worker).toContain("sendWarmCallFailureSms");
+    expect(worker).not.toContain('return finish("failed")');
+    expect(worker).not.toContain('return finish("failed", true)');
+  });
+
+  it("lets the warm owner dial use the reserved headroom", () => {
+    expect(originate.match(/usesReservedHeadroom:\s*true/g)).toHaveLength(1);
   });
 });
 
