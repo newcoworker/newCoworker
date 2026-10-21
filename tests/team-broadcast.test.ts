@@ -161,6 +161,12 @@ describe("broadcastTagMatched", () => {
     expect(broadcastTagMatched([tagged, jason], "seller")).toBe(false);
     const noPhone = row({ id: "m8", phone_e164: "  ", tags: ["seller"] });
     expect(broadcastTagMatched([noPhone, jason], "seller")).toBe(false);
+    // `??` substitutes only when phone_e164 is null or undefined. A blank
+    // string, covered above, takes the other side of that operator.
+    for (const phone of [null, undefined]) {
+      const missing = row({ id: "m7", phone_e164: phone, tags: ["seller"] });
+      expect(broadcastTagMatched([missing, jason], "seller")).toBe(false);
+    }
   });
 
   it("is false without a tag to match", () => {
