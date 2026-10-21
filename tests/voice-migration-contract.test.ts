@@ -733,6 +733,12 @@ describe("warm-call reservation settle migration", () => {
     expect(warmCallReservationSettleMigration).toMatch(
       /comment on function voice_sweep_finished_reservations\(\)/
     );
+    expect(warmCallReservationSettleMigration).not.toMatch(
+      /created_at \+ \(r\.reserved_total_seconds/
+    );
+    expect(warmCallReservationSettleMigration).toMatch(
+      /live\.ended_at is null/
+    );
     expect(warmCallReservationSettleMigration).toMatch(
       /comment on function voice_run_maintenance_sweeps\(text, text, text, text, text\)/
     );

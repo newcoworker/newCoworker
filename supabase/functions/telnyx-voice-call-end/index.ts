@@ -36,7 +36,7 @@ import {
   decideWarmCallHangup,
   readWarmCallSession,
   resumeWarmCallRun,
-  warmCallFailureIdempotencyKey,
+  warmCallFailureLegIdempotencyKey,
   warmCallFailurePhrase,
   warmCallPlaceFailureText,
   warmCallFollowUpIdempotencyKey,
@@ -257,7 +257,10 @@ async function notifyWarmCallUnplaced(
       ...(from ? { fromE164: from } : {}),
       toE164: to,
       text,
-      idempotencyKey: warmCallFailureIdempotencyKey(warm.flow_run.run_id, 1)
+      idempotencyKey: warmCallFailureLegIdempotencyKey(
+        warm.flow_run.run_id,
+        warm.owner_leg_id
+      )
     });
     if (!sent.ok) console.error("warm call: failure notice rejected", sent.status);
   } catch (err) {

@@ -8,8 +8,11 @@
 --
 -- The hangup webhook now one-side finalizes that shape. This sweep is the
 -- backstop for a webhook that never landed: any active or pending_answer
--- reservation whose handoff session is done, whose media session has ended,
--- or that is older than the seconds it reserved.
+-- reservation whose handoff session is done, or whose media session has
+-- ended, and that has no still-open media row.
+--
+-- reserved_total_seconds is the billing grant, not a call lifetime. A live
+-- conversation past that grant must keep its slot.
 
 create or replace function voice_sweep_finished_reservations()
 returns jsonb
@@ -27,6 +30,12 @@ begin
     select r.call_control_id, r.business_id, r.id
     from voice_reservations r
     where r.state in ('pending_answer', 'active')
+      and not exists (
+        select 1
+        from voice_active_sessions live
+        where live.call_control_id = r.call_control_id
+          and live.ended_at is null
+      )
       and (
         exists (
           select 1
@@ -40,7 +49,6 @@ begin
           where a.call_control_id = r.call_control_id
             and a.ended_at is not null
         )
-        or r.created_at + (r.reserved_total_seconds * interval '1 second') < now()
       )
   loop
     begin
@@ -91,7 +99,8 @@ $$;
 
 comment on function voice_sweep_finished_reservations() is
   'One-side settles active or pending_answer reservations whose session is done '
-  'or that are older than reserved_total_seconds. Returns {settled, ids}.';
+  'and that have no open media row. Does not treat the billing grant as a TTL. '
+  'Returns {settled, ids}.';
 
 grant execute on function voice_sweep_finished_reservations() to service_role;
 

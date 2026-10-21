@@ -647,6 +647,17 @@ export function warmCallFailureIdempotencyKey(runId: string, generation: number)
   return `warm-fail-${id}-${gen}`;
 }
 
+/**
+ * Post-dial failure notice. Keyed by the owner leg so a webhook retry of the
+ * same attempt dedupes, and a later Reply 1 (a new leg, or the worker's
+ * numeric generation) is not swallowed by warm-fail-{run}-1.
+ */
+export function warmCallFailureLegIdempotencyKey(runId: string, legId: string): string {
+  const id = runId.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 80) || "run";
+  const leg = legId.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 80) || "leg";
+  return `warm-fail-${id}-leg-${leg}`;
+}
+
 /** Next notice number. Garbage and non-positive stored values start at 1. */
 export function warmCallFailureGeneration(stored: unknown): number {
   const n = typeof stored === "number" ? stored : Number(stored);

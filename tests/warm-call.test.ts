@@ -25,6 +25,7 @@ import {
   warmCallEntry,
   warmCallFailureGeneration,
   warmCallFailureIdempotencyKey,
+  warmCallFailureLegIdempotencyKey,
   warmCallFailurePhrase,
   warmCallFailureRecipient,
   warmCallFirstName,
@@ -974,6 +975,13 @@ describe("warm call dial failure", () => {
     expect(warmCallFailureIdempotencyKey("run:abc/1", 2.9)).toBe("warm-fail-runabc1-2");
     expect(warmCallFailureIdempotencyKey("", 0)).toBe("warm-fail-run-1");
     expect(warmCallFailureIdempotencyKey("ok", Number.NaN)).toBe("warm-fail-ok-1");
+    expect(warmCallFailureLegIdempotencyKey("run:abc/1", "v3:owner-leg")).toBe(
+      "warm-fail-runabc1-leg-v3owner-leg"
+    );
+    expect(warmCallFailureLegIdempotencyKey("", "")).toBe("warm-fail-run-leg-leg");
+    expect(warmCallFailureLegIdempotencyKey("run-1", "owner-leg")).not.toBe(
+      warmCallFailureIdempotencyKey("run-1", 1)
+    );
     expect(warmCallFailureGeneration(undefined)).toBe(1);
     expect(warmCallFailureGeneration("2")).toBe(3);
     expect(warmCallFailureGeneration(-1)).toBe(1);
@@ -1063,6 +1071,12 @@ describe("warm call worker and originate wiring", () => {
     expect(worker).toContain("ai_flow_warm_call_capacity_retry");
     expect(worker).toContain("sendWarmCallFailureSms");
     expect(worker).not.toContain('return finish("failed")');
+    const callEnd = readFileSync(
+      join(root, "supabase/functions/telnyx-voice-call-end/index.ts"),
+      "utf8"
+    );
+    expect(callEnd).toContain("warmCallFailureLegIdempotencyKey");
+    expect(callEnd).not.toContain("warmCallFailureIdempotencyKey(warm.flow_run.run_id, 1)");
     expect(worker).not.toContain('return finish("failed", true)');
   });
 

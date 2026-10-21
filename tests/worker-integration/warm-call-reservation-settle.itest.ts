@@ -10,9 +10,10 @@ import { seedBusiness, serviceDb } from "./harness";
  * probe to concurrent_limit.
  *
  * voice_sweep_finished_reservations is the webhook backstop. It one-side
- * settles an active or pending_answer reservation whose session is done,
- * or that is older than the seconds it reserved, and leaves a live call
- * alone.
+ * settles an active or pending_answer reservation whose handoff session is
+ * done, or whose media session has ended, and that has no still-open media
+ * row. reserved_total_seconds is the billing grant, not a call lifetime, so
+ * a long live call is left alone.
  */
 
 process.env.NEXT_PUBLIC_SUPABASE_URL =
@@ -65,7 +66,7 @@ describe("finished warm-call reservations settle", () => {
     if (error) throw new Error(`seed subscription: ${error.message}`);
   });
 
-  it("settles a done lead leg and an expired hold, and leaves a live call active", async () => {
+  it("settles a finished session and leaves a live call and an aged grant alone", async () => {
     const doneId = await reserve(db, businessId, periodStart, "done");
     const { error: answerErr } = await db.rpc("voice_mark_answer_issued", {
       p_call_control_id: doneId
@@ -80,15 +81,47 @@ describe("finished warm-call reservations settle", () => {
     });
     if (sessErr) throw new Error(`seed done session: ${sessErr.message}`);
 
-    const expiredId = await reserve(db, businessId, periodStart, "expired");
+    const endedMediaId = await reserve(db, businessId, periodStart, "ended-media");
+    const { error: endedAnswerErr } = await db.rpc("voice_mark_answer_issued", {
+      p_call_control_id: endedMediaId
+    });
+    if (endedAnswerErr) throw new Error(`mark ended answer: ${endedAnswerErr.message}`);
+    const endedAt = new Date(Date.now() - 60 * 1000).toISOString();
+    const { error: endedSessErr } = await db.from("voice_active_sessions").insert({
+      call_control_id: endedMediaId,
+      business_id: businessId,
+      ended_at: endedAt
+    });
+    if (endedSessErr) throw new Error(`seed ended media: ${endedSessErr.message}`);
+
+    const agedGrantId = await reserve(db, businessId, periodStart, "aged-grant");
     const { error: ageErr } = await db
       .from("voice_reservations")
       .update({
         created_at: new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString(),
         reserved_total_seconds: 60
       })
-      .eq("call_control_id", expiredId);
+      .eq("call_control_id", agedGrantId);
     if (ageErr) throw new Error(`age reservation: ${ageErr.message}`);
+
+    const longCallId = await reserve(db, businessId, periodStart, "long-call");
+    const { error: longAnswerErr } = await db.rpc("voice_mark_answer_issued", {
+      p_call_control_id: longCallId
+    });
+    if (longAnswerErr) throw new Error(`mark long answer: ${longAnswerErr.message}`);
+    const { error: longAgeErr } = await db
+      .from("voice_reservations")
+      .update({
+        created_at: new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString(),
+        reserved_total_seconds: 60
+      })
+      .eq("call_control_id", longCallId);
+    if (longAgeErr) throw new Error(`age long call: ${longAgeErr.message}`);
+    const { error: longSessErr } = await db.from("voice_active_sessions").insert({
+      call_control_id: longCallId,
+      business_id: businessId
+    });
+    if (longSessErr) throw new Error(`seed live media: ${longSessErr.message}`);
 
     const liveId = await reserve(db, businessId, periodStart, "live");
     const { error: liveAnswerErr } = await db.rpc("voice_mark_answer_issued", {
@@ -116,11 +149,15 @@ describe("finished warm-call reservations settle", () => {
     if (error) throw new Error(`sweep: ${error.message}`);
     const ids = (data as { ids: string[] }).ids;
     expect(ids).toContain(doneId);
-    expect(ids).toContain(expiredId);
+    expect(ids).toContain(endedMediaId);
+    expect(ids).not.toContain(agedGrantId);
+    expect(ids).not.toContain(longCallId);
     expect(ids).not.toContain(liveId);
 
     expect(await stateOf(db, doneId)).toBe("settled");
-    expect(await stateOf(db, expiredId)).toBe("settled");
+    expect(await stateOf(db, endedMediaId)).toBe("settled");
+    expect(await stateOf(db, agedGrantId)).toBe("pending_answer");
+    expect(await stateOf(db, longCallId)).toBe("active");
     expect(await stateOf(db, liveId)).toBe("active");
 
     const { data: bill, error: billErr } = await db
