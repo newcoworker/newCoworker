@@ -47,8 +47,10 @@ async function seedRoster(
         phone_e164: DAVE,
         active: true,
         tags: ["seller"],
-        team_broadcast_enabled: true,
-        named_routing_enabled: true
+        routing_enabled: true,
+        named_routing_enabled: true,
+        named_broadcast_enabled: true,
+        team_broadcast_enabled: true
       },
       {
         business_id: biz,
@@ -56,8 +58,10 @@ async function seedRoster(
         phone_e164: GABBY,
         active: true,
         tags: ["seller"],
-        team_broadcast_enabled: true,
-        named_routing_enabled: true
+        routing_enabled: true,
+        named_routing_enabled: true,
+        named_broadcast_enabled: true,
+        team_broadcast_enabled: true
       },
       {
         business_id: biz,
@@ -65,8 +69,10 @@ async function seedRoster(
         phone_e164: JASON,
         active: true,
         tags: ["buyer"],
-        team_broadcast_enabled: true,
-        named_routing_enabled: true
+        routing_enabled: true,
+        named_routing_enabled: true,
+        named_broadcast_enabled: true,
+        team_broadcast_enabled: true
       },
       {
         business_id: biz,
@@ -120,11 +126,50 @@ const LEAD_VARS = {
   lead_url: "https://hmlt.co/abc"
 };
 
+/**
+ * phoneVar must name a var an earlier step produces. extract_text with no
+ * Gemini key fills a phone field from the trigger text (the same fallback
+ * the worker uses in production), so the contact lookup still sees LEAD.
+ */
+function leadPhoneFlow(step: Record<string, unknown>): Record<string, unknown> {
+  return checked({
+    version: 1,
+    trigger: { channel: "manual" },
+    steps: [
+      {
+        id: "extract",
+        type: "extract_text",
+        fields: [{ name: "lead_phone", description: "The lead's phone number" }]
+      },
+      step
+    ]
+  });
+}
+
+const LEAD_TEXT = { channel: "manual", windowText: `New lead. Phone: ${LEAD}.` };
+
+function notifyResult(steps: Array<{ step_type: string; result: unknown }>): {
+  target?: string;
+  notified?: string;
+  would_notify_phones?: string[];
+} {
+  const step = steps.find((s) => s.step_type === "notify_lead_owner");
+  if (!step) throw new Error("notify_lead_owner step did not run");
+  return step.result as {
+    target?: string;
+    notified?: string;
+    would_notify_phones?: string[];
+  };
+}
+
 function claimFlow(stepId: string, target: string): Record<string, unknown> {
   return checked({
     version: 1,
     trigger: { channel: "webhook", conditions: [] },
     steps: [
+      // urlVar must be produced by an earlier step. extract_url reads the
+      // trigger URL, the same way a real HomeLight run learns the portal link.
+      { id: "url", type: "extract_url", saveAs: "lead_url" },
       {
         id: stepId,
         type: "browse_action",
@@ -155,7 +200,7 @@ describe("claim failures page the owner to claim by hand", () => {
       db,
       flowId,
       biz,
-      { channel: "webhook", url: "https://hmlt.co/trigger", windowText: "HomeLight referral" },
+      { channel: "webhook", url: "https://hmlt.co/abc", windowText: "HomeLight referral" },
       LEAD_VARS
     );
     await tickWorker();
@@ -210,8 +255,8 @@ describe("claim failures page the owner to claim by hand", () => {
       db,
       flowId,
       biz,
-      { channel: "webhook" },
-      { lead_url: "https://hmlt.co/abc", lead_name: "Maria" }
+      { channel: "webhook", url: "https://hmlt.co/abc" },
+      { lead_name: "Maria" }
     );
     await tickWorker();
     expect((await getRun(db, runId)).status).toBe("failed");
@@ -314,27 +359,18 @@ describe("flow alerts skip time off", () => {
     const flowId = await createFlow(
       db,
       biz,
-      checked({
-        version: 1,
-        trigger: { channel: "manual" },
-        steps: [
-          {
-            id: "owned_alert",
-            type: "notify_lead_owner",
-            message: "Your lead replied",
-            phoneVar: "lead_phone",
-            unownedFallback: "team"
-          }
-        ]
+      leadPhoneFlow({
+        id: "owned_alert",
+        type: "notify_lead_owner",
+        message: "Your lead replied",
+        phoneVar: "lead_phone",
+        unownedFallback: "team"
       })
     );
-    const runId = await enqueueRun(db, flowId, biz, { channel: "manual" }, { lead_phone: LEAD });
+    const runId = await enqueueRun(db, flowId, biz, LEAD_TEXT);
     await tickWorker();
     expect((await getRun(db, runId)).status).toBe("done");
-    const result = (await getSteps(db, runId))[0].result as {
-      target?: string;
-      notified?: string;
-    };
+    const result = notifyResult(await getSteps(db, runId));
     expect(result.target).toBe("contact_owner");
     expect(result.notified).toBe(GABBY);
   });
@@ -348,29 +384,19 @@ describe("flow alerts skip time off", () => {
     const flowId = await createFlow(
       db,
       biz,
-      checked({
-        version: 1,
-        trigger: { channel: "manual" },
-        steps: [
-          {
-            id: "owned_alert",
-            type: "notify_lead_owner",
-            message: "Your lead replied",
-            phoneVar: "lead_phone",
-            unownedFallback: "team",
-            teamTagTemplate: "seller"
-          }
-        ]
+      leadPhoneFlow({
+        id: "owned_alert",
+        type: "notify_lead_owner",
+        message: "Your lead replied",
+        phoneVar: "lead_phone",
+        unownedFallback: "team",
+        teamTagTemplate: "seller"
       })
     );
-    const runId = await enqueueRun(db, flowId, biz, { channel: "manual" }, { lead_phone: LEAD });
+    const runId = await enqueueRun(db, flowId, biz, LEAD_TEXT);
     await tickWorker();
     expect((await getRun(db, runId)).status).toBe("done");
-    const result = (await getSteps(db, runId))[0].result as {
-      target?: string;
-      would_notify_phones?: string[];
-      notified?: string;
-    };
+    const result = notifyResult(await getSteps(db, runId));
     expect(result.target).toBe("team_broadcast");
     expect(result.would_notify_phones).toEqual([DAVE]);
     expect(result.notified).not.toBe(GABBY);
@@ -463,7 +489,7 @@ describe("flow alerts skip time off", () => {
           {
             id: "lead_sms",
             type: "send_sms",
-            to: "{{vars.lead_phone}}",
+            to: LEAD,
             body: "Hi Maria"
           }
         ]
