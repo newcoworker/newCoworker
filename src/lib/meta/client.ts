@@ -582,6 +582,39 @@ export async function getInstagramMediaState(
   }
 }
 
+/**
+ * Publish a photo post directly to a Facebook Page (`POST /{page-id}/photos`
+ * with url + caption). Unlike Instagram there is no container two-step:
+ * the call returns the live post id. Meta fetches `imageUrl` server-side,
+ * so it must be a publicly reachable https URL.
+ */
+export async function publishFacebookPhotoPost(
+  pageId: string,
+  pageToken: string,
+  imageUrl: string,
+  caption: string
+): Promise<string> {
+  const payload = await graphRequest(
+    `/${pageId}/photos`,
+    { url: imageUrl, caption, access_token: pageToken },
+    { method: "POST" }
+  );
+  const id = (payload as { id?: unknown } | null)?.id;
+  if (typeof id !== "string" || id.length === 0) {
+    throw new MetaApiError("request_failed", "Facebook photo post returned no id");
+  }
+  return id;
+}
+
+/**
+ * A Facebook Page post's public URL. The post id from `/{page-id}/photos`
+ * is `{page_id}_{post_id}`; facebook.com/{post_id} resolves to the post.
+ * Best-effort: returns null rather than throwing.
+ */
+export function facebookPostPermalink(postId: string): string | null {
+  return postId.length > 0 ? `https://www.facebook.com/${postId}` : null;
+}
+
 /*
  * There is deliberately NO dataset-discovery helper here.
  *

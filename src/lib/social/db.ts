@@ -1,5 +1,5 @@
 /**
- * Instagram posts, DB access.
+ * Social posts (Instagram + Facebook), DB access.
  *
  * `social_posts` holds the post lifecycle (draft → scheduled → publishing →
  * published, or failed / cancelled). Service-role-only (RLS on, no
@@ -19,9 +19,13 @@ export type SocialPostStatus =
   | "failed"
   | "cancelled";
 
+export type SocialPostPlatform = "instagram" | "facebook";
+
 export type SocialPostRow = {
   id: string;
   business_id: string;
+  /** Target platform: instagram (Graph two-step) or facebook (Page photo post). */
+  platform: SocialPostPlatform;
   caption: string;
   media_url: string;
   media_type: "image";
@@ -32,6 +36,8 @@ export type SocialPostRow = {
   /** Publish step 1's container id, persisted before media_publish. */
   ig_creation_id: string | null;
   ig_media_id: string | null;
+  /** Facebook Page post id from POST /{page-id}/photos. */
+  fb_post_id: string | null;
   /** The live post's public URL, fetched best-effort after publishing. */
   ig_permalink: string | null;
   /**
@@ -80,7 +86,7 @@ export async function getSocialPost(
 
 export async function insertSocialPost(
   row: Pick<SocialPostRow, "business_id" | "caption" | "media_url"> &
-    Partial<Pick<SocialPostRow, "status" | "publish_at">>,
+    Partial<Pick<SocialPostRow, "platform" | "status" | "publish_at">>,
   client?: SupabaseClient
 ): Promise<SocialPostRow> {
   const db = client ?? (await createSupabaseServiceClient());
@@ -105,6 +111,7 @@ export type SocialPostPatch = Partial<
     | "ig_creation_id"
     | "ig_media_id"
     | "ig_permalink"
+    | "fb_post_id"
     | "removed_at"
     | "removed_check_at"
     | "error_detail"
@@ -210,8 +217,9 @@ export async function listPublishingPosts(client?: SupabaseClient): Promise<Soci
 }
 
 /**
- * Published posts still believed live, newest first: the re-check pass asks
- * Meta whether each still exists.
+ * Published Instagram posts still believed live, newest first: the
+ * re-check pass asks Meta whether each still exists. Facebook posts are
+ * excluded (deletion detection is Instagram-only today).
  *
  * Bounded on BOTH ends. `publishedSinceIso` keeps the scan on a recent
  * window rather than re-polling a tenant's entire history every minute, and
@@ -230,6 +238,7 @@ export async function listPublishedPostsToRecheck(
     .from("social_posts")
     .select()
     .eq("status", "published")
+    .eq("platform", "instagram")
     .is("removed_at", null)
     .not("ig_media_id", "is", null)
     .gte("published_at", publishedSinceIso)
