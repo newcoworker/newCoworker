@@ -331,6 +331,7 @@ export const DEFAULT_BLOG_SETTINGS: BlogSettingsRow = {
   auto_feature_enabled: true,
   instagram_business_id: null,
   instagram_publish_immediately: false,
+  instagram_page_publish_enabled: true,
   facebook_page_publish_enabled: false
 };
 
@@ -350,6 +351,8 @@ export async function getBlogSettings(client?: SupabaseClient): Promise<BlogSett
     auto_feature_enabled: row.auto_feature_enabled ?? true,
     instagram_business_id: row.instagram_business_id,
     instagram_publish_immediately: row.instagram_publish_immediately,
+    // `?? true` keeps a pre-migration row publishing, which is this column's default.
+    instagram_page_publish_enabled: row.instagram_page_publish_enabled ?? true,
     facebook_page_publish_enabled: row.facebook_page_publish_enabled ?? false
   };
 }

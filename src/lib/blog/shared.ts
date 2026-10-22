@@ -54,6 +54,16 @@ export type BlogSettingsRow = {
   instagram_business_id: string | null;
   instagram_publish_immediately: boolean;
   /**
+   * Master switch for every business. Default on, so Instagram keeps
+   * publishing until an admin turns it off. Off: Instagram rows stay
+   * scheduled, and a blog publish does not queue one. On: each business
+   * still decides with `businesses.instagram_publish_enabled`, and the
+   * sweep publishes a due row only when the Page token grants
+   * instagram_content_publish. Draft versus publish-immediately is
+   * `instagram_publish_immediately`.
+   */
+  instagram_page_publish_enabled: boolean;
+  /**
    * Off: Facebook rows stay scheduled, and a blog publish does not queue one.
    * On: the social sweep publishes due Facebook Page photos when the Page
    * token grants pages_manage_posts.

@@ -121,6 +121,12 @@ export function BlogSettingsCard({ initialSettings }: { initialSettings: BlogSet
           help={t("igImmediateHelp")}
         />
         <Toggle
+          checked={settings.instagram_page_publish_enabled}
+          onChange={(v) => set("instagram_page_publish_enabled", v)}
+          label={t("instagramPublish")}
+          help={t("instagramPublishHelp")}
+        />
+        <Toggle
           checked={settings.facebook_page_publish_enabled}
           onChange={(v) => set("facebook_page_publish_enabled", v)}
           label={t("facebookPublish")}

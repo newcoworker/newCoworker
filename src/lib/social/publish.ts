@@ -144,11 +144,20 @@ export type SocialSweepResult = {
 /** The Page permission a Facebook photo post requires. Not stored on the connection. */
 const FACEBOOK_POSTS_PERMISSION = "pages_manage_posts";
 
+/** The Page permission an Instagram feed post requires. Not stored on the connection. */
+const INSTAGRAM_PUBLISH_PERMISSION = "instagram_content_publish";
+
 const FACEBOOK_PERMISSION_MISSING_DETAIL =
   "Facebook publish skipped: the Page token does not grant pages_manage_posts. Grant that permission, reconnect the Page, then re-schedule this post.";
 
 const FACEBOOK_PERMISSION_UNKNOWN_DETAIL =
   "Could not verify pages_manage_posts on the Page token. This Facebook row stays scheduled and will be tried again. Instagram is unaffected.";
+
+const INSTAGRAM_PERMISSION_MISSING_DETAIL =
+  "Instagram publish skipped: the Page token does not grant instagram_content_publish. Grant that permission, reconnect the Page, then re-schedule this post.";
+
+const INSTAGRAM_PERMISSION_UNKNOWN_DETAIL =
+  "Could not verify instagram_content_publish on the Page token. This Instagram row stays scheduled and will be tried again. Facebook is unaffected.";
 
 const FACEBOOK_INTERRUPTED_DETAIL =
   "Publishing to Facebook was interrupted. Check the Page for a duplicate photo before re-scheduling.";
@@ -174,7 +183,10 @@ export type SocialSweepDeps = {
   pageTokenGrants?: typeof pageTokenGrantsPermission;
   loadBlogSettings?: (
     client?: SupabaseClient
-  ) => Promise<{ facebook_page_publish_enabled: boolean }>;
+  ) => Promise<{
+    facebook_page_publish_enabled: boolean;
+    instagram_page_publish_enabled?: boolean;
+  }>;
   loadConnection?: typeof getMetaConnection;
   now?: () => Date;
   /** Injectable readiness-poll delay (tests run instantly). */
@@ -615,34 +627,41 @@ export async function processSocialPostSweep(
 
   const nowIso = now().toISOString();
 
-  // The Facebook master switch is global (one blog_settings row). A settings
-  // blip must not stop Instagram: treat it as off and leave Facebook rows
-  // scheduled. Each business can also turn Post to Facebook off. Those rows
-  // stay scheduled, and the Facebook due page excludes them so they cannot
-  // crowd out a business that still publishes.
+  // Both master switches are global (one blog_settings row). A settings
+  // blip must not stop Instagram: leave Instagram on (its default) and
+  // leave Facebook rows scheduled. Each business can also turn Post to
+  // Facebook or Post to Instagram off. Those rows stay scheduled, and that
+  // network's due page excludes them so they cannot crowd out a business
+  // that still publishes.
   let facebookEnabled = false;
+  let instagramEnabled = true;
   try {
     const settings = await loadBlogSettings(db);
     facebookEnabled = settings.facebook_page_publish_enabled;
+    // Absent means the column default, which is on.
+    instagramEnabled = settings.instagram_page_publish_enabled !== false;
   } catch (err) {
     logger.warn("social-post-sweep: blog settings unavailable, Facebook posts stay scheduled", {
       error: err instanceof Error ? err.message : String(err)
     });
   }
 
-  // One permissions read per Page token per pass. Null is cached too: a
-  // down permissions edge should not be called once per due row.
+  // One permissions read per Page token per permission per pass. Null is
+  // cached too: a down permissions edge should not be called once per due
+  // row. Facebook and Instagram ask for different scopes, so the key
+  // includes the permission.
   const grantsCache = new Map<string, boolean | null>();
-  const cachedGrants = async (token: string): Promise<boolean | null> => {
-    const hit = grantsCache.get(token);
+  const cachedGrants = async (token: string, permission: string): Promise<boolean | null> => {
+    const key = `${permission}\n${token}`;
+    const hit = grantsCache.get(key);
     if (hit !== undefined) return hit;
     let value: boolean | null;
     try {
-      value = await pageTokenGrants(token, FACEBOOK_POSTS_PERMISSION);
+      value = await pageTokenGrants(token, permission);
     } catch {
       value = null;
     }
-    grantsCache.set(token, value);
+    grantsCache.set(key, value);
     return value;
   };
 
@@ -689,16 +708,19 @@ export async function processSocialPostSweep(
   }
 
   // Each network gets its own 20-row page. Sharing one page would let
-  // Facebook rows that stay scheduled (the permission check could not be
-  // read) fill the cap and delay Instagram. A row whose platform does not
-  // match the page we asked for is ignored.
-  const duePlatforms = facebookEnabled
-    ? (["instagram", "facebook"] as const)
-    : (["instagram"] as const);
+  // rows that stay scheduled (the permission check could not be read, or
+  // that business turned the network off) fill the cap and delay the other
+  // network. A row whose platform does not match the page we asked for is
+  // ignored. A master switch that is off leaves that network's rows
+  // scheduled and does not query them.
+  const duePlatforms: Array<"instagram" | "facebook"> = [];
+  if (instagramEnabled) duePlatforms.push("instagram");
+  if (facebookEnabled) duePlatforms.push("facebook");
   for (const platform of duePlatforms) {
     for (const post of await listDueScheduledPosts(nowIso, db, {
       platforms: [platform],
-      ...(platform === "facebook" ? { requireFacebookPublishEnabled: true } : {})
+      ...(platform === "facebook" ? { requireFacebookPublishEnabled: true } : {}),
+      ...(platform === "instagram" ? { requireInstagramPublishEnabled: true } : {})
     })) {
       if (post.platform !== platform) continue;
       try {
@@ -707,8 +729,13 @@ export async function processSocialPostSweep(
         if (!business) continue;
         // Off matches the master switch being off: the row stays scheduled.
         // Checked before the tier failure so a Starter who turned this off
-        // is not marked failed. Unknown (column absent) is not on.
+        // is not marked failed. Facebook unknown (column absent) is not on.
+        // Instagram unknown stays on: that column defaults to true, and a
+        // missing field must not stop posts that publish today.
         if (post.platform === "facebook" && business.facebook_publish_enabled !== true) {
+          continue;
+        }
+        if (post.platform === "instagram" && business.instagram_publish_enabled === false) {
           continue;
         }
         if (!marketingAutomationAllowedForTier(business.tier)) {
@@ -730,43 +757,53 @@ export async function processSocialPostSweep(
           continue;
         }
 
-        // Permission is checked BEFORE the claim. A missing grant fails the
-        // Facebook row in place. An unreadable permissions edge leaves it
-        // scheduled so the next pass can try again. Instagram never waits on
-        // this check. Config gaps (no connection, no Page) still go through
-        // the claim so the row records the same owner guidance as Instagram.
-        if (post.platform === "facebook") {
-          const connection = await loadConnection(post.business_id, db);
-          const token =
-            connection && connection.status === "active" && connection.is_active
-              ? connection.pageToken
-              : null;
-          if (token) {
-            const granted = await cachedGrants(token);
-            if (granted === null) {
-              result.errors.push({ postId: post.id, message: FACEBOOK_PERMISSION_UNKNOWN_DETAIL });
-              continue;
-            }
-            if (!granted) {
-              const failed = await transitionSocialPost(
-                post.business_id,
-                post.id,
-                "scheduled",
-                {
-                  status: "failed",
-                  error_detail: FACEBOOK_PERMISSION_MISSING_DETAIL.slice(0, 500)
-                },
-                db
-              );
-              if (failed) {
-                result.failed += 1;
-                result.errors.push({
-                  postId: post.id,
-                  message: FACEBOOK_PERMISSION_MISSING_DETAIL
-                });
+        // Permission is checked BEFORE the claim. A missing grant fails that
+        // network's row in place. An unreadable permissions edge leaves it
+        // scheduled so the next pass can try again. Config gaps (no
+        // connection, no Page) still go through the claim so the row records
+        // the same owner guidance as before.
+        const permission =
+          post.platform === "facebook"
+            ? {
+                name: FACEBOOK_POSTS_PERMISSION,
+                missing: FACEBOOK_PERMISSION_MISSING_DETAIL,
+                unknown: FACEBOOK_PERMISSION_UNKNOWN_DETAIL
               }
-              continue;
+            : {
+                name: INSTAGRAM_PUBLISH_PERMISSION,
+                missing: INSTAGRAM_PERMISSION_MISSING_DETAIL,
+                unknown: INSTAGRAM_PERMISSION_UNKNOWN_DETAIL
+              };
+        const connection = await loadConnection(post.business_id, db);
+        const token =
+          connection && connection.status === "active" && connection.is_active
+            ? connection.pageToken
+            : null;
+        if (token) {
+          const granted = await cachedGrants(token, permission.name);
+          if (granted === null) {
+            result.errors.push({ postId: post.id, message: permission.unknown });
+            continue;
+          }
+          if (!granted) {
+            const failed = await transitionSocialPost(
+              post.business_id,
+              post.id,
+              "scheduled",
+              {
+                status: "failed",
+                error_detail: permission.missing.slice(0, 500)
+              },
+              db
+            );
+            if (failed) {
+              result.failed += 1;
+              result.errors.push({
+                postId: post.id,
+                message: permission.missing
+              });
             }
+            continue;
           }
         }
 

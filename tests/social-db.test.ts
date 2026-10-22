@@ -165,7 +165,7 @@ describe("due / in-flight scans", () => {
   });
 });
 
-describe("listDueScheduledPosts facebook switch", () => {
+describe("listDueScheduledPosts publish switches", () => {
   function dbFor(businessesResult: { data: unknown; error: unknown }, postsResult: unknown) {
     const businesses = chain(businessesResult);
     const posts = chain(postsResult);
@@ -223,6 +223,36 @@ describe("listDueScheduledPosts facebook switch", () => {
       })
     ).toEqual([{ id: POST }]);
     expect(posts.not).not.toHaveBeenCalled();
+  });
+
+  it("leaves businesses that turned Post to Instagram off out of that page", async () => {
+    const { db, businesses, posts } = dbFor(
+      { data: [{ id: BIZ }], error: null },
+      { data: [{ id: POST }], error: null }
+    );
+    expect(
+      await listDueScheduledPosts("2026-07-18T00:00:00Z", db, {
+        platforms: ["instagram"],
+        requireInstagramPublishEnabled: true
+      })
+    ).toEqual([{ id: POST }]);
+    expect(businesses.eq).toHaveBeenCalledWith("instagram_publish_enabled", false);
+    expect(posts.not).toHaveBeenCalledWith("business_id", "in", `(${BIZ})`);
+  });
+
+  it("excludes a business that turned either switch off when both pages ask", async () => {
+    const { db, businesses, posts } = dbFor(
+      { data: [{ id: BIZ }], error: null },
+      { data: [{ id: POST }], error: null }
+    );
+    await listDueScheduledPosts("2026-07-18T00:00:00Z", db, {
+      platforms: ["instagram", "facebook"],
+      requireFacebookPublishEnabled: true,
+      requireInstagramPublishEnabled: true
+    });
+    expect(businesses.eq).toHaveBeenCalledWith("facebook_publish_enabled", false);
+    expect(businesses.eq).toHaveBeenCalledWith("instagram_publish_enabled", false);
+    expect(posts.not).toHaveBeenCalledWith("business_id", "in", `(${BIZ})`);
   });
 });
 

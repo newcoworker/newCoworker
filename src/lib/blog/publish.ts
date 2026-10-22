@@ -9,12 +9,16 @@
  *   2. Fan out side effects, each independently best-effort:
  *      - Email every active blog subscriber (Resend), locale-aware copy
  *        with a tokenized one-click unsubscribe.
- *      - Cross-post to Instagram: insert a post into the designated
- *        business's Marketing composer (`social_posts`) with the featured
- *        image and the post's EXCERPT as the caption (no link, links
- *        aren't clickable in IG captions). Draft by default; the
+ *      - Cross-post to Instagram when the master switch
+ *        `instagram_page_publish_enabled` is on AND the designated
+ *        business's Post to Instagram setting is on: insert a post into
+ *        that business's Marketing composer (`social_posts`) with the
+ *        featured image and the post's EXCERPT as the caption (no link,
+ *        links aren't clickable in IG captions). Draft by default; the
  *        `instagram_publish_immediately` toggle schedules it now instead,
- *        and the existing social-post-sweep publishes it.
+ *        and the existing social-post-sweep publishes it. Either switch
+ *        off skips the Instagram row. The draft-vs-immediate choice is
+ *        unchanged when the row is queued.
  *      - Cross-post to Facebook when the master switch
  *        `facebook_page_publish_enabled` is on AND the designated
  *        business's Post to Facebook setting is on: a second social_posts
@@ -33,7 +37,7 @@ import { logger } from "@/lib/logger";
 import { sendOwnerEmail } from "@/lib/email/client";
 import { buildBlogNewPostEmail } from "@/lib/email/templates/blog-new-post";
 import { submitToIndexNow } from "@/lib/marketing/indexnow";
-import { isFacebookPublishEnabled } from "@/lib/db/businesses";
+import { isFacebookPublishEnabled, isInstagramPublishEnabled } from "@/lib/db/businesses";
 import { insertSocialPost, SOCIAL_CAPTION_MAX_LENGTH } from "@/lib/social/db";
 import { siteUrl as canonicalSiteUrl } from "@/lib/marketing/site-url";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
@@ -57,6 +61,14 @@ export type BlogPublishDeps = {
   sendEmail?: typeof sendOwnerEmail;
   insertSocial?: typeof insertSocialPost;
   submitIndexNow?: typeof submitToIndexNow;
+  /**
+   * The designated cross-post business's Post to Instagram switch.
+   * Production reads `businesses.instagram_publish_enabled` (fail closed).
+   */
+  instagramPublishEnabledForBusiness?: (
+    businessId: string,
+    client?: SupabaseClient
+  ) => Promise<boolean>;
   /**
    * The designated cross-post business's Post to Facebook switch.
    * Production reads `businesses.facebook_publish_enabled` (fail closed).
@@ -117,6 +129,8 @@ export async function runBlogPublishSideEffects(
   const sendEmail = deps.sendEmail ?? sendOwnerEmail;
   const insertSocial = deps.insertSocial ?? insertSocialPost;
   const submitIndexNow = deps.submitIndexNow ?? submitToIndexNow;
+  const instagramPublishEnabledForBusiness =
+    deps.instagramPublishEnabledForBusiness ?? isInstagramPublishEnabled;
   const facebookPublishEnabledForBusiness =
     deps.facebookPublishEnabledForBusiness ?? isFacebookPublishEnabled;
   const now = deps.now ?? (() => new Date());
@@ -203,24 +217,44 @@ export async function runBlogPublishSideEffects(
         ? { status: "scheduled" as const, publish_at: now().toISOString() }
         : { status: "draft" as const };
       const igCaption = post.excerpt.slice(0, SOCIAL_CAPTION_MAX_LENGTH);
-      try {
-        await insertSocial(
-          {
-            business_id: settings.instagram_business_id,
-            caption: igCaption,
-            media_url: mediaUrl,
-            platform: "instagram",
-            blog_slug: post.slug,
-            ...timing
-          },
-          db
-        );
-        result.crossPosted = true;
-      } catch (err) {
-        logger.warn("blog-publish: Instagram cross-post failed", {
-          postId: post.id,
-          error: err instanceof Error ? err.message : String(err)
-        });
+      if (settings.instagram_page_publish_enabled) {
+        let businessAllowsInstagram = false;
+        try {
+          businessAllowsInstagram = await instagramPublishEnabledForBusiness(
+            settings.instagram_business_id,
+            db
+          );
+        } catch (err) {
+          logger.warn(
+            "blog-publish: Instagram publish setting unreadable, skipping Instagram cross-post",
+            {
+              postId: post.id,
+              businessId: settings.instagram_business_id,
+              error: err instanceof Error ? err.message : String(err)
+            }
+          );
+        }
+        if (businessAllowsInstagram) {
+          try {
+            await insertSocial(
+              {
+                business_id: settings.instagram_business_id,
+                caption: igCaption,
+                media_url: mediaUrl,
+                platform: "instagram",
+                blog_slug: post.slug,
+                ...timing
+              },
+              db
+            );
+            result.crossPosted = true;
+          } catch (err) {
+            logger.warn("blog-publish: Instagram cross-post failed", {
+              postId: post.id,
+              error: err instanceof Error ? err.message : String(err)
+            });
+          }
+        }
       }
       if (settings.facebook_page_publish_enabled) {
         let businessAllowsFacebook = false;

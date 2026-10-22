@@ -2734,6 +2734,11 @@
       "hint": "When this is on, this business's scheduled Facebook posts can go live. They still wait for the platform master switch and for the Page permission pages_manage_posts. Off leaves those posts scheduled.",
       "saveFailed": "Could not save that setting. Try again."
     },
+    "marketingInstagram": {
+      "title": "Post to Instagram",
+      "hint": "When this is on, this business's scheduled Instagram posts can go live. They still wait for the platform master switch and for the Page permission instagram_content_publish. Off leaves those posts scheduled.",
+      "saveFailed": "Could not save that setting. Try again."
+    },
     "integrationsZoom": {
       "marketplaceLink": "View our listing on the Zoom App Marketplace",
       "autoImportLabel": "Automatic meeting minutes",
@@ -4008,6 +4013,8 @@
       "igBusinessHelp": "Business whose Marketing composer receives each published post (normally the HQ tenant). Leave empty to disable cross-posting.",
       "igImmediate": "Publish to Instagram immediately",
       "igImmediateHelp": "Off = the cross-post lands as a composer draft for review. On = it goes straight to Instagram on publish.",
+      "instagramPublish": "Publish blog posts to Instagram",
+      "instagramPublishHelp": "Master switch for every business. On by default. Off = no business publishes to Instagram: rows stay scheduled and a blog publish does not queue one. On = each business still decides with its own Post to Instagram setting on the Marketing page. The sweep sends a due Instagram row only when that business's setting is on and the Page token grants instagram_content_publish. A missing permission fails that Instagram row and leaves Facebook alone. Draft versus publish-immediately is the switch above.",
       "facebookPublish": "Publish blog posts to the Facebook Page",
       "facebookPublishHelp": "Master switch for every business. Off = no business publishes to Facebook: rows stay scheduled and a blog publish does not queue one. On = each business still decides with its own Post to Facebook setting on the Marketing page. The sweep sends a due Facebook row only when that business's setting is on and the Page token grants pages_manage_posts. A missing permission fails that Facebook row and leaves Instagram alone.",
       "saveSettings": "Save settings",

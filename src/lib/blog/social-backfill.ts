@@ -188,6 +188,13 @@ type BlogSocialBackfillDeps = {
     facebook_page_publish_enabled: boolean;
   }>;
   /**
+   * The target business's Post to Instagram switch. Off: plan and apply
+   * skip new Instagram inserts. Existing rows are not updated or deleted.
+   * The global master switch does not block these inserts: a scheduled
+   * row waits until that switch is on, matching Facebook.
+   */
+  instagramPublishEnabled: (businessId: string) => Promise<boolean>;
+  /**
    * The target business's Post to Facebook switch. Off: plan and apply
    * skip new Facebook inserts. Existing rows are not updated or deleted.
    */
@@ -203,6 +210,8 @@ type BlogSocialBackfillDeps = {
 type BlogSocialBackfillResult = BlogSocialPlan & {
   businessId: string;
   facebookGateEnabled: boolean;
+  /** The target business's Post to Instagram switch. */
+  instagramPublishEnabled: boolean;
   /** The target business's Post to Facebook switch. */
   facebookPublishEnabled: boolean;
   imagesGenerated: string[];
@@ -241,6 +250,7 @@ export async function runBlogSocialBackfill(
     );
   }
   const businessId = settings.instagram_business_id;
+  const businessInstagram = await deps.instagramPublishEnabled(businessId);
   const businessFacebook = await deps.facebookPublishEnabled(businessId);
   let posts = await deps.listPosts();
   const imagesGenerated: string[] = [];
@@ -255,11 +265,12 @@ export async function runBlogSocialBackfill(
   }
   const existing = await deps.listSocial(businessId);
   const plan = planBlogSocialBackfill(posts, existing);
-  // Off does not touch rows already stored. It only withholds new Facebook
-  // inserts, the same way a later sweep would leave them scheduled.
-  const inserts = businessFacebook
-    ? plan.inserts
-    : plan.inserts.filter((row) => row.platform !== "facebook");
+  // Off does not touch rows already stored. It only withholds new inserts
+  // for the network whose switch is off, the same way a later sweep would
+  // leave those rows scheduled.
+  const inserts = plan.inserts.filter((row) =>
+    row.platform === "instagram" ? businessInstagram : businessFacebook
+  );
   if (apply) {
     for (const stamp of plan.stamps) {
       await deps.stampSlug(businessId, stamp.socialPostId, stamp.blog_slug);
@@ -275,6 +286,7 @@ export async function runBlogSocialBackfill(
     inserts,
     businessId,
     facebookGateEnabled: settings.facebook_page_publish_enabled,
+    instagramPublishEnabled: businessInstagram,
     facebookPublishEnabled: businessFacebook,
     imagesGenerated,
     wrote

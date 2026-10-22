@@ -184,21 +184,22 @@ export async function deleteSocialPost(
 }
 
 /**
- * Businesses that turned Post to Facebook off, so their scheduled rows can
- * be left out of the Facebook due page. A read error returns null: the
- * caller still refuses each row from the business record, and must not
+ * Businesses that turned one Post-to switch off, so their scheduled rows
+ * can be left out of that network's due page. A read error returns null:
+ * the caller still refuses each row from the business record, and must not
  * treat "could not read the switch" as "every business is off".
  *
  * Capped at 1000, the API row limit. This fleet is far smaller. A full
  * page is returned as-is; the per-row check still blocks a publish.
  */
-async function facebookPublishDisabledBusinessIds(
-  db: SupabaseClient
+async function publishDisabledBusinessIds(
+  db: SupabaseClient,
+  column: "facebook_publish_enabled" | "instagram_publish_enabled"
 ): Promise<string[] | null> {
   const { data, error } = await db
     .from("businesses")
     .select("id")
-    .eq("facebook_publish_enabled", false)
+    .eq(column, false)
     .limit(1000);
   if (error) return null;
   return ((data ?? []) as Array<{ id: string }>).map((row) => row.id);
@@ -212,8 +213,9 @@ async function facebookPublishDisabledBusinessIds(
  * permission check could not be read cannot crowd Instagram out either.
  *
  * `requireFacebookPublishEnabled` is the Facebook page only. It drops rows
- * whose business turned Post to Facebook off, so those scheduled posts stay
- * scheduled and cannot fill this page ahead of a business that still publishes.
+ * whose business turned Post to Facebook off. `requireInstagramPublishEnabled`
+ * does the same for Post to Instagram. Those scheduled posts stay scheduled
+ * and cannot fill this page ahead of a business that still publishes.
  */
 export async function listDueScheduledPosts(
   nowIso: string,
@@ -221,11 +223,17 @@ export async function listDueScheduledPosts(
   options?: {
     platforms: readonly SocialPlatform[];
     requireFacebookPublishEnabled?: boolean;
+    requireInstagramPublishEnabled?: boolean;
   }
 ): Promise<SocialPostRow[]> {
   const db = client ?? (await createSupabaseServiceClient());
-  const requireFacebook = options?.requireFacebookPublishEnabled === true;
-  const disabledIds = requireFacebook ? await facebookPublishDisabledBusinessIds(db) : null;
+  const facebookOff = options?.requireFacebookPublishEnabled === true
+    ? await publishDisabledBusinessIds(db, "facebook_publish_enabled")
+    : null;
+  const instagramOff = options?.requireInstagramPublishEnabled === true
+    ? await publishDisabledBusinessIds(db, "instagram_publish_enabled")
+    : null;
+  const disabled = new Set<string>([...(facebookOff ?? []), ...(instagramOff ?? [])]);
   let query = db
     .from("social_posts")
     .select()
@@ -234,8 +242,8 @@ export async function listDueScheduledPosts(
   if (options) {
     query = query.in("platform", [...options.platforms]);
   }
-  if (disabledIds && disabledIds.length > 0) {
-    query = query.not("business_id", "in", `(${disabledIds.join(",")})`);
+  if (disabled.size > 0) {
+    query = query.not("business_id", "in", `(${[...disabled].join(",")})`);
   }
   const { data, error } = await query.order("publish_at", { ascending: true }).limit(20);
   if (error) throw new Error(`listDueScheduledPosts: ${error.message}`);
