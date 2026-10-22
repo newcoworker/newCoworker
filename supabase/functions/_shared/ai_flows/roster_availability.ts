@@ -18,6 +18,12 @@
  * Ring list and heads-up texts never put someone back, including the
  * account owner. Summary texts do: if the owner is the only recipient, or
  * every other recipient is unavailable, the owner still gets the alert.
+ *
+ * Flow-sent team texts and owner notifications use `flowAlertRecipients`.
+ * That is the summary rule, plus the fallback the call-summary path already
+ * uses: when nobody in the original list can receive the text and an owner
+ * number exists, the owner gets it and is not filtered again. A teammate
+ * who is the only recipient and is on time off does not silence the alert.
  */
 import {
   filterRosterByAvailability,
@@ -55,7 +61,7 @@ type RowResult = { data: unknown; error: { message: string } | null };
 
 const ROSTER_COLUMNS =
   "id, name, phone_e164, weekly_schedule, preferred_windows, " +
-  "routing_enabled, named_routing_enabled, named_broadcast_enabled, team_broadcast_enabled";
+  "routing_enabled, named_routing_enabled, named_broadcast_enabled, team_broadcast_enabled, tags";
 
 /** Coerce a phone or id without a branch the coverage set cannot hit. */
 function text(value: unknown): string {
@@ -150,6 +156,37 @@ export function availableSummaryRecipients(args: {
     return { recipients: [owner], ownerKeptDespiteTimeOff: true };
   }
   return { recipients: [], ownerKeptDespiteTimeOff: false };
+}
+
+/**
+ * Who should receive a flow-sent team text or owner notification.
+ *
+ * Same membership rules as a call summary (`named_routing`: time off and a
+ * weekly schedule drop people, a rotation or team-broadcast opt-out does
+ * not, preferred windows do not reorder). The owner stays when they are the
+ * only person left. When the list comes back empty and an owner number
+ * exists, that number is the recipient and is not checked again.
+ */
+export function flowAlertRecipients(args: {
+  roster: readonly RosterPhoneRow[];
+  offIds: ReadonlySet<string>;
+  clock: LocalClock;
+  ownerE164: string | null;
+  recipients: readonly string[];
+}): { recipients: string[]; ownerKeptDespiteTimeOff: boolean; fellBackToOwner: boolean } {
+  const summary = availableSummaryRecipients(args);
+  if (summary.recipients.length > 0) {
+    return {
+      recipients: summary.recipients,
+      ownerKeptDespiteTimeOff: summary.ownerKeptDespiteTimeOff,
+      fellBackToOwner: false
+    };
+  }
+  const owner = text(args.ownerE164);
+  if (owner) {
+    return { recipients: [owner], ownerKeptDespiteTimeOff: false, fellBackToOwner: true };
+  }
+  return { recipients: [], ownerKeptDespiteTimeOff: false, fellBackToOwner: false };
 }
 
 /**

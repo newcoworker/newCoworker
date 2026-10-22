@@ -168,9 +168,14 @@ import { rotateReachOrder } from "../_shared/ai_flows/reach_rotation.ts";
 import {
   availableHandoffTargets,
   availableSummaryRecipients,
+  flowAlertRecipients,
   handoffTargetAvailable,
   loadRosterAvailability
 } from "../_shared/ai_flows/roster_availability.ts";
+import {
+  isPartnerLeadClaimStep,
+  sendClaimByHandAlert
+} from "../_shared/ai_flows/claim_failure_alert.ts";
 import { flowDealsInLeadPhone, ownershipLeadPhone } from "../_shared/ai_flows/claim_owner_gate.ts";
 import { resolveContactRef, resolveFromMatchesRefValues } from "../_shared/ai_flows/contact_ref.ts";
 import { matchRosterName } from "../_shared/ai_flows/roster_match.ts";
@@ -1359,6 +1364,7 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       // handleRunThrow uses a moment later to decide re-queue vs failRun; keep
       // the two in step.
       const diag = e instanceof StepDiagnosticError ? e.result : undefined;
+      const terminal = (run.error_retry_count ?? 0) >= MAX_ATTEMPTS;
       await recordStep(
         supabase,
         run,
@@ -1367,8 +1373,19 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
         "failed",
         diag,
         e instanceof Error ? e.message : String(e),
-        (run.error_retry_count ?? 0) >= MAX_ATTEMPTS
+        terminal
       );
+      // A thrown claim failure is retried. Page the owner once, on the
+      // attempt that will dead-letter, so a 404 from the portal is not silent
+      // and is not texted four times.
+      if (
+        terminal &&
+        !scope.testMode &&
+        isPartnerLeadClaimStep(step) &&
+        (await alertClaimFailure(supabase, run, scope))
+      ) {
+        if (e instanceof Error) (e as Error & { claimAlertSent?: boolean }).claimAlertSent = true;
+      }
       throw e;
     }
     if (outcome.kind === "fail") {
@@ -1388,7 +1405,20 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
         true,
         level
       );
-      await failRun(supabase, run, outcome.error, scope, approval, routing, level);
+      const skipGenericAlert =
+        !scope.testMode &&
+        isPartnerLeadClaimStep(step) &&
+        (await alertClaimFailure(supabase, run, scope));
+      await failRun(
+        supabase,
+        run,
+        outcome.error,
+        scope,
+        approval,
+        routing,
+        level,
+        skipGenericAlert
+      );
       return;
     }
     if (outcome.kind === "pause") {
@@ -6556,6 +6586,85 @@ async function shareDocumentStep(
  * come back as structured ok:false results and are recorded as honest
  * step skips with an owner-facing note, never run failures.
  */
+/**
+ * Drop flow-alert recipients who are on time off or outside their weekly
+ * schedule. The account owner still receives it when they are the only
+ * person left, and a teammate who was the only recipient falls back to the
+ * owner number. A lookup failure throws so the run retries instead of
+ * texting someone whose time off we could not read.
+ */
+async function filterFlowAlertPhones(
+  supabase: Supabase,
+  businessId: string,
+  phones: readonly string[]
+): Promise<{ recipients: string[]; ownerKeptDespiteTimeOff: boolean; fellBackToOwner: boolean }> {
+  let availability;
+  try {
+    availability = await loadRosterAvailability(supabase, businessId, new Date());
+  } catch (err) {
+    throw new Error(
+      `availability lookup failed (${err instanceof Error ? err.message : String(err)})`
+    );
+  }
+  return flowAlertRecipients({
+    roster: availability.roster,
+    offIds: availability.offIds,
+    clock: availability.clock,
+    ownerE164: availability.ownerE164,
+    recipients: phones
+  });
+}
+
+/** True when the dashboard row landed or a text was accepted. */
+async function alertClaimFailure(
+  supabase: Supabase,
+  run: RunRow,
+  scope: Scope
+): Promise<boolean> {
+  try {
+    const result = await sendClaimByHandAlert(supabase, {
+      businessId: run.business_id,
+      runId: run.id,
+      flowId: run.flow_id,
+      trigger: scope.trigger,
+      vars: scope.vars,
+      sendSms: (to, text) => deliverClaimAlertSms(supabase, run, to, text)
+    });
+    return result === "alerted";
+  } catch (err) {
+    console.error("claim by hand alert", err);
+    return false;
+  }
+}
+
+async function deliverClaimAlertSms(
+  supabase: Supabase,
+  run: RunRow,
+  to: string,
+  text: string
+): Promise<{ ok: boolean }> {
+  const cfg = await messagingConfig(supabase, run.business_id);
+  if (!cfg) return { ok: false };
+  const body = prepareSmsBody(text);
+  const send = await sendOperationalSms(supabase, run.business_id, {
+    apiKey: cfg.apiKey,
+    messagingProfileId: cfg.profile,
+    fromE164: cfg.from,
+    toE164: to,
+    text: body,
+    idempotencyKey: `aiflow-claim-by-hand:${run.id}:${to}`
+  });
+  if (!send.ok) return { ok: false };
+  await logOutboundSms(supabase, run, {
+    to,
+    from: cfg.from || null,
+    body,
+    source: "owner_notify",
+    telnyxMessageId: telnyxMessageIdFromBody(send.body)
+  });
+  return { ok: true };
+}
+
 async function sendWhatsAppStep(
   supabase: Supabase,
   run: RunRow,
@@ -6640,6 +6749,23 @@ async function sendWhatsAppStep(
   const internalAgentSend =
     declaredAgentSend ||
     (await activeRosterMemberByPhone(supabase, run.business_id, toE164)) != null;
+  let redirectedToOwner = false;
+  if (internalAgentSend) {
+    const filtered = await filterFlowAlertPhones(supabase, run.business_id, [toE164]);
+    const next = filtered.recipients[0] ?? "";
+    if (!next) {
+      appendActionTaken(scope, "skipped the teammate WhatsApp message, they are not available");
+      return { kind: "ok", skipped: true, result: { skipped: "unavailable", to: toE164 } };
+    }
+    if (next !== toE164) {
+      appendActionTaken(
+        scope,
+        `redirected the teammate WhatsApp message from ${toE164} to ${next}, the teammate is not available`
+      );
+      toE164 = next;
+      redirectedToOwner = true;
+    }
+  }
   if (
     !internalAgentSend &&
     isSelfPhone(toE164, await businessSelfNumbers(supabase, run.business_id))
@@ -6673,7 +6799,7 @@ async function sendWhatsAppStep(
   const rosterRecipient = declaredTeammate
     ? null
     : await activeRosterMemberByPhone(supabase, run.business_id, toE164);
-  const isTeammate = declaredTeammate || rosterRecipient != null;
+  const isTeammate = declaredTeammate || redirectedToOwner || rosterRecipient != null;
   let res: Response;
   try {
     res = await fetch(`${appUrl}/api/internal/whatsapp-send`, {
@@ -7093,7 +7219,7 @@ async function sendSmsStep(
     ? null
     : await activeRosterMemberByPhone(supabase, run.business_id, toE164);
   const internalAgentSend = declaredAgentSend || rosterRecipient != null;
-  const recipientLabel =
+  let recipientLabel =
     action.toAgentName ??
     dynamicAgentName ??
     action.toRef?.label ??
@@ -7189,6 +7315,28 @@ async function sendSmsStep(
   // own.
   if (action.recipients && action.recipients.length > 0) {
     return await sendGroupSmsStep(supabase, run, index, scope, action);
+  }
+  // Group sends are lead-side and already returned. A teammate text skips
+  // anyone on time off. The owner still gets it when they are the only
+  // recipient, including when they themselves are on time off.
+  if (internalAgentSend) {
+    const filtered = await filterFlowAlertPhones(supabase, run.business_id, [toE164]);
+    const next = filtered.recipients[0] ?? "";
+    if (!next) {
+      appendActionTaken(
+        scope,
+        `skipped the teammate text to ${recipientLabel}, they are not available`
+      );
+      return { kind: "ok", skipped: true, result: { skipped: "unavailable", to: toE164 } };
+    }
+    if (next !== toE164) {
+      appendActionTaken(
+        scope,
+        `redirected the teammate text from ${toE164} to ${next}, the teammate is not available`
+      );
+      toE164 = next;
+      recipientLabel = "the account owner";
+    }
   }
   // Teammate texts are internal and are not gated by a lead's do-not-contact
   // flag. A lead who asked to stop is skipped here; a text they send us is
@@ -8420,7 +8568,17 @@ async function notifyOwnerStep(
     .select("forward_to_e164")
     .eq("business_id", run.business_id)
     .maybeSingle();
-  const forward = (settingsRow as { forward_to_e164?: string | null } | null)?.forward_to_e164 ?? "";
+  const configured = (
+    (settingsRow as { forward_to_e164?: string | null } | null)?.forward_to_e164 ?? ""
+  ).trim();
+  // The forward number is the account owner. Time off still reaches them
+  // when they are the only recipient. Checked before the cooldown stamp so
+  // a lookup failure retries instead of silencing the next attempt.
+  let destination = configured;
+  if (destination) {
+    const filtered = await filterFlowAlertPhones(supabase, run.business_id, [destination]);
+    destination = filtered.recipients[0] ?? "";
+  }
   const cfg = await messagingConfig(supabase, run.business_id);
   // Email-fallback plumbing (owner_notify_fallback.ts): the notify CONTENT
   // still reaches the owner when SMS cannot carry it.
@@ -8436,7 +8594,7 @@ async function notifyOwnerStep(
       stepIndex: index,
       message: action.message,
       reason,
-      phone: forward || null,
+      phone: destination || configured || null,
       detail: detail ?? null,
       notifyUrl: fallbackNotifyUrl,
       bearer: fallbackBearer
@@ -8501,7 +8659,7 @@ async function notifyOwnerStep(
       console.warn("notify_owner: cooldown release threw", e instanceof Error ? e.message : e);
     }
   };
-  if (!forward) {
+  if (!destination) {
     // Previously a SILENT success: no forwarding number meant the owner
     // simply never learned the flow wanted them. The content now goes by
     // email, with a note inviting them to add a number. A failed post
@@ -8527,27 +8685,27 @@ async function notifyOwnerStep(
   // out of), a tenant with no messaging profile AND an unreachable number
   // fell through to a silent `notified: null`, which is precisely the loss
   // the fallback exists to end.
-  if (isInternationalSmsDestination(smsDestinationCountry(forward))) {
+  if (isInternationalSmsDestination(smsDestinationCountry(destination))) {
     // With the platform alpha sender configured (post-registration,
     // TELNYX_INTL_ALPHA_PROFILE_ID set), the notify rides the one-way
     // NEWCOWORKER identity with its no-reply line: an international owner
     // still gets the text, on their actual phone. Any failure (an
     // unregistered destination country, a carrier reject) falls through to
     // the email fallback below, so the owner never gets less than today.
-    const alphaProfile = alphaOwnerAlertProfile(smsDestinationCountry(forward));
+    const alphaProfile = alphaOwnerAlertProfile(smsDestinationCountry(destination));
     const alphaApiKey = cfg?.apiKey ?? Deno.env.get("TELNYX_API_KEY") ?? "";
     if (alphaProfile && alphaApiKey) {
       const alphaText = prepareSmsBody(withAlphaNoReplyLine(`[AiFlow] ${action.message}`));
       const alphaSend = await sendOperationalSms(supabase, run.business_id, {
         apiKey: alphaApiKey,
         messagingProfileId: alphaProfile,
-        toE164: forward,
+        toE164: destination,
         text: alphaText,
         idempotencyKey: `aiflow-notify-alpha:${run.id}:${index}`
       });
       if (alphaSend.ok) {
         await logOutboundSms(supabase, run, {
-          to: forward,
+          to: destination,
           from: null,
           body: alphaText,
           source: "owner_notify",
@@ -8557,7 +8715,7 @@ async function notifyOwnerStep(
           run_id: run.id,
           business_id: run.business_id
         });
-        return { kind: "ok", result: { notified: forward, channel: "alpha_sms" } };
+        return { kind: "ok", result: { notified: destination, channel: "alpha_sms" } };
       }
       await telemetryRecord(supabase, "ai_flow_notify_owner_alpha_sms_failed", {
         run_id: run.id,
@@ -8609,7 +8767,7 @@ async function notifyOwnerStep(
       business_id: run.business_id
     });
     await releaseClaim();
-    return { kind: "ok", result: { notified: null } };
+    return { kind: "ok", result: { notified: null, alert_to: destination } };
   }
   // Owner links are shortened for length but NOT tracked: this is Brian's
   // own tap on his own alert, and counting it would inflate the lead
@@ -8630,7 +8788,7 @@ async function notifyOwnerStep(
       text: action.message,
       source: "owner_notify",
       baseUrl: Deno.env.get("NEXT_PUBLIC_APP_URL"),
-      toE164: forward,
+      toE164: destination,
       flowId: run.flow_id,
       runId: run.id,
       tracked: false
@@ -8641,7 +8799,7 @@ async function notifyOwnerStep(
       apiKey: cfg.apiKey,
       messagingProfileId: cfg.profile,
       fromE164: cfg.from,
-      toE164: forward,
+      toE164: destination,
       text,
       // Step-indexed, like send_sms: a run whose branches fire two
       // notify_owner steps must not have the second one swallowed by Telnyx
@@ -8670,7 +8828,7 @@ async function notifyOwnerStep(
             level: "warn",
             event: "notify_owner_sms_failed_email_fallback",
             message: `notify_owner SMS rejected (${send.status}); content delivered by email`,
-            payload: { run_id: run.id, flow_id: run.flow_id, to: forward, detail }
+            payload: { run_id: run.id, flow_id: run.flow_id, to: destination, detail }
           });
           await telemetryRecord(supabase, "ai_flow_notify_owner_email_fallback", {
             run_id: run.id,
@@ -8687,7 +8845,7 @@ async function notifyOwnerStep(
     }
     sent = true;
     const outboundLogId = await logOutboundSms(supabase, run, {
-      to: forward,
+      to: destination,
       from: cfg.from || null,
       body: text,
       source: "owner_notify",
@@ -8698,7 +8856,7 @@ async function notifyOwnerStep(
       shortened.links.map((l) => l.shortCode),
       outboundLogId
     );
-    return { kind: "ok", result: { notified: forward } };
+    return { kind: "ok", result: { notified: destination } };
   } catch (e) {
     if (!sent) {
       // No text went out: give the cooldown window back so the retry is not
@@ -8830,16 +8988,30 @@ async function notifyLeadOwnerStep(
     ? await screenshotMmsUrl(supabase, run, scope)
     : null;
 
+  // The contact owner, plus whoever claimed the lead when that is a
+  // different phone. Time off drops them unless the account owner is the
+  // only person left. An empty list falls through to the team, then the
+  // owner, so the alert does not succeed while texting nobody.
+  let memberRecipients: BroadcastMember[] | null = null;
   if (member) {
-    await recordTarget("contact_owner");
-    const cfg = await messagingConfig(supabase, run.business_id);
-    // The contact owner, plus whoever claimed the lead when that is a
-    // different phone. The owner who claimed their own referral is included
-    // even when team_broadcast_enabled is false.
-    const recipients = withClaimer(
+    const rosterRecipients = withClaimer(
       [{ id: member.id, name: member.name, phone: member.phone }],
       runClaimer(run, scope)
     );
+    const filtered = await filterFlowAlertPhones(
+      supabase,
+      run.business_id,
+      rosterRecipients.map((recipient) => recipient.phone)
+    );
+    const still = rosterRecipients.filter((recipient) =>
+      filtered.recipients.includes(recipient.phone)
+    );
+    if (still.length > 0) memberRecipients = still;
+  }
+  if (member && memberRecipients) {
+    await recordTarget("contact_owner");
+    const cfg = await messagingConfig(supabase, run.business_id);
+    const recipients = memberRecipients;
     const notified: string[] = [];
     let mediaSent = false;
     if (cfg) {
@@ -8926,14 +9098,14 @@ async function notifyLeadOwnerStep(
     }
     appendActionTaken(
       scope,
-      `forwarded the message to ${member.name || member.phone}, they own this lead`
+      `forwarded the message to ${recipients.map((r) => r.name || r.phone).join(", ")}, they own this lead`
     );
     return {
       kind: "ok",
       result: {
         target: "contact_owner",
         member_id: member.id,
-        notified: member.phone,
+        notified: recipients[0].phone,
         media_sent: mediaSent,
         ...(notified.length > 1 ? { also_notified: notified.slice(1) } : {}),
         matched_by: matchedBy,
@@ -9054,6 +9226,17 @@ async function sendClaimerNotice(
   claimer: BroadcastMember,
   lookedForMedia: boolean
 ): Promise<string | null> {
+  // The owner already has the text. Skip the extra copy when the claimer
+  // is on time off, unless they are the account owner and the only
+  // recipient of this copy. A lookup failure skips the copy too: it must
+  // not fail a step that already delivered.
+  try {
+    const filtered = await filterFlowAlertPhones(supabase, run.business_id, [claimer.phone]);
+    if (!filtered.recipients.includes(claimer.phone)) return null;
+  } catch (err) {
+    console.error("notify_lead_owner claimer availability", err);
+    return null;
+  }
   const cfg = await messagingConfig(supabase, run.business_id);
   if (!cfg) return null;
   const shortened = await shortenSmsBodyUrls(supabase, {
@@ -9149,6 +9332,16 @@ async function alertBroadcastTeam(
     runClaimer(run, scope)
   );
   if (targets.length === 0) return null;
+  const filtered = await filterFlowAlertPhones(
+    supabase,
+    run.business_id,
+    targets.map((target) => target.phone)
+  );
+  const availableTargets = targets.filter((target) => filtered.recipients.includes(target.phone));
+  // Nobody from the original list can take it. Fall through to the owner
+  // path (which still texts the account owner when they are on time off)
+  // instead of sending the fallback from here and then again below.
+  if (availableTargets.length === 0) return null;
 
   const cfg = await messagingConfig(supabase, run.business_id);
   if (!cfg) {
@@ -9157,13 +9350,15 @@ async function alertBroadcastTeam(
       result: {
         target: "team_broadcast",
         note: "messaging not configured; send skipped",
-        would_notify: targets.length
+        would_notify: availableTargets.length,
+        would_notify_phones: availableTargets.map((target) => target.phone),
+        skipped_unavailable: targets.length - availableTargets.length
       }
     };
   }
   const notified: string[] = [];
   let mediaSent = false;
-  for (const t of targets) {
+  for (const t of availableTargets) {
     const phone = t.phone;
     const shortened = await shortenSmsBodyUrls(supabase, {
       businessId: run.business_id,
@@ -9223,7 +9418,7 @@ async function alertBroadcastTeam(
   if (notified.length === 0) return null;
   appendActionTaken(
     scope,
-    `alerted the team (${targets.map((t) => t.name || t.phone).join(", ")}), nobody owns this lead`
+    `alerted the team (${availableTargets.map((t) => t.name || t.phone).join(", ")}), nobody owns this lead`
   );
   return {
     kind: "ok",
@@ -13400,7 +13595,8 @@ async function failRun(
   scope?: Scope,
   approval?: Record<string, unknown>,
   routing?: Record<string, unknown>,
-  logLevel: SystemLogLevel = "error"
+  logLevel: SystemLogLevel = "error",
+  skipGenericAlert = false
 ): Promise<void> {
   // Best-effort terminal write; if it fails, stale-run reclaim recovers the run.
   try {
@@ -13435,7 +13631,9 @@ async function failRun(
   // lead-intake run is a lead that arrived and got silence, tell the owner
   // when they've asked to hear about it. Best-effort; scope (when the caller
   // had one) carries fresher vars than the persisted context.
-  if (logLevel !== "error") return;
+  // A claim-by-hand page already told the owner what to do. The generic
+  // opt-in alert would be a second text about the same dead run.
+  if (logLevel !== "error" || skipGenericAlert) return;
   const ctx = run.context ?? {};
   await sendAiflowFailureAlert(supabase, {
     businessId: run.business_id,
@@ -13461,7 +13659,18 @@ async function handleRunThrow(supabase: Supabase, run: RunRow, e: unknown): Prom
   const message = e instanceof Error ? e.message : String(e);
   const retries = run.error_retry_count ?? 0;
   if (retries >= MAX_ATTEMPTS) {
-    await failRun(supabase, run, `max retries: ${message}`);
+    const claimAlertSent =
+      e instanceof Error && (e as Error & { claimAlertSent?: boolean }).claimAlertSent === true;
+    await failRun(
+      supabase,
+      run,
+      `max retries: ${message}`,
+      undefined,
+      undefined,
+      undefined,
+      "error",
+      claimAlertSent
+    );
     return;
   }
   // Best-effort re-queue; if it fails, stale-run reclaim recovers the run.
