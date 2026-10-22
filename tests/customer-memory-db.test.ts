@@ -445,7 +445,7 @@ describe("listCustomerMemories", () => {
       const orCall = fromCalls[0]?.calls.find((c) => c.name === "or");
       expect(orCall, `case ${JSON.stringify(input)}`).toBeDefined();
       expect(String(orCall?.args[0])).toBe(
-        `display_name.ilike.${pattern},customer_e164.ilike.${pattern}`
+        `display_name.ilike.${pattern},customer_e164.ilike.${pattern},email.ilike.${pattern}`
       );
     }
   });

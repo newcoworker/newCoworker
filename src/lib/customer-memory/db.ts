@@ -370,7 +370,7 @@ export async function linkCustomerEmail(
 
 export type ListCustomerMemoriesOptions = {
   limit?: number;
-  /** Filter by display_name OR customer_e164 substring (case-insensitive). */
+  /** Filter by display_name, phone, or email substring (case-insensitive). */
   search?: string;
 };
 
@@ -406,9 +406,11 @@ export async function listCustomerMemories(
     // A search for "Smith, LLC" or "100%" must stay one literal, not a
     // split filter or a wildcard (PR #74).
     const pattern = quotedIlikePattern(search);
-    // Match either the display name or the raw E.164, owners often
-    // remember "Joe" but not the +1555… number, and vice versa.
-    query = query.or(`display_name.ilike.${pattern},customer_e164.ilike.${pattern}`);
+    // Match the display name, the phone key, or the email. Owners search
+    // by whichever of those they remember.
+    query = query.or(
+      `display_name.ilike.${pattern},customer_e164.ilike.${pattern},email.ilike.${pattern}`
+    );
   }
   const { data, error } = await query;
   if (error) throw new Error(`listCustomerMemories: ${error.message}`);

@@ -85,6 +85,7 @@ export const SECTION_CLIENT_MESSAGES = {
       "dashboard.connectionReauth",
       "dashboard.companion",
       "dashboard.contacts",
+      "dashboard.contactBook",
       "dashboard.deals",
       "dashboard.doNotContact",
       "dashboard.employeeAvailability",

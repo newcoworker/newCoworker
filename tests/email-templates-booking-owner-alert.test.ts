@@ -125,6 +125,19 @@ describe("buildBookingOwnerAlert: unowned", () => {
 });
 
 describe("buildBookingOwnerAlert: who booked it", () => {
+  it("an owner-created booking says the owner booked it", () => {
+    const owned = buildBookingOwnerAlert(
+      input({
+        surface: "dashboard",
+        summary: "Brett Douglas + Acme Plumbing: Discovery Call"
+      })
+    );
+    expect(owned.body).toContain('You booked "Discovery Call" for Brett Douglas');
+    expect(owned.body).not.toContain("Your AI coworker booked");
+    expect(owned.body).not.toContain("on your booking page");
+    expect(owned.body).not.toContain('"Brett Douglas +');
+  });
+
   it("a public-page booking was made by the visitor, not by the AI", () => {
     const page = buildBookingOwnerAlert(input({ surface: "booking_page" }));
     expect(page.body).not.toContain("Your AI coworker booked");

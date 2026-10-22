@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/lib/booking-page/db", () => ({
+  BOOKING_PAGE_SOURCE: "booking_page",
+  DASHBOARD_BOOKING_SOURCE: "dashboard",
   getEnabledBookingPageByToken: vi.fn(),
   getEnabledBookingPageBySlug: vi.fn(),
   getBookingPageForBusiness: vi.fn(),
@@ -106,8 +108,11 @@ import {
   listPublicSlots,
   dailyCapReached,
   listSlotsForBusiness,
+  listLiveBookingMeetingTypes,
+  listDashboardBookingSlots,
   probeCalendarAvailability,
-  submitPublicBooking
+  submitPublicBooking,
+  submitDashboardContactBooking
 } from "@/lib/booking-page/service";
 import {
   getBookingPageForBusiness,
@@ -2217,5 +2222,292 @@ describe("Setmore native page suppression", () => {
     mockPage.mockResolvedValue({ ...PAGE });
     vi.mocked(nativeBookingSuppressed).mockResolvedValue(true);
     expect(await getBookingPageContext(TOKEN)).toEqual({ ok: false, detail: "not_found" });
+  });
+});
+
+describe("dashboard contact booking", () => {
+  const PHONE = "+14805550100";
+  const START = "2026-01-05T16:00:00.000Z";
+  const contact = {
+    businessId: BIZ,
+    customerE164: PHONE,
+    name: "Liz Developer",
+    email: "liz@example.com",
+    meetingTypeId: "mt-discovery",
+    startIso: START
+  };
+
+  beforeEach(() => {
+    mockPageByBusiness.mockResolvedValue({ ...PAGE });
+    mockMeetingTypes.mockResolvedValue([meetingType({ hidden: true })]);
+    mockBook.mockResolvedValue({
+      ok: true,
+      data: {
+        eventId: "evt-1",
+        startLocal: "Monday, January 5, 2026 at 9:00 AM MST",
+        videoJoinUrl: "https://zoom.example/j/1"
+      }
+    });
+  });
+
+  it("books the saved contact through the public write and stamps source dashboard", async () => {
+    const out = await submitDashboardContactBooking({
+      ...contact,
+      name: "  Liz Developer  ",
+      email: "  liz@example.com  ",
+      note: "Bring the estimate",
+      locale: "es"
+    });
+    expect(out.ok).toBe(true);
+    expect(mockBook).toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({
+        attendeeName: "Liz Developer",
+        attendeePhone: PHONE,
+        attendeeEmail: "liz@example.com",
+        notes: expect.stringContaining("Booked from the dashboard.")
+      }),
+      PHONE,
+      { trustProvidedName: true }
+    );
+    const notes = String(mockBook.mock.calls[0][1].notes);
+    expect(notes).not.toContain("Booked via the public booking page.");
+    expect(notes).toContain("Note: Bring the estimate");
+    expect(mockCapture).toHaveBeenCalledWith(BIZ, {
+      e164: PHONE,
+      name: "Liz Developer",
+      email: "liz@example.com",
+      channel: "booking_page",
+      sourceTag: BOOKING_PAGE_SOURCE_TAG
+    });
+    expect(mockStampContact).toHaveBeenCalledWith(
+      BIZ,
+      "phone:+14805550100",
+      START,
+      expect.objectContaining({ bookingSource: "dashboard", meetingTypeId: "mt-discovery" })
+    );
+    expect(mockUnassignedAlert).toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({ surface: "dashboard", attendeePhone: PHONE })
+    );
+    expect(mockConfirmationEmail).toHaveBeenCalledWith(
+      expect.objectContaining({ attendeeEmail: "liz@example.com", locale: "es" })
+    );
+  });
+
+  it("warns when the contact already has an upcoming booking, and books only after confirmation", async () => {
+    mockUpcomingForAttendee.mockResolvedValue([
+      { startIso: "2026-01-06T17:00:00.000Z", eventId: "evt-9" }
+    ] as never);
+    expect(await submitDashboardContactBooking(contact)).toEqual({
+      ok: false,
+      detail: "already_booked",
+      existingStartIso: "2026-01-06T17:00:00.000Z",
+      existingStartLocal: "Monday, January 5, 2026 at 9:00 AM MST"
+    });
+    expect(mockBook).not.toHaveBeenCalled();
+    expect(mockCapture).not.toHaveBeenCalled();
+
+    const out = await submitDashboardContactBooking({ ...contact, allowAdditional: true });
+    expect(out.ok).toBe(true);
+    expect(mockBook).toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({ allowAdditional: true }),
+      PHONE,
+      { trustProvidedName: true }
+    );
+  });
+
+  it("keeps a same-slot retry idempotent and still stamps dashboard", async () => {
+    mockUpcomingForAttendee.mockResolvedValue([{ startIso: START, eventId: "evt-1" }] as never);
+    const out = await submitDashboardContactBooking(contact);
+    expect(out.ok).toBe(true);
+    expect(mockBook).not.toHaveBeenCalled();
+    expect(mockStampContact).toHaveBeenCalledWith(
+      BIZ,
+      expect.any(String),
+      START,
+      expect.objectContaining({ bookingSource: "dashboard" })
+    );
+  });
+
+  it("names the existing time when the calendar core refuses a duplicate", async () => {
+    mockBook.mockResolvedValueOnce({
+      ok: false,
+      detail: "attendee_already_booked",
+      data: { existingStartIso: "2026-01-06T17:00:00.000Z" }
+    });
+    expect(await submitDashboardContactBooking(contact)).toEqual({
+      ok: false,
+      detail: "already_booked",
+      existingStartIso: "2026-01-06T17:00:00.000Z",
+      existingStartLocal: "Monday, January 5, 2026 at 9:00 AM MST"
+    });
+    expect(mockSlotRelease).toHaveBeenCalledWith("claim-1");
+
+    mockBook.mockResolvedValueOnce({ ok: false, detail: "attendee_already_booked" });
+    expect(await submitDashboardContactBooking(contact)).toEqual({
+      ok: false,
+      detail: "already_booked"
+    });
+
+    mockBook.mockResolvedValueOnce({
+      ok: false,
+      detail: "attendee_already_booked",
+      data: {}
+    });
+    expect(await submitDashboardContactBooking(contact)).toEqual({
+      ok: false,
+      detail: "already_booked"
+    });
+  });
+
+  it("still books when the meeting asks a required question the owner did not answer", async () => {
+    mockPage.mockResolvedValue({
+      ...PAGE,
+      intake_questions: [
+        { id: "project", label: "Project?", type: "choice", options: ["A", "B"], required: true }
+      ]
+    });
+    mockPageByBusiness.mockResolvedValue({
+      ...PAGE,
+      intake_questions: [
+        { id: "project", label: "Project?", type: "choice", options: ["A", "B"], required: true }
+      ]
+    });
+    const out = await submitDashboardContactBooking(contact);
+    expect(out.ok).toBe(true);
+    expect(String(mockBook.mock.calls[0][1].notes)).not.toContain("Project?");
+  });
+
+  it("refuses a paid meeting the same way the public page does", async () => {
+    mockMeetingTypes.mockResolvedValue([meetingType({ payment_required: true })]);
+    expect(await submitDashboardContactBooking(contact)).toEqual({
+      ok: false,
+      detail: "payment_required"
+    });
+    expect(mockBook).not.toHaveBeenCalled();
+    expect(mockCapture).not.toHaveBeenCalled();
+  });
+
+  it("in platform mode, a confirmed second booking still runs goals, waitlist, and Zoom", async () => {
+    mockConn.mockResolvedValue(null);
+    mockUpcomingForAttendee.mockResolvedValue([
+      { startIso: "2026-01-06T17:00:00.000Z", eventId: "evt-9" }
+    ] as never);
+    const out = await submitDashboardContactBooking({ ...contact, allowAdditional: true });
+    expect(out.ok).toBe(true);
+    expect(mockRecordPlatform).toHaveBeenCalled();
+    expect(mockZoomDelete).not.toHaveBeenCalled();
+    expect(mockGoal).toHaveBeenCalledWith(BIZ, PHONE, { kind: "appointment_booked" });
+    expect(vi.mocked(resolveWaitlistAfterBooking)).toHaveBeenCalledWith(
+      BIZ,
+      { phones: [PHONE], email: "liz@example.com" },
+      START
+    );
+    expect(mockBook).not.toHaveBeenCalled();
+  });
+
+  it("does not book, and does not create a contact, when the saved identity is incomplete", async () => {
+    const cases: Array<Record<string, unknown>> = [
+      { customerE164: "email:liz@example.com" },
+      { name: null },
+      { name: "   " },
+      { name: "x".repeat(201) },
+      { name: PHONE },
+      { name: "unknown" },
+      { email: null },
+      { email: "not-an-email" },
+      { email: `${"a".repeat(320)}@example.com` }
+    ];
+    for (const patch of cases) {
+      mockPageByBusiness.mockClear();
+      const out = await submitDashboardContactBooking({ ...contact, ...patch });
+      expect(out.ok).toBe(false);
+      if (!out.ok) expect(out.detail).toBe("contact_incomplete");
+      expect(mockCapture).not.toHaveBeenCalled();
+      expect(mockPageByBusiness).not.toHaveBeenCalled();
+    }
+    const phoneCase = await submitDashboardContactBooking({
+      ...contact,
+      customerE164: "email:liz@example.com"
+    });
+    expect(phoneCase).toEqual({ ok: false, detail: "contact_incomplete", missing: "phone" });
+    const nameCase = await submitDashboardContactBooking({ ...contact, name: null });
+    expect(nameCase).toEqual({ ok: false, detail: "contact_incomplete", missing: "name" });
+    const emailCase = await submitDashboardContactBooking({ ...contact, email: "not-an-email" });
+    expect(emailCase).toEqual({ ok: false, detail: "contact_incomplete", missing: "email" });
+  });
+
+  it("refuses a missing page, a disabled page, a provider-owned calendar, and a dead meeting", async () => {
+    mockPageByBusiness.mockResolvedValueOnce(null);
+    expect(await submitDashboardContactBooking(contact)).toEqual({ ok: false, detail: "not_found" });
+
+    mockPageByBusiness.mockResolvedValueOnce({ ...PAGE, enabled: false });
+    expect(await submitDashboardContactBooking(contact)).toEqual({ ok: false, detail: "not_found" });
+
+    mockPageByBusiness.mockResolvedValue({ ...PAGE });
+    mockConn.mockResolvedValueOnce({ provider: "vagaro" } as never);
+    expect(await submitDashboardContactBooking(contact)).toEqual({
+      ok: false,
+      detail: "calendar_not_connected"
+    });
+
+    mockMeetingTypes.mockResolvedValue([meetingType({ enabled: false })]);
+    expect(await submitDashboardContactBooking(contact)).toEqual({ ok: false, detail: "not_found" });
+    expect(mockCapture).not.toHaveBeenCalled();
+  });
+
+  it("lists enabled meetings, including hidden ones, and slots at the meeting's duration", async () => {
+    mockMeetingTypes.mockResolvedValue([
+      meetingType({ id: "live-hidden", hidden: true, name: "Hidden live", slug: "hidden-live" }),
+      meetingType({ id: "off", enabled: false, name: "Off", slug: "off-type" })
+    ]);
+    expect(await listLiveBookingMeetingTypes(BIZ)).toEqual({
+      ok: true,
+      meetingTypes: [
+        {
+          id: "live-hidden",
+          name: "Hidden live",
+          durationMinutes: 60,
+          description: null
+        }
+      ]
+    });
+
+    mockPageByBusiness.mockResolvedValueOnce(null);
+    expect(await listLiveBookingMeetingTypes(BIZ)).toEqual({ ok: false, detail: "not_found" });
+    mockPageByBusiness.mockResolvedValueOnce({ ...PAGE, enabled: false });
+    expect(await listLiveBookingMeetingTypes(BIZ)).toEqual({ ok: false, detail: "not_found" });
+    mockPageByBusiness.mockResolvedValue({ ...PAGE });
+    mockConn.mockResolvedValueOnce({ provider: "calendly" } as never);
+    expect(await listLiveBookingMeetingTypes(BIZ)).toEqual({
+      ok: false,
+      detail: "calendar_not_connected"
+    });
+
+    mockMeetingTypes.mockResolvedValue([
+      meetingType({ id: "live-hidden", hidden: true, slug: "hidden-live" })
+    ]);
+    const slots = await listDashboardBookingSlots(BIZ, "live-hidden");
+    expect(slots.ok).toBe(true);
+    if (slots.ok) {
+      expect(slots.durationMinutes).toBe(60);
+      expect(slots.slots.some((s) => s.startIso === START)).toBe(true);
+    }
+    mockPageByBusiness.mockResolvedValueOnce(null);
+    expect(await listDashboardBookingSlots(BIZ, "live-hidden")).toEqual({
+      ok: false,
+      detail: "not_found"
+    });
+    expect(await listDashboardBookingSlots(BIZ, "missing")).toEqual({
+      ok: false,
+      detail: "not_found"
+    });
+    mockMeetingTypes.mockResolvedValue([meetingType({ enabled: false })]);
+    expect(await listDashboardBookingSlots(BIZ, "mt-discovery")).toEqual({
+      ok: false,
+      detail: "not_found"
+    });
   });
 });

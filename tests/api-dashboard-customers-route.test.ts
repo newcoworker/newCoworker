@@ -148,6 +148,7 @@ describe("GET /api/dashboard/customers (list)", () => {
         business_id: BIZ,
         customer_e164: CUSTOMER,
         display_name: "Joe",
+        email: "joe@example.com",
         summary_md: "secret summary",
         pinned_md: "secret pinned",
         interaction_count: 0,
@@ -166,6 +167,7 @@ describe("GET /api/dashboard/customers (list)", () => {
     const item = body.data.customers[0];
     expect(item.customerE164).toBe(CUSTOMER);
     expect(item.displayName).toBe("Joe");
+    expect(item.email).toBe("joe@example.com");
     expect(item.lastChannel).toBe("voice");
     expect(item.totalInteractionCount).toBe(4);
     expect(item.hasPinnedNotes).toBe(true);

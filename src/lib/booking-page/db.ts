@@ -654,6 +654,13 @@ export async function deleteManagedBooking(
 export const BOOKING_PAGE_SOURCE = "booking_page";
 
 /**
+ * Owner-created from the contact page. Same reminder, confirmation, and
+ * calendar behavior as a page booking, and a different value so analytics
+ * can tell the two apart.
+ */
+export const DASHBOARD_BOOKING_SOURCE = "dashboard";
+
+/**
  * Record who the booking is for, and that it came from the public page.
  *
  * Two jobs, one write, because reminders need both: the ledger's
@@ -679,6 +686,11 @@ export async function stampAttendeeContact(
     intakeAnswers?: Record<string, string | string[]> | null;
     /** Which meeting type was booked; null on the typeless page flow. */
     meetingTypeId?: string | null;
+    /**
+     * Ledger provenance. Omitted means the public page. The dashboard
+     * contact action passes `dashboard`.
+     */
+    bookingSource?: string | null;
   },
   client?: SupabaseClient
 ): Promise<boolean> {
@@ -688,7 +700,7 @@ export async function stampAttendeeContact(
   const { data, error } = await db
     .from("calendar_booking_dedupe")
     .update({
-      booking_source: BOOKING_PAGE_SOURCE,
+      booking_source: contact.bookingSource ?? BOOKING_PAGE_SOURCE,
       ...(contact.assigneeMemberId === undefined
         ? {}
         : { assignee_member_id: contact.assigneeMemberId }),
