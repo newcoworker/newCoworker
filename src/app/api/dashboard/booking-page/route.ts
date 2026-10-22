@@ -27,6 +27,7 @@ import {
   rotateBookingPageToken,
   upsertBookingPage
 } from "@/lib/booking-page/db";
+import { resolveUpcomingBookingGuests } from "@/lib/booking-page/upcoming-guests";
 import { ensureDefaultMeetingType } from "@/lib/booking-page/meeting-types";
 import { logger } from "@/lib/logger";
 import { resolveCalendarConnection } from "@/lib/voice-tools/connections";
@@ -63,6 +64,17 @@ const patchSchema = z.object({
 
 const actionSchema = z.object({ action: z.literal("rotate") });
 
+/** Guest name plus contact link, for both the first page and a cursor page. */
+async function upcomingPayload(
+  businessId: string,
+  page: Awaited<ReturnType<typeof listUpcomingBookingsPage>>
+) {
+  return {
+    upcoming: await resolveUpcomingBookingGuests(businessId, page.rows),
+    nextCursor: page.nextCursor
+  };
+}
+
 async function authedBusinessId(request: Request): Promise<string> {
   const user = await getAuthUser();
   if (!user) throw Object.assign(new Error("Authentication required"), { status: 401 });
@@ -82,10 +94,7 @@ export async function GET(request: Request) {
     const cursor = new URL(request.url).searchParams.get("cursor");
     if (cursor) {
       const upcomingPage = await listUpcomingBookingsPage(businessId, { cursor });
-      return successResponse({
-        upcoming: upcomingPage.rows,
-        nextCursor: upcomingPage.nextCursor
-      });
+      return successResponse(await upcomingPayload(businessId, upcomingPage));
     }
 
     const [existingPage, conn, upcomingPage, recentPage, availability] = await Promise.all([
@@ -98,7 +107,7 @@ export async function GET(request: Request) {
       // the owner, while the public page keeps failing safe for visitors.
       probeCalendarAvailability(businessId)
     ]);
-    const upcoming = upcomingPage.rows;
+    const { upcoming, nextCursor } = await upcomingPayload(businessId, upcomingPage);
 
     // Auto-provision on first view: the link should already exist when the
     // owner lands on Bookings, not sit behind a create button. Enabled from
@@ -160,7 +169,7 @@ export async function GET(request: Request) {
       calendarProvider: provider,
       availability,
       upcoming,
-      nextCursor: upcomingPage.nextCursor,
+      nextCursor,
       recent: recentPage.rows,
       roster,
       implicitOwner
