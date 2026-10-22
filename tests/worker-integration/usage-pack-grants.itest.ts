@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { randomUUID } from "node:crypto";
-import { seedBusiness, serviceDb } from "./harness";
+import { seedBusiness, serviceDb, withTransientRetry } from "./harness";
 
 /**
  * Usage-pack grants against the REAL stack: every migration, the real
@@ -107,11 +107,12 @@ async function grantChat(
 }
 
 async function voiceBonusAvailable(db: SupabaseClient, businessId: string): Promise<number> {
-  const { data, error } = await db
-    .from("voice_bonus_grants")
-    .select("seconds_remaining, expires_at, voided_at")
-    .eq("business_id", businessId);
-  if (error) throw new Error(`voiceBonusAvailable: ${error.message}`);
+  const { data } = await withTransientRetry("voiceBonusAvailable", () =>
+    db
+      .from("voice_bonus_grants")
+      .select("seconds_remaining, expires_at, voided_at")
+      .eq("business_id", businessId)
+  );
   const now = Date.now();
   return (data as Array<{ seconds_remaining: number; expires_at: string; voided_at: string | null }>)
     .filter((g) => g.voided_at === null && Date.parse(g.expires_at) > now)
@@ -119,14 +120,16 @@ async function voiceBonusAvailable(db: SupabaseClient, businessId: string): Prom
 }
 
 async function smsBonusRemaining(db: SupabaseClient, businessId: string): Promise<number> {
-  const { data, error } = await db.rpc("sms_bonus_texts_remaining", { p_business_id: businessId });
-  if (error) throw new Error(`smsBonusRemaining: ${error.message}`);
+  const { data } = await withTransientRetry("smsBonusRemaining", () =>
+    db.rpc("sms_bonus_texts_remaining", { p_business_id: businessId })
+  );
   return Number(data);
 }
 
 async function chatCreditMicros(db: SupabaseClient, businessId: string): Promise<number> {
-  const { data, error } = await db.rpc("chat_active_credit_micros", { p_business_id: businessId });
-  if (error) throw new Error(`chatCreditMicros: ${error.message}`);
+  const { data } = await withTransientRetry("chatCreditMicros", () =>
+    db.rpc("chat_active_credit_micros", { p_business_id: businessId })
+  );
   return Number(data);
 }
 
@@ -135,11 +138,9 @@ async function countGrants(
   table: string,
   businessId: string
 ): Promise<number> {
-  const { count, error } = await db
-    .from(table)
-    .select("id", { count: "exact", head: true })
-    .eq("business_id", businessId);
-  if (error) throw new Error(`countGrants(${table}): ${error.message}`);
+  const { count } = await withTransientRetry(`countGrants(${table})`, () =>
+    db.from(table).select("id", { count: "exact", head: true }).eq("business_id", businessId)
+  );
   return count ?? 0;
 }
 
