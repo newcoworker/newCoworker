@@ -161,7 +161,8 @@ export async function deliverWarmCallSummary(args: {
       storedOwnerFirst: session.owner_first,
       fallbackBusinessName: session.business_name,
       summary: args.summary,
-      apiKey: process.env.GOOGLE_API_KEY ?? process.env.GEMINI_API_KEY ?? "",
+      // Telnyx credential only. The Gemini key stays inside rewrite.
+      apiKey: process.env.TELNYX_API_KEY ?? "",
       rewrite: async (prompt) => {
         const apiKey = process.env.GOOGLE_API_KEY ?? process.env.GEMINI_API_KEY ?? "";
         if (!apiKey) throw new Error("no_api_key");

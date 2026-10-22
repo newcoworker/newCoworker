@@ -517,13 +517,16 @@ describe("deliverWarmCallSummary", () => {
 
   it("rewrites a pending voicemail summary into the lead text", async () => {
     const prevGoogle = process.env.GOOGLE_API_KEY;
+    const prevTelnyx = process.env.TELNYX_API_KEY;
     const prevModel = process.env.GEMINI_CALL_SUMMARY_MODEL;
     delete process.env.GEMINI_API_KEY;
     process.env.GOOGLE_API_KEY = "key-1";
+    process.env.TELNYX_API_KEY = "telnyx-key";
     delete process.env.GEMINI_CALL_SUMMARY_MODEL;
     const generate = vi.fn().mockResolvedValue({ text: "Hi Ada, it is Brian.", usage: { promptTokens: 3 } });
     const meter = vi.fn().mockResolvedValue(undefined);
     vi.mocked(sendWarmCallLeadFollowUp).mockImplementation(async (_db, opts) => {
+      expect(opts.apiKey).toBe("telnyx-key");
       const text = await opts.rewrite?.("prompt body");
       expect(text).toBe("Hi Ada, it is Brian.");
       return { status: "sent" };
@@ -550,6 +553,8 @@ describe("deliverWarmCallSummary", () => {
     expect(send).toHaveBeenCalledOnce();
     if (prevGoogle === undefined) delete process.env.GOOGLE_API_KEY;
     else process.env.GOOGLE_API_KEY = prevGoogle;
+    if (prevTelnyx === undefined) delete process.env.TELNYX_API_KEY;
+    else process.env.TELNYX_API_KEY = prevTelnyx;
     if (prevModel === undefined) delete process.env.GEMINI_CALL_SUMMARY_MODEL;
     else process.env.GEMINI_CALL_SUMMARY_MODEL = prevModel;
   });
@@ -667,10 +672,13 @@ describe("deliverWarmCallSummary", () => {
   });
 
   it("refuses to rewrite when no model key is configured", async () => {
+    const prevTelnyx = process.env.TELNYX_API_KEY;
     delete process.env.GOOGLE_API_KEY;
     delete process.env.GEMINI_API_KEY;
+    delete process.env.TELNYX_API_KEY;
     const generate = vi.fn();
     vi.mocked(sendWarmCallLeadFollowUp).mockImplementation(async (_db, opts) => {
+      expect(opts.apiKey).toBe("");
       await opts.rewrite?.("prompt");
       return { status: "sent" };
     });
@@ -691,5 +699,7 @@ describe("deliverWarmCallSummary", () => {
       "warm call summary: lead follow-up failed",
       expect.objectContaining({ error: "no_api_key" })
     );
+    if (prevTelnyx === undefined) delete process.env.TELNYX_API_KEY;
+    else process.env.TELNYX_API_KEY = prevTelnyx;
   });
 });
