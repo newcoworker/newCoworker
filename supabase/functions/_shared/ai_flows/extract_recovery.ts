@@ -357,8 +357,8 @@ function applyRawLeadFallback(
 /**
  * One extra model call when the first answer is all-missing and the text
  * this step is reading has a labeled name, phone, or email. If that retry
- * is still empty, copy those raw fields. `filled` names only the fields the
- * raw map actually set.
+ * is still empty, or it throws, copy those raw fields. `filled` names only
+ * the fields the raw map actually set.
  */
 export async function recoverEmptyExtraction(
   fields: { name: string }[],
@@ -380,7 +380,13 @@ export async function recoverEmptyExtraction(
     extractionAllMissing(fields, values)
   ) {
     retriesUsed += 1;
-    values = await retry();
+    try {
+      values = await retry();
+    } catch {
+      // The one retry is optional. A 503, a spend cap, or a dropped connection
+      // must not skip the raw map: the first answer is already empty.
+      break;
+    }
   }
   if (extractionAllMissing(fields, values) && leadInSource) {
     return applyRawLeadFallback(fields, values, ctx.trigger ?? {}, ctx.sourceText);

@@ -82,6 +82,22 @@ describe("recoverEmptyExtraction", () => {
     ]);
   });
 
+  it("maps the raw lead when the retry throws", async () => {
+    const retry = vi.fn(async () => {
+      throw new Error("gemini 503");
+    });
+    const result = await recoverEmptyExtraction(
+      FIELDS,
+      blank(),
+      { modelRan: true, trigger: leadTrigger(), sourceText: LEAD_WINDOW },
+      retry
+    );
+    expect(retry).toHaveBeenCalledTimes(1);
+    expect(result.values.lead_name).toBe("Ada Lovelace");
+    expect(result.values.lead_email).toBe("ada@example.com");
+    expect(result.filled).toContain("lead_name");
+  });
+
   it("keeps a successful retry and does not overwrite it with the raw map", async () => {
     const recovered = blank();
     recovered.lead_name = "Grace Hopper";
