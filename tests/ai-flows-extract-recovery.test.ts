@@ -170,7 +170,7 @@ describe("recoverEmptyExtraction", () => {
     expect(result.values.lead_phone).toBe("+14155550100");
   });
 
-  it("does not retry when the source text is blank, but still maps trigger lines", async () => {
+  it("does not retry or map when the source text is blank, even if the trigger window has the lead", async () => {
     const retry = vi.fn(async () => blank());
     const result = await recoverEmptyExtraction(
       FIELDS,
@@ -179,7 +179,8 @@ describe("recoverEmptyExtraction", () => {
       retry
     );
     expect(retry).not.toHaveBeenCalled();
-    expect(result.values.lead_email).toBe("ada@example.com");
+    expect(result.filled).toEqual([]);
+    expect(result.values.lead_email).toBe("");
   });
 
   it("does nothing when the trigger has no lead data", async () => {
@@ -196,16 +197,16 @@ describe("recoverEmptyExtraction", () => {
     expect(result.values.lead_name).toBe("");
   });
 
-  it("retries a long unlabeled window once, then leaves fields empty when nothing is labeled", async () => {
+  it("does not retry a long unlabeled window", async () => {
     const retry = vi.fn(async () => blank());
     const prose = "a".repeat(40);
     const result = await recoverEmptyExtraction(
       [{ name: "lead_name" }],
       { lead_name: "" },
-      { modelRan: true, trigger: { windowText: prose }, sourceText: prose },
+      { modelRan: true, trigger: { windowText: prose, scheduled_for: "Tuesday" }, sourceText: prose },
       retry
     );
-    expect(retry).toHaveBeenCalledTimes(1);
+    expect(retry).not.toHaveBeenCalled();
     expect(result.filled).toEqual([]);
     expect(result.values.lead_name).toBe("");
   });
@@ -232,15 +233,11 @@ describe("recoverEmptyExtraction", () => {
     expect(fromOnly.values.lead_name).toBe("");
   });
 
-  it("treats a short window with a phone run or an email as lead data", async () => {
+  it("maps a labeled phone or email in the text being read, and ignores a bare number or address", async () => {
     const phone = await recoverEmptyExtraction(
       [{ name: "lead_phone" }],
       { lead_phone: "" },
-      {
-        modelRan: false,
-        trigger: { windowText: "phone: 4155550100" },
-        sourceText: ""
-      },
+      { modelRan: false, trigger: {}, sourceText: "phone: 4155550100" },
       async () => ({ lead_phone: "" })
     );
     expect(phone.values.lead_phone).toBe("4155550100");
@@ -248,17 +245,38 @@ describe("recoverEmptyExtraction", () => {
     const email = await recoverEmptyExtraction(
       [{ name: "lead_email" }],
       { lead_email: "" },
-      {
-        modelRan: false,
-        trigger: { windowText: "email: ada@example.com" },
-        sourceText: ""
-      },
+      { modelRan: false, trigger: {}, sourceText: "email: ada@example.com" },
       async () => ({ lead_email: "" })
     );
     expect(email.values.lead_email).toBe("ada@example.com");
+
+    const retry = vi.fn(async () => ({ lead_phone: "", lead_email: "" }));
+    const prosePhone = await recoverEmptyExtraction(
+      [{ name: "lead_phone" }],
+      { lead_phone: "" },
+      {
+        modelRan: true,
+        trigger: { scheduled_for: "Tuesday", windowText: "Call 4155550100" },
+        sourceText: "Call 4155550100"
+      },
+      retry
+    );
+    const proseEmail = await recoverEmptyExtraction(
+      [{ name: "lead_email" }],
+      { lead_email: "" },
+      {
+        modelRan: true,
+        trigger: { windowText: "see ada@example.com" },
+        sourceText: "see ada@example.com"
+      },
+      retry
+    );
+    expect(retry).not.toHaveBeenCalled();
+    expect(prosePhone.filled).toEqual([]);
+    expect(proseEmail.filled).toEqual([]);
   });
 
-  it("ignores a null or undefined trigger", async () => {
+  it("maps the source text even when the trigger is null or undefined", async () => {
     const retry = vi.fn(async () => blank());
     for (const trigger of [null, undefined]) {
       const result = await recoverEmptyExtraction(
@@ -267,9 +285,10 @@ describe("recoverEmptyExtraction", () => {
         { modelRan: true, trigger, sourceText: LEAD_WINDOW },
         retry
       );
-      expect(result.filled).toEqual([]);
+      expect(result.values.lead_name).toBe("Ada Lovelace");
+      expect(result.values.lead_email).toBe("ada@example.com");
     }
-    expect(retry).not.toHaveBeenCalled();
+    expect(retry).toHaveBeenCalledTimes(2);
   });
 
   it("does not recover when the step declared no fields", async () => {
@@ -318,8 +337,8 @@ describe("recoverEmptyExtraction", () => {
       { lead_name: "" },
       {
         modelRan: false,
-        trigger: { windowText: "first_name: Ada\r\nlast_name: Lovelace" },
-        sourceText: ""
+        trigger: {},
+        sourceText: "first_name: Ada\r\nlast_name: Lovelace"
       },
       async () => ({ lead_name: "" })
     );
@@ -328,7 +347,7 @@ describe("recoverEmptyExtraction", () => {
     const firstOnly = await recoverEmptyExtraction(
       [{ name: "lead_name" }],
       { lead_name: "" },
-      { modelRan: false, trigger: { first_name: "Ada" }, sourceText: "" },
+      { modelRan: false, trigger: {}, sourceText: "first_name: Ada" },
       async () => ({ lead_name: "" })
     );
     expect(firstOnly.values.lead_name).toBe("Ada");
@@ -336,10 +355,23 @@ describe("recoverEmptyExtraction", () => {
     const lastOnly = await recoverEmptyExtraction(
       [{ name: "lead_name" }],
       { lead_name: "" },
-      { modelRan: false, trigger: { last_name: "Lovelace" }, sourceText: "" },
+      { modelRan: false, trigger: {}, sourceText: "last_name: Lovelace" },
       async () => ({ lead_name: "" })
     );
     expect(lastOnly.values.lead_name).toBe("Lovelace");
+
+    const scalarOnly = await recoverEmptyExtraction(
+      [{ name: "lead_name" }],
+      { lead_name: "" },
+      {
+        modelRan: false,
+        trigger: { first_name: "Ada", scheduled_for: "Tuesday", contact_name: "Jane" },
+        sourceText: "the calendar page was blank"
+      },
+      async () => ({ lead_name: "" })
+    );
+    expect(scalarOnly.filled).toEqual([]);
+    expect(scalarOnly.values.lead_name).toBe("");
   });
 
   it("skips a placeholder full name and uses the real first name", async () => {
@@ -349,7 +381,7 @@ describe("recoverEmptyExtraction", () => {
       {
         modelRan: false,
         trigger: { full_name: "there", first_name: "Ada" },
-        sourceText: ""
+        sourceText: "email: ada@example.com"
       },
       async () => ({ lead_name: "" })
     );
@@ -362,12 +394,8 @@ describe("recoverEmptyExtraction", () => {
       { lead_phone: "", lead_name: "" },
       {
         modelRan: false,
-        trigger: {
-          from: "+14155550199",
-          channel: "sms",
-          windowText: "from: +14155550198\nfull_name: Ada Lovelace"
-        },
-        sourceText: ""
+        trigger: { from: "+14155550199", channel: "sms" },
+        sourceText: "from: +14155550198\nfull_name: Ada Lovelace"
       },
       async () => ({ lead_phone: "", lead_name: "" })
     );
@@ -382,8 +410,8 @@ describe("recoverEmptyExtraction", () => {
       { lead_email: "", lead_phone: "" },
       {
         modelRan: false,
-        trigger: { email: "not-an-email", phone: "none" },
-        sourceText: ""
+        trigger: {},
+        sourceText: "email: not-an-email\nphone: none"
       },
       async () => ({ lead_email: "", lead_phone: "" })
     );
@@ -398,10 +426,8 @@ describe("recoverEmptyExtraction", () => {
       { lead_phone: "", lead_email: "", lead_name: "" },
       {
         modelRan: false,
-        trigger: {
-          windowText: "mobile_phone: +14155550100\nemail_address: ada@example.com\nfull name: Ada Lovelace"
-        },
-        sourceText: ""
+        trigger: {},
+        sourceText: "mobile_phone: +14155550100\nemail_address: ada@example.com\nfull name: Ada Lovelace"
       },
       async () => ({ lead_phone: "", lead_email: "", lead_name: "" })
     );
@@ -416,8 +442,8 @@ describe("recoverEmptyExtraction", () => {
       { lead_notes: "", lead_name: "" },
       {
         modelRan: false,
-        trigger: { windowText: "notes: Already written\ncompany: Acme\nfull_name: Ada Lovelace" },
-        sourceText: ""
+        trigger: {},
+        sourceText: "notes: Already written\ncompany: Acme\nfull_name: Ada Lovelace"
       },
       async () => ({ lead_notes: "", lead_name: "" })
     );
@@ -427,62 +453,92 @@ describe("recoverEmptyExtraction", () => {
 
   it("uses leftover lines when the notes value is a sentinel", async () => {
     const result = await recoverEmptyExtraction(
-      [{ name: "lead_notes" }],
-      { lead_notes: "" },
+      [{ name: "lead_notes" }, { name: "lead_email" }],
+      { lead_notes: "", lead_email: "" },
       {
         modelRan: false,
-        trigger: { windowText: "See the lead below\nnotes: none\ncompany: Acme" },
-        sourceText: ""
+        trigger: {},
+        sourceText: "See the lead below\nemail: ada@example.com\nnotes: none\ncompany: Acme"
       },
-      async () => ({ lead_notes: "" })
+      async () => ({ lead_notes: "", lead_email: "" })
     );
+    expect(result.values.lead_email).toBe("ada@example.com");
     expect(result.values.lead_notes).toBe("company: Acme");
   });
 
   it("caps a long notes blob and leaves a 500-character blob whole", async () => {
+    const exactBlob = `x${"y".repeat(490)}`;
     const exact = await recoverEmptyExtraction(
-      [{ name: "lead_notes" }],
-      { lead_notes: "" },
+      [{ name: "lead_notes" }, { name: "lead_email" }],
+      { lead_notes: "", lead_email: "" },
       {
         modelRan: false,
-        trigger: { company: `x${"y".repeat(490)}` },
-        sourceText: ""
+        trigger: {},
+        sourceText: `email: ada@example.com\ncompany: ${exactBlob}`
       },
-      async () => ({ lead_notes: "" })
+      async () => ({ lead_notes: "", lead_email: "" })
     );
+    expect(exact.values.lead_notes).toBe(`company: ${exactBlob}`);
     expect(exact.values.lead_notes).toHaveLength(500);
     expect(exact.values.lead_notes.endsWith(" (truncated)")).toBe(false);
 
     const over = await recoverEmptyExtraction(
-      [{ name: "lead_notes" }],
-      { lead_notes: "" },
+      [{ name: "lead_notes" }, { name: "lead_email" }],
+      { lead_notes: "", lead_email: "" },
       {
         modelRan: false,
-        trigger: { company: "z".repeat(600) },
-        sourceText: ""
+        trigger: {},
+        sourceText: `email: ada@example.com\ncompany: ${"z".repeat(600)}`
       },
-      async () => ({ lead_notes: "" })
+      async () => ({ lead_notes: "", lead_email: "" })
     );
     expect(over.values.lead_notes.endsWith(" (truncated)")).toBe(true);
     expect(over.values.lead_notes).toHaveLength(500 + " (truncated)".length);
+    expect(over.values.lead_notes).not.toContain("ada@example.com");
   });
 
-  it("counts numbers and false booleans as lead data, and copies them onto matching fields", async () => {
-    const spend = await recoverEmptyExtraction(
-      [{ name: "monthly_ad_spend" }],
-      { monthly_ad_spend: "" },
-      { modelRan: false, trigger: { monthly_ad_spend: 1500 }, sourceText: "" },
-      async () => ({ monthly_ad_spend: "" })
+  it("does not treat a schedule, an age, or a false flag as the lead", async () => {
+    const retry = vi.fn(async () => ({
+      lead_name: "",
+      monthly_ad_spend: "",
+      bad_fit: ""
+    }));
+    const result = await recoverEmptyExtraction(
+      [{ name: "lead_name" }, { name: "monthly_ad_spend" }, { name: "bad_fit" }],
+      { lead_name: "", monthly_ad_spend: "", bad_fit: "" },
+      {
+        modelRan: true,
+        trigger: {
+          scheduled_for: "Tuesday",
+          age: 40,
+          bad_fit: false,
+          monthly_ad_spend: 1500,
+          contact_name: "Jane"
+        },
+        sourceText: "the calendar page was blank"
+      },
+      retry
     );
-    expect(spend.values.monthly_ad_spend).toBe("1500");
+    expect(retry).not.toHaveBeenCalled();
+    expect(result.filled).toEqual([]);
+    expect(result.values.bad_fit).toBe("");
+    expect(result.values.monthly_ad_spend).toBe("");
+  });
 
-    const flag = await recoverEmptyExtraction(
-      [{ name: "bad_fit" }],
-      { bad_fit: "" },
-      { modelRan: false, trigger: { bad_fit: false }, sourceText: "" },
-      async () => ({ bad_fit: "" })
+  it("copies a numeric phone scalar when the text being read is a labeled lead", async () => {
+    const result = await recoverEmptyExtraction(
+      [{ name: "lead_phone" }, { name: "lead_email" }],
+      { lead_phone: "", lead_email: "" },
+      {
+        modelRan: false,
+        trigger: { phone: 4155550100, scheduled_for: "Tuesday" },
+        sourceText: "email: ada@example.com"
+      },
+      async () => ({ lead_phone: "", lead_email: "" })
     );
-    expect(flag.values.bad_fit).toBe("false");
+    expect(result.values.lead_phone).toBe("4155550100");
+    expect(result.values.lead_email).toBe("ada@example.com");
+    expect(result.filled).toEqual(["lead_phone", "lead_email"]);
   });
 
   it("ignores empty strings, objects, arrays, bookkeeping, and hidden keys", async () => {
@@ -505,17 +561,20 @@ describe("recoverEmptyExtraction", () => {
           image: "pic",
           message_id: "m",
           thread_id: "t",
-          __secret: "nope"
+          __secret: "nope",
+          scheduled_for: "Tuesday",
+          age: 40
         },
         sourceText: "full_name: Ada Lovelace"
       },
       retry
     );
-    // sourceText is non-empty, but the trigger itself has no lead data, so
-    // there is no retry and no map. The sender number must not become a name.
-    expect(retry).not.toHaveBeenCalled();
-    expect(result.filled).toEqual([]);
-    expect(result.values.lead_name).toBe("");
+    // The text being read is a labeled name, so the retry runs and the name
+    // is copied from that line. The sender, the schedule, and the hidden key
+    // are not the name.
+    expect(retry).toHaveBeenCalledTimes(1);
+    expect(result.filled).toEqual(["lead_name"]);
+    expect(result.values.lead_name).toBe("Ada Lovelace");
   });
 
   it("covers prefixed field kinds and keys that normalize away", async () => {
@@ -542,23 +601,22 @@ describe("recoverEmptyExtraction", () => {
         trigger: {
           "@@@": "noise",
           name: "Ada Lovelace",
-          customer_name: "Someone",
-          windowText: [
-            "From: +14155550000",
-            "note: hello",
-            "extra_notes: more",
-            "seller_email: Ada@Example.com",
-            "lead_email: ada@example.com",
-            "mobile: +14155550101",
-            "cell: +14155550102",
-            "seller_phone: +14155550103",
-            "lead_mobile: +14155550104",
-            "lead_cell: +14155550105",
-            "full_name: Grace Hopper",
-            "seller_full_name: Alan Turing"
-          ].join("\n")
+          customer_name: "Someone"
         },
-        sourceText: ""
+        sourceText: [
+          "From: +14155550000",
+          "note: hello",
+          "extra_notes: more",
+          "seller_email: Ada@Example.com",
+          "lead_email: ada@example.com",
+          "mobile: +14155550101",
+          "cell: +14155550102",
+          "seller_phone: +14155550103",
+          "lead_mobile: +14155550104",
+          "lead_cell: +14155550105",
+          "full_name: Grace Hopper",
+          "seller_full_name: Alan Turing"
+        ].join("\n")
       },
       async () => empty
     );
@@ -583,8 +641,8 @@ describe("recoverEmptyExtraction", () => {
       { lead_name: "", lead_notes: "" },
       {
         modelRan: false,
-        trigger: { windowText: "full_name: Ada Lovelace" },
-        sourceText: ""
+        trigger: {},
+        sourceText: "full_name: Ada Lovelace"
       },
       async () => ({ lead_name: "", lead_notes: "" })
     );
@@ -593,18 +651,53 @@ describe("recoverEmptyExtraction", () => {
     expect(result.filled).toEqual(["lead_name"]);
   });
 
-  it("maps a non-empty scalar that follows an empty one", async () => {
+  it("skips a blank identity scalar and keeps the next one", async () => {
     const result = await recoverEmptyExtraction(
+      [{ name: "lead_name" }, { name: "lead_email" }],
+      { lead_name: "", lead_email: "" },
+      {
+        modelRan: false,
+        trigger: {
+          full_name: "   ",
+          email: "ada@example.com",
+          company: "  ",
+          meta: { a: 1 },
+          cell: false
+        },
+        sourceText: "email: ada@example.com"
+      },
+      async () => ({ lead_name: "", lead_email: "" })
+    );
+    expect(result.values.lead_email).toBe("ada@example.com");
+    expect(result.values.lead_name).toBe("");
+    expect(result.filled).toEqual(["lead_email"]);
+  });
+
+  it("copies an industry line from the text being read, not an industry scalar on a blank page", async () => {
+    const missed = await recoverEmptyExtraction(
       [{ name: "lead_industry" }],
       { lead_industry: "" },
       {
         modelRan: false,
-        trigger: { company: "  ", industry: "trees", meta: { a: 1 }, tags: ["vip"] },
+        trigger: { industry: "trees", tags: ["vip"] },
         sourceText: ""
       },
       async () => ({ lead_industry: "" })
     );
-    expect(result.values.lead_industry).toBe("trees");
+    expect(missed.filled).toEqual([]);
+    expect(missed.values.lead_industry).toBe("");
+
+    const fromText = await recoverEmptyExtraction(
+      [{ name: "lead_industry" }],
+      { lead_industry: "" },
+      {
+        modelRan: false,
+        trigger: {},
+        sourceText: "email: ada@example.com\nindustry: trees"
+      },
+      async () => ({ lead_industry: "" })
+    );
+    expect(fromText.values.lead_industry).toBe("trees");
   });
 });
 
@@ -677,13 +770,34 @@ describe("resolveNotificationMessage", () => {
     });
   });
 
+  it("keeps a scheduled alert whose placeholder is empty", () => {
+    expect(
+      resolveNotificationMessage("Weekly update: {{vars.summary}}. Review the dashboard.", {
+        vars: { summary: "" },
+        trigger: { scheduled_for: "Tuesday", contact_name: "Jane" }
+      })
+    ).toEqual({ ok: true, message: "Weekly update:. Review the dashboard." });
+
+    expect(
+      resolveNotificationMessage("Review the lead: {{vars.summary}}", { vars: { summary: "" } })
+    ).toEqual({ ok: true, message: "Review the lead:" });
+
+    expect(resolveNotificationMessage("{{vars.summary}}", { vars: { summary: " " } })).toEqual({
+      ok: false
+    });
+    expect(resolveNotificationMessage("Hello {{vars.}}", { vars: {} })).toEqual({
+      ok: true,
+      message: "Hello"
+    });
+  });
+
   it("says when no raw lead was attached", () => {
-    const resolved = resolveNotificationMessage("{{vars.x}}", {});
+    const resolved = resolveNotificationMessage("{{vars.lead_name}}", {});
     expect(resolved.ok).toBe(true);
     if (!resolved.ok) return;
     expect(resolved.message).toContain("No raw lead fields were attached to this run.");
 
-    const bookkeepingOnly = resolveNotificationMessage("{{vars.x}}", {
+    const bookkeepingOnly = resolveNotificationMessage("{{vars.lead_name}}", {
       trigger: { windowText: 12, channel: "sms", from: "+14155550100", meta: { a: 1 }, empty: " " }
     });
     expect(bookkeepingOnly.ok).toBe(true);
@@ -693,8 +807,8 @@ describe("resolveNotificationMessage", () => {
 
   it("truncates a long window at 1200 characters and leaves 1200 whole", () => {
     const exact = "e".repeat(1200);
-    const exactResolved = resolveNotificationMessage("{{vars.x}}", {
-      vars: { x: "" },
+    const exactResolved = resolveNotificationMessage("{{vars.lead_name}}", {
+      vars: { lead_name: "" },
       trigger: { windowText: exact }
     });
     expect(exactResolved.ok).toBe(true);
@@ -703,8 +817,8 @@ describe("resolveNotificationMessage", () => {
     expect(exactResolved.message).not.toContain("(truncated)");
 
     const long = "e".repeat(1201);
-    const longResolved = resolveNotificationMessage("{{vars.x}}", {
-      vars: { x: " " },
+    const longResolved = resolveNotificationMessage("{{vars.lead_name}}", {
+      vars: { lead_name: " " },
       trigger: { windowText: `  ${long}  ` }
     });
     expect(longResolved.ok).toBe(true);

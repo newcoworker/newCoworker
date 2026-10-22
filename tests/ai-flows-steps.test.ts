@@ -1728,15 +1728,24 @@ describe("planStep: notify_owner", () => {
       action: { kind: "notify_owner", message: "New lead +16026866672" }
     });
   });
-  it("sends a manual alert when every placeholder is empty", () => {
+  it("fails when every placeholder is empty and the message is not a lead alert", () => {
     const step: FlowStep = { id: "n", type: "notify_owner", message: "{{vars.x}}" };
-    const plan = planStep(step, { vars: {} });
-    expect(plan.ok).toBe(true);
-    if (!plan.ok) return;
-    expect(plan.action).toMatchObject({ kind: "notify_owner" });
-    if (plan.action.kind !== "notify_owner") return;
-    expect(plan.action.message).toContain("Please handle this lead yourself.");
-    expect(plan.action.message).toContain("No raw lead fields were attached to this run.");
+    expect(planStep(step, { vars: {} })).toEqual({
+      ok: false,
+      error: "notify_owner: message is empty after templating"
+    });
+  });
+
+  it("keeps a scheduled alert whose placeholder is empty", () => {
+    const step: FlowStep = {
+      id: "n",
+      type: "notify_owner",
+      message: "Weekly update: {{vars.summary}}. Review the dashboard."
+    };
+    expect(planStep(step, { vars: { summary: "" }, trigger: { scheduled_for: "Tuesday" } })).toEqual({
+      ok: true,
+      action: { kind: "notify_owner", message: "Weekly update:. Review the dashboard." }
+    });
   });
 
   it("replaces a scaffolded lead alert when every field rendered empty", () => {
@@ -1857,13 +1866,21 @@ describe("planStep: notify_lead_owner", () => {
     });
   });
 
-  it("sends a manual alert when every placeholder is empty", () => {
-    const step: FlowStep = { id: "f", type: "notify_lead_owner", message: "{{vars.x}}" };
-    const plan = planStep(step, { vars: {} });
+  it("sends a manual alert when a lead template renders empty", () => {
+    const step: FlowStep = { id: "f", type: "notify_lead_owner", message: "{{vars.lead_name}}" };
+    const plan = planStep(step, { vars: { lead_name: "" } });
     expect(plan.ok).toBe(true);
     if (!plan.ok || plan.action.kind !== "notify_lead_owner") return;
     expect(plan.action.message).toContain("Please handle this lead yourself.");
     expect(plan.action.phone).toBeUndefined();
+  });
+
+  it("fails when every placeholder is empty and the message is not a lead alert", () => {
+    const step: FlowStep = { id: "f", type: "notify_lead_owner", message: "{{vars.x}}" };
+    expect(planStep(step, { vars: {} })).toEqual({
+      ok: false,
+      error: "notify_lead_owner: message is empty after templating"
+    });
   });
 
   it("fails when a message with no placeholders resolves empty", () => {

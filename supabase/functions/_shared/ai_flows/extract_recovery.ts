@@ -1,6 +1,6 @@
 /**
  * Recovery for an extract step whose model answer came back with no usable
- * field values while the triggering payload clearly had the lead.
+ * field values while the text that step was reading is a labeled lead.
  *
  * The 2026-10-22 KYP Ads run billed a normal-sized Gemini answer and still
  * stored every field as "". Downstream steps then skipped the contact and
@@ -8,6 +8,11 @@
  * the model once and, if that is still empty, copies the raw labeled fields
  * (name, phone, email, and the rest of the form) without inventing judgment
  * answers such as commit_50 or bad_fit.
+ *
+ * A scheduled time, an age, or any other scalar on the trigger is not a lead.
+ * Recovery looks at the text this step is reading (the rendered trigger
+ * window for extract_text, the page or the email for the other extract
+ * steps). An empty page stays empty.
  */
 import { isPlaceholderLeadName, renderTemplate } from "./engine.ts";
 
@@ -36,6 +41,39 @@ const LINE_RE = /^([A-Za-z][A-Za-z0-9 _./-]{0,60}):\s*(\S(?:.*\S)?)\s*$/;
 const NAME_ALIASES = ["name", "full_name"];
 const PHONE_ALIASES = ["phone", "phone_number", "mobile", "cell", "telephone", "mobile_phone"];
 const EMAIL_ALIASES = ["email", "email_address"];
+
+/** Labeled keys that mean this text is a person, not a schedule or a page. */
+const LEAD_IDENTITY_KEYS = new Set([
+  "name",
+  "full_name",
+  "first_name",
+  "last_name",
+  "phone",
+  "phone_number",
+  "mobile",
+  "cell",
+  "telephone",
+  "mobile_phone",
+  "email",
+  "email_address"
+]);
+
+/**
+ * Placeholder leaves that make an owner template a lead alert. A weekly
+ * update that happens to render one empty var is not in this set.
+ */
+const LEAD_ALERT_FIELD_KEYS = new Set([
+  ...LEAD_IDENTITY_KEYS,
+  "notes",
+  "note",
+  "industry",
+  "form_name",
+  "company",
+  "company_name",
+  "bad_fit",
+  "commit_50",
+  "followup"
+]);
 
 export type GeminiPart = { text?: string; thought?: boolean };
 
@@ -80,25 +118,22 @@ function extractionAllMissing(
   return fields.every((f) => isBlankExtracted(values[f.name] ?? ""));
 }
 
-function triggerHasLeadData(trigger: Record<string, unknown> | null | undefined): boolean {
-  if (!trigger || typeof trigger !== "object") return false;
-  const windowText = typeof trigger.windowText === "string" ? trigger.windowText.trim() : "";
-  if (windowText.length >= 40) return true;
-  if (windowText && (/\d{7,}/.test(windowText) || windowText.includes("@"))) return true;
-  if (windowText && windowTextHasLabeledLead(windowText)) return true;
-  for (const [key, value] of Object.entries(trigger)) {
-    if (isBookkeepingKey(key)) continue;
-    if (typeof value === "string" && value.trim()) return true;
-    if (typeof value === "number" || typeof value === "boolean") return true;
-  }
-  return false;
+function isLeadIdentityKey(label: string): boolean {
+  const norm = normKey(label);
+  if (!norm || isBookkeepingKey(norm)) return false;
+  const stripped = stripPrefix(norm);
+  return LEAD_IDENTITY_KEYS.has(norm) || LEAD_IDENTITY_KEYS.has(stripped);
 }
 
-function windowTextHasLabeledLead(windowText: string): boolean {
-  for (const line of windowText.split(/\r?\n/)) {
+/**
+ * True when the text this step is reading has a labeled name, phone, or
+ * email. A long unlabeled page, a phone number sitting in prose, or a
+ * `scheduled_for` scalar on the trigger does not qualify.
+ */
+function sourceHasLeadIdentity(sourceText: string): boolean {
+  for (const line of sourceText.split(/\r?\n/)) {
     const match = line.trim().match(LINE_RE);
-    if (!match) continue;
-    if (!isBookkeepingKey(normKey(match[1]))) return true;
+    if (match && isLeadIdentityKey(match[1])) return true;
   }
   return false;
 }
@@ -142,9 +177,8 @@ function addRaw(
 ): void {
   if (isBookkeepingKey(label)) return;
   const norm = normKey(label);
-  // "From" is not the bookkeeping key "from" until it is normalized, and a
-  // key that is only punctuation normalizes to nothing.
-  if (!norm || isBookkeepingKey(norm)) return;
+  // "From" is not the bookkeeping key "from" until it is normalized.
+  if (isBookkeepingKey(norm)) return;
   if (bag.has(norm)) return;
   const stripped = stripPrefix(norm);
   const entry: RawEntry = { norm, stripped, label: label.trim(), value };
@@ -167,16 +201,19 @@ function collectRaw(
 ): { bag: Map<string, RawEntry>; entries: RawEntry[] } {
   const bag = new Map<string, RawEntry>();
   const entries: RawEntry[] = [];
+  // Only name, phone, and email scalars ride in from the trigger. A schedule
+  // time, an age, or a judgment flag must not land in notes. The form body
+  // (company, spend, industry) is read from the text this step is extracting.
   for (const [key, value] of Object.entries(trigger)) {
     if (key === "windowText") continue;
+    if (!isLeadIdentityKey(key)) continue;
     if (typeof value === "string") {
       const trimmed = value.trim();
       if (trimmed) addRaw(bag, entries, key, trimmed);
-    } else if (typeof value === "number" || typeof value === "boolean") {
+    } else if (typeof value === "number") {
       addRaw(bag, entries, key, String(value));
     }
   }
-  if (typeof trigger.windowText === "string") addLines(bag, entries, trigger.windowText);
   addLines(bag, entries, sourceText);
   return { bag, entries };
 }
@@ -318,9 +355,10 @@ function applyRawLeadFallback(
 }
 
 /**
- * One extra model call when the first answer is all-missing and the trigger
- * clearly has lead data. If that retry is still empty, copy the raw fields.
- * `filled` names only the fields the raw map actually set.
+ * One extra model call when the first answer is all-missing and the text
+ * this step is reading has a labeled name, phone, or email. If that retry
+ * is still empty, copy those raw fields. `filled` names only the fields the
+ * raw map actually set.
  */
 export async function recoverEmptyExtraction(
   fields: { name: string }[],
@@ -333,19 +371,19 @@ export async function recoverEmptyExtraction(
   retry: () => Promise<Record<string, string>>
 ): Promise<{ values: Record<string, string>; filled: string[] }> {
   let values = { ...firstValues };
+  const leadInSource = sourceHasLeadIdentity(ctx.sourceText);
   let retriesUsed = 0;
   while (
     ctx.modelRan &&
     retriesUsed < 1 &&
-    ctx.sourceText.trim().length > 0 &&
-    triggerHasLeadData(ctx.trigger) &&
+    leadInSource &&
     extractionAllMissing(fields, values)
   ) {
     retriesUsed += 1;
     values = await retry();
   }
-  if (ctx.trigger && extractionAllMissing(fields, values) && triggerHasLeadData(ctx.trigger)) {
-    return applyRawLeadFallback(fields, values, ctx.trigger, ctx.sourceText);
+  if (extractionAllMissing(fields, values) && leadInSource) {
+    return applyRawLeadFallback(fields, values, ctx.trigger ?? {}, ctx.sourceText);
   }
   return { values, filled: [] };
 }
@@ -386,12 +424,23 @@ function manualLeadAlert(scope: Record<string, unknown>): string {
   return `${MANUAL_LEAD_ALERT}\nRaw lead data:\n${raw}`;
 }
 
+function templateLooksLikeLeadAlert(template: string, paths: string[]): boolean {
+  if (/new lead/i.test(template)) return true;
+  return paths.some((path) => {
+    const leaf = normKey(path.slice(path.lastIndexOf(".") + 1));
+    if (!leaf) return false;
+    const stripped = stripPrefix(leaf);
+    return LEAD_ALERT_FIELD_KEYS.has(leaf) || LEAD_ALERT_FIELD_KEYS.has(stripped);
+  });
+}
+
 /**
- * Render an owner or team alert. When every placeholder is empty, the
- * template's leftover punctuation ("New lead:, / .") is not sent. The owner
- * gets a plain alert that the lead needs a person, plus the raw lead data.
- * A message with no placeholders that renders blank is still an authoring
- * error.
+ * Render an owner or team alert. A lead-shaped template whose every
+ * placeholder is empty ("New lead:, / .") is not sent as punctuation. The
+ * owner gets a plain alert that the lead needs a person, plus the raw lead
+ * data. Any other template keeps its authored text, so a weekly update with
+ * one empty summary still reads as that update. A message with no
+ * placeholders that renders blank is still an authoring error.
  */
 export function resolveNotificationMessage(
   template: string,
@@ -403,6 +452,7 @@ export function resolveNotificationMessage(
   while ((match = re.exec(template))) paths.push(match[1]);
   if (
     paths.length > 0 &&
+    templateLooksLikeLeadAlert(template, paths) &&
     paths.every((path) => renderTemplate(`{{${path}}}`, scope).trim() === "")
   ) {
     return { ok: true, message: manualLeadAlert(scope) };
