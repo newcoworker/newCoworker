@@ -88,6 +88,35 @@ export function outcomeTouchesContact(outcome: MeetingOutcome): boolean {
 }
 
 /**
+ * A booked meeting that the model called internal only because almost nobody
+ * was transcribed (the guest never spoke, or the transcript captured the
+ * host alone) is still that guest's meeting. Two or more speakers is enough
+ * evidence to trust an internal classification. No meeting id means there
+ * is no booking to match.
+ */
+export function shouldReconsiderInternalBooking(input: {
+  outcome: MeetingOutcome;
+  speakerCount: number;
+  zoomMeetingId: string | null;
+}): boolean {
+  return (
+    input.outcome === "internal" &&
+    input.speakerCount <= 1 &&
+    (input.zoomMeetingId ?? "").trim().length > 0
+  );
+}
+
+/**
+ * Note filed when a booking-matched transcript was not classified, so the
+ * summary still lands on the contact. Null when there is no summary.
+ */
+export function buildBookingTranscriptNote(summary: string | null): string | null {
+  const text = (summary ?? "").trim();
+  if (!text) return null;
+  return clamp(`Zoom meeting transcript:\n\n${text}`, NOTE_BODY_MAX);
+}
+
+/**
  * How the contact was identified, mirrored from `resolve-contact.ts`.
  *
  * Declared here rather than imported so this module stays pure: it is the

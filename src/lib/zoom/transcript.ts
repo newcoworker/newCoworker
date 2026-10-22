@@ -60,7 +60,7 @@ export function normalizeZoomMeetingRef(raw: string): string | null {
       const url = new URL(input);
       if (!/(^|\.)zoom\.(us|com)$/i.test(url.hostname)) return null;
       const uuid = url.searchParams.get("meeting_id")?.trim();
-      return uuid ? encodeUuidSegment(uuid) : null;
+      return uuid ? encodeZoomUuidPathSegment(uuid) : null;
     } catch {
       return null;
     }
@@ -72,12 +72,19 @@ export function normalizeZoomMeetingRef(raw: string): string | null {
 
   // Bare meeting UUID (base64: 20-ish chars, usually "=="-terminated).
   if (/^[A-Za-z0-9+/=]{16,64}$/.test(input) && /[^0-9]/.test(input)) {
-    return encodeUuidSegment(input);
+    return encodeZoomUuidPathSegment(input);
   }
   return null;
 }
 
-function encodeUuidSegment(uuid: string): string {
+/**
+ * Path segment for a Zoom meeting UUID.
+ *
+ * Zoom requires a UUID that starts with "/" or contains "//" to be
+ * double-encoded. Every other UUID is encoded once, which is enough for
+ * "+", "/", and "=".
+ */
+export function encodeZoomUuidPathSegment(uuid: string): string {
   const once = encodeURIComponent(uuid);
   return uuid.startsWith("/") || uuid.includes("//") ? encodeURIComponent(once) : once;
 }
@@ -221,7 +228,7 @@ export async function fetchPastMeetingMeta(
   } else {
     const rawUuid = rawZoomMeetingUuid(meetingRef);
     if (!rawUuid) return null;
-    segment = encodeUuidSegment(rawUuid);
+    segment = encodeZoomUuidPathSegment(rawUuid);
   }
 
   let token: string | null;

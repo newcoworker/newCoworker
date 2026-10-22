@@ -236,11 +236,120 @@ describe("applyMeetingClassification: what it refuses to write", () => {
   });
 
   it("keeps an internal meeting off everyone's record", async () => {
+    // Two speakers is enough to trust "internal". A one-speaker booking is
+    // handled below: the model says internal only because the guest is silent.
     const d = deps({ classify: vi.fn(async () => ({ outcome: "internal", actionItems: [] })) });
-    await applyMeetingClassification(input, d);
+    await applyMeetingClassification(
+      {
+        ...input,
+        vtt: "WEBVTT\n\n1\n00:00:01.000 --> 00:00:02.000\nKingsley Moyo: Yes.\n\n2\n00:00:03.000 --> 00:00:04.000\nBrian Lane: Sounds good.\n"
+      },
+      d
+    );
     const m = d as never as Record<string, ReturnType<typeof vi.fn>>;
     expect(m.resolveContact).not.toHaveBeenCalled();
     expect(m.patchDocument).not.toHaveBeenCalled();
+  });
+
+  it("links a booked meeting the model called internal because only one person was transcribed", async () => {
+    const d = deps({ classify: vi.fn(async () => ({ outcome: "internal", actionItems: [] })) });
+    const out = await applyMeetingClassification(input, d);
+    const m = d as never as Record<string, ReturnType<typeof vi.fn>>;
+    expect(out.outcome).toBe("unclear");
+    expect(out.contactId).toBe(CONTACT_ID);
+    expect(out.matchedOn).toBe("booking_ledger");
+    expect(out.linkedDocument).toBe(true);
+    expect(out.wroteNote).toBe(true);
+    expect(m.patchDocument).toHaveBeenCalledWith(BIZ, "doc-1", { contact_id: CONTACT_ID });
+    expect(m.createNote).toHaveBeenCalledWith(
+      expect.objectContaining({
+        contact_id: CONTACT_ID,
+        body: expect.stringContaining("Two clinics, two accounts.")
+      })
+    );
+    expect(m.fireStage).not.toHaveBeenCalled();
+    expect(m.stampLedger).toHaveBeenCalledWith(BIZ, MEETING_UUID, {
+      contactId: CONTACT_ID,
+      outcome: "unclear"
+    });
+  });
+
+  it("links a booked meeting with an empty transcript the same way", async () => {
+    const d = deps({ classify: vi.fn(async () => ({ outcome: "internal", actionItems: [] })) });
+    const out = await applyMeetingClassification({ ...input, vtt: "" }, d);
+    expect(out.outcome).toBe("unclear");
+    expect(out.contactId).toBe(CONTACT_ID);
+  });
+
+  it("still keeps internal when the booking lookup finds nobody", async () => {
+    const d = deps({
+      classify: vi.fn(async () => ({ outcome: "internal", actionItems: [] })),
+      resolveContact: vi.fn(async () => null)
+    });
+    const out = await applyMeetingClassification(input, d);
+    const m = d as never as Record<string, ReturnType<typeof vi.fn>>;
+    expect(out.outcome).toBe("internal");
+    expect(out.contactId).toBeNull();
+    expect(m.patchDocument).not.toHaveBeenCalled();
+    expect(m.createNote).not.toHaveBeenCalled();
+  });
+
+  it("still keeps internal when the only match is a speaker name", async () => {
+    const d = deps({
+      classify: vi.fn(async () => ({ outcome: "internal", actionItems: [] })),
+      resolveContact: vi.fn(async () => ({
+        contactId: CONTACT_ID,
+        contactKey: CONTACT_KEY,
+        matchedOn: "speaker_name"
+      }))
+    });
+    const out = await applyMeetingClassification(input, d);
+    const m = d as never as Record<string, ReturnType<typeof vi.fn>>;
+    expect(out.outcome).toBe("internal");
+    expect(m.patchDocument).not.toHaveBeenCalled();
+    expect(m.createNote).not.toHaveBeenCalled();
+  });
+
+  it("does not look up a booking when the meeting id is blank", async () => {
+    const d = deps({ classify: vi.fn(async () => ({ outcome: "internal", actionItems: [] })) });
+    await applyMeetingClassification({ ...input, zoomMeetingId: null }, d);
+    await applyMeetingClassification({ ...input, zoomMeetingId: "  " }, d);
+    const m = d as never as Record<string, ReturnType<typeof vi.fn>>;
+    expect(m.resolveContact).not.toHaveBeenCalled();
+  });
+
+  it("links the booking without a note when the transcript summary is blank", async () => {
+    const d = deps({ classify: vi.fn(async () => ({ outcome: "internal", actionItems: [] })) });
+    const out = await applyMeetingClassification({ ...input, summary: "  " }, d);
+    const m = d as never as Record<string, ReturnType<typeof vi.fn>>;
+    expect(out.linkedDocument).toBe(true);
+    expect(out.wroteNote).toBe(false);
+    expect(m.createNote).not.toHaveBeenCalled();
+  });
+
+  it("still files the booking note when the document link fails", async () => {
+    const d = deps({
+      classify: vi.fn(async () => ({ outcome: "internal", actionItems: [] })),
+      patchDocument: vi.fn(async () => {
+        throw new Error("link down");
+      })
+    });
+    const out = await applyMeetingClassification(input, d);
+    expect(out.linkedDocument).toBe(false);
+    expect(out.wroteNote).toBe(true);
+  });
+
+  it("still stamps the ledger when the booking note fails", async () => {
+    const d = deps({
+      classify: vi.fn(async () => ({ outcome: "internal", actionItems: [] })),
+      createNote: vi.fn(async () => {
+        throw new Error("note down");
+      })
+    });
+    const out = await applyMeetingClassification(input, d);
+    const m = d as never as Record<string, ReturnType<typeof vi.fn>>;
+    expect(out.wroteNote).toBe(false);
+    expect(m.stampLedger).toHaveBeenCalled();
   });
 
   it("files a not_a_fit meeting on the record but moves no card", async () => {
@@ -546,8 +655,15 @@ describe("applyMeetingClassification: an owner-forced contact", () => {
   it("still keeps an internal meeting off the record, forced or not", async () => {
     // A team sync is a team sync even if somebody reassigns it: the guard
     // that stops a colleague's name collecting a note is not overridable.
+    // Two speakers, so this is not the silent-guest booking exception.
     const d = deps({ classify: vi.fn(async () => ({ outcome: "internal", actionItems: [] })) });
-    const out = await applyMeetingClassification(forced, d);
+    const out = await applyMeetingClassification(
+      {
+        ...forced,
+        vtt: "WEBVTT\n\n1\n00:00:01.000 --> 00:00:02.000\nKingsley Moyo: Yes.\n\n2\n00:00:03.000 --> 00:00:04.000\nBrian Lane: Sounds good.\n"
+      },
+      d
+    );
     const m = d as never as Record<string, ReturnType<typeof vi.fn>>;
     expect(m.patchDocument).not.toHaveBeenCalled();
     expect(m.createNote).not.toHaveBeenCalled();

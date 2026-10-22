@@ -5,6 +5,7 @@
  * the lib coverage gate and the row component stays render-only.
  */
 
+import { ZOOM_ATTENDANCE_SCOPE_KIND } from "@/lib/bookings/attendance-core";
 import { calendlyReconnectPath } from "@/lib/calendly/reauth-copy";
 import { connectionReconnectPath } from "@/lib/connections/reauth-copy";
 
@@ -210,6 +211,9 @@ export function notificationLink(n: NotificationLike): NotificationLink {
       href: slug === "integrations" ? "/dashboard/integrations" : `/dashboard/integrations/${slug}`,
       label
     };
+  }
+  if (kind === ZOOM_ATTENDANCE_SCOPE_KIND) {
+    return { href: "/dashboard/integrations/zoom", label: "Reconnect Zoom" };
   }
   if (
     kind === "byon_port" ||

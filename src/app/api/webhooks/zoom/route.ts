@@ -19,6 +19,7 @@ import { rateLimit } from "@/lib/rate-limit";
 import {
   processZoomWebhookEvent,
   verifyZoomWebhookSignature,
+  zoomWebhookShouldRetry,
   ZOOM_WEBHOOK_MAX_BODY_BYTES
 } from "@/lib/zoom/webhook";
 import { logger } from "@/lib/logger";
@@ -72,9 +73,12 @@ export async function POST(request: Request) {
       });
     }
 
-    if (result.kind === "transcript" && result.outcome === "import_failed") {
-      // Non-2xx makes Zoom redeliver; the ledger claim was released.
-      return errorResponse("INTERNAL_SERVER_ERROR", "transcript import failed", 500);
+    if (zoomWebhookShouldRetry(result)) {
+      // Non-2xx makes Zoom redeliver. Transcript import released its claim.
+      // Attendance retry means the participant report was not ready yet.
+      const message =
+        result.kind === "attendance" ? "attendance lookup not ready" : "transcript import failed";
+      return errorResponse("INTERNAL_SERVER_ERROR", message, 500);
     }
 
     return successResponse(result);
