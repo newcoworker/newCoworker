@@ -20,6 +20,7 @@ import {
 } from "./engine.ts";
 import { branchChoiceVar, chooseBranchArm } from "./branching.ts";
 import { goalReachedVar } from "./goal_events.ts";
+import { resolveNotificationMessage } from "./extract_recovery.ts";
 import { withUntextableSmsNote } from "./untextable_sms.ts";
 import { emailContactKey } from "../contact_key.ts";
 import { clipNoAnswerSummaryNote } from "../voice_outbound.ts";
@@ -831,10 +832,10 @@ export type StepAction =
     }
   | {
       /**
-       * Goal Event checkpoint reached in sequence. A pure marker for the
-       * worker to record: `reachedVia` is the event kind when an external
-       * jump fast-forwarded the run here (stamped in vars as
-       * `__goal_<id>`), or "passed_inline" when execution simply arrived.
+       * Goal Event checkpoint. `reachedVia` is the event kind when an
+       * external jump fast-forwarded the run here (stamped in vars as
+       * `__goal_<id>`). "passed_inline" means execution simply arrived.
+       * The worker records that as not met, not as a reached goal.
        */
       kind: "goal";
       label: string;
@@ -1680,13 +1681,13 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
       };
     }
     case "notify_owner": {
-      const rendered = renderTemplate(step.message, scope, { collapseEmpty: true }).trim();
-      if (!rendered) return { ok: false, error: "notify_owner: message is empty after templating" };
+      const resolved = resolveNotificationMessage(step.message, scope);
+      if (!resolved.ok) return { ok: false, error: "notify_owner: message is empty after templating" };
       // An owner alert written for the normal path ("I sent them the
       // greeting") must not be the last word when this run skipped a lead
       // text as untextable: the honest note about what actually went out
       // (and by which channel) rides every owner-facing alert that follows.
-      const message = withUntextableSmsNote(rendered, scope.vars);
+      const message = withUntextableSmsNote(resolved.message, scope.vars);
       // An unrenderable cooldown key (no thread id on this provider, a var the
       // run never set) drops the cooldown rather than falling back to a shared
       // empty key, which would silence every alert from the step after the
@@ -1712,13 +1713,13 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
       };
     }
     case "notify_lead_owner": {
-      const rendered = renderTemplate(step.message, scope, { collapseEmpty: true }).trim();
-      if (!rendered) {
+      const resolved = resolveNotificationMessage(step.message, scope);
+      if (!resolved.ok) {
         return { ok: false, error: "notify_lead_owner: message is empty after templating" };
       }
       // Same honesty rule as notify_owner: whoever owns this lead hears that
       // the texts did not go out.
-      const message = withUntextableSmsNote(rendered, scope.vars);
+      const message = withUntextableSmsNote(resolved.message, scope.vars);
       const readVar = (name?: string): string => {
         const v = name ? scope.vars?.[name] : undefined;
         return typeof v === "string" ? v.trim() : "";
@@ -2313,9 +2314,9 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
       };
     }
     case "goal": {
-      // Checkpoint marker: reaching it inline is a no-op; a goal-event jump
-      // stamps `__goal_<id>` (the event kind) before re-queuing, so the
-      // recorded result says HOW the run got here.
+      // Checkpoint marker. A goal-event jump stamps `__goal_<id>` (the event
+      // kind) before re-queuing. Inline arrival has no such stamp. The worker
+      // does not count passed_inline as the goal being reached.
       const via = scope.vars?.[goalReachedVar(step.id)];
       return {
         ok: true,

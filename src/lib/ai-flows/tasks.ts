@@ -13,6 +13,7 @@
 import type { FlowStep } from "@/lib/ai-flows/schema";
 import { flattenForDisplay } from "@/lib/ai-flows/tree";
 import { STEP_TYPE_LABELS } from "@/components/dashboard/aiflow-labels";
+import { goalViaIsRealEvent } from "../../../supabase/functions/_shared/ai_flows/goal_events";
 
 /** Run statuses that make a lead "in motion" (everything non-terminal). */
 export const ACTIVE_RUN_STATUSES = [
@@ -91,7 +92,7 @@ export type GoalTimelineEntry = {
   runId: string;
   /** The goal step's display label (from the recorded result). */
   label: string;
-  /** How the run arrived: "passed_inline" or the jump's event kind. */
+  /** How the run arrived: a real event kind. Inline arrival is not listed. */
   via: string;
   /** ISO timestamp of the step record. */
   at: string;
@@ -106,19 +107,18 @@ type GoalStepRow = {
 };
 
 /**
- * The goal-event timeline from recorded run steps: every goal checkpoint a
- * run has completed (inline or via a jump), newest first. Skipped goal rows
- * (a jump PAST a non-matching goal) are not milestones and are dropped.
+ * The goal-event timeline from recorded run steps: every goal a run actually
+ * reached by a real event, newest first. Walking into the step (passed_inline)
+ * and skipped goal rows (a jump past a non-matching goal) are not milestones.
  */
 export function goalTimeline(rows: GoalStepRow[]): GoalTimelineEntry[] {
   const out: GoalTimelineEntry[] = [];
   for (const row of rows) {
     if (row.step_type !== "goal" || row.status !== "done") continue;
     const result = row.result ?? {};
+    const via = typeof result.reached_via === "string" ? result.reached_via : "";
+    if (!goalViaIsRealEvent(via)) continue;
     const label = typeof result.goal === "string" && result.goal ? result.goal : "Goal";
-    const via = typeof result.reached_via === "string" && result.reached_via
-      ? result.reached_via
-      : "passed_inline";
     out.push({ runId: row.run_id, label, via, at: row.updated_at });
   }
   return out.sort((a, b) => (a.at < b.at ? 1 : -1));
@@ -136,7 +136,7 @@ export function goalViaText(via: string): string {
     case "tag_added":
       return "a tag was added";
     case "passed_inline":
-      return "reached in sequence";
+      return "goal not met";
     default:
       return via;
   }

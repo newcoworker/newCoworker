@@ -1012,8 +1012,10 @@ export function buildExtractionPrompt(
 /**
  * Parse a Gemini extraction response into a flat string map limited to the
  * declared field names. Tolerates fenced code blocks and surrounding prose by
- * scanning for the first JSON object. Unknown keys are dropped; missing keys
- * become "". Never throws.
+ * scanning every balanced JSON object. A `{` that does not parse is skipped
+ * so a thought fragment cannot hide the real object. When several objects
+ * name a declared field, the later one that actually has a value wins.
+ * Unknown keys are dropped; missing keys become "". Never throws.
  */
 export function parseExtractionJson(
   raw: string,
@@ -1021,7 +1023,7 @@ export function parseExtractionJson(
 ): Record<string, string> {
   const result: Record<string, string> = {};
   for (const f of fields) result[f.name] = "";
-  const obj = extractFirstJsonObject(raw);
+  const obj = pickExtractionObject(raw, fields);
   if (!obj) return result;
   for (const f of fields) {
     const v = obj[f.name];
@@ -1455,38 +1457,78 @@ export function filterRosterByAvailability<T extends AvailabilityInput>(
   return [...available.filter(preferredNow), ...available.filter((m) => !preferredNow(m))];
 }
 
-/** Find and parse the first balanced JSON object in a string. Null on failure. */
-function extractFirstJsonObject(raw: string): Record<string, unknown> | null {
-  const start = raw.indexOf("{");
-  if (start === -1) return null;
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-  for (let i = start; i < raw.length; i++) {
-    const ch = raw[i];
-    if (inString) {
-      if (escaped) escaped = false;
-      else if (ch === "\\") escaped = true;
-      else if (ch === '"') inString = false;
-      continue;
-    }
-    if (ch === '"') inString = true;
-    else if (ch === "{") depth++;
-    else if (ch === "}") {
-      depth--;
-      if (depth === 0) {
-        // A balanced `{...}` slice parses to a plain object or throws, so no
-        // array/non-object guard is needed past the catch.
-        const slice = raw.slice(start, i + 1);
-        try {
-          return JSON.parse(slice) as Record<string, unknown>;
-        } catch {
-          return null;
+/** Every balanced JSON object in `raw`. A slice that does not parse is skipped. */
+function scanJsonObjects(raw: string): Record<string, unknown>[] {
+  const found: Record<string, unknown>[] = [];
+  let searchFrom = 0;
+  while (searchFrom < raw.length) {
+    const start = raw.indexOf("{", searchFrom);
+    if (start === -1) break;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let end = -1;
+    for (let i = start; i < raw.length; i++) {
+      const ch = raw[i];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') inString = true;
+      else if (ch === "{") depth++;
+      else if (ch === "}") {
+        depth--;
+        if (depth === 0) {
+          end = i;
+          break;
         }
       }
     }
+    // Unclosed `{`: nothing later can be a separate object.
+    if (end === -1) break;
+    const slice = raw.slice(start, end + 1);
+    try {
+      // A balanced `{...}` slice parses to a plain object or throws.
+      found.push(JSON.parse(slice) as Record<string, unknown>);
+      searchFrom = end + 1;
+    } catch {
+      searchFrom = start + 1;
+    }
   }
-  return null;
+  return found;
+}
+
+function extractionObjectHasValue(
+  obj: Record<string, unknown>,
+  fields: { name: string }[]
+): boolean {
+  for (const field of fields) {
+    const value = obj[field.name];
+    if (typeof value === "string" && value.trim() !== "") return true;
+    if (typeof value === "number" || typeof value === "boolean") return true;
+  }
+  return false;
+}
+
+function pickExtractionObject(
+  raw: string,
+  fields: { name: string }[]
+): Record<string, unknown> | null {
+  let chosen: Record<string, unknown> | null = null;
+  for (const obj of scanJsonObjects(raw)) {
+    const declares = fields.some((field) => Object.prototype.hasOwnProperty.call(obj, field.name));
+    if (!declares) continue;
+    const hasValue = extractionObjectHasValue(obj, fields);
+    if (!chosen || hasValue) chosen = obj;
+  }
+  return chosen;
+}
+
+/** Find and parse the first balanced JSON object in a string. Null on failure. */
+function extractFirstJsonObject(raw: string): Record<string, unknown> | null {
+  return scanJsonObjects(raw)[0] ?? null;
 }
 
 /**
