@@ -1382,7 +1382,10 @@ got the July 2026 update bounced back.
   an env, unrecognized ids fall back to wiping both), and
   `recording.transcript_completed` carries nothing, so transcript routing
   matches the host's connections under either client and lets the
-  per-business import ledger absorb the dev+prod double delivery. Without
+  per-business import ledger absorb the dev+prod double delivery.
+  `meeting.ended` also carries no client id, so attendance routing matches
+  the host's connections under either client and writes each business's
+  booking ledger on its own. Without
   the payload scoping, deauthorizing the development client would wipe the
   token pair of a production tenant sharing a Zoom account.
   `ZOOM_DEV_SECRET_TOKEN` exists only as a hedge against Zoom ever issuing

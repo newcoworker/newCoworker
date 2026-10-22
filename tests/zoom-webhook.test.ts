@@ -51,6 +51,7 @@ import {
   parseZoomWebhookBody,
   processZoomWebhookEvent,
   verifyZoomWebhookSignature,
+  zoomWebhookShouldRetry,
   type ZoomWebhookDeps
 } from "@/lib/zoom/webhook";
 
@@ -404,6 +405,40 @@ describe("processZoomWebhookEvent", () => {
       kind: "ignored",
       event: "meeting.started"
     });
+  });
+
+  it("delegates meeting.ended and retries only when attendance is not ready", async () => {
+    const handleMeetingEnded = vi.fn(async () => ({
+      outcome: "applied" as const,
+      businessId: BIZ
+    }));
+    const deps = makeDeps({ handleMeetingEnded });
+    const body = {
+      event: "meeting.ended",
+      payload: { object: { id: 1, uuid: "u", host_id: "h" } }
+    };
+    expect(await processZoomWebhookEvent(body, "production", deps)).toEqual({
+      kind: "attendance",
+      outcome: "applied",
+      businessId: BIZ
+    });
+    expect(handleMeetingEnded).toHaveBeenCalledWith(body);
+
+    expect(
+      zoomWebhookShouldRetry({ kind: "transcript", outcome: "import_failed", businessId: BIZ })
+    ).toBe(true);
+    expect(
+      zoomWebhookShouldRetry({ kind: "transcript", outcome: "imported", businessId: BIZ })
+    ).toBe(false);
+    expect(zoomWebhookShouldRetry({ kind: "attendance", outcome: "retry", businessId: BIZ })).toBe(
+      true
+    );
+    expect(
+      zoomWebhookShouldRetry({ kind: "attendance", outcome: "applied", businessId: BIZ })
+    ).toBe(false);
+    expect(zoomWebhookShouldRetry({ kind: "ignored", event: "meeting.started" })).toBe(false);
+    expect(zoomWebhookShouldRetry({ kind: "url_validation", response: null })).toBe(false);
+    expect(zoomWebhookShouldRetry({ kind: "deauthorized", businessIds: [] })).toBe(false);
   });
 
   it("answers the url_validation challenge (empty token tolerated)", async () => {

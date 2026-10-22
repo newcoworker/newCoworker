@@ -235,6 +235,23 @@ describe("notifications/display", () => {
       });
     });
 
+    it("sends a missing Zoom attendance scope to the Zoom card", () => {
+      expect(notificationLink({ kind: "zoom_attendance_scope", payload: {} })).toEqual({
+        href: "/dashboard/integrations/zoom",
+        label: "Reconnect Zoom"
+      });
+      // A phone on the payload must not steal the link to the text thread.
+      expect(
+        notificationLink({
+          kind: "zoom_attendance_scope",
+          payload: { contactE164: "+15555550102" }
+        })
+      ).toEqual({
+        href: "/dashboard/integrations/zoom",
+        label: "Reconnect Zoom"
+      });
+    });
+
     it("routes a Zoom reconnect alert to the same-row deep link", () => {
       expect(
         notificationLink({

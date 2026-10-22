@@ -17,6 +17,7 @@ import { MarketingNav } from "@/components/marketing/MarketingNav";
 import { MarketingFooter } from "@/components/marketing/MarketingFooter";
 import { PageHero, SectionHeading } from "@/components/marketing/sections";
 import { esAlternatesForRequest } from "@/lib/i18n/es-metadata";
+import { ZOOM_PAST_PARTICIPANT_SCOPE } from "@/lib/bookings/attendance-core";
 
 /**
  * Public documentation for the "New Coworker OAuth" Zoom Marketplace app:
@@ -56,7 +57,8 @@ const SCOPE_IDS = [
   "user:read:user",
   "cloud_recording:read:meeting_transcript",
   "meeting:read:past_meeting",
-  "cloud_recording:read:recording"
+  "cloud_recording:read:recording",
+  ZOOM_PAST_PARTICIPANT_SCOPE
 ];
 
 function StepCard({

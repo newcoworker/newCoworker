@@ -33,14 +33,18 @@ import {
   stampZoomTranscriptClassification
 } from "@/lib/db/zoom-transcript-imports";
 import { logger } from "@/lib/logger";
+import { extractVttSpeakers } from "@/lib/zoom/document-title";
+import { vttToPlainText } from "@/lib/transcripts/vtt";
 import { classifyMeeting } from "./classify";
 import { resolveMeetingContact } from "./resolve-contact";
 import {
+  buildBookingTranscriptNote,
   buildMeetingNoteBody,
   buildMeetingTodoDetails,
   MEETING_OUTCOME_EVENT,
   MEETING_OUTCOME_UNCLEAR,
   outcomeTouchesContact,
+  shouldReconsiderInternalBooking,
   unclearMayLinkDocument,
   unclearMayWriteRecord,
   type MeetingActionItem,
@@ -276,7 +280,52 @@ export async function applyMeetingClassification(
   // An INTERNAL meeting writes nothing to anybody's record, and is not even
   // asked who it was with: a team sync that happens to match a contact by
   // name must not staple a note onto that person.
+  //
+  // Exception: a meeting that matches a booking and has 0 or 1 transcribed
+  // speakers. The model calls that internal because it cannot hear a second
+  // person. The booking already names the guest, so the document is linked
+  // and the transcript summary is filed on that contact. The outcome stored
+  // is unclear, not internal, and the pipeline is not moved.
   if (!outcomeTouchesContact(outcome)) {
+    const speakerCount = extractVttSpeakers(vttToPlainText(input.vtt)).length;
+    if (
+      shouldReconsiderInternalBooking({
+        outcome,
+        speakerCount,
+        zoomMeetingId: input.zoomMeetingId
+      })
+    ) {
+      const bookingContact = await resolveContact({
+        businessId: input.businessId,
+        zoomMeetingId: input.zoomMeetingId,
+        vtt: input.vtt,
+        hostNames: input.hostNames
+      });
+      if (bookingContact?.matchedOn === "booking_ledger") {
+        result.outcome = MEETING_OUTCOME_UNCLEAR;
+        result.contactId = bookingContact.contactId;
+        result.matchedOn = bookingContact.matchedOn;
+        result.linkedDocument = await attempt("document link", input.businessId, async () => {
+          await patchDocument(input.businessId, input.documentId, {
+            contact_id: bookingContact.contactId
+          });
+        });
+        const note = buildBookingTranscriptNote(input.summary);
+        if (note) {
+          result.wroteNote = await attempt("note", input.businessId, async () => {
+            await createNote({
+              business_id: input.businessId,
+              contact_id: bookingContact.contactId,
+              author_user_id: null,
+              author_label: MEETING_NOTE_AUTHOR_LABEL,
+              body: note
+            });
+          });
+        }
+        await stampResult(input, result, stampLedger, logSystem);
+        return result;
+      }
+    }
     await stampResult(input, result, stampLedger, logSystem);
     return result;
   }

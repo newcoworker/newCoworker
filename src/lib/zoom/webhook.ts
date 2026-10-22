@@ -45,6 +45,10 @@ import {
   type ZoomClientEnv
 } from "@/lib/zoom/oauth";
 import { logger } from "@/lib/logger";
+import {
+  handleZoomMeetingEnded,
+  type MeetingEndedOutcome
+} from "@/lib/zoom/meeting-ended";
 
 /** Recording payloads carry file lists; far under this in practice. */
 export const ZOOM_WEBHOOK_MAX_BODY_BYTES = 256 * 1024;
@@ -281,7 +285,20 @@ export type ZoomWebhookResult =
   | { kind: "url_validation"; response: { plainToken: string; encryptedToken: string } | null }
   | { kind: "deauthorized"; businessIds: string[] }
   | { kind: "transcript"; outcome: ZoomTranscriptWebhookOutcome; businessId: string | null }
+  | { kind: "attendance"; outcome: MeetingEndedOutcome; businessId: string | null }
   | { kind: "ignored"; event: string };
+
+/**
+ * Zoom redelivers when the answer is not 2xx. Transcript import failures
+ * and an attendance report that is not ready yet are the two cases where
+ * a later delivery can succeed. Every other outcome is a 200 no-op.
+ */
+export function zoomWebhookShouldRetry(result: ZoomWebhookResult): boolean {
+  return (
+    (result.kind === "transcript" && result.outcome === "import_failed") ||
+    (result.kind === "attendance" && result.outcome === "retry")
+  );
+}
 
 export type ZoomWebhookDeps = {
   connectionsByZoomUserId?: typeof getActiveZoomConnectionSummariesByZoomUserId;
@@ -297,6 +314,7 @@ export type ZoomWebhookDeps = {
   getZoomConnection?: typeof getActiveZoomConnection;
   deauthorize?: typeof markZoomConnectionDeauthorized;
   logSystem?: typeof recordSystemLog;
+  handleMeetingEnded?: typeof handleZoomMeetingEnded;
 };
 
 /** Cross-business aggregation: the loudest outcome wins the route status. */
@@ -345,6 +363,8 @@ export async function processZoomWebhookEvent(
   const getConnection = deps.getZoomConnection ?? getActiveZoomConnection;
   const deauthorize = deps.deauthorize ?? markZoomConnectionDeauthorized;
   const logSystem = deps.logSystem ?? recordSystemLog;
+  /* c8 ignore next -- production default; tests inject */
+  const handleMeetingEnded = deps.handleMeetingEnded ?? handleZoomMeetingEnded;
   /* c8 ignore stop */
 
   const event = parseZoomWebhookBody(body);
@@ -531,6 +551,15 @@ export async function processZoomWebhookEvent(
     /* c8 ignore next -- conns is non-empty, the loop always sets loudest */
     if (!loudest) return { kind: "transcript", outcome: "no_connection", businessId: null };
     return { kind: "transcript", outcome: loudest.outcome, businessId: loudest.businessId };
+  }
+
+  if (event.event === "meeting.ended") {
+    const attendance = await handleMeetingEnded(event);
+    return {
+      kind: "attendance",
+      outcome: attendance.outcome,
+      businessId: attendance.businessId
+    };
   }
 
   return { kind: "ignored", event: event.event };
