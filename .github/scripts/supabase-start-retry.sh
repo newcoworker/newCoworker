@@ -7,16 +7,10 @@
 # exits immediately. `supabase stop` keeps the Docker volume, and the next
 # `supabase start` then exits 0 without applying migrations (CLI 2.78.1).
 # A retry therefore wipes the volume first with `supabase stop --no-backup`.
-#
-# Four attempts and a 20s pause gave up in about 3 minutes. On 2026-10-22
-# the ghcr.io 429 lasted through that whole window, on this job and on
-# every other pull request running then. Six attempts, 75s apart, stay
-# inside the 25-minute job timeout and still leave time to run the suite
-# once a later pull succeeds.
 set -u
 
-attempts="${SUPABASE_START_ATTEMPTS:-6}"
-pause="${SUPABASE_START_RETRY_SECONDS:-75}"
+attempts="${SUPABASE_START_ATTEMPTS:-4}"
+pause="${SUPABASE_START_RETRY_SECONDS:-20}"
 last=1
 i=1
 
