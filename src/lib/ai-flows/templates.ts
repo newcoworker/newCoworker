@@ -96,9 +96,10 @@ export function metaLeadFollowUpTemplate(): AiFlowTemplate {
           body:
             "Hi {{vars.lead_name}}, thanks for your interest! I got your note and " +
             "I'm on it. What's the best time to give you a quick call?",
-          // The warm call already includes the booking link when the owner
-          // reached the lead (or their mailbox). This hello only goes out
-          // when that call did not happen.
+          // The personal follow-up after a missed warm call does not carry a
+          // booking link, and it does not change this gate. connected sets
+          // continue to "no" because they already talked. lead_no_answer
+          // stays "yes", so this hello still goes out.
           when: { var: "warm_call_outcome_continue", equals: "yes" }
         },
         {

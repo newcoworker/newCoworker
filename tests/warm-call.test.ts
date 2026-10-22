@@ -29,6 +29,14 @@ import {
   warmCallFailurePhrase,
   warmCallFailureRecipient,
   warmCallFirstName,
+  warmCallPersonFirstName,
+  resolveWarmCallOwnerFirst,
+  warmCallMissedLeadText,
+  warmCallSummaryHasSubstance,
+  warmCallLeadFollowUpPrompt,
+  acceptWarmCallLeadFollowUp,
+  warmCallQuietHoursFromDefinition,
+  stripWarmCallLeadUrls,
   warmCallPlaceFailureText,
   warmCallFollowUpBody,
   warmCallFollowUpIdempotencyKey,
@@ -46,7 +54,6 @@ import {
   warmCallOwnerDial,
   warmFollowUpLanded,
   warmCallOwnerSummaryText,
-  warmCallResumeContinue,
   warmCallProducedVars,
   warmCallSummaryIdempotencyKey,
   warmCallSummaryNote,
@@ -90,7 +97,23 @@ describe("warm call copy", () => {
     expect(warmCallOfferBody("Ada")).not.toContain("[AiFlow]");
   });
 
-  it("writes the missed-lead text as the owner and omits a missing booking link", () => {
+  it("writes a personal missed-lead text with no booking link", () => {
+    expect(
+      warmCallMissedLeadText({
+        leadFirst: "Doug",
+        ownerFirst: "Brian",
+        businessName: "North"
+      })
+    ).toBe("Hi Doug, Brian from North here, just tried you. Call or text me back anytime.");
+    expect(
+      warmCallMissedLeadText({ leadFirst: "Doug", ownerFirst: "Brian", businessName: "" })
+    ).toBe("Hi Doug, Brian here, just tried you. Call or text me back anytime.");
+    expect(
+      warmCallMissedLeadText({ leadFirst: "Doug", ownerFirst: "", businessName: "North" })
+    ).toBe("Hi Doug, it's North, just tried you. Call or text me back anytime.");
+    expect(
+      warmCallMissedLeadText({ leadFirst: "", ownerFirst: "", businessName: "" })
+    ).toBe("Hi, it's our team, just tried you. Call or text me back anytime.");
     expect(
       warmCallFollowUpBody({
         leadFirst: "Ada",
@@ -98,17 +121,198 @@ describe("warm call copy", () => {
         businessName: "North",
         bookingUrl: "https://app.example/book/north"
       })
-    ).toBe(
-      "Hey Ada, it's Brian from North, just tried you. Grab a time here: https://app.example/book/north"
-    );
+    ).toBe("Hi Ada, Brian from North here, just tried you. Call or text me back anytime.");
+    expect(warmCallFollowUpBody({
+      leadFirst: "Ada",
+      ownerFirst: "Brian",
+      businessName: "North",
+      bookingUrl: "https://app.example/book/north"
+    })).not.toContain("http");
+  });
+
+  it("uses a real first name and drops an organisation profile", () => {
+    expect(warmCallPersonFirstName("Brian Lane", "North")).toBe("Brian");
+    expect(warmCallPersonFirstName("Amy Laidlaw", "Amy Laidlaw")).toBe("Amy");
+    expect(warmCallPersonFirstName("Harbor Realty Team", "Harbor Realty")).toBe("");
+    expect(warmCallPersonFirstName("Harbor Realty, LLC", "Harbor Realty")).toBe("");
+    expect(warmCallPersonFirstName("Harbor Realty Extra", "Harbor Realty")).toBe("Harbor");
+    expect(warmCallPersonFirstName("Support Desk", "North")).toBe("");
+    expect(warmCallPersonFirstName("", "North")).toBe("");
+    expect(warmCallPersonFirstName(null, null)).toBe("");
+    expect(warmCallPersonFirstName("Brian Lane", null)).toBe("Brian");
+    expect(warmCallPersonFirstName("Brian", undefined)).toBe("Brian");
+    expect(warmCallPersonFirstName("there", "North")).toBe("");
+    expect(warmCallPersonFirstName("Brian", "")).toBe("Brian");
     expect(
-      warmCallFollowUpBody({
+      resolveWarmCallOwnerFirst({
+        rosterName: "Brian",
+        ownerName: "Harbor Realty Team",
+        businessName: "Harbor Realty",
+        storedFirst: "New"
+      })
+    ).toBe("Brian");
+    expect(
+      resolveWarmCallOwnerFirst({
+        rosterName: "",
+        ownerName: "Amy Laidlaw",
+        businessName: "Amy Laidlaw",
+        storedFirst: "New"
+      })
+    ).toBe("Amy");
+    expect(
+      resolveWarmCallOwnerFirst({
+        rosterName: "Team Inbox",
+        ownerName: "Harbor Realty Team",
+        businessName: "Harbor Realty",
+        storedFirst: "Harbor"
+      })
+    ).toBe("");
+    expect(
+      resolveWarmCallOwnerFirst({
+        rosterName: "",
+        ownerName: "",
+        businessName: "Harbor Realty",
+        storedFirst: "Harbor"
+      })
+    ).toBe("");
+    expect(
+      resolveWarmCallOwnerFirst({
+        rosterName: "",
+        ownerName: "",
+        businessName: "North",
+        storedFirst: "Brian"
+      })
+    ).toBe("Brian");
+    expect(
+      resolveWarmCallOwnerFirst({
+        rosterName: "",
+        ownerName: "",
+        businessName: "",
+        storedFirst: "  "
+      })
+    ).toBe("");
+    expect(resolveWarmCallOwnerFirst({})).toBe("");
+  });
+
+  it("treats a real summary as content and an empty voicemail note as not", () => {
+    const summary =
+      "Brian from North called Doug to follow up on Doug's interest in using an AI coworker for marketing at Ranger Realty. Brian explained the product and asked Doug to call or text him back.";
+    expect(warmCallSummaryHasSubstance(summary)).toBe(true);
+    expect(warmCallSummaryHasSubstance("reached voicemail, nothing discussed")).toBe(false);
+    expect(warmCallSummaryHasSubstance("Reached voicemail. Nothing was discussed.")).toBe(false);
+    expect(warmCallSummaryHasSubstance("rang out")).toBe(false);
+    expect(warmCallSummaryHasSubstance("no answer")).toBe(false);
+    expect(warmCallSummaryHasSubstance("nobody picked up")).toBe(false);
+    expect(warmCallSummaryHasSubstance("didn't connect")).toBe(false);
+    expect(warmCallSummaryHasSubstance("   ")).toBe(false);
+    expect(warmCallSummaryHasSubstance(null)).toBe(false);
+    expect(warmCallSummaryHasSubstance("Ada wants a quote next week.")).toBe(true);
+  });
+
+  it("rewrites a summary into a first-person text and rejects a third-person or linked one", () => {
+    const prompt = warmCallLeadFollowUpPrompt({
+      summary: "Brian explained the product.",
+      leadFirst: "Doug",
+      ownerFirst: "Brian",
+      businessName: "North"
+    });
+    expect(prompt).toContain("first person");
+    expect(prompt).toContain("Doug");
+    expect(prompt).toContain("Brian");
+    expect(prompt).not.toContain("\u2014");
+    expect(
+      warmCallLeadFollowUpPrompt({
+        summary: "talked",
         leadFirst: "",
         ownerFirst: "",
-        businessName: "",
-        bookingUrl: "  "
+        businessName: ""
       })
-    ).toBe("Hey, it's me from our team, just tried you.");
+    ).toContain("Do not invent a first name");
+    const good =
+      "Hi Doug, Brian from North here, just following up on your interest in an AI coworker. Feel free to call or text me back anytime!";
+    expect(acceptWarmCallLeadFollowUp(good)).toBe(good);
+    expect(acceptWarmCallLeadFollowUp(`${good} Reply STOP to opt out.`)).toBe(good);
+    expect(acceptWarmCallLeadFollowUp("Call him back")).toBeNull();
+    expect(acceptWarmCallLeadFollowUp("Brian explained the product to you.")).toBeNull();
+    expect(acceptWarmCallLeadFollowUp("I explained the product and asked you to call me back.")).toBe(
+      "I explained the product and asked you to call me back."
+    );
+    expect(acceptWarmCallLeadFollowUp("We said we can take the calls. Text me back.")).toBe(
+      "We said we can take the calls. Text me back."
+    );
+    expect(acceptWarmCallLeadFollowUp("Book here: https://example.com/book/x")).toBeNull();
+    expect(acceptWarmCallLeadFollowUp("See www.example.com/book")).toBeNull();
+    expect(acceptWarmCallLeadFollowUp("Grab calendly.com/brian/intro today")).toBeNull();
+    expect(acceptWarmCallLeadFollowUp("  ")).toBeNull();
+    expect(acceptWarmCallLeadFollowUp(null)).toBeNull();
+    expect(acceptWarmCallLeadFollowUp("Reply STOP to opt out.")).toBeNull();
+    const long = `${"word ".repeat(80)}tail`;
+    const capped = acceptWarmCallLeadFollowUp(long);
+    expect(capped).toBeTruthy();
+    expect((capped ?? "").length).toBeLessThanOrEqual(300);
+    expect(capped).not.toMatch(/tail$/);
+  });
+
+  it("reads quiet hours from the continue-gated text, else the first text", () => {
+    expect(warmCallQuietHoursFromDefinition(null)).toBeNull();
+    expect(warmCallQuietHoursFromDefinition({})).toBeNull();
+    expect(warmCallQuietHoursFromDefinition({ steps: "nope" })).toBeNull();
+    expect(
+      warmCallQuietHoursFromDefinition({
+        steps: [{ type: "send_sms", quietHours: { timezone: 1, noSendAfter: false, resumeAt: null } }]
+      })
+    ).toBeNull();
+    expect(
+      warmCallQuietHoursFromDefinition({
+        steps: [
+          null,
+          { type: "send_sms", body: "hi" },
+          { type: "send_sms", quietHours: { timezone: "", noSendAfter: "20:00", resumeAt: "08:00" } },
+          {
+            type: "send_sms",
+            quietHours: { timezone: "America/Phoenix", noSendAfter: "21:00", resumeAt: "09:00" },
+            when: "bad"
+          },
+          {
+            type: "branch",
+            branches: [
+              {
+                steps: [
+                  {
+                    type: "send_sms",
+                    quietHours: { timezone: "America/Chicago", noSendAfter: "20:00", resumeAt: "08:00" },
+                    when: { var: "warm_call_outcome_continue", equals: "yes" }
+                  }
+                ]
+              }
+            ],
+            else: [
+              {
+                type: "send_sms",
+                quietHours: { timezone: "America/Denver", noSendAfter: "19:00", resumeAt: "07:00" }
+              }
+            ]
+          }
+        ]
+      })
+    ).toEqual({ timezone: "America/Chicago", noSendAfter: "20:00", resumeAt: "08:00" });
+    expect(
+      warmCallQuietHoursFromDefinition({
+        steps: [
+          {
+            type: "send_sms",
+            quietHours: { timezone: "America/Phoenix", noSendAfter: "20:00", resumeAt: "08:00" },
+            when: { var: 4 }
+          }
+        ]
+      })
+    ).toEqual({ timezone: "America/Phoenix", noSendAfter: "20:00", resumeAt: "08:00" });
+  });
+
+  it("strips urls from the personal note", () => {
+    expect(stripWarmCallLeadUrls("Call me https://example.com/book/x today")).toBe("Call me today");
+    expect(stripWarmCallLeadUrls("See www.example.com/a please")).toBe("See please");
+    expect(stripWarmCallLeadUrls("Hi Doug.")).toBe("Hi Doug.");
   });
 
   it("builds a booking URL only for an enabled page", () => {
@@ -151,10 +355,11 @@ describe("warm call outcomes", () => {
       "no_reply",
       "declined",
       "owner_no_answer",
+      "lead_no_answer",
       "failed",
       "tier_blocked"
     ];
-    const outcomes: WarmCallOutcome[] = [...yes, "connected", "lead_no_answer"];
+    const outcomes: WarmCallOutcome[] = [...yes, "connected"];
     for (const outcome of outcomes) {
       expect(warmCallContinues(outcome)).toBe(yes.includes(outcome) ? "yes" : "no");
     }
@@ -486,18 +691,6 @@ describe("warm call dial plan", () => {
     expect(warmFollowUpLanded({ ok: false })).toBe(false);
     expect(warmFollowUpLanded(null)).toBe(false);
     expect(warmFollowUpLanded(undefined)).toBe(false);
-    expect(
-      warmCallResumeContinue({ followUpRequested: true, followUpLanded: true, bookingUrl: "https://x/book/a" })
-    ).toBeUndefined();
-    expect(
-      warmCallResumeContinue({ followUpRequested: true, followUpLanded: true, bookingUrl: "  " })
-    ).toBe("yes");
-    expect(
-      warmCallResumeContinue({ followUpRequested: true, followUpLanded: false, bookingUrl: "https://x/book/a" })
-    ).toBe("yes");
-    expect(
-      warmCallResumeContinue({ followUpRequested: false, followUpLanded: false, bookingUrl: "" })
-    ).toBeUndefined();
   });
 
   it("builds idempotency keys Telnyx will accept", () => {
@@ -641,19 +834,31 @@ describe("resumeWarmCallRun", () => {
     expect(update.context.waiting_call.result).toBe("connected");
   });
 
-  it("keeps the booking text when a missed-lead follow-up did not send", async () => {
+  it("lets a missed lead continue so the flow's booking text still goes out", async () => {
     const { db, calls } = makeDb([
       { data: parked, error: null },
       { data: [{ id: "run-1" }], error: null }
     ]);
-    expect(
-      await resumeWarmCallRun(db, SESSION.flow_run, "lead_no_answer", { continue: "yes" })
-    ).toBe(true);
+    expect(await resumeWarmCallRun(db, SESSION.flow_run, "lead_no_answer")).toBe(true);
     const update = calls.find((c) => c.name === "update")!.args[0] as {
       context: { vars: Record<string, string> };
     };
     expect(update.context.vars.warm_call_outcome).toBe("lead_no_answer");
     expect(update.context.vars.warm_call_outcome_continue).toBe("yes");
+  });
+
+  it("still honors an explicit continue override", async () => {
+    const { db, calls } = makeDb([
+      { data: parked, error: null },
+      { data: [{ id: "run-1" }], error: null }
+    ]);
+    expect(
+      await resumeWarmCallRun(db, SESSION.flow_run, "lead_no_answer", { continue: "no" })
+    ).toBe(true);
+    const update = calls.find((c) => c.name === "update")!.args[0] as {
+      context: { vars: Record<string, string> };
+    };
+    expect(update.context.vars.warm_call_outcome_continue).toBe("no");
   });
 
   it("refuses a missing link, a lookup error, the wrong status, and a lost race", async () => {
