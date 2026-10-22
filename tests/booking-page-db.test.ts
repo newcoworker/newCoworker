@@ -748,6 +748,21 @@ describe("reminder settings and attendee contact", () => {
       attendee_email: "Liz@Example.com",
       attendee_name: "Liz"
     });
+
+    const { client: dashboard, calls: dashboardCalls } = fakeDb([
+      { data: [{ id: "row-1" }], error: null }
+    ]);
+    await stampAttendeeContact(
+      BIZ,
+      "phone:+14805550100",
+      "2026-07-27T16:00:00Z",
+      { email: "liz@example.com", name: "Liz", bookingSource: "dashboard" },
+      dashboard
+    );
+    expect(dashboardCalls.find((c) => c.method === "update")?.args[0]).toMatchObject({
+      booking_source: "dashboard",
+      attendee_email: "liz@example.com"
+    });
   });
 
   it("still stamps provenance with no contact details, and throws on failure", async () => {
