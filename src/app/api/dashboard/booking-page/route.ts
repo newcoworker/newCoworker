@@ -29,7 +29,8 @@ import {
 } from "@/lib/booking-page/db";
 import {
   labelUpcomingGuestWithoutContact,
-  resolveUpcomingBookingGuests
+  resolveUpcomingBookingGuests,
+  type UpcomingBookingGuestSource
 } from "@/lib/booking-page/upcoming-guests";
 import { ensureDefaultMeetingType } from "@/lib/booking-page/meeting-types";
 import { logger } from "@/lib/logger";
@@ -68,29 +69,33 @@ const patchSchema = z.object({
 const actionSchema = z.object({ action: z.literal("rotate") });
 
 /**
- * Guest name plus contact link, for both the first page and a cursor page.
- * A contacts read failure must not take the rest of the page down: the list
- * still renders, labeled from the booking itself, with no link.
+ * Guest name plus contact link. A contacts read failure must not take the
+ * list down: it still renders, labeled from the booking itself, with no link.
  */
-async function upcomingPayload(
+async function labelGuests<T extends UpcomingBookingGuestSource>(
   businessId: string,
-  page: Awaited<ReturnType<typeof listUpcomingBookingsPage>>
+  rows: readonly T[]
 ) {
   try {
-    return {
-      upcoming: await resolveUpcomingBookingGuests(businessId, page.rows),
-      nextCursor: page.nextCursor
-    };
+    return await resolveUpcomingBookingGuests(businessId, rows);
   } catch (err) {
     logger.warn("booking-page: guest labels failed", {
       businessId,
       error: err instanceof Error ? err.message : String(err)
     });
-    return {
-      upcoming: page.rows.map(labelUpcomingGuestWithoutContact),
-      nextCursor: page.nextCursor
-    };
+    return rows.map(labelUpcomingGuestWithoutContact);
   }
+}
+
+/** Guest labels for an upcoming page, including its cursor. */
+async function upcomingPayload(
+  businessId: string,
+  page: Awaited<ReturnType<typeof listUpcomingBookingsPage>>
+) {
+  return {
+    upcoming: await labelGuests(businessId, page.rows),
+    nextCursor: page.nextCursor
+  };
 }
 
 async function authedBusinessId(request: Request): Promise<string> {
@@ -125,7 +130,10 @@ export async function GET(request: Request) {
       // the owner, while the public page keeps failing safe for visitors.
       probeCalendarAvailability(businessId)
     ]);
-    const { upcoming, nextCursor } = await upcomingPayload(businessId, upcomingPage);
+    const [{ upcoming, nextCursor }, recent] = await Promise.all([
+      upcomingPayload(businessId, upcomingPage),
+      labelGuests(businessId, recentPage.rows)
+    ]);
 
     // Auto-provision on first view: the link should already exist when the
     // owner lands on Bookings, not sit behind a create button. Enabled from
@@ -188,7 +196,7 @@ export async function GET(request: Request) {
       availability,
       upcoming,
       nextCursor,
-      recent: recentPage.rows,
+      recent,
       roster,
       implicitOwner
     });

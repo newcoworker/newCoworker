@@ -1,5 +1,5 @@
 /**
- * Guest labels for the Bookings dashboard upcoming list.
+ * Guest labels for the Bookings dashboard lists (upcoming and recent).
  *
  * Each row shows a person's name and, when we can find that person in the
  * same business, links to their contact page. The label is resolved in

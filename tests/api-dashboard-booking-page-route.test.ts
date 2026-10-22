@@ -116,6 +116,8 @@ describe("GET /api/dashboard/booking-page", () => {
         {
           id: "recent-1",
           attendee_key: "phone:+14805550123",
+          attendee_name: null,
+          attendee_email: null,
           start_at: "2026-10-21T15:00:00.000Z",
           event_id: "evt-1",
           zoom_meeting_id: "99",
@@ -224,20 +226,42 @@ describe("GET /api/dashboard/booking-page", () => {
       start_at: "2026-12-01T15:00:00.000Z",
       event_id: "evt-1",
       zoom_meeting_id: null,
-      meet_join_url: null
+      meet_join_url: null,
+      attendance_status: null
+    };
+    const recent = {
+      id: "recent-1",
+      attendee_key: "phone:+17190000099",
+      attendee_name: "Rae",
+      attendee_email: null,
+      start_at: "2026-10-21T15:00:00.000Z",
+      event_id: "evt-r",
+      zoom_meeting_id: null,
+      meet_join_url: null,
+      attendance_status: "attended" as const
     };
     mockUpcoming.mockResolvedValue({ rows: [row], nextCursor: "2026-12-01T15:00:00.000Z|book-1" });
-    mockGuests.mockResolvedValue([
-      { ...row, guest_label: "Ada Lovelace", contact_href: "/dashboard/customers/%2B17196960714" }
-    ] as never);
+    mockRecent.mockResolvedValue({ rows: [recent], nextCursor: null });
+    mockGuests.mockImplementation(async (_businessId, rows) =>
+      rows.map((entry) => ({
+        ...entry,
+        guest_label: entry.attendee_name === "Rae" ? "Rae" : "Ada Lovelace",
+        contact_href:
+          entry.attendee_name === "Rae"
+            ? "/dashboard/customers/%2B17190000099"
+            : "/dashboard/customers/%2B17196960714"
+      }))
+    );
 
     const first = await get();
     expect(mockGuests).toHaveBeenCalledWith(BIZ, [row]);
+    expect(mockGuests).toHaveBeenCalledWith(BIZ, [recent]);
     expect(await first.json()).toMatchObject({
       data: {
         upcoming: [
           { guest_label: "Ada Lovelace", contact_href: "/dashboard/customers/%2B17196960714" }
         ],
+        recent: [{ guest_label: "Rae", contact_href: "/dashboard/customers/%2B17190000099" }],
         nextCursor: "2026-12-01T15:00:00.000Z|book-1"
       }
     });
@@ -268,9 +292,22 @@ describe("GET /api/dashboard/booking-page", () => {
       start_at: "2026-12-01T15:00:00.000Z",
       event_id: "evt-1",
       zoom_meeting_id: null,
-      meet_join_url: null
+      meet_join_url: null,
+      attendance_status: null
+    };
+    const recent = {
+      id: "recent-1",
+      attendee_key: "email:rae@example.com",
+      attendee_name: null,
+      attendee_email: "rae@example.com",
+      start_at: "2026-10-21T15:00:00.000Z",
+      event_id: "evt-r",
+      zoom_meeting_id: null,
+      meet_join_url: null,
+      attendance_status: "no_show" as const
     };
     mockUpcoming.mockResolvedValue({ rows: [row], nextCursor: "cur" });
+    mockRecent.mockResolvedValue({ rows: [recent], nextCursor: null });
     mockGuests.mockRejectedValue(new Error("contacts down"));
 
     const first = await get();
@@ -279,6 +316,13 @@ describe("GET /api/dashboard/booking-page", () => {
       data: {
         page: { id: "page-1" },
         upcoming: [{ guest_label: "Pat", contact_href: null }],
+        recent: [
+          {
+            guest_label: "rae@example.com",
+            contact_href: null,
+            attendance_status: "no_show"
+          }
+        ],
         nextCursor: "cur"
       }
     });

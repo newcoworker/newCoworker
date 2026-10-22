@@ -852,7 +852,16 @@ export function BookingPageManager({
           <ul className="mt-3 divide-y divide-parchment/10">
             {state.recent.map((b) => (
               <li key={b.id} className="flex flex-wrap items-center gap-3 py-2 text-sm">
-                <span className="font-mono text-parchment/80">{b.attendee_key}</span>
+                {b.contact_href ? (
+                  <Link
+                    href={b.contact_href}
+                    className="min-w-0 truncate text-parchment/80 underline decoration-parchment/30 underline-offset-2 hover:text-claw-green"
+                  >
+                    {b.guest_label}
+                  </Link>
+                ) : (
+                  <span className="min-w-0 truncate text-parchment/80">{b.guest_label}</span>
+                )}
                 <span className="text-parchment/60">
                   {new Date(b.start_at).toLocaleString()}
                 </span>

@@ -528,6 +528,7 @@ describe("listUpcomingBookingsPage", () => {
     const selected = chains[0]?.calls.find((call) => call.method === "select")?.args[0];
     expect(selected).toContain("attendee_name");
     expect(selected).toContain("attendee_email");
+    expect(selected).toContain("attendance_status");
 
     const empty = scripted([{ data: null, error: null }]);
     await expect(listUpcomingBookingsPage("biz", { limit: 0 }, empty.db as never)).resolves.toEqual({
