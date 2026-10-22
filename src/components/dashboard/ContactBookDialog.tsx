@@ -110,6 +110,7 @@ export function ContactBookDialog({
   const [booked, setBooked] = useState<Booked | null>(null);
   const searchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const searchGen = useRef(0);
+  const slotGen = useRef(0);
   const meetingsLoaded = useRef(false);
 
   const active = contact ?? picked;
@@ -145,6 +146,10 @@ export function ContactBookDialog({
   }
 
   async function loadSlots(id: string, customerE164: string) {
+    // The meeting picker is usable while the first type's slots are still
+    // loading. A slower response must not overwrite the type the owner
+    // switched to, or clear that newer request's spinner.
+    const gen = ++slotGen.current;
     setLoadingSlots(true);
     setSlots(null);
     setSlotIso(null);
@@ -154,11 +159,13 @@ export function ContactBookDialog({
       const res = await fetch(
         `${bookEndpoint(businessId, customerE164)}&meetingTypeId=${encodeURIComponent(id)}`
       );
+      if (slotGen.current !== gen) return;
       const json = (await res.json()) as {
         ok?: boolean;
         data?: { timezone?: string; slots?: Slot[] };
         error?: ApiError;
       };
+      if (slotGen.current !== gen) return;
       if (!json.ok || !json.data?.slots) {
         setError(json.error?.detail === "payment_required" ? t("paymentRequired") : t("slotsFailed"));
         setSlots([]);
@@ -168,10 +175,11 @@ export function ContactBookDialog({
       setTimezone(json.data.timezone ?? "UTC");
       setSlots(json.data.slots);
     } catch {
+      if (slotGen.current !== gen) return;
       setError(t("slotsFailed"));
       setSlots([]);
     } finally {
-      setLoadingSlots(false);
+      if (slotGen.current === gen) setLoadingSlots(false);
     }
   }
 
@@ -380,6 +388,8 @@ export function ContactBookDialog({
             type="button"
             className="text-xs text-parchment/50 hover:text-parchment"
             onClick={() => {
+              slotGen.current += 1;
+              setLoadingSlots(false);
               setPicked(null);
               setSlots(null);
               setSlotIso(null);

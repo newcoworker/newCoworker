@@ -33,6 +33,14 @@ describe("contact book dialog", () => {
     expect(page).toContain("canBook={canBook}");
   });
 
+  it("ignores a slot response that is no longer the request in flight", () => {
+    expect(dialog).toContain("const slotGen = useRef(0)");
+    expect(dialog).toContain("const gen = ++slotGen.current");
+    expect(dialog).toContain("if (slotGen.current !== gen) return");
+    expect(dialog).toContain("if (slotGen.current === gen) setLoadingSlots(false)");
+    expect(dialog).toContain("slotGen.current += 1");
+  });
+
   it("names the action in both catalogs", () => {
     for (const catalog of [en, es]) {
       expect(catalog).toContain("bookContact");
