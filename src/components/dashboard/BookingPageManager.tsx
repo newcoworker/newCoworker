@@ -44,10 +44,12 @@ type PageRow = {
 type RosterMember = { id: string; name: string };
 
 type UpcomingRow = {
+  id: string;
   attendee_key: string;
   start_at: string;
   zoom_meeting_id: string | null;
   meet_join_url: string | null;
+  attendance_status: "attended" | "no_show" | "unknown" | null;
 };
 
 type LoadState = {
@@ -56,6 +58,7 @@ type LoadState = {
   availability: "ok" | "unreadable" | "unsupported" | "not_connected";
   upcoming: UpcomingRow[];
   nextCursor: string | null;
+  recent: UpcomingRow[];
   roster: RosterMember[];
   /**
    * Set when the roster is exactly one ACTIVE member who is provably the
@@ -94,6 +97,8 @@ export function BookingPageManager({
   const [meetingsKey, setMeetingsKey] = useState(0);
   const [loadingMore, setLoadingMore] = useState(false);
   const [moreError, setMoreError] = useState<string | null>(null);
+  const [savingAttendanceId, setSavingAttendanceId] = useState<string | null>(null);
+  const [attendanceError, setAttendanceError] = useState<string | null>(null);
 
   const api = `/api/dashboard/booking-page?businessId=${encodeURIComponent(businessId)}`;
 
@@ -188,6 +193,43 @@ export function BookingPageManager({
       // Clipboard denied: the URL is visible and selectable next to the button.
     }
   }, [publicUrl]);
+
+  const saveAttendance = useCallback(
+    async (bookingId: string, attendanceStatus: "attended" | "no_show" | "unknown") => {
+      setSavingAttendanceId(bookingId);
+      setAttendanceError(null);
+      try {
+        const res = await fetch(
+          `/api/dashboard/booking-attendance?businessId=${encodeURIComponent(businessId)}`,
+          {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ bookingId, attendanceStatus })
+          }
+        );
+        const body = await res.json();
+        if (!res.ok || !body.ok) {
+          setAttendanceError(t("attendanceSaveError"));
+          return;
+        }
+        setState((prev) => {
+          if (!prev) return prev;
+          const apply = (row: UpcomingRow) =>
+            row.id === bookingId ? { ...row, attendance_status: attendanceStatus } : row;
+          return {
+            ...prev,
+            recent: prev.recent.map(apply),
+            upcoming: prev.upcoming.map(apply)
+          };
+        });
+      } catch {
+        setAttendanceError(t("attendanceSaveError"));
+      } finally {
+        setSavingAttendanceId(null);
+      }
+    },
+    [businessId, t]
+  );
 
   if (loadFailed) {
     return (
@@ -783,6 +825,47 @@ export function BookingPageManager({
               .finally(() => setLoadingMore(false));
           }}
         />
+      </Card>
+
+      <Card className="p-5">
+        <h2 className="text-lg font-semibold text-parchment">{t("recentTitle")}</h2>
+        <p className="mt-1 text-sm text-parchment/60">{t("recentHint")}</p>
+        {attendanceError && (
+          <p className="mt-2 text-sm text-red-300" role="alert">
+            {attendanceError}
+          </p>
+        )}
+        {state.recent.length === 0 ? (
+          <p className="mt-3 text-sm text-parchment/60">{t("recentEmpty")}</p>
+        ) : (
+          <ul className="mt-3 divide-y divide-parchment/10">
+            {state.recent.map((b) => (
+              <li key={b.id} className="flex flex-wrap items-center gap-3 py-2 text-sm">
+                <span className="font-mono text-parchment/80">{b.attendee_key}</span>
+                <span className="text-parchment/60">
+                  {new Date(b.start_at).toLocaleString()}
+                </span>
+                <label className="ml-auto flex items-center gap-2 text-parchment/70">
+                  {t("attendanceLabel")}
+                  <select
+                    className={select}
+                    value={b.attendance_status ?? "unknown"}
+                    disabled={savingAttendanceId === b.id}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      if (next !== "attended" && next !== "no_show" && next !== "unknown") return;
+                      void saveAttendance(b.id, next);
+                    }}
+                  >
+                    <option value="attended">{t("attendanceAttended")}</option>
+                    <option value="no_show">{t("attendanceNoShow")}</option>
+                    <option value="unknown">{t("attendanceUnknown")}</option>
+                  </select>
+                </label>
+              </li>
+            ))}
+          </ul>
+        )}
       </Card>
 
       {/* Provider-agnostic on purpose: Vagaro/Acuity tenants see the

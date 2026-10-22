@@ -215,7 +215,36 @@ export default function ZoomReviewTestPlanPage() {
             </p>
           </Step>
 
-          <Step n={8} title="Remove the integration">
+          <Step n={8} title="Booking attendance when a meeting ends">
+            <p>
+              This step exercises the{" "}
+              <code className="text-xs text-claw-green">meeting.ended</code> event
+              subscription and the granular scope{" "}
+              <code className="text-xs text-claw-green">
+                meeting:read:list_past_participants
+              </code>
+              . Book an appointment that creates a Zoom meeting (Dashboard → Bookings,
+              or a test booking on the public page), join it as the host, and either
+              have a second person stay for at least three minutes or end it with only
+              the host in the room.
+            </p>
+            <p>
+              Expected: when Zoom delivers <code className="text-xs">meeting.ended</code>,
+              the app calls{" "}
+              <code className="text-xs text-claw-green">
+                GET /past_meetings/&#123;uuid&#125;/participants
+              </code>
+              . A guest who stayed at least three minutes marks the booking attended and
+              adds the contact tag Call Done. No guest, or a guest who stayed under
+              three minutes, marks the booking no-show and adds the tag No-show. Dashboard
+              → Bookings lists the appointment under Recent bookings, where the attendance
+              value can be corrected by hand. A later delivery of the same meeting does
+              not add the tag again. If the scope is not on the token, attendance stays
+              unmarked, nothing is tagged, and the owner sees a warning to reconnect Zoom.
+            </p>
+          </Step>
+
+          <Step n={9} title="Remove the integration">
             <p>
               Back on <b>Dashboard → Integrations</b>, click <b>Disconnect</b> on the Zoom card and
               confirm. Expected: the card returns to its disconnected state; our server revokes the

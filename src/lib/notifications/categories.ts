@@ -8,6 +8,8 @@
  * they are the escalation path of last resort.
  */
 
+import { ZOOM_ATTENDANCE_SCOPE_KIND } from "@/lib/bookings/attendance-core";
+
 export type NotificationCategory = "leads" | "team" | "system" | "general";
 
 /** Kind → category. Unknown/future kinds default to the ungated "general". */
@@ -33,6 +35,7 @@ export function resolveNotificationCategory(kind: string): NotificationCategory 
     // A carrier-dead number is the tenant's to act on (call another way,
     // fix the lead). Muting leads must not hide it.
     case "number_not_reachable":
+    case ZOOM_ATTENDANCE_SCOPE_KIND:
       return "system";
     default:
       return "general";

@@ -22,6 +22,7 @@ import { rateLimit } from "@/lib/rate-limit";
 import {
   BookingPageValidationError,
   getBookingPageForBusiness,
+  listRecentBookingsPage,
   listUpcomingBookingsPage,
   rotateBookingPageToken,
   upsertBookingPage
@@ -87,10 +88,11 @@ export async function GET(request: Request) {
       });
     }
 
-    const [existingPage, conn, upcomingPage, availability] = await Promise.all([
+    const [existingPage, conn, upcomingPage, recentPage, availability] = await Promise.all([
       getBookingPageForBusiness(businessId),
       resolveCalendarConnection(businessId),
       listUpcomingBookingsPage(businessId),
+      listRecentBookingsPage(businessId),
       // Live free/busy probe: surfaces a connection that can write events
       // but cannot READ availability (missing Calendar consent scope) to
       // the owner, while the public page keeps failing safe for visitors.
@@ -159,6 +161,7 @@ export async function GET(request: Request) {
       availability,
       upcoming,
       nextCursor: upcomingPage.nextCursor,
+      recent: recentPage.rows,
       roster,
       implicitOwner
     });

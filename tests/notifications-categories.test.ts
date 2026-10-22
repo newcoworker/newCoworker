@@ -26,6 +26,7 @@ describe("resolveNotificationCategory", () => {
     expect(resolveNotificationCategory("contact_email_bounce")).toBe("system");
     expect(resolveNotificationCategory("do_not_contact")).toBe("system");
     expect(resolveNotificationCategory("number_not_reachable")).toBe("system");
+    expect(resolveNotificationCategory("zoom_attendance_scope")).toBe("system");
   });
 
   it("defaults unknown/future kinds to the ungated general category", () => {

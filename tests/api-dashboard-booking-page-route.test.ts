@@ -18,6 +18,7 @@ vi.mock("@/lib/booking-page/db", async () => {
     BookingPageValidationError: actual.BookingPageValidationError,
     getBookingPageForBusiness: vi.fn(),
     listUpcomingBookingsPage: vi.fn(),
+    listRecentBookingsPage: vi.fn(),
     rotateBookingPageToken: vi.fn(),
     upsertBookingPage: vi.fn()
   };
@@ -34,6 +35,7 @@ import { getAuthUser, requireBusinessRole } from "@/lib/auth";
 import { rateLimit } from "@/lib/rate-limit";
 import {
   getBookingPageForBusiness,
+  listRecentBookingsPage,
   listUpcomingBookingsPage,
   upsertBookingPage
 } from "@/lib/booking-page/db";
@@ -54,6 +56,7 @@ const mockGetPage = vi.mocked(getBookingPageForBusiness);
 const mockUpsert = vi.mocked(upsertBookingPage);
 const mockEnsureMeeting = vi.mocked(ensureDefaultMeetingType);
 const mockUpcoming = vi.mocked(listUpcomingBookingsPage);
+const mockRecent = vi.mocked(listRecentBookingsPage);
 const mockProbe = vi.mocked(probeCalendarAvailability);
 const mockConn = vi.mocked(resolveCalendarConnection);
 const mockRoster = vi.mocked(listTeamMembers);
@@ -74,6 +77,7 @@ beforeEach(() => {
   mockUpsert.mockResolvedValue(page);
   mockEnsureMeeting.mockResolvedValue({ meetingType: null, pageQuestionsCleared: false });
   mockUpcoming.mockResolvedValue({ rows: [], nextCursor: null });
+  mockRecent.mockResolvedValue({ rows: [], nextCursor: null });
   mockProbe.mockResolvedValue("ok" as never);
   mockConn.mockResolvedValue(null as never);
   mockRoster.mockResolvedValue([]);
@@ -83,10 +87,31 @@ beforeEach(() => {
 
 describe("GET /api/dashboard/booking-page", () => {
   it("gives an existing page its first meeting on the way out", async () => {
+    mockRecent.mockResolvedValue({
+      rows: [
+        {
+          id: "recent-1",
+          attendee_key: "phone:+14805550123",
+          start_at: "2026-10-21T15:00:00.000Z",
+          event_id: "evt-1",
+          zoom_meeting_id: "99",
+          meet_join_url: null,
+          attendance_status: "no_show"
+        }
+      ],
+      nextCursor: null
+    });
     const res = await get();
     expect(res.status).toBe(200);
-    expect(await res.json()).toMatchObject({ ok: true, data: { page: { id: "page-1" } } });
+    expect(await res.json()).toMatchObject({
+      ok: true,
+      data: {
+        page: { id: "page-1" },
+        recent: [{ id: "recent-1", attendance_status: "no_show" }]
+      }
+    });
     expect(mockEnsureMeeting).toHaveBeenCalledWith(page);
+    expect(mockRecent).toHaveBeenCalledWith(BIZ);
     // The page already existed, so nothing was created for it.
     expect(mockUpsert).not.toHaveBeenCalled();
   });
