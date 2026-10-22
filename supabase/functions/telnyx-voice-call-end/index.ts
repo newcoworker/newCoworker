@@ -39,7 +39,6 @@ import {
   warmCallFailureLegIdempotencyKey,
   warmCallFailurePhrase,
   warmCallPlaceFailureText,
-  warmCallFollowUpIdempotencyKey,
   warmCallKeepsMachineLeg,
   warmCallLeadAmd,
   warmCallLeadDial,
@@ -47,10 +46,9 @@ import {
   warmCallOnLeadAnswer,
   warmCallOnOwnerAnswer,
   warmCallOwnerContext,
-  warmCallResumeContinue,
-  warmFollowUpLanded,
   type WarmCallSession
 } from "../_shared/ai_flows/warm_call.ts";
+import { sendWarmCallLeadFollowUp } from "../_shared/warm_call_lead_sms.ts";
 import { sendRingoutOwnerSms } from "../_shared/voice_ringout_owner_sms.ts";
 import { bridgeHttpOrigin, postEarlyVoiceSetup } from "../_shared/voice_early_setup.ts";
 import {
@@ -365,47 +363,60 @@ async function dialWarmLead(
   });
 }
 
-/** True only when the missed-lead text was accepted. A miss must not suppress the booking step. */
+async function stampWarmLeadPending(
+  supabase: HandoffDeps["supabase"],
+  ownerLegId: string
+): Promise<void> {
+  if (!ownerLegId) return;
+  const { error } = await supabase.rpc("voice_session_context_merge", {
+    p_call_control_id: ownerLegId,
+    p_patch: { warm_lead_followup: "pending_summary" }
+  });
+  if (error) console.error("warm call: pending summary stamp failed", error);
+}
+
+async function clearWarmLeadPending(
+  supabase: HandoffDeps["supabase"],
+  ownerLegId: string
+): Promise<void> {
+  if (!ownerLegId) return;
+  const { error } = await supabase.rpc("voice_session_context_merge", {
+    p_call_control_id: ownerLegId,
+    p_patch: { warm_lead_followup: null }
+  });
+  if (error) console.error("warm call: clear pending summary failed", error);
+}
+
+/**
+ * Ring-out: there is no voicemail to rewrite, so the short generic note
+ * goes out now. A mailbox does not use this. It waits for the summary.
+ * The flow's booking text is independent of whether this note lands.
+ */
 async function sendWarmFollowUp(
   supabase: HandoffDeps["supabase"],
   apiKey: string,
   businessId: string,
   warm: WarmCallSession
-): Promise<boolean> {
-  const text = warm.follow_up_body.trim();
-  if (!text || !warm.lead_e164) return false;
-  const { data } = await supabase
-    .from("business_telnyx_settings")
-    .select("telnyx_messaging_profile_id, telnyx_sms_from_e164")
-    .eq("business_id", businessId)
-    .maybeSingle();
-  const row = data as {
-    telnyx_messaging_profile_id?: string | null;
-    telnyx_sms_from_e164?: string | null;
-  } | null;
-  const profile = (row?.telnyx_messaging_profile_id ?? "").trim();
-  const from = (row?.telnyx_sms_from_e164 ?? "").trim();
-  if (!profile) {
-    console.error("warm call: no messaging profile for follow-up");
-    return false;
-  }
+): Promise<void> {
   try {
-    const sent = await telnyxSendSms({
+    const result = await sendWarmCallLeadFollowUp(supabase, {
+      businessId,
+      callControlId: warm.owner_leg_id,
+      runId: warm.flow_run.run_id,
+      leadE164: warm.lead_e164,
+      leadFirst: warm.lead_first,
+      ownerE164: warm.owner_e164,
+      storedOwnerFirst: warm.owner_first,
+      fallbackBusinessName: warm.business_name,
+      summary: null,
       apiKey,
-      messagingProfileId: profile,
-      ...(from ? { fromE164: from } : {}),
-      toE164: warm.lead_e164,
-      text,
-      idempotencyKey: warmCallFollowUpIdempotencyKey(warm.flow_run.run_id)
+      baseUrl: Deno.env.get("NEXT_PUBLIC_APP_URL")
     });
-    if (!warmFollowUpLanded(sent)) {
-      console.error("warm call: follow-up sms rejected", sent.status);
-      return false;
+    if (result.status === "failed") {
+      console.error("warm call: follow-up", result.reason);
     }
-    return true;
   } catch (e) {
     console.error("warm call: follow-up sms failed", e);
-    return false;
   }
 }
 
@@ -1007,8 +1018,10 @@ async function handleMachineDetection(
       });
       if (action === "clear") {
         await clearProvisionalMachine(supabase, callControlId, { ios_screening: screening });
+        if (amdWarm?.owner_leg_id) await clearWarmLeadPending(supabase, amdWarm.owner_leg_id);
       } else if (action === "stamp") {
         await stampMachine(supabase, callControlId);
+        if (amdWarm?.owner_leg_id) await stampWarmLeadPending(supabase, amdWarm.owner_leg_id);
       }
       return jsonOk("warm_call_machine_kept");
     }
@@ -1916,14 +1929,15 @@ async function handleHandoffLifecycle(
         leadDialed: flags.leadDialed,
         ownerMachine
       });
-      let followUpLanded = true;
       if (decision.sendFollowUp) {
-        followUpLanded = await sendWarmFollowUp(
-          supabase,
-          deps.apiKey,
-          (obSess?.business_id ?? "").trim() || outbound.businessId,
-          warmHangup
-        );
+        const businessId = (obSess?.business_id ?? "").trim() || outbound.businessId;
+        if (machine) {
+          // The owner is leaving a voicemail. The lead text waits for the
+          // summary of that leg. Ring-out (no machine) sends the generic now.
+          await stampWarmLeadPending(supabase, warmHangup.owner_leg_id);
+        } else {
+          await sendWarmFollowUp(supabase, deps.apiKey, businessId, warmHangup);
+        }
       }
       if (decision.hangupOwner && warmHangup.owner_leg_id) {
         try {
@@ -1943,18 +1957,7 @@ async function handleHandoffLifecycle(
         }
       }
       if (decision.resume) {
-        await resumeWarmCallRun(
-          supabase,
-          warmHangup.flow_run,
-          decision.resume,
-          warmCallResumeContinue({
-            followUpRequested: decision.sendFollowUp,
-            followUpLanded,
-            bookingUrl: warmHangup.booking_url
-          })
-            ? { continue: "yes" as const }
-            : undefined
-        );
+        await resumeWarmCallRun(supabase, warmHangup.flow_run, decision.resume);
       }
     } else if (obCtx.flow_run) {
       // A machine picking up ANSWERS the leg, so answer_issued_at is set and

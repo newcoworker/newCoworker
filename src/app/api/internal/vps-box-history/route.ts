@@ -5,11 +5,48 @@ import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { HostingerClient, DEFAULT_HOSTINGER_BASE_URL } from "@/lib/hostinger/client";
 import { insertBoxEvents } from "@/lib/vps/box-events";
 import { runHostingerHistorySweep } from "@/lib/vps/hostinger-box-snapshot";
+import { logger } from "@/lib/logger";
 
 export const maxDuration = 60;
 export const runtime = "nodejs";
 
 type BizRow = { id: string; hostinger_vps_id: string | null; status: string | null };
+
+type QueryError = {
+  message?: string;
+  code?: string;
+  details?: string | null;
+  hint?: string | null;
+};
+
+/** Thrown only for a failed database read, so the response can name the failure without echoing the driver text. */
+class VpsBoxHistoryQueryError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "VpsBoxHistoryQueryError";
+  }
+}
+
+function isStatementTimeout(error: QueryError, message: string): boolean {
+  return error.code === "57014" || /statement timeout/i.test(message);
+}
+
+function throwQueryError(scope: string, error: QueryError): never {
+  const message =
+    typeof error.message === "string" && error.message.trim()
+      ? error.message
+      : "unknown database error";
+  logger.error("vps-box-history database query failed", {
+    scope,
+    code: typeof error.code === "string" ? error.code : null,
+    errorMessage: message,
+    details: error.details ?? null,
+    hint: error.hint ?? null
+  });
+  throw new VpsBoxHistoryQueryError(
+    isStatementTimeout(error, message) ? "Database statement timeout" : "Database query failed"
+  );
+}
 
 async function runSweep(request: Request): Promise<Response> {
   if (!assertCronAuth(request)) {
@@ -34,7 +71,7 @@ async function runSweep(request: Request): Promise<Response> {
           .select("id, hostinger_vps_id, status")
           .not("hostinger_vps_id", "is", null)
           .limit(200);
-        if (error) throw new Error(error.message);
+        if (error) throwQueryError("businesses", error);
         return (data ?? []) as BizRow[];
       },
       listRecentActions: async () => {
@@ -44,7 +81,7 @@ async function runSweep(request: Request): Promise<Response> {
           .eq("kind", "hostinger_actions")
           .order("observed_at", { ascending: false })
           .limit(500);
-        if (error) throw new Error(error.message);
+        if (error) throwQueryError("vps_box_events", error);
         return (data ?? []) as { business_id: string; observed_at: string }[];
       },
       listActions: (vmId) => client.listActions(vmId),
@@ -55,6 +92,9 @@ async function runSweep(request: Request): Promise<Response> {
     });
     return successResponse(result);
   } catch (err) {
+    if (err instanceof VpsBoxHistoryQueryError) {
+      return errorResponse("DB_ERROR", err.message, 500);
+    }
     return handleRouteError(err);
   }
 }

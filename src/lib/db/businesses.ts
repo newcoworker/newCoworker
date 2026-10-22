@@ -102,6 +102,21 @@ export type BusinessRow = {
    */
   google_meet_enabled?: boolean;
   /**
+   * Owner switch: publish this business's scheduled Facebook posts.
+   * Default true. Still requires the platform master switch
+   * `blog_settings.facebook_page_publish_enabled`, a marketing-automation
+   * tier, and pages_manage_posts. Off leaves Facebook rows scheduled.
+   */
+  facebook_publish_enabled?: boolean;
+  /**
+   * Owner switch: publish this business's scheduled Instagram posts.
+   * Default true, so existing businesses keep publishing. Still requires
+   * the platform master switch `blog_settings.instagram_page_publish_enabled`,
+   * a marketing-automation tier, and instagram_content_publish. Off leaves
+   * Instagram rows scheduled.
+   */
+  instagram_publish_enabled?: boolean;
+  /**
    * Per-day open/close windows (Settings → Business profile). Shape is
    * validated app-side, see src/lib/business-profile/profile.ts. Rendered
    * into business_configs.profile_md for prompt composition.
@@ -343,6 +358,78 @@ export async function updateGoogleMeetEnabled(
     .update({ google_meet_enabled: enabled })
     .eq("id", id);
   if (error) throw new Error(`updateGoogleMeetEnabled: ${error.message}`);
+}
+
+/**
+ * Whether this business wants its scheduled Facebook posts to go live.
+ *
+ * Fails CLOSED: an unreadable row answers false, so a DB hiccup does not
+ * publish or queue a Facebook post for a tenant who turned the switch off.
+ * The column itself defaults to true. A missing row is not a business, so
+ * that also answers false. Callers that already hold the business row
+ * should read `facebook_publish_enabled` on it instead of calling this.
+ */
+export async function isFacebookPublishEnabled(
+  id: string,
+  client?: SupabaseClient
+): Promise<boolean> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { data, error } = await db
+    .from("businesses")
+    .select("facebook_publish_enabled")
+    .eq("id", id)
+    .maybeSingle();
+  if (error || !data) return false;
+  return (data as { facebook_publish_enabled?: unknown }).facebook_publish_enabled === true;
+}
+
+export async function updateFacebookPublishEnabled(
+  id: string,
+  enabled: boolean,
+  client?: SupabaseClient
+): Promise<void> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { error } = await db
+    .from("businesses")
+    .update({ facebook_publish_enabled: enabled })
+    .eq("id", id);
+  if (error) throw new Error(`updateFacebookPublishEnabled: ${error.message}`);
+}
+
+/**
+ * Whether this business wants its scheduled Instagram posts to go live.
+ *
+ * Fails CLOSED: an unreadable row answers false, so a DB hiccup does not
+ * publish or queue an Instagram post for a tenant who turned the switch off.
+ * The column itself defaults to true. A missing row is not a business, so
+ * that also answers false. Callers that already hold the business row
+ * should read `instagram_publish_enabled` on it instead of calling this.
+ */
+export async function isInstagramPublishEnabled(
+  id: string,
+  client?: SupabaseClient
+): Promise<boolean> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { data, error } = await db
+    .from("businesses")
+    .select("instagram_publish_enabled")
+    .eq("id", id)
+    .maybeSingle();
+  if (error || !data) return false;
+  return (data as { instagram_publish_enabled?: unknown }).instagram_publish_enabled === true;
+}
+
+export async function updateInstagramPublishEnabled(
+  id: string,
+  enabled: boolean,
+  client?: SupabaseClient
+): Promise<void> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { error } = await db
+    .from("businesses")
+    .update({ instagram_publish_enabled: enabled })
+    .eq("id", id);
+  if (error) throw new Error(`updateInstagramPublishEnabled: ${error.message}`);
 }
 
 export async function getBusiness(id: string, client?: SupabaseClient): Promise<BusinessRow | null> {

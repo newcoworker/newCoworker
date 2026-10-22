@@ -419,7 +419,15 @@ type UpcomingBookingRow = {
   event_id: string | null;
   zoom_meeting_id: string | null;
   meet_join_url: string | null;
+  /** attended, no_show, unknown, or null when Zoom has not reported yet. */
+  attendance_status: "attended" | "no_show" | "unknown" | null;
 };
+
+/** How far back the Bookings page lists past appointments with attendance. */
+const RECENT_BOOKING_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+
+const BOOKING_LIST_COLUMNS =
+  "id,attendee_key,start_at,event_id,zoom_meeting_id,meet_join_url,attendance_status";
 
 /**
  * Upcoming bookings from the dedupe ledger (soonest first), the Bookings
@@ -452,7 +460,7 @@ export async function listUpcomingBookingsPage(
   const limit = Math.max(1, Math.min(options.limit ?? DASHBOARD_PAGE_SIZE, 100));
   let q = db
     .from("calendar_booking_dedupe")
-    .select("id,attendee_key,start_at,event_id,zoom_meeting_id,meet_join_url")
+    .select(BOOKING_LIST_COLUMNS)
     .eq("business_id", businessId)
     .not("event_id", "is", null)
     .gte("start_at", new Date().toISOString());
@@ -469,6 +477,37 @@ export async function listUpcomingBookingsPage(
     at: row.start_at,
     id: row.id
   }));
+}
+
+/**
+ * Confirmed bookings from the last 30 days, newest first. This is where
+ * Zoom attendance shows up: an upcoming row leaves the other list once the
+ * meeting's start time has passed.
+ */
+export async function listRecentBookingsPage(
+  businessId: string,
+  options: { limit?: number; now?: Date } = {},
+  client?: SupabaseClient
+): Promise<UpcomingBookingPage> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const limit = Math.max(1, Math.min(options.limit ?? DASHBOARD_PAGE_SIZE, 100));
+  const now = options.now ?? new Date();
+  const since = new Date(now.getTime() - RECENT_BOOKING_WINDOW_MS).toISOString();
+  const { data, error } = await db
+    .from("calendar_booking_dedupe")
+    .select(BOOKING_LIST_COLUMNS)
+    .eq("business_id", businessId)
+    .not("event_id", "is", null)
+    .gte("start_at", since)
+    .lt("start_at", now.toISOString())
+    .order("start_at", { ascending: false })
+    .order("id", { ascending: false })
+    .limit(limit);
+  if (error) throw new Error(`listRecentBookingsPage: ${error.message}`);
+  return {
+    rows: (data ?? []) as UpcomingBookingPage["rows"],
+    nextCursor: null
+  };
 }
 
 export type PlatformBookingRecord =
@@ -654,6 +693,13 @@ export async function deleteManagedBooking(
 export const BOOKING_PAGE_SOURCE = "booking_page";
 
 /**
+ * Owner-created from the contact page. Same reminder, confirmation, and
+ * calendar behavior as a page booking, and a different value so analytics
+ * can tell the two apart.
+ */
+export const DASHBOARD_BOOKING_SOURCE = "dashboard";
+
+/**
  * Record who the booking is for, and that it came from the public page.
  *
  * Two jobs, one write, because reminders need both: the ledger's
@@ -679,6 +725,11 @@ export async function stampAttendeeContact(
     intakeAnswers?: Record<string, string | string[]> | null;
     /** Which meeting type was booked; null on the typeless page flow. */
     meetingTypeId?: string | null;
+    /**
+     * Ledger provenance. Omitted means the public page. The dashboard
+     * contact action passes `dashboard`.
+     */
+    bookingSource?: string | null;
   },
   client?: SupabaseClient
 ): Promise<boolean> {
@@ -688,7 +739,7 @@ export async function stampAttendeeContact(
   const { data, error } = await db
     .from("calendar_booking_dedupe")
     .update({
-      booking_source: BOOKING_PAGE_SOURCE,
+      booking_source: contact.bookingSource ?? BOOKING_PAGE_SOURCE,
       ...(contact.assigneeMemberId === undefined
         ? {}
         : { assignee_member_id: contact.assigneeMemberId }),

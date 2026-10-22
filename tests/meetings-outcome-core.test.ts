@@ -18,6 +18,8 @@ import {
   parseMeetingActionItems,
   type MeetingOutcome,
   isIdentityMatch,
+  buildBookingTranscriptNote,
+  shouldReconsiderInternalBooking,
   unclearMayLinkDocument,
   unclearMayWriteRecord,
   MEETING_TRANSCRIPT_CLIP_MARKER,
@@ -382,5 +384,63 @@ describe("buildMeetingClassifyInput", () => {
     const tail = buildMeetingClassifyInput(oneLine, { maxChars: 300 });
     expect(tail.startsWith(`${MEETING_MINUTES_CLIP_MARKER}\n`)).toBe(true);
     expect(tail).toContain("x");
+  });
+});
+
+describe("booked meetings the model called internal", () => {
+  it("reconsiders only a quiet transcript that names a meeting", () => {
+    expect(
+      shouldReconsiderInternalBooking({
+        outcome: "internal",
+        speakerCount: 1,
+        zoomMeetingId: "898"
+      })
+    ).toBe(true);
+    expect(
+      shouldReconsiderInternalBooking({
+        outcome: "internal",
+        speakerCount: 0,
+        zoomMeetingId: " 898 "
+      })
+    ).toBe(true);
+    expect(
+      shouldReconsiderInternalBooking({
+        outcome: "internal",
+        speakerCount: 2,
+        zoomMeetingId: "898"
+      })
+    ).toBe(false);
+    expect(
+      shouldReconsiderInternalBooking({
+        outcome: "signed",
+        speakerCount: 0,
+        zoomMeetingId: "898"
+      })
+    ).toBe(false);
+    expect(
+      shouldReconsiderInternalBooking({
+        outcome: "internal",
+        speakerCount: 0,
+        zoomMeetingId: null
+      })
+    ).toBe(false);
+    expect(
+      shouldReconsiderInternalBooking({
+        outcome: "internal",
+        speakerCount: 0,
+        zoomMeetingId: "  "
+      })
+    ).toBe(false);
+  });
+
+  it("files the summary as a note, and skips a blank one", () => {
+    expect(buildBookingTranscriptNote(null)).toBeNull();
+    expect(buildBookingTranscriptNote("  ")).toBeNull();
+    expect(buildBookingTranscriptNote("Two clinics.")).toBe(
+      "Zoom meeting transcript:\n\nTwo clinics."
+    );
+    const note = buildBookingTranscriptNote("x".repeat(NOTE_BODY_MAX));
+    expect(note).toHaveLength(NOTE_BODY_MAX);
+    expect(note?.startsWith("Zoom meeting transcript:")).toBe(true);
   });
 });

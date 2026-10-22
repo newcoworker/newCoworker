@@ -11,6 +11,7 @@ import {
   getEnabledBookingPageBySlug,
   getEnabledBookingPageByToken,
   listBookingStartsBetween,
+  listRecentBookingsPage,
   moveManagedBooking,
   recordPlatformBooking,
   rotateBookingPageToken,
@@ -748,6 +749,21 @@ describe("reminder settings and attendee contact", () => {
       attendee_email: "Liz@Example.com",
       attendee_name: "Liz"
     });
+
+    const { client: dashboard, calls: dashboardCalls } = fakeDb([
+      { data: [{ id: "row-1" }], error: null }
+    ]);
+    await stampAttendeeContact(
+      BIZ,
+      "phone:+14805550100",
+      "2026-07-27T16:00:00Z",
+      { email: "liz@example.com", name: "Liz", bookingSource: "dashboard" },
+      dashboard
+    );
+    expect(dashboardCalls.find((c) => c.method === "update")?.args[0]).toMatchObject({
+      booking_source: "dashboard",
+      attendee_email: "liz@example.com"
+    });
   });
 
   it("still stamps provenance with no contact details, and throws on failure", async () => {
@@ -1019,5 +1035,70 @@ describe("stampAssigneeByClaimId", () => {
     mockClientFactory.mockResolvedValue(fallback);
     await stampAssigneeByClaimId("row-1", "m-ana");
     expect(mockClientFactory).toHaveBeenCalled();
+  });
+});
+
+describe("listRecentBookingsPage", () => {
+  const now = new Date("2026-10-22T12:00:00.000Z");
+  const row = {
+    id: "b1",
+    attendee_key: "phone:+14805550123",
+    start_at: "2026-10-21T12:00:00.000Z",
+    event_id: "evt-1",
+    zoom_meeting_id: "99",
+    meet_join_url: null,
+    attendance_status: "attended"
+  };
+
+  it("returns confirmed bookings from the last 30 days, newest first", async () => {
+    const { client, calls } = fakeDb([{ data: [row], error: null }]);
+    const page = await listRecentBookingsPage(BIZ, { now, limit: 10 }, client);
+    expect(page).toEqual({ rows: [row], nextCursor: null });
+    expect(calls.find((c) => c.method === "gte")?.args).toEqual([
+      "start_at",
+      "2026-09-22T12:00:00.000Z"
+    ]);
+    expect(calls.find((c) => c.method === "lt")?.args).toEqual([
+      "start_at",
+      "2026-10-22T12:00:00.000Z"
+    ]);
+    expect(calls.find((c) => c.method === "limit")?.args).toEqual([10]);
+    expect(calls.filter((c) => c.method === "order").map((c) => c.args)).toEqual([
+      ["start_at", { ascending: false }],
+      ["id", { ascending: false }]
+    ]);
+  });
+
+  it("clamps the page size and treats a missing array as no rows", async () => {
+    const { client: low, calls: lowCalls } = fakeDb([{ data: null, error: null }]);
+    expect((await listRecentBookingsPage(BIZ, { limit: 0, now }, low)).rows).toEqual([]);
+    expect(lowCalls.find((c) => c.method === "limit")?.args).toEqual([1]);
+
+    const { client: high, calls: highCalls } = fakeDb([{ data: [], error: null }]);
+    expect((await listRecentBookingsPage(BIZ, { limit: 500, now }, high)).rows).toEqual([]);
+    expect(highCalls.find((c) => c.method === "limit")?.args).toEqual([100]);
+  });
+
+  it("uses the service client and the current time when neither is passed", async () => {
+    const { client, calls } = fakeDb([{ data: [], error: null }]);
+    mockClientFactory.mockResolvedValue(client);
+    const before = Date.now();
+    const page = await listRecentBookingsPage(BIZ);
+    const after = Date.now();
+    expect(page.rows).toEqual([]);
+    expect(mockClientFactory).toHaveBeenCalled();
+    expect(calls.find((c) => c.method === "limit")?.args).toEqual([40]);
+    const since = Date.parse(String(calls.find((c) => c.method === "gte")?.args[1]));
+    const until = Date.parse(String(calls.find((c) => c.method === "lt")?.args[1]));
+    expect(until).toBeGreaterThanOrEqual(before);
+    expect(until).toBeLessThanOrEqual(after);
+    expect(since).toBe(until - 30 * 24 * 60 * 60 * 1000);
+  });
+
+  it("throws when the recent list fails", async () => {
+    const { client } = fakeDb([{ data: null, error: { message: "nope" } }]);
+    await expect(listRecentBookingsPage(BIZ, { now }, client)).rejects.toThrow(
+      "listRecentBookingsPage: nope"
+    );
   });
 });

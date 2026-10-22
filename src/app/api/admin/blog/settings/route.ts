@@ -17,6 +17,7 @@ const putSchema = z.object({
   auto_feature_enabled: z.boolean().optional(),
   instagram_business_id: z.string().uuid().nullable().optional(),
   instagram_publish_immediately: z.boolean().optional(),
+  instagram_page_publish_enabled: z.boolean().optional(),
   facebook_page_publish_enabled: z.boolean().optional()
 });
 

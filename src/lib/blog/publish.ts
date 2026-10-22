@@ -9,16 +9,23 @@
  *   2. Fan out side effects, each independently best-effort:
  *      - Email every active blog subscriber (Resend), locale-aware copy
  *        with a tokenized one-click unsubscribe.
- *      - Cross-post to Instagram: insert a post into the designated
- *        business's Marketing composer (`social_posts`) with the featured
- *        image and the post's EXCERPT as the caption (no link, links
- *        aren't clickable in IG captions). Draft by default; the
+ *      - Cross-post to Instagram when the master switch
+ *        `instagram_page_publish_enabled` is on AND the designated
+ *        business's Post to Instagram setting is on: insert a post into
+ *        that business's Marketing composer (`social_posts`) with the
+ *        featured image and the post's EXCERPT as the caption (no link,
+ *        links aren't clickable in IG captions). Draft by default; the
  *        `instagram_publish_immediately` toggle schedules it now instead,
- *        and the existing social-post-sweep publishes it.
- *      - Cross-post to Facebook when `facebook_page_publish_enabled` is
- *        on: a second social_posts row (platform facebook) whose caption
- *        is the excerpt plus the post URL. The same draft-vs-immediate
- *        switch applies. A failure here does not undo the Instagram row.
+ *        and the existing social-post-sweep publishes it. Either switch
+ *        off skips the Instagram row. The draft-vs-immediate choice is
+ *        unchanged when the row is queued.
+ *      - Cross-post to Facebook when the master switch
+ *        `facebook_page_publish_enabled` is on AND the designated
+ *        business's Post to Facebook setting is on: a second social_posts
+ *        row (platform facebook) whose caption is the excerpt plus the
+ *        post URL. The same draft-vs-immediate switch applies. A failure
+ *        here does not undo the Instagram row. Either switch off skips
+ *        the Facebook row.
  *      - Ping IndexNow so Bing (and therefore ChatGPT search) can index the
  *        post today instead of on its own recrawl schedule.
  *
@@ -30,6 +37,7 @@ import { logger } from "@/lib/logger";
 import { sendOwnerEmail } from "@/lib/email/client";
 import { buildBlogNewPostEmail } from "@/lib/email/templates/blog-new-post";
 import { submitToIndexNow } from "@/lib/marketing/indexnow";
+import { isFacebookPublishEnabled, isInstagramPublishEnabled } from "@/lib/db/businesses";
 import { insertSocialPost, SOCIAL_CAPTION_MAX_LENGTH } from "@/lib/social/db";
 import { siteUrl as canonicalSiteUrl } from "@/lib/marketing/site-url";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
@@ -53,6 +61,22 @@ export type BlogPublishDeps = {
   sendEmail?: typeof sendOwnerEmail;
   insertSocial?: typeof insertSocialPost;
   submitIndexNow?: typeof submitToIndexNow;
+  /**
+   * The designated cross-post business's Post to Instagram switch.
+   * Production reads `businesses.instagram_publish_enabled` (fail closed).
+   */
+  instagramPublishEnabledForBusiness?: (
+    businessId: string,
+    client?: SupabaseClient
+  ) => Promise<boolean>;
+  /**
+   * The designated cross-post business's Post to Facebook switch.
+   * Production reads `businesses.facebook_publish_enabled` (fail closed).
+   */
+  facebookPublishEnabledForBusiness?: (
+    businessId: string,
+    client?: SupabaseClient
+  ) => Promise<boolean>;
   now?: () => Date;
 };
 
@@ -105,6 +129,10 @@ export async function runBlogPublishSideEffects(
   const sendEmail = deps.sendEmail ?? sendOwnerEmail;
   const insertSocial = deps.insertSocial ?? insertSocialPost;
   const submitIndexNow = deps.submitIndexNow ?? submitToIndexNow;
+  const instagramPublishEnabledForBusiness =
+    deps.instagramPublishEnabledForBusiness ?? isInstagramPublishEnabled;
+  const facebookPublishEnabledForBusiness =
+    deps.facebookPublishEnabledForBusiness ?? isFacebookPublishEnabled;
   const now = deps.now ?? (() => new Date());
   /* c8 ignore stop */
 
@@ -189,44 +217,82 @@ export async function runBlogPublishSideEffects(
         ? { status: "scheduled" as const, publish_at: now().toISOString() }
         : { status: "draft" as const };
       const igCaption = post.excerpt.slice(0, SOCIAL_CAPTION_MAX_LENGTH);
-      try {
-        await insertSocial(
-          {
-            business_id: settings.instagram_business_id,
-            caption: igCaption,
-            media_url: mediaUrl,
-            platform: "instagram",
-            blog_slug: post.slug,
-            ...timing
-          },
-          db
-        );
-        result.crossPosted = true;
-      } catch (err) {
-        logger.warn("blog-publish: Instagram cross-post failed", {
-          postId: post.id,
-          error: err instanceof Error ? err.message : String(err)
-        });
-      }
-      if (settings.facebook_page_publish_enabled) {
+      if (settings.instagram_page_publish_enabled) {
+        let businessAllowsInstagram = false;
         try {
-          await insertSocial(
-            {
-              business_id: settings.instagram_business_id,
-              caption: buildCrossPostCaption(post.excerpt, canonicalSiteUrl(`/blog/${post.slug}`)),
-              media_url: mediaUrl,
-              platform: "facebook",
-              blog_slug: post.slug,
-              ...timing
-            },
+          businessAllowsInstagram = await instagramPublishEnabledForBusiness(
+            settings.instagram_business_id,
             db
           );
-          result.facebookCrossPosted = true;
         } catch (err) {
-          logger.warn("blog-publish: Facebook cross-post failed", {
-            postId: post.id,
-            error: err instanceof Error ? err.message : String(err)
-          });
+          logger.warn(
+            "blog-publish: Instagram publish setting unreadable, skipping Instagram cross-post",
+            {
+              postId: post.id,
+              businessId: settings.instagram_business_id,
+              error: err instanceof Error ? err.message : String(err)
+            }
+          );
+        }
+        if (businessAllowsInstagram) {
+          try {
+            await insertSocial(
+              {
+                business_id: settings.instagram_business_id,
+                caption: igCaption,
+                media_url: mediaUrl,
+                platform: "instagram",
+                blog_slug: post.slug,
+                ...timing
+              },
+              db
+            );
+            result.crossPosted = true;
+          } catch (err) {
+            logger.warn("blog-publish: Instagram cross-post failed", {
+              postId: post.id,
+              error: err instanceof Error ? err.message : String(err)
+            });
+          }
+        }
+      }
+      if (settings.facebook_page_publish_enabled) {
+        let businessAllowsFacebook = false;
+        try {
+          businessAllowsFacebook = await facebookPublishEnabledForBusiness(
+            settings.instagram_business_id,
+            db
+          );
+        } catch (err) {
+          logger.warn(
+            "blog-publish: Facebook publish setting unreadable, skipping Facebook cross-post",
+            {
+              postId: post.id,
+              businessId: settings.instagram_business_id,
+              error: err instanceof Error ? err.message : String(err)
+            }
+          );
+        }
+        if (businessAllowsFacebook) {
+          try {
+            await insertSocial(
+              {
+                business_id: settings.instagram_business_id,
+                caption: buildCrossPostCaption(post.excerpt, canonicalSiteUrl(`/blog/${post.slug}`)),
+                media_url: mediaUrl,
+                platform: "facebook",
+                blog_slug: post.slug,
+                ...timing
+              },
+              db
+            );
+            result.facebookCrossPosted = true;
+          } catch (err) {
+            logger.warn("blog-publish: Facebook cross-post failed", {
+              postId: post.id,
+              error: err instanceof Error ? err.message : String(err)
+            });
+          }
         }
       }
     }

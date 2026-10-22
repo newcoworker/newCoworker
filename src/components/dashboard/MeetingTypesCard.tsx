@@ -16,10 +16,8 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslations } from "next-intl";
-import {
-  IntakeQuestionsEditor,
-  type IntakeQuestion
-} from "@/components/dashboard/IntakeQuestionsEditor";
+import { IntakeQuestionsEditor, type IntakeQuestion } from "@/components/dashboard/IntakeQuestionsEditor";
+import { ContactBookDialog } from "@/components/dashboard/ContactBookDialog";
 
 export type MeetingTypeRow = {
   id: string;
@@ -56,7 +54,8 @@ export function MeetingTypesCard({
   pageRef,
   roster,
   inheritedQuestions,
-  refreshKey = 0
+  refreshKey = 0,
+  canBook = false
 }: {
   businessId: string;
   /** The page's vanity slug or token: the first segment of every meeting URL. */
@@ -76,6 +75,8 @@ export function MeetingTypesCard({
    * state until a manual refresh.
    */
   refreshKey?: number;
+  /** Owner (or admin) only. Managers can edit meetings but cannot book. */
+  canBook?: boolean;
 }) {
   const t = useTranslations("dashboard.bookings");
   const [types, setTypes] = useState<MeetingTypeRow[] | null>(null);
@@ -83,6 +84,7 @@ export function MeetingTypesCard({
   const [error, setError] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [openId, setOpenId] = useState<string | null>(null);
+  const [bookingType, setBookingType] = useState<MeetingTypeRow | null>(null);
 
   const api = `/api/dashboard/booking-page/meeting-types?businessId=${encodeURIComponent(businessId)}`;
 
@@ -261,6 +263,17 @@ export function MeetingTypesCard({
                   >
                     {t("meetingView")}
                   </a>
+                ) : null}
+                {canBook ? (
+                  <button
+                    type="button"
+                    className={action}
+                    disabled={saving || !type.enabled}
+                    title={type.enabled ? undefined : t("bookContactOff")}
+                    onClick={() => setBookingType(type)}
+                  >
+                    {t("bookContact")}
+                  </button>
                 ) : null}
                 <button
                   type="button"
@@ -509,6 +522,39 @@ export function MeetingTypesCard({
       ) : (
         <p className="mt-4 text-xs text-parchment/40">{t("meetingMax")}</p>
       )}
+      {bookingType ? (
+        <div
+          className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-deep-ink/80 p-4"
+          role="presentation"
+          onClick={() => setBookingType(null)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="book-contact-title"
+            className="mt-10 w-full max-w-lg rounded-lg border border-parchment/15 bg-deep-ink p-5"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="mb-3 flex items-start justify-between gap-3">
+              <h2 id="book-contact-title" className="text-sm font-semibold text-parchment">
+                {t("bookContactTitle", { meeting: bookingType.name })}
+              </h2>
+              <button type="button" className={action} onClick={() => setBookingType(null)}>
+                {t("bookContactClose")}
+              </button>
+            </div>
+            <ContactBookDialog
+              businessId={businessId}
+              contact={null}
+              meeting={{
+                id: bookingType.id,
+                name: bookingType.name,
+                durationMinutes: bookingType.duration_minutes
+              }}
+            />
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }
