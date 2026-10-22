@@ -361,6 +361,7 @@ describe("settings", () => {
         auto_feature_enabled: false,
         instagram_business_id: "biz-1",
         instagram_publish_immediately: true,
+        instagram_page_publish_enabled: false,
         facebook_page_publish_enabled: true,
         extra_column: "ignored"
       },
@@ -375,6 +376,7 @@ describe("settings", () => {
       auto_feature_enabled: false,
       instagram_business_id: "biz-1",
       instagram_publish_immediately: true,
+      instagram_page_publish_enabled: false,
       facebook_page_publish_enabled: true
     });
 
@@ -394,6 +396,7 @@ describe("settings", () => {
     expect(mapped.auto_tutorial_enabled).toBe(true);
     expect(mapped.auto_business_tips_enabled).toBe(true);
     expect(mapped.auto_feature_enabled).toBe(true);
+    expect(mapped.instagram_page_publish_enabled).toBe(true);
     expect(mapped.facebook_page_publish_enabled).toBe(false);
 
     const bad = chain();
