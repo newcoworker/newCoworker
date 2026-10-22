@@ -4,6 +4,7 @@ import {
   availableHandoffTargets,
   availableSummaryRecipients,
   filterHandoffContext,
+  flowAlertRecipients,
   handoffTargetAvailable,
   loadRosterAvailability,
   type AvailabilityDb,
@@ -213,6 +214,79 @@ describe("availableSummaryRecipients", () => {
         recipients: [AMY]
       })
     ).toEqual({ recipients: [AMY], ownerKeptDespiteTimeOff: false });
+  });
+});
+
+describe("flowAlertRecipients", () => {
+  const base = {
+    roster: ROSTER,
+    offIds: new Set(["gabby"]),
+    clock: CLOCK,
+    ownerE164: AMY
+  };
+
+  it("drops a teammate on time off and keeps everyone else, including the owner", () => {
+    expect(flowAlertRecipients({ ...base, recipients: [GABBY, DAVE, AMY] })).toEqual({
+      recipients: [DAVE, AMY],
+      ownerKeptDespiteTimeOff: false,
+      fellBackToOwner: false
+    });
+  });
+
+  it("keeps the owner when they are the only recipient and on time off", () => {
+    expect(
+      flowAlertRecipients({
+        ...base,
+        offIds: new Set(["amy"]),
+        recipients: [AMY]
+      })
+    ).toEqual({
+      recipients: [AMY],
+      ownerKeptDespiteTimeOff: true,
+      fellBackToOwner: false
+    });
+  });
+
+  it("falls back to the owner when the only recipient is a teammate on time off", () => {
+    expect(flowAlertRecipients({ ...base, recipients: [GABBY] })).toEqual({
+      recipients: [AMY],
+      ownerKeptDespiteTimeOff: false,
+      fellBackToOwner: true
+    });
+  });
+
+  it("drops someone outside their weekly schedule and falls back to the owner", () => {
+    const roster: RosterPhoneRow[] = [
+      row("early", DAVE, { weekly_schedule: { mon: [["09:00", "12:00"]] } }),
+      row("amy", AMY)
+    ];
+    expect(
+      flowAlertRecipients({
+        roster,
+        offIds: new Set(),
+        clock: CLOCK,
+        ownerE164: AMY,
+        recipients: [DAVE]
+      })
+    ).toEqual({
+      recipients: [AMY],
+      ownerKeptDespiteTimeOff: false,
+      fellBackToOwner: true
+    });
+  });
+
+  it("returns nobody when every recipient is unavailable and there is no owner number", () => {
+    expect(
+      flowAlertRecipients({
+        ...base,
+        ownerE164: "  ",
+        recipients: [GABBY]
+      })
+    ).toEqual({
+      recipients: [],
+      ownerKeptDespiteTimeOff: false,
+      fellBackToOwner: false
+    });
   });
 });
 
