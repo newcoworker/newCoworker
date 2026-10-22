@@ -7,11 +7,30 @@ vi.mock("@/lib/telnyx/messaging", () => ({
 vi.mock("@/lib/logger", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
 }));
+vi.mock("@/lib/gemini-generate-content", () => ({
+  geminiGenerateTextDetailed: vi.fn(),
+  GeminiEmptyError: class GeminiEmptyError extends Error {
+    usage: unknown;
+    constructor(usage: unknown) {
+      super("gemini_empty");
+      this.usage = usage;
+    }
+  }
+}));
+vi.mock("@/lib/billing/ai-spend-meter", () => ({
+  meterGeminiSpendForBusiness: vi.fn(async () => undefined)
+}));
+vi.mock("../supabase/functions/_shared/warm_call_lead_sms", () => ({
+  sendWarmCallLeadFollowUp: vi.fn(async () => ({ status: "sent" }))
+}));
 
 import {
   deliverWarmCallSummary,
   warmSummaryInstructionFor
 } from "@/lib/call-summaries/warm-delivery";
+import { GeminiEmptyError, geminiGenerateTextDetailed } from "@/lib/gemini-generate-content";
+import { meterGeminiSpendForBusiness } from "@/lib/billing/ai-spend-meter";
+import { sendWarmCallLeadFollowUp } from "../supabase/functions/_shared/warm_call_lead_sms";
 import { logger } from "@/lib/logger";
 import {
   getTelnyxMessagingForBusiness,
@@ -24,10 +43,11 @@ const TID = "00000000-0000-4000-8000-000000000002";
 
 type QueryResult = { data: unknown; error: { message: string } | null };
 
-function warmContext(over: Record<string, unknown> = {}): QueryResult {
+function warmContext(over: Record<string, unknown> = {}, root: Record<string, unknown> = {}): QueryResult {
   return {
     data: {
       context: {
+        ...root,
         warm_call: {
           role: "owner",
           owner_leg_id: "leg-owner",
@@ -477,6 +497,199 @@ describe("deliverWarmCallSummary", () => {
     expect(logger.warn).toHaveBeenCalledWith(
       "warm call summary: owner text failed",
       expect.objectContaining({ error: "telnyx down" })
+    );
+  });
+
+  it("does not text the lead unless the voicemail is waiting on a summary", async () => {
+    const { db } = handoffDb({
+      session: warmContext({}, { warm_lead_followup: "sent" })
+    });
+    await deliverWarmCallSummary({
+      db,
+      businessId: BIZ,
+      transcriptId: TID,
+      callControlId: "cc-1",
+      summary: SUMMARY,
+      send
+    });
+    expect(sendWarmCallLeadFollowUp).not.toHaveBeenCalled();
+  });
+
+  it("rewrites a pending voicemail summary into the lead text", async () => {
+    const prevGoogle = process.env.GOOGLE_API_KEY;
+    const prevModel = process.env.GEMINI_CALL_SUMMARY_MODEL;
+    delete process.env.GEMINI_API_KEY;
+    process.env.GOOGLE_API_KEY = "key-1";
+    delete process.env.GEMINI_CALL_SUMMARY_MODEL;
+    const generate = vi.fn().mockResolvedValue({ text: "Hi Ada, it is Brian.", usage: { promptTokens: 3 } });
+    const meter = vi.fn().mockResolvedValue(undefined);
+    vi.mocked(sendWarmCallLeadFollowUp).mockImplementation(async (_db, opts) => {
+      const text = await opts.rewrite?.("prompt body");
+      expect(text).toBe("Hi Ada, it is Brian.");
+      return { status: "sent" };
+    });
+    const { db } = handoffDb({
+      session: warmContext({}, { warm_lead_followup: "pending_summary" })
+    });
+    await deliverWarmCallSummary({
+      db,
+      businessId: BIZ,
+      transcriptId: TID,
+      callControlId: "cc-1",
+      summary: SUMMARY,
+      send,
+      generate,
+      meter
+    });
+    expect(generate).toHaveBeenCalledWith(
+      expect.objectContaining({ model: "gemini-3.5-flash-lite", apiKey: "key-1", thinkingLevel: "low" })
+    );
+    expect(meter).toHaveBeenCalledWith(
+      expect.objectContaining({ surface: "warm_call_lead_followup", outputChars: "Hi Ada, it is Brian.".length })
+    );
+    expect(send).toHaveBeenCalledOnce();
+    if (prevGoogle === undefined) delete process.env.GOOGLE_API_KEY;
+    else process.env.GOOGLE_API_KEY = prevGoogle;
+    if (prevModel === undefined) delete process.env.GEMINI_CALL_SUMMARY_MODEL;
+    else process.env.GEMINI_CALL_SUMMARY_MODEL = prevModel;
+  });
+
+  it("uses the summary model override and the GEMINI_API_KEY fallback", async () => {
+    const prevGoogle = process.env.GOOGLE_API_KEY;
+    const prevGemini = process.env.GEMINI_API_KEY;
+    const prevModel = process.env.GEMINI_CALL_SUMMARY_MODEL;
+    delete process.env.GOOGLE_API_KEY;
+    process.env.GEMINI_API_KEY = "gem-key";
+    process.env.GEMINI_CALL_SUMMARY_MODEL = "gemini-test-model";
+    vi.mocked(geminiGenerateTextDetailed).mockResolvedValue({
+      text: "Hi Ada.",
+      usage: null
+    } as never);
+    vi.mocked(sendWarmCallLeadFollowUp).mockImplementation(async (_db, opts) => {
+      await opts.rewrite?.("prompt");
+      return { status: "sent" };
+    });
+    const { db } = handoffDb({
+      session: warmContext({}, { warm_lead_followup: "pending_summary" })
+    });
+    await deliverWarmCallSummary({
+      db,
+      businessId: BIZ,
+      transcriptId: TID,
+      callControlId: "cc-1",
+      summary: SUMMARY,
+      send
+    });
+    expect(geminiGenerateTextDetailed).toHaveBeenCalledWith(
+      expect.objectContaining({ model: "gemini-test-model", apiKey: "gem-key" })
+    );
+    expect(meterGeminiSpendForBusiness).toHaveBeenCalled();
+    if (prevGoogle === undefined) delete process.env.GOOGLE_API_KEY;
+    else process.env.GOOGLE_API_KEY = prevGoogle;
+    if (prevGemini === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevGemini;
+    if (prevModel === undefined) delete process.env.GEMINI_CALL_SUMMARY_MODEL;
+    else process.env.GEMINI_CALL_SUMMARY_MODEL = prevModel;
+  });
+
+  it("meters an empty model reply, then logs the failure", async () => {
+    process.env.GOOGLE_API_KEY = "key-1";
+    delete process.env.GEMINI_CALL_SUMMARY_MODEL;
+    const generate = vi.fn().mockRejectedValue(new GeminiEmptyError({ promptTokens: 1 } as never));
+    const meter = vi.fn().mockResolvedValue(undefined);
+    vi.mocked(sendWarmCallLeadFollowUp).mockImplementation(async (_db, opts) => {
+      await opts.rewrite?.("prompt");
+      return { status: "sent" };
+    });
+    const { db } = handoffDb({
+      session: warmContext({}, { warm_lead_followup: "pending_summary" })
+    });
+    await deliverWarmCallSummary({
+      db,
+      businessId: BIZ,
+      transcriptId: TID,
+      callControlId: "cc-1",
+      summary: SUMMARY,
+      send,
+      generate,
+      meter
+    });
+    expect(meter).toHaveBeenCalledWith(expect.objectContaining({ outputChars: 0 }));
+    expect(logger.warn).toHaveBeenCalledWith(
+      "warm call summary: lead follow-up failed",
+      expect.objectContaining({ error: "gemini_empty" })
+    );
+    delete process.env.GOOGLE_API_KEY;
+  });
+
+  it("logs a rewrite failure that is not an empty reply, including a non-Error", async () => {
+    process.env.GOOGLE_API_KEY = "key-1";
+    const generate = vi.fn().mockRejectedValue(new Error("model down"));
+    const meter = vi.fn();
+    vi.mocked(sendWarmCallLeadFollowUp).mockImplementationOnce(async (_db, opts) => {
+      await opts.rewrite?.("prompt");
+      return { status: "sent" };
+    });
+    const { db } = handoffDb({
+      session: warmContext({}, { warm_lead_followup: "pending_summary" })
+    });
+    await deliverWarmCallSummary({
+      db,
+      businessId: BIZ,
+      transcriptId: TID,
+      callControlId: "cc-1",
+      summary: SUMMARY,
+      send,
+      generate,
+      meter
+    });
+    expect(meter).not.toHaveBeenCalled();
+    expect(logger.warn).toHaveBeenCalledWith(
+      "warm call summary: lead follow-up failed",
+      expect.objectContaining({ error: "model down" })
+    );
+    vi.mocked(sendWarmCallLeadFollowUp).mockRejectedValueOnce("lead text");
+    await deliverWarmCallSummary({
+      db,
+      businessId: BIZ,
+      transcriptId: TID,
+      callControlId: "cc-1",
+      summary: SUMMARY,
+      send,
+      generate,
+      meter
+    });
+    expect(logger.warn).toHaveBeenCalledWith(
+      "warm call summary: lead follow-up failed",
+      expect.objectContaining({ error: "lead text" })
+    );
+    delete process.env.GOOGLE_API_KEY;
+  });
+
+  it("refuses to rewrite when no model key is configured", async () => {
+    delete process.env.GOOGLE_API_KEY;
+    delete process.env.GEMINI_API_KEY;
+    const generate = vi.fn();
+    vi.mocked(sendWarmCallLeadFollowUp).mockImplementation(async (_db, opts) => {
+      await opts.rewrite?.("prompt");
+      return { status: "sent" };
+    });
+    const { db } = handoffDb({
+      session: warmContext({}, { warm_lead_followup: "pending_summary" })
+    });
+    await deliverWarmCallSummary({
+      db,
+      businessId: BIZ,
+      transcriptId: TID,
+      callControlId: "cc-1",
+      summary: SUMMARY,
+      send,
+      generate
+    });
+    expect(generate).not.toHaveBeenCalled();
+    expect(logger.warn).toHaveBeenCalledWith(
+      "warm call summary: lead follow-up failed",
+      expect.objectContaining({ error: "no_api_key" })
     );
   });
 });

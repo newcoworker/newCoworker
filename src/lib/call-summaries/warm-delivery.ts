@@ -10,6 +10,11 @@ import {
   sendTelnyxSms
 } from "@/lib/telnyx/messaging";
 import { logger } from "@/lib/logger";
+import { meterGeminiSpendForBusiness } from "@/lib/billing/ai-spend-meter";
+import {
+  GeminiEmptyError,
+  geminiGenerateTextDetailed
+} from "@/lib/gemini-generate-content";
 import {
   WARM_CALL_SUMMARY_INSTRUCTION,
   readWarmCallSession,
@@ -18,6 +23,7 @@ import {
   warmCallSummaryNote,
   type WarmCallSession
 } from "../../../supabase/functions/_shared/ai_flows/warm_call";
+import { sendWarmCallLeadFollowUp } from "../../../supabase/functions/_shared/warm_call_lead_sms";
 
 // Structural client: the summarizer's service client and the unit-test fake.
 type Db = any;
@@ -45,14 +51,20 @@ export async function warmSummaryInstructionFor(
   }
 }
 
-async function loadWarmSession(db: Db, callControlId: string): Promise<WarmCallSession | null> {
+async function loadWarmSession(
+  db: Db,
+  callControlId: string
+): Promise<{ session: WarmCallSession; context: Record<string, unknown> } | null> {
   const { data, error } = await db
     .from("voice_handoff_sessions")
     .select("context")
     .eq("call_control_id", callControlId)
     .maybeSingle();
   if (error || !data) return null;
-  return readWarmCallSession((data as { context?: unknown }).context);
+  const context = (data as { context?: unknown }).context;
+  const session = readWarmCallSession(context);
+  if (!session) return null;
+  return { session, context: context as Record<string, unknown> };
 }
 
 async function sendWarmOwnerSummarySms(
@@ -77,18 +89,21 @@ export async function deliverWarmCallSummary(args: {
   callControlId: string;
   summary: string;
   send?: (to: string, text: string, idempotencyKey: string) => Promise<void>;
+  generate?: typeof geminiGenerateTextDetailed;
+  meter?: typeof meterGeminiSpendForBusiness;
 }): Promise<void> {
   if (!args.callControlId.trim()) return;
-  let session: WarmCallSession | null = null;
+  let loaded: { session: WarmCallSession; context: Record<string, unknown> } | null = null;
   try {
-    session = await loadWarmSession(args.db, args.callControlId);
+    loaded = await loadWarmSession(args.db, args.callControlId);
   } catch (e) {
     logger.warn("warm call summary: session read failed", {
       error: e instanceof Error ? e.message : String(e)
     });
     return;
   }
-  if (!session) return;
+  if (!loaded) return;
+  const session = loaded.session;
   const note = warmCallSummaryNote(args.summary, session.lead_first);
   const sms = warmCallOwnerSummaryText(args.summary);
 
@@ -121,12 +136,76 @@ export async function deliverWarmCallSummary(args: {
     }
   }
 
-  if (!sms || !session.owner_e164.startsWith("+")) return;
-  const send = args.send ?? sendWarmOwnerSummarySms.bind(null, args.db, args.businessId);
+  if (sms && session.owner_e164.startsWith("+")) {
+    const send = args.send ?? sendWarmOwnerSummarySms.bind(null, args.db, args.businessId);
+    try {
+      await send(session.owner_e164, sms, warmCallSummaryIdempotencyKey(args.transcriptId));
+    } catch (e) {
+      logger.warn("warm call summary: owner text failed", {
+        error: e instanceof Error ? e.message : String(e)
+      });
+    }
+  }
+
+  if (loaded.context.warm_lead_followup !== "pending_summary") return;
+  const generate = args.generate ?? geminiGenerateTextDetailed;
+  const meter = args.meter ?? meterGeminiSpendForBusiness;
   try {
-    await send(session.owner_e164, sms, warmCallSummaryIdempotencyKey(args.transcriptId));
+    await sendWarmCallLeadFollowUp(args.db, {
+      businessId: args.businessId,
+      callControlId: args.callControlId,
+      runId: session.flow_run.run_id,
+      leadE164: session.lead_e164,
+      leadFirst: session.lead_first,
+      ownerE164: session.owner_e164,
+      storedOwnerFirst: session.owner_first,
+      fallbackBusinessName: session.business_name,
+      summary: args.summary,
+      apiKey: process.env.GOOGLE_API_KEY ?? process.env.GEMINI_API_KEY ?? "",
+      rewrite: async (prompt) => {
+        const apiKey = process.env.GOOGLE_API_KEY ?? process.env.GEMINI_API_KEY ?? "";
+        if (!apiKey) throw new Error("no_api_key");
+        const configured = process.env.GEMINI_CALL_SUMMARY_MODEL?.trim();
+        const model = configured?.length ? configured : "gemini-3.5-flash-lite";
+        const systemInstruction = "Follow the instructions in the user message exactly.";
+        try {
+          const res = await generate({
+            apiKey,
+            model,
+            systemInstruction,
+            userText: prompt,
+            temperature: 0.2,
+            maxOutputTokens: 400,
+            thinkingLevel: "low"
+          });
+          await meter({
+            businessId: args.businessId,
+            model,
+            surface: "warm_call_lead_followup",
+            usage: res.usage,
+            inputChars: systemInstruction.length + prompt.length,
+            outputChars: res.text.length,
+            client: args.db
+          });
+          return res.text;
+        } catch (err) {
+          if (err instanceof GeminiEmptyError) {
+            await meter({
+              businessId: args.businessId,
+              model,
+              surface: "warm_call_lead_followup",
+              usage: err.usage,
+              inputChars: systemInstruction.length + prompt.length,
+              outputChars: 0,
+              client: args.db
+            });
+          }
+          throw err;
+        }
+      }
+    });
   } catch (e) {
-    logger.warn("warm call summary: owner text failed", {
+    logger.warn("warm call summary: lead follow-up failed", {
       error: e instanceof Error ? e.message : String(e)
     });
   }

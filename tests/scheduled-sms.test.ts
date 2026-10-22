@@ -159,6 +159,12 @@ describe("scheduled SMS dispatch", () => {
       expect(/[^\x00-\x7F]/.test(out)).toBe(false);
     });
 
+    it("normalizes a warm-call follow-up queued for quiet hours", () => {
+      const out = dispatchBody({ ...ROW, body: TIMED, created_by: "warm_call_followup" });
+      expect(out).toContain("6:30 PM");
+      expect(out).not.toContain("\u202F");
+    });
+
     it("leaves a body the owner typed exactly as written", () => {
       // Their composer already warns them about encoding as they type; quietly
       // rewriting someone's own words is a different decision.
