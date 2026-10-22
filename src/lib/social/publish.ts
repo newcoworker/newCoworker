@@ -1,31 +1,36 @@
 /**
- * Instagram post publishing, the engine behind the per-minute
- * social-post-sweep (pg_cron → Edge → /api/internal/social-post-sweep →
- * here).
+ * Social post publishing (Instagram + Facebook), the engine behind the
+ * per-minute social-post-sweep (pg_cron → Edge →
+ * /api/internal/social-post-sweep → here).
  *
  * One pass:
  *   1. Promote due scheduled posts to `publishing` (guarded transition,
  *      an owner cancel racing the promotion wins cleanly).
- *   2. Publish each through the Instagram Graph API two-step (media
- *      container → media_publish) with the tenant's meta_connections page
- *      token and linked IG professional account; stamp `published` +
- *      `ig_media_id`, or `failed` + a human-readable error.
+ *   2. Publish each through its platform's Graph API: Instagram uses the
+ *      two-step (media container → media_publish) with the tenant's
+ *      meta_connections page token and linked IG professional account;
+ *      Facebook posts go straight to the Page via POST /{page-id}/photos.
+ *      Stamp `published` + the platform's media id, or `failed` + a
+ *      human-readable error.
  *   3. Resolve every in-flight `publishing` row older than a short grace
  *      period (one cron beat, the pass that claimed it has finished its
- *      attempt by then). The container id was persisted BEFORE the publish
- *      call, so the sweep asks Meta for the container's status_code:
- *      PUBLISHED → live, stamp `published`; FINISHED → publish it NOW (a
- *      container publishes at most once, so this can never duplicate) and
- *      stamp `published`; ERROR/EXPIRED → `failed` with an image hint;
- *      still preparing → wait, unless the stale window has passed. Rows
- *      that can't be verified at all (no container id, no connection)
- *      dead-letter at the stale window with a duplicate-check warning.
+ *      attempt by then). For Instagram the container id was persisted
+ *      BEFORE the publish call, so the sweep asks Meta for the container's
+ *      status_code: PUBLISHED → live, stamp `published`; FINISHED → publish
+ *      it NOW (a container publishes at most once, so this can never
+ *      duplicate) and stamp `published`; ERROR/EXPIRED → `failed` with an
+ *      image hint; still preparing → wait, unless the stale window has
+ *      passed. Rows that can't be verified at all (no container id, no
+ *      connection) dead-letter at the stale window with a duplicate-check
+ *      warning. Facebook has no container: an in-flight Facebook row past
+ *      the stale window dead-letters the same way.
  *      Never blind-retried, a duplicate feed post is worse than the owner
  *      re-scheduling by hand.
  *
  * A missing/paused Meta connection (or a Page with no linked IG
- * professional account) fails the post with plain-words guidance instead
- * of throwing, config gaps are the owner's to fix, not transient errors.
+ * professional account, for Instagram posts) fails the post with
+ * plain-words guidance instead of throwing, config gaps are the owner's to
+ * fix, not transient errors.
  */
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
@@ -40,6 +45,7 @@ import {
   getInstagramContainerStatus,
   getInstagramMediaPermalink,
   getInstagramMediaState,
+  publishFacebookPhotoPost,
   publishInstagramMedia
 } from "@/lib/meta/client";
 import { GENERATED_IMAGES_BUCKET, normalizeImageRef } from "@/lib/image-tools/handlers";
@@ -145,6 +151,7 @@ export type SocialSweepDeps = {
   containerStatus?: typeof getInstagramContainerStatus;
   mediaPermalink?: typeof getInstagramMediaPermalink;
   mediaState?: typeof getInstagramMediaState;
+  publishFacebookPhoto?: typeof publishFacebookPhotoPost;
   loadConnection?: typeof getMetaConnection;
   now?: () => Date;
   /** Injectable readiness-poll delay (tests run instantly). */
@@ -158,6 +165,7 @@ type GraphDeps = Required<
     | "publishMedia"
     | "containerStatus"
     | "mediaPermalink"
+    | "publishFacebookPhoto"
     | "loadConnection"
     | "sleep"
   >
@@ -311,6 +319,72 @@ async function publishOne(
 }
 
 /**
+ * Publish one promoted Facebook post. Direct Page photo post, no container
+ * two-step: POST /{page-id}/photos returns the live post id. Never throws
+ * for Graph/config problems, the outcome is stamped on the row either way.
+ */
+async function publishFacebookOne(
+  db: SupabaseClient,
+  post: SocialPostRow,
+  deps: GraphDeps,
+  nowIso: string
+): Promise<PublishOutcome> {
+  let failure = "";
+  let fbPostId = "";
+  try {
+    const connection: MetaConnectionRow | null = await deps.loadConnection(
+      post.business_id,
+      db
+    );
+    if (!connection || connection.status !== "active" || !connection.is_active) {
+      failure =
+        "Facebook connection is missing or paused, reconnect on the Integrations page, then re-schedule.";
+    } else if (!connection.page_id) {
+      failure =
+        "The Facebook connection has no linked Page, reconnect on the Integrations page, then re-schedule.";
+    } else if (!connection.pageToken) {
+      failure =
+        "The Facebook connection is missing its page credential, reconnect on the Integrations page, then re-schedule.";
+    } else {
+      const imageUrl = await mediaUrlForMeta(db, post);
+      if (!imageUrl) {
+        // Falls through to the shared failure stamping below.
+        throw new Error(
+          "The uploaded image could not be read from storage, re-upload it and re-schedule."
+        );
+      }
+      fbPostId = await deps.publishFacebookPhoto(
+        connection.page_id,
+        connection.pageToken,
+        imageUrl,
+        post.caption
+      );
+    }
+  } catch (err) {
+    failure = err instanceof Error ? err.message : String(err);
+    // Without this a 190 here only ever became error_detail text on the post
+    // row: the owner read a raw Graph message and nothing flagged the
+    // connection or told them their credential had died.
+    await reportMetaCallFailure(post.business_id, err, { surface: "facebook_publish" });
+  }
+
+  if (failure) {
+    const won = await stampOutcome(db, post, {
+      status: "failed",
+      error_detail: failure.slice(0, 500)
+    });
+    return won ? { kind: "failed", detail: failure } : { kind: "lost" };
+  }
+  const won = await stampOutcome(db, post, {
+    status: "published",
+    published_at: nowIso,
+    fb_post_id: fbPostId,
+    error_detail: null
+  });
+  return won ? { kind: "published" } : { kind: "lost" };
+}
+
+/**
  * Resolve one in-flight `publishing` row (already past the resume grace).
  * When its container id is on file and the connection can be reached,
  * Meta's container status_code answers "did this go live?", PUBLISHED
@@ -416,12 +490,13 @@ async function resolveInFlightPost(
     }
   }
   // Unverifiable (no container id, no connection, or the check threw):
-  // give it until the stale window, then dead-letter.
+  // give it until the stale window, then dead-letter. Facebook posts never
+  // have a container id, so they always resolve through this path.
   if (!pastStaleWindow) return "waiting";
+  const platformName = post.platform === "facebook" ? "Facebook" : "Instagram";
   const won = await stampOutcome(db, post, {
     status: "failed",
-    error_detail:
-      "Publishing was interrupted, check Instagram for a duplicate before re-scheduling."
+    error_detail: `Publishing was interrupted, check ${platformName} for a duplicate before re-scheduling.`
   });
   return won ? "failed" : "lost";
 }
@@ -441,6 +516,7 @@ export async function processSocialPostSweep(
   const containerStatus = deps.containerStatus ?? getInstagramContainerStatus;
   const mediaPermalink = deps.mediaPermalink ?? getInstagramMediaPermalink;
   const mediaState = deps.mediaState ?? getInstagramMediaState;
+  const publishFacebookPhoto = deps.publishFacebookPhoto ?? publishFacebookPhotoPost;
   const loadConnection = deps.loadConnection ?? getMetaConnection;
   const now = deps.now ?? (() => new Date());
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
@@ -451,6 +527,7 @@ export async function processSocialPostSweep(
     containerStatus,
     mediaPermalink,
     mediaState,
+    publishFacebookPhoto,
     loadConnection,
     sleep
   } satisfies GraphDeps & { mediaState: typeof getInstagramMediaState };
@@ -546,7 +623,12 @@ export async function processSocialPostSweep(
       if (!claimed) continue;
       result.promoted += 1;
 
-      const outcome = await publishOne(db, post, graph, nowIso);
+      // Route by platform: Instagram keeps the container two-step,
+      // Facebook publishes straight to the Page.
+      const outcome =
+        post.platform === "facebook"
+          ? await publishFacebookOne(db, post, graph, nowIso)
+          : await publishOne(db, post, graph, nowIso);
       if (outcome.kind === "failed") {
         result.failed += 1;
         result.errors.push({ postId: post.id, message: outcome.detail });

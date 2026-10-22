@@ -1,5 +1,5 @@
 /**
- * Instagram posts, dashboard management API.
+ * Social posts (Instagram + Facebook), dashboard management API.
  *
  *   GET  /api/dashboard/social-posts?businessId=…   → list posts
  *   POST /api/dashboard/social-posts                → create (draft or scheduled)
@@ -41,6 +41,8 @@ const createSchema = z
      * checked below) or a public https URL Meta downloads server-side.
      */
     mediaUrl: z.string().trim().min(1).max(2000),
+    /** Target platform; defaults to instagram. */
+    platform: z.enum(["instagram", "facebook"]).optional().default("instagram"),
     /** ISO datetime; present = scheduled, absent = draft. */
     publishAt: z.string().datetime({ offset: true }).optional(),
     /** Schedule for the next sweep beat (~1 min). Excludes publishAt. */
@@ -117,6 +119,7 @@ export async function POST(request: Request) {
       business_id: body.data.businessId,
       caption: body.data.caption ?? "",
       media_url: mediaUrl,
+      platform: body.data.platform,
       ...(publishAtIso ? { status: "scheduled" as const, publish_at: publishAtIso } : {})
     });
     return successResponse({ post });

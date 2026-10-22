@@ -76,6 +76,7 @@ const publishMedia = vi.fn();
 const containerStatus = vi.fn();
 const mediaPermalink = vi.fn();
 const mediaState = vi.fn();
+const publishFacebookPhoto = vi.fn();
 const loadConnection = vi.fn();
 const sleep = vi.fn(async () => {});
 
@@ -88,6 +89,7 @@ function post(overrides: Partial<SocialPostRow> = {}): SocialPostRow {
   return {
     id: "p-1",
     business_id: BIZ,
+    platform: "instagram",
     caption: "Spring special!",
     media_url: "https://cdn.test/photo.jpg",
     media_type: "image",
@@ -98,6 +100,7 @@ function post(overrides: Partial<SocialPostRow> = {}): SocialPostRow {
     ig_creation_id: null,
     ig_media_id: null,
     ig_permalink: null,
+    fb_post_id: null,
     removed_at: null,
     removed_check_at: null,
     error_detail: null,
@@ -142,6 +145,7 @@ function deps() {
     containerStatus,
     mediaPermalink,
     mediaState,
+    publishFacebookPhoto,
     loadConnection,
     sleep,
     now: () => NOW
@@ -164,6 +168,7 @@ beforeEach(() => {
   containerStatus.mockResolvedValue("FINISHED");
   publishMedia.mockResolvedValue("media-9");
   mediaPermalink.mockResolvedValue(PERMALINK);
+  publishFacebookPhoto.mockResolvedValue("page-1_123456789");
   listRecheck.mockResolvedValue([]);
   mediaState.mockResolvedValue("exists");
 });
@@ -550,6 +555,115 @@ describe("processSocialPostSweep: publish", () => {
   });
 });
 
+describe("processSocialPostSweep: Facebook publishing", () => {
+  it("publishes a Facebook post straight to the Page, stamps fb_post_id", async () => {
+    listDue.mockResolvedValue([post({ platform: "facebook" })]);
+    const result = await processSocialPostSweep(deps());
+    expect(result).toMatchObject({ promoted: 1, published: 1, failed: 0 });
+    // No Instagram container two-step for Facebook.
+    expect(createContainer).not.toHaveBeenCalled();
+    expect(publishMedia).not.toHaveBeenCalled();
+    expect(publishFacebookPhoto).toHaveBeenCalledWith(
+      "page-1",
+      "page-tok",
+      "https://cdn.test/photo.jpg",
+      "Spring special!"
+    );
+    expect(transition).toHaveBeenCalledWith(
+      BIZ,
+      "p-1",
+      "publishing",
+      {
+        status: "published",
+        published_at: NOW.toISOString(),
+        fb_post_id: "page-1_123456789",
+        error_detail: null
+      },
+      db
+    );
+  });
+
+  it("fails with owner guidance when the connection is missing or paused", async () => {
+    listDue.mockResolvedValue([post({ platform: "facebook" })]);
+    loadConnection.mockResolvedValueOnce(null);
+    const result = await processSocialPostSweep(deps());
+    expect(result).toMatchObject({ promoted: 1, published: 0, failed: 1 });
+    expect(publishFacebookPhoto).not.toHaveBeenCalled();
+    expect(transition).toHaveBeenCalledWith(
+      BIZ,
+      "p-1",
+      "publishing",
+      expect.objectContaining({
+        status: "failed",
+        error_detail: expect.stringContaining("Facebook connection is missing or paused")
+      }),
+      db
+    );
+  });
+
+  it("fails when the connection has no page_id", async () => {
+    listDue.mockResolvedValue([post({ platform: "facebook" })]);
+    loadConnection.mockResolvedValueOnce(connection({ page_id: null }));
+    const result = await processSocialPostSweep(deps());
+    expect(result.failed).toBe(1);
+    expect(publishFacebookPhoto).not.toHaveBeenCalled();
+  });
+
+  it("fails when the connection has no page token", async () => {
+    listDue.mockResolvedValue([post({ platform: "facebook" })]);
+    loadConnection.mockResolvedValueOnce(connection({ pageToken: null }));
+    const result = await processSocialPostSweep(deps());
+    expect(result.failed).toBe(1);
+    expect(publishFacebookPhoto).not.toHaveBeenCalled();
+    expect(transition).toHaveBeenCalledWith(
+      BIZ,
+      "p-1",
+      "publishing",
+      expect.objectContaining({
+        status: "failed",
+        error_detail: expect.stringContaining("missing its page credential")
+      }),
+      db
+    );
+  });
+
+  it("stamps a Graph failure (truncated) and keeps sweeping the rest", async () => {
+    publishFacebookPhoto.mockRejectedValueOnce(new Error("x".repeat(600)));
+    listDue.mockResolvedValue([
+      post({ platform: "facebook", id: "p-1" }),
+      post({ platform: "facebook", id: "p-2" })
+    ]);
+    const result = await processSocialPostSweep(deps());
+    expect(result).toMatchObject({ promoted: 2, published: 1, failed: 1 });
+    const failedCall = transition.mock.calls.find(
+      ([, postId, from, patch]) =>
+        postId === "p-1" && from === "publishing" && patch.status === "failed"
+    );
+    expect(failedCall).toBeDefined();
+    expect(failedCall![3].error_detail).toHaveLength(500);
+  });
+
+  it("does not require an Instagram account for Facebook posts", async () => {
+    // Instagram posts fail without instagram_account_id; Facebook must not.
+    listDue.mockResolvedValue([post({ platform: "facebook" })]);
+    loadConnection.mockResolvedValueOnce(connection({ instagram_account_id: null }));
+    const result = await processSocialPostSweep(deps());
+    expect(result).toMatchObject({ promoted: 1, published: 1, failed: 0 });
+    expect(publishFacebookPhoto).toHaveBeenCalled();
+  });
+
+  it("routes Instagram and Facebook posts in the same pass", async () => {
+    listDue.mockResolvedValue([
+      post({ platform: "instagram", id: "p-ig" }),
+      post({ platform: "facebook", id: "p-fb" })
+    ]);
+    const result = await processSocialPostSweep(deps());
+    expect(result).toMatchObject({ promoted: 2, published: 2, failed: 0 });
+    expect(createContainer).toHaveBeenCalledTimes(1);
+    expect(publishFacebookPhoto).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("processSocialPostSweep: in-flight resolution", () => {
   /** An in-flight `publishing` row; started_at picks the resolution regime. */
   function inFlight(overrides: Partial<SocialPostRow> = {}): SocialPostRow {
@@ -582,6 +696,22 @@ describe("processSocialPostSweep: in-flight resolution", () => {
       expect.objectContaining({
         status: "failed",
         error_detail: expect.stringMatching(/duplicate/)
+      }),
+      db
+    );
+  });
+
+  it("dead-letters a stuck Facebook row with a Facebook duplicate-check warning", async () => {
+    listInFlight.mockResolvedValue([inFlight({ platform: "facebook" })]);
+    const result = await processSocialPostSweep(deps());
+    expect(result).toMatchObject({ staled: 1 });
+    expect(transition).toHaveBeenCalledWith(
+      BIZ,
+      "p-old",
+      "publishing",
+      expect.objectContaining({
+        status: "failed",
+        error_detail: expect.stringContaining("check Facebook for a duplicate")
       }),
       db
     );
