@@ -73,7 +73,14 @@ const WAITLIST_TTL_CHOICES = [15, 30, 60, 120, 240];
 /** Reminder lead times, in hours. 0 turns that channel off. */
 const REMINDER_HOUR_CHOICES = [0, 2, 4, 24, 48];
 
-export function BookingPageManager({ businessId }: { businessId: string }) {
+export function BookingPageManager({
+  businessId,
+  canBook = false
+}: {
+  businessId: string;
+  /** Owner or admin. The book action is hidden from managers and staff. */
+  canBook?: boolean;
+}) {
   const t = useTranslations("dashboard.bookings");
   const [state, setState] = useState<LoadState | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
@@ -395,6 +402,7 @@ export function BookingPageManager({ businessId }: { businessId: string }) {
         roster={roster}
         inheritedQuestions={page?.intake_questions ?? []}
         refreshKey={meetingsKey}
+        canBook={canBook}
       />
 
       {/* Everything below applies to EVERY meeting, which is why it is one

@@ -16,6 +16,7 @@ import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { getBusiness } from "@/lib/db/businesses";
 import {
   BOOKING_PAGE_SOURCE,
+  DASHBOARD_BOOKING_SOURCE,
   getBookingPageForBusiness,
   type BookingPageRow
 } from "@/lib/booking-page/db";
@@ -122,11 +123,12 @@ async function upcomingBookings(db: SupabaseClient, nowMs: number): Promise<Remi
     .from("calendar_booking_dedupe")
     .select(COLUMNS)
     .not("event_id", "is", null)
-    // Public-page bookings ONLY: their attendees are the ones who opted into
-    // reminders, unlike AI, voice, and synced provider appointments. Keyed
-    // on the provenance stamp rather than the manage token, so a booking
-    // whose manage-link stamp failed still gets reminded.
-    .eq("booking_source", BOOKING_PAGE_SOURCE)
+    // Page bookings and owner-created dashboard bookings. Both go through
+    // the same submit path, so the attendee gets the same reminders. AI,
+    // voice, and synced provider appointments stay out: those attendees
+    // never opted in. Keyed on the provenance stamp rather than the manage
+    // token, so a booking whose manage-link stamp failed still gets reminded.
+    .in("booking_source", [BOOKING_PAGE_SOURCE, DASHBOARD_BOOKING_SOURCE])
     .gte("start_at", new Date(nowMs).toISOString())
     .lt("start_at", new Date(nowMs + REMINDER_SCAN_HOURS * 60 * 60 * 1000).toISOString())
     .order("start_at", { ascending: true })

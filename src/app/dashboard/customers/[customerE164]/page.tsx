@@ -50,8 +50,10 @@ import { listSmsLinksForContact } from "@/lib/db/sms-links";
 import {
   classifyContactKey,
   formatContactKey,
+  isDialableContactKey,
   isEmailContactKey
 } from "../../../../../supabase/functions/_shared/contact_key";
+import { ContactBookAction } from "@/components/dashboard/ContactBookAction";
 import { TrackedLinksPanel } from "@/components/dashboard/TrackedLinksPanel";
 import { smsSourceLabel } from "@/components/dashboard/sms-source-label";
 
@@ -321,6 +323,15 @@ export default async function CustomerDetailPage({ params }: Props) {
         // real team pays no extra query for it.
         implicitOwner={implicitOwner}
       />
+
+      {callerRole === "owner" && isDialableContactKey(memory.customer_e164) && (
+        <ContactBookAction
+          businessId={business.id}
+          customerE164={memory.customer_e164}
+          contactName={memory.display_name ?? ""}
+          contactEmail={memory.email}
+        />
+      )}
 
       {/* SMS reply mode governs auto-replies to INBOUND texts, so a short code
           belongs here (a lead source texting us is the classic suppress

@@ -10,7 +10,8 @@ vi.mock("@/lib/supabase/server", () => ({ createSupabaseServiceClient: vi.fn() }
 vi.mock("@/lib/db/businesses", () => ({ getBusiness: vi.fn() }));
 vi.mock("@/lib/booking-page/db", () => ({
   getBookingPageForBusiness: vi.fn(),
-  BOOKING_PAGE_SOURCE: "booking_page"
+  BOOKING_PAGE_SOURCE: "booking_page",
+  DASHBOARD_BOOKING_SOURCE: "dashboard"
 }));
 vi.mock("@/lib/email/owner-mailbox", () => ({ sendFromOwnerMailbox: vi.fn() }));
 vi.mock("@/lib/db/email-log", () => ({ recordOutboundAssistantEmail: vi.fn() }));
@@ -76,7 +77,7 @@ function db(rows: Array<Record<string, unknown>>, claimResults: Array<{ data: un
   const claims: Array<Record<string, unknown>> = [];
   const from = vi.fn(() => {
     const b: Record<string, unknown> = {};
-    for (const m of ["select", "eq", "is", "not", "gte", "lt", "order"]) {
+    for (const m of ["select", "eq", "in", "is", "not", "gte", "lt", "order"]) {
       b[m] = vi.fn(() => b);
     }
     b.limit = vi.fn(() => Promise.resolve({ data: rows, error: null }));
@@ -204,16 +205,18 @@ describe("sweepBookingReminders", () => {
     expect((await sweepBookingReminders(SITE, db([booking()]).client, NOW)).skipped).toBe(1);
   });
 
-  it("scans PAGE bookings only (AI, voice, and synced appointments are not opted in)", async () => {
+  it("scans page and dashboard bookings (AI, voice, and synced appointments are not opted in)", async () => {
     const { client } = db([booking()]);
     await sweepBookingReminders(SITE, client, NOW);
     const from = (client as unknown as { from: ReturnType<typeof vi.fn> }).from;
     const builder = from.mock.results[0].value as Record<string, ReturnType<typeof vi.fn>>;
-    // The manage token is what marks a public-page booking; nothing else
-    // has one.
     // Keyed on the provenance stamp, not the manage token: a booking whose
-    // manage-link stamp failed must still be reminded.
-    expect(builder.eq.mock.calls).toContainEqual(["booking_source", "booking_page"]);
+    // manage-link stamp failed must still be reminded. Dashboard bookings
+    // share the public submit path, so they are reminded too.
+    expect(builder.in.mock.calls).toContainEqual([
+      "booking_source",
+      ["booking_page", "dashboard"]
+    ]);
   });
 
   it("claims both channels without either wiping the other's stamp", async () => {
@@ -429,7 +432,7 @@ describe("sweepBookingReminders", () => {
     const failingRead = {
       from: vi.fn(() => {
         const b: Record<string, unknown> = {};
-        for (const m of ["select", "eq", "is", "not", "gte", "lt", "order"]) {
+        for (const m of ["select", "eq", "in", "is", "not", "gte", "lt", "order"]) {
           b[m] = vi.fn(() => b);
         }
         b.limit = vi.fn(() => Promise.resolve({ data: null, error: { message: "rls" } }));
@@ -445,7 +448,7 @@ describe("sweepBookingReminders", () => {
     const failingClaim = {
       from: vi.fn(() => {
         const b: Record<string, unknown> = {};
-        for (const m of ["select", "eq", "is", "not", "gte", "lt", "order"]) {
+        for (const m of ["select", "eq", "in", "is", "not", "gte", "lt", "order"]) {
           b[m] = vi.fn(() => b);
         }
         b.limit = vi.fn(() => Promise.resolve({ data: [booking()], error: null }));
@@ -462,7 +465,7 @@ describe("sweepBookingReminders", () => {
     const nullScan = {
       from: vi.fn(() => {
         const b: Record<string, unknown> = {};
-        for (const m of ["select", "eq", "is", "not", "gte", "lt", "order"]) {
+        for (const m of ["select", "eq", "in", "is", "not", "gte", "lt", "order"]) {
           b[m] = vi.fn(() => b);
         }
         b.limit = vi.fn(() => Promise.resolve({ data: null, error: null }));

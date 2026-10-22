@@ -34,8 +34,11 @@ import { emailMessagesForLocale, fmtEmail } from "@/lib/i18n/email-copy";
 /** Which of the three answers to "who is on the hook" applies. */
 export type BookingOwnerAlertState = "solo" | "covered" | "unowned";
 
-/** Where the booking came from. Only `booking_page` is visitor-made. */
-export type BookingOwnerAlertSurface = "voice" | "sms" | "webchat" | "booking_page";
+/**
+ * Where the booking came from. `booking_page` is visitor-made.
+ * `dashboard` is the owner booking an existing contact.
+ */
+export type BookingOwnerAlertSurface = "voice" | "sms" | "webchat" | "booking_page" | "dashboard";
 
 export type BookingOwnerAlertInput = {
   state: BookingOwnerAlertState;
@@ -131,13 +134,20 @@ export function buildBookingOwnerAlert(input: BookingOwnerAlertInput): BookingOw
     assignee: assignee ?? ""
   };
 
-  const bookedLine =
-    input.surface === "booking_page"
-      ? fmtEmail(copy.bookedByVisitor, {
-          ...vars,
-          summary: meetingLabel(input.summary, input.attendeeName)
-        })
-      : fmtEmail(copy.bookedByAi, vars);
+  // Page titles are "<visitor> + <business>: <meeting>". The visitor line
+  // and the owner-booked line both already name the person, so both quote
+  // only the meeting. An AI-surface summary has no fixed shape.
+  const ownerOrVisitor = input.surface === "booking_page" || input.surface === "dashboard";
+  const bookedLine = fmtEmail(
+    input.surface === "dashboard"
+      ? copy.bookedByOwner
+      : input.surface === "booking_page"
+        ? copy.bookedByVisitor
+        : copy.bookedByAi,
+    ownerOrVisitor
+      ? { ...vars, summary: meetingLabel(input.summary, input.attendeeName) }
+      : vars
+  );
 
   // Everything a person needs in order to actually show up. Each line is
   // dropped entirely when there is no value for it, so the block never

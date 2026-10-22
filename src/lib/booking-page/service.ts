@@ -24,6 +24,8 @@
 
 import { randomUUID } from "crypto";
 import {
+  BOOKING_PAGE_SOURCE,
+  DASHBOARD_BOOKING_SOURCE,
   countBookingsBetween,
   countUpcomingByAssignee,
   stampAssigneeIfUnset,
@@ -111,7 +113,8 @@ import {
 } from "@/lib/zoom/meetings";
 import { fireGoalEvent } from "@/lib/ai-flows/goal-hooks";
 import { fireLifecycleStage } from "@/lib/pipelines/lifecycle-hooks";
-import { localClock } from "../../../supabase/functions/_shared/ai_flows/engine";
+import { isPlaceholderLeadName, localClock } from "../../../supabase/functions/_shared/ai_flows/engine";
+import { isDialableContactKey } from "../../../supabase/functions/_shared/contact_key";
 import { logger } from "@/lib/logger";
 
 /**
@@ -219,7 +222,18 @@ export type BookingPageFailure = {
      * The page requires payment and collection has not shipped: refusing
      * is the only answer that does not give paid work away free.
      */
-    | "payment_required";
+    | "payment_required"
+    /**
+     * Dashboard booking only: the saved contact is missing a name, a
+     * dialable phone, or an email. The owner fixes the contact. The book
+     * action does not ask for them.
+     */
+    | "contact_incomplete";
+  /** Set on an owner-created `already_booked` so the warning can name the time. */
+  existingStartIso?: string;
+  existingStartLocal?: string | null;
+  /** Which saved field blocked a dashboard booking. */
+  missing?: "name" | "email" | "phone";
 };
 
 /**
@@ -749,20 +763,74 @@ export type SubmitPublicBookingResult =
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+/** Who is submitting. The write path is shared. The stamp is not. */
+type BookingOrigin = "booking_page" | "dashboard";
+
+type ResolvedBookingOptions = {
+  origin: BookingOrigin;
+  /** Owner confirmed a second appointment on top of an existing one. */
+  allowAdditional: boolean;
+  /** Public visitors must answer required questions. The owner does not. */
+  requireIntake: boolean;
+};
+
+/**
+ * An upcoming appointment for this person. The public page refuses with a
+ * bare `already_booked`. The dashboard names the time so the owner can
+ * confirm a second one.
+ */
+function alreadyBookedFailure(
+  origin: BookingOrigin,
+  startIso: string,
+  timezone: string
+): BookingPageFailure {
+  if (origin !== "dashboard") return { ok: false, detail: "already_booked" };
+  return {
+    ok: false,
+    detail: "already_booked",
+    existingStartIso: startIso,
+    existingStartLocal: formatBookingStartLocal(startIso, timezone)
+  };
+}
+
 export async function submitPublicBooking(
   rawToken: string,
   input: SubmitPublicBookingInput
 ): Promise<SubmitPublicBookingResult> {
   const resolved = await getBookingPageContext(rawToken);
   if (!resolved.ok) return resolved;
-  const { context } = resolved;
 
   // The meeting being booked. An unknown or disabled slug is refused here,
   // never silently downgraded to the page: a dead link must say so rather
   // than book something the visitor did not choose.
-  const typed = resolveMeetingType(context, input.meetingTypeSlug);
+  const typed = resolveMeetingType(resolved.context, input.meetingTypeSlug);
   if (!typed.ok) return typed;
-  const meetingType = typed.type;
+  return submitResolvedBooking(resolved.context, typed.type, input, {
+    origin: "booking_page",
+    allowAdditional: false,
+    requireIntake: true
+  });
+}
+
+/**
+ * The write shared by the public page and the dashboard contact action.
+ * Reminders, the owner calendar event, Zoom, confirmation email, waitlist
+ * resolution, quiet-hours-aware flows, and goal fan-out all live here, so
+ * an owner-created booking does not grow a second copy of them.
+ */
+async function submitResolvedBooking(
+  context: BookingPageContext,
+  meetingType: BookingMeetingTypeRow | null,
+  input: SubmitPublicBookingInput,
+  opts: ResolvedBookingOptions
+): Promise<SubmitPublicBookingResult> {
+  const bookingSource =
+    opts.origin === "dashboard" ? DASHBOARD_BOOKING_SOURCE : BOOKING_PAGE_SOURCE;
+  const alertSurface = opts.origin === "dashboard" ? "dashboard" : "booking_page";
+  const provenanceLine =
+    opts.origin === "dashboard"
+      ? "Booked from the dashboard."
+      : "Booked via the public booking page.";
   const effective = effectiveTypeSettings(context.page, meetingType, input.durationMinutes);
   // The type owns its length, so a stale tab cannot book a 30 when the
   // owner has since made this meeting 60.
@@ -904,7 +972,8 @@ export async function submitPublicBooking(
         email,
         name,
         intakeAnswers: intakeLines.length > 0 ? intakeAnswers : null,
-        meetingTypeId: meetingType?.id ?? null
+        meetingTypeId: meetingType?.id ?? null,
+        bookingSource
       }
     ).catch((err: unknown) => {
       logger.warn("booking-page: attendee contact re-stamp failed", {
@@ -962,7 +1031,7 @@ export async function submitPublicBooking(
         // The retry cannot reconstruct the provider event id from the
         // ledger, and the alert only carries it for diagnostics.
         eventId: null,
-        surface: "booking_page",
+        surface: alertSurface,
         bookingAssigneeMemberId: retryFilledAssignment ?? alertClaim.assigneeMemberId,
         durationMinutes,
         // A retry cannot rebuild the join link either (the ledger keeps the
@@ -986,8 +1055,10 @@ export async function submitPublicBooking(
     };
   }
   const nowMs = Date.now();
-  if (existing.some((b) => Date.parse(b.startIso) > nowMs)) {
-    return { ok: false, detail: "already_booked" };
+  const upcoming = existing.find((b) => Date.parse(b.startIso) > nowMs);
+  // The owner can confirm a second appointment. The public page cannot.
+  if (upcoming && !opts.allowAdditional) {
+    return alreadyBookedFailure(opts.origin, upcoming.startIso, context.timezone);
   }
 
   // Only a FRESH booking is refused by the gates below, after the
@@ -1004,7 +1075,9 @@ export async function submitPublicBooking(
     return { ok: false, detail: "payment_required" };
   }
 
-  if (!intake.ok) return { ok: false, detail: "missing_answers" };
+  // The owner is not filling the visitor form. Required questions stay
+  // required on the public page and are skipped here.
+  if (opts.requireIntake && !intake.ok) return { ok: false, detail: "missing_answers" };
 
   // Re-verify the requested start is still an offered slot against live
   // free/busy (a booking made anywhere since page load withdraws the slot).
@@ -1086,12 +1159,13 @@ export async function submitPublicBooking(
       { mode: "detail" }
     );
     const recheckNowMs = Date.now();
-    if (recheck.some((b) => Date.parse(b.startIso) > recheckNowMs)) {
+    const raced = recheck.find((b) => Date.parse(b.startIso) > recheckNowMs);
+    if (raced && !opts.allowAdditional) {
       if (zoomMeeting) {
         await deleteZoomMeetingForBooking(context.businessId, zoomMeeting.meetingId);
       }
       await releaseSlotClaim();
-      return { ok: false, detail: "already_booked" };
+      return alreadyBookedFailure(opts.origin, raced.startIso, context.timezone);
     }
 
     const platformEventId = `platform:${randomUUID()}`;
@@ -1138,7 +1212,7 @@ export async function submitPublicBooking(
     );
   } else {
     const noteLines = [
-      `Booked via the public booking page.`,
+      provenanceLine,
       `Phone: ${phone}`,
       `Email: ${email}`,
       ...(note ? [`Note: ${note}`] : []),
@@ -1156,7 +1230,8 @@ export async function submitPublicBooking(
         attendeeName: name,
         attendeeEmail: email,
         attendeePhone: phone,
-        notes: noteLines.join("\n")
+        notes: noteLines.join("\n"),
+        ...(opts.allowAdditional ? { allowAdditional: true } : {})
       },
       phone,
       // No alertSurface: the page owns its own owner alert and fires it
@@ -1176,7 +1251,11 @@ export async function submitPublicBooking(
       // number from strip-mining the calendar), surface it honestly instead
       // of a generic failure so the visitor knows what happened.
       if (booked.detail === "attendee_already_booked") {
-        return { ok: false, detail: "already_booked" };
+        if (opts.origin !== "dashboard") return { ok: false, detail: "already_booked" };
+        const data = booked.data as { existingStartIso?: string } | undefined;
+        const startIso = data?.existingStartIso;
+        if (!startIso) return { ok: false, detail: "already_booked" };
+        return alreadyBookedFailure("dashboard", startIso, context.timezone);
       }
       logger.warn("booking-page: booking failed", {
         businessId: context.businessId,
@@ -1276,8 +1355,9 @@ export async function submitPublicBooking(
       email,
       name,
       assigneeMemberId: assignee,
-      intakeAnswers: intakeLines.length > 0 ? intake.answers : null,
-      meetingTypeId: meetingType?.id ?? null
+      intakeAnswers: intakeLines.length > 0 ? intakeAnswers : null,
+      meetingTypeId: meetingType?.id ?? null,
+      bookingSource
     }
   )
     .then((stamped) => {
@@ -1378,9 +1458,9 @@ export async function submitPublicBooking(
       startLocal: startLocal ?? formatBookingStartLocal(start.toISOString(), context.timezone),
       summary,
       eventId: bookedEventId,
-      // The visitor booked this themselves. Crediting the AI coworker for it
-      // was simply false, and reusing the webchat tag hid that in the payload.
-      surface: "booking_page",
+      // A public-page booking was made by the visitor. An owner-created one
+      // says so. Crediting the AI coworker for either was simply false.
+      surface: alertSurface,
       bookingAssigneeMemberId: assignee,
       employeesAlreadyInvited: invitedPhones,
       durationMinutes,
@@ -1418,6 +1498,150 @@ export async function submitPublicBooking(
     videoJoinUrl,
     manageLink
   };
+}
+
+export type LiveBookingMeetingType = {
+  id: string;
+  name: string;
+  durationMinutes: number;
+  description: string | null;
+};
+
+/**
+ * The business's enabled booking page, or not_found when it is missing or off.
+ * Shared by the contact-page meeting list and its slot walk so both refuse
+ * the same way.
+ */
+async function resolveEnabledBookingContext(
+  businessId: string
+): Promise<{ ok: true; context: BookingPageContext } | BookingPageFailure> {
+  const page = await getBookingPageForBusiness(businessId);
+  if (!page || !page.enabled) return { ok: false, detail: "not_found" };
+  return getBookingPageContext(page.token);
+}
+
+/**
+ * Live meeting types for the contact-page picker: enabled, including ones
+ * hidden from the public menu. Disabled types are not bookable. Same rows
+ * the Bookings page edits, in the owner's display order.
+ */
+export async function listLiveBookingMeetingTypes(
+  businessId: string
+): Promise<{ ok: true; meetingTypes: LiveBookingMeetingType[] } | BookingPageFailure> {
+  const resolved = await resolveEnabledBookingContext(businessId);
+  if (!resolved.ok) return resolved;
+  return {
+    ok: true,
+    meetingTypes: resolved.context.meetingTypes
+      .filter((t) => t.enabled)
+      .map((t) => ({
+        id: t.id,
+        name: t.name,
+        durationMinutes: t.duration_minutes,
+        description: t.description
+      }))
+  };
+}
+
+/**
+ * Open slots for one live meeting type, from the same walk the public page
+ * uses (policy, busy sources, degradation, and the type's own duration).
+ */
+export async function listDashboardBookingSlots(
+  businessId: string,
+  meetingTypeId: string
+): Promise<ListPublicSlotsResult> {
+  const resolved = await resolveEnabledBookingContext(businessId);
+  if (!resolved.ok) return resolved;
+  const meetingType = resolved.context.meetingTypes.find(
+    (t) => t.id === meetingTypeId && t.enabled
+  );
+  if (!meetingType) return { ok: false, detail: "not_found" };
+  return listSlotsForContext(resolved.context, meetingType.duration_minutes, undefined, {
+    meetingType
+  });
+}
+
+export type DashboardContactBookingInput = {
+  businessId: string;
+  /**
+   * The contact row's canonical key. Callers pass the saved row, never a
+   * number typed into this action.
+   */
+  customerE164: string;
+  name: string | null;
+  email: string | null;
+  meetingTypeId: string;
+  startIso: string;
+  note?: string;
+  /** Set only after the owner confirms a second upcoming appointment. */
+  allowAdditional?: boolean;
+  visitorTimeZone?: string | null;
+  locale?: string | null;
+};
+
+/**
+ * The saved contact, or why they cannot be booked yet. Does not invent a
+ * name, phone, or email, and does not create a contact.
+ */
+function dashboardAttendee(input: {
+  customerE164: string;
+  name: string | null;
+  email: string | null;
+}): { ok: true; name: string; phone: string; email: string } | BookingPageFailure {
+  const phone = input.customerE164.trim();
+  if (!isDialableContactKey(phone)) {
+    return { ok: false, detail: "contact_incomplete", missing: "phone" };
+  }
+  const name = input.name?.trim() ?? "";
+  if (name.length === 0 || name.length > 200 || name === phone || isPlaceholderLeadName(name)) {
+    return { ok: false, detail: "contact_incomplete", missing: "name" };
+  }
+  const email = input.email?.trim() ?? "";
+  if (!EMAIL_RE.test(email) || email.length > 320) {
+    return { ok: false, detail: "contact_incomplete", missing: "email" };
+  }
+  return { ok: true, name, phone, email };
+}
+
+/**
+ * Book a live meeting for an existing contact, through the public submit path.
+ *
+ * The attendee is the contact the caller already loaded. This function does
+ * not insert a contact. `ensureCapturedContact` inside the shared write
+ * finds the existing row and does not file a second one.
+ */
+export async function submitDashboardContactBooking(
+  input: DashboardContactBookingInput
+): Promise<SubmitPublicBookingResult> {
+  const attendee = dashboardAttendee(input);
+  if (!attendee.ok) return attendee;
+  const resolved = await resolveEnabledBookingContext(input.businessId);
+  if (!resolved.ok) return resolved;
+  const meetingType = resolved.context.meetingTypes.find(
+    (t) => t.id === input.meetingTypeId && t.enabled
+  );
+  if (!meetingType) return { ok: false, detail: "not_found" };
+  return submitResolvedBooking(
+    resolved.context,
+    meetingType,
+    {
+      startIso: input.startIso,
+      durationMinutes: meetingType.duration_minutes,
+      name: attendee.name,
+      phone: attendee.phone,
+      email: attendee.email,
+      note: input.note,
+      visitorTimeZone: input.visitorTimeZone,
+      locale: input.locale,
+      meetingTypeSlug: meetingType.slug
+    },
+    {
+      origin: "dashboard",
+      allowAdditional: input.allowAdditional === true,
+      requireIntake: false
+    }
+  );
 }
 
 /**
