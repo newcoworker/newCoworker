@@ -331,7 +331,7 @@ export const DEFAULT_BLOG_SETTINGS: BlogSettingsRow = {
   auto_feature_enabled: true,
   instagram_business_id: null,
   instagram_publish_immediately: false,
-  facebook_page_publish_enabled: false
+  facebook_page_publish_enabled: true
 };
 
 export async function getBlogSettings(client?: SupabaseClient): Promise<BlogSettingsRow> {
