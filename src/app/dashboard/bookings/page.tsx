@@ -8,6 +8,7 @@ import { redirect } from "next/navigation";
 import { getTranslations } from "next-intl/server";
 import { resolveActiveBusinessIdForAction } from "@/lib/dashboard/active-business";
 import { getAuthUser } from "@/lib/auth";
+import { getBusinessRoleForEmail } from "@/lib/db/business-members";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { Card } from "@/components/ui/Card";
 import { BookingPageManager } from "@/components/dashboard/BookingPageManager";
@@ -49,13 +50,17 @@ export default async function BookingsPage() {
     );
   }
 
+  const canBook =
+    user.isAdmin ||
+    (await getBusinessRoleForEmail(business.id, user.email).catch(() => null)) === "owner";
+
   return (
     <div className="space-y-6 max-w-4xl">
       <div>
         <h1 className="text-2xl font-bold text-parchment">{t("bookingsTitle")}</h1>
         <p className="text-sm text-parchment/50 mt-1">{t("bookingsSubtitle")}</p>
       </div>
-      <BookingPageManager businessId={business.id} />
+      <BookingPageManager businessId={business.id} canBook={canBook} />
     </div>
   );
 }

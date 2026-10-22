@@ -80,6 +80,7 @@ export type CustomerListItem = {
   customerE164: string;
   type: CustomerMemoryRow["type"];
   displayName: string | null;
+  email: string | null;
   lastChannel: CustomerMemoryRow["last_channel"];
   lastInteractionAt: string | null;
   totalInteractionCount: number;
@@ -93,6 +94,7 @@ function summarize(row: CustomerMemoryRow): CustomerListItem {
     customerE164: row.customer_e164,
     type: row.type,
     displayName: row.display_name,
+    email: row.email ?? null,
     lastChannel: row.last_channel,
     lastInteractionAt: row.last_interaction_at,
     totalInteractionCount: row.total_interaction_count,
