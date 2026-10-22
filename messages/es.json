@@ -2729,6 +2729,16 @@
       "zoomPrecedence": "Zoom tiene prioridad cuando está conectado, así que recibes un solo enlace de video, nunca dos. Meet necesita una cita en tu Google Calendar, por lo que no aplica a calendarios de Microsoft, Apple o CalDAV, ni a las reservas hechas sin ningún calendario conectado.",
       "saveFailed": "No se pudo guardar esa opción. Inténtalo de nuevo."
     },
+    "marketingInstagram": {
+      "title": "Publicar en Instagram",
+      "hint": "Activado: las publicaciones de Instagram programadas de este negocio pueden publicarse. Siguen esperando el interruptor maestro de la plataforma y el permiso instagram_content_publish de la página. Desactivado: esas publicaciones se quedan programadas.",
+      "saveFailed": "No se pudo guardar esa opción. Inténtalo de nuevo."
+    },
+    "marketingFacebook": {
+      "title": "Publicar en Facebook",
+      "hint": "Activado: las publicaciones de Facebook programadas de este negocio pueden publicarse. Siguen esperando el interruptor maestro de la plataforma y el permiso pages_manage_posts de la página. Desactivado: esas publicaciones se quedan programadas.",
+      "saveFailed": "No se pudo guardar esa opción. Inténtalo de nuevo."
+    },
     "integrationsZoom": {
       "marketplaceLink": "Ver nuestra app en el Zoom App Marketplace",
       "autoImportLabel": "Minutas automáticas de reuniones",
@@ -4003,8 +4013,10 @@
       "igBusinessHelp": "Negocio cuyo compositor de Marketing recibe cada entrada publicada (normalmente el tenant HQ). Déjalo vacío para desactivarlo.",
       "igImmediate": "Publicar en Instagram de inmediato",
       "igImmediateHelp": "Desactivado = el cross-post queda como borrador del compositor para revisión. Activado = va directo a Instagram al publicar.",
+      "instagramPublish": "Publicar entradas del blog en Instagram",
+      "instagramPublishHelp": "Interruptor maestro para todos los negocios. Activado por defecto. Desactivado = ningún negocio publica en Instagram: las filas quedan programadas y una publicación del blog no crea una. Activado = cada negocio decide con su propio ajuste Publicar en Instagram en la página de Marketing. El barrido envía una fila de Instagram vencida solo cuando el ajuste de ese negocio está activado y el token de la página concede instagram_content_publish. Si falta el permiso, esa fila de Instagram falla y Facebook sigue igual. El borrador o la publicación inmediata es el interruptor de arriba.",
       "facebookPublish": "Publicar entradas del blog en la página de Facebook",
-      "facebookPublishHelp": "Desactivado = las filas de Facebook quedan programadas y una publicación del blog no crea una. Activado = se crea una foto de la página de Facebook junto con Instagram (borrador o inmediato, el mismo interruptor). El barrido envía las filas de Facebook vencidas solo cuando el token de la página concede pages_manage_posts. Si falta el permiso, esa fila de Facebook falla y Instagram sigue igual.",
+      "facebookPublishHelp": "Interruptor maestro para todos los negocios. Desactivado = ningún negocio publica en Facebook: las filas quedan programadas y una publicación del blog no crea una. Activado = cada negocio decide con su propio ajuste Publicar en Facebook en la página de Marketing. El barrido envía una fila de Facebook vencida solo cuando el ajuste de ese negocio está activado y el token de la página concede pages_manage_posts. Si falta el permiso, esa fila de Facebook falla y Instagram sigue igual.",
       "saveSettings": "Guardar ajustes",
       "settingsSaved": "Ajustes guardados",
       "editorTitleNew": "Nueva entrada",

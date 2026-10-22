@@ -22,6 +22,8 @@ import {
   CampaignsManager,
   type CalendarExtraItem
 } from "@/components/dashboard/CampaignsManager";
+import { FacebookPublishToggle } from "@/components/dashboard/FacebookPublishToggle";
+import { InstagramPublishToggle } from "@/components/dashboard/InstagramPublishToggle";
 import { SocialPostsManager } from "@/components/dashboard/SocialPostsManager";
 import { ProspectingPanel } from "@/components/dashboard/ProspectingPanel";
 import { marketingAutomationAllowedForTier } from "@/lib/plans/marketing-automation";
@@ -115,6 +117,26 @@ export default async function MarketingPage() {
     .order("created_at", { ascending: false });
 
   const business = businesses?.[0] ?? null;
+  // Separate from the business read: a missing column (preview before the
+  // migration) must not blank this page. Unreadable means the column
+  // default, which is on.
+  let facebookPublishEnabled = true;
+  let instagramPublishEnabled = true;
+  if (business) {
+    const { data: flagRow, error: flagError } = await db
+      .from("businesses")
+      .select("facebook_publish_enabled, instagram_publish_enabled")
+      .eq("id", business.id)
+      .maybeSingle();
+    if (!flagError && flagRow) {
+      const flags = flagRow as {
+        facebook_publish_enabled?: boolean | null;
+        instagram_publish_enabled?: boolean | null;
+      };
+      facebookPublishEnabled = flags.facebook_publish_enabled === true;
+      instagramPublishEnabled = flags.instagram_publish_enabled === true;
+    }
+  }
   const marketingAllowed = marketingAutomationAllowedForTier(
     (business as { tier?: string | null } | null)?.tier
   );
@@ -261,6 +283,16 @@ export default async function MarketingPage() {
             </div>
           </Card>
           <ProspectingPanel businessId={business.id} />
+          <div className="grid gap-3 sm:grid-cols-2">
+            <InstagramPublishToggle
+              businessId={business.id}
+              initialEnabled={instagramPublishEnabled}
+            />
+            <FacebookPublishToggle
+              businessId={business.id}
+              initialEnabled={facebookPublishEnabled}
+            />
+          </div>
           <SocialPostsManager
             businessId={business.id}
             igConnected={igConnected}

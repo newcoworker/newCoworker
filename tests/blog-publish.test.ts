@@ -232,6 +232,7 @@ describe("runBlogPublishSideEffects", () => {
       {
         client: DB,
         loadSettings: async () => settings({ instagram_business_id: "biz-1" }),
+        instagramPublishEnabledForBusiness: async () => true,
         loadSubscribers: async () => [],
         sendEmail: vi.fn() as never,
         insertSocial: insertSocial as never
@@ -260,6 +261,8 @@ describe("runBlogPublishSideEffects", () => {
       client: DB,
       loadSettings: async () =>
         settings({ instagram_business_id: "biz-1", instagram_publish_immediately: true }),
+      instagramPublishEnabledForBusiness: async () => true,
+      facebookPublishEnabledForBusiness: vi.fn(async () => true),
       loadSubscribers: async () => [],
       sendEmail: vi.fn() as never,
       insertSocial: insertSocial as never,
@@ -273,6 +276,24 @@ describe("runBlogPublishSideEffects", () => {
       }),
       DB
     );
+  });
+
+  it("does not read the business Facebook switch while the master switch is off", async () => {
+    vi.stubEnv("RESEND_API_KEY", "");
+    const facebookPublishEnabledForBusiness = vi.fn(async () => true);
+    const insertSocial = vi.fn().mockResolvedValue({ id: "sp-ig" });
+    await runBlogPublishSideEffects(post({ featured_image_path: "cover.png" }), {
+      client: DB,
+      loadSettings: async () => settings({ instagram_business_id: "biz-1" }),
+      instagramPublishEnabledForBusiness: async () => true,
+      facebookPublishEnabledForBusiness,
+      insertSocial: insertSocial as never,
+      loadSubscribers: async () => [],
+      sendEmail: vi.fn() as never
+    });
+    expect(facebookPublishEnabledForBusiness).not.toHaveBeenCalled();
+    expect(insertSocial).toHaveBeenCalledTimes(1);
+    expect(insertSocial.mock.calls[0][0]).toMatchObject({ platform: "instagram", status: "draft" });
   });
 
   it("queues a Facebook row with the post URL when the gate is on, and an Instagram failure does not block it", async () => {
@@ -289,6 +310,8 @@ describe("runBlogPublishSideEffects", () => {
           facebook_page_publish_enabled: true,
           instagram_publish_immediately: true
         }),
+      instagramPublishEnabledForBusiness: async () => true,
+      facebookPublishEnabledForBusiness: async () => true,
       loadSubscribers: async () => [],
       sendEmail: vi.fn() as never,
       insertSocial: insertSocial as never,
@@ -321,6 +344,8 @@ describe("runBlogPublishSideEffects", () => {
         client: DB,
         loadSettings: async () =>
           settings({ instagram_business_id: "biz-1", facebook_page_publish_enabled: true }),
+        instagramPublishEnabledForBusiness: async () => true,
+        facebookPublishEnabledForBusiness: async () => true,
         loadSubscribers: async () => [],
         sendEmail: vi.fn() as never,
         insertSocial: insertSocial as never
@@ -341,6 +366,7 @@ describe("runBlogPublishSideEffects", () => {
       {
         client: DB,
         loadSettings: async () => settings({ instagram_business_id: "biz-1" }),
+        instagramPublishEnabledForBusiness: async () => true,
         loadSubscribers: async () => [],
         sendEmail: vi.fn() as never,
         insertSocial: vi.fn().mockRejectedValue(new Error("meta down")) as never
@@ -383,12 +409,138 @@ describe("runBlogPublishSideEffects", () => {
       client: DB,
       loadSettings: async () =>
         settings({ instagram_business_id: "biz-1", facebook_page_publish_enabled: true }),
+      instagramPublishEnabledForBusiness: async () => true,
+      facebookPublishEnabledForBusiness: async () => true,
       loadSubscribers: async () => [],
       sendEmail: vi.fn() as never,
       insertSocial: insertSocial as never
     });
     expect(result.crossPosted).toBe(true);
     expect(result.facebookCrossPosted).toBe(false);
+  });
+
+  it("does not queue Facebook when the business turned Post to Facebook off", async () => {
+    vi.stubEnv("RESEND_API_KEY", "");
+    const insertSocial = vi.fn().mockResolvedValue({ id: "sp-ig" });
+    const facebookPublishEnabledForBusiness = vi.fn(async () => false);
+    const result = await runBlogPublishSideEffects(post({ featured_image_path: "cover.png" }), {
+      client: DB,
+      loadSettings: async () =>
+        settings({ instagram_business_id: "biz-1", facebook_page_publish_enabled: true }),
+      instagramPublishEnabledForBusiness: async () => true,
+      facebookPublishEnabledForBusiness,
+      loadSubscribers: async () => [],
+      sendEmail: vi.fn() as never,
+      insertSocial: insertSocial as never
+    });
+    expect(result.crossPosted).toBe(true);
+    expect(result.facebookCrossPosted).toBe(false);
+    expect(facebookPublishEnabledForBusiness).toHaveBeenCalledWith("biz-1", DB);
+    expect(insertSocial).toHaveBeenCalledTimes(1);
+    expect(insertSocial.mock.calls[0][0]).toMatchObject({ platform: "instagram" });
+  });
+
+  it.each([
+    ["an Error", new Error("flag down")],
+    ["a string", "flag down"]
+  ])("skips Facebook when the business setting read throws %s", async (_label, thrown) => {
+    vi.stubEnv("RESEND_API_KEY", "");
+    const insertSocial = vi.fn().mockResolvedValue({ id: "sp-ig" });
+    const result = await runBlogPublishSideEffects(post({ featured_image_path: "cover.png" }), {
+      client: DB,
+      loadSettings: async () =>
+        settings({ instagram_business_id: "biz-1", facebook_page_publish_enabled: true }),
+      instagramPublishEnabledForBusiness: async () => true,
+      facebookPublishEnabledForBusiness: async () => {
+        throw thrown;
+      },
+      loadSubscribers: async () => [],
+      sendEmail: vi.fn() as never,
+      insertSocial: insertSocial as never
+    });
+    expect(result.crossPosted).toBe(true);
+    expect(result.facebookCrossPosted).toBe(false);
+    expect(insertSocial).toHaveBeenCalledTimes(1);
+    expect(insertSocial.mock.calls[0][0]).toMatchObject({ platform: "instagram" });
+  });
+
+  it("does not read Post to Instagram while the Instagram master switch is off", async () => {
+    vi.stubEnv("RESEND_API_KEY", "");
+    const insertSocial = vi.fn().mockResolvedValue({ id: "sp-fb" });
+    const instagramPublishEnabledForBusiness = vi.fn(async () => true);
+    const result = await runBlogPublishSideEffects(post({ featured_image_path: "cover.png" }), {
+      client: DB,
+      loadSettings: async () =>
+        settings({
+          instagram_business_id: "biz-1",
+          instagram_page_publish_enabled: false,
+          facebook_page_publish_enabled: true,
+          instagram_publish_immediately: true
+        }),
+      instagramPublishEnabledForBusiness,
+      facebookPublishEnabledForBusiness: async () => true,
+      loadSubscribers: async () => [],
+      sendEmail: vi.fn() as never,
+      insertSocial: insertSocial as never,
+      now: () => new Date("2026-07-20T15:00:00.000Z")
+    });
+    expect(instagramPublishEnabledForBusiness).not.toHaveBeenCalled();
+    expect(result.crossPosted).toBe(false);
+    expect(result.facebookCrossPosted).toBe(true);
+    expect(insertSocial).toHaveBeenCalledTimes(1);
+    expect(insertSocial.mock.calls[0][0]).toMatchObject({
+      platform: "facebook",
+      status: "scheduled",
+      publish_at: "2026-07-20T15:00:00.000Z"
+    });
+  });
+
+  it("does not queue Instagram when the business turned Post to Instagram off", async () => {
+    vi.stubEnv("RESEND_API_KEY", "");
+    const insertSocial = vi.fn().mockResolvedValue({ id: "sp-fb" });
+    const instagramPublishEnabledForBusiness = vi.fn(async () => false);
+    const result = await runBlogPublishSideEffects(post({ featured_image_path: "cover.png" }), {
+      client: DB,
+      loadSettings: async () =>
+        settings({
+          instagram_business_id: "biz-1",
+          facebook_page_publish_enabled: true
+        }),
+      instagramPublishEnabledForBusiness,
+      facebookPublishEnabledForBusiness: async () => true,
+      loadSubscribers: async () => [],
+      sendEmail: vi.fn() as never,
+      insertSocial: insertSocial as never
+    });
+    expect(result.crossPosted).toBe(false);
+    expect(result.facebookCrossPosted).toBe(true);
+    expect(instagramPublishEnabledForBusiness).toHaveBeenCalledWith("biz-1", DB);
+    expect(insertSocial).toHaveBeenCalledTimes(1);
+    expect(insertSocial.mock.calls[0][0]).toMatchObject({ platform: "facebook", status: "draft" });
+  });
+
+  it.each([
+    ["an Error", new Error("flag down")],
+    ["a string", "flag down"]
+  ])("skips Instagram when the business setting read throws %s", async (_label, thrown) => {
+    vi.stubEnv("RESEND_API_KEY", "");
+    const insertSocial = vi.fn().mockResolvedValue({ id: "sp-fb" });
+    const result = await runBlogPublishSideEffects(post({ featured_image_path: "cover.png" }), {
+      client: DB,
+      loadSettings: async () =>
+        settings({ instagram_business_id: "biz-1", facebook_page_publish_enabled: true }),
+      instagramPublishEnabledForBusiness: async () => {
+        throw thrown;
+      },
+      facebookPublishEnabledForBusiness: async () => true,
+      loadSubscribers: async () => [],
+      sendEmail: vi.fn() as never,
+      insertSocial: insertSocial as never
+    });
+    expect(result.crossPosted).toBe(false);
+    expect(result.facebookCrossPosted).toBe(true);
+    expect(insertSocial).toHaveBeenCalledTimes(1);
+    expect(insertSocial.mock.calls[0][0]).toMatchObject({ platform: "facebook" });
   });
 });
 
@@ -411,6 +563,8 @@ describe("processBlogPublishSweep", () => {
       client: DB,
       loadSettings: async () =>
         settings({ instagram_business_id: "biz-1", facebook_page_publish_enabled: true }),
+      instagramPublishEnabledForBusiness: async () => true,
+      facebookPublishEnabledForBusiness: async () => true,
       loadSubscribers: async () => [subscriber()],
       sendEmail: sendEmail as never,
       insertSocial: insertSocial as never,

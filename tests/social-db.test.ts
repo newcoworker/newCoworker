@@ -147,6 +147,7 @@ describe("due / in-flight scans", () => {
       platforms: ["instagram", "facebook"]
     });
     expect(filtered.in).toHaveBeenCalledWith("platform", ["instagram", "facebook"]);
+    expect(filtered.not).not.toHaveBeenCalled();
 
     const inFlight = chain({ data: null, error: null });
     expect(await listPublishingPosts(makeDb(inFlight))).toEqual([]);
@@ -161,6 +162,97 @@ describe("due / in-flight scans", () => {
     await expect(
       listPublishingPosts(makeDb(chain({ data: null, error: { message: "st" } })))
     ).rejects.toThrow(/st/);
+  });
+});
+
+describe("listDueScheduledPosts publish switches", () => {
+  function dbFor(businessesResult: { data: unknown; error: unknown }, postsResult: unknown) {
+    const businesses = chain(businessesResult);
+    const posts = chain(postsResult);
+    const db = {
+      from: vi.fn((table: string) => (table === "businesses" ? businesses : posts))
+    } as never;
+    return { db, businesses, posts };
+  }
+
+  it("leaves businesses that turned Post to Facebook off out of the page", async () => {
+    const { db, businesses, posts } = dbFor(
+      { data: [{ id: BIZ }], error: null },
+      { data: [{ id: POST }], error: null }
+    );
+    expect(
+      await listDueScheduledPosts("2026-07-18T00:00:00Z", db, {
+        platforms: ["facebook"],
+        requireFacebookPublishEnabled: true
+      })
+    ).toEqual([{ id: POST }]);
+    expect(businesses.select).toHaveBeenCalledWith("id");
+    expect(businesses.eq).toHaveBeenCalledWith("facebook_publish_enabled", false);
+    expect(businesses.limit).toHaveBeenCalledWith(1000);
+    expect(posts.not).toHaveBeenCalledWith("business_id", "in", `(${BIZ})`);
+    expect(posts.in).toHaveBeenCalledWith("platform", ["facebook"]);
+  });
+
+  it("does not add an exclusion when every business is on, including a null payload", async () => {
+    const empty = dbFor({ data: [], error: null }, { data: [{ id: POST }], error: null });
+    await listDueScheduledPosts("2026-07-18T00:00:00Z", empty.db, {
+      platforms: ["facebook"],
+      requireFacebookPublishEnabled: true
+    });
+    expect(empty.posts.not).not.toHaveBeenCalled();
+
+    const nulled = dbFor({ data: null, error: null }, { data: null, error: null });
+    expect(
+      await listDueScheduledPosts("2026-07-18T00:00:00Z", nulled.db, {
+        platforms: ["facebook"],
+        requireFacebookPublishEnabled: true
+      })
+    ).toEqual([]);
+    expect(nulled.posts.not).not.toHaveBeenCalled();
+  });
+
+  it("still lists due rows when the switch read fails", async () => {
+    const { db, posts } = dbFor(
+      { data: null, error: { message: "missing column" } },
+      { data: [{ id: POST }], error: null }
+    );
+    expect(
+      await listDueScheduledPosts("2026-07-18T00:00:00Z", db, {
+        platforms: ["facebook"],
+        requireFacebookPublishEnabled: true
+      })
+    ).toEqual([{ id: POST }]);
+    expect(posts.not).not.toHaveBeenCalled();
+  });
+
+  it("leaves businesses that turned Post to Instagram off out of that page", async () => {
+    const { db, businesses, posts } = dbFor(
+      { data: [{ id: BIZ }], error: null },
+      { data: [{ id: POST }], error: null }
+    );
+    expect(
+      await listDueScheduledPosts("2026-07-18T00:00:00Z", db, {
+        platforms: ["instagram"],
+        requireInstagramPublishEnabled: true
+      })
+    ).toEqual([{ id: POST }]);
+    expect(businesses.eq).toHaveBeenCalledWith("instagram_publish_enabled", false);
+    expect(posts.not).toHaveBeenCalledWith("business_id", "in", `(${BIZ})`);
+  });
+
+  it("excludes a business that turned either switch off when both pages ask", async () => {
+    const { db, businesses, posts } = dbFor(
+      { data: [{ id: BIZ }], error: null },
+      { data: [{ id: POST }], error: null }
+    );
+    await listDueScheduledPosts("2026-07-18T00:00:00Z", db, {
+      platforms: ["instagram", "facebook"],
+      requireFacebookPublishEnabled: true,
+      requireInstagramPublishEnabled: true
+    });
+    expect(businesses.eq).toHaveBeenCalledWith("facebook_publish_enabled", false);
+    expect(businesses.eq).toHaveBeenCalledWith("instagram_publish_enabled", false);
+    expect(posts.not).toHaveBeenCalledWith("business_id", "in", `(${BIZ})`);
   });
 });
 
