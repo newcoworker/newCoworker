@@ -14,8 +14,12 @@
  * A post with no featured image reserves that day in the dry-run. --apply
  * generates the image and writes the pair into the same slot.
  *
- * Does not flip facebook_page_publish_enabled. Facebook rows stay scheduled
- * until that gate is on and the Page token grants pages_manage_posts.
+ * Does not flip facebook_page_publish_enabled or
+ * businesses.facebook_publish_enabled, and does not update or delete
+ * existing social_posts. A new Facebook row is inserted only when this
+ * business's Post to Facebook setting is on. Existing Facebook rows stay
+ * scheduled until the master switch is on, this business's setting is on,
+ * and the Page token grants pages_manage_posts.
  *
  * The runner lives in src/lib/blog/social-backfill.ts. Knip's production
  * graph does not follow scripts/, so that export is in the dead-export baseline.
@@ -29,6 +33,7 @@ import { loadEnv } from "../../debug/_shared.ts";
 import { runBlogSocialBackfill } from "../../src/lib/blog/social-backfill.ts";
 import { generateBlogImageWithAi } from "../../src/lib/blog/ai.ts";
 import { getBlogSettings, patchBlogPost } from "../../src/lib/blog/db.ts";
+import { isFacebookPublishEnabled } from "../../src/lib/db/businesses.ts";
 import { insertSocialPost, patchSocialPost } from "../../src/lib/social/db.ts";
 import { createSupabaseServiceClient } from "../../src/lib/supabase/server.ts";
 import { recordOneshotApplied } from "./_ledger.ts";
@@ -71,6 +76,7 @@ const db = await createSupabaseServiceClient();
 try {
   const result = await runBlogSocialBackfill(APPLY, {
     loadSettings: () => getBlogSettings(db),
+    facebookPublishEnabled: (businessId) => isFacebookPublishEnabled(businessId, db),
     listPosts: async () => {
       const { data, error } = await db
         .from("blog_posts")
@@ -117,6 +123,7 @@ try {
 
   console.log("[stagger-hq-blog-social] business", result.businessId);
   console.log("[stagger-hq-blog-social] facebook gate", result.facebookGateEnabled);
+  console.log("[stagger-hq-blog-social] business facebook publish", result.facebookPublishEnabled);
   console.log("[stagger-hq-blog-social] missing images", result.missingImages);
   for (const slot of result.reservedSlots) {
     console.log(

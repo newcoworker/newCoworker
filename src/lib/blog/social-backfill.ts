@@ -187,6 +187,11 @@ type BlogSocialBackfillDeps = {
     instagram_business_id: string | null;
     facebook_page_publish_enabled: boolean;
   }>;
+  /**
+   * The target business's Post to Facebook switch. Off: plan and apply
+   * skip new Facebook inserts. Existing rows are not updated or deleted.
+   */
+  facebookPublishEnabled: (businessId: string) => Promise<boolean>;
   listPosts: () => Promise<BackfillBlogPost[]>;
   listSocial: (businessId: string) => Promise<BackfillSocialRow[]>;
   generateImage: (post: { title: string; excerpt: string }) => Promise<string>;
@@ -198,6 +203,8 @@ type BlogSocialBackfillDeps = {
 type BlogSocialBackfillResult = BlogSocialPlan & {
   businessId: string;
   facebookGateEnabled: boolean;
+  /** The target business's Post to Facebook switch. */
+  facebookPublishEnabled: boolean;
   imagesGenerated: string[];
   wrote: boolean;
 };
@@ -234,6 +241,7 @@ export async function runBlogSocialBackfill(
     );
   }
   const businessId = settings.instagram_business_id;
+  const businessFacebook = await deps.facebookPublishEnabled(businessId);
   let posts = await deps.listPosts();
   const imagesGenerated: string[] = [];
   const needsImage = posts.filter((post) => !post.featured_image_path);
@@ -247,20 +255,27 @@ export async function runBlogSocialBackfill(
   }
   const existing = await deps.listSocial(businessId);
   const plan = planBlogSocialBackfill(posts, existing);
+  // Off does not touch rows already stored. It only withholds new Facebook
+  // inserts, the same way a later sweep would leave them scheduled.
+  const inserts = businessFacebook
+    ? plan.inserts
+    : plan.inserts.filter((row) => row.platform !== "facebook");
   if (apply) {
     for (const stamp of plan.stamps) {
       await deps.stampSlug(businessId, stamp.socialPostId, stamp.blog_slug);
     }
-    for (const row of plan.inserts) {
+    for (const row of inserts) {
       await deps.insertSocial(businessId, row);
     }
   }
   const wrote =
-    apply && (imagesGenerated.length > 0 || plan.stamps.length > 0 || plan.inserts.length > 0);
+    apply && (imagesGenerated.length > 0 || plan.stamps.length > 0 || inserts.length > 0);
   return {
     ...plan,
+    inserts,
     businessId,
     facebookGateEnabled: settings.facebook_page_publish_enabled,
+    facebookPublishEnabled: businessFacebook,
     imagesGenerated,
     wrote
   };

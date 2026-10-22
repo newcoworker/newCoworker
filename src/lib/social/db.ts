@@ -184,27 +184,60 @@ export async function deleteSocialPost(
 }
 
 /**
+ * Businesses that turned Post to Facebook off, so their scheduled rows can
+ * be left out of the Facebook due page. A read error returns null: the
+ * caller still refuses each row from the business record, and must not
+ * treat "could not read the switch" as "every business is off".
+ *
+ * Capped at 1000, the API row limit. This fleet is far smaller. A full
+ * page is returned as-is; the per-row check still blocks a publish.
+ */
+async function facebookPublishDisabledBusinessIds(
+  db: SupabaseClient
+): Promise<string[] | null> {
+  const { data, error } = await db
+    .from("businesses")
+    .select("id")
+    .eq("facebook_publish_enabled", false)
+    .limit(1000);
+  if (error) return null;
+  return ((data ?? []) as Array<{ id: string }>).map((row) => row.id);
+}
+
+/**
  * Posts whose publish time has passed, oldest first (sweep promotion).
  * `platforms` limits the page so one network cannot fill the 20-row cap and
  * starve the other. The sweep asks for each network on its own page: a
  * gated-off network stays out, and Facebook rows left scheduled because the
  * permission check could not be read cannot crowd Instagram out either.
+ *
+ * `requireFacebookPublishEnabled` is the Facebook page only. It drops rows
+ * whose business turned Post to Facebook off, so those scheduled posts stay
+ * scheduled and cannot fill this page ahead of a business that still publishes.
  */
 export async function listDueScheduledPosts(
   nowIso: string,
   client?: SupabaseClient,
-  options?: { platforms: readonly SocialPlatform[] }
+  options?: {
+    platforms: readonly SocialPlatform[];
+    requireFacebookPublishEnabled?: boolean;
+  }
 ): Promise<SocialPostRow[]> {
   const db = client ?? (await createSupabaseServiceClient());
-  const query = db
+  const requireFacebook = options?.requireFacebookPublishEnabled === true;
+  const disabledIds = requireFacebook ? await facebookPublishDisabledBusinessIds(db) : null;
+  let query = db
     .from("social_posts")
     .select()
     .eq("status", "scheduled")
     .lte("publish_at", nowIso);
-  const filtered = options
-    ? query.in("platform", [...options.platforms])
-    : query;
-  const { data, error } = await filtered.order("publish_at", { ascending: true }).limit(20);
+  if (options) {
+    query = query.in("platform", [...options.platforms]);
+  }
+  if (disabledIds && disabledIds.length > 0) {
+    query = query.not("business_id", "in", `(${disabledIds.join(",")})`);
+  }
+  const { data, error } = await query.order("publish_at", { ascending: true }).limit(20);
   if (error) throw new Error(`listDueScheduledPosts: ${error.message}`);
   return (data ?? []) as SocialPostRow[];
 }

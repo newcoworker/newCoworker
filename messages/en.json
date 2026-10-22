@@ -2729,6 +2729,11 @@
       "zoomPrecedence": "Zoom comes first when it is connected, so you get one video link, never two. Meet needs a booking on your Google Calendar, so it does not apply to Microsoft, Apple or CalDAV calendars, or to bookings taken when no calendar is connected.",
       "saveFailed": "Could not save that setting. Try again."
     },
+    "marketingFacebook": {
+      "title": "Post to Facebook",
+      "hint": "When this is on, this business's scheduled Facebook posts can go live. They still wait for the platform master switch and for the Page permission pages_manage_posts. Off leaves those posts scheduled.",
+      "saveFailed": "Could not save that setting. Try again."
+    },
     "integrationsZoom": {
       "marketplaceLink": "View our listing on the Zoom App Marketplace",
       "autoImportLabel": "Automatic meeting minutes",
@@ -4004,7 +4009,7 @@
       "igImmediate": "Publish to Instagram immediately",
       "igImmediateHelp": "Off = the cross-post lands as a composer draft for review. On = it goes straight to Instagram on publish.",
       "facebookPublish": "Publish blog posts to the Facebook Page",
-      "facebookPublishHelp": "Off = Facebook rows stay scheduled and a blog publish does not queue one. On = a Facebook Page photo row is created alongside Instagram (draft or immediate, same switch). The sweep sends due Facebook rows only when the Page token grants pages_manage_posts. A missing permission fails that Facebook row and leaves Instagram alone.",
+      "facebookPublishHelp": "Master switch for every business. Off = no business publishes to Facebook: rows stay scheduled and a blog publish does not queue one. On = each business still decides with its own Post to Facebook setting on the Marketing page. The sweep sends a due Facebook row only when that business's setting is on and the Page token grants pages_manage_posts. A missing permission fails that Facebook row and leaves Instagram alone.",
       "saveSettings": "Save settings",
       "settingsSaved": "Settings saved",
       "editorTitleNew": "New post",

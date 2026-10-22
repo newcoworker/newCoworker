@@ -22,6 +22,7 @@ import {
   CampaignsManager,
   type CalendarExtraItem
 } from "@/components/dashboard/CampaignsManager";
+import { FacebookPublishToggle } from "@/components/dashboard/FacebookPublishToggle";
 import { SocialPostsManager } from "@/components/dashboard/SocialPostsManager";
 import { ProspectingPanel } from "@/components/dashboard/ProspectingPanel";
 import { marketingAutomationAllowedForTier } from "@/lib/plans/marketing-automation";
@@ -115,6 +116,22 @@ export default async function MarketingPage() {
     .order("created_at", { ascending: false });
 
   const business = businesses?.[0] ?? null;
+  // Separate from the business read: a missing column (preview before the
+  // migration) must not blank this page. Unreadable means the column
+  // default, which is on.
+  let facebookPublishEnabled = true;
+  if (business) {
+    const { data: flagRow, error: flagError } = await db
+      .from("businesses")
+      .select("facebook_publish_enabled")
+      .eq("id", business.id)
+      .maybeSingle();
+    if (!flagError && flagRow) {
+      facebookPublishEnabled =
+        (flagRow as { facebook_publish_enabled?: boolean | null }).facebook_publish_enabled ===
+        true;
+    }
+  }
   const marketingAllowed = marketingAutomationAllowedForTier(
     (business as { tier?: string | null } | null)?.tier
   );
@@ -261,6 +278,10 @@ export default async function MarketingPage() {
             </div>
           </Card>
           <ProspectingPanel businessId={business.id} />
+          <FacebookPublishToggle
+            businessId={business.id}
+            initialEnabled={facebookPublishEnabled}
+          />
           <SocialPostsManager
             businessId={business.id}
             igConnected={igConnected}

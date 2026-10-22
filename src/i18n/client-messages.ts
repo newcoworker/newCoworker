@@ -99,6 +99,7 @@ export const SECTION_CLIENT_MESSAGES = {
       "dashboard.integrationsZoom",
       "dashboard.leadAssignment",
       "dashboard.leadClaim",
+      "dashboard.marketingFacebook",
       "dashboard.nav",
       "dashboard.notes",
       "dashboard.notificationsPage",

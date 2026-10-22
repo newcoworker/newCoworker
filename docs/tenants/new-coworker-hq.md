@@ -207,8 +207,11 @@ public post URL. `publish_at` is one post per day from 2026-10-14 17:00 UTC
 slot. A published post with no featured image still reserves its day, so the
 dry-run times match the rows `--apply` writes after it generates the image.
 A slug+platform pair already present is skipped. The script does not
-turn on `facebook_page_publish_enabled`. Facebook rows stay scheduled until
-that gate is on and the Page token grants `pages_manage_posts`.
+turn on `facebook_page_publish_enabled` or `businesses.facebook_publish_enabled`,
+and it does not update or delete existing rows. A new Facebook row is
+inserted only when this business's Post to Facebook setting is on. Facebook
+rows stay scheduled until the master switch is on, that setting is on, and
+the Page token grants `pages_manage_posts`.
 
 **Cold outreach leaves as team@ (2026-09-06, send-as override):**
 `outreach_settings.send_as_email` is new (migration `20260906155828`): when

@@ -615,8 +615,11 @@ export async function processSocialPostSweep(
 
   const nowIso = now().toISOString();
 
-  // The Facebook gate is global (one blog_settings row). A settings blip
-  // must not stop Instagram: treat it as off and leave Facebook rows scheduled.
+  // The Facebook master switch is global (one blog_settings row). A settings
+  // blip must not stop Instagram: treat it as off and leave Facebook rows
+  // scheduled. Each business can also turn Post to Facebook off. Those rows
+  // stay scheduled, and the Facebook due page excludes them so they cannot
+  // crowd out a business that still publishes.
   let facebookEnabled = false;
   try {
     const settings = await loadBlogSettings(db);
@@ -694,13 +697,20 @@ export async function processSocialPostSweep(
     : (["instagram"] as const);
   for (const platform of duePlatforms) {
     for (const post of await listDueScheduledPosts(nowIso, db, {
-      platforms: [platform]
+      platforms: [platform],
+      ...(platform === "facebook" ? { requireFacebookPublishEnabled: true } : {})
     })) {
       if (post.platform !== platform) continue;
       try {
         // A null lookup is a transient blip: leave the row for the next pass.
         const business = await getBusiness(post.business_id, db);
         if (!business) continue;
+        // Off matches the master switch being off: the row stays scheduled.
+        // Checked before the tier failure so a Starter who turned this off
+        // is not marked failed. Unknown (column absent) is not on.
+        if (post.platform === "facebook" && business.facebook_publish_enabled !== true) {
+          continue;
+        }
         if (!marketingAutomationAllowedForTier(business.tier)) {
           // Same head-of-line hole as the campaign sweep: a row left
           // `scheduled` stays permanently due and crowds the page. Fail it

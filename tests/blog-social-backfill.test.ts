@@ -103,7 +103,9 @@ describe("runBlogSocialBackfill", () => {
     const generateImage = vi.fn(async () => "generated.png");
     const saveImage = vi.fn(async () => undefined);
     const stampSlug = vi.fn(async () => undefined);
-    const insertSocial = vi.fn(async () => undefined);
+    const insertSocial = vi.fn(
+      async (_businessId: string, _row: { platform: string }) => undefined
+    );
     let listings = 0;
     const listPosts = vi.fn(async () => {
       listings += 1;
@@ -120,11 +122,16 @@ describe("runBlogSocialBackfill", () => {
     settings: {
       instagram_business_id: string | null;
       facebook_page_publish_enabled: boolean;
+      facebookPublishEnabled?: boolean;
     } = { instagram_business_id: "biz-hq", facebook_page_publish_enabled: false }
   ) {
     const h = harness(posts, existing);
     const result = await runBlogSocialBackfill(apply, {
-      loadSettings: async () => settings,
+      loadSettings: async () => ({
+        instagram_business_id: settings.instagram_business_id,
+        facebook_page_publish_enabled: settings.facebook_page_publish_enabled
+      }),
+      facebookPublishEnabled: async () => settings.facebookPublishEnabled !== false,
       listPosts: h.listPosts,
       listSocial: h.listSocial,
       generateImage: h.generateImage,
@@ -167,6 +174,7 @@ describe("runBlogSocialBackfill", () => {
     expect(result.wrote).toBe(false);
     expect(result.businessId).toBe("biz-hq");
     expect(result.facebookGateEnabled).toBe(false);
+    expect(result.facebookPublishEnabled).toBe(true);
     expect(result.imagesGenerated).toEqual([]);
     expect(result.missingImages).toEqual(["needs-art"]);
     expect(result.reservedSlots).toEqual([{ slug: "needs-art", publish_at: NEXT_DAY }]);
@@ -400,6 +408,35 @@ describe("runBlogSocialBackfill", () => {
     expect(result.wrote).toBe(true);
   });
 
+  it("skips new Facebook inserts when Post to Facebook is off and leaves existing rows alone", async () => {
+    const existingFacebook = social({
+      id: "fb-kept",
+      platform: "facebook",
+      blog_slug: "hello-world",
+      caption: "already there"
+    });
+    const { result, insertSocial, stampSlug } = await run(
+      true,
+      [post(), post({ id: "post-2", slug: "second", published_at: "2026-09-02T00:00:00.000Z" })],
+      [existingFacebook],
+      {
+        instagram_business_id: "biz-hq",
+        facebook_page_publish_enabled: true,
+        facebookPublishEnabled: false
+      }
+    );
+    expect(result.facebookPublishEnabled).toBe(false);
+    expect(result.facebookGateEnabled).toBe(true);
+    expect(result.inserts.map((row) => row.platform)).toEqual(["instagram", "instagram"]);
+    expect(result.inserts.map((row) => row.blog_slug)).toEqual(["hello-world", "second"]);
+    expect(insertSocial).toHaveBeenCalledTimes(2);
+    expect(insertSocial.mock.calls.map((call) => call[1].platform)).toEqual([
+      "instagram",
+      "instagram"
+    ]);
+    expect(stampSlug).not.toHaveBeenCalled();
+  });
+
   it("passes the Facebook gate through and reports nothing to do", async () => {
     const { result, listPosts } = await run(
       true,
@@ -454,6 +491,7 @@ describe("runBlogSocialBackfill", () => {
         instagram_business_id: "biz-hq",
         facebook_page_publish_enabled: false
       }),
+      facebookPublishEnabled: async () => true,
       listPosts,
       listSocial: async () => [],
       generateImage,
@@ -489,6 +527,7 @@ describe("runBlogSocialBackfill", () => {
           instagram_business_id: "biz-hq",
           facebook_page_publish_enabled: false
         }),
+        facebookPublishEnabled: async () => true,
         listPosts: async () => [
           post({ id: "p1", slug: "one", featured_image_path: null }),
           post({

@@ -168,7 +168,8 @@ beforeEach(() => {
   vi.mocked(getBusiness).mockResolvedValue({
     id: BIZ,
     name: "Test Co",
-    tier: "standard"
+    tier: "standard",
+    facebook_publish_enabled: true
   } as never);
   listDue.mockResolvedValue([]);
   listInFlight.mockResolvedValue([]);
@@ -1084,6 +1085,97 @@ describe("processSocialPostSweep: Facebook Page photos", () => {
     return vi.fn(async () => ({ facebook_page_publish_enabled: true }));
   }
 
+  it("leaves a business's Facebook rows scheduled when Post to Facebook is off", async () => {
+    vi.mocked(getBusiness).mockResolvedValue({
+      id: BIZ,
+      name: "Off Co",
+      tier: "standard",
+      facebook_publish_enabled: false
+    } as never);
+    listDue.mockResolvedValue([facebookPost(), post({ id: "ig-1" })]);
+    const sweep = deps();
+    sweep.loadBlogSettings = gateOn();
+    const result = await processSocialPostSweep(sweep);
+    expect(result).toMatchObject({ promoted: 1, published: 1, failed: 0 });
+    expect(sweep.publishFacebookPhoto).not.toHaveBeenCalled();
+    expect(sweep.pageTokenGrants).not.toHaveBeenCalled();
+    expect(transition).not.toHaveBeenCalledWith(
+      BIZ,
+      "p-1",
+      "scheduled",
+      expect.anything(),
+      db
+    );
+    expect(createContainer).toHaveBeenCalledTimes(1);
+  });
+
+  it("still fails a Starter Facebook row when that business's switch is on", async () => {
+    vi.mocked(getBusiness).mockResolvedValue({
+      id: BIZ,
+      name: "Starter Co",
+      tier: "starter",
+      facebook_publish_enabled: true
+    } as never);
+    listDue.mockResolvedValue([facebookPost()]);
+    const sweep = deps();
+    sweep.loadBlogSettings = gateOn();
+    const result = await processSocialPostSweep(sweep);
+    expect(result).toMatchObject({ promoted: 0, published: 0, failed: 1 });
+    expect(sweep.publishFacebookPhoto).not.toHaveBeenCalled();
+    expect(transition).toHaveBeenCalledWith(
+      BIZ,
+      "p-1",
+      "scheduled",
+      expect.objectContaining({ status: "failed" }),
+      db
+    );
+  });
+
+  it("leaves a Starter's Facebook row scheduled when Post to Facebook is off", async () => {
+    vi.mocked(getBusiness).mockResolvedValue({
+      id: BIZ,
+      name: "Starter Co",
+      tier: "starter",
+      facebook_publish_enabled: false
+    } as never);
+    listDue.mockResolvedValue([facebookPost()]);
+    const sweep = deps();
+    sweep.loadBlogSettings = gateOn();
+    const result = await processSocialPostSweep(sweep);
+    expect(result).toMatchObject({ promoted: 0, published: 0, failed: 0 });
+    expect(transition).not.toHaveBeenCalled();
+    expect(sweep.publishFacebookPhoto).not.toHaveBeenCalled();
+  });
+
+  it("publishes a business that is on and skips one that is off in the same pass", async () => {
+    const other = "22222222-2222-4222-8222-222222222222";
+    vi.mocked(getBusiness).mockImplementation(async (id) =>
+      ({
+        id,
+        name: id === BIZ ? "Off Co" : "On Co",
+        tier: "standard",
+        facebook_publish_enabled: id !== BIZ
+      }) as never
+    );
+    listDue.mockResolvedValue([
+      facebookPost({ id: "off-1", business_id: BIZ }),
+      facebookPost({ id: "on-1", business_id: other })
+    ]);
+    const sweep = deps();
+    sweep.loadBlogSettings = gateOn();
+    const result = await processSocialPostSweep(sweep);
+    expect(result).toMatchObject({ promoted: 1, published: 1, failed: 0 });
+    expect(sweep.publishFacebookPhoto).toHaveBeenCalledTimes(1);
+    expect(transition).not.toHaveBeenCalledWith(BIZ, "off-1", expect.anything(), expect.anything(), db);
+    expect(transition).toHaveBeenCalledWith(
+      other,
+      "on-1",
+      "scheduled",
+      expect.objectContaining({ status: "publishing" }),
+      db
+    );
+  });
+
   it("leaves Facebook rows scheduled while the gate is off, and still publishes Instagram", async () => {
     listDue.mockResolvedValue([facebookPost(), post({ id: "ig-1" })]);
     const sweep = deps();
@@ -1105,7 +1197,8 @@ describe("processSocialPostSweep: Facebook Page photos", () => {
       platforms: ["instagram"]
     });
     expect(listDue).toHaveBeenNthCalledWith(2, NOW.toISOString(), db, {
-      platforms: ["facebook"]
+      platforms: ["facebook"],
+      requireFacebookPublishEnabled: true
     });
   });
 
