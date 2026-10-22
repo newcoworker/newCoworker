@@ -54,8 +54,9 @@ export type ScheduledSmsRow = {
   to_e164: string;
   body: string;
   /**
-   * Who queued it: 'owner' (dashboard "Send later") or 'sms_coworker'
-   * (the schedule_text tool). Decides whether the body is encoding-normalized
+   * Who queued it: 'owner' (dashboard "Send later"), 'sms_coworker'
+   * (the schedule_text tool), or 'warm_call_followup' (a missed warm call
+   * deferred for quiet hours). Decides whether the body is encoding-normalized
    * on the way out, see `dispatchBody`.
    */
   created_by?: string | null;
@@ -86,7 +87,9 @@ export type ScheduledSmsOutcome = {
  * words is a different thing from cleaning up the model's.
  */
 export function dispatchBody(row: ScheduledSmsRow): string {
-  return row.created_by === "sms_coworker" ? gsmSafeSmsText(row.body) : row.body;
+  return row.created_by === "sms_coworker" || row.created_by === "warm_call_followup"
+    ? gsmSafeSmsText(row.body)
+    : row.body;
 }
 
 /** Tiers entitled to scheduled + template SMS. */

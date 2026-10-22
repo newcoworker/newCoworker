@@ -350,7 +350,7 @@ import {
   warmCallFailureIdempotencyKey,
   warmCallFailurePhrase,
   warmCallFailureRecipient,
-  warmCallFirstName,
+  resolveWarmCallOwnerFirst,
   warmCallPlaceFailureText,
   warmCallFollowUpBody,
   warmCallOfferRouting,
@@ -10049,8 +10049,28 @@ async function warmCallStep(
     Deno.env.get("NEXT_PUBLIC_APP_URL"),
     page as { enabled?: boolean | null; slug?: string | null; token?: string | null } | null
   );
-  const ownerFirst = warmCallFirstName(bizRow?.owner_name);
   const businessName = (bizRow?.name ?? "").trim();
+  let rosterName = "";
+  try {
+    const { data: member, error: memberErr } = await supabase
+      .from("ai_flow_team_members")
+      .select("name")
+      .eq("business_id", run.business_id)
+      .eq("active", true)
+      .eq("phone_e164", ownerE164)
+      .limit(1)
+      .maybeSingle();
+    if (memberErr) console.error("warm call roster name", memberErr);
+    else rosterName = ((member as { name?: string | null } | null)?.name ?? "").trim();
+  } catch (err) {
+    console.error("warm call roster name", err);
+  }
+  const ownerFirst = resolveWarmCallOwnerFirst({
+    rosterName,
+    ownerName: bizRow?.owner_name,
+    businessName,
+    storedFirst: ""
+  });
   const followUpBody = warmCallFollowUpBody({
     leadFirst: action.leadFirst,
     ownerFirst,

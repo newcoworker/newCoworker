@@ -23,7 +23,8 @@ import {
   type AdminAlertEnv,
   type AdminAlertFetch
 } from "../admin_alert_email.ts";
-import { NO_EM_DASH_PROMPT_LINE } from "../sms_prompt_lines.ts";
+import { NO_EM_DASH_PROMPT_LINE, US_SPELLING_PROMPT_LINE } from "../sms_prompt_lines.ts";
+import { truncateAtWord } from "../text_truncate.ts";
 import { capacityRetryPlan } from "./capacity_retry.ts";
 import { stampOfferEnded } from "./late_claim.ts";
 import type { OfferRouting } from "./routing.ts";
@@ -60,12 +61,19 @@ const WARM_CALL_OUTCOMES = [
 
 export type WarmCallOutcome = (typeof WARM_CALL_OUTCOMES)[number];
 
-/** Outcomes after which the flow's booking text should still go out. */
+/**
+ * Outcomes after which the flow's own booking text should still go out.
+ * lead_no_answer is in this set: the personal follow-up (a ring-out note,
+ * or a first-person rewrite of the voicemail) never carries a booking link,
+ * so the flow's gated send_sms is the one link. connected stays out: the
+ * owner and the lead already talked.
+ */
 const CONTINUES = new Set<WarmCallOutcome>([
   "no_phone",
   "no_reply",
   "declined",
   "owner_no_answer",
+  "lead_no_answer",
   "failed",
   "tier_blocked"
 ]);
@@ -105,9 +113,124 @@ export function warmCallOfferBody(leadFirst: string): string {
 }
 
 /**
- * The text the lead gets when they did not pick up, written as the owner
- * and sent from the business number. The booking sentence is omitted when
- * there is no page, rather than inventing a URL.
+ * First words that mean the stored "owner name" is a mailbox or a
+ * collective, not a person. Same list as the monthly-growth greeting:
+ * "Hi Support," and "Hi The," are the bug.
+ */
+const NON_PERSON_FIRST_WORDS = new Set([
+  "the",
+  "team",
+  "support",
+  "admin",
+  "info",
+  "sales",
+  "billing",
+  "accounts",
+  "office",
+  "contact",
+  "hello",
+  "hi"
+]);
+
+/**
+ * Words that, appended to the business name, make the whole thing the
+ * organisation rather than a person: "Harbor Realty" + "Team".
+ */
+const ORG_SUFFIX_WORDS = new Set([
+  "team",
+  "group",
+  "hq",
+  "staff",
+  "crew",
+  "co",
+  "company",
+  "llc",
+  "inc",
+  "ltd",
+  "agency",
+  "partners",
+  "associates"
+]);
+
+/**
+ * A person's first name, or "" when the string is an organisation.
+ *
+ * A profile named "Harbor Realty Team" against a business called
+ * "Harbor Realty" is the organisation, not a person named Harbor.
+ * A business named exactly after a person ("Amy Laidlaw" / "Amy Laidlaw")
+ * stays a person: equality is not an organisation. A collective suffix on
+ * the business name is.
+ */
+export function warmCallPersonFirstName(
+  raw: string | null | undefined,
+  businessName: string | null | undefined
+): string {
+  const name = (raw ?? "").trim();
+  if (!name) return "";
+  const folded = name.toLowerCase();
+  const business = (businessName ?? "").trim().toLowerCase();
+  if (business && folded.startsWith(business)) {
+    const rest = folded.slice(business.length).split(/[^a-z0-9]+/).filter(Boolean);
+    if (rest.length > 0 && rest.every((word) => ORG_SUFFIX_WORDS.has(word))) return "";
+  }
+  const first = warmCallFirstName(name);
+  if (!first) return "";
+  if (NON_PERSON_FIRST_WORDS.has(first.toLowerCase())) return "";
+  return first;
+}
+
+/**
+ * Who the lead text is from. The roster member we actually dialed wins
+ * (HQ dials Brian, not the "Harbor Realty Team" profile). Then the profile
+ * name, through the organisation rules. A stored one-word first name that
+ * is only the business's first word ("Harbor") is the old bug, so it is
+ * dropped. A stored name that is not that word is kept.
+ */
+export function resolveWarmCallOwnerFirst(args: {
+  rosterName?: string | null;
+  ownerName?: string | null;
+  businessName?: string | null;
+  storedFirst?: string | null;
+}): string {
+  const business = args.businessName ?? "";
+  const fromRoster = warmCallPersonFirstName(args.rosterName, business);
+  if (fromRoster) return fromRoster;
+  const fromProfile = warmCallPersonFirstName(args.ownerName, business);
+  if (fromProfile) return fromProfile;
+  const stored = warmCallFirstName(args.storedFirst);
+  const bizFirst = warmCallFirstName(business);
+  if (stored && bizFirst && stored.toLowerCase() === bizFirst.toLowerCase()) return "";
+  return stored;
+}
+
+/**
+ * Short text when there is no voicemail to rewrite: a ring-out, or a
+ * summary that says nothing was discussed. No booking link. The flow's
+ * own text is the one link.
+ */
+export function warmCallMissedLeadText(args: {
+  leadFirst: string;
+  ownerFirst: string;
+  businessName: string;
+}): string {
+  const lead = args.leadFirst.trim();
+  const owner = args.ownerFirst.trim();
+  const business = args.businessName.trim();
+  const hello = lead ? `Hi ${lead}` : "Hi";
+  if (owner && business) {
+    return `${hello}, ${owner} from ${business} here, just tried you. Call or text me back anytime.`;
+  }
+  if (owner) {
+    return `${hello}, ${owner} here, just tried you. Call or text me back anytime.`;
+  }
+  const who = business || "our team";
+  return `${hello}, it's ${who}, just tried you. Call or text me back anytime.`;
+}
+
+/**
+ * The text stored on the warm-call session for a missed lead. bookingUrl
+ * is accepted so callers that already pass it keep compiling. It is not
+ * written into the body: this note never carries a link.
  */
 export function warmCallFollowUpBody(args: {
   leadFirst: string;
@@ -115,14 +238,155 @@ export function warmCallFollowUpBody(args: {
   businessName: string;
   bookingUrl: string;
 }): string {
-  const owner = args.ownerFirst.trim() || "me";
-  const business = args.businessName.trim() || "our team";
-  const hello = args.leadFirst.trim()
-    ? `Hey ${args.leadFirst.trim()}, it's ${owner} from ${business}, just tried you.`
-    : `Hey, it's ${owner} from ${business}, just tried you.`;
-  const url = args.bookingUrl.trim();
-  if (!url) return hello;
-  return `${hello} Grab a time here: ${url}`;
+  void args.bookingUrl;
+  return warmCallMissedLeadText(args);
+}
+
+/** Phrases that mean the summary has no conversation to rewrite. */
+const EMPTY_SUMMARY_PHRASE =
+  /nothing (was )?discussed|reached voicemail|rang out|no answer|nobody (picked up|answered)|did not connect|didn't connect|no conversation/gi;
+
+/**
+ * True when a warm-call summary has something the owner actually said,
+ * beyond "reached voicemail, nothing discussed".
+ */
+export function warmCallSummaryHasSubstance(summary: string | null | undefined): boolean {
+  const text = (summary ?? "").trim();
+  if (!text) return false;
+  const leftover = text
+    .replace(EMPTY_SUMMARY_PHRASE, " ")
+    .replace(/[^a-z0-9']+/gi, " ")
+    .trim();
+  return leftover.length > 0;
+}
+
+/** Cap for the rewritten lead text, before the opt-out line is added. */
+export const WARM_CALL_LEAD_TEXT_MAX = 300;
+
+const LEAD_TEXT_URL = /https?:\/\/|www\.|\b[a-z0-9.-]+\.[a-z]{2,}\/\S+/i;
+const LEAD_TEXT_THIRD_PERSON = /\b(he|him|his|she|her|they|them|himself|herself)\b/i;
+// "Brian explained" is someone else narrating the owner. A capital name
+// followed by a speaking verb is that pattern. "I explained" and "We said"
+// stay, and so does "and asked", which is the owner continuing a sentence.
+const LEAD_TEXT_THIRD_VERB =
+  /\b(?!I\b|We\b)[A-Z][\p{L}'.-]*\s+(explained|said|asked|called|told|mentioned)\b/u;
+
+/**
+ * Prompt that turns the owner-facing call summary into a first-person
+ * text from the owner to the lead. Facts stay inside the summary.
+ */
+export function warmCallLeadFollowUpPrompt(args: {
+  summary: string;
+  leadFirst: string;
+  ownerFirst: string;
+  businessName: string;
+}): string {
+  const lead = args.leadFirst.trim();
+  const owner = args.ownerFirst.trim() || "the owner";
+  const business = args.businessName.trim() || "the business";
+  const greeting = lead
+    ? `Greet ${lead} by first name.`
+    : "Do not invent a first name. Start with Hi,";
+  return [
+    "Rewrite the call summary below into ONE short text message.",
+    `The sender is ${owner} from ${business}, writing to the lead in the first person.`,
+    "Use I, me, and my. Never he, him, his, she, her, they, or them.",
+    "Do not write the owner's name as if someone else is describing them (no \"Brian explained\" or \"Brian said\").",
+    greeting,
+    "Use only facts that appear in the summary. Do not invent prices, promises, or details.",
+    "Do not include a booking link, a URL, or a phone number that is not in the summary.",
+    "Do not add an opt-out line. The system adds that.",
+    "Keep it under 280 characters, warm, and plain. One or two sentences.",
+    "End by inviting them to call or text back.",
+    NO_EM_DASH_PROMPT_LINE,
+    US_SPELLING_PROMPT_LINE,
+    "",
+    "Summary:",
+    args.summary.trim()
+  ].join("\n");
+}
+
+/**
+ * Accept a model rewrite, or null when it breaks the rules (third person,
+ * a URL, empty). A trailing opt-out line is removed so the sender adds
+ * exactly one. Over-long text is cut on a word boundary.
+ */
+export function acceptWarmCallLeadFollowUp(raw: string | null | undefined): string | null {
+  let text = (raw ?? "").replace(/\s*Reply STOP to opt out\.?\s*$/i, "").trim();
+  if (!text) return null;
+  if (LEAD_TEXT_URL.test(text)) return null;
+  if (LEAD_TEXT_THIRD_PERSON.test(text)) return null;
+  if (LEAD_TEXT_THIRD_VERB.test(text)) return null;
+  if (text.length > WARM_CALL_LEAD_TEXT_MAX) {
+    text = truncateAtWord(text, WARM_CALL_LEAD_TEXT_MAX).trim();
+  }
+  return text;
+}
+
+export type WarmCallQuietHours = {
+  timezone: string;
+  noSendAfter: string;
+  resumeAt: string;
+};
+
+function readSendSmsQuiet(step: Record<string, unknown>): WarmCallQuietHours | null {
+  const raw = step.quietHours;
+  if (!raw || typeof raw !== "object") return null;
+  const quiet = raw as Record<string, unknown>;
+  const timezone = typeof quiet.timezone === "string" ? quiet.timezone.trim() : "";
+  const noSendAfter = typeof quiet.noSendAfter === "string" ? quiet.noSendAfter.trim() : "";
+  const resumeAt = typeof quiet.resumeAt === "string" ? quiet.resumeAt.trim() : "";
+  if (!timezone || !noSendAfter || !resumeAt) return null;
+  return { timezone, noSendAfter, resumeAt };
+}
+
+function whenVarName(step: Record<string, unknown>): string {
+  const when = step.when;
+  if (!when || typeof when !== "object") return "";
+  const name = (when as { var?: unknown }).var;
+  return typeof name === "string" ? name : "";
+}
+
+/**
+ * Quiet hours for the personal follow-up: the flow's send_sms window.
+ * A step gated on *_continue wins (that is the booking text's window).
+ * Otherwise the first send_sms window. None means send now.
+ */
+export function warmCallQuietHoursFromDefinition(definition: unknown): WarmCallQuietHours | null {
+  let preferred: WarmCallQuietHours | null = null;
+  let first: WarmCallQuietHours | null = null;
+  const visit = (node: unknown): void => {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item);
+      return;
+    }
+    const step = node as Record<string, unknown>;
+    if (step.type === "send_sms") {
+      const quiet = readSendSmsQuiet(step);
+      if (quiet) {
+        if (!first) first = quiet;
+        if (!preferred && whenVarName(step).endsWith("_continue")) preferred = quiet;
+      }
+    }
+    if ("steps" in step) visit(step.steps);
+    if ("else" in step) visit(step.else);
+    if ("branches" in step) visit(step.branches);
+  };
+  if (definition && typeof definition === "object") {
+    visit((definition as { steps?: unknown }).steps);
+  }
+  return preferred ?? first;
+}
+
+/** Drop URLs so this personal note cannot become a second booking link. */
+export function stripWarmCallLeadUrls(text: string): string {
+  return text
+    .replace(/https?:\/\/\S+/gi, "")
+    .replace(/\bwww\.\S+/gi, "")
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/\s+([,.!?])/g, "$1")
+    .trim();
 }
 
 /** Enabled booking page → absolute /book URL. Anything else is "". */
@@ -550,26 +814,11 @@ export function warmCallLeadDial(): {
 
 /**
  * telnyxSendSms reports an HTTP rejection as `{ ok: false }`. It does not
- * throw. A missed-lead text that was not accepted must not count as landed,
- * or the booking step stays suppressed.
+ * throw. A rejected personal follow-up must release its claim so the other
+ * hangup webhook can try once.
  */
 export function warmFollowUpLanded(result: { ok: boolean } | null | undefined): boolean {
   return result?.ok === true;
-}
-
-/**
- * The hello text should still go out when the missed-lead text did not
- * land, or when that text had no booking link to stand in for it.
- * Undefined means the outcome's own continue value.
- */
-export function warmCallResumeContinue(args: {
-  followUpRequested: boolean;
-  followUpLanded: boolean;
-  bookingUrl: string;
-}): "yes" | undefined {
-  if (!args.followUpRequested) return undefined;
-  if (!args.followUpLanded || !args.bookingUrl.trim()) return "yes";
-  return undefined;
 }
 
 export function warmCallFollowUpIdempotencyKey(runId: string): string {
