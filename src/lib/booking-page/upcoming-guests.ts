@@ -114,6 +114,21 @@ function contactHref(contact: ContactRow | null): string | null {
   return `/dashboard/customers/${encodeURIComponent(contact.customer_e164)}`;
 }
 
+/**
+ * Label one booking when the contact lookup did not run. Same order as a
+ * successful lookup that found nobody: guest name, then email, then phone.
+ * No link, because we do not know whether a contact exists.
+ */
+export function labelUpcomingGuestWithoutContact<T extends UpcomingBookingGuestSource>(
+  row: T
+): T & UpcomingBookingGuestFields {
+  return {
+    ...row,
+    guest_label: labelFor(row, null),
+    contact_href: null
+  };
+}
+
 function indexIdentity(
   contacts: ContactRow[],
   phones: ReadonlySet<string>

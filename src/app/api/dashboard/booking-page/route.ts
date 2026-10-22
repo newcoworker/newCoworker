@@ -27,7 +27,10 @@ import {
   rotateBookingPageToken,
   upsertBookingPage
 } from "@/lib/booking-page/db";
-import { resolveUpcomingBookingGuests } from "@/lib/booking-page/upcoming-guests";
+import {
+  labelUpcomingGuestWithoutContact,
+  resolveUpcomingBookingGuests
+} from "@/lib/booking-page/upcoming-guests";
 import { ensureDefaultMeetingType } from "@/lib/booking-page/meeting-types";
 import { logger } from "@/lib/logger";
 import { resolveCalendarConnection } from "@/lib/voice-tools/connections";
@@ -64,15 +67,30 @@ const patchSchema = z.object({
 
 const actionSchema = z.object({ action: z.literal("rotate") });
 
-/** Guest name plus contact link, for both the first page and a cursor page. */
+/**
+ * Guest name plus contact link, for both the first page and a cursor page.
+ * A contacts read failure must not take the rest of the page down: the list
+ * still renders, labeled from the booking itself, with no link.
+ */
 async function upcomingPayload(
   businessId: string,
   page: Awaited<ReturnType<typeof listUpcomingBookingsPage>>
 ) {
-  return {
-    upcoming: await resolveUpcomingBookingGuests(businessId, page.rows),
-    nextCursor: page.nextCursor
-  };
+  try {
+    return {
+      upcoming: await resolveUpcomingBookingGuests(businessId, page.rows),
+      nextCursor: page.nextCursor
+    };
+  } catch (err) {
+    logger.warn("booking-page: guest labels failed", {
+      businessId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    return {
+      upcoming: page.rows.map(labelUpcomingGuestWithoutContact),
+      nextCursor: page.nextCursor
+    };
+  }
 }
 
 async function authedBusinessId(request: Request): Promise<string> {

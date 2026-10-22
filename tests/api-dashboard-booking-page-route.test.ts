@@ -29,15 +29,21 @@ vi.mock("@/lib/voice-tools/connections", () => ({ resolveCalendarConnection: vi.
 vi.mock("@/lib/db/employees", () => ({ listTeamMembers: vi.fn() }));
 vi.mock("@/lib/db/implicit-contact-owner", () => ({ resolveImplicitContactOwner: vi.fn() }));
 vi.mock("@/lib/logger", () => ({ logger: { warn: vi.fn(), error: vi.fn(), info: vi.fn() } }));
-vi.mock("@/lib/booking-page/upcoming-guests", () => ({
-  resolveUpcomingBookingGuests: vi.fn(async (_businessId: string, rows: unknown[]) =>
-    (rows as Array<Record<string, unknown>>).map((row) => ({
-      ...row,
-      guest_label: "Guest",
-      contact_href: null
-    }))
-  )
-}));
+vi.mock("@/lib/booking-page/upcoming-guests", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/booking-page/upcoming-guests")>(
+    "@/lib/booking-page/upcoming-guests"
+  );
+  return {
+    ...actual,
+    resolveUpcomingBookingGuests: vi.fn(async (_businessId: string, rows: readonly unknown[]) =>
+      (rows as Array<Record<string, unknown>>).map((row) => ({
+        ...row,
+        guest_label: "Guest",
+        contact_href: null
+      }))
+    )
+  };
+});
 
 import { GET, PATCH } from "@/app/api/dashboard/booking-page/route";
 import { getAuthUser, requireBusinessRole } from "@/lib/auth";
@@ -251,6 +257,51 @@ describe("GET /api/dashboard/booking-page", () => {
         nextCursor: null
       }
     });
+  });
+
+  it("still serves bookings when the contact lookup fails", async () => {
+    const row = {
+      id: "book-1",
+      attendee_key: "phone:+17196960714",
+      attendee_name: "Pat",
+      attendee_email: "pat@example.com",
+      start_at: "2026-12-01T15:00:00.000Z",
+      event_id: "evt-1",
+      zoom_meeting_id: null,
+      meet_join_url: null
+    };
+    mockUpcoming.mockResolvedValue({ rows: [row], nextCursor: "cur" });
+    mockGuests.mockRejectedValue(new Error("contacts down"));
+
+    const first = await get();
+    expect(first.status).toBe(200);
+    expect(await first.json()).toMatchObject({
+      data: {
+        page: { id: "page-1" },
+        upcoming: [{ guest_label: "Pat", contact_href: null }],
+        nextCursor: "cur"
+      }
+    });
+    expect(mockWarn).toHaveBeenCalledWith(
+      "booking-page: guest labels failed",
+      expect.objectContaining({ businessId: BIZ, error: "contacts down" })
+    );
+
+    mockWarn.mockClear();
+    mockGuests.mockRejectedValue("timeout");
+    mockUpcoming.mockResolvedValue({ rows: [row], nextCursor: null });
+    const more = await GET(new Request(`${BASE}?businessId=${BIZ}&cursor=abc`));
+    expect(more.status).toBe(200);
+    expect(await more.json()).toMatchObject({
+      data: {
+        upcoming: [{ guest_label: "Pat", contact_href: null }],
+        nextCursor: null
+      }
+    });
+    expect(mockWarn).toHaveBeenCalledWith(
+      "booking-page: guest labels failed",
+      expect.objectContaining({ businessId: BIZ, error: "timeout" })
+    );
   });
 
   it("refuses an anonymous caller and rate-limits a hot loop", async () => {

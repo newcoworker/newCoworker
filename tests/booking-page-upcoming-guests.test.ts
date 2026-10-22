@@ -16,7 +16,10 @@ vi.mock("@/lib/supabase/server", () => ({
   createSupabaseServiceClient: (...args: unknown[]) => defaultClient(...args)
 }));
 
-import { resolveUpcomingBookingGuests } from "@/lib/booking-page/upcoming-guests";
+import {
+  labelUpcomingGuestWithoutContact,
+  resolveUpcomingBookingGuests
+} from "@/lib/booking-page/upcoming-guests";
 
 const BIZ = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 
@@ -93,6 +96,26 @@ beforeEach(() => {
 });
 
 describe("resolveUpcomingBookingGuests", () => {
+  it("labels from the booking itself when no contact lookup ran", () => {
+    expect(
+      labelUpcomingGuestWithoutContact(
+        booking({
+          attendee_key: "phone:+17196960714",
+          attendee_name: "Pat",
+          attendee_email: "pat@example.com"
+        })
+      )
+    ).toMatchObject({ guest_label: "Pat", contact_href: null });
+    expect(
+      labelUpcomingGuestWithoutContact(
+        booking({ attendee_key: "phone:+17196960714", attendee_email: "pat@example.com" })
+      ).guest_label
+    ).toBe("pat@example.com");
+    expect(
+      labelUpcomingGuestWithoutContact(booking({ attendee_key: "phone:+17196960714" })).guest_label
+    ).toBe("+17196960714");
+  });
+
   it("returns nothing and does not query when the page is empty", async () => {
     const { db } = scripted([]);
     await expect(resolveUpcomingBookingGuests(BIZ, [], db as never)).resolves.toEqual([]);
