@@ -54,13 +54,30 @@ export async function tickWorker(): Promise<{ ok: boolean; processed: number }> 
 }
 
 /**
- * The local data API returns this when its database connection blips
- * mid-insert. The write may or may not have committed. Seen once on the
- * usage-pack grant itest (CI, 2026-10-05): seedBusiness threw before the
- * Stripe-id assertion ran. A retry keeps that assertion's contract.
+ * The local data API returns this when its database connection blips.
+ * A write may or may not have committed. Seen on the usage-pack grant
+ * itest: seedBusiness on 2026-10-05, and sms_bonus_texts_remaining on
+ * 2026-10-22 (that read failure skipped the production deploy). A retry
+ * keeps the assertion's contract. Reads are safe to repeat. Writes must
+ * still tolerate a lost response whose row committed (see seedBusiness).
  */
 function isTransientUpstream(message: string): boolean {
   return message.includes("invalid response was received from the upstream server");
+}
+
+export async function withTransientRetry<T extends { error: { message: string } | null }>(
+  label: string,
+  run: () => PromiseLike<T>
+): Promise<T> {
+  let lastMessage = "unknown";
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    const result = await run();
+    if (!result.error) return result;
+    lastMessage = result.error.message;
+    if (!isTransientUpstream(lastMessage) || attempt === 3) break;
+    await new Promise((resolve) => setTimeout(resolve, 150 * attempt));
+  }
+  throw new Error(`${label}: ${lastMessage}`);
 }
 
 export async function seedBusiness(db: SupabaseClient, name: string): Promise<string> {
