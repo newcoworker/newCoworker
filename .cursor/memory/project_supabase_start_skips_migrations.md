@@ -35,6 +35,8 @@ only when the output is a registry pull failure (`toomanyrequests`,
 runs `supabase stop --no-backup` first. A plain `supabase stop` keeps the
 volume (CLI 2.78.1, `NoBackupVolume`), and the next start can exit 0 with
 zero migrations applied. A migration or health-check failure must not be
-retried and must not call stop.
+retried and must not call stop. The default budget is 6 attempts, 75s
+apart (raised 2026-10-22): 4 attempts and 20s gave up in about 3 minutes
+while ghcr.io was still returning 429.
 
 Related: [[project-migration-restamp-empty-file-trap]].
