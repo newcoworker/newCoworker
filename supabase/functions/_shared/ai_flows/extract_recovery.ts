@@ -382,9 +382,11 @@ export async function recoverEmptyExtraction(
     retriesUsed += 1;
     try {
       values = await retry();
-    } catch {
+    } catch (e) {
       // The one retry is optional. A 503, a spend cap, or a dropped connection
-      // must not skip the raw map: the first answer is already empty.
+      // must not skip the raw map: the first answer is already empty. Same
+      // fail-open log as the self-name retry in the worker.
+      console.error("empty-extract retry failed; using raw lead fallback", e);
       break;
     }
   }
