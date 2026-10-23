@@ -1191,10 +1191,16 @@ describe("phase 3: sending", () => {
     });
     const result = await processOutreachSweep(deps);
     expect(result.sent).toBe(1);
-    // Nothing to register, so no autonomous follow-ups for that tenant yet.
+    // Nothing to register, so the coworker does not own the thread. Graph
+    // also never stamps the Message-ID we minted, so the log must not store
+    // it: a later reply is matched on the sender address instead.
     expect(
       (deps as unknown as { rememberThreadImpl: ReturnType<typeof vi.fn> }).rememberThreadImpl
     ).not.toHaveBeenCalled();
+    const logged = (
+      deps as unknown as { recordEmailLogImpl: ReturnType<typeof vi.fn> }
+    ).recordEmailLogImpl.mock.calls[0]?.[1] as { messageRef?: string };
+    expect(logged.messageRef).toBeUndefined();
   });
 
   it("sends from the mailbox the owner picked for outreach", async () => {

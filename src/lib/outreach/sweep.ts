@@ -961,14 +961,19 @@ async function deliverPitch(
       body: mail.body,
       providerMessageId: outcome.messageId,
       threadId: outcome.threadId,
-      messageRef
+      // Graph sendMail cannot carry a Message-ID we choose, and the send
+      // returns no id. Storing the one we minted would never match a reply's
+      // In-Reply-To. Gmail's MIME send is the path that actually stamps it.
+      // An Outlook reply is recorded by the sender address instead.
+      ...(outcome.provider === "google" ? { messageRef } : {})
     });
     // Hand the thread to the email coworker, which is what lets a prospect's
     // REPLY be read at all: it polls owned threads, answers in-thread, can book
     // the call, and marks this prospect replied so no follow-up talks over
     // them. Gmail returns the conversation id on send; Graph returns no body,
-    // so Microsoft tenants send fine and simply get no autonomous follow-ups
-    // (the same limitation the email coworker documents).
+    // so Microsoft tenants send fine and the coworker does not own the thread
+    // (the same limitation the email coworker documents). The inbox scan still
+    // records the reply by matching the sender to the prospect we mailed.
     //
     // Follow-ups use a unique subject and do not pass threadId / In-Reply-To,
     // so Gmail starts a new conversation. rememberThread records THAT new

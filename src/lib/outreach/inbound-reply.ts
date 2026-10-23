@@ -106,7 +106,7 @@ type FilterBuilder = {
   limit: (count: number) => PromiseLike<{ data: unknown; error: { message: string } | null }>;
 };
 
-function keptRows(data: unknown): LookupRow[] | null {
+function keptRows(data: unknown): LookupRow[] {
   if (!Array.isArray(data)) return [];
   return data.filter((row): row is LookupRow => !!row && typeof row === "object");
 }
@@ -180,6 +180,46 @@ async function outreachReadIsOnBox(businessId: string, db: SupabaseClient): Prom
   }
 }
 
+/** Statuses that mean we already sent this prospect mail. */
+const EMAILED_STATUSES = new Set(["sent", "replied", "booked", "unsubscribed"]);
+
+/**
+ * A ledger row we have already mailed. `sent_at` covers a later status
+ * (a bounce marks the row failed) that still had a real send behind it.
+ * A draft we have not sent is not a reply target.
+ */
+function prospectWasEmailed(row: LookupRow): boolean {
+  const status = typeof row.status === "string" ? row.status : "";
+  if (EMAILED_STATUSES.has(status)) return true;
+  return typeof row.sent_at === "string" && row.sent_at.trim() !== "";
+}
+
+/**
+ * Outlook send does not return a conversation id and cannot stamp a
+ * Message-ID we choose, so In-Reply-To will not name anything we stored.
+ * The sender address is the remaining proof: this inbox belongs to the
+ * mailbox that sent the pitch, and this person is a prospect we mailed.
+ * Null on a read failure, false when the address is not one we emailed.
+ */
+async function lookupEmailedProspect(
+  db: SupabaseClient,
+  businessId: string,
+  email: string
+): Promise<boolean | null> {
+  try {
+    let query = db.from("outreach_prospects").select("status, sent_at") as unknown as FilterBuilder;
+    query = query.eq("business_id", businessId);
+    query = query.eq("email", email);
+    const { data, error } = await query.limit(1);
+    if (error) return null;
+    const row = keptRows(data)[0];
+    if (!row) return false;
+    return prospectWasEmailed(row);
+  } catch {
+    return null;
+  }
+}
+
 function absorb(rows: LookupRow[], emails: Set<string>): boolean {
   if (rows.length === 0) return false;
   for (const row of rows) {
@@ -204,6 +244,8 @@ export async function findOutreachReply(
   db: SupabaseClient
 ): Promise<OutreachReplyMatch | null> {
   const threadId = msg.threadId?.trim() ?? "";
+  const fromEmail = msg.fromEmail?.trim().toLowerCase() ?? "";
+  const sender = fromEmail.includes("@") ? fromEmail : "";
   const referenced = [
     ...referencedMessageIds(msg.inReplyTo),
     ...referencedMessageIds(msg.references)
@@ -218,7 +260,7 @@ export async function findOutreachReply(
       variants.push(variant);
     }
   }
-  if (!threadId && variants.length === 0) {
+  if (!threadId && variants.length === 0 && !sender) {
     return { matched: false, correspondentEmails: [] };
   }
 
@@ -281,6 +323,15 @@ export async function findOutreachReply(
     );
     if (bySent === null) return null;
     if (absorb(bySent, emails)) matched = true;
+  }
+
+  if (!matched && sender) {
+    const emailed = await lookupEmailedProspect(db, businessId, sender);
+    if (emailed === null) return null;
+    if (emailed) {
+      emails.add(sender);
+      matched = true;
+    }
   }
 
   return { matched, correspondentEmails: [...emails] };
