@@ -27,13 +27,19 @@ comment on table public.sms_outbound_connector_clients is
 -- non-calendar run the placeholder would render blank. The worker also
 -- rewrites the literal at send time when it can compute a real phrase, so
 -- a flow this update skips still texts the truth.
+--
+-- POSIX \y is a word boundary (one backslash: standard_conforming_strings
+-- is on). A substring replace would turn "within a couple of hours" into
+-- "with{{trigger.call_when}}". The same boundary is what the send-time
+-- rewrite uses, so this update and that rewrite agree.
 update public.ai_flows
-set definition = replace(
-  replace(definition::text, 'in a couple of hours', '{{trigger.call_when}}'),
-  'In a couple of hours',
-  '{{trigger.call_when}}'
+set definition = regexp_replace(
+  definition::text,
+  '\yin a couple of hours\y',
+  '{{trigger.call_when}}',
+  'gi'
 )::jsonb
-where definition::text ilike '%in a couple of hours%'
+where definition::text ~* '\yin a couple of hours\y'
   and (
     (
       coalesce(definition->'trigger'->>'channel', '') = 'calendar'
