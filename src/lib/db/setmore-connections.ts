@@ -5,21 +5,21 @@
  * as other integration secrets. The dashboard sees has_refresh_token and
  * never the ciphertext. Service-role only: RLS is on with no policies.
  *
- * getActiveSetmoreConnectionId returns null before any database call when
- * SETMORE_PRO_ENABLED is not exactly "true", so a dormant deploy cannot
- * switch a tenant onto this book.
+ * A business is on Pro when this row is active. Saving a refresh token
+ * exchanges it for an access token first. A token Setmore rejects is not
+ * stored.
  */
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { decryptIntegrationSecret, encryptIntegrationSecret } from "@/lib/integrations/secrets";
-import { clearSetmoreTokenCache } from "@/lib/setmore/client";
-import { isSetmoreProEnabled } from "@/lib/setmore/flag";
+import { clearSetmoreTokenCache, exchangeSetmoreRefreshToken, SetmoreApiError } from "@/lib/setmore/client";
 
 export class SetmoreConnectionError extends Error {
   constructor(
     public readonly code:
-      | "pro_disabled"
       | "refresh_token_required"
       | "refresh_token_invalid"
+      | "refresh_token_rejected"
+      | "refresh_token_unverified"
       | "service_key_invalid"
       | "staff_key_invalid"
       | "account_label_invalid"
@@ -52,10 +52,6 @@ export type PublicSetmoreConnection = Omit<StoredSetmoreConnection, "refresh_tok
 const COLUMNS =
   "id,business_id,refresh_token_encrypted,default_service_key,default_staff_key,account_label,is_active,created_at,updated_at";
 
-function assertEnabled(): void {
-  if (!isSetmoreProEnabled()) throw new SetmoreConnectionError("pro_disabled");
-}
-
 function optionalKey(value: string | null | undefined, code: "service_key_invalid" | "staff_key_invalid" | "account_label_invalid"): string | null {
   if (value === undefined || value === null) return null;
   const trimmed = value.trim();
@@ -77,7 +73,6 @@ function toDecrypted(row: StoredSetmoreConnection): SetmoreConnectionRow {
 }
 
 export async function getSetmoreConnection(businessId: string): Promise<SetmoreConnectionRow | null> {
-  if (!isSetmoreProEnabled()) return null;
   const db = await createSupabaseServiceClient();
   const { data, error } = await db
     .from("setmore_connections")
@@ -95,7 +90,6 @@ export async function getActiveSetmoreConnection(businessId: string): Promise<Se
 }
 
 export async function getActiveSetmoreConnectionId(businessId: string): Promise<string | null> {
-  if (!isSetmoreProEnabled()) return null;
   const db = await createSupabaseServiceClient();
   const { data, error } = await db
     .from("setmore_connections")
@@ -108,7 +102,6 @@ export async function getActiveSetmoreConnectionId(businessId: string): Promise<
 }
 
 export async function getPublicSetmoreConnection(businessId: string): Promise<PublicSetmoreConnection | null> {
-  if (!isSetmoreProEnabled()) return null;
   const db = await createSupabaseServiceClient();
   const { data, error } = await db
     .from("setmore_connections")
@@ -131,7 +124,6 @@ export async function upsertSetmoreConnection(
   businessId: string,
   input: SetmoreConnectionInput
 ): Promise<PublicSetmoreConnection> {
-  assertEnabled();
   const serviceKey = optionalKey(input.defaultServiceKey, "service_key_invalid");
   const staffKey = optionalKey(input.defaultStaffKey, "staff_key_invalid");
   const label = optionalKey(input.accountLabel, "account_label_invalid");
@@ -147,6 +139,16 @@ export async function upsertSetmoreConnection(
   let encrypted = stored?.refresh_token_encrypted ?? "";
   if (pasted.length > 0) {
     if (pasted.length > 4000) throw new SetmoreConnectionError("refresh_token_invalid");
+    try {
+      await exchangeSetmoreRefreshToken(pasted);
+    } catch (err) {
+      if (err instanceof SetmoreApiError) {
+        throw new SetmoreConnectionError(
+          err.code === "auth_failed" ? "refresh_token_rejected" : "refresh_token_unverified"
+        );
+      }
+      throw err;
+    }
     const next = encryptIntegrationSecret(pasted);
     if (!next) throw new SetmoreConnectionError("refresh_token_invalid");
     encrypted = next;
@@ -175,7 +177,6 @@ export async function upsertSetmoreConnection(
 }
 
 export async function deleteSetmoreConnection(businessId: string): Promise<void> {
-  assertEnabled();
   const db = await createSupabaseServiceClient();
   const existing = await db.from("setmore_connections").select("id").eq("business_id", businessId).maybeSingle();
   if (existing.error) throw new Error(`deleteSetmoreConnection: ${existing.error.message}`);

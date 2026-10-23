@@ -77,7 +77,6 @@ describe("resolveVoiceConnection", () => {
     vi.mocked(getActiveAcuityConnectionId).mockResolvedValue(null);
     vi.mocked(getActiveCalConnectionId).mockResolvedValue(null);
     vi.mocked(getActiveSetmoreConnectionId).mockResolvedValue(null);
-    delete process.env.SETMORE_PRO_ENABLED;
     vi.mocked(getActiveCalendlyConnectionId).mockResolvedValue(null);
     vi.mocked(getActiveCaldavConnectionId).mockResolvedValue(null);
   });
@@ -249,21 +248,16 @@ describe("resolveVoiceConnection", () => {
     expect(getActiveCalConnectionId).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps Setmore dormant unless the flag is on, and then it beats Google but not Cal.com", async () => {
+  it("puts a saved Setmore connection ahead of Google and behind Cal.com", async () => {
     vi.mocked(getActiveSetmoreConnectionId).mockResolvedValue("setmore-row-1");
     vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([fakeRow("google-calendar")]);
-    const dormant = await resolveCalendarConnection(businessId);
-    expect(dormant?.provider).toBe("google");
-    expect(getActiveSetmoreConnectionId).not.toHaveBeenCalled();
-
-    process.env.SETMORE_PRO_ENABLED = "true";
     const setmore = await resolveCalendarConnection(businessId);
     expect(setmore).toEqual({
       provider: "setmore",
       providerConfigKey: "setmore",
       connectionId: "setmore-row-1"
     });
-    expect(listWorkspaceOAuthConnections).toHaveBeenCalledTimes(1);
+    expect(listWorkspaceOAuthConnections).not.toHaveBeenCalled();
 
     vi.mocked(getActiveCalConnectionId).mockResolvedValue("cal-row-1");
     const calWins = await resolveCalendarConnection(businessId);
@@ -275,7 +269,6 @@ describe("resolveVoiceConnection", () => {
     const google = await resolveCalendarConnection(businessId);
     expect(google?.provider).toBe("google");
     expect(getActiveSetmoreConnectionId).toHaveBeenCalledTimes(2);
-    delete process.env.SETMORE_PRO_ENABLED;
   });
 
   it("resolveCalendarConnection puts an active Acuity connection ahead of the workspace calendars", async () => {

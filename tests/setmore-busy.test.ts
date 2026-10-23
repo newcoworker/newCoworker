@@ -17,7 +17,7 @@ const BASE = { busy: [{ start: START, end: END }], complete: true };
 
 beforeEach(() => {
   vi.clearAllMocks();
-  delete process.env.SETMORE_PRO_ENABLED;
+  vi.mocked(getSetmoreConnection).mockResolvedValue(null);
 });
 
 describe("mergeSetmoreBusy", () => {
@@ -37,8 +37,7 @@ describe("mergeSetmoreBusy", () => {
     expect(listSetmoreBusyAppointments).not.toHaveBeenCalled();
   });
 
-  it("adds live Pro appointments when the flag is on and fails closed if that read throws", async () => {
-    process.env.SETMORE_PRO_ENABLED = "true";
+  it("adds live Pro appointments when a connection is saved and fails closed if that read throws", async () => {
     vi.mocked(listSetmoreBusyBlocks).mockResolvedValue({ blocks: [], complete: true });
     vi.mocked(getSetmoreConnection).mockResolvedValue(null);
     const absent = await mergeSetmoreBusy("biz", BASE, START, END);

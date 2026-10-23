@@ -2,10 +2,9 @@
  * Setmore REST client.
  *
  * Refresh-token exchange, services, staff, slots, customers, and
- * appointments. Paths are centralized so the first approved merchant can
- * adjust them in one place. Setmore has no sandbox: every call takes an
- * injected fetch in tests, and nothing here runs unless SETMORE_PRO_ENABLED
- * is exactly "true".
+ * appointments. Paths are centralized so a merchant can adjust them in
+ * one place. Setmore has no sandbox: every call takes an injected fetch
+ * in tests. Pro is on for a business once a refresh token is saved.
  *
  * Host: https://developer.setmore.com/api/v1
  * Refresh: GET /o/oauth2/token?refreshToken=
@@ -13,7 +12,15 @@
  * once. The refresh token itself stays in setmore_connections, encrypted.
  */
 import { logger } from "@/lib/logger";
-import { isSetmoreProEnabled, setmoreApiBase } from "@/lib/setmore/flag";
+
+const SETMORE_DEFAULT_API_BASE = "https://developer.setmore.com/api/v1";
+
+/** Host for the Setmore REST client. Tests inject fetch and rarely need this. */
+function setmoreApiBase(): string {
+  const raw = process.env.SETMORE_API_BASE_URL?.trim() ?? "";
+  if (raw.length === 0) return SETMORE_DEFAULT_API_BASE;
+  return raw.replace(/\/+$/, "");
+}
 
 const SETMORE_TOKEN_PATH = "/o/oauth2/token";
 const SETMORE_SERVICES_PATH = "/bookingapi/services";
@@ -31,7 +38,7 @@ const SLOT_STEP_MS = 12 * 60 * 60 * 1000;
 
 export class SetmoreApiError extends Error {
   constructor(
-    public readonly code: "disabled" | "auth_failed" | "request_failed" | "upstream_timeout" | "upstream_unreachable",
+    public readonly code: "auth_failed" | "request_failed" | "upstream_timeout" | "upstream_unreachable",
     message: string,
     public readonly status?: number
   ) {
@@ -54,12 +61,6 @@ const tokenCache = new Map<string, CachedToken>();
 export function clearSetmoreTokenCache(connectionId?: string): void {
   if (connectionId) tokenCache.delete(connectionId);
   else tokenCache.clear();
-}
-
-function assertProEnabled(): void {
-  if (!isSetmoreProEnabled()) {
-    throw new SetmoreApiError("disabled", "Setmore Pro is off");
-  }
 }
 
 function resolveFetch(fetchImpl?: SetmoreFetch): SetmoreFetch {
@@ -110,18 +111,17 @@ function readAccessToken(body: unknown): { token: string; expiresIn: number | nu
   return null;
 }
 
-async function getSetmoreAccessToken(
-  conn: SetmoreTokenConn,
+/**
+ * Exchange a refresh token for an access token. Saving a connection calls
+ * this before the row is written, so a token Setmore rejects never lands.
+ */
+export async function exchangeSetmoreRefreshToken(
+  refreshToken: string,
   fetchImpl?: SetmoreFetch
-): Promise<string> {
-  assertProEnabled();
-  const cached = tokenCache.get(conn.id);
-  if (cached && cached.expiresAtMs - TOKEN_EXPIRY_SLACK_MS > Date.now()) {
-    return cached.accessToken;
-  }
+): Promise<{ accessToken: string; expiresIn: number | null }> {
   const fetchFn = resolveFetch(fetchImpl);
   const url = new URL(`${setmoreApiBase()}${SETMORE_TOKEN_PATH}`);
-  url.searchParams.set("refreshToken", conn.refreshToken);
+  url.searchParams.set("refreshToken", refreshToken);
   const res = await fetchWithTimeout(fetchFn, url.toString(), { method: "GET" });
   if (!res.ok) {
     throw new SetmoreApiError(
@@ -135,11 +135,23 @@ async function getSetmoreAccessToken(
   if (!parsed) {
     throw new SetmoreApiError("auth_failed", "Setmore token exchange returned no access_token");
   }
+  return { accessToken: parsed.token, expiresIn: parsed.expiresIn };
+}
+
+async function getSetmoreAccessToken(
+  conn: SetmoreTokenConn,
+  fetchImpl?: SetmoreFetch
+): Promise<string> {
+  const cached = tokenCache.get(conn.id);
+  if (cached && cached.expiresAtMs - TOKEN_EXPIRY_SLACK_MS > Date.now()) {
+    return cached.accessToken;
+  }
+  const exchanged = await exchangeSetmoreRefreshToken(conn.refreshToken, fetchImpl);
   tokenCache.set(conn.id, {
-    accessToken: parsed.token,
-    expiresAtMs: Date.now() + (parsed.expiresIn ?? DEFAULT_TOKEN_TTL_S) * 1000
+    accessToken: exchanged.accessToken,
+    expiresAtMs: Date.now() + (exchanged.expiresIn ?? DEFAULT_TOKEN_TTL_S) * 1000
   });
-  return parsed.token;
+  return exchanged.accessToken;
 }
 
 type SetmoreRequest = {
@@ -166,7 +178,6 @@ async function setmoreRequest(
   fetchImpl?: SetmoreFetch,
   retrying = false
 ): Promise<unknown> {
-  assertProEnabled();
   const fetchFn = resolveFetch(fetchImpl);
   const token = await getSetmoreAccessToken(conn, fetchFn);
   const url = new URL(`${setmoreApiBase()}${req.path}`);

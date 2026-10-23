@@ -8,6 +8,7 @@ import {
   clearSetmoreTokenCache,
   createSetmoreAppointment,
   createSetmoreCustomer,
+  exchangeSetmoreRefreshToken,
   listSetmoreBusyAppointments,
   listSetmoreServices,
   listSetmoreStaff,
@@ -22,14 +23,13 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 beforeEach(() => {
-  process.env.SETMORE_PRO_ENABLED = "true";
   delete process.env.SETMORE_API_BASE_URL;
   clearSetmoreTokenCache();
   vi.clearAllMocks();
 });
 
 afterEach(() => {
-  delete process.env.SETMORE_PRO_ENABLED;
+  delete process.env.SETMORE_API_BASE_URL;
   clearSetmoreTokenCache();
   vi.useRealTimers();
 });
@@ -42,11 +42,25 @@ function bearerOf(fetchImpl: { mock: { calls: unknown[][] } }): string {
 }
 
 describe("Setmore client gate and tokens", () => {
-  it("does not call the network while Pro is off", async () => {
-    delete process.env.SETMORE_PRO_ENABLED;
-    const fetchImpl = vi.fn();
-    await expect(listSetmoreServices(CONN, fetchImpl)).rejects.toMatchObject({ code: "disabled" });
-    expect(fetchImpl).not.toHaveBeenCalled();
+  it("exchanges a refresh token on the default host and on an override", async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(jsonResponse({ access_token: "fresh", expires_in: 900 }));
+    await expect(exchangeSetmoreRefreshToken("refresh-secret", fetchImpl)).resolves.toEqual({
+      accessToken: "fresh",
+      expiresIn: 900
+    });
+    expect(String(fetchImpl.mock.calls[0]?.[0])).toBe(
+      "https://developer.setmore.com/api/v1/o/oauth2/token?refreshToken=refresh-secret"
+    );
+
+    process.env.SETMORE_API_BASE_URL = "  https://example.test/setmore/  ";
+    const override = vi.fn().mockResolvedValue(jsonResponse({ data: { access_token: "over" } }));
+    await expect(exchangeSetmoreRefreshToken("other-token", override)).resolves.toEqual({
+      accessToken: "over",
+      expiresIn: null
+    });
+    expect(String(override.mock.calls[0]?.[0])).toBe(
+      "https://example.test/setmore/o/oauth2/token?refreshToken=other-token"
+    );
   });
 
   it("reads the access token from the nested, data, and top-level shapes", async () => {

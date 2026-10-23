@@ -9,13 +9,19 @@ vi.mock("@/lib/integrations/secrets", () => ({
     return match ? match[1] : value;
   })
 }));
-vi.mock("@/lib/setmore/client", () => ({ clearSetmoreTokenCache: vi.fn() }));
+vi.mock("@/lib/setmore/client", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/setmore/client")>("@/lib/setmore/client");
+  return {
+    SetmoreApiError: actual.SetmoreApiError,
+    clearSetmoreTokenCache: vi.fn(),
+    exchangeSetmoreRefreshToken: vi.fn(async () => ({ accessToken: "access", expiresIn: 600 }))
+  };
+});
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { encryptIntegrationSecret } from "@/lib/integrations/secrets";
-import { clearSetmoreTokenCache } from "@/lib/setmore/client";
+import { clearSetmoreTokenCache, exchangeSetmoreRefreshToken, SetmoreApiError } from "@/lib/setmore/client";
 import {
-  SetmoreConnectionError,
   deleteSetmoreConnection,
   getActiveSetmoreConnection,
   getActiveSetmoreConnectionId,
@@ -64,25 +70,10 @@ function useChains(...chains: ReturnType<typeof chain>[]) {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  process.env.SETMORE_PRO_ENABLED = "true";
-});
-
-afterEach(() => {
-  delete process.env.SETMORE_PRO_ENABLED;
+  vi.mocked(exchangeSetmoreRefreshToken).mockResolvedValue({ accessToken: "access", expiresIn: 600 });
 });
 
 describe("Setmore connection rows", () => {
-  it("stays dormant before any database call while the flag is off", async () => {
-    delete process.env.SETMORE_PRO_ENABLED;
-    await expect(getActiveSetmoreConnectionId(BIZ)).resolves.toBeNull();
-    await expect(getSetmoreConnection(BIZ)).resolves.toBeNull();
-    await expect(getPublicSetmoreConnection(BIZ)).resolves.toBeNull();
-    await expect(upsertSetmoreConnection(BIZ, { refreshToken: "x" })).rejects.toBeInstanceOf(
-      SetmoreConnectionError
-    );
-    await expect(deleteSetmoreConnection(BIZ)).rejects.toMatchObject({ code: "pro_disabled" });
-    expect(createSupabaseServiceClient).not.toHaveBeenCalled();
-  });
 
   it("reads, decrypts, and hides the token", async () => {
     const read = chain();
@@ -180,6 +171,7 @@ describe("Setmore connection rows", () => {
       accountLabel: "Scar"
     });
     expect(created.has_refresh_token).toBe(true);
+    expect(exchangeSetmoreRefreshToken).toHaveBeenCalledWith("refresh-1");
     expect(encryptIntegrationSecret).toHaveBeenCalledWith("refresh-1");
     expect(saved.upsert).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -199,6 +191,7 @@ describe("Setmore connection rows", () => {
     updated.single.mockResolvedValue({ data: { ...STORED, default_service_key: "next" }, error: null });
     useChains(keep, updated);
     await upsertSetmoreConnection(BIZ, { defaultServiceKey: "next" });
+    expect(exchangeSetmoreRefreshToken).toHaveBeenCalledTimes(1);
     expect(updated.upsert).toHaveBeenCalledWith(
       expect.objectContaining({
         refresh_token_encrypted: "enc(refresh-1)",
@@ -215,7 +208,38 @@ describe("Setmore connection rows", () => {
     replaced.single.mockResolvedValue({ data: STORED, error: null });
     useChains(replace, replaced);
     await upsertSetmoreConnection(BIZ, { refreshToken: "new-token", defaultStaffKey: "other" });
+    expect(exchangeSetmoreRefreshToken).toHaveBeenCalledWith("new-token");
     expect(clearSetmoreTokenCache).toHaveBeenCalledWith("sm-1");
+  });
+
+  it("rejects a refresh token Setmore will not exchange and does not write it", async () => {
+    const existing = chain();
+    existing.maybeSingle.mockResolvedValue({ data: null, error: null });
+    useChains(existing);
+    vi.mocked(exchangeSetmoreRefreshToken).mockRejectedValueOnce(new SetmoreApiError("auth_failed", "no"));
+    await expect(upsertSetmoreConnection(BIZ, { refreshToken: "bad" })).rejects.toMatchObject({
+      code: "refresh_token_rejected"
+    });
+    expect(existing.upsert).not.toHaveBeenCalled();
+    expect(encryptIntegrationSecret).not.toHaveBeenCalled();
+
+    const down = chain();
+    down.maybeSingle.mockResolvedValue({ data: null, error: null });
+    useChains(down);
+    vi.mocked(exchangeSetmoreRefreshToken).mockRejectedValueOnce(
+      new SetmoreApiError("upstream_timeout", "slow")
+    );
+    await expect(upsertSetmoreConnection(BIZ, { refreshToken: "bad" })).rejects.toMatchObject({
+      code: "refresh_token_unverified"
+    });
+    expect(down.upsert).not.toHaveBeenCalled();
+
+    const boom = chain();
+    boom.maybeSingle.mockResolvedValue({ data: null, error: null });
+    useChains(boom);
+    vi.mocked(exchangeSetmoreRefreshToken).mockRejectedValueOnce(new Error("socket"));
+    await expect(upsertSetmoreConnection(BIZ, { refreshToken: "bad" })).rejects.toThrow(/socket/);
+    expect(boom.upsert).not.toHaveBeenCalled();
   });
 
   it("rejects a missing, oversized, or unencryptable token and bad keys", async () => {
@@ -230,6 +254,7 @@ describe("Setmore connection rows", () => {
     await expect(upsertSetmoreConnection(BIZ, { refreshToken: "x".repeat(4001) })).rejects.toMatchObject({
       code: "refresh_token_invalid"
     });
+    expect(exchangeSetmoreRefreshToken).not.toHaveBeenCalled();
 
     vi.mocked(encryptIntegrationSecret).mockReturnValueOnce(null);
     const emptyEnc = chain();
