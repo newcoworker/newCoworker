@@ -32,6 +32,7 @@ import {
   ZoomOAuthError
 } from "@/lib/zoom/oauth";
 import { markConnectionNeedsReauth, stampConnectionHealthy } from "@/lib/connections/reauth";
+import { noteZoomTokenScopes } from "@/lib/bookings/attendance";
 
 /** Refresh when less than this much validity remains. */
 export const ZOOM_TOKEN_REFRESH_MARGIN_MS = 60_000;
@@ -88,6 +89,17 @@ async function refreshAndPersist(
       return null;
     }
     throw err;
+  }
+  // The scope string rides on the token response only. A warning must not
+  // fail the rotation: the refresh token Zoom just issued is already the
+  // only one that works.
+  try {
+    await noteZoomTokenScopes(businessId, tokens.scope);
+  } catch (err) {
+    logger.warn("zoom scope note failed", {
+      businessId,
+      error: err instanceof Error ? err.message : String(err)
+    });
   }
   // Persist the rotated pair BEFORE handing the access token out, the old
   // refresh token is already dead on Zoom's side. The updated_at fence keeps

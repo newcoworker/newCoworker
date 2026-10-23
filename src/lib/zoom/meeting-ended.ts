@@ -20,6 +20,7 @@ import {
   type AttendanceTarget
 } from "@/lib/bookings/attendance";
 import {
+  attendanceContactFromBooking,
   decideGuestAttendance,
   type AttendanceStatus,
   type GuestAttendanceDecision
@@ -43,7 +44,17 @@ export type MeetingEndedOutcome =
 type MeetingEndedResult = {
   outcome: MeetingEndedOutcome;
   businessId: string | null;
+  /** True once a booking row was found, including when no tag was written. */
+  bookingMatched: boolean;
 };
+
+function endedResult(
+  outcome: MeetingEndedOutcome,
+  businessId: string | null,
+  bookingMatched: boolean
+): MeetingEndedResult {
+  return { outcome, businessId, bookingMatched };
+}
 
 type MeetingEndedFields = {
   hostId: string;
@@ -107,7 +118,11 @@ const RETRY_RANK: Record<MeetingEndedOutcome, number> = {
 
 function prefer(current: MeetingEndedResult | null, next: MeetingEndedResult): MeetingEndedResult {
   if (!current) return next;
-  return RETRY_RANK[next.outcome] > RETRY_RANK[current.outcome] ? next : current;
+  const winner = RETRY_RANK[next.outcome] > RETRY_RANK[current.outcome] ? next : current;
+  return {
+    ...winner,
+    bookingMatched: current.bookingMatched || next.bookingMatched
+  };
 }
 
 async function handleOneBusiness(
@@ -133,17 +148,17 @@ async function handleOneBusiness(
       businessId,
       error: err instanceof Error ? err.message : String(err)
     });
-    return { outcome: "retry", businessId };
+    return endedResult("retry", businessId, false);
   }
-  if (target.kind === "error") return { outcome: "retry", businessId };
-  if (target.kind === "no_booking") return { outcome: "no_booking", businessId };
-  if (target.kind === "manual_kept") return { outcome: "manual_kept", businessId };
+  if (target.kind === "error") return endedResult("retry", businessId, false);
+  if (target.kind === "no_booking") return endedResult("no_booking", businessId, false);
+  if (target.kind === "manual_kept") return endedResult("manual_kept", businessId, true);
   if (target.kind === "duplicate") {
     if (target.row.attendanceStatus === "attended" || target.row.attendanceStatus === "no_show") {
       const tag = await deps.addTag(businessId, target.row.attendeeKey, target.row.attendanceStatus);
-      if (tag === "failed") return { outcome: "retry", businessId };
+      if (tag === "failed") return endedResult("retry", businessId, true);
     }
-    return { outcome: "duplicate", businessId };
+    return endedResult("duplicate", businessId, true);
   }
 
   let fetched: PastParticipantsResult;
@@ -154,12 +169,12 @@ async function handleOneBusiness(
       businessId,
       error: err instanceof Error ? err.message : String(err)
     });
-    return { outcome: "retry", businessId };
+    return endedResult("retry", businessId, true);
   }
   if (!fetched.ok) {
     if (fetched.error === "scope_missing") {
       await deps.warnScope(businessId);
-      return { outcome: "scope_missing", businessId };
+      return endedResult("scope_missing", businessId, true);
     }
     if (fetched.error === "not_connected") {
       await deps.logSystem({
@@ -171,16 +186,17 @@ async function handleOneBusiness(
           "Zoom refused the past-participant read. Attendance was not marked. Reconnect Zoom if the connection is no longer active.",
         payload: { meetingUuid: fields.meetingUuid }
       });
-      return { outcome: "unavailable", businessId };
+      return endedResult("unavailable", businessId, true);
     }
-    return { outcome: "retry", businessId };
+    return endedResult("retry", businessId, true);
   }
 
   const decision: GuestAttendanceDecision = decideGuestAttendance(
     fetched.participants,
-    fields.hostId
+    fields.hostId,
+    attendanceContactFromBooking(target.row)
   );
-  if (decision === "not_ready") return { outcome: "retry", businessId };
+  if (decision === "not_ready") return endedResult("retry", businessId, true);
 
   const status: AttendanceStatus = decision;
   let committed: "applied" | "manual_kept" | "retry";
@@ -191,10 +207,10 @@ async function handleOneBusiness(
       businessId,
       error: err instanceof Error ? err.message : String(err)
     });
-    return { outcome: "retry", businessId };
+    return endedResult("retry", businessId, true);
   }
-  if (committed === "retry") return { outcome: "retry", businessId };
-  if (committed === "manual_kept") return { outcome: "manual_kept", businessId };
+  if (committed === "retry") return endedResult("retry", businessId, true);
+  if (committed === "manual_kept") return endedResult("manual_kept", businessId, true);
 
   await deps.logSystem({
     businessId,
@@ -209,7 +225,7 @@ async function handleOneBusiness(
       attendanceStatus: status
     }
   });
-  return { outcome: "applied", businessId };
+  return endedResult("applied", businessId, true);
 }
 
 /**
@@ -233,7 +249,7 @@ export async function handleZoomMeetingEnded(
   /* c8 ignore stop */
 
   const fields = extractMeetingEnded(event);
-  if (!fields) return { outcome: "unusable", businessId: null };
+  if (!fields) return endedResult("unusable", null, false);
 
   let conns: ZoomConnectionSummary[];
   try {
@@ -242,9 +258,9 @@ export async function handleZoomMeetingEnded(
     logger.warn("zoom meeting.ended: connection lookup threw", {
       error: err instanceof Error ? err.message : String(err)
     });
-    return { outcome: "retry", businessId: null };
+    return endedResult("retry", null, false);
   }
-  if (conns.length === 0) return { outcome: "no_connection", businessId: null };
+  if (conns.length === 0) return endedResult("no_connection", null, false);
 
   const bound = { findTarget, fetchParticipants, commit, addTag, warnScope, logSystem };
   let loudest: MeetingEndedResult | null = null;
@@ -252,5 +268,5 @@ export async function handleZoomMeetingEnded(
     loudest = prefer(loudest, await handleOneBusiness(conn.business_id, fields, bound));
   }
   /* c8 ignore next -- conns is non-empty, the loop always sets loudest */
-  return loudest ?? { outcome: "no_connection", businessId: null };
+  return loudest ?? endedResult("no_connection", null, false);
 }
