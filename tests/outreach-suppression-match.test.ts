@@ -43,7 +43,7 @@ describe("unsubscribedProspectBlocks", () => {
     });
     expect(
       await unsubscribedProspectBlocks(BIZ, { email: " Owner@Acme.com " }, db)
-    ).toEqual({ blocked: true, detail: "this email is already unsubscribed" });
+    ).toEqual({ blocked: true, uncertain: false, detail: "this email is already unsubscribed" });
     expect(calls).toBe(1);
   });
 
@@ -55,7 +55,7 @@ describe("unsubscribedProspectBlocks", () => {
     });
     expect(
       await unsubscribedProspectBlocks(BIZ, { email: "owner@acme.com" }, db)
-    ).toEqual({ blocked: false, detail: null });
+    ).toEqual({ blocked: false, uncertain: false, detail: null });
   });
 
   it("blocks a contact id that an unsubscribed row already carries", async () => {
@@ -65,7 +65,7 @@ describe("unsubscribedProspectBlocks", () => {
     });
     expect(
       await unsubscribedProspectBlocks(BIZ, { contactId: " contact-1 " }, db)
-    ).toEqual({ blocked: true, detail: "this contact is already unsubscribed" });
+    ).toEqual({ blocked: true, uncertain: false, detail: "this contact is already unsubscribed" });
   });
 
   it("blocks a phone whether it is stored raw or as E.164", async () => {
@@ -77,13 +77,14 @@ describe("unsubscribedProspectBlocks", () => {
     });
     expect(
       await unsubscribedProspectBlocks(BIZ, { phone: "(602) 555-0100" }, db)
-    ).toEqual({ blocked: true, detail: "this phone is already unsubscribed" });
+    ).toEqual({ blocked: true, uncertain: false, detail: "this phone is already unsubscribed" });
   });
 
   it("blocks when the phone scan hits the cap without a match", async () => {
     const db = ledger(() => Array.from({ length: OUTREACH_SCAN_LIMIT }, () => ({ phone: "+1999" })));
     expect(await unsubscribedProspectBlocks(BIZ, { phone: "+16025550100" }, db)).toEqual({
       blocked: true,
+      uncertain: true,
       detail: "could not confirm this contact is not unsubscribed"
     });
   });
@@ -94,6 +95,7 @@ describe("unsubscribedProspectBlocks", () => {
     const db = ledger(() => rows);
     expect(await unsubscribedProspectBlocks(BIZ, { phone: "+16025550100" }, db)).toEqual({
       blocked: true,
+      uncertain: false,
       detail: "this phone is already unsubscribed"
     });
   });
@@ -106,6 +108,7 @@ describe("unsubscribedProspectBlocks", () => {
     } as never;
     expect(await unsubscribedProspectBlocks(BIZ, { email: "a@b.com" }, throwing)).toEqual({
       blocked: true,
+      uncertain: true,
       detail: "could not confirm this contact is not unsubscribed"
     });
 
@@ -127,14 +130,17 @@ describe("unsubscribedProspectBlocks", () => {
     } as never;
     expect(await unsubscribedProspectBlocks(BIZ, { contactId: "c1" }, errored)).toEqual({
       blocked: true,
+      uncertain: true,
       detail: "could not confirm this contact is not unsubscribed"
     });
     expect(await unsubscribedProspectBlocks(BIZ, { phone: "   " }, errored)).toEqual({
       blocked: false,
+      uncertain: false,
       detail: null
     });
     expect(await unsubscribedProspectBlocks(BIZ, { phone: "call me" }, errored)).toEqual({
       blocked: false,
+      uncertain: false,
       detail: null
     });
 
@@ -153,6 +159,7 @@ describe("unsubscribedProspectBlocks", () => {
     } as never;
     expect(await unsubscribedProspectBlocks(BIZ, { phone: "+16025550100" }, phoneError)).toEqual({
       blocked: true,
+      uncertain: true,
       detail: "could not confirm this contact is not unsubscribed"
     });
     const phoneNull = {
@@ -170,6 +177,7 @@ describe("unsubscribedProspectBlocks", () => {
     } as never;
     expect(await unsubscribedProspectBlocks(BIZ, { phone: "+16025550100" }, phoneNull)).toEqual({
       blocked: false,
+      uncertain: false,
       detail: null
     });
   });
@@ -187,7 +195,7 @@ describe("unsubscribedProspectBlocks", () => {
         { email: "owner@acme.com", contactId: "contact-9", phone: "(602) 555-0199" },
         db
       )
-    ).toEqual({ blocked: false, detail: null });
+    ).toEqual({ blocked: false, uncertain: false, detail: null });
 
     const odd = ledger((filters) => {
       if (filters.contact_id) return { id: "not-a-list" };
@@ -195,6 +203,7 @@ describe("unsubscribedProspectBlocks", () => {
     });
     expect(await unsubscribedProspectBlocks(BIZ, { contactId: "contact-9" }, odd)).toEqual({
       blocked: false,
+      uncertain: false,
       detail: null
     });
   });
@@ -207,11 +216,13 @@ describe("unsubscribedProspectBlocks", () => {
     ]);
     expect(await unsubscribedProspectBlocks(BIZ, { phone: "0000000000" }, db)).toEqual({
       blocked: true,
+      uncertain: false,
       detail: "this phone is already unsubscribed"
     });
     const short = ledger(() => [{ phone: "+19995550100" }]);
     expect(await unsubscribedProspectBlocks(BIZ, { phone: "+4412345" }, short)).toEqual({
       blocked: false,
+      uncertain: false,
       detail: null
     });
   });

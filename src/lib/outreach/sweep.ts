@@ -472,7 +472,10 @@ async function draftForBusiness(
       r.db
     );
     if (suppressedContact.blocked) {
-      await retire(suppressedContact.detail);
+      // A read we could not finish is not an opt-out. Leaving the row where
+      // it is lets the next pass try again. Retiring it would skip a real
+      // prospect forever because one query failed.
+      if (!suppressedContact.uncertain) await retire(suppressedContact.detail);
       continue;
     }
     // Google's opening hours beat a regex over the prospect's markup, which
@@ -926,6 +929,17 @@ async function deliverPitch(
     r.db
   );
   if (suppressedContact.blocked) {
+    if (suppressedContact.uncertain) {
+      await patchProspect(
+        settings.business_id,
+        prospect.id,
+        mail.stamp === "sent_at"
+          ? { sent_at: null, status: "drafted" }
+          : undoFollowupClaim(mail.stamp, current),
+        r.db
+      );
+      return false;
+    }
     const detail = suppressedContact.detail;
     await patchProspect(
       settings.business_id,
@@ -1633,7 +1647,8 @@ export type DraftUpsertResult =
         | "empty_text"
         | "too_long"
         | "invalid_domain"
-        | "duplicate";
+        | "duplicate"
+        | "unavailable";
       detail?: string;
     };
 
@@ -1739,11 +1754,9 @@ export async function upsertProspectDraft(
     r.db
   );
   if (suppressedContact.blocked) {
-    return {
-      ok: false,
-      reason: "duplicate",
-      detail: suppressedContact.detail
-    };
+    return suppressedContact.uncertain
+      ? { ok: false, reason: "unavailable", detail: suppressedContact.detail }
+      : { ok: false, reason: "duplicate", detail: suppressedContact.detail };
   }
   const website = input.website?.trim() ?? "";
   const vertical = input.vertical?.trim() ?? "";

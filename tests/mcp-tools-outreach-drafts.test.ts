@@ -309,7 +309,8 @@ describe("upsert_outreach_prospect", () => {
       ["empty_text", /subject line and something to say/],
       ["too_long", /longer than a cold email/],
       ["invalid_domain", /Pass `domain`/],
-      ["duplicate", /not re-pitched: nobody is cold-emailed twice/]
+      ["duplicate", /not re-pitched: nobody is cold-emailed twice/],
+      ["unavailable", /Nothing was saved, so try again/]
     ];
     for (const [reason, pattern] of cases) {
       vi.mocked(upsertProspectDraft).mockResolvedValue({ ok: false, reason } as never);

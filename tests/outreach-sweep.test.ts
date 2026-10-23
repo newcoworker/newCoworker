@@ -790,6 +790,20 @@ describe("phase 2: drafting", () => {
     }
   });
 
+  it("leaves a probe in place when the suppression check cannot finish", async () => {
+    const ledger = draftLedger({
+      unsubscribedProspectBlocks: vi.fn(async () => ({
+        blocked: true,
+        uncertain: true,
+        detail: "could not confirm this contact is not unsubscribed"
+      }))
+    });
+    const result = await processOutreachSweep(baseDeps());
+    expect(result.skipped).toBe(0);
+    expect(result.drafted).toBe(0);
+    expect(ledger.patchProspect).not.toHaveBeenCalled();
+  });
+
   it("retires a probe whose email or phone is already unsubscribed", async () => {
     const ledger = draftLedger({
       unsubscribedProspectBlocks: vi.fn(async () => ({
@@ -875,6 +889,28 @@ describe("phase 3: sending", () => {
       ...over
     });
   }
+
+  it("puts a first pitch back to drafted when the suppression check cannot finish", async () => {
+    const ledger = sendLedger({
+      unsubscribedProspectBlocks: vi.fn(async () => ({
+        blocked: true,
+        uncertain: true,
+        detail: "could not confirm this contact is not unsubscribed"
+      }))
+    });
+    const deps = baseDeps();
+    const result = await processOutreachSweep(deps);
+    expect(result.sent).toBe(0);
+    expect(
+      (deps as unknown as { sendEmailImpl: ReturnType<typeof vi.fn> }).sendEmailImpl
+    ).not.toHaveBeenCalled();
+    expect(ledger.patchProspect).toHaveBeenCalledWith(
+      BIZ,
+      prospect().id,
+      { sent_at: null, status: "drafted" },
+      expect.anything()
+    );
+  });
 
   it("does not send when the address or phone is already unsubscribed on another row", async () => {
     const ledger = sendLedger({
@@ -1554,6 +1590,27 @@ describe("phase 4: the follow-up sequence", () => {
       ...over
     });
   }
+
+  it("releases a follow-up claim when the suppression check cannot finish", async () => {
+    const ledger = nudgeLedger({
+      unsubscribedProspectBlocks: vi.fn(async () => ({
+        blocked: true,
+        uncertain: true,
+        detail: "could not confirm this contact is not unsubscribed"
+      }))
+    });
+    const deps = baseDeps();
+    const result = await processOutreachSweep(deps);
+    expect(result.nudged).toBe(0);
+    expect(
+      (deps as unknown as { sendEmailImpl: ReturnType<typeof vi.fn> }).sendEmailImpl
+    ).not.toHaveBeenCalled();
+    const patch = (ledger.patchProspect as ReturnType<typeof vi.fn>).mock.calls[0][2] as {
+      status?: string;
+    };
+    expect(patch).toMatchObject({ followup_1_at: null, nudged_at: null });
+    expect(patch.status).toBeUndefined();
+  });
 
   it("does not send a follow-up to a phone that is already unsubscribed", async () => {
     const ledger = nudgeLedger({
@@ -2503,6 +2560,24 @@ describe("upsertProspectDraft (a connector handed us a written pitch)", () => {
       const ledger = collided({ findProspectByEmail: vi.fn(async () => byEmail) });
       expect((await upsertProspectDraft(BIZ, input, baseDeps())).ok).toBe(true);
       expect((ledger.tryTransitionProspect as ReturnType<typeof vi.fn>).mock.calls[0][1]).toBe(existingId);
+    });
+
+    it("saves nothing when the suppression check cannot finish", async () => {
+      const ledger = createLedger({
+        unsubscribedProspectBlocks: vi.fn(async () => ({
+          blocked: true,
+          uncertain: true,
+          detail: "could not confirm this contact is not unsubscribed"
+        }))
+      });
+      expect(
+        await upsertProspectDraft(BIZ, { ...input, phone: "(602) 555-0100" }, baseDeps())
+      ).toEqual({
+        ok: false,
+        reason: "unavailable",
+        detail: "could not confirm this contact is not unsubscribed"
+      });
+      expect(ledger.insertDraftedProspect).not.toHaveBeenCalled();
     });
 
     it("refuses a new draft when that email or phone is already unsubscribed", async () => {

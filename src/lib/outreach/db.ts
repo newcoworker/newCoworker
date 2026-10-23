@@ -956,13 +956,23 @@ export async function listProspectOutcomes(
 }
 
 export type UnsubscribedBlock =
-  | { blocked: true; detail: string }
-  | { blocked: false; detail: null };
+  | { blocked: true; uncertain: boolean; detail: string }
+  | { blocked: false; uncertain: false; detail: null };
 
 const UNSUBSCRIBED_EMAIL = "this email is already unsubscribed";
 const UNSUBSCRIBED_CONTACT = "this contact is already unsubscribed";
 const UNSUBSCRIBED_PHONE = "this phone is already unsubscribed";
 const UNSUBSCRIBED_UNCERTAIN = "could not confirm this contact is not unsubscribed";
+
+function confirmedBlock(detail: string): UnsubscribedBlock {
+  return { blocked: true, uncertain: false, detail };
+}
+
+function uncertainBlock(): UnsubscribedBlock {
+  return { blocked: true, uncertain: true, detail: UNSUBSCRIBED_UNCERTAIN };
+}
+
+const NOT_BLOCKED: UnsubscribedBlock = { blocked: false, uncertain: false, detail: null };
 
 /**
  * Keys a phone can be compared on. Discovery stores the raw national number,
@@ -1001,8 +1011,9 @@ function phonesOverlap(left: string, right: string): boolean {
  * `status = unsubscribed` on the ledger is the list.
  *
  * A read that fails, or a phone scan that hits the scan cap without a match,
- * blocks. Missing a suppressed person is the failure this check exists to
- * prevent, and a skipped insert can be retried once the read works.
+ * blocks this pass only (`uncertain`). Missing a suppressed person is the
+ * failure this check exists to prevent. Callers must not retire the row:
+ * the next pass retries once the read works. A confirmed match is permanent.
  */
 export async function unsubscribedProspectBlocks(
   businessId: string,
@@ -1013,9 +1024,9 @@ export async function unsubscribedProspectBlocks(
   if (email) {
     try {
       const row = await findProspectByEmail(businessId, email, client);
-      if (row?.status === "unsubscribed") return { blocked: true, detail: UNSUBSCRIBED_EMAIL };
+      if (row?.status === "unsubscribed") return confirmedBlock(UNSUBSCRIBED_EMAIL);
     } catch {
-      return { blocked: true, detail: UNSUBSCRIBED_UNCERTAIN };
+      return uncertainBlock();
     }
   }
 
@@ -1028,14 +1039,14 @@ export async function unsubscribedProspectBlocks(
       .eq("status", "unsubscribed")
       .eq("contact_id", contactId)
       .limit(1);
-    if (error) return { blocked: true, detail: UNSUBSCRIBED_UNCERTAIN };
+    if (error) return uncertainBlock();
     if (Array.isArray(data) && data.length > 0) {
-      return { blocked: true, detail: UNSUBSCRIBED_CONTACT };
+      return confirmedBlock(UNSUBSCRIBED_CONTACT);
     }
   }
 
   const phone = (identity.phone ?? "").trim();
-  if (!phone || phoneMatchKeys(phone).size === 0) return { blocked: false, detail: null };
+  if (!phone || phoneMatchKeys(phone).size === 0) return NOT_BLOCKED;
 
   const { data, error } = await client
     .from("outreach_prospects")
@@ -1044,15 +1055,15 @@ export async function unsubscribedProspectBlocks(
     .eq("status", "unsubscribed")
     .not("phone", "is", null)
     .limit(OUTREACH_SCAN_LIMIT);
-  if (error) return { blocked: true, detail: UNSUBSCRIBED_UNCERTAIN };
+  if (error) return uncertainBlock();
   const rows = (Array.isArray(data) ? data : []) as Array<{ phone?: string | null }>;
   for (const row of rows) {
     if (phonesOverlap(phone, row.phone ?? "")) {
-      return { blocked: true, detail: UNSUBSCRIBED_PHONE };
+      return confirmedBlock(UNSUBSCRIBED_PHONE);
     }
   }
   if (rows.length >= OUTREACH_SCAN_LIMIT) {
-    return { blocked: true, detail: UNSUBSCRIBED_UNCERTAIN };
+    return uncertainBlock();
   }
-  return { blocked: false, detail: null };
+  return NOT_BLOCKED;
 }
