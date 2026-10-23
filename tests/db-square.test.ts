@@ -342,8 +342,85 @@ describe("square payments", () => {
     expect(created.reused).toBe(false);
     expect(inserted.insert).toHaveBeenCalledWith(expect.objectContaining({ attendee_email: "liz@example.com" }));
 
-    use({ data: null, error: { message: "dup", code: "23505" } }, { data: payment(), error: null });
+    use(
+      { data: null, error: { message: "dup", code: "23505" } },
+      { data: payment({ expires_at: "2099-01-01T00:00:00.000Z" }), error: null }
+    );
     await expect(insertSquarePayment(NEW_PAYMENT)).resolves.toMatchObject({ reused: true });
+
+    const expired = payment({ expires_at: "2020-01-01T00:00:00.000Z" });
+    const fresh = payment({
+      id: "pay-2",
+      checkout_url: null,
+      expires_at: "2099-01-01T00:00:00.000Z"
+    });
+    const [, , retired] = use(
+      { data: null, error: { message: "dup", code: "23505" } },
+      { data: expired, error: null },
+      { data: { id: "pay-1" }, error: null },
+      { data: fresh, error: null }
+    );
+    await expect(insertSquarePayment(NEW_PAYMENT)).resolves.toMatchObject({
+      reused: false,
+      row: { id: "pay-2" }
+    });
+    expect(retired.update).toHaveBeenCalledWith(expect.objectContaining({ status: "canceled" }));
+
+    use(
+      { data: null, error: { message: "dup", code: "23505" } },
+      { data: payment({ status: "fulfilling", expires_at: "2020-01-01T00:00:00.000Z" }), error: null }
+    );
+    await expect(insertSquarePayment(NEW_PAYMENT)).resolves.toMatchObject({
+      reused: true,
+      row: { status: "fulfilling" }
+    });
+
+    use(
+      { data: null, error: { message: "dup", code: "23505" } },
+      { data: expired, error: null },
+      { data: null, error: null },
+      { data: payment({ id: "pay-3", expires_at: "2099-01-01T00:00:00.000Z" }), error: null }
+    );
+    await expect(insertSquarePayment(NEW_PAYMENT)).resolves.toMatchObject({
+      reused: true,
+      row: { id: "pay-3" }
+    });
+
+    use(
+      { data: null, error: { message: "dup", code: "23505" } },
+      { data: expired, error: null },
+      { data: null, error: null },
+      { data: null, error: null },
+      { data: fresh, error: null }
+    );
+    await expect(insertSquarePayment(NEW_PAYMENT)).resolves.toMatchObject({
+      reused: false,
+      row: { id: "pay-2" }
+    });
+
+    use(
+      { data: null, error: { message: "dup", code: "23505" } },
+      { data: expired, error: null },
+      { data: null, error: null },
+      { data: expired, error: null }
+    );
+    await expect(insertSquarePayment(NEW_PAYMENT)).rejects.toThrow(/could not be retired/);
+
+    use(
+      { data: null, error: { message: "dup", code: "23505" } },
+      { data: expired, error: null },
+      { data: { id: "pay-1" }, error: null },
+      { data: null, error: { message: "dup", code: "23505" } },
+      { data: expired, error: null }
+    );
+    await expect(insertSquarePayment(NEW_PAYMENT)).rejects.toThrow(/could not be retired/);
+
+    use(
+      { data: null, error: { message: "dup", code: "23505" } },
+      { data: expired, error: null },
+      { data: null, error: { message: "cancel" } }
+    );
+    await expect(insertSquarePayment(NEW_PAYMENT)).rejects.toThrow(/retireExpiredPendingSquarePayment/);
 
     use({ data: null, error: { message: "dup", code: "23505" } }, { data: null, error: null });
     await expect(insertSquarePayment(NEW_PAYMENT)).rejects.toThrow(/not readable/);

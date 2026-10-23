@@ -1503,6 +1503,19 @@ describe("submitPublicBooking", () => {
       "pay-1"
     );
 
+    // The checkout left PUBLIC_SLOT_CLAIM_KEY in flight. Fulfillment must
+    // still book. A confirmed duplicate is a real collision and refunds.
+    mockSlotClaim.mockResolvedValueOnce({ kind: "in_flight" });
+    expect((await submitPaidSquareBooking(TOKEN, VALID, "pay-1")).ok).toBe(true);
+    expect(mockBook).toHaveBeenCalled();
+    expect(mockSlotRelease).not.toHaveBeenCalled();
+
+    mockSlotClaim.mockResolvedValueOnce({ kind: "duplicate", eventId: "evt-other" });
+    expect(await submitPaidSquareBooking(TOKEN, VALID, "pay-1")).toEqual({
+      ok: false,
+      detail: "slot_taken"
+    });
+
     mockPage.mockResolvedValueOnce(null);
     expect(await submitPaidSquareBooking(TOKEN, VALID, "pay-1")).toEqual({
       ok: false,

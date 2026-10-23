@@ -122,9 +122,36 @@ export type NewSquarePayment = {
   expiresAt: Date;
 };
 
+function pendingCheckoutExpired(row: SquarePaymentRow, now = Date.now()): boolean {
+  return row.status === "pending" && Date.parse(row.expires_at) <= now;
+}
+
+/**
+ * Move an expired pending row off the open-slot unique index. A fulfill
+ * in flight (or a row whose expiry changed) is left alone. True only when
+ * this update changed the row.
+ */
+async function retireExpiredPendingSquarePayment(
+  id: string,
+  expiresAt: string,
+  client: SupabaseClient
+): Promise<boolean> {
+  const { data, error } = await client
+    .from("square_booking_payments")
+    .update({ status: "canceled", updated_at: new Date().toISOString() })
+    .eq("id", id)
+    .eq("status", "pending")
+    .eq("expires_at", expiresAt)
+    .select("id")
+    .maybeSingle();
+  if (error) throw new Error(`retireExpiredPendingSquarePayment: ${error.message}`);
+  return data != null;
+}
+
 export async function insertSquarePayment(
   input: NewSquarePayment,
-  client?: SupabaseClient
+  client?: SupabaseClient,
+  attempt = 0
 ): Promise<{ row: SquarePaymentRow; reused: boolean }> {
   const db = client ?? (await createSupabaseServiceClient());
   const email = input.attendeeEmail.trim().toLowerCase();
@@ -153,6 +180,20 @@ export async function insertSquarePayment(
   }
   const existing = await findOpenSquarePayment(input.businessId, email, input.startAt, db);
   if (!existing) throw new Error("insertSquarePayment: open checkout row was not readable");
+  if (pendingCheckoutExpired(existing)) {
+    // One retry. A second expired collision means the row would not leave
+    // the unique index, so a fresh checkout cannot start.
+    if (attempt >= 1) {
+      throw new Error("insertSquarePayment: expired checkout could not be retired");
+    }
+    const retired = await retireExpiredPendingSquarePayment(existing.id, existing.expires_at, db);
+    if (!retired) {
+      const again = await findOpenSquarePayment(input.businessId, email, input.startAt, db);
+      if (again && !pendingCheckoutExpired(again)) return { row: again, reused: true };
+      if (again) throw new Error("insertSquarePayment: expired checkout could not be retired");
+    }
+    return insertSquarePayment(input, db, attempt + 1);
+  }
   return { row: existing, reused: true };
 }
 

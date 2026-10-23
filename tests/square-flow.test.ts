@@ -73,6 +73,7 @@ const BIZ = "11111111-1111-4111-8111-111111111111";
 
 const conn = {
   business_id: BIZ,
+  merchant_id: "M1",
   accessToken: "at",
   refreshToken: "rt",
   locationId: "LOC",
@@ -131,6 +132,7 @@ beforeEach(() => {
   vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://app.example.com");
   vi.mocked(getActiveSquareConnection).mockResolvedValue(conn as never);
   vi.mocked(getSquareConnection).mockResolvedValue(conn as never);
+  vi.mocked(listSquareConnectionsByMerchant).mockResolvedValue([]);
   vi.mocked(listOpenSquarePaymentLinks).mockResolvedValue([]);
   vi.mocked(cancelOpenSquarePayments).mockResolvedValue(undefined);
   vi.mocked(setSquarePaymentStatus).mockResolvedValue(undefined);
@@ -198,8 +200,8 @@ describe("square checkout", () => {
     expect(createSquarePaymentLink).not.toHaveBeenCalled();
 
     vi.mocked(insertSquarePayment).mockResolvedValueOnce({
-      row: row({ checkout_url: "https://pay.example/old", expires_at: "2000-01-01T00:00:00.000Z" }) as never,
-      reused: true
+      row: row({ checkout_url: null, expires_at: "2099-01-01T00:00:00.000Z" }) as never,
+      reused: false
     });
     await expect(beginSquareBookingCheckout(input)).resolves.toEqual({
       ok: true,
@@ -214,6 +216,20 @@ describe("square checkout", () => {
       })
     );
     expect(saveSquareCheckoutLink).toHaveBeenCalled();
+
+    vi.mocked(insertSquarePayment).mockResolvedValueOnce({
+      row: row({
+        checkout_url: "https://pay.example/stale",
+        expires_at: "2000-01-01T00:00:00.000Z",
+        status: "pending"
+      }) as never,
+      reused: true
+    });
+    await expect(beginSquareBookingCheckout(input)).resolves.toEqual({
+      ok: false,
+      detail: "booking_failed"
+    });
+    expect(createSquarePaymentLink).toHaveBeenCalledTimes(1);
   });
 
   it("marks the row failed when the link cannot be created", async () => {
@@ -261,6 +277,28 @@ describe("square disconnect", () => {
     vi.mocked(getSquareConnection).mockResolvedValue({ ...conn, accessToken: "" } as never);
     await disconnectSquare(BIZ);
     expect(revokeSquareToken).not.toHaveBeenCalled();
+    expect(listSquareConnectionsByMerchant).not.toHaveBeenCalled();
+  });
+
+  it("does not revoke while another business still uses that Square merchant", async () => {
+    vi.mocked(listSquareConnectionsByMerchant).mockResolvedValue([
+      { business_id: BIZ },
+      { business_id: "22222222-2222-4222-8222-222222222222" }
+    ] as never);
+    await disconnectSquare(BIZ);
+    expect(revokeSquareToken).not.toHaveBeenCalled();
+    expect(cancelOpenSquarePayments).toHaveBeenCalledWith(BIZ);
+    expect(deleteSquareConnection).toHaveBeenCalledWith(BIZ);
+    expect(markSquareNeedsReauth).not.toHaveBeenCalled();
+
+    vi.mocked(listSquareConnectionsByMerchant).mockRejectedValueOnce(new Error("list"));
+    await disconnectSquare(BIZ);
+    expect(revokeSquareToken).not.toHaveBeenCalled();
+
+    vi.mocked(listSquareConnectionsByMerchant).mockRejectedValueOnce("list");
+    await disconnectSquare(BIZ);
+    expect(revokeSquareToken).not.toHaveBeenCalled();
+    expect(logger.warn).toHaveBeenCalled();
   });
 
   it("marks every business on a revoked merchant, even if a cancel throws", async () => {

@@ -1194,13 +1194,19 @@ async function submitResolvedBooking(
   // booking the unconfirmed claim simply lapses with its lease while
   // provider free/busy takes over withdrawing the slot. Fail-open on a
   // ledger hiccup, matching the booking core's own claim contract.
+  //
+  // A Square checkout keeps that claim so a second visitor cannot take the
+  // slot during payment. Fulfillment is the same claim still in flight:
+  // treating it as slot_taken refunds a charge that should have booked.
+  // A confirmed duplicate is a different visitor's finished booking.
   const slotClaim = await claimBookingDedupe(
     context.businessId,
     PUBLIC_SLOT_CLAIM_KEY,
     start.toISOString()
   );
   if (slotClaim && slotClaim.kind !== "claimed") {
-    return { ok: false, detail: "slot_taken" };
+    const ownCheckoutClaim = opts.paymentCollected && slotClaim.kind === "in_flight";
+    if (!ownCheckoutClaim) return { ok: false, detail: "slot_taken" };
   }
   const releaseSlotClaim = async () => {
     if (slotClaim?.kind === "claimed") await releaseBookingDedupe(slotClaim.id);

@@ -84,6 +84,17 @@ export async function beginSquareBookingCheckout(
   if (inserted.row.checkout_url && Date.parse(inserted.row.expires_at) > Date.now()) {
     return { ok: true, checkoutUrl: inserted.row.checkout_url };
   }
+  // An expired pending row must not be sent back to Square under its old
+  // idempotency key: Square would return the stale link and the slot
+  // would stay occupied. insertSquarePayment retires that row first.
+  // Reaching here means the row is still the expired one.
+  if (Date.parse(inserted.row.expires_at) <= Date.now()) {
+    logger.warn("square checkout: expired pending checkout still holds the slot", {
+      businessId: input.businessId,
+      paymentId: inserted.row.id
+    });
+    return { ok: false, detail: "booking_failed" };
+  }
 
   try {
     const customerId = await upsertSquareCustomer(conn, {
