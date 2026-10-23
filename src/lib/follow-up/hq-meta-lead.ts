@@ -107,7 +107,10 @@ export function patchHqMetaLeadDefinition(definition: AiFlowDefinition): {
 } {
   const stripped = strip(structuredClone(definition.steps));
   const steps = stripped.steps;
-  let changed = stripped.removed || ensureLeadFirstName(steps);
+  // Always add the first name. `||` would skip that call when the wait or
+  // the booking text is removed, which is the live HQ flow on the first apply.
+  const firstNameAdded = ensureLeadFirstName(steps);
+  let changed = stripped.removed || firstNameAdded;
 
   const cadenceAt = steps.findIndex((step) => step.id === "s_cadence");
   const goalAt = steps.findIndex((step) => step.type === "goal" && step.id === "s_goal_booked");

@@ -414,6 +414,13 @@ describe("patchHqMetaLeadDefinition", () => {
           ]
         },
         warm(),
+        { id: "s_wait_reply", type: "wait_for_reply", phoneVar: "lead_phone" },
+        {
+          id: "s_followup_book",
+          type: "send_sms",
+          to: "{{vars.lead_phone}}",
+          body: "Book a discovery call. Reply STOP to opt out."
+        },
         {
           id: "s_gate",
           type: "branch",
@@ -445,6 +452,8 @@ describe("patchHqMetaLeadDefinition", () => {
     );
     const patched = patchHqMetaLeadDefinition(def);
     expect(patched.changed).toBe(true);
+    expect(JSON.stringify(patched.definition)).not.toContain("s_wait_reply");
+    expect(JSON.stringify(patched.definition)).not.toContain("s_followup_book");
     const notes = patched.definition.steps.find((step) => step.id === "s_notes");
     expect(notes && notes.type === "extract_text" && notes.fields.map((field) => field.name)).toEqual([
       "lead_notes"
@@ -471,6 +480,27 @@ describe("patchHqMetaLeadDefinition", () => {
     expect(phone && phone.type === "extract_text" && phone.fields[1]?.description).toContain("first name");
     expect(() => parseAiFlowDefinition(patched.definition)).not.toThrow();
     expect(patchHqMetaLeadDefinition(patched.definition).changed).toBe(false);
+
+    const onlyName = leadFlow(
+      [
+        {
+          id: "s_who",
+          type: "extract_text",
+          fields: [
+            { name: "lead_name", description: "name" },
+            { name: "lead_phone", description: "phone" },
+            { name: "lead_email", description: "email" }
+          ]
+        },
+        warm()
+      ],
+      { stopOnResponse: true }
+    );
+    const added = patchHqMetaLeadDefinition(onlyName);
+    const whoOnly = added.definition.steps.find((step) => step.id === "s_who");
+    expect(whoOnly && whoOnly.type === "extract_text" && whoOnly.fields.at(-1)?.name).toBe(
+      "lead_first_name"
+    );
   });
 
   it("replaces a step that reused the cadence id", () => {
