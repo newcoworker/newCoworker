@@ -85,3 +85,9 @@ The only root path was `mammoth@1.13.0` (`argparse: ~1.0.3`) to
 `js-yaml` was already on 2.0.1. Do not raise the override to argparse
 3 (it dropped the camelCase CLI aliases `bin/mammoth` still calls),
 and do not pin `sprintf-js` itself. Do not allowlist it.
+
+**Cleared 2026-10-23:** `body-parser` 2.4.0 is the first 2.x release outside
+`GHSA-27r3-jxmh-p828` (a compressed body plus trailing bytes crashes the
+process, affected `>=2.0.0 <2.4.0`). `vps/data-api` and `vps/aiflow-render`
+had 2.3.0 through express. `npm update body-parser` reaches 2.4.0 with no
+override (express already allows it). Do not allowlist it.
