@@ -29,6 +29,21 @@ vi.mock("@/lib/voice-tools/connections", () => ({ resolveCalendarConnection: vi.
 vi.mock("@/lib/db/employees", () => ({ listTeamMembers: vi.fn() }));
 vi.mock("@/lib/db/implicit-contact-owner", () => ({ resolveImplicitContactOwner: vi.fn() }));
 vi.mock("@/lib/logger", () => ({ logger: { warn: vi.fn(), error: vi.fn(), info: vi.fn() } }));
+vi.mock("@/lib/booking-page/upcoming-guests", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/booking-page/upcoming-guests")>(
+    "@/lib/booking-page/upcoming-guests"
+  );
+  return {
+    ...actual,
+    resolveUpcomingBookingGuests: vi.fn(async (_businessId: string, rows: readonly unknown[]) =>
+      (rows as Array<Record<string, unknown>>).map((row) => ({
+        ...row,
+        guest_label: "Guest",
+        contact_href: null
+      }))
+    )
+  };
+});
 
 import { GET, PATCH } from "@/app/api/dashboard/booking-page/route";
 import { getAuthUser, requireBusinessRole } from "@/lib/auth";
@@ -45,6 +60,7 @@ import { resolveCalendarConnection } from "@/lib/voice-tools/connections";
 import { listTeamMembers } from "@/lib/db/employees";
 import { resolveImplicitContactOwner } from "@/lib/db/implicit-contact-owner";
 import { logger } from "@/lib/logger";
+import { resolveUpcomingBookingGuests } from "@/lib/booking-page/upcoming-guests";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
 const BASE = "http://localhost/api/dashboard/booking-page";
@@ -61,6 +77,7 @@ const mockProbe = vi.mocked(probeCalendarAvailability);
 const mockConn = vi.mocked(resolveCalendarConnection);
 const mockRoster = vi.mocked(listTeamMembers);
 const mockWarn = vi.mocked(logger.warn);
+const mockGuests = vi.mocked(resolveUpcomingBookingGuests);
 
 const page = { id: "page-1", business_id: BIZ, token: "tok", enabled: true } as never;
 
@@ -78,6 +95,13 @@ beforeEach(() => {
   mockEnsureMeeting.mockResolvedValue({ meetingType: null, pageQuestionsCleared: false });
   mockUpcoming.mockResolvedValue({ rows: [], nextCursor: null });
   mockRecent.mockResolvedValue({ rows: [], nextCursor: null });
+  mockGuests.mockImplementation(async (_businessId, rows) =>
+    rows.map((row) => ({
+      ...row,
+      guest_label: "Guest",
+      contact_href: null
+    }))
+  );
   mockProbe.mockResolvedValue("ok" as never);
   mockConn.mockResolvedValue(null as never);
   mockRoster.mockResolvedValue([]);
@@ -92,6 +116,8 @@ describe("GET /api/dashboard/booking-page", () => {
         {
           id: "recent-1",
           attendee_key: "phone:+14805550123",
+          attendee_name: null,
+          attendee_email: null,
           start_at: "2026-10-21T15:00:00.000Z",
           event_id: "evt-1",
           zoom_meeting_id: "99",
@@ -188,6 +214,137 @@ describe("GET /api/dashboard/booking-page", () => {
     expect(mockWarn).toHaveBeenCalledWith(
       "booking-page: default meeting provision failed",
       expect.objectContaining({ error: "timeout" })
+    );
+  });
+
+  it("labels upcoming rows on the first page and on a cursor page", async () => {
+    const row = {
+      id: "book-1",
+      attendee_key: "phone:+17196960714",
+      attendee_name: "Pat",
+      attendee_email: null,
+      start_at: "2026-12-01T15:00:00.000Z",
+      event_id: "evt-1",
+      zoom_meeting_id: null,
+      meet_join_url: null,
+      attendance_status: null
+    };
+    const recent = {
+      id: "recent-1",
+      attendee_key: "phone:+17190000099",
+      attendee_name: "Rae",
+      attendee_email: null,
+      start_at: "2026-10-21T15:00:00.000Z",
+      event_id: "evt-r",
+      zoom_meeting_id: null,
+      meet_join_url: null,
+      attendance_status: "attended" as const
+    };
+    mockUpcoming.mockResolvedValue({ rows: [row], nextCursor: "2026-12-01T15:00:00.000Z|book-1" });
+    mockRecent.mockResolvedValue({ rows: [recent], nextCursor: null });
+    mockGuests.mockImplementation(async (_businessId, rows) =>
+      rows.map((entry) => ({
+        ...entry,
+        guest_label: entry.attendee_name === "Rae" ? "Rae" : "Ada Lovelace",
+        contact_href:
+          entry.attendee_name === "Rae"
+            ? "/dashboard/customers/%2B17190000099"
+            : "/dashboard/customers/%2B17196960714"
+      }))
+    );
+
+    const first = await get();
+    expect(mockGuests).toHaveBeenCalledWith(BIZ, [row]);
+    expect(mockGuests).toHaveBeenCalledWith(BIZ, [recent]);
+    expect(await first.json()).toMatchObject({
+      data: {
+        upcoming: [
+          { guest_label: "Ada Lovelace", contact_href: "/dashboard/customers/%2B17196960714" }
+        ],
+        recent: [{ guest_label: "Rae", contact_href: "/dashboard/customers/%2B17190000099" }],
+        nextCursor: "2026-12-01T15:00:00.000Z|book-1"
+      }
+    });
+
+    mockGuests.mockClear();
+    mockUpcoming.mockResolvedValue({ rows: [row], nextCursor: null });
+    mockGuests.mockResolvedValue([
+      { ...row, guest_label: "Ada Lovelace", contact_href: "/dashboard/customers/%2B17196960714" }
+    ] as never);
+    const more = await GET(new Request(`${BASE}?businessId=${BIZ}&cursor=abc`));
+    expect(mockGuests).toHaveBeenCalledWith(BIZ, [row]);
+    expect(await more.json()).toMatchObject({
+      data: {
+        upcoming: [
+          { guest_label: "Ada Lovelace", contact_href: "/dashboard/customers/%2B17196960714" }
+        ],
+        nextCursor: null
+      }
+    });
+  });
+
+  it("still serves bookings when the contact lookup fails", async () => {
+    const row = {
+      id: "book-1",
+      attendee_key: "phone:+17196960714",
+      attendee_name: "Pat",
+      attendee_email: "pat@example.com",
+      start_at: "2026-12-01T15:00:00.000Z",
+      event_id: "evt-1",
+      zoom_meeting_id: null,
+      meet_join_url: null,
+      attendance_status: null
+    };
+    const recent = {
+      id: "recent-1",
+      attendee_key: "email:rae@example.com",
+      attendee_name: null,
+      attendee_email: "rae@example.com",
+      start_at: "2026-10-21T15:00:00.000Z",
+      event_id: "evt-r",
+      zoom_meeting_id: null,
+      meet_join_url: null,
+      attendance_status: "no_show" as const
+    };
+    mockUpcoming.mockResolvedValue({ rows: [row], nextCursor: "cur" });
+    mockRecent.mockResolvedValue({ rows: [recent], nextCursor: null });
+    mockGuests.mockRejectedValue(new Error("contacts down"));
+
+    const first = await get();
+    expect(first.status).toBe(200);
+    expect(await first.json()).toMatchObject({
+      data: {
+        page: { id: "page-1" },
+        upcoming: [{ guest_label: "Pat", contact_href: null }],
+        recent: [
+          {
+            guest_label: "rae@example.com",
+            contact_href: null,
+            attendance_status: "no_show"
+          }
+        ],
+        nextCursor: "cur"
+      }
+    });
+    expect(mockWarn).toHaveBeenCalledWith(
+      "booking-page: guest labels failed",
+      expect.objectContaining({ businessId: BIZ, error: "contacts down" })
+    );
+
+    mockWarn.mockClear();
+    mockGuests.mockRejectedValue("timeout");
+    mockUpcoming.mockResolvedValue({ rows: [row], nextCursor: null });
+    const more = await GET(new Request(`${BASE}?businessId=${BIZ}&cursor=abc`));
+    expect(more.status).toBe(200);
+    expect(await more.json()).toMatchObject({
+      data: {
+        upcoming: [{ guest_label: "Pat", contact_href: null }],
+        nextCursor: null
+      }
+    });
+    expect(mockWarn).toHaveBeenCalledWith(
+      "booking-page: guest labels failed",
+      expect.objectContaining({ businessId: BIZ, error: "timeout" })
     );
   });
 

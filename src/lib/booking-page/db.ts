@@ -415,6 +415,10 @@ export async function rotateBookingPageToken(
 type UpcomingBookingRow = {
   /** `phone:+1480...` or `email:x@y`, the ledger's attendee identity. */
   attendee_key: string;
+  /** Name captured on the booking, when the writer stored one. */
+  attendee_name: string | null;
+  /** Email captured on the booking. The key is phone-first, so this is separate. */
+  attendee_email: string | null;
   start_at: string;
   event_id: string | null;
   zoom_meeting_id: string | null;
@@ -427,7 +431,7 @@ type UpcomingBookingRow = {
 const RECENT_BOOKING_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 
 const BOOKING_LIST_COLUMNS =
-  "id,attendee_key,start_at,event_id,zoom_meeting_id,meet_join_url,attendance_status";
+  "id,attendee_key,attendee_name,attendee_email,start_at,event_id,zoom_meeting_id,meet_join_url,attendance_status";
 
 /**
  * Upcoming bookings from the dedupe ledger (soonest first), the Bookings
