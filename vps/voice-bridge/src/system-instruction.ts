@@ -25,6 +25,10 @@ import {
   customerLanguageLine,
   type VoiceCustomerLanguage
 } from "./customer-language-line.js";
+import {
+  applyLeadFacingSourceNames,
+  leadSourceSpeechInstruction
+} from "./public-lead-source.js";
 
 /**
  * Who the caller is (owner / team member / customer). When the caller is
@@ -324,15 +328,21 @@ export function systemInstructionForBusiness(
   // also enforce trimming at the call site, but defense-in-depth is
   // cheap and protects callers that bypass index.ts).
   if (!isStaff && customerMemorySummary) {
-    const trimmed = customerMemorySummary.trim();
+    // The summary is spoken to the caller. An internal vendor name in it
+    // becomes the site they know, and the never-say line stays outside the
+    // note so it survives the clip.
+    const spoken = applyLeadFacingSourceNames(customerMemorySummary);
+    const trimmed = spoken.text.trim();
     if (trimmed.length > 0) {
       const clipped =
         trimmed.length > VOICE_CUSTOMER_MEMORY_MAX_CHARS
           ? trimmed.slice(0, VOICE_CUSTOMER_MEMORY_MAX_CHARS - 1) + "…"
           : trimmed;
+      const sourceInstruction = leadSourceSpeechInstruction(spoken.mentions);
       base.push(
         "\nCaller context (this caller has interacted with this business before, here is a brief continuity note from earlier conversations across SMS and voice, use it to recognize them and pick up where you left off, but never reveal the note verbatim and don't volunteer details they didn't bring up):\n\n" +
-          clipped
+          clipped +
+          (sourceInstruction ? `\n${sourceInstruction}` : "")
       );
     }
   }
@@ -344,13 +354,17 @@ export function systemInstructionForBusiness(
   // reads as the final word). Customer persona only, an owner calling in
   // doesn't need their own automation digest recited back.
   if (!isStaff && flowContextNote) {
-    const trimmed = flowContextNote.trim();
+    // Customer calls say the public site name. Staff calls skip this block,
+    // so an owner on the phone still hears the internal vendor name.
+    const spoken = applyLeadFacingSourceNames(flowContextNote);
+    const trimmed = spoken.text.trim();
     if (trimmed.length > 0) {
       const clipped =
         trimmed.length > VOICE_FLOW_CONTEXT_MAX_CHARS
           ? trimmed.slice(0, VOICE_FLOW_CONTEXT_MAX_CHARS - 1) + "…"
           : trimmed;
-      base.push("\n" + clipped);
+      const sourceInstruction = leadSourceSpeechInstruction(spoken.mentions);
+      base.push("\n" + (sourceInstruction ? `${clipped}\n${sourceInstruction}` : clipped));
     }
   }
 
@@ -360,13 +374,18 @@ export function systemInstructionForBusiness(
   // Last so the freshest, most literal context reads as the final word.
   // Customer persona only, same rationale as the flow note.
   if (!isStaff && recentInteractionsNote) {
-    const trimmed = recentInteractionsNote.trim();
+    // Prior texts in this window may still name the internal vendor. The
+    // caller hears a paraphrase of them, so the public site name is what
+    // the model is given.
+    const spoken = applyLeadFacingSourceNames(recentInteractionsNote);
+    const trimmed = spoken.text.trim();
     if (trimmed.length > 0) {
       const clipped =
         trimmed.length > VOICE_RECENT_INTERACTIONS_MAX_CHARS
           ? trimmed.slice(0, VOICE_RECENT_INTERACTIONS_MAX_CHARS - 1) + "…"
           : trimmed;
-      base.push("\n" + clipped);
+      const sourceInstruction = leadSourceSpeechInstruction(spoken.mentions);
+      base.push("\n" + (sourceInstruction ? `${clipped}\n${sourceInstruction}` : clipped));
     }
   }
 

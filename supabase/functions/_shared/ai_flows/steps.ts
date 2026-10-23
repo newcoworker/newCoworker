@@ -23,6 +23,7 @@ import { goalReachedVar } from "./goal_events.ts";
 import { withUntextableSmsNote } from "./untextable_sms.ts";
 import { emailContactKey } from "../contact_key.ts";
 import { clipNoAnswerSummaryNote } from "../voice_outbound.ts";
+import { applyLeadFacingSourceNames } from "../leads/public_lead_source.ts";
 import {
   WARM_CALL_DEFAULT_RESPONSE_MINUTES,
   WARM_CALL_DEFAULT_SAVE_AS,
@@ -964,6 +965,60 @@ function normalizeFlowRecipients(templates: string[] | undefined, scope: StepSco
 }
 
 /**
+ * A var that holds the lead's own email address, not an owner or teammate
+ * address. `email` alone is the lead on older flows. Owner, agent, team, and
+ * staff keys stay internal even when the word email is in the name.
+ */
+function isLeadEmailKey(key: string): boolean {
+  const normalized = key.toLowerCase();
+  if (normalized === "email") return true;
+  if (!normalized.includes("email")) return false;
+  if (
+    normalized.includes("owner") ||
+    normalized.includes("agent") ||
+    normalized.includes("team") ||
+    normalized.includes("staff")
+  ) {
+    return false;
+  }
+  return (
+    normalized.includes("lead") ||
+    normalized.includes("contact") ||
+    normalized.includes("customer")
+  );
+}
+
+/**
+ * True when this rendered recipient is an address the run already knows as
+ * the lead's. Owner QT mail and a literal office address do not match, so
+ * those bodies keep the internal vendor name.
+ */
+function emailGoesToLead(to: string, scope: StepScope): boolean {
+  const target = to.trim().toLowerCase();
+  if (!target.includes("@")) return false;
+  const vars = scope.vars ?? {};
+  for (const [key, value] of Object.entries(vars)) {
+    if (typeof value !== "string") continue;
+    if (!isLeadEmailKey(key)) continue;
+    if (value.trim().toLowerCase() === target) return true;
+  }
+  const trigger = scope.trigger;
+  if (trigger) {
+    for (const key of ["contact_email", "from"] as const) {
+      const value = trigger[key];
+      if (typeof value !== "string") continue;
+      if (value.trim().toLowerCase() === target) return true;
+    }
+  }
+  return false;
+}
+
+/** Lead-facing prose: internal vendor names become the public site name. */
+function leadFacingCopy(text: string): string {
+  return applyLeadFacingSourceNames(text).text;
+}
+
+/**
  * Plan the one side effect for a step. Pure: never performs IO, only decides
  * WHAT the worker should do and validates that the inputs the step needs are
  * present in scope. Returns `{ ok: false }` for a recoverable "missing input"
@@ -1205,6 +1260,12 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
       // "Hi !" greeting in the customer-facing text (bug-hunt round 4).
       const body = renderTemplate(step.body, scope, { collapseEmpty: true }).trim();
       if (!body) return { ok: false, error: "send_sms: body is empty after templating" };
+      // Plain `to` and a group reply both reach the lead. Named teammates
+      // returned above with the raw body, which is the owner alert.
+      const leadBody = leadFacingCopy(body);
+      const leadQuiet = quiet
+        ? { ...quiet, emailSubject: leadFacingCopy(quiet.emailSubject) }
+        : undefined;
       // Group reply: recipients come from the inbound thread roster, not `to`.
       // Everyone in trigger.participants except our own business number
       // (trigger.to), de-duped, preserving order.
@@ -1234,8 +1295,8 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
             kind: "send_sms",
             to: recipients[0],
             recipients,
-            body,
-            ...(quiet ? { quiet } : {}),
+            body: leadBody,
+            ...(leadQuiet ? { quiet: leadQuiet } : {}),
             ...(mediaUrl ? { mediaUrl } : {}),
             ...shot
           }
@@ -1280,15 +1341,17 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
         action: {
           kind: "send_sms",
           to,
-          body,
-          ...(quiet ? { quiet } : {}),
+          body: leadBody,
+          ...(leadQuiet ? { quiet: leadQuiet } : {}),
           ...(mediaUrl ? { mediaUrl } : {}),
           ...shot
         }
       };
     }
     case "reply_to_comment": {
-      const replyBody = renderTemplate(step.body, scope, { collapseEmpty: true }).trim();
+      const replyBody = leadFacingCopy(
+        renderTemplate(step.body, scope, { collapseEmpty: true }).trim()
+      );
       if (!replyBody) {
         return { ok: false, error: "reply_to_comment: body is empty after templating" };
       }
@@ -1378,7 +1441,9 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
           action: { kind: "send_whatsapp", to: "", body: step.body, toRef: step.toRef }
         };
       }
-      const waBody = renderTemplate(step.body, scope, { collapseEmpty: true }).trim();
+      const waBody = leadFacingCopy(
+        renderTemplate(step.body, scope, { collapseEmpty: true }).trim()
+      );
       if (!waBody) {
         return { ok: false, error: "send_whatsapp: body is empty after templating" };
       }
@@ -1446,10 +1511,12 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
       // is substituted by the worker AFTER the link is minted), then render
       // everything else normally.
       const shielded = (step.messageTemplate ?? "").replace(SHARE_URL_RE, SHARE_URL_SENTINEL);
-      const message = renderTemplate(shielded, scope, { collapseEmpty: true })
-        .split(SHARE_URL_SENTINEL)
-        .join(SHARE_URL_TOKEN)
-        .trim();
+      const message = leadFacingCopy(
+        renderTemplate(shielded, scope, { collapseEmpty: true })
+          .split(SHARE_URL_SENTINEL)
+          .join(SHARE_URL_TOKEN)
+          .trim()
+      );
       const toRaw = renderTemplate(step.to, scope).trim();
       // Same lead-data-gap semantics as send_sms: a TEMPLATED recipient that
       // resolved to nothing usable plans a SKIP; a literal bad recipient is a
@@ -1546,8 +1613,14 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
     }
     case "send_email": {
       const to = renderTemplate(step.to, scope).trim();
-      const subject = renderTemplate(step.subject, scope).trim();
-      const body = renderTemplate(step.body, scope).trim();
+      let subject = renderTemplate(step.subject, scope).trim();
+      let body = renderTemplate(step.body, scope).trim();
+      // Only mail whose recipient is the lead. A QT email to the owner keeps
+      // the internal source name in the body.
+      if (emailGoesToLead(to, scope)) {
+        subject = leadFacingCopy(subject);
+        body = leadFacingCopy(body);
+      }
       // Same lead-data-gap semantics as send_sms / send_whatsapp /
       // share_document: a TEMPLATED recipient that resolved to nothing usable
       // plans a SKIP, a literal one is a hard config failure. This step was the
@@ -2070,7 +2143,9 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
       // the verdict), which is the safe direction. Speaking a half-rendered
       // sentence at a stranger's voicemail is not.
       const voicemailScript = step.voicemailTemplate
-        ? renderTemplate(step.voicemailTemplate, scope, { collapseEmpty: true }).trim()
+        ? leadFacingCopy(
+            renderTemplate(step.voicemailTemplate, scope, { collapseEmpty: true }).trim()
+          )
         : "";
       // An all-empty render is dropped, same as the voicemail script: a note
       // that templated away to nothing must not change the owner's summary.

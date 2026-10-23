@@ -277,6 +277,7 @@ import {
 } from "../_shared/ai_flows/follow_up_reply.ts";
 import { applyLifecycleStage } from "../_shared/pipelines/lifecycle.ts";
 import { leadSourceLabel } from "../_shared/leads/source_label.ts";
+import { applyLeadFacingSourceNames } from "../_shared/leads/public_lead_source.ts";
 import {
   duplicateLeadRunExists,
   flowDedupesLeadRuns,
@@ -6749,6 +6750,9 @@ async function sendWhatsAppStep(
   const internalAgentSend =
     declaredAgentSend ||
     (await activeRosterMemberByPhone(supabase, run.business_id, toE164)) != null;
+  // Contact-ref bodies are rendered in this function, after the planner.
+  // Teammate WhatsApp keeps the internal vendor name.
+  if (!internalAgentSend) bodyText = applyLeadFacingSourceNames(bodyText).text;
   let redirectedToOwner = false;
   if (internalAgentSend) {
     const filtered = await filterFlowAlertPhones(supabase, run.business_id, [toE164]);
@@ -7230,6 +7234,14 @@ async function sendSmsStep(
   // skipped as unreachable, same honesty rule as notify_owner. Lead-facing
   // bodies are never annotated: the note is about the lead, for the team.
   if (internalAgentSend) bodyText = withUntextableSmsNote(bodyText, scope.vars);
+  // Lead texts and the after-hours email of the same text. A teammate text
+  // keeps the internal vendor name. Idempotent with the planner rewrite.
+  if (!internalAgentSend) {
+    bodyText = applyLeadFacingSourceNames(bodyText).text;
+    if (action.quiet) {
+      action.quiet.emailSubject = applyLeadFacingSourceNames(action.quiet.emailSubject).text;
+    }
+  }
   // Lead-contact quiet hours: inside the configured overnight window the lead
   // is never texted. With an extracted lead email we email the same message
   // right away (email is not time-gated) AND still defer the run so the text

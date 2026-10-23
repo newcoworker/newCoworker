@@ -3115,3 +3115,233 @@ describe("reply_to_comment: owner-facing copy names the right network", () => {
     }
   });
 });
+
+describe("planStep: public lead source name on lead-facing copy", () => {
+  const spoken = "We're following up on your inquiry through ReferralExchange.";
+
+  it("rewrites a lead SMS, including spaced and dashed vendor names", () => {
+    const step = {
+      id: "sms",
+      type: "send_sms",
+      to: "+16025550100",
+      body: spoken
+    } as FlowStep;
+    const plan = planStep(step, {});
+    expect(plan.ok && plan.action.kind === "send_sms" && plan.action.body).toBe(
+      "We're following up on your inquiry through RealEstateAgents.com."
+    );
+    for (const variant of ["Referral Exchange", "referralexchange", "referral-exchange"]) {
+      const variantPlan = planStep({ ...step, body: `inquiry through ${variant}` } as FlowStep, {});
+      expect(variantPlan.ok && variantPlan.action.kind === "send_sms" && variantPlan.action.body).toBe(
+        "inquiry through RealEstateAgents.com"
+      );
+    }
+  });
+
+  it("rewrites the after-hours email subject of that same lead text", () => {
+    const step = {
+      id: "sms",
+      type: "send_sms",
+      to: "+16025550100",
+      body: spoken,
+      quietHours: {
+        timezone: "America/Phoenix",
+        noSendAfter: "22:00",
+        resumeAt: "08:30",
+        emailSubject: "Your ReferralExchange inquiry"
+      }
+    } as FlowStep;
+    const plan = planStep(step, {});
+    expect(plan.ok && plan.action.kind === "send_sms" && plan.action.quiet?.emailSubject).toBe(
+      "Your RealEstateAgents.com inquiry"
+    );
+  });
+
+  it("leaves the internal name on a teammate text", () => {
+    const step = {
+      id: "sms",
+      type: "send_sms",
+      toAgentName: "Amy",
+      body: "New ReferralExchange lead."
+    } as FlowStep;
+    const plan = planStep(step, {});
+    expect(plan.ok && plan.action.kind === "send_sms" && plan.action.body).toBe(
+      "New ReferralExchange lead."
+    );
+  });
+
+  it("rewrites a lead email and leaves an owner email alone", () => {
+    const lead = planStep(
+      {
+        id: "e",
+        type: "send_email",
+        to: "{{vars.lead_email}}",
+        subject: "Your ReferralExchange inquiry",
+        body: spoken
+      } as FlowStep,
+      { vars: { lead_email: "Pat@Example.com", name: "Pat" } }
+    );
+    expect(lead.ok && lead.action.kind === "send_email" && lead.action.subject).toBe(
+      "Your RealEstateAgents.com inquiry"
+    );
+    expect(lead.ok && lead.action.kind === "send_email" && lead.action.body).toContain(
+      "RealEstateAgents.com"
+    );
+    expect(lead.ok && lead.action.kind === "send_email" && lead.action.body).not.toContain(
+      "ReferralExchange"
+    );
+
+    const owner = planStep(
+      {
+        id: "e",
+        type: "send_email",
+        to: "amy@example.com",
+        subject: "QT ReferralExchange",
+        body: "Lead source: ReferralExchange"
+      } as FlowStep,
+      {
+        vars: {
+          name: "Pat",
+          owner_email: "amy@example.com",
+          agent_email: "amy@example.com",
+          team_email: "amy@example.com",
+          staff_email: "amy@example.com",
+          qt_email: "amy@example.com",
+          lead_email: "pat@example.com"
+        }
+      }
+    );
+    expect(owner.ok && owner.action.kind === "send_email" && owner.action.body).toBe(
+      "Lead source: ReferralExchange"
+    );
+    expect(owner.ok && owner.action.kind === "send_email" && owner.action.subject).toBe(
+      "QT ReferralExchange"
+    );
+  });
+
+  it("treats email, contact_email, and customer_email vars as the lead", () => {
+    const body = spoken;
+    const byVar = (vars: StepScope["vars"], to: string) =>
+      planStep(
+        { id: "e", type: "send_email", to, subject: "Hi", body } as FlowStep,
+        { vars }
+      );
+    const emailVar = byVar({ email: "lead@x.com" }, "lead@x.com");
+    expect(
+      emailVar.ok && emailVar.action.kind === "send_email" && emailVar.action.body
+    ).toContain("RealEstateAgents.com");
+    const customer = byVar({ customer_email: "lead@x.com" }, "lead@x.com");
+    expect(
+      customer.ok && customer.action.kind === "send_email" && customer.action.body
+    ).toContain("RealEstateAgents.com");
+    const fromTrigger = planStep(
+      { id: "e", type: "send_email", to: "lead@x.com", subject: "Hi", body } as FlowStep,
+      { trigger: { contact_email: "Lead@X.com" } }
+    );
+    expect(fromTrigger.ok && fromTrigger.action.kind === "send_email" && fromTrigger.action.body).toContain(
+      "RealEstateAgents.com"
+    );
+    const fromAddress = planStep(
+      { id: "e", type: "send_email", to: "lead@x.com", subject: "Hi", body } as FlowStep,
+      { trigger: { contact_email: 4, from: "lead@x.com" } }
+    );
+    expect(fromAddress.ok && fromAddress.action.kind === "send_email" && fromAddress.action.body).toContain(
+      "RealEstateAgents.com"
+    );
+  });
+
+  it("does not treat a non-address, a phone from, or an unmatched trigger as the lead", () => {
+    const body = spoken;
+    const untouched = (scope: StepScope, to: string) => {
+      const plan = planStep(
+        { id: "e", type: "send_email", to, subject: "Hi", body } as FlowStep,
+        scope
+      );
+      expect(plan.ok && plan.action.kind === "send_email" && plan.action.body).toBe(body);
+    };
+    untouched({}, "office");
+    untouched({}, "amy@example.com");
+    untouched({ vars: { lead_email: 4 } }, "amy@example.com");
+    untouched(
+      { trigger: { contact_email: "other@x.com", from: "+16025550100" } },
+      "amy@example.com"
+    );
+  });
+
+  it("rewrites a lead WhatsApp and a public comment, and leaves a teammate WhatsApp raw", () => {
+    const wa = planStep(
+      { id: "w", type: "send_whatsapp", to: "+16025550100", body: spoken } as FlowStep,
+      {}
+    );
+    expect(wa.ok && wa.action.kind === "send_whatsapp" && wa.action.body).toContain(
+      "RealEstateAgents.com"
+    );
+    const agent = planStep(
+      {
+        id: "w",
+        type: "send_whatsapp",
+        toAgentName: "Amy",
+        body: "ReferralExchange lead"
+      } as FlowStep,
+      {}
+    );
+    expect(agent.ok && agent.action.kind === "send_whatsapp" && agent.action.body).toBe(
+      "ReferralExchange lead"
+    );
+    const comment = planStep(
+      {
+        id: "r",
+        type: "reply_to_comment",
+        replyMode: "public",
+        body: spoken
+      } as FlowStep,
+      { trigger: { from: "instagram_comment", comment_id: "c-1" } }
+    );
+    expect(comment.ok && comment.action.kind === "reply_to_comment" && comment.action.body).toContain(
+      "RealEstateAgents.com"
+    );
+  });
+
+  it("rewrites the voicemail the lead hears and leaves the stored call briefing internal", () => {
+    const plan = planStep(
+      {
+        id: "call",
+        type: "place_ai_call",
+        toVar: "lead_phone",
+        personaTemplate: "Hi, inquiry through ReferralExchange.",
+        contextTemplate: "source: ReferralExchange",
+        voicemailTemplate: "Following up on your inquiry through Referral Exchange.",
+        notifyE164: "+16025550199"
+      } as FlowStep,
+      { vars: { lead_phone: "+16025550100" } }
+    );
+    expect(plan.ok && plan.action.kind === "place_ai_call" && plan.action.persona).toBe(
+      "Hi, inquiry through ReferralExchange."
+    );
+    expect(plan.ok && plan.action.kind === "place_ai_call" && plan.action.contextNote).toBe(
+      "source: ReferralExchange"
+    );
+    expect(plan.ok && plan.action.kind === "place_ai_call" && plan.action.voicemailScript).toBe(
+      "Following up on your inquiry through RealEstateAgents.com."
+    );
+  });
+
+  it("rewrites a document text the lead is sent", () => {
+    const plan = planStep(
+      {
+        id: "sd",
+        type: "share_document",
+        documentId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        to: "+16025550100",
+        messageTemplate: "Your ReferralExchange packet: {{ share_url }}"
+      } as FlowStep,
+      {}
+    );
+    expect(plan.ok && plan.action.kind === "share_document" && plan.action.message).toContain(
+      "Your RealEstateAgents.com packet:"
+    );
+    expect(plan.ok && plan.action.kind === "share_document" && plan.action.message).toContain(
+      "{{share_url}}"
+    );
+  });
+});

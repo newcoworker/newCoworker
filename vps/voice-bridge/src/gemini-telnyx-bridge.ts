@@ -17,6 +17,7 @@ import {
   intakeSystemInstruction,
   type CapturedLead
 } from "./intake.js";
+import { midCallLeadBrief } from "./public-lead-source.js";
 import {
   createTranscriptRecorder,
   extractTranscriptionFrame,
@@ -3077,9 +3078,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
             briefedNote = next;
             if (!delta) return;
             session.sendRealtimeInput({
-              text:
-                `[Coordinator, do NOT read this aloud] The office just received the client's details: ${delta} ` +
-                "Use them from now on and never ask for anything they cover. If the customer already gave you one of these, or you had to ask because we did not have them, briefly acknowledge that their information has now come through so they never repeat themselves. Then carry on naturally from wherever the conversation is."
+              text: midCallLeadBrief(delta)
             });
             console.log("gemini-bridge: mid-call brief delivered", {
               callControlId: opts.callControlId,

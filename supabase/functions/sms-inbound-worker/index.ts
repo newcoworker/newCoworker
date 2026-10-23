@@ -48,6 +48,10 @@ import {
   loadFlowRunContextDetailed
 } from "../_shared/ai_flows/run_context.ts";
 import { loadContactTimeline } from "../_shared/contact_context.ts";
+import {
+  applyLeadFacingSourceNames,
+  leadSourceSpeechInstruction
+} from "../_shared/leads/public_lead_source.ts";
 import { loadRecentSmsTranscript } from "../_shared/sms_transcript.ts";
 import { escalateToHuman } from "../_shared/needs_human.ts";
 import { sendCustomerReplyAlert } from "../_shared/customer_reply_alert.ts";
@@ -1904,8 +1908,12 @@ serve(async (req: Request) => {
       // so it is applied whenever a flow recently texted this contact and
       // no continuation exists. Continued threads skip it: Rowboat already
       // replays the real history there.
-      const lastFlowMessage =
+      const lastFlowRaw =
         flowDetail.recentMessages[flowDetail.recentMessages.length - 1] ?? "";
+      // The anchor quotes a text the lead already got. Rewrite the vendor
+      // name here too: a message sent before this mapping still says it.
+      const lastFlowSpoken = applyLeadFacingSourceNames(lastFlowRaw);
+      const lastFlowMessage = lastFlowSpoken.text;
       const freshThread = !thread?.rowboat_conversation_id?.trim();
       // A reaction we let through rides next to the user turn for the same
       // reason the flow anchor does: "❤️" on its own tells the model nothing
@@ -1948,6 +1956,17 @@ serve(async (req: Request) => {
       customerPreamble = [dateAndPhoneLines, salesMode, memoryPreamble, bookingStatus, agentFlowsBlock, contactTimeline, flowContext, mailboxLine]
         .filter((part): part is string => Boolean(part))
         .join("\n\n");
+      // The whole customer preamble is what the model uses to write back to
+      // the lead (flow vars, memory, timeline). Staff chat above keeps the
+      // internal vendor name. The never-say line is appended after the
+      // rewrite so the instruction itself is not rewritten.
+      const preambleSpoken = applyLeadFacingSourceNames(customerPreamble);
+      const sourceInstruction = leadSourceSpeechInstruction([
+        ...preambleSpoken.mentions,
+        ...lastFlowSpoken.mentions
+      ]);
+      customerPreamble =
+        preambleSpoken.text + (sourceInstruction ? `\n\n${sourceInstruction}` : "");
       // Decision-engine capture (PRD Ch. 6): ask the model to end its reply
       // with a machine-read reasoning trailer. splitReplyReasoning strips it
       // before caching/sending, so the customer never sees it. Customer path

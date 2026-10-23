@@ -306,6 +306,15 @@ describe("caller-memory block", () => {
     expect(clipped).toHaveLength(VOICE_CUSTOMER_MEMORY_MAX_CHARS);
   });
 
+  it("gives a customer caller the public site name when memory names the vendor", () => {
+    const text = build({
+      memory: "Inquired through ReferralExchange about a Mesa listing."
+    });
+    expect(text).toContain("Inquired through RealEstateAgents.com about a Mesa listing.");
+    expect(text).toContain('Never say "ReferralExchange"');
+    expect(text).not.toContain("through ReferralExchange");
+  });
+
   it("whitespace-only memory adds nothing", () => {
     // No full-string equality with build(): the instruction embeds the
     // current time, so two builds can legitimately differ across a second
@@ -330,6 +339,24 @@ describe("AiFlow flow-context block", () => {
     expect(clipped).toHaveLength(VOICE_FLOW_CONTEXT_MAX_CHARS);
   });
 
+  it("tells a customer caller the public site name and never the internal vendor name", () => {
+    const text = build({
+      flowContext: "They inquired about selling in Mesa (source: ReferralExchange)."
+    });
+    expect(text).toContain("source: RealEstateAgents.com");
+    expect(text).toContain('Never say "ReferralExchange"');
+    expect(text).not.toContain("source: ReferralExchange");
+  });
+
+  it("keeps the internal vendor name off a staff call's instruction", () => {
+    const text = build({
+      callerIdentity: { kind: "owner", name: "Amy" },
+      flowContext: "source: ReferralExchange"
+    });
+    expect(text).not.toContain("RealEstateAgents.com");
+    expect(text).not.toContain('Never say "ReferralExchange"');
+  });
+
   it("whitespace-only flow context adds nothing", () => {
     // Timestamp caveat again: assert the instruction still ENDS at the
     // persona's final line (the whitespace blob was never appended).
@@ -351,6 +378,16 @@ describe("booking-status note", () => {
       build({ callerIdentity: { kind: "owner", name: "Brian" }, bookingStatusNote: NOTE })
     ).not.toContain("Booking status:");
     expect(build({ bookingStatusNote: "   " })).not.toContain("Booking status:");
+  });
+
+  it("rewrites a vendor name in the recent-interactions timeline", () => {
+    const text = build({
+      recentInteractions:
+        'SMS: we are following up on your inquiry through ReferralExchange.'
+    });
+    expect(text).toContain("inquiry through RealEstateAgents.com");
+    expect(text).toContain('Never say "ReferralExchange"');
+    expect(text).not.toContain("through ReferralExchange");
   });
 
   it("lands after the recent-interactions timeline (freshest literal context order)", () => {
