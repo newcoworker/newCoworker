@@ -6,6 +6,7 @@ vi.mock("@/lib/booking-page/db", () => ({
   getEnabledBookingPageByToken: vi.fn(),
   getEnabledBookingPageBySlug: vi.fn(),
   getBookingPageForBusiness: vi.fn(),
+  listBookingPages: vi.fn(),
   countBookingsBetween: vi.fn(),
   listBookingStartsBetween: vi.fn(),
   recordPlatformBooking: vi.fn(),
@@ -128,6 +129,7 @@ import {
 } from "@/lib/booking-page/service";
 import {
   getBookingPageForBusiness,
+  listBookingPages,
   getEnabledBookingPageBySlug,
   getEnabledBookingPageByToken,
   listBookingStartsBetween,
@@ -281,6 +283,7 @@ const mockConfirmationEmail = vi.mocked(sendBookingConfirmationEmail);
 const mockNotifyAssignee = vi.mocked(notifyAssigneeOfBooking);
 const mockMeetingTypes = vi.mocked(listMeetingTypes);
 const mockPageByBusiness = vi.mocked(getBookingPageForBusiness);
+const mockPages = vi.mocked(listBookingPages);
 const mockUpcomingForAttendee = vi.mocked(findUpcomingBookingsForAttendee);
 const mockUnassignedAlert = vi.mocked(maybeAlertUnassignedBooking);
 const mockZoomCreate = vi.mocked(createZoomMeetingForBooking);
@@ -327,6 +330,7 @@ beforeEach(() => {
   mockConfirmationEmail.mockResolvedValue(true);
   mockNotifyAssignee.mockResolvedValue(true);
   mockMeetingTypes.mockResolvedValue([]);
+  mockPages.mockResolvedValue([]);
   mockUpcomingForAttendee.mockResolvedValue([]);
   mockUnassignedAlert.mockResolvedValue("sent" as never);
   mockZoomCreate.mockResolvedValue({
@@ -2657,5 +2661,76 @@ describe("resource capacity on the public page", () => {
     const unknown = await listSlotsForBusiness(BIZ, 30, { meetingTypeId: "missing" });
     expect(unknown.ok).toBe(true);
     if (unknown.ok) expect(unknown.durationMinutes).toBe(30);
+
+    // A meeting that lives on the primary page is not a brand lookup.
+    mockMeetingTypes.mockResolvedValue([meetingType({ page_id: "page-1" })]);
+    const onPrimary = await listSlotsForBusiness(BIZ, 30, { meetingTypeId: "mt-discovery" });
+    expect(onPrimary.ok).toBe(true);
+    if (onPrimary.ok) expect(onPrimary.durationMinutes).toBe(60);
+    expect(mockPages).not.toHaveBeenCalled();
+  });
+
+  it("uses the second brand's page when the meeting belongs there", async () => {
+    const brandToken = "ncb_" + "b".repeat(64);
+    const brand = {
+      ...PAGE,
+      id: "page-2",
+      token: brandToken,
+      is_primary: false,
+      brand_name: "Aura Body Lab",
+      enabled: true
+    };
+    mockPageByBusiness.mockResolvedValue({ ...PAGE, is_primary: true, enabled: false });
+    mockPages.mockResolvedValue([brand]);
+    mockPage.mockImplementation(async (token: string) => (token === brandToken ? brand : null));
+    mockMeetingTypes.mockResolvedValue([
+      meetingType({
+        id: "mt-aura",
+        name: "Red light",
+        slug: "red-light",
+        page_id: "page-2",
+        duration_minutes: 20
+      })
+    ]);
+    vi.mocked(shapeBusyForMeeting).mockResolvedValue({
+      busy: [],
+      plan: {
+        requirements: [{ resourceId: "bed", quantity: 1 }],
+        resources: [
+          {
+            id: "bed",
+            name: "Bed",
+            kind: "equipment",
+            quantity: 5,
+            active: true,
+            employeeId: null
+          }
+        ],
+        holds: [],
+        staffBlocks: [],
+        members: [],
+        timeOff: []
+      },
+      needsStaffCalendars: false
+    });
+    const offered = await listSlotsForBusiness(BIZ, 30, { meetingTypeId: "mt-aura" });
+    expect(offered.ok).toBe(true);
+    if (offered.ok) expect(offered.durationMinutes).toBe(20);
+    expect(shapeBusyForMeeting).toHaveBeenCalledWith(
+      expect.objectContaining({ meetingTypeId: "mt-aura" })
+    );
+    expect(mockPage).toHaveBeenCalledWith(brandToken);
+
+    // The brand page is off, so the primary page's policy still applies the
+    // meeting's own staff and equipment limits.
+    mockPageByBusiness.mockResolvedValue({ ...PAGE, is_primary: true, enabled: true });
+    mockPages.mockResolvedValue([{ ...brand, enabled: false }]);
+    mockPage.mockResolvedValue({ ...PAGE, is_primary: true });
+    const fallback = await listSlotsForBusiness(BIZ, 30, { meetingTypeId: "mt-aura" });
+    expect(fallback.ok).toBe(true);
+    if (fallback.ok) expect(fallback.durationMinutes).toBe(20);
+    expect(shapeBusyForMeeting).toHaveBeenLastCalledWith(
+      expect.objectContaining({ meetingTypeId: "mt-aura" })
+    );
   });
 });

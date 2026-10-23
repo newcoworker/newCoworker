@@ -31,6 +31,7 @@ import {
   stampAssigneeIfUnset,
   claimOwnerBookingAlert,
   getBookingPageForBusiness,
+  listBookingPages,
   stampAttendeeContact,
   getEnabledBookingPageBySlug,
   getEnabledBookingPageByToken,
@@ -450,12 +451,25 @@ export async function listSlotsForBusiness(
     meetingTypeId?: string;
   } = {}
 ): Promise<ListPublicSlotsResult> {
-  const page = await getBookingPageForBusiness(businessId);
-  if (!page || !page.enabled) return { ok: false, detail: "not_found" };
+  // The manage link names a booking, not a page. A meeting on the second
+  // brand is absent from the primary page's filtered list, so look the
+  // type up first and walk the page that actually lists it.
+  const named = opts.meetingTypeId
+    ? ((await listMeetingTypes(businessId)).find((t) => t.id === opts.meetingTypeId) ?? null)
+    : null;
+  const primary = await getBookingPageForBusiness(businessId);
+  let page = primary && primary.enabled ? primary : null;
+  if (named?.page_id && named.page_id !== page?.id) {
+    const brand = (await listBookingPages(businessId)).find(
+      (p) => p.id === named.page_id && p.enabled
+    );
+    if (brand) page = brand;
+  }
+  if (!page) return { ok: false, detail: "not_found" };
   const resolved = await getBookingPageContext(page.token);
   if (!resolved.ok) return resolved;
   const meetingType = opts.meetingTypeId
-    ? (resolved.context.meetingTypes.find((t) => t.id === opts.meetingTypeId) ?? null)
+    ? (resolved.context.meetingTypes.find((t) => t.id === opts.meetingTypeId) ?? named)
     : null;
   return listSlotsForContext(
     resolved.context,

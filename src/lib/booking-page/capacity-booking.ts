@@ -1,7 +1,9 @@
 /**
  * The database edge between a slot search or a booking and the capacity
- * tables. Failures here do not invent availability: a read error leaves the
- * caller on today's one-booking-per-slot rule, and a shortage refuses.
+ * tables. A slot read that fails leaves the caller on today's
+ * one-booking-per-slot rule. A claim or a move that throws refuses, because
+ * the caller has already skipped the one-booking lock and must not keep an
+ * appointment that holds no staff or equipment.
  */
 
 import { listMeetingTypes } from "@/lib/booking-page/meeting-types";
@@ -107,9 +109,10 @@ async function resolveMeetingId(
 
 /**
  * Attach holds to a booking that already has a ledger row. A meeting that
- * names nothing is a no-op. A shortage leaves the row in place and reports
- * the resource, so the caller can cancel the calendar event (which drops
- * the row) or delete a platform booking.
+ * names nothing is a no-op. A shortage, or a thrown attach, reports failure
+ * so the caller can cancel the calendar event (which drops the row) or
+ * delete a platform booking. Returning success here would keep the booking
+ * after the one-booking lock was skipped.
  */
 export async function claimMeetingForBooking(args: {
   businessId: string;
@@ -158,7 +161,10 @@ export async function claimMeetingForBooking(args: {
       businessId: args.businessId,
       error: err instanceof Error ? err.message : String(err)
     });
-    return { ok: true };
+    return {
+      ok: false,
+      message: "That time could not be reserved. Please pick another."
+    };
   }
 }
 
@@ -179,10 +185,13 @@ export async function moveBookingCapacity(
         : "That time does not have the staff or equipment this meeting needs."
     };
   } catch (err) {
-    logger.warn("booking-capacity: move failed open", {
+    logger.warn("booking-capacity: move failed", {
       dedupeId,
       error: err instanceof Error ? err.message : String(err)
     });
-    return { ok: true, constrained: false };
+    return {
+      ok: false,
+      message: "That time could not be reserved. Please pick another."
+    };
   }
 }

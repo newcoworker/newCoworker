@@ -272,15 +272,20 @@ describe("claimMeetingForBooking", () => {
     expect(noRow.ok).toBe(false);
   });
 
-  it("fails open when the attach throws", async () => {
+  it("refuses when the attach throws, so the booking is not kept without a lock", async () => {
     vi.mocked(listMeetingTypes).mockRejectedValueOnce(new Error("db"));
-    expect(
-      await claimMeetingForBooking({ businessId: BIZ, summary: "Laser facial", start: START, end: END })
-    ).toEqual({ ok: true });
+    const refused = await claimMeetingForBooking({
+      businessId: BIZ,
+      summary: "Laser facial",
+      start: START,
+      end: END
+    });
+    expect(refused.ok).toBe(false);
+    if (!refused.ok) expect(refused.message).toContain("could not be reserved");
     vi.mocked(listMeetingTypes).mockRejectedValueOnce("db-string");
     expect(
       await claimMeetingForBooking({ businessId: BIZ, summary: "Laser facial", start: START, end: END })
-    ).toEqual({ ok: true });
+    ).toMatchObject({ ok: false });
     expect(logger.warn).toHaveBeenCalledWith(
       "booking-capacity: claim attach failed",
       expect.objectContaining({ error: "db-string" })
@@ -313,19 +318,15 @@ describe("moveBookingCapacity", () => {
     if (!bare.ok) expect(bare.message).toContain("staff or equipment");
   });
 
-  it("fails open when the move throws", async () => {
+  it("refuses when the move throws, so the appointment stays on its old holds", async () => {
     vi.mocked(moveCapacityHolds).mockRejectedValueOnce("down");
-    expect(await moveBookingCapacity("dedupe-1", START, END)).toEqual({
-      ok: true,
-      constrained: false
-    });
+    const refused = await moveBookingCapacity("dedupe-1", START, END);
+    expect(refused.ok).toBe(false);
+    if (!refused.ok) expect(refused.message).toContain("could not be reserved");
     vi.mocked(moveCapacityHolds).mockRejectedValueOnce(new Error("locked"));
-    expect(await moveBookingCapacity("dedupe-1", START, END)).toEqual({
-      ok: true,
-      constrained: false
-    });
+    expect(await moveBookingCapacity("dedupe-1", START, END)).toMatchObject({ ok: false });
     expect(logger.warn).toHaveBeenCalledWith(
-      "booking-capacity: move failed open",
+      "booking-capacity: move failed",
       expect.objectContaining({ error: "locked" })
     );
   });
