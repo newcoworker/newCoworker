@@ -236,6 +236,18 @@ export type OfferRouting = {
    */
   warm_call_lead?: string;
   /**
+   * Epoch ms when the webhook told this owner that a warm-call "Reply 1"
+   * had expired and to text CALL to start it. Set when a named claim misses
+   * the 24h late window and matches a warm call inside 7 days. Cleared when
+   * CALL reopens the step.
+   */
+  expired_call_prompt_at_ms?: number;
+  /**
+   * Owner E.164 the CALL command has to come from. Same lifecycle as
+   * expired_call_prompt_at_ms.
+   */
+  expired_call_owner_e164?: string;
+  /**
    * How many owner-direct reminders have gone out (0 → the 10-minute nudge
    * is next; 1 → the 30-minute final nudge is next). Set: worker.
    */
@@ -289,7 +301,8 @@ const STRING_FIELDS = [
   "pass_reason",
   "route_step_id",
   "owner_direct_e164",
-  "warm_call_lead"
+  "warm_call_lead",
+  "expired_call_owner_e164"
 ] as const;
 const NUMBER_FIELDS = [
   "step_index",
@@ -300,7 +313,8 @@ const NUMBER_FIELDS = [
   "last_offer_sms_at_ms",
   "owner_fallback_at_ms",
   "post_route_ai_at_ms",
-  "claimed_at_ms"
+  "claimed_at_ms",
+  "expired_call_prompt_at_ms"
 ] as const;
 const LAST_EVENTS: readonly string[] = ["claim", "reject", "timeout", "unclaim"];
 

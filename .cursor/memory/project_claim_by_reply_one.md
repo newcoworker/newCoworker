@@ -399,3 +399,73 @@ ack swallow a newer approval. Do not count sibling waits against each
 other on the wait-resume path. Do not delete `step_index` on a warm-call
 timeout. Do not measure approval freshness from `updated_at` once
 `prompted_at` exists.
+
+## project_expired_named_claim_is_not_a_relay
+
+Observed 2026-10-23. The owner replied "1, Fred Stewart" about 36 hours
+after "Reply 1 and I'll call you, then connect Fred". No live offer
+existed, so the name match never ran (`combined.length > 0` gates it).
+The 24h late claim and the stale ack both missed. `tryOwnerReplyRelay`
+then texted Fred the literal "1, Fred Stewart", because
+`isRelayableOwnerReply` only rejected a bare 1-2 digit string.
+
+**A digit-led owner reply is never relayed.** After stripping wrapping
+stars and quotes, `^\s*\d{1,2}\s*([,.:-](?!\d).*)?$` and a bare CALL
+(optional trailing `.` or `!`) are commands. The separator has to be
+followed by a space or a letter, so "1, Fred" is a command and
+"3:30 works", "2-3 days", and "10.5 hours" still relay. "1 Fred Stewart"
+without a separator stays relayable. "Call me at 602-555-1234" and
+"12 people coming" stay relayable.
+
+**Past 24h, a named "1, <lead>" searches 7 days.** This is a separate
+matcher (`expired_claim.ts`), not a wider late window. The late-claim
+"unmatched" reply waits for that search: another lead still inside 24h
+must not swallow a warm call that expired later. A late match still
+wins, because the search runs only after the 24h matcher declines. Age at or under
+24h belongs to the late claim, including exactly 24h. Exactly 7 days is
+included. Older, or a future offer end, is not. A future
+`offer_deadline_ms` means the offer is still live, so it is excluded
+even when `offer_ended_at_ms` is set. The scan loads runs touched in
+the last 7 days (`updated_at`), statuses done, awaiting_agent, queued,
+awaiting_approval, and awaiting_reply. `awaiting_call` is excluded so a
+live call is not rewound. A query error fails open.
+
+A warm call with `step_index >= 0` replies: That 'Reply 1' for <name>
+expired <date>. Reply CALL to start the warm call now. The arm is
+`expired_call_prompt_at_ms` and `expired_call_owner_e164` (fresh for
+24h). CALL sets `last_event` claim, `late_claim` true, rewinds
+`current_step` to `step_index`, and queues the run. The worker dials
+because `last_event` is claim even when the timeout marker is set.
+`late_claim` ends the run after that call so the booking text, already
+sent when the 5-minute window closed, is not sent again. A non-warm
+expired offer, or a warm call with no step, gets the same sentence
+without the CALL line and is not reopened. Zero rows on the arm write
+send the closed sentence so CALL is not promised. An arm or reopen
+error is a 503.
+
+Name match uses the full lead name, then a stored first name that is a
+prefix of the typed name ("Fred" matches "Fred Stewart"). Same folded
+name with one phone collapses, preferring a warm restart, then the
+newer expiry. Two phones stay split so the last 4 can disambiguate.
+No match, and the sender is the owner: ask what they meant
+(`expiredClaimUnmatchedText`) instead of relaying. That ask is
+owner-only, inside `tryOwnerReplyRelay`, so a customer's
+"1, I'll be outside" still reaches the coworker. Teammates who are not
+the owner fall through to the staff assistant.
+
+**Several open [Reply needed] prompts ask which contact.** The scan is
+10 prompts, fresh for 6 hours. One fresh prompt still relays the body.
+Two or more never pick the newest. A reply that is only a contact name
+(exact, first token, surname, e164, or a typed name that starts with
+the label) sends the staged `reply_body` to that contact and clears
+`reply_body` on the other open prompts. Anything else asks which
+contact and stages the owner's text with `answered_at` still null.
+Disagreeing staged bodies ask again. No Telnyx config means no stage,
+and the staff path still runs.
+
+**How to apply:** do not relay a digit-led command to a contact. Do not
+widen `LATE_CLAIM_WINDOW_MS` to cover this. Do not pick the newest
+owner prompt when more than one is fresh. Do not route the extra
+`sms_owner_reply_prompts` read out of `tryOwnerReplyRelay`: unanswered
+prompts are never purged, and that read stays on the existing central
+site. `contacts` stays a central read.

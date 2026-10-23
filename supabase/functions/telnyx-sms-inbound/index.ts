@@ -130,6 +130,18 @@ import {
   type LateClaimCandidate
 } from "../_shared/ai_flows/late_claim.ts";
 import {
+  EXPIRED_CLAIM_WINDOW_MS,
+  applyWarmCallRestart,
+  armExpiredWarmCallPrompt,
+  expiredClaimUnmatchedText,
+  expiredOfferClosedNotice,
+  expiredWarmCallNotice,
+  findArmedWarmCallRestart,
+  isWarmCallRestartCommand,
+  matchExpiredClaimReply,
+  type ExpiredClaimRun
+} from "../_shared/ai_flows/expired_claim.ts";
+import {
   OFFER_REPLY_DECISION,
   staleOfferDecision,
   type OfferReplyDecision
@@ -162,7 +174,9 @@ import type {
   CorrelationMessage
 } from "../_shared/ai_flows/types.ts";
 import {
+  OWNER_REPLY_PROMPT_SCAN,
   buildOwnerReplyAck,
+  chooseOwnerReplyTarget,
   isPromptFresh,
   isRelayableOwnerReply
 } from "../_shared/contact_reply_mode.ts";
@@ -1805,10 +1819,27 @@ async function tryLateClaim(args: LateClaimArgs): Promise<Response | null> {
       text: ambiguousClaimText(resolved.labels)
     });
   }
-  // Named a lead that is not among the claimable ones. Say so, and say what
-  // they can still take. Never fall through: downstream would stamp the name
+  // Named a lead that is not among the claimable ones. A warm call past
+  // the 24h window is not in this scan, so look there before saying the
+  // name is unknown: another recent lead would otherwise swallow
+  // "1, Fred Stewart". If that search declines, say what they can still
+  // take. Never fall through after that: downstream would stamp the name
   // as an ETA and claim their most-recently-touched lead.
   if (resolved.outcome === "unmatched") {
+    const expiredHandled = await tryExpiredClaim({
+      supabase,
+      businessId,
+      from,
+      ackTo,
+      eventId,
+      envelope,
+      telnyxApiKey,
+      messagingProfileId,
+      smsFromE164,
+      digit,
+      timeframe: claimTimeframe
+    });
+    if (expiredHandled) return expiredHandled;
     return await consumeAmbiguousOfferReply({
       supabase,
       businessId,
@@ -2042,6 +2073,295 @@ async function tryLateClaim(args: LateClaimArgs): Promise<Response | null> {
         : OFFER_REPLY_DECISION.late_option_live
   });
   return new Response(JSON.stringify({ ok: true, agent_offer: "late_claimed" }), {
+    status: 200,
+    headers: { "Content-Type": "application/json" }
+  });
+}
+
+/**
+ * Statuses an expired-claim scan and its compare-and-swap may touch.
+ * awaiting_call is left out so a live call is never rewound.
+ */
+const EXPIRED_CLAIM_RUN_STATUSES = [
+  "done",
+  "awaiting_agent",
+  "queued",
+  "awaiting_approval",
+  "awaiting_reply"
+];
+
+/**
+ * Recent routed runs for the expired-claim search and the CALL restart.
+ * A query error fails open (null): the caller must not invent a match.
+ */
+async function loadRecentRoutedRuns(
+  // deno-lint-ignore no-explicit-any
+  supabase: any,
+  businessId: string,
+  nowMs: number
+): Promise<ExpiredClaimRun[] | null> {
+  const sinceIso = new Date(nowMs - EXPIRED_CLAIM_WINDOW_MS).toISOString();
+  const { data, error } = await supabase
+    .from("ai_flow_runs")
+    .select("id, context, awaiting_agent_e164, updated_at, revision")
+    .eq("business_id", businessId)
+    .in("status", EXPIRED_CLAIM_RUN_STATUSES)
+    .not("context->routing", "is", null)
+    .gte("updated_at", sinceIso)
+    .order("updated_at", { ascending: false })
+    .limit(100);
+  if (error) {
+    console.error("expired claim run scan", error);
+    return null;
+  }
+  return (data as ExpiredClaimRun[] | null) ?? [];
+}
+
+type ExpiredClaimHandlerArgs = {
+  // deno-lint-ignore no-explicit-any
+  supabase: any;
+  businessId: string;
+  from: string;
+  ackTo: string;
+  eventId: string;
+  envelope: unknown;
+  telnyxApiKey: string;
+  messagingProfileId: string;
+  smsFromE164: string;
+  digit: string;
+  timeframe: string;
+};
+
+/**
+ * "1, <name>" after the 24h late window. A warm call inside 7 days is armed
+ * for CALL. Anything else that still names an expired offer is closed
+ * without a restart. "none" leaves the reply for the owner ask or the
+ * live unmatched copy.
+ */
+async function tryExpiredClaim(args: ExpiredClaimHandlerArgs): Promise<Response | null> {
+  if (args.digit !== "1") return null;
+  const typed = args.timeframe.trim();
+  if (!typed || looksLikeTimeframe(typed)) return null;
+  const nowMs = Date.now();
+  const loaded = await loadRecentRoutedRuns(args.supabase, args.businessId, nowMs);
+  const resolved = matchExpiredClaimReply({
+    runs: loaded ?? [],
+    from: args.from,
+    digit: args.digit,
+    timeframe: typed,
+    nowMs
+  });
+  if (resolved.outcome === "none") return null;
+  if (resolved.outcome === "ambiguous") {
+    return await consumeAmbiguousOfferReply({
+      supabase: args.supabase,
+      businessId: args.businessId,
+      from: args.from,
+      ackTo: args.ackTo,
+      eventId: args.eventId,
+      envelope: args.envelope,
+      telnyxApiKey: args.telnyxApiKey,
+      messagingProfileId: args.messagingProfileId,
+      smsFromE164: args.smsFromE164,
+      text: ambiguousClaimText(resolved.labels),
+      decision: OFFER_REPLY_DECISION.expired_claim_ambiguous,
+      keySuffix: "expired-claim-ambiguous"
+    });
+  }
+  const hit = resolved.hit;
+  let text = expiredOfferClosedNotice(hit.label, hit.expiredAtMs);
+  let decision: OfferReplyDecision = OFFER_REPLY_DECISION.expired_offer_closed;
+  let keySuffix = "expired-offer-closed";
+  if (resolved.outcome === "warm") {
+    const routing = parseRouting(hit.run.context?.routing);
+    armExpiredWarmCallPrompt(routing, args.from, nowMs);
+    const nextContext = { ...(hit.run.context ?? {}), routing };
+    const { data: armed, error: armErr } = await args.supabase
+      .from("ai_flow_runs")
+      .update({
+        context: nextContext,
+        updated_at: new Date().toISOString()
+      })
+      .eq("id", hit.run.id)
+      .eq("revision", hit.run.revision)
+      .in("status", EXPIRED_CLAIM_RUN_STATUSES)
+      .select("id");
+    if (armErr) {
+      console.error("expired warm call arm", armErr);
+      return new Response(JSON.stringify({ ok: false, error: "expired_claim_failed" }), {
+        status: 503,
+        headers: { "Content-Type": "application/json" }
+      });
+    }
+    if (armed && (armed as unknown[]).length > 0) {
+      text = expiredWarmCallNotice(hit.label, hit.expiredAtMs);
+      decision = OFFER_REPLY_DECISION.expired_warm_call;
+      keySuffix = "expired-warm-call";
+    }
+  }
+  return await consumeAmbiguousOfferReply({
+    supabase: args.supabase,
+    businessId: args.businessId,
+    from: args.from,
+    ackTo: args.ackTo,
+    eventId: args.eventId,
+    envelope: args.envelope,
+    telnyxApiKey: args.telnyxApiKey,
+    messagingProfileId: args.messagingProfileId,
+    smsFromE164: args.smsFromE164,
+    text,
+    decision,
+    keySuffix
+  });
+}
+
+type WarmCallRestartArgs = {
+  // deno-lint-ignore no-explicit-any
+  supabase: any;
+  businessId: string;
+  from: string;
+  ackTo: string;
+  eventId: string;
+  envelope: unknown;
+  telnyxApiKey: string;
+  messagingProfileId: string;
+  smsFromE164: string;
+  /** Already passed through normalizeOfferReply. */
+  body: string;
+};
+
+/**
+ * CALL after the expired warm-call notice. Rewinds the armed run onto the
+ * warm-call step with last_event claim, which is the worker's
+ * call-owner-then-connect path. A missing arm falls through.
+ */
+async function tryWarmCallRestart(args: WarmCallRestartArgs): Promise<Response | null> {
+  if (!isWarmCallRestartCommand(args.body)) return null;
+  const {
+    supabase,
+    businessId,
+    from,
+    ackTo,
+    eventId,
+    envelope,
+    telnyxApiKey,
+    messagingProfileId,
+    smsFromE164
+  } = args;
+  const nowMs = Date.now();
+  const loaded = await loadRecentRoutedRuns(supabase, businessId, nowMs);
+  if (loaded == null) {
+    return new Response(JSON.stringify({ ok: false, error: "warm_call_restart_failed" }), {
+      status: 503,
+      headers: { "Content-Type": "application/json" }
+    });
+  }
+  const run = findArmedWarmCallRestart({ runs: loaded, from, nowMs });
+  if (!run) return null;
+  const routing = parseRouting(run.context?.routing);
+  const stepIndex = applyWarmCallRestart(routing, from);
+  if (stepIndex == null) return null;
+
+  const { data: bizRow } = await supabase
+    .from("business_telnyx_settings")
+    .select("telnyx_messaging_profile_id, telnyx_sms_from_e164")
+    .eq("business_id", businessId)
+    .maybeSingle();
+  const biz = bizRow as
+    | { telnyx_messaging_profile_id?: string | null; telnyx_sms_from_e164?: string | null }
+    | null;
+  const ackProfile =
+    (biz?.telnyx_messaging_profile_id && biz.telnyx_messaging_profile_id.trim()) ||
+    messagingProfileId;
+  const ackFrom =
+    (biz?.telnyx_sms_from_e164 && biz.telnyx_sms_from_e164.trim()) || ackTo || smsFromE164;
+  const canAck = Boolean(telnyxApiKey && ackProfile && from);
+  const ack = async (text: string, keySuffix: string): Promise<void> => {
+    let ackSent: string | null = null;
+    if (canAck) {
+      const send = await sendOperationalSms(supabase, businessId, {
+        apiKey: telnyxApiKey,
+        messagingProfileId: ackProfile,
+        fromE164: ackFrom,
+        toE164: from,
+        text,
+        idempotencyKey: `${eventId}:${keySuffix}`
+      });
+      if (!send.ok) console.error("warm-call restart ack", send.status, send.body.slice(0, 300));
+      else ackSent = text;
+    }
+    await persistOfferReplyJob({
+      supabase,
+      businessId,
+      eventId,
+      envelope,
+      from,
+      staffKind: "team",
+      ackSent
+    });
+  };
+
+  const nextContext = withResumeMarkerVar(
+    { ...(run.context ?? {}), routing },
+    routing.route_step_id ?? null
+  );
+  const { data: reopened, error: reopenErr } = await supabase
+    .from("ai_flow_runs")
+    .update({
+      status: "queued",
+      current_step: stepIndex,
+      awaiting_agent_e164: null,
+      respond_by_at: null,
+      claimed_at: null,
+      earliest_claim_at: null,
+      context: nextContext,
+      updated_at: new Date().toISOString()
+    })
+    .eq("id", run.id)
+    .eq("revision", run.revision)
+    .in("status", EXPIRED_CLAIM_RUN_STATUSES)
+    .select("id");
+  if (reopenErr) {
+    console.error("warm call restart", reopenErr);
+    return new Response(JSON.stringify({ ok: false, error: "warm_call_restart_failed" }), {
+      status: 503,
+      headers: { "Content-Type": "application/json" }
+    });
+  }
+  if (!reopened || (reopened as unknown[]).length === 0) {
+    await ack("Thanks, that warm call is already being handled.", "warm-call-restart-race");
+    await telemetryRecord(supabase, "ai_flow_agent_offer_reply", {
+      business_id: businessId,
+      run_id: run.id,
+      event_id: eventId,
+      decision: OFFER_REPLY_DECISION.warm_call_restart_raced
+    });
+    return new Response(JSON.stringify({ ok: true, agent_offer: "warm_call_restart_raced" }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" }
+    });
+  }
+
+  const named = typeof routing.warm_call_lead === "string" ? routing.warm_call_lead : "";
+  const vars = ((run.context as { vars?: Record<string, unknown> } | null)?.vars ??
+    {}) as Record<string, unknown>;
+  await ack(warmCallClaimAck(named.trim() || leadLabelFromVars(vars)), "warm-call-restart");
+  await telemetryRecord(supabase, "ai_flow_agent_offer_reply", {
+    business_id: businessId,
+    run_id: run.id,
+    event_id: eventId,
+    decision: OFFER_REPLY_DECISION.warm_call_restart
+  });
+  const kicked = await kickAiFlowWorker({
+    supabaseUrl: Deno.env.get("SUPABASE_URL") ?? "",
+    cronSecret: Deno.env.get("INTERNAL_CRON_SECRET") ?? ""
+  });
+  await telemetryRecord(supabase, "ai_flow_worker_kicked", {
+    business_id: businessId,
+    event_id: eventId,
+    accepted: kicked
+  });
+  return new Response(JSON.stringify({ ok: true, agent_offer: "warm_call_restart" }), {
     status: 200,
     headers: { "Content-Type": "application/json" }
   });
@@ -3584,6 +3904,22 @@ serve(async (req: Request) => {
       });
       if (followUpHandled) return followUpHandled;
 
+      // CALL reopens a warm call whose Reply 1 already expired. It is not a
+      // digit, so it runs before the 86 check and before any owner relay.
+      const restartHandled = await tryWarmCallRestart({
+        supabase,
+        businessId,
+        from,
+        ackTo: to,
+        eventId,
+        envelope,
+        telnyxApiKey,
+        messagingProfileId,
+        smsFromE164,
+        body: offerReplyBody
+      });
+      if (restartHandled) return restartHandled;
+
       // route_to_team retroactive UNCLAIM ("86"): a teammate RELEASES a lead
       // they had claimed; the worker hands it back to the owner.
       // Matched BEFORE the 1-9 owner/agent block so a multi-digit "86" is never
@@ -3791,6 +4127,25 @@ serve(async (req: Request) => {
           timeframe: claimTf.timeframe
         });
         if (lateHandled) return lateHandled;
+
+        // Past the 24h late window, a named "1, <lead>" can still match an
+        // expired warm call inside 7 days. This runs before the live
+        // unmatched ask, so a named expired lead wins even when other live
+        // offers exist.
+        const expiredHandled = await tryExpiredClaim({
+          supabase,
+          businessId,
+          from,
+          ackTo: to,
+          eventId,
+          envelope,
+          telnyxApiKey,
+          messagingProfileId,
+          smsFromE164,
+          digit: claimTf.digit,
+          timeframe: claimTf.timeframe
+        });
+        if (expiredHandled) return expiredHandled;
 
         // Named a lead nobody can hand them, and the late-claim scan had
         // nothing to say either. Answer with what they DO have instead of
@@ -4764,30 +5119,90 @@ serve(async (req: Request) => {
     // like me to say?", the owner's next free-text reply back to the business
     // number is sent to that customer VERBATIM. Runs only for the owner,
     // only when a fresh unanswered prompt exists, and only for relayable
-    // bodies, digit replies were consumed by the approval/claim handlers
-    // above and compliance keywords earlier still, so a bare digit here is
-    // deliberately NOT relayed (it falls through to the staff assistant).
+    // bodies. A digit-led command ("1", "86", "1, Fred Stewart") and a bare
+    // CALL are never relayed. One fresh prompt sends the text. Two or more
+    // ask which contact instead of picking the newest. A "1, <name>" that
+    // the claim block did not consume asks the owner what they meant.
     // Shared by the Safe Mode and normal paths (a prompt created before Safe
     // Mode flipped on must still be answerable), so it outranks the staff
     // gate on both. Returns null to fall through to normal handling.
     const tryOwnerReplyRelay = async (): Promise<Response | null> => {
       if (teamMemberKind !== "owner" || !from) return null;
       const ownerReplyBody = inboundSmsBody(payload).trim();
+      const parsedClaim = parseClaimWithTimeframe(ownerReplyBody);
+      if (
+        parsedClaim &&
+        parsedClaim.digit === "1" &&
+        parsedClaim.timeframe.trim() &&
+        !looksLikeTimeframe(parsedClaim.timeframe)
+      ) {
+        return await consumeAmbiguousOfferReply({
+          supabase,
+          businessId,
+          from,
+          ackTo: to,
+          eventId,
+          envelope,
+          telnyxApiKey,
+          messagingProfileId,
+          smsFromE164,
+          text: expiredClaimUnmatchedText(parsedClaim.timeframe),
+          decision: OFFER_REPLY_DECISION.expired_claim_unmatched,
+          keySuffix: "expired-claim-unmatched"
+        });
+      }
       if (!isRelayableOwnerReply(ownerReplyBody)) return null;
-      const { data: promptRow } = await supabase
+      const { data: promptRows, error: promptErr } = await supabase
         .from("sms_owner_reply_prompts")
-        .select("id, customer_e164, created_at")
+        .select("id, customer_e164, created_at, reply_body")
         .eq("business_id", businessId)
         .is("answered_at", null)
         .order("created_at", { ascending: false })
-        .limit(1)
-        .maybeSingle();
-      const prompt = promptRow as
-        | { id: string; customer_e164: string; created_at: string }
-        | null;
-      if (!prompt || !isPromptFresh(prompt.created_at, Date.now())) return null;
+        .limit(OWNER_REPLY_PROMPT_SCAN);
+      if (promptErr) {
+        console.error("owner reply prompts", promptErr);
+        return null;
+      }
+      const openPrompts = (promptRows as
+        | Array<{
+            id: string;
+            customer_e164: string;
+            created_at: string;
+            reply_body: string | null;
+          }>
+        | null) ?? [];
+      const phones = [...new Set(openPrompts.map((row) => row.customer_e164))];
+      const labels = new Map<string, string>();
+      if (phones.length > 0) {
+        const { data: labelRows, error: labelErr } = await supabase
+          .from("contacts")
+          .select("customer_e164, display_name")
+          .eq("business_id", businessId)
+          .in("customer_e164", phones);
+        if (labelErr) console.error("owner reply contact labels", labelErr);
+        for (const row of (labelRows as
+          | Array<{ customer_e164?: string | null; display_name?: string | null }>
+          | null) ?? []) {
+          const phone = (row.customer_e164 ?? "").trim();
+          const name = row.display_name?.trim() || "";
+          if (phone && name) labels.set(phone, name);
+        }
+      }
+      const choice = chooseOwnerReplyTarget({
+        prompts: openPrompts.map((row) => ({
+          id: row.id,
+          customerE164: row.customer_e164,
+          customerLabel: labels.get(row.customer_e164) ?? "",
+          createdAt: row.created_at,
+          stagedReply: row.reply_body
+        })),
+        body: ownerReplyBody,
+        nowMs: Date.now()
+      });
+      if (choice.kind === "none") return null;
       // Sender resolution mirrors the ack paths: per-tenant settings win,
-      // then the DID the owner texted, then the global from.
+      // then the DID the owner texted, then the global from. No send config
+      // means we do not stage a which-contact reply either.
       const { data: relayRow } = await supabase
         .from("business_telnyx_settings")
         .select("telnyx_messaging_profile_id, telnyx_sms_from_e164")
@@ -4801,21 +5216,60 @@ serve(async (req: Request) => {
       const relayFrom =
         (relaySettings?.telnyx_sms_from_e164 ?? "").trim() || to || smsFromE164;
       if (!telnyxApiKey || !relayProfile) return null;
-      // Friendly label for the acks ("Sent to Ken."); best-effort.
-      const { data: labelRow } = await supabase
-        .from("contacts")
-        .select("display_name")
-        .eq("business_id", businessId)
-        .eq("customer_e164", prompt.customer_e164)
-        .maybeSingle();
-      const customerLabel =
-        (labelRow as { display_name?: string | null } | null)?.display_name?.trim() ||
-        prompt.customer_e164;
+      if (choice.kind === "ask") {
+        const stagedAt = new Date().toISOString();
+        const { error: stageErr } = await supabase
+          .from("sms_owner_reply_prompts")
+          .update({ reply_body: choice.stageText, updated_at: stagedAt })
+          .in("id", choice.promptIds)
+          .is("answered_at", null);
+        if (stageErr) console.error("owner reply stage", stageErr);
+        const askSend = await sendOperationalSms(supabase, businessId, {
+          apiKey: telnyxApiKey,
+          messagingProfileId: relayProfile,
+          fromE164: relayFrom,
+          toE164: from,
+          text: choice.askText,
+          idempotencyKey: `${eventId}:owner-relay-which`
+        });
+        if (!askSend.ok) {
+          console.error("owner reply which", askSend.status, askSend.body.slice(0, 300));
+          return new Response(JSON.stringify({ ok: false, error: "owner_relay_which_failed" }), {
+            status: 503,
+            headers: { "Content-Type": "application/json" }
+          });
+        }
+        await persistOfferReplyJob({
+          supabase,
+          businessId,
+          eventId,
+          envelope,
+          from,
+          staffKind: "owner",
+          staffName: teamMember?.name ?? null,
+          ackSent: choice.askText
+        });
+        await telemetryRecord(supabase, "sms_owner_reply_relay", {
+          business_id: businessId,
+          event_id: eventId,
+          outcome: "which_contact",
+          prompt_count: choice.promptIds.length
+        });
+        return new Response(JSON.stringify({ ok: true, owner_relay: "which_contact" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      const prompt = openPrompts.find((row) => row.id === choice.promptId);
+      if (!prompt) return null;
+      const relayText = choice.text.slice(0, 1600);
+      const customerLabel = labels.get(prompt.customer_e164)?.trim() || prompt.customer_e164;
+      const clearIds = choice.clearIds;
 
       // The relay IS a customer-facing outbound: reserve its billable units
       // exactly like the worker's default reply (hard stop at the cap).
       const relayUnits =
-        smsTextUnits(ownerReplyBody.slice(0, 1600)) *
+        smsTextUnits(relayText) *
         smsDestinationMultiplier(smsDestinationCountry(prompt.customer_e164));
       const { data: reserveRaw, error: reserveErr } = await supabase.rpc(
         "try_reserve_sms_outbound_slot",
@@ -4869,7 +5323,7 @@ serve(async (req: Request) => {
         .from("sms_owner_reply_prompts")
         .update({
           answered_at: new Date().toISOString(),
-          reply_body: ownerReplyBody.slice(0, 1600),
+          reply_body: relayText,
           updated_at: new Date().toISOString()
         })
         .eq("id", prompt.id)
@@ -4890,7 +5344,7 @@ serve(async (req: Request) => {
         messagingProfileId: relayProfile,
         fromE164: relayFrom,
         toE164: prompt.customer_e164,
-        text: ownerReplyBody.slice(0, 1600),
+        text: relayText,
         idempotencyKey: `${eventId}:owner-relay`
       });
       if (!send.ok) {
@@ -4925,12 +5379,20 @@ serve(async (req: Request) => {
           updated_at: new Date().toISOString()
         })
         .eq("id", prompt.id);
+      if (clearIds.length > 0) {
+        const { error: clearErr } = await supabase
+          .from("sms_owner_reply_prompts")
+          .update({ reply_body: null, updated_at: new Date().toISOString() })
+          .in("id", clearIds)
+          .is("answered_at", null);
+        if (clearErr) console.error("owner relay clear staged", clearErr);
+      }
       // Render in the customer's thread like every other manual send.
       const { error: logErr } = await supabase.from("sms_outbound_log").insert({
         business_id: businessId,
         to_e164: prompt.customer_e164,
         from_e164: relayFrom || null,
-        body: ownerReplyBody.slice(0, 1600),
+        body: relayText,
         source: "owner_manual",
         run_id: null,
         flow_id: null,
