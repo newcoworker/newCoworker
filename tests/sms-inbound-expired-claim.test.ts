@@ -37,6 +37,17 @@ describe("expired warm-call claim wiring", () => {
     expect(webhook.split("warmCallClaimAck(").length - 1).toBe(3);
   });
 
+  it("searches expired claims before a late unmatched reply consumes the name", () => {
+    const unmatched = webhook.slice(
+      webhook.indexOf('if (resolved.outcome === "unmatched")'),
+      webhook.indexOf('if (resolved.outcome !== "match")')
+    );
+    const expired = unmatched.indexOf("await tryExpiredClaim(");
+    const consume = unmatched.indexOf("consumeAmbiguousOfferReply(");
+    expect(expired).toBeGreaterThan(-1);
+    expect(consume).toBeGreaterThan(expired);
+  });
+
   it("asks which contact and does not take the newest prompt", () => {
     const relayFn = webhook.slice(webhook.indexOf("const tryOwnerReplyRelay"));
     expect(relayFn).toContain("chooseOwnerReplyTarget");

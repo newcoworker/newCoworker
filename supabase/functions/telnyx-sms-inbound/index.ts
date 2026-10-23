@@ -1819,10 +1819,27 @@ async function tryLateClaim(args: LateClaimArgs): Promise<Response | null> {
       text: ambiguousClaimText(resolved.labels)
     });
   }
-  // Named a lead that is not among the claimable ones. Say so, and say what
-  // they can still take. Never fall through: downstream would stamp the name
+  // Named a lead that is not among the claimable ones. A warm call past
+  // the 24h window is not in this scan, so look there before saying the
+  // name is unknown: another recent lead would otherwise swallow
+  // "1, Fred Stewart". If that search declines, say what they can still
+  // take. Never fall through after that: downstream would stamp the name
   // as an ETA and claim their most-recently-touched lead.
   if (resolved.outcome === "unmatched") {
+    const expiredHandled = await tryExpiredClaim({
+      supabase,
+      businessId,
+      from,
+      ackTo,
+      eventId,
+      envelope,
+      telnyxApiKey,
+      messagingProfileId,
+      smsFromE164,
+      digit,
+      timeframe: claimTimeframe
+    });
+    if (expiredHandled) return expiredHandled;
     return await consumeAmbiguousOfferReply({
       supabase,
       businessId,

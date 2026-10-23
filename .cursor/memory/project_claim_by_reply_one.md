@@ -418,7 +418,10 @@ without a separator stays relayable. "Call me at 602-555-1234" and
 "12 people coming" stay relayable.
 
 **Past 24h, a named "1, <lead>" searches 7 days.** This is a separate
-matcher (`expired_claim.ts`), not a wider late window. Age at or under
+matcher (`expired_claim.ts`), not a wider late window. The late-claim
+"unmatched" reply waits for that search: another lead still inside 24h
+must not swallow a warm call that expired later. A late match still
+wins, because the search runs only after the 24h matcher declines. Age at or under
 24h belongs to the late claim, including exactly 24h. Exactly 7 days is
 included. Older, or a future offer end, is not. A future
 `offer_deadline_ms` means the offer is still live, so it is excluded
