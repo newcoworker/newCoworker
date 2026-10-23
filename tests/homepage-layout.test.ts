@@ -39,9 +39,19 @@ describe("homepage section order", () => {
     expect(hero).toContain("home.callAiNow");
   });
 
-  it("keeps the demo number on the try-it card and the closing banner", () => {
-    expect(PAGE).toContain("tel:+16023131823");
-    expect(PAGE).toContain('secondaryHref="tel:+16023131823"');
+  it("sends the call and test buttons to Get Started instead of dialing", () => {
+    const hero = readFileSync(join(import.meta.dirname, "../src/components/marketing/HomeHero.tsx"), "utf8");
+    const banner = readFileSync(join(import.meta.dirname, "../src/components/marketing/sections.tsx"), "utf8");
+    expect(PAGE).not.toContain("tel:+16023131823");
+    expect(PAGE).toContain('href="/onboard"');
+    expect(PAGE).toContain('metaEvent="Contact"');
+    expect(PAGE).toContain('secondaryHref="/onboard"');
+    expect(PAGE).toContain('secondaryMetaEvent="Contact"');
+    expect(hero).toContain('href="/onboard"');
+    expect(hero).toContain('metaEvent="Contact"');
+    expect(hero).not.toContain("tel:");
+    expect(banner).toContain('secondaryHref.startsWith("/")');
+    expect(banner).toContain("metaEvent={secondaryMetaEvent}");
   });
 
   it("plays the homepage demo from the single swappable clip path", () => {

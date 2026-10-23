@@ -11,9 +11,11 @@ import {
  * The `(marketing)` route group does two things. These pages share the public
  * nav, footer, contact, and pricing client components, and this layout ships
  * their translation namespaces without dragging the dashboard, admin, or
- * email catalogs along (see src/i18n/client-messages.ts). It is also the only
- * place the Meta Pixel mounts, so the signed-in product, admin, onboarding,
- * auth, and tokenized customer links never load it. The group changes no URLs.
+ * email catalogs along (see src/i18n/client-messages.ts). It is also where
+ * the Meta Pixel mounts for ordinary marketing pages. The Get Started page
+ * (`/onboard`) mounts the same pixel itself so a visit there can send Lead.
+ * The signed-in product, admin, the rest of onboarding, auth, and tokenized
+ * customer links never load it. The group changes no URLs.
  *
  * A page belongs here if it renders MarketingNav/MarketingFooter or another
  * client component using `marketing.*` translations. That now includes the

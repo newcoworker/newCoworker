@@ -29,7 +29,16 @@
  *
  * autoConfig is set false before init so the library does not fetch the
  * Events Manager config (button clicks, form fields, extra metadata). This
- * install is PageView only. Conversions API is not part of it.
+ * install sends PageView itself, one Lead when /onboard is visited, and
+ * Contact when a homepage call button is clicked. It does not turn on
+ * Meta's automatic button or form listeners.
+ *
+ * Lead and Contact are browser pixel events on this same dataset. They are
+ * not mirrored through Conversions API. Tenant CRM uploads
+ * (src/lib/meta/capi.ts) go to each business's own dataset and already carry
+ * their own event_id. The browser eventID here is a per-visit id so a
+ * repeated pixel call for the same Lead collapses. It is never written to
+ * meta_capi_events, so it cannot collapse or duplicate a tenant CRM upload.
  */
 
 export const META_PIXEL_SCRIPT_ORIGIN = "https://connect.facebook.net";
@@ -37,6 +46,28 @@ export const META_PIXEL_CONNECT_ORIGIN = "https://www.facebook.com";
 
 const META_PIXEL_ID_DEFAULT = "956632320296778";
 const META_PIXEL_INITIAL_TRACKED_FLAG = "__ncwMetaPixelInitialTracked";
+
+/** Set on window once Lead has been sent for this document. */
+export const META_LEAD_WINDOW_FLAG = "__ncwMetaLeadTracked";
+
+/**
+ * sessionStorage key for the Lead visit. Survives a reload and a React
+ * remount in the same tab, and resets when the tab closes.
+ */
+const META_LEAD_SESSION_KEY = "ncwMetaLead";
+
+const META_EVENT_ID_PATTERN = /^[A-Za-z0-9_-]{8,80}$/;
+
+declare global {
+  interface Window {
+    fbq?: (
+      command: "track",
+      event: "PageView" | "Lead" | "Contact",
+      params?: Record<string, unknown>,
+      options?: { eventID?: string }
+    ) => void;
+  }
+}
 
 /**
  * Marketing paths whose URL can carry a person's confirmation code. The
@@ -144,4 +175,113 @@ export function decideMetaPageView(input: {
     return { track: false, nextTrackedKey: input.trackedKey, consumeInitial: false };
   }
   return { track: true, nextTrackedKey: input.locationKey, consumeInitial: false };
+}
+
+function isMetaPixelEventId(value: string): boolean {
+  return META_EVENT_ID_PATTERN.test(value);
+}
+
+/**
+ * Whether to send fbq('track', 'Lead') for this address.
+ *
+ * Only the Get Started page (/onboard and /es/onboard). Later onboarding
+ * steps stay off. A re-render, a Strict Mode remount, and a reload in the
+ * same tab do not send another Lead: the caller passes alreadyFired from
+ * the window flag or the session record.
+ */
+export function decideMetaLead(input: {
+  pathname: string;
+  fbqReady: boolean;
+  alreadyFired: boolean;
+}): { fire: boolean } {
+  if (!input.fbqReady || input.alreadyFired) return { fire: false };
+  if (metaPixelLocationKey(input.pathname, "") === null) return { fire: false };
+  const path = withoutSpanishPrefix(browserPath(input.pathname));
+  if (path !== "/onboard") return { fire: false };
+  return { fire: true };
+}
+
+export function metaLeadAlreadyFired(input: {
+  windowFlag: boolean;
+  storedEventId: string | null;
+}): boolean {
+  return input.windowFlag || input.storedEventId !== null;
+}
+
+/** eventID saved for this tab, or null when this visit has not fired Lead. */
+export function readMetaLeadEventId(
+  memory: { getItem(key: string): string | null } | null
+): string | null {
+  if (!memory) return null;
+  let raw: string | null;
+  try {
+    raw = memory.getItem(META_LEAD_SESSION_KEY);
+  } catch {
+    return null;
+  }
+  if (!raw) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object") return null;
+  const eventId = (parsed as { eventId?: unknown }).eventId;
+  if (typeof eventId !== "string") return null;
+  const trimmed = eventId.trim();
+  return isMetaPixelEventId(trimmed) ? trimmed : null;
+}
+
+/**
+ * Id to pass as the pixel eventID. Reuses the visit's id so a second call
+ * dedupes. createId is only called when there is no stored id.
+ */
+export function metaPixelEventId(existing: string | null, createId: () => string): string {
+  if (existing && isMetaPixelEventId(existing)) return existing;
+  const created = createId();
+  if (isMetaPixelEventId(created)) return created;
+  const cleaned = created.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 80);
+  if (isMetaPixelEventId(cleaned)) return cleaned;
+  return "leadvisit";
+}
+
+function rememberMetaLeadVisit(
+  memory: { setItem(key: string, value: string): void } | null,
+  eventId: string
+): void {
+  if (!memory) return;
+  try {
+    memory.setItem(META_LEAD_SESSION_KEY, JSON.stringify({ eventId }));
+  } catch {
+    // sessionStorage can throw in private mode. The window flag still
+    // stops a second fire in this document.
+  }
+}
+
+export function markMetaLeadFired(
+  store: Record<string, unknown>,
+  memory: { setItem(key: string, value: string): void } | null,
+  eventId: string
+): void {
+  store[META_LEAD_WINDOW_FLAG] = true;
+  rememberMetaLeadVisit(memory, eventId);
+}
+
+/**
+ * Arguments for fbq('track', name, {}, {eventID}). eventID is the browser
+ * spelling. Conversions API uses event_id for the same idea, on a different
+ * dataset, and this helper never talks to that pipeline.
+ */
+export function metaStandardEventArgs(
+  eventName: "Lead" | "Contact",
+  eventId: string
+): {
+  command: "track";
+  eventName: "Lead" | "Contact";
+  params: Record<string, never>;
+  options: { eventID: string };
+} {
+  const params: Record<string, never> = {};
+  return { command: "track", eventName, params, options: { eventID: eventId } };
 }

@@ -232,6 +232,7 @@ export function CtaBanner({
   ctaHref = "/onboard",
   secondaryLabel,
   secondaryHref,
+  secondaryMetaEvent,
   className,
   tone = "dark"
 }: {
@@ -239,9 +240,11 @@ export function CtaBanner({
   subtitle?: string;
   ctaLabel?: string;
   ctaHref?: string;
-  /** Optional second action, used by the homepage to keep the demo call. */
+  /** Optional second action. The homepage uses it to open Get Started. */
   secondaryLabel?: string;
   secondaryHref?: string;
+  /** Sent on the second action when the base pixel is already loaded. */
+  secondaryMetaEvent?: "Contact";
   className?: string;
   tone?: "dark" | "light";
 }) {
@@ -273,10 +276,11 @@ export function CtaBanner({
           {secondaryLabel && secondaryHref && (
             <TrackedCtaLink
               href={secondaryHref}
-              asAnchor
+              asAnchor={!secondaryHref.startsWith("/") || secondaryHref.startsWith("//")}
               variant={light ? "outline" : "secondary"}
               event="demo_call_click"
               eventProps={{ source: "banner" }}
+              metaEvent={secondaryMetaEvent}
               className="w-full text-center sm:w-auto"
             >
               <Phone className="mr-2 inline h-4 w-4 align-text-bottom" aria-hidden />

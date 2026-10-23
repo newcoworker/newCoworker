@@ -33,6 +33,7 @@ code. Record drift here so the next reassessment does not copy a stale comment.
   `script-src` (Report-Only only). The report-only policy allows
   `https://connect.facebook.net` on `script-src` and `connect-src`, and
   `https://www.facebook.com` on `connect-src` and `img-src`.
+- **#6, 2026-10-23.** `/onboard` and `/es/onboard` now load that same pixel and send one Lead event per browser visit. Homepage buttons that used to dial the demo line open that page and may send a Contact event on the click. `/onboard/questionnaire`, `/onboard/success`, `/dashboard`, `/admin`, `/login`, `/signup`, `/widget`, and tokenized customer links still do not load it. Reassessment must not copy the 2026-10-06 exclusion of `/onboard` as if the whole prefix were off.
 - **#1, 2026-10-07.** The submitted comment lists the old OAuth broker as a
   trust boundary. The product no longer calls it. Google and Microsoft
   workspace tokens are held on our rows. Reassessment must not copy that

@@ -1,6 +1,7 @@
 "use client";
 
 import { track } from "@vercel/analytics";
+import { metaPixelEventId, metaStandardEventArgs } from "@/lib/marketing/meta-pixel";
 import { CtaLink, type CtaLinkProps } from "./CtaLink";
 
 /**
@@ -16,14 +17,26 @@ import { CtaLink, type CtaLinkProps } from "./CtaLink";
 export type TrackedCtaLinkProps = CtaLinkProps & {
   event: string;
   eventProps?: Record<string, string>;
+  /**
+   * Standard Meta event sent on click when the base pixel is already loaded.
+   * Contact is the homepage call button, which now opens /onboard. If fbq
+   * is not ready yet, the click still navigates and Lead on that page is
+   * the conversion.
+   */
+  metaEvent?: "Contact";
 };
 
-export function TrackedCtaLink({ event, eventProps, onClick, ...rest }: TrackedCtaLinkProps) {
+export function TrackedCtaLink({ event, eventProps, metaEvent, onClick, ...rest }: TrackedCtaLinkProps) {
   return (
     <CtaLink
       {...rest}
       onClick={() => {
         track(event, eventProps);
+        if (metaEvent === "Contact" && typeof window.fbq === "function") {
+          const eventId = metaPixelEventId(null, () => crypto.randomUUID());
+          const tracked = metaStandardEventArgs("Contact", eventId);
+          window.fbq(tracked.command, tracked.eventName, tracked.params, tracked.options);
+        }
         onClick?.();
       }}
     />
