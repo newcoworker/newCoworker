@@ -207,6 +207,8 @@ import {
   prepareSmsBody
 } from "../_shared/ai_flows/compliance.ts";
 import {
+  cadenceGreetingName,
+  cadenceIdempotencySuffix,
   continueAfterCadenceSend,
   decideFollowUp,
   defaultFirstWeekCadence,
@@ -2681,7 +2683,10 @@ async function followUpCadenceStep(
     connected: false,
     humanReplied,
     optedOut,
-    leadName: action.name
+    leadName: cadenceGreetingName(
+      action.name,
+      typeof scope.vars.lead_name === "string" ? scope.vars.lead_name : ""
+    )
   };
   const decision = decideFollowUp({ cadence, state: prior, facts });
   const persist = (state: CadenceRuntimeState) => {
@@ -2700,29 +2705,45 @@ async function followUpCadenceStep(
     };
   }
   persist({ ...prior, anchorMs: decision.state.anchorMs });
+  const touchKey = cadenceIdempotencySuffix(prior, decision);
   const sent =
     decision.action === "send_sms"
       ? await sendSmsStep(supabase, run, index, scope, {
           kind: "send_sms",
           to: dial ?? action.phone,
-          body: decision.body
+          body: decision.body,
+          idempotencySuffix: touchKey
         })
       : await sendEmailStep(supabase, run, index, scope, {
           kind: "send_email",
           to: email,
           subject: decision.subject,
           body: decision.body,
-          attachScreenshot: false
+          attachScreenshot: false,
+          idempotencySuffix: touchKey
         });
   if (sent.kind === "defer") return sent;
-  if (sent.kind !== "ok") return sent;
-  const skipped = sent.skipped ? String((sent.result as { skipped?: unknown } | undefined)?.skipped ?? "") : "";
+  // A permanent rejection of this one payload (kind "fail") must not fail the
+  // run. That would end every later touch, including the other channel.
+  // Skip this touch and keep the schedule. A throw from the sender is
+  // transient and still retries this same touch with the same idempotency key.
+  if (sent.kind === "fail") {
+    appendActionTaken(scope, `follow-up touch was not sent (${sent.error})`);
+  } else if (sent.kind !== "ok") {
+    return sent;
+  }
+  const skipped =
+    sent.kind === "ok" && sent.skipped
+      ? String((sent.result as { skipped?: unknown } | undefined)?.skipped ?? "")
+      : "";
   const status =
-    !sent.skipped
-      ? "sent"
-      : skipped === "recipient_opted_out" || skipped === DO_NOT_CONTACT_SKIP_REASON
-        ? "opted_out"
-        : "skipped";
+    sent.kind === "fail"
+      ? "skipped"
+      : !sent.skipped
+        ? "sent"
+        : skipped === "recipient_opted_out" || skipped === DO_NOT_CONTACT_SKIP_REASON
+          ? "opted_out"
+          : "skipped";
   const settled = continueAfterCadenceSend({
     cadence,
     sentState: decision.state,
@@ -2730,7 +2751,7 @@ async function followUpCadenceStep(
     status
   });
   if (settled.kind === "retry") {
-    return { kind: "fail", error: "follow_up_cadence: the send did not land" };
+    throw new Error("follow_up_cadence: the send did not land");
   }
   persist(settled.state);
   if (settled.kind === "finish") {
@@ -2809,7 +2830,7 @@ async function followUpHumanReplied(
         filters: [
           { column: "business_id", op: "eq", value: businessId },
           { column: "direction", op: "eq", value: "inbound" },
-          { column: "from_email", op: "ilike", value: email },
+          { column: "from_email", op: "ilike", value: emailIlikePattern(email) },
           { column: "created_at", op: "gt", value: sinceIso }
         ],
         limit: 1
@@ -2821,7 +2842,7 @@ async function followUpHumanReplied(
         .select("id")
         .eq("business_id", businessId)
         .eq("direction", "inbound")
-        .ilike("from_email", email)
+        .ilike("from_email", emailIlikePattern(email))
         .gt("created_at", sinceIso)
         .limit(1);
       if (error) throw new Error(`follow-up email reply lookup: ${error.message}`);
@@ -7357,7 +7378,7 @@ async function sendSmsStep(
   run: RunRow,
   index: number,
   scope: Scope,
-  action: Extract<StepAction, { kind: "send_sms" }>
+  action: Extract<StepAction, { kind: "send_sms" }> & { idempotencySuffix?: string }
 ): Promise<StepOutcome> {
   // A templated recipient that resolved to nothing usable (lead had no phone,
   // or the self-number scrub cleared a bogus extraction): skip the outreach
@@ -7877,7 +7898,11 @@ async function sendSmsStep(
       // itself keeps media sends off the RCS-first branch (an RCS payload
       // here is text-only).
       ...(mediaUrls.length > 0 ? { mediaUrls } : {}),
-      idempotencyKey: `aiflow:${run.id}:${index}`,
+      // A cadence touch adds its own suffix so later texts do not reuse this
+      // step's Telnyx key. Other sends leave the suffix unset.
+      idempotencyKey: action.idempotencySuffix
+        ? `aiflow:${run.id}:${index}:${action.idempotencySuffix}`
+        : `aiflow:${run.id}:${index}`,
       // Lead-facing texts go RCS-first for eligible tenants (Enterprise,
       // approved agent) with Telnyx-side SMS fallback. Internal teammate
       // texts stay plain SMS, the branded business agent shouldn't be the
@@ -8291,7 +8316,7 @@ async function sendEmailStep(
   run: RunRow,
   index: number,
   scope: Scope,
-  action: Extract<StepAction, { kind: "send_email" }>
+  action: Extract<StepAction, { kind: "send_email" }> & { idempotencySuffix?: string }
 ): Promise<StepOutcome> {
   // The planner resolved a TEMPLATED recipient to nothing usable (the lead has
   // no email on file yet). Mirror the send_sms / send_whatsapp skip path so a
@@ -8348,6 +8373,8 @@ type FlowEmailArgs = {
   /** Sign with the branded platform signature (platform mail only). */
   brandedSignature?: boolean;
   fromConnectionId?: string;
+  /** Extra key segment so one flow step can send more than once (a cadence). */
+  idempotencySuffix?: string;
 };
 
 /** Bucket business documents (including filed agent artifacts) live in. */
@@ -8569,7 +8596,9 @@ async function deliverFlowEmail(
       Authorization: `Bearer ${apiKey}`,
       "Content-Type": "application/json",
       // Resend de-duplicates on retry, mirroring the Telnyx idempotency keys.
-      "Idempotency-Key": `aiflow-email/${run.id}/${index}`
+      "Idempotency-Key": action.idempotencySuffix
+        ? `aiflow-email/${run.id}/${index}/${action.idempotencySuffix}`
+        : `aiflow-email/${run.id}/${index}`
     },
     body: JSON.stringify({
       from: fromHeader,

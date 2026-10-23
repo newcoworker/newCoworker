@@ -28,6 +28,7 @@
  * by validateDefinitionSemantics, so the two reply reactions never compete
  * on one flow.
  */
+import { emailIlikePattern } from "../contact_key.ts";
 import { isTestModeTrigger } from "./test_mode.ts";
 
 /** `context.canceled.by` marker for a stop-on-response cancel. */
@@ -144,7 +145,7 @@ export async function stopRunsOnEmailResponse(
       .select("id, flow_id, status, context, revision")
       .eq("business_id", businessId)
       .in("status", [...STOPPABLE_STATUSES])
-      .filter("context->vars->>lead_email", "ilike", email)
+      .filter("context->vars->>lead_email", "ilike", emailIlikePattern(email))
       .limit(MAX_RUNS_PER_EVENT);
     if (error) {
       console.error("response_stop: email run lookup", error);

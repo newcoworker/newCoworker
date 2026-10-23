@@ -7,6 +7,11 @@ import type { AiFlowDefinition, FlowStep } from "@/lib/ai-flows/schema";
 
 const DROP_IDS = new Set(["s_wait_reply", "s_followup_book"]);
 
+const FIRST_NAME_FIELD = {
+  name: "lead_first_name",
+  description: "The lead's first name only. If you only have a full name, use its first word."
+};
+
 const GOAL_EVENTS = [
   { kind: "appointment_booked" as const },
   { kind: "tag_added" as const, tag: "Signed up" },
@@ -23,6 +28,25 @@ function cadenceStep(): FlowStep {
     nameVar: "lead_first_name",
     when: { var: "warm_call_outcome_continue", notEquals: "no" }
   };
+}
+
+function ensureLeadFirstName(steps: FlowStep[]): boolean {
+  let changed = false;
+  for (const step of steps) {
+    if (step.type === "extract_text") {
+      const hasLead = step.fields.some((field) => field.name === "lead_name" || field.name === "lead_phone");
+      if (hasLead && !step.fields.some((field) => field.name === "lead_first_name")) {
+        step.fields.push(FIRST_NAME_FIELD);
+        changed = true;
+      }
+    } else if (step.type === "branch") {
+      for (const arm of step.branches) {
+        if (ensureLeadFirstName(arm.steps)) changed = true;
+      }
+      if (ensureLeadFirstName(step.else)) changed = true;
+    }
+  }
+  return changed;
 }
 
 function sameCadence(step: FlowStep): boolean {
@@ -83,7 +107,7 @@ export function patchHqMetaLeadDefinition(definition: AiFlowDefinition): {
 } {
   const stripped = strip(structuredClone(definition.steps));
   const steps = stripped.steps;
-  let changed = stripped.removed;
+  let changed = stripped.removed || ensureLeadFirstName(steps);
 
   const cadenceAt = steps.findIndex((step) => step.id === "s_cadence");
   const goalAt = steps.findIndex((step) => step.type === "goal" && step.id === "s_goal_booked");

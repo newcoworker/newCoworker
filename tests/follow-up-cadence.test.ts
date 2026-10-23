@@ -14,6 +14,8 @@ import {
   DECAY_DELAYS,
   FIRST_WEEK_DELAYS,
   buildLeadFollowUpCadence,
+  cadenceGreetingName,
+  cadenceIdempotencySuffix,
   cadenceProblems,
   continueAfterCadenceSend,
   decideFollowUp,
@@ -589,6 +591,67 @@ describe("runtime state and contact checks", () => {
     expect(usableEmail("none")).toBe(false);
     expect(usableEmail("not-an-email")).toBe(false);
     expect(usableEmail("")).toBe(false);
+  });
+});
+
+describe("cadence send identity", () => {
+  const cadence = hqDecayCadence();
+  const anchor = Date.parse("2026-06-15T22:00:00.000Z");
+
+  it("keeps one key per touch, with a separate key for the opening email", () => {
+    const prior = state();
+    const opening = decideFollowUp({
+      cadence,
+      state: prior,
+      facts: facts({ hasPhone: false })
+    });
+    expect(opening.action).toBe("send_email");
+    if (opening.action !== "send_email") return;
+    expect(cadenceIdempotencySuffix(prior, opening)).toBe("open");
+
+    const smsPrior = state({ anchorMs: anchor });
+    expect(
+      cadenceIdempotencySuffix(smsPrior, {
+        action: "send_sms",
+        body: "hi",
+        state: state({ index: 1, anchorMs: anchor, smsCount: 1 })
+      })
+    ).toBe("t0");
+
+    const again = state({ index: 2, openingEmailSent: true });
+    expect(
+      cadenceIdempotencySuffix(again, {
+        action: "send_email",
+        subject: "s",
+        body: "b",
+        state: state({ index: 3, openingEmailSent: true })
+      })
+    ).toBe("t2");
+    expect(
+      cadenceIdempotencySuffix(state({ index: 2 }), {
+        action: "send_email",
+        subject: "s",
+        body: "b",
+        state: state({ index: 2, openingEmailSent: false })
+      })
+    ).toBe("t2");
+    expect(
+      cadenceIdempotencySuffix(state({ index: 2 }), {
+        action: "send_email",
+        subject: "s",
+        body: "b",
+        state: state({ index: 4, openingEmailSent: true })
+      })
+    ).toBe("t2");
+  });
+
+  it("uses the first name, then the first word of the full name", () => {
+    expect(cadenceGreetingName(" Ada ", "Lane")).toBe("Ada");
+    expect(cadenceGreetingName("", "Ada Lane")).toBe("Ada");
+    expect(cadenceGreetingName("none", "{Ada} Lane")).toBe("Ada");
+    expect(cadenceGreetingName("NONE", "none")).toBe("NONE");
+    expect(cadenceGreetingName("  ", "")).toBe("");
+    expect(cadenceGreetingName("none", "  ")).toBe("none");
   });
 });
 

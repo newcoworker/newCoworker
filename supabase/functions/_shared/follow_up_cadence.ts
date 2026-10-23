@@ -619,6 +619,35 @@ export function decideFollowUp(input: {
   };
 }
 
+/**
+ * Suffix for the provider idempotency key of this send. A retry of the same
+ * touch reuses it. The next touch, and the opening email, get their own.
+ */
+export function cadenceIdempotencySuffix(
+  prior: CadenceRuntimeState,
+  decision: Extract<CadenceDecision, { action: "send_sms" | "send_email" }>
+): string {
+  const opening =
+    decision.action === "send_email" &&
+    !prior.openingEmailSent &&
+    decision.state.openingEmailSent &&
+    decision.state.index === prior.index;
+  return opening ? "open" : `t${prior.index}`;
+}
+
+/**
+ * Name to put in the greeting. The step's name var wins. When it is empty,
+ * use the first word of the full name so a lead stored only as "Ada Lane"
+ * is not greeted as "there".
+ */
+export function cadenceGreetingName(primary: string, fullName: string): string {
+  const direct = primary.trim();
+  if (direct && direct.toLowerCase() !== "none") return direct;
+  const full = fullName.trim();
+  if (!full || full.toLowerCase() === "none") return direct;
+  return full.split(/\s+/)[0].replace(/[{}]/g, "");
+}
+
 export type CadenceSendStatus = "sent" | "opted_out" | "skipped" | "failed";
 
 /**

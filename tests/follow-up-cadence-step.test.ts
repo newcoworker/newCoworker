@@ -396,6 +396,83 @@ describe("patchHqMetaLeadDefinition", () => {
     expect(() => parseAiFlowDefinition(patched.definition)).not.toThrow();
   });
 
+  it("adds a first-name field when a lead extract is missing one", () => {
+    const def = leadFlow(
+      [
+        {
+          id: "s_notes",
+          type: "extract_text",
+          fields: [{ name: "lead_notes", description: "notes" }]
+        },
+        {
+          id: "s_who",
+          type: "extract_text",
+          fields: [
+            { name: "lead_name", description: "name" },
+            { name: "lead_phone", description: "phone" },
+            { name: "lead_email", description: "email" }
+          ]
+        },
+        warm(),
+        {
+          id: "s_gate",
+          type: "branch",
+          question: "Which path?",
+          branches: [
+            {
+              id: "b1",
+              label: "Phone",
+              condition: { var: "lead_phone", notEquals: "none" },
+              steps: [
+                {
+                  id: "s_phone",
+                  type: "extract_text",
+                  fields: [{ name: "lead_phone", description: "phone" }]
+                }
+              ]
+            }
+          ],
+          else: [
+            {
+              id: "s_name",
+              type: "extract_text",
+              fields: [{ name: "lead_name", description: "name" }]
+            }
+          ]
+        }
+      ],
+      { stopOnResponse: true }
+    );
+    const patched = patchHqMetaLeadDefinition(def);
+    expect(patched.changed).toBe(true);
+    const notes = patched.definition.steps.find((step) => step.id === "s_notes");
+    expect(notes && notes.type === "extract_text" && notes.fields.map((field) => field.name)).toEqual([
+      "lead_notes"
+    ]);
+    const who = patched.definition.steps.find((step) => step.id === "s_who");
+    expect(who && who.type === "extract_text" && who.fields.map((field) => field.name)).toEqual([
+      "lead_name",
+      "lead_phone",
+      "lead_email",
+      "lead_first_name"
+    ]);
+    const gate = patched.definition.steps.find((step) => step.id === "s_gate");
+    if (!gate || gate.type !== "branch") throw new Error("missing gate");
+    const phone = gate.branches[0]?.steps[0];
+    const named = gate.else[0];
+    expect(phone && phone.type === "extract_text" && phone.fields.map((field) => field.name)).toEqual([
+      "lead_phone",
+      "lead_first_name"
+    ]);
+    expect(named && named.type === "extract_text" && named.fields.map((field) => field.name)).toEqual([
+      "lead_name",
+      "lead_first_name"
+    ]);
+    expect(phone && phone.type === "extract_text" && phone.fields[1]?.description).toContain("first name");
+    expect(() => parseAiFlowDefinition(patched.definition)).not.toThrow();
+    expect(patchHqMetaLeadDefinition(patched.definition).changed).toBe(false);
+  });
+
   it("replaces a step that reused the cadence id", () => {
     const def = leadFlow([
       extract(),

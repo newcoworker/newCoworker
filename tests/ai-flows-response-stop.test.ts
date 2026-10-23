@@ -309,6 +309,19 @@ describe("stopRunsOnEmailResponse", () => {
     expect(calls.some((c) => c.table === "ai_flow_runs" && c.name === "or")).toBe(false);
   });
 
+  it("escapes like wildcards so an underscore is not another person", async () => {
+    const { db, calls } = makeDb([{ data: [], error: null }]);
+    expect(await stopRunsOnEmailResponse(db, BIZ, "First_Last%@ex\\ample.com")).toEqual({
+      stoppedRuns: 0
+    });
+    const filter = calls.find((c) => c.name === "filter");
+    expect(filter?.args).toEqual([
+      "context->vars->>lead_email",
+      "ilike",
+      "first\\_last\\%@ex\\\\ample.com"
+    ]);
+  });
+
   it("never throws when the client blows up", async () => {
     const err = vi.spyOn(console, "error").mockImplementation(() => {});
     const db = {

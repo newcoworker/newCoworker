@@ -5,7 +5,7 @@ metadata:
   node_type: memory
   type: project
   originSessionId: b59ec4b9-01b8-4bc1-8f5c-2729fd0f5600
-  modified: 2026-10-06T23:20:00.000Z
+  modified: 2026-10-23T23:30:00.000Z
 ---
 
 Since 2026-08-07 the audit workflow runs
@@ -85,3 +85,11 @@ The only root path was `mammoth@1.13.0` (`argparse: ~1.0.3`) to
 `js-yaml` was already on 2.0.1. Do not raise the override to argparse
 3 (it dropped the camelCase CLI aliases `bin/mammoth` still calls),
 and do not pin `sprintf-js` itself. Do not allowlist it.
+
+**Cleared 2026-10-23:** `body-parser` 2.4.0 is the first release outside
+`GHSA-27r3-jxmh-p828` (DoS from trailing bytes after a compressed body,
+affected 2.3.0). `vps/data-api` (express `body-parser` ^2.2.1) and
+`vps/aiflow-render` (^2.3.0) were on 2.3.0. `npm update body-parser` in
+each tree reaches 2.4.0 with no override. Do not allowlist it.
+`vps/aiflow-render` still reports a pre-existing moderate `ip-address`
+advisory. High and above is what fails the audit job.
