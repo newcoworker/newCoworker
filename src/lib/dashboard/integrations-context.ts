@@ -28,6 +28,7 @@ import { setmoreSettingsActive } from "@/lib/setmore/link";
 import { getPublicSetmoreConnection, type PublicSetmoreConnection } from "@/lib/db/setmore-connections";
 import { getPublicCaldavConnection } from "@/lib/db/caldav-connections";
 import { getPublicMetaConnection } from "@/lib/db/meta-connections";
+import { getPublicAgelessConnection } from "@/lib/db/ageless-connections";
 import { getPublicWhatsAppConnection } from "@/lib/db/whatsapp-connections";
 import { getPublicZoomConnection } from "@/lib/db/zoom-connections";
 import { getPublicSlackConnection } from "@/lib/db/slack-connections";
@@ -65,6 +66,7 @@ export type IntegrationsContext = {
   setmoreConnection: PublicSetmoreConnection | null;
   caldavConnection: Awaited<ReturnType<typeof getPublicCaldavConnection>>;
   metaConnection: Awaited<ReturnType<typeof getPublicMetaConnection>>;
+  agelessConnection: Awaited<ReturnType<typeof getPublicAgelessConnection>>;
   whatsappConnection: Awaited<ReturnType<typeof getPublicWhatsAppConnection>>;
   zoomConnection: Awaited<ReturnType<typeof getPublicZoomConnection>>;
   /**
@@ -151,6 +153,7 @@ export async function loadIntegrationsContext(
     setmoreConnection: businessId ? await getPublicSetmoreConnection(businessId) : null,
     caldavConnection: businessId ? await getPublicCaldavConnection(businessId) : null,
     metaConnection: businessId ? await getPublicMetaConnection(businessId) : null,
+    agelessConnection: businessId ? await getPublicAgelessConnection(businessId) : null,
     whatsappConnection: businessId ? await getPublicWhatsAppConnection(businessId) : null,
     zoomConnection: businessId ? await getPublicZoomConnection(businessId) : null,
     googleMeetEnabled: businessRow?.google_meet_enabled === true,
@@ -335,6 +338,11 @@ export function computeIntegrationStatuses(
         : disconnected,
     caldav: connectedOrReconnect(ctx.caldavConnection, connected, disconnected),
     meta: metaStatus,
+    ageless: !ctx.agelessConnection
+      ? disconnected
+      : ctx.agelessConnection.is_active
+        ? connected
+        : { state: "attention", label: "Paused" },
     whatsapp: whatsappStatus,
     zoom: zoomStatus,
     slack: slackStatus,

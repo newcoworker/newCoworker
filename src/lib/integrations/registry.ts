@@ -24,6 +24,7 @@ import {
   KeyRound,
   Mail,
   Megaphone,
+  Camera,
   MessageCircle,
   MessagesSquare,
   Video
@@ -43,6 +44,7 @@ export type IntegrationSlug =
   | "setmore"
   | "caldav"
   | "meta"
+  | "ageless"
   | "whatsapp"
   | "zoom"
   | "custom"
@@ -180,6 +182,14 @@ export const INTEGRATIONS: IntegrationDef[] = [
     benefit:
       "Connect your Facebook Page and every new ad lead starts your webhook AiFlows within seconds, no Zapier or Make account needed.",
     icon: Megaphone
+  },
+  {
+    slug: "ageless",
+    name: "Ageless AI",
+    category: "Lead sources",
+    benefit:
+      "Save each Ageless AI selfie upload as a contact tagged Ageless AI, and start your lead follow-up.",
+    icon: Camera
   },
   {
     slug: "whatsapp",
