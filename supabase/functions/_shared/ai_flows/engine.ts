@@ -788,7 +788,7 @@ const LEAD_NAME_KEYS = [
   "name"
 ] as const;
 
-const LEAD_EMAIL_KEYS = [
+export const LEAD_EMAIL_KEYS = [
   "lead_email",
   "contact_email",
   "seller_email",

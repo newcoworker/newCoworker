@@ -205,6 +205,50 @@ describe("intakeSystemInstruction", () => {
     expect(withTransfer).not.toContain("call you right back");
   });
 
+  it("speaks RealEstateAgents.com for a ReferralExchange lead, and forbids the vendor name", () => {
+    const persona =
+      "Hi, we're following up on your inquiry through ReferralExchange. Is now a good moment?";
+    const note = "Their name: Pat. They inquired about selling in Mesa (source: Referral Exchange).";
+    const instr = intakeSystemInstruction(
+      "Amy Laidlaw",
+      persona,
+      "America/Phoenix",
+      [],
+      false,
+      undefined,
+      true,
+      note
+    );
+    const opener = /Open with this, warmly and naturally: "([^"]*)"/.exec(instr)?.[1] ?? "";
+    expect(opener).toContain("RealEstateAgents.com");
+    expect(opener).not.toContain("ReferralExchange");
+    expect(opener).not.toContain("Never say");
+    expect(instr).toContain(
+      "What you ALREADY KNOW about this person: Their name: Pat. They inquired about selling in Mesa (source: RealEstateAgents.com)."
+    );
+    expect(instr).not.toContain("source: Referral");
+    expect(instr).toContain('Never say "ReferralExchange"');
+    expect(instr.split('Never say "ReferralExchange"').length - 1).toBe(1);
+  });
+
+  it("leaves an unmapped source name in the opening line and the briefing", () => {
+    const persona = "Hi, we're following up on your inquiry through Clever.";
+    const note = "source: Clever.";
+    const instr = intakeSystemInstruction(
+      "Amy Laidlaw",
+      persona,
+      "America/Phoenix",
+      [],
+      false,
+      undefined,
+      true,
+      note
+    );
+    expect(instr).toContain(persona);
+    expect(instr).toContain("source: Clever.");
+    expect(instr).not.toContain("Never say");
+  });
+
   it("a known-details note lands with a never-re-ask rule (any variant)", () => {
     const note = "Their name: Bryan. Property: 123 Main St.";
     for (const instr of [
@@ -434,6 +478,19 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
     });
     expect(text).toContain("Lead: Isiah Perez (+16232622189)");
     expect(text).not.toContain("Transferred via");
+  });
+
+  it("keeps the internal vendor name on the owner summary and the owner briefing", () => {
+    const note = "They inquired about selling in Mesa (source: ReferralExchange).";
+    const text = composeIntakeLeadSms({
+      ...base,
+      leadE164: "+16232622189",
+      known: { name: "Pat Example", leadSource: "ReferralExchange" },
+      flowContextNote: note
+    });
+    expect(text).toContain("Lead source: ReferralExchange");
+    expect(text).toContain(`Call briefing: ${note}`);
+    expect(text).not.toContain("RealEstateAgents.com");
   });
 
   it("renders the CRM identity lines the owner asked for", () => {
