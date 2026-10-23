@@ -42,6 +42,7 @@ type ScriptResult = {
 function scriptClient(results: ScriptResult[]) {
   let i = 0;
   const tables: string[] = [];
+  const selects: string[] = [];
   const next = () => results[i++] ?? { data: null, error: null };
   const from = vi.fn((table: string) => {
     tables.push(table);
@@ -49,6 +50,10 @@ function scriptClient(results: ScriptResult[]) {
     for (const method of ["select", "eq", "not", "or", "is", "update", "gte", "lt", "order", "limit"]) {
       b[method] = () => b;
     }
+    b.select = (columns: string) => {
+      selects.push(columns);
+      return b;
+    };
     const take = () => {
       const result = next();
       if ("reject" in result) return Promise.reject(result.reject);
@@ -59,7 +64,7 @@ function scriptClient(results: ScriptResult[]) {
       take().then(resolve, reject);
     return b;
   });
-  return { client: { from } as never, tables };
+  return { client: { from } as never, tables, selects };
 }
 
 function contact(tags: string[]) {
@@ -197,6 +202,51 @@ describe("findAttendanceTarget", () => {
     const found = await findAttendanceTarget(BIZ, "99", "uuid", "2026-10-22T15:00:00Z", client);
     expect(found.kind).toBe("ready");
     if (found.kind === "ready") expect(found.row.id).toBe("close");
+  });
+
+  it("loads the booked email and name, and ignores a blank or non-string value", async () => {
+    const present = scriptClient([
+      {
+        data: [
+          {
+            id: "row-1",
+            attendee_key: `phone:${PHONE}`,
+            start_at: "2026-10-22T15:00:00Z",
+            attendee_email: " Fred@Example.com ",
+            attendee_name: " Fred "
+          }
+        ],
+        error: null
+      }
+    ]);
+    const found = await findAttendanceTarget(BIZ, "99", "uuid", null, present.client);
+    expect(present.selects[0]).toContain("attendee_email");
+    expect(present.selects[0]).toContain("attendee_name");
+    expect(found.kind).toBe("ready");
+    if (found.kind === "ready") {
+      expect(found.row.attendeeEmail).toBe("Fred@Example.com");
+      expect(found.row.attendeeName).toBe("Fred");
+    }
+
+    const blank = scriptClient([
+      {
+        data: [
+          {
+            id: "row-1",
+            attendee_key: `phone:${PHONE}`,
+            start_at: "2026-10-22T15:00:00Z",
+            attendee_email: "  ",
+            attendee_name: 4
+          }
+        ],
+        error: null
+      }
+    ]);
+    const empty = await findAttendanceTarget(BIZ, "99", "uuid", null, blank.client);
+    if (empty.kind === "ready") {
+      expect(empty.row.attendeeEmail).toBeNull();
+      expect(empty.row.attendeeName).toBeNull();
+    }
   });
 });
 

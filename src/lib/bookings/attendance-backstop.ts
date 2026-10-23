@@ -9,9 +9,10 @@
  *
  * A meeting Zoom has no past record for (the host never started it) is left
  * unmarked: no tag and no flow. An empty participant list is the same. Tag
- * only when a past meeting exists and the list shows the guest joined (Call
- * Done, at least three minutes) or the meeting happened without the guest
- * (No-show).
+ * only when a past meeting exists and the list shows the booked contact
+ * joined (Call Done, at least three minutes) or the meeting happened
+ * without that contact (No-show). A note-taker in the room is not the
+ * contact. Email is matched first, then the display name.
  *
  * Quiet hours stay in the flow engine. This sweep only tags.
  * fireTagChangeEvents starts a flow that is watching the tag, and send_sms
@@ -28,6 +29,7 @@ import {
   type AttendanceTarget
 } from "@/lib/bookings/attendance";
 import {
+  attendanceContactFromBooking,
   decideGuestAttendance,
   type AttendanceStatus
 } from "@/lib/bookings/attendance-core";
@@ -218,7 +220,10 @@ export async function runAttendanceBackstop(
         .is("attendance_status", null)
         .gte("start_at", startFloor)
         .lte("start_at", startCeil)
-        .order("start_at", { ascending: true })
+        // Newest first. A meeting the host never started stays unmarked for
+        // the whole lookback, and an oldest-first scan would spend the batch
+        // on that backlog instead of a meeting that just ended.
+        .order("start_at", { ascending: false })
         .limit(SCAN)
     );
   } catch (err) {
@@ -389,7 +394,11 @@ async function considerDue(row: DueRow, deps: ConsiderDeps): Promise<void> {
     return;
   }
 
-  const decision = decideGuestAttendance(participants.participants, report.hostId);
+  const decision = decideGuestAttendance(
+    participants.participants,
+    report.hostId,
+    attendanceContactFromBooking(target.row)
+  );
   if (decision === "not_ready") {
     deps.summary.skipped += 1;
     return;

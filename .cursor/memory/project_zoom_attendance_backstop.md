@@ -19,8 +19,16 @@ past record into a No-show.
 
 Tag only when a past meeting exists and the participant list shows the guest
 (Call Done, at least 3 minutes) or the meeting happened without the guest
-(No-show). The first writer wins: the status update matches `attendance_status
-is null`, and `addAttendanceTag` does not fire when the tag is already there.
+(No-show). A note-taker does not count as the guest: "Fred's Notetaker" with
+Fred absent is a No-show. Match the booking's email first, then the display
+name. A bot never matches. A phone-only booking with no email and no name
+still treats any non-bot guest as the contact, because Zoom's participant
+list has no phone number.
+
+The first writer wins: the status update matches `attendance_status is null`,
+and `addAttendanceTag` does not fire when the tag is already there. The due
+scan is newest-first so a backlog of meetings the host never started cannot
+fill the batch ahead of one that just ended.
 
 The scope warning is dashboard kind `zoom_attendance_scope`. It fires from the
 webhook, from the cron's participant read, and from a token refresh or Zoom

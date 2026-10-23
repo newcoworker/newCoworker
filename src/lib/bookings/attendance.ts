@@ -31,7 +31,7 @@ import {
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
 const BOOKING_COLUMNS =
-  "id, attendee_key, start_at, attendance_status, attendance_source, attendance_zoom_uuid";
+  "id, attendee_key, attendee_email, attendee_name, start_at, attendance_status, attendance_source, attendance_zoom_uuid";
 
 /** One warning per business per day. Zoom retries must not fill the bell. */
 const SCOPE_WARNING_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -48,6 +48,12 @@ export type AttendanceTarget =
 
 type TagAttempt = "tagged" | "already" | "no_contact" | "cap" | "failed";
 
+function optionalText(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
 function rowFromDb(raw: Record<string, unknown>): AttendanceBookingCandidate | null {
   const id = typeof raw.id === "string" ? raw.id : "";
   const attendeeKey = typeof raw.attendee_key === "string" ? raw.attendee_key.trim() : "";
@@ -56,6 +62,8 @@ function rowFromDb(raw: Record<string, unknown>): AttendanceBookingCandidate | n
   return {
     id,
     attendeeKey,
+    attendeeEmail: optionalText(raw.attendee_email),
+    attendeeName: optionalText(raw.attendee_name),
     startAt,
     attendanceStatus: parseAttendanceStatus(raw.attendance_status),
     attendanceSource: parseAttendanceSource(raw.attendance_source),

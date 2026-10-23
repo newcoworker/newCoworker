@@ -20,6 +20,7 @@ type ScriptResult = {
 
 function scriptClient(results: ScriptResult[]) {
   let i = 0;
+  const orders: unknown[][] = [];
   const from = vi.fn(() => {
     const b: Record<string, unknown> = {};
     for (const method of [
@@ -38,6 +39,10 @@ function scriptClient(results: ScriptResult[]) {
     ]) {
       b[method] = () => b;
     }
+    b.order = (column: unknown, opts: unknown) => {
+      orders.push([column, opts]);
+      return b;
+    };
     const take = () => {
       const result = results[i++] ?? { data: [], error: null };
       if ("reject" in result) return Promise.reject(result.reject);
@@ -47,7 +52,7 @@ function scriptClient(results: ScriptResult[]) {
       take().then(resolve, reject);
     return b;
   });
-  return { from };
+  return { from, orders };
 }
 
 function dueRow(over: Record<string, unknown> = {}) {
@@ -138,6 +143,7 @@ describe("runAttendanceBackstop", () => {
       "uuid-1",
       attended.client
     );
+    expect(attended.client.orders).toEqual([["start_at", { ascending: false }]]);
     expect(attended.collaborators.logSystem).toHaveBeenCalledWith(
       expect.objectContaining({
         source: "zoom-attendance-backstop",
@@ -158,6 +164,44 @@ describe("runAttendanceBackstop", () => {
       "no_show",
       "uuid-1",
       missed.client
+    );
+  });
+
+  it("no-shows when a note-taker joined and the booked contact did not", async () => {
+    const fred = booking({ attendeeEmail: "fred@example.com", attendeeName: "Fred" });
+    const run = harness(dueAndRepair([dueRow()]), {
+      findTarget: vi.fn(async () => ({ kind: "ready" as const, row: fred })),
+      fetchParticipants: vi.fn(async () => ({
+        ok: true as const,
+        participants: [
+          ...hostOnly,
+          {
+            id: "bot",
+            userId: null,
+            email: null,
+            name: "Fred's Notetaker",
+            durationSeconds: 900,
+            status: "in_meeting"
+          },
+          {
+            id: "else",
+            userId: null,
+            email: "else@example.com",
+            name: "Someone Else",
+            durationSeconds: 900,
+            status: "in_meeting"
+          }
+        ]
+      }))
+    });
+    const summary = await runAttendanceBackstop(run.collaborators);
+    expect(summary).toMatchObject({ applied: 1, attended: 0, noShow: 1 });
+    expect(run.collaborators.commit).toHaveBeenCalledWith(
+      BIZ,
+      fred,
+      "no_show",
+      "uuid-1",
+      run.client
     );
   });
 

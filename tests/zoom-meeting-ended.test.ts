@@ -164,6 +164,62 @@ describe("handleZoomMeetingEnded", () => {
     expect(short.commit).toHaveBeenCalledWith(BIZ, row, "no_show", "uuid-1");
   });
 
+  it("does not count Fred's Notetaker, or a different person, as the booked contact", async () => {
+    const fred = { ...row, attendeeEmail: "fred@example.com", attendeeName: "Fred" };
+    const participants = [
+      {
+        id: "host-1",
+        userId: "host-1",
+        email: null,
+        name: "Host",
+        durationSeconds: 600,
+        status: "in_meeting"
+      },
+      {
+        id: "bot",
+        userId: null,
+        email: null,
+        name: "Fred's Notetaker",
+        durationSeconds: 900,
+        status: "in_meeting"
+      },
+      {
+        id: "else",
+        userId: null,
+        email: "else@example.com",
+        name: "Someone Else",
+        durationSeconds: 900,
+        status: "in_meeting"
+      }
+    ];
+    const missed = deps({
+      findTarget: vi.fn(async () => ({ kind: "ready" as const, row: fred })),
+      fetchParticipants: vi.fn(async () => ({ ok: true as const, participants }))
+    });
+    await handleZoomMeetingEnded(ended, missed);
+    expect(missed.commit).toHaveBeenCalledWith(BIZ, fred, "no_show", "uuid-1");
+
+    const stayed = deps({
+      findTarget: vi.fn(async () => ({ kind: "ready" as const, row: fred })),
+      fetchParticipants: vi.fn(async () => ({
+        ok: true as const,
+        participants: [
+          ...participants,
+          {
+            id: "fred",
+            userId: null,
+            email: "fred@example.com",
+            name: "Fred",
+            durationSeconds: 200,
+            status: "in_meeting"
+          }
+        ]
+      }))
+    });
+    await handleZoomMeetingEnded(ended, stayed);
+    expect(stayed.commit).toHaveBeenCalledWith(BIZ, fred, "attended", "uuid-1");
+  });
+
   it("does not tag when the booking is missing, manual, or already unknown", async () => {
     const missing = deps({ findTarget: vi.fn(async () => ({ kind: "no_booking" as const })) });
     expect(await handleZoomMeetingEnded(ended, missing)).toEqual({

@@ -20,6 +20,7 @@ import {
   type AttendanceTarget
 } from "@/lib/bookings/attendance";
 import {
+  attendanceContactFromBooking,
   decideGuestAttendance,
   type AttendanceStatus,
   type GuestAttendanceDecision
@@ -192,7 +193,8 @@ async function handleOneBusiness(
 
   const decision: GuestAttendanceDecision = decideGuestAttendance(
     fetched.participants,
-    fields.hostId
+    fields.hostId,
+    attendanceContactFromBooking(target.row)
   );
   if (decision === "not_ready") return endedResult("retry", businessId, true);
 
