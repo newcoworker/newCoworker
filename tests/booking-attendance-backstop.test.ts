@@ -166,7 +166,9 @@ describe("runAttendanceBackstop", () => {
     expect(attended.client.ltes).toEqual([
       ["start_at", new Date(NOW - 21 * 60 * 1000).toISOString()]
     ]);
-    expect(String(attended.client.ors[0])).toContain("attendance_checked_at.is.null");
+    expect(attended.client.ors[0]).toBe(
+      `attendance_checked_at.is.null,attendance_checked_at.lte."${new Date(NOW - 30 * 60 * 1000).toISOString()}"`
+    );
     expect(attended.collaborators.logSystem).toHaveBeenCalledWith(
       expect.objectContaining({
         source: "zoom-attendance-backstop",

@@ -34,6 +34,7 @@ import {
   decideGuestAttendance,
   type AttendanceStatus
 } from "@/lib/bookings/attendance-core";
+import { quoteFilterLiteral } from "@/lib/dashboard/keyset";
 import { fetchPastMeetingParticipants } from "@/lib/zoom/participants";
 import { fetchPastMeetingReport, type PastMeetingReport } from "@/lib/zoom/attendance-report";
 
@@ -235,7 +236,10 @@ export async function runAttendanceBackstop(
           .is("attendance_status", null)
           .gte("start_at", startFloor)
           .lte("start_at", startCeil)
-          .or(`attendance_checked_at.is.null,attendance_checked_at.lte.${recheckBefore}`)
+          // Quoted: "." and ":" in a timestamp split an or() filter.
+          .or(
+            `attendance_checked_at.is.null,attendance_checked_at.lte.${quoteFilterLiteral(recheckBefore)}`
+          )
           // Unchecked rows first, newest start among them. A row checked
           // recently is already excluded, so a never-started meeting cannot
           // sit in front of one that has not been tried.
