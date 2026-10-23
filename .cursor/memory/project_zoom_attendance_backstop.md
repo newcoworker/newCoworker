@@ -21,7 +21,7 @@ Tag only when a past meeting exists and the participant list shows the guest
 (Call Done, at least 3 minutes) or the meeting happened without the guest
 (No-show). A note-taker does not count as the guest: "Fred's Notetaker" with
 Fred absent is a No-show. Match the booking's email first, then the display
-name. A bot never matches. A phone-only booking with no email and no name
+name. A bot never matches. Role words such as "ai" and "assistant" apply to display names only. A real address such as jane@acme.ai or assistant@firm.com is the person. An address counts as a bot only when it contains a product name such as Fireflies. A phone-only booking with no email and no name
 still treats any non-bot guest as the contact, because Zoom's participant
 list has no phone number.
 

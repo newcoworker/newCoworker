@@ -130,6 +130,10 @@ function isHost(participant: PastMeetingParticipant, hostId: string): boolean {
  * and "Abbot" stay people. Bare "Fred" is the person: Fireflies labels its
  * bot "Fred's Notetaker" or includes "Fireflies". "Jamie" alone is the
  * Jamie product; "Jamie Smith" is a person.
+ *
+ * Role words stay on display names. An email is checked only for a product
+ * name, because jane@acme.ai and assistant@firm.com are real people. A
+ * display name that is itself an address follows the email rule.
  */
 const BOT_ROLE =
   /\b(?:notetakers?|note takers?|notes|recorders?|assistants?|ai|bots?)\b/;
@@ -152,11 +156,22 @@ function textIsAttendanceBot(text: string): boolean {
   return text === "jamie";
 }
 
+function vendorTextIsBot(text: string): boolean {
+  return text.length > 0 && BOT_VENDOR.test(text);
+}
+
+function looksLikeEmail(raw: string | null | undefined): boolean {
+  return typeof raw === "string" && raw.includes("@");
+}
+
 function isAttendanceBot(participant: PastMeetingParticipant): boolean {
-  return (
-    textIsAttendanceBot(botPlain(participant.name)) ||
-    textIsAttendanceBot(botPlain(participant.email))
-  );
+  const nameText = botPlain(participant.name);
+  if (looksLikeEmail(participant.name)) {
+    if (vendorTextIsBot(nameText)) return true;
+  } else if (textIsAttendanceBot(nameText)) {
+    return true;
+  }
+  return vendorTextIsBot(botPlain(participant.email));
 }
 
 function cleanEmail(value: string | null | undefined): string | null {

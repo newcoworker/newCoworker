@@ -279,6 +279,37 @@ describe("decideGuestAttendance", () => {
         fred
       )
     ).toBe("no_show");
+    expect(
+      decideGuestAttendance(
+        [host, person({ name: "notetaker@fireflies.ai", durationSeconds: 900 })],
+        "host-1",
+        fred
+      )
+    ).toBe("no_show");
+  });
+
+  it("does not treat a real .ai or role-word address as a recorder", () => {
+    expect(
+      decideGuestAttendance(
+        [host, person({ name: "Jane", email: "jane@acme.ai", durationSeconds: 600 })],
+        "host-1",
+        { email: "jane@acme.ai", name: "Jane" }
+      )
+    ).toBe("attended");
+    expect(
+      decideGuestAttendance(
+        [host, person({ name: "Pat", email: "assistant@firm.com", durationSeconds: 600 })],
+        "host-1",
+        { email: "assistant@firm.com", name: "Pat" }
+      )
+    ).toBe("attended");
+    expect(
+      decideGuestAttendance(
+        [host, person({ name: "ai.smith@gmail.com", durationSeconds: 600 })],
+        "host-1",
+        { email: "ai.smith@gmail.com", name: null }
+      )
+    ).toBe("attended");
   });
 
   it("still counts a real person whose name merely resembles a bot word", () => {
