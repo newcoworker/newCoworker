@@ -32,10 +32,19 @@ export type McpAuthUser = {
    * that behaved differently per assistant would be a policy nobody wrote.
    *
    * Optional so the 30-odd tools that do not care, and their tests, are
-   * untouched. Absent means the Claude connector, which is what every row
-   * predating the second route is.
+   * untouched. Absent means the shared /api/mcp route (the Claude connector
+   * historically, and any other client on that route). SMS thread labels do
+   * not use this field: they use oauthClientId.
    */
   client?: "claude" | "chatgpt";
+  /**
+   * OAuth client id from the access token (`cid`), when this app issued it.
+   * Send tools look up mcp_oauth_clients.client_name from it. Absent on
+   * legacy Supabase Auth JWTs and on tokens issued before the claim existed:
+   * those sends stay labeled "AI connector" rather than a guessed vendor.
+   * Never used for authorization.
+   */
+  oauthClientId?: string;
   /**
    * Set ONLY by the dashboard-chat bridge, and only when the platform admin
    * is running a turn under view-as: the business id their view-as cookie

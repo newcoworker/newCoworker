@@ -76,7 +76,8 @@ describe("access tokens", () => {
       userId: "user-1",
       email: "owner@example.com",
       aud: "https://app.example/api/mcp",
-      scope: "openid email"
+      scope: "openid email",
+      clientId: null
     });
     const [header, payload, sig] = token!.split(".");
     expect(verifyIssuedMcpAccessToken(`${header}.${payload}.${sig}x`, now)).toBeNull();
@@ -162,6 +163,27 @@ describe("access tokens", () => {
     expect(verifyIssuedMcpAccessToken(other!, now)).toBeNull();
     const notUrl = signMcpAccessToken(claims({ aud: "not a url" }), now);
     expect(verifyIssuedMcpAccessToken(notUrl!, now)).toBeNull();
+  });
+
+  it("round-trips the OAuth client id and ignores a junk one", () => {
+    process.env[KEY_ENV] = "test-key";
+    const now = 1_700_000_000_000;
+    const clientId = "22222222-2222-4222-8222-222222222222";
+    const token = signMcpAccessToken(claims({ clientId }), now);
+    expect(verifyIssuedMcpAccessToken(token!, now)?.clientId).toBe(clientId);
+
+    const junk = signMcpAccessToken(claims({ clientId: "not-a-uuid" }), now);
+    expect(verifyIssuedMcpAccessToken(junk!, now)?.clientId).toBeNull();
+
+    const token2 = signMcpAccessToken(claims(), now)!;
+    const [header, payload] = token2.split(".");
+    const decoded = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as Record<
+      string,
+      unknown
+    >;
+    decoded.cid = "also-not-a-uuid";
+    const badCid = Buffer.from(JSON.stringify(decoded)).toString("base64url");
+    expect(verifyIssuedMcpAccessToken(resign(header, badCid), now)?.clientId).toBeNull();
   });
 });
 

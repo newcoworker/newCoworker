@@ -117,7 +117,8 @@ export async function GET(
         lastError: m.lastError,
         source: m.source ?? null,
         channel: m.channel ?? "sms",
-        outboundLogId: m.outboundLogId ?? null
+        outboundLogId: m.outboundLogId ?? null,
+        connectorClientName: m.connectorClientName ?? null
       }))
     });
   } catch (err) {

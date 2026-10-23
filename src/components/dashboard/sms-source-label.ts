@@ -1,4 +1,5 @@
 import type { OutboundLogSource } from "@/lib/db/sms-history";
+import { connectorClientDisplayName } from "@/lib/mcp/connector-client-name";
 
 /**
  * Sender label for an outbound text, keyed by `sms_outbound_log.source`.
@@ -19,8 +20,8 @@ export const SMS_SOURCE_LABEL: Record<OutboundLogSource, string> = {
   owner_scheduled: "You · scheduled",
   api: "Assistant",
   voice_follow_up: "Assistant · call follow-up",
-  mcp: "Claude connector",
-  mcp_chatgpt: "ChatGPT app",
+  mcp: "AI connector",
+  mcp_chatgpt: "ChatGPT",
   dashboard_chat: "Assistant",
   owner_alert: "Coworker · urgent alert",
   voice_owner_summary: "Coworker · call summary",
@@ -35,7 +36,17 @@ export const SMS_SOURCE_LABEL: Record<OutboundLogSource, string> = {
  * `sms_inbound_jobs` carry no source, and a source value newer than this
  * build must still render something sensible.
  */
-export function smsSourceLabel(source: string | null | undefined): string {
+export function smsSourceLabel(
+  source: string | null | undefined,
+  connectorClientName?: string | null
+): string {
+  if (source === "mcp" || source === "mcp_chatgpt") {
+    // A stored OAuth client name wins. mcp_chatgpt without one is still
+    // ChatGPT, because that source only exists on the ChatGPT route.
+    // Plain `mcp` is shared by every other connector (Claude, Grok, and
+    // anything that signs in later), so an unknown client stays neutral.
+    return connectorClientDisplayName(connectorClientName) ?? SMS_SOURCE_LABEL[source];
+  }
   if (!source) return "Assistant";
   return SMS_SOURCE_LABEL[source as OutboundLogSource] ?? "Assistant";
 }

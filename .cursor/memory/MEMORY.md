@@ -62,6 +62,7 @@ Project memory store. Read the linked file before acting; do not re-derive a kno
 - [HQ postal-address waiver](project_hq_postal_address_waiver.md) - created Standard 2026-07-16, dossier said enterprise with no write, set to enterprise 2026-09-22 without moving the kvm1 box; postal waiver is the plan plus HQ_BUSINESS_ID; do not widen to other Standard tenants
 - [Supabase as an OAuth server](project_supabase_oauth_server_capabilities.md) - userinfo yes, CIMD no, accepts resource; shared aud
 - [MCP OAuth refresh lifetime](project_mcp_oauth_refresh_lifetime.md) - this app is the issuer; 90-day sliding HMAC refresh; older counters replay and do not revoke; existing clients re-authorize once
+- [MCP SMS client label](project_mcp_sms_client_label.md) - connector bubbles use the OAuth client name (cid on the access token, side table, not a column on sms_outbound_log); unknown clients say AI connector; calendar reminders compute trigger.call_when at send time; no recent-text guard
 - [next build does not typecheck tests](project_next_build_skips_test_typecheck.md) - run npx tsc --noEmit after editing tests
 - [callWindow skip resolves to not_placed](project_call_window_skip_not_placed_trap.md) - use defer, stop ladders on REACHED
 - [Roster member tags](project_roster_member_tags.md) - tags say what a teammate handles; fails safe to everyone

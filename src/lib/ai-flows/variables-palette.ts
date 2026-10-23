@@ -84,6 +84,12 @@ function channelFields(channel: string): VariablePaletteEntry[] {
         entry("{{trigger.starts_at}}", "when the event starts"),
         entry("{{trigger.ends_at}}", "when the event ends"),
         entry(
+          "{{trigger.call_when}}",
+          "how long until the event, in the guest's time (in about 80 minutes, at 10:30 AM)"
+        ),
+        entry("{{trigger.starts_at_local}}", "the start time as a clock in the guest's time (10:30 AM)"),
+        entry("{{trigger.event_timezone}}", "the event's timezone, when the calendar sent one"),
+        entry(
           "{{trigger.guest_email}}",
           "this guest's email, when the trigger runs once per guest"
         ),

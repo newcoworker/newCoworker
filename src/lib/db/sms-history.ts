@@ -30,6 +30,7 @@ import { decodeKeysetCursor, encodeKeysetCursor } from "@/lib/dashboard/keyset";
 import { isVpsReadMode, readMovedRows } from "@/lib/residency/read";
 import type { DataApiFilter } from "@/lib/residency/contract";
 import { softDeleteContentRows } from "@/lib/residency/row-delete";
+import { connectorNamesByOutboundId } from "@/lib/mcp/connector-names";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -150,6 +151,12 @@ export type SmsMessage = {
   source?: OutboundLogSource;
   /** Outbound log row id when this bubble came from `sms_outbound_log`. */
   outboundLogId?: string | null;
+  /**
+   * OAuth client name for an MCP send (`mcp` / `mcp_chatgpt`). Absent when
+   * the client was not recorded: the label then stays "AI connector" (or
+   * "ChatGPT" for the dedicated route).
+   */
+  connectorClientName?: string | null;
   /** Delivery channel; 'rcs' renders a channel badge in the thread UI. */
   channel?: "sms" | "rcs";
 };
@@ -359,6 +366,10 @@ export async function listMessagesForCustomerPage(
     }
     outboundRows = (outboundData as OutboundLogRow[] | null) ?? [];
   }
+  const connectorIds = outboundRows
+    .filter((row) => row.source === "mcp" || row.source === "mcp_chatgpt")
+    .map((row) => row.id);
+  const connectorNames = await connectorNamesByOutboundId(db, businessId, connectorIds);
   const rows = (data as SmsJobRow[] | null) ?? [];
   // Reverse to chronological order BEFORE expansion so the inbound/
   // outbound pairs land in the messages array in the correct order
@@ -402,6 +413,7 @@ export async function listMessagesForCustomerPage(
     }
   }
   for (const row of outboundRows) {
+    const connectorClientName = connectorNames.get(row.id);
     messages.push({
       id: `${row.id}:flow-outbound`,
       jobId: row.id,
@@ -412,6 +424,7 @@ export async function listMessagesForCustomerPage(
       lastError: null,
       source: row.source,
       outboundLogId: row.id,
+      ...(connectorClientName ? { connectorClientName } : {}),
       channel: row.channel === "rcs" ? "rcs" : "sms"
     });
   }

@@ -673,6 +673,43 @@ describe("listMessagesForCustomer", () => {
     expect(result[0]?.source).toBe("ai_flow");
     expect(result[0]?.id).toBe("ob-intro:flow-outbound");
     expect(result[1]?.source).toBeUndefined();
+    expect(result[0]?.connectorClientName).toBeUndefined();
+  });
+
+  it("attaches the stored MCP client name and leaves an unnamed connector unlabeled", async () => {
+    const c = chain();
+    c.limit.mockResolvedValue({ data: [], error: null });
+    const oc = chain();
+    oc.limit.mockResolvedValue({
+      data: [
+        outboundLogRow({ id: "named", source: "mcp", body: "from grok" }),
+        outboundLogRow({ id: "plain", source: "mcp_chatgpt", body: "from chatgpt" })
+      ],
+      error: null
+    });
+    const names = vi.fn(() =>
+      Promise.resolve({
+        data: [{ outbound_log_id: "named", client_name: "Grok Bot" }],
+        error: null
+      })
+    );
+    const db = {
+      from: (table: string) => {
+        if (table === "sms_outbound_log") return oc;
+        if (table === "sms_outbound_connector_clients") {
+          return { select: () => ({ eq: () => ({ in: names }) }) };
+        }
+        return c;
+      }
+    };
+    const result = await listMessagesForCustomer("biz", "+15551111111", {}, db as never);
+    const named = result.find((m) => m.outboundLogId === "named");
+    const plain = result.find((m) => m.outboundLogId === "plain");
+    expect(named?.connectorClientName).toBe("Grok Bot");
+    expect(named?.source).toBe("mcp");
+    expect(plain?.connectorClientName).toBeUndefined();
+    expect(plain?.source).toBe("mcp_chatgpt");
+    expect(names).toHaveBeenCalled();
   });
 
   it("keeps stable order for identical timestamps (comparator equality branch)", async () => {

@@ -28,6 +28,7 @@ export type SmsThreadBubble = {
   status: string;
   lastError: string | null;
   source?: string | null;
+  connectorClientName?: string | null;
   channel?: "sms" | "rcs" | null;
   outboundLogId?: string | null;
 };
@@ -202,7 +203,9 @@ export function SmsThreadBubbles({
                   ].join(" ")}
                 >
                   <div className="text-[10px] uppercase tracking-wide text-parchment/50 mb-1 flex items-center gap-2">
-                    <span>{isInbound ? inboundLabel : smsSourceLabel(m.source)}</span>
+                    <span>
+                      {isInbound ? inboundLabel : smsSourceLabel(m.source, m.connectorClientName)}
+                    </span>
                     <span className="text-parchment/30 normal-case font-normal">
                       <LocalDateTime iso={m.timestamp} />
                     </span>

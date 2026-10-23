@@ -427,6 +427,12 @@ export type CalendarEventInput = {
   cancelled?: boolean;
   /** Which watched calendar the event came from. */
   calendar: "primary" | "shared";
+  /**
+   * IANA (or provider) zone from the event's start, when the provider sent
+   * one. UTC is kept here and ignored by the reminder clock, which will not
+   * print a UTC stamp as if it were the guest's local time.
+   */
+  timeZone?: string;
 };
 
 /**
@@ -458,7 +464,10 @@ export function calendarTriggerScope(ev: CalendarEventInput): TriggerScope {
     event_title: ev.title.slice(0, 300),
     calendar: ev.calendar,
     ...(ev.startIso ? { starts_at: ev.startIso } : {}),
-    ...(ev.endIso ? { ends_at: ev.endIso } : {})
+    ...(ev.endIso ? { ends_at: ev.endIso } : {}),
+    ...(typeof ev.timeZone === "string" && ev.timeZone.trim()
+      ? { event_timezone: ev.timeZone.trim() }
+      : {})
   };
 }
 

@@ -16,6 +16,7 @@ vi.mock("@/lib/telnyx/messaging", () => ({
 vi.mock("@/lib/logger", () => ({ logger: { warn: vi.fn(), error: vi.fn() } }));
 vi.mock("@/lib/whatsapp/deliver", () => ({ deliverWhatsApp: vi.fn() }));
 vi.mock("@/lib/customer-memory/db", () => ({ recordInteractionAndIncrement: vi.fn() }));
+vi.mock("@/lib/mcp/oauth-store", () => ({ getMcpOAuthClient: vi.fn() }));
 // An owner-initiated outbound must never fire lead-follow-up automations:
 // the tools use the rollup directly, so the contact_created hook stays cold.
 vi.mock("@/lib/ai-flows/contact-event-hooks", () => ({ fireContactEvent: vi.fn() }));
@@ -35,6 +36,7 @@ import { deliverWhatsApp } from "@/lib/whatsapp/deliver";
 import { logger } from "@/lib/logger";
 import { recordInteractionAndIncrement } from "@/lib/customer-memory/db";
 import { fireContactEvent } from "@/lib/ai-flows/contact-event-hooks";
+import { getMcpOAuthClient } from "@/lib/mcp/oauth-store";
 import { runTool } from "./helpers/run-mcp-tool";
 
 const AUTH = { userId: "user-1", email: "owner@biz.com" };
@@ -57,6 +59,7 @@ beforeEach(() => {
   vi.mocked(sendTelnyxSms).mockResolvedValue({ id: "msg-1", channel: "sms" } as never);
   vi.mocked(recordInteractionAndIncrement).mockResolvedValue({} as never);
   insertMock.mockResolvedValue({ error: null });
+  vi.mocked(getMcpOAuthClient).mockReset();
 });
 
 describe("send_sms", () => {
@@ -328,10 +331,10 @@ describe("send_whatsapp", () => {
 });
 
 /**
- * Outbound attribution. The dashboard thread view renders `mcp` as "Claude
- * connector", so before this the owner's own history credited Claude for a
- * text ChatGPT sent. Asserted at the producer (what the tool writes) rather
- * than at the label, because the label is downstream of this value.
+ * Outbound attribution. `source` stays the route (`mcp` or `mcp_chatgpt`).
+ * The visible name is the OAuth client's registration name, written beside
+ * the log row. A send with no client id is not labeled as Claude or as the
+ * owner.
  */
 describe("which assistant a send is credited to", () => {
   it("writes mcp_chatgpt when ChatGPT sent it", async () => {
@@ -352,9 +355,109 @@ describe("which assistant a send is credited to", () => {
     expect(insertMock).toHaveBeenCalledWith(expect.objectContaining({ source: "mcp" }));
 
     insertMock.mockClear();
-    // No client: the shape every row predating the second route was written
-    // with, and it must stay Claude rather than become something new.
+    // No client: legacy tokens and the dashboard bridge. Source stays `mcp`.
+    // Nothing is written to the client-name table, so the bubble is
+    // "AI connector", not a guessed vendor and not the owner.
     await runTool({ ...sendSmsTool }, { to: "+15550001111", text: "hi" }, AUTH);
+    expect(insertMock).toHaveBeenCalledTimes(1);
     expect(insertMock).toHaveBeenCalledWith(expect.objectContaining({ source: "mcp" }));
+    expect(getMcpOAuthClient).not.toHaveBeenCalled();
+  });
+
+  it("records the OAuth client name next to the log row", async () => {
+    const clientId = "22222222-2222-4222-8222-222222222222";
+    const logId = "33333333-3333-4333-8333-333333333333";
+    vi.spyOn(crypto, "randomUUID").mockReturnValue(logId as ReturnType<Crypto["randomUUID"]>);
+    vi.mocked(getMcpOAuthClient).mockResolvedValue({ clientName: "Grok Bot" } as never);
+    await runTool({ ...sendSmsTool }, { to: "+15550001111", text: "hi" }, {
+      ...AUTH,
+      oauthClientId: clientId
+    });
+    expect(getMcpOAuthClient).toHaveBeenCalledWith(clientId);
+    expect(insertMock).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ id: logId, source: "mcp" })
+    );
+    expect(insertMock).toHaveBeenNthCalledWith(2, {
+      outbound_log_id: logId,
+      business_id: "biz-1",
+      client_name: "Grok Bot"
+    });
+    vi.mocked(crypto.randomUUID).mockRestore();
+  });
+
+  it("still sends when the client lookup fails, and skips a name that would read as the owner", async () => {
+    vi.mocked(getMcpOAuthClient).mockRejectedValueOnce(new Error("oauth down"));
+    await runTool({ ...sendSmsTool }, { to: "+15550001111", text: "hi" }, {
+      ...AUTH,
+      oauthClientId: "22222222-2222-4222-8222-222222222222"
+    });
+    expect(sendTelnyxSms).toHaveBeenCalled();
+    expect(insertMock).toHaveBeenCalledTimes(1);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "mcp sms: connector client lookup failed",
+      expect.objectContaining({ error: "oauth down" })
+    );
+
+    insertMock.mockClear();
+    vi.mocked(logger.warn).mockClear();
+    vi.mocked(getMcpOAuthClient).mockRejectedValueOnce("oauth down");
+    await runTool({ ...sendSmsTool }, { to: "+15550001111", text: "hi" }, {
+      ...AUTH,
+      oauthClientId: "22222222-2222-4222-8222-222222222222"
+    });
+    expect(logger.warn).toHaveBeenCalledWith(
+      "mcp sms: connector client lookup failed",
+      expect.objectContaining({ error: "oauth down" })
+    );
+
+    insertMock.mockClear();
+    vi.mocked(getMcpOAuthClient).mockResolvedValueOnce(null);
+    await runTool({ ...sendSmsTool }, { to: "+15550001111", text: "hi" }, {
+      ...AUTH,
+      oauthClientId: "22222222-2222-4222-8222-222222222222"
+    });
+    expect(insertMock).toHaveBeenCalledTimes(1);
+
+    insertMock.mockClear();
+    vi.mocked(getMcpOAuthClient).mockResolvedValueOnce({ clientName: "You" } as never);
+    await runTool({ ...sendSmsTool }, { to: "+15550001111", text: "hi" }, {
+      ...AUTH,
+      oauthClientId: "22222222-2222-4222-8222-222222222222"
+    });
+    expect(insertMock).toHaveBeenCalledTimes(1);
+
+    insertMock.mockClear();
+    vi.mocked(getMcpOAuthClient).mockClear();
+    await runTool({ ...sendSmsTool }, { to: "+15550001111", text: "hi" }, {
+      ...AUTH,
+      oauthClientId: "not-a-uuid"
+    });
+    expect(getMcpOAuthClient).not.toHaveBeenCalled();
+  });
+
+  it("warns when the client-name row cannot be stored, and skips it when the log insert failed", async () => {
+    vi.mocked(getMcpOAuthClient).mockResolvedValue({ clientName: "Grok Bot" } as never);
+    const auth = {
+      ...AUTH,
+      oauthClientId: "22222222-2222-4222-8222-222222222222"
+    };
+    insertMock
+      .mockResolvedValueOnce({ error: null })
+      .mockResolvedValueOnce({ error: { message: "name down" } });
+    await runTool({ ...sendSmsTool }, { to: "+15550001111", text: "hi" }, auth);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "mcp sms: connector client name insert failed",
+      expect.objectContaining({ error: "name down" })
+    );
+
+    insertMock.mockReset();
+    insertMock.mockResolvedValue({ error: { message: "insert down" } });
+    await runTool({ ...sendSmsTool }, { to: "+15550001111", text: "hi" }, auth);
+    expect(insertMock).toHaveBeenCalledTimes(1);
+    expect(logger.error).toHaveBeenCalledWith(
+      "mcp sms: outbound log insert failed",
+      expect.objectContaining({ error: "insert down" })
+    );
   });
 });

@@ -129,6 +129,27 @@ describe("authFromContext", () => {
     ).toMatchObject({ client: "claude" });
   });
 
+  it("copies a uuid OAuth client id and drops anything else", () => {
+    const clientId = "22222222-2222-4222-8222-222222222222";
+    expect(
+      authFromContext({
+        http: { authInfo: { extra: { userId: "u1", email: "a@b.c", oauthClientId: clientId } } }
+      })
+    ).toEqual({ userId: "u1", email: "a@b.c", client: "claude", oauthClientId: clientId });
+    expect(
+      authFromContext({
+        http: {
+          authInfo: { extra: { userId: "u1", email: "a@b.c", oauthClientId: "not-a-uuid" } }
+        }
+      })
+    ).toEqual({ userId: "u1", email: "a@b.c", client: "claude" });
+    expect(
+      authFromContext({
+        http: { authInfo: { extra: { userId: "u1", email: "a@b.c", oauthClientId: 5 } } }
+      })
+    ).toEqual({ userId: "u1", email: "a@b.c", client: "claude" });
+  });
+
   it("does not accept the pre-2.x top-level authInfo shape", () => {
     expect(authFromContext({ authInfo: { extra: { userId: "u1", email: "a@b.c" } } })).toBeNull();
   });

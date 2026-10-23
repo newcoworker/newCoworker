@@ -324,8 +324,8 @@ type GoogleEvent = {
   updated?: string;
   organizer?: { email?: string };
   attendees?: Array<{ email?: string; displayName?: string }>;
-  start?: { dateTime?: string; date?: string };
-  end?: { dateTime?: string; date?: string };
+  start?: { dateTime?: string; date?: string; timeZone?: string };
+  end?: { dateTime?: string; date?: string; timeZone?: string };
 };
 
 /** Google start/end → ISO (all-day `date` becomes midnight UTC). */
@@ -354,6 +354,7 @@ export function normalizeGoogleEvent(
       .filter((a) => a.length > 0),
     startIso: googleTimeIso(raw.start),
     endIso: googleTimeIso(raw.end),
+    ...(raw.start?.timeZone?.trim() ? { timeZone: raw.start.timeZone.trim() } : {}),
     createdIso: raw.created,
     updatedIso: raw.updated,
     // Kept (not dropped) so the event_canceled mode can fire; every other
@@ -413,6 +414,7 @@ export function normalizeGraphEvent(
       .filter((a) => a.length > 0),
     startIso: graphTimeIso(raw.start),
     endIso: graphTimeIso(raw.end),
+    ...(raw.start?.timeZone?.trim() ? { timeZone: raw.start.timeZone.trim() } : {}),
     createdIso: raw.createdDateTime,
     updatedIso: raw.lastModifiedDateTime,
     // Kept (not dropped) so the event_canceled mode can fire; every other

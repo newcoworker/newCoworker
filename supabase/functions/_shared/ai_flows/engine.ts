@@ -14,6 +14,10 @@ import {
 } from "../sms_prompt_lines.ts";
 import { AI_FLOW_DEFINITION_VERSION } from "./types.ts";
 import { emailContactKey } from "../contact_key.ts";
+import {
+  applyCoupleOfHours,
+  reminderScopeForTemplate
+} from "./reminder_clock.ts";
 import type {
   AiFlowDefinition,
   CorrelationMessage,
@@ -241,15 +245,19 @@ export function renderTemplate(
   scope: Record<string, unknown>,
   opts?: { collapseEmpty?: boolean }
 ): string {
-  if (!opts?.collapseEmpty) {
-    return template.replace(PLACEHOLDER_RE, (_full, path: string) =>
-      placeholderValue(scope, path)
-    );
-  }
-  return template.replace(PLACEHOLDER_WITH_WS_RE, (_full, ws: string, path: string) => {
-    const value = placeholderValue(scope, path);
-    return value === "" ? "" : ws + value;
-  });
+  // Calendar reminders compute {{trigger.call_when}} here, and a stored
+  // "in a couple of hours" becomes that phrase, so every render site
+  // (planner and worker) says the real time left. Other templates skip this.
+  const clock = reminderScopeForTemplate(template, scope);
+  const active = clock?.scope ?? scope;
+  const rendered = !opts?.collapseEmpty
+    ? template.replace(PLACEHOLDER_RE, (_full, path: string) => placeholderValue(active, path))
+    : template.replace(PLACEHOLDER_WITH_WS_RE, (_full, ws: string, path: string) => {
+        const value = placeholderValue(active, path);
+        return value === "" ? "" : ws + value;
+      });
+  if (!clock) return rendered;
+  return applyCoupleOfHours(rendered, clock.phrase);
 }
 
 /**
