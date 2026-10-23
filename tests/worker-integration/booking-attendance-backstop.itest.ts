@@ -206,13 +206,14 @@ describe("booking attendance backstop query", () => {
     expect(await tags(phones.never)).toEqual([]);
     const never = await status("910003");
     expect(never.attendance_status).toBeNull();
-    expect(never.attendance_checked_at).toBe(new Date(now).toISOString());
+    // The column comes back with a numeric offset. Compare the instant.
+    expect(Date.parse(never.attendance_checked_at ?? "")).toBe(now);
     expect(await tags(phones.repair)).toEqual(["No-show"]);
     expect((await status("910004")).attendance_status).toBeNull();
     expect((await status("910005")).attendance_status).toBeNull();
     expect((await status("910006")).attendance_status).toBeNull();
     expect((await status("910008")).attendance_status).toBeNull();
-    expect((await status("910010")).attendance_checked_at).toBe(new Date(now).toISOString());
+    expect(Date.parse((await status("910010")).attendance_checked_at ?? "")).toBe(now);
     expect((await status("910010")).attendance_status).toBeNull();
 
     const { data: noZoom, error: noZoomError } = await db
