@@ -30,6 +30,15 @@ the Facebook `form_name`, which is what the bundle routing matches on. A switch
 to the direct Meta connection would send `form_id` with no title and drop every
 lead into the general arm, so revisit the routing if that happens.
 
+Ageless AI (the before-and-after selfie app Selena asked to connect on the
+support call) is a platform integration, not a Scar Fairy-only flag. The
+card is `/dashboard/integrations/ageless`. Leads file as contacts tagged
+`Ageless AI` with flow source `ageless_ai`. This tenant's lead follow-up
+flow is still pinned to `facebook_lead_ads` and stays **off** until booking
+is real. Do not widen that trigger or enable the flow just because an
+Ageless lead was filed: the SMS quotes Meta bundle prices, and the booking
+link is still the Vagaro placeholder. She still owes the follow-up spec.
+
 ## Flows
 
 Read live: `tsx debug/flow-poll.ts 6cc2d7ba-a007-49d4-93a4-586967e147f1`.

@@ -285,6 +285,8 @@ const EXEMPT: Record<string, string> = {
     "short-lived hashed enrolment codes for connecting a staff member's chat account; single-use, expire in 15 minutes, hold no end-customer data, and cascade with the business",
   setmore_connections:
     "tenant credentials (encrypted Setmore refresh token and booking defaults). No end-customer person columns. The row cascades when the business is deleted",
+  ageless_connections:
+    "tenant credentials (encrypted Ageless API key, optional base URL, inbound webhook token). No end-customer person columns. Leads are filed on contacts, which erasure already deletes. The row cascades when the business is deleted",
   setmore_settings:
     "per-tenant Setmore free-tier configuration (booking page URL, webhook secret, iCal feed URL and fetch cursor). No end-customer person columns. The row cascades when the business is deleted",
   vagaro_connections: "tenant credentials",

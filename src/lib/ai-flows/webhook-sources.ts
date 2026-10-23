@@ -16,6 +16,8 @@
  * Keyed on the source label a `from_matches` condition pins. Anything not
  * listed here is a genuine bridge/API flow and keeps the endpoint copy.
  */
+import { AGELESS_AI_SOURCE } from "@/lib/ageless/catalog";
+
 export type WebhookSourceCopy = {
   /** Replaces the generic "Webhook (Zapier, Make, or API)" channel label. */
   label: string;
@@ -47,6 +49,10 @@ export const FIRST_PARTY_WEBHOOK_SOURCES: Record<string, WebhookSourceCopy> = {
   whatsapp: {
     label: "New WhatsApp conversation",
     detail: "Your connected WhatsApp number, when someone starts a chat"
+  },
+  [AGELESS_AI_SOURCE]: {
+    label: "New lead from Ageless AI",
+    detail: "Your connected Ageless AI account, when someone uploads a selfie and leaves a phone number or email"
   }
 };
 

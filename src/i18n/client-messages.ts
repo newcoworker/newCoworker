@@ -91,6 +91,7 @@ export const SECTION_CLIENT_MESSAGES = {
       "dashboard.employeeAvailability",
       "dashboard.fubImport",
       "dashboard.humanHandoff",
+      "dashboard.integrationsAgeless",
       "dashboard.integrationsCalendly",
       "dashboard.integrationsGoogleMeet",
       "dashboard.integrationsMcp",

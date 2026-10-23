@@ -26,6 +26,7 @@ vi.mock("@/lib/setmore/db", () => ({ getSetmoreSettings: vi.fn() }));
 vi.mock("@/lib/db/setmore-connections", () => ({ getPublicSetmoreConnection: vi.fn() }));
 vi.mock("@/lib/db/caldav-connections", () => ({ getPublicCaldavConnection: vi.fn() }));
 vi.mock("@/lib/db/meta-connections", () => ({ getPublicMetaConnection: vi.fn() }));
+vi.mock("@/lib/db/ageless-connections", () => ({ getPublicAgelessConnection: vi.fn() }));
 vi.mock("@/lib/db/whatsapp-connections", () => ({ getPublicWhatsAppConnection: vi.fn() }));
 vi.mock("@/lib/db/zoom-connections", () => ({ getPublicZoomConnection: vi.fn() }));
 vi.mock("@/lib/db/slack-connections", () => ({ getPublicSlackConnection: vi.fn() }));
@@ -56,6 +57,7 @@ import { getSetmoreSettings } from "@/lib/setmore/db";
 import { getPublicSetmoreConnection } from "@/lib/db/setmore-connections";
 import { getPublicCaldavConnection } from "@/lib/db/caldav-connections";
 import { getPublicMetaConnection } from "@/lib/db/meta-connections";
+import { getPublicAgelessConnection } from "@/lib/db/ageless-connections";
 import { getPublicWhatsAppConnection } from "@/lib/db/whatsapp-connections";
 import { getPublicZoomConnection } from "@/lib/db/zoom-connections";
 import { getPublicSlackConnection } from "@/lib/db/slack-connections";
@@ -103,6 +105,7 @@ beforeEach(() => {
   vi.mocked(getPublicSetmoreConnection).mockResolvedValue(null);
   vi.mocked(getPublicCaldavConnection).mockResolvedValue(null);
   vi.mocked(getPublicMetaConnection).mockResolvedValue(null);
+  vi.mocked(getPublicAgelessConnection).mockResolvedValue(null);
   vi.mocked(getPublicZoomConnection).mockResolvedValue(null);
   vi.mocked(getPublicSlackConnection).mockResolvedValue(null);
   vi.mocked(getPublicCoworkerConnection).mockResolvedValue(null);
@@ -143,6 +146,7 @@ describe("loadIntegrationsContext", () => {
     expect(listPublicCalendlyConnections).toHaveBeenCalledWith(BIZ);
     expect(getPublicCaldavConnection).toHaveBeenCalledWith(BIZ);
     expect(getPublicMetaConnection).toHaveBeenCalledWith(BIZ);
+    expect(getPublicAgelessConnection).toHaveBeenCalledWith(BIZ);
     expect(getPublicZoomConnection).toHaveBeenCalledWith(BIZ);
     expect(getPublicSlackConnection).toHaveBeenCalledWith(BIZ);
     expect(getPublicCoworkerConnection).toHaveBeenCalledWith(BIZ, "telegram");
@@ -335,12 +339,24 @@ describe("computeIntegrationStatuses", () => {
     expect(s.calendly.state).toBe("disconnected");
     expect(s.caldav.state).toBe("disconnected");
     expect(s.meta.state).toBe("disconnected");
+    expect(s.ageless.state).toBe("disconnected");
     expect(s.whatsapp.state).toBe("disconnected");
     expect(s.zoom.state).toBe("disconnected");
     expect(s.slack.state).toBe("disconnected");
     expect(s.custom).toEqual({ state: "disconnected", label: "None yet" });
     expect(s["zapier-api"]).toEqual({ state: "disconnected", label: "No keys" });
     expect(s.claude).toEqual({ state: "disconnected", label: "Available" });
+  });
+
+  it("shows Ageless connected only while the row is active", () => {
+    const on = computeIntegrationStatuses(
+      baseCtx({ agelessConnection: { is_active: true } as never })
+    );
+    expect(on.ageless).toEqual({ state: "connected", label: "Connected" });
+    const paused = computeIntegrationStatuses(
+      baseCtx({ agelessConnection: { is_active: false } as never })
+    );
+    expect(paused.ageless).toEqual({ state: "attention", label: "Paused" });
   });
 
   it("leaves a long-tail key off both workspace tiles", () => {

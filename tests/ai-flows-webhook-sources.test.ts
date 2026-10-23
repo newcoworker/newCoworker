@@ -13,6 +13,7 @@ import {
   INSTAGRAM_SCRAPER_SOURCE,
   META_LEAD_ADS_SOURCE
 } from "@/lib/ai-flows/templates";
+import { AGELESS_AI_SOURCE } from "@/lib/ageless/catalog";
 
 describe("describeWebhookTriggerSource", () => {
   it("supplies BOTH a channel label and a detail for every first-party source", () => {
@@ -37,6 +38,9 @@ describe("describeWebhookTriggerSource", () => {
     expect(
       describeWebhookTriggerSource([{ type: "from_matches", value: META_LEAD_ADS_SOURCE }])?.detail
     ).toContain("Facebook Page");
+    expect(
+      describeWebhookTriggerSource([{ type: "from_matches", value: AGELESS_AI_SOURCE }])?.detail
+    ).toContain("selfie");
   });
 
   it("returns null for a bridge/API flow, which keeps the endpoint copy", () => {

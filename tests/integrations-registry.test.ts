@@ -39,6 +39,8 @@ describe("integrations registry", () => {
     expect(retiredIntegrationHref("microsoft")).toBeNull();
     expect(retiredIntegrationHref("not-a-real-integration")).toBeNull();
     expect(getIntegration("chatgpt")?.benefit).toContain("place a call");
+    expect(getIntegration("ageless")?.category).toBe("Lead sources");
+    expect(getIntegration("ageless")?.benefit).toContain("Ageless AI");
   });
 
   it("marks only the API-key surface as owner-only", () => {
