@@ -20,6 +20,9 @@ describe("FLOW_COMPILE_SYSTEM_PROMPT", () => {
   it("documents the schema contract", () => {
     expect(FLOW_COMPILE_SYSTEM_PROMPT).toContain('"version": 1');
     expect(FLOW_COMPILE_SYSTEM_PROMPT).toContain("browse_extract");
+    expect(FLOW_COMPILE_SYSTEM_PROMPT).toContain("{{trigger.call_when}}");
+    expect(FLOW_COMPILE_SYSTEM_PROMPT).toContain("{{trigger.starts_at_local}}");
+    expect(FLOW_COMPILE_SYSTEM_PROMPT).toContain("a couple of hours");
   });
 
   it("covers EVERY step type the schema supports (the generator must be able to author any flow)", () => {

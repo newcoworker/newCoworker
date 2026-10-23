@@ -127,7 +127,11 @@ export function createMcpRouteHandlers(options: {
     // the authorization server keeps working until it signs in again.
     const issued = verifyIssuedMcpAccessToken(bearerToken);
     const user = issued
-      ? { userId: issued.userId, email: issued.email }
+      ? {
+          userId: issued.userId,
+          email: issued.email,
+          oauthClientId: issued.clientId
+        }
       : await verifySupabaseAccessToken(bearerToken);
     if (!user) return undefined;
     // No connection-status stamp here. This point knows the user and the
@@ -139,7 +143,14 @@ export function createMcpRouteHandlers(options: {
       token: bearerToken,
       clientId: user.userId,
       scopes: [],
-      extra: { userId: user.userId, email: user.email, client: options.client }
+      extra: {
+        userId: user.userId,
+        email: user.email,
+        client: options.client,
+        // Null (token without cid, or a Supabase JWT) stays off the extra
+        // object so tools do not invent a client.
+        ...(user.oauthClientId ? { oauthClientId: user.oauthClientId } : {})
+      }
     };
   };
 

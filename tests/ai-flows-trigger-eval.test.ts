@@ -706,6 +706,30 @@ describe("calendarTriggerScope", () => {
     expect("ends_at" in scope).toBe(false);
     expect((scope.event_title as string).length).toBe(300);
   });
+
+  it("stores the event timezone, including UTC, and drops a blank one", () => {
+    const zoned = calendarTriggerScope({
+      id: "e4",
+      title: "Call",
+      calendar: "primary",
+      timeZone: " America/Phoenix "
+    });
+    expect(zoned.event_timezone).toBe("America/Phoenix");
+    const utc = calendarTriggerScope({
+      id: "e5",
+      title: "Call",
+      calendar: "primary",
+      timeZone: "UTC"
+    });
+    expect(utc.event_timezone).toBe("UTC");
+    const blank = calendarTriggerScope({
+      id: "e6",
+      title: "Call",
+      calendar: "primary",
+      timeZone: "   "
+    });
+    expect("event_timezone" in blank).toBe(false);
+  });
   it("caps windowText at the shared max", () => {
     const scope = calendarTriggerScope({
       id: "e3",

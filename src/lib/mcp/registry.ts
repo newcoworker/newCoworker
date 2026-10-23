@@ -83,7 +83,17 @@ export function authFromContext(ctx: unknown): McpAuthUser | null {
   // Unrecognised or absent reads as Claude: every row predating the second
   // route is a Claude send, and a bad value must not invent a new source.
   const client = info?.client === "chatgpt" ? "chatgpt" : "claude";
-  return userId && email ? { userId, email, client } : null;
+  // The OAuth client id rides the access token. A non-uuid must not be
+  // looked up, and omitting the field keeps callers that compare the auth
+  // object exactly (no extra key) working.
+  const oauthClientId =
+    typeof info?.oauthClientId === "string" &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(info.oauthClientId)
+      ? info.oauthClientId
+      : undefined;
+  return userId && email
+    ? { userId, email, client, ...(oauthClientId ? { oauthClientId } : {}) }
+    : null;
 }
 
 /**

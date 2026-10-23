@@ -252,6 +252,27 @@ describe("pruneExpiredContent, central-only tenants", () => {
     ).rejects.toThrow(new RegExp(`${table}: boom`));
   });
 
+  it("deletes connector client labels for the pruned outbound texts", async () => {
+    const db = makeCentralDb({
+      sms_outbound_log: { data: [{ id: "log-1" }, { id: "log-2" }], error: null }
+    });
+    await pruneExpiredContent(BIZ, 90, { client: db as never, now: () => NOW });
+    const idx = db.from.mock.calls.findIndex((c) => c[0] === "sms_outbound_connector_clients");
+    expect(idx).toBeGreaterThan(-1);
+    const chain = db.from.mock.results[idx]?.value as { in: ReturnType<typeof vi.fn> };
+    expect(chain.in).toHaveBeenCalledWith("outbound_log_id", ["log-1", "log-2"]);
+  });
+
+  it("fails loudly when the connector label delete errors", async () => {
+    const db = makeCentralDb({
+      sms_outbound_log: { data: [{ id: "log-1" }], error: null },
+      sms_outbound_connector_clients: { data: null, error: { message: "label down" } }
+    });
+    await expect(
+      pruneExpiredContent(BIZ, 90, { client: db as never, now: () => NOW })
+    ).rejects.toThrow(/sms_outbound_connector_clients: label down/);
+  });
+
   it("uses the default service client when none is injected", async () => {
     const db = makeCentralDb();
     vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);

@@ -30,6 +30,7 @@ import type { ResidencyMovedTable } from "@/lib/residency/tables";
 import { residencyModeFor } from "@/lib/residency/read";
 import { syncVaultToVps, type VaultSyncResult } from "@/lib/vps/sync-vault";
 import { logger } from "@/lib/logger";
+import { connectorLogIds } from "@/lib/privacy/connector-log-ids";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -349,6 +350,24 @@ export async function deleteEndUserData(
         .in("to_e164", phoneKeys)
         .select("id");
       if (error) throw new EndUserDeletionError(`sms_outbound_log: ${error.message}`);
+      // The label row names the MCP client, not the person, but it exists
+      // only because we texted them. Delete it with their sends. Central
+      // only: the table is not copied to the box. Do this before the box
+      // delete so a later box failure can retry the log delete without
+      // leaving labels behind (the central ids are already gone on retry).
+      const labelIds = connectorLogIds(data);
+      if (labelIds.length > 0) {
+        const { error: labelError } = await db
+          .from("sms_outbound_connector_clients")
+          .delete()
+          .eq("business_id", businessId)
+          .in("outbound_log_id", labelIds);
+        if (labelError) {
+          throw new EndUserDeletionError(
+            `sms_outbound_connector_clients: ${labelError.message}`
+          );
+        }
+      }
       results.push({
         table: "sms_outbound_log",
         central: count(data),

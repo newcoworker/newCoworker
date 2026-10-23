@@ -374,6 +374,17 @@ describe("normalizeGoogleEvent", () => {
       calendar: "primary"
     });
   });
+
+  it("keeps a Google start timeZone when the event has one", () => {
+    const ev = normalizeGoogleEvent(
+      {
+        id: "g2",
+        start: { dateTime: "2026-10-23T17:30:00-07:00", timeZone: " America/Phoenix " }
+      },
+      "primary"
+    );
+    expect(ev?.timeZone).toBe("America/Phoenix");
+  });
   it("keeps cancelled events (flagged, with updatedIso), drops id-less ones, defaults missing fields", () => {
     // Cancelled events are KEPT so event_canceled mode can fire; every other
     // due-check skips them explicitly.
@@ -441,7 +452,8 @@ describe("normalizeGraphEvent", () => {
       organizerEmail: "owner@biz.com",
       attendees: ["Jane <jane@x.com>", "bare@x.com"],
       startIso: "2026-07-08T12:00:00Z",
-      calendar: "shared"
+      calendar: "shared",
+      timeZone: "UTC"
     });
   });
   it("keeps cancelled events (flagged, with updatedIso), drops id-less ones, defaults a missing subject", () => {

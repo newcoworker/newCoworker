@@ -177,6 +177,38 @@ describe("deleteEndUserData, central-only tenants", () => {
     expect(res.identifierFingerprint).toBe(fingerprintIdentifier(null, "person@example.com"));
   });
 
+  it("deletes connector client labels for the erased outbound texts", async () => {
+    const db = makeCentralDb({
+      sms_outbound_log: {
+        data: [null, 4, { id: 9 }, { id: "" }, { id: "log-1" }, { id: "log-2" }],
+        error: null
+      }
+    });
+    await deleteEndUserData(BIZ, { e164: E164 }, { client: db as never });
+    const idx = db.from.mock.calls.findIndex((c) => c[0] === "sms_outbound_connector_clients");
+    expect(idx).toBeGreaterThan(-1);
+    const chain = db.from.mock.results[idx]?.value as { in: ReturnType<typeof vi.fn> };
+    expect(chain.in).toHaveBeenCalledWith("outbound_log_id", ["log-1", "log-2"]);
+  });
+
+  it("skips the connector label delete when the outbound delete returns no ids", async () => {
+    const db = makeCentralDb({
+      sms_outbound_log: { data: null, error: null }
+    });
+    await deleteEndUserData(BIZ, { e164: E164 }, { client: db as never });
+    expect(db.from.mock.calls.some((c) => c[0] === "sms_outbound_connector_clients")).toBe(false);
+  });
+
+  it("fails loudly when the connector label delete errors", async () => {
+    const db = makeCentralDb({
+      sms_outbound_log: { data: [{ id: "log-1" }], error: null },
+      sms_outbound_connector_clients: { data: null, error: { message: "label down" } }
+    });
+    await expect(
+      deleteEndUserData(BIZ, { e164: E164 }, { client: db as never })
+    ).rejects.toThrow(/sms_outbound_connector_clients: label down/);
+  });
+
   it("covers both identifier axes in one request", async () => {
     const db = makeCentralDb();
     const res = await deleteEndUserData(

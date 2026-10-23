@@ -29,6 +29,7 @@ import type { DataApiFilter } from "@/lib/residency/contract";
 import type { ResidencyMovedTable } from "@/lib/residency/tables";
 import { residencyModeFor } from "@/lib/residency/read";
 import { logger } from "@/lib/logger";
+import { connectorLogIds } from "@/lib/privacy/connector-log-ids";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -155,6 +156,20 @@ export async function pruneExpiredContent(
       .lt("created_at", cutoffIso)
       .select("id");
     if (error) throw new Error(`pruneExpiredContent: sms_outbound_log: ${error.message}`);
+    // Same side table as end-user erasure. Retention removes the text on
+    // the box too, so the label is no longer needed. A residency purge is
+    // a different path and does not come through here.
+    const labelIds = connectorLogIds(data);
+    if (labelIds.length > 0) {
+      const { error: labelError } = await db
+        .from("sms_outbound_connector_clients")
+        .delete()
+        .eq("business_id", businessId)
+        .in("outbound_log_id", labelIds);
+      if (labelError) {
+        throw new Error(`pruneExpiredContent: sms_outbound_connector_clients: ${labelError.message}`);
+      }
+    }
     results.push({
       table: "sms_outbound_log",
       central: centralCount(data),

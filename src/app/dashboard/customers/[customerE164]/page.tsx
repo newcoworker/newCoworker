@@ -569,7 +569,9 @@ export default async function CustomerDetailPage({ params }: Props) {
                       {/* Outbound-log rows label by their source (an
                           owner-typed reply is "You", not "AiFlow"); rows
                           without a source are conversational AI replies. */}
-                      {entry.source ? `${smsSourceLabel(entry.source)}:` : "Coworker:"}
+                      {entry.source
+                        ? `${smsSourceLabel(entry.source, entry.connectorClientName)}:`
+                        : "Coworker:"}
                     </span>
                     {entry.assistantReply}
                   </p>
