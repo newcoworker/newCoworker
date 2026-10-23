@@ -196,10 +196,7 @@ function IntegrationBody({
       );
     case "setmore":
       return (
-        <SetmoreIntegrationCard
-          businessId={businessId}
-          proEnabled={process.env.SETMORE_PRO_ENABLED === "true"}
-        />
+        <SetmoreIntegrationCard businessId={businessId} />
       );
     case "caldav":
       return (

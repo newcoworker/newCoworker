@@ -26,7 +26,6 @@ import { listPublicCalendlyConnections } from "@/lib/db/calendly-connections";
 import { getSetmoreSettings, type SetmoreSettingsRow } from "@/lib/setmore/db";
 import { setmoreSettingsActive } from "@/lib/setmore/link";
 import { getPublicSetmoreConnection, type PublicSetmoreConnection } from "@/lib/db/setmore-connections";
-import { isSetmoreProEnabled } from "@/lib/setmore/flag";
 import { getPublicCaldavConnection } from "@/lib/db/caldav-connections";
 import { getPublicMetaConnection } from "@/lib/db/meta-connections";
 import { getPublicWhatsAppConnection } from "@/lib/db/whatsapp-connections";
@@ -149,8 +148,7 @@ export async function loadIntegrationsContext(
     calConnection: businessId ? await getPublicCalConnection(businessId) : null,
     calendlyConnections: businessId ? await listPublicCalendlyConnections(businessId) : [],
     setmoreSettings: businessId ? await getSetmoreSettings(businessId) : null,
-    setmoreConnection:
-      businessId && isSetmoreProEnabled() ? await getPublicSetmoreConnection(businessId) : null,
+    setmoreConnection: businessId ? await getPublicSetmoreConnection(businessId) : null,
     caldavConnection: businessId ? await getPublicCaldavConnection(businessId) : null,
     metaConnection: businessId ? await getPublicMetaConnection(businessId) : null,
     whatsappConnection: businessId ? await getPublicWhatsAppConnection(businessId) : null,

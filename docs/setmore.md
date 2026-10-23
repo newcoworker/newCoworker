@@ -4,15 +4,15 @@ Any tenant can use Setmore. Nothing here writes a live tenant row. The first
 business this was built for is Scar Fairy
 (`6cc2d7ba-a007-49d4-93a4-586967e147f1`). Do not hardcode that id.
 
-Free tier is on for every business. Pro books a real appointment, and it
-stays dormant until `SETMORE_PRO_ENABLED` is exactly `true`. Setmore has no
-sandbox. Tests mock HTTP.
+Free tier is on for every business. Pro books a real appointment for a
+business once a refresh token is saved and Setmore accepts it. Setmore has
+no sandbox. Tests mock HTTP.
 
-A connected Vagaro, Acuity, or Cal.com book stays in charge. Setmore Pro, when
-the flag is on and a refresh token is saved, beats a saved Setmore link and
-beats Google, Microsoft, CalDAV, and Calendly. The free-tier link, when Pro
-is not connected, wins over those same calendars. Clearing the link returns
-booking to the previous calendar.
+A connected Vagaro, Acuity, or Cal.com book stays in charge. Setmore Pro,
+when a refresh token is saved, beats a saved Setmore link and beats Google,
+Microsoft, CalDAV, and Calendly. The free-tier link, when Pro is not
+connected, wins over those same calendars. Clearing the link returns booking
+to the previous calendar.
 
 Open it at `/dashboard/integrations/setmore`.
 
@@ -120,8 +120,8 @@ A saved booking-page URL is still link-only, and only when Pro is not the
 winning book. The built-in booking page refuses while Setmore Pro is the
 winning book, the same way it refuses for Vagaro.
 
-The live busy read, when the flag is on and a row is active, is folded into
-the same merge the Zapier and iCal blocks use. A failed live read marks the
+The live busy read, when a row is active, is folded into the same merge the
+Zapier and iCal blocks use. A failed live read marks the
 window incomplete so an unread appointment cannot become an open slot. Slot
 search on the Setmore book itself uses the slots API and does not depend on
 that merge. Calendar-trigger polling does not list Setmore appointments,
@@ -131,15 +131,17 @@ This slice does not search Setmore by attendee for the outreach precheck.
 Bookings the coworker creates are still on the ledger, which blocks a second
 tool booking for the same person and time.
 
-### Approval
+### Getting a refresh token
 
-Setmore Pro accounts request API access by emailing api@setmore.com with the
-owner's name, the email on the Setmore account, and the use case (a coworker
-that books, moves, and cancels appointments, and reads services, staff, and
-open times). There is no sandbox. Setmore recommends a separate Setmore
-account for trials. Docs live on the Setmore developers page after approval.
-Rate limits exist. The client paths are constants in `src/lib/setmore/client.ts`
-so the first approved merchant can adjust them:
+A Setmore Pro account holder emails api@setmore.com from the account email,
+with their full name and the use case (a coworker that books, moves, and
+cancels appointments, and reads services, staff, and open times). Setmore
+sends a refresh token. The owner pastes it on the Setmore card. The save
+exchanges that token for an access token and rejects it, without writing the
+row, when Setmore does not accept it or cannot be reached. There is no
+sandbox. Setmore recommends a separate Setmore account for trials. Docs live
+on the Setmore developers page after approval. Rate limits exist. The client
+paths are constants in `src/lib/setmore/client.ts`:
 
 - Host `https://developer.setmore.com/api/v1` (`SETMORE_API_BASE_URL` overrides it)
 - Refresh `GET /o/oauth2/token?refreshToken=`
@@ -155,11 +157,10 @@ so the first approved merchant can adjust them:
 
 ### Env
 
-- `SETMORE_PRO_ENABLED=true` turns the dashboard form, the resolver, and the client on. Any other value, including unset, keeps Pro dormant. The id probe does not touch the database while the flag is off.
 - `SETMORE_API_BASE_URL` optional. Default `https://developer.setmore.com/api/v1`.
 - `INTEGRATIONS_ENCRYPTION_KEY` encrypts the refresh token, same as other integration secrets.
 
-While the flag is off, saving a connection returns an error and the card keeps the static Pro explanation. No live tenant data is written by shipping this code.
+A business is on Pro when `setmore_connections` holds an active refresh token that survived the exchange on save.
 
 ## What an owner does
 
@@ -168,6 +169,7 @@ While the flag is off, saving a connection returns an error and the card keeps t
 3. Optional: in Zapier, POST appointment triggers to the webhook URL. Press
    "Send a test event" first.
 4. Optional: paste the iCal feed when a lag of an hour or more is acceptable.
-5. Pro, after Setmore approves API access and the platform flag is on: paste
-   the refresh token, and optional service and staff keys, then connect.
-   Disconnect removes the row. Until that flag is on, there is nothing to paste.
+5. Pro: email api@setmore.com from the Setmore account email, with your full
+   name and use case. Paste the refresh token Setmore sends, and optional
+   service and staff keys, then connect. Disconnect removes the row. Pro
+   books for this business only while that token is saved.
