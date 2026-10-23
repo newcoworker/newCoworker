@@ -7,7 +7,6 @@
 import { getSetmoreConnection } from "@/lib/db/setmore-connections";
 import { listSetmoreBusyAppointments } from "@/lib/setmore/client";
 import { listSetmoreBusyBlocks } from "@/lib/setmore/db";
-import { isSetmoreProEnabled } from "@/lib/setmore/flag";
 import { logger } from "@/lib/logger";
 
 type BusyRead = {
@@ -25,20 +24,18 @@ export async function mergeSetmoreBusy(
     const extra = await listSetmoreBusyBlocks(businessId, windowStart, windowEnd);
     let busy = base.busy.concat(extra.blocks);
     let complete = base.complete && extra.complete;
-    if (isSetmoreProEnabled()) {
-      try {
-        const conn = await getSetmoreConnection(businessId);
-        if (conn?.is_active) {
-          const live = await listSetmoreBusyAppointments(conn, windowStart, windowEnd);
-          busy = busy.concat(live);
-        }
-      } catch (err) {
-        logger.warn("setmore live busy read failed", {
-          businessId,
-          error: err instanceof Error ? err.message : String(err)
-        });
-        complete = false;
+    try {
+      const conn = await getSetmoreConnection(businessId);
+      if (conn?.is_active) {
+        const live = await listSetmoreBusyAppointments(conn, windowStart, windowEnd);
+        busy = busy.concat(live);
       }
+    } catch (err) {
+      logger.warn("setmore live busy read failed", {
+        businessId,
+        error: err instanceof Error ? err.message : String(err)
+      });
+      complete = false;
     }
     return { busy, complete };
   } catch (err) {

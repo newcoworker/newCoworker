@@ -4,8 +4,8 @@
  * Setmore card for /dashboard/integrations.
  *
  * Free tier: a booking-page URL the coworker texts, a Zapier webhook for
- * busy time, and an iCal feed. Pro (real bookings) renders only when the
- * server says the platform flag is on. There is no sandbox.
+ * busy time, and an iCal feed. Pro (real bookings) is the refresh token
+ * field. A saved token that Setmore accepts turns Pro on for this business.
  */
 import { useEffect, useState } from "react";
 import { useTranslations } from "next-intl";
@@ -46,13 +46,7 @@ function isActive(row: SetmoreSettings | null): boolean {
   return Boolean(row.last_webhook_at);
 }
 
-export function SetmoreIntegrationCard({
-  businessId,
-  proEnabled = false
-}: {
-  businessId: string;
-  proEnabled?: boolean;
-}) {
+export function SetmoreIntegrationCard({ businessId }: { businessId: string }) {
   const t = useTranslations("dashboard.integrationsSetmore");
   const [settings, setSettings] = useState<SetmoreSettings | null>(null);
   const [bookingPageUrl, setBookingPageUrl] = useState("");
@@ -101,7 +95,6 @@ export function SetmoreIntegrationCard({
   }, [businessId, t]);
 
   useEffect(() => {
-    if (!proEnabled) return;
     let cancelled = false;
     void (async () => {
       try {
@@ -119,7 +112,7 @@ export function SetmoreIntegrationCard({
     return () => {
       cancelled = true;
     };
-  }, [businessId, proEnabled]);
+  }, [businessId]);
 
   const webhookUrl =
     settings && typeof window !== "undefined"
@@ -157,9 +150,12 @@ export function SetmoreIntegrationCard({
           defaultStaffKey: staffKey
         })
       });
-      const json = (await res.json()) as { data?: { connection?: ProConnection | null } };
+      const json = (await res.json()) as {
+        data?: { connection?: ProConnection | null };
+        error?: { message?: string };
+      };
       if (!res.ok || !json.data?.connection) {
-        setBanner(t("proSaveError"));
+        setBanner(json.error?.message || t("proSaveError"));
         setBannerTone("warn");
         return;
       }
@@ -297,11 +293,9 @@ export function SetmoreIntegrationCard({
           <span className="font-semibold text-parchment">{t("freeTitle")}</span> {t("freeBody")}
         </p>
         <p>
-          <span className="font-semibold text-parchment">{t("proTitle")}</span>{" "}
-          {proEnabled ? t("proFormIntro") : t("proBody")}
+          <span className="font-semibold text-parchment">{t("proTitle")}</span> {t("proFormIntro")}
         </p>
-        {proEnabled ? (
-          <div className="space-y-3 rounded-md border border-parchment/10 p-3">
+        <div className="space-y-3 rounded-md border border-parchment/10 p-3">
             {proConnection?.is_active && proConnection.has_refresh_token ? (
               <p className="text-xs text-claw-green">{t("proConnected")}</p>
             ) : null}
@@ -348,7 +342,6 @@ export function SetmoreIntegrationCard({
               ) : null}
             </div>
           </div>
-        ) : null}
         <p>{t("dedicatedNote")}</p>
       </div>
 

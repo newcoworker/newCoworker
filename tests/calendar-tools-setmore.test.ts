@@ -121,17 +121,12 @@ describe("findSetmoreSlots", () => {
     expect(await findSetmoreSlots(BIZ, FIND)).toEqual({ ok: false, detail: "invalid_window" });
   });
 
-  it("maps auth and a dormant flag, and rethrows transport errors", async () => {
+  it("maps auth failures and rethrows transport errors", async () => {
     vi.mocked(getActiveSetmoreConnection).mockResolvedValue({ ...CONN, default_staff_key: "st" });
     vi.mocked(searchSetmoreSlots).mockRejectedValue(new SetmoreApiError("auth_failed", "no"));
     expect(await findSetmoreSlots(BIZ, { ...FIND, serviceId: "svc" })).toEqual({
       ok: false,
       detail: "setmore_auth_failed"
-    });
-    vi.mocked(searchSetmoreSlots).mockRejectedValue(new SetmoreApiError("disabled", "off"));
-    expect(await findSetmoreSlots(BIZ, { ...FIND, serviceId: "svc" })).toEqual({
-      ok: false,
-      detail: "calendar_not_connected"
     });
     vi.mocked(searchSetmoreSlots).mockRejectedValue(new Error("down"));
     await expect(findSetmoreSlots(BIZ, { ...FIND, serviceId: "svc" })).rejects.toThrow(/down/);
@@ -241,10 +236,10 @@ describe("book, move, and cancel", () => {
       startIso: new Date(BOOK.startIso).toISOString(),
       endIso: new Date(BOOK.endIso).toISOString()
     });
-    vi.mocked(rescheduleSetmoreAppointment).mockRejectedValueOnce(new SetmoreApiError("disabled", "off"));
+    vi.mocked(rescheduleSetmoreAppointment).mockRejectedValueOnce(new SetmoreApiError("auth_failed", "no"));
     expect(await rescheduleSetmoreAppointmentForBusiness(BIZ, "appt-1", BOOK.startIso, BOOK.endIso)).toEqual({
       ok: false,
-      detail: "calendar_not_connected"
+      detail: "setmore_auth_failed"
     });
     vi.mocked(rescheduleSetmoreAppointment).mockRejectedValueOnce(new Error("down"));
     await expect(

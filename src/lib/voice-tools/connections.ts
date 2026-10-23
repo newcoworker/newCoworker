@@ -207,14 +207,11 @@ export async function resolveCalendarConnection(
 
   // Setmore Pro is a deliberate book, so it beats an incidental Google or
   // Outlook calendar. It sits behind Vagaro, Acuity, and Cal.com so those
-  // tenants do not silently switch. The probe returns null before any
-  // database call while SETMORE_PRO_ENABLED is off, and this check repeats
-  // the flag so a mocked id cannot switch a tenant while the feature is dormant.
-  if (process.env.SETMORE_PRO_ENABLED === "true") {
-    const setmoreId = await getActiveSetmoreConnectionId(businessId);
-    if (setmoreId) {
-      return { provider: "setmore", providerConfigKey: "setmore", connectionId: setmoreId };
-    }
+  // tenants do not silently switch. The probe returns null when this
+  // business has no active refresh token, which is the only Pro switch.
+  const setmoreId = await getActiveSetmoreConnectionId(businessId);
+  if (setmoreId) {
+    return { provider: "setmore", providerConfigKey: "setmore", connectionId: setmoreId };
   }
 
   const rows = await listWorkspaceOAuthConnections(businessId);

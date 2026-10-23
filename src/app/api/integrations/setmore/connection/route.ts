@@ -5,9 +5,9 @@
  *   PUT    { businessId, refreshToken?, defaultServiceKey?, defaultStaffKey? }
  *   DELETE { businessId }
  *
- * Writes refuse while SETMORE_PRO_ENABLED is not exactly "true", so a
- * dormant deploy cannot store a token. The refresh token is encrypted
- * before it is stored and is never returned.
+ * Pro is on for this business when an active row holds a refresh token.
+ * A pasted token is exchanged for an access token before it is stored.
+ * The refresh token is encrypted and is never returned.
  */
 import { z } from "zod";
 import { getAuthUser, requireBusinessRole } from "@/lib/auth";
@@ -17,9 +17,9 @@ import {
   deleteSetmoreConnection,
   getPublicSetmoreConnection,
   SetmoreConnectionError,
-  upsertSetmoreConnection
+  upsertSetmoreConnection,
+  type PublicSetmoreConnection
 } from "@/lib/db/setmore-connections";
-import { isSetmoreProEnabled } from "@/lib/setmore/flag";
 
 export const dynamic = "force-dynamic";
 
@@ -42,20 +42,28 @@ async function authorize(businessId: string) {
   return user;
 }
 
-function proOff() {
-  return errorResponse(
-    "VALIDATION_ERROR",
-    "Setmore Pro is off until API access is approved."
-  );
+function setmoreProActive(connection: PublicSetmoreConnection | null): boolean {
+  return connection?.is_active === true && connection.has_refresh_token;
 }
 
 function connectionError(err: SetmoreConnectionError) {
-  if (err.code === "pro_disabled") return proOff();
   if (err.code === "refresh_token_required") {
     return errorResponse("VALIDATION_ERROR", "A refresh token is required to connect Setmore.");
   }
   if (err.code === "refresh_token_invalid") {
     return errorResponse("VALIDATION_ERROR", "That refresh token is not valid.");
+  }
+  if (err.code === "refresh_token_rejected") {
+    return errorResponse(
+      "VALIDATION_ERROR",
+      "Setmore did not accept that refresh token. Check the token Setmore emailed you and try again."
+    );
+  }
+  if (err.code === "refresh_token_unverified") {
+    return errorResponse(
+      "VALIDATION_ERROR",
+      "Setmore could not be reached to check that refresh token. Nothing was saved. Try again."
+    );
   }
   return errorResponse("VALIDATION_ERROR", "Check the service and staff keys and try again.");
 }
@@ -69,9 +77,8 @@ export async function GET(request: Request) {
     if (!user) return errorResponse("UNAUTHORIZED", "Authentication required");
     const limiter = rateLimit(`setmore-pro:${parsed.data}`, RATE);
     if (!limiter.success) return errorResponse("CONFLICT", "Rate limit exceeded, retry shortly.", 429);
-    if (!isSetmoreProEnabled()) return successResponse({ enabled: false, connection: null });
     const connection = await getPublicSetmoreConnection(parsed.data);
-    return successResponse({ enabled: true, connection });
+    return successResponse({ enabled: setmoreProActive(connection), connection });
   } catch (err) {
     return handleRouteError(err);
   }
@@ -84,13 +91,12 @@ export async function PUT(request: Request) {
     if (!user) return errorResponse("UNAUTHORIZED", "Authentication required");
     const limiter = rateLimit(`setmore-pro:${body.businessId}`, RATE);
     if (!limiter.success) return errorResponse("CONFLICT", "Rate limit exceeded, retry shortly.", 429);
-    if (!isSetmoreProEnabled()) return proOff();
     const connection = await upsertSetmoreConnection(body.businessId, {
       refreshToken: body.refreshToken,
       defaultServiceKey: body.defaultServiceKey,
       defaultStaffKey: body.defaultStaffKey
     });
-    return successResponse({ enabled: true, connection });
+    return successResponse({ enabled: setmoreProActive(connection), connection });
   } catch (err) {
     if (err instanceof SetmoreConnectionError) return connectionError(err);
     return handleRouteError(err);
@@ -104,9 +110,8 @@ export async function DELETE(request: Request) {
     if (!user) return errorResponse("UNAUTHORIZED", "Authentication required");
     const limiter = rateLimit(`setmore-pro:${body.businessId}`, RATE);
     if (!limiter.success) return errorResponse("CONFLICT", "Rate limit exceeded, retry shortly.", 429);
-    if (!isSetmoreProEnabled()) return proOff();
     await deleteSetmoreConnection(body.businessId);
-    return successResponse({ enabled: true, connection: null });
+    return successResponse({ enabled: false, connection: null });
   } catch (err) {
     if (err instanceof SetmoreConnectionError) return connectionError(err);
     return handleRouteError(err);

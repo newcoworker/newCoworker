@@ -25,10 +25,9 @@ import {
 
 const MAX_SLOTS = 3;
 
-function authOrDisabled(err: unknown): CalendarToolResult | null {
+function authFailure(err: unknown): CalendarToolResult | null {
   if (!(err instanceof SetmoreApiError)) return null;
   if (err.code === "auth_failed") return { ok: false, detail: "setmore_auth_failed" };
-  if (err.code === "disabled") return { ok: false, detail: "calendar_not_connected" };
   return null;
 }
 
@@ -107,7 +106,7 @@ export async function findSetmoreSlots(
       }
     };
   } catch (err) {
-    const known = authOrDisabled(err);
+    const known = authFailure(err);
     if (known) return known;
     throw err;
   }
@@ -166,7 +165,7 @@ export async function bookSetmoreAppointment(
       }
     };
   } catch (err) {
-    const known = authOrDisabled(err);
+    const known = authFailure(err);
     if (known) return known;
     throw err;
   }
@@ -198,7 +197,7 @@ export async function rescheduleSetmoreAppointmentForBusiness(
       }
     };
   } catch (err) {
-    const known = authOrDisabled(err);
+    const known = authFailure(err);
     if (known) return known;
     throw err;
   }
@@ -214,7 +213,7 @@ export async function cancelSetmoreAppointmentForBusiness(
     await cancelSetmoreAppointment(conn, appointmentId);
     return { ok: true, data: { eventId: appointmentId, provider: "setmore", cancelled: true } };
   } catch (err) {
-    const known = authOrDisabled(err);
+    const known = authFailure(err);
     if (known) return known;
     throw err;
   }
