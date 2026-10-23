@@ -27,7 +27,7 @@ type Chain = Record<string, ReturnType<typeof vi.fn>> & PromiseLike<unknown>;
 
 function chain(terminal?: unknown): Chain {
   const c: Record<string, unknown> = {};
-  for (const m of ["update", "eq", "ilike", "is"]) c[m] = vi.fn(() => c);
+  for (const m of ["update", "select", "eq", "ilike", "is"]) c[m] = vi.fn(() => c);
   c.then = (resolve: (v: unknown) => unknown) => Promise.resolve(terminal).then(resolve);
   return c as Chain;
 }
@@ -50,7 +50,11 @@ describe("suppressProspect", () => {
     expect(patchProspectSpy).toHaveBeenCalledWith(
       BIZ,
       PROSPECT,
-      { status: "unsubscribed", status_detail: "unsubscribed via link" },
+      {
+        status: "unsubscribed",
+        status_detail: "unsubscribed via link",
+        replied_at: expect.any(String)
+      },
       expect.anything()
     );
     // The contact stamp is the campaign axis: normalized address, idempotent.
@@ -67,7 +71,30 @@ describe("suppressProspect", () => {
     expect(patchProspectSpy).toHaveBeenCalledWith(
       BIZ,
       PROSPECT,
-      { status: "unsubscribed", status_detail: "asked to stop by reply" },
+      {
+        status: "unsubscribed",
+        status_detail: "asked to stop by reply",
+        replied_at: expect.any(String)
+      },
+      expect.anything()
+    );
+  });
+
+  it("keeps an existing reply time when the unsubscribe link arrives later", async () => {
+    getProspectSpy.mockResolvedValue({
+      id: PROSPECT,
+      email: null,
+      replied_at: "2026-08-01T00:00:00.000Z"
+    });
+    await suppressProspect(BIZ, PROSPECT, makeDb(chain({ error: null })));
+    expect(patchProspectSpy).toHaveBeenCalledWith(
+      BIZ,
+      PROSPECT,
+      {
+        status: "unsubscribed",
+        status_detail: "unsubscribed via link",
+        replied_at: "2026-08-01T00:00:00.000Z"
+      },
       expect.anything()
     );
   });
@@ -98,4 +125,100 @@ describe("suppressContactByEmail", () => {
     defaultClientSpy.mockReturnValue(makeDb(chain({ error: null })));
     await expect(suppressContactByEmail(BIZ, "a@b.com")).resolves.toBeUndefined();
   });
+
+  it("tags the contact Unsubscribed and keeps the tags they already have", async () => {
+    const updates: unknown[] = [];
+    const db = contactsDb([{ id: "c1", tags: ["VIP", 3] }], updates);
+    await suppressContactByEmail(BIZ, "Owner@Acme.com", db);
+    expect(updates).toContainEqual({ tags: ["VIP", "Unsubscribed"] });
+    expect(updates).toContainEqual({ marketing_unsubscribed_at: expect.any(String) });
+  });
+
+  it("does not write the tag again when the contact already has it", async () => {
+    const updates: unknown[] = [];
+    const db = contactsDb([{ id: "c1", tags: ["unsubscribed"] }], updates);
+    await suppressContactByEmail(BIZ, "a@b.com", db);
+    expect(updates.some((patch) => typeof patch === "object" && patch && "tags" in patch)).toBe(
+      false
+    );
+  });
+
+  it("skips a row with no id and treats a missing tag list as empty", async () => {
+    const updates: unknown[] = [];
+    const db = contactsDb([{ tags: "nope" }, { id: "c2", tags: null }], updates);
+    await suppressContactByEmail(BIZ, "a@b.com", db);
+    expect(updates).toContainEqual({ tags: ["Unsubscribed"] });
+  });
+
+  it("does not throw when the tag read or the tag write fails", async () => {
+    await expect(
+      suppressContactByEmail(BIZ, "a@b.com", contactsDb([], [], { readError: "down" }))
+    ).resolves.toBeUndefined();
+    await expect(
+      suppressContactByEmail(BIZ, "a@b.com", contactsDb([{ id: "c1", tags: [] }], [], { writeError: "down" }))
+    ).resolves.toBeUndefined();
+    await expect(
+      suppressContactByEmail(
+        BIZ,
+        "a@b.com",
+        { from: () => { throw new Error("gone"); } } as never
+      )
+    ).resolves.toBeUndefined();
+    await expect(
+      suppressContactByEmail(BIZ, "a@b.com", { from: () => { throw "gone"; } } as never)
+    ).resolves.toBeUndefined();
+    const throwingAfterStamp = (boom: unknown) => {
+      let calls = 0;
+      return {
+        from: () => {
+          calls += 1;
+          if (calls > 1) throw boom;
+          return {
+            update: () => ({
+              eq: () => ({ eq: () => ({ is: () => Promise.resolve({ error: null }) }) })
+            })
+          };
+        }
+      } as never;
+    };
+    await expect(
+      suppressContactByEmail(BIZ, "a@b.com", throwingAfterStamp(new Error("tag down")))
+    ).resolves.toBeUndefined();
+    await expect(
+      suppressContactByEmail(BIZ, "a@b.com", throwingAfterStamp("tag down"))
+    ).resolves.toBeUndefined();
+  });
 });
+
+function contactsDb(
+  rows: Array<{ id?: string; tags?: unknown }>,
+  updates: unknown[],
+  faults: { readError?: string; writeError?: string } = {}
+) {
+  return {
+    from: () => ({
+      update(patch: unknown) {
+        updates.push(patch);
+        const end = {
+          is: () => Promise.resolve({ error: null }),
+          then: (resolve: (value: unknown) => unknown) =>
+            Promise.resolve({ error: faults.writeError ? { message: faults.writeError } : null }).then(
+              resolve
+            )
+        };
+        return { eq: () => ({ eq: () => end }) };
+      },
+      select() {
+        return {
+          eq: () => ({
+            eq: () =>
+              Promise.resolve({
+                data: faults.readError ? null : rows,
+                error: faults.readError ? { message: faults.readError } : null
+              })
+          })
+        };
+      }
+    })
+  } as never;
+}

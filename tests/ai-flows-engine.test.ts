@@ -5,6 +5,8 @@ import {
   buildExtractionPrompt,
   CLASSIFY_UNCLEAR,
   parseClassifyChoice,
+  choiceAfterOutreachReplyGuard,
+  OUTREACH_REPLY_MARKER,
   buildNowScope,
   coerceDialableE164,
   evaluateSmsTrigger,
@@ -1256,6 +1258,37 @@ describe("buildClassifyPrompt / parseClassifyChoice", () => {
     expect(parseClassifyChoice('{"category":"WANTS_A_CALL"}', categories)).toBe("wants_a_call");
     expect(parseClassifyChoice('```json\n{"category":"not_interested"}\n```', categories)).toBe(
       "not_interested"
+    );
+  });
+
+  it("never leaves a threaded outreach reply classified as bulk mail", () => {
+    const inbox = [
+      { value: "automated_bulk" },
+      { value: "automated_notice" },
+      { value: "automated_important" },
+      { value: "sales_lead" }
+    ];
+    const marked = `Take me off your list\n\n${OUTREACH_REPLY_MARKER}`;
+    expect(choiceAfterOutreachReplyGuard("automated_bulk", inbox, marked)).toBe(
+      "automated_notice"
+    );
+    // A category whose name merely contains "bulk" is the same mistake.
+    expect(choiceAfterOutreachReplyGuard("vendor_bulk", inbox, marked)).toBe("automated_notice");
+    // No silent notice: the first category that is neither bulk nor a page.
+    const noNotice = inbox.filter((category) => category.value !== "automated_notice");
+    expect(choiceAfterOutreachReplyGuard("automated_bulk", noNotice, marked)).toBe("sales_lead");
+    // Only bulk and the paging category left: unclear, never a text to the owner.
+    expect(
+      choiceAfterOutreachReplyGuard(
+        "automated_bulk",
+        [{ value: "automated_bulk" }, { value: "automated_important" }],
+        marked
+      )
+    ).toBe(CLASSIFY_UNCLEAR);
+    // A real category, and any mail that is not an outreach reply, stay as chosen.
+    expect(choiceAfterOutreachReplyGuard("sales_lead", inbox, marked)).toBe("sales_lead");
+    expect(choiceAfterOutreachReplyGuard("automated_bulk", inbox, "Take me off your list")).toBe(
+      "automated_bulk"
     );
   });
 

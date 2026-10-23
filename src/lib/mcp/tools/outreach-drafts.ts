@@ -94,7 +94,9 @@ const UPSERT_FAILURE: Record<Extract<DraftUpsertResult, { ok: false }>["reason"]
   invalid_domain:
     "Could not work out the prospect's domain. Pass `domain` as their website's host (for example acmehvac.com).",
   duplicate:
-    "This business's outreach ledger already has a prospect for that domain or email address that is past the draft stage (sent, replied, skipped, or unsubscribed), so it is not re-pitched: nobody is cold-emailed twice."
+    "This business's outreach ledger already has a prospect for that domain or email address that is past the draft stage (sent, replied, skipped, or unsubscribed), so it is not re-pitched: nobody is cold-emailed twice.",
+  unavailable:
+    "Could not check whether this address is already unsubscribed. Nothing was saved, so try again."
 };
 
 const UPDATE_FAILURE: Record<Extract<DraftUpdateResult, { ok: false }>["reason"], string> = {

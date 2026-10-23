@@ -43,6 +43,13 @@ export type DigestSmsThread = {
   lastAt: string;
 };
 
+export type DigestOutreachOptOut = {
+  email: string;
+  name: string;
+  at: string;
+  detail?: string;
+};
+
 export type DigestActivity = {
   /** Dashboard chat turns (dashboard_chat_jobs rows in window). */
   chatTurns: number;
@@ -72,6 +79,12 @@ export type DigestActivity = {
   urgentAlerts: number;
   /** notifications rows with status=sent in window. */
   notificationsDelivered: number;
+  /**
+   * Prospects who unsubscribed during the window. Optional so a caller that
+   * does not query the ledger still typechecks. Counted as customer-facing:
+   * a quiet day with an opt-out still sends the summary.
+   */
+  outreachOptOuts?: DigestOutreachOptOut[];
 };
 
 /**
@@ -272,7 +285,8 @@ export function totalDigestEvents(a: DigestActivity): number {
     a.smsOutbound +
     a.calls.length +
     a.aiFlowRuns.length +
-    a.newCustomers.length
+    a.newCustomers.length +
+    (a.outreachOptOuts?.length ?? 0)
   );
 }
 
@@ -296,7 +310,8 @@ export function hasCustomerFacingDigestActivity(a: DigestActivity): boolean {
     (a.smsOutboundCustomer ?? 0) > 0 ||
     a.calls.length > 0 ||
     a.newCustomers.length > 0 ||
-    a.urgentAlerts > 0
+    a.urgentAlerts > 0 ||
+    (a.outreachOptOuts?.length ?? 0) > 0
   );
 }
 
@@ -334,6 +349,15 @@ export function buildDigestEventLinks(activity: DigestActivity): DigestEventLink
       label: `AiFlow: ${r.flowName} (${r.status})`,
       href: "/dashboard/aiflows",
       at: r.created_at
+    });
+  }
+  for (const opt of activity.outreachOptOuts ?? []) {
+    const who = opt.name ? `${opt.email} (${opt.name})` : opt.email;
+    const why = opt.detail ? `: ${opt.detail}` : "";
+    detail.push({
+      label: `Prospect opted out: ${who}${why}`,
+      href: "/dashboard/marketing",
+      ...(opt.at ? { at: opt.at } : {})
     });
   }
   for (const cust of activity.newCustomers) {
@@ -407,6 +431,28 @@ export type DigestEmailModel = {
   activitySummary: string;
 };
 
+/** Ledger rows from the digest query, dropping anything without an email. */
+export function outreachOptOutsFromRows(rows: unknown): DigestOutreachOptOut[] {
+  if (!Array.isArray(rows)) return [];
+  const out: DigestOutreachOptOut[] = [];
+  for (const row of rows) {
+    if (!row || typeof row !== "object") continue;
+    const record = row as {
+      email?: unknown;
+      business_name?: unknown;
+      updated_at?: unknown;
+      status_detail?: unknown;
+    };
+    const email = typeof record.email === "string" ? record.email.trim() : "";
+    if (!email) continue;
+    const name = typeof record.business_name === "string" ? record.business_name.trim() : "";
+    const at = typeof record.updated_at === "string" ? record.updated_at : "";
+    const detail = typeof record.status_detail === "string" ? record.status_detail.trim() : "";
+    out.push({ email, name, at, ...(detail ? { detail } : {}) });
+  }
+  return out;
+}
+
 export function windowLabel(window: DigestWindow): { title: string; span: string } {
   return window === "weekly"
     ? { title: "Weekly summary", span: "the last 7 days" }
@@ -460,6 +506,16 @@ export function buildDigestEmailModel(opts: {
       heading: `AiFlow runs (${activity.aiFlowRuns.length})`,
       lines
     });
+  }
+
+  const optOuts = activity.outreachOptOuts ?? [];
+  if (optOuts.length > 0) {
+    const lines = optOuts.slice(0, 10).map((opt) => {
+      const who = opt.name ? `${opt.email} (${opt.name})` : opt.email;
+      return opt.detail ? `Prospect opted out: ${who} (${opt.detail})` : `Prospect opted out: ${who}`;
+    });
+    if (optOuts.length > 10) lines.push(`…and ${optOuts.length - 10} more`);
+    sections.push({ heading: "Prospecting", lines });
   }
 
   if (activity.newCustomers.length > 0) {

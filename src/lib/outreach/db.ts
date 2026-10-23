@@ -14,6 +14,7 @@
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { PG_UNIQUE_VIOLATION } from "@/lib/customer-memory/db";
+import { coerceDialableE164 } from "../../../supabase/functions/_shared/ai_flows/engine";
 import type { PlacesOpeningHours } from "./discover";
 import type { FollowupStamp } from "./followup";
 import { UNKNOWN_VERTICAL } from "./stats";
@@ -952,4 +953,117 @@ export async function listProspectOutcomes(
     .limit(OUTREACH_SCAN_LIMIT);
   if (error) throw new Error(`listProspectOutcomes: ${error.message}`);
   return (data ?? []) as Array<{ status: OutreachProspectStatus; vertical: string }>;
+}
+
+export type UnsubscribedBlock =
+  | { blocked: true; uncertain: boolean; detail: string }
+  | { blocked: false; uncertain: false; detail: null };
+
+const UNSUBSCRIBED_EMAIL = "this email is already unsubscribed";
+const UNSUBSCRIBED_CONTACT = "this contact is already unsubscribed";
+const UNSUBSCRIBED_PHONE = "this phone is already unsubscribed";
+const UNSUBSCRIBED_UNCERTAIN = "could not confirm this contact is not unsubscribed";
+
+function confirmedBlock(detail: string): UnsubscribedBlock {
+  return { blocked: true, uncertain: false, detail };
+}
+
+function uncertainBlock(): UnsubscribedBlock {
+  return { blocked: true, uncertain: true, detail: UNSUBSCRIBED_UNCERTAIN };
+}
+
+const NOT_BLOCKED: UnsubscribedBlock = { blocked: false, uncertain: false, detail: null };
+
+/**
+ * Keys a phone can be compared on. Discovery stores the raw national number,
+ * connector drafts store E.164 when they can, and a later import may do either.
+ * Last-10 digits cover a leading country code the other side already folded in.
+ */
+function phoneMatchKeys(raw: string): Set<string> {
+  const keys = new Set<string>();
+  const trimmed = raw.trim();
+  if (!trimmed) return keys;
+  const digits = trimmed.replace(/\D/g, "");
+  // "call me" and other prose must not scan the ledger. A phone is ten
+  // digits, or a value the dialer can already coerce.
+  const e164 = coerceDialableE164(trimmed);
+  if (!e164 && digits.length < 10) return keys;
+  keys.add(trimmed.toLowerCase());
+  if (e164) keys.add(e164.toLowerCase());
+  if (digits.length >= 10) {
+    keys.add(digits);
+    keys.add(digits.slice(-10));
+  }
+  return keys;
+}
+
+function phonesOverlap(left: string, right: string): boolean {
+  const wanted = phoneMatchKeys(left);
+  for (const key of phoneMatchKeys(right)) {
+    if (wanted.has(key)) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether this email, contact, or phone already belongs to an unsubscribed
+ * outreach row for the business. There is no separate suppression table:
+ * `status = unsubscribed` on the ledger is the list.
+ *
+ * A read that fails, or a phone scan that hits the scan cap without a match,
+ * blocks this pass only (`uncertain`). Missing a suppressed person is the
+ * failure this check exists to prevent. Callers must not retire the row:
+ * the next pass retries once the read works. A confirmed match is permanent.
+ */
+export async function unsubscribedProspectBlocks(
+  businessId: string,
+  identity: { email?: string | null; phone?: string | null; contactId?: string | null },
+  client: SupabaseClient
+): Promise<UnsubscribedBlock> {
+  const email = identity.email?.trim().toLowerCase() ?? "";
+  if (email) {
+    try {
+      const row = await findProspectByEmail(businessId, email, client);
+      if (row?.status === "unsubscribed") return confirmedBlock(UNSUBSCRIBED_EMAIL);
+    } catch {
+      return uncertainBlock();
+    }
+  }
+
+  const contactId = identity.contactId?.trim() ?? "";
+  if (contactId) {
+    const { data, error } = await client
+      .from("outreach_prospects")
+      .select("id")
+      .eq("business_id", businessId)
+      .eq("status", "unsubscribed")
+      .eq("contact_id", contactId)
+      .limit(1);
+    if (error) return uncertainBlock();
+    if (Array.isArray(data) && data.length > 0) {
+      return confirmedBlock(UNSUBSCRIBED_CONTACT);
+    }
+  }
+
+  const phone = (identity.phone ?? "").trim();
+  if (!phone || phoneMatchKeys(phone).size === 0) return NOT_BLOCKED;
+
+  const { data, error } = await client
+    .from("outreach_prospects")
+    .select("phone")
+    .eq("business_id", businessId)
+    .eq("status", "unsubscribed")
+    .not("phone", "is", null)
+    .limit(OUTREACH_SCAN_LIMIT);
+  if (error) return uncertainBlock();
+  const rows = (Array.isArray(data) ? data : []) as Array<{ phone?: string | null }>;
+  for (const row of rows) {
+    if (phonesOverlap(phone, row.phone ?? "")) {
+      return confirmedBlock(UNSUBSCRIBED_PHONE);
+    }
+  }
+  if (rows.length >= OUTREACH_SCAN_LIMIT) {
+    return uncertainBlock();
+  }
+  return NOT_BLOCKED;
 }

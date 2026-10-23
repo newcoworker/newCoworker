@@ -32,6 +32,7 @@ import {
   DirectTransportUnreachable
 } from "@/lib/workspace/direct-transport";
 import { recordInboundTriggerEmail } from "@/lib/db/email-log";
+import { OUTREACH_REPLY_MARKER } from "../supabase/functions/_shared/ai_flows/engine";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
 const CONN = "33333333-3333-4333-8333-333333333333";
@@ -463,6 +464,149 @@ describe("pollEmailTriggers", () => {
       }),
       expect.anything()
     );
+  });
+
+  it("records an outreach reply and marks the classify window so it cannot stay bulk", async () => {
+    const findOutreachReply = vi.fn().mockResolvedValue({
+      matched: true,
+      correspondentEmails: ["old@example.com"]
+    });
+    const noteProspectReply = vi.fn().mockResolvedValue("replied");
+    vi.mocked(workspaceProxyForBusiness)
+      .mockResolvedValueOnce({ data: { messages: [{ id: "m1" }] } } as never)
+      .mockResolvedValueOnce({
+        data: {
+          internalDate: "1760000000000",
+          threadId: "thread-opt",
+          payload: {
+            headers: [
+              { name: "From", value: "Pat <pat@example.com>" },
+              { name: "Subject", value: "Re: a note" },
+              { name: "In-Reply-To", value: "<outreach.abc@mail>" },
+              { name: "References", value: "<outreach.abc@mail> <older@mail>" }
+            ],
+            mimeType: "text/plain",
+            body: { data: b64url("Take me off your list") }
+          }
+        }
+      } as never);
+    await pollEmailTriggers(dbWith([flowRow("f1", emailTrigger())]), {
+      findOutreachReply,
+      noteProspectReply
+    });
+    expect(findOutreachReply).toHaveBeenCalledWith(
+      BIZ,
+      {
+        threadId: "thread-opt",
+        inReplyTo: "<outreach.abc@mail>",
+        references: "<outreach.abc@mail> <older@mail>",
+        fromEmail: "pat@example.com"
+      },
+      expect.anything()
+    );
+    expect(noteProspectReply).toHaveBeenCalledWith(
+      BIZ,
+      ["pat@example.com", "old@example.com"],
+      "Take me off your list",
+      expect.anything()
+    );
+    const trigger = vi.mocked(enqueueAiFlowRun).mock.calls[0][0].trigger as {
+      windowText: string;
+      thread_has_our_reply: string;
+    };
+    expect(trigger.windowText).toContain(OUTREACH_REPLY_MARKER);
+    expect(trigger.windowText.trimEnd().endsWith(OUTREACH_REPLY_MARKER)).toBe(true);
+    expect(trigger.thread_has_our_reply).toBe("yes");
+  });
+
+  it("still enqueues when the outreach reply lookup throws", async () => {
+    const findOutreachReply = vi.fn().mockRejectedValue(new Error("ledger down"));
+    vi.mocked(workspaceProxyForBusiness)
+      .mockResolvedValueOnce({ data: { messages: [{ id: "m1" }] } } as never)
+      .mockResolvedValueOnce({
+        data: {
+          payload: {
+            headers: [{ name: "From", value: "a@b.c" }],
+            mimeType: "text/plain",
+            body: { data: b64url("hello") }
+          }
+        }
+      } as never);
+    const res = await pollEmailTriggers(dbWith([flowRow("f1", emailTrigger())]), {
+      findOutreachReply
+    });
+    expect(res.enqueued).toBe(1);
+    const trigger = vi.mocked(enqueueAiFlowRun).mock.calls[0][0].trigger as {
+      windowText: string;
+      thread_has_our_reply: string;
+    };
+    expect(trigger.windowText).not.toContain(OUTREACH_REPLY_MARKER);
+    expect(trigger.thread_has_our_reply).toBe("no");
+
+    findOutreachReply.mockRejectedValueOnce("ledger down");
+    vi.mocked(workspaceProxyForBusiness)
+      .mockResolvedValueOnce({ data: { messages: [{ id: "m2" }] } } as never)
+      .mockResolvedValueOnce({
+        data: {
+          payload: {
+            headers: [{ name: "From", value: "a@b.c" }],
+            mimeType: "text/plain",
+            body: { data: b64url("hello") }
+          }
+        }
+      } as never);
+    const again = await pollEmailTriggers(dbWith([flowRow("f1", emailTrigger())]), {
+      findOutreachReply
+    });
+    expect(again.enqueued).toBe(1);
+  });
+
+  it("passes Microsoft In-Reply-To and References into the outreach reply lookup", async () => {
+    vi.mocked(getWorkspaceOAuthConnection).mockResolvedValue({
+      ...googleConn,
+      provider_config_key: "outlook"
+    } as never);
+    const findOutreachReply = vi.fn().mockResolvedValue({
+      matched: true,
+      correspondentEmails: []
+    });
+    const noteProspectReply = vi.fn().mockResolvedValue("unsubscribed");
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValueOnce({
+      data: {
+        value: [
+          {
+            id: "ms-reply",
+            conversationId: "conv-opt",
+            internetMessageId: "<pat-reply@mail>",
+            internetMessageHeaders: [
+              { name: "In-Reply-To", value: "<outreach.ms@mail>" },
+              { name: "References", value: "<outreach.ms@mail>" }
+            ],
+            subject: "Re: a note",
+            from: { emailAddress: { address: "Pat@Example.com" } },
+            body: { contentType: "text", content: "Unsubscribe" },
+            receivedDateTime: "2026-10-23T15:00:00Z"
+          }
+        ]
+      }
+    } as never);
+    await pollEmailTriggers(dbWith([flowRow("f1", emailTrigger())]), {
+      findOutreachReply,
+      noteProspectReply
+    });
+    expect(findOutreachReply).toHaveBeenCalledWith(
+      BIZ,
+      {
+        threadId: "conv-opt",
+        inReplyTo: "<outreach.ms@mail>",
+        references: "<outreach.ms@mail>",
+        fromEmail: "Pat@Example.com"
+      },
+      expect.anything()
+    );
+    expect(noteProspectReply).toHaveBeenCalled();
+    const endpoint = String(vi.mocked(workspaceProxyForBusiness).mock.calls[0][2].endpoint);
+    expect(endpoint).toContain("internetMessageHeaders");
   });
 
   it("never enqueues a run for mail sent from one of our own addresses", async () => {

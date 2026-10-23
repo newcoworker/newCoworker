@@ -15,6 +15,7 @@ import {
   routingSummary,
   smsCounterpartFromPayload,
   totalDigestEvents,
+  outreachOptOutsFromRows,
   windowLabel,
   type DigestActivity,
   type DigestAiFlowRun
@@ -158,6 +159,26 @@ describe("digest_builder activity totals", () => {
     const a = { ...emptyActivity(), urgentAlerts: 5, notificationsDelivered: 2 };
     expect(hasDigestActivity(a)).toBe(false);
   });
+
+  it("counts a prospect opt-out as activity the owner should see", () => {
+    const a: DigestActivity = {
+      ...emptyActivity(),
+      outreachOptOuts: [
+        {
+          email: "pat@example.com",
+          name: "Pat's Plumbing",
+          at: "2026-10-23T15:00:00Z",
+          detail: "asked to stop by reply"
+        }
+      ]
+    };
+    expect(totalDigestEvents(a)).toBe(1);
+    expect(hasDigestActivity(a)).toBe(true);
+    expect(hasCustomerFacingDigestActivity(a)).toBe(true);
+    // Absent opt-outs leave the existing totals alone.
+    expect(totalDigestEvents(emptyActivity())).toBe(0);
+    expect(hasCustomerFacingDigestActivity(emptyActivity())).toBe(false);
+  });
 });
 
 describe("owner-directed SMS sources", () => {
@@ -213,6 +234,83 @@ describe("digest_builder hasCustomerFacingDigestActivity", () => {
       expect(hasCustomerFacingDigestActivity(a)).toBe(true);
     }
   );
+});
+
+describe("outreachOptOutsFromRows", () => {
+  it("keeps rows with an email and drops the rest", () => {
+    expect(
+      outreachOptOutsFromRows([
+        {
+          email: " pat@example.com ",
+          business_name: " Pat's Plumbing ",
+          updated_at: "2026-10-23T15:00:00Z",
+          status_detail: " asked to stop by reply "
+        },
+        { email: "  ", business_name: "Nope" },
+        null,
+        "junk",
+        { business_name: "missing email" },
+        {
+          email: "plain@example.com",
+          business_name: 12,
+          updated_at: 12,
+          status_detail: 12
+        }
+      ])
+    ).toEqual([
+      {
+        email: "pat@example.com",
+        name: "Pat's Plumbing",
+        at: "2026-10-23T15:00:00Z",
+        detail: "asked to stop by reply"
+      },
+      { email: "plain@example.com", name: "", at: "" }
+    ]);
+    expect(outreachOptOutsFromRows(null)).toEqual([]);
+    expect(outreachOptOutsFromRows({ email: "pat@example.com" })).toEqual([]);
+  });
+});
+
+describe("digest email model prospect opt-outs", () => {
+  it("adds a Prospecting section and does not page beyond the summary", () => {
+    const model = buildDigestEmailModel({
+      window: "daily",
+      businessName: "HQ",
+      activity: {
+        ...emptyActivity(),
+        outreachOptOuts: [
+          {
+            email: "pat@example.com",
+            name: "Pat's Plumbing",
+            at: "2026-10-23T15:00:00Z",
+            detail: "asked to stop by reply"
+          },
+          { email: "quiet@example.com", name: "", at: "2026-10-23T16:00:00Z" }
+        ]
+      }
+    });
+    const section = model.sections.find((s) => s.heading === "Prospecting");
+    expect(section?.lines).toEqual([
+      "Prospect opted out: pat@example.com (Pat's Plumbing) (asked to stop by reply)",
+      "Prospect opted out: quiet@example.com"
+    ]);
+  });
+
+  it("caps the prospecting section and counts the rest", () => {
+    const outreachOptOuts = Array.from({ length: 12 }, (_, i) => ({
+      email: `p${i}@example.com`,
+      name: "",
+      at: "2026-10-23T15:00:00Z"
+    }));
+    const model = buildDigestEmailModel({
+      window: "daily",
+      businessName: "HQ",
+      activity: { ...emptyActivity(), outreachOptOuts }
+    });
+    const section = model.sections.find((s) => s.heading === "Prospecting");
+    expect(section?.lines).toHaveLength(11);
+    expect(section?.lines.at(-1)).toBe("…and 2 more");
+  });
 });
 
 describe("digest_builder windowLabel", () => {
@@ -390,6 +488,32 @@ describe("buildDigestEventLinks", () => {
     expect(events).toEqual([
       { label: "Texts: 0 received, 4 sent", href: "/dashboard/messages" },
       { label: "Dashboard chat: 1 turn", href: "/dashboard/chat" }
+    ]);
+  });
+
+  it("links a prospect opt-out to the marketing page", () => {
+    const events = buildDigestEventLinks({
+      ...emptyActivity(),
+      outreachOptOuts: [
+        {
+          email: "pat@example.com",
+          name: "Pat's Plumbing",
+          at: "2026-10-23T15:00:00Z",
+          detail: "asked to stop by reply"
+        },
+        { email: "quiet@example.com", name: "", at: "" }
+      ]
+    });
+    expect(events).toEqual([
+      {
+        label: "Prospect opted out: pat@example.com (Pat's Plumbing): asked to stop by reply",
+        href: "/dashboard/marketing",
+        at: "2026-10-23T15:00:00Z"
+      },
+      {
+        label: "Prospect opted out: quiet@example.com",
+        href: "/dashboard/marketing"
+      }
     ]);
   });
 

@@ -71,6 +71,12 @@ export type OwnerMailboxSendArgs = {
    * a routing fact about the alias, not something this flag can arrange.
    */
   sendAs?: string | null;
+  /**
+   * RFC Message-ID to stamp on the raw MIME. Set only by outreach, so a later
+   * In-Reply-To can be matched against email_log.message_ref. Absent on every
+   * other send, which keeps their MIME unchanged.
+   */
+  outboundMessageId?: string | null;
 };
 
 export type OwnerMailboxSendResult =
@@ -134,6 +140,8 @@ function encodeRfc2822(args: OwnerMailboxSendArgs): string {
     // marks this as a direct answer.
     lines.push(`In-Reply-To: ${inReplyTo}`, `References: ${inReplyTo}`);
   }
+  const outboundMessageId = args.outboundMessageId?.trim();
+  if (outboundMessageId) lines.push(`Message-ID: ${outboundMessageId}`);
   lines.push(`Subject: ${args.subject}`, "MIME-Version: 1.0");
   const html = args.bodyHtml?.trim();
   if (html) {

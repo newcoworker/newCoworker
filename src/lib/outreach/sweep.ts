@@ -49,6 +49,10 @@ import {
 } from "@/lib/voice-tools/connections";
 import { isDeadNangoWorkspaceTransport } from "@/lib/workspace/dead-nango";
 import { rememberSentThread } from "@/lib/email-coworker/threads";
+import {
+  fetchInboxWithThreads,
+  INBOX_LOOKBACK_MINUTES
+} from "@/lib/email-coworker/mailbox";
 import { processWebhookFlowEvent } from "@/lib/ai-flows/webhook-events";
 import { PROSPECT_OUTREACH_SOURCE } from "@/lib/ai-flows/templates";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
@@ -81,6 +85,7 @@ import {
   patchProspect,
   transitionProspect,
   tryTransitionProspect,
+  unsubscribedProspectBlocks,
   upsertOutreachSettings,
   type FollowupStamp,
   type OutreachProspectRow,
@@ -107,6 +112,7 @@ import {
   type PitchTenant
 } from "./compose";
 import { buildOutreachUnsubscribeUrl, isWithinSendWindow, utcDayStartIso } from "./compliance";
+import { outreachRfcMessageId, scanOutreachInboxReplies } from "./inbound-reply";
 import {
   FOLLOWUP_BATCH,
   followupAssembleOptions,
@@ -168,6 +174,11 @@ export type OutreachSweepDeps = {
   recordEmailLogImpl?: typeof recordOutreachEmailLog;
   fireLifecycleStageImpl?: typeof fireLifecycleStage;
   findEngagedImpl?: typeof findEngagedProspects;
+  /**
+   * Inbox scan that records replies to outreach. Tests pass a no-op. The
+   * production default reads the sending mailbox.
+   */
+  listInboxRepliesImpl?: (settings: OutreachSettingsRow, db: SupabaseClient) => Promise<void>;
 };
 
 /** Every dependency resolved once, so the phases below take no optionals. */
@@ -190,6 +201,7 @@ type Resolved = {
   recordEmailLog: typeof recordOutreachEmailLog;
   fireLifecycleStage: typeof fireLifecycleStage;
   findEngaged: typeof findEngagedProspects;
+  listInboxReplies: (settings: OutreachSettingsRow, db: SupabaseClient) => Promise<void>;
 };
 
 /* c8 ignore start -- production defaults; every test injects its own */
@@ -212,7 +224,41 @@ async function resolveDeps(deps: OutreachSweepDeps): Promise<Resolved> {
     processFlowEvent: deps.processFlowEventImpl ?? processWebhookFlowEvent,
     recordEmailLog: deps.recordEmailLogImpl ?? recordOutreachEmailLog,
     fireLifecycleStage: deps.fireLifecycleStageImpl ?? fireLifecycleStage,
-    findEngaged: deps.findEngagedImpl ?? findEngagedProspects
+    findEngaged: deps.findEngagedImpl ?? findEngagedProspects,
+    listInboxReplies:
+      deps.listInboxRepliesImpl ??
+      (async (settings, db) => {
+        const chosen = settings.from_connection_id?.trim();
+        let provider: "google" | "microsoft" | null = null;
+        let link: { connectionId: string; providerConfigKey: string } | null = null;
+        if (chosen) {
+          const row = await getWorkspaceOAuthConnection(settings.business_id, chosen, db);
+          if (
+            row &&
+            isEmailProviderConfigKey(row.provider_config_key) &&
+            !isDeadNangoWorkspaceTransport(row.transport)
+          ) {
+            provider = providerFromKey(row.provider_config_key);
+            link = {
+              connectionId: row.connection_id,
+              providerConfigKey: row.provider_config_key
+            };
+          }
+        } else {
+          const conn = await resolveEmailConnection(settings.business_id);
+          if (conn) {
+            provider = conn.provider;
+            link = {
+              connectionId: conn.connectionId,
+              providerConfigKey: conn.providerConfigKey
+            };
+          }
+        }
+        if (!provider || !link) return;
+        const since = Date.now() - INBOX_LOOKBACK_MINUTES * 60_000;
+        const messages = await fetchInboxWithThreads(settings.business_id, provider, link, since);
+        await scanOutreachInboxReplies(settings.business_id, messages, db);
+      })
   };
 }
 /* c8 ignore stop */
@@ -231,8 +277,14 @@ export async function recordOutreachEmailLog(
     subject: string;
     body: string;
     providerMessageId: string | null;
+    /** Provider conversation id, so a later reply matches the thread. */
+    threadId?: string | null;
+    /** RFC Message-Id we set on the send, so In-Reply-To can find it. */
+    messageRef?: string | null;
   }
 ): Promise<void> {
+  const threadId = args.threadId?.trim() ?? "";
+  const messageRef = args.messageRef?.trim() ?? "";
   const { error } = await db.from("email_log").insert({
     business_id: args.businessId,
     direction: "outbound",
@@ -241,7 +293,9 @@ export async function recordOutreachEmailLog(
     subject: args.subject,
     body_preview: args.body.slice(0, 500),
     source: "owner_mailbox",
-    provider_message_id: args.providerMessageId
+    provider_message_id: args.providerMessageId,
+    ...(threadId ? { thread_id: threadId } : {}),
+    ...(messageRef ? { message_ref: messageRef } : {})
   });
   if (error) logger.warn("outreach: email_log insert failed", { error: error.message });
 }
@@ -343,7 +397,19 @@ async function discoverForBusiness(
       candidates.map((c) => c.domain),
       r.db
     );
-    const fresh = candidates.filter((c) => !suppressed.has(c.domain));
+    const fresh = [];
+    for (const candidate of candidates) {
+      if (suppressed.has(candidate.domain)) continue;
+      // A new domain can still be the same phone as someone who already
+      // unsubscribed. The ledger is the suppression list.
+      const block = await unsubscribedProspectBlocks(
+        settings.business_id,
+        { phone: candidate.phone },
+        r.db
+      );
+      if (block.blocked) continue;
+      fresh.push(candidate);
+    }
     const inserted = await insertProspects(
       fresh.map((c) => ({
         business_id: settings.business_id,
@@ -398,6 +464,18 @@ async function draftForBusiness(
     }
     if (!probed.email) {
       await retire("no published contact address");
+      continue;
+    }
+    const suppressedContact = await unsubscribedProspectBlocks(
+      settings.business_id,
+      { email: probed.email, phone: prospect.phone, contactId: prospect.contact_id },
+      r.db
+    );
+    if (suppressedContact.blocked) {
+      // A read we could not finish is not an opt-out. Leaving the row where
+      // it is lets the next pass try again. Retiring it would skip a real
+      // prospect forever because one query failed.
+      if (!suppressedContact.uncertain) await retire(suppressedContact.detail);
       continue;
     }
     // Google's opening hours beat a regex over the prospect's markup, which
@@ -842,11 +920,45 @@ async function deliverPitch(
     return false;
   }
 
+  // A different ledger row can already be unsubscribed for this email or
+  // phone. Same bias as the claim re-check: do not send, and do not leave
+  // the row on `sent` where a follow-up would find it.
+  const suppressedContact = await unsubscribedProspectBlocks(
+    settings.business_id,
+    { email: current.email, phone: current.phone, contactId: current.contact_id },
+    r.db
+  );
+  if (suppressedContact.blocked) {
+    if (suppressedContact.uncertain) {
+      await patchProspect(
+        settings.business_id,
+        prospect.id,
+        mail.stamp === "sent_at"
+          ? { sent_at: null, status: "drafted" }
+          : undoFollowupClaim(mail.stamp, current),
+        r.db
+      );
+      return false;
+    }
+    const detail = suppressedContact.detail;
+    await patchProspect(
+      settings.business_id,
+      prospect.id,
+      mail.stamp === "sent_at"
+        ? { sent_at: null, status: "skipped", status_detail: detail }
+        : { status: "skipped", status_detail: detail, ...undoFollowupClaim(mail.stamp, current) },
+      r.db
+    );
+    return false;
+  }
+
   try {
+    const messageRef = outreachRfcMessageId();
     const outcome = await sendThroughConfiguredMailbox(settings, r, {
       toEmail: to,
       subject: mail.subject,
-      bodyText: mail.body
+      bodyText: mail.body,
+      outboundMessageId: messageRef
     });
     if (!outcome.ok) {
       await recordSendFailure(settings, prospect, r, mail.stamp, outcome.detail);
@@ -861,14 +973,22 @@ async function deliverPitch(
       from: outcome.fromEmail ?? (settings.sender_name?.trim() || tenant.name),
       subject: mail.subject,
       body: mail.body,
-      providerMessageId: outcome.messageId
+      providerMessageId: outcome.messageId,
+      threadId: outcome.threadId,
+      // Graph sendMail cannot carry a Message-ID we choose, and the send
+      // returns no id. Storing the one we minted would never match a reply's
+      // In-Reply-To. Gmail's MIME send is the path that actually stamps it.
+      // An Outlook reply is recorded by the sender address when the message
+      // itself is a reply. A newsletter from that address is not.
+      ...(outcome.provider === "google" ? { messageRef } : {})
     });
     // Hand the thread to the email coworker, which is what lets a prospect's
     // REPLY be read at all: it polls owned threads, answers in-thread, can book
     // the call, and marks this prospect replied so no follow-up talks over
     // them. Gmail returns the conversation id on send; Graph returns no body,
-    // so Microsoft tenants send fine and simply get no autonomous follow-ups
-    // (the same limitation the email coworker documents).
+    // so Microsoft tenants send fine and the coworker does not own the thread
+    // (the same limitation the email coworker documents). The inbox scan still
+    // records the reply when it is a reply and the sender is a prospect we mailed.
     //
     // Follow-ups use a unique subject and do not pass threadId / In-Reply-To,
     // so Gmail starts a new conversation. rememberThread records THAT new
@@ -946,7 +1066,7 @@ async function outreachMailboxMissing(
 async function sendThroughConfiguredMailbox(
   settings: OutreachSettingsRow,
   r: Resolved,
-  mail: { toEmail: string; subject: string; bodyText: string }
+  mail: { toEmail: string; subject: string; bodyText: string; outboundMessageId?: string }
 ): Promise<OwnerMailboxSendResult> {
   const args = { ...mail, sendAs: settings.send_as_email?.trim() || null };
   const chosen = settings.from_connection_id?.trim();
@@ -1528,7 +1648,8 @@ export type DraftUpsertResult =
         | "empty_text"
         | "too_long"
         | "invalid_domain"
-        | "duplicate";
+        | "duplicate"
+        | "unavailable";
       detail?: string;
     };
 
@@ -1628,6 +1749,16 @@ export async function upsertProspectDraft(
   const email = input.email.trim().toLowerCase();
   const paragraphs = splitParagraphs(text);
   const phone = storedProspectPhone(input.phone);
+  const suppressedContact = await unsubscribedProspectBlocks(
+    businessId,
+    { email, phone },
+    r.db
+  );
+  if (suppressedContact.blocked) {
+    return suppressedContact.uncertain
+      ? { ok: false, reason: "unavailable", detail: suppressedContact.detail }
+      : { ok: false, reason: "duplicate", detail: suppressedContact.detail };
+  }
   const website = input.website?.trim() ?? "";
   const vertical = input.vertical?.trim() ?? "";
   const city = input.city.trim();
@@ -1895,6 +2026,17 @@ async function sweepBusiness(
   r: Resolved,
   result: OutreachSweepResult
 ): Promise<void> {
+  // Recording a reply is not sending. It runs for manual mode, outside the
+  // window, and before a missing value prop stops the rest of the pass, so
+  // a person who asked to be removed is not left on the follow-up list.
+  try {
+    await r.listInboxReplies(settings, r.db);
+  } catch (err) {
+    logger.warn("outreach: inbox reply scan failed", {
+      businessId: settings.business_id,
+      error: err instanceof Error ? err.message : String(err)
+    });
+  }
   const resolved = await resolveTenant(settings, r);
   if ("missing" in resolved) {
     result.notes.push({ businessId: settings.business_id, note: resolved.missing });
