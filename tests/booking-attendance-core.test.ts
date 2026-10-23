@@ -362,6 +362,41 @@ describe("decideGuestAttendance", () => {
         { email: null, name: "Fred Garcia" }
       )
     ).toBe("attended");
+    expect(
+      decideGuestAttendance(
+        [host, person({ name: "Fred's iPhone", durationSeconds: 200 })],
+        "host-1",
+        { email: null, name: "Fred" }
+      )
+    ).toBe("attended");
+    expect(
+      decideGuestAttendance(
+        [host, person({ name: "Fred’s iPhone 14", durationSeconds: 200 })],
+        "host-1",
+        { email: null, name: "Fred Garcia" }
+      )
+    ).toBe("attended");
+    expect(
+      decideGuestAttendance(
+        [host, person({ name: "Fred iPhone", durationSeconds: 200 })],
+        "host-1",
+        { email: null, name: "Fred Garcia" }
+      )
+    ).toBe("attended");
+    expect(
+      decideGuestAttendance(
+        [host, person({ name: "Pat's iPhone", durationSeconds: 900 })],
+        "host-1",
+        { email: null, name: "Fred" }
+      )
+    ).toBe("no_show");
+    expect(
+      decideGuestAttendance(
+        [host, person({ name: "'s iPhone", durationSeconds: 900 })],
+        "host-1",
+        { email: null, name: "Fred" }
+      )
+    ).toBe("no_show");
 
     const botWithFredsEmail = person({
       name: "Fred's Notetaker",

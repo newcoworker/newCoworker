@@ -204,15 +204,21 @@ export function attendanceContactFromBooking(row: {
   };
 }
 
+/** Trailing device label Zoom puts on a person: "Fred's iPhone", "Fred iPhone 14". */
+const DEVICE_SUFFIX =
+  /(?:'s\s+|\s+)(?:iphones?|ipads?|ipods?|androids?|galaxys?|pixels?|phones?|mobiles?)(?:\s+\d{1,2})?$/;
+
 function personName(raw: string | null | undefined): string | null {
   if (typeof raw !== "string") return null;
-  const name = raw
+  let name = raw
     .toLowerCase()
     .replace(/[\u2018\u2019\u02bc]/g, "'")
     .replace(/\([^)]*\)/g, " ")
     .replace(/[^a-z0-9'\s]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
+  if (!name) return null;
+  name = name.replace(DEVICE_SUFFIX, "").trim();
   return name.length > 0 ? name : null;
 }
 

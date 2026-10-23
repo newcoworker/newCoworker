@@ -12,7 +12,8 @@
  * only when a past meeting exists and the list shows the booked contact
  * joined (Call Done, at least three minutes) or the meeting happened
  * without that contact (No-show). A note-taker in the room is not the
- * contact. Email is matched first, then the display name.
+ * contact. Email is matched first, then the display name. A Zoom label
+ * such as "Fred's iPhone" still matches Fred.
  *
  * Quiet hours stay in the flow engine. This sweep only tags.
  * fireTagChangeEvents starts a flow that is watching the tag, and send_sms
@@ -44,7 +45,14 @@ const DEFAULT_DURATION_MIN = 30;
 const MAX_DURATION_MIN = 480;
 const INSTANCE_WINDOW_MS = 3 * 60 * 60 * 1000;
 const BATCH = 20;
-const SCAN = 200;
+/** One page of the due scan. A full page means keep reading. */
+const PAGE = 100;
+/** Stop walking once this many ledger rows have been examined. */
+const MAX_EXAMINED = 500;
+/** A positive duration shorter than this is not a real booking length. */
+const MIN_DURATION_MS = 60 * 1000;
+/** Leave a still-unmarked row alone for this long before trying it again. */
+const RECHECK_MS = 30 * 60 * 1000;
 const REPAIR_MS = 2 * 60 * 60 * 1000;
 const REPAIR_LIMIT = 40;
 /** Extra start-time pad so an 8 hour meeting is still inside the scan. */
@@ -207,32 +215,54 @@ export async function runAttendanceBackstop(
 
   const summary = emptySummary();
   const startFloor = new Date(now - LOOKBACK_MS - SCAN_PAD_MS).toISOString();
-  const startCeil = new Date(now).toISOString();
+  // A meeting cannot be due until its shortest possible length plus the grace
+  // has passed. In-progress and still-in-grace rows stay out of the scan.
+  const startCeil = new Date(now - GRACE_MS - MIN_DURATION_MS).toISOString();
+  const recheckBefore = new Date(now - RECHECK_MS).toISOString();
 
-  let dueResult: QueryResult;
-  try {
-    dueResult = await readQuery(
-      client
-        .from("calendar_booking_dedupe")
-        .select(DUE_COLUMNS)
-        .not("zoom_meeting_id", "is", null)
-        .not("event_id", "is", null)
-        .is("attendance_status", null)
-        .gte("start_at", startFloor)
-        .lte("start_at", startCeil)
-        // Newest first. A meeting the host never started stays unmarked for
-        // the whole lookback, and an oldest-first scan would spend the batch
-        // on that backlog instead of a meeting that just ended.
-        .order("start_at", { ascending: false })
-        .limit(SCAN)
-    );
-  } catch (err) {
-    pushError(summary.errors, "due", errorText(err));
-    return summary;
-  }
-  if (dueResult.error) {
-    pushError(summary.errors, "due", dueResult.error.message);
-    return summary;
+  const dueRows: DueRow[] = [];
+  let offset = 0;
+  let examined = 0;
+  while (dueRows.length < BATCH && examined < MAX_EXAMINED) {
+    let dueResult: QueryResult;
+    try {
+      dueResult = await readQuery(
+        client
+          .from("calendar_booking_dedupe")
+          .select(DUE_COLUMNS)
+          .not("zoom_meeting_id", "is", null)
+          .not("event_id", "is", null)
+          .is("attendance_status", null)
+          .gte("start_at", startFloor)
+          .lte("start_at", startCeil)
+          .or(`attendance_checked_at.is.null,attendance_checked_at.lte.${recheckBefore}`)
+          // Unchecked rows first, newest start among them. A row checked
+          // recently is already excluded, so a never-started meeting cannot
+          // sit in front of one that has not been tried.
+          .order("attendance_checked_at", { ascending: true, nullsFirst: true })
+          .order("start_at", { ascending: false })
+          .range(offset, offset + PAGE - 1)
+      );
+    } catch (err) {
+      pushError(summary.errors, "due", errorText(err));
+      if (dueRows.length === 0 && offset === 0) return summary;
+      break;
+    }
+    if (dueResult.error) {
+      pushError(summary.errors, "due", dueResult.error.message);
+      if (dueRows.length === 0 && offset === 0) return summary;
+      break;
+    }
+    const raw = Array.isArray(dueResult.data) ? dueResult.data : [];
+    if (raw.length === 0) break;
+    examined += raw.length;
+    for (const item of raw) {
+      const row = readDueRow(item);
+      if (row && isDue(row.startAt, row.durationMin, now)) dueRows.push(row);
+      if (dueRows.length >= BATCH) break;
+    }
+    if (raw.length < PAGE) break;
+    offset += raw.length;
   }
 
   let repairResult: QueryResult = { data: [], error: null };
@@ -253,11 +283,6 @@ export async function runAttendanceBackstop(
     pushError(summary.errors, "repair", repairResult.error.message);
     repairResult = { data: [], error: null };
   }
-
-  const dueRows = (Array.isArray(dueResult.data) ? dueResult.data : [])
-    .map(readDueRow)
-    .filter((row): row is DueRow => row !== null && isDue(row.startAt, row.durationMin, now))
-    .slice(0, BATCH);
 
   const warned = new Set<string>();
   for (const row of dueRows) {
@@ -301,10 +326,24 @@ type ConsiderDeps = {
   summary: AttendanceBackstopSummary;
 };
 
+async function markChecked(deps: ConsiderDeps, id: string): Promise<void> {
+  try {
+    const result = await deps.client
+      .from("calendar_booking_dedupe")
+      .update({ attendance_checked_at: new Date(deps.now).toISOString() })
+      .eq("id", id)
+      .is("attendance_status", null);
+    if (result.error) pushError(deps.summary.errors, id, result.error.message);
+  } catch (err) {
+    pushError(deps.summary.errors, id, errorText(err));
+  }
+}
+
 async function considerDue(row: DueRow, deps: ConsiderDeps): Promise<void> {
   const meetingId = numericMeetingId(row.zoomMeetingId);
   if (!meetingId) {
     deps.summary.skipped += 1;
+    await markChecked(deps, row.id);
     return;
   }
 
@@ -317,6 +356,7 @@ async function considerDue(row: DueRow, deps: ConsiderDeps): Promise<void> {
   }
   if (target.kind === "no_booking" || target.kind === "manual_kept") {
     deps.summary.skipped += 1;
+    if (target.kind === "no_booking") await markChecked(deps, row.id);
     return;
   }
   if (target.kind === "error") {
@@ -346,10 +386,12 @@ async function considerDue(row: DueRow, deps: ConsiderDeps): Promise<void> {
   if (!report.ok) {
     if (report.error === "never_started" || report.error === "scope_missing") {
       deps.summary.skipped += 1;
+      await markChecked(deps, row.id);
       return;
     }
     if (report.error === "not_connected") {
       deps.summary.unavailable += 1;
+      await markChecked(deps, row.id);
       return;
     }
     pushError(deps.summary.errors, row.id, report.error);
@@ -359,6 +401,7 @@ async function considerDue(row: DueRow, deps: ConsiderDeps): Promise<void> {
   const startMs = Date.parse(row.startAt);
   if (!reportMatchesBooking(startMs, report.startTime)) {
     deps.summary.skipped += 1;
+    await markChecked(deps, row.id);
     return;
   }
 
@@ -380,10 +423,12 @@ async function considerDue(row: DueRow, deps: ConsiderDeps): Promise<void> {
           pushError(deps.summary.errors, row.id, errorText(err));
         }
       }
+      await markChecked(deps, row.id);
       return;
     }
     if (participants.error === "not_connected") {
       deps.summary.unavailable += 1;
+      await markChecked(deps, row.id);
       return;
     }
     if (participants.error === "not_ready") {

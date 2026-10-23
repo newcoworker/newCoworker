@@ -21,14 +21,15 @@ Tag only when a past meeting exists and the participant list shows the guest
 (Call Done, at least 3 minutes) or the meeting happened without the guest
 (No-show). A note-taker does not count as the guest: "Fred's Notetaker" with
 Fred absent is a No-show. Match the booking's email first, then the display
-name. A bot never matches. Role words such as "ai" and "assistant" apply to display names only. A real address such as jane@acme.ai or assistant@firm.com is the person. An address counts as a bot only when it contains a product name such as Fireflies. A phone-only booking with no email and no name
+name. A bot never matches. Role words such as "ai" and "assistant" apply to display names only. A real address such as jane@acme.ai or assistant@firm.com is the person. An address counts as a bot only when it contains a product name such as Fireflies. A Zoom device label such as "Fred's iPhone" matches Fred. A phone-only booking with no email and no name
 still treats any non-bot guest as the contact, because Zoom's participant
 list has no phone number.
 
 The first writer wins: the status update matches `attendance_status is null`,
 and `addAttendanceTag` does not fire when the tag is already there. The due
-scan is newest-first so a backlog of meetings the host never started cannot
-fill the batch ahead of one that just ended.
+scan is newest-first among rows that have not been checked in the last 30
+minutes, and it skips meetings that cannot be due yet. A meeting the host
+never started is left unmarked and remembered, so it does not fill the batch.
 
 The scope warning is dashboard kind `zoom_attendance_scope`. It fires from the
 webhook, from the cron's participant read, and from a token refresh or Zoom

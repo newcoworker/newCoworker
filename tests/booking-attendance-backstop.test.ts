@@ -21,6 +21,9 @@ type ScriptResult = {
 function scriptClient(results: ScriptResult[]) {
   let i = 0;
   const orders: unknown[][] = [];
+  const ltes: unknown[][] = [];
+  const ors: unknown[] = [];
+  const updates: unknown[] = [];
   const from = vi.fn(() => {
     const b: Record<string, unknown> = {};
     for (const method of [
@@ -35,12 +38,25 @@ function scriptClient(results: ScriptResult[]) {
       "lt",
       "order",
       "limit",
+      "range",
       "update"
     ]) {
       b[method] = () => b;
     }
     b.order = (column: unknown, opts: unknown) => {
       orders.push([column, opts]);
+      return b;
+    };
+    b.lte = (column: unknown, value: unknown) => {
+      ltes.push([column, value]);
+      return b;
+    };
+    b.or = (filter: unknown) => {
+      ors.push(filter);
+      return b;
+    };
+    b.update = (payload: unknown) => {
+      updates.push(payload);
       return b;
     };
     const take = () => {
@@ -52,7 +68,7 @@ function scriptClient(results: ScriptResult[]) {
       take().then(resolve, reject);
     return b;
   });
-  return { from, orders };
+  return { from, orders, ltes, ors, updates };
 }
 
 function dueRow(over: Record<string, unknown> = {}) {
@@ -143,7 +159,14 @@ describe("runAttendanceBackstop", () => {
       "uuid-1",
       attended.client
     );
-    expect(attended.client.orders).toEqual([["start_at", { ascending: false }]]);
+    expect(attended.client.orders).toEqual([
+      ["attendance_checked_at", { ascending: true, nullsFirst: true }],
+      ["start_at", { ascending: false }]
+    ]);
+    expect(attended.client.ltes).toEqual([
+      ["start_at", new Date(NOW - 21 * 60 * 1000).toISOString()]
+    ]);
+    expect(String(attended.client.ors[0])).toContain("attendance_checked_at.is.null");
     expect(attended.collaborators.logSystem).toHaveBeenCalledWith(
       expect.objectContaining({
         source: "zoom-attendance-backstop",
@@ -232,6 +255,9 @@ describe("runAttendanceBackstop", () => {
       expect(run.collaborators.warnScope).not.toHaveBeenCalled();
       expect(run.collaborators.logSystem).not.toHaveBeenCalled();
       expect(run.collaborators.fetchParticipants).not.toHaveBeenCalled();
+      expect(run.client.updates).toEqual([
+        { attendance_checked_at: new Date(NOW).toISOString() }
+      ]);
     }
 
     const empty = harness(dueAndRepair([dueRow()]), {
@@ -245,6 +271,8 @@ describe("runAttendanceBackstop", () => {
     });
     expect((await runAttendanceBackstop(notReady.collaborators)).skipped).toBe(1);
     expect(notReady.collaborators.commit).not.toHaveBeenCalled();
+    expect(notReady.client.updates).toEqual([]);
+    expect(empty.client.updates).toEqual([]);
   });
 
   it("skips a past instance that belongs to a different occurrence", async () => {
@@ -733,5 +761,111 @@ describe("runAttendanceBackstop", () => {
       repaired: 0,
       errors: []
     });
+  });
+
+  it("reads past meetings that are not due yet and stops at the batch", async () => {
+    const notDue = Array.from({ length: 100 }, (_, index) =>
+      dueRow({
+        id: `soon-${index}`,
+        start_at: new Date(NOW - 30 * 60 * 1000).toISOString(),
+        duration_minutes: 60,
+        zoom_meeting_id: String(2000 + index)
+      })
+    );
+    const oldStart = new Date(NOW - 3 * 60 * 60 * 1000).toISOString();
+    const run = harness([
+      { data: notDue, error: null },
+      { data: [dueRow({ id: "old-due", start_at: oldStart, zoom_meeting_id: "898155" })], error: null },
+      { data: [], error: null }
+    ]);
+    const summary = await runAttendanceBackstop(run.collaborators);
+    expect(summary).toMatchObject({ checked: 1, applied: 1, errors: [] });
+    expect(run.collaborators.findTarget).toHaveBeenCalledWith(BIZ, "898155", "898155", oldStart, run.client);
+
+    const full = Array.from({ length: 100 }, (_, index) =>
+      dueRow({ id: `due-${index}`, zoom_meeting_id: String(4000 + index) })
+    );
+    const capped = harness(
+      [
+        { data: full, error: null },
+        { data: [dueRow({ id: "next-page" })], error: null }
+      ],
+      { findTarget: vi.fn(async () => ({ kind: "no_booking" as const })) }
+    );
+    expect((await runAttendanceBackstop(capped.collaborators)).checked).toBe(20);
+    // One due page, the repair read, and a check stamp for each of the 20.
+    // The queued next page is the repair result, so it was not scanned.
+    expect(capped.client.from).toHaveBeenCalledTimes(22);
+    expect(capped.collaborators.findTarget).toHaveBeenCalledTimes(20);
+  });
+
+  it("stops after 500 rows and keeps a later page failure from dropping rows already read", async () => {
+    const notDue = () =>
+      Array.from({ length: 100 }, (_, index) =>
+        dueRow({
+          id: `soon-${index}`,
+          start_at: new Date(NOW - 30 * 60 * 1000).toISOString(),
+          duration_minutes: 60,
+          zoom_meeting_id: String(3000 + index)
+        })
+      );
+    const walked = harness([
+      { data: notDue(), error: null },
+      { data: notDue(), error: null },
+      { data: notDue(), error: null },
+      { data: notDue(), error: null },
+      { data: notDue(), error: null },
+      { data: [dueRow({ id: "should-not-run" })], error: null }
+    ]);
+    expect(await runAttendanceBackstop(walked.collaborators)).toMatchObject({ checked: 0, errors: [] });
+    expect(walked.client.from).toHaveBeenCalledTimes(6);
+    expect(walked.collaborators.findTarget).not.toHaveBeenCalled();
+
+    const mixed = notDue();
+    mixed[0] = dueRow({ id: "kept", zoom_meeting_id: "777" });
+    const failed = harness(
+      [
+        { data: mixed, error: null },
+        { data: null, error: { message: "page down" } },
+        { data: [], error: null }
+      ],
+      { findTarget: vi.fn(async () => ({ kind: "no_booking" as const })) }
+    );
+    expect(await runAttendanceBackstop(failed.collaborators)).toMatchObject({
+      checked: 1,
+      errors: ["due: page down"]
+    });
+
+    for (const reject of [new Error("page"), "page"]) {
+      const run = harness([{ data: notDue(), error: null }, { reject }, { data: [], error: null }]);
+      expect(await runAttendanceBackstop(run.collaborators)).toMatchObject({
+        checked: 0,
+        errors: ["due: page"]
+      });
+    }
+  });
+
+  it("records a failed check stamp and still skips a meeting that never started", async () => {
+    const never = { fetchReport: vi.fn(async () => ({ ok: false as const, error: "never_started" as const })) };
+    const error = harness(
+      [
+        { data: [dueRow()], error: null },
+        { data: [], error: null },
+        { data: null, error: { message: "stamp down" } }
+      ],
+      never
+    );
+    expect(await runAttendanceBackstop(error.collaborators)).toMatchObject({
+      skipped: 1,
+      errors: ["row-1: stamp down"]
+    });
+
+    for (const reject of [new Error("stamp"), "stamp"]) {
+      const run = harness(
+        [{ data: [dueRow()], error: null }, { data: [], error: null }, { reject }],
+        { fetchReport: vi.fn(async () => ({ ok: false as const, error: "never_started" as const })) }
+      );
+      expect((await runAttendanceBackstop(run.collaborators)).errors).toEqual(["row-1: stamp"]);
+    }
   });
 });

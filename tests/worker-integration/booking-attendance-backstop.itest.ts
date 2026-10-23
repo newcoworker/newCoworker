@@ -41,7 +41,8 @@ describe("booking attendance backstop query", () => {
       old: "+14805550136",
       noZoom: "+14805550137",
       noEvent: "+14805550138",
-      repair: "+14805550139"
+      repair: "+14805550139",
+      checked: "+14805550140"
     };
     for (const phone of Object.values(phones)) {
       await seedContact(db, businessId, phone);
@@ -87,7 +88,16 @@ describe("booking attendance backstop query", () => {
         start: new Date(now - 5 * 60 * 60 * 1000).toISOString(),
         zoom: "910008",
         event: null,
-        duration: 30
+        duration: 30,
+        checkedAt: null as string | null
+      },
+      {
+        phone: phones.checked,
+        start: new Date(now - 6 * 60 * 60 * 1000).toISOString(),
+        zoom: "910010",
+        event: "evt-checked",
+        duration: 30,
+        checkedAt: new Date(now).toISOString()
       }
     ];
     for (const row of rows) {
@@ -97,7 +107,8 @@ describe("booking attendance backstop query", () => {
         start_at: row.start,
         event_id: row.event,
         zoom_meeting_id: row.zoom,
-        duration_minutes: row.duration
+        duration_minutes: row.duration,
+        ...(row.checkedAt ? { attendance_checked_at: row.checkedAt } : {})
       });
       if (error) throw new Error(error.message);
     }
@@ -174,28 +185,35 @@ describe("booking attendance backstop query", () => {
       if (error) throw new Error(error.message);
       return (data as { tags: string[] | null }).tags ?? [];
     }
-    async function status(zoomId: string): Promise<string | null> {
+    async function status(zoomId: string): Promise<{
+      attendance_status: string | null;
+      attendance_checked_at: string | null;
+    }> {
       const { data, error } = await db
         .from("calendar_booking_dedupe")
-        .select("attendance_status")
+        .select("attendance_status, attendance_checked_at")
         .eq("business_id", businessId)
         .eq("zoom_meeting_id", zoomId)
         .single();
       if (error) throw new Error(error.message);
-      return (data as { attendance_status: string | null }).attendance_status;
+      return data as { attendance_status: string | null; attendance_checked_at: string | null };
     }
 
     expect(await tags(phones.guest)).toEqual(["Call Done"]);
-    expect(await status("910001")).toBe("attended");
+    expect((await status("910001")).attendance_status).toBe("attended");
     expect(await tags(phones.host)).toEqual(["No-show"]);
-    expect(await status("910002")).toBe("no_show");
+    expect((await status("910002")).attendance_status).toBe("no_show");
     expect(await tags(phones.never)).toEqual([]);
-    expect(await status("910003")).toBeNull();
+    const never = await status("910003");
+    expect(never.attendance_status).toBeNull();
+    expect(never.attendance_checked_at).toBe(new Date(now).toISOString());
     expect(await tags(phones.repair)).toEqual(["No-show"]);
-    expect(await status("910004")).toBeNull();
-    expect(await status("910005")).toBeNull();
-    expect(await status("910006")).toBeNull();
-    expect(await status("910008")).toBeNull();
+    expect((await status("910004")).attendance_status).toBeNull();
+    expect((await status("910005")).attendance_status).toBeNull();
+    expect((await status("910006")).attendance_status).toBeNull();
+    expect((await status("910008")).attendance_status).toBeNull();
+    expect((await status("910010")).attendance_checked_at).toBe(new Date(now).toISOString());
+    expect((await status("910010")).attendance_status).toBeNull();
 
     const { data: noZoom, error: noZoomError } = await db
       .from("calendar_booking_dedupe")
