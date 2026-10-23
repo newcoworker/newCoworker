@@ -813,6 +813,26 @@ export async function submitPublicBooking(
 }
 
 /**
+ * Write the Booked lifecycle tag once the contact row can receive it.
+ *
+ * `fireLifecycleStage` returns `no_contact` when the row does not exist
+ * yet, and the booking core fires it before this page files a first-time
+ * visitor. Calling it again after `ensureCapturedContact` is what adds
+ * the tag. A contact already at or past Booked is left alone
+ * (forward-only), so an earlier write is kept. The suffix is the slot,
+ * so a same-slot retry and the original submit share one dedupe key.
+ */
+async function stampBookedStage(
+  businessId: string,
+  phone: string,
+  startIso: string
+): Promise<void> {
+  await fireLifecycleStage(businessId, phone, "booked", {
+    dedupeSuffix: `booking-page:${phone}:${startIso}`
+  });
+}
+
+/**
  * The write shared by the public page and the dashboard contact action.
  * Reminders, the owner calendar event, Zoom, confirmation email, waitlist
  * resolution, quiet-hours-aware flows, and goal fan-out all live here, so
@@ -918,6 +938,11 @@ async function submitResolvedBooking(
     // it here, assignee included. The confirmation email deliberately is
     // NOT re-sent: it either went out already or the visitor is holding an
     // appointment they can see, and a duplicate is worse than a missing one.
+    // The Booked tag is the same kind of stamp: the first submit may have
+    // filed the contact and died before the lifecycle write. no_contact
+    // when the row is still missing, and forward-only when Booked is
+    // already there.
+    await stampBookedStage(context.businessId, phone, start.toISOString());
     // Broadcast invitees are deliberately NOT re-derived on a resubmit: the
     // original submit either sent the invites or died before the claim row
     // existed, and re-inviting risks texting the whole team twice for one
@@ -1202,9 +1227,6 @@ async function submitResolvedBooking(
     // picked, so every answer it could give would be wrong. It fires once,
     // for both modes, after those writes land.
     await fireGoalEvent(context.businessId, phone, { kind: "appointment_booked" });
-    await fireLifecycleStage(context.businessId, phone, "booked", {
-      dedupeSuffix: manageToken
-    });
     await resolveWaitlistAfterBooking(
       context.businessId,
       { phones: [phone], email: email.toLowerCase() },
@@ -1301,6 +1323,11 @@ async function submitResolvedBooking(
     channel: "booking_page",
     sourceTag: BOOKING_PAGE_SOURCE_TAG
   });
+  // After the row exists. The booking core (provider mode) and the old
+  // platform-mode call both ran before this filing, so a first-time
+  // visitor came back no_contact and never received Booked. A second
+  // call now adds the tag. Already at or past Booked is left alone.
+  await stampBookedStage(context.businessId, phone, start.toISOString());
 
   // Cancellation-waitlist opt-in ("text me if an earlier time opens up"):
   // one live entry linked to the booking just made, so a freed EARLIER

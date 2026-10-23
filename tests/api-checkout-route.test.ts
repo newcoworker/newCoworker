@@ -46,6 +46,9 @@ vi.mock("@/lib/promotions/validate", () => ({
 vi.mock("@/lib/marketing/signup-attribution-store", () => ({
   ensureSignupAttribution: vi.fn()
 }));
+vi.mock("@/lib/marketing/hq-signed-up-tag", () => ({
+  ensureHqSignedUpTag: vi.fn()
+}));
 
 import { POST } from "@/app/api/checkout/route";
 import { authUserExistsByEmail, getAuthUser, verifySignupIdentity } from "@/lib/auth";
@@ -62,6 +65,7 @@ import { upsertCustomerProfile, getCustomerProfileById } from "@/lib/db/customer
 import { verifyOnboardingToken } from "@/lib/onboarding/token";
 import { validatePromotionCode } from "@/lib/promotions/validate";
 import { ensureSignupAttribution } from "@/lib/marketing/signup-attribution-store";
+import { ensureHqSignedUpTag } from "@/lib/marketing/hq-signed-up-tag";
 
 describe("api/checkout route", () => {
   const OLD_ENV = process.env;
@@ -105,6 +109,7 @@ describe("api/checkout route", () => {
     } as never);
     vi.mocked(setBusinessCustomerProfile).mockResolvedValue(undefined as never);
     vi.mocked(ensureSignupAttribution).mockResolvedValue(null);
+    vi.mocked(ensureHqSignedUpTag).mockResolvedValue(0);
   });
 
   it("blocks checkout once the lifetime subscription cap is reached", async () => {
@@ -141,6 +146,7 @@ describe("api/checkout route", () => {
     expect(body.ok).toBe(false);
     expect(createCheckoutSession).not.toHaveBeenCalled();
     expect(createSubscription).not.toHaveBeenCalled();
+    expect(ensureHqSignedUpTag).not.toHaveBeenCalled();
   });
 
   it("allows unconfirmed signup users to create checkout when identity is verified", async () => {
@@ -186,6 +192,10 @@ describe("api/checkout route", () => {
     const usCall = vi.mocked(createCheckoutSession).mock.calls.at(-1)?.[0];
     expect(usCall && "canadaFee" in usCall).toBe(false);
     expect(usCall?.metadata && "canadianMessagingFee" in usCall.metadata).toBe(false);
+    expect(ensureHqSignedUpTag).toHaveBeenCalledWith({
+      email: "owner@example.com",
+      phone: null
+    });
   });
 
   it("adds the labeled Canadian messaging surcharge for a Canadian signup", async () => {
@@ -218,6 +228,10 @@ describe("api/checkout route", () => {
         metadata: expect.objectContaining({ canadianMessagingFee: "1" })
       })
     );
+    expect(ensureHqSignedUpTag).toHaveBeenCalledWith({
+      email: "owner@example.com",
+      phone: "4164560696"
+    });
   });
 
   it("adds the Mexican surcharge and SKIPS the US carrier fee for a Mexican signup", async () => {
