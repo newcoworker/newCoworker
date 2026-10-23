@@ -1,0 +1,283 @@
+/**
+ * Square REST calls for a connected business: locations, customers,
+ * catalog variations, payment links, and refunds.
+ *
+ * Access tokens are refreshed when they are inside the skew window, and
+ * once more after a 401. An invalid_grant wipes the row so the card asks
+ * the owner to reconnect instead of failing every booking forever.
+ */
+import {
+  SQUARE_REFRESH_SKEW_MS,
+  squareHost,
+  type SquareEnvironment
+} from "@/lib/square/config";
+import { SquareOAuthError, squareErrorDetail } from "@/lib/square/errors";
+import { squareHttp, type SquareHttpResult } from "@/lib/square/http";
+import { refreshSquareToken } from "@/lib/square/oauth";
+import {
+  customerCreateBody,
+  customerSearchBody,
+  firstCustomerId,
+  parseCatalogVariations,
+  parseCreatedCustomerId,
+  parseMerchantName,
+  parsePaymentLink,
+  parseSquareLocations,
+  paymentLinkBody,
+  pickActiveLocation,
+  squareCurrency,
+  type SquareCatalogVariation,
+  type SquareLocation
+} from "@/lib/square/payloads";
+import type { SquareConnectionRow } from "@/lib/db/square-connections";
+import {
+  markSquareNeedsReauth,
+  updateSquareTokens
+} from "@/lib/db/square-connections";
+
+type FetchImpl = typeof fetch;
+
+function mustOk(result: SquareHttpResult, fallback: string): unknown {
+  if (result.status >= 200 && result.status < 300) return result.body;
+  if (result.status === 401) {
+    throw new SquareOAuthError("invalid_grant", squareErrorDetail(result.body, fallback), result.status);
+  }
+  throw new SquareOAuthError("request_failed", squareErrorDetail(result.body, fallback), result.status);
+}
+
+function tokenDue(conn: SquareConnectionRow, now: number): boolean {
+  if (!conn.token_expires_at) return true;
+  const expires = Date.parse(conn.token_expires_at);
+  if (Number.isNaN(expires)) return true;
+  return expires - now < SQUARE_REFRESH_SKEW_MS;
+}
+
+async function refreshConnection(
+  conn: SquareConnectionRow,
+  fetchImpl: FetchImpl | undefined
+): Promise<SquareConnectionRow> {
+  try {
+    const refreshed = await refreshSquareToken(conn.refreshToken, conn.environment, fetchImpl);
+    await updateSquareTokens(conn.business_id, refreshed);
+    return {
+      ...conn,
+      accessToken: refreshed.accessToken,
+      refreshToken: refreshed.refreshToken,
+      token_expires_at: refreshed.expiresAt.toISOString(),
+      is_active: true,
+      needs_reauth: false
+    };
+  } catch (err) {
+    if (err instanceof SquareOAuthError && err.code === "invalid_grant") {
+      await markSquareNeedsReauth(conn.business_id);
+    }
+    throw err;
+  }
+}
+
+async function squareAuthorized(
+  conn: SquareConnectionRow,
+  req: { method: "GET" | "POST" | "DELETE"; path: string; body?: unknown },
+  fetchImpl?: FetchImpl,
+  now = Date.now()
+): Promise<{ body: unknown; conn: SquareConnectionRow }> {
+  let current = conn;
+  if (tokenDue(conn, now)) current = await refreshConnection(conn, fetchImpl);
+  const call = (token: string) =>
+    squareHttp({
+      url: `${squareHost(current.environment)}${req.path}`,
+      method: req.method,
+      headers: { Authorization: `Bearer ${token}` },
+      body: req.body,
+      fetchImpl
+    });
+  const first = await call(current.accessToken);
+  if (first.status !== 401) return { body: mustOk(first, "Square request failed"), conn: current };
+  current = await refreshConnection(current, fetchImpl);
+  return { body: mustOk(await call(current.accessToken), "Square request failed"), conn: current };
+}
+
+async function bearerGet(
+  accessToken: string,
+  environment: SquareEnvironment,
+  path: string,
+  fetchImpl?: FetchImpl
+): Promise<unknown> {
+  const result = await squareHttp({
+    url: `${squareHost(environment)}${path}`,
+    method: "GET",
+    headers: { Authorization: `Bearer ${accessToken}` },
+    fetchImpl
+  });
+  return mustOk(result, "Square request failed");
+}
+
+export async function loadSquareAccount(
+  accessToken: string,
+  environment: SquareEnvironment,
+  merchantId: string,
+  fetchImpl?: FetchImpl
+): Promise<{ location: SquareLocation; merchantName: string }> {
+  const locations = parseSquareLocations(
+    await bearerGet(accessToken, environment, "/v2/locations", fetchImpl)
+  );
+  const location = pickActiveLocation(locations);
+  if (!location) {
+    throw new SquareOAuthError("no_location", "Square has no active location");
+  }
+  let merchantName = location.name;
+  try {
+    const name = parseMerchantName(
+      await bearerGet(accessToken, environment, `/v2/merchants/${encodeURIComponent(merchantId)}`, fetchImpl)
+    );
+    if (name) merchantName = name;
+  } catch {
+    // The location name still labels the card when the merchant read fails.
+  }
+  return { location, merchantName };
+}
+
+export async function listSquareCatalog(
+  conn: SquareConnectionRow,
+  fetchImpl?: FetchImpl
+): Promise<SquareCatalogVariation[]> {
+  const items: SquareCatalogVariation[] = [];
+  let cursor: string | null = null;
+  // Pages share one refresh. Square rotates the refresh token, so a second
+  // refresh in the same listing would present the token we just replaced.
+  let current = conn;
+  for (let page = 0; page < 3; page += 1) {
+    const path = cursor
+      ? `/v2/catalog/list?types=ITEM&cursor=${encodeURIComponent(cursor)}`
+      : "/v2/catalog/list?types=ITEM";
+    const authorized = await squareAuthorized(current, { method: "GET", path }, fetchImpl);
+    current = authorized.conn;
+    const parsed = parseCatalogVariations(authorized.body);
+    items.push(...parsed.items);
+    if (!parsed.cursor) break;
+    cursor = parsed.cursor;
+  }
+  return items;
+}
+
+export async function upsertSquareCustomer(
+  conn: SquareConnectionRow,
+  input: { name: string; email: string; phone: string; idempotencyKey: string },
+  fetchImpl?: FetchImpl
+): Promise<string | null> {
+  let current = conn;
+  const byEmailResult = await squareAuthorized(
+    current,
+    {
+      method: "POST",
+      path: "/v2/customers/search",
+      body: customerSearchBody("email_address", input.email)
+    },
+    fetchImpl
+  );
+  current = byEmailResult.conn;
+  const byEmail = firstCustomerId(byEmailResult.body);
+  if (byEmail) return byEmail;
+  if (input.phone.length > 0) {
+    const byPhoneResult = await squareAuthorized(
+      current,
+      {
+        method: "POST",
+        path: "/v2/customers/search",
+        body: customerSearchBody("phone_number", input.phone)
+      },
+      fetchImpl
+    );
+    current = byPhoneResult.conn;
+    const byPhone = firstCustomerId(byPhoneResult.body);
+    if (byPhone) return byPhone;
+  }
+  const created = await squareAuthorized(
+    current,
+    {
+      method: "POST",
+      path: "/v2/customers",
+      body: customerCreateBody(input)
+    },
+    fetchImpl
+  );
+  return parseCreatedCustomerId(created.body);
+}
+
+export async function createSquarePaymentLink(
+  conn: SquareConnectionRow,
+  input: {
+    idempotencyKey: string;
+    amountCents: number;
+    currency: string;
+    title: string;
+    kind: "full" | "deposit";
+    catalogObjectId: string | null;
+    redirectUrl: string;
+    referenceId: string;
+    customerId: string | null;
+  },
+  fetchImpl?: FetchImpl
+): Promise<{ id: string; url: string; orderId: string | null }> {
+  if (!conn.locationId) {
+    throw new SquareOAuthError("no_location", "Square has no location for this business");
+  }
+  const authorized = await squareAuthorized(
+    conn,
+    {
+      method: "POST",
+      path: "/v2/online-checkout/payment-links",
+      body: paymentLinkBody({
+        idempotencyKey: input.idempotencyKey,
+        locationId: conn.locationId,
+        customerId: input.customerId,
+        amountCents: input.amountCents,
+        currency: input.currency,
+        title: input.title,
+        kind: input.kind,
+        catalogObjectId: input.catalogObjectId,
+        redirectUrl: input.redirectUrl,
+        referenceId: input.referenceId
+      })
+    },
+    fetchImpl
+  );
+  const link = parsePaymentLink(authorized.body);
+  if (!link) {
+    throw new SquareOAuthError("request_failed", "Square did not return a checkout link");
+  }
+  return link;
+}
+
+export async function deleteSquarePaymentLink(
+  conn: SquareConnectionRow,
+  linkId: string,
+  fetchImpl?: FetchImpl
+): Promise<void> {
+  await squareAuthorized(
+    conn,
+    { method: "DELETE", path: `/v2/online-checkout/payment-links/${encodeURIComponent(linkId)}` },
+    fetchImpl
+  );
+}
+
+export async function refundSquarePayment(
+  conn: SquareConnectionRow,
+  input: { paymentId: string; amountCents: number; currency: string; idempotencyKey: string },
+  fetchImpl?: FetchImpl
+): Promise<void> {
+  await squareAuthorized(
+    conn,
+    {
+      method: "POST",
+      path: "/v2/refunds",
+      body: {
+        idempotency_key: input.idempotencyKey,
+        payment_id: input.paymentId,
+        reason: "The appointment time was taken before payment finished",
+        amount_money: { amount: input.amountCents, currency: squareCurrency(input.currency) }
+      }
+    },
+    fetchImpl
+  );
+}

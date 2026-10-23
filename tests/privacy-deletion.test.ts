@@ -246,6 +246,7 @@ describe("deleteEndUserData, central-only tenants", () => {
       "booking_waitlist",
       "setmore_busy_blocks",
       "calendar_booking_dedupe",
+      "square_booking_payments",
       "email_coworker_threads",
       "email_campaign_recipients",
       "outreach_prospects"
@@ -457,6 +458,8 @@ describe("deleteEndUserData, central-only tenants", () => {
     ["calendar_booking_dedupe#1", /calendar_booking_dedupe \(key\): boom/, { e164: E164 }],
     ["calendar_booking_dedupe#1", /calendar_booking_dedupe \(key\): boom/, { email: EMAIL }],
     ["calendar_booking_dedupe#2", /calendar_booking_dedupe \(email\): boom/, { email: EMAIL }],
+    ["square_booking_payments#1", /square_booking_payments \(phone\): boom/, { e164: E164 }],
+    ["square_booking_payments#1", /square_booking_payments \(email\): boom/, { email: EMAIL }],
     ["email_coworker_threads", /email_coworker_threads: boom/, { email: EMAIL }],
     ["email_campaign_recipients", /email_campaign_recipients: boom/, { email: EMAIL }],
     ["outreach_prospects#1", /outreach_prospects \(email\): boom/, { email: EMAIL }],

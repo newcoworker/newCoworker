@@ -63,6 +63,8 @@ import {
   type BookingMeetingTypeRow,
   type EffectiveBookingSettings
 } from "@/lib/booking-page/meeting-types";
+import { listPendingSquareHoldStarts } from "@/lib/db/square-payments";
+import { beginSquareBookingCheckout, squareCanCollect } from "@/lib/square/checkout";
 import { notifyAssigneeOfBooking } from "@/lib/booking-page/assignee-notify";
 import {
   activeIntakeQuestions,
@@ -219,8 +221,8 @@ export type BookingPageFailure = {
     /** A required intake question went unanswered (form problem, retryable). */
     | "missing_answers"
     /**
-     * The page requires payment and collection has not shipped: refusing
-     * is the only answer that does not give paid work away free.
+     * Payment is required and this request cannot collect it. The public
+     * page collects through Square. The dashboard does not charge a card.
      */
     | "payment_required"
     /**
@@ -455,7 +457,12 @@ async function listSlotsForContext(
   context: BookingPageContext,
   durationMinutes: number,
   nowOverride?: Date,
-  opts: { excludeStartIso?: string; meetingType?: BookingMeetingTypeRow | null } = {}
+  opts: {
+    excludeStartIso?: string;
+    meetingType?: BookingMeetingTypeRow | null;
+    /** The checkout being fulfilled must not block its own slot. */
+    excludePaymentId?: string;
+  } = {}
 ): Promise<ListPublicSlotsResult> {
   const page = context.page;
 
@@ -473,11 +480,20 @@ async function listSlotsForContext(
     // Ledger starts serve the daily cap in both modes, the busy blocks in
     // platform mode, and the DEGRADED busy baseline in provider mode, so
     // they are always fetched.
-    const allStarts = await listBookingStartsBetween(
+    const ledgerStarts = await listBookingStartsBetween(
       context.businessId,
       now.toISOString(),
       windowEnd.toISOString()
     );
+    // An open Square checkout holds the slot the same way a booking does,
+    // until it expires or the webhook writes the appointment.
+    const holdStarts = await listPendingSquareHoldStarts(
+      context.businessId,
+      now.toISOString(),
+      windowEnd.toISOString(),
+      opts.excludePaymentId
+    );
+    const allStarts = [...ledgerStarts, ...holdStarts];
     // An invitee moving their own appointment must not be blocked by it, or
     // counted against the day's cap for it (see excludeStartIso).
     const excludeMs = opts.excludeStartIso ? Date.parse(opts.excludeStartIso) : NaN;
@@ -490,6 +506,15 @@ async function listSlotsForContext(
       start,
       end: new Date(start.getTime() + PLATFORM_BUSY_BLOCK_MS)
     }));
+    // A Square hold is not on the provider calendar yet. Union it into
+    // every mode, including a complete provider read that would otherwise
+    // trust only the calendar.
+    const holdBusy: BusyBlock[] = holdStarts
+      .filter((start) => !Number.isFinite(excludeMs) || start.getTime() !== excludeMs)
+      .map((start) => ({
+        start,
+        end: new Date(start.getTime() + PLATFORM_BUSY_BLOCK_MS)
+      }));
 
     let busy: BusyBlock[];
     if (context.mode === "platform") {
@@ -563,6 +588,7 @@ async function listSlotsForContext(
         await saveBusyCache(context.businessId, now, windowEnd, fetched.busy);
       }
     }
+    busy = [...busy, ...holdBusy];
 
     const business = await getBusiness(context.businessId);
     const businessHours = parseBusinessHours(business?.business_hours ?? null);
@@ -651,16 +677,17 @@ export async function dailyCapReached(
   page: Pick<BookingPageRow, "max_daily_bookings">,
   timezone: string,
   start: Date,
-  excludeStartIso?: string
+  excludeStartIso?: string,
+  excludePaymentId?: string
 ): Promise<boolean> {
   const cap = page.max_daily_bookings;
   if (cap === null) return false;
   const DAY_WINDOW_MS = 26 * 60 * 60 * 1000;
-  const nearby = await listBookingStartsBetween(
-    businessId,
-    new Date(start.getTime() - DAY_WINDOW_MS).toISOString(),
-    new Date(start.getTime() + DAY_WINDOW_MS).toISOString()
-  );
+  const fromIso = new Date(start.getTime() - DAY_WINDOW_MS).toISOString();
+  const toIso = new Date(start.getTime() + DAY_WINDOW_MS).toISOString();
+  const booked = await listBookingStartsBetween(businessId, fromIso, toIso);
+  const holds = await listPendingSquareHoldStarts(businessId, fromIso, toIso, excludePaymentId);
+  const nearby = [...booked, ...holds];
   const excludeMs = excludeStartIso ? Date.parse(excludeStartIso) : NaN;
   const slotDay = localClock(start, timezone).isoDate;
   const sameDay = nearby.filter(
@@ -758,6 +785,9 @@ export type SubmitPublicBookingResult =
        * attached. Relative: the caller renders it against its own origin.
        */
       manageLink: string | null;
+      /** Set when the visitor still has to pay on Square. The slot is held. */
+      checkoutUrl?: string;
+      paymentPending?: boolean;
     }
   | BookingPageFailure;
 
@@ -772,6 +802,13 @@ type ResolvedBookingOptions = {
   allowAdditional: boolean;
   /** Public visitors must answer required questions. The owner does not. */
   requireIntake: boolean;
+  /**
+   * The Square webhook already collected this payment. The public POST
+   * body cannot set this. Only `submitPaidSquareBooking` does.
+   */
+  paymentCollected?: boolean;
+  /** Ignore this checkout row while re-checking that its slot is still open. */
+  excludePaymentId?: string;
 };
 
 /**
@@ -809,6 +846,30 @@ export async function submitPublicBooking(
     origin: "booking_page",
     allowAdditional: false,
     requireIntake: true
+  });
+}
+
+/**
+ * Write the appointment after Square says the payment completed.
+ *
+ * Not reachable from the public submit route. A client that posted
+ * `paymentCollected` would book without paying.
+ */
+export async function submitPaidSquareBooking(
+  rawToken: string,
+  input: SubmitPublicBookingInput,
+  paymentId: string
+): Promise<SubmitPublicBookingResult> {
+  const resolved = await getBookingPageContext(rawToken);
+  if (!resolved.ok) return resolved;
+  const typed = resolveMeetingType(resolved.context, input.meetingTypeSlug);
+  if (!typed.ok) return typed;
+  return submitResolvedBooking(resolved.context, typed.type, input, {
+    origin: "booking_page",
+    allowAdditional: false,
+    requireIntake: true,
+    paymentCollected: true,
+    excludePaymentId: paymentId
   });
 }
 
@@ -1091,13 +1152,19 @@ async function submitResolvedBooking(
   // holds this appointment gets their idempotent success even if the page
   // has since gained required questions or turned on payment.
 
-  // Payment gate, schema-hooks phase: a page marked as requiring payment
-  // must not hand out free appointments before collection exists.
-  if (effective.paymentRequired) {
-    logger.warn("booking-page: booking refused, page requires payment (not yet supported)", {
-      businessId: context.businessId
-    });
-    return { ok: false, detail: "payment_required" };
+  // A paid meeting is not written until Square reports the payment.
+  // The dashboard never charges a card: staff send the public link.
+  let collectOnline = false;
+  if (effective.paymentRequired && !opts.paymentCollected) {
+    const online =
+      opts.origin === "booking_page" && (await squareCanCollect(context.businessId));
+    if (!online) {
+      logger.warn("booking-page: booking refused, payment required and Square is not collecting", {
+        businessId: context.businessId
+      });
+      return { ok: false, detail: "payment_required" };
+    }
+    collectOnline = true;
   }
 
   // The owner is not filling the visitor form. Required questions stay
@@ -1109,7 +1176,8 @@ async function submitResolvedBooking(
   // Deliberately the SAME context snapshot as the write below, so the mode
   // cannot change between the availability check and the booking path.
   const listed = await listSlotsForContext(context, durationMinutes, undefined, {
-    meetingType
+    meetingType,
+    excludePaymentId: opts.excludePaymentId
   });
   if (!listed.ok) return listed;
   const stillOpen = listed.slots.some(
@@ -1143,9 +1211,65 @@ async function submitResolvedBooking(
   // re-verify while the ledger count sat below the cap. Recounting here
   // narrows that window to the ledger write itself; the cap is a courtesy
   // limit, and exact enforcement would need a DB-side atomic reserve.
-  if (await dailyCapReached(context.businessId, context.page, context.timezone, start)) {
+  if (
+    await dailyCapReached(
+      context.businessId,
+      context.page,
+      context.timezone,
+      start,
+      undefined,
+      opts.excludePaymentId
+    )
+  ) {
     await releaseSlotClaim();
     return { ok: false, detail: "slot_taken" };
+  }
+
+  if (collectOnline) {
+    const checkout = await beginSquareBookingCheckout({
+      businessId: context.businessId,
+      meetingTypeId: meetingType?.id ?? null,
+      kind: effective.paymentKind,
+      amountCents: effective.paymentAmountCents,
+      currency: effective.paymentCurrency,
+      title: effective.title ?? `${context.businessName} (${durationMinutes} min)`,
+      catalogObjectId: effective.squareCatalogObjectId,
+      startAt: start.toISOString(),
+      startLocal: formatBookingStartLocal(start.toISOString(), context.timezone),
+      name,
+      email,
+      phone,
+      intent: {
+        token: context.page.token,
+        startIso: start.toISOString(),
+        durationMinutes,
+        name,
+        phone,
+        email,
+        ...(note ? { note } : {}),
+        ...(input.intakeAnswers !== undefined ? { intakeAnswers: input.intakeAnswers } : {}),
+        ...(input.notifyEarlier ? { notifyEarlier: true } : {}),
+        ...(input.visitorTimeZone !== undefined
+          ? { visitorTimeZone: input.visitorTimeZone }
+          : {}),
+        ...(input.locale !== undefined ? { locale: input.locale } : {}),
+        meetingTypeSlug: meetingType?.slug ?? input.meetingTypeSlug ?? null
+      }
+    });
+    if (!checkout.ok) {
+      await releaseSlotClaim();
+      return { ok: false, detail: checkout.detail };
+    }
+    return {
+      ok: true,
+      startIso: start.toISOString(),
+      endIso,
+      startLocal: formatBookingStartLocal(start.toISOString(), context.timezone),
+      videoJoinUrl: null,
+      manageLink: null,
+      checkoutUrl: checkout.checkoutUrl,
+      paymentPending: true
+    };
   }
 
   let startLocal: string | null = null;

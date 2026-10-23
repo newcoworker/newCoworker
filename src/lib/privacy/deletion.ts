@@ -1313,6 +1313,38 @@ export async function deleteEndUserData(
     results.push({ table: "calendar_booking_dedupe", central, box: null });
   }
 
+  // ── square_booking_payments (checkout hold tied to one visitor) ─────────
+  // attendee_email is the address they booked with. The phone is the E.164
+  // stored on the booking intent, which is the only phone column this row has.
+  {
+    let central = 0;
+    if (linkedNumbers.size > 0) {
+      const { data, error } = await db
+        .from("square_booking_payments")
+        .delete()
+        .eq("business_id", businessId)
+        .in("intent->>phone", [...linkedNumbers])
+        .select("id");
+      if (error) {
+        throw new EndUserDeletionError(`square_booking_payments (phone): ${error.message}`);
+      }
+      central += count(data);
+    }
+    for (const em of linkedEmails) {
+      const { data, error } = await db
+        .from("square_booking_payments")
+        .delete()
+        .eq("business_id", businessId)
+        .ilike("attendee_email", escapeLikeLiteral(em))
+        .select("id");
+      if (error) {
+        throw new EndUserDeletionError(`square_booking_payments (email): ${error.message}`);
+      }
+      central += count(data);
+    }
+    results.push({ table: "square_booking_payments", central, box: null });
+  }
+
   // ── email_coworker_threads (AI mailbox thread map) ──────────────────────
   // One row per correspondent thread; the row exists to describe the
   // correspondent, so it is deleted outright. email_coworker_seen is a

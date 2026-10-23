@@ -28,6 +28,7 @@ vi.mock("@/lib/db/caldav-connections", () => ({ getPublicCaldavConnection: vi.fn
 vi.mock("@/lib/db/meta-connections", () => ({ getPublicMetaConnection: vi.fn() }));
 vi.mock("@/lib/db/whatsapp-connections", () => ({ getPublicWhatsAppConnection: vi.fn() }));
 vi.mock("@/lib/db/zoom-connections", () => ({ getPublicZoomConnection: vi.fn() }));
+vi.mock("@/lib/db/square-connections", () => ({ getPublicSquareConnection: vi.fn() }));
 vi.mock("@/lib/db/slack-connections", () => ({ getPublicSlackConnection: vi.fn() }));
 vi.mock("@/lib/db/coworker-connections", () => ({ getPublicCoworkerConnection: vi.fn() }));
 vi.mock("@/lib/db/api-keys", () => ({ listApiKeys: vi.fn() }));
@@ -58,6 +59,7 @@ import { getPublicCaldavConnection } from "@/lib/db/caldav-connections";
 import { getPublicMetaConnection } from "@/lib/db/meta-connections";
 import { getPublicWhatsAppConnection } from "@/lib/db/whatsapp-connections";
 import { getPublicZoomConnection } from "@/lib/db/zoom-connections";
+import { getPublicSquareConnection } from "@/lib/db/square-connections";
 import { getPublicSlackConnection } from "@/lib/db/slack-connections";
 import { getPublicCoworkerConnection } from "@/lib/db/coworker-connections";
 import { listApiKeys } from "@/lib/db/api-keys";
@@ -104,6 +106,7 @@ beforeEach(() => {
   vi.mocked(getPublicCaldavConnection).mockResolvedValue(null);
   vi.mocked(getPublicMetaConnection).mockResolvedValue(null);
   vi.mocked(getPublicZoomConnection).mockResolvedValue(null);
+  vi.mocked(getPublicSquareConnection).mockResolvedValue(null);
   vi.mocked(getPublicSlackConnection).mockResolvedValue(null);
   vi.mocked(getPublicCoworkerConnection).mockResolvedValue(null);
   vi.mocked(listApiKeys).mockResolvedValue([]);
@@ -144,6 +147,7 @@ describe("loadIntegrationsContext", () => {
     expect(getPublicCaldavConnection).toHaveBeenCalledWith(BIZ);
     expect(getPublicMetaConnection).toHaveBeenCalledWith(BIZ);
     expect(getPublicZoomConnection).toHaveBeenCalledWith(BIZ);
+    expect(getPublicSquareConnection).toHaveBeenCalledWith(BIZ);
     expect(getPublicSlackConnection).toHaveBeenCalledWith(BIZ);
     expect(getPublicCoworkerConnection).toHaveBeenCalledWith(BIZ, "telegram");
     // No tier on the row → Slack (Standard+) reads as not enabled.
@@ -337,6 +341,7 @@ describe("computeIntegrationStatuses", () => {
     expect(s.meta.state).toBe("disconnected");
     expect(s.whatsapp.state).toBe("disconnected");
     expect(s.zoom.state).toBe("disconnected");
+    expect(s.square.state).toBe("disconnected");
     expect(s.slack.state).toBe("disconnected");
     expect(s.custom).toEqual({ state: "disconnected", label: "None yet" });
     expect(s["zapier-api"]).toEqual({ state: "disconnected", label: "No keys" });
@@ -577,6 +582,17 @@ describe("computeIntegrationStatuses", () => {
       baseCtx({ zoomConnection: { is_active: false } as never })
     );
     expect(revoked.zoom).toEqual({ state: "attention", label: "Needs reconnect" });
+  });
+
+  it("flags a Square grant the same way", () => {
+    const active = computeIntegrationStatuses(
+      baseCtx({ squareConnection: { is_active: true, needs_reauth: false } as never })
+    );
+    expect(active.square).toEqual({ state: "connected", label: "Connected" });
+    const revoked = computeIntegrationStatuses(
+      baseCtx({ squareConnection: { is_active: true, needs_reauth: true } as never })
+    );
+    expect(revoked.square).toEqual({ state: "attention", label: "Needs reconnect" });
   });
 
   it("counts custom integrations and API keys", () => {

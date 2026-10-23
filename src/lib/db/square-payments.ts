@@ -1,0 +1,373 @@
+/**
+ * Square checkout rows (`square_booking_payments`).
+ *
+ * A pending row is the hold on a slot. The public page lists those starts
+ * as busy. The webhook claims the row, then the booking write confirms it.
+ * Service-role only.
+ */
+import { randomBytes } from "node:crypto";
+import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import { holdIsActive, isUuid } from "@/lib/square/payloads";
+
+type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
+
+export type SquarePaymentStatus =
+  | "pending"
+  | "fulfilling"
+  | "booked"
+  | "failed"
+  | "canceled"
+  | "needs_refund"
+  | "refunded";
+
+export type SquarePaymentKind = "full" | "deposit";
+
+export type SquareBookingIntent = {
+  token: string;
+  startIso: string;
+  durationMinutes: number;
+  name: string;
+  phone: string;
+  email: string;
+  note?: string;
+  intakeAnswers?: unknown;
+  notifyEarlier?: boolean;
+  visitorTimeZone?: string | null;
+  locale?: string | null;
+  meetingTypeSlug?: string | null;
+};
+
+export type SquarePaymentRow = {
+  id: string;
+  business_id: string;
+  resume_token: string;
+  meeting_type_id: string | null;
+  kind: SquarePaymentKind;
+  amount_cents: number;
+  currency: string;
+  status: SquarePaymentStatus;
+  start_at: string;
+  start_local: string | null;
+  attendee_email: string;
+  square_payment_id: string | null;
+  square_order_id: string | null;
+  square_payment_link_id: string | null;
+  checkout_url: string | null;
+  square_customer_id: string | null;
+  catalog_object_id: string | null;
+  intent: SquareBookingIntent;
+  expires_at: string;
+  paid_at: string | null;
+  booked_event_id: string | null;
+  manage_link: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+const ALL_COLUMNS =
+  "id,business_id,resume_token,meeting_type_id,kind,amount_cents,currency,status," +
+  "start_at,start_local,attendee_email,square_payment_id,square_order_id," +
+  "square_payment_link_id,checkout_url,square_customer_id,catalog_object_id,intent," +
+  "expires_at,paid_at,booked_event_id,manage_link,created_at,updated_at";
+
+export function parseSquareBookingIntent(value: unknown): SquareBookingIntent | null {
+  if (typeof value !== "object" || value === null) return null;
+  const row = value as Record<string, unknown>;
+  if (typeof row.token !== "string" || row.token.length === 0) return null;
+  if (typeof row.startIso !== "string" || row.startIso.length === 0) return null;
+  if (typeof row.durationMinutes !== "number" || !Number.isInteger(row.durationMinutes)) return null;
+  if (typeof row.name !== "string" || typeof row.email !== "string" || typeof row.phone !== "string") {
+    return null;
+  }
+  return {
+    token: row.token,
+    startIso: row.startIso,
+    durationMinutes: row.durationMinutes,
+    name: row.name,
+    phone: row.phone,
+    email: row.email,
+    ...(typeof row.note === "string" ? { note: row.note } : {}),
+    ...(row.intakeAnswers !== undefined ? { intakeAnswers: row.intakeAnswers } : {}),
+    ...(typeof row.notifyEarlier === "boolean" ? { notifyEarlier: row.notifyEarlier } : {}),
+    ...(typeof row.visitorTimeZone === "string" || row.visitorTimeZone === null
+      ? { visitorTimeZone: row.visitorTimeZone as string | null }
+      : {}),
+    ...(typeof row.locale === "string" || row.locale === null
+      ? { locale: row.locale as string | null }
+      : {}),
+    ...(typeof row.meetingTypeSlug === "string" || row.meetingTypeSlug === null
+      ? { meetingTypeSlug: row.meetingTypeSlug as string | null }
+      : {})
+  };
+}
+
+function asPaymentRow(data: unknown): SquarePaymentRow {
+  const row = data as SquarePaymentRow;
+  const intent = parseSquareBookingIntent(row.intent);
+  if (!intent) throw new Error("square payment intent is unreadable");
+  return { ...row, intent };
+}
+
+export type NewSquarePayment = {
+  businessId: string;
+  meetingTypeId: string | null;
+  kind: SquarePaymentKind;
+  amountCents: number;
+  currency: string;
+  startAt: string;
+  startLocal: string | null;
+  attendeeEmail: string;
+  catalogObjectId: string | null;
+  intent: SquareBookingIntent;
+  expiresAt: Date;
+};
+
+export async function insertSquarePayment(
+  input: NewSquarePayment,
+  client?: SupabaseClient
+): Promise<{ row: SquarePaymentRow; reused: boolean }> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const email = input.attendeeEmail.trim().toLowerCase();
+  const { data, error } = await db
+    .from("square_booking_payments")
+    .insert({
+      business_id: input.businessId,
+      resume_token: randomBytes(24).toString("base64url"),
+      meeting_type_id: input.meetingTypeId,
+      kind: input.kind,
+      amount_cents: input.amountCents,
+      currency: input.currency,
+      status: "pending",
+      start_at: input.startAt,
+      start_local: input.startLocal,
+      attendee_email: email,
+      catalog_object_id: input.catalogObjectId,
+      intent: input.intent,
+      expires_at: input.expiresAt.toISOString()
+    })
+    .select(ALL_COLUMNS)
+    .single();
+  if (!error) return { row: asPaymentRow(data), reused: false };
+  if ((error as { code?: string }).code !== "23505") {
+    throw new Error(`insertSquarePayment: ${error.message}`);
+  }
+  const existing = await findOpenSquarePayment(input.businessId, email, input.startAt, db);
+  if (!existing) throw new Error("insertSquarePayment: open checkout row was not readable");
+  return { row: existing, reused: true };
+}
+
+async function findOpenSquarePayment(
+  businessId: string,
+  email: string,
+  startAt: string,
+  client: SupabaseClient
+): Promise<SquarePaymentRow | null> {
+  const { data, error } = await client
+    .from("square_booking_payments")
+    .select(ALL_COLUMNS)
+    .eq("business_id", businessId)
+    .eq("attendee_email", email.trim().toLowerCase())
+    .eq("start_at", startAt)
+    .in("status", ["pending", "fulfilling"])
+    .maybeSingle();
+  if (error) throw new Error(`findOpenSquarePayment: ${error.message}`);
+  if (!data) return null;
+  return asPaymentRow(data);
+}
+
+export async function getSquarePaymentByResume(
+  resumeToken: string,
+  client?: SupabaseClient
+): Promise<SquarePaymentRow | null> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { data, error } = await db
+    .from("square_booking_payments")
+    .select(ALL_COLUMNS)
+    .eq("resume_token", resumeToken)
+    .maybeSingle();
+  if (error) throw new Error(`getSquarePaymentByResume: ${error.message}`);
+  if (!data) return null;
+  return asPaymentRow(data);
+}
+
+async function getSquarePaymentById(
+  id: string,
+  client?: SupabaseClient
+): Promise<SquarePaymentRow | null> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { data, error } = await db
+    .from("square_booking_payments")
+    .select(ALL_COLUMNS)
+    .eq("id", id)
+    .maybeSingle();
+  if (error) throw new Error(`getSquarePaymentById: ${error.message}`);
+  if (!data) return null;
+  return asPaymentRow(data);
+}
+
+export async function findSquarePaymentForWebhook(
+  keys: { referenceId: string | null; orderId: string | null; paymentId: string | null },
+  client?: SupabaseClient
+): Promise<SquarePaymentRow | null> {
+  if (keys.referenceId && isUuid(keys.referenceId)) {
+    const byId = await getSquarePaymentById(keys.referenceId, client);
+    if (byId) return byId;
+  }
+  const db = client ?? (await createSupabaseServiceClient());
+  if (keys.orderId) {
+    const { data, error } = await db
+      .from("square_booking_payments")
+      .select(ALL_COLUMNS)
+      .eq("square_order_id", keys.orderId)
+      .maybeSingle();
+    if (error) throw new Error(`findSquarePaymentForWebhook: ${error.message}`);
+    if (data) return asPaymentRow(data);
+  }
+  if (keys.paymentId) {
+    const { data, error } = await db
+      .from("square_booking_payments")
+      .select(ALL_COLUMNS)
+      .eq("square_payment_id", keys.paymentId)
+      .maybeSingle();
+    if (error) throw new Error(`findSquarePaymentForWebhook: ${error.message}`);
+    if (data) return asPaymentRow(data);
+  }
+  return null;
+}
+
+export async function saveSquareCheckoutLink(
+  id: string,
+  link: { url: string; linkId: string; orderId: string | null; customerId: string | null },
+  client?: SupabaseClient
+): Promise<void> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { error } = await db
+    .from("square_booking_payments")
+    .update({
+      checkout_url: link.url,
+      square_payment_link_id: link.linkId,
+      square_order_id: link.orderId,
+      square_customer_id: link.customerId,
+      updated_at: new Date().toISOString()
+    })
+    .eq("id", id);
+  if (error) throw new Error(`saveSquareCheckoutLink: ${error.message}`);
+}
+
+export async function setSquarePaymentStatus(
+  id: string,
+  status: SquarePaymentStatus,
+  extra: {
+    squarePaymentId?: string | null;
+    paidAt?: string | null;
+    bookedEventId?: string | null;
+    manageLink?: string | null;
+  } = {},
+  client?: SupabaseClient
+): Promise<void> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { error } = await db
+    .from("square_booking_payments")
+    .update({
+      status,
+      updated_at: new Date().toISOString(),
+      ...(extra.squarePaymentId !== undefined ? { square_payment_id: extra.squarePaymentId } : {}),
+      ...(extra.paidAt !== undefined ? { paid_at: extra.paidAt } : {}),
+      ...(extra.bookedEventId !== undefined ? { booked_event_id: extra.bookedEventId } : {}),
+      ...(extra.manageLink !== undefined ? { manage_link: extra.manageLink } : {})
+    })
+    .eq("id", id);
+  if (error) throw new Error(`setSquarePaymentStatus: ${error.message}`);
+}
+
+/**
+ * Move a pending (or a stale fulfilling) row to fulfilling. A fresh
+ * fulfilling row belongs to a webhook that is still working: wait.
+ */
+export async function claimSquarePaymentFulfillment(
+  id: string,
+  now = Date.now(),
+  client?: SupabaseClient
+): Promise<{ decision: "claim" | "already" | "wait" | "ignore"; row: SquarePaymentRow | null }> {
+  const row = await getSquarePaymentById(id, client);
+  if (!row) return { decision: "ignore", row: null };
+  if (row.status === "booked" || row.status === "refunded" || row.status === "needs_refund") {
+    return { decision: "already", row };
+  }
+  const stale =
+    row.status === "fulfilling" && now - Date.parse(row.updated_at) >= 2 * 60 * 1000;
+  if (row.status !== "pending" && !stale) {
+    return { decision: row.status === "fulfilling" ? "wait" : "ignore", row };
+  }
+  const db = client ?? (await createSupabaseServiceClient());
+  const { data, error } = await db
+    .from("square_booking_payments")
+    .update({ status: "fulfilling", updated_at: new Date(now).toISOString() })
+    .eq("id", id)
+    .eq("updated_at", row.updated_at)
+    .select(ALL_COLUMNS)
+    .maybeSingle();
+  if (error) throw new Error(`claimSquarePaymentFulfillment: ${error.message}`);
+  if (!data) return { decision: "wait", row };
+  return { decision: "claim", row: asPaymentRow(data) };
+}
+
+export async function listPendingSquareHoldStarts(
+  businessId: string,
+  fromIso: string,
+  toIso: string,
+  excludePaymentId?: string,
+  now = Date.now(),
+  client?: SupabaseClient
+): Promise<Date[]> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { data, error } = await db
+    .from("square_booking_payments")
+    .select("id,start_at,status,expires_at")
+    .eq("business_id", businessId)
+    .in("status", ["pending", "fulfilling"])
+    .gte("start_at", fromIso)
+    .lt("start_at", toIso);
+  if (error) throw new Error(`listPendingSquareHoldStarts: ${error.message}`);
+  const rows = (data ?? []) as Array<{
+    id: string;
+    start_at: string;
+    status: string;
+    expires_at: string;
+  }>;
+  return rows
+    .filter(
+      (row) =>
+        row.id !== excludePaymentId && holdIsActive(row.status, Date.parse(row.expires_at), now)
+    )
+    .map((row) => new Date(row.start_at));
+}
+
+export async function listOpenSquarePaymentLinks(
+  businessId: string,
+  client?: SupabaseClient
+): Promise<Array<{ id: string; linkId: string }>> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { data, error } = await db
+    .from("square_booking_payments")
+    .select("id,square_payment_link_id")
+    .eq("business_id", businessId)
+    .in("status", ["pending", "fulfilling"]);
+  if (error) throw new Error(`listOpenSquarePaymentLinks: ${error.message}`);
+  return ((data ?? []) as Array<{ id: string; square_payment_link_id: string | null }>)
+    .filter((row) => typeof row.square_payment_link_id === "string" && row.square_payment_link_id.length > 0)
+    .map((row) => ({ id: row.id, linkId: row.square_payment_link_id as string }));
+}
+
+export async function cancelOpenSquarePayments(
+  businessId: string,
+  client?: SupabaseClient
+): Promise<void> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { error } = await db
+    .from("square_booking_payments")
+    .update({ status: "canceled", updated_at: new Date().toISOString() })
+    .eq("business_id", businessId)
+    .in("status", ["pending", "fulfilling"]);
+  if (error) throw new Error(`cancelOpenSquarePayments: ${error.message}`);
+}
