@@ -410,10 +410,12 @@ then texted Fred the literal "1, Fred Stewart", because
 `isRelayableOwnerReply` only rejected a bare 1-2 digit string.
 
 **A digit-led owner reply is never relayed.** After stripping wrapping
-stars and quotes, `^\s*\d{1,2}\s*([,.:-].*)?$` and a bare CALL (optional
-trailing `.` or `!`) are commands. "1 Fred Stewart" without a separator
-stays relayable. "Call me at 602-555-1234" and "12 people coming" stay
-relayable.
+stars and quotes, `^\s*\d{1,2}\s*([,.:-](?!\d).*)?$` and a bare CALL
+(optional trailing `.` or `!`) are commands. The separator has to be
+followed by a space or a letter, so "1, Fred" is a command and
+"3:30 works", "2-3 days", and "10.5 hours" still relay. "1 Fred Stewart"
+without a separator stays relayable. "Call me at 602-555-1234" and
+"12 people coming" stay relayable.
 
 **Past 24h, a named "1, <lead>" searches 7 days.** This is a separate
 matcher (`expired_claim.ts`), not a wider late window. Age at or under

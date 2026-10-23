@@ -91,6 +91,12 @@ describe("isRelayableOwnerReply", () => {
     expect(isRelayableOwnerReply("Call me at 602-555-1234")).toBe(true);
     expect(isRelayableOwnerReply("12 people coming")).toBe(true);
     expect(isRelayableOwnerReply("Call me")).toBe(true);
+    // A time or a duration starts with digits and a separator, then another
+    // digit. That is an answer for the customer, not a claim command.
+    expect(isRelayableOwnerReply("3:30 works for me")).toBe(true);
+    expect(isRelayableOwnerReply("2-3 days")).toBe(true);
+    expect(isRelayableOwnerReply("10.5 hours")).toBe(true);
+    expect(isRelayableOwnerReply("12:30 tomorrow")).toBe(true);
   });
 
   it("never relays bare digits, 86, or a digit-led command such as 1, Fred Stewart", () => {

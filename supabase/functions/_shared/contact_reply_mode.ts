@@ -92,11 +92,13 @@ export function ownerReplyWhichContactText(labels: readonly string[]): string {
 }
 
 /**
- * A 1-2 digit lead, optional separator, then anything. "1", "86", "1, Fred
- * Stewart", "1. Fred", "1: Fred", and "1- note" are claim and approval
- * commands. A sentence that merely contains digits does not match.
+ * A 1-2 digit lead, optional separator, then anything that is not itself
+ * a number. "1", "86", "1, Fred Stewart", "1. Fred", "1: Fred", and
+ * "1- note" are claim and approval commands. A time or a duration
+ * ("3:30 works", "2-3 days", "10.5 hours") keeps the separator and is
+ * followed by another digit, so it stays a customer reply.
  */
-const DIGIT_LED_COMMAND = /^\s*\d{1,2}\s*([,.:-].*)?$/;
+const DIGIT_LED_COMMAND = /^\s*\d{1,2}\s*([,.:-](?!\d).*)?$/;
 
 /**
  * Owner replies that must NEVER be relayed to a customer even when a prompt is
