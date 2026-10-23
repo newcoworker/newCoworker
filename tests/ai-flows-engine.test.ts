@@ -1100,6 +1100,53 @@ describe("parseExtractionJson", () => {
       seller_phone: ""
     });
   });
+
+  it("keeps scanning after a brace that is not JSON", () => {
+    // A thought part can start with `{not json}` and the real object follows.
+    // Stopping at the first failed parse used to drop the whole answer.
+    expect(
+      parseExtractionJson('{not json} {"seller_phone":"x"}', [{ name: "seller_phone" }])
+    ).toEqual({ seller_phone: "x" });
+  });
+
+  it("keeps scanning after an unclosed leading brace", () => {
+    // `{ thinking... {"seller_phone":"9"}` never closes the first brace, so
+    // depth stays above zero and the real object used to be skipped.
+    expect(
+      parseExtractionJson('{ thinking... {"seller_phone":"9"}', [{ name: "seller_phone" }])
+    ).toEqual({ seller_phone: "9" });
+  });
+
+  it("prefers a later object that actually fills a declared field", () => {
+    expect(
+      parseExtractionJson('{"scratch":true} {"seller_phone":"9"}', [{ name: "seller_phone" }])
+    ).toEqual({ seller_phone: "9" });
+    expect(
+      parseExtractionJson('{"seller_phone":""} {"seller_phone":"9"}', [{ name: "seller_phone" }])
+    ).toEqual({ seller_phone: "9" });
+    expect(
+      parseExtractionJson('{"seller_phone":"1"} {"seller_phone":"2"}', [{ name: "seller_phone" }])
+    ).toEqual({ seller_phone: "2" });
+    expect(
+      parseExtractionJson('{"seller_phone":"1"} {"seller_phone":""}', [{ name: "seller_phone" }])
+    ).toEqual({ seller_phone: "1" });
+    // A number or boolean counts as a real value when every string field is blank.
+    expect(
+      parseExtractionJson('{"seller_phone":"","price":0}', [
+        { name: "seller_phone" },
+        { name: "price" }
+      ])
+    ).toEqual({ seller_phone: "", price: "0" });
+    expect(
+      parseExtractionJson('{"seller_phone":"  ","active":false}', [
+        { name: "seller_phone" },
+        { name: "active" }
+      ])
+    ).toEqual({ seller_phone: "  ", active: "false" });
+    expect(parseExtractionJson('{"seller_phone":{"n":1}}', [{ name: "seller_phone" }])).toEqual({
+      seller_phone: ""
+    });
+  });
 });
 
 describe("htmlToText", () => {
@@ -1217,6 +1264,10 @@ describe("buildClassifyPrompt / parseClassifyChoice", () => {
     expect(parseClassifyChoice('{"answer":"wants_a_call"}', categories)).toBe(CLASSIFY_UNCLEAR);
     expect(parseClassifyChoice("not json at all", categories)).toBe(CLASSIFY_UNCLEAR);
     expect(parseClassifyChoice('{"category":""}', categories)).toBe(CLASSIFY_UNCLEAR);
+    // A leading bad brace must not hide a later category object.
+    expect(parseClassifyChoice('{not json} {"category":"wants_a_call"}', categories)).toBe(
+      "wants_a_call"
+    );
   });
 });
 

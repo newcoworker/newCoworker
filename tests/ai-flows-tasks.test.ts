@@ -149,12 +149,27 @@ describe("goalTimeline", () => {
     expect(entries).toEqual([]);
   });
 
-  it("defaults label and via when the recorded result is sparse", () => {
-    const entries = goalTimeline([row({ result: null })] as never);
-    expect(entries[0]).toMatchObject({ label: "Goal", via: "passed_inline" });
-    // Empty-string fields fall back the same way as missing ones.
-    const blank = goalTimeline([row({ result: { goal: "", reached_via: "" } })] as never);
-    expect(blank[0]).toMatchObject({ label: "Goal", via: "passed_inline" });
+  it("does not count a sparse result or an inline arrival as a reached goal", () => {
+    expect(goalTimeline([row({ result: null })] as never)).toEqual([]);
+    expect(goalTimeline([row({ result: { goal: "", reached_via: "" } })] as never)).toEqual([]);
+    expect(
+      goalTimeline([
+        row({ result: { goal: "Lead replied or booked", reached_via: "passed_inline" } })
+      ] as never)
+    ).toEqual([]);
+    expect(goalTimeline([row({ result: { reached_via: 4 } })] as never)).toEqual([]);
+    // A real event with no label still shows, under the default label.
+    expect(
+      goalTimeline([row({ result: { goal: "", reached_via: "replied" } })] as never)
+    ).toEqual([
+      { runId: "r1", label: "Goal", via: "replied", at: "2026-07-10T12:00:00Z" }
+    ]);
+    expect(
+      goalTimeline([row({ result: { goal: 4, reached_via: "claimed" } })] as never)[0]
+    ).toMatchObject({ label: "Goal", via: "claimed" });
+    expect(
+      goalTimeline([row({ result: { goal: "Tagged", reached_via: "tag_added" } })] as never)[0]
+    ).toMatchObject({ label: "Tagged", via: "tag_added" });
   });
 
   it("keeps already-newest-first input stable (comparator both ways)", () => {
@@ -175,7 +190,7 @@ describe("goalViaText", () => {
     expect(goalViaText("appointment_booked")).toBe("an appointment was booked");
     expect(goalViaText("claimed")).toBe("a teammate claimed the lead");
     expect(goalViaText("tag_added")).toBe("a tag was added");
-    expect(goalViaText("passed_inline")).toBe("reached in sequence");
+    expect(goalViaText("passed_inline")).toBe("goal not met");
     expect(goalViaText("mystery")).toBe("mystery");
   });
 });

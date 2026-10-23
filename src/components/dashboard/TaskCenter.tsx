@@ -283,7 +283,7 @@ function TaskCard({
               <Flag className="h-3.5 w-3.5 text-rose-300" />
               <span className="font-medium text-rose-200/90">{g.label}</span>
               <span className="text-parchment/50">
-                {g.via === "passed_inline" ? "reached in sequence" : `jumped, ${goalViaText(g.via)}`}
+                {g.via === "passed_inline" ? goalViaText(g.via) : `jumped, ${goalViaText(g.via)}`}
               </span>
               <span className="text-[10px] text-parchment/35">
                 <LocalDateTime iso={g.at} /> · {g.flowName}

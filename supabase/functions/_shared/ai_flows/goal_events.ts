@@ -13,8 +13,9 @@
  *      only, the integer park/resume state machine is untouched);
  *   2. the skipped-over steps are recorded "skipped" (reason `goal_jump`) so
  *      run history shows exactly which follow-ups the goal short-circuited;
- *   3. the context var `__goal_<stepId>` records which event kind jumped, so
- *      the goal step's inline execution reports "reached via <event>".
+ *   3. the context var `__goal_<stepId>` records which event kind jumped.
+ *      Inline execution (no such var) does not count as the goal being
+ *      reached: the worker skips the checkpoint as not met.
  *
  * Consumers (all best-effort, a goal failure must never break the hook's
  * own path):
@@ -47,6 +48,16 @@ import {
 
 /** Skip reason recorded on steps a goal jump short-circuited. */
 export const GOAL_JUMP_SKIP = "goal_jump";
+
+/** Skip reason when a run walks into a goal without a real milestone. */
+export const GOAL_NOT_MET_SKIP = "goal_not_met";
+
+const REAL_GOAL_EVENT_KINDS = ["replied", "appointment_booked", "tag_added", "claimed"];
+
+/** True only for a milestone that actually happened, never for inline arrival. */
+export function goalViaIsRealEvent(via: string): boolean {
+  return REAL_GOAL_EVENT_KINDS.includes(via);
+}
 
 /**
  * Run statuses a goal jump may touch (never the human-parked ones).

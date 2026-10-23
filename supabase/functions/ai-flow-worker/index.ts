@@ -250,9 +250,16 @@ import {
 import {
   applyGoalEvent,
   GOAL_JUMP_SKIP,
+  GOAL_NOT_MET_SKIP,
   goalReachedVar,
-  goalStepMatches
+  goalStepMatches,
+  goalViaIsRealEvent
 } from "../_shared/ai_flows/goal_events.ts";
+import {
+  EMPTY_EXTRACT_RETRY_HINT,
+  geminiAnswerText,
+  recoverEmptyExtraction
+} from "../_shared/ai_flows/extract_recovery.ts";
 import { isTestModeTrigger, simulateTestAction } from "../_shared/ai_flows/test_mode.ts";
 import {
   flowMediaSent,
@@ -2831,15 +2838,16 @@ async function runStep(
     case "generate_image":
       return generateImageStep(supabase, run, scope, action);
     case "goal":
-      // Checkpoint marker: the interesting work (the jump) happened in
-      // applyGoalEvent when the external milestone landed; executing the
-      // step just records how the run arrived here.
-      appendActionTaken(
-        scope,
-        action.reachedVia === "passed_inline"
-          ? `passed goal "${action.label}"`
-          : `jumped to goal "${action.label}" (${action.reachedVia})`
-      );
+      // A jump records the milestone. Walking into the step is not a
+      // conversion: the run continues, and the checkpoint is skipped.
+      if (!goalViaIsRealEvent(action.reachedVia)) {
+        return {
+          kind: "ok",
+          skipped: true,
+          result: { skipped: GOAL_NOT_MET_SKIP, goal: action.label }
+        };
+      }
+      appendActionTaken(scope, `jumped to goal "${action.label}" (${action.reachedVia})`);
       return { kind: "ok", result: { goal: action.label, reached_via: action.reachedVia } };
     case "sleep":
       return sleepStep(scope, action);
@@ -4425,7 +4433,7 @@ async function browseStep(
   // fields, a links-only browse_extract skips Gemini entirely.
   if (action.fields && action.fields.length > 0) {
     try {
-      extracted = await extractFields(supabase, run, action.fields, pageText);
+      extracted = await extractFieldsOrRecover(supabase, run, scope, action.fields, pageText);
     } catch (e) {
       // Persist the page we ALREADY fetched (screenshot when captured + source,
       // which is always available) onto the failed step for ANY extraction
@@ -4524,7 +4532,7 @@ async function extractTextStep(
 ): Promise<StepOutcome> {
   let extracted: Record<string, string>;
   try {
-    extracted = await extractFields(supabase, run, action.fields, action.text);
+    extracted = await extractFieldsOrRecover(supabase, run, scope, action.fields, action.text);
   } catch (e) {
     // An exhausted shared AI budget is a permanent, owner-actionable state for
     // this period, fail the run instead of retrying into the cap.
@@ -4637,7 +4645,7 @@ async function emailExtractStep(
 
   let extracted: Record<string, string>;
   try {
-    extracted = await extractFields(supabase, run, action.fields, data.bodyText);
+    extracted = await extractFieldsOrRecover(supabase, run, scope, action.fields, data.bodyText);
   } catch (e) {
     if (e instanceof SpendCapError) return { kind: "fail", error: `email_extract: ${e.message}` };
     throw e;
@@ -5270,7 +5278,7 @@ async function browseActionStepAttempt(
     const pageText = parsed.text || htmlToText(parsed.html);
     let extracted: Record<string, string>;
     try {
-      extracted = await extractFields(supabase, run, action.fields, pageText);
+      extracted = await extractFieldsOrRecover(supabase, run, scope, action.fields, pageText);
     } catch (e) {
       // Carry the after-action screenshot captured above onto the failed step so
       // a cap hit mid-extraction still shows the page in the investigate view.
@@ -5982,14 +5990,14 @@ async function geminiJsonForPrompt(
   }
   if (!res.ok) throw new Error(`gemini ${res.status}`);
   const body = (await res.json()) as {
-    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+    candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>;
     usageMetadata?: {
       promptTokenCount?: number;
       candidatesTokenCount?: number;
       thoughtsTokenCount?: number;
     };
   };
-  const text = body.candidates?.[0]?.content?.parts?.map((p) => p.text ?? "").join("") ?? "";
+  const text = geminiAnswerText(body.candidates?.[0]?.content?.parts);
   // Prefer the EXACT billed tokens from usageMetadata: thinking tokens are
   // billed as output but invisible in the candidate text, and the configured
   // model may not be flash-lite, both made the chars/4 estimate undercount.
@@ -6019,16 +6027,51 @@ async function extractFields(
   supabase: Supabase,
   run: RunRow,
   fields: ExtractField[],
-  pageText: string
+  pageText: string,
+  promptSuffix?: string
 ): Promise<Record<string, string>> {
-  const text = await geminiJsonForPrompt(
-    supabase,
-    run,
-    buildExtractionPrompt(fields, pageText),
-    "extract"
-  );
+  const base = buildExtractionPrompt(fields, pageText);
+  const prompt = promptSuffix ? `${base}\n\n${promptSuffix}` : base;
+  const text = await geminiJsonForPrompt(supabase, run, prompt, "extract");
   if (text === null) return {};
   return parseExtractionJson(text, fields);
+}
+
+/**
+ * extract_text / browse / email extraction plus the empty-answer recovery.
+ * The self-name retry stays on extractFields: it already has its own hint
+ * and must not map the raw lead over a name it is trying to correct.
+ */
+async function extractFieldsOrRecover(
+  supabase: Supabase,
+  run: RunRow,
+  scope: Scope,
+  fields: ExtractField[],
+  pageText: string
+): Promise<Record<string, string>> {
+  const modelRan = (Deno.env.get("GOOGLE_API_KEY") ?? "").trim().length > 0;
+  const first = await extractFields(supabase, run, fields, pageText);
+  const recovered = await recoverEmptyExtraction(
+    fields,
+    first,
+    { modelRan, trigger: scope.trigger, sourceText: pageText },
+    () => extractFields(supabase, run, fields, pageText, EMPTY_EXTRACT_RETRY_HINT)
+  );
+  if (recovered.filled.length > 0) {
+    appendActionTaken(
+      scope,
+      `filled ${recovered.filled.join(", ")} from the raw lead because the extract came back empty`
+    );
+    await systemLog(supabase, {
+      businessId: run.business_id,
+      source: "aiflow",
+      level: "info",
+      event: "ai_flow_extract_raw_fallback",
+      message: `Extract came back empty; filled ${recovered.filled.join(", ")} from the raw lead`,
+      payload: { run_id: run.id, flow_id: run.flow_id, fields: recovered.filled }
+    });
+  }
+  return recovered.values;
 }
 
 /**
