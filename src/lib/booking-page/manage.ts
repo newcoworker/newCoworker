@@ -42,6 +42,7 @@ import {
 import {
   PUBLIC_SLOT_CLAIM_KEY,
   dailyCapReached,
+  enabledPageForMeeting,
   listSlotsForBusiness
 } from "@/lib/booking-page/service";
 import { meetingUsesResources, moveBookingCapacity } from "@/lib/booking-page/capacity-booking";
@@ -134,10 +135,13 @@ async function resolve(rawToken: string): Promise<Resolved | null> {
   if (!token) return null;
   const row = await getBookingByManageToken(token);
   if (!row) return null;
-  const [page, business] = await Promise.all([
-    getBookingPageForBusiness(row.business_id),
-    getBusiness(row.business_id)
+  const [business, enabled] = await Promise.all([
+    getBusiness(row.business_id),
+    enabledPageForMeeting(row.business_id, row.meeting_type_id)
   ]);
+  // A disabled primary page still describes an old booking. The slot walk
+  // refuses that page on its own.
+  const page = enabled ?? (await getBookingPageForBusiness(row.business_id));
   return {
     row,
     durationMinutes: row.duration_minutes ?? DEFAULT_DURATION_MINUTES,

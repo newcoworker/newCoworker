@@ -427,10 +427,35 @@ function resolveMeetingType(
 }
 
 /**
+ * The enabled page a manage link should use. A meeting pointed at the
+ * second brand uses that page, so notice, caps, and the slot walk agree.
+ * Meetings with no page stay on the primary page. Null when nothing is on.
+ */
+export async function enabledPageForMeeting(
+  businessId: string,
+  meetingTypeId?: string | null
+): Promise<BookingPageRow | null> {
+  const named = meetingTypeId
+    ? ((await listMeetingTypes(businessId)).find((t) => t.id === meetingTypeId) ?? null)
+    : null;
+  const primary = await getBookingPageForBusiness(businessId);
+  let page = primary && primary.enabled ? primary : null;
+  if (named?.page_id && named.page_id !== page?.id) {
+    const brand = (await listBookingPages(businessId)).find(
+      (p) => p.id === named.page_id && p.enabled
+    );
+    if (brand) page = brand;
+  }
+  return page;
+}
+
+/**
  * The same availability, addressed by BUSINESS rather than by page ref.
  * The invitee manage page (/book/manage/<token>) holds a booking, not a
  * page link, and must offer exactly the slots the public page would: same
- * policy knobs, same busy sources, same degradation.
+ * policy knobs, same busy sources, same degradation. The duration is the
+ * length already booked. A later edit to the meeting type does not resize
+ * an appointment the visitor already holds.
  */
 export async function listSlotsForBusiness(
   businessId: string,
@@ -447,33 +472,23 @@ export async function listSlotsForBusiness(
     excludeStartIso?: string;
     /** The booking being moved, so its holds do not count against the new time. */
     excludeDedupeId?: string;
-    /** Limit the walk to one meeting's duration and its staff or equipment. */
+    /** The meeting whose page, staff, and equipment this booking uses. */
     meetingTypeId?: string;
   } = {}
 ): Promise<ListPublicSlotsResult> {
-  // The manage link names a booking, not a page. A meeting on the second
-  // brand is absent from the primary page's filtered list, so look the
-  // type up first and walk the page that actually lists it.
-  const named = opts.meetingTypeId
-    ? ((await listMeetingTypes(businessId)).find((t) => t.id === opts.meetingTypeId) ?? null)
-    : null;
-  const primary = await getBookingPageForBusiness(businessId);
-  let page = primary && primary.enabled ? primary : null;
-  if (named?.page_id && named.page_id !== page?.id) {
-    const brand = (await listBookingPages(businessId)).find(
-      (p) => p.id === named.page_id && p.enabled
-    );
-    if (brand) page = brand;
-  }
+  const page = await enabledPageForMeeting(businessId, opts.meetingTypeId);
   if (!page) return { ok: false, detail: "not_found" };
   const resolved = await getBookingPageContext(page.token);
   if (!resolved.ok) return resolved;
+  const named = opts.meetingTypeId
+    ? ((await listMeetingTypes(businessId)).find((t) => t.id === opts.meetingTypeId) ?? null)
+    : null;
   const meetingType = opts.meetingTypeId
     ? (resolved.context.meetingTypes.find((t) => t.id === opts.meetingTypeId) ?? named)
     : null;
   return listSlotsForContext(
     resolved.context,
-    meetingType ? meetingType.duration_minutes : durationMinutes,
+    durationMinutes,
     opts.nowOverride,
     {
       ...(opts.excludeStartIso ? { excludeStartIso: opts.excludeStartIso } : {}),

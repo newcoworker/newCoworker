@@ -2646,7 +2646,8 @@ describe("resource capacity on the public page", () => {
     });
     expect(closed.ok).toBe(true);
     if (closed.ok) {
-      expect(closed.durationMinutes).toBe(45);
+      // The booked length, not the meeting type's current length.
+      expect(closed.durationMinutes).toBe(30);
       expect(closed.slots).toEqual([]);
     }
     expect(shapeBusyForMeeting).toHaveBeenCalledWith(
@@ -2666,7 +2667,7 @@ describe("resource capacity on the public page", () => {
     mockMeetingTypes.mockResolvedValue([meetingType({ page_id: "page-1" })]);
     const onPrimary = await listSlotsForBusiness(BIZ, 30, { meetingTypeId: "mt-discovery" });
     expect(onPrimary.ok).toBe(true);
-    if (onPrimary.ok) expect(onPrimary.durationMinutes).toBe(60);
+    if (onPrimary.ok) expect(onPrimary.durationMinutes).toBe(30);
     expect(mockPages).not.toHaveBeenCalled();
   });
 
@@ -2715,7 +2716,7 @@ describe("resource capacity on the public page", () => {
     });
     const offered = await listSlotsForBusiness(BIZ, 30, { meetingTypeId: "mt-aura" });
     expect(offered.ok).toBe(true);
-    if (offered.ok) expect(offered.durationMinutes).toBe(20);
+    if (offered.ok) expect(offered.durationMinutes).toBe(30);
     expect(shapeBusyForMeeting).toHaveBeenCalledWith(
       expect.objectContaining({ meetingTypeId: "mt-aura" })
     );
@@ -2728,7 +2729,7 @@ describe("resource capacity on the public page", () => {
     mockPage.mockResolvedValue({ ...PAGE, is_primary: true });
     const fallback = await listSlotsForBusiness(BIZ, 30, { meetingTypeId: "mt-aura" });
     expect(fallback.ok).toBe(true);
-    if (fallback.ok) expect(fallback.durationMinutes).toBe(20);
+    if (fallback.ok) expect(fallback.durationMinutes).toBe(30);
     expect(shapeBusyForMeeting).toHaveBeenLastCalledWith(
       expect.objectContaining({ meetingTypeId: "mt-aura" })
     );
