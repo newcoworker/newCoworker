@@ -20,6 +20,7 @@ import {
   addAttendanceTag,
   commitZoomAttendance,
   findAttendanceTarget,
+  noteZoomTokenScopes,
   setBookingAttendanceManual,
   warnMissingParticipantScope
 } from "@/lib/bookings/attendance";
@@ -45,7 +46,7 @@ function scriptClient(results: ScriptResult[]) {
   const from = vi.fn((table: string) => {
     tables.push(table);
     const b: Record<string, unknown> = {};
-    for (const method of ["select", "eq", "not", "or", "update", "gte", "lt", "order", "limit"]) {
+    for (const method of ["select", "eq", "not", "or", "is", "update", "gte", "lt", "order", "limit"]) {
       b[method] = () => b;
     }
     const take = () => {
@@ -159,6 +160,23 @@ describe("findAttendanceTarget", () => {
       }
     ]);
     expect((await findAttendanceTarget(BIZ, "99", "uuid", null, sameUuid.client)).kind).toBe("ready");
+
+    const otherUuid = scriptClient([
+      {
+        data: [
+          {
+            ...base,
+            attendance_status: "attended",
+            attendance_source: "zoom",
+            attendance_zoom_uuid: "other"
+          }
+        ],
+        error: null
+      }
+    ]);
+    expect((await findAttendanceTarget(BIZ, "99", "uuid", null, otherUuid.client)).kind).toBe(
+      "duplicate"
+    );
     if (found.kind === "ready") {
       expect(found.row.attendanceStatus).toBeNull();
       expect(found.row.attendanceSource).toBeNull();
@@ -438,8 +456,31 @@ describe("warnMissingParticipantScope", () => {
       { kind: ZOOM_ATTENDANCE_SCOPE_KIND, created_at: new Date(now - 60_000).toISOString() }
     ] as never);
     insert.mockClear();
+    logSystem.mockClear();
     await warnMissingParticipantScope(BIZ, warnDeps);
     expect(insert).not.toHaveBeenCalled();
+    expect(logSystem).not.toHaveBeenCalled();
+  });
+
+  it("notes a token whose scope list omits past participants", async () => {
+    const logSystem = vi.fn(async () => undefined);
+    const listNotifications = vi.fn(async () => []);
+    const insert = vi.fn(async () => undefined);
+    const warnDeps = {
+      logSystem,
+      listNotifications,
+      insertNotification: insert,
+      now
+    } as unknown as Parameters<typeof noteZoomTokenScopes>[2];
+    await noteZoomTokenScopes(BIZ, null, warnDeps);
+    await noteZoomTokenScopes(BIZ, undefined, warnDeps);
+    await noteZoomTokenScopes(BIZ, "meeting:read:list_past_participants", warnDeps);
+    expect(logSystem).not.toHaveBeenCalled();
+
+    await noteZoomTokenScopes(BIZ, "meeting:read:list_meetings", warnDeps);
+    expect(logSystem).toHaveBeenCalledWith(
+      expect.objectContaining({ source: "zoom-connection", level: "warn" })
+    );
   });
 
   it("still inserts when the lookup fails, and swallows an insert failure", async () => {

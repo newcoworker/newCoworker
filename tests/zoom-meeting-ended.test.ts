@@ -94,7 +94,8 @@ describe("handleZoomMeetingEnded", () => {
     ]) {
       expect(await handleZoomMeetingEnded(body, d)).toEqual({
         outcome: "unusable",
-        businessId: null
+        businessId: null,
+        bookingMatched: false
       });
     }
     expect(d.connectionsByZoomUserId).not.toHaveBeenCalled();
@@ -108,7 +109,8 @@ describe("handleZoomMeetingEnded", () => {
     });
     expect(await handleZoomMeetingEnded(ended, boom)).toEqual({
       outcome: "retry",
-      businessId: null
+      businessId: null,
+      bookingMatched: false
     });
     const text = deps({
       connectionsByZoomUserId: vi.fn(async () => {
@@ -117,20 +119,26 @@ describe("handleZoomMeetingEnded", () => {
     });
     expect(await handleZoomMeetingEnded(ended, text)).toEqual({
       outcome: "retry",
-      businessId: null
+      businessId: null,
+      bookingMatched: false
     });
     expect(logger.warn).toHaveBeenCalled();
 
     const none = deps({ connectionsByZoomUserId: vi.fn(async () => []) });
     expect(await handleZoomMeetingEnded(ended, none)).toEqual({
       outcome: "no_connection",
-      businessId: null
+      businessId: null,
+      bookingMatched: false
     });
   });
 
   it("marks attended from a guest who stayed, and no-show when they did not", async () => {
     const d = deps();
-    expect(await handleZoomMeetingEnded(ended, d)).toEqual({ outcome: "applied", businessId: BIZ });
+    expect(await handleZoomMeetingEnded(ended, d)).toEqual({
+      outcome: "applied",
+      businessId: BIZ,
+      bookingMatched: true
+    });
     expect(d.findTarget).toHaveBeenCalledWith(BIZ, "898155", "uuid-1", "2026-10-22T15:00:00Z");
     expect(d.commit).toHaveBeenCalledWith(BIZ, row, "attended", "uuid-1");
     expect(d.logSystem).toHaveBeenCalledWith(
@@ -160,7 +168,8 @@ describe("handleZoomMeetingEnded", () => {
     const missing = deps({ findTarget: vi.fn(async () => ({ kind: "no_booking" as const })) });
     expect(await handleZoomMeetingEnded(ended, missing)).toEqual({
       outcome: "no_booking",
-      businessId: BIZ
+      businessId: BIZ,
+      bookingMatched: false
     });
     expect(missing.fetchParticipants).not.toHaveBeenCalled();
 
@@ -207,7 +216,8 @@ describe("handleZoomMeetingEnded", () => {
     });
     expect(await handleZoomMeetingEnded(ended, d)).toEqual({
       outcome: "scope_missing",
-      businessId: BIZ
+      businessId: BIZ,
+      bookingMatched: true
     });
     expect(d.warnScope).toHaveBeenCalledWith(BIZ);
     expect(d.commit).not.toHaveBeenCalled();
@@ -299,7 +309,8 @@ describe("handleZoomMeetingEnded", () => {
     });
     expect(await handleZoomMeetingEnded(ended, retryWins)).toEqual({
       outcome: "retry",
-      businessId: BIZ2
+      businessId: BIZ2,
+      bookingMatched: false
     });
 
     const appliedStays = deps({
@@ -313,7 +324,23 @@ describe("handleZoomMeetingEnded", () => {
     });
     expect(await handleZoomMeetingEnded(ended, appliedStays)).toEqual({
       outcome: "retry",
-      businessId: BIZ
+      businessId: BIZ,
+      bookingMatched: true
+    });
+
+    const matchedWins = deps({
+      connectionsByZoomUserId: vi.fn(async () => [
+        { business_id: BIZ, auto_import_transcripts: true },
+        { business_id: BIZ2, auto_import_transcripts: true }
+      ]),
+      findTarget: vi.fn(async (businessId: string) =>
+        businessId === BIZ ? { kind: "ready" as const, row } : { kind: "no_booking" as const }
+      )
+    });
+    expect(await handleZoomMeetingEnded(ended, matchedWins)).toEqual({
+      outcome: "applied",
+      businessId: BIZ,
+      bookingMatched: true
     });
   });
 });

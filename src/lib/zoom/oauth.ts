@@ -194,6 +194,8 @@ export type ZoomTokenSet = {
   accessToken: string;
   refreshToken: string;
   expiresAt: Date;
+  /** Space-separated scopes from the token response, or null when Zoom omitted them. */
+  scope: string | null;
 };
 
 async function tokenEndpointRequest(
@@ -233,6 +235,7 @@ async function tokenEndpointRequest(
     access_token?: string;
     refresh_token?: string;
     expires_in?: number;
+    scope?: unknown;
     reason?: string;
     error?: string;
   } | null;
@@ -251,10 +254,13 @@ async function tokenEndpointRequest(
     );
   }
 
+  const scope =
+    typeof body.scope === "string" && body.scope.trim().length > 0 ? body.scope.trim() : null;
   return {
     accessToken: body.access_token,
     refreshToken: body.refresh_token,
-    expiresAt: new Date(now + (body.expires_in ?? 3600) * 1000)
+    expiresAt: new Date(now + (body.expires_in ?? 3600) * 1000),
+    scope
   };
 }
 

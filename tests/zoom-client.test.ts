@@ -26,6 +26,11 @@ vi.mock("@/lib/connections/reauth", () => ({
   stampConnectionHealthy: (...args: unknown[]) => stampHealthy(...args)
 }));
 
+const noteZoomTokenScopes = vi.fn();
+vi.mock("@/lib/bookings/attendance", () => ({
+  noteZoomTokenScopes: (...args: unknown[]) => noteZoomTokenScopes(...args)
+}));
+
 const refreshZoomTokens = vi.fn();
 vi.mock("@/lib/zoom/oauth", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/zoom/oauth")>();
@@ -43,6 +48,7 @@ import {
   zoomRequestForBusiness,
   ZOOM_TOKEN_REFRESH_MARGIN_MS
 } from "@/lib/zoom/client";
+import { logger } from "@/lib/logger";
 import { ZoomOAuthError } from "@/lib/zoom/oauth";
 
 const fetchMock = vi.fn();
@@ -86,6 +92,7 @@ beforeEach(() => {
   setZoomConnectionActive.mockReset();
   updateZoomTokens.mockReset();
   refreshZoomTokens.mockReset();
+  noteZoomTokenScopes.mockReset();
   markNeedsReauth.mockReset();
   markNeedsReauth.mockResolvedValue({ flipped: true, emailed: true });
   stampHealthy.mockReset();
@@ -165,6 +172,40 @@ describe("getZoomAccessToken", () => {
     );
     expect(order).toEqual(["refresh", "persist"]);
     expect(stampHealthy).toHaveBeenCalledWith("zoom_connections", row().id);
+    expect(noteZoomTokenScopes).toHaveBeenCalledWith(BIZ, undefined);
+  });
+
+  it("notes token scopes after refresh and still persists when the note throws", async () => {
+    const expiring = () =>
+      getZoomConnection.mockResolvedValueOnce(
+        row({ token_expires_at: new Date(NOW + 1000).toISOString() })
+      );
+    const tokens = {
+      accessToken: "new-access",
+      refreshToken: "new-refresh",
+      expiresAt: new Date(NOW + 3_600_000),
+      scope: "meeting:read:list_meetings"
+    };
+    expiring();
+    refreshZoomTokens.mockResolvedValueOnce(tokens);
+    updateZoomTokens.mockResolvedValueOnce(true);
+    expect(await getZoomAccessToken(BIZ, NOW)).toBe("new-access");
+    expect(noteZoomTokenScopes).toHaveBeenCalledWith(BIZ, "meeting:read:list_meetings");
+    expect(updateZoomTokens).toHaveBeenCalledWith(BIZ, tokens, "2026-07-01T00:00:00Z");
+
+    expiring();
+    refreshZoomTokens.mockResolvedValueOnce(tokens);
+    updateZoomTokens.mockResolvedValueOnce(true);
+    noteZoomTokenScopes.mockRejectedValueOnce(new Error("note"));
+    expect(await getZoomAccessToken(BIZ, NOW)).toBe("new-access");
+
+    expiring();
+    refreshZoomTokens.mockResolvedValueOnce(tokens);
+    updateZoomTokens.mockResolvedValueOnce(true);
+    noteZoomTokenScopes.mockRejectedValueOnce("note");
+    expect(await getZoomAccessToken(BIZ, NOW)).toBe("new-access");
+    expect(updateZoomTokens).toHaveBeenCalledTimes(3);
+    expect(logger.warn).toHaveBeenCalled();
   });
 
   // A dev-minted grant must keep refreshing against the dev credentials for

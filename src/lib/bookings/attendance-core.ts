@@ -168,3 +168,17 @@ export function zoomErrorIsMissingScope(
   if (message.includes("scope")) return true;
   return status === 400 && message.includes("does not contain");
 }
+
+/**
+ * True when a token response listed scopes and omitted the past-participant
+ * read. A missing or blank scope string is not evidence: Zoom omits the
+ * field on some refreshes, and a refresh must not warn on that alone.
+ * The admin variant is a different scope and does not count.
+ */
+export function zoomTokenLacksPastParticipantScope(scope: string | null | undefined): boolean {
+  if (typeof scope !== "string") return false;
+  const trimmed = scope.trim();
+  if (!trimmed) return false;
+  const tokens = trimmed.split(/[\s,]+/);
+  return !tokens.includes(ZOOM_PAST_PARTICIPANT_SCOPE);
+}

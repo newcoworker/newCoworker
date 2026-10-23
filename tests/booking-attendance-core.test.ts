@@ -6,6 +6,7 @@ import {
   pickAttendanceBooking,
   tagForAttendance,
   zoomErrorIsMissingScope,
+  zoomTokenLacksPastParticipantScope,
   type AttendanceBookingCandidate,
   type PastMeetingParticipant
 } from "@/lib/bookings/attendance-core";
@@ -211,6 +212,32 @@ describe("decideGuestAttendance", () => {
         "host-1"
       )
     ).toBe("attended");
+  });
+});
+
+describe("zoomTokenLacksPastParticipantScope", () => {
+  it("is false when the scope string is missing or already includes the read", () => {
+    expect(zoomTokenLacksPastParticipantScope(null)).toBe(false);
+    expect(zoomTokenLacksPastParticipantScope(undefined)).toBe(false);
+    expect(zoomTokenLacksPastParticipantScope("")).toBe(false);
+    expect(zoomTokenLacksPastParticipantScope("   ")).toBe(false);
+    expect(
+      zoomTokenLacksPastParticipantScope(
+        "meeting:read:list_meetings meeting:read:list_past_participants"
+      )
+    ).toBe(false);
+    expect(
+      zoomTokenLacksPastParticipantScope(
+        "meeting:read:list_meetings,meeting:read:list_past_participants"
+      )
+    ).toBe(false);
+  });
+
+  it("is true when the listed scopes omit the read, including the admin variant", () => {
+    expect(zoomTokenLacksPastParticipantScope("meeting:read:list_meetings")).toBe(true);
+    expect(
+      zoomTokenLacksPastParticipantScope("meeting:read:list_past_participants:admin")
+    ).toBe(true);
   });
 });
 
