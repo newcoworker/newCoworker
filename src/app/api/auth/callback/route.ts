@@ -9,6 +9,7 @@ import {
   type AccountLookupClient
 } from "@/lib/auth/account-gate";
 import { logger } from "@/lib/logger";
+import { ensureHqSignedUpTag } from "@/lib/marketing/hq-signed-up-tag";
 
 /**
  * Fast path for syncing `businesses.owner_email` after a self-serve email
@@ -87,6 +88,24 @@ async function rejectAccountlessOAuthSignIn(ssr: SupabaseClient): Promise<string
   }
 }
 
+/**
+ * A confirmed session (email confirmation or an allowed OAuth sign-in) is
+ * a signup for the HQ contact that matches this address. Idempotent on
+ * later logins. Refused OAuth returns before this runs.
+ */
+async function tagSignedUpFromSession(ssr: SupabaseClient): Promise<void> {
+  try {
+    const {
+      data: { user }
+    } = await ssr.auth.getUser();
+    await ensureHqSignedUpTag({ email: user?.email ?? null });
+  } catch (e) {
+    logger.warn("auth callback: signed up tag failed", {
+      error: e instanceof Error ? e.message : String(e)
+    });
+  }
+}
+
 export async function GET(request: NextRequest) {
   const url = request.nextUrl;
   const code = url.searchParams.get("code");
@@ -98,6 +117,7 @@ export async function GET(request: NextRequest) {
     const refusal = await rejectAccountlessOAuthSignIn(supabase);
     if (refusal) return NextResponse.redirect(new URL(refusal, url.origin));
     await syncPendingEmailChange(supabase);
+    await tagSignedUpFromSession(supabase);
   }
 
   const target = new URL(safeInternalPath(redirectTo, "/dashboard"), url.origin);

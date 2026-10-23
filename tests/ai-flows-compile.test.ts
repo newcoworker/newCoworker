@@ -96,6 +96,13 @@ describe("FLOW_COMPILE_SYSTEM_PROMPT", () => {
     expect(FLOW_COMPILE_SYSTEM_PROMPT).toContain("allowReentry");
   });
 
+  it("teaches a trunk goal that stops follow-ups when the lead signs up or books", () => {
+    expect(FLOW_COMPILE_SYSTEM_PROMPT).toContain('"label":"Signed up or booked"');
+    expect(FLOW_COMPILE_SYSTEM_PROMPT).toContain('{"kind":"tag_added","tag":"Signed up"}');
+    expect(FLOW_COMPILE_SYSTEM_PROMPT).toContain('{"kind":"tag_added","tag":"Booked"}');
+    expect(FLOW_COMPILE_SYSTEM_PROMPT).toContain("must sit AFTER the wait");
+  });
+
   it("offers every push trigger channel so the model never reaches for email+connectionId", () => {
     // The Truly Insurance live-demo failure (Jul 2026): the prompt omitted
     // tenant_email and webhook, so "when we receive an email from Privyr"

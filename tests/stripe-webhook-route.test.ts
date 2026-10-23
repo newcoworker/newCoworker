@@ -141,6 +141,9 @@ vi.mock("@/lib/db/businesses", () => ({
   clearPrioritySupportNudgeStamp: vi.fn().mockResolvedValue(undefined),
   updateBusinessOwnerEmailIfPending: vi.fn().mockResolvedValue(true)
 }));
+vi.mock("@/lib/marketing/hq-signed-up-tag", () => ({
+  ensureHqSignedUpTag: vi.fn()
+}));
 
 const { mockDisableAutoReloadForBusiness } = vi.hoisted(() => ({
   mockDisableAutoReloadForBusiness: vi.fn().mockResolvedValue(0)
@@ -288,6 +291,7 @@ import {
   cancelUnpaidPendingSiblings
 } from "@/lib/db/subscriptions";
 import { getBusiness, recordWhiteGlovePurchase, updateBusinessOwnerEmailIfPending } from "@/lib/db/businesses";
+import { ensureHqSignedUpTag } from "@/lib/marketing/hq-signed-up-tag";
 import { recordPromotionInvoiceDiscount, recordPromotionRedemption } from "@/lib/db/promotions";
 import {
   getWhiteGloveOffer,
@@ -358,6 +362,7 @@ describe("stripe webhook route", () => {
     mockPaymentIntentsRetrieve.mockReset();
     mockChargesRetrieve.mockReset();
     vi.mocked(getBusiness).mockResolvedValue({ status: "pending" } as never);
+    vi.mocked(ensureHqSignedUpTag).mockResolvedValue(0);
     vi.mocked(ensureCommitmentSchedule).mockResolvedValue("sub_sched_123");
     mockStripeCustomerUpdate.mockReset();
     mockStripeCustomerUpdate.mockResolvedValue({});
@@ -399,6 +404,10 @@ describe("stripe webhook route", () => {
       "biz_1",
       "owner@example.com"
     );
+    expect(ensureHqSignedUpTag).toHaveBeenCalledWith({
+      email: "owner@example.com",
+      phone: null
+    });
     expect(updateSubscription).toHaveBeenCalledWith(
       "local_sub_1",
       expect.objectContaining({
@@ -800,6 +809,7 @@ describe("stripe webhook route", () => {
       "checkout activation skipped: no local subscription row found",
       expect.objectContaining({ businessId: "biz_missing" })
     );
+    expect(ensureHqSignedUpTag).toHaveBeenCalledWith({ email: null, phone: null });
   });
 
   it("does not overwrite previously linked stripe ids with null on a session missing subscription/customer", async () => {
@@ -4080,6 +4090,7 @@ describe("stripe webhook route", () => {
       expect(response.status).toBe(200);
       // Orchestrator must NOT have run synchronously.
       expect(mockRunChangePlanFromCheckout).not.toHaveBeenCalled();
+      expect(ensureHqSignedUpTag).not.toHaveBeenCalled();
       expect(afterCallbacks.length).toBe(1);
 
       await flushAfterCallbacks();
