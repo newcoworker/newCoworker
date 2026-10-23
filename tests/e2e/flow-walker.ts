@@ -35,6 +35,14 @@ import {
   parseExtractionJson
 } from "../../supabase/functions/_shared/ai_flows/engine";
 import {
+  EMPTY_EXTRACT_RETRY_HINT,
+  recoverEmptyExtraction
+} from "../../supabase/functions/_shared/ai_flows/extract_recovery";
+import {
+  GOAL_NOT_MET_SKIP,
+  goalViaIsRealEvent
+} from "../../supabase/functions/_shared/ai_flows/goal_events";
+import {
   NO_REPLY_SENTINEL,
   planStep,
   type StepScope
@@ -69,6 +77,35 @@ export type WalkOptions = {
   /** Live model adapter (tests/e2e/gemini.ts geminiJson). */
   ai: { json(prompt: string): Promise<string> };
 };
+
+/**
+ * extract_text the way the worker does it: one model call, one retry when
+ * the answer is empty and the trigger has the lead, then the raw-lead map,
+ * then the shared phone post-process.
+ */
+export async function extractTextLikeWorker(
+  fields: { name: string; description?: string }[],
+  text: string,
+  trigger: Record<string, unknown> | undefined,
+  model: (prompt: string) => Promise<string>
+): Promise<Record<string, string>> {
+  const first = parseExtractionJson(await model(buildExtractionPrompt(fields, text)), fields);
+  const recovered = await recoverEmptyExtraction(
+    fields,
+    first,
+    { modelRan: true, trigger, sourceText: text },
+    async () =>
+      parseExtractionJson(
+        await model(`${buildExtractionPrompt(fields, text)}\n\n${EMPTY_EXTRACT_RETRY_HINT}`),
+        fields
+      )
+  );
+  const out: Record<string, string> = {};
+  for (const field of fields) {
+    out[field.name] = postProcessExtractedField(field.name, recovered.values[field.name] ?? "", text);
+  }
+  return out;
+}
 
 export async function walkFlow(
   steps: FlowStep[],
@@ -124,17 +161,17 @@ export async function walkFlow(
         break;
       }
       case "extract_text": {
-        const raw = await opts.ai.json(buildExtractionPrompt(action.fields, action.text));
-        const extracted = parseExtractionJson(raw, action.fields);
-        const out: Record<string, string> = {};
-        for (const f of action.fields) {
-          // Share the worker's phone-field post-processing rather than
-          // re-implementing half of it. This harness used to mirror only the
-          // labeled-phone fallback and skip the sanitizer, which is why it
-          // stayed green through the Jul 24 2026 regression that blanked
-          // `phone_lead_type` on every ReferralExchange run.
-          out[f.name] = postProcessExtractedField(f.name, extracted[f.name] ?? "", action.text);
-        }
+        // Same post-processing the worker runs (empty-answer recovery, then
+        // the phone sanitizer). The harness used to mirror only the
+        // labeled-phone fallback and skip the sanitizer, which is why it
+        // stayed green through the Jul 24 2026 regression that blanked
+        // `phone_lead_type` on every ReferralExchange run.
+        const out = await extractTextLikeWorker(
+          action.fields,
+          action.text,
+          scope.trigger,
+          (prompt) => opts.ai.json(prompt)
+        );
         Object.assign(scope.vars, out);
         record(step, "done", { vars: out });
         break;
@@ -147,6 +184,10 @@ export async function walkFlow(
         break;
       }
       case "goal": {
+        if (!goalViaIsRealEvent(action.reachedVia)) {
+          record(step, "skipped", { skipped: GOAL_NOT_MET_SKIP, goal: action.label });
+          break;
+        }
         record(step, "done", { goal: action.label, reached_via: action.reachedVia });
         break;
       }

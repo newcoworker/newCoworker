@@ -33,12 +33,13 @@ import {
 } from "../../supabase/functions/_shared/ai_flows/branching";
 import {
   buildClassifyPrompt,
-  buildExtractionPrompt,
   evaluateStepCondition,
-  postProcessExtractedField,
-  parseClassifyChoice,
-  parseExtractionJson
+  parseClassifyChoice
 } from "../../supabase/functions/_shared/ai_flows/engine";
+import {
+  GOAL_NOT_MET_SKIP,
+  goalViaIsRealEvent
+} from "../../supabase/functions/_shared/ai_flows/goal_events";
 import {
   NO_REPLY_SENTINEL,
   planStep,
@@ -46,7 +47,7 @@ import {
 } from "../../supabase/functions/_shared/ai_flows/steps";
 import { simulateTestAction } from "../../supabase/functions/_shared/ai_flows/test_mode";
 import type { FlowStep } from "../../supabase/functions/_shared/ai_flows/types";
-import type { SimulatedSend, WalkedStep } from "./flow-walker";
+import { extractTextLikeWorker, type SimulatedSend, type WalkedStep } from "./flow-walker";
 
 /** One lead text with its arrival time on the virtual clock. */
 export type TimedInbound = {
@@ -153,14 +154,14 @@ export async function walkFlowTimed(
         break;
       }
       case "extract_text": {
-        const raw = await opts.ai.json(buildExtractionPrompt(action.fields, action.text));
-        const extracted = parseExtractionJson(raw, action.fields);
-        const out: Record<string, string> = {};
-        for (const f of action.fields) {
-          // Same shared post-processing the worker runs (fallback + phone
-          // validation), so a replay reproduces production exactly.
-          out[f.name] = postProcessExtractedField(f.name, extracted[f.name] ?? "", action.text);
-        }
+        // Same recovery and phone post-processing the worker runs, so a
+        // replay reproduces production exactly.
+        const out = await extractTextLikeWorker(
+          action.fields,
+          action.text,
+          scope.trigger,
+          (prompt) => opts.ai.json(prompt)
+        );
         Object.assign(scope.vars, out);
         record(step, "done", { vars: out });
         break;
@@ -208,6 +209,10 @@ export async function walkFlowTimed(
         break;
       }
       case "goal": {
+        if (!goalViaIsRealEvent(action.reachedVia)) {
+          record(step, "skipped", { skipped: GOAL_NOT_MET_SKIP, goal: action.label });
+          break;
+        }
         record(step, "done", { goal: action.label, reached_via: action.reachedVia });
         break;
       }

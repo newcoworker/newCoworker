@@ -1,5 +1,6 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { parseAiFlowDefinition } from "@/lib/ai-flows/schema";
+import { GOAL_NOT_MET_SKIP } from "../../supabase/functions/_shared/ai_flows/goal_events";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
   ageRun,
@@ -96,12 +97,14 @@ describe("run persistence", () => {
     expect(run.context.vars?.lead_phone).toBe(LEAD);
 
     const steps = await getSteps(db, runId);
+    // Walking into a goal without a real event is not a conversion.
     expect(steps.map((s) => [s.step_type, s.status])).toEqual([
       ["extract_text", "done"],
       ["update_contact", "done"],
-      ["goal", "done"]
+      ["goal", "skipped"]
     ]);
-    expect((steps[2].result as { reached_via?: string }).reached_via).toBe("passed_inline");
+    expect((steps[2].result as { skipped?: string }).skipped).toBe(GOAL_NOT_MET_SKIP);
+    expect((steps[2].result as { reached_via?: string }).reached_via).toBeUndefined();
     expect(await getContactTags(db, biz, LEAD)).toContain("Integration");
   });
 
