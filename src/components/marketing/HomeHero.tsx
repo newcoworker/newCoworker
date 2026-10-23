@@ -89,11 +89,11 @@ export function HomeHero({
               {seeItLabel}
             </TrackedCtaLink>
             <TrackedCtaLink
-              href="tel:+16023131823"
-              asAnchor
+              href="/onboard"
               variant="outline"
               event="demo_call_click"
               eventProps={{ source: "hero" }}
+              metaEvent="Contact"
               className="w-full text-center sm:w-auto"
             >
               <Phone className="mr-2 inline h-4 w-4 align-text-bottom" aria-hidden />

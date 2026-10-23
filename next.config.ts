@@ -46,7 +46,8 @@ const projectRoot = path.dirname(fileURLToPath(import.meta.url));
 const cspReportOnly = [
   "default-src 'self'",
   // connect.facebook.net is the Meta Pixel loader (fbevents.js and the
-  // signals config). Marketing pages only. The enforced policy below does
+  // signals config). Public marketing pages and the Get Started page
+  // (/onboard). The enforced policy below does
   // not set script-src, so this line is what keeps the report-only policy
   // from flagging every marketing page view. The inline bootstrap is still
   // reported, same as Next's own inline scripts, until nonces exist.

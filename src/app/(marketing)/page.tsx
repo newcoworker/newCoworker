@@ -197,14 +197,14 @@ export default async function HomePage() {
           <h2 className="text-2xl font-bold text-balance text-parchment sm:text-3xl">{t("home.callDemoTitle")}</h2>
           <p className="mx-auto mt-4 max-w-xl text-parchment/70">{t("home.callDemoBody")}</p>
           <TrackedCtaLink
-            href="tel:+16023131823"
-            asAnchor
+            href="/onboard"
             event="demo_call_click"
             eventProps={{ source: "try_it" }}
+            metaEvent="Contact"
             className="mt-7 w-full text-center sm:w-auto"
           >
             <Phone className="mr-2 inline h-4 w-4 align-text-bottom" aria-hidden />
-            +1 (602) 313-1823
+            {t("home.callAiNow")}
           </TrackedCtaLink>
         </div>
       </section>
@@ -437,7 +437,8 @@ export default async function HomePage() {
         ctaLabel={t("home.ctaLabel")}
         ctaHref="/onboard"
         secondaryLabel={t("home.callAiNow")}
-        secondaryHref="tel:+16023131823"
+        secondaryHref="/onboard"
+        secondaryMetaEvent="Contact"
       />
 
       <MarketingFooter tone="light" />

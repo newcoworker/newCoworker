@@ -117,8 +117,10 @@ export default function PrivacyPolicyPage() {
           (application hosting), Cloudflare (network services and email routing), Google (Gemini AI models,
           including real-time voice processing, and the Places directory used for optional prospect discovery).
           On the public
-          marketing pages of this website, Meta Platforms receives page-view events through the Meta Pixel
-          so we can measure our own advertising. If you turn on
+          marketing pages of this website, and on the Get Started page (/onboard), Meta Platforms
+          receives events through the Meta Pixel so we can measure our own advertising. Marketing
+          pages send a page view. Get Started also sends one Lead event per browser visit. The
+          homepage button that opens Get Started may send a Contact event on the click. If you turn on
           push notifications, the browser or operating system you use determines the push delivery service
           that relays them (for example Apple, Google, or Mozilla); the alert contents are encrypted so that
           only your own device can read them, and the relay sees only the delivery address and the encrypted
@@ -208,9 +210,11 @@ export default function PrivacyPolicyPage() {
         </p>
         <p>
           On the public marketing pages, the Meta Pixel from Meta Platforms sets a cookie and sends a
-          page-view event, including the page address, to Meta. It is not loaded on the signed-in product,
-          the admin console, account pages, or customer links such as booking, intake, document signing,
-          and payment offers.
+          page-view event, including the page address, to Meta. The Get Started page (/onboard, including
+          the Spanish /es/onboard address) loads the same pixel, sends that page view, and sends one Lead
+          event per browser visit. A homepage button that opens Get Started may also send a Contact event.
+          The pixel is not loaded on the signed-in product, the admin console, account pages, later
+          onboarding steps, or customer links such as booking, intake, document signing, and payment offers.
         </p>
       </LegalSection>
 
