@@ -1,0 +1,200 @@
+/**
+ * Public name for an internal lead source, for anything a lead hears or reads.
+ *
+ * Referral networks stamp an internal vendor name on the contact
+ * (`contacts.lead_source`, flow vars, call briefings). The person who inquired
+ * never heard that name. ReferralExchange leads arrived through
+ * RealEstateAgents.com, and a follow-up that says "your inquiry through
+ * ReferralExchange" names a vendor the public does not know.
+ *
+ * Owner summaries, the dashboard, and alerts to the owner keep the internal
+ * name. Call this only on lead-facing speech and text.
+ *
+ * Matching is case-insensitive. "ReferralExchange", "Referral Exchange",
+ * "referral-exchange", and "referralexchange" are one source. An unknown
+ * source falls back to the trimmed raw name.
+ *
+ * Per-business overrides: pass a map of internal name to public name. There
+ * is no lead-source settings table, so the built-in map is the default and a
+ * caller that learns a tenant override passes it here. An override on the
+ * same source replaces the built-in public name.
+ *
+ * Lockstep copy: this file and vps/voice-bridge/src/public-lead-source.ts are
+ * the same bytes. The voice bridge cannot import the Deno module.
+ * tests/public-lead-source.test.ts pins that.
+ */
+
+export type PublicLeadSourceOverrides = Readonly<Record<string, string>>;
+
+export type LeadSourceMention = {
+  /** Canonical internal vendor label, the one the model must not say. */
+  internalName: string;
+  /** Name the lead already knows. */
+  publicName: string;
+};
+
+/** Built-in internal label to the name a lead would recognize. */
+export const DEFAULT_PUBLIC_LEAD_SOURCES: readonly {
+  internalName: string;
+  publicName: string;
+}[] = [{ internalName: "ReferralExchange", publicName: "RealEstateAgents.com" }];
+
+type SourceRule = {
+  key: string;
+  internalName: string;
+  publicName: string;
+  parts: number;
+};
+
+/** CamelCase and separators both split, then the pieces are matched loosely. */
+function sourceNameParts(label: string): string[] {
+  const splitCamel = label.trim().replace(/([a-z0-9])([A-Z])/g, "$1 $2");
+  return splitCamel
+    .split(/[^A-Za-z0-9]+/)
+    .filter((part) => part.length > 0)
+    .map((part) => part.toLowerCase());
+}
+
+function matchKey(label: string): string {
+  return sourceNameParts(label).join("");
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * "Referral Exchange", "referral-exchange", and "ReferralExchange" are one
+ * match. Parts stay in order so a shorter name cannot eat the front of a
+ * longer one before the longer rule runs.
+ */
+function sourceNameRegExp(label: string): RegExp {
+  const body = sourceNameParts(label).map(escapeRegExp).join("[\\s_\\-./]*");
+  return new RegExp(`\\b${body}\\b`, "gi");
+}
+
+function rulesFor(overrides?: PublicLeadSourceOverrides | null): SourceRule[] {
+  const byKey = new Map<string, SourceRule>();
+  for (const row of DEFAULT_PUBLIC_LEAD_SOURCES) {
+    const key = matchKey(row.internalName);
+    byKey.set(key, {
+      key,
+      internalName: row.internalName,
+      publicName: row.publicName,
+      parts: sourceNameParts(row.internalName).length
+    });
+  }
+  if (overrides) {
+    for (const [rawKey, rawValue] of Object.entries(overrides)) {
+      const internalName = rawKey.trim();
+      const publicName = typeof rawValue === "string" ? rawValue.trim() : "";
+      const key = matchKey(internalName);
+      if (!key || !publicName) continue;
+      byKey.set(key, {
+        key,
+        internalName,
+        publicName,
+        parts: sourceNameParts(internalName).length
+      });
+    }
+  }
+  return [...byKey.values()].sort(
+    (a, b) => b.parts - a.parts || b.internalName.length - a.internalName.length
+  );
+}
+
+/**
+ * The name to say or write for one source label. Unknown labels come back
+ * trimmed, so a tenant with no mapping is unchanged.
+ */
+export function publicLeadSourceName(
+  raw: string,
+  overrides?: PublicLeadSourceOverrides | null
+): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const rule = rulesFor(overrides).find((candidate) => candidate.key === matchKey(trimmed));
+  return rule ? rule.publicName : trimmed;
+}
+
+/**
+ * Replace every known internal source inside lead-facing prose. The public
+ * name keeps its own spelling. A second pass is a no-op, which is what lets
+ * the planner and the send path both apply this.
+ */
+/**
+ * Prose for one send. A lead gets the public site name. A teammate or the
+ * owner keeps the internal vendor name. SMS and WhatsApp call this only
+ * after the worker knows which of those the recipient is: the planner
+ * cannot tell a templated roster number from a lead number.
+ */
+export function textForLead(
+  text: string,
+  toLead: boolean,
+  overrides?: PublicLeadSourceOverrides | null
+): string {
+  if (!toLead) return text;
+  return applyLeadFacingSourceNames(text, overrides).text;
+}
+
+export function applyLeadFacingSourceNames(
+  text: string,
+  overrides?: PublicLeadSourceOverrides | null
+): { text: string; mentions: LeadSourceMention[] } {
+  if (!text) return { text: "", mentions: [] };
+  const mentions: LeadSourceMention[] = [];
+  let next = text;
+  for (const rule of rulesFor(overrides)) {
+    const replaced = next.replace(sourceNameRegExp(rule.internalName), rule.publicName);
+    if (replaced === next) continue;
+    next = replaced;
+    mentions.push({ internalName: rule.internalName, publicName: rule.publicName });
+  }
+  return { text: next, mentions };
+}
+
+/**
+ * The sentence the call briefing gives the model: say the public name, and
+ * never the internal vendor name. Empty when the text named no mapped source.
+ * Duplicate mentions (the opener and the briefing both named it) collapse.
+ */
+export function leadSourceSpeechInstruction(mentions: readonly LeadSourceMention[]): string {
+  const seen = new Map<string, LeadSourceMention>();
+  for (const mention of mentions) {
+    if (!seen.has(mention.internalName)) seen.set(mention.internalName, mention);
+  }
+  const list = [...seen.values()];
+  if (list.length === 0) return "";
+  if (list.length === 1) {
+    const mention = list[0];
+    return (
+      `When you tell them where they inquired, say "${mention.publicName}". ` +
+      `Never say "${mention.internalName}". That name is internal, and the person ` +
+      "you are speaking with has not heard of it."
+    );
+  }
+  const say = list.map((mention) => `"${mention.publicName}"`).join(" and ");
+  const never = list.map((mention) => `"${mention.internalName}"`).join(" or ");
+  return (
+    `When you tell them where they inquired, say ${say}. Never say ${never}. ` +
+    "Those names are internal, and the person you are speaking with has not heard of them."
+  );
+}
+
+/**
+ * Mid-call briefing cue. The coordinator line is not read aloud. The facts
+ * use the public name, and the never-say line rides along when a mapping hit.
+ * With no mapped source the sentence is the historical cue unchanged.
+ */
+export function midCallLeadBrief(
+  delta: string,
+  overrides?: PublicLeadSourceOverrides | null
+): string {
+  const applied = applyLeadFacingSourceNames(delta, overrides);
+  const instruction = leadSourceSpeechInstruction(applied.mentions);
+  const facts = instruction ? `${applied.text} ${instruction}` : applied.text;
+  return (
+    `[Coordinator, do NOT read this aloud] The office just received the client's details: ${facts} ` +
+    "Use them from now on and never ask for anything they cover. If the customer already gave you one of these, or you had to ask because we did not have them, briefly acknowledge that their information has now come through so they never repeat themselves. Then carry on naturally from wherever the conversation is."
+  );
+}

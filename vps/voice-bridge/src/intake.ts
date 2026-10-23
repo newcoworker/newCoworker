@@ -16,6 +16,10 @@ import {
   type VoiceCustomerLanguage
 } from "./customer-language-line.js";
 import { extractSpokenNumbers } from "./spoken-number-guard.js";
+import {
+  applyLeadFacingSourceNames,
+  leadSourceSpeechInstruction
+} from "./public-lead-source.js";
 
 export const DEFAULT_INTAKE_CAPTURE_FIELDS = ["name", "phone", "address", "timeframe", "notes"];
 
@@ -36,7 +40,9 @@ export function intakeOpener(
   mode: "inbound" | "outbound"
 ): string {
   const configured = persona && persona.trim();
-  if (configured) return configured;
+  // The opener is read aloud. An internal vendor name in the script
+  // (ReferralExchange) becomes the site the lead actually inquired on.
+  if (configured) return applyLeadFacingSourceNames(configured).text;
   return mode === "outbound"
     ? `Hi, this is ${businessName}'s office, reaching out with a quick follow-up, do you have a moment?`
     : `Hi, this is ${businessName}'s office. I'd love to grab a few details so we can call you right back about selling your home.`;
@@ -241,6 +247,16 @@ export function intakeSystemInstruction(
   // it reads as a bot non-sequitur.
   const noNumberAsk =
     "You called them on their own phone just now, so NEVER ask for their phone number, only note a different number if they volunteer one.";
+  // The persona and the briefing are what this call will say. Rewrite them
+  // before either is quoted, and keep one never-say line for the model.
+  // The stored note the owner reads is unchanged. This copy is the model's.
+  const personaSources = applyLeadFacingSourceNames(persona ?? "");
+  const contextSources = applyLeadFacingSourceNames(contextNote ?? "");
+  const sourceInstruction = leadSourceSpeechInstruction([
+    ...personaSources.mentions,
+    ...contextSources.mentions
+  ]);
+  const spokenContext = contextSources.text;
   const lines: string[] = [];
   if (transfer) {
     const agent = transfer.agentName?.trim() || "the team member handling this";
@@ -352,12 +368,13 @@ export function intakeSystemInstruction(
   // Known details (a place_ai_call step's rendered contextTemplate): the AI
   // must never ask for something the flow already extracted, "why are you
   // asking my name if you already have it?" (live test, Jul 15 2026).
-  if (contextNote && contextNote.trim()) {
+  if (spokenContext.trim()) {
     lines.push(
-      `What you ALREADY KNOW about this person: ${contextNote.trim()}`,
+      `What you ALREADY KNOW about this person: ${spokenContext.trim()}`,
       "This OVERRIDES any collect list above, INCLUDING the phone-number priority: NEVER ask for a detail listed there, you already have it. Use their name naturally, record known details straight into `capture_lead` without asking, and only ask about what is genuinely missing. If a known detail matters, confirm it in passing instead of asking for it fresh."
     );
   }
+  if (sourceInstruction) lines.push(sourceInstruction);
   if (hasEndCall) {
     lines.push(
       transfer
