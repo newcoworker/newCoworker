@@ -126,6 +126,50 @@ export async function stopRunsOnResponse(
   }
 }
 
+/**
+ * Cancel pending stop-on-response runs for a person who emailed back.
+ * The address is matched with a filter, never spliced into an or() string:
+ * commas and dots in an email break that filter. Never throws.
+ */
+export async function stopRunsOnEmailResponse(
+  supabase: AnyClient,
+  businessId: string,
+  leadEmail: string
+): Promise<ResponseStopResult> {
+  const email = leadEmail.trim().toLowerCase();
+  if (!email || !email.includes("@")) return NOOP;
+  try {
+    const { data, error } = await supabase
+      .from("ai_flow_runs")
+      .select("id, flow_id, status, context, revision")
+      .eq("business_id", businessId)
+      .in("status", [...STOPPABLE_STATUSES])
+      .filter("context->vars->>lead_email", "ilike", email)
+      .limit(MAX_RUNS_PER_EVENT);
+    if (error) {
+      console.error("response_stop: email run lookup", error);
+      return NOOP;
+    }
+    const runs = ((data ?? []) as CandidateRun[]).filter(
+      (r) => !isTestModeTrigger(r.context?.trigger as Record<string, unknown> | undefined)
+    );
+    if (runs.length === 0) return NOOP;
+    const stopFlowIds = await loadStopOnResponseFlowIds(supabase, [
+      ...new Set(runs.map((r) => r.flow_id))
+    ]);
+    if (stopFlowIds.size === 0) return NOOP;
+    let stopped = 0;
+    for (const run of runs) {
+      if (!stopFlowIds.has(run.flow_id)) continue;
+      if (await cancelRun(supabase, run)) stopped += 1;
+    }
+    return { stoppedRuns: stopped };
+  } catch (e) {
+    console.error("stopRunsOnEmailResponse", e);
+    return NOOP;
+  }
+}
+
 /** Ids of the given flows whose options.stopOnResponse is true (enabled only). */
 async function loadStopOnResponseFlowIds(
   supabase: AnyClient,

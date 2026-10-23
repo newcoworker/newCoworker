@@ -1429,6 +1429,7 @@ describe("warm_call step planning", () => {
       "s_file",
       "s_warm_call",
       "s_text_lead",
+      "s_cadence",
       "s_notify_owner"
     ]);
     const text = tpl.steps.find((s) => s.id === "s_text_lead");

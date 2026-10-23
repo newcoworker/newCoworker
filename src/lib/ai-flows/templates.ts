@@ -57,6 +57,7 @@ export function metaLeadFollowUpTemplate(): AiFlowTemplate {
         channel: "webhook",
         conditions: [{ type: "from_matches", value: META_LEAD_ADS_SOURCE }]
       },
+      options: { stopOnResponse: true },
       steps: [
         {
           id: "s_extract",
@@ -101,6 +102,15 @@ export function metaLeadFollowUpTemplate(): AiFlowTemplate {
           // continue to "no" because they already talked. lead_no_answer
           // stays "yes", so this hello still goes out.
           when: { var: "warm_call_outcome_continue", equals: "yes" }
+        },
+        {
+          id: "s_cadence",
+          type: "follow_up_cadence",
+          source: "stored",
+          phoneVar: "lead_phone",
+          emailVar: "lead_email",
+          nameVar: "lead_name",
+          when: { var: "warm_call_outcome_continue", notEquals: "no" }
         },
         {
           id: "s_notify_owner",

@@ -1774,6 +1774,22 @@ export type FlowStep =
       persona?: string;
       captureFields?: string[];
       when?: StepCondition;
+    }
+  | {
+      id: string;
+      /**
+       * Park and wake again for each touch on the business follow-up
+       * schedule. Stops when the lead replies, opts out, or the schedule
+       * ends. "stored" (the default) reads business_configs. "inline" carries
+       * the schedule on the step.
+       */
+      type: "follow_up_cadence";
+      source?: "stored" | "inline";
+      phoneVar?: string;
+      emailVar?: string;
+      nameVar?: string;
+      cadence?: unknown;
+      when?: StepCondition;
     };
 
 export type FlowStepType = FlowStep["type"];

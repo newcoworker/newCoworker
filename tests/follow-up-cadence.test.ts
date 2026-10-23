@@ -1,0 +1,685 @@
+import { describe, expect, it } from "vitest";
+import { SALES_MODE_BRAND } from "@/lib/sales-mode/brand";
+import { siteUrl } from "@/lib/marketing/site-url";
+import { HQ_BUSINESS_ID } from "@/lib/vps/shared-hardware";
+import {
+  HQ_QUESTIONNAIRE_PATH,
+  HQ_QUIET_HOURS,
+  HQ_SIGNUP_PATH,
+  cadenceFromSettings,
+  hqDecayCadence,
+  parseLeadFollowUpCadence
+} from "@/lib/follow-up/cadence";
+import {
+  DECAY_DELAYS,
+  FIRST_WEEK_DELAYS,
+  buildLeadFollowUpCadence,
+  cadenceProblems,
+  continueAfterCadenceSend,
+  decideFollowUp,
+  defaultFirstWeekCadence,
+  emptyCadenceState,
+  readCadenceState,
+  usableEmail,
+  usablePhone,
+  writeCadenceState,
+  type CadenceFacts,
+  type CadenceRuntimeState,
+  type LeadFollowUpCadence
+} from "../supabase/functions/_shared/follow_up_cadence";
+
+const SIGNUP = siteUrl(HQ_SIGNUP_PATH);
+const QUESTIONNAIRE = siteUrl(HQ_QUESTIONNAIRE_PATH);
+
+function gaps(delays: readonly number[]): number[] {
+  const out: number[] = [];
+  let prev = 0;
+  for (const delay of delays) {
+    out.push(delay - prev);
+    prev = delay;
+  }
+  return out;
+}
+
+function facts(over: Partial<CadenceFacts> = {}): CadenceFacts {
+  return {
+    nowMs: Date.parse("2026-06-15T22:00:00.000Z"),
+    hasPhone: true,
+    hasEmail: true,
+    connected: false,
+    humanReplied: false,
+    optedOut: false,
+    leadName: "Sam",
+    ...over
+  };
+}
+
+function state(over: Partial<CadenceRuntimeState> = {}): CadenceRuntimeState {
+  return { ...emptyCadenceState(), ...over };
+}
+
+describe("HQ decay schedule", () => {
+  const cadence = hqDecayCadence();
+
+  it("is 24 touches over the decaying delays, SMS then email", () => {
+    expect(cadence.preset).toBe("decay_until_stop");
+    expect(cadence.smsAtAnchor).toBe(true);
+    expect(cadence.quietHours).toEqual(HQ_QUIET_HOURS);
+    expect(cadence.touches).toHaveLength(24);
+    expect(cadence.touches.map((t) => t.delayMinutes)).toEqual([...DECAY_DELAYS]);
+    expect(cadence.touches.map((t) => t.channel)).toEqual(
+      DECAY_DELAYS.map((_, i) => (i % 2 === 0 ? "sms" : "email"))
+    );
+    const gapList = gaps(DECAY_DELAYS);
+    for (let i = 1; i < gapList.length; i += 1) {
+      expect(gapList[i]).toBeGreaterThanOrEqual(gapList[i - 1]);
+    }
+    expect(Math.max(...gapList)).toBe(14 * 24 * 60);
+    expect(cadenceProblems(cadence)).toEqual([]);
+  });
+
+  it("keeps the questionnaire and signup wording, and never pitches a call", () => {
+    const first = cadence.touches[0];
+    expect(first.delayMinutes).toBe(180);
+    expect(first.channel).toBe("sms");
+    expect(first.smsBody).toContain(SIGNUP);
+    expect(first.smsBody).toContain("Reply STOP to opt out.");
+    expect(first.smsBody).toContain("Brian");
+    expect(first.smsBody).toContain(SALES_MODE_BRAND);
+    expect(first.smsBody).toContain("{{vars.lead_first_name}}");
+    expect(first.smsBody).not.toMatch(/discovery-call|\/book\//);
+    const onboard = cadence.touches[2];
+    expect(onboard.channel).toBe("sms");
+    expect(onboard.smsBody).toContain(QUESTIONNAIRE);
+    expect(onboard.smsBody).toContain("AI coworker");
+    expect(cadence.touches[4].smsBody).toContain("Signup takes a few minutes");
+    expect(cadence.touches[6].smsBody).toContain("still glad you asked");
+    expect(cadence.openingEmail?.body).toContain(QUESTIONNAIRE);
+    expect(cadence.openingEmail?.body).toContain("say stop");
+    const blob = JSON.stringify(cadence);
+    expect(blob).not.toMatch(/discovery-call|\/book\/|enquir|AI receptionist|\u2014/);
+  });
+});
+
+describe("builders", () => {
+  it("builds the first week when no links are saved", () => {
+    const cadence = defaultFirstWeekCadence({ timezone: "America/Chicago", brand: "Northwind" });
+    expect(cadence.preset).toBe("first_week");
+    expect(cadence.touches.map((t) => t.delayMinutes)).toEqual([...FIRST_WEEK_DELAYS]);
+    expect(cadence.touches[0].smsBody).toContain("Northwind");
+    expect(cadence.touches[0].smsBody).not.toMatch(/https?:/);
+    expect(cadence.touches[0].smsBody).toContain("Reply STOP to opt out.");
+    expect(cadence.quietHours.timezone).toBe("America/Chicago");
+    expect(cadenceProblems(cadence)).toEqual([]);
+  });
+
+  it("falls back to a usable brand, sender, and timezone", () => {
+    const blank = defaultFirstWeekCadence({ timezone: "  ", brand: "  " });
+    expect(blank.touches[0].smsBody).toContain("it's us from us");
+    expect(blank.quietHours.timezone).toBe("America/Phoenix");
+    const signupOnly = buildLeadFollowUpCadence({
+      preset: "first_week",
+      brand: "Northwind",
+      senderFirstName: "Ada",
+      signupUrl: "https://example.com/signup",
+      onboardingUrl: "",
+      quietHours: HQ_QUIET_HOURS,
+      nameVar: "lead_name"
+    });
+    expect(signupOnly.touches[0].smsBody).toContain("{{vars.lead_name}}");
+    expect(signupOnly.touches[0].smsBody).toContain("https://example.com/signup");
+    expect(signupOnly.touches[2].smsBody).not.toContain("questionnaire");
+    expect(signupOnly.touches[2].smsBody).toContain("sign up");
+    const onboardOnly = buildLeadFollowUpCadence({
+      preset: "first_week",
+      brand: "Northwind",
+      senderFirstName: "Ada",
+      signupUrl: "",
+      onboardingUrl: "https://example.com/onboard",
+      quietHours: HQ_QUIET_HOURS
+    });
+    expect(onboardOnly.touches[0].smsBody).toContain("onboarding questionnaire");
+    expect(onboardOnly.touches[0].smsBody).toContain("https://example.com/onboard");
+    expect(onboardOnly.openingEmail?.body).toContain("https://example.com/onboard");
+  });
+});
+
+describe("cadenceFromSettings", () => {
+  it("keeps HQ decay copy even when the form posts other links", () => {
+    const saved = cadenceFromSettings({
+      businessId: HQ_BUSINESS_ID,
+      preset: "decay_until_stop",
+      brand: "Other",
+      senderFirstName: "Pat",
+      signupUrl: "https://evil.example/signup",
+      onboardingUrl: "https://evil.example/onboard",
+      quietHours: HQ_QUIET_HOURS
+    });
+    expect(saved.ok).toBe(true);
+    if (!saved.ok) return;
+    expect(saved.cadence.touches[0].smsBody).toContain("Brian");
+    expect(saved.cadence.touches[0].smsBody).toContain(SIGNUP);
+    expect(saved.cadence.touches[0].smsBody).not.toContain("evil.example");
+  });
+
+  it("uses the form for every other save, and rejects quiet hours outside A2P", () => {
+    const other = cadenceFromSettings({
+      businessId: "00000000-0000-4000-8000-000000000001",
+      preset: "decay_until_stop",
+      brand: "Northwind",
+      senderFirstName: "Ada",
+      signupUrl: "https://northwind.example/signup",
+      onboardingUrl: "https://northwind.example/onboard",
+      quietHours: HQ_QUIET_HOURS
+    });
+    expect(other.ok).toBe(true);
+    if (!other.ok) return;
+    expect(other.cadence.touches[0].smsBody).toContain("Ada");
+    expect(other.cadence.touches[0].smsBody).toContain("https://northwind.example/signup");
+    expect(other.cadence.touches[0].smsBody).not.toContain("Brian");
+
+    const hqWeek = cadenceFromSettings({
+      businessId: HQ_BUSINESS_ID,
+      preset: "first_week",
+      brand: SALES_MODE_BRAND,
+      senderFirstName: "Sam",
+      signupUrl: SIGNUP,
+      onboardingUrl: QUESTIONNAIRE,
+      quietHours: HQ_QUIET_HOURS
+    });
+    expect(hqWeek.ok).toBe(true);
+    if (!hqWeek.ok) return;
+    expect(hqWeek.cadence.touches).toHaveLength(8);
+    expect(hqWeek.cadence.touches[0].smsBody).toContain("Sam");
+
+    const bad = cadenceFromSettings({
+      businessId: "00000000-0000-4000-8000-000000000001",
+      preset: "first_week",
+      brand: "Northwind",
+      senderFirstName: "Ada",
+      signupUrl: "",
+      onboardingUrl: "",
+      quietHours: { timezone: "America/Phoenix", resumeAt: "07:00", noSendAfter: "22:00" }
+    });
+    expect(bad.ok).toBe(false);
+    if (bad.ok) return;
+    expect(bad.errors.join(" ")).toMatch(/08:00/);
+    expect(bad.errors.join(" ")).toMatch(/21:00/);
+  });
+});
+
+describe("cadenceProblems", () => {
+  const base = defaultFirstWeekCadence({ timezone: "America/Phoenix", brand: "Northwind" });
+
+  function withTouches(
+    delays: number[],
+    channels: Array<"sms" | "email">,
+    extra: Partial<LeadFollowUpCadence> = {}
+  ): LeadFollowUpCadence {
+    return {
+      ...base,
+      ...extra,
+      touches: delays.map((delayMinutes, i) => ({
+        ...base.touches[i % base.touches.length],
+        delayMinutes,
+        channel: channels[i]
+      }))
+    };
+  }
+
+  it("rejects schedules that bunch up, shrink, or run past the night", () => {
+    expect(cadenceProblems(null)).toEqual(["Schedule must be an object."]);
+    expect(cadenceProblems({ ...base, version: 2 }).join(" ")).toMatch(/version/);
+    expect(cadenceProblems({ ...base, preset: "weekly" }).join(" ")).toMatch(/preset/);
+    expect(cadenceProblems({ ...base, quietHours: null }).join(" ")).toMatch(/quiet hours/i);
+    expect(
+      cadenceProblems({
+        ...base,
+        quietHours: { timezone: "  ", resumeAt: "8:00", noSendAfter: "25:99" }
+      }).join(" ")
+    ).toMatch(/timezone/);
+    expect(
+      cadenceProblems({
+        ...base,
+        quietHours: { timezone: "America/Phoenix", resumeAt: "22:00", noSendAfter: "20:00" }
+      }).join(" ")
+    ).toMatch(/cover the night/);
+    expect(cadenceProblems({ ...base, smsAtAnchor: "yes" }).join(" ")).toMatch(/already went out/);
+    expect(cadenceProblems({ ...base, openingEmail: undefined }).join(" ")).toMatch(/opening email/i);
+    expect(cadenceProblems({ ...base, openingEmail: { subject: "", body: "" } }).join(" ")).toMatch(
+      /subject/
+    );
+    expect(cadenceProblems({ ...base, touches: [] }).join(" ")).toMatch(/at least one/);
+    expect(cadenceProblems({ ...base, touches: null }).join(" ")).toMatch(/at least one/);
+    expect(cadenceProblems({ ...base, touches: Array.from({ length: 31 }, () => ({})) }).join(" ")).toMatch(
+      /30/
+    );
+    expect(cadenceProblems({ ...base, touches: [{}] }).join(" ")).toMatch(/missing a delay/);
+    expect(cadenceProblems({ ...base, touches: [null] }).join(" ")).toMatch(/missing a delay/);
+    expect(
+      cadenceProblems({
+        ...base,
+        quietHours: { timezone: "America/Phoenix", resumeAt: 800, noSendAfter: 2000 }
+      }).join(" ")
+    ).toMatch(/HH:MM/);
+    const blankSubject = withTouches([180], ["sms"]);
+    blankSubject.touches[0].emailSubject = "  ";
+    expect(cadenceProblems(blankSubject).join(" ")).toMatch(/subject/);
+    const brokenDelay = withTouches([180], ["sms"]);
+    brokenDelay.touches[0].delayMinutes = 1.5;
+    expect(cadenceProblems(brokenDelay).join(" ")).toMatch(/whole number/);
+    expect(cadenceProblems(withTouches([180, 100], ["sms", "email"])).join(" ")).toMatch(/later than/);
+    expect(cadenceProblems(withTouches([180, 180 + 15 * 24 * 60], ["sms", "email"])).join(" ")).toMatch(
+      /14 days/
+    );
+    expect(cadenceProblems(withTouches([1000, 1100], ["sms", "email"])).join(" ")).toMatch(
+      /more frequent/
+    );
+    expect(cadenceProblems(withTouches([180, 600], ["sms", "sms"])).join(" ")).toMatch(/20 hours/);
+    expect(cadenceProblems(withTouches([180, 600], ["sms", "sms"])).join(" ")).toMatch(/two texts/);
+    expect(cadenceProblems(withTouches([100, 200], ["email", "email"])).join(" ")).toMatch(/12 hours/);
+    const noAnchor = withTouches([60, 120], ["sms", "sms"], { smsAtAnchor: false });
+    expect(cadenceProblems(noAnchor).join(" ")).toMatch(/20 hours/);
+    const dash = withTouches([180], ["sms"]);
+    dash.touches[0].emailSubject = "Hello \u2014 there";
+    expect(cadenceProblems(dash).join(" ")).toMatch(/house style/);
+    const enDash = withTouches([180], ["sms"]);
+    enDash.touches[0].smsBody = `${base.touches[0].smsBody} \u2013`;
+    expect(cadenceProblems(enDash).join(" ")).toMatch(/house style/);
+    const enquiry = withTouches([180], ["sms"]);
+    enquiry.touches[0].smsBody = `${base.touches[0].smsBody} enquiry`;
+    expect(cadenceProblems(enquiry).join(" ")).toMatch(/enquiry/);
+    const receptionist = withTouches([180], ["sms"]);
+    receptionist.touches[0].smsBody = `${base.touches[0].smsBody} AI receptionist`;
+    expect(cadenceProblems(receptionist).join(" ")).toMatch(/AI receptionist/);
+    const phone = withTouches([180], ["sms"]);
+    phone.touches[0].smsBody = `${base.touches[0].smsBody} 555-123-4567`;
+    expect(cadenceProblems(phone).join(" ")).toMatch(/phone number/);
+    const noStop = withTouches([180], ["sms"]);
+    noStop.touches[0].smsBody = "Hello there";
+    expect(cadenceProblems(noStop).join(" ")).toMatch(/STOP/);
+    const noSay = withTouches([180], ["email"]);
+    noSay.touches[0].emailBody = "Hello there";
+    expect(cadenceProblems(noSay).join(" ")).toMatch(/say stop/);
+    const nullOpening = { ...base, openingEmail: null };
+    expect(cadenceProblems(nullOpening)).toEqual([]);
+    expect(parseLeadFollowUpCadence(nullOpening)?.openingEmail).toBeNull();
+    expect(parseLeadFollowUpCadence({ ...base, extra: true })).toMatchObject({ preset: "first_week" });
+    expect(parseLeadFollowUpCadence({ version: 1 })).toBeNull();
+  });
+});
+
+describe("decideFollowUp", () => {
+  const cadence = hqDecayCadence();
+  const anchor = Date.parse("2026-06-15T22:00:00.000Z");
+
+  it("stops immediately for a connection, a reply, an opt-out, or nobody to reach", () => {
+    expect(decideFollowUp({ cadence, state: state(), facts: facts({ connected: true }) }).action).toBe(
+      "done"
+    );
+    expect(
+      decideFollowUp({ cadence, state: state(), facts: facts({ humanReplied: true }) })
+    ).toMatchObject({ action: "done", reason: "human_replied" });
+    expect(decideFollowUp({ cadence, state: state(), facts: facts({ optedOut: true }) })).toMatchObject({
+      action: "done",
+      reason: "opted_out"
+    });
+    expect(
+      decideFollowUp({
+        cadence,
+        state: state(),
+        facts: facts({ hasPhone: false, hasEmail: false })
+      })
+    ).toMatchObject({ action: "done", reason: "no_channel" });
+  });
+
+  it("defers through quiet hours without advancing, and stamps the anchor", () => {
+    const night = Date.parse("2026-06-16T05:00:00.000Z");
+    const decision = decideFollowUp({
+      cadence,
+      state: state(),
+      facts: facts({ nowMs: night })
+    });
+    expect(decision).toMatchObject({
+      action: "defer",
+      reason: "quiet",
+      resumeAtMs: Date.parse("2026-06-16T15:00:00.000Z")
+    });
+    if (decision.action !== "defer") return;
+    expect(decision.state.index).toBe(0);
+    expect(decision.state.anchorMs).toBe(night);
+    const again = decideFollowUp({
+      cadence,
+      state: state({ anchorMs: anchor }),
+      facts: facts({ nowMs: night })
+    });
+    if (again.action !== "defer") throw new Error("expected quiet defer");
+    expect(again.state.anchorMs).toBe(anchor);
+  });
+
+  it("sends the day-0 text at three hours, then waits for the next touch", () => {
+    const now = anchor + 180 * 60_000;
+    const sent = decideFollowUp({
+      cadence,
+      state: state({ anchorMs: anchor }),
+      facts: facts({ nowMs: now, leadName: "Sam {x}" })
+    });
+    expect(sent.action).toBe("send_sms");
+    if (sent.action !== "send_sms") return;
+    expect(sent.body).toContain("Sam x");
+    expect(sent.body).toContain(SIGNUP);
+    expect(sent.state.index).toBe(1);
+    expect(sent.state.smsCount).toBe(1);
+    const early = decideFollowUp({
+      cadence,
+      state: state({ anchorMs: anchor }),
+      facts: facts({ nowMs: anchor + 60 * 60_000 })
+    });
+    expect(early).toMatchObject({ action: "defer", reason: "next_touch" });
+    const quietDue = decideFollowUp({
+      cadence,
+      state: state({ anchorMs: Date.parse("2026-06-16T01:00:00.000Z") }),
+      facts: facts({ nowMs: Date.parse("2026-06-16T01:01:00.000Z") })
+    });
+    expect(quietDue).toMatchObject({
+      action: "defer",
+      reason: "next_touch",
+      resumeAtMs: Date.parse("2026-06-16T15:00:00.000Z")
+    });
+  });
+
+  it("emails an email-only lead the questionnaire first, then keeps the gap", () => {
+    const opening = decideFollowUp({
+      cadence,
+      state: state(),
+      facts: facts({ hasPhone: false, leadName: "none" })
+    });
+    expect(opening.action).toBe("send_email");
+    if (opening.action !== "send_email") return;
+    expect(opening.body).toContain("there");
+    expect(opening.body).toContain(QUESTIONNAIRE);
+    expect(opening.state.openingEmailSent).toBe(true);
+    expect(opening.state.index).toBe(0);
+    const tooSoon = decideFollowUp({
+      cadence,
+      state: opening.state,
+      facts: facts({ hasPhone: false, nowMs: anchor + 180 * 60_000 })
+    });
+    expect(tooSoon).toMatchObject({ action: "defer", reason: "gap" });
+    const later = decideFollowUp({
+      cadence,
+      state: opening.state,
+      facts: facts({ hasPhone: false, nowMs: anchor + 20 * 60 * 60_000 })
+    });
+    expect(later.action).toBe("send_email");
+    if (later.action !== "send_email") return;
+    expect(later.state.index).toBe(1);
+  });
+
+  it("uses the channel the lead actually has, and waits out a short gap", () => {
+    const phoneOnly = decideFollowUp({
+      cadence,
+      state: state({
+        anchorMs: anchor,
+        index: 1,
+        smsCount: 1,
+        lastSmsMs: anchor + 180 * 60_000
+      }),
+      facts: facts({ hasEmail: false, nowMs: anchor + 1440 * 60_000 })
+    });
+    expect(phoneOnly.action).toBe("send_sms");
+
+    const smsTooSoon = decideFollowUp({
+      cadence,
+      state: state({
+        anchorMs: anchor - 3 * 24 * 60 * 60_000,
+        index: 2,
+        smsCount: 1,
+        lastSmsMs: anchor
+      }),
+      facts: facts({ hasEmail: true, nowMs: anchor + 60 * 60_000, leadName: "" })
+    });
+    expect(smsTooSoon.action).toBe("send_email");
+    if (smsTooSoon.action !== "send_email") return;
+    expect(smsTooSoon.body).toContain("there");
+
+    const noEmail = decideFollowUp({
+      cadence,
+      state: state({
+        anchorMs: anchor - 3 * 24 * 60 * 60_000,
+        index: 2,
+        smsCount: 1,
+        lastSmsMs: anchor
+      }),
+      facts: facts({ hasEmail: false, nowMs: anchor + 60 * 60_000 })
+    });
+    expect(noEmail).toMatchObject({ action: "defer", reason: "gap" });
+
+    const emailSooner = decideFollowUp({
+      cadence,
+      state: state({
+        anchorMs: anchor - 3 * 24 * 60 * 60_000,
+        index: 2,
+        smsCount: 2,
+        lastSmsMs: anchor,
+        lastEmailMs: anchor
+      }),
+      facts: facts({ nowMs: anchor + 60 * 60_000 })
+    });
+    expect(emailSooner).toMatchObject({ action: "defer", reason: "gap" });
+
+    const switched = decideFollowUp({
+      cadence,
+      state: state({
+        anchorMs: anchor - 3 * 24 * 60 * 60_000,
+        index: 1,
+        smsCount: 1,
+        lastSmsMs: anchor - 21 * 60 * 60_000,
+        lastEmailMs: anchor
+      }),
+      facts: facts({ nowMs: anchor + 60 * 60_000 })
+    });
+    expect(switched.action).toBe("send_sms");
+
+    const waitForSms = decideFollowUp({
+      cadence,
+      state: state({
+        anchorMs: anchor - 3 * 24 * 60 * 60_000,
+        index: 1,
+        smsCount: 1,
+        lastSmsMs: anchor + 30 * 60_000 - 19.5 * 60 * 60_000,
+        lastEmailMs: anchor
+      }),
+      facts: facts({ nowMs: anchor + 30 * 60_000 })
+    });
+    expect(waitForSms).toMatchObject({ action: "defer", reason: "gap" });
+    if (waitForSms.action !== "defer") return;
+    expect(waitForSms.resumeAtMs).toBeLessThan(anchor + 12 * 60 * 60_000);
+
+    const heldOpening = decideFollowUp({
+      cadence,
+      state: state({ anchorMs: anchor, lastEmailMs: anchor }),
+      facts: facts({ hasPhone: false, nowMs: anchor + 60 * 60_000 })
+    });
+    expect(heldOpening).toMatchObject({ action: "defer", reason: "gap" });
+
+    const noOpening = { ...cadence, openingEmail: null };
+    const straight = decideFollowUp({
+      cadence: noOpening,
+      state: state({ anchorMs: anchor }),
+      facts: facts({ hasPhone: false, nowMs: anchor + 180 * 60_000 })
+    });
+    expect(straight.action).toBe("send_email");
+    if (straight.action !== "send_email") return;
+    expect(straight.state.index).toBe(1);
+
+    const burst = decideFollowUp({
+      cadence,
+      state: state({
+        anchorMs: anchor,
+        index: 0,
+        smsCount: 1,
+        lastSmsMs: anchor
+      }),
+      facts: facts({ hasEmail: false, nowMs: anchor + 17 * 60 * 60_000 })
+    });
+    expect(burst).toMatchObject({ action: "defer", reason: "gap" });
+    if (burst.action === "defer") {
+      expect(burst.resumeAtMs).toBe(anchor + 24 * 60 * 60_000);
+    }
+
+    const done = decideFollowUp({
+      cadence,
+      state: state({ anchorMs: anchor, index: cadence.touches.length, openingEmailSent: true }),
+      facts: facts({ hasPhone: false })
+    });
+    expect(done).toMatchObject({ action: "done", reason: "complete" });
+  });
+});
+
+describe("runtime state and contact checks", () => {
+  it("round-trips the counters and ignores junk", () => {
+    const vars: Record<string, string> = {};
+    writeCadenceState(vars, "s_cadence", {
+      index: 3,
+      anchorMs: 10,
+      openingEmailSent: true,
+      smsCount: 2,
+      lastSmsMs: 40,
+      lastEmailMs: null
+    });
+    expect(readCadenceState(vars, "s_cadence")).toMatchObject({
+      index: 3,
+      anchorMs: 10,
+      openingEmailSent: true,
+      smsCount: 2,
+      lastSmsMs: 40,
+      lastEmailMs: null
+    });
+    writeCadenceState(vars, "s_cadence", {
+      ...emptyCadenceState(),
+      lastEmailMs: 50
+    });
+    expect(readCadenceState(vars, "s_cadence").lastEmailMs).toBe(50);
+    writeCadenceState(vars, "s_cadence", emptyCadenceState());
+    expect(vars.__fu_s_cadence_last_sms).toBeUndefined();
+    expect(readCadenceState({ __fu_s_cadence_index: 4, __fu_s_cadence_open_email: 1 }, "s_cadence").index).toBe(
+      4
+    );
+    expect(
+      readCadenceState(
+        {
+          __fu_s_cadence_index: "nope",
+          __fu_s_cadence_anchor: -5,
+          __fu_s_cadence_last_sms: "",
+          __fu_s_cadence_last_email: "0"
+        },
+        "s_cadence"
+      )
+    ).toMatchObject({ index: 0, anchorMs: 0, lastSmsMs: null, lastEmailMs: null });
+  });
+
+  it("accepts a real phone or email and rejects the empty sentinels", () => {
+    expect(usablePhone("+1 (602) 555-0100")).toBe(true);
+    expect(usablePhone("none")).toBe(false);
+    expect(usablePhone("")).toBe(false);
+    expect(usablePhone("123")).toBe(false);
+    expect(usablePhone("1234567890123456")).toBe(false);
+    expect(usableEmail("Lead <a@example.com>".includes("@") ? "a@example.com" : "")).toBe(true);
+    expect(usableEmail("none")).toBe(false);
+    expect(usableEmail("not-an-email")).toBe(false);
+    expect(usableEmail("")).toBe(false);
+  });
+});
+
+describe("continueAfterCadenceSend", () => {
+  const cadence = hqDecayCadence();
+  const anchor = Date.parse("2026-06-15T22:00:00.000Z");
+  const facts = {
+    nowMs: anchor,
+    hasPhone: true,
+    hasEmail: true,
+    connected: false,
+    humanReplied: false,
+    optedOut: false,
+    leadName: "Ada"
+  };
+
+  it("does not advance a failed send, and ends the series on opt-out", () => {
+    const sentState = { ...emptyCadenceState(), anchorMs: anchor, index: 1 };
+    expect(
+      continueAfterCadenceSend({ cadence, sentState, facts, status: "failed" })
+    ).toEqual({ kind: "retry" });
+    expect(
+      continueAfterCadenceSend({ cadence, sentState, facts, status: "opted_out" })
+    ).toEqual({ kind: "finish", reason: "opted_out", state: sentState });
+  });
+
+  it("waits a minute when the next touch is also due, without counting that touch", () => {
+    const now = anchor + 2880 * 60_000;
+    const afterSms = {
+      ...emptyCadenceState(),
+      anchorMs: anchor,
+      index: 1,
+      smsCount: 1,
+      lastSmsMs: now
+    };
+    const burstEmail = continueAfterCadenceSend({
+      cadence,
+      sentState: afterSms,
+      facts: { ...facts, nowMs: now },
+      status: "sent"
+    });
+    expect(burstEmail).toMatchObject({
+      kind: "defer",
+      reason: "burst",
+      resumeAtMs: now + 60_000,
+      state: afterSms
+    });
+
+    const afterEmail = {
+      ...afterSms,
+      index: 2,
+      lastEmailMs: now,
+      lastSmsMs: anchor + 180 * 60_000
+    };
+    const burstSms = continueAfterCadenceSend({
+      cadence,
+      sentState: afterEmail,
+      facts: { ...facts, nowMs: now },
+      status: "skipped"
+    });
+    expect(burstSms).toMatchObject({ kind: "defer", reason: "burst", state: afterEmail });
+  });
+
+  it("parks until the next touch, and finishes when the schedule is done", () => {
+    const now = anchor + 180 * 60_000;
+    const afterFirst = {
+      ...emptyCadenceState(),
+      anchorMs: anchor,
+      index: 1,
+      smsCount: 1,
+      lastSmsMs: now
+    };
+    const parked = continueAfterCadenceSend({
+      cadence,
+      sentState: afterFirst,
+      facts: { ...facts, nowMs: now },
+      status: "sent"
+    });
+    expect(parked).toMatchObject({ kind: "defer", reason: "next_touch" });
+
+    const done = continueAfterCadenceSend({
+      cadence,
+      sentState: {
+        ...emptyCadenceState(),
+        anchorMs: anchor,
+        index: cadence.touches.length,
+        openingEmailSent: true
+      },
+      facts: { ...facts, hasPhone: false, nowMs: now },
+      status: "sent"
+    });
+    expect(done).toMatchObject({ kind: "finish", reason: "complete" });
+  });
+});

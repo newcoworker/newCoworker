@@ -1059,6 +1059,15 @@ function StepBody({ step, coworkerEmail }: { step: FlowStep; coworkerEmail?: str
           )}
         </>
       );
+    case "follow_up_cadence":
+      return (
+        <>
+          <Row label="Schedule" value={step.source === "inline" ? "Written on this step" : "Saved on the business"} />
+          {step.phoneVar && <Row label="Phone" value={`{{vars.${step.phoneVar}}}`} mono />}
+          {step.emailVar && <Row label="Email" value={`{{vars.${step.emailVar}}}`} mono />}
+          {step.nameVar && <Row label="Name" value={`{{vars.${step.nameVar}}}`} mono />}
+        </>
+      );
   }
 }
 

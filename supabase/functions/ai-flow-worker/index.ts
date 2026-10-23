@@ -207,6 +207,19 @@ import {
   prepareSmsBody
 } from "../_shared/ai_flows/compliance.ts";
 import {
+  continueAfterCadenceSend,
+  decideFollowUp,
+  defaultFirstWeekCadence,
+  parseLeadFollowUpCadence,
+  readCadenceState,
+  usableEmail,
+  usablePhone,
+  writeCadenceState,
+  type CadenceRuntimeState,
+  type LeadFollowUpCadence
+} from "../_shared/follow_up_cadence.ts";
+import { edgeIsVpsReadMode, edgeReadMovedRows } from "../_shared/residency.ts";
+import {
   DO_NOT_CONTACT_SKIP_REASON,
   isContactDoNotContact
 } from "../_shared/do_not_contact.ts";
@@ -2443,7 +2456,10 @@ const COMM_STEP_TYPES = new Set<string>([
   "share_document",
   // An outbound AI phone call is the most intrusive contact of all, it must
   // never place outside the flow's business-hours window.
-  "place_ai_call"
+  "place_ai_call",
+  // The series itself chooses quiet hours per touch. The flow window still
+  // holds the whole run when the business is closed.
+  "follow_up_cadence"
 ]);
 
 type StepOutcome =
@@ -2624,6 +2640,195 @@ async function untextableSmsOwnerFollowUp(
       payload: { run_id: run.id, flow_id: run.flow_id, step_index: index, to: state.to, detail }
     });
   }
+}
+
+/**
+ * One touch of a follow-up series, then park until the next one. A human
+ * reply or an opt-out ends the series. The saved schedule is read on every
+ * wake, so an owner edit applies to the next touch.
+ */
+async function followUpCadenceStep(
+  supabase: Supabase,
+  run: RunRow,
+  index: number,
+  scope: Scope,
+  action: Extract<StepAction, { kind: "follow_up_cadence" }>
+): Promise<StepOutcome> {
+  const dial = usablePhone(action.phone)
+    ? coerceDialableE164(action.phone, { defaultCountry: scope.phoneCountry })
+    : null;
+  const email = usableEmail(action.email) ? action.email.trim() : "";
+  const cadence = await loadFollowUpCadence(supabase, run, scope, action);
+  const prior = readCadenceState(scope.vars, action.stepId);
+  const nowMs = Date.now();
+  let optedOut = false;
+  if (dial) {
+    if (
+      (await isRecipientOptedOut(supabase, run.business_id, dial)) ||
+      (await isContactDoNotContact(supabase, run.business_id, dial))
+    ) {
+      optedOut = true;
+    }
+  }
+  let humanReplied = false;
+  if (!optedOut && prior.anchorMs > 0) {
+    humanReplied = await followUpHumanReplied(supabase, run.business_id, dial, email, prior.anchorMs);
+  }
+  const facts = {
+    nowMs,
+    hasPhone: Boolean(dial),
+    hasEmail: Boolean(email),
+    connected: false,
+    humanReplied,
+    optedOut,
+    leadName: action.name
+  };
+  const decision = decideFollowUp({ cadence, state: prior, facts });
+  const persist = (state: CadenceRuntimeState) => {
+    writeCadenceState(scope.vars as Record<string, string>, action.stepId, state);
+  };
+  if (decision.action === "done" || decision.action === "defer") {
+    persist(decision.state);
+    if (decision.action === "done") {
+      return { kind: "ok", result: { cadence: decision.reason } };
+    }
+    return {
+      kind: "defer",
+      resumeAtMs: applyResumeJitter(decision.resumeAtMs, WINDOW_RESUME_JITTER_MS),
+      reason: decision.reason,
+      event: "ai_flow_run_deferred_follow_up"
+    };
+  }
+  persist({ ...prior, anchorMs: decision.state.anchorMs });
+  const sent =
+    decision.action === "send_sms"
+      ? await sendSmsStep(supabase, run, index, scope, {
+          kind: "send_sms",
+          to: dial ?? action.phone,
+          body: decision.body
+        })
+      : await sendEmailStep(supabase, run, index, scope, {
+          kind: "send_email",
+          to: email,
+          subject: decision.subject,
+          body: decision.body,
+          attachScreenshot: false
+        });
+  if (sent.kind === "defer") return sent;
+  if (sent.kind !== "ok") return sent;
+  const skipped = sent.skipped ? String((sent.result as { skipped?: unknown } | undefined)?.skipped ?? "") : "";
+  const status =
+    !sent.skipped
+      ? "sent"
+      : skipped === "recipient_opted_out" || skipped === DO_NOT_CONTACT_SKIP_REASON
+        ? "opted_out"
+        : "skipped";
+  const settled = continueAfterCadenceSend({
+    cadence,
+    sentState: decision.state,
+    facts,
+    status
+  });
+  if (settled.kind === "retry") {
+    return { kind: "fail", error: "follow_up_cadence: the send did not land" };
+  }
+  persist(settled.state);
+  if (settled.kind === "finish") {
+    return { kind: "ok", result: { cadence: settled.reason, skipped: status === "opted_out" } };
+  }
+  return {
+    kind: "defer",
+    resumeAtMs: applyResumeJitter(settled.resumeAtMs, WINDOW_RESUME_JITTER_MS),
+    reason: settled.reason,
+    event: "ai_flow_run_deferred_follow_up"
+  };
+}
+
+async function loadFollowUpCadence(
+  supabase: Supabase,
+  run: RunRow,
+  scope: Scope,
+  action: Extract<StepAction, { kind: "follow_up_cadence" }>
+): Promise<LeadFollowUpCadence> {
+  if (action.source === "inline") {
+    const parsed = parseLeadFollowUpCadence(action.cadence);
+    if (!parsed) throw new Error("follow_up_cadence: inline schedule is not usable");
+    return parsed;
+  }
+  const { data, error } = await supabase
+    .from("business_configs")
+    .select("lead_follow_up_cadence")
+    .eq("business_id", run.business_id)
+    .maybeSingle();
+  if (error) throw new Error(`follow_up_cadence config: ${error.message}`);
+  const raw = (data as { lead_follow_up_cadence?: unknown } | null)?.lead_follow_up_cadence;
+  if (raw == null) {
+    const { data: biz, error: bizErr } = await supabase
+      .from("businesses")
+      .select("name")
+      .eq("id", run.business_id)
+      .maybeSingle();
+    if (bizErr) throw new Error(`follow_up_cadence business: ${bizErr.message}`);
+    return defaultFirstWeekCadence({
+      timezone: scope.businessTimezone ?? "",
+      brand: ((biz as { name?: string | null } | null)?.name ?? "").trim()
+    });
+  }
+  const parsed = parseLeadFollowUpCadence(raw);
+  if (!parsed) throw new Error("follow_up_cadence: saved schedule is not usable");
+  return parsed;
+}
+
+async function followUpHumanReplied(
+  supabase: Supabase,
+  businessId: string,
+  dial: string | null,
+  email: string,
+  anchorMs: number
+): Promise<boolean> {
+  const sinceIso = new Date(anchorMs).toISOString();
+  if (dial) {
+    const { data, error } = await supabase
+      .from("sms_inbound_jobs")
+      .select("id")
+      .eq("business_id", businessId)
+      .eq("customer_e164", dial)
+      .gt("created_at", sinceIso)
+      .limit(1);
+    if (error) throw new Error(`follow-up reply lookup: ${error.message}`);
+    if (((data ?? []) as unknown[]).length > 0) return true;
+  }
+  if (email) {
+    // email_log is purged from central for a vps tenant. A reply weeks into
+    // this series only exists on their box. A box failure throws so the run
+    // retries instead of texting someone who already answered.
+    if (await edgeIsVpsReadMode(supabase, businessId)) {
+      const rows = await edgeReadMovedRows<{ id: string }>(supabase, businessId, {
+        table: "email_log",
+        columns: ["id"],
+        filters: [
+          { column: "business_id", op: "eq", value: businessId },
+          { column: "direction", op: "eq", value: "inbound" },
+          { column: "from_email", op: "ilike", value: email },
+          { column: "created_at", op: "gt", value: sinceIso }
+        ],
+        limit: 1
+      });
+      if (rows.length > 0) return true;
+    } else {
+      const { data, error } = await supabase
+        .from("email_log")
+        .select("id")
+        .eq("business_id", businessId)
+        .eq("direction", "inbound")
+        .ilike("from_email", email)
+        .gt("created_at", sinceIso)
+        .limit(1);
+      if (error) throw new Error(`follow-up email reply lookup: ${error.message}`);
+      if (((data ?? []) as unknown[]).length > 0) return true;
+    }
+  }
+  return false;
 }
 
 /** Execute one step's side effect. Throws on transient IO errors (→ retry). */
@@ -2852,6 +3057,8 @@ async function runStep(
       return { kind: "ok", result: { goal: action.label, reached_via: action.reachedVia } };
     case "sleep":
       return sleepStep(scope, action);
+    case "follow_up_cadence":
+      return followUpCadenceStep(supabase, run, index, scope, action);
     case "wait_for_reply":
       return {
         kind: "pause_reply",

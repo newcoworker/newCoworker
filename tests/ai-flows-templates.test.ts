@@ -46,8 +46,10 @@ describe("metaLeadFollowUpTemplate", () => {
       "upsert_customer",
       "warm_call",
       "send_sms",
+      "follow_up_cadence",
       "notify_owner"
     ]);
+    expect(def.options?.stopOnResponse).toBe(true);
     expect(summarizeDefinition(def)).toContain("When a webhook event matches 1 condition(s)");
   });
 

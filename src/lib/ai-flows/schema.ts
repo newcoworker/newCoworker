@@ -33,6 +33,7 @@ import { warmCallProducedVars } from "../../../supabase/functions/_shared/ai_flo
 // (`<id>_updated` / `<id>_left`): the worker writes them, so the worker's
 // module names them and the authoring layer imports the names.
 import { forEachOutcomeVars } from "../../../supabase/functions/_shared/ai_flows/browse";
+import { cadenceProblems } from "../../../supabase/functions/_shared/follow_up_cadence";
 
 export const TRIGGER_CONDITION_TYPES = [
   "contains",
@@ -104,6 +105,9 @@ export const FLOW_STEP_TYPES = [
   // you, then connect {first}", and on "1" call the owner from the business
   // number, then the lead, and bridge the two. A timeout continues the flow.
   "warm_call",
+  // One step that re-parks itself through a saved schedule (texts and emails
+  // until the person replies, opts out, or the schedule ends).
+  "follow_up_cadence",
   "browse_action",
   "recall_url",
   "upsert_customer",
@@ -1475,6 +1479,19 @@ const nonBranchStepMembers = [
     timeoutMinutesTemplate: z.string().min(1).max(300).optional(),
     when: whenSchema.optional()
   }),
+  // One parked step that wakes for each touch on the business follow-up
+  // schedule. "stored" (the default) reads business_configs. "inline" carries
+  // the schedule on the step, for tests and generated flows.
+  z.object({
+    id: stepId,
+    type: z.literal("follow_up_cadence"),
+    source: z.enum(["stored", "inline"]).optional(),
+    phoneVar: varName.optional(),
+    emailVar: varName.optional(),
+    nameVar: varName.optional(),
+    cadence: z.unknown().optional(),
+    when: whenSchema.optional()
+  }),
   // Batch-flow outbound AI call: dial the phone in `toVar`, run the rendered
   // `personaTemplate` script on answer, then PARK the run (status
   // awaiting_call, same machinery as wait_for_reply) until the call ends. The
@@ -2551,6 +2568,22 @@ function templateStringsForStep(step: FlowStep): string[] {
     // step's output), so it gets the same scope checking as any other template.
     case "wait_for_reply":
       return [step.timeoutMinutesTemplate ?? ""];
+    case "follow_up_cadence": {
+      const cadence = step.cadence;
+      if (step.source !== "inline" || !cadence || typeof cadence !== "object") return [];
+      const row = cadence as {
+        openingEmail?: { subject?: string; body?: string } | null;
+        touches?: Array<{ smsBody?: string; emailSubject?: string; emailBody?: string }>;
+      };
+      const out: string[] = [];
+      if (row.openingEmail) {
+        out.push(row.openingEmail.subject ?? "", row.openingEmail.body ?? "");
+      }
+      for (const touch of row.touches ?? []) {
+        out.push(touch.smsBody ?? "", touch.emailSubject ?? "", touch.emailBody ?? "");
+      }
+      return out;
+    }
     // The mid-call brief is built from what earlier steps extracted.
     case "voice_brief":
       return [step.noteTemplate];
@@ -3109,6 +3142,37 @@ export function validateDefinitionSemantics(def: AiFlowDefinition): string[] {
         issues.push(
           `Step "${step.id}" needs an email, phone, or name to look up on the calendar.`
         );
+      }
+    }
+
+    if (step.type === "follow_up_cadence") {
+      if (!step.phoneVar && !step.emailVar) {
+        issues.push(
+          `Step "${step.id}" needs a phone variable or an email variable so it knows who to contact.`
+        );
+      }
+      for (const [field, varRef] of [
+        ["phoneVar", step.phoneVar],
+        ["emailVar", step.emailVar],
+        ["nameVar", step.nameVar]
+      ] as const) {
+        if (varRef && !vars.has(varRef) && !ENGINE_VARS.has(varRef)) {
+          issues.push(
+            `Step "${step.id}" ${field} references {{vars.${varRef}}} which no earlier step produces.`
+          );
+        }
+      }
+      if ((step.source ?? "stored") === "stored") {
+        if (step.cadence !== undefined) {
+          issues.push(
+            `Step "${step.id}" reads the schedule saved on the business; remove the copy pasted into the step.`
+          );
+        }
+      } else {
+        const problems = cadenceProblems(step.cadence);
+        for (const problem of problems) {
+          issues.push(`Step "${step.id}" schedule: ${problem}`);
+        }
       }
     }
 
