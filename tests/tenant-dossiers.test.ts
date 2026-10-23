@@ -116,7 +116,7 @@ describe("tenant dossiers", () => {
       "+15555550137", // Amy
       "+15555550130", // Truly
       "+15555550112", // KYP Ads
-      "+16023131823", // New Coworker HQ (also the homepage demo line)
+      "+16023131823", // New Coworker HQ voice line // pragma: allowlist secret
       "+15555550103", // Scar Fairy
       "+14159851909", // HomeLight live-transfer source
       "+18609926975", // Clever Concierge
