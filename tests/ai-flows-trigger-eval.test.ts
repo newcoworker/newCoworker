@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { OUTREACH_REPLY_MARKER } from "../supabase/functions/_shared/ai_flows/engine";
 import {
   EMAIL_WINDOW_TEXT_MAX,
   calendarEventText,
@@ -301,6 +302,34 @@ describe("emailTriggerScope", () => {
     expect(scope.windowText).toContain(EMAIL_THREAD_REPLY_MARKER);
     // AFTER the body, so a long message cannot clip the marker away.
     expect(String(scope.windowText).trimEnd().endsWith(EMAIL_THREAD_REPLY_MARKER)).toBe(true);
+  });
+
+  it("marks a human reply to outreach we sent, after the body", () => {
+    const scope = emailTriggerScope({
+      id: "m-out",
+      fromEmail: "prospect@example.com",
+      subject: "Re: a note",
+      bodyText: "Take me off your list",
+      outreachReply: true
+    });
+    expect(scope.thread_has_our_reply).toBe("yes");
+    expect(scope.windowText).not.toContain(EMAIL_THREAD_REPLY_MARKER);
+    expect(String(scope.windowText).trimEnd().endsWith(OUTREACH_REPLY_MARKER)).toBe(true);
+  });
+
+  it("keeps the thread marker and ends on the outreach marker when both apply", () => {
+    const scope = emailTriggerScope({
+      id: "m-both",
+      fromEmail: "prospect@example.com",
+      subject: "Re: a note",
+      bodyText: "Thanks",
+      threadId: "t-both",
+      weRepliedOnThread: true,
+      outreachReply: true
+    });
+    expect(scope.thread_has_our_reply).toBe("yes");
+    expect(scope.windowText).toContain(EMAIL_THREAD_REPLY_MARKER);
+    expect(String(scope.windowText).trimEnd().endsWith(OUTREACH_REPLY_MARKER)).toBe(true);
   });
 
   it("says nothing extra when we have never replied on the thread", () => {

@@ -24,6 +24,11 @@ vi.mock("@/lib/outreach/suppress", () => ({
   suppressProspect: (...a: unknown[]) => suppressProspectSpy(...(a as []))
 }));
 
+const classifyOptOutSpy = vi.fn(async () => false);
+vi.mock("@/lib/outreach/opt-out", () => ({
+  classifyOutreachOptOut: (...a: unknown[]) => classifyOptOutSpy(...(a as []))
+}));
+
 import { noteProspectReply } from "@/lib/outreach/reply";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
@@ -98,6 +103,8 @@ describe("noteProspectReply", () => {
       "asked to stop by reply"
     );
     expect(patchProspectSpy).not.toHaveBeenCalled();
+    // Keywords decide this one. The model is the backup, not a second vote.
+    expect(classifyOptOutSpy).not.toHaveBeenCalled();
   });
 
   it("ignores mail from anyone who is not a prospect we contacted", async () => {
@@ -156,6 +163,40 @@ describe("noteProspectReply", () => {
     findProspectByEmailSpy.mockRejectedValue("ledger vanished");
     expect(await noteProspectReply(BIZ, ["info@acmehvac.com"], "hi", {} as never)).toBe(
       "not_a_prospect"
+    );
+  });
+
+  it("asks the model when the keywords miss, and suppresses a yes", async () => {
+    classifyOptOutSpy.mockResolvedValueOnce(true);
+    findProspectByEmailSpy.mockResolvedValue({ id: PROSPECT, status: "sent" });
+    expect(
+      await noteProspectReply(BIZ, ["info@acmehvac.com"], "Please lose my address", {} as never)
+    ).toBe("unsubscribed");
+    expect(classifyOptOutSpy).toHaveBeenCalledWith(BIZ, "Please lose my address");
+    expect(suppressProspectSpy).toHaveBeenCalled();
+    expect(patchProspectSpy).not.toHaveBeenCalled();
+  });
+
+  it("records a lukewarm reply when the model says it is not an opt-out", async () => {
+    findProspectByEmailSpy.mockResolvedValue({ id: PROSPECT, status: "sent" });
+    expect(
+      await noteProspectReply(BIZ, ["info@acmehvac.com"], "Not interested in the demo", {} as never)
+    ).toBe("replied");
+    expect(classifyOptOutSpy).toHaveBeenCalled();
+    expect(suppressProspectSpy).not.toHaveBeenCalled();
+  });
+
+  it("does not call the model for a row that is no longer waiting on a reply", async () => {
+    findProspectByEmailSpy.mockResolvedValue({ id: PROSPECT, status: "replied" });
+    expect(await noteProspectReply(BIZ, ["info@acmehvac.com"], "hi", {} as never)).toBe("already");
+    expect(classifyOptOutSpy).not.toHaveBeenCalled();
+  });
+
+  it("still records the reply when the model check throws", async () => {
+    classifyOptOutSpy.mockRejectedValueOnce(new Error("gemini down"));
+    findProspectByEmailSpy.mockResolvedValue({ id: PROSPECT, status: "sent" });
+    expect(await noteProspectReply(BIZ, ["info@acmehvac.com"], "Sounds good", {} as never)).toBe(
+      "replied"
     );
   });
 

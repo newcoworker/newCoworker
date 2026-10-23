@@ -11,6 +11,7 @@
 import { workspaceProxyForBusiness } from "@/lib/workspace/proxy";
 import { gmailBodyText, gmailHeader, parseFromAddress } from "@/lib/ai-flows/email-poll";
 import { htmlToText } from "@/lib/ai-flows/trigger-eval";
+import { internetHeader } from "@/lib/outreach/inbound-reply";
 
 export type MailboxLink = { connectionId: string; providerConfigKey: string };
 
@@ -25,6 +26,10 @@ export type InboxMessage = {
   bodyText: string;
   /** RFC Message-Id header, for In-Reply-To on the answer. */
   messageRef: string | null;
+  /** RFC In-Reply-To, when the provider returned one. */
+  inReplyTo?: string;
+  /** RFC References, when the provider returned one. */
+  references?: string;
   receivedAt?: string;
 };
 
@@ -135,6 +140,12 @@ async function fetchGmail(
       subject: gmailHeader(headers, "Subject"),
       bodyText: gmailBodyText(msg.payload),
       messageRef: gmailHeader(headers, "Message-Id") || null,
+      ...(gmailHeader(headers, "In-Reply-To").trim()
+        ? { inReplyTo: gmailHeader(headers, "In-Reply-To").trim() }
+        : {}),
+      ...(gmailHeader(headers, "References").trim()
+        ? { references: gmailHeader(headers, "References").trim() }
+        : {}),
       receivedAt:
         msg.internalDate && Number.isFinite(internalMs)
           ? new Date(internalMs).toISOString()
@@ -155,7 +166,7 @@ async function fetchGraph(
     `$filter=${encodeURIComponent(`receivedDateTime ge ${sinceIso}`)}` +
     `&$orderby=${encodeURIComponent("receivedDateTime desc")}` +
     `&$top=${limit}` +
-    "&$select=id,conversationId,internetMessageId,subject,from,body,receivedDateTime";
+    "&$select=id,conversationId,internetMessageId,internetMessageHeaders,subject,from,body,receivedDateTime";
   // mailFolders/inbox only: /me/messages spans Sent, and answering our own
   // sent mail is exactly the loop this surface must never enter.
   const res = await workspaceProxyForBusiness(businessId, link, {
@@ -170,6 +181,7 @@ async function fetchGraph(
           id?: string;
           conversationId?: string;
           internetMessageId?: string;
+          internetMessageHeaders?: Array<{ name?: string; value?: string }>;
           subject?: string;
           from?: { emailAddress?: { address?: string } };
           body?: { contentType?: string; content?: string };
@@ -180,6 +192,8 @@ async function fetchGraph(
   const out: InboxMessage[] = [];
   for (const r of rows) {
     if (typeof r.id !== "string") continue;
+    const inReplyTo = internetHeader(r.internetMessageHeaders, "In-Reply-To");
+    const references = internetHeader(r.internetMessageHeaders, "References");
     out.push({
       id: r.id,
       threadId: typeof r.conversationId === "string" ? r.conversationId : "",
@@ -190,6 +204,8 @@ async function fetchGraph(
           ? htmlToText(r.body?.content ?? "")
           : (r.body?.content ?? ""),
       messageRef: r.internetMessageId ?? null,
+      ...(inReplyTo ? { inReplyTo } : {}),
+      ...(references ? { references } : {}),
       receivedAt: r.receivedDateTime
     });
   }

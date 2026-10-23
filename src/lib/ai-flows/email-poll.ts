@@ -46,6 +46,8 @@ import {
 import { recordFailure, recordSystemLog } from "@/lib/db/system-logs";
 import { providerFailureDetail } from "@/lib/workspace/failure-detail";
 import { recordInboundTriggerEmail } from "@/lib/db/email-log";
+import { findOutreachReply, internetHeader, type OutreachReplyMatch } from "@/lib/outreach/inbound-reply";
+import { noteProspectReply } from "@/lib/outreach/reply";
 import type { TriggerCondition } from "@/lib/ai-flows/schema";
 import {
   resolveFromMatchesRefValues,
@@ -262,6 +264,12 @@ async function fetchGmailMessages(
       // the person doing the favor and never the lead.
       ...(gmailHeader(headers, "To").trim() ? { toRecipients: gmailHeader(headers, "To") } : {}),
       ...(gmailHeader(headers, "Cc").trim() ? { ccRecipients: gmailHeader(headers, "Cc") } : {}),
+      ...(gmailHeader(headers, "In-Reply-To").trim()
+        ? { inReplyTo: gmailHeader(headers, "In-Reply-To").trim() }
+        : {}),
+      ...(gmailHeader(headers, "References").trim()
+        ? { references: gmailHeader(headers, "References").trim() }
+        : {}),
       receivedAt:
         msg.internalDate && Number.isFinite(internalMs)
           ? new Date(internalMs).toISOString()
@@ -307,6 +315,9 @@ export async function markGmailMessageHandled(
 
 type GraphMessage = {
   id?: string;
+  conversationId?: string;
+  internetMessageId?: string;
+  internetMessageHeaders?: Array<{ name?: string; value?: string }>;
   subject?: string;
   from?: { emailAddress?: { address?: string } };
   body?: { contentType?: string; content?: string };
@@ -324,7 +335,7 @@ async function fetchMicrosoftMessages(
     `$filter=${encodeURIComponent(`receivedDateTime ge ${sinceIso}`)}` +
     `&$orderby=${encodeURIComponent("receivedDateTime desc")}` +
     `&$top=${EMAIL_POLL_PAGE_SIZE}` +
-    `&$select=id,subject,from,body,receivedDateTime`;
+    `&$select=id,conversationId,internetMessageId,internetMessageHeaders,subject,from,body,receivedDateTime`;
   // mailFolders/inbox only, /me/messages spans Sent/Drafts too, and a flow
   // must never trigger on mail the owner sent.
   let endpoint = `/v1.0/me/mailFolders/inbox/messages?${params}`;
@@ -363,16 +374,26 @@ async function fetchMicrosoftMessages(
     rows.length = EMAIL_POLL_MAX_MESSAGES;
     overflowed = true;
   }
-  const messages = rows.map((r) => ({
-      id: r.id,
-      fromEmail: r.from?.emailAddress?.address ?? "",
-      subject: r.subject ?? "",
-      bodyText:
-        r.body?.contentType?.toLowerCase() === "html"
-          ? htmlToText(r.body?.content ?? "")
-          : (r.body?.content ?? ""),
-      receivedAt: r.receivedDateTime
-    }));
+  const messages = rows.map((r) => {
+      const inReplyTo = internetHeader(r.internetMessageHeaders, "In-Reply-To");
+      const references = internetHeader(r.internetMessageHeaders, "References");
+      const threadId = r.conversationId?.trim() ?? "";
+      const messageRef = r.internetMessageId?.trim() ?? "";
+      return {
+        id: r.id,
+        fromEmail: r.from?.emailAddress?.address ?? "",
+        subject: r.subject ?? "",
+        bodyText:
+          r.body?.contentType?.toLowerCase() === "html"
+            ? htmlToText(r.body?.content ?? "")
+            : (r.body?.content ?? ""),
+        ...(threadId ? { threadId } : {}),
+        ...(messageRef ? { messageRef } : {}),
+        ...(inReplyTo ? { inReplyTo } : {}),
+        ...(references ? { references } : {}),
+        receivedAt: r.receivedDateTime
+      };
+    });
   return { messages, overflowed };
 }
 
@@ -509,8 +530,16 @@ export async function threadsWeHaveRepliedOn(
 /** Page size for the flow listing, paged so no flow is silently skipped. */
 export const EMAIL_POLL_FLOW_PAGE = 100;
 
+export type EmailPollDeps = {
+  findOutreachReply?: typeof findOutreachReply;
+  noteProspectReply?: typeof noteProspectReply;
+};
+
 /** Poll every watched mailbox once and enqueue runs for matching messages. */
-export async function pollEmailTriggers(client?: SupabaseClient): Promise<EmailPollResult> {
+export async function pollEmailTriggers(
+  client?: SupabaseClient,
+  deps?: EmailPollDeps
+): Promise<EmailPollResult> {
   const db = client ?? (await createSupabaseServiceClient());
   const flowRows: Array<{ id: string; business_id: string; definition: unknown }> = [];
   for (let offset = 0; ; offset += EMAIL_POLL_FLOW_PAGE) {
@@ -700,9 +729,41 @@ export async function pollEmailTriggers(client?: SupabaseClient): Promise<EmailP
         inbound.map((m) => m.threadId).filter((t): t is string => Boolean(t)),
         db
       );
+      const findReply = deps?.findOutreachReply ?? findOutreachReply;
+      const noteReply = deps?.noteProspectReply ?? noteProspectReply;
       for (const msg of inbound) {
+        let outreachReply = false;
+        try {
+          const match: OutreachReplyMatch | null = await findReply(
+            businessId,
+            {
+              threadId: msg.threadId ?? null,
+              inReplyTo: msg.inReplyTo ?? null,
+              references: msg.references ?? null,
+              fromEmail: msg.fromEmail
+            },
+            db
+          );
+          if (match?.matched) {
+            outreachReply = true;
+            await noteReply(
+              businessId,
+              [msg.fromEmail, ...match.correspondentEmails],
+              msg.bodyText,
+              db
+            );
+          }
+        } catch (e) {
+          console.error("outreach reply record", e instanceof Error ? e.message : String(e));
+        }
         const scope = emailTriggerScope(
-          { ...msg, weRepliedOnThread: Boolean(msg.threadId && repliedThreads.has(msg.threadId)) },
+          {
+            ...msg,
+            weRepliedOnThread: Boolean(
+              (msg.threadId && repliedThreads.has(msg.threadId)) || outreachReply
+            ),
+            outreachReply
+          },
           // accountEmail so the connected mailbox drops out of others_*: the
           // prospect is whoever is left after us and the sender.
           { connectionId, ...(accountEmail ? { selfEmail: accountEmail } : {}) }

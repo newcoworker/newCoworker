@@ -119,7 +119,8 @@ describe("looksLikeOptOut", () => {
       "REMOVE ME from your list",
       "take me off this list",
       "Do not contact me again",
-      "opt-out"
+      "opt-out",
+      "Not interested, remove"
     ]) {
       expect(looksLikeOptOut(reply)).toBe(true);
     }
@@ -132,6 +133,7 @@ describe("looksLikeOptOut", () => {
     expect(looksLikeOptOut("Not interested in the booking part, but tell me about texting")).toBe(
       false
     );
+    expect(looksLikeOptOut("Not interested")).toBe(false);
     expect(looksLikeOptOut("No thanks, we just hired someone")).toBe(false);
     expect(looksLikeOptOut("Sure, how much does it cost?")).toBe(false);
     expect(looksLikeOptOut("")).toBe(false);

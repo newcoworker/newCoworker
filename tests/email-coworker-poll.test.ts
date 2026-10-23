@@ -142,6 +142,14 @@ describe("pollEmailCoworker", () => {
     expect(mockRecordTurn).toHaveBeenCalledWith("row-1", {}, 0, expect.anything());
   });
 
+  it("hands the thread off and does not answer when the prospect opted out", async () => {
+    mockNoteReply.mockResolvedValueOnce("unsubscribed");
+    const out = await pollEmailCoworker(businessDb());
+    expect(mockTurn).not.toHaveBeenCalled();
+    expect(mockHandoff).toHaveBeenCalledWith("row-1", expect.anything());
+    expect(out).toMatchObject({ replied: 0, handedOff: 1 });
+  });
+
   it("tells the outreach ledger about the reply, so no follow-up talks over it", async () => {
     // A cold-outreach prospect answering has to be recorded before the next
     // Prospecting sweep, which otherwise chases them purely on silence.

@@ -7,10 +7,11 @@
  * over them, and it contradicts the whole promise that replies are handled in
  * the thread.
  *
- * So this is the one place a reply is recorded, called from the email coworker's
- * mailbox poll as each inbound message on an owned thread is claimed. It is
- * cheap (one indexed lookup by address) and a no-op for the overwhelming
- * majority of mail, which is not from a prospect at all.
+ * So this is the one place a reply is recorded. The email coworker calls it
+ * for owned threads, the AiFlow inbox poll calls it when a message answers
+ * outreach we sent, and the outreach sweep scans the sending mailbox for the
+ * same signal. It is cheap (one indexed lookup by address) and a no-op for
+ * the overwhelming majority of mail, which is not from a prospect at all.
  *
  * An opt-out request is recognized here too, and suppressed rather than merely
  * marked replied: somebody who says "take me off your list" must not go on to
@@ -21,11 +22,20 @@ import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { logger } from "@/lib/logger";
 import { looksLikeOptOut } from "./compliance";
 import { findProspectByEmail, patchProspect } from "./db";
+import { classifyOutreachOptOut } from "./opt-out";
 import { suppressProspect } from "./suppress";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
 export type ProspectReplyOutcome = "not_a_prospect" | "replied" | "unsubscribed" | "already";
+
+export type ProspectReplyDeps = {
+  /**
+   * Backup classifier for an opt-out the keyword list missed. Defaults to
+   * the Gemini check, which returns false when no key is configured.
+   */
+  classifyOptOut?: (businessId: string, replyText: string) => Promise<boolean>;
+};
 
 /**
  * Record an inbound email against the outreach ledger, if it is from a prospect
@@ -46,7 +56,8 @@ export async function noteProspectReply(
    */
   candidateEmails: Array<string | null | undefined>,
   bodyText: string,
-  client?: SupabaseClient
+  client?: SupabaseClient,
+  deps?: ProspectReplyDeps
 ): Promise<ProspectReplyOutcome> {
   try {
     const db = client ?? (await createSupabaseServiceClient());
@@ -83,8 +94,22 @@ export async function noteProspectReply(
     }
 
     // Only a contacted prospect can newly REPLY. Anything else (a draft, a
-    // skip, a row that already answered) is left exactly as it is.
+    // skip, a row that already answered) is left exactly as it is. The model
+    // check stays behind this gate so a re-read does not bill Gemini.
     if (prospect.status !== "sent") return "already";
+
+    const classify = deps?.classifyOptOut ?? classifyOutreachOptOut;
+    let modelOptOut = false;
+    try {
+      modelOptOut = await classify(businessId, bodyText);
+    } catch {
+      modelOptOut = false;
+    }
+    if (modelOptOut) {
+      await suppressProspect(businessId, prospect.id, db, "asked to stop by reply");
+      return "unsubscribed";
+    }
+
     await patchProspect(
       businessId,
       prospect.id,

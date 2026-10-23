@@ -176,6 +176,7 @@ function baseDeps(over: Record<string, unknown> = {}) {
     // (outreach-engagement.test.ts); the tests that care about the
     // SUPPRESSION it drives override this.
     findEngagedImpl: vi.fn(async () => ({ engaged: new Set<string>(), readFailed: false })),
+    listInboxRepliesImpl: vi.fn(async () => {}),
     ...over
   } as never;
 }
@@ -206,6 +207,7 @@ function stubLedger(over: Record<string, unknown> = {}) {
     findProspectByDomain: vi.fn(async () => null),
     findProspectByEmail: vi.fn(async () => null),
     tryTransitionProspect: vi.fn(async () => "moved" as const),
+    unsubscribedProspectBlocks: vi.fn(async () => ({ blocked: false, detail: null })),
     ...over
   };
   for (const [name, impl] of Object.entries(defaults)) {
@@ -426,6 +428,26 @@ describe("phase 1: discovery", () => {
       }
     ]);
     await processOutreachSweep(baseDeps({ searchPlacesImpl }));
+    expect(ledger.insertProspects).toHaveBeenCalledWith([], expect.anything());
+  });
+
+  it("does not file a domain whose phone is already unsubscribed", async () => {
+    const ledger = stubLedger({
+      unsubscribedProspectBlocks: vi.fn(async () => ({
+        blocked: true,
+        detail: "this phone is already unsubscribed"
+      }))
+    });
+    const searchPlacesImpl = vi.fn(async () => [
+      {
+        displayName: "Acme HVAC",
+        websiteUri: "https://acmehvac.com",
+        nationalPhoneNumber: "(602) 555-0100",
+        businessStatus: "OPERATIONAL"
+      }
+    ]);
+    const result = await processOutreachSweep(baseDeps({ searchPlacesImpl }));
+    expect(result.discovered).toBe(0);
     expect(ledger.insertProspects).toHaveBeenCalledWith([], expect.anything());
   });
 
@@ -768,6 +790,27 @@ describe("phase 2: drafting", () => {
     }
   });
 
+  it("retires a probe whose email or phone is already unsubscribed", async () => {
+    const ledger = draftLedger({
+      unsubscribedProspectBlocks: vi.fn(async () => ({
+        blocked: true,
+        detail: "this email is already unsubscribed"
+      }))
+    });
+    const result = await processOutreachSweep(baseDeps());
+    expect(result.skipped).toBe(1);
+    expect(result.drafted).toBe(0);
+    expect(ledger.patchProspect).toHaveBeenCalledWith(
+      BIZ,
+      prospect().id,
+      expect.objectContaining({
+        status: "skipped",
+        status_detail: "this email is already unsubscribed"
+      }),
+      expect.anything()
+    );
+  });
+
   it("retires a prospect whose address another prospect already owns", async () => {
     // The partial unique index refuses the claim: a duplicate to retire, not
     // an error to crash on.
@@ -833,6 +876,31 @@ describe("phase 3: sending", () => {
     });
   }
 
+  it("does not send when the address or phone is already unsubscribed on another row", async () => {
+    const ledger = sendLedger({
+      unsubscribedProspectBlocks: vi.fn(async () => ({
+        blocked: true,
+        detail: "this email is already unsubscribed"
+      }))
+    });
+    const deps = baseDeps();
+    const result = await processOutreachSweep(deps);
+    expect(result.sent).toBe(0);
+    expect(
+      (deps as unknown as { sendEmailImpl: ReturnType<typeof vi.fn> }).sendEmailImpl
+    ).not.toHaveBeenCalled();
+    expect(ledger.patchProspect).toHaveBeenCalledWith(
+      BIZ,
+      prospect().id,
+      expect.objectContaining({
+        status: "skipped",
+        status_detail: "this email is already unsubscribed",
+        sent_at: null
+      }),
+      expect.anything()
+    );
+  });
+
   it("claims the prospect BEFORE the mail leaves, then hands off to the tenant's flow", async () => {
     const ledger = sendLedger();
     const deps = baseDeps();
@@ -851,8 +919,19 @@ describe("phase 3: sending", () => {
       subject: prospect().pitch_subject,
       bodyText: prospect().pitch_body,
       // No alias configured: an explicit null, so the mailbox default applies.
-      sendAs: null
+      sendAs: null,
+      outboundMessageId: expect.stringMatching(/^<outreach\.[^@>]+@[^>]+>$/)
     });
+    expect(
+      (deps as unknown as { recordEmailLogImpl: ReturnType<typeof vi.fn> }).recordEmailLogImpl
+    ).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        threadId: "thread-1",
+        messageRef: expect.stringMatching(/^<outreach\.[^@>]+@[^>]+>$/),
+        providerMessageId: "msg-1"
+      })
+    );
     const flow = (deps as unknown as { processFlowEventImpl: ReturnType<typeof vi.fn> })
       .processFlowEventImpl;
     expect(flow).toHaveBeenCalledWith(
@@ -965,6 +1044,39 @@ describe("phase 3: sending", () => {
       expect.anything(),
       expect.anything()
     );
+  });
+
+  it("scans the sending mailbox for replies even in manual mode", async () => {
+    sendLedger({
+      listActiveOutreachSettings: vi.fn(async () => [settings({ mode: "manual" })])
+    });
+    const listInboxRepliesImpl = vi.fn(async () => {});
+    await processOutreachSweep(baseDeps({ listInboxRepliesImpl }));
+    expect(listInboxRepliesImpl).toHaveBeenCalled();
+  });
+
+  it("keeps drafting when the reply scan fails", async () => {
+    const ledger = sendLedger();
+    const result = await processOutreachSweep(
+      baseDeps({
+        listInboxRepliesImpl: vi.fn(async () => {
+          throw new Error("gmail down");
+        })
+      })
+    );
+    expect(result.sent).toBe(1);
+    expect(result.errors).toEqual([]);
+    expect(ledger.transitionProspect).toHaveBeenCalled();
+
+    const again = await processOutreachSweep(
+      baseDeps({
+        listInboxRepliesImpl: vi.fn(async () => {
+          throw "gmail down";
+        })
+      })
+    );
+    expect(again.sent).toBe(1);
+    expect(again.errors).toEqual([]);
   });
 
   it("never sends in manual mode: the drafts wait for the owner", async () => {
@@ -1436,6 +1548,31 @@ describe("phase 4: the follow-up sequence", () => {
       ...over
     });
   }
+
+  it("does not send a follow-up to a phone that is already unsubscribed", async () => {
+    const ledger = nudgeLedger({
+      unsubscribedProspectBlocks: vi.fn(async () => ({
+        blocked: true,
+        detail: "this phone is already unsubscribed"
+      }))
+    });
+    const deps = baseDeps();
+    const result = await processOutreachSweep(deps);
+    expect(result.nudged).toBe(0);
+    expect(
+      (deps as unknown as { sendEmailImpl: ReturnType<typeof vi.fn> }).sendEmailImpl
+    ).not.toHaveBeenCalled();
+    expect(ledger.patchProspect).toHaveBeenCalledWith(
+      BIZ,
+      prospect().id,
+      expect.objectContaining({
+        status: "skipped",
+        status_detail: "this phone is already unsubscribed",
+        followup_1_at: null
+      }),
+      expect.anything()
+    );
+  });
 
   it("sends the day-3 bump with a unique subject, no booking link, and the footer intact", async () => {
     const ledger = nudgeLedger();
@@ -2113,7 +2250,7 @@ describe("upsertProspectDraft (a connector handed us a written pitch)", () => {
 
   it("keeps an unparseable phone as given so extract can still try", async () => {
     // storedProspectPhone falls back to the trimmed raw when coerceDialableE164
-    // returns null — that branch must stay covered at the 100% gate.
+    // returns null. That branch must stay covered at the 100% gate.
     const ledger = createLedger();
     await upsertProspectDraft(
       BIZ,
@@ -2360,6 +2497,23 @@ describe("upsertProspectDraft (a connector handed us a written pitch)", () => {
       const ledger = collided({ findProspectByEmail: vi.fn(async () => byEmail) });
       expect((await upsertProspectDraft(BIZ, input, baseDeps())).ok).toBe(true);
       expect((ledger.tryTransitionProspect as ReturnType<typeof vi.fn>).mock.calls[0][1]).toBe(existingId);
+    });
+
+    it("refuses a new draft when that email or phone is already unsubscribed", async () => {
+      const ledger = createLedger({
+        unsubscribedProspectBlocks: vi.fn(async () => ({
+          blocked: true,
+          detail: "this phone is already unsubscribed"
+        }))
+      });
+      expect(
+        await upsertProspectDraft(BIZ, { ...input, phone: "(602) 555-0100" }, baseDeps())
+      ).toEqual({
+        ok: false,
+        reason: "duplicate",
+        detail: "this phone is already unsubscribed"
+      });
+      expect(ledger.insertDraftedProspect).not.toHaveBeenCalled();
     });
 
     it("never writes over a prospect that is past the draft stage, and names the status", async () => {
@@ -2730,8 +2884,31 @@ describe("recordOutreachEmailLog", () => {
         provider_message_id: "msg-1"
       })
     );
+    expect(insert.mock.calls[0][0]).not.toHaveProperty("thread_id");
+    expect(insert.mock.calls[0][0]).not.toHaveProperty("message_ref");
     // Only a preview is logged, matching the flow worker's own email_log write.
     expect(insert.mock.calls[0][0].body_preview).toHaveLength(500);
+  });
+
+  it("stores the provider thread and the RFC message id when the send has them", async () => {
+    const insert = vi.fn(async () => ({ error: null }));
+    const client = { from: vi.fn(() => ({ insert })) } as never;
+    await recordOutreachEmailLog(client, {
+      businessId: BIZ,
+      to: "info@acmehvac.com",
+      from: "Brian",
+      subject: "s",
+      body: "hello",
+      providerMessageId: "msg-1",
+      threadId: " thread-9 ",
+      messageRef: " <outreach.abc@example.com> "
+    });
+    expect(insert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        thread_id: "thread-9",
+        message_ref: "<outreach.abc@example.com>"
+      })
+    );
   });
 
   it("never throws when the log write fails: the mail has already gone", async () => {

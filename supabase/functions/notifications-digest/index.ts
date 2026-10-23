@@ -54,6 +54,7 @@ import {
   hasDigestActivity,
   hiddenDigestFlowIds,
   isRenderableSmsSender,
+  outreachOptOutsFromRows,
   ownerDirectedSmsSourceNotIn,
   smsCounterpartFromPayload,
   windowLabel,
@@ -354,6 +355,28 @@ async function fetchActivity(
     };
   });
 
+  // Optional by design: a failed ledger read must not fail the whole digest.
+  // The opt-out is already on the row; the summary is just how the owner hears.
+  let outreachOptOuts: DigestActivity["outreachOptOuts"] = [];
+  try {
+    const optRes = await supa
+      .from("outreach_prospects")
+      .select("email, business_name, updated_at, status_detail")
+      .eq("business_id", businessId)
+      .eq("status", "unsubscribed")
+      .gte("updated_at", sinceIso)
+      .order("updated_at", { ascending: false })
+      .limit(25);
+    if (optRes.error) throw new Error(optRes.error.message);
+    outreachOptOuts = outreachOptOutsFromRows(optRes.data);
+  } catch (err) {
+    console.error(
+      "outreach opt-out digest",
+      err instanceof Error ? err.message : String(err)
+    );
+    outreachOptOuts = [];
+  }
+
   const activity: DigestActivity = {
     chatTurns: chatRes.count ?? 0,
     smsInbound,
@@ -364,7 +387,8 @@ async function fetchActivity(
     aiFlowRuns,
     newCustomers: (custRes.data ?? []) as DigestCustomerRow[],
     urgentAlerts: logRes.count ?? 0,
-    notificationsDelivered: notifRes.count ?? 0
+    notificationsDelivered: notifRes.count ?? 0,
+    outreachOptOuts
   };
 
   return { activity, error: firstError };

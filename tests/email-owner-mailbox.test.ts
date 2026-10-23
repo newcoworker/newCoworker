@@ -66,6 +66,31 @@ describe("sendFromOwnerMailbox", () => {
     const decoded = Buffer.from(raw.replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8");
     expect(decoded).toContain("To: lead@example.com");
     expect(decoded).toContain("Subject: Hello");
+    // Outreach is the only caller that stamps a Message-ID. A normal send
+    // must stay free of one, or every mailbox send would change shape.
+    expect(decoded).not.toContain("Message-ID:");
+  });
+
+  it("stamps the outreach RFC Message-ID on the Gmail MIME when asked", async () => {
+    vi.mocked(resolveEmailConnection).mockResolvedValue({
+      provider: "google",
+      providerConfigKey: "google-mail",
+      connectionId: "cx-1"
+    });
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({
+      data: { id: "gmail-1", threadId: "thread-1" }
+    } as never);
+
+    await sendFromOwnerMailbox(BIZ, {
+      ...ARGS,
+      outboundMessageId: "<outreach.abc@mail.example>"
+    });
+    const call = vi.mocked(workspaceProxyForBusiness).mock.calls[0];
+    const raw = (call[2] as { data: { raw: string } }).data.raw;
+    const decoded = Buffer.from(raw.replace(/-/g, "+").replace(/_/g, "/"), "base64").toString(
+      "utf8"
+    );
+    expect(decoded).toContain("Message-ID: <outreach.abc@mail.example>");
   });
 
   it("adds Cc and Bcc header lines to the Gmail MIME when present", async () => {
