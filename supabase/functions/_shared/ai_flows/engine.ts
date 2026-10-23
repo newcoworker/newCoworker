@@ -1486,8 +1486,13 @@ function scanJsonObjects(raw: string): Record<string, unknown>[] {
         }
       }
     }
-    // Unclosed `{`: nothing later can be a separate object.
-    if (end === -1) break;
+    // Unclosed `{`: a later `{` can still start a complete object. Depth
+    // counting began at this stray brace, so that later object never brings
+    // depth back to zero.
+    if (end === -1) {
+      searchFrom = start + 1;
+      continue;
+    }
     const slice = raw.slice(start, end + 1);
     try {
       // A balanced `{...}` slice parses to a plain object or throws.

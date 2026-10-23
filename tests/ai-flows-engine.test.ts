@@ -1109,6 +1109,14 @@ describe("parseExtractionJson", () => {
     ).toEqual({ seller_phone: "x" });
   });
 
+  it("keeps scanning after an unclosed leading brace", () => {
+    // `{ thinking... {"seller_phone":"9"}` never closes the first brace, so
+    // depth stays above zero and the real object used to be skipped.
+    expect(
+      parseExtractionJson('{ thinking... {"seller_phone":"9"}', [{ name: "seller_phone" }])
+    ).toEqual({ seller_phone: "9" });
+  });
+
   it("prefers a later object that actually fills a declared field", () => {
     expect(
       parseExtractionJson('{"scratch":true} {"seller_phone":"9"}', [{ name: "seller_phone" }])
