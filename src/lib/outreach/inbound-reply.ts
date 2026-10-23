@@ -197,8 +197,9 @@ function prospectWasEmailed(row: LookupRow): boolean {
 /**
  * Outlook send does not return a conversation id and cannot stamp a
  * Message-ID we choose, so In-Reply-To will not name anything we stored.
- * The sender address is the remaining proof: this inbox belongs to the
- * mailbox that sent the pitch, and this person is a prospect we mailed.
+ * The sender is the remaining proof, and only on a message that is itself
+ * a reply. A newsletter from the same address has no In-Reply-To, and
+ * matching it would treat the footer word "unsubscribe" as an opt-out.
  * Null on a read failure, false when the address is not one we emailed.
  */
 async function lookupEmailedProspect(
@@ -246,6 +247,10 @@ export async function findOutreachReply(
   const threadId = msg.threadId?.trim() ?? "";
   const fromEmail = msg.fromEmail?.trim().toLowerCase() ?? "";
   const sender = fromEmail.includes("@") ? fromEmail : "";
+  // A reply header is required for the sender fallback. Without it, mail
+  // from a prospect we already emailed (a newsletter, a receipt) is not a
+  // reply to the pitch, and its footer must not unsubscribe them.
+  const replyHeader = Boolean((msg.inReplyTo ?? "").trim() || (msg.references ?? "").trim());
   const referenced = [
     ...referencedMessageIds(msg.inReplyTo),
     ...referencedMessageIds(msg.references)
@@ -260,7 +265,7 @@ export async function findOutreachReply(
       variants.push(variant);
     }
   }
-  if (!threadId && variants.length === 0 && !sender) {
+  if (!threadId && variants.length === 0 && !(sender && replyHeader)) {
     return { matched: false, correspondentEmails: [] };
   }
 
@@ -325,7 +330,7 @@ export async function findOutreachReply(
     if (absorb(bySent, emails)) matched = true;
   }
 
-  if (!matched && sender) {
+  if (!matched && sender && replyHeader) {
     const emailed = await lookupEmailedProspect(db, businessId, sender);
     if (emailed === null) return null;
     if (emailed) {

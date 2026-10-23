@@ -103,49 +103,100 @@ describe("findOutreachReply", () => {
     expect(calls()).toBe(0);
   });
 
-  it("matches the sender when that address is a prospect we already emailed", async () => {
+  it("matches the sender only when the message is a reply to mail we already sent", async () => {
+    const bare = scriptedDb([]);
+    expect(await findOutreachReply(BIZ, { fromEmail: "lead@acme.com" }, bare.db)).toEqual({
+      matched: false,
+      correspondentEmails: []
+    });
+    expect(
+      await findOutreachReply(BIZ, { fromEmail: "lead@acme.com", inReplyTo: "  " }, bare.db)
+    ).toEqual({ matched: false, correspondentEmails: [] });
+    expect(bare.calls()).toBe(0);
+
     const sent = scriptedDb([{ data: [{ status: "sent", sent_at: "2026-10-01T00:00:00.000Z" }] }]);
-    expect(await findOutreachReply(BIZ, { fromEmail: "Owner@Acme.com" }, sent.db)).toEqual({
+    expect(
+      await findOutreachReply(BIZ, { fromEmail: "Owner@Acme.com", inReplyTo: "reply" }, sent.db)
+    ).toEqual({
       matched: true,
       correspondentEmails: ["owner@acme.com"]
     });
     expect(sent.calls()).toBe(1);
 
+    const byReferences = scriptedDb([{ data: [{ status: "replied" }] }]);
+    expect(
+      await findOutreachReply(BIZ, { fromEmail: "lead@acme.com", references: "reply" }, byReferences.db)
+    ).toEqual({
+      matched: true,
+      correspondentEmails: ["lead@acme.com"]
+    });
+
+    const afterMiss = scriptedDb([
+      { data: [] },
+      { data: [] },
+      { data: [] },
+      { data: [{ status: "sent", sent_at: "2026-10-01T00:00:00.000Z" }] }
+    ]);
+    expect(
+      await findOutreachReply(
+        BIZ,
+        { fromEmail: "lead@acme.com", inReplyTo: "<other@host>" },
+        afterMiss.db
+      )
+    ).toEqual({
+      matched: true,
+      correspondentEmails: ["lead@acme.com"]
+    });
+
     const booked = scriptedDb([{ data: [{ status: "failed", sent_at: "2026-10-01T00:00:00.000Z" }] }]);
-    expect(await findOutreachReply(BIZ, { fromEmail: "lead@acme.com" }, booked.db)).toEqual({
+    expect(
+      await findOutreachReply(BIZ, { fromEmail: "lead@acme.com", inReplyTo: "reply" }, booked.db)
+    ).toEqual({
       matched: true,
       correspondentEmails: ["lead@acme.com"]
     });
 
     const drafted = scriptedDb([{ data: [{ status: "drafted", sent_at: null }] }]);
-    expect(await findOutreachReply(BIZ, { fromEmail: "lead@acme.com" }, drafted.db)).toEqual({
+    expect(
+      await findOutreachReply(BIZ, { fromEmail: "lead@acme.com", inReplyTo: "reply" }, drafted.db)
+    ).toEqual({
       matched: false,
       correspondentEmails: []
     });
 
     const blankStamp = scriptedDb([{ data: [{ status: "skipped", sent_at: "  " }] }]);
-    expect(await findOutreachReply(BIZ, { fromEmail: "lead@acme.com" }, blankStamp.db)).toEqual({
+    expect(
+      await findOutreachReply(BIZ, { fromEmail: "lead@acme.com", inReplyTo: "reply" }, blankStamp.db)
+    ).toEqual({
       matched: false,
       correspondentEmails: []
     });
 
     const oddStatus = scriptedDb([{ data: [{ status: 1, sent_at: "2026-10-01" }] }]);
-    expect(await findOutreachReply(BIZ, { fromEmail: "lead@acme.com" }, oddStatus.db)).toEqual({
+    expect(
+      await findOutreachReply(BIZ, { fromEmail: "lead@acme.com", inReplyTo: "reply" }, oddStatus.db)
+    ).toEqual({
       matched: true,
       correspondentEmails: ["lead@acme.com"]
     });
 
     const empty = scriptedDb([{ data: [] }]);
-    expect(await findOutreachReply(BIZ, { fromEmail: "lead@acme.com" }, empty.db)).toEqual({
+    expect(
+      await findOutreachReply(BIZ, { fromEmail: "lead@acme.com", references: "reply" }, empty.db)
+    ).toEqual({
       matched: false,
       correspondentEmails: []
     });
 
     const errored = scriptedDb([{ data: null, error: { message: "down" } }]);
-    expect(await findOutreachReply(BIZ, { fromEmail: "lead@acme.com" }, errored.db)).toBeNull();
+    expect(
+      await findOutreachReply(BIZ, { fromEmail: "lead@acme.com", inReplyTo: "reply" }, errored.db)
+    ).toBeNull();
 
     const thrown = scriptedDb([{ data: [], throw: true }]);
-    expect(await findOutreachReply(BIZ, { fromEmail: "lead@acme.com" }, thrown.db)).toBeNull();
+    expect(
+      await findOutreachReply(BIZ, { fromEmail: "lead@acme.com", inReplyTo: "reply" }, thrown.db)
+    ).toBeNull();
   });
 
   it("matches a coworker thread and keeps the correspondent address", async () => {
