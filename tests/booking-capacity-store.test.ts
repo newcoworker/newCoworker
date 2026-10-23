@@ -21,7 +21,6 @@ import {
   listResources,
   loadCapacityForMeeting,
   moveCapacityHolds,
-  parseResourceWrite,
   setMeetingRequirements,
   updateResource
 } from "@/lib/booking-page/capacity-store";
@@ -82,45 +81,68 @@ beforeEach(() => {
   vi.clearAllMocks();
 });
 
-describe("parseResourceWrite", () => {
-  it("accepts a pool and a named person", () => {
-    expect(
-      parseResourceWrite({ name: "  Laser  ", kind: "equipment", quantity: 1 })
-    ).toMatchObject({ name: "Laser", employee_id: null, calendar_ref: null, active: true });
-    expect(
-      parseResourceWrite({
+describe("resource writes", () => {
+  function inserted(clientCalls: { method: string; args: unknown[] }[]) {
+    return clientCalls.find((c) => c.method === "insert")?.args[0];
+  }
+
+  it("accepts a pool and a named person", async () => {
+    const laser = fakeDb([{ data: RESOURCE, error: null }]);
+    await createResource(BIZ, { name: "  Laser  ", kind: "equipment", quantity: 1 }, laser.client);
+    expect(inserted(laser.calls)).toMatchObject({
+      name: "Laser",
+      employee_id: null,
+      calendar_ref: null,
+      active: true
+    });
+
+    const ana = fakeDb([{ data: RESOURCE, error: null }]);
+    await createResource(
+      BIZ,
+      {
         name: "Ana",
         kind: "staff",
         quantity: 1,
         employeeId: "emp-1",
         calendarRef: " google:ana ",
         active: false
-      })
-    ).toMatchObject({ employee_id: "emp-1", calendar_ref: "google:ana", active: false });
-    expect(
-      parseResourceWrite({
-        name: "Pool",
-        kind: "staff",
-        quantity: 3,
-        employeeId: "  ",
-        calendarRef: "  "
-      })
-    ).toMatchObject({ employee_id: null, calendar_ref: null, quantity: 3 });
+      },
+      ana.client
+    );
+    expect(inserted(ana.calls)).toMatchObject({
+      employee_id: "emp-1",
+      calendar_ref: "google:ana",
+      active: false
+    });
+
+    const pool = fakeDb([{ data: RESOURCE, error: null }]);
+    await createResource(
+      BIZ,
+      { name: "Pool", kind: "staff", quantity: 3, employeeId: "  ", calendarRef: "  " },
+      pool.client
+    );
+    expect(inserted(pool.calls)).toMatchObject({
+      employee_id: null,
+      calendar_ref: null,
+      quantity: 3
+    });
   });
 
-  it("rejects names, kinds, quantities, and mismatched links", () => {
-    const bad: Array<() => void> = [
-      () => parseResourceWrite({ name: " ", kind: "equipment", quantity: 1 }),
-      () => parseResourceWrite({ name: "x".repeat(81), kind: "equipment", quantity: 1 }),
-      () => parseResourceWrite({ name: "A", kind: "room" as "equipment", quantity: 1 }),
-      () => parseResourceWrite({ name: "A", kind: "equipment", quantity: 0 }),
-      () => parseResourceWrite({ name: "A", kind: "equipment", quantity: 1.5 }),
-      () => parseResourceWrite({ name: "A", kind: "equipment", quantity: 501 }),
-      () => parseResourceWrite({ name: "A", kind: "equipment", quantity: 1, employeeId: "emp" }),
-      () => parseResourceWrite({ name: "A", kind: "staff", quantity: 2, employeeId: "emp" }),
-      () => parseResourceWrite({ name: "A", kind: "equipment", quantity: 1, calendarRef: "r".repeat(201) })
+  it("rejects names, kinds, quantities, and mismatched links", async () => {
+    const bad = [
+      { name: " ", kind: "equipment" as const, quantity: 1 },
+      { name: "x".repeat(81), kind: "equipment" as const, quantity: 1 },
+      { name: "A", kind: "room" as "equipment", quantity: 1 },
+      { name: "A", kind: "equipment" as const, quantity: 0 },
+      { name: "A", kind: "equipment" as const, quantity: 1.5 },
+      { name: "A", kind: "equipment" as const, quantity: 501 },
+      { name: "A", kind: "equipment" as const, quantity: 1, employeeId: "emp" },
+      { name: "A", kind: "staff" as const, quantity: 2, employeeId: "emp" },
+      { name: "A", kind: "equipment" as const, quantity: 1, calendarRef: "r".repeat(201) }
     ];
-    for (const run of bad) expect(run).toThrow(BookingPageValidationError);
+    for (const input of bad) {
+      await expect(createResource(BIZ, input)).rejects.toThrow(BookingPageValidationError);
+    }
   });
 });
 

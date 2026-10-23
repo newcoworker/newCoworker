@@ -37,7 +37,7 @@ export type CapacityResource = {
   employeeId: string | null;
 };
 
-export type CapacityRequirement = {
+type CapacityRequirement = {
   resourceId: string;
   quantity: number;
 };
@@ -57,13 +57,13 @@ export type CapacityStaffBlock = {
   end: Date;
 };
 
-export type CapacityMember = {
+type CapacityMember = {
   id: string;
   active: boolean;
   weeklySchedule: unknown;
 };
 
-export type CapacityTimeOff = {
+type CapacityTimeOff = {
   memberId: string;
   /** Inclusive YYYY-MM-DD, business-local. */
   startsOn: string;
@@ -79,7 +79,7 @@ export type CapacityPlan = {
   timeOff: CapacityTimeOff[];
 };
 
-export type CapacityRefusal = { ok: false; resourceName: string };
+type CapacityRefusal = { ok: false; resourceName: string };
 export type CapacityAnswer = { ok: true } | CapacityRefusal;
 
 export type Interval = { start: Date; end: Date };

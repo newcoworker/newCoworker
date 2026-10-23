@@ -59,7 +59,7 @@ export type RequirementWrite = { resourceId: string; quantity: number };
 const NAME_MAX = 80;
 const REF_MAX = 200;
 
-export function parseResourceWrite(input: ResourceWrite): {
+function parseResourceWrite(input: ResourceWrite): {
   name: string;
   kind: CapacityKind;
   quantity: number;

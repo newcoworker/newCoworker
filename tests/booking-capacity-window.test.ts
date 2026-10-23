@@ -9,7 +9,6 @@ import type { CapacityPlan } from "@/lib/booking-page/capacity";
 import {
   matchMeetingByHint,
   meetingsForPage,
-  relaxHeldLedger,
   shapeCapacityBusy
 } from "@/lib/booking-page/capacity-window";
 
@@ -78,13 +77,16 @@ describe("relaxHeldLedger and shapeCapacityBusy", () => {
   };
 
   it("drops only the one-hour pad that starts with a hold", () => {
-    const busy = [
-      { start, end: new Date(start.getTime() + pad) },
-      { start, end },
-      { start: new Date("2026-01-05T18:00:00Z"), end: new Date("2026-01-05T19:00:00Z") }
-    ];
-    const left = relaxHeldLedger(busy, [{ start, end }], pad);
-    expect(left).toEqual([busy[1], busy[2]]);
+    const later = { start: new Date("2026-01-05T18:00:00Z"), end: new Date("2026-01-05T19:00:00Z") };
+    const shaped = shapeCapacityBusy({
+      busy: [{ start, end: new Date(start.getTime() + pad) }, { start, end }, later],
+      plan,
+      byRef: [],
+      resourceRefs: [],
+      window: { start, end: later.end },
+      padMs: pad
+    });
+    expect(shaped.busy).toEqual([later]);
   });
 
   it("subtracts holds when no staff calendar is linked", () => {

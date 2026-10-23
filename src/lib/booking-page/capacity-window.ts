@@ -51,7 +51,7 @@ export function meetingsForPage<T extends { page_id?: string | null }>(
  * count as a hold. A block that merely starts at the same instant but is
  * not that pad is left for `subtractIntervals`.
  */
-export function relaxHeldLedger(busy: Interval[], holds: Interval[], padMs: number): Interval[] {
+function relaxHeldLedger(busy: Interval[], holds: Interval[], padMs: number): Interval[] {
   const holdStarts = new Set(holds.map((h) => h.start.getTime()));
   return busy.filter((block) => {
     if (!holdStarts.has(block.start.getTime())) return true;
