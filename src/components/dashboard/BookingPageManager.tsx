@@ -50,6 +50,10 @@ type UpcomingRow = {
   zoom_meeting_id: string | null;
   meet_join_url: string | null;
   attendance_status: "attended" | "no_show" | "unknown" | null;
+  /** Contact display name, else the booking's guest name, else email, else phone. */
+  guest_label: string;
+  /** Contact page path, or null when this business has no matching contact. */
+  contact_href: string | null;
 };
 
 type LoadState = {
@@ -778,9 +782,16 @@ export function BookingPageManager({
                 key={`${b.attendee_key}-${b.start_at}`}
                 className="flex items-center justify-between gap-3 py-2 text-sm"
               >
-                <span className="truncate text-parchment/80">
-                  {b.attendee_key.replace(/^(phone|email):/, "")}
-                </span>
+                {b.contact_href ? (
+                  <Link
+                    href={b.contact_href}
+                    className="min-w-0 truncate text-parchment/80 underline decoration-parchment/30 underline-offset-2 hover:text-claw-green"
+                  >
+                    {b.guest_label}
+                  </Link>
+                ) : (
+                  <span className="min-w-0 truncate text-parchment/80">{b.guest_label}</span>
+                )}
                 <span className="flex items-center gap-2 whitespace-nowrap text-parchment/60">
                   {new Date(b.start_at).toLocaleString()}
                   {/* Which video product, not merely that there is one: the
@@ -841,7 +852,16 @@ export function BookingPageManager({
           <ul className="mt-3 divide-y divide-parchment/10">
             {state.recent.map((b) => (
               <li key={b.id} className="flex flex-wrap items-center gap-3 py-2 text-sm">
-                <span className="font-mono text-parchment/80">{b.attendee_key}</span>
+                {b.contact_href ? (
+                  <Link
+                    href={b.contact_href}
+                    className="min-w-0 truncate text-parchment/80 underline decoration-parchment/30 underline-offset-2 hover:text-claw-green"
+                  >
+                    {b.guest_label}
+                  </Link>
+                ) : (
+                  <span className="min-w-0 truncate text-parchment/80">{b.guest_label}</span>
+                )}
                 <span className="text-parchment/60">
                   {new Date(b.start_at).toLocaleString()}
                 </span>
