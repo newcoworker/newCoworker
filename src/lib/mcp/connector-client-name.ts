@@ -11,7 +11,7 @@ const OWNER_NAMES = new Set(["you", "owner", "me"]);
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-export const CONNECTOR_CLIENT_NAME_MAX = 80;
+const CONNECTOR_CLIENT_NAME_MAX = 80;
 
 export function connectorClientDisplayName(raw: string | null | undefined): string | null {
   if (typeof raw !== "string") return null;
