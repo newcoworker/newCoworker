@@ -22,6 +22,7 @@ import {
   tagForAttendance,
   ZOOM_ATTENDANCE_SCOPE_KIND,
   ZOOM_PAST_PARTICIPANT_SCOPE,
+  zoomTokenLacksPastParticipantScope,
   type AttendanceBookingCandidate,
   type AttendanceSource,
   type AttendanceStatus
@@ -30,7 +31,7 @@ import {
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
 const BOOKING_COLUMNS =
-  "id, attendee_key, start_at, attendance_status, attendance_source, attendance_zoom_uuid";
+  "id, attendee_key, attendee_email, attendee_name, start_at, attendance_status, attendance_source, attendance_zoom_uuid";
 
 /** One warning per business per day. Zoom retries must not fill the bell. */
 const SCOPE_WARNING_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -47,6 +48,12 @@ export type AttendanceTarget =
 
 type TagAttempt = "tagged" | "already" | "no_contact" | "cap" | "failed";
 
+function optionalText(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
 function rowFromDb(raw: Record<string, unknown>): AttendanceBookingCandidate | null {
   const id = typeof raw.id === "string" ? raw.id : "";
   const attendeeKey = typeof raw.attendee_key === "string" ? raw.attendee_key.trim() : "";
@@ -55,6 +62,8 @@ function rowFromDb(raw: Record<string, unknown>): AttendanceBookingCandidate | n
   return {
     id,
     attendeeKey,
+    attendeeEmail: optionalText(raw.attendee_email),
+    attendeeName: optionalText(raw.attendee_name),
     startAt,
     attendanceStatus: parseAttendanceStatus(raw.attendance_status),
     attendanceSource: parseAttendanceSource(raw.attendance_source),
@@ -75,9 +84,10 @@ async function clientOr(
 /**
  * The confirmed booking a meeting.ended delivery should update.
  *
- * Manual overrides are reported without being writable. A row already
- * stamped with this meeting uuid is a retry: the status stays, and the
- * caller may still add the tag if the first attempt failed before it.
+ * Manual overrides are reported without being writable. Any attendance
+ * status already stored is terminal: the first writer wins, whether that
+ * was the webhook or the backstop. The caller may still add the tag if
+ * that write landed and the tag did not.
  */
 export async function findAttendanceTarget(
   businessId: string,
@@ -108,14 +118,7 @@ export async function findAttendanceTarget(
   const row = pickAttendanceBooking(rows, meetingStartIso);
   if (!row) return { kind: "no_booking" };
   if (row.attendanceSource === "manual") return { kind: "manual_kept", row };
-  if (
-    row.attendanceZoomUuid === meetingUuid &&
-    (row.attendanceStatus === "attended" ||
-      row.attendanceStatus === "no_show" ||
-      row.attendanceStatus === "unknown")
-  ) {
-    return { kind: "duplicate", row };
-  }
+  if (row.attendanceStatus !== null) return { kind: "duplicate", row };
   return { kind: "ready", row };
 }
 
@@ -212,6 +215,7 @@ export async function commitZoomAttendance(
     .eq("id", row.id)
     .eq("business_id", businessId)
     .or("attendance_source.is.null,attendance_source.eq.zoom")
+    .is("attendance_status", null)
     .select("id");
   if (error) {
     logger.warn("booking attendance: status write failed", {
@@ -264,6 +268,8 @@ type ScopeWarningDeps = {
   listNotifications?: typeof getNotifications;
   insertNotification?: typeof insertNotification;
   now?: number;
+  /** system_logs source. The webhook, the cron, and a token refresh differ. */
+  source?: string;
 };
 
 /**
@@ -280,16 +286,7 @@ export async function warnMissingParticipantScope(
   const insert = deps.insertNotification ?? insertNotification;
   /* c8 ignore stop */
   const now = deps.now ?? Date.now();
-
-  await logSystem({
-    businessId,
-    source: "zoom-webhook",
-    event: "zoom_attendance_scope_missing",
-    level: "warn",
-    message:
-      "Zoom refused the past-participant read (missing meeting:read:list_past_participants). Attendance was not marked. Reconnect Zoom after the scope is added.",
-    payload: { scope: ZOOM_PAST_PARTICIPANT_SCOPE }
-  });
+  const source = deps.source ?? "zoom-webhook";
 
   let recent = false;
   try {
@@ -305,7 +302,18 @@ export async function warnMissingParticipantScope(
       error: err instanceof Error ? err.message : String(err)
     });
   }
+  // A ten-minute cron must not write a system_logs row on every pass.
   if (recent) return;
+
+  await logSystem({
+    businessId,
+    source,
+    event: "zoom_attendance_scope_missing",
+    level: "warn",
+    message:
+      "Zoom refused the past-participant read (missing meeting:read:list_past_participants). Attendance was not marked. Reconnect Zoom after the scope is added.",
+    payload: { scope: ZOOM_PAST_PARTICIPANT_SCOPE }
+  });
 
   try {
     await insert({
@@ -323,4 +331,18 @@ export async function warnMissingParticipantScope(
       error: err instanceof Error ? err.message : String(err)
     });
   }
+}
+
+/**
+ * Warn when a freshly issued Zoom token lists scopes and lacks the
+ * past-participant read. No-ops when the scope string is absent: a refresh
+ * that omits the field is not proof the grant is missing it.
+ */
+export async function noteZoomTokenScopes(
+  businessId: string,
+  scope: string | null | undefined,
+  deps: ScopeWarningDeps = {}
+): Promise<void> {
+  if (!zoomTokenLacksPastParticipantScope(scope)) return;
+  await warnMissingParticipantScope(businessId, { ...deps, source: "zoom-connection" });
 }

@@ -26,6 +26,7 @@ Project memory store. Read the linked file before acting; do not re-derive a kno
 - [Telnyx sends no call_duration](project_telnyx_no_call_duration.md) - hangup carries start/end only; telnyx_call_duration helper
 - [Tool toggles are per channel](project_agent_tool_toggles_are_per_channel.md) - keys on agent_key; missing row = ENABLED; set every channel
 - [Cron timeout has three layers](project_cron_timeout_three_layers.md) - pg_cron, Edge REQUEST_TIMEOUT_MS, route maxDuration
+- [Zoom attendance backstop leaves a never-started meeting unmarked](project_zoom_attendance_backstop.md) - tag only when a past meeting exists; a note-taker is not the contact; meeting.ended never fires if the host never starts it
 - [Worktree builds need real node_modules](project_worktree_build_needs_real_node_modules.md) - stale installs fake tsc/eslint errors; npm ci
 - [Squash merge breaks stacked rebase](project_squash_merge_breaks_stacked_rebase.md) - is-ancestor always no after squash; rebase --onto
 - [Prove prompt fixes against the deployed prompt](feedback_prove_prompt_fixes_against_deployed.md) - one-line reverts false-negative

@@ -19,6 +19,7 @@ import {
   verifyZoomOAuthState,
   ZoomOAuthError
 } from "@/lib/zoom/oauth";
+import { noteZoomTokenScopes } from "@/lib/bookings/attendance";
 import { logger } from "@/lib/logger";
 
 function dashboardRedirect(request: Request, params: Record<string, string>) {
@@ -87,6 +88,15 @@ export async function GET(request: Request) {
       accountName: profile?.displayName ?? null,
       clientEnv: verified.clientEnv
     });
+
+    try {
+      await noteZoomTokenScopes(verified.businessId, tokens.scope);
+    } catch (err) {
+      logger.warn("zoom scope note failed after connect", {
+        businessId: verified.businessId,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
 
     return dashboardRedirect(request, { workspace: "connected" });
   } catch (err) {

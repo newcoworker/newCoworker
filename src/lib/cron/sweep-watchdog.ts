@@ -83,6 +83,9 @@ export const SWEEP_EXPECTATIONS: Record<
     slowMs: LONG_RUN_SLOW_MS[1800]
   },
   "tendlc-attach-retry": { maxGapMinutes: 60, schedule: "*/5 * * * *" },
+  // Every ten minutes. The 20 minute grace lives in the sweep, so a due
+  // booking is marked within about half an hour of its scheduled end.
+  "booking-attendance-backstop": { maxGapMinutes: 45, schedule: "*/10 * * * *" },
   // Every fifteen minutes. Setmore's own feed can lag much longer than this.
   "setmore-ical-sweep": { maxGapMinutes: 60, schedule: "*/15 * * * *" },
   // Hourly.

@@ -20,6 +20,7 @@ import {
   addAttendanceTag,
   commitZoomAttendance,
   findAttendanceTarget,
+  noteZoomTokenScopes,
   setBookingAttendanceManual,
   warnMissingParticipantScope
 } from "@/lib/bookings/attendance";
@@ -41,13 +42,18 @@ type ScriptResult = {
 function scriptClient(results: ScriptResult[]) {
   let i = 0;
   const tables: string[] = [];
+  const selects: string[] = [];
   const next = () => results[i++] ?? { data: null, error: null };
   const from = vi.fn((table: string) => {
     tables.push(table);
     const b: Record<string, unknown> = {};
-    for (const method of ["select", "eq", "not", "or", "update", "gte", "lt", "order", "limit"]) {
+    for (const method of ["select", "eq", "not", "or", "is", "update", "gte", "lt", "order", "limit"]) {
       b[method] = () => b;
     }
+    b.select = (columns: string) => {
+      selects.push(columns);
+      return b;
+    };
     const take = () => {
       const result = next();
       if ("reject" in result) return Promise.reject(result.reject);
@@ -58,7 +64,7 @@ function scriptClient(results: ScriptResult[]) {
       take().then(resolve, reject);
     return b;
   });
-  return { client: { from } as never, tables };
+  return { client: { from } as never, tables, selects };
 }
 
 function contact(tags: string[]) {
@@ -159,6 +165,23 @@ describe("findAttendanceTarget", () => {
       }
     ]);
     expect((await findAttendanceTarget(BIZ, "99", "uuid", null, sameUuid.client)).kind).toBe("ready");
+
+    const otherUuid = scriptClient([
+      {
+        data: [
+          {
+            ...base,
+            attendance_status: "attended",
+            attendance_source: "zoom",
+            attendance_zoom_uuid: "other"
+          }
+        ],
+        error: null
+      }
+    ]);
+    expect((await findAttendanceTarget(BIZ, "99", "uuid", null, otherUuid.client)).kind).toBe(
+      "duplicate"
+    );
     if (found.kind === "ready") {
       expect(found.row.attendanceStatus).toBeNull();
       expect(found.row.attendanceSource).toBeNull();
@@ -179,6 +202,51 @@ describe("findAttendanceTarget", () => {
     const found = await findAttendanceTarget(BIZ, "99", "uuid", "2026-10-22T15:00:00Z", client);
     expect(found.kind).toBe("ready");
     if (found.kind === "ready") expect(found.row.id).toBe("close");
+  });
+
+  it("loads the booked email and name, and ignores a blank or non-string value", async () => {
+    const present = scriptClient([
+      {
+        data: [
+          {
+            id: "row-1",
+            attendee_key: `phone:${PHONE}`,
+            start_at: "2026-10-22T15:00:00Z",
+            attendee_email: " Fred@Example.com ",
+            attendee_name: " Fred "
+          }
+        ],
+        error: null
+      }
+    ]);
+    const found = await findAttendanceTarget(BIZ, "99", "uuid", null, present.client);
+    expect(present.selects[0]).toContain("attendee_email");
+    expect(present.selects[0]).toContain("attendee_name");
+    expect(found.kind).toBe("ready");
+    if (found.kind === "ready") {
+      expect(found.row.attendeeEmail).toBe("Fred@Example.com");
+      expect(found.row.attendeeName).toBe("Fred");
+    }
+
+    const blank = scriptClient([
+      {
+        data: [
+          {
+            id: "row-1",
+            attendee_key: `phone:${PHONE}`,
+            start_at: "2026-10-22T15:00:00Z",
+            attendee_email: "  ",
+            attendee_name: 4
+          }
+        ],
+        error: null
+      }
+    ]);
+    const empty = await findAttendanceTarget(BIZ, "99", "uuid", null, blank.client);
+    if (empty.kind === "ready") {
+      expect(empty.row.attendeeEmail).toBeNull();
+      expect(empty.row.attendeeName).toBeNull();
+    }
   });
 });
 
@@ -438,8 +506,31 @@ describe("warnMissingParticipantScope", () => {
       { kind: ZOOM_ATTENDANCE_SCOPE_KIND, created_at: new Date(now - 60_000).toISOString() }
     ] as never);
     insert.mockClear();
+    logSystem.mockClear();
     await warnMissingParticipantScope(BIZ, warnDeps);
     expect(insert).not.toHaveBeenCalled();
+    expect(logSystem).not.toHaveBeenCalled();
+  });
+
+  it("notes a token whose scope list omits past participants", async () => {
+    const logSystem = vi.fn(async () => undefined);
+    const listNotifications = vi.fn(async () => []);
+    const insert = vi.fn(async () => undefined);
+    const warnDeps = {
+      logSystem,
+      listNotifications,
+      insertNotification: insert,
+      now
+    } as unknown as Parameters<typeof noteZoomTokenScopes>[2];
+    await noteZoomTokenScopes(BIZ, null, warnDeps);
+    await noteZoomTokenScopes(BIZ, undefined, warnDeps);
+    await noteZoomTokenScopes(BIZ, "meeting:read:list_past_participants", warnDeps);
+    expect(logSystem).not.toHaveBeenCalled();
+
+    await noteZoomTokenScopes(BIZ, "meeting:read:list_meetings", warnDeps);
+    expect(logSystem).toHaveBeenCalledWith(
+      expect.objectContaining({ source: "zoom-connection", level: "warn" })
+    );
   });
 
   it("still inserts when the lookup fails, and swallows an insert failure", async () => {

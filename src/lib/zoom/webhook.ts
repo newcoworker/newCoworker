@@ -14,6 +14,7 @@
  * Every delivery is authenticated by the `x-zm-signature` HMAC (keyed by
  * ZOOM_SECRET_TOKEN) plus a timestamp freshness window. The route
  * (/api/webhooks/zoom) stays thin; everything testable lives here.
+ * Every delivery, including ones we ignore, is written to system_logs.
  */
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { getBusiness } from "@/lib/db/businesses";
@@ -328,6 +329,57 @@ const TRANSCRIPT_OUTCOME_RANK: Record<ZoomTranscriptWebhookOutcome, number> = {
   unusable: 0
 };
 
+type ReceiptHint = { bookingMatched: boolean };
+
+function normalizeMeetingId(raw: unknown): string | null {
+  if (typeof raw === "number" && Number.isFinite(raw)) return String(raw);
+  if (typeof raw !== "string") return null;
+  const text = raw.replace(/\s+/g, "");
+  return text.length > 0 ? text : null;
+}
+
+function meetingIdFromWebhookPayload(payload: Record<string, unknown>): string | null {
+  const object = asRecord(payload.object);
+  const raw = "id" in object ? object.id : payload.id;
+  return normalizeMeetingId(raw);
+}
+
+function receiptBusinessIds(result: ZoomWebhookResult): Array<string | null> {
+  if (result.kind === "deauthorized") {
+    return result.businessIds.length > 0 ? result.businessIds : [null];
+  }
+  if (result.kind === "attendance" || result.kind === "transcript") {
+    return [result.businessId];
+  }
+  return [null];
+}
+
+/**
+ * One info row per business the delivery touched. Deauthorization of two
+ * businesses is two rows. The payload is only the event name, the meeting
+ * id, and whether a booking matched: never the url_validation token.
+ */
+async function logZoomWebhookReceipt(
+  body: unknown,
+  result: ZoomWebhookResult,
+  bookingMatched: boolean,
+  logSystem: typeof recordSystemLog
+): Promise<void> {
+  const parsed = parseZoomWebhookBody(body);
+  const eventName = parsed?.event ?? "unparseable";
+  const meetingId = parsed ? meetingIdFromWebhookPayload(parsed.payload) : null;
+  for (const businessId of receiptBusinessIds(result)) {
+    await logSystem({
+      businessId,
+      source: "zoom-webhook",
+      event: "zoom_webhook_received",
+      level: "info",
+      message: `Zoom webhook ${eventName}`,
+      payload: { event: eventName, meetingId, bookingMatched }
+    });
+  }
+}
+
 /**
  * Dispatch one verified delivery. Never throws for event-shaped problems,
  * unknown events and unusable payloads return outcomes the route maps to
@@ -340,10 +392,11 @@ const TRANSCRIPT_OUTCOME_RANK: Record<ZoomTranscriptWebhookOutcome, number> = {
  * and transcript routing matches connections in either env, with the
  * per-business import ledger absorbing the dev+prod double delivery.
  */
-export async function processZoomWebhookEvent(
+async function dispatchZoomWebhookEvent(
   body: unknown,
   clientEnv: ZoomClientEnv,
-  deps: ZoomWebhookDeps = {}
+  deps: ZoomWebhookDeps,
+  hint: ReceiptHint
 ): Promise<ZoomWebhookResult> {
   /* c8 ignore start -- production defaults; tests inject */
   const connectionsByZoomUserId =
@@ -555,6 +608,7 @@ export async function processZoomWebhookEvent(
 
   if (event.event === "meeting.ended") {
     const attendance = await handleMeetingEnded(event);
+    hint.bookingMatched = attendance.bookingMatched === true;
     return {
       kind: "attendance",
       outcome: attendance.outcome,
@@ -563,5 +617,39 @@ export async function processZoomWebhookEvent(
   }
 
   return { kind: "ignored", event: event.event };
+}
+
+/**
+ * Dispatch one verified delivery and log that it arrived.
+ *
+ * The receipt is written even when the handler throws, and a failure to
+ * write the receipt does not change the result Zoom is waiting on.
+ */
+export async function processZoomWebhookEvent(
+  body: unknown,
+  clientEnv: ZoomClientEnv,
+  deps: ZoomWebhookDeps = {}
+): Promise<ZoomWebhookResult> {
+  const hint: ReceiptHint = { bookingMatched: false };
+  /* c8 ignore next -- production default; tests inject */
+  const logSystem = deps.logSystem ?? recordSystemLog;
+  let result: ZoomWebhookResult | null = null;
+  try {
+    result = await dispatchZoomWebhookEvent(body, clientEnv, deps, hint);
+    return result;
+  } finally {
+    try {
+      await logZoomWebhookReceipt(
+        body,
+        result ?? { kind: "ignored", event: "unparseable" },
+        hint.bookingMatched,
+        logSystem
+      );
+    } catch (err) {
+      logger.warn("zoom webhook: receipt log failed", {
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
+  }
 }
 

@@ -23,3 +23,5 @@ Same endpoint as `recording.transcript_completed` and `app_deauthorized`. Same S
 ## After Zoom approves
 
 Each connected owner must disconnect and reconnect Zoom so the new scope is on their token. Until they do, `meeting.ended` still arrives, the participant read fails, and no contact is tagged.
+
+A scheduled backstop runs about 20 minutes after a booking's scheduled end when the webhook never arrived. It uses the same scope and the same tags. If Zoom has no past meeting, because the host never started it, the backstop leaves the booking unmarked: no tag and no flow. A meeting that did happen is tagged Call Done when the contact joined, and No-show when they did not. Do not add `meeting:read:list_past_instances`. The past-meeting details scope already on the app (`meeting:read:past_meeting`) is enough to see that a past instance exists.

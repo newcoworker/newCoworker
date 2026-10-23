@@ -6,6 +6,7 @@
  */
 import { createHmac } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { logger } from "@/lib/logger";
 
 vi.mock("@/lib/logger", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
@@ -828,7 +829,12 @@ describe("processZoomWebhookEvent", () => {
     const result = await processZoomWebhookEvent(transcriptBody(), "production", deps);
     expect(result).toEqual({ kind: "transcript", outcome: "imported", businessId: BIZ });
     expect(deps.finalizeImport).toHaveBeenCalledTimes(2);
-    expect(deps.logSystem).not.toHaveBeenCalled();
+    expect(deps.logSystem).not.toHaveBeenCalledWith(
+      expect.objectContaining({ event: "zoom_ledger_finalize_failed" })
+    );
+    expect(deps.logSystem).toHaveBeenCalledWith(
+      expect.objectContaining({ event: "zoom_webhook_received" })
+    );
   });
 
   it("handles non-Error throws from the import path", async () => {
@@ -840,6 +846,185 @@ describe("processZoomWebhookEvent", () => {
       kind: "transcript",
       outcome: "import_failed",
       businessId: BIZ
+    });
+  });
+});
+
+describe("zoom webhook receipt log", () => {
+  function receipts(logSystem: unknown) {
+    const calls = (logSystem as { mock: { calls: unknown[][] } }).mock.calls;
+    return calls
+      .map(
+        (call) =>
+          call[0] as {
+            event: string;
+            businessId: string | null;
+            payload: Record<string, unknown>;
+          }
+      )
+      .filter((row) => row.event === "zoom_webhook_received");
+  }
+
+  it("logs an unparseable body, an unknown event, and a challenge without the token", async () => {
+    const deps = makeDeps();
+    expect(await processZoomWebhookEvent(null, "production", deps)).toEqual({
+      kind: "ignored",
+      event: "unparseable"
+    });
+    expect(receipts(deps.logSystem)[0]).toMatchObject({
+      businessId: null,
+      payload: { event: "unparseable", meetingId: null, bookingMatched: false }
+    });
+
+    const unknown = makeDeps();
+    await processZoomWebhookEvent({ event: "meeting.started", payload: { object: { id: Number.NaN } } }, "production", unknown);
+    expect(receipts(unknown.logSystem)[0]?.payload).toEqual({
+      event: "meeting.started",
+      meetingId: null,
+      bookingMatched: false
+    });
+
+    const challenge = makeDeps();
+    await processZoomWebhookEvent(
+      { event: "endpoint.url_validation", payload: { plainToken: "secret-token" } },
+      "production",
+      challenge
+    );
+    const payload = receipts(challenge.logSystem)[0]?.payload;
+    expect(payload).toEqual({
+      event: "endpoint.url_validation",
+      meetingId: null,
+      bookingMatched: false
+    });
+    expect(JSON.stringify(payload)).not.toContain("secret-token");
+  });
+
+  it("logs the meeting id from the object or the payload, and whether a booking matched", async () => {
+    const matched = makeDeps({
+      handleMeetingEnded: vi.fn(async () => ({
+        outcome: "applied",
+        businessId: BIZ,
+        bookingMatched: true
+      }))
+    });
+    await processZoomWebhookEvent(
+      { event: "meeting.ended", payload: { object: { id: "89 81 55", uuid: "u", host_id: "h" } } },
+      "production",
+      matched
+    );
+    expect(receipts(matched.logSystem)[0]).toMatchObject({
+      businessId: BIZ,
+      payload: { event: "meeting.ended", meetingId: "898155", bookingMatched: true }
+    });
+
+    const missed = makeDeps({
+      handleMeetingEnded: vi.fn(async () => ({
+        outcome: "no_booking",
+        businessId: null,
+        bookingMatched: false
+      }))
+    });
+    await processZoomWebhookEvent(
+      { event: "meeting.ended", payload: { id: 42, object: {} } },
+      "production",
+      missed
+    );
+    expect(receipts(missed.logSystem)[0]?.payload).toEqual({
+      event: "meeting.ended",
+      meetingId: "42",
+      bookingMatched: false
+    });
+
+    const blank = makeDeps({
+      handleMeetingEnded: vi.fn(async () => ({
+        outcome: "unusable",
+        businessId: null,
+        bookingMatched: false
+      }))
+    });
+    await processZoomWebhookEvent(
+      { event: "meeting.ended", payload: { object: { id: "   " }, id: 99 } },
+      "production",
+      blank
+    );
+    expect(receipts(blank.logSystem)[0]?.payload.meetingId).toBeNull();
+
+    const transcript = makeDeps();
+    await processZoomWebhookEvent(transcriptBody(), "production", transcript);
+    expect(receipts(transcript.logSystem)[0]).toMatchObject({
+      businessId: BIZ,
+      payload: { event: "recording.transcript_completed", meetingId: "1784344402882", bookingMatched: false }
+    });
+  });
+
+  it("writes one receipt per deauthorized business, and one null row when none match", async () => {
+    const BIZ2 = "33333333-3333-4333-8333-333333333333";
+    const two = makeDeps({
+      deauthBusinessIdsByZoomUserId: vi.fn(async () => [BIZ, BIZ2])
+    });
+    await processZoomWebhookEvent(
+      { event: "app_deauthorized", payload: { user_id: "zu-1" } },
+      "production",
+      two
+    );
+    expect(receipts(two.logSystem).map((row) => row.businessId)).toEqual([BIZ, BIZ2]);
+
+    const none = makeDeps();
+    await processZoomWebhookEvent({ event: "app_deauthorized", payload: {} }, "production", none);
+    expect(receipts(none.logSystem)).toEqual([
+      expect.objectContaining({
+        businessId: null,
+        payload: { event: "app_deauthorized", meetingId: null, bookingMatched: false }
+      })
+    ]);
+  });
+
+  it("returns the handler result when the receipt log throws", async () => {
+    const errorDeps = makeDeps({
+      logSystem: vi.fn(async () => {
+        throw new Error("log down");
+      })
+    });
+    expect(await processZoomWebhookEvent({ event: "meeting.started" }, "production", errorDeps)).toEqual({
+      kind: "ignored",
+      event: "meeting.started"
+    });
+    expect(logger.warn).toHaveBeenCalledWith(
+      "zoom webhook: receipt log failed",
+      expect.objectContaining({ error: "log down" })
+    );
+
+    const textDeps = makeDeps({
+      logSystem: vi.fn(async () => {
+        throw "log down";
+      })
+    });
+    expect(await processZoomWebhookEvent(null, "production", textDeps)).toEqual({
+      kind: "ignored",
+      event: "unparseable"
+    });
+    expect(logger.warn).toHaveBeenCalledWith(
+      "zoom webhook: receipt log failed",
+      expect.objectContaining({ error: "log down" })
+    );
+  });
+
+  it("logs and rethrows when the handler throws", async () => {
+    const deps = makeDeps({
+      handleMeetingEnded: vi.fn(async () => {
+        throw new Error("handler");
+      })
+    });
+    await expect(
+      processZoomWebhookEvent(
+        { event: "meeting.ended", payload: { object: { id: 7 } } },
+        "production",
+        deps
+      )
+    ).rejects.toThrow("handler");
+    expect(receipts(deps.logSystem)[0]).toMatchObject({
+      businessId: null,
+      payload: { event: "meeting.ended", meetingId: "7", bookingMatched: false }
     });
   });
 });

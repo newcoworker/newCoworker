@@ -399,7 +399,8 @@ describe("exchangeZoomAuthCode", () => {
     expect(tokens).toEqual({
       accessToken: "at-1",
       refreshToken: "rt-1",
-      expiresAt: new Date(now + 3600 * 1000)
+      expiresAt: new Date(now + 3600 * 1000),
+      scope: null
     });
 
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
@@ -414,6 +415,28 @@ describe("exchangeZoomAuthCode", () => {
     expect(params.get("redirect_uri")).toBe(
       "https://www.newcoworker.com/api/integrations/zoom/callback"
     );
+  });
+
+  it("keeps a real scope string and drops a blank or non-string one", async () => {
+    const now = Date.UTC(2026, 6, 15);
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(200, {
+        access_token: "at",
+        refresh_token: "rt",
+        expires_in: 60,
+        scope: "  meeting:read:list_meetings meeting:read:list_past_participants  "
+      })
+    );
+    expect((await exchangeZoomAuthCode("c", "production", now)).scope).toBe(
+      "meeting:read:list_meetings meeting:read:list_past_participants"
+    );
+
+    for (const scope of ["", "   ", 12]) {
+      fetchMock.mockResolvedValueOnce(
+        jsonResponse(200, { access_token: "at", refresh_token: "rt", expires_in: 60, scope })
+      );
+      expect((await exchangeZoomAuthCode("c", "production", now)).scope).toBeNull();
+    }
   });
 
   it("defaults expiry to an hour when expires_in is missing", async () => {
