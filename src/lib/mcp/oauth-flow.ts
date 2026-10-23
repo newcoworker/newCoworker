@@ -543,7 +543,8 @@ function tokensForGrant(
       userId: grant.userId,
       email: grant.email,
       aud: grant.resource ?? `${issuer}/api/mcp`,
-      scope: grant.scope
+      scope: grant.scope,
+      clientId: grant.clientId
     },
     nowMs
   );

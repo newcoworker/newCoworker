@@ -82,6 +82,12 @@ export type StepScope = {
   /** Relative-date tokens ({{now.*}}); see engine.buildNowScope. Derived, never persisted. */
   now?: unknown;
   /**
+   * IANA zone from the business row. Calendar reminder clocks fall back to
+   * it when the event has no invitee zone. The worker sets it; absent in
+   * unit tests that do not care about the clock.
+   */
+  businessTimezone?: string;
+  /**
    * How BARE (unprefixed) phone digits in rendered recipients and memory
    * keys are read (see engine.PhoneCountry): the worker derives it once per
    * run from the business row. Absent means "US", the historical behavior.

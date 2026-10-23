@@ -10,6 +10,7 @@
  */
 
 import { quotedIlikePattern } from "@/lib/dashboard/keyset";
+import { connectorNamesByOutboundId } from "@/lib/mcp/connector-names";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import type {
   ContactNameSource,
@@ -705,6 +706,8 @@ export type SmsHistoryEntry = {
    * "sent by a flow".
    */
   source?: string;
+  /** OAuth client name for an MCP send. See SmsMessage.connectorClientName. */
+  connectorClientName?: string;
 };
 
 const DEFAULT_SMS_HISTORY_LIMIT = 30;
@@ -748,6 +751,17 @@ export async function listSmsHistoryForCustomer(
   if (outboundError) {
     throw new Error(`listSmsHistoryForCustomer: ${outboundError.message}`);
   }
+  const outboundRows =
+    (outboundData as Array<{
+      id: string;
+      body: string;
+      source: string;
+      created_at: string;
+    }> | null) ?? [];
+  const connectorIds = outboundRows
+    .filter((row) => row.source === "mcp" || row.source === "mcp_chatgpt")
+    .map((row) => row.id);
+  const connectorNames = await connectorNamesByOutboundId(db, businessId, connectorIds);
   // Returned newest-first by the planner (cheaper to LIMIT against
   // the desc index); flip to chronological so the summarizer prompt
   // reads in conversation order.
@@ -772,18 +786,15 @@ export async function listSmsHistoryForCustomer(
     assistantReply: resolveReply(r.assistant_reply_text, r.rowboat_reply_cached),
     receivedAt: r.created_at
   }));
-  for (const r of (outboundData as Array<{
-    id: string;
-    body: string;
-    source: string;
-    created_at: string;
-  }> | null) ?? []) {
+  for (const r of outboundRows) {
+    const connectorClientName = connectorNames.get(r.id);
     entries.push({
       jobId: r.id,
       inboundText: "",
       assistantReply: r.body,
       receivedAt: r.created_at,
-      source: r.source
+      source: r.source,
+      ...(connectorClientName ? { connectorClientName } : {})
     });
   }
   // Merge both sources chronologically and keep the most recent `limit`.

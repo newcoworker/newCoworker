@@ -35,7 +35,12 @@ export type IssuedMcpAccessToken = {
   email: string;
   aud: string;
   scope: string;
+  /** OAuth client id (`cid`), or null when the token was issued without one. */
+  clientId: string | null;
 };
+
+const CLIENT_ID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function signingSecret(): string | null {
   const secret =
@@ -137,26 +142,33 @@ export function refreshCounterDecision(
 }
 
 export function signMcpAccessToken(
-  claims: { issuer: string; userId: string; email: string; aud: string; scope: string },
+  claims: {
+    issuer: string;
+    userId: string;
+    email: string;
+    aud: string;
+    scope: string;
+    clientId?: string | null;
+  },
   nowMs: number
 ): string | null {
   const key = mcpAccessSigningKey();
   if (!key) return null;
   const header = b64url(Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })));
-  const payload = b64url(
-    Buffer.from(
-      JSON.stringify({
-        typ: "mcp_access",
-        iss: claims.issuer,
-        sub: claims.userId,
-        email: claims.email,
-        aud: claims.aud,
-        scope: claims.scope,
-        iat: Math.floor(nowMs / 1000),
-        exp: Math.floor(nowMs / 1000) + MCP_ACCESS_TOKEN_TTL_SECONDS
-      })
-    )
-  );
+  const body: Record<string, unknown> = {
+    typ: "mcp_access",
+    iss: claims.issuer,
+    sub: claims.userId,
+    email: claims.email,
+    aud: claims.aud,
+    scope: claims.scope,
+    iat: Math.floor(nowMs / 1000),
+    exp: Math.floor(nowMs / 1000) + MCP_ACCESS_TOKEN_TTL_SECONDS
+  };
+  // Only a real client uuid. A missing or junk id is omitted so older
+  // verifiers, and this one, treat the token as "client unknown".
+  if (claims.clientId && CLIENT_ID_RE.test(claims.clientId)) body.cid = claims.clientId;
+  const payload = b64url(Buffer.from(JSON.stringify(body)));
   const sig = b64url(createHmac("sha256", key).update(`${header}.${payload}`).digest());
   return `${header}.${payload}.${sig}`;
 }
@@ -199,7 +211,8 @@ export function verifyIssuedMcpAccessToken(token: string, nowMs = Date.now()): I
   if (!sub || !email || !aud || !Number.isFinite(exp)) return null;
   if (exp * 1000 <= nowMs) return null;
   if (!mcpAudienceIsOurs(aud)) return null;
-  return { userId: sub, email, aud, scope };
+  const cid = typeof payload.cid === "string" && CLIENT_ID_RE.test(payload.cid) ? payload.cid : null;
+  return { userId: sub, email, aud, scope, clientId: cid };
 }
 
 /** Access tokens are only good for our two MCP endpoints, on any host. */

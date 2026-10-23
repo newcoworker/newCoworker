@@ -71,6 +71,9 @@ describe("variablesPaletteGroups", () => {
     expect(calPlaceholders).toContain("{{trigger.event_title}}");
     expect(calPlaceholders).toContain("{{trigger.starts_at}}");
     expect(calPlaceholders).toContain("{{trigger.ends_at}}");
+    expect(calPlaceholders).toContain("{{trigger.call_when}}");
+    expect(calPlaceholders).toContain("{{trigger.starts_at_local}}");
+    expect(calPlaceholders).toContain("{{trigger.event_timezone}}");
     expect(calPlaceholders).toContain("{{trigger.guest_email}}");
     expect(calPlaceholders).toContain("{{trigger.guest_phone}}");
     expect(

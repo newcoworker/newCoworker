@@ -289,6 +289,13 @@ export const TRIGGER_SCOPE_KEYS = [
   "event_title",
   "starts_at",
   "ends_at",
+  // Calendar reminder clocks, filled at send time (not stored on the run).
+  // call_when is the full phrase ("in about 80 minutes, at 10:30 AM").
+  // starts_at_local is the clock alone. event_timezone is the zone the
+  // calendar event carried, when it sent one.
+  "call_when",
+  "starts_at_local",
+  "event_timezone",
   "calendar",
   // Per-guest calendar runs only (`perGuest: true`). One run per guest.
   // Absent on a one-run-per-event calendar trigger; the matching vars are

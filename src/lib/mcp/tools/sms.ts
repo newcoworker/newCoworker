@@ -1,11 +1,12 @@
 /**
- * send_sms, the Claude connector's outbound text tool.
+ * send_sms, an MCP connector's outbound text tool.
  *
  * Reuses the EXACT metered send path as the dashboard compose box and the
  * public REST API (`sendTelnyxSms` with `meterBusinessId`), so monthly SMS
  * caps and per-second throttles apply identically no matter which surface
- * initiated the send. Logged to `sms_outbound_log` with source 'mcp' so
- * the message renders in the owner's thread view attributed to Claude.
+ * initiated the send. Logged to `sms_outbound_log` with source 'mcp' (or
+ * 'mcp_chatgpt' on the ChatGPT route). The dashboard label is the OAuth
+ * client's registered name, stored beside the log row, not a guessed vendor.
  */
 
 import { z } from "zod";
@@ -16,8 +17,13 @@ import {
 } from "@/lib/mcp/auth";
 import { defineMcpTool, TOOL_BEHAVIOR } from "@/lib/mcp/tooling";
 import { normalizePhoneArg } from "@/lib/mcp/tools/read";
+import { connectorClientDisplayName } from "@/lib/mcp/connector-client-name";
+import { getMcpOAuthClient } from "@/lib/mcp/oauth-store";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { rateLimit } from "@/lib/rate-limit";
+
+const OAUTH_CLIENT_ID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // Same ceiling as the public REST API's send endpoint: above any human
 // pace, below anything that could drain a monthly SMS pool in one hour.
@@ -106,6 +112,21 @@ export const sendSmsTool = defineMcpTool({
     }
 
     const db = await createSupabaseServiceClient();
+    // Look up the name before the send so a slow or failed read cannot
+    // change whether the text goes out. No client id (legacy token, or the
+    // dashboard bridge) means no name: the bubble says "AI connector".
+    let connectorName: string | null = null;
+    if (auth.oauthClientId && OAUTH_CLIENT_ID.test(auth.oauthClientId)) {
+      try {
+        const client = await getMcpOAuthClient(auth.oauthClientId);
+        connectorName = connectorClientDisplayName(client?.clientName);
+      } catch (err) {
+        const { logger } = await import("@/lib/logger");
+        logger.warn("mcp sms: connector client lookup failed", {
+          error: err instanceof Error ? err.message : String(err)
+        });
+      }
+    }
     const { getTelnyxMessagingForBusiness, sendTelnyxSms } = await import(
       "@/lib/telnyx/messaging"
     );
@@ -125,13 +146,17 @@ export const sendSmsTool = defineMcpTool({
 
     // Best-effort log, the SMS already went out; a failed insert only means
     // the thread view misses the row (same policy as the dashboard compose).
+    // The id is generated here so the client-name row can point at it
+    // without a returning select.
+    const logId = crypto.randomUUID();
     const { error: logErr } = await db.from("sms_outbound_log").insert({
+      id: logId,
       business_id: businessId,
       to_e164: to,
       from_e164: config.fromE164 ?? null,
       body: args.text,
-      // Which assistant actually sent it. 'mcp' means Claude, for the rows
-      // written before ChatGPT had its own route as well as for Claude today.
+      // Route source, kept for the ChatGPT-vs-everyone split and the
+      // Connected badge. The visible name is connectorName, not this value.
       source: auth.client === "chatgpt" ? "mcp_chatgpt" : "mcp",
       run_id: null,
       flow_id: null,
@@ -144,6 +169,19 @@ export const sendSmsTool = defineMcpTool({
         businessId,
         error: logErr.message
       });
+    } else if (connectorName) {
+      const { error: nameErr } = await db.from("sms_outbound_connector_clients").insert({
+        outbound_log_id: logId,
+        business_id: businessId,
+        client_name: connectorName
+      });
+      if (nameErr) {
+        const { logger } = await import("@/lib/logger");
+        logger.warn("mcp sms: connector client name insert failed", {
+          businessId,
+          error: nameErr.message
+        });
+      }
     }
 
     await upsertRecipientContact(businessId, to, "sms", args.contact_name, db);

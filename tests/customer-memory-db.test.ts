@@ -1472,7 +1472,44 @@ describe("listSmsHistoryForCustomer", () => {
     expect(intro.inboundText).toBe("");
     expect(intro.assistantReply).toBe("Hi Liz, re your inquiry...");
     expect(intro.source).toBe("ai_flow");
+    expect(intro.connectorClientName).toBeUndefined();
     expect(result[1]!.source).toBeUndefined();
+  });
+
+  it("attaches a stored MCP client name on the profile history", async () => {
+    const { client, fromCalls } = makeClient({
+      tableTerminators: {
+        sms_inbound_jobs: { data: [], error: null },
+        sms_outbound_log: {
+          data: [
+            {
+              id: "named",
+              body: "from grok",
+              source: "mcp",
+              created_at: "2026-05-01T00:00:00Z"
+            },
+            {
+              id: "plain",
+              body: "from chatgpt",
+              source: "mcp_chatgpt",
+              created_at: "2026-05-01T00:01:00Z"
+            }
+          ],
+          error: null
+        },
+        sms_outbound_connector_clients: {
+          data: [
+            { outbound_log_id: "named", client_name: "Grok Bot" },
+            { outbound_log_id: "plain", client_name: "You" }
+          ],
+          error: null
+        }
+      }
+    });
+    const result = await listSmsHistoryForCustomer(BIZ, CUSTOMER, {}, client);
+    expect(result.find((r) => r.jobId === "named")?.connectorClientName).toBe("Grok Bot");
+    expect(result.find((r) => r.jobId === "plain")?.connectorClientName).toBeUndefined();
+    expect(fromCalls.some((f) => f.table === "sms_outbound_connector_clients")).toBe(true);
   });
 
   it("returns ONLY outbound-log sends when no inbound job exists at all", async () => {
