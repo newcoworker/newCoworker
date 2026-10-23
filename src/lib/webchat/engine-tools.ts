@@ -83,7 +83,15 @@ export const WEBCHAT_TOOL_DECLARATIONS: GeminiFunctionDeclaration[] = [
     parameters: {
       type: "object",
       properties: {
-        purpose: { type: "string", description: "What the appointment is for." },
+        purpose: {
+          type: "string",
+          description:
+            "What the appointment is for. When a meeting lists staff or equipment, pass that meeting's exact name."
+        },
+        meetingTypeId: {
+          type: "string",
+          description: "Booking-page meeting id, when that meeting lists staff or equipment."
+        },
         earliest: {
           type: "string",
           description: "Earliest acceptable start, ISO 8601. Defaults to now."
@@ -132,7 +140,15 @@ export const WEBCHAT_TOOL_DECLARATIONS: GeminiFunctionDeclaration[] = [
       properties: {
         startIso: { type: "string", description: "Start time, ISO 8601." },
         endIso: { type: "string", description: "End time, ISO 8601." },
-        summary: { type: "string", description: "Short event title." },
+        summary: {
+          type: "string",
+          description:
+            "Short event title. Include the meeting's exact name when that meeting lists staff or equipment."
+        },
+        meetingTypeId: {
+          type: "string",
+          description: "Booking-page meeting id, when this appointment holds that meeting's staff or equipment."
+        },
         attendeeName: { type: "string", description: "Visitor name for the event." },
         attendeeEmail: { type: "string", description: "Visitor email, if provided." },
         attendeePhone: { type: "string", description: "Visitor phone, if known." },
@@ -198,7 +214,8 @@ const findSlotsArgsSchema = z.object({
   latest: z.string().optional(),
   durationMinutes: z.number().int().min(5).max(480).default(30),
   timezone: z.string().optional(),
-  serviceId: z.string().max(120).optional()
+  serviceId: z.string().max(120).optional(),
+  meetingTypeId: z.string().uuid().optional()
 });
 const bookAppointmentArgsSchema = z.object({
   startIso: z.string().datetime({ offset: true }),
@@ -209,7 +226,8 @@ const bookAppointmentArgsSchema = z.object({
   attendeePhone: z.string().max(32).optional(),
   notes: z.string().max(2000).optional(),
   timezone: z.string().optional(),
-  serviceId: z.string().max(120).optional()
+  serviceId: z.string().max(120).optional(),
+  meetingTypeId: z.string().uuid().optional()
 });
 const documentShareArgsSchema = z.object({
   document: z.string().min(1).max(300)

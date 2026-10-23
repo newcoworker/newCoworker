@@ -36,7 +36,8 @@ import {
   getEnabledBookingPageByToken,
   listBookingStartsBetween,
   recordPlatformBooking,
-  stampManageToken
+  stampManageToken,
+  deleteManagedBooking
 } from "@/lib/booking-page/db";
 import type { BookingPageRow } from "@/lib/booking-page/db";
 import {
@@ -72,6 +73,14 @@ import {
 } from "@/lib/booking-page/intake";
 import { sendBookingConfirmationEmail } from "@/lib/booking-page/confirmation-email";
 import { computePublicSlots } from "@/lib/booking-page/slots";
+import type { CapacityPlan } from "@/lib/booking-page/capacity";
+import { meetingsForPage } from "@/lib/booking-page/capacity-window";
+import {
+  claimMeetingForBooking,
+  meetingUsesResources,
+  shapeBusyForMeeting
+} from "@/lib/booking-page/capacity-booking";
+import { findDedupeIdByEvent } from "@/lib/booking-page/capacity-store";
 import type { BusyBlock, PublicSlot } from "@/lib/booking-page/slots";
 import { readBusyCache, saveBusyCache } from "@/lib/booking-page/busy-cache";
 import {
@@ -267,11 +276,12 @@ export async function getBookingPageContext(
     return { ok: false, detail: "calendar_not_connected" };
   }
 
-  const [zoomId, meetEnabled, meetingTypes] = await Promise.all([
+  const [zoomId, meetEnabled, allMeetingTypes] = await Promise.all([
     getActiveZoomConnectionId(page.business_id),
     isGoogleMeetEnabled(page.business_id),
     listMeetingTypes(page.business_id)
   ]);
+  const meetingTypes = meetingsForPage(allMeetingTypes, page);
 
   // A Meet link is a property of a Google Calendar event, so the provider
   // guard is load-bearing rather than decoration. In PLATFORM mode there is
@@ -434,15 +444,29 @@ export async function listSlotsForBusiness(
      * no appointment.
      */
     excludeStartIso?: string;
+    /** The booking being moved, so its holds do not count against the new time. */
+    excludeDedupeId?: string;
+    /** Limit the walk to one meeting's duration and its staff or equipment. */
+    meetingTypeId?: string;
   } = {}
 ): Promise<ListPublicSlotsResult> {
   const page = await getBookingPageForBusiness(businessId);
   if (!page || !page.enabled) return { ok: false, detail: "not_found" };
   const resolved = await getBookingPageContext(page.token);
   if (!resolved.ok) return resolved;
-  return listSlotsForContext(resolved.context, durationMinutes, opts.nowOverride, {
-    ...(opts.excludeStartIso ? { excludeStartIso: opts.excludeStartIso } : {})
-  });
+  const meetingType = opts.meetingTypeId
+    ? (resolved.context.meetingTypes.find((t) => t.id === opts.meetingTypeId) ?? null)
+    : null;
+  return listSlotsForContext(
+    resolved.context,
+    meetingType ? meetingType.duration_minutes : durationMinutes,
+    opts.nowOverride,
+    {
+      ...(opts.excludeStartIso ? { excludeStartIso: opts.excludeStartIso } : {}),
+      ...(opts.excludeDedupeId ? { excludeDedupeId: opts.excludeDedupeId } : {}),
+      meetingType
+    }
+  );
 }
 
 /**
@@ -455,7 +479,11 @@ async function listSlotsForContext(
   context: BookingPageContext,
   durationMinutes: number,
   nowOverride?: Date,
-  opts: { excludeStartIso?: string; meetingType?: BookingMeetingTypeRow | null } = {}
+  opts: {
+    excludeStartIso?: string;
+    excludeDedupeId?: string;
+    meetingType?: BookingMeetingTypeRow | null;
+  } = {}
 ): Promise<ListPublicSlotsResult> {
   const page = context.page;
 
@@ -583,6 +611,22 @@ async function listSlotsForContext(
       : allMembers.filter((m) => m.active);
     const timeOff = needsRoster ? await listTimeOff(context.businessId) : [];
 
+    let capacity: CapacityPlan | null = null;
+    if (opts.meetingType) {
+      const shaped = await shapeBusyForMeeting({
+        businessId: context.businessId,
+        meetingTypeId: opts.meetingType.id,
+        busy,
+        window: { start: now, end: windowEnd },
+        padMs: PLATFORM_BUSY_BLOCK_MS,
+        ...(opts.excludeDedupeId ? { excludeDedupeId: opts.excludeDedupeId } : {})
+      });
+      if (shaped) {
+        busy = shaped.busy;
+        capacity = shaped.plan;
+      }
+    }
+
     const slots = computePublicSlots({
       now,
       timezone: context.timezone,
@@ -598,7 +642,9 @@ async function listSlotsForContext(
       },
       roster,
       timeOff,
-      existingBookingStarts: existingStarts
+      existingBookingStarts: existingStarts,
+      ...(capacity ? { capacity } : {}),
+      ...(opts.excludeDedupeId ? { excludeDedupeId: opts.excludeDedupeId } : {})
     });
 
     return { ok: true, timezone: context.timezone, durationMinutes, slots };
@@ -1126,11 +1172,14 @@ async function submitResolvedBooking(
   // booking the unconfirmed claim simply lapses with its lease while
   // provider free/busy takes over withdrawing the slot. Fail-open on a
   // ledger hiccup, matching the booking core's own claim contract.
-  const slotClaim = await claimBookingDedupe(
-    context.businessId,
-    PUBLIC_SLOT_CLAIM_KEY,
-    start.toISOString()
-  );
+  // A meeting that holds staff or equipment can be booked more than once
+  // in the same slot. The synthetic one-key claim would turn the second
+  // visitor away. The resource lock is what stops the last machine from
+  // being taken twice.
+  const sharesSlot = await meetingUsesResources(context.businessId, meetingType?.id);
+  const slotClaim = sharesSlot
+    ? null
+    : await claimBookingDedupe(context.businessId, PUBLIC_SLOT_CLAIM_KEY, start.toISOString());
   if (slotClaim && slotClaim.kind !== "claimed") {
     return { ok: false, detail: "slot_taken" };
   }
@@ -1213,6 +1262,26 @@ async function submitResolvedBooking(
       return { ok: false, detail: "booking_failed" };
     }
 
+    if (meetingType) {
+      const held = await claimMeetingForBooking({
+        businessId: context.businessId,
+        meetingTypeId: meetingType.id,
+        summary: meetingType.name,
+        eventId: platformEventId,
+        start,
+        end: new Date(endIso)
+      });
+      if (!held.ok) {
+        const dedupeId = await findDedupeIdByEvent(context.businessId, platformEventId);
+        if (dedupeId) await deleteManagedBooking(dedupeId);
+        if (zoomMeeting) {
+          await deleteZoomMeetingForBooking(context.businessId, zoomMeeting.meetingId);
+        }
+        await releaseSlotClaim();
+        return { ok: false, detail: "slot_taken" };
+      }
+    }
+
     startLocal = formatBookingStartLocal(start.toISOString(), context.timezone);
     videoJoinUrl = zoomMeeting?.joinUrl ?? null;
     bookedEventId = platformEventId;
@@ -1253,6 +1322,7 @@ async function submitResolvedBooking(
         attendeeEmail: email,
         attendeePhone: phone,
         notes: noteLines.join("\n"),
+        ...(meetingType ? { meetingTypeId: meetingType.id } : {}),
         ...(opts.allowAdditional ? { allowAdditional: true } : {})
       },
       phone,
@@ -1268,6 +1338,7 @@ async function submitResolvedBooking(
       // Every refusal releases the slot claim so the time is immediately
       // bookable by someone else.
       await releaseSlotClaim();
+      if (booked.detail === "resource_short") return { ok: false, detail: "slot_taken" };
       // The attendee duplicate guard is a deliberate policy on this public
       // surface (one upcoming appointment per person keeps a single phone
       // number from strip-mining the calendar), surface it honestly instead

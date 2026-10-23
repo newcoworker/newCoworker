@@ -26,6 +26,7 @@ import { getCaldavBusyBlocks } from "@/lib/calendar-tools/caldav";
 import { getBusinessTimezone } from "@/lib/db/businesses";
 import { logger } from "@/lib/logger";
 import {
+  readSelectedBusyByRef,
   readSelectedConnectionPrimaryBusy,
   withSelectedBusySources
 } from "@/lib/calendar-tools/busy-source-read";
@@ -477,5 +478,67 @@ describe("withSelectedBusySources", () => {
     const merged = await withSelectedBusySources(BIZ, BOOKING, base, START, END);
     expect(merged).toEqual({ busy: [BASE_BLOCK], complete: false });
     expect(merged.busy).not.toBe(base.busy);
+  });
+});
+
+describe("readSelectedBusyByRef", () => {
+  it("returns nothing when the saved list cannot be read", async () => {
+    vi.mocked(listSelectedBusyConnections).mockRejectedValueOnce(new Error("db down"));
+    expect(await readSelectedBusyByRef(BIZ, BOOKING, START, END)).toEqual([]);
+    vi.mocked(listSelectedBusyConnections).mockRejectedValueOnce("down");
+    expect(await readSelectedBusyByRef(BIZ, BOOKING, START, END)).toEqual([]);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "selected busy accounts could not be listed",
+      expect.objectContaining({ error: "down" })
+    );
+  });
+
+  it("keeps each account labeled, and marks a failed or stale read incomplete", async () => {
+    vi.mocked(listSelectedBusyConnections).mockResolvedValueOnce({
+      connections: [GOOGLE],
+      stale: false
+    });
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValueOnce({
+      data: {
+        calendars: {
+          primary: { busy: [{ start: "2026-10-09T18:00:00Z", end: "2026-10-09T19:00:00Z" }] }
+        }
+      }
+    } as never);
+    const read = await readSelectedBusyByRef(BIZ, BOOKING, START, END);
+    expect(read).toEqual([
+      {
+        ref: GOOGLE.ref,
+        complete: true,
+        busy: [{ start: new Date("2026-10-09T18:00:00.000Z"), end: new Date("2026-10-09T19:00:00.000Z") }]
+      }
+    ]);
+
+    vi.mocked(listSelectedBusyConnections).mockResolvedValueOnce({
+      connections: [GOOGLE],
+      stale: true
+    });
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValueOnce(null as never);
+    const stale = await readSelectedBusyByRef(BIZ, BOOKING, START, END);
+    expect(stale).toEqual([{ ref: GOOGLE.ref, busy: [], complete: false }]);
+
+    vi.mocked(listSelectedBusyConnections).mockResolvedValueOnce({
+      connections: [GOOGLE],
+      stale: false
+    });
+    vi.mocked(workspaceProxyForBusiness).mockRejectedValueOnce("boom");
+    const failed = await readSelectedBusyByRef(BIZ, BOOKING, START, END);
+    expect(failed).toEqual([{ ref: GOOGLE.ref, busy: [], complete: false }]);
+    vi.mocked(listSelectedBusyConnections).mockResolvedValueOnce({
+      connections: [GOOGLE],
+      stale: false
+    });
+    vi.mocked(workspaceProxyForBusiness).mockRejectedValueOnce(new Error("boom"));
+    const failedError = await readSelectedBusyByRef(BIZ, BOOKING, START, END);
+    expect(failedError).toEqual([{ ref: GOOGLE.ref, busy: [], complete: false }]);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "selected account busy read failed",
+      expect.objectContaining({ error: "boom" })
+    );
   });
 });

@@ -9,6 +9,7 @@ vi.mock("@/lib/booking-page/db", () => ({
   countBookingsBetween: vi.fn(),
   listBookingStartsBetween: vi.fn(),
   recordPlatformBooking: vi.fn(),
+  deleteManagedBooking: vi.fn(),
   stampManageToken: vi.fn(),
   stampAttendeeContact: vi.fn(),
   countUpcomingByAssignee: vi.fn(),
@@ -93,6 +94,14 @@ vi.mock("@/lib/setmore/link", () => ({
   nativeBookingSuppressed: vi.fn(async () => false),
   readSetmoreLinkMode: vi.fn(async () => null)
 }));
+vi.mock("@/lib/booking-page/capacity-booking", () => ({
+  meetingUsesResources: vi.fn(async () => false),
+  shapeBusyForMeeting: vi.fn(async () => null),
+  claimMeetingForBooking: vi.fn(async () => ({ ok: true }))
+}));
+vi.mock("@/lib/booking-page/capacity-store", () => ({
+  findDedupeIdByEvent: vi.fn(async () => null)
+}));
 vi.mock("@/lib/setmore/busy", () => ({
   mergeSetmoreBusy: vi.fn(
     async (
@@ -127,8 +136,15 @@ import {
   stampAssigneeIfUnset,
   claimOwnerBookingAlert,
   stampAttendeeContact,
-  stampManageToken
+  stampManageToken,
+  deleteManagedBooking
 } from "@/lib/booking-page/db";
+import {
+  claimMeetingForBooking,
+  meetingUsesResources,
+  shapeBusyForMeeting
+} from "@/lib/booking-page/capacity-booking";
+import { findDedupeIdByEvent } from "@/lib/booking-page/capacity-store";
 import { sendBookingConfirmationEmail } from "@/lib/booking-page/confirmation-email";
 import { notifyAssigneeOfBooking } from "@/lib/booking-page/assignee-notify";
 import {
@@ -322,6 +338,10 @@ beforeEach(() => {
   mockOptOutKind.mockResolvedValue(null);
   mockCacheRead.mockResolvedValue(null);
   mockCacheSave.mockResolvedValue(undefined);
+  vi.mocked(meetingUsesResources).mockResolvedValue(false);
+  vi.mocked(shapeBusyForMeeting).mockResolvedValue(null);
+  vi.mocked(claimMeetingForBooking).mockResolvedValue({ ok: true });
+  vi.mocked(findDedupeIdByEvent).mockResolvedValue(null);
 });
 
 afterEach(() => {
@@ -2535,5 +2555,107 @@ describe("dashboard contact booking", () => {
       ok: false,
       detail: "not_found"
     });
+  });
+});
+
+describe("resource capacity on the public page", () => {
+  const VALID = {
+    startIso: "2026-01-05T16:00:00.000Z",
+    durationMinutes: 30,
+    name: "Liz Developer",
+    phone: "(480) 555-0100",
+    email: "liz@example.com",
+    note: "Referred by James"
+  };
+
+  it("skips the one-booking slot claim when the meeting shares staff or equipment", async () => {
+    vi.mocked(meetingUsesResources).mockResolvedValueOnce(true);
+    mockBook.mockResolvedValue({ ok: true, data: { eventId: "ev-1", provider: "google" } } as never);
+    const booked = await submitPublicBooking(TOKEN, VALID);
+    expect(booked.ok).toBe(true);
+    expect(mockSlotClaim).not.toHaveBeenCalled();
+  });
+
+  it("treats a short resource as a taken slot", async () => {
+    mockBook.mockResolvedValue({
+      ok: false,
+      detail: "resource_short",
+      message: "Laser is already booked."
+    } as never);
+    expect(await submitPublicBooking(TOKEN, VALID)).toEqual({ ok: false, detail: "slot_taken" });
+    expect(mockSlotRelease).toHaveBeenCalled();
+  });
+
+  it("rolls back a platform booking the lock refuses", async () => {
+    mockConn.mockResolvedValue(null);
+    mockMeetingTypes.mockResolvedValue([meetingType()]);
+    vi.mocked(claimMeetingForBooking).mockResolvedValueOnce({
+      ok: false,
+      message: "Red light bed is already booked at that time."
+    });
+    vi.mocked(findDedupeIdByEvent).mockResolvedValueOnce("dedupe-1");
+    const refused = await submitPublicBooking(TOKEN, {
+      ...VALID,
+      meetingTypeSlug: "discovery-call"
+    });
+    expect(refused).toEqual({ ok: false, detail: "slot_taken" });
+    expect(deleteManagedBooking).toHaveBeenCalledWith("dedupe-1");
+    expect(mockZoomDelete).toHaveBeenCalled();
+
+    vi.mocked(claimMeetingForBooking).mockResolvedValueOnce({ ok: false, message: "short" });
+    vi.mocked(findDedupeIdByEvent).mockResolvedValueOnce(null);
+    mockZoomCreate.mockResolvedValueOnce(null as never);
+    expect(
+      await submitPublicBooking(TOKEN, { ...VALID, meetingTypeSlug: "discovery-call" })
+    ).toEqual({ ok: false, detail: "slot_taken" });
+    expect(deleteManagedBooking).toHaveBeenCalledTimes(1);
+  });
+
+  it("filters slots by the meeting's capacity and ignores the booking being moved", async () => {
+    mockPageByBusiness.mockResolvedValue({ ...PAGE });
+    mockMeetingTypes.mockResolvedValue([meetingType({ duration_minutes: 45 })]);
+    vi.mocked(shapeBusyForMeeting).mockResolvedValueOnce({
+      busy: [],
+      plan: {
+        requirements: [{ resourceId: "bed", quantity: 1 }],
+        resources: [
+          {
+            id: "bed",
+            name: "Bed",
+            kind: "equipment",
+            quantity: 1,
+            active: false,
+            employeeId: null
+          }
+        ],
+        holds: [],
+        staffBlocks: [],
+        members: [],
+        timeOff: []
+      },
+      needsStaffCalendars: false
+    });
+    const closed = await listSlotsForBusiness(BIZ, 30, {
+      meetingTypeId: "mt-discovery",
+      excludeDedupeId: "dedupe-1",
+      excludeStartIso: "2026-01-05T16:00:00.000Z"
+    });
+    expect(closed.ok).toBe(true);
+    if (closed.ok) {
+      expect(closed.durationMinutes).toBe(45);
+      expect(closed.slots).toEqual([]);
+    }
+    expect(shapeBusyForMeeting).toHaveBeenCalledWith(
+      expect.objectContaining({ meetingTypeId: "mt-discovery", excludeDedupeId: "dedupe-1" })
+    );
+
+    mockMeetingTypes.mockResolvedValue([meetingType()]);
+    const plain = await listPublicSlots(TOKEN, 30, undefined, "discovery-call");
+    expect(plain.ok).toBe(true);
+    if (plain.ok) expect(plain.slots.length).toBeGreaterThan(0);
+
+    const unknown = await listSlotsForBusiness(BIZ, 30, { meetingTypeId: "missing" });
+    expect(unknown.ok).toBe(true);
+    if (unknown.ok) expect(unknown.durationMinutes).toBe(30);
   });
 });

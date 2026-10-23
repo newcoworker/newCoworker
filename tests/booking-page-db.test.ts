@@ -15,6 +15,8 @@ import {
   moveManagedBooking,
   recordPlatformBooking,
   rotateBookingPageToken,
+  createBrandBookingPage,
+  listBookingPages,
   countUpcomingByAssignee,
   stampAssigneeByClaimId,
   stampAssigneeIfUnset,
@@ -1100,5 +1102,109 @@ describe("listRecentBookingsPage", () => {
     await expect(listRecentBookingsPage(BIZ, { now }, client)).rejects.toThrow(
       "listRecentBookingsPage: nope"
     );
+  });
+});
+
+describe("brand pages", () => {
+  const primary = { ...ROW, id: "page-1", is_primary: true, brand_name: null, slug: "scar-fairy" };
+
+  it("rejects a brand name that is too long", async () => {
+    await expect(upsertBookingPage(BIZ, { brandName: "x".repeat(81) })).rejects.toThrow(
+      /80 characters/
+    );
+  });
+
+  it("stores a trimmed brand name, and clears a blank one", async () => {
+    const named = fakeDb([
+      { data: primary, error: null },
+      { data: { ...primary, brand_name: "Aura" }, error: null }
+    ]);
+    await upsertBookingPage(BIZ, { brandName: "  Aura  " }, named.client);
+    expect(named.calls.find((c) => c.method === "update")?.args[0]).toMatchObject({
+      brand_name: "Aura"
+    });
+    const cleared = fakeDb([
+      { data: primary, error: null },
+      { data: primary, error: null }
+    ]);
+    await upsertBookingPage(BIZ, { brandName: "   " }, cleared.client);
+    expect(cleared.calls.find((c) => c.method === "update")?.args[0]).toMatchObject({
+      brand_name: null
+    });
+  });
+
+  it("lists pages and creates a second brand page", async () => {
+    const listed = fakeDb([{ data: [primary], error: null }]);
+    mockClientFactory.mockResolvedValue(listed.client);
+    expect(await listBookingPages(BIZ)).toEqual([primary]);
+
+    const empty = fakeDb([{ data: null, error: null }]);
+    expect(await listBookingPages(BIZ, empty.client)).toEqual([]);
+
+    const failed = fakeDb([{ data: null, error: { message: "nope" } }]);
+    await expect(listBookingPages(BIZ, failed.client)).rejects.toThrow("listBookingPages: nope");
+
+    await expect(createBrandBookingPage(BIZ, { brandName: "  ", slug: "aura-body" })).rejects.toThrow(
+      /1 to 80/
+    );
+    await expect(
+      createBrandBookingPage(BIZ, { brandName: "x".repeat(81), slug: "aura-body" })
+    ).rejects.toThrow(/1 to 80/);
+    await expect(createBrandBookingPage(BIZ, { brandName: "Aura", slug: "no" })).rejects.toThrow(
+      /not valid/
+    );
+
+    const none = fakeDb([{ data: [], error: null }]);
+    await expect(
+      createBrandBookingPage(BIZ, { brandName: "Aura", slug: "aura-body" }, none.client)
+    ).rejects.toThrow(/main booking page/);
+
+    const two = fakeDb([{ data: [primary, { ...primary, id: "page-2", is_primary: false }], error: null }]);
+    await expect(
+      createBrandBookingPage(BIZ, { brandName: "Aura", slug: "aura-body" }, two.client)
+    ).rejects.toThrow(/two booking pages/);
+
+    const onlySecondary = fakeDb([
+      { data: [{ ...primary, is_primary: false }], error: null },
+      { data: { ...primary, id: "page-2", is_primary: false, brand_name: "Aura", slug: "aura-body" }, error: null }
+    ]);
+    const createdFromSecondary = await createBrandBookingPage(
+      BIZ,
+      { brandName: "  Aura  ", slug: "aura-body" },
+      onlySecondary.client
+    );
+    expect(createdFromSecondary.slug).toBe("aura-body");
+    const insert = onlySecondary.calls.find((c) => c.method === "insert")?.args[0] as Record<
+      string,
+      unknown
+    >;
+    expect(insert.is_primary).toBe(false);
+    expect(insert.brand_name).toBe("Aura");
+    expect(insert.slug).toBe("aura-body");
+
+    const taken = fakeDb([
+      { data: [primary], error: null },
+      { data: null, error: { message: "uq_booking_pages_slug" } }
+    ]);
+    await expect(
+      createBrandBookingPage(BIZ, { brandName: "Aura", slug: "aura-body" }, taken.client)
+    ).rejects.toThrow(/already taken/);
+
+    const boom = fakeDb([
+      { data: [primary], error: null },
+      { data: null, error: { message: "denied" } }
+    ]);
+    await expect(
+      createBrandBookingPage(BIZ, { brandName: "Aura", slug: "aura-body" }, boom.client)
+    ).rejects.toThrow("createBrandBookingPage: denied");
+
+    const owned = fakeDb([
+      { data: [primary], error: null },
+      { data: { ...primary, id: "page-2", is_primary: false, brand_name: "Aura" }, error: null }
+    ]);
+    mockClientFactory.mockResolvedValue(owned.client);
+    const created = await createBrandBookingPage(BIZ, { brandName: "Aura", slug: "aura-body" });
+    expect(created.id).toBe("page-2");
+    expect(mockClientFactory).toHaveBeenCalled();
   });
 });

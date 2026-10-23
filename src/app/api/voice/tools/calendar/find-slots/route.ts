@@ -26,7 +26,8 @@ const argsSchema = z.object({
   durationMinutes: z.number().int().min(5).max(480).default(30),
   timezone: z.string().optional(),
   // Vagaro connections only: explicit service to search.
-  serviceId: z.string().max(120).optional()
+  serviceId: z.string().max(120).optional(),
+  meetingTypeId: z.string().uuid().optional()
 });
 
 export async function POST(request: Request) {

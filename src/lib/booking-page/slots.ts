@@ -24,6 +24,7 @@ import {
   DEFAULT_BUSINESS_HOURS,
   dayWindowMinutes
 } from "@/lib/business-profile/hours-window";
+import { capacitySlotOpen, type CapacityPlan } from "@/lib/booking-page/capacity";
 
 export type BusyBlock = { start: Date; end: Date };
 
@@ -61,6 +62,14 @@ export type ComputePublicSlotsInput = {
   timeOff: RosterTimeOffRange[];
   /** Start instants of existing bookings (dedupe ledger) for the daily cap. */
   existingBookingStarts: Date[];
+  /**
+   * Set only for a meeting that names resources. The caller has already
+   * removed our own hold windows from `busy`, so this check is the
+   * quantity rule on top of outside calendar busy.
+   */
+  capacity?: CapacityPlan | null;
+  /** The booking being moved, so its own holds do not block the new time. */
+  excludeDedupeId?: string;
 };
 
 export type PublicSlot = { startIso: string; endIso: string };
@@ -151,6 +160,17 @@ export function computePublicSlots(input: ComputePublicSlotsInput): PublicSlot[]
     const slotEnd = cursor + durationMs;
     const clear = padded.every((b) => slotEnd <= b.start || slotStart >= b.end);
     if (!clear) continue;
+
+    if (input.capacity && input.capacity.requirements.length > 0) {
+      const fit = capacitySlotOpen(
+        input.capacity,
+        { start, end: new Date(slotEnd) },
+        timezone,
+        policy.bufferMinutes,
+        input.excludeDedupeId
+      );
+      if (!fit.ok) continue;
+    }
 
     slots.push({
       startIso: start.toISOString(),

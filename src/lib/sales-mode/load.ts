@@ -99,6 +99,7 @@ export async function loadSalesModeState(
       .from("booking_pages")
       .select("enabled, slug, token")
       .eq("business_id", businessId)
+      .eq("is_primary", true)
       .maybeSingle(),
     // The cap on booking_meeting_types is 10. Read them all.
     db
