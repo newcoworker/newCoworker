@@ -142,7 +142,9 @@ describe("no em dashes (README writing rule)", () => {
       // file needs no line: it can only return one of the flow author's fixed
       // category values, never prose.)
       "supabase/functions/_shared/ai_flows/engine.ts",
-      "supabase/functions/_shared/do_not_contact.ts"
+      "supabase/functions/_shared/do_not_contact.ts",
+      // Outreach opt-out classifier. Its prompt is model-facing prose.
+      "src/lib/outreach/opt-out.ts"
     ];
     for (const rel of importWired) {
       const text = readFileSync(join(ROOT, rel), "utf8");

@@ -42,7 +42,9 @@ describe("fetchInboxWithThreads: Gmail", () => {
             headers: [
               { name: "From", value: "Beth Ranken <Beth@LizDev.com>" },
               { name: "Subject", value: "Re: NC Discovery Call w/ Liz" },
-              { name: "Message-Id", value: "<beth-1@mail>" }
+              { name: "Message-Id", value: "<beth-1@mail>" },
+              { name: "In-Reply-To", value: "<outreach.1@mail>" },
+              { name: "References", value: "<outreach.1@mail>" }
             ]
           }
         }
@@ -58,6 +60,8 @@ describe("fetchInboxWithThreads: Gmail", () => {
       fromEmail: "beth@lizdev.com",
       subject: "Re: NC Discovery Call w/ Liz",
       messageRef: "<beth-1@mail>",
+      inReplyTo: "<outreach.1@mail>",
+      references: "<outreach.1@mail>",
       receivedAt: new Date(1785024000000).toISOString()
     });
     expect(out[0].bodyText).toContain("12:00 PM EST");
@@ -135,6 +139,10 @@ describe("fetchInboxWithThreads: Microsoft Graph", () => {
             id: "g-1",
             conversationId: "conv-1",
             internetMessageId: "<beth-2@mail>",
+            internetMessageHeaders: [
+              { name: "In-Reply-To", value: "<outreach.2@mail>" },
+              { name: "References", value: "<outreach.2@mail> <older@mail>" }
+            ],
             subject: "Re: Discovery",
             from: { emailAddress: { address: "Beth@LizDev.com" } },
             // contentType absent on the wire is possible; the html branch
@@ -154,7 +162,9 @@ describe("fetchInboxWithThreads: Microsoft Graph", () => {
       id: "g-1",
       threadId: "conv-1",
       fromEmail: "beth@lizdev.com",
-      messageRef: "<beth-2@mail>"
+      messageRef: "<beth-2@mail>",
+      inReplyTo: "<outreach.2@mail>",
+      references: "<outreach.2@mail> <older@mail>"
     });
     expect(out[0].bodyText).toContain("12:00 PM");
     expect(out[0].bodyText).not.toContain("<b>");

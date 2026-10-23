@@ -151,7 +151,7 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
           {
             name: "email_importance",
             description:
-              "How much this needs Brian, 1-10, digits only. 1-2 bulk or ads; 3-4 routine notices; 5-6 a result we were waiting on, or a cost or policy change; 7-8 a customer or prospect awaiting a reply; 9-10 an outage, security problem, or failed payment. Judge the ask, not the sender's tone."
+              "How much this needs Brian, 1-10, digits only. 1-2 bulk or ads, never a human reply to outreach we sent; 3-4 routine notices; 5-6 a result we waited on, or a cost or policy change; 7-8 a customer or prospect awaiting a reply; 9-10 an outage, security problem, or failed payment."
           },
           {
             name: "email_gist",
@@ -285,7 +285,7 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
           {
             value: "automated_bulk",
             description:
-              "Bulk mail nobody ever needs to read again and that we are not already corresponding on: marketing, newsletters, product announcements, promotions, event invitations, vendor drip campaigns"
+              "Bulk mail we are not already corresponding on, never a reply to outreach we sent: marketing, newsletters, promotions, announcements, vendor drip"
           },
           /**
            * The middle rung, added Aug 17 2026 after the Zoom miss.

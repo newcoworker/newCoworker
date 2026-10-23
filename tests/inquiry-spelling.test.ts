@@ -64,6 +64,8 @@ function guardedFiles(): string[] {
     "vps/voice-bridge/src/intake.ts",
     // Owner-facing findings text from the website/Google outreach probe.
     "src/lib/outreach/probe.ts",
+    // The opt-out classifier prompt. The model reads this text.
+    "src/lib/outreach/opt-out.ts",
     // The llms.txt brief an AI assistant quotes back to a buyer.
     "src/lib/marketing/llms-content.ts",
     // Blog posts, weekly topic posts, and the weekly digest: AI-composed

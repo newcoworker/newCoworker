@@ -110,6 +110,7 @@ import { resolveRcsAgentId } from "../_shared/channel_settings.ts";
 import {
   buildClassifyPrompt,
   buildExtractionPrompt,
+  choiceAfterOutreachReplyGuard,
   CLASSIFY_UNCLEAR,
   parseClassifyChoice,
   buildNowScope,
@@ -6108,7 +6109,8 @@ async function classifyStep(
     if (e instanceof SpendCapError) return { kind: "fail", error: `classify: ${e.message}` };
     throw e;
   }
-  const choice = text === null ? CLASSIFY_UNCLEAR : parseClassifyChoice(text, action.categories);
+  const parsed = text === null ? CLASSIFY_UNCLEAR : parseClassifyChoice(text, action.categories);
+  const choice = choiceAfterOutreachReplyGuard(parsed, action.categories, action.text);
   scope.vars[action.saveAs] = choice;
   return { kind: "ok", result: { [action.saveAs]: choice } };
 }

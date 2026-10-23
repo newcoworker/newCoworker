@@ -1037,6 +1037,45 @@ export function parseExtractionJson(
 export const CLASSIFY_UNCLEAR = "unclear";
 
 /**
+ * Appended to windowText when the inbound message answers outreach we sent.
+ *
+ * A model hint is not a guarantee: the HQ inbox once filed "Take me off your
+ * list" as bulk mail. The worker remaps a bulk choice when this marker is in
+ * the text, so the category cannot stay bulk even if the model ignores it.
+ */
+export const OUTREACH_REPLY_MARKER =
+  "[outreach-reply] human reply to outbound outreach we sent; not bulk mail";
+
+function isBulkMailCategory(value: string): boolean {
+  const normalized = value.trim().toLowerCase();
+  return normalized === "automated_bulk" || normalized.includes("bulk");
+}
+
+/**
+ * A threaded reply to outreach we sent is never bulk mail. When the marker
+ * is present and the model picked a bulk category, move the choice to
+ * automated_notice (a silent label) when that category exists, otherwise
+ * the first non-bulk category, otherwise unclear. Never automated_important:
+ * that texts the owner, and an opt-out is not a page.
+ */
+export function choiceAfterOutreachReplyGuard(
+  choice: string,
+  categories: { value: string }[],
+  text: string
+): string {
+  if (!text.includes(OUTREACH_REPLY_MARKER)) return choice;
+  if (!isBulkMailCategory(choice)) return choice;
+  const notice = categories.find((category) => category.value === "automated_notice");
+  if (notice) return notice.value;
+  // automated_important texts the owner. An opt-out is a ledger update, not a page.
+  const other = categories.find(
+    (category) =>
+      !isBulkMailCategory(category.value) && category.value !== "automated_important"
+  );
+  return other ? other.value : CLASSIFY_UNCLEAR;
+}
+
+/**
  * Build the Gemini classification prompt: pick EXACTLY ONE category value for
  * the message. Kept in the same strict-JSON style as extraction so the same
  * response parsing/backoff plumbing serves both.

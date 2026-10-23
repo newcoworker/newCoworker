@@ -124,13 +124,16 @@ export function utcDayStartIso(now: Date): string {
  * Explicit instructions to stop. Deliberately narrow: every phrase here is a
  * request, not an opinion.
  *
- * "Not interested" and "no thanks" are NOT here, though they look like they
- * belong. They are ordinary replies, and treating them as opt-outs would
+ * Bare "not interested" and "no thanks" are NOT here, though they look like
+ * they belong. They are ordinary replies, and treating them as opt-outs would
  * permanently suppress a prospect who was mid-sentence ("not interested in the
  * booking part, but tell me about the texting") and stop the coworker from
  * answering. Nothing is lost by leaving them out: ANY reply cancels the
  * follow-up, because the nudge only chases silence. A real opt-out gets the
  * permanent treatment; a lukewarm reply gets a human answer.
+ *
+ * "not interested, remove" IS here. That sentence asks to be removed, which
+ * bare "not interested" does not, and "remove me" does not match it.
  */
 const STOP_PHRASES = [
   "unsubscribe",
@@ -141,7 +144,8 @@ const STOP_PHRASES = [
   "do not contact",
   "don't contact",
   "opt out",
-  "opt-out"
+  "opt-out",
+  "not interested, remove"
 ];
 
 /** Quote markers the common clients insert above the history they append. */

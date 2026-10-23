@@ -2,9 +2,10 @@
  * Prospecting: has this prospect already answered us some other way?
  *
  * The follow-up is scheduled off SILENCE, and until now the only thing that
- * counted as noise was an inbound email on an owned thread
- * (`noteProspectReply`, the sole writer of `replied_at`). Nothing else set it:
- * not a booking, not a call, not a meeting.
+ * counted as noise was an inbound email (`noteProspectReply` writes
+ * `replied_at` for an ordinary reply, and `suppressProspect` writes it for
+ * an unsubscribe link or an opt-out). Nothing else set it: not a booking,
+ * not a call, not a meeting.
  *
  * That is a real gap rather than a corner case, because the pitch itself
  * carries a booking-page link (`outreachSchedulingLink`). "Clicks the link,

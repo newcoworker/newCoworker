@@ -229,12 +229,20 @@ export async function pollEmailCoworker(
         // already replied reads as a machine talking over them. Also catches
         // "take me off your list", which suppresses rather than just records.
         // Best-effort, and independent of whether we answer below.
-        await noteProspectReply(
+        const replyOutcome = await noteProspectReply(
           businessId,
           [message.fromEmail, thread.correspondentEmail],
           message.bodyText,
           db
         );
+        // An opt-out is recorded and then left alone. Answering it would
+        // mail the person who just asked to be removed.
+        if (replyOutcome === "unsubscribed") {
+          await markThreadHandedOff(thread.id, db);
+          thread.handedOff = true;
+          result.handedOff += 1;
+          continue;
+        }
 
         // A batch can carry several replies on the SAME thread; once it is
         // handed off, the rest are the human's to answer (and re-alerting

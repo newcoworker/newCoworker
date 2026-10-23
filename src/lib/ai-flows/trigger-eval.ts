@@ -9,6 +9,7 @@
  */
 import { tenantEmailDomain } from "@/lib/email/tenant-mailbox";
 import type { TriggerCondition } from "@/lib/ai-flows/schema";
+import { OUTREACH_REPLY_MARKER } from "../../../supabase/functions/_shared/ai_flows/engine";
 
 const URL_RE = /https?:\/\/[^\s<>"')]+/i;
 
@@ -176,6 +177,16 @@ export type InboundEmailMessage = {
    * correspondence, which is never routine.
    */
   weRepliedOnThread?: boolean;
+  /** RFC In-Reply-To header, when the mailbox poller read one. */
+  inReplyTo?: string;
+  /** RFC References header, when the mailbox poller read one. */
+  references?: string;
+  /**
+   * True when this message answers outreach we sent (thread match or
+   * In-Reply-To / References). Stronger than the general thread marker:
+   * a human reply to a cold email is never bulk mail.
+   */
+  outreachReply?: boolean;
   receivedAt?: string;
 };
 
@@ -193,9 +204,13 @@ export function emailTriggerScope(
 ): TriggerScope {
   const bodyWindow = `${msg.subject}\n${msg.bodyText}`.slice(0, EMAIL_WINDOW_TEXT_MAX);
   // AFTER the body slice, so a long message cannot truncate the marker away.
-  const windowText = msg.weRepliedOnThread
+  // The outreach marker goes last for the same reason, and so a test that
+  // only sets weRepliedOnThread still sees the thread marker at the end.
+  let windowText = msg.weRepliedOnThread
     ? `${bodyWindow}\n\n${EMAIL_THREAD_REPLY_MARKER}`
     : bodyWindow;
+  if (msg.outreachReply) windowText = `${windowText}\n\n${OUTREACH_REPLY_MARKER}`;
+  const threadHasOurReply = Boolean(msg.weRepliedOnThread || msg.outreachReply);
   const connectionId = opts?.connectionId?.trim();
   const others = otherRecipients(
     msg.toRecipients,
@@ -207,7 +222,7 @@ export function emailTriggerScope(
     channel: "email",
     windowText,
     // Also a plain key, so a step can branch on it without parsing text.
-    thread_has_our_reply: msg.weRepliedOnThread ? "yes" : "no",
+    thread_has_our_reply: threadHasOurReply ? "yes" : "no",
     // The prospect, split so a send step can use them: `to` takes one address
     // and `cc` takes the rest (normalizeRecipients splits the comma string).
     others_to: others[0] ?? "",
