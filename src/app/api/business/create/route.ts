@@ -14,6 +14,7 @@ import { teamSizeBucketToInt } from "@/lib/onboarding/intakeOptions";
 import { createOnboardingToken, createPendingOwnerEmail } from "@/lib/onboarding/token";
 import { logger } from "@/lib/logger";
 import { ensureSignupAttribution } from "@/lib/marketing/signup-attribution-store";
+import { ensureHqSignedUpTag } from "@/lib/marketing/hq-signed-up-tag";
 import { z } from "zod";
 
 const schema = z.object({
@@ -43,6 +44,24 @@ const schema = z.object({
   /** IANA timezone auto-detected from the owner's browser; validated below. */
   timezone: z.string().trim().min(1).max(64).optional()
 });
+
+/**
+ * Tag the matching HQ contact `Signed up`.
+ *
+ * The anonymous questionnaire stores a pending `@onboarding.local`
+ * address on the business and sends the person's real email as
+ * `ownerEmail`. That form address is the match. Authenticated and
+ * verified-signup paths already hold the real address in `storedEmail`.
+ * Every tier reaches this route, including enterprise.
+ */
+async function tagHqLeadSignedUp(
+  storedEmail: string,
+  formEmail: string | undefined,
+  phone: string | null | undefined
+): Promise<void> {
+  const email = storedEmail.endsWith("@onboarding.local") ? (formEmail ?? null) : storedEmail;
+  await ensureHqSignedUpTag({ email, phone: phone ?? null });
+}
 
 export async function POST(request: Request) {
   try {
@@ -118,6 +137,7 @@ export async function POST(request: Request) {
           phone: coerceOwnerPhoneToE164(body.phone),
           cookieHeader: request.headers.get("cookie")
         });
+        await tagHqLeadSignedUp(ownerEmail, body.ownerEmail, coerceOwnerPhoneToE164(body.phone));
         return successResponse({ businessId: existing.id, onboardingToken });
       }
       logger.warn("business.create blocked: businessId already bound to a different owner", {
@@ -189,6 +209,7 @@ export async function POST(request: Request) {
       phone,
       cookieHeader: request.headers.get("cookie")
     });
+    await tagHqLeadSignedUp(ownerEmail, body.ownerEmail, phone);
 
     return successResponse({ businessId: business.id, onboardingToken });
   } catch (err) {

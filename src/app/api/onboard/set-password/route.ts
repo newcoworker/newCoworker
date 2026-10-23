@@ -9,6 +9,7 @@ import { resolveUiLocale } from "@/lib/i18n/resolve-locale";
 import { setUserUiLocale } from "@/lib/db/user-preferences";
 import { getBusiness } from "@/lib/db/businesses";
 import { parseStoredAttribution } from "@/lib/marketing/signup-attribution";
+import { ensureHqSignedUpTag } from "@/lib/marketing/hq-signed-up-tag";
 import { resolveBusinessCountry } from "@/lib/plans/business-country";
 import { createEmailVerificationToken } from "@/lib/email/verification-token";
 import { logger } from "@/lib/logger";
@@ -193,6 +194,13 @@ export async function POST(request: Request) {
         sessionId: body.sessionId,
         businessId,
         userId: created.user.id
+      });
+
+      // The account now exists. Match the HQ contact by the Stripe email
+      // and the business phone and add `Signed up`. Never throws.
+      await ensureHqSignedUpTag({
+        email: ownerEmail,
+        phone: bizRow?.phone ?? null
       });
 
       // Clickwrap ledger row for the account-creation form: the checkbox is

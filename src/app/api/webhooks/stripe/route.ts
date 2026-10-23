@@ -46,6 +46,7 @@ import {
 } from "@/lib/db/customer-profiles";
 import { getBusiness, recordWhiteGlovePurchase, setBusinessCustomerProfile, updateBusinessOwnerEmailIfPending } from "@/lib/db/businesses";
 import { copyAttributionMetadataToCustomer } from "@/lib/marketing/signup-attribution";
+import { ensureHqSignedUpTag } from "@/lib/marketing/hq-signed-up-tag";
 import {
   getWhiteGloveOffer,
   markWhiteGloveOfferPaid,
@@ -1408,6 +1409,32 @@ async function dispatchAutoCancelOnPaymentFailure(params: {
   }
 }
 
+/**
+ * Match the payer to an HQ contact and add `Signed up`.
+ *
+ * Phone comes from the business row when the checkout named one. A lookup
+ * failure still tags by email. Never throws: activation must not depend
+ * on the HQ contact write.
+ */
+async function tagHqSignedUpFromCheckout(
+  businessId: string | undefined,
+  email: string | null
+): Promise<void> {
+  let phone: string | null = null;
+  if (businessId) {
+    try {
+      const biz = await getBusiness(businessId);
+      phone = biz?.phone ?? null;
+    } catch (err) {
+      logger.warn("checkout activation: signed up tag phone lookup failed", {
+        businessId,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
+  }
+  await ensureHqSignedUpTag({ email, phone });
+}
+
 async function activateCheckoutSession(session: Stripe.Checkout.Session, eventId: string) {
   // Enterprise deals are mode=subscription but must NOT run the default
   // signup activation below: no lifetime-cap accounting (the deal is
@@ -1600,6 +1627,12 @@ async function activateCheckoutSession(session: Stripe.Checkout.Session, eventId
       });
     }
   }
+
+  // A paid membership is a signup. Tag before the missing-row return below
+  // so a paid session still matches the HQ contact when local subscription
+  // linkage is absent. changePlan, resubscribe, and the non-membership
+  // checkout kinds returned above and do not land here.
+  await tagHqSignedUpFromCheckout(businessId, sessionCustomerEmail);
 
   if (!existing) {
     logger.warn("checkout activation skipped: no local subscription row found", {

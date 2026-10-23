@@ -9,9 +9,13 @@ vi.mock("@/lib/supabase/server", () => ({
 vi.mock("@/lib/account/email-change", () => ({
   reconcilePendingEmailChange: vi.fn().mockResolvedValue(undefined)
 }));
+vi.mock("@/lib/marketing/hq-signed-up-tag", () => ({
+  ensureHqSignedUpTag: vi.fn()
+}));
 
 import { createSupabaseServerClient, createSupabaseServiceClient } from "@/lib/supabase/server";
 import { GET } from "@/app/api/auth/callback/route";
+import { ensureHqSignedUpTag } from "@/lib/marketing/hq-signed-up-tag";
 
 /** A user with an `email` identity always passes the gate untouched. */
 const passwordUser = {
@@ -72,6 +76,7 @@ describe("api/auth/callback", () => {
     vi.clearAllMocks();
     mockServerClient();
     mockServiceClient(true);
+    vi.mocked(ensureHqSignedUpTag).mockResolvedValue(0);
   });
 
   it("redirects to safe relative path and preserves query params", async () => {
@@ -97,6 +102,7 @@ describe("api/auth/callback", () => {
     const res = await GET(callbackRequest("redirectTo=%2Fdashboard"));
     expect(res.headers.get("location")).toBe("http://localhost:3000/dashboard");
     expect(createSupabaseServiceClient).not.toHaveBeenCalled();
+    expect(ensureHqSignedUpTag).not.toHaveBeenCalled();
   });
 
   describe("OAuth account gate", () => {
@@ -109,6 +115,7 @@ describe("api/auth/callback", () => {
       expect(res.headers.get("location")).toBe("http://localhost:3000/login?error=no_account");
       expect(signOut).toHaveBeenCalled();
       expect(deleteUser).toHaveBeenCalledWith("orphan-1");
+      expect(ensureHqSignedUpTag).not.toHaveBeenCalled();
     });
 
     it("refuses an older orphan without deleting anything", async () => {
@@ -178,6 +185,7 @@ describe("api/auth/callback", () => {
 
       expect(res.headers.get("location")).toBe("http://localhost:3000/onboard");
       expect(deleteUser).not.toHaveBeenCalled();
+      expect(ensureHqSignedUpTag).toHaveBeenCalledWith({ email: "owner@example.com" });
     });
 
     it("allows the sign-in when the exchange produced no user", async () => {

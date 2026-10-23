@@ -3138,6 +3138,66 @@ runtime in `_shared/pipelines/lifecycle.ts`, the Next-side wrapper in
 `src/lib/pipelines/lifecycle-hooks.ts`. Existing leads are backfilled per
 tenant by a one-shot, which fires no hooks and edits no flows.
 
+## Stopping a follow-up when a lead signs up or books
+
+A nurture run that is parked on a wait, or queued on a later send, stops
+when a trunk `goal` step ahead of it sees a matching event. The run jumps
+to that goal, the wait is cleared (`respond_by_at` goes null, status
+returns to `queued`), and every step from the parked step up to the goal
+is recorded skipped (`goal_jump`). That includes a wait that lives inside
+a branch `else` and the follow-up send after it. A goal behind the current
+step cannot cancel that step, and a goal inside a branch is never a jump
+target.
+
+Say "skip if tagged Signed up or booked" with one trunk goal placed AFTER
+the wait and AFTER the follow-up you want canceled. Last step is the usual
+place when the point is to stop:
+
+```json
+{
+  "id": "s_goal_booked",
+  "type": "goal",
+  "label": "Signed up or booked",
+  "events": [
+    { "kind": "appointment_booked" },
+    { "kind": "tag_added", "tag": "Signed up" },
+    { "kind": "tag_added", "tag": "Booked" }
+  ]
+}
+```
+
+`appointment_booked` fires when a booking lands. `tag_added` fires when
+that exact tag is newly written on the contact (case-insensitive). A tag
+the contact already has does not fire again.
+
+**`Signed up` is written on the HQ business only.** Completing
+the onboarding questionnaire (`/onboard/questionnaire`, any tier and any
+billing period, including enterprise) or creating an account matches HQ
+contacts by email and by phone and adds the tag where it is missing. The
+match ignores the pending `@onboarding.local` placeholder. Account creation
+covers the post-payment password step, the Stripe membership checkout
+webhook (not a plan change, a resubscribe, or an add-on charge), and an
+auth callback that actually exchanged a code (email confirmation, or an
+OAuth sign-in that was allowed through). The write goes through the
+ordinary tag hooks, so a goal watching `Signed up` jumps.
+
+**`Booked` is the pipeline stage tag**, not a second tag system. The
+booking page asks for it after the contact row exists, in both platform
+mode and provider mode, and again on a same-slot retry. A first-time
+visitor used to miss it because the lifecycle call ran before the contact
+was filed and came back `no_contact`. Forward-only means a contact already
+at or past Booked keeps the tag. The write still requires
+`auto_lifecycle_stages` and a pipeline stage named Booked, same as every
+other lifecycle moment in the table above.
+
+The live HQ flow `Meta lead follow-up`
+(`9686a395-fc10-48da-a201-436983ee0650`) already has `s_goal_booked` on the
+trunk after `s_phone_gate` (whose else holds `s_wait_reply` and
+`s_followup_book`). That goal currently watches only `appointment_booked`.
+Extending its `events` list to the three events above is what makes a
+`Signed up` or `Booked` tag cancel the 24h wait and the follow-up. This
+repo does not edit that live row.
+
 ## Meeting minutes that act: classify the call, then move the lead
 
 Zoom meeting minutes used to land in Documents and stop there. Every meeting

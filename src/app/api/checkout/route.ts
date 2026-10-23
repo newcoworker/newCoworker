@@ -27,6 +27,7 @@ import { getOnboardingDraft } from "@/lib/db/onboarding-drafts";
 import { validatePromotionCode } from "@/lib/promotions/validate";
 import { resolveMembershipPackAddons } from "@/lib/billing/membership-pack-addons";
 import { ensureSignupAttribution } from "@/lib/marketing/signup-attribution-store";
+import { ensureHqSignedUpTag } from "@/lib/marketing/hq-signed-up-tag";
 import { stripeMetadataFromAttribution } from "@/lib/marketing/signup-attribution";
 
 const schema = z.object({
@@ -503,6 +504,15 @@ export async function POST(request: Request) {
           })
         )
       }
+    });
+
+    // Questionnaire completion, every tier and period this route accepts
+    // (starter and standard, monthly, annual, and biennial). Enterprise
+    // never reaches here; /api/business/create tags that path. Idempotent
+    // with the create-route tag.
+    await ensureHqSignedUpTag({
+      email: customerEmail ?? null,
+      phone: draftPhone ?? feeBusiness?.phone ?? null
     });
 
     return successResponse({ checkoutUrl: session.url });

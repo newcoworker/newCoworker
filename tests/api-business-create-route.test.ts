@@ -21,6 +21,9 @@ vi.mock("@/lib/logger", () => ({
 vi.mock("@/lib/marketing/signup-attribution-store", () => ({
   ensureSignupAttribution: vi.fn()
 }));
+vi.mock("@/lib/marketing/hq-signed-up-tag", () => ({
+  ensureHqSignedUpTag: vi.fn()
+}));
 
 import { POST } from "@/app/api/business/create/route";
 import { getAuthUser, verifySignupIdentity } from "@/lib/auth";
@@ -32,6 +35,7 @@ import {
 } from "@/lib/db/businesses";
 import { createOnboardingToken, createPendingOwnerEmail } from "@/lib/onboarding/token";
 import { ensureSignupAttribution } from "@/lib/marketing/signup-attribution-store";
+import { ensureHqSignedUpTag } from "@/lib/marketing/hq-signed-up-tag";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
 const PENDING_EMAIL = `pending+${BIZ}@onboarding.local`;
@@ -74,6 +78,7 @@ beforeEach(() => {
     created_at: new Date().toISOString()
   } as never);
   vi.mocked(ensureSignupAttribution).mockResolvedValue(null);
+  vi.mocked(ensureHqSignedUpTag).mockResolvedValue(0);
 });
 
 describe("/api/business/create, anonymous Stripe-first flow", () => {
@@ -96,6 +101,24 @@ describe("/api/business/create, anonymous Stripe-first flow", () => {
     expect(createBusiness).toHaveBeenCalledWith(
       expect.objectContaining({ phone: "+16026951142" })
     );
+    expect(ensureHqSignedUpTag).toHaveBeenCalledWith({
+      email: "owner@example.com",
+      phone: "+16026951142"
+    });
+  });
+
+  it("tags the HQ contact for an enterprise questionnaire too", async () => {
+    const res = await POST(
+      jsonRequest(baseBody({ tier: "enterprise", phone: "+1 602 555 0100" }))
+    );
+    expect(res.status).toBe(200);
+    expect(createBusiness).toHaveBeenCalledWith(
+      expect.objectContaining({ tier: "enterprise", phone: "+16025550100" })
+    );
+    expect(ensureHqSignedUpTag).toHaveBeenCalledWith({
+      email: "owner@example.com",
+      phone: "+16025550100"
+    });
   });
 
   it("seeds default_customer_language 'es' for a Mexican signup (+52 phone)", async () => {
@@ -131,6 +154,7 @@ describe("/api/business/create, anonymous Stripe-first flow", () => {
     expect(body.error.code).toBe("VALIDATION_ERROR");
     expect(body.error.message).toContain("area code");
     expect(createBusiness).not.toHaveBeenCalled();
+    expect(ensureHqSignedUpTag).not.toHaveBeenCalled();
   });
 
   it("idempotent retry with a legacy junk phone still succeeds (validation runs only on the INSERT path, which persists it)", async () => {
@@ -156,6 +180,10 @@ describe("/api/business/create, anonymous Stripe-first flow", () => {
     expect(ensureSignupAttribution).toHaveBeenCalledWith(
       expect.objectContaining({ businessId: BIZ, phone: null })
     );
+    expect(ensureHqSignedUpTag).toHaveBeenCalledWith({
+      email: "owner@example.com",
+      phone: null
+    });
   });
 
   it("blank/absent phone stays optional, no phone persisted, no rejection", async () => {
@@ -209,6 +237,7 @@ describe("/api/business/create, anonymous Stripe-first flow", () => {
     expect(body.ok).toBe(false);
     expect(body.error.code).toBe("CONFLICT");
     expect(createBusiness).not.toHaveBeenCalled();
+    expect(ensureHqSignedUpTag).not.toHaveBeenCalled();
   });
 });
 
@@ -234,6 +263,10 @@ describe("/api/business/create, authenticated path", () => {
     expect(createBusiness).toHaveBeenCalledWith(
       expect.objectContaining({ ownerEmail: "owner@example.com" })
     );
+    expect(ensureHqSignedUpTag).toHaveBeenCalledWith({
+      email: "owner@example.com",
+      phone: null
+    });
   });
 
   it("is idempotent for the authenticated path when the existing row's owner matches the session email", async () => {

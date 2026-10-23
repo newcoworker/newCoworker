@@ -70,6 +70,9 @@ vi.mock("@/lib/db/employees", () => ({
 }));
 vi.mock("@/lib/db/zoom-connections", () => ({ getActiveZoomConnectionId: vi.fn() }));
 vi.mock("@/lib/customer-memory/capture-contact", () => ({ ensureCapturedContact: vi.fn() }));
+vi.mock("@/lib/pipelines/lifecycle-hooks", () => ({
+  fireLifecycleStage: vi.fn(async () => "written")
+}));
 vi.mock("@/lib/supabase/server", () => ({ createSupabaseServiceClient: vi.fn() }));
 vi.mock("@/lib/calendar-tools/booking-dedupe", () => ({
   claimBookingDedupe: vi.fn(),
@@ -154,6 +157,7 @@ import { getBusiness, isGoogleMeetEnabled } from "@/lib/db/businesses";
 import { listTeamMembers, listTimeOff, markMemberOffered } from "@/lib/db/employees";
 import { getActiveZoomConnectionId } from "@/lib/db/zoom-connections";
 import { ensureCapturedContact } from "@/lib/customer-memory/capture-contact";
+import { fireLifecycleStage } from "@/lib/pipelines/lifecycle-hooks";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import {
   claimBookingDedupe,
@@ -243,6 +247,7 @@ const mockZoom = vi.mocked(getActiveZoomConnectionId);
 const mockMeetEnabled = vi.mocked(isGoogleMeetEnabled);
 const mockBook = vi.mocked(bookCalendarAppointment);
 const mockCapture = vi.mocked(ensureCapturedContact);
+const mockLifecycle = vi.mocked(fireLifecycleStage);
 const mockMembers = vi.mocked(listTeamMembers);
 const mockTimeOff = vi.mocked(listTimeOff);
 const mockMarkOffered = vi.mocked(markMemberOffered);
@@ -291,6 +296,7 @@ beforeEach(() => {
   mockBusy.mockResolvedValue({ busy: [], complete: true });
   mockClientFactory.mockResolvedValue(ledgerDb({ data: [], error: null }));
   mockCapture.mockResolvedValue({ created: true });
+  mockLifecycle.mockResolvedValue("written");
   mockSlotClaim.mockResolvedValue({ kind: "claimed", id: "claim-1" });
   mockSlotRelease.mockResolvedValue(undefined);
   mockListStarts.mockResolvedValue([]);
@@ -956,6 +962,10 @@ describe("submitPublicBooking", () => {
       expect.objectContaining({ intakeAnswers: null })
     );
     expect(mockConfirmationEmail).not.toHaveBeenCalled();
+    expect(mockCapture).not.toHaveBeenCalled();
+    expect(mockLifecycle).toHaveBeenCalledWith(BIZ, "+14805550100", "booked", {
+      dedupeSuffix: "booking-page:+14805550100:2026-01-05T16:00:00.000Z"
+    });
 
     // The retry also settles the assignment, or a shared page's booking
     // stays unassigned forever and skews the round-robin counts.
@@ -1705,6 +1715,12 @@ describe("submitPublicBooking", () => {
       channel: "booking_page",
       sourceTag: BOOKING_PAGE_SOURCE_TAG
     });
+    expect(mockLifecycle).toHaveBeenCalledWith(BIZ, "+14805550100", "booked", {
+      dedupeSuffix: "booking-page:+14805550100:2026-01-05T16:00:00.000Z"
+    });
+    expect(mockLifecycle.mock.invocationCallOrder[0]).toBeGreaterThan(
+      mockCapture.mock.invocationCallOrder[0]
+    );
   });
 
   it("omits the note line when empty and nulls missing booking-core extras", async () => {
@@ -1808,6 +1824,12 @@ describe("submitPublicBooking", () => {
         })
       );
       expect(mockCapture).toHaveBeenCalledTimes(1);
+      expect(mockLifecycle).toHaveBeenCalledWith(BIZ, "+14805550100", "booked", {
+        dedupeSuffix: "booking-page:+14805550100:2026-01-05T16:00:00.000Z"
+      });
+      expect(mockLifecycle.mock.invocationCallOrder[0]).toBeGreaterThan(
+        mockCapture.mock.invocationCallOrder[0]
+      );
       expect(mockSlotRelease).not.toHaveBeenCalled();
     });
 
@@ -1822,6 +1844,10 @@ describe("submitPublicBooking", () => {
         order.push("capture");
         return undefined as never;
       });
+      mockLifecycle.mockImplementation(async () => {
+        order.push("lifecycle");
+        return "written";
+      });
       mockStampContact.mockImplementation(async () => {
         order.push("stamp");
         return true;
@@ -1833,7 +1859,7 @@ describe("submitPublicBooking", () => {
 
       await submitPublicBooking(TOKEN, VALID);
 
-      expect(order).toEqual(["capture", "stamp", "alert"]);
+      expect(order).toEqual(["capture", "lifecycle", "stamp", "alert"]);
     });
 
     it("a resubmit alerts only AFTER its contact re-stamp, like the primary path", async () => {

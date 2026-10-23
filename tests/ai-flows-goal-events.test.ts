@@ -582,4 +582,121 @@ describe("applyGoalEvent with a dedupeKey (a retryable delivery)", () => {
     expect(updates.some((c) => c.args[1] === "rEnqueued")).toBe(false);
     expect(updates.some((c) => c.args[1] === "rOther")).toBe(true);
   });
+
+  it("a tag or a booking cancels a wait inside a branch else and the follow-up after it", async () => {
+    // HQ Meta lead follow-up shape: the 24h wait and the booking text live
+    // in a branch else, and the goal sits on the trunk after that branch.
+    // A run parked on the wait, or already queued on the follow-up, jumps
+    // to the goal and the steps in between are skipped.
+    const branch: FlowStep = {
+      id: "s_phone_gate",
+      type: "branch",
+      question: "phone?",
+      branches: [
+        {
+          id: "arm",
+          label: "Has phone",
+          condition: { var: "has_phone", equals: "yes" },
+          steps: [sms("s_arm")]
+        }
+      ],
+      else: [
+        {
+          id: "s_wait_reply",
+          type: "wait_for_reply",
+          phoneVar: "lead_phone",
+          saveAs: "reply_text",
+          timeoutMinutes: 1440
+        },
+        sms("s_followup_book")
+      ]
+    };
+    const stop = goal("s_goal_booked", [
+      { kind: "appointment_booked" },
+      { kind: "tag_added", tag: "Signed up" },
+      { kind: "tag_added", tag: "Booked" }
+    ]);
+    const steps = [branch, stop];
+
+    const parked = makeDb([
+      {
+        data: [
+          runRow({
+            status: "awaiting_reply",
+            current_step: 2,
+            context: {
+              vars: { lead_phone: LEAD },
+              waiting_reply: { from: LEAD, save_as: "reply_text", marker: "__waited_s_wait_reply" },
+              respond_by_at: "2026-10-24T00:00:00.000Z"
+            }
+          })
+        ],
+        error: null
+      },
+      { data: [flowRow("f1", steps)], error: null },
+      { data: [{ id: "r1" }], error: null },
+      { data: null, error: null },
+      { data: null, error: null }
+    ]);
+    expect(
+      await applyGoalEvent(parked.db, BIZ, LEAD, { kind: "tag_added", tag: "Signed up" })
+    ).toEqual({ jumpedRuns: 1 });
+    const parkedUpdate = parked.calls.find((c) => c.name === "update" && c.table === "ai_flow_runs")!
+      .args[0] as Record<string, unknown>;
+    expect(parkedUpdate.status).toBe("queued");
+    expect(parkedUpdate.current_step).toBe(4);
+    expect(parkedUpdate.respond_by_at).toBeNull();
+    const parkedCtx = parkedUpdate.context as {
+      vars: Record<string, unknown>;
+      waiting_reply: Record<string, unknown>;
+    };
+    expect(parkedCtx.waiting_reply.result).toBe(GOAL_JUMP_SKIP);
+    expect(parkedCtx.vars[goalReachedVar("s_goal_booked")]).toBe("tag_added");
+    expect(parkedCtx.vars.__waited_s_wait_reply).toBe("1");
+    const parkedSkips = parked.calls.filter((c) => c.name === "upsert");
+    expect(parkedSkips.map((c) => (c.args[0] as { step_index: number }).step_index)).toEqual([2, 3]);
+
+    const queuedSend = makeDb([
+      { data: [runRow({ status: "queued", current_step: 3 })], error: null },
+      { data: [flowRow("f1", steps)], error: null },
+      { data: [{ id: "r1" }], error: null },
+      { data: null, error: null }
+    ]);
+    expect(
+      await applyGoalEvent(queuedSend.db, BIZ, LEAD, { kind: "appointment_booked" })
+    ).toEqual({ jumpedRuns: 1 });
+    const sendUpdate = queuedSend.calls.find((c) => c.name === "update" && c.table === "ai_flow_runs")!
+      .args[0] as Record<string, unknown>;
+    expect(sendUpdate.current_step).toBe(4);
+    const sendSkips = queuedSend.calls.filter((c) => c.name === "upsert");
+    expect(sendSkips).toHaveLength(1);
+    expect(sendSkips[0].args[0]).toMatchObject({
+      step_index: 3,
+      step_type: "send_sms",
+      status: "skipped"
+    });
+
+    const bookedTag = makeDb([
+      {
+        data: [runRow({ status: "awaiting_reply", current_step: 2, context: { vars: {} } })],
+        error: null
+      },
+      { data: [flowRow("f1", steps)], error: null },
+      { data: [{ id: "r1" }], error: null },
+      { data: null, error: null },
+      { data: null, error: null }
+    ]);
+    expect(
+      await applyGoalEvent(bookedTag.db, BIZ, LEAD, { kind: "tag_added", tag: "booked" })
+    ).toEqual({ jumpedRuns: 1 });
+
+    const otherTag = makeDb([
+      { data: [runRow({ status: "awaiting_reply", current_step: 2 })], error: null },
+      { data: [flowRow("f1", steps)], error: null }
+    ]);
+    expect(
+      await applyGoalEvent(otherTag.db, BIZ, LEAD, { kind: "tag_added", tag: "Engaged" })
+    ).toEqual({ jumpedRuns: 0 });
+    expect(otherTag.calls.some((c) => c.name === "update")).toBe(false);
+  });
 });

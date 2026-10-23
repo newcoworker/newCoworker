@@ -26,6 +26,9 @@ vi.mock("@/lib/email/client", () => ({
 vi.mock("@/lib/db/businesses", () => ({
   getBusiness: vi.fn()
 }));
+vi.mock("@/lib/marketing/hq-signed-up-tag", () => ({
+  ensureHqSignedUpTag: vi.fn()
+}));
 vi.mock("@/lib/db/user-preferences", () => ({
   setUserUiLocale: vi.fn()
 }));
@@ -56,6 +59,7 @@ import { rateLimitDurable } from "@/lib/rate-limit";
 import { getStripe } from "@/lib/stripe/client";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { getBusiness } from "@/lib/db/businesses";
+import { ensureHqSignedUpTag } from "@/lib/marketing/hq-signed-up-tag";
 import { setUserUiLocale } from "@/lib/db/user-preferences";
 
 const VALID_PASSWORD = "Hunter2-strong";
@@ -116,6 +120,7 @@ describe("api/onboard/set-password route", () => {
     mockStripeSession();
     vi.mocked(recordAcceptance).mockResolvedValue();
     vi.mocked(getBusiness).mockResolvedValue(null);
+    vi.mocked(ensureHqSignedUpTag).mockResolvedValue(0);
     vi.mocked(rateLimitDurable).mockResolvedValue({
       success: true,
       limit: 10,
@@ -231,6 +236,10 @@ describe("api/onboard/set-password route", () => {
     // findAuthUserIdByEmail is only consulted on the duplicate-email
     // failure path, never on the happy path.
     expect(vi.mocked(findAuthUserIdByEmail)).not.toHaveBeenCalled();
+    expect(ensureHqSignedUpTag).toHaveBeenCalledWith({
+      email: VALID_EMAIL,
+      phone: null
+    });
     // The post-mint verification email goes to the Stripe session's
     // verified email, through the (mocked) email client, never the
     // live Resend SDK.
@@ -264,6 +273,10 @@ describe("api/onboard/set-password route", () => {
     );
     expect(response.status).toBe(200);
     expect(vi.mocked(setUserUiLocale)).toHaveBeenCalledWith("user-mx", "es");
+    expect(ensureHqSignedUpTag).toHaveBeenCalledWith({
+      email: VALID_EMAIL,
+      phone: "+525512345678"
+    });
     // First dashboard paint is Spanish without waiting on a DB read.
     expect(response.headers.get("set-cookie") ?? "").toContain("NEXT_LOCALE=es");
     // The verification email follows the seeded locale (Spanish subject).
@@ -361,6 +374,7 @@ describe("api/onboard/set-password route", () => {
     expect(body.ok).toBe(false);
     expect(body.error.code).toBe("CONFLICT");
     expect(admin.updateUserById).not.toHaveBeenCalled();
+    expect(ensureHqSignedUpTag).not.toHaveBeenCalled();
   });
 
   it("returns 409 CONFLICT on a same-session retry race (Call 1 succeeded, Call 2 finds the email taken)", async () => {

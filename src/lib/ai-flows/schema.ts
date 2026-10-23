@@ -1724,8 +1724,11 @@ const nonBranchStepMembers = [
   // GHL-style Goal Event checkpoint: when a watched external milestone lands
   // for the run's lead (replied / appointment booked / tag added / claimed),
   // the run fast-forwards to this step and everything in between is skipped
-  // (goal_jump), "stop nurturing people who already converted". Trunk-only
-  // and tag-required-for-tag_added are enforced in validateDefinitionSemantics.
+  // (goal_jump), including a pending wait and a later send. "Skip if tagged
+  // Signed up or booked" is one trunk goal AFTER those steps, watching
+  // appointment_booked plus tag_added "Signed up" and tag_added "Booked".
+  // Trunk-only and tag-required-for-tag_added are enforced in
+  // validateDefinitionSemantics.
   z.object({
     id: stepId,
     type: z.literal("goal"),
