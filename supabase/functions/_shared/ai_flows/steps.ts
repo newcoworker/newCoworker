@@ -15,6 +15,7 @@ import {
   isPlaceholderLeadName,
   normalizeMxToE164,
   normalizeNanpToE164,
+  LEAD_EMAIL_KEYS,
   renderTemplate,
   type PhoneCountry
 } from "./engine.ts";
@@ -965,27 +966,15 @@ function normalizeFlowRecipients(templates: string[] | undefined, scope: StepSco
 }
 
 /**
- * A var that holds the lead's own email address, not an owner or teammate
- * address. `email` alone is the lead on older flows. Owner, agent, team, and
- * staff keys stay internal even when the word email is in the name.
+ * A var that holds the lead's own email address. The list is the same one
+ * the contact-filing path uses (`LEAD_EMAIL_KEYS`): seller, buyer, invitee,
+ * and the rest, not only keys that contain "lead". Owner, agent, team, and
+ * staff addresses are not on that list, so those emails keep the internal
+ * vendor name.
  */
 function isLeadEmailKey(key: string): boolean {
   const normalized = key.toLowerCase();
-  if (normalized === "email") return true;
-  if (!normalized.includes("email")) return false;
-  if (
-    normalized.includes("owner") ||
-    normalized.includes("agent") ||
-    normalized.includes("team") ||
-    normalized.includes("staff")
-  ) {
-    return false;
-  }
-  return (
-    normalized.includes("lead") ||
-    normalized.includes("contact") ||
-    normalized.includes("customer")
-  );
+  return LEAD_EMAIL_KEYS.some((candidate) => candidate === normalized);
 }
 
 /**
@@ -1260,12 +1249,10 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
       // "Hi !" greeting in the customer-facing text (bug-hunt round 4).
       const body = renderTemplate(step.body, scope, { collapseEmpty: true }).trim();
       if (!body) return { ok: false, error: "send_sms: body is empty after templating" };
-      // Plain `to` and a group reply both reach the lead. Named teammates
-      // returned above with the raw body, which is the owner alert.
-      const leadBody = leadFacingCopy(body);
-      const leadQuiet = quiet
-        ? { ...quiet, emailSubject: leadFacingCopy(quiet.emailSubject) }
-        : undefined;
+      // Leave the vendor name in the body. A plain `to` can be a templated
+      // roster number (`{{vars.claimed_agent_phone}}`), and only the worker
+      // can tell that from a lead. It rewrites after the roster check.
+      // Named teammates already returned above with the raw template.
       // Group reply: recipients come from the inbound thread roster, not `to`.
       // Everyone in trigger.participants except our own business number
       // (trigger.to), de-duped, preserving order.
@@ -1295,8 +1282,8 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
             kind: "send_sms",
             to: recipients[0],
             recipients,
-            body: leadBody,
-            ...(leadQuiet ? { quiet: leadQuiet } : {}),
+            body,
+            ...(quiet ? { quiet } : {}),
             ...(mediaUrl ? { mediaUrl } : {}),
             ...shot
           }
@@ -1341,8 +1328,8 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
         action: {
           kind: "send_sms",
           to,
-          body: leadBody,
-          ...(leadQuiet ? { quiet: leadQuiet } : {}),
+          body,
+          ...(quiet ? { quiet } : {}),
           ...(mediaUrl ? { mediaUrl } : {}),
           ...shot
         }
@@ -1441,9 +1428,9 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
           action: { kind: "send_whatsapp", to: "", body: step.body, toRef: step.toRef }
         };
       }
-      const waBody = leadFacingCopy(
-        renderTemplate(step.body, scope, { collapseEmpty: true }).trim()
-      );
+      // Same as SMS: the worker rewrites after it knows the recipient is a
+      // lead. A templated roster number must keep the internal vendor name.
+      const waBody = renderTemplate(step.body, scope, { collapseEmpty: true }).trim();
       if (!waBody) {
         return { ok: false, error: "send_whatsapp: body is empty after templating" };
       }

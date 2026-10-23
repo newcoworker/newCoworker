@@ -6,6 +6,7 @@ import {
   leadSourceSpeechInstruction,
   midCallLeadBrief,
   publicLeadSourceName,
+  textForLead,
   type PublicLeadSourceOverrides
 } from "../supabase/functions/_shared/leads/public_lead_source";
 
@@ -91,6 +92,28 @@ describe("applyLeadFacingSourceNames", () => {
   });
 });
 
+describe("textForLead", () => {
+  const spoken = "We're following up on your inquiry through ReferralExchange.";
+
+  it("uses the public site name for a lead and keeps the vendor name for a teammate", () => {
+    expect(textForLead(spoken, true)).toBe(
+      "We're following up on your inquiry through RealEstateAgents.com."
+    );
+    for (const variant of ["Referral Exchange", "referralexchange", "referral-exchange"]) {
+      expect(textForLead(`inquiry through ${variant}`, true)).toBe(
+        "inquiry through RealEstateAgents.com"
+      );
+    }
+    expect(textForLead(spoken, false)).toBe(spoken);
+    expect(textForLead("Your ReferralExchange inquiry", true)).toBe(
+      "Your RealEstateAgents.com inquiry"
+    );
+    expect(textForLead("Clever lead", true, { Clever: "ListWithClever.com" })).toBe(
+      "ListWithClever.com lead"
+    );
+  });
+});
+
 describe("leadSourceSpeechInstruction", () => {
   it("is empty with no mentions, one sentence for one source, and collapses duplicates", () => {
     expect(leadSourceSpeechInstruction([])).toBe("");
@@ -166,7 +189,8 @@ describe("public lead source lockstep", () => {
       "utf8"
     );
     expect(steps).toContain("leadFacingCopy");
-    expect(worker).toContain("applyLeadFacingSourceNames");
+    expect(worker).toContain("textForLead");
+    expect(worker).not.toContain("applyLeadFacingSourceNames");
     expect(sms).toContain("applyLeadFacingSourceNames");
     expect(sms).toContain("leadSourceSpeechInstruction");
     expect(intake).toContain("applyLeadFacingSourceNames");

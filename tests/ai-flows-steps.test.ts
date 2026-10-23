@@ -3119,26 +3119,23 @@ describe("reply_to_comment: owner-facing copy names the right network", () => {
 describe("planStep: public lead source name on lead-facing copy", () => {
   const spoken = "We're following up on your inquiry through ReferralExchange.";
 
-  it("rewrites a lead SMS, including spaced and dashed vendor names", () => {
+  it("leaves the vendor name in a planned SMS so a roster number can stay internal", () => {
     const step = {
       id: "sms",
       type: "send_sms",
-      to: "+16025550100",
+      to: "{{vars.claimed_agent_phone}}",
       body: spoken
     } as FlowStep;
-    const plan = planStep(step, {});
-    expect(plan.ok && plan.action.kind === "send_sms" && plan.action.body).toBe(
-      "We're following up on your inquiry through RealEstateAgents.com."
+    const plan = planStep(step, { vars: { claimed_agent_phone: "+16025550100" } });
+    expect(plan.ok && plan.action.kind === "send_sms" && plan.action.body).toBe(spoken);
+    const literal = planStep(
+      { id: "sms", type: "send_sms", to: "+16025550100", body: spoken } as FlowStep,
+      {}
     );
-    for (const variant of ["Referral Exchange", "referralexchange", "referral-exchange"]) {
-      const variantPlan = planStep({ ...step, body: `inquiry through ${variant}` } as FlowStep, {});
-      expect(variantPlan.ok && variantPlan.action.kind === "send_sms" && variantPlan.action.body).toBe(
-        "inquiry through RealEstateAgents.com"
-      );
-    }
+    expect(literal.ok && literal.action.kind === "send_sms" && literal.action.body).toBe(spoken);
   });
 
-  it("rewrites the after-hours email subject of that same lead text", () => {
+  it("leaves the after-hours email subject for the worker to rewrite", () => {
     const step = {
       id: "sms",
       type: "send_sms",
@@ -3153,7 +3150,7 @@ describe("planStep: public lead source name on lead-facing copy", () => {
     } as FlowStep;
     const plan = planStep(step, {});
     expect(plan.ok && plan.action.kind === "send_sms" && plan.action.quiet?.emailSubject).toBe(
-      "Your RealEstateAgents.com inquiry"
+      "Your ReferralExchange inquiry"
     );
   });
 
@@ -3217,6 +3214,22 @@ describe("planStep: public lead source name on lead-facing copy", () => {
     expect(owner.ok && owner.action.kind === "send_email" && owner.action.subject).toBe(
       "QT ReferralExchange"
     );
+
+    for (const key of ["seller_email", "buyer_email", "invitee_email"] as const) {
+      const planned = planStep(
+        {
+          id: "e",
+          type: "send_email",
+          to: "{{vars." + key + "}}",
+          subject: "Hi",
+          body: spoken
+        } as FlowStep,
+        { vars: { [key]: "lead@x.com" } }
+      );
+      expect(planned.ok && planned.action.kind === "send_email" && planned.action.body).toContain(
+        "RealEstateAgents.com"
+      );
+    }
   });
 
   it("treats email, contact_email, and customer_email vars as the lead", () => {
@@ -3273,9 +3286,7 @@ describe("planStep: public lead source name on lead-facing copy", () => {
       { id: "w", type: "send_whatsapp", to: "+16025550100", body: spoken } as FlowStep,
       {}
     );
-    expect(wa.ok && wa.action.kind === "send_whatsapp" && wa.action.body).toContain(
-      "RealEstateAgents.com"
-    );
+    expect(wa.ok && wa.action.kind === "send_whatsapp" && wa.action.body).toBe(spoken);
     const agent = planStep(
       {
         id: "w",

@@ -33,12 +33,14 @@ Lead-facing surfaces that call `applyLeadFacingSourceNames`: intake opener
 and system instruction (including the customer memory note and the recent
 interactions timeline), customer receptionist flow-context block, the
 mid-call coordinator cue (`midCallLeadBrief`), the SMS coworker customer
-preamble and the fresh-thread flow-answer note, planner lead SMS (body and
-quiet-hours email subject), lead email subject and body (only when `to`
-matches a lead email var), lead WhatsApp, public comment replies, document
-share messages, and the voicemail script (TTS reads the stored script, so
-plan time is the rewrite). The worker send path applies the same function
-again for contact-ref bodies rendered only there. A second pass is a no-op.
+preamble and the fresh-thread flow-answer note, lead email subject and body
+(only when `to` matches a key in `LEAD_EMAIL_KEYS`, including seller_email,
+buyer_email, and invitee_email), public comment replies, document share
+messages, and the voicemail script (TTS reads the stored script, so plan
+time is the rewrite). SMS and WhatsApp stay raw in the planner. The worker
+calls `textForLead` only after it knows the recipient is not a roster
+teammate, and a group reply is always lead-facing because the lead is in
+the thread. A second pass is a no-op.
 Staff SMS and staff calls keep the internal name.
 
 Teammate sends (`toAgentName`, a roster match, `toRef` to an employee) and

@@ -122,6 +122,21 @@ export function publicLeadSourceName(
  * name keeps its own spelling. A second pass is a no-op, which is what lets
  * the planner and the send path both apply this.
  */
+/**
+ * Prose for one send. A lead gets the public site name. A teammate or the
+ * owner keeps the internal vendor name. SMS and WhatsApp call this only
+ * after the worker knows which of those the recipient is: the planner
+ * cannot tell a templated roster number from a lead number.
+ */
+export function textForLead(
+  text: string,
+  toLead: boolean,
+  overrides?: PublicLeadSourceOverrides | null
+): string {
+  if (!toLead) return text;
+  return applyLeadFacingSourceNames(text, overrides).text;
+}
+
 export function applyLeadFacingSourceNames(
   text: string,
   overrides?: PublicLeadSourceOverrides | null

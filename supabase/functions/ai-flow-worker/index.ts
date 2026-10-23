@@ -277,7 +277,7 @@ import {
 } from "../_shared/ai_flows/follow_up_reply.ts";
 import { applyLifecycleStage } from "../_shared/pipelines/lifecycle.ts";
 import { leadSourceLabel } from "../_shared/leads/source_label.ts";
-import { applyLeadFacingSourceNames } from "../_shared/leads/public_lead_source.ts";
+import { textForLead } from "../_shared/leads/public_lead_source.ts";
 import {
   duplicateLeadRunExists,
   flowDedupesLeadRuns,
@@ -6752,7 +6752,7 @@ async function sendWhatsAppStep(
     (await activeRosterMemberByPhone(supabase, run.business_id, toE164)) != null;
   // Contact-ref bodies are rendered in this function, after the planner.
   // Teammate WhatsApp keeps the internal vendor name.
-  if (!internalAgentSend) bodyText = applyLeadFacingSourceNames(bodyText).text;
+  if (!internalAgentSend) bodyText = textForLead(bodyText, true);
   let redirectedToOwner = false;
   if (internalAgentSend) {
     const filtered = await filterFlowAlertPhones(supabase, run.business_id, [toE164]);
@@ -7233,13 +7233,16 @@ async function sendSmsStep(
   // up by text") carries the untextable note once a lead text has been
   // skipped as unreachable, same honesty rule as notify_owner. Lead-facing
   // bodies are never annotated: the note is about the lead, for the team.
-  if (internalAgentSend) bodyText = withUntextableSmsNote(bodyText, scope.vars);
-  // Lead texts and the after-hours email of the same text. A teammate text
-  // keeps the internal vendor name. Idempotent with the planner rewrite.
-  if (!internalAgentSend) {
-    bodyText = applyLeadFacingSourceNames(bodyText).text;
+  // A group reply includes the lead, even when the first number is a
+  // teammate, so it uses the public name. A 1:1 teammate text does not.
+  const groupSend = Boolean(action.recipients && action.recipients.length > 0);
+  if (internalAgentSend && !groupSend) bodyText = withUntextableSmsNote(bodyText, scope.vars);
+  // The planner left the vendor name in place. Rewrite only once the
+  // recipient is known to be a lead (or a group the lead is in).
+  if (!internalAgentSend || groupSend) {
+    bodyText = textForLead(bodyText, true);
     if (action.quiet) {
-      action.quiet.emailSubject = applyLeadFacingSourceNames(action.quiet.emailSubject).text;
+      action.quiet.emailSubject = textForLead(action.quiet.emailSubject, true);
     }
   }
   // Lead-contact quiet hours: inside the configured overnight window the lead
@@ -7325,7 +7328,10 @@ async function sendSmsStep(
   // (the planner already excluded our own DID). Diverges enough from the 1:1
   // path, recipient list, per-recipient opt-out, array `to`, to live on its
   // own.
-  if (action.recipients && action.recipients.length > 0) {
+  if (groupSend) {
+    // sendGroupSmsStep reads action.body, not the local bodyText the quiet
+    // hours email already used. Copy the public-name text across.
+    action.body = bodyText;
     return await sendGroupSmsStep(supabase, run, index, scope, action);
   }
   // Group sends are lead-side and already returned. A teammate text skips
