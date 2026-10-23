@@ -14,6 +14,7 @@ import { CalendlyIntegrationCard } from "@/components/dashboard/CalendlyIntegrat
 import { SetmoreIntegrationCard } from "@/components/dashboard/SetmoreIntegrationCard";
 import { CaldavIntegrationCard } from "@/components/dashboard/CaldavIntegrationCard";
 import { MetaIntegrationCard } from "@/components/dashboard/MetaIntegrationCard";
+import { AgelessIntegrationCard } from "@/components/dashboard/AgelessIntegrationCard";
 import { WhatsAppIntegrationCard } from "@/components/dashboard/WhatsAppIntegrationCard";
 import { GoogleMeetToggle } from "@/components/dashboard/GoogleMeetToggle";
 import { ZoomIntegrationCard } from "@/components/dashboard/ZoomIntegrationCard";
@@ -206,6 +207,8 @@ function IntegrationBody({
       return (
         <MetaIntegrationCard businessId={businessId} initialConnection={ctx.metaConnection} />
       );
+    case "ageless":
+      return <AgelessIntegrationCard businessId={businessId} />;
     case "whatsapp":
       return (
         <WhatsAppIntegrationCard
