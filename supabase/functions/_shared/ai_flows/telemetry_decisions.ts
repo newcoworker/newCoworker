@@ -63,7 +63,25 @@ export const OFFER_REPLY_DECISION = {
    * re-opens; we said the reminders already stopped. Without this the reply
    * fell through to an unrelated lapsed offer (Jason Ellis, 2026-09-02).
    */
-  owner_direct_ack: "owner_direct_ack"
+  owner_direct_ack: "owner_direct_ack",
+  /**
+   * "1, <name>" matched a warm call past the 24h late-claim window (and
+   * inside 7 days). Nothing was dialed: the owner was told to reply CALL.
+   */
+  expired_warm_call: "expired_warm_call",
+  /** Same reply matched an expired offer that cannot restart a warm call. */
+  expired_offer_closed: "expired_offer_closed",
+  /** "1, <name>" fit two expired leads. Nothing was dialed; we asked which. */
+  expired_claim_ambiguous: "expired_claim_ambiguous",
+  /**
+   * "1, <name>" parsed, and no live, late, or expired lead matched. The
+   * owner was asked what they meant instead of the text being relayed.
+   */
+  expired_claim_unmatched: "expired_claim_unmatched",
+  /** The owner replied CALL and the warm-call step was queued again. */
+  warm_call_restart: "warm_call_restart",
+  /** CALL lost the reopen race. */
+  warm_call_restart_raced: "warm_call_restart_raced"
 } as const;
 
 export type OfferReplyDecision =

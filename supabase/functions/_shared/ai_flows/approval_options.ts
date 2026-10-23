@@ -172,9 +172,9 @@ export function approvalModifyForReply(
   if (redraftStepIndex === null) return null;
   const note = reply.trim();
   if (!note) return null;
-  // Same digit rule the owner-reply relay uses (_shared/contact_reply_mode.ts
-  // isRelayableOwnerReply), stated here too because this module is imported by
-  // the worker as well as the webhook.
+  // Bare 1-2 digit replies belong to approvalOptionForReply. A digit-led
+  // claim such as "1, Fred Stewart" is consumed before this function runs
+  // (it never reaches a modify note, and it is not relayed to a contact).
   if (/^\d{1,2}$/.test(note)) return null;
   return { redraftStepIndex, note };
 }

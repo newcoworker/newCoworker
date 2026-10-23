@@ -45,7 +45,7 @@ describe("bare digit binds to the lead offer before an approval", () => {
     expect(digitBlock).toContain("approvalDecisionAck");
     expect(digitBlock).toContain("warmCallClaimAck");
     expect(digitBlock).toContain('.limit(10)');
-    expect(webhook.split("warmCallClaimAck(").length - 1).toBe(2);
+    expect(webhook.split("warmCallClaimAck(").length - 1).toBe(3);
     expect(webhook.split("countWaitingReplies: false").length - 1).toBe(2);
   });
 });
