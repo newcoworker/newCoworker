@@ -520,7 +520,11 @@ describe("square payments", () => {
     use({ data: payment({ status: "fulfilling", updated_at: new Date(NOW).toISOString() }), error: null });
     await expect(claimSquarePaymentFulfillment("pay-1", NOW)).resolves.toMatchObject({ decision: "wait" });
     use({ data: payment({ status: "failed" }), error: null });
-    await expect(claimSquarePaymentFulfillment("pay-1", NOW)).resolves.toMatchObject({ decision: "ignore" });
+    use({ data: payment({ status: "fulfilling" }), error: null });
+    await expect(claimSquarePaymentFulfillment("pay-1", NOW)).resolves.toMatchObject({ decision: "claim" });
+    use({ data: payment({ status: "canceled" }), error: null });
+    use({ data: payment({ status: "fulfilling" }), error: null });
+    await expect(claimSquarePaymentFulfillment("pay-1", NOW)).resolves.toMatchObject({ decision: "claim" });
 
     use({
       data: payment({ status: "fulfilling", updated_at: new Date(NOW - 2 * 60 * 1000).toISOString() }),

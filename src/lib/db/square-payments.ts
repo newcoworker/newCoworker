@@ -322,8 +322,10 @@ export async function setSquarePaymentStatus(
 }
 
 /**
- * Move a pending (or a stale fulfilling) row to fulfilling. A fresh
- * fulfilling row belongs to a webhook that is still working: wait.
+ * Move a pending, failed, canceled, or stale fulfilling row to fulfilling.
+ * A fresh fulfilling row belongs to a webhook that is still working: wait.
+ * Failed and canceled rows are reopened because the Square link can still
+ * be paid after we closed the row.
  */
 export async function claimSquarePaymentFulfillment(
   id: string,
@@ -335,10 +337,11 @@ export async function claimSquarePaymentFulfillment(
   if (row.status === "booked" || row.status === "refunded" || row.status === "needs_refund") {
     return { decision: "already", row };
   }
-  const stale =
-    row.status === "fulfilling" && now - Date.parse(row.updated_at) >= 2 * 60 * 1000;
-  if (row.status !== "pending" && !stale) {
-    return { decision: row.status === "fulfilling" ? "wait" : "ignore", row };
+  if (
+    row.status === "fulfilling" &&
+    now - Date.parse(row.updated_at) < 2 * 60 * 1000
+  ) {
+    return { decision: "wait", row };
   }
   const db = client ?? (await createSupabaseServiceClient());
   const { data, error } = await db

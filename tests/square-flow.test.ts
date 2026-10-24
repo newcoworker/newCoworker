@@ -463,6 +463,23 @@ describe("square webhook", () => {
       })
     ).resolves.toBe("ok");
 
+    vi.mocked(findSquarePaymentForWebhook).mockResolvedValueOnce(row({ status: "canceled" }) as never);
+    vi.mocked(claimSquarePaymentFulfillment).mockResolvedValueOnce({
+      decision: "claim",
+      row: row({ status: "fulfilling" }) as never
+    });
+    vi.mocked(parseSquareBookingIntent).mockReturnValue(input.intent);
+    vi.mocked(submitPaidSquareBooking).mockResolvedValueOnce({ ok: false, detail: "slot_taken" });
+    vi.mocked(getActiveSquareConnection).mockResolvedValueOnce(null);
+    await expect(
+      processSquareWebhook({
+        type: "payment.updated",
+        merchant_id: "M",
+        data: { object: { payment: { id: "P", status: "COMPLETED" } } }
+      })
+    ).resolves.toBe("ok");
+    expect(setSquarePaymentStatus).toHaveBeenCalledWith("pay-1", "needs_refund", { squarePaymentId: "P" });
+
     vi.mocked(findSquarePaymentForWebhook).mockResolvedValueOnce(row() as never);
     await expect(
       processSquareWebhook({

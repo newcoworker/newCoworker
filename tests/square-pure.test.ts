@@ -382,12 +382,13 @@ describe("square payloads", () => {
       data: { object: { refund: { payment_id: "P", status: "COMPLETED" } } }
     })).toMatchObject({ paymentId: "P", refundStatus: "COMPLETED", orderId: null });
 
-    for (const status of ["booked", "refunded", "needs_refund", "canceled"]) {
+    for (const status of ["booked", "refunded", "needs_refund"]) {
       expect(paymentEventAction(status, "COMPLETED")).toBe("ignore");
     }
     expect(paymentEventAction("pending", "COMPLETED")).toBe("fulfill");
     expect(paymentEventAction("fulfilling", "COMPLETED")).toBe("fulfill");
-    expect(paymentEventAction("failed", "COMPLETED")).toBe("ignore");
+    expect(paymentEventAction("failed", "COMPLETED")).toBe("fulfill");
+    expect(paymentEventAction("canceled", "COMPLETED")).toBe("fulfill");
     expect(paymentEventAction("pending", "FAILED")).toBe("fail");
     expect(paymentEventAction("fulfilling", "CANCELED")).toBe("fail");
     expect(paymentEventAction("failed", "FAILED")).toBe("ignore");

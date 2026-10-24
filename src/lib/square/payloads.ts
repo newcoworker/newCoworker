@@ -311,19 +311,22 @@ export function parseSquarePaymentEvent(body: unknown): {
 
 export type SquarePaymentEventAction = "fulfill" | "fail" | "ignore";
 
-/** What a payment webhook should do given the row we already stored. */
+/**
+ * What a payment webhook should do given the row we already stored.
+ *
+ * A completed charge on a failed or canceled row still has to be booked
+ * or refunded. The Square link stays payable after our hold ends, after
+ * a failed payment event, and after disconnect cancels the row.
+ */
 export function paymentEventAction(currentStatus: string, squareStatus: string): SquarePaymentEventAction {
   if (
     currentStatus === "booked" ||
     currentStatus === "refunded" ||
-    currentStatus === "needs_refund" ||
-    currentStatus === "canceled"
+    currentStatus === "needs_refund"
   ) {
     return "ignore";
   }
-  if (squareStatus === "COMPLETED") {
-    return currentStatus === "pending" || currentStatus === "fulfilling" ? "fulfill" : "ignore";
-  }
+  if (squareStatus === "COMPLETED") return "fulfill";
   if (squareStatus === "FAILED" || squareStatus === "CANCELED") {
     return currentStatus === "pending" || currentStatus === "fulfilling" ? "fail" : "ignore";
   }
