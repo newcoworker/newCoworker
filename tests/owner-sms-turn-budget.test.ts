@@ -43,7 +43,8 @@ describe("owner SMS worker handoff", () => {
     expect(WORKER).toContain("OWNER_SMS_FALLBACK_PREAMBLE");
     expect(WORKER).toContain("coerceOwnerFallbackReply");
     expect(WORKER).toContain("recordDeferredOwnerAsk");
-    expect(WORKER).toContain("platformOwnsOwnerTurn");
+    expect(WORKER).toContain("abortedOwnerTurnShouldStandDown");
+    expect(WORKER).toContain('select("status, last_error, rowboat_reply_cached")');
     expect(WORKER).toContain("jobId: args.jobId");
     expect(WORKER).toContain("sms_owner_operator_deferred");
     for (const reason of OWNER_FALLBACK_REASONS) {

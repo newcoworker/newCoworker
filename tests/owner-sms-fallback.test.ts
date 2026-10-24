@@ -11,6 +11,7 @@ import {
   OWNER_OPERATOR_OVER_CAP_MARKER,
   OWNER_SMS_DEFERRED_ALERT_KIND,
   ownerFallbackClaimsAWrite,
+  abortedOwnerTurnShouldStandDown,
   ownerOperatorRetryDisposition,
   platformOwnsOwnerTurn,
   recordDeferredOwnerAsk,
@@ -121,6 +122,69 @@ describe("platformOwnsOwnerTurn", () => {
     expect(platformOwnsOwnerTurn(OWNER_OPERATOR_FALLBACK_MARKER)).toBe(false);
     expect(platformOwnsOwnerTurn(null)).toBe(false);
     expect(platformOwnsOwnerTurn(undefined)).toBe(false);
+  });
+});
+
+describe("abortedOwnerTurnShouldStandDown", () => {
+  const processing = {
+    status: "processing",
+    lastError: null,
+    replyCached: null
+  };
+
+  it("falls back when the reread shows this attempt still owns a bare processing row", () => {
+    expect(abortedOwnerTurnShouldStandDown(null)).toBe(false);
+    expect(abortedOwnerTurnShouldStandDown(processing)).toBe(false);
+    expect(
+      abortedOwnerTurnShouldStandDown({ ...processing, replyCached: "   " })
+    ).toBe(false);
+    expect(
+      abortedOwnerTurnShouldStandDown({ ...processing, lastError: "something else" })
+    ).toBe(false);
+  });
+
+  it("stands down once the platform has released the job or cached a reply", () => {
+    expect(
+      abortedOwnerTurnShouldStandDown({
+        status: "pending",
+        lastError: null,
+        replyCached: "Hours are 9 to 5."
+      })
+    ).toBe(true);
+    expect(
+      abortedOwnerTurnShouldStandDown({
+        status: "done",
+        lastError: "staff_mode_off",
+        replyCached: null
+      })
+    ).toBe(true);
+    expect(
+      abortedOwnerTurnShouldStandDown({
+        ...processing,
+        replyCached: "Hours are 9 to 5."
+      })
+    ).toBe(true);
+  });
+
+  it("stands down while the marker says the platform already decided", () => {
+    expect(
+      abortedOwnerTurnShouldStandDown({
+        ...processing,
+        lastError: OWNER_OPERATOR_INFLIGHT_MARKER
+      })
+    ).toBe(true);
+    expect(
+      abortedOwnerTurnShouldStandDown({
+        ...processing,
+        lastError: OWNER_OPERATOR_FALLBACK_MARKER
+      })
+    ).toBe(true);
+    expect(
+      abortedOwnerTurnShouldStandDown({
+        ...processing,
+        lastError: OWNER_OPERATOR_OVER_CAP_MARKER
+      })
+    ).toBe(true);
   });
 });
 

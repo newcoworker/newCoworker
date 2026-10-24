@@ -141,10 +141,10 @@ import {
   smsInboundModelBudgetMs
 } from "../_shared/sms_inbound_budget.ts";
 import {
+  abortedOwnerTurnShouldStandDown,
   coerceOwnerFallbackReply,
   interpretOwnerOperatorResponse,
   ownerOperatorRetryDisposition,
-  platformOwnsOwnerTurn,
   recordDeferredOwnerAsk,
   shouldQueueOwnerFallback,
   type OwnerOperatorPayload
@@ -348,8 +348,9 @@ async function queueOwnerFallbackAsk(
 }
 
 /**
- * True when this same attempt's platform turn is still finishing. A read
- * error answers false so the owner is not left with silence.
+ * True when this invocation must not send. The platform turn may still be
+ * finishing, or it may already have cached a reply and released the job.
+ * A read error answers false so the owner is not left with silence.
  */
 async function platformStillOwnsJob(
   supabase: SupabaseClient,
@@ -357,15 +358,27 @@ async function platformStillOwnsJob(
 ): Promise<boolean> {
   const { data, error } = await supabase
     .from("sms_inbound_jobs")
-    .select("last_error")
+    .select("status, last_error, rowboat_reply_cached")
     .eq("id", jobId)
     .maybeSingle();
   if (error) {
     console.error("owner operator inflight reread", error);
     return false;
   }
-  const lastError = (data as { last_error?: string | null } | null)?.last_error;
-  return platformOwnsOwnerTurn(lastError);
+  const row = data as {
+    status?: string | null;
+    last_error?: string | null;
+    rowboat_reply_cached?: string | null;
+  } | null;
+  return abortedOwnerTurnShouldStandDown(
+    row
+      ? {
+          status: row.status ?? null,
+          lastError: row.last_error ?? null,
+          replyCached: row.rowboat_reply_cached ?? null
+        }
+      : null
+  );
 }
 
 // --- Booking-status context (customer calendar state in the preamble) ------
@@ -2179,8 +2192,9 @@ serve(async (req: Request) => {
             operator.reason === "request_failed" &&
             (await platformStillOwnsJob(supabase, job.id))
           ) {
-            // The abort landed after the route had already accepted the turn.
-            // Rowboat here would answer beside the platform reply.
+            // The abort landed after the route had already accepted the turn,
+            // including a turn that already finished and cleared its inflight
+            // marker. Rowboat here would answer beside the cached platform reply.
             await telemetryRecord(supabase, "sms_owner_operator_deferred", {
               job_id: job.id,
               business_id: job.business_id

@@ -105,6 +105,39 @@ export function platformOwnsOwnerTurn(lastError: string | null | undefined): boo
   return lastError === OWNER_OPERATOR_INFLIGHT_MARKER;
 }
 
+/**
+ * After the worker aborts the owner-sms-turn call, the platform may already
+ * have finished that same attempt. A finished turn clears the inflight
+ * marker, caches its reply, and sets the job back to pending, so an inflight
+ * check alone looks unowned. Sending the Rowboat fallback from this
+ * invocation would text the owner again when the next claim delivers the
+ * cached reply.
+ *
+ * Stand down when this attempt no longer owns a processing row, when a reply
+ * is already cached, or when the platform has stamped inflight, fallback, or
+ * over-cap. A missing row is not evidence the platform finished, so the
+ * caller still falls back and the owner is not left in silence.
+ */
+export function abortedOwnerTurnShouldStandDown(
+  snapshot: {
+    status: string | null;
+    lastError: string | null;
+    replyCached: string | null;
+  } | null
+): boolean {
+  if (!snapshot) return false;
+  if (snapshot.status !== "processing") return true;
+  if ((snapshot.replyCached ?? "").trim().length > 0) return true;
+  if (platformOwnsOwnerTurn(snapshot.lastError)) return true;
+  if (
+    snapshot.lastError === OWNER_OPERATOR_FALLBACK_MARKER ||
+    snapshot.lastError === OWNER_OPERATOR_OVER_CAP_MARKER
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /** Failed attempts are queued. A spend-cap refusal and a config skip are not. */
 export function shouldQueueOwnerFallback(reason: string): boolean {
   return reason === "http_error" || reason === "bad_payload" || reason === "request_failed";
