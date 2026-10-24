@@ -42,8 +42,10 @@ import {
 import {
   PUBLIC_SLOT_CLAIM_KEY,
   dailyCapReached,
+  enabledPageForMeeting,
   listSlotsForBusiness
 } from "@/lib/booking-page/service";
+import { meetingUsesResources, moveBookingCapacity } from "@/lib/booking-page/capacity-booking";
 import { getBookingPageForBusiness } from "@/lib/booking-page/db";
 import type { BookingPageRow } from "@/lib/booking-page/db";
 import {
@@ -133,10 +135,13 @@ async function resolve(rawToken: string): Promise<Resolved | null> {
   if (!token) return null;
   const row = await getBookingByManageToken(token);
   if (!row) return null;
-  const [page, business] = await Promise.all([
-    getBookingPageForBusiness(row.business_id),
-    getBusiness(row.business_id)
+  const [business, enabled] = await Promise.all([
+    getBusiness(row.business_id),
+    enabledPageForMeeting(row.business_id, row.meeting_type_id)
   ]);
+  // A disabled primary page still describes an old booking. The slot walk
+  // refuses that page on its own.
+  const page = enabled ?? (await getBookingPageForBusiness(row.business_id));
   return {
     row,
     durationMinutes: row.duration_minutes ?? DEFAULT_DURATION_MINUTES,
@@ -329,7 +334,9 @@ export async function rescheduleManagedBooking(
     const slots = await listSlotsForBusiness(resolved.row.business_id, resolved.durationMinutes, {
       // Their own appointment must not block the move, or count against the
       // day's cap for it.
-      excludeStartIso: resolved.row.start_at
+      excludeStartIso: resolved.row.start_at,
+      excludeDedupeId: resolved.row.id,
+      ...(resolved.row.meeting_type_id ? { meetingTypeId: resolved.row.meeting_type_id } : {})
     });
     if (!slots.ok) return { ok: false, detail: "change_failed" };
     const offered = slots.slots.some((s) => new Date(s.startIso).getTime() === startMs);
@@ -341,11 +348,17 @@ export async function rescheduleManagedBooking(
       // Slot-scoped claim before the write, exactly like the public submit:
       // the availability read above can be stale, and without this two
       // people can land on the same start.
-      const claim = await claimBookingDedupe(
+      const sharesSlot = await meetingUsesResources(
         resolved.row.business_id,
-        PUBLIC_SLOT_CLAIM_KEY,
-        newStartIso
+        resolved.row.meeting_type_id
       );
+      const claim = sharesSlot
+        ? null
+        : await claimBookingDedupe(
+            resolved.row.business_id,
+            PUBLIC_SLOT_CLAIM_KEY,
+            newStartIso
+          );
       if (claim && claim.kind !== "claimed") return { ok: false, detail: "slot_taken" };
       const releaseClaim = async () => {
         if (claim?.kind === "claimed") await releaseBookingDedupe(claim.id);
@@ -365,9 +378,25 @@ export async function rescheduleManagedBooking(
         await releaseClaim();
         return { ok: false, detail: "slot_taken" };
       }
+      const gate = await moveBookingCapacity(
+        resolved.row.id,
+        new Date(newStartIso),
+        new Date(endIso)
+      );
+      if (!gate.ok) {
+        await releaseClaim();
+        return { ok: false, detail: "slot_taken" };
+      }
       try {
         await moveManagedBooking(resolved.row.id, newStartIso);
       } catch (err) {
+        if (gate.constrained) {
+          await moveBookingCapacity(
+            resolved.row.id,
+            new Date(resolved.row.start_at),
+            new Date(new Date(resolved.row.start_at).getTime() + resolved.durationMinutes * 60_000)
+          );
+        }
         await releaseClaim();
         throw err;
       }

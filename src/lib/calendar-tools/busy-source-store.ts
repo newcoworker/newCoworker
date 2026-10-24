@@ -74,6 +74,7 @@ async function readAccessRow(businessId: string): Promise<AccessRow | null> {
       "busy_source_refs, calendar_read_exclusions, calendar_write_extras, calendar_access_migrated, calendar_write_account_ref, calendar_owner_write_suppressed"
     )
     .eq("business_id", businessId)
+    .eq("is_primary", true)
     .maybeSingle();
   if (error) throw new Error(`readCalendarAccess: ${error.message}`);
   return (data as AccessRow | null) ?? null;
@@ -173,6 +174,7 @@ async function writeCalendarAccess(
       updated_at: new Date().toISOString()
     })
     .eq("business_id", businessId)
+    .eq("is_primary", true)
     .select("id")
     .maybeSingle();
   if (error) throw new Error(`saveCalendarAccess: ${error.message}`);

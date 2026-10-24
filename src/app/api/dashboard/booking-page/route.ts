@@ -25,7 +25,8 @@ import {
   listRecentBookingsPage,
   listUpcomingBookingsPage,
   rotateBookingPageToken,
-  upsertBookingPage
+  upsertBookingPage,
+  createBrandBookingPage
 } from "@/lib/booking-page/db";
 import {
   labelUpcomingGuestWithoutContact,
@@ -63,10 +64,18 @@ const patchSchema = z.object({
   assignmentMode: z.enum(["any", "round_robin", "fixed", "broadcast"]).optional(),
   employeeId: z.string().uuid().nullable().optional(),
   notifyAssignee: z.boolean().optional(),
-  intakeQuestions: z.array(z.unknown()).max(20).optional()
+  intakeQuestions: z.array(z.unknown()).max(20).optional(),
+  brandName: z.string().max(80).nullable().optional()
 });
 
-const actionSchema = z.object({ action: z.literal("rotate") });
+const actionSchema = z.discriminatedUnion("action", [
+  z.object({ action: z.literal("rotate") }),
+  z.object({
+    action: z.literal("brand"),
+    brandName: z.string().min(1).max(80),
+    slug: z.string().min(1).max(80)
+  })
+]);
 
 /**
  * Guest name plus contact link. A contacts read failure must not take the
@@ -232,14 +241,24 @@ export async function POST(request: Request) {
       return errorResponse("CONFLICT", "Too many requests, please wait a moment.", 429);
     }
 
-    actionSchema.parse(await request.json());
+    const body = actionSchema.parse(await request.json());
     const existing = await getBookingPageForBusiness(businessId);
     if (!existing) {
-      return errorResponse("NOT_FOUND", "Set up the booking page before rotating its link.");
+      return errorResponse("NOT_FOUND", "Set up the booking page before changing it.");
+    }
+    if (body.action === "brand") {
+      const page = await createBrandBookingPage(businessId, {
+        brandName: body.brandName,
+        slug: body.slug
+      });
+      return successResponse({ page });
     }
     const page = await rotateBookingPageToken(businessId);
     return successResponse({ page });
   } catch (error) {
+    if (error instanceof BookingPageValidationError) {
+      return errorResponse("VALIDATION_ERROR", error.message);
+    }
     return handleRouteError(error);
   }
 }

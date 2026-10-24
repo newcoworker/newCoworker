@@ -10343,6 +10343,7 @@ async function warmCallStep(
     .from("booking_pages")
     .select("enabled, slug, token")
     .eq("business_id", run.business_id)
+    .eq("is_primary", true)
     .maybeSingle();
   const bookingUrl = warmCallBookingUrl(
     Deno.env.get("NEXT_PUBLIC_APP_URL"),

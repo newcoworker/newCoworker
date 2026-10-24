@@ -32,7 +32,8 @@ const argsSchema = z.object({
   serviceId: z.string().max(120).optional(),
   // Explicit escape hatch for the attendee duplicate guard: the caller has
   // confirmed they want an ADDITIONAL appointment on top of an existing one.
-  allowAdditional: z.boolean().optional()
+  allowAdditional: z.boolean().optional(),
+  meetingTypeId: z.string().uuid().optional()
 });
 
 export async function POST(request: Request) {
