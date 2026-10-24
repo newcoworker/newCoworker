@@ -336,7 +336,11 @@ a key to accept it. Everything downstream follows from that:
   "none" and address "Mesa, AZ" matched with no window, so the configured
   first name, price, city, and 720-minute window never ran. Placeholders and
   a city-only address are not identity. A HomeLight `referralId` is the
-  primary key inside that window. A call-mode claim is confirmed when
+  primary key inside that window. A page that contains two referral ids is a
+  list, not this lead: the id is taken from the page URL, or from body text
+  only when every source agrees on one id. A blank first name does not open
+  the referrals list, because `:has-text("")` matches every row. "Claimed By"
+  on a multi-row list is another lead. A call-mode claim is confirmed when
   HomeLight's claim call (`+14159851909`) is linked to this run, or arrived
   after this run's own claim click, or when the page says the referral is
   already claimed by the owner. A call linked to another run does not count,

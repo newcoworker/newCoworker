@@ -133,13 +133,45 @@ function urlVar(steps: Step[]): string {
   return name;
 }
 
+/**
+ * Skip the list click unless the first name is a real name. `notEquals none`
+ * is true for a blank, and `:has-text("")` then matches every referrals row.
+ * The blank arm and the "none" arm do nothing. A real name falls through to
+ * the read and the detail texts.
+ */
+export function contactNameGate(routeId: string, label: string, pageVar: string): Step {
+  return {
+    id: `contact_named_${routeId}`,
+    type: "branch",
+    question: "Read Contact Details only when this lead has a real first name.",
+    branches: [
+      {
+        id: `contact_skip_blank_${routeId}`,
+        label: "No first name",
+        condition: { var: "lead_first_name", blank: true },
+        steps: []
+      },
+      {
+        id: `contact_skip_none_${routeId}`,
+        label: "First name is none",
+        condition: { var: "lead_first_name", equals: "none" },
+        steps: []
+      }
+    ],
+    else: [
+      contactDetailsStep(routeId, label, pageVar),
+      detailsNotify(`details_owner_${routeId}`, "notify_owner"),
+      detailsNotify(`details_team_${routeId}`, "notify_lead_owner")
+    ]
+  };
+}
+
 export function contactDetailsStep(routeId: string, label: string, pageVar: string): Step {
   return {
     id: `contact_details_${routeId}`,
     type: "browse_action",
     urlVar: pageVar,
     auth: { integrationLabel: label },
-    when: { var: "lead_first_name", notEquals: "none" },
     continueWhenMissingControl: true,
     missingControlSaveAs: `contact_miss_${routeId}`,
     screenshot: true,
@@ -261,6 +293,14 @@ function retuneOffers(steps: Step[], edits: string[]): void {
   });
 }
 
+function containsId(step: Step, id: string): boolean {
+  if (step.id === id) return true;
+  for (const arm of step.branches ?? []) {
+    if ((arm.steps ?? []).some((child) => containsId(child, id))) return true;
+  }
+  return (step.else ?? []).some((child) => containsId(child, id));
+}
+
 function insertContactReads(steps: Step[], edits: string[]): void {
   const label = integrationLabel(steps);
   const pageVar = urlVar(steps);
@@ -275,12 +315,8 @@ function insertContactReads(steps: Step[], edits: string[]): void {
     hits.sort((a, b) => b.index - a.index);
     for (const hit of hits) {
       const browseId = `contact_details_${hit.id}`;
-      if (siblings.some((step) => step.id === browseId)) continue;
-      const block = [
-        contactDetailsStep(hit.id, label, pageVar),
-        detailsNotify(`details_owner_${hit.id}`, "notify_owner"),
-        detailsNotify(`details_team_${hit.id}`, "notify_lead_owner")
-      ];
+      if (siblings.some((step) => containsId(step, browseId))) continue;
+      const block = [contactNameGate(hit.id, label, pageVar)];
       if (siblings.length + block.length > 30) {
         throw new Error(`the list around ${hit.id} cannot fit the Contact Details read`);
       }
@@ -375,7 +411,9 @@ export function homeLightPortalContactApplied(def: unknown): boolean {
       if (step.continueOnFailure !== true || step.fillOnlyEmpty !== true) emailsOk = false;
     }
     if (step.id && ROUTE_IDS.has(step.id)) {
-      if (!siblings.some((sibling) => sibling.id === `contact_details_${step.id}`)) routesOk = false;
+      if (!siblings.some((sibling) => containsId(sibling, `contact_details_${step.id}`))) {
+        routesOk = false;
+      }
     }
   });
   return emailsOk && routesOk;

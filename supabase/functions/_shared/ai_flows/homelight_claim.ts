@@ -35,11 +35,16 @@ export function pageAlreadyClaimedByOwner(pageText: string, ownerName: string): 
     .filter((token) => token.length >= 3);
   if (tokens.length === 0 || !pageText.trim()) return false;
   const last = tokens[tokens.length - 1];
-  const re = new RegExp(
-    `already claimed by[^\\n.]{0,80}\\b${last}\\b|claimed by:?\\s*[^\\n.]{0,80}\\b${last}\\b`,
-    "i"
-  );
-  return re.test(pageText);
+  // The overlay on the referral we just opened. A list does not use this sentence.
+  const already = new RegExp(`already claimed by[^\\n.]{0,80}\\b${last}\\b`, "i");
+  if (already.test(pageText)) return true;
+  // "Claimed By: <owner>" is one column on every row of the referrals list.
+  // Another lead's row is not proof this referral is ours. A single-referral
+  // page has no list, so that column there is this lead.
+  const rows = pageText.match(/data-test=["']referralsList-row["']/g);
+  if (rows && rows.length > 1) return false;
+  const claimed = new RegExp(`claimed by:?\\s*[^\\n.]{0,80}\\b${last}\\b`, "i");
+  return claimed.test(pageText);
 }
 
 /**

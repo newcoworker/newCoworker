@@ -69,6 +69,17 @@ describe("HomeLight portal contact patch", () => {
     expect(ping.message).not.toContain("{{vars.lead_phone}}");
 
     for (const routeId of ["route", "route_text", "route_unconfirmed"]) {
+      const gate = find(def, `contact_named_${routeId}`) as {
+        branches?: Array<{ condition?: { blank?: boolean; equals?: string } }>;
+        else?: Array<{ id?: string }>;
+      };
+      expect(gate.branches?.[0]?.condition).toEqual({ var: "lead_first_name", blank: true });
+      expect(gate.branches?.[1]?.condition).toEqual({ var: "lead_first_name", equals: "none" });
+      expect(gate.else?.map((step) => step.id)).toEqual([
+        `contact_details_${routeId}`,
+        `details_owner_${routeId}`,
+        `details_team_${routeId}`
+      ]);
       const read = find(def, `contact_details_${routeId}`) as {
         type?: string;
         actions?: Array<{ target?: string }>;
@@ -122,8 +133,9 @@ describe("HomeLight portal contact patch", () => {
     expect(() => parseAiFlowDefinition(def)).not.toThrow();
     const ids = def.steps.map((step) => step.id);
     expect(ids.indexOf("arrival_ping")).toBe(ids.indexOf("alert") + 1);
-    expect(ids.indexOf("contact_details_route")).toBeLessThan(ids.indexOf("route"));
-    expect(ids.indexOf("details_team_route")).toBeLessThan(ids.indexOf("route"));
+    expect(ids.indexOf("contact_named_route")).toBeLessThan(ids.indexOf("route"));
+    expect(find(def, "contact_details_route")).toBeTruthy();
+    expect(find(def, "details_team_route")).toBeTruthy();
     expect(homeLightPortalContactApplied(def)).toBe(true);
   });
 

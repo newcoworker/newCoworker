@@ -19,6 +19,19 @@ describe("HomeLight claim confirmation", () => {
     expect(pageAlreadyClaimedByOwner("already claimed by another agent", "Amy Laidlaw")).toBe(false);
     expect(pageAlreadyClaimedByOwner("New Referral for Amy Laidlaw", "Amy Laidlaw")).toBe(false);
     expect(pageAlreadyClaimedByOwner("claimed by: O'Brien-Smith", "Pat O'Brien-Smith")).toBe(true);
+    const list =
+      'data-test="referralsList-row" Claimed By: Amy Laidlaw ' +
+      'data-test="referralsList-row" Claimed By: Amy Laidlaw';
+    expect(pageAlreadyClaimedByOwner(list, "Amy Laidlaw")).toBe(false);
+    expect(
+      pageAlreadyClaimedByOwner(`${list}\nalready claimed by Amy Laidlaw`, "Amy Laidlaw")
+    ).toBe(true);
+    expect(
+      pageAlreadyClaimedByOwner(
+        'data-test="referralsList-row" Claimed By: Amy Laidlaw',
+        "Amy Laidlaw"
+      )
+    ).toBe(true);
   });
 
   it("lets the claim call win, then the owner line, and otherwise keeps the extraction", () => {

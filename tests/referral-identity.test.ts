@@ -400,6 +400,13 @@ describe("findRecentReferralRun", () => {
     expect(referralIdFromText("https://agent.homelight.com/referrals?referralId=482910")).toBe("482910");
     expect(referralIdFromText("482910")).toBe("482910");
     expect(referralIdFromText("1234")).toBe("");
+    expect(referralIdFromText("referralId=11111 and referralId=11111")).toBe("11111");
+    expect(referralIdFromText("referralId=11111 referralId=22222")).toBe("");
+    expect(
+      referralIdFromText(
+        '<a href="?referralId=11111"></a><a href="?referralId=22222"></a>'
+      )
+    ).toBe("");
     expect(referralIdFromVars(null)).toBe("");
     expect(referralIdFromVars({ referral_id: "none" })).toBe("");
     expect(referralIdFromVars({ referralId: "482910" })).toBe("482910");
@@ -411,6 +418,27 @@ describe("findRecentReferralRun", () => {
     expect(rememberReferralId(empty, [null, "none", "https://x.test?referralId=33333"])).toBe("33333");
     expect(empty.referral_id).toBe("33333");
     expect(rememberReferralId({}, ["no id here"])).toBe("");
+    const listHtml =
+      '<div data-test="referralsList-row"><a href="/r?referralId=11111"></a></div>' +
+      '<div data-test="referralsList-row"><a href="/r?referralId=22222"></a></div>';
+    expect(rememberReferralId({}, [listHtml])).toBe("");
+    expect(
+      rememberReferralId({}, [
+        "https://agent.homelight.com/referrals/page/1",
+        "Brad referralId=11111",
+        listHtml
+      ])
+    ).toBe("");
+    const fromUrl: Record<string, unknown> = {};
+    expect(
+      rememberReferralId(fromUrl, ["https://agent.homelight.com/r?referralId=44444", listHtml])
+    ).toBe("44444");
+    expect(fromUrl.referral_id).toBe("44444");
+    expect(rememberReferralId({}, ["referralId=11111", "referralId=22222"])).toBe("");
+    expect(rememberReferralId({}, [" 555555 "])).toBe("555555");
+    expect(rememberReferralId({}, ["alert referralId=77777"])).toBe("77777");
+    expect(rememberReferralId({}, ["referralId=11111 and referralId=11111"])).toBe("11111");
+    expect(rememberReferralId({}, [""])).toBe("");
 
     const heather = {
       id: "ffa8dd0a",

@@ -57,17 +57,40 @@ export function isCoarsePostalAddress(value: string): boolean {
 }
 
 /**
+ * Every distinct HomeLight referralId in the text, in order. A list page
+ * carries one per row. The same id repeated is one id.
+ */
+export function referralIdsInText(text: string | null | undefined): string[] {
+  if (!text) return [];
+  const re = /(?:^|[^A-Za-z])referralId=(\d{4,12})\b/gi;
+  const ids: string[] = [];
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    if (!ids.includes(match[1])) ids.push(match[1]);
+  }
+  return ids;
+}
+
+/**
  * HomeLight's referral id is the numeric `referralId` query value (the same
  * lead id the referrals list carries). A short hmlt.co code is not an id.
  * A bare digit string of 5 to 12 digits is, so an extracted field can store
- * just the number. Placeholders return "".
+ * just the number. Placeholders return "". Two different ids in one text
+ * are a list, not this lead, so they return "" rather than the first row.
  */
 export function referralIdFromText(text: string | null | undefined): string {
   if (typeof text !== "string" || !text.trim()) return "";
-  const query = text.match(/(?:^|[^A-Za-z])referralId=(\d{4,12})\b/i);
-  if (query) return query[1];
+  const ids = referralIdsInText(text);
+  if (ids.length > 1) return "";
+  if (ids.length === 1) return ids[0];
   const bare = text.trim();
   return /^\d{5,12}$/.test(bare) ? bare : "";
+}
+
+/** A single absolute page URL, not a document that happens to contain one. */
+function isSinglePageUrl(source: string | null | undefined): boolean {
+  if (typeof source !== "string") return false;
+  return /^https?:\/\/\S+$/i.test(source.trim());
 }
 
 const REFERRAL_ID_VARS = ["referral_id", "referralId", "homelight_referral_id"] as const;
@@ -86,6 +109,11 @@ export function referralIdFromVars(vars: Record<string, unknown> | null | undefi
  * Store a referral id the run does not already have. Returns the id written,
  * or "" when nothing new was found. The first writer wins so a later page
  * cannot replace a real id with a miss.
+ *
+ * A page URL that names exactly one referralId is this lead, even when the
+ * HTML behind it still lists every row. Body text is used only when every
+ * non-URL source agrees on one id. Two ids means the referrals list, and
+ * the first row is often a different lead.
  */
 export function rememberReferralId(
   vars: Record<string, unknown>,
@@ -93,12 +121,27 @@ export function rememberReferralId(
 ): string {
   if (referralIdFromVars(vars)) return "";
   for (const source of sources) {
+    if (!isSinglePageUrl(source)) continue;
     const id = referralIdFromText(source);
     if (!id) continue;
     vars.referral_id = id;
     return id;
   }
-  return "";
+  const ids = new Set<string>();
+  for (const source of sources) {
+    if (typeof source !== "string" || isSinglePageUrl(source)) continue;
+    const found = referralIdsInText(source);
+    if (found.length > 1) return "";
+    for (const id of found) ids.add(id);
+    if (found.length === 0) {
+      const bare = source.trim();
+      if (/^\d{5,12}$/.test(bare)) ids.add(bare);
+    }
+  }
+  if (ids.size !== 1) return "";
+  const id = [...ids][0];
+  vars.referral_id = id;
+  return id;
 }
 
 function isStatusField(name: string): boolean {

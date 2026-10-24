@@ -2335,6 +2335,52 @@ describe("planStep: browse_action", () => {
       error: 'browse_action: action target "{{vars.lead_name}}" rendered empty'
     });
   });
+  it("fails at plan time when a blank name would match every list row", () => {
+    const named: FlowStep = {
+      id: "u",
+      type: "browse_action",
+      urlVar: "lead_url",
+      actions: [
+        {
+          kind: "click_selector",
+          target:
+            '[data-test="referralsList-row"]:has([data-test="referralsList-rowClientName"]:has-text("{{vars.lead_first_name}}"))'
+        }
+      ]
+    };
+    expect(
+      planStep(named, { vars: { lead_url: "https://agent.homelight.com/referrals", lead_first_name: " " } })
+    ).toEqual({
+      ok: false,
+      error:
+        'browse_action: action target "[data-test="referralsList-row"]:has([data-test="referralsList-rowClientName"]:has-text("{{vars.lead_first_name}}"))" rendered an empty :has-text(), which matches every row'
+    });
+    const namedOk = planStep(named, {
+      vars: { lead_url: "https://agent.homelight.com/referrals", lead_first_name: "Brad" }
+    });
+    expect(namedOk.ok && namedOk.action.kind === "browse_action" && namedOk.action.actions[0].target).toContain(
+      'has-text("Brad")'
+    );
+    const alternate: FlowStep = {
+      id: "u",
+      type: "browse_action",
+      urlVar: "lead_url",
+      actions: [
+        {
+          kind: "click_text",
+          target: "Contact Details",
+          alternateTargets: [':has-text("{{vars.lead_first_name}}")']
+        }
+      ]
+    };
+    expect(
+      planStep(alternate, { vars: { lead_url: "https://agent.homelight.com/referrals" } })
+    ).toEqual({
+      ok: false,
+      error:
+        'browse_action: action target "Contact Details" rendered an empty :has-text(), which matches every row'
+    });
+  });
   it("passes a click_text_while_present action through unchanged", () => {
     const wizard: FlowStep = {
       id: "u",
