@@ -5,7 +5,7 @@ metadata:
   node_type: memory
   type: project
   originSessionId: b59ec4b9-01b8-4bc1-8f5c-2729fd0f5600
-  modified: 2026-10-23T22:50:00.000Z
+  modified: 2026-10-24T00:45:00.000Z
 ---
 
 Since 2026-08-07 the audit workflow runs
@@ -92,3 +92,10 @@ affected `>=2.0.0 <2.4.0`). `vps/data-api` and `vps/aiflow-render` were on
 2.3.0 through express. `npm update body-parser` reaches 2.4.0 with no
 override, and it pulls `qs` 6.16.1 and `iconv-lite` 0.7.3 with it. Do not
 allowlist it.
+
+**Cleared 2026-10-24:** `undici` 6.29.1 is the first 6.x release outside
+`GHSA-xjj6-f33q-929c` (DoS when a response has more than five content
+codings, affected `>=6.23.0 <6.29.1`, also 7.x before 7.30.1 and 8.x before
+8.12.2). The zapier tree was on 6.29.0 because the override floor was
+`^6.28.1`. The floor is now `^6.29.1`. Root is already on 8.12.2 and
+`cloudflare/email-worker` is already on 7.30.1. Do not allowlist it.

@@ -134,12 +134,13 @@ describe("package.json overrides vs direct dependencies", () => {
     // Dependabot alerts #69 and #70 are ip-address <=10.5.0 in zapier/ and
     // vps/aiflow-render/. 10.5.1 is not enough: GHSA-j6r3-76f7-8jcv and
     // GHSA-h3mg-xc3c-68pw cover <=10.7.0. The zapier audit job (high+) is
-    // brace-expansion <5.0.12 and undici <6.28.1, which is what blocks the
+    // brace-expansion <5.0.12 and undici <6.29.1, which is what blocks the
     // open Dependabot PRs. Root brace-expansion 1.x is outside that range.
+    // undici 6.29.0 is still inside GHSA-xjj6-f33q-929c (fixed in 6.29.1).
     const floors: { dir: string; name: string; floor: string }[] = [
       { dir: "zapier", name: "ip-address", floor: "10.7.1" },
       { dir: "vps/aiflow-render", name: "ip-address", floor: "10.7.1" },
-      { dir: "zapier", name: "undici", floor: "6.28.1" },
+      { dir: "zapier", name: "undici", floor: "6.29.1" },
       { dir: "zapier", name: "brace-expansion", floor: "5.0.12" }
     ];
     const behind: string[] = [];
