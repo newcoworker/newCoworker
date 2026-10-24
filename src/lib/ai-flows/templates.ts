@@ -104,15 +104,6 @@ export function metaLeadFollowUpTemplate(): AiFlowTemplate {
           when: { var: "warm_call_outcome_continue", equals: "yes" }
         },
         {
-          id: "s_cadence",
-          type: "follow_up_cadence",
-          source: "stored",
-          phoneVar: "lead_phone",
-          emailVar: "lead_email",
-          nameVar: "lead_name",
-          when: { var: "warm_call_outcome_continue", notEquals: "no" }
-        },
-        {
           id: "s_notify_owner",
           type: "notify_owner",
           message:
@@ -122,6 +113,17 @@ export function metaLeadFollowUpTemplate(): AiFlowTemplate {
             // " / " around one (the live "Bobby, /. Details: none." artifact).
             "New Meta ad lead: {{vars.lead_name}} {{vars.lead_phone}} " +
             "{{vars.lead_email}}. Details: {{vars.lead_notes}}. They're filed in your customers."
+        },
+        {
+          // After the owner alert. This step parks the run for the whole
+          // series, so anything after it would wait until follow-up ends.
+          id: "s_cadence",
+          type: "follow_up_cadence",
+          source: "stored",
+          phoneVar: "lead_phone",
+          emailVar: "lead_email",
+          nameVar: "lead_name",
+          when: { var: "warm_call_outcome_continue", notEquals: "no" }
         }
       ]
     }
