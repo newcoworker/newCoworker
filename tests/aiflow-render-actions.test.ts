@@ -1,7 +1,9 @@
 import { readFileSync } from "node:fs";
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import {
   checkActions,
+  failedActionResult,
+  performActions,
   runAction,
   condenseError,
   parseActions,
@@ -207,6 +209,99 @@ describe("click_text", () => {
 
     await runAction(page, { kind: "click_text", target: "Accept", value: "" });
     expect(run.clicks).toBe(1);
+  });
+
+  it("records the click only after it lands", async () => {
+    const { page } = makeStubPage({});
+    const marks: string[] = [];
+    await runAction(
+      page,
+      { kind: "click_text", target: "Accept", value: "" },
+      { appearTimeoutMs: 0, onDispatch: () => marks.push("landed") }
+    );
+    expect(marks).toEqual(["landed"]);
+
+    const missing = makeStubPage({ count: 0 });
+    let called = false;
+    await expect(
+      runAction(
+        missing.page,
+        { kind: "click_text", target: "Accept", value: "" },
+        {
+          appearTimeoutMs: 0,
+          onDispatch: () => {
+            called = true;
+          }
+        }
+      )
+    ).rejects.toThrow("no matching control on the page");
+    expect(called).toBe(false);
+
+    const acted = await performActions(page, [{ kind: "click_text", target: "Accept", value: "" }]);
+    expect(acted.completed).toBe(1);
+    expect(typeof acted.actionStartedAt).toBe("string");
+    expect(Number.isNaN(Date.parse(acted.actionStartedAt ?? ""))).toBe(false);
+  });
+
+  it("keeps the last click that landed", async () => {
+    const iso = vi
+      .spyOn(Date.prototype, "toISOString")
+      .mockReturnValueOnce("2026-10-24T16:00:01.000Z")
+      .mockReturnValueOnce("2026-10-24T16:00:09.000Z");
+    try {
+      const { page } = makeStubPage({});
+      const acted = await performActions(page, [
+        { kind: "click_text", target: "Continue", value: "" },
+        { kind: "click_selector", target: "[data-test='submit-claim-referral']", value: "" }
+      ]);
+      expect(acted.completed).toBe(2);
+      expect(acted.actionStartedAt).toBe("2026-10-24T16:00:09.000Z");
+    } finally {
+      iso.mockRestore();
+    }
+
+    const { page } = makeStubPage({});
+    const loc = (page as { getByRole: () => { click: () => Promise<void> } }).getByRole();
+    let n = 0;
+    loc.click = async () => {
+      n += 1;
+      if (n === 2) throw new Error("second click missed");
+    };
+    const partial = await performActions(page, [
+      { kind: "click_text", target: "Continue", value: "" },
+      { kind: "click_selector", target: "[data-test='submit-claim-referral']", value: "" }
+    ]);
+    expect(partial.completed).toBe(1);
+    expect(partial.error).toMatch(/second click missed/);
+    expect(typeof partial.actionStartedAt).toBe("string");
+
+    const missed = makeStubPage({});
+    const missedLoc = (missed.page as { getByRole: () => { click: () => Promise<void> } }).getByRole();
+    missedLoc.click = async () => {
+      throw new Error("click never landed");
+    };
+    const missedAct = await performActions(missed.page, [
+      { kind: "click_selector", target: "#claim", value: "" }
+    ]);
+    expect(missedAct.completed).toBe(0);
+    expect(missedAct.actionStartedAt).toBeUndefined();
+  });
+
+  it("keeps the click time when a later check fails", () => {
+    expect(
+      failedActionResult(
+        { completed: 1, actionStartedAt: "2026-10-24T16:00:09.000Z" },
+        "expect_text missed"
+      )
+    ).toEqual({
+      completed: 1,
+      actionStartedAt: "2026-10-24T16:00:09.000Z",
+      error: "expect_text missed"
+    });
+    expect(failedActionResult({ completed: 0 }, "expect_text missed")).toEqual({
+      completed: 0,
+      error: "expect_text missed"
+    });
   });
 
   it("clicks a CSS alternate when the visible label is gone", async () => {

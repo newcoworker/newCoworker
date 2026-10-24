@@ -3,6 +3,7 @@ import {
   confirmClaimState,
   HOMELIGHT_CLAIM_CONFIRMED,
   HOMELIGHT_CLAIM_FROM_E164,
+  claimClickAnchor,
   inboundClaimCallCounts,
   isHomeLightClaimClick,
   pageAlreadyClaimedByOwner,
@@ -175,6 +176,23 @@ describe("HomeLight claim confirmation", () => {
         clickedAt: "not-a-date"
       })
     ).toBe(false);
+  });
+
+  it("anchors the claim click at the renderer's click, not the HTTP return", () => {
+    expect(
+      claimClickAnchor({
+        actionStartedAt: " 2026-10-24T16:05:00.000Z ",
+        renderSentAt: "2026-10-24T16:00:00.000Z"
+      })
+    ).toBe("2026-10-24T16:05:00.000Z");
+    expect(
+      claimClickAnchor({ actionStartedAt: "not-a-date", renderSentAt: "2026-10-24T16:00:00.000Z" })
+    ).toBe("2026-10-24T16:00:00.000Z");
+    expect(claimClickAnchor({ actionStartedAt: "   ", renderSentAt: "2026-10-24T16:00:00.000Z" })).toBe(
+      "2026-10-24T16:00:00.000Z"
+    );
+    expect(claimClickAnchor({ renderSentAt: "not-a-date" })).toBe("");
+    expect(claimClickAnchor({})).toBe("");
   });
 
   it("recognizes only a HomeLight claim click", () => {

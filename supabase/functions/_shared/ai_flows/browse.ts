@@ -155,6 +155,11 @@ export type ActionRenderResult = {
   screenshotBase64?: string;
   /** Present only for a forEachLink loop; summarizes the per-item outcomes. */
   forEach?: ForEachSummary;
+  /**
+   * When the render service dispatched the last click in this step. Absent on
+   * a container that has not been redeployed since this field was added.
+   */
+  actionStartedAt?: string;
 };
 
 /**
@@ -176,13 +181,18 @@ export function parseActionResponse(body: unknown, requestedUrl: string): Action
   const screenshotBase64 =
     typeof b.screenshotBase64 === "string" && b.screenshotBase64 ? b.screenshotBase64 : undefined;
   const forEach = parseForEach(b.forEach);
+  const actionStartedAt =
+    typeof b.actionStartedAt === "string" && b.actionStartedAt.trim()
+      ? b.actionStartedAt.trim()
+      : undefined;
   return {
     finalUrl,
     actionsCompleted: Math.floor(completed),
     text,
     html,
     ...(screenshotBase64 ? { screenshotBase64 } : {}),
-    ...(forEach ? { forEach } : {})
+    ...(forEach ? { forEach } : {}),
+    ...(actionStartedAt ? { actionStartedAt } : {})
   };
 }
 

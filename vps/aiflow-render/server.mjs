@@ -99,6 +99,7 @@ import {
   MAX_ACTIONS,
   NAV_TIMEOUT_MS,
   parseActions,
+  failedActionResult,
   performActions,
   waitForExpectedText,
   checkActions,
@@ -895,12 +896,12 @@ async function respondWithActions(
   // classification (permanent fail, page-marker skip/continue, failure shots)
   // applies unchanged.
   if (!acted.error && expectText && !(await waitForExpectedText(page, expectText))) {
-    acted = {
-      completed: acted.completed,
-      error: condenseError(
+    acted = failedActionResult(
+      acted,
+      condenseError(
         `expect_text "${expectText}": the page never showed it after the actions completed`
       )
-    };
+    );
   }
   if (acted.error) {
     console.error(`[render] action_failed after ${acted.completed} actions: ${acted.error}`);
@@ -919,6 +920,7 @@ async function respondWithActions(
       error: "action_failed",
       detail: acted.error,
       actionsCompleted: acted.completed,
+      ...(acted.actionStartedAt ? { actionStartedAt: acted.actionStartedAt } : {}),
       // Why the page did not do what was asked, when we know: a blocked or
       // failing request explains a control that never appeared far better than
       // "no matching control on the page" does.
@@ -956,6 +958,7 @@ async function respondWithActions(
     ...(summarizeDiagnostics(page.__diag) ? { diagnostics: summarizeDiagnostics(page.__diag) } : {}),
     finalUrl: page.url(),
     actionsCompleted: acted.completed,
+    ...(acted.actionStartedAt ? { actionStartedAt: acted.actionStartedAt } : {}),
     text,
     html,
     ...(screenshotBase64 ? { screenshotBase64 } : {})

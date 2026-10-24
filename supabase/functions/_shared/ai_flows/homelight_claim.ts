@@ -92,9 +92,10 @@ export function isHomeLightClaimClick(step: {
  * started at or after the run, and it belongs to this run.
  *
  * A call already linked to this run counts. A call linked to another run
- * does not. An unlinked call counts only after this run's claim click has
- * finished (`clickedAt` is when that browse returns, after login). A ring
- * while the page is still logging in can belong to a different lead.
+ * does not. An unlinked call counts only at or after this run's Claim click
+ * (`clickedAt`). That instant is when the renderer dispatched the click, not
+ * when the HTTP response came back: the claim call lands in between. A ring
+ * during login, before the click, can belong to a different lead.
  */
 export function inboundClaimCallCounts(args: {
   fromE164?: string | null;
@@ -117,6 +118,26 @@ export function inboundClaimCallCounts(args: {
   const clickedMs = Date.parse(clickedAt);
   if (Number.isNaN(createdMs) || Number.isNaN(clickedMs)) return false;
   return createdMs >= clickedMs;
+}
+
+/**
+ * The instant this run's Claim click was dispatched.
+ *
+ * `actionStartedAt` is the last click the renderer dispatched. An older
+ * container omits it. The anchor is then when we sent the render, which still
+ * includes login, and a container redeploy is what removes that overlap. The
+ * HTTP return is not an anchor: HomeLight's claim call arrives after the click
+ * and before that response, so a stamp taken on return would drop it.
+ */
+export function claimClickAnchor(args: {
+  actionStartedAt?: string | null;
+  renderSentAt?: string | null;
+}): string {
+  const reported = (args.actionStartedAt ?? "").trim();
+  if (reported && !Number.isNaN(Date.parse(reported))) return reported;
+  const sent = (args.renderSentAt ?? "").trim();
+  if (sent && !Number.isNaN(Date.parse(sent))) return sent;
+  return "";
 }
 
 /**

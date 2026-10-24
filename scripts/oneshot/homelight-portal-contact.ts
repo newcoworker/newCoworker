@@ -21,8 +21,11 @@
  * Business id: --business-id <uuid>, or the default (Amy Laidlaw Real Estate).
  * --all ignores --business-id and patches every HomeLight Referral flow.
  *
- * No aiflow-render redeploy: the new clicks use click_selector and click_text,
- * which the running renderer already performs.
+ * The Contact Details clicks use click_selector and click_text, which the
+ * running renderer already performs. The claim-click timestamp
+ * (actionStartedAt) is a separate renderer field. Until aiflow-render is
+ * redeployed, a completed claim click is anchored when the render was sent,
+ * which still includes login.
  *
  * Exit codes: 0 patched / no-op / dry-run, 1 Supabase error, 2 bad env or shape.
  */

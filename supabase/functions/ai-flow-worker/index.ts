@@ -198,6 +198,7 @@ import {
   teamPhoneSkipReason
 } from "../_shared/ai_flows/referral_identity.ts";
 import {
+  claimClickAnchor,
   confirmClaimState,
   HOMELIGHT_CLAIM_CONFIRMED,
   HOMELIGHT_CLAIM_FROM_E164,
@@ -5419,9 +5420,8 @@ async function browseActionStepAttempt(
       );
       return { kind: "ok", result: { skipped: "claim_call_arrived" } };
     }
-    // Do not stamp here. Login and navigation still have to run, and an
-    // unlinked call in that gap can belong to a different lead. The stamp
-    // is written after the render returns, once the Claim click has run.
+    // Do not stamp here. Login has not run, and the click has not either.
+    // The stamp is the renderer's click time, taken from the response.
   }
 
   // Standard+ gate before the missing-sidecar message so Starter gets a
@@ -5456,6 +5456,10 @@ async function browseActionStepAttempt(
     : RENDER_FETCH_TIMEOUT_MS;
   const timer = setTimeout(() => ctrl.abort(), fetchTimeoutMs);
   let body: unknown;
+  // Only a HomeLight claim click. An older renderer omits actionStartedAt,
+  // and this send time is the fallback anchor. It still includes login.
+  const claimRenderSentAt =
+    claimClick && !homeLightClaimClickedAt(scope) ? new Date().toISOString() : "";
   try {
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     const renderToken = Deno.env.get("AIFLOW_RENDER_TOKEN");
@@ -5537,6 +5541,15 @@ async function browseActionStepAttempt(
         };
       }
       if (kind === "action") {
+        // The click may already have landed. Stamp that instant so the claim
+        // call HomeLight places during this request still counts. No send-time
+        // fallback: a failure with no click time means the click never landed,
+        // and the send time still includes login.
+        if (claimClick && !homeLightClaimClickedAt(scope)) {
+          const failed = parseActionResponse(parsedBody, safe);
+          const anchor = claimClickAnchor({ actionStartedAt: failed?.actionStartedAt });
+          if (anchor) scope.vars.homelight_claim_clicked_at = anchor;
+        }
         // On an action failure the render service returns BOTH a "before" shot
         // (the page as it loaded, going into the step) and a "failure" shot (the
         // stuck page). Persist both onto the failed step so the owner can see the
@@ -5848,11 +5861,16 @@ async function browseActionStepAttempt(
     };
   }
 
-  // The Claim click has run (every action completed, which is after login).
-  // An unlinked call only counts from here, so a ring during login is not
-  // this lead. A later claim_again still sees a call that arrives after this.
+  // The click time is the last click the renderer dispatched, which is before
+  // this response. A stamp of "now" would be after the claim call and would
+  // drop it. An older container omits the field, so a completed click falls
+  // back to when we sent the render. That fallback still includes login.
   if (claimClick && !homeLightClaimClickedAt(scope)) {
-    scope.vars.homelight_claim_clicked_at = new Date().toISOString();
+    const anchor = claimClickAnchor({
+      actionStartedAt: parsed.actionStartedAt,
+      renderSentAt: claimRenderSentAt
+    });
+    if (anchor) scope.vars.homelight_claim_clicked_at = anchor;
   }
 
   // Audit screenshot of the page AFTER the actions, captured on every browse so
