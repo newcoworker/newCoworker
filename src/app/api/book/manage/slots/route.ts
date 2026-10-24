@@ -40,8 +40,11 @@ export async function GET(request: Request) {
 
     const slots = await listSlotsForBusiness(booking.business_id, view.view.durationMinutes, {
       // Offer the invitee times as if their own appointment were not there:
-      // it is the one they are moving.
-      excludeStartIso: booking.start_at
+      // it is the one they are moving. The meeting type keeps a second-brand
+      // service on that brand's page, with its staff and equipment limits.
+      excludeStartIso: booking.start_at,
+      excludeDedupeId: booking.id,
+      ...(booking.meeting_type_id ? { meetingTypeId: booking.meeting_type_id } : {})
     });
     if (!slots.ok) {
       // Reported as a failure, not as an empty list: "no times available"

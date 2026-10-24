@@ -62,6 +62,7 @@ import {
 } from "@/lib/calendar-tools/written-calendar-sync";
 import type { WrittenCalendarRecord } from "@/lib/calendar-tools/write-account";
 import { logger } from "@/lib/logger";
+import { moveBookingCapacity } from "@/lib/booking-page/capacity-booking";
 
 /**
  * Appointment lifecycle beyond the initial booking (Truly feedback Issue 4,
@@ -591,6 +592,10 @@ export async function rescheduleCalendarAppointment(
     ) {
       const claim = await findLedgerOnlyClaim(businessId, attendeeKey, phone);
       if (!claim) return { ok: false, detail: "booking_not_found" };
+      const nextStart = new Date(args.newStartIso);
+      const nextEnd = new Date(args.newEndIso);
+      const gate = await moveBookingCapacity(claim.id, nextStart, nextEnd);
+      if (!gate.ok) return { ok: false, detail: "resource_short", message: gate.message };
       let moved: CalendarToolResult;
       switch (conn.provider) {
         case "vagaro":
@@ -627,6 +632,11 @@ export async function rescheduleCalendarAppointment(
             args.newStartIso,
             args.newEndIso
           );
+      }
+      if (!moved.ok && gate.constrained) {
+        const oldStart = new Date(claim.startAt);
+        const span = nextEnd.getTime() - nextStart.getTime();
+        await moveBookingCapacity(claim.id, oldStart, new Date(oldStart.getTime() + span));
       }
       if (moved.ok) {
         await syncCopies(businessId, claim.eventId, {
@@ -701,13 +711,22 @@ export async function rescheduleCalendarAppointment(
     const eventTimezone = await resolveToolTimezone(businessId, args.timezone);
     const startInstant = new Date(args.newStartIso);
     const endInstant = new Date(args.newEndIso);
+    const gate = await moveBookingCapacity(located.claimId, startInstant, endInstant);
+    if (!gate.ok) return { ok: false, detail: "resource_short", message: gate.message };
 
     if (conn.provider === "google") {
       const patched = await mutateGoogleEvent(businessId, conn, located.eventId, "PATCH", {
         start: { dateTime: startInstant.toISOString(), timeZone: eventTimezone },
         end: { dateTime: endInstant.toISOString(), timeZone: eventTimezone }
       });
-      if (!patched) return { ok: false, detail: "calendar_reschedule_failed" };
+      if (!patched) {
+        if (gate.constrained && located.claimId && located.startAt) {
+          const oldStart = new Date(located.startAt);
+          const span = endInstant.getTime() - startInstant.getTime();
+          await moveBookingCapacity(located.claimId, oldStart, new Date(oldStart.getTime() + span));
+        }
+        return { ok: false, detail: "calendar_reschedule_failed" };
+      }
     } else {
       const res = await workspaceProxyForBusiness(businessId, proxyTarget(conn), {
         endpoint: `/v1.0/me/events/${encodeURIComponent(located.eventId)}`,
@@ -721,7 +740,14 @@ export async function rescheduleCalendarAppointment(
       // is a failed MUTATION, not a missing calendar, reporting
       // calendar_not_connected would steer the model to "you cannot change
       // any appointment" (Bugbot on PR #577).
-      if (!res) return { ok: false, detail: "calendar_reschedule_failed" };
+      if (!res) {
+        if (gate.constrained && located.claimId && located.startAt) {
+          const oldStart = new Date(located.startAt);
+          const span = endInstant.getTime() - startInstant.getTime();
+          await moveBookingCapacity(located.claimId, oldStart, new Date(oldStart.getTime() + span));
+        }
+        return { ok: false, detail: "calendar_reschedule_failed" };
+      }
     }
 
     // Keep the slot ledger matching the provider event so a later duplicate

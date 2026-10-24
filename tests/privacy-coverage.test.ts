@@ -197,6 +197,12 @@ const EXEMPT: Record<string, string> = {
   booking_busy_cache: "provider free/busy block cache, no identifiers",
   booking_meeting_types: "owner scheduling configuration",
   booking_pages: "owner booking-page configuration (questions, not answers)",
+  booking_resource_holds:
+    "FK cascade from calendar_booking_dedupe (covered): a hold is the resource id, the quantity, and the time window, with no attendee columns, so it dies with the ledger row the erasure sweep already deletes",
+  booking_resources:
+    "owner configuration of staff and equipment (name, kind, quantity, optional roster link). No end-customer columns, and the rows cascade with the business",
+  booking_service_requirements:
+    "which meeting needs which resource and how many. Owner scheduling configuration, same footing as booking_meeting_types, and the rows cascade with the business",
   business_agents: "owner agent definitions",
   business_channel_settings: "channel configuration",
   business_configs: "tenant configuration",

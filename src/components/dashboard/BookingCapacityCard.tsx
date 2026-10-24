@@ -1,0 +1,552 @@
+"use client";
+
+/**
+ * Staff and equipment the booking page can share.
+ *
+ * A red-light bed with quantity 5 can be booked five times in one slot.
+ * A laser with quantity 1 cannot. A meeting that also names Ana waits
+ * until Ana is on shift. A meeting that names only the bed does not.
+ *
+ * A second page is the other brand at the same location. It starts empty
+ * and shows only the meetings pointed at it.
+ */
+
+import { useCallback, useEffect, useState } from "react";
+import { useTranslations } from "next-intl";
+import { Card } from "@/components/ui/Card";
+
+type ResourceRow = {
+  id: string;
+  name: string;
+  kind: "equipment" | "staff";
+  quantity: number;
+  employee_id: string | null;
+  calendar_ref: string | null;
+  active: boolean;
+};
+
+type RequirementRow = {
+  meeting_type_id: string;
+  resource_id: string;
+  quantity: number;
+};
+
+type MeetingRow = { id: string; name: string; page_id?: string | null };
+
+type PageRow = {
+  id: string;
+  slug: string | null;
+  token: string;
+  brand_name: string | null;
+  is_primary: boolean;
+};
+
+type Account = { ref: string; label: string; email: string | null };
+
+type RosterMember = { id: string; name: string };
+
+const field = "mt-1 w-full rounded-md border border-parchment/15 bg-ink-900 px-3 py-2 text-sm text-parchment";
+const label = "block text-xs uppercase tracking-wider text-parchment/40";
+
+export function BookingCapacityCard({
+  businessId,
+  roster
+}: {
+  businessId: string;
+  roster: RosterMember[];
+}) {
+  const t = useTranslations("dashboard.bookings");
+  const [resources, setResources] = useState<ResourceRow[] | null>(null);
+  const [meetings, setMeetings] = useState<MeetingRow[]>([]);
+  const [pages, setPages] = useState<PageRow[]>([]);
+  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [needs, setNeeds] = useState<Record<string, Record<string, number>>>({});
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [name, setName] = useState("");
+  const [kind, setKind] = useState<"equipment" | "staff">("equipment");
+  const [quantity, setQuantity] = useState(1);
+  const [employeeId, setEmployeeId] = useState("");
+  const [calendarRef, setCalendarRef] = useState("");
+  const [brandName, setBrandName] = useState("");
+  const [secondName, setSecondName] = useState("");
+  const [secondSlug, setSecondSlug] = useState("");
+
+  const api = `/api/dashboard/booking-page/resources?businessId=${encodeURIComponent(businessId)}`;
+  const meetingsApi = `/api/dashboard/booking-page/meeting-types?businessId=${encodeURIComponent(businessId)}`;
+  const pageApi = `/api/dashboard/booking-page?businessId=${encodeURIComponent(businessId)}`;
+
+  const load = useCallback(async () => {
+    try {
+      const [res, meetingsRes, calendarsRes] = await Promise.all([
+        fetch(api),
+        fetch(meetingsApi),
+        fetch(`/api/dashboard/booking-page/busy-calendars?businessId=${encodeURIComponent(businessId)}`)
+      ]);
+      const body = await res.json();
+      if (!res.ok || !body.ok) {
+        setError(t("saveFailed"));
+        return;
+      }
+      const rows = body.data.resources as ResourceRow[];
+      const reqs = body.data.requirements as RequirementRow[];
+      const pageRows = body.data.pages as PageRow[];
+      setResources(rows);
+      setPages(pageRows);
+      const primary = pageRows.find((page) => page.is_primary) ?? pageRows[0];
+      setBrandName(primary?.brand_name ?? "");
+      const next: Record<string, Record<string, number>> = {};
+      for (const req of reqs) {
+        next[req.meeting_type_id] = next[req.meeting_type_id] ?? {};
+        next[req.meeting_type_id][req.resource_id] = req.quantity;
+      }
+      setNeeds(next);
+      setError(null);
+      if (meetingsRes.ok) {
+        const meetingsBody = await meetingsRes.json();
+        if (meetingsBody.ok) setMeetings(meetingsBody.data.meetingTypes as MeetingRow[]);
+      }
+      if (calendarsRes.ok) {
+        const calendarsBody = await calendarsRes.json();
+        if (calendarsBody.ok && Array.isArray(calendarsBody.data.accounts)) {
+          setAccounts(
+            (calendarsBody.data.accounts as Account[]).filter((account) => account.ref)
+          );
+        }
+      }
+    } catch {
+      setError(t("saveFailed"));
+    }
+  }, [api, businessId, meetingsApi, t]);
+
+  useEffect(() => {
+    void (async () => {
+      await load();
+    })();
+  }, [load]);
+
+  async function send(init: RequestInit, url = api): Promise<boolean> {
+    setSaving(true);
+    setError(null);
+    try {
+      const res = await fetch(url, {
+        headers: { "Content-Type": "application/json" },
+        ...init
+      });
+      const body = await res.json();
+      if (!res.ok || !body.ok) {
+        setError(body?.error?.message ?? t("saveFailed"));
+        return false;
+      }
+      await load();
+      return true;
+    } catch {
+      setError(t("saveFailed"));
+      return false;
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function addResource() {
+    const named = kind === "staff" && employeeId;
+    await send({
+      method: "POST",
+      body: JSON.stringify({
+        name,
+        kind,
+        quantity: named ? 1 : quantity,
+        employeeId: named ? employeeId : null,
+        calendarRef: calendarRef || null,
+        active: true
+      })
+    });
+    setName("");
+    setQuantity(1);
+    setEmployeeId("");
+    setCalendarRef("");
+  }
+
+  function resourceBody(row: ResourceRow, patch: Partial<ResourceRow>) {
+    const next = { ...row, ...patch };
+    return {
+      name: next.name,
+      kind: next.kind,
+      quantity: next.employee_id ? 1 : next.quantity,
+      employeeId: next.employee_id,
+      calendarRef: next.calendar_ref,
+      active: next.active
+    };
+  }
+
+  const primary = pages.find((page) => page.is_primary) ?? pages[0] ?? null;
+  const second = pages.find((page) => !page.is_primary) ?? null;
+
+  return (
+    <Card>
+      <h2 className="text-base font-semibold text-parchment">{t("capacityTitle")}</h2>
+      <p className="mt-1 text-sm text-parchment/60">{t("capacitySubtitle")}</p>
+
+      {resources && resources.length === 0 ? (
+        <p className="mt-3 text-sm text-parchment/50">{t("capacityNone")}</p>
+      ) : null}
+
+      <ul className="mt-4 space-y-3">
+        {(resources ?? []).map((row) => (
+          <li
+            key={row.id}
+            className="flex flex-wrap items-center gap-3 rounded-md border border-parchment/10 px-3 py-2"
+          >
+            <span className="min-w-32 text-sm text-parchment">{row.name}</span>
+            <span className="text-xs text-parchment/50">
+              {row.kind === "staff" ? t("capacityStaff") : t("capacityEquipment")}
+            </span>
+            <label className="text-xs text-parchment/50">
+              {t("capacityQuantity")}
+              <input
+                type="number"
+                min={1}
+                max={500}
+                disabled={saving || Boolean(row.employee_id)}
+                className="ml-2 w-16 rounded-md border border-parchment/15 bg-ink-900 px-2 py-1 text-sm text-parchment"
+                value={row.quantity}
+                onChange={(e) => {
+                  const next = Number(e.target.value);
+                  setResources((list) =>
+                    (list ?? []).map((item) =>
+                      item.id === row.id ? { ...item, quantity: next } : item
+                    )
+                  );
+                }}
+                onBlur={() => {
+                  if (!Number.isInteger(row.quantity) || row.quantity < 1) return;
+                  void send(
+                    {
+                      method: "PATCH",
+                      body: JSON.stringify(resourceBody(row, {}))
+                    },
+                    `${api}&id=${encodeURIComponent(row.id)}`
+                  );
+                }}
+              />
+            </label>
+            <label className="flex items-center gap-2 text-xs text-parchment/60">
+              <input
+                type="checkbox"
+                checked={row.active}
+                disabled={saving}
+                onChange={(e) =>
+                  void send(
+                    {
+                      method: "PATCH",
+                      body: JSON.stringify(resourceBody(row, { active: e.target.checked }))
+                    },
+                    `${api}&id=${encodeURIComponent(row.id)}`
+                  )
+                }
+              />
+              {t("capacityActive")}
+            </label>
+            <button
+              type="button"
+              disabled={saving}
+              className="text-xs text-parchment/50 hover:text-parchment"
+              onClick={() =>
+                void send({ method: "DELETE" }, `${api}&id=${encodeURIComponent(row.id)}`)
+              }
+            >
+              {t("capacityRemove")}
+            </button>
+          </li>
+        ))}
+      </ul>
+
+      <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+        <div>
+          <label className={label} htmlFor="cap-name">
+            {t("capacityName")}
+          </label>
+          <input
+            id="cap-name"
+            className={field}
+            maxLength={80}
+            placeholder={t("capacityNamePlaceholder")}
+            value={name}
+            disabled={saving}
+            onChange={(e) => setName(e.target.value)}
+          />
+        </div>
+        <div>
+          <label className={label} htmlFor="cap-kind">
+            {t("capacityKind")}
+          </label>
+          <select
+            id="cap-kind"
+            className={field}
+            value={kind}
+            disabled={saving}
+            onChange={(e) => setKind(e.target.value as "equipment" | "staff")}
+          >
+            <option value="equipment">{t("capacityEquipment")}</option>
+            <option value="staff">{t("capacityStaff")}</option>
+          </select>
+        </div>
+        <div>
+          <label className={label} htmlFor="cap-qty">
+            {t("capacityQuantity")}
+          </label>
+          <input
+            id="cap-qty"
+            type="number"
+            min={1}
+            max={500}
+            className={field}
+            disabled={saving || (kind === "staff" && Boolean(employeeId))}
+            value={kind === "staff" && employeeId ? 1 : quantity}
+            onChange={(e) => setQuantity(Number(e.target.value))}
+          />
+        </div>
+        {kind === "staff" ? (
+          <div>
+            <label className={label} htmlFor="cap-person">
+              {t("capacityPerson")}
+            </label>
+            <select
+              id="cap-person"
+              className={field}
+              value={employeeId}
+              disabled={saving}
+              onChange={(e) => setEmployeeId(e.target.value)}
+            >
+              <option value="">{t("capacityPersonNone")}</option>
+              {roster.map((member) => (
+                <option key={member.id} value={member.id}>
+                  {member.name}
+                </option>
+              ))}
+            </select>
+          </div>
+        ) : null}
+        <div>
+          <label className={label} htmlFor="cap-cal">
+            {t("capacityCalendar")}
+          </label>
+          {accounts.length > 0 ? (
+            <select
+              id="cap-cal"
+              className={field}
+              value={calendarRef}
+              disabled={saving}
+              onChange={(e) => setCalendarRef(e.target.value)}
+            >
+              <option value="">{t("capacityCalendarNone")}</option>
+              {accounts.map((account) => (
+                <option key={account.ref} value={account.ref}>
+                  {account.label || account.email || account.ref}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <input
+              id="cap-cal"
+              className={field}
+              maxLength={200}
+              placeholder={t("capacityCalendarNone")}
+              value={calendarRef}
+              disabled={saving}
+              onChange={(e) => setCalendarRef(e.target.value)}
+            />
+          )}
+        </div>
+        <div className="flex items-end">
+          <button
+            type="button"
+            disabled={saving || name.trim() === ""}
+            className="rounded-md border border-parchment/20 px-3 py-2 text-sm text-parchment hover:border-parchment/40"
+            onClick={() => void addResource()}
+          >
+            {t("capacityAdd")}
+          </button>
+        </div>
+      </div>
+
+      {meetings.length > 0 && (resources?.length ?? 0) > 0 ? (
+        <div className="mt-6">
+          <h3 className="text-sm font-semibold text-parchment">{t("capacityNeeds")}</h3>
+          <p className="mt-1 text-sm text-parchment/60">{t("capacityNeedsHint")}</p>
+          <ul className="mt-3 space-y-4">
+            {meetings.map((meeting) => (
+              <li key={meeting.id}>
+                <div className="text-sm text-parchment">{meeting.name}</div>
+                <div className="mt-2 flex flex-wrap gap-3">
+                  {(resources ?? []).map((row) => (
+                    <label key={row.id} className="text-xs text-parchment/60">
+                      {row.name}
+                      <input
+                        type="number"
+                        min={0}
+                        max={row.quantity}
+                        disabled={saving}
+                        className="ml-2 w-14 rounded-md border border-parchment/15 bg-ink-900 px-2 py-1 text-sm text-parchment"
+                        value={needs[meeting.id]?.[row.id] ?? 0}
+                        onChange={(e) => {
+                          const next = Number(e.target.value);
+                          setNeeds((current) => ({
+                            ...current,
+                            [meeting.id]: { ...current[meeting.id], [row.id]: next }
+                          }));
+                        }}
+                      />
+                    </label>
+                  ))}
+                  <button
+                    type="button"
+                    disabled={saving}
+                    className="text-xs text-parchment/70 hover:text-parchment"
+                    onClick={() => {
+                      const chosen = Object.entries(needs[meeting.id] ?? {})
+                        .filter(([, qty]) => qty > 0)
+                        .map(([resourceId, qty]) => ({ resourceId, quantity: qty }));
+                      void send({
+                        method: "PUT",
+                        body: JSON.stringify({ meetingTypeId: meeting.id, requirements: chosen })
+                      });
+                    }}
+                  >
+                    {t("capacitySaveNeeds")}
+                  </button>
+                </div>
+                {pages.length > 1 && primary ? (
+                  <label className="mt-2 block text-xs text-parchment/50">
+                    {t("brandAssign")}
+                    <select
+                      className="ml-2 rounded-md border border-parchment/15 bg-ink-900 px-2 py-1 text-sm text-parchment"
+                      disabled={saving}
+                      value={meeting.page_id && meeting.page_id !== primary.id ? meeting.page_id : primary.id}
+                      onChange={(e) =>
+                        void send(
+                          {
+                            method: "PATCH",
+                            body: JSON.stringify({
+                              pageId: e.target.value === primary.id ? null : e.target.value
+                            })
+                          },
+                          `${meetingsApi}&id=${encodeURIComponent(meeting.id)}`
+                        )
+                      }
+                    >
+                      <option value={primary.id}>
+                        {primary.brand_name || t("brandMainPage")}
+                      </option>
+                      {second ? (
+                        <option value={second.id}>{second.brand_name || second.slug}</option>
+                      ) : null}
+                    </select>
+                  </label>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+
+      {primary ? (
+        <div className="mt-6 border-t border-parchment/10 pt-4">
+          <h3 className="text-sm font-semibold text-parchment">{t("brandTitle")}</h3>
+          <p className="mt-1 text-sm text-parchment/60">{t("brandSubtitle")}</p>
+          <div className="mt-3 flex flex-wrap items-end gap-3">
+            <div>
+              <label className={label} htmlFor="cap-brand">
+                {t("brandNameLabel")}
+              </label>
+              <input
+                id="cap-brand"
+                className={field}
+                maxLength={80}
+                placeholder={t("brandNamePlaceholder")}
+                value={brandName}
+                disabled={saving}
+                onChange={(e) => setBrandName(e.target.value)}
+              />
+            </div>
+            <button
+              type="button"
+              disabled={saving}
+              className="rounded-md border border-parchment/20 px-3 py-2 text-sm text-parchment"
+              onClick={() =>
+                void send(
+                  {
+                    method: "PATCH",
+                    body: JSON.stringify({ brandName: brandName.trim() || null })
+                  },
+                  pageApi
+                )
+              }
+            >
+              {t("brandSave")}
+            </button>
+          </div>
+          {second ? (
+            <p className="mt-3 text-sm text-parchment/70">
+              {t("brandPages")}: {second.brand_name} /{second.slug ?? second.token}
+            </p>
+          ) : (
+            <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label className={label} htmlFor="cap-second-name">
+                  {t("brandSecondName")}
+                </label>
+                <input
+                  id="cap-second-name"
+                  className={field}
+                  maxLength={80}
+                  value={secondName}
+                  disabled={saving}
+                  onChange={(e) => setSecondName(e.target.value)}
+                />
+              </div>
+              <div>
+                <label className={label} htmlFor="cap-second-slug">
+                  {t("brandSecondSlug")}
+                </label>
+                <input
+                  id="cap-second-slug"
+                  className={field}
+                  maxLength={60}
+                  placeholder="aura-body-lab"
+                  value={secondSlug}
+                  disabled={saving}
+                  onChange={(e) => setSecondSlug(e.target.value)}
+                />
+              </div>
+              <div className="flex items-end">
+                <button
+                  type="button"
+                  disabled={saving || secondName.trim() === "" || secondSlug.trim() === ""}
+                  className="rounded-md border border-parchment/20 px-3 py-2 text-sm text-parchment"
+                  onClick={() =>
+                    void send(
+                      {
+                        method: "POST",
+                        body: JSON.stringify({
+                          action: "brand",
+                          brandName: secondName.trim(),
+                          slug: secondSlug.trim()
+                        })
+                      },
+                      pageApi
+                    )
+                  }
+                >
+                  {t("brandCreate")}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      ) : null}
+
+      {error ? <p className="mt-3 text-sm text-red-400">{error}</p> : null}
+    </Card>
+  );
+}

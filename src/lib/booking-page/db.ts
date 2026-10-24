@@ -1,5 +1,7 @@
 /**
- * `booking_pages` rows: one public self-serve booking page per business.
+ * `booking_pages` rows. One business can have a second page for another
+ * brand. The original page stays `is_primary`, and every reader of "the"
+ * page keeps using that one.
  *
  * Service-role only (RLS on, no policies). The token is plaintext by
  * design (public capability, see keys.ts); everything else is the
@@ -62,6 +64,10 @@ export type BookingPageRow = {
   payment_currency: string;
   /** full or deposit. Missing on a row read before the column existed means full. */
   payment_kind?: string;
+  /** The original page. Readers of "the" booking page use this row. */
+  is_primary?: boolean;
+  /** Visitor-facing brand on this page, when it is not the business name. */
+  brand_name?: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -73,7 +79,7 @@ const ALL_COLUMNS =
   "send_confirmation_email,reminders_enabled,reminder_email_hours,reminder_sms_hours," +
   "assignment_mode,employee_id,notify_assignee,intake_questions," +
   "payment_required,payment_amount_cents,payment_currency,payment_kind," +
-  "created_at,updated_at";
+  "is_primary,brand_name,created_at,updated_at";
 
 /** Resolve a page by its public token. Enabled pages only. */
 export async function getEnabledBookingPageByToken(
@@ -117,6 +123,7 @@ export async function getBookingPageForBusiness(
     .from("booking_pages")
     .select(ALL_COLUMNS)
     .eq("business_id", businessId)
+    .eq("is_primary", true)
     .maybeSingle();
   if (error) throw new Error(`getBookingPageForBusiness: ${error.message}`);
   return (data as unknown as BookingPageRow | null) ?? null;
@@ -150,6 +157,8 @@ export type BookingPageSettingsPatch = {
   paymentCurrency?: string;
   /** Vanity URL slug; null/blank clears back to the token-only URL. */
   slug?: string | null;
+  /** Visitor-facing brand. Null clears it. */
+  brandName?: string | null;
 };
 
 export class BookingPageValidationError extends Error {
@@ -190,6 +199,13 @@ function validatePatch(patch: BookingPageSettingsPatch): void {
       patch.maxAdvanceDays > 60)
   ) {
     throw new BookingPageValidationError("Max advance must be 1 to 60 days");
+  }
+  if (
+    patch.brandName !== undefined &&
+    patch.brandName !== null &&
+    patch.brandName.trim().length > 80
+  ) {
+    throw new BookingPageValidationError("Brand name must be 80 characters or fewer");
   }
   if (
     patch.bufferMinutes !== undefined &&
@@ -295,6 +311,9 @@ function patchColumns(patch: BookingPageSettingsPatch): Record<string, unknown> 
     ...(patch.slug === undefined
       ? {}
       : { slug: patch.slug === null ? null : parseBookingPageSlug(patch.slug) }),
+    ...(patch.brandName === undefined
+      ? {}
+      : { brand_name: patch.brandName?.trim() || null }),
     ...(patch.sendConfirmationEmail === undefined
       ? {}
       : { send_confirmation_email: patch.sendConfirmationEmail }),
@@ -328,11 +347,11 @@ function patchColumns(patch: BookingPageSettingsPatch): Record<string, unknown> 
  * Other unique violations (e.g. a concurrent first-time insert racing on
  * uq_booking_pages_business) stay generic errors.
  */
-function mapSlugCollision(message: string): Error {
+function mapSlugCollision(message: string, action = "upsertBookingPage"): Error {
   if (message.includes("uq_booking_pages_slug")) {
     return new BookingPageValidationError("That custom link is already taken");
   }
-  return new Error(`upsertBookingPage: ${message}`);
+  return new Error(`${action}: ${message}`);
 }
 
 /**
@@ -379,6 +398,7 @@ export async function upsertBookingPage(
       .insert({
         business_id: businessId,
         token: mintBookingPageToken(),
+        is_primary: true,
         ...patchColumns(patch)
       })
       .select(ALL_COLUMNS)
@@ -390,7 +410,7 @@ export async function upsertBookingPage(
   const { data, error } = await db
     .from("booking_pages")
     .update({ ...patchColumns(patch), updated_at: new Date().toISOString() })
-    .eq("business_id", businessId)
+    .eq("id", existing.id)
     .select(ALL_COLUMNS)
     .single();
   if (error) throw mapSlugCollision(error.message);
@@ -407,9 +427,81 @@ export async function rotateBookingPageToken(
     .from("booking_pages")
     .update({ token: mintBookingPageToken(), updated_at: new Date().toISOString() })
     .eq("business_id", businessId)
+    .eq("is_primary", true)
     .select(ALL_COLUMNS)
     .single();
   if (error) throw new Error(`rotateBookingPageToken: ${error.message}`);
+  return data as unknown as BookingPageRow;
+}
+
+/** Both pages, primary first. One row for every business that has not added a brand. */
+export async function listBookingPages(
+  businessId: string,
+  client?: SupabaseClient
+): Promise<BookingPageRow[]> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { data, error } = await db
+    .from("booking_pages")
+    .select(ALL_COLUMNS)
+    .eq("business_id", businessId)
+    .order("is_primary", { ascending: false });
+  if (error) throw new Error(`listBookingPages: ${error.message}`);
+  return (data ?? []) as unknown as BookingPageRow[];
+}
+
+/**
+ * A second public page for another brand at the same business. It copies
+ * the primary page's hours policy and starts with no meetings of its own.
+ * Two is the limit: Scar Fairy and Aura Body Lab, not a catalog of sites.
+ */
+export async function createBrandBookingPage(
+  businessId: string,
+  input: { brandName: string; slug: string },
+  client?: SupabaseClient
+): Promise<BookingPageRow> {
+  const brandName = input.brandName.trim();
+  if (!brandName || brandName.length > 80) {
+    throw new BookingPageValidationError("Brand name must be 1 to 80 characters");
+  }
+  const slug = parseBookingPageSlug(input.slug);
+  if (!slug) throw new BookingPageValidationError("That custom link is not valid");
+  const db = client ?? (await createSupabaseServiceClient());
+  const pages = await listBookingPages(businessId, db);
+  const primary = pages.find((p) => p.is_primary !== false) ?? pages[0];
+  if (!primary) throw new BookingPageValidationError("Create the main booking page first");
+  if (pages.length >= 2) {
+    throw new BookingPageValidationError("This business already has two booking pages");
+  }
+  const { data, error } = await db
+    .from("booking_pages")
+    .insert({
+      business_id: businessId,
+      token: mintBookingPageToken(),
+      is_primary: false,
+      brand_name: brandName,
+      slug,
+      enabled: primary.enabled,
+      allowed_durations: primary.allowed_durations,
+      min_notice_minutes: primary.min_notice_minutes,
+      max_advance_days: primary.max_advance_days,
+      buffer_minutes: primary.buffer_minutes,
+      max_daily_bookings: primary.max_daily_bookings,
+      require_staff_on_shift: primary.require_staff_on_shift,
+      description: primary.description,
+      waitlist_enabled: primary.waitlist_enabled,
+      waitlist_offer_ttl_minutes: primary.waitlist_offer_ttl_minutes,
+      send_confirmation_email: primary.send_confirmation_email,
+      reminders_enabled: primary.reminders_enabled,
+      reminder_email_hours: primary.reminder_email_hours,
+      reminder_sms_hours: primary.reminder_sms_hours,
+      assignment_mode: primary.assignment_mode,
+      employee_id: primary.employee_id,
+      notify_assignee: primary.notify_assignee,
+      intake_questions: primary.intake_questions
+    })
+    .select(ALL_COLUMNS)
+    .single();
+  if (error) throw mapSlugCollision(error.message, "createBrandBookingPage");
   return data as unknown as BookingPageRow;
 }
 
@@ -615,6 +707,7 @@ export type ManagedBookingRow = {
   zoom_meeting_id: string | null;
   meet_join_url: string | null;
   duration_minutes: number | null;
+  meeting_type_id?: string | null;
 };
 
 /**
@@ -656,7 +749,7 @@ export async function getBookingByManageToken(
   const { data, error } = await db
     .from("calendar_booking_dedupe")
     .select(
-      "id,business_id,attendee_key,start_at,event_id,zoom_meeting_id,meet_join_url,duration_minutes"
+      "id,business_id,attendee_key,start_at,event_id,zoom_meeting_id,meet_join_url,duration_minutes,meeting_type_id"
     )
     .eq("manage_token", token)
     .maybeSingle();

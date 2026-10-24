@@ -62,6 +62,11 @@ import {
 } from "@/lib/zoom/meetings";
 import { graphTimeIso } from "@/lib/ai-flows/calendar-poll";
 import { withSelectedBusySources } from "@/lib/calendar-tools/busy-source-read";
+import {
+  claimMeetingForBooking,
+  shapeBusyForMeeting
+} from "@/lib/booking-page/capacity-booking";
+import { capacitySlotOpen, type CapacityPlan } from "@/lib/booking-page/capacity";
 import { mergeSetmoreBusy } from "@/lib/setmore/busy";
 import { readSetmoreLinkMode, setmoreLinkBookResult, setmoreLinkFindResult } from "@/lib/setmore/link";
 import { readGoogleOutOfOfficeBusy } from "@/lib/calendar-tools/google-ooo";
@@ -143,6 +148,8 @@ export type FindSlotsArgs = {
   timezone?: string;
   /** Vagaro/Acuity only: explicit service to search (defaults to the owner's pick). */
   serviceId?: string;
+  /** A booking-page meeting. When it names staff or equipment, slots follow those quantities. */
+  meetingTypeId?: string;
 };
 
 export type BookAppointmentArgs = {
@@ -156,6 +163,8 @@ export type BookAppointmentArgs = {
   timezone?: string;
   /** Vagaro/Acuity only: explicit service to book (defaults to the owner's pick). */
   serviceId?: string;
+  /** Booking-page meeting whose staff and equipment this appointment holds. */
+  meetingTypeId?: string;
   /**
    * Skip the attendee duplicate guard: the customer has EXPLICITLY confirmed
    * they want an additional appointment on top of an existing upcoming one.
@@ -506,7 +515,7 @@ export async function getWorkspaceBusyBlocks(
   conn: { provider: string; connectionId: string; providerConfigKey: string },
   windowStart: Date,
   windowEnd: Date,
-  opts: { availabilityViewInterval?: number } = {}
+  opts: { availabilityViewInterval?: number; skipSelectedSources?: boolean } = {}
 ): Promise<WorkspaceBusyRead | null> {
   // Read-only: never creates the shared calendar from the search path.
   const shared = await getSharedCalendar(businessId);
@@ -588,7 +597,9 @@ export async function getWorkspaceBusyBlocks(
       if (!owned || !owned.complete) complete = false;
       if (owned) busy.push(...owned.busy);
     }
-    return withSelectedBusySources(businessId, conn, { busy, complete }, windowStart, windowEnd);
+    const base = { busy, complete };
+    if (opts.skipSelectedSources) return base;
+    return withSelectedBusySources(businessId, conn, base, windowStart, windowEnd);
   }
 
   // Microsoft Graph getSchedule: POST /me/calendar/getSchedule.
@@ -702,7 +713,9 @@ export async function getWorkspaceBusyBlocks(
     if (!owned) return null;
     busy = busy.concat(owned.busy);
   }
-  return withSelectedBusySources(businessId, conn, { busy, complete }, windowStart, windowEnd);
+  const base = { busy, complete };
+  if (opts.skipSelectedSources) return base;
+  return withSelectedBusySources(businessId, conn, base, windowStart, windowEnd);
 }
 
 /**
@@ -739,6 +752,38 @@ async function resolveBusinessHoursWindow(
   } catch {
     return { hours: DEFAULT_BUSINESS_HOURS, timeZone: fallbackTimeZone };
   }
+}
+
+async function capacitySearchBusy(
+  businessId: string,
+  args: FindSlotsArgs,
+  busy: Array<{ start: Date; end: Date }>,
+  windowStart: Date,
+  windowEnd: Date
+): Promise<{ busy: Array<{ start: Date; end: Date }>; plan: CapacityPlan | null }> {
+  const shaped = await shapeBusyForMeeting({
+    businessId,
+    meetingTypeId: args.meetingTypeId,
+    meetingName: args.purpose,
+    busy,
+    window: { start: windowStart, end: windowEnd }
+  });
+  if (!shaped) return { busy, plan: null };
+  return { busy: shaped.busy, plan: shaped.plan };
+}
+
+function slotsOpenForPlan(slots: Slot[], plan: CapacityPlan | null, timezone: string): Slot[] {
+  if (!plan) return slots;
+  return slots
+    .filter((slot) =>
+      capacitySlotOpen(
+        plan,
+        { start: new Date(slot.startIso), end: new Date(slot.endIso) },
+        timezone,
+        0
+      ).ok
+    )
+    .slice(0, 3);
 }
 
 export async function findCalendarSlots(
@@ -852,7 +897,19 @@ export async function findCalendarSlots(
       if (!withSetmore.complete) return { ok: false, detail: "calendar_lookup_failed" };
       busy = withSetmore.busy;
       const timezone = await resolveToolTimezone(businessId, args.timezone);
-      const slots = computeFreeSlots(windowStart, windowEnd, busy, durationMs, 3, timezone);
+      const search = await capacitySearchBusy(businessId, args, busy, windowStart, windowEnd);
+      const slots = slotsOpenForPlan(
+        computeFreeSlots(
+          windowStart,
+          windowEnd,
+          search.busy,
+          durationMs,
+          search.plan ? 12 : 3,
+          timezone
+        ),
+        search.plan,
+        timezone
+      );
       return {
         ok: true,
         data: {
@@ -885,14 +942,19 @@ export async function findCalendarSlots(
     // in the requester's local clock, and the echo lets the model present
     // the ISO slots in business-local terms instead of raw UTC.
     const timezone = await resolveToolTimezone(businessId, args.timezone);
-    const slots = computeFreeSlots(
-      windowStart,
-      windowEnd,
-      busy,
-      durationMs,
-      3,
-      timezone,
-      await resolveBusinessHoursWindow(businessId, timezone)
+    const search = await capacitySearchBusy(businessId, args, busy, windowStart, windowEnd);
+    const slots = slotsOpenForPlan(
+      computeFreeSlots(
+        windowStart,
+        windowEnd,
+        search.busy,
+        durationMs,
+        search.plan ? 12 : 3,
+        timezone,
+        await resolveBusinessHoursWindow(businessId, timezone)
+      ),
+      search.plan,
+      timezone
     );
     return {
       ok: true,
@@ -1205,6 +1267,36 @@ export async function bookCalendarAppointment(
             : null,
         ...(writtenCalendars.length > 0 ? { writtenCalendars } : {})
       });
+      const held = await claimMeetingForBooking({
+        businessId,
+        meetingTypeId: args.meetingTypeId,
+        summary: args.summary,
+        dedupeId: claim.id,
+        eventId: bookedEventId,
+        start: new Date(args.startIso),
+        end: new Date(args.endIso)
+      });
+      if (!held.ok) {
+        try {
+          const { cancelCalendarAppointment } = await import("@/lib/calendar-tools/reschedule");
+          const undoPhone = args.attendeePhone ?? fallbackPhone ?? undefined;
+          await cancelCalendarAppointment(
+            businessId,
+            {
+              attendeeName: args.attendeeName,
+              ...(undoPhone ? { attendeePhone: undoPhone } : {}),
+              ...(args.attendeeEmail ? { attendeeEmail: args.attendeeEmail } : {})
+            },
+            fallbackPhone
+          );
+        } catch (err) {
+          logger.warn("booking-capacity: could not undo a short booking", {
+            businessId,
+            error: err instanceof Error ? err.message : String(err)
+          });
+        }
+        return { ok: false, detail: "resource_short", message: held.message };
+      }
     } else {
       await releaseBookingDedupe(claim.id);
     }

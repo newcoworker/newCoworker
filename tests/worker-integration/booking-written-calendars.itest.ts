@@ -43,6 +43,7 @@ describe("booking write account columns", () => {
       business_id: businessId,
       token,
       enabled: true,
+      is_primary: true,
       allowed_durations: [30],
       min_notice_minutes: 120,
       max_advance_days: 30

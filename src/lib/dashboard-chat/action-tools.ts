@@ -343,7 +343,15 @@ const FIND_SLOTS_DECLARATION: GeminiFunctionDeclaration = {
   parameters: {
     type: "object",
     properties: {
-      purpose: { type: "string", description: "What the appointment is for (optional)." },
+      purpose: {
+        type: "string",
+        description:
+          "What the appointment is for. When a meeting lists staff or equipment, pass that meeting's exact name."
+      },
+      meetingTypeId: {
+        type: "string",
+        description: "Booking-page meeting id, when the owner names one that lists staff or equipment."
+      },
       earliest: { type: "string", description: "Earliest acceptable start, ISO 8601 (optional)." },
       latest: { type: "string", description: "Latest acceptable end, ISO 8601 (optional)." },
       durationMinutes: {
@@ -420,7 +428,15 @@ const BOOK_DECLARATION: GeminiFunctionDeclaration = {
     properties: {
       startIso: { type: "string", description: "Start time, ISO 8601 with offset." },
       endIso: { type: "string", description: "End time, ISO 8601 with offset." },
-      summary: { type: "string", description: "Short event title." },
+      summary: {
+        type: "string",
+        description:
+          "Short event title. Include the meeting's exact name when that meeting lists staff or equipment."
+      },
+      meetingTypeId: {
+        type: "string",
+        description: "Booking-page meeting id, when this appointment holds that meeting's staff or equipment."
+      },
       attendeeName: { type: "string", description: "Attendee's name." },
       attendeeEmail: { type: "string", description: "Attendee's email (optional)." },
       attendeePhone: { type: "string", description: "Attendee's phone (optional)." },
@@ -1047,7 +1063,8 @@ const findSlotsArgsSchema = z.object({
   latest: z.string().optional(),
   durationMinutes: z.number().int().min(5).max(480).default(30),
   timezone: z.string().optional(),
-  serviceId: z.string().max(120).optional()
+  serviceId: z.string().max(120).optional(),
+  meetingTypeId: z.string().uuid().optional()
 });
 
 const bookAppointmentArgsSchema = z.object({
@@ -1061,7 +1078,8 @@ const bookAppointmentArgsSchema = z.object({
   timezone: z.string().optional(),
   serviceId: z.string().max(120).optional(),
   // Explicit escape hatch for the attendee duplicate guard.
-  allowAdditional: z.boolean().optional()
+  allowAdditional: z.boolean().optional(),
+  meetingTypeId: z.string().uuid().optional()
 });
 
 const rescheduleAppointmentArgsSchema = z.object({

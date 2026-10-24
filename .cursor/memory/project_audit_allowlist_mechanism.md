@@ -5,7 +5,7 @@ metadata:
   node_type: memory
   type: project
   originSessionId: b59ec4b9-01b8-4bc1-8f5c-2729fd0f5600
-  modified: 2026-10-06T23:20:00.000Z
+  modified: 2026-10-23T22:50:00.000Z
 ---
 
 Since 2026-08-07 the audit workflow runs
@@ -87,7 +87,8 @@ The only root path was `mammoth@1.13.0` (`argparse: ~1.0.3`) to
 and do not pin `sprintf-js` itself. Do not allowlist it.
 
 **Cleared 2026-10-23:** `body-parser` 2.4.0 is the first 2.x release outside
-`GHSA-27r3-jxmh-p828` (a compressed body plus trailing bytes crashes the
-process, affected `>=2.0.0 <2.4.0`). `vps/data-api` and `vps/aiflow-render`
-had 2.3.0 through express. `npm update body-parser` reaches 2.4.0 with no
-override (express already allows it). Do not allowlist it.
+`GHSA-27r3-jxmh-p828` (DoS via trailing bytes after a compressed body,
+affected `>=2.0.0 <2.4.0`). `vps/data-api` and `vps/aiflow-render` were on
+2.3.0 through express. `npm update body-parser` reaches 2.4.0 with no
+override, and it pulls `qs` 6.16.1 and `iconv-lite` 0.7.3 with it. Do not
+allowlist it.

@@ -612,7 +612,8 @@ describe("updateMeetingType", () => {
         paymentAmountCents: 5000,
         paymentCurrency: "usd",
         enabled: false,
-        sortOrder: 3
+        sortOrder: 3,
+        pageId: "22222222-2222-4222-8222-222222222222"
       },
       client
     );
@@ -622,7 +623,8 @@ describe("updateMeetingType", () => {
       payment_amount_cents: 5000,
       payment_currency: "usd",
       enabled: false,
-      sort_order: 3
+      sort_order: 3,
+      page_id: "22222222-2222-4222-8222-222222222222"
     });
   });
 

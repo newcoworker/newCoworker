@@ -48,6 +48,7 @@ describe("loadSalesModeState", () => {
       { table: "business_configs", column: "business_id" },
       { table: "businesses", column: "id" },
       { table: "booking_pages", column: "business_id" },
+      { table: "booking_pages", column: "is_primary" },
       { table: "booking_meeting_types", column: "business_id" },
       { table: "business_telnyx_settings", column: "business_id" },
       { table: "agent_tool_settings", column: "business_id" }

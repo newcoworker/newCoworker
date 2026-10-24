@@ -50,7 +50,8 @@ const patchSchema = z.object({
   squareCatalogObjectName: z.string().max(200).nullable().optional(),
   enabled: z.boolean().optional(),
   hidden: z.boolean().optional(),
-  sortOrder: z.number().int().optional()
+  sortOrder: z.number().int().optional(),
+  pageId: z.string().uuid().nullable().optional()
 });
 
 async function authedBusinessId(request: Request): Promise<string> {

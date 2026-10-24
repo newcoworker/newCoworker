@@ -35,9 +35,14 @@ vi.mock("@/lib/booking-page/db", () => ({
 vi.mock("@/lib/booking-page/service", () => ({
   listSlotsForBusiness: vi.fn(),
   dailyCapReached: vi.fn(),
+  enabledPageForMeeting: vi.fn(async () => null),
   PUBLIC_SLOT_CLAIM_KEY: "slot:public-booking-page"
 }));
 vi.mock("@/lib/logger", () => ({ logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn() } }));
+vi.mock("@/lib/booking-page/capacity-booking", () => ({
+  meetingUsesResources: vi.fn(async () => false),
+  moveBookingCapacity: vi.fn(async () => ({ ok: true, constrained: false }))
+}));
 
 import {
   cancelManagedBooking,
@@ -71,7 +76,12 @@ import {
   getBookingPageForBusiness,
   moveManagedBooking
 } from "@/lib/booking-page/db";
-import { dailyCapReached, listSlotsForBusiness } from "@/lib/booking-page/service";
+import {
+  dailyCapReached,
+  enabledPageForMeeting,
+  listSlotsForBusiness
+} from "@/lib/booking-page/service";
+import { meetingUsesResources, moveBookingCapacity } from "@/lib/booking-page/capacity-booking";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
 const TOKEN = `ncbm_${"a".repeat(64)}`;
@@ -98,6 +108,7 @@ const mockMove = vi.mocked(moveManagedBooking);
 const mockDelete = vi.mocked(deleteManagedBooking);
 const mockSlots = vi.mocked(listSlotsForBusiness);
 const mockCapReached = vi.mocked(dailyCapReached);
+const mockEnabledPage = vi.mocked(enabledPageForMeeting);
 
 function row(over: Record<string, unknown> = {}) {
   return {
@@ -140,6 +151,9 @@ beforeEach(() => {
   mockFindClaim.mockResolvedValue({ id: "claim-9", eventId: "evt-1", startAt: FUTURE, zoomMeetingId: null } as never);
   mockMove.mockResolvedValue(undefined);
   mockDelete.mockResolvedValue(undefined);
+  vi.mocked(meetingUsesResources).mockResolvedValue(false);
+  mockEnabledPage.mockResolvedValue(null);
+  vi.mocked(moveBookingCapacity).mockResolvedValue({ ok: true, constrained: false });
   mockSlots.mockResolvedValue({
     ok: true,
     timezone: "America/Phoenix",
@@ -410,6 +424,45 @@ describe("rescheduleManagedBooking", () => {
     expect(mockRelease).toHaveBeenCalledWith("claim-1");
   });
 
+  it("shares a slot when the meeting holds equipment, and puts the holds back if the move fails", async () => {
+    vi.mocked(meetingUsesResources).mockResolvedValue(true);
+    mockRow.mockResolvedValue(
+      row({ event_id: "platform:abc", meeting_type_id: "33333333-3333-4333-8333-333333333333" })
+    );
+    const moved = await rescheduleManagedBooking(TOKEN, NEW_START);
+    expect(moved).toEqual({ ok: true, startIso: NEW_START });
+    expect(mockClaim).not.toHaveBeenCalled();
+    expect(mockSlots).toHaveBeenCalledWith(
+      BIZ,
+      30,
+      expect.objectContaining({
+        excludeDedupeId: "row-1",
+        meetingTypeId: "33333333-3333-4333-8333-333333333333"
+      })
+    );
+
+    vi.mocked(moveBookingCapacity).mockResolvedValueOnce({
+      ok: false,
+      message: "Laser is not free."
+    });
+    expect(await rescheduleManagedBooking(TOKEN, NEW_START)).toEqual({
+      ok: false,
+      detail: "slot_taken"
+    });
+
+    vi.mocked(moveBookingCapacity).mockResolvedValueOnce({ ok: true, constrained: true });
+    mockMove.mockRejectedValueOnce(new Error("locked"));
+    expect(await rescheduleManagedBooking(TOKEN, NEW_START)).toEqual({
+      ok: false,
+      detail: "change_failed"
+    });
+    expect(moveBookingCapacity).toHaveBeenLastCalledWith(
+      "row-1",
+      new Date(FUTURE),
+      new Date(new Date(FUTURE).getTime() + 30 * 60_000)
+    );
+  });
+
   it("platform mode: refuses when another booker already claimed that start", async () => {
     // The availability read can be stale; the claim is what actually stops
     // two people landing on the same slot.
@@ -453,11 +506,57 @@ describe("rescheduleManagedBooking", () => {
     expect(mockRelease).not.toHaveBeenCalled();
   });
 
+  it("uses the brand page for notice and the daily cap", async () => {
+    const soon = new Date(Date.now() + 30 * 60_000).toISOString();
+    mockRow.mockResolvedValue(
+      row({
+        meeting_type_id: "33333333-3333-4333-8333-333333333333",
+        start_at: soon
+      })
+    );
+    mockEnabledPage.mockResolvedValue({
+      min_notice_minutes: 0,
+      max_daily_bookings: 4,
+      enabled: true,
+      slug: "aura",
+      token: "ncb_" + "b".repeat(64)
+    } as never);
+    const view = await getManagedBooking(TOKEN);
+    expect(view.ok).toBe(true);
+    if (view.ok) {
+      expect(view.view.minNoticeMinutes).toBe(0);
+      expect(view.view.changeable).toBe(true);
+      expect(view.view.bookingPageUrl).toContain("/book/aura");
+    }
+
+    mockRow.mockResolvedValue(
+      row({
+        event_id: "platform:abc",
+        meeting_type_id: "33333333-3333-4333-8333-333333333333"
+      })
+    );
+    mockCapReached.mockResolvedValue(true);
+    expect(await rescheduleManagedBooking(TOKEN, NEW_START)).toEqual({
+      ok: false,
+      detail: "slot_taken"
+    });
+    expect(mockCapReached).toHaveBeenCalledWith(
+      BIZ,
+      { max_daily_bookings: 4 },
+      "America/Phoenix",
+      new Date(NEW_START),
+      FUTURE
+    );
+  });
+
   it("excludes the invitee's OWN booking from availability (their move adds nothing)", async () => {
     // Otherwise their slot blocks itself and counts against the day's cap,
     // so a same-day move can find no times at all.
     await rescheduleManagedBooking(TOKEN, NEW_START);
-    expect(mockSlots).toHaveBeenCalledWith(BIZ, 30, { excludeStartIso: FUTURE });
+    expect(mockSlots).toHaveBeenCalledWith(BIZ, 30, {
+      excludeStartIso: FUTURE,
+      excludeDedupeId: "row-1"
+    });
   });
 
   it("only accepts a time the page is actually offering right now", async () => {
