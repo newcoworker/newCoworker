@@ -3191,13 +3191,13 @@ at or past Booked keeps the tag. The write still requires
 other lifecycle moment in the table above.
 
 The live HQ flow `Meta lead follow-up`
-(`9686a395-fc10-48da-a201-436983ee0650`) already watches all three events
-on trunk `s_goal_booked`. It still sends the opening questionnaire text,
-then waits and sends the booking follow-up. `scripts/oneshot/patch-hq-meta-lead-cadence.ts`
-replaces that wait and that booking text with one `follow_up_cadence` step
-and saves the keep-following-up schedule on the business. Merge does not
-apply the one-shot. Until someone runs it with `--apply`, the live row
-is unchanged.
+(`9686a395-fc10-48da-a201-436983ee0650`) watches all three events
+on trunk `s_goal_booked`. `scripts/oneshot/patch-hq-meta-lead-cadence.ts`
+replaced the one-week wait and the booking text with one `follow_up_cadence`
+step (`s_cadence`, flattened index 14) and saved the keep-following-up
+schedule on the business. The opening questionnaire text stays.
+`scripts/oneshot/enroll-hq-leads-cadence.ts` parks existing leads on that
+step so the cadence does the later sends. Merge does not apply it.
 
 ## Meeting minutes that act: classify the call, then move the lead
 
