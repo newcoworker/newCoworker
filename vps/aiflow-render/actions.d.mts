@@ -145,14 +145,22 @@ export function dispatchEscape(cfg?: { doc?: unknown }): boolean;
 export function dismissReferralExchangeAnnouncements(
   page: RenderPage
 ): Promise<AnnouncementDismissResult>;
+/** How far a click sequence got, plus when the last click landed. */
+export interface ActionRunResult {
+  completed: number;
+  /** ISO time of the last click that landed. Absent when no click landed. */
+  actionStartedAt?: string;
+  error?: string;
+}
+export function failedActionResult(acted: ActionRunResult, error: string): ActionRunResult;
 export function performActions(
   page: RenderPage,
   actions: readonly RenderAction[]
-): Promise<{ completed: number; error?: string }>;
+): Promise<ActionRunResult>;
 export function runAction(
   page: RenderPage,
   action: RenderAction,
-  opts?: { appearTimeoutMs?: number }
+  opts?: { appearTimeoutMs?: number; onDispatch?: () => void }
 ): Promise<void>;
 export function waitForExpectedText(
   page: RenderPage,
