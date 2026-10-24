@@ -62,9 +62,15 @@ import {
 } from "../../../../../supabase/functions/_shared/owner_sms_fallback";
 
 export const dynamic = "force-dynamic";
-// The model budget stops at 240s. This is the function ceiling around it,
+// Next reads this export statically, so it has to be a number literal.
+// The model budget stops at 240s. 300s is the function ceiling around it,
 // including context load and the cache write after the model returns.
-export const maxDuration = OWNER_SMS_FUNCTION_MAX_MS / 1000;
+// OWNER_SMS_FUNCTION_MAX_MS / 1000 is that same 300. The check below fails
+// the build if the two numbers drift.
+export const maxDuration = 300;
+if (OWNER_SMS_FUNCTION_MAX_MS / 1000 !== maxDuration) {
+  throw new Error("owner SMS maxDuration does not match OWNER_SMS_FUNCTION_MAX_MS");
+}
 
 const bodySchema = z.object({
   businessId: z.string().uuid(),
