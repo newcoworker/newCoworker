@@ -34,6 +34,7 @@
  */
 
 import { runInlineChatTurn } from "@/lib/dashboard-chat/inline-turn";
+import { OWNER_SMS_EMPTY_RETRY_MIN_MS } from "@/lib/owner-sms/budget";
 import { logger } from "@/lib/logger";
 import {
   loadOwnerSurfaceContext,
@@ -136,6 +137,17 @@ export type OwnerSurfaceTurnArgs = {
    */
   bridgeUserId?: string;
   /**
+   * Overrides the surface budget. Owner SMS passes the long budget so a
+   * turn accepted past the worker's HTTP abort can still finish.
+   */
+  budgetMs?: number;
+  /**
+   * When the engine returns no reply text, run it once more if time
+   * remains. Owner SMS sets this so a blank answer is not an immediate
+   * Rowboat fallback. Other surfaces leave it off.
+   */
+  retryEmptyOnce?: boolean;
+  /**
    * The business's timezone, tier and owner email, when the caller already
    * read that row. Saves a duplicate read on Slack, which fetches it for
    * the owner's UI locale before the turn begins.
@@ -147,10 +159,20 @@ export type OwnerSurfaceTurnDeps = {
   isStaffModeEnabled?: typeof staffModeEnabled;
   loadContext?: typeof loadOwnerSurfaceContext;
   runTurn?: typeof runInlineChatTurn;
+  /** Clock for the empty-reply retry. Tests inject it. */
+  now?: () => number;
 };
 
 /** How much of each replayed line the model sees. */
 const TRANSCRIPT_LINE_MAX_CHARS = 500;
+
+/** A blank engine answer. Empty means nothing committed, so a retry is safe. */
+function engineReplyIsEmpty(
+  inline: Awaited<ReturnType<typeof runInlineChatTurn>>
+): boolean {
+  if (!inline.ok) return inline.error === "empty";
+  return inline.content.trim().length === 0;
+}
 
 export async function runOwnerSurfaceTurn(
   args: OwnerSurfaceTurnArgs,
@@ -215,7 +237,11 @@ export async function runOwnerSurfaceTurn(
   // without the speaker seeing a thing. Past it, the turn is real.
   await args.onTurnStart?.();
 
-  const inline = await runTurn({
+  const turnBudgetMs = args.budgetMs ?? surface.budgetMs;
+  const now = deps.now ?? Date.now;
+  const deadline = now() + turnBudgetMs;
+  const budgetForThisCall = () => Math.max(1, deadline - now());
+  const modelArgs = {
     businessId,
     systemInstruction: buildOwnerSurfaceSystem({
       surface,
@@ -233,24 +259,43 @@ export async function runOwnerSurfaceTurn(
     userMessage: `[${args.userLabel}] ${text}`,
     knowledgeToolEnabled: context.knowledgeToolEnabled,
     extraTools: context.bridgeExtraTools,
-    includeCreationTools: false,
+    includeCreationTools: false as const,
     maxToolSteps: surface.maxToolSteps,
-    budgetMs: surface.budgetMs,
     spendSurface: surface.spendSurface,
     flowEditSource: surface.flowEditSource,
     flowEditActor: speakerRef,
     // By message the coworker can change what an automation SAYS. Changing
     // what it DOES needs the owner looking at the flow, so structural edits
     // refuse here and point at the dashboard.
-    flowEditSurfaceKind: "text",
-    calendarSearchAudience: speaker.kind === "owner" ? "owner" : "customer",
+    flowEditSurfaceKind: "text" as const,
+    calendarSearchAudience: (speaker.kind === "owner" ? "owner" : "customer") as
+      | "owner"
+      | "customer",
     onTextDelta: args.onTextDelta,
     actionToolGates: ownerSurfaceToolGates({
       toolStates: context.toolStates,
       isOwner: speaker.kind === "owner",
       whatsappConnected: context.whatsappConnected
     })
+  };
+  let inline = await runTurn({
+    ...modelArgs,
+    budgetMs: args.retryEmptyOnce ? budgetForThisCall() : turnBudgetMs
   });
+  // A blank engine answer is retried once. Empty means nothing committed
+  // (a committed tool degrades to an honest line instead), so the second
+  // call cannot duplicate a send. Skip it when the budget is already gone.
+  if (
+    args.retryEmptyOnce &&
+    engineReplyIsEmpty(inline) &&
+    deadline - now() >= OWNER_SMS_EMPTY_RETRY_MIN_MS
+  ) {
+    logger.info("owner surface turn: empty reply, retrying once", {
+      businessId,
+      surface: surfaceKey
+    });
+    inline = await runTurn({ ...modelArgs, budgetMs: budgetForThisCall() });
+  }
 
   if (!inline.ok) {
     logger.warn("owner surface turn: inline turn failed", {

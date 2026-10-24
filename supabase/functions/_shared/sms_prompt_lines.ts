@@ -175,6 +175,20 @@ export const SMS_STAFF_CLAIM_LINE =
   "1 or 1, the name again, with nothing else around the digit.";
 
 /**
+ * Owner SMS fallback persona (Amy Laidlaw, Oct 2026). Appended only when
+ * the platform engine did not finish the owner's turn and Rowboat is
+ * answering instead. That persona cannot change automations, preferences,
+ * or records, and it was telling owners it had. The text is queued for
+ * the next platform turn; this block forbids claiming the work is done.
+ */
+export const OWNER_SMS_FALLBACK_PREAMBLE =
+  "BACKUP PATH. You are answering because the platform coworker did not finish this turn. " +
+  "You cannot make a change, save a change, set a preference, or record anything. " +
+  "Never say you did. Never say you updated, saved, set, or recorded something. " +
+  "If they asked you to change, save, set, or record anything, tell them you have passed " +
+  "the request on and that it will be handled. Do not describe it as done.";
+
+/**
  * Conversation quality (from tenant feedback: repeated acknowledgements
  * and re-asking for a name the lead already gave; Derek's thread also hit
  * the verbatim-repetition failure this guards): reuse what is known, vary
