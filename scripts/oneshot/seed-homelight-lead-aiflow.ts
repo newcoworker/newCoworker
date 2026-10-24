@@ -90,6 +90,7 @@ import {
   summarizeDefinition,
   AiFlowValidationError
 } from "@/lib/ai-flows/schema";
+import { patchDefinition as patchPortalContact } from "./homelight-portal-contact-definition";
 
 type Args = { apply: boolean; enable: boolean; force: boolean; businessId: string | null };
 
@@ -175,7 +176,7 @@ export function buildDefinition(opts: {
     graceMinutes: 10
   };
 
-  return {
+  const def = {
     version: 1,
     trigger: {
       channel: "sms",
@@ -220,10 +221,11 @@ export function buildDefinition(opts: {
           }
         ]
       },
-      // 2b. The HomeLight notification email is the primary source for the
-      //     seller phone, email, and street. The portal withholds the phone
-      //     and often publishes only a city and ZIP. This read runs before
-      //     the portal and before the team offer.
+      // 2b. The notification email is still read. It does not carry the seller
+      //     phone, email, or street, so this step only fills gaps and a mailbox
+      //     failure does not block the offer. The street comes from the portal
+      //     Contact Details panel, which patchPortalContact inserts before the
+      //     team offer. The arrival text (also inserted there) goes out first.
       ...(opts.emailConnectionId
         ? [
             {
@@ -233,7 +235,7 @@ export function buildDefinition(opts: {
               fromContains: opts.emailFromContains,
               matchTemplates: ["{{vars.lead_first_name}}"],
               lookbackMinutes: opts.emailLookbackMinutes,
-              fillOnlyEmpty: false,
+              fillOnlyEmpty: true,
               continueOnFailure: true,
               fields: [
                 {
@@ -502,6 +504,8 @@ export function buildDefinition(opts: {
       alertOnRunFailure: true
     }
   };
+  patchPortalContact(def);
+  return def;
 }
 
 function requireEnv(name: string, fallback?: string): string {

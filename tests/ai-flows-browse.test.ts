@@ -200,6 +200,26 @@ describe("parseActionResponse", () => {
       html: ""
     });
   });
+  it("keeps the click time the renderer reports and drops a blank one", () => {
+    expect(
+      parseActionResponse(
+        { actionsCompleted: 1, actionStartedAt: " 2026-10-24T16:05:00.000Z " },
+        "u"
+      )
+    ).toMatchObject({ actionStartedAt: "2026-10-24T16:05:00.000Z" });
+    expect(parseActionResponse({ actionsCompleted: 1, actionStartedAt: "  " }, "u")).toEqual({
+      finalUrl: "u",
+      actionsCompleted: 1,
+      text: "",
+      html: ""
+    });
+    expect(parseActionResponse({ actionsCompleted: 1, actionStartedAt: 5 }, "u")).toEqual({
+      finalUrl: "u",
+      actionsCompleted: 1,
+      text: "",
+      html: ""
+    });
+  });
   it("drops empty/non-string screenshots", () => {
     expect(parseActionResponse({ actionsCompleted: 1, screenshotBase64: "" }, "u")).toEqual({
       finalUrl: "u",

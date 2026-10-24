@@ -1129,10 +1129,18 @@ export async function dismissReferralExchangeAnnouncements(page) {
  */
 export async function performActions(page, actions) {
   let completed = 0;
+  // The last click that landed, after login. A claim step can click through a
+  // short wizard first (Continue, then the claim control). HomeLight places
+  // the claim call when that last control is clicked. Not the HTTP return:
+  // the call lands in between.
+  let actionStartedAt = "";
+  const onDispatch = () => {
+    actionStartedAt = new Date().toISOString();
+  };
   for (const a of actions) {
     try {
       try {
-        await runAction(page, a);
+        await runAction(page, a, { onDispatch });
       } catch (firstErr) {
         // Protect hint: the string that identifies the control inside its host
         // dialog. For click_role the target is just the ARIA role ("option"),
@@ -1141,18 +1149,22 @@ export async function performActions(page, actions) {
         // (text, CSS selector, or placeholder).
         const protectHint = a.kind === "click_role" ? a.value ?? "" : a.target;
         if ((await dismissBlockingOverlays(page, protectHint)) === 0) throw firstErr;
-        await runAction(page, a);
+        await runAction(page, a, { onDispatch });
       }
       await page.waitForLoadState("networkidle", { timeout: NAV_TIMEOUT_MS }).catch(() => {});
       completed++;
     } catch (e) {
       return {
         completed,
+        ...(actionStartedAt ? { actionStartedAt } : {}),
         error: condenseError(`${a.kind} "${a.target}": ${String(e?.message ?? e)}`)
       };
     }
   }
-  return { completed };
+  return {
+    completed,
+    ...(actionStartedAt ? { actionStartedAt } : {})
+  };
 }
 
 /**
@@ -1209,6 +1221,23 @@ async function probeClickable(page, target) {
   return state === "absent" ? { state, loc: null } : { state, loc };
 }
 
+/**
+ * A finished click that a later check reports as a failure. The click time
+ * stays: HomeLight's claim call is already in flight by then.
+ */
+export function failedActionResult(acted, error) {
+  return {
+    completed: acted.completed,
+    ...(acted.actionStartedAt ? { actionStartedAt: acted.actionStartedAt } : {}),
+    error
+  };
+}
+
+/** The instant a click has landed. The last call wins. */
+function noteDispatch(opts) {
+  if (typeof opts.onDispatch === "function") opts.onDispatch();
+}
+
 /** Execute ONE parsed action (see performActions for retry/error semantics). */
 export async function runAction(page, a, opts = {}) {
   if (a.kind === "click_text") {
@@ -1231,6 +1260,7 @@ export async function runAction(page, a, opts = {}) {
     }
     if (!loc) throw new Error("no matching control on the page");
     await loc.click({ timeout: ACTION_TIMEOUT_MS });
+    noteDispatch(opts);
   } else if (a.kind === "click_text_while_present") {
     // Wizard-style "Next" loop: click the control as long as it can TAKE a
     // click, bounded by MAX_WHILE_PRESENT_CLICKS. Resolves ONLY to real
@@ -1247,6 +1277,7 @@ export async function runAction(page, a, opts = {}) {
     while (clicks < MAX_WHILE_PRESENT_CLICKS && hit.state === "ready") {
       try {
         await hit.loc.click({ timeout: ACTION_TIMEOUT_MS });
+        noteDispatch(opts);
       } catch (e) {
         // Went unclickable between the probe and the click (unmounted, disabled
         // behind a submit, or a layer dropped over it). Same rule as "blocked".
@@ -1273,6 +1304,7 @@ export async function runAction(page, a, opts = {}) {
     console.log(`[render] while_present "${a.target}": ${clicks} click(s), ended ${hit.state}`);
   } else if (a.kind === "click_selector") {
     await page.locator(a.target).first().click({ timeout: ACTION_TIMEOUT_MS });
+    noteDispatch(opts);
   } else if (a.kind === "click_role") {
     // target = ARIA role, value = accessible name (e.g. a calendar day cell
     // "Choose Thursday, June 18th, 2026"). Name match is case-insensitive
@@ -1281,6 +1313,7 @@ export async function runAction(page, a, opts = {}) {
       .getByRole(a.target, { name: a.value, exact: false })
       .first()
       .click({ timeout: ACTION_TIMEOUT_MS });
+    noteDispatch(opts);
   } else if (a.kind === "select_option") {
     // Optional select: some portals render a REQUIRED select on only a subset
     // of records (Clever's "How would you classify this customer?" appears on
