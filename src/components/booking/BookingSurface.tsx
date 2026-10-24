@@ -13,6 +13,8 @@ import { PublicBookingPage } from "@/components/booking/PublicBookingPage";
 import { activeIntakeQuestions } from "@/lib/booking-page/intake";
 import { effectiveTypeSettings, type BookingMeetingTypeRow } from "@/lib/booking-page/meeting-types";
 import type { BookingPageContext } from "@/lib/booking-page/service";
+import { squareCanCollect } from "@/lib/square/checkout";
+import { formatSquareMoney } from "@/lib/square/payloads";
 
 export async function BookingSurface({
   token,
@@ -32,6 +34,13 @@ export async function BookingSurface({
     meetingType,
     context.allowedDurations[0]
   );
+  const canCollect = effective.paymentRequired
+    ? await squareCanCollect(context.businessId)
+    : false;
+  const priceLabel =
+    effective.paymentRequired && effective.paymentAmountCents
+      ? formatSquareMoney(effective.paymentAmountCents, effective.paymentCurrency, locale)
+      : null;
 
   return (
     <PublicBookingPage
@@ -45,6 +54,16 @@ export async function BookingSurface({
       locale={locale}
       intakeQuestions={activeIntakeQuestions(effective.questions)}
       meetingTypeSlug={meetingType?.slug ?? null}
+      payment={
+        effective.paymentRequired
+          ? {
+              required: true,
+              canCollect,
+              kind: effective.paymentKind,
+              priceLabel
+            }
+          : null
+      }
       strings={{
         eventTitle: effective.title ?? t("eventTitle", { business: context.businessName }),
         durationMinutes: t("durationMinutes"),
@@ -65,6 +84,11 @@ export async function BookingSurface({
         notifyEarlierLabel: t("notifyEarlierLabel"),
         submitButton: t("submitButton"),
         submitting: t("submitting"),
+        payFullNote: t("payFullNote", { price: priceLabel ?? "" }),
+        payDepositNote: t("payDepositNote", { price: priceLabel ?? "" }),
+        submitPayButton: t("submitPayButton"),
+        submittingPay: t("submittingPay"),
+        paymentUnavailable: t("paymentUnavailable"),
         slotTaken: t("slotTaken"),
         alreadyBooked: t("alreadyBooked"),
         submitFailed: t("submitFailed"),

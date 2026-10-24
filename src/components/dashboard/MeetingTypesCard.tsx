@@ -30,6 +30,12 @@ export type MeetingTypeRow = {
   /** Null = whoever the shared setting names. */
   assignment_mode: string | null;
   employee_id: string | null;
+  payment_required?: boolean;
+  payment_amount_cents?: number | null;
+  payment_currency?: string;
+  payment_kind?: "full" | "deposit";
+  square_catalog_object_id?: string | null;
+  square_catalog_object_name?: string | null;
   enabled: boolean;
   hidden: boolean;
   sort_order: number;
@@ -38,7 +44,10 @@ export type MeetingTypeRow = {
 type RosterMember = { id: string; name: string };
 
 const DURATION_CHOICES = [15, 20, 30, 45, 60, 90, 120];
+const PAYMENT_CURRENCIES = ["usd", "cad", "mxn", "eur", "gbp"];
 const MAX_MEETING_TYPES = 10;
+
+type CatalogVariation = { id: string; name: string };
 
 /** "Discovery call" -> "discovery-call", the link owners never have to type. */
 function slugify(name: string): string {
@@ -85,6 +94,28 @@ export function MeetingTypesCard({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [openId, setOpenId] = useState<string | null>(null);
   const [bookingType, setBookingType] = useState<MeetingTypeRow | null>(null);
+  const [catalog, setCatalog] = useState<CatalogVariation[]>([]);
+  const [squareConnected, setSquareConnected] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await fetch(
+          `/api/integrations/square/catalog?businessId=${encodeURIComponent(businessId)}`
+        );
+        const body = await res.json();
+        if (cancelled || !res.ok || !body.ok) return;
+        setSquareConnected(body.data.connected === true);
+        setCatalog(Array.isArray(body.data.variations) ? body.data.variations : []);
+      } catch {
+        if (!cancelled) setSquareConnected(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [businessId]);
 
   const api = `/api/dashboard/booking-page/meeting-types?businessId=${encodeURIComponent(businessId)}`;
 
@@ -244,6 +275,9 @@ export function MeetingTypesCard({
                   <p className="mt-0.5 text-xs text-parchment/50">
                     {type.duration_minutes} {t("minutes")}
                     {type.hidden ? ` · ${t("meetingHiddenBadge")}` : ""}
+                    {type.payment_required && type.payment_amount_cents
+                      ? ` · ${type.payment_kind === "deposit" ? t("meetingPaymentDeposit") : t("meetingPaymentFull")} (${(type.payment_amount_cents / 100).toFixed(2)} ${(type.payment_currency ?? "usd").toUpperCase()})`
+                      : ""}
                   </p>
                 </div>
                 <button
@@ -399,6 +433,118 @@ export function MeetingTypesCard({
                       </div>
                     ) : null}
                   </div>
+
+                  <div className="mt-3 flex flex-wrap items-end gap-3">
+                    <div>
+                      <label className={label} htmlFor={`mt-pay-${type.id}`}>
+                        {t("meetingPaymentLabel")}
+                      </label>
+                      <select
+                        id={`mt-pay-${type.id}`}
+                        className={field}
+                        disabled={saving}
+                        value={
+                          type.payment_required
+                            ? type.payment_kind === "deposit"
+                              ? "deposit"
+                              : "full"
+                            : "off"
+                        }
+                        onChange={(e) => {
+                          const value = e.target.value;
+                          if (value === "off") {
+                            void patchType(type.id, { paymentRequired: false });
+                            return;
+                          }
+                          void patchType(type.id, {
+                            paymentRequired: true,
+                            paymentKind: value === "deposit" ? "deposit" : "full",
+                            paymentAmountCents: type.payment_amount_cents ?? 5000,
+                            paymentCurrency: type.payment_currency || "usd"
+                          });
+                        }}
+                      >
+                        <option value="off">{t("meetingPaymentOff")}</option>
+                        <option value="full">{t("meetingPaymentFull")}</option>
+                        <option value="deposit">{t("meetingPaymentDeposit")}</option>
+                      </select>
+                    </div>
+                    {type.payment_required ? (
+                      <>
+                        <div>
+                          <label className={label} htmlFor={`mt-amount-${type.id}`}>
+                            {t("meetingPaymentAmount")}
+                          </label>
+                          <input
+                            id={`mt-amount-${type.id}`}
+                            key={type.payment_amount_cents ?? 0}
+                            className={`${field} w-28`}
+                            inputMode="decimal"
+                            defaultValue={((type.payment_amount_cents ?? 0) / 100).toFixed(2)}
+                            disabled={saving}
+                            onBlur={(e) => {
+                              const cents = Math.round(Number(e.target.value) * 100);
+                              if (!Number.isInteger(cents) || cents === type.payment_amount_cents) return;
+                              void patchType(type.id, { paymentAmountCents: cents });
+                            }}
+                          />
+                        </div>
+                        <div>
+                          <label className={label} htmlFor={`mt-currency-${type.id}`}>
+                            {t("meetingPaymentCurrency")}
+                          </label>
+                          <select
+                            id={`mt-currency-${type.id}`}
+                            className={field}
+                            disabled={saving}
+                            value={type.payment_currency || "usd"}
+                            onChange={(e) =>
+                              void patchType(type.id, { paymentCurrency: e.target.value })
+                            }
+                          >
+                            {PAYMENT_CURRENCIES.map((code) => (
+                              <option key={code} value={code}>
+                                {code.toUpperCase()}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div className="min-w-48 flex-1">
+                          <label className={label} htmlFor={`mt-catalog-${type.id}`}>
+                            {t("meetingPaymentCatalog")}
+                          </label>
+                          <select
+                            id={`mt-catalog-${type.id}`}
+                            className={field}
+                            disabled={saving || !squareConnected}
+                            value={type.square_catalog_object_id ?? ""}
+                            onChange={(e) => {
+                              const id = e.target.value || null;
+                              const name = catalog.find((item) => item.id === id)?.name ?? null;
+                              void patchType(type.id, {
+                                squareCatalogObjectId: id,
+                                squareCatalogObjectName: name
+                              });
+                            }}
+                          >
+                            <option value="">{t("meetingPaymentCatalogNone")}</option>
+                            {type.square_catalog_object_id &&
+                            !catalog.some((item) => item.id === type.square_catalog_object_id) ? (
+                              <option value={type.square_catalog_object_id}>
+                                {type.square_catalog_object_name || type.square_catalog_object_id}
+                              </option>
+                            ) : null}
+                            {catalog.map((item) => (
+                              <option key={item.id} value={item.id}>
+                                {item.name}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </>
+                    ) : null}
+                  </div>
+                  <p className="mt-2 text-xs text-parchment/40">{t("meetingPaymentHint")}</p>
 
                   <div className="mt-3">
                     <label className={label} htmlFor={`mt-desc-${type.id}`}>

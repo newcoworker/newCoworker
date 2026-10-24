@@ -56,13 +56,14 @@ export type BookingPageRow = {
   /** Owner-defined intake questions (see booking-page/intake.ts); [] = none. */
   intake_questions: unknown;
   /**
-   * Payment hooks, schema only: when true the public submit refuses
-   * bookings until collection ships, so a page marked as paid can never
-   * hand out free appointments. No dashboard control yet by design.
+   * When true, a public booking collects this price through Square before
+   * the appointment is written. A meeting type can override it.
    */
   payment_required: boolean;
   payment_amount_cents: number | null;
   payment_currency: string;
+  /** full or deposit. Missing on a row read before the column existed means full. */
+  payment_kind?: string;
   /** The original page. Readers of "the" booking page use this row. */
   is_primary?: boolean;
   /** Visitor-facing brand on this page, when it is not the business name. */
@@ -77,7 +78,7 @@ const ALL_COLUMNS =
   "description,waitlist_enabled,waitlist_offer_ttl_minutes,slug," +
   "send_confirmation_email,reminders_enabled,reminder_email_hours,reminder_sms_hours," +
   "assignment_mode,employee_id,notify_assignee,intake_questions," +
-  "payment_required,payment_amount_cents,payment_currency," +
+  "payment_required,payment_amount_cents,payment_currency,payment_kind," +
   "is_primary,brand_name,created_at,updated_at";
 
 /** Resolve a page by its public token. Enabled pages only. */
