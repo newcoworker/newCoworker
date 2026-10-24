@@ -274,6 +274,14 @@ export function simulateTestAction(
         // Shown so a test run proves what the tag event's note line would say.
         ...(action.note ? { note: action.note } : {})
       };
+    case "follow_up_cadence":
+      // Do not walk the series or send anything. The live worker owns that.
+      return {
+        simulated: "follow_up_cadence",
+        phone: action.phone,
+        email: action.email,
+        name: action.name
+      };
     case "sleep":
       // Resolve instantly; the marker keeps the step a no-op on re-entry.
       scope.vars[action.marker] = "1";
