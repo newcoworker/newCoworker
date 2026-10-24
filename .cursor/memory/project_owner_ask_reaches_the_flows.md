@@ -5,7 +5,7 @@ metadata:
   node_type: memory
   type: project
   originSessionId: f92ec33f-e800-4569-9e1b-d63077b2e8c1
-  modified: 2026-08-24T22:14:04.171Z
+  modified: 2026-10-24T06:40:00.000Z
 ---
 
 Brian's framing, 2026-08-24: "aiflows/agents are battling with ai workers to
@@ -97,6 +97,47 @@ and pins both lists equal.
 
 **A sustained attempted-and-failed rate is the trigger to revisit the box
 path.** A config reason means fix the deployment instead.
+
+## Slow turns and an honest fallback (Oct 2026)
+
+Amy Laidlaw had 4 of 17 owner turns fall off the platform in 14 days: 2x
+`request_failed` "The signal has been aborted" at about 80-90s, and 2x
+`bad_payload` "empty". The 75s abort is `OWNER_SMS_TURN_TIMEOUT_MS` in
+`sms-inbound-worker`, not the VPS chat worker. Do not raise it. A wait that
+long which then falls through to Rowboat no longer fits the 150s Edge
+ceiling (`sms_inbound_budget.ts`, `SMS_INBOUND_WORST_CASE_JOB_MS`).
+
+What shipped instead:
+
+- The route races the turn for `OWNER_SMS_INLINE_SYNC_MS` (50s). If it is
+  still running it returns `{ ok: true, accepted: true }`, stamps
+  `last_error = owner_operator_inflight`, and finishes in `after()` with a
+  240s model budget (`OWNER_SMS_TURN_BUDGET_MS`, under the 300s
+  `maxDuration`). The reply is written to `rowboat_reply_cached` and the job
+  goes back to `pending`, so the worker's existing Telnyx send path delivers
+  it. No second send implementation in Next.
+- Same-attempt `owner_operator_inflight` means the platform owns the job:
+  the worker must not also answer with Rowboat. On a later claim (stale
+  recovery, the marker was not cleared) it means the detached turn died:
+  honest fallback, do not run the engine again.
+- An empty engine reply is retried once, SMS only (`retryEmptyOnce`), and
+  only when at least 10s remains. Empty means nothing committed. Slack and
+  the other surfaces stay one call.
+- The Rowboat fallback (staff preamble, not `OwnerCoworker`) gets
+  `OWNER_SMS_FALLBACK_PREAMBLE`, and `coerceOwnerFallbackReply` replaces any
+  reply that claims a change was made, saved, set, or recorded. The owner is
+  told the request was passed on.
+- Failed attempts (`http_error`, `bad_payload`, `request_failed`) are
+  inserted in `owner_sms_deferred_asks` (central on purpose, unique on
+  `job_id`) and a `notifications` row of kind `owner_sms_deferred`. The next
+  successful platform turn injects the open asks and consumes them only
+  after a real reply. `over_cap`, `disabled`, and `not_configured` are not
+  queued. `sms_owner_operator_deferred` is telemetry for an accepted slow
+  turn and is NOT a fallback reason, so the watchdog does not page it.
+
+No `vps/` change, so no fleet redeploy. The edge function deploys with the
+Vercel job on main. The 2026-08-24 decision still holds: do not build a box
+flow-edit path unless the attempted-and-failed rate stays high after this.
 
 ## Flow-edit machinery that already exists (do not rebuild it)
 

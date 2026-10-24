@@ -634,13 +634,16 @@ export function evaluateSweepHealth(input: WatchdogInput): WatchdogResult {
                 ? `\n      affected: ${tally.failedBusinesses.join(", ")}`
                 : ""),
             action:
-              `Those owners were answered by the Rowboat staff persona on their box, which has ` +
-              `neither the operator tools nor the ask classifier, so a request to change an ` +
-              `automation could not be acted on and nothing in the reply said so. Read ` +
+              `Those owners were answered by the Rowboat staff persona on their box. That persona ` +
+              `is told to say it passed the request on, and it cannot claim a change was made, ` +
+              `saved, set, or recorded. The text is queued for the next platform turn and an ` +
+              `owner alert is filed, so the request is not lost. Read ` +
               `\`npx tsx debug/owner-operator-fallback-report.ts --days 7\` for the breakdown. ` +
               `http_error and request_failed point at /api/internal/owner-sms-turn or the 75s ` +
-              `worker abort; bad_payload means it answered 200 with no usable reply. A sustained ` +
-              `rate here is the trigger to revisit giving the box worker its own flow-edit path.`
+              `worker abort, but a slow turn is accepted before that abort and finished on the ` +
+              `platform. bad_payload means it answered 200 with no usable reply, and an empty ` +
+              `reply is retried once before that. A sustained rate here is still the trigger to ` +
+              `revisit giving the box worker its own flow-edit path.`
           }
         ]
       : [];

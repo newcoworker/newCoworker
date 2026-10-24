@@ -21,6 +21,11 @@ vi.mock("@/lib/dashboard-chat/inline-turn", () => ({ runInlineChatTurn: vi.fn() 
 vi.mock("@/lib/logger", () => ({ logger: { warn: vi.fn(), error: vi.fn(), info: vi.fn() } }));
 
 import { runInlineChatTurn } from "@/lib/dashboard-chat/inline-turn";
+import { logger } from "@/lib/logger";
+import {
+  OWNER_SMS_EMPTY_RETRY_MIN_MS,
+  OWNER_SMS_TURN_BUDGET_MS
+} from "@/lib/owner-sms/budget";
 import { loadOwnerSurfaceContext, type OwnerSurfaceContext } from "@/lib/owner-surfaces/context";
 import { staffModeEnabled } from "@/lib/owner-surfaces/staff-mode";
 import {
@@ -112,6 +117,8 @@ describe("the verdict is honest about retrying", () => {
     vi.mocked(runInlineChatTurn).mockResolvedValue({ ok: false, error: "empty" });
     const out = await runOwnerSurfaceTurn(args());
     expect(out).toEqual({ kind: "failed", detail: "empty", code: "empty" });
+    // Slack and the other non-SMS surfaces do not retry a blank answer.
+    expect(runInlineChatTurn).toHaveBeenCalledTimes(1);
   });
 
   it("marks nothing-to-answer TERMINAL, so it cannot burn three attempts", async () => {
@@ -185,6 +192,7 @@ describe("the surface's own configuration is what gets applied", () => {
     expect(turn.flowEditSurfaceKind).toBe("text");
     expect(turn.calendarSearchAudience).toBe("owner");
     expect(turn.includeCreationTools).toBe(false);
+    expect(turn.budgetMs).toBe(60_000);
   });
 
   it("limits calendar search when the speaker is not the owner", async () => {
@@ -253,6 +261,77 @@ describe("the surface's own configuration is what gets applied", () => {
     await runOwnerSurfaceTurn(args({ onTextDelta }));
     vi.mocked(runInlineChatTurn).mock.calls[0][0].onTextDelta?.("partial");
     expect(onTextDelta).toHaveBeenCalledWith("partial");
+  });
+});
+
+describe("owner SMS empty replies", () => {
+  it("uses the long SMS budget when the caller does not override it", async () => {
+    await runOwnerSurfaceTurn(args({ surfaceKey: "sms" }));
+    expect(vi.mocked(runInlineChatTurn).mock.calls[0][0].budgetMs).toBe(OWNER_SMS_TURN_BUDGET_MS);
+  });
+
+  it("passes an explicit budget through when the empty retry is off", async () => {
+    await runOwnerSurfaceTurn(args({ surfaceKey: "whatsapp", budgetMs: 12_000 }));
+    expect(vi.mocked(runInlineChatTurn).mock.calls[0][0].budgetMs).toBe(12_000);
+  });
+
+  it("retries one empty engine reply when asked, and keeps the second answer", async () => {
+    vi.mocked(runInlineChatTurn)
+      .mockResolvedValueOnce({ ok: false, error: "empty" })
+      .mockResolvedValueOnce({ ok: true, content: "Done.", drafts: [] });
+    const out = await runOwnerSurfaceTurn(args({ surfaceKey: "sms", retryEmptyOnce: true }));
+    expect(runInlineChatTurn).toHaveBeenCalledTimes(2);
+    expect(out).toMatchObject({ kind: "reply", reply: "Done." });
+    expect(logger.info).toHaveBeenCalledWith(
+      "owner surface turn: empty reply, retrying once",
+      expect.objectContaining({ businessId: BIZ, surface: "sms" })
+    );
+  });
+
+  it("still fails when the retry is empty too", async () => {
+    vi.mocked(runInlineChatTurn).mockResolvedValue({ ok: false, error: "empty" });
+    const out = await runOwnerSurfaceTurn(args({ surfaceKey: "sms", retryEmptyOnce: true }));
+    expect(runInlineChatTurn).toHaveBeenCalledTimes(2);
+    expect(out).toEqual({ kind: "failed", detail: "empty", code: "empty" });
+  });
+
+  it("does not retry a model failure", async () => {
+    vi.mocked(runInlineChatTurn).mockResolvedValue({
+      ok: false,
+      error: "model_failed",
+      detail: "upstream 503"
+    });
+    const out = await runOwnerSurfaceTurn(args({ surfaceKey: "sms", retryEmptyOnce: true }));
+    expect(runInlineChatTurn).toHaveBeenCalledTimes(1);
+    expect(out).toMatchObject({ kind: "failed", code: "model_failed" });
+  });
+
+  it("retries a blank ok reply the same way as an empty error", async () => {
+    vi.mocked(runInlineChatTurn)
+      .mockResolvedValueOnce({ ok: true, content: "   ", drafts: [] })
+      .mockResolvedValueOnce({ ok: true, content: "Hours are 9 to 5.", drafts: [] });
+    const out = await runOwnerSurfaceTurn(args({ surfaceKey: "sms", retryEmptyOnce: true }));
+    expect(runInlineChatTurn).toHaveBeenCalledTimes(2);
+    expect(out).toMatchObject({ kind: "reply", reply: "Hours are 9 to 5." });
+  });
+
+  it("does not retry when the reply already has text", async () => {
+    const out = await runOwnerSurfaceTurn(args({ surfaceKey: "sms", retryEmptyOnce: true }));
+    expect(runInlineChatTurn).toHaveBeenCalledTimes(1);
+    expect(out).toMatchObject({ kind: "reply", reply: "Four." });
+  });
+
+  it("skips the retry when less than 10s of budget remains", async () => {
+    let t = 1_000;
+    vi.mocked(runInlineChatTurn).mockImplementation(async () => {
+      t = 1_000 + OWNER_SMS_TURN_BUDGET_MS - OWNER_SMS_EMPTY_RETRY_MIN_MS + 1;
+      return { ok: false, error: "empty" };
+    });
+    const out = await runOwnerSurfaceTurn(args({ surfaceKey: "sms", retryEmptyOnce: true }), {
+      now: () => t
+    });
+    expect(runInlineChatTurn).toHaveBeenCalledTimes(1);
+    expect(out).toEqual({ kind: "failed", detail: "empty", code: "empty" });
   });
 });
 
