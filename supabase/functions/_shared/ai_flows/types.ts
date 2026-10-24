@@ -432,6 +432,12 @@ export type BrowseActionItem = {
   // only a subset of records (Clever's "How would you classify this
   // customer?"), so a fixed action list can serve both card shapes.
   optional?: boolean;
+  /**
+   * Tried in order when `target` is not on the page. A value that starts
+   * with `[`, `.`, or `#` is a CSS selector. Anything else is visible text.
+   * The primary target still uses the full appear wait.
+   */
+  alternateTargets?: string[];
 };
 
 /**
@@ -1843,6 +1849,27 @@ export type AiFlowOptions = {
    * errors. Default off.
    */
   dedupeLeadRuns?: boolean;
+  /**
+   * Cancel a later run when these extracted vars match an earlier non-failed
+   * run of this flow inside `dedupeLeadRunsWindowMinutes` (default 12 hours).
+   * HomeLight's several hmlt.co links for one referral are the case: the
+   * link is not the identity, first name + price + city is.
+   */
+  dedupeLeadRunsByFields?: string[];
+  /** Lookback for `dedupeLeadRunsByFields`. Default 12 hours when the fields are set. */
+  dedupeLeadRunsWindowMinutes?: number;
+  /**
+   * Skip a team or lead message whose slot was already sent for this
+   * referral, in this run or an earlier one inside the dedupe window.
+   * Resuming the step that sent it does not count as a second send.
+   */
+  idempotentLeadMessages?: boolean;
+  /**
+   * Page the owner, with the lead details captured so far, when a run
+   * dead-letters. Covers SMS-triggered lead alerts, which the opt-in
+   * generic failure page does not.
+   */
+  alertOnRunFailure?: boolean;
   /**
    * When true, the TEXTING coworker may enroll the customer it is currently
    * texting with into this flow (the start_aiflow_for_contact tool). This is

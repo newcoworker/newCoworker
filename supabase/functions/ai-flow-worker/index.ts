@@ -177,6 +177,17 @@ import {
   isPartnerLeadClaimStep,
   sendClaimByHandAlert
 } from "../_shared/ai_flows/claim_failure_alert.ts";
+import {
+  findRecentReferralRun,
+  flowReferralOptions,
+  leadNoticeSkipReason,
+  leadNoticeSlot,
+  leadNoticeVar,
+  mergeExtractedValue,
+  parseHomeLightAlertIdentity,
+  priorLeadNoticeSent,
+  referralIdentityFromFields
+} from "../_shared/ai_flows/referral_identity.ts";
 import { flowDealsInLeadPhone, ownershipLeadPhone } from "../_shared/ai_flows/claim_owner_gate.ts";
 import { resolveContactRef, resolveFromMatchesRefValues } from "../_shared/ai_flows/contact_ref.ts";
 import { matchRosterName } from "../_shared/ai_flows/roster_match.ts";
@@ -1100,11 +1111,12 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
     // (realtor.com "Repeat inquiry" relays, Jennifer Phillips Jul 19 2026).
     // Cancel it before it emails/texts anyone or re-offers the lead to the
     // team. Fails OPEN on lookup trouble; test runs are never gated.
+    const referralOpts = flowReferralOptions(def);
     if (
       COMM_STEP_TYPES.has(step.type) &&
       !scope.testMode &&
       scope.vars[LEAD_DEDUPE_VAR] !== "1" &&
-      flowDedupesLeadRuns(def) &&
+      (flowDedupesLeadRuns(def) || referralOpts.fields.length > 0) &&
       // A step whose `when` guard is unmet skips inside runStep anyway,
       // don't spend the lookup on a message that won't send.
       (!step.when || evaluateStepCondition(step.when, scope))
@@ -1113,22 +1125,42 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       // later comm steps never re-pay the check.
       scope.vars[LEAD_DEDUPE_VAR] = "1";
       const leadDedupeVar = leadDedupeVarName(def);
-      const isDuplicate = await duplicateLeadRunExists(
-        supabase,
-        run.business_id,
-        run.flow_id,
-        run.id,
-        {
-          phone: scope.vars.lead_phone,
-          email: scope.vars.lead_email,
-          address: scope.vars.lead_address,
-          // Optional flow-declared identity var, for a source that names the
-          // lead before it hands over a phone or email.
-          ...(leadDedupeVar
-            ? { keyVar: { name: leadDedupeVar, value: scope.vars[leadDedupeVar] } }
-            : {})
-        }
-      );
+      let isDuplicate = false;
+      if (flowDedupesLeadRuns(def)) {
+        isDuplicate = await duplicateLeadRunExists(
+          supabase,
+          run.business_id,
+          run.flow_id,
+          run.id,
+          {
+            phone: scope.vars.lead_phone,
+            email: scope.vars.lead_email,
+            address: scope.vars.lead_address,
+            // Optional flow-declared identity var, for a source that names the
+            // lead before it hands over a phone or email.
+            ...(leadDedupeVar
+              ? { keyVar: { name: leadDedupeVar, value: scope.vars[leadDedupeVar] } }
+              : {})
+          }
+        );
+      }
+      if (!isDuplicate && referralOpts.fields.length > 0) {
+        const windowText =
+          typeof scope.trigger.windowText === "string" ? scope.trigger.windowText : "";
+        const identity =
+          referralIdentityFromFields(scope.vars, referralOpts.fields) ??
+          (referralOpts.fields.join(",") === "lead_first_name,price,city"
+            ? parseHomeLightAlertIdentity(windowText)
+            : null);
+        isDuplicate = await findRecentReferralRun(supabase, {
+          businessId: run.business_id,
+          flowId: run.flow_id,
+          identity,
+          fields: referralOpts.fields,
+          windowMinutes: referralOpts.windowMinutes,
+          excludeRunId: run.id
+        });
+      }
       if (isDuplicate) {
         appendActionTaken(
           scope,
@@ -1372,6 +1404,58 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
         }
       }
     }
+    // One team offer and one lead intro per referral. A second hmlt.co link,
+    // or a later step with the same body, does not text again. Resuming the
+    // step that already sent it (the offer cascade) still runs.
+    if (
+      referralOpts.idempotentLeadMessages &&
+      !scope.testMode &&
+      COMM_STEP_TYPES.has(step.type) &&
+      (!step.when || evaluateStepCondition(step.when, scope))
+    ) {
+      const slot = leadNoticeSlot(step);
+      if (slot) {
+        const marker = leadNoticeVar(slot);
+        const stamped = scope.vars[marker];
+        const ownedByThisStep = stamped === step.id;
+        let priorRunSent = false;
+        if (!ownedByThisStep && (typeof stamped !== "string" || stamped.trim() === "")) {
+          const windowText =
+            typeof scope.trigger.windowText === "string" ? scope.trigger.windowText : "";
+          const identity =
+            referralIdentityFromFields(scope.vars, referralOpts.fields) ??
+            (referralOpts.fields.join(",") === "lead_first_name,price,city"
+              ? parseHomeLightAlertIdentity(windowText)
+              : null);
+          priorRunSent = await priorLeadNoticeSent(supabase, {
+            businessId: run.business_id,
+            flowId: run.flow_id,
+            runId: run.id,
+            slot,
+            identity,
+            fields: referralOpts.fields,
+            windowMinutes: referralOpts.windowMinutes
+          });
+        }
+        const skipReason = leadNoticeSkipReason({
+          slot,
+          stepId: step.id,
+          stamped,
+          priorRunSent
+        });
+        if (skipReason) {
+          appendActionTaken(scope, "skipped a repeat text for this referral (already sent)");
+          await recordStep(supabase, run, index, step, "skipped", { skipped: skipReason });
+          index += 1;
+          stampResumeMarker(index);
+          await updateRun(supabase, run.id, {
+            current_step: index,
+            context: buildContext(scope, approval, routing)
+          });
+          continue;
+        }
+      }
+    }
     let outcome: StepOutcome;
     try {
       outcome = await runStep(supabase, run, step, index, scope, approval, routing);
@@ -1399,18 +1483,34 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
         e instanceof Error ? e.message : String(e),
         terminal
       );
-      // A thrown claim failure is retried. Page the owner once, on the
-      // attempt that will dead-letter, so a 404 from the portal is not silent
-      // and is not texted four times.
+      // A thrown failure is retried. Page the owner once, on the attempt
+      // that will dead-letter, so a portal 404 is not silent and is not
+      // texted four times. A claim click always pages. Any other step pages
+      // when the flow opted in (alertOnRunFailure), with the lead details
+      // captured so far. HomeLight's alert is an SMS, which the generic
+      // opt-in page does not cover.
+      const failureReason = e instanceof Error ? e.message : String(e);
       if (
         terminal &&
         !scope.testMode &&
-        isPartnerLeadClaimStep(step) &&
-        (await alertClaimFailure(supabase, run, scope))
+        (isPartnerLeadClaimStep(step) || referralOpts.alertOnRunFailure) &&
+        (await alertClaimFailure(
+          supabase,
+          run,
+          scope,
+          isPartnerLeadClaimStep(step) ? undefined : failureReason
+        ))
       ) {
         if (e instanceof Error) (e as Error & { claimAlertSent?: boolean }).claimAlertSent = true;
       }
       throw e;
+    }
+    if (
+      referralOpts.idempotentLeadMessages &&
+      (outcome.kind === "pause" || (outcome.kind === "ok" && !outcome.skipped))
+    ) {
+      const slot = leadNoticeSlot(step);
+      if (slot) scope.vars[leadNoticeVar(slot)] = step.id;
     }
     if (outcome.kind === "fail") {
       const channel = typeof scope.trigger.channel === "string" ? scope.trigger.channel : null;
@@ -1431,8 +1531,13 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       );
       const skipGenericAlert =
         !scope.testMode &&
-        isPartnerLeadClaimStep(step) &&
-        (await alertClaimFailure(supabase, run, scope));
+        (isPartnerLeadClaimStep(step) || referralOpts.alertOnRunFailure) &&
+        (await alertClaimFailure(
+          supabase,
+          run,
+          scope,
+          isPartnerLeadClaimStep(step) ? undefined : outcome.error
+        ));
       await failRun(
         supabase,
         run,
@@ -4695,13 +4800,18 @@ async function browseStep(
     // Backfill (a RE-READ of a page that releases its details late): keep the
     // value an earlier pass, or the call itself, already established rather than
     // letting a still-blank card overwrite it with nothing.
-    if (action.fillOnlyEmpty && !isEmptyVarValue(scope.vars[f.name])) {
-      raw[f.name] = scope.vars[f.name] as string;
-      continue;
-    }
-    raw[f.name] = postProcessExtractedField(f.name, extracted[f.name] ?? "", pageText, {
+    const incoming = postProcessExtractedField(f.name, extracted[f.name] ?? "", pageText, {
       defaultCountry: scope.phoneCountry
     });
+    // A city and ZIP must not wipe a street the notification email already
+    // read, and "none" must not wipe a real phone. A street still replaces
+    // a city and ZIP, and a status of found replaces missing.
+    raw[f.name] = mergeExtractedValue(
+      f.name,
+      scope.vars[f.name],
+      incoming,
+      action.fillOnlyEmpty === true
+    );
   }
   // Scrub BEFORE the link/screenshot passthroughs join the map, so the
   // actions_taken note only ever names real extraction fields.
@@ -4882,15 +4992,18 @@ async function emailExtractStep(
 
   const raw: Record<string, string> = {};
   for (const f of action.fields) {
-    // Backfill: keep a meaningful existing value (an earlier browse already
-    // filled it); only fall through to the email value when it's empty/"none".
-    if (action.fillOnlyEmpty && !isEmptyVarValue(scope.vars[f.name])) {
-      raw[f.name] = scope.vars[f.name] as string;
-      continue;
-    }
-    raw[f.name] = postProcessExtractedField(f.name, extracted[f.name] ?? "", data.bodyText, {
+    const incoming = postProcessExtractedField(f.name, extracted[f.name] ?? "", data.bodyText, {
       defaultCountry: scope.phoneCountry
     });
+    // Same merge as browse_extract. The email is allowed to replace a
+    // city and ZIP with the street, and a portal "none" is not allowed
+    // to erase a phone this email already found.
+    raw[f.name] = mergeExtractedValue(
+      f.name,
+      scope.vars[f.name],
+      incoming,
+      action.fillOnlyEmpty === true
+    );
   }
   const out = await scrubExtractedSelfPhones(supabase, run, scope, raw, "email_extract");
   Object.assign(scope.vars, out);
@@ -5256,6 +5369,23 @@ async function browseActionStepAttempt(
               : (action.continueWhenText ?? "");
           if (missing && action.missingControlSaveAs) {
             scope.vars[action.missingControlSaveAs] = MISSING_CONTROL_VAR_VALUE;
+          }
+          // The claim button was not on the page. Say so, unless a verify
+          // step already recorded a real claim. The team offer for an
+          // unconfirmed claim keys on this phrase.
+          if (
+            missing &&
+            isPartnerLeadClaimStep({
+              id: stepId,
+              type: "browse_action",
+              actions: action.actions
+            })
+          ) {
+            const current =
+              typeof scope.vars.claim_state === "string" ? scope.vars.claim_state.trim() : "";
+            if (!current || /NOT CONFIRMED/i.test(current)) {
+              scope.vars.claim_state = "NOT CONFIRMED, claim by hand now";
+            }
           }
           await systemLog(supabase, {
             businessId: run.business_id,
@@ -6893,7 +7023,8 @@ async function filterFlowAlertPhones(
 async function alertClaimFailure(
   supabase: Supabase,
   run: RunRow,
-  scope: Scope
+  scope: Scope,
+  reason?: string
 ): Promise<boolean> {
   try {
     const result = await sendClaimByHandAlert(supabase, {
@@ -6902,6 +7033,7 @@ async function alertClaimFailure(
       flowId: run.flow_id,
       trigger: scope.trigger,
       vars: scope.vars,
+      ...(reason ? { reason } : {}),
       sendSms: (to, text) => deliverClaimAlertSms(supabase, run, to, text)
     });
     return result === "alerted";

@@ -125,6 +125,8 @@ export type BrowseActionPlanned = {
   /** Skip (instead of fail) when the target is not on the page. Authoring
    * restricts this to select_option (see browseActionItemSchema). */
   optional?: boolean;
+  /** Other controls to click when `target` is not on the page. */
+  alternateTargets?: string[];
 };
 
 /** Hard ceiling on any wait (sleep / wait_for_reply): 30 days, in minutes. */
@@ -1965,11 +1967,15 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
             error: `browse_action: action target "${a.target}" rendered empty`
           };
         }
+        const alternates = (a.alternateTargets ?? [])
+          .map((item) => (item.includes("{{") ? renderTemplate(item, scope).trim() : item.trim()))
+          .filter((item) => item.length > 0);
         actions.push({
           kind: a.kind,
           target,
           value: a.valueTemplate ? renderTemplate(a.valueTemplate, scope).trim() : "",
-          ...(a.optional === true ? { optional: true } : {})
+          ...(a.optional === true ? { optional: true } : {}),
+          ...(alternates.length > 0 ? { alternateTargets: alternates } : {})
         });
       }
       // Resolve the forEachLink name filter: split the var's value on

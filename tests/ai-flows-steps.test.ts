@@ -2175,6 +2175,40 @@ describe("planStep: browse_action", () => {
       { kind: "fill_placeholder", target: "Add an update", valueTemplate: "AI: {{vars.actions_taken}}" }
     ]
   };
+  it("keeps alternate click targets, and drops blanks", () => {
+    const r = planStep(
+      {
+        ...base,
+        actions: [
+          {
+            kind: "click_text",
+            target: "Call me to claim referral",
+            alternateTargets: [
+              '[data-test="submit-claim-referral"]',
+              "  ",
+              "{{vars.claim_label}}",
+              "{{vars.missing_label}}"
+            ]
+          }
+        ]
+      },
+      {
+        vars: {
+          lead_url: "https://hmlt.co/x",
+          claim_label: "Claim referral",
+          missing_label: ""
+        }
+      }
+    );
+    expect(r.ok && r.action.kind === "browse_action" && r.action.actions).toEqual([
+      {
+        kind: "click_text",
+        target: "Call me to claim referral",
+        value: "",
+        alternateTargets: ['[data-test="submit-claim-referral"]', "Claim referral"]
+      }
+    ]);
+  });
   it("renders fill values and defaults click values to empty strings", () => {
     const r = planStep(base, { vars: { lead_url: "https://rfrl.to/x", actions_taken: "texted lead" } });
     expect(r).toEqual({

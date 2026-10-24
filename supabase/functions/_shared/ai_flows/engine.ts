@@ -18,6 +18,7 @@ import {
   applyCoupleOfHours,
   reminderScopeForTemplate
 } from "./reminder_clock.ts";
+import { reconcileNoPhoneClaim } from "./referral_identity.ts";
 import type {
   AiFlowDefinition,
   CorrelationMessage,
@@ -256,8 +257,9 @@ export function renderTemplate(
         const value = placeholderValue(active, path);
         return value === "" ? "" : ws + value;
       });
-  if (!clock) return rendered;
-  return applyCoupleOfHours(rendered, clock.phrase);
+  const text = clock ? applyCoupleOfHours(rendered, clock.phrase) : rendered;
+  const vars = (active as { vars?: Record<string, unknown> }).vars;
+  return reconcileNoPhoneClaim(text, vars);
 }
 
 /**

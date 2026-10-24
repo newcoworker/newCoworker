@@ -30,6 +30,12 @@ export type ClaimAlertInput = {
   testMode?: boolean;
   now?: Date;
   sendSms?: (to: string, text: string) => Promise<{ ok: boolean }>;
+  /**
+   * Set when the run died on a step that is not itself the claim click.
+   * The owner still gets the lead details. The first sentence says the
+   * run failed instead of telling them to claim by hand.
+   */
+  reason?: string;
 };
 
 /**
@@ -86,7 +92,8 @@ function portalLink(
 /** The sentence the owner sees. No em dash. Blank and "none" are omitted. */
 export function claimByHandMessage(
   vars: Record<string, unknown> | null | undefined,
-  trigger: Record<string, unknown> | null | undefined
+  trigger: Record<string, unknown> | null | undefined,
+  reason?: string
 ): string {
   const name = readField(vars, ["lead_name", "lead_first_name", "invitee_name"]);
   const leadType = readField(vars, ["lead_type"]);
@@ -94,15 +101,19 @@ export function claimByHandMessage(
   const price = readField(vars, ["price"]);
   const phone = readField(vars, ["lead_phone", "invitee_phone"]);
   const email = readField(vars, ["lead_email", "invitee_email"]);
+  const address = readField(vars, ["lead_address"]);
   const who = name || "this lead";
   const place = [leadType, city ? `in ${city}` : ""].filter(Boolean).join(" ");
   const priceBit = price ? `(~${price})` : "";
   const detail = [place, priceBit].filter(Boolean).join(" ");
   const contact = [phone, email].filter(Boolean).join(", ");
-  let line = `Claim this lead by hand: ${who}`;
+  const why = (reason ?? "").trim().slice(0, 120);
+  let line = why ? `A referral run failed: ${who}` : `Claim this lead by hand: ${who}`;
   if (detail) line += `, ${detail}`;
   if (contact) line += `. ${contact}`;
   line += ".";
+  if (why) line += ` ${why}`;
+  if (address) line += `\nAddress: ${address}`;
   const link = portalLink(vars, trigger);
   if (link) line += `\nPortal: ${link}`;
   return line;
@@ -160,7 +171,7 @@ export async function sendClaimByHandAlert(
   input: ClaimAlertInput
 ): Promise<"alerted" | "skipped_test" | "failed"> {
   if (input.testMode) return "skipped_test";
-  const message = claimByHandMessage(input.vars, input.trigger);
+  const message = claimByHandMessage(input.vars, input.trigger, input.reason);
   let audience: { recipients: string[]; ownerKeptDespiteTimeOff: boolean; fellBackToOwner: boolean };
   try {
     const availability = await loadRosterAvailability(
