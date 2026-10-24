@@ -5,7 +5,7 @@ metadata:
   node_type: memory
   type: project
   originSessionId: b59ec4b9-01b8-4bc1-8f5c-2729fd0f5600
-  modified: 2026-10-24T00:30:00.000Z
+  modified: 2026-10-24T01:05:00.000Z
 ---
 
 Since 2026-08-07 the audit workflow runs
@@ -99,4 +99,5 @@ moderate `ip-address` advisory. High and above is what fails the audit job.
 content-encodings, affected `>=6.23.0 <6.29.1`) and
 `GHSA-4qv8-2p9j-2685` (EventSource parser memory, `>=6.5.0 <6.29.1`).
 The zapier tree was on 6.29.0 through the `^6.28.1` override. The floor
-is now `^6.29.1`. Keep the caret on 6.x. Do not allowlist it.
+is now `^6.29.1`. Root is already on 8.12.2 and `cloudflare/email-worker`
+is already on 7.30.1. Keep the caret on 6.x. Do not allowlist it.

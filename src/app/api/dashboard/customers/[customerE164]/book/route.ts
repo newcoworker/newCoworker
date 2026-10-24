@@ -97,7 +97,7 @@ function bookingFailure(result: BookingPageFailure): NextResponse {
   if (result.detail === "payment_required") {
     return errorResponse(
       "CONFLICT",
-      "This meeting requires payment, which is not available yet.",
+      "This meeting takes payment through Square on the booking page. Connect Square if you have not yet, then send the customer the booking link.",
       409
     );
   }

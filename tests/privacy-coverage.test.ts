@@ -296,6 +296,8 @@ const EXEMPT: Record<string, string> = {
   vagaro_connections: "tenant credentials",
   whatsapp_connections: "the tenant's own WABA connection",
   workspace_oauth_connections: "tenant OAuth grants",
+  square_connections:
+    "tenant OAuth grants (encrypted access and refresh tokens, merchant id). No end-customer person columns. The row cascades when the business is deleted",
   zoom_connections: "tenant OAuth grants",
   zoom_transcript_imports: "import ledger keyed by meeting id; content lands in business_documents",
 

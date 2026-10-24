@@ -17,6 +17,7 @@ import { MetaIntegrationCard } from "@/components/dashboard/MetaIntegrationCard"
 import { WhatsAppIntegrationCard } from "@/components/dashboard/WhatsAppIntegrationCard";
 import { GoogleMeetToggle } from "@/components/dashboard/GoogleMeetToggle";
 import { ZoomIntegrationCard } from "@/components/dashboard/ZoomIntegrationCard";
+import { SquareIntegrationCard } from "@/components/dashboard/SquareIntegrationCard";
 import { SlackIntegrationCard } from "@/components/dashboard/SlackIntegrationCard";
 import { TeamsIntegrationCard } from "@/components/dashboard/TeamsIntegrationCard";
 import { GoogleChatIntegrationCard } from "@/components/dashboard/GoogleChatIntegrationCard";
@@ -218,6 +219,10 @@ function IntegrationBody({
     case "zoom":
       return (
         <ZoomIntegrationCard businessId={businessId} initialConnection={ctx.zoomConnection} />
+      );
+    case "square":
+      return (
+        <SquareIntegrationCard businessId={businessId} initialConnection={ctx.squareConnection} />
       );
     case "slack":
       return (

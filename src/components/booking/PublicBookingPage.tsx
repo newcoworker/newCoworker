@@ -42,6 +42,11 @@ export type PublicBookingStrings = {
   notifyEarlierLabel: string;
   submitButton: string;
   submitting: string;
+  payFullNote: string;
+  payDepositNote: string;
+  submitPayButton: string;
+  submittingPay: string;
+  paymentUnavailable: string;
   slotTaken: string;
   alreadyBooked: string;
   submitFailed: string;
@@ -74,6 +79,16 @@ type Props = {
    * carries the slug.
    */
   meetingTypeSlug?: string | null;
+  /**
+   * Set when this meeting charges. canCollect is false when Square is not
+   * connected, and the form explains that instead of booking for free.
+   */
+  payment?: {
+    required: boolean;
+    canCollect: boolean;
+    kind: "full" | "deposit";
+    priceLabel: string | null;
+  } | null;
   strings: PublicBookingStrings;
 };
 
@@ -135,6 +150,7 @@ export function PublicBookingPage({
   locale,
   intakeQuestions,
   meetingTypeSlug,
+  payment = null,
   strings
 }: Props) {
   const browserZone = useMemo(
@@ -161,7 +177,7 @@ export function PublicBookingPage({
   const [intakeError, setIntakeError] = useState<string | null>(null);
   const [notifyEarlier, setNotifyEarlier] = useState(false);
   const [submitState, setSubmitState] = useState<
-    "idle" | "submitting" | "slot_taken" | "already_booked" | "invalid" | "failed"
+    "idle" | "submitting" | "slot_taken" | "already_booked" | "invalid" | "failed" | "payment"
   >("idle");
   const [booked, setBooked] = useState<BookedState | null>(null);
 
@@ -272,6 +288,10 @@ export function PublicBookingPage({
       });
       const body = await res.json();
       if (res.status === 409) {
+        if (body?.error?.detail === "payment_required") {
+          setSubmitState("payment");
+          return;
+        }
         setSubmitState("slot_taken");
         setSelectedSlot(null);
         void loadSlots();
@@ -283,6 +303,10 @@ export function PublicBookingPage({
       }
       if (!res.ok || !body.ok) {
         setSubmitState(body?.error?.code === "VALIDATION_ERROR" ? "invalid" : "failed");
+        return;
+      }
+      if (body.data?.paymentPending && typeof body.data.checkoutUrl === "string") {
+        window.location.assign(body.data.checkoutUrl);
         return;
       }
       setBooked({
@@ -396,6 +420,12 @@ export function PublicBookingPage({
             </p>
           )}
           {videoCall ? <p>{strings.videoCallNote}</p> : null}
+          {payment?.required && payment.priceLabel ? (
+            <p>{payment.kind === "deposit" ? strings.payDepositNote : strings.payFullNote}</p>
+          ) : null}
+          {payment?.required && !payment.canCollect ? (
+            <p className="text-amber-400">{strings.paymentUnavailable}</p>
+          ) : null}
           {description ? (
             <p className="pt-2 leading-relaxed text-parchment/70">
               <LinkifiedText text={description} />
@@ -621,12 +651,21 @@ export function PublicBookingPage({
               {submitState === "failed" ? (
                 <p className="text-sm text-red-400">{strings.submitFailed}</p>
               ) : null}
+              {submitState === "payment" ? (
+                <p className="text-sm text-amber-400">{strings.paymentUnavailable}</p>
+              ) : null}
               <button
                 type="submit"
-                disabled={submitState === "submitting"}
+                disabled={submitState === "submitting" || (payment?.required === true && !payment.canCollect)}
                 className="w-full rounded-md bg-claw-green px-4 py-2 text-sm font-semibold text-deep-ink hover:opacity-90 disabled:opacity-50"
               >
-                {submitState === "submitting" ? strings.submitting : strings.submitButton}
+                {submitState === "submitting"
+                  ? payment?.canCollect
+                    ? strings.submittingPay
+                    : strings.submitting
+                  : payment?.canCollect
+                    ? strings.submitPayButton
+                    : strings.submitButton}
               </button>
             </form>
           </div>

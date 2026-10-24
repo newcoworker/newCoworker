@@ -38,6 +38,10 @@ export type BookingMeetingTypeRow = {
   payment_required: boolean;
   payment_amount_cents: number | null;
   payment_currency: string;
+  /** full = the online charge is the whole price. deposit = the rest is in person. */
+  payment_kind: "full" | "deposit";
+  square_catalog_object_id: string | null;
+  square_catalog_object_name: string | null;
   enabled: boolean;
   /** Reachable by direct link, never listed on the page's picker. */
   hidden: boolean;
@@ -51,6 +55,7 @@ export type BookingMeetingTypeRow = {
 const ALL_COLUMNS =
   "id,business_id,name,slug,description,duration_minutes,intake_questions," +
   "assignment_mode,employee_id,payment_required,payment_amount_cents,payment_currency," +
+  "payment_kind,square_catalog_object_id,square_catalog_object_name," +
   "enabled,hidden,sort_order,page_id,created_at,updated_at";
 
 /** Booking stays short: a handful of meetings, not a catalog. */
@@ -124,6 +129,9 @@ export type MeetingTypePatch = {
   paymentRequired?: boolean;
   paymentAmountCents?: number | null;
   paymentCurrency?: string;
+  paymentKind?: "full" | "deposit";
+  squareCatalogObjectId?: string | null;
+  squareCatalogObjectName?: string | null;
   enabled?: boolean;
   hidden?: boolean;
   sortOrder?: number;
@@ -195,6 +203,26 @@ function validatePatch(patch: MeetingTypePatch): void {
     throw new BookingPageValidationError("Unsupported currency");
   }
   if (
+    patch.paymentKind !== undefined &&
+    patch.paymentKind !== "full" &&
+    patch.paymentKind !== "deposit"
+  ) {
+    throw new BookingPageValidationError("Payment must be the full price or a deposit");
+  }
+  if (patch.squareCatalogObjectId !== undefined && patch.squareCatalogObjectId !== null) {
+    const id = patch.squareCatalogObjectId.trim();
+    if (id.length > 0 && !/^[A-Za-z0-9:_-]{1,128}$/.test(id)) {
+      throw new BookingPageValidationError("That Square item cannot be used");
+    }
+  }
+  if (
+    patch.squareCatalogObjectName !== undefined &&
+    patch.squareCatalogObjectName !== null &&
+    patch.squareCatalogObjectName.trim().length > 200
+  ) {
+    throw new BookingPageValidationError("Square item name must be 200 characters or fewer");
+  }
+  if (
     patch.sortOrder !== undefined &&
     (!Number.isInteger(patch.sortOrder) || patch.sortOrder < 0 || patch.sortOrder > 999)
   ) {
@@ -229,6 +257,13 @@ function patchColumns(patch: MeetingTypePatch): Record<string, unknown> {
       ? {}
       : { payment_amount_cents: patch.paymentAmountCents }),
     ...(patch.paymentCurrency === undefined ? {} : { payment_currency: patch.paymentCurrency }),
+    ...(patch.paymentKind === undefined ? {} : { payment_kind: patch.paymentKind }),
+    ...(patch.squareCatalogObjectId === undefined
+      ? {}
+      : { square_catalog_object_id: patch.squareCatalogObjectId?.trim() || null }),
+    ...(patch.squareCatalogObjectName === undefined
+      ? {}
+      : { square_catalog_object_name: patch.squareCatalogObjectName?.trim() || null }),
     ...(patch.enabled === undefined ? {} : { enabled: patch.enabled }),
     ...(patch.hidden === undefined ? {} : { hidden: patch.hidden }),
     ...(patch.sortOrder === undefined ? {} : { sort_order: patch.sortOrder }),
@@ -480,7 +515,15 @@ export type EffectiveBookingSettings = {
   paymentRequired: boolean;
   paymentAmountCents: number | null;
   paymentCurrency: string;
+  paymentKind: "full" | "deposit";
+  /** Set only when this meeting itself charges and the owner picked a Square item. */
+  squareCatalogObjectId: string | null;
+  squareCatalogObjectName: string | null;
 };
+
+function paymentKindOf(kind: string | null | undefined): "full" | "deposit" {
+  return kind === "deposit" ? "deposit" : "full";
+}
 
 /**
  * What actually applies to one booking: the type's own settings where it
@@ -508,7 +551,10 @@ export function effectiveTypeSettings(
       employeeId: page.employee_id,
       paymentRequired: page.payment_required,
       paymentAmountCents: page.payment_amount_cents,
-      paymentCurrency: page.payment_currency
+      paymentCurrency: page.payment_currency,
+      paymentKind: paymentKindOf(page.payment_kind),
+      squareCatalogObjectId: null,
+      squareCatalogObjectName: null
     };
   }
 
@@ -536,6 +582,13 @@ export function effectiveTypeSettings(
     paymentAmountCents: type.payment_required
       ? type.payment_amount_cents
       : page.payment_amount_cents,
-    paymentCurrency: type.payment_required ? type.payment_currency : page.payment_currency
+    paymentCurrency: type.payment_required ? type.payment_currency : page.payment_currency,
+    paymentKind: type.payment_required
+      ? paymentKindOf(type.payment_kind)
+      : paymentKindOf(page.payment_kind),
+    squareCatalogObjectId: type.payment_required ? (type.square_catalog_object_id ?? null) : null,
+    squareCatalogObjectName: type.payment_required
+      ? (type.square_catalog_object_name ?? null)
+      : null
   };
 }

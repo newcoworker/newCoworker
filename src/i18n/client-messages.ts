@@ -97,6 +97,7 @@ export const SECTION_CLIENT_MESSAGES = {
       "dashboard.integrationsSetmore",
       "dashboard.integrationsSlack",
       "dashboard.integrationsWorkspace",
+      "dashboard.integrationsSquare",
       "dashboard.integrationsZoom",
       "dashboard.leadAssignment",
       "dashboard.leadClaim",

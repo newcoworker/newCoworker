@@ -30,6 +30,7 @@ import { getPublicCaldavConnection } from "@/lib/db/caldav-connections";
 import { getPublicMetaConnection } from "@/lib/db/meta-connections";
 import { getPublicWhatsAppConnection } from "@/lib/db/whatsapp-connections";
 import { getPublicZoomConnection } from "@/lib/db/zoom-connections";
+import { getPublicSquareConnection } from "@/lib/db/square-connections";
 import { getPublicSlackConnection } from "@/lib/db/slack-connections";
 import { slackAllowedForTier } from "@/lib/slack/tier-gate";
 import { coworkerChannelAllowedForTier } from "@/lib/coworker-channels/tier-gate";
@@ -67,6 +68,7 @@ export type IntegrationsContext = {
   metaConnection: Awaited<ReturnType<typeof getPublicMetaConnection>>;
   whatsappConnection: Awaited<ReturnType<typeof getPublicWhatsAppConnection>>;
   zoomConnection: Awaited<ReturnType<typeof getPublicZoomConnection>>;
+  squareConnection: Awaited<ReturnType<typeof getPublicSquareConnection>>;
   /**
    * Owner opt-in for Google Meet links on bookings. Not a connection: Meet
    * rides the Google Calendar grant this tenant already has, so the Google
@@ -153,6 +155,7 @@ export async function loadIntegrationsContext(
     metaConnection: businessId ? await getPublicMetaConnection(businessId) : null,
     whatsappConnection: businessId ? await getPublicWhatsAppConnection(businessId) : null,
     zoomConnection: businessId ? await getPublicZoomConnection(businessId) : null,
+    squareConnection: businessId ? await getPublicSquareConnection(businessId) : null,
     googleMeetEnabled: businessRow?.google_meet_enabled === true,
     slackConnection: businessId ? await getPublicSlackConnection(businessId) : null,
     telegramConnection: businessId
@@ -230,6 +233,12 @@ export function computeIntegrationStatuses(
   const zoomStatus: IntegrationStatus = !ctx.zoomConnection
     ? disconnected
     : ctx.zoomConnection.needs_reauth || !ctx.zoomConnection.is_active
+      ? { state: "attention", label: "Needs reconnect" }
+      : connected;
+
+  const squareStatus: IntegrationStatus = !ctx.squareConnection
+    ? disconnected
+    : ctx.squareConnection.needs_reauth || !ctx.squareConnection.is_active
       ? { state: "attention", label: "Needs reconnect" }
       : connected;
 
@@ -337,6 +346,7 @@ export function computeIntegrationStatuses(
     meta: metaStatus,
     whatsapp: whatsappStatus,
     zoom: zoomStatus,
+    square: squareStatus,
     slack: slackStatus,
     telegram: telegramStatus,
     teams: teamsStatus,

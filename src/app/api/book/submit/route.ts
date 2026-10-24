@@ -10,6 +10,7 @@
  * Body: { token, startIso, durationMinutes, name, phone, email, note? }
  */
 
+import { NextResponse } from "next/server";
 import { z } from "zod";
 import { errorResponse, handleRouteError, successResponse } from "@/lib/api-response";
 import { rateLimitDurable, rateLimitIdentifierFromRequest } from "@/lib/rate-limit";
@@ -77,12 +78,17 @@ export async function POST(request: Request) {
         return errorResponse("CONFLICT", "That time is no longer available.", 409);
       }
       if (result.detail === "payment_required") {
-        // Collection is not built yet; the visitor should call rather than
-        // walk away thinking the business is broken.
-        return errorResponse(
-          "CONFLICT",
-          "This appointment requires payment, which is not yet available online. Please contact the business to book.",
-          409
+        return NextResponse.json(
+          {
+            ok: false,
+            error: {
+              code: "CONFLICT",
+              message:
+                "This appointment requires payment, which is not available online yet. Please contact the business to book.",
+              detail: "payment_required"
+            }
+          },
+          { status: 409 }
         );
       }
       if (result.detail === "missing_answers") {
@@ -111,7 +117,10 @@ export async function POST(request: Request) {
       endIso: result.endIso,
       startLocal: result.startLocal,
       videoJoinUrl: result.videoJoinUrl,
-      manageLink: result.manageLink
+      manageLink: result.manageLink,
+      ...(result.paymentPending
+        ? { paymentPending: true, checkoutUrl: result.checkoutUrl ?? null }
+        : {})
     });
   } catch (error) {
     return handleRouteError(error);

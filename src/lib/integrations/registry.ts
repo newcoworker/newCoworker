@@ -18,6 +18,7 @@ import {
   CalendarDays,
   CalendarPlus,
   CalendarRange,
+  CreditCard,
   Hash,
   Send,
   Users,
@@ -45,6 +46,7 @@ export type IntegrationSlug =
   | "meta"
   | "whatsapp"
   | "zoom"
+  | "square"
   | "custom"
   | "zapier-api"
   | "claude"
@@ -67,6 +69,7 @@ export const INTEGRATION_CATEGORIES = [
   "Team chat",
   "Lead sources",
   "Meetings",
+  "Payments",
   "Custom",
   "Zapier & API",
   "AI assistants"
@@ -196,6 +199,14 @@ export const INTEGRATIONS: IntegrationDef[] = [
     benefit:
       "Let your coworker schedule Zoom meetings on your account and send customers the join link for video appointments.",
     icon: Video
+  },
+  {
+    slug: "square",
+    name: "Square",
+    category: "Payments",
+    benefit:
+      "Let customers pay or leave a deposit through Square when they book, and keep the payment on the appointment.",
+    icon: CreditCard
   },
   {
     slug: "custom",

@@ -186,6 +186,7 @@ const PAGE_TITLES = collectPageTitles();
 const PAGE_TITLE_KEYS = [
   "bookingPage.manageMetaTitle",
   "bookingPage.metaTitle",
+  "bookingPage.paymentPendingTitle",
   "marketing.about.metaTitle",
   "marketing.afterHoursAnsweringPage.metaTitle",
   "marketing.aiAnsweringServicePage.metaTitle",

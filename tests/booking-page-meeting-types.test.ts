@@ -41,6 +41,9 @@ function typeRow(over: Partial<BookingMeetingTypeRow> = {}): BookingMeetingTypeR
     payment_required: false,
     payment_amount_cents: null,
     payment_currency: "usd",
+    payment_kind: "full",
+    square_catalog_object_id: null,
+    square_catalog_object_name: null,
     enabled: true,
     hidden: false,
     sort_order: 0,
@@ -440,6 +443,9 @@ describe("meeting type validation", () => {
       [{ paymentAmountCents: 10 }, /Price must be/],
       [{ paymentAmountCents: 6_000_000 }, /Price must be/],
       [{ paymentCurrency: "btc" }, /Unsupported currency/],
+      [{ paymentKind: "half" }, /full price or a deposit/],
+      [{ squareCatalogObjectId: "bad id" }, /cannot be used/],
+      [{ squareCatalogObjectName: "x".repeat(201) }, /200 characters/],
       [{ sortOrder: -1 }, /Sort order must be/],
       [{ sortOrder: 1000 }, /Sort order must be/]
     ];
@@ -505,6 +511,57 @@ describe("updateMeetingType", () => {
     const eqs = calls.filter((c) => c.method === "eq").map((c) => c.args);
     expect(eqs).toContainEqual(["business_id", BIZ]);
     expect(eqs).toContainEqual(["id", "mt-1"]);
+  });
+
+  it("stores a deposit, a catalog item, and a cleared catalog item", async () => {
+    const { client, calls } = fakeDb([
+      { data: [typeRow()], error: null },
+      { data: typeRow(), error: null }
+    ]);
+    await updateMeetingType(
+      BIZ,
+      "mt-1",
+      {
+        paymentKind: "deposit",
+        squareCatalogObjectId: " VAR_1 ",
+        squareCatalogObjectName: " Facial "
+      },
+      client
+    );
+    expect(calls.find((c) => c.method === "update")?.args[0]).toMatchObject({
+      payment_kind: "deposit",
+      square_catalog_object_id: "VAR_1",
+      square_catalog_object_name: "Facial"
+    });
+
+    const cleared = fakeDb([
+      { data: [typeRow()], error: null },
+      { data: typeRow(), error: null }
+    ]);
+    await updateMeetingType(
+      BIZ,
+      "mt-1",
+      { squareCatalogObjectId: "  ", squareCatalogObjectName: null },
+      cleared.client
+    );
+    expect(cleared.calls.find((c) => c.method === "update")?.args[0]).toMatchObject({
+      square_catalog_object_id: null,
+      square_catalog_object_name: null
+    });
+
+    const explicitNull = fakeDb([
+      { data: [typeRow()], error: null },
+      { data: typeRow(), error: null }
+    ]);
+    await updateMeetingType(
+      BIZ,
+      "mt-1",
+      { squareCatalogObjectId: null, squareCatalogObjectName: "" },
+      explicitNull.client
+    );
+    expect(explicitNull.calls.find((c) => c.method === "update")?.args[0]).toMatchObject({
+      square_catalog_object_id: null
+    });
   });
 
   it("stores questions NORMALIZED, and null to restore inheritance", async () => {
@@ -704,7 +761,26 @@ describe("effectiveTypeSettings", () => {
     expect(charges).toMatchObject({
       paymentRequired: true,
       paymentAmountCents: 5000,
-      paymentCurrency: "cad"
+      paymentCurrency: "cad",
+      paymentKind: "full",
+      squareCatalogObjectId: null
+    });
+
+    const deposit = effectiveTypeSettings(
+      pageRow(),
+      typeRow({
+        payment_required: true,
+        payment_amount_cents: 1500,
+        payment_kind: "deposit",
+        square_catalog_object_id: "VAR_1",
+        square_catalog_object_name: "Facial"
+      }),
+      30
+    );
+    expect(deposit).toMatchObject({
+      paymentKind: "deposit",
+      squareCatalogObjectId: "VAR_1",
+      squareCatalogObjectName: "Facial"
     });
 
     // The page charges and the type says nothing: the page still wins.
@@ -713,7 +789,20 @@ describe("effectiveTypeSettings", () => {
       typeRow(),
       30
     );
-    expect(inherited).toMatchObject({ paymentRequired: true, paymentAmountCents: 2500 });
+    expect(inherited).toMatchObject({
+      paymentRequired: true,
+      paymentAmountCents: 2500,
+      paymentKind: "full",
+      squareCatalogObjectId: null
+    });
+
+    const pageDeposit = effectiveTypeSettings(
+      pageRow({ payment_required: true, payment_amount_cents: 2500, payment_kind: "deposit" }),
+      typeRow({ square_catalog_object_id: "IGNORED" }),
+      30
+    );
+    expect(pageDeposit.paymentKind).toBe("deposit");
+    expect(pageDeposit.squareCatalogObjectId).toBeNull();
   });
 
   it("tolerates an undefined questions column (a row read before the migration)", () => {

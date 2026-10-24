@@ -95,6 +95,13 @@ vi.mock("@/lib/setmore/link", () => ({
   nativeBookingSuppressed: vi.fn(async () => false),
   readSetmoreLinkMode: vi.fn(async () => null)
 }));
+vi.mock("@/lib/db/square-payments", () => ({
+  listPendingSquareHoldStarts: vi.fn(async () => [])
+}));
+vi.mock("@/lib/square/checkout", () => ({
+  squareCanCollect: vi.fn(async () => false),
+  beginSquareBookingCheckout: vi.fn()
+}));
 vi.mock("@/lib/booking-page/capacity-booking", () => ({
   meetingUsesResources: vi.fn(async () => false),
   shapeBusyForMeeting: vi.fn(async () => null),
@@ -125,8 +132,11 @@ import {
   listDashboardBookingSlots,
   probeCalendarAvailability,
   submitPublicBooking,
-  submitDashboardContactBooking
+  submitDashboardContactBooking,
+  submitPaidSquareBooking
 } from "@/lib/booking-page/service";
+import { listPendingSquareHoldStarts } from "@/lib/db/square-payments";
+import { beginSquareBookingCheckout, squareCanCollect } from "@/lib/square/checkout";
 import {
   getBookingPageForBusiness,
   listBookingPages,
@@ -342,6 +352,9 @@ beforeEach(() => {
   mockOptOutKind.mockResolvedValue(null);
   mockCacheRead.mockResolvedValue(null);
   mockCacheSave.mockResolvedValue(undefined);
+  vi.mocked(squareCanCollect).mockResolvedValue(false);
+  vi.mocked(listPendingSquareHoldStarts).mockResolvedValue([]);
+  vi.mocked(beginSquareBookingCheckout).mockReset();
   vi.mocked(meetingUsesResources).mockResolvedValue(false);
   vi.mocked(shapeBusyForMeeting).mockResolvedValue(null);
   vi.mocked(claimMeetingForBooking).mockResolvedValue({ ok: true });
@@ -549,6 +562,20 @@ describe("dailyCapReached", () => {
       await dailyCapReached(BIZ, { max_daily_bookings: 1 }, "America/Phoenix", DAY_START, "nope")
     ).toBe(true);
   });
+
+  it("counts an open Square hold toward the day's cap", async () => {
+    mockListStarts.mockResolvedValue([]);
+    vi.mocked(listPendingSquareHoldStarts).mockResolvedValue([new Date("2026-01-05T18:00:00Z")]);
+    expect(
+      await dailyCapReached(BIZ, { max_daily_bookings: 1 }, "America/Phoenix", DAY_START, undefined, "pay-keep")
+    ).toBe(true);
+    expect(listPendingSquareHoldStarts).toHaveBeenCalledWith(
+      BIZ,
+      expect.any(String),
+      expect.any(String),
+      "pay-keep"
+    );
+  });
 });
 
 describe("listSlotsForBusiness", () => {
@@ -640,6 +667,32 @@ describe("listPublicSlots", () => {
     mockMeetingTypes.mockResolvedValue([meetingType({ hidden: true })]);
     const out = await listPublicSlots(TOKEN, 30, undefined, "discovery-call");
     expect(out.ok && out.durationMinutes).toBe(60);
+  });
+
+  it("treats an open Square checkout as busy", async () => {
+    vi.mocked(listPendingSquareHoldStarts).mockResolvedValue([
+      new Date("2026-01-05T16:00:00.000Z")
+    ]);
+    const out = await listPublicSlots(TOKEN, 30);
+    expect(out.ok).toBe(true);
+    if (!out.ok) throw new Error("unreachable");
+    expect(out.slots.map((s) => s.startIso)).not.toContain("2026-01-05T16:00:00.000Z");
+  });
+
+  it("frees the moved time when its Square hold is the one being rescheduled", async () => {
+    vi.mocked(listPendingSquareHoldStarts).mockResolvedValue([
+      new Date("2026-01-05T16:00:00.000Z"),
+      new Date("2026-01-05T17:00:00.000Z")
+    ]);
+    mockPageByBusiness.mockResolvedValue({ ...PAGE });
+    const out = await listSlotsForBusiness(BIZ, 30, {
+      excludeStartIso: "2026-01-05T16:00:00.000Z"
+    });
+    expect(out.ok).toBe(true);
+    if (!out.ok) throw new Error("unreachable");
+    const starts = out.slots.map((s) => s.startIso);
+    expect(starts).toContain("2026-01-05T16:00:00.000Z");
+    expect(starts).not.toContain("2026-01-05T17:00:00.000Z");
   });
 
   it("lists workspace slots on the business-hours grid", async () => {
@@ -1359,9 +1412,9 @@ describe("submitPublicBooking", () => {
     );
   });
 
-  it("refuses to book a page that requires payment (collection has not shipped)", async () => {
-    // The one invariant this phase must hold: a paid page never hands out
-    // free appointments, and nothing is claimed or written in refusing.
+  it("refuses a paid page when Square is not collecting", async () => {
+    // Square off: a paid page never hands out a free appointment, and
+    // nothing is claimed or written in refusing.
     mockPage.mockResolvedValue({
       ...PAGE,
       payment_required: true,
@@ -1383,6 +1436,138 @@ describe("submitPublicBooking", () => {
     ] as never);
     expect((await submitPublicBooking(TOKEN, VALID)).ok).toBe(true);
     expect(mockStampContact).toHaveBeenCalled();
+  });
+
+  it("holds the slot and returns a Square checkout instead of booking", async () => {
+    vi.mocked(squareCanCollect).mockResolvedValue(true);
+    vi.mocked(beginSquareBookingCheckout).mockResolvedValue({
+      ok: true,
+      checkoutUrl: "https://square.example/pay"
+    });
+    mockMeetingTypes.mockResolvedValue([
+      meetingType({
+        payment_required: true,
+        payment_amount_cents: 2500,
+        payment_kind: "deposit",
+        square_catalog_object_id: "VAR_1"
+      })
+    ]);
+    const out = await submitPublicBooking(TOKEN, {
+      ...VALID,
+      meetingTypeSlug: "discovery-call",
+      note: "Referred by James",
+      intakeAnswers: { project: "scar" },
+      notifyEarlier: true,
+      visitorTimeZone: "America/Phoenix",
+      locale: "en"
+    });
+    expect(out).toMatchObject({
+      ok: true,
+      paymentPending: true,
+      checkoutUrl: "https://square.example/pay",
+      videoJoinUrl: null,
+      manageLink: null
+    });
+    expect(mockBook).not.toHaveBeenCalled();
+    expect(mockSlotRelease).not.toHaveBeenCalled();
+    expect(beginSquareBookingCheckout).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: "deposit",
+        amountCents: 2500,
+        catalogObjectId: "VAR_1",
+        meetingTypeId: "mt-discovery",
+        intent: expect.objectContaining({
+          note: "Referred by James",
+          intakeAnswers: { project: "scar" },
+          notifyEarlier: true,
+          visitorTimeZone: "America/Phoenix",
+          locale: "en",
+          meetingTypeSlug: "discovery-call"
+        })
+      })
+    );
+  });
+
+  it("releases the slot claim when Square checkout cannot start", async () => {
+    vi.mocked(squareCanCollect).mockResolvedValue(true);
+    vi.mocked(beginSquareBookingCheckout).mockResolvedValue({
+      ok: false,
+      detail: "booking_failed"
+    });
+    mockPage.mockResolvedValue({ ...PAGE, payment_required: true, payment_amount_cents: 5000 });
+    expect(await submitPublicBooking(TOKEN, VALID)).toEqual({
+      ok: false,
+      detail: "booking_failed"
+    });
+    expect(mockSlotRelease).toHaveBeenCalledWith("claim-1");
+    expect(mockBook).not.toHaveBeenCalled();
+
+    expect(
+      await submitPublicBooking(TOKEN, { ...VALID, note: "", meetingTypeSlug: "" })
+    ).toEqual({ ok: false, detail: "booking_failed" });
+    expect(beginSquareBookingCheckout).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        meetingTypeId: null,
+        intent: expect.objectContaining({ meetingTypeSlug: "" })
+      })
+    );
+  });
+
+  it("books a paid slot once Square has already collected, ignoring that hold", async () => {
+    mockPage.mockResolvedValue({ ...PAGE, payment_required: true, payment_amount_cents: 5000 });
+    const out = await submitPaidSquareBooking(TOKEN, VALID, "pay-1");
+    expect(out.ok).toBe(true);
+    expect(squareCanCollect).not.toHaveBeenCalled();
+    expect(beginSquareBookingCheckout).not.toHaveBeenCalled();
+    expect(mockBook).toHaveBeenCalled();
+    expect(listPendingSquareHoldStarts).toHaveBeenCalledWith(
+      BIZ,
+      expect.any(String),
+      expect.any(String),
+      "pay-1"
+    );
+
+    // The checkout left PUBLIC_SLOT_CLAIM_KEY in flight. Fulfillment must
+    // still book. A confirmed duplicate is a real collision and refunds.
+    mockSlotClaim.mockResolvedValueOnce({ kind: "in_flight" });
+    expect((await submitPaidSquareBooking(TOKEN, VALID, "pay-1")).ok).toBe(true);
+    expect(mockBook).toHaveBeenCalled();
+    expect(mockSlotRelease).not.toHaveBeenCalled();
+
+    mockSlotClaim.mockResolvedValueOnce({ kind: "duplicate", eventId: "evt-other" });
+    expect(await submitPaidSquareBooking(TOKEN, VALID, "pay-1")).toEqual({
+      ok: false,
+      detail: "slot_taken"
+    });
+
+    mockPage.mockResolvedValueOnce(null);
+    expect(await submitPaidSquareBooking(TOKEN, VALID, "pay-1")).toEqual({
+      ok: false,
+      detail: "not_found"
+    });
+    mockMeetingTypes.mockResolvedValueOnce([]);
+    expect(
+      await submitPaidSquareBooking(TOKEN, { ...VALID, meetingTypeSlug: "missing" }, "pay-1")
+    ).toEqual({ ok: false, detail: "not_found" });
+  });
+
+  it("does not collect Square from the dashboard even when the meeting is paid", async () => {
+    mockPageByBusiness.mockResolvedValue({ ...PAGE });
+    mockMeetingTypes.mockResolvedValue([
+      meetingType({ payment_required: true, payment_amount_cents: 5000 })
+    ]);
+    expect(
+      await submitDashboardContactBooking({
+        businessId: BIZ,
+        customerE164: "+14805550100",
+        name: "Liz Developer",
+        email: "liz@example.com",
+        meetingTypeId: "mt-discovery",
+        startIso: "2026-01-05T16:00:00.000Z"
+      })
+    ).toEqual({ ok: false, detail: "payment_required" });
+    expect(squareCanCollect).not.toHaveBeenCalled();
+    expect(mockSlotClaim).not.toHaveBeenCalled();
   });
 
   it("a PAUSED required question neither blocks the booking nor lands in the notes", async () => {
