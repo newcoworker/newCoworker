@@ -14,3 +14,42 @@ models:
   verify: claude-sonnet-5-5
   deep: claude-sonnet-5-5
 max_cost_usd: 2
+# These paths arrived from main in the merge and are not in this pull
+# request's diff, so GitHub rejects an inline comment on them. Drop them
+# for this review only. Remove this list once that review is recorded.
+path_filters:
+  - '!.cursor/memory/MEMORY.md'
+  - '!.cursor/memory/project_hq_signed_up_and_booked_stop.md'
+  - '!docs/DEPENDENCY-OVERRIDES.md'
+  - '!docs/tenants/new-coworker-hq.md'
+  - '!README.md'
+  - '!scripts/oneshot/patch-hq-meta-lead-cadence.ts'
+  - '!src/app/api/business/lead-follow-up-cadence/route.ts'
+  - '!src/app/dashboard/settings/business/page.tsx'
+  - '!src/components/dashboard/AiFlowCanvas.tsx'
+  - '!src/components/dashboard/aiflow-labels.ts'
+  - '!src/components/dashboard/AiFlowsManager.tsx'
+  - '!src/components/dashboard/AiFlowView.tsx'
+  - '!src/components/dashboard/LeadFollowUpCard.tsx'
+  - '!src/lib/ai-flows/compile.ts'
+  - '!src/lib/ai-flows/schema.ts'
+  - '!src/lib/ai-flows/templates.ts'
+  - '!src/lib/db/configs.ts'
+  - '!src/lib/email/inbound.ts'
+  - '!src/lib/follow-up/cadence.ts'
+  - '!src/lib/follow-up/hq-meta-lead.ts'
+  - '!supabase/functions/ai-flow-worker/index.ts'
+  - '!supabase/functions/_shared/ai_flows/response_stop.ts'
+  - '!supabase/functions/_shared/ai_flows/steps.ts'
+  - '!supabase/functions/_shared/ai_flows/test_mode.ts'
+  - '!supabase/functions/_shared/ai_flows/types.ts'
+  - '!supabase/functions/_shared/follow_up_cadence.ts'
+  - '!supabase/migrations/20261023220137_lead_follow_up_cadence.sql'
+  - '!tests/ai-flows-response-stop.test.ts'
+  - '!tests/ai-flows-templates.test.ts'
+  - '!tests/db-configs.test.ts'
+  - '!tests/email-inbound.test.ts'
+  - '!tests/follow-up-cadence-step.test.ts'
+  - '!tests/follow-up-cadence.test.ts'
+  - '!tests/telnyx-sms-idempotency-key.test.ts'
+  - '!tests/warm-call.test.ts'
