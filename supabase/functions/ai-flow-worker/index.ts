@@ -202,6 +202,7 @@ import {
   HOMELIGHT_CLAIM_CONFIRMED,
   HOMELIGHT_CLAIM_FROM_E164,
   inboundClaimCallCounts,
+  isHomeLightClaimClick,
   skipClaimClickAfterInboundCall
 } from "../_shared/ai_flows/homelight_claim.ts";
 import { flowDealsInLeadPhone, ownershipLeadPhone } from "../_shared/ai_flows/claim_owner_gate.ts";
@@ -2312,12 +2313,22 @@ async function businessOwnerName(supabase: Supabase, businessId: string): Promis
   }
 }
 
+/** ISO time this run dispatched its own HomeLight claim click. Empty before that. */
+function homeLightClaimClickedAt(scope: Scope): string {
+  const raw = scope.vars.homelight_claim_clicked_at;
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
 /**
- * Did HomeLight's claim call reach this business during this run? A lookup
- * failure returns false so a claim click still happens. A call linked to a
- * different run does not count.
+ * Did HomeLight's claim call reach this run? A lookup failure returns false
+ * so a claim click still happens. A call linked to a different run does not
+ * count. An unlinked call counts only after this run's own claim click.
  */
-async function homeLightClaimCallDuringRun(supabase: Supabase, run: RunRow): Promise<boolean> {
+async function homeLightClaimCallDuringRun(
+  supabase: Supabase,
+  run: RunRow,
+  clickedAt: string
+): Promise<boolean> {
   try {
     const { data: self, error: selfErr } = await supabase
       .from("ai_flow_runs")
@@ -2348,7 +2359,8 @@ async function homeLightClaimCallDuringRun(supabase: Supabase, run: RunRow): Pro
         createdAt: row.created_at,
         runStartedAt: started,
         linkedRunId: typeof linked === "string" ? linked : null,
-        runId: run.id
+        runId: run.id,
+        clickedAt
       });
     });
   } catch (e) {
@@ -4981,7 +4993,11 @@ async function browseStep(
       claimState: out.claim_state ?? "",
       pageText: `${pageText}\n${page.html}`,
       ownerName: await businessOwnerName(supabase, run.business_id),
-      inboundClaimCall: await homeLightClaimCallDuringRun(supabase, run)
+      inboundClaimCall: await homeLightClaimCallDuringRun(
+        supabase,
+        run,
+        homeLightClaimClickedAt(scope)
+      )
     });
     if (decided.reason) {
       out.claim_state = decided.state;
@@ -5368,23 +5384,44 @@ async function browseActionStepAttempt(
   const safe = normalizeBrowseUrl(action.url);
   if (!safe) return { kind: "fail", error: `browse_action: unsafe or invalid URL ${action.url}` };
 
-  // The claim call already reached us. Clicking Claim or Call me again
-  // would start a second call. The next browse re-reads the page.
-  // claim_again_click = call_arrived makes wait_hl_call2's blank guard skip
-  // the second wait. It is not "missing", so the missing-button notice stays quiet.
-  if (
-    skipClaimClickAfterInboundCall(
-      { id: stepId, type: "browse_action", actions: action.actions },
-      await homeLightClaimCallDuringRun(supabase, run)
-    )
-  ) {
-    scope.vars.claim_state = HOMELIGHT_CLAIM_CONFIRMED;
-    scope.vars.claim_again_click = "call_arrived";
-    appendActionTaken(
-      scope,
-      "skipped another claim click because HomeLight's claim call already reached us"
+  // A HomeLight claim click only. Clever's Accept is a different step, and
+  // the session lookup does not run for every browse. An unlinked call counts
+  // only after this run's own claim click, so another lead's ring cannot skip
+  // the first Claim. claim_again_click = call_arrived makes wait_hl_call2's
+  // blank guard skip the second wait. It is not "missing", so the missing-button
+  // notice stays quiet.
+  const claimClick = isHomeLightClaimClick({
+    id: stepId,
+    type: "browse_action",
+    integrationLabel: action.auth?.integrationLabel
+  });
+  if (claimClick) {
+    const arrived = await homeLightClaimCallDuringRun(
+      supabase,
+      run,
+      homeLightClaimClickedAt(scope)
     );
-    return { kind: "ok", result: { skipped: "claim_call_arrived" } };
+    if (
+      skipClaimClickAfterInboundCall(
+        {
+          id: stepId,
+          type: "browse_action",
+          integrationLabel: action.auth?.integrationLabel
+        },
+        arrived
+      )
+    ) {
+      scope.vars.claim_state = HOMELIGHT_CLAIM_CONFIRMED;
+      scope.vars.claim_again_click = "call_arrived";
+      appendActionTaken(
+        scope,
+        "skipped another claim click because HomeLight's claim call already reached us"
+      );
+      return { kind: "ok", result: { skipped: "claim_call_arrived" } };
+    }
+    if (!homeLightClaimClickedAt(scope)) {
+      scope.vars.homelight_claim_clicked_at = new Date().toISOString();
+    }
   }
 
   // Standard+ gate before the missing-sidecar message so Starter gets a
@@ -5870,7 +5907,11 @@ async function browseActionStepAttempt(
         claimState: out.claim_state ?? "",
         pageText: `${pageText}\n${parsed.html}`,
         ownerName: await businessOwnerName(supabase, run.business_id),
-        inboundClaimCall: await homeLightClaimCallDuringRun(supabase, run)
+        inboundClaimCall: await homeLightClaimCallDuringRun(
+          supabase,
+          run,
+          homeLightClaimClickedAt(scope)
+        )
       });
       if (decided.reason) {
         out.claim_state = decided.state;

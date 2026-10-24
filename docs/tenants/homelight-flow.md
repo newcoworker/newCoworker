@@ -337,9 +337,13 @@ a key to accept it. Everything downstream follows from that:
   first name, price, city, and 720-minute window never ran. Placeholders and
   a city-only address are not identity. A HomeLight `referralId` is the
   primary key inside that window. A call-mode claim is confirmed when
-  HomeLight's claim call (`+14159851909`) reaches us during the run, or when
-  the page says the referral is already claimed by the owner. After that
-  call the flow re-reads Contact Details instead of clicking Claim again.
+  HomeLight's claim call (`+14159851909`) is linked to this run, or arrived
+  after this run's own claim click, or when the page says the referral is
+  already claimed by the owner. A call linked to another run does not count,
+  and an unlinked call before this run clicks Claim does not count. The skip
+  applies only to a HomeLight claim step (`claim`, `claim_click`,
+  `claim_again`), not to Clever's Accept. After that call the flow re-reads
+  Contact Details instead of clicking Claim again.
   `homelight-portal-contact.ts` patches existing flows. Dry-run, then
   `--all --apply` after merge. It does not send messages and it does not
   requeue runs. No aiflow-render redeploy: the clicks are `click_selector`

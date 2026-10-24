@@ -4,10 +4,10 @@
  * A claim click is not proof. The claim counts once HomeLight's claim call
  * reaches us (an inbound call from +14159851909 during this run) or the page
  * shows the referral already claimed by this account's owner. After that
- * call, the flow re-reads the page instead of clicking Claim again.
+ * call, the flow re-reads the page instead of clicking Claim again. The skip
+ * applies only to a HomeLight claim step. An unlinked call counts only
+ * after this run's own claim click, so another lead's ring cannot cancel it.
  */
-
-import { isPartnerLeadClaimStep } from "./claim_failure_alert.ts";
 
 /** HomeLight's caller id on the claim call. */
 export const HOMELIGHT_CLAIM_FROM_E164 = "+14159851909";
@@ -63,10 +63,33 @@ export function confirmClaimState(args: {
 }
 
 /**
- * A HomeLight claim call counts for this run when it started at or after the
- * run and is not already linked to a different run. A call linked to this
- * run counts. An unlinked call during the run counts, because the wait step
- * links it only after it parks.
+ * A HomeLight claim click, not Clever's Accept and not a portal navigation
+ * whose label happens to contain "claim". The id is claim, claim_click,
+ * claim_again, and the same family. A stored integration label must name
+ * HomeLight. A step with no label still qualifies by id, because the live
+ * HomeLight steps are named that way.
+ */
+export function isHomeLightClaimClick(step: {
+  id?: string | null;
+  type?: string | null;
+  integrationLabel?: string | null;
+}): boolean {
+  if (step.type !== "browse_action") return false;
+  const id = (step.id ?? "").trim();
+  if (!/^claim([_-]|$)/i.test(id)) return false;
+  const label = (step.integrationLabel ?? "").trim();
+  if (label && !/homelight/i.test(label)) return false;
+  return true;
+}
+
+/**
+ * A HomeLight claim call counts for this run when it is from HomeLight, it
+ * started at or after the run, and it belongs to this run.
+ *
+ * A call already linked to this run counts. A call linked to another run
+ * does not. An unlinked call counts only after this run's own claim click
+ * (`clickedAt`): before that click it can belong to a different lead that
+ * started ringing while this run was still opening the page.
  */
 export function inboundClaimCallCounts(args: {
   fromE164?: string | null;
@@ -74,24 +97,35 @@ export function inboundClaimCallCounts(args: {
   runStartedAt: string;
   linkedRunId?: string | null;
   runId: string;
+  /** When this run dispatched its own claim click. Empty means it has not. */
+  clickedAt?: string | null;
 }): boolean {
   if ((args.fromE164 ?? "") !== HOMELIGHT_CLAIM_FROM_E164) return false;
   if (!args.createdAt || args.createdAt < args.runStartedAt) return false;
   if (args.linkedRunId && args.linkedRunId !== args.runId) return false;
-  return true;
+  if (args.linkedRunId === args.runId) return true;
+  const clickedAt = (args.clickedAt ?? "").trim();
+  if (!clickedAt) return false;
+  // Parse both. A database timestamptz (`+00:00`) and `toISOString()` (`Z`)
+  // are the same instant and must not lose to a character comparison.
+  const createdMs = Date.parse(args.createdAt);
+  const clickedMs = Date.parse(clickedAt);
+  if (Number.isNaN(createdMs) || Number.isNaN(clickedMs)) return false;
+  return createdMs >= clickedMs;
 }
 
 /**
- * After the claim call has reached us, do not click Claim or Call me again.
- * The next browse_extract re-reads the page.
+ * After this run's HomeLight claim call has reached us, do not click Claim
+ * or Call me again. Clever's Accept step is not this click. The next browse
+ * re-reads the page.
  */
 export function skipClaimClickAfterInboundCall(
   step: {
     id?: string | null;
     type?: string | null;
-    actions?: ReadonlyArray<{ target?: string | null }> | null;
+    integrationLabel?: string | null;
   },
   inboundClaimCall: boolean
 ): boolean {
-  return inboundClaimCall && isPartnerLeadClaimStep(step);
+  return inboundClaimCall && isHomeLightClaimClick(step);
 }

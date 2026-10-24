@@ -4,6 +4,7 @@ import {
   HOMELIGHT_CLAIM_CONFIRMED,
   HOMELIGHT_CLAIM_FROM_E164,
   inboundClaimCallCounts,
+  isHomeLightClaimClick,
   pageAlreadyClaimedByOwner,
   skipClaimClickAfterInboundCall
 } from "../supabase/functions/_shared/ai_flows/homelight_claim";
@@ -98,18 +99,118 @@ describe("HomeLight claim confirmation", () => {
         runId: "run"
       })
     ).toBe(false);
+    // Unlinked, and this run has not clicked Claim yet. Another lead's ring.
+    expect(
+      inboundClaimCallCounts({
+        fromE164: HOMELIGHT_CLAIM_FROM_E164,
+        createdAt: "2026-10-24T16:01:00.000Z",
+        runStartedAt,
+        runId: "run"
+      })
+    ).toBe(false);
+    expect(
+      inboundClaimCallCounts({
+        fromE164: HOMELIGHT_CLAIM_FROM_E164,
+        createdAt: "2026-10-24T16:01:00.000Z",
+        runStartedAt,
+        runId: "run",
+        clickedAt: "   "
+      })
+    ).toBe(false);
+    expect(
+      inboundClaimCallCounts({
+        fromE164: HOMELIGHT_CLAIM_FROM_E164,
+        createdAt: "2026-10-24T16:04:00.000Z",
+        runStartedAt,
+        runId: "run",
+        clickedAt: "2026-10-24T16:05:00.000Z"
+      })
+    ).toBe(false);
+    expect(
+      inboundClaimCallCounts({
+        fromE164: HOMELIGHT_CLAIM_FROM_E164,
+        createdAt: "2026-10-24T16:05:00+00:00",
+        runStartedAt,
+        runId: "run",
+        clickedAt: "2026-10-24T16:05:00.000Z"
+      })
+    ).toBe(true);
+    expect(
+      inboundClaimCallCounts({
+        fromE164: HOMELIGHT_CLAIM_FROM_E164,
+        createdAt: "2026-10-24T16:06:00+00:00",
+        runStartedAt,
+        runId: "run",
+        clickedAt: "2026-10-24T16:05:00.000Z"
+      })
+    ).toBe(true);
+    expect(
+      inboundClaimCallCounts({
+        fromE164: HOMELIGHT_CLAIM_FROM_E164,
+        createdAt: "not-a-date",
+        runStartedAt,
+        runId: "run",
+        clickedAt: "2026-10-24T16:05:00.000Z"
+      })
+    ).toBe(false);
+    expect(
+      inboundClaimCallCounts({
+        fromE164: HOMELIGHT_CLAIM_FROM_E164,
+        createdAt: "2026-10-24T16:06:00.000Z",
+        runStartedAt,
+        runId: "run",
+        clickedAt: "not-a-date"
+      })
+    ).toBe(false);
   });
 
-  it("skips another claim click only after that call", () => {
-    const claim = { id: "claim_again", type: "browse_action", actions: [{ target: "Call me again" }] };
+  it("recognizes only a HomeLight claim click", () => {
+    expect(isHomeLightClaimClick({ id: "claim_click", type: "browse_extract" })).toBe(false);
+    expect(isHomeLightClaimClick({ type: "browse_action" })).toBe(false);
+    expect(isHomeLightClaimClick({ id: null, type: "browse_action" })).toBe(false);
+    expect(isHomeLightClaimClick({ id: "accept", type: "browse_action" })).toBe(false);
+    expect(isHomeLightClaimClick({ id: "claiming", type: "browse_action" })).toBe(false);
+    expect(isHomeLightClaimClick({ id: "claim", type: "browse_action" })).toBe(true);
+    expect(isHomeLightClaimClick({ id: " claim_click ", type: "browse_action" })).toBe(true);
+    expect(
+      isHomeLightClaimClick({
+        id: "claim-retry",
+        type: "browse_action",
+        integrationLabel: " HomeLight "
+      })
+    ).toBe(true);
+    expect(
+      isHomeLightClaimClick({
+        id: "CLAIM_CLICK",
+        type: "browse_action",
+        integrationLabel: "Clever Buyer"
+      })
+    ).toBe(false);
+    expect(
+      isHomeLightClaimClick({ id: "claim_click", type: "browse_action", integrationLabel: "" })
+    ).toBe(true);
+  });
+
+  it("skips another claim click only after that call, and only on a HomeLight claim step", () => {
+    const claim = { id: "claim_again", type: "browse_action" };
     expect(skipClaimClickAfterInboundCall(claim, false)).toBe(false);
     expect(skipClaimClickAfterInboundCall({ id: "open", type: "browse_extract" }, true)).toBe(false);
     expect(skipClaimClickAfterInboundCall(claim, true)).toBe(true);
     expect(
+      skipClaimClickAfterInboundCall({ id: "note", type: "browse_action" }, true)
+    ).toBe(false);
+    expect(skipClaimClickAfterInboundCall({ id: "accept", type: "browse_action" }, true)).toBe(false);
+    expect(
       skipClaimClickAfterInboundCall(
-        { id: "note", type: "browse_action", actions: [{ target: "Referrals" }] },
+        { id: "claim_click", type: "browse_action", integrationLabel: "Clever" },
         true
       )
     ).toBe(false);
+    expect(
+      skipClaimClickAfterInboundCall(
+        { id: "claim_click", type: "browse_action", integrationLabel: "HomeLight" },
+        true
+      )
+    ).toBe(true);
   });
 });
