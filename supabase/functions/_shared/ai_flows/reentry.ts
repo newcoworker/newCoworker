@@ -28,6 +28,7 @@
  */
 import { isTestModeTrigger } from "./test_mode.ts";
 import { isE164, normalizeNanpToE164 } from "./engine.ts";
+import { isCoarsePostalAddress, isEmptyExtracted } from "./referral_identity.ts";
 
 // Minimal structural client (matches the _shared convention).
 // deno-lint-ignore no-explicit-any
@@ -257,6 +258,26 @@ function normalizeAddress(raw: unknown): string {
 }
 
 /**
+ * A phone or email the extractor filled with a placeholder is not a person.
+ * "none", "n/a", "unknown", and a blank must not match every other run that
+ * also failed to find a contact.
+ */
+function usablePersonKey(raw: unknown): string {
+  const text = typeof raw === "string" ? raw.trim() : "";
+  return isEmptyExtracted(text) ? "" : text;
+}
+
+/**
+ * A city and state (or any address with no street number) is not a property.
+ * Treat it as missing so it can neither confirm a match nor split one.
+ */
+function usableAddress(raw: unknown): string {
+  const norm = normalizeAddress(raw);
+  if (!norm || isEmptyExtracted(norm) || isCoarsePostalAddress(norm)) return "";
+  return norm;
+}
+
+/**
  * Post-extraction lead dedupe (options.dedupeLeadRuns): does an EARLIER
  * non-failed, non-test run of this flow exist for the same person, and,
  * when both runs carry a property address, the same property?
@@ -283,18 +304,19 @@ export async function duplicateLeadRunExists(
     keyVar?: { name?: unknown; value?: unknown };
   }
 ): Promise<boolean> {
-  const phoneRaw = typeof lead.phone === "string" ? lead.phone.trim() : "";
+  const phoneRaw = usablePersonKey(lead.phone);
   const phoneE164 = phoneRaw
     ? isE164(phoneRaw)
       ? phoneRaw
       : normalizeNanpToE164(phoneRaw)
     : null;
-  const email = typeof lead.email === "string" ? lead.email.trim() : "";
+  const email = usablePersonKey(lead.email);
   const keys = normalizeKeys([phoneRaw, phoneE164, email]);
   // A var key stands on its own: it is the identity for sources that have not
   // handed over a phone or email yet, which is the whole reason it exists.
   const varName = typeof lead.keyVar?.name === "string" ? lead.keyVar.name.trim() : "";
-  const varValue = normalizeKeys([lead.keyVar?.value as string | undefined])[0] ?? "";
+  const varRaw = usablePersonKey(lead.keyVar?.value);
+  const varValue = normalizeKeys([varRaw])[0] ?? "";
   const hasVarKey = Boolean(varName && varValue);
   if (keys.length === 0 && !hasVarKey) return false;
   try {
@@ -336,7 +358,7 @@ export async function duplicateLeadRunExists(
       console.error("reentry: duplicate-lead lookup", error);
       return false;
     }
-    const currentAddress = normalizeAddress(lead.address);
+    const currentAddress = usableAddress(lead.address);
     const rows = (data ?? []) as Array<{ context?: Record<string, unknown> | null }>;
     return rows.some((row) => {
       // Defense in depth: the query already excluded test runs.
@@ -352,7 +374,7 @@ export async function duplicateLeadRunExists(
         return true;
       }
       if (!currentAddress) return true;
-      const priorAddress = normalizeAddress(priorVars?.lead_address);
+      const priorAddress = usableAddress(priorVars?.lead_address);
       // A prior run with no address can't prove a different property,
       // the person match stands. Differing addresses = a NEW lead.
       return !priorAddress || priorAddress === currentAddress;

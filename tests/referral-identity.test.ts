@@ -17,8 +17,12 @@ import {
   priorLeadNoticeSent,
   realSellerPhone,
   reconcileNoPhoneClaim,
+  referralIdFromText,
+  referralIdFromVars,
   referralIdentityFromFields,
   referralIdentityFromVars,
+  rememberReferralId,
+  sameConfiguredReferral,
   sameReferralIdentity,
   teamPhoneSkipReason
 } from "../supabase/functions/_shared/ai_flows/referral_identity";
@@ -123,6 +127,11 @@ describe("referral identity", () => {
     expect(referralIdentityFromFields(GAIL, [])).toBeNull();
     expect(referralIdentityFromFields({ note: "  Hello  " }, ["note"])?.key).toBe("hello");
     expect(referralIdentityFromFields({ lead_phone: 12 }, ["lead_phone"])).toBeNull();
+    expect(referralIdentityFromFields({ lead_address: "Mesa, AZ" }, ["lead_address"])).toBeNull();
+    expect(referralIdentityFromFields({ lead_email: "none" }, ["lead_email"])).toBeNull();
+    expect(referralIdentityFromFields({ lead_address: "123 Main St, Mesa, AZ" }, ["lead_address"])?.key).toContain(
+      "123 main"
+    );
     expect(
       referralIdentityFromFields({ asking_price: "$10K", home_city: "Mesa, AZ" }, [
         "asking_price",
@@ -384,6 +393,96 @@ describe("findRecentReferralRun", () => {
     ).toBe(false);
     err.mockRestore();
   });
+
+  it("uses the HomeLight referral id as the primary key inside the window", async () => {
+    expect(referralIdFromText("")).toBe("");
+    expect(referralIdFromText("none")).toBe("");
+    expect(referralIdFromText("https://agent.homelight.com/referrals?referralId=482910")).toBe("482910");
+    expect(referralIdFromText("482910")).toBe("482910");
+    expect(referralIdFromText("1234")).toBe("");
+    expect(referralIdFromVars(null)).toBe("");
+    expect(referralIdFromVars({ referral_id: "none" })).toBe("");
+    expect(referralIdFromVars({ referralId: "482910" })).toBe("482910");
+    expect(referralIdFromVars({ homelight_referral_id: "482910" })).toBe("482910");
+    expect(referralIdFromVars({ leadUrl: "https://x.test/r?referralId=998877" })).toBe("998877");
+    const vars: Record<string, unknown> = { referral_id: "11111" };
+    expect(rememberReferralId(vars, ["https://x.test?referralId=22222"])).toBe("");
+    const empty: Record<string, unknown> = {};
+    expect(rememberReferralId(empty, [null, "none", "https://x.test?referralId=33333"])).toBe("33333");
+    expect(empty.referral_id).toBe("33333");
+    expect(rememberReferralId({}, ["no id here"])).toBe("");
+
+    const heather = {
+      id: "ffa8dd0a",
+      created_at: "2026-10-10T16:00:00.000Z",
+      context: {
+        vars: { lead_email: "none", lead_address: "Mesa, AZ", lead_first_name: "Heather", price: "$300K", city: "Mesa" },
+        trigger: { url: "https://hmlt.co/old" }
+      }
+    };
+    const bradIdentity = referralIdentityFromVars({
+      lead_first_name: "Brad",
+      price: "$410K",
+      city: "Mesa, AZ"
+    });
+    expect(
+      sameConfiguredReferral(heather, { identity: bradIdentity, fields: FIELDS, referralId: "55555" })
+    ).toBe(false);
+    expect(
+      sameConfiguredReferral(
+        {
+          id: "same",
+          context: { vars: { referral_id: "55555", lead_first_name: "Someone", price: "$1", city: "Tempe" } }
+        },
+        { identity: bradIdentity, fields: FIELDS, referralId: "55555" }
+      )
+    ).toBe(true);
+    expect(
+      sameConfiguredReferral(
+        { id: "url", context: { trigger: { url: "https://x.test/r?referralId=55555" }, vars: {} } },
+        { identity: null, fields: FIELDS, referralId: "55555" }
+      )
+    ).toBe(true);
+    expect(
+      sameConfiguredReferral(
+        { id: "text", context: { trigger: { windowText: "referralId=55555" }, vars: {} } },
+        { identity: null, fields: FIELDS, referralId: "55555" }
+      )
+    ).toBe(true);
+    expect(sameConfiguredReferral(heather, { identity: null, fields: FIELDS })).toBe(false);
+    expect(
+      sameConfiguredReferral(
+        { id: "other-id", context: { vars: { ...GAIL, referral_id: "99999" } } },
+        { identity: referralIdentityFromVars(GAIL), fields: FIELDS, referralId: "55555" }
+      )
+    ).toBe(false);
+
+    expect(
+      await findRecentReferralRun(
+        db([
+          {
+            data: [
+              heather,
+              {
+                id: "same-id",
+                created_at: "2026-10-24T15:00:00.000Z",
+                context: { vars: { referralId: "55555", lead_first_name: "Other", price: "$1", city: "Tempe" } }
+              }
+            ]
+          }
+        ]),
+        {
+          businessId: "b",
+          flowId: "f",
+          identity: null,
+          fields: FIELDS,
+          windowMinutes: 720,
+          createdBefore: "2026-10-24T18:00:00.000Z",
+          referralId: "55555"
+        }
+      )
+    ).toBe(true);
+  });
 });
 
 describe("lead notices", () => {
@@ -527,6 +626,40 @@ describe("lead notices", () => {
     expect(
       await priorLeadNoticeSent(db(["throw"]), { ...base, runId: "" })
     ).toBe(false);
+    expect(
+      await priorLeadNoticeSent(
+        db([
+          { data: { created_at: "2026-10-24T18:00:00.000Z" } },
+          {
+            data: [
+              {
+                id: "other-lead",
+                created_at: "2026-10-24T11:00:00.000Z",
+                context: { vars: { ...GAIL, referral_id: "99999", sent_team_offer: "route" } }
+              }
+            ]
+          }
+        ]),
+        { ...base, referralId: "55555" }
+      )
+    ).toBe(false);
+    expect(
+      await priorLeadNoticeSent(
+        db([
+          { data: { created_at: "2026-10-24T18:00:00.000Z" } },
+          {
+            data: [
+              {
+                id: "same-lead",
+                created_at: "2026-10-24T11:00:00.000Z",
+                context: { vars: { referral_id: "55555", sent_team_offer: "route" } }
+              }
+            ]
+          }
+        ]),
+        { ...base, identity: null, referralId: "55555" }
+      )
+    ).toBe(true);
     err.mockRestore();
   });
 

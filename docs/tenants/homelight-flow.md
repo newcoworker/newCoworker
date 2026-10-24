@@ -325,7 +325,27 @@ a key to accept it. Everything downstream follows from that:
   recorded "spoke with them". The only proof a person is deciding is an actual
   `call_screening.detected` event; `classifyGreetingEvent`
   (`_shared/voice_amd.ts`) now owns that rule and is where to change it.
-- **The notification email is the contact source. The portal is secondary.**
+- **The notification email is not the contact source.** It has no seller
+  phone, no email, and no street. Keep reading it, and do not block the team
+  alert on it. The phone, email, and street come from the portal Contact
+  Details panel after the claim is confirmed: Referrals, then the lead, then
+  Contact Details. The team and the owner still get the portal link the moment
+  the alert arrives, before that read. Brad Cole (Oct 24 2026, run
+  `8f557364-fc9d-47cf-8daa-1c7a7b4603b6`) was canceled at 9:40 AM MST as
+  `duplicate_lead` against Heather (Oct 10, run `ffa8dd0a`) because email
+  "none" and address "Mesa, AZ" matched with no window, so the configured
+  first name, price, city, and 720-minute window never ran. Placeholders and
+  a city-only address are not identity. A HomeLight `referralId` is the
+  primary key inside that window. A call-mode claim is confirmed when
+  HomeLight's claim call (`+14159851909`) reaches us during the run, or when
+  the page says the referral is already claimed by the owner. After that
+  call the flow re-reads Contact Details instead of clicking Claim again.
+  `homelight-portal-contact.ts` patches existing flows. Dry-run, then
+  `--all --apply` after merge. It does not send messages and it does not
+  requeue runs. No aiflow-render redeploy: the clicks are `click_selector`
+  and `click_text`, which the renderer already performs. Do not requeue
+  Brad's run.
+- **The notification email was briefly treated as the contact source.**
   Sixteen runs from Sep 24 through Oct 22 2026 never confirmed the portal
   claim (`claim_state` stayed NOT CONFIRMED). `contact_release` stayed
   withheld, so the phone and email only existed in HomeLight's notification
@@ -528,9 +548,16 @@ parked runs are safe; pinned by
 `tests/oneshot-fallback-copy-patches.test.ts`),
 `homelight-email-primary.ts` +
 `homelight-email-primary-definition.ts` (Oct 24 2026: the notification
-email is the phone, email, and street; the portal is the backup. See
-Sharp edges. Dry-run by default. `--apply` after merge. Pinned by
-`tests/oneshot-homelight-email-primary.test.ts`).
+email was treated as the phone, email, and street. Superseded the same day
+by the portal Contact Details read. See Sharp edges. Pinned by
+`tests/oneshot-homelight-email-primary.test.ts`),
+`homelight-portal-contact.ts` +
+`homelight-portal-contact-definition.ts` (Oct 24 2026: Brad Cole, run
+`8f557364`. Arrival portal-link text, then Referrals, the lead, Contact
+Details, then the team and owner details text. The notification email stays
+and does not block. Dry-run by default. `--all --apply` after merge. No
+aiflow-render redeploy. Do not requeue that run. Pinned by
+`tests/oneshot-homelight-portal-contact.test.ts`).
 
 All are idempotent and dry-run by default. Read the one you are about to
 re-run: several supersede each other.

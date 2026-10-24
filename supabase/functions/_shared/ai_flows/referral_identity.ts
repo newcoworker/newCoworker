@@ -1,12 +1,19 @@
 /**
  * HomeLight referral identity, contact-field merge, and per-lead notice slots.
  *
- * The portal withholds the seller phone (contact_release stays "withheld")
- * and publishes only a city and ZIP. The notification email has the phone,
- * the email, and the street. A later portal read must not wipe those, and a
- * city/ZIP must not block the street. Gail D. (Sep 24 2026) arrived as four
- * hmlt.co links, so the link is not the identity: first name + price + city
- * inside a window is.
+ * A placeholder (none, n/a, unknown, empty) is never an identity. A city and
+ * state with no street number is not an identity either. HomeLight's
+ * notification email often has no phone, email, or street, so a mailbox read
+ * must not block the team alert and must not be treated as the only source.
+ *
+ * The primary key is the HomeLight referral id. When both runs have one,
+ * equal ids are the same lead and different ids are not, inside the
+ * configured window. When an id is missing, the flow's
+ * dedupeLeadRunsByFields (first name + price + city) inside that same
+ * window is the identity. Gail D. (Sep 24 2026) arrived as four hmlt.co
+ * links, so the short link is not the identity. Brad Cole (Oct 24 2026,
+ * run 8f557364) was canceled against Heather (Oct 10, run ffa8dd0a) because
+ * email "none" and address "Mesa, AZ" matched with no window.
  */
 
 // deno-lint-ignore no-explicit-any
@@ -47,6 +54,51 @@ export function isCoarsePostalAddress(value: string): boolean {
   if (isEmptyExtracted(value)) return true;
   const withoutZip = value.replace(/\b\d{5}(?:-\d{4})?\b/g, " ");
   return !/\d/.test(withoutZip);
+}
+
+/**
+ * HomeLight's referral id is the numeric `referralId` query value (the same
+ * lead id the referrals list carries). A short hmlt.co code is not an id.
+ * A bare digit string of 5 to 12 digits is, so an extracted field can store
+ * just the number. Placeholders return "".
+ */
+export function referralIdFromText(text: string | null | undefined): string {
+  if (typeof text !== "string" || !text.trim()) return "";
+  const query = text.match(/(?:^|[^A-Za-z])referralId=(\d{4,12})\b/i);
+  if (query) return query[1];
+  const bare = text.trim();
+  return /^\d{5,12}$/.test(bare) ? bare : "";
+}
+
+const REFERRAL_ID_VARS = ["referral_id", "referralId", "homelight_referral_id"] as const;
+
+export function referralIdFromVars(vars: Record<string, unknown> | null | undefined): string {
+  if (!vars) return "";
+  for (const name of REFERRAL_ID_VARS) {
+    const id = referralIdFromText(typeof vars[name] === "string" ? vars[name] : "");
+    if (id) return id;
+  }
+  const url = typeof vars.leadUrl === "string" ? vars.leadUrl : "";
+  return referralIdFromText(url);
+}
+
+/**
+ * Store a referral id the run does not already have. Returns the id written,
+ * or "" when nothing new was found. The first writer wins so a later page
+ * cannot replace a real id with a miss.
+ */
+export function rememberReferralId(
+  vars: Record<string, unknown>,
+  sources: Array<string | null | undefined>
+): string {
+  if (referralIdFromVars(vars)) return "";
+  for (const source of sources) {
+    const id = referralIdFromText(source);
+    if (!id) continue;
+    vars.referral_id = id;
+    return id;
+  }
+  return "";
 }
 
 function isStatusField(name: string): boolean {
@@ -152,7 +204,7 @@ type RunRow = {
   id?: string;
   created_at?: string;
   context?: {
-    trigger?: { windowText?: unknown; test_mode?: unknown };
+    trigger?: { windowText?: unknown; test_mode?: unknown; url?: unknown };
     vars?: Record<string, unknown>;
   } | null;
 };
@@ -172,12 +224,45 @@ export function referralIdentityFromFields(
   };
 }
 
+function isAddressField(name: string): boolean {
+  return name === "address" || name.endsWith("_address") || name.includes("address");
+}
+
 function normalizeIdentityPart(name: string, value: unknown): string {
   const raw = typeof value === "string" ? value : "";
+  if (isEmptyExtracted(raw)) return "";
+  if (isAddressField(name) && isCoarsePostalAddress(raw)) return "";
   if (name === "price" || name.endsWith("_price")) return normalizeReferralPrice(raw);
   if (name === "city" || name.endsWith("_city")) return normalizeReferralCity(raw);
   if (name.includes("name")) return normalizeReferralFirstName(raw);
   return raw.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function rowReferralId(row: RunRow): string {
+  const fromVars = referralIdFromVars(row.context?.vars ?? null);
+  if (fromVars) return fromVars;
+  const trigger = row.context?.trigger;
+  const url = typeof trigger?.url === "string" ? trigger.url : "";
+  const text = typeof trigger?.windowText === "string" ? trigger.windowText : "";
+  return referralIdFromText(url) || referralIdFromText(text);
+}
+
+/**
+ * Same lead under the configured rule. A referral id on both sides is the
+ * primary key (equal matches, different does not, even when the name, price,
+ * and city agree). A missing id on either side falls back to the field
+ * identity. Placeholders never form that identity.
+ */
+export function sameConfiguredReferral(
+  row: RunRow,
+  args: { identity: ReferralIdentity | null; fields: readonly string[]; referralId?: string }
+): boolean {
+  const wantedId = (args.referralId ?? "").trim();
+  const priorId = rowReferralId(row);
+  if (wantedId && priorId) return priorId === wantedId;
+  return args.identity
+    ? sameReferralIdentity(rowIdentity(row, args.fields), args.identity)
+    : false;
 }
 
 const HOMELIGHT_FIELD_KEY = REFERRAL_IDENTITY_FIELDS.join(",");
@@ -222,9 +307,18 @@ export async function findRecentReferralRun(
     excludeRunId?: string;
     /** When set, only runs created strictly earlier than this instant match. */
     createdBefore?: string;
+    /**
+     * HomeLight referral id. When both this run and a prior run have one,
+     * it decides the match and the field identity does not. The window
+     * still applies: the query only reads runs inside it.
+     */
+    referralId?: string;
   }
 ): Promise<boolean> {
-  if (!args.identity || args.fields.length === 0 || args.windowMinutes <= 0) return false;
+  const wantedId = (args.referralId ?? "").trim();
+  if ((!args.identity && !wantedId) || args.fields.length === 0 || args.windowMinutes <= 0) {
+    return false;
+  }
   try {
     const createdBefore = await earlierThan(supabase, args.excludeRunId, args.createdBefore);
     if (createdBefore === "") return false;
@@ -246,7 +340,11 @@ export async function findRecentReferralRun(
       if (!row.id || row.id === args.excludeRunId) return false;
       if (isTestRun(row)) return false;
       if (createdBefore && (row.created_at ?? "") >= createdBefore) return false;
-      return sameReferralIdentity(rowIdentity(row, args.fields), args.identity);
+      return sameConfiguredReferral(row, {
+        identity: args.identity,
+        fields: args.fields,
+        referralId: wantedId
+      });
     });
   } catch (e) {
     console.error("findRecentReferralRun", e);
@@ -308,9 +406,11 @@ export async function priorLeadNoticeSent(
     identity: ReferralIdentity | null;
     fields: readonly string[];
     windowMinutes: number;
+    referralId?: string;
   }
 ): Promise<boolean> {
-  if (!args.identity || !args.slot || args.fields.length === 0) return false;
+  const wantedId = (args.referralId ?? "").trim();
+  if ((!args.identity && !wantedId) || !args.slot || args.fields.length === 0) return false;
   const marker = leadNoticeVar(args.slot);
   try {
     const createdBefore = await earlierThan(supabase, args.runId, undefined);
@@ -333,7 +433,15 @@ export async function priorLeadNoticeSent(
       if (!row.id || row.id === args.runId) return false;
       if (isTestRun(row)) return false;
       if (createdBefore && (row.created_at ?? "") >= createdBefore) return false;
-      if (!sameReferralIdentity(rowIdentity(row, args.fields), args.identity)) return false;
+      if (
+        !sameConfiguredReferral(row, {
+          identity: args.identity,
+          fields: args.fields,
+          referralId: wantedId
+        })
+      ) {
+        return false;
+      }
       const stamped = row.context?.vars?.[marker];
       return typeof stamped === "string" && stamped.trim() !== "";
     });
