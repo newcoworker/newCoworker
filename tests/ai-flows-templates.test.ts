@@ -39,15 +39,17 @@ describe("metaLeadFollowUpTemplate", () => {
     expect(tpl.name.length).toBeGreaterThan(0);
   });
 
-  it("extracts the lead, files it, offers a warm call, texts back, and briefs the owner, in that order", () => {
+  it("extracts the lead, files it, offers a warm call, texts back, briefs the owner, then starts follow-up", () => {
     const def = metaLeadFollowUpTemplate().definition;
+    // The owner brief is before the cadence. That step parks the run for the
+    // whole series, so a later brief would wait until follow-up ends.
     expect(def.steps.map((s) => s.type)).toEqual([
       "extract_text",
       "upsert_customer",
       "warm_call",
       "send_sms",
-      "follow_up_cadence",
-      "notify_owner"
+      "notify_owner",
+      "follow_up_cadence"
     ]);
     expect(def.options?.stopOnResponse).toBe(true);
     expect(summarizeDefinition(def)).toContain("When a webhook event matches 1 condition(s)");
