@@ -14,16 +14,21 @@ import { readBookingSearchHorizonDays } from "@/lib/booking-page/search-horizon"
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
 
-function pageClient(result: { data: unknown; error: { message: string } | null }) {
+function pageClient(
+  result: { data: unknown; error: { message: string } | null },
+  maybeSingle: () => Promise<unknown> = async () => result
+) {
+  const builder = {
+    eq() {
+      return builder;
+    },
+    maybeSingle
+  };
   return {
     from() {
       return {
         select() {
-          return {
-            eq() {
-              return { maybeSingle: async () => result };
-            }
-          };
+          return builder;
         }
       };
     }
@@ -65,23 +70,9 @@ describe("readBookingSearchHorizonDays", () => {
       expect.objectContaining({ businessId: BIZ, error: "no env" })
     );
 
-    const thrown = {
-      from() {
-        return {
-          select() {
-            return {
-              eq() {
-                return {
-                  maybeSingle: async () => {
-                    throw "page string";
-                  }
-                };
-              }
-            };
-          }
-        };
-      }
-    };
+    const thrown = pageClient({ data: null, error: null }, async () => {
+      throw "page string";
+    });
     await expect(readBookingSearchHorizonDays(BIZ, thrown as never)).resolves.toBe(14);
   });
 });

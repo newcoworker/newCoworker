@@ -53,6 +53,9 @@ vi.mock("@/lib/calendar-tools/waitlist-resolve", () => ({
   resolveWaitlistAfterBooking: vi.fn()
 }));
 vi.mock("@/lib/logger", () => ({ logger: { warn: vi.fn() } }));
+vi.mock("@/lib/booking-page/capacity-booking", () => ({
+  moveBookingCapacity: vi.fn(async () => ({ ok: true, constrained: false }))
+}));
 vi.mock("@/lib/calendar-tools/written-calendar-sync", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/calendar-tools/written-calendar-sync")>();
   return {
@@ -125,6 +128,7 @@ import {
   cancelWaitlistForAttendee,
   resolveWaitlistAfterBooking
 } from "@/lib/calendar-tools/waitlist-resolve";
+import { moveBookingCapacity } from "@/lib/booking-page/capacity-booking";
 
 /**
  * Appointment lifecycle cores (Truly Issue 4): a reschedule PATCHes the
@@ -171,6 +175,7 @@ const MIRROR_CLAIM = { ...CLAIM, sharedCalendarEventId: "mirror-1" };
 beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(readSetmoreLinkMode).mockResolvedValue(null);
+  vi.mocked(moveBookingCapacity).mockResolvedValue({ ok: true, constrained: false });
   // Full reset (not just clear): clearAllMocks leaves mockResolvedValueOnce
   // queues intact, so a test that queues more responses than it consumes
   // would silently shift the next test's queue.
@@ -1775,6 +1780,65 @@ describe("written calendar copies follow the primary change", () => {
       detail: "calendar_reschedule_failed"
     });
     expect(syncWrittenCalendarsForEvent).not.toHaveBeenCalled();
+  });
+
+  it("refuses a move the resource lock cannot make, and restores holds when the provider move fails", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(CALDAV_CONN);
+    vi.mocked(findUpcomingBookingClaim).mockResolvedValue(CLAIM);
+    vi.mocked(moveBookingCapacity).mockResolvedValueOnce({
+      ok: false,
+      message: "Ana is not free at that time."
+    });
+    expect(await rescheduleCalendarAppointment(BIZ, RESCHEDULE_ARGS)).toEqual({
+      ok: false,
+      detail: "resource_short",
+      message: "Ana is not free at that time."
+    });
+    expect(rescheduleCaldavAppointment).not.toHaveBeenCalled();
+
+    vi.mocked(moveBookingCapacity).mockResolvedValueOnce({ ok: true, constrained: true });
+    vi.mocked(rescheduleCaldavAppointment).mockResolvedValue({
+      ok: false,
+      detail: "calendar_reschedule_failed"
+    } as never);
+    expect(await rescheduleCalendarAppointment(BIZ, RESCHEDULE_ARGS)).toEqual({
+      ok: false,
+      detail: "calendar_reschedule_failed"
+    });
+    expect(moveBookingCapacity).toHaveBeenLastCalledWith(
+      "claim-1",
+      new Date("2026-07-13T20:00:00Z"),
+      new Date(new Date("2026-07-13T20:00:00Z").getTime() + 30 * 60_000)
+    );
+
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(GOOGLE_CONN);
+    vi.mocked(moveBookingCapacity).mockResolvedValueOnce({
+      ok: false,
+      message: "Bed is not free."
+    });
+    expect(await rescheduleCalendarAppointment(BIZ, RESCHEDULE_ARGS)).toEqual({
+      ok: false,
+      detail: "resource_short",
+      message: "Bed is not free."
+    });
+
+    vi.mocked(moveBookingCapacity).mockResolvedValueOnce({ ok: true, constrained: true });
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue(null as never);
+    expect(await rescheduleCalendarAppointment(BIZ, RESCHEDULE_ARGS)).toEqual({
+      ok: false,
+      detail: "calendar_reschedule_failed"
+    });
+
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(MS_CONN);
+    vi.mocked(findUpcomingBookingClaim).mockResolvedValue(CLAIM);
+    vi.mocked(moveBookingCapacity).mockClear();
+    vi.mocked(moveBookingCapacity).mockResolvedValueOnce({ ok: true, constrained: true });
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue(null as never);
+    expect(await rescheduleCalendarAppointment(BIZ, RESCHEDULE_ARGS)).toEqual({
+      ok: false,
+      detail: "calendar_reschedule_failed"
+    });
+    expect(moveBookingCapacity).toHaveBeenCalledTimes(2);
   });
 
   it("deletes copies before dropping a claim the provider can no longer find", async () => {

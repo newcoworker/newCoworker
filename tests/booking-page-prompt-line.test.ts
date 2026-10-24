@@ -20,6 +20,16 @@ vi.mock("@/lib/db/businesses", () => ({ getBusiness: vi.fn() }));
 vi.mock("@/lib/voice-tools/connections", () => ({ resolveCalendarConnection: vi.fn() }));
 vi.mock("@/lib/calendar-tools/calendly", () => ({ pickCalendlyEventType: vi.fn() }));
 vi.mock("@/lib/logger", () => ({ logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn() } }));
+vi.mock("@/lib/booking-page/capacity", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/booking-page/capacity")>();
+  return { ...actual, describeCapacity: vi.fn(actual.describeCapacity) };
+});
+vi.mock("@/lib/booking-page/capacity-store", () => ({
+  listResources: vi.fn(async () => {
+    throw new Error("capacity unread");
+  }),
+  listRequirements: vi.fn(async () => [])
+}));
 vi.mock("@/lib/setmore/link", () => ({
   nativeBookingSuppressed: vi.fn(async () => false),
   readSetmoreLinkMode: vi.fn(async () => null)
@@ -38,6 +48,8 @@ import { getBusiness } from "@/lib/db/businesses";
 import { resolveCalendarConnection } from "@/lib/voice-tools/connections";
 import { pickCalendlyEventType } from "@/lib/calendar-tools/calendly";
 import { logger } from "@/lib/logger";
+import { listRequirements, listResources } from "@/lib/booking-page/capacity-store";
+import { describeCapacity } from "@/lib/booking-page/capacity";
 import { nativeBookingSuppressed, readSetmoreLinkMode } from "@/lib/setmore/link";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
@@ -513,6 +525,83 @@ describe("Setmore scheduling link", () => {
     vi.mocked(readSetmoreLinkMode).mockResolvedValue({ url: "https://setmore.com/book/scar" });
     expect(await schedulingLink(BIZ)).toBeNull();
     expect(vi.mocked(readSetmoreLinkMode)).not.toHaveBeenCalled();
+  });
+
+  it("names staff and equipment on the meetings that use them", async () => {
+    vi.mocked(listResources).mockResolvedValueOnce([
+      {
+        id: "bed",
+        business_id: BIZ,
+        name: "Red light bed",
+        kind: "equipment",
+        quantity: 5,
+        employee_id: null,
+        calendar_ref: null,
+        active: true,
+        created_at: "",
+        updated_at: ""
+      }
+    ]);
+    vi.mocked(listRequirements).mockResolvedValueOnce([
+      {
+        id: "q1",
+        business_id: BIZ,
+        meeting_type_id: "Red light",
+        resource_id: "bed",
+        quantity: 1
+      },
+      {
+        id: "q2",
+        business_id: BIZ,
+        meeting_type_id: "Red light",
+        resource_id: "bed",
+        quantity: 1
+      }
+    ]);
+    mockTypes.mockResolvedValue([meeting("Red light"), meeting("Consult")]);
+    const link = await schedulingLink(BIZ);
+    expect(link?.kind).toBe("booking_page");
+    if (link?.kind !== "booking_page") return;
+    expect(link.meetings.find((m) => m.name === "Red light")?.needs).toContain("Red light bed");
+    expect(link.meetings.find((m) => m.name === "Consult")?.needs).toBeUndefined();
+    const line = formatBookingLinkPromptLine(link);
+    expect(line).toContain("needs");
+    expect(line).toContain("exact name as purpose");
+
+    vi.mocked(describeCapacity).mockReturnValueOnce(null);
+    vi.mocked(listResources).mockResolvedValueOnce([
+      {
+        id: "bed",
+        business_id: BIZ,
+        name: "Red light bed",
+        kind: "equipment",
+        quantity: 5,
+        employee_id: null,
+        calendar_ref: null,
+        active: true,
+        created_at: "",
+        updated_at: ""
+      }
+    ]);
+    vi.mocked(listRequirements).mockResolvedValueOnce([
+      {
+        id: "q1",
+        business_id: BIZ,
+        meeting_type_id: "Red light",
+        resource_id: "bed",
+        quantity: 1
+      }
+    ]);
+    const skipped = await schedulingLink(BIZ);
+    if (skipped?.kind !== "booking_page") throw new Error("expected the booking page");
+    expect(skipped.meetings.every((m) => !m.needs)).toBe(true);
+
+    vi.mocked(listResources).mockRejectedValueOnce("down");
+    await schedulingLink(BIZ);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "booking-link: capacity line skipped",
+      expect.objectContaining({ error: "down" })
+    );
   });
 
   it("keeps Vagaro silent even if a Setmore URL is saved", async () => {

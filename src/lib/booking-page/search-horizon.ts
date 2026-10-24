@@ -22,6 +22,7 @@ export async function readBookingSearchHorizonDays(
       .from("booking_pages")
       .select("max_advance_days")
       .eq("business_id", businessId)
+      .eq("is_primary", true)
       .maybeSingle();
     if (error || data == null) return BOOKING_HORIZON_FALLBACK_DAYS;
     return normalizeBookingHorizonDays(

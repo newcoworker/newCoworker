@@ -80,6 +80,7 @@ export async function getWaitlistSettings(
       .from("booking_pages")
       .select("waitlist_enabled, waitlist_offer_ttl_minutes")
       .eq("business_id", businessId)
+      .eq("is_primary", true)
       .maybeSingle();
     if (error || !data) return defaults;
     const row = data as {

@@ -10,6 +10,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BusyCalendarsCard } from "@/components/dashboard/BusyCalendarsCard";
 import { CalendarFeedCard } from "@/components/dashboard/CalendarFeedCard";
 import { type IntakeQuestion } from "@/components/dashboard/IntakeQuestionsEditor";
+import { BookingCapacityCard } from "@/components/dashboard/BookingCapacityCard";
 import { MeetingTypesCard } from "@/components/dashboard/MeetingTypesCard";
 import Link from "next/link";
 import { useTranslations } from "next-intl";
@@ -450,6 +451,8 @@ export function BookingPageManager({
         refreshKey={meetingsKey}
         canBook={canBook}
       />
+
+      <BookingCapacityCard businessId={businessId} roster={roster} />
 
       {/* Everything below applies to EVERY meeting, which is why it is one
           collapsed section instead of four cards competing with the list
