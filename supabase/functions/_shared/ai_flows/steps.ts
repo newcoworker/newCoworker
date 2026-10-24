@@ -110,6 +110,15 @@ export type SendSmsQuietPlan = {
   emailFromConnectionId?: string;
 };
 
+/**
+ * Playwright treats `:has-text("")` as "contains the empty string", which is
+ * every element. A blank `{{vars.lead_first_name}}` renders the referrals
+ * row selector into that and would click the first lead on the list.
+ */
+function emptyHasTextSelector(target: string): boolean {
+  return /:has-text\(\s*(['"])\s*\1\s*\)/i.test(target);
+}
+
 /** One resolved browse_action UI action (valueTemplate already rendered). */
 export type BrowseActionPlanned = {
   kind:
@@ -1999,6 +2008,15 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
         const alternates = (a.alternateTargets ?? [])
           .map((item) => (item.includes("{{") ? renderTemplate(item, scope).trim() : item.trim()))
           .filter((item) => item.length > 0);
+        // Playwright `:has-text("")` matches every element. A blank name
+        // renders the referrals-row selector that way and would open the
+        // wrong lead. Fail here, the same as an empty target.
+        if (emptyHasTextSelector(target) || alternates.some(emptyHasTextSelector)) {
+          return {
+            ok: false,
+            error: `browse_action: action target "${a.target}" rendered an empty :has-text(), which matches every row`
+          };
+        }
         actions.push({
           kind: a.kind,
           target,

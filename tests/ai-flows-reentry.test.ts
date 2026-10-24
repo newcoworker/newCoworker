@@ -270,6 +270,34 @@ describe("duplicateLeadRunExists", () => {
     error: null
   });
 
+  it("placeholders and a city-only address are not a person", async () => {
+    const { db, calls } = makeDb({});
+    expect(
+      await duplicateLeadRunExists(db, BIZ, "f1", RUN, { email: "none", address: "Mesa, AZ" })
+    ).toBe(false);
+    expect(
+      await duplicateLeadRunExists(db, BIZ, "f1", RUN, { email: "n/a", address: "unknown" })
+    ).toBe(false);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("a coarse address does not split a real person match", async () => {
+    const coarse = makeDb({
+      contacts: [NO_EXPANSION],
+      ai_flow_runs: [SELF, priorRun({ lead_phone: LEAD, lead_address: "409 E Woodman Dr, Tempe, AZ" })]
+    });
+    expect(
+      await duplicateLeadRunExists(coarse.db, BIZ, "f1", RUN, { phone: LEAD, address: "Mesa, AZ" })
+    ).toBe(true);
+    const missing = makeDb({
+      contacts: [NO_EXPANSION],
+      ai_flow_runs: [SELF, priorRun({ lead_phone: LEAD, lead_address: "409 E Woodman Dr, Tempe, AZ" })]
+    });
+    expect(
+      await duplicateLeadRunExists(missing.db, BIZ, "f1", RUN, { phone: LEAD, address: "none" })
+    ).toBe(true);
+  });
+
   it("no usable person keys → false without touching the db", async () => {
     const { db, calls } = makeDb({});
     expect(await duplicateLeadRunExists(db, BIZ, "f1", RUN, {})).toBe(false);
@@ -493,7 +521,7 @@ describe("duplicateLeadRunExists: var-keyed identity", () => {
               id: "r0",
               context: {
                 trigger: { from: "" },
-                vars: { leadUrl: "https://hmlt.co/other", lead_address: "Mesa, AZ" }
+                vars: { leadUrl: "https://hmlt.co/other", lead_address: "409 E Woodman Dr, Tempe, AZ" }
               }
             }
           ],
@@ -504,7 +532,7 @@ describe("duplicateLeadRunExists: var-keyed identity", () => {
     expect(
       await duplicateLeadRunExists(db, BIZ, "f1", RUN2, {
         phone: LEAD,
-        address: "San Tan Valley, AZ",
+        address: "24027 S 121st Pl, Chandler, AZ",
         keyVar: { name: "leadUrl", value: URL }
       })
     ).toBe(false);

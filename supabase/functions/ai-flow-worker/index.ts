@@ -190,10 +190,22 @@ import {
   parseHomeLightAlertIdentity,
   priorLeadNoticeSent,
   realSellerPhone,
+  referralIdFromText,
+  referralIdFromVars,
   referralIdentityFromFields,
+  rememberReferralId,
   TEAM_PHONE_SLOT,
   teamPhoneSkipReason
 } from "../_shared/ai_flows/referral_identity.ts";
+import {
+  claimClickStamp,
+  confirmClaimState,
+  HOMELIGHT_CLAIM_CONFIRMED,
+  HOMELIGHT_CLAIM_FROM_E164,
+  inboundClaimCallCounts,
+  isHomeLightClaimClick,
+  skipClaimClickAfterInboundCall
+} from "../_shared/ai_flows/homelight_claim.ts";
 import { flowDealsInLeadPhone, ownershipLeadPhone } from "../_shared/ai_flows/claim_owner_gate.ts";
 import { resolveContactRef, resolveFromMatchesRefValues } from "../_shared/ai_flows/contact_ref.ts";
 import { matchRosterName } from "../_shared/ai_flows/roster_match.ts";
@@ -1132,7 +1144,30 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       scope.vars[LEAD_DEDUPE_VAR] = "1";
       const leadDedupeVar = leadDedupeVarName(def);
       let isDuplicate = false;
-      if (flowDedupesLeadRuns(def)) {
+      // When the flow names the fields, those fields plus the window are the
+      // identity. The phone/email/address check has no window and treats
+      // "none" and a city-only address as a person, which is how Brad Cole
+      // (Oct 24 2026) was canceled against Heather (Oct 10). A HomeLight
+      // referral id, when both runs have one, is the primary key inside
+      // that same window.
+      if (referralOpts.fields.length > 0) {
+        const windowText =
+          typeof scope.trigger.windowText === "string" ? scope.trigger.windowText : "";
+        const identity =
+          referralIdentityFromFields(scope.vars, referralOpts.fields) ??
+          (referralOpts.fields.join(",") === "lead_first_name,price,city"
+            ? parseHomeLightAlertIdentity(windowText)
+            : null);
+        isDuplicate = await findRecentReferralRun(supabase, {
+          businessId: run.business_id,
+          flowId: run.flow_id,
+          identity,
+          fields: referralOpts.fields,
+          windowMinutes: referralOpts.windowMinutes,
+          excludeRunId: run.id,
+          referralId: currentReferralId(scope)
+        });
+      } else if (flowDedupesLeadRuns(def)) {
         isDuplicate = await duplicateLeadRunExists(
           supabase,
           run.business_id,
@@ -1149,23 +1184,6 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
               : {})
           }
         );
-      }
-      if (!isDuplicate && referralOpts.fields.length > 0) {
-        const windowText =
-          typeof scope.trigger.windowText === "string" ? scope.trigger.windowText : "";
-        const identity =
-          referralIdentityFromFields(scope.vars, referralOpts.fields) ??
-          (referralOpts.fields.join(",") === "lead_first_name,price,city"
-            ? parseHomeLightAlertIdentity(windowText)
-            : null);
-        isDuplicate = await findRecentReferralRun(supabase, {
-          businessId: run.business_id,
-          flowId: run.flow_id,
-          identity,
-          fields: referralOpts.fields,
-          windowMinutes: referralOpts.windowMinutes,
-          excludeRunId: run.id
-        });
       }
       if (isDuplicate) {
         appendActionTaken(
@@ -1440,7 +1458,8 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
             slot,
             identity,
             fields: referralOpts.fields,
-            windowMinutes: referralOpts.windowMinutes
+            windowMinutes: referralOpts.windowMinutes,
+            referralId: currentReferralId(scope)
           });
         }
         const skipReason = leadNoticeSkipReason({
@@ -1486,7 +1505,8 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
             slot: TEAM_PHONE_SLOT,
             identity,
             fields: referralOpts.fields,
-            windowMinutes: referralOpts.windowMinutes
+            windowMinutes: referralOpts.windowMinutes,
+            referralId: currentReferralId(scope)
           });
         }
         const revealSkip = teamPhoneSkipReason({
@@ -2269,6 +2289,86 @@ const LEAD_FACING_PRECHECK_STEPS = new Set<string>([
  * lookup. Stamped whether or not a duplicate was found.
  */
 const LEAD_DEDUPE_VAR = "__lead_dedupe";
+
+/** Referral id already extracted, or one sitting in the trigger URL or text. */
+function currentReferralId(scope: Scope): string {
+  const windowText = typeof scope.trigger.windowText === "string" ? scope.trigger.windowText : "";
+  const url = typeof scope.trigger.url === "string" ? scope.trigger.url : "";
+  return referralIdFromVars(scope.vars) || referralIdFromText(url) || referralIdFromText(windowText);
+}
+
+/** Account owner display name. Empty on a lookup miss, which fails the page check open. */
+async function businessOwnerName(supabase: Supabase, businessId: string): Promise<string> {
+  try {
+    const { data, error } = await supabase
+      .from("businesses")
+      .select("owner_name")
+      .eq("id", businessId)
+      .maybeSingle();
+    if (error || !data) return "";
+    const name = (data as { owner_name?: unknown }).owner_name;
+    return typeof name === "string" ? name.trim() : "";
+  } catch (e) {
+    console.error("businessOwnerName", e);
+    return "";
+  }
+}
+
+/** ISO time this run dispatched its own HomeLight claim click. Empty before that. */
+function homeLightClaimClickedAt(scope: Scope): string {
+  const raw = scope.vars.homelight_claim_clicked_at;
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
+/**
+ * Did HomeLight's claim call reach this run? A lookup failure returns false
+ * so a claim click still happens. A call linked to a different run does not
+ * count. An unlinked call counts only after this run's own claim click.
+ */
+async function homeLightClaimCallDuringRun(
+  supabase: Supabase,
+  run: RunRow,
+  clickedAt: string
+): Promise<boolean> {
+  try {
+    const { data: self, error: selfErr } = await supabase
+      .from("ai_flow_runs")
+      .select("created_at")
+      .eq("id", run.id)
+      .maybeSingle();
+    const started = (self as { created_at?: string } | null)?.created_at;
+    if (selfErr || !started) return false;
+    const { data, error } = await supabase
+      .from("voice_handoff_sessions")
+      .select("created_at, from_e164, context")
+      .eq("business_id", run.business_id)
+      .eq("from_e164", HOMELIGHT_CLAIM_FROM_E164)
+      .gte("created_at", started)
+      .order("created_at", { ascending: false })
+      .limit(5);
+    if (error || !data) return false;
+    return (
+      data as Array<{
+        created_at?: string;
+        from_e164?: string;
+        context?: { flow_run?: { run_id?: unknown } } | null;
+      }>
+    ).some((row) => {
+      const linked = row.context?.flow_run?.run_id;
+      return inboundClaimCallCounts({
+        fromE164: row.from_e164,
+        createdAt: row.created_at,
+        runStartedAt: started,
+        linkedRunId: typeof linked === "string" ? linked : null,
+        runId: run.id,
+        clickedAt
+      });
+    });
+  } catch (e) {
+    console.error("homeLightClaimCallDuringRun", e);
+    return false;
+  }
+}
 
 /**
  * Marker var PREFIX for the event_end thread-activity gate: stamped per
@@ -4888,6 +4988,28 @@ async function browseStep(
       `page text overrode the extraction because the page still showed ${forced.applied.join("; ")}`
     );
   }
+  const readsClaim = (action.fields ?? []).some((field) => field.name === "claim_state");
+  if (readsClaim) {
+    const decided = confirmClaimState({
+      claimState: out.claim_state ?? "",
+      pageText: `${pageText}\n${page.html}`,
+      ownerName: await businessOwnerName(supabase, run.business_id),
+      inboundClaimCall: await homeLightClaimCallDuringRun(
+        supabase,
+        run,
+        homeLightClaimClickedAt(scope)
+      )
+    });
+    if (decided.reason) {
+      out.claim_state = decided.state;
+      appendActionTaken(
+        scope,
+        decided.reason === "inbound_call"
+          ? "HomeLight's claim call reached us, so the claim is confirmed"
+          : "the page shows this referral already claimed by the owner, so the claim is confirmed"
+      );
+    }
+  }
   // Capture link hrefs by their visible button text from the page HTML (parsed
   // here in the worker; the render service already returns html). Empty string
   // when no anchor's visible text contains the matchText.
@@ -4907,6 +5029,8 @@ async function browseStep(
   const srcPath = shotPath ? await storeSourceBestEffort(supabase, run, index, page.html) : "";
 
   Object.assign(scope.vars, out);
+  const seenId = rememberReferralId(scope.vars, [page.finalUrl, pageText, page.html]);
+  if (seenId) out.referral_id = seenId;
   return {
     kind: "ok",
     result: {
@@ -4960,6 +5084,7 @@ async function extractTextStep(
   const out = await scrubExtractedSelfPhones(supabase, run, scope, raw, "extract_text");
 
   Object.assign(scope.vars, out);
+  rememberReferralId(scope.vars, [action.text]);
   return { kind: "ok", result: { vars: out } };
 }
 
@@ -5260,6 +5385,45 @@ async function browseActionStepAttempt(
   const safe = normalizeBrowseUrl(action.url);
   if (!safe) return { kind: "fail", error: `browse_action: unsafe or invalid URL ${action.url}` };
 
+  // A HomeLight claim click only. Clever's Accept is a different step, and
+  // the session lookup does not run for every browse. An unlinked call counts
+  // only after this run's own claim click, so another lead's ring cannot skip
+  // the first Claim. claim_again_click = call_arrived makes wait_hl_call2's
+  // blank guard skip the second wait. It is not "missing", so the missing-button
+  // notice stays quiet.
+  const claimClick = isHomeLightClaimClick({
+    id: stepId,
+    type: "browse_action",
+    integrationLabel: action.auth?.integrationLabel
+  });
+  if (claimClick) {
+    const arrived = await homeLightClaimCallDuringRun(
+      supabase,
+      run,
+      homeLightClaimClickedAt(scope)
+    );
+    if (
+      skipClaimClickAfterInboundCall(
+        {
+          id: stepId,
+          type: "browse_action",
+          integrationLabel: action.auth?.integrationLabel
+        },
+        arrived
+      )
+    ) {
+      scope.vars.claim_state = HOMELIGHT_CLAIM_CONFIRMED;
+      scope.vars.claim_again_click = "call_arrived";
+      appendActionTaken(
+        scope,
+        "skipped another claim click because HomeLight's claim call already reached us"
+      );
+      return { kind: "ok", result: { skipped: "claim_call_arrived" } };
+    }
+    // Do not stamp here. Login has not run, and the click has not either.
+    // The stamp is the renderer's click time, taken from the response.
+  }
+
   // Standard+ gate before the missing-sidecar message so Starter gets a
   // clear upgrade refuse instead of an opaque render-template error.
   {
@@ -5292,6 +5456,10 @@ async function browseActionStepAttempt(
     : RENDER_FETCH_TIMEOUT_MS;
   const timer = setTimeout(() => ctrl.abort(), fetchTimeoutMs);
   let body: unknown;
+  // Only a HomeLight claim click. An older renderer omits actionStartedAt,
+  // and this send time is the fallback anchor. It still includes login.
+  const claimRenderSentAt =
+    claimClick && !homeLightClaimClickedAt(scope) ? new Date().toISOString() : "";
   try {
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     const renderToken = Deno.env.get("AIFLOW_RENDER_TOKEN");
@@ -5373,6 +5541,9 @@ async function browseActionStepAttempt(
         };
       }
       if (kind === "action") {
+        // Do not stamp here. A prefix click can land while the claim control
+        // misses, and that earlier time would let another lead's ring count.
+        // The stamp is written only after every planned action completes.
         // On an action failure the render service returns BOTH a "before" shot
         // (the page as it loaded, going into the step) and a "failure" shot (the
         // stuck page). Persist both onto the failed step so the owner can see the
@@ -5684,6 +5855,20 @@ async function browseActionStepAttempt(
     };
   }
 
+  // The click time is the last click the renderer dispatched, which is before
+  // this response. A stamp of "now" would be after the claim call and would
+  // drop it. An older container omits the field, so a completed click falls
+  // back to when we sent the render. That fallback still includes login.
+  if (claimClick && !homeLightClaimClickedAt(scope)) {
+    const anchor = claimClickStamp({
+      actionsCompleted: parsed.actionsCompleted,
+      actionsPlanned: action.actions.length,
+      actionStartedAt: parsed.actionStartedAt,
+      renderSentAt: claimRenderSentAt
+    });
+    if (anchor) scope.vars.homelight_claim_clicked_at = anchor;
+  }
+
   // Audit screenshot of the page AFTER the actions, captured on every browse so
   // the dashboard run timeline can show it. Best-effort: a storage failure must
   // not fail an update that already posted.
@@ -5731,12 +5916,37 @@ async function browseActionStepAttempt(
     }
     const raw: Record<string, string> = {};
     for (const f of action.fields) {
-      raw[f.name] = postProcessExtractedField(f.name, extracted[f.name] ?? "", pageText, {
-      defaultCountry: scope.phoneCountry
-    });
+      const incoming = postProcessExtractedField(f.name, extracted[f.name] ?? "", pageText, {
+        defaultCountry: scope.phoneCountry
+      });
+      raw[f.name] = mergeExtractedValue(f.name, scope.vars[f.name], incoming, false);
     }
     const out = await scrubExtractedSelfPhones(supabase, run, scope, raw, "browse_action");
+    const readsClaim = action.fields.some((field) => field.name === "claim_state");
+    if (readsClaim) {
+      const decided = confirmClaimState({
+        claimState: out.claim_state ?? "",
+        pageText: `${pageText}\n${parsed.html}`,
+        ownerName: await businessOwnerName(supabase, run.business_id),
+        inboundClaimCall: await homeLightClaimCallDuringRun(
+          supabase,
+          run,
+          homeLightClaimClickedAt(scope)
+        )
+      });
+      if (decided.reason) {
+        out.claim_state = decided.state;
+        appendActionTaken(
+          scope,
+          decided.reason === "inbound_call"
+            ? "HomeLight's claim call reached us, so the claim is confirmed"
+            : "the page shows this referral already claimed by the owner, so the claim is confirmed"
+        );
+      }
+    }
     Object.assign(scope.vars, out);
+    const seenId = rememberReferralId(scope.vars, [parsed.finalUrl, pageText, parsed.html]);
+    if (seenId) out.referral_id = seenId;
     extractedVars = out;
   }
 
@@ -10166,6 +10376,9 @@ async function waitForCallStep(
       filled.push(to);
     }
     scope.vars[action.saveAs] = outcome;
+    if (outcome === "answered" && action.fromE164 === HOMELIGHT_CLAIM_FROM_E164) {
+      scope.vars.claim_state = HOMELIGHT_CLAIM_CONFIRMED;
+    }
     // Keep the outcome's companion vars in step with it. This step does not
     // DECLARE them (only place_ai_call does), but it shares both the
     // awaiting_call park status and the timeout sweep with that step, and the
