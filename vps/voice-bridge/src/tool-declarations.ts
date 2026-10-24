@@ -109,7 +109,12 @@ export function buildVoiceToolDeclarations(opts?: {
         properties: {
           purpose: {
             type: Type.STRING,
-            description: "Short reason for the appointment (e.g. 'property viewing', 'consultation')."
+            description:
+              "Short reason for the appointment. When a meeting lists staff or equipment, use that meeting's exact name."
+          },
+          meetingTypeId: {
+            type: Type.STRING,
+            description: "Booking-page meeting id, when that meeting lists staff or equipment."
           },
           earliest: {
             type: Type.STRING,
@@ -166,7 +171,12 @@ export function buildVoiceToolDeclarations(opts?: {
           attendeePhone: { type: Type.STRING, description: "Caller's phone if known." },
           summary: {
             type: Type.STRING,
-            description: "One-sentence subject/summary of the appointment."
+            description:
+              "One-sentence subject of the appointment. Include the meeting's exact name when that meeting lists staff or equipment."
+          },
+          meetingTypeId: {
+            type: Type.STRING,
+            description: "Booking-page meeting id, when this appointment holds that meeting's staff or equipment."
           },
           notes: {
             type: Type.STRING,

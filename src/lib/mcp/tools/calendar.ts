@@ -67,7 +67,12 @@ export const calendarFindSlotsTool = defineMcpTool({
       .string()
       .max(120)
       .optional()
-      .describe("Vagaro/Acuity only: explicit service to search.")
+      .describe("Vagaro/Acuity only: explicit service to search."),
+    meetingTypeId: z
+      .string()
+      .uuid()
+      .optional()
+      .describe("Booking-page meeting. Pass it when that meeting names staff or equipment.")
   },
   handler: async (args, auth) => {
     const businessId = await resolveMcpBusinessId(auth, args.business_id);
@@ -79,7 +84,8 @@ export const calendarFindSlotsTool = defineMcpTool({
       latest: args.latest,
       purpose: args.purpose,
       timezone: args.timezone,
-      serviceId: args.serviceId
+      serviceId: args.serviceId,
+      meetingTypeId: args.meetingTypeId
     });
     if (!result.ok) throw new McpToolError(calendarFailureMessage(result.detail));
     return result.data;
@@ -118,6 +124,13 @@ export const calendarBookAppointmentTool = defineMcpTool({
       .optional()
       .describe(
         "Set true ONLY after the customer explicitly confirmed they want an additional appointment on top of an existing upcoming one (bypasses the attendee_already_booked guard)."
+      ),
+    meetingTypeId: z
+      .string()
+      .uuid()
+      .optional()
+      .describe(
+        "Booking-page meeting. Pass it when that meeting names staff or equipment, and put the meeting's exact name in the summary."
       )
   },
   handler: async (args, auth) => {
@@ -134,7 +147,8 @@ export const calendarBookAppointmentTool = defineMcpTool({
       notes: args.notes,
       timezone: args.timezone,
       serviceId: args.serviceId,
-      allowAdditional: args.allowAdditional
+      allowAdditional: args.allowAdditional,
+      meetingTypeId: args.meetingTypeId
     });
     if (!result.ok) {
       // The duplicate guard's result carries its own precise guidance

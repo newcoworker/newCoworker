@@ -215,3 +215,48 @@ export async function withSelectedBusySources(
   }
   return { busy, complete };
 }
+
+/**
+ * Each selected account's busy, still labeled by its ref, so a staff
+ * member's calendar can block that person without closing the room.
+ * A failed read is incomplete: the caller blocks that resource rather
+ * than offering a time it could not check.
+ */
+export async function readSelectedBusyByRef(
+  businessId: string,
+  booking: BookingLink,
+  windowStart: Date,
+  windowEnd: Date
+): Promise<Array<{ ref: string; busy: Array<{ start: Date; end: Date }>; complete: boolean }>> {
+  let listed: { connections: SelectedBusyConnection[]; stale: boolean };
+  try {
+    listed = await listSelectedBusyConnections(businessId, booking);
+  } catch (err) {
+    logger.warn("selected busy accounts could not be listed", {
+      businessId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    return [];
+  }
+  return Promise.all(
+    listed.connections.map(async (link) => {
+      try {
+        const read = await readSelectedConnectionPrimaryBusy(
+          businessId,
+          link,
+          windowStart,
+          windowEnd
+        );
+        if (!read) return { ref: link.ref, busy: [], complete: false };
+        return { ref: link.ref, busy: read.busy, complete: read.complete && !listed.stale };
+      } catch (err) {
+        logger.warn("selected account busy read failed", {
+          businessId,
+          ref: link.ref,
+          error: err instanceof Error ? err.message : String(err)
+        });
+        return { ref: link.ref, busy: [], complete: false };
+      }
+    })
+  );
+}

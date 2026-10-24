@@ -209,7 +209,8 @@ const findSlotsArgsSchema = z.object({
   durationMinutes: z.number().int().min(5).max(480).default(30),
   timezone: z.string().optional(),
   // Vagaro connections only: explicit service to search.
-  serviceId: z.string().max(120).optional()
+  serviceId: z.string().max(120).optional(),
+  meetingTypeId: z.string().uuid().optional()
 });
 const searchEventsArgsSchema = z.object({
   email: z.string().max(320).optional(),
@@ -248,7 +249,8 @@ const bookAppointmentArgsSchema = z.object({
   serviceId: z.string().max(120).optional(),
   // Explicit escape hatch for the attendee duplicate guard: the customer has
   // confirmed they want an ADDITIONAL appointment on top of an existing one.
-  allowAdditional: z.boolean().optional()
+  allowAdditional: z.boolean().optional(),
+  meetingTypeId: z.string().uuid().optional()
 });
 const rescheduleAppointmentArgsSchema = z.object({
   newStartIso: z.string().datetime({ offset: true }),

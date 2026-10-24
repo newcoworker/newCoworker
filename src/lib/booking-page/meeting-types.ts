@@ -42,6 +42,8 @@ export type BookingMeetingTypeRow = {
   /** Reachable by direct link, never listed on the page's picker. */
   hidden: boolean;
   sort_order: number;
+  /** Which public page lists this meeting. Null stays on the primary page. */
+  page_id?: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -49,7 +51,7 @@ export type BookingMeetingTypeRow = {
 const ALL_COLUMNS =
   "id,business_id,name,slug,description,duration_minutes,intake_questions," +
   "assignment_mode,employee_id,payment_required,payment_amount_cents,payment_currency," +
-  "enabled,hidden,sort_order,created_at,updated_at";
+  "enabled,hidden,sort_order,page_id,created_at,updated_at";
 
 /** Booking stays short: a handful of meetings, not a catalog. */
 export const MAX_MEETING_TYPES = 10;
@@ -125,6 +127,8 @@ export type MeetingTypePatch = {
   enabled?: boolean;
   hidden?: boolean;
   sortOrder?: number;
+  /** Public page this meeting belongs to. Null keeps it on the primary page. */
+  pageId?: string | null;
 };
 
 function validatePatch(patch: MeetingTypePatch): void {
@@ -227,7 +231,8 @@ function patchColumns(patch: MeetingTypePatch): Record<string, unknown> {
     ...(patch.paymentCurrency === undefined ? {} : { payment_currency: patch.paymentCurrency }),
     ...(patch.enabled === undefined ? {} : { enabled: patch.enabled }),
     ...(patch.hidden === undefined ? {} : { hidden: patch.hidden }),
-    ...(patch.sortOrder === undefined ? {} : { sort_order: patch.sortOrder })
+    ...(patch.sortOrder === undefined ? {} : { sort_order: patch.sortOrder }),
+    ...(patch.pageId === undefined ? {} : { page_id: patch.pageId })
   };
 }
 
@@ -306,7 +311,7 @@ export type EnsureDefaultMeetingResult = {
 export async function ensureDefaultMeetingType(
   page: Pick<
     BookingPageRow,
-    "business_id" | "description" | "allowed_durations" | "intake_questions"
+    "id" | "business_id" | "description" | "allowed_durations" | "intake_questions"
   >,
   client?: SupabaseClient
 ): Promise<EnsureDefaultMeetingResult> {
@@ -375,6 +380,7 @@ export async function ensureDefaultMeetingType(
   const { error } = await db
     .from("booking_pages")
     .update({ intake_questions: [] })
+    .eq("id", page.id)
     .eq("business_id", page.business_id);
   if (error) {
     logger.warn("ensureDefaultMeetingType: could not clear the page's questions", {

@@ -92,6 +92,13 @@ vi.mock("@/lib/setmore/link", async () => {
     nativeBookingSuppressed: vi.fn(async () => false)
   };
 });
+vi.mock("@/lib/booking-page/capacity-booking", () => ({
+  shapeBusyForMeeting: vi.fn(async () => null),
+  claimMeetingForBooking: vi.fn(async () => ({ ok: true }))
+}));
+vi.mock("@/lib/calendar-tools/reschedule", () => ({
+  cancelCalendarAppointment: vi.fn()
+}));
 vi.mock("@/lib/setmore/busy", () => ({
   mergeSetmoreBusy: vi.fn(
     async (
@@ -139,6 +146,12 @@ import { bookAcuityAppointment, findAcuitySlots } from "@/lib/calendar-tools/acu
 import { bookCalAppointment, findCalSlots } from "@/lib/calendar-tools/cal";
 import { bookCaldavAppointment, getCaldavBusyBlocks } from "@/lib/calendar-tools/caldav";
 import { withSelectedBusySources } from "@/lib/calendar-tools/busy-source-read";
+import {
+  claimMeetingForBooking,
+  shapeBusyForMeeting
+} from "@/lib/booking-page/capacity-booking";
+import { cancelCalendarAppointment } from "@/lib/calendar-tools/reschedule";
+import { logger } from "@/lib/logger";
 import {
   bookingAttendeeKey,
   claimBookingDedupe,
@@ -4219,5 +4232,195 @@ describe("bookCalendarAppointment write account", () => {
     vi.mocked(loadBookingWritePlan).mockRejectedValueOnce("plan string");
     expect((await bookCalendarAppointment(BIZ, ARGS)).ok).toBe(true);
     expect(vi.mocked(workspaceProxyForBusiness)).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("capacity on find and book", () => {
+  const OPEN = {
+    requirements: [{ resourceId: "bed", quantity: 1 }],
+    resources: [
+      {
+        id: "bed",
+        name: "Bed",
+        kind: "equipment" as const,
+        quantity: 5,
+        active: true,
+        employeeId: null
+      }
+    ],
+    holds: [],
+    staffBlocks: [],
+    members: [],
+    timeOff: []
+  };
+  const CLOSED = {
+    ...OPEN,
+    resources: [{ ...OPEN.resources[0], active: false }]
+  };
+
+  it("keeps only slots the meeting's equipment can still take", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(CALDAV_CONN);
+    vi.mocked(getBusinessTimezone).mockResolvedValue("UTC");
+    vi.mocked(getCaldavBusyBlocks).mockResolvedValue({ ok: true, busy: [] } as never);
+    vi.mocked(shapeBusyForMeeting).mockResolvedValueOnce({
+      busy: [
+        {
+          start: new Date("2026-06-12T10:00:00.000Z"),
+          end: new Date("2026-06-12T10:30:00.000Z")
+        }
+      ],
+      plan: OPEN,
+      needsStaffCalendars: false
+    });
+    const open = await findCalendarSlots(BIZ, {
+      earliest: "2026-06-12T09:00:00.000Z",
+      latest: "2026-06-12T12:00:00.000Z",
+      durationMinutes: 30
+    });
+    expect(open.ok).toBe(true);
+    expect((open.data as { slots: unknown[] }).slots).toHaveLength(2);
+
+    vi.mocked(shapeBusyForMeeting).mockResolvedValueOnce({
+      busy: [],
+      plan: CLOSED,
+      needsStaffCalendars: false
+    });
+    const closed = await findCalendarSlots(BIZ, {
+      earliest: "2026-06-12T09:00:00.000Z",
+      latest: "2026-06-12T12:00:00.000Z",
+      durationMinutes: 30
+    });
+    expect((closed.data as { slots: unknown[] }).slots).toEqual([]);
+  });
+
+  it("applies the same filter on a Google free/busy read", async () => {
+    vi.mocked(getBusiness).mockResolvedValue({
+      business_hours: { fri: { open: "00:00", close: "23:59" } },
+      timezone: "UTC"
+    } as never);
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(GOOGLE_CONN);
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({
+      data: { calendars: { primary: { busy: [] } } }
+    } as never);
+    vi.mocked(shapeBusyForMeeting).mockResolvedValueOnce({
+      busy: [],
+      plan: OPEN,
+      needsStaffCalendars: false
+    });
+    const result = await findCalendarSlots(BIZ, {
+      earliest: "2026-06-12T09:00:00.000Z",
+      latest: "2026-06-12T12:00:00.000Z",
+      durationMinutes: 30,
+      timezone: "UTC",
+      meetingTypeId: "22222222-2222-4222-8222-222222222222"
+    });
+    expect((result.data as { slots: unknown[] }).slots.length).toBeGreaterThan(0);
+    expect(shapeBusyForMeeting).toHaveBeenCalledWith(
+      expect.objectContaining({ meetingTypeId: "22222222-2222-4222-8222-222222222222" })
+    );
+  });
+
+  it("undoes a booking when the resource lock refuses it", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(VAGARO_CONN);
+    vi.mocked(bookVagaroAppointment).mockResolvedValue({
+      ok: true,
+      data: { eventId: "appt-1", provider: "vagaro" }
+    } as never);
+    vi.mocked(claimBookingDedupe).mockResolvedValue({ kind: "claimed", id: "claim-9" } as never);
+    vi.mocked(claimMeetingForBooking).mockResolvedValueOnce({
+      ok: false,
+      message: "Laser is already booked at that time."
+    });
+    const refused = await bookCalendarAppointment(
+      BIZ,
+      {
+        startIso: "2026-06-12T17:00:00.000Z",
+        endIso: "2026-06-12T17:30:00.000Z",
+        summary: "Laser facial",
+        attendeeName: "Joe",
+        attendeeEmail: "joe@acme.com",
+        meetingTypeId: "22222222-2222-4222-8222-222222222222"
+      },
+      "+15551230000"
+    );
+    expect(refused).toEqual({
+      ok: false,
+      detail: "resource_short",
+      message: "Laser is already booked at that time."
+    });
+    expect(cancelCalendarAppointment).toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({
+        attendeeName: "Joe",
+        attendeePhone: "+15551230000",
+        attendeeEmail: "joe@acme.com"
+      }),
+      "+15551230000"
+    );
+
+    vi.mocked(claimMeetingForBooking).mockResolvedValueOnce({
+      ok: false,
+      message: "That time is no longer available."
+    });
+    vi.mocked(cancelCalendarAppointment).mockRejectedValueOnce("no undo");
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => undefined);
+    const undone = await bookCalendarAppointment(BIZ, {
+      startIso: "2026-06-12T18:00:00.000Z",
+      endIso: "2026-06-12T18:30:00.000Z",
+      summary: "Laser facial",
+      attendeeName: "Joe"
+    });
+    expect(undone.detail).toBe("resource_short");
+    expect(warn).toHaveBeenCalledWith(
+      "booking-capacity: could not undo a short booking",
+      expect.objectContaining({ error: "no undo" })
+    );
+
+    vi.mocked(claimMeetingForBooking).mockResolvedValueOnce({
+      ok: false,
+      message: "That time is no longer available."
+    });
+    vi.mocked(cancelCalendarAppointment).mockRejectedValueOnce(new Error("undo down"));
+    const undoneError = await bookCalendarAppointment(BIZ, {
+      startIso: "2026-06-12T19:00:00.000Z",
+      endIso: "2026-06-12T19:30:00.000Z",
+      summary: "Laser facial",
+      attendeeName: "Joe"
+    });
+    expect(undoneError.detail).toBe("resource_short");
+    expect(warn).toHaveBeenCalledWith(
+      "booking-capacity: could not undo a short booking",
+      expect.objectContaining({ error: "undo down" })
+    );
+    warn.mockRestore();
+  });
+});
+
+describe("getWorkspaceBusyBlocks skipSelectedSources", () => {
+  const WINDOW_START = new Date("2026-01-05T00:00:00Z");
+  const WINDOW_END = new Date("2026-01-06T00:00:00Z");
+
+  it("returns the booking calendar alone when selected accounts are read separately", async () => {
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({
+      data: {
+        calendars: {
+          primary: { busy: [{ start: "2026-01-05T15:00:00Z", end: "2026-01-05T16:00:00Z" }] }
+        }
+      }
+    } as never);
+    const google = await getWorkspaceBusyBlocks(BIZ, GOOGLE_CONN, WINDOW_START, WINDOW_END, {
+      skipSelectedSources: true
+    });
+    expect(withSelectedBusySources).not.toHaveBeenCalled();
+    expect(google?.busy).toHaveLength(1);
+
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({
+      data: { value: [{ scheduleItems: [] }] }
+    } as never);
+    const microsoft = await getWorkspaceBusyBlocks(BIZ, MS_CONN, WINDOW_START, WINDOW_END, {
+      skipSelectedSources: true
+    });
+    expect(withSelectedBusySources).not.toHaveBeenCalled();
+    expect(microsoft).toEqual({ busy: [], complete: true });
   });
 });

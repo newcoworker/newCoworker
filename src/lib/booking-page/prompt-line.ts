@@ -25,6 +25,8 @@ import { getBusiness } from "@/lib/db/businesses";
 import { resolveCalendarConnection } from "@/lib/voice-tools/connections";
 import { pickCalendlyEventType } from "@/lib/calendar-tools/calendly";
 import { nativeBookingSuppressed, readSetmoreLinkMode } from "@/lib/setmore/link";
+import { describeCapacity } from "@/lib/booking-page/capacity";
+import { listRequirements, listResources } from "@/lib/booking-page/capacity-store";
 import { logger } from "@/lib/logger";
 
 /**
@@ -42,6 +44,8 @@ import { logger } from "@/lib/logger";
 export type BookingMeeting = {
   name: string;
   durationMinutes: number;
+  /** Staff and equipment this meeting holds, when the owner has set any. */
+  needs?: string | null;
 };
 
 export type PublicBookingLink = {
@@ -104,9 +108,11 @@ export async function publicBookingLink(
   // The meetings name the link, because they are what a visitor actually
   // sees: one meeting IS the page, so the coworker can say "book the
   // discovery call", and several mean the link opens a choice.
+  const needs = await meetingNeeds(businessId);
   const meetings = visibleMeetingTypes(meetingTypes).map((t) => ({
     name: t.name,
-    durationMinutes: t.duration_minutes
+    durationMinutes: t.duration_minutes,
+    ...(needs.get(t.id) ? { needs: needs.get(t.id) } : {})
   }));
   return {
     url: `${site}/book/${page.slug ?? page.token}`,
@@ -221,7 +227,49 @@ export async function outreachSchedulingLink(
  */
 /** "Discovery Call (60 minutes)", how a meeting is named to the model. */
 function describeMeeting(meeting: BookingMeeting): string {
-  return `${meeting.name} (${meeting.durationMinutes} minutes)`;
+  const base = `${meeting.name} (${meeting.durationMinutes} minutes)`;
+  return meeting.needs ? `${base}, needs ${meeting.needs}` : base;
+}
+
+/**
+ * What each meeting holds, keyed by meeting id. A read failure leaves the
+ * line as it was: the coworker can still book, one at a time.
+ */
+async function meetingNeeds(businessId: string): Promise<Map<string, string>> {
+  try {
+    const [resources, requirements] = await Promise.all([
+      listResources(businessId),
+      listRequirements(businessId)
+    ]);
+    const byMeeting = new Map<string, typeof requirements>();
+    for (const need of requirements) {
+      const list = byMeeting.get(need.meeting_type_id) ?? [];
+      list.push(need);
+      byMeeting.set(need.meeting_type_id, list);
+    }
+    const described = new Map<string, string>();
+    for (const [meetingId, needs] of byMeeting) {
+      const line = describeCapacity({
+        requirements: needs.map((n) => ({ resourceId: n.resource_id, quantity: n.quantity })),
+        resources: resources.map((r) => ({
+          id: r.id,
+          name: r.name,
+          kind: r.kind,
+          quantity: r.quantity,
+          active: r.active,
+          employeeId: r.employee_id
+        }))
+      });
+      if (line) described.set(meetingId, line);
+    }
+    return described;
+  } catch (err) {
+    logger.warn("booking-link: capacity line skipped", {
+      businessId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    return new Map();
+  }
 }
 
 export function formatBookingLinkPromptLine(link: SchedulingLink): string {
@@ -254,8 +302,14 @@ export function formatBookingLinkPromptLine(link: SchedulingLink): string {
       `appointment duration, and quote that same length to the person: never guess a ` +
       `different number and never describe it as shorter than it is.`
     : "";
+  const capacityRule = link.meetings.some((m) => m.needs)
+    ? ` Meetings that list what they need can happen at the same time when they use ` +
+      `different staff or equipment, and the same meeting can be booked more than once ` +
+      `until that quantity runs out. Pass the meeting's exact name as purpose when you ` +
+      `look up times, and include that exact name in the appointment summary when you book.`
+    : "";
   return (
-    `SCHEDULING LINK. ${surface}${durationRule} When you write to someone so THEY choose the time, for ` +
+    `SCHEDULING LINK. ${surface}${durationRule}${capacityRule} When you write to someone so THEY choose the time, for ` +
     `example emailing an assistant who books on someone's behalf, send that exact link by ` +
     `default: it always shows live availability, while a list of times goes stale. Do NOT ` +
     `ask the owner whether to send the link or list times; the link IS the default, and ` +
