@@ -206,9 +206,60 @@ export function parseActions(raw) {
     // let hydration lag skip real buttons. An unknown-field request from an
     // older worker simply never sets it, and this service ignores it on any
     // other kind, so version skew degrades to today's fail-on-absent.
-    out.push({ kind, target, value, optional: a?.optional === true && kind === "select_option" });
+    const alternateTargets = [];
+    if (Array.isArray(a?.alternateTargets)) {
+      for (const item of a.alternateTargets) {
+        const text = String(item ?? "").trim();
+        if (!text || text === target || alternateTargets.includes(text)) continue;
+        alternateTargets.push(text);
+        if (alternateTargets.length >= 4) break;
+      }
+    }
+    const parsed = { kind, target, value, optional: a?.optional === true && kind === "select_option" };
+    if (alternateTargets.length > 0) parsed.alternateTargets = alternateTargets;
+    out.push(parsed);
   }
   return out;
+}
+
+/** A CSS selector, as opposed to visible text. */
+export function isCssSelectorTarget(target) {
+  const text = String(target ?? "").trim();
+  if (!text) return false;
+  return text.startsWith("[") || text.startsWith(".") || text.startsWith("#") || /^[A-Za-z][\w-]*\[/.test(text);
+}
+
+/**
+ * The primary target, then up to four alternates. Used by click_text when
+ * the label on a portal button moves but a data-test handle stays put.
+ */
+export function clickAttemptTargets(action) {
+  const primary = String(action?.target ?? "").trim();
+  const raw = Array.isArray(action?.alternateTargets) ? action.alternateTargets : [];
+  const alternates = [];
+  for (const item of raw) {
+    const text = String(item ?? "").trim();
+    if (!text || text === primary || alternates.includes(text)) continue;
+    alternates.push(text);
+    if (alternates.length >= 4) break;
+  }
+  return primary ? [primary, ...alternates] : alternates;
+}
+
+async function locatorForClickTarget(page, target, appearTimeoutMs) {
+  if (isCssSelectorTarget(target)) {
+    try {
+      const loc = page.locator(target).first();
+      if ((await loc.count()) > 0) return loc;
+    } catch {
+      return null;
+    }
+    return null;
+  }
+  return resolveClickTarget(page, target, {
+    allowExactTextAnywhere: true,
+    appearTimeoutMs
+  });
 }
 
 /**
@@ -1164,13 +1215,20 @@ export async function runAction(page, a, opts = {}) {
     // Prefer a real button/link (or exact-text element); substring matches
     // resolve ONLY to interactive controls so body copy that merely
     // contains the word (e.g. "…then accept or reject.") can never be
-    // "clicked" into a phantom success.
-    const loc = await resolveClickTarget(page, a.target, {
-      allowExactTextAnywhere: true,
-      ...(typeof opts.appearTimeoutMs === "number"
-        ? { appearTimeoutMs: opts.appearTimeoutMs }
-        : {})
-    });
+    // "clicked" into a phantom success. Alternates run only after the
+    // primary appear wait, and a CSS alternate does not wait again.
+    const targets = clickAttemptTargets(a);
+    let loc = null;
+    for (let i = 0; i < targets.length; i++) {
+      const appear =
+        i === 0
+          ? typeof opts.appearTimeoutMs === "number"
+            ? opts.appearTimeoutMs
+            : CLICK_TEXT_APPEAR_MS
+          : 0;
+      loc = await locatorForClickTarget(page, targets[i], appear);
+      if (loc) break;
+    }
     if (!loc) throw new Error("no matching control on the page");
     await loc.click({ timeout: ACTION_TIMEOUT_MS });
   } else if (a.kind === "click_text_while_present") {

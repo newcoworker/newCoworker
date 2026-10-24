@@ -307,6 +307,10 @@ export const FLOW_COMPILE_SYSTEM_PROMPT = [
   '"noMatchVars":{"u1_status":"missing"} to write those values (into',
   "still-empty vars only) when NO email matches, so a later step gated on the",
   "status can tell \"looked and found nothing\" from \"never looked\".",
+  "An email_extract may also carry \"continueOnFailure\":true so a mailbox",
+  "or extraction failure records a skip and the run continues. Use it when",
+  "that read sits before an offer, so a down mailbox does not dead-letter",
+  "the lead. Leave it off for a read the flow cannot finish without.",
   "Saved-person references (toRef/",
   "fromRef/agentRef/notifyRef) are picked in the editor and can NOT be authored",
   "here. Use the literal phone/name fields instead."

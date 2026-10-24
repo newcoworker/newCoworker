@@ -5,6 +5,8 @@ import {
   runAction,
   condenseError,
   parseActions,
+  isCssSelectorTarget,
+  clickAttemptTargets,
   dismissBlockingOverlays,
   CLOSE_NAME_RE,
   AGREE_NAME_RE,
@@ -205,6 +207,146 @@ describe("click_text", () => {
 
     await runAction(page, { kind: "click_text", target: "Accept", value: "" });
     expect(run.clicks).toBe(1);
+  });
+
+  it("clicks a CSS alternate when the visible label is gone", async () => {
+    const { page, run } = makeStubPage({ count: 0 });
+    const clicks = { n: 0 };
+    (page as { locator: (sel: string) => unknown }).locator = (sel: string) => {
+      if (sel.includes("submit-claim-referral")) {
+        return {
+          first: () => ({
+            count: async () => 1,
+            click: async () => {
+              clicks.n += 1;
+            }
+          })
+        };
+      }
+      return {
+        first: () => ({
+          count: async () => 0,
+          click: async () => {
+            throw new Error("wrong control");
+          }
+        })
+      };
+    };
+
+    await runAction(
+      page,
+      {
+        kind: "click_text",
+        target: "Call me to claim referral",
+        value: "",
+        alternateTargets: ['[data-test="submit-claim-referral"]', "Claim referral"]
+      },
+      { appearTimeoutMs: 0 }
+    );
+    expect(clicks.n).toBe(1);
+    expect(run.clicks).toBe(0);
+  });
+
+  it("still fails when every alternate is missing", async () => {
+    const { page } = makeStubPage({ count: 0 });
+    const original = (page as { locator: (sel: string) => unknown }).locator.bind(page);
+    (page as { locator: (sel: string) => unknown }).locator = (sel: string) => {
+      const text = String(sel);
+      if (text.startsWith("[") || text.startsWith("#") || text.startsWith(".")) {
+        throw new Error("bad selector");
+      }
+      return original(text);
+    };
+    await expect(
+      runAction(
+        page,
+        {
+          kind: "click_text",
+          target: "Call me to claim referral",
+          value: "",
+          alternateTargets: ["[data-test=missing]", "#gone"]
+        },
+        { appearTimeoutMs: 0 }
+      )
+    ).rejects.toThrow("no matching control on the page");
+  });
+
+  it("ignores a selector alternate that is not on the page", async () => {
+    const { page } = makeStubPage({ count: 0 });
+    (page as { locator: () => unknown }).locator = () => ({
+      first: () => ({ count: async () => 0 })
+    });
+    await expect(
+      runAction(
+        page,
+        {
+          kind: "click_text",
+          target: "Call me to claim referral",
+          value: "",
+          alternateTargets: ["[data-test=missing]"]
+        },
+        { appearTimeoutMs: 0 }
+      )
+    ).rejects.toThrow("no matching control on the page");
+  });
+});
+
+describe("claim button alternates", () => {
+  it("tells a selector from visible text", () => {
+    expect(isCssSelectorTarget("")).toBe(false);
+    expect(isCssSelectorTarget("[data-test=submit-claim-referral]")).toBe(true);
+    expect(isCssSelectorTarget(".claim")).toBe(true);
+    expect(isCssSelectorTarget("#claim")).toBe(true);
+    expect(isCssSelectorTarget("button[data-test=submit-claim-referral]")).toBe(true);
+    expect(isCssSelectorTarget("Call me to claim referral")).toBe(false);
+  });
+
+  it("keeps the primary first and drops blanks and duplicates", () => {
+    expect(
+      clickAttemptTargets({
+        target: "Call me to claim referral",
+        alternateTargets: [
+          "  ",
+          "Call me to claim referral",
+          "Claim referral",
+          "Claim referral",
+          "[data-test=a]",
+          "[data-test=b]",
+          "[data-test=c]",
+          "[data-test=d]"
+        ]
+      })
+    ).toEqual([
+      "Call me to claim referral",
+      "Claim referral",
+      "[data-test=a]",
+      "[data-test=b]",
+      "[data-test=c]"
+    ]);
+    expect(clickAttemptTargets({ target: "  ", alternateTargets: ["Claim referral"] })).toEqual([
+      "Claim referral"
+    ]);
+    expect(clickAttemptTargets({})).toEqual([]);
+  });
+
+  it("parseActions keeps alternates and ignores them when absent", () => {
+    expect(
+      parseActions([
+        {
+          kind: "click_text",
+          target: "Call me to claim referral",
+          alternateTargets: ["", "Call me to claim referral", "[data-test=submit]", "[data-test=submit]"]
+        }
+      ])
+    ).toEqual([
+      {
+        kind: "click_text",
+        target: "Call me to claim referral",
+        value: "",
+        optional: false,
+        alternateTargets: ["[data-test=submit]"]
+      }
+    ]);
   });
 });
 

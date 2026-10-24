@@ -182,6 +182,26 @@ describe("claimByHandMessage", () => {
     expect(claimByHandMessage(null, { url: " https://hmlt.co/direct " })).toBe(
       "Claim this lead by hand: this lead.\nPortal: https://hmlt.co/direct"
     );
+    expect(
+      claimByHandMessage(
+        {
+          lead_first_name: "Sharon",
+          lead_type: "seller",
+          city: "Mesa",
+          price: "$640K",
+          lead_phone: "+16025550122",
+          lead_address: "123 Main St, Mesa, AZ 85205"
+        },
+        { url: "https://hmlt.co/sharon" },
+        `click failed ${"x".repeat(200)}`
+      )
+    ).toBe(
+      "A referral run failed: Sharon, seller in Mesa (~$640K). +16025550122. click failed " +
+        `${"x".repeat(107)}\nAddress: 123 Main St, Mesa, AZ 85205\nPortal: https://hmlt.co/sharon`
+    );
+    expect(claimByHandMessage({ lead_name: "Sharon" }, null, "   ")).toBe(
+      "Claim this lead by hand: Sharon."
+    );
   });
 });
 

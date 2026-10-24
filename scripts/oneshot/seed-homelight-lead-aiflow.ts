@@ -83,6 +83,7 @@
  *
  * Exit codes: 0 seeded/no-op/dry-run · 1 Supabase error · 2 bad env/arg or invalid definition.
  */
+import { pathToFileURL } from "node:url";
 import { createClient } from "@supabase/supabase-js";
 import {
   parseAiFlowDefinition,
@@ -145,7 +146,7 @@ const DEFAULT_LEAD_SMS =
   "bidding wars that push offers thousands over list. Call me for your FREE listing " +
   "appraisal: 555-555-0135. When's a good time to talk?";
 
-function buildDefinition(opts: {
+export function buildDefinition(opts: {
   integrationLabel: string;
   matchText: string;
   claimButtonText: string;
@@ -219,6 +220,40 @@ function buildDefinition(opts: {
           }
         ]
       },
+      // 2b. The HomeLight notification email is the primary source for the
+      //     seller phone, email, and street. The portal withholds the phone
+      //     and often publishes only a city and ZIP. This read runs before
+      //     the portal and before the team offer.
+      ...(opts.emailConnectionId
+        ? [
+            {
+              id: "email_now",
+              type: "email_extract",
+              connectionId: opts.emailConnectionId,
+              fromContains: opts.emailFromContains,
+              matchTemplates: ["{{vars.lead_first_name}}"],
+              lookbackMinutes: opts.emailLookbackMinutes,
+              fillOnlyEmpty: false,
+              continueOnFailure: true,
+              fields: [
+                {
+                  name: "lead_phone",
+                  description:
+                    "The client's own phone, labeled Phone in this HomeLight email. none if it is not there."
+                },
+                {
+                  name: "lead_email",
+                  description: "The client's email, labeled Email in this HomeLight email, or none"
+                },
+                {
+                  name: "lead_address",
+                  description:
+                    "The full street address from this HomeLight email, including street, city, state, and ZIP. If the email shows only a city and ZIP, answer none."
+                }
+              ]
+            }
+          ]
+        : []),
       // 3. Open the lead link, screenshot it, and capture the claim button's href.
       //    Links-only browse_extract (no AI field extraction), just the screenshot
       //    and the direct claim URL. This pre-claim referral-page screenshot lands
@@ -247,6 +282,9 @@ function buildDefinition(opts: {
         offerTemplate:
           "New HomeLight referral: {{vars.lead_first_name}}, {{vars.lead_type}} in " +
           "{{vars.city}} (~{{vars.price}}).\n" +
+          "Phone: {{vars.lead_phone}}\n" +
+          "Email: {{vars.lead_email}}\n" +
+          "Address: {{vars.lead_address}}\n" +
           "Tap to claim: {{vars.leadUrl}}\n" +
           "Direct claim button: {{vars.claim_link}}\n" +
           "Reply 1 to claim or 2 to pass by {{offer.deadline}}.\n" +
@@ -455,7 +493,14 @@ function buildDefinition(opts: {
         when: { var: "claimed_agent", equals: "none" }
       }
     ],
-    options: { suppressDefaultReply: true }
+    options: {
+      suppressDefaultReply: true,
+      dedupeLeadRuns: true,
+      dedupeLeadRunsByFields: ["lead_first_name", "price", "city"],
+      dedupeLeadRunsWindowMinutes: 720,
+      idempotentLeadMessages: true,
+      alertOnRunFailure: true
+    }
   };
 }
 
@@ -562,7 +607,9 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

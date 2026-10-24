@@ -4125,6 +4125,16 @@ function StepFields({
           />
           Only fill in details that earlier steps left empty (recommended)
         </label>
+        <label className="flex items-center gap-2 text-xs text-parchment/70">
+          <input
+            type="checkbox"
+            checked={step.continueOnFailure === true}
+            onChange={(ev) =>
+              patchStep(index, { continueOnFailure: ev.target.checked ? true : undefined })
+            }
+          />
+          Keep going if the mailbox read fails, so a later offer still goes out
+        </label>
         <NoMatchVarsField
           key={step.id}
           value={step.noMatchVars}
