@@ -26,6 +26,11 @@ export interface RenderAction {
   kind: string;
   target: string;
   value: string;
+  /**
+   * Extra click_text targets tried after the primary label. A value that
+   * starts with `[`, `.`, `#`, or `tag[` is a CSS selector.
+   */
+  alternateTargets?: string[];
 }
 
 export const NAV_TIMEOUT_MS: number;
@@ -60,6 +65,12 @@ export const CLOSE_ATTR_RE: RegExp;
 export const CLOSE_ICON_RE: RegExp;
 
 export function condenseError(msg: unknown): string;
+/** True when a click target is a CSS selector rather than visible text. */
+export function isCssSelectorTarget(target: unknown): boolean;
+/** Primary click target, then up to four alternates, blanks and duplicates dropped. */
+export function clickAttemptTargets(
+  action: { target?: unknown; alternateTargets?: unknown } | null | undefined
+): string[];
 export function parseActions(raw: unknown): RenderAction[] | null;
 export function resolveClickTarget(
   page: RenderPage,

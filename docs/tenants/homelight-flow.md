@@ -325,6 +325,42 @@ a key to accept it. Everything downstream follows from that:
   recorded "spoke with them". The only proof a person is deciding is an actual
   `call_screening.detected` event; `classifyGreetingEvent`
   (`_shared/voice_amd.ts`) now owns that rule and is where to change it.
+- **The notification email is the contact source. The portal is secondary.**
+  Sixteen runs from Sep 24 through Oct 22 2026 never confirmed the portal
+  claim (`claim_state` stayed NOT CONFIRMED). `contact_release` stayed
+  withheld, so the phone and email only existed in HomeLight's notification
+  email, and `lead_address` was only a city and ZIP while that email had the
+  street. Sharon B. (Oct 14), Rhonda G. (Oct 13), and Dan M. (Oct 22) reached
+  the owner only; the team never got the offer, and the seller still got the
+  intro. Anthony R. (Oct 22) had a phone in the email and the team text still
+  said there was no phone after four checks. Run `51ffe613` (Oct 21) died on
+  `click_text "Call me to claim referral"` with no matching control, and
+  nobody was told. Gail D. (Sep 24) arrived as four different `hmlt.co` links
+  and produced duplicate intros. Dan R. (Oct 7) got the team "revealed" text
+  twice. Team notices landed 7 to 100 minutes late because the mailbox read
+  sat after the offer. `homelight-email-primary.ts` +
+  `homelight-email-primary-definition.ts` (Oct 24 2026) read the email right
+  after the alert (`email_now`), read it again just after the contact card
+  and before the team offer, and still offer the team the phone, email,
+  address, and claim link when the claim is not confirmed. A mailbox
+  failure on those two reads is recorded and the run continues, so the
+  offer still goes out. The claim click
+  also tries `[data-test="submit-claim-referral"]` and "Claim referral", and
+  continues when the button is missing. The same first name, price, and city
+  within 12 hours collapse to one run. Team and lead texts send once per
+  referral. Any failed run pages the owner with the lead info captured so
+  far. A later "contact just arrived" team text is skipped when that offer
+  already included a real phone (the offer and the reveal are different
+  slots, so the phone stamp is what collapses them). A phone that shows up
+  only on a later read still sends. The known false claims ("no phone after
+  four checks", and the same claim about the notification email or the
+  portal) are rewritten in the template once any source extracted a phone.
+  A bare "no phone", "no phone number", or a note that arrived inside a
+  variable is left alone. Merge does not apply it. Dry-run:
+  `npx tsx scripts/oneshot/homelight-email-primary.ts`. Apply after merge
+  with `--apply`. The CSS fallback is ignored until
+  `tsx debug/redeploy-aiflow-render.ts --business-id 621a5b0d-c2ad-449f-9d74-9d50e7b27fa3`.
+  An older renderer still clicks the visible label. Do not requeue `51ffe613`.
 - **This flow is live on a real account earning real commissions.** Changes go
   out as ledger-recorded one-shots (`homelight-*` in `scripts/oneshot/`),
   dry-run first, and Amy is told what changed.
@@ -489,7 +525,12 @@ voice_brief notes now label each fact, "Name/Phone/Email:", so a miss reads
 "Phone: none". The QT subject itself is deliberately untouched: its tokens
 are Amy's filing convention and likely feed inbox rules. Template-only, so
 parked runs are safe; pinned by
-`tests/oneshot-fallback-copy-patches.test.ts`).
+`tests/oneshot-fallback-copy-patches.test.ts`),
+`homelight-email-primary.ts` +
+`homelight-email-primary-definition.ts` (Oct 24 2026: the notification
+email is the phone, email, and street; the portal is the backup. See
+Sharp edges. Dry-run by default. `--apply` after merge. Pinned by
+`tests/oneshot-homelight-email-primary.test.ts`).
 
 All are idempotent and dry-run by default. Read the one you are about to
 re-run: several supersede each other.

@@ -360,6 +360,9 @@ function StepBody({ step, coworkerEmail }: { step: FlowStep; coworkerEmail?: str
                 : "Overwrites details from earlier steps"
             }
           />
+          {step.continueOnFailure === true && (
+            <Row label="If the mailbox fails" value="The run continues" />
+          )}
           <div className="text-xs font-medium text-parchment/50">Fields read from the email</div>
           <div className="flex flex-wrap gap-1.5">
             {step.fields.map((f, i) => (

@@ -756,7 +756,14 @@ const browseActionItemSchema = z
     // to select_option: a select is either in the DOM or it is not, while
     // "optional click_text" would let hydration lag silently skip real
     // buttons (the exact class of bug CLICK_TEXT_APPEAR_MS exists to stop).
-    optional: z.boolean().optional()
+    optional: z.boolean().optional(),
+    // Tried, in order, when `target` is not on the page. A CSS selector
+    // (it starts with `[`, `.`, or `#`) is clicked directly. Anything else
+    // is another visible-text target. HomeLight's claim button is the case:
+    // the visible label moves, and the stable control is
+    // [data-test="submit-claim-referral"]. The primary target still waits
+    // out the appear window first, so a late button is not skipped.
+    alternateTargets: z.array(z.string().min(1).max(300)).max(4).optional()
   })
   .refine(
     (a) => !VALUE_REQUIRING_KINDS.has(a.kind) || (a.valueTemplate ?? "").length > 0,
@@ -975,6 +982,11 @@ const nonBranchStepMembers = [
     lookbackMinutes: z.number().int().min(1).max(1440).optional(),
     fields: z.array(extractFieldSchema).min(1).max(MAX_EXTRACT_FIELDS),
     fillOnlyEmpty: z.boolean().optional(),
+    // A mailbox or extraction failure records a skip and the run continues.
+    // The HomeLight reads that sit before the team offer set this, so a down
+    // mailbox does not dead-letter the lead. A clean no-match already
+    // continues either way.
+    continueOnFailure: z.boolean().optional(),
     // What to write when NO mailbox message matches at all. Without this the
     // step writes NOTHING on a no-match ({found:false}), which is invisible to
     // downstream gates: a retry rung gated on `status equals "missing"` never
@@ -2360,6 +2372,31 @@ export const aiFlowDefinitionSchema = z.object({
        * referral link is the same referral. Needs dedupeLeadRuns to be on.
        */
       dedupeLeadRunsByVar: varName.optional(),
+      /**
+       * Dedupe on several extracted vars together, inside a window. HomeLight
+       * sends the same referral as several hmlt.co links (Gail D., Sep 24
+       * 2026, four links). The link var cannot see that they are one lead.
+       * First name + price + city can. A match cancels the later run before
+       * its first text. Needs the vars to be filled before that text, which
+       * the alert extract does. Failed and canceled runs do not count.
+       */
+      dedupeLeadRunsByFields: z.array(varName).min(1).max(4).optional(),
+      /** How far back a dedupeLeadRunsByFields match looks. Default 12 hours. */
+      dedupeLeadRunsWindowMinutes: z.number().int().min(1).max(10080).optional(),
+      /**
+       * When true, a team offer, a lead intro, and any other outward text
+       * whose body already went out for this referral (this run or an
+       * earlier one inside the dedupe window) is skipped. A resume of the
+       * step that sent it is not a second send.
+       */
+      idempotentLeadMessages: z.boolean().optional(),
+      /**
+       * When true, a dead-lettered run pages the owner with the lead details
+       * captured so far, even when the trigger is an SMS alert (the generic
+       * failure page only covers email and webhook, and it is opt-in).
+       * HomeLight run 51ffe613 failed on the claim click and nobody was told.
+       */
+      alertOnRunFailure: z.boolean().optional(),
       // Owner opt-in for the texting coworker's start_aiflow_for_contact
       // tool: when true, the SMS model may enroll the CURRENT texter into
       // this flow. Default off, the customer-facing surface stays barred

@@ -499,6 +499,25 @@ describe("renderTemplate", () => {
       "[][][]"
     );
   });
+  it("does not say there is no phone once a phone was extracted", () => {
+    expect(
+      renderTemplate("Dave, no phone after four checks.", {
+        vars: { lead_phone: "+16025550100" }
+      })
+    ).toBe("Dave, phone +16025550100.");
+    expect(renderTemplate("no phone yet", { vars: { lead_phone: "none" } })).toBe("no phone yet");
+    expect(renderTemplate("phone is on the card", { vars: { lead_phone: "+16025550100" } })).toBe(
+      "phone is on the card"
+    );
+    // The rewrite runs on the template, before placeholders expand. A seller
+    // note that says "no phone", and a bare "no phone number", stay as written.
+    expect(
+      renderTemplate(
+        "Note: {{vars.note}}. No phone number on file. Card: no phone in the notification email or the portal.",
+        { vars: { note: "prefers email, no phone", lead_phone: "+16025550100" } }
+      )
+    ).toBe("Note: prefers email, no phone. No phone number on file. Card: phone +16025550100.");
+  });
   it("collapseEmpty drops the space before an emptied placeholder (no 'Hi !')", () => {
     // bug-hunt round 4: "Hi {{vars.lead_name}}!" with no name used to text
     // the customer a broken "Hi !". collapseEmpty takes the leading space

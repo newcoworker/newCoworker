@@ -3,6 +3,7 @@ import {
   MATH_NOT_A_NUMBER,
   SHARE_URL_TOKEN,
   computeMath,
+  emailExtractTransportOutcome,
   planStep,
   type StepScope
 } from "../supabase/functions/_shared/ai_flows/steps";
@@ -1122,6 +1123,27 @@ describe("planStep: email_extract", () => {
     expect(r.ok && r.action.kind === "email_extract" && r.action.lookbackMinutes).toBe(60);
     expect(r.ok && r.action.kind === "email_extract" && r.action.fillOnlyEmpty).toBe(false);
     expect(r.ok && r.action.kind === "email_extract" && r.action.fromContains).toBe("");
+    expect(r.ok && r.action.kind === "email_extract" && r.action.continueOnFailure).toBeUndefined();
+  });
+  it("carries continueOnFailure only when the step opts in", () => {
+    const r = planStep({ ...base, continueOnFailure: true }, { vars: {} });
+    expect(r.ok && r.action.kind === "email_extract" && r.action.continueOnFailure).toBe(true);
+    const off = planStep({ ...base, continueOnFailure: false }, { vars: {} });
+    expect(off.ok && off.action.kind === "email_extract" && off.action.continueOnFailure).toBeUndefined();
+  });
+});
+
+describe("emailExtractTransportOutcome", () => {
+  it("fails the step unless the read is allowed to continue", () => {
+    expect(emailExtractTransportOutcome(false, "mailbox down")).toEqual({
+      kind: "fail",
+      error: "mailbox down"
+    });
+    expect(emailExtractTransportOutcome(true, "mailbox down")).toEqual({
+      kind: "ok",
+      skipped: true,
+      result: { skipped: "mailbox_unavailable", error: "mailbox down" }
+    });
   });
 });
 
@@ -2175,6 +2197,40 @@ describe("planStep: browse_action", () => {
       { kind: "fill_placeholder", target: "Add an update", valueTemplate: "AI: {{vars.actions_taken}}" }
     ]
   };
+  it("keeps alternate click targets, and drops blanks", () => {
+    const r = planStep(
+      {
+        ...base,
+        actions: [
+          {
+            kind: "click_text",
+            target: "Call me to claim referral",
+            alternateTargets: [
+              '[data-test="submit-claim-referral"]',
+              "  ",
+              "{{vars.claim_label}}",
+              "{{vars.missing_label}}"
+            ]
+          }
+        ]
+      },
+      {
+        vars: {
+          lead_url: "https://hmlt.co/x",
+          claim_label: "Claim referral",
+          missing_label: ""
+        }
+      }
+    );
+    expect(r.ok && r.action.kind === "browse_action" && r.action.actions).toEqual([
+      {
+        kind: "click_text",
+        target: "Call me to claim referral",
+        value: "",
+        alternateTargets: ['[data-test="submit-claim-referral"]', "Claim referral"]
+      }
+    ]);
+  });
   it("renders fill values and defaults click values to empty strings", () => {
     const r = planStep(base, { vars: { lead_url: "https://rfrl.to/x", actions_taken: "texted lead" } });
     expect(r).toEqual({

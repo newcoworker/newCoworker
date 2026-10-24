@@ -1683,6 +1683,18 @@ inside the still-ours arm stay as they are. Do not start run
 after the attachScreenshot send path is deployed:
 `npx tsx scripts/oneshot/homelight-claim-reveal-ladder.ts --apply`.
 Pinned by `tests/oneshot-homelight-claim-reveal-ladder.test.ts`),
+`homelight-email-primary.ts` +
+`homelight-email-primary-definition.ts` (Oct 24 2026: the HomeLight
+notification email is the phone, email, and street. The portal is the
+backup. The team still gets the lead and the claim link when the portal
+claim is not confirmed. Same first name, price, and city within 12 hours
+is one run, and team and lead texts send once per referral. A failed run
+pages the owner with the lead info captured so far. Dry-run:
+`npx tsx scripts/oneshot/homelight-email-primary.ts`. Apply after merge
+with `--apply`. The claim button's CSS fallback needs
+`tsx debug/redeploy-aiflow-render.ts --business-id 621a5b0d-c2ad-449f-9d74-9d50e7b27fa3`
+or an older renderer keeps clicking the visible label. Do not requeue
+run `51ffe613`. Pinned by `tests/oneshot-homelight-email-primary.test.ts`),
 `amy-homelight-integration-label.ts` (Aug 17 2026: repoints all ten HomeLight
 browse steps from the `Home Light` credential label to `HomeLight` after the
 row was renamed, see below) over the pure builder
