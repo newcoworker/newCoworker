@@ -4,6 +4,7 @@ import {
   HOMELIGHT_CLAIM_CONFIRMED,
   HOMELIGHT_CLAIM_FROM_E164,
   claimClickAnchor,
+  claimClickStamp,
   inboundClaimCallCounts,
   isHomeLightClaimClick,
   pageAlreadyClaimedByOwner,
@@ -193,6 +194,39 @@ describe("HomeLight claim confirmation", () => {
     );
     expect(claimClickAnchor({ renderSentAt: "not-a-date" })).toBe("");
     expect(claimClickAnchor({})).toBe("");
+  });
+
+  it("does not stamp a prefix click when the claim control misses", () => {
+    expect(
+      claimClickStamp({
+        actionsCompleted: 1,
+        actionsPlanned: 2,
+        actionStartedAt: "2026-10-24T16:05:00.000Z",
+        renderSentAt: "2026-10-24T16:00:00.000Z"
+      })
+    ).toBe("");
+    expect(
+      claimClickStamp({
+        actionsCompleted: 0,
+        actionsPlanned: 0,
+        actionStartedAt: "2026-10-24T16:05:00.000Z"
+      })
+    ).toBe("");
+    expect(
+      claimClickStamp({
+        actionsCompleted: 2,
+        actionsPlanned: 2,
+        actionStartedAt: "2026-10-24T16:05:00.000Z",
+        renderSentAt: "2026-10-24T16:00:00.000Z"
+      })
+    ).toBe("2026-10-24T16:05:00.000Z");
+    expect(
+      claimClickStamp({
+        actionsCompleted: 1,
+        actionsPlanned: 1,
+        renderSentAt: "2026-10-24T16:00:00.000Z"
+      })
+    ).toBe("2026-10-24T16:00:00.000Z");
   });
 
   it("recognizes only a HomeLight claim click", () => {

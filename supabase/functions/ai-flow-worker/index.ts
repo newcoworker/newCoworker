@@ -198,7 +198,7 @@ import {
   teamPhoneSkipReason
 } from "../_shared/ai_flows/referral_identity.ts";
 import {
-  claimClickAnchor,
+  claimClickStamp,
   confirmClaimState,
   HOMELIGHT_CLAIM_CONFIRMED,
   HOMELIGHT_CLAIM_FROM_E164,
@@ -5541,15 +5541,9 @@ async function browseActionStepAttempt(
         };
       }
       if (kind === "action") {
-        // The click may already have landed. Stamp that instant so the claim
-        // call HomeLight places during this request still counts. No send-time
-        // fallback: a failure with no click time means the click never landed,
-        // and the send time still includes login.
-        if (claimClick && !homeLightClaimClickedAt(scope)) {
-          const failed = parseActionResponse(parsedBody, safe);
-          const anchor = claimClickAnchor({ actionStartedAt: failed?.actionStartedAt });
-          if (anchor) scope.vars.homelight_claim_clicked_at = anchor;
-        }
+        // Do not stamp here. A prefix click can land while the claim control
+        // misses, and that earlier time would let another lead's ring count.
+        // The stamp is written only after every planned action completes.
         // On an action failure the render service returns BOTH a "before" shot
         // (the page as it loaded, going into the step) and a "failure" shot (the
         // stuck page). Persist both onto the failed step so the owner can see the
@@ -5866,7 +5860,9 @@ async function browseActionStepAttempt(
   // drop it. An older container omits the field, so a completed click falls
   // back to when we sent the render. That fallback still includes login.
   if (claimClick && !homeLightClaimClickedAt(scope)) {
-    const anchor = claimClickAnchor({
+    const anchor = claimClickStamp({
+      actionsCompleted: parsed.actionsCompleted,
+      actionsPlanned: action.actions.length,
       actionStartedAt: parsed.actionStartedAt,
       renderSentAt: claimRenderSentAt
     });

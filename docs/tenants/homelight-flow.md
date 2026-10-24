@@ -349,8 +349,10 @@ a key to accept it. Everything downstream follows from that:
   `claim_again`), not to Clever's Accept. The click time is when the
   renderer dispatched the last click in that step (`actionStartedAt`), not
   when the HTTP response returned: the claim call lands in between. An
-  older container omits that field. A completed claim click then uses the
-  time the render was sent, which still includes login. Redeploy
+  older container omits that field. A step that stops early is not stamped,
+  so a wizard click that lands while the claim control misses does not
+  count. A completed claim click then uses the time the render was sent,
+  which still includes login. Redeploy
   `aiflow-render` so the anchor is the real click. After that call the
   flow re-reads Contact Details instead of clicking Claim again.
   `homelight-portal-contact.ts` patches existing flows. Dry-run, then

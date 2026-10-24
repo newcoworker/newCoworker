@@ -141,6 +141,22 @@ export function claimClickAnchor(args: {
 }
 
 /**
+ * Stamp only when every planned action finished. The last click is then the
+ * claim control. A prefix click that lands while the claim control misses is
+ * not this run's claim, and an unlinked ring after that prefix must not
+ * confirm the lead or skip a later Claim click.
+ */
+export function claimClickStamp(args: {
+  actionsCompleted: number;
+  actionsPlanned: number;
+  actionStartedAt?: string | null;
+  renderSentAt?: string | null;
+}): string {
+  if (!(args.actionsCompleted >= args.actionsPlanned) || args.actionsPlanned < 1) return "";
+  return claimClickAnchor(args);
+}
+
+/**
  * After this run's HomeLight claim call has reached us, do not click Claim
  * or Call me again. Clever's Accept step is not this click. The next browse
  * re-reads the page.
