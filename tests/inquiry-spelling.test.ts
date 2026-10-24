@@ -53,6 +53,7 @@ function guardedFiles(): string[] {
     // The shared prompt lines, and the two lockstep copies of the spelling
     // instruction. These files state the rule, so they have to keep it.
     "supabase/functions/_shared/sms_prompt_lines.ts",
+    "supabase/functions/_shared/owner_sms_fallback.ts",
     "vps/voice-bridge/src/system-instruction.ts",
     "src/lib/agents/core.ts",
     // Model-facing preambles: dashboard/owner chat, owner SMS, Slack.

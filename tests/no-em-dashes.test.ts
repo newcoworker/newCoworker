@@ -51,6 +51,7 @@ function guardedFiles(): string[] {
     "messages/edge-en.json",
     "messages/edge-es.json",
     "supabase/functions/_shared/sms_prompt_lines.ts",
+    "supabase/functions/_shared/owner_sms_fallback.ts",
     // The llms.txt brief is copy an AI assistant quotes back to a buyer.
     "src/lib/marketing/llms-content.ts",
     // The AiFlow compiler prompt: model-facing text is held to the rule the

@@ -753,17 +753,15 @@ export async function runInlineChatTurn(
      */
     maxToolSteps?: number;
     /**
-     * Whole-turn wall-clock budget (ms). Callers whose OWN caller enforces a
-     * hard timeout (the SMS worker aborts owner turns at 75s) MUST pass a
-     * smaller budget so this engine stops starting/continuing work before
-     * that abort, otherwise a slow turn can commit tools AFTER the caller
-     * already fell back to another path, leaving the owner a reply that
-     * contradicts actions that really happened. When the budget runs out:
-     * committed side effects / drafts degrade to the honest ok:true line;
-     * a turn that committed nothing fails fast so the fallback stays safe.
-     * Dashboard chat passes about 240s so the turn stops before the
-     * function's 300s limit and can still store a reply. Omitted means
-     * per-step timeouts only.
+     * Whole-turn wall-clock budget (ms). A caller that aborts the HTTP call
+     * while this is still running must pass a budget that ends first, or a
+     * slow turn can commit tools after that caller already fell back.
+     * Owner SMS does not wait out a slow turn: it accepts and lets this
+     * finish, and passes about 240s so the turn stops before the 300s
+     * function limit. Dashboard chat does the same. When the budget runs
+     * out: committed side effects / drafts degrade to the honest ok:true
+     * line; a turn that committed nothing fails fast so a fallback stays
+     * safe. Omitted means per-step timeouts only.
      */
     budgetMs?: number;
     /**
@@ -863,11 +861,9 @@ export async function runInlineChatTurn(
   // Per turn, not per call: the cap is about how much one message may change.
   const flowChanges: FlowChangeBudget = { spent: 0 };
   // Started BEFORE classification, not after: the classify call can take up
-  // to ASK_CLASSIFIER_TIMEOUT_MS, and the caller's budget is sized against
-  // its OWN abort (the SMS worker cuts owner turns at 75s, with email
-  // fulfilment still to run after this returns). Starting the clock
-  // afterwards would hand the tool loop a full budget it no longer has, and
-  // let the worker abort while a send is in flight.
+  // to ASK_CLASSIFIER_TIMEOUT_MS, and the caller's budget covers this whole
+  // function. Starting the clock afterwards would hand the tool loop a full
+  // budget it no longer has.
   const deadlineMs =
     typeof args.budgetMs === "number" ? Date.now() + Math.max(1, args.budgetMs) : null;
 

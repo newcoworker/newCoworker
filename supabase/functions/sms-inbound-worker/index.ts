@@ -62,6 +62,7 @@ import {
   SMS_CONVERSATION_QUALITY_LINE,
   SMS_GROUNDED_ACTIONS_LINE,
   SMS_IDENTITY_LINE,
+  OWNER_SMS_FALLBACK_PREAMBLE,
   SMS_STAFF_CLAIM_LINE,
   SMS_STAFF_NOTIFICATION_SETTINGS_LINE,
   SMS_TIME_HONESTY_LINE,
@@ -139,6 +140,15 @@ import {
   smsInboundDeferredIds,
   smsInboundModelBudgetMs
 } from "../_shared/sms_inbound_budget.ts";
+import {
+  abortedOwnerTurnShouldStandDown,
+  coerceOwnerFallbackReply,
+  interpretOwnerOperatorResponse,
+  ownerOperatorRetryDisposition,
+  recordDeferredOwnerAsk,
+  shouldQueueOwnerFallback,
+  type OwnerOperatorPayload
+} from "../_shared/owner_sms_fallback.ts";
 
 const MAX_ATTEMPTS = 8;
 const NCW_IDEM_TAG_PREFIX = "ncw_idem:";
@@ -188,8 +198,11 @@ const OWNER_SMS_PLATFORM_URL = (
   Deno.env.get("AIFLOW_PLATFORM_URL") ??
   ""
 ).replace(/\/+$/, "");
-// Same worst-case budget shape as the Rowboat call: bounded so a hung
-// platform function can't stall the whole claimed batch past the cron cap.
+// Do not raise this. The route answers with a reply, or with `accepted`,
+// before this abort, and finishes the turn after the response. A longer
+// wait that still falls through to Rowboat no longer fits the 150s Edge
+// ceiling (sms_inbound_budget.ts). This number is the backstop for a
+// route that never answers.
 const OWNER_SMS_TURN_TIMEOUT_MS = 75_000;
 
 /**
@@ -221,11 +234,18 @@ type OwnerOperatorFallbackReason =
   | "bad_payload"
   | "request_failed";
 
+type OwnerOperatorTurnResult =
+  | { kind: "reply"; reply: string }
+  | { kind: "accepted" }
+  | { kind: "fallback"; reason: OwnerOperatorFallbackReason; detail?: string };
+
 /**
- * Run one owner-operator turn on the platform engine. Null = unavailable /
- * failed / timed out, the caller falls back to the Rowboat staff path, which
- * carries neither the operator tool surface nor the ask classifier, so a
- * fallback is a materially smaller answer for the owner.
+ * Run one owner-operator turn on the platform engine.
+ *
+ * `accepted` means the turn is still running on the platform. Leave the job
+ * processing: the route finishes it and the next claim sends the cached
+ * reply. A fallback is a materially smaller answer (no operator tools), so
+ * the caller queues the text and uses the honest persona.
  *
  * Telemetry is best-effort and never changes the outcome: a recording failure
  * must not turn a degraded-but-working reply into no reply at all.
@@ -237,18 +257,18 @@ async function callOwnerOperatorTurn(args: {
   ownerE164: string;
   ownerName: string | null;
   text: string;
-}): Promise<string | null> {
+}): Promise<OwnerOperatorTurnResult> {
   const fellBack = async (
     reason: OwnerOperatorFallbackReason,
     detail?: string
-  ): Promise<null> => {
+  ): Promise<OwnerOperatorTurnResult> => {
     await telemetryRecord(args.supabase, "sms_owner_operator_fallback", {
       job_id: args.jobId,
       business_id: args.businessId,
       reason,
       ...(detail ? { detail } : {})
     }).catch(() => {});
-    return null;
+    return { kind: "fallback", reason, ...(detail ? { detail } : {}) };
   };
 
   const token = Deno.env.get("ROWBOAT_GATEWAY_TOKEN") ?? "";
@@ -264,29 +284,28 @@ async function callOwnerOperatorTurn(args: {
         businessId: args.businessId,
         ownerE164: args.ownerE164,
         ownerName: args.ownerName,
-        text: args.text
+        text: args.text,
+        jobId: args.jobId
       }),
       signal: controller.signal
     });
-    // The route answers `{ ok, reply }` on success and `{ ok: false, detail }`
-    // on every refusal, so the body is worth reading on BOTH paths: without
+    // The route answers `{ ok, reply }` on success, `{ ok: true, accepted: true }`
+    // when the turn continues after this call, and `{ ok: false, detail }`
+    // on every refusal. The body is worth reading on BOTH paths: without
     // it a spend-cap degrade and a genuine outage are the same row.
-    const payload = (await res.json().catch(() => null)) as
-      | { ok?: boolean; reply?: string; detail?: string }
-      | null;
-    const detail = typeof payload?.detail === "string" ? payload.detail.slice(0, 200) : undefined;
-    if (!res.ok) {
-      console.error("owner operator turn HTTP", res.status, detail ?? "");
-      return await fellBack("http_error", detail ? `${res.status} ${detail}` : String(res.status));
+    const payload = (await res.json().catch(() => null)) as OwnerOperatorPayload;
+    const interpreted = interpretOwnerOperatorResponse(res.ok, res.status, payload);
+    if (interpreted.outcome === "reply") return { kind: "reply", reply: interpreted.reply };
+    if (interpreted.outcome === "accepted") return { kind: "accepted" };
+    if (interpreted.reason === "http_error") {
+      console.error("owner operator turn HTTP", res.status, interpreted.detail ?? "");
+      return await fellBack("http_error", interpreted.detail);
     }
-    if (!payload?.ok || typeof payload.reply !== "string" || !payload.reply.trim()) {
-      // Deliberate refusal vs breakage. Named at the source rather than by
-      // the report parsing detail strings, so the classification lives with
-      // the code that knows what the route means.
-      if (detail === "over_cap") return await fellBack("over_cap", detail);
-      return await fellBack("bad_payload", detail);
-    }
-    return payload.reply.trim();
+    // Deliberate refusal vs breakage. Named at the source rather than by
+    // the report parsing detail strings, so the classification lives with
+    // the code that knows what the route means.
+    if (interpreted.reason === "over_cap") return await fellBack("over_cap", interpreted.detail);
+    return await fellBack("bad_payload", interpreted.detail);
   } catch (e) {
     const detail = e instanceof Error ? e.message : String(e);
     console.error("owner operator turn failed", detail);
@@ -296,6 +315,70 @@ async function callOwnerOperatorTurn(args: {
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** Store an unhandled owner text and file the dashboard alert. */
+async function queueOwnerFallbackAsk(
+  supabase: SupabaseClient,
+  args: { businessId: string; jobId: string; ownerE164: string; askText: string }
+): Promise<void> {
+  try {
+    const result = await recordDeferredOwnerAsk(args, {
+      insertAsk: async (row) => {
+        const { error } = await supabase.from("owner_sms_deferred_asks").insert(row);
+        return { error: error ? { code: error.code, message: error.message } : null };
+      },
+      insertAlert: async (alert) => {
+        const { error } = await supabase.from("notifications").insert({
+          id: crypto.randomUUID(),
+          business_id: args.businessId,
+          delivery_channel: "dashboard",
+          status: "sent",
+          kind: alert.kind,
+          summary: alert.summary,
+          payload: { ...alert.payload, jobId: args.jobId }
+        });
+        return { error: error ? { code: error.code, message: error.message } : null };
+      }
+    });
+    if (result === "failed") console.error("owner operator deferred ask", args.jobId);
+  } catch (err) {
+    console.error("owner operator deferred ask", err);
+  }
+}
+
+/**
+ * True when this invocation must not send. The platform turn may still be
+ * finishing, or it may already have cached a reply and released the job.
+ * A read error answers false so the owner is not left with silence.
+ */
+async function platformStillOwnsJob(
+  supabase: SupabaseClient,
+  jobId: string
+): Promise<boolean> {
+  const { data, error } = await supabase
+    .from("sms_inbound_jobs")
+    .select("status, last_error, rowboat_reply_cached")
+    .eq("id", jobId)
+    .maybeSingle();
+  if (error) {
+    console.error("owner operator inflight reread", error);
+    return false;
+  }
+  const row = data as {
+    status?: string | null;
+    last_error?: string | null;
+    rowboat_reply_cached?: string | null;
+  } | null;
+  return abortedOwnerTurnShouldStandDown(
+    row
+      ? {
+          status: row.status ?? null,
+          lastError: row.last_error ?? null,
+          replyCached: row.rowboat_reply_cached ?? null
+        }
+      : null
+  );
 }
 
 // --- Booking-status context (customer calendar state in the preamble) ------
@@ -533,6 +616,12 @@ type JobRow = {
    */
   staff_kind?: "owner" | "team" | null;
   staff_name?: string | null;
+  /**
+   * Set when a previous attempt already decided this owner turn: the
+   * platform is still finishing it, already handed it to the fallback, or
+   * refused it for the spend cap. Null on a first claim.
+   */
+  last_error?: string | null;
 };
 
 type ThreadRow = {
@@ -1998,6 +2087,10 @@ serve(async (req: Request) => {
 
     let convId: string | undefined;
     let reply = (job.rowboat_reply_cached ?? "").trim();
+    // Set when this owner turn is answered by Rowboat because the platform
+    // engine did not finish it. The preamble and the reply are then held to
+    // "passed on", and the text is queued for the next platform turn.
+    let ownerFallback = false;
     // Short links minted for THIS attempt's fresh reply (empty on cached
     // re-sends, their links were minted when the reply was first cached).
     // Non-delivery terminal paths delete these so no live /s/<code> redirect
@@ -2014,16 +2107,40 @@ serve(async (req: Request) => {
       // failure falls straight through to the Rowboat staff path, so a
       // platform hiccup never silences the owner.
       if (!reply && job.staff_kind === "owner") {
-        const operatorReply = await callOwnerOperatorTurn({
-          supabase,
-          businessId: job.business_id,
-          jobId: job.id,
-          ownerE164: fromE164,
-          ownerName: job.staff_name?.trim() || null,
-          text: userText
-        });
-        if (operatorReply) {
-          // Cache BEFORE the send path can run (same contract as the Rowboat
+        const disposition = ownerOperatorRetryDisposition(job.last_error);
+        if (disposition === "fallback") {
+          // A later claim. The platform already gave up, or a detached turn
+          // died with the inflight marker still set. Do not run the engine
+          // again: a second run could repeat a tool that already committed.
+          ownerFallback = true;
+          await queueOwnerFallbackAsk(supabase, {
+            businessId: job.business_id,
+            jobId: job.id,
+            ownerE164: fromE164,
+            askText: userText
+          });
+        } else if (disposition === "run") {
+          const operator = await callOwnerOperatorTurn({
+            supabase,
+            businessId: job.business_id,
+            jobId: job.id,
+            ownerE164: fromE164,
+            ownerName: job.staff_name?.trim() || null,
+            text: userText
+          });
+          if (operator.kind === "accepted") {
+            // The platform still owns the job. The next claim sends the
+            // cached reply, or answers with the fallback if the turn died.
+            await telemetryRecord(supabase, "sms_owner_operator_deferred", {
+              job_id: job.id,
+              business_id: job.business_id
+            });
+            processed += 1;
+            continue;
+          }
+          if (operator.kind === "reply") {
+            const operatorReply = operator.reply;
+            // Cache BEFORE the send path can run (same contract as the Rowboat
           // branch below): a Telnyx-send retry must re-deliver the CACHED
           // reply, never re-invoke the operator turn, that turn may have
           // committed tools (send_sms, run_aiflow) that a re-run would
@@ -2034,44 +2151,68 @@ serve(async (req: Request) => {
           // dead-letters with a loud log instead. The owner's next text gets
           // honest context regardless: committed sends are in the outbound
           // log, which the operator turn's transcript replays.
-          const { error: opCacheErr } = await supabase
-            .from("sms_inbound_jobs")
-            .update({
-              rowboat_reply_cached: operatorReply,
-              customer_e164: fromE164,
-              updated_at: new Date().toISOString()
-            })
-            .eq("id", job.id);
-          if (opCacheErr) {
-            console.error("owner operator reply cache", opCacheErr);
-            await supabase.rpc("complete_sms_inbound_job", {
-              p_job_id: job.id,
-              p_status: "dead_letter",
-              p_telnyx_outbound_message_id: null,
-              p_rowboat_conversation_id: thread?.rowboat_conversation_id?.trim() || null,
-              p_last_error: "owner_operator_cache_failed"
+            const { error: opCacheErr } = await supabase
+              .from("sms_inbound_jobs")
+              .update({
+                rowboat_reply_cached: operatorReply,
+                customer_e164: fromE164,
+                updated_at: new Date().toISOString()
+              })
+              .eq("id", job.id);
+            if (opCacheErr) {
+              console.error("owner operator reply cache", opCacheErr);
+              await supabase.rpc("complete_sms_inbound_job", {
+                p_job_id: job.id,
+                p_status: "dead_letter",
+                p_telnyx_outbound_message_id: null,
+                p_rowboat_conversation_id: thread?.rowboat_conversation_id?.trim() || null,
+                p_last_error: "owner_operator_cache_failed"
+              });
+              await systemLog(supabase, {
+                businessId: job.business_id,
+                source: "sms_worker",
+                level: "error",
+                event: "sms_owner_operator_cache_failed",
+                message:
+                  "Owner-operator turn completed (tools may have committed) but the reply cache write failed, job dead-lettered instead of retrying, so committed actions are never re-run. The owner got no reply this turn.",
+                payload: { job_id: job.id }
+              });
+              processed += 1;
+              continue;
+            }
+            reply = operatorReply;
+            // No Rowboat call this turn, keep any existing thread binding
+            // untouched for the customer-path turns that still use it.
+            convId = thread?.rowboat_conversation_id?.trim() || undefined;
+            await telemetryRecord(supabase, "sms_owner_operator_turn", {
+              job_id: job.id,
+              business_id: job.business_id
             });
-            await systemLog(supabase, {
-              businessId: job.business_id,
-              source: "sms_worker",
-              level: "error",
-              event: "sms_owner_operator_cache_failed",
-              message:
-                "Owner-operator turn completed (tools may have committed) but the reply cache write failed, job dead-lettered instead of retrying, so committed actions are never re-run. The owner got no reply this turn.",
-              payload: { job_id: job.id }
+          } else if (
+            operator.reason === "request_failed" &&
+            (await platformStillOwnsJob(supabase, job.id))
+          ) {
+            // The abort landed after the route had already accepted the turn,
+            // including a turn that already finished and cleared its inflight
+            // marker. Rowboat here would answer beside the cached platform reply.
+            await telemetryRecord(supabase, "sms_owner_operator_deferred", {
+              job_id: job.id,
+              business_id: job.business_id
             });
             processed += 1;
             continue;
+          } else if (shouldQueueOwnerFallback(operator.reason)) {
+            ownerFallback = true;
+            await queueOwnerFallbackAsk(supabase, {
+              businessId: job.business_id,
+              jobId: job.id,
+              ownerE164: fromE164,
+              askText: userText
+            });
           }
-          reply = operatorReply;
-          // No Rowboat call this turn, keep any existing thread binding
-          // untouched for the customer-path turns that still use it.
-          convId = thread?.rowboat_conversation_id?.trim() || undefined;
-          await telemetryRecord(supabase, "sms_owner_operator_turn", {
-            job_id: job.id,
-            business_id: job.business_id
-          });
         }
+        // over_cap falls through to the local model with no queue and no
+        // honesty preamble: that degrade is the designed answer.
       }
 
       if (!reply) {
@@ -2161,6 +2302,9 @@ serve(async (req: Request) => {
           Date.now() - jobStartedAt,
           ROWBOAT_RETRY_BUDGET_MS
         );
+        if (ownerFallback) {
+          customerPreamble += `\n\n${OWNER_SMS_FALLBACK_PREAMBLE}`;
+        }
         const parsed = await callSmsRowboatWithStatelessFallback({
           chatUrl,
           bearer,
@@ -2200,7 +2344,7 @@ serve(async (req: Request) => {
         // Strip the reasoning trailer BEFORE anything caches or sends the
         // reply, the trailer is for the ai_reply_reasoning record only.
         const split = splitReplyReasoning(parsed.reply);
-        reply = split.reply;
+        reply = ownerFallback ? coerceOwnerFallbackReply(split.reply) : split.reply;
         if (!reply.trim()) {
           // Degenerate turn: the model answered with ONLY the trailer. Treat
           // it like an empty assistant reply (throw → retry/dead-letter)

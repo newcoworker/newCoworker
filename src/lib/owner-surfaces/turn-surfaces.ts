@@ -30,6 +30,7 @@ import {
   GOOGLE_CHAT_TEAM_PREAMBLE
 } from "@/lib/google-chat/chat";
 import { NO_EM_DASH_PROMPT_LINE } from "../../../supabase/functions/_shared/sms_prompt_lines";
+import { OWNER_SMS_TURN_BUDGET_MS } from "@/lib/owner-sms/budget";
 import type { OwnerSurfaceKey } from "./registry";
 import type { SpeakerKind, SurfaceSpeaker } from "./speaker";
 
@@ -117,10 +118,11 @@ export const OWNER_TURN_SURFACES: Readonly<Record<OwnerTurnSurfaceKey, OwnerTurn
       `The texter is the business OWNER${speaker.name ? `, ${speaker.name}` : ""}, texting from ${ref}.`,
     transcriptLabel: `Recent SMS exchange with the owner ${TRANSCRIPT_SUFFIX}`,
     replyMaxChars: SMS_REPLY_MAX_CHARS,
-    // MUST stay below the SMS worker's OWNER_SMS_TURN_TIMEOUT_MS (75s)
-    // abort, with room for the EMAIL_SEND fulfilment that runs after the
-    // turn returns. See the owner-SMS route for the full reasoning.
-    budgetMs: 60_000,
+    // Longer than the worker's 75s HTTP abort on purpose. A turn still
+    // running at OWNER_SMS_INLINE_SYNC_MS is accepted, and the route
+    // finishes it after the response. This stops the model before the
+    // route's 300s maxDuration so the reply can still be stored.
+    budgetMs: OWNER_SMS_TURN_BUDGET_MS,
     maxToolSteps: 6
   },
   slack: {
