@@ -347,7 +347,10 @@ a key to accept it. Everything downstream follows from that:
   continues when the button is missing. The same first name, price, and city
   within 12 hours collapse to one run. Team and lead texts send once per
   referral. Any failed run pages the owner with the lead info captured so
-  far. A sentence that says there is no phone is rewritten once any source
+  far. A later "contact just arrived" team text is skipped when that offer
+  already included a real phone (the offer and the reveal are different
+  slots, so the phone stamp is what collapses them). A phone that shows up
+  only on a later read still sends. A sentence that says there is no phone is rewritten once any source
   extracted one. Merge does not apply it. Dry-run:
   `npx tsx scripts/oneshot/homelight-email-primary.ts`. Apply after merge
   with `--apply`. The CSS fallback is ignored until

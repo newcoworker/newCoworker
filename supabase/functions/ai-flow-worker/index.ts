@@ -180,13 +180,18 @@ import {
 import {
   findRecentReferralRun,
   flowReferralOptions,
+  deliversSellerPhone,
+  isFoundStatusReveal,
   leadNoticeSkipReason,
   leadNoticeSlot,
   leadNoticeVar,
   mergeExtractedValue,
   parseHomeLightAlertIdentity,
   priorLeadNoticeSent,
-  referralIdentityFromFields
+  realSellerPhone,
+  referralIdentityFromFields,
+  TEAM_PHONE_SLOT,
+  teamPhoneSkipReason
 } from "../_shared/ai_flows/referral_identity.ts";
 import { flowDealsInLeadPhone, ownershipLeadPhone } from "../_shared/ai_flows/claim_owner_gate.ts";
 import { resolveContactRef, resolveFromMatchesRefValues } from "../_shared/ai_flows/contact_ref.ts";
@@ -1455,6 +1460,56 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
           continue;
         }
       }
+      // The offer and a later "contact just arrived" notify are different
+      // slots. Once a team text already carried a real seller phone, do not
+      // send that reveal again. A phone that shows up only on the later
+      // read still sends: the stamp is written only when the phone is real.
+      const sellerPhone = realSellerPhone(scope.vars);
+      if (sellerPhone && isFoundStatusReveal(step)) {
+        const marker = leadNoticeVar(TEAM_PHONE_SLOT);
+        const stamped = scope.vars[marker];
+        const ownedByThisStep = stamped === step.id;
+        let priorRunSent = false;
+        if (!ownedByThisStep && (typeof stamped !== "string" || stamped.trim() === "")) {
+          const windowText =
+            typeof scope.trigger.windowText === "string" ? scope.trigger.windowText : "";
+          const identity =
+            referralIdentityFromFields(scope.vars, referralOpts.fields) ??
+            (referralOpts.fields.join(",") === "lead_first_name,price,city"
+              ? parseHomeLightAlertIdentity(windowText)
+              : null);
+          priorRunSent = await priorLeadNoticeSent(supabase, {
+            businessId: run.business_id,
+            flowId: run.flow_id,
+            runId: run.id,
+            slot: TEAM_PHONE_SLOT,
+            identity,
+            fields: referralOpts.fields,
+            windowMinutes: referralOpts.windowMinutes
+          });
+        }
+        const revealSkip = teamPhoneSkipReason({
+          step,
+          stepId: step.id,
+          stamped,
+          priorRunSent,
+          phone: sellerPhone
+        });
+        if (revealSkip) {
+          appendActionTaken(
+            scope,
+            "skipped a repeat reveal: the team already has this seller's phone"
+          );
+          await recordStep(supabase, run, index, step, "skipped", { skipped: revealSkip });
+          index += 1;
+          stampResumeMarker(index);
+          await updateRun(supabase, run.id, {
+            current_step: index,
+            context: buildContext(scope, approval, routing)
+          });
+          continue;
+        }
+      }
     }
     let outcome: StepOutcome;
     try {
@@ -1511,6 +1566,12 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
     ) {
       const slot = leadNoticeSlot(step);
       if (slot) scope.vars[leadNoticeVar(slot)] = step.id;
+      if (
+        realSellerPhone(scope.vars) &&
+        (deliversSellerPhone(step) || isFoundStatusReveal(step))
+      ) {
+        scope.vars[leadNoticeVar(TEAM_PHONE_SLOT)] = step.id;
+      }
     }
     if (outcome.kind === "fail") {
       const channel = typeof scope.trigger.channel === "string" ? scope.trigger.channel : null;

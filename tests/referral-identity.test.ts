@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  deliversSellerPhone,
   findRecentReferralRun,
   flowReferralOptions,
   isCoarsePostalAddress,
   isEmptyExtracted,
+  isFoundStatusReveal,
   leadNoticeSkipReason,
   leadNoticeSlot,
   leadNoticeVar,
@@ -13,10 +15,12 @@ import {
   normalizeReferralPrice,
   parseHomeLightAlertIdentity,
   priorLeadNoticeSent,
+  realSellerPhone,
   reconcileNoPhoneClaim,
   referralIdentityFromFields,
   referralIdentityFromVars,
-  sameReferralIdentity
+  sameReferralIdentity,
+  teamPhoneSkipReason
 } from "../supabase/functions/_shared/ai_flows/referral_identity";
 
 const FIELDS = ["lead_first_name", "price", "city"] as const;
@@ -564,6 +568,124 @@ describe("lead notices", () => {
         }
       )
     ).toBe(true);
+  });
+});
+
+describe("team phone already sent", () => {
+  const reveal = {
+    type: "notify_lead_owner",
+    message: "HomeLight just revealed the client's details. Phone: {{vars.lead_phone}}",
+    when: { var: "u1_status", equals: "found" }
+  };
+
+  it("recognizes an offer that prints the seller phone and a found-status reveal", () => {
+    expect(deliversSellerPhone({})).toBe(false);
+    expect(deliversSellerPhone({ type: "route_to_team", offerTemplate: "no number here" })).toBe(false);
+    expect(
+      deliversSellerPhone({ type: "route_to_team", offerTemplate: "Phone: {{vars.lead_phone}}" })
+    ).toBe(true);
+    expect(
+      deliversSellerPhone({
+        type: "route_to_team",
+        claimedNotifyTemplate: "Phone: {{vars.invitee_phone}}",
+        offerTemplate: 12 as unknown as string
+      })
+    ).toBe(true);
+    expect(isFoundStatusReveal({})).toBe(false);
+    expect(isFoundStatusReveal({ type: "send_sms", message: "{{vars.lead_phone}}" })).toBe(false);
+    expect(isFoundStatusReveal({ type: "notify_owner", message: "{{vars.lead_phone}}" })).toBe(false);
+    expect(
+      isFoundStatusReveal({
+        type: "notify_owner",
+        message: "{{vars.lead_phone}}",
+        when: { equals: 4 }
+      })
+    ).toBe(false);
+    expect(
+      isFoundStatusReveal({
+        type: "notify_owner",
+        message: "{{vars.lead_phone}}",
+        when: { var: "u1_status", equals: "missing" }
+      })
+    ).toBe(false);
+    expect(
+      isFoundStatusReveal({
+        type: "notify_owner",
+        message: "{{vars.lead_phone}}",
+        when: { var: "city", equals: " found " }
+      })
+    ).toBe(false);
+    expect(
+      isFoundStatusReveal({
+        type: "notify_lead_owner",
+        message: "no number in this sentence",
+        when: { var: "contact_status", equals: "found" }
+      })
+    ).toBe(false);
+    expect(isFoundStatusReveal(reveal)).toBe(true);
+    expect(
+      isFoundStatusReveal({
+        type: "notify_lead_owner",
+        message: "Phone: {{vars.invitee_phone}}",
+        when: { var: "cr1_status", equals: "Found" }
+      })
+    ).toBe(true);
+    expect(isFoundStatusReveal({ ...reveal, when: { var: 3, equals: "found" } })).toBe(false);
+    expect(realSellerPhone(null)).toBe("");
+    expect(realSellerPhone({ lead_phone: "none" })).toBe("");
+    expect(realSellerPhone({ lead_phone: "  +16025550100  " })).toBe("+16025550100");
+    expect(realSellerPhone({ lead_phone: "none", invitee_phone: "+16025550111" })).toBe("+16025550111");
+  });
+
+  it("skips a second reveal only after a real phone was already sent", () => {
+    expect(
+      teamPhoneSkipReason({ step: reveal, stepId: "late_unclaimed_alert", stamped: "route", priorRunSent: true, phone: "" })
+    ).toBeNull();
+    expect(
+      teamPhoneSkipReason({
+        step: { type: "route_to_team", offerTemplate: "{{vars.lead_phone}}" },
+        stepId: "route",
+        stamped: "route_unconfirmed",
+        priorRunSent: true,
+        phone: "+16025550100"
+      })
+    ).toBeNull();
+    expect(
+      teamPhoneSkipReason({
+        step: reveal,
+        stepId: "late_unclaimed_alert",
+        stamped: "late_unclaimed_alert",
+        priorRunSent: true,
+        phone: "+16025550100"
+      })
+    ).toBeNull();
+    expect(
+      teamPhoneSkipReason({
+        step: reveal,
+        stepId: "late_unclaimed_alert",
+        stamped: "route_unconfirmed",
+        priorRunSent: false,
+        phone: "+16025550100"
+      })
+    ).toBe("already_sent_this_run");
+    expect(
+      teamPhoneSkipReason({
+        step: reveal,
+        stepId: "late_unclaimed_alert",
+        stamped: "  ",
+        priorRunSent: true,
+        phone: "+16025550100"
+      })
+    ).toBe("already_sent_prior_run");
+    expect(
+      teamPhoneSkipReason({
+        step: reveal,
+        stepId: "late_unclaimed_alert",
+        stamped: 1,
+        priorRunSent: false,
+        phone: "+16025550100"
+      })
+    ).toBeNull();
   });
 });
 

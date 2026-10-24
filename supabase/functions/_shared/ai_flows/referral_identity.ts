@@ -343,6 +343,84 @@ export async function priorLeadNoticeSent(
   }
 }
 
+/** Marker slot for "the team already received a real seller phone". */
+export const TEAM_PHONE_SLOT = "team_phone";
+
+type PhoneNoticeStep = {
+  type?: string;
+  offerTemplate?: string;
+  ownerDirectTemplate?: string;
+  ownerFallbackTemplate?: string;
+  claimedNotifyTemplate?: string;
+  message?: string;
+  when?: { var?: unknown; equals?: unknown } | null;
+};
+
+function textMentionsSellerPhone(parts: unknown[]): boolean {
+  return parts.some(
+    (part) =>
+      typeof part === "string" && (part.includes("lead_phone") || part.includes("invitee_phone"))
+  );
+}
+
+/** A route whose templates name the seller phone. The offer is this send. */
+export function deliversSellerPhone(step: PhoneNoticeStep): boolean {
+  if ((step.type ?? "") !== "route_to_team") return false;
+  return textMentionsSellerPhone([
+    step.offerTemplate,
+    step.ownerDirectTemplate,
+    step.ownerFallbackTemplate,
+    step.claimedNotifyTemplate
+  ]);
+}
+
+/**
+ * A "the contact just arrived" team text. It is gated on a status var
+ * equaling found and it prints the seller phone. HomeLight's
+ * late_unclaimed_alert and the reveal ladder's crN_notify are both this
+ * shape. It is not the offer itself.
+ */
+export function isFoundStatusReveal(step: PhoneNoticeStep): boolean {
+  const type = step.type ?? "";
+  if (type !== "notify_owner" && type !== "notify_lead_owner") return false;
+  const when = step.when;
+  if (!when) return false;
+  const equals = typeof when.equals === "string" ? when.equals.trim().toLowerCase() : "";
+  if (equals !== "found") return false;
+  const name = typeof when.var === "string" ? when.var : "";
+  if (name !== "contact_status" && !name.endsWith("_status")) return false;
+  return textMentionsSellerPhone([step.message]);
+}
+
+export function realSellerPhone(vars: Record<string, unknown> | null | undefined): string {
+  const phone = ["lead_phone", "invitee_phone"]
+    .map((name) => (typeof vars?.[name] === "string" ? vars[name] : ""))
+    .find((value) => !isEmptyExtracted(value));
+  return phone ? phone.trim() : "";
+}
+
+/**
+ * Skip a found-status reveal when an earlier team text in this run, or an
+ * earlier run, already went out with a real seller phone. The offer and the
+ * reveal use different notice slots, so the ordinary idempotency check does
+ * not collapse them. A reveal whose stamp is this step's id is a resume and
+ * must still run. No real phone: do not skip, the reveal is how a late
+ * number still reaches the team.
+ */
+export function teamPhoneSkipReason(args: {
+  step: PhoneNoticeStep;
+  stepId: string;
+  stamped: unknown;
+  priorRunSent: boolean;
+  phone: string;
+}): "already_sent_this_run" | "already_sent_prior_run" | null {
+  if (!args.phone || !isFoundStatusReveal(args.step)) return null;
+  if (typeof args.stamped === "string" && args.stamped === args.stepId) return null;
+  if (typeof args.stamped === "string" && args.stamped.trim() !== "") return "already_sent_this_run";
+  if (args.priorRunSent) return "already_sent_prior_run";
+  return null;
+}
+
 /**
  * Skip this send when an earlier step in this run, or an earlier run of the
  * same referral, already sent this slot. A stamp equal to this step's id is
