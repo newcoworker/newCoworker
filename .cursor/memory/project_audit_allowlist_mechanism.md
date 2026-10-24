@@ -5,7 +5,7 @@ metadata:
   node_type: memory
   type: project
   originSessionId: b59ec4b9-01b8-4bc1-8f5c-2729fd0f5600
-  modified: 2026-10-23T22:50:00.000Z
+  modified: 2026-10-24T00:30:00.000Z
 ---
 
 Since 2026-08-07 the audit workflow runs
@@ -88,7 +88,15 @@ and do not pin `sprintf-js` itself. Do not allowlist it.
 
 **Cleared 2026-10-23:** `body-parser` 2.4.0 is the first 2.x release outside
 `GHSA-27r3-jxmh-p828` (DoS via trailing bytes after a compressed body,
-affected `>=2.0.0 <2.4.0`). `vps/data-api` and `vps/aiflow-render` were on
-2.3.0 through express. `npm update body-parser` reaches 2.4.0 with no
-override, and it pulls `qs` 6.16.1 and `iconv-lite` 0.7.3 with it. Do not
-allowlist it.
+affected `>=2.0.0 <2.4.0`). `vps/data-api` (express `body-parser` ^2.2.1) and
+`vps/aiflow-render` (^2.3.0) were on 2.3.0. `npm update body-parser` reaches
+2.4.0 with no override, and it pulls `qs` 6.16.1 and `iconv-lite` 0.7.3 with
+it. Do not allowlist it. `vps/aiflow-render` still reports a pre-existing
+moderate `ip-address` advisory. High and above is what fails the audit job.
+
+**Cleared 2026-10-24:** `undici` 6.29.1 is the first 6.x release outside
+`GHSA-xjj6-f33q-929c` (DoS from an unhandled error on excessive
+content-encodings, affected `>=6.23.0 <6.29.1`) and
+`GHSA-4qv8-2p9j-2685` (EventSource parser memory, `>=6.5.0 <6.29.1`).
+The zapier tree was on 6.29.0 through the `^6.28.1` override. The floor
+is now `^6.29.1`. Keep the caret on 6.x. Do not allowlist it.

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   STOP_ON_RESPONSE_CANCELED_BY,
+  stopRunsOnEmailResponse,
   stopRunsOnResponse
 } from "../supabase/functions/_shared/ai_flows/response_stop";
 
@@ -26,7 +27,7 @@ function makeDb(results: Scripted[]) {
   const next = () => results[idx++] ?? { data: null, error: null };
   const from = (table: string) => {
     const builder: Record<string, unknown> = {};
-    for (const m of ["select", "update", "eq", "is", "or", "in", "limit"]) {
+    for (const m of ["select", "update", "eq", "is", "or", "in", "limit", "filter"]) {
       builder[m] = (...args: unknown[]) => {
         calls.push({ table, name: m, args });
         return builder;
@@ -274,6 +275,104 @@ describe("stopRunsOnResponse", () => {
       { data: null, error: { message: "write down" } }
     ]);
     expect(await stopRunsOnResponse(failed.db, BIZ, LEAD)).toEqual({ stoppedRuns: 0 });
+    expect(err).toHaveBeenCalled();
+    err.mockRestore();
+  });
+});
+
+describe("stopRunsOnEmailResponse", () => {
+  it("ignores a blank or non-email sender", async () => {
+    const { db, calls } = makeDb([]);
+    expect(await stopRunsOnEmailResponse(db, BIZ, "  ")).toEqual({ stoppedRuns: 0 });
+    expect(await stopRunsOnEmailResponse(db, BIZ, "not-an-email")).toEqual({ stoppedRuns: 0 });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("matches lead_email with a filter and cancels the run", async () => {
+    const { db, calls } = makeDb([
+      {
+        data: [
+          runRow({
+            context: { vars: { lead_email: "jane@example.com" }, trigger: { from: "meta" } }
+          })
+        ],
+        error: null
+      },
+      { data: [flowRow("f1", { stopOnResponse: true })], error: null },
+      { data: [{ id: "r1" }], error: null }
+    ]);
+    expect(await stopRunsOnEmailResponse(db, BIZ, "  Jane@Example.com ")).toEqual({
+      stoppedRuns: 1
+    });
+    const filter = calls.find((c) => c.name === "filter");
+    expect(filter?.args).toEqual(["context->vars->>lead_email", "ilike", "jane@example.com"]);
+    expect(calls.some((c) => c.table === "ai_flow_runs" && c.name === "or")).toBe(false);
+  });
+
+  it("escapes like wildcards so an underscore is not another person", async () => {
+    const { db, calls } = makeDb([{ data: [], error: null }]);
+    expect(await stopRunsOnEmailResponse(db, BIZ, "First_Last%@ex\\ample.com")).toEqual({
+      stoppedRuns: 0
+    });
+    const filter = calls.find((c) => c.name === "filter");
+    expect(filter?.args).toEqual([
+      "context->vars->>lead_email",
+      "ilike",
+      "first\\_last\\%@ex\\\\ample.com"
+    ]);
+  });
+
+  it("never throws when the client blows up", async () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const db = {
+      from: () => {
+        throw new Error("boom");
+      }
+    };
+    expect(await stopRunsOnEmailResponse(db, BIZ, "jane@example.com")).toEqual({ stoppedRuns: 0 });
+    expect(err).toHaveBeenCalled();
+    err.mockRestore();
+  });
+
+  it("a null page, a flow that does not stop, and a lost cancel count as nothing", async () => {
+    const empty = makeDb([{ data: null, error: null }]);
+    expect(await stopRunsOnEmailResponse(empty.db, BIZ, "jane@example.com")).toEqual({ stoppedRuns: 0 });
+
+    const mixed = makeDb([
+      {
+        data: [runRow({ id: "r1", flow_id: "f1" }), runRow({ id: "r2", flow_id: "f2" })],
+        error: null
+      },
+      {
+        data: [flowRow("f1", { stopOnResponse: true }), flowRow("f2", undefined)],
+        error: null
+      },
+      { data: [], error: null }
+    ]);
+    expect(await stopRunsOnEmailResponse(mixed.db, BIZ, "jane@example.com")).toEqual({ stoppedRuns: 0 });
+
+    const noFlag = makeDb([
+      { data: [runRow()], error: null },
+      { data: [flowRow("f1", undefined)], error: null }
+    ]);
+    expect(await stopRunsOnEmailResponse(noFlag.db, BIZ, "jane@example.com")).toEqual({ stoppedRuns: 0 });
+  });
+
+  it("a lookup error and a test run cancel nothing", async () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const down = makeDb([{ data: null, error: { message: "down" } }]);
+    expect(await stopRunsOnEmailResponse(down.db, BIZ, "jane@example.com")).toEqual({ stoppedRuns: 0 });
+    const testRun = makeDb([
+      {
+        data: [
+          runRow({
+            context: { vars: { lead_email: "jane@example.com" }, trigger: { test_mode: true } }
+          })
+        ],
+        error: null
+      }
+    ]);
+    expect(await stopRunsOnEmailResponse(testRun.db, BIZ, "jane@example.com")).toEqual({ stoppedRuns: 0 });
     expect(err).toHaveBeenCalled();
     err.mockRestore();
   });

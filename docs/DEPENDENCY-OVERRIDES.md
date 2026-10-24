@@ -123,7 +123,7 @@ audits every tree the way CI does, dev deps included).
 | `yeoman-environment` | `>=6.0.1` | advisory floor, transitive via the CLI |
 | `minimatch` | `>=10.0.3` | ReDoS-class advisory floor |
 | `ip-address` | `^10.7.2` | same advisory family as the root pin. `socks` asks for `^10.1.1`. Our SSRF guard does not use this package |
-| `undici` | `^6.28.1` | GHSA-rfgv-xxqx-mfg5 (high, `<6.28.1`) plus GHSA-3wwx-pv8p-q78v and GHSA-r53p-7pc4-xj5r, reached through `node-gyp`'s `^6.25.0`. Caret stays on 6.x: an unbounded `>=` can resolve to a later major the CLI does not expect |
+| `undici` | `^6.29.1` | GHSA-rfgv-xxqx-mfg5 (high, `<6.28.1`) plus GHSA-3wwx-pv8p-q78v and GHSA-r53p-7pc4-xj5r, then GHSA-xjj6-f33q-929c (high, `>=6.23.0 <6.29.1`, DoS from excessive content-encodings) and GHSA-4qv8-2p9j-2685 (`>=6.5.0 <6.29.1`). Reached through `node-gyp`'s `^6.25.0`. Caret stays on 6.x: an unbounded `>=` can resolve to a later major the CLI does not expect |
 
 ### `cloudflare/email-worker/`
 

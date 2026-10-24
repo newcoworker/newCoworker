@@ -232,5 +232,6 @@ describe("AiFlow worker wires the shared copy, not an all-4xx undialable line", 
 
   it("still keys send_sms on a stable per-run+step logical key (encoded at the client)", () => {
     expect(worker).toContain("idempotencyKey: `aiflow:${run.id}:${index}`");
+    expect(worker).toContain("`aiflow:${run.id}:${index}:${action.idempotencySuffix}`");
   });
 });

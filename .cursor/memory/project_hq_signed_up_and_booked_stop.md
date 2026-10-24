@@ -26,4 +26,4 @@ A trunk `goal` ahead of the current step cancels a pending wait and later sends 
 }
 ```
 
-Live HQ flow `9686a395-fc10-48da-a201-436983ee0650` (Meta lead follow-up) still watches only `appointment_booked` on `s_goal_booked`. Do not patch that row from a code PR. The exact events edit is in the PR that shipped this. README section "Stopping a follow-up when a lead signs up or books".
+Live HQ flow `9686a395-fc10-48da-a201-436983ee0650` (Meta lead follow-up) already watches `appointment_booked`, tag `Signed up`, and tag `Booked` on `s_goal_booked` (confirmed 2026-10-23). Do not strip those events. The opening text is the questionnaire. `s_wait_reply` and `s_followup_book` (the booking text) are still on the live row, and `stopOnResponse` is not set. `scripts/oneshot/patch-hq-meta-lead-cadence.ts` replaces that wait and booking text with a stored `follow_up_cadence` step and saves the keep-following-up schedule. Merge does not apply it. README section "Stopping a follow-up when a lead signs up or books".
