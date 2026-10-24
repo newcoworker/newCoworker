@@ -653,6 +653,15 @@ function newStep(type: FlowStep["type"], examples: AiFlowExampleCopy): FlowStep 
       return { id, type, minutes: 300 };
     case "wait_for_reply":
       return { id, type, phoneVar: examples.contactVar, saveAs: "reply_text", timeoutMinutes: 300 };
+    case "follow_up_cadence":
+      return {
+        id,
+        type,
+        source: "stored",
+        phoneVar: examples.contactVar,
+        emailVar: "lead_email",
+        nameVar: "lead_name"
+      };
     case "place_ai_call":
       return {
         id,
@@ -6081,6 +6090,30 @@ function StepFields({
           value={step.noteTemplate ?? ""}
           onChange={(v) => patchStep(index, { noteTemplate: v.trim() ? v : undefined })}
           help="Carried on the tag-change event as its note line ({{trigger.note}} in any flow the tag starts): how this step explains itself to the flow it triggers."
+        />
+      </div>
+    );
+  }
+  if (step.type === "follow_up_cadence") {
+    return (
+      <div className="space-y-2">
+        <p className="text-xs text-parchment/50">
+          The schedule and the wording live under Settings, Business. This step reads that saved schedule. It does not keep its own cadence. It stops when the person replies or opts out.
+        </p>
+        <Field
+          label="Phone variable"
+          value={step.phoneVar ?? ""}
+          onChange={(v) => patchStep(index, { phoneVar: v.trim() ? v.trim() : undefined })}
+        />
+        <Field
+          label="Email variable"
+          value={step.emailVar ?? ""}
+          onChange={(v) => patchStep(index, { emailVar: v.trim() ? v.trim() : undefined })}
+        />
+        <Field
+          label="Name variable"
+          value={step.nameVar ?? ""}
+          onChange={(v) => patchStep(index, { nameVar: v.trim() ? v.trim() : undefined })}
         />
       </div>
     );

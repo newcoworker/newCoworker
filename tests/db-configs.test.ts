@@ -349,4 +349,18 @@ describe("db/configs", () => {
     expect(upsertChain.upsert).toHaveBeenCalled();
     expect(createSupabaseServiceClient).not.toHaveBeenCalled();
   });
+
+  it("patchBusinessConfig writes the lead follow-up schedule", async () => {
+    const { db, updateChain } = raceSafeDb();
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
+    const schedule = { version: 1, preset: "first_week", touches: [] };
+    await patchBusinessConfig("biz", { lead_follow_up_cadence: schedule });
+    expect(updateChain.update).toHaveBeenCalledWith(
+      expect.objectContaining({ lead_follow_up_cadence: schedule })
+    );
+    await patchBusinessConfig("biz", { lead_follow_up_cadence: null });
+    expect(updateChain.update).toHaveBeenLastCalledWith(
+      expect.objectContaining({ lead_follow_up_cadence: null })
+    );
+  });
 });

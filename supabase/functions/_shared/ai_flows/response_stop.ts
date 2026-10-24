@@ -28,6 +28,7 @@
  * by validateDefinitionSemantics, so the two reply reactions never compete
  * on one flow.
  */
+import { emailIlikePattern } from "../contact_key.ts";
 import { isTestModeTrigger } from "./test_mode.ts";
 
 /** `context.canceled.by` marker for a stop-on-response cancel. */
@@ -122,6 +123,50 @@ export async function stopRunsOnResponse(
     return { stoppedRuns: stopped };
   } catch (e) {
     console.error("stopRunsOnResponse", e);
+    return NOOP;
+  }
+}
+
+/**
+ * Cancel pending stop-on-response runs for a person who emailed back.
+ * The address is matched with a filter, never spliced into an or() string:
+ * commas and dots in an email break that filter. Never throws.
+ */
+export async function stopRunsOnEmailResponse(
+  supabase: AnyClient,
+  businessId: string,
+  leadEmail: string
+): Promise<ResponseStopResult> {
+  const email = leadEmail.trim().toLowerCase();
+  if (!email || !email.includes("@")) return NOOP;
+  try {
+    const { data, error } = await supabase
+      .from("ai_flow_runs")
+      .select("id, flow_id, status, context, revision")
+      .eq("business_id", businessId)
+      .in("status", [...STOPPABLE_STATUSES])
+      .filter("context->vars->>lead_email", "ilike", emailIlikePattern(email))
+      .limit(MAX_RUNS_PER_EVENT);
+    if (error) {
+      console.error("response_stop: email run lookup", error);
+      return NOOP;
+    }
+    const runs = ((data ?? []) as CandidateRun[]).filter(
+      (r) => !isTestModeTrigger(r.context?.trigger as Record<string, unknown> | undefined)
+    );
+    if (runs.length === 0) return NOOP;
+    const stopFlowIds = await loadStopOnResponseFlowIds(supabase, [
+      ...new Set(runs.map((r) => r.flow_id))
+    ]);
+    if (stopFlowIds.size === 0) return NOOP;
+    let stopped = 0;
+    for (const run of runs) {
+      if (!stopFlowIds.has(run.flow_id)) continue;
+      if (await cancelRun(supabase, run)) stopped += 1;
+    }
+    return { stoppedRuns: stopped };
+  } catch (e) {
+    console.error("stopRunsOnEmailResponse", e);
     return NOOP;
   }
 }

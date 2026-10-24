@@ -45,7 +45,10 @@ function flowsDb(result: { data: unknown; error: unknown }) {
   // loadTenantEmailFlows chains .select().eq().eq().is().or(); the .or (which
   // admits flows whose EXTRA triggers include tenant_email) is the terminal.
   builder.or = vi.fn(() => Promise.resolve(result));
-  return { from: vi.fn(() => builder) };
+  builder.filter = vi.fn(() => builder);
+  builder.in = vi.fn(() => builder);
+  builder.limit = vi.fn(() => builder);
+  return { from: vi.fn(() => builder), filter: builder.filter };
 }
 
 const PAYLOAD = {
@@ -151,6 +154,7 @@ describe("processInboundTenantEmail", () => {
     const res = await processInboundTenantEmail(PAYLOAD, db as never);
 
     expect(res).toEqual({ matched: true, businessId: "biz-1", enqueued: 2 });
+    expect(db.filter).toHaveBeenCalledWith("context->vars->>lead_email", "ilike", "jane@example.com");
     expect(enqueueAiFlowRun).toHaveBeenCalledTimes(2);
     expect(enqueueAiFlowRun).toHaveBeenCalledWith(
       expect.objectContaining({ businessId: "biz-1", flowId: "flow-match", dedupeKey: "email:<msg-1@example.com>" }),

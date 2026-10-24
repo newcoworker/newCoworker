@@ -109,6 +109,7 @@ const STEP_TONES: Record<StepType, NodeTone> = {
   check_calendar: "read",
   route_to_team: "comm",
   warm_call: "voice",
+  follow_up_cadence: "comm",
   browse_action: "read",
   recall_url: "read",
   upsert_customer: "read",
@@ -159,6 +160,7 @@ const STEP_ICONS: Record<StepType, ReactNode> = {
   check_calendar: <CalendarDays className="h-4 w-4" />,
   route_to_team: <Users className="h-4 w-4" />,
   warm_call: <Phone className="h-4 w-4" />,
+  follow_up_cadence: <Hourglass className="h-4 w-4" />,
   browse_action: <Globe className="h-4 w-4" />,
   recall_url: <Link2 className="h-4 w-4" />,
   upsert_customer: <UserPlus className="h-4 w-4" />,
@@ -314,6 +316,8 @@ function stepSubtitle(step: FlowStep): string {
       const target = step.toRef?.label ?? step.toE164 ?? "";
       return `next call → ${target} · for ${formatDurationMinutes(step.windowMinutes ?? 20)}`;
     }
+    case "follow_up_cadence":
+      return "until they reply or say stop";
   }
 }
 

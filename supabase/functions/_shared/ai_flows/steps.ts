@@ -851,6 +851,19 @@ export type StepAction =
     }
   | {
       /**
+       * Follow-up series. The planner only resolves who the lead is. The
+       * worker loads the schedule, decides the next touch, and re-parks.
+       */
+      kind: "follow_up_cadence";
+      stepId: string;
+      source: "stored" | "inline";
+      phone: string;
+      email: string;
+      name: string;
+      cadence?: unknown;
+    }
+  | {
+      /**
        * Place an outbound AI call and PARK the run until it ends. The planner
        * resolves the callee phone and renders the persona/pre-alert templates;
        * the worker owns the IO (dial ledger, origination call, park). The
@@ -2070,6 +2083,25 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
           ...(step.timezone ? { timezone: step.timezone } : {}),
           ...(untilIso !== undefined ? { untilIso } : {}),
           marker
+        }
+      };
+    }
+    case "follow_up_cadence": {
+      const raw = (key: string | undefined) => {
+        if (!key) return "";
+        const value = scope.vars?.[key];
+        return typeof value === "string" ? value.trim() : "";
+      };
+      return {
+        ok: true,
+        action: {
+          kind: "follow_up_cadence",
+          stepId: step.id,
+          source: step.source ?? "stored",
+          phone: raw(step.phoneVar),
+          email: raw(step.emailVar),
+          name: raw(step.nameVar),
+          ...(step.cadence !== undefined ? { cadence: step.cadence } : {})
         }
       };
     }

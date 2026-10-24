@@ -31,6 +31,7 @@ import {
   resolveFromMatchesRefValues,
   type ContactRefSupabase
 } from "../../../supabase/functions/_shared/ai_flows/contact_ref";
+import { stopRunsOnEmailResponse } from "../../../supabase/functions/_shared/ai_flows/response_stop";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -140,6 +141,9 @@ export async function processInboundTenantEmail(
   }
 
   const fromEmail = bareEmail(payload.from);
+  // A person who emails back stops a parked follow-up the same way a text
+  // does. Best-effort: a lookup failure must not drop the inbound mail.
+  await stopRunsOnEmailResponse(db, businessId, fromEmail);
   // First image attachment → {{trigger.image}} (an `email-attachments:<path>`
   // ref the AiFlow worker can resolve as a generate_image edit source).
   const firstImage = ownAttachments.find((a) =>

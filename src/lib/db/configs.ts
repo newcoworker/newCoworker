@@ -65,6 +65,11 @@ export type ConfigRow = {
    * default for this business.
    */
   sales_playbook?: string | null;
+  /**
+   * Saved lead follow-up schedule. Null or absent means the built-in
+   * first week. The follow_up_cadence step reads this on every touch.
+   */
+  lead_follow_up_cadence?: unknown;
   rowboat_project_id?: string | null;
   updated_at: string;
 };
@@ -113,6 +118,8 @@ export async function patchBusinessConfig(
     sales_mode_enabled?: boolean;
     /** Null clears a customized playbook back to the generated default. */
     sales_playbook?: string | null;
+    /** Null clears a saved schedule back to the built-in first week. */
+    lead_follow_up_cadence?: unknown;
   },
   client?: SupabaseClient
 ): Promise<void> {
@@ -133,7 +140,7 @@ export async function patchBusinessConfig(
     );
   if (insertError) throw new Error(`patchBusinessConfig(ensure): ${insertError.message}`);
 
-  const updatePayload: Record<string, string | number | boolean | null | WebsiteCrawlReport> = {
+  const updatePayload: Record<string, string | number | boolean | null | WebsiteCrawlReport | object> = {
     updated_at: new Date().toISOString()
   };
   if (patch.soul_md !== undefined) updatePayload.soul_md = patch.soul_md;
@@ -158,6 +165,9 @@ export async function patchBusinessConfig(
   }
   if (patch.sales_playbook !== undefined) {
     updatePayload.sales_playbook = patch.sales_playbook;
+  }
+  if (patch.lead_follow_up_cadence !== undefined) {
+    updatePayload.lead_follow_up_cadence = patch.lead_follow_up_cadence as object | null;
   }
 
   const { error: updateError } = await db
