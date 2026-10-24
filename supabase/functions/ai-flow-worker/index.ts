@@ -148,6 +148,7 @@ import {
   CALL_NOT_PLACED_SENTINEL,
   MAX_WAIT_MINUTES,
   SHARE_URL_TOKEN,
+  emailExtractTransportOutcome,
   planStep,
   stepOverridesFlowTimeWindow,
   type StepAction
@@ -4990,8 +4991,20 @@ async function emailExtractStep(
 ): Promise<StepOutcome> {
   const base = Deno.env.get("AIFLOW_PLATFORM_URL") ?? "";
   const token = Deno.env.get("ROWBOAT_GATEWAY_TOKEN") ?? "";
+  // continueOnFailure turns a mailbox or extraction failure into a skip so a
+  // read that sits before the team offer cannot dead-letter the lead. A clean
+  // no-match already continues. Retryable faults still throw when the flag
+  // is off, so an ordinary mailbox read keeps its retry.
+  const blocked = (error: string, retry: boolean): StepOutcome => {
+    if (action.continueOnFailure === true) {
+      console.warn(`${error} (continuing so a later offer is not blocked)`);
+      return emailExtractTransportOutcome(true, error);
+    }
+    if (retry) throw new Error(error);
+    return emailExtractTransportOutcome(false, error);
+  };
   if (!base || !token) {
-    return { kind: "fail", error: "email_extract: platform proxy not configured for mailbox read" };
+    return blocked("email_extract: platform proxy not configured for mailbox read", false);
   }
   let res: Response;
   try {
@@ -5007,14 +5020,16 @@ async function emailExtractStep(
       })
     });
   } catch (e) {
-    throw new Error(
-      `email_extract: mailbox read request failed: ${e instanceof Error ? e.message : String(e)}`
+    return blocked(
+      `email_extract: mailbox read request failed: ${e instanceof Error ? e.message : String(e)}`,
+      true
     );
   }
-  // 5xx = provider/transport fault → throw so the run retries.
+  // 5xx = provider/transport fault → throw so the run retries, unless this
+  // read is allowed to continue.
   if (res.status >= 500) {
     const t = await res.text().catch(() => "");
-    throw new Error(`email_extract: mailbox read ${res.status}: ${t.slice(0, 200)}`);
+    return blocked(`email_extract: mailbox read ${res.status}: ${t.slice(0, 200)}`, true);
   }
   const payload = (await res.json().catch(() => null)) as
     | { ok?: boolean; detail?: string; data?: { found?: boolean; bodyText?: string } }
@@ -5022,7 +5037,7 @@ async function emailExtractStep(
   // ok:false on a 2xx is a permanent setup error (connection missing / wrong type
   // / bad args) → fail without retrying.
   if (!payload || payload.ok !== true) {
-    return { kind: "fail", error: `email_extract: ${payload?.detail ?? "mailbox read rejected"}` };
+    return blocked(`email_extract: ${payload?.detail ?? "mailbox read rejected"}`, false);
   }
   const data = payload.data;
   // No matching email yet (the alert may still be in flight): this is a fallback,
@@ -5047,8 +5062,8 @@ async function emailExtractStep(
   try {
     extracted = await extractFieldsOrRecover(supabase, run, scope, action.fields, data.bodyText);
   } catch (e) {
-    if (e instanceof SpendCapError) return { kind: "fail", error: `email_extract: ${e.message}` };
-    throw e;
+    if (e instanceof SpendCapError) return blocked(`email_extract: ${e.message}`, false);
+    return blocked(`email_extract: ${e instanceof Error ? e.message : String(e)}`, true);
   }
 
   const raw: Record<string, string> = {};

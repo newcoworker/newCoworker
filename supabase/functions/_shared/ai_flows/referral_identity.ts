@@ -440,19 +440,24 @@ export function leadNoticeSkipReason(args: {
 }
 
 const NO_PHONE_REWRITES: Array<[RegExp, (phone: string) => string]> = [
+  [/also has no phone in the notification email or the portal/gi, (phone) => `phone ${phone}`],
+  [/no phone or email in the notification email or the portal(?: yet)?/gi, (phone) => `phone ${phone}`],
+  [/no phone in the notification email or the portal/gi, (phone) => `phone ${phone}`],
   [/no phone after four checks/gi, (phone) => `phone ${phone}`],
   [/no phone or email yet/gi, (phone) => `phone ${phone}`],
   [/still no phone or email/gi, (phone) => `phone ${phone}`],
   [/no phone or email on the card/gi, (phone) => `phone ${phone}`],
-  [/no phone or email in the notification email or the portal(?: yet)?/gi, (phone) => `phone ${phone}`],
-  [/\bno phone\b/gi, (phone) => `phone ${phone}`]
+  [/also has no phone/gi, (phone) => `phone ${phone}`]
 ];
 
 /**
- * A message that says the seller has no phone is wrong once any source
+ * A known false claim that the seller has no phone is wrong once any source
  * extracted one (Anthony R., Oct 22 2026: the email had the phone and the
- * team text still said there was none). The phone replaces that claim.
- * Text with no such claim is returned unchanged.
+ * team text still said there was none). Only those claims are replaced.
+ * A bare "no phone", "no phone number", or a preference such as "prefers
+ * email, no phone" is left alone. Call this on the template before
+ * placeholders expand, so a value that arrived inside a variable is not
+ * rewritten.
  */
 export function reconcileNoPhoneClaim(
   text: string,

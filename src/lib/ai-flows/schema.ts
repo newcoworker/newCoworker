@@ -982,6 +982,11 @@ const nonBranchStepMembers = [
     lookbackMinutes: z.number().int().min(1).max(1440).optional(),
     fields: z.array(extractFieldSchema).min(1).max(MAX_EXTRACT_FIELDS),
     fillOnlyEmpty: z.boolean().optional(),
+    // A mailbox or extraction failure records a skip and the run continues.
+    // The HomeLight reads that sit before the team offer set this, so a down
+    // mailbox does not dead-letter the lead. A clean no-match already
+    // continues either way.
+    continueOnFailure: z.boolean().optional(),
     // What to write when NO mailbox message matches at all. Without this the
     // step writes NOTHING on a no-match ({found:false}), which is invisible to
     // downstream gates: a retry rung gated on `status equals "missing"` never

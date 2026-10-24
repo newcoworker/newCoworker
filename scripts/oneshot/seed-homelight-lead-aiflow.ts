@@ -234,6 +234,7 @@ export function buildDefinition(opts: {
               matchTemplates: ["{{vars.lead_first_name}}"],
               lookbackMinutes: opts.emailLookbackMinutes,
               fillOnlyEmpty: false,
+              continueOnFailure: true,
               fields: [
                 {
                   name: "lead_phone",

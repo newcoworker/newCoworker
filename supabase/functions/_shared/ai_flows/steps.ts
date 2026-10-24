@@ -320,6 +320,11 @@ export type StepAction =
       fields: ExtractField[];
       fillOnlyEmpty: boolean;
       /**
+       * When true, the worker records a mailbox or extraction failure as a
+       * skip and continues the run. See FlowStep.continueOnFailure.
+       */
+      continueOnFailure?: boolean;
+      /**
        * Written (into still-empty vars only) when NO message matches, so
        * downstream gates can see "looked and found nothing" instead of an
        * unset var that no equals/contains gate can match.
@@ -1030,6 +1035,29 @@ function leadFacingCopy(text: string): string {
 }
 
 /**
+ * A mailbox or extraction failure on an email_extract. When the step opted
+ * in with continueOnFailure, the run records a skip and continues, so a
+ * later team offer still goes out. Otherwise the failure stands.
+ */
+export function emailExtractTransportOutcome(
+  continueOnFailure: boolean,
+  error: string
+):
+  | { kind: "fail"; error: string }
+  | {
+      kind: "ok";
+      skipped: true;
+      result: { skipped: "mailbox_unavailable"; error: string };
+    } {
+  if (!continueOnFailure) return { kind: "fail", error };
+  return {
+    kind: "ok",
+    skipped: true,
+    result: { skipped: "mailbox_unavailable", error }
+  };
+}
+
+/**
  * Plan the one side effect for a step. Pure: never performs IO, only decides
  * WHAT the worker should do and validates that the inputs the step needs are
  * present in scope. Returns `{ ok: false }` for a recoverable "missing input"
@@ -1167,6 +1195,7 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
           lookbackMinutes: Math.max(1, Math.round(step.lookbackMinutes ?? 60)),
           fields: step.fields,
           fillOnlyEmpty: step.fillOnlyEmpty === true,
+          ...(step.continueOnFailure === true ? { continueOnFailure: true } : {}),
           ...(step.noMatchVars && Object.keys(step.noMatchVars).length > 0
             ? { noMatchVars: step.noMatchVars }
             : {})

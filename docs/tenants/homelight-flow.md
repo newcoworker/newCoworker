@@ -342,7 +342,9 @@ a key to accept it. Everything downstream follows from that:
   `homelight-email-primary-definition.ts` (Oct 24 2026) read the email right
   after the alert (`email_now`), read it again just after the contact card
   and before the team offer, and still offer the team the phone, email,
-  address, and claim link when the claim is not confirmed. The claim click
+  address, and claim link when the claim is not confirmed. A mailbox
+  failure on those two reads is recorded and the run continues, so the
+  offer still goes out. The claim click
   also tries `[data-test="submit-claim-referral"]` and "Claim referral", and
   continues when the button is missing. The same first name, price, and city
   within 12 hours collapse to one run. Team and lead texts send once per
@@ -350,8 +352,11 @@ a key to accept it. Everything downstream follows from that:
   far. A later "contact just arrived" team text is skipped when that offer
   already included a real phone (the offer and the reveal are different
   slots, so the phone stamp is what collapses them). A phone that shows up
-  only on a later read still sends. A sentence that says there is no phone is rewritten once any source
-  extracted one. Merge does not apply it. Dry-run:
+  only on a later read still sends. The known false claims ("no phone after
+  four checks", and the same claim about the notification email or the
+  portal) are rewritten in the template once any source extracted a phone.
+  A bare "no phone", "no phone number", or a note that arrived inside a
+  variable is left alone. Merge does not apply it. Dry-run:
   `npx tsx scripts/oneshot/homelight-email-primary.ts`. Apply after merge
   with `--apply`. The CSS fallback is ignored until
   `tsx debug/redeploy-aiflow-render.ts --business-id 621a5b0d-c2ad-449f-9d74-9d50e7b27fa3`.

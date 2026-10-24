@@ -452,13 +452,33 @@ describe("lead notices", () => {
       "no phone or email on the card",
       "no phone or email in the notification email or the portal yet",
       "no phone or email in the notification email or the portal",
-      "has no phone"
+      "no phone in the notification email or the portal",
+      "also has no phone in the notification email or the portal",
+      "also has no phone",
+      "has no phone",
+      "no phone number",
+      "prefers email, no phone"
     ].join(". ");
     const rewritten = reconcileNoPhoneClaim(blob, { lead_phone: "  +16025550100  " });
-    expect(rewritten).not.toMatch(/no phone/i);
+    expect(rewritten).not.toMatch(/no phone after four checks/i);
+    expect(rewritten).not.toMatch(/no phone or email/i);
+    expect(rewritten).not.toMatch(/also has no phone/i);
+    expect(rewritten).not.toMatch(/no phone in the notification email/i);
+    expect(rewritten).toContain("has no phone");
+    expect(rewritten).toContain("no phone number");
+    expect(rewritten).toContain("prefers email, no phone");
     expect(rewritten).toContain("+16025550100");
+    expect(
+      reconcileNoPhoneClaim("no phone after four checks", {
+        lead_phone: "none",
+        invitee_phone: "+16025550111"
+      })
+    ).toBe("phone +16025550111");
     expect(reconcileNoPhoneClaim("no phone", { lead_phone: "none", invitee_phone: "+16025550111" })).toBe(
-      "phone +16025550111"
+      "no phone"
+    );
+    expect(reconcileNoPhoneClaim("reply 'no phone' if you cannot reach them", { lead_phone: "+16025550100" })).toBe(
+      "reply 'no phone' if you cannot reach them"
     );
   });
 

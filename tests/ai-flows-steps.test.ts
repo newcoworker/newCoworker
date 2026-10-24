@@ -3,6 +3,7 @@ import {
   MATH_NOT_A_NUMBER,
   SHARE_URL_TOKEN,
   computeMath,
+  emailExtractTransportOutcome,
   planStep,
   type StepScope
 } from "../supabase/functions/_shared/ai_flows/steps";
@@ -1122,6 +1123,27 @@ describe("planStep: email_extract", () => {
     expect(r.ok && r.action.kind === "email_extract" && r.action.lookbackMinutes).toBe(60);
     expect(r.ok && r.action.kind === "email_extract" && r.action.fillOnlyEmpty).toBe(false);
     expect(r.ok && r.action.kind === "email_extract" && r.action.fromContains).toBe("");
+    expect(r.ok && r.action.kind === "email_extract" && r.action.continueOnFailure).toBeUndefined();
+  });
+  it("carries continueOnFailure only when the step opts in", () => {
+    const r = planStep({ ...base, continueOnFailure: true }, { vars: {} });
+    expect(r.ok && r.action.kind === "email_extract" && r.action.continueOnFailure).toBe(true);
+    const off = planStep({ ...base, continueOnFailure: false }, { vars: {} });
+    expect(off.ok && off.action.kind === "email_extract" && off.action.continueOnFailure).toBeUndefined();
+  });
+});
+
+describe("emailExtractTransportOutcome", () => {
+  it("fails the step unless the read is allowed to continue", () => {
+    expect(emailExtractTransportOutcome(false, "mailbox down")).toEqual({
+      kind: "fail",
+      error: "mailbox down"
+    });
+    expect(emailExtractTransportOutcome(true, "mailbox down")).toEqual({
+      kind: "ok",
+      skipped: true,
+      result: { skipped: "mailbox_unavailable", error: "mailbox down" }
+    });
   });
 });
 

@@ -6,9 +6,10 @@
  * has the phone, the email, and the street. This patch reads that email
  * before the portal, reads it again after the contact card and before the
  * team offer, and still offers the team the lead when the claim click does
- * not confirm. The claim click also tries HomeLight's own submit control
- * and continues when the button is gone, so a miss does not dead-letter
- * the run.
+ * not confirm. Those two mailbox reads continue when the mailbox itself
+ * fails, so a down inbox does not dead-letter the lead before the offer.
+ * The claim click also tries HomeLight's own submit control and continues
+ * when the button is gone, so a miss does not dead-letter the run.
  *
  * Pure and idempotent. No database, no network. A second call returns no edits.
  */
@@ -142,6 +143,10 @@ function insertEmailNow(steps: Step[], edits: string[]): void {
     if (existing && tuneAddressField(existing, EMAIL_ADDRESS_DESCRIPTION)) {
       edits.push(`${EMAIL_NOW_ID}: street address comes from the notification email`);
     }
+    if (existing && existing.continueOnFailure !== true) {
+      existing.continueOnFailure = true;
+      edits.push(`${EMAIL_NOW_ID}: a mailbox failure does not block the team offer`);
+    }
     return;
   }
   const source = sourceEmail(steps);
@@ -152,6 +157,7 @@ function insertEmailNow(steps: Step[], edits: string[]): void {
   created.id = EMAIL_NOW_ID;
   delete created.when;
   created.fillOnlyEmpty = false;
+  created.continueOnFailure = true;
   created.lookbackMinutes = typeof source.lookbackMinutes === "number" ? source.lookbackMinutes : 240;
   tuneAddressField(created, EMAIL_ADDRESS_DESCRIPTION);
   steps.splice(alertAt + 1, 0, created);
@@ -175,10 +181,16 @@ function placeRecheck(steps: Step[], edits: string[]): void {
     (step.fields ?? []).some(
       (field) => field.name === "lead_address" && field.description === EMAIL_ADDRESS_DESCRIPTION
     );
-  if (placed && tuned) return;
+  if (placed && tuned && step.continueOnFailure === true) return;
+  if (placed && tuned) {
+    step.continueOnFailure = true;
+    edits.push(`${id}: a mailbox failure does not block the team offer`);
+    return;
+  }
   const [moved] = steps.splice(current, 1);
   delete moved.when;
   moved.fillOnlyEmpty = true;
+  moved.continueOnFailure = true;
   if (typeof moved.lookbackMinutes !== "number") moved.lookbackMinutes = 240;
   tuneAddressField(moved, EMAIL_ADDRESS_DESCRIPTION);
   const anchorNow = trunkIndex(steps, anchorId);
@@ -372,9 +384,13 @@ export function homeLightEmailPrimaryApplied(def: unknown): boolean {
     });
     return !saw || ok;
   })();
+  const mailboxOptional =
+    steps[emailNow]?.continueOnFailure === true &&
+    (recheck < 0 || steps[recheck]?.continueOnFailure === true);
   return (
     emailNow > alert &&
     emailNow >= 0 &&
+    mailboxOptional &&
     (card < 0 || (recheck === card + 1 && (offer < 0 || recheck < offer))) &&
     claimOk &&
     Array.isArray(fields) &&

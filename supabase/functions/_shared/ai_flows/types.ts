@@ -597,6 +597,12 @@ export type FlowStep =
       /** When true, a field is written only if its var is currently empty/"none" (backfill, never clobber). */
       fillOnlyEmpty?: boolean;
       /**
+       * When true, a mailbox or extraction failure records a skip and the run
+       * continues. Set on a read that sits before an offer, so a down mailbox
+       * does not dead-letter the lead. A clean no-match already continues.
+       */
+      continueOnFailure?: boolean;
+      /**
        * Written when NO mailbox message matches at all. Without this a no-match
        * writes NOTHING, which downstream `equals "missing"` gates cannot see
        * (the var does not exist). Applied only where the var is still empty,

@@ -251,15 +251,18 @@ export function renderTemplate(
   // (planner and worker) says the real time left. Other templates skip this.
   const clock = reminderScopeForTemplate(template, scope);
   const active = clock?.scope ?? scope;
+  const vars = (active as { vars?: Record<string, unknown> }).vars;
+  // Rewrite the author's known false claims before placeholders expand.
+  // A variable value (a seller note that says "no phone") is not rewritten,
+  // and a template that does not use those claims is unchanged.
+  const source = reconcileNoPhoneClaim(template, vars);
   const rendered = !opts?.collapseEmpty
-    ? template.replace(PLACEHOLDER_RE, (_full, path: string) => placeholderValue(active, path))
-    : template.replace(PLACEHOLDER_WITH_WS_RE, (_full, ws: string, path: string) => {
+    ? source.replace(PLACEHOLDER_RE, (_full, path: string) => placeholderValue(active, path))
+    : source.replace(PLACEHOLDER_WITH_WS_RE, (_full, ws: string, path: string) => {
         const value = placeholderValue(active, path);
         return value === "" ? "" : ws + value;
       });
-  const text = clock ? applyCoupleOfHours(rendered, clock.phrase) : rendered;
-  const vars = (active as { vars?: Record<string, unknown> }).vars;
-  return reconcileNoPhoneClaim(text, vars);
+  return clock ? applyCoupleOfHours(rendered, clock.phrase) : rendered;
 }
 
 /**

@@ -51,6 +51,9 @@ describe("HomeLight email-primary patch", () => {
     const emailNow = find(def, "email_now");
     expect(emailNow?.fillOnlyEmpty).toBe(false);
     expect(emailNow?.when).toBeUndefined();
+    expect(emailNow?.continueOnFailure).toBe(true);
+    const recheck = find(def, "unclaimed_email_read");
+    expect(recheck?.continueOnFailure).toBe(true);
 
     const click = find(def, "claim_click") as {
       continueWhenMissingControl?: boolean;
@@ -83,6 +86,24 @@ describe("HomeLight email-primary patch", () => {
     expect(never).not.toContain("also has no phone.");
   });
 
+  it("lets a later run mark an already-placed mailbox read as optional", () => {
+    const def = structuredClone(live);
+    patchDefinition(def);
+    const emailNow = find(def, "email_now");
+    const recheck = find(def, "unclaimed_email_read");
+    delete emailNow?.continueOnFailure;
+    delete recheck?.continueOnFailure;
+    expect(homeLightEmailPrimaryApplied(def)).toBe(false);
+    expect(patchDefinition(def)).toEqual([
+      "email_now: a mailbox failure does not block the team offer",
+      "unclaimed_email_read: a mailbox failure does not block the team offer"
+    ]);
+    expect(emailNow?.continueOnFailure).toBe(true);
+    expect(recheck?.continueOnFailure).toBe(true);
+    expect(homeLightEmailPrimaryApplied(def)).toBe(true);
+    expect(patchDefinition(def)).toEqual([]);
+  });
+
   it("rejects a definition with no steps", () => {
     expect(() => patchDefinition({} as { steps: never[] })).toThrow(/steps/);
   });
@@ -109,6 +130,8 @@ describe("HomeLight email-primary patch", () => {
     const ids = def.steps.map((step) => step.id);
     expect(ids.indexOf("email_now")).toBeGreaterThan(ids.indexOf("alert"));
     expect(ids.indexOf("email_now")).toBeLessThan(ids.indexOf("route"));
+    const emailNow = def.steps.find((step) => step.id === "email_now") as { continueOnFailure?: boolean };
+    expect(emailNow.continueOnFailure).toBe(true);
     expect(def.options?.alertOnRunFailure).toBe(true);
     expect(def.options?.idempotentLeadMessages).toBe(true);
     const offer = def.steps.find((step) => step.id === "route") as { offerTemplate?: string };
