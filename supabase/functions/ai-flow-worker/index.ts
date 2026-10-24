@@ -5419,9 +5419,9 @@ async function browseActionStepAttempt(
       );
       return { kind: "ok", result: { skipped: "claim_call_arrived" } };
     }
-    if (!homeLightClaimClickedAt(scope)) {
-      scope.vars.homelight_claim_clicked_at = new Date().toISOString();
-    }
+    // Do not stamp here. Login and navigation still have to run, and an
+    // unlinked call in that gap can belong to a different lead. The stamp
+    // is written after the render returns, once the Claim click has run.
   }
 
   // Standard+ gate before the missing-sidecar message so Starter gets a
@@ -5846,6 +5846,13 @@ async function browseActionStepAttempt(
       kind: "fail",
       error: `browse_action: only ${parsed.actionsCompleted} of ${action.actions.length} actions completed`
     };
+  }
+
+  // The Claim click has run (every action completed, which is after login).
+  // An unlinked call only counts from here, so a ring during login is not
+  // this lead. A later claim_again still sees a call that arrives after this.
+  if (claimClick && !homeLightClaimClickedAt(scope)) {
+    scope.vars.homelight_claim_clicked_at = new Date().toISOString();
   }
 
   // Audit screenshot of the page AFTER the actions, captured on every browse so

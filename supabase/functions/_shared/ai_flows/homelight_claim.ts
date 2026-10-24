@@ -92,9 +92,9 @@ export function isHomeLightClaimClick(step: {
  * started at or after the run, and it belongs to this run.
  *
  * A call already linked to this run counts. A call linked to another run
- * does not. An unlinked call counts only after this run's own claim click
- * (`clickedAt`): before that click it can belong to a different lead that
- * started ringing while this run was still opening the page.
+ * does not. An unlinked call counts only after this run's claim click has
+ * finished (`clickedAt` is when that browse returns, after login). A ring
+ * while the page is still logging in can belong to a different lead.
  */
 export function inboundClaimCallCounts(args: {
   fromE164?: string | null;
