@@ -101,6 +101,18 @@ describe("parseStandingAlertInstruction", () => {
     expect(
       parseStandingAlertInstruction("From now on, notifications should include the phone")?.fields
     ).toEqual(["phone"]);
+    expect(
+      parseStandingAlertInstruction(
+        "Next time please let me know if it's a buyer lead or a seller lead. Next time please let me know the address."
+      )?.fields
+    ).toEqual(["lead_type", "address"]);
+    expect(
+      parseStandingAlertInstruction(
+        "Is this a buyer lead or a seller lead and can you please tell me this every time?"
+      )?.fields
+    ).toEqual(["lead_type"]);
+    expect(parseStandingAlertInstruction("Next time, call buyers back")).toBeNull();
+    expect(parseStandingAlertInstruction("Please let me know the address")).toBeNull();
     expect(parseStandingAlertInstruction(`Always include the address on alerts. ${"a".repeat(2000)}`)?.instruction).toHaveLength(2000);
     expect(mergeAlertFields([["source"], ["lead_type", "price"]])).toEqual([
       "lead_type",
