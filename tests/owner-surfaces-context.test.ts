@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 
 vi.mock("@/lib/supabase/server", () => ({ createSupabaseServiceClient: vi.fn() }));
+vi.mock("@/lib/owner-alerts/lead-facts", () => ({
+  loadRecentLeadFactsBlock: vi.fn(async () => null)
+}));
 
 import {
   OWNER_SURFACE_SETTING_KEYS,
@@ -10,6 +13,7 @@ import {
 } from "@/lib/owner-surfaces/context";
 import { ownerTurnSurface } from "@/lib/owner-surfaces/turn-surfaces";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import { loadRecentLeadFactsBlock } from "@/lib/owner-alerts/lead-facts";
 import type { SurfaceSpeaker } from "@/lib/owner-surfaces/speaker";
 
 /**
@@ -75,6 +79,23 @@ describe("loadOwnerSurfaceContext", () => {
     expect(ctx.bookingLinkLine).toBe("BOOKING");
     expect(ctx.mailFromAddresses).toEqual(["a@b.co", "c@d.co"]);
     expect(ctx.timezone).toBe("America/Toronto");
+  });
+
+  it("appends recent lead facts when a run has them", async () => {
+    vi.mocked(loadRecentLeadFactsBlock).mockResolvedValueOnce("RECENT LEAD FACTS\n- Seller");
+    const ctx = await loadOwnerSurfaceContext(BIZ, ownerTurnSurface("whatsapp"), OWNER, deps());
+    expect(ctx.businessContextBlock).toBe("CONTEXT\n\nRECENT LEAD FACTS\n- Seller");
+  });
+
+  it("uses lead facts alone when the business block is empty", async () => {
+    vi.mocked(loadRecentLeadFactsBlock).mockResolvedValueOnce("RECENT LEAD FACTS");
+    const ctx = await loadOwnerSurfaceContext(
+      BIZ,
+      ownerTurnSurface("whatsapp"),
+      OWNER,
+      deps({ buildContextBlock: (async () => null) as never })
+    );
+    expect(ctx.businessContextBlock).toBe("RECENT LEAD FACTS");
   });
 
   it("builds the MCP bridge for a verified owner with an email on record", async () => {

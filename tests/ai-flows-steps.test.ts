@@ -1747,7 +1747,7 @@ describe("planStep: notify_owner", () => {
     const step: FlowStep = { id: "n", type: "notify_owner", message: "New lead {{vars.seller_phone}}" };
     expect(planStep(step, { vars: { seller_phone: "+16026866672" } })).toEqual({
       ok: true,
-      action: { kind: "notify_owner", message: "New lead +16026866672" }
+      action: { kind: "notify_owner", message: "Lead type: Unknown\nNew lead +16026866672" } // pragma: allowlist secret
     });
   });
   it("fails when every placeholder is empty and the message is not a lead alert", () => {
@@ -1766,7 +1766,7 @@ describe("planStep: notify_owner", () => {
     };
     expect(planStep(step, { vars: { summary: "" }, trigger: { scheduled_for: "Tuesday" } })).toEqual({
       ok: true,
-      action: { kind: "notify_owner", message: "Weekly update:. Review the dashboard." }
+      action: { kind: "notify_owner", message: "Lead type: Unknown\nWeekly update:. Review the dashboard." }
     });
   });
 
@@ -1805,7 +1805,7 @@ describe("planStep: notify_owner", () => {
       ok: true,
       action: {
         kind: "notify_owner",
-        message: "Sales email",
+        message: "Lead type: Unknown\nSales email",
         cooldown: { stepId: "s_notify_sales", key: "199abc", minutes: 720 }
       }
     });
@@ -1822,7 +1822,15 @@ describe("planStep: notify_owner", () => {
     };
     expect(planStep(step, { vars: {}, trigger: {} })).toEqual({
       ok: true,
-      action: { kind: "notify_owner", message: "Sales email" }
+      action: { kind: "notify_owner", message: "Lead type: Unknown\nSales email" }
+    });
+  });
+
+  it("prints Lead type when the run has no vars object", () => {
+    const step: FlowStep = { id: "n", type: "notify_owner", message: "Hello" };
+    expect(planStep(step, {})).toEqual({
+      ok: true,
+      action: { kind: "notify_owner", message: "Lead type: Unknown\nHello" }
     });
   });
 });
@@ -1849,7 +1857,7 @@ describe("planStep: notify_lead_owner", () => {
       action: {
         kind: "notify_lead_owner",
         message:
-          "Reply from Jennifer Phillips: I have a few questions before we would like to tour the property",
+          "Lead type: Unknown\nReply from Jennifer Phillips: I have a few questions before we would like to tour the property",
         phone: "480-274-0963",
         name: "Jennifer Phillips"
       }
@@ -1864,7 +1872,10 @@ describe("planStep: notify_lead_owner", () => {
       message: "hello"
     };
     const r = planStep(step, { vars: { lead_phone: "   " } });
-    expect(r).toEqual({ ok: true, action: { kind: "notify_lead_owner", message: "hello" } });
+    expect(r).toEqual({
+      ok: true,
+      action: { kind: "notify_lead_owner", message: "Lead type: Unknown\nhello" }
+    });
   });
 
   it("carries attachScreenshot on the team-fallback alert", () => {
@@ -1880,7 +1891,7 @@ describe("planStep: notify_lead_owner", () => {
       ok: true,
       action: {
         kind: "notify_lead_owner",
-        message: "Phone: +14805550123",
+        message: "Lead type: Unknown\nPhone: +14805550123",
         phone: "+14805550123",
         unownedFallback: "team",
         attachScreenshot: true
@@ -1910,6 +1921,14 @@ describe("planStep: notify_lead_owner", () => {
     expect(planStep(step, { vars: {} })).toEqual({
       ok: false,
       error: "notify_lead_owner: message is empty after templating"
+    });
+  });
+
+  it("prints Lead type when the run has no vars object", () => {
+    const step: FlowStep = { id: "f", type: "notify_lead_owner", message: "Hello" };
+    expect(planStep(step, {})).toEqual({
+      ok: true,
+      action: { kind: "notify_lead_owner", message: "Lead type: Unknown\nHello" }
     });
   });
 });

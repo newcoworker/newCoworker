@@ -4,6 +4,7 @@
  * without pulling the @google/genai-coupled bridge module.
  */
 import { currentDateTimeLine } from "./datetime-line.js";
+import { applyStandardLeadHeader } from "./lead-alert-header.js";
 import {
   END_CALL_STAY_SILENT,
   NO_INVENTED_CONTACT_LINE,
@@ -612,6 +613,11 @@ export function composeIntakeLeadSms(input: {
    * an inbound alert.
    */
   noAnswerSummaryNote?: string;
+  /**
+   * Flow-run vars for this call. When present, the summary leads with the
+   * standard lead type and address. Omitted leaves older callers unchanged.
+   */
+  runVars?: Record<string, unknown>;
 }): string {
   const outbound = input.callDirection === "outbound";
   // A transfer that reached the client's mailbox has no lead to hand over, so
@@ -687,9 +693,10 @@ export function composeIntakeLeadSms(input: {
     lines.push("", "Transcript:", input.transcript.trim());
   }
   const text = lines.join("\n");
+  const headed = input.runVars !== undefined ? applyStandardLeadHeader(text, input.runVars) : text;
   const budget = input.starFrame
     ? Math.max(0, input.maxChars - STAR_FRAME_CHARS)
     : input.maxChars;
-  const body = text.length > budget ? text.slice(0, budget) : text;
+  const body = headed.length > budget ? headed.slice(0, budget) : headed;
   return input.starFrame ? `${STAR_ROW}\n${body.trim()}\n${STAR_ROW}` : body;
 }

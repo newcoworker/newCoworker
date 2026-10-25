@@ -54,7 +54,7 @@ const AUTH = { userId: "user-1", email: "owner@biz.com" };
 /** Chainable PostgREST-style fake resolving to `terminal`. */
 function chain(terminal: unknown) {
   const c: Record<string, unknown> = {};
-  for (const m of ["select", "insert", "eq", "neq", "in", "is", "order", "limit", "filter", "or"]) {
+  for (const m of ["select", "insert", "eq", "neq", "in", "is", "order", "limit", "filter", "or", "gte"]) {
     c[m] = vi.fn(() => c);
   }
   c.maybeSingle = vi.fn(async () => terminal);
@@ -214,10 +214,43 @@ describe("get_contact", () => {
     const result = (await runTool(getContactTool, { phone: "555-000-1111" }, AUTH)) as {
       phone: string;
       ai_summary: string;
+      latest_lead: unknown;
     };
     expect(getCustomerMemory).toHaveBeenCalledWith("biz-1", "+15550001111");
     expect(result.phone).toBe("+15550001111");
     expect(result.ai_summary).toBe("Long-time customer");
+    expect(result.latest_lead).toBeNull();
+  });
+
+  it("includes the newest flow-run lead type and address", async () => {
+    vi.mocked(getCustomerMemory).mockResolvedValue({
+      ...CONTACT_ROW,
+      owner_employee_id: null
+    } as never);
+    serviceClientMock.mockReturnValue({
+      from: () =>
+        chain({
+          data: [
+            {
+              context: {
+                vars: {
+                  lead_name: "Grant Kahane",
+                  lead_type: "seller",
+                  lead_address: "72 Farnsworth Drive, Mesa AZ 85209"
+                }
+              }
+            }
+          ],
+          error: null
+        })
+    });
+    const result = (await runTool(getContactTool, { phone: "+15550001111" }, AUTH)) as {
+      latest_lead: { leadType: string; address: string } | null;
+    };
+    expect(result.latest_lead).toMatchObject({
+      leadType: "Seller",
+      address: "72 Farnsworth Drive, Mesa AZ 85209"
+    });
   });
 
   /**

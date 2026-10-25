@@ -203,7 +203,7 @@ describe("planStep carries the note on owner-facing alerts", () => {
     expect(plan.ok).toBe(true);
     if (!plan.ok || plan.action.kind !== "notify_owner") throw new Error("unexpected plan");
     expect(plan.action.message).toBe(
-      "New lead: Ravi. I sent them the greeting and I'm on follow-up duty. Note: " +
+      "Lead type: Unknown\nNew lead: Ravi. I sent them the greeting and I'm on follow-up duty. Note: " +
         `${INDIAN_LEAD} is a number in India, and this account can only text US and Canadian numbers, ` +
         "so the text to the lead in this automation was not sent. I emailed the same message to " +
         "ravi@example.com instead."
@@ -221,7 +221,7 @@ describe("planStep carries the note on owner-facing alerts", () => {
     expect(plan.ok).toBe(true);
     if (!plan.ok || plan.action.kind !== "notify_lead_owner") throw new Error("unexpected plan");
     expect(plan.action.phone).toBe(INDIAN_LEAD);
-    expect(plan.action.message.startsWith("Ravi hasn't replied to 3 follow-ups. Note: ")).toBe(true);
+    expect(plan.action.message.startsWith("Lead type: Unknown\nRavi hasn't replied to 3 follow-ups. Note: ")).toBe(true);
     expect(plan.action.message).toContain("I emailed the same message to ravi@example.com instead.");
   });
 
@@ -229,7 +229,7 @@ describe("planStep carries the note on owner-facing alerts", () => {
     const step: FlowStep = { id: "s_notify", type: "notify_owner", message: "New lead: {{vars.lead_name}}." };
     expect(planStep(step, { vars: { lead_name: "Ravi" } })).toEqual({
       ok: true,
-      action: { kind: "notify_owner", message: "New lead: Ravi." }
+      action: { kind: "notify_owner", message: "Lead type: Unknown\nNew lead: Ravi." }
     });
   });
 });

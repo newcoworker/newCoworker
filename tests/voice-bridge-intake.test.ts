@@ -442,6 +442,86 @@ describe("composeIntakeLeadSms", () => {
     });
     expect(text).toBe(`${STAR_ROW}\n\n${STAR_ROW}`);
   });
+
+  it("prints lead type and address from the flow run", () => {
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: { name: "Grant" },
+      transcript: "",
+      maxChars: 3000,
+      runVars: {
+        lead_type: "seller",
+        lead_address: "72 Farnsworth Drive, Mesa AZ 85209"
+      }
+    });
+    expect(text.startsWith("Lead type: Seller\nAddress: 72 Farnsworth Drive, Mesa AZ 85209\n")).toBe(
+      true
+    );
+    expect(text).toContain("Name: Grant");
+  });
+
+  it("keeps one Address line when the capture already has a street", () => {
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: { address: "72 Farnsworth Drive, Mesa AZ 85209" },
+      transcript: "",
+      maxChars: 3000,
+      runVars: { lead_type: "seller", lead_address: "99 Other Road" }
+    });
+    const addresses = text.split("\n").filter((line) => /^address\s*:/i.test(line));
+    expect(addresses).toEqual(["Address: 72 Farnsworth Drive, Mesa AZ 85209"]);
+    expect(text).toContain("Lead type: Seller");
+  });
+
+  it("upgrades a coarse captured address when the run has a street", () => {
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: { address: "Mesa, AZ 85209" },
+      transcript: "",
+      maxChars: 3000,
+      runVars: { lead_type: "buyer", lead_address: "72 Farnsworth Drive, Mesa AZ 85209" }
+    });
+    expect(text).toContain("Address: 72 Farnsworth Drive, Mesa AZ 85209");
+    expect(text).not.toContain("Address: Mesa, AZ 85209");
+    expect(text).toContain("Lead type: Buyer");
+  });
+
+  it("prints Lead type Unknown and no Address line when the run vars are empty", () => {
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: { name: "Sam" },
+      transcript: "",
+      maxChars: 3000,
+      runVars: {}
+    });
+    expect(text.startsWith("Lead type: Unknown\n")).toBe(true);
+    expect(text.split("\n").some((line) => /^address\s*:/i.test(line))).toBe(false);
+  });
+
+  it("keeps the lead header when the summary is truncated", () => {
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: {},
+      transcript: "x".repeat(5000),
+      maxChars: 80,
+      runVars: { lead_type: "seller", lead_address: "72 Farnsworth Drive" }
+    });
+    expect(text.startsWith("Lead type: Seller\nAddress: 72 Farnsworth Drive\n")).toBe(true);
+    expect(text.length).toBe(80);
+  });
+
+  it("frames a headed summary so the star rows still open and close it", () => {
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: { name: "Sam" },
+      transcript: "hi",
+      maxChars: 3000,
+      starFrame: true,
+      runVars: { lead_type: "both", city: "Mesa", state: "AZ", zip: "85209" }
+    });
+    expect(text.startsWith(`${STAR_ROW}\nLead type: Both\nAddress: Mesa, AZ 85209\n`)).toBe(true);
+    expect(text.endsWith(`\n${STAR_ROW}`)).toBe(true);
+  });
 });
 
 /**
