@@ -164,6 +164,13 @@ on every owner alert whether or not a preference exists
 same shape are saved by `apply-pending-alert-preferences.ts` and by the
 next successful owner turn. Neither path texts the owner on its own.
 
+A confirmed claim that later learns a street sends one follow-up
+(`maybeSendStreetAddressFollowUp`). The decorator stamps
+`__owner_alert_address` before Telnyx accepts. If that send throws, restore
+the previous stamp (`restoreShownOwnerAddress`) or the next pass treats the
+street as already shown and never retries. The idempotency key still blocks
+a double text when the provider accepted and only the log step threw.
+
 ## Open, not built
 
 - The box `OwnerCoworker` still cannot see a flow (its own PR: seed + parity +

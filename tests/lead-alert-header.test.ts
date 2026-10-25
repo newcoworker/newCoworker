@@ -5,6 +5,7 @@ import {
   canonicalLeadType,
   readCanonicalLeadType,
   readLeadAddress,
+  restoreShownOwnerAddress,
   shouldSendStreetAddressFollowUp,
   stampOwnerAlert,
   streetAddressFollowUpText,
@@ -174,5 +175,27 @@ describe("owner alert stamps and the street follow-up", () => {
     expect(key).toMatch(/^[A-Za-z0-9_-]+$/);
     expect(key).not.toContain(":");
     expect(streetFollowUpIdempotencyKey("run:1", "9 Other Rd")).not.toBe(key);
+  });
+
+  it("restores the address shown before a failed follow-up so the next pass retries", () => {
+    const vars: Record<string, unknown> = {
+      __owner_alert_sent: "yes",
+      claimed_agent: "Jane",
+      lead_address: STREET,
+      __owner_alert_address: COARSE
+    };
+    expect(shouldSendStreetAddressFollowUp(vars)).toBe(true);
+    stampOwnerAlert(vars, streetAddressFollowUpText(vars));
+    expect(vars.__owner_alert_address).toBe(STREET);
+    expect(shouldSendStreetAddressFollowUp(vars)).toBe(false);
+    restoreShownOwnerAddress(vars, COARSE);
+    expect(vars.__owner_alert_address).toBe(COARSE);
+    expect(shouldSendStreetAddressFollowUp(vars)).toBe(true);
+
+    const fresh: Record<string, unknown> = { __owner_alert_address: STREET };
+    restoreShownOwnerAddress(fresh, undefined);
+    expect(fresh.__owner_alert_address).toBeUndefined();
+    restoreShownOwnerAddress(fresh, 12);
+    expect(Object.prototype.hasOwnProperty.call(fresh, "__owner_alert_address")).toBe(false);
   });
 });

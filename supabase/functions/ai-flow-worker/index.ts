@@ -210,6 +210,7 @@ import { flowDealsInLeadPhone, ownershipLeadPhone } from "../_shared/ai_flows/cl
 import {
   applyStandardLeadHeader,
   readLeadAddress,
+  restoreShownOwnerAddress,
   shouldSendStreetAddressFollowUp,
   stampOwnerAlert,
   streetAddressFollowUpText,
@@ -14197,6 +14198,7 @@ async function maybeSendStreetAddressFollowUp(
   if (scope.testMode) return;
   if (!shouldSendStreetAddressFollowUp(scope.vars)) return;
   const street = readLeadAddress(scope.vars);
+  const shownBefore = scope.vars.__owner_alert_address;
   try {
     await sendOwnerSms(
       supabase,
@@ -14206,6 +14208,7 @@ async function maybeSendStreetAddressFollowUp(
     );
     scope.vars.__owner_street_followup_sent = street;
   } catch (err) {
+    restoreShownOwnerAddress(scope.vars, shownBefore);
     console.error("ai-flow street address follow-up failed", err);
   }
 }

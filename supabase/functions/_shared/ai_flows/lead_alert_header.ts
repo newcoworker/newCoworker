@@ -213,6 +213,17 @@ export function stampOwnerAlert(vars: Record<string, unknown>, body: string): vo
   if (match) vars.__owner_alert_address = match[1].trim();
 }
 
+/**
+ * Undo a follow-up stamp when the send did not succeed. The decorator writes
+ * `__owner_alert_address` before Telnyx accepts, so a thrown send would
+ * otherwise look like the owner already saw the street and the follow-up
+ * would never retry.
+ */
+export function restoreShownOwnerAddress(vars: Record<string, unknown>, shownBefore: unknown): void {
+  if (typeof shownBefore === "string") vars.__owner_alert_address = shownBefore;
+  else delete vars.__owner_alert_address;
+}
+
 function claimIsConfirmed(vars: Record<string, unknown>): boolean {
   const agent = typeof vars.claimed_agent === "string" ? vars.claimed_agent.trim() : "";
   if (agent && !isSentinel(agent)) return true;
