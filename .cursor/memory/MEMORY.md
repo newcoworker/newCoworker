@@ -176,6 +176,7 @@ Project memory store. Read the linked file before acting; do not re-derive a kno
 - [Channel liveness detection](project_channel_liveness_detection.md) - daily "is a HUMAN still there" check; reply not receipt; owner WhatsApp thread by psid; neq drops NULLs
 - [Extraction prompt style lines](project_extraction_prompt_style_lines.md) - a global style rule broke person-role extraction; extraction takes its own scoped spelling line
 - [Translator interpret flake](project_translator_interpret_flake.md) - the cue scores 79/80; the nightly went red because this file had no retry
+- [Truly reply3 interest flake](project_truly_reply3_interest_flake.md) - bare "yes I'm still interested" is 25% off the else arm; the quote detail pins gave_info; do not accept not_interested
 - [Companion sweep empty reply](project_companion_sweep_empty_reply.md) - scenario 8 empty live reply is the harness step budget, not a blank owner message; do not relax the judge or raise the tool budget
 - [Aug 28-29 nightly reds: three causes, kyp owner-choice drift](project_nightly_red_aug29_kyp_owner_choice_drift.md) - Aug 29 kyp failure is model drift ~40% local, prompt-only contract; NOT #1728
 - [Sep 4 nightly red: two unrelated flakes](project_nightly_red_sep4_two_flakes.md) - kyp regex rejected "triggered"/"ran"/"starts"; reminder-covered 1/6 then 0/10, retry+dump not a prompt edit; NOT #1793
