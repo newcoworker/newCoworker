@@ -13,6 +13,8 @@ export type OwnerSmsTurnResult = {
   askText: string;
   /** Open asks injected into this turn. Consumed only when it replies. */
   deferredAskIds: readonly string[];
+  /** A standing lead-alert preference was saved before this reply. */
+  alertSaved?: boolean;
 };
 
 type DetachedOwnerSmsDeps = {

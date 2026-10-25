@@ -191,6 +191,8 @@ const EXEMPT: Record<string, string> = {
     "AI edits compiled but not yet applied: owner-authored flow definitions awaiting a yes, same content class as ai_flows; rows are single-use and expire",
   owner_sms_deferred_asks:
     "The owner's own text that the platform engine did not finish, keyed by the owner's number and the inbound job. Not an end-customer record. The row cascades when the business is deleted. ask_text is the owner's words, the same class as an owner-authored note, and it is not a structured customer key.",
+  owner_standing_preferences:
+    "The owner's own standing instruction for how their alerts should read (lead type, address, and the extra fields they named). Not an end-customer record. The row cascades when the business is deleted.",
   ai_flow_library_downloads: "library install ledger",
   ai_flows: "flow definitions authored by the owner",
   aiflow_url_memory: "flow URL fetch cache keyed by URL",
