@@ -149,6 +149,32 @@ constraint. **Text surfaces refuse anything but `wording`** and point at the
 dashboard. A non-empty `questions` list blocks staging entirely.
 `FLOW_CHANGES_PER_TURN` is 1, counting only calls that COMMIT.
 
+## Standing alert preferences (Oct 25 2026)
+
+`memory_md` still never reaches an AiFlow. A standing "always include the
+lead type and the address on alerts" instruction is a different store:
+`owner_standing_preferences` (central, one active `alert_fields` row per
+business). Owner SMS and dashboard chat parse that shape before the model
+runs (`prepareOwnerAlertTurn`) and write the row first. The reply guard
+replaces a confirmation when the save did not happen. Alert building reads
+the row at send time and adds the extra fields the owner named (price,
+phone, email, source) when the run has them. "text" counts as an alert
+when it names the message the owner receives ("every text", "in the text",
+"text me"). "text buyers" and "text the lead" do not. "text the lead type" (and lead
+source, phone, email, address, or price) still does, because those name a
+field. Lead type and address print
+on every owner alert whether or not a preference exists
+(`applyStandardLeadHeader`). Open `owner_sms_deferred_asks` that match the
+same shape are saved by `apply-pending-alert-preferences.ts` and by the
+next successful owner turn. Neither path texts the owner on its own.
+
+A confirmed claim that later learns a street sends one follow-up
+(`maybeSendStreetAddressFollowUp`). The decorator stamps
+`__owner_alert_address` before Telnyx accepts. If that send throws, restore
+the previous stamp (`restoreShownOwnerAddress`) or the next pass treats the
+street as already shown and never retries. The idempotency key still blocks
+a double text when the provider accepted and only the log step threw.
+
 ## Open, not built
 
 - The box `OwnerCoworker` still cannot see a flow (its own PR: seed + parity +

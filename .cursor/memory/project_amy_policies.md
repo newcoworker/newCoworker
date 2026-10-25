@@ -1,6 +1,6 @@
 ---
 name: amy-policies
-description: "Amy Laidlaw tenant policies: seller calls, under-500K AI-owned gate, SMS and email follow-up cadences, open findings incl. Aug 23 notification-fields ask (saved to memory, intake SMS ignores it)"
+description: "Amy Laidlaw tenant policies: seller calls, under-500K AI-owned gate, SMS and email follow-up cadences; Aug 23 fields ask is the platform lead header plus standing alert preferences (memory still does not edit templates)"
 metadata: 
   node_type: memory
   type: project
@@ -317,6 +317,19 @@ Optionally extend her chain's `ai_takeover.capture_fields` for live
 conversations. Remember `vps/voice-bridge` needs its own tsc and a fleet
 redeploy ([[project_voice_bridge_excluded_from_root_tsc]],
 [[project_fleet_redeploy_check]]).
+
+**Update Oct 25 2026.** Every owner alert, including call summaries, now
+prints `Lead type:` and `Address:` from the run when those facts are known.
+City and ZIP are the fallback. A template that already prints a real street
+keeps that line. An owner "always include …" text is saved to
+`owner_standing_preferences` before the model replies, and alert building
+reads that row for extra fields (price, phone, email, source). The model
+may confirm only after the row is saved. `memory_md` still does not itself
+change a template. Amy's ReferralExchange Lead and New Lead Intake $1M+
+and "no agent claimed" templates get the same two lines from
+`amy-lead-alert-type-address.ts`, applied after merge. The outbound header
+honesty and the transfer-line labeling above were already the outbound
+shape of `composeIntakeLeadSms`; this update does not reopen them.
 
 ## project-amy-open-findings-aug11
 

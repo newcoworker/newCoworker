@@ -24,6 +24,7 @@ import {
 import { buildMcpBridgeExtraTools } from "@/lib/dashboard-chat/mcp-bridge";
 import { bookingLinkPromptLine } from "@/lib/booking-page/prompt-line";
 import { listCoworkerMailSenders } from "@/lib/email/coworker-send";
+import { loadRecentLeadFactsBlock } from "@/lib/owner-alerts/lead-facts";
 import type { PlanTier } from "@/lib/plans/tier";
 import type { OwnerSurfaceToolStates } from "./gates";
 import type { SurfaceSpeaker } from "./speaker";
@@ -139,6 +140,15 @@ export type OwnerSurfaceContextOptions = {
   bridgeUserId?: string;
 };
 
+async function withLeadFacts(
+  businessId: string,
+  businessContextBlock: string | null
+): Promise<string | null> {
+  const leadFacts = await loadRecentLeadFactsBlock(businessId);
+  if (!leadFacts) return businessContextBlock;
+  return businessContextBlock ? `${businessContextBlock}\n\n${leadFacts}` : leadFacts;
+}
+
 export async function loadOwnerSurfaceContext(
   businessId: string,
   surface: OwnerTurnSurface,
@@ -229,7 +239,7 @@ export async function loadOwnerSurfaceContext(
     whatsappConnected: connection?.is_active === true,
     integrationsLine,
     bookingLinkLine,
-    businessContextBlock,
+    businessContextBlock: await withLeadFacts(businessId, businessContextBlock),
     bridgeExtraTools,
     overCap: spend !== null && spend.spendMicros >= spend.effectiveCapMicros
   };

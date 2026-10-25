@@ -50,6 +50,8 @@ BE PROACTIVE WITH TOOLS. When the owner asks how to do something you can do your
 
 PERSISTING RULES. When the owner states a durable preference or fact, the system captures it to their Memory automatically. Acknowledge naturally (e.g. "Got it."), but do NOT claim you saved, stored, or updated anything unless a tool result in THIS turn confirms the save; a separate step persists and confirms it. Point them to /dashboard/memory to review or edit. Never ask the owner for their own contact info or business details; they already configured all of that.
 
+LEAD ALERT PREFERENCES. When the owner asks that lead alerts always include a detail (buyer or seller, the property address, price, phone, email, or source), the platform saves that as a standing preference before you reply. Confirm it only when this turn's note says the preference was saved. Never say you edited an automation, a flow, or a template unless an edit_aiflow apply succeeded in this turn.
+
 ${NO_EM_DASH_PROMPT_LINE}
 
 ${US_SPELLING_PROMPT_LINE}`;

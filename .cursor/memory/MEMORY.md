@@ -39,7 +39,7 @@ Project memory store. Read the linked file before acting; do not re-derive a kno
 - [Weighted SMS metering shipped](project_weighted_sms_metering.md) - text units since #1189; seed both usage columns in tests
 - [SMS send logging split](project_sms_send_logging_split.md) - coworker replies live on sms_inbound_jobs; voice-bridge operational texts and missed-call autotexts are sms_outbound_log rows the dashboard thread reads
 - [Supabase direct host is IPv6-only](project_supabase_ipv6_direct_host.md) - CI DDL uses IPv4 session pooler us-east-2:5432; SUPABASE_DB_URL is not in .env, export it from DIRECT_DATABASE_URL
-- [Amy policies](project_amy_policies.md) - seller call = listing pitch; under-$500K AI-owned gate; cadences; two-var lead_site since #1673; Aug 23 fields ask unimplemented; Clever cash-offer amounts are NOT quoted (page shows Example only placeholders)
+- [Amy policies](project_amy_policies.md) - seller call = listing pitch; under-$500K AI-owned gate; cadences; two-var lead_site since #1673; Aug 23 fields ask is the platform lead header plus standing alert preferences (memory still does not edit templates); Clever cash-offer amounts are NOT quoted (page shows Example only placeholders)
 - [Clever Example only cash offers](project_clever_example_offers_not_invented.md) - page placeholders were spoken as real offers; PR #1726 misdiagnosed as invention; option 1 dropped quoted amounts Sep 6 2026
 - [Itest stack has no global Telnyx profile](project_itest_no_global_telnyx_profile.md) - seed business_telnyx_settings or sends no-op
 - [VFM second brand inside KYP](project_vfm_second_brand_kyp.md) - booking drafts DISABLED; James +852 untextable; never quote prices
@@ -140,7 +140,7 @@ Project memory store. Read the linked file before acting; do not re-derive a kno
 - [Agent tool parity is four-way](project_agent_tool_parity_four_way.md) - registry + seed + gates + bridge; fleet reseed repairs old drift
 - [Hiding is not refusing](feedback_hiding_is_not_refusing.md) - filtering the render path leaves the write path open; gate both
 - [Undoing a claim needs ownership cleared](project_undoing_a_claim_needs_ownership_cleared.md) - clear contacts.owner_employee_id first, alias-aware
-- [Owner asks that reach the flows](project_owner_ask_reaches_the_flows.md) - memory NEVER reaches AiFlows; owner SMS runs on the platform engine
+- [Owner asks that reach the flows](project_owner_ask_reaches_the_flows.md) - memory NEVER reaches AiFlows; standing alert preferences are a table alert building reads; owner SMS runs on the platform engine
 - [WhatsApp delivery truth](project_whatsapp_delivery_truth.md) - ok = ACCEPTED not delivered; receipts since #1609; KYP blocked by billing 131042
 - [AI invents callback numbers on voicemail](project_ai_invents_callback_numbers_on_voicemail.md) - SOLVED #1742: the script NEVER reached the model (dropped tool-response field); deterministic TTS delivery + spoken-number firewall; prompt fixes #1612 had failed; post-#1742 grade: speaking on prompt_ended lost ~1/3 of voicemails (see voicemail-beep-trigger-sep2026)
 - [Telnyx premium AMD event collapse](project_telnyx_premium_amd_event_collapse.md) - Aug 25-28 platform-side; events resumed Aug 29; #1674 sweep forces resolution at 40s + honest spoken stamp; Amy enrolled, grade with debug/amd-resolution-measure.ts

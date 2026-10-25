@@ -328,7 +328,11 @@ const DYNAMIC_TABLE_SITES: Record<string, string> = {
   "src/lib/dashboard/resource-page.ts::listDashboardResourcePage":
     "DASHBOARD_RESOURCES. The two purged specs (notifications, scheduled_sms) return through readMovedRows when isVpsReadMode is on, before this from(). Every other spec is not purged. The dynamic from() is the supabase-mode and kept-central path",
   "supabase/functions/_shared/voice_bridge_health.ts::countCentralRows":
-    "The voice-bridge health mail counts three tables through one helper. voice_reservations is not moved, so central is the only copy. voice_call_transcripts and sms_outbound_log are PURGED, and loadBridgeActivityCounts calls this central counter for those two only when data_residency_mode is supabase, dual, or blank. A vps tenant is counted on the box through countBoxRows (edgeReadMovedRowsOrNull). An unrecognized mode leaves those two counts null instead of publishing a central number the purge already deleted."
+    "The voice-bridge health mail counts three tables through one helper. voice_reservations is not moved, so central is the only copy. voice_call_transcripts and sms_outbound_log are PURGED, and loadBridgeActivityCounts calls this central counter for those two only when data_residency_mode is supabase, dual, or blank. A vps tenant is counted on the box through countBoxRows (edgeReadMovedRowsOrNull). An unrecognized mode leaves those two counts null instead of publishing a central number the purge already deleted.",
+  "supabase/functions/_shared/owner_alert_preferences.ts::readActiveRow":
+    "TABLE is owner_standing_preferences, the owner's own standing alert instruction. It is not a residency-moved table. Central is the only copy, and the platform route plus the ai-flow worker both read it there.",
+  "supabase/functions/_shared/owner_alert_preferences.ts::saveStandingAlertPreference":
+    "TABLE is owner_standing_preferences, the owner's own standing alert instruction. It is not a residency-moved table. The insert and the update both stay central, same as the read."
 };
 
 /**

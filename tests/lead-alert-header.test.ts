@@ -1,0 +1,201 @@
+import { describe, expect, it } from "vitest";
+import { HOMELIGHT_CLAIM_CONFIRMED } from "../supabase/functions/_shared/ai_flows/homelight_claim";
+import {
+  applyStandardLeadHeader,
+  canonicalLeadType,
+  readCanonicalLeadType,
+  readLeadAddress,
+  restoreShownOwnerAddress,
+  shouldSendStreetAddressFollowUp,
+  stampOwnerAlert,
+  streetAddressFollowUpText,
+  streetFollowUpIdempotencyKey
+} from "../supabase/functions/_shared/ai_flows/lead_alert_header";
+
+const STREET = "72 Farnsworth Drive, Mesa AZ 85209";
+const COARSE = "Mesa, AZ 85209";
+
+describe("canonicalLeadType", () => {
+  it("maps buying, selling, both, and everything else", () => {
+    expect(canonicalLeadType("buyer")).toBe("Buyer");
+    expect(canonicalLeadType("buying")).toBe("Buyer");
+    expect(canonicalLeadType("seller")).toBe("Seller");
+    expect(canonicalLeadType("selling")).toBe("Seller");
+    expect(canonicalLeadType("both")).toBe("Both");
+    expect(canonicalLeadType("buyer and seller")).toBe("Both");
+    expect(canonicalLeadType("landlord")).toBe("Unknown");
+    expect(canonicalLeadType("none")).toBe("Unknown");
+    expect(canonicalLeadType("")).toBe("Unknown");
+    expect(canonicalLeadType(null)).toBe("Unknown");
+  });
+});
+
+describe("readLeadAddress", () => {
+  it("prefers a street over a coarse address field and falls back to city, state, and ZIP", () => {
+    expect(readLeadAddress({ lead_address: COARSE, property_address: STREET })).toBe(STREET);
+    expect(readLeadAddress({ lead_address: COARSE })).toBe(COARSE);
+    expect(readLeadAddress({ lead_address: "none", location: "Mesa", state: "AZ", zip: "85209" })).toBe(
+      COARSE
+    );
+    expect(readLeadAddress({ lead_type: 1, route_lead_type: "seller" })).toBe("");
+    expect(readCanonicalLeadType({ lead_type: 1, route_lead_type: "seller" })).toBe("Seller");
+  });
+});
+
+describe("applyStandardLeadHeader", () => {
+  it("inserts lead type and address, including after a star row, and leaves an empty body without a blank line", () => {
+    expect(applyStandardLeadHeader("New lead", { lead_type: "seller", lead_address: STREET })).toBe(
+      `Lead type: Seller\nAddress: ${STREET}\nNew lead`
+    );
+    expect(applyStandardLeadHeader("", { lead_type: "buyer", city: "Mesa", lead_state: "AZ", lead_zip: "85209" })).toBe(
+      "Lead type: Buyer\nAddress: Mesa, AZ 85209"
+    );
+    const starred = applyStandardLeadHeader(`****************\nHello`, {
+      sms_lead_type: "both"
+    });
+    expect(starred.startsWith("****************\nLead type: Both\nHello")).toBe(true);
+  });
+
+  it("does not duplicate a real lead type or street, and upgrades a coarse or sentinel address", () => {
+    const already = `Lead type: Seller\nAddress: ${STREET}\nNew lead`;
+    expect(applyStandardLeadHeader(already, { lead_type: "seller", lead_address: STREET })).toBe(already);
+
+    expect(
+      applyStandardLeadHeader(`Intro\nAddress: ${COARSE}`, { lead_address: STREET })
+    ).toBe(`Lead type: Unknown\nIntro\nAddress: ${STREET}`);
+
+    expect(applyStandardLeadHeader("Address: none\n\nHello", {})).toBe("Lead type: Unknown\n\nHello");
+
+    expect(applyStandardLeadHeader("Address: n/a", { lead_address: STREET })).toBe(
+      `Lead type: Unknown\nAddress: ${STREET}`
+    );
+
+    expect(applyStandardLeadHeader(`Address: ${STREET}`, { lead_address: COARSE })).toBe(
+      `Lead type: Unknown\nAddress: ${STREET}`
+    );
+
+    expect(applyStandardLeadHeader(`Address: ${STREET}`, { lead_address: "9 Other Rd" })).toBe(
+      `Lead type: Unknown\nAddress: ${STREET}`
+    );
+  });
+
+  it("keeps a recognizable lead type already on the line when the run does not know, and rewrites it when the run does", () => {
+    expect(applyStandardLeadHeader("Lead type: seller", {})).toBe("Lead type: seller");
+    expect(applyStandardLeadHeader("Lead type: Buyer", {})).toBe("Lead type: Buyer");
+    expect(applyStandardLeadHeader("Lead type: Both", {})).toBe("Lead type: Both");
+    expect(applyStandardLeadHeader("Lead type: landlord", {})).toBe("Lead type: Unknown");
+    expect(applyStandardLeadHeader("Lead type: seller", { lead_type: "buyer" })).toBe("Lead type: Buyer");
+    expect(applyStandardLeadHeader("Lead type: Seller\nLead type: Buyer\nAddress: 1\nAddress: 2", {})).toBe(
+      "Lead type: Seller\nAddress: 1"
+    );
+  });
+
+  it("adds price, phone, email, and source only when asked, when the value exists, and when the template does not already print them", () => {
+    const body = applyStandardLeadHeader(
+      "Callback: +14805550100",
+      {
+        lead_price: "$1.2M",
+        phone: "none",
+        lead_email: "a@b.co",
+        web_source: "HomeLight"
+      },
+      { extraFields: ["source", "nope", "price", "phone", "email"] }
+    );
+    expect(body).toBe(
+      "Lead type: Unknown\nPrice: $1.2M\nEmail: a@b.co\nSource: HomeLight\nCallback: +14805550100"
+    );
+    expect(applyStandardLeadHeader("Price: already", { lead_price: "$1" }, { extraFields: ["price"] })).toBe(
+      "Lead type: Unknown\nPrice: already"
+    );
+    expect(applyStandardLeadHeader("Hello", { price: "none" }, { extraFields: ["price"] })).toBe(
+      "Lead type: Unknown\nHello"
+    );
+  });
+});
+
+describe("owner alert stamps and the street follow-up", () => {
+  it("stamps the address the alert showed", () => {
+    const vars: Record<string, unknown> = {};
+    stampOwnerAlert(vars, `Lead type: Seller\nAddress: ${STREET}`);
+    expect(vars.__owner_alert_sent).toBe("yes");
+    expect(vars.__owner_alert_address).toBe(STREET);
+    const plain: Record<string, unknown> = {};
+    stampOwnerAlert(plain, "Lead type: Unknown");
+    expect(plain.__owner_alert_address).toBeUndefined();
+  });
+
+  it("sends one follow-up when a confirmed claim learns a street the owner has not been shown", () => {
+    const base = {
+      __owner_alert_sent: "YES",
+      claimed_agent: "Jane",
+      lead_address: STREET,
+      __owner_alert_address: COARSE
+    };
+    expect(shouldSendStreetAddressFollowUp(base)).toBe(true);
+    expect(shouldSendStreetAddressFollowUp({ ...base, __owner_alert_sent: "no" })).toBe(false);
+    expect(shouldSendStreetAddressFollowUp({ lead_address: STREET })).toBe(false);
+    expect(shouldSendStreetAddressFollowUp({ __owner_alert_sent: "yes", lead_address: STREET })).toBe(false);
+    expect(shouldSendStreetAddressFollowUp({ ...base, __owner_alert_address: "" })).toBe(true);
+    expect(shouldSendStreetAddressFollowUp({ ...base, claimed_agent: "none" })).toBe(false);
+    expect(shouldSendStreetAddressFollowUp({ ...base, claimed_agent: "unknown" })).toBe(false);
+    expect(
+      shouldSendStreetAddressFollowUp({
+        ...base,
+        claimed_agent: "none",
+        claim_state: "already claimed by another agent"
+      })
+    ).toBe(false);
+    expect(
+      shouldSendStreetAddressFollowUp({
+        ...base,
+        claimed_agent: "none",
+        claim_state: HOMELIGHT_CLAIM_CONFIRMED
+      })
+    ).toBe(true);
+    expect(shouldSendStreetAddressFollowUp({ ...base, lead_address: COARSE, __owner_alert_address: "" })).toBe(
+      false
+    );
+    expect(shouldSendStreetAddressFollowUp({ ...base, lead_address: "", city: "" })).toBe(false);
+    expect(shouldSendStreetAddressFollowUp({ ...base, __owner_alert_address: STREET })).toBe(false);
+    expect(
+      shouldSendStreetAddressFollowUp({ ...base, __owner_alert_address: "9 Other Rd, Mesa AZ 85209" })
+    ).toBe(true);
+    expect(shouldSendStreetAddressFollowUp({ ...base, __owner_street_followup_sent: STREET })).toBe(false);
+    expect(
+      shouldSendStreetAddressFollowUp({ ...base, __owner_street_followup_sent: "9 Other Rd" })
+    ).toBe(true);
+    expect(shouldSendStreetAddressFollowUp({ ...base, __owner_alert_address: undefined })).toBe(true);
+
+    const text = streetAddressFollowUpText({ lead_type: "seller", lead_address: STREET });
+    expect(text.startsWith("The claim is confirmed and the full property address is available.")).toBe(true);
+    expect(text).toContain("Lead type: Seller");
+    expect(text).toContain(`Address: ${STREET}`);
+
+    const key = streetFollowUpIdempotencyKey("run:1", STREET);
+    expect(key).toMatch(/^[A-Za-z0-9_-]+$/);
+    expect(key).not.toContain(":");
+    expect(streetFollowUpIdempotencyKey("run:1", "9 Other Rd")).not.toBe(key);
+  });
+
+  it("restores the address shown before a failed follow-up so the next pass retries", () => {
+    const vars: Record<string, unknown> = {
+      __owner_alert_sent: "yes",
+      claimed_agent: "Jane",
+      lead_address: STREET,
+      __owner_alert_address: COARSE
+    };
+    expect(shouldSendStreetAddressFollowUp(vars)).toBe(true);
+    stampOwnerAlert(vars, streetAddressFollowUpText(vars));
+    expect(vars.__owner_alert_address).toBe(STREET);
+    expect(shouldSendStreetAddressFollowUp(vars)).toBe(false);
+    restoreShownOwnerAddress(vars, COARSE);
+    expect(vars.__owner_alert_address).toBe(COARSE);
+    expect(shouldSendStreetAddressFollowUp(vars)).toBe(true);
+
+    const fresh: Record<string, unknown> = { __owner_alert_address: STREET };
+    restoreShownOwnerAddress(fresh, undefined);
+    expect(fresh.__owner_alert_address).toBeUndefined();
+    restoreShownOwnerAddress(fresh, 12);
+    expect(Object.prototype.hasOwnProperty.call(fresh, "__owner_alert_address")).toBe(false);
+  });
+});

@@ -816,6 +816,28 @@ async function lookupIntakeKnownLead(
  * call the platform placed, and the dialed lead's own number rendered as
  * "Transferred via". See `composeIntakeLeadSms` for the direction semantics.
  */
+async function loadIntakeRunVars(
+  supabase: SupabaseClient,
+  link: { run_id?: unknown } | null
+): Promise<Record<string, unknown>> {
+  const runId = typeof link?.run_id === "string" ? link.run_id : "";
+  if (!runId) return {};
+  try {
+    const { data, error } = await supabase
+      .from("ai_flow_runs")
+      .select("context")
+      .eq("id", runId)
+      .maybeSingle();
+    if (error) return {};
+    const ctx = (data as { context?: { vars?: unknown } } | null)?.context;
+    const vars = ctx?.vars;
+    return vars && typeof vars === "object" ? (vars as Record<string, unknown>) : {};
+  } catch (err) {
+    console.warn("voice-bridge: intake run vars read failed (non-fatal)", err);
+    return {};
+  }
+}
+
 async function sendIntakeLeadSms(params: {
   supabase: SupabaseClient;
   businessId: string;
@@ -840,6 +862,8 @@ async function sendIntakeLeadSms(params: {
   voicemail?: { detected: boolean; messageLeft: boolean; messageBeingLeft?: boolean };
   /** Outbound place_ai_call clause for a voicemail outcome line. */
   noAnswerSummaryNote?: string;
+  /** Flow-run vars. The summary prints lead type and address from these. */
+  runVars?: Record<string, unknown>;
 }): Promise<void> {
   const { supabase, businessId, settings, notifyE164, callControlId, transferFromE164, businessName, lead } =
     params;
@@ -887,7 +911,8 @@ async function sendIntakeLeadSms(params: {
     known: params.known,
     flowContextNote: params.flowContextNote,
     voicemail: params.voicemail,
-    noAnswerSummaryNote: params.noAnswerSummaryNote
+    noAnswerSummaryNote: params.noAnswerSummaryNote,
+    runVars: params.runVars
   });
 
   const res = await deliverBridgeOperationalSms({
@@ -2956,8 +2981,8 @@ function main(): void {
             voicemailSpoken: false,
             voicemailBeingLeft: false
           };
+          let liveLink: FlowRunLink | null = null;
           if (intake) {
-            let liveLink: FlowRunLink | null = null;
             try {
               // Re-read rather than reuse the context parsed at attach. Two
               // things change DURING the call: a voice_brief step appends to the
@@ -3062,7 +3087,8 @@ function main(): void {
                   // Prefer the live session (the originate write). The attach
                   // copy covers a re-read that failed before the note was seen.
                   noAnswerSummaryNote:
-                    alertCtx.noAnswerSummaryNote || intakeNoAnswerSummaryNote || undefined
+                    alertCtx.noAnswerSummaryNote || intakeNoAnswerSummaryNote || undefined,
+                  runVars: await loadIntakeRunVars(supabase, liveLink)
                 });
               } catch (err) {
                 console.error("voice-bridge: intake SMS error", err, { notifyE164 });

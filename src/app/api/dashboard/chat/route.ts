@@ -84,6 +84,11 @@ import { getAuthUser, requireBusinessRole, type AuthUser } from "@/lib/auth";
 import { errorResponse, handleRouteError, successResponse } from "@/lib/api-response";
 import { rateLimit } from "@/lib/rate-limit";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import { loadRecentLeadFactsBlock } from "@/lib/owner-alerts/lead-facts";
+import {
+  guardOwnerAlertReply,
+  prepareOwnerAlertTurn
+} from "../../../../../supabase/functions/_shared/owner_alert_preferences";
 import {
   appendMessage,
   deactivateActiveThread,
@@ -1097,7 +1102,13 @@ export async function handleDashboardChatPost(
       // blind ("are you connected to Calendly?" guesses, invented policy).
       // Deliberately NOT added to inputMessages: the worker prompt already
       // has it agent-side, and duplicating it would balloon CPU prefill.
-      const businessContextBlock = await buildBusinessContextBlock(body.businessId, {}, { includeCustomTables: true });
+      const rawBusinessContext = await buildBusinessContextBlock(body.businessId, {}, { includeCustomTables: true });
+      const leadFacts = await loadRecentLeadFactsBlock(body.businessId).catch(() => null);
+      const businessContextBlock = leadFacts
+        ? rawBusinessContext
+          ? `${rawBusinessContext}\n\n${leadFacts}`
+          : leadFacts
+        : rawBusinessContext;
       // Same blocks as the worker messages, plus identity/memory and the
       // bridge ladder in the static prefix. The clock, recent events, and
       // history stay at the end so the prefix can be cached across turns.
@@ -1120,10 +1131,30 @@ export async function handleDashboardChatPost(
           error: err instanceof Error ? err.message : String(err)
         });
       }
+      let alertApplicable = false;
+      let alertSaved = false;
+      let dashboardUserMessage = `[Dashboard] ${storedUserMessage}`;
+      try {
+        const prefDb = await createSupabaseServiceClient();
+        const alertPref = await prepareOwnerAlertTurn({
+          businessId: body.businessId,
+          message: body.message,
+          source: "chat",
+          db: prefDb as never
+        });
+        alertApplicable = alertPref.applicable;
+        alertSaved = alertPref.saved;
+        if (alertPref.prompt) dashboardUserMessage = `${dashboardUserMessage}\n\n${alertPref.prompt}`;
+      } catch (err) {
+        logger.warn("dashboard chat: standing alert preference skipped", {
+          businessId: body.businessId,
+          error: err instanceof Error ? err.message : String(err)
+        });
+      }
       const turnPromise = runInlineChatTurn({
         businessId: body.businessId,
         systemInstruction,
-        userMessage: `[Dashboard] ${storedUserMessage}`,
+        userMessage: dashboardUserMessage,
         attachment,
         knowledgeToolEnabled,
         actionToolGates,
@@ -1176,7 +1207,9 @@ export async function handleDashboardChatPost(
             ownerMessage: body.message,
             hasAttachment: attachment !== null,
             jobId: job.id,
-            releaseTurnLease: () => releaseDashboardChatTurn(heldLease)
+            releaseTurnLease: () => releaseDashboardChatTurn(heldLease),
+            alertApplicable,
+            alertSaved
           })
         );
         const updated = await listMessages(thread.id);
@@ -1200,7 +1233,10 @@ export async function handleDashboardChatPost(
           businessId: body.businessId,
           thread,
           userMsg,
-          content: outcome.content,
+          content: guardOwnerAlertReply(outcome.content, {
+            applicable: alertApplicable,
+            saved: alertSaved
+          }),
           drafts: outcome.drafts,
           ownerMessageForCapture: outcome.captureMemory ? body.message : undefined
         });
@@ -1333,6 +1369,10 @@ async function finishDetachedInlineTurn(
     jobId: string;
     /** Token-matched release. Null only when this request holds no lease. */
     releaseTurnLease: (() => Promise<boolean>) | null;
+    /** This turn asked for a standing lead-alert preference. */
+    alertApplicable?: boolean;
+    /** Standing lead-alert preference saved before the model replied. */
+    alertSaved?: boolean;
   }
 ): Promise<void> {
   let assistantWritten = false;
@@ -1367,7 +1407,10 @@ async function finishDetachedInlineTurn(
       businessId: ctx.businessId,
       thread: ctx.thread,
       userMsg: ctx.userMsg,
-      content: outcome.content,
+      content: guardOwnerAlertReply(outcome.content, {
+        applicable: ctx.alertApplicable === true,
+        saved: ctx.alertSaved === true
+      }),
       drafts: outcome.drafts,
       ownerMessageForCapture: outcome.captureMemory ? ctx.ownerMessage : undefined,
       awaitPostTasks: true,

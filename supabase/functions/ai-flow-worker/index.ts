@@ -207,6 +207,16 @@ import {
   skipClaimClickAfterInboundCall
 } from "../_shared/ai_flows/homelight_claim.ts";
 import { flowDealsInLeadPhone, ownershipLeadPhone } from "../_shared/ai_flows/claim_owner_gate.ts";
+import {
+  applyStandardLeadHeader,
+  readLeadAddress,
+  restoreShownOwnerAddress,
+  shouldSendStreetAddressFollowUp,
+  stampOwnerAlert,
+  streetAddressFollowUpText,
+  streetFollowUpIdempotencyKey
+} from "../_shared/ai_flows/lead_alert_header.ts";
+import { readStandingAlertFields } from "../_shared/owner_alert_preferences.ts";
 import { resolveContactRef, resolveFromMatchesRefValues } from "../_shared/ai_flows/contact_ref.ts";
 import { matchRosterName } from "../_shared/ai_flows/roster_match.ts";
 import {
@@ -887,6 +897,9 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
     // slot) is skipped entirely.
     ...(def.timeWindow && !testMode ? { timeWindow: def.timeWindow } : {})
   };
+  // asRecord copied the vars. Alert stamps and the follow-up have to land
+  // on the object buildContext persists.
+  run.context.vars = scope.vars;
   if (testMode) scope.testMode = true;
   // The owner's free-text answer to a modify-capable approval gate, so the
   // step we rewound to can act on it (a drafting run_agent reads it as
@@ -5029,6 +5042,7 @@ async function browseStep(
   const srcPath = shotPath ? await storeSourceBestEffort(supabase, run, index, page.html) : "";
 
   Object.assign(scope.vars, out);
+  await maybeSendStreetAddressFollowUp(supabase, run, scope);
   const seenId = rememberReferralId(scope.vars, [page.finalUrl, pageText, page.html]);
   if (seenId) out.referral_id = seenId;
   return {
@@ -5208,6 +5222,7 @@ async function emailExtractStep(
   }
   const out = await scrubExtractedSelfPhones(supabase, run, scope, raw, "email_extract");
   Object.assign(scope.vars, out);
+  await maybeSendStreetAddressFollowUp(supabase, run, scope);
   return { kind: "ok", result: { found: true, vars: out } };
 }
 
@@ -9274,6 +9289,10 @@ async function notifyOwnerStep(
   action: Extract<StepAction, { kind: "notify_owner" }>,
   mediaUrls?: string[]
 ): Promise<StepOutcome> {
+  action = {
+    ...action,
+    message: await decorateOwnerAlertText(supabase, run, action.message)
+  };
   await telemetryRecord(supabase, "ai_flow_notify_owner", {
     run_id: run.id,
     business_id: run.business_id,
@@ -9605,6 +9624,10 @@ async function notifyLeadOwnerStep(
   scope: Scope,
   action: Extract<StepAction, { kind: "notify_lead_owner" }>
 ): Promise<StepOutcome> {
+  action = {
+    ...action,
+    message: await decorateOwnerAlertText(supabase, run, action.message, { stamp: false })
+  };
   // --- locate the contact -------------------------------------------------
   let contactId: string | null = null;
   let ownerEmployeeId: string | null = null;
@@ -12536,16 +12559,21 @@ async function remindOrOwnerFallback(
     const pendingForAgent = (await countOtherLiveOffers(supabase, run, phone)) + 1;
     built.push({
       e164: phone,
-      offerText: reminderText({
-        leadLabel,
-        leadPhone,
-        round,
-        rounds: config.rounds,
-        intervalMinutes: config.intervalMinutes,
-        ownerLabel,
-        details,
-        claimHint: reminderClaimHint(pendingForAgent, leadShortLabel(leadLabel))
-      }),
+      offerText: await decorateOwnerAlertText(
+        supabase,
+        run,
+        reminderText({
+          leadLabel,
+          leadPhone,
+          round,
+          rounds: config.rounds,
+          intervalMinutes: config.intervalMinutes,
+          ownerLabel,
+          details,
+          claimHint: reminderClaimHint(pendingForAgent, leadShortLabel(leadLabel))
+        }),
+        { stamp: false }
+      ),
       // The round is in the key: reusing the offer's key would let Telnyx
       // dedupe every reminder away as a repeat of the original send.
       idempotencyKey: `aiflow-offer-reminder-${round}:${run.id}:${phone}`
@@ -14100,7 +14128,8 @@ async function sendOwnerSms(
     });
     return;
   }
-  const body = prepareSmsBody(`[AiFlow] ${text}`);
+  const alertText = await decorateOwnerAlertText(supabase, run, text);
+  const body = prepareSmsBody(`[AiFlow] ${alertText}`);
   // Metered (never refused) owner traffic, Jul 14 2026 policy.
   const send = await sendOperationalSms(supabase, run.business_id, {
     apiKey: cfg.apiKey,
@@ -14129,11 +14158,70 @@ async function sendOwnerSms(
  * claim/release is already durable, so a transport hiccup logs a warning
  * instead of failing (and replaying) the finalization.
  */
+const standingFieldsByRun = new WeakMap<
+  RunRow,
+  Promise<Awaited<ReturnType<typeof readStandingAlertFields>>>
+>();
+
+function liveRunVars(run: RunRow): Record<string, unknown> {
+  const vars = run.context?.vars;
+  if (vars && typeof vars === "object") return vars as Record<string, unknown>;
+  const created: Record<string, unknown> = {};
+  run.context.vars = created;
+  return created;
+}
+
+/** Lead type and address on every owner alert. Preferences add the extra lines. */
+async function decorateOwnerAlertText(
+  supabase: Supabase,
+  run: RunRow,
+  text: string,
+  opts?: { stamp?: boolean }
+): Promise<string> {
+  let pending = standingFieldsByRun.get(run);
+  if (!pending) {
+    pending = readStandingAlertFields(supabase, run.business_id).catch(() => []);
+    standingFieldsByRun.set(run, pending);
+  }
+  const fields = await pending;
+  const vars = liveRunVars(run);
+  const body = applyStandardLeadHeader(text, vars, { extraFields: fields });
+  if (opts?.stamp !== false) stampOwnerAlert(vars, body);
+  return body;
+}
+
+async function maybeSendStreetAddressFollowUp(
+  supabase: Supabase,
+  run: RunRow,
+  scope: Scope
+): Promise<void> {
+  if (scope.testMode) return;
+  if (!shouldSendStreetAddressFollowUp(scope.vars)) return;
+  const street = readLeadAddress(scope.vars);
+  const shownBefore = scope.vars.__owner_alert_address;
+  try {
+    await sendOwnerSms(
+      supabase,
+      run,
+      streetAddressFollowUpText(scope.vars),
+      streetFollowUpIdempotencyKey(run.id, street)
+    );
+    scope.vars.__owner_street_followup_sent = street;
+  } catch (err) {
+    restoreShownOwnerAddress(scope.vars, shownBefore);
+    console.error("ai-flow street address follow-up failed", err);
+  }
+}
+
 async function sendClaimOutcomeEmail(
   supabase: Supabase,
   run: RunRow,
   args: { to: string; subject: string; body: string; idempotencyKey: string }
 ): Promise<void> {
+  args = {
+    ...args,
+    body: await decorateOwnerAlertText(supabase, run, args.body)
+  };
   try {
     const apiKey = Deno.env.get("RESEND_API_KEY") ?? "";
     if (!apiKey) {

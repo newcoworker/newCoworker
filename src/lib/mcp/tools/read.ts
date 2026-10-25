@@ -187,10 +187,18 @@ export const getContactTool = defineMcpTool({
     ai_summary: z.string().nullable(),
     last_channel: z.string().nullable(),
     last_interaction_at: z.string().nullable(),
-    total_interactions: z.number().nullable()
+    total_interactions: z.number().nullable(),
+    latest_lead: z
+      .object({
+        name: z.string(),
+        leadType: z.string(),
+        address: z.string(),
+        phone: z.string()
+      })
+      .nullable()
   }),
   description:
-    "Get one contact's full profile: name, email, tags, owner, birthday, pinned notes, and the AI's rolling relationship summary. `owner_employee_id` is who CLAIMED the contact; when it is null and `implicit_owner_employee_id` is set, the business is a one-person team and that member holds the contact by default. Never copy an implicit owner into update_contact: it is the roster's answer, not a stored claim.",
+    "Get one contact's full profile: name, email, tags, owner, birthday, pinned notes, and the AI's rolling relationship summary. `owner_employee_id` is who CLAIMED the contact; when it is null and `implicit_owner_employee_id` is set, the business is a one-person team and that member holds the contact by default. Never copy an implicit owner into update_contact: it is the roster's answer, not a stored claim. `latest_lead` is the newest flow run for this phone in the last 14 days, including buyer or seller and the property address. Use it when the owner asks which, or what the address is. Never invent either.",
   schema: {
     business_id: businessIdField,
     phone: z.string().describe("The contact's phone number (any common format).")
@@ -216,6 +224,8 @@ export const getContactTool = defineMcpTool({
       );
       implicitOwner = await resolveImplicitContactOwner(businessId);
     }
+    const { loadLatestContactLeadFacts } = await import("@/lib/owner-alerts/lead-facts");
+    const latestLead = await loadLatestContactLeadFacts(businessId, phone);
     return {
       phone: row.customer_e164,
       name: row.display_name,
@@ -230,7 +240,8 @@ export const getContactTool = defineMcpTool({
       ai_summary: row.summary_md,
       last_channel: row.last_channel,
       last_interaction_at: row.last_interaction_at,
-      total_interactions: row.total_interaction_count
+      total_interactions: row.total_interaction_count,
+      latest_lead: latestLead
     };
   }
 });
