@@ -22,7 +22,8 @@ const TABLE = "owner_standing_preferences";
 export const UNSAVED_ALERT_REPLY =
   "I have not changed your lead alerts. Nothing was saved.";
 
-const ALWAYS = /\b(always|from now on|going forward|every time)\b/i;
+const ALWAYS = /\b(always|from now on|going forward|every time|next time)\b/i;
+const TELL_ME = /\b(let me know|tell me|show me)\b/i;
 const EVERY_ALERT = /\bevery\b[\s\S]{0,80}\b(alerts?|notifications?|texts?)\b/i;
 
 /**
@@ -88,13 +89,14 @@ export function parseStandingAlertInstruction(
 ): { fields: AlertField[]; instruction: string } | null {
   const instruction = text.trim();
   if (!instruction) return null;
-  // A standing word and an alert the owner receives, plus at least one field
-  // we know how to print. "Always call buyers back" and "Always text buyers
-  // back" name a person and are not alert instructions. "Always text me the
-  // address" and "every text needs the address" are. "Always mention alerts"
-  // names no field, so there is nothing to save.
+  // A standing word, plus either an alert the owner receives or "let me know"
+  // / "tell me" / "show me", plus at least one field we know how to print.
+  // "Always call buyers back" and "Always text buyers back" name a person
+  // and are not alert instructions. "Next time let me know the address" is.
+  // "Always mention alerts" names no field, so there is nothing to save.
   const standing = ALWAYS.test(instruction) || EVERY_ALERT.test(instruction);
-  if (!standing || !mentionsAlert(instruction)) return null;
+  const aboutReceipt = mentionsAlert(instruction) || TELL_ME.test(instruction);
+  if (!standing || !aboutReceipt) return null;
   const fields = FIELD_ORDER.filter((field) => FIELD_PATTERNS[field].test(instruction));
   if (fields.length === 0) return null;
   return { fields, instruction: instruction.slice(0, 2000) };
