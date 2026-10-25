@@ -77,6 +77,22 @@ describe("parseStandingAlertInstruction", () => {
     expect(parseStandingAlertInstruction("Always call buyers back within an hour")).toBeNull();
     expect(parseStandingAlertInstruction("From now on, tell sellers about our listing fee")).toBeNull();
     expect(parseStandingAlertInstruction("Always mention alerts.")).toBeNull();
+    expect(parseStandingAlertInstruction("Always text buyers back")).toBeNull();
+    expect(parseStandingAlertInstruction("Always text the lead the address")).toBeNull();
+    expect(parseStandingAlertInstruction("Always texts buyers the full address")).toBeNull();
+    expect(parseStandingAlertInstruction("Always texting the lead the price")).toBeNull();
+    expect(parseStandingAlertInstruction("Every afternoon, text buyers the address")).toBeNull();
+    expect(parseStandingAlertInstruction("Every text needs the address")?.fields).toEqual(["address"]);
+    expect(parseStandingAlertInstruction("Always text me the full address")?.fields).toEqual(["address"]);
+    expect(parseStandingAlertInstruction("From now on, texts should say buyer or seller")?.fields).toEqual([
+      "lead_type"
+    ]);
+    expect(parseStandingAlertInstruction("Always include the address in the text")?.fields).toEqual([
+      "address"
+    ]);
+    expect(
+      parseStandingAlertInstruction("From now on, notifications should include the phone")?.fields
+    ).toEqual(["phone"]);
     expect(parseStandingAlertInstruction(`Always include the address on alerts. ${"a".repeat(2000)}`)?.instruction).toHaveLength(2000);
     expect(mergeAlertFields([["source"], ["lead_type", "price"]])).toEqual([
       "lead_type",

@@ -24,7 +24,22 @@ export const UNSAVED_ALERT_REPLY =
 
 const ALWAYS = /\b(always|from now on|going forward|every time)\b/i;
 const EVERY_ALERT = /\bevery\b[\s\S]{0,80}\b(alerts?|notifications?|texts?)\b/i;
-const ABOUT_ALERT = /\b(alerts?|notifications?|texts?)\b/i;
+
+/**
+ * "text buyers" and "text the lead" tell the coworker to message someone
+ * else. Those are not a request about the alerts the owner receives.
+ */
+function textVerbAimedAtSomeoneElse(text: string): string {
+  return text.replace(
+    /\btext(?:s|ed|ing)?\s+(?:(?:the|a|an)\s+)?(?:buyers?|sellers?|leads?|them|him|her|customers?|clients?|prospects?|homeowners?|agents?|people|everyone|somebody|someone|back)\b/gi,
+    " "
+  );
+}
+
+function mentionsAlert(text: string): boolean {
+  if (/\b(alerts?|notifications?)\b/i.test(text)) return true;
+  return /\btexts?\b/i.test(textVerbAimedAtSomeoneElse(text));
+}
 
 const FIELD_PATTERNS: Record<AlertField, RegExp> = {
   lead_type: /\b(buyer|seller|lead type|buying|selling)\b/i,
@@ -71,12 +86,13 @@ export function parseStandingAlertInstruction(
 ): { fields: AlertField[]; instruction: string } | null {
   const instruction = text.trim();
   if (!instruction) return null;
-  // A standing word and an alert word, plus at least one field we know how
-  // to print. "Always call buyers back" names a buyer and is not an alert
-  // instruction. "Always mention alerts" names no field, so there is nothing
-  // to save.
+  // A standing word and an alert the owner receives, plus at least one field
+  // we know how to print. "Always call buyers back" and "Always text buyers
+  // back" name a person and are not alert instructions. "Always text me the
+  // address" and "every text needs the address" are. "Always mention alerts"
+  // names no field, so there is nothing to save.
   const standing = ALWAYS.test(instruction) || EVERY_ALERT.test(instruction);
-  if (!standing || !ABOUT_ALERT.test(instruction)) return null;
+  if (!standing || !mentionsAlert(instruction)) return null;
   const fields = FIELD_ORDER.filter((field) => FIELD_PATTERNS[field].test(instruction));
   if (fields.length === 0) return null;
   return { fields, instruction: instruction.slice(0, 2000) };
