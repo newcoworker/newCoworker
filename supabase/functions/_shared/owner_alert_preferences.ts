@@ -28,10 +28,12 @@ const EVERY_ALERT = /\bevery\b[\s\S]{0,80}\b(alerts?|notifications?|texts?)\b/i;
 /**
  * "text buyers" and "text the lead" tell the coworker to message someone
  * else. Those are not a request about the alerts the owner receives.
+ * "lead type", "lead source", "lead phone", "lead email", "lead address",
+ * and "lead price" name a field, so they stay.
  */
 function textVerbAimedAtSomeoneElse(text: string): string {
   return text.replace(
-    /\btext(?:s|ed|ing)?\s+(?:(?:the|a|an)\s+)?(?:buyers?|sellers?|leads?|them|him|her|customers?|clients?|prospects?|homeowners?|agents?|people|everyone|somebody|someone|back)\b/gi,
+    /\btext(?:s|ed|ing)?\s+(?:(?:the|a|an)\s+)?(?:buyers?|sellers?|leads?(?!\s+(?:type|source|phone|email|address|price))|them|him|her|customers?|clients?|prospects?|homeowners?|agents?|people|everyone|somebody|someone|back)\b/gi,
     " "
   );
 }

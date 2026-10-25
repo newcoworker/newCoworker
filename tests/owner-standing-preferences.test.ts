@@ -79,6 +79,14 @@ describe("parseStandingAlertInstruction", () => {
     expect(parseStandingAlertInstruction("Always mention alerts.")).toBeNull();
     expect(parseStandingAlertInstruction("Always text buyers back")).toBeNull();
     expect(parseStandingAlertInstruction("Always text the lead the address")).toBeNull();
+    expect(parseStandingAlertInstruction("Always text the lead type")?.fields).toEqual(["lead_type"]);
+    expect(parseStandingAlertInstruction("Always text the lead source")?.fields).toEqual(["source"]);
+    expect(parseStandingAlertInstruction("Always text the lead phone and the lead email")?.fields).toEqual([
+      "phone",
+      "email"
+    ]);
+    expect(parseStandingAlertInstruction("Always text the lead price")?.fields).toEqual(["price"]);
+    expect(parseStandingAlertInstruction("Always text the lead address")?.fields).toEqual(["address"]);
     expect(parseStandingAlertInstruction("Always texts buyers the full address")).toBeNull();
     expect(parseStandingAlertInstruction("Always texting the lead the price")).toBeNull();
     expect(parseStandingAlertInstruction("Every afternoon, text buyers the address")).toBeNull();
