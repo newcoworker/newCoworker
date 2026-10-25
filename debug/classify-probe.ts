@@ -52,7 +52,7 @@ const CASES: Array<[string, string, string]> = [
   [RENEWAL_Q, "I want to reschedule appointment ", "wants_a_call"],
   [RENEWAL_Q, "Can someone call me right now", "wants_a_call"],
   [RENEWAL_Q, "Actually I'm all set, please stop texting", "not_interested"],
-  [REPLY3_Q, "Sorry for the delay - yes I'm still interested", "gave_info"],
+  [REPLY3_Q, "Sorry for the delay - yes I'm still interested in an auto quote", "gave_info"],
   [REPLY3_Q, "Can someone call me right now", "wants_a_call"],
   [REPLY3_Q, "Please don't contact me again", "not_interested"]
 ];

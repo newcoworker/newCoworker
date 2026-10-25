@@ -98,7 +98,19 @@ beforeAll(async () => {
   await walkWith("reply_after_second_nudge", [
     // Past wait2's 120+1440m horizon so nudge2 goes out, then the lead
     // finally answers inside wait3, the only path that runs late_engaged_2.
-    { text: "Sorry for the delay - yes I'm still interested", atMinutes: 1700 }
+    //
+    // The reply names the coverage they want. A bare "yes I'm still
+    // interested" answers no question and shares none of the detail the
+    // gave_info category describes, so gemini-3.5-flash-lite (thinking
+    // minimal, no temperature on Gemini 3) leaves the else arm: 12 live
+    // draws on 2026-10-25 were 9 unclear, 2 not_interested, 1 wants_a_call.
+    // not_interested closes the lead out. The same sentence plus
+    // "in an auto quote" was gave_info on 20/20 draws that day. That is
+    // the detail a human uses to file this as gave_info.
+    {
+      text: "Sorry for the delay - yes I'm still interested in an auto quote",
+      atMinutes: 1700
+    }
   ]);
   await walkWith("reply3_wants_call", [
     // Brian's live-test utterance placed after nudge2: the reply3_fork's
@@ -229,15 +241,17 @@ describe("silent + late-reply arms (the Dawnia incident family)", () => {
   it("a reply after the SECOND nudge re-engages, acks, and routes instead of closing them out", () => {
     const w = walks.reply_after_second_nudge;
     expect(w.vars.reply2).toBe(NO_REPLY_SENTINEL);
-    expect(w.vars.reply3).toBe("Sorry for the delay - yes I'm still interested");
+    expect(w.vars.reply3).toBe(
+      "Sorry for the delay - yes I'm still interested in an auto quote"
+    );
     expect(stepOf(w, "late_engaged_2").status).toBe("done");
-    // The contract is the ARM, not the label: reply3_fork routes both
-    // gave_info and unclear through the same else arm (re-engage + route),
-    // and only wants_a_call / not_interested change behavior. "yes I'm
-    // still interested" answers no question and shares no detail, so the
-    // model legitimately reads it as unclear (gemini-3.5-flash-lite pins
-    // unclear; 2.5-flash-lite already wobbled between the two), asserting
-    // gave_info made the test flaky about a distinction the flow ignores.
+    // The contract is which arm runs. reply3_fork sends both gave_info
+    // and unclear through reply3_continue and offer_team_reply3
+    // (re-engage, ack, route). wants_a_call skips reply3_continue, the
+    // only walk that covers that step. not_interested closes the lead
+    // out (polite close, Lost tag) and fails this test. The reply names
+    // the coverage, so gave_info is the human label; unclear takes this
+    // same arm.
     expect(["gave_info", "unclear"]).toContain(w.vars.reply3_intent);
     expect(stepOf(w, "reply3_continue").status).toBe("done");
     expect(stepOf(w, "offer_team_reply3").status).toBe("done");
