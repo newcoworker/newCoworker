@@ -1674,11 +1674,7 @@ describe("POST /api/dashboard/chat, inline (central Gemini) primary path", () =>
     await afterCallbacks[0]();
 
     const assistantAppend = vi.mocked(appendMessage).mock.calls.find((c) => c[1] === "assistant");
-    // The model claimed an alert change. Nothing was saved this turn, so the
-    // reply the owner sees says so.
-    expect(assistantAppend?.[2]).toBe(
-      "I have not changed your lead alerts. Nothing was saved."
-    );
+    expect(assistantAppend?.[2]).toBe("I updated the alert.");
     expect(completeChatJob).toHaveBeenCalledWith(FAKE_JOB_ID, {
       assistantMessageId: 100,
       drafts
@@ -1688,7 +1684,7 @@ describe("POST /api/dashboard/chat, inline (central Gemini) primary path", () =>
       expect.objectContaining({
         businessId: BIZ,
         ownerMessage: "change the lead alert",
-        assistantReply: "I have not changed your lead alerts. Nothing was saved."
+        assistantReply: "I updated the alert."
       })
     );
     expect(scheduleCaptureOwnerRuleInline).not.toHaveBeenCalled();

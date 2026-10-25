@@ -1131,6 +1131,7 @@ export async function handleDashboardChatPost(
           error: err instanceof Error ? err.message : String(err)
         });
       }
+      let alertApplicable = false;
       let alertSaved = false;
       let dashboardUserMessage = `[Dashboard] ${storedUserMessage}`;
       try {
@@ -1141,6 +1142,7 @@ export async function handleDashboardChatPost(
           source: "chat",
           db: prefDb as never
         });
+        alertApplicable = alertPref.applicable;
         alertSaved = alertPref.saved;
         if (alertPref.prompt) dashboardUserMessage = `${dashboardUserMessage}\n\n${alertPref.prompt}`;
       } catch (err) {
@@ -1206,6 +1208,7 @@ export async function handleDashboardChatPost(
             hasAttachment: attachment !== null,
             jobId: job.id,
             releaseTurnLease: () => releaseDashboardChatTurn(heldLease),
+            alertApplicable,
             alertSaved
           })
         );
@@ -1230,7 +1233,10 @@ export async function handleDashboardChatPost(
           businessId: body.businessId,
           thread,
           userMsg,
-          content: guardOwnerAlertReply(outcome.content, alertSaved),
+          content: guardOwnerAlertReply(outcome.content, {
+            applicable: alertApplicable,
+            saved: alertSaved
+          }),
           drafts: outcome.drafts,
           ownerMessageForCapture: outcome.captureMemory ? body.message : undefined
         });
@@ -1363,6 +1369,8 @@ async function finishDetachedInlineTurn(
     jobId: string;
     /** Token-matched release. Null only when this request holds no lease. */
     releaseTurnLease: (() => Promise<boolean>) | null;
+    /** This turn asked for a standing lead-alert preference. */
+    alertApplicable?: boolean;
     /** Standing lead-alert preference saved before the model replied. */
     alertSaved?: boolean;
   }
@@ -1399,7 +1407,10 @@ async function finishDetachedInlineTurn(
       businessId: ctx.businessId,
       thread: ctx.thread,
       userMsg: ctx.userMsg,
-      content: guardOwnerAlertReply(outcome.content, ctx.alertSaved === true),
+      content: guardOwnerAlertReply(outcome.content, {
+        applicable: ctx.alertApplicable === true,
+        saved: ctx.alertSaved === true
+      }),
       drafts: outcome.drafts,
       ownerMessageForCapture: outcome.captureMemory ? ctx.ownerMessage : undefined,
       awaitPostTasks: true,

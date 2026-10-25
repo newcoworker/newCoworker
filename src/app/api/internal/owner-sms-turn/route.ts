@@ -219,6 +219,7 @@ async function runAcceptedOwnerSmsTurn(body: OwnerSmsTurnBody): Promise<OwnerSms
         content: `${last.content}\n\n${block}`
       };
     }
+    let alertApplicable = false;
     let alertSaved = false;
     try {
       const prefDb = await createSupabaseServiceClient();
@@ -229,6 +230,7 @@ async function runAcceptedOwnerSmsTurn(body: OwnerSmsTurnBody): Promise<OwnerSms
         source: "sms",
         db: prefDb as never
       });
+      alertApplicable = alertPref.applicable;
       alertSaved = alertPref.saved;
       if (alertPref.prompt) {
         const last = history[history.length - 1];
@@ -266,6 +268,7 @@ async function runAcceptedOwnerSmsTurn(body: OwnerSmsTurnBody): Promise<OwnerSms
       outcome,
       askText: body.text,
       deferredAskIds: block ? included.map((row) => row.id) : [],
+      alertApplicable,
       alertSaved
     };
   } catch (err) {
@@ -284,14 +287,14 @@ async function runAcceptedOwnerSmsTurn(body: OwnerSmsTurnBody): Promise<OwnerSms
 async function prepareOwnerSmsReply(
   businessId: string,
   unclipped: string,
-  alertSaved = false
+  alert: { applicable: boolean; saved: boolean } = { applicable: false, saved: false }
 ): Promise<{ sms: string; full: string }> {
   // Fulfil EMAIL_SEND blocks BEFORE the SMS clip: the raw JSON must never
   // reach the owner's phone, and a clip applied first could truncate a
   // block into an unparseable fragment that then leaks verbatim.
   const emailOutcome = await fulfillOwnerEmailBlocks({
     businessId,
-    content: guardOwnerAlertReply(unclipped, alertSaved),
+    content: guardOwnerAlertReply(unclipped, alert),
     source: "sms_assistant"
   });
   return {
@@ -381,11 +384,10 @@ async function finishDetachedOwnerSmsTurn(
     const deps = detachedDeps(db, body);
     if (turn.outcome.kind === "reply") {
       try {
-        const prepared = await prepareOwnerSmsReply(
-          body.businessId,
-          turn.outcome.unclipped,
-          turn.alertSaved === true
-        );
+        const prepared = await prepareOwnerSmsReply(body.businessId, turn.outcome.unclipped, {
+          applicable: turn.alertApplicable === true,
+          saved: turn.alertSaved === true
+        });
         // Already inside after(). A nested after() is not reliable, so the
         // capture runs here. It never throws.
         await captureOwnerRuleInline({
@@ -462,11 +464,10 @@ async function respondReady(
     // The worker queues the text and answers with the honest persona.
     return NextResponse.json({ ok: false, detail: outcome.detail });
   }
-  const prepared = await prepareOwnerSmsReply(
-    body.businessId,
-    outcome.unclipped,
-    turn.alertSaved === true
-  );
+  const prepared = await prepareOwnerSmsReply(body.businessId, outcome.unclipped, {
+    applicable: turn.alertApplicable === true,
+    saved: turn.alertSaved === true
+  });
   scheduleCaptureOwnerRuleInline({
     businessId: body.businessId,
     ownerMessage: body.text,

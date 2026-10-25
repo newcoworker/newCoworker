@@ -19,16 +19,12 @@ const FIELD_ORDER: AlertField[] = ["lead_type", "address", "price", "phone", "em
 
 const TABLE = "owner_standing_preferences";
 
-export const SAVED_ALERT_CONFIRMATION =
-  "Saved. Lead alerts will include the lead type and the full address when we know them. I did not edit an automation.";
-
 export const UNSAVED_ALERT_REPLY =
   "I have not changed your lead alerts. Nothing was saved.";
 
 const ALWAYS = /\b(always|from now on|going forward|every time)\b/i;
 const EVERY_ALERT = /\bevery\b[\s\S]{0,80}\b(alerts?|notifications?|texts?)\b/i;
-const ABOUT_ALERT = /\b(alerts?|notifications?)\b/i;
-const ABOUT_FIELD = /\b(buyers?|sellers?|addresses?|propert(?:y|ies)|lead type)\b/i;
+const ABOUT_ALERT = /\b(alerts?|notifications?|texts?)\b/i;
 
 const FIELD_PATTERNS: Record<AlertField, RegExp> = {
   lead_type: /\b(buyer|seller|lead type|buying|selling)\b/i,
@@ -75,9 +71,14 @@ export function parseStandingAlertInstruction(
 ): { fields: AlertField[]; instruction: string } | null {
   const instruction = text.trim();
   if (!instruction) return null;
-  if (!ALWAYS.test(instruction) && !EVERY_ALERT.test(instruction)) return null;
-  if (!ABOUT_ALERT.test(instruction) && !ABOUT_FIELD.test(instruction)) return null;
+  // A standing word and an alert word, plus at least one field we know how
+  // to print. "Always call buyers back" names a buyer and is not an alert
+  // instruction. "Always mention alerts" names no field, so there is nothing
+  // to save.
+  const standing = ALWAYS.test(instruction) || EVERY_ALERT.test(instruction);
+  if (!standing || !ABOUT_ALERT.test(instruction)) return null;
   const fields = FIELD_ORDER.filter((field) => FIELD_PATTERNS[field].test(instruction));
+  if (fields.length === 0) return null;
   return { fields, instruction: instruction.slice(0, 2000) };
 }
 
@@ -102,45 +103,45 @@ function mergeInstructions(parts: readonly string[]): string {
 }
 
 export function standingPreferencePrompt(fields: readonly AlertField[]): string {
-  const named = fields.length > 0 ? fields.join(", ") : "the wording they asked for";
   return (
-    `STANDING LEAD ALERT PREFERENCE SAVED THIS TURN: ${named}. ` +
+    `STANDING LEAD ALERT PREFERENCE SAVED THIS TURN: ${fields.join(", ")}. ` +
     "You may confirm that lead alerts will include these when the value is known. " +
     "You did not edit an automation, a flow, or a template. Do not say that you did."
   );
 }
 
-const FLOW_EDIT = /\b(automation|template|aiflow|flow)\b/i;
+const FLOW_NOUN = /\b(automation|aiflow|template|the flow|this flow|your flow)\b/i;
 const EDIT_VERB = /\b(updated|edited|changed|modified|rewrote|saved)\b/i;
+const ALERT_NOUN = /\b(alerts?|address|buyer|seller|lead type)\b/i;
 
 function claimsFlowEdit(paragraph: string): boolean {
-  return FLOW_EDIT.test(paragraph) && EDIT_VERB.test(paragraph);
+  return FLOW_NOUN.test(paragraph) && EDIT_VERB.test(paragraph);
 }
 
 function claimsAlertChange(paragraph: string): boolean {
-  if (/\bgoing forward\b/i.test(paragraph) && /\b(alerts?|address|buyer|seller)\b/i.test(paragraph)) {
-    return true;
-  }
+  if (!ALERT_NOUN.test(paragraph)) return false;
+  if (/\bgoing forward\b/i.test(paragraph)) return true;
   if (/\bwill include\b/i.test(paragraph)) return true;
-  if (/\b(updated|changed)\b/i.test(paragraph) && /\b(alerts?|address|buyer|seller)\b/i.test(paragraph)) {
-    return true;
-  }
+  if (/\b(updated|changed|saved)\b/i.test(paragraph)) return true;
   return false;
 }
 
 /**
- * Drop sentences that claim a flow edit, and drop alert-change claims when
- * nothing was saved. Other sentences stay, so a contact answer in the same
- * reply is not thrown out.
+ * Rewrite a reply only when this turn was a standing alert instruction and
+ * the preference was not saved. A saved preference, a successful flow edit,
+ * and every unrelated reply stay as the model wrote them.
  */
-export function guardOwnerAlertReply(reply: string, saved: boolean): string {
-  const replacement = saved ? SAVED_ALERT_CONFIRMATION : UNSAVED_ALERT_REPLY;
+export function guardOwnerAlertReply(
+  reply: string,
+  opts: { applicable: boolean; saved: boolean }
+): string {
+  if (!opts.applicable || opts.saved) return reply;
   const next: string[] = [];
   for (const part of reply.split(/\n\n+/)) {
     const paragraph = part.trim();
     if (!paragraph) continue;
-    if (claimsFlowEdit(paragraph) || (!saved && claimsAlertChange(paragraph))) {
-      if (!next.includes(replacement)) next.push(replacement);
+    if (claimsFlowEdit(paragraph) || claimsAlertChange(paragraph)) {
+      if (!next.includes(UNSAVED_ALERT_REPLY)) next.push(UNSAVED_ALERT_REPLY);
       continue;
     }
     next.push(paragraph);
@@ -252,11 +253,19 @@ export async function prepareOwnerAlertTurn(args: {
   db?: PrefDb;
 }): Promise<{
   saved: boolean;
+  /** This turn asked for a standing alert preference, whether or not it saved. */
+  applicable: boolean;
   fields: AlertField[];
   prompt: string | null;
   consumeIds: string[];
 }> {
-  const empty = { saved: false, fields: [] as AlertField[], prompt: null, consumeIds: [] as string[] };
+  const empty = {
+    saved: false,
+    applicable: false,
+    fields: [] as AlertField[],
+    prompt: null,
+    consumeIds: [] as string[]
+  };
   const pieces: { instruction: string; fields: AlertField[]; id?: string }[] = [];
   const current = parseStandingAlertInstruction(args.message);
   if (current) pieces.push(current);
@@ -264,7 +273,8 @@ export async function prepareOwnerAlertTurn(args: {
     const parsed = parseStandingAlertInstruction(ask.ask_text);
     if (parsed) pieces.push({ ...parsed, id: ask.id });
   }
-  if (pieces.length === 0 || !args.db) return empty;
+  if (pieces.length === 0) return empty;
+  if (!args.db) return { ...empty, applicable: true };
   const fields = mergeAlertFields(pieces.map((piece) => piece.fields));
   const instruction = mergeInstructions(pieces.map((piece) => piece.instruction));
   const source: AlertPreferenceSource = current ? args.source : "deferred_ask";
@@ -274,9 +284,10 @@ export async function prepareOwnerAlertTurn(args: {
     fields,
     source
   });
-  if (!saved.saved) return empty;
+  if (!saved.saved) return { ...empty, applicable: true };
   return {
     saved: true,
+    applicable: true,
     fields,
     prompt: standingPreferencePrompt(fields),
     consumeIds: pieces.flatMap((piece) => (piece.id ? [piece.id] : []))

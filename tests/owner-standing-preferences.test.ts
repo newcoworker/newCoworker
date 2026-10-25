@@ -6,7 +6,6 @@ import {
   parseStandingAlertInstruction,
   prepareOwnerAlertTurn,
   readStandingAlertFields,
-  SAVED_ALERT_CONFIRMATION,
   saveStandingAlertPreference,
   UNSAVED_ALERT_REPLY
 } from "../supabase/functions/_shared/owner_alert_preferences";
@@ -74,7 +73,10 @@ describe("parseStandingAlertInstruction", () => {
     expect(parseStandingAlertInstruction("call me later")).toBeNull();
     expect(parseStandingAlertInstruction("   ")).toBeNull();
     expect(parseStandingAlertInstruction("Every alert needs the address")?.fields).toEqual(["address"]);
-    expect(parseStandingAlertInstruction("Always include the property.")?.fields).toEqual(["address"]);
+    expect(parseStandingAlertInstruction("Always include the property.")).toBeNull();
+    expect(parseStandingAlertInstruction("Always call buyers back within an hour")).toBeNull();
+    expect(parseStandingAlertInstruction("From now on, tell sellers about our listing fee")).toBeNull();
+    expect(parseStandingAlertInstruction("Always mention alerts.")).toBeNull();
     expect(parseStandingAlertInstruction(`Always include the address on alerts. ${"a".repeat(2000)}`)?.instruction).toHaveLength(2000);
     expect(mergeAlertFields([["source"], ["lead_type", "price"]])).toEqual([
       "lead_type",
@@ -85,34 +87,38 @@ describe("parseStandingAlertInstruction", () => {
 });
 
 describe("guardOwnerAlertReply", () => {
-  it("replaces flow-edit claims always, and alert-change claims only when nothing was saved", () => {
-    const saved = guardOwnerAlertReply(
-      "I updated the flow template.\n\nGoing forward, alerts will include the address.\n\nI saved the appointment.\n\nThe automation runs nightly.",
-      true
-    );
-    expect(saved).toContain(SAVED_ALERT_CONFIRMATION);
-    expect(saved).toContain("Going forward, alerts will include the address.");
-    expect(saved).toContain("I saved the appointment.");
-    expect(saved).toContain("The automation runs nightly.");
-    expect(saved).not.toContain("updated the flow");
+  const on = { applicable: true, saved: false };
+  it("rewrites an unsaved alert claim and leaves every other reply alone", () => {
+    const original =
+      "I updated the flow template.\n\nGoing forward, alerts will include the address.\n\nI saved the appointment.";
+    expect(guardOwnerAlertReply(original, { applicable: true, saved: true })).toBe(original);
+    expect(guardOwnerAlertReply(original, { applicable: false, saved: false })).toBe(original);
 
     const unsaved = guardOwnerAlertReply(
-      "I edited the automation.\n\nGoing forward, alerts will include the address.\n\nThe number is +14805550100.\n\nI changed the plan.",
-      false
+      "I edited the automation.\n\nGoing forward, alerts will include the address.\n\nThe number is +14805550100.\n\nI changed the plan.\n\nI saved the new cash flow report.\n\nThe quote will include tax.\n\nThe automation runs nightly.\n\nThe address is on file.",
+      on
     );
     expect(unsaved).toContain(UNSAVED_ALERT_REPLY);
-    expect(unsaved).not.toContain("will include");
+    expect(unsaved).not.toContain("edited the automation");
+    expect(unsaved).not.toContain("will include the address");
     expect(unsaved).toContain("The number is +14805550100.");
     expect(unsaved).toContain("I changed the plan.");
+    expect(unsaved).toContain("I saved the new cash flow report.");
+    expect(unsaved).toContain("The quote will include tax.");
+    expect(unsaved).toContain("The automation runs nightly.");
+    expect(unsaved).toContain("The address is on file.");
 
-    expect(guardOwnerAlertReply("Thanks.\n\n\nGoing forward we should talk.", false)).toBe(
+    expect(guardOwnerAlertReply("Thanks.\n\n\nGoing forward we should talk.", on)).toBe(
       "Thanks.\n\nGoing forward we should talk."
     );
     expect(
-      guardOwnerAlertReply("I changed the alert.\n\nWill include the address? No, I updated the alert.", false)
+      guardOwnerAlertReply("I changed the alert.\n\nWill include the address? No, I updated the alert.", on)
     ).toBe(UNSAVED_ALERT_REPLY);
-    expect(guardOwnerAlertReply("I changed the alert.", false)).toBe(UNSAVED_ALERT_REPLY);
-    expect(guardOwnerAlertReply("\n\nHello", false)).toBe("Hello");
+    expect(guardOwnerAlertReply("I changed the alert.", on)).toBe(UNSAVED_ALERT_REPLY);
+    expect(guardOwnerAlertReply("\n\nHello", on)).toBe("Hello");
+    expect(guardOwnerAlertReply("I updated the alert.", { applicable: false, saved: false })).toBe(
+      "I updated the alert."
+    );
   });
 });
 
@@ -220,11 +226,20 @@ describe("prepareOwnerAlertTurn", () => {
   it("saves before the model replies and only names deferred asks that parsed", async () => {
     expect(
       await prepareOwnerAlertTurn({ businessId: "biz-1", message: "hello", source: "sms" })
-    ).toMatchObject({ saved: false, prompt: null });
+    ).toMatchObject({ saved: false, applicable: false, prompt: null });
 
     expect(
       await prepareOwnerAlertTurn({ businessId: "biz-1", message: AMY, source: "sms" })
-    ).toMatchObject({ saved: false });
+    ).toMatchObject({ saved: false, applicable: true });
+
+    expect(
+      await prepareOwnerAlertTurn({
+        businessId: "biz-1",
+        message: "Always call buyers back within an hour",
+        source: "sms",
+        db: scriptedDb({ reads: [{ data: null, error: null }] })
+      })
+    ).toMatchObject({ saved: false, applicable: false });
 
     const db = scriptedDb({ reads: [{ data: null, error: null }] });
     const saved = await prepareOwnerAlertTurn({
@@ -261,18 +276,7 @@ describe("prepareOwnerAlertTurn", () => {
       source: "sms",
       db: failed
     });
-    expect(notSaved).toMatchObject({ saved: false, consumeIds: [] });
-
-    const wording = scriptedDb({ reads: [{ data: null, error: null }] });
-    const unnamed = await prepareOwnerAlertTurn({
-      businessId: "biz-1",
-      message: "Always mention alerts.",
-      source: "sms",
-      db: wording
-    });
-    expect(unnamed.saved).toBe(true);
-    expect(unnamed.fields).toEqual([]);
-    expect(unnamed.prompt).toContain("the wording they asked for");
+    expect(notSaved).toMatchObject({ saved: false, applicable: true, consumeIds: [] });
   });
 });
 
