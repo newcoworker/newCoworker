@@ -93,6 +93,11 @@ import {
   fitBulletsToPayload
 } from "./memory-capture.mjs";
 import { extractEmailSendRequests, fulfillEmailSends } from "./email-tool.mjs";
+import {
+  customerContextFromMessages,
+  mightConfirmTime,
+  UNVERIFIED_TIME_REPLY
+} from "./availability-guard.mjs";
 import { maybeBuildGraphDb } from "./graph-db-build.mjs";
 import {
   QUEUE_RPC_RETRY_MS,
@@ -169,6 +174,7 @@ const OWNER_CHAT_SPEND_METERING_ENABLED =
   (process.env.OWNER_CHAT_SPEND_METERING_ENABLED ?? "true").trim().toLowerCase() !== "false";
 const VERCEL_BASE_URL = (process.env.WORKER_VERCEL_BASE_URL || "").replace(/\/+$/, "");
 const VERCEL_BEARER = process.env.WORKER_VERCEL_BEARER || "";
+const AVAILABILITY_GUARD_TIMEOUT_MS = 8_000;
 // Server-side owner-rule capture (see memory-capture.mjs for the why). On
 // every owner turn we run a small local-Ollama extraction over the owner's
 // message; if it's a durable business rule we POST it to the platform
@@ -627,6 +633,52 @@ async function resolveOwnerChatCap() {
 // keep a socket open. Errors are logged at warn (not failure): the
 // next turn's callback re-evaluates shouldSummarize, so a missed
 // callback self-heals.
+/**
+ * Ask the platform whether a reply may say a specific time works. Replies
+ * that do not agree to a time skip the network. A miss rewrites the reply.
+ */
+async function guardWorkerReply(reply, customerText) {
+  if (!mightConfirmTime(reply, customerText)) return reply;
+  if (!VERCEL_BASE_URL || !VERCEL_BEARER) {
+    log("warn", "availability_guard_unconfigured", {});
+    return UNVERIFIED_TIME_REPLY;
+  }
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), AVAILABILITY_GUARD_TIMEOUT_MS);
+  try {
+    const res = await fetch(`${VERCEL_BASE_URL}/api/internal/availability-confirmation`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${VERCEL_BEARER}`
+      },
+      body: JSON.stringify({
+        businessId: BUSINESS_ID,
+        reply,
+        customerText: customerText || ""
+      }),
+      signal: ctl.signal
+    });
+    if (!res.ok) {
+      log("warn", "availability_guard_rejected", { status: res.status });
+      try {
+        await res.body?.cancel?.();
+      } catch {
+        /* the body is unused */
+      }
+      return UNVERIFIED_TIME_REPLY;
+    }
+    const payload = await res.json();
+    const next = payload?.data?.reply;
+    return typeof next === "string" ? next : UNVERIFIED_TIME_REPLY;
+  } catch (err) {
+    log("warn", "availability_guard_failed", { error: err?.message || String(err) });
+    return UNVERIFIED_TIME_REPLY;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function notifyVercelSummarize(businessId, threadId) {
   if (!VERCEL_BASE_URL || !VERCEL_BEARER) {
     // Worker is deployed without summarizer plumbing: nothing to do.
@@ -1072,7 +1124,10 @@ async function processJob(job) {
       timeoutMs: EMAIL_TOOL_TIMEOUT_MS,
       logger: (level, event, data) => log(level, event, { jobId: job.id, ...data })
     });
-    const finalContent = emailOutcome.content;
+    const finalContent = await guardWorkerReply(
+      emailOutcome.content,
+      customerContextFromMessages(job.input_messages)
+    );
 
     // Insert the assistant reply FIRST. Owner-rule persistence happens only
     // AFTER this succeeds (below), so a turn whose reply insert fails never
@@ -1472,7 +1527,10 @@ async function processWebchatJob(job) {
         blocks: requests.length + invalidCount
       });
     }
-    const finalContent = cleanedContent.trim() || WEBCHAT_EMPTY_AFTER_STRIP_REPLY;
+    const finalContent = await guardWorkerReply(
+      cleanedContent.trim() || WEBCHAT_EMPTY_AFTER_STRIP_REPLY,
+      customerContextFromMessages(turnMessages)
+    );
 
     const msgId = await finishWebchatJob(job, finalContent, conversationId, nextState);
     log("info", "webchat_process_done", {

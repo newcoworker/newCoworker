@@ -1,5 +1,6 @@
 Project memory store. Read the linked file before acting; do not re-derive a known answer.
 
+- [Availability confirmation guard](project_availability_confirmation_guard.md) - never say a time works without a real slot read; a Calendly link is not a hold; business hours are not evidence
 - [Full test coverage requirement](feedback_testing.md) - npx vitest run --coverage must pass at 100%
 - [TDD for PR work](feedback_tdd_for_pr_work.md) - write the failing test first; an export only a test imports is not a test
 - [Gemini billing + model pins](project_gemini_billing_and_model_pins.md) - env overrides deploy defaults; 3.7-flash 400s on minimal thinking; ~4x metered

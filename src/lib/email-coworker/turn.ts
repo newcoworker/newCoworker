@@ -18,7 +18,10 @@ import {
 import { isAgentToolEnabled } from "@/lib/db/agent-tool-settings";
 import { sendFromMailboxConnection } from "@/lib/email/owner-mailbox";
 import { recordOutboundAssistantEmail } from "@/lib/db/email-log";
-import { NO_EM_DASH_PROMPT_LINE } from "../../../supabase/functions/_shared/sms_prompt_lines";
+import {
+  AVAILABILITY_CONFIRMATION_PROMPT_LINE,
+  NO_EM_DASH_PROMPT_LINE
+} from "../../../supabase/functions/_shared/sms_prompt_lines";
 import { currentDateTimeLine } from "../../../supabase/functions/_shared/datetime_line";
 import type { EmailCoworkerThread } from "@/lib/email-coworker/threads";
 import type { InboxMessage } from "@/lib/email-coworker/mailbox";
@@ -161,6 +164,7 @@ export function buildEmailTurnSystem(args: {
   return [
     EMAIL_SURFACE_BLOCK,
     `You are replying to ${args.correspondentEmail}${args.subject ? ` on the thread "${args.subject}"` : ""}.`,
+    AVAILABILITY_CONFIRMATION_PROMPT_LINE,
     NO_EM_DASH_PROMPT_LINE,
     currentDateTimeLine(args.now ?? new Date(), args.businessTimezone),
     args.integrationsLine ?? "",

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { mcpBridgeToolsPreamble } from "@/lib/dashboard-chat/mcp-bridge";
 import { assembleDashboardChatSystemInstruction } from "@/lib/dashboard-chat/system-prompt";
+import { AVAILABILITY_CONFIRMATION_PROMPT_LINE } from "../supabase/functions/_shared/sms_prompt_lines";
 import { OWNER_PREAMBLE, EMAIL_TOOL_DISABLED_PREAMBLE } from "@/lib/owner-surfaces/preambles";
 import { currentDateTimeLine } from "../supabase/functions/_shared/datetime_line";
 
@@ -145,7 +146,11 @@ describe("dashboard chat system prompt, Gemini implicit-cache prefix", () => {
       historyTranscript: undefined,
       pageContextBlock: "   "
     });
-    expect(instruction).toBe([OWNER_PREAMBLE, "EMAIL TOOL: DISABLED.", dateTimeLine].join("\n\n"));
+    expect(instruction).toBe(
+      [OWNER_PREAMBLE, AVAILABILITY_CONFIRMATION_PROMPT_LINE, "EMAIL TOOL: DISABLED.", dateTimeLine].join(
+        "\n\n"
+      )
+    );
     expect(instruction).not.toContain("\n\n\n");
   });
 });

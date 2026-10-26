@@ -1,0 +1,90 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("@/lib/cron-auth", () => ({ assertCronAuth: vi.fn() }));
+vi.mock("@/lib/rowboat/gateway-token", () => ({
+  verifyGatewayTokenForBusiness: vi.fn()
+}));
+vi.mock("@/lib/calendar-tools/availability-guard", () => ({
+  guardOutgoingTimeConfirmation: vi.fn()
+}));
+
+import { POST } from "@/app/api/internal/availability-confirmation/route";
+import { assertCronAuth } from "@/lib/cron-auth";
+import { verifyGatewayTokenForBusiness } from "@/lib/rowboat/gateway-token";
+import { guardOutgoingTimeConfirmation } from "@/lib/calendar-tools/availability-guard";
+
+const BIZ = "11111111-1111-4111-8111-111111111111";
+
+function req(body: unknown) {
+  return new Request("http://localhost/api/internal/availability-confirmation", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body)
+  });
+}
+
+describe("api/internal/availability-confirmation route", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(assertCronAuth).mockReturnValue(true);
+    vi.mocked(verifyGatewayTokenForBusiness).mockResolvedValue(false);
+  });
+
+  it("403 when neither the cron bearer nor a tenant gateway token authorizes", async () => {
+    vi.mocked(assertCronAuth).mockReturnValue(false);
+    const res = await POST(req({ businessId: BIZ, reply: "That time works.", customerText: "5pm PST" }));
+    expect(res.status).toBe(403);
+    expect(guardOutgoingTimeConfirmation).not.toHaveBeenCalled();
+  });
+
+  it("400 on a malformed body", async () => {
+    expect((await POST(req({ businessId: "kyp", reply: "hi", customerText: "5pm" }))).status).toBe(400);
+    expect(guardOutgoingTimeConfirmation).not.toHaveBeenCalled();
+  });
+
+  it("accepts a gateway token and passes a null timezone through as unset", async () => {
+    vi.mocked(assertCronAuth).mockReturnValue(false);
+    vi.mocked(verifyGatewayTokenForBusiness).mockResolvedValue(true);
+    vi.mocked(guardOutgoingTimeConfirmation).mockResolvedValue({
+      reply: "I can't confirm that time until I can see an open slot on the calendar. I'll have someone from the team check and follow up.",
+      rewritten: true,
+      reason: "lookup_failed"
+    });
+    const res = await POST(
+      req({ businessId: BIZ, reply: "That time works.", customerText: "5pm PST", timezone: null })
+    );
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.ok).toBe(true);
+    expect(body.data.rewritten).toBe(true);
+    expect(guardOutgoingTimeConfirmation).toHaveBeenCalledWith({
+      businessId: BIZ,
+      reply: "That time works.",
+      customerText: "5pm PST",
+      timezone: undefined
+    });
+  });
+
+  it("forwards an explicit timezone", async () => {
+    vi.mocked(guardOutgoingTimeConfirmation).mockResolvedValue({
+      reply: "You're booked for 5pm PST.",
+      rewritten: false,
+      reason: "verified_open"
+    });
+    const res = await POST(
+      req({
+        businessId: BIZ,
+        reply: "You're booked for 5pm PST.",
+        customerText: "yes",
+        timezone: "America/Los_Angeles"
+      })
+    );
+    expect(res.status).toBe(200);
+    expect(guardOutgoingTimeConfirmation).toHaveBeenCalledWith({
+      businessId: BIZ,
+      reply: "You're booked for 5pm PST.",
+      customerText: "yes",
+      timezone: "America/Los_Angeles"
+    });
+  });
+});
