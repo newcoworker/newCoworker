@@ -17,6 +17,8 @@ The send-time guard (`guardOutgoingTimeConfirmation`, pure logic in `supabase/fu
 
 When the requested instant is not open, the guard searches from now through 14 days and offers up to 3 of the slots that search actually returned, labeled in the lead's zone with the weekday and date. It does not invent times past that window. Calendly's available-times API is 7 days per call, so `findCalendlySlots` reads a second week when the first is empty. Acuity's day cap is 14 for the same horizon. A Setmore link with no slot API still cannot name a time.
 
+The SMS worker integration harness points `AIFLOW_PLATFORM_URL` at the fake Telnyx app, not the availability route. A scripted reply that agrees to a clock is rewritten there. Short-link fixtures must not agree to a time.
+
 The voice bridge keeps a byte-identical copy at `vps/voice-bridge/src/availability-confirmation.ts` and a superset predicate at `vps/chat-worker/availability-guard.mjs`. Zoom is a meeting add-on on a calendar booking, not an availability source.
 
 A follow-up that drops the clock still counts. SMS loads earlier `Texter:` lines when the reply agrees to a time or names a booking page. Webchat, email, and owner inline chat pass `[Visitor]:` / `[Owner]:` lines from the transcript. The box worker does the same before it calls the internal route. A question is not a confirmation. A sentence that agrees to a time is still checked when it also says it will confirm. On a voice turn, audio that arrives with the violating transcript is dropped before the suppress flag clears.
