@@ -1,0 +1,487 @@
+/**
+ * Send-time gate: a reply may not say a specific time works unless that
+ * instant was read from a real calendar or booking source.
+ *
+ * Business hours are not evidence. A booking link is not evidence. If the
+ * time cannot be checked (no calendar, lookup error, unclear timezone), the
+ * reply is rewritten to a confirmation handoff. KYP Ads, Oct 26 2026: the
+ * texting coworker told a lead "That time works for James" for 5pm Pacific
+ * and sent two Calendly links without an availability read. 5pm Pacific that
+ * day was not an open slot.
+ *
+ * Pure: Intl and Date only. The voice bridge keeps a byte-identical copy
+ * (vps/voice-bridge/src/availability-confirmation.ts) because that package
+ * cannot import this module.
+ */
+
+export const UNVERIFIED_TIME_REPLY =
+  "I can't confirm that time until I can see an open slot on the calendar. I'll have someone from the team check and follow up.";
+
+export const AVAILABILITY_SUPPRESSED_CUE =
+  "[Coordinator, speak aloud] You just confirmed a time that was not verified on the calendar. Do not say that time works. Say someone from the team will confirm, or offer only a slot calendar_find_slots already returned on this call.";
+
+/** Two minutes: quarter-hour alignment and timezone rounding. */
+export const AVAILABILITY_MATCH_MS = 2 * 60 * 1000;
+
+const PAST_ROLL_MS = 30 * 60 * 1000;
+
+export type SlotInstant = { startIso: string };
+
+export type AvailabilityEvidence =
+  | { status: "open"; provider: string; timezone: string; slots: SlotInstant[] }
+  | {
+      status: "closed";
+      provider: string;
+      timezone: string;
+      slots: SlotInstant[];
+      pageUrl?: string;
+    }
+  | { status: "unverified"; detail: string; pageUrl?: string };
+
+export type ParsedRequest = {
+  ambiguous: boolean;
+  /** UTC milliseconds. */
+  instants: number[];
+  /** Zone used to display alternatives. */
+  zone: string | null;
+};
+
+type Ymd = { y: number; m: number; d: number };
+
+const ZONE_PATTERNS: Array<{ re: RegExp; tz: string }> = [
+  { re: /\b(?:pst|pdt|pt|pacific(?:\s+time)?|america\/los_angeles)\b/gi, tz: "America/Los_Angeles" },
+  { re: /\b(?:est|edt|et|eastern(?:\s+time)?|america\/new_york)\b/gi, tz: "America/New_York" },
+  { re: /\b(?:cst|cdt|ct|central(?:\s+time)?|america\/chicago)\b/gi, tz: "America/Chicago" },
+  { re: /\b(?:mst|mdt|mt|mountain(?:\s+time)?|america\/denver)\b/gi, tz: "America/Denver" },
+  { re: /\b(?:hkt|hong\s*kong|asia\/hong_kong)\b/gi, tz: "Asia/Hong_Kong" },
+  { re: /\b(?:utc|gmt)\b/gi, tz: "UTC" }
+];
+
+const CLOCK_RE = /\b(\d{1,2})(?::([0-5]\d))?\s*(a\.m\.|p\.m\.|am|pm)?\b/gi;
+const WEEKDAYS = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+const BOOKING_URL_RE =
+  /https?:\/\/[^\s)]*(?:calendly\.com|cal\.com|setmore\.com|acuityscheduling\.com|vagaro\.com|newcoworker\.com\/s\/|\/book\/)/i; // pragma: allowlist secret
+const DENIAL_RE =
+  /\b(?:can(?:not|'t)|could(?:n't| not)|is(?:n't| not)|are(?:n't| not)|not available|not an open|not open|not bookable|won'?t work|will not work|does(?:n't| not) work|can(?:not|'t) confirm|unable to confirm|i(?:'ll| will) confirm|we(?:'ll| will) confirm|let me check|i(?:'ll| will) (?:check|ask))\b/i;
+const HEDGE_RE = /\b(?:around|about|roughly|approximately|sometime)\b|\bish\b/i;
+
+export function isValidTimeZone(tz: string): boolean {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function pad(n: number): string {
+  return String(n).padStart(2, "0");
+}
+
+function wallClock(instant: Date, timeZone: string): string {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone,
+    hourCycle: "h23",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit"
+  }).formatToParts(instant);
+  /* c8 ignore next -- Intl always emits every requested part */
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "00";
+  return `${get("year")}-${get("month")}-${get("day")}T${get("hour")}:${get("minute")}:${get("second")}`;
+}
+
+/** UTC instant of a wall-clock time in an IANA zone. Null when the zone is unusable. */
+export function zonedWallToUtc(
+  y: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  timeZone: string
+): Date | null {
+  if (!isValidTimeZone(timeZone)) return null;
+  const iso = `${pad(y)}-${pad(month)}-${pad(day)}T${pad(hour)}:${pad(minute)}:00`;
+  const utcGuess = Date.parse(`${iso}Z`);
+  let ms = utcGuess;
+  for (let pass = 0; pass < 2; pass += 1) {
+    const wallMs = Date.parse(`${wallClock(new Date(ms), timeZone)}Z`);
+    if (wallMs === utcGuess) break;
+    ms -= wallMs - utcGuess;
+  }
+  return new Date(ms);
+}
+
+function zonedYmd(instant: Date, timeZone: string): Ymd & { weekday: number } {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    weekday: "short",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).formatToParts(instant);
+  /* c8 ignore next -- Intl always emits every requested part */
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
+  const wd = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].indexOf(get("weekday"));
+  /* c8 ignore next -- en-US short weekday is always Sun through Sat */
+  const weekday = wd < 0 ? 0 : wd;
+  return {
+    y: Number(get("year")),
+    m: Number(get("month")),
+    d: Number(get("day")),
+    weekday
+  };
+}
+
+function addDays(ymd: Ymd, days: number): Ymd {
+  const utc = new Date(Date.UTC(ymd.y, ymd.m - 1, ymd.d + days));
+  return { y: utc.getUTCFullYear(), m: utc.getUTCMonth() + 1, d: utc.getUTCDate() };
+}
+
+function to24(hour: number, ampm: string | undefined): number | null {
+  if (ampm) {
+    if (hour < 1 || hour > 12) return null;
+    const pm = /^p/i.test(ampm);
+    if (hour === 12) return pm ? 12 : 0;
+    return pm ? hour + 12 : hour;
+  }
+  if (hour > 23) return null;
+  return hour;
+}
+
+type ZoneHit = { index: number; tz: string };
+
+function zoneHits(text: string): ZoneHit[] {
+  const hits: ZoneHit[] = [];
+  for (const { re, tz } of ZONE_PATTERNS) {
+    re.lastIndex = 0;
+    for (const match of text.matchAll(re)) {
+      hits.push({ index: match.index as number, tz });
+    }
+  }
+  return hits.sort((a, b) => a.index - b.index);
+}
+
+function nearestZone(index: number, hits: ZoneHit[]): string | null {
+  let best: ZoneHit | null = null;
+  let bestDist = 48;
+  for (const hit of hits) {
+    const dist = Math.abs(hit.index - index);
+    if (dist <= bestDist) {
+      best = hit;
+      bestDist = dist;
+    }
+  }
+  return best?.tz ?? null;
+}
+
+function looksLikeIsoFragment(text: string, index: number): boolean {
+  const prev = text[index - 1] ?? "";
+  return prev === "T" || prev === "t" || prev === "-" || /[A-Za-z]/.test(prev);
+}
+
+function bareHourIsTime(text: string, index: number, raw: string): boolean {
+  const before = text.slice(Math.max(0, index - 4), index);
+  if (/\b(?:at|by)\s*$/i.test(before)) return true;
+  const after = text.slice(index + raw.length, index + raw.length + 16);
+  return /^\s*(?:pst|pdt|pt|est|edt|et|cst|cdt|ct|mst|mdt|mt|hkt|utc|gmt|pacific|eastern|central|mountain)\b/i.test(
+    after
+  );
+}
+
+function weekdayWanted(text: string): number | null {
+  for (let i = 0; i < WEEKDAYS.length; i += 1) {
+    if (new RegExp(`\\b${WEEKDAYS[i]}\\b`, "i").test(text)) return i;
+  }
+  return null;
+}
+
+/**
+ * Instants the person asked about. Ambiguous when a hedge, a bare 1-12
+ * hour, or a missing zone means we must not treat any instant as confirmed.
+ */
+export function parseRequestedInstants(
+  text: string,
+  businessTimezone: string | null,
+  now: Date
+): ParsedRequest {
+  const businessZone =
+    businessTimezone && isValidTimeZone(businessTimezone) ? businessTimezone : null;
+  const hits = zoneHits(text);
+  const todayWord = /\btoday\b/i.test(text);
+  const tomorrow = /\btomorrow\b/i.test(text);
+  const weekday = weekdayWanted(text);
+  const instants: number[] = [];
+  let ambiguous = false;
+  let zone: string | null = hits[0]?.tz ?? businessZone;
+
+  CLOCK_RE.lastIndex = 0;
+  for (const match of text.matchAll(CLOCK_RE)) {
+    const index = match.index as number;
+    if (looksLikeIsoFragment(text, index)) continue;
+    const rawHour = Number(match[1]);
+    const minutes = match[2] !== undefined ? Number(match[2]) : 0;
+    const ampm = match[3];
+    const raw = match[0];
+    if (!ampm && match[2] === undefined && !bareHourIsTime(text, index, raw)) continue;
+    const hour = to24(rawHour, ampm);
+    if (hour === null) continue;
+    const explicit = nearestZone(index, hits);
+    const tz = explicit ?? businessZone;
+    const hedge = HEDGE_RE.test(text.slice(Math.max(0, index - 24), index));
+    const bareAmbiguous = !ampm && rawHour >= 1 && rawHour <= 12;
+    if (!tz || hedge || bareAmbiguous) {
+      ambiguous = true;
+      continue;
+    }
+    zone = tz;
+    const base = zonedYmd(now, tz);
+    let ymd: Ymd = { y: base.y, m: base.m, d: base.d };
+    if (weekday !== null) {
+      const delta = (weekday - base.weekday + 7) % 7;
+      ymd = addDays(ymd, delta);
+    } else if (tomorrow) {
+      ymd = addDays(ymd, 1);
+    }
+    let instant = zonedWallToUtc(ymd.y, ymd.m, ymd.d, hour, minutes, tz) as Date;
+    if (weekday === null && !tomorrow && !todayWord && instant.getTime() < now.getTime() - PAST_ROLL_MS) {
+      ymd = addDays(ymd, 1);
+      instant = zonedWallToUtc(ymd.y, ymd.m, ymd.d, hour, minutes, tz) as Date;
+    }
+    instants.push(instant.getTime());
+  }
+
+  return {
+    ambiguous,
+    instants: [...new Set(instants)],
+    zone
+  };
+}
+
+function sentences(text: string): string[] {
+  const parts = text
+    .split(/(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  return parts.length > 0 ? parts : [text.trim()].filter((s) => s.length > 0);
+}
+
+function hasClock(text: string): boolean {
+  return parseRequestedInstants(text, "UTC", new Date()).instants.length > 0 ||
+    /\b\d{1,2}(?::[0-5]\d)?\s*(?:a\.m\.|p\.m\.|am|pm)\b/i.test(text) ||
+    /\b(?:at|by)\s+\d{1,2}\b/i.test(text);
+}
+
+function sentenceAffirms(sentence: string, namedClock: boolean): boolean {
+  const trimmed = sentence.trim();
+  if (trimmed.endsWith("?")) return false;
+  if (DENIAL_RE.test(trimmed)) return false;
+  if (/\bif\b/i.test(trimmed) && /\bworks\b/i.test(trimmed)) return false;
+  if (/\b(?:that|this) time works\b/i.test(trimmed)) return true;
+  if (/\bthat works\b/i.test(trimmed) && namedClock) return true;
+  if (/\bworks for\b/i.test(trimmed) && (namedClock || /\btime\b/i.test(trimmed))) return true;
+  if (/\byou(?:'re| are) (?:all )?set\b/i.test(trimmed) && namedClock) return true;
+  if (/\bsee you (?:then|at)\b/i.test(trimmed) && namedClock) return true;
+  if (
+    /\b(?:booked|confirmed|scheduled)\b/i.test(trimmed) &&
+    /\b(?:appointment|time|slot|call|meeting|you|for|at)\b/i.test(trimmed) &&
+    namedClock
+  ) {
+    return true;
+  }
+  if (/\b(?:locked in|you(?:'re| are) booked)\b/i.test(trimmed) && namedClock) return true;
+  if (
+    /\b(?:is|it's|it is) (?:open|free|available)\b/i.test(trimmed) &&
+    (namedClock || /\btime\b/i.test(trimmed))
+  ) {
+    return true;
+  }
+  if (
+    BOOKING_URL_RE.test(trimmed) &&
+    namedClock
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/** True when this reply agrees that a specific time is fine. */
+export function replyNeedsAvailabilityCheck(reply: string, customerText: string): boolean {
+  const named = hasClock(customerText) || hasClock(reply);
+  return sentences(reply).some((sentence) => sentenceAffirms(sentence, named));
+}
+
+function confirmedInstants(
+  reply: string,
+  customerText: string,
+  businessTimezone: string | null,
+  now: Date
+): ParsedRequest {
+  const fromReply = parseRequestedInstants(reply, businessTimezone, now);
+  if (fromReply.ambiguous || fromReply.instants.length > 0) return fromReply;
+  return parseRequestedInstants(customerText, businessTimezone, now);
+}
+
+function formatSlot(iso: string, timeZone: string): string {
+  const date = new Date(iso);
+  if (!Number.isFinite(date.getTime())) return iso;
+  return new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    hour: "numeric",
+    minute: "2-digit",
+    timeZoneName: "short"
+  }).format(date);
+}
+
+function formatList(slots: SlotInstant[], timeZone: string): string {
+  const labels = slots
+    .slice(0, 3)
+    .map((slot) => formatSlot(slot.startIso, timeZone))
+    .filter((label) => label.length > 0);
+  if (labels.length === 0) return "";
+  if (labels.length === 1) return labels[0];
+  if (labels.length === 2) return `${labels[0]} and ${labels[1]}`;
+  return `${labels.slice(0, -1).join(", ")}, and ${labels[labels.length - 1]}`;
+}
+
+function httpsUrl(url?: string): string | undefined {
+  if (!url || !/^https:\/\/\S+$/i.test(url)) return undefined;
+  return url;
+}
+
+function closedReply(slots: SlotInstant[], timeZone: string, pageUrl?: string): string {
+  const list = formatList(slots, timeZone);
+  if (!list) {
+    return "I can't confirm that time. Nothing open showed up on the calendar. I'll have someone from the team check and follow up.";
+  }
+  const link = httpsUrl(pageUrl);
+  return `I can't confirm that time. It is not an open slot. Open times are ${list}.${link ? ` You can book one of those here: ${link}` : ""}`;
+}
+
+function unverifiedReply(evidence: Extract<AvailabilityEvidence, { status: "unverified" }>): string {
+  const page = httpsUrl(evidence.pageUrl);
+  if (evidence.detail === "setmore_link_only" && page) {
+    return `I can't confirm that time. The booking page lists the times that are actually open: ${page}`;
+  }
+  return UNVERIFIED_TIME_REPLY;
+}
+
+function sameInstant(startIso: string, instantMs: number): boolean {
+  const ms = Date.parse(startIso);
+  return Number.isFinite(ms) && Math.abs(ms - instantMs) <= AVAILABILITY_MATCH_MS;
+}
+
+export function applyAvailabilityEvidence(args: {
+  reply: string;
+  customerText: string;
+  evidence: AvailabilityEvidence;
+  businessTimezone: string | null;
+  now: Date;
+}): { reply: string; rewritten: boolean; reason: string } {
+  if (!replyNeedsAvailabilityCheck(args.reply, args.customerText)) {
+    return { reply: args.reply, rewritten: false, reason: "not_a_confirmation" };
+  }
+  const parsed = confirmedInstants(args.reply, args.customerText, args.businessTimezone, args.now);
+  const evidence = args.evidence;
+  if (parsed.ambiguous || parsed.instants.length === 0) {
+    const reply =
+      evidence.status === "unverified" ? unverifiedReply(evidence) : UNVERIFIED_TIME_REPLY;
+    return { reply, rewritten: true, reason: "ambiguous_or_unparsed" };
+  }
+  if (evidence.status === "unverified") {
+    return { reply: unverifiedReply(evidence), rewritten: true, reason: evidence.detail };
+  }
+  const open = parsed.instants.every((instant) =>
+    evidence.slots.some((slot) => sameInstant(slot.startIso, instant))
+  );
+  if (evidence.status === "open" && open) {
+    return { reply: args.reply, rewritten: false, reason: "verified_open" };
+  }
+  // A parsed instant always carries the zone that produced it.
+  const zone = parsed.zone as string;
+  const pageUrl = evidence.status === "closed" ? evidence.pageUrl : undefined;
+  return {
+    reply: closedReply(evidence.slots, zone, pageUrl),
+    rewritten: true,
+    reason: open ? "not_verified_open" : "slot_closed"
+  };
+}
+
+type ToolRow = { ok?: boolean; detail?: string; data?: unknown };
+
+function asRow(result: unknown): ToolRow | null {
+  if (!result || typeof result !== "object") return null;
+  return result as ToolRow;
+}
+
+export function slotsFromUnknown(data: unknown): SlotInstant[] {
+  if (!data || typeof data !== "object") return [];
+  const slots = (data as { slots?: unknown }).slots;
+  if (!Array.isArray(slots)) return [];
+  const out: SlotInstant[] = [];
+  for (const slot of slots) {
+    if (!slot || typeof slot !== "object") continue;
+    const startIso = (slot as { startIso?: unknown }).startIso;
+    if (typeof startIso === "string" && startIso.length > 0) out.push({ startIso });
+  }
+  return out;
+}
+
+function pushUnique(slots: string[], startIso: string): void {
+  if (!slots.includes(startIso)) slots.push(startIso);
+}
+
+/**
+ * Remember starts a voice tool actually returned. A Setmore link with no
+ * event id is not a verified time. `slot_unavailable` remembers the
+ * alternatives only.
+ */
+export function recordVerifiedSlots(
+  name: string,
+  args: Record<string, unknown>,
+  result: unknown,
+  slots: string[]
+): void {
+  const row = asRow(result);
+  if (!row) return;
+  if (row.ok !== true) {
+    if (row.detail === "slot_unavailable") {
+      for (const slot of slotsFromUnknown(row.data)) pushUnique(slots, slot.startIso);
+    }
+    return;
+  }
+  if (row.detail === "setmore_link_only") return;
+  if (name === "calendar_find_slots") {
+    for (const slot of slotsFromUnknown(row.data)) pushUnique(slots, slot.startIso);
+    return;
+  }
+  if (name !== "calendar_book_appointment") return;
+  const data = row.data && typeof row.data === "object" ? (row.data as { provider?: unknown; eventId?: unknown }) : null;
+  const provider = data?.provider;
+  const eventId = data?.eventId;
+  if (provider === "setmore" && (typeof eventId !== "string" || eventId.length === 0)) return;
+  const booked =
+    row.detail === "booking_link_created" ||
+    row.detail === "already_booked" ||
+    typeof eventId === "string";
+  if (booked && typeof args.startIso === "string") pushUnique(slots, args.startIso);
+}
+
+/** True when spoken audio is confirming a time this call has not verified. */
+export function confirmationViolates(
+  assistantText: string,
+  callerText: string,
+  verifiedStarts: string[],
+  businessTimezone: string | null,
+  now: Date
+): boolean {
+  if (!replyNeedsAvailabilityCheck(assistantText, callerText)) return false;
+  const parsed = confirmedInstants(assistantText, callerText, businessTimezone, now);
+  if (parsed.ambiguous || parsed.instants.length === 0) return true;
+  return !parsed.instants.every((instant) =>
+    verifiedStarts.some((start) => sameInstant(start, instant))
+  );
+}

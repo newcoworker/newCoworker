@@ -70,6 +70,15 @@ function mockUserAndEventTypes(collection: Array<Record<string, unknown>>) {
     .mockResolvedValueOnce(eventTypesResponse(collection));
 }
 
+/** The requested start is an open Calendly time, so a link may be minted. */
+function mockAvailableAt(startIso: string) {
+  vi.mocked(calendlyDirectRequest).mockResolvedValueOnce({
+    data: { collection: [{ status: "available", start_time: startIso }] }
+  } as never);
+}
+
+const BOOK_START = "2026-06-12T17:00:00.000Z";
+
 /* The direct row is active by default; individual tests override. */
 
 const THIRTY_MIN = {
@@ -337,6 +346,7 @@ describe("createCalendlyBookingLink", () => {
 
   it("creates a single-use scheduling link for the best-matching event type", async () => {
     mockUserAndEventTypes([THIRTY_MIN, SIXTY_MIN]);
+    mockAvailableAt(BOOK_START);
     vi.mocked(calendlyDirectRequest).mockResolvedValueOnce({
       data: { resource: { booking_url: "https://calendly.com/d/one-off" } }
     } as never);
@@ -350,18 +360,67 @@ describe("createCalendlyBookingLink", () => {
         provider: "calendly",
         calendar: "calendly",
         bookingLink: "https://calendly.com/d/one-off",
-        eventTypeName: "Intro Call"
+        eventTypeName: "Intro Call",
+        verifiedStartIso: BOOK_START
       }
     });
-    expect(vi.mocked(calendlyDirectRequest)).toHaveBeenNthCalledWith(3, "pat-secret", {
+    expect(vi.mocked(calendlyDirectRequest)).toHaveBeenNthCalledWith(4, "pat-secret", {
       endpoint: "/scheduling_links",
       method: "POST",
       data: { max_event_count: 1, owner: THIRTY_MIN.uri, owner_type: "EventType" }
     });
   });
 
+  it("accepts a start within two minutes and ignores unavailable or unreadable rows", async () => {
+    mockUserAndEventTypes([THIRTY_MIN]);
+    vi.mocked(calendlyDirectRequest).mockResolvedValueOnce({
+      data: {
+        collection: [
+          { status: "unavailable", start_time: BOOK_START },
+          { start_time: "not-a-date" },
+          { status: "available", start_time: "2026-06-12T17:01:00.000Z" }
+        ]
+      }
+    } as never);
+    vi.mocked(calendlyDirectRequest).mockResolvedValueOnce({
+      data: { resource: { booking_url: "https://calendly.com/d/near" } }
+    } as never);
+    const result = await createCalendlyBookingLink(BIZ, CONN, ARGS);
+    expect(result.ok).toBe(true);
+    expect((result.data as { verifiedStartIso: string }).verifiedStartIso).toBe(BOOK_START);
+  });
+
+  it("refuses a start that is not in the open times and does not mint a link", async () => {
+    mockUserAndEventTypes([THIRTY_MIN]);
+    vi.mocked(calendlyDirectRequest).mockResolvedValueOnce({
+      data: {
+        collection: [{ status: "available", start_time: "2026-06-12T18:00:00.000Z" }]
+      }
+    } as never);
+    const result = await createCalendlyBookingLink(BIZ, CONN, ARGS);
+    expect(result.ok).toBe(false);
+    expect(result.detail).toBe("slot_unavailable");
+    expect(result.message).toContain("Do not say that time works");
+    expect((result.data as { slots: Array<{ startIso: string }> }).slots[0].startIso).toBe(
+      "2026-06-12T18:00:00.000Z"
+    );
+    expect(vi.mocked(calendlyDirectRequest).mock.calls.map((call) => call[1].endpoint)).not.toContain(
+      "/scheduling_links"
+    );
+  });
+
+  it("does not mint a link for a start that is already in the past", async () => {
+    const result = await createCalendlyBookingLink(BIZ, CONN, {
+      startIso: "2020-01-01T17:00:00.000Z",
+      endIso: "2020-01-01T17:30:00.000Z"
+    });
+    expect(result).toMatchObject({ ok: false, detail: "invalid_window" });
+    expect(vi.mocked(calendlyDirectRequest)).not.toHaveBeenCalled();
+  });
+
   it("clamps a degenerate window to a 1-minute duration ask", async () => {
     mockUserAndEventTypes([THIRTY_MIN, SIXTY_MIN]);
+    mockAvailableAt(BOOK_START);
     vi.mocked(calendlyDirectRequest).mockResolvedValueOnce({
       data: { resource: { booking_url: "https://calendly.com/d/x" } }
     } as never);
@@ -371,14 +430,27 @@ describe("createCalendlyBookingLink", () => {
       endIso: "2026-06-12T16:00:00.000Z"
     });
     expect(result.ok).toBe(true);
-    const link = vi.mocked(calendlyDirectRequest).mock.calls[2][1] as {
+    const link = vi.mocked(calendlyDirectRequest).mock.calls[3][1] as {
       data: { owner: string };
     };
     expect(link.data.owner).toBe(THIRTY_MIN.uri);
   });
 
+  it("is not connected when the available-times call is refused", async () => {
+    mockUserAndEventTypes([THIRTY_MIN]);
+    vi.mocked(calendlyDirectRequest).mockResolvedValueOnce(null as never);
+    expect(await createCalendlyBookingLink(BIZ, CONN, ARGS)).toEqual({
+      ok: false,
+      detail: "calendar_not_connected"
+    });
+    expect(vi.mocked(calendlyDirectRequest).mock.calls.map((call) => call[1].endpoint)).not.toContain(
+      "/scheduling_links"
+    );
+  });
+
   it("is not connected when the scheduling-link proxy call is refused", async () => {
     mockUserAndEventTypes([THIRTY_MIN]);
+    mockAvailableAt(BOOK_START);
     vi.mocked(calendlyDirectRequest).mockResolvedValueOnce(null as never);
     expect(await createCalendlyBookingLink(BIZ, CONN, ARGS)).toEqual({
       ok: false,
@@ -388,6 +460,7 @@ describe("createCalendlyBookingLink", () => {
 
   it("fails when Calendly returns no booking_url", async () => {
     mockUserAndEventTypes([THIRTY_MIN]);
+    mockAvailableAt(BOOK_START);
     vi.mocked(calendlyDirectRequest).mockResolvedValueOnce({ data: {} } as never);
     expect(await createCalendlyBookingLink(BIZ, CONN, ARGS)).toEqual({
       ok: false,
@@ -395,6 +468,7 @@ describe("createCalendlyBookingLink", () => {
     });
 
     mockUserAndEventTypes([THIRTY_MIN]);
+    mockAvailableAt(BOOK_START);
     vi.mocked(calendlyDirectRequest).mockResolvedValueOnce({
       data: { resource: { booking_url: "" } }
     } as never);
@@ -728,6 +802,7 @@ describe("multi-account row selection (conn.connectionId)", () => {
       accessToken: "pat-liz"
     } as never);
     mockUserAndEventTypes([THIRTY_MIN]);
+    mockAvailableAt(BOOK_START);
     vi.mocked(calendlyDirectRequest).mockResolvedValueOnce({
       data: { resource: { booking_url: "https://calendly.com/d/direct" } }
     } as never);
@@ -780,6 +855,7 @@ describe("multi-account row selection (conn.connectionId)", () => {
   it("a conn with NO id at all goes straight to the primary (no byId probe)", async () => {
     const { getCalendlyConnectionById } = await import("@/lib/db/calendly-connections");
     mockUserAndEventTypes([THIRTY_MIN]);
+    mockAvailableAt(BOOK_START);
     vi.mocked(calendlyDirectRequest).mockResolvedValueOnce({
       data: { resource: { booking_url: "https://calendly.com/d/direct" } }
     } as never);
@@ -797,6 +873,7 @@ describe("multi-account row selection (conn.connectionId)", () => {
     const { getCalendlyConnectionById } = await import("@/lib/db/calendly-connections");
     vi.mocked(getCalendlyConnectionById).mockRejectedValue(new Error("invalid uuid"));
     mockUserAndEventTypes([THIRTY_MIN]);
+    mockAvailableAt(BOOK_START);
     vi.mocked(calendlyDirectRequest).mockResolvedValueOnce({
       data: { resource: { booking_url: "https://calendly.com/d/direct" } }
     } as never);
@@ -815,6 +892,7 @@ describe("multi-account row selection (conn.connectionId)", () => {
 describe("direct-PAT-only transport guard", () => {
   it("passes the stored PAT to every direct call", async () => {
     mockUserAndEventTypes([THIRTY_MIN]);
+    mockAvailableAt(BOOK_START);
     vi.mocked(calendlyDirectRequest).mockResolvedValueOnce({
       data: { resource: { booking_url: "https://calendly.com/d/direct" } }
     } as never);

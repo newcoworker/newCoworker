@@ -59,6 +59,7 @@ describe("SMS prompt lines", () => {
       "An appointment exists ONLY if calendar_book_appointment returned success"
     );
     expect(SMS_GROUNDED_ACTIONS_LINE).toContain("booking_link_created");
+    expect(SMS_GROUNDED_ACTIONS_LINE).toContain("Business hours are not enough");
     expect(SMS_GROUNDED_ACTIONS_LINE).toContain("Never invent or guess email addresses");
   });
 

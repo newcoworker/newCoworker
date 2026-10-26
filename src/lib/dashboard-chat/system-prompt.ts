@@ -17,6 +17,7 @@
  */
 
 import { OWNER_PREAMBLE } from "@/lib/owner-surfaces/preambles";
+import { AVAILABILITY_CONFIRMATION_PROMPT_LINE } from "../../../supabase/functions/_shared/sms_prompt_lines";
 
 export type DashboardChatSystemParts = {
   /** Email tool protocol for this turn (enabled or disabled). */
@@ -59,6 +60,7 @@ function presentBlocks(blocks: Array<string | null>): string[] {
 export function dashboardChatStaticBlocks(parts: DashboardChatSystemParts): string[] {
   return presentBlocks([
     OWNER_PREAMBLE,
+    AVAILABILITY_CONFIRMATION_PROMPT_LINE,
     parts.emailBlock,
     kept(parts.bridgePreamble),
     kept(parts.integrationsLine),

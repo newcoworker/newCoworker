@@ -44,6 +44,15 @@ export const SMS_IDENTITY_LINE =
  * the tool-grounded one: promise a later text only after that call
  * succeeded.
  */
+
+/**
+ * A specific clock time is confirmed only by a successful availability read
+ * or a successful booking of that same instant. Business hours and a bare
+ * booking link are not enough (KYP Ads, Oct 26 2026).
+ */
+export const AVAILABILITY_CONFIRMATION_PROMPT_LINE =
+  "Availability: never say a specific time works, is open, is free, or is booked unless calendar_find_slots returned that exact slot in this conversation, or calendar_book_appointment succeeded for it. Business hours are not enough, and a booking link does not prove the time is open. If the lookup fails, no calendar is connected, or the timezone is unclear, do not say the time works: say someone from the team will confirm, or offer only slots the tool returned.";
+
 export const SMS_GROUNDED_ACTIONS_LINE =
   "Grounded actions: you can only do things through your tools; saying " +
   "you did something does not do it. Never tell the texter you booked, " +
@@ -97,7 +106,8 @@ export const SMS_GROUNDED_ACTIONS_LINE =
   "their preferred day/time and say a team member will confirm. If any " +
   "other tool is unavailable, turned off, or fails, say plainly that " +
   "you couldn't complete that step and that someone from the team will " +
-  "follow up; never pretend it worked.";
+  "follow up; never pretend it worked. " +
+  AVAILABILITY_CONFIRMATION_PROMPT_LINE;
 
 /**
  * Times carry timezones, always (KYP, Jul 20 2026): a "3:00 PM"

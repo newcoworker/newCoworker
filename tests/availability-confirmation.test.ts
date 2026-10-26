@@ -1,0 +1,593 @@
+import { describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
+import {
+  applyAvailabilityEvidence,
+  confirmationViolates,
+  parseRequestedInstants,
+  recordVerifiedSlots,
+  replyNeedsAvailabilityCheck,
+  UNVERIFIED_TIME_REPLY,
+  zonedWallToUtc
+} from "../supabase/functions/_shared/availability_confirmation";
+import { mightConfirmTime, UNVERIFIED_TIME_REPLY as workerReply } from "../vps/chat-worker/availability-guard.mjs";
+import { guardOutgoingTimeConfirmation } from "@/lib/calendar-tools/availability-guard";
+import { systemInstructionForBusiness } from "../vps/voice-bridge/src/system-instruction";
+import { runAvailabilityProviderMatrix } from "./availability-confirmation-scenarios";
+
+const NOW = new Date("2026-10-26T15:29:00.000Z");
+const FIVE_PM_PACIFIC = "2026-10-27T00:00:00.000Z";
+const ASK = "Hi James! Do you have time this afternoon? Perhaps 5pm PST?";
+const CONFIRM =
+  "That time works for James. You can grab it right here: https://calendly.com/d/d2pq-qhf-6wf";
+
+describe("availability confirmation guard", () => {
+  it("runs the provider matrix", async () => {
+    await runAvailabilityProviderMatrix();
+  });
+
+  it("keeps the voice-bridge copy byte-identical", () => {
+    const canonical = readFileSync("supabase/functions/_shared/availability_confirmation.ts", "utf8");
+    const bridge = readFileSync("vps/voice-bridge/src/availability-confirmation.ts", "utf8");
+    expect(bridge).toBe(canonical);
+  });
+
+  it("pins the box worker sentence and predicate to the canonical guard", () => {
+    expect(workerReply).toBe(UNVERIFIED_TIME_REPLY);
+    const corpus: Array<[string, string]> = [
+      [CONFIRM, ASK],
+      ["That time works, I'll send a Zoom link.", ASK],
+      ["You're booked for 5pm PST.", "yes"],
+      ["Try this direct link instead: https://www.newcoworker.com/s/x6eondnj", ASK], // pragma: allowlist secret
+      ["What time works for you?", ASK],
+      ["Hello, how can I help?", "Hi"]
+    ];
+    for (const [reply, customer] of corpus) {
+      if (replyNeedsAvailabilityCheck(reply, customer)) {
+        expect(mightConfirmTime(reply, customer), reply).toBe(true);
+      }
+    }
+  });
+
+  it("converts 5pm Pacific on Oct 26 2026 to 00:00Z the next day", () => {
+    const parsed = parseRequestedInstants(ASK, "America/New_York", NOW);
+    expect(parsed.ambiguous).toBe(false);
+    expect(parsed.instants.map((ms) => new Date(ms).toISOString())).toEqual([FIVE_PM_PACIFIC]);
+    expect(parsed.zone).toBe("America/Los_Angeles");
+  });
+
+  it("uses the business zone when the texter names no zone", () => {
+    const parsed = parseRequestedInstants("Can you do 5pm?", "America/New_York", NOW);
+    expect(parsed.ambiguous).toBe(false);
+    expect(new Date(parsed.instants[0]).toISOString()).toBe("2026-10-26T21:00:00.000Z");
+  });
+
+  it("treats a missing zone, a bare hour, and a hedge as ambiguous", () => {
+    expect(parseRequestedInstants("5pm?", null, NOW).ambiguous).toBe(true);
+    expect(parseRequestedInstants("5:00 PST", "America/New_York", NOW).ambiguous).toBe(true);
+    expect(parseRequestedInstants("around 5pm PST", "America/New_York", NOW).ambiguous).toBe(true);
+    expect(parseRequestedInstants("at 5 PST", "UTC", NOW).ambiguous).toBe(true);
+    expect(parseRequestedInstants("25:00 PST", "UTC", NOW).instants).toEqual([]);
+    const far = `5pm PST${" ".repeat(60)}EST`;
+    const zoned = parseRequestedInstants(far, null, NOW);
+    expect(zoned.zone).toBe("America/Los_Angeles");
+    expect(zoned.instants).toHaveLength(1);
+    const both = parseRequestedInstants("5pm PST and 6pm EST", null, NOW);
+    expect(both.instants).toHaveLength(2);
+    expect(new Date(parseRequestedInstants("9:30am PST", "UTC", NOW).instants[0]).toISOString()).toBe(
+      "2026-10-26T16:30:00.000Z"
+    );
+  });
+
+  it("reads 24-hour times, noon, midnight, tomorrow, and a weekday", () => {
+    expect(new Date(parseRequestedInstants("17:00 PST", "UTC", NOW).instants[0]).toISOString()).toBe(
+      FIVE_PM_PACIFIC
+    );
+    expect(parseRequestedInstants("12pm PST", "UTC", NOW).instants).toHaveLength(1);
+    expect(parseRequestedInstants("12am PST", "UTC", NOW).instants).toHaveLength(1);
+    const tomorrow = parseRequestedInstants("tomorrow at 5pm PST", "UTC", NOW);
+    expect(new Date(tomorrow.instants[0]).toISOString()).toBe("2026-10-28T00:00:00.000Z");
+    const friday = parseRequestedInstants("Friday at 5pm PST", "UTC", NOW);
+    expect(new Date(friday.instants[0]).toISOString()).toBe("2026-10-31T00:00:00.000Z");
+  });
+
+  it("rolls a past clock to the next day unless the texter said today", () => {
+    const evening = new Date("2026-10-26T23:00:00.000Z");
+    const rolled = parseRequestedInstants("3pm PST", "UTC", evening);
+    expect(new Date(rolled.instants[0]).toISOString()).toBe("2026-10-27T22:00:00.000Z");
+    const today = parseRequestedInstants("today at 3pm PST", "UTC", evening);
+    expect(new Date(today.instants[0]).toISOString()).toBe("2026-10-26T22:00:00.000Z");
+  });
+
+  it("ignores an ISO timestamp fragment and a 13pm clock", () => {
+    const parsed = parseRequestedInstants("see 2026-10-26T15:29:00Z and 13pm PST", "UTC", NOW);
+    expect(parsed.instants).toEqual([]);
+    expect(zonedWallToUtc(2026, 10, 26, 17, 0, "Nope/Zone")).toBeNull();
+  });
+
+  it("does not treat a question, a conditional, or a Zoom join link as confirmation", () => {
+    expect(replyNeedsAvailabilityCheck("What time works for you?", ASK)).toBe(false);
+    expect(replyNeedsAvailabilityCheck("Let me know if a specific day or time works.", ASK)).toBe(false);
+    expect(replyNeedsAvailabilityCheck("Here's the Zoom link: https://zoom.us/j/123", ASK)).toBe(false);
+    expect(replyNeedsAvailabilityCheck("I've let James know.", ASK)).toBe(false);
+    expect(replyNeedsAvailabilityCheck("It's not bookable.", ASK)).toBe(false);
+    expect(replyNeedsAvailabilityCheck("The appointment was booked.", "hello")).toBe(false);
+    expect(replyNeedsAvailabilityCheck("You're all set.", "hello")).toBe(false);
+    expect(replyNeedsAvailabilityCheck("See you then.", "hello")).toBe(false);
+    expect(replyNeedsAvailabilityCheck("Locked in.", "hello")).toBe(false);
+    expect(replyNeedsAvailabilityCheck("Monday works for James.", "hello")).toBe(false);
+    expect(replyNeedsAvailabilityCheck("It is confirmed.", "hello")).toBe(false);
+    expect(replyNeedsAvailabilityCheck("   ", ASK)).toBe(false);
+  });
+
+  it("recognizes the other ways a reply agrees to a time", () => {
+    expect(replyNeedsAvailabilityCheck("That works.", ASK)).toBe(true);
+    expect(replyNeedsAvailabilityCheck("5pm works for James.", "yes")).toBe(true);
+    expect(replyNeedsAvailabilityCheck("The time works for James.", "hello")).toBe(true);
+    expect(replyNeedsAvailabilityCheck("You're all set.", ASK)).toBe(true);
+    expect(replyNeedsAvailabilityCheck("See you then.", ASK)).toBe(true);
+    expect(replyNeedsAvailabilityCheck("Locked in.", ASK)).toBe(true);
+    expect(replyNeedsAvailabilityCheck("Confirmed for the call.", ASK)).toBe(true);
+    expect(replyNeedsAvailabilityCheck("That time is open.", "hello")).toBe(true);
+    expect(replyNeedsAvailabilityCheck("5pm PST is available.", "yes")).toBe(true);
+  });
+
+  it("rewrites the KYP replies when 5pm Pacific is not an open slot", () => {
+    const closed = applyAvailabilityEvidence({
+      reply: CONFIRM,
+      customerText: ASK,
+      evidence: {
+        status: "closed",
+        provider: "calendly",
+        timezone: "America/Los_Angeles",
+        slots: [{ startIso: "2026-10-27T13:00:00.000Z" }],
+        pageUrl: "https://calendly.com/james-kyp-ads/my-free-scale-plan"
+      },
+      businessTimezone: "Asia/Hong_Kong",
+      now: NOW
+    });
+    expect(closed.rewritten).toBe(true);
+    expect(closed.reply.toLowerCase()).not.toContain("that time works");
+    expect(closed.reply).toContain("6:00 AM");
+    expect(closed.reply).toContain("https://calendly.com/james-kyp-ads/my-free-scale-plan");
+
+    const second = applyAvailabilityEvidence({
+      reply: "Sorry about that, Tiffany. Try this direct link instead: https://www.newcoworker.com/s/x6eondnj", // pragma: allowlist secret
+      customerText: ASK,
+      evidence: { status: "closed", provider: "calendly", timezone: "America/Los_Angeles", slots: [] },
+      businessTimezone: "Asia/Hong_Kong",
+      now: NOW
+    });
+    expect(second.rewritten).toBe(true);
+    expect(second.reply).toContain("Nothing open showed up");
+    expect(second.reply).not.toContain("x6eondnj");
+  });
+
+  it("allows a confirmation only when the requested instant is open", () => {
+    const allowed = applyAvailabilityEvidence({
+      reply: CONFIRM,
+      customerText: ASK,
+      evidence: {
+        status: "open",
+        provider: "calendly",
+        timezone: "America/Los_Angeles",
+        slots: [{ startIso: "2026-10-27T00:01:00.000Z" }]
+      },
+      businessTimezone: "America/New_York",
+      now: NOW
+    });
+    expect(allowed).toEqual({ reply: CONFIRM, rewritten: false, reason: "verified_open" });
+  });
+
+  it("does not treat a 5pm Eastern slot as 5pm Pacific", () => {
+    const result = applyAvailabilityEvidence({
+      reply: CONFIRM,
+      customerText: ASK,
+      evidence: {
+        status: "open",
+        provider: "google",
+        timezone: "America/New_York",
+        slots: [{ startIso: "2026-10-26T21:00:00.000Z" }]
+      },
+      businessTimezone: "America/New_York",
+      now: NOW
+    });
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("slot_closed");
+  });
+
+  it("fails closed when the time or the lookup cannot be checked", () => {
+    const ambiguous = applyAvailabilityEvidence({
+      reply: CONFIRM,
+      customerText: "around 5pm PST",
+      evidence: { status: "open", provider: "google", timezone: "UTC", slots: [{ startIso: FIVE_PM_PACIFIC }] },
+      businessTimezone: "America/New_York",
+      now: NOW
+    });
+    expect(ambiguous.reply).toBe(UNVERIFIED_TIME_REPLY);
+
+    const setmore = applyAvailabilityEvidence({
+      reply: CONFIRM,
+      customerText: ASK,
+      evidence: {
+        status: "unverified",
+        detail: "setmore_link_only",
+        pageUrl: "https://setmore.com/book/acme"
+      },
+      businessTimezone: "America/New_York",
+      now: NOW
+    });
+    expect(setmore.reply).toContain("https://setmore.com/book/acme");
+    expect(setmore.reply.toLowerCase()).not.toContain("that time works");
+
+    const badZone = applyAvailabilityEvidence({
+      reply: CONFIRM,
+      customerText: ASK,
+      evidence: {
+        status: "closed",
+        provider: "calendar",
+        timezone: "Not/AZone",
+        slots: [{ startIso: "nope" }, { startIso: FIVE_PM_PACIFIC }, { startIso: "2026-10-27T13:00:00.000Z" }, { startIso: "2026-10-27T14:00:00.000Z" }],
+        pageUrl: "http://insecure.example/book"
+      },
+      businessTimezone: null,
+      now: NOW
+    });
+    expect(badZone.rewritten).toBe(true);
+    expect(badZone.reply).not.toContain("http://insecure.example");
+
+    const two = applyAvailabilityEvidence({
+      reply: CONFIRM,
+      customerText: ASK,
+      evidence: {
+        status: "closed",
+        provider: "google",
+        timezone: "America/Los_Angeles",
+        slots: [{ startIso: "" }, { startIso: FIVE_PM_PACIFIC }, { startIso: "2026-10-27T13:00:00.000Z" }]
+      },
+      businessTimezone: "America/Los_Angeles",
+      now: NOW
+    });
+    expect(two.reply).toContain(" and ");
+    expect(two.reply).not.toContain(", and ");
+
+    const ignored = applyAvailabilityEvidence({
+      reply: "What time works for you?",
+      customerText: ASK,
+      evidence: { status: "open", provider: "google", timezone: "UTC", slots: [] },
+      businessTimezone: "America/New_York",
+      now: NOW
+    });
+    expect(ignored).toEqual({
+      reply: "What time works for you?",
+      rewritten: false,
+      reason: "not_a_confirmation"
+    });
+  });
+
+  it("rewrites when closed evidence happens to list the instant", () => {
+    const result = applyAvailabilityEvidence({
+      reply: "You're booked for 5pm PST.",
+      customerText: "yes",
+      evidence: {
+        status: "closed",
+        provider: "google",
+        timezone: "America/Los_Angeles",
+        slots: [{ startIso: FIVE_PM_PACIFIC }]
+      },
+      businessTimezone: "America/Los_Angeles",
+      now: NOW
+    });
+    expect(result.reason).toBe("not_verified_open");
+  });
+
+  it("records only starts a voice tool actually verified", () => {
+    const slots: string[] = [];
+    recordVerifiedSlots("calendar_find_slots", {}, null, slots);
+    recordVerifiedSlots("calendar_find_slots", {}, { ok: true, data: null }, slots);
+    recordVerifiedSlots("calendar_find_slots", {}, { ok: true, data: { slots: "nope" } }, slots);
+    recordVerifiedSlots("calendar_find_slots", {}, { ok: false, detail: "calendar_lookup_failed" }, slots);
+    recordVerifiedSlots(
+      "calendar_find_slots",
+      {},
+      { ok: false, detail: "slot_unavailable", data: { slots: [{ startIso: ALT_ISO() }, "nope", { start: 1 }] } },
+      slots
+    );
+    recordVerifiedSlots("calendar_find_slots", {}, { ok: true, detail: "setmore_link_only", data: { slots: [{ startIso: FIVE_PM_PACIFIC }] } }, slots);
+    recordVerifiedSlots("calendar_find_slots", {}, { ok: true, data: { slots: [{ startIso: FIVE_PM_PACIFIC }, { startIso: FIVE_PM_PACIFIC }] } }, slots);
+    recordVerifiedSlots(
+      "calendar_book_appointment",
+      { startIso: "2026-10-27T13:00:00.000Z" },
+      { ok: true, detail: "booking_link_created", data: { provider: "setmore", eventId: null } },
+      slots
+    );
+    recordVerifiedSlots(
+      "calendar_book_appointment",
+      { startIso: "2026-10-27T18:00:00.000Z" },
+      { ok: true, data: { provider: "setmore", eventId: "" } },
+      slots
+    );
+    recordVerifiedSlots(
+      "calendar_book_appointment",
+      { startIso: "2026-10-27T19:00:00.000Z" },
+      { ok: true, detail: "booking_link_created", data: "link-only" },
+      slots
+    );
+    recordVerifiedSlots(
+      "calendar_book_appointment",
+      { startIso: "2026-10-27T20:00:00.000Z" },
+      { ok: true, data: { provider: "setmore", eventId: "evt-s" } },
+      slots
+    );
+    recordVerifiedSlots(
+      "calendar_book_appointment",
+      { startIso: FIVE_PM_PACIFIC },
+      { ok: true, detail: "booking_link_created", data: { provider: "calendly", eventId: null } },
+      slots
+    );
+    recordVerifiedSlots(
+      "calendar_book_appointment",
+      { startIso: "2026-10-27T15:00:00.000Z" },
+      { ok: true, data: { eventId: "evt-1", provider: "google" } },
+      slots
+    );
+    recordVerifiedSlots(
+      "calendar_book_appointment",
+      { startIso: "2026-10-27T16:00:00.000Z" },
+      { ok: true, detail: "already_booked", data: { eventId: "evt-2" } },
+      slots
+    );
+    recordVerifiedSlots("calendar_book_appointment", {}, { ok: true, data: {} }, slots);
+    recordVerifiedSlots("send_follow_up_sms", {}, { ok: true }, slots);
+    expect(slots).toEqual([
+      "2026-10-27T13:00:00.000Z",
+      FIVE_PM_PACIFIC,
+      "2026-10-27T19:00:00.000Z",
+      "2026-10-27T20:00:00.000Z",
+      "2026-10-27T15:00:00.000Z",
+      "2026-10-27T16:00:00.000Z"
+    ]);
+  });
+
+  it("suppresses a spoken confirmation that this call has not verified", () => {
+    expect(confirmationViolates("What time works for you?", ASK, [], "America/New_York", NOW)).toBe(false);
+    expect(confirmationViolates(CONFIRM, "around 5pm PST", [], "America/New_York", NOW)).toBe(true);
+    expect(confirmationViolates(CONFIRM, "hello", [], "America/New_York", NOW)).toBe(true);
+    expect(confirmationViolates(CONFIRM, ASK, [FIVE_PM_PACIFIC], "America/New_York", NOW)).toBe(false);
+    expect(confirmationViolates(CONFIRM, ASK, ["2026-10-26T21:00:00.000Z"], "America/New_York", NOW)).toBe(true);
+  });
+
+  it("teaches the voice persona the same availability rule", () => {
+    const instruction = systemInstructionForBusiness("Harbor", false, true);
+    expect(instruction).toContain("Business hours are not enough");
+  });
+});
+
+function ALT_ISO(): string {
+  return "2026-10-27T13:00:00.000Z";
+}
+
+describe("guardOutgoingTimeConfirmation", () => {
+  const biz = "11111111-1111-4111-8111-111111111111";
+
+  it("does no calendar IO when the reply is not a confirmation", async () => {
+    const findSlots = vi.fn();
+    const result = await guardOutgoingTimeConfirmation(
+      { businessId: biz, reply: "What time works for you?", customerText: ASK, now: NOW, timezone: "UTC" },
+      { findSlots }
+    );
+    expect(result.rewritten).toBe(false);
+    expect(findSlots).not.toHaveBeenCalled();
+  });
+
+  it("does not look up an ambiguous time", async () => {
+    const findSlots = vi.fn();
+    const result = await guardOutgoingTimeConfirmation(
+      { businessId: biz, reply: CONFIRM, customerText: "around 5pm PST", now: NOW, timezone: "America/New_York" },
+      { findSlots }
+    );
+    expect(findSlots).not.toHaveBeenCalled();
+    expect(result.reply).toBe(UNVERIFIED_TIME_REPLY);
+  });
+
+  it("treats business hours, a thrown lookup, and a link-only page as unverified", async () => {
+    const hours = await guardOutgoingTimeConfirmation(
+      { businessId: biz, reply: CONFIRM, customerText: ASK, now: NOW, timezone: "America/New_York" },
+      {
+        findSlots: async () => ({
+          ok: true,
+          detail: "business_hours_only",
+          data: { slots: [{ startIso: FIVE_PM_PACIFIC }] }
+        })
+      }
+    );
+    expect(hours.reply).toBe(UNVERIFIED_TIME_REPLY);
+
+    const thrown = await guardOutgoingTimeConfirmation(
+      { businessId: biz, reply: CONFIRM, customerText: ASK, now: NOW, timezone: "America/New_York" },
+      { findSlots: async () => { throw new Error("down"); } }
+    );
+    expect(thrown.reply).toBe(UNVERIFIED_TIME_REPLY);
+
+    const link = await guardOutgoingTimeConfirmation(
+      { businessId: biz, reply: CONFIRM, customerText: ASK, now: NOW, timezone: "America/New_York" },
+      {
+        findSlots: async () => ({
+          ok: true,
+          detail: "setmore_link_only",
+          data: { bookingLink: "https://setmore.com/book/acme", slots: [] }
+        })
+      }
+    );
+    expect(link.reply).toContain("https://setmore.com/book/acme");
+  });
+
+  it("falls back to the native booking page only when no external calendar is connected", async () => {
+    const open = await guardOutgoingTimeConfirmation(
+      { businessId: biz, reply: CONFIRM, customerText: ASK, now: NOW, timezone: "America/New_York" },
+      {
+        findSlots: async () => ({ ok: false, detail: "calendar_not_connected" }),
+        nativeSlots: async () => ({ ok: true, timezone: "America/Los_Angeles", slots: [{ startIso: FIVE_PM_PACIFIC, endIso: FIVE_PM_PACIFIC }] })
+      }
+    );
+    expect(open.rewritten).toBe(false);
+
+    const missing = await guardOutgoingTimeConfirmation(
+      { businessId: biz, reply: CONFIRM, customerText: ASK, now: NOW, timezone: "America/New_York" },
+      {
+        findSlots: async () => ({ ok: false, detail: "calendar_not_connected" }),
+        nativeSlots: async () => ({ ok: false })
+      }
+    );
+    expect(missing.reply).toBe(UNVERIFIED_TIME_REPLY);
+
+    const nativeDown = await guardOutgoingTimeConfirmation(
+      { businessId: biz, reply: CONFIRM, customerText: ASK, now: NOW, timezone: "America/New_York" },
+      {
+        findSlots: async () => ({ ok: false, detail: "calendar_not_connected" }),
+        nativeSlots: async () => { throw new Error("native"); }
+      }
+    );
+    expect(nativeDown.reply).toBe(UNVERIFIED_TIME_REPLY);
+  });
+
+  it("accepts the time when a wider read finds the slot the tight window missed", async () => {
+    let calls = 0;
+    const result = await guardOutgoingTimeConfirmation(
+      { businessId: biz, reply: CONFIRM, customerText: ASK, now: NOW, timezone: "America/New_York" },
+      {
+        findSlots: async () => {
+          calls += 1;
+          if (calls === 1) return { ok: true, data: { provider: " ", slots: [], pageUrl: "not a url" } };
+          return { ok: true, data: { provider: "google", slots: [{ startIso: FIVE_PM_PACIFIC }] } };
+        }
+      }
+    );
+    expect(calls).toBe(2);
+    expect(result.rewritten).toBe(false);
+  });
+
+  it("stays closed when the wider read fails or only has other times", async () => {
+    const failedWider = await guardOutgoingTimeConfirmation(
+      { businessId: biz, reply: CONFIRM, customerText: ASK, now: NOW, timezone: "America/New_York" },
+      {
+        findSlots: async (_id, args) => {
+          const tight = args.latest !== undefined && Date.parse(args.latest) - Date.parse(args.earliest ?? "") < 60 * 60_000;
+          if (tight) return { ok: true, data: { slots: [] } };
+          throw new Error("wider");
+        }
+      }
+    );
+    expect(failedWider.reply).toContain("Nothing open showed up");
+
+    const hoursWider = await guardOutgoingTimeConfirmation(
+      { businessId: biz, reply: CONFIRM, customerText: ASK, now: NOW, timezone: "America/New_York" },
+      {
+        findSlots: async (_id, args) => {
+          const tight = args.latest !== undefined && Date.parse(args.latest) - Date.parse(args.earliest ?? "") < 60 * 60_000;
+          if (tight) return { ok: true, data: { provider: "acuity", slots: [] } };
+          return { ok: false, detail: "business_hours_only" };
+        }
+      }
+    );
+    expect(hoursWider.reply).toContain("Nothing open showed up");
+
+    const bareFailure = await guardOutgoingTimeConfirmation(
+      { businessId: biz, reply: CONFIRM, customerText: ASK, now: NOW, timezone: "America/New_York" },
+      { findSlots: async () => ({ ok: false }) }
+    );
+    expect(bareFailure.reply).toBe(UNVERIFIED_TIME_REPLY);
+  });
+
+  it("loads the business timezone when the caller does not pass one", async () => {
+    const result = await guardOutgoingTimeConfirmation(
+      { businessId: biz, reply: CONFIRM, customerText: "5pm", now: NOW },
+      {
+        businessTimezone: async () => {
+          throw new Error("db");
+        },
+        findSlots: async () => ({ ok: true, data: { slots: [] } })
+      }
+    );
+    expect(result.reply).toBe(UNVERIFIED_TIME_REPLY);
+
+    const clock = new Date();
+    const noNow = await guardOutgoingTimeConfirmation(
+      { businessId: biz, reply: CONFIRM, customerText: "around 5pm PST", timezone: "UTC" },
+      { findSlots: async () => ({ ok: true, data: { slots: [] } }) }
+    );
+    expect(noNow.reply).toBe(UNVERIFIED_TIME_REPLY);
+    expect(Date.now() - clock.getTime()).toBeLessThan(5000);
+  });
+
+  it("trusts a time named in the reply, and a native page with no timezone of its own", async () => {
+    const booked = await guardOutgoingTimeConfirmation(
+      { businessId: biz, reply: "You're booked for 5pm PST.", customerText: "yes", now: NOW, timezone: "America/New_York" },
+      { findSlots: async () => ({ ok: true, data: { provider: "google", slots: [{ startIso: FIVE_PM_PACIFIC }] } }) }
+    );
+    expect(booked.rewritten).toBe(false);
+
+    const nativeOpen = await guardOutgoingTimeConfirmation(
+      { businessId: biz, reply: CONFIRM, customerText: ASK, now: NOW, timezone: "America/New_York" },
+      {
+        findSlots: async () => ({ ok: false, detail: "calendar_not_connected" }),
+        nativeSlots: async () => ({
+          ok: true,
+          slots: [{ startIso: FIVE_PM_PACIFIC }, { startIso: 5 as unknown as string }]
+        })
+      }
+    );
+    expect(nativeOpen.rewritten).toBe(false);
+
+    const nativeClosed = await guardOutgoingTimeConfirmation(
+      { businessId: biz, reply: CONFIRM, customerText: ASK, now: NOW, timezone: "America/New_York" },
+      {
+        findSlots: async () => ({ ok: false, detail: "calendar_not_connected" }),
+        nativeSlots: async () => ({ ok: true, slots: [{ startIso: "2026-10-27T13:00:00.000Z" }] })
+      }
+    );
+    expect(nativeClosed.reply).toContain("can't confirm that time");
+
+    const nativeEmpty = await guardOutgoingTimeConfirmation(
+      { businessId: biz, reply: CONFIRM, customerText: ASK, now: NOW, timezone: "America/New_York" },
+      {
+        findSlots: async () => ({ ok: false, detail: "calendar_not_connected" }),
+        nativeSlots: async () => ({ ok: true })
+      }
+    );
+    expect(nativeEmpty.reply).toBe(UNVERIFIED_TIME_REPLY);
+  });
+
+  it("does not confirm when a wider read is only a link-only booking page", async () => {
+    let calls = 0;
+    const withPage = await guardOutgoingTimeConfirmation(
+      { businessId: biz, reply: CONFIRM, customerText: ASK, now: NOW, timezone: "America/New_York" },
+      {
+        findSlots: async () => {
+          calls += 1;
+          if (calls === 1) return { ok: true, data: { slots: [], schedulingUrl: "https://calendly.com/acme/intro" } };
+          return { ok: true, detail: "setmore_link_only", data: { bookingLink: "https://setmore.com/book/wider" } };
+        }
+      }
+    );
+    expect(withPage.reply).toContain("https://setmore.com/book/wider");
+
+    calls = 0;
+    const kept = await guardOutgoingTimeConfirmation(
+      { businessId: biz, reply: CONFIRM, customerText: ASK, now: NOW, timezone: "America/New_York" },
+      {
+        findSlots: async () => {
+          calls += 1;
+          if (calls === 1) return { ok: true, data: { slots: [], schedulingUrl: "https://calendly.com/acme/intro" } };
+          return { ok: true, detail: "setmore_link_only", data: {} };
+        }
+      }
+    );
+    expect(kept.reply).toContain("https://calendly.com/acme/intro");
+
+    const blank = await guardOutgoingTimeConfirmation(
+      { businessId: biz, reply: CONFIRM, customerText: ASK, now: NOW, timezone: "America/New_York" },
+      { findSlots: async () => ({ ok: true, data: null }) }
+    );
+    expect(blank.reply).toContain("Nothing open showed up");
+  });
+});
