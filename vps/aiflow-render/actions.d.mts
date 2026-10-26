@@ -161,6 +161,13 @@ export function isHomeLightContactBrowse(
 export function teamAlreadyClaimedOnPage(text: unknown): boolean;
 /** Phone, email, and a street in page text. A city and ZIP alone is false. */
 export function pageShowsSellerContact(text: unknown): boolean;
+/**
+ * Labeled Phone, Email, and street from the desktop referral modal.
+ * Null unless all three are present. Alt phone and a city/ZIP do not count.
+ */
+export function contactFactsFromPage(
+  text: unknown
+): { phone: string; email: string; address: string } | null;
 export function isVCardResource(href: unknown, type: unknown, download: unknown): boolean;
 /** Decode a data:text/vcard href. Anything else is "". */
 export function vcardFromDataHref(href: unknown): string;
@@ -180,7 +187,11 @@ export interface ActionRunResult {
   actionStartedAt?: string;
   /** Set when a referrals row click was recovered inside this request. */
   recovery?: { via: string };
-  /** Set when a HomeLight contact card or vCard was read into the page text. */
+  /**
+   * Set when a HomeLight contact card, vCard, or the open referral modal
+   * was written into the page text. `via` is vcard_href, vcard_text,
+   * vcard_download, or page_text.
+   */
   contactCard?: { via: string };
   error?: string;
 }

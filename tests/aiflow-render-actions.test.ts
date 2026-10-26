@@ -23,6 +23,7 @@ import {
   isHomeLightContactBrowse,
   teamAlreadyClaimedOnPage,
   pageShowsSellerContact,
+  contactFactsFromPage,
   parseVCard,
   vcardFromDataHref,
   isVCardResource,
@@ -1346,6 +1347,7 @@ function contactCardStub(opts: {
   download?: string;
   present?: string[];
   failFirstDetails?: boolean;
+  detailsThrows?: boolean;
   navThrows?: boolean;
   rowThrows?: boolean;
 }) {
@@ -1366,9 +1368,11 @@ function contactCardStub(opts: {
       and: () => loc,
       count: async () => (present.has(label) ? 1 : 0),
       click: async () => {
-        if (label === "Contact Details" && opts.failFirstDetails) {
+        if (label === "Contact Details" && (opts.detailsThrows || opts.failFirstDetails)) {
           detailsClicks += 1;
-          if (detailsClicks === 1) throw new Error("no matching control on the page");
+          if (opts.detailsThrows || detailsClicks === 1) {
+            throw new Error("no matching control on the page");
+          }
         }
         clicks.push(`text:${label}`);
         if (label === "Contact card") cardClicked = true;
@@ -1605,6 +1609,139 @@ describe("HomeLight already-claimed contact card", () => {
     expect(acted.error).toBeUndefined();
     expect(acted.completed).toBe(CONTACT_BROWSE.length);
     expect(appended[0]).toContain("22787 S 221ST PL");
+  });
+
+  it("reads labeled Phone, Email, and Property Address from the desktop referral modal", () => {
+    const nextLine = [
+      "Ronald P Hatch",
+      "Role",
+      "Seller",
+      "Email",
+      "ronaldphatch@example.com",
+      "Copy",
+      "Alt email",
+      "Phone",
+      "(480) 772-6817",
+      "Alt phone",
+      "(602) 555-0199",
+      "Property Address",
+      "22787 S 221ST PL, QUEEN CREEK, AZ 85142",
+      "Price",
+      "$614,274"
+    ].join("\n");
+    expect(contactFactsFromPage(nextLine)).toEqual({
+      phone: "(480) 772-6817",
+      email: "ronaldphatch@example.com",
+      address: "22787 S 221ST PL, QUEEN CREEK, AZ 85142"
+    });
+    expect(
+      contactFactsFromPage(
+        [
+          "Phone: (480) 772-6817",
+          "Email: ronaldphatch@example.com",
+          "Address: 22787 S 221ST PL, QUEEN CREEK, AZ 85142"
+        ].join("\n")
+      )
+    ).toEqual({
+      phone: "(480) 772-6817",
+      email: "ronaldphatch@example.com",
+      address: "22787 S 221ST PL, QUEEN CREEK, AZ 85142"
+    });
+    expect(
+      contactFactsFromPage(
+        [
+          "Phone (480) 772-6817",
+          "Email ronaldphatch@example.com Copy",
+          "Property Address 22787 S 221ST PL, QUEEN CREEK, AZ 85142"
+        ].join("\n")
+      )?.email
+    ).toBe("ronaldphatch@example.com");
+    expect(
+      contactFactsFromPage(
+        "Phone: (480) 772-6817\nEmail: ronaldphatch@example.com\nAddress: Queen Creek, AZ 85142"
+      )
+    ).toBeNull();
+    expect(
+      contactFactsFromPage(
+        "(480) 772-6817\nronaldphatch@example.com\n22787 S 221ST PL, QUEEN CREEK, AZ 85142"
+      )
+    ).toBeNull();
+  });
+
+  it("keeps the open referral modal when Contact Details is not on the page", async () => {
+    const modal = [
+      "Ronald P Hatch",
+      "Email",
+      "ronaldphatch@example.com",
+      "Copy",
+      "Phone",
+      "(480) 772-6817",
+      "Property Address",
+      "22787 S 221ST PL, QUEEN CREEK, AZ 85142",
+      "Price",
+      "$614,274"
+    ].join("\n");
+    const { page, clicks, appended, gotos } = contactCardStub({
+      text: modal,
+      detailsThrows: true,
+      download: RONALD_VCARD
+    });
+    const acted = await performActions(page, CONTACT_BROWSE, { referralId: "15525971" });
+    expect(acted.error).toBeUndefined();
+    expect(acted.contactCard).toEqual({ via: "page_text" });
+    expect(acted.completed).toBe(CONTACT_BROWSE.length);
+    expect(appended[0]).toContain("Phone: (480) 772-6817");
+    expect(appended[0]).toContain("Email: ronaldphatch@example.com");
+    expect(appended[0]).toContain("22787 S 221ST PL");
+    expect(clicks).toEqual([`selector:${NAV_SELECTOR}`, `selector:${REFERRAL_ROW.target}`]);
+    expect(gotos).toEqual([]);
+    expect(
+      clicks.some((click) =>
+        ["text:Email", "text:Phone", "text:Copy", "text:Contact card", "text:Go back to my dashboard"].includes(
+          click
+        )
+      )
+    ).toBe(false);
+  });
+
+  it("keeps the modal on a retry that only clicks Contact Details", async () => {
+    const { page, clicks, gotos, appended } = contactCardStub({
+      text: [
+        "Phone: (480) 772-6817",
+        "Email: ronaldphatch@example.com",
+        "Property Address: 22787 S 221ST PL, QUEEN CREEK, AZ 85142"
+      ].join("\n"),
+      detailsThrows: true
+    });
+    const acted = await performActions(
+      page,
+      [{ kind: "click_text", target: "Contact Details", value: "" }],
+      { referralId: "15525971" }
+    );
+    expect(acted.error).toBeUndefined();
+    expect(acted.contactCard).toEqual({ via: "page_text" });
+    expect(gotos).toEqual([]);
+    expect(clicks).toEqual([]);
+    expect(appended[0]).toContain("22787 S 221ST PL");
+    expect(clicks).not.toContain("text:Go back to my dashboard");
+  });
+
+  it("does not keep a visible contact when the row click failed", async () => {
+    const { page, appended, clicks } = contactCardStub({
+      text: [
+        "Phone: (480) 772-6817",
+        "Email: ronaldphatch@example.com",
+        "Property Address: 22787 S 221ST PL, QUEEN CREEK, AZ 85142"
+      ].join("\n"),
+      rowThrows: true,
+      download: RONALD_VCARD
+    });
+    const acted = await performActions(page, CONTACT_BROWSE, { referralId: "15525971" });
+    expect(acted.error).toContain("row missing");
+    expect(acted.contactCard).toBeUndefined();
+    expect(appended).toEqual([]);
+    expect(clicks).not.toContain("text:Contact card");
+    expect(clicks).not.toContain("text:Go back to my dashboard");
   });
 
   it("leaves a page that already shows phone, email, and street alone", async () => {

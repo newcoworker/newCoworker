@@ -1253,11 +1253,93 @@ function looksLikeStreet(line) {
   return /\d{1,6}\s+[A-Za-z]/.test(withoutZip);
 }
 
+const SELLER_PHONE_RE =
+  /(?:\+1[\s.-]?)?(?:\(\d{3}\)[\s.-]?|\b\d{3}[\s.-])\d{3}[\s.-]\d{4}\b/;
+const SELLER_EMAIL_RE = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i;
+/**
+ * Longer labels first so "property address" is not read as "address" and
+ * "alt phone" is not read as "phone".
+ */
+const MODAL_FIELD_LABELS = [
+  "property address",
+  "alt phone",
+  "alt email",
+  "phone",
+  "email",
+  "address"
+];
+
+function modalFieldLabel(line) {
+  const trimmed = String(line ?? "").trim();
+  const lower = trimmed.toLowerCase();
+  for (const label of MODAL_FIELD_LABELS) {
+    if (lower === label) return label;
+    if (lower.startsWith(label) && /^[\s:]/.test(lower.slice(label.length))) return label;
+  }
+  return "";
+}
+
+function valueAfterModalLabel(lines, index) {
+  for (let j = index + 1; j < lines.length && j <= index + 4; j++) {
+    const value = lines[j].trim();
+    if (!value) continue;
+    if (/^(copy|done|add note)$/i.test(value)) continue;
+    if (modalFieldLabel(value)) return "";
+    return value;
+  }
+  return "";
+}
+
+function labeledModalValue(lines, labels) {
+  const wanted = new Set(labels);
+  for (let i = 0; i < lines.length; i++) {
+    const name = modalFieldLabel(lines[i]);
+    if (!name || !wanted.has(name)) continue;
+    const rest = lines[i].trim().slice(name.length).replace(/^[\s:]+/, "").trim();
+    if (rest) return rest;
+    const next = valueAfterModalLabel(lines, i);
+    if (next) return next;
+  }
+  return "";
+}
+
+function sellerPhone(raw) {
+  const match = String(raw ?? "").match(SELLER_PHONE_RE);
+  return match ? match[0] : "";
+}
+
+function sellerEmail(raw) {
+  const match = String(raw ?? "").match(SELLER_EMAIL_RE);
+  if (!match) return "";
+  const email = match[0];
+  const at = email.indexOf("@");
+  if (at <= 0 || !email.slice(at + 1).includes(".")) return "";
+  return email;
+}
+
+/**
+ * Phone, Email, and Property Address (or Address) from the desktop referral
+ * modal. The label and the value may share a line ("Phone: (480) 772-6817")
+ * or the value may be the next line. Copy, Alt email, and Alt phone are not
+ * the seller. A city and ZIP is not an address. Null unless all three are present.
+ */
+export function contactFactsFromPage(text) {
+  const lines = String(text ?? "").split(/\n/);
+  const phone = sellerPhone(labeledModalValue(lines, ["phone"]));
+  const email = sellerEmail(labeledModalValue(lines, ["email"]));
+  const property = labeledModalValue(lines, ["property address"]).trim();
+  const address = looksLikeStreet(property)
+    ? property
+    : labeledModalValue(lines, ["address"]).trim();
+  if (!phone || !email || !looksLikeStreet(address)) return null;
+  return { phone, email, address };
+}
+
 /** Phone, an email, and a street. A price, a ZIP, or a city alone is not enough. */
 export function pageShowsSellerContact(text) {
   const body = String(text ?? "");
-  const phone = body.match(/(?:\+1[\s.-]?)?(?:\(\d{3}\)[\s.-]?|\b\d{3}[\s.-])\d{3}[\s.-]\d{4}\b/);
-  const email = body.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i);
+  const phone = body.match(SELLER_PHONE_RE);
+  const email = body.match(SELLER_EMAIL_RE);
   if (!phone || !email) return false;
   const at = email[0].indexOf("@");
   if (at <= 0 || !email[0].slice(at + 1).includes(".")) return false;
@@ -1573,16 +1655,35 @@ async function appendContactBlock(page, block) {
   }
 }
 
+/** The Contact Details click itself failed. An earlier navbar or row miss is not this. */
+function failedOnContactDetailsClick(error) {
+  return /click_text\s+"contact details"\s*:/i.test(String(error ?? ""));
+}
+
 /**
  * When a Contact Details browse is on the already-claimed dialog, or the page
  * still has no phone, email, and street, read the contact card. The bytes go
  * into the page text the existing extractor and the 30 minute retry already
  * use. This does not send an alert and does not start another retry loop.
+ *
+ * Desktop web is the other shape: the referral modal already shows Phone,
+ * Email, and Property Address, and there is no Contact Details button. That
+ * click fails. keepVisibleContact is set only for that failure, and the
+ * labeled fields are appended in the same block. A click that succeeded is
+ * left as the page already rendered it.
  */
 async function readHomeLightContactCard(page, actions, opts) {
   if (!isHomeLightContactBrowse(actions)) return null;
   let snap = await readContactCardSnapshot(page);
-  if (pageShowsSellerContact(snap.text)) return null;
+  if (pageShowsSellerContact(snap.text)) {
+    if (!opts?.keepVisibleContact) return null;
+    const facts = contactFactsFromPage(snap.text);
+    if (!facts) return null;
+    const block = contactCardBlock(facts);
+    if (!block) return null;
+    if (!(await appendContactBlock(page, block))) return null;
+    return { via: "page_text" };
+  }
   if (teamAlreadyClaimedOnPage(snap.text)) {
     if (!(await walkClaimedReferral(page, actions, opts))) return null;
     snap = await readContactCardSnapshot(page);
@@ -1605,7 +1706,10 @@ async function readHomeLightContactCard(page, actions, opts) {
 async function finishWithContactCard(page, actions, opts, result) {
   if (!isHomeLightContactBrowse(actions)) return result;
   try {
-    const card = await readHomeLightContactCard(page, actions, opts);
+    const card = await readHomeLightContactCard(page, actions, {
+      ...opts,
+      keepVisibleContact: failedOnContactDetailsClick(result?.error)
+    });
     if (!card) return result;
     console.log(`[render] homelight contact card via ${card.via}`);
     return {

@@ -587,7 +587,13 @@ Referrals and reads the contact card or vCard into the page text. A retry
 that already dropped the row click and kept only Contact Details still
 reads that card, opening `?referralId=` when it has no row selector. It does
 not click Email or Phone (those copy to the clipboard) and it does not send
-its own alert. The existing extractor and the 30 minute retry stay in charge.
+its own alert. When that Contact Details click fails and the open referral
+modal already shows labeled Phone, Email, and Property Address (desktop
+web: the Referrals row opens `?referralId=` with those fields and no
+Contact Details button), those fields are written into the same block and
+the step succeeds. A Contact Details click that already succeeded is left
+unchanged, and a failed row click is not treated as that modal. The
+existing extractor and the 30 minute retry stay in charge.
 This
 script queues the same failed run at that step. It refuses `9106ac0e`
 because Amy already contacted him. Do not use
