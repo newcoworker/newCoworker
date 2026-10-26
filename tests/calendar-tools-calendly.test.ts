@@ -448,6 +448,22 @@ describe("createCalendlyBookingLink", () => {
     );
   });
 
+  it("treats a missing available-times body as no open slots", async () => {
+    mockUserAndEventTypes([THIRTY_MIN]);
+    vi.mocked(calendlyDirectRequest).mockResolvedValueOnce({ data: null } as never);
+    const missingBody = await createCalendlyBookingLink(BIZ, CONN, ARGS);
+    expect(missingBody).toMatchObject({ ok: false, detail: "slot_unavailable" });
+    expect((missingBody.data as { slots: unknown[] }).slots).toEqual([]);
+
+    mockUserAndEventTypes([THIRTY_MIN]);
+    vi.mocked(calendlyDirectRequest).mockResolvedValueOnce({ data: {} } as never);
+    const missingCollection = await createCalendlyBookingLink(BIZ, CONN, ARGS);
+    expect(missingCollection).toMatchObject({ ok: false, detail: "slot_unavailable" });
+    expect(vi.mocked(calendlyDirectRequest).mock.calls.map((call) => call[1].endpoint)).not.toContain(
+      "/scheduling_links"
+    );
+  });
+
   it("is not connected when the scheduling-link proxy call is refused", async () => {
     mockUserAndEventTypes([THIRTY_MIN]);
     mockAvailableAt(BOOK_START);
