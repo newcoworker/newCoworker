@@ -15,8 +15,6 @@ import { checkSmsOptOut } from "@/lib/sms/opt-outs";
 import { coerceOwnerPhoneToE164 } from "@/lib/phone/e164";
 import { ensureCapturedContact } from "@/lib/customer-memory/capture-contact";
 import { MAX_CONTACT_TAGS, normalizeContactTags } from "@/lib/customer-memory/types";
-import { isVpsReadMode, readMovedRows } from "@/lib/residency/read";
-import type { DataApiSelectRequest } from "@/lib/residency/contract";
 import { dispatchUrgentNotification } from "@/lib/notifications/dispatch";
 import { evaluateTriggerConditions } from "@/lib/ai-flows/trigger-eval";
 import {
@@ -44,7 +42,11 @@ import type { TriggerCondition } from "@/lib/ai-flows/schema";
 type AnyClient = any;
 
 const FLOW_PAGE = 1000;
-const PRIOR_RUN_LIMIT = 100;
+// Existence pages, not a newest-N slice. A full page of test runs is not
+// "no blocker": keep going. Past this many pages of only test runs, stop
+// and do not enroll. The unit test builds full pages of this size.
+const PRIOR_PAGE = 100;
+const MAX_PRIOR_PAGES = 20;
 
 export type InboundCallCompletedResult = {
   action: "enrolled" | "alerted" | "skipped";
@@ -71,6 +73,7 @@ type ContactSnap = {
 
 type FlowRow = {
   id: string;
+  enabled?: boolean;
   definition?: {
     trigger?: { channel?: unknown; conditions?: unknown; reenrollAfterDays?: unknown };
     triggers?: Array<{ channel?: unknown; conditions?: unknown; reenrollAfterDays?: unknown }>;
@@ -117,33 +120,15 @@ function inboundTriggers(def: FlowRow["definition"]): Array<{
 async function loadTranscript(
   db: AnyClient,
   businessId: string,
-  transcriptId: string,
-  vps: boolean
+  transcriptId: string
 ): Promise<TranscriptRow | null> {
-  const columns = [
-    "id",
-    "direction",
-    "status",
-    "call_kind",
-    "caller_e164",
-    "started_at",
-    "ended_at"
-  ];
-  if (vps) {
-    const rows = await readMovedRows<TranscriptRow>(businessId, {
-      table: "voice_call_transcripts",
-      columns,
-      filters: [
-        { column: "id", op: "eq", value: transcriptId },
-        { column: "business_id", op: "eq", value: businessId }
-      ],
-      limit: 1
-    } satisfies DataApiSelectRequest);
-    return rows[0] ?? null;
-  }
+  // Central on purpose. The bridge writes this row to central and then
+  // posts here. The journal has not replayed, so a box read comes back
+  // empty and the caller never enrolls. The row is seconds old, inside
+  // the purge keep floor.
   const { data, error } = await db
     .from("voice_call_transcripts")
-    .select(columns.join(", "))
+    .select("id, direction, status, call_kind, caller_e164, started_at, ended_at")
     .eq("id", transcriptId)
     .eq("business_id", businessId)
     .maybeSingle();
@@ -151,29 +136,7 @@ async function loadTranscript(
   return (data as TranscriptRow | null) ?? null;
 }
 
-async function loadCallerTurns(
-  db: AnyClient,
-  businessId: string,
-  transcriptId: string,
-  vps: boolean
-): Promise<string[]> {
-  if (vps) {
-    const rows = await readMovedRows<{ content?: string | null; role?: string | null }>(
-      businessId,
-      {
-        table: "voice_call_transcript_turns",
-        columns: ["content", "role"],
-        filters: [
-          { column: "transcript_id", op: "eq", value: transcriptId },
-          { column: "role", op: "eq", value: "caller" }
-        ],
-        limit: 500
-      }
-    );
-    return rows
-      .filter((row) => row.role === undefined || row.role === "caller")
-      .map((row) => (typeof row.content === "string" ? row.content : ""));
-  }
+async function loadCallerTurns(db: AnyClient, transcriptId: string): Promise<string[]> {
   const { data, error } = await db
     .from("voice_call_transcript_turns")
     .select("content, role")
@@ -337,10 +300,9 @@ async function loadFlows(db: AnyClient, businessId: string): Promise<FlowRow[] |
       .from("ai_flows")
       .select("id, definition")
       .eq("business_id", businessId)
-      .eq("enabled", true)
       .is("deleted_at", null)
       .or(
-        "definition->trigger->>channel.eq.inbound_call_completed,definition->triggers.not.is.null"
+        "definition->trigger->>channel.eq.inbound_call_completed,definition->trigger->>channel.eq.contact_created,definition->triggers.not.is.null"
       )
       .order("id", { ascending: true })
       .range(offset, offset + FLOW_PAGE - 1);
@@ -356,40 +318,54 @@ async function loadFlows(db: AnyClient, businessId: string): Promise<FlowRow[] |
   return rows;
 }
 
-async function loadPriorRuns(
+/**
+ * Flow ids in `flowIds` that already have a real run for this phone inside
+ * the window. `null` means the read failed or a long stretch of test runs
+ * hid the answer: the caller must not enroll.
+ *
+ * Test runs are skipped in process. A SQL `neq` on `test_mode` would also
+ * drop rows where the key is null, which is every live run.
+ */
+async function blockedFlowIds(
   db: AnyClient,
   businessId: string,
-  phone: string
-): Promise<PriorRun[] | null> {
-  const { data, error } = await db
-    .from("ai_flow_runs")
-    .select("flow_id, created_at, context")
-    .eq("business_id", businessId)
-    .eq("context->trigger->>from", phone)
-    .order("created_at", { ascending: false })
-    .limit(PRIOR_RUN_LIMIT);
-  if (error) {
-    console.error("inbound-call-completed: prior runs", error.message);
-    return null;
+  phone: string,
+  flowIds: string[],
+  windowMs: number | null,
+  nowMs: number
+): Promise<Set<string> | null> {
+  const wanted = new Set(flowIds);
+  const blocked = new Set<string>();
+  for (let page = 0; page < MAX_PRIOR_PAGES; page++) {
+    let q = db
+      .from("ai_flow_runs")
+      .select("flow_id, created_at, context")
+      .eq("business_id", businessId)
+      .eq("context->trigger->>from", phone)
+      .in("flow_id", [...wanted])
+      .order("created_at", { ascending: false });
+    if (windowMs !== null) {
+      q = q.gte("created_at", new Date(nowMs - windowMs).toISOString());
+    }
+    const { data, error } = await q.range(page * PRIOR_PAGE, page * PRIOR_PAGE + PRIOR_PAGE - 1);
+    if (error) {
+      console.error("inbound-call-completed: prior runs", error.message);
+      return null;
+    }
+    const batch = (data ?? []) as PriorRun[];
+    for (const run of batch) {
+      if (isTestModeTrigger(run.context?.trigger)) continue;
+      const id = typeof run.flow_id === "string" ? run.flow_id : "";
+      if (!wanted.has(id)) continue;
+      const created = Date.parse(run.created_at ?? "");
+      if (!priorRunBlocksReenroll(created, nowMs, windowMs)) continue;
+      blocked.add(id);
+    }
+    if (blocked.size === wanted.size) return blocked;
+    if (batch.length < PRIOR_PAGE) return blocked;
   }
-  return (data ?? []) as PriorRun[];
-}
-
-async function loadFlowDefs(
-  db: AnyClient,
-  ids: string[]
-): Promise<Map<string, unknown> | null> {
-  if (ids.length === 0) return new Map();
-  const { data, error } = await db.from("ai_flows").select("id, definition").in("id", ids);
-  if (error) {
-    console.error("inbound-call-completed: prior flow defs", error.message);
-    return null;
-  }
-  const out = new Map<string, unknown>();
-  for (const row of (data ?? []) as Array<{ id?: string; definition?: unknown }>) {
-    if (row.id) out.set(row.id, row.definition);
-  }
-  return out;
+  console.error("inbound-call-completed: prior runs still look like test runs");
+  return null;
 }
 
 async function appendVoiceCaptureTag(
@@ -450,11 +426,9 @@ export async function handleInboundCallCompleted(
   input: { businessId: string; transcriptId: string; nowMs?: number }
 ): Promise<InboundCallCompletedResult> {
   const nowMs = input.nowMs ?? Date.now();
-  let vps = false;
   let transcript: TranscriptRow | null;
   try {
-    vps = await isVpsReadMode(input.businessId, db);
-    transcript = await loadTranscript(db, input.businessId, input.transcriptId, vps);
+    transcript = await loadTranscript(db, input.businessId, input.transcriptId);
   } catch (err) {
     console.error("inbound-call-completed: transcript", errText(err));
     return skipped("transcript_unreadable");
@@ -470,7 +444,7 @@ export async function handleInboundCallCompleted(
 
   let turns: string[];
   try {
-    turns = await loadCallerTurns(db, input.businessId, input.transcriptId, vps);
+    turns = await loadCallerTurns(db, input.transcriptId);
   } catch (err) {
     console.error("inbound-call-completed: turns", errText(err));
     return skipped("turns_unreadable");
@@ -580,22 +554,60 @@ export async function handleInboundCallCompleted(
 
   const flows = await loadFlows(db, input.businessId);
   if (!flows) return skipped("flows_unreadable");
-  const candidates = flows.filter((row) => inboundTriggers(row.definition).length > 0);
+  // A disabled Voice Capture flow no longer sends, but a run it already
+  // wrote is still a text we must not repeat. Candidates themselves stay
+  // enabled. A missing enabled flag counts as enabled so a row that did
+  // not select the column is not dropped.
+  const candidates = flows.filter(
+    (row) => row.enabled !== false && inboundTriggers(row.definition).length > 0
+  );
   if (candidates.length === 0) return skipped("no_flow");
 
-  const prior = await loadPriorRuns(db, input.businessId, phone);
-  if (!prior) return skipped("prior_runs_unreadable");
-  const known = new Set(candidates.map((row) => row.id));
-  const otherIds = [
-    ...new Set(
-      prior
-        .map((run) => run.flow_id)
-        .filter((id): id is string => typeof id === "string" && id.length > 0 && !known.has(id))
-    )
-  ];
-  const otherDefs = await loadFlowDefs(db, otherIds);
-  if (!otherDefs) return skipped("prior_flows_unreadable");
-  for (const row of candidates) otherDefs.set(row.id, row.definition);
+  const captureIds = flows
+    .filter((row) => flowWatchesVoiceCapture(row.definition))
+    .map((row) => row.id);
+  const blockedIds = new Set<string>();
+  const groups = new Map<string, { windowMs: number | null; ids: string[] }>();
+  for (const row of candidates) {
+    const windowMs = reenrollWindowMs(
+      inboundTriggers(row.definition)[0]?.reenrollAfterDays,
+      row.definition?.options?.allowReentry
+    );
+    const key = windowMs === null ? "forever" : String(windowMs);
+    const group = groups.get(key) ?? { windowMs, ids: [] };
+    group.ids.push(row.id);
+    groups.set(key, group);
+  }
+  for (const group of groups.values()) {
+    const same = await blockedFlowIds(
+      db,
+      input.businessId,
+      phone,
+      group.ids,
+      group.windowMs,
+      nowMs
+    );
+    if (!same) return skipped("prior_runs_unreadable");
+    for (const id of same) blockedIds.add(id);
+    const external = captureIds.filter((id) => !group.ids.includes(id));
+    const internalHit = captureIds.some((id) => same.has(id));
+    if (internalHit) {
+      for (const id of group.ids) blockedIds.add(id);
+    } else if (external.length > 0 && group.ids.some((id) => !blockedIds.has(id))) {
+      const cap = await blockedFlowIds(
+        db,
+        input.businessId,
+        phone,
+        external,
+        group.windowMs,
+        nowMs
+      );
+      if (!cap) return skipped("prior_runs_unreadable");
+      if (cap.size > 0) {
+        for (const id of group.ids) blockedIds.add(id);
+      }
+    }
+  }
 
   let enqueued = 0;
   let blocked = 0;
@@ -604,18 +616,7 @@ export async function handleInboundCallCompleted(
   let refFailed = 0;
   for (const row of candidates) {
     const trigs = inboundTriggers(row.definition);
-    const windowMs = reenrollWindowMs(
-      trigs[0]?.reenrollAfterDays,
-      row.definition?.options?.allowReentry
-    );
-    const windowHit = prior.some((run) => {
-      if (isTestModeTrigger(run.context?.trigger)) return false;
-      const created = Date.parse(run.created_at ?? "");
-      if (!priorRunBlocksReenroll(created, nowMs, windowMs)) return false;
-      if (run.flow_id === row.id) return true;
-      return flowWatchesVoiceCapture(otherDefs.get(run.flow_id ?? ""));
-    });
-    if (windowHit) {
+    if (blockedIds.has(row.id)) {
       blocked += 1;
       continue;
     }
