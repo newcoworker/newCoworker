@@ -47,7 +47,8 @@ import {
   formatFlowAnswerNote,
   loadFlowRunContextDetailed
 } from "../_shared/ai_flows/run_context.ts";
-import { loadContactTimeline } from "../_shared/contact_context.ts";
+import { loadContactTimeline, loadOwnerManualContext } from "../_shared/contact_context.ts";
+import { guardLeadPricingReply } from "../_shared/knowledge_precedence.ts";
 import {
   applyLeadFacingSourceNames,
   leadSourceSpeechInstruction
@@ -2029,6 +2030,14 @@ serve(async (req: Request) => {
             excludeInboundJobId: job.id
           })
         : null;
+      // Owner-written texts are not in Rowboat's history. Continued threads
+      // skip the full timeline, so this short block is what keeps a manual
+      // correction visible on the next lead reply. Cached re-sends never
+      // start a model turn.
+      const ownerManualContext =
+        cachedResend || !fromE164
+          ? null
+          : await loadOwnerManualContext(supabase, job.business_id, fromE164);
       // The texter's E.164 is ALWAYS stated, even on first contact with no
       // memory row: the Rowboat tool webhook (/api/rowboat/tool-call) has no
       // caller context, so the customer tools require an explicit `phone`
@@ -2042,7 +2051,7 @@ serve(async (req: Request) => {
       const dateAndPhoneLines = [identityLine, groundedActionsLine, conversationQualityLine, SMS_TIMEZONE_LINE, SMS_TIME_HONESTY_LINE, emojiIntensityLine, NO_EM_DASH_PROMPT_LINE, US_SPELLING_PROMPT_LINE, dateLine, phoneLine, languageLine]
         .filter(Boolean)
         .join("\n\n");
-      customerPreamble = [dateAndPhoneLines, salesMode, memoryPreamble, bookingStatus, agentFlowsBlock, contactTimeline, flowContext, mailboxLine]
+      customerPreamble = [dateAndPhoneLines, salesMode, memoryPreamble, bookingStatus, agentFlowsBlock, contactTimeline, ownerManualContext, flowContext, mailboxLine]
         .filter((part): part is string => Boolean(part))
         .join("\n\n");
       // The whole customer preamble is what the model uses to write back to
@@ -2747,6 +2756,24 @@ serve(async (req: Request) => {
     // unchanged apart from its encoding. Measured over all 525 replies sent
     // since Jun 1 2026: zero of them change beyond punctuation, which is the
     // point, this is a guard on a path that had none.
+    // Pricing and claims the knowledge document forbids must not leave the
+    // building, including a cached reply that was generated before the
+    // document was corrected. Customer turns only. A lookup failure leaves
+    // the reply unchanged.
+    if (!isStaff && reply.trim()) {
+      try {
+        const identityRead = await supabase
+          .from("business_configs")
+          .select("identity_md")
+          .eq("business_id", job.business_id)
+          .maybeSingle();
+        const identityValue = (identityRead.data as { identity_md?: unknown } | null)?.identity_md;
+        const identityMd = !identityRead.error && typeof identityValue === "string" ? identityValue : "";
+        reply = guardLeadPricingReply(reply, identityMd);
+      } catch (guardErr) {
+        console.error("lead pricing guard", guardErr);
+      }
+    }
     reply = gsmSafeSmsText(reply);
     const replyUnits =
       smsTextUnits(reply.slice(0, rcsAgentIdForUnits ? 3072 : 1600)) *

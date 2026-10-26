@@ -22,6 +22,7 @@ import {
   webhooksAllowedForBusiness
 } from "@/lib/plans/webhooks";
 import { logger } from "@/lib/logger";
+import { applyOwnerCorrectionEffects } from "@/lib/sms/owner-manual-correction";
 
 export const dynamic = "force-dynamic";
 
@@ -106,6 +107,7 @@ export async function POST(request: Request) {
         error: logErr.message
       });
     }
+    await applyOwnerCorrectionEffects({ businessId, toE164: to, text });
 
     return successResponse({
       message_id: telnyxMessageId,

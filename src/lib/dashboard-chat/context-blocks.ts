@@ -28,6 +28,10 @@ import {
   resolveEmailConnection
 } from "@/lib/voice-tools/connections";
 import { logger } from "@/lib/logger";
+import {
+  KNOWLEDGE_WINS_LINE,
+  memoryForPrompt
+} from "../../../supabase/functions/_shared/knowledge_precedence";
 
 /**
  * Human labels for the calendar providers resolveCalendarConnection can
@@ -196,7 +200,7 @@ export async function buildBusinessContextBlock(
         ? `… (older content truncated)\n${s.slice(-BUSINESS_CONTEXT_MAX_CHARS)}`
         : s;
     const identity = (config.identity_md ?? "").trim();
-    const memory = (config.memory_md ?? "").trim();
+    const memory = memoryForPrompt(identity, (config.memory_md ?? "").trim()).trim();
     // Best-effort: a tables read that fails must not cost the owner their
     // identity and memory context, which is the load-bearing half.
     let tablesMd = "";
@@ -231,6 +235,7 @@ export async function buildBusinessContextBlock(
       "YOUR BUSINESS CONFIGURATION (identity + memory, the owner's own data; quote from it freely):"
     ];
     if (identity) parts.push(`# identity.md\n${clipHead(identity)}`);
+    if (identity && memory) parts.push(KNOWLEDGE_WINS_LINE);
     if (memory) parts.push(`# memory.md\n${clipTail(memory)}`);
     if (tablesMd) parts.push(tablesMd);
     return parts.join("\n\n");

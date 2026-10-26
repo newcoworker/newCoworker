@@ -21,6 +21,11 @@
  */
 
 import { chunkMemorySection, splitMemorySections } from "@/lib/dashboard-chat/memory-append";
+import {
+  memoryForPrompt,
+  stripConflictingBullets,
+  textConflictsWithAuthority
+} from "../../../supabase/functions/_shared/knowledge_precedence";
 
 /**
  * Memory's share of the lookup prompt. The overall context budget is 12KB
@@ -103,11 +108,21 @@ export function selectMemoryForQuestion(
   activeMd: string,
   archiveMd: string,
   question: string,
-  charBudget: number = MEMORY_CONTEXT_MAX_CHARS
+  charBudget: number = MEMORY_CONTEXT_MAX_CHARS,
+  identityMd: string = ""
 ): MemorySelection {
   const empty: MemorySelection = { context: "", selected: 0, fromArchive: 0, fallback: false };
   if (charBudget <= 0) return empty;
-  const blocks = memoryBlocks(activeMd, archiveMd);
+  const authority = identityMd.trim();
+  const rawBlocks = memoryBlocks(activeMd, archiveMd);
+  const blocks = authority
+    ? rawBlocks
+        .map((block) => ({
+          ...block,
+          text: stripConflictingBullets(block.text, authority).kept
+        }))
+        .filter((block) => block.text.trim().length > 0 && !textConflictsWithAuthority(block.text, authority))
+    : rawBlocks;
   if (blocks.length === 0) return empty;
 
   const scored = blocks
@@ -140,9 +155,14 @@ export function selectMemoryForQuestion(
     // Nothing fit, even a question-relevant block can be a single
     // oversized line. Last resort: carry the newest end of ACTIVE memory
     // (the old inject-the-blob behavior never silently dropped memory
-    // while some existed).
-    const tailContext = activeMd.trim().slice(-charBudget).trim();
+    // while some existed). The knowledge document still wins: a tail that
+    // only restates a contradicted price is omitted.
+    const tailSource = authority ? memoryForPrompt(authority, activeMd) : activeMd;
+    const tailContext = tailSource.trim().slice(-charBudget).trim();
     if (!tailContext) return { ...empty, fallback };
+    if (authority && textConflictsWithAuthority(tailContext, authority)) {
+      return { ...empty, fallback: true };
+    }
     return { context: tailContext, selected: 1, fromArchive: 0, fallback: true };
   }
 

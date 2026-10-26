@@ -1,10 +1,22 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("../supabase/functions/_shared/residency.ts", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../supabase/functions/_shared/residency")>();
+  return { ...actual, edgeIsVpsReadMode: vi.fn(), edgeReadMovedRowsOrNull: vi.fn() };
+});
+
+import {
+  edgeIsVpsReadMode,
+  edgeReadMovedRowsOrNull
+} from "../supabase/functions/_shared/residency";
 import {
   CONTACT_TIMELINE_LOOKBACK_HOURS,
   TIMELINE_MAX_EVENTS,
   TIMELINE_MAX_LINE_CHARS,
   formatContactTimeline,
   loadContactTimeline,
+  loadOwnerManualContext,
   type ContactTimelineEvent
 } from "../supabase/functions/_shared/contact_context";
 
@@ -132,6 +144,11 @@ function inboundJob(text: string, createdAt: string) {
 }
 
 describe("loadContactTimeline", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(edgeIsVpsReadMode).mockResolvedValue(false);
+  });
+
   it("no contact number → null without touching the db", async () => {
     const { db, calls } = makeDb([]);
     expect(await loadContactTimeline(db, BIZ, "")).toBeNull();
@@ -346,5 +363,121 @@ describe("loadContactTimeline", () => {
 
   it("exports the lookback window callers share", () => {
     expect(CONTACT_TIMELINE_LOOKBACK_HOURS).toBe(72);
+  });
+});
+
+describe("loadOwnerManualContext", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(edgeIsVpsReadMode).mockResolvedValue(false);
+  });
+
+  it("no contact number → null without touching the db", async () => {
+    const { db, calls } = makeDb([]);
+    expect(await loadOwnerManualContext(db, BIZ, "")).toBeNull();
+    expect(calls).toHaveLength(0);
+  });
+
+  it("keeps owner-written texts and drops coworker sends and unusable rows", async () => {
+    const { db } = makeDb([
+      PLAIN_CONTACT,
+      {
+        data: [
+          {
+            created_at: "2026-10-26T18:00:00Z",
+            body: "Management is $100 a week, not $200.",
+            source: "mcp",
+            to_e164: LEAD
+          },
+          {
+            created_at: "2026-10-26T17:00:00Z",
+            body: "Our rate is $200 a week.",
+            source: "coworker",
+            to_e164: LEAD
+          },
+          {
+            created_at: "2026-10-26T16:00:00Z",
+            body: "Wrong number.",
+            source: "owner_manual",
+            to_e164: "+15555550199"
+          },
+          {
+            created_at: "2026-10-26T15:00:00Z",
+            body: null,
+            source: "api",
+            to_e164: LEAD
+          },
+          {
+            created_at: null,
+            body: "Missing time.",
+            source: "mcp_chatgpt",
+            to_e164: LEAD
+          },
+          {
+            created_at: "2026-10-26T14:00:00Z",
+            body: "No destination.",
+            source: "api",
+            to_e164: null
+          }
+        ]
+      }
+    ]);
+    const text = await loadOwnerManualContext(db, BIZ, LEAD);
+    expect(text).toContain("OWNER MESSAGES ALREADY SENT");
+    expect(text).toContain("not $200");
+    expect(text).not.toContain("$200 a week");
+    expect(text).not.toContain("Wrong number");
+    expect(text).not.toContain("Missing time");
+  });
+
+  it("returns null when the central lookup errors", async () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { db } = makeDb([PLAIN_CONTACT, { data: null, error: { message: "outbound boom" } }]);
+    expect(await loadOwnerManualContext(db, BIZ, LEAD)).toBeNull();
+    expect(err).toHaveBeenCalled();
+    err.mockRestore();
+  });
+
+  it("returns null when central has no rows", async () => {
+    const { db } = makeDb([PLAIN_CONTACT, { data: null }]);
+    expect(await loadOwnerManualContext(db, BIZ, LEAD)).toBeNull();
+  });
+
+  it("reads a residency tenant from the box and degrades when the box is unreachable", async () => {
+    vi.mocked(edgeIsVpsReadMode).mockResolvedValue(true);
+    vi.mocked(edgeReadMovedRowsOrNull).mockResolvedValue([
+      {
+        created_at: "2026-10-26T18:00:00Z",
+        body: "Meta has no minimum.",
+        source: "owner_manual",
+        to_e164: LEAD
+      }
+    ] as never);
+    const { db, calls } = makeDb([PLAIN_CONTACT]);
+    const text = await loadOwnerManualContext(db, BIZ, LEAD);
+    expect(text).toContain("Meta has no minimum.");
+    expect(calls.map((call) => call.table)).not.toContain("sms_outbound_log");
+    const asked = vi.mocked(edgeReadMovedRowsOrNull).mock.calls[0][2] as {
+      table: string;
+      columns: string[];
+    };
+    expect(asked.table).toBe("sms_outbound_log");
+    expect(asked.columns).toContain("source");
+
+    vi.mocked(edgeReadMovedRowsOrNull).mockResolvedValue(null);
+    const { db: db2 } = makeDb([PLAIN_CONTACT]);
+    expect(await loadOwnerManualContext(db2, BIZ, LEAD)).toBeNull();
+  });
+
+  it("never throws: a client blow-up returns null", async () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const db = {
+      from: () => {
+        throw new Error("boom");
+      }
+    };
+    expect(await loadOwnerManualContext(db, BIZ, LEAD)).toBeNull();
+    expect(err).toHaveBeenCalled();
+    err.mockRestore();
   });
 });

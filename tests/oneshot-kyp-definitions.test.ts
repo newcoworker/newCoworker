@@ -89,6 +89,18 @@ describe("KYP lead-flow definition", () => {
     expect(() => parseAiFlowDefinition(definition)).not.toThrow();
   });
 
+  it("asks the extract for an industry only when the form or website wrote one", () => {
+    const extract = steps.find((s) => s.id === "s_extract") as {
+      fields?: { name: string; description?: string }[];
+    };
+    const industry = extract.fields?.find((field) => field.name === "lead_industry");
+    expect(industry?.description).toContain("your business");
+    expect(industry?.description).toContain("Never guess");
+    expect(industry?.description?.toLowerCase()).not.toContain("dentistry");
+    const greet = steps.find((s) => s.id === "s_greet") as { body?: string };
+    expect(greet.body).toContain("{{vars.lead_industry}}");
+  });
+
   it("keeps the canonical step order (live shape + bad-phone arm)", () => {
     expect(steps.map((s) => s.id)).toEqual([
       "s_extract",

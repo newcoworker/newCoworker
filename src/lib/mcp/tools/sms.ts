@@ -21,6 +21,7 @@ import { connectorClientDisplayName } from "@/lib/mcp/connector-client-name";
 import { getMcpOAuthClient } from "@/lib/mcp/oauth-store";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { rateLimit } from "@/lib/rate-limit";
+import { applyOwnerCorrectionEffects } from "@/lib/sms/owner-manual-correction";
 
 const OAUTH_CLIENT_ID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -185,6 +186,7 @@ export const sendSmsTool = defineMcpTool({
     }
 
     await upsertRecipientContact(businessId, to, "sms", args.contact_name, db);
+    await applyOwnerCorrectionEffects({ businessId, toE164: to, text: args.text });
 
     return { sent: true, to, message_id: telnyxMessageId, channel };
   }
@@ -256,6 +258,7 @@ export const sendWhatsAppTool = defineMcpTool({
 
     const db = await createSupabaseServiceClient();
     await upsertRecipientContact(businessId, to, "whatsapp", args.contact_name, db);
+    await applyOwnerCorrectionEffects({ businessId, toE164: to, text: args.text });
 
     return { sent: true, to, message_id: delivered.messageId, via: delivered.via };
   }

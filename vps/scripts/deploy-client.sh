@@ -704,6 +704,15 @@ ROWBOAT_INSTRUCTIONS=$(jq -nRs --arg soul "$SOUL_MD" --arg id "$IDENTITY_MD" --a
   ([$id, $profile, $soul, $web, $mem] | map(select(length > 0)) | join("\n\n"))
 ' || echo "")
 ROWBOAT_INSTRUCTIONS=${ROWBOAT_INSTRUCTIONS:-"You are a professional AI coworker. Reply concisely and helpfully."}
+# Vault sync (buildAgentInstructions) also drops memory bullets that
+# contradict the knowledge document. This seed only appends the precedence
+# line, kept byte-equal with KNOWLEDGE_WINS_LINE. A full client redeploy
+# should be followed by a vault sync when memory was edited, so the filtered
+# bullets land in the instructions.
+KNOWLEDGE_WINS_LINE="When the knowledge document (identity) and memory disagree, the knowledge document wins, especially on pricing and policy. Do not quote a price, a minimum, or a banned phrase from memory that the knowledge document contradicts."
+if [[ -n "${IDENTITY_MD}" && -n "${MEMORY_MD}" ]]; then
+  ROWBOAT_INSTRUCTIONS="${ROWBOAT_INSTRUCTIONS}"$'\n\n'"${KNOWLEDGE_WINS_LINE}"
+fi
 
 # Write the seed script. We embed the project + key docs as Mongo extended
 # JSON so booleans, dates, and special chars round-trip cleanly.

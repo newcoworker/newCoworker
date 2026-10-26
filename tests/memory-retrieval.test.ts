@@ -180,4 +180,23 @@ describe("selectMemoryForQuestion", () => {
     expect(sel.context.length).toBeLessThanOrEqual(MEMORY_CONTEXT_MAX_CHARS);
     expect(sel.context).toContain("Sundays");
   });
+
+  it("omits a tail slice that still states a contradicted price", () => {
+    const identity = "Management is $100 a week.";
+    const line = `- Say $100 a week. ${"pad ".repeat(800)}Offer $200 a week`;
+    const sel = selectMemoryForQuestion(line, "", "zzzz", 40, identity);
+    expect(sel.context).not.toContain("$200");
+    expect(sel.fallback).toBe(true);
+    expect(sel.context).toBe("");
+  });
+
+  it("drops a block whose price contradicts the knowledge document", () => {
+    const contradicted = "- Offer: $200 a week for new leads";
+    const identity = "Management is $100 a week. Meta has no minimum.";
+    const dropped = selectMemoryForQuestion(contradicted, "", "offer week leads", 6000, identity);
+    expect(dropped.context).not.toContain("$200");
+    expect(dropped.selected).toBe(0);
+    const kept = selectMemoryForQuestion(contradicted, "", "offer week leads");
+    expect(kept.context).toContain("$200");
+  });
 });
