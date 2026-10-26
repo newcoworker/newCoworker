@@ -117,7 +117,7 @@ export function buildKypLeadFollowUpDefinition(): Record<string, unknown> {
           {
             name: "lead_industry",
             description:
-              "The lead's specific industry from the form. If it is missing, blank, 'Other', or 'N/A', return exactly 'your business'. Only return a real specific industry when clearly given (e.g. real estate, dentistry, landscaping)."
+              "The lead's industry only when that industry is written in the form answers or the website answers. If it is missing, blank, Other, N/A, or not written there, return exactly 'your business'. Never guess, and never use a fallback industry."
           },
           {
             name: "lead_form_name",

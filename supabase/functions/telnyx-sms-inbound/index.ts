@@ -21,6 +21,7 @@ import {
 import { isE164, normalizeNanpToE164 } from "../_shared/ai_flows/engine.ts";
 import { telemetryRecord } from "../_shared/telemetry.ts";
 import { ensureStopIsDoNotContact } from "../_shared/do_not_contact.ts";
+import { postOwnerManualCorrection } from "../_shared/owner_manual_context.ts";
 import {
   inboundSmsBody,
   isHelpKeyword,
@@ -5399,6 +5400,26 @@ serve(async (req: Request) => {
         telnyx_message_id: relayMessageId
       });
       if (logErr) console.error("owner relay outbound log", logErr);
+      // The contact already has the text. Saving the correction and alerting
+      // the owner must not 503 this webhook.
+      try {
+        const platformBase =
+          Deno.env.get("PLATFORM_PUBLIC_BASE_URL") ??
+          Deno.env.get("AIFLOW_PLATFORM_URL") ??
+          Deno.env.get("OWNER_SMS_PLATFORM_URL") ??
+          Deno.env.get("NEXT_PUBLIC_APP_URL") ??
+          "";
+        const noted = await postOwnerManualCorrection({
+          platformBaseUrl: platformBase,
+          bearer: Deno.env.get("INTERNAL_CRON_SECRET") ?? "",
+          businessId,
+          toE164: prompt.customer_e164,
+          text: relayText
+        });
+        if (noted === "failed") console.error("owner relay correction note failed", eventId);
+      } catch (noteErr) {
+        console.error("owner relay correction note", noteErr);
+      }
       const ack = buildOwnerReplyAck(customerLabel);
       const ackSend = await sendOperationalSms(supabase, businessId, {
         apiKey: telnyxApiKey,

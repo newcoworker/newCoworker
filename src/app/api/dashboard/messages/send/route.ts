@@ -28,6 +28,7 @@ import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { getTelnyxMessagingForBusiness, sendTelnyxSms } from "@/lib/telnyx/messaging";
 import { normalizeContactNumber } from "@/lib/telnyx/format";
 import { checkSmsOptOut } from "@/lib/sms/opt-outs";
+import { applyOwnerCorrectionEffects } from "@/lib/sms/owner-manual-correction";
 import { logger } from "@/lib/logger";
 
 export const dynamic = "force-dynamic";
@@ -158,6 +159,7 @@ export async function POST(request: Request) {
     // but when logging failed (e.g. the owner_manual migration isn't applied
     // yet) the UI must NOT navigate to a thread that would 404 on an empty
     // history, and should tell the owner it sent without being saved.
+    await applyOwnerCorrectionEffects({ businessId, toE164, text });
     return successResponse({ telnyxMessageId, logId: logRow?.id ?? null, logged: !logErr });
   } catch (err) {
     return handleRouteError(err);

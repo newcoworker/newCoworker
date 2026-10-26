@@ -221,6 +221,32 @@ describe("buildNextMemory", () => {
     expect(next.startsWith("---")).toBe(true);
   });
 
+  it("moves a contradicted price into the archive and keeps the new one", () => {
+    const prior = "- Offer: $200 a week ($800 a month)\n- Keep replies short";
+    const { next, nextArchive, archived, keptPrior } = buildNextMemory(
+      prior,
+      ["Management is $100 a week"],
+      NOW,
+      ""
+    );
+    expect(archived).toBe(true);
+    expect(keptPrior).toBe("- Keep replies short");
+    expect(next).not.toContain("$200");
+    expect(next).toContain("- Keep replies short");
+    expect(next).toContain("- Management is $100 a week");
+    expect(nextArchive).toContain("### Superseded (2026-07-14)");
+    expect(nextArchive).toContain("Offer: $200 a week ($800 a month)");
+  });
+
+  it("does not archive a non-price append when nothing conflicts", () => {
+    const prior = "- Keep replies short";
+    const build = buildNextMemory(prior, ["Always offer a callback"], NOW, "arch");
+    expect(build.archived).toBe(false);
+    expect(build.nextArchive).toBe("arch");
+    expect(build.keptPrior).toBe(prior);
+    expect(build.next).toContain("- Always offer a callback");
+  });
+
   it("does not archive when trimming trailing whitespace already makes it fit", () => {
     const prior = `- rule${" ".repeat(MEMORY_MD_MAX_CHARS)}`;
     const { next, nextArchive, archived, keptPrior } = buildNextMemory(prior, ["new rule"], NOW);
@@ -332,5 +358,34 @@ describe("appendOwnerMemoryBullets", () => {
     const written = d.saveSpy.mock.calls[0][1].memory_md as string;
     expect(written.length).toBeLessThanOrEqual(MEMORY_MD_MAX_CHARS);
     expect(written).toContain("- Escalate urgent issues to Amy");
+  });
+
+  it("keeps a second price the new text also states and drops one it does not", async () => {
+    const prior = "- Offer: $200 a week\n- Management is $100 a week\n- Secret rate: $300 a week";
+    const d = deps(prior);
+    const res = await appendOwnerMemoryBullets(
+      BIZ,
+      "Management is $100 a week\nOffer: $200 a week",
+      d
+    );
+    expect(res.savedBullets).toEqual([]);
+    expect(res.appended).toBe(true);
+    const written = d.saveSpy.mock.calls[0][1].memory_md as string;
+    expect(written).toContain("Management is $100 a week");
+    expect(written).toContain("$200 a week");
+    expect(written).not.toContain("$300");
+  });
+
+  it("retires a contradicted bullet even when the correction is already saved", async () => {
+    const prior = "- Offer: $200 a week\n- Management is $100 a week";
+    const d = deps(prior);
+    const res = await appendOwnerMemoryBullets(BIZ, "Management is $100 a week", d);
+    expect(res.appended).toBe(true);
+    expect(res.savedBullets).toEqual([]);
+    const patch = d.saveSpy.mock.calls[0][1] as { memory_md: string; memory_archive_md: string };
+    expect(patch.memory_md).not.toContain("$200");
+    expect(patch.memory_md).toContain("Management is $100 a week");
+    expect(patch.memory_archive_md).toContain("Superseded");
+    expect(patch.memory_archive_md).toContain("$200 a week");
   });
 });

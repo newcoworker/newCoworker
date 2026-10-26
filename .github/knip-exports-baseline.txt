@@ -1232,6 +1232,7 @@ src/lib/memory/graph-retrieval.ts :: matchGraphEntities
 src/lib/memory/graph-write.ts :: OWNER_PROVENANCE
 src/lib/memory/graph-write.ts :: mergePatch
 src/lib/memory/graph-write.ts :: normalizeEmail
+src/lib/memory/graph-write.ts :: replaceActiveLiteralFact
 src/lib/memory/graph-write.ts :: resolveEntity
 src/lib/memory/kg-events.ts :: KG_EVENTS_RETENTION_DAYS
 src/lib/memory/kg-events.ts :: KG_KEEP_CLAIM_RELIANCE_PCT

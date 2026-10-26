@@ -337,3 +337,72 @@ export async function applyGraphExtraction(
 
   return result;
 }
+
+/**
+ * Replace one literal fact, including a fact stored under a different
+ * predicate. `applyGraphExtraction` only supersedes the same predicate, so
+ * `minimum_ad_spend` would stay active beside a new `recommended_ad_spend`.
+ * Same object on the new predicate is a touch, not a second insert.
+ * Higher-trust facts stay active.
+ */
+export async function replaceActiveLiteralFact(
+  businessId: string,
+  input: {
+    subjectEntityId: string;
+    retirePredicate: string;
+    predicate: string;
+    objectValue: string;
+    sourceText: string;
+  },
+  deps: GraphWriteDeps = {},
+  provenance: GraphProvenance = OWNER_PROVENANCE
+): Promise<{ factId: string; retired: number; inserted: boolean }> {
+  /* c8 ignore start -- production defaults; tests inject */
+  const listFacts = deps.listFacts ?? listActiveFacts;
+  const insertFact = deps.insertFact ?? insertMemoryFact;
+  const supersedeFacts = deps.supersedeFacts ?? supersedeMemoryFacts;
+  const touchFact = deps.touchFact ?? touchMemoryFactStatedAt;
+  /* c8 ignore stop */
+
+  const wanted = input.objectValue.trim().toLowerCase();
+  const current = await listFacts(businessId, input.subjectEntityId, input.predicate);
+  const same = current.find(
+    (row) =>
+      !row.object_entity_id && (row.object_value ?? "").trim().toLowerCase() === wanted
+  );
+  let factId: string;
+  let inserted: boolean;
+  if (same) {
+    await touchFact(same.id);
+    factId = same.id;
+    inserted = false;
+  } else {
+    const row = await insertFact({
+      business_id: businessId,
+      subject_entity_id: input.subjectEntityId,
+      predicate: input.predicate,
+      object_value: input.objectValue,
+      source_text: input.sourceText,
+      source: provenance.source,
+      trust: provenance.trust,
+      attributed_to: provenance.attributedTo ?? null
+    });
+    factId = row.id;
+    inserted = true;
+  }
+
+  const retireRows =
+    input.retirePredicate === input.predicate
+      ? current
+      : await listFacts(businessId, input.subjectEntityId, input.retirePredicate);
+  const staleIds = [...new Set(
+    [...current, ...retireRows]
+      .filter((row) => row.id !== factId && row.trust <= provenance.trust)
+      .map((row) => row.id)
+  )];
+  if (staleIds.length === 0) {
+    return { factId, retired: 0, inserted };
+  }
+  await supersedeFacts(staleIds, factId);
+  return { factId, retired: staleIds.length, inserted };
+}

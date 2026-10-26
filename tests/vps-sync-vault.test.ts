@@ -16,7 +16,9 @@
  *   4. `syncVaultToVpsAndLog`, never throws, logs ok/skipped paths.
  */
 
+import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { KNOWLEDGE_WINS_LINE } from "../supabase/functions/_shared/knowledge_precedence";
 
 vi.mock("@/lib/logger", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
@@ -240,6 +242,23 @@ describe("buildAgentInstructions", () => {
       profile_md: false as unknown as string
     });
     expect(out).toBe(DEFAULT_AGENT_INSTRUCTIONS_FALLBACK);
+  });
+
+  it("drops a memory price the knowledge document contradicts and says the document wins", () => {
+    const out = buildAgentInstructions({
+      ...FULL_CONFIG,
+      identity_md: "Management is $100 a week. Meta has no minimum.",
+      memory_md: "# memory\n- Offer: $200 a week\n- Keep replies short"
+    });
+    expect(out).not.toContain("$200");
+    expect(out).toContain("Keep replies short");
+    expect(out).toContain(KNOWLEDGE_WINS_LINE);
+    expect(out.indexOf("Management is $100 a week")).toBeLessThan(out.indexOf("# memory"));
+  });
+
+  it("seeds the same precedence line from deploy-client.sh", () => {
+    const bash = readFileSync("vps/scripts/deploy-client.sh", "utf8");
+    expect(bash).toContain(KNOWLEDGE_WINS_LINE);
   });
 });
 

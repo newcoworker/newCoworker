@@ -427,6 +427,15 @@ How the pieces fit:
 
 ## One-shots
 
+**Pricing memory (Oct 26 2026):** `patch-kyp-pricing-memory.ts` replaces the
+stale "$200/week" offer and the "$30/day minimum" wording in memory_md with
+the $100/week management price James confirmed that day, retires the active
+`minimum_ad_spend` fact in favor of `recommended_ad_spend`, and pins a note
+on the contact passed as `--contact` (a massage-therapy owner the lead flow
+had greeted as Dental/Healthcare). Dry-run by default. Does not text anyone.
+Merge does not apply it. Run it with `--business <uuid> --contact <uuid>`,
+then the same command with `--apply`.
+
 **Voice infra (Aug 2026):** `migrate-tenants-to-dedicated-telnyx-apps.ts` moves
 this tenant off the shared Telnyx Call Control app/profile onto a DEDICATED
 app + outbound voice profile (both named with the searchable marker
