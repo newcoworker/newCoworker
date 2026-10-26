@@ -22,9 +22,47 @@ const TABLE = "owner_standing_preferences";
 export const UNSAVED_ALERT_REPLY =
   "I have not changed your lead alerts. Nothing was saved.";
 
-const ALWAYS = /\b(always|from now on|going forward|every time|next time)\b/i;
+const ALWAYS =
+  /\b(always|from now on|going forward|moving forward|from here on|every single time|every time|next time|each time|whenever)\b/i;
 const TELL_ME = /\b(let me know|tell me|show me)\b/i;
 const EVERY_ALERT = /\bevery\b[\s\S]{0,80}\b(alerts?|notifications?|texts?)\b/i;
+
+/**
+ * "include the address" counts. Listing a property, showing a buyer a price,
+ * "show them", and "add the property to my CRM" do not. Extra field words
+ * still count as the same filing phrase, including a comma or a possessive
+ * ("property, address", "property's address", and a curly apostrophe).
+ * A later sentence that is not more field words cannot cancel an earlier
+ * include.
+ */
+function includeNearField(text: string): boolean {
+  const field =
+    "buyer|seller|lead type|buying|selling|address|property|price|budget|dollar|phone|callback|email|source|website";
+  const moreField =
+    "address|property|price|budget|dollar|phone|callback|email|source|website|buyer|seller|buying|selling|number|info|information|details|lead|type";
+  const pattern = new RegExp(
+    `\\b(?:include|including|print|add)\\b(?!\\s+(?:them|him|her)\\b)(?:\\s+\\w+){0,6}?\\s+(?:${field})\\b|\\bshow\\b(?!\\s+(?:them|him|her|buyers?|sellers?|(?:a|the)\\s+(?:buyer|seller))\\b)(?:\\s+\\w+){0,6}?\\s+(?:${field})\\b`,
+    "gi"
+  );
+  const filing = new RegExp(
+    "^(?:" +
+      "(?:['\\u2018\\u2019\\u02BC]s)?" +
+      "[\\s,;]+" +
+      "(?:(?:and|or)\\b[\\s,;]*)?" +
+      "(?:(?:the|a|an|their|its|full|complete|entire)\\s+)?" +
+      `(?:${moreField})\\b` +
+      ")*\\W{0,3}to\\s+(?:my|the|our|their)\\s+(?:crm|file|sheet|database)\\b",
+    "i"
+  );
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text)) !== null) {
+    const tail = text.slice(match.index + match[0].length);
+    if (filing.test(tail)) continue;
+    if (/\bprice\b/i.test(match[0]) && /^\W{0,3}list\b/i.test(tail)) continue;
+    return true;
+  }
+  return false;
+}
 
 /**
  * "text buyers" and "text the lead" tell the coworker to message someone
@@ -89,13 +127,15 @@ export function parseStandingAlertInstruction(
 ): { fields: AlertField[]; instruction: string } | null {
   const instruction = text.trim();
   if (!instruction) return null;
-  // A standing word, plus either an alert the owner receives or "let me know"
-  // / "tell me" / "show me", plus at least one field we know how to print.
-  // "Always call buyers back" and "Always text buyers back" name a person
-  // and are not alert instructions. "Next time let me know the address" is.
-  // "Always mention alerts" names no field, so there is nothing to save.
+  // A recurring word (always, every time, next time, from now on, and the
+  // same idea in other words), plus a field we can print, plus a sign that
+  // the owner wants that field on what they receive: an alert word, "let me
+  // know", or include/show/add sitting next to the field. "Always call
+  // buyers back", "show them the price list", and "add the property to my
+  // CRM" are not that. "Always mention alerts" names no field.
   const standing = ALWAYS.test(instruction) || EVERY_ALERT.test(instruction);
-  const aboutReceipt = mentionsAlert(instruction) || TELL_ME.test(instruction);
+  const aboutReceipt =
+    mentionsAlert(instruction) || TELL_ME.test(instruction) || includeNearField(instruction);
   if (!standing || !aboutReceipt) return null;
   const fields = FIELD_ORDER.filter((field) => FIELD_PATTERNS[field].test(instruction));
   if (fields.length === 0) return null;
