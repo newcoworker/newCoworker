@@ -1157,9 +1157,11 @@ function makeReferralPage(opts: {
   clickErrors?: Array<Error | undefined>;
   alwaysError?: Error;
   diag?: { failedRequests?: string[] };
+  noReload?: boolean;
 }) {
-  const reloads: string[] = [];
-  const gotos: string[] = [];
+  const reloads: Array<{ waitUntil?: string; timeout?: number }> = [];
+  const gotos: Array<{ url: string; waitUntil?: string; timeout?: number }> = [];
+  const loadStates: string[] = [];
   let clicks = 0;
   const errors = [...(opts.clickErrors ?? [])];
   const locator = {
@@ -1171,36 +1173,49 @@ function makeReferralPage(opts: {
       if (err) throw err;
     }
   };
-  const page = {
+  const page: {
+    locator: () => typeof locator;
+    evaluate: () => Promise<string>;
+    waitForLoadState: (state: string) => Promise<void>;
+    waitForTimeout: () => Promise<void>;
+    reload?: (nav?: { waitUntil?: string; timeout?: number }) => Promise<void>;
+    goto: (url: string, nav?: { waitUntil?: string; timeout?: number }) => Promise<void>;
+    url: () => string;
+    __diag?: { failedRequests?: string[] };
+  } = {
     locator: () => locator,
     evaluate: async () => "",
-    waitForLoadState: async () => {},
-    waitForTimeout: async () => {},
-    reload: async () => {
-      reloads.push("reload");
+    waitForLoadState: async (state: string) => {
+      loadStates.push(state);
     },
-    goto: async (url: string) => {
-      gotos.push(url);
+    waitForTimeout: async () => {},
+    reload: async (nav) => {
+      reloads.push(nav ?? {});
+    },
+    goto: async (url: string, nav) => {
+      gotos.push({ url, ...nav });
     },
     url: () => "https://agent.homelight.com/referrals/page/1",
     __diag: opts.diag
   };
-  return { page, reloads, gotos, clicks: () => clicks };
+  if (opts.noReload) delete page.reload;
+  return { page, reloads, gotos, loadStates, clicks: () => clicks };
 }
 
 describe("HomeLight referrals row recovery", () => {
   it("reloads after a row click timeout and does not open the referral URL", async () => {
-    const { page, reloads, gotos } = makeReferralPage({ clickErrors: [rowTimeout()] });
+    const { page, reloads, gotos, loadStates } = makeReferralPage({ clickErrors: [rowTimeout()] });
     const acted = await performActions(page, [REFERRAL_ROW]);
     expect(acted.error).toBeUndefined();
     expect(acted.completed).toBe(1);
     expect(acted.recovery).toEqual({ via: "reload_after_timeout" });
-    expect(reloads).toEqual(["reload"]);
+    expect(reloads).toEqual([{ waitUntil: "domcontentloaded", timeout: 8000 }]);
     expect(gotos).toEqual([]);
+    expect(loadStates).toEqual(["networkidle"]);
   });
 
   it("names a stale Next.js manifest when the row click times out on a 404", async () => {
-    const { page, reloads, gotos } = makeReferralPage({
+    const { page, reloads, gotos, loadStates } = makeReferralPage({
       clickErrors: [rowTimeout()],
       diag: {
         failedRequests: [
@@ -1211,17 +1226,26 @@ describe("HomeLight referrals row recovery", () => {
     const acted = await performActions(page, [REFERRAL_ROW]);
     expect(acted.completed).toBe(1);
     expect(acted.recovery).toEqual({ via: "reload_after_build_manifest" });
-    expect(reloads).toEqual(["reload"]);
+    expect(reloads).toEqual([{ waitUntil: "domcontentloaded", timeout: 8000 }]);
     expect(gotos).toEqual([]);
+    expect(loadStates).toEqual(["networkidle"]);
   });
 
   it("opens the referral URL when every row click fails", async () => {
-    const { page, gotos } = makeReferralPage({ alwaysError: rowTimeout() });
+    const { page, reloads, gotos, loadStates } = makeReferralPage({ alwaysError: rowTimeout() });
     const acted = await performActions(page, [REFERRAL_ROW], { referralId: "15525971" });
     expect(acted.error).toBeUndefined();
     expect(acted.completed).toBe(1);
     expect(acted.recovery).toEqual({ via: "direct_referral_url" });
-    expect(gotos).toContain("https://agent.homelight.com/referrals/page/1?referralId=15525971");
+    expect(reloads).toHaveLength(1);
+    expect(gotos).toEqual([
+      {
+        url: "https://agent.homelight.com/referrals/page/1?referralId=15525971",
+        waitUntil: "domcontentloaded",
+        timeout: 8000
+      }
+    ]);
+    expect(loadStates).toEqual(["networkidle"]);
     expect(referralDetailUrl("15525971")).toBe(
       "https://agent.homelight.com/referrals/page/1?referralId=15525971"
     );
@@ -1240,6 +1264,24 @@ describe("HomeLight referrals row recovery", () => {
     expect(acted.recovery).toBeUndefined();
     expect(reloads).toEqual([]);
     expect(gotos).toEqual([]);
+  });
+
+  it("hard-navigates the current page only when reload is unavailable", async () => {
+    const { page, reloads, gotos } = makeReferralPage({
+      noReload: true,
+      clickErrors: [rowTimeout()]
+    });
+    const acted = await performActions(page, [REFERRAL_ROW]);
+    expect(acted.error).toBeUndefined();
+    expect(acted.recovery).toEqual({ via: "hard_navigation" });
+    expect(reloads).toEqual([]);
+    expect(gotos).toEqual([
+      {
+        url: "https://agent.homelight.com/referrals/page/1",
+        waitUntil: "domcontentloaded",
+        timeout: 8000
+      }
+    ]);
   });
 
   it("does not reload a timeout on a control that is not the referrals row", async () => {

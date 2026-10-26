@@ -463,6 +463,32 @@ describe("sendClaimByHandAlert", () => {
     expect(sendSms.mock.calls.map((call) => call[0])).toEqual([DAVE, AMY]);
     expect(sendSms.mock.calls[0][1]).toContain("[AiFlow] Claim this lead by hand: Maria");
     expect(sendSms.mock.calls[0][1]).not.toContain(GABBY);
+    expect(log?.row.payload).not.toHaveProperty("error");
+  });
+
+  it("keeps the raw failure on the system log and out of the text", async () => {
+    const selector =
+      'browse_action: click_selector "[data-test="referralsList-row"]:has-text("Ronald")"';
+    const { db, inserts } = claimDb(loadedTables());
+    const sendSms = vi.fn(async (_to: string, _text: string) => ({ ok: true }));
+    const result = await sendClaimByHandAlert(db, {
+      businessId: BIZ,
+      runId: RUN,
+      flowId: FLOW,
+      vars: { lead_name: "Ronald", lead_type: "seller", city: "Queen Creek" },
+      trigger: { channel: "sms" },
+      now: NOW,
+      reason: selector,
+      sendSms
+    });
+    expect(result).toBe("alerted");
+    const log = inserts.find((row) => row.table === "system_logs");
+    expect(log?.row.payload).toMatchObject({ error: selector });
+    expect(log?.row.message).toContain("A referral run failed: Ronald");
+    expect(log?.row.message).not.toContain("referralsList");
+    expect(sendSms.mock.calls[0][1]).not.toContain("click_selector");
+    const note = inserts.find((row) => row.table === "notifications");
+    expect(note?.row.summary).not.toContain("referralsList");
   });
 
   it("texts only the owner when the roster lookup fails", async () => {

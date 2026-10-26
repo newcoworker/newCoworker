@@ -32,6 +32,8 @@ describe("ownerFacingFailureDetail", () => {
     );
     expect(ownerFacingFailureDetail("x".repeat(900))).toHaveLength(300);
     expect(ownerFacingFailureDetail("click failed")).toBe("click failed");
+    expect(ownerFacingFailureDetail("send_sms:")).toBe("");
+    expect(ownerFacingFailureDetail("Timeout  10000")).toBe("");
   });
 
   it("drops a stack frame even when a sentence is mixed in", () => {

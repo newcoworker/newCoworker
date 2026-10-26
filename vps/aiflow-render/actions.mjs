@@ -1154,47 +1154,56 @@ export function staleNextBuildManifest(diag) {
 async function clickReferralsRow(page, action, opts) {
   await runAction(page, action, {
     onDispatch: opts.onDispatch,
-    clickTimeoutMs: ACTION_TIMEOUT_MS * 2
+    clickTimeoutMs: ACTION_TIMEOUT_MS
   });
 }
 
 /**
- * The row click already failed once. Reload, then hard-navigate, then open
- * the referral URL. Only a timeout or a stale Next.js manifest qualifies.
- * A click that succeeded is never retried, even when the log has 404s.
+ * Recovery navigation budget. The worker aborts the render fetch at 120s and
+ * the Cloudflare tunnel at about 100s. A 30s reload, a 30s navigation of the
+ * same URL, and a 30s referral goto, each followed by a 30s networkidle, never
+ * reaches the referral page. One short reload, then the referral URL. The
+ * 30 minute backoff lives in the worker.
+ */
+const RECOVERY_NAV_MS = 8_000;
+
+/**
+ * The row click already failed once. Reload, then open the referral URL.
+ * Hard navigation of the current URL is only the stand-in when the page has
+ * no reload. Only a timeout or a stale Next.js manifest qualifies. A click
+ * that succeeded is never retried, even when the log has 404s.
  */
 async function maybeRecoverReferralsRow(page, action, error, opts) {
   if (action?.kind !== "click_selector" || !isReferralsRowTarget(action.target)) return null;
   const manifest = staleNextBuildManifest(page?.__diag);
   if (!isClickTimeout(error) && !manifest) return null;
 
+  const nav = { waitUntil: "domcontentloaded", timeout: RECOVERY_NAV_MS };
   if (typeof page.reload === "function") {
     try {
-      await page.reload({ waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
-      await page.waitForLoadState("networkidle", { timeout: NAV_TIMEOUT_MS }).catch(() => {});
+      await page.reload(nav);
       await clickReferralsRow(page, action, opts);
       return { via: manifest ? "reload_after_build_manifest" : "reload_after_timeout" };
     } catch {
-      // The row is still not clickable. Try a hard navigation next.
+      // The row is still not clickable. Open the referral URL next.
     }
-  }
-
-  const current = typeof page.url === "function" ? String(page.url() ?? "") : "";
-  if (current && typeof page.goto === "function") {
-    try {
-      await page.goto(current, { waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
-      await page.waitForLoadState("networkidle", { timeout: NAV_TIMEOUT_MS }).catch(() => {});
-      await clickReferralsRow(page, action, opts);
-      return { via: "hard_navigation" };
-    } catch {
-      // Fall through to the referral URL.
+  } else {
+    const current = typeof page.url === "function" ? String(page.url() ?? "") : "";
+    if (current && typeof page.goto === "function") {
+      try {
+        await page.goto(current, nav);
+        await clickReferralsRow(page, action, opts);
+        return { via: "hard_navigation" };
+      } catch {
+        // Fall through to the referral URL.
+      }
     }
   }
 
   const detail = referralDetailUrl(opts?.referralId);
   if (detail && typeof page.goto === "function") {
     try {
-      await page.goto(detail, { waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
+      await page.goto(detail, nav);
       return { via: "direct_referral_url" };
     } catch {
       return null;

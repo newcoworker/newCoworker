@@ -316,4 +316,114 @@ describe("HomeLight contact browse fallback and resume", () => {
     expect(contactBrowseFailureIsTerminal("browse_action: spend cap reached")).toBe(false);
     expect(contactBrowseFailureIsTerminal("Timeout 10000ms exceeded")).toBe(false);
   });
+
+  it("covers the empty and refused edges of the decision helpers", () => {
+    expect(contactRetryDelayMs(Number.NaN)).toBe(HOMELIGHT_CONTACT_RETRY_BASE_MS);
+    expect(contactRetryDelayMs(-3)).toBe(HOMELIGHT_CONTACT_RETRY_BASE_MS);
+    expect(contactRetryDelayMs(16)).toBe(HOMELIGHT_CONTACT_RETRY_MAX_DELAY_MS);
+    expect(readContactRetryState(null, 0)).toEqual({ startedAtMs: null, attempt: 0 });
+    expect(readContactRetryState({ __hl_contact_retry_attempt: 4 }, 0).attempt).toBe(4);
+    expect(readContactRetryState({ __hl_contact_retry_started_at: "not-a-date" }, 0).startedAtMs).toBeNull();
+    expect(readContactRetryState({ __hl_contact_retry_attempt: "  " }, 0).attempt).toBe(0);
+    expect(readContactRetryState({ __hl_contact_retry_attempt: "-2" }, 0).attempt).toBe(0);
+    const negative = miss(0, null, -1);
+    expect(negative).toMatchObject({ kind: "retry", attempt: 1 });
+
+    expect(classifyHomeLightContactResume({ status: "running", step: CONTACT_STEP }).action).toBe("skip");
+    expect(classifyHomeLightContactResume({ status: "canceled", step: CONTACT_STEP }).action).toBe("skip");
+    expect(classifyHomeLightContactResume({ status: "dead_letter", step: CONTACT_STEP })).toMatchObject({
+      action: "refuse",
+      reason: "status is dead_letter"
+    });
+    expect(classifyHomeLightContactResume({ status: "failed", step: null })).toMatchObject({
+      action: "refuse"
+    });
+    expect(
+      classifyHomeLightContactResume({
+        status: "failed",
+        step: { type: "browse_action", actions: [ROW, DETAILS] }
+      }).reason
+    ).toBe("requeue at the contact details step");
+
+    expect(isHomeLightContactDetailsStep(null)).toBe(false);
+    expect(isHomeLightContactDetailsStep({ type: "browse_action" })).toBe(false);
+    expect(isHomeLightContactDetailsStep({ type: "notify_owner" })).toBe(false);
+    expect(
+      isHomeLightContactDetailsStep({
+        type: "browse_action",
+        actions: [{ kind: "click_text", target: "  Contact Details  " }]
+      })
+    ).toBe(false);
+    expect(isHomeLightDetailsNotify(null)).toBe(false);
+    expect(isHomeLightDetailsNotify({ type: "notify_owner" })).toBe(false);
+    expect(isHomeLightDetailsNotify({ id: "details_owner_x", type: "send_sms" })).toBe(false);
+    expect(referralDetailUrl(null)).toBe("");
+    expect(refusesHandledHomeLightRun("  9106ac0e")).toBe(true);
+
+    expect(contactDetailsComplete(null)).toEqual({ complete: false, phone: "", email: "", address: "" });
+    expect(contactDetailsComplete({ lead_phone: "+14805550100", lead_email: "not-an-email", lead_address: "1 Main" }).email).toBe("");
+    expect(contactDetailsComplete({ lead_email: "a@b", lead_phone: "+14805550100", lead_address: "1 Main" }).email).toBe("");
+    expect(contactDetailsComplete({ lead_email: "a@@b.com", lead_phone: "+14805550100", lead_address: "1 Main" }).email).toBe("");
+
+    const quiet = homeLightContactExhaustedLog({ vars: null, attempt: 0 });
+    expect(quiet).toContain("Phone: none");
+    expect(quiet).not.toContain("Last website error");
+
+    expect(findHomeLightContactEmailStep(null)).toBeNull();
+    expect(
+      findHomeLightContactEmailStep({
+        steps: [
+          null,
+          "nope",
+          { type: "email_extract", fields: [{ name: "lead_phone" }] },
+          { type: "email_extract", connectionId: "mbx" },
+          { type: "email_extract", connectionId: "", fields: [{ name: "lead_phone" }] },
+          { type: "email_extract", connectionId: "mbx", fields: [{ name: "other" }] },
+          {
+            type: "sequence",
+            steps: [
+              {
+                id: "nested",
+                type: "email_extract",
+                connectionId: "mbx",
+                fields: [{ name: "lead_email" }]
+              }
+            ]
+          },
+          {
+            id: "short",
+            type: "email_extract",
+            connectionId: "mbx",
+            lookbackMinutes: "soon",
+            fields: [{ name: "lead_phone" }, { name: "lead_email" }, { name: "lead_address" }]
+          },
+          {
+            id: "longer",
+            type: "email_extract",
+            connectionId: "mbx",
+            lookbackMinutes: 5,
+            fields: [{ name: "lead_phone" }, { name: "lead_email" }, { name: "lead_address" }]
+          }
+        ]
+      })?.id
+    ).toBe("longer");
+    expect(flowHasDetailsNotify(null)).toBe(false);
+    expect(flowHasDetailsNotify({ steps: "nope" })).toBe(false);
+
+    const kept = contactBrowseRequest({
+      url: "https://hmlt.co/example",
+      actions: [NAV, ROW],
+      attempt: 1,
+      referralId: "nope"
+    });
+    expect(kept.url).toBe("https://hmlt.co/example");
+    const onlyDetails = contactBrowseRequest({
+      url: "https://hmlt.co/example",
+      actions: [NAV, ROW],
+      attempt: 2,
+      referralId: "15525971"
+    });
+    expect(onlyDetails.actions.map((action) => action.kind)).toEqual(["click_text"]);
+    expect(onlyDetails.actions[0]?.target).toBe("Contact Details");
+  });
 });

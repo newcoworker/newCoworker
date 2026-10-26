@@ -576,7 +576,7 @@ aiflow-render redeploy. Do not requeue that run. Pinned by
 `resume-homelight-contact-run.ts` (Oct 26 2026: Ronald P H., Queen Creek
 85142, referral 15525971, run `9106ac0e`). The Contact Details row click
 timed out while HomeLight was 404ing `_buildManifest.js`. The engine
-reloads, then opens `?referralId=`, and retries the website and the
+reloads once on a short timeout, then opens `?referralId=`, and retries the website and the
 referral email for 30 minutes (`HOMELIGHT_CONTACT_RETRY_WINDOW_MS`). The
 normal team alert goes out only when phone, email, and street are all
 present. An empty window is a system error only. No owner or team text
