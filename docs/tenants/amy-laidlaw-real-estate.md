@@ -1023,6 +1023,12 @@ reply are saved by `scripts/oneshot/apply-pending-alert-preferences.ts`.
 That script writes the standing preference and stamps `consumed_at`. It
 does not send a text.
 
+**`amy-standing-alert-preferences.ts` (apply after merge):** writes the two
+standing preferences those texts asked for. Every lead alert says Buyer or
+Seller. RealEstateAgents.com leads and $1M+ lead alerts include the full
+property address. `--business <uuid>` required. Idempotent, dry-run by
+default, ledger-recorded. It does not text anyone. Merge does not apply it.
+
 **`amy-clever-example-offers.ts` (applied Sep 6 2026):** stops the AI quoting Clever's
 "Example only" cash-offer placeholders as this seller's real offers. Call
 `5339954d` (2026-09-06) and call `60a64ddd` (2026-08-20) both said

@@ -160,9 +160,12 @@ replaces a confirmation when the save did not happen. Alert building reads
 the row at send time and adds the extra fields the owner named (price,
 phone, email, source) when the run has them. "text" counts as an alert
 when it names the message the owner receives ("every text", "in the text",
-"text me"). "text buyers" and "text the lead" do not. "Next time let me
-know" and "tell me this every time" count when they name a field. "text the
-lead type" (and lead source, phone, email, address, or price) still does,
+"text me"). "text buyers" and "text the lead" do not. Recurring wording
+also counts when the owner includes or shows a field: always, every time,
+next time, from now on, each time, whenever, moving forward, and from here
+on. "Next time let me know" and "tell me this every time" count when they
+name a field. "text the lead type" (and lead source, phone, email,
+address, or price) still does,
 because those name a field. Lead type and address print
 on every owner alert whether or not a preference exists
 (`applyStandardLeadHeader`). Open `owner_sms_deferred_asks` that match the

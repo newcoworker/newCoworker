@@ -73,7 +73,23 @@ describe("parseStandingAlertInstruction", () => {
     expect(parseStandingAlertInstruction("call me later")).toBeNull();
     expect(parseStandingAlertInstruction("   ")).toBeNull();
     expect(parseStandingAlertInstruction("Every alert needs the address")?.fields).toEqual(["address"]);
-    expect(parseStandingAlertInstruction("Always include the property.")).toBeNull();
+    expect(parseStandingAlertInstruction("Always include the property.")?.fields).toEqual(["address"]);
+    expect(parseStandingAlertInstruction("Every time include the full address")?.fields).toEqual(["address"]);
+    expect(parseStandingAlertInstruction("Next time include the address")?.fields).toEqual(["address"]);
+    expect(parseStandingAlertInstruction("From now on, include buyer or seller")?.fields).toEqual(["lead_type"]);
+    expect(parseStandingAlertInstruction("Always include buyer or seller and the full address")?.fields).toEqual([
+      "lead_type",
+      "address"
+    ]);
+    expect(parseStandingAlertInstruction("Each time, include the lead type")?.fields).toEqual(["lead_type"]);
+    expect(parseStandingAlertInstruction("Whenever the alert goes out, include the address")?.fields).toEqual([
+      "address"
+    ]);
+    expect(parseStandingAlertInstruction("Moving forward, include the price on alerts")?.fields).toEqual(["price"]);
+    expect(parseStandingAlertInstruction("From here on, include the address")?.fields).toEqual(["address"]);
+    expect(
+      parseStandingAlertInstruction("Every single time, include whether they are a buyer or a seller")?.fields
+    ).toEqual(["lead_type"]);
     expect(parseStandingAlertInstruction("Always call buyers back within an hour")).toBeNull();
     expect(parseStandingAlertInstruction("From now on, tell sellers about our listing fee")).toBeNull();
     expect(parseStandingAlertInstruction("Always mention alerts.")).toBeNull();
