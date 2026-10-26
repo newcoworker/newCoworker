@@ -4,6 +4,8 @@ import {
   checkActions,
   failedActionResult,
   performActions,
+  referralDetailUrl,
+  referralIdFromRequest,
   runAction,
   condenseError,
   parseActions,
@@ -1137,5 +1139,162 @@ describe("optional select_option", () => {
     const { page: gone } = selectStubPage({ attached: false });
     expect(await optionalTargetPresent(there as never, "select#x", 10)).toBe(true);
     expect(await optionalTargetPresent(gone as never, "select#x", 10)).toBe(false);
+  });
+});
+
+const REFERRAL_ROW = {
+  kind: "click_selector",
+  target:
+    '[data-test="referralsList-row"]:has([data-test="referralsList-rowClientName"]:has-text("Ronald"))',
+  value: ""
+};
+
+function rowTimeout(): Error {
+  return new Error("locator.click: Timeout 10000ms exceeded.");
+}
+
+function makeReferralPage(opts: {
+  clickErrors?: Array<Error | undefined>;
+  alwaysError?: Error;
+  diag?: { failedRequests?: string[] };
+  noReload?: boolean;
+}) {
+  const reloads: Array<{ waitUntil?: string; timeout?: number }> = [];
+  const gotos: Array<{ url: string; waitUntil?: string; timeout?: number }> = [];
+  const loadStates: string[] = [];
+  let clicks = 0;
+  const errors = [...(opts.clickErrors ?? [])];
+  const locator = {
+    first: () => locator,
+    click: async () => {
+      clicks += 1;
+      if (opts.alwaysError) throw opts.alwaysError;
+      const err = errors.length > 0 ? errors.shift() : undefined;
+      if (err) throw err;
+    }
+  };
+  const page: {
+    locator: () => typeof locator;
+    evaluate: () => Promise<string>;
+    waitForLoadState: (state: string) => Promise<void>;
+    waitForTimeout: () => Promise<void>;
+    reload?: (nav?: { waitUntil?: string; timeout?: number }) => Promise<void>;
+    goto: (url: string, nav?: { waitUntil?: string; timeout?: number }) => Promise<void>;
+    url: () => string;
+    __diag?: { failedRequests?: string[] };
+  } = {
+    locator: () => locator,
+    evaluate: async () => "",
+    waitForLoadState: async (state: string) => {
+      loadStates.push(state);
+    },
+    waitForTimeout: async () => {},
+    reload: async (nav) => {
+      reloads.push(nav ?? {});
+    },
+    goto: async (url: string, nav) => {
+      gotos.push({ url, ...nav });
+    },
+    url: () => "https://agent.homelight.com/referrals/page/1",
+    __diag: opts.diag
+  };
+  if (opts.noReload) delete page.reload;
+  return { page, reloads, gotos, loadStates, clicks: () => clicks };
+}
+
+describe("HomeLight referrals row recovery", () => {
+  it("reloads after a row click timeout and does not open the referral URL", async () => {
+    const { page, reloads, gotos, loadStates } = makeReferralPage({ clickErrors: [rowTimeout()] });
+    const acted = await performActions(page, [REFERRAL_ROW]);
+    expect(acted.error).toBeUndefined();
+    expect(acted.completed).toBe(1);
+    expect(acted.recovery).toEqual({ via: "reload_after_timeout" });
+    expect(reloads).toEqual([{ waitUntil: "domcontentloaded", timeout: 8000 }]);
+    expect(gotos).toEqual([]);
+    expect(loadStates).toEqual(["networkidle"]);
+  });
+
+  it("names a stale Next.js manifest when the row click times out on a 404", async () => {
+    const { page, reloads, gotos, loadStates } = makeReferralPage({
+      clickErrors: [rowTimeout()],
+      diag: {
+        failedRequests: [
+          "HTTP 404 GET https://agent.homelight.com/_next/static/abc/_buildManifest.js"
+        ]
+      }
+    });
+    const acted = await performActions(page, [REFERRAL_ROW]);
+    expect(acted.completed).toBe(1);
+    expect(acted.recovery).toEqual({ via: "reload_after_build_manifest" });
+    expect(reloads).toEqual([{ waitUntil: "domcontentloaded", timeout: 8000 }]);
+    expect(gotos).toEqual([]);
+    expect(loadStates).toEqual(["networkidle"]);
+  });
+
+  it("opens the referral URL when every row click fails", async () => {
+    const { page, reloads, gotos, loadStates } = makeReferralPage({ alwaysError: rowTimeout() });
+    const acted = await performActions(page, [REFERRAL_ROW], { referralId: "15525971" });
+    expect(acted.error).toBeUndefined();
+    expect(acted.completed).toBe(1);
+    expect(acted.recovery).toEqual({ via: "direct_referral_url" });
+    expect(reloads).toHaveLength(1);
+    expect(gotos).toEqual([
+      {
+        url: "https://agent.homelight.com/referrals/page/1?referralId=15525971",
+        waitUntil: "domcontentloaded",
+        timeout: 8000
+      }
+    ]);
+    expect(loadStates).toEqual(["networkidle"]);
+    expect(referralDetailUrl("15525971")).toBe(
+      "https://agent.homelight.com/referrals/page/1?referralId=15525971"
+    );
+  });
+
+  it("does not reload when the row click succeeds, even if a manifest 404 was logged", async () => {
+    const { page, reloads, gotos } = makeReferralPage({
+      diag: {
+        failedRequests: [
+          "HTTP 404 GET https://agent.homelight.com/_next/static/abc/_buildManifest.js"
+        ]
+      }
+    });
+    const acted = await performActions(page, [REFERRAL_ROW]);
+    expect(acted.completed).toBe(1);
+    expect(acted.recovery).toBeUndefined();
+    expect(reloads).toEqual([]);
+    expect(gotos).toEqual([]);
+  });
+
+  it("hard-navigates the current page only when reload is unavailable", async () => {
+    const { page, reloads, gotos } = makeReferralPage({
+      noReload: true,
+      clickErrors: [rowTimeout()]
+    });
+    const acted = await performActions(page, [REFERRAL_ROW]);
+    expect(acted.error).toBeUndefined();
+    expect(acted.recovery).toEqual({ via: "hard_navigation" });
+    expect(reloads).toEqual([]);
+    expect(gotos).toEqual([
+      {
+        url: "https://agent.homelight.com/referrals/page/1",
+        waitUntil: "domcontentloaded",
+        timeout: 8000
+      }
+    ]);
+  });
+
+  it("does not reload a timeout on a control that is not the referrals row", async () => {
+    const { page, reloads, gotos } = makeReferralPage({ alwaysError: rowTimeout() });
+    const acted = await performActions(page, [
+      { kind: "click_selector", target: "[data-test='submit-claim-referral']", value: "" }
+    ]);
+    expect(acted.completed).toBe(0);
+    expect(acted.error).toContain("Timeout 10000ms exceeded");
+    expect(reloads).toEqual([]);
+    expect(gotos).toEqual([]);
+    expect(referralIdFromRequest(15525971)).toBe("15525971");
+    expect(referralIdFromRequest("nope")).toBe("");
+    expect(referralIdFromRequest(undefined)).toBe("");
   });
 });

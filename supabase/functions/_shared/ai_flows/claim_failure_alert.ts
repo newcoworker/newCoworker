@@ -13,6 +13,7 @@ import { flowAlertRecipients, loadRosterAvailability, type RosterPhoneRow } from
 import type { LocalClock } from "./engine.ts";
 import { selectBroadcastTeam } from "../team_broadcast.ts";
 import { systemLog } from "../system_log.ts";
+import { ownerFacingFailureDetail } from "./owner_failure_text.ts";
 
 export const CLAIM_BY_HAND_TASK_TYPE = "aiflow_claim_by_hand";
 
@@ -107,8 +108,9 @@ export function claimByHandMessage(
   const priceBit = price ? `(~${price})` : "";
   const detail = [place, priceBit].filter(Boolean).join(" ");
   const contact = [phone, email].filter(Boolean).join(", ");
-  const why = (reason ?? "").trim().slice(0, 120);
-  let line = why ? `A referral run failed: ${who}` : `Claim this lead by hand: ${who}`;
+  const supplied = (reason ?? "").trim();
+  const why = ownerFacingFailureDetail(reason).slice(0, 120);
+  let line = supplied ? `A referral run failed: ${who}` : `Claim this lead by hand: ${who}`;
   if (detail) line += `, ${detail}`;
   if (contact) line += `. ${contact}`;
   line += ".";
@@ -212,7 +214,9 @@ export async function sendClaimByHandAlert(
       flow_id: input.flowId,
       recipients: audience.recipients,
       owner_kept_despite_time_off: audience.ownerKeptDespiteTimeOff,
-      fell_back_to_owner: audience.fellBackToOwner
+      fell_back_to_owner: audience.fellBackToOwner,
+      // Operators only. The SMS and the dashboard summary stay on `message`.
+      ...(input.reason ? { error: input.reason } : {})
     }
   });
 

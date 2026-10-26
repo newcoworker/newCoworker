@@ -145,22 +145,34 @@ export function dispatchEscape(cfg?: { doc?: unknown }): boolean;
 export function dismissReferralExchangeAnnouncements(
   page: RenderPage
 ): Promise<AnnouncementDismissResult>;
+/** HomeLight referrals list row. Lockstep with homelight_contact_retry.ts. */
+export function isReferralsRowTarget(target: unknown): boolean;
+/** Direct referral URL, or "" when the id is not 4 to 12 digits. */
+export function referralDetailUrl(referralId: unknown): string;
+/** A request field, string or number. Anything else is "". */
+export function referralIdFromRequest(raw: unknown): string;
+export function isClickTimeout(error: unknown): boolean;
+export function staleNextBuildManifest(diag: unknown): boolean;
+
 /** How far a click sequence got, plus when the last click landed. */
 export interface ActionRunResult {
   completed: number;
   /** ISO time of the last click that landed. Absent when no click landed. */
   actionStartedAt?: string;
+  /** Set when a referrals row click was recovered inside this request. */
+  recovery?: { via: string };
   error?: string;
 }
 export function failedActionResult(acted: ActionRunResult, error: string): ActionRunResult;
 export function performActions(
   page: RenderPage,
-  actions: readonly RenderAction[]
+  actions: readonly RenderAction[],
+  opts?: { referralId?: string }
 ): Promise<ActionRunResult>;
 export function runAction(
   page: RenderPage,
   action: RenderAction,
-  opts?: { appearTimeoutMs?: number; onDispatch?: () => void }
+  opts?: { appearTimeoutMs?: number; clickTimeoutMs?: number; onDispatch?: () => void }
 ): Promise<void>;
 export function waitForExpectedText(
   page: RenderPage,

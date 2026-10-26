@@ -25,6 +25,8 @@
  * unit-tested under the shared 100% coverage gate.
  */
 
+import { ownerFacingFailureDetail } from "./ai_flows/owner_failure_text.ts";
+
 /** coworker_logs-shaped task_type routed through the notifications function. */
 export const AIFLOW_FAILURE_TASK_TYPE = "aiflow_run_failed";
 
@@ -163,7 +165,7 @@ export async function sendAiflowFailureAlert(
             run_id: input.runId,
             flow_id: input.flowId,
             lead_label: describeLead(input.vars),
-            reason: input.error.slice(0, 300)
+            reason: ownerFacingFailureDetail(input.error)
           },
           created_at: new Date().toISOString()
         }

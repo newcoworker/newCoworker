@@ -101,6 +101,7 @@ import {
   parseActions,
   failedActionResult,
   performActions,
+  referralIdFromRequest,
   waitForExpectedText,
   checkActions,
   dismissReferralExchangeAnnouncements
@@ -863,7 +864,8 @@ async function respondWithActions(
   forEachLink,
   wantDebug,
   forEachMatch,
-  expectText
+  expectText,
+  referralId
 ) {
   if (forEachLink) {
     const fe = await performForEach(page, forEachLink, actions, forEachMatch);
@@ -890,7 +892,7 @@ async function respondWithActions(
   // Page source paired with the before-shot, so the dashboard can link the exact
   // markup the automation was about to act on. Debug-only, like the before-shot.
   const beforeSource = wantDebug ? await capturePageSource(page) : null;
-  let acted = await performActions(page, actions);
+  let acted = await performActions(page, actions, referralId ? { referralId } : {});
   // The actions all completed; now hold the step to its declared postcondition.
   // A miss is reported exactly like an action failure so the worker's existing
   // classification (permanent fail, page-marker skip/continue, failure shots)
@@ -1095,6 +1097,9 @@ const renderHandler = async (req, res) => {
   if (expectText && (forEachLink || !actions)) {
     return res.status(400).json({ error: "invalid_expect_text" });
   }
+  // Optional. Old renderers ignore it. A bad value is dropped, not rejected,
+  // so a flow that is not opening a HomeLight referral is unchanged.
+  const referralId = referralIdFromRequest(req.body?.referralId);
 
   // --- Unauthenticated render: stateless context, no session reuse. ---
   if (!auth) {
@@ -1121,7 +1126,8 @@ const renderHandler = async (req, res) => {
               forEachLink,
               wantDebug,
               forEachMatch,
-              expectText
+              expectText,
+              referralId
             );
       await dismissAnnouncementsBeforeCapture(page);
       const html = await page.content();
@@ -1221,7 +1227,8 @@ const renderHandler = async (req, res) => {
             forEachLink,
             wantDebug,
             forEachMatch,
-            expectText
+            expectText,
+            referralId
           );
 
     await dismissAnnouncementsBeforeCapture(page);
