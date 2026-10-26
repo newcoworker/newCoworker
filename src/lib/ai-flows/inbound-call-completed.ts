@@ -298,7 +298,7 @@ async function loadFlows(db: AnyClient, businessId: string): Promise<FlowRow[] |
   for (let offset = 0; ; offset += FLOW_PAGE) {
     const { data, error } = await db
       .from("ai_flows")
-      .select("id, definition")
+      .select("id, enabled, definition")
       .eq("business_id", businessId)
       .is("deleted_at", null)
       .or(
@@ -554,10 +554,10 @@ export async function handleInboundCallCompleted(
 
   const flows = await loadFlows(db, input.businessId);
   if (!flows) return skipped("flows_unreadable");
-  // A disabled Voice Capture flow no longer sends, but a run it already
-  // wrote is still a text we must not repeat. Candidates themselves stay
-  // enabled. A missing enabled flag counts as enabled so a row that did
-  // not select the column is not dropped.
+  // Disabled rows stay in the page so a Voice Capture flow the owner
+  // turned off still counts as a prior text. `enabled` is selected because
+  // a missing field is not false: without the column every turned-off
+  // call-end flow would still enroll. Candidates themselves must be enabled.
   const candidates = flows.filter(
     (row) => row.enabled !== false && inboundTriggers(row.definition).length > 0
   );

@@ -24,6 +24,7 @@ type Result = { data?: unknown; error?: { message?: string; code?: string } | nu
 
 function makeDb(results: Result[]) {
   const calls: string[] = [];
+  const selects: string[] = [];
   const gte: string[] = [];
   const ors: string[] = [];
   const ranges: string[] = [];
@@ -36,7 +37,6 @@ function makeDb(results: Result[]) {
     calls.push(table);
     const builder: Record<string, unknown> = {};
     for (const m of [
-      "select",
       "insert",
       "update",
       "eq",
@@ -50,6 +50,10 @@ function makeDb(results: Result[]) {
     ]) {
       builder[m] = () => builder;
     }
+    builder.select = (cols: string) => {
+      selects.push(`${table}:${cols}`);
+      return builder;
+    };
     builder.or = (expr: string) => {
       ors.push(expr);
       return builder;
@@ -76,6 +80,7 @@ function makeDb(results: Result[]) {
       }
     },
     calls,
+    selects,
     gte,
     ors,
     ranges,
@@ -945,5 +950,6 @@ describe("handleInboundCallCompleted", () => {
     expect(
       (await handleInboundCallCompleted(off.db, { businessId: BIZ, transcriptId: TRANSCRIPT, nowMs: NOW })).reason
     ).toBe("no_flow");
+    expect(off.selects).toContain("ai_flows:id, enabled, definition");
   });
 });
