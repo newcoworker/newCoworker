@@ -11,6 +11,7 @@
 
 import { mcpBridgeToolsPreamble } from "@/lib/dashboard-chat/mcp-bridge";
 import { currentDateTimeLine } from "../../../supabase/functions/_shared/datetime_line";
+import { AVAILABILITY_CONFIRMATION_PROMPT_LINE } from "../../../supabase/functions/_shared/sms_prompt_lines";
 import {
   EMAIL_TOOL_DISABLED_PREAMBLE,
   emailToolEnabledPreamble,
@@ -53,6 +54,7 @@ export function buildOwnerSurfaceSystem(args: OwnerSurfaceSystemArgs): string {
   }
   return [
     persona,
+    AVAILABILITY_CONFIRMATION_PROMPT_LINE,
     surface.surfaceBlock,
     surface.speakerLine(speaker, args.speakerRef),
     // The EMAIL_SEND protocol is owner-only on these surfaces. The DISABLED

@@ -33,6 +33,11 @@ import {
   type SpokenNumberViolation
 } from "./spoken-number-guard.js";
 import {
+  AVAILABILITY_SUPPRESSED_CUE,
+  confirmationViolates,
+  recordVerifiedSlots
+} from "./availability-confirmation.js";
+import {
   VOICEMAIL_DETERMINISTIC_END_CALL_REPLY,
   VOICEMAIL_DETERMINISTIC_TOOL_REPLY,
   VOICEMAIL_END_CALL_HOLD_MS,
@@ -1143,6 +1148,9 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   // exactly "what the model was legitimately given", the same contract as
   // NO_INVENTED_CONTACT_LINE.
   const numberGuard: SpokenNumberGuard | null = opts.numberGuard ? createSpokenNumberGuard() : null;
+  /** Starts calendar_find_slots or a successful book actually returned. */
+  const verifiedAvailability: string[] = [];
+  let availabilityCuesSent = 0;
   if (numberGuard && opts.numberGuard) {
     for (const t of opts.numberGuard.seedTexts) numberGuard.allowText(t);
     for (const n of opts.numberGuard.seedNumbers) numberGuard.allowNumber(n);
@@ -1192,6 +1200,32 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         session.sendRealtimeInput({ text: NUMBER_SUPPRESSED_CUE });
       } catch (err) {
         console.error("gemini-bridge: number-suppressed cue failed", err);
+      }
+    }
+  };
+
+  /**
+   * The model agreed to a clock time this call has not verified against a
+   * calendar tool result. Same order as the number firewall: clear queued
+   * audio first, then suppress the rest of the turn, then correct the model.
+   */
+  const handleAvailabilityViolation = (): void => {
+    suppressTurnAudio = true;
+    try {
+      const clearSock = openMediaSocket();
+      if (clearSock) clearSock.send(telnyxClearMessage());
+    } catch (err) {
+      console.error("gemini-bridge: telnyx clear failed", err);
+    }
+    console.error("gemini-bridge: suppressed unverified time confirmation", {
+      callControlId: opts.callControlId
+    });
+    if (!modelAudioMuted && availabilityCuesSent < GUARD_MAX_CUES) {
+      availabilityCuesSent++;
+      try {
+        session.sendRealtimeInput({ text: AVAILABILITY_SUPPRESSED_CUE });
+      } catch (err) {
+        console.error("gemini-bridge: availability cue failed", err);
       }
     }
   };
@@ -2062,9 +2096,20 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
             const violations = numberGuard.noteAssistantText(frame.assistantText);
             if (violations.length > 0) handleNumberViolations(violations);
           }
-          if (frame.turnComplete) {
-            numberGuard.endAssistantTurn();
-            suppressTurnAudio = false;
+          if (frame.turnComplete) numberGuard.endAssistantTurn();
+        }
+        if (transcriptFrame.assistantText) {
+          const callerText = callerSpeech.turns().join(" ");
+          if (
+            confirmationViolates(
+              transcriptFrame.assistantText,
+              callerText,
+              verifiedAvailability,
+              opts.businessTimezone ?? null,
+              new Date()
+            )
+          ) {
+            handleAvailabilityViolation();
           }
         }
         const audioChunks = extractModelAudioParts(message);
@@ -2103,6 +2148,10 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
             }
           }
         }
+        // Clear only after this message's audio. A violating transcript and
+        // its audio often arrive together, and turnComplete is on that same
+        // message. Resetting first would speak the unchecked time.
+        if (transcriptFrame.turnComplete) suppressTurnAudio = false;
       },
       onerror: (e: ErrorEvent) => {
         console.error("gemini-bridge: Live API error", {
@@ -2941,6 +2990,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
             name,
             args
           );
+          recordVerifiedSlots(name, args, result, verifiedAvailability);
           sendToolResponse(call.id, name, result);
         })();
         continue;

@@ -57,6 +57,11 @@ import { escalateToHuman } from "../_shared/needs_human.ts";
 import { sendCustomerReplyAlert } from "../_shared/customer_reply_alert.ts";
 import { postDoNotContactReview } from "../_shared/do_not_contact.ts";
 import {
+  applyAvailabilityEvidence,
+  replyMentionsBookingPage,
+  replyNeedsAvailabilityCheck
+} from "../_shared/availability_confirmation.ts";
+import {
   NO_EM_DASH_PROMPT_LINE,
   US_SPELLING_PROMPT_LINE,
   SMS_CONVERSATION_QUALITY_LINE,
@@ -389,6 +394,104 @@ async function platformStillOwnsJob(
 // line, never blocking or delaying past the cap. Tenants without a supported
 // booking provider answer none after one cheap lookup.
 const BOOKING_CONTEXT_TIMEOUT_MS = 5_000;
+const AVAILABILITY_GUARD_TIMEOUT_MS = 8_000;
+
+function platformBaseUrl(): string {
+  return (
+    Deno.env.get("AIFLOW_PLATFORM_URL") ??
+    Deno.env.get("NEXT_PUBLIC_APP_URL") ??
+    ""
+  )
+    .trim()
+    .replace(/\/$/, "");
+}
+
+/** Fail closed: an unchecked confirmation never leaves as "that time works". */
+function unverifiedSmsReply(
+  reply: string,
+  customerText: string,
+  timezone: string | null
+): string {
+  return applyAvailabilityEvidence({
+    reply,
+    customerText,
+    evidence: { status: "unverified", detail: "guard_unreachable" },
+    businessTimezone: timezone,
+    now: new Date()
+  }).reply;
+}
+
+/**
+ * Recheck a reply that agrees to a specific time. Cached resends do not
+ * call this: the text was guarded before it was cached. A platform miss
+ * rewrites the reply rather than sending the confirmation.
+ */
+async function guardSmsReply(args: {
+  businessId: string;
+  reply: string;
+  customerText: string;
+  timezone: string | null;
+}): Promise<string> {
+  if (!replyNeedsAvailabilityCheck(args.reply, args.customerText)) return args.reply;
+  const base = platformBaseUrl();
+  const secret = Deno.env.get("INTERNAL_CRON_SECRET") ?? "";
+  if (!base || !secret) return unverifiedSmsReply(args.reply, args.customerText, args.timezone);
+  try {
+    const res = await fetch(`${base}/api/internal/availability-confirmation`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${secret}`
+      },
+      body: JSON.stringify({
+        businessId: args.businessId,
+        reply: args.reply,
+        customerText: args.customerText,
+        timezone: args.timezone
+      }),
+      signal: AbortSignal.timeout(AVAILABILITY_GUARD_TIMEOUT_MS)
+    });
+    if (!res.ok) {
+      console.error("availability confirmation answered", res.status);
+      await res.body?.cancel();
+      return unverifiedSmsReply(args.reply, args.customerText, args.timezone);
+    }
+    const payload = (await res.json().catch(() => null)) as {
+      data?: { reply?: string };
+    } | null;
+    const next = payload?.data?.reply;
+    if (typeof next !== "string") return unverifiedSmsReply(args.reply, args.customerText, args.timezone);
+    return next;
+  } catch (e) {
+    console.error("availability confirmation unreachable", e);
+    return unverifiedSmsReply(args.reply, args.customerText, args.timezone);
+  }
+}
+
+function texterLines(transcript: string | null): string {
+  if (!transcript) return "";
+  return transcript
+    .split("\n")
+    .filter((line) => line.startsWith("Texter:"))
+    .join("\n");
+}
+
+async function customerTextForAvailability(
+  supabase: SupabaseClient,
+  businessId: string,
+  fromE164: string,
+  jobId: string,
+  reply: string,
+  userText: string
+): Promise<string> {
+  if (!replyNeedsAvailabilityCheck(reply, userText) && !replyMentionsBookingPage(reply)) {
+    return userText;
+  }
+  const prior = texterLines(
+    await loadRecentSmsTranscript(supabase, businessId, fromE164, jobId).catch(() => null)
+  );
+  return prior ? `${prior}\n${userText}` : userText;
+}
 
 /** One texter's booking-status preamble line from the platform, or null. */
 async function fetchContactBookingLine(
@@ -2139,7 +2242,19 @@ serve(async (req: Request) => {
             continue;
           }
           if (operator.kind === "reply") {
-            const operatorReply = operator.reply;
+            const operatorReply = await guardSmsReply({
+              businessId: job.business_id,
+              reply: operator.reply,
+              customerText: await customerTextForAvailability(
+                supabase,
+                job.business_id,
+                fromE164,
+                job.id,
+                operator.reply,
+                userText
+              ),
+              timezone: businessTimezone
+            });
             // Cache BEFORE the send path can run (same contract as the Rowboat
           // branch below): a Telnyx-send retry must re-deliver the CACHED
           // reply, never re-invoke the operator turn, that turn may have
@@ -2351,6 +2466,23 @@ serve(async (req: Request) => {
           // rather than caching/sending an empty SMS.
           throw new Error("rowboat_empty_assistant_after_reasoning_strip");
         }
+        // Before short links, so a confirmation is judged on the model's
+        // own URL and a rewrite's booking page still gets shortened.
+        // Prior texter lines cover a follow-up ("that link won't book")
+        // that no longer repeats the clock from the earlier ask.
+        reply = await guardSmsReply({
+          businessId: job.business_id,
+          reply,
+          customerText: await customerTextForAvailability(
+            supabase,
+            job.business_id,
+            fromE164,
+            job.id,
+            reply,
+            userText
+          ),
+          timezone: businessTimezone
+        });
         // Tracked short links, AI-reply surface: rewrite long URLs in the
         // customer-facing reply to /s/<code> redirects BEFORE the reply is
         // cached, the cache is what a Telnyx retry re-delivers, so the

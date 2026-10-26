@@ -67,9 +67,11 @@ import { logger } from "@/lib/logger";
 import edgeEn from "../../../messages/edge-en.json";
 import edgeEs from "../../../messages/edge-es.json";
 import {
+  AVAILABILITY_CONFIRMATION_PROMPT_LINE,
   NO_EM_DASH_PROMPT_LINE,
   US_SPELLING_PROMPT_LINE
 } from "../../../supabase/functions/_shared/sms_prompt_lines";
+import { guardOutgoingTimeConfirmation } from "@/lib/calendar-tools/availability-guard";
 
 /** Same honest copy as the webchat engine's over-cap refusal. */
 export const MESSENGER_ENGINE_OVER_CAP_REFUSAL = edgeEn.MESSENGER_OVER_CAP;
@@ -221,6 +223,7 @@ export function buildMessengerPreamble(
     // captured your number, someone will text you shortly" with NO
     // capture_lead call behind it, which silently loses the lead.
     "Recording a visitor's contact details for the team happens ONLY through the capture_lead tool, never tell them their details were noted, captured, or passed along unless that tool call succeeded in this conversation.",
+    AVAILABILITY_CONFIRMATION_PROMPT_LINE,
     `sessionRef (pass verbatim to capture_lead): ${conversation.id}`,
     `Current datetime: ${now.toISOString()}`
   ];
@@ -617,7 +620,16 @@ export async function runMessengerGeminiTurn(
       }
 
       if (step.text && step.text.trim().length > 0) {
-        return { reply: step.text.trim(), refusedOverCap: false, toolRounds };
+        const customerText = args.history
+          .filter((row) => row.role === "user")
+          .map((row) => row.content)
+          .join("\n");
+        const guarded = await guardOutgoingTimeConfirmation({
+          businessId: args.businessId,
+          reply: step.text.trim(),
+          customerText
+        });
+        return { reply: guarded.reply, refusedOverCap: false, toolRounds };
       }
       // No text and no executable calls: an empty/thinking-only step.
       throw new Error("messenger_engine_no_reply");

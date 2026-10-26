@@ -424,9 +424,9 @@ describe("findAcuitySlots", () => {
   });
 
   it("never exceeds the documented worst-case request count", async () => {
-    // 1 catalog read + at most 2 month prefilters + at most 7 day reads. This
-    // ceiling is the guarantee that keeps one tool call from eating the
-    // fleet-wide per-IP budget.
+    // 1 catalog read + at most 2 month prefilters + one read per probed day
+    // (14). This ceiling is the guarantee that keeps one tool call from
+    // eating the fleet-wide per-IP budget.
     const days = Array.from({ length: 40 }, (_, i) => {
       const d = new Date(Date.UTC(2026, 7, 4 + i));
       return d.toISOString().slice(0, 10);

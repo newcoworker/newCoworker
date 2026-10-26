@@ -678,9 +678,12 @@ describe("POST /api/dashboard/chat, email tool preamble (Settings → Coworker t
     const { inputMessages } = vi.mocked(insertChatJob).mock.calls[0][0];
     expect(inputMessages[0].content).toContain("OWNER MODE");
     expect(inputMessages[1].role).toBe("system");
-    expect(inputMessages[1].content).toContain("EMAIL TOOL");
+    expect(inputMessages[1].content).toContain("Business hours are not enough");
     const dateAt = inputMessages.findIndex((m) => m.content.includes("Current date/time"));
     const emailAt = inputMessages.findIndex((m) => m.content.includes("EMAIL TOOL"));
+    const availabilityAt = inputMessages.findIndex((m) => m.content.includes("Business hours are not enough"));
+    expect(availabilityAt).toBeGreaterThan(0);
+    expect(emailAt).toBeGreaterThan(availabilityAt);
     const userAt = inputMessages.findIndex((m) => m.role === "user");
     expect(dateAt).toBeGreaterThan(emailAt);
     expect(dateAt).toBeLessThan(userAt);

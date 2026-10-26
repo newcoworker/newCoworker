@@ -147,6 +147,20 @@ describe("AI-reply short links (real worker, fake Rowboat + fake Telnyx)", () =>
 
   it("a reply with no shortenable URLs sends unchanged and mints no link rows", async () => {
     const biz = await seedSendableBusiness("IT no-links reply");
+    // Not a time confirmation. Agreeing to "1:00 PM" is rewritten unless a
+    // calendar check succeeds, which this harness does not provide.
+    rowboat.scriptReply("Sounds good, I'll send that over.");
+    await enqueueSmsJob(db, biz, LEAD, "What time zone is that?");
+    const sendsBefore = app.telnyxSends.length;
+    await tickSmsWorker();
+
+    expect(app.telnyxSends.length).toBe(sendsBefore + 1);
+    expect(app.telnyxSends[sendsBefore].body.text).toBe("Sounds good, I'll send that over.");
+    expect(await smsLinkRows(biz)).toHaveLength(0);
+  });
+
+  it("does not send a time confirmation when the calendar check is unavailable", async () => {
+    const biz = await seedSendableBusiness("IT unchecked time");
     rowboat.scriptReply("Sounds good, see you at 1:00 PM Eastern!");
     await enqueueSmsJob(db, biz, LEAD, "What time zone is that?");
     const sendsBefore = app.telnyxSends.length;
@@ -154,8 +168,9 @@ describe("AI-reply short links (real worker, fake Rowboat + fake Telnyx)", () =>
 
     expect(app.telnyxSends.length).toBe(sendsBefore + 1);
     expect(app.telnyxSends[sendsBefore].body.text).toBe(
-      "Sounds good, see you at 1:00 PM Eastern!"
+      "I can't confirm that time until I can see an open slot on the calendar. I'll have someone from the team check and follow up."
     );
+    expect(app.telnyxSends[sendsBefore].body.text).not.toContain("1:00 PM");
     expect(await smsLinkRows(biz)).toHaveLength(0);
   });
 });
