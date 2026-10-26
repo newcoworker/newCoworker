@@ -2112,7 +2112,6 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
             handleAvailabilityViolation();
           }
         }
-        if (transcriptFrame.turnComplete) suppressTurnAudio = false;
         const audioChunks = extractModelAudioParts(message);
         // Withheld audio is COUNTED, never silently vanished: mutedChunks in
         // the teardown diag is how a "the AI went quiet" report is told apart
@@ -2149,6 +2148,10 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
             }
           }
         }
+        // Clear only after this message's audio. A violating transcript and
+        // its audio often arrive together, and turnComplete is on that same
+        // message. Resetting first would speak the unchecked time.
+        if (transcriptFrame.turnComplete) suppressTurnAudio = false;
       },
       onerror: (e: ErrorEvent) => {
         console.error("gemini-bridge: Live API error", {

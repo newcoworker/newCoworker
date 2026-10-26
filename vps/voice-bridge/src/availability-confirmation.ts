@@ -278,7 +278,6 @@ function hasClock(text: string): boolean {
 function sentenceAffirms(sentence: string, namedClock: boolean): boolean {
   const trimmed = sentence.trim();
   if (trimmed.endsWith("?")) return false;
-  if (DENIAL_RE.test(trimmed)) return false;
   if (/\bif\b/i.test(trimmed) && /\bworks\b/i.test(trimmed)) return false;
   if (/\b(?:that|this) time works\b/i.test(trimmed)) return true;
   if (/\bthat works\b/i.test(trimmed) && namedClock) return true;
@@ -305,6 +304,7 @@ function sentenceAffirms(sentence: string, namedClock: boolean): boolean {
   ) {
     return true;
   }
+  if (DENIAL_RE.test(trimmed)) return false;
   return false;
 }
 
@@ -345,6 +345,12 @@ function formatList(slots: SlotInstant[], timeZone: string): string {
   if (labels.length === 1) return labels[0];
   if (labels.length === 2) return `${labels[0]} and ${labels[1]}`;
   return `${labels.slice(0, -1).join(", ")}, and ${labels[labels.length - 1]}`;
+}
+
+/** True when the reply includes a booking page, including a short link. */
+export function replyMentionsBookingPage(reply: string): boolean {
+  BOOKING_URL_RE.lastIndex = 0;
+  return BOOKING_URL_RE.test(reply);
 }
 
 function httpsUrl(url?: string): string | undefined {

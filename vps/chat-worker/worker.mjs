@@ -93,7 +93,11 @@ import {
   fitBulletsToPayload
 } from "./memory-capture.mjs";
 import { extractEmailSendRequests, fulfillEmailSends } from "./email-tool.mjs";
-import { mightConfirmTime, UNVERIFIED_TIME_REPLY } from "./availability-guard.mjs";
+import {
+  customerContextFromMessages,
+  mightConfirmTime,
+  UNVERIFIED_TIME_REPLY
+} from "./availability-guard.mjs";
 import { maybeBuildGraphDb } from "./graph-db-build.mjs";
 import {
   QUEUE_RPC_RETRY_MS,
@@ -1122,7 +1126,7 @@ async function processJob(job) {
     });
     const finalContent = await guardWorkerReply(
       emailOutcome.content,
-      extractLatestOwnerMessage(job.input_messages)
+      customerContextFromMessages(job.input_messages)
     );
 
     // Insert the assistant reply FIRST. Owner-rule persistence happens only
@@ -1525,7 +1529,7 @@ async function processWebchatJob(job) {
     }
     const finalContent = await guardWorkerReply(
       cleanedContent.trim() || WEBCHAT_EMPTY_AFTER_STRIP_REPLY,
-      extractLatestOwnerMessage(turnMessages)
+      customerContextFromMessages(turnMessages)
     );
 
     const msgId = await finishWebchatJob(job, finalContent, conversationId, nextState);

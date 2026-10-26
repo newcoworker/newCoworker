@@ -5,12 +5,20 @@ import {
   confirmationViolates,
   parseRequestedInstants,
   recordVerifiedSlots,
+  replyMentionsBookingPage,
   replyNeedsAvailabilityCheck,
   UNVERIFIED_TIME_REPLY,
   zonedWallToUtc
 } from "../supabase/functions/_shared/availability_confirmation";
-import { mightConfirmTime, UNVERIFIED_TIME_REPLY as workerReply } from "../vps/chat-worker/availability-guard.mjs";
-import { guardOutgoingTimeConfirmation } from "@/lib/calendar-tools/availability-guard";
+import {
+  customerContextFromMessages,
+  mightConfirmTime,
+  UNVERIFIED_TIME_REPLY as workerReply
+} from "../vps/chat-worker/availability-guard.mjs";
+import {
+  customerTextWithHistory,
+  guardOutgoingTimeConfirmation
+} from "@/lib/calendar-tools/availability-guard";
 import { systemInstructionForBusiness } from "../vps/voice-bridge/src/system-instruction";
 import { runAvailabilityProviderMatrix } from "./availability-confirmation-scenarios";
 
@@ -129,6 +137,58 @@ describe("availability confirmation guard", () => {
     expect(replyNeedsAvailabilityCheck("Confirmed for the call.", ASK)).toBe(true);
     expect(replyNeedsAvailabilityCheck("That time is open.", "hello")).toBe(true);
     expect(replyNeedsAvailabilityCheck("5pm PST is available.", "yes")).toBe(true);
+    expect(
+      replyNeedsAvailabilityCheck("5pm PST works for James, and I'll confirm the address.", "yes")
+    ).toBe(true);
+  });
+
+  it("treats a booking page as a mention even when the sentence is not a confirmation", () => {
+    expect(replyMentionsBookingPage("Grab https://calendly.com/james/my-free-scale-plan")).toBe(true);
+    expect(replyMentionsBookingPage("Try https://newcoworker.com/s/x6eondnj")).toBe(true); // pragma: allowlist secret
+    expect(replyMentionsBookingPage("Here's the Zoom link: https://zoom.us/j/123")).toBe(false);
+    expect(replyMentionsBookingPage("I'll have someone check.")).toBe(false);
+  });
+
+  it("keeps the earlier clock when a follow-up drops it", () => {
+    expect(
+      customerTextWithHistory({
+        current: "That link will not book.",
+        historyText:
+          "Recent conversation:\n\n[Visitor]: Perhaps 5pm PST?\n\n[Assistant]: checking\n[Owner]: \nnot a speaker"
+      })
+    ).toBe("Perhaps 5pm PST?\nThat link will not book.");
+    expect(
+      customerTextWithHistory({
+        current: "  ",
+        historyText: "Texter: Can you do 5pm EST?"
+      })
+    ).toBe("Can you do 5pm EST?");
+    expect(customerTextWithHistory({ current: "hello" })).toBe("hello");
+  });
+
+  it("does not let the box predicate rewrite a question", () => {
+    expect(mightConfirmTime("What time works for you?", ASK)).toBe(false);
+    expect(mightConfirmTime("Can you use https://calendly.com/james/x?", ASK)).toBe(false);
+    expect(mightConfirmTime("What time works for you? 5pm PST works for James.", ASK)).toBe(true);
+    expect(mightConfirmTime("5pm PST works for James, and I'll confirm the address.", "yes")).toBe(true);
+    expect(mightConfirmTime("", ASK)).toBe(false);
+  });
+
+  it("reads visitor and owner lines out of the chat-worker message list", () => {
+    expect(customerContextFromMessages(null)).toBe("");
+    expect(customerContextFromMessages(undefined)).toBe("");
+    expect(customerContextFromMessages({} as never)).toBe("");
+    expect(
+      customerContextFromMessages([
+        null,
+        { role: "system", content: 12 },
+        { role: "assistant", content: "[Assistant]: 5pm PST works" },
+        { role: "system", content: "notes\n[Visitor]: Perhaps 5pm PST?\n[Owner]: \n[Coworker]: ok" },
+        { role: "user", content: "[Webchat] That link will not book." },
+        { role: "user", content: "[Dashboard]   " },
+        { role: "user", content: "" }
+      ] as never)
+    ).toBe("Perhaps 5pm PST?\nThat link will not book.");
   });
 
   it("rewrites the KYP replies when 5pm Pacific is not an open slot", () => {
@@ -377,6 +437,46 @@ describe("guardOutgoingTimeConfirmation", () => {
     );
     expect(result.rewritten).toBe(false);
     expect(findSlots).not.toHaveBeenCalled();
+  });
+
+  it("checks a follow-up booking link against the earlier requested time", async () => {
+    const findSlots = vi.fn(async (_businessId: string, args: { timezone?: string }) => ({
+      ok: false,
+      detail: "lookup_failed",
+      timezone: args.timezone
+    }));
+    const linked = "Try this direct link instead: https://calendly.com/james/my-free-scale-plan";
+    const checked = await guardOutgoingTimeConfirmation(
+      {
+        businessId: biz,
+        reply: linked,
+        customerText: customerTextWithHistory({
+          current: "That link will not book.",
+          historyText: "[Visitor]: Perhaps 5pm PST?"
+        }),
+        now: NOW,
+        timezone: "America/New_York"
+      },
+      { findSlots }
+    );
+    expect(findSlots).toHaveBeenCalledTimes(1);
+    expect(findSlots.mock.calls[0]?.[1]).toMatchObject({ timezone: "America/Los_Angeles" });
+    expect(checked.rewritten).toBe(true);
+    expect(checked.reply).toContain("can't confirm that time");
+
+    const bare = await guardOutgoingTimeConfirmation(
+      {
+        businessId: biz,
+        reply: linked,
+        customerText: "That link will not book.",
+        now: NOW,
+        timezone: "America/New_York"
+      },
+      { findSlots }
+    );
+    expect(findSlots).toHaveBeenCalledTimes(1);
+    expect(bare.rewritten).toBe(false);
+    expect(bare.reply).toBe(linked);
   });
 
   it("does not look up an ambiguous time", async () => {

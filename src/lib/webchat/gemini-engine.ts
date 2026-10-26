@@ -40,7 +40,10 @@ import {
   NO_EM_DASH_PROMPT_LINE,
   US_SPELLING_PROMPT_LINE
 } from "../../../supabase/functions/_shared/sms_prompt_lines";
-import { guardOutgoingTimeConfirmation } from "@/lib/calendar-tools/availability-guard";
+import {
+  customerTextWithHistory,
+  guardOutgoingTimeConfirmation
+} from "@/lib/calendar-tools/availability-guard";
 import {
   getBusinessCustomerLanguages,
   type BusinessCustomerLanguages
@@ -348,7 +351,10 @@ export async function runWebchatGeminiTurn(
         const guarded = await guardOutgoingTimeConfirmation({
           businessId: args.businessId,
           reply: step.text.trim(),
-          customerText: userTurn
+          customerText: customerTextWithHistory({
+            current: userTurn,
+            historyText: systemBlocks.join("\n")
+          })
         });
         return {
           reply: guarded.reply,

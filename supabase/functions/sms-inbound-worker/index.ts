@@ -58,6 +58,7 @@ import { sendCustomerReplyAlert } from "../_shared/customer_reply_alert.ts";
 import { postDoNotContactReview } from "../_shared/do_not_contact.ts";
 import {
   applyAvailabilityEvidence,
+  replyMentionsBookingPage,
   replyNeedsAvailabilityCheck
 } from "../_shared/availability_confirmation.ts";
 import {
@@ -473,6 +474,23 @@ function texterLines(transcript: string | null): string {
     .split("\n")
     .filter((line) => line.startsWith("Texter:"))
     .join("\n");
+}
+
+async function customerTextForAvailability(
+  supabase: SupabaseClient,
+  businessId: string,
+  fromE164: string,
+  jobId: string,
+  reply: string,
+  userText: string
+): Promise<string> {
+  if (!replyNeedsAvailabilityCheck(reply, userText) && !replyMentionsBookingPage(reply)) {
+    return userText;
+  }
+  const prior = texterLines(
+    await loadRecentSmsTranscript(supabase, businessId, fromE164, jobId).catch(() => null)
+  );
+  return prior ? `${prior}\n${userText}` : userText;
 }
 
 /** One texter's booking-status preamble line from the platform, or null. */
@@ -2227,7 +2245,14 @@ serve(async (req: Request) => {
             const operatorReply = await guardSmsReply({
               businessId: job.business_id,
               reply: operator.reply,
-              customerText: userText,
+              customerText: await customerTextForAvailability(
+                supabase,
+                job.business_id,
+                fromE164,
+                job.id,
+                operator.reply,
+                userText
+              ),
               timezone: businessTimezone
             });
             // Cache BEFORE the send path can run (same contract as the Rowboat
@@ -2445,24 +2470,17 @@ serve(async (req: Request) => {
         // own URL and a rewrite's booking page still gets shortened.
         // Prior texter lines cover a follow-up ("that link won't book")
         // that no longer repeats the clock from the earlier ask.
-        let availabilityContext = userText;
-        if (
-          replyNeedsAvailabilityCheck(reply, userText) ||
-          /https?:\/\/\S*(?:calendly\.com|cal\.com|setmore\.com|acuityscheduling\.com|vagaro\.com|newcoworker\.com\/s\/|\/book\/)/i.test( // pragma: allowlist secret
-            reply
-          )
-        ) {
-          const prior = texterLines(
-            await loadRecentSmsTranscript(supabase, job.business_id, fromE164, job.id).catch(
-              () => null
-            )
-          );
-          if (prior) availabilityContext = `${prior}\n${userText}`;
-        }
         reply = await guardSmsReply({
           businessId: job.business_id,
           reply,
-          customerText: availabilityContext,
+          customerText: await customerTextForAvailability(
+            supabase,
+            job.business_id,
+            fromE164,
+            job.id,
+            reply,
+            userText
+          ),
           timezone: businessTimezone
         });
         // Tracked short links, AI-reply surface: rewrite long URLs in the

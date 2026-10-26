@@ -69,7 +69,10 @@ import {
   toolStepsForAsk,
   UNKNOWN_ASK
 } from "@/lib/dashboard-chat/ask-classifier";
-import { guardOutgoingTimeConfirmation } from "@/lib/calendar-tools/availability-guard";
+import {
+  customerTextWithHistory,
+  guardOutgoingTimeConfirmation
+} from "@/lib/calendar-tools/availability-guard";
 import {
   groundUncommittedClaims,
   phoneCandidates,
@@ -1126,7 +1129,10 @@ export async function runInlineChatTurn(
     await guardOutgoingTimeConfirmation({
       businessId: args.businessId,
       reply: fallback,
-      customerText: args.userMessage
+      customerText: customerTextWithHistory({
+        current: args.userMessage,
+        historyText: args.systemInstruction
+      })
     })
   ).reply;
   return { ok: true, content: fallback, drafts };

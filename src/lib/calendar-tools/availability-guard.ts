@@ -37,6 +37,28 @@ type AvailabilityGuardDeps = {
 
 type AvailabilityGuardResult = { reply: string; rewritten: boolean; reason: string };
 
+const SPEAKER_LINE_RE = /^(?:\[(?:Visitor|Owner)\]:|Texter:)\s*(.*)$/;
+
+/**
+ * Current turn plus earlier visitor or owner lines from a replayed
+ * transcript. A follow-up ("that link will not book") often drops the clock.
+ */
+export function customerTextWithHistory(args: { current: string; historyText?: string | null }): string {
+  const prior: string[] = [];
+  const history = args.historyText ?? "";
+  for (const raw of history.split("\n")) {
+    const match = raw.match(SPEAKER_LINE_RE);
+    if (!match) continue;
+    const line = match[1].trim();
+    if (line.length === 0) continue;
+    prior.push(line);
+  }
+  const current = args.current.trim();
+  if (current.length === 0) return prior.join("\n");
+  prior.push(current);
+  return prior.join("\n");
+}
+
 function providerOf(data: unknown): string {
   if (data && typeof data === "object" && typeof (data as { provider?: unknown }).provider === "string") {
     const provider = (data as { provider: string }).provider.trim();

@@ -17,4 +17,6 @@ The send-time guard (`guardOutgoingTimeConfirmation`, pure logic in `supabase/fu
 
 The voice bridge keeps a byte-identical copy at `vps/voice-bridge/src/availability-confirmation.ts` and a superset predicate at `vps/chat-worker/availability-guard.mjs`. Zoom is a meeting add-on on a calendar booking, not an availability source.
 
+A follow-up that drops the clock still counts. SMS loads earlier `Texter:` lines when the reply agrees to a time or names a booking page. Webchat, email, and owner inline chat pass `[Visitor]:` / `[Owner]:` lines from the transcript. The box worker does the same before it calls the internal route. A question is not a confirmation. A sentence that agrees to a time is still checked when it also says it will confirm. On a voice turn, audio that arrives with the violating transcript is dropped before the suppress flag clears.
+
 Do not text or email Tiffany or James about this. No KYP oneshot.
