@@ -39,17 +39,21 @@ describe("homepage section order", () => {
     expect(hero).toContain("home.callAiNow");
   });
 
-  it("sends the call and test buttons to Get Started instead of dialing", () => {
+  it("dials the demo line from the call buttons and then opens Get Started", () => {
     const hero = readFileSync(join(import.meta.dirname, "../src/components/marketing/HomeHero.tsx"), "utf8");
     const banner = readFileSync(join(import.meta.dirname, "../src/components/marketing/sections.tsx"), "utf8");
-    expect(PAGE).not.toContain("tel:+16023131823");
-    expect(PAGE).toContain('href="/onboard"');
-    expect(PAGE).toContain('metaEvent="Contact"');
-    expect(PAGE).toContain('secondaryHref="/onboard"');
-    expect(PAGE).toContain('secondaryMetaEvent="Contact"');
-    expect(hero).toContain('href="/onboard"');
-    expect(hero).toContain('metaEvent="Contact"');
-    expect(hero).not.toContain("tel:");
+    const call = readFileSync(join(import.meta.dirname, "../src/components/marketing/TrackedCtaLink.tsx"), "utf8");
+    expect(call).toContain('href={MARKETING_DEMO_CALL_TEL}');
+    expect(call).toContain("asAnchor");
+    expect(call).toContain("continueToOnboard");
+    expect(PAGE).toContain('source="try_it"');
+    expect(PAGE).toContain("secondaryDial");
+    expect(PAGE).not.toContain('secondaryHref=');
+    expect(hero).toContain("<DemoCallLink");
+    expect(hero).toContain('source="hero"');
+    expect(hero).not.toContain('href="/onboard"');
+    expect(banner).toContain("<DemoCallLink");
+    expect(banner).toContain('source="banner"');
     expect(banner).toContain('secondaryHref.startsWith("/")');
     expect(banner).toContain("metaEvent={secondaryMetaEvent}");
   });

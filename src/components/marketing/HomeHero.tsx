@@ -1,7 +1,7 @@
 import Image from "next/image";
 import { CalendarCheck, Check, Mail, Phone, Users, type LucideIcon } from "lucide-react";
 import type { ComponentType, ReactNode, SVGProps } from "react";
-import { TrackedCtaLink } from "./TrackedCtaLink";
+import { DemoCallLink, TrackedCtaLink } from "./TrackedCtaLink";
 
 type ChipIcon = LucideIcon | ComponentType<SVGProps<SVGSVGElement>>;
 
@@ -88,17 +88,10 @@ export function HomeHero({
             >
               {seeItLabel}
             </TrackedCtaLink>
-            <TrackedCtaLink
-              href="/onboard"
-              variant="outline"
-              event="demo_call_click"
-              eventProps={{ source: "hero" }}
-              metaEvent="Contact"
-              className="w-full text-center sm:w-auto"
-            >
+            <DemoCallLink source="hero" variant="outline" className="w-full text-center sm:w-auto">
               <Phone className="mr-2 inline h-4 w-4 align-text-bottom" aria-hidden />
               {callLabel}
-            </TrackedCtaLink>
+            </DemoCallLink>
           </div>
           <ul className="mt-6 flex flex-col gap-2 text-sm text-parchment/75 sm:flex-row sm:flex-wrap sm:gap-x-5 sm:gap-y-2">
             {trust.map((item) => (

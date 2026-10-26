@@ -23,7 +23,7 @@ import {
 import { getLocale, getTranslations } from "next-intl/server";
 import { MarketingNav } from "@/components/marketing/MarketingNav";
 import { MarketingFooter } from "@/components/marketing/MarketingFooter";
-import { TrackedCtaLink } from "@/components/marketing/TrackedCtaLink";
+import { DemoCallLink, TrackedCtaLink } from "@/components/marketing/TrackedCtaLink";
 import { JsonLd } from "@/components/marketing/JsonLd";
 import { HomeHero } from "@/components/marketing/HomeHero";
 import { DemoPlayer } from "@/components/marketing/DemoPlayer";
@@ -196,16 +196,10 @@ export default async function HomePage() {
           </p>
           <h2 className="text-2xl font-bold text-balance text-parchment sm:text-3xl">{t("home.callDemoTitle")}</h2>
           <p className="mx-auto mt-4 max-w-xl text-parchment/70">{t("home.callDemoBody")}</p>
-          <TrackedCtaLink
-            href="/onboard"
-            event="demo_call_click"
-            eventProps={{ source: "try_it" }}
-            metaEvent="Contact"
-            className="mt-7 w-full text-center sm:w-auto"
-          >
+          <DemoCallLink source="try_it" className="mt-7 w-full text-center sm:w-auto">
             <Phone className="mr-2 inline h-4 w-4 align-text-bottom" aria-hidden />
             {t("home.callAiNow")}
-          </TrackedCtaLink>
+          </DemoCallLink>
         </div>
       </section>
 
@@ -437,8 +431,7 @@ export default async function HomePage() {
         ctaLabel={t("home.ctaLabel")}
         ctaHref="/onboard"
         secondaryLabel={t("home.callAiNow")}
-        secondaryHref="/onboard"
-        secondaryMetaEvent="Contact"
+        secondaryDial
       />
 
       <MarketingFooter tone="light" />
