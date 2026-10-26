@@ -163,7 +163,7 @@ when it names the message the owner receives ("every text", "in the text",
 "text me"). "text buyers" and "text the lead" do not. Recurring wording
 also counts when include, show, or add sits next to a field: always, every
 time, next time, from now on, each time, whenever, moving forward, and from
-here on. "Show them the price list", "list the property", "show a buyer the price", and "add the property's address to my CRM" do not. A comma or a possessive between field words still counts as filing. A later CRM sentence does not cancel an earlier include. "Next time let me know" and "tell me this every time" count when they
+here on. "Show them the price list", "list the property", "show a buyer the price", and "add the property's address to my CRM" do not. A comma, a straight apostrophe, or a curly apostrophe between field words still counts as filing. A later CRM sentence does not cancel an earlier include. "Next time let me know" and "tell me this every time" count when they
 name a field. "text the lead type" (and lead source, phone, email,
 address, or price) still does,
 because those name a field. Lead type and address print

@@ -97,6 +97,8 @@ describe("parseStandingAlertInstruction", () => {
     expect(parseStandingAlertInstruction("Always add the property price to my CRM")).toBeNull();
     expect(parseStandingAlertInstruction("Always add buyer or seller to my CRM")).toBeNull();
     expect(parseStandingAlertInstruction("Always add the property's address to my CRM")).toBeNull();
+    expect(parseStandingAlertInstruction("Always add the property\u2019s address to my CRM")).toBeNull();
+    expect(parseStandingAlertInstruction("Always include the property\u2019s address.")?.fields).toEqual(["address"]);
     expect(parseStandingAlertInstruction("Always add the property, the address, and the price to my CRM")).toBeNull();
     expect(parseStandingAlertInstruction("Always include the price, the address, and the phone.")?.fields).toEqual([
       "address",
