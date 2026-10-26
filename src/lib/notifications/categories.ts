@@ -16,6 +16,7 @@ export type NotificationCategory = "leads" | "team" | "system" | "general";
 export function resolveNotificationCategory(kind: string): NotificationCategory {
   switch (kind) {
     case "voice_capture":
+    case "silent_inbound_call":
     case "link_click":
       return "leads";
     case "voice_team_notify":

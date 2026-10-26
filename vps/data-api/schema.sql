@@ -85,6 +85,7 @@ alter table contacts add column if not exists do_not_contact_reason text;
 alter table contacts add column if not exists do_not_contact_quote text;
 alter table contacts add column if not exists do_not_contact_source text;
 alter table contacts add column if not exists do_not_contact_source_id text;
+alter table contacts add column if not exists never_auto_follow_up boolean not null default false;
 alter table contacts add column if not exists phone_unreachable_at timestamp with time zone;
 alter table contacts add column if not exists phone_unreachable_reason text;
 

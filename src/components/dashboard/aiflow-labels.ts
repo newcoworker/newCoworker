@@ -182,6 +182,10 @@ export function friendlyTriggerLabel(def: AiFlowDefinition): string {
       return conditions === 0
         ? "When a new contact is added"
         : `When a new contact is added matching your ${ruleCount(conditions)}`;
+    case "inbound_call_completed":
+      return conditions === 0
+        ? "When an inbound call ends"
+        : `When an inbound call ends matching your ${ruleCount(conditions)}`;
     default:
       // Steps and extra triggers are both dropped from the input rather than
       // trimmed off the output: summarizeDefinition appends its own "(or N

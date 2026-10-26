@@ -238,6 +238,19 @@ export type BirthdayTrigger = {
   conditions: TriggerCondition[];
 };
 
+/**
+ * Inbound call ended. The voice bridge posts after it saves a completed
+ * inbound transcript, and the app enqueues one run per matching flow.
+ * Distinct from `voice`, which drives the live call and writes no run row.
+ * Omitted `reenrollAfterDays` means 60. `options.allowReentry: false`
+ * means never again, and the day window is ignored.
+ */
+export type InboundCallCompletedTrigger = {
+  channel: "inbound_call_completed";
+  conditions: TriggerCondition[];
+  reenrollAfterDays?: number;
+};
+
 export type FlowTrigger =
   | SmsTrigger
   | ManualTrigger
@@ -250,6 +263,7 @@ export type FlowTrigger =
   | TagChangedTrigger
   | OwnerAssignedTrigger
   | BirthdayTrigger
+  | InboundCallCompletedTrigger
   | VoiceTrigger;
 
 export type ExtractField = {

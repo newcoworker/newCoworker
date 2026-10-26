@@ -8,6 +8,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { WebSocketServer, type RawData, type WebSocket } from "ws";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { loadEnv } from "./load-env.js";
+import { notifyInboundCallCompleted } from "./inbound-call-completed-notify.js";
 import {
   createGeminiTelnyxBridge,
   type TransferCapability,
@@ -480,6 +481,36 @@ function createSupabaseTranscriptAdapter(
         .eq("id", input.transcriptId);
       if (error) {
         console.error("voice-transcript: finalize failed", error.message);
+      } else if (input.status === "completed") {
+        // Call-end follow-up. Runs for staff calls too: the app decides who
+        // is excluded. A failure here must not skip the memory write below.
+        try {
+          const { data: saved } = await supabase
+            .from("voice_call_transcripts")
+            .select("business_id")
+            .eq("id", input.transcriptId)
+            .maybeSingle();
+          const businessId = (saved as { business_id?: string } | null)?.business_id;
+          if (businessId) {
+            // Not awaited. geminiTeardown (this function) is the first step
+            // of ws close, and spend metering plus reservation release run
+            // after it. The enroll POST can stall. The helper aborts each
+            // attempt and never rejects, so detach it the same way as
+            // telemetry_record.
+            void notifyInboundCallCompleted({
+              appBaseUrl: process.env.APP_BASE_URL ?? "",
+              gatewayToken: process.env.ROWBOAT_GATEWAY_TOKEN ?? "",
+              businessId,
+              transcriptId: input.transcriptId,
+              status: input.status
+            });
+          }
+        } catch (err) {
+          console.error(
+            "voice-transcript: inbound-call notify",
+            err instanceof Error ? err.message : String(err)
+          );
+        }
       }
 
       // Phase 3b memory write-through: bump the (business, caller_e164)
