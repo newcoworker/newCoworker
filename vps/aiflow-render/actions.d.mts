@@ -153,6 +153,25 @@ export function referralDetailUrl(referralId: unknown): string;
 export function referralIdFromRequest(raw: unknown): string;
 export function isClickTimeout(error: unknown): boolean;
 export function staleNextBuildManifest(diag: unknown): boolean;
+/** Contact Details browse: referrals row plus click_text "Contact Details". */
+export function isHomeLightContactBrowse(
+  actions: readonly { kind?: string; target?: string; value?: string }[] | null | undefined
+): boolean;
+/** "was already claimed by <name> on your team". Not the claim-confirmation sentence. */
+export function teamAlreadyClaimedOnPage(text: unknown): boolean;
+/** Phone, email, and a street in page text. A city and ZIP alone is false. */
+export function pageShowsSellerContact(text: unknown): boolean;
+export function isVCardResource(href: unknown, type: unknown, download: unknown): boolean;
+/** Decode a data:text/vcard href. Anything else is "". */
+export function vcardFromDataHref(href: unknown): string;
+export function parseVCard(
+  raw: unknown
+): { name: string; phone: string; email: string; address: string } | null;
+export function contactCardBlock(
+  card: { phone?: string; email?: string; address?: string } | null | undefined
+): string;
+/** How long the contact-card download listener stays open. Appear wait plus click. */
+export const CONTACT_CARD_DOWNLOAD_MS: number;
 
 /** How far a click sequence got, plus when the last click landed. */
 export interface ActionRunResult {
@@ -161,6 +180,8 @@ export interface ActionRunResult {
   actionStartedAt?: string;
   /** Set when a referrals row click was recovered inside this request. */
   recovery?: { via: string };
+  /** Set when a HomeLight contact card or vCard was read into the page text. */
+  contactCard?: { via: string };
   error?: string;
 }
 export function failedActionResult(acted: ActionRunResult, error: string): ActionRunResult;
