@@ -189,8 +189,22 @@ type AvailableTimesBody = {
 };
 
 /**
- * `calendar_find_slots` core for Calendly connections. The search window is
- * clamped to Calendly's constraints (future start, ≤ 7 days) before querying.
+ * One available-times page. Calendly rejects a range longer than 7 days, so
+ * a longer look-ahead is several of these, earliest first.
+ */
+function readAvailableStarts(data: unknown): Array<{ start_time: string }> {
+  return ((data as AvailableTimesBody)?.collection ?? [])
+    .filter(
+      (t): t is { status?: string; start_time: string } =>
+        typeof t?.start_time === "string" && (t.status === undefined || t.status === "available")
+    );
+}
+
+/**
+ * `calendar_find_slots` core for Calendly connections. Each request stays
+ * inside Calendly's 7-day limit. When the caller asks for longer (the
+ * confirmation guard uses 14 days), empty earlier weeks are followed by the
+ * next week until 3 open times or the horizon.
  */
 export async function findCalendlySlots(
   businessId: string,
@@ -203,37 +217,44 @@ export async function findCalendlySlots(
   const { eventType } = picked;
 
   const startMs = Math.max(args.windowStart.getTime(), Date.now() + CALENDLY_MIN_LEAD_MS);
-  const endMs = Math.min(args.windowEnd.getTime(), startMs + CALENDLY_MAX_WINDOW_MS);
-  if (endMs <= startMs) {
+  const horizonEnd = Math.min(args.windowEnd.getTime(), startMs + CALENDLY_MAX_WINDOW_MS * 2);
+  if (horizonEnd <= startMs) {
     // The requested window is entirely in the past.
     return { ok: false, detail: "invalid_window" };
   }
 
-  const res = await calendlyRequest(businessId, conn, {
-    endpoint: "/event_type_available_times",
-    method: "GET",
-    params: {
-      event_type: eventType.uri,
-      start_time: new Date(startMs).toISOString(),
-      end_time: new Date(endMs).toISOString()
-    }
-  });
-  if (!res) return { ok: false, detail: "calendar_not_connected" };
-
   const durationMs = eventType.duration * 60_000;
-  const slots = ((res.data as AvailableTimesBody)?.collection ?? [])
-    .filter(
-      (t): t is { status?: string; start_time: string } =>
-        typeof t?.start_time === "string" && (t.status === undefined || t.status === "available")
-    )
-    .slice(0, MAX_SLOTS)
-    .map((t) => {
-      const start = new Date(t.start_time);
-      return {
-        startIso: start.toISOString(),
-        endIso: new Date(start.getTime() + durationMs).toISOString()
-      };
+  const found: Array<{ start_time: string }> = [];
+  let cursor = startMs;
+  while (cursor < horizonEnd && found.length < MAX_SLOTS) {
+    const chunkEnd = Math.min(horizonEnd, cursor + CALENDLY_MAX_WINDOW_MS);
+    const res = await calendlyRequest(businessId, conn, {
+      endpoint: "/event_type_available_times",
+      method: "GET",
+      params: {
+        event_type: eventType.uri,
+        start_time: new Date(cursor).toISOString(),
+        end_time: new Date(chunkEnd).toISOString()
+      }
     });
+    if (!res) {
+      if (found.length === 0) return { ok: false, detail: "calendar_not_connected" };
+      break;
+    }
+    for (const row of readAvailableStarts(res.data)) {
+      if (found.length >= MAX_SLOTS) break;
+      found.push(row);
+    }
+    cursor = chunkEnd;
+  }
+
+  const slots = found.map((t) => {
+    const start = new Date(t.start_time);
+    return {
+      startIso: start.toISOString(),
+      endIso: new Date(start.getTime() + durationMs).toISOString()
+    };
+  });
 
   return {
     ok: true,

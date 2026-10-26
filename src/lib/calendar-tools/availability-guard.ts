@@ -19,7 +19,11 @@ import {
 import { findCalendarSlots, type CalendarToolResult, type FindSlotsArgs } from "./handlers";
 
 const DURATION_MINUTES = 30;
-const WIDER_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+// After the requested instant misses, look forward this far for the next
+// real openings. Seven days was short for a sparse book (a closed day, then
+// nothing until the following week). Fourteen matches the native booking
+// page's default horizon.
+const WIDER_WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
 const MATCH_MS = 2 * 60 * 1000;
 
 type FindFn = (businessId: string, args: FindSlotsArgs) => Promise<CalendarToolResult>;

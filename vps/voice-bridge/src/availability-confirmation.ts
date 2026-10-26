@@ -330,6 +330,9 @@ function formatSlot(iso: string, timeZone: string): string {
   if (!Number.isFinite(date.getTime())) return iso;
   return new Intl.DateTimeFormat("en-US", {
     timeZone,
+    weekday: "short",
+    month: "short",
+    day: "numeric",
     hour: "numeric",
     minute: "2-digit",
     timeZoneName: "short"

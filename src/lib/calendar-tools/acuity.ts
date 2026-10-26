@@ -56,16 +56,17 @@ import { markConnectionNeedsReauth } from "@/lib/connections/reauth";
 const MAX_SLOTS = 3;
 
 /**
- * Days probed per availability search. The tools' default window is 7 days
- * (DEFAULT_SEARCH_WINDOW_MS), so this is the natural ceiling; it exists to
- * bound the fan-out, not to narrow what the model asked for.
+ * Days probed per availability search. The model's default find is 7 days.
+ * The confirmation guard looks 14 days ahead when the requested day is
+ * closed, so the cap has to allow that horizon. It still bounds the fan-out:
+ * a longer ask is cut here, and the search stops once it has 3 slots.
  */
-export const ACUITY_MAX_AVAILABILITY_DAYS = 7;
+export const ACUITY_MAX_AVAILABILITY_DAYS = 14;
 
 /**
  * Worst case per availability search, given the cap above: 1 catalog read
- * (usually cached) + at most 2 month prefilters + at most 7 day reads. The
- * early exit at MAX_SLOTS means the common case is 1 to 3. A test asserts
+ * (usually cached) + at most 2 month prefilters + one read per probed day.
+ * The early exit at MAX_SLOTS means the common case is 1 to 3. A test asserts
  * this ceiling, which is the real guarantee, rather than a runtime counter
  * that the day cap already makes unreachable.
  */

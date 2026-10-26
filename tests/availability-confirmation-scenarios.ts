@@ -6,6 +6,7 @@
  * real computeFreeSlots walk.
  */
 import { expect } from "vitest";
+import { DEFAULT_BUSINESS_HOURS } from "@/lib/business-profile/hours-window";
 import { computeFreeSlots } from "@/lib/calendar-tools/handlers";
 import { guardOutgoingTimeConfirmation } from "@/lib/calendar-tools/availability-guard";
 import type { FindSlotsArgs } from "@/lib/calendar-tools/handlers";
@@ -37,7 +38,10 @@ const ALT = "2026-10-27T13:00:00.000Z";
 const FIVE_PM_EASTERN = "2026-10-26T21:00:00.000Z";
 const BUSINESS_TZ = "America/New_York";
 
-type Mode = "busy" | "open" | "tz-match" | "tz-miss" | "fail";
+type Mode = "busy" | "open" | "tz-match" | "tz-miss" | "fail" | "none-today";
+
+const LOOKAHEAD_MS = 14 * 24 * 60 * 60 * 1000;
+const LEAD_ZONE = "America/Los_Angeles";
 
 function label(provider: AvailabilityProvider): string {
   if (provider === "zoom") return "google";
@@ -58,7 +62,43 @@ function realFreeSlots(): Array<{ startIso: string; endIso: string }> {
   );
 }
 
+/** Rest of the lead's local day is busy. Next openings are later weekdays. */
+function nextOpenAfterToday(): Array<{ startIso: string; endIso: string }> {
+  const endOfLeadDay = new Date("2026-10-27T07:00:00.000Z");
+  return computeFreeSlots(
+    NOW,
+    new Date(NOW.getTime() + LOOKAHEAD_MS),
+    [{ start: NOW, end: endOfLeadDay }],
+    30 * 60_000,
+    3,
+    LEAD_ZONE,
+    { hours: DEFAULT_BUSINESS_HOURS, timeZone: LEAD_ZONE }
+  );
+}
+
+function slotLabel(iso: string): string {
+  return new Intl.DateTimeFormat("en-US", {
+    timeZone: LEAD_ZONE,
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    timeZoneName: "short"
+  }).format(new Date(iso));
+}
+
+function leadDay(iso: string): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: LEAD_ZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).format(new Date(iso));
+}
+
 function scriptedSlots(provider: AvailabilityProvider, mode: Mode): Array<{ startIso: string; endIso: string }> {
+  if (mode === "none-today") return nextOpenAfterToday();
   if ((provider === "google" || provider === "microsoft" || provider === "caldav") && mode === "busy") {
     return realFreeSlots();
   }
@@ -81,6 +121,7 @@ export async function runAvailabilityProvider(provider: AvailabilityProvider): P
   await runOne(provider, "tz-match");
   await runOne(provider, "tz-miss");
   await runOne(provider, "fail");
+  await runOne(provider, "none-today");
 }
 
 export async function runAvailabilityProviderMatrix(): Promise<void> {
@@ -113,7 +154,7 @@ async function runOne(provider: AvailabilityProvider, mode: Mode): Promise<void>
       args.latest !== undefined &&
       Date.parse(args.latest) - Date.parse(args.earliest) <= 31 * 60_000;
     const slots = scriptedSlots(provider, mode);
-    if (mode === "busy" && tight) {
+    if ((mode === "busy" || mode === "none-today") && tight) {
       return { ok: true, data: { provider: label(provider), slots: [], schedulingUrl: "https://calendly.com/acme/intro" } };
     }
     return {
@@ -156,12 +197,37 @@ async function runOne(provider: AvailabilityProvider, mode: Mode): Promise<void>
     expect(result.rewritten, `${provider} ${mode}`).toBe(true);
     expect(result.reply).toContain("https://setmore.com/book/acme");
     expect(result.reply.toLowerCase()).not.toContain("that time works");
+    if (mode === "none-today") {
+      // A link-only page has no slot list, so a closed day cannot invent times.
+      expect(result.reply).not.toMatch(/\d{1,2}:\d{2}/);
+    }
     return;
   }
 
   if (mode === "open" || mode === "tz-match") {
     expect(result.rewritten, `${provider} ${mode}`).toBe(false);
     expect(result.reply).toBe(replyFor(provider));
+    return;
+  }
+
+  if (mode === "none-today") {
+    const offered = nextOpenAfterToday();
+    expect(offered.length, provider).toBeGreaterThanOrEqual(2);
+    expect(offered.length, provider).toBeLessThanOrEqual(3);
+    expect(result.rewritten, provider).toBe(true);
+    expect(result.reply.toLowerCase(), provider).not.toContain("that time works");
+    expect(result.reply, provider).toContain("can't confirm that time");
+    for (const slot of offered) {
+      expect(leadDay(slot.startIso) > "2026-10-26", provider).toBe(true);
+      expect(result.reply, provider).toContain(slotLabel(slot.startIso));
+    }
+    expect(result.reply, provider).not.toContain("5:00 PM");
+    if (provider !== "native") {
+      const wide = calls[1];
+      expect(wide?.earliest, provider).toBe(NOW.toISOString());
+      expect(Date.parse(wide?.latest ?? "") - Date.parse(wide?.earliest ?? ""), provider).toBe(LOOKAHEAD_MS);
+      expect(wide?.timezone, provider).toBe(LEAD_ZONE);
+    }
     return;
   }
 
