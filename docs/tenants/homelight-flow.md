@@ -583,7 +583,9 @@ present. An empty window is a system error only. No owner or team text
 while retries are running, and none when the window ends empty. When that
 same browse shows "was already claimed by <name> on your team", or the page
 still has no phone, email, and street, the renderer walks back through
-Referrals and reads the contact card or vCard into the page text. It does
+Referrals and reads the contact card or vCard into the page text. A retry
+that already dropped the row click and kept only Contact Details still
+reads that card, opening `?referralId=` when it has no row selector. It does
 not click Email or Phone (those copy to the clipboard) and it does not send
 its own alert. The existing extractor and the 30 minute retry stay in charge.
 This

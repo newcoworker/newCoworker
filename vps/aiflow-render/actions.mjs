@@ -1213,17 +1213,23 @@ async function maybeRecoverReferralsRow(page, action, error, opts) {
 }
 
 /**
- * A HomeLight Contact Details browse: the referrals row, then Contact Details.
- * Lockstep with isHomeLightContactDetailsStep. Claim clicks are not this.
+ * A HomeLight Contact Details browse.
+ *
+ * The first attempt clicks the referrals row and then Contact Details.
+ * A later attempt inside the 30 minute retry drops the row and the navbar,
+ * because the request URL is already the referral, and keeps Contact Details.
+ * That reduced list is still this browse. A claim click is not. Contact
+ * Details mixed with any other control is not, so a note step cannot wander
+ * into the card.
  */
 export function isHomeLightContactBrowse(actions) {
   const list = Array.isArray(actions) ? actions : [];
+  const details = (action) =>
+    action?.kind === "click_text" && String(action.target ?? "").trim().toLowerCase() === "contact details";
+  if (!list.some(details)) return false;
   const row = list.some((action) => action?.kind === "click_selector" && isReferralsRowTarget(action.target));
-  const details = list.some(
-    (action) =>
-      action?.kind === "click_text" && String(action.target ?? "").trim().toLowerCase() === "contact details"
-  );
-  return row && details;
+  if (row) return true;
+  return list.length > 0 && list.every(details);
 }
 
 /**
@@ -1413,6 +1419,12 @@ function cardFromSnapshot(snap) {
  */
 const CARD_APPEAR_MS = 2_000;
 const CARD_CLICK_MS = 2_500;
+/**
+ * The download listener starts before the click, and the click may spend the
+ * full appear wait first. The listener has to outlast both or a download-only
+ * vCard is missed.
+ */
+export const CONTACT_CARD_DOWNLOAD_MS = CARD_APPEAR_MS + CARD_CLICK_MS;
 
 function referralsNavTarget(actions) {
   for (const action of actions ?? []) {
@@ -1468,8 +1480,7 @@ async function walkClaimedReferral(page, actions, opts) {
   let opened = nav ? await clickSelectorShort(page, nav) : false;
   if (!opened && !(await clickLabel(page, "Referrals"))) return false;
   const row = referralsRowTarget(actions);
-  if (!row) return false;
-  let rowOpened = await clickSelectorShort(page, row);
+  let rowOpened = row ? await clickSelectorShort(page, row) : false;
   if (!rowOpened) {
     const detail = referralDetailUrl(opts?.referralId);
     if (detail && typeof page.goto === "function") {
@@ -1533,7 +1544,7 @@ async function downloadToText(download) {
 async function clickContactCard(page) {
   const pending =
     typeof page?.waitForEvent === "function"
-      ? page.waitForEvent("download", { timeout: CARD_CLICK_MS }).catch(() => null)
+      ? page.waitForEvent("download", { timeout: CONTACT_CARD_DOWNLOAD_MS }).catch(() => null)
       : Promise.resolve(null);
   const clicked = await clickLabel(page, "Contact card");
   const download = await pending;

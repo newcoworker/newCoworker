@@ -170,6 +170,8 @@ export function parseVCard(
 export function contactCardBlock(
   card: { phone?: string; email?: string; address?: string } | null | undefined
 ): string;
+/** How long the contact-card download listener stays open. Appear wait plus click. */
+export const CONTACT_CARD_DOWNLOAD_MS: number;
 
 /** How far a click sequence got, plus when the last click landed. */
 export interface ActionRunResult {

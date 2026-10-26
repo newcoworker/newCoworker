@@ -26,7 +26,8 @@ import {
   parseVCard,
   vcardFromDataHref,
   isVCardResource,
-  contactCardBlock
+  contactCardBlock,
+  CONTACT_CARD_DOWNLOAD_MS
 } from "../vps/aiflow-render/actions.mjs";
 import { SWEEP_CAPACITY } from "../scripts/oneshot/amy-clever-weekly-update-sweep-definition";
 
@@ -1351,6 +1352,7 @@ function contactCardStub(opts: {
   const clicks: string[] = [];
   const appended: string[] = [];
   const gotos: string[] = [];
+  const downloadWaits: number[] = [];
   let cardClicked = false;
   let detailsClicks = 0;
   const present = new Set(
@@ -1395,7 +1397,8 @@ function contactCardStub(opts: {
     },
     waitForLoadState: async () => {},
     waitForTimeout: async () => {},
-    waitForEvent: async () => {
+    waitForEvent: async (_event: string, eventOpts?: { timeout?: number }) => {
+      if (typeof eventOpts?.timeout === "number") downloadWaits.push(eventOpts.timeout);
       if (!opts.download) return null;
       return {
         createReadStream: async () =>
@@ -1421,7 +1424,7 @@ function contactCardStub(opts: {
     },
     url: () => "https://agent.homelight.com/referrals/page/1"
   };
-  return { page, clicks, appended, gotos };
+  return { page, clicks, appended, gotos, downloadWaits };
 }
 
 describe("HomeLight already-claimed contact card", () => {
@@ -1476,11 +1479,20 @@ describe("HomeLight already-claimed contact card", () => {
     expect(
       isHomeLightContactBrowse([{ kind: "click_text", target: "Call me to claim referral", value: "" }])
     ).toBe(false);
+    expect(
+      isHomeLightContactBrowse([{ kind: "click_text", target: "Contact Details", value: "" }])
+    ).toBe(true);
+    expect(
+      isHomeLightContactBrowse([
+        { kind: "click_text", target: "Contact Details", value: "" },
+        { kind: "click_text", target: "Add note", value: "" }
+      ])
+    ).toBe(false);
     expect(actionsSource).not.toMatch(/navigator\.clipboard|clipboard\.readText/);
   });
 
   it("walks dashboard, Referrals, the row, and Contact Details, then reads the vCard", async () => {
-    const { page, clicks, appended } = contactCardStub({
+    const { page, clicks, appended, downloadWaits } = contactCardStub({
       text: CLAIMED_ON_TEAM,
       download: RONALD_VCARD
     });
@@ -1501,6 +1513,32 @@ describe("HomeLight already-claimed contact card", () => {
     expect(appended[0]).toContain("Phone: (480) 772-6817");
     expect(appended[0]).toContain("Email: ronaldphatch@example.com");
     expect(appended[0]).toContain("22787 S 221ST PL");
+    expect(downloadWaits).toEqual([CONTACT_CARD_DOWNLOAD_MS]);
+    expect(CONTACT_CARD_DOWNLOAD_MS).toBeGreaterThanOrEqual(4_500);
+  });
+
+  it("still reads the card on a retry that only has Contact Details", async () => {
+    const { page, clicks, gotos, appended } = contactCardStub({
+      text: CLAIMED_ON_TEAM,
+      download: RONALD_VCARD
+    });
+    const acted = await performActions(
+      page,
+      [{ kind: "click_text", target: "Contact Details", value: "" }],
+      { referralId: "15525971" }
+    );
+    expect(acted.error).toBeUndefined();
+    expect(acted.contactCard).toEqual({ via: "vcard_download" });
+    expect(clicks).toEqual([
+      "text:Contact Details",
+      "text:Go back to my dashboard",
+      "text:Referrals",
+      "text:Contact Details",
+      "text:Contact card"
+    ]);
+    expect(gotos).toEqual(["https://agent.homelight.com/referrals/page/1?referralId=15525971"]);
+    expect(appended[0]).toContain("(480) 772-6817");
+    expect(clicks.some((click) => click === "text:Email" || click === "text:Phone")).toBe(false);
   });
 
   it("reads an exposed vCard href and does not click Email, Phone, or Contact card", async () => {
