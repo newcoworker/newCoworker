@@ -19,7 +19,14 @@ import {
   MAX_FOREACH_ITEMS,
   capForEachList,
   optionalTargetPresent,
-  CLICK_TEXT_APPEAR_MS
+  CLICK_TEXT_APPEAR_MS,
+  isHomeLightContactBrowse,
+  teamAlreadyClaimedOnPage,
+  pageShowsSellerContact,
+  parseVCard,
+  vcardFromDataHref,
+  isVCardResource,
+  contactCardBlock
 } from "../vps/aiflow-render/actions.mjs";
 import { SWEEP_CAPACITY } from "../scripts/oneshot/amy-clever-weekly-update-sweep-definition";
 
@@ -1296,5 +1303,313 @@ describe("HomeLight referrals row recovery", () => {
     expect(referralIdFromRequest(15525971)).toBe("15525971");
     expect(referralIdFromRequest("nope")).toBe("");
     expect(referralIdFromRequest(undefined)).toBe("");
+  });
+});
+
+const NAV_SELECTOR =
+  'nav[data-test="navbar"] a[href="/referrals"], nav[data-test="navbar"] a[href^="/referrals/page/"]';
+
+const CONTACT_BROWSE = [
+  { kind: "click_selector", target: NAV_SELECTOR, value: "" },
+  REFERRAL_ROW,
+  { kind: "click_text", target: "Contact Details", value: "" }
+];
+
+const RONALD_VCARD = [
+  "BEGIN:VCARD",
+  "VERSION:3.0",
+  "N:Hatch;Ronald;;;",
+  "FN:Ronald Hatch",
+  "TEL;TYPE=WORK:(602) 555-0100",
+  "TEL;TYPE=CELL:(480) 772-6817",
+  "EMAIL:ronaldphatch@ex",
+  " ample.com",
+  "ADR;TYPE=HOME:;;22787 S 221ST PL;QUEEN CREEK;Arizona;85142;United States",
+  "END:VCARD"
+].join("\n");
+
+const CLAIMED_ON_TEAM =
+  "Ronald Hatch was already claimed by Amy Laidlaw on your team\n" +
+  "Go back to my dashboard\n" +
+  "$614,274\n" +
+  "85142 AZ\n" +
+  "Single Family Home";
+
+const DATA_VCARD_HREF = `data:text/vcard,${encodeURIComponent(RONALD_VCARD)}`;
+
+function contactCardStub(opts: {
+  text: string;
+  links?: Array<{ href?: string; type?: string; download?: string }>;
+  linksAfterCard?: Array<{ href?: string; type?: string; download?: string }>;
+  textAfterCard?: string;
+  download?: string;
+  present?: string[];
+  failFirstDetails?: boolean;
+  navThrows?: boolean;
+  rowThrows?: boolean;
+}) {
+  const clicks: string[] = [];
+  const appended: string[] = [];
+  const gotos: string[] = [];
+  let cardClicked = false;
+  let detailsClicks = 0;
+  const present = new Set(
+    opts.present ?? ["Go back to my dashboard", "Contact Details", "Contact card", "Referrals"]
+  );
+
+  function named(label: string) {
+    const loc = {
+      first: () => loc,
+      or: () => loc,
+      and: () => loc,
+      count: async () => (present.has(label) ? 1 : 0),
+      click: async () => {
+        if (label === "Contact Details" && opts.failFirstDetails) {
+          detailsClicks += 1;
+          if (detailsClicks === 1) throw new Error("no matching control on the page");
+        }
+        clicks.push(`text:${label}`);
+        if (label === "Contact card") cardClicked = true;
+      }
+    };
+    return loc;
+  }
+
+  const page = {
+    getByRole: (_role: string, query?: { name?: string }) => named(String(query?.name ?? "")),
+    getByText: (name: string) => named(String(name)),
+    getByPlaceholder: (name: string) => named(String(name)),
+    locator: (target: string) => {
+      const loc = {
+        first: () => loc,
+        count: async () => 1,
+        click: async () => {
+          const isNav = target.includes("/referrals") && !target.includes("referralsList-row");
+          const isRow = target.includes("referralsList-row");
+          if (opts.navThrows && isNav) throw new Error("nav missing");
+          if (opts.rowThrows && isRow) throw new Error("row missing");
+          clicks.push(`selector:${target}`);
+        }
+      };
+      return loc;
+    },
+    waitForLoadState: async () => {},
+    waitForTimeout: async () => {},
+    waitForEvent: async () => {
+      if (!opts.download) return null;
+      return {
+        createReadStream: async () =>
+          (async function* () {
+            yield Buffer.from(opts.download ?? "");
+          })()
+      };
+    },
+    evaluate: async (_fn: unknown, arg?: unknown) => {
+      if (arg === "homelight-contact-card-read") {
+        const links = cardClicked ? (opts.linksAfterCard ?? opts.links ?? []) : (opts.links ?? []);
+        const text = cardClicked ? (opts.textAfterCard ?? opts.text) : opts.text;
+        return { text, links };
+      }
+      if (arg && typeof arg === "object" && (arg as { mode?: string }).mode === "append") {
+        appended.push(String((arg as { block?: string }).block ?? ""));
+        return true;
+      }
+      return "";
+    },
+    goto: async (url: string) => {
+      gotos.push(url);
+    },
+    url: () => "https://agent.homelight.com/referrals/page/1"
+  };
+  return { page, clicks, appended, gotos };
+}
+
+describe("HomeLight already-claimed contact card", () => {
+  it("parses the contact card vCard, including a folded email and the cell number", () => {
+    expect(isVCardResource(DATA_VCARD_HREF, "", "")).toBe(true);
+    expect(isVCardResource("https://agent.homelight.com/card.vcf", "", "card.vcf")).toBe(true);
+    expect(isVCardResource("https://agent.homelight.com/logo.png", "image/png", "")).toBe(false);
+    const card = parseVCard(vcardFromDataHref(DATA_VCARD_HREF));
+    expect(card).toMatchObject({
+      name: "Ronald Hatch",
+      phone: "(480) 772-6817",
+      email: "ronaldphatch@example.com"
+    });
+    expect(card?.address).toContain("22787 S 221ST PL");
+    expect(card?.address).toContain("QUEEN CREEK");
+    expect(card?.address).toContain("85142");
+    expect(contactCardBlock(card)).toBe(
+      [
+        "Contact Details",
+        "Phone: (480) 772-6817",
+        "Email: ronaldphatch@example.com",
+        `Address: ${card?.address}`
+      ].join("\n")
+    );
+    expect(parseVCard("not a card")).toBeNull();
+    expect(vcardFromDataHref("https://agent.homelight.com/card.vcf")).toBe("");
+    const b64 = Buffer.from(RONALD_VCARD, "utf8").toString("base64");
+    expect(parseVCard(vcardFromDataHref(`data:text/x-vcard;charset=utf-8;base64,${b64}`))?.phone).toBe(
+      "(480) 772-6817"
+    );
+  });
+
+  it("recognizes the on-your-team dialog and a real seller contact", () => {
+    expect(teamAlreadyClaimedOnPage(CLAIMED_ON_TEAM)).toBe(true);
+    expect(teamAlreadyClaimedOnPage("Salma was already claimed by another agent")).toBe(false);
+    expect(teamAlreadyClaimedOnPage("already claimed by Amy Laidlaw")).toBe(false);
+    expect(pageShowsSellerContact(CLAIMED_ON_TEAM)).toBe(false);
+    expect(
+      pageShowsSellerContact(
+        "Phone: (480) 772-6817\nEmail: ronaldphatch@example.com\nAddress: Queen Creek, AZ 85142"
+      )
+    ).toBe(false);
+    expect(
+      pageShowsSellerContact("Phone: (480) 772-6817\nEmail: ronaldphatch@example.com\n85142 AZ")
+    ).toBe(false);
+    expect(
+      pageShowsSellerContact(
+        "Phone: (480) 772-6817\nEmail: ronaldphatch@example.com\nAddress: 22787 S 221ST PL, QUEEN CREEK, AZ 85142"
+      )
+    ).toBe(true);
+    expect(isHomeLightContactBrowse(CONTACT_BROWSE)).toBe(true);
+    expect(
+      isHomeLightContactBrowse([{ kind: "click_text", target: "Call me to claim referral", value: "" }])
+    ).toBe(false);
+    expect(actionsSource).not.toMatch(/navigator\.clipboard|clipboard\.readText/);
+  });
+
+  it("walks dashboard, Referrals, the row, and Contact Details, then reads the vCard", async () => {
+    const { page, clicks, appended } = contactCardStub({
+      text: CLAIMED_ON_TEAM,
+      download: RONALD_VCARD
+    });
+    const acted = await performActions(page, CONTACT_BROWSE, { referralId: "15525971" });
+    expect(acted.error).toBeUndefined();
+    expect(acted.contactCard).toEqual({ via: "vcard_download" });
+    expect(clicks).toEqual([
+      `selector:${NAV_SELECTOR}`,
+      `selector:${REFERRAL_ROW.target}`,
+      "text:Contact Details",
+      "text:Go back to my dashboard",
+      `selector:${NAV_SELECTOR}`,
+      `selector:${REFERRAL_ROW.target}`,
+      "text:Contact Details",
+      "text:Contact card"
+    ]);
+    expect(clicks.some((click) => click === "text:Email" || click === "text:Phone")).toBe(false);
+    expect(appended[0]).toContain("Phone: (480) 772-6817");
+    expect(appended[0]).toContain("Email: ronaldphatch@example.com");
+    expect(appended[0]).toContain("22787 S 221ST PL");
+  });
+
+  it("reads an exposed vCard href and does not click Email, Phone, or Contact card", async () => {
+    const { page, clicks, appended } = contactCardStub({
+      text: "Copy Contact Info\nEmail\nPhone\nContact card",
+      links: [{ href: DATA_VCARD_HREF, type: "text/vcard" }]
+    });
+    const acted = await performActions(page, CONTACT_BROWSE);
+    expect(acted.error).toBeUndefined();
+    expect(acted.contactCard).toEqual({ via: "vcard_href" });
+    expect(clicks).toEqual([
+      `selector:${NAV_SELECTOR}`,
+      `selector:${REFERRAL_ROW.target}`,
+      "text:Contact Details"
+    ]);
+    expect(appended[0]).toContain("ronaldphatch@example.com");
+  });
+
+  it("clicks Contact card when the sheet has no vCard until that control opens", async () => {
+    const { page, clicks, appended } = contactCardStub({
+      text: "Copy Contact Info\nEmail\nPhone\nContact card",
+      textAfterCard: RONALD_VCARD
+    });
+    const acted = await performActions(page, CONTACT_BROWSE);
+    expect(acted.contactCard).toEqual({ via: "vcard_text" });
+    expect(clicks.at(-1)).toBe("text:Contact card");
+    expect(clicks.some((click) => click === "text:Email" || click === "text:Phone")).toBe(false);
+    expect(clicks.some((click) => click === "text:Go back to my dashboard")).toBe(false);
+    expect(appended[0]).toContain("(480) 772-6817");
+  });
+
+  it("uses the Referrals label when the navbar selector is not on the page", async () => {
+    const { page, clicks } = contactCardStub({
+      text: CLAIMED_ON_TEAM,
+      download: RONALD_VCARD,
+      navThrows: true
+    });
+    const acted = await performActions(page, CONTACT_BROWSE);
+    expect(acted.error).toBeUndefined();
+    expect(clicks).toContain("text:Referrals");
+    expect(clicks).toContain("text:Go back to my dashboard");
+    expect(clicks).not.toContain("text:Email");
+  });
+
+  it("opens the referral URL when the row click misses during the dashboard walk", async () => {
+    const { page, gotos, clicks } = contactCardStub({
+      text: CLAIMED_ON_TEAM,
+      download: RONALD_VCARD,
+      rowThrows: true
+    });
+    const acted = await performActions(page, CONTACT_BROWSE, { referralId: "15525971" });
+    expect(acted.error).toBeUndefined();
+    expect(gotos).toEqual(["https://agent.homelight.com/referrals/page/1?referralId=15525971"]);
+    expect(clicks).toContain("text:Contact card");
+  });
+
+  it("still reads the card when Contact Details was not on the claimed dialog", async () => {
+    const { page, appended } = contactCardStub({
+      text: CLAIMED_ON_TEAM,
+      download: RONALD_VCARD,
+      failFirstDetails: true
+    });
+    const acted = await performActions(page, CONTACT_BROWSE);
+    expect(acted.error).toBeUndefined();
+    expect(acted.completed).toBe(CONTACT_BROWSE.length);
+    expect(appended[0]).toContain("22787 S 221ST PL");
+  });
+
+  it("leaves a page that already shows phone, email, and street alone", async () => {
+    const { page, clicks, appended } = contactCardStub({
+      text: "Phone: (480) 772-6817\nEmail: ronaldphatch@example.com\nAddress: 22787 S 221ST PL, QUEEN CREEK, AZ 85142"
+    });
+    const acted = await performActions(page, CONTACT_BROWSE);
+    expect(acted.contactCard).toBeUndefined();
+    expect(appended).toEqual([]);
+    expect(clicks).toEqual([
+      `selector:${NAV_SELECTOR}`,
+      `selector:${REFERRAL_ROW.target}`,
+      "text:Contact Details"
+    ]);
+  });
+
+  it("does not walk the dashboard for a claim click or a rival already-claimed line", async () => {
+    const claim = contactCardStub({ text: CLAIMED_ON_TEAM, download: RONALD_VCARD });
+    const claimed = await performActions(claim.page, [
+      { kind: "click_selector", target: "[data-test='submit-claim-referral']", value: "" }
+    ]);
+    expect(claimed.contactCard).toBeUndefined();
+    expect(claim.clicks).toEqual(["selector:[data-test='submit-claim-referral']"]);
+    expect(claim.appended).toEqual([]);
+
+    const rival = contactCardStub({
+      text: "Salma was already claimed by another agent",
+      download: RONALD_VCARD
+    });
+    const acted = await performActions(rival.page, CONTACT_BROWSE);
+    expect(rival.clicks).not.toContain("text:Go back to my dashboard");
+    expect(rival.clicks).toContain("text:Contact card");
+    expect(acted.contactCard).toEqual({ via: "vcard_download" });
+  });
+
+  it("keeps the contact step successful when no card is on the page", async () => {
+    const { page, appended } = contactCardStub({
+      text: "Referrals\nRonald Hatch",
+      present: ["Contact Details", "Referrals"]
+    });
+    const acted = await performActions(page, CONTACT_BROWSE);
+    expect(acted.error).toBeUndefined();
+    expect(acted.contactCard).toBeUndefined();
+    expect(appended).toEqual([]);
   });
 });

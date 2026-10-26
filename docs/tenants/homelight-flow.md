@@ -580,7 +580,13 @@ reloads once on a short timeout, then opens `?referralId=`, and retries the webs
 referral email for 30 minutes (`HOMELIGHT_CONTACT_RETRY_WINDOW_MS`). The
 normal team alert goes out only when phone, email, and street are all
 present. An empty window is a system error only. No owner or team text
-while retries are running, and none when the window ends empty. This
+while retries are running, and none when the window ends empty. When that
+same browse shows "was already claimed by <name> on your team", or the page
+still has no phone, email, and street, the renderer walks back through
+Referrals and reads the contact card or vCard into the page text. It does
+not click Email or Phone (those copy to the clipboard) and it does not send
+its own alert. The existing extractor and the 30 minute retry stay in charge.
+This
 script queues the same failed run at that step. It refuses `9106ac0e`
 because Amy already contacted him. Do not use
 `requeue-failed-flow-run.ts` for a contact-details miss: that starts over

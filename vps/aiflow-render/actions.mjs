@@ -1213,6 +1213,402 @@ async function maybeRecoverReferralsRow(page, action, error, opts) {
 }
 
 /**
+ * A HomeLight Contact Details browse: the referrals row, then Contact Details.
+ * Lockstep with isHomeLightContactDetailsStep. Claim clicks are not this.
+ */
+export function isHomeLightContactBrowse(actions) {
+  const list = Array.isArray(actions) ? actions : [];
+  const row = list.some((action) => action?.kind === "click_selector" && isReferralsRowTarget(action.target));
+  const details = list.some(
+    (action) =>
+      action?.kind === "click_text" && String(action.target ?? "").trim().toLowerCase() === "contact details"
+  );
+  return row && details;
+}
+
+/**
+ * The iOS/web dialog "X was already claimed by <agent> on your team".
+ * "already claimed by <owner>" is claim confirmation and is not this walk.
+ * "already claimed by another agent" is not this walk either.
+ */
+export function teamAlreadyClaimedOnPage(text) {
+  return /was already claimed by\s+\S[\s\S]*?\son your team/i.test(String(text ?? ""));
+}
+
+function looksLikeStreet(line) {
+  const trimmed = String(line ?? "").trim();
+  if (!trimmed || trimmed.includes("@") || trimmed.startsWith("$")) return false;
+  // "85142 AZ" is a ZIP and a state. A house number is a different line.
+  if (/^\d{5}(?:-\d{4})?\s+[A-Za-z]{2}$/.test(trimmed)) return false;
+  // Drop a trailing ZIP so the house number is what remains. A 5-digit house
+  // number (22787) must stay. Stripping every 5-digit token would delete it.
+  const withoutZip = trimmed.replace(/,?\s*\b(?:[A-Z]{2}\s+)?\d{5}(?:-\d{4})?\s*$/i, "").trim();
+  if (!/\d/.test(withoutZip)) return false;
+  return /\d{1,6}\s+[A-Za-z]/.test(withoutZip);
+}
+
+/** Phone, an email, and a street. A price, a ZIP, or a city alone is not enough. */
+export function pageShowsSellerContact(text) {
+  const body = String(text ?? "");
+  const phone = body.match(/(?:\+1[\s.-]?)?(?:\(\d{3}\)[\s.-]?|\b\d{3}[\s.-])\d{3}[\s.-]\d{4}\b/);
+  const email = body.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i);
+  if (!phone || !email) return false;
+  const at = email[0].indexOf("@");
+  if (at <= 0 || !email[0].slice(at + 1).includes(".")) return false;
+  return body.split(/\n/).some((line) => looksLikeStreet(line));
+}
+
+/** data:text/vcard, a .vcf name, or a vCard content type. Not a normal link. */
+export function isVCardResource(href, type, download) {
+  return (
+    /vcard|\.vcf/i.test(String(href ?? "")) ||
+    /vcard/i.test(String(type ?? "")) ||
+    /\.vcf$/i.test(String(download ?? ""))
+  );
+}
+
+/** Decode a data:text/vcard or data:text/x-vcard href. An https link is not fetched. */
+export function vcardFromDataHref(href) {
+  const raw = String(href ?? "").trim();
+  if (!/^data:/i.test(raw)) return "";
+  const comma = raw.indexOf(",");
+  if (comma < 0) return "";
+  const meta = raw.slice(5, comma).toLowerCase();
+  if (!/text\/(?:x-)?vcard|text\/directory/.test(meta)) return "";
+  const payload = raw.slice(comma + 1);
+  try {
+    if (/;base64\b/.test(meta)) return Buffer.from(payload, "base64").toString("utf8");
+    return decodeURIComponent(payload);
+  } catch {
+    return "";
+  }
+}
+
+function unfoldVCard(raw) {
+  return String(raw ?? "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\n[ \t]/g, "");
+}
+
+function unescapeVCard(value) {
+  return String(value ?? "")
+    .replace(/\\n/gi, " ")
+    .replace(/\\,/g, ",")
+    .replace(/\\\\/g, "\\")
+    .trim();
+}
+
+function splitSemicolons(raw) {
+  const parts = [];
+  let cur = "";
+  const text = String(raw ?? "");
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === "\\" && i + 1 < text.length) {
+      cur += text[i] + text[i + 1];
+      i++;
+      continue;
+    }
+    if (text[i] === ";") {
+      parts.push(cur);
+      cur = "";
+      continue;
+    }
+    cur += text[i];
+  }
+  parts.push(cur);
+  return parts;
+}
+
+function formatVCardAddress(raw) {
+  return splitSemicolons(raw)
+    .map((part) => unescapeVCard(part))
+    .filter(Boolean)
+    .join(", ");
+}
+
+function formatVCardName(raw) {
+  const parts = splitSemicolons(raw).map((part) => unescapeVCard(part));
+  const family = parts[0] ?? "";
+  const given = parts[1] ?? "";
+  return [given, family].filter(Boolean).join(" ");
+}
+
+function vcardKeyName(rawKey) {
+  let key = String(rawKey ?? "").split(";")[0].toUpperCase();
+  const dot = key.lastIndexOf(".");
+  if (dot >= 0) key = key.slice(dot + 1);
+  return key;
+}
+
+/** FN, cell phone, email, and street from a vCard. A folded line is joined first. */
+export function parseVCard(raw) {
+  const text = unfoldVCard(raw);
+  if (!/BEGIN:VCARD/i.test(text)) return null;
+  let name = "";
+  let phone = "";
+  let phoneRank = 0;
+  let email = "";
+  let address = "";
+  for (const line of text.split("\n")) {
+    const idx = line.indexOf(":");
+    if (idx <= 0) continue;
+    const rawKey = line.slice(0, idx).toUpperCase();
+    const key = vcardKeyName(rawKey);
+    const value = unescapeVCard(line.slice(idx + 1).trim());
+    if (!value) continue;
+    if (key === "FN") name = value;
+    else if (key === "N" && !name) name = formatVCardName(line.slice(idx + 1));
+    else if (key === "TEL") {
+      const rank = /CELL|MOBILE/.test(rawKey) ? 2 : 1;
+      if (rank >= phoneRank) {
+        phone = value;
+        phoneRank = rank;
+      }
+    } else if (key === "EMAIL" && !email) email = value;
+    else if (key === "ADR" && !address) address = formatVCardAddress(line.slice(idx + 1));
+  }
+  if (!phone && !email && !address) return null;
+  return { name, phone, email, address };
+}
+
+function vcardBlockFromText(text) {
+  const raw = String(text ?? "");
+  const start = raw.toUpperCase().indexOf("BEGIN:VCARD");
+  if (start < 0) return "";
+  const end = raw.toUpperCase().indexOf("END:VCARD", start);
+  if (end < 0) return "";
+  return raw.slice(start, end + "END:VCARD".length);
+}
+
+/** Plain lines the existing Contact Details extractor already reads. */
+export function contactCardBlock(card) {
+  if (!card) return "";
+  const phone = String(card.phone ?? "").trim();
+  const email = String(card.email ?? "").trim();
+  const address = String(card.address ?? "").trim();
+  if (!phone && !email && !address) return "";
+  const lines = ["Contact Details"];
+  if (phone) lines.push(`Phone: ${phone}`);
+  if (email) lines.push(`Email: ${email}`);
+  if (address) lines.push(`Address: ${address}`);
+  return lines.join("\n");
+}
+
+function cardFromSnapshot(snap) {
+  const links = Array.isArray(snap?.links) ? snap.links : [];
+  for (const link of links) {
+    if (!link || !isVCardResource(link.href, link.type, link.download)) continue;
+    const parsed = parseVCard(vcardFromDataHref(link.href));
+    if (parsed) return { via: "vcard_href", card: parsed };
+  }
+  const parsed = parseVCard(vcardBlockFromText(snap?.text));
+  if (parsed) return { via: "vcard_text", card: parsed };
+  return null;
+}
+
+/**
+ * Short waits. The contact step already spent its own clicks, and the worker
+ * aborts the render fetch at 120s. This walk must not add a 15s appear wait
+ * per control or another networkidle.
+ */
+const CARD_APPEAR_MS = 2_000;
+const CARD_CLICK_MS = 2_500;
+
+function referralsNavTarget(actions) {
+  for (const action of actions ?? []) {
+    if (action?.kind !== "click_selector" || typeof action.target !== "string") continue;
+    if (isReferralsRowTarget(action.target)) continue;
+    if (action.target.includes("/referrals")) return action.target;
+  }
+  return "";
+}
+
+function referralsRowTarget(actions) {
+  for (const action of actions ?? []) {
+    if (action?.kind === "click_selector" && isReferralsRowTarget(action.target)) return action.target;
+  }
+  return "";
+}
+
+async function clickLabel(page, label) {
+  try {
+    await runAction(
+      page,
+      { kind: "click_text", target: label, value: "" },
+      { appearTimeoutMs: CARD_APPEAR_MS, clickTimeoutMs: CARD_CLICK_MS }
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function clickSelectorShort(page, target) {
+  try {
+    await runAction(
+      page,
+      { kind: "click_selector", target, value: "" },
+      { clickTimeoutMs: CARD_CLICK_MS }
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Leave the "already claimed on your team" dialog, open Referrals, open the
+ * same lead row the contact step already targets, then Contact Details.
+ * The navbar selector is the one the flow already uses. "Referrals" is only
+ * the fallback when that selector is not on the page.
+ */
+async function walkClaimedReferral(page, actions, opts) {
+  if (!(await clickLabel(page, "Go back to my dashboard"))) return false;
+  const nav = referralsNavTarget(actions);
+  let opened = nav ? await clickSelectorShort(page, nav) : false;
+  if (!opened && !(await clickLabel(page, "Referrals"))) return false;
+  const row = referralsRowTarget(actions);
+  if (!row) return false;
+  let rowOpened = await clickSelectorShort(page, row);
+  if (!rowOpened) {
+    const detail = referralDetailUrl(opts?.referralId);
+    if (detail && typeof page.goto === "function") {
+      try {
+        await page.goto(detail, { waitUntil: "domcontentloaded", timeout: RECOVERY_NAV_MS });
+        rowOpened = true;
+      } catch {
+        rowOpened = false;
+      }
+    }
+  }
+  if (!rowOpened) return false;
+  await clickLabel(page, "Contact Details");
+  return true;
+}
+
+async function readContactCardSnapshot(page) {
+  if (typeof page?.evaluate !== "function") return { text: "", links: [] };
+  try {
+    const snap = await page.evaluate((hint) => {
+      if (hint !== "homelight-contact-card-read") return { text: "", links: [] };
+      const links = [];
+      for (const el of document.querySelectorAll("a[href], [download]")) {
+        links.push({
+          href: el.getAttribute("href") || "",
+          type: el.getAttribute("type") || "",
+          download: el.getAttribute("download") || ""
+        });
+      }
+      return { text: document.body?.innerText ?? "", links };
+    }, "homelight-contact-card-read");
+    return {
+      text: typeof snap?.text === "string" ? snap.text : "",
+      links: Array.isArray(snap?.links) ? snap.links : []
+    };
+  } catch {
+    return { text: "", links: [] };
+  }
+}
+
+async function downloadToText(download) {
+  if (!download || typeof download.createReadStream !== "function") return "";
+  try {
+    const stream = await download.createReadStream();
+    if (!stream || typeof stream[Symbol.asyncIterator] !== "function") return "";
+    const chunks = [];
+    for await (const chunk of stream) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      if (chunks.reduce((sum, part) => sum + part.length, 0) > 100_000) break;
+    }
+    return Buffer.concat(chunks).toString("utf8");
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Click Contact card only. Email and Phone on the Copy Contact Info sheet
+ * copy to the clipboard. The vCard href or the download is the value.
+ */
+async function clickContactCard(page) {
+  const pending =
+    typeof page?.waitForEvent === "function"
+      ? page.waitForEvent("download", { timeout: CARD_CLICK_MS }).catch(() => null)
+      : Promise.resolve(null);
+  const clicked = await clickLabel(page, "Contact card");
+  const download = await pending;
+  if (!clicked) return { clicked: false, downloadText: "" };
+  return { clicked: true, downloadText: await downloadToText(download) };
+}
+
+async function appendContactBlock(page, block) {
+  if (!block || typeof page?.evaluate !== "function") return false;
+  try {
+    const wrote = await page.evaluate((payload) => {
+      const root = document.body;
+      if (!root || !payload?.block) return false;
+      let node = root.querySelector("[data-homelight-contact-card]");
+      if (!node) {
+        node = document.createElement("pre");
+        node.setAttribute("data-homelight-contact-card", "1");
+        root.appendChild(node);
+      }
+      node.textContent = payload.block;
+      return true;
+    }, { mode: "append", block });
+    return wrote === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * When a Contact Details browse is on the already-claimed dialog, or the page
+ * still has no phone, email, and street, read the contact card. The bytes go
+ * into the page text the existing extractor and the 30 minute retry already
+ * use. This does not send an alert and does not start another retry loop.
+ */
+async function readHomeLightContactCard(page, actions, opts) {
+  if (!isHomeLightContactBrowse(actions)) return null;
+  let snap = await readContactCardSnapshot(page);
+  if (pageShowsSellerContact(snap.text)) return null;
+  if (teamAlreadyClaimedOnPage(snap.text)) {
+    if (!(await walkClaimedReferral(page, actions, opts))) return null;
+    snap = await readContactCardSnapshot(page);
+  }
+  let found = cardFromSnapshot(snap);
+  if (!found) {
+    const opened = await clickContactCard(page);
+    if (!opened.clicked) return null;
+    const fromDownload = parseVCard(opened.downloadText);
+    if (fromDownload) found = { via: "vcard_download", card: fromDownload };
+    else found = cardFromSnapshot(await readContactCardSnapshot(page));
+  }
+  if (!found) return null;
+  const block = contactCardBlock(found.card);
+  if (!block) return null;
+  if (!(await appendContactBlock(page, block))) return null;
+  return { via: found.via };
+}
+
+async function finishWithContactCard(page, actions, opts, result) {
+  if (!isHomeLightContactBrowse(actions)) return result;
+  try {
+    const card = await readHomeLightContactCard(page, actions, opts);
+    if (!card) return result;
+    console.log(`[render] homelight contact card via ${card.via}`);
+    return {
+      completed: actions.length,
+      ...(result.recovery ? { recovery: result.recovery } : {}),
+      ...(result.actionStartedAt ? { actionStartedAt: result.actionStartedAt } : {}),
+      contactCard: { via: card.via }
+    };
+  } catch {
+    return result;
+  }
+}
+
+/**
  * Run the ordered click/fill sequence. Stops at the FIRST failing action and
  * reports how far it got, so the worker can surface exactly which action broke
  * (a changed page is a permanent error, not a retry). After every action we
@@ -1272,19 +1668,19 @@ export async function performActions(page, actions, opts = {}) {
       await page.waitForLoadState("networkidle", { timeout: NAV_TIMEOUT_MS }).catch(() => {});
       completed++;
     } catch (e) {
-      return {
+      return finishWithContactCard(page, actions, opts, {
         completed,
         ...(recovery ? { recovery } : {}),
         ...(actionStartedAt ? { actionStartedAt } : {}),
         error: condenseError(`${a.kind} "${a.target}": ${String(e?.message ?? e)}`)
-      };
+      });
     }
   }
-  return {
+  return finishWithContactCard(page, actions, opts, {
     completed,
     ...(recovery ? { recovery } : {}),
     ...(actionStartedAt ? { actionStartedAt } : {})
-  };
+  });
 }
 
 /**
@@ -1379,7 +1775,11 @@ export async function runAction(page, a, opts = {}) {
       if (loc) break;
     }
     if (!loc) throw new Error("no matching control on the page");
-    await loc.click({ timeout: ACTION_TIMEOUT_MS });
+    const clickMs =
+      typeof opts.clickTimeoutMs === "number" && opts.clickTimeoutMs > 0
+        ? opts.clickTimeoutMs
+        : ACTION_TIMEOUT_MS;
+    await loc.click({ timeout: clickMs });
     noteDispatch(opts);
   } else if (a.kind === "click_text_while_present") {
     // Wizard-style "Next" loop: click the control as long as it can TAKE a
