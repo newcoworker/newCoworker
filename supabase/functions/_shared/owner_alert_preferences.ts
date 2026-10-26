@@ -25,8 +25,28 @@ export const UNSAVED_ALERT_REPLY =
 const ALWAYS =
   /\b(always|from now on|going forward|moving forward|from here on|every single time|every time|next time|each time|whenever)\b/i;
 const TELL_ME = /\b(let me know|tell me|show me)\b/i;
-const INCLUDE = /\b(include|including|print|add|list|show)\b/i;
 const EVERY_ALERT = /\bevery\b[\s\S]{0,80}\b(alerts?|notifications?|texts?)\b/i;
+
+/**
+ * "include the address" counts. "show them the price" and "add the property
+ * to my CRM" do not: the verb is aimed at a person or a filing system.
+ */
+function includeNearField(text: string): boolean {
+  const pattern =
+    /\b(?:include|including|print|add|list|show)\b(?!\s+(?:them|him|her)\b)(?:\s+\w+){0,6}\s+(?:buyer|seller|lead type|buying|selling|address|property|price|budget|dollar|phone|callback|email|source|website)\b/gi;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text)) !== null) {
+    const after = text.slice(match.index, match.index + match[0].length + 40);
+    if (
+      /\bto\s+(?:my|the|our|their)\s+(?:crm|file|sheet|database)\b/i.test(after) ||
+      /\bprice\s+list\b/i.test(after)
+    ) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
 
 /**
  * "text buyers" and "text the lead" tell the coworker to message someone
@@ -94,10 +114,12 @@ export function parseStandingAlertInstruction(
   // A recurring word (always, every time, next time, from now on, and the
   // same idea in other words), plus a field we can print, plus a sign that
   // the owner wants that field on what they receive: an alert word, "let me
-  // know", or include/show/add. "Always call buyers back" is not that.
-  // "Always mention alerts" names no field, so there is nothing to save.
+  // know", or include/show/add sitting next to the field. "Always call
+  // buyers back", "show them the price list", and "add the property to my
+  // CRM" are not that. "Always mention alerts" names no field.
   const standing = ALWAYS.test(instruction) || EVERY_ALERT.test(instruction);
-  const aboutReceipt = mentionsAlert(instruction) || TELL_ME.test(instruction) || INCLUDE.test(instruction);
+  const aboutReceipt =
+    mentionsAlert(instruction) || TELL_ME.test(instruction) || includeNearField(instruction);
   if (!standing || !aboutReceipt) return null;
   const fields = FIELD_ORDER.filter((field) => FIELD_PATTERNS[field].test(instruction));
   if (fields.length === 0) return null;

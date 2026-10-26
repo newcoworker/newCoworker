@@ -161,9 +161,9 @@ the row at send time and adds the extra fields the owner named (price,
 phone, email, source) when the run has them. "text" counts as an alert
 when it names the message the owner receives ("every text", "in the text",
 "text me"). "text buyers" and "text the lead" do not. Recurring wording
-also counts when the owner includes or shows a field: always, every time,
-next time, from now on, each time, whenever, moving forward, and from here
-on. "Next time let me know" and "tell me this every time" count when they
+also counts when include, show, or add sits next to a field: always, every
+time, next time, from now on, each time, whenever, moving forward, and from
+here on. "Show them the price list" and "add the property to my CRM" do not. "Next time let me know" and "tell me this every time" count when they
 name a field. "text the lead type" (and lead source, phone, email,
 address, or price) still does,
 because those name a field. Lead type and address print

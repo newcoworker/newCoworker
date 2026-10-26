@@ -91,6 +91,9 @@ describe("parseStandingAlertInstruction", () => {
       parseStandingAlertInstruction("Every single time, include whether they are a buyer or a seller")?.fields
     ).toEqual(["lead_type"]);
     expect(parseStandingAlertInstruction("Always call buyers back within an hour")).toBeNull();
+    expect(parseStandingAlertInstruction("Whenever a seller calls, add the property to my CRM")).toBeNull();
+    expect(parseStandingAlertInstruction("Every time a buyer asks, show them the price list")).toBeNull();
+    expect(parseStandingAlertInstruction("Always show the price list")).toBeNull();
     expect(parseStandingAlertInstruction("From now on, tell sellers about our listing fee")).toBeNull();
     expect(parseStandingAlertInstruction("Always mention alerts.")).toBeNull();
     expect(parseStandingAlertInstruction("Always text buyers back")).toBeNull();
