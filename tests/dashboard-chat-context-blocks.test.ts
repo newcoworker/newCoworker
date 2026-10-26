@@ -289,6 +289,17 @@ describe("buildBusinessContextBlock", () => {
     expect(memoryOnly).toContain("# memory.md");
     expect(memoryOnly).not.toContain("# identity.md");
 
+    const priced = await buildBusinessContextBlock(BIZ, {
+      fetchConfig: vi.fn(async () => ({
+        identity_md: "Management is $100 a week. Meta has no minimum.",
+        memory_md: "- Offer: $200 a week\n- Keep replies short"
+      })) as never
+    });
+    expect(priced).toContain("knowledge document wins");
+    expect(priced).not.toContain("$200");
+    expect(priced).toContain("Keep replies short");
+    expect(priced).toContain("$100 a week");
+
     expect(
       await buildBusinessContextBlock(BIZ, {
         fetchConfig: vi.fn(async () => ({ identity_md: "", memory_md: "" })) as never

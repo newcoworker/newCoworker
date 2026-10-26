@@ -192,6 +192,10 @@ describe("OWNER_MEMORY_SYSTEM_PROMPT contract", () => {
     expect(OWNER_MEMORY_SYSTEM_PROMPT).toContain("open or undecided items");
     expect(OWNER_MEMORY_SYSTEM_PROMPT).toContain("wrong, changing, or going away");
     expect(OWNER_MEMORY_SYSTEM_PROMPT).toContain("drops the role they stated");
+    expect(OWNER_MEMORY_SYSTEM_PROMPT).toContain("A correction REPLACES the saved line");
+    expect(composeExtractionInput("msg", { existingBullets: ["Offer: $200 a week"] })).toContain(
+      "CORRECTS"
+    );
     expect(OWNER_MEMORY_SYSTEM_PROMPT).not.toMatch(/strong save\s*signal/i);
   });
 });

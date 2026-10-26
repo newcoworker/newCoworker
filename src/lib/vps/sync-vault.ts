@@ -37,6 +37,10 @@
  */
 
 import { sshExec, type SshExecResult } from "@/lib/hostinger/ssh";
+import {
+  KNOWLEDGE_WINS_LINE,
+  memoryForPrompt
+} from "../../../supabase/functions/_shared/knowledge_precedence";
 import { sshExecPinned } from "@/lib/hostinger/ssh-pinned";
 import { getActiveVpsSshKeyForBusiness, type VpsSshKeyRow } from "@/lib/db/vps-ssh-keys";
 import { getBusinessConfig, type ConfigRow } from "@/lib/db/configs";
@@ -145,16 +149,18 @@ export function buildAgentInstructions(
   config: Pick<ConfigRow, "soul_md" | "identity_md" | "memory_md" | "website_md" | "profile_md">,
   documentsMd: string = ""
 ): string {
-  const parts = [
-    config.identity_md,
-    config.profile_md,
-    config.soul_md,
-    config.website_md,
-    documentsMd,
-    config.memory_md
-  ]
-    .map((s) => (typeof s === "string" ? s.trim() : ""))
-    .filter((s) => s.length > 0);
+  const trim = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
+  const identity = trim(config.identity_md);
+  const profile = trim(config.profile_md);
+  const soul = trim(config.soul_md);
+  const website = trim(config.website_md);
+  const documents = trim(documentsMd);
+  // The stored memory.md file stays the owner's document. The instructions
+  // string drops bullets that contradict the knowledge document, which is
+  // what the customer-facing coworker actually reads.
+  const memory = memoryForPrompt(identity, trim(config.memory_md)).trim();
+  const parts = [identity, profile, soul, website, documents, memory].filter((s) => s.length > 0);
+  if (identity && memory) parts.push(KNOWLEDGE_WINS_LINE);
   if (parts.length === 0) return DEFAULT_AGENT_INSTRUCTIONS_FALLBACK;
   return parts.join("\n\n");
 }

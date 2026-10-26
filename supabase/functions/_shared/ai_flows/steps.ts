@@ -27,6 +27,7 @@ import { withUntextableSmsNote } from "./untextable_sms.ts";
 import { emailContactKey } from "../contact_key.ts";
 import { clipNoAnswerSummaryNote } from "../voice_outbound.ts";
 import { applyLeadFacingSourceNames } from "../leads/public_lead_source.ts";
+import { scrubUnsourcedIndustry } from "./industry_source.ts";
 import {
   WARM_CALL_DEFAULT_RESPONSE_MINUTES,
   WARM_CALL_DEFAULT_SAVE_AS,
@@ -1308,7 +1309,10 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
       }
       // collapseEmpty: an empty personalization var must not leave a broken
       // "Hi !" greeting in the customer-facing text (bug-hunt round 4).
-      const body = renderTemplate(step.body, scope, { collapseEmpty: true }).trim();
+      const body = scrubUnsourcedIndustry(
+        renderTemplate(step.body, scope, { collapseEmpty: true }).trim(),
+        scope
+      );
       if (!body) return { ok: false, error: "send_sms: body is empty after templating" };
       // Leave the vendor name in the body. A plain `to` can be a templated
       // roster number (`{{vars.claimed_agent_phone}}`), and only the worker

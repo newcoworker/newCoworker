@@ -19,6 +19,10 @@
 
 import { getBusinessConfig, patchBusinessConfig } from "@/lib/db/configs";
 import { scheduleVaultSync } from "@/lib/vps/schedule-vault-sync";
+import {
+  stripConflictingBullets,
+  textConflictsWithAuthority
+} from "../../../supabase/functions/_shared/knowledge_precedence";
 
 /** Align with rough vault sizing; very large memory slows Rowboat prefill. */
 export const MEMORY_MD_MAX_CHARS = 14_000;
@@ -150,11 +154,54 @@ export type NextMemoryBuild = {
   archived: boolean;
 };
 
+function appendArchive(archive: string, extra: string): string {
+  if (!extra) return archive;
+  let next = archive.trim() ? `${archive.trimEnd()}\n\n${extra}` : extra;
+  if (next.length > MEMORY_ARCHIVE_MD_MAX_CHARS) {
+    // The archive drops from its HEAD (oldest first), but only at ~200KB,
+    // which is ~14x the active window.
+    next = next.slice(next.length - MEMORY_ARCHIVE_MD_MAX_CHARS);
+  }
+  return next;
+}
+
+function supersededBlock(removed: string[], dateStamp: string): string {
+  if (removed.length === 0) return "";
+  return [`### Superseded (${dateStamp})`, "", ...removed.map((bullet) => `- ${bullet}`)].join("\n");
+}
+
 /**
- * Append bullet lines under a dated heading. On overflow, move the OLDEST
- * whole sections of the prior memory into the archive until the active
- * document fits the cap, nothing is ever destroyed. If the archive itself
- * overflows its (much larger) cap, its oldest content is dropped.
+ * Drop prior bullets that contradict `authority` and file them under a
+ * dated Superseded heading in the archive. Does not append a new block.
+ * When nothing conflicts, `next` is the original `prior` string.
+ */
+function retireConflictingMemory(
+  prior: string,
+  authority: string,
+  now: Date = new Date(),
+  priorArchive: string = ""
+): NextMemoryBuild {
+  const stripped = stripConflictingBullets(prior, authority);
+  if (stripped.removed.length === 0) {
+    return { next: prior, wanted: prior, nextArchive: priorArchive, keptPrior: prior, archived: false };
+  }
+  const note = supersededBlock(stripped.removed, now.toISOString().slice(0, 10));
+  return {
+    next: stripped.kept,
+    wanted: stripped.kept,
+    nextArchive: appendArchive(priorArchive, note),
+    keptPrior: stripped.kept,
+    archived: true
+  };
+}
+
+/**
+ * Append bullet lines under a dated heading. A new bullet that contradicts
+ * an older one replaces it: the old line moves to the archive under
+ * Superseded, even when the active document is under the cap. On overflow,
+ * move the OLDEST whole sections of the remaining memory into the archive
+ * until the active document fits, nothing is ever destroyed. If the archive
+ * itself overflows its (much larger) cap, its oldest content is dropped.
  */
 export function buildNextMemory(
   prior: string,
@@ -166,20 +213,30 @@ export function buildNextMemory(
     return { next: prior, wanted: prior, nextArchive: priorArchive, keptPrior: prior, archived: false };
   }
   const dateStamp = now.toISOString().slice(0, 10);
+  const stripped = stripConflictingBullets(prior, lines.join("\n"));
+  const base = stripped.kept;
+  const supersededNote = supersededBlock(stripped.removed, dateStamp);
   const block = ["", "---", "", `### Owner chat (${dateStamp})`, "", ...lines.map((b) => `- ${b}`)].join(
     "\n"
   );
-  const wanted = prior ? `${prior}\n${block}` : block.trimStart();
+  const wanted = base ? `${base}\n${block}` : block.trimStart();
 
   if (wanted.length <= MEMORY_MD_MAX_CHARS) {
-    return { next: wanted, wanted, nextArchive: priorArchive, keptPrior: prior, archived: false };
+    return {
+      next: wanted,
+      wanted,
+      nextArchive: appendArchive(priorArchive, supersededNote),
+      keptPrior: base,
+      archived: supersededNote.length > 0
+    };
   }
 
   // Overflow: peel whole sections (chunked at line boundaries when a single
-  // section is oversized) off the HEAD of prior into the archive until what
-  // remains + the new block fits. The new block itself is bounded
-  // (<= BULLETS_MAX_CHARS + heading) so it always fits an emptied document.
-  const chunks = splitMemorySections(prior)
+  // section is oversized) off the HEAD of the stripped prior into the
+  // archive until what remains + the new block fits. The new block itself
+  // is bounded (<= BULLETS_MAX_CHARS + heading) so it always fits an
+  // emptied document.
+  const chunks = splitMemorySections(base)
     .flatMap(chunkMemorySection)
     .filter((c) => c.trim().length > 0);
   const evicted: string[] = [];
@@ -196,19 +253,16 @@ export function buildNextMemory(
   }
 
   const next = keptPrior ? `${keptPrior}\n${block}` : block.trimStart();
-
   const evictedText = evicted.join("\n").trim();
-  let nextArchive = priorArchive;
-  if (evictedText) {
-    nextArchive = priorArchive.trim() ? `${priorArchive.trimEnd()}\n\n${evictedText}` : evictedText;
-    if (nextArchive.length > MEMORY_ARCHIVE_MD_MAX_CHARS) {
-      // The archive drops from its HEAD (oldest first), but only at ~200KB,
-      // which is ~14x the active window.
-      nextArchive = nextArchive.slice(nextArchive.length - MEMORY_ARCHIVE_MD_MAX_CHARS);
-    }
-  }
+  const extra = [evictedText, supersededNote].filter((part) => part.length > 0).join("\n\n");
 
-  return { next, wanted, nextArchive, keptPrior, archived: evicted.length > 0 };
+  return {
+    next,
+    wanted,
+    nextArchive: appendArchive(priorArchive, extra),
+    keptPrior,
+    archived: evicted.length > 0 || supersededNote.length > 0
+  };
 }
 
 export type AppendMemoryDeps = {
@@ -243,10 +297,11 @@ export async function appendOwnerMemoryBullets(
   bulletsRaw: string,
   deps: AppendMemoryDeps = {}
 ): Promise<AppendMemoryResult> {
-  /* c8 ignore next 4 -- production defaults; tests inject */
+  /* c8 ignore start -- production defaults; tests inject */
   const fetchConfig = deps.fetchConfig ?? getBusinessConfig;
   const saveConfig = deps.saveConfig ?? patchBusinessConfig;
   const scheduleSync = deps.scheduleSync ?? scheduleVaultSync;
+  /* c8 ignore stop */
   const now = (deps.now ?? (() => new Date()))();
 
   const bulletLines = normalizeBulletLines(bulletsRaw.slice(0, BULLETS_MAX_CHARS));
@@ -284,13 +339,34 @@ export async function appendOwnerMemoryBullets(
   const brandNew = distinct.filter((d) => !priorKeys.has(d.key));
   const restated = distinct.filter((d) => priorKeys.has(d.key));
 
+  const authority = distinct.map((d) => d.line).join("\n");
   const probe = buildNextMemory(prior, distinct.map((d) => d.line), now, priorArchive);
   const survivingPriorKeys = existingMemoryKeys(probe.keptPrior);
-  const rescued = restated.filter((d) => !survivingPriorKeys.has(d.key));
+  // A line missing from keptPrior because the new text contradicts it must
+  // stay retired. Rescuing it would write the stale price back.
+  const rescued = restated.filter(
+    (d) => !survivingPriorKeys.has(d.key) && !textConflictsWithAuthority(d.line, authority)
+  );
 
   const savedBullets = [...brandNew, ...rescued].map((d) => d.line);
 
   if (savedBullets.length === 0) {
+    const retired = retireConflictingMemory(prior, authority, now, priorArchive);
+    if (retired.archived) {
+      await saveConfig(businessId, {
+        memory_md: retired.next,
+        memory_archive_md: retired.nextArchive
+      });
+      scheduleSync(businessId);
+      return {
+        appended: true,
+        savedBullets: [],
+        skippedDuplicates: bulletLines.length,
+        memoryChars: retired.next.length,
+        truncated: true,
+        archivedChars: retired.nextArchive.length
+      };
+    }
     return {
       appended: false,
       savedBullets: [],

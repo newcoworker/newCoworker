@@ -62,6 +62,7 @@ and is **not** part of any automated path.
 | `amy-lead-alert-type-address.ts` | Adds a lead-type line and a full-address line to the $1M+ `ownerDirectTemplate` and to every "no agent claimed" template on ReferralExchange Lead and New Lead Intake. The platform header already injects those facts at send time; this keeps the stored templates honest. `--business <uuid>` required. Idempotent, dry-run by default, ledger-recorded. Does not text anyone. Merge does not apply it. |
 | `apply-pending-alert-preferences.ts` | Saves open `owner_sms_deferred_asks` whose text is a standing "always include …" alert instruction into `owner_standing_preferences`, then stamps `consumed_at`. Asks that do not match stay open. Does not send a text. Optional `--business <uuid>`. Idempotent, dry-run by default, ledger-recorded. Merge does not apply it. |
 | `amy-standing-alert-preferences.ts` | Writes two standing preferences: every lead alert says Buyer or Seller, and RealEstateAgents.com leads plus $1M+ lead alerts include the full property address. `--business <uuid>` required. Idempotent, dry-run by default, ledger-recorded. Does not text anyone. Merge does not apply it. |
+| `patch-kyp-pricing-memory.ts` | Replaces stale weekly-price and Meta-minimum bullets in memory_md, retires `minimum_ad_spend` in favor of `recommended_ad_spend`, and pins a pricing note on `--contact`. `--business <uuid>` and `--contact <uuid>` required. Idempotent, dry-run by default, ledger-recorded. Does not text anyone. Merge does not apply it. |
 
 ## Removed
 

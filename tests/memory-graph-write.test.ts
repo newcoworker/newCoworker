@@ -13,6 +13,7 @@ import {
   mergePatch,
   normalizeEmail,
   normalizePhone,
+  replaceActiveLiteralFact,
   resolveEntity
 } from "@/lib/memory/graph-write";
 
@@ -650,5 +651,129 @@ describe("applyGraphExtraction", () => {
       deps
     );
     expect(deps.insertFactSpy.mock.calls[0][0]).toMatchObject({ source_text: "" });
+  });
+});
+
+describe("replaceActiveLiteralFact", () => {
+  const subject = "aaaaaaaa-0000-4000-8000-000000000001";
+
+  it("inserts the replacement and supersedes the old predicate, leaving a higher-trust fact", async () => {
+    const oldMin = factRow({
+      id: "ffffffff-0000-4000-8000-000000000010",
+      predicate: "minimum_ad_spend",
+      object_value: "$30/day",
+      trust: 3
+    });
+    const oldRec = factRow({
+      id: "ffffffff-0000-4000-8000-000000000011",
+      predicate: "recommended_ad_spend",
+      object_value: "$50/day",
+      trust: 3
+    });
+    const high = factRow({
+      id: "ffffffff-0000-4000-8000-000000000012",
+      predicate: "recommended_ad_spend",
+      object_value: "owner locked",
+      trust: 4
+    });
+    const inserted = factRow({
+      id: "ffffffff-0000-4000-8000-000000000099",
+      predicate: "recommended_ad_spend",
+      object_value: "$25-30/day (no Meta minimum)"
+    });
+    const edge = factRow({
+      id: "ffffffff-0000-4000-8000-000000000013",
+      predicate: "recommended_ad_spend",
+      object_entity_id: "bbbbbbbb-0000-4000-8000-000000000001",
+      object_value: "$25-30/day (no Meta minimum)"
+    });
+    const nullLiteral = factRow({
+      id: "ffffffff-0000-4000-8000-000000000014",
+      predicate: "recommended_ad_spend",
+      object_entity_id: null,
+      object_value: null
+    });
+    const listFacts = vi.fn(async (_businessId: string, _subjectId: string, predicate: string) =>
+      predicate === "recommended_ad_spend" ? [edge, oldRec, high, nullLiteral] : [oldMin]
+    );
+    const insertFact = vi.fn(async () => inserted);
+    const supersedeFacts = vi.fn(async (ids: string[], by: string) => {
+      void ids;
+      void by;
+    });
+    const touchFact = vi.fn(async () => undefined);
+    const result = await replaceActiveLiteralFact(
+      BIZ,
+      {
+        subjectEntityId: subject,
+        retirePredicate: "minimum_ad_spend",
+        predicate: "recommended_ad_spend",
+        objectValue: "$25-30/day (no Meta minimum)",
+        sourceText: "ad spend"
+      },
+      { listFacts, insertFact, supersedeFacts, touchFact }
+    );
+    expect(result).toEqual({ factId: inserted.id, retired: 4, inserted: true });
+    expect(touchFact).not.toHaveBeenCalled();
+    const retiredIds = supersedeFacts.mock.calls[0]?.[0] ?? [];
+    expect(retiredIds).toEqual(expect.arrayContaining([oldMin.id, oldRec.id, nullLiteral.id]));
+    expect(retiredIds).not.toContain(high.id);
+  });
+
+  it("touches an identical object and still retires the old predicate", async () => {
+    const same = factRow({
+      id: "ffffffff-0000-4000-8000-000000000020",
+      predicate: "recommended_ad_spend",
+      object_value: "$25-30/day (no Meta minimum)",
+      trust: 3
+    });
+    const oldMin = factRow({
+      id: "ffffffff-0000-4000-8000-000000000021",
+      predicate: "minimum_ad_spend",
+      object_value: "$30/day",
+      trust: 3
+    });
+    const listFacts = vi.fn(async (_businessId: string, _subjectId: string, predicate: string) =>
+      predicate === "recommended_ad_spend" ? [same] : [oldMin]
+    );
+    const supersedeFacts = vi.fn(async () => undefined);
+    const touchFact = vi.fn(async () => undefined);
+    const result = await replaceActiveLiteralFact(
+      BIZ,
+      {
+        subjectEntityId: subject,
+        retirePredicate: "minimum_ad_spend",
+        predicate: "recommended_ad_spend",
+        objectValue: "$25-30/day (no Meta minimum)",
+        sourceText: "ad spend"
+      },
+      { listFacts, insertFact: vi.fn(), supersedeFacts, touchFact }
+    );
+    expect(result).toEqual({ factId: same.id, retired: 1, inserted: false });
+    expect(touchFact).toHaveBeenCalledWith(same.id);
+    expect(supersedeFacts).toHaveBeenCalledWith([oldMin.id], same.id);
+  });
+
+  it("does not supersede when the only active fact is the one just confirmed", async () => {
+    const same = factRow({
+      predicate: "recommended_ad_spend",
+      object_value: "$25-30/day (no Meta minimum)"
+    });
+    const listFacts = vi.fn(async () => [same]);
+    const supersedeFacts = vi.fn();
+    const result = await replaceActiveLiteralFact(
+      BIZ,
+      {
+        subjectEntityId: subject,
+        retirePredicate: "recommended_ad_spend",
+        predicate: "recommended_ad_spend",
+        objectValue: "  $25-30/day (no Meta minimum) ",
+        sourceText: "again"
+      },
+      { listFacts, supersedeFacts, touchFact: vi.fn(async () => undefined), insertFact: vi.fn() }
+    );
+    expect(result).toEqual({ factId: same.id, retired: 0, inserted: false });
+    expect(supersedeFacts).not.toHaveBeenCalled();
+    expect(listFacts).toHaveBeenCalledTimes(1);
   });
 });

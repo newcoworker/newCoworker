@@ -39,6 +39,7 @@ import {
   edgeIsVpsReadMode,
   edgeReadMovedRowsOrNull
 } from "./residency.ts";
+import { formatOwnerManualContext, isOwnerManualSmsSource } from "./owner_manual_context.ts";
 
 /** How far back an interaction still counts as recent context. */
 export const CONTACT_TIMELINE_LOOKBACK_HOURS = 72;
@@ -330,6 +331,82 @@ export async function loadContactTimeline(
     return formatContactTimeline(events);
   } catch (e) {
     console.error("loadContactTimeline", e);
+    return null;
+  }
+}
+
+type OwnerManualLogRow = {
+  created_at?: string | null;
+  body?: string | null;
+  source?: string | null;
+  to_e164?: string | null;
+};
+
+/**
+ * Owner-written texts already sent to this contact (MCP, dashboard compose,
+ * the public API, an owner relay). Continued threads do not reload the full
+ * timeline, and Rowboat's own history never contains these sends, so the
+ * next lead reply would contradict a correction it cannot see.
+ *
+ * Best-effort. A box that has not picked up the source column returns null
+ * rather than failing the turn. Source is filtered here, not in SQL.
+ */
+export async function loadOwnerManualContext(
+  supabase: AnyClient,
+  businessId: string,
+  contactE164: string
+): Promise<string | null> {
+  if (!contactE164) return null;
+  try {
+    const sinceIso = new Date(
+      Date.now() - CONTACT_TIMELINE_LOOKBACK_HOURS * 3_600_000
+    ).toISOString();
+    const vpsRead = await edgeIsVpsReadMode(supabase, businessId);
+    const numbers = new Set(await resolveContactNumbers(supabase, businessId, contactE164));
+    let rows: OwnerManualLogRow[] | null;
+    if (vpsRead) {
+      rows = await edgeReadMovedRowsOrNull<OwnerManualLogRow>(supabase, businessId, {
+        table: "sms_outbound_log",
+        columns: ["created_at", "body", "source", "to_e164"],
+        filters: [
+          { column: "business_id", op: "eq", value: businessId },
+          { column: "to_e164", op: "in", value: [...numbers] },
+          { column: "deleted_at", op: "is", value: null },
+          { column: "created_at", op: "gte", value: sinceIso }
+        ],
+        order: [{ column: "created_at", ascending: false }],
+        limit: 40
+      });
+    } else {
+      const outbound = await supabase
+        .from("sms_outbound_log")
+        .select("created_at, body, source, to_e164")
+        .eq("business_id", businessId)
+        .in("to_e164", [...numbers])
+        .is("deleted_at", null)
+        .gte("created_at", sinceIso)
+        .order("created_at", { ascending: false })
+        .limit(40);
+      if (outbound.error) {
+        console.error("contact_context: owner manual lookup", outbound.error);
+        return null;
+      }
+      rows = (outbound.data ?? []) as OwnerManualLogRow[];
+    }
+    if (!rows) return null;
+    const picked = rows.filter(
+      (row) =>
+        typeof row.to_e164 === "string" &&
+        numbers.has(row.to_e164) &&
+        isOwnerManualSmsSource(row.source) &&
+        typeof row.body === "string" &&
+        typeof row.created_at === "string"
+    );
+    return formatOwnerManualContext(
+      picked.map((row) => ({ at: row.created_at as string, body: row.body as string }))
+    );
+  } catch (err) {
+    console.error("contact_context: owner manual lookup", err);
     return null;
   }
 }

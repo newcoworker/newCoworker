@@ -83,6 +83,11 @@ export const OWNER_MEMORY_SYSTEM_PROMPT = [
   "coworker line, the number customers call), keep that role in the same bullet",
   "as the number. Never save a bare number that drops the role they stated.",
   "",
+  "A correction REPLACES the saved line. When the owner changes a price, a",
+  "minimum, or a policy that memory already holds, save=true and output the new",
+  "wording. The store drops the older conflicting bullet. Do not skip a",
+  "correction because a different version is already saved.",
+  "",
   "When save=true, rewrite the content as concise, standalone lines (one item",
   "per bullet), preserving names, phone numbers, and other specifics EXACTLY as",
   "the OWNER gave them. When save=false, return an empty bullets array. Respond",
@@ -169,8 +174,10 @@ export function composeExtractionInput(
   const existing = (opts.existingBullets ?? []).map((b) => String(b).trim()).filter(Boolean);
   if (existing.length > 0) {
     parts.push(
-      "ALREADY SAVED IN MEMORY (do NOT output any of these again; only output " +
-        "genuinely NEW items):\n" +
+      "ALREADY SAVED IN MEMORY (do NOT output these again when nothing changed. " +
+        "DO output a bullet when the owner CORRECTS one: a different price, a lifted " +
+        "minimum, or a policy that contradicts a saved line. That new bullet replaces " +
+        "the old one):\n" +
         existing.map((b) => `- ${b}`).join("\n")
     );
   }
