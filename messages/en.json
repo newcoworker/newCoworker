@@ -3105,6 +3105,12 @@
       "undoHelp": "Undo lets future follow-ups include them. It does not restart follow-ups that were already stopped.",
       "undoFailed": "Could not undo. Try again."
     },
+    "neverAutoFollowUp": {
+      "title": "Never auto follow up",
+      "body": "Call-end follow-up automations skip this contact. If they text or call, your AI coworker still answers.",
+      "saving": "Saving...",
+      "saveFailed": "Could not save. Try again."
+    },
     "billing": {
       "title": "Billing",
       "subtitle": "Plan, voice minutes, and top-up packs",

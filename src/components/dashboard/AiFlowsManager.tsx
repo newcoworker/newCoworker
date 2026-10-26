@@ -168,6 +168,7 @@ const CHANNEL_LABELS: Record<FlowTrigger["channel"], string> = {
   tag_changed: "Tag added / removed on a contact",
   owner_assigned: "Contact assigned an owner",
   birthday: "Contact's birthday",
+  inbound_call_completed: "Inbound call ended",
   voice: "Voice call routing"
 };
 
@@ -249,6 +250,8 @@ type EditorState = {
   birthdayTime: string;
   /** birthday trigger: IANA zone ("" = the business timezone). */
   birthdayTimezone: string;
+  /** inbound_call_completed: days before the same phone can enroll again. */
+  reenrollAfterDays: number;
   /** Flow-level drip pacing: minutes between bulk-enqueued runs (null = off). */
   dripIntervalMinutes: number | null;
   /**
@@ -309,6 +312,7 @@ function emptyEditor(): EditorState {
     tagChangedChange: "added",
     birthdayTime: "09:00",
     birthdayTimezone: "",
+    reenrollAfterDays: 60,
     dripIntervalMinutes: null,
     extraTriggers: [],
     editingTriggerIndex: 0,
@@ -365,6 +369,7 @@ function triggerToEditorFields(trigger: FlowTrigger): Pick<
   | "tagChangedChange"
   | "birthdayTime"
   | "birthdayTimezone"
+  | "reenrollAfterDays"
 > {
   const base = {
     channel: trigger.channel,
@@ -389,7 +394,8 @@ function triggerToEditorFields(trigger: FlowTrigger): Pick<
     tagChangedTag: "",
     tagChangedChange: "added" as const,
     birthdayTime: "09:00",
-    birthdayTimezone: ""
+    birthdayTimezone: "",
+    reenrollAfterDays: 60
   };
   switch (trigger.channel) {
     case "sms":
@@ -437,6 +443,12 @@ function triggerToEditorFields(trigger: FlowTrigger): Pick<
         conditions: trigger.conditions,
         birthdayTime: trigger.time ?? "09:00",
         birthdayTimezone: trigger.timezone ?? ""
+      };
+    case "inbound_call_completed":
+      return {
+        ...base,
+        conditions: trigger.conditions,
+        reenrollAfterDays: trigger.reenrollAfterDays ?? 60
       };
     case "calendar":
       return {
@@ -827,6 +839,14 @@ function editorTrigger(s: EditorState): FlowTrigger {
         ...(s.birthdayTimezone.trim() ? { timezone: s.birthdayTimezone.trim() } : {}),
         conditions: sanitizeConditions(s.conditions)
       };
+    case "inbound_call_completed": {
+      const days = s.reenrollAfterDays;
+      return {
+        channel: "inbound_call_completed",
+        conditions: sanitizeConditions(s.conditions),
+        ...(Number.isInteger(days) && days >= 1 && days !== 60 ? { reenrollAfterDays: days } : {})
+      };
+    }
     case "calendar":
       return {
         channel: "calendar",
@@ -2537,6 +2557,36 @@ export function AiFlowsManager({
               Conditions below match the contact&apos;s name, phone, email, and tags.
             </p>
           )}
+          {editor.channel === "inbound_call_completed" && (
+            <div className="space-y-2">
+              <div>
+                <label className={labelClass}>Do not enroll the same phone again for (days)</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={3650}
+                  className={inputClass}
+                  value={editor.reenrollAfterDays}
+                  onChange={(ev) => {
+                    const n = Number(ev.target.value);
+                    setEditor({
+                      ...editor,
+                      reenrollAfterDays: Number.isInteger(n) && n >= 1 && n <= 3650 ? n : 60
+                    });
+                  }}
+                />
+              </div>
+              <p className="text-[11px] text-parchment/40">
+                Runs when an inbound AI call ends, the caller said something, and the call
+                lasted at least 10 seconds. The same phone is not enrolled again until this
+                many days have passed (60 if you leave the default). Turn off Allow re-entry
+                to never enroll them again. A long silent call alerts you instead of
+                texting the caller. A greeting should use the caller&apos;s name and leave it
+                blank when there is none, so it reads &quot;Hi, thanks&quot; rather than a
+                stand-in name.
+              </p>
+            </div>
+          )}
           {editor.channel === "tag_changed" && (
             <div className="space-y-2">
               <div className="grid grid-cols-2 gap-2">
@@ -2866,7 +2916,8 @@ export function AiFlowsManager({
             editor.channel === "contact_created" ||
             editor.channel === "tag_changed" ||
             editor.channel === "owner_assigned" ||
-            editor.channel === "birthday") && (
+            editor.channel === "birthday" ||
+            editor.channel === "inbound_call_completed") && (
             <button
               onClick={() =>
                 setEditor({ ...editor, conditions: [...editor.conditions, { type: "contains", value: "" }] })

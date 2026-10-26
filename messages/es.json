@@ -3105,6 +3105,12 @@
       "undoHelp": "Deshacer permite que los seguimientos futuros la incluyan. No reanuda los que ya se detuvieron.",
       "undoFailed": "No se pudo deshacer. Inténtalo de nuevo."
     },
+    "neverAutoFollowUp": {
+      "title": "Nunca dar seguimiento automático",
+      "body": "Las automatizaciones de seguimiento al terminar una llamada omiten este contacto. Si escribe o llama, tu coworker de IA sigue respondiendo.",
+      "saving": "Guardando...",
+      "saveFailed": "No se pudo guardar. Inténtalo de nuevo."
+    },
     "billing": {
       "title": "Facturación",
       "subtitle": "Plan, minutos de voz y paquetes de recarga",

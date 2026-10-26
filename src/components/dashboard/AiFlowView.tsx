@@ -31,6 +31,7 @@ const CHANNEL_LABELS: Record<FlowTrigger["channel"], string> = {
   tag_changed: "Tag added / removed on a contact",
   owner_assigned: "Contact assigned an owner",
   birthday: "Contact's birthday",
+  inbound_call_completed: "Inbound call ended",
   voice: "Voice call routing"
 };
 
@@ -228,6 +229,15 @@ function TriggerView({
           <Row
             label="Sends at"
             value={`${trigger.time ?? "09:00"}${trigger.timezone ? ` (${trigger.timezone})` : " (business timezone)"}`}
+          />
+          <ConditionsView conditions={trigger.conditions} />
+        </>
+      )}
+      {trigger.channel === "inbound_call_completed" && (
+        <>
+          <Row
+            label="Enroll again after"
+            value={`${trigger.reenrollAfterDays ?? 60} days (sooner is blocked; Allow re-entry off means never)`}
           />
           <ConditionsView conditions={trigger.conditions} />
         </>

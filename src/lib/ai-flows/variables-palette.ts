@@ -62,7 +62,8 @@ const MESSAGE_CHANNELS = new Set([
   "webhook",
   "manual",
   "calendar",
-  "birthday"
+  "birthday",
+  "inbound_call_completed"
 ]);
 
 /** Channel-specific trigger fields, beyond the common trio. */
@@ -123,6 +124,12 @@ function channelFields(channel: string): VariablePaletteEntry[] {
     case "birthday":
       return [
         entry("{{trigger.contact_name}}", "the birthday contact's name", "contact_name")
+      ];
+    case "inbound_call_completed":
+      return [
+        entry("{{trigger.contact_name}}", "the caller's name, empty when we do not have one", "contact_name"),
+        entry("{{trigger.contact_email}}", "the caller's email"),
+        entry("{{trigger.from}}", "the caller's phone number")
       ];
     default:
       return [];

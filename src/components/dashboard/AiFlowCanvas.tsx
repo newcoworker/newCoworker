@@ -355,6 +355,8 @@ function triggerHeadline(trigger: FlowTrigger): string {
       return "Contact assigned an owner";
     case "birthday":
       return `Contact's birthday (at ${trigger.time ?? "09:00"})`;
+    case "inbound_call_completed":
+      return "Inbound call ended";
     case "voice":
       return trigger.direction === "outbound" ? "Outbound call (AI talks)" : "Inbound call";
   }

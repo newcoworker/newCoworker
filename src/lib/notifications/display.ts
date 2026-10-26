@@ -94,7 +94,7 @@ export function notificationLink(n: NotificationLike): NotificationLink {
   // keys on the transcript row UUID, NOT Telnyx's call_control_id, whose
   // literal ":" gets mangled in the routing layer (see
   // lib/db/voice-transcripts.getTranscriptById).
-  if (kind === "voice_capture" || kind === "voice_team_notify") {
+  if (kind === "voice_capture" || kind === "voice_team_notify" || kind === "silent_inbound_call") {
     const transcriptId = readUuid(p, "transcriptId");
     if (transcriptId) {
       return { href: `/dashboard/calls/${transcriptId}`, label: "Open call" };

@@ -1714,6 +1714,7 @@ function isExecutableTrigger(trigger: Record<string, unknown> | undefined): bool
     case "tag_changed":
     case "owner_assigned":
     case "birthday":
+    case "inbound_call_completed":
       if (!Array.isArray(trigger.conditions)) return false;
       break;
     case "schedule": {
