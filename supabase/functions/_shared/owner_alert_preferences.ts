@@ -30,9 +30,9 @@ const EVERY_ALERT = /\bevery\b[\s\S]{0,80}\b(alerts?|notifications?|texts?)\b/i;
 /**
  * "include the address" counts. Listing a property, showing a buyer a price,
  * "show them", and "add the property to my CRM" do not. Extra field words
- * still count as the same filing phrase ("property address to my CRM").
- * A later sentence that is not more field words cannot cancel an earlier
- * include.
+ * still count as the same filing phrase, including a comma or a possessive
+ * ("property, address" and "property's address"). A later sentence that is
+ * not more field words cannot cancel an earlier include.
  */
 function includeNearField(text: string): boolean {
   const field =
@@ -44,7 +44,13 @@ function includeNearField(text: string): boolean {
     "gi"
   );
   const filing = new RegExp(
-    `^(?:(?:\\s+(?:or|and))?\\s+(?:the|a|an|their|its|full|complete|entire)?\\s*(?:${moreField})\\b)*\\W{0,3}to\\s+(?:my|the|our|their)\\s+(?:crm|file|sheet|database)\\b`,
+    "^(?:" +
+      "(?:'s)?" +
+      "[\\s,;]+" +
+      "(?:(?:and|or)\\b[\\s,;]*)?" +
+      "(?:(?:the|a|an|their|its|full|complete|entire)\\s+)?" +
+      `(?:${moreField})\\b` +
+      ")*\\W{0,3}to\\s+(?:my|the|our|their)\\s+(?:crm|file|sheet|database)\\b",
     "i"
   );
   let match: RegExpExecArray | null;

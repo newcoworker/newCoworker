@@ -96,6 +96,13 @@ describe("parseStandingAlertInstruction", () => {
     expect(parseStandingAlertInstruction("Always add the buyer phone to my CRM")).toBeNull();
     expect(parseStandingAlertInstruction("Always add the property price to my CRM")).toBeNull();
     expect(parseStandingAlertInstruction("Always add buyer or seller to my CRM")).toBeNull();
+    expect(parseStandingAlertInstruction("Always add the property's address to my CRM")).toBeNull();
+    expect(parseStandingAlertInstruction("Always add the property, the address, and the price to my CRM")).toBeNull();
+    expect(parseStandingAlertInstruction("Always include the price, the address, and the phone.")?.fields).toEqual([
+      "address",
+      "price",
+      "phone"
+    ]);
     expect(parseStandingAlertInstruction("Every time a buyer asks, show them the price list")).toBeNull();
     expect(parseStandingAlertInstruction("Always show the price list")).toBeNull();
     expect(parseStandingAlertInstruction("Always list the property")).toBeNull();
@@ -103,6 +110,9 @@ describe("parseStandingAlertInstruction", () => {
     expect(parseStandingAlertInstruction("Always include the address and add the property to my CRM.")?.fields).toEqual([
       "address"
     ]);
+    expect(
+      parseStandingAlertInstruction("Always include the address, and add the property to my CRM.")?.fields
+    ).toEqual(["address"]);
     expect(parseStandingAlertInstruction("From now on, tell sellers about our listing fee")).toBeNull();
     expect(parseStandingAlertInstruction("Always mention alerts.")).toBeNull();
     expect(parseStandingAlertInstruction("Always text buyers back")).toBeNull();
