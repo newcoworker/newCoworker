@@ -74,6 +74,7 @@ type ContactSnap = {
 type FlowRow = {
   id: string;
   enabled?: boolean;
+  deleted_at?: string | null;
   definition?: {
     trigger?: { channel?: unknown; conditions?: unknown; reenrollAfterDays?: unknown };
     triggers?: Array<{ channel?: unknown; conditions?: unknown; reenrollAfterDays?: unknown }>;
@@ -298,9 +299,8 @@ async function loadFlows(db: AnyClient, businessId: string): Promise<FlowRow[] |
   for (let offset = 0; ; offset += FLOW_PAGE) {
     const { data, error } = await db
       .from("ai_flows")
-      .select("id, enabled, definition")
+      .select("id, enabled, deleted_at, definition")
       .eq("business_id", businessId)
-      .is("deleted_at", null)
       .or(
         "definition->trigger->>channel.eq.inbound_call_completed,definition->trigger->>channel.eq.contact_created,definition->triggers.not.is.null"
       )
@@ -554,12 +554,17 @@ export async function handleInboundCallCompleted(
 
   const flows = await loadFlows(db, input.businessId);
   if (!flows) return skipped("flows_unreadable");
-  // Disabled rows stay in the page so a Voice Capture flow the owner
-  // turned off still counts as a prior text. `enabled` is selected because
-  // a missing field is not false: without the column every turned-off
-  // call-end flow would still enroll. Candidates themselves must be enabled.
+  // Turned-off and deleted rows stay in the page so a Voice Capture flow
+  // that no longer sends still counts as a prior text. Both columns are
+  // selected: a missing `enabled` is not false, and a missing `deleted_at`
+  // is not a timestamp, so leaving either off would enroll a flow the
+  // owner had already stopped. Candidates themselves must be enabled and
+  // not deleted.
   const candidates = flows.filter(
-    (row) => row.enabled !== false && inboundTriggers(row.definition).length > 0
+    (row) =>
+      row.enabled !== false &&
+      row.deleted_at == null &&
+      inboundTriggers(row.definition).length > 0
   );
   if (candidates.length === 0) return skipped("no_flow");
 

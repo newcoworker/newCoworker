@@ -25,6 +25,7 @@ type Result = { data?: unknown; error?: { message?: string; code?: string } | nu
 function makeDb(results: Result[]) {
   const calls: string[] = [];
   const selects: string[] = [];
+  const isFilters: string[] = [];
   const gte: string[] = [];
   const ors: string[] = [];
   const ranges: string[] = [];
@@ -41,7 +42,6 @@ function makeDb(results: Result[]) {
       "update",
       "eq",
       "neq",
-      "is",
       "not",
       "order",
       "limit",
@@ -52,6 +52,10 @@ function makeDb(results: Result[]) {
     }
     builder.select = (cols: string) => {
       selects.push(`${table}:${cols}`);
+      return builder;
+    };
+    builder.is = (col: string, val: unknown) => {
+      isFilters.push(`${table}:${col}=${String(val)}`);
       return builder;
     };
     builder.or = (expr: string) => {
@@ -81,6 +85,7 @@ function makeDb(results: Result[]) {
     },
     calls,
     selects,
+    isFilters,
     gte,
     ors,
     ranges,
@@ -950,6 +955,52 @@ describe("handleInboundCallCompleted", () => {
     expect(
       (await handleInboundCallCompleted(off.db, { businessId: BIZ, transcriptId: TRANSCRIPT, nowMs: NOW })).reason
     ).toBe("no_flow");
-    expect(off.selects).toContain("ai_flows:id, enabled, definition");
+    expect(off.selects).toContain("ai_flows:id, enabled, deleted_at, definition");
+    expect(off.isFilters.some((filter) => filter.startsWith("ai_flows:deleted_at"))).toBe(false);
+
+    const removed = makeDb([
+      transcript(),
+      turns(),
+      ...exclusions(),
+      contact({ tags: ["Voice Capture"] }),
+      { data: [{ ...flow(), deleted_at: "2026-10-01T00:00:00.000Z" }], error: null }
+    ]);
+    expect(
+      (await handleInboundCallCompleted(removed.db, { businessId: BIZ, transcriptId: TRANSCRIPT, nowMs: NOW })).reason
+    ).toBe("no_flow");
+
+    const deletedCapture = makeDb([
+      transcript(),
+      turns(),
+      ...exclusions(),
+      contact({ tags: ["Voice Capture"] }),
+      {
+        data: [
+          flow(),
+          {
+            id: OTHER,
+            deleted_at: "2026-10-01T00:00:00.000Z",
+            definition: {
+              trigger: {
+                channel: "contact_created",
+                conditions: [{ type: "contains", value: "Voice Capture" }]
+              }
+            }
+          }
+        ],
+        error: null
+      },
+      { data: [], error: null },
+      { data: [prior(OTHER, 4)], error: null }
+    ]);
+    expect(
+      (
+        await handleInboundCallCompleted(deletedCapture.db, {
+          businessId: BIZ,
+          transcriptId: TRANSCRIPT,
+          nowMs: NOW
+        })
+      ).reason
+    ).toBe("reenroll_window");
   });
 });
