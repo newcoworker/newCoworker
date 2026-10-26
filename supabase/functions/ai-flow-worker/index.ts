@@ -206,6 +206,21 @@ import {
   isHomeLightClaimClick,
   skipClaimClickAfterInboundCall
 } from "../_shared/ai_flows/homelight_claim.ts";
+import {
+  HOMELIGHT_CONTACT_MISSING_VAR,
+  HOMELIGHT_CONTACT_RETRY_ATTEMPT_VAR,
+  HOMELIGHT_CONTACT_RETRY_STARTED_VAR,
+  contactBrowseFailureIsTerminal,
+  contactBrowseRequest,
+  contactDetailsComplete,
+  contactRetrySendsOwnerAlert,
+  decideHomeLightContactRetry,
+  findHomeLightContactEmailStep,
+  homeLightContactExhaustedLog,
+  isHomeLightContactDetailsStep,
+  isHomeLightDetailsNotify,
+  readContactRetryState
+} from "../_shared/ai_flows/homelight_contact_retry.ts";
 import { flowDealsInLeadPhone, ownershipLeadPhone } from "../_shared/ai_flows/claim_owner_gate.ts";
 import {
   applyStandardLeadHeader,
@@ -664,6 +679,11 @@ type Scope = {
   // every referral in between (Amy C., 2026-08-14). Derived only;
   // buildContext omits it.
   dealsInLeadPhone?: boolean;
+  /**
+   * The flow definition for this claim. Derived only. buildContext omits it.
+   * The HomeLight contact retry uses it to find the referral email step.
+   */
+  definition?: AiFlowDefinition;
 };
 
 serve(async (req: Request): Promise<Response> => {
@@ -895,7 +915,8 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
     // A test run must finish in seconds: its sends are simulated anyway, so
     // the business-hours gate (which would defer the run to the next open
     // slot) is skipped entirely.
-    ...(def.timeWindow && !testMode ? { timeWindow: def.timeWindow } : {})
+    ...(def.timeWindow && !testMode ? { timeWindow: def.timeWindow } : {}),
+    definition: def
   };
   // asRecord copied the vars. Alert stamps and the follow-up have to land
   // on the object buildContext persists.
@@ -3276,8 +3297,22 @@ async function runStep(
     case "run_agent":
       return runAgentStep(scope, run, action);
     case "notify_owner":
+      if (skipHomeLightDetailsNotify(scope, step)) {
+        return {
+          kind: "ok",
+          skipped: true,
+          result: { skipped: "contact_details_missing" }
+        };
+      }
       return notifyOwnerStep(supabase, run, index, action);
     case "notify_lead_owner":
+      if (skipHomeLightDetailsNotify(scope, step)) {
+        return {
+          kind: "ok",
+          skipped: true,
+          result: { skipped: "contact_details_missing" }
+        };
+      }
       return notifyLeadOwnerStep(supabase, run, index, scope, action);
     case "arm_voice_transfer":
       return armVoiceTransferStep(supabase, run, scope, action);
@@ -3307,6 +3342,9 @@ async function runStep(
     case "browse_action":
       // step.id keys the chained-sweep progress var and the published
       // `<id>_updated`/`<id>_left` vars, edit-proof the way route_step_id is.
+      if (isHomeLightContactDetailsStep(step)) {
+        return runHomeLightContactDetails(supabase, run, index, scope, action, step.id);
+      }
       return browseActionStep(supabase, run, index, scope, action, step.id);
     case "recall_url":
       return recallUrlStep(supabase, run, scope, action);
@@ -5323,6 +5361,171 @@ async function docExtractStep(
   };
 }
 
+function clearHomeLightContactRetry(scope: Scope): void {
+  delete scope.vars[HOMELIGHT_CONTACT_RETRY_STARTED_VAR];
+  delete scope.vars[HOMELIGHT_CONTACT_RETRY_ATTEMPT_VAR];
+  delete scope.vars[HOMELIGHT_CONTACT_MISSING_VAR];
+}
+
+function skipHomeLightDetailsNotify(scope: Scope, step: FlowStep): boolean {
+  return scope.vars[HOMELIGHT_CONTACT_MISSING_VAR] === "yes" && isHomeLightDetailsNotify(step);
+}
+
+/**
+ * The referral email the flow already knows how to read. A miss or a throw
+ * that is not a spend cap leaves the vars as they are so the window can
+ * keep waiting. A spend cap stops the loop: another pass would spend again.
+ */
+async function tryHomeLightContactEmail(
+  supabase: Supabase,
+  run: RunRow,
+  scope: Scope
+): Promise<void> {
+  const emailStep = findHomeLightContactEmailStep(scope.definition);
+  if (!emailStep) return;
+  let planned: ReturnType<typeof planStep>;
+  try {
+    planned = planStep(emailStep as FlowStep, scope);
+  } catch {
+    return;
+  }
+  if (!planned || !planned.ok || planned.action.kind !== "email_extract") return;
+  try {
+    const outcome = await emailExtractStep(supabase, run, scope, planned.action);
+    if (outcome.kind === "fail" && contactBrowseFailureIsTerminal(outcome.error)) {
+      throw new Error(outcome.error);
+    }
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    if (contactBrowseFailureIsTerminal(message)) throw e;
+  }
+}
+
+/**
+ * HomeLight Contact Details. The website and the referral email are both
+ * retried, with backoff, for HOMELIGHT_CONTACT_RETRY_WINDOW_MS. No owner or
+ * team text goes out while that is in progress. The flow's own details
+ * texts run only after phone, email, and a street are in hand. An empty
+ * window is a system error and those texts are skipped.
+ */
+async function runHomeLightContactDetails(
+  supabase: Supabase,
+  run: RunRow,
+  index: number,
+  scope: Scope,
+  action: Extract<StepAction, { kind: "browse_action" }>,
+  stepId: string
+): Promise<StepOutcome> {
+  const retryState = readContactRetryState(scope.vars, Date.now());
+  const referralId = referralIdFromVars(scope.vars);
+  const request = contactBrowseRequest({
+    url: action.url,
+    actions: action.actions,
+    attempt: retryState.attempt,
+    referralId
+  });
+  let website: StepOutcome;
+  try {
+    website = await browseActionStep(
+      supabase,
+      run,
+      index,
+      scope,
+      { ...action, url: request.url, actions: request.actions },
+      stepId
+    );
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    if (contactBrowseFailureIsTerminal(message)) throw e;
+    website = { kind: "fail", error: message };
+  }
+  if (website.kind === "fail" && contactBrowseFailureIsTerminal(website.error)) return website;
+  if (website.kind !== "ok" && website.kind !== "fail") return website;
+
+  if (website.kind === "ok" && contactDetailsComplete(scope.vars).complete) {
+    clearHomeLightContactRetry(scope);
+    return website;
+  }
+
+  await tryHomeLightContactEmail(supabase, run, scope);
+  if (contactDetailsComplete(scope.vars).complete) {
+    clearHomeLightContactRetry(scope);
+    appendActionTaken(scope, "HomeLight contact details came from the referral email");
+    const facts = contactDetailsComplete(scope.vars);
+    return {
+      kind: "ok",
+      result: { source: "email", phone: facts.phone, email: facts.email, address: facts.address }
+    };
+  }
+
+  const decision = decideHomeLightContactRetry({
+    nowMs: Date.now(),
+    startedAtMs: retryState.startedAtMs,
+    attempt: retryState.attempt,
+    websiteComplete: false,
+    emailComplete: false
+  });
+  if (decision.kind === "retry") {
+    scope.vars[HOMELIGHT_CONTACT_RETRY_STARTED_VAR] = new Date(decision.startedAtMs).toISOString();
+    scope.vars[HOMELIGHT_CONTACT_RETRY_ATTEMPT_VAR] = String(decision.attempt);
+    const websiteError = website.kind === "fail" ? website.error : "";
+    if (websiteError) {
+      await systemLog(supabase, {
+        businessId: run.business_id,
+        source: "aiflow",
+        level: "info",
+        event: "ai_flow_homelight_contact_retry_detail",
+        message: "HomeLight contact retry is waiting. The website error is in the payload.",
+        payload: {
+          run_id: run.id,
+          flow_id: run.flow_id,
+          step_index: index,
+          attempt: decision.attempt,
+          website_error: websiteError
+        }
+      });
+    }
+    return {
+      kind: "defer",
+      resumeAtMs: decision.resumeAtMs,
+      reason: "HomeLight contact details are not in yet. Retrying the website and the referral email.",
+      event: "ai_flow_homelight_contact_retry",
+      detail: {
+        attempt: decision.attempt,
+        delay_ms: decision.delayMs
+      }
+    };
+  }
+  if (contactRetrySendsOwnerAlert(decision)) {
+    clearHomeLightContactRetry(scope);
+    return website.kind === "ok" ? website : { kind: "ok", result: { source: "email" } };
+  }
+
+  scope.vars[HOMELIGHT_CONTACT_MISSING_VAR] = "yes";
+  const websiteError = website.kind === "fail" ? website.error : "";
+  const logMessage = homeLightContactExhaustedLog({
+    vars: scope.vars,
+    websiteError,
+    attempt: retryState.attempt
+  });
+  await systemLog(supabase, {
+    businessId: run.business_id,
+    source: "aiflow",
+    level: "error",
+    event: "ai_flow_homelight_contact_exhausted",
+    message: logMessage,
+    payload: {
+      run_id: run.id,
+      flow_id: run.flow_id,
+      step_index: index,
+      attempt: retryState.attempt,
+      ...(websiteError ? { website_error: websiteError } : {})
+    }
+  });
+  appendActionTaken(scope, "HomeLight contact details were not available after 30 minutes");
+  return { kind: "ok", result: { contact_details_missing: true } };
+}
+
 /**
  * browse_action: drive an ordered click/fill sequence on a page via the
  * per-tenant render service (e.g. posting a "still trying to contact" update
@@ -5475,6 +5678,7 @@ async function browseActionStepAttempt(
   // and this send time is the fallback anchor. It still includes login.
   const claimRenderSentAt =
     claimClick && !homeLightClaimClickedAt(scope) ? new Date().toISOString() : "";
+  const referralId = referralIdFromVars(scope.vars);
   try {
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     const renderToken = Deno.env.get("AIFLOW_RENDER_TOKEN");
@@ -5500,7 +5704,10 @@ async function browseActionStepAttempt(
         // Postcondition: the render service holds the page to this marker after
         // the actions and reports action_failed when it never appears, so the
         // marker classification below applies to expectation misses unchanged.
-        ...(action.expectText ? { expectText: action.expectText } : {})
+        ...(action.expectText ? { expectText: action.expectText } : {}),
+        // Old renderers ignore this. A new one uses it only after a referrals
+        // row click has already failed.
+        ...(referralId ? { referralId } : {})
       }),
       signal: ctrl.signal
     });

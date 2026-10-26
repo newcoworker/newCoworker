@@ -37,6 +37,7 @@ import { oneLineSubject } from "../_shared/email_subject.ts";
 import { resendApiBase } from "../_shared/resend_api_base.ts";
 import { normalizeE164 } from "../_shared/normalize_e164.ts";
 import { truncateAtWord } from "../_shared/text_truncate.ts";
+import { aiflowFailureSummary } from "../_shared/ai_flows/owner_failure_text.ts";
 import {
   CONTACT_SCOPED_TASK_TYPES,
   resolveContactOwnerTarget,
@@ -504,9 +505,10 @@ serve(async (req: Request) => {
   // AiFlow failure alerts (opt-in, _shared/aiflow_failure_alert.ts): a
   // lead-intake automation died, say which lead and why, not a raw task_type.
   const aiflowLeadLabel = String(record.log_payload?.lead_label ?? "a lead");
-  const aiflowReason = String(record.log_payload?.reason ?? "")
-    .trim()
-    .replace(/\.+$/, "");
+  const aiflowOwnerSummary = aiflowFailureSummary(
+    aiflowLeadLabel,
+    String(record.log_payload?.reason ?? "")
+  );
   // Customer reply alerts (opt-in, _shared/customer_reply_alert.ts): a
   // client texted back, say who and what they said (KYP, Jul 20 2026).
   const replyLabel = String(record.log_payload?.contact_label ?? "A contact");
@@ -538,7 +540,7 @@ serve(async (req: Request) => {
             : record.task_type === "sms_needs_human"
               ? truncateAtWord(`Your texting coworker needs you to take over with ${needsHumanLabel}${needsHumanReason ? `, ${needsHumanReason}` : ""}${needsHumanPreview ? `. They said: "${needsHumanPreview}"` : ""}. Reply from Messages on your dashboard.`, 320)
               : record.task_type === "aiflow_run_failed"
-                ? truncateAtWord(`An AiFlow stopped while handling ${aiflowLeadLabel}${aiflowReason ? `, ${aiflowReason}` : ""}. Follow up with them yourself and check the flow's run history on your dashboard.`, 320)
+                ? truncateAtWord(aiflowOwnerSummary, 320)
                 : record.task_type === "sms_customer_reply"
                   ? truncateAtWord(`${replyLabel} texted back${replyPreview ? `: "${replyPreview}"` : ""}. Reply from Messages on your dashboard.`, 320)
                   : record.task_type === "owner_notify_fallback"

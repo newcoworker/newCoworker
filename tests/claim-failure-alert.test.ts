@@ -203,6 +203,33 @@ describe("claimByHandMessage", () => {
       "Claim this lead by hand: Sharon."
     );
   });
+
+  it("keeps the lead summary and drops the referrals-row selector", () => {
+    const selector =
+      'browse_action: click_selector "[data-test="referralsList-row"]:has([data-test="referralsList-rowClientName"]:has-text("Ronald"))": Timeout 10000ms exceeded';
+    const message = claimByHandMessage(
+      {
+        lead_first_name: "Ronald",
+        lead_type: "seller",
+        city: "Queen Creek",
+        lead_phone: "+14805550100",
+        leadUrl: "https://hmlt.co/example"
+      },
+      null,
+      selector
+    );
+    expect(message).toContain("A referral run failed: Ronald, seller in Queen Creek");
+    expect(message).toContain("+14805550100");
+    expect(message).toContain("https://hmlt.co/example");
+    expect(message).not.toContain("referralsList");
+    expect(message).not.toContain("click_selector");
+    expect(message).not.toContain("browse_action");
+    expect(message).not.toContain("Timeout");
+    expect(message).not.toContain("data-test");
+    expect(message.toLowerCase()).not.toContain("still trying");
+    expect(message.toLowerCase()).not.toContain("pending");
+    expect(message.includes("\u2014")).toBe(false);
+  });
 });
 
 describe("claimAlertAudience", () => {

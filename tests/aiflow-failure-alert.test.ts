@@ -137,6 +137,24 @@ describe("sendAiflowFailureAlert", () => {
     expect(body.record.log_payload.flow_id).toBe(FLOW);
     expect(body.record.log_payload.lead_label).toBe("Dwight Colclough (+14168775223)");
     expect(body.record.log_payload.reason).toContain("is not on the active roster");
+    expect(body.record.log_payload.reason).not.toContain("send_sms");
+  });
+
+  it("does not put a selector or a step dump in the owner reason", async () => {
+    const fetchFn = okFetch();
+    const { db } = makeDb([OPTED_IN, NO_PRIOR]);
+    const selector =
+      'browse_action: click_selector "[data-test="referralsList-row"]:has([data-test="referralsList-rowClientName"]:has-text("Ronald"))": Timeout 10000ms exceeded';
+    await sendAiflowFailureAlert(db, baseInput(fetchFn, { error: selector }));
+    const [, init] = (fetchFn as unknown as ReturnType<typeof vi.fn>).mock.calls[0] as [
+      string,
+      RequestInit
+    ];
+    const body = JSON.parse(String(init.body));
+    expect(body.record.log_payload.reason).toBe("");
+    expect(JSON.stringify(body.record.log_payload)).not.toContain("referralsList");
+    expect(JSON.stringify(body.record.log_payload)).not.toContain("click_selector");
+    expect(JSON.stringify(body.record.log_payload)).not.toContain("still trying");
   });
 
   it("clips a long failure reason to 300 chars", async () => {

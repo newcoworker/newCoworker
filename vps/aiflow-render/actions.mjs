@@ -1112,6 +1112,97 @@ export async function dismissReferralExchangeAnnouncements(page) {
   }
 }
 
+/** HomeLight referrals list row. Lockstep with homelight_contact_retry.ts. */
+export function isReferralsRowTarget(target) {
+  return typeof target === "string" && target.includes("referralsList-row");
+}
+
+/**
+ * Direct referral URL. The list row is the normal open. This is the fallback
+ * when that click never becomes actionable. Lockstep with homelight_contact_retry.ts.
+ */
+export function referralDetailUrl(referralId) {
+  const id = String(referralId ?? "").trim();
+  if (!/^\d{4,12}$/.test(id)) return "";
+  return `https://agent.homelight.com/referrals/page/1?referralId=${id}`;
+}
+
+/** A request field, string or number. Anything else is ignored. */
+export function referralIdFromRequest(raw) {
+  if (typeof raw !== "string" && typeof raw !== "number") return "";
+  const id = String(raw).trim();
+  return /^\d{4,12}$/.test(id) ? id : "";
+}
+
+export function isClickTimeout(error) {
+  return /timeout/i.test(String(error?.message ?? error));
+}
+
+/**
+ * HomeLight 404ing `_buildManifest.js` during a deploy. A 404 on its own is
+ * not a failed step. It only explains a row click that already timed out.
+ */
+export function staleNextBuildManifest(diag) {
+  const buckets = [diag?.failedRequests, diag?.pageErrors, diag?.consoleErrors];
+  const text = buckets
+    .flatMap((bucket) => (Array.isArray(bucket) ? bucket : []))
+    .map((item) => String(item))
+    .join("\n");
+  return text.includes("_buildManifest.js") && text.includes("404");
+}
+
+async function clickReferralsRow(page, action, opts) {
+  await runAction(page, action, {
+    onDispatch: opts.onDispatch,
+    clickTimeoutMs: ACTION_TIMEOUT_MS * 2
+  });
+}
+
+/**
+ * The row click already failed once. Reload, then hard-navigate, then open
+ * the referral URL. Only a timeout or a stale Next.js manifest qualifies.
+ * A click that succeeded is never retried, even when the log has 404s.
+ */
+async function maybeRecoverReferralsRow(page, action, error, opts) {
+  if (action?.kind !== "click_selector" || !isReferralsRowTarget(action.target)) return null;
+  const manifest = staleNextBuildManifest(page?.__diag);
+  if (!isClickTimeout(error) && !manifest) return null;
+
+  if (typeof page.reload === "function") {
+    try {
+      await page.reload({ waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
+      await page.waitForLoadState("networkidle", { timeout: NAV_TIMEOUT_MS }).catch(() => {});
+      await clickReferralsRow(page, action, opts);
+      return { via: manifest ? "reload_after_build_manifest" : "reload_after_timeout" };
+    } catch {
+      // The row is still not clickable. Try a hard navigation next.
+    }
+  }
+
+  const current = typeof page.url === "function" ? String(page.url() ?? "") : "";
+  if (current && typeof page.goto === "function") {
+    try {
+      await page.goto(current, { waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
+      await page.waitForLoadState("networkidle", { timeout: NAV_TIMEOUT_MS }).catch(() => {});
+      await clickReferralsRow(page, action, opts);
+      return { via: "hard_navigation" };
+    } catch {
+      // Fall through to the referral URL.
+    }
+  }
+
+  const detail = referralDetailUrl(opts?.referralId);
+  if (detail && typeof page.goto === "function") {
+    try {
+      await page.goto(detail, { waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
+      return { via: "direct_referral_url" };
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 /**
  * Run the ordered click/fill sequence. Stops at the FIRST failing action and
  * reports how far it got, so the worker can surface exactly which action broke
@@ -1127,8 +1218,9 @@ export async function dismissReferralExchangeAnnouncements(page) {
  * was dismissed the original error is reported unchanged, so genuine
  * page-drift failures stay loud and permanent.
  */
-export async function performActions(page, actions) {
+export async function performActions(page, actions, opts = {}) {
   let completed = 0;
+  let recovery = null;
   // The last click that landed, after login. A claim step can click through a
   // short wizard first (Continue, then the claim control). HomeLight places
   // the claim call when that last control is clicked. Not the HTTP return:
@@ -1137,10 +1229,11 @@ export async function performActions(page, actions) {
   const onDispatch = () => {
     actionStartedAt = new Date().toISOString();
   };
+  const clickOpts = { onDispatch };
   for (const a of actions) {
     try {
       try {
-        await runAction(page, a, { onDispatch });
+        await runAction(page, a, clickOpts);
       } catch (firstErr) {
         // Protect hint: the string that identifies the control inside its host
         // dialog. For click_role the target is just the ARIA role ("option"),
@@ -1148,14 +1241,31 @@ export async function performActions(page, actions) {
         // "09:00"); every other kind identifies the control by `target` itself
         // (text, CSS selector, or placeholder).
         const protectHint = a.kind === "click_role" ? a.value ?? "" : a.target;
-        if ((await dismissBlockingOverlays(page, protectHint)) === 0) throw firstErr;
-        await runAction(page, a, { onDispatch });
+        let err = firstErr;
+        if ((await dismissBlockingOverlays(page, protectHint)) > 0) {
+          try {
+            await runAction(page, a, clickOpts);
+            err = null;
+          } catch (secondErr) {
+            err = secondErr;
+          }
+        }
+        if (err) {
+          const recovered = await maybeRecoverReferralsRow(page, a, err, {
+            ...opts,
+            onDispatch
+          });
+          if (!recovered) throw err;
+          recovery = recovered;
+          console.log(`[render] referrals row recovered via ${recovered.via}`);
+        }
       }
       await page.waitForLoadState("networkidle", { timeout: NAV_TIMEOUT_MS }).catch(() => {});
       completed++;
     } catch (e) {
       return {
         completed,
+        ...(recovery ? { recovery } : {}),
         ...(actionStartedAt ? { actionStartedAt } : {}),
         error: condenseError(`${a.kind} "${a.target}": ${String(e?.message ?? e)}`)
       };
@@ -1163,6 +1273,7 @@ export async function performActions(page, actions) {
   }
   return {
     completed,
+    ...(recovery ? { recovery } : {}),
     ...(actionStartedAt ? { actionStartedAt } : {})
   };
 }
@@ -1303,7 +1414,11 @@ export async function runAction(page, a, opts = {}) {
     }
     console.log(`[render] while_present "${a.target}": ${clicks} click(s), ended ${hit.state}`);
   } else if (a.kind === "click_selector") {
-    await page.locator(a.target).first().click({ timeout: ACTION_TIMEOUT_MS });
+    const timeout =
+      typeof opts.clickTimeoutMs === "number" && opts.clickTimeoutMs > 0
+        ? opts.clickTimeoutMs
+        : ACTION_TIMEOUT_MS;
+    await page.locator(a.target).first().click({ timeout });
     noteDispatch(opts);
   } else if (a.kind === "click_role") {
     // target = ARIA role, value = accessible name (e.g. a calendar day cell

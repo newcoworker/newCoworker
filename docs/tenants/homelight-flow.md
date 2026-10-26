@@ -573,6 +573,21 @@ Details, then the team and owner details text. The notification email stays
 and does not block. Dry-run by default. `--all --apply` after merge. No
 aiflow-render redeploy. Do not requeue that run. Pinned by
 `tests/oneshot-homelight-portal-contact.test.ts`).
+`resume-homelight-contact-run.ts` (Oct 26 2026: Ronald P H., Queen Creek
+85142, referral 15525971, run `9106ac0e`). The Contact Details row click
+timed out while HomeLight was 404ing `_buildManifest.js`. The engine
+reloads, then opens `?referralId=`, and retries the website and the
+referral email for 30 minutes (`HOMELIGHT_CONTACT_RETRY_WINDOW_MS`). The
+normal team alert goes out only when phone, email, and street are all
+present. An empty window is a system error only. No owner or team text
+while retries are running, and none when the window ends empty. This
+script queues the same failed run at that step. It refuses `9106ac0e`
+because Amy already contacted him. Do not use
+`requeue-failed-flow-run.ts` for a contact-details miss: that starts over
+at step 0. Dry-run by default. Do not pass `--apply` from an agent
+session unless the operator asked. The first-attempt reload needs
+`tsx debug/redeploy-aiflow-render.ts --business-id <uuid>` after merge.
+The worker retry ships with the edge function.
 
 All are idempotent and dry-run by default. Read the one you are about to
 re-run: several supersede each other.
