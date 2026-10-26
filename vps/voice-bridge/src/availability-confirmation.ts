@@ -314,6 +314,31 @@ export function replyNeedsAvailabilityCheck(reply: string, customerText: string)
   return sentences(reply).some((sentence) => sentenceAffirms(sentence, named));
 }
 
+/**
+ * The customer turn that names the time being confirmed.
+ *
+ * History stays in the transcript so a follow-up with no clock ("that link
+ * will not book") can still see the ask. Earlier clocks are not extra slots
+ * that all have to be open, and an old hedge must not make a later specific
+ * time ambiguous.
+ */
+export function customerInstantText(
+  customerText: string,
+  businessTimezone: string | null,
+  now: Date
+): string {
+  const lines = customerText
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (lines.length <= 1) return customerText.trim();
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const parsed = parseRequestedInstants(lines[i], businessTimezone, now);
+    if (parsed.ambiguous || parsed.instants.length > 0) return lines[i];
+  }
+  return lines[lines.length - 1];
+}
+
 function confirmedInstants(
   reply: string,
   customerText: string,
@@ -322,7 +347,11 @@ function confirmedInstants(
 ): ParsedRequest {
   const fromReply = parseRequestedInstants(reply, businessTimezone, now);
   if (fromReply.ambiguous || fromReply.instants.length > 0) return fromReply;
-  return parseRequestedInstants(customerText, businessTimezone, now);
+  return parseRequestedInstants(
+    customerInstantText(customerText, businessTimezone, now),
+    businessTimezone,
+    now
+  );
 }
 
 function formatSlot(iso: string, timeZone: string): string {

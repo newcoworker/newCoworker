@@ -479,6 +479,68 @@ describe("guardOutgoingTimeConfirmation", () => {
     expect(bare.reply).toBe(linked);
   });
 
+  it("checks the latest clock and ignores an earlier different ask", async () => {
+    const fourPm = "2026-10-26T23:00:00.000Z";
+    const findSlots = vi.fn(async (_businessId: string, args: { earliest?: string }) => ({
+      ok: true,
+      data: { provider: "google", slots: [{ startIso: args.earliest ?? "" }] }
+    }));
+    const confirmed = await guardOutgoingTimeConfirmation(
+      {
+        businessId: biz,
+        reply: "That time works.",
+        customerText: "Perhaps 2pm PST?\n\n4pm PST works",
+        now: NOW,
+        timezone: "America/New_York"
+      },
+      { findSlots }
+    );
+    expect(confirmed.rewritten).toBe(false);
+    expect(findSlots.mock.calls[0]?.[1]).toMatchObject({ earliest: fourPm });
+
+    const hedged = await guardOutgoingTimeConfirmation(
+      {
+        businessId: biz,
+        reply: "That time works.",
+        customerText: "5pm PST?\naround 6pm PST",
+        now: NOW,
+        timezone: "America/New_York"
+      },
+      { findSlots }
+    );
+    expect(findSlots).toHaveBeenCalledTimes(1);
+    expect(hedged.reply).toBe(UNVERIFIED_TIME_REPLY);
+
+    const specificAfterHedge = await guardOutgoingTimeConfirmation(
+      {
+        businessId: biz,
+        reply: "That time works.",
+        customerText: "around 3pm PST\n5pm PST?",
+        now: NOW,
+        timezone: "America/New_York"
+      },
+      { findSlots }
+    );
+    expect(findSlots).toHaveBeenCalledTimes(2);
+    expect(findSlots.mock.calls[1]?.[1]).toMatchObject({ earliest: FIVE_PM_PACIFIC });
+    expect(specificAfterHedge.rewritten).toBe(false);
+
+    const noClock = await guardOutgoingTimeConfirmation(
+      {
+        businessId: biz,
+        reply: "That time works.",
+        customerText: "hello\nhi",
+        now: NOW,
+        timezone: "UTC"
+      },
+      { findSlots }
+    );
+    expect(findSlots).toHaveBeenCalledTimes(2);
+    expect(noClock.reply).toBe(UNVERIFIED_TIME_REPLY);
+    expect(confirmationViolates("That time works.", "Perhaps 2pm PST?\n4pm PST works", [fourPm], "America/New_York", NOW)).toBe(false);
+    expect(confirmationViolates("That time works.", "Perhaps 2pm PST?\n4pm PST works", ["2026-10-26T21:00:00.000Z"], "America/New_York", NOW)).toBe(true);
+  });
+
   it("does not look up an ambiguous time", async () => {
     const findSlots = vi.fn();
     const result = await guardOutgoingTimeConfirmation(
