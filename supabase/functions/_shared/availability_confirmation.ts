@@ -314,13 +314,46 @@ export function replyNeedsAvailabilityCheck(reply: string, customerText: string)
   return sentences(reply).some((sentence) => sentenceAffirms(sentence, named));
 }
 
+function dayCue(text: string): string {
+  const weekday = weekdayWanted(text);
+  if (weekday !== null) return WEEKDAYS[weekday];
+  if (/\btomorrow\b/i.test(text)) return "tomorrow";
+  if (/\btoday\b/i.test(text)) return "today";
+  return "";
+}
+
+function zoneCue(text: string): string {
+  const hits = zoneHits(text);
+  if (hits.length === 0) return "";
+  return hits[hits.length - 1].tz;
+}
+
+/** Day or zone words from earlier lines, never their clocks. */
+function withEarlierCues(lines: string[], index: number): string {
+  const chosen = lines[index];
+  const needDay = dayCue(chosen).length === 0;
+  const needZone = zoneCue(chosen).length === 0;
+  if (!needDay && !needZone) return chosen;
+  let day = "";
+  let zone = "";
+  for (let i = index - 1; i >= 0; i--) {
+    if (needDay && day.length === 0) day = dayCue(lines[i]);
+    if (needZone && zone.length === 0) zone = zoneCue(lines[i]);
+    if ((!needDay || day.length > 0) && (!needZone || zone.length > 0)) break;
+  }
+  const cue = [day, zone].filter((part) => part.length > 0).join(" ");
+  if (cue.length === 0) return chosen;
+  return `${cue} ${chosen}`;
+}
+
 /**
  * The customer turn that names the time being confirmed.
  *
  * History stays in the transcript so a follow-up with no clock ("that link
  * will not book") can still see the ask. Earlier clocks are not extra slots
  * that all have to be open, and an old hedge must not make a later specific
- * time ambiguous.
+ * time ambiguous. A weekday, today, tomorrow, or a timezone named on an
+ * earlier line still applies when the latest line only restates the clock.
  */
 export function customerInstantText(
   customerText: string,
@@ -334,7 +367,7 @@ export function customerInstantText(
   if (lines.length <= 1) return customerText.trim();
   for (let i = lines.length - 1; i >= 0; i--) {
     const parsed = parseRequestedInstants(lines[i], businessTimezone, now);
-    if (parsed.ambiguous || parsed.instants.length > 0) return lines[i];
+    if (parsed.ambiguous || parsed.instants.length > 0) return withEarlierCues(lines, i);
   }
   return lines[lines.length - 1];
 }

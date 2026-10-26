@@ -541,6 +541,70 @@ describe("guardOutgoingTimeConfirmation", () => {
     expect(confirmationViolates("That time works.", "Perhaps 2pm PST?\n4pm PST works", ["2026-10-26T21:00:00.000Z"], "America/New_York", NOW)).toBe(true);
   });
 
+  it("keeps an earlier weekday or zone when the latest line only restates the clock", async () => {
+    const fridayFive = "2026-10-31T00:00:00.000Z";
+    const tomorrowFive = "2026-10-28T00:00:00.000Z";
+    const wednesdayFive = "2026-10-29T00:00:00.000Z";
+    const openAt = vi.fn(async (_businessId: string, args: { earliest?: string }) => ({
+      ok: true,
+      data: { provider: "google", slots: [{ startIso: args.earliest ?? "" }] }
+    }));
+    const check = async (customerText: string) => {
+      openAt.mockClear();
+      return guardOutgoingTimeConfirmation(
+        {
+          businessId: biz,
+          reply: "That time works.",
+          customerText,
+          now: NOW,
+          timezone: "America/New_York"
+        },
+        { findSlots: openAt }
+      );
+    };
+
+    const friday = await check("Can we do Friday?\n5pm PST works");
+    expect(friday.rewritten).toBe(false);
+    expect(openAt.mock.calls[0]?.[1]).toMatchObject({ earliest: fridayFive });
+
+    const tomorrow = await check("How about tomorrow?\n5pm PST works");
+    expect(tomorrow.rewritten).toBe(false);
+    expect(openAt.mock.calls[0]?.[1]).toMatchObject({ earliest: tomorrowFive });
+
+    const today = await check("Can you do today?\n5pm PST works");
+    expect(today.rewritten).toBe(false);
+    expect(openAt.mock.calls[0]?.[1]).toMatchObject({ earliest: FIVE_PM_PACIFIC });
+
+    const zoneOnly = await check("Is 4pm PST possible?\n4pm works");
+    expect(zoneOnly.rewritten).toBe(false);
+    expect(openAt.mock.calls[0]?.[1]).toMatchObject({ earliest: "2026-10-26T23:00:00.000Z" });
+
+    const splitCues = await check("Can we do Friday?\nPacific time.\n5pm works");
+    expect(splitCues.rewritten).toBe(false);
+    expect(openAt.mock.calls[0]?.[1]).toMatchObject({ earliest: fridayFive });
+
+    const laterClock = await check("Wednesday at 2pm PST?\n5pm PST works");
+    expect(laterClock.rewritten).toBe(false);
+    expect(openAt).toHaveBeenCalledTimes(1);
+    expect(openAt.mock.calls[0]?.[1]).toMatchObject({ earliest: wednesdayFive });
+
+    const ownDay = await check("Friday at 2pm PST?\nTuesday at 5pm PST works");
+    expect(ownDay.rewritten).toBe(false);
+    expect(openAt.mock.calls[0]?.[1]).toMatchObject({ earliest: tomorrowFive });
+
+    const dayOnLatest = await check("Please use PST.\nFriday at 5pm works");
+    expect(dayOnLatest.rewritten).toBe(false);
+    expect(openAt.mock.calls[0]?.[1]).toMatchObject({ earliest: fridayFive });
+
+    const dayThenZone = await check("Please use PST.\njust checking\nFriday\n5pm works");
+    expect(dayThenZone.rewritten).toBe(false);
+    expect(openAt.mock.calls[0]?.[1]).toMatchObject({ earliest: fridayFive });
+
+    const hedgeStaysBehind = await check("around 2pm PST on Friday\n5pm works");
+    expect(hedgeStaysBehind.rewritten).toBe(false);
+    expect(openAt.mock.calls[0]?.[1]).toMatchObject({ earliest: fridayFive });
+  });
+
   it("does not look up an ambiguous time", async () => {
     const findSlots = vi.fn();
     const result = await guardOutgoingTimeConfirmation(
