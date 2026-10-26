@@ -605,6 +605,68 @@ describe("guardOutgoingTimeConfirmation", () => {
     expect(openAt.mock.calls[0]?.[1]).toMatchObject({ earliest: fridayFive });
   });
 
+  it("keeps a lead's zone on a long follow-up and uses the later day word", async () => {
+    const fridayFiveEastern = "2026-10-31T21:00:00.000Z";
+    const fiveEastern = "2026-10-26T21:00:00.000Z";
+    const openAt = vi.fn(async (_businessId: string, args: { earliest?: string }) => ({
+      ok: true,
+      data: { provider: "google", slots: [{ startIso: args.earliest ?? "" }] }
+    }));
+    const check = async (customerText: string) => {
+      openAt.mockClear();
+      return guardOutgoingTimeConfirmation(
+        {
+          businessId: biz,
+          reply: "That time works.",
+          customerText,
+          now: NOW,
+          timezone: "America/New_York"
+        },
+        { findSlots: openAt }
+      );
+    };
+
+    const longZone = await check("Please use PST.\nSounds good, let's do this at 5pm");
+    expect(longZone.rewritten).toBe(false);
+    expect(openAt.mock.calls[0]?.[1]).toMatchObject({ earliest: FIVE_PM_PACIFIC });
+    expect(openAt.mock.calls[0]?.[1]).not.toMatchObject({ earliest: fiveEastern });
+
+    const longDayAndZone = await check(
+      "Can we do Friday?\nPlease use PST.\nSounds good, let's do this at 5pm"
+    );
+    expect(longDayAndZone.rewritten).toBe(false);
+    expect(openAt.mock.calls[0]?.[1]).toMatchObject({ earliest: "2026-10-31T00:00:00.000Z" });
+    expect(openAt.mock.calls[0]?.[1]).not.toMatchObject({ earliest: fridayFiveEastern });
+
+    const notFriday = await check("Not Friday, how about today?\n5pm PST works");
+    expect(notFriday.rewritten).toBe(false);
+    expect(openAt.mock.calls[0]?.[1]).toMatchObject({ earliest: FIVE_PM_PACIFIC });
+
+    const notWednesday = await check("Not Wednesday, how about Friday?\n5pm PST works");
+    expect(notWednesday.rewritten).toBe(false);
+    expect(openAt.mock.calls[0]?.[1]).toMatchObject({ earliest: "2026-10-31T00:00:00.000Z" });
+
+    const sameLine = parseRequestedInstants(
+      "Not Friday, how about today at 5pm PST",
+      "America/New_York",
+      NOW
+    );
+    expect(sameLine.ambiguous).toBe(false);
+    expect(new Date(sameLine.instants[0]).toISOString()).toBe(FIVE_PM_PACIFIC);
+    expect(sameLine.zone).toBe("America/Los_Angeles");
+
+    const bogusZone = parseRequestedInstants("5pm", "America/New_York", NOW, { zone: "Not/AZone" });
+    expect(new Date(bogusZone.instants[0]).toISOString()).toBe(fiveEastern);
+    expect(parseRequestedInstants("5pm", null, NOW, { zone: "Not/AZone" }).ambiguous).toBe(true);
+
+    const ownDayWins = parseRequestedInstants("Friday at 5pm PST", "America/New_York", NOW, {
+      day: { kind: "today" },
+      zone: "America/New_York"
+    });
+    expect(new Date(ownDayWins.instants[0]).toISOString()).toBe("2026-10-31T00:00:00.000Z");
+    expect(ownDayWins.zone).toBe("America/Los_Angeles");
+  });
+
   it("does not look up an ambiguous time", async () => {
     const findSlots = vi.fn();
     const result = await guardOutgoingTimeConfirmation(

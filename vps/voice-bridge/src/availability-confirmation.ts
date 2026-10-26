@@ -192,31 +192,55 @@ function bareHourIsTime(text: string, index: number, raw: string): boolean {
   );
 }
 
-function weekdayWanted(text: string): number | null {
+type DayCue =
+  | { kind: "weekday"; weekday: number }
+  | { kind: "today" }
+  | { kind: "tomorrow" };
+
+type InstantCues = { zone?: string | null; day?: DayCue | null };
+
+/** The last day word in the text. "Not Friday, how about today" is today. */
+function latestDay(text: string): DayCue | null {
+  const found: Array<{ at: number; day: DayCue }> = [];
   for (let i = 0; i < WEEKDAYS.length; i += 1) {
-    if (new RegExp(`\\b${WEEKDAYS[i]}\\b`, "i").test(text)) return i;
+    for (const match of text.matchAll(new RegExp(`\\b${WEEKDAYS[i]}\\b`, "gi"))) {
+      found.push({ at: match.index as number, day: { kind: "weekday", weekday: i } });
+    }
   }
-  return null;
+  for (const match of text.matchAll(/\btoday\b/gi)) {
+    found.push({ at: match.index as number, day: { kind: "today" } });
+  }
+  for (const match of text.matchAll(/\btomorrow\b/gi)) {
+    found.push({ at: match.index as number, day: { kind: "tomorrow" } });
+  }
+  found.sort((a, b) => a.at - b.at);
+  return found.length === 0 ? null : found[found.length - 1].day;
 }
 
 /**
  * Instants the person asked about. Ambiguous when a hedge, a bare 1-12
  * hour, or a missing zone means we must not treat any instant as confirmed.
+ * A day or zone from an earlier line is passed in `cues` and applies only
+ * when this text does not already name one. A zone named on this text still
+ * wins when it sits near the clock.
  */
 export function parseRequestedInstants(
   text: string,
   businessTimezone: string | null,
-  now: Date
+  now: Date,
+  cues?: InstantCues
 ): ParsedRequest {
   const businessZone =
     businessTimezone && isValidTimeZone(businessTimezone) ? businessTimezone : null;
+  const carriedZone = cues?.zone && isValidTimeZone(cues.zone) ? cues.zone : null;
   const hits = zoneHits(text);
-  const todayWord = /\btoday\b/i.test(text);
-  const tomorrow = /\btomorrow\b/i.test(text);
-  const weekday = weekdayWanted(text);
+  const day = latestDay(text) ?? cues?.day ?? null;
+  const todayWord = day?.kind === "today";
+  const tomorrow = day?.kind === "tomorrow";
+  const weekday = day?.kind === "weekday" ? day.weekday : null;
   const instants: number[] = [];
   let ambiguous = false;
-  let zone: string | null = hits[0]?.tz ?? businessZone;
+  let zone: string | null = hits[0]?.tz ?? carriedZone ?? businessZone;
 
   CLOCK_RE.lastIndex = 0;
   for (const match of text.matchAll(CLOCK_RE)) {
@@ -230,8 +254,10 @@ export function parseRequestedInstants(
     const hour = to24(rawHour, ampm);
     if (hour === null) continue;
     const explicit = nearestZone(index, hits);
-    const tz = explicit ?? businessZone;
-    const hedge = HEDGE_RE.test(text.slice(Math.max(0, index - 24), index));
+    const tz = explicit ?? carriedZone ?? businessZone;
+    // "how about Friday" proposes a day. The hedge is "about 5", not that idiom.
+    const beforeClock = text.slice(Math.max(0, index - 24), index).replace(/\bhow about\b/gi, " ");
+    const hedge = HEDGE_RE.test(beforeClock);
     const bareAmbiguous = !ampm && rawHour >= 1 && rawHour <= 12;
     if (!tz || hedge || bareAmbiguous) {
       ambiguous = true;
@@ -314,62 +340,52 @@ export function replyNeedsAvailabilityCheck(reply: string, customerText: string)
   return sentences(reply).some((sentence) => sentenceAffirms(sentence, named));
 }
 
-function dayCue(text: string): string {
-  const weekday = weekdayWanted(text);
-  if (weekday !== null) return WEEKDAYS[weekday];
-  if (/\btomorrow\b/i.test(text)) return "tomorrow";
-  if (/\btoday\b/i.test(text)) return "today";
-  return "";
-}
-
-function zoneCue(text: string): string {
-  const hits = zoneHits(text);
-  if (hits.length === 0) return "";
-  return hits[hits.length - 1].tz;
-}
-
-/** Day or zone words from earlier lines, never their clocks. */
-function withEarlierCues(lines: string[], index: number): string {
+/** Day or zone from earlier lines, never their clocks. */
+function cuesFromEarlier(lines: string[], index: number): InstantCues {
   const chosen = lines[index];
-  const needDay = dayCue(chosen).length === 0;
-  const needZone = zoneCue(chosen).length === 0;
-  if (!needDay && !needZone) return chosen;
-  let day = "";
-  let zone = "";
+  const needDay = latestDay(chosen) === null;
+  const needZone = zoneHits(chosen).length === 0;
+  if (!needDay && !needZone) return {};
+  let day: DayCue | null = null;
+  let zone: string | null = null;
   for (let i = index - 1; i >= 0; i--) {
-    if (needDay && day.length === 0) day = dayCue(lines[i]);
-    if (needZone && zone.length === 0) zone = zoneCue(lines[i]);
-    if ((!needDay || day.length > 0) && (!needZone || zone.length > 0)) break;
+    if (needDay && day === null) day = latestDay(lines[i]);
+    if (needZone && zone === null) {
+      const hits = zoneHits(lines[i]);
+      if (hits.length > 0) zone = hits[hits.length - 1].tz;
+    }
+    if ((!needDay || day !== null) && (!needZone || zone !== null)) break;
   }
-  const cue = [day, zone].filter((part) => part.length > 0).join(" ");
-  if (cue.length === 0) return chosen;
-  return `${cue} ${chosen}`;
+  return { day, zone };
 }
 
 /**
- * The customer turn that names the time being confirmed.
+ * The latest customer line that names a time, plus a day or zone from an
+ * earlier line when that latest line leaves it out.
  *
  * History stays in the transcript so a follow-up with no clock ("that link
  * will not book") can still see the ask. Earlier clocks are not extra slots
  * that all have to be open, and an old hedge must not make a later specific
- * time ambiguous. A weekday, today, tomorrow, or a timezone named on an
- * earlier line still applies when the latest line only restates the clock.
+ * time ambiguous. The carried zone is applied to the clock itself, so a long
+ * follow-up does not fall back to the business timezone.
  */
-export function customerInstantText(
+export function parseCustomerTurn(
   customerText: string,
   businessTimezone: string | null,
   now: Date
-): string {
+): ParsedRequest {
   const lines = customerText
     .split("\n")
     .map((line) => line.trim())
     .filter((line) => line.length > 0);
-  if (lines.length <= 1) return customerText.trim();
+  if (lines.length <= 1) return parseRequestedInstants(customerText.trim(), businessTimezone, now);
   for (let i = lines.length - 1; i >= 0; i--) {
     const parsed = parseRequestedInstants(lines[i], businessTimezone, now);
-    if (parsed.ambiguous || parsed.instants.length > 0) return withEarlierCues(lines, i);
+    if (parsed.ambiguous || parsed.instants.length > 0) {
+      return parseRequestedInstants(lines[i], businessTimezone, now, cuesFromEarlier(lines, i));
+    }
   }
-  return lines[lines.length - 1];
+  return parseRequestedInstants(lines[lines.length - 1], businessTimezone, now);
 }
 
 function confirmedInstants(
@@ -380,11 +396,7 @@ function confirmedInstants(
 ): ParsedRequest {
   const fromReply = parseRequestedInstants(reply, businessTimezone, now);
   if (fromReply.ambiguous || fromReply.instants.length > 0) return fromReply;
-  return parseRequestedInstants(
-    customerInstantText(customerText, businessTimezone, now),
-    businessTimezone,
-    now
-  );
+  return parseCustomerTurn(customerText, businessTimezone, now);
 }
 
 function formatSlot(iso: string, timeZone: string): string {

@@ -9,7 +9,7 @@ import { getBusinessTimezone } from "@/lib/db/businesses";
 import { logger } from "@/lib/logger";
 import {
   applyAvailabilityEvidence,
-  customerInstantText,
+  parseCustomerTurn,
   parseRequestedInstants,
   replyNeedsAvailabilityCheck,
   slotsFromUnknown,
@@ -220,11 +220,7 @@ export async function guardOutgoingTimeConfirmation(
     }
   }
   const replyParsed = parseRequestedInstants(args.reply, businessTimezone, now);
-  const customerParsed = parseRequestedInstants(
-    customerInstantText(args.customerText, businessTimezone, now),
-    businessTimezone,
-    now
-  );
+  const customerParsed = parseCustomerTurn(args.customerText, businessTimezone, now);
   const effective = replyParsed.instants.length > 0 || replyParsed.ambiguous ? replyParsed : customerParsed;
   if (effective.ambiguous || effective.instants.length === 0) {
     return finish(args, now, businessTimezone, { status: "unverified", detail: "ambiguous_time" });
