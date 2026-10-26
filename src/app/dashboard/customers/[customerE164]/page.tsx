@@ -34,6 +34,8 @@ import { getContactLanguage } from "@/lib/db/contact-language";
 import { contactChannelLabel } from "@/lib/customer-memory/channel-label";
 import { ContactReplyModeToggle } from "@/components/dashboard/ContactReplyModeToggle";
 import { ContactDoNotContactCard } from "@/components/dashboard/ContactDoNotContactCard";
+import { ContactNeverAutoFollowUpToggle } from "@/components/dashboard/ContactNeverAutoFollowUpToggle";
+import { readNeverAutoFollowUp } from "@/lib/contacts/never-auto-follow-up";
 import { readDoNotContactFlag } from "../../../../../supabase/functions/_shared/do_not_contact";
 import { CustomerEmailComposer } from "@/components/dashboard/CustomerEmailComposer";
 import { CustomerMergeAction } from "@/components/dashboard/CustomerMergeAction";
@@ -119,6 +121,7 @@ export default async function CustomerDetailPage({ params }: Props) {
 
   const contactLanguage = await getContactLanguage(business.id, memory.customer_e164);
   const doNotContact = await readDoNotContactFlag(db, business.id, memory.customer_e164);
+  const neverAutoFollowUp = await readNeverAutoFollowUp(db, business.id, memory.customer_e164);
 
   // Phase 4 + 4b: pull SMS + voice in parallel so the page hydrates in
   // one round-trip group rather than serial. Voice list is capped at
@@ -345,6 +348,14 @@ export default async function CustomerDetailPage({ params }: Props) {
           at={doNotContact.at}
         />
       ) : null}
+
+      {neverAutoFollowUp !== null && isDialableContactKey(memory.customer_e164) && (
+        <ContactNeverAutoFollowUpToggle
+          businessId={business.id}
+          customerE164={memory.customer_e164}
+          initialEnabled={neverAutoFollowUp}
+        />
+      )}
 
       {!isEmailContactKey(memory.customer_e164) && (
         <ContactReplyModeToggle

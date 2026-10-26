@@ -1,0 +1,678 @@
+/**
+ * Enroll call-end follow-up when an inbound AI call's transcript is saved.
+ *
+ * The capture tool only opens the contact_created door, and only for a
+ * contact it just created. This is the other door. It runs after the voice
+ * bridge marks the transcript completed. The two doors share a phone and a
+ * window, so a caller the capture tool already enrolled is not texted again.
+ *
+ * Exclusions fail closed: a read we could not finish is not a green light.
+ * The contact row and the Voice Capture tag are written for every
+ * non-excluded inbound call, including short ones that do not enroll.
+ */
+
+import { checkSmsOptOut } from "@/lib/sms/opt-outs";
+import { coerceOwnerPhoneToE164 } from "@/lib/phone/e164";
+import { ensureCapturedContact } from "@/lib/customer-memory/capture-contact";
+import { MAX_CONTACT_TAGS, normalizeContactTags } from "@/lib/customer-memory/types";
+import { isVpsReadMode, readMovedRows } from "@/lib/residency/read";
+import type { DataApiSelectRequest } from "@/lib/residency/contract";
+import { dispatchUrgentNotification } from "@/lib/notifications/dispatch";
+import { evaluateTriggerConditions } from "@/lib/ai-flows/trigger-eval";
+import {
+  assessInboundCallFollowup,
+  callDurationSeconds,
+  flowWatchesVoiceCapture,
+  inboundCallDedupeKey,
+  inboundCallTriggerScope,
+  priorRunBlocksReenroll,
+  reenrollWindowMs,
+  silentInboundCallSummary,
+  VOICE_CAPTURE_TAG,
+  type InboundCallExclusions,
+  type InboundCallFacts
+} from "@/lib/ai-flows/inbound-call-eligibility";
+import { isPlaceholderLeadName } from "../../../supabase/functions/_shared/ai_flows/engine";
+import { isTestModeTrigger } from "../../../supabase/functions/_shared/ai_flows/test_mode";
+import {
+  resolveFromMatchesRefValues,
+  type ContactRefSupabase
+} from "../../../supabase/functions/_shared/ai_flows/contact_ref";
+import type { TriggerCondition } from "@/lib/ai-flows/schema";
+
+// Structural client, same idea as the contact-event enqueue.
+type AnyClient = any;
+
+const FLOW_PAGE = 1000;
+const PRIOR_RUN_LIMIT = 100;
+
+export type InboundCallCompletedResult = {
+  action: "enrolled" | "alerted" | "skipped";
+  reason: string;
+  enqueued: number;
+};
+
+type TranscriptRow = {
+  id?: string;
+  direction?: string | null;
+  status?: string | null;
+  call_kind?: string | null;
+  caller_e164?: string | null;
+  started_at?: string | null;
+  ended_at?: string | null;
+};
+
+type ContactSnap = {
+  id: string;
+  tags: string[];
+  displayName: string | null;
+  email: string | null;
+};
+
+type FlowRow = {
+  id: string;
+  definition?: {
+    trigger?: { channel?: unknown; conditions?: unknown; reenrollAfterDays?: unknown };
+    triggers?: Array<{ channel?: unknown; conditions?: unknown; reenrollAfterDays?: unknown }>;
+    options?: { allowReentry?: unknown };
+  } | null;
+};
+
+type PriorRun = {
+  flow_id?: string;
+  created_at?: string;
+  context?: { trigger?: Record<string, unknown> } | null;
+};
+
+function errText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function skipped(reason: string): InboundCallCompletedResult {
+  return { action: "skipped", reason, enqueued: 0 };
+}
+
+function realName(raw: string | null | undefined): string | null {
+  const name = raw?.trim() ?? "";
+  if (!name || isPlaceholderLeadName(name)) return null;
+  return name;
+}
+
+function inboundTriggers(def: FlowRow["definition"]): Array<{
+  conditions: TriggerCondition[];
+  reenrollAfterDays: unknown;
+}> {
+  const list = [def?.trigger, ...(def?.triggers ?? [])];
+  const out: Array<{ conditions: TriggerCondition[]; reenrollAfterDays: unknown }> = [];
+  for (const trig of list) {
+    if (!trig || trig.channel !== "inbound_call_completed") continue;
+    out.push({
+      conditions: Array.isArray(trig.conditions) ? (trig.conditions as TriggerCondition[]) : [],
+      reenrollAfterDays: trig.reenrollAfterDays
+    });
+  }
+  return out;
+}
+
+async function loadTranscript(
+  db: AnyClient,
+  businessId: string,
+  transcriptId: string,
+  vps: boolean
+): Promise<TranscriptRow | null> {
+  const columns = [
+    "id",
+    "direction",
+    "status",
+    "call_kind",
+    "caller_e164",
+    "started_at",
+    "ended_at"
+  ];
+  if (vps) {
+    const rows = await readMovedRows<TranscriptRow>(businessId, {
+      table: "voice_call_transcripts",
+      columns,
+      filters: [
+        { column: "id", op: "eq", value: transcriptId },
+        { column: "business_id", op: "eq", value: businessId }
+      ],
+      limit: 1
+    } satisfies DataApiSelectRequest);
+    return rows[0] ?? null;
+  }
+  const { data, error } = await db
+    .from("voice_call_transcripts")
+    .select(columns.join(", "))
+    .eq("id", transcriptId)
+    .eq("business_id", businessId)
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  return (data as TranscriptRow | null) ?? null;
+}
+
+async function loadCallerTurns(
+  db: AnyClient,
+  businessId: string,
+  transcriptId: string,
+  vps: boolean
+): Promise<string[]> {
+  if (vps) {
+    const rows = await readMovedRows<{ content?: string | null; role?: string | null }>(
+      businessId,
+      {
+        table: "voice_call_transcript_turns",
+        columns: ["content", "role"],
+        filters: [
+          { column: "transcript_id", op: "eq", value: transcriptId },
+          { column: "role", op: "eq", value: "caller" }
+        ],
+        limit: 500
+      }
+    );
+    return rows
+      .filter((row) => row.role === undefined || row.role === "caller")
+      .map((row) => (typeof row.content === "string" ? row.content : ""));
+  }
+  const { data, error } = await db
+    .from("voice_call_transcript_turns")
+    .select("content, role")
+    .eq("transcript_id", transcriptId)
+    .eq("role", "caller");
+  if (error) throw new Error(error.message);
+  return ((data ?? []) as Array<{ content?: string | null }>).map((row) =>
+    typeof row.content === "string" ? row.content : ""
+  );
+}
+
+function phoneList(rows: Array<Record<string, unknown>>, key: string): Array<string | null> {
+  return rows.map((row) => (typeof row[key] === "string" ? (row[key] as string) : null));
+}
+
+async function listRows(
+  db: AnyClient,
+  table: string,
+  columns: string,
+  filters: Array<(q: AnyClient) => AnyClient>
+): Promise<Array<Record<string, unknown>>> {
+  let q = db.from(table).select(columns);
+  for (const filter of filters) q = filter(q);
+  const { data, error } = await q;
+  if (error) throw new Error(error.message);
+  return (data ?? []) as Array<Record<string, unknown>>;
+}
+
+/**
+ * Every exclusion source, in a fixed order. A thrown read becomes
+ * checkFailed. Callers that already failed a structural check never get here.
+ */
+async function loadExclusions(
+  db: AnyClient,
+  businessId: string,
+  phone: string
+): Promise<{ exclusions: InboundCallExclusions; contact: ContactSnap | null }> {
+  const none: InboundCallExclusions = {
+    staff: false,
+    businessNumber: false,
+    otherTenantOwner: false,
+    outreachProspect: false,
+    optedOut: false,
+    doNotContact: false,
+    neverAutoFollowUp: false,
+    checkFailed: false
+  };
+  const caller = coerceOwnerPhoneToE164(phone) ?? phone;
+
+  const biz = await db
+    .from("businesses")
+    .select("phone")
+    .eq("id", businessId)
+    .maybeSingle();
+  if (biz.error) throw new Error(biz.error.message);
+  const settings = await db
+    .from("business_telnyx_settings")
+    .select("forward_to_e164, telnyx_sms_from_e164")
+    .eq("business_id", businessId)
+    .maybeSingle();
+  if (settings.error) throw new Error(settings.error.message);
+  const prefs = await db
+    .from("notification_preferences")
+    .select("phone_number")
+    .eq("business_id", businessId)
+    .maybeSingle();
+  if (prefs.error) throw new Error(prefs.error.message);
+  const team = await listRows(db, "ai_flow_team_members", "phone_e164", [
+    (q) => q.eq("business_id", businessId),
+    (q) => q.eq("active", true)
+  ]);
+  const routes = await listRows(db, "telnyx_voice_routes", "to_e164", [
+    (q) => q.eq("business_id", businessId)
+  ]);
+
+  const bizRow = (biz.data ?? {}) as { phone?: string | null };
+  const settingsRow = (settings.data ?? {}) as {
+    forward_to_e164?: string | null;
+    telnyx_sms_from_e164?: string | null;
+  };
+  const prefsRow = (prefs.data ?? {}) as { phone_number?: string | null };
+  const staff = new Set(
+    [
+      bizRow.phone,
+      settingsRow.forward_to_e164,
+      prefsRow.phone_number,
+      ...phoneList(team, "phone_e164")
+    ]
+      .map((n) => coerceOwnerPhoneToE164(n ?? ""))
+      .filter((n): n is string => Boolean(n))
+  );
+  const dids = new Set(
+    [settingsRow.telnyx_sms_from_e164, ...phoneList(routes, "to_e164")]
+      .map((n) => coerceOwnerPhoneToE164(n ?? ""))
+      .filter((n): n is string => Boolean(n))
+  );
+  none.staff = staff.has(caller);
+  none.businessNumber = dids.has(caller);
+
+  const otherBiz = await listRows(db, "businesses", "id", [
+    (q) => q.eq("phone", phone),
+    (q) => q.neq("id", businessId),
+    (q) => q.limit(1)
+  ]);
+  const otherPrefs = await listRows(db, "notification_preferences", "business_id", [
+    (q) => q.eq("phone_number", phone),
+    (q) => q.neq("business_id", businessId),
+    (q) => q.limit(1)
+  ]);
+  none.otherTenantOwner = otherBiz.length > 0 || otherPrefs.length > 0;
+
+  const last10 = phone.replace(/\D/g, "").slice(-10);
+  const prospects = await listRows(db, "outreach_prospects", "id", [
+    (q) => q.eq("business_id", businessId),
+    (q) => q.or(`phone.eq.${phone},phone.eq.${last10},phone.ilike.%${last10}`),
+    (q) => q.limit(1)
+  ]);
+  none.outreachProspect = prospects.length > 0;
+
+  const contactRes = await db
+    .from("contacts")
+    .select("id, do_not_contact, never_auto_follow_up, tags, display_name, email")
+    .eq("business_id", businessId)
+    .eq("customer_e164", phone)
+    .maybeSingle();
+  if (contactRes.error) throw new Error(contactRes.error.message);
+  const contactRow = contactRes.data as {
+    id?: string;
+    do_not_contact?: boolean | null;
+    never_auto_follow_up?: boolean | null;
+    tags?: string[] | null;
+    display_name?: string | null;
+    email?: string | null;
+  } | null;
+  none.doNotContact = contactRow?.do_not_contact === true;
+  none.neverAutoFollowUp = contactRow?.never_auto_follow_up === true;
+
+  const opt = await checkSmsOptOut(businessId, phone, db);
+  if (!opt.ok) {
+    none.checkFailed = true;
+  } else {
+    none.optedOut = opt.optedOut;
+  }
+
+  const contact: ContactSnap | null =
+    contactRow?.id
+      ? {
+          id: contactRow.id,
+          tags: Array.isArray(contactRow.tags) ? contactRow.tags : [],
+          displayName: typeof contactRow.display_name === "string" ? contactRow.display_name : null,
+          email: typeof contactRow.email === "string" ? contactRow.email : null
+        }
+      : null;
+  return { exclusions: none, contact };
+}
+
+async function loadFlows(db: AnyClient, businessId: string): Promise<FlowRow[] | null> {
+  const rows: FlowRow[] = [];
+  for (let offset = 0; ; offset += FLOW_PAGE) {
+    const { data, error } = await db
+      .from("ai_flows")
+      .select("id, definition")
+      .eq("business_id", businessId)
+      .eq("enabled", true)
+      .is("deleted_at", null)
+      .or(
+        "definition->trigger->>channel.eq.inbound_call_completed,definition->triggers.not.is.null"
+      )
+      .order("id", { ascending: true })
+      .range(offset, offset + FLOW_PAGE - 1);
+    if (error) {
+      console.error("inbound-call-completed: flow lookup", error.message);
+      if (rows.length === 0) return null;
+      break;
+    }
+    const batch = (data ?? []) as FlowRow[];
+    rows.push(...batch);
+    if (batch.length < FLOW_PAGE) break;
+  }
+  return rows;
+}
+
+async function loadPriorRuns(
+  db: AnyClient,
+  businessId: string,
+  phone: string
+): Promise<PriorRun[] | null> {
+  const { data, error } = await db
+    .from("ai_flow_runs")
+    .select("flow_id, created_at, context")
+    .eq("business_id", businessId)
+    .eq("context->trigger->>from", phone)
+    .order("created_at", { ascending: false })
+    .limit(PRIOR_RUN_LIMIT);
+  if (error) {
+    console.error("inbound-call-completed: prior runs", error.message);
+    return null;
+  }
+  return (data ?? []) as PriorRun[];
+}
+
+async function loadFlowDefs(
+  db: AnyClient,
+  ids: string[]
+): Promise<Map<string, unknown> | null> {
+  if (ids.length === 0) return new Map();
+  const { data, error } = await db.from("ai_flows").select("id, definition").in("id", ids);
+  if (error) {
+    console.error("inbound-call-completed: prior flow defs", error.message);
+    return null;
+  }
+  const out = new Map<string, unknown>();
+  for (const row of (data ?? []) as Array<{ id?: string; definition?: unknown }>) {
+    if (row.id) out.set(row.id, row.definition);
+  }
+  return out;
+}
+
+async function appendVoiceCaptureTag(
+  db: AnyClient,
+  businessId: string,
+  phone: string,
+  tags: string[]
+): Promise<void> {
+  const normalized = normalizeContactTags(tags);
+  if (normalized.some((tag) => tag.toLowerCase() === VOICE_CAPTURE_TAG.toLowerCase())) return;
+  if (normalized.length >= MAX_CONTACT_TAGS) return;
+  const { error } = await db
+    .from("contacts")
+    .update({
+      tags: [...normalized, VOICE_CAPTURE_TAG],
+      updated_at: new Date().toISOString()
+    })
+    .eq("business_id", businessId)
+    .eq("customer_e164", phone);
+  if (error) console.error("inbound-call-completed: voice capture tag", error.message);
+}
+
+async function alertOwnerOnce(
+  db: AnyClient,
+  businessId: string,
+  transcriptId: string,
+  phone: string,
+  durationSeconds: number
+): Promise<InboundCallCompletedResult> {
+  const { data, error } = await db
+    .from("notifications")
+    .select("id")
+    .eq("business_id", businessId)
+    .eq("kind", "silent_inbound_call")
+    .filter("payload->>transcriptId", "eq", transcriptId)
+    .limit(1)
+    .maybeSingle();
+  if (error) return skipped("alert_check_failed");
+  if (data) return skipped("already_alerted");
+  try {
+    await dispatchUrgentNotification({
+      businessId,
+      kind: "silent_inbound_call",
+      summary: silentInboundCallSummary(phone, durationSeconds),
+      payload: { transcriptId, callerPhone: phone, durationSeconds: Math.round(durationSeconds) },
+      ctaPath: `/dashboard/calls/${transcriptId}`,
+      ctaLabel: "Open call"
+    });
+  } catch (err) {
+    console.error("inbound-call-completed: silent alert", errText(err));
+    return skipped("alert_failed");
+  }
+  return { action: "alerted", reason: "silent_call", enqueued: 0 };
+}
+
+export async function handleInboundCallCompleted(
+  db: AnyClient,
+  input: { businessId: string; transcriptId: string; nowMs?: number }
+): Promise<InboundCallCompletedResult> {
+  const nowMs = input.nowMs ?? Date.now();
+  let vps = false;
+  let transcript: TranscriptRow | null;
+  try {
+    vps = await isVpsReadMode(input.businessId, db);
+    transcript = await loadTranscript(db, input.businessId, input.transcriptId, vps);
+  } catch (err) {
+    console.error("inbound-call-completed: transcript", errText(err));
+    return skipped("transcript_unreadable");
+  }
+  if (!transcript) return skipped("transcript_missing");
+
+  const phone = (transcript.caller_e164 ?? "").trim();
+  const kind = transcript.call_kind ?? "ai";
+  if (transcript.status !== "completed" || transcript.direction !== "inbound" || kind !== "ai") {
+    return skipped("not_inbound_completed");
+  }
+  if (!phone.startsWith("+")) return skipped("no_caller_phone");
+
+  let turns: string[];
+  try {
+    turns = await loadCallerTurns(db, input.businessId, input.transcriptId, vps);
+  } catch (err) {
+    console.error("inbound-call-completed: turns", errText(err));
+    return skipped("turns_unreadable");
+  }
+
+  const facts: InboundCallFacts = {
+    direction: transcript.direction,
+    status: transcript.status,
+    callKind: transcript.call_kind ?? null,
+    durationSeconds: transcript.started_at
+      ? callDurationSeconds(transcript.started_at, transcript.ended_at ?? null)
+      : null,
+    callerTurns: turns,
+    callerE164: phone
+  };
+
+  let exclusions: InboundCallExclusions;
+  let contact: ContactSnap | null;
+  try {
+    const loaded = await loadExclusions(db, input.businessId, phone);
+    exclusions = loaded.exclusions;
+    contact = loaded.contact;
+  } catch (err) {
+    console.error("inbound-call-completed: exclusions", errText(err));
+    return skipped("exclusion_check_failed");
+  }
+
+  const decision = assessInboundCallFollowup(facts, exclusions);
+  if (
+    decision.action === "skip" &&
+    decision.reason !== "not_eligible" &&
+    decision.reason !== "unknown_duration"
+  ) {
+    return skipped(decision.reason);
+  }
+
+  // Contact first, then the prior-run check. A brand-new row fires
+  // contact_created inside ensureCapturedContact, and that run has to exist
+  // before we decide the call-end door is clear.
+  try {
+    await ensureCapturedContact(
+      input.businessId,
+      {
+        e164: phone,
+        channel: "voice",
+        name: realName(contact?.displayName)
+      },
+      db
+    );
+  } catch (err) {
+    console.error("inbound-call-completed: ensure contact", errText(err));
+  }
+
+  let fresh: ContactSnap | null = null;
+  try {
+    const again = await db
+      .from("contacts")
+      .select("id, tags, display_name, email")
+      .eq("business_id", input.businessId)
+      .eq("customer_e164", phone)
+      .maybeSingle();
+    if (again.error) throw new Error(again.error.message);
+    const row = again.data as {
+      id?: string;
+      tags?: string[] | null;
+      display_name?: string | null;
+      email?: string | null;
+    } | null;
+    if (row?.id) {
+      fresh = {
+        id: row.id,
+        tags: Array.isArray(row.tags) ? row.tags : [],
+        displayName: typeof row.display_name === "string" ? row.display_name : null,
+        email: typeof row.email === "string" ? row.email : null
+      };
+      await appendVoiceCaptureTag(db, input.businessId, phone, fresh.tags);
+    }
+  } catch (err) {
+    console.error("inbound-call-completed: contact reread", errText(err));
+    if (decision.action === "enroll") return skipped("contact_unreadable");
+  }
+
+  if (decision.action === "alert_owner") {
+    return alertOwnerOnce(
+      db,
+      input.businessId,
+      input.transcriptId,
+      phone,
+      facts.durationSeconds as number
+    );
+  }
+  if (decision.action !== "enroll") return skipped(decision.reason);
+  if (!fresh) return skipped("no_contact");
+
+  const name = realName(fresh.displayName);
+  const scope = inboundCallTriggerScope({
+    e164: phone,
+    name,
+    email: fresh.email,
+    tags: normalizeContactTags(
+      fresh.tags.some((tag) => tag.toLowerCase() === VOICE_CAPTURE_TAG.toLowerCase())
+        ? fresh.tags
+        : [...fresh.tags, VOICE_CAPTURE_TAG]
+    ),
+    durationSeconds: facts.durationSeconds as number
+  });
+
+  const flows = await loadFlows(db, input.businessId);
+  if (!flows) return skipped("flows_unreadable");
+  const candidates = flows.filter((row) => inboundTriggers(row.definition).length > 0);
+  if (candidates.length === 0) return skipped("no_flow");
+
+  const prior = await loadPriorRuns(db, input.businessId, phone);
+  if (!prior) return skipped("prior_runs_unreadable");
+  const known = new Set(candidates.map((row) => row.id));
+  const otherIds = [
+    ...new Set(
+      prior
+        .map((run) => run.flow_id)
+        .filter((id): id is string => typeof id === "string" && id.length > 0 && !known.has(id))
+    )
+  ];
+  const otherDefs = await loadFlowDefs(db, otherIds);
+  if (!otherDefs) return skipped("prior_flows_unreadable");
+  for (const row of candidates) otherDefs.set(row.id, row.definition);
+
+  let enqueued = 0;
+  let blocked = 0;
+  let unmatched = 0;
+  let dupes = 0;
+  let refFailed = 0;
+  for (const row of candidates) {
+    const trigs = inboundTriggers(row.definition);
+    const windowMs = reenrollWindowMs(
+      trigs[0]?.reenrollAfterDays,
+      row.definition?.options?.allowReentry
+    );
+    const windowHit = prior.some((run) => {
+      if (isTestModeTrigger(run.context?.trigger)) return false;
+      const created = Date.parse(run.created_at ?? "");
+      if (!priorRunBlocksReenroll(created, nowMs, windowMs)) return false;
+      if (run.flow_id === row.id) return true;
+      return flowWatchesVoiceCapture(otherDefs.get(run.flow_id ?? ""));
+    });
+    if (windowHit) {
+      blocked += 1;
+      continue;
+    }
+
+    let matched = false;
+    let failedRef = false;
+    for (const trig of trigs) {
+      try {
+        const refValues = await resolveFromMatchesRefValues(
+          db as ContactRefSupabase,
+          input.businessId,
+          trig.conditions
+        );
+        if (
+          evaluateTriggerConditions(
+            trig.conditions,
+            String(scope.windowText),
+            phone,
+            refValues
+          )
+        ) {
+          matched = true;
+          break;
+        }
+      } catch (err) {
+        console.error("inbound-call-completed: trigger ref", errText(err));
+        failedRef = true;
+      }
+    }
+    if (!matched) {
+      if (failedRef) refFailed += 1;
+      else unmatched += 1;
+      continue;
+    }
+
+    const { error: runErr } = await db.from("ai_flow_runs").insert({
+      flow_id: row.id,
+      business_id: input.businessId,
+      status: "queued",
+      context: { trigger: scope },
+      current_step: 0,
+      dedupe_key: inboundCallDedupeKey(phone, input.transcriptId)
+    });
+    if (runErr && (runErr as { code?: string }).code === "23505") {
+      dupes += 1;
+      continue;
+    }
+    if (runErr) {
+      console.error("inbound-call-completed: run insert", (runErr as { message?: string }).message);
+      continue;
+    }
+    enqueued += 1;
+  }
+
+  if (enqueued > 0) return { action: "enrolled", reason: "enrolled", enqueued };
+  if (dupes > 0) return skipped("already_enrolled");
+  if (blocked > 0 && unmatched === 0 && refFailed === 0) return skipped("reenroll_window");
+  if (refFailed > 0 && unmatched === 0) return skipped("ref_unresolved");
+  return skipped("no_match");
+}

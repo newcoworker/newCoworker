@@ -1,0 +1,858 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("@/lib/residency/read", () => ({
+  isVpsReadMode: vi.fn(async () => false),
+  readMovedRows: vi.fn(async () => [])
+}));
+
+vi.mock("@/lib/customer-memory/capture-contact", () => ({
+  ensureCapturedContact: vi.fn(async () => ({ created: false }))
+}));
+
+vi.mock("@/lib/notifications/dispatch", () => ({
+  dispatchUrgentNotification: vi.fn(async () => ({ ok: true }))
+}));
+
+import { isVpsReadMode, readMovedRows } from "@/lib/residency/read";
+import { ensureCapturedContact } from "@/lib/customer-memory/capture-contact";
+import { dispatchUrgentNotification } from "@/lib/notifications/dispatch";
+import { handleInboundCallCompleted } from "@/lib/ai-flows/inbound-call-completed";
+import { MAX_CONTACT_TAGS } from "@/lib/customer-memory/types";
+
+const BIZ = "11111111-1111-4111-8111-111111111111";
+const TRANSCRIPT = "22222222-2222-4222-8222-222222222222";
+const PHONE = "+14805550199";
+const FLOW = "33333333-3333-4333-8333-333333333333";
+const OTHER = "44444444-4444-4444-8444-444444444444";
+const NOW = Date.parse("2026-10-26T00:00:00.000Z");
+
+type Result = { data?: unknown; error?: { message?: string; code?: string } | null };
+
+function makeDb(results: Result[]) {
+  const calls: string[] = [];
+  let i = 0;
+  const next = () => {
+    const row = results[i++] ?? { data: null, error: null };
+    return { data: row.data ?? null, error: row.error ?? null };
+  };
+  const from = (table: string) => {
+    calls.push(table);
+    const builder: Record<string, unknown> = {};
+    for (const m of [
+      "select",
+      "insert",
+      "update",
+      "eq",
+      "neq",
+      "is",
+      "or",
+      "not",
+      "order",
+      "limit",
+      "in",
+      "filter",
+      "range"
+    ]) {
+      builder[m] = () => builder;
+    }
+    builder.maybeSingle = async () => next();
+    builder.then = (resolve: (v: unknown) => unknown, reject?: (e: unknown) => unknown) =>
+      Promise.resolve(next()).then(resolve, reject);
+    return builder;
+  };
+  return {
+    db: {
+      from,
+      rpc: async () => {
+        calls.push("rpc");
+        return next();
+      }
+    },
+    calls,
+    taken: () => i
+  };
+}
+
+function transcript(over: Record<string, unknown> = {}) {
+  return {
+    data: {
+      id: TRANSCRIPT,
+      direction: "inbound",
+      status: "completed",
+      call_kind: "ai",
+      caller_e164: PHONE,
+      started_at: "2026-10-26T00:00:00.000Z",
+      ended_at: "2026-10-26T00:00:15.000Z",
+      ...over
+    },
+    error: null
+  };
+}
+
+function turns(words: string[] = ["hello"]) {
+  return { data: words.map((content) => ({ content, role: "caller" })), error: null };
+}
+
+function contact(over: Record<string, unknown> = {}) {
+  return {
+    data: {
+      id: "c1",
+      do_not_contact: false,
+      never_auto_follow_up: false,
+      tags: [] as string[],
+      display_name: null,
+      email: null,
+      ...over
+    },
+    error: null
+  };
+}
+
+const ok = { data: null, error: null };
+const empty = { data: [], error: null };
+
+function exclusions(over: {
+  biz?: Result;
+  settings?: Result;
+  prefs?: Result;
+  team?: Result;
+  routes?: Result;
+  otherBiz?: Result;
+  otherPrefs?: Result;
+  outreach?: Result;
+  contact?: Result;
+  rpc?: Result;
+} = {}): Result[] {
+  return [
+    over.biz ?? { data: { phone: null }, error: null },
+    over.settings ?? { data: { forward_to_e164: null, telnyx_sms_from_e164: null }, error: null },
+    over.prefs ?? { data: { phone_number: null }, error: null },
+    over.team ?? empty,
+    over.routes ?? empty,
+    over.otherBiz ?? empty,
+    over.otherPrefs ?? empty,
+    over.outreach ?? empty,
+    over.contact ?? contact(),
+    over.rpc ?? { data: false, error: null }
+  ];
+}
+
+function flow(id = FLOW, definition: Record<string, unknown> = {}) {
+  return {
+    id,
+    definition: {
+      version: 1,
+      trigger: { channel: "inbound_call_completed", conditions: [] },
+      options: { allowReentry: true },
+      steps: [],
+      ...definition
+    }
+  };
+}
+
+function prior(flowId: string, daysAgo: number, trigger: Record<string, unknown> = {}) {
+  return {
+    flow_id: flowId,
+    created_at: new Date(NOW - daysAgo * 86400000).toISOString(),
+    context: { trigger }
+  };
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  vi.mocked(isVpsReadMode).mockResolvedValue(false);
+  vi.mocked(readMovedRows).mockResolvedValue([]);
+  vi.mocked(ensureCapturedContact).mockResolvedValue({ created: false });
+  vi.mocked(dispatchUrgentNotification).mockResolvedValue({ ok: true } as never);
+});
+
+describe("handleInboundCallCompleted", () => {
+  it("enrolls an eligible caller, tags an existing contact, and skips a second door", async () => {
+    const script = makeDb([
+      transcript(),
+      turns(),
+      ...exclusions({ contact: contact({ display_name: "Ada", email: "ada@example.com" }) }),
+      contact({ display_name: "Ada", email: "ada@example.com", tags: [] }),
+      ok,
+      { data: [flow()], error: null },
+      { data: [], error: null },
+      ok
+    ]);
+    const result = await handleInboundCallCompleted(script.db, {
+      businessId: BIZ,
+      transcriptId: TRANSCRIPT,
+      nowMs: NOW
+    });
+    expect(result).toEqual({ action: "enrolled", reason: "enrolled", enqueued: 1 });
+    expect(ensureCapturedContact).toHaveBeenCalledWith(
+      BIZ,
+      { e164: PHONE, channel: "voice", name: "Ada" },
+      script.db
+    );
+    const insertAt = script.calls.lastIndexOf("ai_flow_runs");
+    expect(insertAt).toBeGreaterThan(script.calls.indexOf("contacts"));
+    expect(script.taken()).toBe(17);
+  });
+
+  it("reads a vps transcript from the box and still enrolls", async () => {
+    vi.mocked(isVpsReadMode).mockResolvedValue(true);
+    vi.mocked(readMovedRows).mockImplementation(async (_biz, req) => {
+      if (req.table === "voice_call_transcripts") {
+        return [
+          {
+            direction: "inbound",
+            status: "completed",
+            call_kind: null,
+            caller_e164: PHONE,
+            started_at: "2026-10-26T00:00:00.000Z",
+            ended_at: "2026-10-26T00:00:15.000Z"
+          }
+        ];
+      }
+      return [
+        { content: "hello", role: "caller" },
+        { content: "skip me", role: "assistant" },
+        { content: 5, role: "caller" },
+        { content: "yo" }
+      ];
+    });
+    const script = makeDb([
+      ...exclusions({ contact: contact({ tags: null, display_name: 1, email: 1 }) }),
+      { data: { id: "c1", tags: ["Voice Capture"], display_name: null, email: null }, error: null },
+      { data: [flow()], error: null },
+      { data: [], error: null },
+      ok
+    ]);
+    const result = await handleInboundCallCompleted(script.db, {
+      businessId: BIZ,
+      transcriptId: TRANSCRIPT,
+      nowMs: NOW
+    });
+    expect(result.action).toBe("enrolled");
+    expect(script.calls[0]).not.toBe("voice_call_transcripts");
+    expect(ensureCapturedContact).toHaveBeenCalledWith(
+      BIZ,
+      { e164: PHONE, channel: "voice", name: null },
+      script.db
+    );
+  });
+
+  it("pages flows and enrolls the match on the second page", async () => {
+    const filler = Array.from({ length: 1000 }, (_, n) => ({
+      id: `f-${n}`,
+      definition: { trigger: { channel: "manual" }, steps: [] }
+    }));
+    const script = makeDb([
+      transcript({ call_kind: undefined }),
+      turns(["hello"]),
+      ...exclusions(),
+      contact({ tags: [] }),
+      ok,
+      { data: filler, error: null },
+      { data: [flow()], error: null },
+      { data: [], error: null },
+      ok
+    ]);
+    const result = await handleInboundCallCompleted(script.db, {
+      businessId: BIZ,
+      transcriptId: TRANSCRIPT,
+      nowMs: NOW
+    });
+    expect(result).toMatchObject({ action: "enrolled", enqueued: 1 });
+  });
+
+  it("keeps flows already loaded when a later page fails", async () => {
+    const filler = Array.from({ length: 999 }, (_, n) => ({
+      id: `f-${n}`,
+      definition: { trigger: { channel: "manual" } }
+    }));
+    filler.push(flow());
+    const script = makeDb([
+      transcript(),
+      turns(),
+      ...exclusions(),
+      contact(),
+      ok,
+      { data: filler, error: null },
+      { data: null, error: { message: "page" } },
+      { data: [], error: null },
+      ok
+    ]);
+    const result = await handleInboundCallCompleted(script.db, {
+      businessId: BIZ,
+      transcriptId: TRANSCRIPT,
+      nowMs: NOW
+    });
+    expect(result.action).toBe("enrolled");
+  });
+
+  it("skips structural misses before creating a contact", async () => {
+    for (const row of [
+      { status: "in_progress" },
+      { direction: "outbound" },
+      { call_kind: "forwarded" },
+      { caller_e164: null },
+      { caller_e164: "4805550199" }
+    ]) {
+      const script = makeDb([transcript(row)]);
+      const result = await handleInboundCallCompleted(script.db, {
+        businessId: BIZ,
+        transcriptId: TRANSCRIPT,
+        nowMs: NOW
+      });
+      expect(result.action).toBe("skipped");
+      expect(ensureCapturedContact).not.toHaveBeenCalled();
+      vi.mocked(ensureCapturedContact).mockClear();
+    }
+    const missing = makeDb([{ data: null, error: null }]);
+    expect(
+      (await handleInboundCallCompleted(missing.db, { businessId: BIZ, transcriptId: TRANSCRIPT })).reason
+    ).toBe("transcript_missing");
+  });
+
+  it("fails closed when the transcript, the turns, or an exclusion read fails", async () => {
+    vi.mocked(isVpsReadMode).mockRejectedValueOnce(new Error("mode"));
+    expect(
+      (await handleInboundCallCompleted(makeDb([]).db, { businessId: BIZ, transcriptId: TRANSCRIPT })).reason
+    ).toBe("transcript_unreadable");
+
+    vi.mocked(isVpsReadMode).mockResolvedValueOnce(true);
+    vi.mocked(readMovedRows).mockRejectedValueOnce("box down");
+    expect(
+      (await handleInboundCallCompleted(makeDb([]).db, { businessId: BIZ, transcriptId: TRANSCRIPT })).reason
+    ).toBe("transcript_unreadable");
+
+    const badRow = makeDb([{ data: null, error: { message: "db" } }]);
+    expect(
+      (await handleInboundCallCompleted(badRow.db, { businessId: BIZ, transcriptId: TRANSCRIPT })).reason
+    ).toBe("transcript_unreadable");
+
+    const badTurns = makeDb([transcript(), { data: null, error: { message: "turns" } }]);
+    expect(
+      (await handleInboundCallCompleted(badTurns.db, { businessId: BIZ, transcriptId: TRANSCRIPT })).reason
+    ).toBe("turns_unreadable");
+
+    vi.mocked(isVpsReadMode).mockResolvedValueOnce(true);
+    vi.mocked(readMovedRows)
+      .mockResolvedValueOnce([
+        {
+          direction: "inbound",
+          status: "completed",
+          caller_e164: PHONE,
+          started_at: "2026-10-26T00:00:00.000Z",
+          ended_at: "2026-10-26T00:00:15.000Z"
+        }
+      ])
+      .mockRejectedValueOnce(new Error("turns"));
+    expect(
+      (await handleInboundCallCompleted(makeDb([]).db, { businessId: BIZ, transcriptId: TRANSCRIPT })).reason
+    ).toBe("turns_unreadable");
+
+    const keys = ["biz", "settings", "prefs", "team", "routes", "otherBiz", "otherPrefs", "outreach", "contact"] as const;
+    for (const key of keys) {
+      const script = makeDb([
+        transcript(),
+        turns(),
+        ...exclusions({ [key]: { data: null, error: { message: key } } })
+      ]);
+      const result = await handleInboundCallCompleted(script.db, {
+        businessId: BIZ,
+        transcriptId: TRANSCRIPT,
+        nowMs: NOW
+      });
+      expect(result.reason).toBe("exclusion_check_failed");
+      expect(ensureCapturedContact).not.toHaveBeenCalled();
+      vi.mocked(ensureCapturedContact).mockClear();
+    }
+  });
+
+  it("skips every exclusion without tagging or texting", async () => {
+    const cases: Array<{ over: Parameters<typeof exclusions>[0]; reason: string }> = [
+      { over: { biz: { data: { phone: PHONE }, error: null } }, reason: "staff" },
+      {
+        over: { settings: { data: { forward_to_e164: "4805550199", telnyx_sms_from_e164: null }, error: null } },
+        reason: "staff"
+      },
+      { over: { prefs: { data: { phone_number: PHONE }, error: null } }, reason: "staff" },
+      { over: { team: { data: [{ phone_e164: PHONE }, { phone_e164: 4 }], error: null } }, reason: "staff" },
+      { over: { routes: { data: [{ to_e164: PHONE }, { to_e164: null }], error: null } }, reason: "business_number" },
+      {
+        over: { settings: { data: { forward_to_e164: null, telnyx_sms_from_e164: PHONE }, error: null } },
+        reason: "business_number"
+      },
+      { over: { otherBiz: { data: [{ id: "other" }], error: null } }, reason: "other_tenant_owner" },
+      { over: { otherPrefs: { data: [{ business_id: "other" }], error: null } }, reason: "other_tenant_owner" },
+      { over: { outreach: { data: [{ id: "p" }], error: null } }, reason: "outreach_prospect" },
+      { over: { rpc: { data: true, error: null } }, reason: "opted_out" },
+      { over: { rpc: { data: null, error: { message: "opt" } } }, reason: "exclusion_check_failed" },
+      { over: { contact: contact({ do_not_contact: true }) }, reason: "do_not_contact" },
+      { over: { contact: contact({ never_auto_follow_up: true }) }, reason: "never_auto_follow_up" }
+    ];
+    for (const c of cases) {
+      const script = makeDb([transcript(), turns(), ...exclusions(c.over)]);
+      const result = await handleInboundCallCompleted(script.db, {
+        businessId: BIZ,
+        transcriptId: TRANSCRIPT,
+        nowMs: NOW
+      });
+      expect(result.reason).toBe(c.reason);
+      expect(ensureCapturedContact).not.toHaveBeenCalled();
+      vi.mocked(ensureCapturedContact).mockClear();
+    }
+  });
+
+  it("tags a short or undated call and does not enroll it", async () => {
+    for (const row of [
+      { ended_at: "2026-10-26T00:00:05.000Z" },
+      { started_at: null },
+      { ended_at: null }
+    ]) {
+      const script = makeDb([
+        transcript(row),
+        turns(["hello"]),
+        ...exclusions({ contact: contact({ display_name: "there" }) }),
+        contact({ display_name: "there", tags: [] }),
+        ok
+      ]);
+      const result = await handleInboundCallCompleted(script.db, {
+        businessId: BIZ,
+        transcriptId: TRANSCRIPT,
+        nowMs: NOW
+      });
+      expect(result.action).toBe("skipped");
+      expect(result.enqueued).toBe(0);
+      expect(ensureCapturedContact).toHaveBeenCalledWith(
+        BIZ,
+        expect.objectContaining({ name: null }),
+        script.db
+      );
+      vi.mocked(ensureCapturedContact).mockClear();
+    }
+  });
+
+  it("alerts the owner once for a long silent call", async () => {
+    const silent = transcript({ ended_at: "2026-10-26T00:00:40.000Z" });
+    const quiet = turns(["uh", "[silence]"]);
+    const tagged = { data: { id: "c1", tags: ["Voice Capture"], display_name: null, email: null }, error: null };
+
+    const first = makeDb([silent, quiet, ...exclusions(), tagged, { data: null, error: null }]);
+    expect(
+      (await handleInboundCallCompleted(first.db, { businessId: BIZ, transcriptId: TRANSCRIPT, nowMs: NOW })).action
+    ).toBe("alerted");
+    expect(dispatchUrgentNotification).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "silent_inbound_call", businessId: BIZ })
+    );
+
+    vi.mocked(dispatchUrgentNotification).mockClear();
+    const again = makeDb([silent, quiet, ...exclusions(), tagged, { data: { id: "n1" }, error: null }]);
+    expect(
+      (await handleInboundCallCompleted(again.db, { businessId: BIZ, transcriptId: TRANSCRIPT, nowMs: NOW })).reason
+    ).toBe("already_alerted");
+    expect(dispatchUrgentNotification).not.toHaveBeenCalled();
+
+    const broken = makeDb([
+      silent,
+      quiet,
+      ...exclusions(),
+      tagged,
+      { data: null, error: { message: "notes" } }
+    ]);
+    expect(
+      (await handleInboundCallCompleted(broken.db, { businessId: BIZ, transcriptId: TRANSCRIPT, nowMs: NOW })).reason
+    ).toBe("alert_check_failed");
+
+    vi.mocked(dispatchUrgentNotification).mockRejectedValueOnce("nope");
+    const failed = makeDb([silent, quiet, ...exclusions(), tagged, { data: null, error: null }]);
+    expect(
+      (await handleInboundCallCompleted(failed.db, { businessId: BIZ, transcriptId: TRANSCRIPT, nowMs: NOW })).reason
+    ).toBe("alert_failed");
+  });
+
+  it("still alerts when the contact reread fails, and refuses to enroll", async () => {
+    const silent = transcript({ ended_at: "2026-10-26T00:00:40.000Z" });
+    const alert = makeDb([
+      silent,
+      turns([]),
+      ...exclusions(),
+      { data: null, error: { message: "reread" } },
+      { data: null, error: null }
+    ]);
+    expect(
+      (await handleInboundCallCompleted(alert.db, { businessId: BIZ, transcriptId: TRANSCRIPT, nowMs: NOW })).action
+    ).toBe("alerted");
+
+    const enroll = makeDb([
+      transcript(),
+      turns(),
+      ...exclusions(),
+      { data: null, error: { message: "reread" } }
+    ]);
+    expect(
+      (await handleInboundCallCompleted(enroll.db, { businessId: BIZ, transcriptId: TRANSCRIPT, nowMs: NOW })).reason
+    ).toBe("contact_unreadable");
+  });
+
+  it("does not enroll when no contact row exists or the tag list is full", async () => {
+    const missing = makeDb([
+      transcript(),
+      turns(),
+      ...exclusions({ contact: { data: null, error: null } }),
+      { data: null, error: null }
+    ]);
+    vi.mocked(ensureCapturedContact).mockRejectedValueOnce(new Error("rollup"));
+    expect(
+      (await handleInboundCallCompleted(missing.db, { businessId: BIZ, transcriptId: TRANSCRIPT, nowMs: NOW })).reason
+    ).toBe("no_contact");
+
+    const fullTags = Array.from({ length: MAX_CONTACT_TAGS }, (_, n) => `t${n}`);
+    const full = makeDb([
+      transcript(),
+      turns(),
+      ...exclusions({ contact: contact({ tags: fullTags }) }),
+      contact({ tags: fullTags }),
+      { data: [flow()], error: null },
+      { data: [], error: null },
+      ok
+    ]);
+    expect(
+      (await handleInboundCallCompleted(full.db, { businessId: BIZ, transcriptId: TRANSCRIPT, nowMs: NOW })).action
+    ).toBe("enrolled");
+  });
+
+  it("enrolls after a tag write failure and when no flow is listening", async () => {
+    const tagFail = makeDb([
+      transcript(),
+      turns(),
+      ...exclusions(),
+      contact(),
+      { error: { message: "tag" } },
+      { data: [flow()], error: null },
+      { data: [], error: null },
+      ok
+    ]);
+    expect(
+      (await handleInboundCallCompleted(tagFail.db, { businessId: BIZ, transcriptId: TRANSCRIPT, nowMs: NOW })).action
+    ).toBe("enrolled");
+
+    const none = makeDb([
+      transcript(),
+      turns(),
+      ...exclusions(),
+      contact({ tags: ["Voice Capture"] }),
+      { data: [{ id: "x", definition: { trigger: { channel: "sms", conditions: [] } } }], error: null }
+    ]);
+    expect(
+      (await handleInboundCallCompleted(none.db, { businessId: BIZ, transcriptId: TRANSCRIPT, nowMs: NOW })).reason
+    ).toBe("no_flow");
+
+    const down = makeDb([
+      transcript(),
+      turns(),
+      ...exclusions(),
+      contact({ tags: ["Voice Capture"] }),
+      { data: null, error: { message: "flows" } }
+    ]);
+    expect(
+      (await handleInboundCallCompleted(down.db, { businessId: BIZ, transcriptId: TRANSCRIPT, nowMs: NOW })).reason
+    ).toBe("flows_unreadable");
+  });
+
+  it("blocks a recent run of this flow or of a Voice Capture flow", async () => {
+    const same = makeDb([
+      transcript(),
+      turns(),
+      ...exclusions(),
+      contact({ tags: ["Voice Capture"] }),
+      { data: [flow()], error: null },
+      { data: [prior(FLOW, 10)], error: null }
+    ]);
+    expect(
+      (await handleInboundCallCompleted(same.db, { businessId: BIZ, transcriptId: TRANSCRIPT, nowMs: NOW })).reason
+    ).toBe("reenroll_window");
+
+    const forever = makeDb([
+      transcript(),
+      turns(),
+      ...exclusions(),
+      contact({ tags: ["Voice Capture"] }),
+      {
+        data: [flow(FLOW, { options: { allowReentry: false } })],
+        error: null
+      },
+      { data: [prior(FLOW, 400)], error: null }
+    ]);
+    expect(
+      (await handleInboundCallCompleted(forever.db, { businessId: BIZ, transcriptId: TRANSCRIPT, nowMs: NOW })).reason
+    ).toBe("reenroll_window");
+
+    const capture = makeDb([
+      transcript(),
+      turns(),
+      ...exclusions(),
+      contact({ tags: ["Voice Capture"] }),
+      { data: [flow()], error: null },
+      { data: [prior(OTHER, 10), { flow_id: "", created_at: "nope" }, { created_at: "nope" }], error: null },
+      {
+        data: [
+          {
+            id: OTHER,
+            definition: {
+              trigger: {
+                channel: "contact_created",
+                conditions: [{ type: "contains", value: "Voice Capture" }]
+              }
+            }
+          }
+        ],
+        error: null
+      }
+    ]);
+    expect(
+      (await handleInboundCallCompleted(capture.db, { businessId: BIZ, transcriptId: TRANSCRIPT, nowMs: NOW })).reason
+    ).toBe("reenroll_window");
+
+    const old = makeDb([
+      transcript(),
+      turns(),
+      ...exclusions(),
+      contact({ tags: ["Voice Capture"] }),
+      { data: [flow()], error: null },
+      {
+        data: [prior(FLOW, 61), prior(OTHER, 1, { test_mode: true }), prior(OTHER, 1)],
+        error: null
+      },
+      { data: [{ id: OTHER, definition: { trigger: { channel: "sms" } } }], error: null },
+      ok
+    ]);
+    expect(
+      (await handleInboundCallCompleted(old.db, { businessId: BIZ, transcriptId: TRANSCRIPT, nowMs: NOW })).action
+    ).toBe("enrolled");
+  });
+
+  it("fails closed when prior runs or their definitions cannot be read", async () => {
+    const runs = makeDb([
+      transcript(),
+      turns(),
+      ...exclusions(),
+      contact({ tags: ["Voice Capture"] }),
+      { data: [flow()], error: null },
+      { data: null, error: { message: "runs" } }
+    ]);
+    expect(
+      (await handleInboundCallCompleted(runs.db, { businessId: BIZ, transcriptId: TRANSCRIPT, nowMs: NOW })).reason
+    ).toBe("prior_runs_unreadable");
+
+    const defs = makeDb([
+      transcript(),
+      turns(),
+      ...exclusions(),
+      contact({ tags: ["Voice Capture"] }),
+      { data: [flow()], error: null },
+      { data: [prior(OTHER, 1)], error: null },
+      { data: null, error: { message: "defs" } }
+    ]);
+    expect(
+      (await handleInboundCallCompleted(defs.db, { businessId: BIZ, transcriptId: TRANSCRIPT, nowMs: NOW })).reason
+    ).toBe("prior_flows_unreadable");
+  });
+
+  it("skips a flow whose conditions or sender ref do not match, and collapses a duplicate insert", async () => {
+    const unmatched = makeDb([
+      transcript(),
+      turns(),
+      ...exclusions(),
+      contact({ tags: ["Voice Capture"] }),
+      {
+        data: [
+          flow(FLOW, {
+            trigger: { channel: "inbound_call_completed", conditions: [{ type: "contains", value: "zzz" }] }
+          })
+        ],
+        error: null
+      },
+      { data: [], error: null }
+    ]);
+    expect(
+      (await handleInboundCallCompleted(unmatched.db, { businessId: BIZ, transcriptId: TRANSCRIPT, nowMs: NOW })).reason
+    ).toBe("no_match");
+
+    const ref = makeDb([
+      transcript(),
+      turns(),
+      ...exclusions(),
+      contact({ tags: ["Voice Capture"] }),
+      {
+        data: [
+          flow(FLOW, {
+            trigger: {
+              channel: "manual"
+            },
+            triggers: [
+              {
+                channel: "inbound_call_completed",
+                conditions: [{ type: "from_matches", ref: { source: "employee", id: "emp-1" } }]
+              }
+            ]
+          }),
+          flow(OTHER)
+        ],
+        error: null
+      },
+      { data: [], error: null },
+      { data: null, error: { message: "ref" } },
+      { error: { code: "23505", message: "dup" } }
+    ]);
+    const refResult = await handleInboundCallCompleted(ref.db, {
+      businessId: BIZ,
+      transcriptId: TRANSCRIPT,
+      nowMs: NOW
+    });
+    expect(refResult).toEqual({ action: "skipped", reason: "already_enrolled", enqueued: 0 });
+
+    const onlyRef = makeDb([
+      transcript(),
+      turns(),
+      ...exclusions(),
+      contact({ tags: ["Voice Capture"] }),
+      {
+        data: [
+          flow(FLOW, {
+            trigger: {
+              channel: "inbound_call_completed",
+              conditions: [{ type: "from_matches", ref: { source: "employee", id: "emp-1" } }]
+            }
+          })
+        ],
+        error: null
+      },
+      { data: [], error: null },
+      { data: null, error: { message: "ref" } }
+    ]);
+    expect(
+      (await handleInboundCallCompleted(onlyRef.db, { businessId: BIZ, transcriptId: TRANSCRIPT, nowMs: NOW })).reason
+    ).toBe("ref_unresolved");
+
+    const insertFail = makeDb([
+      transcript(),
+      turns(),
+      ...exclusions(),
+      contact({ tags: ["Voice Capture"] }),
+      { data: [flow()], error: null },
+      { data: [], error: null },
+      { error: { message: "insert" } }
+    ]);
+    expect(
+      (await handleInboundCallCompleted(insertFail.db, { businessId: BIZ, transcriptId: TRANSCRIPT, nowMs: NOW })).reason
+    ).toBe("no_match");
+  });
+
+  it("reports reenroll when every matching flow is inside the window, even if another missed its ref", async () => {
+    const script = makeDb([
+      transcript(),
+      turns(),
+      ...exclusions(),
+      contact({ tags: ["Voice Capture"] }),
+      {
+        data: [
+          flow(FLOW),
+          flow(OTHER, {
+            trigger: {
+              channel: "inbound_call_completed",
+              conditions: [{ type: "from_matches", ref: { source: "employee", id: "emp-1" } }]
+            }
+          })
+        ],
+        error: null
+      },
+      { data: [prior(FLOW, 1)], error: null },
+      { data: null, error: { message: "ref" } }
+    ]);
+    expect(
+      (await handleInboundCallCompleted(script.db, { businessId: BIZ, transcriptId: TRANSCRIPT, nowMs: NOW })).reason
+    ).toBe("ref_unresolved");
+  });
+
+  it("treats null reads as empty and still enrolls a later call", async () => {
+    vi.mocked(isVpsReadMode).mockResolvedValueOnce(true);
+    vi.mocked(readMovedRows).mockResolvedValueOnce([]);
+    expect(
+      (await handleInboundCallCompleted(makeDb([]).db, { businessId: BIZ, transcriptId: TRANSCRIPT })).reason
+    ).toBe("transcript_missing");
+
+    const quiet = makeDb([
+      transcript({ caller_e164: "+0123456789" }),
+      { data: null, error: null },
+      ...exclusions({
+        biz: { data: null, error: null },
+        settings: { data: null, error: null },
+        prefs: { data: null, error: null },
+        team: { data: null, error: null }
+      }),
+      contact({ tags: null, display_name: null, email: null }),
+      ok
+    ]);
+    expect(
+      (await handleInboundCallCompleted(quiet.db, { businessId: BIZ, transcriptId: TRANSCRIPT, nowMs: NOW })).reason
+    ).toBe("not_eligible");
+
+    const loose = makeDb([
+      transcript(),
+      { data: [{ content: null, role: "caller" }, { content: "hello", role: "caller" }], error: null },
+      ...exclusions(),
+      contact({ tags: ["voice capture"] }),
+      { data: [flow(FLOW, { trigger: { channel: "inbound_call_completed" } })], error: null },
+      {
+        data: [
+          { context: { trigger: {} } },
+          { created_at: new Date(NOW - 86400000).toISOString(), context: { trigger: {} } },
+          prior(OTHER, 1)
+        ],
+        error: null
+      },
+      { data: [{ definition: {} }, { id: OTHER, definition: { trigger: { channel: "sms" } } }], error: null },
+      ok
+    ]);
+    expect(
+      (await handleInboundCallCompleted(loose.db, { businessId: BIZ, transcriptId: TRANSCRIPT, nowMs: NOW })).action
+    ).toBe("enrolled");
+
+    const blankFlows = makeDb([
+      transcript(),
+      turns(),
+      ...exclusions(),
+      contact({ tags: ["Voice Capture"] }),
+      { data: null, error: null }
+    ]);
+    expect(
+      (await handleInboundCallCompleted(blankFlows.db, { businessId: BIZ, transcriptId: TRANSCRIPT, nowMs: NOW })).reason
+    ).toBe("no_flow");
+
+    const nullDefs = makeDb([
+      transcript(),
+      turns(),
+      ...exclusions(),
+      contact({ tags: ["Voice Capture"] }),
+      { data: [flow()], error: null },
+      { data: [prior(OTHER, 80)], error: null },
+      { data: null, error: null },
+      ok
+    ]);
+    expect(
+      (await handleInboundCallCompleted(nullDefs.db, { businessId: BIZ, transcriptId: TRANSCRIPT, nowMs: NOW })).action
+    ).toBe("enrolled");
+
+    const blankRuns = makeDb([
+      transcript(),
+      turns(),
+      ...exclusions(),
+      contact({ tags: ["Voice Capture"] }),
+      { data: [flow()], error: null },
+      { data: null, error: null },
+      ok
+    ]);
+    expect(
+      (await handleInboundCallCompleted(blankRuns.db, { businessId: BIZ, transcriptId: TRANSCRIPT, nowMs: NOW })).action
+    ).toBe("enrolled");
+  });
+});

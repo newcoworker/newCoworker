@@ -635,6 +635,20 @@ const birthdayTriggerSchema = z.object({
   conditions: z.array(conditionSchema).max(20)
 });
 
+/**
+ * Inbound call ended: the voice bridge saved a completed inbound AI
+ * transcript. This is a batch trigger (it enqueues ai_flow_runs), unlike
+ * `voice`, which compiles inline and never creates a run. Conditions read
+ * the call's event text (name, phone, email, tags, duration). Omitted
+ * `reenrollAfterDays` means 60. `options.allowReentry: false` is forever
+ * and ignores the window.
+ */
+const inboundCallCompletedTriggerSchema = z.object({
+  channel: z.literal("inbound_call_completed"),
+  conditions: z.array(conditionSchema).max(20),
+  reenrollAfterDays: z.number().int().min(1).max(3650).optional()
+});
+
 const triggerSchema = z.discriminatedUnion("channel", [
   smsTriggerSchema,
   manualTriggerSchema,
@@ -647,6 +661,7 @@ const triggerSchema = z.discriminatedUnion("channel", [
   tagChangedTriggerSchema,
   ownerAssignedTriggerSchema,
   birthdayTriggerSchema,
+  inboundCallCompletedTriggerSchema,
   voiceTriggerSchema
 ]);
 
@@ -2460,6 +2475,7 @@ export const TRIGGER_CHANNELS = [
   "tag_changed",
   "owner_assigned",
   "birthday",
+  "inbound_call_completed",
   "voice"
 ] as const;
 
@@ -4185,6 +4201,12 @@ export function summarizeDefinition(def: AiFlowDefinition): string {
       break;
     case "birthday":
       trigPart = `On a contact's birthday (at ${t.time ?? "09:00"})`;
+      break;
+    case "inbound_call_completed":
+      trigPart =
+        t.conditions.length === 0
+          ? "When an inbound call ends"
+          : `When an inbound call ends (matching ${t.conditions.length} condition(s))`;
       break;
     case "voice":
       trigPart =

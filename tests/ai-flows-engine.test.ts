@@ -1373,7 +1373,13 @@ describe("isExecutableDefinition", () => {
     expect(flowTriggers(multi)).toEqual([valid.trigger, { channel: "manual" }]);
   });
   it("accepts the contact-event / birthday channels and event_canceled (conditions required)", () => {
-    for (const channel of ["contact_created", "tag_changed", "owner_assigned", "birthday"]) {
+    for (const channel of [
+      "contact_created",
+      "tag_changed",
+      "owner_assigned",
+      "birthday",
+      "inbound_call_completed"
+    ]) {
       expect(isExecutableDefinition({ ...valid, trigger: { channel, conditions: [] } })).toBe(
         true
       );

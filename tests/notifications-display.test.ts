@@ -99,7 +99,7 @@ describe("notifications/display", () => {
     });
 
     it("opens the call transcript the page resolved for voice alerts", () => {
-      for (const kind of ["voice_capture", "voice_team_notify"]) {
+      for (const kind of ["voice_capture", "voice_team_notify", "silent_inbound_call"]) {
         expect(
           notificationLink({ kind, payload: { transcriptId: UUID, callerPhone: "+14805551212" } })
         ).toEqual({ href: `/dashboard/calls/${UUID}`, label: "Open call" });
