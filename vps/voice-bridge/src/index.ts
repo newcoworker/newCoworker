@@ -492,7 +492,12 @@ function createSupabaseTranscriptAdapter(
             .maybeSingle();
           const businessId = (saved as { business_id?: string } | null)?.business_id;
           if (businessId) {
-            await notifyInboundCallCompleted({
+            // Not awaited. geminiTeardown (this function) is the first step
+            // of ws close, and spend metering plus reservation release run
+            // after it. The enroll POST can stall. The helper aborts each
+            // attempt and never rejects, so detach it the same way as
+            // telemetry_record.
+            void notifyInboundCallCompleted({
               appBaseUrl: process.env.APP_BASE_URL ?? "",
               gatewayToken: process.env.ROWBOAT_GATEWAY_TOKEN ?? "",
               businessId,

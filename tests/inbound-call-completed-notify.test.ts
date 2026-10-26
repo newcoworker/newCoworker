@@ -33,6 +33,9 @@ describe("notifyInboundCallCompleted", () => {
     expect(String(fetchImpl.mock.calls[0][0])).toBe(
       "https://app.example/api/internal/inbound-call-completed"
     );
+    const init = fetchImpl.mock.calls[0][1] as RequestInit;
+    expect(init.signal).toBeInstanceOf(AbortSignal);
+    expect(init.signal?.aborted).toBe(false);
 
     const flaky = vi
       .fn()
@@ -46,6 +49,26 @@ describe("notifyInboundCallCompleted", () => {
     });
     await expect(notifyInboundCallCompleted({ ...input, fetchImpl: down })).resolves.toBeUndefined();
     expect(down).toHaveBeenCalledTimes(2);
+  });
+
+  it("aborts a stalled attempt and retries once", async () => {
+    const fetchImpl = vi.fn(
+      (_url: RequestInfo | URL, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          const signal = init?.signal;
+          if (!signal) {
+            reject(new Error("missing signal"));
+            return;
+          }
+          if (signal.aborted) {
+            reject(signal.reason);
+            return;
+          }
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        })
+    );
+    await notifyInboundCallCompleted({ ...input, fetchImpl, timeoutMs: 20 });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
   });
 
   it("retries when the error is not an Error", async () => {
