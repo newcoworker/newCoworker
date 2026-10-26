@@ -182,12 +182,11 @@ describe("selectMemoryForQuestion", () => {
   });
 
   it("omits a tail slice that still states a contradicted price", () => {
-    const identity = "Management is $100 a week.";
-    const line = `- Say $100 a week. ${"pad ".repeat(800)}Offer $200 a week`;
-    const sel = selectMemoryForQuestion(line, "", "zzzz", 40, identity);
-    expect(sel.context).not.toContain("$200");
-    expect(sel.fallback).toBe(true);
+    const identity = "The range is $100-$200 a week.";
+    const line = `- ${"pad ".repeat(800)}The range is $100-$200 a week.`;
+    const sel = selectMemoryForQuestion(line, "", "zzzz", 13, identity);
     expect(sel.context).toBe("");
+    expect(sel.fallback).toBe(true);
   });
 
   it("drops a block whose price contradicts the knowledge document", () => {

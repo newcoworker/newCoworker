@@ -21,9 +21,31 @@ describe("unsourced industry", () => {
   it("keeps an industry that is written in the form or website answers", () => {
     expect(industryIsSourced("massage therapy", corpus)).toBe(true);
     const body = scrubUnsourcedIndustry("I help massage therapy owners.", {
-      vars: { lead_industry: "massage therapy", lead_notes: corpus }
+      vars: { lead_industry: "massage therapy", lead_notes: "Dental/Healthcare" },
+      trigger: { windowText: corpus }
     });
     expect(body).toContain("massage therapy");
+    expect(body).not.toContain("Dental");
+  });
+
+  it("reads nested form answers and ignores a guess copied into notes", () => {
+    const nested = scrubUnsourcedIndustry("I help massage therapy owners.", {
+      vars: { lead_industry: "massage therapy", lead_notes: "Dental/Healthcare practice" },
+      trigger: {
+        windowText: "new lead",
+        data: {
+          field_data: { trade: "massage therapy", budget: 25, skip: null, ok: false },
+          tags: ["local"]
+        }
+      }
+    });
+    expect(nested).toContain("massage therapy");
+
+    const guessed = scrubUnsourcedIndustry("I help Dental/Healthcare owners.", {
+      vars: { lead_industry: "Dental/Healthcare", lead_notes: "Dental/Healthcare practice" },
+      trigger: { windowText: "massage therapy owner" }
+    });
+    expect(guessed).toBe("I help your business owners.");
   });
 
   it("treats a blank, a short token, and split words as sourced only when each word is present", () => {

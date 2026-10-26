@@ -360,8 +360,8 @@ describe("appendOwnerMemoryBullets", () => {
     expect(written).toContain("- Escalate urgent issues to Amy");
   });
 
-  it("does not rescue a restated price that the new text contradicts", async () => {
-    const prior = "- Offer: $200 a week\n- Management is $100 a week";
+  it("keeps a second price the new text also states and drops one it does not", async () => {
+    const prior = "- Offer: $200 a week\n- Management is $100 a week\n- Secret rate: $300 a week";
     const d = deps(prior);
     const res = await appendOwnerMemoryBullets(
       BIZ,
@@ -372,7 +372,8 @@ describe("appendOwnerMemoryBullets", () => {
     expect(res.appended).toBe(true);
     const written = d.saveSpy.mock.calls[0][1].memory_md as string;
     expect(written).toContain("Management is $100 a week");
-    expect(written).not.toContain("$200");
+    expect(written).toContain("$200 a week");
+    expect(written).not.toContain("$300");
   });
 
   it("retires a contradicted bullet even when the correction is already saved", async () => {

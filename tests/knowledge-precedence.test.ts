@@ -73,6 +73,10 @@ describe("knowledge precedence", () => {
   it("covers month prices, a second price in the same slot, and a document with only a daily figure", () => {
     expect(moneySlots("$100 a week then $200 a week and $40 a month").month).toBe("40");
     expect(moneySlots("$100 a week then $200 a week").week).toBe("100");
+    expect(moneySlots("$100 a week then $200 a week then $100 a week").all.week).toEqual([
+      "100",
+      "200"
+    ]);
     expect(textConflictsWithAuthority("$400 a month", "The plan is $800 a month.")).toBe(true);
     expect(textConflictsWithAuthority("", IDENTITY)).toBe(false);
     expect(safePricingSentence("Meta has no minimum.").toLowerCase()).toContain("no minimum");
@@ -137,5 +141,30 @@ describe("knowledge precedence", () => {
     );
     expect(extra).toContain("$50 a month");
     expect(extra).toContain("$100 a week");
+  });
+
+  it("keeps a second allowed price and replaces only a figure the document never states", () => {
+    const tiers =
+      "Management is $100 a week. With a content manager the total is $200 a week.";
+    expect(textConflictsWithAuthority("With the content manager it is $200 a week.", tiers)).toBe(
+      false
+    );
+    expect(textConflictsWithAuthority("Premium is $100 a month. Basic is $40 a month.", "Plans are $40 a month and $100 a month.")).toBe(
+      false
+    );
+    expect(textConflictsWithAuthority("$400 a month", "Meta has no minimum.")).toBe(false);
+    expect(
+      textConflictsWithAuthority("$100 a week and $400 a week", "Management is $100 a week.")
+    ).toBe(true);
+    const kept = guardLeadPricingReply(
+      "With the content manager it is $200 a week total.",
+      tiers
+    );
+    expect(kept).toContain("$200 a week");
+    expect(kept).not.toContain("$100");
+
+    const invented = guardLeadPricingReply("The plan is $400 a week.", tiers);
+    expect(invented).not.toContain("$400");
+    expect(invented).toContain("$100 a week");
   });
 });

@@ -13,9 +13,12 @@ export const KNOWLEDGE_WINS_LINE =
   "When the knowledge document (identity) and memory disagree, the knowledge document wins, especially on pricing and policy. Do not quote a price, a minimum, or a banned phrase from memory that the knowledge document contradicts.";
 
 export type MoneySlots = {
+  /** First figure for the unit. The safe fallback sentence uses this. */
   week?: string;
   day?: string;
   month?: string;
+  /** Every distinct figure for the unit, in the order the text states them. */
+  all: { week: string[]; day: string[]; month: string[] };
 };
 
 export type PolicyClaims = {
@@ -41,15 +44,18 @@ function slotFor(unit: string): keyof MoneySlots {
 }
 
 export function moneySlots(text: string): MoneySlots {
-  const out: MoneySlots = {};
+  const all: MoneySlots["all"] = { week: [], day: [], month: [] };
+  const out: MoneySlots = { all };
   for (const match of text.matchAll(MONEY_RE)) {
     // Groups 1 and 3 are required by MONEY_RE. Group 2 is the optional high.
     const unit = match[3] as string;
     const slot = slotFor(unit);
-    if (out[slot]) continue;
     const low = normAmount(match[1] as string);
     const high = match[2] ? normAmount(match[2]) : "";
-    out[slot] = high ? `${low}-${high}` : low;
+    const value = high ? `${low}-${high}` : low;
+    if (all[slot].includes(value)) continue;
+    all[slot].push(value);
+    if (!out[slot]) out[slot] = value;
   }
   return out;
 }
@@ -78,8 +84,10 @@ export function policyClaims(text: string): PolicyClaims {
   return { money: moneySlots(text), metaMinimum, banned };
 }
 
-function slotsConflict(a: string | undefined, b: string | undefined): boolean {
-  return Boolean(a && b && a !== b);
+/** A stated figure conflicts only when the document lists figures and this one is not among them. */
+function statedPricesOutside(stated: string[], allowed: string[]): boolean {
+  if (stated.length === 0 || allowed.length === 0) return false;
+  return stated.some((price) => !allowed.includes(price));
 }
 
 /**
@@ -90,9 +98,9 @@ export function textConflictsWithAuthority(text: string, authority: string): boo
   if (!authority.trim() || !text.trim()) return false;
   const mine = policyClaims(text);
   const auth = policyClaims(authority);
-  if (slotsConflict(mine.money.week, auth.money.week)) return true;
-  if (slotsConflict(mine.money.day, auth.money.day)) return true;
-  if (slotsConflict(mine.money.month, auth.money.month)) return true;
+  if (statedPricesOutside(mine.money.all.week, auth.money.all.week)) return true;
+  if (statedPricesOutside(mine.money.all.day, auth.money.all.day)) return true;
+  if (statedPricesOutside(mine.money.all.month, auth.money.all.month)) return true;
   if (mine.metaMinimum && auth.metaMinimum && mine.metaMinimum !== auth.metaMinimum) return true;
   return assertsBanned(text, auth.banned);
 }
@@ -161,10 +169,13 @@ function alignPrices(sentence: string, identity: string): string {
   return sentence.replace(MONEY_RE, (full, low: string, high: string | undefined, unit: string) => {
     const slot = slotFor(unit);
     const mine = high ? `${normAmount(low)}-${normAmount(high)}` : normAmount(low);
-    const want = auth[slot];
-    if (!want || want === mine) return full;
+    const allowed = auth.all[slot];
+    // Several allowed figures: a second real price (an add-on, a tier) must
+    // stay. A figure in none of them is left for the conflict check, which
+    // replaces the sentence instead of guessing which allowed price was meant.
+    if (allowed.length !== 1 || allowed[0] === mine) return full;
     const word = slot === "week" ? "week" : slot === "day" ? "day" : "month";
-    return `$${want} a ${word}`;
+    return `$${allowed[0]} a ${word}`;
   });
 }
 

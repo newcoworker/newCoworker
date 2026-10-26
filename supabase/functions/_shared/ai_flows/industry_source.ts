@@ -27,18 +27,33 @@ export function industryIsSourced(value: string, corpus: string): boolean {
   return tokens.every((token) => hay.includes(token));
 }
 
+function collectSourceStrings(value: unknown, out: string[]): void {
+  if (typeof value === "string") {
+    out.push(value);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectSourceStrings(item, out);
+    return;
+  }
+  if (value && typeof value === "object") {
+    for (const item of Object.values(value as Record<string, unknown>)) {
+      collectSourceStrings(item, out);
+    }
+  }
+}
+
+/**
+ * Form and website answers live on the trigger (including nested field
+ * data). Extracted vars are the model's own words, so a guess copied into
+ * lead_notes must not count as a source.
+ */
 export function industrySourceCorpus(scope: {
   vars?: Record<string, unknown>;
   trigger?: Record<string, unknown>;
 }): string {
   const parts: string[] = [];
-  for (const value of Object.values(scope.trigger ?? {})) {
-    if (typeof value === "string") parts.push(value);
-  }
-  for (const [key, value] of Object.entries(scope.vars ?? {})) {
-    if (/industry/i.test(key)) continue;
-    if (typeof value === "string") parts.push(value);
-  }
+  collectSourceStrings(scope.trigger ?? {}, parts);
   return parts.join("\n");
 }
 
