@@ -263,9 +263,14 @@ export function readContactRetryState(
  * A spend-cap refusal is the one website failure that must not sit in the
  * window: another pass would spend again. Every other miss, including a
  * login failure and a row timeout, falls through to email and the backoff.
+ *
+ * The thrown text is SpendCapError from geminiJsonForPrompt, wrapped as
+ * `browse_action:` or `email_extract:`: "the shared AI budget for this
+ * billing period is used up". The warn log "Shared AI spend cap reached"
+ * is not that error, so matching "spend cap" never fires.
  */
 export function contactBrowseFailureIsTerminal(error: string): boolean {
-  return /spend cap/i.test(error);
+  return /shared AI budget/i.test(error) && /used up/i.test(error);
 }
 
 export function decideHomeLightContactRetry(input: {

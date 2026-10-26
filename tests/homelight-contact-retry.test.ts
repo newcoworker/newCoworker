@@ -308,7 +308,12 @@ describe("HomeLight contact browse fallback and resume", () => {
       startedAtMs: 0,
       attempt: 2
     });
-    expect(contactBrowseFailureIsTerminal("browse_action: spend cap reached")).toBe(true);
+    const spendCap =
+      "the shared AI budget for this billing period is used up; extraction is paused until it resets";
+    expect(contactBrowseFailureIsTerminal(`browse_action: ${spendCap}`)).toBe(true);
+    expect(contactBrowseFailureIsTerminal(`email_extract: ${spendCap}`)).toBe(true);
+    expect(contactBrowseFailureIsTerminal(spendCap)).toBe(true);
+    expect(contactBrowseFailureIsTerminal("browse_action: spend cap reached")).toBe(false);
     expect(contactBrowseFailureIsTerminal("Timeout 10000ms exceeded")).toBe(false);
   });
 });
