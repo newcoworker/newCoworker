@@ -29,21 +29,28 @@ const EVERY_ALERT = /\bevery\b[\s\S]{0,80}\b(alerts?|notifications?|texts?)\b/i;
 
 /**
  * "include the address" counts. Listing a property, showing a buyer a price,
- * "show them", and "add the property to my CRM" do not. The filing-system
- * check looks only at the words right after the field, so a later CRM
- * sentence cannot cancel an earlier "include the address".
+ * "show them", and "add the property to my CRM" do not. Extra field words
+ * still count as the same filing phrase ("property address to my CRM").
+ * A later sentence that is not more field words cannot cancel an earlier
+ * include.
  */
 function includeNearField(text: string): boolean {
   const field =
     "buyer|seller|lead type|buying|selling|address|property|price|budget|dollar|phone|callback|email|source|website";
+  const moreField =
+    "address|property|price|budget|dollar|phone|callback|email|source|website|buyer|seller|buying|selling|number|info|information|details|lead|type";
   const pattern = new RegExp(
     `\\b(?:include|including|print|add)\\b(?!\\s+(?:them|him|her)\\b)(?:\\s+\\w+){0,6}?\\s+(?:${field})\\b|\\bshow\\b(?!\\s+(?:them|him|her|buyers?|sellers?|(?:a|the)\\s+(?:buyer|seller))\\b)(?:\\s+\\w+){0,6}?\\s+(?:${field})\\b`,
     "gi"
   );
+  const filing = new RegExp(
+    `^(?:(?:\\s+(?:or|and))?\\s+(?:the|a|an|their|its|full|complete|entire)?\\s*(?:${moreField})\\b)*\\W{0,3}to\\s+(?:my|the|our|their)\\s+(?:crm|file|sheet|database)\\b`,
+    "i"
+  );
   let match: RegExpExecArray | null;
   while ((match = pattern.exec(text)) !== null) {
     const tail = text.slice(match.index + match[0].length);
-    if (/^\W{0,3}to\s+(?:my|the|our|their)\s+(?:crm|file|sheet|database)\b/i.test(tail)) continue;
+    if (filing.test(tail)) continue;
     if (/\bprice\b/i.test(match[0]) && /^\W{0,3}list\b/i.test(tail)) continue;
     return true;
   }

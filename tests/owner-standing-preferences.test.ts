@@ -92,6 +92,10 @@ describe("parseStandingAlertInstruction", () => {
     ).toEqual(["lead_type"]);
     expect(parseStandingAlertInstruction("Always call buyers back within an hour")).toBeNull();
     expect(parseStandingAlertInstruction("Whenever a seller calls, add the property to my CRM")).toBeNull();
+    expect(parseStandingAlertInstruction("Always add the property address to my CRM")).toBeNull();
+    expect(parseStandingAlertInstruction("Always add the buyer phone to my CRM")).toBeNull();
+    expect(parseStandingAlertInstruction("Always add the property price to my CRM")).toBeNull();
+    expect(parseStandingAlertInstruction("Always add buyer or seller to my CRM")).toBeNull();
     expect(parseStandingAlertInstruction("Every time a buyer asks, show them the price list")).toBeNull();
     expect(parseStandingAlertInstruction("Always show the price list")).toBeNull();
     expect(parseStandingAlertInstruction("Always list the property")).toBeNull();
