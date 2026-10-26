@@ -36,7 +36,9 @@ function normAmount(raw: string): string {
   return String(Number(raw));
 }
 
-function slotFor(unit: string): keyof MoneySlots {
+type MoneyUnit = "week" | "day" | "month";
+
+function slotFor(unit: string): MoneyUnit {
   const lower = unit.toLowerCase();
   if (lower.startsWith("week")) return "week";
   if (lower.startsWith("day")) return "day";
