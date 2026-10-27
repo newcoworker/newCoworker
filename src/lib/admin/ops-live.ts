@@ -48,7 +48,12 @@ import { deployClientBundleDir, packDeployClientTree } from "@/lib/vps/deploy-cl
 import { runReadOnlyPostureReport } from "@/lib/vps/posture-report";
 import { redeployDeployClientTarget } from "../../../scripts/lib/deploy-client-run";
 import { resolveTenantVpsPublicIp } from "../../../scripts/lib/redeploy-tenant-vps";
-import { UPDATE_WORKER_REMOTE } from "@/lib/vps/update-worker-command";
+import {
+  deploymentCommitSha,
+  packVpsServiceSource,
+  redeployVpsService,
+  VPS_SERVICES
+} from "@/lib/vps/vps-service-redeploy";
 import {
   bundleEmailWorker,
   emailWorkerDir,
@@ -61,6 +66,50 @@ function hostinger(): HostingerClient {
     baseUrl: process.env.HOSTINGER_API_BASE_URL ?? DEFAULT_HOSTINGER_BASE_URL,
     token: process.env.HOSTINGER_API_TOKEN ?? ""
   });
+}
+
+const UPDATE_WORKER_TIMEOUT_MS = 12 * 60 * 1000;
+
+/**
+ * Prove the deployed bundle can be packed, and that this process knows
+ * which commit it is, before a dry-run reports success. No SSH.
+ */
+async function previewChatWorkerUpdate(): Promise<string> {
+  const packed = await packVpsServiceSource(VPS_SERVICES["chat-worker"]);
+  const commit = deploymentCommitSha();
+  if (!/^[0-9a-f]{7,40}$/i.test(commit)) {
+    throw new Error(
+      `deployed commit ${JSON.stringify(commit)} is not a git sha. Refusing to update a box.`
+    );
+  }
+  return [
+    `source deployed ${commit}`,
+    `archive ${packed.archiveSha256.slice(0, 12)}`,
+    "Dry-run stops before SSH."
+  ].join("\n");
+}
+
+async function updateChatWorker(target: OpsTarget): Promise<{ ok: boolean; detail: string; output: string }> {
+  const key = await getActiveVpsSshKeyForBusiness(target.businessId);
+  if (!key) return { ok: false, detail: "no active ssh key", output: "" };
+  const token = (process.env.HOSTINGER_API_TOKEN ?? "").trim();
+  if (!token) return { ok: false, detail: "HOSTINGER_API_TOKEN is not configured", output: "" };
+  const ip = await resolveTenantVpsPublicIp(target.vpsId, token, "[admin-ops]");
+  if (!ip) return { ok: false, detail: "no public ip", output: "" };
+  const result = await redeployVpsService({
+    spec: VPS_SERVICES["chat-worker"],
+    target: {
+      host: ip,
+      username: key.ssh_username || "root",
+      privateKeyPem: key.private_key_pem
+    },
+    timeoutMs: UPDATE_WORKER_TIMEOUT_MS
+  });
+  return {
+    ok: result.ok,
+    detail: result.ok ? `ok ${result.commit.slice(0, 8)}` : "failed",
+    output: result.outputTail ?? ""
+  };
 }
 
 function chatWorkerSharedNote(businessId: string): string | null {
@@ -228,7 +277,8 @@ function createLiveOpsDeps(): OpsRunnerDeps {
         timeoutMs: opts.timeoutMs
       }),
     sharedNote: chatWorkerSharedNote,
-    updateWorkerCommand: UPDATE_WORKER_REMOTE,
+    previewChatWorkerUpdate,
+    updateChatWorker,
     boxVerifyCommand: BOX_VERIFY_COMMAND,
     postureReport: (businessId) =>
       runReadOnlyPostureReport(

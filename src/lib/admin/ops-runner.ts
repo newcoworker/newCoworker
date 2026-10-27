@@ -16,7 +16,6 @@ import type { OpsJobRow, OpsStepResult, OpsTarget } from "@/lib/admin/ops-jobs";
  * is still inside the function.
  */
 export const OPS_LEASE_MS = 40 * 60 * 1000;
-const UPDATE_WORKER_TIMEOUT_MS = 12 * 60 * 1000;
 const BOX_VERIFY_TIMEOUT_MS = 60_000;
 const OUTPUT_TAIL = 8_000;
 
@@ -62,7 +61,16 @@ export type OpsRunnerDeps = {
     }
   ) => Promise<OpsSshResult>;
   sharedNote: (businessId: string) => string | null;
-  updateWorkerCommand: string;
+  /**
+   * Pack the deployed chat-worker and describe it. No SSH. A throw means
+   * the bundle is not safe to ship, so the dry-run fails before any box.
+   */
+  previewChatWorkerUpdate: () => Promise<string>;
+  /**
+   * Install the deployed chat-worker on one box. Packs first and throws
+   * before SSH when the bundle or the deployed commit is not safe to ship.
+   */
+  updateChatWorker: (target: OpsTarget) => Promise<{ ok: boolean; detail: string; output: string }>;
   boxVerifyCommand: string;
   postureReport: (businessId: string | null) => Promise<string>;
   migratePreview: (target: OpsTarget, size: string) => Promise<string>;
@@ -225,12 +233,15 @@ async function runOne(job: OpsJobRow, deps: OpsRunnerDeps): Promise<OpsSwapTick>
     const shared = deps.sharedNote(target.businessId);
     if (shared) note(job, deps, `\n[${targetLabel(target)}] ${shared}\n`);
     if (job.dry_run) {
+      const preview = await deps.previewChatWorkerUpdate();
+      note(job, deps, preview.endsWith("\n") ? preview : `${preview}\n`);
       note(job, deps, `[${targetLabel(target)}] dry-run, skipping SSH\n`);
       pushResult(job, { businessId: target.businessId, ok: true, detail: "dry-run" });
       return "next";
     }
-    const ran = await runSsh(deps, target, deps.updateWorkerCommand, UPDATE_WORKER_TIMEOUT_MS, false);
-    if (ran.output) note(job, deps, `\n[${targetLabel(target)}]\n${ran.output}\n`);
+    const ran = await deps.updateChatWorker(target);
+    const output = ran.output.length > OUTPUT_TAIL ? ran.output.slice(-OUTPUT_TAIL) : ran.output;
+    if (output) note(job, deps, `\n[${targetLabel(target)}]\n${output}\n`);
     note(job, deps, `[${targetLabel(target)}] ${ran.detail}\n`);
     pushResult(job, { businessId: target.businessId, ok: ran.ok, detail: ran.detail });
     return "next";

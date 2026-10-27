@@ -150,6 +150,73 @@ describe("redeployVpsService", () => {
       target: TARGET
     });
     expect(result.ok).toBe(false);
+    expect(result.outputTail).toBe("exitCode=1");
+  });
+
+  it("keeps the remote output when a rebuild exits non-zero", async () => {
+    vi.mocked(sshExec).mockImplementation(async (opts: SshExecOptions) => {
+      opts.onStdout?.("compose failed");
+      return { exitCode: 2, signal: null, stdout: "", stderr: "" };
+    });
+    const result = await redeployVpsService({
+      spec: VPS_SERVICES["chat-worker"],
+      target: TARGET
+    });
+    expect(result.ok).toBe(false);
+    expect(result.outputTail).toContain("compose failed");
+  });
+
+  it("packs chat-worker plus heartbeat.sh and does not ask the box to git fetch", async () => {
+    const result = await redeployVpsService({
+      spec: VPS_SERVICES["chat-worker"],
+      target: TARGET
+    });
+    expect(result.ok).toBe(true);
+    expect(result.outputTail).toBe("");
+    const sshArgs = vi.mocked(sshExec).mock.calls[0]?.[0];
+    expect(sshArgs?.command).toBe("bash -s");
+    const stdin = sshArgs?.stdin ?? "";
+    expect(stdin).toContain("MEMORY_CAPTURE");
+    expect(stdin).toContain("reconcile capture env");
+    expect(stdin).not.toContain("git fetch");
+    expect(stdin).not.toContain("FETCH_HEAD");
+    const names = tarList(archiveFromStdin(stdin));
+    expect(names).toContain("vps/chat-worker/worker.mjs");
+    expect(names).toContain("vps/scripts/heartbeat.sh");
+  });
+
+  it("ships a caller-supplied archive and does not read the service tree", async () => {
+    const archiveBase64 = Buffer.from("caller-tar").toString("base64");
+    const commit = "b".repeat(40);
+    const result = await redeployVpsService({
+      spec: { ...VPS_SERVICES["chat-worker"], sourceDir: "vps/does-not-exist-chat-worker" },
+      target: TARGET,
+      source: { commit, archiveBase64 }
+    });
+    expect(result.ok).toBe(true);
+    expect(result.commit).toBe(commit);
+    expect(result.archiveSha256).toBe(createHash("sha256").update(Buffer.from("caller-tar")).digest("hex"));
+    const stdin = vi.mocked(sshExec).mock.calls[0]?.[0].stdin ?? "";
+    expect(stdin).toContain(commit);
+    expect(stdin).toContain(archiveBase64);
+  });
+
+  it("rejects an unsafe supplied archive before SSH", async () => {
+    await expect(
+      redeployVpsService({
+        spec: VPS_SERVICES["chat-worker"],
+        target: TARGET,
+        source: { commit: "not a sha", archiveBase64: Buffer.from("x").toString("base64") }
+      })
+    ).rejects.toThrow(/unsafe commit/);
+    await expect(
+      redeployVpsService({
+        spec: VPS_SERVICES["chat-worker"],
+        target: TARGET,
+        source: { commit: "c".repeat(40), archiveBase64: "not base64!!!" }
+      })
+    ).rejects.toThrow(/not base64/);
+    expect(vi.mocked(sshExec)).not.toHaveBeenCalled();
   });
 
   it("throws when archive is empty", async () => {
@@ -273,6 +340,55 @@ describe("redeployVpsService", () => {
           target: TARGET
         })
       ).rejects.toThrow(/failed to pack voice-bridge source: tar path is too long for ustar/);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses an extra file that is unsafe, duplicated, missing, not a file, or empty", async () => {
+    const root = await mkdtemp(join(process.cwd(), "vps", "ustar-extra-"));
+    const sourceDir = `vps/${basename(root)}`;
+    const spec = {
+      ...VPS_SERVICES["voice-bridge"],
+      sourceDir,
+      codeMarker: { file: "marker.txt", marker: "PACK_MARKER" }
+    };
+    try {
+      await writeFile(join(root, "marker.txt"), "PACK_MARKER");
+      await expect(
+        redeployVpsService({ spec: { ...spec, extraFiles: ["not-vps/file.sh"] }, target: TARGET })
+      ).rejects.toThrow(/unsafe VPS extra file/);
+      await expect(
+        redeployVpsService({ spec: { ...spec, extraFiles: ["vps/foo/../secret.sh"] }, target: TARGET })
+      ).rejects.toThrow(/unsafe VPS extra file/);
+      await expect(
+        redeployVpsService({ spec: { ...spec, extraFiles: ["vps/foo/"] }, target: TARGET })
+      ).rejects.toThrow(/unsafe VPS extra file/);
+      await expect(
+        redeployVpsService({ spec: { ...spec, extraFiles: [sourceDir] }, target: TARGET })
+      ).rejects.toThrow(/Refusing to pack it twice/);
+      await expect(
+        redeployVpsService({ spec: { ...spec, extraFiles: [`${sourceDir}/marker.txt`] }, target: TARGET })
+      ).rejects.toThrow(/Refusing to pack it twice/);
+      await expect(
+        redeployVpsService({
+          spec: { ...spec, extraFiles: ["vps/scripts/no-such-heartbeat-9f3a.sh"] },
+          target: TARGET
+        })
+      ).rejects.toThrow(/not found in this deployment bundle/);
+      await expect(
+        redeployVpsService({ spec: { ...spec, extraFiles: ["vps/scripts"] }, target: TARGET })
+      ).rejects.toThrow(/refusing to pack non-regular file/);
+      const emptyName = `empty-${basename(root)}.sh`;
+      await writeFile(join(process.cwd(), "vps", emptyName), "");
+      try {
+        await expect(
+          redeployVpsService({ spec: { ...spec, extraFiles: [`vps/${emptyName}`] }, target: TARGET })
+        ).rejects.toThrow(/is empty/);
+      } finally {
+        await rm(join(process.cwd(), "vps", emptyName), { force: true });
+      }
+      expect(vi.mocked(sshExec)).not.toHaveBeenCalled();
     } finally {
       await rm(root, { recursive: true, force: true });
     }

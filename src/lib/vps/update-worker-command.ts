@@ -1,77 +1,78 @@
 /**
- * Remote script that refreshes the chat worker on a tenant box.
+ * Chat-worker files and the shell that runs after they land on a box.
  *
- * debug/update-all-vps.ts and the admin ops runner both send this
- * exact script. The box git-fetches its own checkout. This process
- * does not.
+ * debug/update-all-vps.ts, debug/deploy-worker.ts, and the admin
+ * "Update chat worker" job all install through `redeployVpsService`.
+ * The CLI packs `vps/chat-worker` plus `vps/scripts/heartbeat.sh` with
+ * `git archive` of a ref the runner already has. The admin path packs
+ * the same paths from the deployed bundle with ustar. The box receives
+ * that archive on `bash -s` stdin. It does not fetch, and it has no
+ * GitHub credentials. Full client deploys delete `.git` on the box, so
+ * a fetch there fails with exit 128.
+ *
+ * The rsync, heartbeat install, capture-env reconcile, and compose
+ * rebuild below are the steps the old on-box script ran after its
+ * fetch. They run only after the archive's code marker is on disk.
+ *
+ * Why the env reconcile: rsync excludes `.env`, so a code-only roll
+ * never refreshes the worker's environment. When capture moved to a
+ * direct Google call, existing boxes' `/opt/chat-worker/.env` still
+ * lacked GOOGLE_API_KEY and still carried a dead
+ * MEMORY_CAPTURE_ROUTER_URL, so capture silently no-op'd until each
+ * box was hand-patched. This block re-derives the managed capture vars
+ * from `/opt/rowboat/.env` (where deploy-client.sh writes
+ * GOOGLE_API_KEY and OLLAMA_MODEL), with the same keyless fallback
+ * deploy-client.sh uses. It only touches the managed keys
+ * (GOOGLE_API_KEY, MEMORY_CAPTURE_*, OLLAMA_BASE_URL) and removes the
+ * dead router var. Every other line in `.env` stays.
+ *
+ * Heartbeat install used to live only in deploy-client.sh, so a
+ * heartbeat or posture change needed a full per-box redeploy. The
+ * README points at `update-all-vps` for `vps/` changes, so this roll
+ * has to install the one `vps/` file that is not the container.
+ *
+ * `postInstall` and `afterRebuild` run inside the remote script's
+ * `set -euo pipefail`, where `$DEST` and `$STAGE` are already set.
+ * Each command is its own statement. An `&&` list would let `set -e`
+ * ignore a failure that is not the last command, which is how the old
+ * fetch kept going and rebuilt the tree already on the box.
  */
+
+/** Repo-relative tree `git archive` and the ustar packer both ship. */
+export const CHAT_WORKER_TREE = "vps/chat-worker";
+
+/** File the code-marker check reads. Relative to `CHAT_WORKER_TREE`. */
+export const CHAT_WORKER_MARKER_FILE = "worker.mjs";
+
+/** String that must appear in `CHAT_WORKER_MARKER_FILE`. */
+export const CHAT_WORKER_CODE_MARKER = "MEMORY_CAPTURE";
+
+/** Repo-relative heartbeat script packed beside the worker tree. */
+export const CHAT_WORKER_HEARTBEAT_ARCHIVE_PATH = "vps/scripts/heartbeat.sh";
+
+/** Where cron already runs the heartbeat. Same path deploy-client.sh installs. */
+const CHAT_WORKER_HEARTBEAT_INSTALL_PATH = "/opt/newcoworker/scripts/heartbeat.sh"; // pragma: allowlist secret
 
 /**
- * The remote shell snippet that brings a VPS's chat-worker up to the latest
- * `origin/main`: refresh the repo, rsync the worker source into /opt, confirm
- * the docker-compose extra_hosts wiring, reconcile the managed capture-env
- * vars, and rebuild/recreate the container. Idempotent and safe to re-run.
- * Shared by deploy-worker.ts and update-all-vps.ts so a single source of truth
- * defines "update a worker".
- *
- * Why the env reconcile (the `== reconcile capture env ==` block below): the
- * rsync above excludes `.env`, so a code-only roll-out NEVER refreshes the
- * worker's environment. When the capture upstream moved to a direct Google
- * call, existing boxes' `/opt/chat-worker/.env` still lacked GOOGLE_API_KEY // pragma: allowlist secret
- * (and carried a now-dead MEMORY_CAPTURE_ROUTER_URL), so capture silently
- * no-op'd until each box was hand-patched. This block re-derives the managed
- * capture vars from the authoritative per-tenant secrets in
- * `/opt/rowboat/.env` (where deploy-client.sh writes GOOGLE_API_KEY + // pragma: allowlist secret
- * OLLAMA_MODEL), mirroring the same keyless-fallback policy deploy-client.sh
- * applies, so a routine `update-all-vps` brings every box's capture env into
- * the desired state with no manual SSH. It only ever touches the managed keys
- * (GOOGLE_API_KEY, MEMORY_CAPTURE_*, OLLAMA_BASE_URL) and removes the dead
- * router var, every other line in `.env` is left untouched.
- *
- * It also reinstalls `/opt/newcoworker/scripts/heartbeat.sh` from the // pragma: allowlist secret
- * refreshed repo. That install used to live only in deploy-client.sh, which
- * made a heartbeat or posture-check change require a FULL per-box redeploy to
- * reach the fleet while this script pulled the new source and then ignored
- * it. The README points at `update-all-vps` for `vps/` changes, so it needs
- * to be true for the one `vps/` file that is not a container.
- *
- * `set -euo pipefail`, `-e` is critical: without it a failed `git fetch`,
- * `rsync`, or `docker compose up` would NOT stop the script, the final
- * `docker logs … | tail` would exit 0, and sshExec (plus the fleet rollout
- * summary in update-all-vps.ts) would falsely report success while the worker
- * was never refreshed. The `grep` probes are deliberately non-fatal and are
- * explicitly guarded (`|| …`, `2>/dev/null`, or `if` blocks) so errexit
- * doesn't trip on an expected "no match".
+ * Shell after the worker tree is rsynced into `$DEST` and before compose.
+ * `$STAGE` is the temp dir the archive was extracted into.
  */
-export const UPDATE_WORKER_REMOTE = `
-set -euo pipefail
-REPO=/opt/newcoworker-repo # // pragma: allowlist secret
-echo "== refreshing repo =="
-git -C "$REPO" fetch --depth=1 origin main && git -C "$REPO" reset --hard FETCH_HEAD
-git -C "$REPO" log --oneline -1
-echo "== rsync chat-worker =="
-rsync -a --delete --exclude .env --exclude node_modules "$REPO/vps/chat-worker/" /opt/chat-worker/ # // pragma: allowlist secret
-echo "== docker-compose extra_hosts check =="
-grep -n "host.docker.internal" /opt/chat-worker/docker-compose.yml || echo "NO extra_hosts!" # // pragma: allowlist secret
+export const CHAT_WORKER_POST_INSTALL = `echo "== docker-compose extra_hosts check =="
+grep -n "host.docker.internal" "$DEST/docker-compose.yml" || echo "NO extra_hosts!"
 
-# Refresh the cron-driven heartbeat too. Only deploy-client.sh installed it,
-# so a heartbeat/posture change needed a FULL redeploy per box (rewriting
-# .env, recreating containers, rotating the gateway token) to reach the
-# fleet, while this script quietly left the old copy in place after
-# refreshing the repo it comes from. Same install as deploy-client.sh, and
-# idempotent.
 echo "== install heartbeat.sh =="
 mkdir -p /opt/newcoworker/scripts # // pragma: allowlist secret
-if [ -f "$REPO/vps/scripts/heartbeat.sh" ]; then
-  install -m 0755 "$REPO/vps/scripts/heartbeat.sh" /opt/newcoworker/scripts/heartbeat.sh # // pragma: allowlist secret
-  echo "heartbeat.sh installed/updated"
-else
-  echo "WARN: $REPO/vps/scripts/heartbeat.sh missing; heartbeat not refreshed"
+HB="$STAGE/${CHAT_WORKER_HEARTBEAT_ARCHIVE_PATH}"
+if [ ! -f "$HB" ]; then
+  echo "ERROR: archive has no ${CHAT_WORKER_HEARTBEAT_ARCHIVE_PATH}" >&2
+  exit 1
 fi
+install -m 0755 "$HB" "${CHAT_WORKER_HEARTBEAT_INSTALL_PATH}" # // pragma: allowlist secret
+echo "heartbeat.sh installed/updated"
 
 echo "== reconcile capture env =="
 RB_ENV=/opt/rowboat/.env # // pragma: allowlist secret
-CW_ENV=/opt/chat-worker/.env # // pragma: allowlist secret
+CW_ENV="$DEST/.env"
 if [ ! -f "$CW_ENV" ]; then
   echo "WARN: $CW_ENV missing, skipping env reconcile (deploy-client.sh has not run on this box)"
 else
@@ -107,12 +108,11 @@ else
   grep -q '^OLLAMA_BASE_URL=' "$CW_ENV" || echo 'OLLAMA_BASE_URL=http://host.docker.internal:11434' >> "$CW_ENV"
   chmod 600 "$CW_ENV"
 fi
+`;
 
-echo "== rebuild chat-worker =="
-cd /opt/chat-worker && docker compose up -d --build --force-recreate # // pragma: allowlist secret
-echo "== worker env (capture vars; key redacted) =="
-grep -E "MEMORY_CAPTURE|OLLAMA_BASE_URL|WORKER_VERCEL_BASE_URL|GOOGLE_API_KEY" /opt/chat-worker/.env | sed 's/^GOOGLE_API_KEY=.*/GOOGLE_API_KEY=<set>/' || echo "(none, relying on code defaults)" # // pragma: allowlist secret
-sleep 4
+/** Shell after compose recreates the container, before the running check. */
+export const CHAT_WORKER_AFTER_REBUILD = `echo "== worker env (capture vars; key redacted) =="
+grep -E "MEMORY_CAPTURE|OLLAMA_BASE_URL|WORKER_VERCEL_BASE_URL|GOOGLE_API_KEY" "$DEST/.env" | sed 's/^GOOGLE_API_KEY=.*/GOOGLE_API_KEY=<set>/' || echo "(none, relying on code defaults)"
 echo "== worker logs (tail) =="
 docker logs chat-worker --tail 20 2>&1 | tail -20
 `;

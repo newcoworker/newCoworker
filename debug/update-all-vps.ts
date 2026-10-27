@@ -1,27 +1,37 @@
 /**
- * Roll the latest `origin/main` chat-worker out to EVERY active VPS instance.
+ * Roll a chat-worker ref out to EVERY active VPS instance.
  *
- * Iterates all unrotated rows in `vps_ssh_keys` (one per provisioned tenant),
- * resolves each box's IP via the Hostinger API, and runs the same idempotent
- * worker-update sequence used by debug/deploy-worker.ts. Sequential by
- * default (gentle on the Hostinger API and easy to read in logs); pass
- * --concurrency=N to fan out.
+ * The ref (default `origin/main`) must already exist in this checkout.
+ * This script packs `vps/chat-worker` and `vps/scripts/heartbeat.sh` from
+ * that commit and sends the archive over SSH stdin. The box does not
+ * fetch. A missing ref exits before any Hostinger or SSH call, including
+ * a dry-run, so we never rsync the tree already on a box.
  *
  * Usage:
  *   tsx debug/update-all-vps.ts                 # update all, sequential
  *   tsx debug/update-all-vps.ts --concurrency=3 # update all, 3 at a time
  *   tsx debug/update-all-vps.ts --dry-run       # list targets, do nothing
+ *   tsx debug/update-all-vps.ts --ref <sha>     # a ref this checkout has
  *
  * Exit code: 0 only when every VPS updated cleanly; 1 if any failed (the
  * per-VPS failures are summarized at the end so one bad box doesn't hide the
  * rest).
  *
  * Co-tenanted boxes (src/lib/vps/shared-hardware.ts) are called out in the
- * log but never skipped: a worker update touches only /opt/chat-worker and is
- * safe on shared hardware. The note exists so that when such a box behaves
- * oddly afterwards, the operator knows what else is on it.
+ * log but never skipped: a worker update touches only /opt/chat-worker
+ * (plus the heartbeat script) and is safe on shared hardware. The note
+ * exists so that when such a box behaves oddly afterwards, the operator
+ * knows what else is on it.
  */
-import { loadEnv, makeHostingerClient, resolveVpsIp, UPDATE_WORKER_REMOTE } from "./_shared.ts";
+import { loadEnv, makeHostingerClient, resolveVpsIp } from "./_shared.ts";
+import {
+  chatWorkerRefFromArgv,
+  chatWorkerRepoRoot,
+  resolveChatWorkerSource,
+  runGit,
+  type ChatWorkerSource
+} from "./chat-worker-redeploy-source.ts";
+import { redeployVpsService, VPS_SERVICES } from "../src/lib/vps/vps-service-redeploy.ts";
 
 loadEnv();
 
@@ -34,8 +44,25 @@ function parseConcurrency(): number {
 const CONCURRENCY = parseConcurrency();
 const DRY_RUN = process.argv.includes("--dry-run");
 
+// Resolve the tree BEFORE any Hostinger or SSH call, including a dry-run.
+// A missing ref exits here so we never rsync the copy already on a box.
+let source: ChatWorkerSource;
+try {
+  source = resolveChatWorkerSource(chatWorkerRefFromArgv(process.argv), runGit(chatWorkerRepoRoot()));
+} catch (err) {
+  console.error(`[update-all] ${err instanceof Error ? err.message : String(err)}`);
+  process.exit(1);
+}
+console.log(
+  `[update-all] source ${source.ref} @ ${source.commit} (this runner's checkout; the box is not the git source)`
+);
+if (source.worktreeDiffers) {
+  console.warn(
+    `[update-all] WARN: vps/chat-worker or vps/scripts/heartbeat.sh in the working tree differs from ${source.commit}. Shipping the committed tree at that ref.`
+  );
+}
+
 const { listActiveVpsSshKeys } = await import("../src/lib/db/vps-ssh-keys.ts");
-const { sshExec } = await import("../src/lib/hostinger/ssh.ts");
 const { sharedHardwareFor } = await import("../src/lib/vps/shared-hardware.ts");
 
 const keys = await listActiveVpsSshKeys();
@@ -56,10 +83,11 @@ async function updateOne(key: (typeof keys)[number]): Promise<Outcome> {
   }
 
   console.log(`\n========== ${key.business_id} (vps ${key.hostinger_vps_id} @ ${ip}) ==========`);
-  // A worker update only replaces /opt/chat-worker, so this is a note and not
-  // a prompt. It matters when the box misbehaves afterwards: the operator
-  // should know a second product's service is competing for the same RAM and
-  // core before reading the symptom as ours.
+  // A worker update only replaces /opt/chat-worker (and the heartbeat
+  // script), so this is a note and not a prompt. It matters when the box
+  // misbehaves afterwards: the operator should know a second product's
+  // service is competing for the same RAM and core before reading the
+  // symptom as ours.
   const shared = sharedHardwareFor(key.business_id);
   if (shared) {
     console.log(
@@ -73,18 +101,23 @@ async function updateOne(key: (typeof keys)[number]): Promise<Outcome> {
   }
 
   try {
-    const res = await sshExec({
-      host: ip,
-      username: key.ssh_username || "root",
-      privateKeyPem: key.private_key_pem,
-      command: UPDATE_WORKER_REMOTE,
+    const res = await redeployVpsService({
+      spec: VPS_SERVICES["chat-worker"],
+      target: {
+        host: ip,
+        username: key.ssh_username || "root",
+        privateKeyPem: key.private_key_pem
+      },
+      source: { commit: source.commit, archiveBase64: source.archiveBase64 },
       timeoutMs: 12 * 60 * 1000,
-      // Prefix each box's output so interleaved (concurrent) logs stay readable.
-      onStdout: (c) => process.stdout.write(prefix(key.business_id, c)),
-      onStderr: (c) => process.stderr.write(prefix(key.business_id, c))
+      onLog: (chunk) => process.stdout.write(prefix(key.business_id, chunk))
     });
-    const ok = res.exitCode === 0;
-    return { ...base, ip, ok, detail: ok ? "ok" : `exitCode=${res.exitCode} signal=${res.signal ?? "none"}` };
+    return {
+      ...base,
+      ip,
+      ok: res.ok,
+      detail: res.ok ? "ok" : res.outputTail?.slice(-200) || "failed"
+    };
   } catch (err) {
     return { ...base, ip, ok: false, detail: `ssh-failed: ${(err as Error).message}` };
   }
