@@ -41,6 +41,10 @@ vi.mock("next/link", async () => {
 const BIZ = "11111111-1111-4111-8111-111111111111";
 const ZONE = "America/Phoenix";
 const WHEN = "2026-11-15T15:00:00.000Z";
+// Phoenix 2026-12-01T09:00 is 16:00Z, so it must stay in the future.
+// Kiritimati 2026-10-28T01:00 is 11:00Z on the 27th, so it must stay in the past,
+// while those same digits read as UTC are still ahead of this instant.
+const CLOCK = new Date("2026-10-27T17:00:00.000Z");
 
 let posts: SocialPostItem[] = [];
 let root: Root | null = null;
@@ -158,6 +162,8 @@ beforeEach(() => {
   // happy-dom supplies the document. Touch the constructor so the import
   // stays a real dependency rather than a type-only reference.
   expect(typeof Window).toBe("function");
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(CLOCK);
   posts = [];
   refresh.mockClear();
   document.body.replaceChildren();
@@ -168,6 +174,7 @@ afterEach(async () => {
     await unmount(root);
     root = null;
   }
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 

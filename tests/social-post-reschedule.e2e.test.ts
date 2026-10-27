@@ -21,6 +21,9 @@ const BIZ = "11111111-1111-4111-8111-111111111111";
 const POST = "22222222-2222-4222-8222-222222222222";
 const ZONE = "America/Phoenix";
 const ORIGINAL = "2026-11-15T15:00:00.000Z";
+// The real PATCH rejects a publish time more than a minute in the past.
+// Phoenix 2026-12-01T09:00 is 16:00Z, so the clock stays before that instant.
+const CLOCK = new Date("2026-10-27T17:00:00.000Z");
 
 type StoredPost = {
   id: string;
@@ -153,6 +156,8 @@ async function openAndSubmit(value: string) {
 }
 
 beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(CLOCK);
   seed();
   store.user.mockReset();
   store.user.mockResolvedValue({
@@ -185,6 +190,7 @@ afterEach(async () => {
     await unmount(root);
     root = null;
   }
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
