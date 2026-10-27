@@ -59,11 +59,13 @@ const upsertMessengerConversationMock = vi.fn();
 const appendMessengerMessageMock = vi.fn();
 const insertMessengerJobMock = vi.fn();
 const deleteMessengerMessageMock = vi.fn();
+const listMessengerMessagesMock = vi.fn(async (_id?: string, _opts?: { limit?: number }) => [] as unknown[]);
 vi.mock("@/lib/messenger/db", () => ({
   upsertMessengerConversation: (input: unknown) => upsertMessengerConversationMock(input),
   appendMessengerMessage: (input: unknown) => appendMessengerMessageMock(input),
   insertMessengerJob: (input: unknown) => insertMessengerJobMock(input),
-  deleteMessengerMessage: (id: number) => deleteMessengerMessageMock(id)
+  deleteMessengerMessage: (id: number) => deleteMessengerMessageMock(id),
+  listMessengerMessages: (id: string, opts?: { limit?: number }) => listMessengerMessagesMock(id, opts)
 }));
 
 const processWebhookFlowEventMock = vi.fn();
@@ -107,6 +109,7 @@ beforeEach(() => {
   appendMessengerMessageMock.mockReset();
   insertMessengerJobMock.mockReset();
   deleteMessengerMessageMock.mockReset().mockResolvedValue(undefined);
+  listMessengerMessagesMock.mockReset().mockResolvedValue([]);
   processWebhookFlowEventMock.mockReset();
 });
 
@@ -465,6 +468,50 @@ describe("processMetaMessageEvent", () => {
       conversationId: CONVERSATION.id,
       userMessageId: 7
     });
+  });
+
+  it("stores a second text two seconds later without enqueueing another reply", async () => {
+    getActiveMetaConnectionByPageIdMock.mockResolvedValue(CONNECTION);
+    upsertMessengerConversationMock.mockResolvedValue({
+      conversation: CONVERSATION,
+      isNew: false
+    });
+    const now = Date.now();
+    appendMessengerMessageMock.mockResolvedValue({
+      id: 8,
+      created_at: new Date(now).toISOString()
+    });
+    listMessengerMessagesMock.mockResolvedValue([
+      {
+        id: 7,
+        role: "user",
+        content: "9 ok",
+        created_at: new Date(now - 2_000).toISOString()
+      },
+      {
+        id: 8,
+        role: "user",
+        content: "9 ok!",
+        created_at: new Date(now).toISOString()
+      }
+    ]);
+    expect(await processMetaMessageEvent({ ...EVENT, text: "9 ok!", mid: "m2" })).toBe(false);
+    expect(insertMessengerJobMock).not.toHaveBeenCalled();
+  });
+
+  it("still replies when the near-duplicate lookup fails", async () => {
+    getActiveMetaConnectionByPageIdMock.mockResolvedValue(CONNECTION);
+    upsertMessengerConversationMock.mockResolvedValue({
+      conversation: CONVERSATION,
+      isNew: false
+    });
+    appendMessengerMessageMock.mockResolvedValue({ id: 9, created_at: new Date().toISOString() });
+    insertMessengerJobMock.mockResolvedValue({ id: "job-9" });
+    listMessengerMessagesMock.mockRejectedValueOnce("lookup down");
+    expect(await processMetaMessageEvent(EVENT)).toBe(true);
+    listMessengerMessagesMock.mockRejectedValueOnce(new Error("lookup down"));
+    expect(await processMetaMessageEvent(EVENT)).toBe(true);
+    expect(insertMessengerJobMock).toHaveBeenCalledTimes(2);
     // Not a new conversation: no flow trigger.
     expect(processWebhookFlowEventMock).not.toHaveBeenCalled();
   });

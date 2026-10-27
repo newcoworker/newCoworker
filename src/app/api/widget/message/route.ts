@@ -32,6 +32,7 @@ import {
   type WebchatMessageRow
 } from "@/lib/webchat/db";
 import { logger } from "@/lib/logger";
+import { firstAnsweredInbound } from "../../../../../supabase/functions/_shared/sms_auto_responder";
 import {
   resolveWidgetContext,
   sessionSatisfiesContactGate,
@@ -232,6 +233,30 @@ export async function POST(request: Request) {
         }
       }
       throw err;
+    }
+
+    const priorUsers = history.filter((row) => row.role === "user");
+    const matched = firstAnsweredInbound(
+      priorUsers.map((row) => ({
+        text: row.content,
+        atMs: Date.parse(row.created_at),
+        id: String(row.id)
+      })),
+      { text: body.message, atMs: Date.now(), id: `incoming-${userMsg.id}` }
+    );
+    const matchedId = matched ? Number(matched.id) : Number.NaN;
+    if (Number.isInteger(matchedId)) {
+      const priorJob = await getWebchatJobForUserMessage(matchedId);
+      if (priorJob) {
+        const replayHistory = await listWebchatMessages(session.id);
+        await recordVisitorPage(session, body.page);
+        return successResponse({
+          jobId: priorJob.id,
+          userMessageId: userMsg.id,
+          messages: serializeWebchatMessages(replayHistory),
+          replayed: true
+        });
+      }
     }
 
     let job;

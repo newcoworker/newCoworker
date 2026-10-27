@@ -119,7 +119,7 @@ import { applyLifecycleStage } from "../_shared/pipelines/lifecycle.ts";
 import { stopRunsOnResponse } from "../_shared/ai_flows/response_stop.ts";
 import {
   DUPLICATE_DELIVERY_WINDOW_MS,
-  isDuplicateDelivery
+  inboundAlreadyAnswered
 } from "../_shared/sms_auto_responder.ts";
 import { reentryBlocked } from "../_shared/ai_flows/reentry.ts";
 import { findActiveRunWithTriggerUrl } from "../_shared/ai_flows/trigger_url_dedupe.ts";
@@ -5750,7 +5750,7 @@ serve(async (req: Request) => {
               eventId: (r.telnyx_event_id as string | null) ?? null
             };
           })
-          .find((r) => isDuplicateDelivery(r, incoming));
+          .find((r) => inboundAlreadyAnswered([r], incoming));
         if (dup) {
           const { error: dupJobErr } = await supabase.from("sms_inbound_jobs").insert({
             business_id: businessId,

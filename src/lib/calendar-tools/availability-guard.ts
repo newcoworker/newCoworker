@@ -17,6 +17,7 @@ import {
   type ParsedRequest,
   type SlotInstant
 } from "../../../supabase/functions/_shared/availability_confirmation";
+import { notifyAvailabilityHandoff } from "./availability-handoff";
 import { findCalendarSlots, type CalendarToolResult, type FindSlotsArgs } from "./handlers";
 
 const DURATION_MINUTES = 30;
@@ -38,11 +39,19 @@ type AvailabilityGuardDeps = {
   findSlots?: FindFn;
   nativeSlots?: NativeFn;
   businessTimezone?: (businessId: string) => Promise<string | null>;
+  notifyTeam?: (businessId: string, reason: string) => Promise<void>;
 };
+
+const ALERT_REASONS = new Set([
+  "calendar_lookup_failed",
+  "lookup_failed",
+  "lookup_threw",
+  "owner_offered"
+]);
 
 type AvailabilityGuardResult = { reply: string; rewritten: boolean; reason: string };
 
-const SPEAKER_LINE_RE = /^(?:\[(?:Visitor|Owner)\]:|Texter:)\s*(.*)$/;
+const SPEAKER_LINE_RE = /^(?:\[(Visitor|Owner)\]:|Texter:)\s*(.*)$/;
 
 /**
  * Current turn plus earlier visitor or owner lines from a replayed
@@ -54,9 +63,9 @@ export function customerTextWithHistory(args: { current: string; historyText?: s
   for (const raw of history.split("\n")) {
     const match = raw.match(SPEAKER_LINE_RE);
     if (!match) continue;
-    const line = match[1].trim();
+    const line = match[2].trim();
     if (line.length === 0) continue;
-    prior.push(line);
+    prior.push(match[1] === "Owner" ? `Owner: ${line}` : line);
   }
   const current = args.current.trim();
   if (current.length === 0) return prior.join("\n");
@@ -179,13 +188,16 @@ async function widerOrClosed(
       timezone: zone
     });
   } catch {
-    return { status: "closed", provider, timezone: zone, slots: [], pageUrl };
+    return { status: "unverified", detail: "lookup_threw" };
   }
   if (wider.detail === "setmore_link_only") {
     return { status: "unverified", detail: "setmore_link_only", pageUrl: pageUrlOf(wider.data) ?? pageUrl };
   }
-  if (wider.detail === "business_hours_only" || !wider.ok) {
-    return { status: "closed", provider, timezone: zone, slots: [], pageUrl };
+  if (wider.detail === "business_hours_only") {
+    return { status: "unverified", detail: "business_hours_only" };
+  }
+  if (!wider.ok) {
+    return { status: "unverified", detail: wider.detail ?? "lookup_failed" };
   }
   const slots = slotsFromUnknown(wider.data);
   const nextProvider = providerOf(wider.data);
@@ -230,15 +242,16 @@ export async function guardOutgoingTimeConfirmation(
   const find = deps?.findSlots ?? findCalendarSlots;
   const native = deps?.nativeSlots ?? listSlotsForBusiness;
   const evidence = await lookupEvidence(find, native, args.businessId, effective, now, zone);
-  return finish(args, now, businessTimezone, evidence);
+  return finish(args, now, businessTimezone, evidence, deps);
 }
 
-function finish(
+async function finish(
   args: { businessId: string; reply: string; customerText: string },
   now: Date,
   businessTimezone: string | null,
-  evidence: AvailabilityEvidence
-): AvailabilityGuardResult {
+  evidence: AvailabilityEvidence,
+  deps?: AvailabilityGuardDeps
+): Promise<AvailabilityGuardResult> {
   const result = applyAvailabilityEvidence({
     reply: args.reply,
     customerText: args.customerText,
@@ -251,6 +264,17 @@ function finish(
       businessId: args.businessId,
       reason: result.reason
     });
+  }
+  if (ALERT_REASONS.has(result.reason)) {
+    const notify = deps?.notifyTeam ?? notifyAvailabilityHandoff;
+    try {
+      await notify(args.businessId, result.reason);
+    } catch (err) {
+      logger.warn("availability handoff notify failed", {
+        businessId: args.businessId,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
   }
   return result;
 }

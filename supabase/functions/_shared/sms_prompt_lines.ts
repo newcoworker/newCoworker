@@ -51,7 +51,7 @@ export const SMS_IDENTITY_LINE =
  * booking link are not enough (KYP Ads, Oct 26 2026).
  */
 export const AVAILABILITY_CONFIRMATION_PROMPT_LINE =
-  "Availability: never say a specific time works, is open, is free, or is booked unless calendar_find_slots returned that exact slot in this conversation, or calendar_book_appointment succeeded for it. Business hours are not enough, and a booking link does not prove the time is open. If the lookup fails, no calendar is connected, or the timezone is unclear, do not say the time works: say someone from the team will confirm, or offer only slots the tool returned.";
+  "Availability: never say a specific time works, is open, is free, or is booked unless calendar_find_slots returned that exact slot in this conversation, or calendar_book_appointment succeeded for it. Business hours are not enough, and a booking link does not prove the time is open. Use only the calendar of the person being booked. Never switch to another connected calendar or another person's booking link. If that calendar cannot be read, do not say the time is unavailable and do not offer other times: say someone from the team will confirm. If the owner already offered that time, do not contradict them. If the lookup fails, no calendar is connected, or the timezone is unclear, do not say the time works: say someone from the team will confirm, or offer only slots the tool returned.";
 
 export const SMS_GROUNDED_ACTIONS_LINE =
   "Grounded actions: you can only do things through your tools; saying " +

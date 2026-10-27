@@ -44,7 +44,7 @@ export function mightConfirmTime(reply, customerText) {
   });
 }
 
-const SPEAKER_LINE_RE = /^(?:\[(?:Visitor|Owner)\]:|Texter:)\s*(.*)$/;
+const SPEAKER_LINE_RE = /^(?:\[(Visitor|Owner)\]:|Texter:)\s*(.*)$/;
 
 /**
  * Current turn plus earlier visitor or owner lines. The widget and the
@@ -66,9 +66,9 @@ export function customerContextFromMessages(inputMessages) {
     for (const raw of message.content.split("\n")) {
       const match = raw.match(SPEAKER_LINE_RE);
       if (!match) continue;
-      const line = match[1].trim();
+      const line = match[2].trim();
       if (line.length === 0) continue;
-      lines.push(line);
+      lines.push(match[1] === "Owner" ? `Owner: ${line}` : line);
     }
   }
   return lines.join("\n");

@@ -736,6 +736,18 @@ describe("findCalendarSlots", () => {
     expect(vi.mocked(getSharedCalendar)).not.toHaveBeenCalled();
   });
 
+  it("does not read a second calendar when the chosen account needs a reconnect", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue({
+      provider: "calendly",
+      connectionId: "conn-3",
+      providerConfigKey: "calendly",
+      needsReauth: true
+    });
+    const result = await findCalendarSlots(BIZ, { durationMinutes: 30 });
+    expect(result).toEqual({ ok: false, detail: "calendar_lookup_failed" });
+    expect(vi.mocked(findCalendlySlots)).not.toHaveBeenCalled();
+  });
+
   it("falls back to 9-to-5 when the business row cannot be read", async () => {
     // Fail-safe direction matters: an unreadable row must mean "assume
     // normal working hours", never "no constraint". The latter is how a
@@ -849,11 +861,11 @@ describe("findCalendarSlots", () => {
     expect((result.data as { slots: unknown[] }).slots.length).toBeGreaterThan(0);
   });
 
-  it("treats a null Google proxy response as not connected", async () => {
+  it("treats a null Google proxy response as a failed read of that calendar", async () => {
     vi.mocked(resolveCalendarConnection).mockResolvedValue(GOOGLE_CONN);
     vi.mocked(workspaceProxyForBusiness).mockResolvedValue(null as never);
     const result = await findCalendarSlots(BIZ, { durationMinutes: 30 });
-    expect(result).toEqual({ ok: false, detail: "calendar_not_connected" });
+    expect(result).toEqual({ ok: false, detail: "calendar_lookup_failed" });
   });
 
   it("computes slots from Microsoft getSchedule, filtering malformed items", async () => {
@@ -894,11 +906,11 @@ describe("findCalendarSlots", () => {
     expect(result.ok).toBe(true);
   });
 
-  it("treats a null Microsoft proxy response as not connected", async () => {
+  it("treats a null Microsoft proxy response as a failed read of that calendar", async () => {
     vi.mocked(resolveCalendarConnection).mockResolvedValue(MS_CONN);
     vi.mocked(workspaceProxyForBusiness).mockResolvedValue(null as never);
     const result = await findCalendarSlots(BIZ, { durationMinutes: 30 });
-    expect(result).toEqual({ ok: false, detail: "calendar_not_connected" });
+    expect(result).toEqual({ ok: false, detail: "calendar_lookup_failed" });
   });
 
   it("falls back to the default window for malformed earliest/latest strings", async () => {
@@ -1115,7 +1127,7 @@ describe("findCalendarSlots", () => {
       .mockResolvedValueOnce(null as never);
     const result = await findCalendarSlots(BIZ, { durationMinutes: 30 });
     expect(result.ok).toBe(false);
-    expect((result as { detail: string }).detail).toBe("calendar_not_connected");
+    expect((result as { detail: string }).detail).toBe("calendar_lookup_failed");
   });
 
   it("stops offering a day an out-of-office event covers even though freeBusy is empty", async () => {
@@ -2783,6 +2795,20 @@ describe("bookCalendarAppointment, retry idempotency guard (2026-07-13 quadruple
     expect(result).toEqual({ ok: false, detail: "booking_in_progress" });
     expect(vi.mocked(resolveCalendarConnection)).not.toHaveBeenCalled();
     expect(vi.mocked(workspaceProxyForBusiness)).not.toHaveBeenCalled();
+  });
+
+  it("does not book on another calendar when the chosen account needs a reconnect", async () => {
+    vi.mocked(claimBookingDedupe).mockResolvedValue({ kind: "claimed", id: "claim-reauth" });
+    vi.mocked(resolveCalendarConnection).mockResolvedValue({
+      provider: "google",
+      connectionId: "conn-1",
+      providerConfigKey: "google-calendar",
+      needsReauth: true
+    });
+    const result = await bookCalendarAppointment(BIZ, ARGS, "+15551230000");
+    expect(result).toEqual({ ok: false, detail: "calendar_lookup_failed" });
+    expect(vi.mocked(workspaceProxyForBusiness)).not.toHaveBeenCalled();
+    expect(vi.mocked(releaseBookingDedupe)).toHaveBeenCalled();
   });
 
   it("confirms the claim after a successful provider create", async () => {

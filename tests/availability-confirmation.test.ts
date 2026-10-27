@@ -2,7 +2,11 @@ import { describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import {
   applyAvailabilityEvidence,
+  availabilityCustomerText,
   confirmationViolates,
+  ownerOfferedInstants,
+  OWNER_TIME_HANDOFF_REPLY,
+  parseCustomerTurn,
   parseRequestedInstants,
   recordVerifiedSlots,
   replyMentionsBookingPage,
@@ -164,6 +168,12 @@ describe("availability confirmation guard", () => {
       })
     ).toBe("Can you do 5pm EST?");
     expect(customerTextWithHistory({ current: "hello" })).toBe("hello");
+    expect(
+      customerTextWithHistory({
+        current: "9 ok",
+        historyText: "[Owner]: How about 9:00 AM PT?\nTexter: earlier"
+      })
+    ).toBe("Owner: How about 9:00 AM PT?\nearlier\n9 ok");
   });
 
   it("does not let the box predicate rewrite a question", () => {
@@ -189,6 +199,11 @@ describe("availability confirmation guard", () => {
         { role: "user", content: "" }
       ] as never)
     ).toBe("Perhaps 5pm PST?\nThat link will not book.");
+    expect(
+      customerContextFromMessages([
+        { role: "system", content: "[Owner]: Can you do 9:00 AM PT?\n[Visitor]: 9:00 AM PT works" }
+      ] as never)
+    ).toBe("Owner: Can you do 9:00 AM PT?\n9:00 AM PT works");
   });
 
   it("rewrites the KYP replies when 5pm Pacific is not an open slot", () => {
@@ -414,6 +429,22 @@ describe("availability confirmation guard", () => {
     expect(confirmationViolates(CONFIRM, "hello", [], "America/New_York", NOW)).toBe(true);
     expect(confirmationViolates(CONFIRM, ASK, [FIVE_PM_PACIFIC], "America/New_York", NOW)).toBe(false);
     expect(confirmationViolates(CONFIRM, ASK, ["2026-10-26T21:00:00.000Z"], "America/New_York", NOW)).toBe(true);
+    const offered = "Owner: How about 9:00 AM PT?\n9:00 AM PT works";
+    expect(
+      confirmationViolates("9:00 AM PT isn't open.", offered, [], "America/New_York", NOW)
+    ).toBe(true);
+    expect(
+      confirmationViolates("That time isn't open.", offered, [], "America/New_York", NOW)
+    ).toBe(true);
+    expect(
+      confirmationViolates(
+        "I can't confirm that time until I can see an open slot.",
+        offered,
+        [],
+        "America/New_York",
+        NOW
+      )
+    ).toBe(false);
   });
 
   it("teaches the voice persona the same availability rule", () => {
@@ -765,7 +796,8 @@ describe("guardOutgoingTimeConfirmation", () => {
         }
       }
     );
-    expect(failedWider.reply).toContain("Nothing open showed up");
+    expect(failedWider.reply).toBe(UNVERIFIED_TIME_REPLY);
+    expect(failedWider.reason).toBe("lookup_threw");
 
     const hoursWider = await guardOutgoingTimeConfirmation(
       { businessId: biz, reply: CONFIRM, customerText: ASK, now: NOW, timezone: "America/New_York" },
@@ -777,7 +809,8 @@ describe("guardOutgoingTimeConfirmation", () => {
         }
       }
     );
-    expect(hoursWider.reply).toContain("Nothing open showed up");
+    expect(hoursWider.reply).toBe(UNVERIFIED_TIME_REPLY);
+    expect(hoursWider.reason).toBe("business_hours_only");
 
     const bareFailure = await guardOutgoingTimeConfirmation(
       { businessId: biz, reply: CONFIRM, customerText: ASK, now: NOW, timezone: "America/New_York" },
@@ -877,5 +910,185 @@ describe("guardOutgoingTimeConfirmation", () => {
       { findSlots: async () => ({ ok: true, data: null }) }
     );
     expect(blank.reply).toContain("Nothing open showed up");
+  });
+
+  it("hands off when the chosen calendar cannot be read, and does not use another link", async () => {
+    const alerts: string[] = [];
+    const failed = await guardOutgoingTimeConfirmation(
+      { businessId: biz, reply: CONFIRM, customerText: ASK, now: NOW, timezone: "America/Los_Angeles" },
+      {
+        findSlots: async () => ({ ok: false, detail: "calendar_lookup_failed" }),
+        notifyTeam: async (_id, reason) => {
+          alerts.push(reason);
+        }
+      }
+    );
+    expect(failed.reply).toBe(UNVERIFIED_TIME_REPLY);
+    expect(failed.reply.toLowerCase()).not.toContain("not an open slot");
+    expect(failed.reply).not.toContain("elizabethastone");
+    expect(alerts).toEqual(["calendar_lookup_failed"]);
+
+    const thrown = await guardOutgoingTimeConfirmation(
+      { businessId: biz, reply: CONFIRM, customerText: ASK, now: NOW, timezone: "America/Los_Angeles" },
+      {
+        findSlots: async () => ({ ok: false, detail: "calendar_lookup_failed" }),
+        notifyTeam: async () => {
+          throw "notify down";
+        }
+      }
+    );
+    expect(thrown.reply).toBe(UNVERIFIED_TIME_REPLY);
+    const thrownError = await guardOutgoingTimeConfirmation(
+      { businessId: biz, reply: CONFIRM, customerText: ASK, now: NOW, timezone: "America/Los_Angeles" },
+      {
+        findSlots: async () => ({ ok: false, detail: "lookup_threw" }),
+        notifyTeam: async () => {
+          throw new Error("notify down");
+        }
+      }
+    );
+    expect(thrownError.reply).toBe(UNVERIFIED_TIME_REPLY);
+  });
+
+  it("keeps a real open or busy read on the chosen calendar", async () => {
+    const james = "https://calendly.com/james-kyp-ads/30min";
+    const open = await guardOutgoingTimeConfirmation(
+      { businessId: biz, reply: CONFIRM, customerText: ASK, now: NOW, timezone: "America/New_York" },
+      {
+        findSlots: async () => ({
+          ok: true,
+          data: { provider: "calendly", slots: [{ startIso: FIVE_PM_PACIFIC }], schedulingUrl: james }
+        })
+      }
+    );
+    expect(open.rewritten).toBe(false);
+    expect(open.reply).not.toContain("elizabethastone");
+
+    const busy = await guardOutgoingTimeConfirmation(
+      { businessId: biz, reply: CONFIRM, customerText: ASK, now: NOW, timezone: "America/New_York" },
+      {
+        findSlots: async () => ({
+          ok: true,
+          data: {
+            provider: "calendly",
+            slots: [{ startIso: "2026-10-28T16:00:00.000Z" }],
+            schedulingUrl: james
+          }
+        })
+      }
+    );
+    expect(busy.reply).toContain(james);
+    expect(busy.reply).not.toContain("elizabethastone");
+    expect(busy.reply).toContain("not an open slot");
+  });
+
+  it("does not contradict a time the owner already offered", async () => {
+    const offered = "Owner: How about 9:00 AM PT?\n9:00 AM PT works";
+    const accept = "9:00 AM PT works for you.";
+    const nine = "2026-10-26T16:00:00.000Z";
+    const alerts: string[] = [];
+    const denied = await guardOutgoingTimeConfirmation(
+      { businessId: biz, reply: accept, customerText: offered, now: NOW, timezone: "America/Los_Angeles" },
+      {
+        findSlots: async () => ({
+          ok: true,
+          data: {
+            slots: [{ startIso: "2026-10-28T16:00:00.000Z" }],
+            schedulingUrl: "https://calendly.com/elizabethastone/30min"
+          }
+        }),
+        notifyTeam: async (_id, reason) => {
+          alerts.push(reason);
+        }
+      }
+    );
+    expect(denied.reply).toBe(OWNER_TIME_HANDOFF_REPLY);
+    expect(denied.reason).toBe("owner_offered");
+    expect(denied.reply).not.toContain("not an open slot");
+    expect(denied.reply).not.toContain("elizabethastone");
+    expect(alerts).toEqual(["owner_offered"]);
+
+    const verified = applyAvailabilityEvidence({
+      reply: accept,
+      customerText: offered,
+      evidence: { status: "open", provider: "calendly", timezone: "America/Los_Angeles", slots: [{ startIso: nine }] },
+      businessTimezone: "America/Los_Angeles",
+      now: NOW
+    });
+    expect(verified.rewritten).toBe(false);
+
+    const failedCheck = applyAvailabilityEvidence({
+      reply: accept,
+      customerText: offered,
+      evidence: { status: "unverified", detail: "calendar_lookup_failed" },
+      businessTimezone: "America/Los_Angeles",
+      now: NOW
+    });
+    expect(failedCheck.reply).toBe(UNVERIFIED_TIME_REPLY);
+    expect(failedCheck.reply).not.toContain("not an open slot");
+  });
+
+  it("checks the lead's clock, not an earlier owner clock, and a failed wider read stays a handoff", async () => {
+    const kept = await guardOutgoingTimeConfirmation(
+      {
+        businessId: biz,
+        reply: "5:00 PM PST works for you.",
+        customerText: "Owner: 4:00 PM PST\nStaff: see you then\n5:00 PM PST works",
+        now: NOW,
+        timezone: "America/New_York"
+      },
+      { findSlots: async () => ({ ok: true, data: { slots: [{ startIso: FIVE_PM_PACIFIC }] } }) }
+    );
+    expect(kept.rewritten).toBe(false);
+
+    const widerFailed = await guardOutgoingTimeConfirmation(
+      { businessId: biz, reply: CONFIRM, customerText: ASK, now: NOW, timezone: "America/New_York" },
+      {
+        findSlots: async (_id, args) => {
+          const tight =
+            args.latest !== undefined && Date.parse(args.latest) - Date.parse(args.earliest ?? "") < 60 * 60_000;
+          if (tight) return { ok: true, data: { slots: [] } };
+          return { ok: false };
+        }
+      }
+    );
+    expect(widerFailed.reply).toBe(UNVERIFIED_TIME_REPLY);
+    expect(widerFailed.reason).toBe("lookup_failed");
+  });
+
+  it("builds the availability transcript from owner texts and the lead", () => {
+    const long = "a".repeat(400);
+    expect(
+      availabilityCustomerText({
+        userText: " 9 ok ",
+        texterTranscript: "Texter: earlier",
+        ownerBodies: ["", "  Can you do 9:00 AM PT?  ", long]
+      })
+    ).toBe(`Owner: Can you do 9:00 AM PT?\nOwner: ${"a".repeat(297)}...\nTexter: earlier\n9 ok`);
+    expect(availabilityCustomerText({ userText: "hi" })).toBe("hi");
+    expect(availabilityCustomerText({ userText: "   ", ownerBodies: ["How about 9:00 AM PT?"] })).toBe(
+      "Owner: How about 9:00 AM PT?"
+    );
+    expect(ownerOfferedInstants("hello", [], "America/Los_Angeles", NOW)).toBe(false);
+    expect(
+      ownerOfferedInstants(
+        "Owner: around 9pm\nOwner: 4:00 PM PST",
+        [Date.parse(FIVE_PM_PACIFIC)],
+        "America/Los_Angeles",
+        NOW
+      )
+    ).toBe(false);
+    const onlyOwner = parseCustomerTurn(
+      "Owner: around 9\nStaff: 9:00 AM PT",
+      "America/Los_Angeles",
+      NOW
+    );
+    expect(onlyOwner.instants).toEqual([Date.parse("2026-10-26T16:00:00.000Z")]);
+    const skipped = parseCustomerTurn(
+      "5:00 PM PST works\nOwner: 4:00 PM PST",
+      "America/New_York",
+      NOW
+    );
+    expect(skipped.instants).toEqual([Date.parse(FIVE_PM_PACIFIC)]);
   });
 });

@@ -112,6 +112,23 @@ export async function calendlyRequest(
  * event-types listing. Null when the connection is unusable (revoked PAT /
  * missing row).
  */
+/**
+ * A named Calendly row that exists but cannot be read is a failed check,
+ * not "no calendar". "No calendar" is what lets the guard offer the native
+ * booking page, or what used to happen after the resolver skipped a
+ * needs_reauth primary and read a different account.
+ */
+async function calendlyReadDetail(
+  businessId: string,
+  conn: ResolvedVoiceConnection
+): Promise<"calendar_lookup_failed" | "calendar_not_connected"> {
+  if (conn.providerConfigKey !== CALENDLY_DIRECT_KEY || !conn.connectionId) {
+    return "calendar_not_connected";
+  }
+  const row = await getCalendlyConnectionById(businessId, conn.connectionId).catch(() => null);
+  return row ? "calendar_lookup_failed" : "calendar_not_connected";
+}
+
 async function resolveUserUri(
   businessId: string,
   conn: ResolvedVoiceConnection
@@ -212,7 +229,9 @@ export async function findCalendlySlots(
   args: CalendlyFindSlotsArgs
 ): Promise<CalendarToolResult> {
   const picked = await pickCalendlyEventType(businessId, conn, args.durationMinutes);
-  if (picked === "not_connected") return { ok: false, detail: "calendar_not_connected" };
+  if (picked === "not_connected") {
+    return { ok: false, detail: await calendlyReadDetail(businessId, conn) };
+  }
   if (picked === "no_event_types") return { ok: false, detail: "calendly_no_event_types" };
   const { eventType } = picked;
 
@@ -238,7 +257,9 @@ export async function findCalendlySlots(
       }
     });
     if (!res) {
-      if (found.length === 0) return { ok: false, detail: "calendar_not_connected" };
+      if (found.length === 0) {
+        return { ok: false, detail: await calendlyReadDetail(businessId, conn) };
+      }
       break;
     }
     for (const row of readAvailableStarts(res.data)) {
@@ -495,7 +516,9 @@ export async function createCalendlyBookingLink(
     Math.round((new Date(args.endIso).getTime() - new Date(args.startIso).getTime()) / 60_000)
   );
   const picked = await pickCalendlyEventType(businessId, conn, requestedMinutes);
-  if (picked === "not_connected") return { ok: false, detail: "calendar_not_connected" };
+  if (picked === "not_connected") {
+    return { ok: false, detail: await calendlyReadDetail(businessId, conn) };
+  }
   if (picked === "no_event_types") return { ok: false, detail: "calendly_no_event_types" };
   const { eventType } = picked;
 
@@ -512,7 +535,7 @@ export async function createCalendlyBookingLink(
       end_time: new Date(endMs).toISOString()
     }
   });
-  if (!times) return { ok: false, detail: "calendar_not_connected" };
+  if (!times) return { ok: false, detail: await calendlyReadDetail(businessId, conn) };
   const openStarts = ((times.data as AvailableTimesBody)?.collection ?? [])
     .filter(
       (t): t is { status?: string; start_time: string } =>
