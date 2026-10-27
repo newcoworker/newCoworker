@@ -87,6 +87,20 @@ function installFetch(
       if (row) row.publish_at = body.publishAt;
       return json({ ok: true, data: { post: row } });
     }
+    if (init?.method === "POST") {
+      const body = JSON.parse(String(init.body)) as { publishAt?: string; caption?: string };
+      if (body.publishAt) {
+        posts = [
+          item({
+            id: "33333333-3333-4333-8333-333333333333",
+            status: "scheduled",
+            caption: body.caption ?? "Scheduled",
+            publish_at: body.publishAt
+          })
+        ];
+      }
+      return json({ ok: true, data: { post: posts[0] ?? null } });
+    }
     return json({ ok: true, data: { posts } });
   });
   vi.stubGlobal("fetch", fetchMock);
@@ -94,7 +108,7 @@ function installFetch(
 
 async function renderList(
   locale: "en" | "es" = "en",
-  props: Partial<{ timeZone: string; marketingAllowed: boolean }> = {}
+  props: Partial<{ timeZone: string; marketingAllowed: boolean; igConnected: boolean }> = {}
 ) {
   if (root) await unmount(root);
   const messages = (locale === "en" ? en : es) as unknown as AbstractIntlMessages;
@@ -104,7 +118,7 @@ async function renderList(
       messages,
       createElement(SocialPostsManager, {
         businessId: BIZ,
-        igConnected: false,
+        igConnected: props.igConnected ?? false,
         instagramUsername: null,
         marketingAllowed: props.marketingAllowed ?? true,
         timeZone: props.timeZone ?? ZONE
@@ -388,6 +402,67 @@ describe("SocialPostsManager reschedule", () => {
     expect(document.querySelector("[role='alert']")?.textContent).toBe(
       "Esa hora ya pasó. Elige una hora futura."
     );
+  });
+});
+
+describe("SocialPostsManager schedule composer", () => {
+  async function pasteImageAndTime(when: string) {
+    const paste = [...document.querySelectorAll("button")].find((button) =>
+      button.textContent?.includes("paste an image link")
+    );
+    if (!paste) throw new Error("image link control missing");
+    await click(paste);
+    const url = document.querySelector('input[placeholder^="https://"]');
+    if (!(url instanceof HTMLInputElement)) throw new Error("image url input missing");
+    await setInputValue(url, "https://cdn.example/photo.jpg");
+    const whenInput = document.getElementById("social-publish-at");
+    if (!(whenInput instanceof HTMLInputElement)) throw new Error("composer time missing");
+    await setInputValue(whenInput, when);
+  }
+
+  function scheduleButton(): HTMLButtonElement {
+    const button = [...document.querySelectorAll("button")].find(
+      (candidate) => candidate.textContent?.trim() === "Schedule post"
+    );
+    if (!button) throw new Error("schedule button missing");
+    return button as HTMLButtonElement;
+  }
+
+  it("schedules the typed digits in the business timezone and shows that same time", async () => {
+    installFetch();
+    await renderList("en", { igConnected: true });
+    expect(document.querySelector("label[for='social-publish-at']")?.textContent).toContain(
+      "Publish at (America/Phoenix; leave empty to publish now)"
+    );
+    await pasteImageAndTime("2026-12-01T09:00");
+    await click(scheduleButton());
+
+    const expected = "2026-12-01T16:00:00.000Z";
+    const postCall = fetchMock.mock.calls.find((call) => call[1]?.method === "POST");
+    expect(JSON.parse(String(postCall?.[1]?.body)).publishAt).toBe(expected);
+    expect(document.body.textContent).toContain(formatZonedDateTime(expected, ZONE, "en"));
+  });
+
+  it("rejects a business-zone time that is already past, even when the digits look future in UTC", async () => {
+    installFetch();
+    await renderList("en", { igConnected: true, timeZone: "Pacific/Kiritimati" });
+    await pasteImageAndTime("2026-10-28T01:00");
+    await click(scheduleButton());
+
+    expect(document.querySelector("[role='alert']")?.textContent).toBe(
+      'That time is in the past. Pick a future time, or use "Publish now".'
+    );
+    expect(fetchMock.mock.calls.some((call) => call[1]?.method === "POST")).toBe(false);
+  });
+
+  it("rejects a daylight-saving gap instead of shifting the instant", async () => {
+    installFetch();
+    await renderList("en", { igConnected: true, timeZone: "America/New_York" });
+    await pasteImageAndTime("2026-03-08T02:30");
+    await click(scheduleButton());
+
+    expect(document.querySelector("[role='alert']")?.textContent).toBe("Pick a valid publish time.");
+    expect(fetchMock.mock.calls.some((call) => call[1]?.method === "POST")).toBe(false);
   });
 });
 

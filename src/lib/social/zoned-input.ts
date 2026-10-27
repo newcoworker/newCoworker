@@ -1,5 +1,5 @@
 /**
- * Wall-clock conversion for the Marketing reschedule picker.
+ * Wall-clock conversion for the Marketing schedule field and reschedule picker.
  *
  * `datetime-local` holds zone-less digits. Reading them with `new Date(value)`
  * would treat them as the browser's zone, so an admin in view-as on UTC would

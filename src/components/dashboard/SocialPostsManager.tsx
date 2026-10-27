@@ -6,9 +6,10 @@
  * Compose a post (caption + an image, uploaded from the device, or a
  * public image URL for the link-minded), publish it now, schedule it, or
  * leave it as a draft; the per-minute sweep publishes through the
- * Instagram Graph API. A scheduled row can move to a new publish time in
- * the business timezone: the same PATCH cancel uses, with publishAt
- * instead of action cancel. Renders a connect prompt when the business
+ * Instagram Graph API. The schedule field and a scheduled row's reschedule
+ * picker both read their digits in the business timezone. Reschedule uses
+ * the same PATCH cancel uses, with publishAt instead of action cancel.
+ * Renders a connect prompt when the business
  * has no linked Instagram professional account; publishing rides the same
  * Meta connection as Lead Ads and DMs.
  *
@@ -187,12 +188,18 @@ export function SocialPostsManager({
       setError("Add an image: Instagram posts need one.");
       return;
     }
+    let scheduledFor: string | null = null;
     if (mode === "schedule") {
       if (!publishAt) {
         setError('Pick a publish time, or use "Publish now" or save a draft.');
         return;
       }
-      if (new Date(publishAt).getTime() < Date.now() - 60_000) {
+      scheduledFor = zonedDatetimeLocalToIso(publishAt, timeZone);
+      if (!scheduledFor) {
+        setError(t("pickTime"));
+        return;
+      }
+      if (Date.parse(scheduledFor) < Date.now() - 60_000) {
         setError('That time is in the past. Pick a future time, or use "Publish now".');
         return;
       }
@@ -207,7 +214,7 @@ export function SocialPostsManager({
           businessId,
           mediaUrl: mediaUrl.trim(),
           ...(caption.trim() ? { caption: caption.trim() } : {}),
-          ...(mode === "schedule" ? { publishAt: new Date(publishAt).toISOString() } : {}),
+          ...(scheduledFor ? { publishAt: scheduledFor } : {}),
           ...(mode === "now" ? { publishNow: true } : {})
         })
       });
@@ -563,8 +570,11 @@ export function SocialPostsManager({
           </div>
           <div className="grid gap-3 sm:grid-cols-2">
             <div>
-              <label className={labelClass}>Publish at (leave empty to publish now)</label>
+              <label className={labelClass} htmlFor="social-publish-at">
+                Publish at ({timeZone}; leave empty to publish now)
+              </label>
               <input
+                id="social-publish-at"
                 type="datetime-local"
                 className={inputClass}
                 value={publishAt}
