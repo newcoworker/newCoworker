@@ -97,6 +97,13 @@ export const REPEAT_SUPPRESS_THRESHOLD = 2;
  */
 export const DUPLICATE_DELIVERY_WINDOW_MS = 10_000;
 
+/**
+ * Near-duplicate window. Two texts a couple of seconds apart ("9 ok" and
+ * "9 ok!") are one turn. Five seconds covers that burst without swallowing
+ * a later rephrase. Exact duplicates still use the 10 second window.
+ */
+export const NEAR_DUPLICATE_WINDOW_MS = 5_000;
+
 /** An inbound with the timing/identity needed by the duplicate detector. */
 export type TimedInboundText = {
   text: string;
@@ -141,6 +148,48 @@ export function isDuplicateDelivery(prior: TimedInboundText, incoming: TimedInbo
   return incoming.atMs - prior.atMs <= DUPLICATE_DELIVERY_WINDOW_MS;
 }
 
+/** Letters and digits only, so "9 ok", "9ok", and "9 ok!" are one text. */
+export function nearDuplicateKey(text: string): string {
+  return text.toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+/**
+ * True when `incoming` is the same words as `prior` aside from spacing and
+ * punctuation, and it arrived within a few seconds. An empty key (a
+ * punctuation-only text) never matches.
+ */
+export function isNearDuplicateDelivery(prior: TimedInboundText, incoming: TimedInboundText): boolean {
+  if (!priorIsEarlier(prior, incoming)) return false;
+  if (incoming.atMs - prior.atMs > NEAR_DUPLICATE_WINDOW_MS) return false;
+  const key = nearDuplicateKey(incoming.text);
+  if (key.length === 0) return false;
+  return key === nearDuplicateKey(prior.text);
+}
+
+/**
+ * The earlier text this inbound repeats, or null. The earliest match wins,
+ * so a different message that arrived later in the window is not the one
+ * whose reply we reuse.
+ */
+export function firstAnsweredInbound(
+  priors: readonly TimedInboundText[],
+  incoming: TimedInboundText
+): TimedInboundText | null {
+  return (
+    priors.find(
+      (prior) => isDuplicateDelivery(prior, incoming) || isNearDuplicateDelivery(prior, incoming)
+    ) ?? null
+  );
+}
+
+/** Exact duplicate inside 10s, or a near-duplicate inside a few seconds. */
+export function inboundAlreadyAnswered(
+  priors: readonly TimedInboundText[],
+  incoming: TimedInboundText
+): boolean {
+  return firstAnsweredInbound(priors, incoming) !== null;
+}
+
 export type AutoResponderVerdict = {
   suppress: boolean;
   /** Which detector fired; null when the message looks human. */
@@ -174,7 +223,7 @@ export function autoResponderVerdict(
   if (countIdenticalRecent(recent.map((r) => r.text), incoming.text) >= REPEAT_SUPPRESS_THRESHOLD) {
     return { suppress: true, reason: "repeated_inbound" };
   }
-  if (recent.some((r) => isDuplicateDelivery(r, incoming))) {
+  if (inboundAlreadyAnswered(recent, incoming)) {
     return { suppress: true, reason: "duplicate_delivery" };
   }
   return { suppress: false, reason: null };

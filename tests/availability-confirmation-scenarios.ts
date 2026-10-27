@@ -9,6 +9,11 @@ import { expect } from "vitest";
 import { DEFAULT_BUSINESS_HOURS } from "@/lib/business-profile/hours-window";
 import { computeFreeSlots } from "@/lib/calendar-tools/handlers";
 import { guardOutgoingTimeConfirmation } from "@/lib/calendar-tools/availability-guard";
+import {
+  OWNER_TIME_HANDOFF_REPLY,
+  UNVERIFIED_TIME_REPLY
+} from "../supabase/functions/_shared/availability_confirmation";
+import { autoResponderVerdict } from "../supabase/functions/_shared/sms_auto_responder";
 import type { FindSlotsArgs } from "@/lib/calendar-tools/handlers";
 import type { CalendarToolResult } from "@/lib/calendar-tools/handlers";
 
@@ -244,4 +249,101 @@ async function runOne(provider: AvailabilityProvider, mode: Mode): Promise<void>
     }).format(new Date(offered[0].startIso));
     expect(result.reply, provider).toContain(formatted);
   }
+}
+
+const BIZ = "056034a7-e84c-444d-8d15-747eeb1fa899";
+const JAMES = "https://calendly.com/james-kyp-ads/30min";
+const LIZ = "https://calendly.com/elizabethastone/30min";
+const NINE_AM_PT = "2026-10-26T16:00:00.000Z";
+const WED = "2026-10-28T16:00:00.000Z";
+const ACCEPT = "9:00 AM PT works for you.";
+const OFFERED = "Owner: How about 9:00 AM PT?\n9 ok";
+
+/**
+ * KYP Ads, Oct 27 2026. James's Calendly needed a reconnect. The lead
+ * accepted 9:00 AM PT twice. The coworker must stay on James's calendar.
+ */
+export async function runPrimaryCalendarIncident(): Promise<void> {
+  const alerts: string[] = [];
+  const failed = await guardOutgoingTimeConfirmation(
+    {
+      businessId: BIZ,
+      reply: ACCEPT,
+      customerText: OFFERED,
+      now: NOW,
+      timezone: "America/Los_Angeles"
+    },
+    {
+      findSlots: async () => ({ ok: false, detail: "calendar_lookup_failed" }),
+      notifyTeam: async (_id, reason) => {
+        alerts.push(reason);
+      }
+    }
+  );
+  expect(failed.reply).toBe(UNVERIFIED_TIME_REPLY);
+  expect(failed.reply).not.toContain("not an open slot");
+  expect(failed.reply).not.toContain(LIZ);
+  expect(alerts).toEqual(["calendar_lookup_failed"]);
+
+  const open = await guardOutgoingTimeConfirmation(
+    {
+      businessId: BIZ,
+      reply: ACCEPT,
+      customerText: "9:00 AM PT works",
+      now: NOW,
+      timezone: "America/Los_Angeles"
+    },
+    {
+      findSlots: async () => ({
+        ok: true,
+        data: { provider: "calendly", slots: [{ startIso: NINE_AM_PT }], schedulingUrl: JAMES }
+      })
+    }
+  );
+  expect(open.rewritten).toBe(false);
+  expect(open.reply).not.toContain(LIZ);
+
+  const busy = await guardOutgoingTimeConfirmation(
+    {
+      businessId: BIZ,
+      reply: ACCEPT,
+      customerText: "9:00 AM PT works",
+      now: NOW,
+      timezone: "America/Los_Angeles"
+    },
+    {
+      findSlots: async () => ({
+        ok: true,
+        data: { provider: "calendly", slots: [{ startIso: WED }], schedulingUrl: JAMES }
+      })
+    }
+  );
+  expect(busy.reply).toContain(JAMES);
+  expect(busy.reply).not.toContain(LIZ);
+  expect(busy.reply).toContain("not an open slot");
+
+  const owner = await guardOutgoingTimeConfirmation(
+    {
+      businessId: BIZ,
+      reply: ACCEPT,
+      customerText: OFFERED,
+      now: NOW,
+      timezone: "America/Los_Angeles"
+    },
+    {
+      findSlots: async () => ({
+        ok: true,
+        data: { slots: [{ startIso: WED }], schedulingUrl: LIZ }
+      })
+    }
+  );
+  expect(owner.reply).toBe(OWNER_TIME_HANDOFF_REPLY);
+  expect(owner.reply).not.toContain(LIZ);
+
+  expect(
+    autoResponderVerdict(
+      [{ text: "9 ok", atMs: 0, id: "a" }],
+      { text: "9 ok!", atMs: 2_000, id: "b" }
+    )
+  ).toEqual({ suppress: true, reason: "duplicate_delivery" });
 }

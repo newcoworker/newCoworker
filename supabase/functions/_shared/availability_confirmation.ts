@@ -17,6 +17,10 @@
 export const UNVERIFIED_TIME_REPLY =
   "I can't confirm that time until I can see an open slot on the calendar. I'll have someone from the team check and follow up.";
 
+/** Owner already named this time. Do not deny it or offer a different book. */
+export const OWNER_TIME_HANDOFF_REPLY =
+  "I'll have someone from the team confirm that time and follow up.";
+
 export const AVAILABILITY_SUPPRESSED_CUE =
   "[Coordinator, speak aloud] You just confirmed a time that was not verified on the calendar. Do not say that time works. Say someone from the team will confirm, or offer only a slot calendar_find_slots already returned on this call.";
 
@@ -369,6 +373,38 @@ function cuesFromEarlier(lines: string[], index: number): InstantCues {
  * time ambiguous. The carried zone is applied to the clock itself, so a long
  * follow-up does not fall back to the business timezone.
  */
+const OFFER_LINE_RE = /^(?:owner|staff)\s*:\s*(.*)$/i;
+const UNAVAILABLE_RE =
+  /\b(?:not available|not an open|not open|not bookable|won'?t work|will not work|does(?:n't| not) work|is(?:n't| not) (?:open|free|available))\b/i;
+
+function offerBody(line: string): string | null {
+  const match = line.trim().match(OFFER_LINE_RE);
+  return match ? match[1].trim() : null;
+}
+
+/**
+ * True when an Owner or Staff line already proposed this instant. The
+ * coworker must not tell the lead that time is unavailable.
+ */
+export function ownerOfferedInstants(
+  customerText: string,
+  instants: number[],
+  businessTimezone: string | null,
+  now: Date
+): boolean {
+  if (instants.length === 0) return false;
+  for (const raw of customerText.split("\n")) {
+    const body = offerBody(raw);
+    if (!body) continue;
+    const offered = parseRequestedInstants(body, businessTimezone, now);
+    if (offered.ambiguous || offered.instants.length === 0) continue;
+    for (const instant of offered.instants) {
+      if (instants.some((wanted) => Math.abs(wanted - instant) <= AVAILABILITY_MATCH_MS)) return true;
+    }
+  }
+  return false;
+}
+
 export function parseCustomerTurn(
   customerText: string,
   businessTimezone: string | null,
@@ -380,12 +416,14 @@ export function parseCustomerTurn(
     .filter((line) => line.length > 0);
   if (lines.length <= 1) return parseRequestedInstants(customerText.trim(), businessTimezone, now);
   for (let i = lines.length - 1; i >= 0; i--) {
+    if (offerBody(lines[i]) !== null) continue;
     const parsed = parseRequestedInstants(lines[i], businessTimezone, now);
     if (parsed.ambiguous || parsed.instants.length > 0) {
       return parseRequestedInstants(lines[i], businessTimezone, now, cuesFromEarlier(lines, i));
     }
   }
-  return parseRequestedInstants(lines[lines.length - 1], businessTimezone, now);
+  const lastCustomer = [...lines].reverse().find((line) => offerBody(line) === null) ?? lines[lines.length - 1];
+  return parseRequestedInstants(lastCustomer, businessTimezone, now);
 }
 
 function confirmedInstants(
@@ -483,6 +521,9 @@ export function applyAvailabilityEvidence(args: {
   if (evidence.status === "open" && open) {
     return { reply: args.reply, rewritten: false, reason: "verified_open" };
   }
+  if (ownerOfferedInstants(args.customerText, parsed.instants, args.businessTimezone, args.now)) {
+    return { reply: OWNER_TIME_HANDOFF_REPLY, rewritten: true, reason: "owner_offered" };
+  }
   // A parsed instant always carries the zone that produced it.
   const zone = parsed.zone as string;
   const pageUrl = evidence.status === "closed" ? evidence.pageUrl : undefined;
@@ -511,6 +552,29 @@ export function slotsFromUnknown(data: unknown): SlotInstant[] {
     if (typeof startIso === "string" && startIso.length > 0) out.push({ startIso });
   }
   return out;
+}
+
+/**
+ * Lead text the availability check reads. Owner-written texts are prefixed
+ * so a time the owner already offered is not treated as the lead's request
+ * and is not contradicted.
+ */
+export function availabilityCustomerText(args: {
+  userText: string;
+  texterTranscript?: string | null;
+  ownerBodies?: readonly string[];
+}): string {
+  const owners = (args.ownerBodies ?? [])
+    .map((body) => body.trim().replace(/\s+/g, " "))
+    .filter((body) => body.length > 0)
+    .slice(-8)
+    .map((body) => `Owner: ${body.length <= 300 ? body : `${body.slice(0, 297)}...`}`);
+  const texter = (args.texterTranscript ?? "")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  const current = args.userText.trim();
+  return [...owners, ...texter, ...(current ? [current] : [])].join("\n");
 }
 
 function pushUnique(slots: string[], startIso: string): void {
@@ -554,6 +618,21 @@ export function recordVerifiedSlots(
 }
 
 /** True when spoken audio is confirming a time this call has not verified. */
+function denialContradictsOwner(
+  assistantText: string,
+  callerText: string,
+  businessTimezone: string | null,
+  now: Date
+): boolean {
+  if (!UNAVAILABLE_RE.test(assistantText)) return false;
+  const fromReply = parseRequestedInstants(assistantText, businessTimezone, now);
+  const instants =
+    fromReply.instants.length > 0
+      ? fromReply.instants
+      : parseCustomerTurn(callerText, businessTimezone, now).instants;
+  return ownerOfferedInstants(callerText, instants, businessTimezone, now);
+}
+
 export function confirmationViolates(
   assistantText: string,
   callerText: string,
@@ -561,6 +640,7 @@ export function confirmationViolates(
   businessTimezone: string | null,
   now: Date
 ): boolean {
+  if (denialContradictsOwner(assistantText, callerText, businessTimezone, now)) return true;
   if (!replyNeedsAvailabilityCheck(assistantText, callerText)) return false;
   const parsed = confirmedInstants(assistantText, callerText, businessTimezone, now);
   if (parsed.ambiguous || parsed.instants.length === 0) return true;

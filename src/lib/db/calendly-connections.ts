@@ -172,8 +172,14 @@ export async function getActiveCalendlyConnection(
 }
 
 /**
- * Lightweight "is a direct Calendly connected?" probe for the
- * calendar-provider resolver: id-only select, no token decryption.
+ * The primary Calendly account for availability and booking links: the
+ * oldest active row, including one that needs a reconnect.
+ *
+ * A needs_reauth primary must still win. Skipping it used to hand the
+ * next healthy account (a teammate's Calendly) to find-slots and to the
+ * booking link. KYP Ads, Oct 27 2026. A disabled row (`is_active` false)
+ * is not the book and stays out. Booking detection still uses
+ * {@link listActiveCalendlyConnections}, which keeps every healthy account.
  */
 export async function getActiveCalendlyConnectionId(
   businessId: string,
@@ -185,7 +191,6 @@ export async function getActiveCalendlyConnectionId(
     .select("id")
     .eq("business_id", businessId)
     .eq("is_active", true)
-    .eq("needs_reauth", false)
     .order("created_at", { ascending: true })
     .limit(1)
     .maybeSingle();

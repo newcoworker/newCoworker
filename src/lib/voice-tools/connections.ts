@@ -59,6 +59,12 @@ export type ResolvedVoiceConnection = {
   provider: "google" | "microsoft" | "calendly" | "vagaro" | "acuity" | "cal" | "setmore" | "caldav";
   providerConfigKey: string;
   connectionId: string;
+  /**
+   * The chosen calendar account is still the book, but its token cannot be
+   * read. Callers must fail the check. They must not switch to another
+   * account of the same provider.
+   */
+  needsReauth?: boolean;
 };
 
 export function providerFromKey(key: string): "google" | "microsoft" {
@@ -150,6 +156,38 @@ function canServe(row: WorkspaceRow, need: "mail" | "any"): boolean {
   return wanted.some((scope) => granted.includes(scope));
 }
 
+/**
+ * The oldest active account of the first key that has one.
+ *
+ * Email resolution still skips a needs_reauth mailbox so a dead Google
+ * grant does not shadow a working Outlook mailbox. Calendar resolution
+ * must not: the oldest account is the person being booked, and a reconnect
+ * pause is not permission to read a teammate's calendar. A disabled row is
+ * not that person and is skipped. A dead Nango row cannot be read by anyone
+ * and is skipped too.
+ */
+function calendarPrimary(
+  rows: readonly WorkspaceRow[],
+  preferredKeys: readonly string[]
+): ResolvedVoiceConnection | null {
+  for (const key of preferredKeys) {
+    const match = rows.find(
+      (row) =>
+        row.provider_config_key === key &&
+        row.is_active !== false &&
+        !isDeadNangoWorkspaceTransport(row.transport)
+    );
+    if (!match) continue;
+    return {
+      provider: providerFromKey(match.provider_config_key),
+      providerConfigKey: match.provider_config_key,
+      connectionId: match.connection_id,
+      ...(match.needs_reauth === true ? { needsReauth: true } : {})
+    };
+  }
+  return null;
+}
+
 function firstMatch(
   rows: readonly WorkspaceRow[],
   preferredKeys: readonly string[],
@@ -215,7 +253,7 @@ export async function resolveCalendarConnection(
   }
 
   const rows = await listWorkspaceOAuthConnections(businessId);
-  const native = firstMatch(rows, NATIVE_CALENDAR_KEYS);
+  const native = calendarPrimary(rows, NATIVE_CALENDAR_KEYS);
   if (native) return native;
 
   // Direct CalDAV (iCloud app-specific password etc.) sits after the
@@ -243,7 +281,7 @@ export async function resolveCalendarConnection(
     };
   }
 
-  return firstMatch(rows, FALLBACK_CALENDAR_KEYS);
+  return calendarPrimary(rows, FALLBACK_CALENDAR_KEYS);
 }
 
 /**

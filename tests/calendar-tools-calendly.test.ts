@@ -907,7 +907,7 @@ describe("multi-account row selection (conn.connectionId)", () => {
         startIso: "2026-06-12T17:00:00.000Z",
         endIso: "2026-06-12T17:30:00.000Z"
       })
-    ).toEqual({ ok: false, detail: "calendar_not_connected" });
+    ).toEqual({ ok: false, detail: "calendar_lookup_failed" });
     expect(vi.mocked(calendlyDirectRequest)).not.toHaveBeenCalled();
     expect(getActiveCalendlyConnection).not.toHaveBeenCalled();
   });
@@ -924,9 +924,44 @@ describe("multi-account row selection (conn.connectionId)", () => {
         startIso: "2026-06-12T17:00:00.000Z",
         endIso: "2026-06-12T17:30:00.000Z"
       })
-    ).toEqual({ ok: false, detail: "calendar_not_connected" });
+    ).toEqual({ ok: false, detail: "calendar_lookup_failed" });
     expect(vi.mocked(calendlyDirectRequest)).not.toHaveBeenCalled();
     expect(getActiveCalendlyConnection).not.toHaveBeenCalled();
+  });
+
+  it("a needs_reauth primary is a failed read, not another account's slots", async () => {
+    const { getCalendlyConnectionById } = await import("@/lib/db/calendly-connections");
+    vi.mocked(getCalendlyConnectionById).mockResolvedValue({
+      ...(DIRECT_ROW as Record<string, unknown>),
+      is_active: true,
+      needs_reauth: true,
+      account_email: "james@kypads.com"
+    } as never);
+    expect(
+      await findCalendlySlots(BIZ, CONN, {
+        windowStart: new Date(NOW),
+        windowEnd: new Date(NOW + 60 * 60_000),
+        durationMinutes: 30,
+        timezone: "UTC"
+      })
+    ).toEqual({ ok: false, detail: "calendar_lookup_failed" });
+    expect(vi.mocked(calendlyDirectRequest)).not.toHaveBeenCalled();
+    expect(getActiveCalendlyConnection).not.toHaveBeenCalled();
+  });
+
+  it("treats a row lookup error as no readable calendar", async () => {
+    const { getCalendlyConnectionById } = await import("@/lib/db/calendly-connections");
+    vi.mocked(getCalendlyConnectionById).mockRejectedValue(new Error("db down"));
+    vi.mocked(getActiveCalendlyConnection).mockResolvedValue(null);
+    expect(
+      await findCalendlySlots(BIZ, CONN, {
+        windowStart: new Date(NOW),
+        windowEnd: new Date(NOW + 60 * 60_000),
+        durationMinutes: 30,
+        timezone: "UTC"
+      })
+    ).toEqual({ ok: false, detail: "calendar_not_connected" });
+    vi.mocked(getCalendlyConnectionById).mockResolvedValue(null);
   });
 
   it("a conn with NO id at all goes straight to the primary (no byId probe)", async () => {

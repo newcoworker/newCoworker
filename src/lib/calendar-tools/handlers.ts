@@ -804,6 +804,7 @@ export async function findCalendarSlots(
 
   try {
     const conn = await resolveCalendarConnection(businessId);
+    if (conn?.needsReauth) return { ok: false, detail: "calendar_lookup_failed" };
 
     if (conn?.provider === "vagaro") {
       const timezone = await resolveToolTimezone(businessId, args.timezone);
@@ -924,7 +925,7 @@ export async function findCalendarSlots(
     const workspaceBusy = await getWorkspaceBusyBlocks(businessId, conn, windowStart, windowEnd, {
       availabilityViewInterval: args.durationMinutes
     });
-    if (workspaceBusy === null) return { ok: false, detail: "calendar_not_connected" };
+    if (workspaceBusy === null) return { ok: false, detail: "calendar_lookup_failed" };
     // An under-report is refused here. This tool has no second availability
     // source to fall back on, so offering from a partial busy list means
     // offering a time that is only free because its event went unread.
@@ -1397,6 +1398,7 @@ async function bookOnProvider(
   let orphanZoomMeetingId: string | null = null;
   try {
     const conn = await resolveCalendarConnection(businessId);
+    if (conn?.needsReauth) return { ok: false, detail: "calendar_lookup_failed" };
 
     if (conn?.provider === "vagaro") {
       // Real booking on the merchant's Vagaro book (direct API, no Nango).

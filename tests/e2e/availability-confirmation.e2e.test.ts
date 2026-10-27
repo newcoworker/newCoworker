@@ -1,7 +1,8 @@
 import { describe, it } from "vitest";
 import {
   AVAILABILITY_PROVIDERS,
-  runAvailabilityProvider
+  runAvailabilityProvider,
+  runPrimaryCalendarIncident
 } from "../availability-confirmation-scenarios";
 
 /**
@@ -19,4 +20,10 @@ describe("availability confirmation, every booking provider", () => {
       await runAvailabilityProvider(provider);
     });
   }
+});
+
+describe("primary calendar, no fallback", () => {
+  it("hands off a dead primary, keeps a healthy primary, and answers a double text once", async () => {
+    await runPrimaryCalendarIncident();
+  });
 });

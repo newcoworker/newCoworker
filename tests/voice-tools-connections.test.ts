@@ -332,6 +332,46 @@ describe("resolveVoiceConnection", () => {
     });
   });
 
+  it("stays on the oldest calendar when that account needs a reconnect", async () => {
+    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
+      fakeRow("google-calendar", "cx-james", { needs_reauth: true }),
+      fakeRow("google-calendar", "cx-liz")
+    ]);
+    expect(await resolveCalendarConnection(businessId)).toEqual({
+      provider: "google",
+      providerConfigKey: "google-calendar",
+      connectionId: "cx-james",
+      needsReauth: true
+    });
+  });
+
+  it("skips a dead Nango calendar row instead of treating it as the book", async () => {
+    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
+      fakeRow("google-calendar", "cx-dead", { transport: "nango" }),
+      fakeRow("google-calendar", "cx-live")
+    ]);
+    expect(await resolveCalendarConnection(businessId)).toMatchObject({ connectionId: "cx-live" });
+
+    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
+      fakeRow("google-calendar", "cx-off", { is_active: false }),
+      fakeRow("outlook-calendar", "cx-ms")
+    ]);
+    expect(await resolveCalendarConnection(businessId)).toMatchObject({
+      providerConfigKey: "outlook-calendar",
+      connectionId: "cx-ms"
+    });
+  });
+
+  it("ignores a disabled secondary calendar account", async () => {
+    vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
+      fakeRow("google-calendar", "cx-james"),
+      fakeRow("google-calendar", "cx-liz", { is_active: false })
+    ]);
+    const res = await resolveCalendarConnection(businessId);
+    expect(res).toMatchObject({ connectionId: "cx-james" });
+    expect(res?.needsReauth).toBeUndefined();
+  });
+
   it("direct Calendly loses to native calendars but beats the broad fallbacks", async () => {
     vi.mocked(getActiveCalendlyConnectionId).mockResolvedValue("calendly-row-1");
     vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([fakeRow("google-calendar")]);

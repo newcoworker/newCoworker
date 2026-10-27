@@ -17,6 +17,7 @@ import {
   formatContactTimeline,
   loadContactTimeline,
   loadOwnerManualContext,
+  loadOwnerOfferLines,
   type ContactTimelineEvent
 } from "../supabase/functions/_shared/contact_context";
 
@@ -477,7 +478,42 @@ describe("loadOwnerManualContext", () => {
       }
     };
     expect(await loadOwnerManualContext(db, BIZ, LEAD)).toBeNull();
+    expect(await loadOwnerOfferLines(db, BIZ, LEAD)).toEqual([]);
     expect(err).toHaveBeenCalled();
     err.mockRestore();
+  });
+
+  it("returns owner bodies for the availability check, oldest last eight", async () => {
+    const { db } = makeDb([
+      PLAIN_CONTACT,
+      {
+        data: [
+          {
+            created_at: "2026-10-26T18:00:00Z",
+            body: "How about 9:00 AM PT?",
+            source: "owner_manual",
+            to_e164: LEAD
+          },
+          {
+            created_at: "2026-10-26T12:00:00Z",
+            body: "Earlier note.",
+            source: "api",
+            to_e164: LEAD
+          },
+          {
+            created_at: "2026-10-26T17:00:00Z",
+            body: "Coworker line.",
+            source: "coworker",
+            to_e164: LEAD
+          }
+        ]
+      }
+    ]);
+    expect(await loadOwnerOfferLines(db, BIZ, LEAD)).toEqual([
+      "Earlier note.",
+      "How about 9:00 AM PT?"
+    ]);
+    const { db: empty } = makeDb([]);
+    expect(await loadOwnerOfferLines(empty, BIZ, "")).toEqual([]);
   });
 });
