@@ -51,7 +51,7 @@ export const CHAT_WORKER_CODE_MARKER = "MEMORY_CAPTURE";
 export const CHAT_WORKER_HEARTBEAT_ARCHIVE_PATH = "vps/scripts/heartbeat.sh";
 
 /** Where cron already runs the heartbeat. Same path deploy-client.sh installs. */
-export const CHAT_WORKER_HEARTBEAT_INSTALL_PATH = "/opt/newcoworker/scripts/heartbeat.sh"; // pragma: allowlist secret
+const CHAT_WORKER_HEARTBEAT_INSTALL_PATH = "/opt/newcoworker/scripts/heartbeat.sh"; // pragma: allowlist secret
 
 /**
  * Shell after the worker tree is rsynced into `$DEST` and before compose.
