@@ -3,6 +3,7 @@ import {
   autoResponderVerdict,
   countIdenticalRecent,
   DUPLICATE_DELIVERY_WINDOW_MS,
+  firstAnsweredInbound,
   inboundAlreadyAnswered,
   isDuplicateDelivery,
   isNearDuplicateDelivery,
@@ -180,6 +181,14 @@ describe("near-duplicate inbound", () => {
     expect(isNearDuplicateDelivery(msg("9 ok", 0, "a"), msg("9ok!", 2_000, "b"))).toBe(true);
     expect(isNearDuplicateDelivery(msg("9 ok", 0, "a"), msg("9 ok!", 5_000, "b"))).toBe(true);
     expect(isNearDuplicateDelivery(msg("9 ok", 0, "a"), msg("9 ok!", 5_001, "b"))).toBe(false);
+  });
+
+  it("reuses the earlier matching text, not a different message that arrived later", () => {
+    const accepted = msg("9 ok", 0, "1");
+    const other = msg("my email is a@b.co", 2_000, "2");
+    const again = msg("9 ok!", 4_000, "3");
+    expect(firstAnsweredInbound([accepted, other], again)?.id).toBe("1");
+    expect(firstAnsweredInbound([other], again)).toBeNull();
   });
 
   it("does not collapse a different message or a punctuation-only text", () => {

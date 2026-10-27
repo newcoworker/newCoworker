@@ -32,7 +32,7 @@ import {
   type WebchatMessageRow
 } from "@/lib/webchat/db";
 import { logger } from "@/lib/logger";
-import { inboundAlreadyAnswered } from "../../../../../supabase/functions/_shared/sms_auto_responder";
+import { firstAnsweredInbound } from "../../../../../supabase/functions/_shared/sms_auto_responder";
 import {
   resolveWidgetContext,
   sessionSatisfiesContactGate,
@@ -236,19 +236,17 @@ export async function POST(request: Request) {
     }
 
     const priorUsers = history.filter((row) => row.role === "user");
-    const lastUser = priorUsers.length > 0 ? priorUsers[priorUsers.length - 1] : null;
-    if (
-      lastUser &&
-      inboundAlreadyAnswered(
-        priorUsers.map((row) => ({
-          text: row.content,
-          atMs: Date.parse(row.created_at),
-          id: String(row.id)
-        })),
-        { text: body.message, atMs: Date.now(), id: `incoming-${userMsg.id}` }
-      )
-    ) {
-      const priorJob = await getWebchatJobForUserMessage(lastUser.id);
+    const matched = firstAnsweredInbound(
+      priorUsers.map((row) => ({
+        text: row.content,
+        atMs: Date.parse(row.created_at),
+        id: String(row.id)
+      })),
+      { text: body.message, atMs: Date.now(), id: `incoming-${userMsg.id}` }
+    );
+    const matchedId = matched ? Number(matched.id) : Number.NaN;
+    if (Number.isInteger(matchedId)) {
+      const priorJob = await getWebchatJobForUserMessage(matchedId);
       if (priorJob) {
         const replayHistory = await listWebchatMessages(session.id);
         await recordVisitorPage(session, body.page);

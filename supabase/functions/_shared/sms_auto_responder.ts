@@ -166,14 +166,28 @@ export function isNearDuplicateDelivery(prior: TimedInboundText, incoming: Timed
   return key === nearDuplicateKey(prior.text);
 }
 
+/**
+ * The earlier text this inbound repeats, or null. The earliest match wins,
+ * so a different message that arrived later in the window is not the one
+ * whose reply we reuse.
+ */
+export function firstAnsweredInbound(
+  priors: readonly TimedInboundText[],
+  incoming: TimedInboundText
+): TimedInboundText | null {
+  return (
+    priors.find(
+      (prior) => isDuplicateDelivery(prior, incoming) || isNearDuplicateDelivery(prior, incoming)
+    ) ?? null
+  );
+}
+
 /** Exact duplicate inside 10s, or a near-duplicate inside a few seconds. */
 export function inboundAlreadyAnswered(
   priors: readonly TimedInboundText[],
   incoming: TimedInboundText
 ): boolean {
-  return priors.some(
-    (prior) => isDuplicateDelivery(prior, incoming) || isNearDuplicateDelivery(prior, incoming)
-  );
+  return firstAnsweredInbound(priors, incoming) !== null;
 }
 
 export type AutoResponderVerdict = {
