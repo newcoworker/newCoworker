@@ -31,13 +31,13 @@ describe("demo call plan", () => {
     expect(demoCallOnboardPath("es")).toBe("/es/onboard");
   });
 
-  function browser(initial: string) {
+  function browser(opts: { coarse: boolean; ua: string; touch: number }) {
     const assigned: string[] = [];
     let listener: (() => void) | null = null;
     let timer: { delayMs: number; fire: () => void } | null = null;
     let removes = 0;
     const document = {
-      visibilityState: initial,
+      visibilityState: "visible",
       addEventListener(_type: "visibilitychange", next: () => void) {
         listener = next;
       },
@@ -48,6 +48,10 @@ describe("demo call plan", () => {
     const page = {
       assigned,
       document,
+      navigator: { userAgent: opts.ua, maxTouchPoints: opts.touch },
+      matchMedia(query: string) {
+        return { matches: query === "(pointer: coarse)" && opts.coarse };
+      },
       setTimeout(callback: () => void, delayMs: number) {
         timer = { delayMs, fire: callback };
       },
@@ -71,8 +75,11 @@ describe("demo call plan", () => {
     return page;
   }
 
-  it("opens Get Started once when the tab stays visible, which is the desktop tel: case", () => {
-    const page = browser("visible");
+  const desktop = { coarse: false, ua: "Mozilla/5.0 (Windows NT 10.0)", touch: 0 };
+  const coarsePhone = { coarse: true, ua: desktop.ua, touch: 0 };
+
+  it("opens Get Started once when a desktop tab stays visible", () => {
+    const page = browser(desktop);
     followDemoCallInBrowser("/onboard", page);
 
     expect(page.assigned).toEqual([]);
@@ -89,13 +96,26 @@ describe("demo call plan", () => {
     expect(page.assigned).toEqual(["/onboard"]);
   });
 
+  it("does not navigate a still-visible phone tab on the desktop timer", () => {
+    const page = browser(coarsePhone);
+    followDemoCallInBrowser("/onboard", page);
+
+    expect(page.fireTimer()).toBe(20000);
+    expect(page.assigned).toEqual(["/onboard"]);
+    expect(page.removes()).toBe(1);
+    page.fireTimer();
+    expect(page.assigned).toEqual(["/onboard"]);
+  });
+
   it("waits until a hidden phone tab is visible again, then opens Get Started once", () => {
-    const page = browser("visible");
+    const page = browser({ coarse: false, ua: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)", touch: 5 });
     followDemoCallInBrowser(demoCallOnboardPath("es"), page);
 
     page.show("hidden");
-    expect(page.fireTimer()).toBe(1000);
+    expect(page.fireTimer()).toBe(20000);
+    expect(page.assigned).toEqual([]);
     page.show("prerender");
+    page.fireTimer();
     expect(page.assigned).toEqual([]);
 
     page.show("visible");
@@ -105,6 +125,28 @@ describe("demo call plan", () => {
     page.show("visible");
     page.fireTimer();
     expect(page.assigned).toEqual(["/es/onboard"]);
+  });
+
+  it("treats an iPadOS desktop user agent with a touch screen as a phone", () => {
+    const page = browser({
+      coarse: false,
+      ua: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+      touch: 5
+    });
+    followDemoCallInBrowser("/onboard", page);
+    expect(page.fireTimer()).toBe(20000);
+    expect(page.assigned).toEqual(["/onboard"]);
+  });
+
+  it("keeps a Macintosh desktop without a touch screen on the short delay", () => {
+    const page = browser({
+      coarse: false,
+      ua: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+      touch: 0
+    });
+    followDemoCallInBrowser("/onboard", page);
+    expect(page.fireTimer()).toBe(1000);
+    expect(page.assigned).toEqual(["/onboard"]);
   });
 });
 
