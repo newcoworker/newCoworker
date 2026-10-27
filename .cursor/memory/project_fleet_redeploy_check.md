@@ -5,7 +5,7 @@ metadata:
   node_type: memory
   type: project
   originSessionId: 362dcc28-eb3a-4e93-bea8-1bd62ac9eec4
-  modified: 2026-10-16T20:30:00.000Z
+  modified: 2026-10-27T21:55:00.000Z
 ---
 
 A merged `vps/` change is not live until the fleet redeploys, and the tracker
@@ -22,12 +22,15 @@ over SSH, and removes `.git` so a later checkout cannot put the previous tree
 back. `deploy-client.sh` also skips its own refresh. Read the commit the
 script prints (`source <ref> @ <sha>`).
 
-Chat-worker rollout (`debug/_shared.ts` `UPDATE_WORKER_REMOTE`) still fetches
-on the box. That fetch fails, and because it is not the last command in an
-`&&` list, `set -e` does not stop the script. It then rsyncs whatever
-`vps/chat-worker` is already there.
-After a full client redeploy, that directory is the archive, so a chat-worker
-roll ships the last full-deploy tree rather than a newer GitHub main.
+Chat-worker rollout (`debug/update-all-vps.ts`, `debug/deploy-worker.ts`,
+and the admin "Update chat worker" job) packs `vps/chat-worker` and
+`vps/scripts/heartbeat.sh` from the runner (CLI, `git archive` of `--ref`,
+default `origin/main`) or from the deployed bundle (admin, ustar). The box
+does not fetch. A missing ref fails before SSH. Read the commit the script
+prints (`source <ref> @ <sha>`). The old on-box `git fetch && git reset`
+failed with exit 128 after full client deploys removed `.git`, and because
+that fetch was not the last command in an `&&` list, `set -e` did not stop
+the script. It then rsynced whatever tree was already there.
 
 Voice-bridge is separate. That redeploy packs `vps/voice-bridge` from the
 runner's checkout and the box repo does not move. Read the commit the script
@@ -133,8 +136,11 @@ Uncommitted edits in the working tree are warned about and not shipped.
 command under `set -e`, so the same auth error fails closed, but the box is
 still the git client. Do not use it for a fleet roll.
 
-`debug/_shared.ts` `UPDATE_WORKER_REMOTE` still uses the `fetch && reset`
-pattern. That is a different container. Same `set -e` hole if that fetch fails.
+Chat-worker no longer fetches on the box (2026-10-27). Same archive pattern
+as voice-bridge: CLI `git archive`, admin ustar, `bash -s` stdin, then the
+existing rsync, heartbeat install, capture-env reconcile, and compose rebuild.
+`MEMORY_CAPTURE` in `worker.mjs` is the code marker. A missing ref fails
+before any box is touched.
 
 `debug/redeploy-aiflow-render.ts` no longer fetches on the box (2026-10-21).
 Full client deploys remove `.git`, so the old fetch died with

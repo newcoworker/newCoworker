@@ -151,7 +151,7 @@ const nextConfig: NextConfig = {
   // deployed function. Force it in.
   //
   // The admin redeploy routes tar a `vps/*` tree at request time
-  // (`packServiceSource` in src/lib/vps/vps-service-redeploy.ts). Nothing
+  // (`packVpsServiceSource` in src/lib/vps/vps-service-redeploy.ts). Nothing
   // imports those files, so the tracer omits them and the route fails with
   // "not found in this deployment bundle". Next reads this map from
   // next.config only. Keys are normalized App Router paths: a `*` does not
@@ -163,7 +163,8 @@ const nextConfig: NextConfig = {
       "./vps/voice-bridge/**/*"
     ],
     "/api/admin/vps/[businessId]/redeploy-chat-worker": [
-      "./vps/chat-worker/**/*"
+      "./vps/chat-worker/**/*",
+      "./vps/scripts/heartbeat.sh"
     ],
     "/api/admin/vps/[businessId]/redeploy-aiflow-render": [
       "./vps/aiflow-render/**/*"

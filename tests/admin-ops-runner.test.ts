@@ -8,7 +8,6 @@ import {
 } from "@/lib/admin/ops-runner";
 import type { OpsJobRow, OpsTarget } from "@/lib/admin/ops-jobs";
 
-const UPDATE_WORKER_TIMEOUT_MS = 12 * 60 * 1000;
 const BOX_VERIFY_TIMEOUT_MS = 60_000;
 
 type SshKey = {
@@ -64,7 +63,8 @@ function deps(partial: Partial<OpsRunnerDeps> = {}): OpsRunnerDeps {
     sshExec: vi.fn(async () => ({ exitCode: 0, stdout: "out", stderr: "" })),
     sshExecPinned: vi.fn(async () => ({ exitCode: 0, stdout: "pinned", stderr: "" })),
     sharedNote: vi.fn(() => null),
-    updateWorkerCommand: "update-cmd",
+    previewChatWorkerUpdate: vi.fn(async () => "source deployed abc1234"),
+    updateChatWorker: vi.fn(async () => ({ ok: true, detail: "ok abc1234", output: "installed" })),
     boxVerifyCommand: "verify-cmd",
     postureReport: vi.fn(async () => "report\n"),
     migratePreview: vi.fn(async () => "preview"),
@@ -231,34 +231,52 @@ describe("executeClaimedStep", () => {
     const d = deps({ sharedNote: () => "NOTE: co-tenant SECRET" });
     const done = await runStep(job({ kind: "update_chat_worker", dry_run: true }), d);
     expect(done.job.log).toContain("[redacted]");
+    expect(done.job.log).toContain("source deployed abc1234");
     expect(done.job.log).toContain("skipping SSH");
+    expect(d.previewChatWorkerUpdate).toHaveBeenCalled();
+    expect(d.updateChatWorker).not.toHaveBeenCalled();
     expect(d.sshExec).not.toHaveBeenCalled();
     expect(done.job.status).toBe("succeeded");
   });
 
-  it("runs the update command over SSH and keeps only the output tail", async () => {
-    const long = "x".repeat(9000);
+  it("keeps a preview that already ends in a newline", async () => {
+    const d = deps({ previewChatWorkerUpdate: vi.fn(async () => "source deployed abc1234\n") });
+    const done = await runStep(job({ kind: "update_chat_worker", dry_run: true }), d);
+    expect(done.job.log).toContain("source deployed abc1234\n");
+    expect(done.job.log).not.toContain("abc1234\n\n");
+    expect(d.sshExec).not.toHaveBeenCalled();
+  });
+
+  it("fails an update dry-run when the deployed source cannot be packed", async () => {
     const d = deps({
-      sshExec: vi.fn(async () => ({ exitCode: 0, stdout: long, stderr: "err" })),
-      loadKey: vi.fn(async () => key(""))
-    });
-    const done = await runStep(job({ kind: "update_chat_worker" }), d);
-    expect(d.sshExec).toHaveBeenCalledWith(
-      expect.objectContaining({
-        host: "203.0.113.10",
-        username: "root",
-        command: "update-cmd",
-        timeoutMs: UPDATE_WORKER_TIMEOUT_MS
+      previewChatWorkerUpdate: vi.fn(async () => {
+        throw new Error("missing its code marker");
       })
-    );
+    });
+    const done = await runStep(job({ kind: "update_chat_worker", dry_run: true }), d);
+    expect(done.job.results[0]).toMatchObject({ ok: false, detail: "missing its code marker" });
+    expect(d.updateChatWorker).not.toHaveBeenCalled();
+    expect(d.sshExec).not.toHaveBeenCalled();
+    expect(done.job.status).toBe("failed");
+  });
+
+  it("runs the chat-worker update through the service redeploy and keeps only the output tail", async () => {
+    const long = "x".repeat(9000);
+    const updateChatWorker = vi.fn(async () => ({ ok: true, detail: "ok abc1234", output: long }));
+    const d = deps({ updateChatWorker });
+    const done = await runStep(job({ kind: "update_chat_worker" }), d);
+    expect(updateChatWorker).toHaveBeenCalledWith(target);
+    expect(d.previewChatWorkerUpdate).not.toHaveBeenCalled();
+    expect(d.sshExec).not.toHaveBeenCalled();
     expect(done.job.log.length).toBeLessThan(9000);
+    expect(done.job.log).toContain("x".repeat(100));
     expect(done.job.results[0]?.ok).toBe(true);
     expect(d.markInflight).not.toHaveBeenCalled();
   });
 
   it("records a missing key, a missing address, and a quiet success", async () => {
     const noKey = await runStep(
-      job({ kind: "update_chat_worker" }),
+      job({ kind: "vps_exec", params: { command: "id" } }),
       deps({ loadKey: vi.fn(async () => null) })
     );
     expect(noKey.job.results[0]?.detail).toBe("no active ssh key");
@@ -271,10 +289,11 @@ describe("executeClaimedStep", () => {
 
     const quiet = await runStep(
       job({ kind: "update_chat_worker" }),
-      deps({ sshExec: vi.fn(async () => ({ exitCode: 0, stdout: "", stderr: "" })) })
+      deps({ updateChatWorker: vi.fn(async () => ({ ok: true, detail: "ok", output: "" })) })
     );
     expect(quiet.job.log).toContain("[Acme] ok");
     expect(quiet.job.log).not.toContain("\n\n[Acme]");
+    expect(quiet.job.log).not.toContain("git fetch");
   });
 
   it("pins box verify and reports a signal exit", async () => {
@@ -328,12 +347,17 @@ describe("executeClaimedStep", () => {
     );
     expect(pinned.job.results[0]?.ok).toBe(true);
 
+    const quietDeps = deps({
+      loadKey: vi.fn(async () => key("")),
+      sshExec: vi.fn(async () => ({ exitCode: 0, stdout: "", stderr: "" }))
+    });
     const quiet = await runStep(
       job({ kind: "vps_exec", params: { command: "true", timeoutSec: 10 } }),
-      deps({ sshExec: vi.fn(async () => ({ exitCode: 0, stdout: "", stderr: "" })) })
+      quietDeps
     );
     expect(quiet.job.log).toContain("$ true");
     expect(quiet.job.results[0]?.detail).toBe("ok");
+    expect(quietDeps.sshExec).toHaveBeenCalledWith(expect.objectContaining({ username: "root" }));
   });
 
   it("defaults a vps-exec that has no command params", async () => {
