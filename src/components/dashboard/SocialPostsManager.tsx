@@ -6,16 +6,32 @@
  * Compose a post (caption + an image, uploaded from the device, or a
  * public image URL for the link-minded), publish it now, schedule it, or
  * leave it as a draft; the per-minute sweep publishes through the
- * Instagram Graph API. Renders a connect prompt when the business has no
- * linked Instagram professional account; publishing rides the same Meta
- * connection as Lead Ads and DMs.
+ * Instagram Graph API. A scheduled row can move to a new publish time in
+ * the business timezone: the same PATCH cancel uses, with publishAt
+ * instead of action cancel. Renders a connect prompt when the business
+ * has no linked Instagram professional account; publishing rides the same
+ * Meta connection as Lead Ads and DMs.
+ *
+ * businessId is the business the Marketing page resolved, including an
+ * admin session in view-as. The PATCH route already accepts that admin,
+ * and this control sends the same cookie session that cancel and delete use.
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import { useLocale, useTranslations } from "next-intl";
 import { Card } from "@/components/ui/Card";
 import { Button } from "@/components/ui/Button";
+import {
+  formatZonedDateTime,
+  instantToZonedDatetimeLocal,
+  zonedDatetimeLocalToIso
+} from "@/lib/social/zoned-input";
+
+/** Sentences the existing PATCH route already returns. Mapped here so the inline error can be translated. */
+const PAST_TIME_MESSAGE = "The publish time is in the past";
+const ALREADY_PUBLISHING_MESSAGE = "This post just started publishing and can't be edited.";
 
 export type SocialPostItem = {
   id: string;
@@ -64,18 +80,28 @@ type Props = {
   igConnected: boolean;
   /** False on Starter: hide the composer; keep the list so Cancel still works. */
   marketingAllowed?: boolean;
+  /** IANA zone for scheduled times. UTC when the business has none saved. */
+  timeZone: string;
 };
 
 export function SocialPostsManager({
   businessId,
   instagramUsername,
   igConnected,
-  marketingAllowed = true
+  marketingAllowed = true,
+  timeZone
 }: Props) {
   const router = useRouter();
+  const t = useTranslations("dashboard.socialPosts");
+  const locale = useLocale();
   const [posts, setPosts] = useState<SocialPostItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [rescheduleFor, setRescheduleFor] = useState<string | null>(null);
+  const [rescheduleValue, setRescheduleValue] = useState("");
+  const [rescheduleError, setRescheduleError] = useState<string | null>(null);
+  const [rescheduleSaving, setRescheduleSaving] = useState(false);
+  const rescheduleInputRef = useRef<HTMLInputElement | null>(null);
 
   // Composer. The image is an uploaded ref (preferred) or a pasted URL;
   // whichever the owner set last wins, and each clears the other.
@@ -121,6 +147,11 @@ export function SocialPostsManager({
       await refresh();
     })();
   }, [refresh]);
+
+  useEffect(() => {
+    if (!rescheduleFor) return;
+    rescheduleInputRef.current?.focus();
+  }, [rescheduleFor]);
 
   async function uploadImage(file: File) {
     setError(null);
@@ -216,6 +247,56 @@ export function SocialPostsManager({
     }
   }
 
+  function openReschedule(post: SocialPostItem) {
+    if (rescheduleFor === post.id) {
+      setRescheduleFor(null);
+      setRescheduleError(null);
+      return;
+    }
+    setRescheduleError(null);
+    setRescheduleFor(post.id);
+    const seed = post.publish_at
+      ? instantToZonedDatetimeLocal(post.publish_at, timeZone)
+      : instantToZonedDatetimeLocal(new Date().toISOString(), timeZone);
+    setRescheduleValue(seed);
+  }
+
+  function rescheduleMessage(message: string | undefined): string {
+    if (message === PAST_TIME_MESSAGE) return t("pastTime");
+    if (message === ALREADY_PUBLISHING_MESSAGE) return t("alreadyPublishing");
+    if (message) return message;
+    return t("saveFailed");
+  }
+
+  async function reschedule(postId: string) {
+    const publishAt = zonedDatetimeLocalToIso(rescheduleValue, timeZone);
+    if (!publishAt) {
+      setRescheduleError(t("pickTime"));
+      return;
+    }
+    setRescheduleError(null);
+    setRescheduleSaving(true);
+    try {
+      const res = await fetch(`/api/dashboard/social-posts/${postId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ businessId, publishAt })
+      });
+      const json = (await res.json()) as { ok: boolean; error?: { message?: string } };
+      if (!json.ok) {
+        setRescheduleError(rescheduleMessage(json.error?.message));
+        return;
+      }
+      setRescheduleFor(null);
+      setRescheduleError(null);
+      await refreshEverywhere();
+    } catch {
+      setRescheduleError(t("saveFailed"));
+    } finally {
+      setRescheduleSaving(false);
+    }
+  }
+
   async function remove(postId: string) {
     if (!window.confirm("Delete this post?")) return;
     try {
@@ -277,10 +358,24 @@ export function SocialPostsManager({
                   </span>
                   {p.publish_at && (
                     <span className="text-[11px] text-parchment/40">
-                      {new Date(p.publish_at).toLocaleString()}
+                      {formatZonedDateTime(p.publish_at, timeZone, locale)}
                     </span>
                   )}
                   <span className="ml-auto flex gap-2">
+                    {p.status === "scheduled" && (
+                      <button
+                        type="button"
+                        aria-expanded={rescheduleFor === p.id}
+                        aria-controls={rescheduleFor === p.id ? `reschedule-${p.id}` : undefined}
+                        aria-label={t("rescheduleAria", {
+                          label: p.caption.trim() || t("untitled")
+                        })}
+                        onClick={() => openReschedule(p)}
+                        className="text-[11px] text-parchment/50 hover:text-parchment"
+                      >
+                        {t("reschedule")}
+                      </button>
+                    )}
                     {(p.status === "draft" || p.status === "scheduled") && (
                       <button
                         type="button"
@@ -301,6 +396,61 @@ export function SocialPostsManager({
                     )}
                   </span>
                 </div>
+                {p.status === "scheduled" && rescheduleFor === p.id ? (
+                  <form
+                    id={`reschedule-${p.id}`}
+                    className="mt-2 flex flex-wrap items-end gap-2"
+                    onSubmit={(event) => {
+                      event.preventDefault();
+                      void reschedule(p.id);
+                    }}
+                  >
+                    <div className="min-w-[16rem] flex-1">
+                      <label className={labelClass} htmlFor={`reschedule-time-${p.id}`}>
+                        {t("publishAt", { timezone: timeZone })}
+                      </label>
+                      <input
+                        id={`reschedule-time-${p.id}`}
+                        ref={rescheduleInputRef}
+                        type="datetime-local"
+                        className={inputClass}
+                        value={rescheduleValue}
+                        disabled={rescheduleSaving}
+                        aria-invalid={rescheduleError ? true : undefined}
+                        aria-describedby={
+                          rescheduleError ? `reschedule-error-${p.id}` : undefined
+                        }
+                        onChange={(event) => setRescheduleValue(event.target.value)}
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={rescheduleSaving}
+                      className="text-[11px] text-signal-teal hover:underline disabled:opacity-50"
+                    >
+                      {t("save")}
+                    </button>
+                    <button
+                      type="button"
+                      className="text-[11px] text-parchment/50 hover:text-parchment"
+                      onClick={() => {
+                        setRescheduleFor(null);
+                        setRescheduleError(null);
+                      }}
+                    >
+                      {t("close")}
+                    </button>
+                    {rescheduleError ? (
+                      <p
+                        id={`reschedule-error-${p.id}`}
+                        className="w-full text-[11px] text-spark-orange"
+                        role="alert"
+                      >
+                        {rescheduleError}
+                      </p>
+                    ) : null}
+                  </form>
+                ) : null}
                 {p.status === "failed" && p.error_detail ? (
                   <p className="mt-1 text-[11px] text-spark-orange/90">{p.error_detail}</p>
                 ) : null}

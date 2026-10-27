@@ -104,6 +104,7 @@ export const SECTION_CLIENT_MESSAGES = {
       "dashboard.leadClaim",
       "dashboard.marketingFacebook",
       "dashboard.marketingInstagram",
+      "dashboard.socialPosts",
       "dashboard.nav",
       "dashboard.notes",
       "dashboard.notificationsPage",

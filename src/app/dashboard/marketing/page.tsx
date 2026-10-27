@@ -112,11 +112,14 @@ export default async function MarketingPage() {
   const activeBusinessId = await resolveActiveBusinessIdForAction(user, "manage_settings");
   const { data: businesses } = await db
     .from("businesses")
-    .select("id, name, tier")
+    .select("id, name, tier, timezone")
     .in("id", activeBusinessId ? [activeBusinessId] : [])
     .order("created_at", { ascending: false });
 
   const business = businesses?.[0] ?? null;
+  const rawTimezone = (business as { timezone?: string | null } | null)?.timezone;
+  const businessTimezone =
+    typeof rawTimezone === "string" && rawTimezone.trim().length > 0 ? rawTimezone.trim() : "UTC";
   // Separate from the business read: a missing column (preview before the
   // migration) must not blank this page. Unreadable means the column
   // default, which is on.
@@ -298,6 +301,7 @@ export default async function MarketingPage() {
             igConnected={igConnected}
             instagramUsername={metaConnection?.instagram_username ?? null}
             marketingAllowed={marketingAllowed}
+            timeZone={businessTimezone}
           />
           <CampaignsManager
             businessId={business.id}

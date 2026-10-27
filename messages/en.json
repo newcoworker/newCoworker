@@ -2844,6 +2844,18 @@
       "hint": "When this is on, this business's scheduled Instagram posts can go live. They still wait for the platform master switch and for the Page permission instagram_content_publish. Off leaves those posts scheduled.",
       "saveFailed": "Could not save that setting. Try again."
     },
+    "socialPosts": {
+      "reschedule": "Reschedule",
+      "rescheduleAria": "Reschedule {label}",
+      "untitled": "this post",
+      "publishAt": "Publish time ({timezone})",
+      "save": "Save time",
+      "close": "Close",
+      "pickTime": "Pick a valid publish time.",
+      "pastTime": "That time is in the past. Pick a future time.",
+      "alreadyPublishing": "This post just started publishing and can't be edited.",
+      "saveFailed": "Could not reschedule. Try again."
+    },
     "integrationsSquare": {
       "title": "Square",
       "intro": "Take a payment or a deposit when someone books online. In-person cards stay on your Square register.",
