@@ -14,6 +14,14 @@ import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import * as path from "node:path";
 import { sshExec } from "@/lib/hostinger/ssh";
+import {
+  CHAT_WORKER_AFTER_REBUILD,
+  CHAT_WORKER_CODE_MARKER,
+  CHAT_WORKER_HEARTBEAT_ARCHIVE_PATH,
+  CHAT_WORKER_MARKER_FILE,
+  CHAT_WORKER_POST_INSTALL,
+  CHAT_WORKER_TREE
+} from "@/lib/vps/update-worker-command";
 import { packUstar, type UstarEntry } from "@/lib/vps/ustar";
 
 export type VpsServiceSpec = {
@@ -33,6 +41,27 @@ export type VpsServiceSpec = {
   codeMarker: { file: string; marker: string };
   /** Extra rsync excludes beyond .env/node_modules/dist. */
   extraExcludes?: string[];
+  /**
+   * Repo-relative files packed beside `sourceDir`. Chat-worker ships
+   * `vps/scripts/heartbeat.sh` this way. Each path must stay under `vps/`
+   * and must not sit inside `sourceDir`.
+   */
+  extraFiles?: readonly string[];
+  /**
+   * Shell inserted after the code marker is on disk and before compose.
+   * The remote script has already set `$DEST` and `$STAGE`. Static text
+   * only: this string is not a place for user input.
+   */
+  postInstall?: string;
+  /** Shell inserted after compose and the short sleep, before the health check. */
+  afterRebuild?: string;
+  /**
+   * `abort` (default) stops before extract when `$DEST/.env` is missing.
+   * `warn` continues so the post-install step can skip an env rewrite
+   * and still rebuild. Chat-worker uses `warn`, which is what the fleet
+   * update has always done on a box deploy-client.sh has not finished.
+   */
+  missingDestEnv?: "abort" | "warn";
 };
 
 const ARCHIVE_EOF = "VPS_SERVICE_ARCHIVE_EOF";
@@ -149,7 +178,51 @@ async function collectServiceEntries(
   return entries;
 }
 
-async function packServiceSource(
+function assertExtraFilePath(repoPath: string): void {
+  if (!/^vps\/[A-Za-z0-9._/-]+$/.test(repoPath) || repoPath.includes("..") || repoPath.endsWith("/")) {
+    throw new Error(`unsafe VPS extra file ${JSON.stringify(repoPath)}`);
+  }
+}
+
+/**
+ * Absolute path of one extra file. The `vps` segment is a literal so the
+ * file tracer can see the directory, same as `tracedServiceDir`.
+ */
+function tracedExtraFile(repoPath: string): string {
+  assertExtraFilePath(repoPath);
+  return path.join(process.cwd(), "vps", repoPath.slice("vps/".length));
+}
+
+async function packExtraFile(spec: VpsServiceSpec, repoPath: string): Promise<UstarEntry> {
+  const abs = tracedExtraFile(repoPath);
+  if (repoPath === spec.sourceDir || repoPath.startsWith(`${spec.sourceDir}/`)) {
+    throw new Error(`${repoPath} is inside ${spec.sourceDir}. Refusing to pack it twice.`);
+  }
+  let lst;
+  try {
+    lst = await fs.lstat(abs);
+  } catch {
+    throw new Error(
+      `${repoPath} not found in this deployment bundle. ` +
+        `Check next.config.ts outputFileTracingIncludes for this route.`
+    );
+  }
+  if (!lst.isFile()) {
+    throw new Error(`refusing to pack non-regular file ${repoPath}`);
+  }
+  const data = await fs.readFile(abs);
+  if (data.length === 0) {
+    throw new Error(`${repoPath} is empty. Refusing to deploy.`);
+  }
+  return {
+    path: repoPath,
+    mode: lst.mode & 0o7777,
+    mtime: Math.floor(lst.mtimeMs / 1000),
+    data
+  };
+}
+
+export async function packVpsServiceSource(
   spec: VpsServiceSpec
 ): Promise<{ archiveBase64: string; archiveSha256: string }> {
   const dir = tracedServiceDir(spec.sourceDir);
@@ -170,6 +243,9 @@ async function packServiceSource(
   }
 
   const entries = await collectServiceEntries(dir, spec.sourceDir, archiveExcludes(spec));
+  for (const extra of spec.extraFiles ?? []) {
+    entries.push(await packExtraFile(spec, extra));
+  }
   if (!entries.some((entry) => entry.data !== undefined)) {
     throw new Error(`packed ${spec.key} archive is empty`);
   }
@@ -194,6 +270,13 @@ export function buildServiceRemoteScript(
   const excludeFlags = [...DEFAULT_EXCLUDES, ...(spec.extraExcludes ?? [])]
     .map((e) => `--exclude ${e}`)
     .join(" ");
+  const envGuard =
+    spec.missingDestEnv === "warn"
+      ? ""
+      : `if [ ! -f "$DEST/.env" ]; then
+  echo "ERROR: $DEST/.env missing, this box never provisioned ${key}. Aborting so we don't deploy without its secrets." >&2
+  exit 1
+fi`;
   const healthCheck =
     healthPort > 0
       ? `echo "== ${container} health =="
@@ -221,11 +304,8 @@ echo "${container} is up"`;
   return `set -euo pipefail
 DEST=${destDir}
 COMMIT='${source.commit}'
-echo "== installing ${key} from admin commit \${COMMIT} =="
-if [ ! -f "$DEST/.env" ]; then
-  echo "ERROR: $DEST/.env missing, this box never provisioned ${key}. Aborting so we don't deploy without its secrets." >&2
-  exit 1
-fi
+echo "== installing ${key} from commit \${COMMIT} =="
+${envGuard}
 STAGE=$(mktemp -d)
 trap 'rm -rf "$STAGE"' EXIT
 base64 -d > "$STAGE/service.tar" <<'${ARCHIVE_EOF}'
@@ -249,12 +329,12 @@ if ! grep -q '${spec.codeMarker.marker}' "$DEST/${spec.codeMarker.file}"; then
   exit 1
 fi
 echo "code marker present"
-echo "== rebuild ${container} container only =="
+${spec.postInstall ?? ""}echo "== rebuild ${container} container only =="
 cd "$DEST"
 docker compose up -d --build --force-recreate ${container}
 sleep 5
-${healthCheck}
-echo "== ${key} installed from admin commit \${COMMIT} =="
+${spec.afterRebuild ?? ""}${healthCheck}
+echo "== ${key} installed from commit \${COMMIT} =="
 `;
 }
 
@@ -276,26 +356,40 @@ type VpsSshTarget = {
 export async function redeployVpsService(opts: {
   spec: VpsServiceSpec;
   target: VpsSshTarget;
+  /**
+   * Prebuilt archive. The CLI passes `git archive` of a ref this checkout
+   * already has. Omit it and the deployed bundle is packed in process.
+   */
+  source?: { commit: string; archiveBase64: string };
   onLog?: (chunk: string) => void;
   timeoutMs?: number;
 }): Promise<VpsRedeployResult> {
-  const commit = deploymentCommitSha();
+  let commit: string;
   let archiveBase64: string;
-  let archiveSha256: string;
-  try {
-    const packed = await packServiceSource(opts.spec);
-    archiveBase64 = packed.archiveBase64;
-    archiveSha256 = packed.archiveSha256;
-  } catch (err) {
-    throw new ServiceSourcePackError(
-      opts.spec.key,
-      err instanceof Error ? err.message : String(err)
-    );
+  let archiveSha256: string | null = null;
+  if (opts.source) {
+    commit = opts.source.commit;
+    archiveBase64 = opts.source.archiveBase64;
+  } else {
+    commit = deploymentCommitSha();
+    try {
+      const packed = await packVpsServiceSource(opts.spec);
+      archiveBase64 = packed.archiveBase64;
+      archiveSha256 = packed.archiveSha256;
+    } catch (err) {
+      throw new ServiceSourcePackError(
+        opts.spec.key,
+        err instanceof Error ? err.message : String(err)
+      );
+    }
   }
   const remoteScript = buildServiceRemoteScript(opts.spec, {
     commit,
     archiveBase64
   });
+  if (archiveSha256 === null) {
+    archiveSha256 = createHash("sha256").update(Buffer.from(archiveBase64, "base64")).digest("hex");
+  }
 
   let output = "";
   const onChunk = (c: string) => {
@@ -323,7 +417,7 @@ export async function redeployVpsService(opts: {
       outputTail: tail || `exitCode=${res.exitCode}`
     };
   }
-  return { ok: true, commit, archiveSha256 };
+  return { ok: true, commit, archiveSha256, outputTail: tail };
 }
 
 /** Service specs for the three VPS services. */
@@ -338,11 +432,15 @@ export const VPS_SERVICES: Record<string, VpsServiceSpec> = {
   },
   "chat-worker": {
     key: "chat-worker",
-    sourceDir: "vps/chat-worker",
+    sourceDir: CHAT_WORKER_TREE,
     destDir: "/opt/chat-worker",
     container: "chat-worker",
     healthPort: 0, // no HTTP endpoint; health = container running
-    codeMarker: { file: "worker.mjs", marker: "MEMORY_CAPTURE" }
+    codeMarker: { file: CHAT_WORKER_MARKER_FILE, marker: CHAT_WORKER_CODE_MARKER },
+    extraFiles: [CHAT_WORKER_HEARTBEAT_ARCHIVE_PATH],
+    missingDestEnv: "warn",
+    postInstall: CHAT_WORKER_POST_INSTALL,
+    afterRebuild: CHAT_WORKER_AFTER_REBUILD
   },
   "aiflow-render": {
     key: "aiflow-render",

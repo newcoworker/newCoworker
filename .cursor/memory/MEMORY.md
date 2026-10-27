@@ -23,7 +23,7 @@ Project memory store. Read the linked file before acting; do not re-derive a kno
 - [Zapier publish state](project_zapier_publish_state.md) - APPROVED + listed Aug 5; trust zapier-platform history over CLI
 - [Self-reply loop: the send-as alias trap](project_self_reply_loop_alias_trap.md) - own mail arrives inbound; sources return the account, not the alias
 - [Email catch-all IS the product](project_email_routing_catchall_is_the_product.md) - never repoint Cloudflare's catch-all; plus-aliases vanish
-- [Fleet redeploy check](project_fleet_redeploy_check.md) - vps/ change isn't live until redeploy; boxes DRIFT apart; voice-bridge redeploy ships the runner checkout and does not fetch on the box; chat-worker still tracks /opt/newcoworker-repo HEAD
+- [Fleet redeploy check](project_fleet_redeploy_check.md) - vps/ change isn't live until redeploy; boxes DRIFT apart; voice-bridge, aiflow-render, and chat-worker redeploys ship the runner checkout and do not fetch on the box
 - [Telnyx sends no call_duration](project_telnyx_no_call_duration.md) - hangup carries start/end only; telnyx_call_duration helper
 - [Tool toggles are per channel](project_agent_tool_toggles_are_per_channel.md) - keys on agent_key; missing row = ENABLED; set every channel
 - [Cron timeout has three layers](project_cron_timeout_three_layers.md) - pg_cron, Edge REQUEST_TIMEOUT_MS, route maxDuration

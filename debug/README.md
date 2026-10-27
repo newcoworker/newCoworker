@@ -148,7 +148,7 @@ production secrets, root SSH, and tenant PII all meet.
 | `channel-liveness-report.ts` | **"We are sending alerts, but is anyone RECEIVING them?"** The read-only twin of the daily `channel-liveness-sweep`, sharing its `reportChannelLiveness` verbatim so the report can never disagree with the alarm: if this prints SILENT, that is exactly what the sweep would have written to admin System Errors. Per tenant, per channel, it reports whether a HUMAN has acted lately (an owner/teammate reply, a WhatsApp or Slack message from the alert audience, a non-admin dashboard read, an owner tap on an untracked alert link) rather than whether the send worked. That distinction is the whole point: KYP Ads had 16 of 16 owner alerts carrier-confirmed `delivered` to a Canadian number whose owner had moved to Hong Kong and no longer carried the SIM. Email is judged on bounces, never on replies, because owners do not answer alert mail and a prototype that assumed they did called email dead on nine of eleven tenants. `unused` (under 10 alerts in 30 days) and `undecidable` (no receipt yet) are first-class answers and are never folded into SILENT. `tsx debug/channel-liveness-report.ts [--business <uuid>] [--unhealthy-only] [--json]`. Strictly read-only; writes nothing and alerts nobody. |
 | `push-live-alert.ts` | **Live push proof, NODE dispatcher.** Fires one real owner alert in-process through `dispatchUrgentNotification`, then prints the per-channel outcome so the push row can be read next to the others (which channels sent, which skipped and why, how many devices the push reached). `tsx debug/push-live-alert.ts <businessId> [kind]`. ⚠️ Not a simulation: it fans out to every channel the business has enabled, so it sends a real SMS and a real email alongside the push. Keep it on a business you own. |
 | `push-edge-alert.ts` | **Live push proof, DENO dispatcher.** The sibling of the above, and the difference is the point: this POSTs a `coworker_logs`-shaped webhook body to the DEPLOYED `${SUPABASE_URL}/functions/v1/notifications`, so it exercises the edge mirror instead: a different runtime, a different copy of the fan-out, a different preferences reader, and the `/api/internal/push-send` bridge in between. The only way to exercise the pipeline `tsconfig.json` excludes. Rows are attributed by `payload.logId` rather than by timestamp, so what it prints is provably what that POST caused. `--watch` then waits for the tap and reports whether the receipt bound to the row, which is the check that caught the edge leg delivering pushes with no notification id (every tap recorded a click bound to nothing, and every other signal said healthy). Authenticates with `NOTIFICATIONS_WEBHOOK_TOKEN`, falling back to the service key: those are Edge Function Secrets, so a perfectly good local service key can still be rejected at the function. `tsx debug/push-edge-alert.ts <businessId> [taskType] [--watch]`. `--verify=<notificationId>` re-checks the receipt on an alert that already went out and sends nothing, which is also how you test a change to the watcher itself against a known-good tap. ⚠️ Without `--verify` it sends a real SMS and a real email alongside the push. |
-| `update-all-vps.ts` | **Fleet rollout.** Updates the chat-worker on **every** active VPS to the latest `origin/main`. `--concurrency=N` to fan out, `--dry-run` to list targets. Exits non-zero if any box fails. |
+| `update-all-vps.ts` | **Fleet rollout.** Packs `vps/chat-worker` and `vps/scripts/heartbeat.sh` from a ref this checkout already has (default `origin/main`, `--ref` to override) and installs that archive on **every** active VPS. The box does not git fetch. `--concurrency=N` to fan out, `--dry-run` to list targets. Exits non-zero if any box fails. A missing ref exits before SSH. |
 | `deploy-worker.ts` | Same worker update for a **single** tenant: `tsx debug/deploy-worker.ts <businessId>`. |
 | `smoke-rule.ts` | End-to-end check of owner-rule memory capture: enqueues a rule, waits for the worker, then polls `memory_md` until the rule lands. Capture is silent + async (background queue after the job is `done`, no reply confirmation), so this polls past `done`. |
 | `smoke-owner-chat.ts` | End-to-end owner-chat queue smoke: `tsx debug/smoke-owner-chat.ts [businessId] ["question"]`. Enqueues a real `dashboard_chat_jobs` row, waits for the worker → Rowboat (→ Gemini) → reply, and prints owner-perceived latency + the reply. |
@@ -219,9 +219,9 @@ production secrets, root SSH, and tenant PII all meet.
 | `bench-kvm2-local.ts` | **KVM2-profile benchmark, no VPS needed.** Replays the same reconstructed `/dashboard/chat` prompts as `bench-local.ts` (Amy's owner instructions + memory from `.bench-context.json`) against the `docker-compose.kvm2.yml` Ollama (2 CPU / 8 GB caps, `llama3.2:3b`, `num_ctx=4096` to match a real starter box). Prereq `npm run integration:up-kvm2`; `KVM2_BENCH_QUICK=1` runs just the cold+warm base cell (full matrix takes hours on laptop Docker). Writes `.bench-results-kvm2-local.json`. Read-only / local-only. |
 
 `_shared.ts` holds the common helpers (`loadEnv`, `makeHostingerClient`,
-`resolveVpsIp`) and the canonical `UPDATE_WORKER_REMOTE` shell snippet that
-defines "bring a worker up to `origin/main`", shared by `deploy-worker.ts` and
-`update-all-vps.ts`.
+`resolveVpsIp`). `deploy-worker.ts` and `update-all-vps.ts` both install
+through `redeployVpsService`: they pack the worker from a ref this checkout
+already has and send that archive on SSH stdin. The box is not a git client.
 
 ## Updating the whole fleet
 
@@ -236,9 +236,9 @@ tsx debug/update-all-vps.ts
 tsx debug/update-all-vps.ts --concurrency=4
 ```
 
-The remote sequence is idempotent (fetch+reset `origin/main`, rsync the worker
-source, reconcile the managed capture-env vars, rebuild/recreate the container)
-and safe to re-run.
+The remote sequence is idempotent (rsync the packed worker, install
+`heartbeat.sh`, reconcile the managed capture-env vars, rebuild/recreate
+the container) and safe to re-run. It does not `git fetch` on the box.
 
 ⚠️ **This rolls out `vps/chat-worker` ONLY.** It rsyncs `vps/chat-worker/` and
 nothing else, so a `vps/voice-bridge` or `vps/aiflow-render` change shipped
@@ -272,10 +272,10 @@ hand-looping aiflow-render, make that same check yourself.
 ### Capture-env self-heal
 
 The rsync excludes `.env`, so code-only roll-outs never touched the worker's
-environment — when capture moved to a direct Google call, existing boxes were
+environment. When capture moved to a direct Google call, existing boxes were
 missing `GOOGLE_API_KEY` (and still carried a dead `MEMORY_CAPTURE_ROUTER_URL`),
-so capture silently no-op'd until each box was hand-patched. `UPDATE_WORKER_REMOTE`
-now re-derives the **managed** capture vars before recreating the container:
+so capture silently no-op'd until each box was hand-patched. The chat-worker
+post-install re-derives the **managed** capture vars before recreating the container:
 
 - `GOOGLE_API_KEY` is synced from the authoritative `/opt/rowboat/.env`.
 - `MEMORY_CAPTURE_MODEL` is resolved with the same keyless fallback
@@ -288,7 +288,7 @@ now re-derives the **managed** capture vars before recreating the container:
 
 Only those keys are touched; every other `.env` line is left as-is. A routine
 `update-all-vps` is therefore enough to bring the whole fleet's capture env into
-the desired state — no manual SSH.
+the desired state, with no manual SSH.
 
 ## Repointing a workflow agent's model
 

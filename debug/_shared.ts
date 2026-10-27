@@ -128,5 +128,3 @@ export async function resolveVpsIp(
   if (!ip) throw new Error(`no IPv4 for vps ${key.hostinger_vps_id}`);
   return ip;
 }
-
-export { UPDATE_WORKER_REMOTE } from "../src/lib/vps/update-worker-command.ts";

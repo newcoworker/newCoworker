@@ -490,7 +490,8 @@ each with its hot fix and permanent fix, plus the **adoption-pool checklist**
 every new per-tenant box resource must be added to.
 
 ```bash
-# Roll the latest main's chat-worker out to EVERY active VPS
+# Roll this checkout's chat-worker out to EVERY active VPS.
+# The box does not git fetch. A missing ref exits before SSH.
 tsx debug/update-all-vps.ts --dry-run   # preview targets
 tsx debug/update-all-vps.ts             # update all (sequential)
 tsx debug/update-all-vps.ts --concurrency=4

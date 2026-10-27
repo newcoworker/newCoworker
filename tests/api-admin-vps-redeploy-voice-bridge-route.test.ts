@@ -39,7 +39,7 @@ import { HostingerClient } from "@/lib/hostinger/client";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { logger } from "@/lib/logger";
 import { VOICE_SESSION_MAX_AGE_MS } from "@/lib/telnyx/active-session";
-import { redeployVpsService } from "@/lib/vps/vps-service-redeploy";
+import { redeployVpsService, VPS_SERVICES } from "@/lib/vps/vps-service-redeploy";
 import nextConfig from "../next.config";
 
 const BIZ_ID = "11111111-1111-4111-8111-111111111111";
@@ -249,7 +249,10 @@ describe("admin VPS redeploy file tracing", () => {
     ).toEqual(["./vps/voice-bridge/**/*"]);
     expect(
       includes?.["/api/admin/vps/[businessId]/redeploy-chat-worker"]
-    ).toEqual(["./vps/chat-worker/**/*"]);
+    ).toEqual(["./vps/chat-worker/**/*", "./vps/scripts/heartbeat.sh"]);
+    for (const extra of VPS_SERVICES["chat-worker"].extraFiles ?? []) {
+      expect(includes?.["/api/admin/vps/[businessId]/redeploy-chat-worker"]).toContain(`./${extra}`);
+    }
     expect(
       includes?.["/api/admin/vps/[businessId]/redeploy-aiflow-render"]
     ).toEqual(["./vps/aiflow-render/**/*"]);

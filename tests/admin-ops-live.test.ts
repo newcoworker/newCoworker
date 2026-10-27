@@ -102,6 +102,7 @@ vi.mock("@/lib/vps/swap-tenants", () => ({
 }));
 
 import { getBusiness } from "@/lib/db/businesses";
+import { getActiveVpsSshKeyForBusiness } from "@/lib/db/vps-ssh-keys";
 import { getAdminOpsJob, markAdminOpsInflight, claimAdminOpsJob, saveAdminOpsJob } from "@/lib/admin/ops-jobs";
 import { kickAdminOpsWorker } from "@/lib/admin/ops-kick";
 import { applyVpsSizeForOps } from "@/lib/admin/ops-migrate";
@@ -114,6 +115,7 @@ import { VPS_SIZE_PRICE_ITEM } from "@/lib/hostinger/provision";
 import { HQ_BUSINESS_ID } from "@/lib/vps/shared-hardware";
 import { redeployDeployClientTarget } from "../scripts/lib/deploy-client-run";
 import { resolveTenantVpsPublicIp } from "../scripts/lib/redeploy-tenant-vps";
+import * as vpsServiceRedeploy from "@/lib/vps/vps-service-redeploy";
 import { OPS_LEASE_MS } from "@/lib/admin/ops-runner";
 import { liveSwapDeps } from "@/lib/vps/swap-live";
 import { runSwapPhase } from "@/lib/vps/swap-tenants";
@@ -192,7 +194,8 @@ describe("live ops dependencies", () => {
     const deps = liveOpsIo().deps;
     expect(deps.now()).toBeInstanceOf(Date);
     expect(deps.redact(`token ${SECRET}`)).not.toContain(SECRET);
-    expect(deps.updateWorkerCommand).toContain("refreshing repo");
+    expect(typeof deps.previewChatWorkerUpdate).toBe("function");
+    expect(typeof deps.updateChatWorker).toBe("function");
     expect(deps.boxVerifyCommand).toContain("docker ps");
 
     vi.mocked(getAdminOpsJob).mockResolvedValueOnce(null);
@@ -411,5 +414,143 @@ describe("live ops dependencies", () => {
     } finally {
       fetchMock.mockRestore();
     }
+  });
+
+  it("previews a chat-worker update from the deployed bundle and does not SSH", async () => {
+    process.env.VERCEL_GIT_COMMIT_SHA = "abc1234def56789";
+    const preview = await liveOpsIo().deps.previewChatWorkerUpdate();
+    expect(preview).toContain("source deployed abc1234def56789");
+    expect(preview).toContain("Dry-run stops before SSH.");
+    expect(preview).not.toContain("git fetch");
+    expect(sshExec).not.toHaveBeenCalled();
+
+    delete process.env.VERCEL_GIT_COMMIT_SHA;
+    delete process.env.NEXT_PUBLIC_VERCEL_GIT_COMMIT_SHA;
+    await expect(liveOpsIo().deps.previewChatWorkerUpdate()).rejects.toThrow(/not a git sha/);
+    expect(sshExec).not.toHaveBeenCalled();
+  });
+
+  it("keeps an empty output when a chat-worker redeploy reports no tail", async () => {
+    process.env.HOSTINGER_API_TOKEN = "hostinger-token-value";
+    vi.mocked(getActiveVpsSshKeyForBusiness).mockResolvedValueOnce({
+      id: "k",
+      ssh_username: "root",
+      private_key_pem: "pem"
+    } as never);
+    const spy = vi.spyOn(vpsServiceRedeploy, "redeployVpsService").mockResolvedValueOnce({
+      ok: true,
+      commit: "abcdef1234567890abcdef1234567890abcdef12",
+      archiveSha256: "ab".repeat(32)
+    });
+    try {
+      const ran = await liveOpsIo().deps.updateChatWorker(target(BIZ));
+      expect(ran).toEqual({
+        ok: true,
+        detail: "ok abcdef12",
+        output: ""
+      });
+      expect(sshExec).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("updates one chat worker from the deployed bundle over bash -s", async () => {
+    process.env.VERCEL_GIT_COMMIT_SHA = "abcdef1234567890abcdef1234567890abcdef12";
+    process.env.HOSTINGER_API_TOKEN = "hostinger-token-value";
+    vi.mocked(getActiveVpsSshKeyForBusiness).mockResolvedValueOnce({
+      id: "k",
+      ssh_username: "root",
+      private_key_pem: "pem"
+    } as never);
+    vi.mocked(sshExec).mockImplementationOnce(async (opts) => {
+      opts.onStdout?.("installed\n");
+      return { exitCode: 0, signal: null, stdout: "", stderr: "" };
+    });
+    const ran = await liveOpsIo().deps.updateChatWorker(target(BIZ));
+    expect(ran.ok).toBe(true);
+    expect(ran.detail).toBe("ok abcdef12");
+    expect(ran.output).toContain("installed");
+    const sshArgs = vi.mocked(sshExec).mock.calls[0]?.[0];
+    expect(sshArgs?.command).toBe("bash -s");
+    expect(sshArgs?.stdin).toContain("MEMORY_CAPTURE");
+    expect(sshArgs?.stdin).toContain("vps/scripts/heartbeat.sh");
+    expect(sshArgs?.stdin).toContain("reconcile capture env");
+    expect(sshArgs?.stdin).not.toContain("git fetch");
+    expect(sshArgs?.stdin).not.toContain("FETCH_HEAD");
+    expect(sshArgs?.timeoutMs).toBe(12 * 60 * 1000);
+    expect(sshArgs?.host).toBe("203.0.113.8");
+  });
+
+  it("does not SSH when the chat-worker update has no key, no token, no address, or a bad commit", async () => {
+    vi.mocked(getActiveVpsSshKeyForBusiness).mockResolvedValueOnce(null);
+    expect(await liveOpsIo().deps.updateChatWorker(target(BIZ))).toEqual({
+      ok: false,
+      detail: "no active ssh key",
+      output: ""
+    });
+
+    vi.mocked(getActiveVpsSshKeyForBusiness).mockResolvedValueOnce({
+      id: "k",
+      ssh_username: "root",
+      private_key_pem: "pem"
+    } as never);
+    delete process.env.HOSTINGER_API_TOKEN;
+    expect(await liveOpsIo().deps.updateChatWorker(target(BIZ))).toEqual({
+      ok: false,
+      detail: "HOSTINGER_API_TOKEN is not configured",
+      output: ""
+    });
+
+    process.env.HOSTINGER_API_TOKEN = "hostinger-token-value";
+    vi.mocked(getActiveVpsSshKeyForBusiness).mockResolvedValueOnce({
+      id: "k",
+      ssh_username: "",
+      private_key_pem: "pem"
+    } as never);
+    vi.mocked(resolveTenantVpsPublicIp).mockResolvedValueOnce(null);
+    expect(await liveOpsIo().deps.updateChatWorker(target(BIZ))).toEqual({
+      ok: false,
+      detail: "no public ip",
+      output: ""
+    });
+
+    delete process.env.VERCEL_GIT_COMMIT_SHA;
+    delete process.env.NEXT_PUBLIC_VERCEL_GIT_COMMIT_SHA;
+    vi.mocked(getActiveVpsSshKeyForBusiness).mockResolvedValueOnce({
+      id: "k",
+      ssh_username: "ubuntu",
+      private_key_pem: "pem"
+    } as never);
+    vi.mocked(resolveTenantVpsPublicIp).mockResolvedValueOnce("203.0.113.9");
+    await expect(liveOpsIo().deps.updateChatWorker(target(BIZ))).rejects.toThrow(/unsafe commit/);
+    expect(sshExec).not.toHaveBeenCalled();
+  });
+
+  it("reports a chat-worker rebuild that exits non-zero and a thrown ssh error", async () => {
+    process.env.VERCEL_GIT_COMMIT_SHA = "abc1234";
+    process.env.HOSTINGER_API_TOKEN = "hostinger-token-value";
+    vi.mocked(getActiveVpsSshKeyForBusiness).mockResolvedValueOnce({
+      id: "k",
+      ssh_username: "root",
+      private_key_pem: "pem"
+    } as never);
+    vi.mocked(sshExec).mockImplementationOnce(async (opts) => {
+      opts.onStderr?.("build failed");
+      return { exitCode: 1, signal: null, stdout: "", stderr: "" };
+    });
+    const failed = await liveOpsIo().deps.updateChatWorker(target(BIZ));
+    expect(failed.ok).toBe(false);
+    expect(failed.detail).toBe("failed");
+    expect(failed.output).toContain("build failed");
+
+    vi.mocked(getActiveVpsSshKeyForBusiness).mockResolvedValueOnce({
+      id: "k",
+      ssh_username: "",
+      private_key_pem: "pem"
+    } as never);
+    vi.mocked(sshExec).mockRejectedValueOnce(new Error("socket hang up"));
+    await expect(liveOpsIo().deps.updateChatWorker(target(BIZ))).rejects.toThrow(/socket hang up/);
+    expect(vi.mocked(sshExec).mock.calls.at(-1)?.[0].username).toBe("root");
   });
 });
