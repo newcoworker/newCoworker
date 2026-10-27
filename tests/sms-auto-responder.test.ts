@@ -3,7 +3,9 @@ import {
   autoResponderVerdict,
   countIdenticalRecent,
   DUPLICATE_DELIVERY_WINDOW_MS,
+  inboundAlreadyAnswered,
   isDuplicateDelivery,
+  isNearDuplicateDelivery,
   isReplyFlood,
   looksLikeAutoResponder,
   normalizeSmsFingerprint,
@@ -160,6 +162,30 @@ describe("isDuplicateDelivery", () => {
 
   it("fails open on an unparseable timestamp", () => {
     expect(isDuplicateDelivery(msg("hey", Number.NaN, "a"), msg("hey", 1_000, "b"))).toBe(false);
+  });
+});
+
+describe("near-duplicate inbound", () => {
+  it("treats two texts two seconds apart as one reply", () => {
+    const first = msg("9 ok", 0, "a");
+    const second = msg("9 ok", 2_000, "b");
+    expect(inboundAlreadyAnswered([first], second)).toBe(true);
+    expect(autoResponderVerdict([first], second)).toEqual({
+      suppress: true,
+      reason: "duplicate_delivery"
+    });
+  });
+
+  it("collapses spacing and punctuation inside a few seconds", () => {
+    expect(isNearDuplicateDelivery(msg("9 ok", 0, "a"), msg("9ok!", 2_000, "b"))).toBe(true);
+    expect(isNearDuplicateDelivery(msg("9 ok", 0, "a"), msg("9 ok!", 5_000, "b"))).toBe(true);
+    expect(isNearDuplicateDelivery(msg("9 ok", 0, "a"), msg("9 ok!", 5_001, "b"))).toBe(false);
+  });
+
+  it("does not collapse a different message or a punctuation-only text", () => {
+    expect(isNearDuplicateDelivery(msg("9 ok", 0, "a"), msg("tomorrow works", 1_000, "b"))).toBe(false);
+    expect(isNearDuplicateDelivery(msg("!!!", 0, "a"), msg("???", 1_000, "b"))).toBe(false);
+    expect(isNearDuplicateDelivery(msg("9 ok", 2_000, "b"), msg("9ok", 0, "a"))).toBe(false);
   });
 });
 

@@ -47,7 +47,7 @@ import {
   formatFlowAnswerNote,
   loadFlowRunContextDetailed
 } from "../_shared/ai_flows/run_context.ts";
-import { loadContactTimeline, loadOwnerManualContext } from "../_shared/contact_context.ts";
+import { loadContactTimeline, loadOwnerManualContext, loadOwnerOfferLines } from "../_shared/contact_context.ts";
 import { guardLeadPricingReply } from "../_shared/knowledge_precedence.ts";
 import {
   applyLeadFacingSourceNames,
@@ -59,6 +59,7 @@ import { sendCustomerReplyAlert } from "../_shared/customer_reply_alert.ts";
 import { postDoNotContactReview } from "../_shared/do_not_contact.ts";
 import {
   applyAvailabilityEvidence,
+  availabilityCustomerText,
   replyMentionsBookingPage,
   replyNeedsAvailabilityCheck
 } from "../_shared/availability_confirmation.ts";
@@ -491,7 +492,8 @@ async function customerTextForAvailability(
   const prior = texterLines(
     await loadRecentSmsTranscript(supabase, businessId, fromE164, jobId).catch(() => null)
   );
-  return prior ? `${prior}\n${userText}` : userText;
+  const ownerBodies = await loadOwnerOfferLines(supabase, businessId, fromE164).catch(() => []);
+  return availabilityCustomerText({ userText, texterTranscript: prior, ownerBodies });
 }
 
 /** One texter's booking-status preamble line from the platform, or null. */

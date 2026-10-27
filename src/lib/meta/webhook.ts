@@ -41,9 +41,11 @@ import {
   appendMessengerMessage,
   deleteMessengerMessage,
   insertMessengerJob,
+  listMessengerMessages,
   upsertMessengerConversation,
   type MessengerPlatform
 } from "@/lib/messenger/db";
+import { inboundAlreadyAnswered } from "../../../supabase/functions/_shared/sms_auto_responder";
 import { processWebhookFlowEvent } from "@/lib/ai-flows/webhook-events";
 import { metaDmAutoReplyEnabled } from "@/lib/meta/dm-auto-reply";
 import { rateLimit } from "@/lib/rate-limit";
@@ -866,6 +868,39 @@ export async function processMetaMessageEvent(
     if (!message) {
       // Duplicate redelivery: the original already has a job.
       return false;
+    }
+
+    // A second text a few seconds later ("9 ok" then "9 ok!") is the same
+    // turn. Store it, but do not enqueue a second reply. A lookup failure
+    // fails open and still replies.
+    try {
+      const recent = await listMessengerMessages(conversation.id, { limit: 8 });
+      const incomingAt = Date.parse(message.created_at);
+      const priors = recent
+        .filter((row) => row.role === "user" && row.id !== message.id)
+        .map((row) => ({
+          text: row.content,
+          atMs: Date.parse(row.created_at),
+          id: String(row.id)
+        }));
+      if (
+        inboundAlreadyAnswered(priors, {
+          text,
+          atMs: Number.isFinite(incomingAt) ? incomingAt : Date.now(),
+          id: String(message.id)
+        })
+      ) {
+        logger.info("meta near-duplicate inbound stored without a second reply", {
+          businessId: account.businessId,
+          conversationId: conversation.id
+        });
+        return false;
+      }
+    } catch (err) {
+      logger.warn("meta near-duplicate lookup failed", {
+        businessId: account.businessId,
+        error: err instanceof Error ? err.message : String(err)
+      });
     }
 
     if (isNew) {

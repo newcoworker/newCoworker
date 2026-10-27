@@ -1,6 +1,6 @@
 ---
 name: project-availability-confirmation-guard
-description: "A reply may not say a specific time works unless a real booking source returned that slot. Business hours and a booking link are not evidence."
+description: "A reply may not say a specific time works unless that person's calendar returned the slot. Never fall back to another connected calendar."
 metadata:
   node_type: memory
   type: project
@@ -23,4 +23,12 @@ The voice bridge keeps a byte-identical copy at `vps/voice-bridge/src/availabili
 
 A follow-up that drops the clock still counts. SMS loads earlier `Texter:` lines when the reply agrees to a time or names a booking page. Webchat, email, and owner inline chat pass `[Visitor]:` / `[Owner]:` lines from the transcript. The box worker does the same before it calls the internal route. Only the latest line that names a time is checked. An earlier clock, or an earlier hedge, does not have to be open and does not make the later time ambiguous. A weekday, today, tomorrow, or a timezone on an earlier line still applies when the latest line only restates the clock. The latest day word on that earlier line wins, so "not Friday, how about today" is today. The carried zone is applied to the clock itself, so a long follow-up stays in the lead's zone. A question is not a confirmation. A sentence that agrees to a time is still checked when it also says it will confirm. On a voice turn, audio that arrives with the violating transcript is dropped before the suppress flag clears.
 
-Do not text or email Tiffany or James about this. No KYP oneshot.
+KYP Ads, Oct 27 2026. James's Calendly (james@kypads.com, the oldest active row, the primary) went needs_reauth at 8:05 AM MST. He offered a lead 9:00 AM PT. The lead replied "9 ok" twice, two seconds apart. The first reply handed off. The second said 9:00 was not open, offered Wednesday slots, and linked calendly.com/elizabethastone/30min because the id probe skipped needs_reauth and returned the next healthy Calendly.
+
+Availability checks and booking links stay on the person being booked: the oldest active account of that provider, including when it needs a reconnect. A disabled row is ignored. A failed read (needs reconnect, error, timeout) is `calendar_lookup_failed`, a neutral handoff, and an urgent alert. It must not say the time is unavailable and must not offer another account's slots or link. If an `Owner:` or `Staff:` line already proposed the accepted instant, a check that is not a verified open slot hands off instead of denying it. Owner-written SMS (mcp, owner_manual, api) is loaded into that transcript.
+
+Near-duplicate inbound texts from the same contact within 5 seconds (`9 ok` and `9 ok!`) get one reply, on SMS, Messenger, WhatsApp, Instagram, and webchat. Exact duplicates still use the 10 second window.
+
+`vps/chat-worker/availability-guard.mjs` keeps `[Owner]:` lines marked `Owner:`, so a chat-worker fleet update is required for that path. The voice copy of the pure module changed, so the voice bridge needs a redeploy too. SMS and the Next guard deploy with the main CI job.
+
+Do not text or email Tiffany, James, or Elizabeth about this. No KYP oneshot.

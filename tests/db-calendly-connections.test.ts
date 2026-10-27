@@ -182,7 +182,8 @@ describe("getActiveCalendlyConnectionId", () => {
     expect(await getActiveCalendlyConnectionId(BIZ, makeDb(c))).toBe(CONN_A);
     expect(c.order).toHaveBeenCalledWith("created_at", { ascending: true });
     expect(c.limit).toHaveBeenCalledWith(1);
-    expect(c.eq).toHaveBeenCalledWith("needs_reauth", false);
+    expect(c.eq).toHaveBeenCalledWith("is_active", true);
+    expect(c.eq).not.toHaveBeenCalledWith("needs_reauth", false);
   });
 
   it("null when none; throws on error", async () => {
