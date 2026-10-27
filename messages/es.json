@@ -2844,6 +2844,18 @@
       "hint": "Activado: las publicaciones de Facebook programadas de este negocio pueden publicarse. Siguen esperando el interruptor maestro de la plataforma y el permiso pages_manage_posts de la página. Desactivado: esas publicaciones se quedan programadas.",
       "saveFailed": "No se pudo guardar esa opción. Inténtalo de nuevo."
     },
+    "socialPosts": {
+      "reschedule": "Reprogramar",
+      "rescheduleAria": "Reprogramar {label}",
+      "untitled": "esta publicación",
+      "publishAt": "Hora de publicación ({timezone})",
+      "save": "Guardar hora",
+      "close": "Cerrar",
+      "pickTime": "Elige una hora de publicación válida.",
+      "pastTime": "Esa hora ya pasó. Elige una hora futura.",
+      "alreadyPublishing": "Esta publicación ya empezó a publicarse y no se puede editar.",
+      "saveFailed": "No se pudo reprogramar. Inténtalo de nuevo."
+    },
     "integrationsSquare": {
       "title": "Square",
       "intro": "Cobra un pago o un depósito cuando alguien reserva en línea. Las tarjetas en persona siguen en tu caja de Square.",
