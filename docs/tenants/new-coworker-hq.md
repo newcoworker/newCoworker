@@ -3,8 +3,9 @@
 Our own tenant. It is simultaneously the dogfood account, the HQ voice line,
 the site webchat backend, and the default target of every smoke and e2e
 script. That overloading is deliberate, and it is the thing to remember
-before running anything here. The homepage call buttons open Get Started
-(`/onboard`) instead of dialing this line.
+before running anything here. Homepage "Call our AI now" buttons dial
+`+16023131823` and then open Get Started (`/onboard`) so that visit can
+count as one Meta Lead.
 
 ## Identity
 
@@ -12,7 +13,7 @@ before running anything here. The homepage call buttons open Get Started
 | --- | --- |
 | Business id | `8f3a5c21-7e94-4b6a-9d02-c4e8b1f6a37d` |
 | Tier / box | enterprise, VPS `1806097` (KVM1: 1 vCPU / 4GB, pin stays) |
-| DID | `+16023131823` (HQ voice line; the marketing site no longer dials it) |
+| DID | `+16023131823` (HQ voice line and the homepage demo line) |
 | Owner | New Coworker Team |
 | Onboarded | 2026-07-16 (`scripts/oneshot/onboard-hq-tenant.ts`) |
 | Roster | Brian |
@@ -24,8 +25,9 @@ the summary.
 
 ## What HQ carries
 
-- **The HQ voice line.** `+16023131823` still answers. The marketing site
-  does not dial it: the homepage call buttons open `/onboard`.
+- **The homepage demo voice line.** `+16023131823` answers when someone
+  uses a homepage "Call our AI now" button. That same click then opens
+  `/onboard`, where the marketing pixel sends one Lead for the visit.
 - **The newcoworker.com webchat**, re-keyed onto HQ by
   `debug/webchat-rekey.ts`.
 - **Contact-form and signup triage**, so our own inbound leads run through our

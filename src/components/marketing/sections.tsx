@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { ArrowUpRight, Phone } from "lucide-react";
 import type { ComponentType, ReactNode, SVGProps } from "react";
-import { TrackedCtaLink } from "./TrackedCtaLink";
+import { DemoCallLink, TrackedCtaLink } from "./TrackedCtaLink";
 
 /**
  * Shared section primitives for the public marketing pages, so every page
@@ -233,6 +233,7 @@ export function CtaBanner({
   secondaryLabel,
   secondaryHref,
   secondaryMetaEvent,
+  secondaryDial = false,
   className,
   tone = "dark"
 }: {
@@ -240,11 +241,16 @@ export function CtaBanner({
   subtitle?: string;
   ctaLabel?: string;
   ctaHref?: string;
-  /** Optional second action. The homepage uses it to open Get Started. */
+  /** Optional second action. A path, or a tel: link when it should dial. */
   secondaryLabel?: string;
   secondaryHref?: string;
   /** Sent on the second action when the base pixel is already loaded. */
   secondaryMetaEvent?: "Contact";
+  /**
+   * Homepage call button: dial the demo line, then open Get Started.
+   * Takes the place of secondaryHref.
+   */
+  secondaryDial?: boolean;
   className?: string;
   tone?: "dark" | "light";
 }) {
@@ -273,7 +279,17 @@ export function CtaBanner({
           >
             {ctaLabel}
           </TrackedCtaLink>
-          {secondaryLabel && secondaryHref && (
+          {secondaryLabel && secondaryDial && (
+            <DemoCallLink
+              source="banner"
+              variant={light ? "outline" : "secondary"}
+              className="w-full text-center sm:w-auto"
+            >
+              <Phone className="mr-2 inline h-4 w-4 align-text-bottom" aria-hidden />
+              {secondaryLabel}
+            </DemoCallLink>
+          )}
+          {secondaryLabel && secondaryHref && !secondaryDial && (
             <TrackedCtaLink
               href={secondaryHref}
               asAnchor={!secondaryHref.startsWith("/") || secondaryHref.startsWith("//")}

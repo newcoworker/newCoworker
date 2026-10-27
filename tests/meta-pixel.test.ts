@@ -279,6 +279,8 @@ describe("meta pixel placement", () => {
     expect(pixel).not.toContain('from "@/lib/meta/capi"');
     expect(pixel).not.toContain("sendConversionLead");
     expect(click).toContain('metaStandardEventArgs("Contact"');
+    expect(click).not.toContain('metaStandardEventArgs("Lead"');
+    expect(click).toContain("followDemoCallInBrowser");
     expect(click).toContain('typeof window.fbq === "function"');
   });
 });
