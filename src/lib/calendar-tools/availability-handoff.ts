@@ -4,18 +4,18 @@
  * a notify failure must not change the reply the lead already receives.
  *
  * Unit tests set VITEST, so the default caller does not page a real owner.
- * `deliverAvailabilityHandoff` is the part those tests call directly.
+ * Tests pass a production-like env to exercise the send and the failure log.
  */
 import { logger } from "@/lib/logger";
 
 const SUMMARY =
   "A lead accepted a time and the calendar check could not confirm it. Please follow up.";
 
-export function availabilityAlertsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+function availabilityAlertsEnabled(env: NodeJS.ProcessEnv): boolean {
   return env.VITEST !== "true" && env.VITEST !== "1";
 }
 
-export async function deliverAvailabilityHandoff(businessId: string, reason: string): Promise<void> {
+async function deliverAvailabilityHandoff(businessId: string, reason: string): Promise<void> {
   try {
     const { dispatchUrgentNotification } = await import("@/lib/notifications/dispatch");
     await dispatchUrgentNotification({

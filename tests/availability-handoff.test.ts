@@ -10,11 +10,7 @@ vi.mock("@/lib/notifications/dispatch", () => ({
 }));
 
 import { logger } from "@/lib/logger";
-import {
-  availabilityAlertsEnabled,
-  deliverAvailabilityHandoff,
-  notifyAvailabilityHandoff
-} from "@/lib/calendar-tools/availability-handoff";
+import { notifyAvailabilityHandoff } from "@/lib/calendar-tools/availability-handoff";
 
 const BIZ = "056034a7-e84c-444d-8d15-747eeb1fa899";
 
@@ -28,10 +24,8 @@ describe("availability handoff alert", () => {
     const quiet = { NODE_ENV: "test", VITEST: "true" } as NodeJS.ProcessEnv;
     const one = { NODE_ENV: "test", VITEST: "1" } as NodeJS.ProcessEnv;
     const live = { NODE_ENV: "production" } as NodeJS.ProcessEnv;
-    expect(availabilityAlertsEnabled(quiet)).toBe(false);
-    expect(availabilityAlertsEnabled(one)).toBe(false);
-    expect(availabilityAlertsEnabled(live)).toBe(true);
     await notifyAvailabilityHandoff(BIZ, "calendar_lookup_failed", quiet);
+    await notifyAvailabilityHandoff(BIZ, "calendar_lookup_failed", one);
     expect(dispatchUrgentNotification).not.toHaveBeenCalled();
     await notifyAvailabilityHandoff(BIZ, "owner_offered", live);
     expect(dispatchUrgentNotification).toHaveBeenCalledWith(
@@ -44,11 +38,12 @@ describe("availability handoff alert", () => {
   });
 
   it("logs and continues when the alert dispatch throws", async () => {
+    const live = { NODE_ENV: "production" } as NodeJS.ProcessEnv;
     dispatchUrgentNotification.mockRejectedValueOnce(new Error("sms down"));
-    await deliverAvailabilityHandoff(BIZ, "lookup_failed");
+    await notifyAvailabilityHandoff(BIZ, "lookup_failed", live);
     expect(logger.warn).toHaveBeenCalled();
     dispatchUrgentNotification.mockRejectedValueOnce("sms down");
-    await deliverAvailabilityHandoff(BIZ, "lookup_threw");
+    await notifyAvailabilityHandoff(BIZ, "lookup_threw", live);
     expect(logger.warn).toHaveBeenCalledTimes(2);
   });
 });
