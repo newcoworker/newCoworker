@@ -458,5 +458,13 @@ export const VPS_SERVICES: Record<string, VpsServiceSpec> = {
     container: "outreach-worker",
     healthPort: 0, // no HTTP endpoint; health = heartbeat rows in Supabase
     codeMarker: { file: "worker.mjs", marker: "outreach-worker" }
+  },
+  "coworker-worker": {
+    key: "coworker-worker",
+    sourceDir: "vps/coworker-worker",
+    destDir: "/opt/coworker-worker",
+    container: "coworker-worker",
+    healthPort: 0, // no HTTP endpoint; health = container running + heartbeat rows
+    codeMarker: { file: "worker.mjs", marker: "coworker-worker" }
   }
 };
