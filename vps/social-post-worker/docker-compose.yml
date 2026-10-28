@@ -1,0 +1,29 @@
+# Per-tenant social post worker.
+#
+# One instance per VPS, publishing ONLY that business's social_posts rows.
+# Provisioned by vps/scripts/deploy-client.sh (or the fleet redeploy system).
+# The .env file written by that script provides BUSINESS_ID, SUPABASE_URL,
+# SUPABASE_SERVICE_ROLE_KEY, and optionally SOCIAL_POST_WORKER_* tuning knobs.
+#
+# The worker polls Supabase for due social_posts where business_id =
+# BUSINESS_ID and status = 'scheduled' and publish_at <= now, claims them
+# (status -> 'publishing', or via a claim RPC), and publishes each through
+# the Meta Graph API using the business's meta_connections page token.
+# See README.md for the full design.
+#
+# Unlike chat-worker, this service does NOT join the rowboat_default network:
+# publishing is pure HTTPS calls to Supabase and the Meta Graph API.
+
+services:
+  social-post-worker:
+    build: .
+    image: social-post-worker:local
+    container_name: social-post-worker
+    restart: unless-stopped
+    env_file:
+      - .env
+    # No ports: background worker, health via Supabase heartbeat rows.
+    # No volumes: stateless, all state lives in Supabase.
+    # Memory: publishing is I/O-bound (Graph API calls, image uploads).
+    # The 256m cap is generous for a polling loop + HTTP client.
+    mem_limit: 256m
