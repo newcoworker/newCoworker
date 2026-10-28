@@ -118,12 +118,20 @@ export async function processDueScheduledSms(
      */
     platformUrl?: string;
     cronBearer?: string;
+    /**
+     * Scope the claim to one tenant. The per-tenant VPS worker passes its
+     * own BUSINESS_ID (fixed at deploy time) so it never touches another
+     * tenant's rows. Omit it and the claim spans all businesses: the
+     * central sweep passes nothing during migration.
+     */
+    businessId?: string;
     batchSize?: number;
     fetchFn?: typeof fetch;
   }
 ): Promise<{ claimed: number; outcomes: ScheduledSmsOutcome[] }> {
   const { data: claimedRaw, error: claimErr } = await supabase.rpc("claim_due_scheduled_sms", {
-    p_limit: opts.batchSize ?? SCHEDULED_SMS_BATCH_SIZE
+    p_limit: opts.batchSize ?? SCHEDULED_SMS_BATCH_SIZE,
+    ...(opts.businessId ? { p_business_id: opts.businessId } : {})
   });
   if (claimErr) throw new Error(`claim_due_scheduled_sms: ${claimErr.message}`);
   const rows = (Array.isArray(claimedRaw) ? claimedRaw : []) as ScheduledSmsRow[];

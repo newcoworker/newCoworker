@@ -305,6 +305,22 @@ describe("scheduled SMS dispatch", () => {
     expect(body.from).toBe("+15559990000");
   });
 
+  it("passes businessId through to the claim when scoping to one tenant", async () => {
+    const { supabase, rpc } = makeSupabase({});
+    const fetchFn = okFetch();
+
+    const result = await processDueScheduledSms(supabase, {
+      ...baseOpts,
+      businessId: "biz-1",
+      fetchFn
+    });
+    expect(result.outcomes[0]).toEqual({ id: "sched-1", status: "sent" });
+    expect(rpc).toHaveBeenCalledWith("claim_due_scheduled_sms", {
+      p_limit: SCHEDULED_SMS_BATCH_SIZE,
+      p_business_id: "biz-1"
+    });
+  });
+
   it("sends RCS-first when the tenant has an approved agent (enterprise-only)", async () => {
     const { supabase } = makeSupabase({
       business: { data: { tier: "enterprise" }, error: null },
