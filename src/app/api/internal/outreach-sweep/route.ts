@@ -6,6 +6,12 @@
  *
  * Discovers, drafts, sends, and follows up for every business with
  * Prospecting switched on, see src/lib/outreach/sweep.ts.
+ *
+ * Optional POST JSON body `{ businessId }` scopes the pass to one tenant:
+ * a per-tenant VPS worker posts its own BUSINESS_ID, while the central Edge
+ * bridge posts `{}` and keeps the historical full-fleet pass during migration.
+ * The bearer <redacted> the security boundary; this field is a scope, not an
+ * authorization upgrade, and callers are our own bridges and workers.
  */
 
 import { assertCronAuth } from "@/lib/cron-auth";
@@ -26,9 +32,26 @@ async function runSweep(request: Request): Promise<Response> {
     return errorResponse("FORBIDDEN", "Invalid cron bearer", 403);
   }
 
+  // Scoped pass for a per-tenant VPS worker; absent means the central
+  // full-fleet pass. A missing or unparseable body is the historical `{}`.
+  let businessId: string | undefined;
+  try {
+    const body: unknown = await request.json();
+    if (
+      body &&
+      typeof body === "object" &&
+      typeof (body as { businessId?: unknown }).businessId === "string" &&
+      ((body as { businessId: string }).businessId.trim() !== "")
+    ) {
+      businessId = (body as { businessId: string }).businessId.trim();
+    }
+  } catch {
+    businessId = undefined;
+  }
+
   const startedAt = Date.now();
   try {
-    const result = await processOutreachSweep();
+    const result = await processOutreachSweep({ businessId });
     const durationMs = Date.now() - startedAt;
     // Quiet minutes (every business outside its window, nothing to draft) stay
     // unlogged; notes alone are not news.
