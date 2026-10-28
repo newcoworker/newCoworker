@@ -152,15 +152,20 @@ export type MessengerWorkerSummary = {
   failed: number;
 };
 
-/** Drain up to `limit` queued reply jobs. Never throws per-job. */
+/** Drain up to `limit` queued reply jobs. Never throws per-job.
+ * opts.businessId scopes claims to one tenant (per-tenant VPS worker
+ * passes its own BUSINESS_ID); unset claims across all tenants (central
+ * worker during migration). */
 export async function processMessengerJobs(
-  opts: { limit?: number } = {},
+  opts: { limit?: number; businessId?: string | null } = {},
   deps: MessengerWorkerDeps = {}
 ): Promise<MessengerWorkerSummary> {
   /* c8 ignore start -- production default deps; tests inject explicit deps */
   const reclaimStale = deps.reclaimStale ?? reclaimStaleMessengerJobs;
   const claimJob =
-    deps.claimJob ?? ((workerId: string) => claimMessengerJob(workerId));
+    deps.claimJob ??
+    ((workerId: string) =>
+      claimMessengerJob(workerId, opts.businessId ?? null));
   const getConversation = deps.getConversation ?? getMessengerConversationById;
   const listMessages =
     deps.listMessages ?? ((id: string) => listMessengerMessages(id));

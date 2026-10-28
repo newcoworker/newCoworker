@@ -567,14 +567,19 @@ export async function insertMessengerJob(
   return data as MessengerJobRow;
 }
 
-/** Atomic claim of the next queued job (any tenant); null when drained. */
+/** Atomic claim of the next queued job; null when drained.
+ * businessId scopes the claim to one tenant (per-tenant VPS worker
+ * passes its own BUSINESS_ID); null/undefined claims across all tenants
+ * (central worker during migration). */
 export async function claimMessengerJob(
   workerId: string,
+  businessId?: string | null,
   client?: SupabaseClient
 ): Promise<MessengerJobRow | null> {
   const db = client ?? (await createSupabaseServiceClient());
   const { data, error } = await db.rpc("claim_messenger_job", {
-    p_worker_id: workerId
+    p_worker_id: workerId,
+    p_business_id: businessId ?? null
   });
   if (error) throw new Error(`claimMessengerJob: ${error.message}`);
   const rows = (data as MessengerJobRow[] | null) ?? [];
