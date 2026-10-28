@@ -170,21 +170,47 @@ Three limits interact; the worker must respect all three:
 2. **Resend account rate limits (new risk, addressed by this PR's
    foundation module):** with the shared platform key, N workers
    sending at once burst past Resend's account-level limit where the
-   central sweep never did. Rules, implemented in
-   `lib/resend-backoff.mjs`:
-   - On a 429, PAUSE the whole drain pass; retry the batch next pass.
-     Never mark recipients failed on a rate limit (their claims
-     already moved to `sent`; a failed mark ends their retry life).
+   central sweep never did. Rules (Path B implementer note: the
+   timing/classification half lives in `lib/resend-backoff.mjs`; the
+   re-queue half below is the drain loop's job, because that module
+   is pure and touches no rows):
+   - On a 429, PAUSE the whole drain pass. Never mark recipients
+     failed on a rate limit (a failed mark ends their retry life).
+     But "retry the batch next pass" is NOT automatic, and the old
+     wording of this rule was wrong: the drain query
+     (`listPendingRecipients`, `status = 'pending'`) will never
+     re-list rows whose claims already moved to `sent`, so a bare
+     pause would strand already-claimed-but-unsent recipients as
+     "delivered" forever. Before pausing, the pass MUST explicitly
+     re-queue every claimed-but-unsent recipient in the batch with a
+     status-guarded release (`sent -> pending`, conditional on
+     `status = 'sent'` AND no Resend message id stamped on the row),
+     so the next pass's drain query returns them. The only
+     alternative is to change the drain query itself to include
+     claimed-but-unsent rows for the current pass (same guard: no
+     Resend id stamped); either way, re-queueing must be an explicit
+     step, not something the next pass does on its own.
+   - Release before pausing, as a single guarded batch update, and
+     do not enter the pause until that update commits. Crash
+     handling: a crash between the release and the pause is accepted
+     under the deliberate at-most-once bias, not recovered — any row
+     whose release did not commit stays claimed-but-unsent and is
+     never retried, exactly like a crash mid-send today. The single
+     batch update bounds that loss to the current batch (at most 50
+     recipients per campaign), and a failed release must be logged
+     loudly, never treated as a clean pause.
    - Prefer the server's `Retry-After` header when present and sane;
      else exponential backoff with full jitter
      (`min(max, base * 2^attempt) * random()`), so N workers do not
      retry in lockstep. Cap attempts per pass (default 5); an
-     exhausted pass retries on the next poll interval, never in a
+     exhausted pass releases its claimed-but-unsent rows exactly as
+     above and retries on the next poll interval, never in a
      tight loop.
    - Classify every send error first: `rate_limited` (429) and
-     `transient` (5xx / network) pause and retry; `permanent` (other
-     4xx) follows the central downgrade path; `unknown` fails open
-     toward retry, never toward silently dropping a send.
+     `transient` (5xx / network) pause and re-queue as above, then
+     retry; `permanent` (other 4xx) follows the central downgrade
+     path; `unknown` fails open toward retry, never toward silently
+     dropping a send.
    - If 429s become routine at scale, the lever is per-business
      Resend keys (future hardening), which also splits the
      rate-limit budget and the reputation per tenant.
@@ -214,7 +240,9 @@ Three limits interact; the worker must respect all three:
   Shared-module changes require central + worker tests green.
 - **Load:** simulate N workers against the Resend sandbox key and
   confirm 429s produce pauses, not failures, and no recipient is
-  marked failed by a rate limit.
+  marked failed by a rate limit; also confirm claimed-but-unsent
+  rows are released back to `pending` and drain on the next pass
+  (no recipient stranded in `sent` with no Resend id).
 
 ## Phased plan
 
