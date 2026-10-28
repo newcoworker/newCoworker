@@ -253,13 +253,22 @@ export async function markCoworkerHelloSent(
   return true;
 }
 
-/** Atomic claim of the next runnable job, any channel (0 or 1 row). */
+/**
+ * Atomic claim of the next runnable job, any channel (0 or 1 row).
+ * businessId NULL (the default) claims across every business, the central
+ * worker's behavior; a business id scopes the claim to that tenant only,
+ * which is what a per-tenant VPS worker passes.
+ */
 export async function claimCoworkerJob(
   workerId: string,
-  client?: SupabaseClient
+  client?: SupabaseClient,
+  businessId?: string | null
 ): Promise<CoworkerJobRow | null> {
   const db = client ?? (await createSupabaseServiceClient());
-  const { data, error } = await db.rpc("claim_coworker_job", { p_worker_id: workerId });
+  const { data, error } = await db.rpc("claim_coworker_job", {
+    p_worker_id: workerId,
+    p_business_id: businessId ?? null
+  });
   if (error) throw new Error(`claimCoworkerJob: ${error.message}`);
   const rows = (data ?? []) as CoworkerJobRow[];
   return rows.length > 0 ? rows[0] : null;

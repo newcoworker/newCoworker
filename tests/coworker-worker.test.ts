@@ -77,6 +77,15 @@ describe("draining the queue", () => {
     expect(await processCoworkerJobs(d)).toEqual({ reclaimed: 2, processed: 2, failed: 0 });
   });
 
+  it("scopes claims to one business when businessId is set, and to all when it is not", async () => {
+    const claim = vi.fn(async () => null);
+    await processCoworkerJobs(deps({ claim, businessId: BIZ }));
+    expect(claim).toHaveBeenCalledWith(expect.any(String), undefined, BIZ);
+    const claimUnscoped = vi.fn(async () => null);
+    await processCoworkerJobs(deps({ claim: claimUnscoped }));
+    expect(claimUnscoped).toHaveBeenCalledWith(expect.any(String), undefined, null);
+  });
+
   it("counts a job that ended without answering as failed, not processed", async () => {
     // Both are normal terminal outcomes (switched-off surface, over the
     // cap), but only one of them means somebody got a reply.
