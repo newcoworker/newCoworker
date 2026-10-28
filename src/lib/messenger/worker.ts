@@ -165,7 +165,7 @@ export async function processMessengerJobs(
   const claimJob =
     deps.claimJob ??
     ((workerId: string) =>
-      claimMessengerJob(workerId, opts.businessId ?? null));
+      claimMessengerJob(workerId, undefined, opts.businessId ?? null));
   const getConversation = deps.getConversation ?? getMessengerConversationById;
   const listMessages =
     deps.listMessages ?? ((id: string) => listMessengerMessages(id));
