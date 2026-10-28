@@ -474,5 +474,13 @@ export const VPS_SERVICES: Record<string, VpsServiceSpec> = {
     container: "social-post-worker",
     healthPort: 0, // no HTTP endpoint; health = container running + heartbeat rows
     codeMarker: { file: "worker.mjs", marker: "social-post-worker" }
+  },
+  "scheduled-sms-worker": {
+    key: "scheduled-sms-worker",
+    sourceDir: "vps/scheduled-sms-worker",
+    destDir: "/opt/scheduled-sms-worker",
+    container: "scheduled-sms-worker",
+    healthPort: 0, // no HTTP endpoint; health = container running + heartbeat rows
+    codeMarker: { file: "worker.mjs", marker: "scheduled-sms-worker" }
   }
 };
