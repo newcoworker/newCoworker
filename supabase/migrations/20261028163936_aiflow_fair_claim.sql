@@ -38,14 +38,20 @@
 --   carry over attributes set by ALTER FUNCTION.
 --
 --   Note: the ranked CTE is MATERIALIZED so the window function cannot be
---   inlined into the locking SELECT (PostgreSQL forbids FOR UPDATE in a
+--   inlined into the locking SELECT (the database forbids FOR UPDATE in a
 --   query level that also evaluates a window function). The top-level
 --   SELECT locks rows in round-robin order with SKIP LOCKED, so a batch
 --   still fills up to p_limit with unlocked rows under contention.
---   The locking SELECT rechecks status='queued' and earliest_claim_at
---   itself: the MATERIALIZED CTE is a snapshot, and in READ COMMITTED a
---   concurrent worker could claim a run after the CTE was evaluated. Without
---   the recheck, the second worker would lease the same run again.
+--
+--   The locking SELECT and the UPDATE repeat status = 'queued' and the
+--   earliest_claim_at predicate. The ranked CTE is a snapshot: once another
+--   worker commits its claim, SKIP LOCKED no longer skips that row (the
+--   lock is gone). The engine then rechecks only the locking query's own
+--   WHERE against the new row version (EvalPlanQual). A join on id still
+--   matches a row that is already running, or a row whose quiet-hour
+--   deferral was just pushed into the future, and this function would
+--   lease it again (a second send, and a cleared deferral). The repeated
+--   predicates make that recheck fail. Keep them on the locking query.
 -- ---------------------------------------------------------------------------
 
 create or replace function public.claim_ai_flow_runs(p_limit int default 5)
@@ -83,12 +89,14 @@ begin
       earliest_claim_at = null
   from claimed
   where r.id = claimed.id
+    and r.status = 'queued'
+    and (r.earliest_claim_at is null or r.earliest_claim_at <= now())
   returning r.*;
 end;
 $$;
 
 comment on function public.claim_ai_flow_runs is
-  'Atomically lease up to p_limit queued ai_flow_runs to a worker (FOR UPDATE SKIP LOCKED), flipping queued->running and stamping claimed_at. Fair across businesses: runs are ranked oldest-first within each business and claimed round-robin (oldest per business first), so one business''s bulk backlog cannot starve other businesses'' runs. Skips runs whose earliest_claim_at (quiet-hour deferral) has not passed yet. Mirrors claim_sms_inbound_jobs.';
+  'Atomically lease up to p_limit queued ai_flow_runs to a worker (FOR UPDATE SKIP LOCKED), flipping queued->running and stamping claimed_at. Fair across businesses: runs are ranked oldest-first within each business and claimed round-robin (oldest per business first), so one business''s bulk backlog cannot starve other businesses'' runs. Skips runs whose earliest_claim_at (quiet-hour deferral) has not passed yet. The locking select rechecks status and earliest_claim_at so a row another worker already committed is not leased again. Mirrors claim_sms_inbound_jobs.';
 
 -- CREATE OR REPLACE keeps the function's existing grants, but the
 -- post-revoke convention (tests/migration-grants.test.ts) requires the
