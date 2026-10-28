@@ -53,6 +53,12 @@ const SERVICES = [
     title: "Outreach worker",
     endpoint: "redeploy-outreach-worker",
     blurb: "Prospecting sweep. Phase 1 sends nothing; safe to run anytime."
+  },
+  {
+    key: "messenger-worker",
+    title: "Messenger worker",
+    endpoint: "redeploy-messenger-worker",
+    blurb: "Background worker; safe to run anytime. Scaffolding only: claims no jobs yet."
   }
 ] as const;
 
