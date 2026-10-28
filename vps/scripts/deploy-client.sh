@@ -80,6 +80,18 @@
 #                               API's bearer is ROWBOAT_GATEWAY_TOKEN and the
 #                               tunnel publishes data-<businessId>.<zone> →
 #                               127.0.0.1:8091.
+#   <WORKER>_SRC, optional; staged-repo path for one queue worker
+#                               (e.g. AIFLOW_WORKER_SRC, COWORKER_WORKER_SRC),
+#                               default /opt/newcoworker-repo/vps/<worker>.
+#                               A worker whose source dir is absent is
+#                               skipped, not an error (its scoping PR has
+#                               not landed yet).
+#   AIFLOW_WORKER_POLL_MS, AIFLOW_WORKER_CLAIM_LIMIT,
+#   AIFLOW_WORKER_HEARTBEAT_MS, COWORKER_WORKER_POLL_MS,
+#   COWORKER_WORKER_MAX_JOBS, optional; tuning knobs written into the
+#                               matching worker's .env. All have in-worker
+#                               defaults (5000, 3, 60000, 2000, 8), so unset
+#                               still yields a working worker.
 
 set -euo pipefail
 
@@ -2788,6 +2800,129 @@ AIRENV_EOF
 else
   log "No aiflow-render source at ${AIFLOW_RENDER_SRC}, skipping render sidecar"
 fi
+
+# ------------------------------------------------------------------
+# Per-tenant queue workers (VPS worker fleet).
+#
+# One worker container per queue, each processing ONLY this business's
+# jobs (claims filtered by BUSINESS_ID). This is the provisioning half
+# of the VPS-worker migration: central sweeps drain shared queues for
+# all tenants, so one tenant's bulk backlog can starve every other
+# tenant (Brett's 671-run AiFlow backlog, Oct 28 2026). Per-tenant
+# workers eliminate the shared queue: adding a tenant adds a VPS with
+# its own worker capacity, central load does not grow.
+#
+# Workers deployed here (ALL tiers: every worker is a lightweight
+# polling loop with a 512m mem limit in its own docker-compose.yml,
+# unlike aiflow-render which is skipped on starter):
+#   aiflow-worker          AiFlow runs (PR #2131)
+#   coworker-worker        channel reply jobs (coworker_jobs)
+#   messenger-worker       Facebook Messenger reply jobs
+#   social-post-worker     scheduled Instagram/Facebook posts
+#   email-campaign-worker  bulk email campaigns (Resend)
+#   scheduled-sms-worker   scheduled SMS (Telnyx)
+#   outreach-worker        prospecting outreach sends
+#
+# Same sync model as voice-bridge / chat-worker / aiflow-render: rsync
+# the staged repo source, rewrite .env every deploy (so service-key
+# rotations land), `--force-recreate` so a changed .env restarts the
+# container even when the image layer is cached.
+#
+# ORDER-INDEPENDENCE: each worker's scoping PR lands on its own
+# schedule, so a worker whose source dir is not in the staged repo yet
+# is SKIPPED with a log line, not an error. This section therefore
+# merges independently of the seven scoping PRs: workers appear on new
+# tenants' boxes as their scaffolds land, with no deploy-script change
+# needed per worker.
+#
+# EXISTING tenants do NOT get workers from this script: deploy-client.sh
+# runs at provisioning time only. Existing boxes pick workers up via
+# the fleet redeploy system (one redeploy route per worker, see
+# src/lib/vps/vps-service-redeploy.ts).
+#
+# .env contract (every worker): SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY
+# (the deploy env's SUPABASE_SERVICE_KEY, same rename as chat-worker),
+# BUSINESS_ID (fixed at deploy time; the worker only claims this
+# business's jobs). Worker-specific tuning knobs are optional with
+# in-worker defaults; the two knobs known today are written below, the
+# rest get added as their scoping PRs land.
+# ------------------------------------------------------------------
+QUEUE_WORKERS="aiflow-worker coworker-worker messenger-worker social-post-worker email-campaign-worker scheduled-sms-worker outreach-worker"
+
+for QUEUE_WORKER in ${QUEUE_WORKERS}; do
+  # Per-worker source override, same naming as CHAT_WORKER_SRC /
+  # AIFLOW_RENDER_SRC: e.g. AIFLOW_WORKER_SRC, COWORKER_WORKER_SRC.
+  # Indirect expansion with a default keeps `set -u` happy when the
+  # operator did not export an override.
+  QUEUE_WORKER_SRC_VAR="$(printf '%s' "${QUEUE_WORKER}" | tr 'a-z-' 'A-Z_')_SRC"
+  QUEUE_WORKER_SRC="${!QUEUE_WORKER_SRC_VAR:-/opt/newcoworker-repo/vps/${QUEUE_WORKER}}"
+  QUEUE_WORKER_DEST="/opt/${QUEUE_WORKER}"
+
+  if [[ -d "${QUEUE_WORKER_SRC}" && -f "${QUEUE_WORKER_SRC}/docker-compose.yml" ]]; then
+    log "Syncing ${QUEUE_WORKER} source ${QUEUE_WORKER_SRC} → ${QUEUE_WORKER_DEST}..."
+    mkdir -p "${QUEUE_WORKER_DEST}"
+    if command -v rsync >/dev/null 2>&1; then
+      rsync -a --delete \
+        --exclude ".env" \
+        --exclude "node_modules" \
+        "${QUEUE_WORKER_SRC}/" "${QUEUE_WORKER_DEST}/"
+    else
+      log "rsync not installed; falling back to cp -R (no --delete)"
+      cp -R "${QUEUE_WORKER_SRC}/." "${QUEUE_WORKER_DEST}/"
+    fi
+  fi
+
+  if [[ -f "${QUEUE_WORKER_DEST}/docker-compose.yml" ]]; then
+    log "Starting ${QUEUE_WORKER} from ${QUEUE_WORKER_DEST}..."
+    (
+      cd "${QUEUE_WORKER_DEST}"
+
+      # Worker-specific tuning knobs, written only for workers whose
+      # scaffolds document them. Every knob below has an in-worker
+      # default, so an unset deploy env still yields a working .env;
+      # the :- defaults here match the workers' own defaults. A knob
+      # line is never written empty: an empty value would override the
+      # worker's default with 0/blank (e.g. Number("") is 0, which
+      # would spin a 0ms poll loop).
+      QUEUE_WORKER_EXTRA_ENV=""
+      case "${QUEUE_WORKER}" in
+        aiflow-worker)
+          QUEUE_WORKER_EXTRA_ENV="AIFLOW_WORKER_POLL_MS=${AIFLOW_WORKER_POLL_MS:-5000}
+AIFLOW_WORKER_CLAIM_LIMIT=${AIFLOW_WORKER_CLAIM_LIMIT:-3}
+AIFLOW_WORKER_HEARTBEAT_MS=${AIFLOW_WORKER_HEARTBEAT_MS:-60000}"
+          ;;
+        coworker-worker)
+          QUEUE_WORKER_EXTRA_ENV="COWORKER_WORKER_POLL_MS=${COWORKER_WORKER_POLL_MS:-2000}
+COWORKER_WORKER_MAX_JOBS=${COWORKER_WORKER_MAX_JOBS:-8}"
+          ;;
+      esac
+
+      cat > "${QUEUE_WORKER_DEST}/.env" <<QWENV_EOF
+SUPABASE_URL=${SUPABASE_URL}
+SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_KEY}
+BUSINESS_ID=${BUSINESS_ID}
+QWENV_EOF
+      # Append tuning knobs only when this worker documents them; an
+      # empty expansion here would leave a stray blank line, and a
+      # blank knob line must never be written (see the comment above).
+      if [[ -n "${QUEUE_WORKER_EXTRA_ENV}" ]]; then
+        printf '%s\n' "${QUEUE_WORKER_EXTRA_ENV}" >> "${QUEUE_WORKER_DEST}/.env"
+      fi
+      chmod 600 "${QUEUE_WORKER_DEST}/.env"
+
+      QUEUE_WORKER_PHASE="$(printf '%s' "${QUEUE_WORKER}" | tr '-' '_')"
+      if docker compose up -d --build --force-recreate; then
+        report_progress 99 "${QUEUE_WORKER_PHASE}_ready" "${QUEUE_WORKER} container started"
+        log "${QUEUE_WORKER} started"
+      else
+        log "WARN: ${QUEUE_WORKER} compose failed (its queue will fall back to the central worker)"
+        report_progress 98 "${QUEUE_WORKER_PHASE}_compose_failed" "docker compose up failed"
+      fi
+    )
+  else
+    log "No ${QUEUE_WORKER} source at ${QUEUE_WORKER_SRC} and no prior ${QUEUE_WORKER_DEST}/docker-compose.yml, skipping ${QUEUE_WORKER} (its scoping PR has not landed in the staged repo yet)"
+  fi
+done
 
 # ------------------------------------------------------------------
 # Residency data API + box-local Postgres (enterprise opt-in).
