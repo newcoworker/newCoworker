@@ -187,6 +187,15 @@ This PR is scaffolding + design only. Follow-up work:
    `supabase/functions/ai-flow-worker/index.ts` (~15k lines) to the VPS worker,
    OR extract a shared execution module importable by both. This is the bulk
    of the work; estimate 2-3 PRs (core loop + step types, then edge cases).
+   **Design + foundation landed in the execution-port PR: see
+   [`EXECUTION_PORT_PLAN.md`](EXECUTION_PORT_PLAN.md). Recommendation: import
+   the shared `_shared/` modules directly under Node 24 (proven: the planner
+   and Telnyx client run unmodified) and port only the IO dispatcher, one
+   action kind at a time. The PR also ships a proof-of-concept `send_sms`
+   dispatcher (`src/send-sms-dispatch.mts`, 8 passing `node:test` tests).
+   Phase 2 scope from here: run loop + full `send_sms` + packaging, then
+   comms steps, then AI/browse steps, then voice/control-flow steps, then
+   the HQ pilot.
 3. **Heartbeat table:** Create `aiflow_worker_heartbeats` table + central
    fallback sweeper.
 4. **Service spec + redeploy route:** Add aiflow-worker to
