@@ -1,0 +1,37 @@
+# Per-tenant coworker reply worker.
+#
+# One instance per VPS, processing ONLY that business's coworker_jobs.
+# Provisioned by vps/scripts/deploy-client.sh (or the fleet redeploy system).
+# The .env file written by that script provides BUSINESS_ID, SUPABASE_URL,
+# SUPABASE_SERVICE_ROLE_KEY, and optionally COWORKER_WORKER_* tuning knobs.
+#
+# The worker polls Supabase for queued coworker_jobs where
+# business_id = BUSINESS_ID, claims them via the claim_coworker_job RPC (with
+# business filter), and hands each job to its channel's adapter (Slack,
+# Telegram, etc.) for the Gemini reply turn + provider send. See README.md
+# for the full design.
+#
+# Unlike aiflow-worker, this service polls on a SHORT interval (default 2s):
+# chat replies are latency-sensitive, and the webhook inline kick that wakes
+# the central worker cannot reach a VPS worker (no HTTP endpoint). Polling is
+# the wake mechanism, so the interval is the reply-latency floor.
+#
+# This service is distinct from vps/chat-worker: chat-worker is the
+# Rowboat-based chat agent tooling (availability-guard, email-tool,
+# graph-db-build, memory-capture). coworker-worker is the reply-queue drain
+# for coworker_jobs (channel adapters + Gemini turn + provider send).
+
+services:
+  coworker-worker:
+    build: .
+    image: coworker-worker:local
+    container_name: coworker-worker
+    restart: unless-stopped
+    env_file:
+      - .env
+    # No ports: background worker, health via Supabase heartbeat rows.
+    # No volumes: stateless, all state lives in Supabase.
+    # Memory: reply turns are I/O-bound (Gemini + provider APIs, not local
+    # compute). The 512m cap prevents a runaway turn from OOMing the VPS;
+    # the worker itself is lightweight (polling loop + HTTP client).
+    mem_limit: 512m
