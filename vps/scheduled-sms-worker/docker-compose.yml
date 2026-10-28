@@ -1,0 +1,31 @@
+# Per-tenant scheduled SMS worker.
+#
+# One instance per VPS, sending ONLY that business's scheduled_sms rows.
+# Provisioned by vps/scripts/deploy-client.sh (or the fleet redeploy system).
+# The .env file written by that script provides BUSINESS_ID, SUPABASE_URL,
+# SUPABASE_SERVICE_ROLE_KEY, and the Telnyx platform env (TELNYX_API_KEY,
+# TELNYX_MESSAGING_PROFILE_ID, TELNYX_SMS_FROM_E164 as fallbacks; the
+# per-business messaging profile and sender come from business_telnyx_settings).
+#
+# The worker polls Supabase for due rows where business_id = BUSINESS_ID,
+# claims them via the claim_due_scheduled_sms RPC (with business filter),
+# and sends them through the same gate chain as the central Edge Function.
+# See README.md for the full design.
+#
+# Unlike chat-worker, this service does NOT join the rowboat_default network:
+# SMS dispatch is Supabase + Telnyx API calls, not local Rowboat.
+
+services:
+  scheduled-sms-worker:
+    build: .
+    image: scheduled-sms-worker:local
+    container_name: scheduled-sms-worker
+    restart: unless-stopped
+    env_file:
+      - .env
+    # No ports: background worker, health via Supabase heartbeat rows.
+    # No volumes: stateless, all state lives in Supabase.
+    # Memory: SMS dispatch is I/O-bound (Supabase RPC + Telnyx API calls).
+    # The 512m cap prevents a runaway worker from OOMing the VPS; the worker
+    # itself is lightweight (polling loop + HTTP client).
+    mem_limit: 512m
