@@ -26,9 +26,27 @@ async function runSweep(request: Request): Promise<Response> {
     return errorResponse("FORBIDDEN", "Invalid cron bearer", 403);
   }
 
+  // Optional per-tenant scope for the VPS worker migration: a tenant's VPS
+  // worker POSTs { business_id: <its own BUSINESS_ID> } so its sweep only
+  // touches its own posts. The central pg_cron tick posts no body and stays
+  // fleet-wide. A present-but-malformed business_id is a 400, never a
+  // silent fleet-wide pass: a worker that meant to scope itself must not
+  // accidentally publish for everyone.
+  let businessId: string | undefined;
+  const body = await request.json().catch(() => null);
+  if (body !== null && typeof body === "object" && "business_id" in body) {
+    const raw = (body as { business_id?: unknown }).business_id;
+    if (typeof raw !== "string" || raw.length === 0) {
+      return errorResponse("BAD_REQUEST", "business_id must be a non-empty string", 400);
+    }
+    businessId = raw;
+  }
+
   const startedAt = Date.now();
   try {
-    const result = await processSocialPostSweep();
+    const result = await processSocialPostSweep(
+      businessId ? { businessId } : {}
+    );
     const durationMs = Date.now() - startedAt;
     // Quiet minutes (nothing due, nothing stuck) stay unlogged.
     if (
