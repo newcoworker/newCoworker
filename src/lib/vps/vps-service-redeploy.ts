@@ -420,7 +420,7 @@ export async function redeployVpsService(opts: {
   return { ok: true, commit, archiveSha256, outputTail: tail };
 }
 
-/** Service specs for the three VPS services. */
+/** Service specs for the VPS services. */
 export const VPS_SERVICES: Record<string, VpsServiceSpec> = {
   "voice-bridge": {
     key: "voice-bridge",
@@ -450,5 +450,13 @@ export const VPS_SERVICES: Record<string, VpsServiceSpec> = {
     healthPort: 8080,
     healthPath: "/health",
     codeMarker: { file: "actions.mjs", marker: "click_text_while_present" }
+  },
+  "outreach-worker": {
+    key: "outreach-worker",
+    sourceDir: "vps/outreach-worker",
+    destDir: "/opt/outreach-worker",
+    container: "outreach-worker",
+    healthPort: 0, // no HTTP endpoint; health = heartbeat rows in Supabase
+    codeMarker: { file: "worker.mjs", marker: "outreach-worker" }
   }
 };
