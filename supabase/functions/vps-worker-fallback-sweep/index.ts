@@ -59,7 +59,14 @@ serve(async (req: Request) => {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${cronSecret}`
+        Authorization: `Bearer ${cronSecret}`,
+        // Attribution for public.cron_sweep_runs: marks this run as
+        // pg_cron-driven, so a route that also accepts the same bearer <redacted>
+        // elsewhere cannot mask a dead cron job. See src/lib/cron/sweep-run.ts.
+        "X-Cron-Job": "vps-worker-fallback-sweep",
+        // CSRF gate: src/proxy.ts allows server-to-server bearer <redacted> only
+        // when Origin matches NEXT_PUBLIC_APP_URL.
+        Origin: appUrl
       },
       body: "{}",
       signal: controller.signal
@@ -70,10 +77,15 @@ serve(async (req: Request) => {
       headers: { "Content-Type": "application/json" }
     });
   } catch (err) {
-    return json(
-      { ok: false, error: err instanceof Error ? err.message : String(err) },
-      502
-    );
+    // Log the detail server-side only: the response carries a generic
+    // code, never the error message or stack, so internal details
+    // (target URL shape, fetch internals) do not leak to the caller.
+    const message = err instanceof Error ? err.message : String(err);
+    console.error("vps-worker-fallback-sweep bridge failure", {
+      target,
+      message
+    });
+    return json({ ok: false, error: "bridge_failure" }, 502);
   } finally {
     clearTimeout(timeout);
   }

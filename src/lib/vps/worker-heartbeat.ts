@@ -27,7 +27,7 @@
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { logger } from "@/lib/logger";
 
-export const WORKER_TYPES = [
+const WORKER_TYPES = [
   "aiflow",
   "coworker",
   "messenger",
@@ -37,12 +37,12 @@ export const WORKER_TYPES = [
   "outreach"
 ] as const;
 
-export type VpsWorkerType = (typeof WORKER_TYPES)[number];
+type VpsWorkerType = (typeof WORKER_TYPES)[number];
 
 /** A heartbeat older than this is stale (workers report every 60s). */
-export const STALE_AFTER_MS = 5 * 60 * 1000;
+const STALE_AFTER_MS = 5 * 60 * 1000;
 
-export type VpsWorkerHeartbeatRow = {
+type VpsWorkerHeartbeatRow = {
   business_id: string;
   worker_type: VpsWorkerType;
   last_seen_at: string;
@@ -59,7 +59,7 @@ type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
  * already reads. Add a case here when adding a worker type; the check must
  * match what that type's central sweep would pick up next.
  */
-export async function hasQueuedWork(
+async function hasQueuedWork(
   db: SupabaseClient,
   workerType: VpsWorkerType,
   businessId: string
