@@ -42,6 +42,10 @@
 --   query level that also evaluates a window function). The top-level
 --   SELECT locks rows in round-robin order with SKIP LOCKED, so a batch
 --   still fills up to p_limit with unlocked rows under contention.
+--   The locking SELECT rechecks status='queued' and earliest_claim_at
+--   itself: the MATERIALIZED CTE is a snapshot, and in READ COMMITTED a
+--   concurrent worker could claim a run after the CTE was evaluated. Without
+--   the recheck, the second worker would lease the same run again.
 -- ---------------------------------------------------------------------------
 
 create or replace function public.claim_ai_flow_runs(p_limit int default 5)
@@ -66,6 +70,8 @@ begin
     select r.id
     from public.ai_flow_runs r
     join ranked k on k.id = r.id
+    where r.status = 'queued'
+      and (r.earliest_claim_at is null or r.earliest_claim_at <= now())
     order by k.rn, k.created_at, k.id
     for update of r skip locked
     limit greatest(1, p_limit)
