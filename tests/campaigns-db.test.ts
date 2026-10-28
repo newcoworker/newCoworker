@@ -165,6 +165,26 @@ describe("due/sending scans", () => {
       listSendingCampaigns(makeDb(chain({ data: null, error: { message: "send" } })))
     ).rejects.toThrow(/send/);
   });
+
+  it("scopes both scans to one business when businessId is passed", async () => {
+    const due = chain({ data: [], error: null });
+    await listDueScheduledCampaigns("2026-07-16T00:00:00Z", makeDb(due), BIZ);
+    expect(due.eq).toHaveBeenCalledWith("business_id", BIZ);
+
+    const sending = chain({ data: [], error: null });
+    await listSendingCampaigns(makeDb(sending), BIZ);
+    expect(sending.eq).toHaveBeenCalledWith("business_id", BIZ);
+  });
+
+  it("omits the business filter when businessId is null or undefined", async () => {
+    const due = chain({ data: [], error: null });
+    await listDueScheduledCampaigns("2026-07-16T00:00:00Z", makeDb(due), null);
+    expect(due.eq).not.toHaveBeenCalledWith("business_id", expect.anything());
+
+    const sending = chain({ data: [], error: null });
+    await listSendingCampaigns(makeDb(sending), undefined);
+    expect(sending.eq).not.toHaveBeenCalledWith("business_id", expect.anything());
+  });
 });
 
 describe("default-client paths", () => {

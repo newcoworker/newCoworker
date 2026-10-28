@@ -27,9 +27,23 @@ async function runSweep(request: Request): Promise<Response> {
     return errorResponse("FORBIDDEN", "Invalid cron bearer", 403);
   }
 
+  // Optional per-tenant scope: a VPS worker posts { businessId } so its
+  // sweep only touches its own campaigns. The central pg_cron bridge
+  // posts {} (no businessId = all businesses). Bad JSON fails open to
+  // the central behavior, never to a partial filter.
+  let businessId: string | null = null;
+  try {
+    const body = (await request.json()) as { businessId?: unknown } | null;
+    if (body && typeof body.businessId === "string" && body.businessId.trim()) {
+      businessId = body.businessId.trim();
+    }
+  } catch {
+    businessId = null;
+  }
+
   const startedAt = Date.now();
   try {
-    const result = await processCampaignSweep();
+    const result = await processCampaignSweep({ businessId });
     const durationMs = Date.now() - startedAt;
     // Quiet minutes (nothing due, nothing sending) stay unlogged.
     if (result.promoted || result.sent || result.failed || result.completed || result.errors.length) {

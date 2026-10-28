@@ -209,6 +209,20 @@ describe("unsubscribe tokens", () => {
   });
 });
 
+describe("processCampaignSweep, business scoping", () => {
+  it("threads businessId to both campaign scans", async () => {
+    await processCampaignSweep({ client: {} as never, now: () => NOW, businessId: BIZ });
+    expect(listDue).toHaveBeenCalledWith(expect.any(String), expect.anything(), BIZ);
+    expect(listSending).toHaveBeenCalledWith(expect.anything(), BIZ);
+  });
+
+  it("passes null (all businesses) when businessId is omitted", async () => {
+    await processCampaignSweep({ client: {} as never, now: () => NOW });
+    expect(listDue).toHaveBeenCalledWith(expect.any(String), expect.anything(), null);
+    expect(listSending).toHaveBeenCalledWith(expect.anything(), null);
+  });
+});
+
 describe("processCampaignSweep, promotion", () => {
   it("claims FIRST (single writer), then snapshots a suppressed/de-duped audience", async () => {
     const { db, calls } = makeDb([

@@ -109,6 +109,12 @@ export type CampaignSweepDeps = {
   client?: SupabaseClient;
   sendEmail?: typeof sendOwnerEmail;
   now?: () => Date;
+  /**
+   * Scope the sweep to one tenant. A per-tenant VPS worker passes its own
+   * BUSINESS_ID; the central sweep omits it (all businesses). See
+   * listDueScheduledCampaigns in ./db.
+   */
+  businessId?: string | null;
 };
 
 /** Directory scan bound for the audience snapshot (pre-tag-filter). */
@@ -225,7 +231,8 @@ export async function processCampaignSweep(
   //    recipients_total. A snapshot failure AFTER the claim leaves
   //    snapshotted_at NULL, the drain phase below retries the snapshot
   //    (idempotent) instead of completing the campaign empty.
-  const due = await listDueScheduledCampaigns(now.toISOString(), db);
+  const businessId = deps.businessId ?? null;
+  const due = await listDueScheduledCampaigns(now.toISOString(), db, businessId);
   for (const campaign of due) {
     try {
       // A null lookup is a transient blip (getBusiness collapses errors to
@@ -285,7 +292,7 @@ export async function processCampaignSweep(
   }
 
   // 2) Drain each sending campaign's pending recipients in a bounded batch.
-  const sending = await listSendingCampaigns(db);
+  const sending = await listSendingCampaigns(db, businessId);
   for (const campaign of sending) {
     try {
       const business = await getBusiness(campaign.business_id, db);

@@ -228,32 +228,44 @@ export async function deleteEmailCampaign(
   return Array.isArray(data) && data.length > 0;
 }
 
-/** Campaigns whose send time has passed, oldest first (sweep promotion). */
+/**
+ * Campaigns whose send time has passed, oldest first (sweep promotion).
+ *
+ * `businessId` scopes the scan to one tenant. A per-tenant VPS worker
+ * passes its own BUSINESS_ID so its sweep never touches another tenant's
+ * campaigns; the central sweep passes nothing (all businesses). Without
+ * the filter, one tenant with 20+ due campaigns occupies the whole page
+ * on every pass and starves every other tenant.
+ */
 export async function listDueScheduledCampaigns(
   nowIso: string,
-  client?: SupabaseClient
+  client?: SupabaseClient,
+  businessId?: string | null
 ): Promise<EmailCampaignRow[]> {
   const db = client ?? (await createSupabaseServiceClient());
-  const { data, error } = await db
+  let query = db
     .from("email_campaigns")
     .select()
     .eq("status", "scheduled")
-    .lte("send_at", nowIso)
-    .order("send_at", { ascending: true })
-    .limit(20);
+    .lte("send_at", nowIso);
+  if (businessId) query = query.eq("business_id", businessId);
+  const { data, error } = await query.order("send_at", { ascending: true }).limit(20);
   if (error) throw new Error(`listDueScheduledCampaigns: ${error.message}`);
   return (data ?? []) as EmailCampaignRow[];
 }
 
-/** Campaigns mid-send (the sweep drains their pending recipients). */
-export async function listSendingCampaigns(client?: SupabaseClient): Promise<EmailCampaignRow[]> {
+/**
+ * Campaigns mid-send (the sweep drains their pending recipients).
+ * `businessId` scopes the scan to one tenant; see listDueScheduledCampaigns.
+ */
+export async function listSendingCampaigns(
+  client?: SupabaseClient,
+  businessId?: string | null
+): Promise<EmailCampaignRow[]> {
   const db = client ?? (await createSupabaseServiceClient());
-  const { data, error } = await db
-    .from("email_campaigns")
-    .select()
-    .eq("status", "sending")
-    .order("started_at", { ascending: true })
-    .limit(20);
+  let query = db.from("email_campaigns").select().eq("status", "sending");
+  if (businessId) query = query.eq("business_id", businessId);
+  const { data, error } = await query.order("started_at", { ascending: true }).limit(20);
   if (error) throw new Error(`listSendingCampaigns: ${error.message}`);
   return (data ?? []) as EmailCampaignRow[];
 }
