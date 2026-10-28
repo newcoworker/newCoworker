@@ -169,6 +169,9 @@ const nextConfig: NextConfig = {
     "/api/admin/vps/[businessId]/redeploy-aiflow-render": [
       "./vps/aiflow-render/**/*"
     ],
+    "/api/admin/vps/[businessId]/redeploy-coworker-worker": [
+      "./vps/coworker-worker/**/*"
+    ],
     // Full client redeploy packs the whole vps/ tree from this deployment.
     "/api/internal/admin-ops-worker": [
       "./vps/**/*",
