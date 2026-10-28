@@ -1,0 +1,37 @@
+# Per-tenant Messenger reply worker.
+#
+# One instance per VPS, processing ONLY that business's messenger_jobs.
+# Provisioned by vps/scripts/deploy-client.sh (or the fleet redeploy system).
+# The .env file written by that script provides BUSINESS_ID, SUPABASE_URL,
+# SUPABASE_SERVICE_ROLE_KEY, and optionally MESSENGER_WORKER_* tuning knobs.
+#
+# The worker polls Supabase for queued messenger_jobs where
+# business_id = BUSINESS_ID, claims them via the claim_messenger_job RPC
+# (with business filter), and processes each job exactly like the central
+# worker does today: load conversation + transcript window, gate on Meta's
+# 24-hour standard messaging window, run the Gemini turn, send via the
+# Messenger Send API (page token), then commit atomically. See README.md
+# for the full design.
+#
+# Unlike chat-worker, this service does NOT join the rowboat_default network:
+# Messenger replies are processed via HTTP calls to platform services
+# (Supabase, Meta Graph API, Gemini), not via local Rowboat.
+#
+# Unlike aiflow-worker, this service DOES need low latency: Messenger replies
+# are real-time customer conversations. The poll interval defaults to 5s so a
+# migrated tenant's replies still land promptly (the central webhook inline
+# kick is replaced by this poll loop; see README.md "Webhook flow").
+
+services:
+  messenger-worker:
+    build: .
+    image: messenger-worker:local
+    container_name: messenger-worker
+    restart: unless-stopped
+    env_file:
+      - .env
+    # No ports: background worker, health via Supabase heartbeat rows.
+    # No volumes: stateless, all state lives in Supabase.
+    # Memory: reply jobs are I/O-bound (Gemini + Send API calls, not local
+    # compute). The 512m cap prevents a runaway job from OOMing the VPS.
+    mem_limit: 512m
