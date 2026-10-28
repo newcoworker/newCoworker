@@ -281,7 +281,7 @@ async function race(
   let claimDone: Promise<unknown> = Promise.resolve();
   try {
     const def = await rival.query<{ def: string }>(
-      "select pg_get_functiondef('public.claim_ai_flow_runs(integer)'::regprocedure) as def"
+      "select pg_get_functiondef('public.claim_ai_flow_runs(integer, uuid)'::regprocedure) as def"
     );
     original = def.rows[0]?.def ?? "";
     if (!original) throw new Error("pg_get_functiondef returned an empty body");
@@ -297,7 +297,7 @@ async function race(
     const pidResult = await claimant.query<{ pid: number }>("select pg_backend_pid() as pid");
     const pid = Number(pidResult.rows[0]?.pid);
     const claimPromise = claimant.query<{ id: string }>(
-      "select id::text as id from public.claim_ai_flow_runs(5)"
+      "select id::text as id from public.claim_ai_flow_runs(5, NULL)"
     );
     claimDone = claimPromise;
 
