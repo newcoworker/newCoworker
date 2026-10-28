@@ -44,6 +44,12 @@ export type CoworkerWorkerDeps = {
   claim?: typeof claimCoworkerJob;
   fail?: typeof failCoworkerJob;
   adapterFor?: typeof coworkerAdapterFor;
+  /**
+   * Scopes every claim to one tenant. NULL (the default) keeps the central
+   * worker's all-business claim; a per-tenant VPS worker passes its own
+   * business id so its flood can never starve another tenant's replies.
+   */
+  businessId?: string | null;
 };
 
 export async function processCoworkerJobs(
@@ -73,7 +79,7 @@ export async function processCoworkerJobs(
   for (let i = 0; i < MAX_JOBS_PER_RUN; i += 1) {
     let job: CoworkerJobRow | null;
     try {
-      job = await claim(workerId);
+      job = await claim(workerId, undefined, deps.businessId ?? null);
     } catch (err) {
       logger.error("coworker-worker: claim failed", {
         error: err instanceof Error ? err.message : String(err)

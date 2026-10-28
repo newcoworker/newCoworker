@@ -268,6 +268,21 @@ describe("job primitives", () => {
     expect(await claimCoworkerJob("w1")).toBeNull();
   });
 
+  it("passes the business filter to the claim RPC, defaulting to null", async () => {
+    const rpc = vi.fn(async () => ({ data: [{ id: "job-1" }], error: null }));
+    await claimCoworkerJob("w1", { from: vi.fn(), rpc } as never, BIZ);
+    expect(rpc).toHaveBeenCalledWith("claim_coworker_job", {
+      p_worker_id: "w1",
+      p_business_id: BIZ
+    });
+    const rpcUnscoped = vi.fn(async () => ({ data: [], error: null }));
+    await claimCoworkerJob("w1", { from: vi.fn(), rpc: rpcUnscoped } as never);
+    expect(rpcUnscoped).toHaveBeenCalledWith("claim_coworker_job", {
+      p_worker_id: "w1",
+      p_business_id: null
+    });
+  });
+
   it("completes via RPC and throws on errors", async () => {
     const db = makeDb([], [{ data: 9, error: null }]);
     await completeCoworkerJob(
