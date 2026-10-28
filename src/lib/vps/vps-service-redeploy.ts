@@ -456,7 +456,7 @@ export const VPS_SERVICES: Record<string, VpsServiceSpec> = {
     sourceDir: "vps/outreach-worker",
     destDir: "/opt/outreach-worker",
     container: "outreach-worker",
-    healthPort: 0, // no HTTP endpoint; health = heartbeat rows in Supabase
+    healthPort: 0, // no HTTP endpoint; health = container running (scoping: heartbeat rows in Supabase in later phases)
     codeMarker: { file: "worker.mjs", marker: "outreach-worker" }
   }
 };

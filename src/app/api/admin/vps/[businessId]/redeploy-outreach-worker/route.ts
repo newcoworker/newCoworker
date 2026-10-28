@@ -8,7 +8,12 @@
  * is preserved.
  *
  * The outreach-worker is a background worker (no HTTP endpoint); health is
- * reported via heartbeat rows in Supabase, not a health port.
+ * reported via heartbeat rows in Supabase, not a health port (Phase 1
+ * reports health as container running, same as chat-worker, until the
+ * heartbeat phase lands).
+ *
+ * The rebuild is quick and safe to run anytime. Phase 1 sends nothing, so a
+ * redeploy cannot change any tenant's sending behavior.
  */
 import { handleServiceRedeploy, serviceSpec } from "@/lib/vps/redeploy-shared";
 
