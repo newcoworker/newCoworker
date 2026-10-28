@@ -1,0 +1,32 @@
+# Per-tenant email campaign sender worker.
+#
+# One instance per VPS, sending ONLY that business's email campaigns.
+# Provisioned by vps/scripts/deploy-client.sh (or the fleet redeploy system).
+# The .env file written by that script provides BUSINESS_ID, SUPABASE_URL,
+# SUPABASE_SERVICE_ROLE_KEY, RESEND_API_KEY, and optionally
+# EMAIL_CAMPAIGN_WORKER_* tuning knobs.
+#
+# The worker promotes due scheduled campaigns for its own business_id,
+# snapshots their audiences, and drains pending recipients in bounded
+# batches via Resend, mirroring src/lib/campaigns/send.ts. See README.md
+# for the full design.
+#
+# Unlike chat-worker, this service does NOT join the rowboat_default network:
+# campaign sends are plain HTTPS calls to Supabase and Resend, not local
+# Rowboat traffic.
+
+services:
+  email-campaign-worker:
+    build: .
+    image: email-campaign-worker:local
+    container_name: email-campaign-worker
+    restart: unless-stopped
+    env_file:
+      - .env
+    # No ports: background worker, health via Supabase heartbeat rows.
+    # No volumes: stateless, all state lives in Supabase.
+    # Memory: campaign sends are I/O-bound (Supabase + Resend HTTPS calls,
+    # HTML rendering in memory). The 512m cap prevents a runaway batch
+    # from OOMing the VPS; the worker itself is lightweight (poll loop +
+    # HTTP client).
+    mem_limit: 512m
