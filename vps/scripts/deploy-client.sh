@@ -80,6 +80,14 @@
 #                               API's bearer is ROWBOAT_GATEWAY_TOKEN and the
 #                               tunnel publishes data-<businessId>.<zone> →
 #                               127.0.0.1:8091.
+#   AIFLOW_WORKER_SRC, optional; path on VPS to copy aiflow-worker source
+#                               from (default: /opt/newcoworker-repo/vps/aiflow-worker).
+#   AIFLOW_WORKER_POLL_MS, optional; queued-run poll interval in ms
+#                               (default 5000, see vps/aiflow-worker/worker.mjs).
+#   AIFLOW_WORKER_CLAIM_LIMIT, optional; runs claimed per poll batch
+#                               (default 3, same as the central worker today).
+#   AIFLOW_WORKER_HEARTBEAT_MS, optional; heartbeat interval in ms
+#                               (default 60000).
 
 set -euo pipefail
 
@@ -2989,6 +2997,88 @@ RBTMR_EOF
   )
 else
   log "WARN: DATA_RESIDENCY_ENABLED=true but no data-api source at ${DATA_API_SRC}, skipping"
+fi
+
+# ------------------------------------------------------------------
+# AiFlow run worker (per-tenant VPS worker).
+#
+# Processes ONLY this tenant's ai_flow_runs (claim filter on BUSINESS_ID),
+# eliminating the shared central queue where one tenant's bulk campaign
+# could starve every other tenant (Oct 28, 2026: Brett's 671-run BA Fitness
+# backlog blocked Amy's HomeLight referral, a KYP lead, HQ prospects, and
+# Brian's Ramon Hayes call). See vps/aiflow-worker/README.md (PR #2131)
+# for the full design, and PR #2130 for the fair-claim stopgap in the
+# central worker.
+#
+# ALL TIERS get the worker: it is lightweight (512m mem limit in
+# docker-compose.yml, polling loop + HTTP client), unlike aiflow-render
+# which is skipped on starter. A starter tenant flooding its own queue
+# only saturates its own VPS, never another tenant's.
+#
+# SCAFFOLDING PHASE: the worker container builds and starts but does NOT
+# yet claim or execute runs (see the scaffold note in worker.mjs); run
+# processing still goes through the central Edge Function. Deploying it
+# now is safe (it just logs heartbeats) and means new tenants are already
+# provisioned when execution lands in a follow-up PR.
+#
+# Same sync model as voice-bridge / chat-worker: rsync from the staged
+# repo source, rewrite .env every deploy (so SUPABASE_SERVICE_KEY
+# rotations land), `--force-recreate` so a changed .env restarts the
+# container even when the image layer is cached. The fleet redeploy route
+# (src/app/api/admin/vps/[businessId]/redeploy-aiflow-worker/route.ts)
+# PRESERVES the box's .env; this script is the only writer, and only at
+# provision/redeploy time. Existing tenants are NOT touched by this
+# section: they get the worker via that fleet redeploy route, not via
+# a re-run of this script.
+# ------------------------------------------------------------------
+AIFLOW_WORKER_SRC="${AIFLOW_WORKER_SRC:-/opt/newcoworker-repo/vps/aiflow-worker}"
+AIFLOW_WORKER_DEST="/opt/aiflow-worker"
+
+if [[ -d "${AIFLOW_WORKER_SRC}" && -f "${AIFLOW_WORKER_SRC}/docker-compose.yml" ]]; then
+  log "Syncing aiflow-worker source ${AIFLOW_WORKER_SRC} → ${AIFLOW_WORKER_DEST}..."
+  mkdir -p "${AIFLOW_WORKER_DEST}"
+  if command -v rsync >/dev/null 2>&1; then
+    rsync -a --delete \
+      --exclude ".env" \
+      --exclude "node_modules" \
+      "${AIFLOW_WORKER_SRC}/" "${AIFLOW_WORKER_DEST}/"
+  else
+    log "rsync not installed; falling back to cp -R (no --delete)"
+    cp -R "${AIFLOW_WORKER_SRC}/." "${AIFLOW_WORKER_DEST}/"
+  fi
+fi
+
+if [[ -f "${AIFLOW_WORKER_DEST}/docker-compose.yml" ]]; then
+  log "Starting aiflow-worker from ${AIFLOW_WORKER_DEST}..."
+  (
+    cd "${AIFLOW_WORKER_DEST}"
+
+    # Tuning knobs use `:-` defaults, never bare expansion: worker.mjs
+    # reads these with `Number(process.env.X ?? default)`, and an empty
+    # .env value would parse as Number("") = 0 (a 0ms poll busy-loop),
+    # so an unset knob MUST land as its default, not as an empty line.
+    # SUPABASE_SERVICE_KEY is the deploy env name; the worker reads it as
+    # SUPABASE_SERVICE_ROLE_KEY, same rename as chat-worker's .env.
+    cat > "${AIFLOW_WORKER_DEST}/.env" <<AWENV_EOF
+SUPABASE_URL=${SUPABASE_URL}
+SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_KEY}
+BUSINESS_ID=${BUSINESS_ID}
+AIFLOW_WORKER_POLL_MS=${AIFLOW_WORKER_POLL_MS:-5000}
+AIFLOW_WORKER_CLAIM_LIMIT=${AIFLOW_WORKER_CLAIM_LIMIT:-3}
+AIFLOW_WORKER_HEARTBEAT_MS=${AIFLOW_WORKER_HEARTBEAT_MS:-60000}
+AWENV_EOF
+    chmod 600 "${AIFLOW_WORKER_DEST}/.env"
+
+    if docker compose up -d --build --force-recreate; then
+      report_progress 99 "aiflow_worker_ready" "aiflow-worker container started"
+      log "aiflow-worker started"
+    else
+      log "WARN: aiflow-worker compose failed (AiFlow runs still process via the central Edge Function)"
+      report_progress 98 "aiflow_worker_compose_failed" "docker compose up failed"
+    fi
+  )
+else
+  log "No ${AIFLOW_WORKER_DEST}/docker-compose.yml and no source at ${AIFLOW_WORKER_SRC}, skipping aiflow-worker container (AiFlow runs continue via the central Edge Function until provisioned)"
 fi
 
 log "=== Client deployment complete: ${BUSINESS_ID} ==="

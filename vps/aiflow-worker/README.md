@@ -105,10 +105,29 @@ Follows the existing fleet redeploy pattern:
    the aiflow-worker redeploy endpoint is called per-tenant like the other
    services (voice-bridge, chat-worker, aiflow-render).
 
-4. **Provisioning** (`vps/scripts/deploy-client.sh`): add aiflow-worker to the
-   set of containers deployed for new tenants. Starter tier: include it (the
-   worker is lightweight, 512m mem limit, unlike aiflow-render which needs
-   1536m and is skipped on kvm1). All tiers get the worker.
+4. **Provisioning** (`vps/scripts/deploy-client.sh`): the deploy script's
+   "AiFlow run worker" section syncs `vps/aiflow-worker` to `/opt/aiflow-worker`,
+   writes its `.env`, and starts the container with `--force-recreate` for
+   every NEW tenant, on ALL tiers (the worker is lightweight, 512m mem limit,
+   unlike aiflow-render which needs 1536m and is skipped on kvm1). Existing
+   tenants are NOT provisioned by re-running the deploy script: they get the
+   worker via the fleet redeploy route in (2), which preserves the box's
+   existing `.env`.
+
+   `.env` variables written by the deploy script (required):
+   - `SUPABASE_URL` - central Supabase project URL
+   - `SUPABASE_SERVICE_ROLE_KEY` - service role key (deploy env name:
+     `SUPABASE_SERVICE_KEY`, renamed on write like chat-worker's `.env`)
+   - `BUSINESS_ID` - this VPS's business; the worker ONLY claims runs for
+     this ID
+   - `AIFLOW_WORKER_POLL_MS` (default 5000), `AIFLOW_WORKER_CLAIM_LIMIT`
+     (default 3), `AIFLOW_WORKER_HEARTBEAT_MS` (default 60000) - tuning
+     knobs, written with defaults (never empty: an empty value would parse
+     as `Number("") = 0` in worker.mjs).
+
+   Versioning is via `package.json` (`0.1.0`) plus the fleet redeploy
+   codeMarker (`worker.mjs` contains `aiflow-worker`); there is no separate
+   `WORKER_VERSION` env var.
 
 ## Fallback strategy: what if a tenant's VPS is down?
 
@@ -189,10 +208,11 @@ This PR is scaffolding + design only. Follow-up work:
    of the work; estimate 2-3 PRs (core loop + step types, then edge cases).
 3. **Heartbeat table:** Create `aiflow_worker_heartbeats` table + central
    fallback sweeper.
-4. **Service spec + redeploy route:** Add aiflow-worker to
-   `vps-service-redeploy.ts` and create the redeploy route (scaffolded in this
-   PR's description, not yet implemented).
-5. **Deploy script:** Add aiflow-worker to `vps/scripts/deploy-client.sh`.
+4. **Service spec + redeploy route:** Done in PR #2131 (`aiflow-worker`
+   entry in `vps-service-redeploy.ts`, destDir `/opt/aiflow-worker`, plus
+   the `redeploy-aiflow-worker` route).
+5. **Deploy script:** Done in the deploy-script follow-up PR (this README's
+   Deployment section documents it).
 6. **Central claim exclusion:** Modify the central Edge Function to skip
    tenants with active VPS workers (to avoid double-claiming during migration).
 7. **Testing:** End-to-end test on a staging VPS before Phase 2 rollout.
