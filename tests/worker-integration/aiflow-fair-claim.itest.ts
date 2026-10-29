@@ -92,7 +92,7 @@ describe("claim_ai_flow_runs fair lease", () => {
 
   async function seedRuns(
     businessId: string,
-    rows: Array<{ createdAt: string; earliest?: string }>
+    rows: Array<{ createdAt: string; earliest?: string; urgent?: boolean }>
   ): Promise<string[]> {
     const flowId = await createFlow(db, businessId, { version: 1 });
     const ids: string[] = [];
@@ -100,7 +100,8 @@ describe("claim_ai_flow_runs fair lease", () => {
       ids.push(
         await enqueueRun(db, flowId, businessId, { channel: "sms" }, {}, {
           created_at: row.createdAt,
-          ...(row.earliest ? { earliest_claim_at: row.earliest } : {})
+          ...(row.earliest ? { earliest_claim_at: row.earliest } : {}),
+          ...(row.urgent ? { is_urgent: true } : {})
         })
       );
     }
@@ -109,6 +110,15 @@ describe("claim_ai_flow_runs fair lease", () => {
 
   async function claim(limit: number): Promise<ClaimedRun[]> {
     const { data, error } = await db.rpc("claim_ai_flow_runs", { p_limit: limit });
+    if (error) throw new Error(`claim_ai_flow_runs: ${error.message}`);
+    return (data ?? []) as ClaimedRun[];
+  }
+
+  async function claimCapped(limit: number, cap: number | null): Promise<ClaimedRun[]> {
+    const { data, error } = await db.rpc("claim_ai_flow_runs", {
+      p_limit: limit,
+      p_max_in_flight_per_business: cap
+    });
     if (error) throw new Error(`claim_ai_flow_runs: ${error.message}`);
     return (data ?? []) as ClaimedRun[];
   }
@@ -174,6 +184,73 @@ describe("claim_ai_flow_runs fair lease", () => {
     const leased = await runRow(bulkIds[0]);
     expect(leased.status).toBe("running");
     expect(leased.attempt_count).toBe(1);
+  });
+
+  it("claims urgent runs before non-urgent runs, round-robin within each priority", async () => {
+    await drainQueued();
+    const bulk = await business("Priority bulk non-urgent");
+    const urgentA = await business("Priority urgent A");
+    const urgentB = await business("Priority urgent B");
+    const bulkIds = await seedRuns(bulk, [
+      { createdAt: at(0) },
+      { createdAt: at(1_000) },
+      { createdAt: at(2_000) }
+    ]);
+    const [urgentAId] = await seedRuns(urgentA, [{ createdAt: at(60_000), urgent: true }]);
+    const [urgentBId] = await seedRuns(urgentB, [{ createdAt: at(61_000), urgent: true }]);
+    // The bulk business's non-urgent runs are oldest, but the priority
+    // lane must still take both urgent runs first.
+    const first = await claim(4);
+    expect(new Set(first.map((row) => row.id))).toEqual(
+      new Set([urgentAId, urgentBId, bulkIds[0], bulkIds[1]])
+    );
+    expect(first.every((row) => row.status === "running")).toBe(true);
+  });
+
+  it("round-robins urgent runs across businesses instead of draining one business", async () => {
+    await drainQueued();
+    const urgentA = await business("Priority fairness A");
+    const urgentB = await business("Priority fairness B");
+    const aIds = await seedRuns(urgentA, [
+      { createdAt: at(0), urgent: true },
+      { createdAt: at(1_000), urgent: true }
+    ]);
+    const bIds = await seedRuns(urgentB, [
+      { createdAt: at(2_000), urgent: true },
+      { createdAt: at(3_000), urgent: true }
+    ]);
+    const first = await claim(3);
+    expect(new Set(first.map((row) => row.id))).toEqual(
+      new Set([aIds[0], bIds[0], aIds[1]])
+    );
+  });
+
+  it("claims nothing for a business at its bulk cap while another business below its cap still claims", async () => {
+    await drainQueued();
+    const capped = await business("Bulk cap capped");
+    const free = await business("Bulk cap free");
+    const flowId = await createFlow(db, capped, { version: 1 });
+    // Two runs already in flight for the capped business, plus queued work.
+    for (let i = 0; i < 2; i += 1) {
+      await db.from("ai_flow_runs").insert({
+        flow_id: flowId,
+        business_id: capped,
+        status: "running",
+        context: { trigger: { channel: "sms" }, vars: {} },
+        created_at: at(10_000 + i)
+      });
+    }
+    const cappedIds = await seedRuns(capped, [
+      { createdAt: at(0) },
+      { createdAt: at(1_000) }
+    ]);
+    const [freeId] = await seedRuns(free, [{ createdAt: at(2_000) }]);
+    const first = await claimCapped(10, 2);
+    expect(first.map((row) => row.id)).toEqual([freeId]);
+    expect(first.map((row) => row.id)).not.toContain(cappedIds[0]);
+    // Under the default cap (10) the capped business is claimable again.
+    const second = await claim(10);
+    expect(new Set(second.map((row) => row.id))).toEqual(new Set(cappedIds));
   });
 
   it("does not lease a run another worker committed while this claim was ranking", async () => {
@@ -281,7 +358,7 @@ async function race(
   let claimDone: Promise<unknown> = Promise.resolve();
   try {
     const def = await rival.query<{ def: string }>(
-      "select pg_get_functiondef('public.claim_ai_flow_runs(integer, uuid)'::regprocedure) as def"
+      "select pg_get_functiondef('public.claim_ai_flow_runs(integer, uuid, integer)'::regprocedure) as def"
     );
     original = def.rows[0]?.def ?? "";
     if (!original) throw new Error("pg_get_functiondef returned an empty body");
