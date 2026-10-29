@@ -474,13 +474,5 @@ export const VPS_SERVICES: Record<string, VpsServiceSpec> = {
     container: "social-post-worker",
     healthPort: 0, // no HTTP endpoint; health = container running + heartbeat rows
     codeMarker: { file: "worker.mjs", marker: "social-post-worker" }
-  },
-  "aiflow-worker": {
-    key: "aiflow-worker",
-    sourceDir: "vps/aiflow-worker",
-    destDir: "/opt/aiflow-worker",
-    container: "aiflow-worker",
-    healthPort: 0, // no HTTP endpoint; health = container running + heartbeat rows
-    codeMarker: { file: "worker.mjs", marker: "aiflow-worker" }
   }
 };
