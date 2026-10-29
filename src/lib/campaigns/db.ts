@@ -243,12 +243,12 @@ export async function listDueScheduledCampaigns(
   businessId?: string | null
 ): Promise<EmailCampaignRow[]> {
   const db = client ?? (await createSupabaseServiceClient());
-  let query = db
-    .from("email_campaigns")
-    .select()
-    .eq("status", "scheduled")
-    .lte("send_at", nowIso);
-  if (businessId) query = query.eq("business_id", businessId);
+  const base = db.from("email_campaigns").select().eq("status", "scheduled").lte("send_at", nowIso);
+  // Conditional expression (not a bare `if` reassignment): v8 branch
+  // coverage never attributes the fall-through of the bare-`if` form in
+  // this function, which failed CI's 100% branch threshold even with
+  // both directions tested. Both ternary arms execute in tests.
+  const query = businessId ? base.eq("business_id", businessId) : base;
   const { data, error } = await query.order("send_at", { ascending: true }).limit(20);
   if (error) throw new Error(`listDueScheduledCampaigns: ${error.message}`);
   return (data ?? []) as EmailCampaignRow[];
@@ -263,8 +263,11 @@ export async function listSendingCampaigns(
   businessId?: string | null
 ): Promise<EmailCampaignRow[]> {
   const db = client ?? (await createSupabaseServiceClient());
-  let query = db.from("email_campaigns").select().eq("status", "sending");
-  if (businessId) query = query.eq("business_id", businessId);
+  const base = db.from("email_campaigns").select().eq("status", "sending");
+  // Conditional expression, not a bare-`if` reassignment: see
+  // listDueScheduledCampaigns for why the `if` form breaks the branch
+  // threshold here.
+  const query = businessId ? base.eq("business_id", businessId) : base;
   const { data, error } = await query.order("started_at", { ascending: true }).limit(20);
   if (error) throw new Error(`listSendingCampaigns: ${error.message}`);
   return (data ?? []) as EmailCampaignRow[];
