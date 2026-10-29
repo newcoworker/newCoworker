@@ -27,9 +27,41 @@ async function runSweep(request: Request): Promise<Response> {
     return errorResponse("FORBIDDEN", "Invalid cron bearer", 403);
   }
 
+  // Optional per-tenant scope: a VPS worker posts { businessId } so its
+  // sweep only touches its own campaigns. The central pg_cron bridge
+  // posts {} (no businessId = all businesses). A present-but-malformed
+  // businessId is a 400, never a silent fleet-wide pass: a worker that
+  // meant to scope itself must not accidentally sweep every tenant.
+  // Only a cleanly absent businessId (empty body, a JSON null body, or
+  // an object without the businessId key) means the central
+  // all-businesses sweep. A non-empty body that is not parseable JSON,
+  // is not a JSON object, or carries a non-string or blank businessId
+  // is a 400.
+  let businessId: string | null = null;
+  const rawBody = await request.text();
+  if (rawBody.trim() !== "") {
+    let body: unknown;
+    try {
+      body = JSON.parse(rawBody);
+    } catch {
+      return errorResponse("VALIDATION_ERROR", "Invalid JSON body", 400);
+    }
+    if (body === null) {
+      businessId = null;
+    } else if (typeof body !== "object" || Array.isArray(body)) {
+      return errorResponse("VALIDATION_ERROR", "Expected a JSON object body", 400);
+    } else if ("businessId" in body) {
+      const raw = (body as { businessId?: unknown }).businessId;
+      if (typeof raw !== "string" || raw.trim() === "") {
+        return errorResponse("VALIDATION_ERROR", "businessId must be a non-empty string", 400);
+      }
+      businessId = raw.trim();
+    }
+  }
+
   const startedAt = Date.now();
   try {
-    const result = await processCampaignSweep();
+    const result = await processCampaignSweep({ businessId });
     const durationMs = Date.now() - startedAt;
     // Quiet minutes (nothing due, nothing sending) stay unlogged.
     if (result.promoted || result.sent || result.failed || result.completed || result.errors.length) {
