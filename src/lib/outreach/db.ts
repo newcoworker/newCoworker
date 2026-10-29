@@ -225,8 +225,12 @@ export async function listActiveOutreachSettings(
   businessId?: string
 ): Promise<OutreachSettingsRow[]> {
   const db = client ?? (await createSupabaseServiceClient());
-  const query = db.from("outreach_settings").select().neq("mode", "off");
-  if (businessId) query.eq("business_id", businessId);
+  // Ternary, not an if: a fall-through `if` leaves v8-to-istanbul with no
+  // distinct else block to credit, so the 100% branch gate reports the
+  // fleet path as uncovered even though tests exercise it. Both ternary
+  // arms are real expressions, so both paths are counted.
+  const base = db.from("outreach_settings").select().neq("mode", "off");
+  const query = businessId ? base.eq("business_id", businessId) : base;
   const { data, error } = await query
     .order("business_id", { ascending: true })
     .range(offset, offset + OUTREACH_ACTIVE_PAGE_SIZE - 1);

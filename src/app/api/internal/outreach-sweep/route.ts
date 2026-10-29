@@ -12,6 +12,14 @@
  * bridge posts `{}` and keeps the historical full-fleet pass during migration.
  * The bearer <redacted> the security boundary; this field is a scope, not an
  * authorization upgrade, and callers are our own bridges and workers.
+ *
+ * The scope fails closed, never open: only an absent/empty body, or an
+ * object with no `businessId` key, means the full-fleet pass. A body that
+ * is present but unparseable, not a JSON object, or carries a present-but-
+ * invalid `businessId` (wrong type, empty, whitespace-only) is a 400, so a
+ * worker that meant to scope itself can never silently sweep the fleet.
+ * A lone snake_case `business_id` key is likewise a 400: it is almost
+ * certainly a misspelled scope intent, not a fleet-wide request.
  */
 
 import { assertCronAuth } from "@/lib/cron-auth";
@@ -33,20 +41,40 @@ async function runSweep(request: Request): Promise<Response> {
   }
 
   // Scoped pass for a per-tenant VPS worker; absent means the central
-  // full-fleet pass. A missing or unparseable body is the historical `{}`.
+  // full-fleet pass. Fail closed: only an absent/empty body, or an object
+  // with no businessId key, means the fleet. Anything present-but-malformed
+  // is a 400, never a silent widening to the fleet.
   let businessId: string | undefined;
-  try {
-    const body: unknown = await request.json();
-    if (
-      body &&
-      typeof body === "object" &&
-      typeof (body as { businessId?: unknown }).businessId === "string" &&
-      ((body as { businessId: string }).businessId.trim() !== "")
-    ) {
-      businessId = (body as { businessId: string }).businessId.trim();
+  const rawBody = await request.text();
+  if (rawBody.trim() !== "") {
+    let body: unknown;
+    try {
+      body = JSON.parse(rawBody);
+    } catch {
+      return errorResponse("VALIDATION_ERROR", "Invalid JSON body", 400);
     }
-  } catch {
-    businessId = undefined;
+    if (body === null || typeof body !== "object" || Array.isArray(body)) {
+      return errorResponse("VALIDATION_ERROR", "Expected a JSON object body", 400);
+    }
+    const scope = body as Record<string, unknown>;
+    if ("business_id" in scope && !("businessId" in scope)) {
+      return errorResponse(
+        "VALIDATION_ERROR",
+        "Unknown scope key business_id: use businessId",
+        400
+      );
+    }
+    if ("businessId" in scope) {
+      const raw = scope.businessId;
+      if (typeof raw !== "string" || raw.trim() === "") {
+        return errorResponse(
+          "VALIDATION_ERROR",
+          "businessId must be a non-empty string",
+          400
+        );
+      }
+      businessId = raw.trim();
+    }
   }
 
   const startedAt = Date.now();
