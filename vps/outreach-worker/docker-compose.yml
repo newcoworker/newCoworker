@@ -17,6 +17,11 @@
 # Unlike chat-worker, this service does NOT join the rowboat_default network:
 # outreach works via HTTP calls to platform services (Supabase, Places,
 # Gemini, mailbox providers), not via local Rowboat.
+#
+# Phase 1 (execution port) reads no database and holds no secrets, so the
+# only env it needs is BUSINESS_ID and the pacing settings. Later phases add
+# SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY (see EXECUTION_PORT_PLAN.md).
+# No HTTP endpoint; Phase 1 health = container running, same as chat-worker.
 
 services:
   outreach-worker:
@@ -32,3 +37,9 @@ services:
     # local compute). The 512m cap prevents a runaway pass from OOMing the
     # VPS; the worker itself is lightweight (polling loop + HTTP client).
     mem_limit: 512m
+    # Keep logs bounded, structured JSON, ~150 bytes/line (Phase 1 addition).
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"

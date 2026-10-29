@@ -47,6 +47,12 @@ const SERVICES = [
     title: "AiFlow render",
     endpoint: "redeploy-aiflow-render",
     blurb: "Headless Chromium. Starter boxes do not run it."
+  },
+  {
+    key: "outreach-worker",
+    title: "Outreach worker",
+    endpoint: "redeploy-outreach-worker",
+    blurb: "Prospecting sweep. Phase 1 sends nothing; safe to run anytime."
   }
 ] as const;
 
