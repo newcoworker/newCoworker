@@ -74,6 +74,8 @@ export const SWEEP_EXPECTATIONS: Record<
   // trip the exact-match fleet test and force the entry back here.
   "social-post-sweep": { maxGapMinutes: 15, schedule: "* * * * *" },
   "usage-pack-auto-reload-sweep": { maxGapMinutes: 15, schedule: "* * * * * (+ :07,:22,:37,:52)" },
+  // Every two minutes.
+  "vps-worker-fallback-sweep": { maxGapMinutes: 15, schedule: "*/2 * * * *" },
   // Every five minutes.
   "blog-publish-sweep": { maxGapMinutes: 60, schedule: "*/5 * * * *" },
   "outreach-sweep": { maxGapMinutes: 60, schedule: "*/5 * * * *" },
