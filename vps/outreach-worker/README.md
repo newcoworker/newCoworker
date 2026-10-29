@@ -1,5 +1,37 @@
 # Per-tenant Outreach (Prospecting) worker (VPS service)
 
+## Status: Phase 1 execution port (PR #2142)
+
+Pacing-gate evaluation only. The worker ticks every 5 minutes (matching the
+central pg_cron cadence), evaluates the outbound gate for its tenant, and
+logs the decision. **It sends nothing, reads no database, and holds no
+secrets.** Foundation port: `src/gates.mjs` ports the pure decision logic
+from the central sweep, with tests (`npm test` in this directory).
+See `EXECUTION_PORT_PLAN.md` for the full port plan and what each later
+phase adds. Layout additions over the scoping skeleton:
+
+- `worker.mjs` — tick loop, gate evaluation, structured JSON logs.
+- `src/gates.mjs` — pure pacing gates (send window, daily allowance,
+  follow-up windows, draft budget). No I/O.
+- `src/gates.test.mjs` — `node:test` tests for the gates.
+- `EXECUTION_PORT_PLAN.md` — inventory, port strategy, phased plan, testing
+  strategy, and what stays central.
+
+Run (Phase 1):
+
+```sh
+BUSINESS_ID=<uuid> OUTREACH_MODE=auto BUSINESS_TIMEZONE=America/Phoenix \
+  SEND_WINDOW_START_HOUR=9 SEND_WINDOW_END_HOUR=17 DAILY_CAP=12 \
+  node worker.mjs
+```
+
+Without `BUSINESS_ID` the worker refuses to start: an unscoped outreach
+worker must never exist, because the scope is the whole point.
+Redeploy route: `POST /api/admin/vps/:businessId/redeploy-outreach-worker`
+(admin only, same thin-wrapper pattern as chat-worker). Provisioning via
+`vps/scripts/deploy-client.sh` is follow-up work; see the plan.
+
+
 ## Problem
 
 Prospecting outreach runs centrally: pg_cron every 5 minutes hits the Edge
