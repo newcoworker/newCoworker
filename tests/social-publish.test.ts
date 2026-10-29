@@ -596,7 +596,7 @@ describe("processSocialPostSweep: in-flight resolution", () => {
     listInFlight.mockResolvedValue([inFlight()]);
     const result = await processSocialPostSweep(deps());
     expect(result).toMatchObject({ staled: 1, promoted: 0, published: 0 });
-    expect(listInFlight).toHaveBeenCalledWith(db);
+    expect(listInFlight).toHaveBeenCalledWith(db, undefined);
     expect(containerStatus).not.toHaveBeenCalled();
     expect(transition).toHaveBeenCalledWith(
       BIZ,

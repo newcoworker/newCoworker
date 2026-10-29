@@ -37,7 +37,7 @@ async function runSweep(request: Request): Promise<Response> {
   if (body !== null && typeof body === "object" && "business_id" in body) {
     const raw = (body as { business_id?: unknown }).business_id;
     if (typeof raw !== "string" || raw.length === 0) {
-      return errorResponse("BAD_REQUEST", "business_id must be a non-empty string", 400);
+      return errorResponse("VALIDATION_ERROR", "business_id must be a non-empty string", 400);
     }
     businessId = raw;
   }
