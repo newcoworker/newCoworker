@@ -1753,3 +1753,22 @@ describe("processSocialPostSweep: Instagram publish switch", () => {
     expect(createContainer).toHaveBeenCalledTimes(2);
   });
 });
+
+describe("processSocialPostSweep: business scoping", () => {
+  it("passes businessId through to every scan when given", async () => {
+    await processSocialPostSweep({ ...deps(), businessId: BIZ });
+    expect(listDue).toHaveBeenCalledWith(
+      NOW.toISOString(),
+      db,
+      expect.objectContaining({ businessId: BIZ })
+    );
+    expect(listInFlight).toHaveBeenCalledWith(db, BIZ);
+    expect(listRecheck).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.anything(),
+      db,
+      BIZ
+    );
+  });
+});

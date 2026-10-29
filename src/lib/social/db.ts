@@ -271,13 +271,11 @@ export async function listPublishingPosts(
   businessId?: string
 ): Promise<SocialPostRow[]> {
   const db = client ?? (await createSupabaseServiceClient());
-  let query = db
+  const base = db
     .from("social_posts")
     .select()
     .eq("status", "publishing");
-  if (businessId) {
-    query = query.eq("business_id", businessId);
-  }
+  const query = businessId ? base.eq("business_id", businessId) : base;
   const { data, error } = await query
     .order("started_at", { ascending: true })
     .limit(20);
@@ -303,13 +301,11 @@ export async function listPublishedPostsToRecheck(
   businessId?: string
 ): Promise<SocialPostRow[]> {
   const db = client ?? (await createSupabaseServiceClient());
-  let query = db
+  const base = db
     .from("social_posts")
     .select()
     .eq("status", "published");
-  if (businessId) {
-    query = query.eq("business_id", businessId);
-  }
+  const query = businessId ? base.eq("business_id", businessId) : base;
   const { data, error } = await query
     .is("removed_at", null)
     .not("ig_media_id", "is", null)
