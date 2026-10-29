@@ -482,7 +482,10 @@ describe("job lifecycle RPC wrappers", () => {
   it("claims via claim_messenger_job (row / empty / error)", async () => {
     const rpc = vi.fn().mockResolvedValue({ data: [{ id: "job-1" }], error: null });
     expect((await claimMessengerJob("w1", makeDb(chain(), rpc)))?.id).toBe("job-1");
-    expect(rpc).toHaveBeenCalledWith("claim_messenger_job", { p_worker_id: "w1" });
+    expect(rpc).toHaveBeenCalledWith("claim_messenger_job", {
+      p_worker_id: "w1",
+      p_business_id: null
+    });
 
     const rpcEmpty = vi.fn().mockResolvedValue({ data: [], error: null });
     expect(await claimMessengerJob("w1", makeDb(chain(), rpcEmpty))).toBeNull();
@@ -494,6 +497,31 @@ describe("job lifecycle RPC wrappers", () => {
     await expect(claimMessengerJob("w1", makeDb(chain(), rpcErr))).rejects.toThrow(
       /rpc down/
     );
+  });
+
+  it("passes businessId through as p_business_id (null when unset)", async () => {
+    const rpc = vi.fn().mockResolvedValue({ data: [{ id: "job-1" }], error: null });
+    expect(
+      (await claimMessengerJob("w1", makeDb(chain(), rpc), "biz-123"))?.id
+    ).toBe("job-1");
+    expect(rpc).toHaveBeenCalledWith("claim_messenger_job", {
+      p_worker_id: "w1",
+      p_business_id: "biz-123"
+    });
+
+    const rpcNull = vi.fn().mockResolvedValue({ data: [], error: null });
+    expect(await claimMessengerJob("w1", makeDb(chain(), rpcNull), null)).toBeNull();
+    expect(rpcNull).toHaveBeenCalledWith("claim_messenger_job", {
+      p_worker_id: "w1",
+      p_business_id: null
+    });
+
+    const rpcUnset = vi.fn().mockResolvedValue({ data: [], error: null });
+    expect(await claimMessengerJob("w1", makeDb(chain(), rpcUnset))).toBeNull();
+    expect(rpcUnset).toHaveBeenCalledWith("claim_messenger_job", {
+      p_worker_id: "w1",
+      p_business_id: null
+    });
   });
 
   it("completes via messenger_job_complete and validates the returned id", async () => {
