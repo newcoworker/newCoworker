@@ -212,16 +212,26 @@ export const OUTREACH_ACTIVE_PAGE_SIZE = 200;
  * stamps `last_discovery_at` as it goes, which moves a row's `updated_at`. With
  * a time ordering, rows would reshuffle underneath the pagination mid-pass and
  * a business could be swept twice or skipped entirely. The id is stable.
+ *
+ * Business filter for the per-tenant VPS worker migration: when `businessId`
+ * is given, only that tenant's row is returned, so a VPS worker sweeps its own
+ * business and never the fleet. Central passes nothing (all businesses) during
+ * migration; a VPS worker passes its own BUSINESS_ID. Omitted means the
+ * historical full-fleet pass, so existing callers are unaffected.
  */
 export async function listActiveOutreachSettings(
   client?: SupabaseClient,
-  offset = 0
+  offset = 0,
+  businessId?: string
 ): Promise<OutreachSettingsRow[]> {
   const db = client ?? (await createSupabaseServiceClient());
-  const { data, error } = await db
-    .from("outreach_settings")
-    .select()
-    .neq("mode", "off")
+  // Ternary, not an if: a fall-through `if` leaves v8-to-istanbul with no
+  // distinct else block to credit, so the 100% branch gate reports the
+  // fleet path as uncovered even though tests exercise it. Both ternary
+  // arms are real expressions, so both paths are counted.
+  const base = db.from("outreach_settings").select().neq("mode", "off");
+  const query = businessId ? base.eq("business_id", businessId) : base;
+  const { data, error } = await query
     .order("business_id", { ascending: true })
     .range(offset, offset + OUTREACH_ACTIVE_PAGE_SIZE - 1);
   if (error) throw new Error(`listActiveOutreachSettings: ${error.message}`);
