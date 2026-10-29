@@ -1,5 +1,13 @@
 # AiFlow worker: shared heartbeat wiring
 
+> Retained as design reference only. The per-tenant VPS aiflow-worker
+> itself was removed (its deploy-client.sh provisioning, its redeploy
+> route, its registry entry, and its next.config tracing entry are gone),
+> so no VPS provisions this worker anymore. The shared heartbeat system
+> it describes lives in `vps/worker-heartbeat-protocol.md`, which is the
+> canonical contract; this file keeps only the AiFlow-specific checklist
+> and flag-contract detail that is not spelled out there.
+
 This document is the AiFlow side of the shared VPS worker heartbeat
 system. The heartbeat table and the fallback sweeper themselves live in
 PR #2152 (shared `vps_worker_heartbeats` table, `vps/worker-heartbeat-protocol.md`).
