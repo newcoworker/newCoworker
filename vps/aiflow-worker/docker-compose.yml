@@ -1,0 +1,31 @@
+# Per-tenant AiFlow run worker.
+#
+# One instance per VPS, processing ONLY that business's ai_flow_runs.
+# Provisioned by vps/scripts/deploy-client.sh (or the fleet redeploy system).
+# The .env file written by that script provides BUSINESS_ID, SUPABASE_URL,
+# SUPABASE_SERVICE_ROLE_KEY, and optionally AIFLOW_WORKER_* tuning knobs.
+#
+# The worker polls Supabase for queued runs where business_id = BUSINESS_ID,
+# claims them via the claim_ai_flow_runs RPC (with business filter), and
+# executes them using the same run execution logic as the central Edge
+# Function. See README.md for the full design.
+#
+# Unlike chat-worker, this service does NOT join the rowboat_default network:
+# AiFlow runs execute steps via HTTP calls to platform services (Supabase,
+# Telnyx, Meta, etc.), not via local Rowboat. Browse steps use the tenant's
+# aiflow-render sidecar if present, via its published hostname.
+
+services:
+  aiflow-worker:
+    build: .
+    image: aiflow-worker:local
+    container_name: aiflow-worker
+    restart: unless-stopped
+    env_file:
+      - .env
+    # No ports: background worker, health via Supabase heartbeat rows.
+    # No volumes: stateless, all state lives in Supabase.
+    # Memory: AiFlow runs are mostly I/O-bound (API calls, not local compute).
+    # The 512m cap prevents a runaway run from OOMing the VPS; the worker
+    # itself is lightweight (polling loop + HTTP client).
+    mem_limit: 512m
