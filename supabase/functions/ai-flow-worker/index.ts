@@ -443,6 +443,18 @@ type Supabase = SupabaseClient<any, any, any>;
 
 const MAX_ATTEMPTS = 4;
 const CLAIM_LIMIT = 3;
+// Per-business bulk cap for claim_ai_flow_runs (PR 3, central scheduling
+// part 1): a business at this many running runs claims nothing in a batch,
+// so one tenant's in-flight backlog cannot crowd out others even inside
+// the priority lane. Above CLAIM_LIMIT (3) on purpose, so a healthy queue
+// is never throttled by the cap alone. Overridable without a code change;
+// the SQL default is 10 when a caller omits the parameter.
+const _MAX_IN_FLIGHT_PER_BUSINESS = Number(
+  Deno.env.get("AIFLOW_MAX_IN_FLIGHT_PER_BUSINESS") ?? "10"
+);
+const MAX_IN_FLIGHT_PER_BUSINESS = Number.isFinite(_MAX_IN_FLIGHT_PER_BUSINESS)
+  ? _MAX_IN_FLIGHT_PER_BUSINESS
+  : 10;
 const FETCH_TIMEOUT_MS = 20_000;
 // The /api/internal/aiflow-email-poll and aiflow-calendar-poll routes declare
 // maxDuration = 60; give each kick headroom beyond that so the worker never
@@ -705,7 +717,8 @@ serve(async (req: Request): Promise<Response> => {
   const runsOnly = await isRunsOnlyRequest(req);
   if (runsOnly) {
     const { data: kickClaimed, error: kickErr } = await supabase.rpc("claim_ai_flow_runs", {
-      p_limit: CLAIM_LIMIT
+      p_limit: CLAIM_LIMIT,
+      p_max_in_flight_per_business: MAX_IN_FLIGHT_PER_BUSINESS
     });
     if (kickErr) {
       console.error("claim_ai_flow_runs (kick)", kickErr);
@@ -764,7 +777,8 @@ serve(async (req: Request): Promise<Response> => {
   ]);
 
   const { data: claimed, error: claimErr } = await supabase.rpc("claim_ai_flow_runs", {
-    p_limit: CLAIM_LIMIT
+    p_limit: CLAIM_LIMIT,
+    p_max_in_flight_per_business: MAX_IN_FLIGHT_PER_BUSINESS
   });
   if (claimErr) {
     console.error("claim_ai_flow_runs", claimErr);
