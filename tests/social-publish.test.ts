@@ -596,7 +596,7 @@ describe("processSocialPostSweep: in-flight resolution", () => {
     listInFlight.mockResolvedValue([inFlight()]);
     const result = await processSocialPostSweep(deps());
     expect(result).toMatchObject({ staled: 1, promoted: 0, published: 0 });
-    expect(listInFlight).toHaveBeenCalledWith(db);
+    expect(listInFlight).toHaveBeenCalledWith(db, undefined);
     expect(containerStatus).not.toHaveBeenCalled();
     expect(transition).toHaveBeenCalledWith(
       BIZ,
@@ -1751,5 +1751,24 @@ describe("processSocialPostSweep: Instagram publish switch", () => {
     expect(grants).toHaveBeenCalledTimes(1);
     expect(grants).toHaveBeenCalledWith("page-tok", INSTAGRAM_PUBLISH_PERMISSION);
     expect(createContainer).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("processSocialPostSweep: business scoping", () => {
+  it("passes businessId through to every scan when given", async () => {
+    await processSocialPostSweep({ ...deps(), businessId: BIZ });
+    expect(listDue).toHaveBeenCalledWith(
+      NOW.toISOString(),
+      db,
+      expect.objectContaining({ businessId: BIZ })
+    );
+    expect(listInFlight).toHaveBeenCalledWith(db, BIZ);
+    expect(listRecheck).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.anything(),
+      db,
+      BIZ
+    );
   });
 });

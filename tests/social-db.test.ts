@@ -163,6 +163,48 @@ describe("due / in-flight scans", () => {
       listPublishingPosts(makeDb(chain({ data: null, error: { message: "st" } })))
     ).rejects.toThrow(/st/);
   });
+
+  it("scopes every scan to one business when businessId is given, fleet-wide otherwise", async () => {
+    const due = chain({ data: [{ id: POST }], error: null });
+    await listDueScheduledPosts("2026-07-18T00:00:00Z", makeDb(due), {
+      platforms: ["instagram"],
+      businessId: BIZ
+    });
+    expect(due.eq).toHaveBeenCalledWith("business_id", BIZ);
+
+    const dueFleet = chain({ data: [{ id: POST }], error: null });
+    await listDueScheduledPosts("2026-07-18T00:00:00Z", makeDb(dueFleet), {
+      platforms: ["instagram"]
+    });
+    expect(dueFleet.eq).not.toHaveBeenCalledWith("business_id", expect.anything());
+
+    const inFlight = chain({ data: [], error: null });
+    await listPublishingPosts(makeDb(inFlight), BIZ);
+    expect(inFlight.eq).toHaveBeenCalledWith("business_id", BIZ);
+
+    const inFlightFleet = chain({ data: [], error: null });
+    await listPublishingPosts(makeDb(inFlightFleet));
+    expect(inFlightFleet.eq).not.toHaveBeenCalledWith("business_id", expect.anything());
+
+    const recheck = chain({ data: [], error: null });
+    await listPublishedPostsToRecheck(
+      "2026-07-01T00:00:00Z",
+      "2026-07-18T00:00:00Z",
+      20,
+      makeDb(recheck),
+      BIZ
+    );
+    expect(recheck.eq).toHaveBeenCalledWith("business_id", BIZ);
+
+    const recheckFleet = chain({ data: [], error: null });
+    await listPublishedPostsToRecheck(
+      "2026-07-01T00:00:00Z",
+      "2026-07-18T00:00:00Z",
+      20,
+      makeDb(recheckFleet)
+    );
+    expect(recheckFleet.eq).not.toHaveBeenCalledWith("business_id", expect.anything());
+  });
 });
 
 describe("listDueScheduledPosts publish switches", () => {
