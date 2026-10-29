@@ -216,6 +216,11 @@ async function publishDisabledBusinessIds(
  * whose business turned Post to Facebook off. `requireInstagramPublishEnabled`
  * does the same for Post to Instagram. Those scheduled posts stay scheduled
  * and cannot fill this page ahead of a business that still publishes.
+ *
+ * `businessId` scopes the page to one tenant. A per-tenant VPS worker
+ * passes its own BUSINESS_ID so its sweep never touches another tenant's
+ * posts; the central sweep passes nothing (all businesses) during
+ * migration. Omitting it preserves the current fleet-wide behavior.
  */
 export async function listDueScheduledPosts(
   nowIso: string,
@@ -224,6 +229,7 @@ export async function listDueScheduledPosts(
     platforms: readonly SocialPlatform[];
     requireFacebookPublishEnabled?: boolean;
     requireInstagramPublishEnabled?: boolean;
+    businessId?: string;
   }
 ): Promise<SocialPostRow[]> {
   const db = client ?? (await createSupabaseServiceClient());
@@ -239,6 +245,9 @@ export async function listDueScheduledPosts(
     .select()
     .eq("status", "scheduled")
     .lte("publish_at", nowIso);
+  if (options?.businessId) {
+    query = query.eq("business_id", options.businessId);
+  }
   if (options) {
     query = query.in("platform", [...options.platforms]);
   }
@@ -257,12 +266,17 @@ export async function listDueScheduledPosts(
  * duplicate feed post is worse than a manual retry. Rows older than the
  * stale window that still can't be resolved are dead-lettered.
  */
-export async function listPublishingPosts(client?: SupabaseClient): Promise<SocialPostRow[]> {
+export async function listPublishingPosts(
+  client?: SupabaseClient,
+  businessId?: string
+): Promise<SocialPostRow[]> {
   const db = client ?? (await createSupabaseServiceClient());
-  const { data, error } = await db
+  const base = db
     .from("social_posts")
     .select()
-    .eq("status", "publishing")
+    .eq("status", "publishing");
+  const query = businessId ? base.eq("business_id", businessId) : base;
+  const { data, error } = await query
     .order("started_at", { ascending: true })
     .limit(20);
   if (error) throw new Error(`listPublishingPosts: ${error.message}`);
@@ -283,13 +297,16 @@ export async function listPublishedPostsToRecheck(
   publishedSinceIso: string,
   checkedBeforeIso: string,
   limit: number,
-  client?: SupabaseClient
+  client?: SupabaseClient,
+  businessId?: string
 ): Promise<SocialPostRow[]> {
   const db = client ?? (await createSupabaseServiceClient());
-  const { data, error } = await db
+  const base = db
     .from("social_posts")
     .select()
-    .eq("status", "published")
+    .eq("status", "published");
+  const query = businessId ? base.eq("business_id", businessId) : base;
+  const { data, error } = await query
     .is("removed_at", null)
     .not("ig_media_id", "is", null)
     .gte("published_at", publishedSinceIso)

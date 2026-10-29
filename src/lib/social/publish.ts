@@ -173,6 +173,12 @@ function isAmbiguousGraphError(err: unknown): err is MetaApiError {
 
 export type SocialSweepDeps = {
   client?: SupabaseClient;
+  /**
+   * Scope the whole pass to one tenant. A per-tenant VPS worker passes its
+   * own BUSINESS_ID so its sweep never touches another tenant's posts; the
+   * central sweep omits it (all businesses) during migration.
+   */
+  businessId?: string;
   /** Injectable Graph calls (tests). */
   createContainer?: typeof createInstagramMediaContainer;
   publishMedia?: typeof publishInstagramMedia;
@@ -603,6 +609,7 @@ export async function processSocialPostSweep(
   const loadBlogSettings = deps.loadBlogSettings ?? getBlogSettings;
   const now = deps.now ?? (() => new Date());
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const businessId = deps.businessId;
   /* c8 ignore stop */
   const graph = {
     createContainer,
@@ -672,7 +679,7 @@ export async function processSocialPostSweep(
   // slow image delays a post by ~one cron beat, not the whole stale window.
   const graceCutoffMs = now().getTime() - SOCIAL_PUBLISH_RESUME_GRACE_MINUTES * 60 * 1000;
   const staleCutoffMs = now().getTime() - SOCIAL_PUBLISH_STALE_MINUTES * 60 * 1000;
-  for (const post of await listPublishingPosts(db)) {
+  for (const post of await listPublishingPosts(db, businessId)) {
     try {
       // A null business lookup is a transient blip, leave the row alone.
       const business = await getBusiness(post.business_id, db);
@@ -720,7 +727,8 @@ export async function processSocialPostSweep(
     for (const post of await listDueScheduledPosts(nowIso, db, {
       platforms: [platform],
       ...(platform === "facebook" ? { requireFacebookPublishEnabled: true } : {}),
-      ...(platform === "instagram" ? { requireInstagramPublishEnabled: true } : {})
+      ...(platform === "instagram" ? { requireInstagramPublishEnabled: true } : {}),
+      ...(businessId ? { businessId } : {})
     })) {
       if (post.platform !== platform) continue;
       try {
@@ -838,7 +846,7 @@ export async function processSocialPostSweep(
     }
   }
 
-  await recheckPublishedPosts(db, graph, result, now());
+  await recheckPublishedPosts(db, graph, result, now(), businessId);
 
   return result;
 }
@@ -861,7 +869,8 @@ async function recheckPublishedPosts(
   db: SupabaseClient,
   graph: GraphDeps & { mediaState: typeof getInstagramMediaState },
   result: SocialSweepResult,
-  now: Date
+  now: Date,
+  businessId?: string
 ): Promise<void> {
   const nowIso = now.toISOString();
   const sinceIso = new Date(
@@ -876,7 +885,8 @@ async function recheckPublishedPosts(
       sinceIso,
       checkedBeforeIso,
       SOCIAL_RECHECK_BATCH,
-      db
+      db,
+      businessId
     );
   } catch (err) {
     // A failed listing must never fail the publish sweep that already ran.
