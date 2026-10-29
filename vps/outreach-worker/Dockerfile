@@ -24,9 +24,12 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund
 
-# Branch (execution port) addition: copy src/ too, because worker.mjs
-# imports ./src/gates.mjs. Main's skeleton copied only worker.mjs.
-COPY worker.mjs src/ ./src/
+# Copy worker.mjs to /app (where CMD expects it) and src/ to /app/src
+# (where worker.mjs imports ./src/gates.mjs from). These must be separate
+# COPY lines: a multi-source COPY into ./src/ would put worker.mjs at
+# /app/src/worker.mjs and leave /app/worker.mjs missing, so CMD would fail.
+COPY worker.mjs ./
+COPY src/ ./src/
 
 # Run as the unprivileged `node` user that comes with the base image.
 # The container talks only to Supabase (HTTPS), the Places API, Gemini,
