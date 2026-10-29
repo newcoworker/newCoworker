@@ -172,6 +172,9 @@ const nextConfig: NextConfig = {
     "/api/admin/vps/[businessId]/redeploy-coworker-worker": [
       "./vps/coworker-worker/**/*"
     ],
+    "/api/admin/vps/[businessId]/redeploy-outreach-worker": [
+      "./vps/outreach-worker/**/*"
+    ],
     // Full client redeploy packs the whole vps/ tree from this deployment.
     "/api/internal/admin-ops-worker": [
       "./vps/**/*",
