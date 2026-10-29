@@ -269,6 +269,27 @@ describe("processOutreachSweep: the outer loop", () => {
     expect(result).toMatchObject({ businesses: 0, discovered: 0, drafted: 0, sent: 0 });
   });
 
+  it("sweeps only the given business when businessId is set, for a VPS worker", async () => {
+    // The ledger stub honors the filter the way the real query does: a
+    // filtered page holds at most the one tenant's row.
+    const listSpy = vi.fn(async (_db: unknown, _offset = 0, businessId?: string) =>
+      businessId === BIZ ? [settings()] : []
+    );
+    stubLedger({ listActiveOutreachSettings: listSpy });
+    const result = await processOutreachSweep(baseDeps({ businessId: BIZ }));
+    expect(listSpy).toHaveBeenCalledWith(expect.anything(), 0, BIZ);
+    expect(listSpy).toHaveBeenCalledTimes(1);
+    expect(result.businesses).toBe(1);
+    expect(result.errors).toEqual([]);
+  });
+
+  it("passes no business filter on the central full-fleet pass", async () => {
+    const listSpy = vi.fn(async () => [settings()]);
+    stubLedger({ listActiveOutreachSettings: listSpy });
+    await processOutreachSweep(baseDeps());
+    expect(listSpy).toHaveBeenCalledWith(expect.anything(), 0, undefined);
+  });
+
   it("survives a system-log write that itself fails", async () => {
     stubLedger();
     recordSystemLogSpy.mockRejectedValueOnce(new Error("log down"));

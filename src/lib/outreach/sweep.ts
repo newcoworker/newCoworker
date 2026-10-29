@@ -157,6 +157,13 @@ export type OutreachSweepResult = {
 
 export type OutreachSweepDeps = {
   client?: SupabaseClient;
+  /**
+   * Per-tenant VPS worker scope: when set, the sweep walks only this business
+   * instead of the whole fleet. A VPS worker passes its own BUSINESS_ID; the
+   * central cron pass omits it (all businesses) during migration. All other
+   * gates (mode, send window, daily cap, mailbox) still apply to the tenant.
+   */
+  businessId?: string;
   now?: () => Date;
   placesApiKey?: string;
   appUrl?: string;
@@ -184,6 +191,7 @@ export type OutreachSweepDeps = {
 /** Every dependency resolved once, so the phases below take no optionals. */
 type Resolved = {
   db: SupabaseClient;
+  businessId?: string;
   now: Date;
   placesApiKey: string;
   appUrl: string;
@@ -208,6 +216,7 @@ type Resolved = {
 async function resolveDeps(deps: OutreachSweepDeps): Promise<Resolved> {
   return {
     db: deps.client ?? (await createSupabaseServiceClient()),
+    businessId: deps.businessId,
     now: (deps.now ?? (() => new Date()))(),
     placesApiKey: deps.placesApiKey ?? process.env.GOOGLE_PLACES_API_KEY ?? "",
     appUrl: deps.appUrl ?? process.env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000",
@@ -2091,6 +2100,12 @@ async function sweepBusiness(
  * One sweep pass over every business with Prospecting switched on. Per-business
  * failures are collected and the pass continues, so one tenant's expired Places
  * key cannot stop everyone else's outreach.
+ *
+ * With `deps.businessId` set, the pass walks only that tenant (a filtered
+ * page holds at most one row, so the loop ends after page 0). That is the
+ * per-tenant VPS worker entry point: the worker passes its own BUSINESS_ID
+ * and never touches another tenant's prospects, while the central cron pass
+ * omits it and keeps the historical full-fleet walk during migration.
  */
 export async function processOutreachSweep(
   deps: OutreachSweepDeps = {}
@@ -2111,7 +2126,11 @@ export async function processOutreachSweep(
   // the tenant list permanently unswept. The page bound is a safety rail
   // against a pathological read, not a product limit.
   for (let page = 0; page < MAX_ACTIVE_PAGES; page += 1) {
-    const active = await listActiveOutreachSettings(r.db, page * OUTREACH_ACTIVE_PAGE_SIZE);
+    const active = await listActiveOutreachSettings(
+      r.db,
+      page * OUTREACH_ACTIVE_PAGE_SIZE,
+      r.businessId
+    );
     for (const settings of active) {
       result.businesses += 1;
       try {

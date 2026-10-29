@@ -176,6 +176,20 @@ describe("listActiveOutreachSettings", () => {
     await listActiveOutreachSettings(makeDb(c), OUTREACH_ACTIVE_PAGE_SIZE);
     expect(c.range).toHaveBeenCalledWith(200, 399);
   });
+
+  it("narrows to one business when a business id is given, for a VPS worker", async () => {
+    const c = chain({ data: [{ business_id: BIZ, mode: "auto" }], error: null });
+    expect(await listActiveOutreachSettings(makeDb(c), 0, BIZ)).toHaveLength(1);
+    expect(c.neq).toHaveBeenCalledWith("mode", "off");
+    expect(c.eq).toHaveBeenCalledWith("business_id", BIZ);
+    expect(c.range).toHaveBeenCalledWith(0, 199);
+  });
+
+  it("does not filter by business when no business id is given", async () => {
+    const c = chain({ data: [{ business_id: BIZ, mode: "auto" }], error: null });
+    await listActiveOutreachSettings(makeDb(c));
+    expect(c.eq).not.toHaveBeenCalled();
+  });
 });
 
 describe("insertProspects", () => {
