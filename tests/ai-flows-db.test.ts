@@ -5,7 +5,6 @@ import {
   CANCELABLE_RUN_STATUSES,
   cancelAiFlowRun,
   cancelQueuedFlowRuns,
-  compareDripRepaceOrder,
   createAiFlow,
   decideAiFlowApproval,
   deleteAiFlow,
@@ -15,7 +14,6 @@ import {
   listAiFlowRunSteps,
   listAiFlowRuns,
   listAiFlows,
-  DRIP_QUEUE_PAGE,
   highestActiveRunStep,
   repaceFlowDrip,
   updateAiFlow
@@ -1621,7 +1619,10 @@ describe("drip queue release and re-pace", () => {
   });
 
   it("pages a full queued set, and surfaces list and update failures", async () => {
-    const rows = Array.from({ length: DRIP_QUEUE_PAGE }, (_, i) =>
+    // Same page size as DRIP_QUEUE_PAGE in src/lib/ai-flows/db.ts. One full
+    // page is what makes the next query run.
+    const page = 200;
+    const rows = Array.from({ length: page }, (_, i) =>
       row({ id: `p${i}`, created_at: `2026-10-28T12:${String(i % 60).padStart(2, "0")}:00.000Z` })
     );
     const db = memoryDb({ definition: DRIP_DEF, rows });
@@ -1630,10 +1631,10 @@ describe("drip queue release and re-pace", () => {
         { businessId: "biz-1", flowId: "flow-1", reason: "cancel_queued", includeInFlight: false },
         db as never
       )
-    ).toBe(DRIP_QUEUE_PAGE);
+    ).toBe(page);
     expect(rows.every((r) => r.status === "canceled")).toBe(true);
 
-    const pacedRows = Array.from({ length: DRIP_QUEUE_PAGE + 1 }, (_, i) =>
+    const pacedRows = Array.from({ length: page + 1 }, (_, i) =>
       row({
         id: `r${i}`,
         created_at: `2026-10-28T${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}:00.000Z`
@@ -1641,7 +1642,7 @@ describe("drip queue release and re-pace", () => {
     );
     const pacedDb = memoryDb({ definition: DRIP_DEF, rows: pacedRows });
     const paced = await repaceFlowDrip({ businessId: "biz-1", flowId: "flow-1" }, pacedDb as never);
-    expect(paced.updated).toBe(DRIP_QUEUE_PAGE + 1);
+    expect(paced.updated).toBe(page + 1);
     expect(
       Date.parse(pacedRows[1].earliest_claim_at!) - Date.parse(pacedRows[0].earliest_claim_at!)
     ).toBe(60_000);
@@ -1752,12 +1753,14 @@ describe("drip queue release and re-pace", () => {
     expect(result.skipped).toBe(0);
   });
 
-  it("orders re-pace rows by created_at, then id", () => {
-    const early = { created_at: "2026-10-28T10:00:00.000Z", id: "b" };
-    const late = { created_at: "2026-10-28T11:00:00.000Z", id: "a" };
-    expect(compareDripRepaceOrder(early, late)).toBe(-1);
-    expect(compareDripRepaceOrder(late, early)).toBe(1);
-    expect(compareDripRepaceOrder({ ...early, id: "a" }, { ...early, id: "b" })).toBe(-1);
-    expect(compareDripRepaceOrder({ ...early, id: "b" }, { ...early, id: "a" })).toBe(1);
+  it("orders a same-time pair when the later id was queued first", async () => {
+    const rows = [
+      row({ id: "b", created_at: "2026-10-28T12:00:01.000Z" }),
+      row({ id: "a", created_at: "2026-10-28T12:00:01.000Z" })
+    ];
+    const db = memoryDb({ definition: DRIP_DEF, rows });
+    const result = await repaceFlowDrip({ businessId: "biz-1", flowId: "flow-1" }, db as never);
+    expect(result.updated).toBe(2);
+    expect(Date.parse(rows[0].earliest_claim_at!) - Date.parse(rows[1].earliest_claim_at!)).toBe(60_000);
   });
 });

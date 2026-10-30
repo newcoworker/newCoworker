@@ -51,11 +51,10 @@ import {
   listFlowVersionsTool,
   restoreFlowVersionTool,
   setFlowEnabledTool,
-  repaceFlowDripTool,
-  cancelQueuedFlowRunsTool,
   triggerFlowTool,
   updateFlowTool,
-  validateFlowDefinition
+  validateFlowDefinition,
+  flowTools
 } from "@/lib/mcp/tools/flows";
 import {
   AiFlowValidationError,
@@ -315,7 +314,17 @@ describe("create_flow / update_flow / set_flow_enabled", () => {
   });
 });
 
+function requireFlowTool(name: string) {
+  const tool = flowTools.find((item) => item.name === name);
+  if (!tool) throw new Error(`missing flow tool ${name}`);
+  return tool;
+}
+
+const repaceFlowDripTool = requireFlowTool("repace_flow_drip");
+const cancelQueuedFlowRunsTool = requireFlowTool("cancel_queued_flow_runs");
+
 describe("repace_flow_drip / cancel_queued_flow_runs", () => {
+
   it("re-paces and returns the counts", async () => {
     vi.mocked(repaceFlowDrip).mockResolvedValue({ flowId: FLOW_ID, updated: 4, skipped: 1 });
     const result = await runTool(repaceFlowDripTool, { flow_id: FLOW_ID }, AUTH);

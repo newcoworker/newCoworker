@@ -292,7 +292,7 @@ export const setFlowEnabledTool = defineMcpTool({
   }
 });
 
-export const repaceFlowDripTool = defineMcpTool({
+const repaceFlowDripTool = defineMcpTool({
   name: "repace_flow_drip",
   title: "Re-pace a drip queue",
   annotations: TOOL_BEHAVIOR.mutateLocal,
@@ -325,7 +325,7 @@ export const repaceFlowDripTool = defineMcpTool({
   }
 });
 
-export const cancelQueuedFlowRunsTool = defineMcpTool({
+const cancelQueuedFlowRunsTool = defineMcpTool({
   name: "cancel_queued_flow_runs",
   title: "Cancel queued flow runs",
   annotations: TOOL_BEHAVIOR.mutateLocal,

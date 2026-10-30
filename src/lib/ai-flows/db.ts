@@ -942,8 +942,8 @@ export async function cancelAiFlowRun(
   return data as AiFlowRunRow;
 }
 
-/** Page size for queued-run release and re-pace. Tests import it so a full page is reachable. */
-export const DRIP_QUEUE_PAGE = 200;
+/** Page size for queued-run release and re-pace. */
+const DRIP_QUEUE_PAGE = 200;
 
 /**
  * Cancel queued runs of one flow, using the same status guard and
@@ -1019,7 +1019,7 @@ export async function cancelQueuedFlowRuns(
 }
 
 /** created_at, then id. Both directions are total so a tie on id still orders. */
-export function compareDripRepaceOrder(
+function compareDripRepaceOrder(
   a: { created_at: string; id: string },
   b: { created_at: string; id: string }
 ): number {
