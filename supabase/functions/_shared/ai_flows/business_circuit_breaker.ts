@@ -41,10 +41,20 @@
  *     The worker also logs every skipped run and reports a skipped
  *     count in its tick response.
  *
- * State is in memory on the worker instance (a Map, no table, no
- * migration). A cold start starts closed, which is safe: failures
- * re-accumulate within a few runs if the business is truly broken, and
- * no durable breaker state can wedge a business across deploys.
+ * Production state lives in the public.ai_flow_business_breakers table
+ * (see the PR 4 replacement migration), written only through the
+ * aiflow_breaker_claim and aiflow_breaker_record security-definer RPCs,
+ * which implement exactly this state machine atomically. The in-memory
+ * implementation below is the reference model for that SQL: unit tests
+ * prove the transitions here, and the worker-integration suite proves
+ * the RPCs. Do not change one without changing the other.
+ *
+ * Transient requeues count toward the trip, not just terminal failures:
+ * a business whose runs keep retrying on calendar timeouts or provider
+ * 5xx responses is broken in exactly the way the breaker exists to stop
+ * hammering, even though no run has failed terminally yet. Ordinary
+ * step-logic failures (bad data, a 4xx, a flow error) are classified
+ * out by isExternalDependencyError and never count.
  */
 
 /** Default consecutive terminal failures that trip the breaker. */
@@ -92,6 +102,59 @@ export function resolveBreakerCooldownMs(
   return Math.floor(parsed);
 }
 
+/**
+ * Whether a thrown run error is an external dependency failure: a
+ * timeout or a 5xx response from a calendar or provider call. These are
+ * the requeues that count toward the breaker trip. Everything else is
+ * ordinary step logic and returns false:
+ *   - thrown objects carrying an HTTP status in the 500-599 range;
+ *   - messages naming a timeout (TimeoutError, AbortError, "timed out",
+ *     ETIMEDOUT, a 524) or a server-side failure (a 5xx status, "bad
+ *     gateway", "service unavailable", "gateway timeout", "server
+ *     error", "temporarily unavailable");
+ *   - a 429 rate limit is deliberately NOT counted: throttling is a
+ *     pacing signal for one caller, not evidence the business is
+ *     broken, and the existing per-run backoff already handles it.
+ * A 4xx, a validation or flow error, and a message with no transient
+ * signal all return false.
+ */
+export function isExternalDependencyError(error: unknown): boolean {
+  if (error !== null && typeof error === "object") {
+    const record = error as Record<string, unknown>;
+    for (const key of ["status", "statusCode", "httpStatus"]) {
+      const value = record[key];
+      if (typeof value === "number" && value >= 500 && value <= 599) return true;
+    }
+    const name = record["name"];
+    if (name === "TimeoutError" || name === "AbortError") return true;
+  }
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  if (!message) return false;
+  if (/\b(5\d\d)\b/.test(message)) return true;
+  const lower = message.toLowerCase();
+  return (
+    lower.includes("timed out") ||
+    lower.includes("timeout") ||
+    lower.includes("etimedout") ||
+    lower.includes("bad gateway") ||
+    lower.includes("service unavailable") ||
+    lower.includes("gateway timeout") ||
+    lower.includes("server error") ||
+    lower.includes("temporarily unavailable")
+  );
+}
+
+/**
+ * Undo one claim's attempt_count bump. claim_ai_flow_runs increments
+ * attempt_count when it leases a run, so a requeue that skips a run
+ * because of the breaker must give that increment back, or repeated
+ * skips drain the run's attempt budget without the run ever executing.
+ * Floored at zero: a skip never drives the count negative.
+ */
+export function undoClaimAttemptCount(attemptCount: number): number {
+  return Math.max(0, attemptCount - 1);
+}
+
 export type BusinessCircuitBreaker = {
   /**
    * Whether this business may claim right now. Transitions an expired
@@ -103,6 +166,13 @@ export type BusinessCircuitBreaker = {
   recordSuccess(businessId: string): void;
   /** A run failed terminally: counts toward the threshold, trips, or re-trips from halfOpen. */
   recordFailure(businessId: string, nowMs: number): void;
+  /**
+   * A run was requeued after an external dependency error (see
+   * isExternalDependencyError): counts exactly like a terminal failure,
+   * so repeated transient requeues trip the breaker. Callers must
+   * classify first; this method trusts its caller.
+   */
+  recordTransientRequeue(businessId: string, nowMs: number): void;
   /**
    * The observable snapshot for this business. Reports the effective
    * state (an expired open breaker reads as halfOpen, triable) without
@@ -159,6 +229,24 @@ export function createBusinessCircuitBreaker(opts: {
       entry.openUntilMs = null;
     },
     recordFailure(businessId, nowMs) {
+      const entry = entryFor(businessId);
+      if (entry.state === "open") return;
+      if (entry.state === "halfOpen") {
+        entry.state = "open";
+        entry.consecutiveFailures = failureThreshold;
+        entry.openUntilMs = nowMs + cooldownMs;
+        return;
+      }
+      entry.consecutiveFailures += 1;
+      if (entry.consecutiveFailures >= failureThreshold) {
+        entry.state = "open";
+        entry.openUntilMs = nowMs + cooldownMs;
+      }
+    },
+    recordTransientRequeue(businessId, nowMs) {
+      // Same transition as a terminal failure: the business is broken
+      // whether its runs fail outright or keep retrying against a dead
+      // dependency. Success still resets, so a recovery clears the count.
       const entry = entryFor(businessId);
       if (entry.state === "open") return;
       if (entry.state === "halfOpen") {

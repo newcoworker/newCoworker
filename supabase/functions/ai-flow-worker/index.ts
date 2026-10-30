@@ -33,15 +33,17 @@ import {
   bookingPrecheckReadFromFetch,
   decideBookingPrecheckHold
 } from "../_shared/ai_flows/booking_precheck_hold.ts";
+import type { BookingPrecheckRead } from "../_shared/ai_flows/booking_precheck_hold.ts";
 import {
   bookingPrecheckCacheKey,
-  createBusinessCalendarSnapshotCache,
+  bookingPrecheckCacheKeyHash,
   resolveCalendarSnapshotTtlMs
 } from "../_shared/ai_flows/business_calendar_snapshot.ts";
 import {
-  createBusinessCircuitBreaker,
+  isExternalDependencyError,
   resolveBreakerCooldownMs,
-  resolveBreakerFailureThreshold
+  resolveBreakerFailureThreshold,
+  undoClaimAttemptCount
 } from "../_shared/ai_flows/business_circuit_breaker.ts";
 import { geminiTextGenerationConfig } from "../_shared/gemini_thinking.ts";
 import { isUrgentAiFlowTrigger } from "../_shared/ai_flows/run_urgency.ts";
@@ -467,30 +469,38 @@ const _MAX_IN_FLIGHT_PER_BUSINESS = Number(
 const MAX_IN_FLIGHT_PER_BUSINESS = Number.isFinite(_MAX_IN_FLIGHT_PER_BUSINESS)
   ? _MAX_IN_FLIGHT_PER_BUSINESS
   : 10;
-// Central scheduling part 2 (PR 4): per-business calendar snapshot cache
-// plus per-business circuit breaker, both in memory on this worker
-// instance (no table, no migration: a cold start simply starts empty,
-// which is a cache miss and a closed breaker, never a wrong answer).
+// Central scheduling part 2 (PR 4 replacement): per-business calendar
+// snapshot cache plus per-business circuit breaker, both in tables
+// (ai_flow_calendar_snapshot_cache and ai_flow_business_breakers),
+// written only through security-definer RPCs. Tables, not worker
+// memory, because edge function instances do not share a Map: a
+// breaker tripped on one instance must stop claims on every instance,
+// and a cached calendar read must be reused by every instance.
 // The cache only dedupes the booking gate's calendar read across runs
 // for the same business and lead inside its TTL (default 5 minutes,
 // stricter than the per-run 15 minute precheck stamp); the breaker
-// trips after 5 consecutive terminal failures for one business and
-// cools down for 15 minutes before a trial. Both compose with the PR 3
-// priority lane and bulk cap: the breaker is applied after the SQL
-// claim, so it never reorders claims, and the cache never touches
-// claim ordering at all. Env overrides exist for both; see the two
-// shared modules for the exact parsing rules.
+// trips after 5 consecutive terminal failures or transient external
+// dependency requeues for one business and cools down for 15 minutes
+// before a trial. Both compose with the PR 3 priority lane and bulk
+// cap: the breaker is applied after the SQL claim, so it never
+// reorders claims, and the cache never touches claim ordering at all.
+// Urgent runs do NOT bypass an open breaker: the breaker means the
+// business's dependency is down, and an urgent run would fail the same
+// way while hammering the broken dependency. The bulk cap exemption for
+// urgent runs (PR 3) is a fairness rule, not a breakage rule, so the
+// two do not conflict. Env overrides exist for both; see the two
+// shared modules for the exact parsing rules. A breaker RPC failure
+// fails open (claims proceed) so a database blip never wedges every
+// business at once; the failure is logged.
 const CALENDAR_SNAPSHOT_TTL_MS = resolveCalendarSnapshotTtlMs(
   Deno.env.get("AIFLOW_CALENDAR_SNAPSHOT_TTL_MS")
 );
-const CALENDAR_SNAPSHOT_CACHE =
-  createBusinessCalendarSnapshotCache(CALENDAR_SNAPSHOT_TTL_MS);
-const BUSINESS_BREAKER = createBusinessCircuitBreaker({
-  failureThreshold: resolveBreakerFailureThreshold(
-    Deno.env.get("AIFLOW_BREAKER_FAILURE_THRESHOLD")
-  ),
-  cooldownMs: resolveBreakerCooldownMs(Deno.env.get("AIFLOW_BREAKER_COOLDOWN_MS"))
-});
+const BREAKER_FAILURE_THRESHOLD = resolveBreakerFailureThreshold(
+  Deno.env.get("AIFLOW_BREAKER_FAILURE_THRESHOLD")
+);
+const BREAKER_COOLDOWN_SECONDS = Math.floor(
+  resolveBreakerCooldownMs(Deno.env.get("AIFLOW_BREAKER_COOLDOWN_MS")) / 1000
+);
 const FETCH_TIMEOUT_MS = 20_000;
 // The /api/internal/aiflow-email-poll and aiflow-calendar-poll routes declare
 // maxDuration = 60; give each kick headroom beyond that so the worker never
@@ -763,10 +773,13 @@ serve(async (req: Request): Promise<Response> => {
     let kickProcessed = 0;
     let kickBreakerSkipped = 0;
     for (const run of (kickClaimed ?? []) as RunRow[]) {
-      if (!isTestRunRow(run) && !BUSINESS_BREAKER.claimAllowed(run.business_id, Date.now())) {
+      const kickClaim = !isTestRunRow(run)
+        ? await breakerClaimAllowed(supabase, run.business_id)
+        : null;
+      if (kickClaim !== null && !kickClaim.allowed) {
         kickBreakerSkipped += 1;
         kickProcessed += 1;
-        await requeueBreakerSkipped(supabase, run);
+        await requeueBreakerSkipped(supabase, run, kickClaim);
         continue;
       }
       try {
@@ -838,10 +851,13 @@ serve(async (req: Request): Promise<Response> => {
   let processed = 0;
   let breakerSkipped = 0;
   for (const run of runs) {
-    if (!isTestRunRow(run) && !BUSINESS_BREAKER.claimAllowed(run.business_id, Date.now())) {
+    const claim = !isTestRunRow(run)
+      ? await breakerClaimAllowed(supabase, run.business_id)
+      : null;
+    if (claim !== null && !claim.allowed) {
       breakerSkipped += 1;
       processed += 1;
-      await requeueBreakerSkipped(supabase, run);
+      await requeueBreakerSkipped(supabase, run, claim);
       continue;
     }
     try {
@@ -856,29 +872,97 @@ serve(async (req: Request): Promise<Response> => {
   return json({ ok: true, processed, breakerSkipped });
 });
 
+/** One breaker claim check, as returned by aiflow_breaker_claim. */
+type BreakerClaim = {
+  allowed: boolean;
+  state: string;
+  cooldownUntilMs: number | null;
+};
+
+/**
+ * Table-backed breaker claim check. Test runs never reach this helper
+ * (the serve loops skip the check for them entirely), so a test run is
+ * never skipped by a tripped breaker. On an RPC failure this fails
+ * open: claims proceed and the failure is logged, so a database blip
+ * cannot wedge every business at once.
+ */
+async function breakerClaimAllowed(
+  supabase: Supabase,
+  businessId: string
+): Promise<BreakerClaim> {
+  try {
+    const { data, error } = await supabase.rpc("aiflow_breaker_claim", {
+      p_business_id: businessId
+    });
+    if (error) throw new Error(error.message);
+    const row = (Array.isArray(data) ? data[0] : data) as {
+      allowed?: boolean;
+      breaker_state?: string;
+      cooldown_until?: string | null;
+    } | null;
+    if (!row) return { allowed: true, state: "closed", cooldownUntilMs: null };
+    return {
+      allowed: row.allowed !== false,
+      state: String(row.breaker_state ?? "closed"),
+      cooldownUntilMs: row.cooldown_until ? Date.parse(row.cooldown_until) : null
+    };
+  } catch (e) {
+    console.error("breaker claim check failed, failing open", e);
+    return { allowed: true, state: "closed", cooldownUntilMs: null };
+  }
+}
+
+/**
+ * Table-backed breaker event recorder. Best-effort: a failed record
+ * never crashes the tick, it just leaves the breaker count behind by
+ * one event, and the next event re-reads the committed row.
+ */
+async function breakerRecord(
+  supabase: Supabase,
+  businessId: string,
+  kind: "failure" | "transient_requeue" | "success"
+): Promise<void> {
+  try {
+    const { error } = await supabase.rpc("aiflow_breaker_record", {
+      p_business_id: businessId,
+      p_kind: kind,
+      p_failure_threshold: BREAKER_FAILURE_THRESHOLD,
+      p_cooldown_seconds: BREAKER_COOLDOWN_SECONDS
+    });
+    if (error) console.error("breaker record failed", error);
+  } catch (e) {
+    console.error("breaker record failed", e);
+  }
+}
+
 /**
  * Requeue a run the circuit breaker refused to execute, without burning
  * an attempt and without recording a failure (the run never ran). Same
  * shape as the paused-business deferral: the claim already bumped
- * attempt_count, so give it back, clear the lease, and leave the run
- * queued for a later tick. Best-effort, so a transient write failure
- * just leaves the run for stale reclaim. The log line (with the
- * breaker's state and cooldown end) plus the tick response's
- * breakerSkipped count are how a skip is observed.
+ * attempt_count, so undoClaimAttemptCount gives it back, clear the
+ * lease, and leave the run queued for a later tick. Because every skip
+ * undoes its own claim bump, repeated skips hold attempt_count flat
+ * instead of marching it toward MAX_ATTEMPTS. Best-effort, so a
+ * transient write failure just leaves the run for stale reclaim. The
+ * log line (with the breaker's state and cooldown end) plus the tick
+ * response's breakerSkipped count are how a skip is observed.
  */
-async function requeueBreakerSkipped(supabase: Supabase, run: RunRow): Promise<void> {
-  const status = BUSINESS_BREAKER.status(run.business_id, Date.now());
+async function requeueBreakerSkipped(
+  supabase: Supabase,
+  run: RunRow,
+  claim: BreakerClaim
+): Promise<void> {
   console.log(
-    `circuit breaker ${status.state}: skipped run ${run.id} for business ${run.business_id}` +
-      (status.openUntilMs !== null
-        ? ` until ${new Date(status.openUntilMs).toISOString()}`
+    `circuit breaker ${claim.state}: skipped run ${run.id} for business ${run.business_id}` +
+      (claim.cooldownUntilMs !== null
+        ? ` until ${new Date(claim.cooldownUntilMs).toISOString()}`
         : "")
   );
   try {
     await updateRun(supabase, run.id, {
       status: "queued",
       claimed_at: null,
-      attempt_count: Math.max(0, run.attempt_count - 1)
+      attempt_count: undoClaimAttemptCount(run.attempt_count)
     });
   } catch (e) {
     console.error("requeueBreakerSkipped updateRun", e);
@@ -1381,6 +1465,7 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       // from before the calendar went unreadable.
       const forcePrecheckRefresh = scope.vars[BOOKING_PRECHECK_UNREAD_SINCE_VAR] != null;
       const read = await readBookingPrecheck(
+        supabase,
         run,
         scope.vars,
         scope.trigger,
@@ -1556,7 +1641,7 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
           // it underneath, in which case the write matched nothing, or
           // it is a test run, which never moves breaker state.
           if (threadSkippedDone && !scope.testMode) {
-            BUSINESS_BREAKER.recordSuccess(run.business_id);
+            await breakerRecord(supabase, run.business_id, "success");
           }
           await telemetryRecord(supabase, "ai_flow_run_skipped_thread_active", {
             run_id: run.id,
@@ -2382,11 +2467,11 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
     await stoppedMidExecutionLog(supabase, run, index);
     return;
   }
-  // The run completed: reset this business's consecutive terminal
-  // failures. Parked runs (waits, approvals, deferrals) return through
+  // The run completed: reset this business's consecutive failures.
+  // Parked runs (waits, approvals, deferrals) return through
   // other paths and neither count nor reset, by design, and test runs
   // never reset breaker state.
-  if (!scope.testMode) BUSINESS_BREAKER.recordSuccess(run.business_id);
+  if (!scope.testMode) await breakerRecord(supabase, run.business_id, "success");
   await telemetryRecord(supabase, "ai_flow_run_done", {
     run_id: run.id,
     business_id: run.business_id,
@@ -2779,21 +2864,59 @@ async function fetchBookingPrecheckLive(run: RunRow) {
  * an in-progress hold and cut the retry short.
  */
 async function readBookingPrecheck(
+  supabase: Supabase,
   run: RunRow,
   vars: Record<string, unknown>,
   trigger: Record<string, unknown>,
   forceRefresh: boolean
 ) {
+  // Table-backed cache: the stored key is the SHA-256 hash of the
+  // plaintext key, so no phone number or email ever reaches the table.
+  // A TTL of zero disables the cache (every read fetches live), and a
+  // null hash (lead cannot be keyed safely, or crypto unavailable)
+  // also falls back to a live fetch. Cache RPC failures fail open to
+  // a live fetch and are logged, never served as a wrong answer.
   const cacheKey = bookingPrecheckCacheKey(run.business_id, vars, trigger);
-  const nowMs = Date.now();
-  if (!forceRefresh && cacheKey !== null) {
-    const cached = CALENDAR_SNAPSHOT_CACHE.get(cacheKey, nowMs);
-    if (cached) return cached;
+  const keyHash =
+    CALENDAR_SNAPSHOT_TTL_MS > 0
+      ? await bookingPrecheckCacheKeyHash(cacheKey)
+      : null;
+  if (!forceRefresh && keyHash !== null) {
+    try {
+      const { data, error } = await supabase.rpc("aiflow_calendar_snapshot_get", {
+        p_business_id: run.business_id,
+        p_lead_key_hash: keyHash
+      });
+      if (error) throw new Error(error.message);
+      const snapshot = (Array.isArray(data) ? data[0] : data) as {
+        kind?: string;
+      } | null;
+      if (snapshot && (snapshot.kind === "booked" || snapshot.kind === "clear")) {
+        return snapshot as BookingPrecheckRead;
+      }
+    } catch (e) {
+      console.error("calendar snapshot cache read failed, fetching live", e);
+    }
   }
   const read = await fetchBookingPrecheckLive(run);
-  if (cacheKey !== null) {
-    if (read.kind === "unread") CALENDAR_SNAPSHOT_CACHE.invalidate(cacheKey);
-    else CALENDAR_SNAPSHOT_CACHE.set(cacheKey, read, nowMs);
+  if (keyHash !== null) {
+    try {
+      if (read.kind === "unread") {
+        await supabase.rpc("aiflow_calendar_snapshot_invalidate", {
+          p_business_id: run.business_id,
+          p_lead_key_hash: keyHash
+        });
+      } else {
+        await supabase.rpc("aiflow_calendar_snapshot_set", {
+          p_business_id: run.business_id,
+          p_lead_key_hash: keyHash,
+          p_snapshot: read,
+          p_ttl_seconds: Math.floor(CALENDAR_SNAPSHOT_TTL_MS / 1000)
+        });
+      }
+    } catch (e) {
+      console.error("calendar snapshot cache write failed", e);
+    }
   }
   return read;
 }
@@ -14795,10 +14918,14 @@ function isTestRunRow(run: RunRow): boolean {
   return trigger?.test_mode === true;
 }
 
-function recordBreakerFailureForRun(run: RunRow, scope?: Scope): void {
+async function recordBreakerFailureForRun(
+  supabase: Supabase,
+  run: RunRow,
+  scope?: Scope
+): Promise<void> {
   if (scope?.testMode) return;
   if (isTestRunRow(run)) return;
-  BUSINESS_BREAKER.recordFailure(run.business_id, Date.now());
+  await breakerRecord(supabase, run.business_id, "failure");
 }
 
 async function failRun(
@@ -14823,7 +14950,7 @@ async function failRun(
   } catch (e) {
     console.error("failRun updateRun", e);
   }
-  if (failed) recordBreakerFailureForRun(run, scope);
+  if (failed) await recordBreakerFailureForRun(supabase, run, scope);
   await telemetryRecord(supabase, "ai_flow_run_failed", {
     run_id: run.id,
     business_id: run.business_id,
@@ -14898,6 +15025,21 @@ async function handleRunThrow(supabase: Supabase, run: RunRow, e: unknown): Prom
     });
   } catch (e) {
     console.error("handleRunThrow updateRun", e);
+  }
+  // Transient requeue counting (PR 4 replacement): a run requeued
+  // because an external dependency failed (a calendar timeout, a
+  // provider 5xx) counts toward the business breaker trip, so a
+  // business whose runs keep retrying against a dead dependency trips
+  // the breaker before any run fails terminally. The dead-letter branch
+  // above returns through failRun, which already records one failure,
+  // so this branch never double-counts. Ordinary step-logic failures
+  // are classified out by isExternalDependencyError, and test runs
+  // never move breaker state. Note the booking gate unread hold is
+  // deliberately not counted here: it fails open by design, backs off
+  // per run, and sends after its budget, so it is a per-lead hold,
+  // not evidence the business is broken.
+  if (isExternalDependencyError(e) && !isTestRunRow(run)) {
+    await breakerRecord(supabase, run.business_id, "transient_requeue");
   }
   await telemetryRecord(supabase, "ai_flow_run_retry", {
     run_id: run.id,
