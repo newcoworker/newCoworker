@@ -1,5 +1,5 @@
 /**
- * Scoped per-business execution API: lease, claim, heartbeat, complete, fail.
+ * Scoped per-business execution API: lease, heartbeat, complete, fail.
  *
  * Central-side only. A VPS worker calls the route in
  * src/app/api/internal/vps-execution/route.ts with its own business's
@@ -16,29 +16,70 @@
  * as a platform-internal fallback. A revoked token resolves to nothing
  * (resolveGatewayTokenBinding filters revoked_at), so it stops working.
  * A token for business A never authorizes business B: the binding's
- * business id must equal the business id in the request body.
+ * business id must equal the business id in the request body. Note that
+ * a pending token also authorizes: the resolver filters only revoked
+ * rows, so a token minted but not yet confirmed on the box still
+ * resolves, which is what lets a fresh box call home during rotation.
  *
  * State lives in public.vps_execution_leases (migration
- * 20261030000948_vps_execution_leases.sql). At most one active lease
- * (leased or claimed) exists per (business, run, run kind), enforced by a
- * partial unique index; the core below is written against a small store
- * interface so the logic is unit-testable without a database, and the
- * route supplies the Supabase-backed store.
+ * 20261030011204_vps_execution_leases.sql) and every state change runs
+ * inside one SQL RPC, never as a read followed by a write from this
+ * process. That is the whole atomicity story: the route never decides
+ * from a row it read a moment ago, so there is no window for a second
+ * worker, a heartbeat, or an expiry to slip between the check and the
+ * write. The RPCs are:
+ *
+ * - lease_ai_flow_run: lease plus claim in one RPC. It claims through
+ *   claim_ai_flow_runs, the same claim path the central worker uses, so
+ *   the priority lane and the per-business bulk cap apply to VPS leases
+ *   exactly as they apply centrally, and a token can never lease an
+ *   arbitrary UUID: claim only ever returns a queued run of the caller's
+ *   own business. The lease row is written in the same transaction, so
+ *   lease and claim cannot diverge.
+ * - heartbeat_vps_execution_lease: conditional refresh requiring a live
+ *   lease (active status, expiry in the future, matching worker_id).
+ *   Nothing matches for an expired, completed, or foreign lease, and the
+ *   route maps that to a 409. A successful heartbeat also refreshes the
+ *   run claimed_at, so reclaim_stale_ai_flow_runs cannot fire on a
+ *   healthy VPS execution. Lazy expiry is a single statement that only
+ *   matches rows whose expiry already passed, so it cannot expire a
+ *   lease a heartbeat just refreshed: whichever statement commits first
+ *   wins cleanly, and there is no read-then-write gap between them.
+ * - complete_vps_execution_lease: idempotent. Repeating it for the same
+ *   run returns success with alreadyDone true and the original
+ *   completed lease, applying no side effect twice.
+ * - fail_vps_execution_lease: terminal. A failed run is never claimable
+ *   again, so it cannot be re-leased forever, and a queued run that
+ *   already used its max_attempts is flipped to failed by the lease RPC
+ *   instead of being leased.
+ *
+ * An expired lease hands the run back without double execution: expiry
+ * flips the run from running back to queued in the same transaction, and
+ * after that the old worker's heartbeat, complete, and fail all return a
+ * conflict, so the old worker cannot acknowledge work that was already
+ * handed back. reclaim_stale_ai_flow_runs (15 minutes) stays the backstop
+ * for a run whose worker died without any later API operation ever
+ * triggering lazy expiry. The bound this does not give is exactly-once
+ * side effects: a worker that already sent an SMS and then loses its
+ * lease sees its late complete rejected, and the reclaimed run may
+ * perform that side effect again. Workers must treat a conflict on
+ * complete as "stop, the run was reclaimed", never as "retry the work".
+ *
+ * Rollout: vps_execution_rollout gates new leases per business, default
+ * off (no row means off). Turning a business off stops new leases but
+ * never strands in-flight work: heartbeat, complete, and fail do not
+ * check the flag.
  *
  * Lease duration: VPS_EXECUTION_LEASE_MS, default 5 minutes. That matches
  * the 5 minute stale threshold in src/lib/vps/worker-heartbeat.ts (workers
  * report every 60s), so a worker heartbeating on its normal cadence never
  * loses a lease, while a dead worker frees its run within one window.
- * Heartbeat refreshes the expiry to now plus the lease duration.
- *
- * Idempotency: complete on an already completed run returns success with
- * alreadyCompleted true and applies nothing twice. Lease on an already
- * leased run returns the existing lease. Claim on an already claimed run
- * returns the existing claim. Fail on an already failed run returns the
- * original failure reason unchanged.
  *
  * This is the API only. No VPS executor lives here (that is PR 6), and no
- * file under vps/ is touched.
+ * file under vps/ is touched. There is deliberately no separate claim
+ * operation anymore: the original draft's lease-then-claim split let a
+ * lease exist without a claim and a claim race a lease, so the rework
+ * merged them into the single lease RPC above.
  */
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
@@ -80,20 +121,34 @@ export type ExecutionLease = {
   failureReason: string | null;
 };
 
-export type ExecutionOperation = "lease" | "claim" | "heartbeat" | "complete" | "fail";
+export type ExecutionRun = {
+  id: string;
+  status: string;
+  attemptCount: number;
+  maxAttempts: number;
+};
+
+export type ExecutionOperation = "lease" | "heartbeat" | "complete" | "fail";
 
 export type ExecutionInput = {
   businessId: string;
-  runId: string;
+  runId?: string;
   runKind: string;
-  workerId?: string;
+  workerId: string;
   failureReason?: string;
 };
 
 export type ExecutionResult = {
-  lease: ExecutionLease;
-  /** True when this call replayed an existing lease, claim, completion, or failure. */
+  lease: ExecutionLease | null;
+  run: ExecutionRun | null;
+  /** True when this call replayed an existing completion or failure. */
   alreadyDone?: boolean;
+  /** True only for lease: a lease row was written for a claimed run. */
+  leased?: boolean;
+  /** Machine-readable reason when leased is false (no_queued_runs and friends). */
+  reason?: string;
+  /** The conflicting active lease, when the RPC rejected a duplicate. */
+  existingLease?: ExecutionLease | null;
 };
 
 /** Lease-state error, with the HTTP status the route maps it to. */
@@ -101,101 +156,40 @@ export class ScopedExecutionError extends Error {
   constructor(
     public code: string,
     message: string,
-    public status: number
+    public status: number,
+    public data?: Record<string, unknown>
   ) {
     super(message);
     this.name = "ScopedExecutionError";
   }
 }
 
-function conflict(code: string, message: string): ScopedExecutionError {
-  return new ScopedExecutionError(code, message, 409);
+function conflict(code: string, message: string, data?: Record<string, unknown>): ScopedExecutionError {
+  return new ScopedExecutionError(code, message, 409, data);
 }
 
-/** Store interface: the core below never sees Supabase directly. */
-export type ExecutionLeaseStore = {
-  findActive(
-    businessId: string,
-    runId: string,
-    runKind: string
-  ): Promise<ExecutionLease | null>;
-  findCompleted(
-    businessId: string,
-    runId: string,
-    runKind: string
-  ): Promise<ExecutionLease | null>;
-  insertLease(input: {
-    businessId: string;
-    runId: string;
-    runKind: string;
-    workerId: string | null;
-    leaseExpiresAt: string;
-    leasedAt: string;
-  }): Promise<ExecutionLease>;
-  updateLease(
-    id: string,
-    patch: Partial<ExecutionLease>
-  ): Promise<ExecutionLease>;
+/* ------------------------------------------------------------------ */
+/* Database adapter: the only surface the core needs from Supabase.   */
+/* The route supplies the service-role adapter; tests supply a fake.   */
+/* ------------------------------------------------------------------ */
+
+export type ScopedExecutionDb = {
+  rpc(
+    name: string,
+    args: Record<string, unknown>
+  ): Promise<{ data: unknown; error: { message: string } | null }>;
 };
 
-/** In-memory store, for tests and for callers that embed the core. */
-export function createMemoryExecutionLeaseStore(): ExecutionLeaseStore {
-  const rows: ExecutionLease[] = [];
-  let seq = 0;
-  const latest = (
-    businessId: string,
-    runId: string,
-    runKind: string,
-    status: LeaseStatus | null
-  ): ExecutionLease | null => {
-    const matches = rows.filter(
-      (r) =>
-        r.businessId === businessId &&
-        r.runId === runId &&
-        r.runKind === runKind &&
-        (status === null || r.status === status)
-    );
-    return matches.length > 0 ? matches[matches.length - 1] : null;
-  };
+/** Supabase-backed adapter for the route. Service-role client, central side only. */
+export function createSupabaseScopedExecutionDb(
+  client?: Awaited<ReturnType<typeof createSupabaseServiceClient>>
+): ScopedExecutionDb {
+  const getClient = async () => client ?? (await createSupabaseServiceClient());
   return {
-    async findActive(businessId, runId, runKind) {
-      const leased = rows.filter(
-        (r) =>
-          r.businessId === businessId &&
-          r.runId === runId &&
-          r.runKind === runKind &&
-          (r.status === "leased" || r.status === "claimed")
-      );
-      return leased.length > 0 ? leased[leased.length - 1] : null;
-    },
-    async findCompleted(businessId, runId, runKind) {
-      return latest(businessId, runId, runKind, "completed");
-    },
-    async insertLease(input) {
-      seq += 1;
-      const lease: ExecutionLease = {
-        id: `lease-${seq}`,
-        businessId: input.businessId,
-        runId: input.runId,
-        runKind: input.runKind,
-        workerId: input.workerId,
-        status: "leased",
-        leasedAt: input.leasedAt,
-        leaseExpiresAt: input.leaseExpiresAt,
-        claimedAt: null,
-        lastHeartbeatAt: null,
-        completedAt: null,
-        failedAt: null,
-        failureReason: null
-      };
-      rows.push(lease);
-      return lease;
-    },
-    async updateLease(id, patch) {
-      const row = rows.find((r) => r.id === id);
-      if (!row) throw new Error(`updateLease: unknown lease ${id}`);
-      Object.assign(row, patch);
-      return row;
+    async rpc(name, args) {
+      const db = await getClient();
+      const { data, error } = await db.rpc(name, args);
+      return { data, error: error ? { message: error.message } : null };
     }
   };
 }
@@ -234,247 +228,145 @@ function toLease(row: LeaseRow): ExecutionLease {
   };
 }
 
-function toRowPatch(patch: Partial<ExecutionLease>): Record<string, unknown> {
-  const row: Record<string, unknown> = {};
-  if (patch.status !== undefined) row.status = patch.status;
-  if (patch.leaseExpiresAt !== undefined) row.lease_expires_at = patch.leaseExpiresAt;
-  if (patch.claimedAt !== undefined) row.claimed_at = patch.claimedAt;
-  if (patch.lastHeartbeatAt !== undefined) row.last_heartbeat_at = patch.lastHeartbeatAt;
-  if (patch.completedAt !== undefined) row.completed_at = patch.completedAt;
-  if (patch.failedAt !== undefined) row.failed_at = patch.failedAt;
-  if (patch.failureReason !== undefined) row.failure_reason = patch.failureReason;
-  row.updated_at = new Date().toISOString();
-  return row;
-}
-
-/** Supabase-backed store for the route. Service-role client, central side only. */
-export function createSupabaseExecutionLeaseStore(
-  client?: Awaited<ReturnType<typeof createSupabaseServiceClient>>
-): ExecutionLeaseStore {
-  const getClient = async () => client ?? (await createSupabaseServiceClient());
+function toRun(row: {
+  id: string;
+  status: string;
+  attempt_count: number;
+  max_attempts: number;
+}): ExecutionRun {
   return {
-    async findActive(businessId, runId, runKind) {
-      const db = await getClient();
-      const { data, error } = await db
-        .from("vps_execution_leases")
-        .select("*")
-        .eq("business_id", businessId)
-        .eq("run_id", runId)
-        .eq("run_kind", runKind)
-        .in("status", ["leased", "claimed"])
-        .order("created_at", { ascending: false })
-        .limit(1)
-        .maybeSingle();
-      if (error) throw new Error(`findActive lease: ${error.message}`);
-      return data ? toLease(data as LeaseRow) : null;
-    },
-    async findCompleted(businessId, runId, runKind) {
-      const db = await getClient();
-      const { data, error } = await db
-        .from("vps_execution_leases")
-        .select("*")
-        .eq("business_id", businessId)
-        .eq("run_id", runId)
-        .eq("run_kind", runKind)
-        .eq("status", "completed")
-        .order("created_at", { ascending: false })
-        .limit(1)
-        .maybeSingle();
-      if (error) throw new Error(`findCompleted lease: ${error.message}`);
-      return data ? toLease(data as LeaseRow) : null;
-    },
-    async insertLease(input) {
-      const db = await getClient();
-      const { data, error } = await db
-        .from("vps_execution_leases")
-        .insert({
-          business_id: input.businessId,
-          run_id: input.runId,
-          run_kind: input.runKind,
-          worker_id: input.workerId,
-          status: "leased",
-          leased_at: input.leasedAt,
-          lease_expires_at: input.leaseExpiresAt
-        })
-        .select("*")
-        .single();
-      if (error) throw new Error(`insertLease: ${error.message}`);
-      return toLease(data as LeaseRow);
-    },
-    async updateLease(id, patch) {
-      const db = await getClient();
-      const { data, error } = await db
-        .from("vps_execution_leases")
-        .update(toRowPatch(patch))
-        .eq("id", id)
-        .select("*")
-        .single();
-      if (error) throw new Error(`updateLease: ${error.message}`);
-      return toLease(data as LeaseRow);
-    }
+    id: row.id,
+    status: row.status,
+    attemptCount: row.attempt_count,
+    maxAttempts: row.max_attempts
   };
 }
 
-function isExpired(lease: ExecutionLease, now: Date): boolean {
-  return new Date(lease.leaseExpiresAt).getTime() <= now.getTime();
+type RpcJson = {
+  leased?: boolean;
+  ok?: boolean;
+  reason?: string;
+  alreadyDone?: boolean;
+  lease?: LeaseRow | null;
+  run?: {
+    id: string;
+    status: string;
+    attempt_count: number;
+    max_attempts: number;
+  } | null;
+  existing_lease?: LeaseRow | null;
+};
+
+async function callRpc(
+  db: ScopedExecutionDb,
+  name: string,
+  args: Record<string, unknown>
+): Promise<RpcJson> {
+  const { data, error } = await db.rpc(name, args);
+  if (error) throw new Error(`${name}: ${error.message}`);
+  if (!data || typeof data !== "object") throw new Error(`${name}: unexpected RPC result`);
+  return data as RpcJson;
 }
 
-/**
- * Lazily free a stale active lease. Returns null when the lease was
- * expired (the run is free again), otherwise the unchanged lease.
- */
-async function requireLiveActive(
-  store: ExecutionLeaseStore,
-  lease: ExecutionLease | null,
-  now: Date
-): Promise<ExecutionLease | null> {
-  if (!lease) return null;
-  if (!isExpired(lease, now)) return lease;
-  await store.updateLease(lease.id, { status: "expired" });
-  return null;
-}
-
-async function requireNotCompleted(
-  store: ExecutionLeaseStore,
-  input: ExecutionInput
-): Promise<void> {
-  const completed = await store.findCompleted(input.businessId, input.runId, input.runKind);
-  if (completed) {
-    throw conflict("RUN_COMPLETED", "Run is already completed");
-  }
-}
-
-export async function executeLease(
-  store: ExecutionLeaseStore,
-  input: ExecutionInput,
-  now: Date = new Date(),
-  leaseMs: number = leaseDurationMs()
-): Promise<ExecutionResult> {
-  const active = await requireLiveActive(
-    store,
-    await store.findActive(input.businessId, input.runId, input.runKind),
-    now
-  );
-  if (active) return { lease: active, alreadyDone: true };
-  await requireNotCompleted(store, input);
-  const lease = await store.insertLease({
-    businessId: input.businessId,
-    runId: input.runId,
-    runKind: input.runKind,
-    workerId: input.workerId ?? null,
-    leasedAt: now.toISOString(),
-    leaseExpiresAt: new Date(now.getTime() + leaseMs).toISOString()
-  });
-  return { lease };
-}
-
-export async function executeClaim(
-  store: ExecutionLeaseStore,
-  input: ExecutionInput,
-  now: Date = new Date(),
-  leaseMs: number = leaseDurationMs()
-): Promise<ExecutionResult> {
-  const active = await requireLiveActive(
-    store,
-    await store.findActive(input.businessId, input.runId, input.runKind),
-    now
-  );
-  if (!active) {
-    await requireNotCompleted(store, input);
-    throw conflict("NO_LEASE", "No live lease for this run; lease it first");
-  }
-  if (active.status === "claimed") return { lease: active, alreadyDone: true };
-  const lease = await store.updateLease(active.id, {
-    status: "claimed",
-    claimedAt: now.toISOString(),
-    leaseExpiresAt: new Date(now.getTime() + leaseMs).toISOString()
-  });
-  return { lease };
-}
-
-export async function executeHeartbeat(
-  store: ExecutionLeaseStore,
-  input: ExecutionInput,
-  now: Date = new Date(),
-  leaseMs: number = leaseDurationMs()
-): Promise<ExecutionResult> {
-  const active = await requireLiveActive(
-    store,
-    await store.findActive(input.businessId, input.runId, input.runKind),
-    now
-  );
-  if (!active) {
-    await requireNotCompleted(store, input);
-    throw conflict("NO_LEASE", "No live lease for this run; heartbeat cannot refresh an expired lease");
-  }
-  const lease = await store.updateLease(active.id, {
-    lastHeartbeatAt: now.toISOString(),
-    leaseExpiresAt: new Date(now.getTime() + leaseMs).toISOString()
-  });
-  return { lease };
-}
-
-export async function executeComplete(
-  store: ExecutionLeaseStore,
-  input: ExecutionInput,
-  now: Date = new Date()
-): Promise<ExecutionResult> {
-  const completed = await store.findCompleted(input.businessId, input.runId, input.runKind);
-  if (completed) return { lease: completed, alreadyDone: true };
-  const active = await requireLiveActive(
-    store,
-    await store.findActive(input.businessId, input.runId, input.runKind),
-    now
-  );
-  if (!active) throw conflict("NO_LEASE", "No live lease for this run; cannot complete it");
-  const lease = await store.updateLease(active.id, {
-    status: "completed",
-    completedAt: now.toISOString()
-  });
-  return { lease };
-}
-
-export async function executeFail(
-  store: ExecutionLeaseStore,
-  input: ExecutionInput,
-  now: Date = new Date()
-): Promise<ExecutionResult> {
-  const active = await requireLiveActive(
-    store,
-    await store.findActive(input.businessId, input.runId, input.runKind),
-    now
-  );
-  if (!active) {
-    await requireNotCompleted(store, input);
-    throw conflict("NO_LEASE", "No live lease for this run; cannot fail it");
-  }
-  const lease = await store.updateLease(active.id, {
-    status: "failed",
-    failedAt: now.toISOString(),
-    failureReason: input.failureReason ?? "unspecified"
-  });
-  return { lease };
+function leaseSeconds(leaseMs: number): number {
+  return Math.max(30, Math.floor(leaseMs / 1000));
 }
 
 export async function executeScopedOperation(
-  store: ExecutionLeaseStore,
+  db: ScopedExecutionDb,
   operation: ExecutionOperation,
   input: ExecutionInput,
-  now: Date = new Date(),
   leaseMs: number = leaseDurationMs()
 ): Promise<ExecutionResult> {
-  switch (operation) {
-    case "lease":
-      return executeLease(store, input, now, leaseMs);
-    case "claim":
-      return executeClaim(store, input, now, leaseMs);
-    case "heartbeat":
-      return executeHeartbeat(store, input, now, leaseMs);
-    case "complete":
-      return executeComplete(store, input, now);
-    case "fail":
-      return executeFail(store, input, now);
+  if (operation === "lease") {
+    if (input.runId) {
+      throw new ScopedExecutionError(
+        "VALIDATION_ERROR",
+        "lease takes no runId; it claims the next queued run for the business",
+        400
+      );
+    }
+    const result = await callRpc(db, "lease_ai_flow_run", {
+      p_business_id: input.businessId,
+      p_worker_id: input.workerId,
+      p_lease_seconds: leaseSeconds(leaseMs)
+    });
+    if (!result.leased) {
+      if (result.reason === "rollout_disabled") {
+        throw new ScopedExecutionError(
+          "FORBIDDEN",
+          "Scoped execution is not enabled for this business",
+          403
+        );
+      }
+      if (result.reason === "duplicate_lease") {
+        throw conflict("DUPLICATE_LEASE", "An active lease already exists for this run", {
+          existingLease: result.existing_lease ? toLease(result.existing_lease) : null
+        });
+      }
+      return {
+        lease: null,
+        run: result.run ? toRun(result.run) : null,
+        leased: false,
+        reason: result.reason ?? "no_queued_runs"
+      };
+    }
+    return {
+      lease: result.lease ? toLease(result.lease) : null,
+      run: result.run ? toRun(result.run) : null,
+      leased: true
+    };
   }
+
+  if (!input.runId) {
+    throw new ScopedExecutionError(
+      "VALIDATION_ERROR",
+      `${operation} requires runId`,
+      400
+    );
+  }
+  const runId = input.runId;
+  if (operation === "heartbeat") {
+    const result = await callRpc(db, "heartbeat_vps_execution_lease", {
+      p_business_id: input.businessId,
+      p_run_id: runId,
+      p_worker_id: input.workerId,
+      p_lease_seconds: leaseSeconds(leaseMs)
+    });
+    if (!result.ok) {
+      throw conflict("NO_LEASE", "No live lease for this run; heartbeat cannot refresh an expired lease");
+    }
+    return { lease: result.lease ? toLease(result.lease) : null, run: null };
+  }
+  if (operation === "complete") {
+    const result = await callRpc(db, "complete_vps_execution_lease", {
+      p_business_id: input.businessId,
+      p_run_id: runId,
+      p_worker_id: input.workerId
+    });
+    if (!result.ok) {
+      throw conflict("NO_LEASE", "No live lease for this run; cannot complete it");
+    }
+    return {
+      lease: result.lease ? toLease(result.lease) : null,
+      run: result.run ? toRun(result.run) : null,
+      alreadyDone: result.alreadyDone ?? false
+    };
+  }
+  const result = await callRpc(db, "fail_vps_execution_lease", {
+    p_business_id: input.businessId,
+    p_run_id: runId,
+    p_worker_id: input.workerId,
+    p_failure_reason: input.failureReason ?? "unspecified"
+  });
+  if (!result.ok) {
+    throw conflict("NO_LEASE", "No live lease for this run; cannot fail it");
+  }
+  return {
+    lease: result.lease ? toLease(result.lease) : null,
+    run: null,
+    alreadyDone: result.alreadyDone ?? false
+  };
 }
 
 /* ------------------------------------------------------------------ */

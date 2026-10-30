@@ -1,33 +1,42 @@
 /**
- * Scoped per-business execution API (PR 5): lease, claim, heartbeat,
+ * Scoped per-business execution API (PR 5 rework): lease, heartbeat,
  * complete, fail, plus the per-business-only auth rule.
  *
- * The core is tested against the in-memory store, so every lease-state
- * transition is proven without a database. Auth is tested through
- * authenticateScopedExecution with an injected resolver, so the
- * cross-business, revoked-token, and platform-credential rejections are
- * proven without a database either. The route itself is a thin wrapper
- * over these two pieces (zod body, auth, then executeScopedOperation).
+ * The core is tested against a fake RPC adapter, so every result mapping
+ * (rollout 403, duplicate-lease 409 with the existing lease, no-live-
+ * lease 409, alreadyDone replay, empty-queue lease) is proven without a
+ * database. What a fake cannot prove is the SQL itself: the conditional
+ * updates, the unique-index rejection, and the expiry racing a
+ * heartbeat live in tests/worker-integration/vps-scoped-execution.itest.ts
+ * against the real local stack, and CI is the final word for those.
+ * Auth is tested through authenticateScopedExecution with an injected
+ * resolver, so the cross-business, revoked-token, and platform-
+ * credential rejections are proven without a database either. Route
+ * shape (zod validation plus the 401, 403, and 409 cases end to end)
+ * lives in tests/vps-scoped-execution-route.test.ts.
  */
 
 import { describe, expect, it, vi, afterEach } from "vitest";
 import {
   authenticateScopedExecution,
-  createMemoryExecutionLeaseStore,
   executeScopedOperation,
   isPlatformCredential,
   leaseDurationMs,
   DEFAULT_LEASE_MS,
-  ScopedExecutionError
+  ScopedExecutionError,
+  type ScopedExecutionDb
 } from "@/lib/vps/scoped-execution";
+import { vpsExecutionBodySchema } from "@/app/api/internal/vps-execution/route";
 
 const BUSINESS_A = "11111111-1111-4111-8111-111111111111";
 const BUSINESS_B = "22222222-2222-4222-8222-222222222222";
 const RUN_1 = "33333333-3333-4333-8333-333333333333";
-const RUN_2 = "44444444-4444-4444-8444-444444444444";
+const WORKER_1 = "vps-worker-1";
+const WORKER_2 = "vps-worker-2";
 
-const T0 = new Date("2026-10-30T00:00:00.000Z");
-const plus = (base: Date, ms: number) => new Date(base.getTime() + ms);
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
 
 function requestWithBearer(token: string): Request {
   return new Request("http://localhost/api/internal/vps-execution", {
@@ -36,245 +45,317 @@ function requestWithBearer(token: string): Request {
   });
 }
 
-async function expectConflict(
+function leaseRow(over: Record<string, unknown> = {}) {
+  return {
+    id: "lease-1",
+    business_id: BUSINESS_A,
+    run_id: RUN_1,
+    run_kind: "aiflow",
+    worker_id: WORKER_1,
+    status: "claimed",
+    leased_at: "2026-10-30T00:00:00.000Z",
+    lease_expires_at: "2026-10-30T00:05:00.000Z",
+    claimed_at: "2026-10-30T00:00:00.000Z",
+    last_heartbeat_at: "2026-10-30T00:00:00.000Z",
+    completed_at: null,
+    failed_at: null,
+    failure_reason: null,
+    ...over
+  };
+}
+
+function runJson(over: Record<string, unknown> = {}) {
+  return {
+    id: RUN_1,
+    status: "running",
+    attempt_count: 1,
+    max_attempts: 3,
+    ...over
+  };
+}
+
+function fakeDb(resultByRpc: Record<string, unknown>): ScopedExecutionDb & {
+  calls: Array<{ name: string; args: Record<string, unknown> }>;
+} {
+  const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+  return {
+    calls,
+    async rpc(name, args) {
+      calls.push({ name, args });
+      const result = resultByRpc[name];
+      if (result instanceof Error) return { data: null, error: { message: result.message } };
+      return { data: result, error: null };
+    }
+  };
+}
+
+async function expectScopedError(
   promise: Promise<unknown>,
+  status: number,
   code: string
-): Promise<void> {
-  await expect(promise).rejects.toMatchObject({ code });
+): Promise<ScopedExecutionError> {
   try {
     await promise;
   } catch (err) {
     expect(err).toBeInstanceOf(ScopedExecutionError);
-    expect((err as ScopedExecutionError).status).toBe(409);
+    expect((err as ScopedExecutionError).status).toBe(status);
+    expect((err as ScopedExecutionError).code).toBe(code);
+    return err as ScopedExecutionError;
   }
+  throw new Error(`expected a ${status} ${code} error`);
 }
 
-describe("lease", () => {
-  it("issues a lease that expires at now plus the lease duration", async () => {
-    const store = createMemoryExecutionLeaseStore();
-    const { lease } = await executeScopedOperation(store, "lease", {
+describe("request body schema", () => {
+  it("accepts a lease with a required workerId and defaults runKind to aiflow", () => {
+    const body = vpsExecutionBodySchema.parse({
+      businessId: BUSINESS_A,
+      operation: "lease",
+      workerId: WORKER_1
+    });
+    expect(body.runKind).toBe("aiflow");
+    expect(body.workerId).toBe(WORKER_1);
+  });
+
+  it("rejects the old separate claim operation", () => {
+    expect(() =>
+      vpsExecutionBodySchema.parse({
+        businessId: BUSINESS_A,
+        runId: RUN_1,
+        operation: "claim",
+        workerId: WORKER_1
+      })
+    ).toThrow();
+  });
+
+  it("rejects a missing workerId on every operation", () => {
+    for (const operation of ["lease", "heartbeat", "complete", "fail"] as const) {
+      expect(() =>
+        vpsExecutionBodySchema.parse({
+          businessId: BUSINESS_A,
+          runId: RUN_1,
+          operation
+        })
+      ).toThrow();
+    }
+  });
+
+  it("rejects a runKind other than aiflow", () => {
+    expect(() =>
+      vpsExecutionBodySchema.parse({
+        businessId: BUSINESS_A,
+        operation: "lease",
+        runKind: "sms",
+        workerId: WORKER_1
+      })
+    ).toThrow();
+  });
+});
+
+describe("lease result mapping", () => {
+  it("maps a leased RPC result to a lease plus the running run", async () => {
+    const db = fakeDb({
+      lease_ai_flow_run: { leased: true, lease: leaseRow(), run: runJson() }
+    });
+    const result = await executeScopedOperation(
+      db,
+      "lease",
+      { businessId: BUSINESS_A, runKind: "aiflow", workerId: WORKER_1 },
+      DEFAULT_LEASE_MS
+    );
+    expect(db.calls[0]).toEqual({
+      name: "lease_ai_flow_run",
+      args: { p_business_id: BUSINESS_A, p_worker_id: WORKER_1, p_lease_seconds: 300 }
+    });
+    expect(result.leased).toBe(true);
+    expect(result.lease?.id).toBe("lease-1");
+    expect(result.lease?.workerId).toBe(WORKER_1);
+    expect(result.run).toEqual({ id: RUN_1, status: "running", attemptCount: 1, maxAttempts: 3 });
+  });
+
+  it("returns an empty lease, not an error, when the queue is empty", async () => {
+    const db = fakeDb({ lease_ai_flow_run: { leased: false, reason: "no_queued_runs" } });
+    const result = await executeScopedOperation(
+      db,
+      "lease",
+      { businessId: BUSINESS_A, runKind: "aiflow", workerId: WORKER_1 },
+      DEFAULT_LEASE_MS
+    );
+    expect(result.leased).toBe(false);
+    expect(result.reason).toBe("no_queued_runs");
+    expect(result.lease).toBeNull();
+  });
+
+  it("maps a disabled rollout flag to a 403", async () => {
+    const db = fakeDb({ lease_ai_flow_run: { leased: false, reason: "rollout_disabled" } });
+    await expectScopedError(
+      executeScopedOperation(db, "lease", {
+        businessId: BUSINESS_A,
+        runKind: "aiflow",
+        workerId: WORKER_1
+      }),
+      403,
+      "FORBIDDEN"
+    );
+  });
+
+  it("maps a duplicate lease to a 409 carrying the existing lease", async () => {
+    const existing = leaseRow({ id: "lease-old", worker_id: WORKER_2 });
+    const db = fakeDb({
+      lease_ai_flow_run: { leased: false, reason: "duplicate_lease", existing_lease: existing }
+    });
+    const err = await expectScopedError(
+      executeScopedOperation(db, "lease", {
+        businessId: BUSINESS_A,
+        runKind: "aiflow",
+        workerId: WORKER_1
+      }),
+      409,
+      "DUPLICATE_LEASE"
+    );
+    expect((err.data?.existingLease as { id: string } | undefined)?.id).toBe("lease-old");
+  });
+
+  it("surfaces a max-attempts refusal with the failed run, not a lease", async () => {
+    const db = fakeDb({
+      lease_ai_flow_run: {
+        leased: false,
+        reason: "max_attempts_exceeded",
+        run: runJson({ status: "failed", attempt_count: 4 })
+      }
+    });
+    const result = await executeScopedOperation(db, "lease", {
+      businessId: BUSINESS_A,
+      runKind: "aiflow",
+      workerId: WORKER_1
+    });
+    expect(result.leased).toBe(false);
+    expect(result.reason).toBe("max_attempts_exceeded");
+    expect(result.run?.status).toBe("failed");
+    expect(result.lease).toBeNull();
+  });
+
+  it("refuses a lease that names a runId", async () => {
+    const db = fakeDb({});
+    await expectScopedError(
+      executeScopedOperation(db, "lease", {
+        businessId: BUSINESS_A,
+        runId: RUN_1,
+        runKind: "aiflow",
+        workerId: WORKER_1
+      }),
+      400,
+      "VALIDATION_ERROR"
+    );
+    expect(db.calls).toEqual([]);
+  });
+
+  it("turns an RPC failure into a plain error for the 500 path", async () => {
+    const db = fakeDb({ lease_ai_flow_run: new Error("db down") });
+    await expect(
+      executeScopedOperation(db, "lease", {
+        businessId: BUSINESS_A,
+        runKind: "aiflow",
+        workerId: WORKER_1
+      })
+    ).rejects.toThrow("lease_ai_flow_run: db down");
+  });
+});
+
+describe("heartbeat, complete, and fail result mapping", () => {
+  it("maps a heartbeat success to the refreshed lease", async () => {
+    const db = fakeDb({
+      heartbeat_vps_execution_lease: { ok: true, lease: leaseRow() }
+    });
+    const result = await executeScopedOperation(
+      db,
+      "heartbeat",
+      { businessId: BUSINESS_A, runId: RUN_1, runKind: "aiflow", workerId: WORKER_1 },
+      DEFAULT_LEASE_MS
+    );
+    expect(result.lease?.id).toBe("lease-1");
+    expect(db.calls[0].args.p_lease_seconds).toBe(300);
+  });
+
+  it("maps heartbeat, complete, and fail without a live lease to a 409", async () => {
+    for (const operation of ["heartbeat", "complete", "fail"] as const) {
+      const rpc =
+        operation === "heartbeat"
+          ? "heartbeat_vps_execution_lease"
+          : operation === "complete"
+            ? "complete_vps_execution_lease"
+            : "fail_vps_execution_lease";
+      const db = fakeDb({ [rpc]: { ok: false, reason: "no_live_lease" } });
+      await expectScopedError(
+        executeScopedOperation(db, operation, {
+          businessId: BUSINESS_A,
+          runId: RUN_1,
+          runKind: "aiflow",
+          workerId: WORKER_1,
+          failureReason: "boom"
+        }),
+        409,
+        "NO_LEASE"
+      );
+    }
+  });
+
+  it("replays a completed run with alreadyDone and no second side effect", async () => {
+    const db = fakeDb({
+      complete_vps_execution_lease: {
+        ok: true,
+        alreadyDone: true,
+        lease: leaseRow({ status: "completed", completed_at: "2026-10-30T00:01:00.000Z" })
+      }
+    });
+    const result = await executeScopedOperation(db, "complete", {
       businessId: BUSINESS_A,
       runId: RUN_1,
-      runKind: "aiflow"
-    }, T0, DEFAULT_LEASE_MS);
-    expect(lease.status).toBe("leased");
-    expect(lease.businessId).toBe(BUSINESS_A);
-    expect(lease.runId).toBe(RUN_1);
-    expect(lease.leaseExpiresAt).toBe(plus(T0, DEFAULT_LEASE_MS).toISOString());
+      runKind: "aiflow",
+      workerId: WORKER_1
+    });
+    expect(result.alreadyDone).toBe(true);
+    expect(result.lease?.status).toBe("completed");
   });
 
-  it("replays an existing live lease instead of issuing a second one", async () => {
-    const store = createMemoryExecutionLeaseStore();
-    const first = await executeScopedOperation(store, "lease", {
-      businessId: BUSINESS_A, runId: RUN_1, runKind: "aiflow"
-    }, T0, DEFAULT_LEASE_MS);
-    const second = await executeScopedOperation(store, "lease", {
-      businessId: BUSINESS_A, runId: RUN_1, runKind: "aiflow"
-    }, plus(T0, 1000), DEFAULT_LEASE_MS);
-    expect(second.lease.id).toBe(first.lease.id);
-    expect(second.alreadyDone).toBe(true);
+  it("replays a same-worker fail with alreadyDone", async () => {
+    const db = fakeDb({
+      fail_vps_execution_lease: {
+        ok: true,
+        alreadyDone: true,
+        lease: leaseRow({ status: "failed", failure_reason: "boom" })
+      }
+    });
+    const result = await executeScopedOperation(db, "fail", {
+      businessId: BUSINESS_A,
+      runId: RUN_1,
+      runKind: "aiflow",
+      workerId: WORKER_1,
+      failureReason: "boom"
+    });
+    expect(result.alreadyDone).toBe(true);
+    expect(result.lease?.failureReason).toBe("boom");
   });
 
-  it("an expired lease frees the run for a fresh re-lease", async () => {
-    const store = createMemoryExecutionLeaseStore();
-    const first = await executeScopedOperation(store, "lease", {
-      businessId: BUSINESS_A, runId: RUN_1, runKind: "aiflow"
-    }, T0, DEFAULT_LEASE_MS);
-    const second = await executeScopedOperation(store, "lease", {
-      businessId: BUSINESS_A, runId: RUN_1, runKind: "aiflow"
-    }, plus(T0, DEFAULT_LEASE_MS + 1), DEFAULT_LEASE_MS);
-    expect(second.lease.id).not.toBe(first.lease.id);
-    expect(second.lease.status).toBe("leased");
-    expect(second.alreadyDone).toBeUndefined();
-  });
-
-  it("refuses to lease an already completed run", async () => {
-    const store = createMemoryExecutionLeaseStore();
-    await executeScopedOperation(store, "lease", {
-      businessId: BUSINESS_A, runId: RUN_1, runKind: "aiflow"
-    }, T0, DEFAULT_LEASE_MS);
-    await executeScopedOperation(store, "complete", {
-      businessId: BUSINESS_A, runId: RUN_1, runKind: "aiflow"
-    }, plus(T0, 1000));
-    await expectConflict(
-      executeScopedOperation(store, "lease", {
-        businessId: BUSINESS_A, runId: RUN_1, runKind: "aiflow"
-      }, plus(T0, 2000), DEFAULT_LEASE_MS),
-      "RUN_COMPLETED"
-    );
-  });
-
-  it("allows a re-lease after a failure, so a failed run can retry", async () => {
-    const store = createMemoryExecutionLeaseStore();
-    await executeScopedOperation(store, "lease", {
-      businessId: BUSINESS_A, runId: RUN_1, runKind: "aiflow"
-    }, T0, DEFAULT_LEASE_MS);
-    await executeScopedOperation(store, "fail", {
-      businessId: BUSINESS_A, runId: RUN_1, runKind: "aiflow", failureReason: "boom"
-    }, plus(T0, 1000));
-    const retry = await executeScopedOperation(store, "lease", {
-      businessId: BUSINESS_A, runId: RUN_1, runKind: "aiflow"
-    }, plus(T0, 2000), DEFAULT_LEASE_MS);
-    expect(retry.lease.status).toBe("leased");
-  });
-});
-
-describe("claim", () => {
-  it("claims only under a valid lease for the same business", async () => {
-    const store = createMemoryExecutionLeaseStore();
-    await executeScopedOperation(store, "lease", {
-      businessId: BUSINESS_A, runId: RUN_1, runKind: "aiflow"
-    }, T0, DEFAULT_LEASE_MS);
-    // Business B holds no lease for this run, so its claim fails even
-    // though a lease exists for business A.
-    await expectConflict(
-      executeScopedOperation(store, "claim", {
-        businessId: BUSINESS_B, runId: RUN_1, runKind: "aiflow"
-      }, plus(T0, 1000), DEFAULT_LEASE_MS),
-      "NO_LEASE"
-    );
-    const claimed = await executeScopedOperation(store, "claim", {
-      businessId: BUSINESS_A, runId: RUN_1, runKind: "aiflow"
-    }, plus(T0, 1000), DEFAULT_LEASE_MS);
-    expect(claimed.lease.status).toBe("claimed");
-    expect(claimed.lease.claimedAt).toBe(plus(T0, 1000).toISOString());
-  });
-
-  it("refuses a claim with no lease at all, and a claim under an expired lease", async () => {
-    const store = createMemoryExecutionLeaseStore();
-    await expectConflict(
-      executeScopedOperation(store, "claim", {
-        businessId: BUSINESS_A, runId: RUN_2, runKind: "aiflow"
-      }, T0, DEFAULT_LEASE_MS),
-      "NO_LEASE"
-    );
-    await executeScopedOperation(store, "lease", {
-      businessId: BUSINESS_A, runId: RUN_1, runKind: "aiflow"
-    }, T0, DEFAULT_LEASE_MS);
-    await expectConflict(
-      executeScopedOperation(store, "claim", {
-        businessId: BUSINESS_A, runId: RUN_1, runKind: "aiflow"
-      }, plus(T0, DEFAULT_LEASE_MS + 1), DEFAULT_LEASE_MS),
-      "NO_LEASE"
-    );
-    // The expired lease was flipped to expired, so the run is free again.
-    const reLeased = await executeScopedOperation(store, "lease", {
-      businessId: BUSINESS_A, runId: RUN_1, runKind: "aiflow"
-    }, plus(T0, DEFAULT_LEASE_MS + 2), DEFAULT_LEASE_MS);
-    expect(reLeased.lease.status).toBe("leased");
-  });
-
-  it("replays an already claimed run instead of double-claiming", async () => {
-    const store = createMemoryExecutionLeaseStore();
-    await executeScopedOperation(store, "lease", {
-      businessId: BUSINESS_A, runId: RUN_1, runKind: "aiflow"
-    }, T0, DEFAULT_LEASE_MS);
-    const first = await executeScopedOperation(store, "claim", {
-      businessId: BUSINESS_A, runId: RUN_1, runKind: "aiflow"
-    }, plus(T0, 1000), DEFAULT_LEASE_MS);
-    const second = await executeScopedOperation(store, "claim", {
-      businessId: BUSINESS_A, runId: RUN_1, runKind: "aiflow"
-    }, plus(T0, 2000), DEFAULT_LEASE_MS);
-    expect(second.lease.id).toBe(first.lease.id);
-    expect(second.alreadyDone).toBe(true);
-  });
-});
-
-describe("heartbeat", () => {
-  it("refreshes liveness to now plus the lease duration", async () => {
-    const store = createMemoryExecutionLeaseStore();
-    await executeScopedOperation(store, "lease", {
-      businessId: BUSINESS_A, runId: RUN_1, runKind: "aiflow"
-    }, T0, DEFAULT_LEASE_MS);
-    await executeScopedOperation(store, "claim", {
-      businessId: BUSINESS_A, runId: RUN_1, runKind: "aiflow"
-    }, plus(T0, 1000), DEFAULT_LEASE_MS);
-    const beatAt = plus(T0, 4 * 60 * 1000);
-    const { lease } = await executeScopedOperation(store, "heartbeat", {
-      businessId: BUSINESS_A, runId: RUN_1, runKind: "aiflow"
-    }, beatAt, DEFAULT_LEASE_MS);
-    expect(lease.lastHeartbeatAt).toBe(beatAt.toISOString());
-    expect(lease.leaseExpiresAt).toBe(plus(beatAt, DEFAULT_LEASE_MS).toISOString());
-  });
-
-  it("a lapsed heartbeat expires the lease and frees the run", async () => {
-    const store = createMemoryExecutionLeaseStore();
-    await executeScopedOperation(store, "lease", {
-      businessId: BUSINESS_A, runId: RUN_1, runKind: "aiflow"
-    }, T0, DEFAULT_LEASE_MS);
-    await executeScopedOperation(store, "claim", {
-      businessId: BUSINESS_A, runId: RUN_1, runKind: "aiflow"
-    }, plus(T0, 1000), DEFAULT_LEASE_MS);
-    // Past the claim-refreshed expiry, with no heartbeat in between.
-    await expectConflict(
-      executeScopedOperation(store, "heartbeat", {
-        businessId: BUSINESS_A, runId: RUN_1, runKind: "aiflow"
-      }, plus(T0, 1000 + DEFAULT_LEASE_MS + 1), DEFAULT_LEASE_MS),
-      "NO_LEASE"
-    );
-    const reLeased = await executeScopedOperation(store, "lease", {
-      businessId: BUSINESS_A, runId: RUN_1, runKind: "aiflow"
-    }, plus(T0, 1000 + DEFAULT_LEASE_MS + 2), DEFAULT_LEASE_MS);
-    expect(reLeased.lease.status).toBe("leased");
-  });
-});
-
-describe("complete", () => {
-  it("is idempotent: a second complete succeeds with no double side effects", async () => {
-    const store = createMemoryExecutionLeaseStore();
-    await executeScopedOperation(store, "lease", {
-      businessId: BUSINESS_A, runId: RUN_1, runKind: "aiflow"
-    }, T0, DEFAULT_LEASE_MS);
-    await executeScopedOperation(store, "claim", {
-      businessId: BUSINESS_A, runId: RUN_1, runKind: "aiflow"
-    }, plus(T0, 1000), DEFAULT_LEASE_MS);
-    const first = await executeScopedOperation(store, "complete", {
-      businessId: BUSINESS_A, runId: RUN_1, runKind: "aiflow"
-    }, plus(T0, 2000));
-    const second = await executeScopedOperation(store, "complete", {
-      businessId: BUSINESS_A, runId: RUN_1, runKind: "aiflow"
-    }, plus(T0, 3000));
-    expect(second.lease.id).toBe(first.lease.id);
-    expect(second.lease.status).toBe("completed");
-    expect(second.lease.completedAt).toBe(first.lease.completedAt);
-    expect(second.alreadyDone).toBe(true);
-  });
-
-  it("refuses to complete a run with no live lease", async () => {
-    const store = createMemoryExecutionLeaseStore();
-    await expectConflict(
-      executeScopedOperation(store, "complete", {
-        businessId: BUSINESS_A, runId: RUN_2, runKind: "aiflow"
-      }, T0),
-      "NO_LEASE"
-    );
-  });
-});
-
-describe("fail", () => {
-  it("records the failure reason on the lease", async () => {
-    const store = createMemoryExecutionLeaseStore();
-    await executeScopedOperation(store, "lease", {
-      businessId: BUSINESS_A, runId: RUN_1, runKind: "aiflow"
-    }, T0, DEFAULT_LEASE_MS);
-    const { lease } = await executeScopedOperation(store, "fail", {
-      businessId: BUSINESS_A, runId: RUN_1, runKind: "aiflow",
-      failureReason: "provider timeout on step 3"
-    }, plus(T0, 1000));
-    expect(lease.status).toBe("failed");
-    expect(lease.failureReason).toBe("provider timeout on step 3");
-    expect(lease.failedAt).toBe(plus(T0, 1000).toISOString());
+  it("requires runId for heartbeat, complete, and fail without touching the database", async () => {
+    for (const operation of ["heartbeat", "complete", "fail"] as const) {
+      const db = fakeDb({});
+      await expectScopedError(
+        executeScopedOperation(db, operation, {
+          businessId: BUSINESS_A,
+          runKind: "aiflow",
+          workerId: WORKER_1
+        }),
+        400,
+        "VALIDATION_ERROR"
+      );
+      expect(db.calls).toEqual([]);
+    }
   });
 });
 
 describe("lease duration configurability", () => {
-  afterEach(() => {
-    delete process.env.VPS_EXECUTION_LEASE_MS;
-    vi.unstubAllEnvs();
-  });
-
   it("defaults to 5 minutes and honors VPS_EXECUTION_LEASE_MS", () => {
-    delete process.env.VPS_EXECUTION_LEASE_MS;
+    expect(DEFAULT_LEASE_MS).toBe(5 * 60 * 1000);
     expect(leaseDurationMs()).toBe(5 * 60 * 1000);
     vi.stubEnv("VPS_EXECUTION_LEASE_MS", "60000");
     expect(leaseDurationMs()).toBe(60000);
@@ -361,6 +442,5 @@ describe("scoped authentication", () => {
     );
     expect(serviceRole.ok).toBe(false);
     if (!serviceRole.ok) expect(serviceRole.status).toBe(401);
-    vi.unstubAllEnvs();
   });
 });
