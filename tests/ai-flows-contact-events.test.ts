@@ -462,13 +462,24 @@ describe("enqueueContactEventRuns", () => {
     };
     const { db, calls } = makeDb([
       { data: [dripFlow], error: null },
-      { data: { earliest_claim_at: lastIso }, error: null }, // latest scheduled slot
+      { data: [{ context: { drip_slot_at: lastIso } }], error: null }, // latest scheduled slot
       { data: null, error: null } // insert
     ]);
     expect(await enqueueContactEventRuns(db, BIZ, input())).toBe(1);
     const insert = calls.find((c) => c.name === "insert")!.args[0] as Record<string, unknown>;
     expect(Date.parse(insert.earliest_claim_at as string)).toBe(
       Date.parse(lastIso) + 5 * 60_000
+    );
+    expect((insert.context as { drip_slot_at?: string }).drip_slot_at).toBe(
+      insert.earliest_claim_at
+    );
+    // Anchors are queued step-0 drip markers only. A bare claim time is not.
+    expect(calls).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: "eq", args: ["status", "queued"] }),
+        expect.objectContaining({ name: "eq", args: ["current_step", 0] }),
+        expect.objectContaining({ name: "not", args: ["context->>drip_slot_at", "is", null] })
+      ])
     );
 
     // No scheduled predecessor → the first dripped run starts now.
@@ -518,6 +529,9 @@ describe("enqueueContactEventRuns", () => {
       unknown
     >;
     expect(heldInsert.earliest_claim_at).toBe(when);
+    const heldCtx = heldInsert.context as { drip_slot_at?: string; follow_up_hold_until?: string };
+    expect(heldCtx.drip_slot_at).toBeUndefined();
+    expect(heldCtx.follow_up_hold_until).toBe(when);
 
     const ignored = makeDb([
       { data: [flowRow("f1", { channel: "tag_changed", conditions: [] })], error: null },
@@ -535,7 +549,7 @@ describe("enqueueContactEventRuns", () => {
     const later = new Date(Date.now() + 2 * 60 * 60_000).toISOString();
     const both = makeDb([
       { data: [dripFlow], error: null },
-      { data: { earliest_claim_at: lastIso }, error: null },
+      { data: [{ context: { drip_slot_at: lastIso } }], error: null },
       { data: null, error: null }
     ]);
     expect(await enqueueContactEventRuns(both.db, BIZ, input({ notBeforeIso: later }))).toBe(1);
@@ -544,11 +558,14 @@ describe("enqueueContactEventRuns", () => {
       unknown
     >;
     expect(bothInsert.earliest_claim_at).toBe(later);
+    // The start date is later than the drip slot, so this run is a hold,
+    // not the next anchor.
+    expect(bothInsert.context as { drip_slot_at?: string }).not.toHaveProperty("drip_slot_at");
 
     const sooner = new Date(Date.now() + 60_000).toISOString();
     const dripWins = makeDb([
       { data: [dripFlow], error: null },
-      { data: { earliest_claim_at: lastIso }, error: null },
+      { data: [{ context: { drip_slot_at: lastIso } }], error: null },
       { data: null, error: null }
     ]);
     expect(await enqueueContactEventRuns(dripWins.db, BIZ, input({ notBeforeIso: sooner }))).toBe(1);
@@ -562,7 +579,7 @@ describe("enqueueContactEventRuns", () => {
 
     const badWithDrip = makeDb([
       { data: [dripFlow], error: null },
-      { data: { earliest_claim_at: lastIso }, error: null },
+      { data: [{ context: { drip_slot_at: lastIso } }], error: null },
       { data: null, error: null }
     ]);
     expect(
@@ -576,6 +593,135 @@ describe("enqueueContactEventRuns", () => {
       Date.parse(lastIso) + 5 * 60_000
     );
     err.mockRestore();
+  });
+
+  it("a held step-2 run, terminal runs, and a follow-up hold do not pace the next batch", async () => {
+    const threeDays = new Date(Date.now() + 3 * 24 * 60 * 60_000).toISOString();
+    const runs: Array<{
+      id: string;
+      flow_id: string;
+      business_id: string;
+      status: string;
+      current_step: number;
+      earliest_claim_at: string | null;
+      context: Record<string, unknown>;
+    }> = [
+      {
+        id: "held-step-2",
+        flow_id: "f-drip",
+        business_id: BIZ,
+        status: "queued",
+        current_step: 2,
+        earliest_claim_at: threeDays,
+        context: { trigger: { tag: "Engaged" } }
+      },
+      {
+        id: "canceled",
+        flow_id: "f-drip",
+        business_id: BIZ,
+        status: "canceled",
+        current_step: 0,
+        earliest_claim_at: threeDays,
+        context: { drip_slot_at: threeDays }
+      },
+      {
+        id: "failed",
+        flow_id: "f-drip",
+        business_id: BIZ,
+        status: "failed",
+        current_step: 0,
+        earliest_claim_at: threeDays,
+        context: { drip_slot_at: threeDays }
+      },
+      {
+        id: "done",
+        flow_id: "f-drip",
+        business_id: BIZ,
+        status: "done",
+        current_step: 0,
+        earliest_claim_at: threeDays,
+        context: { drip_slot_at: threeDays }
+      },
+      {
+        id: "follow-up-hold",
+        flow_id: "f-drip",
+        business_id: BIZ,
+        status: "queued",
+        current_step: 0,
+        earliest_claim_at: threeDays,
+        context: { follow_up_hold_until: threeDays, trigger: { tag: "Engaged" } }
+      }
+    ];
+    const flow = {
+      id: "f-drip",
+      definition: {
+        version: 1,
+        trigger: { channel: "tag_changed", conditions: [] },
+        steps: [],
+        drip: { intervalMinutes: 1 }
+      }
+    };
+    let seq = 0;
+    const db = {
+      from: (table: string) => {
+        const filters: Array<{ col: string; val: unknown; notNull?: boolean }> = [];
+        const builder: Record<string, unknown> = {};
+        for (const m of ["select", "order", "range", "limit", "is", "or"]) builder[m] = () => builder;
+        builder.eq = (col: string, val: unknown) => {
+          filters.push({ col, val });
+          return builder;
+        };
+        builder.not = (col: string) => {
+          filters.push({ col, val: null, notNull: true });
+          return builder;
+        };
+        builder.insert = (row: Record<string, unknown>) => {
+          runs.push({
+            id: `new-${++seq}`,
+            flow_id: String(row.flow_id),
+            business_id: String(row.business_id),
+            status: String(row.status),
+            current_step: Number(row.current_step),
+            earliest_claim_at: (row.earliest_claim_at as string) ?? null,
+            context: (row.context as Record<string, unknown>) ?? {}
+          });
+          return { then: (resolve: (v: unknown) => unknown) => Promise.resolve({ error: null }).then(resolve) };
+        };
+        builder.then = (resolve: (v: unknown) => unknown) => {
+          if (table === "ai_flows") return Promise.resolve({ data: [flow], error: null }).then(resolve);
+          const matched = runs.filter((row) =>
+            filters.every((f) => {
+              if (f.notNull) {
+                const slot = row.context?.drip_slot_at;
+                return slot !== undefined && slot !== null;
+              }
+              return (row as Record<string, unknown>)[f.col] === f.val;
+            })
+          );
+          return Promise.resolve({ data: matched, error: null }).then(resolve);
+        };
+        return builder;
+      }
+    };
+    const before = Date.now();
+    for (let i = 0; i < 100; i++) {
+      expect(
+        await enqueueContactEventRuns(db, BIZ, input({ dedupeKey: `ce:batch:${i}` }))
+      ).toBe(1);
+    }
+    const enrolled = runs.filter((row) => row.id.startsWith("new-"));
+    expect(enrolled).toHaveLength(100);
+    const firstAt = Date.parse(enrolled[0].earliest_claim_at!);
+    expect(firstAt).toBeGreaterThanOrEqual(before);
+    expect(firstAt).toBeLessThanOrEqual(Date.now());
+    expect(enrolled[0].context.drip_slot_at).toBe(enrolled[0].earliest_claim_at);
+    for (let i = 1; i < enrolled.length; i++) {
+      expect(Date.parse(enrolled[i].earliest_claim_at!) - Date.parse(enrolled[i - 1].earliest_claim_at!)).toBe(
+        60_000
+      );
+    }
+    // The held step-2 run was not rewritten.
+    expect(runs.find((row) => row.id === "held-step-2")!.earliest_claim_at).toBe(threeDays);
   });
 
   it("re-entry gate: allowReentry=false skips a contact who already ran the flow", async () => {
@@ -1010,13 +1156,13 @@ describe("holdQueuedContactRunsUntil", () => {
     rows?: {
       id?: string;
       earliest_claim_at?: string | null;
-      context?: { trigger?: { tag?: unknown } } | null;
+      context?: { trigger?: { tag?: unknown }; drip_slot_at?: string } | null;
     }[] | null;
     listError?: { message: string } | null;
     updateError?: { message: string } | null;
     throwOn?: "list" | "update";
   }) {
-    const updates: { id: string; iso: string }[] = [];
+    const updates: { id: string; iso: string; context?: Record<string, unknown> }[] = [];
     const filters: { col: string; val: string }[] = [];
     const list = {
       select() {
@@ -1047,8 +1193,12 @@ describe("holdQueuedContactRunsUntil", () => {
       from() {
         return {
           select: () => list,
-          update: (patch: { earliest_claim_at: string }) => {
-            updates.push({ id: "pending", iso: patch.earliest_claim_at });
+          update: (patch: { earliest_claim_at: string; context?: Record<string, unknown> }) => {
+            updates.push({
+              id: "pending",
+              iso: patch.earliest_claim_at,
+              context: patch.context
+            });
             return update;
           }
         };
@@ -1102,6 +1252,38 @@ describe("holdQueuedContactRunsUntil", () => {
       "2026-10-16T15:00:00.000Z",
       "2026-10-16T15:00:00.000Z"
     ]);
+  });
+
+  it("clears a drip marker when the hold is already later, so the hold is not an anchor", async () => {
+    const { db, updates } = holdDb({
+      rows: [
+        {
+          id: "marked",
+          earliest_claim_at: "2026-10-18T00:00:00.000Z",
+          context: {
+            trigger: { tag: "Needs Follow Up" },
+            drip_slot_at: "2026-10-16T12:00:00.000Z"
+          }
+        }
+      ]
+    });
+    expect(
+      await holdQueuedContactRunsUntil(
+        db,
+        BIZ,
+        "+16025550100",
+        "2026-10-16T15:00:00.000Z",
+        "Needs Follow Up"
+      )
+    ).toBe(1);
+    expect(updates[0].iso).toBe("2026-10-18T00:00:00.000Z");
+    expect(updates[0].context).not.toHaveProperty("drip_slot_at");
+    expect(updates[0].context).toEqual(
+      expect.objectContaining({
+        follow_up_hold_until: "2026-10-16T15:00:00.000Z",
+        trigger: { tag: "Needs Follow Up" }
+      })
+    );
   });
 
   it("returns zero when the list fails, an update fails, or the read throws", async () => {

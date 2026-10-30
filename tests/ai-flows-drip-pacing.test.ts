@@ -1,0 +1,454 @@
+import { describe, expect, it } from "vitest";
+import {
+  DRIP_ANCHOR_PAGE,
+  DRIP_ANCHOR_SLACK_MS,
+  DRIP_SLOT_AT_KEY,
+  FOLLOW_UP_HOLD_UNTIL_KEY,
+  contextAfterFollowUpHold,
+  dripContextFields,
+  dripFloorMs,
+  dripIntervalMs,
+  isDripRepaceEligible,
+  nextDripSlotMs,
+  planDripEnrollment,
+  readDripAnchor
+} from "../supabase/functions/_shared/ai_flows/drip_pacing";
+
+// Phoenix never observes DST, so these instants stay exact.
+const PHX = "America/Phoenix";
+const WINDOW = { timezone: PHX, start: "09:00", end: "17:00" };
+/** 2026-06-09 is a Tuesday. Phoenix is UTC-7 year round. */
+function phx(day: number, hour: number, minute = 0): number {
+  return Date.UTC(2026, 5, day, hour + 7, minute, 0);
+}
+
+const NOON = phx(9, 12);
+const INTERVAL = 60_000;
+
+describe("dripIntervalMs", () => {
+  it("accepts a minute count of at least 1", () => {
+    expect(dripIntervalMs(1)).toBe(60_000);
+    expect(dripIntervalMs(5)).toBe(300_000);
+  });
+  it("rejects missing, non-numeric, non-finite, and sub-minute values", () => {
+    expect(dripIntervalMs(undefined)).toBeNull();
+    expect(dripIntervalMs("5")).toBeNull();
+    expect(dripIntervalMs(Number.NaN)).toBeNull();
+    expect(dripIntervalMs(0)).toBeNull();
+    expect(dripIntervalMs(0.5)).toBeNull();
+  });
+});
+
+describe("dripFloorMs", () => {
+  it("is now when the flow has no window", () => {
+    expect(dripFloorMs(NOON, null)).toBe(NOON);
+    expect(dripFloorMs(NOON)).toBe(NOON);
+  });
+  it("is now inside the window and the next open outside it", () => {
+    expect(dripFloorMs(NOON, WINDOW)).toBe(NOON);
+    // Tuesday 18:00 Phoenix is after 17:00, so the floor is Wednesday 09:00.
+    expect(dripFloorMs(phx(9, 18), WINDOW)).toBe(phx(10, 9));
+  });
+});
+
+describe("nextDripSlotMs", () => {
+  it("starts at the floor when nothing is queued", () => {
+    expect(
+      nextDripSlotMs({ nowMs: NOON, intervalMs: INTERVAL, anchorMs: null, queuedCount: 0 })
+    ).toBe(NOON);
+  });
+
+  it("steps one interval past a fresh anchor and never schedules backwards", () => {
+    const anchor = NOON + 10 * INTERVAL;
+    expect(
+      nextDripSlotMs({ nowMs: NOON, intervalMs: INTERVAL, anchorMs: anchor, queuedCount: 10 })
+    ).toBe(anchor + INTERVAL);
+    expect(
+      nextDripSlotMs({
+        nowMs: NOON,
+        intervalMs: INTERVAL,
+        anchorMs: NOON - 60 * INTERVAL,
+        queuedCount: 1
+      })
+    ).toBe(NOON);
+  });
+
+  it("a step-2 hold three days out is not an anchor: 100 enrollments start now, one minute apart", () => {
+    // The held run is current_step 2, so the anchor read never returns it.
+    // This is the BA Fitness incident: 99 tag enrollments were chained
+    // behind that hold instead of starting during the open window.
+    let anchor: number | null = null;
+    let count = 0;
+    const slots: number[] = [];
+    for (let i = 0; i < 100; i++) {
+      const slot = nextDripSlotMs({
+        nowMs: NOON,
+        intervalMs: INTERVAL,
+        anchorMs: anchor,
+        queuedCount: count,
+        window: WINDOW
+      });
+      slots.push(slot);
+      anchor = slot;
+      count += 1;
+    }
+    expect(slots[0]).toBe(NOON);
+    expect(slots[0]).toBeLessThanOrEqual(NOON);
+    for (let i = 1; i < slots.length; i++) {
+      expect(slots[i] - slots[i - 1]).toBe(INTERVAL);
+    }
+    expect(slots[99] - slots[0]).toBe(99 * INTERVAL);
+  });
+
+  it("drops a stale anchor that is further out than count x interval plus slack", () => {
+    const threeDays = NOON + 3 * 24 * 60 * 60_000;
+    const slot = nextDripSlotMs({
+      nowMs: NOON,
+      intervalMs: INTERVAL,
+      anchorMs: threeDays,
+      queuedCount: 1,
+      window: WINDOW
+    });
+    expect(slot).toBe(NOON);
+    expect(threeDays).toBeGreaterThan(NOON + 1 * INTERVAL + DRIP_ANCHOR_SLACK_MS);
+  });
+
+  it("keeps an anchor that still fits the cap, including a queue waiting on the next open", () => {
+    const fresh = NOON + 30 * INTERVAL;
+    expect(
+      nextDripSlotMs({
+        nowMs: NOON,
+        intervalMs: INTERVAL,
+        anchorMs: fresh,
+        queuedCount: 30
+      })
+    ).toBe(fresh + INTERVAL);
+
+    // Enrolled after close. Existing slots sit at tomorrow 09:00 + n minutes.
+    // The cap is measured from that next open, not from now, so the queue
+    // is not thrown away overnight.
+    const evening = phx(9, 18);
+    const open = phx(10, 9);
+    const overnightAnchor = open + 20 * INTERVAL;
+    expect(
+      nextDripSlotMs({
+        nowMs: evening,
+        intervalMs: INTERVAL,
+        anchorMs: overnightAnchor,
+        queuedCount: 21,
+        window: WINDOW
+      })
+    ).toBe(overnightAnchor + INTERVAL);
+  });
+
+  it("ignores a non-positive interval and a non-finite count", () => {
+    expect(
+      nextDripSlotMs({ nowMs: NOON, intervalMs: 0, anchorMs: NOON + 10_000, queuedCount: 1 })
+    ).toBe(NOON);
+    expect(
+      nextDripSlotMs({
+        nowMs: NOON,
+        intervalMs: Number.NaN,
+        anchorMs: NOON + 10_000,
+        queuedCount: 1
+      })
+    ).toBe(NOON);
+    // A non-finite count counts as zero, so an anchor one interval out
+    // no longer fits a zero-slack cap and the batch starts at the floor.
+    expect(
+      nextDripSlotMs({
+        nowMs: NOON,
+        intervalMs: INTERVAL,
+        anchorMs: NOON + INTERVAL,
+        queuedCount: Number.NaN,
+        slackMs: 0
+      })
+    ).toBe(NOON);
+    expect(
+      nextDripSlotMs({
+        nowMs: NOON,
+        intervalMs: INTERVAL,
+        anchorMs: Number.NaN,
+        queuedCount: 1
+      })
+    ).toBe(NOON);
+  });
+
+  it("honors a caller slack of zero", () => {
+    const anchor = NOON + INTERVAL + 1;
+    expect(
+      nextDripSlotMs({
+        nowMs: NOON,
+        intervalMs: INTERVAL,
+        anchorMs: anchor,
+        queuedCount: 1,
+        slackMs: 0
+      })
+    ).toBe(NOON);
+  });
+});
+
+describe("planDripEnrollment", () => {
+  const base = {
+    nowMs: NOON,
+    intervalMinutes: 1 as unknown,
+    anchorMs: null as number | null,
+    queuedCount: 0,
+    window: WINDOW
+  };
+
+  it("a follow-up start date is not an anchor, and the next enrollment still starts now", () => {
+    const hold = new Date(NOON + 3 * 24 * 60 * 60_000).toISOString();
+    const held = planDripEnrollment({ ...base, notBeforeIso: hold });
+    expect(held.earliestClaimAt).toBe(hold);
+    expect(held.dripSlotAt).toBeNull();
+    expect(held.followUpHoldUntil).toBe(hold);
+    const next = planDripEnrollment(base);
+    expect(next.dripSlotAt).toBe(new Date(NOON).toISOString());
+    expect(Date.parse(next.earliestClaimAt!)).toBe(NOON);
+  });
+
+  it("lets the drip slot win when it is already later than the start date", () => {
+    const sooner = new Date(NOON + 30_000).toISOString();
+    const anchor = NOON + 10 * INTERVAL;
+    const plan = planDripEnrollment({
+      ...base,
+      anchorMs: anchor,
+      queuedCount: 10,
+      notBeforeIso: sooner
+    });
+    expect(plan.dripSlotAt).toBe(new Date(anchor + INTERVAL).toISOString());
+    expect(plan.followUpHoldUntil).toBeNull();
+    expect(plan.earliestClaimAt).toBe(plan.dripSlotAt);
+  });
+
+  it("ignores a start date that does not parse", () => {
+    const plan = planDripEnrollment({ ...base, notBeforeIso: "not-a-date" });
+    expect(plan.dripSlotAt).toBe(new Date(NOON).toISOString());
+    expect(plan.followUpHoldUntil).toBeNull();
+  });
+
+  it("holds without a marker when the flow has no drip", () => {
+    const when = "2026-10-16T15:00:00.000Z";
+    const plan = planDripEnrollment({
+      ...base,
+      intervalMinutes: undefined,
+      notBeforeIso: when
+    });
+    expect(plan).toEqual({
+      earliestClaimAt: when,
+      dripSlotAt: null,
+      followUpHoldUntil: when
+    });
+    expect(
+      planDripEnrollment({ ...base, intervalMinutes: undefined, notBeforeIso: "nope" })
+    ).toEqual({ earliestClaimAt: null, dripSlotAt: null, followUpHoldUntil: null });
+  });
+
+  it("an explicit caller slot wins, and is a marker only when the flow drips", () => {
+    const at = "2026-07-11T09:00:00.000Z";
+    expect(planDripEnrollment({ ...base, explicitClaimIso: at }).dripSlotAt).toBe(at);
+    expect(
+      planDripEnrollment({ ...base, intervalMinutes: undefined, explicitClaimIso: at })
+    ).toEqual({ earliestClaimAt: at, dripSlotAt: null, followUpHoldUntil: null });
+    expect(
+      planDripEnrollment({ ...base, explicitClaimIso: "nope" }).dripSlotAt
+    ).toBe(new Date(NOON).toISOString());
+  });
+
+  it("an enrollment outside the window lands at the next open, not after a held run", () => {
+    const evening = phx(9, 18);
+    const plan = planDripEnrollment({
+      ...base,
+      nowMs: evening,
+      // The held run's claim is days out. It is not passed as the anchor.
+      anchorMs: null,
+      queuedCount: 0
+    });
+    expect(Date.parse(plan.dripSlotAt!)).toBe(phx(10, 9));
+  });
+});
+
+describe("drip context helpers", () => {
+  it("writes only the keys the plan set", () => {
+    expect(
+      dripContextFields({
+        earliestClaimAt: "2026-06-09T19:00:00.000Z",
+        dripSlotAt: "2026-06-09T19:00:00.000Z",
+        followUpHoldUntil: null
+      })
+    ).toEqual({ [DRIP_SLOT_AT_KEY]: "2026-06-09T19:00:00.000Z" });
+    expect(
+      dripContextFields({
+        earliestClaimAt: "2026-06-12T19:00:00.000Z",
+        dripSlotAt: null,
+        followUpHoldUntil: "2026-06-12T19:00:00.000Z"
+      })
+    ).toEqual({ [FOLLOW_UP_HOLD_UNTIL_KEY]: "2026-06-12T19:00:00.000Z" });
+    expect(
+      dripContextFields({ earliestClaimAt: null, dripSlotAt: null, followUpHoldUntil: null })
+    ).toEqual({});
+  });
+
+  it("clears the marker and keeps the trigger when a hold lands", () => {
+    const next = contextAfterFollowUpHold(
+      { trigger: { tag: "Needs Follow Up" }, drip_slot_at: "2026-06-09T19:00:00.000Z" },
+      "2026-06-12T19:00:00.000Z"
+    );
+    expect(next.trigger).toEqual({ tag: "Needs Follow Up" });
+    expect(next).not.toHaveProperty(DRIP_SLOT_AT_KEY);
+    expect(next[FOLLOW_UP_HOLD_UNTIL_KEY]).toBe("2026-06-12T19:00:00.000Z");
+    expect(contextAfterFollowUpHold(null, "2026-06-12T19:00:00.000Z")[FOLLOW_UP_HOLD_UNTIL_KEY]).toBe(
+      "2026-06-12T19:00:00.000Z"
+    );
+  });
+});
+
+describe("isDripRepaceEligible", () => {
+  const slot = "2026-06-09T19:00:00.000Z";
+  const row = {
+    status: "queued",
+    current_step: 0,
+    earliest_claim_at: slot,
+    context: { drip_slot_at: slot }
+  };
+
+  it("keeps a queued step-0 marker whose claim is the slot", () => {
+    expect(isDripRepaceEligible(row)).toBe(true);
+    expect(isDripRepaceEligible({ ...row, earliest_claim_at: null })).toBe(true);
+    expect(isDripRepaceEligible({ ...row, context: null, earliest_claim_at: slot })).toBe(true);
+  });
+
+  it("skips later steps, terminal statuses, holds, and claims pushed past the slot", () => {
+    expect(isDripRepaceEligible({ ...row, current_step: 2 })).toBe(false);
+    for (const status of ["canceled", "failed", "done", "running"]) {
+      expect(isDripRepaceEligible({ ...row, status })).toBe(false);
+    }
+    expect(
+      isDripRepaceEligible({
+        ...row,
+        context: { follow_up_hold_until: "2026-06-12T19:00:00.000Z" },
+        earliest_claim_at: "2026-06-12T19:00:00.000Z"
+      })
+    ).toBe(false);
+    const pushed = new Date(Date.parse(slot) + 60_000).toISOString();
+    expect(
+      isDripRepaceEligible({ ...row, earliest_claim_at: pushed })
+    ).toBe(false);
+    // A one-second skew is still the slot, not a hold.
+    const skew = new Date(Date.parse(slot) + 1000).toISOString();
+    expect(isDripRepaceEligible({ ...row, earliest_claim_at: skew })).toBe(true);
+  });
+
+  it("treats an unparseable marker as a legacy claim, and ignores a row with neither", () => {
+    expect(
+      isDripRepaceEligible({
+        status: "queued",
+        current_step: 0,
+        earliest_claim_at: slot,
+        context: { drip_slot_at: "nope" }
+      })
+    ).toBe(true);
+    expect(
+      isDripRepaceEligible({
+        status: "queued",
+        current_step: 0,
+        earliest_claim_at: null,
+        context: { drip_slot_at: "nope" }
+      })
+    ).toBe(false);
+    expect(
+      isDripRepaceEligible({
+        status: "queued",
+        current_step: 0,
+        earliest_claim_at: null,
+        context: { follow_up_hold_until: "nope" }
+      })
+    ).toBe(false);
+    expect(
+      isDripRepaceEligible({
+        status: "queued",
+        current_step: 0,
+        earliest_claim_at: "nope",
+        context: {}
+      })
+    ).toBe(false);
+  });
+});
+
+describe("readDripAnchor", () => {
+  function client(pages: Array<{ data?: unknown; error?: { message?: string } | null }>) {
+    const filters: Array<[string, unknown]> = [];
+    let i = 0;
+    const builder: Record<string, unknown> = {};
+    for (const m of ["select", "order", "range"]) {
+      builder[m] = () => builder;
+    }
+    builder.eq = (col: string, val: unknown) => {
+      filters.push([col, val]);
+      return builder;
+    };
+    builder.not = (col: string, op: string, val: unknown) => {
+      filters.push([`${col} ${op}`, val]);
+      return builder;
+    };
+    builder.then = (resolve: (v: unknown) => unknown) =>
+      Promise.resolve(pages[i++] ?? { data: [], error: null }).then(resolve);
+    return {
+      filters,
+      db: { from: () => builder }
+    };
+  }
+
+  it("anchors only on queued step-0 rows that carry the marker, and pages to the max", () => {
+    const soon = new Date(NOON + INTERVAL).toISOString();
+    const later = new Date(NOON + 5 * INTERVAL).toISOString();
+    const full = Array.from({ length: DRIP_ANCHOR_PAGE }, () => ({
+      context: { drip_slot_at: soon }
+    }));
+    const { db, filters } = client([
+      { data: full, error: null },
+      {
+        data: [
+          { context: { drip_slot_at: later } },
+          { context: { drip_slot_at: "nope" } },
+          { context: { drip_slot_at: 4 } },
+          { context: null },
+          {}
+        ],
+        error: null
+      }
+    ]);
+    return readDripAnchor(db, "flow-1", "biz-1").then((anchor) => {
+      expect(anchor.queuedCount).toBe(DRIP_ANCHOR_PAGE + 1);
+      expect(anchor.anchorMs).toBe(Date.parse(later));
+      expect(filters).toEqual(
+        expect.arrayContaining([
+          ["flow_id", "flow-1"],
+          ["business_id", "biz-1"],
+          ["status", "queued"],
+          ["current_step", 0],
+          [`context->>${DRIP_SLOT_AT_KEY} is`, null]
+        ])
+      );
+    });
+  });
+
+  it("returns no anchor when the page is empty or null", async () => {
+    const empty = client([{ data: [], error: null }]);
+    expect(await readDripAnchor(empty.db, "flow-1", "biz-1")).toEqual({
+      anchorMs: null,
+      queuedCount: 0
+    });
+    const none = client([{ data: null, error: null }]);
+    expect(await readDripAnchor(none.db, "flow-1", "biz-1")).toEqual({
+      anchorMs: null,
+      queuedCount: 0
+    });
+  });
+
+  it("throws on a read error so the caller can enqueue immediately", async () => {
+    const broken = client([{ data: null, error: { message: "drip read down" } }]);
+    await expect(readDripAnchor(broken.db, "flow-1", "biz-1")).rejects.toThrow("drip read down");
+  });
+});

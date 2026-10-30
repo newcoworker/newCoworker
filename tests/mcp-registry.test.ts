@@ -68,6 +68,8 @@ describe("allMcpTools", () => {
         "send_whatsapp",
         "place_call",
         "set_flow_enabled",
+        "repace_flow_drip",
+        "cancel_queued_flow_runs",
         "trigger_flow",
         "update_agent",
         "update_business_knowledge",

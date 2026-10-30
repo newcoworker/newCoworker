@@ -435,6 +435,18 @@ re-annotated without this file being updated in the same PR.
 - **Open World: False** A flag write in our own database, with no external call.
 - **Destructive: True** Marked destructive because disabling a flow silently stops work the business depends on. That is a loss of behavior even though no row is deleted.
 
+### `repace_flow_drip`
+
+- **Read Only: False** It rewrites the send time of queued drip runs.
+- **Open World: False** The change stays in our database. Re-pacing does not send a message and contacts no external service.
+- **Destructive: True** Destructive because each rewritten slot replaces the time the run was going to send, so a batch moves.
+
+### `cancel_queued_flow_runs`
+
+- **Read Only: False** It marks every queued run of one automation canceled.
+- **Open World: False** The update stays in our database. Canceling a queued run does not send a message.
+- **Destructive: True** Destructive because those runs will not send. The rows stay, marked canceled, and in-progress runs are left alone.
+
 ### `trigger_flow`
 
 - **Read Only: False** It queues real automation runs.

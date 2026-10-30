@@ -183,7 +183,11 @@ export const MCP_BRIDGE_EXCLUDED: Readonly<Record<string, string>> = {
   list_system_logs:
     "fleet-wide HQ ops feed; no Settings gate, and a tenant-pinned chat turn must not see other tenants' logs",
   place_call:
-    "connector phone tool; the dashboard already places calls from an outbound flow the owner wrote, and a chat turn must not dial from a one-line brief"
+    "connector phone tool; the dashboard already places calls from an outbound flow the owner wrote, and a chat turn must not dial from a one-line brief",
+  repace_flow_drip:
+    "rewrites send times for a whole queued drip batch; connectors and the dashboard route are the supported surfaces, and a chat turn must not reschedule customers on its own",
+  cancel_queued_flow_runs:
+    "cancels every queued run of one automation; connectors and the dashboard route are the supported surfaces, and a chat turn must not wipe a queue on its own"
 };
 
 /**

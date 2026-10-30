@@ -38,6 +38,14 @@ import {
 } from "./contact_ref.ts";
 import { recordStageChangeForMeta } from "./meta_capi.ts";
 import { reentryBlocked } from "./reentry.ts";
+import {
+  contextAfterFollowUpHold,
+  dripContextFields,
+  dripIntervalMs,
+  planDripEnrollment,
+  readDripAnchor,
+  type DripWindow
+} from "./drip_pacing.ts";
 import type { TriggerCondition } from "./types.ts";
 import { contactKeyEmail, isEmailContactKey } from "../contact_key.ts";
 
@@ -327,6 +335,7 @@ export async function enqueueContactEventRuns(
         trigger?: EventTrigger;
         triggers?: EventTrigger[];
         drip?: { intervalMinutes?: number };
+        timeWindow?: DripWindow;
       } | null;
       matching: EventTrigger[];
     };
@@ -399,56 +408,46 @@ export async function enqueueContactEventRuns(
         continue;
       }
 
-      // Drip pacing (definition.drip): stagger this run after the flow's
-      // latest scheduled one, a tag storm or bulk import enrolls hundreds
-      // of contacts through THIS path, exactly the burst drip exists for.
-      // Best-effort: a read failure enqueues immediately (mirrors the
-      // Node-side enqueueAiFlowRun).
-      //
-      // A follow-up start date (notBeforeIso) holds the run the same way.
-      // When both apply, the later instant wins so a drip slot is never
-      // pulled forward into a delay the teammate asked for, and a delay is
-      // never pulled forward into a drip slot that is already later.
-      let earliestMs: number | null = null;
+      // Drip pacing (definition.drip): space this first send after the
+      // latest drip-slotted step-0 run, not after every queued claim time.
+      // A tag storm enrolls through THIS path. Best-effort: a read failure
+      // enqueues immediately (mirrors enqueueAiFlowRun). The slot math,
+      // the marker, and the follow-up hold rule live in drip_pacing.ts so
+      // the Node path cannot drift.
+      let anchorMs: number | null = null;
+      let queuedCount = 0;
       const intervalMinutes = def?.drip?.intervalMinutes;
-      if (typeof intervalMinutes === "number" && intervalMinutes >= 1) {
+      // A failed anchor read drops pacing for THIS enrollment (claimable
+      // now, no marker). Pacing off an empty answer that is really an
+      // error would stamp a slot the next read then chains behind.
+      let pace = dripIntervalMs(intervalMinutes) !== null;
+      if (pace) {
         try {
-          const { data: lastRow } = await supabase
-            .from("ai_flow_runs")
-            .select("earliest_claim_at")
-            .eq("flow_id", rowId)
-            .eq("status", "queued")
-            .not("earliest_claim_at", "is", null)
-            .order("earliest_claim_at", { ascending: false })
-            .limit(1)
-            .maybeSingle();
-          const lastIso = (lastRow as { earliest_claim_at?: string | null } | null)
-            ?.earliest_claim_at;
-          const lastMs = lastIso ? Date.parse(lastIso) : NaN;
-          const nowMs = Date.now();
-          earliestMs = Number.isFinite(lastMs)
-            ? Math.max(nowMs, lastMs + intervalMinutes * 60_000)
-            : nowMs;
+          const anchor = await readDripAnchor(supabase, rowId, businessId);
+          anchorMs = anchor.anchorMs;
+          queuedCount = anchor.queuedCount;
         } catch (e) {
+          pace = false;
           console.error("contact_events: drip", e);
         }
       }
-      if (input.notBeforeIso) {
-        const notBeforeMs = Date.parse(input.notBeforeIso);
-        if (Number.isFinite(notBeforeMs)) {
-          earliestMs = earliestMs === null ? notBeforeMs : Math.max(earliestMs, notBeforeMs);
-        }
-      }
-      const earliestClaimAt = earliestMs === null ? null : new Date(earliestMs).toISOString();
+      const plan = planDripEnrollment({
+        nowMs: Date.now(),
+        intervalMinutes: pace ? intervalMinutes : undefined,
+        anchorMs,
+        queuedCount,
+        window: def?.timeWindow ?? null,
+        notBeforeIso: input.notBeforeIso
+      });
 
       const { error: runErr } = await supabase.from("ai_flow_runs").insert({
         flow_id: rowId,
         business_id: businessId,
         status: "queued",
-        context: { trigger: scope },
+        context: { trigger: scope, ...dripContextFields(plan) },
         current_step: 0,
         dedupe_key: input.dedupeKey,
-        ...(earliestClaimAt ? { earliest_claim_at: earliestClaimAt } : {})
+        ...(plan.earliestClaimAt ? { earliest_claim_at: plan.earliestClaimAt } : {})
       });
       // 23505 = an earlier delivery of the same event already enqueued it.
       if (runErr && (runErr as { code?: string }).code !== "23505") {
@@ -505,7 +504,7 @@ export async function holdQueuedContactRunsUntil(
     for (const row of (data ?? []) as {
       id?: string;
       earliest_claim_at?: string | null;
-      context?: { trigger?: { tag?: unknown } } | null;
+      context?: { trigger?: { tag?: unknown }; drip_slot_at?: unknown } | null;
     }[]) {
       // The tag on the run is whatever spelling enrolled the lead. The
       // already-tagged check is case-insensitive, so this hold is too.
@@ -513,10 +512,17 @@ export async function holdQueuedContactRunsUntil(
       if (rowTag.trim().toLowerCase() !== wanted) continue;
       if (!row.id) continue;
       const current = row.earliest_claim_at ? Date.parse(row.earliest_claim_at) : NaN;
-      if (Number.isFinite(current) && current >= notBeforeMs) continue;
+      const already = Number.isFinite(current) && current >= notBeforeMs;
+      const marked = typeof row.context?.drip_slot_at === "string";
+      // A later delay never pulls an existing hold earlier. A drip marker
+      // still has to come off, or this hold remains the anchor.
+      if (already && !marked) continue;
       const { error: updErr } = await supabase
         .from("ai_flow_runs")
-        .update({ earliest_claim_at: iso })
+        .update({
+          earliest_claim_at: already ? row.earliest_claim_at : iso,
+          context: contextAfterFollowUpHold(row.context, iso)
+        })
         .eq("id", row.id)
         .in("status", ["queued", "running"]);
       if (updErr) console.error("hold follow-up runs", updErr);
