@@ -84,8 +84,20 @@ describe("drip queue routes", () => {
       businessId: BIZ,
       flowId: FLOW,
       canceledBy: "u-1",
+      reason: "cancel_queued"
+    });
+
+    const flagged = await CANCEL(
+      post("cancel-queued", { businessId: BIZ, includeInFlight: true }),
+      ctx()
+    );
+    expect(flagged.status).toBe(200);
+    expect(cancelQueuedFlowRuns).toHaveBeenLastCalledWith({
+      businessId: BIZ,
+      flowId: FLOW,
+      canceledBy: "u-1",
       reason: "cancel_queued",
-      stepZeroOnly: false
+      includeInFlight: true
     });
   });
 

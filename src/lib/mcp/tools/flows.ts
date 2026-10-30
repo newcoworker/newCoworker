@@ -302,7 +302,7 @@ export const repaceFlowDripTool = defineMcpTool({
     skipped: z.number()
   }),
   description:
-    "Recompute send times for one automation's queued drip. Only first sends that are still queued (step 0, with a drip slot) move, in the order they were enrolled, spaced by the automation's drip interval, starting now or at the next open sending window. Runs that have already started, follow-up holds, and every other automation are left alone. Use this when a batch was pushed days out behind a single held run.",
+    "Recompute send times for one automation's queued first sends (step 0). Runs enrolled before drip markers existed are included, unless they are held for a follow-up start date. Each rewritten run is stamped with its new drip slot. Order is enrollment order, spacing is the automation's drip interval, starting now or at the next open sending window. Runs past the first step, follow-up holds, and every other automation are left alone. Use this when a batch was pushed days out behind a single held run.",
   schema: {
     business_id: businessIdField,
     flow_id: z.string().uuid()
@@ -334,10 +334,16 @@ export const cancelQueuedFlowRunsTool = defineMcpTool({
     canceled: z.number()
   }),
   description:
-    "Cancel every queued run of one automation. Runs that are already in progress or waiting on a reply stay as they are. Nothing is deleted: each queued run is marked canceled, the same way Stop works on a single run. Other automations are not touched.",
+    "Cancel queued first sends of one automation (runs still on step 0). Pass include_in_flight true to also cancel queued runs that have already moved past the first step, including a follow-up that is waiting to send. Runs that are running or waiting on a reply stay as they are. Nothing is deleted: each matched run is marked canceled, the same way Stop works on a single run. Other automations are not touched.",
   schema: {
     business_id: businessIdField,
-    flow_id: z.string().uuid()
+    flow_id: z.string().uuid(),
+    include_in_flight: z
+      .boolean()
+      .optional()
+      .describe(
+        "Also cancel queued runs past step 0. Default false: only unsent first sends are canceled."
+      )
   },
   handler: async (args, auth) => {
     const businessId = await resolveMcpBusinessId(auth, args.business_id);
@@ -348,7 +354,7 @@ export const cancelQueuedFlowRunsTool = defineMcpTool({
       flowId: args.flow_id,
       canceledBy: auth.userId,
       reason: "cancel_queued",
-      stepZeroOnly: false
+      ...(args.include_in_flight === true ? { includeInFlight: true } : {})
     });
     return { flow_id: args.flow_id, canceled };
   }

@@ -347,10 +347,21 @@ describe("repace_flow_drip / cancel_queued_flow_runs", () => {
       businessId: "biz-1",
       flowId: FLOW_ID,
       canceledBy: "user-1",
-      reason: "cancel_queued",
-      stepZeroOnly: false
+      reason: "cancel_queued"
     });
     expect(result).toEqual({ flow_id: FLOW_ID, canceled: 7 });
+  });
+
+  it("include_in_flight also cancels queued runs past step 0", async () => {
+    vi.mocked(cancelQueuedFlowRuns).mockResolvedValue(2);
+    await runTool(cancelQueuedFlowRunsTool, { flow_id: FLOW_ID, include_in_flight: true }, AUTH);
+    expect(cancelQueuedFlowRuns).toHaveBeenCalledWith({
+      businessId: "biz-1",
+      flowId: FLOW_ID,
+      canceledBy: "user-1",
+      reason: "cancel_queued",
+      includeInFlight: true
+    });
   });
 });
 

@@ -1,8 +1,9 @@
 /**
  * The drip anchor filter is a real database predicate (status, current_step,
- * context->>drip_slot_at). A mocked query builder cannot prove it. This
- * seeds the rows the BA Fitness incident mixed together and checks the
- * shared reader, re-pace, and bulk cancel against the local database.
+ * and the run context). A mocked query builder cannot prove it. This seeds
+ * the rows the BA Fitness incident mixed together, including a legacy
+ * step-0 run with no drip marker, and checks the shared reader, re-pace,
+ * and bulk cancel against the local database.
  */
 import { beforeAll, describe, expect, it } from "vitest";
 import type { SupabaseClient } from "@supabase/supabase-js";
@@ -91,14 +92,20 @@ describe("drip anchor predicate", () => {
       context: { follow_up_hold_until: far, drip_slot_at: "2026-10-28T12:00:00.000Z" },
       created_at: "2026-10-28T11:00:00.000Z"
     });
+    const legacy = await insertRun(biz, flowId, {
+      earliest_claim_at: far,
+      context: { trigger: { tag: "Engaged" } },
+      created_at: "2026-10-28T12:00:03.000Z"
+    });
 
     const anchor = await readDripAnchor(db, flowId, biz);
+    // Two marked rows plus the unmarked legacy claim. The follow-up hold is not counted.
     expect(anchor.queuedCount).toBe(3);
     expect(anchor.anchorMs).toBe(Date.parse(far));
 
     const before = Date.now();
     const paced = await repaceFlowDrip({ businessId: biz, flowId }, db);
-    expect(paced.updated).toBe(2);
+    expect(paced.updated).toBe(3);
     expect(paced.skipped).toBe(1);
 
     const { data: rows, error } = await db
@@ -107,10 +114,14 @@ describe("drip anchor predicate", () => {
       .eq("flow_id", flowId);
     if (error) throw new Error(error.message);
     const byId = Object.fromEntries(
-      (rows as Array<{ id: string; earliest_claim_at: string | null; status: string }>).map((row) => [
-        row.id,
-        row
-      ])
+      (
+        rows as Array<{
+          id: string;
+          earliest_claim_at: string | null;
+          status: string;
+          context: { drip_slot_at?: string } | null;
+        }>
+      ).map((row) => [row.id, row])
     );
     const a = Date.parse(byId[first].earliest_claim_at!);
     const b = Date.parse(byId[second].earliest_claim_at!);
@@ -119,6 +130,7 @@ describe("drip anchor predicate", () => {
     expect(byId[followUp].earliest_claim_at).toBe(far);
     expect(byId[held].earliest_claim_at).toBe(far);
     expect(byId[held].status).toBe("queued");
+    expect(byId[legacy].context?.drip_slot_at).toBe(byId[legacy].earliest_claim_at);
 
     const { data: otherRow } = await db
       .from("ai_flow_runs")
@@ -133,12 +145,27 @@ describe("drip anchor predicate", () => {
         businessId: biz,
         flowId,
         canceledBy: null,
-        reason: "cancel_queued",
-        stepZeroOnly: false
+        reason: "cancel_queued"
       },
       db
     );
-    expect(canceled).toBeGreaterThanOrEqual(3);
+    expect(canceled).toBeGreaterThanOrEqual(4);
+    const { data: heldAfterDefault } = await db
+      .from("ai_flow_runs")
+      .select("status")
+      .eq("id", held)
+      .single();
+    expect((heldAfterDefault as { status: string }).status).toBe("queued");
+    await cancelQueuedFlowRuns(
+      {
+        businessId: biz,
+        flowId,
+        canceledBy: null,
+        reason: "cancel_queued",
+        includeInFlight: true
+      },
+      db
+    );
     const { data: heldAfter } = await db
       .from("ai_flow_runs")
       .select("status")

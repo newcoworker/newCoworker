@@ -177,46 +177,70 @@ export function contextAfterFollowUpHold(
   return next;
 }
 
+/** A follow-up start date, not a quiet-hours push and not a bare claim time. */
+function isFollowUpHold(context: Record<string, unknown> | null | undefined): boolean {
+  const hold = context?.[FOLLOW_UP_HOLD_UNTIL_KEY];
+  return typeof hold === "string" && Number.isFinite(Date.parse(hold));
+}
+
 /**
- * Re-pace touches queued step-0 drip sends only.
+ * Re-pace touches every queued step-0 run that is not a follow-up hold.
  *
- * Eligible: a drip marker whose claim time was not pushed past the slot,
- * or a legacy queued step-0 row that has a claim time and no follow-up
- * hold (the rows written before the marker existed). A hold, a claim
- * pushed past the slot (quiet hours, a follow-up delay), any later step,
- * and any non-queued status are left alone.
+ * The marker is optional. Rows enrolled before `drip_slot_at` existed are
+ * included, and the rewrite stamps the marker. A hold, any later step, and
+ * any non-queued status are left alone.
  */
 export function isDripRepaceEligible(run: {
   status: string;
   current_step: number;
+  /** Present on real rows. Eligibility does not read it: a missing marker still qualifies. */
   earliest_claim_at?: string | null;
   context?: Record<string, unknown> | null;
 }): boolean {
   if (run.status !== "queued" || run.current_step !== 0) return false;
-  const ctx = run.context ?? {};
-  const hold = ctx[FOLLOW_UP_HOLD_UNTIL_KEY];
-  if (typeof hold === "string" && Number.isFinite(Date.parse(hold))) return false;
-  const claimMs = run.earliest_claim_at ? Date.parse(run.earliest_claim_at) : Number.NaN;
-  const slot = ctx[DRIP_SLOT_AT_KEY];
-  if (typeof slot === "string") {
-    const slotMs = Date.parse(slot);
-    if (!Number.isFinite(slotMs)) return Number.isFinite(claimMs);
-    if (Number.isFinite(claimMs) && claimMs > slotMs + 1000) return false;
-    return true;
-  }
-  return Number.isFinite(claimMs);
+  return !isFollowUpHold(run.context);
 }
 
-type AnchorRow = { context?: { drip_slot_at?: unknown } | null };
+type AnchorRow = {
+  earliest_claim_at?: string | null;
+  context?: {
+    drip_slot_at?: unknown;
+    follow_up_hold_until?: unknown;
+  } | null;
+};
 
 /**
- * Latest drip marker and how many queued step-0 markers this flow has.
+ * The instant this queued step-0 row occupies in the drip chain, or null
+ * when it is a follow-up hold or has no usable time.
  *
- * Filters, all required:
+ * A marker wins over earliest_claim_at, so a later quiet-hours push on a
+ * marked run does not become the anchor. A legacy row has no marker: its
+ * claim time is the slot the old pacer wrote.
+ */
+function dripAnchorInstantMs(row: AnchorRow): number | null {
+  const context = row.context ?? undefined;
+  if (isFollowUpHold(context)) return null;
+  const slot = context?.drip_slot_at;
+  if (typeof slot === "string") {
+    const slotMs = Date.parse(slot);
+    if (Number.isFinite(slotMs)) return slotMs;
+  }
+  if (typeof row.earliest_claim_at === "string") {
+    const claimMs = Date.parse(row.earliest_claim_at);
+    if (Number.isFinite(claimMs)) return claimMs;
+  }
+  return null;
+}
+
+/**
+ * Latest drip slot and how many queued step-0 drip sends this flow has.
+ *
+ * Filters:
  *   status = queued (canceled / failed / done never anchor)
  *   current_step = 0 (a later step waiting on a delay never anchors)
- *   context.drip_slot_at is not null (holds and quiet-hours deferrals
- *   that only wrote earliest_claim_at never anchor)
+ *
+ * A missing drip_slot_at does not drop the row. Legacy first sends anchor
+ * on earliest_claim_at. A follow_up_hold_until row is not an anchor.
  *
  * Throws on a read error so the caller can fail open (enqueue now, no
  * marker) instead of pacing off an empty answer that is really a failure.
@@ -231,20 +255,18 @@ export async function readDripAnchor(
   for (let offset = 0; ; offset += DRIP_ANCHOR_PAGE) {
     const { data, error } = await supabase
       .from("ai_flow_runs")
-      .select("context")
+      .select("context, earliest_claim_at")
       .eq("flow_id", flowId)
       .eq("business_id", businessId)
       .eq("status", "queued")
       .eq("current_step", 0)
-      .not(`context->>${DRIP_SLOT_AT_KEY}`, "is", null)
       .order("id", { ascending: true })
       .range(offset, offset + DRIP_ANCHOR_PAGE - 1);
     if (error) throw new Error(error.message);
     const batch = (data ?? []) as AnchorRow[];
     for (const row of batch) {
-      const raw = row.context?.drip_slot_at;
-      const ms = typeof raw === "string" ? Date.parse(raw) : Number.NaN;
-      if (Number.isFinite(ms)) slots.push(ms);
+      const ms = dripAnchorInstantMs(row);
+      if (ms !== null) slots.push(ms);
     }
     if (batch.length < DRIP_ANCHOR_PAGE) break;
   }

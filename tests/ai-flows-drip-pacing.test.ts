@@ -319,7 +319,7 @@ describe("isDripRepaceEligible", () => {
     expect(isDripRepaceEligible({ ...row, context: null, earliest_claim_at: slot })).toBe(true);
   });
 
-  it("skips later steps, terminal statuses, holds, and claims pushed past the slot", () => {
+  it("skips later steps, terminal statuses, and follow-up holds", () => {
     expect(isDripRepaceEligible({ ...row, current_step: 2 })).toBe(false);
     for (const status of ["canceled", "failed", "done", "running"]) {
       expect(isDripRepaceEligible({ ...row, status })).toBe(false);
@@ -331,22 +331,19 @@ describe("isDripRepaceEligible", () => {
         earliest_claim_at: "2026-06-12T19:00:00.000Z"
       })
     ).toBe(false);
+    // A claim pushed past the marker is still a first send. Re-pace stamps
+    // a new slot. Only follow_up_hold_until opts the row out.
     const pushed = new Date(Date.parse(slot) + 60_000).toISOString();
-    expect(
-      isDripRepaceEligible({ ...row, earliest_claim_at: pushed })
-    ).toBe(false);
-    // A one-second skew is still the slot, not a hold.
-    const skew = new Date(Date.parse(slot) + 1000).toISOString();
-    expect(isDripRepaceEligible({ ...row, earliest_claim_at: skew })).toBe(true);
+    expect(isDripRepaceEligible({ ...row, earliest_claim_at: pushed })).toBe(true);
   });
 
-  it("treats an unparseable marker as a legacy claim, and ignores a row with neither", () => {
+  it("includes a legacy queued step-0 run that has no marker", () => {
     expect(
       isDripRepaceEligible({
         status: "queued",
         current_step: 0,
         earliest_claim_at: slot,
-        context: { drip_slot_at: "nope" }
+        context: null
       })
     ).toBe(true);
     expect(
@@ -354,9 +351,9 @@ describe("isDripRepaceEligible", () => {
         status: "queued",
         current_step: 0,
         earliest_claim_at: null,
-        context: { drip_slot_at: "nope" }
+        context: {}
       })
-    ).toBe(false);
+    ).toBe(true);
     expect(
       isDripRepaceEligible({
         status: "queued",
@@ -364,15 +361,7 @@ describe("isDripRepaceEligible", () => {
         earliest_claim_at: null,
         context: { follow_up_hold_until: "nope" }
       })
-    ).toBe(false);
-    expect(
-      isDripRepaceEligible({
-        status: "queued",
-        current_step: 0,
-        earliest_claim_at: "nope",
-        context: {}
-      })
-    ).toBe(false);
+    ).toBe(true);
   });
 });
 
@@ -400,37 +389,51 @@ describe("readDripAnchor", () => {
     };
   }
 
-  it("anchors only on queued step-0 rows that carry the marker, and pages to the max", () => {
+  it("anchors on markers and on legacy claim times, and pages to the max", () => {
     const soon = new Date(NOON + INTERVAL).toISOString();
     const later = new Date(NOON + 5 * INTERVAL).toISOString();
+    const far = new Date(NOON + 3 * 24 * 60 * 60_000).toISOString();
     const full = Array.from({ length: DRIP_ANCHOR_PAGE }, () => ({
-      context: { drip_slot_at: soon }
+      context: { drip_slot_at: soon },
+      earliest_claim_at: soon
     }));
     const { db, filters } = client([
       { data: full, error: null },
       {
         data: [
-          { context: { drip_slot_at: later } },
-          { context: { drip_slot_at: "nope" } },
+          // Marker wins over a later claim, so a quiet-hours push is not the anchor.
+          { context: { drip_slot_at: later }, earliest_claim_at: far },
+          // Legacy: no marker, the claim time is the slot.
+          { context: { trigger: { tag: "Engaged" } }, earliest_claim_at: later },
+          // Unparseable marker falls through to the claim time.
+          { context: { drip_slot_at: "nope" }, earliest_claim_at: soon },
+          // Unparseable claim with no marker does not anchor.
+          { context: { drip_slot_at: "nope" }, earliest_claim_at: "not-a-date" },
           { context: { drip_slot_at: 4 } },
           { context: null },
-          {}
+          {},
+          // Follow-up hold is not an anchor, even with a far claim.
+          {
+            context: { follow_up_hold_until: far, drip_slot_at: far },
+            earliest_claim_at: far
+          }
         ],
         error: null
       }
     ]);
     return readDripAnchor(db, "flow-1", "biz-1").then((anchor) => {
-      expect(anchor.queuedCount).toBe(DRIP_ANCHOR_PAGE + 1);
+      expect(anchor.queuedCount).toBe(DRIP_ANCHOR_PAGE + 3);
       expect(anchor.anchorMs).toBe(Date.parse(later));
+      expect(anchor.anchorMs).not.toBe(Date.parse(far));
       expect(filters).toEqual(
         expect.arrayContaining([
           ["flow_id", "flow-1"],
           ["business_id", "biz-1"],
           ["status", "queued"],
-          ["current_step", 0],
-          [`context->>${DRIP_SLOT_AT_KEY} is`, null]
+          ["current_step", 0]
         ])
       );
+      expect(filters.some((pair) => String(pair[0]).includes("drip_slot_at"))).toBe(false);
     });
   });
 

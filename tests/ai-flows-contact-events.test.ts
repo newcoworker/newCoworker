@@ -478,8 +478,11 @@ describe("enqueueContactEventRuns", () => {
       expect.arrayContaining([
         expect.objectContaining({ name: "eq", args: ["status", "queued"] }),
         expect.objectContaining({ name: "eq", args: ["current_step", 0] }),
-        expect.objectContaining({ name: "not", args: ["context->>drip_slot_at", "is", null] })
+        expect.objectContaining({ name: "select", args: ["context, earliest_claim_at"] })
       ])
+    );
+    expect(calls.some((c) => c.name === "not" && String(c.args[0]).includes("drip_slot_at"))).toBe(
+      false
     );
 
     // No scheduled predecessor → the first dripped run starts now.
@@ -722,6 +725,75 @@ describe("enqueueContactEventRuns", () => {
     }
     // The held step-2 run was not rewritten.
     expect(runs.find((row) => row.id === "held-step-2")!.earliest_claim_at).toBe(threeDays);
+  });
+
+  it("a legacy unmarked step-0 claim anchors the next enrollment", async () => {
+    const legacyAt = new Date(Date.now() + 10 * 60_000).toISOString();
+    const runs: Array<{
+      id: string;
+      flow_id: string;
+      business_id: string;
+      status: string;
+      current_step: number;
+      earliest_claim_at: string | null;
+      context: Record<string, unknown>;
+    }> = [
+      {
+        id: "legacy",
+        flow_id: "f-drip",
+        business_id: BIZ,
+        status: "queued",
+        current_step: 0,
+        earliest_claim_at: legacyAt,
+        context: { trigger: { tag: "Engaged" } }
+      }
+    ];
+    const flow = {
+      id: "f-drip",
+      definition: {
+        version: 1,
+        trigger: { channel: "tag_changed", conditions: [] },
+        steps: [],
+        drip: { intervalMinutes: 1 }
+      }
+    };
+    const db = {
+      from: (table: string) => {
+        const filters: Array<{ col: string; val: unknown }> = [];
+        const builder: Record<string, unknown> = {};
+        for (const m of ["select", "order", "range", "limit", "is", "or"]) builder[m] = () => builder;
+        builder.eq = (col: string, val: unknown) => {
+          filters.push({ col, val });
+          return builder;
+        };
+        builder.insert = (row: Record<string, unknown>) => {
+          runs.push({
+            id: "new-1",
+            flow_id: String(row.flow_id),
+            business_id: String(row.business_id),
+            status: String(row.status),
+            current_step: Number(row.current_step),
+            earliest_claim_at: (row.earliest_claim_at as string) ?? null,
+            context: (row.context as Record<string, unknown>) ?? {}
+          });
+          return {
+            then: (resolve: (v: unknown) => unknown) => Promise.resolve({ error: null }).then(resolve)
+          };
+        };
+        builder.then = (resolve: (v: unknown) => unknown) => {
+          if (table === "ai_flows") return Promise.resolve({ data: [flow], error: null }).then(resolve);
+          const matched = runs.filter((row) =>
+            filters.every((f) => (row as Record<string, unknown>)[f.col] === f.val)
+          );
+          return Promise.resolve({ data: matched, error: null }).then(resolve);
+        };
+        return builder;
+      }
+    };
+    expect(await enqueueContactEventRuns(db, BIZ, input({ dedupeKey: "ce:legacy" }))).toBe(1);
+    const enrolled = runs.find((row) => row.id === "new-1")!;
+    expect(Date.parse(enrolled.earliest_claim_at!)).toBe(Date.parse(legacyAt) + 60_000);
+    expect(enrolled.context.drip_slot_at).toBe(enrolled.earliest_claim_at);
   });
 
   it("re-entry gate: allowReentry=false skips a contact who already ran the flow", async () => {

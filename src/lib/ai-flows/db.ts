@@ -430,8 +430,7 @@ export async function updateAiFlow(
         businessId: input.businessId,
         flowId: input.id,
         canceledBy: input.runCanceledBy ?? input.editActor ?? null,
-        reason: "flow_disabled",
-        stepZeroOnly: true
+        reason: "flow_disabled"
       },
       db
     );
@@ -469,8 +468,7 @@ export async function deleteAiFlow(
         businessId,
         flowId: id,
         canceledBy: deletedBy,
-        reason: "flow_disabled",
-        stepZeroOnly: true
+        reason: "flow_disabled"
       },
       db
     );
@@ -951,11 +949,11 @@ export const DRIP_QUEUE_PAGE = 200;
  * Cancel queued runs of one flow, using the same status guard and
  * `context.canceled` audit shape as {@link cancelAiFlowRun}.
  *
- * `stepZeroOnly` is the disable path: unsent first steps are released, and
- * a run already past step 0 (a delay hold included) is left in flight.
- * The bulk action passes false and stops every queued run of this flow.
- * Other flows are never touched (the query is business + flow scoped).
- * Canceled, failed, and done rows are not queued, so they are not matched.
+ * By default only queued step-0 runs are canceled (unsent first sends).
+ * `includeInFlight` also cancels queued runs past step 0, such as a
+ * follow-up that is waiting to claim. Running and waiting runs are never
+ * matched, because the query requires status queued. Other flows are not
+ * touched. Canceled, failed, and done rows are not queued.
  */
 export async function cancelQueuedFlowRuns(
   args: {
@@ -963,7 +961,8 @@ export async function cancelQueuedFlowRuns(
     flowId: string;
     canceledBy?: string | null;
     reason: "flow_disabled" | "cancel_queued";
-    stepZeroOnly: boolean;
+    /** Also cancel queued runs that have moved past step 0. Default false. */
+    includeInFlight?: boolean;
   },
   client?: SupabaseClient
 ): Promise<number> {
@@ -979,7 +978,7 @@ export async function cancelQueuedFlowRuns(
       .eq("business_id", args.businessId)
       .eq("flow_id", args.flowId)
       .eq("status", "queued");
-    if (args.stepZeroOnly) query = query.eq("current_step", 0);
+    if (args.includeInFlight !== true) query = query.eq("current_step", 0);
     const { data, error } = await query.order("id", { ascending: true }).limit(DRIP_QUEUE_PAGE);
     if (error) throw new Error(`cancelQueuedFlowRuns: ${error.message}`);
     const rows = (data ?? []) as Array<{

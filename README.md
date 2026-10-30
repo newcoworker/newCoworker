@@ -1116,8 +1116,9 @@ time an existing client must re-authorize.
   dashboard edits), AiFlow CRUD + `trigger_flow` (definitions validated by
   `parseAiFlowDefinition` + binding checks; `get_flow_schema` returns the
   authoring vocabulary), `repace_flow_drip` (recompute a flow's queued
-  first-send drip slots), `cancel_queued_flow_runs` (cancel that flow's
-  queued runs), agent CRUD (tier-capped), `send_whatsapp` (same
+  first-send drip slots, including enrollments from before markers
+  existed), `cancel_queued_flow_runs` (cancel that flow's queued first
+  sends; `include_in_flight` also cancels queued runs past step 0), agent CRUD (tier-capped), `send_whatsapp` (same
   window/template policy as every other WhatsApp surface), employee
   list/create/update, notification-preference get/update, custom-table
   CRUD (create/list/get-rows/update/delete/restore), and the outreach queue

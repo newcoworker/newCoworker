@@ -536,8 +536,11 @@ describe("enqueueAiFlowRun drip pacing", () => {
   function makeDripDb(opts: {
     drip?: { intervalMinutes: number } | null;
     timeWindow?: { timezone: string; start: string; end: string } | null;
-    /** Queued step-0 marker rows the anchor read should see. */
-    slotRows?: Array<{ context?: { drip_slot_at?: string } | null }>;
+    /** Queued step-0 rows the anchor read should see. */
+    slotRows?: Array<{
+      context?: { drip_slot_at?: string; follow_up_hold_until?: string } | null;
+      earliest_claim_at?: string | null;
+    }>;
     flowReadThrows?: boolean;
     anchorThrows?: boolean;
   }) {
@@ -600,10 +603,43 @@ describe("enqueueAiFlowRun drip pacing", () => {
     expect(filters).toEqual(
       expect.arrayContaining([
         ["status", "queued"],
-        ["current_step", 0],
-        ["context->>drip_slot_at", "is"]
+        ["current_step", 0]
       ])
     );
+    expect(filters.some((pair) => String(pair[0]).includes("drip_slot_at"))).toBe(false);
+  });
+
+  it("a legacy unmarked step-0 claim is the anchor, and a follow-up hold is not", async () => {
+    const legacy = new Date(Date.now() + 10 * 60_000).toISOString();
+    const held = new Date(Date.now() + 3 * 24 * 60 * 60_000).toISOString();
+    const { db, inserts } = makeDripDb({
+      drip: { intervalMinutes: 1 },
+      slotRows: [
+        { earliest_claim_at: legacy, context: { trigger: { from: "x" } } as never },
+        {
+          earliest_claim_at: held,
+          context: { follow_up_hold_until: held }
+        }
+      ]
+    });
+    await enqueueAiFlowRun(input, db as never);
+    expect(Date.parse(inserts[0].earliest_claim_at as string)).toBe(Date.parse(legacy) + 60_000);
+    expect((inserts[0].context as { drip_slot_at: string }).drip_slot_at).toBe(
+      inserts[0].earliest_claim_at
+    );
+  });
+
+  it("a far legacy claim with no marker is capped, so the new run starts now", async () => {
+    const before = Date.now();
+    const far = new Date(before + 10 * 24 * 60 * 60_000).toISOString();
+    const { db, inserts } = makeDripDb({
+      drip: { intervalMinutes: 1 },
+      slotRows: [{ earliest_claim_at: far, context: null }]
+    });
+    await enqueueAiFlowRun(input, db as never);
+    const claim = Date.parse(inserts[0].earliest_claim_at as string);
+    expect(claim).toBeGreaterThanOrEqual(before);
+    expect(claim).toBeLessThan(before + 5_000);
   });
 
   it("the first dripped run starts now (no scheduled predecessor)", async () => {
@@ -1451,6 +1487,12 @@ describe("drip queue release and re-pace", () => {
         earliest_claim_at: "2026-11-02T18:00:00.000Z",
         context: null
       }),
+      row({
+        id: "unmarked",
+        created_at: "2026-10-28T10:30:00.000Z",
+        earliest_claim_at: "2026-11-02T18:10:00.000Z",
+        context: { trigger: { from: "+16025550100" } }
+      }),
       row({ id: "step2", current_step: 2, context: { drip_slot_at: "2026-11-02T18:00:00.000Z" } }),
       row({ id: "elsewhere", flow_id: "flow-9" })
     ];
@@ -1459,8 +1501,9 @@ describe("drip queue release and re-pace", () => {
     const db = memoryDb({ definition: DRIP_DEF, rows, missUpdateIds: ["legacy"] });
     const result = await repaceFlowDrip({ businessId: "biz-1", flowId: "flow-1" }, db as never);
     // legacy's update matches nothing, so it is not counted, but it was eligible.
-    expect(result.updated).toBe(3);
-    expect(result.skipped).toBe(2);
+    // deferred has no follow-up hold, so it is rewritten with the others.
+    expect(result.updated).toBe(5);
+    expect(result.skipped).toBe(1);
     const byId = Object.fromEntries(rows.map((r) => [r.id, r]));
     const a = Date.parse(byId.a.earliest_claim_at!);
     const b = Date.parse(byId.b.earliest_claim_at!);
@@ -1470,13 +1513,20 @@ describe("drip queue release and re-pace", () => {
     expect(c - b).toBe(60_000);
     expect(byId.a.context).toEqual(expect.objectContaining({ drip_slot_at: byId.a.earliest_claim_at }));
     expect(byId.held.earliest_claim_at).toBe("2026-11-05T00:00:00.000Z");
-    expect(byId.deferred.earliest_claim_at).toBe("2026-11-02T20:00:00.000Z");
+    expect(byId.deferred.context).toEqual(
+      expect.objectContaining({ drip_slot_at: byId.deferred.earliest_claim_at })
+    );
+    expect(byId.unmarked.context).toEqual({
+      trigger: { from: "+16025550100" },
+      drip_slot_at: byId.unmarked.earliest_claim_at
+    });
     expect(byId.legacy.earliest_claim_at).toBe("2026-11-02T18:00:00.000Z");
+    expect(byId.legacy.context).toBeNull();
     expect(byId.step2.earliest_claim_at).toBe("2026-11-02T18:00:00.000Z");
     expect(byId.elsewhere.earliest_claim_at).toBe("2026-11-02T18:00:00.000Z");
   });
 
-  it("bulk cancel stops every queued run of the flow, including later steps", async () => {
+  it("bulk cancel stops queued step-0 runs, and includeInFlight also stops later steps", async () => {
     const rows = [
       row({ id: "s0" }),
       row({ id: "s2", current_step: 2 }),
@@ -1490,13 +1540,24 @@ describe("drip queue release and re-pace", () => {
         businessId: "biz-1",
         flowId: "flow-1",
         canceledBy: "user-1",
-        reason: "cancel_queued",
-        stepZeroOnly: false
+        reason: "cancel_queued"
       },
       db as never
     );
-    expect(n).toBe(3);
+    expect(n).toBe(2);
     expect(rows.find((r) => r.id === "s0")!.status).toBe("canceled");
+    expect(rows.find((r) => r.id === "s2")!.status).toBe("queued");
+    const rest = await cancelQueuedFlowRuns(
+      {
+        businessId: "biz-1",
+        flowId: "flow-1",
+        canceledBy: "user-1",
+        reason: "cancel_queued",
+        includeInFlight: true
+      },
+      db as never
+    );
+    expect(rest).toBe(1);
     expect(rows.find((r) => r.id === "s2")!.status).toBe("canceled");
     expect(rows.find((r) => r.id === "s2")!.context).toEqual(
       expect.objectContaining({
@@ -1514,7 +1575,7 @@ describe("drip queue release and re-pace", () => {
     const db = memoryDb({ definition: DRIP_DEF, rows });
     expect(
       await cancelQueuedFlowRuns(
-        { businessId: "biz-1", flowId: "flow-1", reason: "cancel_queued", stepZeroOnly: true },
+        { businessId: "biz-1", flowId: "flow-1", reason: "cancel_queued", includeInFlight: false },
         db as never
       )
     ).toBe(DRIP_QUEUE_PAGE);
@@ -1537,7 +1598,7 @@ describe("drip queue release and re-pace", () => {
     const miss = memoryDb({ definition: DRIP_DEF, rows: stuck, missUpdateIds: ["stuck"] });
     expect(
       await cancelQueuedFlowRuns(
-        { businessId: "biz-1", flowId: "flow-1", reason: "cancel_queued", stepZeroOnly: false },
+        { businessId: "biz-1", flowId: "flow-1", reason: "cancel_queued", includeInFlight: true },
         miss as never
       )
     ).toBe(0);
@@ -1550,7 +1611,7 @@ describe("drip queue release and re-pace", () => {
     });
     await expect(
       cancelQueuedFlowRuns(
-        { businessId: "biz-1", flowId: "flow-1", reason: "cancel_queued", stepZeroOnly: false },
+        { businessId: "biz-1", flowId: "flow-1", reason: "cancel_queued", includeInFlight: true },
         cancelUpdate as never
       )
     ).rejects.toThrow("cancelQueuedFlowRuns: update down");
@@ -1558,7 +1619,7 @@ describe("drip queue release and re-pace", () => {
     const listFail = memoryDb({ definition: DRIP_DEF, rows: [row({ id: "x" })], fail: "list" });
     await expect(
       cancelQueuedFlowRuns(
-        { businessId: "biz-1", flowId: "flow-1", reason: "cancel_queued", stepZeroOnly: false },
+        { businessId: "biz-1", flowId: "flow-1", reason: "cancel_queued", includeInFlight: true },
         listFail as never
       )
     ).rejects.toThrow("cancelQueuedFlowRuns: list down");
@@ -1606,7 +1667,7 @@ describe("drip queue release and re-pace", () => {
     const none = memoryDb({ definition: DRIP_DEF, rows: [row({ id: "x" })], fail: "null-page" });
     expect(
       await cancelQueuedFlowRuns(
-        { businessId: "biz-1", flowId: "flow-1", reason: "cancel_queued", stepZeroOnly: false },
+        { businessId: "biz-1", flowId: "flow-1", reason: "cancel_queued", includeInFlight: true },
         none as never
       )
     ).toBe(0);
@@ -1617,7 +1678,7 @@ describe("drip queue release and re-pace", () => {
     });
     expect(
       await cancelQueuedFlowRuns(
-        { businessId: "biz-1", flowId: "flow-1", reason: "flow_disabled", stepZeroOnly: true },
+        { businessId: "biz-1", flowId: "flow-1", reason: "flow_disabled", includeInFlight: false },
         nullWrite as never
       )
     ).toBe(0);

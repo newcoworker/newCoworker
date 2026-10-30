@@ -443,9 +443,9 @@ re-annotated without this file being updated in the same PR.
 
 ### `cancel_queued_flow_runs`
 
-- **Read Only: False** It marks every queued run of one automation canceled.
+- **Read Only: False** It marks queued first sends of one automation canceled. include_in_flight also marks queued runs that have moved past the first step.
 - **Open World: False** The update stays in our database. Canceling a queued run does not send a message.
-- **Destructive: True** Destructive because those runs will not send. The rows stay, marked canceled, and in-progress runs are left alone.
+- **Destructive: True** Destructive because those runs will not send. The rows stay, marked canceled, and running or waiting runs are left alone.
 
 ### `trigger_flow`
 

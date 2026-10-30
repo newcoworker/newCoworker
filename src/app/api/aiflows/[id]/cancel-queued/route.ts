@@ -1,10 +1,11 @@
 /**
- * Cancel every queued run of one flow.
+ * Cancel queued first sends of one flow.
  *
- * Owners and admins (requireBusinessRole manage_aiflows). Uses the same
- * cancel semantics as stopping a single run: status becomes canceled, and
- * context.canceled records who stopped it. Runs that are already running
- * or waiting stay in flight. Other flows are not touched.
+ * Owners and admins (requireBusinessRole manage_aiflows). By default only
+ * queued step-0 runs are canceled. `includeInFlight: true` also cancels
+ * queued runs past step 0 (a follow-up that is still queued). Uses the same
+ * cancel semantics as stopping a single run. Runs that are running or
+ * waiting stay in flight. Other flows are not touched.
  */
 import { z } from "zod";
 import { getAuthUser, requireBusinessRole } from "@/lib/auth";
@@ -12,7 +13,10 @@ import { errorResponse, handleRouteError, successResponse } from "@/lib/api-resp
 import { cancelQueuedFlowRuns } from "@/lib/ai-flows/db";
 
 const idSchema = z.string().uuid();
-const bodySchema = z.object({ businessId: z.string().uuid() });
+const bodySchema = z.object({
+  businessId: z.string().uuid(),
+  includeInFlight: z.boolean().optional()
+});
 
 type Ctx = { params: Promise<{ id: string }> };
 
@@ -31,7 +35,7 @@ export async function POST(request: Request, { params }: Ctx) {
       flowId: id,
       canceledBy: user.userId ?? null,
       reason: "cancel_queued",
-      stepZeroOnly: false
+      ...(body.includeInFlight === true ? { includeInFlight: true } : {})
     });
     return successResponse({ flowId: id, canceled });
   } catch (err) {
