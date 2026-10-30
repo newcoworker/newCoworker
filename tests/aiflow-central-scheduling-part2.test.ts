@@ -329,25 +329,26 @@ describe("worker wiring", () => {
 
   it("checks the breaker on both claim loops and requeues skips without burning an attempt", () => {
     const source = workerSource();
-    expect(countOccurrences(source, "BUSINESS_BREAKER.claimAllowed")).toBe(2);
+    expect(countOccurrences(source, "breakerClaimAllowed(supabase")).toBe(2);
     expect(source).toContain("requeueBreakerSkipped");
     expect(source).toContain("breakerSkipped");
-    expect(source).toContain("attempt_count: Math.max(0, run.attempt_count - 1)");
+    expect(source).toContain("undoClaimAttemptCount(run.attempt_count)");
   });
 
   it("records breaker failures on terminal failure and successes on completion", () => {
     const source = workerSource();
     expect(source).toContain("recordBreakerFailureForRun");
-    expect(source).toContain("BUSINESS_BREAKER.recordSuccess");
-    expect(source).toContain("BUSINESS_BREAKER.recordFailure");
+    expect(source).toContain('breakerRecord(supabase, run.business_id, "success")');
+    expect(source).toContain('breakerRecord(supabase, run.business_id, "failure")');
     expect(source).toContain("isTestRunRow");
   });
 
   it("puts the snapshot cache in front of the booking gate with a forced-refresh path", () => {
     const source = workerSource();
-    expect(source).toContain("CALENDAR_SNAPSHOT_CACHE.get");
-    expect(source).toContain("CALENDAR_SNAPSHOT_CACHE.set");
-    expect(source).toContain("CALENDAR_SNAPSHOT_CACHE.invalidate");
+    expect(source).toContain("aiflow_calendar_snapshot_get");
+    expect(source).toContain("aiflow_calendar_snapshot_set");
+    expect(source).toContain("aiflow_calendar_snapshot_invalidate");
+    expect(source).toContain("bookingPrecheckCacheKeyHash");
     expect(source).toContain("forcePrecheckRefresh");
     expect(source).toContain("BOOKING_PRECHECK_UNREAD_SINCE_VAR");
     expect(source).toContain("bookingPrecheckCacheKey");

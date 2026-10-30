@@ -34,9 +34,16 @@
  *     The check_calendar flow step never touches this cache at all: an
  *     explicit calendar step always reads live.
  *
- * State is in memory on the worker instance (a Map, no table, no
- * migration). A cold start simply starts empty, which is a miss, never
- * a wrong answer. This is a scheduling optimization, not durable state.
+ * Production state lives in the public.ai_flow_calendar_snapshot_cache
+ * table (see the PR 4 replacement migration), written only through the
+ * aiflow_calendar_snapshot_get, set, and invalidate security-definer
+ * RPCs. The table key is the business plus the SHA-256 hash of the
+ * plaintext key derived here, so raw phone numbers and emails are
+ * never stored. The in-memory implementation below is the reference
+ * model for the TTL and unread rules: unit tests prove the behavior
+ * here, and the worker-integration suite proves the RPCs. The worker
+ * itself uses the table, not this Map, so a cached read is shared
+ * across worker instances.
  */
 import {
   extractLeadIdentity,
@@ -116,6 +123,29 @@ export function bookingPrecheckCacheKey(
     [...emails].sort().join(","),
     normalizedName
   ].join("|");
+}
+
+/**
+ * The table key for one plaintext cache key: the hex SHA-256 of the key
+ * string, or null when the key is null. Hashing is what keeps raw phone
+ * numbers and emails out of the table: the hash is one-way, so a row
+ * reveals nothing about the lead, and two runs share a row only when
+ * their plaintext keys are identical. Returns null when Web Crypto is
+ * unavailable, so the caller falls back to a live fetch rather than
+ * storing a weak key.
+ */
+export async function bookingPrecheckCacheKeyHash(key: string | null): Promise<string | null> {
+  if (key === null) return null;
+  try {
+    const subtle = globalThis.crypto?.subtle;
+    if (!subtle) return null;
+    const digest = await subtle.digest("SHA-256", new TextEncoder().encode(key));
+    return [...new Uint8Array(digest)]
+      .map((byte) => byte.toString(16).padStart(2, "0"))
+      .join("");
+  } catch {
+    return null;
+  }
 }
 
 /**
