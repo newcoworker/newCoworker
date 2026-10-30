@@ -28,10 +28,21 @@ import {
 } from "../_shared/ai_flows/calendar_check.ts";
 import {
   applyBookingPrecheckHoldVars,
+  BOOKING_PRECHECK_UNREAD_SINCE_VAR,
   bookingPrecheckHoldState,
   bookingPrecheckReadFromFetch,
   decideBookingPrecheckHold
 } from "../_shared/ai_flows/booking_precheck_hold.ts";
+import {
+  bookingPrecheckCacheKey,
+  createBusinessCalendarSnapshotCache,
+  resolveCalendarSnapshotTtlMs
+} from "../_shared/ai_flows/business_calendar_snapshot.ts";
+import {
+  createBusinessCircuitBreaker,
+  resolveBreakerCooldownMs,
+  resolveBreakerFailureThreshold
+} from "../_shared/ai_flows/business_circuit_breaker.ts";
 import { geminiTextGenerationConfig } from "../_shared/gemini_thinking.ts";
 import { serve } from "https://deno.land/std@0.208.0/http/server.ts";
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2.45.0";
@@ -455,6 +466,30 @@ const _MAX_IN_FLIGHT_PER_BUSINESS = Number(
 const MAX_IN_FLIGHT_PER_BUSINESS = Number.isFinite(_MAX_IN_FLIGHT_PER_BUSINESS)
   ? _MAX_IN_FLIGHT_PER_BUSINESS
   : 10;
+// Central scheduling part 2 (PR 4): per-business calendar snapshot cache
+// plus per-business circuit breaker, both in memory on this worker
+// instance (no table, no migration: a cold start simply starts empty,
+// which is a cache miss and a closed breaker, never a wrong answer).
+// The cache only dedupes the booking gate's calendar read across runs
+// for the same business and lead inside its TTL (default 5 minutes,
+// stricter than the per-run 15 minute precheck stamp); the breaker
+// trips after 5 consecutive terminal failures for one business and
+// cools down for 15 minutes before a trial. Both compose with the PR 3
+// priority lane and bulk cap: the breaker is applied after the SQL
+// claim, so it never reorders claims, and the cache never touches
+// claim ordering at all. Env overrides exist for both; see the two
+// shared modules for the exact parsing rules.
+const CALENDAR_SNAPSHOT_TTL_MS = resolveCalendarSnapshotTtlMs(
+  Deno.env.get("AIFLOW_CALENDAR_SNAPSHOT_TTL_MS")
+);
+const CALENDAR_SNAPSHOT_CACHE =
+  createBusinessCalendarSnapshotCache(CALENDAR_SNAPSHOT_TTL_MS);
+const BUSINESS_BREAKER = createBusinessCircuitBreaker({
+  failureThreshold: resolveBreakerFailureThreshold(
+    Deno.env.get("AIFLOW_BREAKER_FAILURE_THRESHOLD")
+  ),
+  cooldownMs: resolveBreakerCooldownMs(Deno.env.get("AIFLOW_BREAKER_COOLDOWN_MS"))
+});
 const FETCH_TIMEOUT_MS = 20_000;
 // The /api/internal/aiflow-email-poll and aiflow-calendar-poll routes declare
 // maxDuration = 60; give each kick headroom beyond that so the worker never
@@ -725,7 +760,14 @@ serve(async (req: Request): Promise<Response> => {
       return new Response("Claim failed", { status: 500 });
     }
     let kickProcessed = 0;
+    let kickBreakerSkipped = 0;
     for (const run of (kickClaimed ?? []) as RunRow[]) {
+      if (!isTestRunRow(run) && !BUSINESS_BREAKER.claimAllowed(run.business_id, Date.now())) {
+        kickBreakerSkipped += 1;
+        kickProcessed += 1;
+        await requeueBreakerSkipped(supabase, run);
+        continue;
+      }
       try {
         await executeRun(supabase, run);
       } catch (e) {
@@ -733,7 +775,12 @@ serve(async (req: Request): Promise<Response> => {
       }
       kickProcessed += 1;
     }
-    return json({ ok: true, processed: kickProcessed, mode: "runs_only" });
+    return json({
+      ok: true,
+      processed: kickProcessed,
+      breakerSkipped: kickBreakerSkipped,
+      mode: "runs_only"
+    });
   }
 
   await supabase.rpc("reclaim_stale_ai_flow_runs", { p_stale_minutes: 15 });
@@ -788,7 +835,14 @@ serve(async (req: Request): Promise<Response> => {
 
   const runs = (claimed ?? []) as RunRow[];
   let processed = 0;
+  let breakerSkipped = 0;
   for (const run of runs) {
+    if (!isTestRunRow(run) && !BUSINESS_BREAKER.claimAllowed(run.business_id, Date.now())) {
+      breakerSkipped += 1;
+      processed += 1;
+      await requeueBreakerSkipped(supabase, run);
+      continue;
+    }
     try {
       await executeRun(supabase, run);
     } catch (e) {
@@ -798,8 +852,37 @@ serve(async (req: Request): Promise<Response> => {
   }
 
   await triggerPolls;
-  return json({ ok: true, processed });
+  return json({ ok: true, processed, breakerSkipped });
 });
+
+/**
+ * Requeue a run the circuit breaker refused to execute, without burning
+ * an attempt and without recording a failure (the run never ran). Same
+ * shape as the paused-business deferral: the claim already bumped
+ * attempt_count, so give it back, clear the lease, and leave the run
+ * queued for a later tick. Best-effort, so a transient write failure
+ * just leaves the run for stale reclaim. The log line (with the
+ * breaker's state and cooldown end) plus the tick response's
+ * breakerSkipped count are how a skip is observed.
+ */
+async function requeueBreakerSkipped(supabase: Supabase, run: RunRow): Promise<void> {
+  const status = BUSINESS_BREAKER.status(run.business_id, Date.now());
+  console.log(
+    `circuit breaker ${status.state}: skipped run ${run.id} for business ${run.business_id}` +
+      (status.openUntilMs !== null
+        ? ` until ${new Date(status.openUntilMs).toISOString()}`
+        : "")
+  );
+  try {
+    await updateRun(supabase, run.id, {
+      status: "queued",
+      claimed_at: null,
+      attempt_count: Math.max(0, run.attempt_count - 1)
+    });
+  } catch (e) {
+    console.error("requeueBreakerSkipped updateRun", e);
+  }
+}
 
 /** Run as many steps as possible; persist terminal/paused state. */
 async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
@@ -1292,7 +1375,16 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       (!step.when || evaluateStepCondition(step.when, scope))
     ) {
       const nowMs = Date.now();
-      const read = await readBookingPrecheck(run);
+      // A previous unread hold in this run's vars forces a live read:
+      // fresh state is what the hold is waiting for, not a cached clear
+      // from before the calendar went unreadable.
+      const forcePrecheckRefresh = scope.vars[BOOKING_PRECHECK_UNREAD_SINCE_VAR] != null;
+      const read = await readBookingPrecheck(
+        run,
+        scope.vars,
+        scope.trigger,
+        forcePrecheckRefresh
+      );
       const decision = decideBookingPrecheckHold(read, bookingPrecheckHoldState(scope.vars, nowMs));
       applyBookingPrecheckHoldVars(scope.vars, decision, new Date(nowMs).toISOString());
       if (decision.action === "hold") {
@@ -1453,11 +1545,18 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
               skipped: EVENT_END_THREAD_SKIP
             });
           }
-          await updateRun(supabase, run.id, {
+          const threadSkippedDone = await updateRun(supabase, run.id, {
             status: "done",
             claimed_at: null,
             context: buildContext(scope, approval, routing)
           });
+          // A run that completed (here by skipping a redundant follow-up)
+          // is a success for breaker purposes, unless the owner stopped
+          // it underneath, in which case the write matched nothing, or
+          // it is a test run, which never moves breaker state.
+          if (threadSkippedDone && !scope.testMode) {
+            BUSINESS_BREAKER.recordSuccess(run.business_id);
+          }
           await telemetryRecord(supabase, "ai_flow_run_skipped_thread_active", {
             run_id: run.id,
             business_id: run.business_id,
@@ -2282,6 +2381,11 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
     await stoppedMidExecutionLog(supabase, run, index);
     return;
   }
+  // The run completed: reset this business's consecutive terminal
+  // failures. Parked runs (waits, approvals, deferrals) return through
+  // other paths and neither count nor reset, by design, and test runs
+  // never reset breaker state.
+  if (!scope.testMode) BUSINESS_BREAKER.recordSuccess(run.business_id);
   await telemetryRecord(supabase, "ai_flow_run_done", {
     run_id: run.id,
     business_id: run.business_id,
@@ -2588,7 +2692,7 @@ function findBookingGoalAhead(
  * stay clear so the send proceeds. On Calendly the young-run sweep remains
  * the safety net for a provider that answered and found nothing.
  */
-async function readBookingPrecheck(run: RunRow) {
+async function fetchBookingPrecheckLive(run: RunRow) {
   const base = (
     Deno.env.get("AIFLOW_PLATFORM_URL") ??
     Deno.env.get("NEXT_PUBLIC_APP_URL") ??
@@ -2661,6 +2765,36 @@ async function readBookingPrecheck(run: RunRow) {
       bodyUnreadable: false
     });
   }
+}
+
+/**
+ * Booking gate calendar read with the per-business snapshot cache in
+ * front of the live platform fetch. A cached booked/clear answer inside
+ * its TTL is reused; a miss, an expired entry, or a lead that cannot be
+ * keyed safely falls back to a live fetch, and a live unread answer
+ * invalidates any cached entry instead of being cached. forceRefresh
+ * bypasses a cached entry entirely: the gate passes it when this run
+ * already recorded an unread hold, so a cached clear can never override
+ * an in-progress hold and cut the retry short.
+ */
+async function readBookingPrecheck(
+  run: RunRow,
+  vars: Record<string, unknown>,
+  trigger: Record<string, unknown>,
+  forceRefresh: boolean
+) {
+  const cacheKey = bookingPrecheckCacheKey(run.business_id, vars, trigger);
+  const nowMs = Date.now();
+  if (!forceRefresh && cacheKey !== null) {
+    const cached = CALENDAR_SNAPSHOT_CACHE.get(cacheKey, nowMs);
+    if (cached) return cached;
+  }
+  const read = await fetchBookingPrecheckLive(run);
+  if (cacheKey !== null) {
+    if (read.kind === "unread") CALENDAR_SNAPSHOT_CACHE.invalidate(cacheKey);
+    else CALENDAR_SNAPSHOT_CACHE.set(cacheKey, read, nowMs);
+  }
+  return read;
 }
 
 /**
@@ -14638,6 +14772,34 @@ async function updateRun(
   return ((data as unknown[] | null)?.length ?? 0) > 0;
 }
 
+/**
+ * Count one terminal failure toward the business's circuit breaker,
+ * unless this is a test run: a "Test with a contact" run failing must
+ * never trip the breaker for its business. Only call this when the
+ * terminal write actually landed: a write failure leaves the run for
+ * stale reclaim, and that run has not failed yet. Owner-canceled runs
+ * never reach failRun, so they never count.
+ */
+/**
+ * Whether this claimed row is a "Test with a contact" run. Test runs sit
+ * entirely outside the breaker: they are never skipped by it, never
+ * counted toward it, and never reset it, so a human testing a contact
+ * is never silently swallowed by a tripped breaker and a test outcome
+ * never moves production breaker state.
+ */
+function isTestRunRow(run: RunRow): boolean {
+  const trigger = (
+    run.context as unknown as { trigger?: Record<string, unknown> } | null
+  )?.trigger;
+  return trigger?.test_mode === true;
+}
+
+function recordBreakerFailureForRun(run: RunRow, scope?: Scope): void {
+  if (scope?.testMode) return;
+  if (isTestRunRow(run)) return;
+  BUSINESS_BREAKER.recordFailure(run.business_id, Date.now());
+}
+
 async function failRun(
   supabase: Supabase,
   run: RunRow,
@@ -14649,8 +14811,9 @@ async function failRun(
   skipGenericAlert = false
 ): Promise<void> {
   // Best-effort terminal write; if it fails, stale-run reclaim recovers the run.
+  let failed = false;
   try {
-    await updateRun(supabase, run.id, {
+    failed = await updateRun(supabase, run.id, {
       status: "failed",
       last_error: error.slice(0, 2000),
       claimed_at: null,
@@ -14659,6 +14822,7 @@ async function failRun(
   } catch (e) {
     console.error("failRun updateRun", e);
   }
+  if (failed) recordBreakerFailureForRun(run, scope);
   await telemetryRecord(supabase, "ai_flow_run_failed", {
     run_id: run.id,
     business_id: run.business_id,
