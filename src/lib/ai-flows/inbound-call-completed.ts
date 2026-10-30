@@ -32,6 +32,7 @@ import {
 } from "@/lib/ai-flows/inbound-call-eligibility";
 import { isPlaceholderLeadName } from "../../../supabase/functions/_shared/ai_flows/engine";
 import { isTestModeTrigger } from "../../../supabase/functions/_shared/ai_flows/test_mode";
+import { isUrgentAiFlowTrigger } from "../../../supabase/functions/_shared/ai_flows/run_urgency";
 import {
   resolveFromMatchesRefValues,
   type ContactRefSupabase
@@ -661,6 +662,9 @@ export async function handleInboundCallCompleted(
       flow_id: row.id,
       business_id: input.businessId,
       status: "queued",
+      // A customer who just called gets the priority lane for the
+      // follow-up run; the helper classifies inbound_call_completed.
+      is_urgent: isUrgentAiFlowTrigger(scope),
       context: { trigger: scope },
       current_step: 0,
       dedupe_key: inboundCallDedupeKey(phone, input.transcriptId)

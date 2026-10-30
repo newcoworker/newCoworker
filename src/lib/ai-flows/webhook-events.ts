@@ -126,6 +126,13 @@ export type ProcessWebhookFlowEventOptions = {
    */
   earliestClaimAt?: string;
   /**
+   * Priority lane override forwarded to enqueueAiFlowRun. When omitted,
+   * the trigger is classified by isUrgentAiFlowTrigger. Bulk callers
+   * (the lead-backlog import) pass false so imported rows never take
+   * the lane even when their source looks like a lead source.
+   */
+  isUrgent?: boolean;
+  /**
    * Where the event came from, for the Standard-tier webhook gate:
    *
    *   "external" (the DEFAULT, so new callers fail closed): the event
@@ -219,6 +226,7 @@ export async function processWebhookFlowEvent(
         flowId: flow.id,
         trigger: scope,
         dedupeKey,
+        isUrgent: options?.isUrgent,
         ...(options?.earliestClaimAt ? { earliestClaimAt: options.earliestClaimAt } : {})
       },
       db

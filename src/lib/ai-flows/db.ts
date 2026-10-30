@@ -24,6 +24,7 @@ import { softDeleteContentRows } from "@/lib/residency/row-delete";
 import { isVpsReadMode, readMovedRows } from "@/lib/residency/read";
 import { reentryBlocked } from "../../../supabase/functions/_shared/ai_flows/reentry";
 import { isTestModeTrigger } from "../../../supabase/functions/_shared/ai_flows/test_mode";
+import { isUrgentAiFlowTrigger } from "../../../supabase/functions/_shared/ai_flows/run_urgency";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -462,6 +463,14 @@ export type EnqueueAiFlowRunInput = {
    * Lets bulk enqueues (lead-backlog import) drip runs out over time.
    */
   earliestClaimAt?: string | null;
+  /**
+   * Explicit priority lane override. When omitted, the run's urgency is
+   * classified from its trigger by isUrgentAiFlowTrigger (the single
+   * rule shared by every enqueue path). Bulk callers pass false here so
+   * a bulk import never takes the lane even when its triggers look
+   * like lead events.
+   */
+  isUrgent?: boolean;
 };
 
 /**
@@ -575,12 +584,14 @@ export async function enqueueAiFlowRun(
     }
   }
   const earliestClaimAt = input.earliestClaimAt ?? dripClaimAt;
+  const isUrgent = input.isUrgent ?? isUrgentAiFlowTrigger(input.trigger);
   const { data, error } = await db
     .from("ai_flow_runs")
     .insert({
       flow_id: input.flowId,
       business_id: input.businessId,
       status: "queued",
+      is_urgent: isUrgent,
       context: {
         trigger: input.trigger,
         ...(input.vars && Object.keys(input.vars).length > 0 ? { vars: input.vars } : {})
