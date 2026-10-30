@@ -120,7 +120,21 @@ describe("POST /api/internal/vps-execution auth and status mapping", () => {
 
   it("returns 200 with the lease and run on a successful lease", async () => {
     vi.mocked(executeScopedOperation).mockResolvedValue({
-      lease: { id: "lease-1" },
+      lease: {
+        id: "lease-1",
+        businessId: BUSINESS_A,
+        runId: RUN_1,
+        runKind: "aiflow",
+        workerId: WORKER_1,
+        status: "claimed",
+        leasedAt: "2026-10-30T00:00:00.000Z",
+        leaseExpiresAt: "2026-10-30T00:05:00.000Z",
+        claimedAt: "2026-10-30T00:00:00.000Z",
+        lastHeartbeatAt: "2026-10-30T00:00:00.000Z",
+        completedAt: null,
+        failedAt: null,
+        failureReason: null
+      },
       run: { id: RUN_1, status: "running", attemptCount: 1, maxAttempts: 3 },
       leased: true
     });
