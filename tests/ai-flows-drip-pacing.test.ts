@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-  DRIP_ANCHOR_PAGE,
   DRIP_ANCHOR_SLACK_MS,
   DRIP_SLOT_AT_KEY,
   FOLLOW_UP_HOLD_UNTIL_KEY,
@@ -11,7 +10,8 @@ import {
   isDripRepaceEligible,
   nextDripSlotMs,
   planDripEnrollment,
-  readDripAnchor
+  readDripAnchor,
+  summarizeDripAnchor
 } from "../supabase/functions/_shared/ai_flows/drip_pacing";
 
 // Phoenix never observes DST, so these instants stay exact.
@@ -365,93 +365,91 @@ describe("isDripRepaceEligible", () => {
   });
 });
 
-describe("readDripAnchor", () => {
-  function client(pages: Array<{ data?: unknown; error?: { message?: string } | null }>) {
-    const filters: Array<[string, unknown]> = [];
-    let i = 0;
-    const builder: Record<string, unknown> = {};
-    for (const m of ["select", "order", "range"]) {
-      builder[m] = () => builder;
-    }
-    builder.eq = (col: string, val: unknown) => {
-      filters.push([col, val]);
-      return builder;
-    };
-    builder.not = (col: string, op: string, val: unknown) => {
-      filters.push([`${col} ${op}`, val]);
-      return builder;
-    };
-    builder.then = (resolve: (v: unknown) => unknown) =>
-      Promise.resolve(pages[i++] ?? { data: [], error: null }).then(resolve);
-    return {
-      filters,
-      db: { from: () => builder }
-    };
-  }
-
-  it("anchors on markers and on legacy claim times, and pages to the max", () => {
+describe("summarizeDripAnchor", () => {
+  it("anchors on markers and on legacy claim times, and ignores holds", () => {
     const soon = new Date(NOON + INTERVAL).toISOString();
     const later = new Date(NOON + 5 * INTERVAL).toISOString();
     const far = new Date(NOON + 3 * 24 * 60 * 60_000).toISOString();
-    const full = Array.from({ length: DRIP_ANCHOR_PAGE }, () => ({
-      context: { drip_slot_at: soon },
-      earliest_claim_at: soon
-    }));
-    const { db, filters } = client([
-      { data: full, error: null },
+    const anchor = summarizeDripAnchor([
+      { context: { drip_slot_at: soon }, earliest_claim_at: soon },
+      // Marker wins over a later claim, so a quiet-hours push is not the anchor.
+      { context: { drip_slot_at: later }, earliest_claim_at: far },
+      // Legacy: no marker, the claim time is the slot.
+      { context: { trigger: { tag: "Engaged" } }, earliest_claim_at: later },
+      // Unparseable marker falls through to the claim time.
+      { context: { drip_slot_at: "nope" }, earliest_claim_at: soon },
+      // Unparseable claim with no marker does not anchor.
+      { context: { drip_slot_at: "nope" }, earliest_claim_at: "not-a-date" },
+      { context: { drip_slot_at: 4 } },
+      { context: null },
+      {},
+      // Follow-up hold is not an anchor, even with a far claim.
       {
-        data: [
-          // Marker wins over a later claim, so a quiet-hours push is not the anchor.
-          { context: { drip_slot_at: later }, earliest_claim_at: far },
-          // Legacy: no marker, the claim time is the slot.
-          { context: { trigger: { tag: "Engaged" } }, earliest_claim_at: later },
-          // Unparseable marker falls through to the claim time.
-          { context: { drip_slot_at: "nope" }, earliest_claim_at: soon },
-          // Unparseable claim with no marker does not anchor.
-          { context: { drip_slot_at: "nope" }, earliest_claim_at: "not-a-date" },
-          { context: { drip_slot_at: 4 } },
-          { context: null },
-          {},
-          // Follow-up hold is not an anchor, even with a far claim.
-          {
-            context: { follow_up_hold_until: far, drip_slot_at: far },
-            earliest_claim_at: far
-          }
-        ],
-        error: null
+        context: { follow_up_hold_until: far, drip_slot_at: far },
+        earliest_claim_at: far
       }
     ]);
-    return readDripAnchor(db, "flow-1", "biz-1").then((anchor) => {
-      expect(anchor.queuedCount).toBe(DRIP_ANCHOR_PAGE + 3);
-      expect(anchor.anchorMs).toBe(Date.parse(later));
-      expect(anchor.anchorMs).not.toBe(Date.parse(far));
-      expect(filters).toEqual(
-        expect.arrayContaining([
-          ["flow_id", "flow-1"],
-          ["business_id", "biz-1"],
-          ["status", "queued"],
-          ["current_step", 0]
-        ])
-      );
-      expect(filters.some((pair) => String(pair[0]).includes("drip_slot_at"))).toBe(false);
+    expect(anchor.queuedCount).toBe(4);
+    expect(anchor.anchorMs).toBe(Date.parse(later));
+    expect(summarizeDripAnchor([])).toEqual({ anchorMs: null, queuedCount: 0 });
+  });
+});
+
+describe("readDripAnchor", () => {
+  function rpcDb(result: { data?: unknown; error?: { message?: string } | null }) {
+    const calls: unknown[] = [];
+    return {
+      calls,
+      db: {
+        rpc: async (fn: string, args: unknown) => {
+          calls.push([fn, args]);
+          return result;
+        }
+      }
+    };
+  }
+
+  it("reads the aggregate, not a page of runs", async () => {
+    const at = new Date(NOON + INTERVAL).toISOString();
+    const { db, calls } = rpcDb({
+      data: [{ anchor: at, queued_count: 4 }],
+      error: null
     });
+    expect(await readDripAnchor(db, "flow-1", "biz-1")).toEqual({
+      anchorMs: Date.parse(at),
+      queuedCount: 4
+    });
+    expect(calls).toEqual([
+      ["ai_flow_drip_anchor", { p_flow_id: "flow-1", p_business_id: "biz-1" }]
+    ]);
   });
 
-  it("returns no anchor when the page is empty or null", async () => {
-    const empty = client([{ data: [], error: null }]);
+  it("accepts a single row, a string count, and an empty answer", async () => {
+    const at = new Date(NOON).toISOString();
+    const single = rpcDb({ data: { anchor: at, queued_count: "2" }, error: null });
+    expect(await readDripAnchor(single.db, "flow-1", "biz-1")).toEqual({
+      anchorMs: Date.parse(at),
+      queuedCount: 2
+    });
+    const empty = rpcDb({ data: [], error: null });
     expect(await readDripAnchor(empty.db, "flow-1", "biz-1")).toEqual({
       anchorMs: null,
       queuedCount: 0
     });
-    const none = client([{ data: null, error: null }]);
+    const none = rpcDb({ data: null, error: null });
     expect(await readDripAnchor(none.db, "flow-1", "biz-1")).toEqual({
+      anchorMs: null,
+      queuedCount: 0
+    });
+    const bad = rpcDb({ data: [{ anchor: "nope", queued_count: "nope" }], error: null });
+    expect(await readDripAnchor(bad.db, "flow-1", "biz-1")).toEqual({
       anchorMs: null,
       queuedCount: 0
     });
   });
 
   it("throws on a read error so the caller can enqueue immediately", async () => {
-    const broken = client([{ data: null, error: { message: "drip read down" } }]);
+    const broken = rpcDb({ data: null, error: { message: "drip read down" } });
     await expect(readDripAnchor(broken.db, "flow-1", "biz-1")).rejects.toThrow("drip read down");
   });
 });

@@ -9,6 +9,7 @@ vi.mock("../supabase/functions/_shared/ai_flows/meta_capi.ts", () => ({
     recordStageChangeForMeta(...(a as []))
 }));
 
+import { summarizeDripAnchor } from "../supabase/functions/_shared/ai_flows/drip_pacing";
 import {
   contactEventText,
   contactEventTriggerMatches,
@@ -233,7 +234,10 @@ describe("contactEventTriggerMatches", () => {
 
 type Scripted = { data?: unknown; error?: unknown };
 
-function makeDb(results: Scripted[]) {
+function makeDb(
+  results: Scripted[],
+  anchor?: { at: string; count: number } | "throw"
+) {
   const calls: Array<{ table: string; name: string; args: unknown[] }> = [];
   let idx = 0;
   const next = () => results[idx++] ?? { data: null, error: null };
@@ -252,7 +256,51 @@ function makeDb(results: Scripted[]) {
     builder["then"] = (resolve: (v: unknown) => unknown) => Promise.resolve(next()).then(resolve);
     return builder;
   };
-  return { db: { from }, calls };
+  return {
+    db: {
+      from,
+      rpc: async () => {
+        if (anchor === "throw") throw new Error("drip read down");
+        return {
+          data: [{ anchor: anchor?.at ?? null, queued_count: anchor?.count ?? 0 }],
+          error: null
+        };
+      }
+    },
+    calls
+  };
+}
+
+function anchorRpc(
+  runs: Array<{
+    status: string;
+    current_step: number;
+    flow_id: string;
+    business_id: string;
+    earliest_claim_at: string | null;
+    context: Record<string, unknown> | null;
+  }>
+) {
+  return async (_fn: string, args: { p_flow_id: string; p_business_id: string }) => {
+    const summary = summarizeDripAnchor(
+      runs.filter(
+        (row) =>
+          row.status === "queued" &&
+          row.current_step === 0 &&
+          row.flow_id === args.p_flow_id &&
+          row.business_id === args.p_business_id
+      )
+    );
+    return {
+      data: [
+        {
+          anchor: summary.anchorMs === null ? null : new Date(summary.anchorMs).toISOString(),
+          queued_count: summary.queuedCount
+        }
+      ],
+      error: null
+    };
+  };
 }
 
 const flowRow = (id: string, trigger: Record<string, unknown>, extra?: Record<string, unknown>[]) => ({
@@ -460,11 +508,13 @@ describe("enqueueContactEventRuns", () => {
         drip: { intervalMinutes: 5 }
       }
     };
-    const { db, calls } = makeDb([
-      { data: [dripFlow], error: null },
-      { data: [{ context: { drip_slot_at: lastIso } }], error: null }, // latest scheduled slot
-      { data: null, error: null } // insert
-    ]);
+    const { db, calls } = makeDb(
+      [
+        { data: [dripFlow], error: null },
+        { data: null, error: null } // insert
+      ],
+      { at: lastIso, count: 1 }
+    );
     expect(await enqueueContactEventRuns(db, BIZ, input())).toBe(1);
     const insert = calls.find((c) => c.name === "insert")!.args[0] as Record<string, unknown>;
     expect(Date.parse(insert.earliest_claim_at as string)).toBe(
@@ -474,21 +524,11 @@ describe("enqueueContactEventRuns", () => {
       insert.earliest_claim_at
     );
     // Anchors are queued step-0 drip markers only. A bare claim time is not.
-    expect(calls).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ name: "eq", args: ["status", "queued"] }),
-        expect.objectContaining({ name: "eq", args: ["current_step", 0] }),
-        expect.objectContaining({ name: "select", args: ["context, earliest_claim_at"] })
-      ])
-    );
-    expect(calls.some((c) => c.name === "not" && String(c.args[0]).includes("drip_slot_at"))).toBe(
-      false
-    );
+    // The anchor is one aggregate, not a scan of every queued context blob.
 
     // No scheduled predecessor → the first dripped run starts now.
     const first = makeDb([
       { data: [dripFlow], error: null },
-      { data: null, error: null }, // no last slot
       { data: null, error: null }
     ]);
     const before = Date.now();
@@ -501,18 +541,8 @@ describe("enqueueContactEventRuns", () => {
 
     // A drip read failure enqueues immediately (best-effort pacing).
     const err = vi.spyOn(console, "error").mockImplementation(() => {});
-    const broken = makeDb([{ data: [dripFlow], error: null }]);
-    // Make the drip lookup throw by removing maybeSingle mid-flight: simplest
-    // is a db whose second from() blows up.
-    let fromCount = 0;
-    const throwingDb = {
-      from: (table: string) => {
-        fromCount += 1;
-        if (fromCount === 2) throw new Error("drip read down");
-        return (broken.db as { from: (t: string) => unknown }).from(table);
-      }
-    };
-    expect(await enqueueContactEventRuns(throwingDb, BIZ, input())).toBe(1);
+    const broken = makeDb([{ data: [dripFlow], error: null }], "throw");
+    expect(await enqueueContactEventRuns(broken.db, BIZ, input())).toBe(1);
     const brokenInsert = broken.calls.find((c) => c.name === "insert")!.args[0] as Record<
       string,
       unknown
@@ -550,11 +580,13 @@ describe("enqueueContactEventRuns", () => {
     expect(ignoredInsert).not.toHaveProperty("earliest_claim_at");
 
     const later = new Date(Date.now() + 2 * 60 * 60_000).toISOString();
-    const both = makeDb([
-      { data: [dripFlow], error: null },
-      { data: [{ context: { drip_slot_at: lastIso } }], error: null },
-      { data: null, error: null }
-    ]);
+    const both = makeDb(
+      [
+        { data: [dripFlow], error: null },
+        { data: null, error: null }
+      ],
+      { at: lastIso, count: 1 }
+    );
     expect(await enqueueContactEventRuns(both.db, BIZ, input({ notBeforeIso: later }))).toBe(1);
     const bothInsert = both.calls.find((c) => c.name === "insert")!.args[0] as Record<
       string,
@@ -566,11 +598,13 @@ describe("enqueueContactEventRuns", () => {
     expect(bothInsert.context as { drip_slot_at?: string }).not.toHaveProperty("drip_slot_at");
 
     const sooner = new Date(Date.now() + 60_000).toISOString();
-    const dripWins = makeDb([
-      { data: [dripFlow], error: null },
-      { data: [{ context: { drip_slot_at: lastIso } }], error: null },
-      { data: null, error: null }
-    ]);
+    const dripWins = makeDb(
+      [
+        { data: [dripFlow], error: null },
+        { data: null, error: null }
+      ],
+      { at: lastIso, count: 1 }
+    );
     expect(await enqueueContactEventRuns(dripWins.db, BIZ, input({ notBeforeIso: sooner }))).toBe(1);
     const dripWinsInsert = dripWins.calls.find((c) => c.name === "insert")!.args[0] as Record<
       string,
@@ -580,11 +614,13 @@ describe("enqueueContactEventRuns", () => {
       Date.parse(lastIso) + 5 * 60_000
     );
 
-    const badWithDrip = makeDb([
-      { data: [dripFlow], error: null },
-      { data: [{ context: { drip_slot_at: lastIso } }], error: null },
-      { data: null, error: null }
-    ]);
+    const badWithDrip = makeDb(
+      [
+        { data: [dripFlow], error: null },
+        { data: null, error: null }
+      ],
+      { at: lastIso, count: 1 }
+    );
     expect(
       await enqueueContactEventRuns(badWithDrip.db, BIZ, input({ notBeforeIso: "nope" }))
     ).toBe(1);
@@ -704,7 +740,8 @@ describe("enqueueContactEventRuns", () => {
           return Promise.resolve({ data: matched, error: null }).then(resolve);
         };
         return builder;
-      }
+      },
+      rpc: anchorRpc(runs)
     };
     const before = Date.now();
     for (let i = 0; i < 100; i++) {
@@ -788,7 +825,8 @@ describe("enqueueContactEventRuns", () => {
           return Promise.resolve({ data: matched, error: null }).then(resolve);
         };
         return builder;
-      }
+      },
+      rpc: anchorRpc(runs)
     };
     expect(await enqueueContactEventRuns(db, BIZ, input({ dedupeKey: "ce:legacy" }))).toBe(1);
     const enrolled = runs.find((row) => row.id === "new-1")!;

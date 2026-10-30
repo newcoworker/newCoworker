@@ -997,14 +997,19 @@ export async function cancelQueuedFlowRuns(
           reason: args.reason
         }
       };
-      const { data: updated, error: updErr } = await db
+      // Re-check queued, and step 0 unless the caller asked for later
+      // steps. A run the worker claims or advances between the read and
+      // this write must not be canceled: status running is cancelable for
+      // a single Stop, and this path is only the still-queued set.
+      let update = db
         .from("ai_flow_runs")
         .update({ status: "canceled", context, claimed_at: null })
         .eq("business_id", args.businessId)
         .eq("flow_id", args.flowId)
         .eq("id", row.id)
-        .in("status", [...CANCELABLE_RUN_STATUSES])
-        .select("id");
+        .eq("status", "queued");
+      if (args.includeInFlight !== true) update = update.eq("current_step", 0);
+      const { data: updated, error: updErr } = await update.select("id");
       if (updErr) throw new Error(`cancelQueuedFlowRuns: ${updErr.message}`);
       if (((updated ?? []) as Array<{ id: string }>).length > 0) canceled += 1;
     }
@@ -1033,9 +1038,9 @@ export type RepaceFlowDripResult = {
 /**
  * Recompute drip slots for one flow's queued step-0 drip sends, in
  * created_at order, spaced by the flow's interval, starting at now or the
- * next open window. Does not touch runs past step 0, follow-up holds,
- * quiet-hours deferrals (a claim time pushed past the marker), or any
- * other flow.
+ * next open window. Does not touch runs past step 0, follow-up holds, or
+ * any other flow. A queued step-0 row with no marker is included, and the
+ * rewrite stamps drip_slot_at.
  */
 export async function repaceFlowDrip(
   args: { businessId: string; flowId: string },

@@ -3,14 +3,14 @@
  *
  * A flow with `definition.drip.intervalMinutes` spaces first sends at least
  * that far apart. The slot is written to `context.drip_slot_at` AND to
- * `earliest_claim_at`. The next enrollment anchors on the latest of those
- * markers among THIS flow's queued step-0 runs, and on nothing else.
+ * `earliest_claim_at`. The next enrollment anchors on the latest queued
+ * step-0 slot of THIS flow. A marker wins. A row enrolled before the
+ * marker existed anchors on `earliest_claim_at`.
  *
- * A follow-up hold, a quiet-hours deferral, and any run past step 0 also
- * write `earliest_claim_at`. Those used to become the anchor (one held
- * step-2 run pushed a 99-person tag batch days out). They are not markers,
- * so they cannot move the queue. Canceled, failed, and done runs are
- * excluded by the `status = queued` filter.
+ * A follow-up hold (`context.follow_up_hold_until`) and any run past step 0
+ * also write `earliest_claim_at`. Those used to become the anchor (one held
+ * step-2 run pushed a 99-person tag batch days out). They are not anchors.
+ * Canceled, failed, and done runs are excluded by `status = queued`.
  *
  * Node (`src/lib/ai-flows/db.ts`) and Edge (contact events, the birthday
  * sweep) both call this module so the two paths cannot drift.
@@ -34,9 +34,6 @@ export const FOLLOW_UP_HOLD_UNTIL_KEY = "follow_up_hold_until";
  */
 export const DRIP_ANCHOR_SLACK_MS = 15 * 60_000;
 
-/** Page size for the anchor read. Matches the API's 1000-row cap. */
-export const DRIP_ANCHOR_PAGE = 1000;
-
 export type DripWindow = FlowTimeWindowConfig;
 
 export type DripPlan = {
@@ -49,7 +46,7 @@ export type DripPlan = {
 };
 
 export type DripAnchor = {
-  /** Latest finite drip_slot_at among the queued step-0 markers, or null. */
+  /** Latest queued step-0 slot (marker, otherwise claim time), or null. */
   anchorMs: number | null;
   /** How many of those markers parsed to a finite instant. */
   queuedCount: number;
@@ -203,10 +200,7 @@ export function isDripRepaceEligible(run: {
 
 type AnchorRow = {
   earliest_claim_at?: string | null;
-  context?: {
-    drip_slot_at?: unknown;
-    follow_up_hold_until?: unknown;
-  } | null;
+  context?: Record<string, unknown> | null;
 };
 
 /**
@@ -232,44 +226,62 @@ function dripAnchorInstantMs(row: AnchorRow): number | null {
   return null;
 }
 
+/** Same rule the ai_flow_drip_anchor SQL function applies, for tests and mocks. */
+export function summarizeDripAnchor(rows: readonly AnchorRow[]): DripAnchor {
+  const slots: number[] = [];
+  for (const row of rows) {
+    const ms = dripAnchorInstantMs(row);
+    if (ms !== null) slots.push(ms);
+  }
+  if (slots.length === 0) return { anchorMs: null, queuedCount: 0 };
+  return { anchorMs: Math.max(...slots), queuedCount: slots.length };
+}
+
+type DripAnchorRpcRow = {
+  anchor?: string | null;
+  queued_count?: number | string | null;
+};
+
 /**
  * Latest drip slot and how many queued step-0 drip sends this flow has.
  *
- * Filters:
+ * One aggregate (`ai_flow_drip_anchor`), not a page of context blobs.
+ * A bulk enrollment used to re-read every earlier marker, once per new
+ * run. The function returns the max slot and the count only.
+ *
+ * Filters, applied in SQL:
  *   status = queued (canceled / failed / done never anchor)
  *   current_step = 0 (a later step waiting on a delay never anchors)
- *
  * A missing drip_slot_at does not drop the row. Legacy first sends anchor
  * on earliest_claim_at. A follow_up_hold_until row is not an anchor.
  *
  * Throws on a read error so the caller can fail open (enqueue now, no
  * marker) instead of pacing off an empty answer that is really a failure.
  */
+type DripAnchorRpcResult = {
+  data?: unknown;
+  error?: { message?: string } | null;
+};
+
 export async function readDripAnchor(
-  // deno-lint-ignore no-explicit-any
-  supabase: { from: (table: string) => any },
+  // The service client returns a thenable builder, not a bare Promise.
+  supabase: {
+    rpc: (fn: string, args: Record<string, unknown>) => PromiseLike<DripAnchorRpcResult>;
+  },
   flowId: string,
   businessId: string
 ): Promise<DripAnchor> {
-  const slots: number[] = [];
-  for (let offset = 0; ; offset += DRIP_ANCHOR_PAGE) {
-    const { data, error } = await supabase
-      .from("ai_flow_runs")
-      .select("context, earliest_claim_at")
-      .eq("flow_id", flowId)
-      .eq("business_id", businessId)
-      .eq("status", "queued")
-      .eq("current_step", 0)
-      .order("id", { ascending: true })
-      .range(offset, offset + DRIP_ANCHOR_PAGE - 1);
-    if (error) throw new Error(error.message);
-    const batch = (data ?? []) as AnchorRow[];
-    for (const row of batch) {
-      const ms = dripAnchorInstantMs(row);
-      if (ms !== null) slots.push(ms);
-    }
-    if (batch.length < DRIP_ANCHOR_PAGE) break;
-  }
-  if (slots.length === 0) return { anchorMs: null, queuedCount: 0 };
-  return { anchorMs: Math.max(...slots), queuedCount: slots.length };
+  const { data, error } = await supabase.rpc("ai_flow_drip_anchor", {
+    p_flow_id: flowId,
+    p_business_id: businessId
+  });
+  if (error) throw new Error(error.message);
+  const row = (Array.isArray(data) ? data[0] : data) as DripAnchorRpcRow | null;
+  const countRaw = row?.queued_count;
+  const queuedCount = typeof countRaw === "number" ? countRaw : Number(countRaw);
+  const anchorMs = row?.anchor ? Date.parse(row.anchor) : Number.NaN;
+  return {
+    anchorMs: Number.isFinite(anchorMs) ? anchorMs : null,
+    queuedCount: Number.isFinite(queuedCount) ? queuedCount : 0
+  };
 }

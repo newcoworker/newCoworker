@@ -1,13 +1,13 @@
 ---
 name: aiflow-drip-anchor
-description: Drip pacing anchors only on queued step-0 context.drip_slot_at markers
+description: Drip pacing anchors on queued step-0 slots, including legacy rows with no marker
 metadata:
   node_type: memory
   type: project
   originSessionId: drip-pacing-fix
 ---
 
-AiFlow drip spacing (`definition.drip.intervalMinutes`) anchors on queued step-0 runs that are not follow-up holds. A `context.drip_slot_at` marker wins. A legacy row with no marker anchors on `earliest_claim_at`, so an old batch is not invisible and a new batch does not double the send rate. `context.follow_up_hold_until` is never an anchor. Later steps are not anchors. The shared planner is `supabase/functions/_shared/ai_flows/drip_pacing.ts` (Node enqueue, Edge contact events, birthday sweep).
+AiFlow drip spacing (`definition.drip.intervalMinutes`) anchors on queued step-0 runs that are not follow-up holds. A `context.drip_slot_at` marker wins. A legacy row with no marker anchors on `earliest_claim_at`, so an old batch is not invisible and a new batch does not double the send rate. `context.follow_up_hold_until` is never an anchor. Later steps are not anchors. The shared planner is `supabase/functions/_shared/ai_flows/drip_pacing.ts` (Node enqueue, Edge contact events, birthday sweep). The anchor read is one aggregate, `ai_flow_drip_anchor`, not a page of run context.
 
 A slot further out than queued-count times the interval, plus 15 minutes, measured from now or the next open window, is ignored.
 

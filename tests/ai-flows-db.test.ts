@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { summarizeDripAnchor } from "../supabase/functions/_shared/ai_flows/drip_pacing";
 import {
   AI_FLOW_NAME_MAX,
   CANCELABLE_RUN_STATUSES,
@@ -545,7 +546,7 @@ describe("enqueueAiFlowRun drip pacing", () => {
     anchorThrows?: boolean;
   }) {
     const inserts: Record<string, unknown>[] = [];
-    const filters: Array<[string, unknown]> = [];
+    const rpcCalls: unknown[] = [];
     const flowsBuilder: Record<string, unknown> = {};
     for (const m of ["select", "eq"]) flowsBuilder[m] = vi.fn(() => flowsBuilder);
     flowsBuilder.maybeSingle = vi.fn(async () => {
@@ -562,17 +563,10 @@ describe("enqueueAiFlowRun drip pacing", () => {
     });
     const runsBuilder: Record<string, unknown> = {};
     for (const m of ["select", "eq", "not", "order", "limit", "range"]) {
-      runsBuilder[m] = vi.fn((...args: unknown[]) => {
-        if (m === "eq" || m === "not") filters.push([String(args[0]), args[1]]);
-        return runsBuilder;
-      });
+      runsBuilder[m] = vi.fn(() => runsBuilder);
     }
     // businesses mode check (isVpsReadMode) shares this builder's maybeSingle.
     runsBuilder.maybeSingle = vi.fn(async () => ({ data: null, error: null }));
-    runsBuilder.then = (resolve: (v: unknown) => unknown, reject: (e: unknown) => unknown) => {
-      if (opts.anchorThrows) return Promise.reject(new Error("drip lookup down")).then(resolve, reject);
-      return Promise.resolve({ data: opts.slotRows ?? [], error: null }).then(resolve, reject);
-    };
     runsBuilder.insert = vi.fn((row: Record<string, unknown>) => {
       inserts.push(row);
       return {
@@ -581,16 +575,30 @@ describe("enqueueAiFlowRun drip pacing", () => {
     });
     return {
       inserts,
-      filters,
+      rpcCalls,
       db: {
-        from: vi.fn((table: string) => (table === "ai_flows" ? flowsBuilder : runsBuilder))
+        from: vi.fn((table: string) => (table === "ai_flows" ? flowsBuilder : runsBuilder)),
+        rpc: vi.fn(async (fn: string, args: unknown) => {
+          rpcCalls.push([fn, args]);
+          if (opts.anchorThrows) return { data: null, error: { message: "drip lookup down" } };
+          const summary = summarizeDripAnchor(opts.slotRows ?? []);
+          return {
+            data: [
+              {
+                anchor: summary.anchorMs === null ? null : new Date(summary.anchorMs).toISOString(),
+                queued_count: summary.queuedCount
+              }
+            ],
+            error: null
+          };
+        })
       }
     };
   }
 
   it("staggers a dripped flow's run after the latest drip marker, and records the slot", async () => {
     const lastIso = new Date(Date.now() + 10 * 60_000).toISOString();
-    const { db, inserts, filters } = makeDripDb({
+    const { db, inserts, rpcCalls } = makeDripDb({
       drip: { intervalMinutes: 5 },
       slotRows: [{ context: { drip_slot_at: lastIso } }]
     });
@@ -600,13 +608,9 @@ describe("enqueueAiFlowRun drip pacing", () => {
     expect((inserts[0].context as { drip_slot_at: string }).drip_slot_at).toBe(
       inserts[0].earliest_claim_at
     );
-    expect(filters).toEqual(
-      expect.arrayContaining([
-        ["status", "queued"],
-        ["current_step", 0]
-      ])
-    );
-    expect(filters.some((pair) => String(pair[0]).includes("drip_slot_at"))).toBe(false);
+    expect(rpcCalls).toEqual([
+      ["ai_flow_drip_anchor", { p_flow_id: "flow-1", p_business_id: "biz-1" }]
+    ]);
   });
 
   it("a legacy unmarked step-0 claim is the anchor, and a follow-up hold is not", async () => {
@@ -798,7 +802,11 @@ describe("enqueueAiFlowRun re-entry gate", () => {
             ? flowsBuilder
             : table === "contacts"
               ? contactsBuilder
-              : runsBuilder
+              : runsBuilder,
+        rpc: async () => {
+          if (opts.dripLookupThrows) return { data: null, error: { message: "drip lookup down" } };
+          return { data: [{ anchor: null, queued_count: 0 }], error: null };
+        }
       }
     };
   }
@@ -1284,6 +1292,8 @@ describe("drip queue release and re-pace", () => {
     definition: Record<string, unknown>;
     rows: MemRow[];
     fail?: "list" | "update" | "null-page" | "null-write";
+    /** The worker claims the row between the select and the cancel write. */
+    advanceBeforeMatch?: boolean;
     missUpdateIds?: string[];
   }) {
     let inserted = 0;
@@ -1371,6 +1381,14 @@ describe("drip queue release and re-pace", () => {
           if (opts.fail === "null-write" && write) {
             return Promise.resolve({ data: null, error: null }).then(resolve);
           }
+          if (write && opts.advanceBeforeMatch) {
+            for (const row of opts.rows) {
+              if (row.status === "queued" && row.current_step === 0) {
+                row.status = "running";
+                row.current_step = 2;
+              }
+            }
+          }
           const match = (row: MemRow) =>
             filters.every((f) => {
               if (f.kind === "eq") return (row as unknown as Record<string, unknown>)[f.col] === f.val;
@@ -1395,7 +1413,29 @@ describe("drip queue release and re-pace", () => {
       };
       return builder;
     };
-    return { from };
+    return {
+      from,
+      rpc: async () => {
+        const summary = summarizeDripAnchor(
+          opts.rows.filter(
+            (row) =>
+              row.status === "queued" &&
+              row.current_step === 0 &&
+              row.flow_id === "flow-1" &&
+              row.business_id === "biz-1"
+          )
+        );
+        return {
+          data: [
+            {
+              anchor: summary.anchorMs === null ? null : new Date(summary.anchorMs).toISOString(),
+              queued_count: summary.queuedCount
+            }
+          ],
+          error: null
+        };
+      }
+    };
   }
 
   const DRIP_DEF = {
@@ -1566,6 +1606,18 @@ describe("drip queue release and re-pace", () => {
     );
     expect(rows.find((r) => r.id === "running")!.status).toBe("running");
     expect(rows.find((r) => r.id === "other")!.status).toBe("queued");
+  });
+
+  it("does not cancel a step-0 run the worker claims before the write", async () => {
+    const rows = [row({ id: "racing", current_step: 0, status: "queued" })];
+    const db = memoryDb({ definition: DRIP_DEF, rows, advanceBeforeMatch: true });
+    const n = await cancelQueuedFlowRuns(
+      { businessId: "biz-1", flowId: "flow-1", reason: "flow_disabled" },
+      db as never
+    );
+    expect(n).toBe(0);
+    expect(rows[0].status).toBe("running");
+    expect(rows[0].current_step).toBe(2);
   });
 
   it("pages a full queued set, and surfaces list and update failures", async () => {
