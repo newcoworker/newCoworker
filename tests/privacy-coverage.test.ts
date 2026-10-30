@@ -365,7 +365,9 @@ const EXEMPT: Record<string, string> = {
   vps_worker_heartbeats:
     "Ephemeral per-tenant VPS worker liveness state: business_id + worker type + last-seen timestamp + worker version + fallback flag. No person columns, same footing as voice_active_sessions. The FK is on delete cascade, so the rows die with the business.",
   vps_execution_leases:
-    "Ephemeral per-tenant execution lease ledger for the scoped execution API: business_id + run id + run kind + lease/claim/heartbeat timestamps + failure reason. No person columns, same footing as vps_worker_heartbeats. The FK is on delete cascade, so the rows die with the business."
+    "Ephemeral per-tenant execution lease ledger for the scoped execution API: business_id + run id + run kind + lease/claim/heartbeat timestamps + failure reason. No person columns, same footing as vps_worker_heartbeats. The business and run FKs are on delete cascade, so the rows die with the business.",
+  vps_execution_rollout:
+    "Per-tenant rollout flag for the scoped execution API: business_id + enabled boolean only. No person columns. The business FK is on delete cascade, so the row dies with the business."
 };
 
 describe("privacy coverage guard", () => {
