@@ -19,6 +19,7 @@ import {
   ownershipLeadPhone
 } from "../_shared/ai_flows/claim_owner_gate.ts";
 import { isE164, normalizeNanpToE164 } from "../_shared/ai_flows/engine.ts";
+import { isUrgentAiFlowTrigger } from "../_shared/ai_flows/run_urgency.ts";
 import { telemetryRecord } from "../_shared/telemetry.ts";
 import { ensureStopIsDoNotContact } from "../_shared/do_not_contact.ts";
 import { postOwnerManualCorrection } from "../_shared/owner_manual_context.ts";
@@ -439,27 +440,32 @@ async function evaluateAndEnqueueAiFlows(
       if (await findActiveRunWithTriggerUrl(supabase, { businessId, flowId: m.id, url: m.url })) {
         continue;
       }
+      // Inbound SMS from a customer: the priority lane. This trigger
+      // carries no channel key, so the helper gets the channel as a hint
+      // rather than reading it off the trigger.
+      const smsTrigger = {
+        url: m.url,
+        windowText: m.windowText,
+        from: ctx.from ?? "",
+        to: ctx.to,
+        // The full thread roster (sender + every `to`). More than two
+        // numbers means a group MMS, a send_sms { replyToGroup } step
+        // posts back to everyone except our own DID.
+        participants: ctx.participants,
+        group: ctx.participants.length > 2,
+        event_id: ctx.eventId,
+        // Photo the texter attached ("" when none): a durable
+        // generated-images path (or the raw Telnyx URL when the store
+        // failed), consumable by generate_image's inputImageTemplate.
+        image: triggerImage
+      };
       const { error: runErr } = await supabase.from("ai_flow_runs").insert({
         flow_id: m.id,
         business_id: businessId,
         status: "queued",
+        is_urgent: isUrgentAiFlowTrigger(smsTrigger, { channelHint: "sms" }),
         context: {
-          trigger: {
-            url: m.url,
-            windowText: m.windowText,
-            from: ctx.from ?? "",
-            to: ctx.to,
-            // The full thread roster (sender + every `to`). More than two
-            // numbers means a group MMS, a send_sms { replyToGroup } step
-            // posts back to everyone except our own DID.
-            participants: ctx.participants,
-            group: ctx.participants.length > 2,
-            event_id: ctx.eventId,
-            // Photo the texter attached ("" when none): a durable
-            // generated-images path (or the raw Telnyx URL when the store
-            // failed), consumable by generate_image's inputImageTemplate.
-            image: triggerImage
-          }
+          trigger: smsTrigger
         },
         current_step: 0,
         dedupe_key: ctx.eventId

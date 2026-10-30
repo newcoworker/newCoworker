@@ -363,6 +363,9 @@ export async function importLeadBacklog(
             flowId: options.flowId,
             trigger: webhookTriggerScope({ source, data, eventId }),
             dedupeKey: `webhook:${webhookEventKey({ source, data, eventId })}`,
+            // Bulk import, never the priority lane, even when a row's
+            // source looks like a lead source.
+            isUrgent: false,
             ...(earliestClaimAt ? { earliestClaimAt } : {})
           },
           db
@@ -375,7 +378,13 @@ export async function importLeadBacklog(
           businessId,
           { source, data, eventId },
           db,
-          { origin: "internal", ...(earliestClaimAt ? { earliestClaimAt } : {}) }
+          {
+            origin: "internal",
+            // Bulk import, never the priority lane, even when a row's
+            // source looks like a lead source.
+            isUrgent: false,
+            ...(earliestClaimAt ? { earliestClaimAt } : {})
+          }
         );
       }
     } catch (e) {

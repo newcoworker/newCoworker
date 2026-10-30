@@ -253,6 +253,55 @@ describe("claim_ai_flow_runs fair lease", () => {
     expect(new Set(second.map((row) => row.id))).toEqual(new Set(cappedIds));
   });
 
+  it("claims an urgent run for a business at its bulk cap while its non-urgent runs stay queued", async () => {
+    await drainQueued();
+    const capped = await business("Bulk cap urgent exemption");
+    const flowId = await createFlow(db, capped, { version: 1 });
+    // Two runs already in flight, both non-urgent, so the business sits
+    // exactly at cap 2 for non-urgent work.
+    for (let i = 0; i < 2; i += 1) {
+      await db.from("ai_flow_runs").insert({
+        flow_id: flowId,
+        business_id: capped,
+        status: "running",
+        context: { trigger: { channel: "sms" }, vars: {} },
+        created_at: at(10_000 + i)
+      });
+    }
+    const [urgentId] = await seedRuns(capped, [{ createdAt: at(0), urgent: true }]);
+    const [plainId] = await seedRuns(capped, [{ createdAt: at(1_000) }]);
+    const first = await claimCapped(10, 2);
+    expect(first.map((row) => row.id)).toEqual([urgentId]);
+    // The non-urgent run is still capped on the next claim too.
+    const second = await claimCapped(10, 2);
+    expect(second.map((row) => row.id)).toEqual([]);
+    expect((await runRow(plainId)).status).toBe("queued");
+  });
+
+  it("does not count running urgent runs against the non-urgent bulk cap", async () => {
+    await drainQueued();
+    const biz = await business("Bulk cap urgent running");
+    const flowId = await createFlow(db, biz, { version: 1 });
+    // Two runs already in flight, both urgent: the non-urgent cap sees
+    // zero running non-urgent runs, so queued non-urgent work claims.
+    for (let i = 0; i < 2; i += 1) {
+      await db.from("ai_flow_runs").insert({
+        flow_id: flowId,
+        business_id: biz,
+        status: "running",
+        is_urgent: true,
+        context: { trigger: { channel: "sms" }, vars: {} },
+        created_at: at(10_000 + i)
+      });
+    }
+    const queuedIds = await seedRuns(biz, [
+      { createdAt: at(0) },
+      { createdAt: at(1_000) }
+    ]);
+    const first = await claimCapped(10, 2);
+    expect(new Set(first.map((row) => row.id))).toEqual(new Set(queuedIds));
+  });
+
   it("does not lease a run another worker committed while this claim was ranking", async () => {
     await drainQueued();
     const taken = await business("Fair claim rival");

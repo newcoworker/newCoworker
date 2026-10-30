@@ -38,6 +38,7 @@ import {
 } from "./contact_ref.ts";
 import { recordStageChangeForMeta } from "./meta_capi.ts";
 import { reentryBlocked } from "./reentry.ts";
+import { isUrgentAiFlowTrigger } from "./run_urgency.ts";
 import type { TriggerCondition } from "./types.ts";
 import { contactKeyEmail, isEmailContactKey } from "../contact_key.ts";
 
@@ -445,6 +446,9 @@ export async function enqueueContactEventRuns(
         flow_id: rowId,
         business_id: businessId,
         status: "queued",
+        // contact_created (a new lead) takes the lane; tag_changed and
+        // owner_assigned are internal admin events and do not.
+        is_urgent: isUrgentAiFlowTrigger(scope),
         context: { trigger: scope },
         current_step: 0,
         dedupe_key: input.dedupeKey,

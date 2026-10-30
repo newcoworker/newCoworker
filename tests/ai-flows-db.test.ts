@@ -503,6 +503,34 @@ describe("enqueueAiFlowRun", () => {
     expect(builder.insert.mock.calls[0][0]).not.toHaveProperty("earliest_claim_at");
   });
 
+  it("marks an inbound email trigger urgent through the shared rule", async () => {
+    const { db, builder } = makeDb({ single: RUN_ROW });
+    await enqueueAiFlowRun(
+      { ...input, trigger: { channel: "email", windowText: "", url: null, from: "a@x.com" } },
+      db as never
+    );
+    expect(builder.insert).toHaveBeenCalledWith(expect.objectContaining({ is_urgent: true }));
+  });
+
+  it("leaves a manual trigger in the normal lane", async () => {
+    const { db, builder } = makeDb({ single: RUN_ROW });
+    await enqueueAiFlowRun(input, db as never);
+    expect(builder.insert).toHaveBeenCalledWith(expect.objectContaining({ is_urgent: false }));
+  });
+
+  it("lets an explicit isUrgent override beat the trigger classification", async () => {
+    const { db, builder } = makeDb({ single: RUN_ROW });
+    await enqueueAiFlowRun(
+      {
+        ...input,
+        trigger: { channel: "email", windowText: "", url: null, from: "a@x.com" },
+        isUrgent: false
+      },
+      db as never
+    );
+    expect(builder.insert).toHaveBeenCalledWith(expect.objectContaining({ is_urgent: false }));
+  });
+
   it("returns null on a dedupe collision (23505)", async () => {
     const { db } = makeDb({ singleError: { message: "dup", code: "23505" } as never });
     expect(await enqueueAiFlowRun(input, db as never)).toBeNull();

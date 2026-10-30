@@ -33,6 +33,7 @@ import {
   decideBookingPrecheckHold
 } from "../_shared/ai_flows/booking_precheck_hold.ts";
 import { geminiTextGenerationConfig } from "../_shared/gemini_thinking.ts";
+import { isUrgentAiFlowTrigger } from "../_shared/ai_flows/run_urgency.ts";
 import { serve } from "https://deno.land/std@0.208.0/http/server.ts";
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2.45.0";
 import { assertCronAuth } from "../_shared/cron_auth.ts";
@@ -14806,18 +14807,23 @@ async function enqueueDueScheduledRuns(supabase: Supabase): Promise<void> {
         // schedules in one flow due the same minute both enqueue; the primary
         // keeps the legacy key so pre-multi-trigger occurrences stay deduped.
         const dedupeKey = ti === 0 ? `sched:${due.key}` : `sched:${due.key}:t${ti}`;
+        // Scheduled drips stay in the normal lane; the helper classifies
+        // the schedule channel as non-urgent, wired here so a future
+        // channel change flows through the single rule.
+        const scheduleTrigger = {
+          channel: "schedule",
+          scheduled_for: due.scheduledForIso,
+          url: null,
+          windowText: "",
+          from: ""
+        };
         const { error: insErr } = await supabase.from("ai_flow_runs").insert({
           flow_id: row.id,
           business_id: row.business_id,
           status: "queued",
+          is_urgent: isUrgentAiFlowTrigger(scheduleTrigger),
           context: {
-            trigger: {
-              channel: "schedule",
-              scheduled_for: due.scheduledForIso,
-              url: null,
-              windowText: "",
-              from: ""
-            }
+            trigger: scheduleTrigger
           },
           current_step: 0,
           dedupe_key: dedupeKey
@@ -15032,19 +15038,24 @@ async function enqueueDueBirthdayRuns(supabase: Supabase): Promise<void> {
               );
               if (!res.matched) continue;
             }
+            // Birthday batches are scheduled re-engagement, not live
+            // events; the helper classifies the birthday channel as
+            // non-urgent, wired here so the rule stays in one place.
+            const birthdayTrigger = {
+              channel: "birthday",
+              windowText,
+              url: null,
+              from: contact.customer_e164,
+              contact_name: contact.display_name ?? "",
+              ...(age !== null ? { age: String(age) } : {})
+            };
             const { error: insErr } = await supabase.from("ai_flow_runs").insert({
               flow_id: flow.id,
               business_id: businessId,
               status: "queued",
+              is_urgent: isUrgentAiFlowTrigger(birthdayTrigger),
               context: {
-                trigger: {
-                  channel: "birthday",
-                  windowText,
-                  url: null,
-                  from: contact.customer_e164,
-                  contact_name: contact.display_name ?? "",
-                  ...(age !== null ? { age: String(age) } : {})
-                }
+                trigger: birthdayTrigger
               },
               current_step: 0,
               dedupe_key: dedupeKey,
