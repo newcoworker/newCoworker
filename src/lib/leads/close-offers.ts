@@ -6,9 +6,8 @@
  * same bookkeeping or the team keeps getting "still unclaimed" nudges.
  *
  * This does not cancel other pending runs. The Needs Follow Up cadence is
- * a separate flow and has no live offer routing, so it keeps going. Whether
- * a claim should also pause that cadence is a product question, not a
- * side effect of stopping the offer.
+ * a separate flow and has no live offer routing. A text claim leaves that
+ * cadence running. Decided 2026-10-31: do not stop or cancel it.
  */
 
 import { isLeadE164, taskLeadPhone } from "@/lib/ai-flows/tasks";

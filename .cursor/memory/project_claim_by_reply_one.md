@@ -490,8 +490,10 @@ for a digit or a short keyword from that sender. Any other staff or
 owner sentence, including a claim, queues a normal owner turn and is
 never stored done with no reply. Offer "1" is still handled before that
 gate. `claim_lead` wraps `claimLeadForCaller` (compare-and-swap,
-claimed_by stamp, offer and reminder stop). It does not cancel a Needs
-Follow Up cadence run. Owners and managers may name a teammate. An SMS
+claimed_by stamp, offer and reminder stop). A text claim does not
+cancel a Needs Follow Up cadence run. Brian decided that on 2026-10-31:
+the cadence keeps running after the claim. Owners and managers may name
+a teammate. An SMS
 manager is resolved from the roster phone's email, the same lookup the
 dashboard uses. Staff may claim only for themselves. A single-word lead
 that also partially matches another contact asks back. "Ann" does not

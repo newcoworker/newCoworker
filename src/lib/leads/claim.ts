@@ -18,7 +18,7 @@
  *    dashboard claim exactly like a texted "1",
  *  - cancels that lead's parked offers and unclaimed reminders
  *    (closeLiveOffersForLead). Other pending runs, including a Needs Follow
- *    Up cadence, are left alone,
+ *    Up cadence, are left alone. A text claim does not stop that cadence,
  *  - fires the same `owner_assigned` contact event the quick editor's owner
  *    dropdown fires, so notification and automation flows behave
  *    identically for a claim and an assign.
