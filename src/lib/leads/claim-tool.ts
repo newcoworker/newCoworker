@@ -75,6 +75,12 @@ export type RunClaimLeadDeps = {
   ) => Promise<BusinessRole | null>;
   roleForEmail?: (businessId: string, email: string) => Promise<BusinessRole | null>;
   ownerNumbers?: (businessId: string) => Promise<string[]>;
+  /**
+   * Database client for the worker-integration test. Production omits it
+   * and the defaults open their own service client. Unit tests inject the
+   * functions above and never reach this.
+   */
+  db?: NonNullable<Parameters<typeof claimLeadForCaller>[0]["db"]>;
 };
 
 /**
@@ -147,8 +153,11 @@ function displayContact(contact: ContactHit, typed: string): string {
 }
 
 /* c8 ignore start -- production IO; unit tests inject these */
-async function defaultListMembers(businessId: string): Promise<RosterMember[]> {
-  const rows = await listTeamMembers(businessId);
+async function defaultListMembers(
+  businessId: string,
+  client?: NonNullable<Parameters<typeof claimLeadForCaller>[0]["db"]>
+): Promise<RosterMember[]> {
+  const rows = await listTeamMembers(businessId, client);
   return rows.map((row) => ({
     id: row.id,
     name: row.name,
@@ -158,8 +167,12 @@ async function defaultListMembers(businessId: string): Promise<RosterMember[]> {
   }));
 }
 
-async function defaultSearchContacts(businessId: string, query: string): Promise<ContactSearch> {
-  const db = await createSupabaseServiceClient();
+async function defaultSearchContacts(
+  businessId: string,
+  query: string,
+  client?: NonNullable<Parameters<typeof claimLeadForCaller>[0]["db"]>
+): Promise<ContactSearch> {
+  const db = client ?? (await createSupabaseServiceClient());
   const trimmed = query.trim();
   const escaped = trimmed.replace(/[%_\\]/g, (ch) => `\\${ch}`);
   const { data, error } = await db
@@ -178,8 +191,12 @@ async function defaultSearchContacts(businessId: string, query: string): Promise
   return { rows, capped: rows.length >= CONTACT_SEARCH_LIMIT };
 }
 
-async function defaultGetContact(businessId: string, key: string): Promise<ContactHit | null> {
-  const row = await getCustomerMemory(businessId, key);
+async function defaultGetContact(
+  businessId: string,
+  key: string,
+  client?: NonNullable<Parameters<typeof claimLeadForCaller>[0]["db"]>
+): Promise<ContactHit | null> {
+  const row = await getCustomerMemory(businessId, key, client);
   if (!row) return null;
   return {
     customer_e164: row.customer_e164,
@@ -197,13 +214,15 @@ export async function listActiveClaimRoster(businessId: string): Promise<RosterM
 /* c8 ignore stop */
 
 /* c8 ignore start -- production role lookup; tests inject resolveRole or roleForEmail */
-function productionRoleIo(): {
+function productionRoleIo(
+  client?: NonNullable<Parameters<typeof claimLeadForCaller>[0]["db"]>
+): {
   roleForEmail: (businessId: string, email: string) => Promise<BusinessRole | null>;
   ownerNumbers: (businessId: string) => Promise<string[]>;
 } {
   return {
-    roleForEmail: (businessId, email) => getBusinessRoleForEmail(businessId, email),
-    ownerNumbers: (businessId) => businessOwnerNumbers(businessId)
+    roleForEmail: (businessId, email) => getBusinessRoleForEmail(businessId, email, client),
+    ownerNumbers: (businessId) => businessOwnerNumbers(businessId, client)
   };
 }
 /* c8 ignore stop */
@@ -258,11 +277,22 @@ export async function runClaimLead(
   deps: RunClaimLeadDeps = {}
 ): Promise<ClaimLeadToolResult> {
   /* c8 ignore start -- production defaults; tests inject */
-  const listMembers = deps.listMembers ?? defaultListMembers;
-  const searchContacts = deps.searchContacts ?? defaultSearchContacts;
-  const getContact = deps.getContact ?? defaultGetContact;
-  const claim = deps.claim ?? claimLeadForCaller;
-  const resolveSelfId = deps.resolveSelfId ?? resolveCallerEmployeeId;
+  const listMembers =
+    deps.listMembers ?? ((businessId: string) => defaultListMembers(businessId, deps.db));
+  const searchContacts =
+    deps.searchContacts ??
+    ((businessId: string, query: string) => defaultSearchContacts(businessId, query, deps.db));
+  const getContact =
+    deps.getContact ??
+    ((businessId: string, key: string) => defaultGetContact(businessId, key, deps.db));
+  const claim =
+    deps.claim ??
+    ((claimArgs: Parameters<typeof claimLeadForCaller>[0]) =>
+      claimLeadForCaller({ ...claimArgs, db: claimArgs.db ?? deps.db }));
+  const resolveSelfId =
+    deps.resolveSelfId ??
+    ((businessId: string, email: string | null) =>
+      resolveCallerEmployeeId(businessId, email, deps.db));
   /* c8 ignore stop */
 
   const businessId = args.businessId;
@@ -299,7 +329,7 @@ export async function runClaimLead(
             roleForEmail: deps.roleForEmail,
             ownerNumbers: deps.ownerNumbers ?? (async () => [] as string[])
           }
-        : productionRoleIo();
+        : productionRoleIo(deps.db);
       role = await resolveCallerRoleFromRoster(businessId, args.actor, members, io);
     }
   }
