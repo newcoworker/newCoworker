@@ -99,10 +99,19 @@ export async function requireAdmin(): Promise<AuthUser> {
  */
 export async function requireBusinessRole(
   businessId: string,
-  action: import("@/lib/authz/policy").BusinessAction
+  action: import("@/lib/authz/policy").BusinessAction,
+  options?: { adminRequiresMfa?: boolean }
 ): Promise<AuthUser> {
   const user = await requireAuth();
-  if (user.isAdmin) return user;
+  if (user.isAdmin) {
+    // Dashboard routes keep the email bypass. The drip-queue routes opt in
+    // so a password-only admin session cannot act on another tenant: the
+    // same hasAdminMfa bar as /admin.
+    if (!options?.adminRequiresMfa) return user;
+    const { hasAdminMfa } = await import("@/lib/auth/admin-aal");
+    const { readBrowserSessionAal } = await import("@/lib/mcp/browser-session");
+    if (hasAdminMfa(user.email, await readBrowserSessionAal())) return user;
+  }
 
   const refuse = async (reason: string): Promise<never> => {
     const { logger } = await import("@/lib/logger");

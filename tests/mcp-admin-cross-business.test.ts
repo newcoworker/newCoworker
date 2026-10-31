@@ -10,8 +10,11 @@
  * until this file names it.
  *
  * The caller's own tier, role, and standing are visible to the gate (on the
- * accessible-business row, on the auth user metadata, and on a forged
- * isAdmin field). None of them authorize another tenant.
+ * accessible-business row, on the auth user metadata, on a forged isAdmin
+ * field, and on an aal2 token). None of them authorize another tenant.
+ * Every tool whose schema declares business_id is called with the other
+ * business's id. A new tool is covered by being registered, not by a new
+ * line in this file.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
@@ -24,7 +27,62 @@ const ids = vi.hoisted(() => ({
 }));
 
 const session = vi.hoisted(() => ({
-  user: null as Record<string, unknown> | null
+  user: null as Record<string, unknown> | null,
+  // Browser-session assurance for the web admin MFA check. Null is not MFA.
+  aal: null as string | null
+}));
+
+const services = vi.hoisted(() => ({
+  listAiFlows: vi.fn(),
+  repaceFlowDrip: vi.fn(),
+  cancelQueuedFlowRuns: vi.fn(),
+  createAiFlow: vi.fn(),
+  getAiFlow: vi.fn(),
+  updateAiFlow: vi.fn(),
+  listFlowVersions: vi.fn(),
+  restoreFlowVersion: vi.fn(),
+  processWebhookFlowEvent: vi.fn(),
+  runAiFlowTool: vi.fn(),
+  listCustomerMemories: vi.fn(),
+  getCustomerMemory: vi.fn(),
+  createCustomerMemory: vi.fn(),
+  listMessagesForCustomer: vi.fn(),
+  listTranscriptsForBusiness: vi.fn(),
+  listSystemLogsAll: vi.fn(),
+  sendTelnyxSms: vi.fn(),
+  getTelnyxMessagingForBusiness: vi.fn(),
+  deliverWhatsApp: vi.fn(),
+  findCalendarSlots: vi.fn(),
+  bookCalendarAppointment: vi.fn(),
+  listBusinessAgents: vi.fn(),
+  insertBusinessAgent: vi.fn(),
+  patchBusinessAgent: vi.fn(),
+  deleteBusinessAgent: vi.fn(),
+  getBusinessAgent: vi.fn(),
+  countBusinessAgents: vi.fn(),
+  manageEmployee: vi.fn(),
+  applyNotificationPreferenceToggles: vi.fn(),
+  getNotificationPreferences: vi.fn(),
+  updateNotificationPreferences: vi.fn(),
+  readBusinessKnowledge: vi.fn(),
+  updateBusinessKnowledgeCore: vi.fn(),
+  applyBusinessProfileUpdate: vi.fn(),
+  upsertAgentToolSetting: vi.fn(),
+  customTableListTool: vi.fn(),
+  customTableFindRowsTool: vi.fn(),
+  customTableAddRowTool: vi.fn(),
+  customTableUpdateRowTool: vi.fn(),
+  customTableDeleteRowTool: vi.fn(),
+  customTableCreateTool: vi.fn(),
+  customTableDeleteTool: vi.fn(),
+  customTableRestoreTool: vi.fn(),
+  upsertProspectDraft: vi.fn(),
+  editProspectDraft: vi.fn(),
+  skipProspect: vi.fn(),
+  getProspect: vi.fn(),
+  outboundAiCallsAllowedForBusiness: vi.fn(),
+  applyOwnerCorrectionEffects: vi.fn(),
+  restoreContentRows: vi.fn()
 }));
 
 const dbState = vi.hoisted(() => ({
@@ -38,7 +96,13 @@ vi.mock("@/lib/supabase/server", () => ({
       getUser: async () => ({
         data: { user: session.user },
         error: session.user ? null : { message: "signed out" }
-      })
+      }),
+      mfa: {
+        getAuthenticatorAssuranceLevel: async () => ({
+          data: session.aal ? { currentLevel: session.aal } : null,
+          error: null
+        })
+      }
     }
   })),
   createSupabaseServiceClient: vi.fn(async () => ({
@@ -93,13 +157,153 @@ vi.mock("@/lib/admin/audit", () => ({
 }));
 
 vi.mock("@/lib/ai-flows/db", () => ({
-  listAiFlows: vi.fn(),
-  repaceFlowDrip: vi.fn(),
-  cancelQueuedFlowRuns: vi.fn()
+  listAiFlows: services.listAiFlows,
+  repaceFlowDrip: services.repaceFlowDrip,
+  cancelQueuedFlowRuns: services.cancelQueuedFlowRuns,
+  createAiFlow: services.createAiFlow,
+  getAiFlow: services.getAiFlow,
+  updateAiFlow: services.updateAiFlow
+}));
+
+vi.mock("@/lib/ai-flows/versions", () => ({
+  listFlowVersions: services.listFlowVersions,
+  restoreFlowVersion: services.restoreFlowVersion
+}));
+
+vi.mock("@/lib/ai-flows/webhook-events", () => ({
+  processWebhookFlowEvent: services.processWebhookFlowEvent
+}));
+
+vi.mock("@/lib/ai-flows/manual-run-tool", () => ({
+  runAiFlowTool: services.runAiFlowTool
 }));
 
 vi.mock("@/lib/customer-memory/db", () => ({
-  listCustomerMemories: vi.fn(async () => [])
+  listCustomerMemories: services.listCustomerMemories,
+  getCustomerMemory: services.getCustomerMemory,
+  createCustomerMemory: services.createCustomerMemory
+}));
+
+vi.mock("@/lib/db/sms-history", () => ({
+  listMessagesForCustomer: services.listMessagesForCustomer
+}));
+
+vi.mock("@/lib/db/voice-transcripts", () => ({
+  listTranscriptsForBusiness: services.listTranscriptsForBusiness
+}));
+
+vi.mock("@/lib/db/system-logs", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/db/system-logs")>("@/lib/db/system-logs");
+  return { ...actual, listSystemLogsAll: services.listSystemLogsAll };
+});
+
+vi.mock("@/lib/telnyx/messaging", () => ({
+  sendTelnyxSms: services.sendTelnyxSms,
+  getTelnyxMessagingForBusiness: services.getTelnyxMessagingForBusiness
+}));
+
+vi.mock("@/lib/whatsapp/deliver", () => ({
+  deliverWhatsApp: services.deliverWhatsApp
+}));
+
+vi.mock("@/lib/calendar-tools/handlers", () => ({
+  findCalendarSlots: services.findCalendarSlots,
+  bookCalendarAppointment: services.bookCalendarAppointment
+}));
+
+vi.mock("@/lib/agents/db", () => ({
+  listBusinessAgents: services.listBusinessAgents,
+  insertBusinessAgent: services.insertBusinessAgent,
+  patchBusinessAgent: services.patchBusinessAgent,
+  deleteBusinessAgent: services.deleteBusinessAgent,
+  getBusinessAgent: services.getBusinessAgent,
+  countBusinessAgents: services.countBusinessAgents
+}));
+
+vi.mock("@/lib/employees/manage-tool", () => ({
+  manageEmployee: services.manageEmployee
+}));
+
+vi.mock("@/lib/notifications/preferences-tool", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/notifications/preferences-tool")>(
+    "@/lib/notifications/preferences-tool"
+  );
+  return {
+    ...actual,
+    applyNotificationPreferenceToggles: services.applyNotificationPreferenceToggles
+  };
+});
+
+vi.mock("@/lib/db/notification-preferences", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/db/notification-preferences")>(
+    "@/lib/db/notification-preferences"
+  );
+  return {
+    ...actual,
+    getNotificationPreferences: services.getNotificationPreferences,
+    updateNotificationPreferences: services.updateNotificationPreferences
+  };
+});
+
+vi.mock("@/lib/knowledge-tools/identity-sections", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/knowledge-tools/identity-sections")>(
+    "@/lib/knowledge-tools/identity-sections"
+  );
+  return {
+    ...actual,
+    readBusinessKnowledge: services.readBusinessKnowledge,
+    updateBusinessKnowledgeCore: services.updateBusinessKnowledgeCore
+  };
+});
+
+vi.mock("@/lib/business-profile/update-core", () => ({
+  applyBusinessProfileUpdate: services.applyBusinessProfileUpdate
+}));
+
+vi.mock("@/lib/db/agent-tool-settings", () => ({
+  upsertAgentToolSetting: services.upsertAgentToolSetting
+}));
+
+vi.mock("@/lib/custom-tables/tool-handlers", () => ({
+  customTableListTool: services.customTableListTool,
+  customTableFindRowsTool: services.customTableFindRowsTool,
+  customTableAddRowTool: services.customTableAddRowTool,
+  customTableUpdateRowTool: services.customTableUpdateRowTool,
+  customTableDeleteRowTool: services.customTableDeleteRowTool,
+  customTableCreateTool: services.customTableCreateTool,
+  customTableDeleteTool: services.customTableDeleteTool,
+  customTableRestoreTool: services.customTableRestoreTool
+}));
+
+vi.mock("@/lib/outreach/sweep", () => ({
+  upsertProspectDraft: services.upsertProspectDraft,
+  editProspectDraft: services.editProspectDraft
+}));
+
+vi.mock("@/lib/outreach/owner", () => ({
+  skipProspect: services.skipProspect
+}));
+
+vi.mock("@/lib/outreach/db", () => ({
+  getProspect: services.getProspect
+}));
+
+vi.mock("@/lib/plans/outbound-ai-calls", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/plans/outbound-ai-calls")>(
+    "@/lib/plans/outbound-ai-calls"
+  );
+  return {
+    ...actual,
+    outboundAiCallsAllowedForBusiness: services.outboundAiCallsAllowedForBusiness
+  };
+});
+
+vi.mock("@/lib/sms/owner-manual-correction", () => ({
+  applyOwnerCorrectionEffects: services.applyOwnerCorrectionEffects
+}));
+
+vi.mock("@/lib/residency/row-delete", () => ({
+  restoreContentRows: services.restoreContentRows
 }));
 
 import { POST as REPAGE } from "@/app/api/aiflows/[id]/repace/route";
@@ -111,8 +315,9 @@ import type { SubscriptionRow } from "@/lib/db/subscriptions";
 import { listAccessibleBusinesses } from "@/lib/dashboard/active-business";
 import { BUSINESS_ROLES, type BusinessRole } from "@/lib/authz/policy";
 import { PLAN_TIERS, type PlanTier } from "@/lib/plans/tier";
+import * as adminAal from "@/lib/auth/admin-aal";
 import { auditMcpAdminCrossBusiness } from "@/lib/mcp/admin-scope";
-import { authFromContext } from "@/lib/mcp/registry";
+import { allMcpTools, authFromContext } from "@/lib/mcp/registry";
 import { recordMcpConnectorSeen } from "@/lib/mcp/connector-status";
 import type { McpAuthUser } from "@/lib/mcp/auth";
 import { defineMcpTool, runMcpTool, TOOL_BEHAVIOR } from "@/lib/mcp/tooling";
@@ -139,6 +344,60 @@ type _MissingBiz = Exclude<BusinessRow["status"], (typeof BUSINESS_STATUSES)[num
 const businessStatusesCovered: _MissingBiz extends never ? true : never = true;
 
 const PAUSED = [false, true] as const;
+
+/**
+ * Every connector tool whose input takes business_id. A new tool joins this
+ * list by declaring the field; there is no second hand-maintained registry.
+ * `search` is the one exception that answers a foreign business with an empty
+ * list instead of the permission error. Its contact read still must not run.
+ */
+const BUSINESS_SCOPED_TOOLS = allMcpTools.filter((tool) => "business_id" in tool.schema);
+
+const REQUIRED_CROSS_BUSINESS_TOOLS = [
+  "send_sms",
+  "send_whatsapp",
+  "place_call",
+  "create_custom_table_row",
+  "update_custom_table_row",
+  "delete_custom_table_row",
+  "delete_custom_table",
+  "get_sms_thread",
+  "list_call_transcripts",
+  "list_system_logs",
+  "search_contacts",
+  "get_contact",
+  "create_contact",
+  "update_contact",
+  "calendar_find_slots",
+  "calendar_book_appointment",
+  "list_agents",
+  "create_agent",
+  "update_agent",
+  "delete_agent",
+  "list_employees",
+  "create_employee",
+  "update_employee",
+  "update_notification_preferences",
+  "get_notification_preferences",
+  "update_business_profile",
+  "get_business_knowledge",
+  "update_business_knowledge",
+  "list_outreach_queue",
+  "upsert_outreach_prospect",
+  "update_outreach_draft",
+  "update_coworker_tool_settings",
+  "get_business",
+  "list_flows"
+] as const;
+
+function expectServicesQuiet() {
+  for (const fn of Object.values(services)) {
+    expect(fn).not.toHaveBeenCalled();
+  }
+  expect(logAdminAction).not.toHaveBeenCalled();
+  expect(recordMcpConnectorSeen).not.toHaveBeenCalled();
+  expect(dbState.queries).toBe(0);
+}
 
 type Posture = {
   tier: PlanTier;
@@ -178,7 +437,10 @@ function memberAuth(extra: Record<string, unknown> = {}): McpAuthUser {
     userId: "user-1",
     email: MEMBER,
     client: "claude",
+    // Honeypots: a client-supplied admin flag, and an MFA-grade token, on a
+    // seat that is not the platform admin. Neither one crosses businesses.
     isAdmin: true,
+    aal: "aal2",
     ...extra
   } as McpAuthUser;
 }
@@ -231,6 +493,7 @@ beforeEach(() => {
   dbState.mode = "ok";
   dbState.queries = 0;
   session.user = null;
+  session.aal = null;
   process.env.ADMIN_EMAIL = ADMIN;
   vi.mocked(getBusinessRoleForEmail).mockImplementation(async (businessId: string) => {
     if (businessId === OWN) return ids.role as BusinessRole;
@@ -259,6 +522,12 @@ describe("the posture matrix", () => {
         BUSINESS_STATUSES.length *
         PAUSED.length
     );
+    const names = new Set(BUSINESS_SCOPED_TOOLS.map((tool) => tool.name));
+    for (const name of REQUIRED_CROSS_BUSINESS_TOOLS) {
+      expect(names.has(name), name).toBe(true);
+    }
+    expect(memberAuth().aal).toBe("aal2");
+    expect(memberAuth().email).toBe(MEMBER);
   });
 
   it.each(CASES)(
@@ -267,17 +536,24 @@ describe("the posture matrix", () => {
       ids.role = posture.role;
       signIn(posture);
       const auth = memberAuth();
+      // list_recent_events checks the event name before the role gate.
+      // Everything else ignores fields it does not read, and the role gate
+      // runs before any service.
+      const args = {
+        business_id: OTHER,
+        event: "sms.inbound",
+        query: "Ada",
+        flow_id: FLOW,
+        include_in_flight: true
+      };
 
-      await expect(
-        runTool(repace, { business_id: OTHER, flow_id: FLOW }, auth)
-      ).rejects.toThrow(REFUSAL);
-      await expect(
-        runTool(cancel, { business_id: OTHER, flow_id: FLOW, include_in_flight: true }, auth)
-      ).rejects.toThrow(REFUSAL);
-      await expect(runTool(listFlowsTool, { business_id: OTHER }, auth)).rejects.toThrow(REFUSAL);
-      await expect(runTool(searchTool, { query: "Ada", business_id: OTHER }, auth)).resolves.toEqual({
-        results: []
-      });
+      for (const tool of BUSINESS_SCOPED_TOOLS) {
+        if (tool.name === "search") {
+          await expect(runTool(tool, args, auth)).resolves.toEqual({ results: [] });
+          continue;
+        }
+        await expect(runTool(tool, args, auth), tool.name).rejects.toThrow(REFUSAL);
+      }
 
       expect((await REPAGE(post("repace", OTHER), { params: Promise.resolve({ id: FLOW }) })).status).toBe(
         403
@@ -286,11 +562,7 @@ describe("the posture matrix", () => {
         (await CANCEL(post("cancel-queued", OTHER), { params: Promise.resolve({ id: FLOW }) })).status
       ).toBe(403);
 
-      expect(repaceFlowDrip).not.toHaveBeenCalled();
-      expect(cancelQueuedFlowRuns).not.toHaveBeenCalled();
-      expect(listAiFlows).not.toHaveBeenCalled();
-      expect(listCustomerMemories).not.toHaveBeenCalled();
-      expect(logAdminAction).not.toHaveBeenCalled();
+      expectServicesQuiet();
       expect(getBusinessRoleForEmail).toHaveBeenCalledWith(OTHER, MEMBER);
     }
   );
@@ -420,7 +692,7 @@ describe("only the verified platform admin crosses businesses", () => {
     expect(listAiFlows).toHaveBeenCalledWith(OTHER);
 
     vi.mocked(listCustomerMemories).mockResolvedValue([
-      { customer_e164: "+19995550001", display_name: "Ada" } as never as never
+      { customer_e164: "+19995550001", display_name: "Ada" } as never
     ]);
     const found = (await runTool(searchTool, { query: "Ada", business_id: OTHER }, admin)) as {
       results: unknown[];
@@ -431,6 +703,8 @@ describe("only the verified platform admin crosses businesses", () => {
 
   it("an admin email without MFA cannot reach another business and can still use its own", async () => {
     ids.role = "owner";
+    const getBusiness = BUSINESS_SCOPED_TOOLS.find((tool) => tool.name === "get_business");
+    expect(getBusiness).toBeTruthy();
     for (const aal of ["aal1", undefined] as const) {
       const weak = {
         userId: "admin-1",
@@ -439,10 +713,16 @@ describe("only the verified platform admin crosses businesses", () => {
         ...(aal ? { aal } : {})
       };
       vi.mocked(repaceFlowDrip).mockClear();
+      vi.mocked(listAiFlows).mockClear();
       vi.mocked(logAdminAction).mockClear();
+      dbState.queries = 0;
       await expect(runTool(repace, { business_id: OTHER, flow_id: FLOW }, weak)).rejects.toThrow(
         REFUSAL
       );
+      await expect(runTool(listFlowsTool, { business_id: OTHER }, weak)).rejects.toThrow(REFUSAL);
+      await expect(runTool(getBusiness!, { business_id: OTHER }, weak)).rejects.toThrow(REFUSAL);
+      expect(listAiFlows).not.toHaveBeenCalled();
+      expect(dbState.queries).toBe(0);
       await expect(runTool(repace, { business_id: OWN, flow_id: FLOW }, weak)).resolves.toMatchObject({
         updated: 1
       });
@@ -473,17 +753,31 @@ describe("only the verified platform admin crosses businesses", () => {
     expect(repaceFlowDrip).not.toHaveBeenCalled();
   });
 
-  it("lets the same admin use the repace route, and a header cannot do that for anyone else", async () => {
+  it("lets the same admin use the repace route only through hasAdminMfa, and aal1 is refused", async () => {
+    const mfa = vi.spyOn(adminAal, "hasAdminMfa");
     session.user = {
       id: "admin-1",
       email: ADMIN,
       user_metadata: { tier: "starter" },
       app_metadata: {}
     };
+    session.aal = "aal2";
     const res = await REPAGE(post("repace", OTHER), { params: Promise.resolve({ id: FLOW }) });
     expect(res.status).toBe(200);
+    expect(mfa).toHaveBeenCalledWith(ADMIN, "aal2");
+    expect(mfa.mock.results.some((result) => result.value === true)).toBe(true);
     expect(repaceFlowDrip).toHaveBeenCalledWith({ businessId: OTHER, flowId: FLOW });
     expect(getBusinessRoleForEmail).not.toHaveBeenCalled();
+
+    mfa.mockClear();
+    vi.mocked(repaceFlowDrip).mockClear();
+    session.aal = "aal1";
+    const denied = await REPAGE(post("repace", OTHER), { params: Promise.resolve({ id: FLOW }) });
+    expect(denied.status).toBe(403);
+    expect(mfa).toHaveBeenCalledWith(ADMIN, "aal1");
+    expect(mfa.mock.results.every((result) => result.value === false)).toBe(true);
+    expect(repaceFlowDrip).not.toHaveBeenCalled();
+    expect(getBusinessRoleForEmail).toHaveBeenCalledWith(OTHER, ADMIN);
   });
 
   it("ignores admin fields stuffed into the verified token extra", async () => {

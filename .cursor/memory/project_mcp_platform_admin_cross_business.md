@@ -5,7 +5,7 @@ metadata:
   node_type: memory
   type: project
   originSessionId: mcp-admin-cross-business
-  modified: 2026-10-31T01:30:00.000Z
+  modified: 2026-10-31T03:10:00.000Z
 ---
 
 The MCP connector grants cross-business access only to the platform admin
@@ -43,8 +43,15 @@ audited on the HQ path, because the role check there is against HQ.
 Actions still run through the normal tool code (no service-role tool, no
 SQL). Billing pause and other per-business rules stay inside those paths.
 
+The drip-queue web routes (`/api/aiflows/[id]/repace` and `cancel-queued`)
+opt into the same bar: `requireBusinessRole(..., { adminRequiresMfa: true })`.
+Other dashboard routes still bypass on email alone. A password-only admin
+session is a member of those two routes, nothing more.
+
 **How to apply:** do not add a second admin list. Do not treat email alone
 as the admin. Do not set `isAdmin` on `toAuthUser`. A new plan tier belongs
 in `PLAN_TIERS`; the cross-business refusal matrix iterates that list plus
-`BUSINESS_ROLES`. An existing connector must be connected again after MFA
-before cross-business calls work.
+`BUSINESS_ROLES`, and every MCP tool whose input schema has `business_id`
+(from `allMcpTools`, not a hand list). `search` answers a foreign business
+with an empty list. Every other tool throws. An existing connector must be
+connected again after MFA before cross-business calls work.
