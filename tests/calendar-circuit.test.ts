@@ -2,6 +2,7 @@
  * Calendar circuit breaker: repeated failures open it, bulk runs wait
  * together, and a live run is not given that backoff.
  */
+import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/lib/logger", () => ({
@@ -31,6 +32,19 @@ beforeEach(() => {
   vi.clearAllMocks();
   delete process.env.NEXT_PUBLIC_SUPABASE_URL;
   delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+});
+
+describe("worker backoff keeps the drip marker", () => {
+  it("writes the rebuilt context through contextKeepingDripFields", () => {
+    const src = readFileSync("supabase/functions/ai-flow-worker/index.ts", "utf8");
+    const start = src.indexOf("const bulkWait = await bulkCalendarBackoff");
+    const end = src.indexOf("const read = await readBookingPrecheck");
+    const backoff = src.slice(start, end);
+    expect(backoff).toContain("contextKeepingDripFields");
+    expect(backoff).toContain("buildContext(scope, approval, routing)");
+    expect(backoff).toContain("run.context");
+    expect(src).toContain("contextKeepingDripFields");
+  });
 });
 
 describe("calendar run class", () => {
@@ -316,6 +330,16 @@ describe("noteCalendarCircuitOutcome", () => {
     expect(recordSystemLog).toHaveBeenCalledWith(
       expect.objectContaining({ event: "calendar_circuit_closed", level: "info" })
     );
+  });
+
+  it("does not write when a success leaves a closed breaker unchanged", async () => {
+    process.env.NEXT_PUBLIC_SUPABASE_URL = "http://127.0.0.1:54321";
+    process.env.SUPABASE_SERVICE_ROLE_KEY = "service-role-test";
+    const idle = db({ data: null, error: null });
+    vi.mocked(createSupabaseServiceClient).mockResolvedValueOnce(idle.client as never);
+    await noteCalendarCircuitOutcome(BIZ, true, "events:primary", new Date(NOW));
+    expect(idle.upserts).toHaveLength(0);
+    expect(recordSystemLog).not.toHaveBeenCalled();
   });
 
   it("warns when the table or the client fails", async () => {

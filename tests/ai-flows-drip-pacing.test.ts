@@ -4,6 +4,7 @@ import {
   DRIP_SLOT_AT_KEY,
   FOLLOW_UP_HOLD_UNTIL_KEY,
   contextAfterFollowUpHold,
+  contextKeepingDripFields,
   dripContextFields,
   dripFloorMs,
   dripIntervalMs,
@@ -301,6 +302,34 @@ describe("drip context helpers", () => {
     expect(contextAfterFollowUpHold(null, "2026-06-12T19:00:00.000Z")[FOLLOW_UP_HOLD_UNTIL_KEY]).toBe(
       "2026-06-12T19:00:00.000Z"
     );
+  });
+
+  it("keeps the drip marker when a later writer replaces context", () => {
+    const rebuilt = { vars: { step: 1 }, trigger: { channel: "sms" } };
+    const slot = "2026-10-28T18:00:00.000Z";
+    const hold = "2026-10-29T18:00:00.000Z";
+    const kept = contextKeepingDripFields(rebuilt, {
+      trigger: { channel: "sms", from: "+16025550100" },
+      drip_slot_at: slot,
+      follow_up_hold_until: hold
+    });
+    expect(kept).toEqual({
+      vars: { step: 1 },
+      trigger: { channel: "sms" },
+      drip_slot_at: slot,
+      follow_up_hold_until: hold
+    });
+    expect(kept).not.toBe(rebuilt);
+    expect(contextKeepingDripFields(rebuilt, null)).toBe(rebuilt);
+    expect(contextKeepingDripFields(rebuilt, undefined)).toBe(rebuilt);
+    expect(contextKeepingDripFields(rebuilt, {})).toBe(rebuilt);
+    expect(contextKeepingDripFields(rebuilt, { drip_slot_at: "" })).toBe(rebuilt);
+    expect(contextKeepingDripFields(rebuilt, { drip_slot_at: 5, follow_up_hold_until: false })).toBe(
+      rebuilt
+    );
+    const slotOnly = contextKeepingDripFields(rebuilt, { drip_slot_at: slot });
+    expect(slotOnly.drip_slot_at).toBe(slot);
+    expect(slotOnly).not.toHaveProperty(FOLLOW_UP_HOLD_UNTIL_KEY);
   });
 });
 

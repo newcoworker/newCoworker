@@ -18,6 +18,10 @@ do not write another.
 Bulk and drip runs (`contact_created`, `tag_changed`, `birthday`,
 `schedule`, or a `drip_slot_at` on the run) reschedule `earliest_claim_at`
 to `open_until` plus a stable jitter. They do not each call the provider.
+That rewrite keeps `drip_slot_at` and `follow_up_hold_until`
+(`contextKeepingDripFields`). `buildContext` only stores vars and the
+trigger, so dropping the marker made the next claim treat an SMS drip as
+live. The hold key stays so the later claim time is not a drip anchor.
 After `open_until`, `claim_calendar_circuit_probe` lets one run try. A
 success closes the breaker and writes `calendar_circuit_closed`. A failure
 during that probe opens it again.
