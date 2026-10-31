@@ -38,6 +38,7 @@ import {
   circuitViewFromRow
 } from "../_shared/ai_flows/calendar_circuit.ts";
 import { geminiTextGenerationConfig } from "../_shared/gemini_thinking.ts";
+import { stageEmailedScreenshot } from "../_shared/email_screenshot_copy.ts";
 import { serve } from "https://deno.land/std@0.208.0/http/server.ts";
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2.45.0";
 import { assertCronAuth } from "../_shared/cron_auth.ts";
@@ -9195,8 +9196,9 @@ async function deliverFlowEmail(
   const SCREENSHOT_FILENAME = "lead-screenshot.jpg";
   const attachments: { filename: string; content: string }[] = [];
   // Metadata logged onto email_log.attachments so the dashboard reading pane
-  // can show + sign each attachment. References the bytes in their source
-  // bucket in place (no copy), see StoredAttachment.bucket.
+  // can show + sign each attachment. A browse screenshot is copied into
+  // email-attachments under this business before the row is written, so the
+  // email keeps its own bytes when the 90-day screenshot sweep runs.
   const attachmentMetas: {
     filename: string;
     mime_type: string;
@@ -9218,12 +9220,25 @@ async function deliverFlowEmail(
         filename: SCREENSHOT_FILENAME,
         content: bytesToBase64(bytes)
       });
+      const staged = await stageEmailedScreenshot({
+        businessId: run.business_id,
+        sourcePath: path,
+        bytes,
+        upload: async (bucket, dest, body) => {
+          const { error: upErr } = await supabase.storage.from(bucket).upload(dest, body, {
+            contentType: "image/jpeg",
+            upsert: true
+          });
+          return { error: upErr ? { message: upErr.message } : null };
+        }
+      });
+      if ("error" in staged) throw new Error(`send_email: ${staged.error}`);
       attachmentMetas.push({
         filename: SCREENSHOT_FILENAME,
         mime_type: "image/jpeg",
         size_bytes: bytes.byteLength,
-        storage_path: path,
-        bucket: SCREENSHOT_BUCKET
+        storage_path: staged.storagePath,
+        bucket: staged.bucket
       });
     }
     // No screenshot in scope (static-fetch fallback or capture failure): send

@@ -961,6 +961,10 @@ src/lib/email/branded-html.ts :: BrandedBodyBlock
 src/lib/email/branded-html.ts :: escapeAttr
 src/lib/email/delivery.ts :: EMAIL_DELIVERY_FAILURES
 src/lib/email/delivery.ts :: emailDeliveryOutranks
+src/lib/email/emailed-screenshot-copy.ts :: applyEmailedScreenshotCopies
+src/lib/email/emailed-screenshot-copy.ts :: listAllEmailedScreenshotRows
+src/lib/email/emailed-screenshot-copy.ts :: updateBoxEmailedScreenshotAttachments
+src/lib/email/emailed-screenshot-copy.ts :: writeEmailedScreenshotAttachments
 src/lib/email/mailbox-options.ts :: listConnectedMailboxes
 src/lib/email/ops-notify.ts :: tagOpsSubjectForTier
 src/lib/email/organize.ts :: markGmailMessageRead

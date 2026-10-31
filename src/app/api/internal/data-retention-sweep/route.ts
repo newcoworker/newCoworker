@@ -25,6 +25,14 @@ import {
   pruneAiFlowScreenshots,
   type ScreenshotPruneResult
 } from "@/lib/ai-flows/screenshot-retention";
+import { loadLiveReferencedScreenshotPaths } from "@/lib/email/emailed-screenshot-copy";
+
+/**
+ * Screenshot work must stop in time for this handler to write
+ * cron_sweep_runs. 110s from the route's own start counts the tenant
+ * content prune that already ran, and sits under the 150s ceiling.
+ */
+const SCREENSHOT_DEADLINE_FROM_START_MS = 110_000;
 
 // A fleet-wide sweep does many small deletes (and box round-trips for
 // residency tenants); pin the Vercel ceiling like the other sweeps.
@@ -99,8 +107,10 @@ async function runSweep(request: Request): Promise<Response> {
   // Fixed 90-day prune of browse captures in the private aiflow-screenshots
   // bucket. Independent of tenant retention settings. One business's list or
   // remove failure stays in `errors` and the rest of the fleet still runs.
-  // The time budget and per-run caps live inside the helper so this route's
-  // existing 150s ceiling still holds.
+  // The time budget is measured from this route's start, so the tenant prune
+  // above counts, and the handler can still write cron_sweep_runs under the
+  // 150s ceiling. Paths an email_log row still names are skipped. If that
+  // scan does not finish, nothing in the bucket is deleted.
   let screenshots: ScreenshotPruneResult = {
     deleted: 0,
     kept: 0,
@@ -110,10 +120,21 @@ async function runSweep(request: Request): Promise<Response> {
     errors: []
   };
   try {
-    screenshots = await pruneAiFlowScreenshots();
+    const deadlineAt = startedAt + SCREENSHOT_DEADLINE_FROM_START_MS;
+    const retainPaths = await loadLiveReferencedScreenshotPaths(
+      () => Date.now() >= deadlineAt
+    );
+    if (!retainPaths) {
+      errors.push({
+        businessId: "aiflow-screenshots",
+        message: "email reference scan did not finish; no screenshots deleted"
+      });
+    } else {
+      screenshots = await pruneAiFlowScreenshots({ deadlineAt, retainPaths });
+    }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    errors.push({ businessId: "platform:aiflow-screenshots", message });
+    errors.push({ businessId: "aiflow-screenshots", message });
     logger.error("data-retention-sweep: aiflow-screenshots prune failed", { error: message });
   }
   for (const entry of screenshots.errors) {

@@ -388,12 +388,22 @@ describe("pruneAiFlowScreenshots", () => {
     });
     expect(byDelete.deleted).toBe(1);
     expect(byDelete.capped).toBe(true);
-    expect(byDelete.nextPrefix).toBeNull();
+    expect(byDelete.nextPrefix).toBe(A);
+    expect(cappedDeletes.files.size).toBe(2);
+    const movedOn = await pruneAiFlowScreenshots({
+      at: AT,
+      storage: cappedDeletes.storage,
+      startAfter: byDelete.nextPrefix,
+      maxDeletes: 10
+    });
+    expect(movedOn.deleted).toBe(0);
+    expect(movedOn.capped).toBe(false);
+    expect(movedOn.nextPrefix).toBeNull();
     expect(cappedDeletes.files.size).toBe(2);
     const rest = await pruneAiFlowScreenshots({
       at: AT,
       storage: cappedDeletes.storage,
-      startAfter: byDelete.nextPrefix,
+      startAfter: null,
       maxDeletes: 10
     });
     expect(rest.deleted).toBe(2);
@@ -434,7 +444,7 @@ describe("pruneAiFlowScreenshots", () => {
     expect(mid.capped).toBe(true);
     expect(mid.deleted).toBe(1);
     expect(moving.files.has("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/b1b1b1b1-b1b1-4b1b-8b1b-b1b1b1b1b1b1/step-1.jpg")).toBe(true);
-    expect(mid.nextPrefix).toBeNull();
+    expect(mid.nextPrefix).toBe(A);
   });
 
   it("keeps going when one business fails to list or remove", async () => {
@@ -450,7 +460,7 @@ describe("pruneAiFlowScreenshots", () => {
       storage: runListed.storage,
       startAfter: null
     });
-    expect(runListResult.errors).toEqual([{ prefix: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", message: "run list failed" }]);
+    expect(runListResult.errors).toEqual([{ prefix: `aiflow-screenshots:${A}`, message: "run list failed" }]);
     expect(runListed.files.has("ffffffff-ffff-4fff-8fff-ffffffffffff/12121212-1212-4121-8121-121212121212/step-1.jpg")).toBe(false);
 
     const listed = memoryBucket(
@@ -466,13 +476,13 @@ describe("pruneAiFlowScreenshots", () => {
       startAfter: null
     });
     expect(listResult.deleted).toBe(1);
-    expect(listResult.errors).toEqual([{ prefix: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", message: "list failed" }]);
+    expect(listResult.errors).toEqual([{ prefix: `aiflow-screenshots:${A}`, message: "list failed" }]);
     expect(listed.files.has("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212/step-1.jpg")).toBe(true);
     expect(listed.files.has("ffffffff-ffff-4fff-8fff-ffffffffffff/12121212-1212-4121-8121-121212121212/step-1.jpg")).toBe(false);
     expect(listResult.nextPrefix).toBeNull();
     expect(logger.error).toHaveBeenCalledWith(
       "aiflow-screenshots retention: prefix failed",
-      expect.objectContaining({ prefix: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", error: "list failed" })
+      expect.objectContaining({ prefix: `aiflow-screenshots:${A}`, error: "list failed" })
     );
 
     const removed = memoryBucket(
@@ -488,7 +498,7 @@ describe("pruneAiFlowScreenshots", () => {
       startAfter: null
     });
     expect(removeResult.deleted).toBe(1);
-    expect(removeResult.errors).toEqual([{ prefix: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", message: "remove failed" }]);
+    expect(removeResult.errors).toEqual([{ prefix: `aiflow-screenshots:${A}`, message: "remove failed" }]);
     expect(removed.files.has("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212/step-1.jpg")).toBe(true);
     expect(removed.files.has("ffffffff-ffff-4fff-8fff-ffffffffffff/12121212-1212-4121-8121-121212121212/step-1.jpg")).toBe(false);
 
@@ -504,7 +514,7 @@ describe("pruneAiFlowScreenshots", () => {
       storage: thrown.storage,
       startAfter: null
     });
-    expect(throwResult.errors).toEqual([{ prefix: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", message: "string blew up" }]);
+    expect(throwResult.errors).toEqual([{ prefix: `aiflow-screenshots:${A}`, message: "string blew up" }]);
     expect(thrown.files.has("ffffffff-ffff-4fff-8fff-ffffffffffff/12121212-1212-4121-8121-121212121212/step-1.jpg")).toBe(false);
 
     const numbered = memoryBucket([{ path: "ffffffff-ffff-4fff-8fff-ffffffffffff/12121212-1212-4121-8121-121212121212/step-1.jpg", updated_at: older }], {
@@ -517,7 +527,7 @@ describe("pruneAiFlowScreenshots", () => {
     });
     expect(numberResult.deleted).toBe(0);
     expect(numberResult.errors).toEqual([
-      { prefix: `platform:${AIFLOW_SCREENSHOT_BUCKET}`, message: "5" }
+      { prefix: AIFLOW_SCREENSHOT_BUCKET, message: "5" }
     ]);
     expect(numbered.files.has("ffffffff-ffff-4fff-8fff-ffffffffffff/12121212-1212-4121-8121-121212121212/step-1.jpg")).toBe(true);
 
@@ -547,7 +557,7 @@ describe("pruneAiFlowScreenshots", () => {
       listPage: 1
     });
     expect(stallResult.errors[0]).toEqual({
-      prefix: `platform:${AIFLOW_SCREENSHOT_BUCKET}`,
+      prefix: AIFLOW_SCREENSHOT_BUCKET,
       message: "aiflow-screenshots list did not advance"
     });
 
@@ -581,7 +591,7 @@ describe("pruneAiFlowScreenshots", () => {
       storage: removeThrow.storage,
       startAfter: null
     });
-    expect(removeThrew.errors[0]).toEqual({ prefix: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", message: "remove blew up" });
+    expect(removeThrew.errors[0]).toEqual({ prefix: `aiflow-screenshots:${A}`, message: "remove blew up" });
     expect(removeThrow.files.has("ffffffff-ffff-4fff-8fff-ffffffffffff/12121212-1212-4121-8121-121212121212/step-1.jpg")).toBe(false);
   });
 
@@ -654,6 +664,7 @@ describe("pruneAiFlowScreenshots", () => {
     expect(bucket.files.has("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212/step-1.jpg")).toBe(true);
     expect(bucket.files.has("ffffffff-ffff-4fff-8fff-ffffffffffff/12121212-1212-4121-8121-121212121212/step-1.jpg")).toBe(false);
     expect(wired.query.eq).toHaveBeenCalledWith("sweep", "data-retention-sweep");
+    expect(wired.query.eq).toHaveBeenCalledWith("ok", true);
     expect(wired.query.order).toHaveBeenCalledWith("finished_at", { ascending: false });
     expect(wired.query.limit).toHaveBeenCalledWith(1);
     expect(AIFLOW_SCREENSHOT_BUCKET).toBe("aiflow-screenshots");
@@ -668,7 +679,7 @@ describe("pruneAiFlowScreenshots", () => {
     vi.mocked(createSupabaseServiceClient).mockResolvedValue(failingList.db as never);
     const listed = await pruneAiFlowScreenshots({ at: AT });
     expect(listed.errors).toEqual([
-      { prefix: `platform:${AIFLOW_SCREENSHOT_BUCKET}`, message: "bucket down" }
+      { prefix: AIFLOW_SCREENSHOT_BUCKET, message: "bucket down" }
     ]);
   });
 
@@ -681,7 +692,8 @@ describe("pruneAiFlowScreenshots", () => {
       {},
       { screenshotsNextPrefix: "" },
       { screenshotsNextPrefix: 4 },
-      { screenshotsNextPrefix: null }
+      { screenshotsNextPrefix: null },
+      { targets: 2 }
     ];
     for (const summary of cases) {
       const bucket = memoryBucket([{ path: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb/12121212-1212-4121-8121-121212121212/step-1.jpg", updated_at: older }]);
@@ -901,8 +913,70 @@ describe("pruneAiFlowScreenshots", () => {
       storage: nestedError.storage,
       startAfter: null
     });
-    expect(errorResult.errors).toEqual([{ prefix: A, message: "nested list failed" }]);
+    expect(errorResult.errors).toEqual([{ prefix: `aiflow-screenshots:${A}`, message: "nested list failed" }]);
     expect(nestedError.files.has(`${A}/${RUN}/step-1/attempt-1/old.jpg`)).toBe(true);
     expect(nestedError.files.has(`${F}/${RUN}/step-1.jpg`)).toBe(false);
+  });
+
+  it("moves on the next night when the budget runs out listing fresh captures", async () => {
+    let now = 0;
+    const freshA = `${A}/${RUN_A}/step-1.jpg`;
+    const freshB = `${A}/${RUN_B}/step-1.jpg`;
+    const oldLater = `${F}/${RUN}/step-1.jpg`;
+    const bucket = memoryBucket(
+      [
+        { path: freshA, updated_at: newer },
+        { path: freshB, updated_at: newer },
+        { path: oldLater, updated_at: older }
+      ],
+      {
+        onList(prefix, offset) {
+          if (prefix === A && offset === 0) now = 10_000;
+        }
+      }
+    );
+    const night1 = await pruneAiFlowScreenshots({
+      at: AT,
+      storage: bucket.storage,
+      startAfter: null,
+      budgetMs: 50,
+      clock: () => now,
+      listPage: 1,
+      retainPaths: new Set()
+    });
+    expect(night1.deleted).toBe(0);
+    expect(night1.capped).toBe(true);
+    expect(night1.nextPrefix).toBe(A);
+    expect(bucket.files.has(oldLater)).toBe(true);
+
+    const night2 = await pruneAiFlowScreenshots({
+      at: AT,
+      storage: bucket.storage,
+      startAfter: night1.nextPrefix,
+      listPage: 1
+    });
+    expect(night2.deleted).toBe(1);
+    expect(night2.capped).toBe(false);
+    expect(night2.nextPrefix).toBeNull();
+    expect(bucket.files.has(oldLater)).toBe(false);
+    expect(bucket.files.has(freshA)).toBe(true);
+  });
+
+  it("does not delete a screenshot an email row still references", async () => {
+    const linked = `${A}/${RUN}/step-1.jpg`;
+    const free = `${A}/${RUN}/step-2.jpg`;
+    const bucket = memoryBucket([
+      { path: linked, updated_at: older },
+      { path: free, updated_at: older }
+    ]);
+    const result = await pruneAiFlowScreenshots({
+      at: AT,
+      storage: bucket.storage,
+      startAfter: null,
+      retainPaths: new Set([linked])
+    });
+    expect(result.deleted).toBe(1);
+    expect(bucket.files.has(linked)).toBe(true);
+    expect(bucket.files.has(free)).toBe(false);
   });
 });

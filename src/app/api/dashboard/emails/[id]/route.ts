@@ -21,18 +21,16 @@ import { getAuthUser, requireBusinessRole } from "@/lib/auth";
 import { errorResponse, handleRouteError, successResponse } from "@/lib/api-response";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { getEmailBody, softDeleteEmailLogEntry } from "@/lib/db/email-log";
-import {
-  AIFLOW_SCREENSHOT_BUCKET,
-  listStoredFileNames
-} from "@/lib/ai-flows/screenshot-retention";
 import { organizeMessage } from "@/lib/email/organize";
 import { rateLimit } from "@/lib/rate-limit";
 
 export const dynamic = "force-dynamic";
 
-// Default bucket for inbound attachments. Each stored attachment may name its
-// own bucket (outbound flow screenshots live in `aiflow-screenshots`); rows
-// without one predate that and fall back here.
+// Default bucket for inbound attachments, and for outbound flow screenshots
+// copied there at send time. Each stored attachment may name its own bucket.
+// Rows written before that copy still name `aiflow-screenshots` until the
+// backfill rewrites them, and those sign from the bucket on the row. Rows
+// without a bucket predate that and fall back here.
 const DEFAULT_ATTACHMENTS_BUCKET = "email-attachments";
 // Signed-URL lifetime: long enough for the owner to click download, short
 // enough that a leaked URL expires quickly.
@@ -74,31 +72,8 @@ export async function GET(request: Request, ctx: { params: Promise<{ id: string 
 
     const attachments = await Promise.all(
       body.attachments.map(async (a) => {
-        const bucket = a.bucket ?? DEFAULT_ATTACHMENTS_BUCKET;
-        // A retained email can outlive its browse capture. Signing does not
-        // check that the object is still there, so a missing screenshot would
-        // be a link that 404s. The pane already shows "Unavailable" for a null
-        // url. Other buckets are unchanged.
-        if (bucket === AIFLOW_SCREENSHOT_BUCKET) {
-          const slash = a.storage_path.lastIndexOf("/");
-          if (slash > 0) {
-            const names = await listStoredFileNames(async (prefix, options) => {
-              const { data, error } = await db.storage.from(bucket).list(prefix, options);
-              if (error) return { data: null, error };
-              return { data, error: null };
-            }, a.storage_path.slice(0, slash));
-            if (names && !names.has(a.storage_path.slice(slash + 1))) {
-              return {
-                filename: a.filename,
-                mime_type: a.mime_type,
-                size_bytes: a.size_bytes,
-                url: null
-              };
-            }
-          }
-        }
         const { data } = await db.storage
-          .from(bucket)
+          .from(a.bucket ?? DEFAULT_ATTACHMENTS_BUCKET)
           .createSignedUrl(a.storage_path, SIGNED_URL_TTL_S, { download: a.filename });
         return {
           filename: a.filename,

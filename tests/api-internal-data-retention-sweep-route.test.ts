@@ -15,6 +15,9 @@ vi.mock("@/lib/memory/kg-events", () => ({
 vi.mock("@/lib/marketing/ai-traffic", () => ({
   pruneAiTrafficEvents: vi.fn(async () => 0)
 }));
+vi.mock("@/lib/email/emailed-screenshot-copy", () => ({
+  loadLiveReferencedScreenshotPaths: vi.fn(async () => new Set())
+}));
 vi.mock("@/lib/ai-flows/screenshot-retention", () => ({
   AIFLOW_SCREENSHOT_RETENTION_DAYS: 90,
   pruneAiFlowScreenshots: vi.fn(async () => ({
@@ -37,6 +40,7 @@ import { pruneExpiredContent } from "@/lib/privacy/retention";
 import { pruneKgRetrievalEvents } from "@/lib/memory/kg-events";
 import { pruneAiTrafficEvents } from "@/lib/marketing/ai-traffic";
 import { pruneAiFlowScreenshots } from "@/lib/ai-flows/screenshot-retention";
+import { loadLiveReferencedScreenshotPaths } from "@/lib/email/emailed-screenshot-copy";
 
 function makeRequest(): Request {
   return new Request("http://localhost/api/internal/data-retention-sweep", {
@@ -175,6 +179,49 @@ describe("api/internal/data-retention-sweep route", () => {
     expect(json.data.screenshotsCapped).toBe(true);
     expect(json.data.screenshotsRetentionDays).toBe(90);
     expect(pruneAiFlowScreenshots).toHaveBeenCalledTimes(1);
+    expect(loadLiveReferencedScreenshotPaths).toHaveBeenCalledTimes(1);
+    expect(typeof vi.mocked(loadLiveReferencedScreenshotPaths).mock.calls[0][0]).toBe("function");
+    const opts = vi.mocked(pruneAiFlowScreenshots).mock.calls[0][0];
+    expect(opts?.retainPaths).toEqual(new Set());
+    expect(typeof opts?.deadlineAt).toBe("number");
+    const startedAt = (opts?.deadlineAt ?? 0) - 110_000;
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(0);
+    expect(Date.now() - startedAt).toBeLessThan(5_000);
+  });
+
+  it("does not delete screenshots when the email reference scan does not finish", async () => {
+    vi.mocked(listBusinessesWithRetention).mockResolvedValue([]);
+    vi.mocked(loadLiveReferencedScreenshotPaths).mockResolvedValueOnce(null);
+    const res = await POST(makeRequest());
+    const json = await res.json();
+    expect(res.status).toBe(200);
+    expect(json.data.screenshotsDeleted).toBe(0);
+    expect(pruneAiFlowScreenshots).not.toHaveBeenCalled();
+    expect(json.data.errors).toEqual([
+      {
+        businessId: "aiflow-screenshots",
+        message: "email reference scan did not finish; no screenshots deleted"
+      }
+    ]);
+  });
+
+  it("passes the live email reference set into the screenshot prune", async () => {
+    vi.mocked(listBusinessesWithRetention).mockResolvedValue([]);
+    const linked = new Set(["aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/run/step-1.jpg"]);
+    vi.mocked(loadLiveReferencedScreenshotPaths).mockResolvedValueOnce(linked);
+    await POST(makeRequest());
+    expect(vi.mocked(pruneAiFlowScreenshots).mock.calls[0][0]?.retainPaths).toBe(linked);
+  });
+
+  it("records an email reference scan throw without deleting screenshots", async () => {
+    vi.mocked(listBusinessesWithRetention).mockResolvedValue([]);
+    vi.mocked(loadLiveReferencedScreenshotPaths).mockRejectedValueOnce(new Error("scan down"));
+    const json = await (await POST(makeRequest())).json();
+    expect(json.data.screenshotsDeleted).toBe(0);
+    expect(pruneAiFlowScreenshots).not.toHaveBeenCalled();
+    expect(json.data.errors).toEqual([
+      { businessId: "aiflow-screenshots", message: "scan down" }
+    ]);
   });
 
   it("records a screenshot prefix failure and still returns 200", async () => {
@@ -200,7 +247,7 @@ describe("api/internal/data-retention-sweep route", () => {
     expect(res.status).toBe(200);
     expect(json.data.screenshotsDeleted).toBe(0);
     expect(json.data.errors).toEqual([
-      { businessId: "platform:aiflow-screenshots", message: "storage down" }
+      { businessId: "aiflow-screenshots", message: "storage down" }
     ]);
 
     vi.mocked(pruneAiFlowScreenshots).mockRejectedValueOnce("string failure");

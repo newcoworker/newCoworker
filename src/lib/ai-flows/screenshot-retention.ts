@@ -25,6 +25,7 @@
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { logger } from "@/lib/logger";
+import { screenshotRetainedForEmail } from "../../../supabase/functions/_shared/email_screenshot_copy.ts";
 
 type ServiceClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -135,9 +136,17 @@ type PruneOptions = {
   startAfter?: string | null;
   maxBusinesses?: number;
   maxDeletes?: number;
+  /**
+   * Absolute time the walk must stop. The route passes this from its own
+   * start so the tenant prune that already ran is counted, and the handler
+   * can still write cron_sweep_runs under the 150s ceiling.
+   */
+  deadlineAt?: number;
   budgetMs?: number;
   listPage?: number;
   removeBatch?: number;
+  /** Object keys email_log still names. Omitted means none. */
+  retainPaths?: ReadonlySet<string>;
 };
 
 type Resolved = {
@@ -147,9 +156,10 @@ type Resolved = {
   startAfter: string | null;
   maxBusinesses: number;
   maxDeletes: number;
-  budgetMs: number;
+  deadlineAt: number;
   listPage: number;
   removeBatch: number;
+  retainPaths: ReadonlySet<string>;
 };
 
 type WalkResult = { ok: true; stopped: boolean } | { ok: false; message: string };
@@ -167,22 +177,39 @@ function errorMessage(error: unknown): string {
   return String(error);
 }
 
-function limitsFrom(opts?: PruneOptions): Omit<Resolved, "storage" | "startAfter"> {
+function limitsFrom(
+  opts: PruneOptions | undefined,
+  nowMs: number
+): Omit<Resolved, "storage" | "startAfter"> {
   return {
     at: opts?.at ?? new Date(),
     clock: opts?.clock ?? Date.now,
     maxBusinesses: opts?.maxBusinesses ?? MAX_BUSINESSES_PER_RUN,
     maxDeletes: opts?.maxDeletes ?? MAX_DELETES_PER_RUN,
-    budgetMs: opts?.budgetMs ?? BUDGET_MS,
+    deadlineAt: opts?.deadlineAt ?? nowMs + (opts?.budgetMs ?? BUDGET_MS),
     listPage: opts?.listPage ?? LIST_PAGE,
-    removeBatch: opts?.removeBatch ?? REMOVE_BATCH
+    removeBatch: opts?.removeBatch ?? REMOVE_BATCH,
+    retainPaths: opts?.retainPaths ?? new Set<string>()
   };
 }
 
-function resumePrefixFromSummary(summary: unknown): string | null {
-  if (typeof summary !== "object" || summary === null || Array.isArray(summary)) return null;
-  const value = (summary as Record<string, unknown>)[RESUME_KEY];
-  return typeof value === "string" && value.length > 0 ? value : null;
+/**
+ * The latest successful sweep that actually recorded a screenshot cursor.
+ * A failed run stores `{}` and must not wipe a cursor written the night
+ * before. A success from before this field existed has no key, which means
+ * "start at the beginning", not "a finished pass".
+ */
+function resumePrefixFromSummary(summary: unknown): { present: boolean; prefix: string | null } {
+  if (typeof summary !== "object" || summary === null || Array.isArray(summary)) {
+    return { present: false, prefix: null };
+  }
+  const record = summary as Record<string, unknown>;
+  if (!Object.prototype.hasOwnProperty.call(record, RESUME_KEY)) {
+    return { present: false, prefix: null };
+  }
+  const value = record[RESUME_KEY];
+  if (typeof value === "string" && value.length > 0) return { present: true, prefix: value };
+  return { present: true, prefix: null };
 }
 
 async function loadResumePrefix(db: ServiceClient): Promise<string | null> {
@@ -191,6 +218,7 @@ async function loadResumePrefix(db: ServiceClient): Promise<string | null> {
       .from("cron_sweep_runs")
       .select("summary")
       .eq("sweep", SWEEP_NAME)
+      .eq("ok", true)
       .order("finished_at", { ascending: false })
       .limit(1)
       .maybeSingle();
@@ -200,7 +228,9 @@ async function loadResumePrefix(db: ServiceClient): Promise<string | null> {
       });
       return null;
     }
-    return resumePrefixFromSummary(data?.summary);
+    const parsed = resumePrefixFromSummary(data?.summary);
+    if (!parsed.present) return null;
+    return parsed.prefix;
   } catch (err) {
     logger.warn("aiflow-screenshots retention: resume read failed; starting over", {
       error: errorMessage(err)
@@ -225,7 +255,8 @@ function adaptStorage(db: ServiceClient): ScreenshotStorage {
 }
 
 async function resolvePruneDeps(opts?: PruneOptions): Promise<Resolved> {
-  const limits = limitsFrom(opts);
+  const nowMs = (opts?.clock ?? Date.now)();
+  const limits = limitsFrom(opts, nowMs);
   if (opts?.storage && opts.startAfter !== undefined) {
     return { ...limits, storage: opts.storage, startAfter: opts.startAfter };
   }
@@ -247,13 +278,19 @@ export async function listStoredFileNames(
   pageSize: number = LIST_PAGE
 ): Promise<Set<string> | null> {
   const names = new Set<string>();
-  const walked = await walkPrefix(list, prefix, pageSize, async (entries) => {
-    for (const entry of entries) {
-      if (entry.id === null) continue;
-      names.add(entry.name);
-    }
-    return "continue";
-  });
+  const walked = await walkPrefix(
+    list,
+    prefix,
+    pageSize,
+    async (entries) => {
+      for (const entry of entries) {
+        if (entry.id === null) continue;
+        names.add(entry.name);
+      }
+      return "continue";
+    },
+    () => false
+  );
   if (!walked.ok) return null;
   return names;
 }
@@ -266,24 +303,27 @@ function lastCursorName(entries: ScreenshotListEntry[]): string {
 }
 
 /**
- * The next page of names strictly after `after`.
+ * Every name in one prefix, in one forward pass.
  *
- * Offset paging is not stable once this run deletes objects: a removed
- * business prefix disappears, and the next offset then skips the folders
- * that slid into its place. Each batch therefore re-lists from the start
- * and skips names already handed to the visitor. Names that were deleted
- * are simply gone, so the following batch starts at what remains.
+ * Offset only increases. Restarting each batch at offset 0 re-reads every
+ * earlier page and is quadratic in the number of prefixes. Names are
+ * collected before anything is deleted, so a removed folder cannot shift
+ * the next page.
+ *
+ * `complete` is false when the time budget stops the list with names left
+ * unread. The caller treats that as a cap and moves on.
  */
-async function readAfter(
+async function listPrefixEntries(
   list: ScreenshotLister,
   prefix: string,
-  after: string,
-  pageSize: number
-): Promise<{ ok: true; entries: ScreenshotListEntry[]; more: boolean } | { ok: false; message: string }> {
-  const collected: ScreenshotListEntry[] = [];
+  pageSize: number,
+  pastBudget: () => boolean
+): Promise<{ ok: true; entries: ScreenshotListEntry[]; complete: boolean } | { ok: false; message: string }> {
+  const entries: ScreenshotListEntry[] = [];
   let offset = 0;
   let previousLast = "";
   for (;;) {
+    if (pastBudget()) return { ok: true, entries, complete: false };
     let page: { data: ScreenshotListEntry[] | null; error: { message: string } | null };
     try {
       page = await list(prefix, { limit: pageSize, offset, sortBy: LIST_SORT });
@@ -292,20 +332,18 @@ async function readAfter(
     }
     if (page.error) return { ok: false, message: errorMessage(page.error) };
     if (!page.data) return { ok: false, message: "aiflow-screenshots list returned no page" };
-    const entries = page.data;
-    if (entries.length === 0) return { ok: true, entries: collected, more: false };
-    const cursorName = lastCursorName(entries);
+    const batch = page.data;
+    if (batch.length === 0) return { ok: true, entries, complete: true };
+    const cursorName = lastCursorName(batch);
     if (!cursorName || cursorName <= previousLast) {
       return { ok: false, message: "aiflow-screenshots list did not advance" };
     }
     previousLast = cursorName;
-    for (const entry of entries) {
-      if (!entry.name || entry.name <= after) continue;
-      collected.push(entry);
-      if (collected.length === pageSize) return { ok: true, entries: collected, more: true };
+    for (const entry of batch) {
+      if (entry.name) entries.push(entry);
     }
-    if (entries.length < pageSize) return { ok: true, entries: collected, more: false };
-    offset += entries.length;
+    if (batch.length < pageSize) return { ok: true, entries, complete: true };
+    offset += batch.length;
   }
 }
 
@@ -313,18 +351,15 @@ async function walkPrefix(
   list: ScreenshotLister,
   prefix: string,
   pageSize: number,
-  visit: (entries: ScreenshotListEntry[]) => Promise<"continue" | "stop">
+  visit: (entries: ScreenshotListEntry[]) => Promise<"continue" | "stop">,
+  pastBudget: () => boolean
 ): Promise<WalkResult> {
-  let after = "";
-  for (;;) {
-    const batch = await readAfter(list, prefix, after, pageSize);
-    if (!batch.ok) return batch;
-    if (batch.entries.length === 0) return { ok: true, stopped: false };
-    after = batch.entries[batch.entries.length - 1].name;
-    const signal = await visit(batch.entries);
-    if (signal === "stop") return { ok: true, stopped: true };
-    if (!batch.more) return { ok: true, stopped: false };
-  }
+  const listed = await listPrefixEntries(list, prefix, pageSize, pastBudget);
+  if (!listed.ok) return listed;
+  if (listed.entries.length === 0) return { ok: true, stopped: !listed.complete };
+  const signal = await visit(listed.entries);
+  if (signal === "stop" || !listed.complete) return { ok: true, stopped: true };
+  return { ok: true, stopped: false };
 }
 
 function isExpired(updatedAt: string | null, cutoffMs: number): boolean {
@@ -341,9 +376,7 @@ export async function pruneAiFlowScreenshots(opts?: PruneOptions): Promise<Scree
 
 async function runPrune(deps: Resolved): Promise<ScreenshotPruneResult> {
   const cutoffMs = deps.at.getTime() - AIFLOW_SCREENSHOT_RETENTION_DAYS * DAY_MS;
-  const started = deps.clock();
-  const deadline = started + deps.budgetMs;
-  const pastBudget = () => deps.clock() >= deadline;
+  const pastBudget = () => deps.clock() >= deps.deadlineAt;
 
   let deleted = 0;
   let kept = 0;
@@ -373,7 +406,10 @@ async function runPrune(deps: Resolved): Promise<ScreenshotPruneResult> {
     return result;
   };
 
-  const recordFailure = (prefix: string, message: string) => {
+  const recordFailure = (businessId: string | null, message: string) => {
+    const prefix = businessId
+      ? `${AIFLOW_SCREENSHOT_BUCKET}:${businessId}`
+      : AIFLOW_SCREENSHOT_BUCKET;
     errors.push({ prefix, message });
     logger.error("aiflow-screenshots retention: prefix failed", { prefix, error: message });
   };
@@ -407,12 +443,9 @@ async function runPrune(deps: Resolved): Promise<ScreenshotPruneResult> {
           return "stop";
         }
         if (entry.id === null) {
-          // A folder is not an object delete. Enter it unless this is as
-          // deep as the walk is allowed to go.
-          if (depth >= MAX_FOLDER_DEPTH) {
-            kept += 1;
-            continue;
-          }
+          // A folder is not an object delete, and one past the depth limit
+          // is not counted as kept either. It is simply not entered.
+          if (depth >= MAX_FOLDER_DEPTH) continue;
           const nested = await prunePrefix(`${prefix}/${entry.name}`, depth + 1);
           if (nested.status === "error") {
             failure = nested.message;
@@ -424,11 +457,16 @@ async function runPrune(deps: Resolved): Promise<ScreenshotPruneResult> {
           }
           continue;
         }
+        const objectPath = `${prefix}/${entry.name}`;
+        if (screenshotRetainedForEmail(objectPath, deps.retainPaths)) {
+          kept += 1;
+          continue;
+        }
         if (!isExpired(entry.updated_at, cutoffMs)) {
           kept += 1;
           continue;
         }
-        expired.push(`${prefix}/${entry.name}`);
+        expired.push(objectPath);
       }
       const removed = await removeExpired(expired);
       if (removed.status === "error") {
@@ -440,10 +478,10 @@ async function runPrune(deps: Resolved): Promise<ScreenshotPruneResult> {
         return "stop";
       }
       return "continue";
-    });
+    }, pastBudget);
     if (!walked.ok) return { status: "error", message: walked.message };
     if (failure) return { status: "error", message: failure };
-    if (capped) return { status: "capped" };
+    if (capped || walked.stopped) return { status: "capped" };
     return { status: "ok" };
   };
 
@@ -475,11 +513,12 @@ async function runPrune(deps: Resolved): Promise<ScreenshotPruneResult> {
           }
         }
         return "continue";
-      }
+      },
+      pastBudget
     );
     if (!walked.ok) return { status: "error", message: walked.message };
     if (failure) return { status: "error", message: failure };
-    if (capped) return { status: "capped" };
+    if (capped || walked.stopped) return { status: "capped" };
     return { status: "ok" };
   };
 
@@ -500,15 +539,22 @@ async function runPrune(deps: Resolved): Promise<ScreenshotPruneResult> {
         visited += 1;
         continue;
       }
-      if (outcome.status === "capped") return "stop";
+      if (outcome.status === "capped") {
+        // This business did not finish. The next night starts after it so
+        // the businesses behind it still run. Null is reserved for a pass
+        // that walked the bucket to the end.
+        lastCompleted = entry.name;
+        visited += 1;
+        return "stop";
+      }
       lastCompleted = entry.name;
       visited += 1;
     }
     return "continue";
-  });
+  }, pastBudget);
 
   if (!walked.ok) {
-    recordFailure(`platform:${AIFLOW_SCREENSHOT_BUCKET}`, walked.message);
+    recordFailure(null, walked.message);
     return finish(resumePoint(), false);
   }
   if (walked.stopped) return finish(resumePoint(), true);
