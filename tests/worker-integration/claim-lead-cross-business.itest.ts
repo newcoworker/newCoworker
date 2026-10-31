@@ -365,6 +365,10 @@ describe("claimLeadForCaller stays inside the business", () => {
           { db }
         );
         expect(tool.ok).toBe(false);
+        expect(tool.message).toBe(
+          "Your login isn't linked to a team member, so I can't claim this lead for you."
+        );
+        expect(tool.message).not.toContain(`Open Lead ${tier}`);
         const direct = await claimLeadForCaller({
           businessId: businessA,
           contactKey: openLead,
@@ -435,19 +439,61 @@ describe("claimLeadForCaller stays inside the business", () => {
       const bStaffId = await seedMember(businessB, "Foreign Staff", e164(base + 4), bStaffEmail);
       await seedLogin(businessB, bStaffEmail, "staff", bStaffId, bOwnerEmail);
       expect(bOwnerId).not.toBe(memberId);
+      const bContactPhone = e164(base + 12);
+      await seedContact(db, businessB, bContactPhone, { display_name: `B Lead ${tier}` });
+      const bFlowId = await createFlow(db, businessB, {
+        version: 1,
+        trigger: { channel: "sms", conditions: [] },
+        steps: [{ id: "noop", type: "send_sms", bodyTemplate: "noop" }]
+      });
+      const { data: bRunRow, error: bRunErr } = await db
+        .from("ai_flow_runs")
+        .insert({
+          flow_id: bFlowId,
+          business_id: businessB,
+          status: "done",
+          context: { routing: { owner_fallback_at_ms: FALLBACK_AT }, vars: {} }
+        })
+        .select("id")
+        .single();
+      if (bRunErr) throw new Error(`seed foreign run: ${bRunErr.message}`);
+      const bRunId = (bRunRow as { id: string }).id;
 
       for (const email of [bOwnerEmail, bManagerEmail, bStaffEmail]) {
         await createConfirmedUser(email);
       }
-      const clients = [
-        anonClient(),
-        await signedInClient(bOwnerEmail),
-        await signedInClient(bManagerEmail),
-        await signedInClient(bStaffEmail)
+      const signedIn = [
+        { email: bOwnerEmail, client: await signedInClient(bOwnerEmail), isOwner: true },
+        { email: bManagerEmail, client: await signedInClient(bManagerEmail), isOwner: false },
+        { email: bStaffEmail, client: await signedInClient(bStaffEmail), isOwner: false }
       ];
-      for (const client of clients) {
-        await assertCannotTouchA(client, { contactId, memberId, runId });
+      for (const who of signedIn) {
+        const user = await who.client.auth.getUser();
+        expect(user.error).toBeNull();
+        expect(user.data.user?.email).toBe(who.email);
+        await assertCannotTouchA(who.client, { contactId, memberId, runId });
+        // contacts has no signed-in read. "Service role manages contacts"
+        // (supabase/migrations/20260704000000_contacts_unify.sql:241) is
+        // auth.role() = service_role, so B's own contact is not a client read.
+        if (who.isOwner) {
+          // Owner email matches businesses.owner_email, so these two policies
+          // return B's own row: "Owner reads own ai_flow_team_members"
+          // (20260610000000_ai_flow_team_members.sql:39) and
+          // "Owner reads own ai_flow_runs" (20260608000000_ai_flows.sql:236).
+          const ownRoster = await who.client
+            .from("ai_flow_team_members")
+            .select("id")
+            .eq("id", bOwnerId);
+          expect(ownRoster.error).toBeNull();
+          expect(ownRoster.data).toEqual([{ id: bOwnerId }]);
+          const ownRun = await who.client.from("ai_flow_runs").select("id").eq("id", bRunId);
+          expect(ownRun.error).toBeNull();
+          expect(ownRun.data).toEqual([{ id: bRunId }]);
+        }
+        // Manager and staff are not businesses.owner_email, so those same
+        // owner-only policies do not return a row for them.
       }
+      await assertCannotTouchA(anonClient(), { contactId, memberId, runId });
 
       expect(await ownerOf(businessA, contactPhone)).toBeNull();
       expect((await getTeamMember(businessA, memberId, db))?.name).toBe("Casey Owner");

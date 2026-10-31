@@ -348,6 +348,13 @@ export async function runClaimLead(
       return { ok: false, message: whichList("teammate", match.names) };
     }
     if (!canAssignOthers && match.item.id !== self?.id) {
+      if (!self) {
+        return {
+          ok: false,
+          message:
+            "Your login isn't linked to a team member, so I can't claim this lead for you."
+        };
+      }
       return {
         ok: false,
         message: "You can only claim a lead for yourself."

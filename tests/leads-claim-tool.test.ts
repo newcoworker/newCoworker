@@ -527,7 +527,10 @@ describe("runClaimLead", () => {
       },
       twoPhones
     );
-    expect(ambiguousPhone.message).toContain("only claim a lead for yourself");
+    expect(ambiguousPhone.message).toBe(
+      "Your login isn't linked to a team member, so I can't claim this lead for you."
+    );
+    expect(ambiguousPhone.message).not.toContain("Prerana");
 
     const noPhone = deps({
       resolveRole: undefined,
@@ -566,7 +569,9 @@ describe("runClaimLead", () => {
       },
       emailDown
     );
-    expect(down.message).toContain("only claim a lead for yourself");
+    expect(down.message).toBe(
+      "Your login isn't linked to a team member, so I can't claim this lead for you."
+    );
 
     const numbersDown = deps({
       resolveRole: undefined,
