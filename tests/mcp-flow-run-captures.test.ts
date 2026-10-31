@@ -40,6 +40,8 @@ function listing(extra: Record<string, unknown> = {}) {
     captures: [],
     image_note: null,
     html_note: null,
+    skipped_unrecognized: 0,
+    skipped_note: null,
     images: [] as Array<{ data: string; mimeType: "image/jpeg" }>,
     ...extra
   };
@@ -59,7 +61,8 @@ describe("get_flow_run_captures", () => {
     expect(getAiFlowRun).toHaveBeenCalledWith(BIZ, RUN);
     expect(listAiFlowRunCaptures).toHaveBeenCalledWith(BIZ, RUN, {
       includeHtml: false,
-      includeImage: false
+      includeImage: false,
+      includeDebugMax: false
     });
     expect(result).toEqual({
       run_id: RUN,
@@ -67,7 +70,9 @@ describe("get_flow_run_captures", () => {
       expires_in_seconds: 600,
       captures: [],
       image_note: null,
-      html_note: null
+      html_note: null,
+      skipped_unrecognized: 0,
+      skipped_note: null
     });
   });
 
@@ -78,6 +83,9 @@ describe("get_flow_run_captures", () => {
         captures: [
           {
             step: 3,
+            attempt: null,
+            action: null,
+            phase: null,
             variant: null,
             screenshot_path: `${BIZ}/${RUN}/step-3.jpg`,
             screenshot_size: 4,
@@ -88,7 +96,12 @@ describe("get_flow_run_captures", () => {
             html_updated_at: "2026-10-01T00:00:01.000Z",
             html_url: "https://signed.example/html",
             html: "<p>hi</p>",
-            html_truncated: false
+            html_truncated: false,
+            html_label: "Untrusted third-party page content.",
+            manifest_path: null,
+            manifest_size: null,
+            manifest_updated_at: null,
+            manifest_url: null
           }
         ]
       }) as never
@@ -106,7 +119,8 @@ describe("get_flow_run_captures", () => {
     expect(listAiFlowRunCaptures).toHaveBeenCalledWith(BIZ, RUN, {
       step: 3,
       includeHtml: true,
-      includeImage: true
+      includeImage: true,
+      includeDebugMax: false
     });
     expect(result.content[1]).toEqual({ type: "image", data: "QUJD", mimeType: "image/jpeg" });
     expect(result.content[0].text).not.toContain("QUJD");

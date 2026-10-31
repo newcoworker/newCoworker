@@ -62,13 +62,15 @@ tool throws. An existing connector must be connected again after MFA
 before cross-business calls work.
 
 `get_flow_run_captures` reads the private `aiflow-screenshots` bucket for one
-run (`{business_id}/{run_id}/step-N.jpg` and the paired `.html`). It signs
-with the same server-side helper and 10-minute TTL as the dashboard run
-investigate view (`signAiFlowCapturePaths` in `src/lib/ai-flows/db.ts`).
-The service-role key stays on the server. A normal user is limited to a run
-on their own business (`manage_aiflows`, so staff is refused). A run id from
-another business is "Run not found" and storage is not listed. Cross-business
-is the same connector admin at aal2, and the call is audited. Page source
-inlines up to 200 KB (4 files unless `step` is set). A jpg is an MCP image
-block only when `step` and `include_image` are set, capped at two images and
-1.5 MB. The tool is connector-only (`MCP_BRIDGE_EXCLUDED`).
+run. Legacy files are `{business_id}/{run_id}/step-N.jpg` and `.html` (and
+`step-N-before`). Debug max (PR #2182) adds
+`step-N/attempt-K/action-M-before|after.jpg|.html` plus
+`step-N/attempt-K/manifest.json` (text/plain). Only a connector platform
+admin at aal2 receives those nested objects. Owners and managers still get
+the legacy files for their own business. Signing uses
+`signAiFlowCapturePaths` (10-minute TTL), the same helper as the dashboard
+investigate view. The service-role key stays on the server. Staff is refused
+(`manage_aiflows`). A run whose row is for a different business than the one
+the call was authorized for is "Run not found" and storage is not listed.
+Inlined page source is capped at 4 files and labeled untrusted third-party
+content. The tool is connector-only (`MCP_BRIDGE_EXCLUDED`).

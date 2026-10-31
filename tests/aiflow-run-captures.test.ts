@@ -1,7 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  AIFLOW_CAPTURE_HTML_LABEL,
   AIFLOW_CAPTURE_HTML_MAX_BYTES,
   AIFLOW_CAPTURE_HTML_MAX_FILES,
+  AIFLOW_CAPTURE_HTML_MAX_TOTAL_BYTES,
   AIFLOW_CAPTURE_IMAGE_MAX_BYTES,
   AIFLOW_CAPTURE_IMAGE_MAX_COUNT,
   AIFLOW_CAPTURE_SIGNED_URL_TTL_S
@@ -19,6 +21,7 @@ const RUN = "44444444-4444-4444-8444-444444444444";
 
 type Listed = {
   name?: unknown;
+  id?: string | null;
   updated_at?: unknown;
   metadata?: unknown;
 };
@@ -30,8 +33,12 @@ function bytesOf(source: Uint8Array): ArrayBuffer {
   ) as ArrayBuffer;
 }
 
+const ROOT = `${BIZ}/${RUN}`;
+
 function makeStorage(opts: {
   files?: Listed[];
+  /** Full storage prefix to the rows in that folder. Overrides `files`. */
+  tree?: Record<string, Listed[]>;
   listError?: { message: string } | null;
   listNull?: boolean;
   ignoreLimit?: boolean;
@@ -43,13 +50,16 @@ function makeStorage(opts: {
   >;
 }) {
   const files = opts.files ?? [];
-  const list = vi.fn(async (_prefix: string, options?: { limit?: number; offset?: number }) => {
+  const list = vi.fn(async (prefix: string, options?: { limit?: number; offset?: number }) => {
     if (opts.listError) return { data: null, error: opts.listError };
     if (opts.listNull) return { data: null, error: null };
-    if (opts.ignoreLimit) return { data: files, error: null };
+    const all = opts.tree ? (opts.tree[prefix] ?? []) : files;
     const offset = options?.offset ?? 0;
+    if (opts.ignoreLimit) {
+      return { data: offset > 0 ? [] : all, error: null };
+    }
     const limit = options?.limit ?? 100;
-    return { data: files.slice(offset, offset + limit), error: null };
+    return { data: all.slice(offset, offset + limit), error: null };
   });
   const createSignedUrls = vi.fn(async (paths: string[]) => {
     if (opts.signedError) return { data: null, error: opts.signedError };
@@ -63,7 +73,8 @@ function makeStorage(opts: {
     const spec = opts.downloads?.[path];
     if (!spec || spec.error) return { data: null, error: spec?.error ?? { message: "missing" } };
     if (spec.nullData || !spec.bytes) return { data: null, error: null };
-    return { data: { arrayBuffer: async () => bytesOf(spec.bytes) }, error: null };
+    const bytes = spec.bytes;
+    return { data: { arrayBuffer: async () => bytesOf(bytes) }, error: null };
   });
   const from = vi.fn(() => ({ list, createSignedUrls, download }));
   return { list, createSignedUrls, download, from, db: { storage: { from } } };
@@ -97,6 +108,8 @@ describe("listAiFlowRunCaptures", () => {
         captures: [],
         image_note: null,
         html_note: null,
+        skipped_unrecognized: 0,
+        skipped_note: null,
         images: []
       });
       expect(storage.createSignedUrls).not.toHaveBeenCalled();
@@ -172,8 +185,16 @@ describe("listAiFlowRunCaptures", () => {
     expect(out.captures[1].html_updated_at).toBeNull();
     expect(out.captures[1].screenshot_path).toBeNull();
     expect(out.captures[1].screenshot_url).toBeNull();
+    expect(out.captures[0].attempt).toBeNull();
+    expect(out.captures[0].action).toBeNull();
+    expect(out.captures[0].phase).toBeNull();
+    expect(out.captures[0].manifest_path).toBeNull();
     expect(out.images).toEqual([]);
     expect(out.image_note).toBeNull();
+    expect(out.skipped_unrecognized).toBe(3);
+    expect(out.skipped_note).toBe(
+      "3 stored objects did not match a capture name and were left out."
+    );
   });
 
   it("leaves urls empty when signing fails, and skips a signature that did not come back", async () => {
@@ -226,6 +247,7 @@ describe("listAiFlowRunCaptures", () => {
       [1, "before"]
     ]);
     expect(out.captures[0].html).toBe("<p>one</p>");
+    expect(out.captures[0].html_label).toBe(AIFLOW_CAPTURE_HTML_LABEL);
     expect(out.captures[0].html_truncated).toBe(false);
     expect(out.captures[1].html_truncated).toBe(false);
     expect(out.html_note).toBeNull();
@@ -267,9 +289,12 @@ describe("listAiFlowRunCaptures", () => {
     expect(out.captures[0].html).toBeUndefined();
     expect(out.captures[1].html).toBeUndefined();
     expect(out.captures[2].html_truncated).toBe(true);
-    expect(out.captures[2].html).toHaveLength(AIFLOW_CAPTURE_HTML_MAX_BYTES);
+    expect(out.captures[2].html_label).toBe(AIFLOW_CAPTURE_HTML_LABEL);
+    expect(Buffer.byteLength(out.captures[2].html ?? "")).toBe(AIFLOW_CAPTURE_HTML_MAX_BYTES);
     expect(out.captures[3].html_truncated).toBe(true);
     expect(out.captures[3].html).toBe("b".repeat(AIFLOW_CAPTURE_HTML_MAX_BYTES - 1));
+    expect(Buffer.byteLength(out.captures[3].html ?? "")).toBe(AIFLOW_CAPTURE_HTML_MAX_BYTES - 1);
+    expect(out.captures[3].html).not.toContain("\u00e9");
     expect(out.captures[4].html).toBe("tail");
     expect(out.captures[5].html).toBe("more");
     expect(out.captures[6].html).toBeUndefined();
@@ -313,16 +338,17 @@ describe("listAiFlowRunCaptures", () => {
     const storage = makeStorage({
       files: [
         { name: "step-3.jpg", metadata: { size: AIFLOW_CAPTURE_IMAGE_MAX_BYTES + 1 } },
-        { name: "step-3-a.jpg", metadata: {} },
+        { name: "step-3-a.jpg", metadata: null },
         { name: "step-3-b.jpg", metadata: { size: 1 } },
         { name: "step-3-c.jpg", metadata: { size: 1 } },
         { name: "step-3-d.html", metadata: { size: 1 } },
-        { name: "step-3-e.jpg", metadata: { size: 1 } }
+        { name: "step-3-e.jpg", metadata: { size: 1 } },
+        { name: "step-3-f.jpg", metadata: { size: 1 } }
       ],
       downloads: {
-        [`${BIZ}/${RUN}/step-3-a.jpg`]: { bytes: huge },
-        [`${BIZ}/${RUN}/step-3-b.jpg`]: { bytes: small },
-        [`${BIZ}/${RUN}/step-3-c.jpg`]: { bytes: small }
+        [`${BIZ}/${RUN}/step-3-b.jpg`]: { bytes: huge },
+        [`${BIZ}/${RUN}/step-3-c.jpg`]: { bytes: small },
+        [`${BIZ}/${RUN}/step-3-e.jpg`]: { bytes: small }
       }
     });
     const out = await listAiFlowRunCaptures(
@@ -332,7 +358,8 @@ describe("listAiFlowRunCaptures", () => {
       storage.db as never
     );
     expect(storage.download).not.toHaveBeenCalledWith(`${BIZ}/${RUN}/step-3.jpg`);
-    expect(storage.download).not.toHaveBeenCalledWith(`${BIZ}/${RUN}/step-3-e.jpg`);
+    expect(storage.download).not.toHaveBeenCalledWith(`${BIZ}/${RUN}/step-3-a.jpg`);
+    expect(storage.download).not.toHaveBeenCalledWith(`${BIZ}/${RUN}/step-3-f.jpg`);
     expect(out.images).toHaveLength(AIFLOW_CAPTURE_IMAGE_MAX_COUNT);
     expect(out.image_note).toContain("too large");
     expect(out.image_note).toContain(`first ${AIFLOW_CAPTURE_IMAGE_MAX_COUNT}`);
@@ -380,13 +407,139 @@ describe("listAiFlowRunCaptures", () => {
     }));
     const capped = makeStorage({ files: many });
     const second = await listAiFlowRunCaptures(BIZ, RUN, undefined, capped.db as never);
-    expect(capped.list).toHaveBeenCalledTimes(5);
+    // Six full pages, then an empty page. The cap is applied after the sort.
+    expect(capped.list).toHaveBeenCalledTimes(7);
     expect(second.captures).toHaveLength(500);
+    expect(second.captures[0].step).toBe(0);
+    expect(second.captures[499].step).toBe(499);
     expect(capped.createSignedUrls).toHaveBeenCalledTimes(5);
 
-    const overflow = makeStorage({ files: many, ignoreLimit: true });
+    const reversed = Array.from({ length: 501 }, (_, i) => ({
+      name: `step-${500 - i}.jpg`,
+      metadata: { size: 1 }
+    }));
+    const overflow = makeStorage({ files: reversed, ignoreLimit: true });
     const third = await listAiFlowRunCaptures(BIZ, RUN, undefined, overflow.db as never);
     expect(overflow.list).toHaveBeenCalledTimes(1);
     expect(third.captures).toHaveLength(500);
+    expect(third.captures[0].step).toBe(0);
+    expect(third.captures.some((c) => c.step === 500)).toBe(false);
+    expect(third.captures[2].step).toBe(2);
+    expect(third.captures[10].step).toBe(10);
+  });
+
+  it("hides debug-max folders from tenants and returns them for an admin", async () => {
+    const tree: Record<string, Listed[]> = {
+      [ROOT]: [
+        { name: "step-1.jpg", id: "legacy", metadata: { size: 4 }, updated_at: "2026-10-01T00:00:00.000Z" },
+        { name: "step-2", id: null },
+        { name: "..", id: null },
+        { name: "../nope.jpg", id: "bad", metadata: { size: 1 } }
+      ],
+      [`${ROOT}/step-2`]: [{ name: "attempt-1", id: null }],
+      [`${ROOT}/step-2/attempt-1`]: [
+        { name: "action-0-before.jpg", id: "b", metadata: { size: 8 } },
+        { name: "action-0-before.html", id: "h", metadata: { size: 9 } },
+        { name: "action-0-after.jpg", id: "a", metadata: { size: 7 } },
+        { name: "manifest.json", id: "m", metadata: { size: 3 } },
+        { name: "extra", id: null }
+      ],
+      [`${ROOT}/step-2/attempt-1/extra`]: [
+        { name: "secret.jpg", id: "s", metadata: { size: 1 } }
+      ]
+    };
+    const hidden = makeStorage({ tree });
+    const tenant = await listAiFlowRunCaptures(BIZ, RUN, undefined, hidden.db as never);
+    expect(tenant.captures.map((c) => c.screenshot_path)).toEqual([`${ROOT}/step-1.jpg`]);
+    expect(tenant.captures.some((c) => c.attempt != null)).toBe(false);
+    expect(hidden.createSignedUrls).toHaveBeenCalledWith([`${ROOT}/step-1.jpg`], AIFLOW_CAPTURE_SIGNED_URL_TTL_S);
+    expect(hidden.list).not.toHaveBeenCalledWith(`${ROOT}/..`, expect.anything());
+    expect(hidden.list).not.toHaveBeenCalledWith(`${ROOT}/step-2/attempt-1/extra`, expect.anything());
+    expect(tenant.skipped_unrecognized).toBe(1);
+
+    const shown = makeStorage({ tree });
+    const admin = await listAiFlowRunCaptures(
+      BIZ,
+      RUN,
+      { includeDebugMax: true },
+      shown.db as never
+    );
+    expect(admin.captures.map((c) => [c.step, c.attempt, c.action, c.phase, c.manifest_path != null])).toEqual([
+      [1, null, null, null, false],
+      [2, 1, 0, "before", false],
+      [2, 1, 0, "after", false],
+      [2, 1, null, null, true]
+    ]);
+    const before = admin.captures[1];
+    expect(before.screenshot_path).toBe(`${ROOT}/step-2/attempt-1/action-0-before.jpg`);
+    expect(before.html_path).toBe(`${ROOT}/step-2/attempt-1/action-0-before.html`);
+    expect(admin.captures[2].screenshot_path).toBe(`${ROOT}/step-2/attempt-1/action-0-after.jpg`);
+    expect(admin.captures[3].manifest_path).toBe(`${ROOT}/step-2/attempt-1/manifest.json`);
+    expect(admin.captures[3].manifest_url).toBe(
+      `https://signed.example/${ROOT}/step-2/attempt-1/manifest.json`
+    );
+
+    const unsigned = makeStorage({
+      tree,
+      signed: [
+        { path: `${ROOT}/step-2/attempt-1/manifest.json`, signedUrl: null }
+      ]
+    });
+    const missingUrl = await listAiFlowRunCaptures(
+      BIZ,
+      RUN,
+      { includeDebugMax: true },
+      unsigned.db as never
+    );
+    const manifest = missingUrl.captures.find((c) => c.manifest_path);
+    expect(manifest?.manifest_url).toBeNull();
+  });
+
+  it("does not download page source that is missing a size or over 1 MB, and still caps a single step at 4 files", async () => {
+    const huge = makeStorage({
+      files: [
+        { name: "step-1.html", metadata: null },
+        { name: "step-2.html", metadata: { size: AIFLOW_CAPTURE_HTML_MAX_TOTAL_BYTES + 1 } }
+      ]
+    });
+    const skipped = await listAiFlowRunCaptures(
+      BIZ,
+      RUN,
+      { includeHtml: true },
+      huge.db as never
+    );
+    expect(huge.download).not.toHaveBeenCalled();
+    expect(skipped.captures[0].html).toBeUndefined();
+    expect(skipped.html_note).toContain("no size");
+
+    const files = Array.from({ length: 5 }, (_, i) => ({
+      name: "action-" + i + "-before.html",
+      id: `h${i}`,
+      metadata: { size: 4 }
+    }));
+    const tree: Record<string, Listed[]> = {
+      [ROOT]: [{ name: "step-3", id: null }],
+      [`${ROOT}/step-3`]: [{ name: "attempt-1", id: null }],
+      [`${ROOT}/step-3/attempt-1`]: files
+    };
+    const downloads: Record<string, { bytes: Uint8Array }> = {};
+    for (let i = 0; i < 5; i++) {
+      downloads[`${ROOT}/step-3/attempt-1/action-${i}-before.html`] = {
+        bytes: new TextEncoder().encode(`<p>${i}</p>`)
+      };
+    }
+    const storage = makeStorage({ tree, downloads });
+    const out = await listAiFlowRunCaptures(
+      BIZ,
+      RUN,
+      { step: 3, includeHtml: true, includeDebugMax: true },
+      storage.db as never
+    );
+    expect(out.captures.filter((c) => c.html).map((c) => c.action)).toEqual([0, 1, 2, 3]);
+    expect(out.captures[4].html).toBeUndefined();
+    expect(storage.download).not.toHaveBeenCalledWith(
+      `${ROOT}/step-3/attempt-1/action-4-before.html`
+    );
+    expect(out.html_note).toContain(`first ${AIFLOW_CAPTURE_HTML_MAX_FILES}`);
   });
 });

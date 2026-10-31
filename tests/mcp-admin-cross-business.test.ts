@@ -580,10 +580,12 @@ beforeEach(() => {
     business_id: OWN,
     expires_in_seconds: 600,
     captures: [],
-    image_note: null,
-    html_note: null,
-    images: []
-  });
+      image_note: null,
+      html_note: null,
+      skipped_unrecognized: 0,
+      skipped_note: null,
+      images: []
+    });
   vi.mocked(listCustomerMemories).mockResolvedValue([]);
 });
 
@@ -1109,35 +1111,20 @@ describe("get_flow_run_captures", () => {
       captures: [],
       image_note: null,
       html_note: null,
+      skipped_unrecognized: 0,
+      skipped_note: null,
       images: []
     });
   }
 
-  it.each(PLAN_TIERS)("an owner on %s can read captures for their own run", async (tier) => {
-    ids.role = "owner";
-    signIn({
-      tier,
-      role: "owner",
-      subscriptionStatus: "active",
-      isPaused: false,
-      businessStatus: "online"
-    });
-    ownRun();
-    await expect(
-      runTool(captures, { business_id: OWN, run_id: RUN }, memberAuth())
-    ).resolves.toMatchObject({ captures: [], run_id: RUN, business_id: OWN });
-    expect(getAiFlowRun).toHaveBeenCalledWith(OWN, RUN);
-    expect(listAiFlowRunCaptures).toHaveBeenCalledWith(OWN, RUN, {
-      includeHtml: false,
-      includeImage: false
-    });
-    expect(logAdminAction).not.toHaveBeenCalled();
-  });
+  const ownAccess = PLAN_TIERS.flatMap((tier) =>
+    BUSINESS_ROLES.map((role) => ({ tier, role }))
+  );
 
-  it.each(BUSINESS_ROLES)("role %s on their own business", async (role) => {
+  it.each(ownAccess)("$tier $role on their own business", async ({ tier, role }) => {
     ids.role = role;
     signIn({
-      tier: "standard",
+      tier,
       role,
       subscriptionStatus: "active",
       isPaused: false,
@@ -1152,10 +1139,16 @@ describe("get_flow_run_captures", () => {
       expect(listAiFlowRunCaptures).not.toHaveBeenCalled();
       return;
     }
-    await expect(runTool(captures, { run_id: RUN }, memberAuth())).resolves.toMatchObject({
-      captures: []
+    await expect(
+      runTool(captures, { business_id: OWN, run_id: RUN }, memberAuth())
+    ).resolves.toMatchObject({ captures: [], run_id: RUN, business_id: OWN });
+    expect(getAiFlowRun).toHaveBeenCalledWith(OWN, RUN);
+    expect(listAiFlowRunCaptures).toHaveBeenCalledWith(OWN, RUN, {
+      includeHtml: false,
+      includeImage: false,
+      includeDebugMax: false
     });
-    expect(listAiFlowRunCaptures).toHaveBeenCalled();
+    expect(logAdminAction).not.toHaveBeenCalled();
   });
 
   it("refuses another business id, a run from another business, and a fake admin flag", async () => {
@@ -1211,12 +1204,16 @@ describe("get_flow_run_captures", () => {
       captures: [],
       image_note: null,
       html_note: null,
+      skipped_unrecognized: 0,
+      skipped_note: null,
       images: []
     });
     const result = await runMcpTool(captures, { business_id: OTHER, run_id: RUN }, admin);
+    expect(getAiFlowRun).toHaveBeenCalledWith(OTHER, RUN);
     expect(listAiFlowRunCaptures).toHaveBeenCalledWith(OTHER, RUN, {
       includeHtml: false,
-      includeImage: false
+      includeImage: false,
+      includeDebugMax: true
     });
     expect(result.structuredContent).toMatchObject({ captures: [], run_id: RUN, business_id: OTHER });
     expect(result.content[0].text).toContain(`Acted on business "Other Co" (${OTHER}).`);
@@ -1227,5 +1224,15 @@ describe("get_flow_run_captures", () => {
         detail: expect.objectContaining({ tool: "get_flow_run_captures" })
       })
     );
+
+    const third = "66666666-6666-4666-8666-666666666666";
+    vi.mocked(getAiFlowRun).mockClear();
+    vi.mocked(listAiFlowRunCaptures).mockClear();
+    vi.mocked(getAiFlowRun).mockResolvedValue({ id: RUN, business_id: third } as never);
+    await expect(runTool(captures, { business_id: OTHER, run_id: RUN }, admin)).rejects.toThrow(
+      "Run not found."
+    );
+    expect(getAiFlowRun).toHaveBeenCalledWith(OTHER, RUN);
+    expect(listAiFlowRunCaptures).not.toHaveBeenCalled();
   });
 });
