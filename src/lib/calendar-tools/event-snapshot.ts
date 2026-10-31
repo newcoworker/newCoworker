@@ -87,6 +87,10 @@ type NeededWindow = { start: string; end: string };
 
 type QueryError = { message: string } | null;
 
+type UpdateFilter = PromiseLike<{ error: QueryError }> & {
+  eq: (column: string, value: string) => UpdateFilter;
+};
+
 type SnapshotDb = {
   from: (table: string) => {
     select: (columns: string) => {
@@ -96,11 +100,7 @@ type SnapshotDb = {
         };
       };
     };
-    update: (row: Record<string, unknown>) => {
-      eq: (column: string, value: string) => {
-        eq: (column: string, value: string) => PromiseLike<{ error: QueryError }>;
-      };
-    };
+    update: (row: Record<string, unknown>) => UpdateFilter;
   };
   rpc: (
     fn: string,
