@@ -29,7 +29,9 @@ vi.mock("@/lib/ai-flows/db", () => ({
   listAiFlows: vi.fn(),
   getAiFlow: vi.fn(),
   createAiFlow: vi.fn(),
-  updateAiFlow: vi.fn()
+  updateAiFlow: vi.fn(),
+  repaceFlowDrip: vi.fn(),
+  cancelQueuedFlowRuns: vi.fn()
 }));
 vi.mock("@/lib/ai-flows/webhook-events", () => ({ processWebhookFlowEvent: vi.fn() }));
 vi.mock("@/lib/ai-flows/manual-run-tool", () => ({ runAiFlowTool: vi.fn() }));
@@ -51,7 +53,8 @@ import {
   setFlowEnabledTool,
   triggerFlowTool,
   updateFlowTool,
-  validateFlowDefinition
+  validateFlowDefinition,
+  flowTools
 } from "@/lib/mcp/tools/flows";
 import {
   AiFlowValidationError,
@@ -62,7 +65,14 @@ import {
 import { validateShareDocumentSteps } from "@/lib/ai-flows/document-steps";
 import { validateRunAgentSteps } from "@/lib/ai-flows/agent-steps";
 import { validateMailboxConnectionSteps } from "@/lib/ai-flows/mailbox-steps";
-import { createAiFlow, getAiFlow, listAiFlows, updateAiFlow } from "@/lib/ai-flows/db";
+import {
+  cancelQueuedFlowRuns,
+  createAiFlow,
+  getAiFlow,
+  listAiFlows,
+  repaceFlowDrip,
+  updateAiFlow
+} from "@/lib/ai-flows/db";
 import { processWebhookFlowEvent } from "@/lib/ai-flows/webhook-events";
 import { runAiFlowTool } from "@/lib/ai-flows/manual-run-tool";
 import { listFlowVersions, restoreFlowVersion } from "@/lib/ai-flows/versions";
@@ -287,9 +297,80 @@ describe("create_flow / update_flow / set_flow_enabled", () => {
     expect(updateAiFlow).toHaveBeenCalledWith({
       businessId: "biz-1",
       id: FLOW_ID,
-      enabled: false
+      enabled: false,
+      runCanceledBy: "user-1"
     });
     expect(result).toEqual({ flow_id: FLOW_ID, enabled: false });
+  });
+
+  it("turning a flow on does not stamp a cancel actor", async () => {
+    vi.mocked(updateAiFlow).mockResolvedValue(FLOW_ROW as never);
+    await runTool(setFlowEnabledTool, { flow_id: FLOW_ID, enabled: true }, AUTH);
+    expect(updateAiFlow).toHaveBeenCalledWith({
+      businessId: "biz-1",
+      id: FLOW_ID,
+      enabled: true
+    });
+  });
+});
+
+function requireFlowTool(name: string) {
+  const tool = flowTools.find((item) => item.name === name);
+  if (!tool) throw new Error(`missing flow tool ${name}`);
+  return tool;
+}
+
+const repaceFlowDripTool = requireFlowTool("repace_flow_drip");
+const cancelQueuedFlowRunsTool = requireFlowTool("cancel_queued_flow_runs");
+
+describe("repace_flow_drip / cancel_queued_flow_runs", () => {
+
+  it("re-paces and returns the counts", async () => {
+    vi.mocked(repaceFlowDrip).mockResolvedValue({ flowId: FLOW_ID, updated: 4, skipped: 1 });
+    const result = await runTool(repaceFlowDripTool, { flow_id: FLOW_ID }, AUTH);
+    expect(repaceFlowDrip).toHaveBeenCalledWith({ businessId: "biz-1", flowId: FLOW_ID });
+    expect(requireMcpBusinessRole).toHaveBeenCalledWith(AUTH, "biz-1", "manage_aiflows");
+    expect(result).toEqual({ flow_id: FLOW_ID, updated: 4, skipped: 1 });
+  });
+
+  it("turns a missing flow and a non-drip flow into tool errors, and rethrows the rest", async () => {
+    vi.mocked(repaceFlowDrip).mockRejectedValue(new Error("repaceFlowDrip: flow not found"));
+    await expect(runTool(repaceFlowDripTool, { flow_id: FLOW_ID }, AUTH)).rejects.toThrow(
+      /Automation not found/
+    );
+    vi.mocked(repaceFlowDrip).mockRejectedValue(new Error("repaceFlowDrip: flow has no drip interval"));
+    await expect(runTool(repaceFlowDripTool, { flow_id: FLOW_ID }, AUTH)).rejects.toThrow(
+      /no drip interval/
+    );
+    const boom = new Error("repaceFlowDrip: update down");
+    vi.mocked(repaceFlowDrip).mockRejectedValue(boom);
+    await expect(runTool(repaceFlowDripTool, { flow_id: FLOW_ID }, AUTH)).rejects.toBe(boom);
+    vi.mocked(repaceFlowDrip).mockRejectedValue("nope");
+    await expect(runTool(repaceFlowDripTool, { flow_id: FLOW_ID }, AUTH)).rejects.toBe("nope");
+  });
+
+  it("cancels queued runs of that flow only", async () => {
+    vi.mocked(cancelQueuedFlowRuns).mockResolvedValue(7);
+    const result = await runTool(cancelQueuedFlowRunsTool, { flow_id: FLOW_ID }, AUTH);
+    expect(cancelQueuedFlowRuns).toHaveBeenCalledWith({
+      businessId: "biz-1",
+      flowId: FLOW_ID,
+      canceledBy: "user-1",
+      reason: "cancel_queued"
+    });
+    expect(result).toEqual({ flow_id: FLOW_ID, canceled: 7 });
+  });
+
+  it("include_in_flight also cancels queued runs past step 0", async () => {
+    vi.mocked(cancelQueuedFlowRuns).mockResolvedValue(2);
+    await runTool(cancelQueuedFlowRunsTool, { flow_id: FLOW_ID, include_in_flight: true }, AUTH);
+    expect(cancelQueuedFlowRuns).toHaveBeenCalledWith({
+      businessId: "biz-1",
+      flowId: FLOW_ID,
+      canceledBy: "user-1",
+      reason: "cancel_queued",
+      includeInFlight: true
+    });
   });
 });
 

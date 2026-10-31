@@ -283,9 +283,80 @@ export const setFlowEnabledTool = defineMcpTool({
     const row = await updateAiFlow({
       businessId,
       id: args.flow_id,
-      enabled: args.enabled
+      enabled: args.enabled,
+      // Disabling releases queued step-0 runs. The id is the audit stamp,
+      // not flow-edit attribution.
+      ...(args.enabled === false ? { runCanceledBy: auth.userId } : {})
     });
     return { flow_id: row.id, enabled: row.enabled };
+  }
+});
+
+const repaceFlowDripTool = defineMcpTool({
+  name: "repace_flow_drip",
+  title: "Re-pace a drip queue",
+  annotations: TOOL_BEHAVIOR.mutateLocal,
+  outputSchema: z.object({
+    flow_id: z.string(),
+    updated: z.number(),
+    skipped: z.number()
+  }),
+  description:
+    "Recompute send times for one automation's queued first sends (step 0). Runs enrolled before drip markers existed are included, unless they are held for a follow-up start date. Each rewritten run is stamped with its new drip slot. Order is enrollment order, spacing is the automation's drip interval, starting now or at the next open sending window. Runs past the first step, follow-up holds, and every other automation are left alone. Use this when a batch was pushed days out behind a single held run.",
+  schema: {
+    business_id: businessIdField,
+    flow_id: z.string().uuid()
+  },
+  handler: async (args, auth) => {
+    const businessId = await resolveMcpBusinessId(auth, args.business_id);
+    await requireMcpBusinessRole(auth, businessId, "manage_aiflows");
+    const { repaceFlowDrip } = await import("@/lib/ai-flows/db");
+    try {
+      const result = await repaceFlowDrip({ businessId, flowId: args.flow_id });
+      return { flow_id: result.flowId, updated: result.updated, skipped: result.skipped };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "";
+      if (/flow not found/.test(message)) throw new McpToolError("Automation not found.");
+      if (/no drip interval/.test(message)) {
+        throw new McpToolError("This automation has no drip interval.");
+      }
+      throw err;
+    }
+  }
+});
+
+const cancelQueuedFlowRunsTool = defineMcpTool({
+  name: "cancel_queued_flow_runs",
+  title: "Cancel queued flow runs",
+  annotations: TOOL_BEHAVIOR.mutateLocal,
+  outputSchema: z.object({
+    flow_id: z.string(),
+    canceled: z.number()
+  }),
+  description:
+    "Cancel queued first sends of one automation (runs still on step 0). Pass include_in_flight true to also cancel queued runs that have already moved past the first step, including a follow-up that is waiting to send. Runs that are running or waiting on a reply stay as they are. Nothing is deleted: each matched run is marked canceled, the same way Stop works on a single run. Other automations are not touched.",
+  schema: {
+    business_id: businessIdField,
+    flow_id: z.string().uuid(),
+    include_in_flight: z
+      .boolean()
+      .optional()
+      .describe(
+        "Also cancel queued runs past step 0. Default false: only unsent first sends are canceled."
+      )
+  },
+  handler: async (args, auth) => {
+    const businessId = await resolveMcpBusinessId(auth, args.business_id);
+    await requireMcpBusinessRole(auth, businessId, "manage_aiflows");
+    const { cancelQueuedFlowRuns } = await import("@/lib/ai-flows/db");
+    const canceled = await cancelQueuedFlowRuns({
+      businessId,
+      flowId: args.flow_id,
+      canceledBy: auth.userId,
+      reason: "cancel_queued",
+      ...(args.include_in_flight === true ? { includeInFlight: true } : {})
+    });
+    return { flow_id: args.flow_id, canceled };
   }
 });
 
@@ -480,6 +551,8 @@ export const flowTools = [
   createFlowTool,
   updateFlowTool,
   setFlowEnabledTool,
+  repaceFlowDripTool,
+  cancelQueuedFlowRunsTool,
   triggerFlowTool,
   runFlowTool,
   listFlowVersionsTool,

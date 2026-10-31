@@ -340,6 +340,7 @@ import {
   enqueueContactEventRuns,
   holdQueuedContactRunsUntil
 } from "../_shared/ai_flows/contact_events.ts";
+import { nextDripSlotMs, readDripAnchor } from "../_shared/ai_flows/drip_pacing.ts";
 import {
   businessSelfNumbers,
   staffNumberCheck
@@ -14874,6 +14875,7 @@ async function enqueueDueBirthdayRuns(supabase: Supabase): Promise<void> {
       conditions: import("../_shared/ai_flows/types.ts").TriggerCondition[];
       /** definition.drip stagger, when configured. */
       dripIntervalMinutes?: number;
+      timeWindow?: import("../_shared/ai_flows/types.ts").FlowTimeWindow;
     };
     const flows: BirthdayFlow[] = [];
     for (const row of rows) {
@@ -14892,7 +14894,8 @@ async function enqueueDueBirthdayRuns(supabase: Supabase): Promise<void> {
           ...(typeof row.definition.drip?.intervalMinutes === "number" &&
           row.definition.drip.intervalMinutes >= 1
             ? { dripIntervalMinutes: row.definition.drip.intervalMinutes }
-            : {})
+            : {}),
+          ...(row.definition.timeWindow ? { timeWindow: row.definition.timeWindow } : {})
         });
       }
     }
@@ -14962,31 +14965,26 @@ async function enqueueDueBirthdayRuns(supabase: Supabase): Promise<void> {
               continue;
             }
           }
-          // Drip pacing (definition.drip): read the flow's latest scheduled
-          // slot ONCE, then step forward locally for each contact enqueued
-          // this pass, many contacts sharing a birthday is exactly the
-          // burst drip exists for. Best-effort: a read failure paces from
-          // now.
+          // Drip pacing: same anchor as contact events and enqueueAiFlowRun
+          // (queued step-0 drip markers only). Read once, then step forward
+          // locally for each contact this pass. A read failure paces from
+          // now and does not stamp a marker.
           let nextDripMs: number | null = null;
+          let dripAnchorFailed = false;
           if (flow.dripIntervalMinutes !== undefined) {
             nextDripMs = nowMs;
             try {
-              const { data: lastRow } = await supabase
-                .from("ai_flow_runs")
-                .select("earliest_claim_at")
-                .eq("flow_id", flow.id)
-                .eq("status", "queued")
-                .not("earliest_claim_at", "is", null)
-                .order("earliest_claim_at", { ascending: false })
-                .limit(1)
-                .maybeSingle();
-              const lastIso = (lastRow as { earliest_claim_at?: string | null } | null)
-                ?.earliest_claim_at;
-              const lastMs = lastIso ? Date.parse(lastIso) : NaN;
-              if (Number.isFinite(lastMs)) {
-                nextDripMs = Math.max(nowMs, lastMs + flow.dripIntervalMinutes * 60_000);
-              }
+              const anchor = await readDripAnchor(supabase, flow.id, businessId);
+              nextDripMs = nextDripSlotMs({
+                nowMs,
+                intervalMs: flow.dripIntervalMinutes * 60_000,
+                anchorMs: anchor.anchorMs,
+                queuedCount: anchor.queuedCount,
+                window: flow.timeWindow ?? null
+              });
             } catch (e) {
+              dripAnchorFailed = true;
+              nextDripMs = null;
               console.error("birthday sweep drip", e);
             }
           }
@@ -15018,6 +15016,10 @@ async function enqueueDueBirthdayRuns(supabase: Supabase): Promise<void> {
               );
               if (!res.matched) continue;
             }
+            const slotIso =
+              nextDripMs !== null && !dripAnchorFailed
+                ? new Date(nextDripMs).toISOString()
+                : null;
             const { error: insErr } = await supabase.from("ai_flow_runs").insert({
               flow_id: flow.id,
               business_id: businessId,
@@ -15030,13 +15032,12 @@ async function enqueueDueBirthdayRuns(supabase: Supabase): Promise<void> {
                   from: contact.customer_e164,
                   contact_name: contact.display_name ?? "",
                   ...(age !== null ? { age: String(age) } : {})
-                }
+                },
+                ...(slotIso ? { drip_slot_at: slotIso } : {})
               },
               current_step: 0,
               dedupe_key: dedupeKey,
-              ...(nextDripMs !== null
-                ? { earliest_claim_at: new Date(nextDripMs).toISOString() }
-                : {})
+              ...(slotIso ? { earliest_claim_at: slotIso } : {})
             });
             // 23505 = this year's firing already enqueued, expected.
             if (insErr && (insErr as { code?: string }).code !== "23505") {
