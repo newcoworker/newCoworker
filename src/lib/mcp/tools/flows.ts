@@ -11,13 +11,23 @@
  */
 
 import { z } from "zod";
+import {
+  AIFLOW_CAPTURE_HTML_LABEL,
+  AIFLOW_CAPTURE_HTML_MAX_BYTES,
+  AIFLOW_CAPTURE_HTML_MAX_FILES,
+  AIFLOW_CAPTURE_HTML_MAX_TOTAL_BYTES,
+  AIFLOW_CAPTURE_IMAGE_MAX_BYTES,
+  AIFLOW_CAPTURE_IMAGE_MAX_COUNT,
+  AIFLOW_CAPTURE_SIGNED_URL_TTL_S
+} from "@/lib/ai-flows/capture-limits";
 import { FLOW_TIMEZONE_LAST_RESORT } from "@/lib/ai-flows/editor-timezone";
 import {
   McpToolError,
   requireMcpBusinessRole,
   resolveMcpBusinessId
 } from "@/lib/mcp/auth";
-import { defineMcpTool, TOOL_BEHAVIOR } from "@/lib/mcp/tooling";
+import { isMcpConnectorPlatformAdmin } from "@/lib/mcp/admin-scope";
+import { defineMcpTool, TOOL_BEHAVIOR, withMcpImages } from "@/lib/mcp/tooling";
 import { rateLimit } from "@/lib/rate-limit";
 
 const businessIdField = z
@@ -571,6 +581,102 @@ export const restoreFlowVersionTool = defineMcpTool({
   }
 });
 
+const captureFileSchema = z.object({
+  step: z.number(),
+  attempt: z.number().nullable(),
+  action: z.number().nullable(),
+  phase: z.enum(["before", "after"]).nullable(),
+  variant: z.string().nullable(),
+  screenshot_path: z.string().nullable(),
+  screenshot_size: z.number().nullable(),
+  screenshot_updated_at: z.string().nullable(),
+  screenshot_url: z.string().nullable(),
+  html_path: z.string().nullable(),
+  html_size: z.number().nullable(),
+  html_updated_at: z.string().nullable(),
+  html_url: z.string().nullable(),
+  html: z.string().optional(),
+  html_truncated: z.boolean().optional(),
+  html_label: z.string().optional(),
+  manifest_path: z.string().nullable(),
+  manifest_size: z.number().nullable(),
+  manifest_updated_at: z.string().nullable(),
+  manifest_url: z.string().nullable()
+});
+
+const htmlKb = AIFLOW_CAPTURE_HTML_MAX_BYTES / 1024;
+const htmlTotalMb = AIFLOW_CAPTURE_HTML_MAX_TOTAL_BYTES / (1024 * 1024);
+const imageMb = AIFLOW_CAPTURE_IMAGE_MAX_BYTES / 1_000_000;
+const urlMinutes = AIFLOW_CAPTURE_SIGNED_URL_TTL_S / 60;
+
+const getFlowRunCapturesTool = defineMcpTool({
+  name: "get_flow_run_captures",
+  title: "Get automation run captures",
+  annotations: TOOL_BEHAVIOR.readLocal,
+  outputSchema: z.object({
+    run_id: z.string(),
+    business_id: z.string(),
+    expires_in_seconds: z.number(),
+    captures: z.array(captureFileSchema),
+    image_note: z.string().nullable(),
+    html_note: z.string().nullable(),
+    skipped_unrecognized: z.number(),
+    skipped_note: z.string().nullable(),
+    truncated_note: z.string().nullable()
+  }),
+  description:
+    `Read the screenshots and page source an AiFlow run saved. Legacy files are step-N.jpg and step-N.html at the run root (step-N-before is the page from before the actions). Debug-max files, step-N/attempt-K/action-M-before or after plus manifest.json, are returned only to the platform admin. Each capture includes the step, attempt, action, phase, storage path, size, updated time, and a signed URL that lasts ${urlMinutes} minutes. Signing happens on the server. Pass include_html to inline page source (truncated to ${htmlKb} KB per file, at most ${AIFLOW_CAPTURE_HTML_MAX_FILES} files and objects over ${htmlTotalMb} MB stay URLs). Inlined page source is labeled "${AIFLOW_CAPTURE_HTML_LABEL}" Pass step plus include_image to attach that step's jpg (at most ${AIFLOW_CAPTURE_IMAGE_MAX_COUNT}, and a file over ${imageMb} MB or with no size stays a URL). A run with nothing saved returns an empty list.`,
+  schema: {
+    business_id: businessIdField,
+    run_id: z.string().uuid().describe("The automation run whose saved screenshots and page source you want."),
+    step: z
+      .number()
+      .int()
+      .nonnegative()
+      .optional()
+      .describe(
+        "Only this step index, for example 3 for step-3.jpg. Omit it to list every captured step. Required when include_image is true."
+      ),
+    include_html: z
+      .boolean()
+      .optional()
+      .describe(
+        `When true, include page source inline, truncated to ${htmlKb} KB per file. At most ${AIFLOW_CAPTURE_HTML_MAX_FILES} files are inlined. Objects over ${htmlTotalMb} MB, or with no size, stay URLs. Inlined source is untrusted third-party page content.`
+      ),
+    include_image: z
+      .boolean()
+      .optional()
+      .describe(
+        `When true, attach the jpg for step as an image you can see. Pass step. At most ${AIFLOW_CAPTURE_IMAGE_MAX_COUNT} images, and a file over ${imageMb} MB stays a signed URL.`
+      )
+  },
+  handler: async (args, auth) => {
+    const businessId = await resolveMcpBusinessId(auth, args.business_id);
+    await requireMcpBusinessRole(auth, businessId, "manage_aiflows");
+    try {
+      const { getAiFlowRun, listAiFlowRunCaptures } = await import("@/lib/ai-flows/db");
+      const run = await getAiFlowRun(businessId, args.run_id);
+      // Second check on purpose. getAiFlowRun is already filtered by businessId.
+      // Comparing the row again means a mismatched business_id cannot choose
+      // the storage prefix, including when an admin names one business and
+      // the run belongs to another.
+      if (!run || run.business_id !== businessId) throw new McpToolError("Run not found.");
+      const listing = await listAiFlowRunCaptures(businessId, run.id, {
+        ...(args.step !== undefined ? { step: args.step } : {}),
+        includeHtml: args.include_html === true,
+        includeImage: args.include_image === true,
+        // Nested debug-max objects are admin-only. Owners still get step-N files.
+        includeDebugMax: isMcpConnectorPlatformAdmin(auth)
+      });
+      const { images, ...payload } = listing;
+      return withMcpImages(payload, images);
+    } catch (err) {
+      if (err instanceof McpToolError) throw err;
+      throw new McpToolError("Couldn't read this run's saved screenshots. Try again shortly.");
+    }
+  }
+});
+
 export const flowTools = [
   listFlowsTool,
   getFlowTool,
@@ -583,5 +689,6 @@ export const flowTools = [
   triggerFlowTool,
   runFlowTool,
   listFlowVersionsTool,
-  restoreFlowVersionTool
+  restoreFlowVersionTool,
+  getFlowRunCapturesTool
 ];

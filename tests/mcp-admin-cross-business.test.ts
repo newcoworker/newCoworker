@@ -97,7 +97,9 @@ const services = vi.hoisted(() => ({
   loadLatestContactLeadFacts: vi.fn(),
   outboundAiCallsAllowedForBusiness: vi.fn(),
   applyOwnerCorrectionEffects: vi.fn(),
-  restoreContentRows: vi.fn()
+  restoreContentRows: vi.fn(),
+  getAiFlowRun: vi.fn(),
+  listAiFlowRunCaptures: vi.fn()
 }));
 
 const dbState = vi.hoisted(() => ({
@@ -177,7 +179,9 @@ vi.mock("@/lib/ai-flows/db", () => ({
   cancelQueuedFlowRuns: services.cancelQueuedFlowRuns,
   createAiFlow: services.createAiFlow,
   getAiFlow: services.getAiFlow,
-  updateAiFlow: services.updateAiFlow
+  updateAiFlow: services.updateAiFlow,
+  getAiFlowRun: services.getAiFlowRun,
+  listAiFlowRunCaptures: services.listAiFlowRunCaptures
 }));
 
 vi.mock("@/lib/ai-flows/versions", () => ({
@@ -375,13 +379,21 @@ import type { McpAuthUser } from "@/lib/mcp/auth";
 import { defineMcpTool, runMcpTool, TOOL_BEHAVIOR } from "@/lib/mcp/tooling";
 import { flowTools, listFlowsTool } from "@/lib/mcp/tools/flows";
 import { searchTool } from "@/lib/mcp/tools/search";
-import { cancelQueuedFlowRuns, listAiFlows, repaceFlowDrip } from "@/lib/ai-flows/db";
+import {
+  cancelQueuedFlowRuns,
+  getAiFlowRun,
+  listAiFlowRunCaptures,
+  listAiFlows,
+  repaceFlowDrip
+} from "@/lib/ai-flows/db";
 import { listCustomerMemories } from "@/lib/customer-memory/db";
 import { runTool } from "./helpers/run-mcp-tool";
 
 const OWN = ids.own;
 const OTHER = ids.other;
 const FLOW = ids.flow;
+const RUN = "44444444-4444-4444-8444-444444444444";
+const FOREIGN_RUN = "55555555-5555-4555-8555-555555555555";
 const MEMBER = "member@example.com";
 const ADMIN = "platform-admin@example.com";
 const REFUSAL =
@@ -444,7 +456,8 @@ const REQUIRED_CROSS_BUSINESS_TOOLS = [
   "update_outreach_draft",
   "update_coworker_tool_settings",
   "get_business",
-  "list_flows"
+  "list_flows",
+  "get_flow_run_captures"
 ] as const;
 
 function expectServicesQuiet() {
@@ -561,6 +574,19 @@ beforeEach(() => {
   vi.mocked(listAiFlows).mockResolvedValue([]);
   vi.mocked(repaceFlowDrip).mockResolvedValue({ flowId: FLOW, updated: 1, skipped: 0 });
   vi.mocked(cancelQueuedFlowRuns).mockResolvedValue(1);
+  vi.mocked(getAiFlowRun).mockResolvedValue(null);
+  vi.mocked(listAiFlowRunCaptures).mockResolvedValue({
+    run_id: RUN,
+    business_id: OWN,
+    expires_in_seconds: 600,
+    captures: [],
+      image_note: null,
+      html_note: null,
+      skipped_unrecognized: 0,
+      skipped_note: null,
+      truncated_note: null,
+      images: []
+    });
   vi.mocked(listCustomerMemories).mockResolvedValue([]);
 });
 
@@ -1062,5 +1088,202 @@ describe("only the verified platform admin crosses businesses", () => {
     await expect(resolveMcpBusinessId(admin, OTHER)).resolves.toBe(OTHER);
     vi.mocked(listAccessibleBusinesses).mockResolvedValue([]);
     await expect(resolveMcpBusinessId(admin)).rejects.toThrow(/no businesses/);
+  });
+});
+
+describe("get_flow_run_captures", () => {
+  const captures = flowTool("get_flow_run_captures");
+  const admin: McpAuthUser = {
+    userId: "admin-1",
+    email: "Platform-Admin@example.com",
+    client: "claude",
+    aal: "aal2"
+  };
+
+  function ownRun() {
+    vi.mocked(getAiFlowRun).mockResolvedValue({
+      id: RUN,
+      business_id: OWN
+    } as never);
+    vi.mocked(listAiFlowRunCaptures).mockResolvedValue({
+      run_id: RUN,
+      business_id: OWN,
+      expires_in_seconds: 600,
+      captures: [],
+      image_note: null,
+      html_note: null,
+      skipped_unrecognized: 0,
+      skipped_note: null,
+      truncated_note: null,
+      images: []
+    });
+  }
+
+  const ownAccess = PLAN_TIERS.flatMap((tier) =>
+    BUSINESS_ROLES.map((role) => ({ tier, role }))
+  );
+
+  it.each(ownAccess)("$tier $role on their own business", async ({ tier, role }) => {
+    ids.role = role;
+    signIn({
+      tier,
+      role,
+      subscriptionStatus: "active",
+      isPaused: false,
+      businessStatus: "online"
+    });
+    ownRun();
+    if (role === "staff") {
+      await expect(runTool(captures, { business_id: OWN, run_id: RUN }, memberAuth())).rejects.toThrow(
+        REFUSAL
+      );
+      expect(getAiFlowRun).not.toHaveBeenCalled();
+      expect(listAiFlowRunCaptures).not.toHaveBeenCalled();
+      return;
+    }
+    await expect(
+      runTool(captures, { business_id: OWN, run_id: RUN }, memberAuth())
+    ).resolves.toMatchObject({ captures: [], run_id: RUN, business_id: OWN });
+    expect(getAiFlowRun).toHaveBeenCalledWith(OWN, RUN);
+    expect(listAiFlowRunCaptures).toHaveBeenCalledWith(OWN, RUN, {
+      includeHtml: false,
+      includeImage: false,
+      includeDebugMax: false
+    });
+    expect(logAdminAction).not.toHaveBeenCalled();
+  });
+
+  it("refuses another business id, a run from another business, and a fake admin flag", async () => {
+    ids.role = "owner";
+    signIn({
+      tier: "enterprise",
+      role: "owner",
+      subscriptionStatus: "active",
+      isPaused: false,
+      businessStatus: "online"
+    });
+    const flagged = memberAuth({ isAdmin: true, admin: true });
+    await expect(
+      runTool(captures, { business_id: OTHER, run_id: RUN }, flagged)
+    ).rejects.toThrow(REFUSAL);
+    expect(getAiFlowRun).not.toHaveBeenCalled();
+    expect(listAiFlowRunCaptures).not.toHaveBeenCalled();
+    expect(logAdminAction).not.toHaveBeenCalled();
+
+    ownRun();
+    vi.mocked(getAiFlowRun).mockResolvedValue(null);
+    await expect(
+      runTool(captures, { business_id: OWN, run_id: FOREIGN_RUN }, memberAuth())
+    ).rejects.toThrow("Run not found.");
+    expect(getAiFlowRun).toHaveBeenCalledWith(OWN, FOREIGN_RUN);
+    expect(listAiFlowRunCaptures).not.toHaveBeenCalled();
+  });
+
+  it("refuses the admin email at aal1 and allows it at aal2", async () => {
+    for (const aal of ["aal1", undefined] as const) {
+      const weak = {
+        userId: "admin-1",
+        email: "Platform-Admin@example.com",
+        client: "claude" as const,
+        ...(aal ? { aal } : {})
+      };
+      vi.mocked(getAiFlowRun).mockClear();
+      vi.mocked(listAiFlowRunCaptures).mockClear();
+      vi.mocked(logAdminAction).mockClear();
+      await expect(
+        runTool(captures, { business_id: OTHER, run_id: RUN }, weak)
+      ).rejects.toThrow(REFUSAL);
+      expect(getAiFlowRun).not.toHaveBeenCalled();
+      expect(listAiFlowRunCaptures).not.toHaveBeenCalled();
+      expect(logAdminAction).not.toHaveBeenCalled();
+    }
+
+    vi.mocked(getAiFlowRun).mockResolvedValue({ id: RUN, business_id: OTHER } as never);
+    vi.mocked(listAiFlowRunCaptures).mockResolvedValue({
+      run_id: RUN,
+      business_id: OTHER,
+      expires_in_seconds: 600,
+      captures: [],
+      image_note: null,
+      html_note: null,
+      skipped_unrecognized: 0,
+      skipped_note: null,
+      truncated_note: null,
+      images: []
+    });
+    const result = await runMcpTool(captures, { business_id: OTHER, run_id: RUN }, admin);
+    expect(getAiFlowRun).toHaveBeenCalledWith(OTHER, RUN);
+    expect(listAiFlowRunCaptures).toHaveBeenCalledWith(OTHER, RUN, {
+      includeHtml: false,
+      includeImage: false,
+      includeDebugMax: true
+    });
+    expect(result.structuredContent).toMatchObject({ captures: [], run_id: RUN, business_id: OTHER });
+    expect(result.content[0].text).toContain(`Acted on business "Other Co" (${OTHER}).`);
+    expect(logAdminAction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: "mcp_cross_business",
+        businessId: OTHER,
+        detail: expect.objectContaining({ tool: "get_flow_run_captures" })
+      })
+    );
+
+    const third = "66666666-6666-4666-8666-666666666666";
+    vi.mocked(getAiFlowRun).mockClear();
+    vi.mocked(listAiFlowRunCaptures).mockClear();
+    vi.mocked(getAiFlowRun).mockResolvedValue({ id: RUN, business_id: third } as never);
+    await expect(runTool(captures, { business_id: OTHER, run_id: RUN }, admin)).rejects.toThrow(
+      "Run not found."
+    );
+    expect(getAiFlowRun).toHaveBeenCalledWith(OTHER, RUN);
+    expect(listAiFlowRunCaptures).not.toHaveBeenCalled();
+  });
+
+  it("an admin email without mfa reads its own run and does not ask for debug max", async () => {
+    ids.role = "owner";
+    signIn({
+      tier: "enterprise",
+      role: "owner",
+      subscriptionStatus: "active",
+      isPaused: false,
+      businessStatus: "online"
+    });
+    ownRun();
+    for (const aal of ["aal1", undefined] as const) {
+      const weak = {
+        userId: "admin-1",
+        email: "Platform-Admin@example.com",
+        client: "claude" as const,
+        ...(aal ? { aal } : {})
+      };
+      vi.mocked(getAiFlowRun).mockClear();
+      vi.mocked(listAiFlowRunCaptures).mockClear();
+      vi.mocked(logAdminAction).mockClear();
+      await expect(
+        runTool(captures, { business_id: OWN, run_id: RUN }, weak)
+      ).resolves.toMatchObject({ captures: [] });
+      expect(getAiFlowRun).toHaveBeenCalledWith(OWN, RUN);
+      expect(listAiFlowRunCaptures).toHaveBeenCalledWith(OWN, RUN, {
+        includeHtml: false,
+        includeImage: false,
+        includeDebugMax: false
+      });
+      expect(logAdminAction).not.toHaveBeenCalled();
+    }
+
+    vi.mocked(getAiFlowRun).mockClear();
+    vi.mocked(listAiFlowRunCaptures).mockClear();
+    await expect(
+      runTool(captures, { business_id: OWN, run_id: RUN }, {
+        userId: "admin-1",
+        email: "Platform-Admin@example.com",
+        aal: "aal2"
+      })
+    ).resolves.toMatchObject({ captures: [] });
+    expect(listAiFlowRunCaptures).toHaveBeenCalledWith(
+      OWN,
+      RUN,
+      expect.objectContaining({ includeDebugMax: false })
+    );
   });
 });
