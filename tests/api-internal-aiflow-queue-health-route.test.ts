@@ -28,6 +28,7 @@ const EMPTY = {
   queuePending: 0,
   queueRecheckSkipped: 0,
   queueSuppressed: 0,
+  queueLeaseSkipped: 0,
   calendarBursts: 0,
   calendarAlerted: 0,
   calendarCleared: 0,

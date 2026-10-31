@@ -7,7 +7,8 @@
  * that instant, never from created_at. The sweep re-reads the flagged run
  * before it sends. The same business must be stuck on two sweeps before an
  * incident opens. A pending log counts as the first look when it is newer
- * than two sweep intervals, or when it names the same run.
+ * than two sweep intervals, or when it names the same run and is newer
+ * than 60 minutes.
  *
  * Expected page latency for a run that sits claimable is about 20 to 25
  * minutes: 15 minutes past the claimable instant, then one more 5 minute
@@ -23,7 +24,8 @@
  * not. queue_reclaims counts claimable returns from running, and the sweep
  * pages once that count reaches QUEUE_RECLAIM_ALERT_AFTER.
  *
- * One sweep holds a two minute lease so an overlap cannot page twice.
+ * One sweep holds a three minute lease, longer than the route's 60 second
+ * limit, and renews it before sending. An overlap is a skip, not an error.
  * Alerts go through the existing system log and the owner notification
  * dispatcher. One open incident is one alert.
  *
@@ -47,8 +49,12 @@ const QUEUE_STUCK_REALERT_COOLDOWN_MS = 60 * 60 * 1000;
  * many minutes past the age recorded on the last alert for that run.
  */
 const QUEUE_STUCK_SIGNIFICANT_GROWTH_MINUTES = 30;
-/** A pending log older than two 5 minute sweeps is not confirmation 1, unless it names the same run. */
+/** A pending log older than two 5 minute sweeps is not confirmation 1. */
 const QUEUE_PENDING_MAX_AGE_MS = 10 * 60 * 1000;
+/** Same-run pending logs older than this are not confirmation 1 either. */
+const QUEUE_PENDING_SAME_RUN_MAX_AGE_MS = 60 * 60 * 1000;
+/** Longer than the route maxDuration of 60s. The lock RPC uses the same window. */
+const QUEUE_SWEEP_LEASE_MS = 3 * 60 * 1000;
 /** Claimable returns from running before a crash loop pages. The SQL predicate uses the same number. */
 const QUEUE_RECLAIM_ALERT_AFTER = 3;
 /** Window the calendar precheck warns are counted in. */
@@ -108,6 +114,8 @@ export type QueueHealthSummary = {
   queueRecheckSkipped: number;
   /** Confirming observations kept quiet by the post-clear cooldown. */
   queueSuppressed: number;
+  /** Another sweep still holds the lease. Not an error. */
+  queueLeaseSkipped: number;
   calendarBursts: number;
   calendarAlerted: number;
   calendarCleared: number;
@@ -216,13 +224,14 @@ function cooldownBlocks(
   return currentMinutes < previousMinutes + QUEUE_STUCK_SIGNIFICANT_GROWTH_MINUTES;
 }
 
-/** A pending log is confirmation 1 when it names this run, or when it is newer than two sweeps. */
+/** A pending log is confirmation 1 when it is recent, or names this run and is under an hour old. */
 function pendingConfirms(incident: QueueIncident, runId: string, nowMs: number): boolean {
-  if (incident.runId === runId) return true;
   if (!incident.eventAt) return false;
   const at = Date.parse(incident.eventAt);
   if (!Number.isFinite(at)) return false;
-  return nowMs - at <= QUEUE_PENDING_MAX_AGE_MS;
+  const age = nowMs - at;
+  if (incident.runId === runId) return age <= QUEUE_PENDING_SAME_RUN_MAX_AGE_MS;
+  return age <= QUEUE_PENDING_MAX_AGE_MS;
 }
 
 function stillByRun(rows: StuckRow[]): Map<string, ConfirmedRun> {
@@ -267,6 +276,7 @@ export async function sweepQueueHealth(opts?: {
     queuePending: 0,
     queueRecheckSkipped: 0,
     queueSuppressed: 0,
+    queueLeaseSkipped: 0,
     calendarBursts: 0,
     calendarAlerted: 0,
     calendarCleared: 0,
@@ -274,18 +284,19 @@ export async function sweepQueueHealth(opts?: {
   };
 
   const holder = `queue-health-${randomUUID()}`;
-  const locked = await readFlag(db, "ai_flow_queue_health_try_lock", { p_holder: holder });
+  const lockArgs = { p_holder: holder, p_ttl_seconds: QUEUE_SWEEP_LEASE_MS / 1000 };
+  const locked = await readFlag(db, "ai_flow_queue_health_try_lock", lockArgs);
   if (!locked.ok) {
     errors.push(`sweep lock: ${locked.error}`);
     return summary;
   }
   if (!locked.value) {
-    errors.push("sweep already running");
+    summary.queueLeaseSkipped = 1;
     return summary;
   }
 
   try {
-    return await runQueueHealthSweep(db, now, nowMs, summary);
+    return await runQueueHealthSweep(db, now, nowMs, summary, holder);
   } finally {
     const released = await readFlag(db, "ai_flow_queue_health_unlock", { p_holder: holder });
     if (!released.ok) errors.push(`sweep unlock: ${released.error}`);
@@ -296,9 +307,24 @@ async function runQueueHealthSweep(
   db: Db,
   now: Date,
   nowMs: number,
-  summary: QueueHealthSummary
+  summary: QueueHealthSummary,
+  holder: string
 ): Promise<QueueHealthSummary> {
   const errors = summary.errors;
+  // Same holder extends the lease. The route is killed at 60s. This keeps
+  // a sweep that is still inside that limit from looking expired.
+  const renewed = await readFlag(db, "ai_flow_queue_health_try_lock", {
+    p_holder: holder,
+    p_ttl_seconds: QUEUE_SWEEP_LEASE_MS / 1000
+  });
+  if (!renewed.ok) {
+    errors.push(`sweep lock: ${renewed.error}`);
+    return summary;
+  }
+  if (!renewed.value) {
+    summary.queueLeaseSkipped += 1;
+    return summary;
+  }
   const since = new Date(nowMs - CALENDAR_PRECHECK_WINDOW_MS).toISOString();
   const incidentSince = new Date(nowMs - INCIDENT_LOOKBACK_MS).toISOString();
   const [stuckRead, burstRead, incidentRead] = await Promise.all([

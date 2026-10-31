@@ -19,13 +19,17 @@ set local statement_timeout = '30s';
 
 alter table public.ai_flow_runs
   add column if not exists queued_since timestamptz,
-  add column if not exists queue_reclaims integer not null default 0;
+  add column if not exists queue_reclaims integer not null default 0,
+  add column if not exists last_reclaim_at timestamptz;
 
 comment on column public.ai_flow_runs.queued_since is
   'Null once the run leaves queued. While queued, when the run last became queued, or when a future hold was released. The stuck sweep ages from the later of this and earliest_claim_at, never from created_at.';
 
 comment on column public.ai_flow_runs.queue_reclaims is
-  'How many times this run returned from running to queued while it was immediately claimable (stale reclaim, error retry, or a pause requeue). A future hold does not count. Reset when the run enters queued from a parked or terminal status. The stuck sweep pages at the reclaim threshold so a crash loop that keeps resetting queued_since still alerts. Thrown errors already stop at MAX_ATTEMPTS and fail the run. A worker death does not: reclaim_stale_ai_flow_runs puts the run back forever, and nothing else pages that loop.';
+  'How many times this run returned from running to queued while it was immediately claimable (stale reclaim, error retry, or a pause requeue) without the step index moving forward. A future hold does not count. Reset when current_step advances, and when the run enters queued from a parked or terminal status. The stuck sweep pages at the reclaim threshold so a crash loop that keeps resetting queued_since still alerts. A healthy multi-step run does not accumulate this across steps.';
+
+comment on column public.ai_flow_runs.last_reclaim_at is
+  'When queue_reclaims last increased. Reclaim alerts age from this instant, never from created_at, including while the run is running and queued_since is null. Cleared when the counter resets.';
 
 -- grants: none (stamp_ai_flow_run_queued_since): trigger, runs as owner
 
@@ -38,20 +42,28 @@ declare
   v_old timestamptz;
   v_new timestamptz;
 begin
-  if new.status is distinct from 'queued' then
-    new.queued_since := null;
-    return new;
-  end if;
-
-  -- A claimable return from running is a restart (reclaim, crash retry,
-  -- pause requeue). A future earliest_claim_at is a deferral.
-  if tg_op = 'UPDATE' and old.status = 'running'
+  -- A step that moved forward completed work, including when this same
+  -- update also leaves queued. Do this before the early return below.
+  if tg_op = 'UPDATE' and new.current_step > old.current_step then
+    new.queue_reclaims := 0;
+    new.last_reclaim_at := null;
+  elsif tg_op = 'UPDATE' and old.status = 'running'
+     and new.status = 'queued'
      and (new.earliest_claim_at is null or new.earliest_claim_at <= pg_catalog.now()) then
+    -- Claimable return from running (reclaim, crash retry, pause requeue).
+    -- A future earliest_claim_at is a deferral and does not count.
     new.queue_reclaims := coalesce(old.queue_reclaims, 0) + 1;
+    new.last_reclaim_at := pg_catalog.now();
   elsif tg_op = 'UPDATE'
     and old.status is distinct from 'queued'
     and old.status is distinct from 'running' then
     new.queue_reclaims := 0;
+    new.last_reclaim_at := null;
+  end if;
+
+  if new.status is distinct from 'queued' then
+    new.queued_since := null;
+    return new;
   end if;
 
   -- An explicit null must not reach the check constraint. A transition
@@ -96,7 +108,7 @@ revoke execute on function public.stamp_ai_flow_run_queued_since() from public, 
 
 drop trigger if exists ai_flow_runs_stamp_queued_since on public.ai_flow_runs;
 create trigger ai_flow_runs_stamp_queued_since
-  before insert or update of status, earliest_claim_at, queued_since
+  before insert or update of status, earliest_claim_at, queued_since, current_step
   on public.ai_flow_runs
   for each row
   execute function public.stamp_ai_flow_run_queued_since();
@@ -173,19 +185,20 @@ as $$
     select
       r.business_id,
       r.id as run_id,
-      coalesce(r.queued_since, r.created_at) as claim_at,
+      r.last_reclaim_at as claim_at,
       'reclaims'::text as reason,
       r.queue_reclaims as reclaims,
       1 as sort_reason
     from public.ai_flow_runs r
     where r.status in ('queued', 'running')
       and r.queue_reclaims >= greatest(p_reclaim_after, 1)
+      and r.last_reclaim_at is not null
   ) s
   order by s.business_id, s.sort_reason, s.claim_at, s.run_id;
 $$;
 
 comment on function public.ai_flow_stuck_queues(timestamptz, interval, integer) is
-  'One row per business: the oldest claimable queued run past p_older_than (reason age), or else a queued or running run restarted at least p_reclaim_after times (reason reclaims). Age never uses created_at. A future earliest_claim_at is not claimable.';
+  'One row per business: the oldest claimable queued run past p_older_than (reason age), or else a queued or running run restarted at least p_reclaim_after times (reason reclaims). Age uses the claimable instant. Reclaims use last_reclaim_at, never created_at. A future earliest_claim_at is not claimable.';
 
 revoke execute on function public.ai_flow_stuck_queues(timestamptz, interval, integer) from public, anon, authenticated;
 grant execute on function public.ai_flow_stuck_queues(timestamptz, interval, integer) to service_role;
@@ -234,7 +247,7 @@ as $$
     select
       r.business_id,
       r.id as run_id,
-      coalesce(r.queued_since, r.created_at) as claim_at,
+      r.last_reclaim_at as claim_at,
       'reclaims'::text as reason,
       r.queue_reclaims as reclaims,
       1 as sort_reason
@@ -242,6 +255,7 @@ as $$
     where r.id = any(p_run_ids)
       and r.status in ('queued', 'running')
       and r.queue_reclaims >= greatest(p_reclaim_after, 1)
+      and r.last_reclaim_at is not null
   ) s
   order by s.run_id, s.sort_reason;
 $$;
@@ -378,7 +392,10 @@ where not exists (
 
 grant select, insert, update, delete on table public.ai_flow_queue_health_sweep to service_role;
 
-create or replace function public.ai_flow_queue_health_try_lock(p_holder text)
+create or replace function public.ai_flow_queue_health_try_lock(
+  p_holder text,
+  p_ttl_seconds integer default 180
+)
 returns boolean
 language plpgsql
 volatile
@@ -389,7 +406,7 @@ declare
 begin
   update public.ai_flow_queue_health_sweep
   set holder = p_holder,
-      locked_until = pg_catalog.now() + interval '2 minutes'
+      locked_until = pg_catalog.now() + make_interval(secs => greatest(p_ttl_seconds, 1))
   where id = 1
     and (
       locked_until is null
@@ -401,11 +418,11 @@ begin
 end;
 $$;
 
-comment on function public.ai_flow_queue_health_try_lock(text) is
-  'Take the queue-health sweep lease for 2 minutes. False when another holder is inside that window. A session advisory lock would not span separate API calls.';
+comment on function public.ai_flow_queue_health_try_lock(text, integer) is
+  'Take or renew the queue-health sweep lease. Default 180s is above the route maxDuration of 60s. The same holder extends it. False when another holder is inside the window. A session advisory lock would not span separate API calls.';
 
-revoke execute on function public.ai_flow_queue_health_try_lock(text) from public, anon, authenticated;
-grant execute on function public.ai_flow_queue_health_try_lock(text) to service_role;
+revoke execute on function public.ai_flow_queue_health_try_lock(text, integer) from public, anon, authenticated;
+grant execute on function public.ai_flow_queue_health_try_lock(text, integer) to service_role;
 
 create or replace function public.ai_flow_queue_health_unlock(p_holder text)
 returns boolean

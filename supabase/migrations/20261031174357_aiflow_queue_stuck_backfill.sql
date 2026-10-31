@@ -21,17 +21,17 @@
 -- earliest_claim_at is not copied in: queued_since is a floor, and a
 -- future floor would keep a released run looking unclaimable.
 --
--- The revision and updated_at triggers are off for this write. Leaving
--- them on would bump revision on every queued run and fail the optimistic
--- concurrency checks in-flight workers are holding. The stamp trigger
--- stays on: it keeps an explicit queued_since, and a concurrent insert
--- still gets a stamp.
+-- session_replication_role = replica skips user triggers for this
+-- transaction without DISABLE TRIGGER. DISABLE TRIGGER takes SHARE ROW
+-- EXCLUSIVE and would block every write to ai_flow_runs until commit,
+-- up to the statement timeout. Replica mode does not take that lock.
+-- The stamp trigger is off too, so this UPDATE writes queued_since
+-- itself. Revision and updated_at triggers are off, so in-flight workers
+-- keep the revision they are holding. SET LOCAL ends with the transaction.
 
 set local lock_timeout = '5s';
 set local statement_timeout = '120s';
-
-alter table public.ai_flow_runs disable trigger ai_flow_runs_bump_revision;
-alter table public.ai_flow_runs disable trigger ai_flow_runs_touch_updated_at;
+set local session_replication_role = replica;
 
 update public.ai_flow_runs
 set queued_since = greatest(
@@ -46,5 +46,4 @@ set queued_since = greatest(
 where status = 'queued'
   and queued_since is null;
 
-alter table public.ai_flow_runs enable trigger ai_flow_runs_bump_revision;
-alter table public.ai_flow_runs enable trigger ai_flow_runs_touch_updated_at;
+set local session_replication_role = origin;

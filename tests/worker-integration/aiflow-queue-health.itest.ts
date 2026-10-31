@@ -659,7 +659,7 @@ describe("ai flow queue health predicates", () => {
       "public.ai_flow_health_incident_state(timestamptz)",
       "public.ai_flow_calendar_precheck_bursts(timestamptz, timestamptz, integer)",
       "public.stamp_ai_flow_run_queued_since()",
-      "public.ai_flow_queue_health_try_lock(text)",
+      "public.ai_flow_queue_health_try_lock(text, integer)",
       "public.ai_flow_queue_health_unlock(text)"
     ];
     const client = new Client({ connectionString: url });
@@ -704,6 +704,153 @@ describe("ai flow queue health predicates", () => {
         "select convalidated from pg_constraint where conname = 'ai_flow_runs_queued_since_when_queued'"
       );
       expect(validated.rows[0]?.convalidated).toBe(true);
+    } finally {
+      await client.end();
+    }
+  });
+
+  it("does not page a multi-step run that requeues once per step", async () => {
+    const biz = await seedBusiness(db, "Queue health healthy steps");
+    const flowId = await createFlow(db, biz, DEF);
+    const { data: inserted, error: insErr } = await db
+      .from("ai_flow_runs")
+      .insert({
+        flow_id: flowId,
+        business_id: biz,
+        status: "running",
+        current_step: 0,
+        context: {},
+        claimed_at: new Date().toISOString()
+      })
+      .select("id")
+      .single();
+    if (insErr) throw new Error(insErr.message);
+    const runId = (inserted as { id: string }).id;
+    for (let step = 0; step < 4; step += 1) {
+      const { error: queueErr } = await db
+        .from("ai_flow_runs")
+        .update({ status: "queued", claimed_at: null, earliest_claim_at: null, current_step: step })
+        .eq("id", runId);
+      if (queueErr) throw new Error(queueErr.message);
+      const { error: advanceErr } = await db
+        .from("ai_flow_runs")
+        .update({
+          status: "running",
+          claimed_at: new Date().toISOString(),
+          current_step: step + 1
+        })
+        .eq("id", runId);
+      if (advanceErr) throw new Error(advanceErr.message);
+    }
+    const { data: row, error: readErr } = await db
+      .from("ai_flow_runs")
+      .select("queue_reclaims, last_reclaim_at, current_step")
+      .eq("id", runId)
+      .single();
+    if (readErr) throw new Error(readErr.message);
+    expect((row as { queue_reclaims: number; current_step: number }).queue_reclaims).toBe(0);
+    expect((row as { current_step: number }).current_step).toBe(4);
+    expect((row as { last_reclaim_at: string | null }).last_reclaim_at).toBeNull();
+    const { data, error } = await db.rpc("ai_flow_stuck_queues", {
+      p_now: new Date().toISOString(),
+      p_older_than: "15 minutes",
+      p_reclaim_after: 3
+    });
+    if (error) throw new Error(error.message);
+    expect(
+      (data as Array<{ business_id: string; reason: string }>).some(
+        (item) => item.business_id === biz && item.reason === "reclaims"
+      )
+    ).toBe(false);
+  });
+
+  it("lets service_role write a queued run and does not fail authenticated on the index function", async () => {
+    const url = process.env.ITEST_DB_URL;
+    if (!url) throw new Error("ITEST_DB_URL is not set");
+    const biz = await seedBusiness(db, "Queue health role write");
+    const flowId = await createFlow(db, biz, DEF);
+    const client = new Client({ connectionString: url });
+    await client.connect();
+    try {
+      await client.query("begin");
+      await client.query("set local role service_role");
+      const inserted = await client.query<{ id: string }>(
+        `insert into public.ai_flow_runs (flow_id, business_id, status, current_step, context)
+         values ($1, $2, 'queued', 0, '{}'::jsonb)
+         returning id`,
+        [flowId, biz]
+      );
+      const runId = inserted.rows[0]?.id;
+      expect(runId).toBeTruthy();
+      await client.query(
+        `update public.ai_flow_runs set earliest_claim_at = now() where id = $1`,
+        [runId]
+      );
+      const stamped = await client.query<{ queued_since: string }>(
+        "select queued_since from public.ai_flow_runs where id = $1",
+        [runId]
+      );
+      expect(stamped.rows[0]?.queued_since).toBeTruthy();
+      await client.query("rollback");
+
+      await client.query("begin");
+      await client.query("grant select, insert, update on public.ai_flow_runs to authenticated");
+      await client.query(
+        "grant execute on function public.stamp_ai_flow_run_queued_since() to authenticated"
+      );
+      await client.query(
+        `create policy queue_health_itest_auth_write on public.ai_flow_runs
+         for all to authenticated using (true) with check (true)`
+      );
+      await client.query("set local role authenticated");
+      const authInsert = await client.query<{ id: string }>(
+        `insert into public.ai_flow_runs (flow_id, business_id, status, current_step, context)
+         values ($1, $2, 'queued', 0, '{}'::jsonb)
+         returning id`,
+        [flowId, biz]
+      );
+      const authId = authInsert.rows[0]?.id;
+      expect(authId).toBeTruthy();
+      await client.query(
+        "update public.ai_flow_runs set earliest_claim_at = now() where id = $1",
+        [authId]
+      );
+      const authStamped = await client.query<{ queued_since: string }>(
+        "select queued_since from public.ai_flow_runs where id = $1",
+        [authId]
+      );
+      expect(authStamped.rows[0]?.queued_since).toBeTruthy();
+      await client.query("rollback");
+    } finally {
+      await client.end();
+    }
+  });
+
+  it("lets a second sweep take the lease after it expires", async () => {
+    const url = process.env.ITEST_DB_URL;
+    if (!url) throw new Error("ITEST_DB_URL is not set");
+    const client = new Client({ connectionString: url });
+    await client.connect();
+    try {
+      const first = await client.query<{ ok: boolean }>(
+        "select public.ai_flow_queue_health_try_lock($1, 180) as ok",
+        ["holder-a"]
+      );
+      expect(first.rows[0]?.ok).toBe(true);
+      const overlap = await client.query<{ ok: boolean }>(
+        "select public.ai_flow_queue_health_try_lock($1, 180) as ok",
+        ["holder-b"]
+      );
+      expect(overlap.rows[0]?.ok).toBe(false);
+      await client.query(
+        "update public.ai_flow_queue_health_sweep set locked_until = now() - interval '1 second' where id = 1"
+      );
+      const after = await client.query<{ ok: boolean }>(
+        "select public.ai_flow_queue_health_try_lock($1, 180) as ok",
+        ["holder-b"]
+      );
+      expect(after.rows[0]?.ok).toBe(true);
+      await client.query("select public.ai_flow_queue_health_unlock($1)", ["holder-b"]);
     } finally {
       await client.end();
     }

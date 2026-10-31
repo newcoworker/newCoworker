@@ -611,8 +611,50 @@ describe("sweepQueueHealth", () => {
         ]
       })
     });
-    const confirmed = await sweepQueueHealth({ now: NOW, client: sameRun });
+    const tooOld = await sweepQueueHealth({ now: NOW, client: sameRun });
+    expect(tooOld.queuePending).toBe(1);
+    expect(tooOld.queueAlerted).toBe(0);
+
+    const sameRunRecent = db({
+      ai_flow_stuck_queues: () => ({
+        data: [{ business_id: BIZ, run_id: "run-1", claim_at: CLAIM }],
+        error: null
+      }),
+      ai_flow_health_incident_state: () => ({
+        data: [
+          {
+            business_id: BIZ,
+            kind: "queue",
+            event: QUEUE_PENDING_EVENT,
+            event_at: "2026-10-31T15:30:00.000Z",
+            run_id: "run-1"
+          }
+        ]
+      })
+    });
+    const confirmed = await sweepQueueHealth({ now: NOW, client: sameRunRecent });
     expect(confirmed.queueAlerted).toBe(1);
+
+    const sameRunNoTime = db({
+      ai_flow_stuck_queues: () => ({
+        data: [{ business_id: BIZ, run_id: "run-1", claim_at: CLAIM }],
+        error: null
+      }),
+      ai_flow_health_incident_state: () => ({
+        data: [
+          {
+            business_id: BIZ,
+            kind: "queue",
+            event: QUEUE_PENDING_EVENT,
+            event_at: "",
+            run_id: "run-1"
+          }
+        ]
+      })
+    });
+    const unnamed = await sweepQueueHealth({ now: NOW, client: sameRunNoTime });
+    expect(unnamed.queuePending).toBe(1);
+    expect(unnamed.queueAlerted).toBe(0);
 
     const recentOther = db({
       ai_flow_stuck_queues: () => ({
@@ -705,8 +747,54 @@ describe("sweepQueueHealth", () => {
       })
     });
     const skipped = await sweepQueueHealth({ now: NOW, client: busy });
-    expect(skipped.errors).toEqual(["sweep already running"]);
+    expect(skipped.queueLeaseSkipped).toBe(1);
+    expect(skipped.errors).toEqual([]);
     expect(skipped.queueAlerted).toBe(0);
+
+    let lockCalls = 0;
+    const expiredDuring = db({
+      ai_flow_queue_health_try_lock: () => {
+        lockCalls += 1;
+        return { data: lockCalls === 1, error: null };
+      },
+      ai_flow_stuck_queues: () => ({
+        data: [{ business_id: BIZ, run_id: "run-1", claim_at: CLAIM }]
+      }),
+      ai_flow_health_incident_state: () => ({
+        data: [sameRunPending(BIZ, "run-1", {})]
+      })
+    });
+    const dropped = await sweepQueueHealth({ now: NOW, client: expiredDuring });
+    expect(dropped.queueLeaseSkipped).toBe(1);
+    expect(dropped.queueAlerted).toBe(0);
+    expect(dropped.errors).toEqual([]);
+
+    let renewCalls = 0;
+    const renewDown = db({
+      ai_flow_queue_health_try_lock: () => {
+        renewCalls += 1;
+        if (renewCalls === 1) return { data: true, error: null };
+        return { data: null, error: {} };
+      },
+      ai_flow_stuck_queues: () => ({
+        data: [{ business_id: BIZ, run_id: "run-1", claim_at: CLAIM }]
+      })
+    });
+    const renewFailed = await sweepQueueHealth({ now: NOW, client: renewDown });
+    expect(renewFailed.errors).toEqual(["sweep lock: ai_flow_queue_health_try_lock"]);
+    expect(renewFailed.queueAlerted).toBe(0);
+
+    const afterExpiry = db({
+      ai_flow_stuck_queues: () => ({
+        data: [{ business_id: BIZ, run_id: "run-1", claim_at: CLAIM }]
+      }),
+      ai_flow_health_incident_state: () => ({
+        data: [sameRunPending(BIZ, "run-1", {})]
+      })
+    });
+    const resumed = await sweepQueueHealth({ now: NOW, client: afterExpiry });
+    expect(resumed.queueLeaseSkipped).toBe(0);
+    expect(resumed.queueAlerted).toBe(1);
 
     const lockDown = db({
       ai_flow_queue_health_try_lock: () => ({ data: null, error: { message: "lock down" } })
@@ -760,7 +848,9 @@ describe("sweepQueueHealth", () => {
     expect(ddl.sql).toContain("revoke execute on function public.ai_flow_health_incident_state");
     expect(ddl.sql).toContain("revoke execute on function public.stamp_ai_flow_run_queued_since()");
     expect(ddl.sql).toContain("revoke execute on function public.ai_flow_calendar_precheck_bursts");
-    expect(ddl.sql).toContain("before insert or update of status, earliest_claim_at, queued_since");
+    expect(ddl.sql).toContain(
+      "before insert or update of status, earliest_claim_at, queued_since, current_step"
+    );
     expect(ddl.sql).toContain("if new.queued_since is null then");
     expect(ddl.sql).toContain("v_old > pg_catalog.now() and v_new < v_old");
 
@@ -768,7 +858,12 @@ describe("sweepQueueHealth", () => {
     expect(backfill.name > ddl.name).toBe(true);
     expect(backfill.sql).toContain("set local lock_timeout = '5s'");
     expect(backfill.sql).toContain("set local statement_timeout");
-    expect(backfill.sql).toContain("disable trigger ai_flow_runs_bump_revision");
+    expect(backfill.sql).toContain("session_replication_role = replica");
+    const backfillSql = backfill.sql
+      .split("\n")
+      .filter((line) => !line.trim().startsWith("--"))
+      .join("\n");
+    expect(backfillSql).not.toMatch(/disable trigger/i);
     expect(backfill.sql).toContain("updated_at");
     expect(backfill.sql).toMatch(/update\s+public\.ai_flow_runs/i);
 
@@ -784,6 +879,9 @@ describe("sweepQueueHealth", () => {
       .filter((line) => !line.trim().startsWith("--"))
       .join("\n");
     expect(indexSql).not.toMatch(/concurrently/i);
+    expect(indexSql).toContain("greatest(coalesce(earliest_claim_at, queued_since), queued_since)");
+    expect(indexSql).not.toContain("ai_flow_run_claimable_at");
+    expect(index.sql).toContain("201 queued");
     expect(index.sql).toContain("2.78.1");
     expect(index.sql).toContain("idx_system_logs_created");
     expect(index.sql).toContain("ai_flow_runs_queued_claimable_idx");

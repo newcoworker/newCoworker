@@ -36,6 +36,7 @@ async function runSweep(request: Request): Promise<Response> {
       queuePending: result.queuePending,
       queueRecheckSkipped: result.queueRecheckSkipped,
       queueSuppressed: result.queueSuppressed,
+      queueLeaseSkipped: result.queueLeaseSkipped,
       calendarBursts: result.calendarBursts,
       calendarAlerted: result.calendarAlerted,
       calendarCleared: result.calendarCleared,

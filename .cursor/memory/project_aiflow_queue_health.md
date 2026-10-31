@@ -15,7 +15,7 @@ The sweep re-reads the flagged runs with `ai_flow_runs_still_stuck` before it se
 
 `reclaim_stale_ai_flow_runs` resets `queued_since`, so a worker death never sits queued for 15 minutes. Thrown errors already stop at `MAX_ATTEMPTS`. `queue_reclaims` counts claimable returns from running, and the sweep pages at 3. A future hold does not count.
 
-One sweep holds `ai_flow_queue_health_sweep` for 2 minutes. A session advisory lock does not span separate API calls.
+One sweep holds `ai_flow_queue_health_sweep` for 3 minutes, above the route limit of 60 seconds, and renews that lease before it sends. A skip while the lease is held is not an error. A session advisory lock does not span separate API calls. `queue_reclaims` resets when `current_step` advances, and reclaim age uses `last_reclaim_at`, never `created_at`. Same-run pending logs older than 60 minutes are not confirmation 1. The backfill uses `session_replication_role = replica` so it does not take the table lock `DISABLE TRIGGER` would hold. The claimable index inlines the age expression. Measured 2026-10-31: 201 queued rows of 4144.
 
 The alert is a `system_logs` error (`aiflow_queue_stuck` or `aiflow_calendar_precheck_burst`) plus `dispatchUrgentNotification`. A later sweep does not page again while that incident's latest log is the error. When the condition ends, an info clear log closes it. A pending observation that ends writes `aiflow_queue_stuck_pending_clear` and does not notify. KYP Ads (`056034a7-e84c-444d-8d15-747eeb1fa899`) passes `emailAndDashboardOnly` so the page is email and the dashboard.
 

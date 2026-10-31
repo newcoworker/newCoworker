@@ -6,12 +6,13 @@
 -- 20261022235648_vps_box_events_kind_observed_index.sql.
 --
 -- The claimable index is partial: status = 'queued' and queued_since is
--- not null. The build reads ai_flow_runs to find those rows and writes
--- index entries only for the queued subset, which is the live backlog,
--- not the lifetime of finished runs. It takes SHARE, which blocks writes
--- for that build, not ACCESS EXCLUSIVE. It is its own migration so the
--- column-add lock is already gone. This environment cannot count
--- production rows. The predicate is the bound.
+-- not null. Measured 2026-10-31: 201 queued rows out of 4144 ai_flow_runs.
+-- The build scans that table and writes about 201 index entries, not one
+-- per finished run. It takes SHARE for that short build, not ACCESS
+-- EXCLUSIVE, and it is its own migration so the column-add lock is already
+-- gone. The expression is inlined. An index that calls
+-- ai_flow_run_claimable_at would check EXECUTE as the role doing the
+-- insert, and that function is revoked from authenticated.
 --
 -- system_logs already has idx_system_logs_created (created_at) and
 -- idx_system_logs_business_created (business_id, created_at desc). The
@@ -26,7 +27,7 @@ set local statement_timeout = '180s';
 create index if not exists ai_flow_runs_queued_claimable_idx
   on public.ai_flow_runs (
     business_id,
-    (public.ai_flow_run_claimable_at(earliest_claim_at, queued_since)),
+    (greatest(coalesce(earliest_claim_at, queued_since), queued_since)),
     id
   )
   where status = 'queued' and queued_since is not null;
