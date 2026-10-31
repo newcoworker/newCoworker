@@ -37,6 +37,10 @@ export function resolveNotificationCategory(kind: string): NotificationCategory 
     // fix the lead). Muting leads must not hide it.
     case "number_not_reachable":
     case ZOOM_ATTENDANCE_SCOPE_KIND:
+    // A stuck automation queue and a burst of calendar precheck failures
+    // are operational faults. Muting leads must not hide them.
+    case "aiflow_queue_stuck":
+    case "aiflow_calendar_precheck_burst":
       return "system";
     default:
       return "general";

@@ -4683,5 +4683,15 @@
     "body": "La página encontró un error al cargar. No fue nada que hicieras; volver a intentar suele funcionar.",
     "retryCta": "Intentar de nuevo",
     "digest": "Referencia del error: {digest}"
+  },
+  "queueHealth": {
+    "queueSubject": "Una automatización en cola está atascada",
+    "queueHeading": "Una automatización en cola está atascada",
+    "queueBody": "La ejecución en cola más antigua lleva {minutes} minutos lista para enviarse y no ha empezado.",
+    "calendarSubject": "Las revisiones del calendario están fallando",
+    "calendarHeading": "Las revisiones del calendario están fallando",
+    "calendarBody": "Las revisiones del calendario fallaron {count} veces en la última hora. Los mensajes que necesitan el calendario están en espera.",
+    "openFlows": "Abrir automatizaciones",
+    "openIntegrations": "Abrir integraciones"
   }
 }
