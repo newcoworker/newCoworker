@@ -12,7 +12,7 @@
 export const SCREENSHOT_COPY_CALL_TIMEOUT_MS = 8_000;
 
 /** 150s route ceiling minus the 8s reserve for the lease release and the sweep row. */
-export const SCREENSHOT_COPY_HARD_STOP_FROM_START_MS = 142_000;
+const SCREENSHOT_COPY_HARD_STOP_FROM_START_MS = 142_000;
 
 const SCREENSHOT_COPY_CALL_TIMEOUT_MESSAGE = "screenshot copy call timed out";
 

@@ -1,17 +1,19 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   SCREENSHOT_COPY_CALL_TIMEOUT_MS,
-  SCREENSHOT_COPY_HARD_STOP_FROM_START_MS,
   runBoundedCopyCall,
   screenshotCopyCallBudgetMs
 } from "@/lib/email/copy-call-timeout";
+
+/** 150s route ceiling minus the 8s reserve. Matches the private hard stop. */
+const HARD_STOP_FROM_START_MS = 142_000;
 
 describe("screenshot copy call timeout", () => {
   it("caps a call at 8s and at the time left before the 142s hard stop", () => {
     const startedAt = 1_000_000;
     expect(screenshotCopyCallBudgetMs(startedAt, startedAt)).toBe(SCREENSHOT_COPY_CALL_TIMEOUT_MS);
     expect(screenshotCopyCallBudgetMs(startedAt, startedAt + 140_000)).toBe(2_000);
-    expect(screenshotCopyCallBudgetMs(startedAt, startedAt + SCREENSHOT_COPY_HARD_STOP_FROM_START_MS)).toBe(0);
+    expect(screenshotCopyCallBudgetMs(startedAt, startedAt + HARD_STOP_FROM_START_MS)).toBe(0);
     expect(screenshotCopyCallBudgetMs(startedAt, startedAt + 200_000)).toBe(0);
   });
 
