@@ -13,6 +13,8 @@ import { usePersistentSort } from "@/components/dashboard/usePersistentSort";
 import { InfiniteScrollFooter } from "@/components/dashboard/InfiniteScrollFooter";
 import { fetchDashboardData, infinitePageKey, useInfinitePage } from "@/components/dashboard/useInfinitePage";
 import { contactChannelLabel } from "@/lib/customer-memory/channel-label";
+import { DripQueueNotes } from "@/components/dashboard/DripQueueNotes";
+import type { DripQueueView } from "@/lib/ai-flows/drip-queue-phrase";
 import {
   describeSegmentFilters,
   matchesSegment,
@@ -261,6 +263,7 @@ export function CustomersList({
     failed: number;
     /** The first few failures, for the honesty line under the summary. */
     failures: Array<{ key: string; error: string }>;
+    dripQueues: DripQueueView[];
   }>(null);
 
   const saveSegment = async () => {
@@ -536,6 +539,7 @@ export function CustomersList({
       const keys = selectedRows.map((r) => r.e164);
       let updated = 0;
       const failures: Array<{ key: string; error: string }> = [];
+      let dripQueues: DripQueueView[] = [];
       for (let i = 0; i < keys.length; i += BULK_MAX_CONTACTS) {
         const chunk = keys.slice(i, i + BULK_MAX_CONTACTS);
         try {
@@ -552,6 +556,7 @@ export function CustomersList({
             data?: {
               results: Array<{ key: string; ok: boolean; error?: string }>;
               updated: number;
+              dripQueues?: DripQueueView[];
             };
             error?: { message?: string };
           } | null;
@@ -561,6 +566,9 @@ export function CustomersList({
             continue;
           }
           updated += json.data.updated;
+          if (json.data.dripQueues && json.data.dripQueues.length > 0) {
+            dripQueues = json.data.dripQueues;
+          }
           for (const r of json.data.results) {
             if (!r.ok) failures.push({ key: r.key, error: r.error ?? tBulk("requestFailed") });
           }
@@ -568,7 +576,12 @@ export function CustomersList({
           for (const key of chunk) failures.push({ key, error: tBulk("requestFailed") });
         }
       }
-      setBulkOutcome({ updated, failed: failures.length, failures: failures.slice(0, 3) });
+      setBulkOutcome({
+        updated,
+        failed: failures.length,
+        failures: failures.slice(0, 3),
+        dripQueues
+      });
       const failed = new Set(failures.map((f) => f.key));
       setSelectedByKey((prev) => {
         const next = new Map<string, CustomerListRow>();
@@ -1061,6 +1074,7 @@ export function CustomersList({
               })}
             </p>
           )}
+          <DripQueueNotes views={bulkOutcome.dripQueues} showName />
         </div>
       )}
       <Card padding="sm">

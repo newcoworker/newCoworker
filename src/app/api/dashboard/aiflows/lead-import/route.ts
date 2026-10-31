@@ -35,6 +35,7 @@ import {
 } from "@/lib/ai-flows/lead-backlog";
 import { countEnabledWebhookFlows } from "@/lib/ai-flows/webhook-events";
 import { getAiFlow, listAiFlows } from "@/lib/ai-flows/db";
+import { dripQueuesAfterImport } from "@/lib/ai-flows/drip-estimate";
 
 export const dynamic = "force-dynamic";
 // A full 500-row import runs synchronously (one flow-match + enqueue round
@@ -138,7 +139,13 @@ export async function POST(request: Request) {
       dripIntervalSeconds: body.dripIntervalSeconds,
       flowId: body.flowId
     });
-    return successResponse({ summary });
+    const dripQueues =
+      summary.enqueued > 0
+        ? await dripQueuesAfterImport(query.businessId, body.flowId)
+        : [];
+    return successResponse({
+      summary: dripQueues.length > 0 ? { ...summary, dripQueues } : summary
+    });
   } catch (err) {
     return handleRouteError(err);
   }

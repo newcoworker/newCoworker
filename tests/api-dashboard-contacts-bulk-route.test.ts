@@ -26,6 +26,9 @@ vi.mock("@/lib/contacts/edit-events", () => ({
   fireTagChangeEvents: vi.fn(),
   fireOwnerAssignedEvent: vi.fn()
 }));
+vi.mock("@/lib/ai-flows/drip-estimate", () => ({
+  dripQueuesForAddedTags: vi.fn(async () => [])
+}));
 
 import { POST } from "@/app/api/dashboard/contacts/bulk/route";
 import { getAuthUser, requireBusinessRole } from "@/lib/auth";
@@ -36,6 +39,7 @@ import {
 } from "@/lib/customer-memory/db";
 import { getTeamMember } from "@/lib/db/employees";
 import { fireTagChangeEvents } from "@/lib/contacts/edit-events";
+import { dripQueuesForAddedTags } from "@/lib/ai-flows/drip-estimate";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
 const EMPLOYEE = "22222222-2222-4222-8222-222222222222";
@@ -169,6 +173,25 @@ describe("POST /api/dashboard/contacts/bulk", () => {
       updated: 1,
       failed: 1
     });
+    expect(dripQueuesForAddedTags).toHaveBeenCalledWith(BIZ, ["VIP"]);
+  });
+
+  it("includes the drip finish estimate after a tag add that queued sends", async () => {
+    vi.mocked(getAuthUser).mockResolvedValue(owner);
+    vi.mocked(getCustomerMemory).mockResolvedValue(contactRow());
+    const queue = {
+      flowId: "flow-1",
+      flowName: "Follow-up",
+      queuedCount: 2,
+      firstSendAt: "2026-10-31T15:00:00.000Z",
+      lastSendAt: "2026-10-31T15:01:00.000Z",
+      timeZone: "America/Toronto",
+      estimatedAt: "2026-10-31T14:00:00.000Z"
+    };
+    vi.mocked(dripQueuesForAddedTags).mockResolvedValueOnce([queue]);
+    const res = await POST(req({ action: "add_tag", contactKeys: [KEY], tag: "VIP" }));
+    const json = (await res.json()) as { data: { dripQueues: unknown } };
+    expect(json.data.dripQueues).toEqual([queue]);
   });
 
   it("accepts email-keyed and short-code contacts, same contract as the single route", async () => {

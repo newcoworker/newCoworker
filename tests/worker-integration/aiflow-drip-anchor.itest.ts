@@ -102,6 +102,7 @@ describe("drip anchor predicate", () => {
     // Two marked rows plus the unmarked legacy claim. The follow-up hold is not counted.
     expect(anchor.queuedCount).toBe(3);
     expect(anchor.anchorMs).toBe(Date.parse(far));
+    expect(anchor.firstSlotMs).toBe(Date.parse(far));
 
     const before = Date.now();
     const paced = await repaceFlowDrip({ businessId: biz, flowId }, db);
@@ -179,6 +180,32 @@ describe("drip anchor predicate", () => {
       .single();
     expect((heldAfter as { status: string }).status).toBe("canceled");
     const after = await readDripAnchor(db, flowId, biz);
-    expect(after).toEqual({ anchorMs: null, queuedCount: 0 });
+    expect(after).toEqual({ anchorMs: null, firstSlotMs: null, queuedCount: 0 });
+  });
+
+  it("returns the earliest slot separately from the latest, and skips a follow-up hold", async () => {
+    const biz = await seedBusiness(db, "Drip first slot");
+    const flowId = await createFlow(db, biz, DEF);
+    const early = "2026-10-31T15:00:00.000Z";
+    const late = "2026-10-31T16:39:00.000Z";
+    await insertRun(biz, flowId, {
+      earliest_claim_at: late,
+      context: { drip_slot_at: late }
+    });
+    await insertRun(biz, flowId, {
+      earliest_claim_at: early,
+      context: { drip_slot_at: early }
+    });
+    await insertRun(biz, flowId, {
+      earliest_claim_at: "2026-11-02T15:00:00.000Z",
+      context: {
+        follow_up_hold_until: "2026-11-02T15:00:00.000Z",
+        drip_slot_at: early
+      }
+    });
+    const anchor = await readDripAnchor(db, flowId, biz);
+    expect(anchor.queuedCount).toBe(2);
+    expect(anchor.firstSlotMs).toBe(Date.parse(early));
+    expect(anchor.anchorMs).toBe(Date.parse(late));
   });
 });

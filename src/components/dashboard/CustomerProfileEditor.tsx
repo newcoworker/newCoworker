@@ -3,6 +3,8 @@
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { Card } from "@/components/ui/Card";
+import { DripQueueNotes } from "@/components/dashboard/DripQueueNotes";
+import type { DripQueueView } from "@/lib/ai-flows/drip-queue-phrase";
 import {
   CONTACT_TYPES,
   MAX_CONTACT_TAGS,
@@ -63,6 +65,7 @@ export function CustomerProfileEditor(props: Props) {
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [dripQueues, setDripQueues] = useState<DripQueueView[]>([]);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const nameChanged = (props.initialDisplayName ?? "") !== displayName;
@@ -93,6 +96,7 @@ export function CustomerProfileEditor(props: Props) {
     setSaving(true);
     setErrorMsg(null);
     setStatusMsg(null);
+    setDripQueues([]);
     try {
       // Only send fields the owner actually changed. Sending an unchanged
       // (possibly legacy-invalid) email alongside a name/pinned edit would let
@@ -116,10 +120,14 @@ export function CustomerProfileEditor(props: Props) {
           body: JSON.stringify(body)
         }
       );
+      const json = (await res.json().catch(() => null)) as {
+        data?: { dripQueues?: DripQueueView[] };
+        error?: { message?: string };
+      } | null;
       if (!res.ok) {
-        const text = await res.text();
-        throw new Error(text || `HTTP ${res.status}`);
+        throw new Error(json?.error?.message || `HTTP ${res.status}`);
       }
+      setDripQueues(json?.data?.dripQueues ?? []);
       setStatusMsg("Saved.");
       // Re-render with the fresh values from the server so the
       // "dirty" indicator clears and any other client island sees the
@@ -335,6 +343,7 @@ export function CustomerProfileEditor(props: Props) {
           <span className="text-xs text-red-300">{errorMsg}</span>
         )}
       </div>
+      <DripQueueNotes views={dripQueues} showName />
     </Card>
   );
 }

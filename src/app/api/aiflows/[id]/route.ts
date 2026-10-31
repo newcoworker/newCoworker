@@ -8,6 +8,8 @@ import { z } from "zod";
 import { getAuthUser, requireBusinessRole } from "@/lib/auth";
 import { errorResponse, handleRouteError, successResponse } from "@/lib/api-response";
 import { deleteAiFlow, getAiFlow, updateAiFlow } from "@/lib/ai-flows/db";
+import { dripQueueForFlow } from "@/lib/ai-flows/drip-estimate";
+import { dripQueueSummaryForOwner } from "@/lib/ai-flows/drip-estimate-copy";
 import { AiFlowValidationError, parseAiFlowDefinition } from "@/lib/ai-flows/schema";
 import { validateShareDocumentSteps } from "@/lib/ai-flows/document-steps";
 import { validateRunAgentSteps } from "@/lib/ai-flows/agent-steps";
@@ -41,7 +43,16 @@ export async function GET(request: Request, { params }: Ctx) {
     if (!user.isAdmin) await requireBusinessRole(businessId, "manage_aiflows");
     const row = await getAiFlow(businessId, id);
     if (!row) return errorResponse("NOT_FOUND", "AiFlow not found");
-    return successResponse(row);
+    const dripQueue = await dripQueueForFlow(businessId, row);
+    return successResponse({
+      ...row,
+      dripQueue: dripQueue
+        ? {
+            ...dripQueue,
+            summary: await dripQueueSummaryForOwner(businessId, dripQueue, Date.now())
+          }
+        : null
+    });
   } catch (err) {
     return handleRouteError(err);
   }

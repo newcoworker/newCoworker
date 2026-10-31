@@ -2436,6 +2436,12 @@
       "resultSummary": "{updated} updated, {failed} failed",
       "moreFailures": "and {count, plural, one {# more failure} other {# more failures}}"
     },
+    "dripQueue": {
+      "one": "{count} queued. Sends {when}.",
+      "many": "{count} queued. First send {first}, last about {last}.",
+      "today": "today",
+      "tomorrow": "tomorrow"
+    },
     "companion": {
       "launcher": {
         "open": "Ask AI",
