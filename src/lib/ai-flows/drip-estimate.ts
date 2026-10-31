@@ -1,10 +1,11 @@
 /**
  * Read a flow's queued drip and project when the first and last sends go out.
  *
- * The projection is `estimateDripQueue` in the shared pacer: the earliest
- * queued step-0 slot, the flow interval, and the flow's send window. Callers
- * (the flow page, lead import, tag edits, get_flow) render that with the
- * owner's locale.
+ * The projection is `estimateDripQueue` in the shared pacer. The first send
+ * is the earliest queued step-0 slot. The last send is the latest slot
+ * already assigned (an import release speed can be shorter than the flow
+ * interval), snapped into the flow's send window. Callers (the flow page,
+ * lead import, tag edits, get_flow) render that with the owner's locale.
  */
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { getBusinessTimezone } from "@/lib/db/businesses";
@@ -116,6 +117,7 @@ export async function dripQueueForFlow(
     intervalMs,
     queuedCount: anchor.queuedCount,
     earliestSlotMs: anchor.firstSlotMs,
+    latestSlotMs: anchor.anchorMs,
     window: flow.definition.timeWindow ?? null
   });
   if (!projected) return null;

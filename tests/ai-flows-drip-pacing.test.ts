@@ -622,6 +622,45 @@ describe("estimateDripQueue", () => {
     expect(estimate?.firstSendMs).toBe(Date.parse("2026-11-02T16:00:00.000Z"));
   });
 
+  it("uses the latest assigned slot when the release speed is not the flow interval", () => {
+    // 100 rows released every 30 seconds. The flow interval is one minute,
+    // so a fresh walk would finish at 12:39. The assigned last slot is 12:09:30.
+    const latest = SAT_11 + 99 * 30_000;
+    const estimate = estimateDripQueue({
+      nowMs: SAT_10,
+      intervalMs: INTERVAL,
+      queuedCount: 100,
+      earliestSlotMs: SAT_11,
+      latestSlotMs: latest,
+      window: WEEKDAY_WINDOW
+    });
+    expect(estimate).toEqual({
+      queuedCount: 100,
+      firstSendMs: SAT_11,
+      lastSendMs: latest
+    });
+    const afterClose = Date.parse("2026-10-31T23:30:00.000Z");
+    const deferred = estimateDripQueue({
+      nowMs: SAT_1830,
+      intervalMs: INTERVAL,
+      queuedCount: 40,
+      earliestSlotMs: SAT_1830,
+      latestSlotMs: afterClose,
+      window: WEEKDAY_WINDOW
+    });
+    expect(deferred?.firstSendMs).toBe(SAT_1830);
+    expect(deferred?.lastSendMs).toBe(Date.parse("2026-11-02T16:00:00.000Z"));
+    const walked = estimateDripQueue({
+      nowMs: SAT_11,
+      intervalMs: INTERVAL,
+      queuedCount: 3,
+      earliestSlotMs: SAT_11,
+      latestSlotMs: Number.NaN,
+      window: null
+    });
+    expect(walked?.lastSendMs).toBe(SAT_11 + 2 * INTERVAL);
+  });
+
   it("waits for the next open when the earliest slot is already outside the window", () => {
     const sunday = Date.parse("2026-11-01T14:00:00.000Z");
     const estimate = estimateDripQueue({

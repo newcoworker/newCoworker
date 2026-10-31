@@ -571,16 +571,19 @@ function projectLastSend(
  * When the queued drip sends will go out.
  *
  * The first send is the earliest slot, or now when that slot is already
- * claimable, then snapped into the window. The last send is that first
- * instant plus the paced gaps: one interval while the window stays open,
- * then the next open morning, repeated across weeks. Returns null when
- * drip is off or the queue is empty.
+ * claimable, then snapped into the window. When the queue already has a
+ * latest slot (the import release speed, or the flow interval, already
+ * written onto the runs), the last send is that slot snapped into the
+ * window. Otherwise the last send is the first instant plus the paced
+ * gaps. Returns null when drip is off or the queue is empty.
  */
 export function estimateDripQueue(args: {
   nowMs: number;
   intervalMs: number;
   queuedCount: number;
   earliestSlotMs: number | null;
+  /** Latest queued slot. The import release speed can differ from intervalMs. */
+  latestSlotMs?: number | null;
   window?: DripWindow | null;
 }): DripQueueEstimate | null {
   if (!Number.isFinite(args.intervalMs) || args.intervalMs <= 0) return null;
@@ -592,7 +595,14 @@ export function estimateDripQueue(args: {
       : null;
   const startFrom = earliest === null ? args.nowMs : Math.max(earliest, args.nowMs);
   const firstSendMs = snapSendToWindow(startFrom, args.window);
-  const lastSendMs = projectLastSend(firstSendMs, count, args.intervalMs, args.window);
+  const latest =
+    typeof args.latestSlotMs === "number" && Number.isFinite(args.latestSlotMs)
+      ? args.latestSlotMs
+      : null;
+  const lastSendMs =
+    latest === null
+      ? projectLastSend(firstSendMs, count, args.intervalMs, args.window)
+      : snapSendToWindow(Math.max(latest, firstSendMs), args.window);
   return { queuedCount: count, firstSendMs, lastSendMs };
 }
 

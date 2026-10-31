@@ -83,6 +83,18 @@ describe("dripQueueForFlow", () => {
     expect(getBusinessTimezone).not.toHaveBeenCalled();
   });
 
+  it("keeps an import release speed instead of re-spacing at the flow interval", async () => {
+    const released = "2026-10-31T15:49:30.000Z";
+    const db = rpcDb({ anchor: released, first_slot: FIRST, queued_count: 100 });
+    const view = await dripQueueForFlow(BIZ, flow(), {
+      nowMs: NOW,
+      client: db as never,
+      businessTimeZone: null
+    });
+    expect(view?.firstSendAt).toBe(FIRST);
+    expect(view?.lastSendAt).toBe(released);
+  });
+
   it("returns null when the flow does not drip, the queue is empty, or the anchor read fails", async () => {
     expect(
       await dripQueueForFlow(BIZ, flow({ definition: { trigger: { channel: "manual" } } }), {
