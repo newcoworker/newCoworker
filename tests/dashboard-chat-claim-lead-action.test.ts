@@ -54,5 +54,32 @@ describe("claim_lead action tool", () => {
       }
     );
     expect(missingLead).toEqual({ ok: false, message: "lead is required" });
+
+    claimLead.mockResolvedValue({ ok: true, message: "Assigned." });
+    const blankTeammate = await executeActionTool(
+      BIZ,
+      { name: "claim_lead", args: { lead: "Prerana", teammate_name: "  " } },
+      {
+        claimLead,
+        claimCaller: { role: "owner", email: null, phoneE164: null, name: null }
+      }
+    );
+    expect(blankTeammate).toMatchObject({ ok: true });
+    expect(claimLead).toHaveBeenCalledWith(
+      expect.objectContaining({ teammateName: null, lead: "Prerana" })
+    );
+
+    const numericTeammate = await executeActionTool(
+      BIZ,
+      { name: "claim_lead", args: { lead: "  Prerana  ", teammate_name: 3 } },
+      {
+        claimLead,
+        claimCaller: { role: "staff", email: null, phoneE164: null, name: null }
+      }
+    );
+    expect(numericTeammate).toMatchObject({ ok: true });
+    expect(claimLead).toHaveBeenLastCalledWith(
+      expect.objectContaining({ teammateName: null, lead: "Prerana" })
+    );
   });
 });

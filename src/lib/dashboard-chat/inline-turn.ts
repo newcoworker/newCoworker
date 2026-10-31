@@ -86,7 +86,12 @@ import { recordSystemLog } from "@/lib/db/system-logs";
 import { logger } from "@/lib/logger";
 import { VTT_MIME_TYPE, vttToPlainText } from "@/lib/transcripts/vtt";
 import { parseOwnerClaimCommand } from "../../../supabase/functions/_shared/owner_claim_command";
-import { runClaimLead, type ClaimActor } from "@/lib/leads/claim-tool";
+import {
+  claimTeammateIsOnRoster,
+  listActiveClaimRoster,
+  runClaimLead,
+  type ClaimActor
+} from "@/lib/leads/claim-tool";
 import {
   assignmentSentencesFromTrace,
   type ToolTraceEntry
@@ -281,6 +286,11 @@ export type InlineTurnDeps = {
   resolveKnownPhones?: typeof resolveKnownClaimPhones;
   /** Injectable claim core for the deterministic "NAME is claiming" parse. */
   claimLead?: typeof runClaimLead;
+  /**
+   * Active roster for the claim pre-parse. A named teammate short-circuits
+   * only when this list matches. Omitted uses the live roster.
+   */
+  listClaimRoster?: typeof listActiveClaimRoster;
 };
 
 /**
@@ -737,9 +747,16 @@ async function retryEmptySummary(args: {
   contents: GeminiChatContent[];
   businessId: string;
   spendSurface: string;
+  /** Null when the turn has no budget. Zero or less means skip the retry. */
+  remainingMs: number | null;
 }): Promise<{ text: string | null; error: string; finishReason: string | null }> {
+  if (args.remainingMs !== null && args.remainingMs <= 0) {
+    return { text: null, error: "budget", finishReason: null };
+  }
+  const cap = args.remainingMs === null ? 20_000 : Math.min(20_000, args.remainingMs);
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 20_000);
+  /* c8 ignore next -- timer fires only on a real Gemini hang */
+  const timer = setTimeout(() => controller.abort(), cap);
   try {
     const result = await args.chatStep({
       apiKey: args.apiKey,
@@ -922,26 +939,46 @@ export async function runInlineChatTurn(
   if (args.claimCaller) {
     const parsed = parseOwnerClaimCommand(args.userMessage);
     if (parsed) {
-      /* c8 ignore next -- production default; tests inject claimLead */
-      const claim = deps.claimLead ?? runClaimLead;
-      try {
-        const claimed = await claim({
-          businessId: args.businessId,
-          lead: parsed.lead,
-          teammateName: parsed.teammate,
-          actor: args.claimCaller
-        });
-        return { ok: true, content: claimed.message, drafts: [] };
-      } catch (err) {
-        logger.warn("dashboard-chat inline turn: claim command failed", {
-          businessId: args.businessId,
-          error: err instanceof Error ? err.message : String(err)
-        });
-        return {
-          ok: true,
-          content: "I couldn't assign that lead just now. Try again in a moment.",
-          drafts: []
-        };
+      let onRoster = parsed.teammate === null;
+      if (!onRoster) {
+        try {
+          /* c8 ignore next -- production roster; tests inject listClaimRoster */
+          const listRoster = deps.listClaimRoster ?? listActiveClaimRoster;
+          const members = await listRoster(args.businessId);
+          onRoster = claimTeammateIsOnRoster(parsed.teammate, members);
+        } catch (err) {
+          logger.warn("dashboard-chat inline turn: claim roster read failed", {
+            businessId: args.businessId,
+            error: err instanceof Error ? err.message : String(err)
+          });
+          onRoster = false;
+        }
+      }
+      // "The seller is claiming the roof is new" parses, but the name is not
+      // on the roster, so the model still answers. Only "I" and a roster
+      // name skip the model.
+      if (onRoster) {
+        /* c8 ignore next -- production default; tests inject claimLead */
+        const claim = deps.claimLead ?? runClaimLead;
+        try {
+          const claimed = await claim({
+            businessId: args.businessId,
+            lead: parsed.lead,
+            teammateName: parsed.teammate,
+            actor: args.claimCaller
+          });
+          return { ok: true, content: claimed.message, drafts: [] };
+        } catch (err) {
+          logger.warn("dashboard-chat inline turn: claim command failed", {
+            businessId: args.businessId,
+            error: err instanceof Error ? err.message : String(err)
+          });
+          return {
+            ok: true,
+            content: "I couldn't assign that lead just now. Try again in a moment.",
+            drafts: []
+          };
+        }
       }
     }
   }
@@ -1236,33 +1273,37 @@ export async function runInlineChatTurn(
         finish_reason: failure.finishReason
       }
     });
+    const remainingForRetry = deadlineMs === null ? null : deadlineMs - Date.now();
     const retried = await retryEmptySummary({
       chatStep,
       apiKey,
       model,
       contents,
       businessId: args.businessId,
-      spendSurface: args.spendSurface ?? "dashboard_chat"
+      spendSurface: args.spendSurface ?? "dashboard_chat",
+      remainingMs: remainingForRetry
     });
     if (retried.text) {
       fallback = retried.text;
     } else {
-      void recordSystemLog({
-        businessId: args.businessId,
-        source: "inline_turn",
-        level: "warn",
-        event: "owner_turn_summary_fallback",
-        message:
-          retried.error === "empty"
-            ? "owner turn summary was empty"
-            : "owner turn summary failed",
-        payload: {
-          step: failure.step,
-          error: retried.error,
-          model,
-          finish_reason: retried.finishReason
-        }
-      });
+      if (retried.error !== "budget") {
+        void recordSystemLog({
+          businessId: args.businessId,
+          source: "inline_turn",
+          level: "warn",
+          event: "owner_turn_summary_fallback",
+          message:
+            retried.error === "empty"
+              ? "owner turn summary was empty"
+              : "owner turn summary failed",
+          payload: {
+            step: failure.step,
+            error: retried.error,
+            model,
+            finish_reason: retried.finishReason
+          }
+        });
+      }
       const parts: string[] = [];
       if (drafts.length > 0) {
         parts.push(

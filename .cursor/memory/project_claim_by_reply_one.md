@@ -481,11 +481,23 @@ claiming Prerana" reached the owner turn and the model called
 `claimLeadForCaller`.
 
 **How it works now.** `parseOwnerClaimCommand` recognizes "I'm claiming
-X", "I am claiming X", and "NAME is/will be claiming X". The staff wait
-skips those sentences so they reach the owner turn. The turn calls
-`claim_lead` before the model. That tool wraps `claimLeadForCaller`
-(compare-and-swap, claimed_by stamp, offer and reminder stop). It does
-not cancel a Needs Follow Up cadence run. Owners and managers may name
-a teammate. Staff may claim only for themselves. The bridge refuses
-`owner_employee_id` on `update_contact`. An empty wrap-up retries once
-with no tools, then builds the sentence from the tool result.
+X", "I am claiming X", and "NAME is/will be claiming X" only when that
+sentence is the whole message. A second line goes to the model. The
+owner turn calls `claim_lead` before the model only when the name is
+"I" or matches the active roster. "The seller is claiming the roof is
+new" still parses, and the model answers it. A staff wait resumes only
+for a digit or a short keyword from that sender. Any other staff or
+owner sentence, including a claim, queues a normal owner turn and is
+never stored done with no reply. Offer "1" is still handled before that
+gate. `claim_lead` wraps `claimLeadForCaller` (compare-and-swap,
+claimed_by stamp, offer and reminder stop). It does not cancel a Needs
+Follow Up cadence run. Owners and managers may name a teammate. An SMS
+manager is resolved from the roster phone's email, the same lookup the
+dashboard uses. Staff may claim only for themselves. A single-word lead
+that also partially matches another contact asks back. "Ann" does not
+match "Joanne". A full 25-row name search asks instead of guessing. An
+owner's "1" after owner fallback stamps claimed_by only when the run is
+unclaimed, and a prose claim will not write the contact once that stamp
+belongs to someone else. The bridge refuses `owner_employee_id` on
+`update_contact`. An empty wrap-up retries once with no tools when the
+turn still has time, then builds the sentence from the tool result.

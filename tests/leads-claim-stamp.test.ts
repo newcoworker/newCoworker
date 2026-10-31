@@ -6,6 +6,7 @@ vi.mock("@/lib/supabase/server", () => ({
 
 import {
   CLAIM_STAMP_RUN_SCAN_LIMIT,
+  leadRunBlocksProseClaim,
   stampLeadClaimOnRun,
   stampRoutingClaim
 } from "@/lib/leads/claim-stamp";
@@ -310,5 +311,164 @@ describe("stampLeadClaimOnRun", () => {
       })
     ).toEqual({ stamped: false, runId: null });
     expect(consoleError).toHaveBeenCalled();
+  });
+});
+
+describe("leadRunBlocksProseClaim", () => {
+  const OWNER = "+16026951142";
+  const fallback = (claimedBy: string, name = "Amy Laidlaw") =>
+    candidate(
+      routedContext({
+        owner_fallback_at_ms: AT,
+        claimed_by: claimedBy,
+        claimed_name: name
+      })
+    );
+
+  it("blocks a different assignee after owner fallback, and writes nothing itself", async () => {
+    const { db, from } = makeDb([{ data: [fallback(OWNER)], error: null }]);
+    expect(
+      await leadRunBlocksProseClaim(db, {
+        businessId: "biz-1",
+        leadE164: LEAD,
+        assigneeE164: DAVE
+      })
+    ).toEqual({ blocked: true, ownerName: "Amy Laidlaw" });
+    expect(from).toHaveBeenCalledTimes(1);
+    expect(from).toHaveBeenCalledWith("ai_flow_runs");
+
+    const unnamed = makeDb([
+      {
+        data: [
+          candidate(
+            routedContext({
+              owner_fallback_at_ms: AT,
+              claimed_by: OWNER
+            })
+          )
+        ],
+        error: null
+      }
+    ]);
+    expect(
+      (
+        await leadRunBlocksProseClaim(unnamed.db, {
+          businessId: "biz-1",
+          leadE164: LEAD,
+          assigneeE164: DAVE
+        })
+      ).ownerName
+    ).toBeNull();
+
+    const blank = makeDb([{ data: [fallback(OWNER, "  ")], error: null }]);
+    expect(
+      (
+        await leadRunBlocksProseClaim(blank.db, {
+          businessId: "biz-1",
+          leadE164: LEAD,
+          assigneeE164: DAVE
+        })
+      ).ownerName
+    ).toBeNull();
+  });
+
+  it("allows the same assignee, an unclaimed run, a bad phone, and a failed read", async () => {
+    const same = makeDb([{ data: [fallback(DAVE)], error: null }]);
+    expect(
+      await leadRunBlocksProseClaim(same.db, {
+        businessId: "biz-1",
+        leadE164: LEAD,
+        assigneeE164: DAVE
+      })
+    ).toEqual({ blocked: false, ownerName: null });
+
+    const open = makeDb([{ data: [candidate(routedContext({ owner_fallback_at_ms: AT }))], error: null }]);
+    expect(
+      (await leadRunBlocksProseClaim(open.db, {
+        businessId: "biz-1",
+        leadE164: LEAD,
+        assigneeE164: DAVE
+      })).blocked
+    ).toBe(false);
+
+    const otherLead = makeDb([
+      {
+        data: [candidate(routedContext({ owner_fallback_at_ms: AT, claimed_by: OWNER }, { vars: { lead_phone: "+14805559999" } }))],
+        error: null
+      }
+    ]);
+    expect(
+      (await leadRunBlocksProseClaim(otherLead.db, {
+        businessId: "biz-1",
+        leadE164: LEAD,
+        assigneeE164: DAVE
+      })).blocked
+    ).toBe(false);
+
+    expect(
+      await leadRunBlocksProseClaim(makeDb([]).db, {
+        businessId: "biz-1",
+        leadE164: "not-a-phone",
+        assigneeE164: DAVE
+      })
+    ).toEqual({ blocked: false, ownerName: null });
+
+    const failed = makeDb([{ data: null, error: { message: "down" } }]);
+    expect(
+      (await leadRunBlocksProseClaim(failed.db, {
+        businessId: "biz-1",
+        leadE164: LEAD,
+        assigneeE164: DAVE
+      })).blocked
+    ).toBe(false);
+
+    const noRouting = makeDb([
+      { data: [candidate({ vars: { lead_phone: LEAD } })], error: null }
+    ]);
+    expect(
+      (await leadRunBlocksProseClaim(noRouting.db, {
+        businessId: "biz-1",
+        leadE164: LEAD,
+        assigneeE164: DAVE
+      })).blocked
+    ).toBe(false);
+
+    const nullContext = makeDb([{ data: [{ id: "run-x", context: null, revision: 1 }], error: null }]);
+    expect(
+      (await leadRunBlocksProseClaim(nullContext.db, {
+        businessId: "biz-1",
+        leadE164: LEAD,
+        assigneeE164: DAVE
+      })).blocked
+    ).toBe(false);
+
+    const empty = makeDb([{ data: null, error: null }]);
+    expect(
+      (await leadRunBlocksProseClaim(empty.db, {
+        businessId: "biz-1",
+        leadE164: LEAD,
+        assigneeE164: DAVE
+      })).blocked
+    ).toBe(false);
+
+    const thrown = { from: vi.fn(() => { throw new Error("boom"); }) } as never;
+    expect(
+      (await leadRunBlocksProseClaim(thrown, {
+        businessId: "biz-1",
+        leadE164: LEAD,
+        assigneeE164: DAVE
+      })).blocked
+    ).toBe(false);
+
+    const { db } = makeDb([{ data: [], error: null }]);
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
+    expect(
+      (await leadRunBlocksProseClaim(undefined, {
+        businessId: "biz-1",
+        leadE164: LEAD,
+        assigneeE164: DAVE
+      })).blocked
+    ).toBe(false);
+    expect(createSupabaseServiceClient).toHaveBeenCalled();
   });
 });

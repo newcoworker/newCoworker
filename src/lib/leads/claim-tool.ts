@@ -13,7 +13,8 @@ import { getBusinessRoleForEmail } from "@/lib/db/business-members";
 import { businessOwnerNumbers } from "@/lib/db/contact-names";
 import { resolveCallerEmployeeId } from "@/lib/db/caller-employee";
 import { listTeamMembers, type TeamMemberRow } from "@/lib/db/employees";
-import { getCustomerMemory, listCustomerMemories } from "@/lib/customer-memory/db";
+import { getCustomerMemory } from "@/lib/customer-memory/db";
+import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { isLeadE164 } from "@/lib/ai-flows/tasks";
 import { claimLeadForCaller, type ClaimLeadResult } from "@/lib/leads/claim";
 import {
@@ -40,7 +41,9 @@ export type ClaimLeadToolResult = {
   previousOwnerName?: string | null;
 };
 
-type RosterMember = Pick<TeamMemberRow, "id" | "name" | "phone_e164" | "active">;
+type RosterMember = Pick<TeamMemberRow, "id" | "name" | "phone_e164" | "active"> & {
+  email?: string | null;
+};
 
 type ContactHit = {
   customer_e164: string;
@@ -49,9 +52,17 @@ type ContactHit = {
   owner_employee_id: string | null;
 };
 
+/** Name search. `capped` means the 25-row limit filled, so a match may be hidden. */
+type ContactSearch = { rows: ContactHit[]; capped: boolean };
+
+const CONTACT_SEARCH_LIMIT = 25;
+
 export type RunClaimLeadDeps = {
   listMembers?: (businessId: string) => Promise<RosterMember[]>;
-  searchContacts?: (businessId: string, query: string) => Promise<ContactHit[]>;
+  searchContacts?: (
+    businessId: string,
+    query: string
+  ) => Promise<ContactHit[] | ContactSearch>;
   getContact?: (businessId: string, key: string) => Promise<ContactHit | null>;
   claim?: typeof claimLeadForCaller;
   resolveSelfId?: (
@@ -62,7 +73,59 @@ export type RunClaimLeadDeps = {
     businessId: string,
     actor: ClaimActor
   ) => Promise<BusinessRole | null>;
+  roleForEmail?: (businessId: string, email: string) => Promise<BusinessRole | null>;
+  ownerNumbers?: (businessId: string) => Promise<string[]>;
 };
+
+/**
+ * True when a parsed "NAME is claiming" should skip the model. "I" always
+ * does. A name does only when it fits someone on the active roster. "The
+ * seller is claiming the roof is new" does not.
+ */
+export function claimTeammateIsOnRoster(
+  teammate: string | null,
+  members: readonly { name: string; active: boolean }[]
+): boolean {
+  if (teammate === null) return true;
+  const active = members.filter((member) => member.active);
+  const match = matchByFoldedName(active, teammate, (member) => member.name);
+  return match.kind !== "none";
+}
+
+/**
+ * SMS has no login email. Owners match the business owner numbers. A
+ * manager matches the same way the dashboard does: the roster phone's
+ * email, then getBusinessRoleForEmail. Two roster rows on one phone, or a
+ * row with no email, stay staff.
+ */
+async function resolveCallerRoleFromRoster(
+  businessId: string,
+  actor: ClaimActor,
+  members: readonly RosterMember[],
+  io: {
+    roleForEmail: (businessId: string, email: string) => Promise<BusinessRole | null>;
+    ownerNumbers: (businessId: string) => Promise<string[]>;
+  }
+): Promise<BusinessRole | null> {
+  if (actor.email?.trim()) {
+    const role = await io.roleForEmail(businessId, actor.email).catch(() => null);
+    if (role) return role;
+  }
+  const phone = actor.phoneE164?.trim();
+  if (!phone) return null;
+  const numbers = await io.ownerNumbers(businessId).catch(() => [] as string[]);
+  if (numbers.includes(phone)) return "owner";
+  const matches = members.filter((member) => member.phone_e164 === phone);
+  if (matches.length !== 1) return null;
+  const email = matches[0].email?.trim();
+  if (!email) return null;
+  return io.roleForEmail(businessId, email).catch(() => null);
+}
+
+function asContactSearch(value: ContactHit[] | ContactSearch): ContactSearch {
+  if (Array.isArray(value)) return { rows: value, capped: false };
+  return { rows: value.rows, capped: value.capped };
+}
 
 function whichList(kind: "teammate" | "contact", names: string[]): string {
   const label = kind === "teammate" ? "teammate" : "contact";
@@ -90,18 +153,29 @@ async function defaultListMembers(businessId: string): Promise<RosterMember[]> {
     id: row.id,
     name: row.name,
     phone_e164: row.phone_e164,
+    email: row.email,
     active: row.active
   }));
 }
 
-async function defaultSearchContacts(businessId: string, query: string): Promise<ContactHit[]> {
-  const rows = await listCustomerMemories(businessId, { search: query, limit: 25 });
-  return rows.map((row) => ({
+async function defaultSearchContacts(businessId: string, query: string): Promise<ContactSearch> {
+  const db = await createSupabaseServiceClient();
+  const trimmed = query.trim();
+  const escaped = trimmed.replace(/[%_\\]/g, (ch) => `\\${ch}`);
+  const { data, error } = await db
+    .from("contacts")
+    .select("customer_e164, display_name, alias_e164s, owner_employee_id")
+    .eq("business_id", businessId)
+    .ilike("display_name", `%${escaped}%`)
+    .limit(CONTACT_SEARCH_LIMIT);
+  if (error) throw new Error(`search contacts: ${error.message}`);
+  const rows = ((data ?? []) as ContactHit[]).map((row) => ({
     customer_e164: row.customer_e164,
     display_name: row.display_name,
     alias_e164s: row.alias_e164s,
     owner_employee_id: row.owner_employee_id
   }));
+  return { rows, capped: rows.length >= CONTACT_SEARCH_LIMIT };
 }
 
 async function defaultGetContact(businessId: string, key: string): Promise<ContactHit | null> {
@@ -115,19 +189,22 @@ async function defaultGetContact(businessId: string, key: string): Promise<Conta
   };
 }
 
-async function defaultResolveRole(
-  businessId: string,
-  actor: ClaimActor
-): Promise<BusinessRole | null> {
-  if (actor.email) {
-    const role = await getBusinessRoleForEmail(businessId, actor.email).catch(() => null);
-    if (role) return role;
-  }
-  if (actor.phoneE164) {
-    const numbers = await businessOwnerNumbers(businessId).catch(() => [] as string[]);
-    if (numbers.includes(actor.phoneE164)) return "owner";
-  }
-  return null;
+/* c8 ignore next 3 -- production roster read; the owner turn injects this */
+export async function listActiveClaimRoster(businessId: string): Promise<RosterMember[]> {
+  return defaultListMembers(businessId);
+}
+
+/* c8 ignore stop */
+
+/* c8 ignore start -- production role lookup; tests inject resolveRole or roleForEmail */
+function productionRoleIo(): {
+  roleForEmail: (businessId: string, email: string) => Promise<BusinessRole | null>;
+  ownerNumbers: (businessId: string) => Promise<string[]>;
+} {
+  return {
+    roleForEmail: (businessId, email) => getBusinessRoleForEmail(businessId, email),
+    ownerNumbers: (businessId) => businessOwnerNumbers(businessId)
+  };
 }
 /* c8 ignore stop */
 
@@ -186,7 +263,6 @@ export async function runClaimLead(
   const getContact = deps.getContact ?? defaultGetContact;
   const claim = deps.claim ?? claimLeadForCaller;
   const resolveSelfId = deps.resolveSelfId ?? resolveCallerEmployeeId;
-  const resolveRole = deps.resolveRole ?? defaultResolveRole;
   /* c8 ignore stop */
 
   const businessId = args.businessId;
@@ -212,7 +288,21 @@ export async function runClaimLead(
     (selfByPhone.length === 1 ? selfByPhone[0] : null) ??
     null;
 
-  const role = args.actor.role ?? (await resolveRole(businessId, args.actor));
+  let role = args.actor.role;
+  if (role == null) {
+    if (deps.resolveRole) {
+      role = await deps.resolveRole(businessId, args.actor);
+    } else {
+      /* c8 ignore next -- production role IO; tests pass resolveRole or roleForEmail */
+      const io = deps.roleForEmail
+        ? {
+            roleForEmail: deps.roleForEmail,
+            ownerNumbers: deps.ownerNumbers ?? (async () => [] as string[])
+          }
+        : productionRoleIo();
+      role = await resolveCallerRoleFromRoster(businessId, args.actor, members, io);
+    }
+  }
   const canAssignOthers = role === "owner" || role === "manager";
 
   let assignee: RosterMember | null = null;
@@ -254,15 +344,22 @@ export async function runClaimLead(
       return { ok: false, message: `I couldn't find a contact for ${typedLead}.` };
     }
   } else {
-    let hits: ContactHit[] = [];
+    let found: ContactSearch;
     try {
-      hits = await searchContacts(businessId, typedLead);
+      found = asContactSearch(await searchContacts(businessId, typedLead));
     } catch (err) {
       return {
         ok: false,
         message: `I couldn't look up that contact (${err instanceof Error ? err.message : String(err)}). Nothing was assigned.`
       };
     }
+    if (found.capped) {
+      return {
+        ok: false,
+        message: `I found several contacts for ${typedLead}. Send more of the name so I claim the right one.`
+      };
+    }
+    const hits = found.rows;
     const match = matchByFoldedName(hits, typedLead, (row) => row.display_name ?? "");
     if (match.kind === "none") {
       return { ok: false, message: `I couldn't find a contact named ${typedLead}.` };

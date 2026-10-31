@@ -1,7 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { PLAN_TIERS } from "@/lib/plans/tier";
 import { BUSINESS_ROLES, type BusinessRole } from "@/lib/authz/policy";
-import { runClaimLead, type ClaimActor, type RunClaimLeadDeps } from "@/lib/leads/claim-tool";
+import {
+  claimTeammateIsOnRoster,
+  runClaimLead,
+  type ClaimActor,
+  type RunClaimLeadDeps
+} from "@/lib/leads/claim-tool";
 
 const OWN = "11111111-1111-4111-8111-111111111111";
 const OTHER = "22222222-2222-4222-8222-222222222222";
@@ -367,5 +372,231 @@ describe("runClaimLead", () => {
     expect(kit.claim).toHaveBeenCalledWith(
       expect.objectContaining({ assigneeEmployeeId: DAVE.id })
     );
+  });
+
+  it("asks back for David when David Herring also matches, including when David is a teammate", async () => {
+    const david = { ...PRERANA, customer_e164: "+14805550301", display_name: "David" };
+    const herring = {
+      ...PRERANA,
+      customer_e164: "+14805550302",
+      display_name: "David Herring"
+    };
+    const kit = deps({
+      searchContacts: async () => [david, herring]
+    });
+    const result = await runClaimLead(
+      {
+        businessId: OWN,
+        lead: "David",
+        teammateName: "Dave",
+        actor: actor("owner")
+      },
+      kit
+    );
+    expect(result.ok).toBe(false);
+    expect(result.message).toContain("Which contact?");
+    expect(result.message).toContain("David Herring");
+    expect(kit.claim).not.toHaveBeenCalled();
+  });
+
+  it("does not claim Joanne for Ann, and asks when the name search is capped", async () => {
+    const joanne = deps({
+      searchContacts: async () => [{ ...PRERANA, display_name: "Joanne" }]
+    });
+    const ann = await runClaimLead(
+      { businessId: OWN, lead: "Ann", teammateName: "Dave Lane", actor: actor("owner") },
+      joanne
+    );
+    expect(ann.message).toContain("couldn't find a contact named Ann");
+    expect(joanne.claim).not.toHaveBeenCalled();
+
+    const rows = Array.from({ length: 25 }, (_, i) => ({
+      ...PRERANA,
+      customer_e164: `+1480555${String(1000 + i)}`,
+      display_name: i === 0 ? "David" : `Other ${i}`
+    }));
+    const capped = deps({
+      searchContacts: async () => ({ rows, capped: true })
+    });
+    const hidden = await runClaimLead(
+      { businessId: OWN, lead: "David", teammateName: "Dave Lane", actor: actor("owner") },
+      capped
+    );
+    expect(hidden.message).toContain("several contacts");
+    expect(capped.claim).not.toHaveBeenCalled();
+  });
+
+  it("lets a manager texting from their roster phone assign a teammate", async () => {
+    const io = {
+      roleForEmail: vi.fn(async (_businessId: string, email: string) =>
+        email === "mgr@example.com" ? ("manager" as const) : null
+      ),
+      ownerNumbers: vi.fn(async () => [] as string[])
+    };
+    const kit = deps({
+      resolveRole: undefined,
+      roleForEmail: io.roleForEmail,
+      ownerNumbers: io.ownerNumbers,
+      listMembers: async () => [{ ...DAVE, email: "mgr@example.com" }, GABBY, AMY]
+    });
+    const result = await runClaimLead(
+      {
+        businessId: OWN,
+        lead: "Prerana",
+        teammateName: "Gabby",
+        actor: actor(null, { email: null, phoneE164: DAVE.phone_e164 })
+      },
+      kit
+    );
+    expect(result.ok).toBe(true);
+    expect(io.roleForEmail).toHaveBeenCalledWith(OWN, "mgr@example.com");
+    expect(kit.claim).toHaveBeenCalledWith(
+      expect.objectContaining({ assigneeEmployeeId: GABBY.id })
+    );
+
+    const fromLogin = deps({
+      resolveRole: undefined,
+      roleForEmail: async (_businessId, email) =>
+        email === "mgr@example.com" ? "manager" : null,
+      ownerNumbers: async () => {
+        throw new Error("numbers unread");
+      }
+    });
+    const login = await runClaimLead(
+      {
+        businessId: OWN,
+        lead: "Prerana",
+        teammateName: "Gabby",
+        actor: actor(null, { email: "mgr@example.com", phoneE164: null })
+      },
+      fromLogin
+    );
+    expect(login.ok).toBe(true);
+
+    const ownerPhone = deps({
+      resolveRole: undefined,
+      roleForEmail: async () => null,
+      ownerNumbers: async () => [AMY.phone_e164],
+      listMembers: async () => [AMY, GABBY]
+    });
+    const owner = await runClaimLead(
+      {
+        businessId: OWN,
+        lead: "Prerana",
+        teammateName: "Gabby",
+        actor: actor(null, { email: "nope@example.com", phoneE164: AMY.phone_e164 })
+      },
+      ownerPhone
+    );
+    expect(owner.ok).toBe(true);
+
+    const noEmail = deps({
+      resolveRole: undefined,
+      resolveSelfId: async () => null,
+      roleForEmail: async () => "manager",
+      ownerNumbers: async () => [],
+      listMembers: async () => [DAVE, GABBY]
+    });
+    const staffBar = await runClaimLead(
+      {
+        businessId: OWN,
+        lead: "Prerana",
+        teammateName: "Gabby",
+        actor: actor(null, { email: null, phoneE164: DAVE.phone_e164 })
+      },
+      noEmail
+    );
+    expect(staffBar.message).toContain("only claim a lead for yourself");
+
+    const twoPhones = deps({
+      resolveRole: undefined,
+      resolveSelfId: async () => null,
+      roleForEmail: async () => null,
+      ownerNumbers: async () => [],
+      listMembers: async () => [
+        DAVE,
+        { ...GABBY, phone_e164: DAVE.phone_e164, email: "gabby@example.com" }
+      ]
+    });
+    const ambiguousPhone = await runClaimLead(
+      {
+        businessId: OWN,
+        lead: "Prerana",
+        teammateName: "Gabby",
+        actor: actor(null, { email: null, phoneE164: DAVE.phone_e164 })
+      },
+      twoPhones
+    );
+    expect(ambiguousPhone.message).toContain("only claim a lead for yourself");
+
+    const noPhone = deps({
+      resolveRole: undefined,
+      resolveSelfId: async () => null,
+      roleForEmail: async () => "manager",
+      ownerNumbers: async () => [AMY.phone_e164],
+      listMembers: async () => [DAVE]
+    });
+    const missingPhone = await runClaimLead(
+      {
+        businessId: OWN,
+        lead: "Prerana",
+        teammateName: null,
+        actor: actor(null, { email: null, phoneE164: null })
+      },
+      noPhone
+    );
+    expect(missingPhone.message).toContain("isn't linked");
+
+    const emailDown = deps({
+      resolveRole: undefined,
+      roleForEmail: async () => {
+        throw new Error("members down");
+      },
+      ownerNumbers: async () => {
+        throw new Error("numbers down");
+      },
+      listMembers: async () => [{ ...DAVE, email: "mgr@example.com" }, GABBY]
+    });
+    const down = await runClaimLead(
+      {
+        businessId: OWN,
+        lead: "Prerana",
+        teammateName: "Gabby",
+        actor: actor(null, { email: "mgr@example.com", phoneE164: DAVE.phone_e164 })
+      },
+      emailDown
+    );
+    expect(down.message).toContain("only claim a lead for yourself");
+
+    const numbersDown = deps({
+      resolveRole: undefined,
+      resolveSelfId: async () => null,
+      roleForEmail: async (_businessId, email) =>
+        email === "mgr@example.com" ? "manager" : null,
+      ownerNumbers: async () => {
+        throw new Error("numbers down");
+      },
+      listMembers: async () => [{ ...DAVE, email: "mgr@example.com" }, GABBY]
+    });
+    const stillManager = await runClaimLead(
+      {
+        businessId: OWN,
+        lead: "Prerana",
+        teammateName: "Gabby",
+        actor: actor(null, { email: null, phoneE164: DAVE.phone_e164 })
+      },
+      numbersDown
+    );
+    expect(stillManager.ok).toBe(true);
+
+    expect(claimTeammateIsOnRoster(null, [])).toBe(true);
+    expect(claimTeammateIsOnRoster("The seller", [{ name: "Dave Lane", active: true }])).toBe(
+      false
+    );
+    expect(claimTeammateIsOnRoster("Insurance", [{ name: "Dave Lane", active: true }])).toBe(false);
+    expect(claimTeammateIsOnRoster("DAVID", [{ name: "Dave Lane", active: true }])).toBe(true);
+    expect(
+      claimTeammateIsOnRoster("DAVID", [{ name: "Dave Lane", active: false }])
+    ).toBe(false);
   });
 });

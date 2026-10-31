@@ -1,40 +1,11 @@
 import { describe, expect, it } from "vitest";
-import {
-  assignmentFallbackSentence,
-  assignmentSentencesFromTrace,
-  claimConfirmation,
-  contactChangeNote
-} from "@/lib/leads/claim-copy";
+import { assignmentSentencesFromTrace, claimConfirmation } from "@/lib/leads/claim-copy";
 
 describe("claim copy", () => {
-  it("confirms in plain words and builds the empty-wrap-up sentence without a pronoun", () => {
+  it("confirms a claim in plain words", () => {
     expect(claimConfirmation("Prerana Mirchandani", "Dave Lane")).toBe(
       "Prerana Mirchandani is now assigned to Dave Lane."
     );
-    expect(
-      assignmentFallbackSentence({
-        contactName: "Prerana Mirchandani",
-        assigneeName: "Dave Lane",
-        previousOwnerName: null
-      })
-    ).toBe("Assigned Prerana Mirchandani to Dave Lane. Prerana Mirchandani was unassigned before.");
-    expect(
-      assignmentFallbackSentence({
-        contactName: "Prerana Mirchandani",
-        assigneeName: "Dave Lane",
-        previousOwnerName: "Gabrielle Mota"
-      })
-    ).toContain("was assigned to Gabrielle Mota before");
-  });
-
-  it("lists changed fields with old and new values", () => {
-    expect(
-      contactChangeNote([
-        { field: "owner", from: "unassigned", to: "Dave Lane" },
-        { field: "name", from: "Pat", to: "Patricia" }
-      ])
-    ).toBe("owner: unassigned -> Dave Lane. name: Pat -> Patricia.");
-    expect(contactChangeNote([])).toBe("The contact was updated.");
   });
 
   it("builds the wrap-up from claim_lead and from an update_contact owner change", () => {
@@ -47,7 +18,7 @@ describe("claim copy", () => {
             ok: true,
             contactName: "Prerana Mirchandani",
             assigneeName: "Dave Lane",
-            previousOwnerName: null
+            previousOwnerName: "  "
           }
         }
       ])
@@ -104,13 +75,6 @@ describe("claim copy", () => {
         }
       ])
     ).toContain("was assigned to Gabby before");
-    expect(
-      assignmentFallbackSentence({
-        contactName: "  ",
-        assigneeName: "  ",
-        previousOwnerName: "  "
-      })
-    ).toBe("Assigned The contact to the teammate. The contact was unassigned before.");
 
     expect(
       assignmentSentencesFromTrace([

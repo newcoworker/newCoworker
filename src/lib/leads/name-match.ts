@@ -1,9 +1,13 @@
 /**
  * Folded name match for a roster or a contact list.
  *
- * Exact folded name wins. Otherwise a token may start the query or the
- * query may start the token, so "DAVID" matches "Dave Lane" and "Dave"
- * matches "David Lane". Two hits ask back. Nothing is assigned on a guess.
+ * A single word that exactly matches one row and also partially matches
+ * another asks back ("David" must not claim past "David Herring"). A
+ * multi-word query still prefers the exact folded name. Partial matches
+ * share a token prefix of at least 3 letters, so "DAVID" matches "Dave
+ * Lane". A query shorter than 3 letters never matches inside another name,
+ * and "Ann" does not match "Joanne". Two hits ask back. Nothing is
+ * assigned on a guess.
  */
 
 import { normalizeLeadName } from "../../../supabase/functions/_shared/ai_flows/offer_identity";
@@ -19,7 +23,6 @@ function tokens(folded: string): string[] {
 
 /** "david" and "dave" share "dav". "gabby" and "gabrielle" share "gab". */
 function tokensMatch(left: string, right: string): boolean {
-  if (left.length < 3 || right.length < 3) return false;
   let shared = 0;
   const limit = Math.min(left.length, right.length);
   while (shared < limit && left[shared] === right[shared]) shared += 1;
@@ -27,7 +30,9 @@ function tokensMatch(left: string, right: string): boolean {
 }
 
 function partialHit(query: string, folded: string): boolean {
-  if (folded.includes(query) || query.includes(folded)) return true;
+  // Shorter than 3 letters: no substring and no prefix. Exact equality is
+  // decided by the caller before this runs.
+  if (query.length < 3) return false;
   const queryTokens = tokens(query);
   const nameTokens = tokens(folded);
   const left = queryTokens.length > 0 ? queryTokens : [query];
@@ -47,10 +52,21 @@ export function matchByFoldedName<T>(
     .filter((row) => row.folded.length > 0);
 
   const exact = scored.filter((row) => row.folded === foldedQuery);
+  const partial = scored.filter(
+    (row) => row.folded !== foldedQuery && partialHit(foldedQuery, row.folded)
+  );
+  const singleWord = !foldedQuery.includes(" ");
+  // "David" exactly matches a contact named David and also fits "David
+  // Herring". Ask, instead of claiming the exact row.
+  if (singleWord && exact.length > 0 && partial.length > 0) {
+    return {
+      kind: "ambiguous",
+      names: [...exact.map((row) => row.name), ...partial.map((row) => row.name)]
+    };
+  }
   if (exact.length === 1) return { kind: "one", item: exact[0].item };
   if (exact.length > 1) return { kind: "ambiguous", names: exact.map((row) => row.name) };
 
-  const partial = scored.filter((row) => partialHit(foldedQuery, row.folded));
   if (partial.length === 1) return { kind: "one", item: partial[0].item };
   if (partial.length > 1) return { kind: "ambiguous", names: partial.map((row) => row.name) };
   return { kind: "none" };

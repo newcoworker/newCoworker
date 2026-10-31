@@ -16,7 +16,8 @@ vi.mock("@/lib/ai-flows/contact-event-hooks", () => ({
   fireContactEvent: vi.fn()
 }));
 vi.mock("@/lib/leads/claim-stamp", () => ({
-  stampLeadClaimOnRun: vi.fn()
+  stampLeadClaimOnRun: vi.fn(),
+  leadRunBlocksProseClaim: vi.fn(async () => ({ blocked: false, ownerName: null }))
 }));
 vi.mock("@/lib/leads/close-offers", () => ({
   closeLiveOffersForLead: vi.fn(async () => ({ closedRuns: 0 }))
@@ -28,7 +29,7 @@ import { resolveCallerEmployeeId } from "@/lib/db/caller-employee";
 import { getTeamMember } from "@/lib/db/employees";
 import { getCustomerMemory } from "@/lib/customer-memory/db";
 import { fireContactEvent } from "@/lib/ai-flows/contact-event-hooks";
-import { stampLeadClaimOnRun } from "@/lib/leads/claim-stamp";
+import { leadRunBlocksProseClaim, stampLeadClaimOnRun } from "@/lib/leads/claim-stamp";
 import { closeLiveOffersForLead } from "@/lib/leads/close-offers";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
@@ -75,10 +76,28 @@ beforeEach(() => {
   vi.mocked(getTeamMember).mockResolvedValue(DAVE as never);
   vi.mocked(getCustomerMemory).mockResolvedValue(contactRow() as never);
   vi.mocked(stampLeadClaimOnRun).mockResolvedValue({ stamped: true, runId: "run-1" });
+  vi.mocked(leadRunBlocksProseClaim).mockResolvedValue({ blocked: false, ownerName: null });
   vi.mocked(fireContactEvent).mockResolvedValue(undefined);
 });
 
 describe("claimLeadForCaller", () => {
+  it("does not write when an owner-fallback 1 already settled the run for someone else", async () => {
+    vi.mocked(leadRunBlocksProseClaim).mockResolvedValue({ blocked: true, ownerName: "Amy" });
+    const { db, from } = makeDb({ data: [{ customer_e164: LEAD }], error: null });
+    const result = await claimLeadForCaller({
+      businessId: BIZ,
+      contactKey: LEAD,
+      callerEmail: EMAIL,
+      assigneeEmployeeId: DAVE_ID,
+      db,
+      nowMs: AT
+    });
+    expect(result).toEqual({ outcome: "already_owned", ownerName: "Amy" });
+    expect(from).not.toHaveBeenCalled();
+    expect(stampLeadClaimOnRun).not.toHaveBeenCalled();
+    expect(closeLiveOffersForLead).not.toHaveBeenCalled();
+  });
+
   it("claims an unowned lead: CAS write, run stamp, owner_assigned event", async () => {
     const { db, from, ops } = makeDb({ data: [{ customer_e164: LEAD }], error: null });
     const result = await claimLeadForCaller({

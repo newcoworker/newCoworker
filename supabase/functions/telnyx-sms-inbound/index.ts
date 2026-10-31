@@ -107,6 +107,7 @@ import {
 import {
   isBusinessOwnerPhone,
   loadStaffMatcher,
+  ownerAlertNumbers,
   type StaffMatcher
 } from "../_shared/ai_flows/staff_numbers.ts";
 import {
@@ -115,7 +116,8 @@ import {
 } from "../_shared/ai_flows/contact_events.ts";
 import { applyGoalEvent } from "../_shared/ai_flows/goal_events.ts";
 import { resumeAwaitingReplyRun } from "../_shared/ai_flows/wait_reply_resume.ts";
-import { staffClaimCommandSkipsWait } from "../_shared/owner_claim_command.ts";
+import { resumeStaffParkedWait } from "../_shared/ai_flows/staff_wait_answer.ts";
+import { persistOwnerFallbackDigitAck } from "../_shared/ai_flows/owner_fallback_ack.ts";
 import { applyLifecycleStage } from "../_shared/pipelines/lifecycle.ts";
 import { stopRunsOnResponse } from "../_shared/ai_flows/response_stop.ts";
 import {
@@ -2426,6 +2428,26 @@ async function tryStaleOfferAck(args: StaleOfferAckArgs): Promise<Response | nul
     windowMs: LATE_CLAIM_WINDOW_MS
   });
   if (!stale) return null;
+
+  // An owner's "1" after the fallback text settles claimed_by when the run
+  // is still unclaimed. A prose claim that already stamped the run wins
+  // (this writes nothing), and a later prose claim sees the stamp and does
+  // not assign again. Never claims the contact by itself.
+  if (digit === "1") {
+    let ownerE164s: string[] = [];
+    try {
+      const looked = await ownerAlertNumbers(supabase, businessId);
+      if (!looked.readFailed) ownerE164s = looked.numbers;
+    } catch (e) {
+      console.error("owner fallback ack numbers", e);
+    }
+    await persistOwnerFallbackDigitAck(supabase, {
+      businessId,
+      runId: stale.runId,
+      senderE164: from,
+      ownerE164s
+    });
+  }
 
   // Ack sender resolution mirrors the late-claim path: per-tenant settings
   // win, then the DID the message arrived on, then the global from.
@@ -5672,20 +5694,20 @@ serve(async (req: Request) => {
         });
         if (latest.ok) latestPromptAtMs = latest.atMs;
       }
-      // A prose claim is an owner command, not the answer to a parked wait.
-      // On 2026-10-20 "David Lane will be claiming France Chester Brown Lead."
-      // resumed an unrelated wait_for_reply. The job was stored done with no
-      // reply and attempt_count stayed 0. Digit claims are already intercepted
-      // above. Skip the wait so this sentence reaches the owner turn.
+      // Resume a parked wait only when this text is a plausible answer to
+      // that sender's own prompt (a digit, "1, name", yes/no). On 2026-10-20
+      // "David Lane will be claiming France Chester Brown Lead." resumed an
+      // unrelated wait. The job was stored done with no reply and
+      // attempt_count stayed 0. Prose, including a claim sentence, queues a
+      // normal owner turn instead. Offer replies ("1") were already
+      // intercepted above, so a HomeLight claim is not a wait answer.
       const staffBody = inboundSmsBody(payload);
-      const staffWaitResumed =
-        !staffClaimCommandSkipsWait(staffBody) &&
-        (
-          await resumeAwaitingReplyRun(supabase, businessId, from, staffBody, {
-            latestPromptAtMs
-          })
-        ).resumedIds.length > 0;
-      if (staffWaitResumed) {
+      const staffWait = await resumeStaffParkedWait(staffBody, () =>
+        resumeAwaitingReplyRun(supabase, businessId, from, staffBody, {
+          latestPromptAtMs
+        })
+      );
+      if (staffWait.take) {
         const { error: swJobErr } = await supabase.from("sms_inbound_jobs").insert({
           business_id: businessId,
           telnyx_event_id: eventId,

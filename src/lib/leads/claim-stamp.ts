@@ -37,6 +37,7 @@ import {
   routingOfContext,
   type OfferRouting
 } from "../../../supabase/functions/_shared/ai_flows/routing";
+import { proseClaimBlockedBySettledFallback } from "../../../supabase/functions/_shared/ai_flows/owner_fallback_ack";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -171,5 +172,42 @@ export async function stampLeadClaimOnRun(
   } catch (e) {
     console.error("stampLeadClaimOnRun threw", e);
     return { stamped: false, runId: null };
+  }
+}
+
+/**
+ * True when an owner's "1" after owner fallback already settled this lead's
+ * run for somebody else. The contact write must not run. A read failure
+ * does not block the claim.
+ */
+export async function leadRunBlocksProseClaim(
+  db: SupabaseClient | undefined,
+  args: { businessId: string; leadE164: string; assigneeE164: string }
+): Promise<{ blocked: boolean; ownerName: string | null }> {
+  const open = { blocked: false, ownerName: null as string | null };
+  const lead = args.leadE164.trim();
+  const assignee = args.assigneeE164.trim();
+  if (!isLeadE164(lead) || !isLeadE164(assignee)) return open;
+  try {
+    const client = db ?? (await createSupabaseServiceClient());
+    const { data, error } = await client
+      .from("ai_flow_runs")
+      .select("id, context")
+      .eq("business_id", args.businessId)
+      .not("context->routing", "is", null)
+      .or(`context->vars->>lead_phone.eq.${lead},context->trigger->>from.eq.${lead}`)
+      .order("updated_at", { ascending: false })
+      .limit(CLAIM_STAMP_RUN_SCAN_LIMIT);
+    if (error) return open;
+    const candidate = ((data ?? []) as CandidateRow[]).find(
+      (row) => row.context !== null && taskLeadPhone(row.context) === lead
+    );
+    if (!candidate?.context) return open;
+    const routing = routingOfContext(candidate.context);
+    if (!routing || !proseClaimBlockedBySettledFallback(routing, assignee)) return open;
+    const name = (routing.claimed_name ?? "").trim();
+    return { blocked: true, ownerName: name || null };
+  } catch {
+    return open;
   }
 }

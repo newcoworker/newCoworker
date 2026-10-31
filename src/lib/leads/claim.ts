@@ -30,7 +30,7 @@ import { getCustomerMemory } from "@/lib/customer-memory/db";
 import { getTeamMember } from "@/lib/db/employees";
 import { resolveCallerEmployeeId } from "@/lib/db/caller-employee";
 import { fireContactEvent } from "@/lib/ai-flows/contact-event-hooks";
-import { stampLeadClaimOnRun } from "@/lib/leads/claim-stamp";
+import { leadRunBlocksProseClaim, stampLeadClaimOnRun } from "@/lib/leads/claim-stamp";
 import { closeLiveOffersForLead } from "@/lib/leads/close-offers";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
@@ -106,6 +106,17 @@ export async function claimLeadForCaller(args: {
       outcome: "already_owned",
       ownerName: await ownerNameOf(args.businessId, contact.owner_employee_id, db)
     };
+  }
+
+  // An owner's "1" after the fallback text may already have settled this
+  // run. Do not also assign the contact.
+  const settled = await leadRunBlocksProseClaim(db, {
+    businessId: args.businessId,
+    leadE164: canonicalKey,
+    assigneeE164: member.phone_e164
+  });
+  if (settled.blocked) {
+    return { outcome: "already_owned", ownerName: settled.ownerName };
   }
 
   // The compare-and-swap: first writer wins, and the `.select()` is the

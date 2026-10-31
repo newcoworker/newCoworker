@@ -1243,7 +1243,11 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
         userMessage: "[SMS from owner] DAVID is claiming Prerana",
         claimCaller: { role: "owner", email: "amy@example.com", phoneE164: "+16025550100", name: "Amy" }
       }),
-      { chatStep, claimLead }
+      {
+        chatStep,
+        claimLead,
+        listClaimRoster: async () => [{ id: "dave", name: "Dave Lane", phone_e164: "+16025550101", active: true }]
+      }
     );
     expect(chatStep).not.toHaveBeenCalled();
     expect(claimLead).toHaveBeenCalledWith(
@@ -1262,16 +1266,67 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
 
   it("answers honestly when the claim command throws", async () => {
     const chatStep = vi.fn();
-    const res = await runInlineChatTurn(
-      baseArgs({
-        userMessage: "I'm claiming Anthony R",
-        claimCaller: { role: "staff", email: null, phoneE164: "+16025550100", name: "Dave" }
-      }),
-      { chatStep, claimLead: async () => { throw "roster down"; } }
-    );
-    expect(chatStep).not.toHaveBeenCalled();
-    expect(res.ok).toBe(true);
-    if (res.ok) expect(res.content).toContain("couldn't assign");
+    for (const failure of ["roster down", new Error("roster down")]) {
+      const res = await runInlineChatTurn(
+        baseArgs({
+          userMessage: "I'm claiming Anthony R",
+          claimCaller: { role: "staff", email: null, phoneE164: "+16025550100", name: "Dave" }
+        }),
+        {
+          chatStep,
+          claimLead: async () => {
+            throw failure;
+          }
+        }
+      );
+      expect(chatStep).not.toHaveBeenCalled();
+      expect(res.ok).toBe(true);
+      if (res.ok) expect(res.content).toContain("couldn't assign");
+    }
+  });
+
+  it("sends seller and insurance sentences, and a second line, to the model", async () => {
+    const claimLead = vi.fn();
+    const roster = async () => [{ id: "dave", name: "Dave Lane", phone_e164: "+16025550101", active: true }];
+    for (const userMessage of [
+      "The seller is claiming the roof is new",
+      "Insurance is claiming water damage",
+      "I'm claiming Prerana\nPlease also text her"
+    ]) {
+      const chatStep = vi.fn(async () => textStep("Tell me more about that."));
+      const res = await runInlineChatTurn(
+        baseArgs({
+          userMessage,
+          claimCaller: { role: "owner", email: "amy@example.com", phoneE164: "+16025550100", name: "Amy" }
+        }),
+        { chatStep, claimLead, listClaimRoster: roster }
+      );
+      expect(claimLead).not.toHaveBeenCalled();
+      expect(chatStep).toHaveBeenCalled();
+      expect(res.ok).toBe(true);
+    }
+  });
+
+  it("lets the model answer when the roster read fails", async () => {
+    const claimLead = vi.fn();
+    for (const failure of [new Error("roster down"), "roster down"]) {
+      const chatStep = vi.fn(async () => textStep("What do you need?"));
+      const res = await runInlineChatTurn(
+        baseArgs({
+          userMessage: "DAVID is claiming Prerana",
+          claimCaller: { role: "owner", email: "amy@example.com", phoneE164: "+16025550100", name: "Amy" }
+        }),
+        {
+          chatStep,
+          claimLead,
+          listClaimRoster: async () => {
+            throw failure;
+          }
+        }
+      );
+      expect(claimLead).not.toHaveBeenCalled();
+      expect(res.ok).toBe(true);
+    }
   });
 
   it("preserves a Calendly reschedule/booking LINK in the degraded wrap-up", async () => {
@@ -1988,10 +2043,31 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
     );
     expect(res.ok).toBe(true);
     if (res.ok) expect(res.content).toContain("Text sent to +15145188192");
-    // The tool step, then a text-only summary retry. No second send.
-    expect(chatStep).toHaveBeenCalledTimes(2);
-    expect(chatStep.mock.calls[1][0].tools).toEqual([]);
+    // The budget was gone before a summary retry, so the note is the reply.
+    expect(chatStep).toHaveBeenCalledTimes(1);
     expect(runActionTool).toHaveBeenCalledTimes(1);
+  });
+
+  it("still retries the summary when the turn has time left", async () => {
+    const runActionTool = vi.fn(async () => ({ ok: true, messageId: "m1", toE164: "+15145188192" }));
+    const chatStep = vi
+      .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
+      .mockResolvedValueOnce(toolStep("send_sms", { toE164: "+15145188192", body: "hi" }))
+      .mockResolvedValueOnce({ text: null, functionCalls: [], modelContent: null, usage: null })
+      .mockResolvedValueOnce({
+        text: "I texted them.",
+        functionCalls: [],
+        modelContent: null,
+        usage: null
+      });
+    const res = await runInlineChatTurn(baseArgs({ actionToolGates: ALL_ON, budgetMs: 30_000 }), {
+      chatStep,
+      runActionTool
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) expect(res.content).toBe("I texted them.");
+    expect(chatStep).toHaveBeenCalledTimes(3);
+    expect(chatStep.mock.calls[2][0].tools).toEqual([]);
   });
 
   it("does not start a later tool once the budget is spent, and keeps a draft already produced", async () => {
@@ -2017,8 +2093,7 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
       expect(res.content).toContain("prepared a draft");
     }
     expect(compileFlow).toHaveBeenCalledTimes(1);
-    expect(chatStep).toHaveBeenCalledTimes(2);
-    expect(chatStep.mock.calls[1][0].tools).toEqual([]);
+    expect(chatStep).toHaveBeenCalledTimes(1);
   });
 
   it("does not start a later tool after a committed side effect once the budget is spent", async () => {
@@ -2042,8 +2117,7 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
     expect(runActionTool).toHaveBeenCalledTimes(1);
     expect(res.ok).toBe(true);
     if (res.ok) expect(res.content).toContain("Text sent to +15145188192");
-    expect(chatStep).toHaveBeenCalledTimes(2);
-    expect(chatStep.mock.calls[1][0].tools).toEqual([]);
+    expect(chatStep).toHaveBeenCalledTimes(1);
   });
 
   it("omits the creation tools when includeCreationTools is false (no builder UI on the surface)", async () => {

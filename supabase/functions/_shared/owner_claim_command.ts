@@ -9,7 +9,8 @@
  * unrelated run and the staff gate never enqueued an owner turn.
  *
  * Digit claims ("1", "1, Name") stay on the offer parser. This module is
- * only the prose forms.
+ * only the prose forms. A second line means the text is not a pure claim
+ * command: the model sees the whole message.
  */
 
 export type OwnerClaimCommand = {
@@ -22,12 +23,15 @@ export type OwnerClaimCommand = {
 const SELF_RE = /^(?:i'm|i’m|im|i am)\s+claiming\s+(.+)$/i;
 const NAMED_RE = /^(.+?)\s+(?:is|will be)\s+claiming\s+(.+)$/i;
 
-function firstLine(text: string): string {
+function claimBody(text: string): string | null {
   const trimmed = text.trim();
   // Channel markers the owner turn prepends ("[SMS from owner] ...").
   const body = trimmed.replace(/^\[[^\]]{1,80}\]\s*/, "");
-  const line = body.split(/\r?\n/, 1)[0] || "";
-  return line.replace(/^["“”']+|["“”']+$/g, "").trim();
+  const unquoted = body.replace(/^["“”']+|["“”']+$/g, "").trim();
+  // A later line is part of the message. Do not claim from the first line
+  // and drop the rest.
+  if (/[\r\n]/.test(unquoted)) return null;
+  return unquoted;
 }
 
 /** Drop a trailing "lead", a reason clause, and leftover punctuation. */
@@ -47,7 +51,7 @@ export function cleanClaimLead(raw: string): string {
  * Null when the text is not one of those, or the lead name is too short.
  */
 export function parseOwnerClaimCommand(text: string): OwnerClaimCommand | null {
-  const line = firstLine(text);
+  const line = claimBody(text);
   if (!line) return null;
 
   const self = line.match(SELF_RE);
@@ -65,13 +69,4 @@ export function parseOwnerClaimCommand(text: string): OwnerClaimCommand | null {
   if (/^i$/i.test(teammateRaw)) return { lead, teammate: null };
   if (teammateRaw.length < 2) return null;
   return { lead, teammate: teammateRaw };
-}
-
-/**
- * True when this staff text must NOT resume a parked wait_for_reply.
- * The wait would consume the command, store a done job with no reply, and
- * leave attempt_count at 0.
- */
-export function staffClaimCommandSkipsWait(body: string): boolean {
-  return parseOwnerClaimCommand(body) !== null;
 }

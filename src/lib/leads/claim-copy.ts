@@ -5,7 +5,7 @@
  * and what the owner was before.
  */
 
-export type ContactFieldChange = {
+type ContactFieldChange = {
   field: string;
   from: string;
   to: string;
@@ -24,13 +24,13 @@ export function alreadyAssignedSentence(contactName: string, ownerName: string):
  * text. Names the contact in both sentences. A pronoun would be a guess:
  * contacts do not store one.
  */
-export function assignmentFallbackSentence(args: {
+function assignmentFallbackSentence(args: {
   contactName: string;
   assigneeName: string;
   previousOwnerName: string | null;
 }): string {
-  const who = args.contactName.trim() || "The contact";
-  const assignee = args.assigneeName.trim() || "the teammate";
+  const who = args.contactName.trim();
+  const assignee = args.assigneeName.trim();
   const before = args.previousOwnerName?.trim()
     ? `assigned to ${args.previousOwnerName.trim()}`
     : "unassigned";
@@ -38,8 +38,7 @@ export function assignmentFallbackSentence(args: {
 }
 
 /** Old and new values, owner names rather than roster ids. */
-export function contactChangeNote(changes: readonly ContactFieldChange[]): string {
-  if (changes.length === 0) return "The contact was updated.";
+function contactChangeNote(changes: readonly ContactFieldChange[]): string {
   return changes.map((change) => `${change.field}: ${change.from} -> ${change.to}.`).join(" ");
 }
 
@@ -95,9 +94,7 @@ export function assignmentSentencesFromTrace(trace: readonly ToolTraceEntry[]): 
       if (result?.ok !== true) continue;
       if (typeof result.assigneeName !== "string" || !result.assigneeName.trim()) continue;
       const previous =
-        typeof result.previousOwnerName === "string" && result.previousOwnerName.trim()
-          ? result.previousOwnerName
-          : null;
+        typeof result.previousOwnerName === "string" ? result.previousOwnerName : null;
       lines.push(
         assignmentFallbackSentence({
           contactName: contactNameFrom(entry),
