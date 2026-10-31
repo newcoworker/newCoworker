@@ -28,6 +28,8 @@ describe("resolveNotificationCategory", () => {
     expect(resolveNotificationCategory("do_not_contact")).toBe("system");
     expect(resolveNotificationCategory("number_not_reachable")).toBe("system");
     expect(resolveNotificationCategory("zoom_attendance_scope")).toBe("system");
+    expect(resolveNotificationCategory("aiflow_queue_stuck")).toBe("system");
+    expect(resolveNotificationCategory("aiflow_calendar_precheck_burst")).toBe("system");
   });
 
   it("defaults unknown/future kinds to the ungated general category", () => {

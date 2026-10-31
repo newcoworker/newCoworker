@@ -304,6 +304,23 @@ describe("notifications/dispatch", () => {
     expect(recipients).toEqual(["amy@blshealing.net", "redacted01@example.com"]);
   });
 
+  it("keeps email and the dashboard when the alert is email-and-dashboard only", async () => {
+    vi.mocked(getOrCreateNotificationPreferences).mockResolvedValue(PREFS_ON as never);
+    vi.mocked(sendOwnerEmail).mockResolvedValue("email_id" as never);
+    const result = await dispatchUrgentNotification({
+      businessId: BIZ,
+      summary: "A queued automation is stuck",
+      kind: "aiflow_queue_stuck",
+      emailAndDashboardOnly: true
+    });
+    expect(sendOwnerEmail).toHaveBeenCalled();
+    expect(sendTelnyxSms).not.toHaveBeenCalled();
+    expect(deliverWhatsApp).not.toHaveBeenCalled();
+    expect(result.results.some((row) => row.channel === "sms" && row.status === "skipped")).toBe(
+      true
+    );
+  });
+
   it("resolveNotificationTargets coerces a stored bare 10-digit phone to E.164 at read time (pre-validation rows must still deliver, Amy's '5555550135', July 2026)", async () => {
     vi.mocked(getOrCreateNotificationPreferences).mockResolvedValue({
       ...PREFS_ON,

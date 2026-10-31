@@ -4683,5 +4683,15 @@
     "body": "The page hit an error while loading. It was not anything you did; trying again usually works.",
     "retryCta": "Try again",
     "digest": "Error reference: {digest}"
+  },
+  "queueHealth": {
+    "queueSubject": "A queued automation is stuck",
+    "queueHeading": "A queued automation is stuck",
+    "queueBody": "The oldest queued run has been ready to send for {minutes} minutes and has not started.",
+    "calendarSubject": "Calendar checks are failing",
+    "calendarHeading": "Calendar checks are failing",
+    "calendarBody": "Calendar checks failed {count} times in the last hour. Messages that need the calendar are waiting.",
+    "openFlows": "Open automations",
+    "openIntegrations": "Open integrations"
   }
 }
