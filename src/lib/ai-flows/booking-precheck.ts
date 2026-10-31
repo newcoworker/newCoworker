@@ -52,6 +52,7 @@ import {
   type AttendeeBookingDeps
 } from "@/lib/calendar-tools/attendee-bookings";
 import { readBookingSearchHorizonDays } from "@/lib/booking-page/search-horizon";
+import { finishCalendarCircuitProbe } from "@/lib/calendar-tools/calendar-circuit-store";
 import { searchWorkspaceCalendars } from "@/lib/calendar-tools/event-search";
 import { extractLeadIdentity } from "../../../supabase/functions/_shared/ai_flows/engine";
 import {
@@ -129,6 +130,11 @@ export type BookingPrecheckDeps = AttendeeBookingDeps & {
   fireGoals?: typeof fireBookingGoalsForInvitees;
   /** Injectable multi-account Calendly lister (tests). */
   listCalendlyConnections?: typeof listCalendlyCalendarConnections;
+  /**
+   * The circuit probe sets this. The calendar read skips a fresh snapshot
+   * and hits the provider, so the breaker records that outcome.
+   */
+  forceCalendarRefresh?: boolean;
 };
 
 type RunRow = {
@@ -293,13 +299,19 @@ export async function bookingPrecheckForRun(
   // This is what sees a Google or Outlook event when the booking account
   // is Cal.com, Vagaro, or Acuity.
   const email = emails[0] ?? "";
-  if (!booked && (email.includes("@") || phones.length > 0 || name)) {
+  // A probe still reads calendars after a scheduling-platform hit. Skipping
+  // that read would consume the half-open claim without an outcome.
+  const probeStillReads = deps.forceCalendarRefresh === true;
+  if ((!booked || probeStillReads) && (email.includes("@") || phones.length > 0 || name)) {
     try {
       const horizon = await readBookingSearchHorizonDays(businessId, db);
       const search =
         deps.searchReadCalendars ??
         ((id: string, input: Parameters<typeof searchWorkspaceCalendars>[1]) =>
-          searchWorkspaceCalendars(id, input, { useSnapshot: true }));
+          searchWorkspaceCalendars(id, input, {
+            useSnapshot: true,
+            forceRefresh: deps.forceCalendarRefresh === true
+          }));
       const found = await search(businessId, {
         email: email.includes("@") ? email : null,
         phone: phones,
@@ -315,6 +327,12 @@ export async function bookingPrecheckForRun(
         // needs-reauth connection is incomplete without this flag, and still
         // sends: another try cannot finish that read.
         calendarUnread = true;
+      }
+      // A refresh that never reached the provider comes back unreadable and
+      // does not record an outcome. Closing then would release every waiting
+      // bulk run while that calendar is still down.
+      if (deps.forceCalendarRefresh && !found.unreadable) {
+        await finishCalendarCircuitProbe(businessId);
       }
     } catch (err) {
       calendarUnread = true;

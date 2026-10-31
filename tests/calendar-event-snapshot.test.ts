@@ -291,6 +291,144 @@ describe("loadEventPageSnapshot", () => {
     expect(String(again.claims[0]?.calendarKey).length).toBeLessThanOrEqual(400);
   });
 
+  it("refreshes a fresh failure when the circuit probe asks", async () => {
+    const freshFail = row({
+      failed: true,
+      payload: { events: [], overflowed: false },
+      fetchedAt: "2026-10-31T11:59:30.000Z"
+    });
+    const cached = scriptStore({ reads: [freshFail] });
+    const skipped = vi.fn();
+    const quiet = await loadEventPageSnapshot({
+      businessId: BIZ,
+      provider: "google",
+      connectionId: "conn",
+      calendarId: "primary",
+      timeMin: START,
+      timeMax: END,
+      deps: deps(cached.store),
+      fetch: skipped
+    });
+    expect(skipped).not.toHaveBeenCalled();
+    expect(quiet.failed).toBe(true);
+
+    const forced = scriptStore({ reads: [freshFail], claims: [true] });
+    const live = vi.fn(async () => ({
+      events: [event({ id: "live" })],
+      failed: false,
+      overflowed: false
+    }));
+    const page = await loadEventPageSnapshot({
+      businessId: BIZ,
+      provider: "google",
+      connectionId: "conn-force",
+      calendarId: "primary",
+      timeMin: START,
+      timeMax: END,
+      deps: deps(forced.store, { forceRefresh: true }),
+      fetch: live
+    });
+    expect(live).toHaveBeenCalled();
+    expect(page.events[0]?.id).toBe("live");
+    expect(forced.claims[0]).toMatchObject({ force: true });
+  });
+
+  it("does not let a probe join an in-flight cached read", async () => {
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const { store } = scriptStore({ reads: [null, null], claims: [true, true] });
+    const fetch = vi.fn(async () => {
+      await gate;
+      return { events: [], failed: true, overflowed: false };
+    });
+    const shared = {
+      businessId: BIZ,
+      provider: "google" as const,
+      connectionId: "conn-flight",
+      calendarId: "primary",
+      timeMin: START,
+      timeMax: END
+    };
+    const first = loadEventPageSnapshot({
+      ...shared,
+      deps: deps(store),
+      fetch
+    });
+    const second = loadEventPageSnapshot({
+      ...shared,
+      deps: deps(store, { forceRefresh: true }),
+      fetch
+    });
+    release();
+    const [cached, probe] = await Promise.all([first, second]);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(cached.failed).toBe(true);
+    expect(probe.failed).toBe(true);
+  });
+
+  it("does not treat a cached failure as the probe's live read", async () => {
+    const freshFail = row({
+      failed: true,
+      payload: { events: [], overflowed: false },
+      fetchedAt: "2026-10-31T11:59:30.000Z",
+      refreshUntil: "2026-10-31T12:00:00.050Z"
+    });
+    const { store, claims } = scriptStore({
+      reads: [freshFail, freshFail, freshFail, null],
+      claims: [false, true]
+    });
+    const live = vi.fn(async () => ({
+      events: [event({ id: "live-probe" })],
+      failed: false,
+      overflowed: false
+    }));
+    const page = await loadEventPageSnapshot({
+      businessId: BIZ,
+      provider: "google",
+      connectionId: "conn-probe",
+      calendarId: "primary",
+      timeMin: START,
+      timeMax: END,
+      deps: deps(store, { forceRefresh: true, waitMs: 20, pollMs: 10 }),
+      fetch: live
+    });
+    expect(live).toHaveBeenCalled();
+    expect(page.events[0]?.id).toBe("live-probe");
+    expect(claims[1]).toMatchObject({ force: true });
+  });
+
+  it("keeps a fresh success found after a probe loses the lease", async () => {
+    const freshFail = row({
+      failed: true,
+      fetchedAt: "2026-10-31T11:59:30.000Z",
+      refreshUntil: "2026-10-31T12:00:00.050Z"
+    });
+    const freshOk = row({
+      failed: false,
+      fetchedAt: "2026-10-31T11:59:30.000Z",
+      payload: {
+        events: [{ id: "cached-ok", title: "Visit", attendees: [], startIso: START, endIso: END }],
+        overflowed: false
+      }
+    });
+    const { store } = scriptStore({ reads: [freshFail, freshFail, freshOk], claims: [false] });
+    const live = vi.fn();
+    const page = await loadEventPageSnapshot({
+      businessId: BIZ,
+      provider: "google",
+      connectionId: "conn-after",
+      calendarId: "primary",
+      timeMin: START,
+      timeMax: END,
+      deps: deps(store, { forceRefresh: true, waitMs: 0, pollMs: 10 }),
+      fetch: live
+    });
+    expect(live).not.toHaveBeenCalled();
+    expect(page.events[0]?.id).toBe("cached-ok");
+  });
+
   it("gives up when the lease is held for the whole wait", async () => {
     const leased = row({ fetchedAt: null, refreshUntil: "2026-10-31T13:00:00.000Z" });
     const { store } = scriptStore({
@@ -969,6 +1107,18 @@ describe("loadListSnapshot", () => {
     }
     expect(listFetch).toHaveBeenCalledTimes(3);
 
+    const listThrew = scriptStore({ reads: [null], claims: [true] });
+    const afterThrow = await loadListSnapshot({
+      businessId: BIZ,
+      provider: "google",
+      connectionId: "list-throw",
+      deps: deps(listThrew.store),
+      fetch: async () => {
+        throw new Error("list down");
+      }
+    });
+    expect(afterThrow).toEqual({ kind: "primary", incomplete: true });
+
     const direct = await loadListSnapshot({
       businessId: BIZ,
       provider: "google",
@@ -1238,8 +1388,10 @@ describe("loadCaldavSnapshot", () => {
       deps: deps(huge.store),
       fetch: async () => ({ hits: tooMany, failed: false })
     });
-    expect(refused).toEqual({ hits: [], failed: true, overflowed: false });
-    expect(huge.saves[0]?.failed).toBe(true);
+    expect(refused.failed).toBe(true);
+    expect(refused.hits).toEqual([]);
+    expect(huge.saves[0]?.failed).toBe(false);
+    expect((huge.saves[0]?.payload as { hits: unknown[]; overflowed: boolean }).overflowed).toBe(true);
     expect((huge.saves[0]?.payload as { hits: unknown[] }).hits).toEqual([]);
 
     const partial = scriptStore({ reads: [null], claims: [true] });
@@ -1257,7 +1409,7 @@ describe("loadCaldavSnapshot", () => {
     });
     expect(incomplete.failed).toBe(true);
     expect(incomplete.hits).toEqual([]);
-    expect(partial.saves[0]?.failed).toBe(true);
+    expect(partial.saves[0]?.failed).toBe(false);
 
     const down = scriptStore({ reads: [null], claims: [true] });
     const failedFetch = await loadCaldavSnapshot({

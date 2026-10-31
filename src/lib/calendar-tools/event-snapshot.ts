@@ -14,6 +14,7 @@
  * token from the claim, so an expired owner cannot overwrite a newer one.
  */
 import type { CalendarEventInput } from "@/lib/ai-flows/trigger-eval";
+import { noteCalendarCircuitOutcome } from "@/lib/calendar-tools/calendar-circuit-store";
 import { logger } from "@/lib/logger";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 
@@ -47,6 +48,11 @@ export type CalendarReadDeps = {
   waitMs?: number;
   pollMs?: number;
   leaseMs?: number;
+  /**
+   * Skip a fresh row and read the provider. The circuit probe sets this
+   * so a cached failure cannot stand in for a live outcome.
+   */
+  forceRefresh?: boolean;
 };
 
 type SnapshotRow = {
@@ -68,6 +74,7 @@ type SnapshotClaim = {
   checkWindow: boolean;
   nowIso: string;
   token: string;
+  force?: boolean;
 };
 
 type SnapshotSave = {
@@ -189,7 +196,8 @@ function snapshotStoreFromClient(db: SnapshotDb): SnapshotStore {
         p_needed_start: input.neededStart ?? input.nowIso,
         p_needed_end: input.neededEnd ?? input.nowIso,
         p_check_window: input.checkWindow,
-        p_token: input.token
+        p_token: input.token,
+        p_force: input.force === true
       });
       if (error) throw new Error(error.message);
       return data === true;
@@ -290,10 +298,19 @@ type CoordinateInput = {
   deps?: CalendarReadDeps;
   fetch: (window: NeededWindow | null) => Promise<RawSnapshot>;
   payloadOk: (payload: unknown, failed: boolean) => boolean;
+  /** Event and CalDAV reads count. A calendar list does not. */
+  reportCircuit?: boolean;
 };
 
 async function coordinate(input: CoordinateInput): Promise<RawSnapshot> {
-  const key = `${input.businessId}\n${input.calendarKey}\n${dayBucket(input.needed)}`;
+  // A probe must not join a cache read that is already in flight. That
+  // read can return a fresh failure without calling the provider.
+  const key = [
+    input.businessId,
+    input.calendarKey,
+    dayBucket(input.needed),
+    input.deps?.forceRefresh ? "force" : "cache"
+  ].join("\n");
   const existing = flights.get(key);
   if (existing) return existing;
   let resolveFlight: ((result: RawSnapshot) => void) | null = null;
@@ -360,7 +377,8 @@ async function runCoordinate(input: CoordinateInput): Promise<RawSnapshot> {
         neededEnd: input.needed?.end ?? null,
         checkWindow: input.needed !== null,
         nowIso,
-        token
+        token,
+        force: deps?.forceRefresh === true
       });
       return { owned, token };
     } catch (err) {
@@ -414,7 +432,12 @@ async function runCoordinate(input: CoordinateInput): Promise<RawSnapshot> {
       : null;
     try {
       const raw = await input.fetch(window);
-      if (owned) await persist(raw, window, now().toISOString(), token);
+      if (owned) {
+        await persist(raw, window, now().toISOString(), token);
+        if (input.reportCircuit) {
+          await noteCalendarCircuitOutcome(input.businessId, !raw.failed, input.calendarKey);
+        }
+      }
       return raw;
     } catch (err) {
       logger.warn("calendar snapshot: provider read failed", {
@@ -423,7 +446,12 @@ async function runCoordinate(input: CoordinateInput): Promise<RawSnapshot> {
         error: errorText(err)
       });
       const failed = { failed: true, payload: null };
-      if (owned) await persist(failed, window, now().toISOString(), token);
+      if (owned) {
+        await persist(failed, window, now().toISOString(), token);
+        if (input.reportCircuit) {
+          await noteCalendarCircuitOutcome(input.businessId, false, input.calendarKey);
+        }
+      }
       return failed;
     }
   };
@@ -434,7 +462,7 @@ async function runCoordinate(input: CoordinateInput): Promise<RawSnapshot> {
       await sleep(pollMs);
       const nowMs = now().getTime();
       const row = await readSafe();
-      if (row && usable(row, nowMs)) return rawOf(row);
+      if (row && usable(row, nowMs) && !(deps?.forceRefresh && row.failed)) return rawOf(row);
       if (!leaseHeld(row, nowMs)) return null;
     }
     return null;
@@ -442,7 +470,7 @@ async function runCoordinate(input: CoordinateInput): Promise<RawSnapshot> {
 
   const first = await readSafe();
   const started = now();
-  if (first && usable(first, started.getTime())) return rawOf(first);
+  if (!deps?.forceRefresh && first && usable(first, started.getTime())) return rawOf(first);
 
   const claimed = await claimOnce(started.toISOString());
   if (claimed === null) return fetchOwned(false, "");
@@ -453,7 +481,7 @@ async function runCoordinate(input: CoordinateInput): Promise<RawSnapshot> {
 
   const after = await readSafe();
   const later = now();
-  if (after && usable(after, later.getTime())) return rawOf(after);
+  if (after && usable(after, later.getTime()) && !(deps?.forceRefresh && after.failed)) return rawOf(after);
   const again = await claimOnce(later.toISOString());
   if (again === null) return fetchOwned(false, "");
   if (again.owned) return fetchOwned(true, again.token);
@@ -555,6 +583,7 @@ export async function loadEventPageSnapshot(input: {
     calendarKey: eventKey(input.provider, input.connectionId, input.calendarId),
     needed,
     deps: input.deps,
+    reportCircuit: true,
     payloadOk: eventsPayloadOk,
     fetch: async (window) => {
       const page = await input.fetch(window!);
@@ -693,6 +722,9 @@ function hitsFromRaw(raw: RawSnapshot): { hits: CachedCalendarHit[]; failed: boo
     const hit = hitFromStored(item);
     if (hit) hits.push(hit);
   }
+  if (body.overflowed === true && hits.length === 0) {
+    return { hits: [], failed: true, overflowed: true };
+  }
   return {
     hits,
     failed: false,
@@ -736,6 +768,7 @@ export async function loadCaldavSnapshot(input: {
     calendarKey: caldavKey(input.connectionId),
     needed,
     deps: input.deps,
+    reportCircuit: true,
     payloadOk: hitsPayloadOk,
     fetch: async (window) => {
       const page = await input.fetch(window!);
@@ -744,7 +777,10 @@ export async function loadCaldavSnapshot(input: {
       }
       const hits = page.hits.map(storedHit).filter((hit) => hit !== null);
       if (page.overflowed === true || hits.length > CALDAV_SNAPSHOT_MAX_HITS) {
-        return { failed: true, payload: { hits: [], overflowed: true } };
+        // The provider answered. Do not store this as a failure: the circuit
+        // breaker would open on a reachable calendar. The empty overflow is
+        // still unreadable to the precheck, so the send is held.
+        return { failed: false, payload: { hits: [], overflowed: true } };
       }
       return { failed: false, payload: { hits, overflowed: false } };
     }
