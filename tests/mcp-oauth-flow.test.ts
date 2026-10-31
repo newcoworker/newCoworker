@@ -42,7 +42,7 @@ import type {
   McpOAuthClientRow,
   McpOAuthGrantRow
 } from "@/lib/mcp/oauth-store";
-import { formatRefreshToken, parseRefreshToken, sha256Hex } from "@/lib/mcp/oauth-tokens";
+import { formatRefreshToken, parseRefreshToken, sha256Hex, verifyIssuedMcpAccessToken } from "@/lib/mcp/oauth-tokens";
 
 const NOW = Date.parse("2026-10-13T12:00:00.000Z");
 const USER = { userId: "user-1", email: "owner@example.com" };
@@ -100,6 +100,7 @@ function memory() {
       if (!row || row.status !== fromStatus) return null;
       row.status = patch.status;
       if (patch.codeHash !== undefined) row.codeHash = patch.codeHash;
+      if (patch.sessionAal !== undefined) row.sessionAal = patch.sessionAal;
       return { ...row };
     },
     async insertGrant(input) {
@@ -115,7 +116,8 @@ function memory() {
         counter: input.counter,
         rotatedAt: input.rotatedAt,
         expiresAt: input.expiresAt,
-        revokedAt: null
+        revokedAt: null,
+        sessionAal: input.sessionAal ?? null
       };
       grants.set(row.id, row);
       return { ...row };
@@ -626,6 +628,76 @@ describe("token endpoint", () => {
   function creds(clientId: string) {
     return { clientId, clientSecret: null as string | null };
   }
+
+  it("freezes the approve-time session AAL onto the access token", async () => {
+    const { store, clientId, verifier, code } = await setup();
+    // No grant yet, so this still shows consent. Approve after MFA.
+    const { verifier: mfaVerifier, challenge } = pkce();
+    const started = await beginMcpAuthorization(
+      {
+        responseType: "code",
+        clientId,
+        redirectUri: REDIRECT,
+        codeChallenge: challenge,
+        codeChallengeMethod: "S256",
+        scope: "openid",
+        state: "mfa",
+        resource: "https://app.example/api/mcp"
+      },
+      { ...USER, sessionAal: "aal1" },
+      store.repo,
+      NOW
+    );
+    if (started.kind !== "consent") throw new Error("expected consent");
+    const approved = await decideMcpAuthorization(
+      started.authorizationId,
+      "approve",
+      { ...USER, sessionAal: "aal2" },
+      store.repo,
+      NOW
+    );
+    if (approved.kind !== "redirect") throw new Error("expected redirect");
+    const mfaCode = new URL(approved.url).searchParams.get("code");
+    const mfa = await handleMcpTokenRequest(
+      form({
+        grant_type: "authorization_code",
+        code: mfaCode ?? "",
+        redirect_uri: REDIRECT,
+        code_verifier: mfaVerifier,
+        resource: "https://app.example/api/mcp"
+      }),
+      creds(clientId),
+      "https://app.example",
+      store.repo,
+      NOW
+    );
+    expect(mfa.status).toBe(200);
+    expect(verifyIssuedMcpAccessToken(field(mfa, "access_token"), NOW)?.aal).toBe("aal2");
+    const refreshed = await handleMcpTokenRequest(
+      form({ grant_type: "refresh_token", refresh_token: field(mfa, "refresh_token") }),
+      creds(clientId),
+      "https://app.example",
+      store.repo,
+      NOW
+    );
+    expect(verifyIssuedMcpAccessToken(field(refreshed, "access_token"), NOW)?.aal).toBe("aal2");
+
+    // The earlier approval had no session level. That token is not MFA.
+    const issued = await handleMcpTokenRequest(
+      form({
+        grant_type: "authorization_code",
+        code,
+        redirect_uri: REDIRECT,
+        code_verifier: verifier,
+        resource: "https://app.example/api/mcp"
+      }),
+      creds(clientId),
+      "https://app.example",
+      store.repo,
+      NOW
+    );
+    expect(verifyIssuedMcpAccessToken(field(issued, "access_token"), NOW)?.aal).toBeNull();
+  });
 
   it("skips consent for a live grant, and errors if that approval loses the race", async () => {
     const { store, clientId, verifier, code } = await setup();

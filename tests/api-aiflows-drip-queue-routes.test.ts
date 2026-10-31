@@ -56,7 +56,9 @@ describe("drip queue routes", () => {
     expect(res.status).toBe(200);
     expect(body.ok).toBe(true);
     expect(body.data).toEqual({ flowId: FLOW, updated: 3, skipped: 1 });
-    expect(requireBusinessRole).toHaveBeenCalledWith(BIZ, "manage_aiflows");
+    expect(requireBusinessRole).toHaveBeenCalledWith(BIZ, "manage_aiflows", {
+      adminRequiresMfa: true
+    });
     expect(repaceFlowDrip).toHaveBeenCalledWith({ businessId: BIZ, flowId: FLOW });
   });
 
@@ -79,7 +81,9 @@ describe("drip queue routes", () => {
     const body = await res.json();
     expect(res.status).toBe(200);
     expect(body.data).toEqual({ flowId: FLOW, canceled: 2 });
-    expect(requireBusinessRole).toHaveBeenCalledWith(BIZ, "manage_aiflows");
+    expect(requireBusinessRole).toHaveBeenCalledWith(BIZ, "manage_aiflows", {
+      adminRequiresMfa: true
+    });
     expect(cancelQueuedFlowRuns).toHaveBeenCalledWith({
       businessId: BIZ,
       flowId: FLOW,

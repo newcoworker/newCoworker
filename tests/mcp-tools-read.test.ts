@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/lib/mcp/auth", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/mcp/auth")>();
@@ -37,6 +37,7 @@ import {
   getContactTool,
   getSmsThreadTool,
   listBusinessesTool,
+  readTools,
   listCallTranscriptsTool,
   listRecentEventsTool,
   listTasksTool,
@@ -54,7 +55,7 @@ const AUTH = { userId: "user-1", email: "owner@biz.com" };
 /** Chainable PostgREST-style fake resolving to `terminal`. */
 function chain(terminal: unknown) {
   const c: Record<string, unknown> = {};
-  for (const m of ["select", "insert", "eq", "neq", "in", "is", "order", "limit", "filter", "or", "gte"]) {
+  for (const m of ["select", "insert", "eq", "neq", "in", "is", "order", "limit", "filter", "or", "gte", "ilike"]) {
     c[m] = vi.fn(() => c);
   }
   c.maybeSingle = vi.fn(async () => terminal);
@@ -90,6 +91,113 @@ describe("list_businesses", () => {
       { business_id: "biz-1", name: "One", tier: "starter", role: "owner" },
       { business_id: "biz-2", name: "Two", tier: "standard", role: "staff" }
     ]);
+  });
+});
+
+const searchPlatformBusinessesTool = readTools.find((tool) => tool.name === "search_platform_businesses");
+if (!searchPlatformBusinessesTool) throw new Error("missing search_platform_businesses");
+
+describe("search_platform_businesses", () => {
+  const ADMIN = "platform-admin@example.com";
+  const adminAuth = {
+    userId: "admin-1",
+    email: ADMIN,
+    client: "claude" as const,
+    aal: "aal2" as const
+  };
+  const OTHER = "22222222-2222-4222-8222-222222222222";
+
+  afterEach(() => {
+    delete process.env.ADMIN_EMAIL;
+  });
+
+  it("refuses every non-admin, including a forged isAdmin flag, before querying", async () => {
+    process.env.ADMIN_EMAIL = ADMIN;
+    const spoof = { ...AUTH, client: "claude" as const, isAdmin: true } as typeof AUTH;
+    await expect(runTool(searchPlatformBusinessesTool, { query: "ba" }, spoof)).rejects.toThrow(
+      /Only the platform admin/
+    );
+    // Same email, no connector client (the dashboard bridge shape): still refused.
+    await expect(
+      runTool(searchPlatformBusinessesTool, { query: "ba" }, { userId: "admin-1", email: ADMIN })
+    ).rejects.toThrow(/Only the platform admin/);
+    expect(serviceClientMock).not.toHaveBeenCalled();
+  });
+
+  it("matches a name fragment literally, including LIKE metacharacters", async () => {
+    process.env.ADMIN_EMAIL = ADMIN;
+    const rows = [
+      { id: "biz-1", name: "BA Fitness" },
+      { id: "biz-2", name: null }
+    ];
+    const c = chain({ data: rows, error: null });
+    serviceClientMock.mockReturnValue({ from: vi.fn(() => c) });
+    const result = await runTool(
+      searchPlatformBusinessesTool,
+      { query: "a_b%c\\d", limit: 20 },
+      { ...adminAuth, email: "Platform-Admin@example.com" }
+    );
+    expect(c.ilike).toHaveBeenCalledWith("name", "%a\\_b\\%c\\\\d%");
+    expect(c.eq).not.toHaveBeenCalled();
+    expect(c.limit).toHaveBeenCalledWith(21);
+    expect(result).toEqual({
+      businesses: [
+        { business_id: "biz-1", name: "BA Fitness" },
+        { business_id: "biz-2", name: null }
+      ],
+      truncated: false
+    });
+  });
+
+  it("looks up a business id exactly and reports a truncated page", async () => {
+    process.env.ADMIN_EMAIL = ADMIN;
+    const rows = [
+      { id: OTHER, name: "One" },
+      { id: "biz-2", name: "Two" },
+      { id: "biz-3", name: "Three" }
+    ];
+    const c = chain({ data: rows, error: null });
+    serviceClientMock.mockReturnValue({ from: vi.fn(() => c) });
+    const result = await runTool(
+      searchPlatformBusinessesTool,
+      { query: OTHER, limit: 2 },
+      adminAuth
+    );
+    expect(c.eq).toHaveBeenCalledWith("id", OTHER);
+    expect(c.ilike).not.toHaveBeenCalled();
+    expect(c.limit).toHaveBeenCalledWith(3);
+    expect(result).toEqual({
+      businesses: [
+        { business_id: OTHER, name: "One" },
+        { business_id: "biz-2", name: "Two" }
+      ],
+      truncated: true
+    });
+  });
+
+  it("clamps the page size and treats a null page as empty", async () => {
+    process.env.ADMIN_EMAIL = ADMIN;
+    const c = chain({ data: null, error: null });
+    serviceClientMock.mockReturnValue({ from: vi.fn(() => c) });
+    const result = await runTool(
+      searchPlatformBusinessesTool,
+      { query: "ba", limit: 100 },
+      adminAuth
+    );
+    expect(c.limit).toHaveBeenCalledWith(26);
+    expect(result).toEqual({ businesses: [], truncated: false });
+  });
+
+  it("does not leak a database error to the caller", async () => {
+    process.env.ADMIN_EMAIL = ADMIN;
+    const c = chain({ data: null, error: { message: "boom secret" } });
+    serviceClientMock.mockReturnValue({ from: vi.fn(() => c) });
+    await expect(
+      runTool(searchPlatformBusinessesTool, { query: "ba" }, adminAuth)
+    ).rejects.toThrow(/Could not search businesses/);
+    await expect(
+      runTool(searchPlatformBusinessesTool, { query: "ba" }, adminAuth)
+    ).rejects.not.toThrow(/boom secret/);
   });
 });
 

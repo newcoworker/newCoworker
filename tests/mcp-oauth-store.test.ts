@@ -173,7 +173,8 @@ describe("authorizations", () => {
     codeChallengeMethod: "S256",
     codeHash: null,
     status: "pending" as const,
-    expiresAt: "2026-10-14T00:00:00.000Z"
+    expiresAt: "2026-10-14T00:00:00.000Z",
+    sessionAal: null
   };
 
   it("inserts, reads, and finds by code hash", async () => {
@@ -217,6 +218,30 @@ describe("authorizations", () => {
     results = [{ data: { ...AUTH, status: "denied" }, error: null }];
     await transitionMcpOAuthAuthorization("ncwoa_1", "pending", { status: "denied" });
     expect(ops.find((op) => op.method === "update")?.args[0]).toEqual({ status: "denied" });
+
+    ops.length = 0;
+    results = [{ data: { ...AUTH, status: "approved", session_aal: "aal2" }, error: null }];
+    const mfa = await transitionMcpOAuthAuthorization("ncwoa_1", "pending", {
+      status: "approved",
+      sessionAal: "aal2"
+    });
+    expect(mfa?.sessionAal).toBe("aal2");
+    expect(ops.find((op) => op.method === "update")?.args[0]).toEqual({
+      status: "approved",
+      session_aal: "aal2"
+    });
+
+    ops.length = 0;
+    results = [{ data: { ...AUTH, status: "approved", session_aal: null }, error: null }];
+    const unknown = await transitionMcpOAuthAuthorization("ncwoa_1", "pending", {
+      status: "approved",
+      sessionAal: null
+    });
+    expect(unknown?.sessionAal).toBeNull();
+    expect(ops.find((op) => op.method === "update")?.args[0]).toEqual({
+      status: "approved",
+      session_aal: null
+    });
 
     results = [{ data: null, error: null }];
     expect(await transitionMcpOAuthAuthorization("ncwoa_1", "pending", { status: "consumed" })).toBeNull();

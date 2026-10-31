@@ -1,7 +1,8 @@
 /**
  * Re-pace one flow's queued drip sends.
  *
- * Owners and admins (requireBusinessRole manage_aiflows). Recomputes slots
+ * Owners, and the platform admin only after MFA (hasAdminMfa via
+ * requireBusinessRole manage_aiflows). Recomputes slots
  * for queued step-0 drip runs of THIS flow only, in created_at order, spaced
  * by the flow's interval, starting now or at the next open window. Runs past
  * step 0, follow-up holds, and other flows are not touched.
@@ -25,7 +26,7 @@ export async function POST(request: Request, { params }: Ctx) {
       return errorResponse("VALIDATION_ERROR", "id is invalid");
     }
     const body = bodySchema.parse(await request.json());
-    await requireBusinessRole(body.businessId, "manage_aiflows");
+    await requireBusinessRole(body.businessId, "manage_aiflows", { adminRequiresMfa: true });
     const result = await repaceFlowDrip({ businessId: body.businessId, flowId: id });
     return successResponse({
       flowId: result.flowId,

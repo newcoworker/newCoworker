@@ -10,6 +10,7 @@
 
 import { NextResponse } from "next/server";
 import { getAuthUser } from "@/lib/auth";
+import { signedInMcpUser } from "@/lib/mcp/browser-session";
 import { decideMcpAuthorization, supabaseMcpOAuthRepo } from "@/lib/mcp/oauth-flow";
 import { isMcpOAuthAuthorizationId } from "@/lib/mcp/oauth-tokens";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
@@ -48,10 +49,17 @@ export async function POST(request: Request) {
         { status: 400 }
       );
     }
+    const sessionUser = await signedInMcpUser();
+    if (!sessionUser) {
+      return NextResponse.json(
+        { error: "UNAUTHORIZED", message: "Sign in to continue" },
+        { status: 401 }
+      );
+    }
     const outcome = await decideMcpAuthorization(
       authorizationId,
       decision,
-      { userId: user.userId, email: user.email },
+      sessionUser,
       supabaseMcpOAuthRepo(),
       Date.now()
     );
