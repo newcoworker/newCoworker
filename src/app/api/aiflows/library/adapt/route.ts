@@ -68,7 +68,7 @@ export async function POST(request: Request) {
 
     const db = await createSupabaseServiceClient();
     const [{ data: business }, { data: members }] = await Promise.all([
-      db.from("businesses").select("phone").eq("id", body.businessId).maybeSingle(),
+      db.from("businesses").select("phone, timezone").eq("id", body.businessId).maybeSingle(),
       db
         .from("ai_flow_team_members")
         .select("name")
@@ -84,7 +84,8 @@ export async function POST(request: Request) {
       ownerPhone: (business?.phone as string | null | undefined) ?? null,
       ownerEmail: user.email,
       employeeNames: (members ?? []).map((m) => m.name as string).filter(Boolean),
-      instructions: body.instructions
+      instructions: body.instructions,
+      businessTimezone: (business?.timezone as string | null | undefined) ?? null
     });
 
     let raw: string;

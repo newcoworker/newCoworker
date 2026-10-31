@@ -9,11 +9,24 @@
  * output is NEVER trusted/executed without full schema validation.
  */
 
+import {
+  FLOW_TIMEZONE_LAST_RESORT,
+  normalizeBusinessTimezone
+} from "@/lib/ai-flows/editor-timezone";
+
 /** System instruction describing the exact AiFlow definition contract for Gemini. */
 export const FLOW_COMPILE_SYSTEM_PROMPT = [
   "You convert a business owner's plain-English description into a strict JSON",
   '"AiFlow" automation definition. Output ONLY the JSON object, no prose, no',
   "code fences.",
+  "",
+  "Timezone examples below (America/Phoenix, and America/Toronto on the sleep",
+  "step) are SHAPE ONLY. They are not a default and they are not this",
+  "business's zone. Read the BUSINESS TIMEZONE line in the user message and",
+  "emit that IANA zone on every timezone field. Never emit America/Phoenix",
+  "unless BUSINESS TIMEZONE names America/Phoenix. When BUSINESS TIMEZONE",
+  "says none on file, omit timezone on a birthday trigger and use",
+  `${FLOW_TIMEZONE_LAST_RESORT} for every other timezone field.`,
   "",
   "Schema:",
   "{",
@@ -399,13 +412,40 @@ export function buildAvailableMailboxesBlock(mailboxes: CompileMailboxOption[]):
   ].join("\n");
 }
 
+/**
+ * Tells the model which zone to emit. Example JSON in the system prompt
+ * still shows America/Phoenix and America/Toronto so the field shape is
+ * visible, and this line is what stops the model from copying those zones
+ * onto a tenant that does not live there.
+ */
+function flowCompileTimezoneLine(timezone?: string | null): string {
+  const zone = normalizeBusinessTimezone(timezone);
+  if (zone) {
+    return (
+      `BUSINESS TIMEZONE: ${zone}. Every timezone field you emit must be this ` +
+      "IANA zone. Example zones in the schema (America/Phoenix, America/Toronto) " +
+      "show the shape of the field only. Do not copy an example zone unless this " +
+      "line names that same zone."
+    );
+  }
+  return (
+    "BUSINESS TIMEZONE: (none on file). Example zones in the schema " +
+    "(America/Phoenix, America/Toronto) show the shape of the field only. " +
+    "Do not copy them. Omit timezone on a birthday trigger. For every other " +
+    `timezone field use ${FLOW_TIMEZONE_LAST_RESORT}.`
+  );
+}
+
 export function buildFlowCompileUserText(
   description: string,
   documents: CompileDocumentOption[] = [],
   agents: CompileAgentOption[] = [],
-  mailboxes: CompileMailboxOption[] = []
+  mailboxes: CompileMailboxOption[] = [],
+  businessTimezone?: string | null
 ): string {
   return [
+    flowCompileTimezoneLine(businessTimezone),
+    "",
     buildAvailableDocumentsBlock(documents),
     "",
     buildAvailableAgentsBlock(agents),
@@ -429,8 +469,11 @@ export function buildFlowRepairUserText(input: {
   documents?: CompileDocumentOption[];
   agents?: CompileAgentOption[];
   mailboxes?: CompileMailboxOption[];
+  businessTimezone?: string | null;
 }): string {
   return [
+    flowCompileTimezoneLine(input.businessTimezone),
+    "",
     "Your previous automation definition FAILED validation. Fix ONLY the",
     "problems listed below and return the FULL corrected JSON definition",
     "(same schema contract; output only the JSON object).",
@@ -493,6 +536,7 @@ export function buildFlowAdaptUserText(input: {
   ownerEmail?: string | null;
   employeeNames?: string[];
   instructions?: string;
+  businessTimezone?: string | null;
 }): string {
   const lines = [
     "Adapt the following AiFlow definition for a new business. Keep its structure",
@@ -505,6 +549,7 @@ export function buildFlowAdaptUserText(input: {
     "",
     "New business details:"
   ];
+  lines.push(flowCompileTimezoneLine(input.businessTimezone));
   lines.push(`- Owner phone: ${input.ownerPhone?.trim() || "(none on file)"}`);
   lines.push(`- Owner email: ${input.ownerEmail?.trim() || "(none on file)"}`);
   lines.push(
@@ -535,8 +580,11 @@ export function buildFlowEditUserText(input: {
   documents?: CompileDocumentOption[];
   agents?: CompileAgentOption[];
   mailboxes?: CompileMailboxOption[];
+  businessTimezone?: string | null;
 }): string {
   return [
+    flowCompileTimezoneLine(input.businessTimezone),
+    "",
     `Edit the business's EXISTING AiFlow automation named "${input.currentName}".`,
     "Apply ONLY the requested changes below and build the FULL updated",
     "definition (same schema contract), which you will return under the",
@@ -671,8 +719,11 @@ export function buildFlowEditPatchUserText(input: {
   documents?: CompileDocumentOption[];
   agents?: CompileAgentOption[];
   mailboxes?: CompileMailboxOption[];
+  businessTimezone?: string | null;
 }): string {
   return [
+    flowCompileTimezoneLine(input.businessTimezone),
+    "",
     `Edit the business's EXISTING AiFlow automation named "${input.currentName}".`,
     "Apply ONLY the requested changes. Return a STEP PATCH, not a full",
     "definition. The platform copies every step you omit, byte for byte,",

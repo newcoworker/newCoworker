@@ -13,6 +13,7 @@
  */
 import { STOP_SUFFIX } from "./ai_flows/compliance.ts";
 import { smsQuietDecision } from "./ai_flows/quiet_hours.ts";
+import { FLOW_TIMEZONE_LAST_RESORT } from "./flow_timezone_fallback.ts";
 
 export const FIRST_WEEK_DELAYS = [180, 1440, 2880, 4320, 5760, 7200, 8640, 10080] as const;
 
@@ -483,7 +484,7 @@ export function defaultFirstWeekCadence(input: {
     signupUrl: "",
     onboardingUrl: "",
     quietHours: {
-      timezone: input.timezone.trim() || "America/Phoenix",
+      timezone: input.timezone.trim() || FLOW_TIMEZONE_LAST_RESORT,
       resumeAt: "08:00",
       noSendAfter: "20:00"
     }
