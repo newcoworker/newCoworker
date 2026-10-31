@@ -27,6 +27,9 @@ create table public.aiflow_screenshot_retention (
   holder text,
   expires_at timestamptz,
   checkpoint_id text,
+  -- Authoritative screenshot sweep cursor. Written only while this row's
+  -- lease holder still matches, so a run that lost the lease cannot replace it.
+  resume_prefix text,
   details jsonb not null default '{}'::jsonb,
   updated_at timestamptz not null default now()
 );
@@ -104,4 +107,32 @@ comment on function public.try_acquire_aiflow_screenshot_sweep_lease(text, integ
   'Takes the aiflow screenshot sweep lease when it is free or expired. False when another holder still owns it.';
 
 comment on function public.release_aiflow_screenshot_sweep_lease(text) is
-  'Ends the aiflow screenshot sweep lease when the caller is the holder.';
+  'Ends the aiflow screenshot sweep lease when the caller is the holder. Does not clear resume_prefix.';
+
+create or replace function public.save_aiflow_screenshot_sweep_cursor(p_holder text, p_prefix text)
+returns boolean
+language plpgsql
+security definer
+set search_path = pg_catalog, public
+as $$
+begin
+  if p_holder is null or length(btrim(p_holder)) = 0 then
+    return false;
+  end if;
+  update public.aiflow_screenshot_retention
+  set resume_prefix = nullif(p_prefix, ''),
+      updated_at = pg_catalog.now()
+  where id = 'sweep-lease'
+    and holder = p_holder
+    and expires_at > pg_catalog.now();
+  return found;
+end;
+$$;
+
+revoke all on function public.save_aiflow_screenshot_sweep_cursor(text, text) from public;
+revoke all on function public.save_aiflow_screenshot_sweep_cursor(text, text) from anon;
+revoke all on function public.save_aiflow_screenshot_sweep_cursor(text, text) from authenticated;
+grant execute on function public.save_aiflow_screenshot_sweep_cursor(text, text) to service_role;
+
+comment on function public.save_aiflow_screenshot_sweep_cursor(text, text) is
+  'Stores the screenshot sweep cursor only when p_holder still owns an unexpired lease. Empty p_prefix clears it. A stale runner updates zero rows.';

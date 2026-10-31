@@ -659,6 +659,19 @@ describe("referenced screenshot scan", () => {
     expect(hoisted.createClient).toHaveBeenCalledTimes(1);
   });
 
+  it("excludes a box whose keyset page does not advance", async () => {
+    const db = makeDb({
+      onCentral: () => ({ data: [], error: null }),
+      onBusinesses: () => ({ data: [{ id: BIZ }], error: null })
+    });
+    hoisted.readMovedRows.mockResolvedValue(
+      Array.from({ length: 100 }, () => row("same", [shot(SHOT)]))
+    );
+    const scan = await loadLiveReferencedScreenshotPaths(() => false, db as never);
+    expect(scan.complete).toBe(true);
+    expect(scan.excludedBusinessIds).toEqual([BIZ]);
+  });
+
   it("excludes only the vps business whose box read failed", async () => {
     const db = makeDb({
       onCentral: () => ({ data: [row("c1", [shot(SHOT)])], error: null }),
@@ -820,7 +833,7 @@ describe("backfill gate, checkpoint, and send", () => {
       .filter((entry) => entry.op === "upsert")
       .map((entry) => entry.payload as { completed_at?: string | null; checkpoint_id?: string | null });
     expect(marked.some((payload) => payload.completed_at)).toBe(false);
-    expect(marked.some((payload) => payload.checkpoint_id === "e1")).toBe(true);
+    expect(marked.some((payload) => payload.checkpoint_id === "e1")).toBe(false);
   });
 
   it("reads the marker as unfinished when the row is absent", async () => {
@@ -895,7 +908,14 @@ describe("backfill gate, checkpoint, and send", () => {
   it("copies box rows, records a box failure, and does not mark a single business done", async () => {
     let boxCalls = 0;
     const db = makeDb({
-      onRetentionRead: () => ({ data: null, error: null }),
+      onRetentionRead: () => ({
+        data: {
+          completed_at: null,
+          checkpoint_id: null,
+          details: { missing: 3, failed: 9 }
+        },
+        error: null
+      }),
       onCentral: () => ({ data: [], error: null }),
       onBusinesses: () => ({ data: [{ id: BIZ }], error: null })
     });
@@ -915,6 +935,8 @@ describe("backfill gate, checkpoint, and send", () => {
     });
     expect(done.completed).toBe(true);
     expect(done.copied).toBe(1);
+    expect(done.failed).toBe(0);
+    expect(done.missing).toBe(0);
 
     hoisted.readMovedRows.mockImplementation(async () => {
       throw new Error("box down");
@@ -1125,5 +1147,132 @@ describe("backfill gate, checkpoint, and send", () => {
       }
     });
     expect(stringed.excludedBusinessIds).toEqual([BIZ]);
+  });
+
+  it("stops after the page cap and withholds the marker when verify excludes a box", async () => {
+    const capped = makeDb({
+      onRetentionRead: () => ({ data: null, error: null }),
+      onCentral: () => ({
+        data: Array.from({ length: 100 }, (_, index) =>
+          row(`p${index}`, [shot(`${BIZ}/${RUN}/p-${index}.jpg`)])
+        ),
+        error: null
+      }),
+      onBusinesses: () => ({ data: [], error: null })
+    });
+    const limited = await runEmailedScreenshotBackfill({
+      db: capped as never,
+      apply: true,
+      maxPages: 1,
+      store: {
+        download: async () => ({ data: new Uint8Array([1]), error: null }),
+        upload: async () => ({ error: null })
+      },
+      writeRow: async () => true
+    });
+    expect(limited.completed).toBe(false);
+    expect(limited.copied).toBe(100);
+
+    const boxCap = makeDb({
+      onRetentionRead: () => ({ data: null, error: null }),
+      onCentral: () => ({ data: [], error: null }),
+      onBusinesses: () => ({ data: [{ id: BIZ }], error: null })
+    });
+    const boxPaused = await runEmailedScreenshotBackfill({
+      db: boxCap as never,
+      apply: true,
+      maxPages: 1,
+      store: {
+        download: async () => ({ data: new Uint8Array([1]), error: null }),
+        upload: async () => ({ error: null })
+      },
+      writeRow: async () => true
+    });
+    expect(boxPaused.completed).toBe(false);
+    expect(boxPaused.copied).toBe(0);
+
+    hoisted.readMovedRows.mockResolvedValue([row("b1", [shot(SHOT)])]);
+    const boxMissing = makeDb({
+      onRetentionRead: () => ({ data: null, error: null }),
+      onCentral: () => ({ data: [], error: null }),
+      onBusinesses: () => ({ data: [{ id: BIZ }], error: null })
+    });
+    const missedOnBox = await runEmailedScreenshotBackfill({
+      db: boxMissing as never,
+      apply: true,
+      store: {
+        download: async () => ({ data: null, error: { message: "gone" } }),
+        upload: async () => ({ error: null })
+      },
+      writeRow: async () => true
+    });
+    expect(missedOnBox.missing).toBeGreaterThan(0);
+    expect(missedOnBox.completed).toBe(false);
+
+    let centralCalls = 0;
+    const incompleteVerify = makeDb({
+      onRetentionRead: () => ({ data: null, error: null }),
+      onCentral: () => {
+        centralCalls += 1;
+        if (centralCalls === 1) return { data: [], error: null };
+        return {
+          data: Array.from({ length: 100 }, () => row("same", [shot(SHOT)])),
+          error: null
+        };
+      },
+      onBusinesses: () => ({ data: [], error: null })
+    });
+    const unverified = await runEmailedScreenshotBackfill({
+      db: incompleteVerify as never,
+      apply: true,
+      store: {
+        download: async () => ({ data: new Uint8Array([1]), error: null }),
+        upload: async () => ({ error: null })
+      },
+      writeRow: async () => true
+    });
+    expect(unverified.remaining).toBe(-1);
+    expect(unverified.completed).toBe(false);
+
+    const budget = makeDb({
+      onRetentionRead: () => ({ data: null, error: null }),
+      onCentral: () => {
+        throw new Error("should not page");
+      }
+    });
+    const paused = await runEmailedScreenshotBackfill({
+      db: budget as never,
+      apply: true,
+      pastBudget: () => true,
+      store: {
+        download: async () => ({ data: null, error: null }),
+        upload: async () => ({ error: null })
+      },
+      writeRow: async () => true
+    });
+    expect(paused.completed).toBe(false);
+    expect(paused.copied).toBe(0);
+
+    let businessCalls = 0;
+    const excludedVerify = makeDb({
+      onRetentionRead: () => ({ data: null, error: null }),
+      onCentral: () => ({ data: [], error: null }),
+      onBusinesses: () => {
+        businessCalls += 1;
+        return { data: businessCalls === 1 ? [] : [{ id: BIZ }], error: null };
+      }
+    });
+    hoisted.readMovedRows.mockRejectedValue(new Error("box down"));
+    const blocked = await runEmailedScreenshotBackfill({
+      db: excludedVerify as never,
+      apply: true,
+      store: {
+        download: async () => ({ data: new Uint8Array([1]), error: null }),
+        upload: async () => ({ error: null })
+      },
+      writeRow: async () => true
+    });
+    expect(blocked.remaining).toBe(0);
+    expect(blocked.completed).toBe(false);
   });
 });

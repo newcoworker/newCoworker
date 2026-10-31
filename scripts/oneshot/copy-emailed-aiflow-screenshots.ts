@@ -6,10 +6,11 @@
  * then rewrites the attachment to the copy. New sends already do this.
  * This is the backfill for rows written before that.
  *
- * The daily screenshot sweep deletes nothing until this backfill writes its
- * completion marker, and it still skips any object email_log names after
- * that. The marker is written only when a full scan finds zero screenshot
- * references and this run had zero missing sources and zero failures.
+ * The nightly data-retention sweep runs this copy itself, a few pages per
+ * night, and writes the completion marker when a fresh scan finds zero
+ * screenshot references and every vps box answered. This script is an
+ * optional manual accelerator for the same work. The marker is not written
+ * from saved failure counts.
  *
  * Idempotent: a row already rewritten to the deterministic copy path is
  * not uploaded again. A missing source is left linked, counted as a

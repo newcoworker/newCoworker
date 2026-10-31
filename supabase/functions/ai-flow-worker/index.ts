@@ -9210,11 +9210,11 @@ async function deliverFlowEmail(
     storage_path: string;
     bucket: string;
   }[] = [];
-  // Copy (or refuse) the screenshot before any send. sendFlowEmailAfterScreenshot
-  // does not call its send callback when the copy throws or the source is gone,
-  // and the Resend fetch below lives in that callback.
-  let shot: FlowEmailScreenshot = { action: "omit" };
-  const gated = await sendFlowEmailAfterScreenshot({
+  // Copy (or refuse) the screenshot before any send. A copy failure throws
+  // out of this await, so the Resend fetch below does not run. The result is
+  // the return value: assigning it inside the callback would leave the outer
+  // binding narrowed to the initial "omit" for the type checker.
+  const shot: FlowEmailScreenshot = await sendFlowEmailAfterScreenshot({
     resolve: async () => {
       if (!action.attachScreenshot) return { action: "omit" };
       // The published path only. A folder listing would also see failure and
@@ -9240,13 +9240,10 @@ async function deliverFlowEmail(
         log: (message, details) => console.error(message, details)
       });
     },
-    send: async (ready) => {
-      shot = ready;
-      return ready;
-    }
+    send: async (ready) => ready
   });
-  if ("action" in gated && gated.action === "fail") {
-    return { kind: "fail", error: gated.error };
+  if (shot.action === "fail") {
+    return { kind: "fail", error: shot.error };
   }
   if (shot.action === "attach") {
     attachments.push({

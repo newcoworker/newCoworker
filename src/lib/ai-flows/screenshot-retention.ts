@@ -26,6 +26,7 @@
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { logger } from "@/lib/logger";
 import { screenshotRetainedForEmail } from "../../../supabase/functions/_shared/email_screenshot_copy.ts";
+import { emailedScreenshotBackfillFinished } from "@/lib/email/emailed-screenshot-copy";
 
 type ServiceClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -89,10 +90,6 @@ const BUDGET_MS = 60_000;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-const SWEEP_NAME = "data-retention-sweep";
-
-const RESUME_KEY = "screenshotsNextPrefix";
-
 type ScreenshotListEntry = {
   name: string;
   id: string | null;
@@ -134,6 +131,8 @@ export type ScreenshotPruneResult = {
   /** True when a cap or the time budget stopped the pass with prefixes left. */
   capped: boolean;
   errors: Array<{ prefix: string; message: string }>;
+  /** True when the emailed-screenshot backfill marker is absent. Nothing was deleted. */
+  blocked?: boolean;
 };
 
 type PruneOptions = {
@@ -247,33 +246,16 @@ function limitsFrom(
 }
 
 /**
- * The latest successful sweep that actually recorded a screenshot cursor.
- * A failed run stores `{}` and must not wipe a cursor written the night
- * before. A success from before this field existed has no key, which means
- * "start at the beginning", not "a finished pass".
+ * The cursor lives on the sweep-lease row, not on cron_sweep_runs. A summary
+ * written after the lease was released cannot move it. A missing row or an
+ * empty prefix means start at the beginning.
  */
-function resumePrefixFromSummary(summary: unknown): { present: boolean; prefix: string | null } {
-  if (typeof summary !== "object" || summary === null || Array.isArray(summary)) {
-    return { present: false, prefix: null };
-  }
-  const record = summary as Record<string, unknown>;
-  if (!Object.prototype.hasOwnProperty.call(record, RESUME_KEY)) {
-    return { present: false, prefix: null };
-  }
-  const value = record[RESUME_KEY];
-  if (typeof value === "string" && value.length > 0) return { present: true, prefix: value };
-  return { present: true, prefix: null };
-}
-
 async function loadResumePrefix(db: ServiceClient): Promise<string | null> {
   try {
     const { data, error } = await db
-      .from("cron_sweep_runs")
-      .select("summary")
-      .eq("sweep", SWEEP_NAME)
-      .eq("ok", true)
-      .order("finished_at", { ascending: false })
-      .limit(1)
+      .from("aiflow_screenshot_retention")
+      .select("resume_prefix")
+      .eq("id", "sweep-lease")
       .maybeSingle();
     if (error) {
       logger.warn("aiflow-screenshots retention: resume read failed; starting over", {
@@ -281,9 +263,8 @@ async function loadResumePrefix(db: ServiceClient): Promise<string | null> {
       });
       return null;
     }
-    const parsed = resumePrefixFromSummary(data?.summary);
-    if (!parsed.present) return null;
-    return parsed.prefix;
+    const value = (data as { resume_prefix?: unknown } | null)?.resume_prefix;
+    return typeof value === "string" && value.length > 0 ? value : null;
   } catch (err) {
     logger.warn("aiflow-screenshots retention: resume read failed; starting over", {
       error: errorMessage(err)
@@ -427,6 +408,23 @@ function isExpired(updatedAt: string | null, cutoffMs: number): boolean {
 }
 
 export async function pruneAiFlowScreenshots(opts?: PruneOptions): Promise<ScreenshotPruneResult> {
+  if (!(await emailedScreenshotBackfillFinished())) {
+    logger.info("aiflow-screenshots retention: backfill marker absent; nothing deleted");
+    return {
+      deleted: 0,
+      kept: 0,
+      businessesVisited: 0,
+      nextPrefix: opts?.startAfter ?? null,
+      capped: false,
+      blocked: true,
+      errors: [
+        {
+          prefix: AIFLOW_SCREENSHOT_BUCKET,
+          message: "emailed screenshot backfill has not finished; no screenshots deleted"
+        }
+      ]
+    };
+  }
   const deps = await resolvePruneDeps(opts);
   return runPrune(deps);
 }
@@ -643,12 +641,6 @@ async function runPrune(deps: Resolved): Promise<ScreenshotPruneResult> {
   return finish(null, false);
 }
 
-/** Latest saved screenshot cursor. Null when no successful run recorded one. */
-export async function loadScreenshotResumePrefix(): Promise<string | null> {
-  const db = await createSupabaseServiceClient();
-  return loadResumePrefix(db);
-}
-
 export async function tryAcquireScreenshotSweepLease(
   holder: string,
   db?: ServiceClient
@@ -666,4 +658,23 @@ export async function releaseScreenshotSweepLease(holder: string, db?: ServiceCl
   const client = db ?? (await createSupabaseServiceClient());
   const { error } = await client.rpc("release_aiflow_screenshot_sweep_lease", { p_holder: holder });
   if (error) throw new Error(`screenshot sweep lease release: ${error.message}`);
+}
+
+/**
+ * Writes the resume cursor only while `holder` still owns an unexpired lease.
+ * False means this run must not treat the cursor as saved. A stale runner
+ * updates zero rows.
+ */
+export async function saveScreenshotSweepCursor(
+  holder: string,
+  prefix: string | null,
+  db?: ServiceClient
+): Promise<boolean> {
+  const client = db ?? (await createSupabaseServiceClient());
+  const { data, error } = await client.rpc("save_aiflow_screenshot_sweep_cursor", {
+    p_holder: holder,
+    p_prefix: prefix ?? ""
+  });
+  if (error) throw new Error(`screenshot sweep cursor: ${error.message}`);
+  return data === true;
 }

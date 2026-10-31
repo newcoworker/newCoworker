@@ -15,13 +15,28 @@ vi.mock("@/lib/memory/kg-events", () => ({
 vi.mock("@/lib/marketing/ai-traffic", () => ({
   pruneAiTrafficEvents: vi.fn(async () => 0)
 }));
+vi.mock("@/lib/supabase/server", () => ({
+  createSupabaseServiceClient: vi.fn(async () => ({ storage: { from: () => ({}) } }))
+}));
 vi.mock("@/lib/email/emailed-screenshot-copy", () => ({
   loadLiveReferencedScreenshotPaths: vi.fn(async () => ({
     paths: new Set(),
     excludedBusinessIds: [],
     complete: true
   })),
-  emailedScreenshotBackfillFinished: vi.fn(async () => true)
+  emailedScreenshotBackfillFinished: vi.fn(async () => true),
+  runEmailedScreenshotBackfill: vi.fn(async () => ({
+    copied: 0,
+    unchanged: 0,
+    refused: 0,
+    missing: 0,
+    failed: 0,
+    remaining: 0,
+    completed: true,
+    excludedBusinessIds: []
+  })),
+  updateBoxEmailedScreenshotAttachments: vi.fn(),
+  writeEmailedScreenshotAttachments: vi.fn()
 }));
 vi.mock("@/lib/ai-flows/screenshot-retention", () => ({
   AIFLOW_SCREENSHOT_RETENTION_DAYS: 90,
@@ -35,7 +50,7 @@ vi.mock("@/lib/ai-flows/screenshot-retention", () => ({
   })),
   tryAcquireScreenshotSweepLease: vi.fn(async () => true),
   releaseScreenshotSweepLease: vi.fn(async () => {}),
-  loadScreenshotResumePrefix: vi.fn(async () => "saved-cursor")
+  saveScreenshotSweepCursor: vi.fn(async () => true)
 }));
 vi.mock("@/lib/logger", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
@@ -48,14 +63,15 @@ import { pruneExpiredContent } from "@/lib/privacy/retention";
 import { pruneKgRetrievalEvents } from "@/lib/memory/kg-events";
 import { pruneAiTrafficEvents } from "@/lib/marketing/ai-traffic";
 import {
-  loadScreenshotResumePrefix,
   pruneAiFlowScreenshots,
   releaseScreenshotSweepLease,
+  saveScreenshotSweepCursor,
   tryAcquireScreenshotSweepLease
 } from "@/lib/ai-flows/screenshot-retention";
 import {
   emailedScreenshotBackfillFinished,
-  loadLiveReferencedScreenshotPaths
+  loadLiveReferencedScreenshotPaths,
+  runEmailedScreenshotBackfill
 } from "@/lib/email/emailed-screenshot-copy";
 
 function makeRequest(): Request {
@@ -248,7 +264,9 @@ describe("api/internal/data-retention-sweep route", () => {
     expect(pruneAiFlowScreenshots).not.toHaveBeenCalled();
     expect(loadLiveReferencedScreenshotPaths).not.toHaveBeenCalled();
     expect(json.data.screenshotsDeleted).toBe(0);
-    expect(json.data.screenshotsNextPrefix).toBe("saved-cursor");
+    expect(json.data.screenshotsNextPrefix).toBeNull();
+    expect(runEmailedScreenshotBackfill).toHaveBeenCalled();
+    expect(saveScreenshotSweepCursor).not.toHaveBeenCalled();
     expect(json.data.errors).toEqual([
       {
         businessId: "aiflow-screenshots",
@@ -258,16 +276,39 @@ describe("api/internal/data-retention-sweep route", () => {
     expect(releaseScreenshotSweepLease).toHaveBeenCalledTimes(1);
   });
 
-  it("does not delete or replace the cursor when the sweep lease is held", async () => {
+  it("does not delete or write a cursor when the sweep lease is held", async () => {
     vi.mocked(listBusinessesWithRetention).mockResolvedValue([]);
     vi.mocked(tryAcquireScreenshotSweepLease).mockResolvedValueOnce(false);
     const json = await (await POST(makeRequest())).json();
     expect(pruneAiFlowScreenshots).not.toHaveBeenCalled();
+    expect(runEmailedScreenshotBackfill).not.toHaveBeenCalled();
+    expect(saveScreenshotSweepCursor).not.toHaveBeenCalled();
     expect(json.data.screenshotsDeleted).toBe(0);
-    expect(json.data.screenshotsNextPrefix).toBe("saved-cursor");
-    expect(loadScreenshotResumePrefix).toHaveBeenCalled();
+    expect(json.data.screenshotsNextPrefix).toBeNull();
     expect(releaseScreenshotSweepLease).not.toHaveBeenCalled();
     expect(json.data.errors[0].message).toBe("sweep lease held; no screenshots deleted");
+  });
+
+  it("does not save the cursor when this run no longer holds the lease", async () => {
+    vi.mocked(listBusinessesWithRetention).mockResolvedValue([]);
+    vi.mocked(pruneAiFlowScreenshots).mockResolvedValueOnce({
+      deleted: 1,
+      kept: 0,
+      businessesVisited: 1,
+      nextPrefix: "biz/run",
+      capped: true,
+      errors: []
+    });
+    vi.mocked(saveScreenshotSweepCursor).mockResolvedValueOnce(false);
+    const json = await (await POST(makeRequest())).json();
+    expect(saveScreenshotSweepCursor).toHaveBeenCalledWith(expect.any(String), "biz/run");
+    expect(json.data.errors).toContainEqual({
+      businessId: "aiflow-screenshots",
+      message: "screenshot cursor not saved; lease no longer held"
+    });
+    const saveOrder = vi.mocked(saveScreenshotSweepCursor).mock.invocationCallOrder[0];
+    const releaseOrder = vi.mocked(releaseScreenshotSweepLease).mock.invocationCallOrder[0];
+    expect(saveOrder).toBeLessThan(releaseOrder);
   });
 
   it("records an email reference scan throw without deleting screenshots", async () => {

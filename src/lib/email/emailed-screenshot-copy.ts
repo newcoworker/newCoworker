@@ -588,6 +588,9 @@ export async function runEmailedScreenshotBackfill(args: {
   writeRow: (row: EmailAttachmentRow, next: ScreenshotAttachmentRef[]) => Promise<boolean>;
   apply: boolean;
   businessId?: string | null;
+  /** Central plus box pages to copy this call. Omitted means no page cap. */
+  maxPages?: number;
+  pastBudget?: () => boolean;
   log?: (message: string, details: Record<string, unknown>) => void;
 }): Promise<EmailedScreenshotBackfillResult> {
   const log = args.log ?? (() => {});
@@ -624,15 +627,21 @@ export async function runEmailedScreenshotBackfill(args: {
   }
 
   const checkpoint = businessId ? emptyCheckpoint() : await readEmailedScreenshotCheckpoint(args.db);
-  addCopyCounts(totals, {
-    copied: checkpoint.copied,
-    unchanged: checkpoint.unchanged,
-    refused: checkpoint.refused,
-    missing: checkpoint.missing,
-    failed: checkpoint.failed
-  });
   let afterId = checkpoint.lastId;
+  let pages = 0;
+  let stoppedEarly = false;
+  const maxPages = args.maxPages ?? Number.POSITIVE_INFINITY;
+  const pastBudget = args.pastBudget ?? (() => false);
+  const stopBeforePage = () => {
+    if (pastBudget() || pages >= maxPages) {
+      stoppedEarly = true;
+      return true;
+    }
+    pages += 1;
+    return false;
+  };
   for (;;) {
+    if (stopBeforePage()) break;
     const page = await readCentralScreenshotEmailPage(args.db, afterId, EMAILED_SCREENSHOT_PAGE);
     const summary = await applyEmailedScreenshotCopies({
       rows: scope(page),
@@ -642,68 +651,87 @@ export async function runEmailedScreenshotBackfill(args: {
       log
     });
     addCopyCounts(totals, summary);
+    if (summary.missing > 0 || summary.failed > 0) {
+      stoppedEarly = true;
+      break;
+    }
     if (page.length === 0) break;
     const next = nextAfterId(page, afterId);
     if (!next) {
       totals.failed += 1;
+      stoppedEarly = true;
       break;
     }
     afterId = next;
     if (!businessId) {
-      await writeEmailedScreenshotCheckpoint(args.db, { ...totals, lastId: afterId });
+      await writeEmailedScreenshotCheckpoint(args.db, { ...emptyCheckpoint(), lastId: afterId });
     }
     if (page.length < EMAILED_SCREENSHOT_PAGE) break;
   }
 
-  const businesses = businessId ? [businessId] : await listVpsBusinessIds(args.db);
-  for (const id of businesses) {
-    let boxAfter: string | null = null;
-    for (;;) {
-      let page: EmailAttachmentRow[];
-      try {
-        page = await readBoxScreenshotEmailPage(id, boxAfter, EMAILED_SCREENSHOT_PAGE);
-      } catch (err) {
-        excludedBusinessIds.push(id);
-        totals.failed += 1;
-        log("emailed screenshot copy: box scan failed", {
-          businessId: id,
-          error: err instanceof Error ? err.message : String(err)
+  if (!stoppedEarly) {
+    const businesses = businessId ? [businessId] : await listVpsBusinessIds(args.db);
+    for (const id of businesses) {
+      let boxAfter: string | null = null;
+      for (;;) {
+        if (stopBeforePage()) break;
+        let page: EmailAttachmentRow[];
+        try {
+          page = await readBoxScreenshotEmailPage(id, boxAfter, EMAILED_SCREENSHOT_PAGE);
+        } catch (err) {
+          excludedBusinessIds.push(id);
+          totals.failed += 1;
+          stoppedEarly = true;
+          log("emailed screenshot copy: box scan failed", {
+            businessId: id,
+            error: err instanceof Error ? err.message : String(err)
+          });
+          break;
+        }
+        const summary = await applyEmailedScreenshotCopies({
+          rows: scope(page).filter(
+            (row) => retainedScreenshotPathsFromAttachments(row.business_id, row.attachments).length > 0
+          ),
+          store: args.store,
+          writeRow: args.writeRow,
+          apply: true,
+          log
         });
-        break;
+        addCopyCounts(totals, summary);
+        if (summary.missing > 0 || summary.failed > 0) {
+          stoppedEarly = true;
+          break;
+        }
+        if (page.length < EMAILED_SCREENSHOT_PAGE) break;
+        const next = nextAfterId(page, boxAfter);
+        if (!next) {
+          excludedBusinessIds.push(id);
+          totals.failed += 1;
+          stoppedEarly = true;
+          break;
+        }
+        boxAfter = next;
       }
-      const summary = await applyEmailedScreenshotCopies({
-        rows: scope(page).filter(
-          (row) => retainedScreenshotPathsFromAttachments(row.business_id, row.attachments).length > 0
-        ),
-        store: args.store,
-        writeRow: args.writeRow,
-        apply: true,
-        log
-      });
-      addCopyCounts(totals, summary);
-      if (page.length < EMAILED_SCREENSHOT_PAGE) break;
-      const next = nextAfterId(page, boxAfter);
-      if (!next) {
-        excludedBusinessIds.push(id);
-        totals.failed += 1;
-        break;
-      }
-      boxAfter = next;
+      if (stoppedEarly) break;
     }
   }
 
-  if (businessId) {
+  if (businessId || stoppedEarly) {
     return { ...totals, remaining: -1, completed: false, excludedBusinessIds };
   }
   const verify = await listAllEmailedScreenshotRows(() => false, args.db);
   const remaining = verify.complete ? verify.rows.length : -1;
-  const completed =
+  const fresh =
+    verify.complete &&
     remaining === 0 &&
-    excludedBusinessIds.length === 0 &&
+    verify.excludedBusinessIds.length === 0 &&
+    excludedBusinessIds.length === 0;
+  const completed =
+    fresh &&
     (await markEmailedScreenshotBackfillComplete(args.db, {
-      missing: totals.missing,
-      failed: totals.failed,
-      remaining,
+      missing: 0,
+      failed: 0,
+      remaining: 0,
       details: { ...totals, remaining }
     }));
   return { ...totals, remaining, completed, excludedBusinessIds };

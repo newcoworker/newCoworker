@@ -6,16 +6,20 @@ vi.mock("@/lib/supabase/server", () => ({
 vi.mock("@/lib/logger", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }
 }));
+vi.mock("@/lib/email/emailed-screenshot-copy", () => ({
+  emailedScreenshotBackfillFinished: vi.fn(async () => true)
+}));
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { logger } from "@/lib/logger";
+import { emailedScreenshotBackfillFinished } from "@/lib/email/emailed-screenshot-copy";
 import {
   AIFLOW_SCREENSHOT_BUCKET,
   AIFLOW_SCREENSHOT_RETENTION_DAYS,
   listStoredFileNames,
-  loadScreenshotResumePrefix,
   pruneAiFlowScreenshots,
   releaseScreenshotSweepLease,
+  saveScreenshotSweepCursor,
   tryAcquireScreenshotSweepLease
 } from "@/lib/ai-flows/screenshot-retention";
 
@@ -112,6 +116,12 @@ function sweepQuery(result: { data: unknown; error: { message: string } | null }
   return builder;
 }
 
+function resumePrefixFromSummary(summary: unknown): string | null {
+  if (!summary || typeof summary !== "object" || Array.isArray(summary)) return null;
+  const value = (summary as Record<string, unknown>).screenshotsNextPrefix;
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
 function clientWith(opts: {
   summary?: unknown;
   error?: { message: string } | null;
@@ -119,7 +129,7 @@ function clientWith(opts: {
   storageFrom?: (bucket: string) => unknown;
 }) {
   const query = sweepQuery({
-    data: opts.summary === undefined ? null : { summary: opts.summary },
+    data: opts.summary === undefined ? null : { resume_prefix: resumePrefixFromSummary(opts.summary) },
     error: opts.error ?? null
   });
   return {
@@ -658,10 +668,7 @@ describe("pruneAiFlowScreenshots", () => {
     expect(result.deleted).toBe(1);
     expect(bucket.files.has("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212/step-1.jpg")).toBe(true);
     expect(bucket.files.has("ffffffff-ffff-4fff-8fff-ffffffffffff/12121212-1212-4121-8121-121212121212/step-1.jpg")).toBe(false);
-    expect(wired.query.eq).toHaveBeenCalledWith("sweep", "data-retention-sweep");
-    expect(wired.query.eq).toHaveBeenCalledWith("ok", true);
-    expect(wired.query.order).toHaveBeenCalledWith("finished_at", { ascending: false });
-    expect(wired.query.limit).toHaveBeenCalledWith(1);
+    expect(wired.query.eq).toHaveBeenCalledWith("id", "sweep-lease");
     expect(AIFLOW_SCREENSHOT_BUCKET).toBe("aiflow-screenshots");
     expect(AIFLOW_SCREENSHOT_RETENTION_DAYS).toBe(90);
 
@@ -1118,22 +1125,36 @@ describe("pruneAiFlowScreenshots", () => {
     expect(await tryAcquireScreenshotSweepLease("holder")).toBe(true);
     await releaseScreenshotSweepLease("holder");
 
-    const sweepDb = {
-      from: () => ({
-        select: () => ({
-          eq: () => ({
-            eq: () => ({
-              order: () => ({
-                limit: () => ({
-                  maybeSingle: async () => ({ data: null, error: null })
-                })
-              })
-            })
-          })
-        })
-      })
-    };
-    vi.mocked(createSupabaseServiceClient).mockResolvedValue(sweepDb as never);
-    expect(await loadScreenshotResumePrefix()).toBeNull();
+    const stale = { rpc: vi.fn(async () => ({ data: false, error: null })) };
+    expect(await saveScreenshotSweepCursor("lost", "biz/run", stale as never)).toBe(false);
+    const saved = { rpc: vi.fn(async () => ({ data: true, error: null })) };
+    expect(await saveScreenshotSweepCursor("holder", "biz/run", saved as never)).toBe(true);
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(saved as never);
+    expect(await saveScreenshotSweepCursor("holder", null)).toBe(true);
+    expect(saved.rpc).toHaveBeenCalledWith("save_aiflow_screenshot_sweep_cursor", {
+      p_holder: "holder",
+      p_prefix: ""
+    });
+    const cursorDown = { rpc: vi.fn(async () => ({ data: null, error: { message: "no" } })) };
+    await expect(saveScreenshotSweepCursor("holder", "biz/run", cursorDown as never)).rejects.toThrow(
+      "screenshot sweep cursor: no"
+    );
+
+  });
+
+  it("deletes nothing when the backfill marker is absent, even if files are old", async () => {
+    vi.mocked(emailedScreenshotBackfillFinished).mockResolvedValueOnce(false);
+    const bucket = memoryBucket([
+      { path: `${A}/${RUN}/step-1.jpg`, updated_at: older }
+    ]);
+    const result = await pruneAiFlowScreenshots({
+      at: AT,
+      storage: bucket.storage,
+      startAfter: null
+    });
+    expect(result.blocked).toBe(true);
+    expect(result.deleted).toBe(0);
+    expect(bucket.files.size).toBe(1);
+    expect(bucket.listCalls).toEqual([]);
   });
 });

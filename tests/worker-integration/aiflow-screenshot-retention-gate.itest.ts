@@ -70,6 +70,12 @@ describe("aiflow screenshot retention gate", () => {
     });
     expect(anonLease.error).not.toBeNull();
 
+    const saved = await authed.rpc("save_aiflow_screenshot_sweep_cursor", {
+      p_holder: HOLDER,
+      p_prefix: "biz/run"
+    });
+    expect(saved.error).not.toBeNull();
+
     const marker = await service.from("aiflow_screenshot_retention").upsert({
       id: MARKER,
       completed_at: new Date().toISOString(),

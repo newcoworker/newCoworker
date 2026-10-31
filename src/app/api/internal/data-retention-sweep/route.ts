@@ -23,16 +23,20 @@ import { pruneAiTrafficEvents } from "@/lib/marketing/ai-traffic";
 import { randomUUID } from "node:crypto";
 import {
   AIFLOW_SCREENSHOT_RETENTION_DAYS,
-  loadScreenshotResumePrefix,
   pruneAiFlowScreenshots,
   releaseScreenshotSweepLease,
+  saveScreenshotSweepCursor,
   tryAcquireScreenshotSweepLease,
   type ScreenshotPruneResult
 } from "@/lib/ai-flows/screenshot-retention";
 import {
   emailedScreenshotBackfillFinished,
-  loadLiveReferencedScreenshotPaths
+  loadLiveReferencedScreenshotPaths,
+  runEmailedScreenshotBackfill,
+  updateBoxEmailedScreenshotAttachments,
+  writeEmailedScreenshotAttachments
 } from "@/lib/email/emailed-screenshot-copy";
+import { createSupabaseServiceClient } from "@/lib/supabase/server";
 
 /**
  * Screenshot work must stop in time for this handler to write
@@ -40,6 +44,9 @@ import {
  * content prune that already ran, and sits under the 150s ceiling.
  */
 const SCREENSHOT_DEADLINE_FROM_START_MS = 110_000;
+
+/** Central and box pages of emailed screenshots copied on one sweep night. */
+const SCREENSHOT_BACKFILL_PAGES_PER_RUN = 4;
 
 // A fleet-wide sweep does many small deletes (and box round-trips for
 // residency tenants); pin the Vercel ceiling like the other sweeps.
@@ -131,32 +138,74 @@ async function runSweep(request: Request): Promise<Response> {
   let leased = false;
   try {
     const deadlineAt = startedAt + SCREENSHOT_DEADLINE_FROM_START_MS;
+    const pastBudget = () => Date.now() >= deadlineAt;
     leased = await tryAcquireScreenshotSweepLease(leaseHolder);
     if (!leased) {
-      screenshots.nextPrefix = await loadScreenshotResumePrefix();
+      // Do not write screenshotsNextPrefix. A stale echo would land in
+      // cron_sweep_runs after this handler returns, and the lease row is the
+      // cursor that the next night actually reads.
       errors.push({
         businessId: "aiflow-screenshots",
         message: "sweep lease held; no screenshots deleted"
       });
-    } else if (!(await emailedScreenshotBackfillFinished())) {
-      screenshots.nextPrefix = await loadScreenshotResumePrefix();
-      errors.push({
-        businessId: "aiflow-screenshots",
-        message: "emailed screenshot backfill has not finished; no screenshots deleted"
-      });
     } else {
-      const scan = await loadLiveReferencedScreenshotPaths(() => Date.now() >= deadlineAt);
-      if (!scan.complete) {
-        screenshots.nextPrefix = await loadScreenshotResumePrefix();
+      const db = await createSupabaseServiceClient();
+      const backfill = await runEmailedScreenshotBackfill({
+        db,
+        apply: true,
+        maxPages: SCREENSHOT_BACKFILL_PAGES_PER_RUN,
+        pastBudget,
+        store: {
+          async download(bucket, path) {
+            const { data, error } = await db.storage.from(bucket).download(path);
+            if (error || !data) return { data: null, error: { message: error?.message ?? "no data" } };
+            return { data: new Uint8Array(await data.arrayBuffer()), error: null };
+          },
+          async upload(bucket, path, bytes, contentType) {
+            const { error } = await db.storage.from(bucket).upload(path, bytes, {
+              contentType,
+              upsert: true
+            });
+            return { error: error ? { message: error.message } : null };
+          }
+        },
+        writeRow: (row, next) =>
+          writeEmailedScreenshotAttachments(db, row, next, updateBoxEmailedScreenshotAttachments),
+        log: (message, details) => logger.warn(message, details)
+      });
+      if (backfill.excludedBusinessIds.length > 0 || backfill.failed > 0 || backfill.missing > 0) {
         errors.push({
           businessId: "aiflow-screenshots",
-          message: "email reference scan did not finish; no screenshots deleted"
+          message: "emailed screenshot backfill paused; no screenshots deleted this run"
         });
+      }
+      if (await emailedScreenshotBackfillFinished()) {
+        const scan = await loadLiveReferencedScreenshotPaths(pastBudget);
+        if (!scan.complete) {
+          errors.push({
+            businessId: "aiflow-screenshots",
+            message: "email reference scan did not finish; no screenshots deleted"
+          });
+        } else {
+          screenshots = await pruneAiFlowScreenshots({
+            deadlineAt,
+            retainPaths: scan.paths,
+            excludeBusinessIds: new Set(scan.excludedBusinessIds)
+          });
+          if (!screenshots.blocked) {
+            const saved = await saveScreenshotSweepCursor(leaseHolder, screenshots.nextPrefix);
+            if (!saved) {
+              errors.push({
+                businessId: "aiflow-screenshots",
+                message: "screenshot cursor not saved; lease no longer held"
+              });
+            }
+          }
+        }
       } else {
-        screenshots = await pruneAiFlowScreenshots({
-          deadlineAt,
-          retainPaths: scan.paths,
-          excludeBusinessIds: new Set(scan.excludedBusinessIds)
+        errors.push({
+          businessId: "aiflow-screenshots",
+          message: "emailed screenshot backfill has not finished; no screenshots deleted"
         });
       }
     }
