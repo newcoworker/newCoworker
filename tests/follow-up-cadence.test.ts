@@ -10,6 +10,7 @@ import {
   hqDecayCadence,
   parseLeadFollowUpCadence
 } from "@/lib/follow-up/cadence";
+import { FLOW_TIMEZONE_LAST_RESORT } from "../supabase/functions/_shared/flow_timezone_fallback";
 import {
   DECAY_DELAYS,
   FIRST_WEEK_DELAYS,
@@ -118,7 +119,7 @@ describe("builders", () => {
   it("falls back to a usable brand, sender, and timezone", () => {
     const blank = defaultFirstWeekCadence({ timezone: "  ", brand: "  " });
     expect(blank.touches[0].smsBody).toContain("it's us from us");
-    expect(blank.quietHours.timezone).toBe("America/Phoenix");
+    expect(blank.quietHours.timezone).toBe(FLOW_TIMEZONE_LAST_RESORT);
     const signupOnly = buildLeadFollowUpCadence({
       preset: "first_week",
       brand: "Northwind",

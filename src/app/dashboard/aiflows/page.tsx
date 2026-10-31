@@ -34,7 +34,7 @@ export default async function AiFlowsPage({ searchParams }: Props) {
   const activeBusinessId = await resolveActiveBusinessIdForAction(user, "manage_aiflows");
   const { data: businesses } = await db
     .from("businesses")
-    .select("id, business_type, tier, vps_size")
+    .select("id, business_type, tier, vps_size, timezone")
     .in("id", activeBusinessId ? [activeBusinessId] : [])
     .order("created_at", { ascending: false })
     .limit(1);
@@ -42,6 +42,7 @@ export default async function AiFlowsPage({ searchParams }: Props) {
   const businessType = (businesses?.[0]?.business_type as string | null | undefined) ?? null;
   const businessTier = (businesses?.[0]?.tier as string | null | undefined) ?? null;
   const businessVpsSize = (businesses?.[0]?.vps_size as string | null | undefined) ?? null;
+  const businessTimezone = (businesses?.[0]?.timezone as string | null | undefined) ?? null;
   const webhooksEnabled = webhooksAllowedForTier(businessTier);
   const outboundAiCallsEnabled = outboundAiCallsAllowedForTier(businessTier);
   const browseActionEnabled = browseActionRefusal(businessTier, businessVpsSize) === null;
@@ -135,6 +136,7 @@ export default async function AiFlowsPage({ searchParams }: Props) {
           browseActionEnabled={browseActionEnabled}
           initialDismissedCards={dismissedCards}
           calendarPausedCopy={calendarPausedCopy}
+          businessTimezone={businessTimezone}
         />
       )}
     </div>
