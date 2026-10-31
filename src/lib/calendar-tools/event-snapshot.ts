@@ -715,6 +715,9 @@ function hitsFromRaw(raw: RawSnapshot): { hits: CachedCalendarHit[]; failed: boo
     const hit = hitFromStored(item);
     if (hit) hits.push(hit);
   }
+  if (body.overflowed === true && hits.length === 0) {
+    return { hits: [], failed: true, overflowed: true };
+  }
   return {
     hits,
     failed: false,
@@ -767,7 +770,10 @@ export async function loadCaldavSnapshot(input: {
       }
       const hits = page.hits.map(storedHit).filter((hit) => hit !== null);
       if (page.overflowed === true || hits.length > CALDAV_SNAPSHOT_MAX_HITS) {
-        return { failed: true, payload: { hits: [], overflowed: true } };
+        // The provider answered. Do not store this as a failure: the circuit
+        // breaker would open on a reachable calendar. The empty overflow is
+        // still unreadable to the precheck, so the send is held.
+        return { failed: false, payload: { hits: [], overflowed: true } };
       }
       return { failed: false, payload: { hits, overflowed: false } };
     }

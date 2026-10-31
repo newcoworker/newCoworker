@@ -1292,8 +1292,10 @@ describe("loadCaldavSnapshot", () => {
       deps: deps(huge.store),
       fetch: async () => ({ hits: tooMany, failed: false })
     });
-    expect(refused).toEqual({ hits: [], failed: true, overflowed: false });
-    expect(huge.saves[0]?.failed).toBe(true);
+    expect(refused.failed).toBe(true);
+    expect(refused.hits).toEqual([]);
+    expect(huge.saves[0]?.failed).toBe(false);
+    expect((huge.saves[0]?.payload as { hits: unknown[]; overflowed: boolean }).overflowed).toBe(true);
     expect((huge.saves[0]?.payload as { hits: unknown[] }).hits).toEqual([]);
 
     const partial = scriptStore({ reads: [null], claims: [true] });
@@ -1311,7 +1313,7 @@ describe("loadCaldavSnapshot", () => {
     });
     expect(incomplete.failed).toBe(true);
     expect(incomplete.hits).toEqual([]);
-    expect(partial.saves[0]?.failed).toBe(true);
+    expect(partial.saves[0]?.failed).toBe(false);
 
     const down = scriptStore({ reads: [null], claims: [true] });
     const failedFetch = await loadCaldavSnapshot({
