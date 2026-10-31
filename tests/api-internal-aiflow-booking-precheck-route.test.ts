@@ -57,6 +57,18 @@ describe("api/internal/aiflow-booking-precheck route", () => {
     expect(bookingPrecheckForRun).toHaveBeenCalledWith(BIZ, RUN);
   });
 
+  it("asks a circuit probe to refresh the calendar snapshot", async () => {
+    vi.mocked(bookingPrecheckForRun).mockResolvedValue({
+      booked: false,
+      jumpedRuns: 0,
+      reason: "no_booking_found",
+      calendarUnread: false
+    });
+    const res = await POST(req({ businessId: BIZ, runId: RUN, probe: true }));
+    expect(res.status).toBe(200);
+    expect(bookingPrecheckForRun).toHaveBeenCalledWith(BIZ, RUN, { forceCalendarRefresh: true });
+  });
+
   it("maps a thrown check failure to the standard error contract", async () => {
     vi.mocked(bookingPrecheckForRun).mockRejectedValue(new Error("db down"));
     const res = await POST(req({ businessId: BIZ, runId: RUN }));

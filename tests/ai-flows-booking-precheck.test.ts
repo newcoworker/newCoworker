@@ -47,6 +47,7 @@ import {
   PRECHECK_INVITEE_FETCH_CAP,
   type BookingPrecheckDeps
 } from "@/lib/ai-flows/booking-precheck";
+import { searchWorkspaceCalendars } from "@/lib/calendar-tools/event-search";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { recordSystemLog } from "@/lib/db/system-logs";
 import { logger } from "@/lib/logger";
@@ -260,6 +261,26 @@ describe("bookingPrecheckForRun gating", () => {
         days: 14
       })
     );
+  });
+
+  it("refreshes the calendar snapshot when this run is the circuit probe", async () => {
+    const quiet = deps({ resolveConnection: vi.fn().mockResolvedValue(null) });
+    await bookingPrecheckForRun(BIZ, RUN, quiet, stdDb());
+    expect(searchWorkspaceCalendars).toHaveBeenCalledWith(BIZ, expect.any(Object), {
+      useSnapshot: true,
+      forceRefresh: false
+    });
+    vi.mocked(searchWorkspaceCalendars).mockClear();
+    await bookingPrecheckForRun(
+      BIZ,
+      RUN,
+      deps({ resolveConnection: vi.fn().mockResolvedValue(null), forceCalendarRefresh: true }),
+      stdDb()
+    );
+    expect(searchWorkspaceCalendars).toHaveBeenCalledWith(BIZ, expect.any(Object), {
+      useSnapshot: true,
+      forceRefresh: true
+    });
   });
 
   it("looks ahead as far as Book up to, and 14 days when the page has no setting", async () => {

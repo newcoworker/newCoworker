@@ -156,22 +156,26 @@ export function noteCircuitFailure(
 }
 
 /**
- * A success clears the streak only for the key that was failing.
- * A healthy calendar must not wipe failures recorded for a different one.
- * An open breaker closes when that failing key recovers.
+ * While the breaker is still closed, a success clears the streak only for
+ * the key that was failing. A healthy calendar must not wipe failures
+ * recorded for a different one. Once it is open or half-open, any success
+ * closes it, including a probe that read a different calendar because the
+ * failing one is gone.
  */
 export function noteCircuitSuccess(
   row: CircuitView,
   calendarKey: string
 ): { row: CircuitView; closed: boolean; changed: boolean } {
+  if (row.state === "open" || row.state === "half_open") {
+    return { closed: true, changed: true, row: emptyCircuit() };
+  }
   if (row.failingKey !== null && row.failingKey !== calendarKey) {
     return { row, closed: false, changed: false };
   }
-  const closed = row.state === "open" || row.state === "half_open";
-  if (!closed && row.failureCount === 0 && row.failingKey === null) {
+  if (row.failureCount === 0 && row.failingKey === null) {
     return { row, closed: false, changed: false };
   }
-  return { closed, changed: true, row: emptyCircuit() };
+  return { closed: false, changed: true, row: emptyCircuit() };
 }
 
 export type BulkCircuitDecision =

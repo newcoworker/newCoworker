@@ -291,6 +291,48 @@ describe("loadEventPageSnapshot", () => {
     expect(String(again.claims[0]?.calendarKey).length).toBeLessThanOrEqual(400);
   });
 
+  it("refreshes a fresh failure when the circuit probe asks", async () => {
+    const freshFail = row({
+      failed: true,
+      payload: { events: [], overflowed: false },
+      fetchedAt: "2026-10-31T11:59:30.000Z"
+    });
+    const cached = scriptStore({ reads: [freshFail] });
+    const skipped = vi.fn();
+    const quiet = await loadEventPageSnapshot({
+      businessId: BIZ,
+      provider: "google",
+      connectionId: "conn",
+      calendarId: "primary",
+      timeMin: START,
+      timeMax: END,
+      deps: deps(cached.store),
+      fetch: skipped
+    });
+    expect(skipped).not.toHaveBeenCalled();
+    expect(quiet.failed).toBe(true);
+
+    const forced = scriptStore({ reads: [freshFail], claims: [true] });
+    const live = vi.fn(async () => ({
+      events: [event({ id: "live" })],
+      failed: false,
+      overflowed: false
+    }));
+    const page = await loadEventPageSnapshot({
+      businessId: BIZ,
+      provider: "google",
+      connectionId: "conn-force",
+      calendarId: "primary",
+      timeMin: START,
+      timeMax: END,
+      deps: deps(forced.store, { forceRefresh: true }),
+      fetch: live
+    });
+    expect(live).toHaveBeenCalled();
+    expect(page.events[0]?.id).toBe("live");
+    expect(forced.claims[0]).toMatchObject({ force: true });
+  });
+
   it("gives up when the lease is held for the whole wait", async () => {
     const leased = row({ fetchedAt: null, refreshUntil: "2026-10-31T13:00:00.000Z" });
     const { store } = scriptStore({
