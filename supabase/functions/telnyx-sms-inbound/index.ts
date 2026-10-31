@@ -83,6 +83,7 @@ import {
   followUpPendingText,
   followUpRunAmbiguityText,
   followUpRunCandidatesFrom,
+  planFollowUpForRun,
   followUpSavedIdentityFrom,
   followUpStaffBlockedText,
   followUpStartInstantIso,
@@ -107,8 +108,11 @@ import {
 import {
   isBusinessOwnerPhone,
   loadStaffMatcher,
+  offerReplyStaffKind,
+  ownerAlertNumbers,
   type StaffMatcher
 } from "../_shared/ai_flows/staff_numbers.ts";
+import { saveLeadOnFirstSight } from "../_shared/ai_flows/lead_contact_sight.ts";
 import {
   enqueueContactEventRuns,
   holdQueuedContactRunsUntil
@@ -538,6 +542,15 @@ async function persistOfferReplyJob(args: {
   /** The confirmation text we actually sent back, or null when none was sent. */
   ackSent: string | null;
 }): Promise<void> {
+  let staffKind = args.staffKind;
+  if (staffKind !== "owner") {
+    try {
+      const ownerCheck = await isBusinessOwnerPhone(args.supabase, args.businessId, args.from);
+      staffKind = offerReplyStaffKind(args.staffKind, ownerCheck.owner && !ownerCheck.readFailed);
+    } catch (e) {
+      console.error("offer reply owner check", e);
+    }
+  }
   const ack = args.ackSent && args.ackSent.trim() ? args.ackSent : null;
   // Derive the channel from the stored envelope (rather than threading it
   // through every call site) so staff RCS replies get the right badge in the
@@ -552,7 +565,7 @@ async function persistOfferReplyJob(args: {
     status: "done",
     suppress_reply: true,
     customer_e164: args.from,
-    staff_kind: args.staffKind,
+    staff_kind: staffKind,
     staff_name: args.staffName?.trim() || null,
     assistant_reply_text: ack,
     outbound_idempotency_key: crypto.randomUUID(),
@@ -2417,12 +2430,20 @@ async function tryStaleOfferAck(args: StaleOfferAckArgs): Promise<Response | nul
     .not("context->routing", "is", null)
     .order("updated_at", { ascending: false })
     .limit(25);
+  let ownerE164s: string[] = [];
+  try {
+    const looked = await ownerAlertNumbers(supabase, businessId);
+    if (!looked.readFailed) ownerE164s = looked.numbers;
+  } catch (e) {
+    console.error("stale offer owner numbers", e);
+  }
   const stale = classifyStaleOfferReply({
     candidates: (staleRows as StaleOfferCandidate[] | null) ?? [],
     from,
     digit,
     nowMs: Date.now(),
-    windowMs: LATE_CLAIM_WINDOW_MS
+    windowMs: LATE_CLAIM_WINDOW_MS,
+    ownerE164s
   });
   if (!stale) return null;
 
@@ -2695,11 +2716,22 @@ async function tryFollowUpTag(args: FollowUpTagArgs): Promise<Response | null> {
       from,
       parsed,
       timeZone,
-      ack
+      ack,
+      staff,
+      eventId
     });
   }
   if (!target) {
-    return await tryPendingFollowUp({ supabase, businessId, from, parsed, timeZone, ack });
+    return await tryPendingFollowUp({
+      supabase,
+      businessId,
+      from,
+      parsed,
+      timeZone,
+      ack,
+      staff,
+      eventId
+    });
   }
   // An email-keyed contact has nothing to dial. When the paste includes a
   // phone, move that row onto the number (or onto the phone row that already
@@ -2715,9 +2747,34 @@ async function tryFollowUpTag(args: FollowUpTagArgs): Promise<Response | null> {
       name: parsed.name
     });
   }
-  // Already tagged: confirm rather than re-writing. A second write would emit
-  // a second tag_changed event and enroll the lead in a second cadence.
-  // A requested start date still holds the cadence that is already queued.
+  return await applyFollowUpTag({
+    supabase,
+    businessId,
+    eventId,
+    target,
+    startOn: parsed.startOn ?? "",
+    startAt,
+    ack
+  });
+}
+
+type FollowUpTagTarget = { contactId: string; name: string; phone: string; tags: string[] };
+
+/**
+ * Write the follow-up tag and start the cadence. An existing tag confirms
+ * instead of writing again, so one lead is not enrolled twice.
+ */
+async function applyFollowUpTag(args: {
+  // deno-lint-ignore no-explicit-any
+  supabase: any;
+  businessId: string;
+  eventId: string;
+  target: FollowUpTagTarget;
+  startOn: string;
+  startAt: string | null;
+  ack: (text: string, keySuffix: string) => Promise<Response>;
+}): Promise<Response> {
+  const { supabase, businessId, eventId, target, startOn, startAt, ack } = args;
   const already = target.tags.some((t) => t.trim().toLowerCase() === FOLLOW_UP_TAG.toLowerCase());
   if (already) {
     if (startAt) {
@@ -2729,14 +2786,15 @@ async function tryFollowUpTag(args: FollowUpTagArgs): Promise<Response | null> {
         FOLLOW_UP_TAG
       );
     }
-    return await ack(followUpAckText(target.name, parsed.startOn ?? ""), "fu-already");
+    return await ack(followUpAckText(target.name, startOn), "fu-already");
   }
 
   const nextTags = [...target.tags, FOLLOW_UP_TAG];
   const { error: updErr } = await supabase
     .from("contacts")
     .update({ tags: nextTags, updated_at: new Date().toISOString() })
-    .eq("id", target.contactId);
+    .eq("id", target.contactId)
+    .eq("business_id", businessId);
   if (updErr) {
     console.error("follow-up tag write", updErr);
     return await ack(
@@ -2744,8 +2802,6 @@ async function tryFollowUpTag(args: FollowUpTagArgs): Promise<Response | null> {
       "fu-error"
     );
   }
-  // The same chokepoint the dashboard tag editor and update_contact use, so
-  // the cadence flow starts identically however the tag was applied.
   await enqueueContactEventRuns(supabase, businessId, {
     kind: "tag_changed",
     contact: { e164: target.phone, name: target.name, tags: nextTags },
@@ -2754,16 +2810,16 @@ async function tryFollowUpTag(args: FollowUpTagArgs): Promise<Response | null> {
     dedupeKey: `ce:fu:${eventId}:${target.contactId}`,
     ...(startAt ? { notBeforeIso: startAt } : {})
   });
-  return await ack(followUpAckText(target.name, parsed.startOn ?? ""), "fu-ok");
+  return await ack(followUpAckText(target.name, startOn), "fu-ok");
 }
 
+type FollowUpRunQueryRow = FollowUpRunRow & { updated_at?: string };
+
 /**
- * Park a follow-up request on the live run that knows this lead.
- *
- * Reached only when no CONTACT matched, so it can never shadow the ordinary
- * path. Writing the marker is revision-gated the same way the claim and
- * unclaim replies are: the worker may be mid-step on this very run, and a
- * blind context write would clobber whatever it just recorded.
+ * Match a follow-up by name against live runs and runs finished in the last
+ * day. A saved phone does not prove a contact row exists. When the run has
+ * a phone or email and no contact, file the contact and apply the tag.
+ * A live run that still has neither is parked for the worker's upsert step.
  */
 async function tryPendingFollowUp(args: {
   // deno-lint-ignore no-explicit-any
@@ -2773,32 +2829,47 @@ async function tryPendingFollowUp(args: {
   parsed: FollowUpReply;
   timeZone: string;
   ack: (text: string, keySuffix: string) => Promise<Response>;
+  staff: StaffMatcher;
+  eventId: string;
 }): Promise<Response> {
-  const { supabase, businessId, from, parsed, timeZone, ack } = args;
-  const { data: runRows, error: runErr } = await supabase
+  const { supabase, businessId, from, parsed, timeZone, ack, staff, eventId } = args;
+  const since = finishedFollowUpSinceIso(Date.now());
+  const liveQuery = supabase
     .from("ai_flow_runs")
-    .select("id, status, revision, context")
+    .select("id, status, revision, context, updated_at")
     .eq("business_id", businessId)
-    // Every status a run can sit in while still holding a lead it has not
-    // filed yet. "done" is excluded on purpose: a finished run will never
-    // reach another upsert_customer step, so a marker on it could not fire.
-    // "running" is excluded too: the worker owns a claimed run, and a context
-    // write underneath it would be clobbered by its next persist.
+    // "running" stays out: the worker owns that row, and a context write
+    // underneath it would be clobbered by its next persist.
     .in("status", ["queued", "awaiting_agent", "awaiting_approval", "awaiting_reply"])
     .order("updated_at", { ascending: false })
     .limit(FOLLOW_UP_RUN_SCAN);
-  if (runErr) {
-    // "Could not check" is not "nothing to tag", and answering a failed read
-    // as "no lead" is the exact swallowed-error shape this whole change
-    // exists to fix. Ask for the retry instead (Bugbot, PR #1702).
-    console.error("follow-up live-run lookup", runErr);
+  const doneQuery = supabase
+    .from("ai_flow_runs")
+    .select("id, status, revision, context, updated_at")
+    .eq("business_id", businessId)
+    .eq("status", "done")
+    .gte("updated_at", since)
+    .order("updated_at", { ascending: false })
+    .limit(FOLLOW_UP_RUN_SCAN);
+  const [liveRes, doneRes] = await Promise.all([liveQuery, doneQuery]);
+  if (liveRes.error || doneRes.error) {
+    console.error("follow-up run lookup", liveRes.error ?? doneRes.error);
     return await ack(
       "Could not check the leads we're still working just now, so nothing was " +
         "marked for follow-up. Please try again.",
       "fu-pending-lookup-error"
     );
   }
-  const runCandidates = followUpRunCandidatesFrom((runRows ?? []) as FollowUpRunRow[]);
+  const merged = new Map<string, FollowUpRunQueryRow>();
+  for (const row of [...(liveRes.data ?? []), ...(doneRes.data ?? [])] as FollowUpRunQueryRow[]) {
+    if (!row?.id) continue;
+    const prior = merged.get(row.id);
+    if (!prior || (row.updated_at ?? "") > (prior.updated_at ?? "")) merged.set(row.id, row);
+  }
+  const runRows = [...merged.values()].sort((a, b) =>
+    (b.updated_at ?? "").localeCompare(a.updated_at ?? "")
+  );
+  const runCandidates = followUpRunCandidatesFrom(runRows);
   const runMatch = matchFollowUpRun(runCandidates, parsed.name);
   if (runMatch.kind === "none") {
     return await ack(followUpNoLeadText(parsed.name), "fu-none");
@@ -2810,8 +2881,116 @@ async function tryPendingFollowUp(args: {
     );
   }
   const target = runMatch.run;
-  // Already parked (a teammate texting "F" twice, as Amy did): confirm rather
-  // than rewriting, so a second ack never reads as a second enrollment.
+  let existing: ContactIdentityRow | null = null;
+  if (target.phone || target.email) {
+    try {
+      existing = await findContactByIdentity(supabase, businessId, target.phone, target.email);
+    } catch (e) {
+      console.error("follow-up run contact lookup", e);
+      return await ack(
+        "Could not look up that contact just now, so nothing was marked for follow-up. Please try again.",
+        "fu-lookup-error"
+      );
+    }
+  }
+  if (existing && isStaffContact(staff, existing)) {
+    return await ack(followUpStaffBlockedText(target.leadName || "that contact"), "fu-staff");
+  }
+  const plan = planFollowUpForRun({
+    status: target.status,
+    phone: target.phone,
+    email: target.email,
+    contactExists: Boolean(existing?.id)
+  });
+  const startAt = parsed.startOn ? followUpStartInstantIso(parsed.startOn, timeZone) : null;
+  if (plan === "tag_contact" && existing?.id) {
+    const filed = await applyPastedIdentity(supabase, existing, target.leadName, target.email);
+    return await applyFollowUpTag({
+      supabase,
+      businessId,
+      eventId,
+      target: filed,
+      startOn: parsed.startOn ?? "",
+      startAt,
+      ack
+    });
+  }
+  const targetRow = runRows.find((r) => r.id === target.runId);
+  if (!targetRow) {
+    console.error("follow-up park: run row vanished", target.runId);
+    return await ack(
+      "Could not note that follow-up request just now. Please try again.",
+      "fu-pending-lookup-error"
+    );
+  }
+  if (plan === "file_and_tag") {
+    const context =
+      targetRow.context && typeof targetRow.context === "object" ? { ...targetRow.context } : {};
+    const vars =
+      context.vars && typeof context.vars === "object"
+        ? { ...(context.vars as Record<string, unknown>) }
+        : {};
+    context.vars = vars;
+    const sight = await saveLeadOnFirstSight(supabase, {
+      businessId,
+      vars,
+      isStaff: async (phone) => staff.isStaff(phone, null)
+    });
+    if (sight.kind === "skipped") {
+      return await ack(followUpStaffBlockedText(target.leadName || "that contact"), "fu-staff");
+    }
+    if (sight.kind === "error" || sight.kind === "waiting") {
+      return await ack(
+        "Could not file that contact just now, so nothing was marked for follow-up. Please try again.",
+        "fu-error"
+      );
+    }
+    const contactId = sight.contactId;
+    const { error: stampErr } = await supabase
+      .from("ai_flow_runs")
+      .update({ context, updated_at: new Date().toISOString() })
+      .eq("id", target.runId)
+      .eq("business_id", businessId)
+      .eq("revision", target.revision);
+    if (stampErr) console.error("follow-up contact id stamp", stampErr);
+    let name = sight.kind === "saved" ? sight.name : target.leadName;
+    let phone = sight.kind === "saved" ? sight.phone : target.phone;
+    let tags = sight.kind === "saved" ? sight.tags : [];
+    if (sight.kind === "already") {
+      const { data: held, error: heldErr } = await supabase
+        .from("contacts")
+        .select("id, display_name, customer_e164, email, tags, type")
+        .eq("id", contactId)
+        .eq("business_id", businessId)
+        .maybeSingle();
+      if (heldErr || !held) {
+        console.error("follow-up filed contact reread", heldErr);
+        return await ack(
+          "Could not file that contact just now, so nothing was marked for follow-up. Please try again.",
+          "fu-error"
+        );
+      }
+      const row = held as ContactIdentityRow;
+      if (isStaffContact(staff, row)) {
+        return await ack(followUpStaffBlockedText(target.leadName || "that contact"), "fu-staff");
+      }
+      name = (row.display_name ?? "").trim() || target.leadName;
+      phone = (row.customer_e164 ?? "").trim() || target.phone;
+      tags = Array.isArray(row.tags) ? row.tags : [];
+    }
+    return await applyFollowUpTag({
+      supabase,
+      businessId,
+      eventId,
+      target: { contactId, name: name || target.leadName, phone, tags },
+      startOn: parsed.startOn ?? "",
+      startAt,
+      ack
+    });
+  }
+  if (plan !== "park") {
+    return await ack(followUpNoLeadText(parsed.name), "fu-none");
+  }
   if (target.alreadyPending) {
     return await ack(
       followUpPendingText(target.leadName, {
@@ -2821,25 +3000,10 @@ async function tryPendingFollowUp(args: {
       "fu-pending-already"
     );
   }
-  // Re-find the ROW, not just the candidate: the write below replaces the
-  // whole context column, so handing withPendingFollowUp an undefined context
-  // would blank a live run's vars, its resume marker and its routing included.
-  // The candidate came from these rows so this cannot miss, but a destructive
-  // write is the wrong place to rely on an invariant holding.
-  const targetRow = (runRows ?? []).find(
-    (r: { id: string }) => r.id === target.runId
-  ) as { context?: Record<string, unknown> | null } | undefined;
-  if (!targetRow) {
-    console.error("follow-up park: run row vanished", target.runId);
-    return await ack(
-      "Could not note that follow-up request just now. Please try again.",
-      "fu-pending-lookup-error"
-    );
-  }
   const { data: parked, error: parkErr } = await supabase
     .from("ai_flow_runs")
     .update({
-      context: withPendingFollowUp(targetRow.context, {
+      context: withPendingFollowUp(targetRow.context as Record<string, unknown> | null | undefined, {
         requestedBy: from,
         leadName: target.leadName,
         ...(parsed.startOn
@@ -2852,6 +3016,7 @@ async function tryPendingFollowUp(args: {
       updated_at: new Date().toISOString()
     })
     .eq("id", target.runId)
+    .eq("business_id", businessId)
     .eq("revision", target.revision)
     .select("id");
   if (parkErr) {

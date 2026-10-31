@@ -692,6 +692,12 @@ export type FollowUpRunCandidate = {
    * `queued` between reminder rounds.
    */
   claimState: FollowUpClaimState;
+  /** Real lead phone, or "" when the run has not saved one. */
+  phone: string;
+  /** Real lead email, or "". */
+  email: string;
+  /** ai_flow_runs.status, "" when the caller did not pass one. */
+  status: string;
 };
 
 export type FollowUpClaimState = "claimed" | "unclaimed" | "unknown";
@@ -745,17 +751,18 @@ function runClaimState(
 }
 
 /**
- * Which live runs name a lead we could park a follow-up request on.
+ * Which runs name a lead a follow-up request could be about.
  *
- * A run only qualifies when it names a lead AND has not already filed one: a
- * run whose `lead_phone` is a real number has, or is about to have, a contact
- * row, and the contact path is the correct one for it. Parking on a run that
- * already knows the number would make the request wait for a step that has
- * already run.
+ * A real `lead_phone` does not mean a contact row exists. HomeLight can know
+ * the number for hours before the flow's upsert step files it (Patrick Dobbs,
+ * Oct 31 2026). The caller checks the contacts table and files the row when
+ * it is missing. This list only drops a run that never named a lead.
  *
  * "none" is the flows' spelling of "not known yet" (an extraction that found
  * nothing writes the literal string), so it is read as absent, not as a name.
  * Order is preserved so the caller's newest-first query stays newest-first.
+ * Finished runs from the last day belong in that query too: name matching
+ * is not limited to a pasted phone or email.
  */
 export function followUpRunCandidatesFrom(
   rows: readonly FollowUpRunRow[]
@@ -765,18 +772,48 @@ export function followUpRunCandidatesFrom(
     const vars = r.context?.vars ?? {};
     const leadName = flowVarText(vars.lead_name) || flowVarText(vars.lead_first_name);
     if (!leadName) continue;
-    // Already has a number: its contact row exists or is one step away, so the
-    // ordinary contact match is the right path and this one would only delay.
-    if (flowVarText(vars.lead_phone)) continue;
     out.push({
       runId: r.id,
       revision: r.revision,
       leadName,
       alreadyPending: flowVarText(vars[FOLLOW_UP_PENDING_BY_VAR]) !== "",
-      claimState: runClaimState(r, vars)
+      claimState: runClaimState(r, vars),
+      phone: flowVarText(vars.lead_phone),
+      email: flowVarText(vars.lead_email).toLowerCase(),
+      status: (r.status ?? "").trim()
     });
   }
   return out;
+}
+
+const LIVE_FOLLOW_UP_STATUSES = [
+  "queued",
+  "awaiting_agent",
+  "awaiting_approval",
+  "awaiting_reply"
+] as const;
+
+export type FollowUpRunPlan = "tag_contact" | "file_and_tag" | "park" | "none";
+
+/**
+ * What to do with one matched run after the recent-contacts page missed.
+ *
+ * A contact row is tagged. A run that saved a phone or email and has no
+ * contact is filed, then tagged. A live run that still has neither is parked
+ * until the flow files it. A finished run with neither cannot be filed.
+ */
+export function planFollowUpForRun(args: {
+  status: string;
+  phone: string;
+  email: string;
+  contactExists: boolean;
+}): FollowUpRunPlan {
+  if (args.contactExists) return "tag_contact";
+  if (args.phone.trim() || args.email.trim()) return "file_and_tag";
+  if (LIVE_FOLLOW_UP_STATUSES.includes(args.status as (typeof LIVE_FOLLOW_UP_STATUSES)[number])) {
+    return "park";
+  }
+  return "none";
 }
 
 /**

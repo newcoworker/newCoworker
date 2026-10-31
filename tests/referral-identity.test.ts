@@ -75,6 +75,12 @@ describe("contact merge", () => {
     expect(isCoarsePostalAddress("85205-1234")).toBe(true);
     expect(isCoarsePostalAddress("123 Main St, Mesa, AZ 85205")).toBe(false);
     expect(isCoarsePostalAddress("PO Box 12, Mesa, AZ 85205")).toBe(false);
+    expect(isCoarsePostalAddress("85205")).toBe(true);
+    expect(isCoarsePostalAddress("Florence, AZ 85132")).toBe(true);
+    expect(isCoarsePostalAddress("12357 N Hohokam Rd, Florence, AZ 85132")).toBe(false);
+    expect(isCoarsePostalAddress("123456 N Hohokam Rd, Florence, AZ 85132")).toBe(false);
+    expect(isCoarsePostalAddress("123 Main St Unit 4B, Mesa, AZ 85205")).toBe(false);
+    expect(isCoarsePostalAddress("12357 N Hohokam Rd")).toBe(false);
   });
 
   it("keeps a real phone and a street, and lets found replace missing", () => {

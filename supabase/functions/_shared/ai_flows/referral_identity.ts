@@ -46,13 +46,21 @@ export function isEmptyExtracted(value: unknown): boolean {
 }
 
 /**
- * City and ZIP only. A street number (or a PO box number) makes it specific.
- * The ZIP and ZIP+4 are removed before the digit check so "Mesa, AZ 85205"
- * stays coarse and "123 Main St, Mesa, AZ 85205" does not.
+ * A ZIP is the trailing group after a two-letter state, with an optional
+ * ZIP+4. A 5-digit street number is not a ZIP: "12357 N Hohokam Rd" used to
+ * lose its street number and look like a city and ZIP (Patrick Dobbs,
+ * Oct 31 2026). A value that is only a ZIP is still coarse.
  */
+const TRAILING_STATE_ZIP = /(^|[\s,])([A-Za-z]{2})\s+\d{5}(?:-\d{4})?\s*$/;
+const ZIP_ONLY = /^\d{5}(?:-\d{4})?$/;
+
 export function isCoarsePostalAddress(value: string): boolean {
   if (isEmptyExtracted(value)) return true;
-  const withoutZip = value.replace(/\b\d{5}(?:-\d{4})?\b/g, " ");
+  const trimmed = value.trim();
+  if (ZIP_ONLY.test(trimmed)) return true;
+  const withoutZip = trimmed.replace(TRAILING_STATE_ZIP, (_match, lead: string, state: string) => {
+    return `${lead === "," ? ", " : lead}${state}`;
+  });
   return !/\d/.test(withoutZip);
 }
 

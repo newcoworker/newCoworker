@@ -1,0 +1,298 @@
+/**
+ * File a lead contact the moment a run knows who they are.
+ *
+ * HomeLight (and other referral flows) keep the phone, email, and name in
+ * run vars for a long time before an upsert_customer step, and that step
+ * often sits on a late branch. Patrick Dobbs (Oct 31 2026) had a name, a
+ * phone, and an email at 16:02 and no contact row until 18:16, so "F,
+ * Patrick Dobbs" could not find him.
+ *
+ * This writes one business-scoped contact and records its id on the run.
+ * It does not text, email, tag, or start a flow. A second caller for the
+ * same phone hits the unique (business_id, customer_e164) key and keeps
+ * the row that won.
+ */
+
+import { contactAliasOrFilter, emailContactKey, isFilterSafeEmail } from "../contact_key.ts";
+import { coerceDialableE164 } from "./engine.ts";
+import { isEmptyExtracted } from "./referral_identity.ts";
+import { referralDisplayNameUpgrade } from "./follow_up_reply.ts";
+
+// deno-lint-ignore no-explicit-any
+type AnyClient = any;
+
+/** Run var that holds the contact id once this lead has been filed. */
+const LEAD_CONTACT_ID_VAR = "__lead_contact_id";
+
+/**
+ * Phone we already refused because it belongs to the team. A later var
+ * with a different number is tried again.
+ */
+const STAFF_PHONE_VAR = "__lead_contact_staff_phone";
+
+export type LeadSightIdentity = {
+  name: string;
+  phone: string;
+  email: string;
+  key: string;
+};
+
+export type LeadSightResult =
+  | { kind: "waiting" }
+  | { kind: "already"; contactId: string }
+  | { kind: "skipped"; reason: "staff" }
+  | {
+      kind: "saved";
+      contactId: string;
+      name: string;
+      phone: string;
+      email: string;
+      tags: string[];
+    }
+  | { kind: "error"; message: string };
+
+type ContactRow = {
+  id?: string;
+  display_name?: string | null;
+  customer_e164?: string | null;
+  email?: string | null;
+  tags?: string[] | null;
+  type?: string | null;
+  name_source?: string | null;
+};
+
+const COLUMNS = "id, display_name, customer_e164, email, tags, type, name_source";
+
+function realName(vars: Record<string, unknown>): string {
+  for (const key of ["lead_name", "lead_first_name"]) {
+    const raw = vars[key];
+    if (typeof raw !== "string" || isEmptyExtracted(raw)) continue;
+    const name = raw.trim().replace(/\s+/g, " ");
+    const letters = name.replace(/[^A-Za-z]/g, "");
+    if (letters.length >= 2) return name;
+  }
+  return "";
+}
+
+function realEmail(value: unknown): string {
+  if (typeof value !== "string" || isEmptyExtracted(value)) return "";
+  const email = value.trim().toLowerCase();
+  if (!isFilterSafeEmail(email)) return "";
+  return email;
+}
+
+/**
+ * A lead we can file: a real name, plus a dialable phone or a real email.
+ * Placeholders and a one-letter name are not enough.
+ */
+function leadSightIdentity(
+  vars: Record<string, unknown> | null | undefined
+): LeadSightIdentity | null {
+  const bag = vars ?? {};
+  const name = realName(bag);
+  if (!name) return null;
+  const phoneRaw = typeof bag.lead_phone === "string" ? bag.lead_phone : "";
+  const phone =
+    !isEmptyExtracted(phoneRaw) ? coerceDialableE164(phoneRaw.trim()) ?? "" : "";
+  const email = realEmail(bag.lead_email);
+  const key = phone || emailContactKey(email) || "";
+  if (!key) return null;
+  return { name, phone, email, key };
+}
+
+function asRow(data: unknown): ContactRow | null {
+  if (!data || typeof data !== "object") return null;
+  const row = data as ContactRow;
+  return row.id ? row : null;
+}
+
+function tagsOf(row: ContactRow): string[] {
+  return Array.isArray(row.tags) ? row.tags.filter((tag) => typeof tag === "string") : [];
+}
+
+function savedFrom(row: ContactRow, fallbackName: string): LeadSightResult {
+  const id = row.id ?? "";
+  if (!id) return { kind: "error", message: "contact row has no id" };
+  return {
+    kind: "saved",
+    contactId: id,
+    name: (row.display_name ?? "").trim() || fallbackName,
+    phone: (row.customer_e164 ?? "").trim(),
+    email: (row.email ?? "").trim(),
+    tags: tagsOf(row)
+  };
+}
+
+async function findByPhone(
+  supabase: AnyClient,
+  businessId: string,
+  phone: string
+): Promise<ContactRow | null> {
+  const filter = contactAliasOrFilter(phone);
+  if (!filter) return null;
+  const { data, error } = await supabase
+    .from("contacts")
+    .select(COLUMNS)
+    .eq("business_id", businessId)
+    .or(filter)
+    .limit(1)
+    .maybeSingle();
+  if (error) throw error;
+  return asRow(data);
+}
+
+async function findByEmail(
+  supabase: AnyClient,
+  businessId: string,
+  email: string
+): Promise<ContactRow | null> {
+  const key = emailContactKey(email);
+  if (key) {
+    const { data, error } = await supabase
+      .from("contacts")
+      .select(COLUMNS)
+      .eq("business_id", businessId)
+      .eq("customer_e164", key)
+      .maybeSingle();
+    if (error) throw error;
+    if (asRow(data)) return asRow(data);
+  }
+  const { data, error } = await supabase.rpc("find_contact_by_lower_email", {
+    p_business_id: businessId,
+    p_email: email
+  });
+  if (error) throw error;
+  const row = Array.isArray(data) ? data[0] : data;
+  return asRow(row);
+}
+
+function isStaffType(row: ContactRow): boolean {
+  const type = (row.type ?? "").trim().toLowerCase();
+  return type === "owner" || type === "employee";
+}
+
+/**
+ * Fill a blank email, and replace an automatic abbreviation with the full
+ * name. A name the owner typed (name_source manual) is left alone, and so
+ * is an email that is already set.
+ */
+async function fillEmptyFields(
+  supabase: AnyClient,
+  businessId: string,
+  row: ContactRow,
+  identity: LeadSightIdentity
+): Promise<ContactRow> {
+  if (!row.id || isStaffType(row)) return row;
+  const patch: Record<string, string> = {};
+  const manual = (row.name_source ?? "").trim().toLowerCase() === "manual";
+  const current = (row.display_name ?? "").trim();
+  if (!manual) {
+    const upgraded = referralDisplayNameUpgrade(current, identity.name);
+    if (upgraded) patch.display_name = upgraded;
+    else if (!current) patch.display_name = identity.name;
+  }
+  if (!(row.email ?? "").trim() && identity.email) patch.email = identity.email;
+  if (Object.keys(patch).length === 0) return row;
+  const { error } = await supabase
+    .from("contacts")
+    .update({ ...patch, updated_at: new Date().toISOString() })
+    .eq("id", row.id)
+    .eq("business_id", businessId);
+  if (error) throw error;
+  return {
+    ...row,
+    display_name: patch.display_name ?? row.display_name,
+    email: patch.email ?? row.email
+  };
+}
+
+async function insertContact(
+  supabase: AnyClient,
+  businessId: string,
+  identity: LeadSightIdentity
+): Promise<{ row: ContactRow | null; raced: boolean }> {
+  const { data, error } = await supabase
+    .from("contacts")
+    .insert({
+      business_id: businessId,
+      customer_e164: identity.key,
+      display_name: identity.name,
+      email: identity.email || null,
+      type: "customer",
+      name_source: "auto"
+    })
+    .select(COLUMNS)
+    .maybeSingle();
+  if (!error) return { row: asRow(data), raced: false };
+  if ((error as { code?: string }).code === "23505") return { row: null, raced: true };
+  throw error;
+}
+
+/**
+ * Idempotently file this run's lead on this business.
+ *
+ * `isStaff` is asked only for a dialable phone. A thrown lookup is not
+ * treated as "not staff": the caller retries on the next step. A staff
+ * phone is remembered on the run so the same number is not checked again.
+ */
+export async function saveLeadOnFirstSight(
+  supabase: AnyClient,
+  args: {
+    businessId: string;
+    vars: Record<string, unknown>;
+    isStaff: (phone: string) => Promise<boolean>;
+  }
+): Promise<LeadSightResult> {
+  const existing =
+    typeof args.vars[LEAD_CONTACT_ID_VAR] === "string" ? args.vars[LEAD_CONTACT_ID_VAR].trim() : "";
+  if (existing) return { kind: "already", contactId: existing };
+
+  const identity = leadSightIdentity(args.vars);
+  if (!identity) return { kind: "waiting" };
+
+  if (identity.phone) {
+    const remembered =
+      typeof args.vars[STAFF_PHONE_VAR] === "string" ? args.vars[STAFF_PHONE_VAR].trim() : "";
+    if (remembered === identity.phone) return { kind: "skipped", reason: "staff" };
+    if (await args.isStaff(identity.phone)) {
+      args.vars[STAFF_PHONE_VAR] = identity.phone;
+      return { kind: "skipped", reason: "staff" };
+    }
+  }
+
+  try {
+    let row: ContactRow | null = null;
+    if (identity.phone) row = await findByPhone(supabase, args.businessId, identity.phone);
+    if (!row && identity.email) row = await findByEmail(supabase, args.businessId, identity.email);
+
+    if (row && isStaffType(row)) {
+      if (identity.phone) args.vars[STAFF_PHONE_VAR] = identity.phone;
+      return { kind: "skipped", reason: "staff" };
+    }
+
+    if (!row) {
+      const inserted = await insertContact(supabase, args.businessId, identity);
+      if (inserted.raced) {
+        row = identity.phone
+          ? await findByPhone(supabase, args.businessId, identity.phone)
+          : null;
+        if (!row && identity.email) row = await findByEmail(supabase, args.businessId, identity.email);
+      } else {
+        row = inserted.row;
+      }
+    }
+
+    if (!row?.id) return { kind: "error", message: "contact was not saved" };
+    if (isStaffType(row)) {
+      if (identity.phone) args.vars[STAFF_PHONE_VAR] = identity.phone;
+      return { kind: "skipped", reason: "staff" };
+    }
+
+    row = await fillEmptyFields(supabase, args.businessId, row, identity);
+    args.vars[LEAD_CONTACT_ID_VAR] = row.id;
+    return savedFrom(row, identity.name);
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    return { kind: "error", message };
+  }
+}

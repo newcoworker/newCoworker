@@ -64,9 +64,20 @@ function isEmptyExtracted(value: string): boolean {
   return t === "" || t === "none" || t === "n/a" || t === "na" || t === "null" || t === "unknown";
 }
 
+/**
+ * Lockstep with isCoarsePostalAddress in referral_identity.ts. A ZIP is only
+ * the trailing state plus ZIP (optional ZIP+4). A 5-digit street number stays.
+ */
+const TRAILING_STATE_ZIP = /(^|[\s,])([A-Za-z]{2})\s+\d{5}(?:-\d{4})?\s*$/;
+const ZIP_ONLY = /^\d{5}(?:-\d{4})?$/;
+
 function isCoarsePostalAddress(value: string): boolean {
   if (isEmptyExtracted(value)) return true;
-  const withoutZip = value.replace(/\b\d{5}(?:-\d{4})?\b/g, " ");
+  const trimmed = value.trim();
+  if (ZIP_ONLY.test(trimmed)) return true;
+  const withoutZip = trimmed.replace(TRAILING_STATE_ZIP, (_match, lead: string, state: string) => {
+    return `${lead === "," ? ", " : lead}${state}`;
+  });
   return !/\d/.test(withoutZip);
 }
 

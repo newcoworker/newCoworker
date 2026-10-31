@@ -233,6 +233,77 @@ describe("staleOfferAckText", () => {
     expect(t).toContain("next one");
   });
 
+  it("tells the owner a fallback lead is already theirs, with the contact details", () => {
+    const amy = "+16026951142";
+    const found = classifyStaleOfferReply({
+      candidates: [
+        row({
+          status: "done",
+          context: {
+            routing: {
+              tried: [amy, DAVE],
+              offered_log: [amy, DAVE],
+              owner_fallback_at_ms: NOW - 60_000,
+              owner_fallback_e164: amy
+            },
+            vars: {
+              lead_name: "Patrick Dobbs",
+              lead_phone: "+19709855973",
+              lead_email: "dobbs.3@hotmail.com",
+              lead_address: "12357 N Hohokam Rd, Florence, AZ 85132"
+            }
+          }
+        })
+      ],
+      from: amy,
+      digit: "1",
+      nowMs: NOW,
+      windowMs: DAY_MS,
+      ownerE164s: [amy]
+    });
+    expect(found?.kind).toBe("returned_to_sender");
+    const text = staleOfferAckText(found!);
+    expect(text).toContain("already yours");
+    expect(text).toContain("Patrick Dobbs");
+    expect(text).toContain("+19709855973");
+    expect(text).toContain("dobbs.3@hotmail.com");
+    expect(text).not.toContain("next one");
+  });
+
+  it("points at the dashboard when the fallback lead has no saved details", () => {
+    const text = staleOfferAckText({
+      runId: "r",
+      kind: "returned_to_sender",
+      claimedName: ""
+    });
+    expect(text).toContain("already yours");
+    expect(text).toContain("dashboard");
+    expect(text).not.toContain("next one");
+  });
+
+  it("still tells a teammate the lead moved on after owner fallback", () => {
+    const amy = "+16026951142";
+    const found = classifyStaleOfferReply({
+      candidates: [
+        row({
+          routing: {
+            tried: [GABBY, amy],
+            offered_log: [GABBY, amy],
+            owner_fallback_at_ms: NOW - 60_000,
+            owner_fallback_e164: amy
+          }
+        })
+      ],
+      from: GABBY,
+      digit: "1",
+      nowMs: NOW,
+      windowMs: DAY_MS,
+      ownerE164s: [amy]
+    });
+    expect(found?.kind).toBe("moved_on");
+    expect(staleOfferAckText(found!)).toContain("next one");
+  });
+
   it("teaches the bare-1 yank for a lead live with another teammate", () => {
     const t = staleOfferAckText({ runId: "r", kind: "live_with_other", claimedName: "" });
     expect(t).toContain("with another teammate right now");

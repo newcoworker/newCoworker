@@ -39,9 +39,19 @@ export type StaleOfferOutcome = {
    * moved_on, nobody has claimed it but the offer left the sender
    *                     (escalated to the next agent, or back with the owner).
    */
-  kind: "claimed_by_sender" | "claimed_by_other" | "live_with_other" | "moved_on";
+  kind:
+    | "claimed_by_sender"
+    | "claimed_by_other"
+    | "live_with_other"
+    | "moved_on"
+    | "returned_to_sender";
   /** Roster name of the claimer for claimed_by_other ("" when unknown). */
   claimedName: string;
+  /** Present when the lead was handed back to this sender. */
+  leadName?: string;
+  leadPhone?: string;
+  leadEmail?: string;
+  leadAddress?: string;
 };
 
 /**
@@ -57,14 +67,57 @@ export type StaleOfferOutcome = {
  *     live-claim path upstream owns that reply; if it declined to consume it,
  *     the digit meant something else).
  */
+function storedDetail(vars: Record<string, unknown> | undefined, key: string): string {
+  const raw = vars?.[key];
+  if (typeof raw !== "string") return "";
+  const text = raw.trim();
+  if (!text || /^(none|n\/a|na|unknown|null)$/i.test(text)) return "";
+  return text;
+}
+
+function leadDetails(context: Record<string, unknown> | null): {
+  leadName: string;
+  leadPhone: string;
+  leadEmail: string;
+  leadAddress: string;
+} {
+  const vars =
+    context?.vars && typeof context.vars === "object"
+      ? (context.vars as Record<string, unknown>)
+      : undefined;
+  return {
+    leadName: storedDetail(vars, "lead_name") || storedDetail(vars, "lead_first_name"),
+    leadPhone: storedDetail(vars, "lead_phone"),
+    leadEmail: storedDetail(vars, "lead_email"),
+    leadAddress: storedDetail(vars, "lead_address")
+  };
+}
+
+/**
+ * The offer already came back to this sender. Their "1" is not a late claim
+ * and it is not a lead that moved on to someone else.
+ */
+function returnedToThisSender(
+  routing: ReturnType<typeof routingOfContext>,
+  from: string,
+  ownerE164s: readonly string[]
+): boolean {
+  if (!routing || typeof routing.owner_fallback_at_ms !== "number") return false;
+  if (routing.owner_fallback_e164 && routing.owner_fallback_e164 === from) return true;
+  return ownerE164s.includes(from);
+}
+
 export function classifyStaleOfferReply(args: {
   candidates: readonly StaleOfferCandidate[];
   from: string;
   digit: string;
   nowMs: number;
   windowMs: number;
+  /** Owner numbers. A fallback "1" from one of these is already their lead. */
+  ownerE164s?: readonly string[];
 }): StaleOfferOutcome | null {
   const { candidates, from, digit, nowMs, windowMs } = args;
+  const ownerE164s = args.ownerE164s ?? [];
   for (const row of candidates) {
     const routing = routingOfContext(row.context);
     if (!routing) continue;
@@ -133,6 +186,14 @@ export function classifyStaleOfferReply(args: {
     ) {
       return { runId: row.id, kind: "live_with_other", claimedName: "" };
     }
+    if (digit === "1" && returnedToThisSender(routing, from, ownerE164s)) {
+      return {
+        runId: row.id,
+        kind: "returned_to_sender",
+        claimedName: "",
+        ...leadDetails(row.context)
+      };
+    }
     return { runId: row.id, kind: "moved_on", claimedName: "" };
   }
   return null;
@@ -166,5 +227,14 @@ export function staleOfferAckText(outcome: StaleOfferOutcome): string {
         "Thanks, that lead's claim window has passed, so it moved on to the next step. " +
         "You'll get the next one."
       );
+    case "returned_to_sender": {
+      const parts = [outcome.leadName, outcome.leadPhone, outcome.leadEmail, outcome.leadAddress]
+        .map((part) => (part ?? "").trim())
+        .filter((part) => part.length > 0);
+      if (parts.length === 0) {
+        return "That lead is already yours. Their contact details are on the dashboard.";
+      }
+      return `That lead is already yours. ${parts.join(", ")}.`;
+    }
   }
 }
