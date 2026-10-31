@@ -204,9 +204,12 @@ async function fillEmptyFields(
   row: ContactRow,
   identity: LeadSightIdentity
 ): Promise<ContactRow & { id: string }> {
+  const id = row.id;
   // The caller already skipped a staff row and a row with no id.
+  // isStaffType takes the row, so TypeScript will not keep the id narrowing
+  // on the parameter. The local id does stay narrowed.
   /* c8 ignore next */
-  if (!row.id || isStaffType(row)) return row as ContactRow & { id: string };
+  if (!id || isStaffType(row)) return { ...row, id: id ?? "" };
   const patch: Record<string, string> = {};
   const manual = (row.name_source ?? "").trim().toLowerCase() === "manual";
   const current = (row.display_name ?? "").trim();
@@ -216,15 +219,16 @@ async function fillEmptyFields(
     else if (!current) patch.display_name = identity.name;
   }
   if (!(row.email ?? "").trim() && identity.email) patch.email = identity.email;
-  if (Object.keys(patch).length === 0) return row;
+  if (Object.keys(patch).length === 0) return { ...row, id };
   const { error } = await supabase
     .from("contacts")
     .update({ ...patch, updated_at: new Date().toISOString() })
-    .eq("id", row.id)
+    .eq("id", id)
     .eq("business_id", businessId);
   if (error) throw error;
   return {
     ...row,
+    id,
     display_name: patch.display_name ?? row.display_name,
     email: patch.email ?? row.email
   };
