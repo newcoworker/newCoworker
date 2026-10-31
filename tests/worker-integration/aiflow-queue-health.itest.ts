@@ -882,13 +882,17 @@ describe("ai flow queue health predicates", () => {
     try {
       const existing = await client.query("select 1 from pg_roles where rolname = $1", [role]);
       if ((existing.rowCount ?? 0) > 0) {
+        await client.query(`revoke ${role} from session_user`);
         await client.query(`revoke all privileges on table public.ai_flow_runs from ${role}`);
         await client.query(`drop role ${role}`);
       }
       // BYPASSRLS matches a migration role that owns the table: row policies
       // do not apply. rolsuper stays false, so the replication parameter is
-      // still denied. Local CI connects as a superuser and would hide that.
+      // still denied. The session user can set that parameter, so the
+      // backfill has to run as this role or CI would miss the failure.
+      // Membership is required before SET ROLE.
       await client.query(`create role ${role} nosuperuser bypassrls nologin`);
+      await client.query(`grant ${role} to session_user`);
       const inserted = await client.query<{ id: string; revision: number; updated_at: string }>(
         `insert into public.ai_flow_runs (flow_id, business_id, status, current_step, context)
          values ($1, $2, 'queued', 0, '{}'::jsonb)
@@ -949,6 +953,7 @@ describe("ai flow queue health predicates", () => {
       try {
         const existing = await client.query("select 1 from pg_roles where rolname = $1", [role]);
         if ((existing.rowCount ?? 0) > 0) {
+          await client.query(`revoke ${role} from session_user`);
           await client.query(`revoke all privileges on table public.ai_flow_runs from ${role}`);
           await client.query(`drop role ${role}`);
         }
