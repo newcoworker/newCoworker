@@ -115,6 +115,7 @@ import {
 } from "../_shared/ai_flows/contact_events.ts";
 import { applyGoalEvent } from "../_shared/ai_flows/goal_events.ts";
 import { resumeAwaitingReplyRun } from "../_shared/ai_flows/wait_reply_resume.ts";
+import { staffClaimCommandSkipsWait } from "../_shared/owner_claim_command.ts";
 import { applyLifecycleStage } from "../_shared/pipelines/lifecycle.ts";
 import { stopRunsOnResponse } from "../_shared/ai_flows/response_stop.ts";
 import {
@@ -5671,9 +5672,16 @@ serve(async (req: Request) => {
         });
         if (latest.ok) latestPromptAtMs = latest.atMs;
       }
+      // A prose claim is an owner command, not the answer to a parked wait.
+      // On 2026-10-20 "David Lane will be claiming France Chester Brown Lead."
+      // resumed an unrelated wait_for_reply. The job was stored done with no
+      // reply and attempt_count stayed 0. Digit claims are already intercepted
+      // above. Skip the wait so this sentence reaches the owner turn.
+      const staffBody = inboundSmsBody(payload);
       const staffWaitResumed =
+        !staffClaimCommandSkipsWait(staffBody) &&
         (
-          await resumeAwaitingReplyRun(supabase, businessId, from, inboundSmsBody(payload), {
+          await resumeAwaitingReplyRun(supabase, businessId, from, staffBody, {
             latestPromptAtMs
           })
         ).resumedIds.length > 0;

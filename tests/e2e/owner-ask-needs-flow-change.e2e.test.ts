@@ -85,6 +85,7 @@ const ALL_GATES: ActionToolGates = {
   flag_contact_spam: true,
   set_contact_reply_mode: true,
   manage_employee: true,
+  claim_lead: true,
   custom_table_list: false,
   custom_table_find_rows: false,
   custom_table_history: false,

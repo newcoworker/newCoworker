@@ -217,7 +217,23 @@ export const MCP_BRIDGE_SIDE_EFFECT_TOOLS: ReadonlySet<string> = new Set([
 export function mcpBridgeSideEffectNote(name: string, result: unknown): string {
   const data = (result as { data?: Record<string, unknown> } | null)?.data ?? {};
   if (name === "create_contact") return "The contact was created (its automations may message them).";
-  if (name === "update_contact") return "The contact was updated.";
+  if (name === "update_contact") {
+    const changes = (data as { changes?: unknown }).changes;
+    if (Array.isArray(changes) && changes.length > 0) {
+      const lines = changes
+        .filter(
+          (row): row is { field: string; from: string; to: string } =>
+            !!row &&
+            typeof row === "object" &&
+            typeof (row as { field?: unknown }).field === "string" &&
+            typeof (row as { from?: unknown }).from === "string" &&
+            typeof (row as { to?: unknown }).to === "string"
+        )
+        .map((row) => `${row.field}: ${row.from} -> ${row.to}.`);
+      if (lines.length > 0) return lines.join(" ");
+    }
+    return "The contact was updated.";
+  }
   if (name === "set_flow_enabled") {
     const enabled = (data as { enabled?: unknown }).enabled;
     return typeof enabled === "boolean"
@@ -239,7 +255,9 @@ export function mcpBridgeSideEffectNote(name: string, result: unknown): string {
  */
 const BRIDGE_DESCRIPTION_OVERRIDES: Readonly<Record<string, string>> = {
   fetch:
-    "Open one record by the id another tool returned: a call transcript id from list_call_transcripts, or a contact/conversation id from search_contacts results. Returns the full record."
+    "Open one record by the id another tool returned: a call transcript id from list_call_transcripts, or a contact/conversation id from search_contacts results. Returns the full record.",
+  update_contact:
+    "Update an existing contact's name, email, pinned notes, classification, tags, or birthday. Do not use this to change who owns the lead. Assigning a lead is claim_lead: it claims only when the contact is unowned, stamps the claim, and stops that lead's offers. Never pass owner_employee_id."
 };
 
 /**
@@ -258,6 +276,7 @@ export function mcpBridgeToolsPreamble(opts: { creationToolsDeclared: boolean })
   return `DIRECT BUSINESS TOOLS: you can read and change this business's real data (contacts, text conversations, call transcripts, recent activity, tasks, automations, roster, hours, knowledge, per-channel tool policies). Ground answers in tool reads; when a read tool can answer, call it instead of guessing.
 - Automations, one path each: list_aiflows finds one; get_flow inspects its steps, and when the flow paces sends its drip_queue says how many are queued and when the first and last go out; edit_aiflow applies a plain-English change to a live automation (validated; prefer it for ANY edit); undo_aiflow_edit puts the version before the last edit back, and list_flow_versions says what changed, when, and from which surface;${creationArm} set_flow_enabled turns one on or off; run_aiflow starts one for a contact.
 - Look the contact up with search_contacts BEFORE texting or calling anyone by name. Never invent or guess a phone number or email.
+- Assigning a lead is claim_lead (the lead's name, and the teammate's name when the owner names one). It sets an owner only when the contact is unowned, and it says who already owns it otherwise. Never use update_contact to change who owns a lead.
 - Knowledge edits: get_business_knowledge first, then update_business_knowledge targeting ONE section. Say you saved knowledge only when that tool returned ok on this turn.
 - edit_aiflow changes a live automation only when its result says applied is true. A staged result, or a confirmationToken, has written nothing: say it is waiting for a yes. Never say it was saved, updated, or applied.
 - set_flow_enabled turns one automation on or off. Never tell the owner you cannot turn an automation on or off. There is no tool that deletes an automation: point them at /dashboard/aiflows, and never say you deleted one.
@@ -358,6 +377,7 @@ function toGeminiDeclaration(def: McpToolDef): GeminiFunctionDeclaration {
   // and spreading undefined is a no-op anyway, so no fallback branch.
   const properties = { ...(sanitized.properties as Record<string, unknown>) };
   delete properties.business_id;
+  if (def.name === "update_contact") delete properties.owner_employee_id;
   const required = ((sanitized.required as string[]) ?? []).filter(
     (key) => key !== "business_id" && key in properties
   );
@@ -409,6 +429,16 @@ export async function executeMcpBridgeTool(
     return { ok: false, message: `unknown tool: ${call.name}` };
   }
   // Pin the scope: the surface's business wins over anything model-supplied.
+  if (
+    call.name === "update_contact" &&
+    Object.prototype.hasOwnProperty.call(call.args, "owner_employee_id")
+  ) {
+    return {
+      ok: false,
+      message:
+        "Do not change who owns a lead with update_contact. Call claim_lead with the lead and, if needed, the teammate's name."
+    };
+  }
   const raw: Record<string, unknown> = { ...call.args, business_id: businessId };
   // The connector path's SDK validates inputSchema before the handler runs;
   // handlers do NOT re-parse. Mirror that here or missing/mistyped fields

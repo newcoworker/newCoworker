@@ -43,7 +43,12 @@ describe("geminiChatStep", () => {
   it("returns joined text + usage on a plain answer", async () => {
     fetchMock.mockResolvedValueOnce(
       okResponse({
-        candidates: [{ content: { parts: [{ text: "Hello " }, { text: "there." }] } }],
+        candidates: [
+          {
+            finishReason: "STOP",
+            content: { parts: [{ text: "Hello " }, { text: "there." }] }
+          }
+        ],
         usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 4, thoughtsTokenCount: 2 }
       })
     );
@@ -51,6 +56,7 @@ describe("geminiChatStep", () => {
     expect(res.text).toBe("Hello there.");
     expect(res.functionCalls).toEqual([]);
     expect(res.usage).toEqual({ promptTokens: 10, outputTokens: 6 });
+    expect(res.finishReason).toBe("STOP");
     expect(res.modelContent).toEqual({
       role: "model",
       parts: [{ text: "Hello " }, { text: "there." }]
@@ -147,7 +153,13 @@ describe("geminiChatStep", () => {
   it("returns empty result when the response has no candidates / no parts", async () => {
     fetchMock.mockResolvedValueOnce(okResponse({ candidates: [] }));
     const empty = await geminiChatStep(BASE);
-    expect(empty).toEqual({ text: null, functionCalls: [], modelContent: null, usage: null });
+    expect(empty).toEqual({
+      text: null,
+      functionCalls: [],
+      modelContent: null,
+      usage: null,
+      finishReason: null
+    });
 
     fetchMock.mockResolvedValueOnce(okResponse({ candidates: [{ content: { parts: [] } }] }));
     const noParts = await geminiChatStep(BASE);
@@ -156,6 +168,16 @@ describe("geminiChatStep", () => {
     fetchMock.mockResolvedValueOnce(okResponse({}));
     const bare = await geminiChatStep(BASE);
     expect(bare.modelContent).toBeNull();
+
+    fetchMock.mockResolvedValueOnce(
+      okResponse({ candidates: [{ finishReason: "", content: { parts: [{ text: "x" }] } }] })
+    );
+    expect((await geminiChatStep(BASE)).finishReason).toBeNull();
+
+    fetchMock.mockResolvedValueOnce(
+      okResponse({ candidates: [{ finishReason: 1, content: { parts: [{ text: "x" }] } }] })
+    );
+    expect((await geminiChatStep(BASE)).finishReason).toBeNull();
   });
 
   it("treats whitespace-only text parts as no text", async () => {

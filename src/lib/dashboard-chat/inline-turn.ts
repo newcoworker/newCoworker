@@ -85,6 +85,16 @@ import { resolveKnownClaimPhones } from "@/lib/dashboard-chat/known-claim-phones
 import { recordSystemLog } from "@/lib/db/system-logs";
 import { logger } from "@/lib/logger";
 import { VTT_MIME_TYPE, vttToPlainText } from "@/lib/transcripts/vtt";
+import { parseOwnerClaimCommand } from "../../../supabase/functions/_shared/owner_claim_command";
+import { runClaimLead, type ClaimActor } from "@/lib/leads/claim-tool";
+import {
+  assignmentSentencesFromTrace,
+  type ToolTraceEntry
+} from "@/lib/leads/claim-copy";
+import {
+  NO_EM_DASH_PROMPT_LINE,
+  US_SPELLING_PROMPT_LINE
+} from "../../../supabase/functions/_shared/sms_prompt_lines";
 
 /** Attachment formats the inline turn understands. */
 export const CHAT_ATTACHMENT_TEXT_MIME_TYPES = [
@@ -269,6 +279,8 @@ export type InlineTurnDeps = {
    * Production uses contacts, employees, and calendar guests.
    */
   resolveKnownPhones?: typeof resolveKnownClaimPhones;
+  /** Injectable claim core for the deterministic "NAME is claiming" parse. */
+  claimLead?: typeof runClaimLead;
 };
 
 /**
@@ -336,7 +348,10 @@ const SIDE_EFFECT_TOOLS: ReadonlySet<string> = new Set([
   // The roster write persists the moment the core returns ok, and the worker
   // fallback never declares this tool, so falling back would tell the owner
   // their teammate was not added after the row already exists.
-  "manage_employee"
+  "manage_employee",
+  // Assigning a lead writes ownership, stamps the run, and stops offers.
+  // A wrap-up failure must not fall through to a path that assigns again.
+  "claim_lead"
 ]);
 
 /** Committed side effects + the user-facing facts a degraded wrap-up must carry. */
@@ -497,6 +512,12 @@ function sideEffectNote(name: ActionToolName, result: unknown): string {
   // Custom tables. Without these the fallthrough below would tell the owner
   // "The appointment was canceled." after a table write, which is worse than
   // saying nothing: it is a confident, wrong account of what just happened.
+  if (name === "claim_lead") {
+    const message = (r as { message?: unknown }).message;
+    return typeof message === "string" && message.trim()
+      ? message.trim()
+      : "The lead was assigned.";
+  }
   if (name.startsWith("custom_table_")) {
     const table = typeof (r as { table?: unknown }).table === "string"
       ? ` in "${(r as { table: string }).table}"`
@@ -544,7 +565,8 @@ async function executeToolCall(
   sideEffects: SideEffectLog,
   extraTools: InlineExtraTools | null,
   declaredExtraNames: ReadonlySet<string>,
-  flowChanges: FlowChangeBudget
+  flowChanges: FlowChangeBudget,
+  toolTrace: ToolTraceEntry[]
 ): Promise<unknown> {
   // Action tools (send_sms + calendar lifecycle): only dispatch names that
   // were actually DECLARED this turn, a Settings-disabled tool the model
@@ -577,6 +599,7 @@ async function executeToolCall(
     if (committedSideEffect(call.name, result)) {
       sideEffects.happened = true;
       sideEffects.notes.push(sideEffectNote(call.name, result));
+      toolTrace.push({ name: call.name, args: call.args, result });
     }
     return result;
   }
@@ -696,10 +719,75 @@ async function executeToolCall(
       } catch {
         sideEffects.notes.push(`The ${call.name} action went through.`);
       }
+      toolTrace.push({ name: call.name, args: call.args, result });
     }
     return result;
   }
   return { ok: false, message: `unknown tool: ${call.name}` };
+}
+
+/**
+ * One text-only retry after a wrap-up came back empty or threw. No tools,
+ * so it cannot assign or send a second time. Never throws.
+ */
+async function retryEmptySummary(args: {
+  chatStep: ChatStepCall;
+  apiKey: string;
+  model: string;
+  contents: GeminiChatContent[];
+  businessId: string;
+  spendSurface: string;
+}): Promise<{ text: string | null; error: string; finishReason: string | null }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 20_000);
+  try {
+    const result = await args.chatStep({
+      apiKey: args.apiKey,
+      model: args.model,
+      systemInstruction: [
+        NO_EM_DASH_PROMPT_LINE,
+        US_SPELLING_PROMPT_LINE,
+        "Summarize only what the tools in this conversation already did. One or two plain sentences. Do not call a tool."
+      ].join("\n"),
+      contents: [
+        ...args.contents,
+        {
+          role: "user",
+          parts: [
+            {
+              text: "The last reply was empty. Summarize what the tools just did, in one or two sentences."
+            }
+          ]
+        }
+      ],
+      tools: [],
+      temperature: 0.2,
+      maxOutputTokens: 400,
+      thinkingLevel: "minimal",
+      signal: controller.signal
+    });
+    const text = typeof result?.text === "string" ? result.text.trim() : "";
+    const calls = result?.functionCalls?.length ?? 0;
+    if (text && calls === 0) {
+      if (result.usage) {
+        await meterGeminiSpendForBusiness({
+          businessId: args.businessId,
+          model: args.model,
+          surface: args.spendSurface,
+          usage: result.usage,
+          inputChars: 0,
+          outputChars: text.length
+        });
+      }
+      return { text, error: "empty", finishReason: result.finishReason ?? null };
+    }
+    return { text: null, error: "empty", finishReason: result?.finishReason ?? null };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return { text: null, error: message.slice(0, 300), finishReason: null };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
@@ -801,6 +889,12 @@ export async function runInlineChatTurn(
      * speaker pass "customer" so the result is only that person's event.
      */
     calendarSearchAudience?: "owner" | "customer";
+    /**
+     * Verified speaker for claim_lead. When set, "I'm claiming X" and
+     * "NAME is/will be claiming X" run claim_lead directly and skip the
+     * model, so update_contact cannot take the assignment instead.
+     */
+    claimCaller?: ClaimActor;
   },
   deps: InlineTurnDeps = {}
 ): Promise<InlineTurnResult> {
@@ -821,8 +915,36 @@ export async function runInlineChatTurn(
       flowEditSource,
       flowEditActor,
       flowEditSurfaceKind,
-      calendarSearchAudience
+      calendarSearchAudience,
+      claimCaller: args.claimCaller
     });
+
+  if (args.claimCaller) {
+    const parsed = parseOwnerClaimCommand(args.userMessage);
+    if (parsed) {
+      /* c8 ignore next -- production default; tests inject claimLead */
+      const claim = deps.claimLead ?? runClaimLead;
+      try {
+        const claimed = await claim({
+          businessId: args.businessId,
+          lead: parsed.lead,
+          teammateName: parsed.teammate,
+          actor: args.claimCaller
+        });
+        return { ok: true, content: claimed.message, drafts: [] };
+      } catch (err) {
+        logger.warn("dashboard-chat inline turn: claim command failed", {
+          businessId: args.businessId,
+          error: err instanceof Error ? err.message : String(err)
+        });
+        return {
+          ok: true,
+          content: "I couldn't assign that lead just now. Try again in a moment.",
+          drafts: []
+        };
+      }
+    }
+  }
 
   const apiKey = process.env.GOOGLE_API_KEY ?? process.env.GEMINI_API_KEY ?? "";
   if (!apiKey) return { ok: false, error: "model_failed", detail: "not_configured" };
@@ -862,6 +984,8 @@ export async function runInlineChatTurn(
   // rerun the owner's message and duplicate the send/booking). Notes carry
   // the facts a degraded wrap-up must not lose (links, sent bodies).
   const sideEffects: SideEffectLog = { happened: false, notes: [] };
+  const toolTrace: ToolTraceEntry[] = [];
+  let wrapUpFailure: { step: number; error: string; finishReason: string | null } | null = null;
   // Per turn, not per call: the cap is about how much one message may change.
   const flowChanges: FlowChangeBudget = { spent: 0 };
   // Started BEFORE classification, not after: the classify call can take up
@@ -992,7 +1116,10 @@ export async function runInlineChatTurn(
       // (a text sent, an appointment mutated): failing it would bounce the
       // turn to the worker, which re-answers the same owner message and
       // could re-send/re-book. Degrade to an honest stored line instead.
-      if (drafts.length > 0 || sideEffects.happened) break;
+      if (drafts.length > 0 || sideEffects.happened) {
+        wrapUpFailure = { step, error: detail.slice(0, 300), finishReason: null };
+        break;
+      }
       return { ok: false, error: "model_failed", detail };
     } finally {
       clearTimeout(timer);
@@ -1021,6 +1148,13 @@ export async function runInlineChatTurn(
     }
 
     if (result.functionCalls.length === 0 || !result.modelContent) {
+      if (!result.text && (drafts.length > 0 || sideEffects.happened)) {
+        wrapUpFailure = {
+          step,
+          error: "empty",
+          finishReason: result.finishReason ?? null
+        };
+      }
       break;
     }
     // Execute the requested tools, then hand the results back for the next
@@ -1051,7 +1185,8 @@ export async function runInlineChatTurn(
         sideEffects,
         extraTools,
         declaredExtraNames,
-        flowChanges
+        flowChanges,
+        toolTrace
       );
       toolFacts.push(toolTurnFact(call.name, response));
       responses.push({ name: call.name, response });
@@ -1082,18 +1217,63 @@ export async function runInlineChatTurn(
   // bodies) the lost wrap-up would have relayed.
   let fallback = content;
   if (!fallback) {
-    const parts: string[] = [];
-    if (drafts.length > 0) {
-      parts.push(
-        "Done, I've prepared a draft for you. Open it from the card below to review and save."
-      );
+    const failure = wrapUpFailure ?? {
+      step: toolTrace.length,
+      error: "empty",
+      finishReason: null
+    };
+    void recordSystemLog({
+      businessId: args.businessId,
+      source: "inline_turn",
+      level: "warn",
+      event: "owner_turn_summary_fallback",
+      message:
+        failure.error === "empty" ? "owner turn summary was empty" : "owner turn summary failed",
+      payload: {
+        step: failure.step,
+        error: failure.error,
+        model,
+        finish_reason: failure.finishReason
+      }
+    });
+    const retried = await retryEmptySummary({
+      chatStep,
+      apiKey,
+      model,
+      contents,
+      businessId: args.businessId,
+      spendSurface: args.spendSurface ?? "dashboard_chat"
+    });
+    if (retried.text) {
+      fallback = retried.text;
+    } else {
+      void recordSystemLog({
+        businessId: args.businessId,
+        source: "inline_turn",
+        level: "warn",
+        event: "owner_turn_summary_fallback",
+        message:
+          retried.error === "empty"
+            ? "owner turn summary was empty"
+            : "owner turn summary failed",
+        payload: {
+          step: failure.step,
+          error: retried.error,
+          model,
+          finish_reason: retried.finishReason
+        }
+      });
+      const parts: string[] = [];
+      if (drafts.length > 0) {
+        parts.push(
+          "Done, I've prepared a draft for you. Open it from the card below to review and save."
+        );
+      }
+      const fromTools = assignmentSentencesFromTrace(toolTrace);
+      if (fromTools) parts.push(fromTools);
+      else if (sideEffects.notes.length > 0) parts.push(sideEffects.notes.join("\n"));
+      fallback = parts.join("\n\n");
     }
-    if (sideEffects.happened) {
-      parts.push(
-        `${parts.length > 0 ? "Also completed" : "Done, the requested action went through"}, though I hit a hiccup writing my summary. What happened:\n${sideEffects.notes.map((n) => `- ${n}`).join("\n")}`
-      );
-    }
-    fallback = parts.join("\n\n");
   }
   let knownContactPhones: string[] = [];
   if (args.coworkerDid && replyMightNameATestNumber(fallback)) {

@@ -1383,8 +1383,12 @@ describe("POST /api/dashboard/chat, inline (central Gemini) primary path", () =>
       update_notification_preferences: false,
       // Same role bar for the irreversible spam suppression (Bugbot, PR #884):
       // staff must never be handed a STOP-list write.
-      flag_contact_spam: false
+      flag_contact_spam: false,
+      // Staff may claim a lead for themselves. Naming someone else is refused
+      // inside the tool, not by hiding it.
+      claim_lead: true
     });
+    expect(staffArgs.claimCaller).toMatchObject({ role: "staff" });
 
     vi.mocked(runInlineChatTurn).mockClear();
     vi.mocked(getBusinessRoleForEmail).mockResolvedValueOnce("manager" as never);
@@ -1403,8 +1407,10 @@ describe("POST /api/dashboard/chat, inline (central Gemini) primary path", () =>
     const failArgs = vi.mocked(runInlineChatTurn).mock.calls[0][0];
     expect(failArgs.actionToolGates).toMatchObject({
       update_notification_preferences: false,
-      flag_contact_spam: false
+      flag_contact_spam: false,
+      claim_lead: false
     });
+    expect(failArgs.claimCaller).toBeUndefined();
   });
 
   it("gates edit_aiflow and undo_aiflow_edit on the caller's manage_aiflows role", async () => {

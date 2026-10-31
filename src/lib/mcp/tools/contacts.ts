@@ -104,10 +104,18 @@ export const updateContactTool = defineMcpTool({
   annotations: TOOL_BEHAVIOR.mutateExternal,
   outputSchema: z.object({
     updated: z.boolean(),
-    phone: z.string()
+    phone: z.string(),
+    contact_name: z.string().nullable(),
+    changes: z.array(
+      z.object({
+        field: z.string(),
+        from: z.string(),
+        to: z.string()
+      })
+    )
   }),
   description:
-    "Update an existing contact: name, email, pinned notes, classification, lead-state tags (pipeline stages are tags), owning team member, or birthday. Tag and owner changes fire the same automations as dashboard edits.",
+    "Update an existing contact: name, email, pinned notes, classification, lead-state tags (pipeline stages are tags), or birthday. Tag changes fire the same automations as dashboard edits. Do not use owner_employee_id to claim a lead: that writes the owner directly and skips the claim (no compare-and-swap, no claimed_by stamp, no offer stop). Leave ownership alone unless this session has no claim_lead tool.",
   schema: {
     business_id: businessIdField,
     phone: z.string().describe("The contact's phone number (any common format)."),
@@ -125,7 +133,9 @@ export const updateContactTool = defineMcpTool({
       .uuid()
       .nullable()
       .optional()
-      .describe("Roster member who owns this lead; null releases to unowned."),
+      .describe(
+        "Roster member who owns this lead; null releases to unowned. Do not set this to claim a lead. claim_lead is the claim path. This field skips the compare-and-swap, the claimed_by stamp, and the offer stop."
+      ),
     birthday: z
       .string()
       .regex(/^\d{4}-\d{2}-\d{2}$/)
@@ -226,8 +236,81 @@ export const updateContactTool = defineMcpTool({
       });
     }
 
-    return { updated: true, phone: existing.customer_e164 };
+    const changes = await contactFieldChanges(businessId, existing, args, assignedOwnerName);
+    return {
+      updated: true,
+      phone: existing.customer_e164,
+      contact_name: existing.display_name,
+      changes
+    };
   }
 });
+
+function show(value: string | null | undefined): string {
+  const trimmed = value?.trim() ?? "";
+  return trimmed || "none";
+}
+
+async function contactFieldChanges(
+  businessId: string,
+  existing: {
+    display_name: string | null;
+    email: string | null;
+    pinned_md: string | null;
+    type: string | null;
+    tags: string[] | null;
+    owner_employee_id: string | null;
+    birthday: string | null;
+  },
+  args: {
+    name?: string;
+    email?: string;
+    notes?: string;
+    type?: string;
+    tags?: string[];
+    owner_employee_id?: string | null;
+    birthday?: string | null;
+  },
+  assignedOwnerName: string
+): Promise<Array<{ field: string; from: string; to: string }>> {
+  const changes: Array<{ field: string; from: string; to: string }> = [];
+  if (args.name !== undefined && args.name !== (existing.display_name ?? "")) {
+    changes.push({ field: "name", from: show(existing.display_name), to: show(args.name) });
+  }
+  if (args.email !== undefined && args.email !== (existing.email ?? "")) {
+    changes.push({ field: "email", from: show(existing.email), to: show(args.email) });
+  }
+  if (args.notes !== undefined && args.notes !== (existing.pinned_md ?? "")) {
+    changes.push({ field: "notes", from: show(existing.pinned_md), to: show(args.notes) });
+  }
+  if (args.type !== undefined && args.type !== (existing.type ?? "")) {
+    changes.push({ field: "type", from: show(existing.type), to: show(args.type) });
+  }
+  if (args.birthday !== undefined && (args.birthday ?? "") !== (existing.birthday ?? "")) {
+    changes.push({
+      field: "birthday",
+      from: show(existing.birthday),
+      to: show(args.birthday)
+    });
+  }
+  if (args.tags !== undefined) {
+    const before = (existing.tags ?? []).join(", ");
+    const after = args.tags.join(", ");
+    if (before !== after) {
+      changes.push({ field: "tags", from: show(before), to: show(after) });
+    }
+  }
+  if (args.owner_employee_id !== undefined && args.owner_employee_id !== existing.owner_employee_id) {
+    let from = "unassigned";
+    if (existing.owner_employee_id) {
+      const { getTeamMember } = await import("@/lib/db/employees");
+      const previous = await getTeamMember(businessId, existing.owner_employee_id).catch(() => null);
+      from = previous?.name?.trim() || "another teammate";
+    }
+    const to = args.owner_employee_id ? assignedOwnerName.trim() || "another teammate" : "unassigned";
+    changes.push({ field: "owner", from, to });
+  }
+  return changes;
+}
 
 export const contactTools = [createContactTool, updateContactTool];

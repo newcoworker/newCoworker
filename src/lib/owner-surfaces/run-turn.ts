@@ -272,6 +272,20 @@ export async function runOwnerSurfaceTurn(
       | "owner"
       | "customer",
     onTextDelta: args.onTextDelta,
+    claimCaller:
+      speaker.kind === "customer"
+        ? undefined
+        : {
+            role: speaker.kind === "owner" ? ("owner" as const) : null,
+            email:
+              speaker.kind === "owner"
+                ? (context.ownerEmail ?? null)
+                : speakerRef.includes("@")
+                  ? speakerRef
+                  : null,
+            phoneE164: speakerRef.startsWith("+") ? speakerRef : null,
+            name: speaker.name
+          },
     actionToolGates: ownerSurfaceToolGates({
       toolStates: context.toolStates,
       isOwner: speaker.kind === "owner",

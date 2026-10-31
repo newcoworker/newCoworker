@@ -16,10 +16,13 @@
  *  - stamps claimed_by / claimed_name / claimed_at_ms on the lead's routed
  *    run (stampLeadClaimOnRun), so employee-performance analytics see a
  *    dashboard claim exactly like a texted "1",
+ *  - cancels that lead's parked offers and unclaimed reminders
+ *    (closeLiveOffersForLead). Other pending runs, including a Needs Follow
+ *    Up cadence, are left alone,
  *  - fires the same `owner_assigned` contact event the quick editor's owner
  *    dropdown fires, so notification and automation flows behave
  *    identically for a claim and an assign.
- * Both are best-effort by their own modules' construction (neither throws);
+ * The stamp, the offer stop, and the event are best-effort (none throws);
  * only the ownership write itself may fail the claim.
  */
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
@@ -28,6 +31,7 @@ import { getTeamMember } from "@/lib/db/employees";
 import { resolveCallerEmployeeId } from "@/lib/db/caller-employee";
 import { fireContactEvent } from "@/lib/ai-flows/contact-event-hooks";
 import { stampLeadClaimOnRun } from "@/lib/leads/claim-stamp";
+import { closeLiveOffersForLead } from "@/lib/leads/close-offers";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -55,12 +59,21 @@ export async function claimLeadForCaller(args: {
   businessId: string;
   contactKey: string;
   callerEmail: string | null | undefined;
+  /**
+   * Assign this roster member instead of the caller's own row. The caller
+   * (claim_lead) has already checked that an owner or manager is allowed
+   * to name someone else. The id is still loaded with getTeamMember, so a
+   * member from another business does not resolve.
+   */
+  assigneeEmployeeId?: string;
   db?: SupabaseClient;
   nowMs?: number;
 }): Promise<ClaimLeadResult> {
   const db = args.db ?? (await createSupabaseServiceClient());
 
-  const employeeId = await resolveCallerEmployeeId(args.businessId, args.callerEmail, db);
+  const employeeId =
+    args.assigneeEmployeeId ??
+    (await resolveCallerEmployeeId(args.businessId, args.callerEmail, db));
   if (!employeeId) return { outcome: "not_linked" };
   // The member row itself: its name labels the claim everywhere (the
   // owner_assigned event, the run stamp) and its phone is the claimed_by
@@ -86,6 +99,7 @@ export async function claimLeadForCaller(args: {
         claimedByName: member.name,
         nowMs: args.nowMs
       });
+      await stopOffers(db, args, member, contact.alias_e164s, canonicalKey);
       return { outcome: "already_mine", ownerEmployeeId: member.id, ownerName: member.name };
     }
     return {
@@ -113,6 +127,8 @@ export async function claimLeadForCaller(args: {
     if (!fresh) return { outcome: "not_found" };
     if (fresh.owner_employee_id === member.id) {
       // A parallel request of OURS won (double-click); same happy answer.
+      // Close offers too, in case the winner's bookkeeping has not landed.
+      await stopOffers(db, args, member, fresh.alias_e164s, canonicalKey);
       return { outcome: "already_mine", ownerEmployeeId: member.id, ownerName: member.name };
     }
     return {
@@ -131,6 +147,7 @@ export async function claimLeadForCaller(args: {
     claimedByName: member.name,
     nowMs: args.nowMs
   });
+  await stopOffers(db, args, member, contact.alias_e164s, canonicalKey);
   await fireContactEvent(args.businessId, {
     kind: "owner_assigned",
     contact: { e164: canonicalKey },
@@ -147,6 +164,28 @@ export async function claimLeadForCaller(args: {
  * The display name behind an owner id, null when the roster row is gone or
  * unreadable; the refusal still stands either way, it just loses the name.
  */
+async function stopOffers(
+  db: SupabaseClient,
+  args: { businessId: string; nowMs?: number },
+  member: { id: string; name: string; phone_e164: string },
+  aliasE164s: string[] | null | undefined,
+  leadE164: string
+): Promise<void> {
+  try {
+    await closeLiveOffersForLead(db, {
+      businessId: args.businessId,
+      leadE164,
+      aliasE164s: aliasE164s ?? [],
+      claimedByE164: member.phone_e164,
+      claimedByName: member.name,
+      memberId: member.id,
+      nowMs: args.nowMs
+    });
+  } catch (err) {
+    console.error("claimLeadForCaller offer stop", err);
+  }
+}
+
 async function ownerNameOf(
   businessId: string,
   ownerEmployeeId: string | null,

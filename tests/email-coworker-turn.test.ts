@@ -199,7 +199,8 @@ describe("runEmailCoworkerTurn", () => {
       "generate_image",
       "update_notification_preferences",
       "flag_contact_spam",
-      "set_contact_reply_mode"
+      "set_contact_reply_mode",
+      "claim_lead"
     ] as const) {
       expect(gates[owned], `${owned} must be hard-false on the email surface`).toBe(false);
     }

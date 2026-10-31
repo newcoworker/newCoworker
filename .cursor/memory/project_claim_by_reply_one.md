@@ -469,3 +469,23 @@ owner prompt when more than one is fresh. Do not route the extra
 `sms_owner_reply_prompts` read out of `tryOwnerReplyRelay`: unanswered
 prompts are never purged, and that read stays on the existing central
 site. `contacts` stays a central read.
+
+## project_owner_prose_claim_is_not_a_wait
+
+Observed 2026-10-20 and 2026-10-31 on Amy Laidlaw. "David Lane will be
+claiming France Chester Brown Lead." resumed an unrelated
+`wait_for_reply` watching her number. The job was stored `done` with
+`suppress_reply`, no assistant text, and `attempt_count` 0. "DAVID is
+claiming Prerana" reached the owner turn and the model called
+`update_contact`, which writes `owner_employee_id` and skips
+`claimLeadForCaller`.
+
+**How it works now.** `parseOwnerClaimCommand` recognizes "I'm claiming
+X", "I am claiming X", and "NAME is/will be claiming X". The staff wait
+skips those sentences so they reach the owner turn. The turn calls
+`claim_lead` before the model. That tool wraps `claimLeadForCaller`
+(compare-and-swap, claimed_by stamp, offer and reminder stop). It does
+not cancel a Needs Follow Up cadence run. Owners and managers may name
+a teammate. Staff may claim only for themselves. The bridge refuses
+`owner_employee_id` on `update_contact`. An empty wrap-up retries once
+with no tools, then builds the sentence from the tool result.
