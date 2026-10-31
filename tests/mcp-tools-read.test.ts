@@ -37,7 +37,7 @@ import {
   getContactTool,
   getSmsThreadTool,
   listBusinessesTool,
-  searchPlatformBusinessesTool,
+  readTools,
   listCallTranscriptsTool,
   listRecentEventsTool,
   listTasksTool,
@@ -93,6 +93,9 @@ describe("list_businesses", () => {
     ]);
   });
 });
+
+const searchPlatformBusinessesTool = readTools.find((tool) => tool.name === "search_platform_businesses");
+if (!searchPlatformBusinessesTool) throw new Error("missing search_platform_businesses");
 
 describe("search_platform_businesses", () => {
   const ADMIN = "platform-admin@example.com";

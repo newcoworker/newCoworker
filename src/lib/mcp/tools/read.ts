@@ -111,7 +111,7 @@ async function queryPlatformBusinesses(
   return (result.data ?? []) as Array<{ id: string; name: string | null }>;
 }
 
-export const searchPlatformBusinessesTool = defineMcpTool({
+const searchPlatformBusinessesTool = defineMcpTool({
   name: "search_platform_businesses",
   title: "Find any business",
   annotations: TOOL_BEHAVIOR.readLocal,
