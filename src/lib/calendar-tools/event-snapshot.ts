@@ -14,6 +14,7 @@
  * token from the claim, so an expired owner cannot overwrite a newer one.
  */
 import type { CalendarEventInput } from "@/lib/ai-flows/trigger-eval";
+import { noteCalendarCircuitOutcome } from "@/lib/calendar-tools/calendar-circuit-store";
 import { logger } from "@/lib/logger";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 
@@ -414,7 +415,10 @@ async function runCoordinate(input: CoordinateInput): Promise<RawSnapshot> {
       : null;
     try {
       const raw = await input.fetch(window);
-      if (owned) await persist(raw, window, now().toISOString(), token);
+      if (owned) {
+        await persist(raw, window, now().toISOString(), token);
+        await noteCalendarCircuitOutcome(input.businessId, !raw.failed);
+      }
       return raw;
     } catch (err) {
       logger.warn("calendar snapshot: provider read failed", {
@@ -423,7 +427,10 @@ async function runCoordinate(input: CoordinateInput): Promise<RawSnapshot> {
         error: errorText(err)
       });
       const failed = { failed: true, payload: null };
-      if (owned) await persist(failed, window, now().toISOString(), token);
+      if (owned) {
+        await persist(failed, window, now().toISOString(), token);
+        await noteCalendarCircuitOutcome(input.businessId, false);
+      }
       return failed;
     }
   };

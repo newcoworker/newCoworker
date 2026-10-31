@@ -1,0 +1,25 @@
+---
+name: project_calendar_circuit_breaker
+description: "Repeated calendar failures open one breaker per business. Bulk and drip runs wait together. Live runs do not."
+metadata:
+  node_type: memory
+  type: project
+  originSessionId: calendar-circuit-breaker
+---
+
+Five live calendar failures inside 2 minutes open `calendar_circuit_breakers`
+for that business (`noteCalendarCircuitOutcome`, called from the snapshot
+refresh that actually hit the provider). Opening writes one
+`calendar_circuit_opened` system error. Further failures while it is open
+do not write another.
+
+Bulk and drip runs (`contact_created`, `tag_changed`, `birthday`,
+`schedule`, or a `drip_slot_at` on the run) reschedule `earliest_claim_at`
+to `open_until` plus a stable jitter. They do not each call the provider.
+After `open_until`, `claim_calendar_circuit_probe` lets one run try. A
+success closes the breaker and writes `calendar_circuit_closed`. A failure
+during that probe opens it again.
+
+Lead, referral, and inbound runs are not given that backoff. They keep the
+existing precheck and its handoff. Slot confirmation stays a live provider
+read. See [[project_calendar_event_snapshot]].
