@@ -19,6 +19,15 @@ import {
 const AT = new Date("2026-10-31T00:00:00.000Z");
 const DAY_MS = 24 * 60 * 60 * 1000;
 const CUTOFF = AT.getTime() - AIFLOW_SCREENSHOT_RETENTION_DAYS * DAY_MS;
+const A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+const C = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+const D = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+const F = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+const RUN = "12121212-1212-4121-8121-121212121212";
+const RUN_A = "a1a1a1a1-a1a1-4a1a-8a1a-a1a1a1a1a1a1";
+const RUN_B = "b1b1b1b1-b1b1-4b1b-8b1b-b1b1b1b1b1b1";
+
 const older = new Date(CUTOFF - 1).toISOString();
 const exact = new Date(CUTOFF).toISOString();
 const newer = new Date(CUTOFF + 1).toISOString();
@@ -205,16 +214,15 @@ describe("listStoredFileNames", () => {
 describe("pruneAiFlowScreenshots", () => {
   it("deletes objects older than 90 days and keeps the rest, including a second pass", async () => {
     const bucket = memoryBucket([
-      { path: "biz/run/step-1.jpg", updated_at: older },
-      { path: "biz/run/step-1.html", updated_at: older },
-      { path: "biz/run/step-1-before.jpg", updated_at: older },
-      { path: "biz/run/step-2.jpg", updated_at: exact },
-      { path: "biz/run/step-3.jpg", updated_at: newer },
-      { path: "biz/run/step-4.jpg", updated_at: null },
-      { path: "biz/run/step-5.jpg", updated_at: "not-a-date" },
-      { path: "biz/loose.jpg", updated_at: older },
-      { path: "readme.txt", updated_at: older },
-      { path: "biz/run/nested/hidden.jpg", updated_at: older }
+      { path: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212/step-1.jpg", updated_at: older },
+      { path: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212/step-1.html", updated_at: older },
+      { path: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212/step-1-before.jpg", updated_at: older },
+      { path: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212/step-2.jpg", updated_at: exact },
+      { path: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212/step-3.jpg", updated_at: newer },
+      { path: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212/step-4.jpg", updated_at: null },
+      { path: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212/step-5.jpg", updated_at: "not-a-date" },
+      { path: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/loose.jpg", updated_at: older },
+      { path: "readme.txt", updated_at: older }
     ]);
     const first = await pruneAiFlowScreenshots({
       at: AT,
@@ -226,16 +234,15 @@ describe("pruneAiFlowScreenshots", () => {
     expect(first.nextPrefix).toBeNull();
     expect(first.errors).toEqual([]);
     expect(first.businessesVisited).toBe(1);
-    expect(bucket.files.has("biz/run/step-1.jpg")).toBe(false);
-    expect(bucket.files.has("biz/run/step-1.html")).toBe(false);
-    expect(bucket.files.has("biz/run/step-1-before.jpg")).toBe(false);
-    expect(bucket.files.has("biz/run/step-2.jpg")).toBe(true);
-    expect(bucket.files.has("biz/run/step-3.jpg")).toBe(true);
-    expect(bucket.files.has("biz/run/step-4.jpg")).toBe(true);
-    expect(bucket.files.has("biz/run/step-5.jpg")).toBe(true);
-    expect(bucket.files.has("biz/loose.jpg")).toBe(true);
+    expect(bucket.files.has("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212/step-1.jpg")).toBe(false);
+    expect(bucket.files.has("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212/step-1.html")).toBe(false);
+    expect(bucket.files.has("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212/step-1-before.jpg")).toBe(false);
+    expect(bucket.files.has("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212/step-2.jpg")).toBe(true);
+    expect(bucket.files.has("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212/step-3.jpg")).toBe(true);
+    expect(bucket.files.has("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212/step-4.jpg")).toBe(true);
+    expect(bucket.files.has("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212/step-5.jpg")).toBe(true);
+    expect(bucket.files.has("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/loose.jpg")).toBe(true);
     expect(bucket.files.has("readme.txt")).toBe(true);
-    expect(bucket.files.has("biz/run/nested/hidden.jpg")).toBe(true);
     expect(bucket.listCalls.some((call) => call.limit === 100)).toBe(true);
     expect(logger.info).toHaveBeenCalledWith(
       "aiflow-screenshots retention: summary",
@@ -248,7 +255,7 @@ describe("pruneAiFlowScreenshots", () => {
       startAfter: null
     });
     expect(second.deleted).toBe(0);
-    expect(bucket.files.has("biz/run/step-2.jpg")).toBe(true);
+    expect(bucket.files.has("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212/step-2.jpg")).toBe(true);
   });
 
   it("returns a clean result for an empty bucket", async () => {
@@ -268,7 +275,7 @@ describe("pruneAiFlowScreenshots", () => {
   it("pages business prefixes and batches removes", async () => {
     const objects: Obj[] = [];
     for (let i = 0; i < 5; i += 1) {
-      objects.push({ path: `biz-${i}/run/step-1.jpg`, updated_at: older });
+      objects.push({ path: `${String(i).padStart(8,'0')}-0000-4000-8000-000000000000/12121212-1212-4121-8121-121212121212/step-1.jpg`, updated_at: older });
     }
     const paged = memoryBucket(objects);
     const pageResult = await pruneAiFlowScreenshots({
@@ -280,7 +287,7 @@ describe("pruneAiFlowScreenshots", () => {
     expect(pageResult.deleted).toBe(5);
     expect(pageResult.errors).toEqual([]);
     const keptPages = memoryBucket(
-      [0, 1, 2, 3, 4].map((i) => ({ path: `biz-${i}/run/step-1.jpg`, updated_at: newer }))
+      [0, 1, 2, 3, 4].map((i) => ({ path: `${String(i).padStart(8,'0')}-0000-4000-8000-000000000000/12121212-1212-4121-8121-121212121212/step-1.jpg`, updated_at: newer }))
     );
     const keptResult = await pruneAiFlowScreenshots({
       at: AT,
@@ -299,7 +306,7 @@ describe("pruneAiFlowScreenshots", () => {
 
     const many: Obj[] = [];
     for (let i = 0; i < 101; i += 1) {
-      many.push({ path: `solo/run/step-${i}.jpg`, updated_at: older });
+      many.push({ path: `aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212/step-${i}.jpg`, updated_at: older });
     }
     const batched = memoryBucket(many);
     const batchResult = await pruneAiFlowScreenshots({
@@ -309,31 +316,31 @@ describe("pruneAiFlowScreenshots", () => {
     });
     expect(batchResult.deleted).toBe(101);
     expect(batched.removeCalls.map((call) => call.length)).toEqual([100, 1]);
-    expect(batched.listCalls.some((call) => call.prefix === "solo/run" && call.limit === 100)).toBe(
+    expect(batched.listCalls.some((call) => call.prefix === "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212" && call.limit === 100)).toBe(
       true
     );
   });
 
   it("resumes after the saved prefix and stops at the business and delete caps", async () => {
     const bucket = memoryBucket([
-      { path: "aaa/run/step-1.jpg", updated_at: older },
+      { path: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212/step-1.jpg", updated_at: older },
       { path: "mmm/run/step-1.jpg", updated_at: older },
-      { path: "zzz/run/step-1.jpg", updated_at: older }
+      { path: "ffffffff-ffff-4fff-8fff-ffffffffffff/12121212-1212-4121-8121-121212121212/step-1.jpg", updated_at: older }
     ]);
     const resumed = await pruneAiFlowScreenshots({
       at: AT,
       storage: bucket.storage,
-      startAfter: "mmm"
+      startAfter: "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
     });
     expect(resumed.deleted).toBe(1);
-    expect(bucket.files.has("aaa/run/step-1.jpg")).toBe(true);
+    expect(bucket.files.has("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212/step-1.jpg")).toBe(true);
     expect(bucket.files.has("mmm/run/step-1.jpg")).toBe(true);
-    expect(bucket.files.has("zzz/run/step-1.jpg")).toBe(false);
+    expect(bucket.files.has("ffffffff-ffff-4fff-8fff-ffffffffffff/12121212-1212-4121-8121-121212121212/step-1.jpg")).toBe(false);
     expect(resumed.nextPrefix).toBeNull();
 
     const cappedBusinesses = memoryBucket([
-      { path: "aaa/run/step-1.jpg", updated_at: older },
-      { path: "zzz/run/step-1.jpg", updated_at: older }
+      { path: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212/step-1.jpg", updated_at: older },
+      { path: "ffffffff-ffff-4fff-8fff-ffffffffffff/12121212-1212-4121-8121-121212121212/step-1.jpg", updated_at: older }
     ]);
     const byBusiness = await pruneAiFlowScreenshots({
       at: AT,
@@ -342,8 +349,8 @@ describe("pruneAiFlowScreenshots", () => {
       maxBusinesses: 1
     });
     expect(byBusiness.capped).toBe(true);
-    expect(byBusiness.nextPrefix).toBe("aaa");
-    expect(cappedBusinesses.files.has("zzz/run/step-1.jpg")).toBe(true);
+    expect(byBusiness.nextPrefix).toBe("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+    expect(cappedBusinesses.files.has("ffffffff-ffff-4fff-8fff-ffffffffffff/12121212-1212-4121-8121-121212121212/step-1.jpg")).toBe(true);
     const next = await pruneAiFlowScreenshots({
       at: AT,
       storage: cappedBusinesses.storage,
@@ -351,16 +358,16 @@ describe("pruneAiFlowScreenshots", () => {
     });
     expect(next.deleted).toBe(1);
     expect(next.nextPrefix).toBeNull();
-    expect(cappedBusinesses.files.has("zzz/run/step-1.jpg")).toBe(false);
+    expect(cappedBusinesses.files.has("ffffffff-ffff-4fff-8fff-ffffffffffff/12121212-1212-4121-8121-121212121212/step-1.jpg")).toBe(false);
 
     const cappedDeletes = memoryBucket([
-      { path: "aaa/run/step-1.jpg", updated_at: older },
-      { path: "aaa/run/step-2.jpg", updated_at: older },
-      { path: "aaa/run/step-3.jpg", updated_at: older }
+      { path: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212/step-1.jpg", updated_at: older },
+      { path: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212/step-2.jpg", updated_at: older },
+      { path: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212/step-3.jpg", updated_at: older }
     ]);
     const secondRun = memoryBucket([
-      { path: "aaa/run-a/step-1.jpg", updated_at: older },
-      { path: "aaa/run-b/step-1.jpg", updated_at: older }
+      { path: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/a1a1a1a1-a1a1-4a1a-8a1a-a1a1a1a1a1a1/step-1.jpg", updated_at: older },
+      { path: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/b1b1b1b1-b1b1-4b1b-8b1b-b1b1b1b1b1b1/step-1.jpg", updated_at: older }
     ]);
     const heldRun = await pruneAiFlowScreenshots({
       at: AT,
@@ -370,7 +377,7 @@ describe("pruneAiFlowScreenshots", () => {
     });
     expect(heldRun.deleted).toBe(1);
     expect(heldRun.capped).toBe(true);
-    expect(secondRun.files.has("aaa/run-b/step-1.jpg")).toBe(true);
+    expect(secondRun.files.has("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/b1b1b1b1-b1b1-4b1b-8b1b-b1b1b1b1b1b1/step-1.jpg")).toBe(true);
 
     const byDelete = await pruneAiFlowScreenshots({
       at: AT,
@@ -394,26 +401,26 @@ describe("pruneAiFlowScreenshots", () => {
   });
 
   it("stops on the time budget before deleting, and mid-run once the clock passes", async () => {
-    const idle = memoryBucket([{ path: "zzz/run/step-1.jpg", updated_at: older }]);
+    const idle = memoryBucket([{ path: "ffffffff-ffff-4fff-8fff-ffffffffffff/12121212-1212-4121-8121-121212121212/step-1.jpg", updated_at: older }]);
     const stopped = await pruneAiFlowScreenshots({
       at: AT,
       storage: idle.storage,
-      startAfter: "prev",
+      startAfter: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
       budgetMs: 0,
       clock: () => 1_000
     });
-    expect(stopped).toMatchObject({ deleted: 0, capped: true, nextPrefix: "prev" });
+    expect(stopped).toMatchObject({ deleted: 0, capped: true, nextPrefix: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" });
     expect(idle.files.size).toBe(1);
 
     let now = 0;
     const moving = memoryBucket(
       [
-        { path: "aaa/run-a/step-1.jpg", updated_at: older },
-        { path: "aaa/run-b/step-1.jpg", updated_at: older }
+        { path: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/a1a1a1a1-a1a1-4a1a-8a1a-a1a1a1a1a1a1/step-1.jpg", updated_at: older },
+        { path: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/b1b1b1b1-b1b1-4b1b-8b1b-b1b1b1b1b1b1/step-1.jpg", updated_at: older }
       ],
       {
         onList(prefix) {
-          if (prefix === "aaa/run-b") now = 10_000;
+          if (prefix === "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/b1b1b1b1-b1b1-4b1b-8b1b-b1b1b1b1b1b1") now = 10_000;
         }
       }
     );
@@ -426,32 +433,32 @@ describe("pruneAiFlowScreenshots", () => {
     });
     expect(mid.capped).toBe(true);
     expect(mid.deleted).toBe(1);
-    expect(moving.files.has("aaa/run-b/step-1.jpg")).toBe(true);
+    expect(moving.files.has("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/b1b1b1b1-b1b1-4b1b-8b1b-b1b1b1b1b1b1/step-1.jpg")).toBe(true);
     expect(mid.nextPrefix).toBeNull();
   });
 
   it("keeps going when one business fails to list or remove", async () => {
     const runListed = memoryBucket(
       [
-        { path: "aaa/run/step-1.jpg", updated_at: older },
-        { path: "zzz/run/step-1.jpg", updated_at: older }
+        { path: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212/step-1.jpg", updated_at: older },
+        { path: "ffffffff-ffff-4fff-8fff-ffffffffffff/12121212-1212-4121-8121-121212121212/step-1.jpg", updated_at: older }
       ],
-      { listError: { "aaa/run": "run list failed" } }
+      { listError: { "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212": "run list failed" } }
     );
     const runListResult = await pruneAiFlowScreenshots({
       at: AT,
       storage: runListed.storage,
       startAfter: null
     });
-    expect(runListResult.errors).toEqual([{ prefix: "aaa", message: "run list failed" }]);
-    expect(runListed.files.has("zzz/run/step-1.jpg")).toBe(false);
+    expect(runListResult.errors).toEqual([{ prefix: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", message: "run list failed" }]);
+    expect(runListed.files.has("ffffffff-ffff-4fff-8fff-ffffffffffff/12121212-1212-4121-8121-121212121212/step-1.jpg")).toBe(false);
 
     const listed = memoryBucket(
       [
-        { path: "aaa/run/step-1.jpg", updated_at: older },
-        { path: "zzz/run/step-1.jpg", updated_at: older }
+        { path: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212/step-1.jpg", updated_at: older },
+        { path: "ffffffff-ffff-4fff-8fff-ffffffffffff/12121212-1212-4121-8121-121212121212/step-1.jpg", updated_at: older }
       ],
-      { listError: { aaa: "list failed" } }
+      { listError: { "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa": "list failed" } }
     );
     const listResult = await pruneAiFlowScreenshots({
       at: AT,
@@ -459,21 +466,21 @@ describe("pruneAiFlowScreenshots", () => {
       startAfter: null
     });
     expect(listResult.deleted).toBe(1);
-    expect(listResult.errors).toEqual([{ prefix: "aaa", message: "list failed" }]);
-    expect(listed.files.has("aaa/run/step-1.jpg")).toBe(true);
-    expect(listed.files.has("zzz/run/step-1.jpg")).toBe(false);
+    expect(listResult.errors).toEqual([{ prefix: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", message: "list failed" }]);
+    expect(listed.files.has("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212/step-1.jpg")).toBe(true);
+    expect(listed.files.has("ffffffff-ffff-4fff-8fff-ffffffffffff/12121212-1212-4121-8121-121212121212/step-1.jpg")).toBe(false);
     expect(listResult.nextPrefix).toBeNull();
     expect(logger.error).toHaveBeenCalledWith(
       "aiflow-screenshots retention: prefix failed",
-      expect.objectContaining({ prefix: "aaa", error: "list failed" })
+      expect.objectContaining({ prefix: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", error: "list failed" })
     );
 
     const removed = memoryBucket(
       [
-        { path: "aaa/run/step-1.jpg", updated_at: older },
-        { path: "zzz/run/step-1.jpg", updated_at: older }
+        { path: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212/step-1.jpg", updated_at: older },
+        { path: "ffffffff-ffff-4fff-8fff-ffffffffffff/12121212-1212-4121-8121-121212121212/step-1.jpg", updated_at: older }
       ],
-      { removeErrorPrefixes: ["aaa/"] }
+      { removeErrorPrefixes: ["aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/"] }
     );
     const removeResult = await pruneAiFlowScreenshots({
       at: AT,
@@ -481,26 +488,26 @@ describe("pruneAiFlowScreenshots", () => {
       startAfter: null
     });
     expect(removeResult.deleted).toBe(1);
-    expect(removeResult.errors).toEqual([{ prefix: "aaa", message: "remove failed" }]);
-    expect(removed.files.has("aaa/run/step-1.jpg")).toBe(true);
-    expect(removed.files.has("zzz/run/step-1.jpg")).toBe(false);
+    expect(removeResult.errors).toEqual([{ prefix: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", message: "remove failed" }]);
+    expect(removed.files.has("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212/step-1.jpg")).toBe(true);
+    expect(removed.files.has("ffffffff-ffff-4fff-8fff-ffffffffffff/12121212-1212-4121-8121-121212121212/step-1.jpg")).toBe(false);
 
     const thrown = memoryBucket(
       [
-        { path: "aaa/run/step-1.jpg", updated_at: older },
-        { path: "zzz/run/step-1.jpg", updated_at: older }
+        { path: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212/step-1.jpg", updated_at: older },
+        { path: "ffffffff-ffff-4fff-8fff-ffffffffffff/12121212-1212-4121-8121-121212121212/step-1.jpg", updated_at: older }
       ],
-      { listThrow: { aaa: "string blew up" } }
+      { listThrow: { "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa": "string blew up" } }
     );
     const throwResult = await pruneAiFlowScreenshots({
       at: AT,
       storage: thrown.storage,
       startAfter: null
     });
-    expect(throwResult.errors).toEqual([{ prefix: "aaa", message: "string blew up" }]);
-    expect(thrown.files.has("zzz/run/step-1.jpg")).toBe(false);
+    expect(throwResult.errors).toEqual([{ prefix: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", message: "string blew up" }]);
+    expect(thrown.files.has("ffffffff-ffff-4fff-8fff-ffffffffffff/12121212-1212-4121-8121-121212121212/step-1.jpg")).toBe(false);
 
-    const numbered = memoryBucket([{ path: "zzz/run/step-1.jpg", updated_at: older }], {
+    const numbered = memoryBucket([{ path: "ffffffff-ffff-4fff-8fff-ffffffffffff/12121212-1212-4121-8121-121212121212/step-1.jpg", updated_at: older }], {
       listThrow: { "": 5 }
     });
     const numberResult = await pruneAiFlowScreenshots({
@@ -512,9 +519,9 @@ describe("pruneAiFlowScreenshots", () => {
     expect(numberResult.errors).toEqual([
       { prefix: `platform:${AIFLOW_SCREENSHOT_BUCKET}`, message: "5" }
     ]);
-    expect(numbered.files.has("zzz/run/step-1.jpg")).toBe(true);
+    expect(numbered.files.has("ffffffff-ffff-4fff-8fff-ffffffffffff/12121212-1212-4121-8121-121212121212/step-1.jpg")).toBe(true);
 
-    const nulled = memoryBucket([{ path: "zzz/run/step-1.jpg", updated_at: older }], {
+    const nulled = memoryBucket([{ path: "ffffffff-ffff-4fff-8fff-ffffffffffff/12121212-1212-4121-8121-121212121212/step-1.jpg", updated_at: older }], {
       listNull: [""]
     });
     const nullResult = await pruneAiFlowScreenshots({
@@ -564,8 +571,8 @@ describe("pruneAiFlowScreenshots", () => {
 
     const removeThrow = memoryBucket(
       [
-        { path: "aaa/run/step-1.jpg", updated_at: older },
-        { path: "zzz/run/step-1.jpg", updated_at: older }
+        { path: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212/step-1.jpg", updated_at: older },
+        { path: "ffffffff-ffff-4fff-8fff-ffffffffffff/12121212-1212-4121-8121-121212121212/step-1.jpg", updated_at: older }
       ],
       { removeThrow: new Error("remove blew up") }
     );
@@ -574,8 +581,8 @@ describe("pruneAiFlowScreenshots", () => {
       storage: removeThrow.storage,
       startAfter: null
     });
-    expect(removeThrew.errors[0]).toEqual({ prefix: "aaa", message: "remove blew up" });
-    expect(removeThrow.files.has("zzz/run/step-1.jpg")).toBe(false);
+    expect(removeThrew.errors[0]).toEqual({ prefix: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", message: "remove blew up" });
+    expect(removeThrow.files.has("ffffffff-ffff-4fff-8fff-ffffffffffff/12121212-1212-4121-8121-121212121212/step-1.jpg")).toBe(false);
   });
 
   it("skips a blank folder name that is not the last entry on the page", async () => {
@@ -586,22 +593,22 @@ describe("pruneAiFlowScreenshots", () => {
           return {
             data: [
               { name: "", id: null, updated_at: null },
-              { name: "zzz", id: null, updated_at: null }
+              { name: "ffffffff-ffff-4fff-8fff-ffffffffffff", id: null, updated_at: null }
             ],
             error: null
           };
         }
-        if (prefix === "zzz") {
+        if (prefix === "ffffffff-ffff-4fff-8fff-ffffffffffff") {
           if (options.offset > 0) return { data: [], error: null };
           return {
             data: [
               { name: "", id: null, updated_at: null },
-              { name: "run", id: null, updated_at: null }
+              { name: "12121212-1212-4121-8121-121212121212", id: null, updated_at: null }
             ],
             error: null
           };
         }
-        if (prefix === "zzz/run") {
+        if (prefix === "ffffffff-ffff-4fff-8fff-ffffffffffff/12121212-1212-4121-8121-121212121212") {
           if (options.offset > 0) return { data: [], error: null };
           calls.push(prefix);
           return {
@@ -626,16 +633,16 @@ describe("pruneAiFlowScreenshots", () => {
     });
     expect(result.errors).toEqual([]);
     expect(result.deleted).toBe(1);
-    expect(calls).toEqual(["zzz/run"]);
+    expect(calls).toEqual(["ffffffff-ffff-4fff-8fff-ffffffffffff/12121212-1212-4121-8121-121212121212"]);
   });
 
   it("reads the resume prefix from the previous sweep and only touches this bucket", async () => {
     const bucket = memoryBucket([
-      { path: "aaa/run/step-1.jpg", updated_at: older },
-      { path: "zzz/run/step-1.jpg", updated_at: older }
+      { path: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212/step-1.jpg", updated_at: older },
+      { path: "ffffffff-ffff-4fff-8fff-ffffffffffff/12121212-1212-4121-8121-121212121212/step-1.jpg", updated_at: older }
     ]);
     const wired = clientWith({
-      summary: { screenshotsNextPrefix: "mmm" },
+      summary: { screenshotsNextPrefix: "dddddddd-dddd-4ddd-8ddd-dddddddddddd" },
       storageFrom(bucketName) {
         expect(bucketName).toBe(AIFLOW_SCREENSHOT_BUCKET);
         return bucket.storage;
@@ -644,8 +651,8 @@ describe("pruneAiFlowScreenshots", () => {
     vi.mocked(createSupabaseServiceClient).mockResolvedValue(wired.db as never);
     const result = await pruneAiFlowScreenshots({ at: AT });
     expect(result.deleted).toBe(1);
-    expect(bucket.files.has("aaa/run/step-1.jpg")).toBe(true);
-    expect(bucket.files.has("zzz/run/step-1.jpg")).toBe(false);
+    expect(bucket.files.has("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212/step-1.jpg")).toBe(true);
+    expect(bucket.files.has("ffffffff-ffff-4fff-8fff-ffffffffffff/12121212-1212-4121-8121-121212121212/step-1.jpg")).toBe(false);
     expect(wired.query.eq).toHaveBeenCalledWith("sweep", "data-retention-sweep");
     expect(wired.query.order).toHaveBeenCalledWith("finished_at", { ascending: false });
     expect(wired.query.limit).toHaveBeenCalledWith(1);
@@ -677,7 +684,7 @@ describe("pruneAiFlowScreenshots", () => {
       { screenshotsNextPrefix: null }
     ];
     for (const summary of cases) {
-      const bucket = memoryBucket([{ path: "bbb/run/step-1.jpg", updated_at: older }]);
+      const bucket = memoryBucket([{ path: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb/12121212-1212-4121-8121-121212121212/step-1.jpg", updated_at: older }]);
       const wired = clientWith({
         summary,
         storageFrom: () => bucket.storage
@@ -687,25 +694,25 @@ describe("pruneAiFlowScreenshots", () => {
       expect(result.deleted).toBe(1);
     }
 
-    const missingRow = memoryBucket([{ path: "bbb/run/step-1.jpg", updated_at: older }]);
+    const missingRow = memoryBucket([{ path: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb/12121212-1212-4121-8121-121212121212/step-1.jpg", updated_at: older }]);
     const noRow = clientWith({ storageFrom: () => missingRow.storage });
     vi.mocked(createSupabaseServiceClient).mockResolvedValue(noRow.db as never);
     const fromEmpty = await pruneAiFlowScreenshots({ at: AT });
     expect(fromEmpty.deleted).toBe(1);
 
-    const skipped = memoryBucket([{ path: "bbb/run/step-1.jpg", updated_at: older }]);
+    const skipped = memoryBucket([{ path: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb/12121212-1212-4121-8121-121212121212/step-1.jpg", updated_at: older }]);
     const hold = clientWith({
-      summary: { screenshotsNextPrefix: "ccc" },
+      summary: { screenshotsNextPrefix: "cccccccc-cccc-4ccc-8ccc-cccccccccccc" },
       storageFrom: () => skipped.storage
     });
     vi.mocked(createSupabaseServiceClient).mockResolvedValue(hold.db as never);
     const held = await pruneAiFlowScreenshots({ at: AT });
     expect(held.deleted).toBe(0);
-    expect(skipped.files.has("bbb/run/step-1.jpg")).toBe(true);
+    expect(skipped.files.has("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb/12121212-1212-4121-8121-121212121212/step-1.jpg")).toBe(true);
   });
 
   it("starts over when the resume read fails, and honors an explicit cursor without reading it", async () => {
-    const warned = memoryBucket([{ path: "bbb/run/step-1.jpg", updated_at: older }]);
+    const warned = memoryBucket([{ path: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb/12121212-1212-4121-8121-121212121212/step-1.jpg", updated_at: older }]);
     const failed = clientWith({
       error: { message: "locked" },
       storageFrom: () => warned.storage
@@ -718,7 +725,7 @@ describe("pruneAiFlowScreenshots", () => {
       { error: "locked" }
     );
 
-    const thrown = memoryBucket([{ path: "bbb/run/step-1.jpg", updated_at: older }]);
+    const thrown = memoryBucket([{ path: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb/12121212-1212-4121-8121-121212121212/step-1.jpg", updated_at: older }]);
     const boom = clientWith({
       throwOnFrom: new Error("boom"),
       storageFrom: () => thrown.storage
@@ -727,7 +734,7 @@ describe("pruneAiFlowScreenshots", () => {
     const fromThrow = await pruneAiFlowScreenshots({ at: AT });
     expect(fromThrow.deleted).toBe(1);
 
-    const stringThrow = memoryBucket([{ path: "bbb/run/step-1.jpg", updated_at: older }]);
+    const stringThrow = memoryBucket([{ path: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb/12121212-1212-4121-8121-121212121212/step-1.jpg", updated_at: older }]);
     const soft = clientWith({
       throwOnFrom: null,
       storageFrom: () => stringThrow.storage
@@ -740,31 +747,31 @@ describe("pruneAiFlowScreenshots", () => {
       { error: "null" }
     );
 
-    const explicit = memoryBucket([{ path: "bbb/run/step-1.jpg", updated_at: older }]);
+    const explicit = memoryBucket([{ path: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb/12121212-1212-4121-8121-121212121212/step-1.jpg", updated_at: older }]);
     vi.mocked(createSupabaseServiceClient).mockClear();
     vi.mocked(createSupabaseServiceClient).mockResolvedValue(
       clientWith({ storageFrom: () => explicit.storage }).db as never
     );
-    const honored = await pruneAiFlowScreenshots({ at: AT, startAfter: "ccc" });
+    const honored = await pruneAiFlowScreenshots({ at: AT, startAfter: "cccccccc-cccc-4ccc-8ccc-cccccccccccc" });
     expect(honored.deleted).toBe(0);
     expect(createSupabaseServiceClient).toHaveBeenCalledTimes(1);
 
     const injected = memoryBucket([
-      { path: "aaa/run/step-1.jpg", updated_at: older },
-      { path: "zzz/run/step-1.jpg", updated_at: older }
+      { path: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212/step-1.jpg", updated_at: older },
+      { path: "ffffffff-ffff-4fff-8fff-ffffffffffff/12121212-1212-4121-8121-121212121212/step-1.jpg", updated_at: older }
     ]);
     const cursorOnly = clientWith({
-      summary: { screenshotsNextPrefix: "mmm" }
+      summary: { screenshotsNextPrefix: "dddddddd-dddd-4ddd-8ddd-dddddddddddd" }
     });
     vi.mocked(createSupabaseServiceClient).mockResolvedValue(cursorOnly.db as never);
     const mixed = await pruneAiFlowScreenshots({ at: AT, storage: injected.storage });
     expect(mixed.deleted).toBe(1);
-    expect(injected.files.has("aaa/run/step-1.jpg")).toBe(true);
+    expect(injected.files.has("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212/step-1.jpg")).toBe(true);
     expect(cursorOnly.db.storage.from).not.toHaveBeenCalled();
 
     vi.mocked(createSupabaseServiceClient).mockClear();
     vi.mocked(createSupabaseServiceClient).mockRejectedValue(new Error("should not"));
-    const local = memoryBucket([{ path: "bbb/run/step-1.jpg", updated_at: older }]);
+    const local = memoryBucket([{ path: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb/12121212-1212-4121-8121-121212121212/step-1.jpg", updated_at: older }]);
     const alone = await pruneAiFlowScreenshots({
       at: AT,
       storage: local.storage,
@@ -781,8 +788,8 @@ describe("pruneAiFlowScreenshots", () => {
     let now = 0;
     const bucket = memoryBucket(
       [
-        { path: "aaa/run/step-1.jpg", updated_at: older },
-        { path: "aaa/run/step-2.jpg", updated_at: older }
+        { path: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212/step-1.jpg", updated_at: older },
+        { path: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/12121212-1212-4121-8121-121212121212/step-2.jpg", updated_at: older }
       ],
       {
         onRemove() {
@@ -801,5 +808,101 @@ describe("pruneAiFlowScreenshots", () => {
     expect(result.deleted).toBe(1);
     expect(result.capped).toBe(true);
     expect(bucket.files.size).toBe(1);
+  });
+
+  it("deletes nested objects of any extension and keeps newer ones in the same run", async () => {
+    const oldJpg = `${A}/${RUN}/step-3/attempt-1/action-0-before.jpg`;
+    const newHtml = `${A}/${RUN}/step-3/attempt-1/action-0-after.html`;
+    const oldManifest = `${A}/${RUN}/step-3/attempt-1/manifest.json`;
+    const oldBin = `${A}/${RUN}/step-3/attempt-1/notes.bin`;
+    const oldFlat = `${A}/${RUN}/step-8.jpg`;
+    const newFlat = `${A}/${RUN}/step-9.jpg`;
+    const smoke = "smoke-test/shot.jpg";
+    const looseRun = `${A}/not-a-run/step-1.jpg`;
+    const looseBiz = `not-a-uuid/${RUN}/step-1.jpg`;
+    const bucket = memoryBucket([
+      { path: oldJpg, updated_at: older },
+      { path: newHtml, updated_at: newer },
+      { path: oldManifest, updated_at: older },
+      { path: oldBin, updated_at: older },
+      { path: oldFlat, updated_at: older },
+      { path: newFlat, updated_at: newer },
+      { path: smoke, updated_at: older },
+      { path: looseRun, updated_at: older },
+      { path: looseBiz, updated_at: older },
+      { path: `${A}/loose.jpg`, updated_at: older }
+    ]);
+    const result = await pruneAiFlowScreenshots({
+      at: AT,
+      storage: bucket.storage,
+      startAfter: null
+    });
+    expect(result.deleted).toBe(4);
+    expect(result.errors).toEqual([]);
+    expect(bucket.files.has(oldJpg)).toBe(false);
+    expect(bucket.files.has(oldManifest)).toBe(false);
+    expect(bucket.files.has(oldBin)).toBe(false);
+    expect(bucket.files.has(oldFlat)).toBe(false);
+    expect(bucket.files.has(newHtml)).toBe(true);
+    expect(bucket.files.has(newFlat)).toBe(true);
+    expect(bucket.files.has(smoke)).toBe(true);
+    expect(bucket.files.has(looseRun)).toBe(true);
+    expect(bucket.files.has(looseBiz)).toBe(true);
+    expect(bucket.files.has(`${A}/loose.jpg`)).toBe(true);
+    expect(bucket.listCalls.some((call) => call.prefix === "smoke-test")).toBe(false);
+    expect(bucket.listCalls.some((call) => call.prefix === "not-a-uuid")).toBe(false);
+    expect(bucket.listCalls.some((call) => call.prefix === `${A}/not-a-run`)).toBe(false);
+    expect(bucket.removeCalls.flat().some((path) => !path.startsWith(`${A}/${RUN}/`))).toBe(false);
+  });
+
+  it("does not count folders toward the delete cap and stops at the depth limit", async () => {
+    const deepFile = `${A}/${RUN}/d1/d2/d3/d4/d5/d6/within.jpg`;
+    const tooDeep = `${A}/${RUN}/d1/d2/d3/d4/d5/d6/d7/too-deep.jpg`;
+    const firstNested = `${A}/${RUN}/step-1/attempt-1/a.jpg`;
+    const secondNested = `${A}/${RUN}/step-1/attempt-1/b.jpg`;
+    const capped = memoryBucket([
+      { path: firstNested, updated_at: older },
+      { path: secondNested, updated_at: older }
+    ]);
+    const capResult = await pruneAiFlowScreenshots({
+      at: AT,
+      storage: capped.storage,
+      startAfter: null,
+      maxDeletes: 1
+    });
+    expect(capResult.deleted).toBe(1);
+    expect(capResult.capped).toBe(true);
+    expect(capped.files.has(firstNested)).toBe(false);
+    expect(capped.files.has(secondNested)).toBe(true);
+    expect(capped.removeCalls.flat()).toHaveLength(1);
+
+    const limited = memoryBucket([
+      { path: deepFile, updated_at: older },
+      { path: tooDeep, updated_at: older }
+    ]);
+    const depthResult = await pruneAiFlowScreenshots({
+      at: AT,
+      storage: limited.storage,
+      startAfter: null
+    });
+    expect(depthResult.deleted).toBe(1);
+    expect(limited.files.has(deepFile)).toBe(false);
+    expect(limited.files.has(tooDeep)).toBe(true);
+
+    const nestedError = memoryBucket(
+      [
+        { path: `${A}/${RUN}/step-1/attempt-1/old.jpg`, updated_at: older },
+        { path: `${F}/${RUN}/step-1.jpg`, updated_at: older }
+      ],
+      { listError: { [`${A}/${RUN}/step-1`]: "nested list failed" } }
+    );
+    const errorResult = await pruneAiFlowScreenshots({
+      at: AT,
+      storage: nestedError.storage,
+      startAfter: null
+    });
+    expect(errorResult.errors).toEqual([{ prefix: A, message: "nested list failed" }]);
+    expect(nestedError.files.has(`${A}/${RUN}/step-1/attempt-1/old.jpg`)).toBe(true);
+    expect(nestedError.files.has(`${F}/${RUN}/step-1.jpg`)).toBe(false);
   });
 });

@@ -7,7 +7,7 @@ metadata:
   originSessionId: aiflow-screenshot-retention
 ---
 
-Browse screenshots and page source live in the private bucket `aiflow-screenshots` at `{business_id}/{run_id}/step-N.jpg` and `step-N.html` (plus `step-N-before` variants). Nothing else deletes them.
+Browse screenshots and page source live in the private bucket `aiflow-screenshots` under `{business_id}/{run_id}/`. Flat files are `step-N.jpg` and `step-N.html`. Debug captures nest at `step-N/attempt-K/action-M-before.jpg` (and `.html`) plus `manifest.json`. The sweep recurses those folders (depth limit 6 under the run) and deletes every old object there, any extension. Only `{uuid}/{uuid}/` prefixes are walked. Folder entries do not count toward the delete cap.
 
 The cleanup is not its own cron. It runs inside the existing daily retention sweep: pg_cron `edge-data-retention-sweep` at 01:35 UTC, Edge `data-retention-sweep`, Next `POST /api/internal/data-retention-sweep`. The helper is `pruneAiFlowScreenshots` in `src/lib/ai-flows/screenshot-retention.ts`. The window is `AIFLOW_SCREENSHOT_RETENTION_DAYS` (90), the same length as the KG and AI-traffic prunes on that sweep, and it does not follow `businesses.data_retention_days`.
 

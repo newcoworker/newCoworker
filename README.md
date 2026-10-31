@@ -645,9 +645,11 @@ these standards:
   route → [src/lib/privacy/retention.ts](src/lib/privacy/retention.ts)) that
   prunes content history past the window, on the tenant's box too for
   dual/vps residency tenants; contacts are exempt. Browse screenshots and
-  captured page source in the private `aiflow-screenshots` bucket are removed
-  by that same daily sweep once they are 90 days old (Storage list and
-  remove, independent of the tenant window). A run's investigate view says
+  captured page source in the private `aiflow-screenshots` bucket, including
+  nested debug captures under `{business}/{run}/`, are removed by that same
+  daily sweep once they are 90 days old (Storage list and remove, independent
+  of the tenant window). Only `{uuid}/{uuid}/` prefixes are walked. A run's
+  investigate view says
   the capture is no longer available when the object is already gone.
   Verified privacy requests
   (PIPEDA / Law 25 / CCPA erasure) run through

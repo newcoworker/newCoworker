@@ -1,10 +1,14 @@
 /**
  * 90-day retention for the private `aiflow-screenshots` bucket.
  *
- * Browse captures live at `{business_id}/{run_id}/step-N.jpg` (and
- * `step-N-before.jpg`, plus the paired `.html` page source). Nothing else
- * pruned them, so the bucket grew without a bound. This runs inside the
- * existing daily data-retention sweep (pg_cron 01:35 UTC, Edge
+ * Browse captures live under `{business_id}/{run_id}/`. The flat ones are
+ * `step-N.jpg` and `step-N.html` (including `step-N-before`). Debug captures
+ * nest further: `step-N/attempt-K/action-M-before.jpg` (and `.html`) plus
+ * `manifest.json` stored as text/plain. Storage list is one level at a time,
+ * so the sweep walks every folder under a uuid/uuid run, up to a depth
+ * limit, and deletes whatever is older than the window. Anything that is
+ * not `{uuid}/{uuid}/...` is left alone. This runs inside the existing
+ * daily data-retention sweep (pg_cron 01:35 UTC, Edge
  * `data-retention-sweep`, Next `/api/internal/data-retention-sweep`). It is
  * not a new scheduler, and it does not read or write `storage.objects` with
  * SQL: every delete is a Storage `list` + `remove`.
@@ -48,8 +52,23 @@ const REMOVE_BATCH = 100;
  */
 const MAX_BUSINESSES_PER_RUN = 400;
 
-/** Objects removed per run. The backlog drains across nights. */
+/** Objects removed per run. The backlog drains across nights. Folder entries do not count. */
 const MAX_DELETES_PER_RUN = 2000;
+
+/**
+ * Folder levels under `{uuid}/{uuid}` the sweep will enter.
+ *
+ * Debug captures are two levels down (`step-N/attempt-K/file`). Six leaves
+ * room for another nesting without walking an unbounded tree. A folder at
+ * the limit is not entered, and it is not a delete.
+ */
+const MAX_FOLDER_DEPTH = 6;
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isUuid(name: string): boolean {
+  return UUID_RE.test(name);
+}
 
 /**
  * Wall clock for the screenshot portion. The sweep's watchdog SLOW line is
@@ -377,18 +396,32 @@ async function runPrune(deps: Resolved): Promise<ScreenshotPruneResult> {
     return { status: "ok" };
   };
 
-  const pruneRun = async (prefix: string): Promise<StepResult> => {
+  const prunePrefix = async (prefix: string, depth: number): Promise<StepResult> => {
     let failure: string | null = null;
     let capped = false;
     const walked = await walkPrefix(deps.storage.list, prefix, deps.listPage, async (entries) => {
-      if (pastBudget() || deleted >= deps.maxDeletes) {
-        capped = true;
-        return "stop";
-      }
       const expired: string[] = [];
       for (const entry of entries) {
+        if (pastBudget() || deleted >= deps.maxDeletes) {
+          capped = true;
+          return "stop";
+        }
         if (entry.id === null) {
-          kept += 1;
+          // A folder is not an object delete. Enter it unless this is as
+          // deep as the walk is allowed to go.
+          if (depth >= MAX_FOLDER_DEPTH) {
+            kept += 1;
+            continue;
+          }
+          const nested = await prunePrefix(`${prefix}/${entry.name}`, depth + 1);
+          if (nested.status === "error") {
+            failure = nested.message;
+            return "stop";
+          }
+          if (nested.status === "capped") {
+            capped = true;
+            return "stop";
+          }
           continue;
         }
         if (!isExpired(entry.updated_at, cutoffMs)) {
@@ -427,11 +460,11 @@ async function runPrune(deps: Resolved): Promise<ScreenshotPruneResult> {
             capped = true;
             return "stop";
           }
-          if (entry.id !== null) {
+          if (entry.id !== null || !isUuid(entry.name)) {
             kept += 1;
             continue;
           }
-          const run = await pruneRun(`${business}/${entry.name}`);
+          const run = await prunePrefix(`${business}/${entry.name}`, 0);
           if (run.status === "error") {
             failure = run.message;
             return "stop";
@@ -452,7 +485,7 @@ async function runPrune(deps: Resolved): Promise<ScreenshotPruneResult> {
 
   const walked = await walkPrefix(deps.storage.list, "", deps.listPage, async (entries) => {
     for (const entry of entries) {
-      if (entry.id !== null) {
+      if (entry.id !== null || !isUuid(entry.name)) {
         kept += 1;
         continue;
       }
