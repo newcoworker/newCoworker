@@ -8,10 +8,10 @@
  * (`CALENDAR_SNAPSHOT_TTL_MS`), clamped to 2 through 5 minutes, default
  * 3 minutes.
  *
- * The snapshot is that calendar only. A miss is not filled from a
- * different calendar. Booking a slot does not read it: find-slots and
- * book still ask the provider live, on the booked person's calendar,
- * with no fallback to another account.
+ * The snapshot is opt-in (`useSnapshot`). Only the AiFlow pre-send check
+ * turns it on. The duplicate guard and the calendar search tool stay
+ * live. The snapshot is that calendar only. A save matches the refresh
+ * token from the claim, so an expired owner cannot overwrite a newer one.
  */
 import type { CalendarEventInput } from "@/lib/ai-flows/trigger-eval";
 import { logger } from "@/lib/logger";
@@ -30,6 +30,11 @@ const ATTENDEE_CAP = 40;
 
 export type CalendarReadDeps = {
   store?: SnapshotStore;
+  /**
+   * AiFlow pre-send only. The duplicate guard and the calendar search
+   * tool leave this unset and always read the provider live.
+   */
+  useSnapshot?: boolean;
   now?: () => Date;
   sleep?: (ms: number) => Promise<void>;
   ttlMs?: number;
@@ -56,6 +61,7 @@ type SnapshotClaim = {
   neededEnd: string | null;
   checkWindow: boolean;
   nowIso: string;
+  token: string;
 };
 
 type SnapshotSave = {
@@ -66,13 +72,14 @@ type SnapshotSave = {
   windowEnd: string | null;
   fetchedAt: string;
   failed: boolean;
+  token: string;
 };
 
 type SnapshotStore = {
   read(businessId: string, calendarKey: string): Promise<SnapshotRow | null>;
   claim(input: SnapshotClaim): Promise<boolean>;
   save(input: SnapshotSave): Promise<void>;
-  release(businessId: string, calendarKey: string): Promise<void>;
+  release(businessId: string, calendarKey: string, token: string): Promise<void>;
 };
 
 type RawSnapshot = { failed: boolean; payload: unknown };
@@ -175,7 +182,8 @@ function snapshotStoreFromClient(db: SnapshotDb): SnapshotStore {
         p_ttl_seconds: Math.round(input.ttlMs / 1000),
         p_needed_start: input.neededStart ?? input.nowIso,
         p_needed_end: input.neededEnd ?? input.nowIso,
-        p_check_window: input.checkWindow
+        p_check_window: input.checkWindow,
+        p_token: input.token
       });
       if (error) throw new Error(error.message);
       return data === true;
@@ -192,15 +200,17 @@ function snapshotStoreFromClient(db: SnapshotDb): SnapshotStore {
           refresh_until: null
         })
         .eq("business_id", input.businessId)
-        .eq("calendar_key", input.calendarKey);
+        .eq("calendar_key", input.calendarKey)
+        .eq("refresh_token", input.token);
       if (error) throw new Error(error.message);
     },
-    async release(businessId, calendarKey) {
+    async release(businessId, calendarKey, token) {
       const { error } = await db
         .from("calendar_event_snapshots")
         .update({ refresh_until: null })
         .eq("business_id", businessId)
-        .eq("calendar_key", calendarKey);
+        .eq("calendar_key", calendarKey)
+        .eq("refresh_token", token);
       if (error) throw new Error(error.message);
     }
   };
@@ -332,9 +342,10 @@ async function runCoordinate(input: CoordinateInput): Promise<RawSnapshot> {
 
   const rawOf = (row: SnapshotRow): RawSnapshot => ({ failed: row.failed, payload: row.payload });
 
-  const claimOnce = async (nowIso: string): Promise<boolean | null> => {
+  const claimOnce = async (nowIso: string): Promise<{ owned: boolean; token: string } | null> => {
+    const token = crypto.randomUUID();
     try {
-      return await store.claim({
+      const owned = await store.claim({
         businessId: input.businessId,
         calendarKey: input.calendarKey,
         leaseMs,
@@ -342,8 +353,10 @@ async function runCoordinate(input: CoordinateInput): Promise<RawSnapshot> {
         neededStart: input.needed?.start ?? null,
         neededEnd: input.needed?.end ?? null,
         checkWindow: input.needed !== null,
-        nowIso
+        nowIso,
+        token
       });
+      return { owned, token };
     } catch (err) {
       logger.warn("calendar snapshot: claim failed", {
         businessId: input.businessId,
@@ -354,7 +367,12 @@ async function runCoordinate(input: CoordinateInput): Promise<RawSnapshot> {
     }
   };
 
-  const persist = async (raw: RawSnapshot, window: NeededWindow | null, fetchedAt: string): Promise<void> => {
+  const persist = async (
+    raw: RawSnapshot,
+    window: NeededWindow | null,
+    fetchedAt: string,
+    token: string
+  ): Promise<void> => {
     try {
       await store.save({
         businessId: input.businessId,
@@ -363,7 +381,8 @@ async function runCoordinate(input: CoordinateInput): Promise<RawSnapshot> {
         windowStart: window?.start ?? null,
         windowEnd: window?.end ?? null,
         fetchedAt,
-        failed: raw.failed
+        failed: raw.failed,
+        token
       });
     } catch (err) {
       logger.warn("calendar snapshot: save failed", {
@@ -372,7 +391,7 @@ async function runCoordinate(input: CoordinateInput): Promise<RawSnapshot> {
         error: errorText(err)
       });
       try {
-        await store.release(input.businessId, input.calendarKey);
+        await store.release(input.businessId, input.calendarKey, token);
       } catch (releaseErr) {
         logger.warn("calendar snapshot: release failed", {
           businessId: input.businessId,
@@ -383,13 +402,13 @@ async function runCoordinate(input: CoordinateInput): Promise<RawSnapshot> {
     }
   };
 
-  const fetchOwned = async (owned: boolean): Promise<RawSnapshot> => {
+  const fetchOwned = async (owned: boolean, token: string): Promise<RawSnapshot> => {
     const window = input.needed
       ? { start: input.needed.start, end: extendEnd(input.needed.end, ttlMs) }
       : null;
     try {
       const raw = await input.fetch(window);
-      if (owned) await persist(raw, window, now().toISOString());
+      if (owned) await persist(raw, window, now().toISOString(), token);
       return raw;
     } catch (err) {
       logger.warn("calendar snapshot: provider read failed", {
@@ -398,7 +417,7 @@ async function runCoordinate(input: CoordinateInput): Promise<RawSnapshot> {
         error: errorText(err)
       });
       const failed = { failed: true, payload: null };
-      if (owned) await persist(failed, window, now().toISOString());
+      if (owned) await persist(failed, window, now().toISOString(), token);
       return failed;
     }
   };
@@ -420,8 +439,8 @@ async function runCoordinate(input: CoordinateInput): Promise<RawSnapshot> {
   if (first && usable(first, started.getTime())) return rawOf(first);
 
   const claimed = await claimOnce(started.toISOString());
-  if (claimed === null) return fetchOwned(false);
-  if (claimed) return fetchOwned(true);
+  if (claimed === null) return fetchOwned(false, "");
+  if (claimed.owned) return fetchOwned(true, claimed.token);
 
   const waited = await poll();
   if (waited) return waited;
@@ -430,8 +449,8 @@ async function runCoordinate(input: CoordinateInput): Promise<RawSnapshot> {
   const later = now();
   if (after && usable(after, later.getTime())) return rawOf(after);
   const again = await claimOnce(later.toISOString());
-  if (again === null) return fetchOwned(false);
-  if (again) return fetchOwned(true);
+  if (again === null) return fetchOwned(false, "");
+  if (again.owned) return fetchOwned(true, again.token);
   return { failed: true, payload: null };
 }
 
@@ -522,9 +541,9 @@ export async function loadEventPageSnapshot(input: {
   fetch: (window: NeededWindow) => Promise<EventSnapshotPage>;
 }): Promise<EventSnapshotPage> {
   const needed = { start: input.timeMin, end: input.timeMax };
-  // No store: hand the provider page through unchanged. Encoding it first
-  // would hide the missing-field branches the search already handles.
-  if (!input.deps?.store && !snapshotStoreConfigured()) return input.fetch(needed);
+  // Opt-in. Callers that omit useSnapshot, including the duplicate guard
+  // and the search tool, get the provider page with no cache.
+  if (input.deps?.useSnapshot !== true) return input.fetch(needed);
   const raw = await coordinate({
     businessId: input.businessId,
     calendarKey: eventKey(input.provider, input.connectionId, input.calendarId),
@@ -585,6 +604,7 @@ export async function loadListSnapshot(input: {
   deps?: CalendarReadDeps;
   fetch: () => Promise<AccountListSnapshot>;
 }): Promise<AccountListSnapshot> {
+  if (input.deps?.useSnapshot !== true) return input.fetch();
   const raw = await coordinate({
     businessId: input.businessId,
     calendarKey: listKey(input.provider, input.connectionId),
@@ -657,15 +677,21 @@ function hitFromStored(value: unknown): CachedCalendarHit | null {
   };
 }
 
-function hitsFromRaw(raw: RawSnapshot): { hits: CachedCalendarHit[]; failed: boolean } {
-  if (raw.failed || !hitsPayloadOk(raw.payload, false)) return { hits: [], failed: true };
-  const body = raw.payload as { hits: unknown[] };
+function hitsFromRaw(raw: RawSnapshot): { hits: CachedCalendarHit[]; failed: boolean; overflowed: boolean } {
+  if (raw.failed || !hitsPayloadOk(raw.payload, false)) {
+    return { hits: [], failed: true, overflowed: false };
+  }
+  const body = raw.payload as { hits: unknown[]; overflowed?: unknown };
   const hits: CachedCalendarHit[] = [];
   for (const item of body.hits) {
     const hit = hitFromStored(item);
     if (hit) hits.push(hit);
   }
-  return { hits, failed: false };
+  return {
+    hits: hits.slice(0, EVENT_CAP),
+    failed: false,
+    overflowed: body.overflowed === true || body.hits.length > EVENT_CAP
+  };
 }
 
 function storedHit(hit: CachedCalendarHit): Record<string, unknown> | null {
@@ -692,9 +718,13 @@ export async function loadCaldavSnapshot(input: {
   timeMin: string;
   timeMax: string;
   deps?: CalendarReadDeps;
-  fetch: (window: NeededWindow) => Promise<{ hits: CachedCalendarHit[]; failed: boolean }>;
-}): Promise<{ hits: CachedCalendarHit[]; failed: boolean }> {
+  fetch: (window: NeededWindow) => Promise<{ hits: CachedCalendarHit[]; failed: boolean; overflowed?: boolean }>;
+}): Promise<{ hits: CachedCalendarHit[]; failed: boolean; overflowed: boolean }> {
   const needed = { start: input.timeMin, end: input.timeMax };
+  if (input.deps?.useSnapshot !== true) {
+    const live = await input.fetch(needed);
+    return { hits: live.hits, failed: live.failed, overflowed: live.overflowed === true };
+  }
   const raw = await coordinate({
     businessId: input.businessId,
     calendarKey: caldavKey(input.connectionId),
@@ -703,10 +733,12 @@ export async function loadCaldavSnapshot(input: {
     payloadOk: hitsPayloadOk,
     fetch: async (window) => {
       const page = await input.fetch(window!);
+      const overflowed = page.overflowed === true || page.hits.length > EVENT_CAP;
       return {
         failed: page.failed,
         payload: {
-          hits: page.hits.map(storedHit).filter((hit) => hit !== null).slice(0, EVENT_CAP)
+          hits: page.hits.map(storedHit).filter((hit) => hit !== null).slice(0, EVENT_CAP),
+          overflowed
         }
       };
     }

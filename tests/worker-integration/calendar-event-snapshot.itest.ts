@@ -32,12 +32,30 @@ describe("calendar event snapshot claim", () => {
       p_ttl_seconds: 180,
       p_needed_start: start,
       p_needed_end: end,
-      p_check_window: true
+      p_check_window: true,
+      p_token: "itest-token"
     };
 
     const first = await db.rpc("claim_calendar_event_snapshot", args);
     expect(first.error).toBeNull();
     expect(first.data).toBe(true);
+    const owned = await db
+      .from("calendar_event_snapshots")
+      .select("refresh_token")
+      .eq("business_id", businessId)
+      .eq("calendar_key", key)
+      .single();
+    expect(owned.error).toBeNull();
+    expect(owned.data?.refresh_token).toBe("itest-token");
+    const staleWrite = await db
+      .from("calendar_event_snapshots")
+      .update({ failed: true })
+      .eq("business_id", businessId)
+      .eq("calendar_key", key)
+      .eq("refresh_token", "someone-else")
+      .select("calendar_key");
+    expect(staleWrite.error).toBeNull();
+    expect(staleWrite.data).toEqual([]);
 
     const second = await db.rpc("claim_calendar_event_snapshot", args);
     expect(second.error).toBeNull();

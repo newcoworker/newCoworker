@@ -77,7 +77,10 @@ export async function calendarCheckForLead(
   if (!email && !phone && !name) return { scheduled: false, reason: "no_identifiers" };
   const days = clampCalendarCheckDays(query.days);
   try {
-    const search = deps?.search ?? searchWorkspaceCalendars;
+    const search =
+      deps?.search ??
+      ((id: string, input: Parameters<typeof searchWorkspaceCalendars>[1]) =>
+        searchWorkspaceCalendars(id, input, { useSnapshot: true }));
     const found = await search(businessId, { email, phone, name, days });
     return found.events.length > 0
       ? { scheduled: true, reason: "scheduled" }

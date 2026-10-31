@@ -18,15 +18,18 @@ TTL is `CALENDAR_SNAPSHOT_TTL_MS`, clamped to 2 through 5 minutes, default
 3. A failed read is cached too, so the retry does not stampede. A success
 is stale when its window does not cover the request.
 
-The snapshot is that calendar only. A miss is not filled from another
-calendar. The pre-send search still reads every calendar the business
-already includes. It does not add a fallback account.
+The snapshot is opt-in (`useSnapshot: true`). Only the AiFlow pre-send
+check turns it on. The booking duplicate guard and `search_calendar_events`
+leave it off and read the provider live. The snapshot is that calendar
+only. A miss is not filled from another calendar. A save matches the
+refresh token from the claim, so an expired owner cannot overwrite a
+newer refresh.
 
 Find-slots and book do not read this table. They ask the provider live,
 on the booked person's calendar. A failed read there is
 `calendar_lookup_failed`, not another account's slots.
 
-The loader is `src/lib/calendar-tools/event-snapshot.ts`, called from
-`searchWorkspaceCalendars`. The worker still POSTs the Next precheck
+The loader is `src/lib/calendar-tools/event-snapshot.ts`. The pre-send
+callers pass `useSnapshot`. The worker still POSTs the Next precheck
 routes. Edge and Node share the table. Do not replace it with an
 in-process map.

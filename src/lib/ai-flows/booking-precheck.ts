@@ -296,7 +296,10 @@ export async function bookingPrecheckForRun(
   if (!booked && (email.includes("@") || phones.length > 0 || name)) {
     try {
       const horizon = await readBookingSearchHorizonDays(businessId, db);
-      const search = deps.searchReadCalendars ?? searchWorkspaceCalendars;
+      const search =
+        deps.searchReadCalendars ??
+        ((id: string, input: Parameters<typeof searchWorkspaceCalendars>[1]) =>
+          searchWorkspaceCalendars(id, input, { useSnapshot: true }));
       const found = await search(businessId, {
         email: email.includes("@") ? email : null,
         phone: phones,

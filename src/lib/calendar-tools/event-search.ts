@@ -496,7 +496,7 @@ async function fetchCaldavPage(
   windowStart: Date,
   windowEnd: Date,
   deps?: CalendarReadDeps
-): Promise<{ hits: CalendarEventHit[]; failed: boolean }> {
+): Promise<{ hits: CalendarEventHit[]; failed: boolean; overflowed: boolean }> {
   return loadCaldavSnapshot({
     businessId,
     connectionId: connection.connectionId,
@@ -537,7 +537,7 @@ export async function searchOneReadConnection(
   let hits: CalendarEventHit[] = [];
   if (connection.provider === "caldav") {
     const page = await fetchCaldavPage(businessId, connection, now, windowEnd, deps);
-    incomplete = page.failed;
+    incomplete = page.failed || page.overflowed;
     unreadable = page.failed;
     hits = page.hits;
   } else {

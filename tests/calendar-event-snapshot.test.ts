@@ -21,6 +21,7 @@ vi.mock("@/lib/caldav/client", () => ({ fetchCaldavEvents: vi.fn() }));
 import { logger } from "@/lib/logger";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { workspaceProxyForBusiness, workspaceProxyStatusForBusiness } from "@/lib/workspace/proxy";
+import { fetchCaldavEvents } from "@/lib/caldav/client";
 import { searchOneReadConnection } from "@/lib/calendar-tools/event-search";
 import {
   loadCaldavSnapshot,
@@ -100,6 +101,7 @@ function deps(store: Store, over: Partial<CalendarReadDeps> = {}): CalendarReadD
     waitMs: 0,
     pollMs: 100,
     leaseMs: 20_000,
+    useSnapshot: true,
     ...over
   };
 }
@@ -501,7 +503,7 @@ describe("loadEventPageSnapshot", () => {
       calendarId: "primary",
       timeMin: START,
       timeMax: END,
-      deps: { store, waitMs: 1, pollMs: 1, ttlMs: 180_000 },
+      deps: { useSnapshot: true, store, waitMs: 1, pollMs: 1, ttlMs: 180_000 },
       fetch: vi.fn()
     });
     expect(page.failed).toBe(false);
@@ -516,7 +518,7 @@ describe("loadEventPageSnapshot", () => {
       calendarId: "primary",
       timeMin: START,
       timeMax: END,
-      deps: { store: low.store, now: () => NOW, sleep: async () => undefined },
+      deps: { useSnapshot: true, store: low.store, now: () => NOW, sleep: async () => undefined },
       fetch: async () => ({ events: [], failed: false, overflowed: false })
     });
     expect(low.claims[0]?.ttlMs).toBe(120_000);
@@ -530,7 +532,7 @@ describe("loadEventPageSnapshot", () => {
       calendarId: "primary",
       timeMin: START,
       timeMax: END,
-      deps: { store: high.store, now: () => NOW, sleep: async () => undefined },
+      deps: { useSnapshot: true, store: high.store, now: () => NOW, sleep: async () => undefined },
       fetch: async () => ({ events: [], failed: false, overflowed: false })
     });
     expect(high.claims[0]?.ttlMs).toBe(300_000);
@@ -544,7 +546,7 @@ describe("loadEventPageSnapshot", () => {
       calendarId: "primary",
       timeMin: START,
       timeMax: END,
-      deps: { store: junk.store, now: () => NOW, sleep: async () => undefined },
+      deps: { useSnapshot: true, store: junk.store, now: () => NOW, sleep: async () => undefined },
       fetch: async () => ({ events: [], failed: false, overflowed: false })
     });
     expect(junk.claims[0]?.ttlMs).toBe(180_000);
@@ -558,7 +560,7 @@ describe("loadEventPageSnapshot", () => {
       calendarId: "primary",
       timeMin: START,
       timeMax: END,
-      deps: { store: blank.store, now: () => NOW, sleep: async () => undefined },
+      deps: { useSnapshot: true, store: blank.store, now: () => NOW, sleep: async () => undefined },
       fetch: async () => ({ events: [], failed: false, overflowed: false })
     });
     expect(blank.claims[0]?.ttlMs).toBe(180_000);
@@ -572,6 +574,7 @@ describe("loadEventPageSnapshot", () => {
       timeMin: START,
       timeMax: END,
       deps: {
+        useSnapshot: true,
         store: exploded.store,
         now: () => {
           throw new Error("clock down");
@@ -805,6 +808,23 @@ describe("loadEventPageSnapshot", () => {
       fetch
     });
     expect(page.events).toHaveLength(1);
+
+    delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+    delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    const optedInWithoutStore = await loadEventPageSnapshot({
+      businessId: BIZ,
+      provider: "google",
+      connectionId: "opt-in-no-store",
+      calendarId: "primary",
+      timeMin: START,
+      timeMax: END,
+      deps: { useSnapshot: true },
+      fetch: async (window) => {
+        expect(window.end).toBe(END);
+        return { events: [], failed: false, overflowed: false };
+      }
+    });
+    expect(optedInWithoutStore.failed).toBe(false);
 
     process.env.NEXT_PUBLIC_SUPABASE_URL = "http://127.0.0.1:54321";
     process.env.SUPABASE_SERVICE_ROLE_KEY = "   ";
@@ -1056,7 +1076,7 @@ describe("loadCaldavSnapshot", () => {
       deps: deps(failed.store),
       fetch: vi.fn()
     });
-    expect(unread).toEqual({ hits: [], failed: true });
+    expect(unread).toEqual({ hits: [], failed: true, overflowed: false });
 
     const gaps = scriptStore({
       reads: [
@@ -1132,7 +1152,38 @@ describe("loadCaldavSnapshot", () => {
         return { hits: [], failed: false };
       }
     });
-    expect(direct.failed).toBe(false);
+    expect(direct).toEqual({ hits: [], failed: false, overflowed: false });
+
+    const many = Array.from({ length: 101 }, (_, i) => ({
+      id: `h-${i}`,
+      title: "Busy",
+      start: START,
+      end: END,
+      allDay: false,
+      attendees: [] as { name: string | null; email: string | null }[],
+      calendar: { provider: "caldav" as const, label: "Home", ref: "ref" }
+    }));
+    const capped = scriptStore({ reads: [null], claims: [true] });
+    const truncated = await loadCaldavSnapshot({
+      businessId: BIZ,
+      connectionId: "overflow",
+      timeMin: START,
+      timeMax: END,
+      deps: deps(capped.store),
+      fetch: async () => ({ hits: many, failed: false })
+    });
+    expect(truncated.hits).toHaveLength(100);
+    expect(truncated.overflowed).toBe(true);
+    expect(truncated.failed).toBe(false);
+    const liveMany = await loadCaldavSnapshot({
+      businessId: BIZ,
+      connectionId: "live-overflow",
+      timeMin: START,
+      timeMax: END,
+      fetch: async () => ({ hits: many, failed: false })
+    });
+    expect(liveMany.hits).toHaveLength(101);
+    expect(liveMany.overflowed).toBe(false);
   });
 
   it("stores a thrown CalDAV read as a failure", async () => {
@@ -1166,10 +1217,11 @@ describe("supabase snapshot store", () => {
     const selectEq2 = vi.fn(() => ({ maybeSingle }));
     const selectEq1 = vi.fn(() => ({ eq: selectEq2 }));
     const select = vi.fn(() => ({ eq: selectEq1 }));
-    const updateEq2 = vi
+    const updateEq3 = vi
       .fn()
       .mockResolvedValueOnce({ error: opts.updateError ?? null })
       .mockResolvedValueOnce({ error: opts.updateErrorSecond ?? null });
+    const updateEq2 = vi.fn(() => ({ eq: updateEq3 }));
     const updateEq1 = vi.fn(() => ({ eq: updateEq2 }));
     const update = vi.fn(() => ({ eq: updateEq1 }));
     const rpc = vi.fn().mockResolvedValue(opts.claim);
@@ -1192,7 +1244,7 @@ describe("supabase snapshot store", () => {
       calendarId: "primary",
       timeMin: START,
       timeMax: END,
-      deps: { now: () => NOW, sleep: async () => undefined, ttlMs: 180_000 },
+      deps: { useSnapshot: true, now: () => NOW, sleep: async () => undefined, ttlMs: 180_000 },
       fetch: async () => ({ events: [event()], failed: false, overflowed: false })
     });
     expect(page.events).toHaveLength(1);
@@ -1233,7 +1285,7 @@ describe("supabase snapshot store", () => {
       calendarId: "primary",
       timeMin: START,
       timeMax: END,
-      deps: { now: () => NOW, ttlMs: 180_000 },
+      deps: { useSnapshot: true, now: () => NOW, ttlMs: 180_000 },
       fetch: vi.fn()
     });
     expect(page.events[0]?.id).toBe("stored");
@@ -1251,7 +1303,7 @@ describe("supabase snapshot store", () => {
       calendarId: "primary",
       timeMin: START,
       timeMax: END,
-      deps: { now: () => NOW, sleep: async () => undefined, ttlMs: 180_000, waitMs: 0, pollMs: 100 },
+      deps: { useSnapshot: true, now: () => NOW, sleep: async () => undefined, ttlMs: 180_000, waitMs: 0, pollMs: 100 },
       fetch: async () => ({ events: [event({ id: "live" })], failed: false, overflowed: false })
     });
     expect(live.events[0]?.id).toBe("live");
@@ -1268,7 +1320,7 @@ describe("supabase snapshot store", () => {
       calendarId: "primary",
       timeMin: START,
       timeMax: END,
-      deps: { now: () => NOW, sleep: async () => undefined, ttlMs: 180_000, waitMs: 0, pollMs: 100 },
+      deps: { useSnapshot: true, now: () => NOW, sleep: async () => undefined, ttlMs: 180_000, waitMs: 0, pollMs: 100 },
       fetch: async () => ({ events: [], failed: false, overflowed: false })
     });
 
@@ -1286,7 +1338,7 @@ describe("supabase snapshot store", () => {
       calendarId: null,
       timeMin: START,
       timeMax: END,
-      deps: { now: () => NOW, ttlMs: 180_000 },
+      deps: { useSnapshot: true, now: () => NOW, ttlMs: 180_000 },
       fetch: async () => ({ events: [event({ id: "kept" })], failed: false, overflowed: false })
     });
     expect(kept.events[0]?.id).toBe("kept");
@@ -1307,7 +1359,7 @@ describe("supabase snapshot store", () => {
       calendarId: "primary",
       timeMin: START,
       timeMax: END,
-      deps: { now: () => NOW, ttlMs: 180_000 },
+      deps: { useSnapshot: true, now: () => NOW, ttlMs: 180_000 },
       fetch: async () => ({ events: [event({ id: "fallback" })], failed: false, overflowed: false })
     });
     expect(fallback.events[0]?.id).toBe("fallback");
@@ -1328,7 +1380,7 @@ describe("supabase snapshot store", () => {
       calendarId: "primary",
       timeMin: START,
       timeMax: END,
-      deps: { now: () => NOW, ttlMs: 180_000 },
+      deps: { useSnapshot: true, now: () => NOW, ttlMs: 180_000 },
       fetch: async () => {
         throw new Error("empty");
       }
@@ -1356,7 +1408,7 @@ describe("supabase snapshot store", () => {
       calendarId: "primary",
       timeMin: START,
       timeMax: END,
-      deps: { now: () => NOW, ttlMs: 180_000 },
+      deps: { useSnapshot: true, now: () => NOW, ttlMs: 180_000 },
       fetch: async () => ({ events: [], failed: false, overflowed: false })
     });
 
@@ -1373,7 +1425,7 @@ describe("supabase snapshot store", () => {
       calendarId: "primary",
       timeMin: START,
       timeMax: END,
-      deps: { now: () => NOW, ttlMs: 180_000 },
+      deps: { useSnapshot: true, now: () => NOW, ttlMs: 180_000 },
       fetch: async () => ({ events: [event()], failed: false, overflowed: false })
     });
 
@@ -1385,7 +1437,7 @@ describe("supabase snapshot store", () => {
       calendarId: "primary",
       timeMin: START,
       timeMax: END,
-      deps: { now: () => NOW, ttlMs: 180_000 },
+      deps: { useSnapshot: true, now: () => NOW, ttlMs: 180_000 },
       fetch: async () => ({ events: [], failed: false, overflowed: false })
     });
     expect(logger.warn).toHaveBeenCalledWith(
@@ -1406,7 +1458,7 @@ describe("supabase snapshot store", () => {
       businessId: BIZ,
       provider: "google",
       connectionId: "list-db",
-      deps: { now: () => NOW, ttlMs: 180_000 },
+      deps: { useSnapshot: true, now: () => NOW, ttlMs: 180_000 },
       fetch: async () => ({ kind: "primary", incomplete: false })
     });
     expect(db.rpc).toHaveBeenCalledWith(
@@ -1495,6 +1547,64 @@ describe("search uses the snapshot and booking does not", () => {
     expect(stored.get("events:google:conn:cal-a")?.payload).not.toEqual(
       stored.get("events:google:conn:cal-b")?.payload
     );
+  });
+
+  it("does not cache a search that did not opt in, even when the service role is configured", async () => {
+    process.env.NEXT_PUBLIC_SUPABASE_URL = "http://127.0.0.1:54321";
+    process.env.SUPABASE_SERVICE_ROLE_KEY = "service-role-test";
+    vi.mocked(createSupabaseServiceClient).mockRejectedValue(new Error("snapshot store must not be built"));
+    vi.mocked(workspaceProxyStatusForBusiness).mockResolvedValue({
+      status: 200,
+      data: { items: [{ id: "cal-a", summary: "A", accessRole: "owner" }] }
+    });
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: { items: [] } } as never);
+    await searchOneReadConnection(
+      BIZ,
+      {
+        ref: "workspace:conn",
+        provider: "google",
+        connectionId: "conn",
+        providerConfigKey: "google",
+        label: "Google: owner@example.com",
+        needsReauth: false
+      },
+      { email: "lead@example.com", now: NOW, days: 14 }
+    );
+    expect(createSupabaseServiceClient).not.toHaveBeenCalled();
+    expect(workspaceProxyForBusiness).toHaveBeenCalled();
+  });
+
+  it("marks a truncated CalDAV snapshot incomplete and still readable", async () => {
+    const hits = Array.from({ length: 100 }, (_, i) => ({
+      id: `h-${i}`,
+      title: "Busy",
+      start: "2026-11-02T17:00:00.000Z",
+      end: "2026-11-02T18:00:00.000Z",
+      allDay: false,
+      description: "",
+      location: "",
+      attendees: [] as { name: string | null; email: string | null }[],
+      calendar: { provider: "caldav" as const, label: "Home", ref: "caldav:c" }
+    }));
+    const { store } = scriptStore({
+      reads: [row({ payload: { hits, overflowed: true } })]
+    });
+    const found = await searchOneReadConnection(
+      BIZ,
+      {
+        ref: "caldav:c",
+        provider: "caldav",
+        connectionId: "c",
+        providerConfigKey: "caldav",
+        label: "Home",
+        needsReauth: false
+      },
+      { email: "nobody@example.com", now: NOW, days: 14 },
+      deps(store)
+    );
+    expect(found.incomplete).toBe(true);
+    expect(found.unreadable).toBe(false);
+    expect(fetchCaldavEvents).not.toHaveBeenCalled();
   });
 
   it("keeps slot confirmation on the live provider", () => {
