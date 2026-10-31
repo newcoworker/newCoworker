@@ -801,6 +801,7 @@ const LEAD_NAME_KEYS = [
   // Prod runs that never set lead_name (Oct 31 2026 audit): outreach,
   // calendar guests, clinic clients, a captured call, and a promo subscriber.
   "client_first_name",
+  "feedback_client_name",
   "guest_name",
   "prospect_name",
   "call_name",

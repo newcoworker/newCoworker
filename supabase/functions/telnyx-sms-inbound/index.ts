@@ -115,6 +115,7 @@ import {
   applyPastedContactIdentity,
   saveLeadOnFirstSight
 } from "../_shared/ai_flows/lead_contact_sight.ts";
+import { followUpStampThenTag } from "../_shared/ai_flows/follow_up_contact_stamp.ts";
 import {
   enqueueContactEventRuns,
   holdQueuedContactRunsUntil
@@ -2823,80 +2824,6 @@ type FollowUpRunQueryRow = FollowUpRunRow & { updated_at?: string };
  * a phone or email and no contact, file the contact and apply the tag.
  * A live run that still has neither is parked for the worker's upsert step.
  */
-const LEAD_CONTACT_ID_VAR = "__lead_contact_id";
-
-/**
- * Record the filed contact on the run. A lost revision race re-reads the
- * row and retries once with that revision. A second miss is a structured
- * error: the contact row still exists, and the tag write continues.
- */
-async function stampFollowUpContactId(
-  // deno-lint-ignore no-explicit-any
-  supabase: any,
-  args: {
-    businessId: string;
-    runId: string;
-    revision: number;
-    context: Record<string, unknown>;
-    contactId: string;
-  }
-): Promise<void> {
-  let revision = args.revision;
-  let context = args.context;
-  for (let attempt = 1; attempt <= 2; attempt++) {
-    const { data, error } = await supabase
-      .from("ai_flow_runs")
-      .update({ context, updated_at: new Date().toISOString() })
-      .eq("id", args.runId)
-      .eq("business_id", args.businessId)
-      .eq("revision", revision)
-      .select("id");
-    if (!error && Array.isArray(data) && data.length > 0) return;
-    console.error(
-      JSON.stringify({
-        event: "follow_up_contact_id_stamp_failed",
-        business_id: args.businessId,
-        run_id: args.runId,
-        contact_id: args.contactId,
-        revision,
-        attempt,
-        message: error ? String((error as { message?: string }).message ?? error) : "revision moved"
-      })
-    );
-    if (attempt === 2) return;
-    const { data: fresh, error: readErr } = await supabase
-      .from("ai_flow_runs")
-      .select("revision, context")
-      .eq("id", args.runId)
-      .eq("business_id", args.businessId)
-      .maybeSingle();
-    if (readErr || !fresh || typeof fresh.revision !== "number") {
-      console.error(
-        JSON.stringify({
-          event: "follow_up_contact_id_stamp_reread_failed",
-          business_id: args.businessId,
-          run_id: args.runId,
-          contact_id: args.contactId,
-          message: readErr ? String((readErr as { message?: string }).message ?? readErr) : "run missing"
-        })
-      );
-      return;
-    }
-    revision = fresh.revision;
-    const freshContext =
-      fresh.context && typeof fresh.context === "object"
-        ? { ...(fresh.context as Record<string, unknown>) }
-        : {};
-    const vars =
-      freshContext.vars && typeof freshContext.vars === "object"
-        ? { ...(freshContext.vars as Record<string, unknown>) }
-        : {};
-    vars[LEAD_CONTACT_ID_VAR] = args.contactId;
-    freshContext.vars = vars;
-    context = freshContext;
-  }
-}
-
 async function tryPendingFollowUp(args: {
   // deno-lint-ignore no-explicit-any
   supabase: any;
@@ -3028,47 +2955,52 @@ async function tryPendingFollowUp(args: {
       );
     }
     const contactId = sight.contactId;
-    await stampFollowUpContactId(supabase, {
-      businessId,
-      runId: target.runId,
-      revision: target.revision,
-      context,
-      contactId
-    });
-    let name = sight.kind === "saved" ? sight.name : target.leadName;
-    let phone = sight.kind === "saved" ? sight.phone : target.phone;
-    let tags = sight.kind === "saved" ? sight.tags : [];
-    if (sight.kind === "already") {
-      const { data: held, error: heldErr } = await supabase
-        .from("contacts")
-        .select("id, display_name, customer_e164, email, tags, type")
-        .eq("id", contactId)
-        .eq("business_id", businessId)
-        .maybeSingle();
-      if (heldErr || !held) {
-        console.error("follow-up filed contact reread", heldErr);
-        return await ack(
-          "Could not file that contact just now, so nothing was marked for follow-up. Please try again.",
-          "fu-error"
-        );
-      }
-      const row = held as ContactIdentityRow;
-      if (isStaffContact(staff, row)) {
-        return await ack(followUpStaffBlockedText(target.leadName || "that contact"), "fu-staff");
-      }
-      name = (row.display_name ?? "").trim() || target.leadName;
-      phone = (row.customer_e164 ?? "").trim() || target.phone;
-      tags = Array.isArray(row.tags) ? row.tags : [];
-    }
-    return await applyFollowUpTag({
+    return await followUpStampThenTag(
       supabase,
-      businessId,
-      eventId,
-      target: { contactId, name: name || target.leadName, phone, tags },
-      startOn: parsed.startOn ?? "",
-      startAt,
-      ack
-    });
+      {
+        businessId,
+        runId: target.runId,
+        revision: target.revision,
+        context,
+        contactId
+      },
+      async () => {
+        let name = sight.kind === "saved" ? sight.name : target.leadName;
+        let phone = sight.kind === "saved" ? sight.phone : target.phone;
+        let tags = sight.kind === "saved" ? sight.tags : [];
+        if (sight.kind === "already") {
+          const { data: held, error: heldErr } = await supabase
+            .from("contacts")
+            .select("id, display_name, customer_e164, email, tags, type")
+            .eq("id", contactId)
+            .eq("business_id", businessId)
+            .maybeSingle();
+          if (heldErr || !held) {
+            console.error("follow-up filed contact reread", heldErr);
+            return await ack(
+              "Could not file that contact just now, so nothing was marked for follow-up. Please try again.",
+              "fu-error"
+            );
+          }
+          const row = held as ContactIdentityRow;
+          if (isStaffContact(staff, row)) {
+            return await ack(followUpStaffBlockedText(target.leadName || "that contact"), "fu-staff");
+          }
+          name = (row.display_name ?? "").trim() || target.leadName;
+          phone = (row.customer_e164 ?? "").trim() || target.phone;
+          tags = Array.isArray(row.tags) ? row.tags : [];
+        }
+        return await applyFollowUpTag({
+          supabase,
+          businessId,
+          eventId,
+          target: { contactId, name: name || target.leadName, phone, tags },
+          startOn: parsed.startOn ?? "",
+          startAt,
+          ack
+        });
+      }
+    );
   }
   if (plan !== "park") {
     return await ack(followUpNoLeadText(parsed.name), "fu-none");
