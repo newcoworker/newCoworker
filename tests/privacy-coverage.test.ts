@@ -199,6 +199,8 @@ const EXEMPT: Record<string, string> = {
   api_keys: "tenant API credentials",
   acuity_appointment_state: "provider appointment ids + timestamps only",
   booking_busy_cache: "provider free/busy block cache, no identifiers",
+  calendar_event_snapshots:
+    "short-lived derived copy of calendar events the pre-send check already reads (titles and attendee names), one row per business and calendar, overwritten in place, TTL about 3 minutes. Not a system of record: the provider calendar is. Rows cascade with the business. Contact erasure does not scrub the row because the next refresh would copy the same event back from the calendar the business still owns",
   booking_meeting_types: "owner scheduling configuration",
   booking_pages: "owner booking-page configuration (questions, not answers)",
   booking_resource_holds:
