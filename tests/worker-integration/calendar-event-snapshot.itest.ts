@@ -133,7 +133,7 @@ describe("calendar event snapshot claim", () => {
       calendarId: "primary",
       timeMin: start,
       timeMax: end,
-      deps: { now: () => now, ttlMs: 180_000 },
+      deps: { useSnapshot: true, now: () => now, ttlMs: 180_000 },
       fetch: async () => {
         fetches += 1;
         return { events: [], failed: false, overflowed: false };
