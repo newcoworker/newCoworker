@@ -167,8 +167,15 @@ describe("noteCircuitSuccess and bulk decisions", () => {
       { ...emptyCircuit(), state: "open", failureCount: 3, failingKey: "events:primary", openUntilMs: NOW + 1000 },
       "events:other"
     );
-    expect(openOther.closed).toBe(true);
-    expect(openOther.row.state).toBe("closed");
+    expect(openOther.closed).toBe(false);
+    expect(openOther.changed).toBe(false);
+    expect(openOther.row.failingKey).toBe("events:primary");
+    const expiredOpen = noteCircuitSuccess(
+      { ...emptyCircuit(), state: "open", failureCount: 3, failingKey: "events:primary", openUntilMs: NOW - 1000 },
+      "events:other"
+    );
+    expect(expiredOpen.closed).toBe(false);
+    expect(expiredOpen.changed).toBe(false);
     const halfOther = noteCircuitSuccess(
       { ...emptyCircuit(), state: "half_open", failingKey: "events:primary" },
       "events:other"
