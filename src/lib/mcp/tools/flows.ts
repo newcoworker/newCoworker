@@ -621,7 +621,8 @@ const getFlowRunCapturesTool = defineMcpTool({
     image_note: z.string().nullable(),
     html_note: z.string().nullable(),
     skipped_unrecognized: z.number(),
-    skipped_note: z.string().nullable()
+    skipped_note: z.string().nullable(),
+    truncated_note: z.string().nullable()
   }),
   description:
     `Read the screenshots and page source an AiFlow run saved. Legacy files are step-N.jpg and step-N.html at the run root (step-N-before is the page from before the actions). Debug-max files, step-N/attempt-K/action-M-before or after plus manifest.json, are returned only to the platform admin. Each capture includes the step, attempt, action, phase, storage path, size, updated time, and a signed URL that lasts ${urlMinutes} minutes. Signing happens on the server. Pass include_html to inline page source (truncated to ${htmlKb} KB per file, at most ${AIFLOW_CAPTURE_HTML_MAX_FILES} files and objects over ${htmlTotalMb} MB stay URLs). Inlined page source is labeled "${AIFLOW_CAPTURE_HTML_LABEL}" Pass step plus include_image to attach that step's jpg (at most ${AIFLOW_CAPTURE_IMAGE_MAX_COUNT}, and a file over ${imageMb} MB or with no size stays a URL). A run with nothing saved returns an empty list.`,

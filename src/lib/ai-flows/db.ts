@@ -149,6 +149,13 @@ const CAPTURE_LIST_MAX = 500;
 const CAPTURE_SIGN_BATCH = 100;
 /** step-N/ then attempt-K/. Files live in the attempt folder. Do not go deeper. */
 const CAPTURE_LIST_MAX_DEPTH = 2;
+/**
+ * Stop the folder walk after this many storage list calls. The cap is
+ * checked before the next call, so a huge tree is not read in full.
+ */
+const CAPTURE_LIST_MAX_CALLS = 8;
+/** Debug-max directories. Tenants do not open these. */
+const CAPTURE_DEBUG_DIR = /^(?:step|attempt)-\d+$/;
 const CAPTURE_LEGACY_NAME = /^step-(\d+)(?:-([A-Za-z0-9]+))?\.(jpg|html)$/;
 const CAPTURE_NESTED_NAME =
   /^step-(\d+)\/attempt-(\d+)\/action-(\d+)-(before|after)\.(jpg|html)$/;
@@ -985,6 +992,7 @@ export async function listAiFlowRunCaptures(
   html_note: string | null;
   skipped_unrecognized: number;
   skipped_note: string | null;
+  truncated_note: string | null;
   images: Array<{ data: string; mimeType: "image/jpeg" }>;
 }> {
   if (!CAPTURE_ID.test(businessId) || !CAPTURE_ID.test(runId)) {
@@ -1001,9 +1009,18 @@ export async function listAiFlowRunCaptures(
   type ListedRow = { name?: unknown; id?: unknown; updated_at?: unknown; metadata?: unknown };
   type Collected = { relative: string; row: ListedRow };
 
+  let skipped = 0;
+  let listCalls = 0;
+  let truncated = false;
+  const files: Collected[] = [];
   const listPages = async (folder: string): Promise<ListedRow[]> => {
     const out: ListedRow[] = [];
     for (let offset = 0; ; offset += CAPTURE_LIST_PAGE) {
+      if (listCalls >= CAPTURE_LIST_MAX_CALLS) {
+        truncated = true;
+        break;
+      }
+      listCalls += 1;
       const { data, error } = await storage.list(folder, {
         limit: CAPTURE_LIST_PAGE,
         offset,
@@ -1020,15 +1037,16 @@ export async function listAiFlowRunCaptures(
     return out;
   };
 
-  let skipped = 0;
-  const files: Collected[] = [];
   const walk = async (folder: string, relativeDir: string, depth: number): Promise<void> => {
+    if (truncated) return;
     const rows = await listPages(folder);
     for (const row of rows) {
       const name = safeStorageName(row.name);
-      // Folders have a null id. They are how step-N/attempt-K is reached,
-      // and they do not consume the object cap.
+      // Folders have a null id. They do not consume the object cap.
       if (row.id === null) {
+        // step-N/ and attempt-K/ are debug max. Leaving them unopened means
+        // a tenant's skipped count cannot reveal that those folders exist.
+        if (!includeDebugMax && name !== null && CAPTURE_DEBUG_DIR.test(name)) continue;
         if (name && depth < CAPTURE_LIST_MAX_DEPTH) {
           const nextDir = relativeDir ? `${relativeDir}/${name}` : name;
           await walk(`${folder}/${name}`, nextDir, depth + 1);
@@ -1051,7 +1069,6 @@ export async function listAiFlowRunCaptures(
       skipped += 1;
       continue;
     }
-    if (parsed.debugMax && !includeDebugMax) continue;
     if (stepFilter !== undefined && parsed.step !== stepFilter) continue;
     recognized.push({ parsed, relative: file.relative, row: file.row });
   }
@@ -1245,6 +1262,9 @@ export async function listAiFlowRunCaptures(
       skipped > 0
         ? `${skipped} stored objects did not match a capture name and were left out.`
         : null,
+    truncated_note: truncated
+      ? "The capture list was cut short before every folder was read."
+      : null,
     images
   };
 }

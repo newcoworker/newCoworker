@@ -42,6 +42,7 @@ function listing(extra: Record<string, unknown> = {}) {
     html_note: null,
     skipped_unrecognized: 0,
     skipped_note: null,
+    truncated_note: null,
     images: [] as Array<{ data: string; mimeType: "image/jpeg" }>,
     ...extra
   };
@@ -72,7 +73,8 @@ describe("get_flow_run_captures", () => {
       image_note: null,
       html_note: null,
       skipped_unrecognized: 0,
-      skipped_note: null
+      skipped_note: null,
+      truncated_note: null
     });
   });
 

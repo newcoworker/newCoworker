@@ -110,6 +110,7 @@ describe("listAiFlowRunCaptures", () => {
         html_note: null,
         skipped_unrecognized: 0,
         skipped_note: null,
+        truncated_note: null,
         images: []
       });
       expect(storage.createSignedUrls).not.toHaveBeenCalled();
@@ -412,6 +413,7 @@ describe("listAiFlowRunCaptures", () => {
     expect(second.captures).toHaveLength(500);
     expect(second.captures[0].step).toBe(0);
     expect(second.captures[499].step).toBe(499);
+    expect(second.truncated_note).toBeNull();
     expect(capped.createSignedUrls).toHaveBeenCalledTimes(5);
 
     const reversed = Array.from({ length: 501 }, (_, i) => ({
@@ -433,15 +435,18 @@ describe("listAiFlowRunCaptures", () => {
       [ROOT]: [
         { name: "step-1.jpg", id: "legacy", metadata: { size: 4 }, updated_at: "2026-10-01T00:00:00.000Z" },
         { name: "step-2", id: null },
+        { name: "other", id: null },
         { name: "..", id: null },
         { name: "../nope.jpg", id: "bad", metadata: { size: 1 } }
       ],
+      [`${ROOT}/other`]: [{ name: "readme.txt", id: "r", metadata: { size: 1 } }],
       [`${ROOT}/step-2`]: [{ name: "attempt-1", id: null }],
       [`${ROOT}/step-2/attempt-1`]: [
         { name: "action-0-before.jpg", id: "b", metadata: { size: 8 } },
         { name: "action-0-before.html", id: "h", metadata: { size: 9 } },
         { name: "action-0-after.jpg", id: "a", metadata: { size: 7 } },
         { name: "manifest.json", id: "m", metadata: { size: 3 } },
+        { name: "notes.txt", id: "junk", metadata: { size: 2 } },
         { name: "extra", id: null }
       ],
       [`${ROOT}/step-2/attempt-1/extra`]: [
@@ -453,9 +458,12 @@ describe("listAiFlowRunCaptures", () => {
     expect(tenant.captures.map((c) => c.screenshot_path)).toEqual([`${ROOT}/step-1.jpg`]);
     expect(tenant.captures.some((c) => c.attempt != null)).toBe(false);
     expect(hidden.createSignedUrls).toHaveBeenCalledWith([`${ROOT}/step-1.jpg`], AIFLOW_CAPTURE_SIGNED_URL_TTL_S);
+    expect(hidden.list).toHaveBeenCalledWith(`${ROOT}/other`, expect.anything());
+    expect(hidden.list).not.toHaveBeenCalledWith(`${ROOT}/step-2`, expect.anything());
+    expect(hidden.list).not.toHaveBeenCalledWith(`${ROOT}/step-2/attempt-1`, expect.anything());
     expect(hidden.list).not.toHaveBeenCalledWith(`${ROOT}/..`, expect.anything());
-    expect(hidden.list).not.toHaveBeenCalledWith(`${ROOT}/step-2/attempt-1/extra`, expect.anything());
-    expect(tenant.skipped_unrecognized).toBe(1);
+    expect(tenant.skipped_unrecognized).toBe(2);
+    expect(tenant.skipped_note).not.toMatch(/attempt|debug/i);
 
     const shown = makeStorage({ tree });
     const admin = await listAiFlowRunCaptures(
@@ -493,6 +501,32 @@ describe("listAiFlowRunCaptures", () => {
     );
     const manifest = missingUrl.captures.find((c) => c.manifest_path);
     expect(manifest?.manifest_url).toBeNull();
+    expect(admin.skipped_unrecognized).toBe(3);
+  });
+
+  it("stops the folder walk at the list-call cap and says the list was cut short", async () => {
+    const folders = Array.from({ length: 12 }, (_, i) => ({
+      name: `step-${i}`,
+      id: null as null
+    }));
+    const tree: Record<string, Listed[]> = {
+      [ROOT]: [{ name: "step-99.jpg", id: "root-file", metadata: { size: 1 } }, ...folders]
+    };
+    for (let i = 0; i < folders.length; i++) {
+      tree[`${ROOT}/step-${i}`] = [{ name: "shot.jpg", id: `s${i}`, metadata: { size: 1 } }];
+    }
+    const storage = makeStorage({ tree });
+    const out = await listAiFlowRunCaptures(
+      BIZ,
+      RUN,
+      { includeDebugMax: true },
+      storage.db as never
+    );
+    expect(storage.list).toHaveBeenCalledTimes(8);
+    expect(storage.list).not.toHaveBeenCalledWith(`${ROOT}/step-7`, expect.anything());
+    expect(out.truncated_note).toBe("The capture list was cut short before every folder was read.");
+    expect(out.captures.some((c) => c.screenshot_path === `${ROOT}/step-99.jpg`)).toBe(true);
+    expect(out.skipped_unrecognized).toBe(7);
   });
 
   it("does not download page source that is missing a size or over 1 MB, and still caps a single step at 4 files", async () => {

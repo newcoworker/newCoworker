@@ -584,6 +584,7 @@ beforeEach(() => {
       html_note: null,
       skipped_unrecognized: 0,
       skipped_note: null,
+      truncated_note: null,
       images: []
     });
   vi.mocked(listCustomerMemories).mockResolvedValue([]);
@@ -1113,6 +1114,7 @@ describe("get_flow_run_captures", () => {
       html_note: null,
       skipped_unrecognized: 0,
       skipped_note: null,
+      truncated_note: null,
       images: []
     });
   }
@@ -1206,6 +1208,7 @@ describe("get_flow_run_captures", () => {
       html_note: null,
       skipped_unrecognized: 0,
       skipped_note: null,
+      truncated_note: null,
       images: []
     });
     const result = await runMcpTool(captures, { business_id: OTHER, run_id: RUN }, admin);
@@ -1234,5 +1237,53 @@ describe("get_flow_run_captures", () => {
     );
     expect(getAiFlowRun).toHaveBeenCalledWith(OTHER, RUN);
     expect(listAiFlowRunCaptures).not.toHaveBeenCalled();
+  });
+
+  it("an admin email without mfa reads its own run and does not ask for debug max", async () => {
+    ids.role = "owner";
+    signIn({
+      tier: "enterprise",
+      role: "owner",
+      subscriptionStatus: "active",
+      isPaused: false,
+      businessStatus: "online"
+    });
+    ownRun();
+    for (const aal of ["aal1", undefined] as const) {
+      const weak = {
+        userId: "admin-1",
+        email: "Platform-Admin@example.com",
+        client: "claude" as const,
+        ...(aal ? { aal } : {})
+      };
+      vi.mocked(getAiFlowRun).mockClear();
+      vi.mocked(listAiFlowRunCaptures).mockClear();
+      vi.mocked(logAdminAction).mockClear();
+      await expect(
+        runTool(captures, { business_id: OWN, run_id: RUN }, weak)
+      ).resolves.toMatchObject({ captures: [] });
+      expect(getAiFlowRun).toHaveBeenCalledWith(OWN, RUN);
+      expect(listAiFlowRunCaptures).toHaveBeenCalledWith(OWN, RUN, {
+        includeHtml: false,
+        includeImage: false,
+        includeDebugMax: false
+      });
+      expect(logAdminAction).not.toHaveBeenCalled();
+    }
+
+    vi.mocked(getAiFlowRun).mockClear();
+    vi.mocked(listAiFlowRunCaptures).mockClear();
+    await expect(
+      runTool(captures, { business_id: OWN, run_id: RUN }, {
+        userId: "admin-1",
+        email: "Platform-Admin@example.com",
+        aal: "aal2"
+      })
+    ).resolves.toMatchObject({ captures: [] });
+    expect(listAiFlowRunCaptures).toHaveBeenCalledWith(
+      OWN,
+      RUN,
+      expect.objectContaining({ includeDebugMax: false })
+    );
   });
 });
