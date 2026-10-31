@@ -18,7 +18,13 @@
  */
 
 import type { AuthUser } from "@/lib/auth";
+import { parseSessionAal } from "@/lib/auth/admin-aal";
 import type { BusinessAction, BusinessRole } from "@/lib/authz/policy";
+import {
+  auditMcpAdminCrossBusiness,
+  isMcpConnectorPlatformAdmin,
+  loadBusinessIdentity
+} from "@/lib/mcp/admin-scope";
 
 /** The identity behind a verified MCP bearer token. */
 export type McpAuthUser = {
@@ -45,6 +51,14 @@ export type McpAuthUser = {
    * Never used for authorization.
    */
   oauthClientId?: string;
+  /**
+   * Authenticator assurance of this connector token. `aal2` is the MFA
+   * step the admin UI requires. Set only from a verified access token
+   * (our `aal` claim, or a Supabase JWT's `aal`). Absent means the token
+   * was issued before the claim existed, or the session had no level.
+   * A client-supplied flag is not copied here.
+   */
+  aal?: "aal1" | "aal2";
   /**
    * Set ONLY by the dashboard-chat bridge, and only when the platform admin
    * is running a turn under view-as: the business id their view-as cookie
@@ -99,22 +113,35 @@ export async function verifySupabaseAccessToken(
     const role = typeof claims.role === "string" ? claims.role : "";
     const email = typeof claims.email === "string" ? claims.email.trim() : "";
     if (!sub || role !== "authenticated" || !email) return null;
-    return { userId: sub, email };
+    const aal = parseSessionAal(claims.aal);
+    return aal ? { userId: sub, email, aal } : { userId: sub, email };
   } catch {
     return null;
   }
 }
 
-/** The `AuthUser` shape existing helpers expect. MCP callers are never admin. */
+/**
+ * The `AuthUser` shape membership listing expects.
+ *
+ * `isAdmin` stays false on purpose. `listAccessibleBusinesses` is membership
+ * only, and omitting `business_id` must keep resolving to a business this
+ * login belongs to. Cross-business access is not this flag. It is
+ * `isMcpConnectorPlatformAdmin` inside `mcpBusinessRoleOutcome`, and only
+ * when the tool was given an explicit business.
+ */
 export function toAuthUser(auth: McpAuthUser): AuthUser {
   return { userId: auth.userId, email: auth.email, isAdmin: false };
 }
 
 /**
  * Role-gate one tool call on one business through the central permission
- * matrix, the MCP twin of `requireBusinessRole` (src/lib/auth.ts), minus
- * the admin bypass (connector callers are always role-checked). Refusals
- * are security-logged like every other authorization surface.
+ * matrix, the MCP twin of `requireBusinessRole` (src/lib/auth.ts).
+ *
+ * A connector platform admin (ADMIN_EMAIL on a verified bearer that came
+ * from an aal2 session, never a client flag) is granted owner when their
+ * membership does not already allow the action, after the business row is
+ * confirmed to exist. Email without MFA stays on membership. Everyone else
+ * is role-checked exactly as before. Refusals are security-logged.
  */
 export async function requireMcpBusinessRole(
   auth: McpAuthUser,
@@ -157,15 +184,43 @@ async function mcpBusinessRoleOutcome(
 ): Promise<{ allowed: true; role: BusinessRole } | { allowed: false; reason: string }> {
   const { getBusinessRoleForEmail } = await import("@/lib/db/business-members");
   const emailRole = await getBusinessRoleForEmail(businessId, auth.email);
+  const { can } = await import("@/lib/authz/policy");
+  const membershipAllows = emailRole != null && can(emailRole, action);
   // Admin view-as (dashboard bridge only, see `adminViewAsBusinessId`): the
   // operator's own email holds no role on a customer's business, and refusing
-  // here would leave every bridged tool declared-but-dead for them.
-  const role =
+  // here would leave every bridged tool declared-but-dead for them. A real
+  // membership still wins, so the pin cannot upgrade a staff seat.
+  let role: BusinessRole | null =
     emailRole ??
     (auth.adminViewAsBusinessId === businessId ? ("owner" as BusinessRole) : null);
-  if (!role) return { allowed: false, reason: "no_role" };
 
-  const { can } = await import("@/lib/authz/policy");
+  // Connector platform admin, and only when membership does not already
+  // allow this action. An explicit business id is what got us here
+  // (`resolveMcpBusinessId` returns an explicit id untouched, and omits
+  // still resolve through membership). No client-supplied flag is read.
+  let viaAdminBypass = false;
+  if (!membershipAllows && isMcpConnectorPlatformAdmin(auth)) {
+    const business = await loadBusinessIdentity(businessId);
+    if (!business) {
+      const { logger } = await import("@/lib/logger");
+      logger.warn("mcp authorization refused", {
+        businessId,
+        action,
+        userId: auth.userId,
+        reason: "business_not_found"
+      });
+      throw new McpToolError("Business not found.");
+    }
+    await auditMcpAdminCrossBusiness(auth, {
+      businessId: business.id,
+      businessName: business.name,
+      fleet: false
+    });
+    role = "owner";
+    viaAdminBypass = true;
+  }
+
+  if (!role) return { allowed: false, reason: "no_role" };
   if (!can(role, action)) return { allowed: false, reason: `role_${role}_insufficient` };
 
   // The dashboard's "Connected" badge is stamped HERE, not at the bearer
@@ -184,7 +239,9 @@ async function mcpBusinessRoleOutcome(
   // the contract, this one makes it structural: every tool call in the
   // product now runs through this line, so bookkeeping that starts throwing
   // would take down the whole connector rather than one badge.
-  if (auth.client) {
+  // Do not stamp the admin's connector onto a tenant they reached only
+  // through the bypass. That badge means the business's own login connected.
+  if (auth.client && !viaAdminBypass) {
     const { recordMcpConnectorSeen } = await import("@/lib/mcp/connector-status");
     await recordMcpConnectorSeen(auth.userId, auth.client, businessId).catch(() => undefined);
   }

@@ -29,6 +29,12 @@ import {
   eventMatchesQuery,
   searchQueryParts
 } from "@/lib/calendar-tools/event-search-match";
+import {
+  loadCaldavSnapshot,
+  loadEventPageSnapshot,
+  loadListSnapshot,
+  type CalendarReadDeps
+} from "@/lib/calendar-tools/event-snapshot";
 
 /** One page. A full page means the calendar may have more, so the search is incomplete. */
 const SEARCH_PAGE_SIZE = 100;
@@ -331,7 +337,7 @@ function graphEvents(data: unknown): CalendarEventInput[] {
 
 type EventPage = { events: CalendarEventInput[]; failed: boolean; overflowed: boolean };
 
-async function fetchOneCalendar(
+async function fetchOneCalendarLive(
   businessId: string,
   connection: EventReadConnection,
   calendarId: string | null,
@@ -362,6 +368,28 @@ async function fetchOneCalendar(
   }
 }
 
+async function fetchOneCalendar(
+  businessId: string,
+  connection: EventReadConnection,
+  calendarId: string | null,
+  timeMin: string,
+  timeMax: string,
+  deps?: CalendarReadDeps
+): Promise<EventPage> {
+  // This calendar only. A failed read is not replaced with another calendar.
+  return loadEventPageSnapshot({
+    businessId,
+    provider: connection.provider,
+    connectionId: connection.connectionId,
+    calendarId,
+    timeMin,
+    timeMax,
+    deps,
+    fetch: (window) =>
+      fetchOneCalendarLive(businessId, connection, calendarId, window.start, window.end)
+  });
+}
+
 function withCalendarName(hit: CalendarEventHit, calendar: SearchTarget): CalendarEventHit {
   if (calendar.id === null) return hit;
   const suffix = calendar.name.length > 0 ? calendar.name : calendar.id;
@@ -377,16 +405,30 @@ async function fetchWorkspacePage(
   businessId: string,
   connection: EventReadConnection,
   timeMin: string,
-  timeMax: string
+  timeMax: string,
+  deps?: CalendarReadDeps
 ): Promise<WorkspacePage> {
-  const listed = await listAccountCalendars(businessId, connection);
+  const listed = await loadListSnapshot({
+    businessId,
+    provider: connection.provider,
+    connectionId: connection.connectionId,
+    deps,
+    fetch: () => listAccountCalendars(businessId, connection)
+  });
   const targets: SearchTarget[] =
     listed.kind === "listed" ? listed.calendars : [{ id: null, name: "" }];
   let failed = listed.kind === "primary" ? listed.incomplete : false;
   let overflowed = listed.kind === "listed" ? listed.truncated : false;
   const hits: CalendarEventHit[] = [];
   for (const calendar of targets) {
-    const page = await fetchOneCalendar(businessId, connection, calendar.id, timeMin, timeMax);
+    const page = await fetchOneCalendar(
+      businessId,
+      connection,
+      calendar.id,
+      timeMin,
+      timeMax,
+      deps
+    );
     if (page.failed) failed = true;
     if (page.overflowed) overflowed = true;
     for (const event of page.events) {
@@ -415,7 +457,7 @@ function hitFromCaldav(event: ICalEventDetails, connection: EventReadConnection)
   };
 }
 
-async function fetchCaldavPage(
+async function fetchCaldavPageLive(
   businessId: string,
   connection: EventReadConnection,
   windowStart: Date,
@@ -448,6 +490,24 @@ async function fetchCaldavPage(
   }
 }
 
+async function fetchCaldavPage(
+  businessId: string,
+  connection: EventReadConnection,
+  windowStart: Date,
+  windowEnd: Date,
+  deps?: CalendarReadDeps
+): Promise<{ hits: CalendarEventHit[]; failed: boolean; overflowed: boolean }> {
+  return loadCaldavSnapshot({
+    businessId,
+    connectionId: connection.connectionId,
+    timeMin: windowStart.toISOString(),
+    timeMax: windowEnd.toISOString(),
+    deps,
+    fetch: (window) =>
+      fetchCaldavPageLive(businessId, connection, new Date(window.start), new Date(window.end))
+  });
+}
+
 function hasQuery(query: CalendarEventQuery): boolean {
   const parts = searchQueryParts(query);
   return Boolean(parts.email || parts.name || parts.phones.length > 0);
@@ -461,7 +521,8 @@ function hasQuery(query: CalendarEventQuery): boolean {
 export async function searchOneReadConnection(
   businessId: string,
   connection: EventReadConnection,
-  query: CalendarEventQuery
+  query: CalendarEventQuery,
+  deps?: CalendarReadDeps
 ): Promise<CalendarEventSearch> {
   if (!hasQuery(query)) return { events: [], incomplete: false, unreadable: false };
   if (connection.needsReauth) return { events: [], incomplete: true, unreadable: false };
@@ -475,8 +536,8 @@ export async function searchOneReadConnection(
   let unreadable = false;
   let hits: CalendarEventHit[] = [];
   if (connection.provider === "caldav") {
-    const page = await fetchCaldavPage(businessId, connection, now, windowEnd);
-    incomplete = page.failed;
+    const page = await fetchCaldavPage(businessId, connection, now, windowEnd, deps);
+    incomplete = page.failed || page.overflowed;
     unreadable = page.failed;
     hits = page.hits;
   } else {
@@ -484,7 +545,8 @@ export async function searchOneReadConnection(
       businessId,
       connection,
       now.toISOString(),
-      windowEnd.toISOString()
+      windowEnd.toISOString(),
+      deps
     );
     incomplete = page.failed || page.overflowed;
     unreadable = page.failed;
@@ -516,7 +578,8 @@ export async function searchOneReadConnection(
  */
 export async function searchWorkspaceCalendars(
   businessId: string,
-  query: CalendarEventQuery
+  query: CalendarEventQuery,
+  deps?: CalendarReadDeps
 ): Promise<CalendarEventSearch> {
   if (!hasQuery(query)) return { events: [], incomplete: false, unreadable: false };
   const { connections } = await listEventReadConnections(businessId);
@@ -525,7 +588,7 @@ export async function searchWorkspaceCalendars(
   const events: CalendarEventHit[] = [];
   const seen = new Set<string>();
   for (const connection of connections) {
-    const page = await searchOneReadConnection(businessId, connection, query);
+    const page = await searchOneReadConnection(businessId, connection, query, deps);
     if (page.incomplete) incomplete = true;
     if (page.unreadable) unreadable = true;
     for (const hit of page.events) {

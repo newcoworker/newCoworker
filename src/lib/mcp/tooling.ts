@@ -11,6 +11,11 @@
 
 import type { z } from "zod";
 import { McpToolError, type McpAuthUser } from "@/lib/mcp/auth";
+import {
+  formatMcpActedOnNote,
+  mcpActedOnBusiness,
+  runWithMcpToolContext
+} from "@/lib/mcp/admin-scope";
 
 export type McpTextResult = {
   content: Array<{ type: "text"; text: string }>;
@@ -150,25 +155,39 @@ export function errorResult(message: string): McpTextResult {
 }
 
 /**
- * Execute one tool call: happy path serializes the handler's return value;
- * `McpToolError` surfaces its message to the model; anything else logs and
- * degrades to a generic failure.
+ * Name the tenant on a platform-admin cross-business call. The line is text
+ * only, so the tool's output schema (and structuredContent) stay valid.
  */
+function withActedOnNote(result: McpTextResult): McpTextResult {
+  const acted = mcpActedOnBusiness();
+  if (!acted) return result;
+  const note = formatMcpActedOnNote(acted);
+  const [first, ...rest] = result.content;
+  return {
+    ...result,
+    content: [{ type: "text", text: `${first.text}\n\n${note}` }, ...rest]
+  };
+}
+
 export async function runMcpTool(
   def: McpToolDef,
   args: Record<string, unknown>,
   auth: McpAuthUser
 ): Promise<McpTextResult> {
-  try {
-    return jsonResult(await def.handler(args, auth));
-  } catch (err) {
-    if (err instanceof McpToolError) return errorResult(err.message);
-    const { logger } = await import("@/lib/logger");
-    logger.error("mcp tool failed", {
-      tool: def.name,
-      userId: auth.userId,
-      error: err instanceof Error ? err.message : String(err)
-    });
-    return errorResult(`The ${def.name} tool hit an internal error, try again shortly.`);
-  }
+  return runWithMcpToolContext(def.name, args, async () => {
+    try {
+      return withActedOnNote(jsonResult(await def.handler(args, auth)));
+    } catch (err) {
+      if (err instanceof McpToolError) return withActedOnNote(errorResult(err.message));
+      const { logger } = await import("@/lib/logger");
+      logger.error("mcp tool failed", {
+        tool: def.name,
+        userId: auth.userId,
+        error: err instanceof Error ? err.message : String(err)
+      });
+      return withActedOnNote(
+        errorResult(`The ${def.name} tool hit an internal error, try again shortly.`)
+      );
+    }
+  });
 }

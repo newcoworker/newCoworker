@@ -77,7 +77,8 @@ describe("access tokens", () => {
       email: "owner@example.com",
       aud: "https://app.example/api/mcp",
       scope: "openid email",
-      clientId: null
+      clientId: null,
+      aal: null
     });
     const [header, payload, sig] = token!.split(".");
     expect(verifyIssuedMcpAccessToken(`${header}.${payload}.${sig}x`, now)).toBeNull();
@@ -184,6 +185,16 @@ describe("access tokens", () => {
     decoded.cid = "also-not-a-uuid";
     const badCid = Buffer.from(JSON.stringify(decoded)).toString("base64url");
     expect(verifyIssuedMcpAccessToken(resign(header, badCid), now)?.clientId).toBeNull();
+
+    const mfa = signMcpAccessToken(claims({ sessionAal: "aal2" }), now);
+    expect(verifyIssuedMcpAccessToken(mfa!, now)?.aal).toBe("aal2");
+    const password = signMcpAccessToken(claims({ sessionAal: "aal1" }), now);
+    expect(verifyIssuedMcpAccessToken(password!, now)?.aal).toBe("aal1");
+    const junkAal = signMcpAccessToken(
+      claims({ sessionAal: "admin" as "aal2" }),
+      now
+    );
+    expect(verifyIssuedMcpAccessToken(junkAal!, now)?.aal).toBeNull();
   });
 });
 

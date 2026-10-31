@@ -187,7 +187,9 @@ export const MCP_BRIDGE_EXCLUDED: Readonly<Record<string, string>> = {
   repace_flow_drip:
     "rewrites send times for a whole queued drip batch; connectors and the dashboard route are the supported surfaces, and a chat turn must not reschedule customers on its own",
   cancel_queued_flow_runs:
-    "cancels every queued run of one automation; connectors and the dashboard route are the supported surfaces, and a chat turn must not wipe a queue on its own"
+    "cancels every queued run of one automation; connectors and the dashboard route are the supported surfaces, and a chat turn must not wipe a queue on its own",
+  search_platform_businesses:
+    "platform directory of every tenant; the companion is pinned to one business and must not enumerate other customers"
 };
 
 /**

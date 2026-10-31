@@ -19,6 +19,13 @@ import { FLOW_STEP_TYPES, TRIGGER_CHANNELS } from "@/lib/ai-flows/schema";
 describe("FLOW_COMPILE_SYSTEM_PROMPT", () => {
   it("documents the schema contract", () => {
     expect(FLOW_COMPILE_SYSTEM_PROMPT).toContain('"version": 1');
+    expect(FLOW_COMPILE_SYSTEM_PROMPT).toContain("America/Phoenix");
+    expect(FLOW_COMPILE_SYSTEM_PROMPT).toContain("SHAPE ONLY");
+    expect(FLOW_COMPILE_SYSTEM_PROMPT).toContain("Never emit America/Phoenix");
+    expect(FLOW_COMPILE_SYSTEM_PROMPT).toContain(
+      "unless BUSINESS TIMEZONE names America/Phoenix."
+    );
+    expect(FLOW_COMPILE_SYSTEM_PROMPT).toContain("America/New_York");
     expect(FLOW_COMPILE_SYSTEM_PROMPT).toContain("browse_extract");
     expect(FLOW_COMPILE_SYSTEM_PROMPT).toContain("{{trigger.call_when}}");
     expect(FLOW_COMPILE_SYSTEM_PROMPT).toContain("{{trigger.starts_at_local}}");
@@ -118,6 +125,9 @@ describe("FLOW_COMPILE_SYSTEM_PROMPT", () => {
 describe("buildFlowCompileUserText", () => {
   it("trims and labels the description, with an explicit no-documents line", () => {
     const text = buildFlowCompileUserText("  do a thing  ");
+    expect(text).toContain("BUSINESS TIMEZONE: (none on file)");
+    expect(text).toContain("America/New_York");
+    expect(text).toContain("Do not copy them");
     expect(text).toContain("Automation description:\ndo a thing");
     expect(text).toContain("AVAILABLE DOCUMENTS: (none on file, do not emit share_document steps)");
   });
@@ -132,6 +142,15 @@ describe("buildFlowCompileUserText", () => {
     // Empty summaries render without a trailing colon segment.
     expect(text).toContain('- documentId: bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb, "Menu"');
     expect(text).not.toContain('"Menu":');
+  });
+
+  it("names the business timezone and tells the model not to copy the Phoenix example", () => {
+    const text = buildFlowCompileUserText("notify me", [], [], [], " America/Toronto ");
+    expect(text).toContain("BUSINESS TIMEZONE: America/Toronto");
+    expect(text).toContain("Do not copy an example zone");
+    expect(text).not.toContain("BUSINESS TIMEZONE: (none on file)");
+    const blank = buildFlowCompileUserText("notify me", [], [], [], "   ");
+    expect(blank).toContain("BUSINESS TIMEZONE: (none on file)");
   });
 });
 
@@ -161,6 +180,16 @@ describe("buildFlowAdaptUserText", () => {
     expect(text).toContain("Owner email: owner@biz.com");
     expect(text).toContain("Team members: Jordan, Amy");
     expect(text).toContain("Additional instructions: only text buyers");
+    expect(text).toContain("BUSINESS TIMEZONE: (none on file)");
+  });
+
+  it("puts a Toronto business timezone ahead of the Phoenix examples", () => {
+    const text = buildFlowAdaptUserText({
+      sourceDefinition: { version: 1 },
+      businessTimezone: "America/Toronto"
+    });
+    expect(text).toContain("BUSINESS TIMEZONE: America/Toronto");
+    expect(text).toContain("Do not copy an example zone");
   });
 
   it("falls back to '(none on file)' and omits empty instructions", () => {
@@ -256,6 +285,19 @@ describe("buildFlowRepairUserText", () => {
     expect(text).toContain("wait then text");
     // No documents supplied → the explicit none-on-file sentinel rides along.
     expect(text).toContain("AVAILABLE DOCUMENTS: (none on file");
+    expect(text).toContain("BUSINESS TIMEZONE: (none on file)");
+    expect(text).toContain("America/New_York");
+  });
+
+  it("repeats the business timezone so a repair does not copy the Phoenix example", () => {
+    const text = buildFlowRepairUserText({
+      description: "text them",
+      candidateJson: "{}",
+      issues: ["bad"],
+      businessTimezone: "America/Toronto"
+    });
+    expect(text.startsWith("BUSINESS TIMEZONE: America/Toronto")).toBe(true);
+    expect(text).toContain("Do not copy an example zone");
   });
 
   it("carries the documents list so a repaired draft can re-bind documentId", () => {
@@ -388,6 +430,8 @@ describe("buildFlowEditUserText: the questions contract", () => {
     // The head of the prompt must not also ask for a bare definition: that
     // contradiction is what makes the bare shape likely in the first place.
     expect(text).toContain("Do not return the definition on its own");
+    expect(text).toContain("BUSINESS TIMEZONE: (none on file)");
+    expect(text).toContain("America/New_York");
     expect(text).not.toContain("return the FULL updated JSON");
     expect(text).toContain("had to GUESS about");
     // A question must never replace doing the work: the definition still comes.
@@ -424,6 +468,18 @@ describe("flow edit step patch prompt", () => {
     expect(text).toContain("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
     expect(text).toContain("had to GUESS about");
     expect(text).toContain('"patch"');
+    expect(text).toContain("BUSINESS TIMEZONE: (none on file)");
+    expect(text).toContain("America/New_York");
+  });
+
+  it("names the business timezone on a step patch", () => {
+    const text = buildFlowEditPatchUserText({
+      currentName: "F",
+      currentDefinitionJson: "{}",
+      instructions: "add quiet hours",
+      businessTimezone: "America/New_York"
+    });
+    expect(text.startsWith("BUSINESS TIMEZONE: America/New_York")).toBe(true);
   });
 
   it("renders the none-on-file sentinels when no lists are supplied", () => {

@@ -113,12 +113,16 @@ describe("calendarCheckForLead", () => {
     vi.mocked(searchWorkspaceCalendars).mockResolvedValue({ events: [], incomplete: false, unreadable: false });
     const answer = await calendarCheckForLead(BIZ, { email: "a@b.co", days: 14 });
     expect(answer).toEqual({ scheduled: false, reason: "clear" });
-    expect(searchWorkspaceCalendars).toHaveBeenCalledWith(BIZ, {
-      email: "a@b.co",
-      phone: null,
-      name: null,
-      days: 14
-    });
+    expect(searchWorkspaceCalendars).toHaveBeenCalledWith(
+      BIZ,
+      {
+        email: "a@b.co",
+        phone: null,
+        name: null,
+        days: 14
+      },
+      { useSnapshot: true }
+    );
   });
 });
 

@@ -167,6 +167,26 @@ describe("createMcpRouteHandlers", () => {
     delete process.env.INTEGRATIONS_ENCRYPTION_KEY;
   });
 
+  it("forwards an aal2 claim from an issued token onto the tool identity", async () => {
+    process.env.INTEGRATIONS_ENCRYPTION_KEY = "mcp-oauth-server-test-key";
+    const token = signMcpAccessToken(
+      {
+        issuer: "https://app.example",
+        userId: CALLER.userId,
+        email: CALLER.email,
+        aud: "https://app.example/api/mcp",
+        scope: "openid email",
+        sessionAal: "aal2"
+      },
+      Date.now()
+    );
+    const { POST } = createMcpRouteHandlers({ client: "claude" });
+    const res = await POST(post(INITIALIZE, token ?? undefined));
+    expect(res.status).toBe(200);
+    expect(verifySupabaseAccessToken).not.toHaveBeenCalled();
+    delete process.env.INTEGRATIONS_ENCRYPTION_KEY;
+  });
+
   it("accepts an issued token that names its OAuth client", async () => {
     process.env.INTEGRATIONS_ENCRYPTION_KEY = "mcp-oauth-server-test-key";
     const token = signMcpAccessToken(

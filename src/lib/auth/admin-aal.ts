@@ -21,6 +21,11 @@ export function isAal2(aal: string | null | undefined): boolean {
   return aal === "aal2";
 }
 
+/** The two levels Supabase puts on a session. Anything else is unknown. */
+export function parseSessionAal(value: unknown): AuthenticatorAssuranceLevel | null {
+  return value === "aal1" || value === "aal2" ? value : null;
+}
+
 /** True when the caller is the configured admin AND has completed MFA. */
 export function hasAdminMfa(
   email: string | null | undefined,

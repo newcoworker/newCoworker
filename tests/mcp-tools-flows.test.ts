@@ -233,6 +233,9 @@ describe("get_flow_schema", () => {
     expect(result.notes).toContain("connectionId");
     expect(result.notes).toContain("perGuest");
     expect(result.notes).toContain("guest_phone");
+    expect(result.notes).toContain("get_business");
+    expect(result.notes).toContain("Do not default them to America/Phoenix");
+    expect(result.notes).toContain("America/New_York");
   });
 
   it("degrades to a null json_schema when derivation throws", async () => {

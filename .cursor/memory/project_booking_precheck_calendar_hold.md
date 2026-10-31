@@ -39,6 +39,12 @@ read threw, returned null, or failed) sets `calendarUnread`. Holding the
 other cases would pause every first message for 30 minutes on a busy
 calendar or a disconnected account, and another try cannot succeed.
 
+The provider read itself is cached per calendar in `calendar_event_snapshots`
+(see [[project_calendar_event_snapshot]]). A fresh snapshot, including a
+failed one, is shared by every run for that business. The hold still
+parks the run. It does not start another provider read while the snapshot
+is inside its TTL.
+
 The worker-integration suite points `AIFLOW_PLATFORM_URL` at port 8978.
 A refused connection is an unread calendar, so `fake-app-setup.ts` starts
 the fake platform for every file and unscripted prechecks answer

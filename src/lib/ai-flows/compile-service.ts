@@ -73,6 +73,8 @@ import {
 } from "@/lib/db/workspace-oauth-connections";
 import { recordSystemLog } from "@/lib/db/system-logs";
 import { applyFlowStepPatch } from "@/lib/ai-flows/edit-diff";
+import { normalizeBusinessTimezone } from "@/lib/ai-flows/editor-timezone";
+import { getBusinessTimezone } from "@/lib/db/businesses";
 import { logger } from "@/lib/logger";
 
 type GeminiCall = (params: GeminiGenerateTextParams) => Promise<GeminiGenerateTextResult>;
@@ -86,6 +88,12 @@ export type CompileFlowDeps = {
   fetchAgents?: (businessId: string) => Promise<BusinessAgentRow[]>;
   /** Injectable workspace-connections lookup (tests). */
   fetchConnections?: (businessId: string) => Promise<WorkspaceOAuthConnectionRow[]>;
+  /**
+   * Injectable `businesses.timezone` read (tests). Production uses
+   * getBusinessTimezone. A failure compiles with no zone rather than
+   * failing the draft: the prompt then names America/New_York, never Phoenix.
+   */
+  fetchTimezone?: (businessId: string) => Promise<string | null>;
   /**
    * Injectable sleep for the dashboard step-patch debounce (tests).
    * Production waits a few seconds so a second edit of the same flow can join.
@@ -209,6 +217,32 @@ async function loadCompileAgents(
  * resolution as the composer's send-from picker. Same degrade posture as
  * documents/agents: a read failure compiles with "(none connected)".
  */
+function compileTimezoneFetcher(
+  deps: CompileFlowDeps
+): (businessId: string) => Promise<string | null> {
+  return deps.fetchTimezone ?? getBusinessTimezone;
+}
+
+/**
+ * Zone the compile prompt tells the model to emit. A read failure is the
+ * same as "none on file": the prompt then uses America/New_York and tells
+ * the model not to copy the Phoenix example.
+ */
+async function loadCompileBusinessTimezone(
+  businessId: string,
+  fetchTimezone: (businessId: string) => Promise<string | null>
+): Promise<string | null> {
+  try {
+    return normalizeBusinessTimezone(await fetchTimezone(businessId));
+  } catch (err) {
+    logger.warn("aiflow compile: business timezone read failed", {
+      businessId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    return null;
+  }
+}
+
 async function loadCompileMailboxes(
   businessId: string,
   fetchConnections: NonNullable<CompileFlowDeps["fetchConnections"]>
@@ -305,12 +339,17 @@ export async function compileAiFlowFromDescription(
   const compileDocuments = await loadCompileDocuments(args.businessId, fetchDocuments);
   const compileAgents = await loadCompileAgents(args.businessId, fetchAgents);
   const compileMailboxes = await loadCompileMailboxes(args.businessId, fetchConnections);
+  const businessTimezone = await loadCompileBusinessTimezone(
+    args.businessId,
+    compileTimezoneFetcher(deps)
+  );
 
   const userText = buildFlowCompileUserText(
     args.description,
     compileDocuments,
     compileAgents,
-    compileMailboxes
+    compileMailboxes,
+    businessTimezone
   );
   let raw: string;
   let usage: GeminiUsage | null;
@@ -421,7 +460,8 @@ export async function compileAiFlowFromDescription(
         issues: err.issues,
         documents: compileDocuments,
         agents: compileAgents,
-        mailboxes: compileMailboxes
+        mailboxes: compileMailboxes,
+        businessTimezone
       });
       const { text: repairedRaw, usage: repairUsage } = await generate({
         apiKey,
@@ -579,6 +619,10 @@ async function editAiFlowDefinitionFull(
   const compileDocuments = await loadCompileDocuments(args.businessId, fetchDocuments);
   const compileAgents = await loadCompileAgents(args.businessId, fetchAgents);
   const compileMailboxes = await loadCompileMailboxes(args.businessId, fetchConnections);
+  const businessTimezone = await loadCompileBusinessTimezone(
+    args.businessId,
+    compileTimezoneFetcher(deps)
+  );
 
   const userText = buildFlowEditUserText({
     currentName: args.flowName,
@@ -586,7 +630,8 @@ async function editAiFlowDefinitionFull(
     instructions: args.instructions,
     documents: compileDocuments,
     agents: compileAgents,
-    mailboxes: compileMailboxes
+    mailboxes: compileMailboxes,
+    businessTimezone
   });
   let raw: string;
   let usage: GeminiUsage | null;
@@ -682,7 +727,8 @@ async function editAiFlowDefinitionFull(
         issues: err.issues,
         documents: compileDocuments,
         agents: compileAgents,
-        mailboxes: compileMailboxes
+        mailboxes: compileMailboxes,
+        businessTimezone
       });
       const { text: repairedRaw, usage: repairUsage } = await generate({
         apiKey,
@@ -819,6 +865,10 @@ async function runStepPatchEdit(
   const compileDocuments = await loadCompileDocuments(args.businessId, fetchDocuments);
   const compileAgents = await loadCompileAgents(args.businessId, fetchAgents);
   const compileMailboxes = await loadCompileMailboxes(args.businessId, fetchConnections);
+  const businessTimezone = await loadCompileBusinessTimezone(
+    args.businessId,
+    compileTimezoneFetcher(deps)
+  );
   const systemInstruction = flowEditPatchSystemInstruction();
   const userText = buildFlowEditPatchUserText({
     currentName: args.flowName,
@@ -826,7 +876,8 @@ async function runStepPatchEdit(
     instructions: args.instructions,
     documents: compileDocuments,
     agents: compileAgents,
-    mailboxes: compileMailboxes
+    mailboxes: compileMailboxes,
+    businessTimezone
   });
 
   let raw: string;

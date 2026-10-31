@@ -143,6 +143,7 @@ describe("compileAiFlowFromDescription, configuration & happy path", () => {
     if (res.ok) expect(res.definition.steps).toHaveLength(1);
     expect(generate).toHaveBeenCalledTimes(1);
     expect(generate.mock.calls[0][0].userText).toContain("none on file");
+    expect(generate.mock.calls[0][0].userText).toContain("BUSINESS TIMEZONE: (none on file)");
     // Pinned model at maximum reasoning: the Flash tier's DEFAULT thinking
     // level is medium, so the call must set it explicitly.
     expect(generate.mock.calls[0][0].model).toBe("gemini-3.8-flash");
@@ -377,6 +378,71 @@ describe("compileAiFlowFromDescription, self-repair & salvage", () => {
     expect(res).toMatchObject({ ok: true, warnings: [] });
     expect(generate).toHaveBeenCalledTimes(2);
     expect(generate.mock.calls[1][0].userText).toContain("FAILED validation");
+    expect(generate.mock.calls[0][0].userText).toContain("BUSINESS TIMEZONE:");
+    expect(generate.mock.calls[1][0].userText).toContain("BUSINESS TIMEZONE:");
+  });
+
+  it("names America/Toronto on the compile and repair prompts", async () => {
+    const fetchTimezone = vi.fn(async () => "America/Toronto");
+    const generate = vi
+      .fn<(p: GeminiGenerateTextParams) => Promise<{ text: string; usage: null }>>()
+      .mockResolvedValueOnce({ text: INVALID_DEFINITION_JSON, usage: null })
+      .mockResolvedValueOnce({ text: VALID_DEFINITION_JSON, usage: null });
+    const res = await compileAiFlowFromDescription(
+      { businessId: BIZ, description: "notify me" },
+      { generate, fetchDocuments: noDocs, fetchTimezone }
+    );
+    expect(res.ok).toBe(true);
+    expect(fetchTimezone).toHaveBeenCalledWith(BIZ);
+    expect(generate.mock.calls[0][0].userText).toContain("BUSINESS TIMEZONE: America/Toronto");
+    expect(generate.mock.calls[1][0].userText).toContain("BUSINESS TIMEZONE: America/Toronto");
+    expect(generate.mock.calls[0][0].userText).toContain("Do not copy an example zone");
+  });
+
+  it("treats a blank timezone and a non-Error timezone failure as none on file", async () => {
+    const blank = generateSeq(VALID_DEFINITION_JSON);
+    const blankRes = await compileAiFlowFromDescription(
+      { businessId: BIZ, description: "notify me" },
+      { generate: blank, fetchDocuments: noDocs, fetchTimezone: async () => "   " }
+    );
+    expect(blankRes.ok).toBe(true);
+    expect(blank.mock.calls[0][0].userText).toContain("BUSINESS TIMEZONE: (none on file)");
+
+    const nullZone = generateSeq(VALID_DEFINITION_JSON);
+    const nullRes = await compileAiFlowFromDescription(
+      { businessId: BIZ, description: "notify me" },
+      { generate: nullZone, fetchDocuments: noDocs, fetchTimezone: async () => null }
+    );
+    expect(nullRes.ok).toBe(true);
+    expect(nullZone.mock.calls[0][0].userText).toContain("BUSINESS TIMEZONE: (none on file)");
+
+    const down = generateSeq(VALID_DEFINITION_JSON);
+    const downRes = await compileAiFlowFromDescription(
+      { businessId: BIZ, description: "notify me" },
+      {
+        generate: down,
+        fetchDocuments: noDocs,
+        fetchTimezone: async () => {
+          throw "timezone down";
+        }
+      }
+    );
+    expect(downRes.ok).toBe(true);
+    expect(down.mock.calls[0][0].userText).toContain("BUSINESS TIMEZONE: (none on file)");
+
+    const errZone = generateSeq(VALID_DEFINITION_JSON);
+    const errRes = await compileAiFlowFromDescription(
+      { businessId: BIZ, description: "notify me" },
+      {
+        generate: errZone,
+        fetchDocuments: noDocs,
+        fetchTimezone: async () => {
+          throw new Error("timezone db down");
+        }
+      }
+    );
+    expect(errRes.ok).toBe(true);
+    expect(errZone.mock.calls[0][0].userText).toContain("BUSINESS TIMEZONE: (none on file)");
   });
 
   it("salvages when the repair output is also invalid (warnings surface)", async () => {
@@ -614,6 +680,7 @@ describe("editAiFlowDefinition, configuration & happy path", () => {
     expect(call.userText).toContain(JSON.stringify(CURRENT_DEFINITION));
     expect(call.userText).toContain("Requested changes:");
     expect(call.userText).toContain("change the message to 'updated'");
+    expect(call.userText).toContain("BUSINESS TIMEZONE:");
     expect(call.model).toBe("gemini-3.8-flash");
     expect(call.thinkingLevel).toBe(FLOW_COMPILE_THINKING_LEVEL);
     expect(meter).toHaveBeenCalledWith(
@@ -1217,6 +1284,7 @@ describe("editAiFlowDefinition step patch (dashboard chat, every business)", () 
     expect(call.maxOutputTokens).toBe(8192);
     expect(call.systemInstruction).toContain("STEP PATCH OUTPUT");
     expect(call.userText).toContain("STEP PATCH");
+    expect(call.userText).toContain("BUSINESS TIMEZONE:");
     expect(call.userText).toContain(JSON.stringify(TWO_STEP_DEFINITION));
     expect(call.userText).toContain("change the message to 'updated'");
     expect(call.userText).toContain(DOC_ID);

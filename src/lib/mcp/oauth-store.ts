@@ -6,6 +6,7 @@
  * HMAC'd from hmac_key_encrypted). See oauth-tokens.ts.
  */
 
+import { parseSessionAal, type AuthenticatorAssuranceLevel } from "@/lib/auth/admin-aal";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 
 export type McpOAuthClientRow = {
@@ -32,6 +33,11 @@ export type McpOAuthAuthorizationRow = {
   codeHash: string | null;
   status: "pending" | "approved" | "denied" | "consumed";
   expiresAt: string;
+  /**
+   * Browser session AAL at approval. Null on rows written before the column,
+   * and when the session had no level. Null is not MFA.
+   */
+  sessionAal: AuthenticatorAssuranceLevel | null;
 };
 
 export type McpOAuthGrantRow = {
@@ -46,6 +52,8 @@ export type McpOAuthGrantRow = {
   rotatedAt: string;
   expiresAt: string;
   revokedAt: string | null;
+  /** Copied from the authorization at issue. Null is not MFA. */
+  sessionAal: AuthenticatorAssuranceLevel | null;
 };
 
 type ClientDb = {
@@ -72,6 +80,7 @@ type AuthorizationDb = {
   code_hash: string | null;
   status: McpOAuthAuthorizationRow["status"];
   expires_at: string;
+  session_aal?: string | null;
 };
 
 type GrantDb = {
@@ -86,16 +95,17 @@ type GrantDb = {
   rotated_at: string;
   expires_at: string;
   revoked_at: string | null;
+  session_aal?: string | null;
 };
 
 const CLIENT_COLUMNS =
   "id, client_name, client_uri, redirect_uris, grant_types, token_endpoint_auth_method, client_secret_hash";
 
 const AUTHORIZATION_COLUMNS =
-  "id, client_id, user_id, email, redirect_uri, scope, resource, state, code_challenge, code_challenge_method, code_hash, status, expires_at";
+  "id, client_id, user_id, email, redirect_uri, scope, resource, state, code_challenge, code_challenge_method, code_hash, status, expires_at, session_aal";
 
 const GRANT_COLUMNS =
-  "id, client_id, user_id, email, scope, resource, hmac_key_encrypted, counter, rotated_at, expires_at, revoked_at";
+  "id, client_id, user_id, email, scope, resource, hmac_key_encrypted, counter, rotated_at, expires_at, revoked_at, session_aal";
 
 function mapClient(row: ClientDb): McpOAuthClientRow {
   return {
@@ -123,7 +133,8 @@ function mapAuthorization(row: AuthorizationDb): McpOAuthAuthorizationRow {
     codeChallengeMethod: row.code_challenge_method,
     codeHash: row.code_hash,
     status: row.status,
-    expiresAt: row.expires_at
+    expiresAt: row.expires_at,
+    sessionAal: parseSessionAal(row.session_aal)
   };
 }
 
@@ -139,7 +150,8 @@ function mapGrant(row: GrantDb): McpOAuthGrantRow {
     counter: Number(row.counter),
     rotatedAt: row.rotated_at,
     expiresAt: row.expires_at,
-    revokedAt: row.revoked_at
+    revokedAt: row.revoked_at,
+    sessionAal: parseSessionAal(row.session_aal)
   };
 }
 
@@ -203,7 +215,8 @@ export async function insertMcpOAuthAuthorization(
     code_challenge_method: row.codeChallengeMethod,
     code_hash: row.codeHash,
     status: row.status,
-    expires_at: row.expiresAt
+    expires_at: row.expiresAt,
+    session_aal: parseSessionAal(row.sessionAal)
   });
   if (error) throw new Error(`insertMcpOAuthAuthorization: ${error.message}`);
 }
@@ -242,14 +255,19 @@ export async function findMcpOAuthAuthorizationByCodeHash(
 export async function transitionMcpOAuthAuthorization(
   id: string,
   fromStatus: McpOAuthAuthorizationRow["status"],
-  patch: { status: McpOAuthAuthorizationRow["status"]; codeHash?: string | null }
+  patch: {
+    status: McpOAuthAuthorizationRow["status"];
+    codeHash?: string | null;
+    sessionAal?: AuthenticatorAssuranceLevel | null;
+  }
 ): Promise<McpOAuthAuthorizationRow | null> {
   const supabase = await db();
   const { data, error } = await supabase
     .from("mcp_oauth_authorizations")
     .update({
       status: patch.status,
-      ...(patch.codeHash !== undefined ? { code_hash: patch.codeHash } : {})
+      ...(patch.codeHash !== undefined ? { code_hash: patch.codeHash } : {}),
+      ...(patch.sessionAal !== undefined ? { session_aal: parseSessionAal(patch.sessionAal) } : {})
     })
     .eq("id", id)
     .eq("status", fromStatus)
@@ -269,6 +287,7 @@ export async function insertMcpOAuthGrant(input: {
   counter: number;
   rotatedAt: string;
   expiresAt: string;
+  sessionAal?: AuthenticatorAssuranceLevel | null;
 }): Promise<McpOAuthGrantRow> {
   const supabase = await db();
   const { data, error } = await supabase
@@ -282,7 +301,8 @@ export async function insertMcpOAuthGrant(input: {
       hmac_key_encrypted: input.hmacKeyEncrypted,
       counter: input.counter,
       rotated_at: input.rotatedAt,
-      expires_at: input.expiresAt
+      expires_at: input.expiresAt,
+      session_aal: parseSessionAal(input.sessionAal)
     })
     .select(GRANT_COLUMNS)
     .single();

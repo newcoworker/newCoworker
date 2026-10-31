@@ -26,6 +26,15 @@ import {
   type StepCondition,
   type TriggerCondition
 } from "@/lib/ai-flows/schema";
+import {
+  defaultEnabledCallWindow,
+  defaultEnabledOfferWindow,
+  defaultEnabledQuietHours,
+  defaultEnabledTimeWindow,
+  resolveFlowEditorTimezone,
+  savedOrEditorTimezone,
+  type FlowEditorTimezoneInput
+} from "@/lib/ai-flows/editor-timezone";
 import { ownerAllowsFlowDelete } from "@/lib/ai-flows/flow-delete-confirm";
 import { campaignEngagementTagOptions } from "@/lib/campaigns/tags";
 import { AiFlowCanvas } from "@/components/dashboard/AiFlowCanvas";
@@ -268,15 +277,14 @@ type EditorState = {
   steps: FlowStep[];
 };
 
-function browserTimezone(): string {
-  try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || "America/Phoenix";
-  } catch {
-    return "America/Phoenix";
-  }
+function editorTz(
+  businessTimezone: string | null | undefined,
+  timeWindowTimezone?: string | null
+): FlowEditorTimezoneInput {
+  return { businessTimezone, timeWindowTimezone };
 }
 
-function emptyEditor(): EditorState {
+function emptyEditor(businessTimezone?: string | null): EditorState {
   return {
     id: null,
     name: "",
@@ -294,7 +302,7 @@ function emptyEditor(): EditorState {
     conditions: [{ type: "has_url" }],
     scheduleMode: "daily",
     scheduleTime: "08:30",
-    scheduleTimezone: browserTimezone(),
+    scheduleTimezone: savedOrEditorTimezone(undefined, editorTz(businessTimezone)),
     scheduleDays: [],
     scheduleEvery: 60,
     emailConnectionId: "",
@@ -330,21 +338,25 @@ function composeTriggerSet(s: EditorState): FlowTrigger[] {
 }
 
 /** Switch which trigger of the set the per-channel fields edit. */
-function selectTriggerForEdit(s: EditorState, index: number): EditorState {
+function selectTriggerForEdit(
+  s: EditorState,
+  index: number,
+  businessTimezone?: string | null
+): EditorState {
   const full = composeTriggerSet(s);
   const clamped = Math.min(Math.max(0, index), full.length - 1);
   const chosen = full[clamped];
   const rest = full.filter((_, i) => i !== clamped);
   return {
     ...s,
-    ...triggerToEditorFields(chosen),
+    ...triggerToEditorFields(chosen, editorTz(businessTimezone, s.timeWindow?.timezone)),
     extraTriggers: rest,
     editingTriggerIndex: clamped
   };
 }
 
 /** Trigger-derived editor fields (shared by editorFromRow + the AI generator). */
-function triggerToEditorFields(trigger: FlowTrigger): Pick<
+function triggerToEditorFields(trigger: FlowTrigger, tz: FlowEditorTimezoneInput): Pick<
   EditorState,
   | "channel"
   | "correlationWindowMinutes"
@@ -377,7 +389,7 @@ function triggerToEditorFields(trigger: FlowTrigger): Pick<
     conditions: [] as TriggerCondition[],
     scheduleMode: "daily" as const,
     scheduleTime: "08:30",
-    scheduleTimezone: browserTimezone(),
+    scheduleTimezone: savedOrEditorTimezone(undefined, tz),
     scheduleDays: [] as number[],
     scheduleEvery: 60,
     emailConnectionId: "",
@@ -413,7 +425,7 @@ function triggerToEditorFields(trigger: FlowTrigger): Pick<
       return {
         ...base,
         scheduleTime: trigger.time ?? "08:30",
-        scheduleTimezone: trigger.timezone ?? browserTimezone(),
+        scheduleTimezone: savedOrEditorTimezone(trigger.timezone, tz),
         scheduleDays: trigger.daysOfWeek ?? []
       };
     case "email":
@@ -472,7 +484,7 @@ function triggerToEditorFields(trigger: FlowTrigger): Pick<
           : {
               scheduleMode: "daily" as const,
               scheduleTime: trigger.time ?? "08:30",
-              scheduleTimezone: trigger.timezone ?? browserTimezone(),
+              scheduleTimezone: savedOrEditorTimezone(trigger.timezone, tz),
               scheduleDays: trigger.daysOfWeek ?? []
             }
         : {};
@@ -488,7 +500,7 @@ function triggerToEditorFields(trigger: FlowTrigger): Pick<
   }
 }
 
-function editorFromRow(row: AiFlowRow): EditorState {
+function editorFromRow(row: AiFlowRow, businessTimezone?: string | null): EditorState {
   const def = row.definition;
   return {
     id: row.id,
@@ -502,7 +514,7 @@ function editorFromRow(row: AiFlowRow): EditorState {
     agentInvocable: def.options?.agentInvocable ?? false,
     starAlerts: def.options?.starAlerts ?? false,
     hideFromDigest: def.options?.hideFromDigest ?? false,
-    ...triggerToEditorFields(def.trigger),
+    ...triggerToEditorFields(def.trigger, editorTz(businessTimezone, def.timeWindow?.timezone)),
     extraTriggers: def.triggers ?? [],
     editingTriggerIndex: 0,
     timeWindow: def.timeWindow ?? null,
@@ -513,7 +525,11 @@ function editorFromRow(row: AiFlowRow): EditorState {
 
 /** A NEW (unsaved) editor pre-loaded from a definition, used by AI generate
  *  and the "Adapt with AI" library hand-off. Starts disabled for review. */
-function editorFromDefinition(def: AiFlowDefinition, name: string): EditorState {
+function editorFromDefinition(
+  def: AiFlowDefinition,
+  name: string,
+  businessTimezone?: string | null
+): EditorState {
   return {
     id: null,
     name,
@@ -526,7 +542,7 @@ function editorFromDefinition(def: AiFlowDefinition, name: string): EditorState 
     agentInvocable: def.options?.agentInvocable ?? false,
     starAlerts: def.options?.starAlerts ?? false,
     hideFromDigest: def.options?.hideFromDigest ?? false,
-    ...triggerToEditorFields(def.trigger),
+    ...triggerToEditorFields(def.trigger, editorTz(businessTimezone, def.timeWindow?.timezone)),
     extraTriggers: def.triggers ?? [],
     editingTriggerIndex: 0,
     timeWindow: def.timeWindow ?? null,
@@ -1121,7 +1137,8 @@ export function AiFlowsManager({
   outboundAiCallsEnabled = true,
   browseActionEnabled = true,
   initialDismissedCards,
-  calendarPausedCopy
+  calendarPausedCopy,
+  businessTimezone
 }: {
   businessId: string;
   businessType?: string | null;
@@ -1152,6 +1169,12 @@ export function AiFlowsManager({
   initialDismissedCards?: DismissibleCardKey[];
   /** Honest pause when every Calendly PAT needs reconnect. */
   calendarPausedCopy?: string | null;
+  /**
+   * `businesses.timezone`. New windows (quiet hours, offer window, business
+   * hours, calling hours, a daily clock) default to this, then the flow's
+   * own time window, then America/New_York. Never the editor's browser zone.
+   */
+  businessTimezone?: string | null;
 }) {
   const examples = getAiFlowExampleCopy(businessType);
   const [flows, setFlows] = useState<AiFlowRow[]>(initialFlows);
@@ -1166,7 +1189,7 @@ export function AiFlowsManager({
   const [editor, setEditor] = useState<EditorState | null>(() => {
     if (!initialEditId) return null;
     const row = initialFlows.find((f) => f.id === initialEditId);
-    return row ? editorFromRow(row) : null;
+    return row ? editorFromRow(row, businessTimezone) : null;
   });
   // Snapshot of the editor as it was OPENED (or last saved): the flow editor
   // is dirty whenever the live state has drifted from it. `null` while the
@@ -1177,7 +1200,7 @@ export function AiFlowsManager({
     if (!initialEditId) return null;
     const row = initialFlows.find((f) => f.id === initialEditId);
     // editorFromRow is deterministic, so this matches the editor initializer.
-    return row ? JSON.stringify(editorFromRow(row)) : null;
+    return row ? JSON.stringify(editorFromRow(row, businessTimezone)) : null;
   });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -1280,7 +1303,7 @@ export function AiFlowsManager({
           } catch {
             /* warnings are advisory, never block the draft on them */
           }
-          setEditor(editorFromDefinition(def, "Adapted automation"));
+          setEditor(editorFromDefinition(def, "Adapted automation", businessTimezone));
           // An adapted draft is unsaved AI work, dirty until saved.
           setEditorBaseline(null);
         }
@@ -1288,7 +1311,7 @@ export function AiFlowsManager({
         /* malformed/absent draft, fall back to the normal list view */
       }
     })();
-  }, [initialAdaptDraft]);
+  }, [initialAdaptDraft, businessTimezone]);
 
   // Connected owner mailboxes for the send_email "From" dropdown (and the
   // quiet-hours email fallback). Best-effort: on any failure the dropdown
@@ -1887,7 +1910,10 @@ export function AiFlowsManager({
         agentInvocable: def.options?.agentInvocable ?? false,
         starAlerts: def.options?.starAlerts ?? false,
         hideFromDigest: def.options?.hideFromDigest ?? false,
-        ...triggerToEditorFields(def.trigger),
+        ...triggerToEditorFields(
+          def.trigger,
+          editorTz(businessTimezone, def.timeWindow?.timezone)
+        ),
         extraTriggers: def.triggers ?? [],
         editingTriggerIndex: 0,
         timeWindow: def.timeWindow ?? null,
@@ -2106,6 +2132,7 @@ export function AiFlowsManager({
                     documents={documents}
                     agents={agents}
                     examples={examples}
+                    timezoneInput={editorTz(businessTimezone, editor.timeWindow?.timezone)}
                     suggestVars={
                       // Same scope as the VariablesPalette above, for the
                       // demonstration panel's literal-to-variable suggestions.
@@ -2172,7 +2199,7 @@ export function AiFlowsManager({
                       : "border-parchment/15 text-parchment/60"
                   }`}
                 >
-                  <button onClick={() => setEditor(selectTriggerForEdit(editor, i))}>
+                  <button onClick={() => setEditor(selectTriggerForEdit(editor, i, businessTimezone))}>
                     {CHANNEL_LABELS[t.channel]}
                   </button>
                   {composeTriggerSet(editor).length > 1 && (
@@ -2182,7 +2209,10 @@ export function AiFlowsManager({
                         full.splice(i, 1);
                         const next: EditorState = {
                           ...editor,
-                          ...triggerToEditorFields(full[0]),
+                          ...triggerToEditorFields(
+                            full[0],
+                            editorTz(businessTimezone, editor.timeWindow?.timezone)
+                          ),
                           extraTriggers: full.slice(1),
                           editingTriggerIndex: 0
                         };
@@ -2204,7 +2234,10 @@ export function AiFlowsManager({
                     full.push({ channel: "manual" });
                     const next: EditorState = {
                       ...editor,
-                      ...triggerToEditorFields(full[full.length - 1]),
+                      ...triggerToEditorFields(
+                        full[full.length - 1],
+                        editorTz(businessTimezone, editor.timeWindow?.timezone)
+                      ),
                       extraTriggers: full.slice(0, -1),
                       editingTriggerIndex: full.length - 1
                     };
@@ -2656,7 +2689,6 @@ export function AiFlowsManager({
                   <input
                     className={inputClass}
                     value={editor.birthdayTimezone}
-                    placeholder="America/Phoenix"
                     onChange={(ev) =>
                       setEditor({ ...editor, birthdayTimezone: ev.target.value })
                     }
@@ -2998,6 +3030,7 @@ export function AiFlowsManager({
                 documents={documents}
                 agents={agents}
                 examples={examples}
+                timezoneInput={editorTz(businessTimezone, editor.timeWindow?.timezone)}
                 suggestVars={
                   // The same scope the VariablesPalette above renders, as
                   // plain placeholders (name-part variants included), for the
@@ -3062,6 +3095,7 @@ export function AiFlowsManager({
 
         <TimeWindowFields
           value={editor.timeWindow}
+          timezoneInput={editorTz(businessTimezone)}
           onChange={(tw) => setEditor({ ...editor, timeWindow: tw })}
         />
 
@@ -3271,7 +3305,7 @@ export function AiFlowsManager({
         <button
           onClick={() => {
             setAiWarnings([]);
-            const fresh = emptyEditor();
+            const fresh = emptyEditor(businessTimezone);
             setEditor(fresh);
             // A pristine new flow isn't dirty until the owner types something.
             setEditorBaseline(JSON.stringify(fresh));
@@ -3303,7 +3337,7 @@ export function AiFlowsManager({
             const row = flows.find((f) => f.id === flowId);
             if (!row) return;
             setAiWarnings([]);
-            const opened = editorFromRow(row);
+            const opened = editorFromRow(row, businessTimezone);
             setEditor(opened);
             setEditorBaseline(JSON.stringify(opened));
           }}
@@ -3322,7 +3356,7 @@ export function AiFlowsManager({
             const row = flows.find((f) => f.id === flowId);
             if (!row) return;
             setAiWarnings([]);
-            const opened = editorFromRow(row);
+            const opened = editorFromRow(row, businessTimezone);
             setEditor(opened);
             setEditorBaseline(JSON.stringify(opened));
           }}
@@ -3341,7 +3375,7 @@ export function AiFlowsManager({
             const row = flows.find((f) => f.id === flowId);
             if (!row) return;
             setAiWarnings([]);
-            const opened = editorFromRow(row);
+            const opened = editorFromRow(row, businessTimezone);
             setEditor(opened);
             setEditorBaseline(JSON.stringify(opened));
           }}
@@ -3460,7 +3494,7 @@ export function AiFlowsManager({
                 <button
                   onClick={() => {
                     setAiWarnings([]);
-                    const opened = editorFromRow(row);
+                    const opened = editorFromRow(row, businessTimezone);
                     setEditor(opened);
                     // Opening a saved flow starts clean; edits make it dirty.
                     setEditorBaseline(JSON.stringify(opened));
@@ -3748,7 +3782,8 @@ function StepFields({
   documents,
   agents,
   examples,
-  suggestVars
+  suggestVars,
+  timezoneInput
 }: {
   /** Owner's business, for the browse-step page picker's probe call. */
   businessId: string;
@@ -3776,6 +3811,8 @@ function StepFields({
   /** Saved agents for the run_agent picker. */
   agents: AgentOption[];
   examples: AiFlowExampleCopy;
+  /** Business zone, then this flow's time window. Used only when a window is turned on. */
+  timezoneInput: FlowEditorTimezoneInput;
 }) {
   if (step.type === "extract_url") {
     return (
@@ -4358,13 +4395,7 @@ function StepFields({
               checked={Boolean(qh)}
               onChange={(ev) =>
                 patchStep(index, {
-                  quietHours: ev.target.checked
-                    ? {
-                        timezone: "America/Phoenix",
-                        noSendAfter: "22:00",
-                        resumeAt: "08:30"
-                      }
-                    : undefined
+                  quietHours: ev.target.checked ? defaultEnabledQuietHours(timezoneInput) : undefined
                 })
               }
             />
@@ -5272,14 +5303,7 @@ function StepFields({
               checked={Boolean(ow)}
               onChange={(ev) =>
                 patchStep(index, {
-                  offerWindow: ev.target.checked
-                    ? {
-                        timezone: "America/Phoenix",
-                        quietStart: "21:00",
-                        quietEnd: "08:30",
-                        graceMinutes: 10
-                      }
-                    : undefined
+                  offerWindow: ev.target.checked ? defaultEnabledOfferWindow(timezoneInput) : undefined
                 })
               }
             />
@@ -6199,7 +6223,11 @@ function StepFields({
       };
       if (mode === "minutes") patchStep(index, { ...cleared, minutes: 300 });
       else if (mode === "until")
-        patchStep(index, { ...cleared, untilTime: "08:30", timezone: browserTimezone() });
+        patchStep(index, {
+          ...cleared,
+          untilTime: "08:30",
+          timezone: resolveFlowEditorTimezone(timezoneInput)
+        });
       else if (mode === "untilDate")
         patchStep(index, { ...cleared, untilDateTemplate: "{{vars.renewal_date}}" });
       else
@@ -6686,6 +6714,7 @@ function StepFields({
         )}
         <CallWindowFields
           value={step.callWindow ?? null}
+          timezoneInput={timezoneInput}
           onChange={(cw) => patchStep(index, { callWindow: cw ?? undefined })}
         />
         <Field
@@ -7576,9 +7605,11 @@ const WEEKDAY_LABELS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
  */
 function CallWindowFields({
   value,
+  timezoneInput,
   onChange
 }: {
   value: CallWindow | null;
+  timezoneInput: FlowEditorTimezoneInput;
   onChange: (v: CallWindow | null) => void;
 }) {
   return (
@@ -7589,14 +7620,7 @@ function CallWindowFields({
           checked={Boolean(value)}
           onChange={(ev) =>
             onChange(
-              ev.target.checked
-                ? {
-                    timezone: browserTimezone(),
-                    start: "08:30",
-                    end: "21:00",
-                    outside: "skip"
-                  }
-                : null
+              ev.target.checked ? defaultEnabledCallWindow(timezoneInput) : null
             )
           }
         />
@@ -7668,9 +7692,11 @@ function CallWindowFields({
 /** Flow-level business-hours window (definition.timeWindow), both editor modes. */
 function TimeWindowFields({
   value,
+  timezoneInput,
   onChange
 }: {
   value: FlowTimeWindow | null;
+  timezoneInput: FlowEditorTimezoneInput;
   onChange: (v: FlowTimeWindow | null) => void;
 }) {
   return (
@@ -7681,9 +7707,7 @@ function TimeWindowFields({
           checked={Boolean(value)}
           onChange={(ev) =>
             onChange(
-              ev.target.checked
-                ? { timezone: browserTimezone(), start: "09:00", end: "17:00" }
-                : null
+              ev.target.checked ? defaultEnabledTimeWindow(timezoneInput) : null
             )
           }
         />

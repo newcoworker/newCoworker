@@ -11,6 +11,7 @@
  */
 
 import { z } from "zod";
+import { FLOW_TIMEZONE_LAST_RESORT } from "@/lib/ai-flows/editor-timezone";
 import {
   McpToolError,
   requireMcpBusinessRole,
@@ -23,7 +24,9 @@ const businessIdField = z
   .string()
   .uuid()
   .optional()
-  .describe("Business the flows belong to. Optional when the account has exactly one business.");
+  .describe(
+    "Business the flows belong to. Optional when the account has exactly one business. The platform admin passes any business id from search_platform_businesses. Omitting this never selects a business this account does not belong to."
+  );
 
 // Same ceiling as the public flow-events endpoint.
 const MCP_FLOW_EVENT_RATE = { interval: 60 * 1000, maxRequests: 120 };
@@ -197,7 +200,9 @@ export const getFlowSchemaTool = defineMcpTool({
       trigger_channels: TRIGGER_CHANNELS,
       voice_only_step_types: VOICE_STEP_TYPES,
       notes:
-        "A definition is { version: 1, trigger, steps: [...] }. Voice-channel triggers may only use the voice-only step types, and vice versa. create_flow/update_flow validate the definition and return precise issues when it is invalid. options.agentInvocable: true lets the TEXTING coworker enroll the customer it is currently texting with into this flow (owner opt-in per flow; default off). Templates render {{vars.<field>}} / {{trigger.<field>}}, and any string value holding a full name can be split in place: {{vars.lead_name.first}} is the first word, {{vars.lead_name.last}} is the rest (empty for single-word values). route_to_team can pin dynamically with agentNameVar: the var's value (an extracted teammate name) is matched against the active roster at run time; empty/none leaves the step un-pinned and an unmatched name falls back to the owner. A calendar trigger may set connectionId (uuid of a connected Google/Microsoft account; omit it to keep the automatic account; never invent a uuid) and perGuest (true runs once per guest). Per-guest runs fill guest_email, guest_name, and guest_phone on both trigger and vars. guest_phone is an E.164 number or \"none\". Text when vars.guest_phone is not none; email vars.guest_email when it is none. Without perGuest, one run per event and those vars stay empty / none.",
+        "A definition is { version: 1, trigger, steps: [...] }. Voice-channel triggers may only use the voice-only step types, and vice versa. create_flow/update_flow validate the definition and return precise issues when it is invalid. options.agentInvocable: true lets the TEXTING coworker enroll the customer it is currently texting with into this flow (owner opt-in per flow; default off). Templates render {{vars.<field>}} / {{trigger.<field>}}, and any string value holding a full name can be split in place: {{vars.lead_name.first}} is the first word, {{vars.lead_name.last}} is the rest (empty for single-word values). route_to_team can pin dynamically with agentNameVar: the var's value (an extracted teammate name) is matched against the active roster at run time; empty/none leaves the step un-pinned and an unmatched name falls back to the owner. A calendar trigger may set connectionId (uuid of a connected Google/Microsoft account; omit it to keep the automatic account; never invent a uuid) and perGuest (true runs once per guest). Per-guest runs fill guest_email, guest_name, and guest_phone on both trigger and vars. guest_phone is an E.164 number or \"none\". Text when vars.guest_phone is not none; email vars.guest_email when it is none. Without perGuest, one run per event and those vars stay empty / none. Timezone fields (timeWindow, quietHours, offerWindow, a schedule or birthday trigger, callWindow, and a sleep untilTime) use the business timezone from get_business. Do not default them to America/Phoenix or to the caller's timezone. When the business has no timezone, use " +
+        FLOW_TIMEZONE_LAST_RESORT +
+        ".",
       json_schema: jsonSchema
     };
   }

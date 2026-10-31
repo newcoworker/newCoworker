@@ -9,6 +9,7 @@ import {
   HQ_QUIET_HOURS,
   HQ_SIGNUP_PATH,
   hqDecayCadence,
+  initialLeadFollowUpTimezone,
   parseLeadFollowUpCadence
 } from "@/lib/follow-up/cadence";
 import { siteUrl } from "@/lib/marketing/site-url";
@@ -63,10 +64,11 @@ export default async function BusinessSettingsPage() {
           initialOnboardingUrl={
             savedCadence?.onboardingUrl ?? (isHq ? siteUrl(HQ_QUESTIONNAIRE_PATH) : "")
           }
-          initialTimezone={
-            savedCadence?.quietHours.timezone ??
-            (isHq ? HQ_QUIET_HOURS.timezone : business.timezone ?? "America/Phoenix")
-          }
+          initialTimezone={initialLeadFollowUpTimezone({
+            savedTimezone: savedCadence?.quietHours.timezone,
+            isHq,
+            businessTimezone: business.timezone
+          })}
           initialResumeAt={
             savedCadence?.quietHours.resumeAt ?? (isHq ? HQ_QUIET_HOURS.resumeAt : "08:00")
           }
