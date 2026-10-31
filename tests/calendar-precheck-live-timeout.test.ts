@@ -120,6 +120,10 @@ describe("booking precheck live calendar timeout", () => {
     expect(fetchMock).not.toHaveBeenCalled();
     expect(result.calendarUnread).toBe(true);
     expect(result.booked).toBe(false);
+    releaseToken("tok");
+    await token;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(fetchMock).not.toHaveBeenCalled();
     const read = bookingPrecheckReadFromFetch({
       configured: true,
       error: null,

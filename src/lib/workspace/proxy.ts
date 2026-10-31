@@ -31,7 +31,7 @@ import { GRAPH_API_BASE_URL } from "@/lib/microsoft/oauth";
 import { getGoogleAccessToken } from "@/lib/google/client";
 import { GOOGLE_API_BASE_URL } from "@/lib/google/oauth";
 import { isDeadNangoWorkspaceTransport } from "./dead-nango";
-import { directProviderRequest } from "./direct-transport";
+import { DirectTransportUnreachable, directProviderRequest } from "./direct-transport";
 import type { WorkspaceLink, WorkspaceProxyArgs, WorkspaceProxyResponse } from "./types";
 
 export type { WorkspaceLink, WorkspaceProxyArgs, WorkspaceProxyResponse } from "./types";
@@ -67,16 +67,26 @@ const DIRECT_CLIENTS: Record<"google" | "microsoft", DirectClient> = {
  * Returns `null` for "no usable connection": no row, a leftover nango row
  * (active or not), or a direct row whose grant is dead.
  */
+function deadlineElapsed(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true;
+}
+
+function timeoutNow(): never {
+  throw new DirectTransportUnreachable("upstream_timeout", "Provider request timed out");
+}
+
 async function directProxy(
   businessId: string,
   link: WorkspaceLink,
   config: WorkspaceProxyArgs
 ): Promise<WorkspaceProxyResponse | null> {
+  if (deadlineElapsed(config.signal)) timeoutNow();
   const row = await getWorkspaceOAuthConnectionByNangoIds(
     businessId,
     link.providerConfigKey,
     link.connectionId
   );
+  if (deadlineElapsed(config.signal)) timeoutNow();
   // A nango row is unusable even when is_active is true. Any other non-direct
   // value is unusable too: only a direct grant has a token we can spend.
   if (!row || isDeadNangoWorkspaceTransport(row.transport) || row.transport !== "direct") {
@@ -85,7 +95,10 @@ async function directProxy(
 
   const client = DIRECT_CLIENTS[providerFromKey(row.provider_config_key)];
 
+  // Token refresh is not tied to the deadline. A refresh that has started
+  // finishes and writes the new token on its own cap. The fetch below does not.
   const accessToken = await client.getAccessToken(row.id);
+  if (deadlineElapsed(config.signal)) timeoutNow();
   if (!accessToken) return null;
 
   return directProviderRequest(client.baseUrl, accessToken, {
@@ -94,7 +107,8 @@ async function directProxy(
     data: config.data,
     params: config.params,
     headers: config.headers,
-    timeoutMs: config.timeoutMs
+    signal: config.signal,
+    timeoutMs: config.signal ? undefined : config.timeoutMs
   });
 }
 

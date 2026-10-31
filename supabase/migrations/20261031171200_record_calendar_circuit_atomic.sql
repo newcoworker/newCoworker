@@ -197,4 +197,5 @@ begin
 end;
 $$;
 
+revoke all on function public.record_calendar_circuit(uuid, text, text, timestamptz) from public, anon, authenticated;
 grant execute on function public.record_calendar_circuit(uuid, text, text, timestamptz) to service_role;

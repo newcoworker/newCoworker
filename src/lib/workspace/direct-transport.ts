@@ -43,8 +43,10 @@ export type DirectRequestSpec = {
   data?: unknown;
   params?: Record<string, string | number | boolean>;
   headers?: Record<string, string>;
-  /** Abort after this many milliseconds. Omitted or invalid keeps the default. */
+  /** Abort after this many milliseconds when `signal` is omitted. */
   timeoutMs?: number;
+  /** When set, this aborts the fetch. No second timer is started. */
+  signal?: AbortSignal;
 };
 
 /**
@@ -172,7 +174,17 @@ export async function directProviderRequest(
   if (hasBody) headers["Content-Type"] = "application/json";
 
   const ac = new AbortController();
-  const timeout = setTimeout(() => ac.abort(), directTransportBudgetMs(spec.timeoutMs));
+  const follow = spec.signal;
+  if (follow?.aborted) {
+    throw new DirectTransportUnreachable("upstream_timeout", "Provider request timed out");
+  }
+  const onAbort = () => ac.abort();
+  if (follow) follow.addEventListener("abort", onAbort, { once: true });
+  // A caller-supplied signal is the deadline. A fresh timer here would
+  // start only once fetch begins, after token refresh, and outlive it.
+  const timeout = follow
+    ? null
+    : setTimeout(() => ac.abort(), directTransportBudgetMs(spec.timeoutMs));
   try {
     const res = await fetch(url, {
       method,
@@ -191,6 +203,7 @@ export async function directProviderRequest(
       aborted ? "Provider request timed out" : "Provider unreachable"
     );
   } finally {
-    clearTimeout(timeout);
+    if (timeout) clearTimeout(timeout);
+    follow?.removeEventListener("abort", onAbort);
   }
 }

@@ -3,6 +3,7 @@
  * lose increments, and a timeout must not replace a half-open probe.
  */
 import { beforeAll, describe, expect, it } from "vitest";
+import { Client } from "pg";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { seedBusiness, serviceDb, SUPABASE_URL } from "./harness";
 import { useLocalStackEnv } from "./guarded-fetch";
@@ -36,6 +37,56 @@ async function noteTimeout(businessId: string, now: string) {
 }
 
 describe("calendar circuit timeout lock", () => {
+  it("is not executable by anon or authenticated, and the table has no tenant policy", async () => {
+    const url = process.env.ITEST_DB_URL;
+    if (!url) {
+      throw new Error(
+        "ITEST_DB_URL is not set. Privilege checks need the session-mode database URL from supabase status (port 54322)."
+      );
+    }
+    const client = new Client({ connectionString: url });
+    await client.connect();
+    try {
+      const { rows } = await client.query<{
+        rls: boolean;
+        anon_exec: boolean;
+        auth_exec: boolean;
+        service_exec: boolean;
+        public_exec: boolean;
+        policies: string;
+        anon_select: boolean;
+        auth_select: boolean;
+      }>(
+        `select c.relrowsecurity as rls,
+                has_function_privilege('anon', 'public.record_calendar_circuit(uuid,text,text,timestamptz)', 'execute') as anon_exec,
+                has_function_privilege('authenticated', 'public.record_calendar_circuit(uuid,text,text,timestamptz)', 'execute') as auth_exec,
+                has_function_privilege('service_role', 'public.record_calendar_circuit(uuid,text,text,timestamptz)', 'execute') as service_exec,
+                (p.proacl::text ~ '(^|[{,])=X/') as public_exec,
+                (select count(*) from pg_policies where schemaname = 'public' and tablename = 'calendar_circuit_breakers')::text as policies,
+                has_table_privilege('anon', 'public.calendar_circuit_breakers', 'select') as anon_select,
+                has_table_privilege('authenticated', 'public.calendar_circuit_breakers', 'select') as auth_select
+           from pg_class c
+           join pg_namespace n on n.oid = c.relnamespace
+           join pg_proc p on p.proname = 'record_calendar_circuit'
+           join pg_namespace pn on pn.oid = p.pronamespace and pn.nspname = 'public'
+          where n.nspname = 'public' and c.relname = 'calendar_circuit_breakers'`
+      );
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toEqual({
+        rls: true,
+        anon_exec: false,
+        auth_exec: false,
+        service_exec: true,
+        public_exec: false,
+        policies: "0",
+        anon_select: false,
+        auth_select: false
+      });
+    } finally {
+      await client.end();
+    }
+  });
+
   it("matches the in-process timeout rules, then serializes a burst", async () => {
     const businessId = await seedBusiness(db, "Circuit timeout lockstep");
     let view = emptyCircuit();

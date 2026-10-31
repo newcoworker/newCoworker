@@ -107,19 +107,20 @@ function withCallGate(deps?: SearchDeps): SearchDeps & { callGate: CallGate } {
 /**
  * One live provider attempt under the shared cap.
  *
- * The deadline covers everything inside `run`, including the connection
- * lookup and token refresh, not only the provider HTTP call. When it
- * elapses the slot is released and the error is the same upstream timeout
- * the search already treats as an unread calendar.
+ * The deadline covers the connection lookup and the wait for a token.
+ * Its AbortSignal is the only thing that cancels the provider fetch.
+ * Token refresh is not aborted: a refresh already started finishes on
+ * its own cap, and the fetch is not started once this signal has aborted.
  */
 async function limitedProviderCall<T>(
   deps: SearchDeps & { callGate: CallGate },
-  run: (timeoutMs: number) => Promise<T>
+  run: (timeoutMs: number, signal: AbortSignal) => Promise<T>
 ): Promise<T> {
   const timeoutMs = deps.providerCallTimeoutMs ?? CALENDAR_PROVIDER_CALL_TIMEOUT_MS;
   await deps.callGate.acquire();
+  const ac = new AbortController();
   const gate: { timer: ReturnType<typeof setTimeout> | undefined } = { timer: undefined };
-  const attempt = run(timeoutMs).then(
+  const attempt = run(timeoutMs, ac.signal).then(
     (value) => ({ ok: true as const, value }),
     (error: unknown) => ({ ok: false as const, error })
   );
@@ -129,6 +130,7 @@ async function limitedProviderCall<T>(
       attempt,
       new Promise<never>((_, reject) => {
         gate.timer = setTimeout(() => {
+          ac.abort();
           reject(
             new DirectTransportUnreachable("upstream_timeout", "Provider request timed out")
           );
@@ -340,11 +342,11 @@ async function listAccountCalendars(
           : (cursor ?? "/v1.0/me/calendars?$top=100");
       const res = await limitedProviderCall(
         deps,
-        (timeoutMs): ReturnType<typeof workspaceProxyStatusForBusiness> =>
+        (_timeoutMs, signal): ReturnType<typeof workspaceProxyStatusForBusiness> =>
           workspaceProxyStatusForBusiness(businessId, link, {
             endpoint,
             method: "GET",
-            timeoutMs
+            signal
           })
       );
       if (!res) {
@@ -457,16 +459,16 @@ async function fetchOneCalendarLive(
     providerConfigKey: connection.providerConfigKey
   };
   try {
-    // Direct Google or Graph. The deadline above includes token refresh.
-    // timeoutMs also aborts this HTTP call and its body. A leftover nango
-    // row never leaves the proxy.
+    // Direct Google or Graph. `signal` is the search deadline. It cancels
+    // this fetch and does not start a new timer after token refresh.
+    // A leftover nango row never leaves the proxy.
     const res = await limitedProviderCall(
       deps,
-      (timeoutMs): ReturnType<typeof workspaceProxyForBusiness> =>
+      (_timeoutMs, signal): ReturnType<typeof workspaceProxyForBusiness> =>
         workspaceProxyForBusiness(businessId, link, {
           endpoint: eventsEndpoint(provider, calendarId, timeMin, timeMax),
           method: "GET",
-          timeoutMs,
+          signal,
           ...(provider === "microsoft" ? { headers: GRAPH_UTC_HEADERS } : {})
         })
     );
@@ -587,7 +589,7 @@ async function fetchCaldavPageLive(
     const creds = { serverUrl: row.server_url, username: row.username, password: row.password };
     const events = await limitedProviderCall(
       deps,
-      (): ReturnType<typeof fetchCaldavEvents> =>
+      (_timeoutMs, _signal): ReturnType<typeof fetchCaldavEvents> =>
         fetchCaldavEvents(creds, calendarUrl, windowStart, windowEnd)
     );
     return {

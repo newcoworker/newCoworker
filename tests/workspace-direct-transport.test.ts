@@ -286,6 +286,53 @@ describe("directProviderRequest", () => {
     }
   });
 
+  it("does not fetch when the caller signal is already aborted", async () => {
+    const ac = new AbortController();
+    ac.abort();
+    const err = await directProviderRequest(BASE, TOKEN, { endpoint: "/x", signal: ac.signal }).catch(
+      (e: unknown) => e
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(err).toBeInstanceOf(DirectTransportUnreachable);
+    expect((err as DirectTransportUnreachable).code).toBe("upstream_timeout");
+  });
+
+  it("cancels the fetch when the caller signal aborts, without a second timer", async () => {
+    vi.useFakeTimers();
+    try {
+      let signal: AbortSignal | undefined;
+      fetchMock.mockImplementation((_url: string, init: RequestInit) => {
+        signal = init.signal as AbortSignal;
+        return new Promise((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => {
+            const err = new Error("aborted");
+            err.name = "AbortError";
+            reject(err);
+          });
+        });
+      });
+      const ac = new AbortController();
+      const pending = directProviderRequest(BASE, TOKEN, {
+        endpoint: "/x",
+        signal: ac.signal,
+        timeoutMs: 60_000
+      });
+      const settled = pending.then(
+        () => "ok",
+        (err: unknown) => err
+      );
+      await Promise.resolve();
+      expect(signal?.aborted).toBe(false);
+      ac.abort();
+      const err = await settled;
+      expect(err).toBeInstanceOf(DirectTransportUnreachable);
+      expect((err as DirectTransportUnreachable).code).toBe("upstream_timeout");
+      expect(signal?.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("aborts a slow body with the same timer as the headers", async () => {
     vi.useFakeTimers();
     try {

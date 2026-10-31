@@ -47,10 +47,11 @@ is inside its TTL.
 
 Account lists and event reads in one search share a cap of 4
 (`CALENDAR_SEARCH_CONCURRENCY`). Each attempt has a 2.5s deadline
-(`CALENDAR_PROVIDER_CALL_TIMEOUT_MS`) around the connection lookup, token
-refresh, HTTP call, and body. The slot is released when that elapses.
-The HTTP socket uses the same budget. A token refresh already in flight
-still ends on its own cap and does not keep the slot. The platform logs
+(`CALENDAR_PROVIDER_CALL_TIMEOUT_MS`) around the connection lookup and the
+wait for a token. That deadline's AbortSignal is what cancels the provider
+fetch. No second timer starts when the fetch begins. A token refresh is
+not aborted: it finishes on its own cap, and a fetch is not started once
+the deadline has fired. The slot is released when the deadline elapses. The platform logs
 `booking precheck finished` with `latencyMs` and `providerCalls` (list
 pages, event pages, and CalDAV reads, including timeouts). Info lines are
 sampled. Unread and thrown checks always warn. The worker logs

@@ -21,7 +21,6 @@ import { getActiveCaldavConnection } from "@/lib/db/caldav-connections";
 import { fetchCaldavEvents } from "@/lib/caldav/client";
 import { listEventReadConnections } from "@/lib/calendar-tools/busy-source-store";
 import {
-  CALENDAR_PROVIDER_CALL_TIMEOUT_MS,
   CALENDAR_SEARCH_CONCURRENCY,
   searchOneReadConnection,
   searchWorkspaceCalendars
@@ -1101,12 +1100,12 @@ describe("calendar search concurrency and timeout", () => {
     expect(workspaceProxyForBusiness).toHaveBeenCalledWith(
       BIZ,
       expect.anything(),
-      expect.objectContaining({ timeoutMs: CALENDAR_PROVIDER_CALL_TIMEOUT_MS })
+      expect.objectContaining({ signal: expect.any(AbortSignal) })
     );
     expect(workspaceProxyStatusForBusiness).toHaveBeenCalledWith(
       BIZ,
       expect.anything(),
-      expect.objectContaining({ timeoutMs: CALENDAR_PROVIDER_CALL_TIMEOUT_MS })
+      expect.objectContaining({ signal: expect.any(AbortSignal) })
     );
   });
 
@@ -1131,7 +1130,7 @@ describe("calendar search concurrency and timeout", () => {
     expect(workspaceProxyForBusiness).toHaveBeenCalledWith(
       BIZ,
       expect.anything(),
-      expect.objectContaining({ timeoutMs: 80 })
+      expect.objectContaining({ signal: expect.any(AbortSignal) })
     );
   });
 
