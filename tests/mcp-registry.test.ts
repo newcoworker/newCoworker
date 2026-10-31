@@ -56,6 +56,7 @@ describe("allMcpTools", () => {
         "get_sms_thread",
         "list_agents",
         "list_businesses",
+        "search_platform_businesses",
         "list_call_transcripts",
         "list_employees",
         "list_flows",
@@ -154,6 +155,30 @@ describe("authFromContext", () => {
 
   it("does not accept the pre-2.x top-level authInfo shape", () => {
     expect(authFromContext({ authInfo: { extra: { userId: "u1", email: "a@b.c" } } })).toBeNull();
+  });
+
+  it("drops a client-supplied admin flag and view-as pin", () => {
+    // The bearer extra is written by the route from the verified token.
+    // A caller who stuffs isAdmin or adminViewAsBusinessId into that object
+    // must not arrive on the tool as an admin or as a view-as session.
+    const other = "33333333-3333-4333-8333-333333333333";
+    expect(
+      authFromContext({
+        http: {
+          authInfo: {
+            extra: {
+              userId: "u1",
+              email: "a@b.c",
+              client: "claude",
+              isAdmin: true,
+              admin: true,
+              adminViewAsBusinessId: other,
+              "x-platform-admin": "true"
+            }
+          }
+        }
+      })
+    ).toEqual({ userId: "u1", email: "a@b.c", client: "claude" });
   });
 
   it("returns null for missing or malformed identities", () => {

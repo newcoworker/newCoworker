@@ -17,6 +17,7 @@ import {
   toAuthUser,
   type McpAuthUser
 } from "@/lib/mcp/auth";
+import { isMcpConnectorPlatformAdmin } from "@/lib/mcp/admin-scope";
 import { defineMcpTool, TOOL_BEHAVIOR } from "@/lib/mcp/tooling";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { normalizeContactNumber } from "@/lib/telnyx/format";
@@ -33,7 +34,7 @@ const businessIdField = z
   .uuid()
   .optional()
   .describe(
-    "Business to operate on. Optional when the account has exactly one business; otherwise call list_businesses first."
+    "Business to operate on. Optional when the account has exactly one business; otherwise call list_businesses first. The platform admin passes any business id from search_platform_businesses. Omitting this never selects a business this account does not belong to."
   );
 
 /** Coerce owner-typed phone input to E.164 / short code, or refuse. */
@@ -58,7 +59,7 @@ export const listBusinessesTool = defineMcpTool({
     )
   }),
   description:
-    "List every New Coworker business this account can access, with the caller's role on each (owner, manager, or staff). Call this first when other tools report the account has multiple businesses.",
+    "List every New Coworker business this account can access, with the caller's role on each (owner, manager, or staff). Call this first when other tools report the account has multiple businesses. This list is membership only. The platform admin finds any other business with search_platform_businesses, then passes that business_id.", // pragma: allowlist secret
   schema: {},
   handler: async (_args, auth: McpAuthUser) => {
     const { listAccessibleBusinesses } = await import("@/lib/dashboard/active-business");
@@ -70,6 +71,92 @@ export const listBusinessesTool = defineMcpTool({
         tier: b.tier,
         role: b.role
       }))
+    };
+  }
+});
+
+const PLATFORM_BUSINESS_LIMIT_DEFAULT = 20;
+const PLATFORM_BUSINESS_LIMIT_MAX = 25;
+const BUSINESS_UUID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function platformBusinessLimit(limit: number | undefined): number {
+  return Math.min(
+    PLATFORM_BUSINESS_LIMIT_MAX,
+    Math.max(1, Math.trunc(limit ?? PLATFORM_BUSINESS_LIMIT_DEFAULT))
+  );
+}
+
+/** LIKE-escape `\`, `%`, and `_` so a name fragment matches literally. */
+function escapeIlike(raw: string): string {
+  return raw.replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_");
+}
+
+async function queryPlatformBusinesses(
+  query: string,
+  limit: number
+): Promise<Array<{ id: string; name: string | null }>> {
+  const { createSupabaseServiceClient } = await import("@/lib/supabase/server");
+  const db = await createSupabaseServiceClient();
+  const base = () =>
+    db.from("businesses").select("id, name").order("name", { ascending: true }).limit(limit);
+  const result = BUSINESS_UUID.test(query)
+    ? await base().eq("id", query)
+    : await base().ilike("name", `%${escapeIlike(query)}%`);
+  if (result.error) {
+    const { logger } = await import("@/lib/logger");
+    logger.warn("mcp platform business search failed", { error: result.error.message });
+    throw new McpToolError("Could not search businesses. Try again shortly.");
+  }
+  return (result.data ?? []) as Array<{ id: string; name: string | null }>;
+}
+
+export const searchPlatformBusinessesTool = defineMcpTool({
+  name: "search_platform_businesses",
+  title: "Find any business",
+  annotations: TOOL_BEHAVIOR.readLocal,
+  outputSchema: z.object({
+    businesses: z.array(
+      z.object({
+        business_id: z.string(),
+        name: z.string().nullable()
+      })
+    ),
+    truncated: z.boolean()
+  }),
+  description:
+    "Find businesses on the platform by name or id. Platform admin only (the ADMIN_EMAIL login on this connector). Returns business_id and name. Pass business_id to other tools (list_flows, repace_flow_drip, and the rest) to act on that business. Omitting business_id on those tools still uses only a business this account belongs to. Refused for every other login.",
+  schema: {
+    query: z
+      .string()
+      .trim()
+      .min(1)
+      .max(80)
+      .describe("A business name fragment, or a full business id."),
+    limit: z
+      .number()
+      .int()
+      .min(1)
+      .max(PLATFORM_BUSINESS_LIMIT_MAX)
+      .optional()
+      .describe(
+        `How many to return. Default ${PLATFORM_BUSINESS_LIMIT_DEFAULT}, max ${PLATFORM_BUSINESS_LIMIT_MAX}.`
+      )
+  },
+  handler: async (args, auth) => {
+    if (!isMcpConnectorPlatformAdmin(auth)) {
+      throw new McpToolError(
+        "Only the platform admin can search every business. Call list_businesses for the businesses on this account."
+      );
+    }
+    const cap = platformBusinessLimit(args.limit);
+    const rows = await queryPlatformBusinesses(args.query, cap + 1);
+    return {
+      businesses: rows.slice(0, cap).map((row) => ({
+        business_id: row.id,
+        name: row.name
+      })),
+      truncated: rows.length > cap
     };
   }
 });
@@ -489,6 +576,7 @@ export const listTasksTool = defineMcpTool({
 
 export const readTools = [
   listBusinessesTool,
+  searchPlatformBusinessesTool,
   getBusinessTool,
   searchContactsTool,
   getContactTool,

@@ -15,6 +15,10 @@ vi.mock("@/lib/mcp/auth", async (importOriginal) => {
 vi.mock("@/lib/db/business-members", () => ({
   getBusinessRoleForEmail: vi.fn()
 }));
+vi.mock("@/lib/admin/audit", () => ({
+  logAdminAction: vi.fn(async () => undefined)
+}));
+
 vi.mock("@/lib/db/system-logs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/db/system-logs")>();
   return {
@@ -23,7 +27,9 @@ vi.mock("@/lib/db/system-logs", async (importOriginal) => {
   };
 });
 
+import { logAdminAction } from "@/lib/admin/audit";
 import { McpToolError, requireMcpBusinessRole, resolveMcpBusinessId } from "@/lib/mcp/auth";
+import { runMcpTool } from "@/lib/mcp/tooling";
 import { getBusinessRoleForEmail } from "@/lib/db/business-members";
 import { listSystemLogsAll } from "@/lib/db/system-logs";
 import { HQ_BUSINESS_ID } from "@/lib/vps/shared-hardware";
@@ -135,6 +141,47 @@ describe("list_system_logs authz", () => {
       /don't have permission/
     );
     expect(listSystemLogsAll).not.toHaveBeenCalled();
+  });
+
+  it("a platform admin HQ owner audits a fleet read and a read of another tenant", async () => {
+    process.env.ADMIN_EMAIL = "owner@hq.test";
+    vi.mocked(getBusinessRoleForEmail).mockImplementation(async (id: string) =>
+      id === HQ_BUSINESS_ID ? "owner" : null
+    );
+    const admin = { ...AUTH, client: "claude" as const };
+    const fleet = await runMcpTool(listSystemLogsTool, {}, admin);
+    expect(fleet.isError).toBeUndefined();
+    expect(fleet.content[0].text).toContain("fleet-wide");
+    expect(logAdminAction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: "mcp_cross_business",
+        businessId: null,
+        detail: expect.objectContaining({ tool: "list_system_logs", fleet: true })
+      })
+    );
+
+    vi.mocked(logAdminAction).mockClear();
+    await runMcpTool(listSystemLogsTool, { business_id: OTHER_BIZ }, admin);
+    expect(logAdminAction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: "mcp_cross_business",
+        businessId: OTHER_BIZ,
+        detail: expect.objectContaining({ tool: "list_system_logs", fleet: false })
+      })
+    );
+
+    vi.mocked(logAdminAction).mockClear();
+    await runMcpTool(listSystemLogsTool, { business_id: HQ_BUSINESS_ID }, admin);
+    expect(logAdminAction).not.toHaveBeenCalled();
+    delete process.env.ADMIN_EMAIL;
+  });
+
+  it("an HQ owner who is not the platform admin does not write the cross-business audit", async () => {
+    process.env.ADMIN_EMAIL = "someone-else@example.com";
+    vi.mocked(getBusinessRoleForEmail).mockResolvedValue("owner");
+    await runTool(listSystemLogsTool, {}, { ...AUTH, client: "claude" });
+    expect(logAdminAction).not.toHaveBeenCalled();
+    delete process.env.ADMIN_EMAIL;
   });
 });
 

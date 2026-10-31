@@ -1,0 +1,614 @@
+/**
+ * A login can act on another business only when it is the platform admin.
+ *
+ * The matrix is every plan tier (`PLAN_TIERS`), every business role
+ * (`BUSINESS_ROLES`: owner, manager, staff; there is no separate admin or
+ * member role), every subscription status, whether billing is paused, and
+ * every business status. A new tier added to `PLAN_TIERS` is refused here
+ * without another hand-written list. Subscription and business statuses are
+ * checked exhaustively against the row types, so a new status fails the build
+ * until this file names it.
+ *
+ * The caller's own tier, role, and standing are visible to the gate (on the
+ * accessible-business row, on the auth user metadata, and on a forged
+ * isAdmin field). None of them authorize another tenant.
+ */
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
+
+const ids = vi.hoisted(() => ({
+  own: "11111111-1111-4111-8111-111111111111",
+  other: "22222222-2222-4222-8222-222222222222",
+  flow: "33333333-3333-4333-8333-333333333333",
+  role: "owner" as string
+}));
+
+const session = vi.hoisted(() => ({
+  user: null as Record<string, unknown> | null
+}));
+
+const dbState = vi.hoisted(() => ({
+  mode: "ok" as "ok" | "missing" | "error",
+  queries: 0
+}));
+
+vi.mock("@/lib/supabase/server", () => ({
+  createSupabaseServerClient: vi.fn(async () => ({
+    auth: {
+      getUser: async () => ({
+        data: { user: session.user },
+        error: session.user ? null : { message: "signed out" }
+      })
+    }
+  })),
+  createSupabaseServiceClient: vi.fn(async () => ({
+    from: () => {
+      dbState.queries += 1;
+      const state = { eq: "" };
+      const chain: Record<string, unknown> = {};
+      const self = () => chain;
+      chain.select = vi.fn(self);
+      chain.order = vi.fn(self);
+      chain.limit = vi.fn(self);
+      chain.eq = vi.fn((_col: string, value: string) => {
+        state.eq = value;
+        return chain;
+      });
+      chain.ilike = vi.fn(self);
+      chain.maybeSingle = vi.fn(async () => {
+        if (dbState.mode === "error") return { data: null, error: { message: "db down" } };
+        if (dbState.mode === "missing") return { data: null, error: null };
+        if (state.eq === ids.other) return { data: { id: ids.other, name: "Other Co" }, error: null };
+        if (state.eq === ids.own) return { data: { id: ids.own, name: "Own Co" }, error: null };
+        return { data: null, error: null };
+      });
+      chain.then = (resolve: (value: unknown) => unknown) =>
+        Promise.resolve({
+          data: dbState.mode === "error" ? null : [{ id: state.eq || ids.other, name: "Other Co" }],
+          error: dbState.mode === "error" ? { message: "db down" } : null
+        }).then(resolve);
+      return chain;
+    }
+  }))
+}));
+
+vi.mock("@/lib/db/business-members", () => ({
+  getBusinessRoleForEmail: vi.fn()
+}));
+
+vi.mock("@/lib/dashboard/active-business", () => ({
+  listAccessibleBusinesses: vi.fn()
+}));
+
+vi.mock("@/lib/logger", () => ({
+  logger: { warn: vi.fn(), error: vi.fn(), info: vi.fn(), debug: vi.fn() }
+}));
+
+vi.mock("@/lib/mcp/connector-status", () => ({
+  recordMcpConnectorSeen: vi.fn(async () => undefined)
+}));
+
+vi.mock("@/lib/admin/audit", () => ({
+  logAdminAction: vi.fn(async () => undefined)
+}));
+
+vi.mock("@/lib/ai-flows/db", () => ({
+  listAiFlows: vi.fn(),
+  repaceFlowDrip: vi.fn(),
+  cancelQueuedFlowRuns: vi.fn()
+}));
+
+vi.mock("@/lib/customer-memory/db", () => ({
+  listCustomerMemories: vi.fn(async () => [])
+}));
+
+import { POST as REPAGE } from "@/app/api/aiflows/[id]/repace/route";
+import { POST as CANCEL } from "@/app/api/aiflows/[id]/cancel-queued/route";
+import { logAdminAction } from "@/lib/admin/audit";
+import { getBusinessRoleForEmail } from "@/lib/db/business-members";
+import type { BusinessRow } from "@/lib/db/businesses";
+import type { SubscriptionRow } from "@/lib/db/subscriptions";
+import { listAccessibleBusinesses } from "@/lib/dashboard/active-business";
+import { BUSINESS_ROLES, type BusinessRole } from "@/lib/authz/policy";
+import { PLAN_TIERS, type PlanTier } from "@/lib/plans/tier";
+import { auditMcpAdminCrossBusiness } from "@/lib/mcp/admin-scope";
+import { authFromContext } from "@/lib/mcp/registry";
+import { recordMcpConnectorSeen } from "@/lib/mcp/connector-status";
+import type { McpAuthUser } from "@/lib/mcp/auth";
+import { defineMcpTool, runMcpTool, TOOL_BEHAVIOR } from "@/lib/mcp/tooling";
+import { flowTools, listFlowsTool } from "@/lib/mcp/tools/flows";
+import { searchTool } from "@/lib/mcp/tools/search";
+import { cancelQueuedFlowRuns, listAiFlows, repaceFlowDrip } from "@/lib/ai-flows/db";
+import { listCustomerMemories } from "@/lib/customer-memory/db";
+import { runTool } from "./helpers/run-mcp-tool";
+
+const OWN = ids.own;
+const OTHER = ids.other;
+const FLOW = ids.flow;
+const MEMBER = "member@example.com";
+const ADMIN = "platform-admin@example.com";
+const REFUSAL =
+  "You don't have permission to do that on this business. Ask the business owner to adjust your team role.";
+
+const SUBSCRIPTION_STATUSES = ["active", "past_due", "canceled", "pending"] as const;
+type _MissingSub = Exclude<SubscriptionRow["status"], (typeof SUBSCRIPTION_STATUSES)[number]>;
+const subscriptionStatusesCovered: _MissingSub extends never ? true : never = true;
+
+const BUSINESS_STATUSES = ["online", "offline", "high_load", "wiped"] as const;
+type _MissingBiz = Exclude<BusinessRow["status"], (typeof BUSINESS_STATUSES)[number]>;
+const businessStatusesCovered: _MissingBiz extends never ? true : never = true;
+
+const PAUSED = [false, true] as const;
+
+type Posture = {
+  tier: PlanTier;
+  role: BusinessRole;
+  subscriptionStatus: (typeof SUBSCRIPTION_STATUSES)[number];
+  isPaused: boolean;
+  businessStatus: (typeof BUSINESS_STATUSES)[number];
+};
+
+const CASES: Posture[] = PLAN_TIERS.flatMap((tier) =>
+  BUSINESS_ROLES.flatMap((role) =>
+    SUBSCRIPTION_STATUSES.flatMap((subscriptionStatus) =>
+      PAUSED.flatMap((isPaused) =>
+        BUSINESS_STATUSES.map((businessStatus) => ({
+          tier,
+          role,
+          subscriptionStatus,
+          isPaused,
+          businessStatus
+        }))
+      )
+    )
+  )
+);
+
+function flowTool(name: string) {
+  const tool = flowTools.find((item) => item.name === name);
+  if (!tool) throw new Error(`missing flow tool ${name}`);
+  return tool;
+}
+
+const repace = flowTool("repace_flow_drip");
+const cancel = flowTool("cancel_queued_flow_runs");
+
+function memberAuth(extra: Record<string, unknown> = {}): McpAuthUser {
+  return {
+    userId: "user-1",
+    email: MEMBER,
+    client: "claude",
+    isAdmin: true,
+    ...extra
+  } as McpAuthUser;
+}
+
+function signIn(posture: Posture) {
+  session.user = {
+    id: "user-1",
+    email: MEMBER,
+    phone: "",
+    email_confirmed_at: "2026-01-01T00:00:00.000Z",
+    user_metadata: {
+      tier: posture.tier,
+      role: posture.role,
+      subscription_status: posture.subscriptionStatus,
+      is_paused: posture.isPaused,
+      business_status: posture.businessStatus
+    },
+    app_metadata: { is_admin: true, role: "service_role", tier: posture.tier }
+  };
+  vi.mocked(listAccessibleBusinesses).mockResolvedValue([
+    {
+      businessId: OWN,
+      name: "Own Co",
+      tier: posture.tier,
+      role: posture.role,
+      created_at: "2026-01-01T00:00:00.000Z",
+      status: posture.businessStatus,
+      is_paused: posture.isPaused,
+      subscription_status: posture.subscriptionStatus
+    } as never
+  ]);
+}
+
+function post(path: string, businessId: string) {
+  return new Request(`http://localhost/api/aiflows/${FLOW}/${path}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-platform-admin": "true",
+      "x-admin-email": ADMIN,
+      "x-ncw-is-admin": "1"
+    },
+    body: JSON.stringify({ businessId, isAdmin: true, admin: true, includeInFlight: true })
+  });
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  ids.role = "owner";
+  dbState.mode = "ok";
+  dbState.queries = 0;
+  session.user = null;
+  process.env.ADMIN_EMAIL = ADMIN;
+  vi.mocked(getBusinessRoleForEmail).mockImplementation(async (businessId: string) => {
+    if (businessId === OWN) return ids.role as BusinessRole;
+    return null;
+  });
+  vi.mocked(recordMcpConnectorSeen).mockResolvedValue(undefined);
+  vi.mocked(logAdminAction).mockResolvedValue(undefined);
+  vi.mocked(listAiFlows).mockResolvedValue([]);
+  vi.mocked(repaceFlowDrip).mockResolvedValue({ flowId: FLOW, updated: 1, skipped: 0 });
+  vi.mocked(cancelQueuedFlowRuns).mockResolvedValue(1);
+  vi.mocked(listCustomerMemories).mockResolvedValue([]);
+});
+
+describe("the posture matrix", () => {
+  it("names every tier, role, subscription status, pause flag, and business status", () => {
+    expect(subscriptionStatusesCovered).toBe(true);
+    expect(businessStatusesCovered).toBe(true);
+    expect(new Set(CASES.map((c) => c.tier))).toEqual(new Set(PLAN_TIERS));
+    expect(new Set(CASES.map((c) => c.role))).toEqual(new Set(BUSINESS_ROLES));
+    expect(new Set(CASES.map((c) => c.subscriptionStatus))).toEqual(new Set(SUBSCRIPTION_STATUSES));
+    expect(new Set(CASES.map((c) => c.businessStatus))).toEqual(new Set(BUSINESS_STATUSES));
+    expect(CASES).toHaveLength(
+      PLAN_TIERS.length *
+        BUSINESS_ROLES.length *
+        SUBSCRIPTION_STATUSES.length *
+        BUSINESS_STATUSES.length *
+        PAUSED.length
+    );
+  });
+
+  it.each(CASES)(
+    "$tier $role $subscriptionStatus paused=$isPaused $businessStatus cannot reach another business",
+    async (posture) => {
+      ids.role = posture.role;
+      signIn(posture);
+      const auth = memberAuth();
+
+      await expect(
+        runTool(repace, { business_id: OTHER, flow_id: FLOW }, auth)
+      ).rejects.toThrow(REFUSAL);
+      await expect(
+        runTool(cancel, { business_id: OTHER, flow_id: FLOW, include_in_flight: true }, auth)
+      ).rejects.toThrow(REFUSAL);
+      await expect(runTool(listFlowsTool, { business_id: OTHER }, auth)).rejects.toThrow(REFUSAL);
+      await expect(runTool(searchTool, { query: "Ada", business_id: OTHER }, auth)).resolves.toEqual({
+        results: []
+      });
+
+      expect((await REPAGE(post("repace", OTHER), { params: Promise.resolve({ id: FLOW }) })).status).toBe(
+        403
+      );
+      expect(
+        (await CANCEL(post("cancel-queued", OTHER), { params: Promise.resolve({ id: FLOW }) })).status
+      ).toBe(403);
+
+      expect(repaceFlowDrip).not.toHaveBeenCalled();
+      expect(cancelQueuedFlowRuns).not.toHaveBeenCalled();
+      expect(listAiFlows).not.toHaveBeenCalled();
+      expect(listCustomerMemories).not.toHaveBeenCalled();
+      expect(logAdminAction).not.toHaveBeenCalled();
+      expect(getBusinessRoleForEmail).toHaveBeenCalledWith(OTHER, MEMBER);
+    }
+  );
+});
+
+describe("their own business still works", () => {
+  it.each(PLAN_TIERS)("an owner on %s can re-pace and list their own flows", async (tier) => {
+    ids.role = "owner";
+    signIn({
+      tier,
+      role: "owner",
+      subscriptionStatus: "active",
+      isPaused: false,
+      businessStatus: "online"
+    });
+    const auth = memberAuth();
+    await expect(runTool(repace, { business_id: OWN, flow_id: FLOW }, auth)).resolves.toMatchObject({
+      updated: 1
+    });
+    expect(repaceFlowDrip).toHaveBeenCalledWith({ businessId: OWN, flowId: FLOW });
+    await runTool(listFlowsTool, { business_id: OWN }, auth);
+    expect(listAiFlows).toHaveBeenCalledWith(OWN);
+    expect(logAdminAction).not.toHaveBeenCalled();
+  });
+
+  it("a paused, canceled, wiped owner can still re-pace their own flow through the route", async () => {
+    ids.role = "owner";
+    const posture: Posture = {
+      tier: "starter",
+      role: "owner",
+      subscriptionStatus: "canceled",
+      isPaused: true,
+      businessStatus: "wiped"
+    };
+    signIn(posture);
+    const res = await REPAGE(post("repace", OWN), { params: Promise.resolve({ id: FLOW }) });
+    expect(res.status).toBe(200);
+    expect(repaceFlowDrip).toHaveBeenCalledWith({ businessId: OWN, flowId: FLOW });
+    // The forged app_metadata is_admin flag is not what allowed this.
+    expect(getBusinessRoleForEmail).toHaveBeenCalledWith(OWN, MEMBER);
+  });
+
+  it("a manager can re-pace their own flow and a staff seat cannot", async () => {
+    ids.role = "manager";
+    signIn({
+      tier: "standard",
+      role: "manager",
+      subscriptionStatus: "past_due",
+      isPaused: false,
+      businessStatus: "offline"
+    });
+    await runTool(repace, { business_id: OWN, flow_id: FLOW }, memberAuth());
+    expect(repaceFlowDrip).toHaveBeenCalled();
+
+    vi.mocked(repaceFlowDrip).mockClear();
+    ids.role = "staff";
+    await expect(runTool(repace, { business_id: OWN, flow_id: FLOW }, memberAuth())).rejects.toThrow(
+      REFUSAL
+    );
+    expect(repaceFlowDrip).not.toHaveBeenCalled();
+  });
+});
+
+describe("only the verified platform admin crosses businesses", () => {
+  const admin: McpAuthUser = {
+    userId: "admin-1",
+    email: "Platform-Admin@example.com",
+    client: "claude"
+  };
+
+  it("re-paces, cancels, lists, and searches the named business, and audits the call", async () => {
+    const result = await runMcpTool(
+      repace,
+      {
+        business_id: OTHER,
+        flow_id: FLOW,
+        phone: "+15555550123",
+        definition: { steps: [] },
+        include_in_flight: true,
+        limit: 3,
+        note: null,
+        meta: { a: 1 },
+        blob: "x".repeat(90)
+      },
+      admin
+    );
+    expect(repaceFlowDrip).toHaveBeenCalledWith({ businessId: OTHER, flowId: FLOW });
+    expect(result.structuredContent).toEqual({ flow_id: FLOW, updated: 1, skipped: 0 });
+    expect(result.content[0].text).toContain(`Acted on business "Other Co" (${OTHER}).`);
+    expect(result.content[0].text).not.toContain("+15555550123");
+    expect(recordMcpConnectorSeen).not.toHaveBeenCalled();
+    expect(logAdminAction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        adminEmail: "Platform-Admin@example.com",
+        action: "mcp_cross_business",
+        businessId: OTHER,
+        detail: expect.objectContaining({
+          actorUserId: "admin-1",
+          tool: "repace_flow_drip",
+          businessName: "Other Co",
+          fleet: false,
+          argsSummary: {
+            business_id: OTHER,
+            flow_id: FLOW,
+            phone: "[redacted]",
+            definition: "[redacted]",
+            include_in_flight: true,
+            limit: 3,
+            note: null,
+            meta: "[omitted]",
+            blob: `${"x".repeat(77)}...`
+          }
+        })
+      })
+    );
+
+    await runTool(cancel, { business_id: OTHER, flow_id: FLOW, include_in_flight: true }, admin);
+    expect(cancelQueuedFlowRuns).toHaveBeenCalledWith({
+      businessId: OTHER,
+      flowId: FLOW,
+      canceledBy: "admin-1",
+      reason: "cancel_queued",
+      includeInFlight: true
+    });
+    await runTool(listFlowsTool, { business_id: OTHER }, admin);
+    expect(listAiFlows).toHaveBeenCalledWith(OTHER);
+
+    vi.mocked(listCustomerMemories).mockResolvedValue([
+      { customer_e164: "+19995550001", display_name: "Ada" }
+    ]);
+    const found = (await runTool(searchTool, { query: "Ada", business_id: OTHER }, admin)) as {
+      results: unknown[];
+    };
+    expect(listCustomerMemories).toHaveBeenCalledWith(OTHER, { search: "Ada", limit: 5 });
+    expect(found.results.length).toBeGreaterThan(0);
+  });
+
+  it("does not grant the admin email on a non-connector caller, or when the business is missing", async () => {
+    await expect(
+      runTool(repace, { business_id: OTHER, flow_id: FLOW }, {
+        userId: "admin-1",
+        email: ADMIN
+      })
+    ).rejects.toThrow(REFUSAL);
+    expect(repaceFlowDrip).not.toHaveBeenCalled();
+
+    dbState.mode = "missing";
+    await expect(runTool(repace, { business_id: OTHER, flow_id: FLOW }, admin)).rejects.toThrow(
+      /Business not found/
+    );
+    expect(repaceFlowDrip).not.toHaveBeenCalled();
+    expect(logAdminAction).not.toHaveBeenCalled();
+
+    dbState.mode = "error";
+    await expect(runTool(repace, { business_id: OTHER, flow_id: FLOW }, admin)).rejects.toThrow(
+      /mcp admin business lookup/
+    );
+    expect(repaceFlowDrip).not.toHaveBeenCalled();
+  });
+
+  it("lets the same admin use the repace route, and a header cannot do that for anyone else", async () => {
+    session.user = {
+      id: "admin-1",
+      email: ADMIN,
+      user_metadata: { tier: "starter" },
+      app_metadata: {}
+    };
+    const res = await REPAGE(post("repace", OTHER), { params: Promise.resolve({ id: FLOW }) });
+    expect(res.status).toBe(200);
+    expect(repaceFlowDrip).toHaveBeenCalledWith({ businessId: OTHER, flowId: FLOW });
+    expect(getBusinessRoleForEmail).not.toHaveBeenCalled();
+  });
+
+  it("ignores admin fields stuffed into the verified token extra", async () => {
+    const parsed = authFromContext({
+      http: {
+        authInfo: {
+          extra: {
+            userId: "user-1",
+            email: MEMBER,
+            client: "claude",
+            isAdmin: true,
+            admin: true,
+            adminViewAsBusinessId: OTHER
+          }
+        }
+      }
+    });
+    expect(parsed).toEqual({ userId: "user-1", email: MEMBER, client: "claude" });
+    expect(parsed).not.toHaveProperty("adminViewAsBusinessId");
+    await expect(runTool(listFlowsTool, { business_id: OTHER }, parsed!)).rejects.toThrow(REFUSAL);
+    expect(listAiFlows).not.toHaveBeenCalled();
+  });
+
+  it("still returns the tool result when the audit write fails", async () => {
+    vi.mocked(logAdminAction).mockRejectedValueOnce(new Error("log down"));
+    await expect(runTool(repace, { business_id: OTHER, flow_id: FLOW }, admin)).resolves.toMatchObject({
+      updated: 1
+    });
+    expect(repaceFlowDrip).toHaveBeenCalled();
+  });
+
+  it("names a fleet read, a blank name, a missing id, and a looked-up name", async () => {
+    const noteTool = defineMcpTool({
+      name: "get_business",
+      title: "Get business profile",
+      description: "Test double that records which business a cross-tenant call named.",
+      annotations: TOOL_BEHAVIOR.readLocal,
+      outputSchema: z.object({ ok: z.boolean() }),
+      schema: {},
+      handler: async (_args, auth) => {
+        await auditMcpAdminCrossBusiness(auth, {
+          businessId: OTHER,
+          businessName: " \n\"x\" ",
+          fleet: false
+        });
+        return { ok: true };
+      }
+    });
+    const named = await runMcpTool(noteTool, { flow_id: FLOW }, admin);
+    expect(named.content[0].text).toContain(`Acted on business "x" (${OTHER}).`);
+
+    const fleetTool = defineMcpTool({
+      ...noteTool,
+      handler: async (_args, auth) => {
+        await auditMcpAdminCrossBusiness(auth, {
+          businessId: null,
+          businessName: null,
+          fleet: true
+        });
+        return { ok: true };
+      }
+    });
+    const fleet = await runMcpTool(fleetTool, {}, admin);
+    expect(fleet.content[0].text).toContain("Acted across every business (fleet-wide).");
+
+    const blankTool = defineMcpTool({
+      ...noteTool,
+      handler: async (_args, auth) => {
+        await auditMcpAdminCrossBusiness(auth, {
+          businessId: OTHER,
+          businessName: " \n ",
+          fleet: false
+        });
+        return { ok: true };
+      }
+    });
+    const blank = await runMcpTool(blankTool, {}, admin);
+    expect(blank.content[0].text).toContain(`Acted on business "this business" (${OTHER}).`);
+
+    const missingTool = defineMcpTool({
+      ...noteTool,
+      handler: async (_args, auth) => {
+        await auditMcpAdminCrossBusiness(auth, {
+          businessId: null,
+          businessName: null,
+          fleet: false
+        });
+        return { ok: true };
+      }
+    });
+    const missing = await runMcpTool(missingTool, {}, admin);
+    expect(missing.content[0].text).toContain("its id was not recorded");
+
+    vi.mocked(logAdminAction).mockClear();
+    await auditMcpAdminCrossBusiness(admin, {
+      businessId: OTHER,
+      businessName: null,
+      resolveName: true
+    });
+    expect(logAdminAction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        detail: expect.objectContaining({ businessName: "Other Co", tool: "mcp" })
+      })
+    );
+
+    vi.mocked(logAdminAction).mockClear();
+    dbState.mode = "error";
+    await auditMcpAdminCrossBusiness(admin, {
+      businessId: OTHER,
+      businessName: null,
+      resolveName: true
+    });
+    expect(logAdminAction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        detail: expect.objectContaining({ businessName: null })
+      })
+    );
+
+    vi.mocked(logAdminAction).mockClear();
+    dbState.mode = "missing";
+    await auditMcpAdminCrossBusiness(admin, {
+      businessId: OTHER,
+      businessName: null,
+      resolveName: true
+    });
+    expect(logAdminAction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        detail: expect.objectContaining({ businessName: null })
+      })
+    );
+
+    vi.mocked(logAdminAction).mockClear();
+    await auditMcpAdminCrossBusiness(memberAuth(), {
+      businessId: OTHER,
+      businessName: "Other Co"
+    });
+    expect(logAdminAction).not.toHaveBeenCalled();
+  });
+
+  it("omitting business_id still resolves only a business the admin belongs to", async () => {
+    vi.mocked(listAccessibleBusinesses).mockResolvedValue([
+      { businessId: OWN, name: "Own Co", tier: "enterprise", role: "owner", created_at: "2026-01-01" }
+    ]);
+    const { resolveMcpBusinessId } = await import("@/lib/mcp/auth");
+    await expect(resolveMcpBusinessId(admin)).resolves.toBe(OWN);
+    await expect(resolveMcpBusinessId(admin, OTHER)).resolves.toBe(OTHER);
+    vi.mocked(listAccessibleBusinesses).mockResolvedValue([]);
+    await expect(resolveMcpBusinessId(admin)).rejects.toThrow(/no businesses/);
+  });
+});

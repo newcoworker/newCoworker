@@ -26,7 +26,7 @@
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { listActiveWorkspaceOAuthConnections } from "@/lib/db/workspace-oauth-connections";
 import { getTierLimits } from "@/lib/plans/limits";
-import type { PlanTier } from "@/lib/plans/tier";
+import { PLAN_TIERS, type PlanTier } from "@/lib/plans/tier";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -39,7 +39,7 @@ export type WorkspaceConnectionCapState = {
 };
 
 function isPlanTier(value: unknown): value is PlanTier {
-  return value === "starter" || value === "standard" || value === "enterprise";
+  return typeof value === "string" && (PLAN_TIERS as readonly string[]).includes(value);
 }
 
 /**

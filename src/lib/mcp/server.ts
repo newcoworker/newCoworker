@@ -43,6 +43,7 @@ export const CHATGPT_MCP_INSTRUCTIONS = [
   "Use these tools to look up customers, read text conversations and call summaries, check the day's tasks, send a text, place a call, and book appointments, always on behalf of the signed-in owner and limited to their team role.",
   "Confirm with the user before anything that reaches a customer: sending a text or WhatsApp message, placing a call, booking an appointment, or starting an automation.",
   "If a tool reports that the account has multiple businesses, call list_businesses and pass business_id explicitly.",
+  "The platform admin finds any business with search_platform_businesses and passes that business_id. Omitting business_id never selects a business this account does not belong to.",
   "Times in messages always carry a named timezone, never a bare clock time."
 ].join(" ");
 

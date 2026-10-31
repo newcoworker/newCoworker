@@ -1102,13 +1102,21 @@ tool call presents that access token. Tokens this app issued are verified
 locally. Older Supabase Auth tokens still verify via `auth.getClaims`
 ([src/lib/mcp/auth.ts](src/lib/mcp/auth.ts)). Either way the caller is
 **role-checked per business through the same permission matrix as the
-dashboard** (`src/lib/authz/policy.ts`), with no admin bypass and no separate
-credential to mint. A connector that is already signed in keeps working until
+dashboard** (`src/lib/authz/policy.ts`). A connector session for the platform
+admin (the `ADMIN_EMAIL` login, checked on the server from the verified token
+email, never from a client flag or header) may pass an explicit `business_id`
+for any business and is granted that business's owner permissions for the
+call. Omitting `business_id` still resolves only a business the account
+belongs to. Each cross-business call is written with `logAdminAction`
+(`admin.mcp_cross_business` in `system_logs`) and the tool text names the
+business. There is no separate credential and no SQL tool. A connector that is already signed in keeps working until
 its refresh fails. The next sign-in is against this app, and that is the one
 time an existing client must re-authorize.
 
 - Tool set (`src/lib/mcp/tools/*`): reads (businesses, contacts, SMS threads,
-  recent events, call transcripts, Task Center), `send_sms` (same metered
+  recent events, call transcripts, Task Center), `search_platform_businesses`
+  (platform admin only: id and name, then pass `business_id` into the other
+  tools), `send_sms` (same metered
   Telnyx path as the dashboard/Zapier — logged to `sms_outbound_log` with
   `source: 'mcp'`), calendar find-slots/book (shared calendar core: Vagaro /
   workspace proxy / Calendly / CalDAV),   contact create/update (fires the same
