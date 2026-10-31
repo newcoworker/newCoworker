@@ -93,7 +93,8 @@ async function directProxy(
     method: config.method,
     data: config.data,
     params: config.params,
-    headers: config.headers
+    headers: config.headers,
+    timeoutMs: config.timeoutMs
   });
 }
 

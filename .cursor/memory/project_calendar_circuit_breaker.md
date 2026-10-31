@@ -41,3 +41,12 @@ during the probe opens it again.
 Lead, referral, and inbound runs are not given that backoff. They keep the
 existing precheck and its handoff. Slot confirmation stays a live provider
 read. See [[project_calendar_event_snapshot]].
+
+A worker-side precheck timeout (the 8s abort) never reached this recorder,
+because the Node route was still running and often finished as a success.
+`recordWorkerPrecheckTimeout` counts that abort. The key is
+`precheck:worker-timeout` when nothing else is already failing, and the
+key already on the row when one is. Three timeouts inside the window open
+the breaker. A later success on a different calendar does not clear them.
+The half-open probe still closes when the live read is readable, because
+that probe does not read the timeout key.

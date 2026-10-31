@@ -77,6 +77,42 @@ describe("workspaceProxyForBusiness (direct transport)", () => {
     expect((init.headers as Record<string, string>).Authorization).toBe("Bearer at-live");
   });
 
+  it("forwards timeoutMs so a short calendar read aborts the socket", async () => {
+    vi.useFakeTimers();
+    try {
+      mockGetByNangoIds.mockResolvedValue(directRow());
+      mockGetMicrosoftAccessToken.mockResolvedValue("at-live");
+      let signal: AbortSignal | undefined;
+      fetchMock.mockImplementation((_url: string, init: RequestInit) => {
+        signal = init.signal as AbortSignal;
+        return new Promise((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => {
+            const err = new Error("aborted");
+            err.name = "AbortError";
+            reject(err);
+          });
+        });
+      });
+      const pending = workspaceProxyForBusiness("biz", link, {
+        endpoint: "/v1.0/me/calendarView",
+        method: "GET",
+        timeoutMs: 50
+      });
+      const settled = pending.then(
+        () => "ok",
+        () => "aborted"
+      );
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      expect(fetchMock).toHaveBeenCalled();
+      expect(signal?.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(50);
+      expect(await settled).toBe("aborted");
+      expect(signal?.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("forwards method, body, params and headers to the provider", async () => {
     mockGetByNangoIds.mockResolvedValue(directRow());
     mockGetMicrosoftAccessToken.mockResolvedValue("at-live");

@@ -27,8 +27,14 @@
 
 import type { WorkspaceProxyResponse } from "./types";
 
-/** Outbound budget per provider call. */
+/** Outbound budget per provider call when the caller does not set a shorter one. */
 export const DIRECT_TRANSPORT_TIMEOUT_MS = 20_000;
+
+/** A positive finite budget, or the default. Zero, NaN, and negatives do not abort immediately. */
+function directTransportBudgetMs(timeoutMs: number | undefined): number {
+  if (typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0) return timeoutMs;
+  return DIRECT_TRANSPORT_TIMEOUT_MS;
+}
 
 export type DirectRequestSpec = {
   /** Provider-relative path, e.g. "/v1.0/me/sendMail". May carry its own query. */
@@ -37,6 +43,8 @@ export type DirectRequestSpec = {
   data?: unknown;
   params?: Record<string, string | number | boolean>;
   headers?: Record<string, string>;
+  /** Abort after this many milliseconds. Omitted or invalid keeps the default. */
+  timeoutMs?: number;
 };
 
 /**
@@ -130,7 +138,7 @@ export async function directProviderRequest(
   if (hasBody) headers["Content-Type"] = "application/json";
 
   const ac = new AbortController();
-  const timeout = setTimeout(() => ac.abort(), DIRECT_TRANSPORT_TIMEOUT_MS);
+  const timeout = setTimeout(() => ac.abort(), directTransportBudgetMs(spec.timeoutMs));
   let res: Response;
   try {
     res = await fetch(url, {

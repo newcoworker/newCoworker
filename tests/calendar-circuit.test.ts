@@ -21,11 +21,15 @@ import {
 import {
   bulkCircuitDecision,
   calendarRunClass,
+  circuitBreakerRow,
   circuitViewFromRow,
   emptyCircuit,
   noteCircuitFailure,
   noteCircuitSuccess,
-  noteProbeFinished
+  noteProbeFinished,
+  noteWorkerPrecheckTimeout,
+  recordWorkerPrecheckTimeout,
+  WORKER_PRECHECK_TIMEOUT_KEY
 } from "../supabase/functions/_shared/ai_flows/calendar_circuit";
 
 const NOW = Date.parse("2026-10-31T15:00:00.000Z");
@@ -45,7 +49,11 @@ describe("worker backoff keeps the drip marker", () => {
     const end = src.indexOf("const read = await readBookingPrecheck");
     const backoff = src.slice(start, end);
     expect(backoff).toContain("contextKeepingDripFields");
-    expect(src).toContain('readBookingPrecheck(run, bulkWait === "probe")');
+    expect(src).toContain('readBookingPrecheck(supabase, run, bulkWait === "probe")');
+    expect(src).toContain("recordWorkerPrecheckTimeout");
+    expect(src).toContain('read.kind === "unread" && read.cause === "timeout"');
+    expect(src).toContain("precheck_latency_ms");
+    expect(src).toContain("ai_flow_booking_precheck");
     const holdAt = src.indexOf('if (decision.action === "hold")');
     expect(src.slice(holdAt, holdAt + 700)).toContain("contextKeepingDripFields");
     expect(src).toContain("probe: true");
@@ -485,5 +493,140 @@ describe("noteCalendarCircuitOutcome", () => {
       "calendar circuit: record failed",
       expect.objectContaining({ error: "factory down" })
     );
+  });
+});
+
+describe("worker precheck timeout", () => {
+  const BIZ = "11111111-1111-4111-8111-111111111111";
+
+  function timeoutDb(opts: {
+    data?: unknown;
+    readError?: { message: string } | null;
+    writeError?: { message: string } | null;
+    throwValue?: unknown;
+  } = {}) {
+    const upserts: Array<Record<string, unknown>> = [];
+    const db = {
+      from(table: string) {
+        expect(table).toBe("calendar_circuit_breakers");
+        return {
+          select: () => ({
+            eq: () => ({
+              maybeSingle: async () => {
+                if ("throwValue" in opts && opts.readError === undefined && opts.data === undefined) {
+                  throw opts.throwValue;
+                }
+                return { data: opts.data ?? null, error: opts.readError ?? null };
+              }
+            })
+          }),
+          upsert: async (row: Record<string, unknown>) => {
+            if (opts.writeError && opts.throwValue !== undefined) throw opts.throwValue;
+            upserts.push(row);
+            return { error: opts.writeError ?? null };
+          }
+        };
+      }
+    };
+    return { db, upserts };
+  }
+
+  it("counts timeouts on one key and does not let another calendar's success clear them", () => {
+    const first = noteWorkerPrecheckTimeout(emptyCircuit(), NOW);
+    expect(first.opened).toBe(false);
+    expect(first.row.failingKey).toBe(WORKER_PRECHECK_TIMEOUT_KEY);
+    expect(first.row.failureCount).toBe(1);
+    const second = noteWorkerPrecheckTimeout(first.row, NOW + 1000);
+    const third = noteWorkerPrecheckTimeout(second.row, NOW + 2000);
+    expect(third.opened).toBe(true);
+    expect(third.row.state).toBe("open");
+    expect(third.row.failingKey).toBe(WORKER_PRECHECK_TIMEOUT_KEY);
+
+    const other = noteCircuitSuccess(first.row, "events:other");
+    expect(other.changed).toBe(false);
+    expect(other.row.failureCount).toBe(1);
+
+    const busy = noteCircuitFailure(emptyCircuit(), NOW, "events:primary").row;
+    const added = noteWorkerPrecheckTimeout(busy, NOW + 1000);
+    expect(added.row.failingKey).toBe("events:primary");
+    expect(added.row.failureCount).toBe(2);
+
+    const open = third.row;
+    expect(noteWorkerPrecheckTimeout(open, NOW + 3000).changed).toBe(false);
+  });
+
+  it("writes the same row shape the Node store uses", () => {
+    const opened = noteWorkerPrecheckTimeout(
+      noteWorkerPrecheckTimeout(noteWorkerPrecheckTimeout(emptyCircuit(), NOW).row, NOW + 1).row,
+      NOW + 2
+    );
+    expect(circuitBreakerRow(BIZ, opened.row, NOW + 2)).toMatchObject({
+      business_id: BIZ,
+      state: "open",
+      failure_count: 3,
+      failing_key: WORKER_PRECHECK_TIMEOUT_KEY,
+      opened_at: new Date(NOW + 2).toISOString(),
+      open_until: new Date(NOW + 2 + 5 * 60 * 1000).toISOString()
+    });
+    expect(circuitBreakerRow(BIZ, emptyCircuit(), NOW).opened_at).toBeNull();
+  });
+
+  it("persists a timeout and reports when the breaker opens", async () => {
+    const first = timeoutDb();
+    const recorded = await recordWorkerPrecheckTimeout(first.db, BIZ, NOW);
+    expect(recorded).toMatchObject({ opened: false, error: null, failureCount: 1 });
+    expect(first.upserts[0]).toMatchObject({
+      failure_count: 1,
+      failing_key: WORKER_PRECHECK_TIMEOUT_KEY,
+      state: "closed"
+    });
+
+    const seeded = timeoutDb({
+      data: {
+        state: "closed",
+        failure_count: 2,
+        window_started_at: new Date(NOW).toISOString(),
+        failing_key: WORKER_PRECHECK_TIMEOUT_KEY
+      }
+    });
+    const opened = await recordWorkerPrecheckTimeout(seeded.db, BIZ, NOW + 1000);
+    expect(opened.opened).toBe(true);
+    expect(opened.failureCount).toBe(3);
+    expect(opened.openUntil).toBe(new Date(NOW + 1000 + 5 * 60 * 1000).toISOString());
+
+    const held = timeoutDb({
+      data: {
+        state: "open",
+        failure_count: 3,
+        window_started_at: new Date(NOW).toISOString(),
+        open_until: new Date(NOW + 60_000).toISOString(),
+        failing_key: WORKER_PRECHECK_TIMEOUT_KEY
+      }
+    });
+    const still = await recordWorkerPrecheckTimeout(held.db, BIZ, NOW + 2000);
+    expect(still.opened).toBe(false);
+    expect(held.upserts).toHaveLength(0);
+
+    const unread = timeoutDb({ readError: { message: "read down" } });
+    expect(await recordWorkerPrecheckTimeout(unread.db, BIZ, NOW)).toMatchObject({
+      opened: false,
+      error: "read down"
+    });
+    expect(unread.upserts).toHaveLength(0);
+
+    const unwrite = timeoutDb({ writeError: { message: "write down" } });
+    expect(await recordWorkerPrecheckTimeout(unwrite.db, BIZ, NOW)).toMatchObject({
+      opened: false,
+      error: "write down"
+    });
+
+    const boom = timeoutDb({ throwValue: new Error("socket") });
+    expect(await recordWorkerPrecheckTimeout(boom.db, BIZ, NOW)).toMatchObject({
+      error: "socket"
+    });
+    const text = timeoutDb({ throwValue: "nope" });
+    expect(await recordWorkerPrecheckTimeout(text.db, BIZ, NOW)).toMatchObject({
+      error: "nope"
+    });
   });
 });

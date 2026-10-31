@@ -6,9 +6,9 @@
  * Lead, referral, and inbound runs are not given that backoff. They keep
  * the existing precheck and the handoff the live path already uses.
  *
- * A pure module. The row lives in calendar_circuit_breakers. The Node
- * precheck records outcomes. The worker only decides whether a bulk run
- * should wait.
+ * The decision functions are pure. The row lives in calendar_circuit_breakers.
+ * The Node precheck records provider outcomes. The worker records its own
+ * precheck timeout, because that abort never reaches the Node recorder.
  */
 
 const CIRCUIT_FAILURES_TO_OPEN = 3;
@@ -225,4 +225,107 @@ export function bulkCircuitDecision(
     return { action: "backoff", resumeAtMs: row.probeUntilMs + circuitJitterMs(runId, span) };
   }
   return { action: "probe" };
+}
+
+/**
+ * Worker-side precheck timeouts share one key when no calendar is already
+ * failing. Three of them inside the window open the breaker. A timeout
+ * while some other key is already failing counts toward that key, so it
+ * does not hide the calendar that was already in trouble.
+ */
+export const WORKER_PRECHECK_TIMEOUT_KEY = "precheck:worker-timeout";
+
+export function noteWorkerPrecheckTimeout(
+  row: CircuitView,
+  nowMs: number
+): { row: CircuitView; opened: boolean; changed: boolean } {
+  const key = row.failingKey ?? WORKER_PRECHECK_TIMEOUT_KEY;
+  return noteCircuitFailure(row, nowMs, key);
+}
+
+function iso(ms: number | null): string | null {
+  return ms === null ? null : new Date(ms).toISOString();
+}
+
+/** The upsert body both the Node store and the worker write. */
+export function circuitBreakerRow(
+  businessId: string,
+  row: CircuitView,
+  nowMs: number
+): Record<string, unknown> {
+  const nowIso = new Date(nowMs).toISOString();
+  return {
+    business_id: businessId,
+    state: row.state,
+    failure_count: row.failureCount,
+    window_started_at: iso(row.windowStartedAtMs),
+    opened_at: row.state === "open" ? nowIso : null,
+    open_until: iso(row.openUntilMs),
+    probe_id: row.probeId,
+    probe_until: iso(row.probeUntilMs),
+    failing_key: row.failingKey,
+    updated_at: nowIso
+  };
+}
+
+const CIRCUIT_COLUMNS =
+  "state, failure_count, window_started_at, open_until, probe_id, probe_until, failing_key";
+
+type CircuitTimeoutDb = {
+  from: (table: string) => {
+    select: (columns: string) => {
+      eq: (column: string, value: string) => {
+        maybeSingle: () => PromiseLike<{ data: unknown; error: { message: string } | null }>;
+      };
+    };
+    upsert: (
+      row: Record<string, unknown>,
+      opts: { onConflict: string }
+    ) => PromiseLike<{ error: { message: string } | null }>;
+  };
+};
+
+export type WorkerTimeoutRecord = {
+  opened: boolean;
+  error: string | null;
+  openUntil: string | null;
+  failureCount: number;
+};
+
+/**
+ * Count one worker-side precheck timeout. Never throws: a bookkeeping
+ * failure must not replace the hold the worker is about to park.
+ */
+export async function recordWorkerPrecheckTimeout(
+  db: CircuitTimeoutDb,
+  businessId: string,
+  nowMs: number
+): Promise<WorkerTimeoutRecord> {
+  const quiet = { opened: false, error: null, openUntil: null, failureCount: 0 };
+  try {
+    const { data, error } = await db
+      .from("calendar_circuit_breakers")
+      .select(CIRCUIT_COLUMNS)
+      .eq("business_id", businessId)
+      .maybeSingle();
+    if (error) return { ...quiet, error: error.message };
+    const current = circuitViewFromRow(data) ?? emptyCircuit();
+    const next = noteWorkerPrecheckTimeout(current, nowMs);
+    if (!next.changed) return { ...quiet, failureCount: current.failureCount };
+    const { error: writeError } = await db
+      .from("calendar_circuit_breakers")
+      .upsert(circuitBreakerRow(businessId, next.row, nowMs), { onConflict: "business_id" });
+    if (writeError) return { ...quiet, error: writeError.message };
+    return {
+      opened: next.opened,
+      error: null,
+      openUntil: iso(next.row.openUntilMs),
+      failureCount: next.row.failureCount
+    };
+  } catch (err) {
+    return {
+      ...quiet,
+      error: err instanceof Error ? err.message : String(err)
+    };
+  }
 }

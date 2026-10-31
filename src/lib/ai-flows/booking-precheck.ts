@@ -190,6 +190,41 @@ export async function bookingPrecheckForRun(
   deps: BookingPrecheckDeps = {},
   client?: SupabaseClient
 ): Promise<BookingPrecheckResult> {
+  const started = Date.now();
+  const stats = { liveCalls: 0 };
+  try {
+    const result = await bookingPrecheckForRunInner(businessId, runId, deps, client, stats);
+    const fields = {
+      businessId,
+      runId,
+      latencyMs: Date.now() - started,
+      liveCalls: stats.liveCalls,
+      booked: result.booked,
+      calendarUnread: result.calendarUnread,
+      reason: result.reason
+    };
+    if (result.calendarUnread) logger.warn("booking precheck finished", fields);
+    else logger.info("booking precheck finished", fields);
+    return result;
+  } catch (err) {
+    logger.warn("booking precheck failed", {
+      businessId,
+      runId,
+      latencyMs: Date.now() - started,
+      liveCalls: stats.liveCalls,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    throw err;
+  }
+}
+
+async function bookingPrecheckForRunInner(
+  businessId: string,
+  runId: string,
+  deps: BookingPrecheckDeps,
+  client: SupabaseClient | undefined,
+  stats: { liveCalls: number }
+): Promise<BookingPrecheckResult> {
   const resolveConnection = deps.resolveConnection ?? resolveCalendarConnection;
   const listConnections = deps.listCalendlyConnections ?? listCalendlyCalendarConnections;
   const fireGoals = deps.fireGoals ?? fireBookingGoalsForInvitees;
@@ -310,7 +345,8 @@ export async function bookingPrecheckForRun(
         ((id: string, input: Parameters<typeof searchWorkspaceCalendars>[1]) =>
           searchWorkspaceCalendars(id, input, {
             useSnapshot: true,
-            forceRefresh: deps.forceCalendarRefresh === true
+            forceRefresh: deps.forceCalendarRefresh === true,
+            stats
           }));
       const found = await search(businessId, {
         email: email.includes("@") ? email : null,

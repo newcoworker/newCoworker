@@ -9,6 +9,7 @@ import { logger } from "@/lib/logger";
 import { recordSystemLog } from "@/lib/db/system-logs";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import {
+  circuitBreakerRow,
   circuitViewFromRow,
   emptyCircuit,
   noteCircuitFailure,
@@ -36,23 +37,8 @@ type CircuitDb = {
 const COLUMNS =
   "state, failure_count, window_started_at, open_until, probe_id, probe_until, failing_key";
 
-function iso(ms: number | null): string | null {
-  return ms === null ? null : new Date(ms).toISOString();
-}
-
 function rowToWrite(businessId: string, row: CircuitView, now: Date): Record<string, unknown> {
-  return {
-    business_id: businessId,
-    state: row.state,
-    failure_count: row.failureCount,
-    window_started_at: iso(row.windowStartedAtMs),
-    opened_at: row.state === "open" ? now.toISOString() : null,
-    open_until: iso(row.openUntilMs),
-    probe_id: row.probeId,
-    probe_until: iso(row.probeUntilMs),
-    failing_key: row.failingKey,
-    updated_at: now.toISOString()
-  };
+  return circuitBreakerRow(businessId, row, now.getTime());
 }
 
 function configured(): boolean {
@@ -91,7 +77,10 @@ async function persistCircuitOutcome(
       event: "calendar_circuit_opened",
       message:
         "Calendar checks for this business are failing, so bulk and drip runs are waiting together.",
-      payload: { open_until: iso(row.openUntilMs), failure_count: row.failureCount }
+      payload: {
+        open_until: new Date(row.openUntilMs as number).toISOString(),
+        failure_count: row.failureCount
+      }
     });
   } else if (closed) {
     await recordSystemLog({

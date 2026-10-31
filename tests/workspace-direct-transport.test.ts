@@ -235,4 +235,75 @@ describe("directProviderRequest", () => {
       vi.useRealTimers();
     }
   });
+
+  it("aborts at timeoutMs when the caller sets a shorter budget", async () => {
+    vi.useFakeTimers();
+    try {
+      let signal: AbortSignal | undefined;
+      fetchMock.mockImplementation((_url: string, init: RequestInit) => {
+        signal = init.signal as AbortSignal;
+        return new Promise((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => {
+            const err = new Error("aborted");
+            err.name = "AbortError";
+            reject(err);
+          });
+        });
+      });
+      const pending = directProviderRequest(BASE, TOKEN, { endpoint: "/x", timeoutMs: 50 });
+      const settled = pending.then(
+        () => "ok",
+        (err: unknown) => err
+      );
+      await Promise.resolve();
+      expect(signal?.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(50);
+      const err = await settled;
+      expect(err).toBeInstanceOf(DirectTransportUnreachable);
+      expect((err as DirectTransportUnreachable).code).toBe("upstream_timeout");
+      expect(signal?.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the default budget when timeoutMs is zero", async () => {
+    vi.useFakeTimers();
+    try {
+      let signal: AbortSignal | undefined;
+      fetchMock.mockImplementation((_url: string, init: RequestInit) => {
+        signal = init.signal as AbortSignal;
+        return new Promise(() => undefined);
+      });
+      void directProviderRequest(BASE, TOKEN, { endpoint: "/x", timeoutMs: 0 }).catch(() => undefined);
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(signal?.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(DIRECT_TRANSPORT_TIMEOUT_MS);
+      expect(signal?.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the default budget when timeoutMs is not finite", async () => {
+    vi.useFakeTimers();
+    try {
+      let signal: AbortSignal | undefined;
+      fetchMock.mockImplementation((_url: string, init: RequestInit) => {
+        signal = init.signal as AbortSignal;
+        return new Promise(() => undefined);
+      });
+      void directProviderRequest(BASE, TOKEN, { endpoint: "/x", timeoutMs: Number.NaN }).catch(
+        () => undefined
+      );
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(signal?.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(DIRECT_TRANSPORT_TIMEOUT_MS);
+      expect(signal?.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

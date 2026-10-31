@@ -45,6 +45,16 @@ failed one, is shared by every run for that business. The hold still
 parks the run. It does not start another provider read while the snapshot
 is inside its TTL.
 
+Account lists and event reads in one search share a cap of 4
+(`CALENDAR_SEARCH_CONCURRENCY`). Each live Google or Graph call aborts
+after 2.5s (`CALENDAR_PROVIDER_CALL_TIMEOUT_MS`), not the transport's 20s
+default. The platform logs `booking precheck finished` with `latencyMs`
+and `liveCalls` on every returned check (warn when the calendar is
+unread). The worker logs `ai_flow_booking_precheck` with `latency_ms` on
+success and failure, and a timeout is reported to the circuit breaker
+(see [[project_calendar_circuit_breaker]]). CalDAV still uses its own 20s
+budget.
+
 The worker-integration suite points `AIFLOW_PLATFORM_URL` at port 8978.
 A refused connection is an unread calendar, so `fake-app-setup.ts` starts
 the fake platform for every file and unscripted prechecks answer
