@@ -7,9 +7,11 @@ metadata:
   originSessionId: calendar-circuit-breaker
 ---
 
-Five live calendar failures inside 2 minutes open `calendar_circuit_breakers`
+Three live event-calendar failures inside 30 minutes open `calendar_circuit_breakers`
 for that business (`noteCalendarCircuitOutcome`, called from the snapshot
-refresh that actually hit the provider). Opening writes one
+refresh that actually hit the provider, and only for an event or CalDAV
+calendar, not the calendar list). A success on a different calendar does
+not clear that streak. Opening writes one
 `calendar_circuit_opened` system error. Further failures while it is open
 do not write another.
 

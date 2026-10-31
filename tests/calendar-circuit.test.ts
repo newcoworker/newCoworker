@@ -25,7 +25,7 @@ import {
 
 const NOW = Date.parse("2026-10-31T15:00:00.000Z");
 const OPEN_MS = 5 * 60 * 1000;
-const WINDOW_MS = 2 * 60 * 1000;
+const WINDOW_MS = 30 * 60 * 1000;
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -51,20 +51,20 @@ describe("calendar run class", () => {
 });
 
 describe("noteCircuitFailure", () => {
-  it("opens on the fifth failure inside the window and ignores more while open", () => {
+  it("opens on the third failure inside the window and ignores more while open", () => {
     let row = emptyCircuit();
-    for (let i = 0; i < 4; i += 1) {
-      const next = noteCircuitFailure(row, NOW + i * 1000);
+    for (let i = 0; i < 2; i += 1) {
+      const next = noteCircuitFailure(row, NOW + i * 1000, "events:primary");
       expect(next.opened).toBe(false);
       expect(next.row.state).toBe("closed");
       row = next.row;
     }
-    expect(row.failureCount).toBe(4);
-    const opened = noteCircuitFailure(row, NOW + 4000);
+    expect(row.failureCount).toBe(2);
+    const opened = noteCircuitFailure(row, NOW + 4000, "events:primary");
     expect(opened.opened).toBe(true);
     expect(opened.row.state).toBe("open");
     expect(opened.row.openUntilMs).toBe(NOW + 4000 + OPEN_MS);
-    const held = noteCircuitFailure(opened.row, NOW + 5000);
+    const held = noteCircuitFailure(opened.row, NOW + 5000, "events:primary");
     expect(held.opened).toBe(false);
     expect(held.row.openUntilMs).toBe(opened.row.openUntilMs);
   });
@@ -72,7 +72,8 @@ describe("noteCircuitFailure", () => {
   it("starts a new window after the old one expires, and a half-open failure reopens", () => {
     const stale = noteCircuitFailure(
       { ...emptyCircuit(), failureCount: 4, windowStartedAtMs: NOW - WINDOW_MS - 1 },
-      NOW
+      NOW,
+      "events:primary"
     );
     expect(stale.opened).toBe(false);
     expect(stale.row.failureCount).toBe(1);
@@ -80,19 +81,22 @@ describe("noteCircuitFailure", () => {
 
     const missingUntil = noteCircuitFailure(
       { ...emptyCircuit(), state: "open", failureCount: 5, openUntilMs: null, windowStartedAtMs: NOW },
-      NOW
+      NOW,
+      "events:primary"
     );
     expect(missingUntil.row.failureCount).toBe(6);
 
     const expiredOpen = noteCircuitFailure(
       { ...emptyCircuit(), state: "open", failureCount: 5, openUntilMs: NOW - 1, windowStartedAtMs: NOW },
-      NOW
+      NOW,
+      "events:primary"
     );
     expect(expiredOpen.opened).toBe(true);
 
     const reopened = noteCircuitFailure(
       { ...emptyCircuit(), state: "half_open", probeId: "run-1", probeUntilMs: NOW + 1000 },
-      NOW
+      NOW,
+      "events:primary"
     );
     expect(reopened.opened).toBe(true);
     expect(reopened.row.state).toBe("open");
@@ -103,12 +107,40 @@ describe("noteCircuitFailure", () => {
 
 describe("noteCircuitSuccess and bulk decisions", () => {
   it("closes an open breaker and leaves a closed one quiet", () => {
-    const fromOpen = noteCircuitSuccess({ ...emptyCircuit(), state: "open", failureCount: 5 });
+    const fromOpen = noteCircuitSuccess(
+      { ...emptyCircuit(), state: "open", failureCount: 3, failingKey: "events:primary" },
+      "events:primary"
+    );
     expect(fromOpen.closed).toBe(true);
     expect(fromOpen.row).toEqual(emptyCircuit());
-    const fromHalf = noteCircuitSuccess({ ...emptyCircuit(), state: "half_open" });
+    const fromHalf = noteCircuitSuccess(
+      { ...emptyCircuit(), state: "half_open", failingKey: "events:primary" },
+      "events:primary"
+    );
     expect(fromHalf.closed).toBe(true);
-    expect(noteCircuitSuccess(emptyCircuit()).closed).toBe(false);
+    expect(noteCircuitSuccess(emptyCircuit(), "events:primary").closed).toBe(false);
+    const gap = 6 * 60 * 1000;
+    let spaced = emptyCircuit();
+    spaced = noteCircuitFailure(spaced, NOW, "events:primary").row;
+    spaced = noteCircuitFailure(spaced, NOW + gap, "events:primary").row;
+    expect(spaced.failureCount).toBe(2);
+    expect(noteCircuitFailure(spaced, NOW + gap * 2, "events:primary").opened).toBe(true);
+    const streak = noteCircuitFailure(emptyCircuit(), NOW, "events:primary").row;
+    const other = noteCircuitSuccess(
+      noteCircuitFailure(streak, NOW + 1000, "events:primary").row,
+      "events:other"
+    );
+    expect(other.changed).toBe(false);
+    expect(other.row.failureCount).toBe(2);
+    const same = noteCircuitSuccess(other.row, "events:primary");
+    expect(same.changed).toBe(true);
+    expect(same.row.failureCount).toBe(0);
+    const openOther = noteCircuitSuccess(
+      { ...emptyCircuit(), state: "open", failureCount: 3, failingKey: "events:primary", openUntilMs: NOW + 1000 },
+      "events:other"
+    );
+    expect(openOther.closed).toBe(false);
+    expect(openOther.changed).toBe(false);
   });
 
   it("backs off bulk runs with stable jitter and lets one probe through", () => {
@@ -171,6 +203,8 @@ describe("circuitViewFromRow", () => {
       failureCount: 0,
       probeId: "run-1"
     });
+    expect(circuitViewFromRow({ failing_key: "events:primary" })?.failingKey).toBe("events:primary");
+    expect(circuitViewFromRow({ failing_key: "" })?.failingKey).toBeNull();
     expect(
       circuitViewFromRow({
         state: "nope",
@@ -207,7 +241,7 @@ describe("noteCalendarCircuitOutcome", () => {
   }
 
   it("does nothing without service credentials", async () => {
-    await noteCalendarCircuitOutcome(BIZ, false, new Date(NOW));
+    await noteCalendarCircuitOutcome(BIZ, false, "events:primary", new Date(NOW));
     expect(createSupabaseServiceClient).not.toHaveBeenCalled();
   });
 
@@ -216,14 +250,14 @@ describe("noteCalendarCircuitOutcome", () => {
     process.env.SUPABASE_SERVICE_ROLE_KEY = "service-role-test";
     const closed = db({ data: null, error: null });
     vi.mocked(createSupabaseServiceClient).mockResolvedValueOnce(closed.client as never);
-    await noteCalendarCircuitOutcome(BIZ, false, new Date(NOW));
+    await noteCalendarCircuitOutcome(BIZ, false, "events:primary", new Date(NOW));
     expect(closed.upserts[0]).toMatchObject({ state: "closed", failure_count: 1, opened_at: null });
     expect(recordSystemLog).not.toHaveBeenCalled();
 
     const almost = db({
       data: {
         state: "closed",
-        failure_count: 4,
+        failure_count: 2,
         window_started_at: new Date(NOW).toISOString(),
         open_until: null,
         probe_id: null,
@@ -232,8 +266,8 @@ describe("noteCalendarCircuitOutcome", () => {
       error: null
     });
     vi.mocked(createSupabaseServiceClient).mockResolvedValueOnce(almost.client as never);
-    await noteCalendarCircuitOutcome(BIZ, false, new Date(NOW + 1000));
-    expect(almost.upserts[0]).toMatchObject({ state: "open", failure_count: 5 });
+    await noteCalendarCircuitOutcome(BIZ, false, "events:primary", new Date(NOW + 1000));
+    expect(almost.upserts[0]).toMatchObject({ state: "open", failure_count: 3, failing_key: "events:primary" });
     expect(recordSystemLog).toHaveBeenCalledWith(
       expect.objectContaining({ event: "calendar_circuit_opened", level: "error", businessId: BIZ })
     );
@@ -250,7 +284,7 @@ describe("noteCalendarCircuitOutcome", () => {
       error: null
     });
     vi.mocked(createSupabaseServiceClient).mockResolvedValueOnce(stillOpen.client as never);
-    await noteCalendarCircuitOutcome(BIZ, false, new Date(NOW + 2000));
+    await noteCalendarCircuitOutcome(BIZ, false, "events:primary", new Date(NOW + 2000));
     expect(stillOpen.upserts).toHaveLength(0);
 
     const healed = db({
@@ -265,7 +299,7 @@ describe("noteCalendarCircuitOutcome", () => {
       error: null
     });
     vi.mocked(createSupabaseServiceClient).mockResolvedValueOnce(healed.client as never);
-    await noteCalendarCircuitOutcome(BIZ, true, new Date(NOW + 3000));
+    await noteCalendarCircuitOutcome(BIZ, true, "events:primary", new Date(NOW + 3000));
     expect(healed.upserts[0]).toMatchObject({ state: "closed", failure_count: 0, opened_at: null });
     expect(recordSystemLog).toHaveBeenCalledWith(
       expect.objectContaining({ event: "calendar_circuit_closed", level: "info" })
@@ -275,13 +309,13 @@ describe("noteCalendarCircuitOutcome", () => {
   it("warns when the table or the client fails", async () => {
     process.env.NEXT_PUBLIC_SUPABASE_URL = "http://127.0.0.1:54321";
     process.env.SUPABASE_SERVICE_ROLE_KEY = "   ";
-    await noteCalendarCircuitOutcome(BIZ, true, new Date(NOW));
+    await noteCalendarCircuitOutcome(BIZ, true, "events:primary", new Date(NOW));
     expect(createSupabaseServiceClient).not.toHaveBeenCalled();
 
     process.env.SUPABASE_SERVICE_ROLE_KEY = "service-role-test";
     const denied = db({ data: null, error: { message: "denied" } });
     vi.mocked(createSupabaseServiceClient).mockResolvedValueOnce(denied.client as never);
-    await noteCalendarCircuitOutcome(BIZ, false, new Date(NOW));
+    await noteCalendarCircuitOutcome(BIZ, false, "events:primary", new Date(NOW));
     expect(logger.warn).toHaveBeenCalledWith(
       "calendar circuit: record failed",
       expect.objectContaining({ error: "denied" })
@@ -289,14 +323,14 @@ describe("noteCalendarCircuitOutcome", () => {
 
     const writeDenied = db({ data: null, error: null }, { message: "upsert denied" });
     vi.mocked(createSupabaseServiceClient).mockResolvedValueOnce(writeDenied.client as never);
-    await noteCalendarCircuitOutcome(BIZ, true, new Date(NOW));
+    await noteCalendarCircuitOutcome(BIZ, false, "events:primary", new Date(NOW));
     expect(logger.warn).toHaveBeenCalledWith(
       "calendar circuit: record failed",
       expect.objectContaining({ error: "upsert denied" })
     );
 
     vi.mocked(createSupabaseServiceClient).mockRejectedValueOnce("factory down");
-    await noteCalendarCircuitOutcome(BIZ, false, new Date(NOW));
+    await noteCalendarCircuitOutcome(BIZ, false, "events:primary", new Date(NOW));
     expect(logger.warn).toHaveBeenCalledWith(
       "calendar circuit: record failed",
       expect.objectContaining({ error: "factory down" })

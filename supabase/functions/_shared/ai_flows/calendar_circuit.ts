@@ -11,8 +11,9 @@
  * should wait.
  */
 
-const CIRCUIT_FAILURES_TO_OPEN = 5;
-const CIRCUIT_WINDOW_MS = 2 * 60 * 1000;
+const CIRCUIT_FAILURES_TO_OPEN = 3;
+/** Longer than the 5 minute snapshot TTL cap, so one calendar can fail across refreshes. */
+const CIRCUIT_WINDOW_MS = 30 * 60 * 1000;
 const CIRCUIT_OPEN_MS = 5 * 60 * 1000;
 const CIRCUIT_JITTER_MS = 45 * 1000;
 
@@ -27,6 +28,8 @@ export type CircuitView = {
   openUntilMs: number | null;
   probeId: string | null;
   probeUntilMs: number | null;
+  /** The calendar key whose failures this count is about. */
+  failingKey: string | null;
 };
 
 export type CircuitFailureOptions = {
@@ -42,7 +45,8 @@ export function emptyCircuit(): CircuitView {
     windowStartedAtMs: null,
     openUntilMs: null,
     probeId: null,
-    probeUntilMs: null
+    probeUntilMs: null,
+    failingKey: null
   };
 }
 
@@ -81,15 +85,17 @@ export function circuitViewFromRow(data: unknown): CircuitView | null {
     windowStartedAtMs: ms(row.window_started_at),
     openUntilMs: ms(row.open_until),
     probeId: typeof row.probe_id === "string" && row.probe_id.length > 0 ? row.probe_id : null,
-    probeUntilMs: ms(row.probe_until)
+    probeUntilMs: ms(row.probe_until),
+    failingKey: typeof row.failing_key === "string" && row.failing_key.length > 0 ? row.failing_key : null
   };
 }
 
 export function noteCircuitFailure(
   row: CircuitView,
   nowMs: number,
+  calendarKey: string,
   opts: CircuitFailureOptions = {}
-): { row: CircuitView; opened: boolean } {
+): { row: CircuitView; opened: boolean; changed: boolean } {
   const failuresToOpen = opts.failuresToOpen ?? CIRCUIT_FAILURES_TO_OPEN;
   const windowMs = opts.windowMs ?? CIRCUIT_WINDOW_MS;
   const openMs = opts.openMs ?? CIRCUIT_OPEN_MS;
@@ -102,12 +108,14 @@ export function noteCircuitFailure(
         windowStartedAtMs: nowMs,
         openUntilMs: nowMs + openMs,
         probeId: null,
-        probeUntilMs: null
-      }
+        probeUntilMs: null,
+        failingKey: calendarKey
+      },
+      changed: true
     };
   }
   if (row.state === "open" && row.openUntilMs !== null && row.openUntilMs > nowMs) {
-    return { row, opened: false };
+    return { row, opened: false, changed: false };
   }
   let failureCount = 1;
   let windowStartedAtMs = nowMs;
@@ -124,27 +132,44 @@ export function noteCircuitFailure(
         windowStartedAtMs,
         openUntilMs: nowMs + openMs,
         probeId: null,
-        probeUntilMs: null
-      }
+        probeUntilMs: null,
+        failingKey: calendarKey
+      },
+      changed: true
     };
   }
   return {
     opened: false,
+    changed: true,
     row: {
       state: "closed",
       failureCount,
       windowStartedAtMs,
       openUntilMs: null,
       probeId: null,
-      probeUntilMs: null
+      probeUntilMs: null,
+      failingKey: calendarKey
     }
   };
 }
 
-/** A successful read closes an open breaker and clears the failure window. */
-export function noteCircuitSuccess(row: CircuitView): { row: CircuitView; closed: boolean } {
+/**
+ * A success clears the streak only for the key that was failing.
+ * A healthy calendar must not wipe failures recorded for a different one.
+ * An open breaker closes when that failing key recovers.
+ */
+export function noteCircuitSuccess(
+  row: CircuitView,
+  calendarKey: string
+): { row: CircuitView; closed: boolean; changed: boolean } {
+  if (row.failingKey !== null && row.failingKey !== calendarKey) {
+    return { row, closed: false, changed: false };
+  }
   const closed = row.state === "open" || row.state === "half_open";
-  return { closed, row: emptyCircuit() };
+  if (!closed && row.failureCount === 0 && row.failingKey === null) {
+    return { row, closed: false, changed: false };
+  }
+  return { closed, changed: true, row: emptyCircuit() };
 }
 
 export type BulkCircuitDecision =

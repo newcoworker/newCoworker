@@ -2616,7 +2616,7 @@ async function bulkCalendarBackoff(
   if (calendarRunClass({ channel, drip }) !== "bulk") return null;
   const { data, error } = await supabase
     .from("calendar_circuit_breakers")
-    .select("state, failure_count, window_started_at, open_until, probe_id, probe_until")
+    .select("state, failure_count, window_started_at, open_until, probe_id, probe_until, failing_key")
     .eq("business_id", run.business_id)
     .maybeSingle();
   if (error) return null;
