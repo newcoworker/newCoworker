@@ -5,8 +5,10 @@ import { SUPABASE_URL, serviceDb } from "./harness";
 
 /**
  * The screenshot sweep gate is service-role only. An authenticated session
- * must not read the marker, write it, or take the lease. Proved against the
- * local stack the worker-integration job boots, which applies the migration.
+ * has no table grant and no execute grant, so the Data API returns 42501
+ * (permission denied) on select, insert, and the lease RPCs. That is the
+ * proof, not an empty RLS result. Proved against the local stack the
+ * worker-integration job boots, which applies the migration.
  */
 
 const ANON_KEY = process.env.ITEST_ANON_KEY ?? "";
@@ -52,8 +54,8 @@ describe("aiflow screenshot retention gate", () => {
     const authed = anonClient(access);
 
     const hidden = await authed.from("aiflow_screenshot_retention").select("id");
-    expect(hidden.error).toBeNull();
-    expect(hidden.data).toEqual([]);
+    expect(hidden.error?.code).toBe("42501");
+    expect(hidden.data).toBeNull();
 
     const inserted = await authed.from("aiflow_screenshot_retention").insert({ id: MARKER });
     expect(inserted.error).not.toBeNull();

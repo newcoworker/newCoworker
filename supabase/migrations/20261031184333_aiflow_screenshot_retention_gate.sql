@@ -39,6 +39,13 @@ comment on table public.aiflow_screenshot_retention is
 
 alter table public.aiflow_screenshot_retention enable row level security;
 
+-- No grants for anon, authenticated, or PUBLIC. Only service_role can touch
+-- this table. Default privileges already omit those roles; the revoke keeps
+-- the denial in this file if that default ever changes.
+revoke all on table public.aiflow_screenshot_retention from public;
+revoke all on table public.aiflow_screenshot_retention from anon;
+revoke all on table public.aiflow_screenshot_retention from authenticated;
+
 grant select, insert, update, delete on table public.aiflow_screenshot_retention to service_role;
 
 create or replace function public.try_acquire_aiflow_screenshot_sweep_lease(
