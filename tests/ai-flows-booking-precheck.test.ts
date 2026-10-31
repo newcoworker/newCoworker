@@ -47,6 +47,7 @@ import {
   PRECHECK_INVITEE_FETCH_CAP,
   type BookingPrecheckDeps
 } from "@/lib/ai-flows/booking-precheck";
+import * as calendarCircuitStore from "@/lib/calendar-tools/calendar-circuit-store";
 import { searchWorkspaceCalendars } from "@/lib/calendar-tools/event-search";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { recordSystemLog } from "@/lib/db/system-logs";
@@ -281,6 +282,36 @@ describe("bookingPrecheckForRun gating", () => {
       useSnapshot: true,
       forceRefresh: true
     });
+  });
+
+  it("does not close the probe when the refreshed calendar read is unreadable", async () => {
+    const finish = vi.spyOn(calendarCircuitStore, "finishCalendarCircuitProbe").mockResolvedValue(undefined);
+    vi.mocked(searchWorkspaceCalendars).mockResolvedValueOnce({
+      events: [],
+      incomplete: true,
+      unreadable: true
+    });
+    await bookingPrecheckForRun(
+      BIZ,
+      RUN,
+      deps({ resolveConnection: vi.fn().mockResolvedValue(null), forceCalendarRefresh: true }),
+      stdDb()
+    );
+    expect(finish).not.toHaveBeenCalled();
+
+    vi.mocked(searchWorkspaceCalendars).mockResolvedValueOnce({
+      events: [],
+      incomplete: false,
+      unreadable: false
+    });
+    await bookingPrecheckForRun(
+      BIZ,
+      RUN,
+      deps({ resolveConnection: vi.fn().mockResolvedValue(null), forceCalendarRefresh: true }),
+      stdDb()
+    );
+    expect(finish).toHaveBeenCalledWith(BIZ);
+    finish.mockRestore();
   });
 
   it("looks ahead as far as Book up to, and 14 days when the page has no setting", async () => {

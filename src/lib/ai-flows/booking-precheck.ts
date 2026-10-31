@@ -325,7 +325,12 @@ export async function bookingPrecheckForRun(
         // sends: another try cannot finish that read.
         calendarUnread = true;
       }
-      if (deps.forceCalendarRefresh) await finishCalendarCircuitProbe(businessId);
+      // A refresh that never reached the provider comes back unreadable and
+      // does not record an outcome. Closing then would release every waiting
+      // bulk run while that calendar is still down.
+      if (deps.forceCalendarRefresh && !found.unreadable) {
+        await finishCalendarCircuitProbe(businessId);
+      }
     } catch (err) {
       calendarUnread = true;
       logger.warn("booking precheck: calendar search failed", {

@@ -28,8 +28,9 @@ cannot leave the breaker half-open. A success closes an open breaker only for th
 A different calendar does not end that window early. A half-open probe
 closes on that same key. Another calendar in the same check does not
 close it first, so a later failure still reopens the breaker. If the
-probe finishes and the row is still half-open, the failing calendar was
-not read and the finish closes it. The run that already owns the probe
+probe finishes with a readable check and the row is still half-open, the
+failing calendar was not read and the finish closes it. An unreadable
+refresh does not close it, because that read never reached the provider. The run that already owns the probe
 is told to probe again, so a retry still refreshes. The unread hold
 keeps `drip_slot_at` the same way the backoff does. While the breaker is
 still closed, a success only clears the key that was failing. A failure
