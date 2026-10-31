@@ -12,8 +12,10 @@ import {
   nextDripSlotMs,
   planDripEnrollment,
   readDripAnchor,
-  summarizeDripAnchor
+  summarizeDripAnchor,
+  type DripWindow
 } from "../supabase/functions/_shared/ai_flows/drip_pacing";
+import { timeWindowDecision } from "../supabase/functions/_shared/ai_flows/quiet_hours";
 
 // Phoenix never observes DST, so these instants stay exact.
 const PHX = "America/Phoenix";
@@ -632,4 +634,212 @@ describe("estimateDripQueue", () => {
     expect(estimate?.firstSendMs).toBe(Date.parse("2026-11-02T16:00:00.000Z"));
     expect(estimate?.lastSendMs).toBe(Date.parse("2026-11-02T16:01:00.000Z"));
   });
+
+  it("matches a one-step walk across weeks, overnight windows, and clock changes", () => {
+    const cases: Array<{
+      nowMs: number;
+      intervalMs: number;
+      queuedCount: number;
+      earliestSlotMs: number | null;
+      window?: DripWindow | null;
+    }> = [
+      {
+        nowMs: SAT_11,
+        intervalMs: INTERVAL,
+        queuedCount: 2_000,
+        earliestSlotMs: SAT_11,
+        window: null
+      },
+      {
+        nowMs: SAT_10,
+        intervalMs: INTERVAL,
+        queuedCount: 4_000,
+        earliestSlotMs: SAT_11,
+        window: WEEKDAY_WINDOW
+      },
+      {
+        nowMs: SAT_1830,
+        intervalMs: 90 * INTERVAL,
+        queuedCount: 40,
+        earliestSlotMs: SAT_1830,
+        window: WEEKDAY_WINDOW
+      },
+      {
+        nowMs: SAT_11,
+        intervalMs: 500 * INTERVAL,
+        queuedCount: 12,
+        earliestSlotMs: SAT_11,
+        window: WEEKDAY_WINDOW
+      },
+      {
+        nowMs: Date.parse("2026-10-31T02:00:00.000Z"),
+        intervalMs: INTERVAL,
+        queuedCount: 1_500,
+        earliestSlotMs: Date.parse("2026-10-31T05:00:00.000Z"),
+        window: {
+          timezone: TORONTO,
+          start: "01:00",
+          end: "04:00",
+          daysOfWeek: [0, 1, 2, 3, 4, 5, 6]
+        }
+      },
+      {
+        nowMs: Date.parse("2026-03-07T05:00:00.000Z"),
+        intervalMs: 5 * INTERVAL,
+        queuedCount: 200,
+        earliestSlotMs: Date.parse("2026-03-08T05:00:00.000Z"),
+        window: {
+          timezone: TORONTO,
+          start: "01:00",
+          end: "04:00"
+        }
+      },
+      {
+        nowMs: Date.parse("2026-10-31T01:30:00.000Z"),
+        intervalMs: INTERVAL,
+        queuedCount: 400,
+        earliestSlotMs: Date.parse("2026-10-31T02:00:00.000Z"),
+        window: {
+          timezone: TORONTO,
+          start: "22:00",
+          end: "06:00",
+          daysOfWeek: [1, 2, 3, 4, 5, 6]
+        }
+      },
+      {
+        nowMs: SAT_11,
+        intervalMs: INTERVAL,
+        queuedCount: 30,
+        earliestSlotMs: SAT_11,
+        window: { timezone: "Not/AZone", start: "09:00", end: "17:00" }
+      },
+      {
+        nowMs: SAT_11,
+        intervalMs: INTERVAL,
+        queuedCount: 8,
+        earliestSlotMs: SAT_11,
+        window: { timezone: TORONTO, start: "09:00", end: "09:00" }
+      },
+      {
+        nowMs: SAT_11,
+        intervalMs: INTERVAL,
+        queuedCount: 8,
+        earliestSlotMs: SAT_11,
+        window: { timezone: TORONTO, start: "09:00", end: "17:00", daysOfWeek: [99] }
+      },
+      {
+        nowMs: phx(9, 11),
+        intervalMs: 15 * INTERVAL,
+        queuedCount: 300,
+        earliestSlotMs: phx(9, 9),
+        window: { timezone: PHX, start: "09:00", end: "17:00", daysOfWeek: [1] }
+      },
+      {
+        // Saturday 22:00 ET. Sunday is closed, so the stretch ends at midnight.
+        nowMs: Date.parse("2026-11-01T02:00:00.000Z"),
+        intervalMs: INTERVAL,
+        queuedCount: 30,
+        earliestSlotMs: Date.parse("2026-11-01T02:00:00.000Z"),
+        window: {
+          timezone: TORONTO,
+          start: "22:00",
+          end: "06:00",
+          daysOfWeek: [1, 2, 3, 4, 5, 6]
+        }
+      },
+      {
+        // Exactly local midnight, which is still inside 22:00-06:00. The next
+        // midnight guess is this same instant, so it is not after pos.
+        nowMs: Date.parse("2026-10-31T04:00:00.000Z"),
+        intervalMs: INTERVAL,
+        queuedCount: 15,
+        earliestSlotMs: Date.parse("2026-10-31T04:00:00.000Z"),
+        window: {
+          timezone: TORONTO,
+          start: "22:00",
+          end: "06:00",
+          daysOfWeek: [0, 1, 2, 3, 4, 5, 6]
+        }
+      },
+      {
+        // 03:00 is inside an overnight window. The next midnight is after close.
+        nowMs: Date.parse("2026-10-31T07:00:00.000Z"),
+        intervalMs: INTERVAL,
+        queuedCount: 20,
+        earliestSlotMs: Date.parse("2026-10-31T07:00:00.000Z"),
+        window: { timezone: TORONTO, start: "22:00", end: "06:00" }
+      },
+      {
+        // Monday 2026-02-23, two weeks before the spring clock change.
+        nowMs: Date.parse("2026-02-23T06:00:00.000Z"),
+        intervalMs: INTERVAL,
+        queuedCount: 2_600,
+        earliestSlotMs: Date.parse("2026-02-23T06:00:00.000Z"),
+        window: { timezone: TORONTO, start: "01:00", end: "04:00" }
+      },
+      {
+        // Sunday 2026-03-01. The spring change is one week later, inside the window.
+        nowMs: Date.parse("2026-03-01T06:00:00.000Z"),
+        intervalMs: INTERVAL,
+        queuedCount: 1_400,
+        earliestSlotMs: Date.parse("2026-03-01T06:00:00.000Z"),
+        window: { timezone: TORONTO, start: "01:00", end: "04:00" }
+      },
+      {
+        nowMs: SAT_11,
+        intervalMs: INTERVAL,
+        queuedCount: 10,
+        earliestSlotMs: SAT_11,
+        window: {
+          timezone: TORONTO,
+          start: "11:00",
+          end: "11:01",
+          daysOfWeek: [1, 2, 3, 4, 5, 6]
+        }
+      }
+    ];
+    for (const args of cases) {
+      expect(estimateDripQueue(args)).toEqual(walkDripQueue(args));
+    }
+    const started = Date.now();
+    const fast = estimateDripQueue({
+      nowMs: SAT_11,
+      intervalMs: INTERVAL,
+      queuedCount: 20_000,
+      earliestSlotMs: SAT_11,
+      window: WEEKDAY_WINDOW
+    });
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(fast?.queuedCount).toBe(20_000);
+    expect(fast?.firstSendMs).toBe(SAT_11);
+    expect(fast && fast.lastSendMs > fast.firstSendMs).toBe(true);
+  });
 });
+
+/** The old per-send walk, kept as the oracle for the week jump. */
+function walkDripQueue(args: {
+  nowMs: number;
+  intervalMs: number;
+  queuedCount: number;
+  earliestSlotMs: number | null;
+  window?: DripWindow | null;
+}): { queuedCount: number; firstSendMs: number; lastSendMs: number } | null {
+  if (!Number.isFinite(args.intervalMs) || args.intervalMs <= 0) return null;
+  const count = Math.floor(args.queuedCount);
+  if (!Number.isFinite(count) || count < 1) return null;
+  const earliest =
+    args.earliestSlotMs !== null && Number.isFinite(args.earliestSlotMs) ? args.earliestSlotMs : null;
+  const startFrom = earliest === null ? args.nowMs : Math.max(earliest, args.nowMs);
+  const firstSendMs = walkSnap(startFrom, args.window);
+  let lastSendMs = firstSendMs;
+  for (let i = 1; i < count; i++) lastSendMs = walkSnap(lastSendMs + args.intervalMs, args.window);
+  return { queuedCount: count, firstSendMs, lastSendMs };
+}
+
+function walkSnap(ms: number, window?: DripWindow | null): number {
+  if (!window) return ms;
+  const decision = timeWindowDecision(ms, window);
+  if (decision.allowed) return ms;
+  const again = timeWindowDecision(decision.resumeAtMs, window);
+  return again.allowed ? decision.resumeAtMs : again.resumeAtMs;
+}
