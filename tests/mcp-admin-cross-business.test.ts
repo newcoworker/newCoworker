@@ -14,7 +14,8 @@
  * field, and on an aal2 token). None of them authorize another tenant.
  * Every tool whose schema declares business_id is called with the other
  * business's id. A new tool is covered by being registered, not by a new
- * line in this file.
+ * line in this file. `fetch` has no business_id field: the business rides
+ * inside the id, and the matrix calls it with an id for the other business.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
@@ -46,8 +47,12 @@ const services = vi.hoisted(() => ({
   listCustomerMemories: vi.fn(),
   getCustomerMemory: vi.fn(),
   createCustomerMemory: vi.fn(),
+  updateCustomerOwnerFields: vi.fn(),
+  recordInteractionAndIncrement: vi.fn(),
   listMessagesForCustomer: vi.fn(),
   listTranscriptsForBusiness: vi.fn(),
+  getTranscriptById: vi.fn(),
+  listTurns: vi.fn(),
   listSystemLogsAll: vi.fn(),
   sendTelnyxSms: vi.fn(),
   getTelnyxMessagingForBusiness: vi.fn(),
@@ -61,6 +66,9 @@ const services = vi.hoisted(() => ({
   getBusinessAgent: vi.fn(),
   countBusinessAgents: vi.fn(),
   manageEmployee: vi.fn(),
+  listTeamMembers: vi.fn(),
+  getTeamMember: vi.fn(),
+  getBusiness: vi.fn(),
   applyNotificationPreferenceToggles: vi.fn(),
   getNotificationPreferences: vi.fn(),
   updateNotificationPreferences: vi.fn(),
@@ -80,6 +88,13 @@ const services = vi.hoisted(() => ({
   editProspectDraft: vi.fn(),
   skipProspect: vi.fn(),
   getProspect: vi.fn(),
+  getOutreachSettings: vi.fn(),
+  listProspectsByStatus: vi.fn(),
+  countProspectsByStatus: vi.fn(),
+  fireContactEvent: vi.fn(),
+  fireGoalEvent: vi.fn(),
+  resolveImplicitContactOwner: vi.fn(),
+  loadLatestContactLeadFacts: vi.fn(),
   outboundAiCallsAllowedForBusiness: vi.fn(),
   applyOwnerCorrectionEffects: vi.fn(),
   restoreContentRows: vi.fn()
@@ -181,7 +196,9 @@ vi.mock("@/lib/ai-flows/manual-run-tool", () => ({
 vi.mock("@/lib/customer-memory/db", () => ({
   listCustomerMemories: services.listCustomerMemories,
   getCustomerMemory: services.getCustomerMemory,
-  createCustomerMemory: services.createCustomerMemory
+  createCustomerMemory: services.createCustomerMemory,
+  updateCustomerOwnerFields: services.updateCustomerOwnerFields,
+  recordInteractionAndIncrement: services.recordInteractionAndIncrement
 }));
 
 vi.mock("@/lib/db/sms-history", () => ({
@@ -189,7 +206,9 @@ vi.mock("@/lib/db/sms-history", () => ({
 }));
 
 vi.mock("@/lib/db/voice-transcripts", () => ({
-  listTranscriptsForBusiness: services.listTranscriptsForBusiness
+  listTranscriptsForBusiness: services.listTranscriptsForBusiness,
+  getTranscriptById: services.getTranscriptById,
+  listTurns: services.listTurns
 }));
 
 vi.mock("@/lib/db/system-logs", async () => {
@@ -222,6 +241,36 @@ vi.mock("@/lib/agents/db", () => ({
 
 vi.mock("@/lib/employees/manage-tool", () => ({
   manageEmployee: services.manageEmployee
+}));
+
+vi.mock("@/lib/db/employees", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/db/employees")>("@/lib/db/employees");
+  return {
+    ...actual,
+    listTeamMembers: services.listTeamMembers,
+    getTeamMember: services.getTeamMember
+  };
+});
+
+vi.mock("@/lib/db/businesses", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/db/businesses")>("@/lib/db/businesses");
+  return { ...actual, getBusiness: services.getBusiness };
+});
+
+vi.mock("@/lib/ai-flows/contact-event-hooks", () => ({
+  fireContactEvent: services.fireContactEvent
+}));
+
+vi.mock("@/lib/ai-flows/goal-hooks", () => ({
+  fireGoalEvent: services.fireGoalEvent
+}));
+
+vi.mock("@/lib/db/implicit-contact-owner", () => ({
+  resolveImplicitContactOwner: services.resolveImplicitContactOwner
+}));
+
+vi.mock("@/lib/owner-alerts/lead-facts", () => ({
+  loadLatestContactLeadFacts: services.loadLatestContactLeadFacts
 }));
 
 vi.mock("@/lib/notifications/preferences-tool", async () => {
@@ -285,7 +334,10 @@ vi.mock("@/lib/outreach/owner", () => ({
 }));
 
 vi.mock("@/lib/outreach/db", () => ({
-  getProspect: services.getProspect
+  getProspect: services.getProspect,
+  getOutreachSettings: services.getOutreachSettings,
+  listProspectsByStatus: services.listProspectsByStatus,
+  countProspectsByStatus: services.countProspectsByStatus
 }));
 
 vi.mock("@/lib/plans/outbound-ai-calls", async () => {
@@ -350,8 +402,13 @@ const PAUSED = [false, true] as const;
  * list by declaring the field; there is no second hand-maintained registry.
  * `search` is the one exception that answers a foreign business with an empty
  * list instead of the permission error. Its contact read still must not run.
+ * `fetch` is not in this list: its schema is only `id`, and the business is
+ * encoded in that id (`contact:<businessId>:<e164>` and the same for thread
+ * and call). The matrix calls it separately so a copied id is not a capability.
  */
 const BUSINESS_SCOPED_TOOLS = allMcpTools.filter((tool) => "business_id" in tool.schema);
+const fetchTool = allMcpTools.find((tool) => tool.name === "fetch");
+const platformSearchTool = allMcpTools.find((tool) => tool.name === "search_platform_businesses");
 
 const REQUIRED_CROSS_BUSINESS_TOOLS = [
   "send_sms",
@@ -528,6 +585,10 @@ describe("the posture matrix", () => {
     }
     expect(memberAuth().aal).toBe("aal2");
     expect(memberAuth().email).toBe(MEMBER);
+    expect(fetchTool).toBeTruthy();
+    expect(names.has("fetch")).toBe(false);
+    expect(platformSearchTool).toBeTruthy();
+    expect(names.has("search_platform_businesses")).toBe(false);
   });
 
   it.each(CASES)(
@@ -553,6 +614,16 @@ describe("the posture matrix", () => {
           continue;
         }
         await expect(runTool(tool, args, auth), tool.name).rejects.toThrow(REFUSAL);
+      }
+
+      // The business is the middle segment. A guessed id must die at the role
+      // check, before the contact, thread, or call read.
+      for (const kind of ["contact", "thread", "call"] as const) {
+        const ref = kind === "call" ? "call-1" : "ref-1";
+        await expect(
+          runTool(fetchTool!, { id: `${kind}:${OTHER}:${ref}` }, auth),
+          `fetch ${kind}`
+        ).rejects.toThrow(REFUSAL);
       }
 
       expect((await REPAGE(post("repace", OTHER), { params: Promise.resolve({ id: FLOW }) })).status).toBe(
@@ -778,6 +849,71 @@ describe("only the verified platform admin crosses businesses", () => {
     expect(mfa.mock.results.every((result) => result.value === false)).toBe(true);
     expect(repaceFlowDrip).not.toHaveBeenCalled();
     expect(getBusinessRoleForEmail).toHaveBeenCalledWith(OTHER, ADMIN);
+  });
+
+  it("lets the same admin cancel queued runs only through hasAdminMfa, and aal1 is refused", async () => {
+    const mfa = vi.spyOn(adminAal, "hasAdminMfa");
+    session.user = {
+      id: "admin-1",
+      email: ADMIN,
+      user_metadata: { tier: "starter" },
+      app_metadata: {}
+    };
+    session.aal = "aal2";
+    const res = await CANCEL(post("cancel-queued", OTHER), { params: Promise.resolve({ id: FLOW }) });
+    expect(res.status).toBe(200);
+    expect(mfa).toHaveBeenCalledWith(ADMIN, "aal2");
+    expect(mfa.mock.results.some((result) => result.value === true)).toBe(true);
+    expect(cancelQueuedFlowRuns).toHaveBeenCalledWith({
+      businessId: OTHER,
+      flowId: FLOW,
+      canceledBy: "admin-1",
+      reason: "cancel_queued",
+      includeInFlight: true
+    });
+    expect(getBusinessRoleForEmail).not.toHaveBeenCalled();
+
+    mfa.mockClear();
+    vi.mocked(cancelQueuedFlowRuns).mockClear();
+    session.aal = "aal1";
+    const denied = await CANCEL(post("cancel-queued", OTHER), { params: Promise.resolve({ id: FLOW }) });
+    expect(denied.status).toBe(403);
+    expect(mfa).toHaveBeenCalledWith(ADMIN, "aal1");
+    expect(mfa.mock.results.every((result) => result.value === false)).toBe(true);
+    expect(cancelQueuedFlowRuns).not.toHaveBeenCalled();
+    expect(getBusinessRoleForEmail).toHaveBeenCalledWith(OTHER, ADMIN);
+  });
+
+  it("refuses search_platform_businesses without MFA and allows it at aal2", async () => {
+    // tests/mcp-tools-read.test.ts refuses a forged isAdmin flag and an admin
+    // email with no connector client. It never sends that email at aal1 or
+    // with the assurance claim missing. This tool checks isMcpConnectorPlatformAdmin
+    // itself, before any query, so the requireMcpBusinessRole cases do not cover it.
+    expect(platformSearchTool).toBeTruthy();
+    dbState.queries = 0;
+    const found = (await runTool(platformSearchTool!, { query: "Other" }, admin)) as {
+      businesses: Array<{ business_id: string; name: string | null }>;
+      truncated: boolean;
+    };
+    expect(dbState.queries).toBeGreaterThan(0);
+    expect(found.businesses).toEqual([{ business_id: OTHER, name: "Other Co" }]);
+    expect(found.truncated).toBe(false);
+    expect(logAdminAction).not.toHaveBeenCalled();
+
+    for (const aal of ["aal1", undefined] as const) {
+      const weak = {
+        userId: "admin-1",
+        email: "Platform-Admin@example.com",
+        client: "claude" as const,
+        ...(aal ? { aal } : {})
+      };
+      dbState.queries = 0;
+      await expect(runTool(platformSearchTool!, { query: "Other" }, weak)).rejects.toThrow(
+        /Only the platform admin/
+      );
+      expect(dbState.queries).toBe(0);
+      expect(logAdminAction).not.toHaveBeenCalled();
+    }
   });
 
   it("ignores admin fields stuffed into the verified token extra", async () => {

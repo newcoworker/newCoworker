@@ -5,7 +5,7 @@ metadata:
   node_type: memory
   type: project
   originSessionId: mcp-admin-cross-business
-  modified: 2026-10-31T03:10:00.000Z
+  modified: 2026-10-31T03:30:00.000Z
 ---
 
 The MCP connector grants cross-business access only to the platform admin
@@ -53,5 +53,10 @@ as the admin. Do not set `isAdmin` on `toAuthUser`. A new plan tier belongs
 in `PLAN_TIERS`; the cross-business refusal matrix iterates that list plus
 `BUSINESS_ROLES`, and every MCP tool whose input schema has `business_id`
 (from `allMcpTools`, not a hand list). `search` answers a foreign business
-with an empty list. Every other tool throws. An existing connector must be
-connected again after MFA before cross-business calls work.
+with an empty list. `fetch` has no `business_id` field: the business is
+inside the id, and the matrix still refuses an id for another business
+before the contact, thread, or call read. `search_platform_businesses`
+is admin-only and has no `business_id`; `aal1` and a missing level are
+refused before the query, and `aal2` is allowed. Every other business-scoped
+tool throws. An existing connector must be connected again after MFA
+before cross-business calls work.
