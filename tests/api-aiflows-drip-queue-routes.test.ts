@@ -8,14 +8,23 @@ vi.mock("@/lib/auth", () => ({
 vi.mock("@/lib/ai-flows/db", () => ({
   repaceFlowDrip: vi.fn(),
   cancelQueuedFlowRuns: vi.fn(),
-  updateAiFlow: vi.fn()
+  updateAiFlow: vi.fn(),
+  getAiFlow: vi.fn()
+}));
+vi.mock("@/lib/ai-flows/drip-estimate", () => ({
+  dripQueueForFlow: vi.fn(async () => null)
+}));
+vi.mock("@/lib/ai-flows/drip-estimate-copy", () => ({
+  dripQueueSummaryForOwner: vi.fn(async () => "100 queued. First send today 11:00 AM ET, last about 12:39 PM ET.")
 }));
 
 import { POST as REPAGE } from "@/app/api/aiflows/[id]/repace/route";
 import { POST as CANCEL } from "@/app/api/aiflows/[id]/cancel-queued/route";
-import { PATCH } from "@/app/api/aiflows/[id]/route";
+import { GET, PATCH } from "@/app/api/aiflows/[id]/route";
 import { getAuthUser, requireBusinessRole } from "@/lib/auth";
-import { cancelQueuedFlowRuns, repaceFlowDrip, updateAiFlow } from "@/lib/ai-flows/db";
+import { cancelQueuedFlowRuns, getAiFlow, repaceFlowDrip, updateAiFlow } from "@/lib/ai-flows/db";
+import { dripQueueForFlow } from "@/lib/ai-flows/drip-estimate";
+import { dripQueueSummaryForOwner } from "@/lib/ai-flows/drip-estimate-copy";
 
 const OWNER = { userId: "u-1", email: "owner@example.com", isAdmin: false };
 const BIZ = "11111111-1111-4111-8111-111111111111";
@@ -116,5 +125,46 @@ describe("drip queue routes", () => {
     expect(updateAiFlow).toHaveBeenCalledWith(
       expect.objectContaining({ enabled: false, runCanceledBy: "u-1", editSource: "dashboard" })
     );
+  });
+});
+
+describe("GET /api/aiflows/[id]", () => {
+  function getReq() {
+    return new Request(`http://localhost/api/aiflows/${FLOW}?businessId=${BIZ}`);
+  }
+
+  it("returns the flow with a null drip queue when nothing is waiting", async () => {
+    vi.mocked(getAiFlow).mockResolvedValue({ id: FLOW, name: "Follow-up" } as never);
+    const res = await GET(getReq(), ctx());
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.data.dripQueue).toBeNull();
+    expect(dripQueueSummaryForOwner).not.toHaveBeenCalled();
+  });
+
+  it("includes the finish summary when a drip queue is waiting", async () => {
+    vi.mocked(getAiFlow).mockResolvedValue({ id: FLOW, name: "Follow-up" } as never);
+    vi.mocked(dripQueueForFlow).mockResolvedValue({
+      flowId: FLOW,
+      flowName: "Follow-up",
+      queuedCount: 100,
+      firstSendAt: "2026-10-31T15:00:00.000Z",
+      lastSendAt: "2026-10-31T16:39:00.000Z",
+      timeZone: "America/Toronto",
+      estimatedAt: "2026-10-31T14:00:00.000Z"
+    });
+    const res = await GET(getReq(), ctx());
+    const body = await res.json();
+    expect(body.data.dripQueue).toMatchObject({
+      queuedCount: 100,
+      timeZone: "America/Toronto",
+      summary: "100 queued. First send today 11:00 AM ET, last about 12:39 PM ET."
+    });
+  });
+
+  it("404s an unknown flow", async () => {
+    vi.mocked(getAiFlow).mockResolvedValue(null);
+    const res = await GET(getReq(), ctx());
+    expect(res.status).toBe(404);
   });
 });

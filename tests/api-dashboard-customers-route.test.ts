@@ -56,6 +56,9 @@ vi.mock("@/lib/db/employees", () => ({
 
 vi.mock("@/lib/ai-flows/goal-hooks", () => ({ fireGoalEvent: vi.fn() }));
 vi.mock("@/lib/ai-flows/contact-event-hooks", () => ({ fireContactEvent: vi.fn() }));
+vi.mock("@/lib/ai-flows/drip-estimate", () => ({
+  dripQueuesForAddedTags: vi.fn(async () => [])
+}));
 
 import { GET as LIST_GET } from "@/app/api/dashboard/customers/route";
 import {

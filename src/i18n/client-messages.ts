@@ -88,6 +88,7 @@ export const SECTION_CLIENT_MESSAGES = {
       "dashboard.contactBook",
       "dashboard.deals",
       "dashboard.doNotContact",
+      "dashboard.dripQueue",
       "dashboard.neverAutoFollowUp",
       "dashboard.employeeAvailability",
       "dashboard.fubImport",

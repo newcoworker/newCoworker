@@ -117,9 +117,19 @@ export const getFlowTool = defineMcpTool({
     enabled: z.boolean(),
     definition: z.record(z.string(), z.unknown()),
     created_at: z.string().nullable(),
-    updated_at: z.string().nullable()
+    updated_at: z.string().nullable(),
+    drip_queue: z
+      .object({
+        queued_count: z.number(),
+        first_send_at: z.string(),
+        last_send_at: z.string(),
+        timezone: z.string(),
+        summary: z.string()
+      })
+      .nullable()
   }),
-  description: "Get one AiFlow's full definition (trigger, steps, settings).",
+  description:
+    "Get one AiFlow's full definition (trigger, steps, settings). When the flow paces queued first sends, drip_queue says how many are waiting, when the first sends, and the estimated last send in the flow's timezone. Tell the owner that summary.",
   schema: {
     business_id: businessIdField,
     flow_id: z.string().uuid()
@@ -130,13 +140,25 @@ export const getFlowTool = defineMcpTool({
     const { getAiFlow } = await import("@/lib/ai-flows/db");
     const row = await getAiFlow(businessId, args.flow_id);
     if (!row) throw new McpToolError("Flow not found.");
+    const { dripQueueForFlow } = await import("@/lib/ai-flows/drip-estimate");
+    const { dripQueueSummaryForOwner } = await import("@/lib/ai-flows/drip-estimate-copy");
+    const dripQueue = await dripQueueForFlow(businessId, row);
     return {
       flow_id: row.id,
       name: row.name,
       enabled: row.enabled,
       definition: row.definition,
       created_at: row.created_at,
-      updated_at: row.updated_at
+      updated_at: row.updated_at,
+      drip_queue: dripQueue
+        ? {
+            queued_count: dripQueue.queuedCount,
+            first_send_at: dripQueue.firstSendAt,
+            last_send_at: dripQueue.lastSendAt,
+            timezone: dripQueue.timeZone,
+            summary: await dripQueueSummaryForOwner(businessId, dripQueue, Date.now())
+          }
+        : null
     };
   }
 });

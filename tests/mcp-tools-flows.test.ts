@@ -40,6 +40,12 @@ vi.mock("@/lib/ai-flows/versions", () => ({
   restoreFlowVersion: vi.fn()
 }));
 vi.mock("@/lib/rate-limit", () => ({ rateLimit: vi.fn() }));
+vi.mock("@/lib/ai-flows/drip-estimate", () => ({
+  dripQueueForFlow: vi.fn(async () => null)
+}));
+vi.mock("@/lib/ai-flows/drip-estimate-copy", () => ({
+  dripQueueSummaryForOwner: vi.fn(async () => "100 queued. First send today 11:00 AM ET, last about 12:39 PM ET.")
+}));
 
 import { McpToolError, requireMcpBusinessRole } from "@/lib/mcp/auth";
 import {
@@ -77,6 +83,8 @@ import { processWebhookFlowEvent } from "@/lib/ai-flows/webhook-events";
 import { runAiFlowTool } from "@/lib/ai-flows/manual-run-tool";
 import { listFlowVersions, restoreFlowVersion } from "@/lib/ai-flows/versions";
 import { rateLimit } from "@/lib/rate-limit";
+import { dripQueueForFlow } from "@/lib/ai-flows/drip-estimate";
+import { dripQueueSummaryForOwner } from "@/lib/ai-flows/drip-estimate-copy";
 import { runTool } from "./helpers/run-mcp-tool";
 
 const AUTH = { userId: "user-1", email: "owner@biz.com" };
@@ -164,8 +172,34 @@ describe("list_flows / get_flow", () => {
     vi.mocked(getAiFlow).mockResolvedValue(FLOW_ROW as never);
     const result = (await runTool(getFlowTool, { flow_id: FLOW_ID }, AUTH)) as {
       definition: unknown;
+      drip_queue: unknown;
     };
     expect(result.definition).toEqual(DEFINITION);
+    expect(result.drip_queue).toBeNull();
+  });
+
+  it("includes the drip finish estimate so the coworker can tell the owner", async () => {
+    vi.mocked(getAiFlow).mockResolvedValue(FLOW_ROW as never);
+    vi.mocked(dripQueueForFlow).mockResolvedValueOnce({
+      flowId: FLOW_ID,
+      flowName: "Lead intake",
+      queuedCount: 100,
+      firstSendAt: "2026-10-31T15:00:00.000Z",
+      lastSendAt: "2026-10-31T16:39:00.000Z",
+      timeZone: "America/Toronto",
+      estimatedAt: "2026-10-31T14:00:00.000Z"
+    });
+    const result = (await runTool(getFlowTool, { flow_id: FLOW_ID }, AUTH)) as {
+      drip_queue: { summary: string; queued_count: number; timezone: string };
+    };
+    expect(dripQueueSummaryForOwner).toHaveBeenCalled();
+    expect(result.drip_queue).toEqual({
+      queued_count: 100,
+      first_send_at: "2026-10-31T15:00:00.000Z",
+      last_send_at: "2026-10-31T16:39:00.000Z",
+      timezone: "America/Toronto",
+      summary: "100 queued. First send today 11:00 AM ET, last about 12:39 PM ET."
+    });
   });
 
   it("errors on an unknown flow", async () => {

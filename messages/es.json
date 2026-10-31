@@ -2436,6 +2436,12 @@
       "resultSummary": "{updated} actualizados, {failed} fallidos",
       "moreFailures": "y {count, plural, one {# fallo más} other {# fallos más}}"
     },
+    "dripQueue": {
+      "one": "{count} en cola. Se envía {when}.",
+      "many": "{count} en cola. Primer envío {first}, el último alrededor de {last}.",
+      "today": "hoy",
+      "tomorrow": "mañana"
+    },
     "companion": {
       "launcher": {
         "open": "Pregunta a la IA",
