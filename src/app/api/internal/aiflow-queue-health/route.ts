@@ -4,9 +4,10 @@
  * pg_cron -> Edge `aiflow-queue-health` -> this route.
  * Bearer: `Authorization: Bearer <INTERNAL_CRON_SECRET>`.
  *
- * Flags a business whose oldest claimable queued AiFlow run is past the
- * stuck threshold, and one whose calendar precheck failures exceed the
- * threshold in the last hour. One open incident is one alert.
+ * Flags a business whose oldest claimable queued AiFlow run has been
+ * ready past the stuck threshold on two checks in a row, and one whose
+ * calendar precheck failures exceed the threshold in the last hour.
+ * One open incident is one alert.
  *
  * 60s matches the Edge bridge.
  */
@@ -32,6 +33,9 @@ async function runSweep(request: Request): Promise<Response> {
       stuck: result.stuck,
       queueAlerted: result.queueAlerted,
       queueCleared: result.queueCleared,
+      queuePending: result.queuePending,
+      queueRecheckSkipped: result.queueRecheckSkipped,
+      queueSuppressed: result.queueSuppressed,
       calendarBursts: result.calendarBursts,
       calendarAlerted: result.calendarAlerted,
       calendarCleared: result.calendarCleared,
