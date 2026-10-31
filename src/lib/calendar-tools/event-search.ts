@@ -12,6 +12,7 @@
  * is not marked for reauth, so an older grant keeps working.
  */
 import { workspaceProxyForBusiness, workspaceProxyStatusForBusiness } from "@/lib/workspace/proxy";
+import { DirectTransportUnreachable } from "@/lib/workspace/direct-transport";
 import {
   normalizeGoogleEvent,
   normalizeGraphEvent
@@ -49,9 +50,11 @@ const CALENDAR_LIST_PAGE_CAP = 5;
  */
 export const CALENDAR_SEARCH_CONCURRENCY = 4;
 /**
- * One Google or Graph call. Shorter than the worker's 8s precheck budget
- * and shorter than the transport's 20s default, so a hung calendar fails
- * this check instead of holding every other calendar behind it.
+ * Budget for one calendar provider attempt: the connection lookup, token
+ * refresh, the HTTP call, and the body. Shorter than the worker's 8s
+ * precheck. The slot is released when this elapses. The HTTP socket uses
+ * the same budget. A token refresh that is already in flight still ends
+ * on its own cap. It does not keep the slot.
  */
 export const CALENDAR_PROVIDER_CALL_TIMEOUT_MS = 2_500;
 
@@ -63,7 +66,11 @@ type CallGate = {
 type SearchDeps = CalendarReadDeps & {
   callConcurrency?: number;
   providerCallTimeoutMs?: number;
-  stats?: { liveCalls: number };
+  /**
+   * Attempts that took a concurrency slot: a calendar-list page, an event
+   * page, or a CalDAV read. A timeout counts. A snapshot hit does not.
+   */
+  stats?: { providerCalls: number };
   callGate?: CallGate;
 };
 
@@ -98,8 +105,12 @@ function withCallGate(deps?: SearchDeps): SearchDeps & { callGate: CallGate } {
 }
 
 /**
- * One live provider call, under the shared cap, with the caller's timeout
- * forwarded to the transport so the socket actually aborts.
+ * One live provider attempt under the shared cap.
+ *
+ * The deadline covers everything inside `run`, including the connection
+ * lookup and token refresh, not only the provider HTTP call. When it
+ * elapses the slot is released and the error is the same upstream timeout
+ * the search already treats as an unread calendar.
  */
 async function limitedProviderCall<T>(
   deps: SearchDeps & { callGate: CallGate },
@@ -107,10 +118,27 @@ async function limitedProviderCall<T>(
 ): Promise<T> {
   const timeoutMs = deps.providerCallTimeoutMs ?? CALENDAR_PROVIDER_CALL_TIMEOUT_MS;
   await deps.callGate.acquire();
+  const gate: { timer: ReturnType<typeof setTimeout> | undefined } = { timer: undefined };
+  const attempt = run(timeoutMs).then(
+    (value) => ({ ok: true as const, value }),
+    (error: unknown) => ({ ok: false as const, error })
+  );
   try {
-    if (deps.stats) deps.stats.liveCalls += 1;
-    return await run(timeoutMs);
+    if (deps.stats) deps.stats.providerCalls += 1;
+    const winner = await Promise.race([
+      attempt,
+      new Promise<never>((_, reject) => {
+        gate.timer = setTimeout(() => {
+          reject(
+            new DirectTransportUnreachable("upstream_timeout", "Provider request timed out")
+          );
+        }, timeoutMs);
+      })
+    ]);
+    if (!winner.ok) throw winner.error;
+    return winner.value;
   } finally {
+    clearTimeout(gate.timer);
     deps.callGate.release();
   }
 }
@@ -429,8 +457,9 @@ async function fetchOneCalendarLive(
     providerConfigKey: connection.providerConfigKey
   };
   try {
-    // Direct Google or Graph. The timeout aborts the socket. A leftover
-    // nango row never leaves the proxy.
+    // Direct Google or Graph. The deadline above includes token refresh.
+    // timeoutMs also aborts this HTTP call and its body. A leftover nango
+    // row never leaves the proxy.
     const res = await limitedProviderCall(
       deps,
       (timeoutMs): ReturnType<typeof workspaceProxyForBusiness> =>

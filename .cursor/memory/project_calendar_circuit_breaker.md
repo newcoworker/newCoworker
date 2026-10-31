@@ -42,11 +42,18 @@ Lead, referral, and inbound runs are not given that backoff. They keep the
 existing precheck and its handoff. Slot confirmation stays a live provider
 read. See [[project_calendar_event_snapshot]].
 
-A worker-side precheck timeout (the 8s abort) never reached this recorder,
-because the Node route was still running and often finished as a success.
-`recordWorkerPrecheckTimeout` counts that abort. The key is
-`precheck:worker-timeout` when nothing else is already failing, and the
-key already on the row when one is. Three timeouts inside the window open
-the breaker. A later success on a different calendar does not clear them.
-The half-open probe still closes when the live read is readable, because
-that probe does not read the timeout key.
+A worker-side precheck timeout (the 8s abort) is recorded by
+`record_calendar_circuit` (`p_op = timeout`), which locks the row before
+it changes the count. The key is `precheck:worker-timeout` when nothing
+else is already failing, and the key already on the row when one is.
+Three timeouts inside the window open the breaker. The same call does not
+modify an open row or a half-open probe. Provider failures and successes
+use the same function (`failure` / `success`), so they cannot overwrite a
+newer probe with a stale snapshot. A later success on a different calendar
+does not clear the timeout key. The half-open probe still closes when the
+live read is readable, because that probe does not read the timeout key.
+
+A burst of open breakers across many businesses is a platform-wide
+slowdown, not one tenant. That fleet alert is not built yet. It belongs
+with the sync-health alerts, next to the per-business
+`calendar_circuit_opened` log.

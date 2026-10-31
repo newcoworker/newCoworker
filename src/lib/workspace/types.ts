@@ -33,9 +33,10 @@ export type WorkspaceProxyArgs = {
   headers?: Record<string, string>;
   params?: Record<string, string>;
   /**
-   * Aborts this call after the given milliseconds. Omitted means the
-   * transport default (20s). Calendar search passes a shorter budget so
-   * one slow calendar cannot use the whole precheck.
+   * Aborts the provider HTTP call and its body after this many milliseconds.
+   * Omitted means the transport default (20s). This does not cover the
+   * connection lookup or token refresh. Calendar search wraps the whole
+   * attempt in its own deadline.
    */
   timeoutMs?: number;
 };

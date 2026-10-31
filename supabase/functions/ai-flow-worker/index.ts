@@ -33,6 +33,7 @@ import {
   decideBookingPrecheckHold
 } from "../_shared/ai_flows/booking_precheck_hold.ts";
 import {
+  afterBookingPrecheckFetch,
   bulkCircuitDecision,
   calendarRunClass,
   circuitViewFromRow,
@@ -2654,12 +2655,11 @@ async function readBookingPrecheck(supabase: Supabase, run: RunRow, probe = fals
       probe
     })
   );
-  if (read.kind === "unread" && read.cause === "timeout") {
-    const recorded = await recordWorkerPrecheckTimeout(supabase, run.business_id, Date.now());
-    if (recorded.error) {
-      console.error("booking precheck timeout circuit record failed", recorded.error);
-    } else if (recorded.opened) {
-      await systemLog(supabase, {
+  await afterBookingPrecheckFetch({
+    read,
+    recordTimeout: () => recordWorkerPrecheckTimeout(supabase, run.business_id, Date.now()),
+    onOpened: (recorded) =>
+      systemLog(supabase, {
         businessId: run.business_id,
         source: "aiflow",
         level: "error",
@@ -2671,9 +2671,8 @@ async function readBookingPrecheck(supabase: Supabase, run: RunRow, probe = fals
           failure_count: recorded.failureCount,
           cause: "worker_timeout"
         }
-      });
-    }
-  }
+      })
+  });
   return read;
 }
 

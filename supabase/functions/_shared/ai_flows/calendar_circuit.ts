@@ -239,51 +239,53 @@ export function noteWorkerPrecheckTimeout(
   row: CircuitView,
   nowMs: number
 ): { row: CircuitView; opened: boolean; changed: boolean } {
+  // An open window and a half-open probe belong to the run that is already
+  // waiting or probing. A timeout must not replace that row.
+  if (row.state === "open" || row.state === "half_open") {
+    return { row, opened: false, changed: false };
+  }
   const key = row.failingKey ?? WORKER_PRECHECK_TIMEOUT_KEY;
   return noteCircuitFailure(row, nowMs, key);
 }
 
-function iso(ms: number | null): string | null {
-  return ms === null ? null : new Date(ms).toISOString();
-}
-
-/** The upsert body both the Node store and the worker write. */
-export function circuitBreakerRow(
-  businessId: string,
-  row: CircuitView,
-  nowMs: number
-): Record<string, unknown> {
-  const nowIso = new Date(nowMs).toISOString();
-  return {
-    business_id: businessId,
-    state: row.state,
-    failure_count: row.failureCount,
-    window_started_at: iso(row.windowStartedAtMs),
-    opened_at: row.state === "open" ? nowIso : null,
-    open_until: iso(row.openUntilMs),
-    probe_id: row.probeId,
-    probe_until: iso(row.probeUntilMs),
-    failing_key: row.failingKey,
-    updated_at: nowIso
-  };
-}
-
-const CIRCUIT_COLUMNS =
-  "state, failure_count, window_started_at, open_until, probe_id, probe_until, failing_key";
-
-type CircuitTimeoutDb = {
-  from: (table: string) => {
-    select: (columns: string) => {
-      eq: (column: string, value: string) => {
-        maybeSingle: () => PromiseLike<{ data: unknown; error: { message: string } | null }>;
-      };
-    };
-    upsert: (
-      row: Record<string, unknown>,
-      opts: { onConflict: string }
-    ) => PromiseLike<{ error: { message: string } | null }>;
-  };
+export type CircuitRpcArgs = {
+  p_business_id: string;
+  p_op: "timeout" | "failure" | "success" | "probe_finish";
+  p_calendar_key: string;
+  p_now: string;
 };
+
+export type CircuitRpcDb = {
+  rpc: (
+    fn: "record_calendar_circuit",
+    args: CircuitRpcArgs
+  ) => PromiseLike<{ data: unknown; error: { message: string } | null }>;
+};
+
+export type CircuitRpcView = {
+  changed: boolean;
+  opened: boolean;
+  closed: boolean;
+  failureCount: number;
+  /** ISO timestamp, or null when the breaker is not open. */
+  openUntil: string | null;
+};
+
+/** Reads the jsonb from record_calendar_circuit. Junk becomes a no-op. */
+export function circuitRpcView(data: unknown): CircuitRpcView {
+  if (!data || typeof data !== "object") {
+    return { changed: false, opened: false, closed: false, failureCount: 0, openUntil: null };
+  }
+  const row = data as Record<string, unknown>;
+  const count = row.failure_count;
+  return {
+    changed: row.changed === true,
+    opened: row.opened === true,
+    closed: row.closed === true,
+    failureCount: typeof count === "number" && Number.isFinite(count) ? count : 0,
+    openUntil: typeof row.open_until === "string" && row.open_until.length > 0 ? row.open_until : null
+  };
+}
 
 export type WorkerTimeoutRecord = {
   opened: boolean;
@@ -293,34 +295,29 @@ export type WorkerTimeoutRecord = {
 };
 
 /**
- * Count one worker-side precheck timeout. Never throws: a bookkeeping
- * failure must not replace the hold the worker is about to park.
+ * Count one worker-side precheck timeout through the locked SQL function.
+ * Never throws: a bookkeeping failure must not replace the hold.
  */
 export async function recordWorkerPrecheckTimeout(
-  db: CircuitTimeoutDb,
+  db: CircuitRpcDb,
   businessId: string,
   nowMs: number
 ): Promise<WorkerTimeoutRecord> {
   const quiet = { opened: false, error: null, openUntil: null, failureCount: 0 };
   try {
-    const { data, error } = await db
-      .from("calendar_circuit_breakers")
-      .select(CIRCUIT_COLUMNS)
-      .eq("business_id", businessId)
-      .maybeSingle();
+    const { data, error } = await db.rpc("record_calendar_circuit", {
+      p_business_id: businessId,
+      p_op: "timeout",
+      p_calendar_key: WORKER_PRECHECK_TIMEOUT_KEY,
+      p_now: new Date(nowMs).toISOString()
+    });
     if (error) return { ...quiet, error: error.message };
-    const current = circuitViewFromRow(data) ?? emptyCircuit();
-    const next = noteWorkerPrecheckTimeout(current, nowMs);
-    if (!next.changed) return { ...quiet, failureCount: current.failureCount };
-    const { error: writeError } = await db
-      .from("calendar_circuit_breakers")
-      .upsert(circuitBreakerRow(businessId, next.row, nowMs), { onConflict: "business_id" });
-    if (writeError) return { ...quiet, error: writeError.message };
+    const view = circuitRpcView(data);
     return {
-      opened: next.opened,
+      opened: view.opened,
       error: null,
-      openUntil: iso(next.row.openUntilMs),
-      failureCount: next.row.failureCount
+      openUntil: view.openUntil,
+      failureCount: view.failureCount
     };
   } catch (err) {
     return {
@@ -328,4 +325,32 @@ export async function recordWorkerPrecheckTimeout(
       error: err instanceof Error ? err.message : String(err)
     };
   }
+}
+
+/**
+ * After the precheck fetch. A timeout is recorded under the row lock.
+ * The open log is started and not awaited, so the hold is not stuck on it.
+ */
+export async function afterBookingPrecheckFetch(input: {
+  read: { kind: string; cause?: string };
+  recordTimeout: () => Promise<WorkerTimeoutRecord>;
+  onOpened: (recorded: WorkerTimeoutRecord) => Promise<void>;
+}): Promise<void> {
+  if (input.read.kind !== "unread" || input.read.cause !== "timeout") return;
+  let recorded: WorkerTimeoutRecord;
+  try {
+    recorded = await input.recordTimeout();
+  } catch (err) {
+    console.error(
+      "booking precheck timeout circuit record failed",
+      err instanceof Error ? err.message : String(err)
+    );
+    return;
+  }
+  if (recorded.error) {
+    console.error("booking precheck timeout circuit record failed", recorded.error);
+    return;
+  }
+  if (!recorded.opened) return;
+  void input.onOpened(recorded);
 }

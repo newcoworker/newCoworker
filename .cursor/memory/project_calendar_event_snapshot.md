@@ -38,6 +38,7 @@ callers pass `useSnapshot`. The worker still POSTs the Next precheck
 routes. Edge and Node share the table. Do not replace it with an
 in-process map.
 
-A cold refresh still lists every calendar. Those live calls run together
-under a cap of 4, and each Google or Graph call aborts at 2.5s. The
-snapshot row is unchanged. See [[project_booking_precheck_calendar_hold]].
+A cold refresh still lists every calendar. Those live attempts run together
+under a cap of 4. Each attempt has a 2.5s deadline around lookup, token
+refresh, the HTTP call, and the body. The snapshot row is unchanged. See
+[[project_booking_precheck_calendar_hold]].

@@ -101,8 +101,42 @@ function buildUrl(
  * Parses the body the way axios does by default: JSON when it parses, the raw
  * text otherwise, and `""` for an empty body (notably a 204).
  */
-async function readBody(res: Response): Promise<unknown> {
-  const text = await res.text().catch(() => "");
+function abortError(): Error {
+  const err = new Error("aborted");
+  err.name = "AbortError";
+  return err;
+}
+
+/**
+ * Reads the body while `signal` is still armed. A slow body must not outlive
+ * the same timer that aborted the headers.
+ */
+async function readBody(res: Response, signal: AbortSignal): Promise<unknown> {
+  let text = "";
+  try {
+    text = await new Promise<string>((resolve, reject) => {
+      const fail = () => reject(abortError());
+      if (signal.aborted) {
+        fail();
+        return;
+      }
+      const onAbort = () => fail();
+      signal.addEventListener("abort", onAbort, { once: true });
+      res.text().then(
+        (value) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(value);
+        },
+        (err: unknown) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(err);
+        }
+      );
+    });
+  } catch (err) {
+    if ((err as Error)?.name === "AbortError") throw err;
+    return "";
+  }
   if (text.length === 0) return "";
   try {
     return JSON.parse(text);
@@ -139,16 +173,19 @@ export async function directProviderRequest(
 
   const ac = new AbortController();
   const timeout = setTimeout(() => ac.abort(), directTransportBudgetMs(spec.timeoutMs));
-  let res: Response;
   try {
-    res = await fetch(url, {
+    const res = await fetch(url, {
       method,
       headers,
       body: hasBody ? JSON.stringify(spec.data) : undefined,
       signal: ac.signal
     });
+    const data = await readBody(res, ac.signal);
+    if (!res.ok) throw new DirectTransportError(res.status, data);
+    return { status: res.status, data };
   } catch (err) {
-    const aborted = (err as Error)?.name === "AbortError";
+    if (err instanceof DirectTransportError) throw err;
+    const aborted = (err as Error)?.name === "AbortError" || ac.signal.aborted;
     throw new DirectTransportUnreachable(
       aborted ? "upstream_timeout" : "upstream_unreachable",
       aborted ? "Provider request timed out" : "Provider unreachable"
@@ -156,8 +193,4 @@ export async function directProviderRequest(
   } finally {
     clearTimeout(timeout);
   }
-
-  const data = await readBody(res);
-  if (!res.ok) throw new DirectTransportError(res.status, data);
-  return { status: res.status, data };
 }

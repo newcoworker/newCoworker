@@ -43,6 +43,7 @@ vi.mock("@/lib/calendly/webhook-subscriptions", () => ({
 import {
   bookingPrecheckForRun,
   leadIdentifiersFromContext,
+  shouldSamplePrecheckInfo,
   PRECHECK_EVENT_SCAN,
   PRECHECK_INVITEE_FETCH_CAP,
   type BookingPrecheckDeps
@@ -306,7 +307,7 @@ describe("bookingPrecheckForRun gating", () => {
     expect(searchWorkspaceCalendars).toHaveBeenCalledWith(BIZ, expect.any(Object), {
       useSnapshot: true,
       forceRefresh: false,
-      stats: { liveCalls: 0 }
+      stats: { providerCalls: 0 }
     });
     vi.mocked(searchWorkspaceCalendars).mockClear();
     await bookingPrecheckForRun(
@@ -318,7 +319,7 @@ describe("bookingPrecheckForRun gating", () => {
     expect(searchWorkspaceCalendars).toHaveBeenCalledWith(BIZ, expect.any(Object), {
       useSnapshot: true,
       forceRefresh: true,
-      stats: { liveCalls: 0 }
+      stats: { providerCalls: 0 }
     });
   });
 
@@ -1097,7 +1098,7 @@ describe("bookingPrecheckForRun Calendly transport throw", () => {
         businessId: BIZ,
         runId: RUN,
         error: "calendly transport bug",
-        liveCalls: 0,
+        providerCalls: 0,
         latencyMs: expect.any(Number)
       })
     );
@@ -1114,34 +1115,57 @@ describe("bookingPrecheckForRun Calendly transport throw", () => {
 });
 
 describe("booking precheck latency log", () => {
-  it("logs live calls on a finished read and warns when the calendar is unread", async () => {
-    vi.mocked(searchWorkspaceCalendars).mockImplementationOnce(async (_id, _query, deps) => {
-      const stats = (deps as { stats?: { liveCalls: number } } | undefined)?.stats;
-      if (stats) stats.liveCalls += 6;
+  it("samples the empty id, which hashes to zero", () => {
+    expect(shouldSamplePrecheckInfo("")).toBe(true);
+  });
+
+  function runIdSampled(sampled: boolean): string {
+    for (let n = 0; n < 5000; n += 1) {
+      const id = `22222222-2222-4222-8222-${n.toString(16).padStart(12, "0")}`;
+      if (shouldSamplePrecheckInfo(id) === sampled) return id;
+    }
+    throw new Error("no run id");
+  }
+
+  it("samples the info line and always warns when the calendar is unread", async () => {
+    const sampled = runIdSampled(true);
+    const quiet = runIdSampled(false);
+    vi.mocked(searchWorkspaceCalendars).mockImplementation(async (_id, _query, deps) => {
+      const stats = (deps as { stats?: { providerCalls: number } } | undefined)?.stats;
+      if (stats) stats.providerCalls += 6;
       return { events: [], incomplete: false, unreadable: false };
     });
     const clear = await bookingPrecheckForRun(
       BIZ,
-      RUN,
+      sampled,
       deps({ resolveConnection: vi.fn().mockResolvedValue(null) }),
-      stdDb()
+      stdDb({ run: { data: { ...runRow(), id: sampled } } })
     );
     expect(clear.calendarUnread).toBe(false);
     expect(logger.info).toHaveBeenCalledWith(
       "booking precheck finished",
       expect.objectContaining({
         businessId: BIZ,
-        runId: RUN,
-        liveCalls: 6,
+        runId: sampled,
+        providerCalls: 6,
         calendarUnread: false,
         reason: "provider_unsupported",
         latencyMs: expect.any(Number)
       })
     );
 
+    vi.mocked(logger.info).mockClear();
+    await bookingPrecheckForRun(
+      BIZ,
+      quiet,
+      deps({ resolveConnection: vi.fn().mockResolvedValue(null) }),
+      stdDb({ run: { data: { ...runRow(), id: quiet } } })
+    );
+    expect(logger.info).not.toHaveBeenCalled();
+
     vi.mocked(searchWorkspaceCalendars).mockImplementationOnce(async (_id, _query, deps) => {
-      const stats = (deps as { stats?: { liveCalls: number } } | undefined)?.stats;
-      if (stats) stats.liveCalls += 2;
+      const stats = (deps as { stats?: { providerCalls: number } } | undefined)?.stats;
+      if (stats) stats.providerCalls += 2;
       return { events: [], incomplete: true, unreadable: true };
     });
     const unread = await bookingPrecheckForRun(
@@ -1153,7 +1177,7 @@ describe("booking precheck latency log", () => {
     expect(unread.calendarUnread).toBe(true);
     expect(logger.warn).toHaveBeenCalledWith(
       "booking precheck finished",
-      expect.objectContaining({ calendarUnread: true, liveCalls: 2, latencyMs: expect.any(Number) })
+      expect.objectContaining({ calendarUnread: true, providerCalls: 2, latencyMs: expect.any(Number) })
     );
   });
 });

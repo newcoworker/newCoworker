@@ -1089,7 +1089,7 @@ describe("calendar search concurrency and timeout", () => {
       inFlight -= 1;
       return { status: 200, data: { items: [] } };
     });
-    const stats = { liveCalls: 0 };
+    const stats = { providerCalls: 0 };
     await searchOneReadConnection(
       BIZ,
       connection(),
@@ -1097,7 +1097,7 @@ describe("calendar search concurrency and timeout", () => {
       { stats }
     );
     expect(maxInFlight).toBe(CALENDAR_SEARCH_CONCURRENCY);
-    expect(stats.liveCalls).toBe(1 + ids.length);
+    expect(stats.providerCalls).toBe(1 + ids.length);
     expect(workspaceProxyForBusiness).toHaveBeenCalledWith(
       BIZ,
       expect.anything(),
@@ -1162,7 +1162,7 @@ describe("calendar search concurrency and timeout", () => {
   });
 
   it("counts a thrown provider call and marks that calendar unread", async () => {
-    const stats = { liveCalls: 0 };
+    const stats = { providerCalls: 0 };
     vi.mocked(workspaceProxyForBusiness).mockRejectedValue(
       Object.assign(new Error("Provider request timed out"), { name: "TimeoutError" })
     );
@@ -1174,6 +1174,25 @@ describe("calendar search concurrency and timeout", () => {
     );
     expect(found.unreadable).toBe(true);
     expect(found.events).toEqual([]);
-    expect(stats.liveCalls).toBe(2);
+    expect(stats.providerCalls).toBe(2);
+  });
+
+  it("releases the slot when the whole provider attempt, not only the socket, hangs", async () => {
+    let release: (value: { status: number; data: unknown }) => void = () => undefined;
+    const hung = new Promise<{ status: number; data: unknown }>((resolve) => {
+      release = resolve;
+    });
+    vi.mocked(workspaceProxyForBusiness).mockImplementation(() => hung);
+    const started = Date.now();
+    const found = await searchOneReadConnection(
+      BIZ,
+      connection(),
+      { email: "lead@example.com", now: NOW },
+      { providerCallTimeoutMs: 40 }
+    );
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect(found.unreadable).toBe(true);
+    release({ status: 200, data: { items: [] } });
+    await hung;
   });
 });
