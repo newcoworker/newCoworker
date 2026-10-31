@@ -357,7 +357,14 @@ describe("applyEmailedScreenshotCopies", () => {
       writeRow,
       apply: false
     });
-    expect(summary).toEqual({ copied: 1, unchanged: 0, refused: 1, missing: 0, failed: 0 });
+    expect(summary).toEqual({
+      copied: 1,
+      unchanged: 0,
+      refused: 1,
+      missing: 0,
+      failed: 0,
+      stoppedEarly: false
+    });
     expect(files.downloads).toEqual([]);
     expect(writeRow).not.toHaveBeenCalled();
   });
@@ -469,6 +476,70 @@ describe("applyEmailedScreenshotCopies", () => {
     });
     expect(summary.refused).toBe(1);
     expect(summary.copied).toBe(0);
+  });
+
+  it("stops before the next row when the time budget is spent", async () => {
+    const files = store();
+    let checks = 0;
+    const writeRow = vi.fn(async () => true);
+    const summary = await applyEmailedScreenshotCopies({
+      rows: [row("e1", [shot(SHOT)]), row("e2", [shot(SHOT_2)])],
+      store: files,
+      writeRow,
+      apply: true,
+      pastBudget: () => {
+        checks += 1;
+        return checks > 1;
+      }
+    });
+    expect(summary.stoppedEarly).toBe(true);
+    expect(summary.copied).toBe(1);
+    expect(summary.failed).toBe(0);
+    expect(files.downloads).toEqual([SHOT]);
+    expect(writeRow).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops before a download, an upload, or a row write when the copy-call cap is spent", async () => {
+    const writeRow = vi.fn(async () => true);
+    const none = store();
+    const blocked = await applyEmailedScreenshotCopies({
+      rows: [row("e", [shot(SHOT)])],
+      store: none,
+      writeRow,
+      apply: true,
+      copyCalls: { left: 0 }
+    });
+    expect(blocked.stoppedEarly).toBe(true);
+    expect(blocked.copied).toBe(0);
+    expect(blocked.failed).toBe(0);
+    expect(none.downloads).toEqual([]);
+
+    const one = store();
+    const afterDownload = await applyEmailedScreenshotCopies({
+      rows: [row("e", [shot(SHOT)])],
+      store: one,
+      writeRow,
+      apply: true,
+      copyCalls: { left: 1 }
+    });
+    expect(afterDownload.stoppedEarly).toBe(true);
+    expect(afterDownload.copied).toBe(0);
+    expect(one.downloads).toEqual([SHOT]);
+    expect(one.uploads).toEqual([]);
+    expect(writeRow).not.toHaveBeenCalled();
+
+    const two = store();
+    const afterUpload = await applyEmailedScreenshotCopies({
+      rows: [row("e", [shot(SHOT)])],
+      store: two,
+      writeRow,
+      apply: true,
+      copyCalls: { left: 2 }
+    });
+    expect(afterUpload.stoppedEarly).toBe(true);
+    expect(afterUpload.copied).toBe(0);
+    expect(two.uploads).toHaveLength(1);
+    expect(writeRow).not.toHaveBeenCalled();
   });
 });
 
@@ -1274,5 +1345,198 @@ describe("backfill gate, checkpoint, and send", () => {
     });
     expect(blocked.remaining).toBe(0);
     expect(blocked.completed).toBe(false);
+  });
+
+  it("clears the checkpoint when a row sits before it, then copies that row next run", async () => {
+    let checkpoint: string | null = "m0";
+    const db = makeDb({
+      onRetentionRead: () => ({
+        data: { completed_at: null, checkpoint_id: checkpoint, details: {} },
+        error: null
+      }),
+      onUpsert: (payload) => {
+        const row = payload as { checkpoint_id?: string | null; completed_at?: string | null };
+        if (!row.completed_at) checkpoint = row.checkpoint_id ?? null;
+        return { error: null };
+      },
+      onCentral: (afterId) => {
+        if (afterId === "m0") return { data: [], error: null };
+        return { data: [row("a0", [shot(SHOT)])], error: null };
+      },
+      onBusinesses: () => ({ data: [], error: null })
+    });
+    hoisted.readMovedRows.mockResolvedValue([]);
+    const store = {
+      download: async () => ({ data: new Uint8Array([1]), error: null }),
+      upload: async () => ({ error: null })
+    };
+    const first = await runEmailedScreenshotBackfill({
+      db: db as never,
+      apply: true,
+      store,
+      writeRow: async () => true
+    });
+    expect(first.copied).toBe(0);
+    expect(first.completed).toBe(false);
+    expect(first.remaining).toBe(1);
+    expect(checkpoint).toBeNull();
+    const cleared = db.seen.filter((entry) => entry.op === "upsert").map((entry) => entry.payload);
+    expect(cleared).toEqual([
+      expect.objectContaining({ id: "emailed-screenshot-backfill", checkpoint_id: null })
+    ]);
+    expect(cleared.some((payload) => (payload as { completed_at?: string }).completed_at)).toBe(false);
+
+    const second = await runEmailedScreenshotBackfill({
+      db: db as never,
+      apply: true,
+      store,
+      writeRow: async () => true
+    });
+    expect(second.copied).toBe(1);
+    expect(second.completed).toBe(false);
+  });
+
+  it("counts a refused path as unresolvable and still writes the marker", async () => {
+    const foreign = `${OTHER}/${RUN}/step-1.jpg`;
+    const db = makeDb({
+      onRetentionRead: () => ({ data: null, error: null }),
+      onCentral: () => ({ data: [row("r1", [shot(foreign)])], error: null }),
+      onBusinesses: () => ({ data: [], error: null })
+    });
+    hoisted.readMovedRows.mockResolvedValue([]);
+    const writeRow = vi.fn(async () => true);
+    const summary = await runEmailedScreenshotBackfill({
+      db: db as never,
+      apply: true,
+      store: {
+        download: async () => ({ data: new Uint8Array([1]), error: null }),
+        upload: async () => ({ error: null })
+      },
+      writeRow
+    });
+    expect(summary.refused).toBe(1);
+    expect(summary.copied).toBe(0);
+    expect(summary.failed).toBe(0);
+    expect(summary.remaining).toBe(0);
+    expect(summary.completed).toBe(true);
+    expect(writeRow).not.toHaveBeenCalled();
+    const marker = db.seen.find((entry) => {
+      if (entry.op !== "upsert") return false;
+      return typeof (entry.payload as { completed_at?: unknown }).completed_at === "string";
+    });
+    expect(marker?.payload).toEqual(
+      expect.objectContaining({
+        id: "emailed-screenshot-backfill",
+        checkpoint_id: null,
+        details: expect.objectContaining({ refused: 1, remaining: 0 })
+      })
+    );
+  });
+
+  it("does not write the marker when the fresh verify runs out of budget", async () => {
+    let checks = 0;
+    const db = makeDb({
+      onRetentionRead: () => ({ data: null, error: null }),
+      onCentral: () => ({ data: [row("e1", [shot(SHOT)])], error: null }),
+      onBusinesses: () => ({ data: [], error: null })
+    });
+    hoisted.readMovedRows.mockResolvedValue([]);
+    const summary = await runEmailedScreenshotBackfill({
+      db: db as never,
+      apply: true,
+      pastBudget: () => {
+        checks += 1;
+        return checks >= 3;
+      },
+      store: {
+        download: async () => ({ data: new Uint8Array([1]), error: null }),
+        upload: async () => ({ error: null })
+      },
+      writeRow: async () => true
+    });
+    expect(checks).toBeGreaterThanOrEqual(3);
+    expect(summary.copied).toBe(1);
+    expect(summary.remaining).toBe(-1);
+    expect(summary.completed).toBe(false);
+    expect(
+      db.seen.some(
+        (entry) =>
+          entry.op === "upsert" && Boolean((entry.payload as { completed_at?: string }).completed_at)
+      )
+    ).toBe(false);
+  });
+
+  it("stops a page on the copy-call cap and does not checkpoint past the unprocessed row", async () => {
+    const downloads: string[] = [];
+    const db = makeDb({
+      onRetentionRead: () => ({ data: null, error: null }),
+      onCentral: () => ({
+        data: [row("e1", [shot(SHOT)]), row("e2", [shot(SHOT_2)])],
+        error: null
+      }),
+      onBusinesses: () => ({ data: [], error: null })
+    });
+    const summary = await runEmailedScreenshotBackfill({
+      db: db as never,
+      apply: true,
+      maxCopyCalls: 1,
+      store: {
+        download: async (_bucket, path) => {
+          downloads.push(path);
+          return { data: new Uint8Array([1]), error: null };
+        },
+        upload: async () => ({ error: null })
+      },
+      writeRow: async () => true
+    });
+    expect(downloads).toEqual([SHOT]);
+    expect(summary.copied).toBe(0);
+    expect(summary.completed).toBe(false);
+    expect(summary.remaining).toBe(-1);
+    expect(db.seen.some((entry) => entry.op === "upsert")).toBe(false);
+
+    hoisted.readMovedRows.mockResolvedValue([row("b1", [shot(SHOT)])]);
+    const boxDb = makeDb({
+      onRetentionRead: () => ({ data: null, error: null }),
+      onCentral: () => ({ data: [], error: null }),
+      onBusinesses: () => ({ data: [{ id: BIZ }], error: null })
+    });
+    const boxStopped = await runEmailedScreenshotBackfill({
+      db: boxDb as never,
+      apply: true,
+      maxCopyCalls: 0,
+      store: {
+        download: async () => ({ data: new Uint8Array([1]), error: null }),
+        upload: async () => ({ error: null })
+      },
+      writeRow: async () => true
+    });
+    expect(boxStopped.copied).toBe(0);
+    expect(boxStopped.completed).toBe(false);
+
+    const clearFails = makeDb({
+      onRetentionRead: () => ({
+        data: { completed_at: null, checkpoint_id: "m0", details: {} },
+        error: null
+      }),
+      onUpsert: () => ({ error: { message: "full" } }),
+      onCentral: (afterId) => {
+        if (afterId === "m0") return { data: [], error: null };
+        return { data: [row("a0", [shot(SHOT)])], error: null };
+      },
+      onBusinesses: () => ({ data: [], error: null })
+    });
+    hoisted.readMovedRows.mockResolvedValue([]);
+    await expect(
+      runEmailedScreenshotBackfill({
+        db: clearFails as never,
+        apply: true,
+        store: {
+          download: async () => ({ data: new Uint8Array([1]), error: null }),
+          upload: async () => ({ error: null })
+        },
+        writeRow: async () => true
+      })
+    ).rejects.toThrow("screenshot backfill checkpoint clear: full");
   });
 });

@@ -25,6 +25,7 @@ vi.mock("@/lib/email/emailed-screenshot-copy", () => ({
     complete: true
   })),
   emailedScreenshotBackfillFinished: vi.fn(async () => true),
+  MAX_SCREENSHOT_COPY_CALLS_PER_RUN: 1200,
   runEmailedScreenshotBackfill: vi.fn(async () => ({
     copied: 0,
     unchanged: 0,
@@ -57,6 +58,7 @@ vi.mock("@/lib/logger", () => ({
 }));
 
 import { POST } from "@/app/api/internal/data-retention-sweep/route";
+import { logger } from "@/lib/logger";
 import { assertCronAuth } from "@/lib/cron-auth";
 import { listBusinessesWithRetention } from "@/lib/db/businesses";
 import { pruneExpiredContent } from "@/lib/privacy/retention";
@@ -71,6 +73,7 @@ import {
 import {
   emailedScreenshotBackfillFinished,
   loadLiveReferencedScreenshotPaths,
+  MAX_SCREENSHOT_COPY_CALLS_PER_RUN,
   runEmailedScreenshotBackfill
 } from "@/lib/email/emailed-screenshot-copy";
 
@@ -210,6 +213,13 @@ describe("api/internal/data-retention-sweep route", () => {
     expect(json.data.screenshotsNextPrefix).toBe("biz-9");
     expect(json.data.screenshotsCapped).toBe(true);
     expect(json.data.screenshotsRetentionDays).toBe(90);
+    expect(json.data.screenshotsBackfillRefused).toBe(0);
+    expect(runEmailedScreenshotBackfill).toHaveBeenCalledWith(
+      expect.objectContaining({
+        maxPages: 4,
+        maxCopyCalls: MAX_SCREENSHOT_COPY_CALLS_PER_RUN
+      })
+    );
     expect(pruneAiFlowScreenshots).toHaveBeenCalledTimes(1);
     expect(loadLiveReferencedScreenshotPaths).toHaveBeenCalledTimes(1);
     expect(typeof vi.mocked(loadLiveReferencedScreenshotPaths).mock.calls[0][0]).toBe("function");
@@ -274,6 +284,26 @@ describe("api/internal/data-retention-sweep route", () => {
       }
     ]);
     expect(releaseScreenshotSweepLease).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports refused screenshot paths on the sweep result", async () => {
+    vi.mocked(listBusinessesWithRetention).mockResolvedValue([]);
+    vi.mocked(runEmailedScreenshotBackfill).mockResolvedValueOnce({
+      copied: 0,
+      unchanged: 0,
+      refused: 2,
+      missing: 0,
+      failed: 0,
+      remaining: 0,
+      completed: true,
+      excludedBusinessIds: []
+    });
+    const json = await (await POST(makeRequest())).json();
+    expect(json.data.screenshotsBackfillRefused).toBe(2);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "emailed screenshot copy refused paths outside the business",
+      { refused: 2 }
+    );
   });
 
   it("does not delete or write a cursor when the sweep lease is held", async () => {

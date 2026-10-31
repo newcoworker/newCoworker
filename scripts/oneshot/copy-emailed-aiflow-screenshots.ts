@@ -7,10 +7,16 @@
  * This is the backfill for rows written before that.
  *
  * The nightly data-retention sweep runs this copy itself, a few pages per
- * night, and writes the completion marker when a fresh scan finds zero
- * screenshot references and every vps box answered. This script is an
+ * night, under the same lease and time budget, and under a per-run cap on
+ * download, upload, and row-write calls. It checks the budget before each
+ * row. It writes the completion marker when a fresh scan, itself inside
+ * the budget, finds zero resolvable screenshot references and every vps
+ * box answered. A path outside the business is refused: counted, left in
+ * place, not a shield, and not a reason to keep the marker closed. When a
+ * finished scan still finds a resolvable reference, checkpoint_id is
+ * cleared so the next run starts from the first row. This script is an
  * optional manual accelerator for the same work. The marker is not written
- * from saved failure counts.
+ * from saved failure counts. An incomplete verify does not write it.
  *
  * Idempotent: a row already rewritten to the deterministic copy path is
  * not uploaded again. A missing source is left linked, counted as a

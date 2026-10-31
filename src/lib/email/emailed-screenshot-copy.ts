@@ -26,6 +26,15 @@ type ServiceClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
 const EMAILED_SCREENSHOT_PAGE = 100;
 
+/**
+ * Download, upload, and email_log write calls one backfill run may make.
+ * Pair of the list and remove caps on the screenshot prune: a page is 100
+ * rows, and each copied row is about three calls, so a page started near
+ * the deadline must be able to stop before the route's 150s ceiling.
+ * Four nightly pages of one screenshot each land on this number.
+ */
+export const MAX_SCREENSHOT_COPY_CALLS_PER_RUN = 1_200;
+
 type EmailAttachmentRow = {
   id: string;
   business_id: string;
@@ -128,28 +137,57 @@ type ApplyEmailedScreenshotCopiesResult = {
   failed: number;
 };
 
+type ApplyPageResult = ApplyEmailedScreenshotCopiesResult & {
+  /** True when the time budget or the copy-call cap stopped the page early. */
+  stoppedEarly: boolean;
+};
+
+type CopyCallBudget = { left: number };
+
+function spendCopyCall(budget: CopyCallBudget | undefined): boolean {
+  if (!budget) return true;
+  if (budget.left <= 0) return false;
+  budget.left -= 1;
+  return true;
+}
+
 /**
  * Copy every still-linked screenshot and rewrite the row. `apply` false
  * counts the plan and does not upload or write. A missing source is left
  * linked so the sweep keeps skipping it. Re-running after a successful
  * rewrite finds no screenshot-bucket attachments.
+ *
+ * A source this business does not own is refused. It is counted and logged,
+ * the row is left unchanged, and it is not a resolvable reference: it does
+ * not shield an object and it does not block the completion marker.
+ *
+ * `pastBudget` is checked before each row. `copyCalls` counts each
+ * download, upload, and row write. Either stop leaves the current row
+ * unwritten so the next run retries it.
  */
 export async function applyEmailedScreenshotCopies(args: {
   rows: EmailAttachmentRow[];
   store: ScreenshotObjectStore;
   writeRow: (row: EmailAttachmentRow, next: ScreenshotAttachmentRef[]) => Promise<boolean>;
   apply: boolean;
+  pastBudget?: () => boolean;
+  copyCalls?: CopyCallBudget;
   log?: (message: string, details: Record<string, unknown>) => void;
-}): Promise<ApplyEmailedScreenshotCopiesResult> {
-  const result: ApplyEmailedScreenshotCopiesResult = {
+}): Promise<ApplyPageResult> {
+  const result: ApplyPageResult = {
     copied: 0,
     unchanged: 0,
     refused: 0,
     missing: 0,
-    failed: 0
+    failed: 0,
+    stoppedEarly: false
   };
   const log = args.log ?? (() => {});
   for (const row of args.rows) {
+    if (args.pastBudget?.()) {
+      result.stoppedEarly = true;
+      break;
+    }
     const plan = planEmailedScreenshotRow(row);
     if (plan.kind === "unchanged") {
       result.unchanged += 1;
@@ -170,7 +208,12 @@ export async function applyEmailedScreenshotCopies(args: {
       continue;
     }
     let failed = false;
+    let halted = false;
     for (const copy of plan.copies) {
+      if (!spendCopyCall(args.copyCalls)) {
+        halted = true;
+        break;
+      }
       const downloaded = await args.store.download(AIFLOW_SCREENSHOT_BUCKET, copy.from);
       if (downloaded.error || !downloaded.data) {
         result.missing += 1;
@@ -182,6 +225,10 @@ export async function applyEmailedScreenshotCopies(args: {
           path: copy.from,
           error: downloaded.error?.message ?? "no data"
         });
+        break;
+      }
+      if (!spendCopyCall(args.copyCalls)) {
+        halted = true;
         break;
       }
       const uploaded = await args.store.upload(
@@ -202,7 +249,15 @@ export async function applyEmailedScreenshotCopies(args: {
         break;
       }
     }
+    if (halted) {
+      result.stoppedEarly = true;
+      break;
+    }
     if (failed) continue;
+    if (!spendCopyCall(args.copyCalls)) {
+      result.stoppedEarly = true;
+      break;
+    }
     const wrote = await args.writeRow(row, plan.next);
     if (!wrote) {
       result.failed += 1;
@@ -576,11 +631,43 @@ function addCopyCounts(
 }
 
 /**
+ * Rows that still name a screenshot this business owns. A refused path
+ * (the source is outside the business) is unresolvable: it is not copied,
+ * it does not shield an object, and it does not count here.
+ */
+function resolvableScreenshotRows(rows: EmailAttachmentRow[]): number {
+  let count = 0;
+  for (const row of rows) {
+    if (retainedScreenshotPathsFromAttachments(row.business_id, row.attachments).length > 0) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+/**
+ * Drop the keyset cursor without touching completed_at. The next run reads
+ * from the first email_log id. Used when a finished scan still finds a
+ * resolvable reference behind the cursor (a refused row does not do this).
+ */
+async function clearEmailedScreenshotCheckpoint(db: ServiceClient): Promise<void> {
+  const { error } = await db.from("aiflow_screenshot_retention").upsert({
+    id: BACKFILL_ROW_ID,
+    checkpoint_id: null,
+    updated_at: new Date().toISOString()
+  });
+  if (error) throw new Error(`screenshot backfill checkpoint clear: ${error.message}`);
+}
+
+/**
  * Copies every still-linked screenshot and, on --apply, checkpoints after
  * each central page so a later run resumes at the last id. The completion
- * marker is written only when a fresh scan finds no references, nothing was
- * missing, and every vps box answered. A single --business run does not
- * move the fleet checkpoint or write the marker.
+ * marker is written only when a fresh scan finds no resolvable references,
+ * nothing was missing, every vps box answered, and that scan itself finished
+ * inside the budget. A refused path is counted on the result and does not
+ * keep the marker closed. When the scan does finish and a resolvable
+ * reference remains, checkpoint_id is cleared so the next run starts over.
+ * A single --business run does not move the fleet checkpoint or write the marker.
  */
 export async function runEmailedScreenshotBackfill(args: {
   db: ServiceClient;
@@ -590,6 +677,8 @@ export async function runEmailedScreenshotBackfill(args: {
   businessId?: string | null;
   /** Central plus box pages to copy this call. Omitted means no page cap. */
   maxPages?: number;
+  /** Download, upload, and row-write calls. Omitted uses the per-run cap. */
+  maxCopyCalls?: number;
   pastBudget?: () => boolean;
   log?: (message: string, details: Record<string, unknown>) => void;
 }): Promise<EmailedScreenshotBackfillResult> {
@@ -632,6 +721,9 @@ export async function runEmailedScreenshotBackfill(args: {
   let stoppedEarly = false;
   const maxPages = args.maxPages ?? Number.POSITIVE_INFINITY;
   const pastBudget = args.pastBudget ?? (() => false);
+  const copyCalls: CopyCallBudget = {
+    left: args.maxCopyCalls ?? MAX_SCREENSHOT_COPY_CALLS_PER_RUN
+  };
   const stopBeforePage = () => {
     if (pastBudget() || pages >= maxPages) {
       stoppedEarly = true;
@@ -648,10 +740,12 @@ export async function runEmailedScreenshotBackfill(args: {
       store: args.store,
       writeRow: args.writeRow,
       apply: true,
+      pastBudget,
+      copyCalls,
       log
     });
     addCopyCounts(totals, summary);
-    if (summary.missing > 0 || summary.failed > 0) {
+    if (summary.stoppedEarly || summary.missing > 0 || summary.failed > 0) {
       stoppedEarly = true;
       break;
     }
@@ -695,10 +789,12 @@ export async function runEmailedScreenshotBackfill(args: {
           store: args.store,
           writeRow: args.writeRow,
           apply: true,
+          pastBudget,
+          copyCalls,
           log
         });
         addCopyCounts(totals, summary);
-        if (summary.missing > 0 || summary.failed > 0) {
+        if (summary.stoppedEarly || summary.missing > 0 || summary.failed > 0) {
           stoppedEarly = true;
           break;
         }
@@ -719,8 +815,11 @@ export async function runEmailedScreenshotBackfill(args: {
   if (businessId || stoppedEarly) {
     return { ...totals, remaining: -1, completed: false, excludedBusinessIds };
   }
-  const verify = await listAllEmailedScreenshotRows(() => false, args.db);
-  const remaining = verify.complete ? verify.rows.length : -1;
+  const verify = await listAllEmailedScreenshotRows(pastBudget, args.db);
+  const remaining = verify.complete ? resolvableScreenshotRows(verify.rows) : -1;
+  if (verify.complete && remaining > 0) {
+    await clearEmailedScreenshotCheckpoint(args.db);
+  }
   const fresh =
     verify.complete &&
     remaining === 0 &&

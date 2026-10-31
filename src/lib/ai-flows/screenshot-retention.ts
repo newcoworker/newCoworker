@@ -63,6 +63,11 @@ const MAX_LIST_CALLS_PER_RUN = 8_000;
 /** Storage remove calls per run. Independent of how many objects each call carries. */
 const MAX_REMOVE_CALLS_PER_RUN = 500;
 
+/**
+ * The copy backfill's matching cap is `MAX_SCREENSHOT_COPY_CALLS_PER_RUN`
+ * in emailed-screenshot-copy.ts. It cannot live here: this file imports that module.
+ */
+
 /** Lease lifetime. Longer than the route's 110s screenshot budget. */
 const SCREENSHOT_SWEEP_LEASE_TTL_SECONDS = 180;
 

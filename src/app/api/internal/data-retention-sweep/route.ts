@@ -32,6 +32,7 @@ import {
 import {
   emailedScreenshotBackfillFinished,
   loadLiveReferencedScreenshotPaths,
+  MAX_SCREENSHOT_COPY_CALLS_PER_RUN,
   runEmailedScreenshotBackfill,
   updateBoxEmailedScreenshotAttachments,
   writeEmailedScreenshotAttachments
@@ -134,6 +135,7 @@ async function runSweep(request: Request): Promise<Response> {
     capped: false,
     errors: []
   };
+  let screenshotsBackfillRefused = 0;
   const leaseHolder = randomUUID();
   let leased = false;
   try {
@@ -154,6 +156,7 @@ async function runSweep(request: Request): Promise<Response> {
         db,
         apply: true,
         maxPages: SCREENSHOT_BACKFILL_PAGES_PER_RUN,
+        maxCopyCalls: MAX_SCREENSHOT_COPY_CALLS_PER_RUN,
         pastBudget,
         store: {
           async download(bucket, path) {
@@ -173,6 +176,12 @@ async function runSweep(request: Request): Promise<Response> {
           writeEmailedScreenshotAttachments(db, row, next, updateBoxEmailedScreenshotAttachments),
         log: (message, details) => logger.warn(message, details)
       });
+      screenshotsBackfillRefused = backfill.refused;
+      if (backfill.refused > 0) {
+        logger.warn("emailed screenshot copy refused paths outside the business", {
+          refused: backfill.refused
+        });
+      }
       if (backfill.excludedBusinessIds.length > 0 || backfill.failed > 0 || backfill.missing > 0) {
         errors.push({
           businessId: "aiflow-screenshots",
@@ -240,6 +249,7 @@ async function runSweep(request: Request): Promise<Response> {
     screenshotsBusinesses: screenshots.businessesVisited,
     screenshotsNextPrefix: screenshots.nextPrefix,
     screenshotsCapped: screenshots.capped,
+    screenshotsBackfillRefused,
     errors: errors.length,
     durationMs
   });
@@ -256,6 +266,7 @@ async function runSweep(request: Request): Promise<Response> {
     screenshotsBusinesses: screenshots.businessesVisited,
     screenshotsNextPrefix: screenshots.nextPrefix,
     screenshotsCapped: screenshots.capped,
+    screenshotsBackfillRefused,
     screenshotsRetentionDays: AIFLOW_SCREENSHOT_RETENTION_DAYS,
     errors,
     durationMs
