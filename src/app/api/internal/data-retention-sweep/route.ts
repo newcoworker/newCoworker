@@ -38,11 +38,19 @@ import {
   writeEmailedScreenshotAttachments
 } from "@/lib/email/emailed-screenshot-copy";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import {
+  runBoundedCopyCall,
+  screenshotCopyCallBudgetMs
+} from "@/lib/email/copy-call-timeout";
 
 /**
  * Screenshot work must stop in time for this handler to write
  * cron_sweep_runs. 110s from the route's own start counts the tenant
- * content prune that already ran, and sits under the 150s ceiling.
+ * content prune that already ran. A row already in flight is bounded by
+ * `screenshotCopyCallBudgetMs`: each download, upload, and email_log write
+ * aborts after at most 8s, and none run past 142s. Prune checks this same
+ * 110s budget before its first list. The last 8s of the 150s ceiling is
+ * the lease release in `finally` and the cron_sweep_runs insert.
  */
 const SCREENSHOT_DEADLINE_FROM_START_MS = 110_000;
 
@@ -160,20 +168,46 @@ async function runSweep(request: Request): Promise<Response> {
         pastBudget,
         store: {
           async download(bucket, path) {
-            const { data, error } = await db.storage.from(bucket).download(path);
-            if (error || !data) return { data: null, error: { message: error?.message ?? "no data" } };
-            return { data: new Uint8Array(await data.arrayBuffer()), error: null };
+            try {
+              const { data, error } = await runBoundedCopyCall(
+                screenshotCopyCallBudgetMs(startedAt),
+                (signal) => db.storage.from(bucket).download(path, {}, { signal })
+              );
+              if (error || !data) return { data: null, error: { message: error?.message ?? "no data" } };
+              return { data: new Uint8Array(await data.arrayBuffer()), error: null };
+            } catch (err) {
+              return { data: null, error: { message: err instanceof Error ? err.message : String(err) } };
+            }
           },
           async upload(bucket, path, bytes, contentType) {
-            const { error } = await db.storage.from(bucket).upload(path, bytes, {
-              contentType,
-              upsert: true
-            });
-            return { error: error ? { message: error.message } : null };
+            try {
+              const { error } = await runBoundedCopyCall(screenshotCopyCallBudgetMs(startedAt), (signal) => {
+                // The storage upload options have no signal field. The
+                // AbortSignal still ends this await, which is what keeps
+                // the sweep inside the route ceiling.
+                void signal;
+                return db.storage.from(bucket).upload(path, bytes, {
+                  contentType,
+                  upsert: true
+                });
+              });
+              return { error: error ? { message: error.message } : null };
+            } catch (err) {
+              return { error: { message: err instanceof Error ? err.message : String(err) } };
+            }
           }
         },
-        writeRow: (row, next) =>
-          writeEmailedScreenshotAttachments(db, row, next, updateBoxEmailedScreenshotAttachments),
+        writeRow: (row, next) => {
+          const budgetMs = screenshotCopyCallBudgetMs(startedAt);
+          return writeEmailedScreenshotAttachments(
+            db,
+            row,
+            next,
+            (businessId, emailLogId, attachments) =>
+              updateBoxEmailedScreenshotAttachments(businessId, emailLogId, attachments, budgetMs),
+            budgetMs
+          );
+        },
         log: (message, details) => logger.warn(message, details)
       });
       screenshotsBackfillRefused = backfill.refused;

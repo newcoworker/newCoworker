@@ -61,9 +61,28 @@ export function screenshotRetainedForEmail(
 }
 
 /**
+ * Every aiflow-screenshots object an attachment list names. Ownership does
+ * not matter: a path outside this business is still an object an email
+ * points at, and the sweep must not delete it. Copying uses
+ * `retainedScreenshotPathsFromAttachments`, which still refuses that path.
+ */
+export function screenshotPathsFromAttachments(attachments: unknown): string[] {
+  if (!Array.isArray(attachments)) return [];
+  const out: string[] = [];
+  for (const raw of attachments) {
+    if (!raw || typeof raw !== "object") continue;
+    const att = raw as ScreenshotAttachmentRef;
+    if (!isAiFlowScreenshotAttachment(att) || typeof att.storage_path !== "string") continue;
+    out.push(att.storage_path);
+  }
+  return out;
+}
+
+/**
  * Paths on this business's email row that still point at the screenshot
- * bucket AND live under that same business. A foreign key on the row is
- * ignored so it cannot shield another tenant's object.
+ * bucket AND live under that same business. A foreign path is not copied
+ * and does not count as backfill work still to do. The sweep's retain set
+ * is `screenshotPathsFromAttachments`, which keeps that path anyway.
  */
 export function retainedScreenshotPathsFromAttachments(
   businessId: string,

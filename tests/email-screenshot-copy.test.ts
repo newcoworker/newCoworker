@@ -37,6 +37,7 @@ import {
   isAiFlowScreenshotAttachment,
   resolveFlowEmailScreenshot,
   retainedScreenshotPathsFromAttachments,
+  screenshotPathsFromAttachments,
   screenshotRetainedForEmail,
   sendFlowEmailAfterScreenshot,
   stageEmailedScreenshot
@@ -123,6 +124,7 @@ function makeDb(opts: {
         state.update = payload.attachments;
         return chain();
       };
+      builder.abortSignal = () => chain();
       builder.upsert = (payload: unknown) => {
         seen.push({ op: "upsert", table, payload });
         return Promise.resolve((opts.onUpsert ?? (() => ({ error: null })))(payload));
@@ -209,6 +211,21 @@ describe("emailed screenshot copy path", () => {
     ).toEqual([SHOT, SHOT_2]);
     expect(retainedScreenshotPathsFromAttachments(BIZ, null)).toEqual([]);
     expect(retainedScreenshotPathsFromAttachments(BIZ, { storage_path: SHOT })).toEqual([]);
+  });
+
+  it("keeps every screenshot path an email names, including one outside the business", () => {
+    const foreign = `${OTHER}/${RUN}/step-9.jpg`;
+    expect(
+      screenshotPathsFromAttachments([
+        shot(SHOT),
+        shot(foreign),
+        { filename: "note.pdf", storage_path: "docs/note.pdf", bucket: EMAIL_ATTACHMENTS_BUCKET },
+        null,
+        "nope"
+      ])
+    ).toEqual([SHOT, foreign]);
+    expect(screenshotPathsFromAttachments(null)).toEqual([]);
+    expect(screenshotPathsFromAttachments({ storage_path: SHOT })).toEqual([]);
   });
 
   it("is the only exemption hook, and only for an exact path", () => {
@@ -555,7 +572,7 @@ describe("referenced screenshot scan", () => {
     hoisted.readMovedRows.mockResolvedValue([]);
   });
 
-  it("pages a full central page and a full box page, and drops a foreign path", async () => {
+  it("pages a full central page and a full box page, and keeps a foreign screenshot path", async () => {
     const central = Array.from({ length: 101 }, (_, index) =>
       row(`c${index}`, [shot(`${BIZ}/${RUN}/c-${index}.jpg`)])
     );
@@ -577,11 +594,11 @@ describe("referenced screenshot scan", () => {
     });
     const paths = await loadLiveReferencedScreenshotPaths(() => false, db as never);
     expect(paths.complete).toBe(true);
-    expect(paths.paths.size).toBe(202);
+    expect(paths.paths.size).toBe(203);
     expect(paths.paths.has(`${BIZ}/${RUN}/c-0.jpg`)).toBe(true);
     expect(paths.paths.has(`${BIZ}/${RUN}/c-100.jpg`)).toBe(true);
     expect(paths.paths.has(`${BIZ}/${RUN}/b-100.jpg`)).toBe(true);
-    expect(paths.paths.has(`${OTHER}/${RUN}/nope.jpg`)).toBe(false);
+    expect(paths.paths.has(`${OTHER}/${RUN}/nope.jpg`)).toBe(true);
     const cursors = hoisted.readMovedRows.mock.calls.map((call) => call[1].filters?.[0]?.value ?? null);
     expect(cursors[0]).toBeNull();
     expect(cursors[1]).toBe(box[99].id);
@@ -623,7 +640,7 @@ describe("referenced screenshot scan", () => {
     expect(cursors).toEqual([null]);
   });
 
-  it("reads central email_log and every vps box, and ignores a foreign box row", async () => {
+  it("does not copy a foreign box row, and still retains every screenshot path it names", async () => {
     const boxOnly = `${BIZ}/${RUN}/step-4.jpg`;
     const db = makeDb({
       onCentral: () => ({
@@ -642,7 +659,9 @@ describe("referenced screenshot scan", () => {
     const paths = await loadLiveReferencedScreenshotPaths(() => false, db as never);
     expect(rows.complete).toBe(true);
     expect(rows.rows.map((item) => item.id).sort()).toEqual(["box-1", "c1"]);
-    expect(paths.paths).toEqual(new Set([SHOT, boxOnly]));
+    expect(paths.paths).toEqual(
+      new Set([SHOT, boxOnly, `${BIZ}/${RUN}/step-should-not-win.jpg`, `${OTHER}/${RUN}/step-1.jpg`])
+    );
     expect(paths.excludedBusinessIds).toEqual([]);
     expect(db.seen).toContainEqual({
       op: "contains",
@@ -679,7 +698,7 @@ describe("referenced screenshot scan", () => {
           : { data: [{ id: OTHER }], error: null }
     });
     const rows = await listAllEmailedScreenshotRows(() => false, db as never);
-    expect(rows).toEqual({ rows: [], excludedBusinessIds: [], complete: true });
+    expect(rows).toEqual({ rows: [], paths: new Set(), excludedBusinessIds: [], complete: true });
     expect(hoisted.readMovedRows).toHaveBeenCalledTimes(101);
     const nullBusinesses = makeDb({
       onCentral: () => ({ data: [], error: null }),
@@ -687,6 +706,7 @@ describe("referenced screenshot scan", () => {
     });
     expect(await listAllEmailedScreenshotRows(() => false, nullBusinesses as never)).toEqual({
       rows: [],
+      paths: new Set(),
       excludedBusinessIds: [],
       complete: true
     });
@@ -821,7 +841,7 @@ describe("email_log attachment rewrite", () => {
 
     hoisted.update.mockResolvedValueOnce({ ok: true, rows: [{ id: "e1" }] });
     expect(await updateBoxEmailedScreenshotAttachments(BIZ, "e1", next)).toBe(true);
-    expect(hoisted.DataApiClient).toHaveBeenCalledWith(BIZ);
+    expect(hoisted.DataApiClient).toHaveBeenCalledWith(BIZ, { timeoutMs: 8_000 });
     expect(hoisted.update).toHaveBeenCalledWith({
       table: "email_log",
       set: { attachments: next },
@@ -831,6 +851,23 @@ describe("email_log attachment rewrite", () => {
       ],
       returning: true
     });
+  });
+
+  it("aborts a central email_log write that outlives the call budget", async () => {
+    const db = {
+      from() {
+        const builder: Record<string, () => unknown> = {};
+        const chain = () => builder;
+        builder.update = chain;
+        builder.eq = chain;
+        builder.abortSignal = chain;
+        builder.select = () => new Promise(() => {});
+        return builder;
+      }
+    };
+    await expect(
+      writeEmailedScreenshotAttachments(db as never, row("e1", []), next, undefined, 20)
+    ).rejects.toThrow("screenshot copy call timed out");
   });
 });
 

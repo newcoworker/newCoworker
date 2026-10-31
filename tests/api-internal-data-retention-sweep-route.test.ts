@@ -15,8 +15,18 @@ vi.mock("@/lib/memory/kg-events", () => ({
 vi.mock("@/lib/marketing/ai-traffic", () => ({
   pruneAiTrafficEvents: vi.fn(async () => 0)
 }));
+const sweepRows = vi.hoisted(() => ({ inserts: [] as unknown[] }));
+
 vi.mock("@/lib/supabase/server", () => ({
-  createSupabaseServiceClient: vi.fn(async () => ({ storage: { from: () => ({}) } }))
+  createSupabaseServiceClient: vi.fn(async () => ({
+    storage: { from: () => ({}) },
+    from: (table: string) => ({
+      insert: async (row: unknown) => {
+        sweepRows.inserts.push({ table, row });
+        return { error: null };
+      }
+    })
+  }))
 }));
 vi.mock("@/lib/email/emailed-screenshot-copy", () => ({
   loadLiveReferencedScreenshotPaths: vi.fn(async () => ({
@@ -59,6 +69,7 @@ vi.mock("@/lib/logger", () => ({
 
 import { POST } from "@/app/api/internal/data-retention-sweep/route";
 import { logger } from "@/lib/logger";
+import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { assertCronAuth } from "@/lib/cron-auth";
 import { listBusinessesWithRetention } from "@/lib/db/businesses";
 import { pruneExpiredContent } from "@/lib/privacy/retention";
@@ -84,10 +95,24 @@ function makeRequest(): Request {
   });
 }
 
+function sweepDb() {
+  return {
+    storage: { from: () => ({}) },
+    from: (table: string) => ({
+      insert: async (row: unknown) => {
+        sweepRows.inserts.push({ table, row });
+        return { error: null };
+      }
+    })
+  };
+}
+
 describe("api/internal/data-retention-sweep route", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    sweepRows.inserts.length = 0;
     vi.mocked(assertCronAuth).mockReturnValue(true);
+    vi.mocked(createSupabaseServiceClient).mockImplementation(async () => sweepDb() as never);
   });
 
   it("rejects bad cron bearers", async () => {
@@ -284,6 +309,12 @@ describe("api/internal/data-retention-sweep route", () => {
       }
     ]);
     expect(releaseScreenshotSweepLease).toHaveBeenCalledTimes(1);
+    expect(sweepRows.inserts).toEqual([
+      expect.objectContaining({
+        table: "cron_sweep_runs",
+        row: expect.objectContaining({ sweep: "data-retention-sweep", ok: true })
+      })
+    ]);
   });
 
   it("reports refused screenshot paths on the sweep result", async () => {
@@ -317,6 +348,12 @@ describe("api/internal/data-retention-sweep route", () => {
     expect(json.data.screenshotsNextPrefix).toBeNull();
     expect(releaseScreenshotSweepLease).not.toHaveBeenCalled();
     expect(json.data.errors[0].message).toBe("sweep lease held; no screenshots deleted");
+    expect(sweepRows.inserts).toEqual([
+      expect.objectContaining({
+        table: "cron_sweep_runs",
+        row: expect.objectContaining({ sweep: "data-retention-sweep", ok: true })
+      })
+    ]);
   });
 
   it("does not save the cursor when this run no longer holds the lease", async () => {
@@ -350,6 +387,72 @@ describe("api/internal/data-retention-sweep route", () => {
     expect(json.data.errors).toEqual([
       { businessId: "aiflow-screenshots", message: "scan down" }
     ]);
+    expect(releaseScreenshotSweepLease).toHaveBeenCalledTimes(1);
+    expect(sweepRows.inserts).toEqual([
+      expect.objectContaining({
+        table: "cron_sweep_runs",
+        row: expect.objectContaining({ sweep: "data-retention-sweep", ok: true })
+      })
+    ]);
+  });
+
+  it("releases the lease and records the sweep when a copy download times out", async () => {
+    vi.mocked(listBusinessesWithRetention).mockResolvedValue([]);
+    vi.mocked(createSupabaseServiceClient).mockImplementation(async () => ({
+      storage: {
+        from: () => ({
+          download: (_path: string, _options: unknown, parameters?: { signal?: AbortSignal }) =>
+            new Promise((_resolve, reject) => {
+              const signal = parameters?.signal;
+              if (!signal) {
+                reject(new Error("missing abort signal"));
+                return;
+              }
+              signal.addEventListener(
+                "abort",
+                () => reject(new Error("screenshot copy call timed out")),
+                { once: true }
+              );
+            })
+        })
+      },
+      from: (table: string) => ({
+        insert: async (row: unknown) => {
+          sweepRows.inserts.push({ table, row });
+          return { error: null };
+        }
+      })
+    }) as never);
+    vi.mocked(runEmailedScreenshotBackfill).mockImplementationOnce(async (args) => {
+      const downloaded = await args.store.download("aiflow-screenshots", "biz/run/old.jpg");
+      expect(downloaded.error?.message).toBe("screenshot copy call timed out");
+      return {
+        copied: 0,
+        unchanged: 0,
+        refused: 0,
+        missing: 1,
+        failed: 1,
+        remaining: -1,
+        completed: false,
+        excludedBusinessIds: []
+      };
+    });
+    vi.useFakeTimers();
+    try {
+      const pending = POST(makeRequest());
+      await vi.advanceTimersByTimeAsync(8_000);
+      const json = await (await pending).json();
+      expect(json.data.screenshotsDeleted).toBe(0);
+      expect(releaseScreenshotSweepLease).toHaveBeenCalledTimes(1);
+      expect(sweepRows.inserts).toEqual([
+        expect.objectContaining({
+          table: "cron_sweep_runs",
+          row: expect.objectContaining({ sweep: "data-retention-sweep", ok: true })
+        })
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("records a screenshot prefix failure and still returns 200", async () => {

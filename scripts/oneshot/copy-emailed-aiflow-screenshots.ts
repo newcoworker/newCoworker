@@ -12,7 +12,9 @@
  * row. It writes the completion marker when a fresh scan, itself inside
  * the budget, finds zero resolvable screenshot references and every vps
  * box answered. A path outside the business is refused: counted, left in
- * place, not a shield, and not a reason to keep the marker closed. When a
+ * place, and not a reason to keep the marker closed. The sweep still does
+ * not delete that object, because every screenshot path an email names is
+ * retained. When a
  * finished scan still finds a resolvable reference, checkpoint_id is
  * cleared so the next run starts from the first row. This script is an
  * optional manual accelerator for the same work. The marker is not written

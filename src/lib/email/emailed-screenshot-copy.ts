@@ -19,8 +19,13 @@ import {
   EMAIL_ATTACHMENTS_BUCKET,
   isAiFlowScreenshotAttachment,
   retainedScreenshotPathsFromAttachments,
+  screenshotPathsFromAttachments,
   type ScreenshotAttachmentRef
 } from "../../../supabase/functions/_shared/email_screenshot_copy.ts";
+import {
+  SCREENSHOT_COPY_CALL_TIMEOUT_MS,
+  runBoundedCopyCall
+} from "@/lib/email/copy-call-timeout";
 
 type ServiceClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -158,8 +163,9 @@ function spendCopyCall(budget: CopyCallBudget | undefined): boolean {
  * rewrite finds no screenshot-bucket attachments.
  *
  * A source this business does not own is refused. It is counted and logged,
- * the row is left unchanged, and it is not a resolvable reference: it does
- * not shield an object and it does not block the completion marker.
+ * the row is left unchanged, and it does not block the completion marker.
+ * The sweep still keeps the object: every screenshot path an email names
+ * is in the retain set, including this one.
  *
  * `pastBudget` is checked before each row. `copyCalls` counts each
  * download, upload, and row write. Either stop leaves the current row
@@ -275,7 +281,7 @@ export async function applyEmailedScreenshotCopies(args: {
 function referencedPathsFromRows(rows: EmailAttachmentRow[]): Set<string> {
   const out = new Set<string>();
   for (const row of rows) {
-    for (const path of retainedScreenshotPathsFromAttachments(row.business_id, row.attachments)) {
+    for (const path of screenshotPathsFromAttachments(row.attachments)) {
       out.add(path);
     }
   }
@@ -423,6 +429,8 @@ async function readBoxScreenshotEmailPage(
 
 type EmailedScreenshotListing = {
   rows: EmailAttachmentRow[];
+  /** Screenshot paths named by the pages that were read, refused ones included. */
+  paths: Set<string>;
   excludedBusinessIds: string[];
   complete: boolean;
 };
@@ -445,13 +453,12 @@ export async function listAllEmailedScreenshotRows(
     readBoxPage: async (businessId, afterId, pageSize) => {
       const rows = await readBoxScreenshotEmailPage(businessId, afterId, pageSize);
       for (const row of rows) {
-        // The box was asked for this business only. A row that names another
-        // business cannot add that tenant's object to the retain set or to
-        // the copy list.
+        // The box was asked for this business only. A row for someone else
+        // is not copied. Its screenshot paths still stay in the retain set,
+        // because this function returns the whole page and the scan keeps
+        // every aiflow-screenshots path on it.
         if (row.business_id !== businessId) continue;
-        if (retainedScreenshotPathsFromAttachments(row.business_id, row.attachments).length === 0) {
-          continue;
-        }
+        if (screenshotPathsFromAttachments(row.attachments).length === 0) continue;
         if (!byId.has(row.id)) byId.set(row.id, row);
       }
       return rows;
@@ -459,6 +466,7 @@ export async function listAllEmailedScreenshotRows(
   });
   return {
     rows: scan.complete ? [...byId.values()] : [],
+    paths: scan.complete ? scan.paths : new Set<string>(),
     excludedBusinessIds: scan.excludedBusinessIds,
     complete: scan.complete
   };
@@ -474,7 +482,7 @@ export async function loadLiveReferencedScreenshotPaths(
     return { paths: new Set(), excludedBusinessIds: listed.excludedBusinessIds, complete: false };
   }
   return {
-    paths: referencedPathsFromRows(listed.rows),
+    paths: listed.paths,
     excludedBusinessIds: listed.excludedBusinessIds,
     complete: true
   };
@@ -489,14 +497,18 @@ export async function writeEmailedScreenshotAttachments(
   db: ServiceClient,
   row: EmailAttachmentRow,
   next: ScreenshotAttachmentRef[],
-  boxUpdate?: (businessId: string, emailLogId: string, attachments: ScreenshotAttachmentRef[]) => Promise<boolean>
+  boxUpdate?: (businessId: string, emailLogId: string, attachments: ScreenshotAttachmentRef[]) => Promise<boolean>,
+  timeoutMs: number = SCREENSHOT_COPY_CALL_TIMEOUT_MS
 ): Promise<boolean> {
-  const { data, error } = await db
-    .from("email_log")
-    .update({ attachments: next })
-    .eq("id", row.id)
-    .eq("business_id", row.business_id)
-    .select("id");
+  const { data, error } = await runBoundedCopyCall(timeoutMs, async (signal) =>
+    db
+      .from("email_log")
+      .update({ attachments: next })
+      .eq("id", row.id)
+      .eq("business_id", row.business_id)
+      .abortSignal(signal)
+      .select("id")
+  );
   if (error) throw new Error(`email_log attachment rewrite: ${error.message}`);
   if (Array.isArray(data) && data.length > 0) return true;
   if (!boxUpdate) return false;
@@ -506,9 +518,10 @@ export async function writeEmailedScreenshotAttachments(
 export async function updateBoxEmailedScreenshotAttachments(
   businessId: string,
   emailLogId: string,
-  attachments: ScreenshotAttachmentRef[]
+  attachments: ScreenshotAttachmentRef[],
+  timeoutMs: number = SCREENSHOT_COPY_CALL_TIMEOUT_MS
 ): Promise<boolean> {
-  const api = new DataApiClient(businessId);
+  const api = new DataApiClient(businessId, { timeoutMs });
   const res = await api.update({
     table: "email_log",
     set: { attachments },
@@ -631,9 +644,9 @@ function addCopyCounts(
 }
 
 /**
- * Rows that still name a screenshot this business owns. A refused path
- * (the source is outside the business) is unresolvable: it is not copied,
- * it does not shield an object, and it does not count here.
+ * Rows that still name a screenshot this business owns. A refused path is
+ * unresolvable, so it does not count here and does not block the marker.
+ * It stays in the retain set, so the sweep does not delete that object.
  */
 function resolvableScreenshotRows(rows: EmailAttachmentRow[]): number {
   let count = 0;

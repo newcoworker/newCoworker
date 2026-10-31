@@ -13,6 +13,7 @@ vi.mock("@/lib/email/emailed-screenshot-copy", () => ({
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { logger } from "@/lib/logger";
 import { emailedScreenshotBackfillFinished } from "@/lib/email/emailed-screenshot-copy";
+import { screenshotPathsFromAttachments } from "../supabase/functions/_shared/email_screenshot_copy.ts";
 import {
   AIFLOW_SCREENSHOT_BUCKET,
   AIFLOW_SCREENSHOT_RETENTION_DAYS,
@@ -979,6 +980,36 @@ describe("pruneAiFlowScreenshots", () => {
     });
     expect(result.deleted).toBe(1);
     expect(bucket.files.has(linked)).toBe(true);
+    expect(bucket.files.has(free)).toBe(false);
+  });
+
+  it("keeps a refused cross-business screenshot after the backfill marker is written", async () => {
+    const foreign = `${B}/${RUN}/step-1.jpg`;
+    const free = `${B}/${RUN}/step-2.jpg`;
+    const named = screenshotPathsFromAttachments([
+      {
+        filename: "lead-screenshot.jpg",
+        mime_type: "image/jpeg",
+        size_bytes: 10,
+        storage_path: foreign,
+        bucket: AIFLOW_SCREENSHOT_BUCKET
+      }
+    ]);
+    expect(named).toEqual([foreign]);
+    const bucket = memoryBucket([
+      { path: foreign, updated_at: older },
+      { path: free, updated_at: older }
+    ]);
+    const result = await pruneAiFlowScreenshots({
+      at: AT,
+      storage: bucket.storage,
+      startAfter: null,
+      retainPaths: new Set(named)
+    });
+    expect(emailedScreenshotBackfillFinished).toHaveBeenCalled();
+    expect(result.blocked).toBeUndefined();
+    expect(result.deleted).toBe(1);
+    expect(bucket.files.has(foreign)).toBe(true);
     expect(bucket.files.has(free)).toBe(false);
   });
 
