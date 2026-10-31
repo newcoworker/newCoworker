@@ -56,6 +56,15 @@ const MAX_BUSINESSES_PER_RUN = 400;
 /** Objects removed per run. The backlog drains across nights. Folder entries do not count. */
 const MAX_DELETES_PER_RUN = 2000;
 
+/** Storage list calls per run, including folders. Stops the walk like the delete cap. */
+const MAX_LIST_CALLS_PER_RUN = 8_000;
+
+/** Storage remove calls per run. Independent of how many objects each call carries. */
+const MAX_REMOVE_CALLS_PER_RUN = 500;
+
+/** Lease lifetime. Longer than the route's 110s screenshot budget. */
+const SCREENSHOT_SWEEP_LEASE_TTL_SECONDS = 180;
+
 /**
  * Folder levels under `{uuid}/{uuid}` the sweep will enter.
  *
@@ -116,7 +125,11 @@ export type ScreenshotPruneResult = {
   deleted: number;
   kept: number;
   businessesVisited: number;
-  /** Business folder to resume after. Null means this pass finished the bucket. */
+  /**
+   * Where the next run starts. Null means this pass finished the bucket.
+   * `businessId` starts at that business. `businessId/runId` starts at that
+   * run. `businessId/>runId` starts after that run.
+   */
   nextPrefix: string | null;
   /** True when a cap or the time budget stopped the pass with prefixes left. */
   capped: boolean;
@@ -147,6 +160,10 @@ type PruneOptions = {
   removeBatch?: number;
   /** Object keys email_log still names. Omitted means none. */
   retainPaths?: ReadonlySet<string>;
+  /** Businesses whose box reference scan failed. Their prefixes are not deleted. */
+  excludeBusinessIds?: ReadonlySet<string>;
+  maxListCalls?: number;
+  maxRemoveCalls?: number;
 };
 
 type Resolved = {
@@ -160,11 +177,44 @@ type Resolved = {
   listPage: number;
   removeBatch: number;
   retainPaths: ReadonlySet<string>;
+  excludeBusinessIds: ReadonlySet<string>;
+  maxListCalls: number;
+  maxRemoveCalls: number;
 };
 
-type WalkResult = { ok: true; stopped: boolean } | { ok: false; message: string };
+type WalkResult =
+  | { ok: true; stopped: boolean; listIncomplete: boolean }
+  | { ok: false; message: string };
 
-type StepResult = { status: "ok" } | { status: "capped" } | { status: "error"; message: string };
+type StepResult =
+  | { status: "ok" }
+  | { status: "capped"; cursor: string }
+  | { status: "error"; message: string };
+
+type ScreenshotResume = {
+  business: string;
+  afterRun: string | null;
+  atRun: string | null;
+};
+
+function parseScreenshotResume(prefix: string | null): ScreenshotResume | null {
+  if (!prefix) return null;
+  const slash = prefix.indexOf("/");
+  if (slash < 0) return { business: prefix, afterRun: null, atRun: null };
+  const business = prefix.slice(0, slash);
+  const rest = prefix.slice(slash + 1);
+  if (rest.startsWith(">")) {
+    return { business, afterRun: rest.slice(1) || null, atRun: null };
+  }
+  return { business, afterRun: null, atRun: rest || null };
+}
+
+function runAlreadyDone(name: string, resume: ScreenshotResume | null): boolean {
+  if (!resume) return false;
+  if (resume.afterRun && name <= resume.afterRun) return true;
+  if (resume.atRun && name < resume.atRun) return true;
+  return false;
+}
 
 const LIST_SORT = { column: "name" as const, order: "asc" as const };
 
@@ -189,7 +239,10 @@ function limitsFrom(
     deadlineAt: opts?.deadlineAt ?? nowMs + (opts?.budgetMs ?? BUDGET_MS),
     listPage: opts?.listPage ?? LIST_PAGE,
     removeBatch: opts?.removeBatch ?? REMOVE_BATCH,
-    retainPaths: opts?.retainPaths ?? new Set<string>()
+    retainPaths: opts?.retainPaths ?? new Set<string>(),
+    excludeBusinessIds: opts?.excludeBusinessIds ?? new Set<string>(),
+    maxListCalls: opts?.maxListCalls ?? MAX_LIST_CALLS_PER_RUN,
+    maxRemoveCalls: opts?.maxRemoveCalls ?? MAX_REMOVE_CALLS_PER_RUN
   };
 }
 
@@ -356,10 +409,14 @@ async function walkPrefix(
 ): Promise<WalkResult> {
   const listed = await listPrefixEntries(list, prefix, pageSize, pastBudget);
   if (!listed.ok) return listed;
-  if (listed.entries.length === 0) return { ok: true, stopped: !listed.complete };
+  if (listed.entries.length === 0) {
+    return { ok: true, stopped: !listed.complete, listIncomplete: !listed.complete };
+  }
   const signal = await visit(listed.entries);
-  if (signal === "stop" || !listed.complete) return { ok: true, stopped: true };
-  return { ok: true, stopped: false };
+  if (signal === "stop" || !listed.complete) {
+    return { ok: true, stopped: true, listIncomplete: !listed.complete };
+  }
+  return { ok: true, stopped: false, listIncomplete: false };
 }
 
 function isExpired(updatedAt: string | null, cutoffMs: number): boolean {
@@ -376,13 +433,29 @@ export async function pruneAiFlowScreenshots(opts?: PruneOptions): Promise<Scree
 
 async function runPrune(deps: Resolved): Promise<ScreenshotPruneResult> {
   const cutoffMs = deps.at.getTime() - AIFLOW_SCREENSHOT_RETENTION_DAYS * DAY_MS;
-  const pastBudget = () => deps.clock() >= deps.deadlineAt;
+  let listCalls = 0;
+  let removeCalls = 0;
+  const pastBudget = () =>
+    deps.clock() >= deps.deadlineAt ||
+    listCalls >= deps.maxListCalls ||
+    removeCalls >= deps.maxRemoveCalls;
+  const storage: ScreenshotStorage = {
+    list: (prefix, options) => {
+      listCalls += 1;
+      return deps.storage.list(prefix, options);
+    },
+    remove: (paths) => {
+      removeCalls += 1;
+      return deps.storage.remove(paths);
+    }
+  };
 
   let deleted = 0;
   let kept = 0;
   let visited = 0;
   let lastCompleted: string | null = null;
   const errors: ScreenshotPruneResult["errors"] = [];
+  const resume = parseScreenshotResume(deps.startAfter);
 
   const resumePoint = () => lastCompleted ?? deps.startAfter;
 
@@ -417,11 +490,11 @@ async function runPrune(deps: Resolved): Promise<ScreenshotPruneResult> {
   const removeExpired = async (paths: string[]): Promise<StepResult> => {
     let index = 0;
     while (index < paths.length) {
-      if (deleted >= deps.maxDeletes || pastBudget()) return { status: "capped" };
+      if (deleted >= deps.maxDeletes || pastBudget()) return { status: "capped", cursor: "" };
       const room = deps.maxDeletes - deleted;
       const batch = paths.slice(index, index + Math.min(deps.removeBatch, room));
       try {
-        const removed = await deps.storage.remove(batch);
+        const removed = await storage.remove(batch);
         if (removed.error) return { status: "error", message: errorMessage(removed.error) };
       } catch (err) {
         return { status: "error", message: errorMessage(err) };
@@ -435,7 +508,7 @@ async function runPrune(deps: Resolved): Promise<ScreenshotPruneResult> {
   const prunePrefix = async (prefix: string, depth: number): Promise<StepResult> => {
     let failure: string | null = null;
     let capped = false;
-    const walked = await walkPrefix(deps.storage.list, prefix, deps.listPage, async (entries) => {
+    const walked = await walkPrefix(storage.list, prefix, deps.listPage, async (entries) => {
       const expired: string[] = [];
       for (const entry of entries) {
         if (pastBudget() || deleted >= deps.maxDeletes) {
@@ -481,34 +554,36 @@ async function runPrune(deps: Resolved): Promise<ScreenshotPruneResult> {
     }, pastBudget);
     if (!walked.ok) return { status: "error", message: walked.message };
     if (failure) return { status: "error", message: failure };
-    if (capped || walked.stopped) return { status: "capped" };
+    if (capped || walked.stopped) return { status: "capped", cursor: "" };
     return { status: "ok" };
   };
 
-  const pruneBusiness = async (business: string): Promise<StepResult> => {
+  const pruneBusiness = async (business: string, runResume: ScreenshotResume | null): Promise<StepResult> => {
     let failure: string | null = null;
-    let capped = false;
+    let stopAtRun: string | null = null;
+    const atThisRun = (name: string): string => `${business}/${name}`;
     const walked = await walkPrefix(
-      deps.storage.list,
+      storage.list,
       business,
       deps.listPage,
       async (entries) => {
         for (const entry of entries) {
           if (pastBudget() || deleted >= deps.maxDeletes) {
-            capped = true;
+            if (entry.id === null && isUuid(entry.name)) stopAtRun = entry.name;
             return "stop";
           }
           if (entry.id !== null || !isUuid(entry.name)) {
             kept += 1;
             continue;
           }
+          if (runAlreadyDone(entry.name, runResume)) continue;
           const run = await prunePrefix(`${business}/${entry.name}`, 0);
           if (run.status === "error") {
             failure = run.message;
             return "stop";
           }
           if (run.status === "capped") {
-            capped = true;
+            stopAtRun = entry.name;
             return "stop";
           }
         }
@@ -518,21 +593,29 @@ async function runPrune(deps: Resolved): Promise<ScreenshotPruneResult> {
     );
     if (!walked.ok) return { status: "error", message: walked.message };
     if (failure) return { status: "error", message: failure };
-    if (capped || walked.stopped) return { status: "capped" };
+    if (stopAtRun) return { status: "capped", cursor: atThisRun(stopAtRun) };
+    if (walked.stopped || walked.listIncomplete) return { status: "capped", cursor: business };
     return { status: "ok" };
   };
 
-  const walked = await walkPrefix(deps.storage.list, "", deps.listPage, async (entries) => {
+  const rootResume = resume;
+  const walked = await walkPrefix(storage.list, "", deps.listPage, async (entries) => {
     for (const entry of entries) {
       if (entry.id !== null || !isUuid(entry.name)) {
         kept += 1;
         continue;
       }
-      if (deps.startAfter && entry.name <= deps.startAfter) continue;
+      if (rootResume && entry.name < rootResume.business) continue;
+      if (deps.excludeBusinessIds.has(entry.name)) {
+        recordFailure(entry.name, "box email reference scan failed; prefix skipped tonight");
+        continue;
+      }
       if (visited >= deps.maxBusinesses || deleted >= deps.maxDeletes || pastBudget()) {
+        lastCompleted = entry.name;
         return "stop";
       }
-      const outcome = await pruneBusiness(entry.name);
+      const runResume = rootResume && entry.name === rootResume.business ? rootResume : null;
+      const outcome = await pruneBusiness(entry.name, runResume);
       if (outcome.status === "error") {
         recordFailure(entry.name, outcome.message);
         lastCompleted = entry.name;
@@ -540,10 +623,9 @@ async function runPrune(deps: Resolved): Promise<ScreenshotPruneResult> {
         continue;
       }
       if (outcome.status === "capped") {
-        // This business did not finish. The next night starts after it so
-        // the businesses behind it still run. Null is reserved for a pass
-        // that walked the bucket to the end.
-        lastCompleted = entry.name;
+        // Stay on this business. The cursor names the run to resume so the
+        // next night does not restart the business at its first run.
+        lastCompleted = outcome.cursor;
         visited += 1;
         return "stop";
       }
@@ -559,4 +641,29 @@ async function runPrune(deps: Resolved): Promise<ScreenshotPruneResult> {
   }
   if (walked.stopped) return finish(resumePoint(), true);
   return finish(null, false);
+}
+
+/** Latest saved screenshot cursor. Null when no successful run recorded one. */
+export async function loadScreenshotResumePrefix(): Promise<string | null> {
+  const db = await createSupabaseServiceClient();
+  return loadResumePrefix(db);
+}
+
+export async function tryAcquireScreenshotSweepLease(
+  holder: string,
+  db?: ServiceClient
+): Promise<boolean> {
+  const client = db ?? (await createSupabaseServiceClient());
+  const { data, error } = await client.rpc("try_acquire_aiflow_screenshot_sweep_lease", {
+    p_holder: holder,
+    p_ttl_seconds: SCREENSHOT_SWEEP_LEASE_TTL_SECONDS
+  });
+  if (error) throw new Error(`screenshot sweep lease: ${error.message}`);
+  return data === true;
+}
+
+export async function releaseScreenshotSweepLease(holder: string, db?: ServiceClient): Promise<void> {
+  const client = db ?? (await createSupabaseServiceClient());
+  const { error } = await client.rpc("release_aiflow_screenshot_sweep_lease", { p_holder: holder });
+  if (error) throw new Error(`screenshot sweep lease release: ${error.message}`);
 }

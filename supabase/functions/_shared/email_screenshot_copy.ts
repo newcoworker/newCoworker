@@ -106,3 +106,85 @@ export async function stageEmailedScreenshot(args: {
   if (uploaded.error) return { error: `screenshot copy failed: ${uploaded.error.message}` };
   return { storagePath: dest, bucket: EMAIL_ATTACHMENTS_BUCKET };
 }
+
+export type FlowEmailScreenshot =
+  | { action: "omit" }
+  | { action: "fail"; error: string }
+  | {
+      action: "attach";
+      bytes: Uint8Array;
+      meta: {
+        filename: string;
+        mime_type: string;
+        size_bytes: number;
+        storage_path: string;
+        bucket: string;
+      };
+    };
+
+/**
+ * Download the published capture and copy it into email-attachments.
+ * A missing source is terminal: the bytes are already gone, so retrying the
+ * send cannot bring them back. A copy failure throws so the run retries,
+ * and the caller must not send until this returns.
+ */
+export async function resolveFlowEmailScreenshot(args: {
+  businessId: string;
+  sourcePath: string;
+  filename: string;
+  download: (
+    path: string
+  ) => Promise<{ data: Uint8Array | null; error: { message: string } | null }>;
+  upload: (
+    bucket: string,
+    path: string,
+    bytes: Uint8Array
+  ) => Promise<{ error: { message: string } | null }>;
+  log?: (message: string, details: Record<string, unknown>) => void;
+}): Promise<FlowEmailScreenshot> {
+  const downloaded = await args.download(args.sourcePath);
+  if (downloaded.error || !downloaded.data) {
+    const detail = downloaded.error?.message ?? "no data";
+    args.log?.("send_email: screenshot source is gone", {
+      businessId: args.businessId,
+      path: args.sourcePath,
+      error: detail
+    });
+    return {
+      action: "fail",
+      error: `send_email: screenshot no longer stored: ${detail}`
+    };
+  }
+  const staged = await stageEmailedScreenshot({
+    businessId: args.businessId,
+    sourcePath: args.sourcePath,
+    bytes: downloaded.data,
+    upload: args.upload
+  });
+  if ("error" in staged) throw new Error(`send_email: ${staged.error}`);
+  return {
+    action: "attach",
+    bytes: downloaded.data,
+    meta: {
+      filename: args.filename,
+      mime_type: "image/jpeg",
+      size_bytes: downloaded.data.byteLength,
+      storage_path: staged.storagePath,
+      bucket: staged.bucket
+    }
+  };
+}
+
+/**
+ * The send callback runs only after the screenshot copy has succeeded or
+ * there was nothing to attach. A copy failure throws out of `resolve` and
+ * never reaches `send`.
+ */
+export async function sendFlowEmailAfterScreenshot<T>(args: {
+  resolve: () => Promise<FlowEmailScreenshot>;
+  send: (shot: FlowEmailScreenshot) => Promise<T>;
+}): Promise<T | { action: "fail"; error: string }> {
+  const shot = await args.resolve();
+  if (shot.action === "fail") return shot;
+  return args.send(shot);
+}

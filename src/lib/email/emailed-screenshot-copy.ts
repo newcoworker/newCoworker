@@ -174,6 +174,7 @@ export async function applyEmailedScreenshotCopies(args: {
       const downloaded = await args.store.download(AIFLOW_SCREENSHOT_BUCKET, copy.from);
       if (downloaded.error || !downloaded.data) {
         result.missing += 1;
+        result.failed += 1;
         failed = true;
         log("emailed screenshot copy: source missing, reference left in place", {
           businessId: row.business_id,
@@ -227,46 +228,88 @@ function referencedPathsFromRows(rows: EmailAttachmentRow[]): Set<string> {
 }
 
 type ScreenshotReferenceScan = {
-  readCentralPage: (offset: number, pageSize: number) => Promise<EmailAttachmentRow[]>;
+  /** Keyset page. `afterId` null is the first page. */
+  readCentralPage: (afterId: string | null, pageSize: number) => Promise<EmailAttachmentRow[]>;
   listVpsBusinessIds: () => Promise<string[]>;
   readBoxPage: (
     businessId: string,
-    offset: number,
+    afterId: string | null,
     pageSize: number
   ) => Promise<EmailAttachmentRow[]>;
   pastBudget: () => boolean;
 };
+
+export type ScreenshotReferenceScanResult = {
+  paths: Set<string>;
+  /** Box reads that failed. The sweep must not delete those prefixes tonight. */
+  excludedBusinessIds: string[];
+  /** False when the central scan or the time budget stopped early. Delete nothing. */
+  complete: boolean;
+};
+
+const BACKFILL_ROW_ID = "emailed-screenshot-backfill";
+
+export function backfillCanFinish(
+  counts: { missing: number; failed: number },
+  remaining: number
+): boolean {
+  return counts.missing === 0 && counts.failed === 0 && remaining === 0;
+}
 
 /**
  * Every screenshot object an email row still names. Null when the scan
  * stops early: the caller must not delete, because a partial set would
  * drop a reference that had not been read yet.
  */
+function nextAfterId(rows: EmailAttachmentRow[], previous: string | null): string | null {
+  const last = rows[rows.length - 1]?.id;
+  if (!last || last === previous) return null;
+  return last;
+}
+
 async function collectReferencedScreenshotPaths(
   scan: ScreenshotReferenceScan
-): Promise<Set<string> | null> {
+): Promise<ScreenshotReferenceScanResult> {
   const pageSize = EMAILED_SCREENSHOT_PAGE;
   const out = new Set<string>();
-  let offset = 0;
+  const excludedBusinessIds: string[] = [];
+  let afterId: string | null = null;
   for (;;) {
-    if (scan.pastBudget()) return null;
-    const rows = await scan.readCentralPage(offset, pageSize);
+    if (scan.pastBudget()) return { paths: out, excludedBusinessIds, complete: false };
+    const rows = await scan.readCentralPage(afterId, pageSize);
     for (const path of referencedPathsFromRows(rows)) out.add(path);
     if (rows.length < pageSize) break;
-    offset += rows.length;
+    const next = nextAfterId(rows, afterId);
+    if (!next) return { paths: out, excludedBusinessIds, complete: false };
+    afterId = next;
   }
   const businesses = await scan.listVpsBusinessIds();
   for (const businessId of businesses) {
-    let boxOffset = 0;
+    let boxAfter: string | null = null;
+    let failed = false;
     for (;;) {
-      if (scan.pastBudget()) return null;
-      const rows = await scan.readBoxPage(businessId, boxOffset, pageSize);
+      if (scan.pastBudget()) return { paths: out, excludedBusinessIds, complete: false };
+      let rows: EmailAttachmentRow[];
+      try {
+        rows = await scan.readBoxPage(businessId, boxAfter, pageSize);
+      } catch {
+        excludedBusinessIds.push(businessId);
+        failed = true;
+        break;
+      }
       for (const path of referencedPathsFromRows(rows)) out.add(path);
       if (rows.length < pageSize) break;
-      boxOffset += rows.length;
+      const next = nextAfterId(rows, boxAfter);
+      if (!next) {
+        excludedBusinessIds.push(businessId);
+        failed = true;
+        break;
+      }
+      boxAfter = next;
     }
+    if (failed) continue;
   }
-  return out;
+  return { paths: out, excludedBusinessIds, complete: true };
 }
 
 async function resolveDb(db?: ServiceClient): Promise<ServiceClient> {
@@ -276,15 +319,16 @@ async function resolveDb(db?: ServiceClient): Promise<ServiceClient> {
 
 async function readCentralScreenshotEmailPage(
   db: ServiceClient,
-  offset: number,
+  afterId: string | null,
   pageSize: number
 ): Promise<EmailAttachmentRow[]> {
-  const { data, error } = await db
+  let query = db
     .from("email_log")
     .select("id, business_id, attachments")
     .contains("attachments", [{ bucket: AIFLOW_SCREENSHOT_BUCKET }])
-    .order("id", { ascending: true })
-    .range(offset, offset + pageSize - 1);
+    .order("id", { ascending: true });
+  if (afterId) query = query.gt("id", afterId);
+  const { data, error } = await query.limit(pageSize);
   if (error) throw new Error(`email_log screenshot scan: ${error.message}`);
   return (data ?? []) as EmailAttachmentRow[];
 }
@@ -310,35 +354,41 @@ async function listVpsBusinessIds(db: ServiceClient): Promise<string[]> {
 
 async function readBoxScreenshotEmailPage(
   businessId: string,
-  offset: number,
+  afterId: string | null,
   pageSize: number
 ): Promise<EmailAttachmentRow[]> {
   return readMovedRows<EmailAttachmentRow>(businessId, {
     table: "email_log",
     columns: ["id", "business_id", "attachments"],
+    filters: afterId ? [{ column: "id", op: "gt", value: afterId }] : [],
     order: [{ column: "id", ascending: true }],
-    limit: pageSize,
-    offset
+    limit: pageSize
   });
 }
 
-/** Every email_log row that still points at the screenshot bucket. Null if the scan stops early. */
+type EmailedScreenshotListing = {
+  rows: EmailAttachmentRow[];
+  excludedBusinessIds: string[];
+  complete: boolean;
+};
+
+/** Every email_log row that still points at the screenshot bucket. */
 export async function listAllEmailedScreenshotRows(
   pastBudget: () => boolean,
   db?: ServiceClient
-): Promise<EmailAttachmentRow[] | null> {
+): Promise<EmailedScreenshotListing> {
   const client = await resolveDb(db);
   const byId = new Map<string, EmailAttachmentRow>();
-  const paths = await collectReferencedScreenshotPaths({
+  const scan = await collectReferencedScreenshotPaths({
     pastBudget,
-    readCentralPage: async (offset, pageSize) => {
-      const rows = await readCentralScreenshotEmailPage(client, offset, pageSize);
+    readCentralPage: async (afterId, pageSize) => {
+      const rows = await readCentralScreenshotEmailPage(client, afterId, pageSize);
       for (const row of rows) byId.set(row.id, row);
       return rows;
     },
     listVpsBusinessIds: () => listVpsBusinessIds(client),
-    readBoxPage: async (businessId, offset, pageSize) => {
-      const rows = await readBoxScreenshotEmailPage(businessId, offset, pageSize);
+    readBoxPage: async (businessId, afterId, pageSize) => {
+      const rows = await readBoxScreenshotEmailPage(businessId, afterId, pageSize);
       for (const row of rows) {
         // The box was asked for this business only. A row that names another
         // business cannot add that tenant's object to the retain set or to
@@ -352,18 +402,27 @@ export async function listAllEmailedScreenshotRows(
       return rows;
     }
   });
-  if (!paths) return null;
-  return [...byId.values()];
+  return {
+    rows: scan.complete ? [...byId.values()] : [],
+    excludedBusinessIds: scan.excludedBusinessIds,
+    complete: scan.complete
+  };
 }
 
-/** Live scan used by the retention route. Null means do not delete. */
+/** Live scan used by the retention route. complete false means do not delete. */
 export async function loadLiveReferencedScreenshotPaths(
   pastBudget: () => boolean,
   db?: ServiceClient
-): Promise<Set<string> | null> {
-  const rows = await listAllEmailedScreenshotRows(pastBudget, db);
-  if (!rows) return null;
-  return referencedPathsFromRows(rows);
+): Promise<ScreenshotReferenceScanResult> {
+  const listed = await listAllEmailedScreenshotRows(pastBudget, db);
+  if (!listed.complete) {
+    return { paths: new Set(), excludedBusinessIds: listed.excludedBusinessIds, complete: false };
+  }
+  return {
+    paths: referencedPathsFromRows(listed.rows),
+    excludedBusinessIds: listed.excludedBusinessIds,
+    complete: true
+  };
 }
 
 /**
@@ -406,4 +465,246 @@ export async function updateBoxEmailedScreenshotAttachments(
   });
   if (!res.ok) throw new Error(`box email_log rewrite: ${res.message}`);
   return res.rows.length > 0;
+}
+
+type EmailedScreenshotCheckpoint = {
+  lastId: string | null;
+  copied: number;
+  unchanged: number;
+  refused: number;
+  missing: number;
+  failed: number;
+};
+
+function emptyCheckpoint(): EmailedScreenshotCheckpoint {
+  return { lastId: null, copied: 0, unchanged: 0, refused: 0, missing: 0, failed: 0 };
+}
+
+function checkpointFromDetails(value: unknown, lastId: string | null): EmailedScreenshotCheckpoint {
+  const details = value && typeof value === "object" ? (value as Record<string, unknown>) : {};
+  const num = (key: string) => (typeof details[key] === "number" ? details[key] : 0);
+  return {
+    lastId,
+    copied: num("copied"),
+    unchanged: num("unchanged"),
+    refused: num("refused"),
+    missing: num("missing"),
+    failed: num("failed")
+  };
+}
+
+export async function readEmailedScreenshotCheckpoint(
+  db: ServiceClient
+): Promise<EmailedScreenshotCheckpoint> {
+  const { data, error } = await db
+    .from("aiflow_screenshot_retention")
+    .select("completed_at, checkpoint_id, details")
+    .eq("id", BACKFILL_ROW_ID)
+    .maybeSingle();
+  if (error) throw new Error(`screenshot backfill checkpoint: ${error.message}`);
+  if (!data || data.completed_at) return emptyCheckpoint();
+  return checkpointFromDetails(data.details, data.checkpoint_id ?? null);
+}
+
+export async function writeEmailedScreenshotCheckpoint(
+  db: ServiceClient,
+  checkpoint: EmailedScreenshotCheckpoint
+): Promise<void> {
+  const { error } = await db.from("aiflow_screenshot_retention").upsert({
+    id: BACKFILL_ROW_ID,
+    checkpoint_id: checkpoint.lastId,
+    completed_at: null,
+    details: {
+      copied: checkpoint.copied,
+      unchanged: checkpoint.unchanged,
+      refused: checkpoint.refused,
+      missing: checkpoint.missing,
+      failed: checkpoint.failed
+    },
+    updated_at: new Date().toISOString()
+  });
+  if (error) throw new Error(`screenshot backfill checkpoint write: ${error.message}`);
+}
+
+/** True only when the backfill row has completed_at. A missing row is not finished. */
+export async function emailedScreenshotBackfillFinished(db?: ServiceClient): Promise<boolean> {
+  const client = await resolveDb(db);
+  const { data, error } = await client
+    .from("aiflow_screenshot_retention")
+    .select("completed_at")
+    .eq("id", BACKFILL_ROW_ID)
+    .maybeSingle();
+  if (error) throw new Error(`screenshot backfill marker: ${error.message}`);
+  return Boolean(data?.completed_at);
+}
+
+/**
+ * Writes the completion marker only when nothing still points at the screenshot
+ * bucket and nothing was missing. Otherwise it does not write.
+ */
+export async function markEmailedScreenshotBackfillComplete(
+  db: ServiceClient,
+  args: { missing: number; failed: number; remaining: number; details?: Record<string, unknown> }
+): Promise<boolean> {
+  if (!backfillCanFinish(args, args.remaining)) return false;
+  const { error } = await db.from("aiflow_screenshot_retention").upsert({
+    id: BACKFILL_ROW_ID,
+    completed_at: new Date().toISOString(),
+    checkpoint_id: null,
+    details: args.details ?? {},
+    updated_at: new Date().toISOString()
+  });
+  if (error) throw new Error(`screenshot backfill marker write: ${error.message}`);
+  return true;
+}
+
+type EmailedScreenshotBackfillResult = ApplyEmailedScreenshotCopiesResult & {
+  remaining: number;
+  completed: boolean;
+  excludedBusinessIds: string[];
+};
+
+function addCopyCounts(
+  into: ApplyEmailedScreenshotCopiesResult,
+  from: ApplyEmailedScreenshotCopiesResult
+): void {
+  into.copied += from.copied;
+  into.unchanged += from.unchanged;
+  into.refused += from.refused;
+  into.missing += from.missing;
+  into.failed += from.failed;
+}
+
+/**
+ * Copies every still-linked screenshot and, on --apply, checkpoints after
+ * each central page so a later run resumes at the last id. The completion
+ * marker is written only when a fresh scan finds no references, nothing was
+ * missing, and every vps box answered. A single --business run does not
+ * move the fleet checkpoint or write the marker.
+ */
+export async function runEmailedScreenshotBackfill(args: {
+  db: ServiceClient;
+  store: ScreenshotObjectStore;
+  writeRow: (row: EmailAttachmentRow, next: ScreenshotAttachmentRef[]) => Promise<boolean>;
+  apply: boolean;
+  businessId?: string | null;
+  log?: (message: string, details: Record<string, unknown>) => void;
+}): Promise<EmailedScreenshotBackfillResult> {
+  const log = args.log ?? (() => {});
+  const businessId = args.businessId ?? null;
+  const scope = (rows: EmailAttachmentRow[]) =>
+    businessId ? rows.filter((row) => row.business_id === businessId) : rows;
+  const totals: ApplyEmailedScreenshotCopiesResult = {
+    copied: 0,
+    unchanged: 0,
+    refused: 0,
+    missing: 0,
+    failed: 0
+  };
+  const excludedBusinessIds: string[] = [];
+
+  if (!args.apply) {
+    const listed = await listAllEmailedScreenshotRows(() => false, args.db);
+    if (!listed.complete) {
+      return { ...totals, failed: 1, remaining: -1, completed: false, excludedBusinessIds };
+    }
+    const summary = await applyEmailedScreenshotCopies({
+      rows: scope(listed.rows),
+      store: args.store,
+      writeRow: args.writeRow,
+      apply: false,
+      log
+    });
+    return {
+      ...summary,
+      remaining: scope(listed.rows).length,
+      completed: false,
+      excludedBusinessIds: listed.excludedBusinessIds
+    };
+  }
+
+  const checkpoint = businessId ? emptyCheckpoint() : await readEmailedScreenshotCheckpoint(args.db);
+  addCopyCounts(totals, {
+    copied: checkpoint.copied,
+    unchanged: checkpoint.unchanged,
+    refused: checkpoint.refused,
+    missing: checkpoint.missing,
+    failed: checkpoint.failed
+  });
+  let afterId = checkpoint.lastId;
+  for (;;) {
+    const page = await readCentralScreenshotEmailPage(args.db, afterId, EMAILED_SCREENSHOT_PAGE);
+    const summary = await applyEmailedScreenshotCopies({
+      rows: scope(page),
+      store: args.store,
+      writeRow: args.writeRow,
+      apply: true,
+      log
+    });
+    addCopyCounts(totals, summary);
+    if (page.length === 0) break;
+    const next = nextAfterId(page, afterId);
+    if (!next) {
+      totals.failed += 1;
+      break;
+    }
+    afterId = next;
+    if (!businessId) {
+      await writeEmailedScreenshotCheckpoint(args.db, { ...totals, lastId: afterId });
+    }
+    if (page.length < EMAILED_SCREENSHOT_PAGE) break;
+  }
+
+  const businesses = businessId ? [businessId] : await listVpsBusinessIds(args.db);
+  for (const id of businesses) {
+    let boxAfter: string | null = null;
+    for (;;) {
+      let page: EmailAttachmentRow[];
+      try {
+        page = await readBoxScreenshotEmailPage(id, boxAfter, EMAILED_SCREENSHOT_PAGE);
+      } catch (err) {
+        excludedBusinessIds.push(id);
+        totals.failed += 1;
+        log("emailed screenshot copy: box scan failed", {
+          businessId: id,
+          error: err instanceof Error ? err.message : String(err)
+        });
+        break;
+      }
+      const summary = await applyEmailedScreenshotCopies({
+        rows: scope(page).filter(
+          (row) => retainedScreenshotPathsFromAttachments(row.business_id, row.attachments).length > 0
+        ),
+        store: args.store,
+        writeRow: args.writeRow,
+        apply: true,
+        log
+      });
+      addCopyCounts(totals, summary);
+      if (page.length < EMAILED_SCREENSHOT_PAGE) break;
+      const next = nextAfterId(page, boxAfter);
+      if (!next) {
+        excludedBusinessIds.push(id);
+        totals.failed += 1;
+        break;
+      }
+      boxAfter = next;
+    }
+  }
+
+  if (businessId) {
+    return { ...totals, remaining: -1, completed: false, excludedBusinessIds };
+  }
+  const verify = await listAllEmailedScreenshotRows(() => false, args.db);
+  const remaining = verify.complete ? verify.rows.length : -1;
+  const completed =
+    remaining === 0 &&
+    excludedBusinessIds.length === 0 &&
+    (await markEmailedScreenshotBackfillComplete(args.db, {
+      missing: totals.missing,
+      failed: totals.failed,
+      remaining,
+      details: { ...totals, remaining }
+    }));
+  return { ...totals, remaining, completed, excludedBusinessIds };
 }

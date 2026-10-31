@@ -20,12 +20,19 @@ import { listBusinessesWithRetention } from "@/lib/db/businesses";
 import { pruneExpiredContent } from "@/lib/privacy/retention";
 import { pruneKgRetrievalEvents } from "@/lib/memory/kg-events";
 import { pruneAiTrafficEvents } from "@/lib/marketing/ai-traffic";
+import { randomUUID } from "node:crypto";
 import {
   AIFLOW_SCREENSHOT_RETENTION_DAYS,
+  loadScreenshotResumePrefix,
   pruneAiFlowScreenshots,
+  releaseScreenshotSweepLease,
+  tryAcquireScreenshotSweepLease,
   type ScreenshotPruneResult
 } from "@/lib/ai-flows/screenshot-retention";
-import { loadLiveReferencedScreenshotPaths } from "@/lib/email/emailed-screenshot-copy";
+import {
+  emailedScreenshotBackfillFinished,
+  loadLiveReferencedScreenshotPaths
+} from "@/lib/email/emailed-screenshot-copy";
 
 /**
  * Screenshot work must stop in time for this handler to write
@@ -109,8 +116,9 @@ async function runSweep(request: Request): Promise<Response> {
   // remove failure stays in `errors` and the rest of the fleet still runs.
   // The time budget is measured from this route's start, so the tenant prune
   // above counts, and the handler can still write cron_sweep_runs under the
-  // 150s ceiling. Paths an email_log row still names are skipped. If that
-  // scan does not finish, nothing in the bucket is deleted.
+  // 150s ceiling. Nothing is deleted until the emailed-screenshot backfill
+  // marker exists. After that, paths an email_log row still names are skipped,
+  // and one vps box that cannot be read excludes only that business.
   let screenshots: ScreenshotPruneResult = {
     deleted: 0,
     kept: 0,
@@ -119,23 +127,52 @@ async function runSweep(request: Request): Promise<Response> {
     capped: false,
     errors: []
   };
+  const leaseHolder = randomUUID();
+  let leased = false;
   try {
     const deadlineAt = startedAt + SCREENSHOT_DEADLINE_FROM_START_MS;
-    const retainPaths = await loadLiveReferencedScreenshotPaths(
-      () => Date.now() >= deadlineAt
-    );
-    if (!retainPaths) {
+    leased = await tryAcquireScreenshotSweepLease(leaseHolder);
+    if (!leased) {
+      screenshots.nextPrefix = await loadScreenshotResumePrefix();
       errors.push({
         businessId: "aiflow-screenshots",
-        message: "email reference scan did not finish; no screenshots deleted"
+        message: "sweep lease held; no screenshots deleted"
+      });
+    } else if (!(await emailedScreenshotBackfillFinished())) {
+      screenshots.nextPrefix = await loadScreenshotResumePrefix();
+      errors.push({
+        businessId: "aiflow-screenshots",
+        message: "emailed screenshot backfill has not finished; no screenshots deleted"
       });
     } else {
-      screenshots = await pruneAiFlowScreenshots({ deadlineAt, retainPaths });
+      const scan = await loadLiveReferencedScreenshotPaths(() => Date.now() >= deadlineAt);
+      if (!scan.complete) {
+        screenshots.nextPrefix = await loadScreenshotResumePrefix();
+        errors.push({
+          businessId: "aiflow-screenshots",
+          message: "email reference scan did not finish; no screenshots deleted"
+        });
+      } else {
+        screenshots = await pruneAiFlowScreenshots({
+          deadlineAt,
+          retainPaths: scan.paths,
+          excludeBusinessIds: new Set(scan.excludedBusinessIds)
+        });
+      }
     }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     errors.push({ businessId: "aiflow-screenshots", message });
     logger.error("data-retention-sweep: aiflow-screenshots prune failed", { error: message });
+  } finally {
+    if (leased) {
+      try {
+        await releaseScreenshotSweepLease(leaseHolder);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        errors.push({ businessId: "aiflow-screenshots", message });
+      }
+    }
   }
   for (const entry of screenshots.errors) {
     errors.push({ businessId: entry.prefix, message: entry.message });

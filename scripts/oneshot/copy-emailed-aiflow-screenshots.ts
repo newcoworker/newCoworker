@@ -6,14 +6,17 @@
  * then rewrites the attachment to the copy. New sends already do this.
  * This is the backfill for rows written before that.
  *
- * The daily screenshot sweep skips any object email_log still names, so
- * this can run after the sweep code is deployed without those emails
- * losing their only copy. Run it before you want those old screenshot
- * objects to become eligible for the 90-day delete.
+ * The daily screenshot sweep deletes nothing until this backfill writes its
+ * completion marker, and it still skips any object email_log names after
+ * that. The marker is written only when a full scan finds zero screenshot
+ * references and this run had zero missing sources and zero failures.
  *
  * Idempotent: a row already rewritten to the deterministic copy path is
- * not uploaded again. A missing source is left linked and reported.
- * Dry-run by default. Ledger-recorded on --apply. Merge does not apply it.
+ * not uploaded again. A missing source is left linked, counted as a
+ * failure, and blocks the marker and the ledger. --apply checkpoints the
+ * last central id so a later run resumes there. Dry-run does not write.
+ * Merge does not apply it. --business limits the copy and does not write
+ * the fleet marker.
  *
  *   set -a && source .env && set +a
  *   npx tsx scripts/oneshot/copy-emailed-aiflow-screenshots.ts
@@ -23,8 +26,7 @@
 import { loadEnv } from "../../debug/_shared.ts";
 import { AIFLOW_SCREENSHOT_BUCKET } from "../../src/lib/ai-flows/screenshot-retention.ts";
 import {
-  applyEmailedScreenshotCopies,
-  listAllEmailedScreenshotRows,
+  runEmailedScreenshotBackfill,
   updateBoxEmailedScreenshotAttachments,
   writeEmailedScreenshotAttachments
 } from "../../src/lib/email/emailed-screenshot-copy.ts";
@@ -52,19 +54,10 @@ const { recordOneshotApplied } = await import("./_ledger.ts");
 
 const db = createClient(url, key, { auth: { persistSession: false } });
 
-const rows = await listAllEmailedScreenshotRows(() => false, db as never);
-if (!rows) {
-  console.error("email reference scan did not finish");
-  process.exit(1);
-}
-const scoped = BUSINESS_ID ? rows.filter((row) => row.business_id === BUSINESS_ID) : rows;
-console.log(
-  `${APPLY ? "apply" : "dry-run"}: ${scoped.length} email row(s) still point at ${AIFLOW_SCREENSHOT_BUCKET}`
-);
-
-const summary = await applyEmailedScreenshotCopies({
-  rows: scoped,
+const summary = await runEmailedScreenshotBackfill({
+  db: db as never,
   apply: APPLY,
+  businessId: BUSINESS_ID,
   store: {
     async download(bucket, path) {
       const { data, error } = await db.storage.from(bucket).download(path);
@@ -86,14 +79,17 @@ const summary = await applyEmailedScreenshotCopies({
   }
 });
 
-console.log(JSON.stringify({ apply: APPLY, ...summary }));
+console.log(
+  `${APPLY ? "apply" : "dry-run"}: screenshot backfill for ${AIFLOW_SCREENSHOT_BUCKET}`,
+  JSON.stringify(summary)
+);
 
-if (APPLY && summary.failed === 0) {
+if (APPLY && summary.completed) {
   await recordOneshotApplied(db as never, {
     scriptPath: process.argv[1] ?? "copy-emailed-aiflow-screenshots.ts",
     businessId: BUSINESS_ID,
-    details: { ...summary, rows: scoped.length }
+    details: { ...summary }
   });
 }
 
-if (summary.failed > 0) process.exit(1);
+if (APPLY && !summary.completed) process.exit(1);

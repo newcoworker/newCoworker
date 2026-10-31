@@ -38,7 +38,11 @@ import {
   circuitViewFromRow
 } from "../_shared/ai_flows/calendar_circuit.ts";
 import { geminiTextGenerationConfig } from "../_shared/gemini_thinking.ts";
-import { stageEmailedScreenshot } from "../_shared/email_screenshot_copy.ts";
+import {
+  resolveFlowEmailScreenshot,
+  sendFlowEmailAfterScreenshot,
+  type FlowEmailScreenshot
+} from "../_shared/email_screenshot_copy.ts";
 import { serve } from "https://deno.land/std@0.208.0/http/server.ts";
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2.45.0";
 import { assertCronAuth } from "../_shared/cron_auth.ts";
@@ -9206,43 +9210,50 @@ async function deliverFlowEmail(
     storage_path: string;
     bucket: string;
   }[] = [];
-  if (action.attachScreenshot) {
-    // The published path only. A folder listing would also see failure and
-    // debug shots the flow never published (see screenshotMmsUrl).
-    const path = tenantScreenshotPath(run.business_id, scope.vars.screenshot_path);
-    if (path) {
-      const { data, error } = await supabase.storage.from(SCREENSHOT_BUCKET).download(path);
-      if (error || !data) {
-        throw new Error(`send_email: screenshot download failed: ${error?.message ?? "no data"}`);
-      }
-      const bytes = new Uint8Array(await data.arrayBuffer());
-      attachments.push({
-        filename: SCREENSHOT_FILENAME,
-        content: bytesToBase64(bytes)
-      });
-      const staged = await stageEmailedScreenshot({
+  // Copy (or refuse) the screenshot before any send. sendFlowEmailAfterScreenshot
+  // does not call its send callback when the copy throws or the source is gone,
+  // and the Resend fetch below lives in that callback.
+  let shot: FlowEmailScreenshot = { action: "omit" };
+  const gated = await sendFlowEmailAfterScreenshot({
+    resolve: async () => {
+      if (!action.attachScreenshot) return { action: "omit" };
+      // The published path only. A folder listing would also see failure and
+      // debug shots the flow never published (see screenshotMmsUrl).
+      const path = tenantScreenshotPath(run.business_id, scope.vars.screenshot_path);
+      if (!path) return { action: "omit" };
+      return resolveFlowEmailScreenshot({
         businessId: run.business_id,
         sourcePath: path,
-        bytes,
+        filename: SCREENSHOT_FILENAME,
+        download: async (objectPath) => {
+          const { data, error } = await supabase.storage.from(SCREENSHOT_BUCKET).download(objectPath);
+          if (error || !data) return { data: null, error: { message: error?.message ?? "no data" } };
+          return { data: new Uint8Array(await data.arrayBuffer()), error: null };
+        },
         upload: async (bucket, dest, body) => {
           const { error: upErr } = await supabase.storage.from(bucket).upload(dest, body, {
             contentType: "image/jpeg",
             upsert: true
           });
           return { error: upErr ? { message: upErr.message } : null };
-        }
+        },
+        log: (message, details) => console.error(message, details)
       });
-      if ("error" in staged) throw new Error(`send_email: ${staged.error}`);
-      attachmentMetas.push({
-        filename: SCREENSHOT_FILENAME,
-        mime_type: "image/jpeg",
-        size_bytes: bytes.byteLength,
-        storage_path: staged.storagePath,
-        bucket: staged.bucket
-      });
+    },
+    send: async (ready) => {
+      shot = ready;
+      return ready;
     }
-    // No screenshot in scope (static-fetch fallback or capture failure): send
-    // without the attachment rather than stranding the lead email.
+  });
+  if ("action" in gated && gated.action === "fail") {
+    return { kind: "fail", error: gated.error };
+  }
+  if (shot.action === "attach") {
+    attachments.push({
+      filename: shot.meta.filename,
+      content: bytesToBase64(shot.bytes)
+    });
+    attachmentMetas.push(shot.meta);
   }
   if (action.attachDocumentRef) {
     // Tenant gate: the ref must resolve to a READY document row keyed on THIS

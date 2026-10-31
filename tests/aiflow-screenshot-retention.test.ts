@@ -13,7 +13,10 @@ import {
   AIFLOW_SCREENSHOT_BUCKET,
   AIFLOW_SCREENSHOT_RETENTION_DAYS,
   listStoredFileNames,
-  pruneAiFlowScreenshots
+  loadScreenshotResumePrefix,
+  pruneAiFlowScreenshots,
+  releaseScreenshotSweepLease,
+  tryAcquireScreenshotSweepLease
 } from "@/lib/ai-flows/screenshot-retention";
 
 const AT = new Date("2026-10-31T00:00:00.000Z");
@@ -349,7 +352,7 @@ describe("pruneAiFlowScreenshots", () => {
       maxBusinesses: 1
     });
     expect(byBusiness.capped).toBe(true);
-    expect(byBusiness.nextPrefix).toBe("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+    expect(byBusiness.nextPrefix).toBe("ffffffff-ffff-4fff-8fff-ffffffffffff");
     expect(cappedBusinesses.files.has("ffffffff-ffff-4fff-8fff-ffffffffffff/12121212-1212-4121-8121-121212121212/step-1.jpg")).toBe(true);
     const next = await pruneAiFlowScreenshots({
       at: AT,
@@ -388,25 +391,17 @@ describe("pruneAiFlowScreenshots", () => {
     });
     expect(byDelete.deleted).toBe(1);
     expect(byDelete.capped).toBe(true);
-    expect(byDelete.nextPrefix).toBe(A);
+    expect(byDelete.nextPrefix).toBe(`${A}/12121212-1212-4121-8121-121212121212`);
     expect(cappedDeletes.files.size).toBe(2);
-    const movedOn = await pruneAiFlowScreenshots({
+    const resumedRun = await pruneAiFlowScreenshots({
       at: AT,
       storage: cappedDeletes.storage,
       startAfter: byDelete.nextPrefix,
       maxDeletes: 10
     });
-    expect(movedOn.deleted).toBe(0);
-    expect(movedOn.capped).toBe(false);
-    expect(movedOn.nextPrefix).toBeNull();
-    expect(cappedDeletes.files.size).toBe(2);
-    const rest = await pruneAiFlowScreenshots({
-      at: AT,
-      storage: cappedDeletes.storage,
-      startAfter: null,
-      maxDeletes: 10
-    });
-    expect(rest.deleted).toBe(2);
+    expect(resumedRun.deleted).toBe(2);
+    expect(resumedRun.capped).toBe(false);
+    expect(resumedRun.nextPrefix).toBeNull();
     expect(cappedDeletes.files.size).toBe(0);
   });
 
@@ -444,7 +439,7 @@ describe("pruneAiFlowScreenshots", () => {
     expect(mid.capped).toBe(true);
     expect(mid.deleted).toBe(1);
     expect(moving.files.has("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/b1b1b1b1-b1b1-4b1b-8b1b-b1b1b1b1b1b1/step-1.jpg")).toBe(true);
-    expect(mid.nextPrefix).toBe(A);
+    expect(mid.nextPrefix).toBe(`${A}/b1b1b1b1-b1b1-4b1b-8b1b-b1b1b1b1b1b1`);
   });
 
   it("keeps going when one business fails to list or remove", async () => {
@@ -946,7 +941,7 @@ describe("pruneAiFlowScreenshots", () => {
     });
     expect(night1.deleted).toBe(0);
     expect(night1.capped).toBe(true);
-    expect(night1.nextPrefix).toBe(A);
+    expect(night1.nextPrefix).toBe(`${A}/${RUN_A}`);
     expect(bucket.files.has(oldLater)).toBe(true);
 
     const night2 = await pruneAiFlowScreenshots({
@@ -978,5 +973,167 @@ describe("pruneAiFlowScreenshots", () => {
     expect(result.deleted).toBe(1);
     expect(bucket.files.has(linked)).toBe(true);
     expect(bucket.files.has(free)).toBe(false);
+  });
+
+  it("stops when the storage list or remove call cap is hit", async () => {
+    const bucket = memoryBucket([
+      { path: `${A}/${RUN}/step-1.jpg`, updated_at: older },
+      { path: `${A}/${RUN}/step-2.jpg`, updated_at: older },
+      { path: `${F}/${RUN}/step-1.jpg`, updated_at: older }
+    ]);
+    const listed = await pruneAiFlowScreenshots({
+      at: AT,
+      storage: bucket.storage,
+      startAfter: null,
+      maxListCalls: 1
+    });
+    expect(listed.deleted).toBe(0);
+    expect(listed.capped).toBe(true);
+    expect(listed.nextPrefix).toBe(A);
+    expect(bucket.files.size).toBe(3);
+
+    const removed = await pruneAiFlowScreenshots({
+      at: AT,
+      storage: bucket.storage,
+      startAfter: null,
+      maxRemoveCalls: 1,
+      removeBatch: 1
+    });
+    expect(removed.deleted).toBe(1);
+    expect(removed.capped).toBe(true);
+    expect(removed.nextPrefix).toBe(`${A}/${RUN}`);
+    expect(bucket.files.size).toBe(2);
+  });
+
+  it("skips only the business whose box reference scan failed", async () => {
+    const kept = `${A}/${RUN}/step-1.jpg`;
+    const gone = `${F}/${RUN}/step-1.jpg`;
+    const bucket = memoryBucket([
+      { path: kept, updated_at: older },
+      { path: gone, updated_at: older }
+    ]);
+    const result = await pruneAiFlowScreenshots({
+      at: AT,
+      storage: bucket.storage,
+      startAfter: null,
+      excludeBusinessIds: new Set([A])
+    });
+    expect(result.deleted).toBe(1);
+    expect(result.errors).toEqual([
+      {
+        prefix: `aiflow-screenshots:${A}`,
+        message: "box email reference scan failed; prefix skipped tonight"
+      }
+    ]);
+    expect(bucket.files.has(kept)).toBe(true);
+    expect(bucket.files.has(gone)).toBe(false);
+    expect(bucket.listCalls.some((call) => call.prefix === A)).toBe(false);
+  });
+
+  it("resumes after a finished run and stops on a loose file when the list is cut", async () => {
+    const later = `${A}/${RUN_B}/step-1.jpg`;
+    const earlier = `${A}/${RUN_A}/step-1.jpg`;
+    const bucket = memoryBucket([
+      { path: earlier, updated_at: older },
+      { path: later, updated_at: older }
+    ]);
+    const resumed = await pruneAiFlowScreenshots({
+      at: AT,
+      storage: bucket.storage,
+      startAfter: `${A}/>${RUN_A}`
+    });
+    expect(resumed.deleted).toBe(1);
+    expect(bucket.files.has(earlier)).toBe(true);
+    expect(bucket.files.has(later)).toBe(false);
+
+    const blank = await pruneAiFlowScreenshots({
+      at: AT,
+      storage: memoryBucket([{ path: later, updated_at: older }]).storage,
+      startAfter: `${A}/>`
+    });
+    expect(blank.deleted).toBe(1);
+    const atRun = await pruneAiFlowScreenshots({
+      at: AT,
+      storage: bucket.storage,
+      startAfter: `${A}/${RUN_B}`
+    });
+    expect(atRun.deleted).toBe(0);
+    expect(bucket.files.has(earlier)).toBe(true);
+    const slashOnly = await pruneAiFlowScreenshots({
+      at: AT,
+      storage: memoryBucket([{ path: later, updated_at: older }]).storage,
+      startAfter: `${A}/`
+    });
+    expect(slashOnly.deleted).toBe(1);
+
+    let now = 0;
+    const loose = memoryBucket(
+      [
+        { path: `${A}/0-loose.jpg`, updated_at: older },
+        { path: `${A}/${RUN}/step-1.jpg`, updated_at: older }
+      ],
+      {
+        onList(prefix) {
+          if (prefix === A) now = 10_000;
+        }
+      }
+    );
+    const cut = await pruneAiFlowScreenshots({
+      at: AT,
+      storage: loose.storage,
+      startAfter: null,
+      budgetMs: 50,
+      clock: () => now,
+      listPage: 1
+    });
+    expect(cut.capped).toBe(true);
+    expect(cut.deleted).toBe(0);
+    expect(cut.nextPrefix).toBe(A);
+    expect(loose.files.size).toBe(2);
+  });
+
+  it("takes and releases the sweep lease, and reads the saved cursor", async () => {
+    const rpc = vi.fn(async (name: string, args: { p_holder: string; p_ttl_seconds?: number }) => {
+      if (name === "try_acquire_aiflow_screenshot_sweep_lease") {
+        expect(args.p_ttl_seconds).toBe(180);
+        return { data: args.p_holder === "holder", error: null };
+      }
+      return { error: null };
+    });
+    const db = { rpc };
+    expect(await tryAcquireScreenshotSweepLease("holder", db as never)).toBe(true);
+    expect(await tryAcquireScreenshotSweepLease("other", db as never)).toBe(false);
+    await releaseScreenshotSweepLease("holder", db as never);
+    expect(rpc).toHaveBeenCalledWith("release_aiflow_screenshot_sweep_lease", { p_holder: "holder" });
+
+    const broken = { rpc: vi.fn(async () => ({ data: null, error: { message: "no" } })) };
+    await expect(tryAcquireScreenshotSweepLease("holder", broken as never)).rejects.toThrow(
+      "screenshot sweep lease: no"
+    );
+    await expect(releaseScreenshotSweepLease("holder", broken as never)).rejects.toThrow(
+      "screenshot sweep lease release: no"
+    );
+
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
+    expect(await tryAcquireScreenshotSweepLease("holder")).toBe(true);
+    await releaseScreenshotSweepLease("holder");
+
+    const sweepDb = {
+      from: () => ({
+        select: () => ({
+          eq: () => ({
+            eq: () => ({
+              order: () => ({
+                limit: () => ({
+                  maybeSingle: async () => ({ data: null, error: null })
+                })
+              })
+            })
+          })
+        })
+      })
+    };
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(sweepDb as never);
+    expect(await loadScreenshotResumePrefix()).toBeNull();
   });
 });
