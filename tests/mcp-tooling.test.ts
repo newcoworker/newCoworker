@@ -11,7 +11,8 @@ import {
   errorResult,
   jsonResult,
   runMcpTool,
-  TOOL_BEHAVIOR
+  TOOL_BEHAVIOR,
+  withMcpImages
 } from "@/lib/mcp/tooling";
 import { logger } from "@/lib/logger";
 
@@ -56,6 +57,25 @@ describe("defineMcpTool / result helpers", () => {
       expect(result.structuredContent, JSON.stringify(value)).toBeUndefined();
       expect(result.content[0].text).toBe(JSON.stringify(value, null, 2));
     }
+  });
+
+  it("puts image bytes on an MCP image block and leaves them out of the JSON", () => {
+    const payload = withMcpImages({ ok: true }, [{ data: "QUJD", mimeType: "image/jpeg" }]);
+    const result = jsonResult(payload);
+    expect(result.content).toEqual([
+      { type: "text", text: JSON.stringify({ ok: true }, null, 2) },
+      { type: "image", data: "QUJD", mimeType: "image/jpeg" }
+    ]);
+    expect(result.content[0].text).not.toContain("QUJD");
+    expect(result.structuredContent).toEqual({ ok: true });
+    expect(Object.keys(payload)).toEqual(["ok"]);
+  });
+
+  it("adds no image block when the list is empty", () => {
+    const payload = withMcpImages({ ok: true }, []);
+    expect(jsonResult(payload).content).toEqual([
+      { type: "text", text: JSON.stringify({ ok: true }, null, 2) }
+    ]);
   });
 
   it("errorResult flags isError and never carries structured data", () => {
