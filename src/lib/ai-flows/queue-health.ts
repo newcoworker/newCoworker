@@ -6,17 +6,31 @@
  * earliest_claim_at (see ai_flow_run_claimable_at). Age is measured from
  * that instant, never from created_at. The sweep re-reads the flagged run
  * before it sends. The same business must be stuck on two sweeps before an
- * incident opens. After a clear, a new incident waits out a cooldown unless
- * the age has grown well past the age we last alerted on.
+ * incident opens. A pending log counts as the first look when it is newer
+ * than two sweep intervals, or when it names the same run.
  *
- * Alerts go through the existing system log (the admin System Errors card)
- * and the owner notification dispatcher. No new channel. One open incident
- * is one alert: a later sweep stays quiet until the condition clears, then
- * the cooldown applies.
+ * Expected page latency for a run that sits claimable is about 20 to 25
+ * minutes: 15 minutes past the claimable instant, then one more 5 minute
+ * sweep. If the threshold is crossed just after a sweep, the first look is
+ * almost 5 minutes later and the page lands near 25 minutes.
+ *
+ * After a clear, the same run is quiet for 60 minutes unless its age has
+ * grown 30 minutes past the age on that alert. A different run is not muted.
+ *
+ * A crash loop is separate. reclaim_stale_ai_flow_runs puts a dead lease
+ * back to queued and the stamp starts over, so the 15 minute age never
+ * arrives. Thrown errors already stop at MAX_ATTEMPTS. A worker death does
+ * not. queue_reclaims counts claimable returns from running, and the sweep
+ * pages once that count reaches QUEUE_RECLAIM_ALERT_AFTER.
+ *
+ * One sweep holds a two minute lease so an overlap cannot page twice.
+ * Alerts go through the existing system log and the owner notification
+ * dispatcher. One open incident is one alert.
  *
  * KYP Ads is email and dashboard only. SMS and WhatsApp do not reach that
  * owner.
  */
+import { randomUUID } from "node:crypto";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { recordSystemLog } from "@/lib/db/system-logs";
 import { dispatchUrgentNotification } from "@/lib/notifications/dispatch";
@@ -26,13 +40,17 @@ import { queueHealthEmail } from "@/lib/ai-flows/queue-health-copy";
 const QUEUE_STUCK_AFTER_MS = 15 * 60 * 1000;
 /** Observations of the same business required before an incident opens. */
 const QUEUE_STUCK_CONFIRMATIONS = 2;
-/** After a clear, suppress a new alert until this elapses. */
+/** After a clear, suppress a new alert for the same run until this elapses. */
 const QUEUE_STUCK_REALERT_COOLDOWN_MS = 60 * 60 * 1000;
 /**
- * Inside the cooldown, alert when the current age is at least this many
- * minutes past the age recorded on the last alert.
+ * Inside the cooldown, alert the same run when its age is at least this
+ * many minutes past the age recorded on the last alert for that run.
  */
 const QUEUE_STUCK_SIGNIFICANT_GROWTH_MINUTES = 30;
+/** A pending log older than two 5 minute sweeps is not confirmation 1, unless it names the same run. */
+const QUEUE_PENDING_MAX_AGE_MS = 10 * 60 * 1000;
+/** Claimable returns from running before a crash loop pages. The SQL predicate uses the same number. */
+const QUEUE_RECLAIM_ALERT_AFTER = 3;
 /** Window the calendar precheck warns are counted in. */
 const CALENDAR_PRECHECK_WINDOW_MS = 60 * 60 * 1000;
 /** Warn-level holds in that window before the business is flagged. */
@@ -61,7 +79,13 @@ type Db = {
   ) => PromiseLike<{ data?: unknown; error?: { message?: string } | null }>;
 };
 
-type StuckRow = { business_id?: string; run_id?: string; claim_at?: string };
+type StuckRow = {
+  business_id?: string;
+  run_id?: string;
+  claim_at?: string;
+  reason?: string;
+  reclaims?: number | string | null;
+};
 type BurstRow = { business_id?: string; failure_count?: number | string };
 type IncidentRow = {
   business_id?: string;
@@ -69,6 +93,9 @@ type IncidentRow = {
   event?: string;
   clear_at?: string | null;
   alert_minutes?: number | string | null;
+  event_at?: string | null;
+  run_id?: string | null;
+  alert_run_id?: string | null;
 };
 
 export type QueueHealthSummary = {
@@ -95,7 +122,12 @@ type QueueIncident = {
   phase: QueuePhase;
   clearAt: string | null;
   alertMinutes: number | null;
+  eventAt: string | null;
+  runId: string | null;
+  alertRunId: string | null;
 };
+
+type ConfirmedRun = { claimAt: string; reason: "age" | "reclaims"; reclaims: number | null };
 
 function rowsOf<T>(data: unknown): T[] {
   if (Array.isArray(data)) return data as T[];
@@ -144,7 +176,10 @@ function queueIncidents(rows: IncidentRow[]): Map<string, QueueIncident> {
     out.set(row.business_id, {
       phase,
       clearAt: typeof row.clear_at === "string" && row.clear_at ? row.clear_at : null,
-      alertMinutes: finiteNumber(row.alert_minutes)
+      alertMinutes: finiteNumber(row.alert_minutes),
+      eventAt: typeof row.event_at === "string" && row.event_at ? row.event_at : null,
+      runId: typeof row.run_id === "string" && row.run_id ? row.run_id : null,
+      alertRunId: typeof row.alert_run_id === "string" && row.alert_run_id ? row.alert_run_id : null
     });
   }
   return out;
@@ -160,14 +195,20 @@ function emailOnly(businessId: string): boolean {
   return businessId === KYP_ADS_BUSINESS_ID;
 }
 
-/** True when a confirming observation is inside the post-clear cooldown and the age has not grown enough to page anyway. */
+/**
+ * True when this is the same run we last alerted, the clear is inside the
+ * cooldown, and that run's age has not grown enough to page again. A
+ * different run is not muted by the previous alert.
+ */
 function cooldownBlocks(
   nowMs: number,
   clearAt: string | null,
   previousMinutes: number | null,
-  currentMinutes: number
+  currentMinutes: number,
+  alertRunId: string | null,
+  currentRunId: string
 ): boolean {
-  if (!clearAt) return false;
+  if (!clearAt || !alertRunId || alertRunId !== currentRunId) return false;
   const clearMs = Date.parse(clearAt);
   if (!Number.isFinite(clearMs)) return false;
   if (nowMs - clearMs >= QUEUE_STUCK_REALERT_COOLDOWN_MS) return false;
@@ -175,13 +216,40 @@ function cooldownBlocks(
   return currentMinutes < previousMinutes + QUEUE_STUCK_SIGNIFICANT_GROWTH_MINUTES;
 }
 
-function stillByRun(rows: StuckRow[]): Map<string, string> {
-  const out = new Map<string, string>();
+/** A pending log is confirmation 1 when it names this run, or when it is newer than two sweeps. */
+function pendingConfirms(incident: QueueIncident, runId: string, nowMs: number): boolean {
+  if (incident.runId === runId) return true;
+  if (!incident.eventAt) return false;
+  const at = Date.parse(incident.eventAt);
+  if (!Number.isFinite(at)) return false;
+  return nowMs - at <= QUEUE_PENDING_MAX_AGE_MS;
+}
+
+function stillByRun(rows: StuckRow[]): Map<string, ConfirmedRun> {
+  const out = new Map<string, ConfirmedRun>();
   for (const row of rows) {
     if (typeof row.run_id !== "string" || typeof row.claim_at !== "string") continue;
-    out.set(row.run_id, row.claim_at);
+    out.set(row.run_id, {
+      claimAt: row.claim_at,
+      reason: row.reason === "reclaims" ? "reclaims" : "age",
+      reclaims: finiteNumber(row.reclaims)
+    });
   }
   return out;
+}
+
+async function readFlag(
+  db: Db,
+  fn: string,
+  args: Record<string, unknown>
+): Promise<{ ok: true; value: boolean } | { ok: false; error: string }> {
+  try {
+    const { data, error } = await db.rpc(fn, args);
+    if (error) return { ok: false, error: error.message ?? fn };
+    return { ok: true, value: data === true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
 }
 
 export async function sweepQueueHealth(opts?: {
@@ -205,12 +273,39 @@ export async function sweepQueueHealth(opts?: {
     errors
   };
 
+  const holder = `queue-health-${randomUUID()}`;
+  const locked = await readFlag(db, "ai_flow_queue_health_try_lock", { p_holder: holder });
+  if (!locked.ok) {
+    errors.push(`sweep lock: ${locked.error}`);
+    return summary;
+  }
+  if (!locked.value) {
+    errors.push("sweep already running");
+    return summary;
+  }
+
+  try {
+    return await runQueueHealthSweep(db, now, nowMs, summary);
+  } finally {
+    const released = await readFlag(db, "ai_flow_queue_health_unlock", { p_holder: holder });
+    if (!released.ok) errors.push(`sweep unlock: ${released.error}`);
+  }
+}
+
+async function runQueueHealthSweep(
+  db: Db,
+  now: Date,
+  nowMs: number,
+  summary: QueueHealthSummary
+): Promise<QueueHealthSummary> {
+  const errors = summary.errors;
   const since = new Date(nowMs - CALENDAR_PRECHECK_WINDOW_MS).toISOString();
   const incidentSince = new Date(nowMs - INCIDENT_LOOKBACK_MS).toISOString();
   const [stuckRead, burstRead, incidentRead] = await Promise.all([
     readRpc<StuckRow>(db, "ai_flow_stuck_queues", {
       p_now: now.toISOString(),
-      p_older_than: STUCK_OLDER_THAN
+      p_older_than: STUCK_OLDER_THAN,
+      p_reclaim_after: QUEUE_RECLAIM_ALERT_AFTER
     }),
     readRpc<BurstRow>(db, "ai_flow_calendar_precheck_bursts", {
       p_since: since,
@@ -242,31 +337,34 @@ export async function sweepQueueHealth(opts?: {
       candidates.push({ businessId: row.business_id, runId: row.run_id });
     }
 
-    const confirmed = new Map<string, string>();
+    const confirmed = new Map<string, ConfirmedRun>();
     const unverified = new Set<string>();
     if (candidates.length > 0) {
       const stillRead = await readRpc<StuckRow>(db, "ai_flow_runs_still_stuck", {
         p_run_ids: candidates.map((row) => row.runId),
         p_now: now.toISOString(),
-        p_older_than: STUCK_OLDER_THAN
+        p_older_than: STUCK_OLDER_THAN,
+        p_reclaim_after: QUEUE_RECLAIM_ALERT_AFTER
       });
       if (!stillRead.ok) {
         errors.push(`stuck recheck: ${stillRead.error}`);
         for (const row of candidates) unverified.add(row.businessId);
       } else {
-        for (const [runId, claimAt] of stillByRun(stillRead.rows)) confirmed.set(runId, claimAt);
+        for (const [runId, confirmedRun] of stillByRun(stillRead.rows)) {
+          confirmed.set(runId, confirmedRun);
+        }
       }
     }
 
     const stuckIds = new Set<string>();
     for (const row of candidates) {
       if (unverified.has(row.businessId)) continue;
-      const claimAt = confirmed.get(row.runId);
-      if (!claimAt) {
+      const found = confirmed.get(row.runId);
+      if (!found) {
         summary.queueRecheckSkipped += 1;
         continue;
       }
-      const minutes = ageMinutes(claimAt, nowMs);
+      const minutes = ageMinutes(found.claimAt, nowMs);
       if (minutes === null) {
         errors.push(`stuck queue ${row.businessId}: claim time is not a timestamp`);
         unverified.add(row.businessId);
@@ -275,25 +373,46 @@ export async function sweepQueueHealth(opts?: {
       stuckIds.add(row.businessId);
       summary.stuck += 1;
       const incident = queueState.get(row.businessId);
-      const summaryText = `The oldest queued automation has been ready for ${minutes} minutes.`;
-      const payload = { run_id: row.runId, claim_at: claimAt, minutes };
-      // A pending log is confirmation 1. This sweep is confirmation 2 when
-      // that log is still the latest event. A cleared incident starts over.
-      // QUEUE_STUCK_CONFIRMATIONS is 2; a richer counter is required to raise it.
+      const reclaiming = found.reason === "reclaims";
+      const reclaimCount = found.reclaims ?? QUEUE_RECLAIM_ALERT_AFTER;
+      const summaryText = reclaiming
+        ? `An automation has been restarted ${reclaimCount} times and still has not finished.`
+        : `The oldest queued automation has been ready for ${minutes} minutes.`;
+      const payload = {
+        run_id: row.runId,
+        claim_at: found.claimAt,
+        minutes,
+        reason: found.reason,
+        reclaims: reclaimCount
+      };
+      // A pending log is confirmation 1 of QUEUE_STUCK_CONFIRMATIONS (2)
+      // when it names this run or is newer than two sweeps. A cleared
+      // incident starts over. Raising the constant past 2 needs a richer counter.
       if (incident?.phase === "open") continue;
-      if (!incident || incident.phase !== "pending") {
+      if (!incident || incident.phase !== "pending" || !pendingConfirms(incident, row.runId, nowMs)) {
         await recordSystemLog({
           businessId: row.businessId,
           source: "aiflow",
           level: "info",
           event: QUEUE_PENDING_EVENT,
-          message: `Queued automation has been ready for ${minutes} minutes. Waiting for one more check before alerting.`,
+          message: reclaiming
+            ? `An automation has been restarted ${reclaimCount} times. Waiting for one more check before alerting.`
+            : `Queued automation has been ready for ${minutes} minutes. Waiting for one more check before alerting.`,
           payload: { ...payload, confirmation: 1, confirmations_required: QUEUE_STUCK_CONFIRMATIONS }
         });
         summary.queuePending += 1;
         continue;
       }
-      if (cooldownBlocks(nowMs, incident.clearAt, incident.alertMinutes, minutes)) {
+      if (
+        cooldownBlocks(
+          nowMs,
+          incident.clearAt,
+          incident.alertMinutes,
+          minutes,
+          incident.alertRunId,
+          row.runId
+        )
+      ) {
         summary.queueSuppressed += 1;
         continue;
       }
@@ -304,7 +423,8 @@ export async function sweepQueueHealth(opts?: {
           kind: "aiflow_queue_stuck",
           ctaPath: "/dashboard/aiflows",
           emailAndDashboardOnly: emailOnly(row.businessId),
-          emailTemplate: (locale) => queueHealthEmail("queue", locale, minutes)
+          emailTemplate: (locale) =>
+            queueHealthEmail(reclaiming ? "reclaim" : "queue", locale, reclaiming ? reclaimCount : minutes)
         });
       } catch (err) {
         errors.push(

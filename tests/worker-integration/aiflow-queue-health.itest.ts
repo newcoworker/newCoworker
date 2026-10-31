@@ -3,6 +3,7 @@
  * builder cannot prove them. This seeds the rows the sweep must see and the
  * ones it must ignore, then calls the same RPCs the sweep calls.
  */
+import { Client } from "pg";
 import { beforeAll, describe, expect, it } from "vitest";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { createFlow, seedBusiness, serviceDb } from "./harness";
@@ -446,7 +447,7 @@ describe("ai flow queue health predicates", () => {
         level: "error",
         event: "aiflow_queue_stuck",
         message: "stuck",
-        payload: { minutes: 20 },
+        payload: { minutes: 20, run_id: "run-alert" },
         created_at: "2026-10-30T12:00:00.000Z"
       },
       {
@@ -472,6 +473,7 @@ describe("ai flow queue health predicates", () => {
         level: "info",
         event: "aiflow_queue_stuck_pending",
         message: "pending",
+        payload: { run_id: "run-pending" },
         created_at: "2026-10-30T12:40:00.000Z"
       }
     ]);
@@ -490,5 +492,211 @@ describe("ai flow queue health predicates", () => {
     expect(row?.event).toBe("aiflow_queue_stuck_pending");
     expect(Date.parse(row?.clear_at ?? "")).toBe(Date.parse("2026-10-30T12:30:00.000Z"));
     expect(row?.alert_minutes).toBe(20);
+    expect(Date.parse((row as { event_at?: string } | undefined)?.event_at ?? "")).toBe(
+      Date.parse("2026-10-30T12:40:00.000Z")
+    );
+    expect((row as { run_id?: string } | undefined)?.run_id).toBe("run-pending");
+    expect((row as { alert_run_id?: string } | undefined)?.alert_run_id).toBe("run-alert");
+  });
+
+  it("keeps an explicit null stamp from violating the queued check", async () => {
+    const biz = await seedBusiness(db, "Queue health null stamp");
+    const flowId = await createFlow(db, biz, DEF);
+    const { data: inserted, error: insErr } = await db
+      .from("ai_flow_runs")
+      .insert({
+        flow_id: flowId,
+        business_id: biz,
+        status: "queued",
+        current_step: 0,
+        context: {},
+        queued_since: "2026-10-28T16:40:00.000Z"
+      })
+      .select("id")
+      .single();
+    if (insErr) throw new Error(insErr.message);
+    const runId = (inserted as { id: string }).id;
+    const { error: updErr } = await db.from("ai_flow_runs").update({ queued_since: null }).eq("id", runId);
+    if (updErr) throw new Error(updErr.message);
+    const { data: row, error: readErr } = await db
+      .from("ai_flow_runs")
+      .select("queued_since, status")
+      .eq("id", runId)
+      .single();
+    if (readErr) throw new Error(readErr.message);
+    const stamp = Date.parse((row as { queued_since: string }).queued_since);
+    expect(Number.isFinite(stamp)).toBe(true);
+    expect(Math.abs(stamp - Date.now())).toBeLessThan(120_000);
+    expect((row as { status: string }).status).toBe("queued");
+  });
+
+  it("does not reset the clock when a past due time moves earlier", async () => {
+    const biz = await seedBusiness(db, "Queue health earlier past");
+    const flowId = await createFlow(db, biz, DEF);
+    const nowMs = Date.now();
+    const queuedSince = new Date(nowMs - 6 * 60 * 60_000).toISOString();
+    const due = new Date(nowMs - 2 * 60 * 60_000).toISOString();
+    const earlier = new Date(nowMs - 4 * 60 * 60_000).toISOString();
+    const { data: inserted, error: insErr } = await db
+      .from("ai_flow_runs")
+      .insert({
+        flow_id: flowId,
+        business_id: biz,
+        status: "queued",
+        current_step: 0,
+        context: {},
+        earliest_claim_at: due,
+        queued_since: queuedSince,
+        created_at: "2026-10-28T16:40:00.000Z"
+      })
+      .select("id")
+      .single();
+    if (insErr) throw new Error(insErr.message);
+    const runId = (inserted as { id: string }).id;
+    const { error: updErr } = await db
+      .from("ai_flow_runs")
+      .update({ earliest_claim_at: earlier })
+      .eq("id", runId);
+    if (updErr) throw new Error(updErr.message);
+    const { data: row, error: readErr } = await db
+      .from("ai_flow_runs")
+      .select("queued_since")
+      .eq("id", runId)
+      .single();
+    if (readErr) throw new Error(readErr.message);
+    expect(Date.parse((row as { queued_since: string }).queued_since)).toBe(Date.parse(queuedSince));
+  });
+
+  it("counts claimable returns from running and ignores a future hold", async () => {
+    const biz = await seedBusiness(db, "Queue health reclaims");
+    const flowId = await createFlow(db, biz, DEF);
+    const { data: inserted, error: insErr } = await db
+      .from("ai_flow_runs")
+      .insert({
+        flow_id: flowId,
+        business_id: biz,
+        status: "running",
+        current_step: 1,
+        context: {},
+        claimed_at: new Date().toISOString()
+      })
+      .select("id")
+      .single();
+    if (insErr) throw new Error(insErr.message);
+    const runId = (inserted as { id: string }).id;
+    for (let i = 0; i < 3; i += 1) {
+      const { error: queueErr } = await db
+        .from("ai_flow_runs")
+        .update({ status: "queued", claimed_at: null, earliest_claim_at: null })
+        .eq("id", runId);
+      if (queueErr) throw new Error(queueErr.message);
+      if (i < 2) {
+        const { error: runErr } = await db
+          .from("ai_flow_runs")
+          .update({ status: "running", claimed_at: new Date().toISOString() })
+          .eq("id", runId);
+        if (runErr) throw new Error(runErr.message);
+      }
+    }
+    const { data: counted, error: countErr } = await db
+      .from("ai_flow_runs")
+      .select("queue_reclaims, queued_since, status")
+      .eq("id", runId)
+      .single();
+    if (countErr) throw new Error(countErr.message);
+    expect((counted as { queue_reclaims: number }).queue_reclaims).toBe(3);
+    expect(Math.abs(Date.parse((counted as { queued_since: string }).queued_since) - Date.now())).toBeLessThan(
+      120_000
+    );
+    const { data, error } = await db.rpc("ai_flow_stuck_queues", {
+      p_now: new Date().toISOString(),
+      p_older_than: "15 minutes",
+      p_reclaim_after: 3
+    });
+    if (error) throw new Error(error.message);
+    const hit = (data as Array<{ business_id: string; run_id: string; reason: string }>).find(
+      (row) => row.business_id === biz
+    );
+    expect(hit?.run_id).toBe(runId);
+    expect(hit?.reason).toBe("reclaims");
+
+    const future = new Date(Date.now() + 60 * 60_000).toISOString();
+    const { error: holdErr } = await db
+      .from("ai_flow_runs")
+      .update({ status: "running", claimed_at: new Date().toISOString() })
+      .eq("id", runId);
+    if (holdErr) throw new Error(holdErr.message);
+    const { error: deferErr } = await db
+      .from("ai_flow_runs")
+      .update({ status: "queued", claimed_at: null, earliest_claim_at: future })
+      .eq("id", runId);
+    if (deferErr) throw new Error(deferErr.message);
+    const { data: held, error: heldErr } = await db
+      .from("ai_flow_runs")
+      .select("queue_reclaims")
+      .eq("id", runId)
+      .single();
+    if (heldErr) throw new Error(heldErr.message);
+    expect((held as { queue_reclaims: number }).queue_reclaims).toBe(3);
+  });
+
+  it("refuses anon and authenticated execute on the queue health functions", async () => {
+    const url = process.env.ITEST_DB_URL;
+    if (!url) throw new Error("ITEST_DB_URL is not set");
+    const fns = [
+      "public.ai_flow_run_claimable_at(timestamptz, timestamptz)",
+      "public.ai_flow_stuck_queues(timestamptz, interval, integer)",
+      "public.ai_flow_runs_still_stuck(uuid[], timestamptz, interval, integer)",
+      "public.ai_flow_health_incident_state(timestamptz)",
+      "public.ai_flow_calendar_precheck_bursts(timestamptz, timestamptz, integer)",
+      "public.stamp_ai_flow_run_queued_since()",
+      "public.ai_flow_queue_health_try_lock(text)",
+      "public.ai_flow_queue_health_unlock(text)"
+    ];
+    const client = new Client({ connectionString: url });
+    await client.connect();
+    try {
+      for (const role of ["anon", "authenticated"]) {
+        for (const fn of fns) {
+          const { rows } = await client.query<{ ok: boolean }>(
+            "select has_function_privilege($1, $2, 'execute') as ok",
+            [role, fn]
+          );
+          expect(rows[0]?.ok, `${role} ${fn}`).toBe(false);
+        }
+      }
+      for (const fn of fns.filter((name) => !name.includes("stamp_ai_flow_run_queued_since"))) {
+        const { rows } = await client.query<{ ok: boolean }>(
+          "select has_function_privilege('service_role', $1, 'execute') as ok",
+          [fn]
+        );
+        expect(rows[0]?.ok, fn).toBe(true);
+      }
+      const indexes = await client.query<{ indexname: string }>(
+        "select indexname from pg_indexes where schemaname = 'public' and indexname = any($1)",
+        [
+          [
+            "ai_flow_runs_queued_claimable_idx",
+            "system_logs_queue_health_event_idx",
+            "idx_system_logs_created",
+            "idx_system_logs_business_created"
+          ]
+        ]
+      );
+      expect(indexes.rows.map((row) => row.indexname).sort()).toEqual(
+        [
+          "ai_flow_runs_queued_claimable_idx",
+          "idx_system_logs_business_created",
+          "idx_system_logs_created",
+          "system_logs_queue_health_event_idx"
+        ].sort()
+      );
+      const validated = await client.query<{ convalidated: boolean }>(
+        "select convalidated from pg_constraint where conname = 'ai_flow_runs_queued_since_when_queued'"
+      );
+      expect(validated.rows[0]?.convalidated).toBe(true);
+    } finally {
+      await client.end();
+    }
   });
 });
