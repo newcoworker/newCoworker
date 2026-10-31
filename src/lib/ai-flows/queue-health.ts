@@ -15,14 +15,18 @@
  * sweep. If the threshold is crossed just after a sweep, the first look is
  * almost 5 minutes later and the page lands near 25 minutes.
  *
- * After a clear, the same run is quiet for 60 minutes unless its age has
- * grown 30 minutes past the age on that alert. A different run is not muted.
+ * After a clear, the same age-stuck run is quiet for 60 minutes unless its
+ * age has grown 30 minutes past the age on that alert. A different run is
+ * not muted.
  *
  * A crash loop is separate. reclaim_stale_ai_flow_runs puts a dead lease
  * back to queued and the stamp starts over, so the 15 minute age never
  * arrives. Thrown errors already stop at MAX_ATTEMPTS. A worker death does
  * not. queue_reclaims counts claimable returns from running, and the sweep
- * pages once that count reaches QUEUE_RECLAIM_ALERT_AFTER.
+ * pages once that count reaches QUEUE_RECLAIM_ALERT_AFTER. Reclaim rows age
+ * from last_reclaim_at, which resets on every restart, so that 30 minute
+ * growth never happens. The age cooldown does not apply to them. An open
+ * incident still suppresses a repeat page while the loop continues.
  *
  * One sweep holds a three minute lease, longer than the route's 60 second
  * limit, and renews it before sending. An overlap is a skip, not an error.
@@ -42,7 +46,7 @@ import { queueHealthEmail } from "@/lib/ai-flows/queue-health-copy";
 const QUEUE_STUCK_AFTER_MS = 15 * 60 * 1000;
 /** Observations of the same business required before an incident opens. */
 const QUEUE_STUCK_CONFIRMATIONS = 2;
-/** After a clear, suppress a new alert for the same run until this elapses. */
+/** After a clear, suppress a new age alert for the same run until this elapses. Reclaim rows skip it. */
 const QUEUE_STUCK_REALERT_COOLDOWN_MS = 60 * 60 * 1000;
 /**
  * Inside the cooldown, alert the same run when its age is at least this
@@ -207,6 +211,12 @@ function emailOnly(businessId: string): boolean {
  * True when this is the same run we last alerted, the clear is inside the
  * cooldown, and that run's age has not grown enough to page again. A
  * different run is not muted by the previous alert.
+ *
+ * Reclaim rows are not muted. Their minutes are the age of last_reclaim_at,
+ * and that stamp is set to now on every claimable return from running, so
+ * the age does not grow by QUEUE_STUCK_SIGNIFICANT_GROWTH_MINUTES while the
+ * crash loop continues. Applying this cooldown would hide the page the
+ * reclaim path exists to send.
  */
 function cooldownBlocks(
   nowMs: number,
@@ -214,8 +224,10 @@ function cooldownBlocks(
   previousMinutes: number | null,
   currentMinutes: number,
   alertRunId: string | null,
-  currentRunId: string
+  currentRunId: string,
+  reason: "age" | "reclaims"
 ): boolean {
+  if (reason === "reclaims") return false;
   if (!clearAt || !alertRunId || alertRunId !== currentRunId) return false;
   const clearMs = Date.parse(clearAt);
   if (!Number.isFinite(clearMs)) return false;
@@ -436,7 +448,8 @@ async function runQueueHealthSweep(
           incident.alertMinutes,
           minutes,
           incident.alertRunId,
-          row.runId
+          row.runId,
+          found.reason
         )
       ) {
         summary.queueSuppressed += 1;

@@ -530,6 +530,65 @@ describe("sweepQueueHealth", () => {
     expect(notMuted.queueSuppressed).toBe(0);
   });
 
+  it("pages a reclaim crash loop inside the cooldown, because last_reclaim_at does not grow", async () => {
+    // last_reclaim_at is a few minutes old. The previous alert recorded a
+    // similar age. 3 is not 30 past 4, so the age escape stays closed, and
+    // the 60 minute cooldown would mute the crash loop reclaim paging exists
+    // to catch. An age row with the same clock stays quiet.
+    const recentReclaim = "2026-10-31T15:57:00.000Z";
+    const crashLoop = db({
+      ai_flow_stuck_queues: () => ({
+        data: [
+          {
+            business_id: BIZ,
+            run_id: "run-1",
+            claim_at: recentReclaim,
+            reason: "reclaims",
+            reclaims: 5
+          }
+        ]
+      }),
+      ai_flow_runs_still_stuck: () => ({
+        data: [
+          {
+            run_id: "run-1",
+            claim_at: recentReclaim,
+            reason: "reclaims",
+            reclaims: 5
+          }
+        ]
+      }),
+      ai_flow_health_incident_state: () => ({
+        data: [sameRunPending(BIZ, "run-1", { clear_at: CLEARED_RECENTLY, alert_minutes: 4 })]
+      })
+    });
+    const resumed = await sweepQueueHealth({ now: NOW, client: crashLoop });
+    expect(resumed.queueSuppressed).toBe(0);
+    expect(resumed.queueAlerted).toBe(1);
+    expect(resumed.stuck).toBe(1);
+    const call = vi.mocked(dispatchUrgentNotification).mock.calls.find(
+      (entry) => entry[0].kind === "aiflow_queue_stuck"
+    );
+    expect(call?.[0].summary).toContain("restarted 5 times");
+
+    vi.mocked(dispatchUrgentNotification).mockClear();
+    const stillAging = db({
+      ai_flow_stuck_queues: () => ({
+        data: [{ business_id: BIZ, run_id: "run-1", claim_at: recentReclaim }]
+      }),
+      ai_flow_runs_still_stuck: () => ({
+        data: [{ run_id: "run-1", claim_at: recentReclaim }]
+      }),
+      ai_flow_health_incident_state: () => ({
+        data: [sameRunPending(BIZ, "run-1", { clear_at: CLEARED_RECENTLY, alert_minutes: 4 })]
+      })
+    });
+    const muted = await sweepQueueHealth({ now: NOW, client: stillAging });
+    expect(muted.queueSuppressed).toBe(1);
+    expect(muted.queueAlerted).toBe(0);
+    expect(dispatchUrgentNotification).not.toHaveBeenCalled();
+  });
+
   it("treats an old pending log as confirmation only when it names the same run", async () => {
     const noStamp = db({
       ai_flow_stuck_queues: () => ({
