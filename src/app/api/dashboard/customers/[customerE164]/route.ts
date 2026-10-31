@@ -36,7 +36,8 @@ import {
   CONTACT_TYPES,
   MAX_CONTACT_TAGS,
   MAX_CONTACT_TAG_LENGTH,
-  SMS_REPLY_MODES
+  SMS_REPLY_MODES,
+  normalizeContactTags
 } from "@/lib/customer-memory/types";
 import { resolveImplicitContactOwner } from "@/lib/db/implicit-contact-owner";
 import { getTeamMember } from "@/lib/db/employees";
@@ -48,6 +49,7 @@ import { deleteContactLinkedDocuments } from "@/lib/documents/cleanup";
 import { deleteNotesForContact } from "@/lib/notes/db";
 import { deleteCustomTableRowsForContact } from "@/lib/custom-tables/db";
 import { classifyContactKey } from "../../../../../../supabase/functions/_shared/contact_key";
+import { dripQueuesForAddedTags } from "@/lib/ai-flows/drip-estimate";
 
 export const dynamic = "force-dynamic";
 
@@ -296,7 +298,16 @@ export async function PATCH(
       });
     }
 
-    return successResponse({ ok: true });
+    const beforeTags = new Set(
+      normalizeContactTags(existing.tags ?? []).map((tag) => tag.toLowerCase())
+    );
+    const addedTags =
+      body.tags === undefined
+        ? []
+        : normalizeContactTags(body.tags).filter((tag) => !beforeTags.has(tag.toLowerCase()));
+    const dripQueues =
+      addedTags.length > 0 ? await dripQueuesForAddedTags(businessId, addedTags) : [];
+    return successResponse(dripQueues.length > 0 ? { ok: true, dripQueues } : { ok: true });
   } catch (err) {
     // Editing away the address an email-keyed contact IS: a refusal the owner
     // can act on, not a 500 from the underlying constraint.

@@ -25,6 +25,7 @@ import {
 } from "@/lib/contacts/bulk";
 import { MAX_CONTACT_TAG_LENGTH } from "@/lib/customer-memory/types";
 import { classifyContactKey } from "../../../../../../supabase/functions/_shared/contact_key";
+import { dripQueuesForAddedTags } from "@/lib/ai-flows/drip-estimate";
 
 export const dynamic = "force-dynamic";
 
@@ -91,7 +92,11 @@ export async function POST(request: Request) {
         ? { action: "assign_owner", employeeId: body.employeeId }
         : { action: body.action, tag: body.tag }
     );
-    return successResponse(summary);
+    const dripQueues =
+      body.action === "add_tag" && summary.updated > 0
+        ? await dripQueuesForAddedTags(businessId, [body.tag])
+        : [];
+    return successResponse(dripQueues.length > 0 ? { ...summary, dripQueues } : summary);
   } catch (err) {
     if (err instanceof BulkContactError) {
       return errorResponse("VALIDATION_ERROR", err.message);

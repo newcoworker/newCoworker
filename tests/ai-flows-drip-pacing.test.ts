@@ -7,6 +7,7 @@ import {
   dripContextFields,
   dripFloorMs,
   dripIntervalMs,
+  estimateDripQueue,
   isDripRepaceEligible,
   nextDripSlotMs,
   planDripEnrollment,
@@ -391,7 +392,12 @@ describe("summarizeDripAnchor", () => {
     ]);
     expect(anchor.queuedCount).toBe(4);
     expect(anchor.anchorMs).toBe(Date.parse(later));
-    expect(summarizeDripAnchor([])).toEqual({ anchorMs: null, queuedCount: 0 });
+    expect(anchor.firstSlotMs).toBe(Date.parse(soon));
+    expect(summarizeDripAnchor([])).toEqual({
+      anchorMs: null,
+      firstSlotMs: null,
+      queuedCount: 0
+    });
   });
 });
 
@@ -411,12 +417,14 @@ describe("readDripAnchor", () => {
 
   it("reads the aggregate, not a page of runs", async () => {
     const at = new Date(NOON + INTERVAL).toISOString();
+    const first = new Date(NOON).toISOString();
     const { db, calls } = rpcDb({
-      data: [{ anchor: at, queued_count: 4 }],
+      data: [{ anchor: at, first_slot: first, queued_count: 4 }],
       error: null
     });
     expect(await readDripAnchor(db, "flow-1", "biz-1")).toEqual({
       anchorMs: Date.parse(at),
+      firstSlotMs: Date.parse(first),
       queuedCount: 4
     });
     expect(calls).toEqual([
@@ -429,21 +437,25 @@ describe("readDripAnchor", () => {
     const single = rpcDb({ data: { anchor: at, queued_count: "2" }, error: null });
     expect(await readDripAnchor(single.db, "flow-1", "biz-1")).toEqual({
       anchorMs: Date.parse(at),
+      firstSlotMs: null,
       queuedCount: 2
     });
     const empty = rpcDb({ data: [], error: null });
     expect(await readDripAnchor(empty.db, "flow-1", "biz-1")).toEqual({
       anchorMs: null,
+      firstSlotMs: null,
       queuedCount: 0
     });
     const none = rpcDb({ data: null, error: null });
     expect(await readDripAnchor(none.db, "flow-1", "biz-1")).toEqual({
       anchorMs: null,
+      firstSlotMs: null,
       queuedCount: 0
     });
-    const bad = rpcDb({ data: [{ anchor: "nope", queued_count: "nope" }], error: null });
+    const bad = rpcDb({ data: [{ anchor: "nope", first_slot: "nope", queued_count: "nope" }], error: null });
     expect(await readDripAnchor(bad.db, "flow-1", "biz-1")).toEqual({
       anchorMs: null,
+      firstSlotMs: null,
       queuedCount: 0
     });
   });
@@ -451,5 +463,173 @@ describe("readDripAnchor", () => {
   it("throws on a read error so the caller can enqueue immediately", async () => {
     const broken = rpcDb({ data: null, error: { message: "drip read down" } });
     await expect(readDripAnchor(broken.db, "flow-1", "biz-1")).rejects.toThrow("drip read down");
+  });
+});
+
+/** America/Toronto is EDT (UTC-4) on these October and November 2026 dates. */
+const TORONTO = "America/Toronto";
+const WEEKDAY_WINDOW = {
+  timezone: TORONTO,
+  start: "11:00",
+  end: "19:00",
+  daysOfWeek: [1, 2, 3, 4, 5, 6]
+};
+/** Saturday 2026-10-31 11:00 ET. */
+const SAT_11 = Date.parse("2026-10-31T15:00:00.000Z");
+/** Saturday 2026-10-31 10:00 ET, before the window opens. */
+const SAT_10 = Date.parse("2026-10-31T14:00:00.000Z");
+/** Saturday 2026-10-31 18:30 ET. */
+const SAT_1830 = Date.parse("2026-10-31T22:30:00.000Z");
+
+describe("estimateDripQueue", () => {
+  it("returns null when drip is off or the queue is empty", () => {
+    expect(
+      estimateDripQueue({
+        nowMs: SAT_11,
+        intervalMs: 0,
+        queuedCount: 100,
+        earliestSlotMs: SAT_11,
+        window: WEEKDAY_WINDOW
+      })
+    ).toBeNull();
+    expect(
+      estimateDripQueue({
+        nowMs: SAT_11,
+        intervalMs: Number.NaN,
+        queuedCount: 100,
+        earliestSlotMs: SAT_11
+      })
+    ).toBeNull();
+    expect(
+      estimateDripQueue({
+        nowMs: SAT_11,
+        intervalMs: INTERVAL,
+        queuedCount: 0,
+        earliestSlotMs: null
+      })
+    ).toBeNull();
+    expect(
+      estimateDripQueue({
+        nowMs: SAT_11,
+        intervalMs: INTERVAL,
+        queuedCount: Number.NaN,
+        earliestSlotMs: SAT_11
+      })
+    ).toBeNull();
+    expect(
+      estimateDripQueue({
+        nowMs: SAT_11,
+        intervalMs: INTERVAL,
+        queuedCount: -3,
+        earliestSlotMs: SAT_11
+      })
+    ).toBeNull();
+    expect(
+      estimateDripQueue({
+        nowMs: SAT_11,
+        intervalMs: INTERVAL,
+        queuedCount: Number.POSITIVE_INFINITY,
+        earliestSlotMs: SAT_11
+      })
+    ).toBeNull();
+  });
+
+  it("projects 100 one-minute sends from 11:00 to 12:39 inside one window", () => {
+    const estimate = estimateDripQueue({
+      nowMs: SAT_10,
+      intervalMs: INTERVAL,
+      queuedCount: 100,
+      earliestSlotMs: SAT_11,
+      window: WEEKDAY_WINDOW
+    });
+    expect(estimate).toEqual({
+      queuedCount: 100,
+      firstSendMs: SAT_11,
+      lastSendMs: Date.parse("2026-10-31T16:39:00.000Z")
+    });
+  });
+
+  it("starts at now when the earliest slot is already claimable and there is no window", () => {
+    const estimate = estimateDripQueue({
+      nowMs: SAT_11,
+      intervalMs: INTERVAL,
+      queuedCount: 3,
+      earliestSlotMs: SAT_10,
+      window: null
+    });
+    expect(estimate).toEqual({
+      queuedCount: 3,
+      firstSendMs: SAT_11,
+      lastSendMs: SAT_11 + 2 * INTERVAL
+    });
+    expect(
+      estimateDripQueue({
+        nowMs: SAT_11,
+        intervalMs: INTERVAL,
+        queuedCount: 2,
+        earliestSlotMs: null
+      })?.lastSendMs
+    ).toBe(SAT_11 + INTERVAL);
+    expect(
+      estimateDripQueue({
+        nowMs: SAT_11,
+        intervalMs: INTERVAL,
+        queuedCount: 1.9,
+        earliestSlotMs: Number.NaN
+      })
+    ).toEqual({ queuedCount: 1, firstSendMs: SAT_11, lastSendMs: SAT_11 });
+  });
+
+  it("jumps a send that would land after close to the next open morning", () => {
+    // 40 sends from 18:30 Saturday: 30 fit through 18:59, then Monday 11:00
+    // (Sunday is closed). The autumn clock change is between those days.
+    const estimate = estimateDripQueue({
+      nowMs: SAT_1830,
+      intervalMs: INTERVAL,
+      queuedCount: 40,
+      earliestSlotMs: SAT_1830,
+      window: WEEKDAY_WINDOW
+    });
+    expect(estimate?.firstSendMs).toBe(SAT_1830);
+    expect(estimate?.lastSendMs).toBe(Date.parse("2026-11-02T16:09:00.000Z"));
+  });
+
+  it("keeps an overnight jump that does not cross the clock change", () => {
+    // Friday 2026-10-30 18:59 ET is still EDT. The next send is Saturday 11:00.
+    const friday = Date.parse("2026-10-30T22:59:00.000Z");
+    const estimate = estimateDripQueue({
+      nowMs: friday,
+      intervalMs: INTERVAL,
+      queuedCount: 2,
+      earliestSlotMs: friday,
+      window: WEEKDAY_WINDOW
+    });
+    expect(estimate?.firstSendMs).toBe(friday);
+    expect(estimate?.lastSendMs).toBe(Date.parse("2026-10-31T15:00:00.000Z"));
+  });
+
+  it("pulls a first send that the clock change parked an hour early up to the real open", () => {
+    const saturdayClose = Date.parse("2026-10-31T23:00:00.000Z");
+    const estimate = estimateDripQueue({
+      nowMs: saturdayClose,
+      intervalMs: INTERVAL,
+      queuedCount: 1,
+      earliestSlotMs: saturdayClose,
+      window: WEEKDAY_WINDOW
+    });
+    expect(estimate?.firstSendMs).toBe(Date.parse("2026-11-02T16:00:00.000Z"));
+  });
+
+  it("waits for the next open when the earliest slot is already outside the window", () => {
+    const sunday = Date.parse("2026-11-01T14:00:00.000Z");
+    const estimate = estimateDripQueue({
+      nowMs: sunday,
+      intervalMs: INTERVAL,
+      queuedCount: 2,
+      earliestSlotMs: SAT_11,
+      window: WEEKDAY_WINDOW
+    });
+    expect(estimate?.firstSendMs).toBe(Date.parse("2026-11-02T16:00:00.000Z"));
+    expect(estimate?.lastSendMs).toBe(Date.parse("2026-11-02T16:01:00.000Z"));
   });
 });

@@ -29,12 +29,17 @@ vi.mock("@/lib/ai-flows/db", () => ({
   enqueueAiFlowRun: vi.fn()
 }));
 
+vi.mock("@/lib/ai-flows/drip-estimate", () => ({
+  dripQueuesAfterImport: vi.fn(async () => [])
+}));
+
 import { POST } from "@/app/api/dashboard/aiflows/lead-import/route";
 import { getAuthUser, requireBusinessRole } from "@/lib/auth";
 import { rateLimit } from "@/lib/rate-limit";
 import { importLeadBacklog } from "@/lib/ai-flows/lead-backlog";
 import { countEnabledWebhookFlows } from "@/lib/ai-flows/webhook-events";
 import { getAiFlow, listAiFlows } from "@/lib/ai-flows/db";
+import { dripQueuesAfterImport } from "@/lib/ai-flows/drip-estimate";
 
 const OWNER = { userId: "u-1", email: "owner@example.com", isAdmin: false };
 const BIZ = "11111111-1111-4111-8111-111111111111";
@@ -188,6 +193,31 @@ describe("POST /api/dashboard/aiflows/lead-import", () => {
       { source: "old_sheet", dripIntervalSeconds: 300, flowId: undefined }
     );
     expect(getAiFlow).not.toHaveBeenCalled();
+    expect(dripQueuesAfterImport).toHaveBeenCalledWith(BIZ, undefined);
+  });
+
+  it("attaches the drip finish estimate when the import queued into a drip flow", async () => {
+    const queue = {
+      flowId: FLOW,
+      flowName: "Weightloss",
+      queuedCount: 100,
+      firstSendAt: "2026-10-31T15:00:00.000Z",
+      lastSendAt: "2026-10-31T16:39:00.000Z",
+      timeZone: "America/Toronto",
+      estimatedAt: "2026-10-31T14:00:00.000Z"
+    };
+    vi.mocked(dripQueuesAfterImport).mockResolvedValueOnce([queue]);
+    const res = await POST(req({ csv: CSV, flowId: FLOW }));
+    const body = await res.json();
+    expect(body.data.summary.dripQueues).toEqual([queue]);
+    expect(dripQueuesAfterImport).toHaveBeenCalledWith(BIZ, FLOW);
+  });
+
+  it("skips the drip estimate when nothing was enqueued", async () => {
+    vi.mocked(importLeadBacklog).mockResolvedValueOnce({ ...SUMMARY, enqueued: 0 });
+    const res = await POST(req({ csv: CSV }));
+    expect(res.status).toBe(200);
+    expect(dripQueuesAfterImport).not.toHaveBeenCalled();
   });
 
   it("passes a validated target flowId through to the import", async () => {

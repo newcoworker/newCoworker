@@ -48,8 +48,18 @@ export type DripPlan = {
 export type DripAnchor = {
   /** Latest queued step-0 slot (marker, otherwise claim time), or null. */
   anchorMs: number | null;
+  /** Earliest of those same slots, or null when nothing is queued. */
+  firstSlotMs: number | null;
   /** How many of those markers parsed to a finite instant. */
   queuedCount: number;
+};
+
+export type DripQueueEstimate = {
+  queuedCount: number;
+  /** When the first queued send can go out. */
+  firstSendMs: number;
+  /** When the last queued send can go out, after the window and the interval. */
+  lastSendMs: number;
 };
 
 /** Interval in ms, or null when drip is off or the value is not a real minute count. */
@@ -152,6 +162,66 @@ export function planDripEnrollment(args: {
   return { earliestClaimAt: slotIso, dripSlotAt: slotIso, followUpHoldUntil: null };
 }
 
+/**
+ * Pull an instant into the flow window. A closed window waits until the
+ * next open, the same decision the worker uses before a send. No window,
+ * or a window that fails open, keeps the instant.
+ */
+function snapSendToWindow(ms: number, window?: DripWindow | null): number {
+  if (!window) return ms;
+  const decision = timeWindowDecision(ms, window);
+  if (decision.allowed) return ms;
+  // A 24h hop across the autumn clock change can land an hour before the
+  // window actually opens. One more check pulls that instant forward.
+  const again = timeWindowDecision(decision.resumeAtMs, window);
+  return again.allowed ? decision.resumeAtMs : again.resumeAtMs;
+}
+
+/**
+ * One interval later, unless that instant is outside the window. Then the
+ * next send is the next time the window opens, not a slot the worker would
+ * only defer.
+ */
+function stepDripSend(prevMs: number, intervalMs: number, window?: DripWindow | null): number {
+  const candidate = prevMs + intervalMs;
+  if (!window) return candidate;
+  const decision = timeWindowDecision(candidate, window);
+  if (decision.allowed) return candidate;
+  const again = timeWindowDecision(decision.resumeAtMs, window);
+  return again.allowed ? decision.resumeAtMs : again.resumeAtMs;
+}
+
+/**
+ * When the queued drip sends will go out.
+ *
+ * The first send is the earliest slot, or now when that slot is already
+ * claimable, then snapped into the window. The last send walks one interval
+ * per remaining person. A step that would land outside the window jumps to
+ * the next open instant. Returns null when drip is off or the queue is empty.
+ */
+export function estimateDripQueue(args: {
+  nowMs: number;
+  intervalMs: number;
+  queuedCount: number;
+  earliestSlotMs: number | null;
+  window?: DripWindow | null;
+}): DripQueueEstimate | null {
+  if (!Number.isFinite(args.intervalMs) || args.intervalMs <= 0) return null;
+  const count = Math.floor(args.queuedCount);
+  if (!Number.isFinite(count) || count < 1) return null;
+  const earliest =
+    args.earliestSlotMs !== null && Number.isFinite(args.earliestSlotMs)
+      ? args.earliestSlotMs
+      : null;
+  const startFrom = earliest === null ? args.nowMs : Math.max(earliest, args.nowMs);
+  const firstSendMs = snapSendToWindow(startFrom, args.window);
+  let lastSendMs = firstSendMs;
+  for (let i = 1; i < count; i++) {
+    lastSendMs = stepDripSend(lastSendMs, args.intervalMs, args.window);
+  }
+  return { queuedCount: count, firstSendMs, lastSendMs };
+}
+
 /** Context keys to merge onto a new run. Empty when this enrollment is unmarked. */
 export function dripContextFields(plan: DripPlan): Record<string, string> {
   const fields: Record<string, string> = {};
@@ -233,12 +303,17 @@ export function summarizeDripAnchor(rows: readonly AnchorRow[]): DripAnchor {
     const ms = dripAnchorInstantMs(row);
     if (ms !== null) slots.push(ms);
   }
-  if (slots.length === 0) return { anchorMs: null, queuedCount: 0 };
-  return { anchorMs: Math.max(...slots), queuedCount: slots.length };
+  if (slots.length === 0) return { anchorMs: null, firstSlotMs: null, queuedCount: 0 };
+  return {
+    anchorMs: Math.max(...slots),
+    firstSlotMs: Math.min(...slots),
+    queuedCount: slots.length
+  };
 }
 
 type DripAnchorRpcRow = {
   anchor?: string | null;
+  first_slot?: string | null;
   queued_count?: number | string | null;
 };
 
@@ -247,7 +322,7 @@ type DripAnchorRpcRow = {
  *
  * One aggregate (`ai_flow_drip_anchor`), not a page of context blobs.
  * A bulk enrollment used to re-read every earlier marker, once per new
- * run. The function returns the max slot and the count only.
+ * run. The function returns the max slot, the min slot, and the count.
  *
  * Filters, applied in SQL:
  *   status = queued (canceled / failed / done never anchor)
@@ -280,8 +355,10 @@ export async function readDripAnchor(
   const countRaw = row?.queued_count;
   const queuedCount = typeof countRaw === "number" ? countRaw : Number(countRaw);
   const anchorMs = row?.anchor ? Date.parse(row.anchor) : Number.NaN;
+  const firstMs = row?.first_slot ? Date.parse(row.first_slot) : Number.NaN;
   return {
     anchorMs: Number.isFinite(anchorMs) ? anchorMs : null,
+    firstSlotMs: Number.isFinite(firstMs) ? firstMs : null,
     queuedCount: Number.isFinite(queuedCount) ? queuedCount : 0
   };
 }

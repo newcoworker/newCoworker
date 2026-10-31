@@ -3,6 +3,8 @@
 import { useRef, useState } from "react";
 import Link from "next/link";
 import { Card } from "@/components/ui/Card";
+import { DripQueueNotes } from "@/components/dashboard/DripQueueNotes";
+import type { DripQueueView } from "@/lib/ai-flows/drip-queue-phrase";
 import { AlertTriangle, Upload } from "lucide-react";
 
 type Props = { businessId: string };
@@ -35,6 +37,7 @@ type ImportSummary = {
   skipped: number;
   errors: { row: number; message: string }[];
   flowsEvaluated: number;
+  dripQueues?: DripQueueView[];
 };
 
 type ApiError = { error?: { message?: string } };
@@ -346,6 +349,11 @@ export function LeadBacklogImport({ businessId }: Props) {
               ))}
             </ul>
           )}
+          {summary.dripQueues && summary.dripQueues.length > 0 ? (
+            <div className="mt-2">
+              <DripQueueNotes views={summary.dripQueues} showName />
+            </div>
+          ) : null}
           <p className="mt-1 text-[11px] text-parchment/50">
             Runs release on the schedule you picked,{" "}
             <Link href="/dashboard/aiflows/runs" className="text-signal-teal hover:underline">

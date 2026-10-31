@@ -395,7 +395,7 @@ re-annotated without this file being updated in the same PR.
 
 ### `get_flow`
 
-- **Read Only: True** Reads one automation's full definition. No writes, and reading it does not run it.
+- **Read Only: True** Reads one automation's full definition. When the flow paces queued first sends, the reply also includes the queued count and the estimated first and last send. No writes, and reading it does not run it.
 - **Open World: False** Reads one automation definition from our own database. Reading a flow does not execute it.
 - **Destructive: False** The automation is returned unchanged.
 

@@ -16,6 +16,8 @@ import { StarterWebhookGateBanner } from "@/components/dashboard/StarterWebhookG
 import { calendlyDashboardPauseCopy } from "@/lib/calendly/reauth";
 import { listConnectionReauthBannerState } from "@/lib/connections/reauth";
 import { AiFlowHistory } from "@/components/dashboard/AiFlowHistory";
+import { DripQueueNotes } from "@/components/dashboard/DripQueueNotes";
+import { dripQueueForFlow } from "@/lib/ai-flows/drip-estimate";
 import { webhooksAllowedForTier } from "@/lib/plans/webhooks";
 import { webhookFlowBlockedOnStarter } from "@/lib/ai-flows/webhook-sources";
 
@@ -109,6 +111,9 @@ export default async function AiFlowViewPage({ params }: Props) {
   // businesses may not have a row yet; the default local-part is the business
   // UUID (the worker self-heals to the same address on first send), so fall back
   // to that instead of a generic label.
+  const dripQueue =
+    businessId && flow ? await dripQueueForFlow(businessId, flow) : null;
+
   const mailbox = businessId ? await getTenantMailbox(businessId, db) : null;
   const coworkerEmail = businessId
     ? tenantMailboxAddress(mailbox?.local_part ?? businessId)
@@ -135,6 +140,11 @@ export default async function AiFlowViewPage({ params }: Props) {
               <p className="mt-1 text-sm text-parchment/50">
                 {friendlyFlowSummary(flow.definition)}
               </p>
+              {dripQueue ? (
+                <div className="mt-2">
+                  <DripQueueNotes views={[dripQueue]} />
+                </div>
+              ) : null}
             </>
           ) : (
             <h1 className="text-2xl font-bold text-parchment">{t("aiflowNotFound")}</h1>
