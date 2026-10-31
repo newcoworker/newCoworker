@@ -1,4 +1,10 @@
-export type PlanTier = "starter" | "standard" | "enterprise";
+/**
+ * The plan ladder. Add a tier here and in `PRICING` below. `isPlanTier`
+ * and the MCP cross-business refusal matrix both iterate this list, so a
+ * new plan is refused cross-tenant access without a second hand-written list.
+ */
+export const PLAN_TIERS = ["starter", "standard", "enterprise"] as const;
+export type PlanTier = (typeof PLAN_TIERS)[number];
 
 export type BillingPeriod = "monthly" | "annual" | "biennial";
 

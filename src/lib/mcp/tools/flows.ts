@@ -23,7 +23,9 @@ const businessIdField = z
   .string()
   .uuid()
   .optional()
-  .describe("Business the flows belong to. Optional when the account has exactly one business.");
+  .describe(
+    "Business the flows belong to. Optional when the account has exactly one business. The platform admin passes any business id from search_platform_businesses. Omitting this never selects a business this account does not belong to."
+  );
 
 // Same ceiling as the public flow-events endpoint.
 const MCP_FLOW_EVENT_RATE = { interval: 60 * 1000, maxRequests: 120 };

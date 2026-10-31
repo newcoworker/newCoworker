@@ -1,7 +1,8 @@
 /**
  * Cancel queued first sends of one flow.
  *
- * Owners and admins (requireBusinessRole manage_aiflows). By default only
+ * Owners, and the platform admin only after MFA (hasAdminMfa via
+ * requireBusinessRole manage_aiflows). By default only
  * queued step-0 runs are canceled. `includeInFlight: true` also cancels
  * queued runs past step 0 (a follow-up that is still queued). Uses the same
  * cancel semantics as stopping a single run. Runs that are running or
@@ -29,7 +30,7 @@ export async function POST(request: Request, { params }: Ctx) {
       return errorResponse("VALIDATION_ERROR", "id is invalid");
     }
     const body = bodySchema.parse(await request.json());
-    await requireBusinessRole(body.businessId, "manage_aiflows");
+    await requireBusinessRole(body.businessId, "manage_aiflows", { adminRequiresMfa: true });
     const canceled = await cancelQueuedFlowRuns({
       businessId: body.businessId,
       flowId: id,

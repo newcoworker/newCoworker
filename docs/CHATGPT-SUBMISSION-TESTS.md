@@ -285,6 +285,12 @@ re-annotated without this file being updated in the same PR.
 - **Open World: False** Reads a single internal table. No external service is contacted.
 - **Destructive: False** Nothing is created, changed or removed.
 
+### `search_platform_businesses`
+
+- **Read Only: True** Returns id and name for businesses whose name matches a fragment, or the one business with that id. Pure SELECT, no writes. Only the platform admin's connector session may call it.
+- **Open World: False** Reads the internal businesses table. No external service is contacted and nothing is sent.
+- **Destructive: False** Nothing is created, changed or removed. A non-admin login is refused before the query runs.
+
 ### `get_business`
 
 - **Read Only: True** Reads one business profile row: name, timezone, phone number and plan. No writes.

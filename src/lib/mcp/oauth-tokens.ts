@@ -12,6 +12,7 @@
  */
 
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "crypto";
+import { parseSessionAal, type AuthenticatorAssuranceLevel } from "@/lib/auth/admin-aal";
 
 /** Access tokens are short. Clients refresh them with the long-lived grant. */
 export const MCP_ACCESS_TOKEN_TTL_SECONDS = 60 * 60;
@@ -37,6 +38,11 @@ export type IssuedMcpAccessToken = {
   scope: string;
   /** OAuth client id (`cid`), or null when the token was issued without one. */
   clientId: string | null;
+  /**
+   * Session assurance frozen into the token at grant time. Null when the
+   * claim is missing or not aal1/aal2: that is not MFA.
+   */
+  aal: AuthenticatorAssuranceLevel | null;
 };
 
 const CLIENT_ID_RE =
@@ -149,6 +155,7 @@ export function signMcpAccessToken(
     aud: string;
     scope: string;
     clientId?: string | null;
+    sessionAal?: AuthenticatorAssuranceLevel | null;
   },
   nowMs: number
 ): string | null {
@@ -168,6 +175,8 @@ export function signMcpAccessToken(
   // Only a real client uuid. A missing or junk id is omitted so older
   // verifiers, and this one, treat the token as "client unknown".
   if (claims.clientId && CLIENT_ID_RE.test(claims.clientId)) body.cid = claims.clientId;
+  const sessionAal = parseSessionAal(claims.sessionAal);
+  if (sessionAal) body.aal = sessionAal;
   const payload = b64url(Buffer.from(JSON.stringify(body)));
   const sig = b64url(createHmac("sha256", key).update(`${header}.${payload}`).digest());
   return `${header}.${payload}.${sig}`;
@@ -212,7 +221,7 @@ export function verifyIssuedMcpAccessToken(token: string, nowMs = Date.now()): I
   if (exp * 1000 <= nowMs) return null;
   if (!mcpAudienceIsOurs(aud)) return null;
   const cid = typeof payload.cid === "string" && CLIENT_ID_RE.test(payload.cid) ? payload.cid : null;
-  return { userId: sub, email, aud, scope, clientId: cid };
+  return { userId: sub, email, aud, scope, clientId: cid, aal: parseSessionAal(payload.aal) };
 }
 
 /** Access tokens are only good for our two MCP endpoints, on any host. */

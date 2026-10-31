@@ -8,11 +8,13 @@
  * escape stays the one the admin log search already uses.
  *
  * Authz: the HQ owner seat (owner of HQ_BUSINESS_ID) may read fleet-wide
- * when `business_id` is omitted, or any one tenant when it is passed. Every
- * other connector caller is tenant-scoped through the same
- * `resolveMcpBusinessId` + `view_dashboard` path the other read tools use, and
- * cannot see another business's rows. MCP has no admin bypass
- * (`toAuthUser` sets `isAdmin: false`).
+ * when `business_id` is omitted, or any one tenant when it is passed. A
+ * connector platform admin may pass any tenant id through the same role
+ * gate as the other tools (owner permissions on that business). Every other
+ * caller is tenant-scoped through `resolveMcpBusinessId` + `view_dashboard`
+ * and cannot see another business's rows. `toAuthUser` still sets
+ * `isAdmin: false`, so omitting `business_id` does not fan out to the fleet
+ * for anyone except the HQ owner.
  */
 
 import { z } from "zod";
@@ -22,6 +24,10 @@ import {
   resolveMcpBusinessId,
   type McpAuthUser
 } from "@/lib/mcp/auth";
+import {
+  auditMcpAdminCrossBusiness,
+  isMcpConnectorPlatformAdmin
+} from "@/lib/mcp/admin-scope";
 import { defineMcpTool, TOOL_BEHAVIOR } from "@/lib/mcp/tooling";
 import {
   LIST_SYSTEM_LOGS_ALL_MAX,
@@ -41,7 +47,7 @@ const businessIdField = z
   .uuid()
   .optional()
   .describe(
-    "Limit to one business. HQ owner may omit this to read fleet-wide (the admin System Errors: All Clients feed) or pass any tenant id. Other seats: optional when the account has exactly one business; otherwise call list_businesses first. Never returns another tenant's rows unless the caller is the HQ owner."
+    "Limit to one business. HQ owner may omit this to read fleet-wide (the admin System Errors: All Clients feed) or pass any tenant id. A platform admin may pass any business id. Other seats: optional when the account has exactly one business; otherwise call list_businesses first. Never returns another tenant's rows unless the caller is the HQ owner or the platform admin."
   );
 
 const isoTimestampField = (label: string) =>
@@ -120,7 +126,7 @@ export const listSystemLogsTool = defineMcpTool({
     next_before: z.string().nullable()
   }),
   description:
-    "List operational system logs (the same rows as the admin System Logs viewer and the System Errors: All Clients feed), newest first. Not bounce-only: pass event (substring on the event name, for example email_delivery_failed) or search (escaped LIKE across event and message, the same filter the admin log search uses) to narrow. Optional level or minLevel (debug/info/warn/error), source, since (ISO), before (keyset cursor created_at|id, or a plain ISO timestamp), and limit. HQ owner of the platform HQ tenant may omit business_id for fleet-wide rows including other tenants and platform (null business_id) rows; any other seat only sees a business they can access. Returns email and domain when the payload or message carries them.",
+    "List operational system logs (the same rows as the admin System Logs viewer and the System Errors: All Clients feed), newest first. Not bounce-only: pass event (substring on the event name, for example email_delivery_failed) or search (escaped LIKE across event and message, the same filter the admin log search uses) to narrow. Optional level or minLevel (debug/info/warn/error), source, since (ISO), before (keyset cursor created_at|id, or a plain ISO timestamp), and limit. HQ owner of the platform HQ tenant may omit business_id for fleet-wide rows including other tenants and platform (null business_id) rows. A platform admin may pass any business_id. Any other seat only sees a business they can access. Returns email and domain when the payload or message carries them.",
   schema: {
     business_id: businessIdField,
     event: z
@@ -188,10 +194,27 @@ export const listSystemLogsTool = defineMcpTool({
     let scope: "fleet" | "business";
     if (hqOwner) {
       // Stamp the HQ connector; the caller is acting as the HQ seat even
-      // when they filter to another tenant.
+      // when they filter to another tenant. The role check is on HQ, so the
+      // admin bypass does not see the target tenant. Audit that read here.
       await requireMcpBusinessRole(auth, HQ_BUSINESS_ID, "view_dashboard");
       businessId = args.business_id;
       scope = businessId ? "business" : "fleet";
+      if (isMcpConnectorPlatformAdmin(auth)) {
+        const targetId = businessId ?? null;
+        let onOwnSeat = false;
+        if (targetId) {
+          const { getBusinessRoleForEmail } = await import("@/lib/db/business-members");
+          onOwnSeat = (await getBusinessRoleForEmail(targetId, auth.email)) != null;
+        }
+        if (!onOwnSeat) {
+          await auditMcpAdminCrossBusiness(auth, {
+            businessId: targetId,
+            businessName: null,
+            fleet: targetId == null,
+            resolveName: targetId != null
+          });
+        }
+      }
     } else {
       businessId = await resolveMcpBusinessId(auth, args.business_id);
       await requireMcpBusinessRole(auth, businessId, "view_dashboard");
