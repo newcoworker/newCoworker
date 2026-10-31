@@ -76,7 +76,10 @@ export async function PATCH(request: Request, { params }: Ctx) {
       name: body.name,
       enabled: body.enabled,
       definition: body.definition,
-      editSource: "dashboard"
+      editSource: "dashboard",
+      // Only the disable path reads this, and it stamps the canceled runs,
+      // not the flow's edit history.
+      ...(body.enabled === false ? { runCanceledBy: user.userId ?? null } : {})
     });
     return successResponse(row);
   } catch (err) {

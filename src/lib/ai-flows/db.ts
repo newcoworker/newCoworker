@@ -24,6 +24,15 @@ import { softDeleteContentRows } from "@/lib/residency/row-delete";
 import { isVpsReadMode, readMovedRows } from "@/lib/residency/read";
 import { reentryBlocked } from "../../../supabase/functions/_shared/ai_flows/reentry";
 import { isTestModeTrigger } from "../../../supabase/functions/_shared/ai_flows/test_mode";
+import {
+  dripContextFields,
+  dripFloorMs,
+  dripIntervalMs,
+  isDripRepaceEligible,
+  planDripEnrollment,
+  readDripAnchor,
+  type DripWindow
+} from "../../../supabase/functions/_shared/ai_flows/drip_pacing";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -376,6 +385,12 @@ export type UpdateAiFlowInput = {
    */
   editSource?: string;
   editActor?: string | null;
+  /**
+   * Stamped onto queued step-0 runs canceled because this update turned the
+   * flow off. Not written to the flow row (that would change version
+   * attribution). Null when the caller has no user id.
+   */
+  runCanceledBy?: string | null;
 };
 
 export async function updateAiFlow(
@@ -406,6 +421,20 @@ export async function updateAiFlow(
     .select(FLOW_COLS)
     .single();
   if (error) throw new Error(`updateAiFlow: ${error.message}`);
+  // Turning a flow off releases its unsent first steps. In-flight runs
+  // (current_step > 0) keep going. New enrollments after a re-enable then
+  // start from now instead of behind a queue that was never going to send.
+  if (input.enabled === false) {
+    await cancelQueuedFlowRuns(
+      {
+        businessId: input.businessId,
+        flowId: input.id,
+        canceledBy: input.runCanceledBy ?? input.editActor ?? null,
+        reason: "flow_disabled"
+      },
+      db
+    );
+  }
   return data as AiFlowRow;
 }
 
@@ -429,6 +458,19 @@ export async function deleteAiFlow(
       deletedBy,
       { client: db },
       { enabled: false }
+    );
+    // Queued step-0 runs are not a cascade delete: they are canceled so a
+    // flow that is gone cannot still send its unsent first steps. This runs
+    // even when the stamp matched nothing, so a retry after a cancel failure
+    // still releases the queue.
+    await cancelQueuedFlowRuns(
+      {
+        businessId,
+        flowId: id,
+        canceledBy: deletedBy,
+        reason: "flow_disabled"
+      },
+      db
     );
     if (result.central === 0 && (result.box ?? 0) === 0) {
       // Idempotent no-op when already gone / never existed, match the old
@@ -480,10 +522,10 @@ export async function enqueueAiFlowRun(
   // One definition read serves both flow-level enqueue gates below (re-entry
   // and drip). Best-effort: on a read failure both gates default to "no
   // gate", losing the lead is worse than a duplicate or a burst.
-  let definition: { drip?: { intervalMinutes?: number } } | null = null;
+  let definition: { drip?: { intervalMinutes?: number }; timeWindow?: DripWindow } | null = null;
   try {
     type FlowGateRow = {
-      definition?: { drip?: { intervalMinutes?: number } };
+      definition?: { drip?: { intervalMinutes?: number }; timeWindow?: DripWindow };
       deleted_at?: string | null;
     };
     // Residency-moved. Unrouted, a vps tenant read nothing here and every
@@ -538,43 +580,37 @@ export async function enqueueAiFlowRun(
     }
   }
 
-  // Drip pacing (definition.drip): stagger this run intervalMinutes after
-  // the flow's latest already-scheduled run, so a bulk enqueue (backlog
-  // import, webhook burst) trickles instead of bursting. An explicit
-  // earliestClaimAt from the caller wins (the backlog import computes its
-  // own spacing). Best-effort: a read failure enqueues immediately, pacing
-  // is a nicety, losing the lead is not. Two perfectly concurrent enqueues
-  // may land on the same slot; the spacing is approximate by design.
-  let dripClaimAt: string | null = null;
-  if (!input.earliestClaimAt) {
+  // Drip pacing (definition.drip). The anchor is the latest
+  // context.drip_slot_at among queued step-0 runs, never a delay hold or
+  // a later step. An explicit earliestClaimAt from the caller wins (the
+  // backlog import computes its own spacing) and is itself the marker when
+  // the flow drips. Best-effort: a read failure enqueues immediately.
+  // Same planner as the Edge contact-event path (drip_pacing.ts).
+  let anchorMs: number | null = null;
+  let queuedCount = 0;
+  // A failed anchor read drops pacing for THIS enrollment (claimable now,
+  // no marker), same as the Edge contact-event path. An explicit caller
+  // slot still wins: the backlog already computed it.
+  let pace = !input.earliestClaimAt && dripIntervalMs(definition?.drip?.intervalMinutes) !== null;
+  if (pace) {
     try {
-      const intervalMinutes = definition?.drip?.intervalMinutes;
-      if (typeof intervalMinutes === "number" && intervalMinutes >= 1) {
-        const { data: lastRow } = await db
-          .from("ai_flow_runs")
-          .select("earliest_claim_at")
-          .eq("flow_id", input.flowId)
-          .eq("status", "queued")
-          .not("earliest_claim_at", "is", null)
-          .order("earliest_claim_at", { ascending: false })
-          .limit(1)
-          .maybeSingle();
-        const lastIso = (lastRow as { earliest_claim_at?: string | null } | null)
-          ?.earliest_claim_at;
-        const lastMs = lastIso ? Date.parse(lastIso) : NaN;
-        const nowMs = Date.now();
-        const nextMs = Number.isFinite(lastMs)
-          ? Math.max(nowMs, lastMs + intervalMinutes * 60_000)
-          : nowMs;
-        // The FIRST dripped run goes now; each subsequent one steps out from
-        // the latest scheduled slot.
-        dripClaimAt = nextMs > nowMs ? new Date(nextMs).toISOString() : new Date(nowMs).toISOString();
-      }
+      const anchor = await readDripAnchor(db, input.flowId, input.businessId);
+      anchorMs = anchor.anchorMs;
+      queuedCount = anchor.queuedCount;
     } catch (e) {
+      pace = false;
       console.error("enqueueAiFlowRun drip", e);
     }
   }
-  const earliestClaimAt = input.earliestClaimAt ?? dripClaimAt;
+  const plan = planDripEnrollment({
+    nowMs: Date.now(),
+    intervalMinutes: pace || input.earliestClaimAt ? definition?.drip?.intervalMinutes : undefined,
+    anchorMs,
+    queuedCount,
+    window: definition?.timeWindow ?? null,
+    explicitClaimIso: input.earliestClaimAt ?? null
+  });
+  const earliestClaimAt = plan.earliestClaimAt;
   const { data, error } = await db
     .from("ai_flow_runs")
     .insert({
@@ -583,7 +619,8 @@ export async function enqueueAiFlowRun(
       status: "queued",
       context: {
         trigger: input.trigger,
-        ...(input.vars && Object.keys(input.vars).length > 0 ? { vars: input.vars } : {})
+        ...(input.vars && Object.keys(input.vars).length > 0 ? { vars: input.vars } : {}),
+        ...dripContextFields(plan)
       },
       current_step: 0,
       dedupe_key: input.dedupeKey ?? null,
@@ -903,4 +940,162 @@ export async function cancelAiFlowRun(
     throw new Error(`cancelAiFlowRun: ${error.message}`);
   }
   return data as AiFlowRunRow;
+}
+
+/** Page size for queued-run release and re-pace. */
+const DRIP_QUEUE_PAGE = 200;
+
+/**
+ * Cancel queued runs of one flow, using the same status guard and
+ * `context.canceled` audit shape as {@link cancelAiFlowRun}.
+ *
+ * By default only queued step-0 runs are canceled (unsent first sends).
+ * `includeInFlight` also cancels queued runs past step 0, such as a
+ * follow-up that is waiting to claim. Running and waiting runs are never
+ * matched, because the query requires status queued. Other flows are not
+ * touched. Canceled, failed, and done rows are not queued.
+ */
+export async function cancelQueuedFlowRuns(
+  args: {
+    businessId: string;
+    flowId: string;
+    canceledBy?: string | null;
+    reason: "flow_disabled" | "cancel_queued";
+    /** Also cancel queued runs that have moved past step 0. Default false. */
+    includeInFlight?: boolean;
+  },
+  client?: SupabaseClient
+): Promise<number> {
+  const db = await resolveDb(client);
+  let canceled = 0;
+  // Re-read the front of the queued set each pass. A successful cancel
+  // drops the row out of status=queued, so the next page is the next
+  // still-queued rows rather than an offset into a moving list.
+  for (;;) {
+    let query = db
+      .from("ai_flow_runs")
+      .select("id, context, status")
+      .eq("business_id", args.businessId)
+      .eq("flow_id", args.flowId)
+      .eq("status", "queued");
+    if (args.includeInFlight !== true) query = query.eq("current_step", 0);
+    const { data, error } = await query.order("id", { ascending: true }).limit(DRIP_QUEUE_PAGE);
+    if (error) throw new Error(`cancelQueuedFlowRuns: ${error.message}`);
+    const rows = (data ?? []) as Array<{
+      id: string;
+      status: string;
+      context: Record<string, unknown> | null;
+    }>;
+    if (rows.length === 0) break;
+    for (const row of rows) {
+      const context = {
+        ...(row.context ?? {}),
+        canceled: {
+          by: args.canceledBy ?? null,
+          at: new Date().toISOString(),
+          from_status: row.status,
+          reason: args.reason
+        }
+      };
+      // Re-check queued, and step 0 unless the caller asked for later
+      // steps. A run the worker claims or advances between the read and
+      // this write must not be canceled: status running is cancelable for
+      // a single Stop, and this path is only the still-queued set.
+      let update = db
+        .from("ai_flow_runs")
+        .update({ status: "canceled", context, claimed_at: null })
+        .eq("business_id", args.businessId)
+        .eq("flow_id", args.flowId)
+        .eq("id", row.id)
+        .eq("status", "queued");
+      if (args.includeInFlight !== true) update = update.eq("current_step", 0);
+      const { data: updated, error: updErr } = await update.select("id");
+      if (updErr) throw new Error(`cancelQueuedFlowRuns: ${updErr.message}`);
+      if (((updated ?? []) as Array<{ id: string }>).length > 0) canceled += 1;
+    }
+    if (rows.length < DRIP_QUEUE_PAGE) break;
+  }
+  return canceled;
+}
+
+/** created_at, then id. Both directions are total so a tie on id still orders. */
+function compareDripRepaceOrder(
+  a: { created_at: string; id: string },
+  b: { created_at: string; id: string }
+): number {
+  if (a.created_at !== b.created_at) return a.created_at < b.created_at ? -1 : 1;
+  return a.id < b.id ? -1 : 1;
+}
+
+export type RepaceFlowDripResult = {
+  flowId: string;
+  /** Runs whose slot was rewritten. */
+  updated: number;
+  /** Queued step-0 rows that were held or otherwise not drip-slotted. */
+  skipped: number;
+};
+
+/**
+ * Recompute drip slots for one flow's queued step-0 drip sends, in
+ * created_at order, spaced by the flow's interval, starting at now or the
+ * next open window. Does not touch runs past step 0, follow-up holds, or
+ * any other flow. A queued step-0 row with no marker is included, and the
+ * rewrite stamps drip_slot_at.
+ */
+export async function repaceFlowDrip(
+  args: { businessId: string; flowId: string },
+  client?: SupabaseClient
+): Promise<RepaceFlowDripResult> {
+  const db = await resolveDb(client);
+  const flow = await getAiFlow(args.businessId, args.flowId, db);
+  if (!flow) throw new Error("repaceFlowDrip: flow not found");
+  const intervalMs = dripIntervalMs(flow.definition?.drip?.intervalMinutes);
+  if (!intervalMs) throw new Error("repaceFlowDrip: flow has no drip interval");
+  const window = flow.definition.timeWindow ?? null;
+
+  type SlotRow = {
+    id: string;
+    status: string;
+    current_step: number;
+    earliest_claim_at: string | null;
+    context: Record<string, unknown> | null;
+    created_at: string;
+  };
+  const loaded: SlotRow[] = [];
+  for (let offset = 0; ; offset += DRIP_QUEUE_PAGE) {
+    const { data, error } = await db
+      .from("ai_flow_runs")
+      .select("id, status, current_step, earliest_claim_at, context, created_at")
+      .eq("business_id", args.businessId)
+      .eq("flow_id", args.flowId)
+      .eq("status", "queued")
+      .eq("current_step", 0)
+      .order("created_at", { ascending: true })
+      .order("id", { ascending: true })
+      .range(offset, offset + DRIP_QUEUE_PAGE - 1);
+    if (error) throw new Error(`repaceFlowDrip: ${error.message}`);
+    const batch = (data ?? []) as SlotRow[];
+    loaded.push(...batch);
+    if (batch.length < DRIP_QUEUE_PAGE) break;
+  }
+  const eligible = loaded.filter((row) => isDripRepaceEligible(row)).sort(compareDripRepaceOrder);
+  let slot = dripFloorMs(Date.now(), window);
+  let updated = 0;
+  for (const row of eligible) {
+    const iso = new Date(slot).toISOString();
+    const context = { ...(row.context ?? {}), drip_slot_at: iso };
+    const { data, error } = await db
+      .from("ai_flow_runs")
+      .update({ earliest_claim_at: iso, context })
+      .eq("business_id", args.businessId)
+      .eq("flow_id", args.flowId)
+      .eq("id", row.id)
+      .eq("status", "queued")
+      .eq("current_step", 0)
+      .select("id");
+    if (error) throw new Error(`repaceFlowDrip: ${error.message}`);
+    if (((data ?? []) as Array<{ id: string }>).length > 0) updated += 1;
+    slot += intervalMs;
+  }
+  return { flowId: args.flowId, updated, skipped: loaded.length - eligible.length };
 }
