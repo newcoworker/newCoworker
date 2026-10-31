@@ -181,6 +181,28 @@ export async function dripQueuesForAddedTags(
  * After a lead import: the target flow when one was chosen, otherwise every
  * enabled webhook drip flow that still has a queue.
  */
+async function queuesForNamedImport(
+  businessId: string,
+  flowId: string,
+  opts: LoadOpts,
+  db: Db
+): Promise<DripQueueView[]> {
+  const flow = await getAiFlow(businessId, flowId, db);
+  if (flow === null) return [];
+  if (flow.enabled !== true) return [];
+  return viewsFor(businessId, [flow], opts, db);
+}
+
+async function queuesForWebhookImport(
+  businessId: string,
+  opts: LoadOpts,
+  db: Db
+): Promise<DripQueueView[]> {
+  const flows = await listAiFlows(businessId, db);
+  const matched = flows.filter((flow) => flow.enabled && flowIsWebhookDrip(flow.definition));
+  return viewsFor(businessId, matched, opts, db);
+}
+
 export async function dripQueuesAfterImport(
   businessId: string,
   flowId: string | undefined,
@@ -188,16 +210,9 @@ export async function dripQueuesAfterImport(
 ): Promise<DripQueueView[]> {
   try {
     const db = opts.client ?? (await createSupabaseServiceClient());
-    if (flowId) {
-      const flow = await getAiFlow(businessId, flowId, db);
-      if (!flow?.enabled) return [];
-      return viewsFor(businessId, [flow], opts, db);
-    }
-    const flows = await listAiFlows(businessId, db);
-    const matched = flows.filter(
-      (flow) => flow.enabled && flowIsWebhookDrip(flow.definition)
-    );
-    return viewsFor(businessId, matched, opts, db);
+    return typeof flowId === "string"
+      ? await queuesForNamedImport(businessId, flowId, opts, db)
+      : await queuesForWebhookImport(businessId, opts, db);
   } catch (err) {
     console.error("dripQueuesAfterImport", err);
     return [];
