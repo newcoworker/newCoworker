@@ -32,6 +32,11 @@ import {
   bookingPrecheckReadFromFetch,
   decideBookingPrecheckHold
 } from "../_shared/ai_flows/booking_precheck_hold.ts";
+import {
+  bulkCircuitDecision,
+  calendarRunClass,
+  circuitViewFromRow
+} from "../_shared/ai_flows/calendar_circuit.ts";
 import { geminiTextGenerationConfig } from "../_shared/gemini_thinking.ts";
 import { serve } from "https://deno.land/std@0.208.0/http/server.ts";
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2.45.0";
@@ -1279,6 +1284,24 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       (!step.when || evaluateStepCondition(step.when, scope))
     ) {
       const nowMs = Date.now();
+      const bulkWait = await bulkCalendarBackoff(supabase, run, scope.trigger, nowMs);
+      if (bulkWait !== null) {
+        const resumeIso = new Date(bulkWait).toISOString();
+        stampResumeMarker(index);
+        const held = await updateRun(supabase, run.id, {
+          status: "queued",
+          current_step: index,
+          context: buildContext(scope, approval, routing),
+          earliest_claim_at: resumeIso,
+          claimed_at: null,
+          attempt_count: Math.max(0, run.attempt_count - 1)
+        });
+        if (!held) {
+          await stoppedMidExecutionLog(supabase, run, index);
+          return;
+        }
+        return;
+      }
       const read = await readBookingPrecheck(run);
       const decision = decideBookingPrecheckHold(read, bookingPrecheckHoldState(scope.vars, nowMs));
       applyBookingPrecheckHoldVars(scope.vars, decision, new Date(nowMs).toISOString());
@@ -2575,6 +2598,39 @@ function findBookingGoalAhead(
  * stay clear so the send proceeds. On Calendly the young-run sweep remains
  * the safety net for a provider that answered and found nothing.
  */
+/**
+ * Bulk and drip runs share one wait while the calendar breaker is open.
+ * Live runs (lead, referral, inbound) return null and keep the existing
+ * precheck, including its handoff when the calendar cannot be read.
+ * A missing row or a read error is closed: do the normal check.
+ */
+async function bulkCalendarBackoff(
+  supabase: Supabase,
+  run: RunRow,
+  trigger: Record<string, unknown>,
+  nowMs: number
+): Promise<number | null> {
+  const channel = typeof trigger.channel === "string" ? trigger.channel : null;
+  const dripSlot = run.context.drip_slot_at;
+  const drip = typeof dripSlot === "string" && dripSlot.length > 0;
+  if (calendarRunClass({ channel, drip }) !== "bulk") return null;
+  const { data, error } = await supabase
+    .from("calendar_circuit_breakers")
+    .select("state, failure_count, window_started_at, open_until, probe_id, probe_until")
+    .eq("business_id", run.business_id)
+    .maybeSingle();
+  if (error) return null;
+  const decision = bulkCircuitDecision(circuitViewFromRow(data), run.id, nowMs);
+  if (decision.action === "backoff") return decision.resumeAtMs;
+  if (decision.action !== "probe") return null;
+  const claimed = await supabase.rpc("claim_calendar_circuit_probe", {
+    p_business_id: run.business_id,
+    p_probe_id: run.id
+  });
+  if (claimed.error || claimed.data !== true) return nowMs + 15_000;
+  return null;
+}
+
 async function readBookingPrecheck(run: RunRow) {
   const base = (
     Deno.env.get("AIFLOW_PLATFORM_URL") ??
