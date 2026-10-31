@@ -18,6 +18,10 @@ TTL is `CALENDAR_SNAPSHOT_TTL_MS`, clamped to 2 through 5 minutes, default
 3. A failed read is cached too, so the retry does not stampede. A success
 is stale when its window does not cover the request.
 
+A CalDAV snapshot keeps every hit for the attendee match. It does not
+keep a 100-event prefix. Above 2000 hits, or when the read itself says
+it overflowed, the row is a failed read so the pre-send check holds.
+
 The snapshot is opt-in (`useSnapshot: true`). Only the AiFlow pre-send
 check turns it on. The booking duplicate guard and `search_calendar_events`
 leave it off and read the provider live. The snapshot is that calendar

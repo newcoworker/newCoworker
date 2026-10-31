@@ -1172,9 +1172,14 @@ describe("loadCaldavSnapshot", () => {
       deps: deps(capped.store),
       fetch: async () => ({ hits: many, failed: false })
     });
-    expect(truncated.hits).toHaveLength(100);
-    expect(truncated.overflowed).toBe(true);
+    expect(truncated.hits.map((hit) => hit.id)).toContain("h-100");
+    expect(truncated.hits).toHaveLength(101);
+    expect(truncated.overflowed).toBe(false);
     expect(truncated.failed).toBe(false);
+    const savedIds = (
+      capped.saves[0]?.payload as { hits: Array<{ id: string }> }
+    ).hits.map((hit) => hit.id);
+    expect(savedIds).toContain("h-100");
     const liveMany = await loadCaldavSnapshot({
       businessId: BIZ,
       connectionId: "live-overflow",
@@ -1184,6 +1189,87 @@ describe("loadCaldavSnapshot", () => {
     });
     expect(liveMany.hits).toHaveLength(101);
     expect(liveMany.overflowed).toBe(false);
+
+    const flagged = scriptStore({
+      reads: [
+        row({
+          payload: {
+            hits: [
+              {
+                id: "flagged",
+                title: "Later",
+                calendar: { provider: "caldav", label: "Home", ref: "ref" }
+              }
+            ],
+            overflowed: true
+          }
+        })
+      ]
+    });
+    const flaggedPage = await loadCaldavSnapshot({
+      businessId: BIZ,
+      connectionId: "flagged",
+      timeMin: START,
+      timeMax: END,
+      deps: deps(flagged.store),
+      fetch: vi.fn()
+    });
+    expect(flaggedPage.hits.map((hit) => hit.id)).toEqual(["flagged"]);
+    expect(flaggedPage.overflowed).toBe(true);
+    expect(flaggedPage.failed).toBe(false);
+  });
+
+  it("fails a CalDAV snapshot that is too large to store, instead of keeping a prefix", async () => {
+    const tooMany = Array.from({ length: 2001 }, (_, i) => ({
+      id: `big-${i}`,
+      title: "Busy",
+      start: START,
+      end: END,
+      allDay: false,
+      attendees: [] as { name: string | null; email: string | null }[],
+      calendar: { provider: "caldav" as const, label: "Home", ref: "ref" }
+    }));
+    const huge = scriptStore({ reads: [null], claims: [true] });
+    const refused = await loadCaldavSnapshot({
+      businessId: BIZ,
+      connectionId: "huge",
+      timeMin: START,
+      timeMax: END,
+      deps: deps(huge.store),
+      fetch: async () => ({ hits: tooMany, failed: false })
+    });
+    expect(refused).toEqual({ hits: [], failed: true, overflowed: false });
+    expect(huge.saves[0]?.failed).toBe(true);
+    expect((huge.saves[0]?.payload as { hits: unknown[] }).hits).toEqual([]);
+
+    const partial = scriptStore({ reads: [null], claims: [true] });
+    const incomplete = await loadCaldavSnapshot({
+      businessId: BIZ,
+      connectionId: "partial",
+      timeMin: START,
+      timeMax: END,
+      deps: deps(partial.store),
+      fetch: async () => ({
+        hits: tooMany.slice(0, 2),
+        failed: false,
+        overflowed: true
+      })
+    });
+    expect(incomplete.failed).toBe(true);
+    expect(incomplete.hits).toEqual([]);
+    expect(partial.saves[0]?.failed).toBe(true);
+
+    const down = scriptStore({ reads: [null], claims: [true] });
+    const failedFetch = await loadCaldavSnapshot({
+      businessId: BIZ,
+      connectionId: "down",
+      timeMin: START,
+      timeMax: END,
+      deps: deps(down.store),
+      fetch: async () => ({ hits: [], failed: true })
+    });
+    expect(failedFetch).toEqual({ hits: [], failed: true, overflowed: false });
+    expect(down.saves[0]?.failed).toBe(true);
   });
 
   it("stores a thrown CalDAV read as a failure", async () => {

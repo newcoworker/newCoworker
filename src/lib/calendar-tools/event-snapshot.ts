@@ -25,6 +25,12 @@ const WAIT_MS = 5_000;
 const POLL_MS = 100;
 const KEY_MAX = 400;
 const EVENT_CAP = 100;
+/**
+ * CalDAV has no provider page size. A 100-hit prefix hides a later booking
+ * from the pre-send match. Above this, the snapshot is a failed read so the
+ * send is held instead of matched against a prefix.
+ */
+const CALDAV_SNAPSHOT_MAX_HITS = 2000;
 const TEXT_CAP = 4_000;
 const ATTENDEE_CAP = 40;
 
@@ -688,9 +694,9 @@ function hitsFromRaw(raw: RawSnapshot): { hits: CachedCalendarHit[]; failed: boo
     if (hit) hits.push(hit);
   }
   return {
-    hits: hits.slice(0, EVENT_CAP),
+    hits,
     failed: false,
-    overflowed: body.overflowed === true || body.hits.length > EVENT_CAP
+    overflowed: body.overflowed === true
   };
 }
 
@@ -733,14 +739,14 @@ export async function loadCaldavSnapshot(input: {
     payloadOk: hitsPayloadOk,
     fetch: async (window) => {
       const page = await input.fetch(window!);
-      const overflowed = page.overflowed === true || page.hits.length > EVENT_CAP;
-      return {
-        failed: page.failed,
-        payload: {
-          hits: page.hits.map(storedHit).filter((hit) => hit !== null).slice(0, EVENT_CAP),
-          overflowed
-        }
-      };
+      if (page.failed) {
+        return { failed: true, payload: { hits: [], overflowed: false } };
+      }
+      const hits = page.hits.map(storedHit).filter((hit) => hit !== null);
+      if (page.overflowed === true || hits.length > CALDAV_SNAPSHOT_MAX_HITS) {
+        return { failed: true, payload: { hits: [], overflowed: true } };
+      }
+      return { failed: false, payload: { hits, overflowed: false } };
     }
   });
   return hitsFromRaw(raw);
