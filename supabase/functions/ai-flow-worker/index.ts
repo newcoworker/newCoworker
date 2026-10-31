@@ -1316,7 +1316,7 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
         const held = await updateRun(supabase, run.id, {
           status: "queued",
           current_step: index,
-          context: buildContext(scope, approval, routing),
+          context: contextKeepingDripFields(buildContext(scope, approval, routing), run.context),
           earliest_claim_at: resumeIso,
           claimed_at: null,
           attempt_count: Math.max(0, run.attempt_count - 1)

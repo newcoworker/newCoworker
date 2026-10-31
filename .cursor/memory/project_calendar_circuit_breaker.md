@@ -25,11 +25,15 @@ live. The hold key stays so the later claim time is not a drip anchor.
 After `open_until`, `claim_calendar_circuit_probe` lets one run try. That
 probe skips a fresh snapshot and reads the provider, so a cached failure
 cannot leave the breaker half-open. A success closes an open breaker only for the calendar key that failed.
-A different calendar does not end that window early. Once the probe has
-moved the row to half-open, any success closes it, so a removed calendar
-cannot leave bulk runs probing one at a time. While the breaker is still
-closed, a success only clears the key that was failing. A failure during
-the probe opens it again.
+A different calendar does not end that window early. A half-open probe
+closes on that same key. Another calendar in the same check does not
+close it first, so a later failure still reopens the breaker. If the
+probe finishes and the row is still half-open, the failing calendar was
+not read and the finish closes it. The run that already owns the probe
+is told to probe again, so a retry still refreshes. The unread hold
+keeps `drip_slot_at` the same way the backoff does. While the breaker is
+still closed, a success only clears the key that was failing. A failure
+during the probe opens it again.
 
 Lead, referral, and inbound runs are not given that backoff. They keep the
 existing precheck and its handoff. Slot confirmation stays a live provider

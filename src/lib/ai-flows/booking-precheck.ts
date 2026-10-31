@@ -52,6 +52,7 @@ import {
   type AttendeeBookingDeps
 } from "@/lib/calendar-tools/attendee-bookings";
 import { readBookingSearchHorizonDays } from "@/lib/booking-page/search-horizon";
+import { finishCalendarCircuitProbe } from "@/lib/calendar-tools/calendar-circuit-store";
 import { searchWorkspaceCalendars } from "@/lib/calendar-tools/event-search";
 import { extractLeadIdentity } from "../../../supabase/functions/_shared/ai_flows/engine";
 import {
@@ -324,6 +325,7 @@ export async function bookingPrecheckForRun(
         // sends: another try cannot finish that read.
         calendarUnread = true;
       }
+      if (deps.forceCalendarRefresh) await finishCalendarCircuitProbe(businessId);
     } catch (err) {
       calendarUnread = true;
       logger.warn("booking precheck: calendar search failed", {

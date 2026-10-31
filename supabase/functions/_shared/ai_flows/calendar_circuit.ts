@@ -159,19 +159,20 @@ export function noteCircuitFailure(
  * While the breaker is closed or still open, a success clears the streak
  * only for the key that was failing. A healthy calendar must not wipe
  * failures recorded for a different one, and must not end the open window
- * early. Once a probe has moved the row to half-open, any success closes
- * it, including a read of a different calendar because the failing one is
- * gone.
+ * early. A half-open probe closes only when the failing key itself
+ * succeeds. Another calendar in that same check must not close it first.
+ * If the probe ends and the row is still half-open, the failing calendar
+ * was not read, and that finish closes it.
  */
 export function noteCircuitSuccess(
   row: CircuitView,
   calendarKey: string
 ): { row: CircuitView; closed: boolean; changed: boolean } {
   const sameKey = row.failingKey === null || row.failingKey === calendarKey;
-  if (row.state === "half_open" || (row.state === "open" && sameKey)) {
+  if ((row.state === "open" || row.state === "half_open") && sameKey) {
     return { closed: true, changed: true, row: emptyCircuit() };
   }
-  if (row.state === "open") {
+  if (row.state === "open" || row.state === "half_open") {
     return { row, closed: false, changed: false };
   }
   if (row.failingKey !== null && row.failingKey !== calendarKey) {
@@ -183,6 +184,12 @@ export function noteCircuitSuccess(
   return { closed: false, changed: true, row: emptyCircuit() };
 }
 
+/** Close a probe that is still half-open after every calendar in the check was read. */
+export function noteProbeFinished(row: CircuitView): { row: CircuitView; closed: boolean; changed: boolean } {
+  if (row.state !== "half_open") return { row, closed: false, changed: false };
+  return { closed: true, changed: true, row: emptyCircuit() };
+}
+
 export type BulkCircuitDecision =
   | { action: "proceed" }
   | { action: "backoff"; resumeAtMs: number }
@@ -191,7 +198,8 @@ export type BulkCircuitDecision =
 /**
  * What a bulk or drip run should do. Live runs do not call this.
  * An open breaker waits until open_until plus jitter. After that, one
- * probe is allowed. A half-open probe that is already this run proceeds.
+ * probe is allowed. The run that already owns the half-open probe is
+ * told to probe again, so a retry still refreshes instead of reading cache.
  */
 export function bulkCircuitDecision(
   row: CircuitView | null,
@@ -204,7 +212,7 @@ export function bulkCircuitDecision(
     if (row.openUntilMs === null || row.openUntilMs <= nowMs) return { action: "probe" };
     return { action: "backoff", resumeAtMs: row.openUntilMs + circuitJitterMs(runId, jitterSpanMs) };
   }
-  if (row.probeId === runId) return { action: "proceed" };
+  if (row.probeId === runId) return { action: "probe" };
   if (row.probeUntilMs !== null && row.probeUntilMs > nowMs) {
     const span = Math.min(jitterSpanMs, 5_000);
     return { action: "backoff", resumeAtMs: row.probeUntilMs + circuitJitterMs(runId, span) };

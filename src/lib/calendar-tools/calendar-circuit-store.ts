@@ -13,6 +13,7 @@ import {
   emptyCircuit,
   noteCircuitFailure,
   noteCircuitSuccess,
+  noteProbeFinished,
   type CircuitView
 } from "../../../supabase/functions/_shared/ai_flows/calendar_circuit";
 
@@ -100,6 +101,28 @@ async function persistCircuitOutcome(
       event: "calendar_circuit_closed",
       message: "Calendar checks for this business are working again, so bulk and drip runs can proceed.",
       payload: {}
+    });
+  }
+}
+
+/**
+ * After a probe has read every calendar, close the breaker if it is still
+ * half-open. A failure during the probe already reopened it. A success on
+ * the failing key already closed it. What remains is a probe that never
+ * saw that key.
+ */
+export async function finishCalendarCircuitProbe(businessId: string, now = new Date()): Promise<void> {
+  if (!configured()) return;
+  try {
+    const db = (await createSupabaseServiceClient()) as unknown as CircuitDb;
+    const current = await loadRow(db, businessId);
+    const next = noteProbeFinished(current);
+    if (!next.changed) return;
+    await persistCircuitOutcome(db, businessId, next.row, now, false, next.closed);
+  } catch (err) {
+    logger.warn("calendar circuit: probe finish failed", {
+      businessId,
+      error: err instanceof Error ? err.message : String(err)
     });
   }
 }

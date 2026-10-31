@@ -455,7 +455,7 @@ async function runCoordinate(input: CoordinateInput): Promise<RawSnapshot> {
       await sleep(pollMs);
       const nowMs = now().getTime();
       const row = await readSafe();
-      if (row && usable(row, nowMs)) return rawOf(row);
+      if (row && usable(row, nowMs) && !(deps?.forceRefresh && row.failed)) return rawOf(row);
       if (!leaseHeld(row, nowMs)) return null;
     }
     return null;
@@ -474,7 +474,7 @@ async function runCoordinate(input: CoordinateInput): Promise<RawSnapshot> {
 
   const after = await readSafe();
   const later = now();
-  if (after && usable(after, later.getTime())) return rawOf(after);
+  if (after && usable(after, later.getTime()) && !(deps?.forceRefresh && after.failed)) return rawOf(after);
   const again = await claimOnce(later.toISOString());
   if (again === null) return fetchOwned(false, "");
   if (again.owned) return fetchOwned(true, again.token);

@@ -14,14 +14,18 @@ vi.mock("@/lib/db/system-logs", () => ({ recordSystemLog: vi.fn(async () => unde
 import { logger } from "@/lib/logger";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { recordSystemLog } from "@/lib/db/system-logs";
-import { noteCalendarCircuitOutcome } from "@/lib/calendar-tools/calendar-circuit-store";
+import {
+  finishCalendarCircuitProbe,
+  noteCalendarCircuitOutcome
+} from "@/lib/calendar-tools/calendar-circuit-store";
 import {
   bulkCircuitDecision,
   calendarRunClass,
   circuitViewFromRow,
   emptyCircuit,
   noteCircuitFailure,
-  noteCircuitSuccess
+  noteCircuitSuccess,
+  noteProbeFinished
 } from "../supabase/functions/_shared/ai_flows/calendar_circuit";
 
 const NOW = Date.parse("2026-10-31T15:00:00.000Z");
@@ -42,6 +46,8 @@ describe("worker backoff keeps the drip marker", () => {
     const backoff = src.slice(start, end);
     expect(backoff).toContain("contextKeepingDripFields");
     expect(src).toContain('readBookingPrecheck(run, bulkWait === "probe")');
+    const holdAt = src.indexOf('if (decision.action === "hold")');
+    expect(src.slice(holdAt, holdAt + 700)).toContain("contextKeepingDripFields");
     expect(src).toContain("probe: true");
     expect(backoff).toContain("buildContext(scope, approval, routing)");
     expect(backoff).toContain("run.context");
@@ -180,8 +186,15 @@ describe("noteCircuitSuccess and bulk decisions", () => {
       { ...emptyCircuit(), state: "half_open", failingKey: "events:primary" },
       "events:other"
     );
-    expect(halfOther.closed).toBe(true);
-    expect(halfOther.row.failureCount).toBe(0);
+    expect(halfOther.closed).toBe(false);
+    expect(halfOther.changed).toBe(false);
+    expect(halfOther.row.failingKey).toBe("events:primary");
+    expect(
+      noteCircuitSuccess(
+        { ...emptyCircuit(), state: "half_open", failingKey: "events:primary" },
+        "events:primary"
+      ).closed
+    ).toBe(true);
   });
 
   it("backs off bulk runs with stable jitter and lets one probe through", () => {
@@ -217,13 +230,25 @@ describe("noteCircuitSuccess and bulk decisions", () => {
       probeId: "run-a",
       probeUntilMs: NOW + 10_000
     };
-    expect(bulkCircuitDecision(half, "run-a", NOW)).toEqual({ action: "proceed" });
+    expect(bulkCircuitDecision(half, "run-a", NOW)).toEqual({ action: "probe" });
     const other = bulkCircuitDecision(half, "run-b", NOW);
     expect(other.action).toBe("backoff");
     expect(bulkCircuitDecision({ ...half, probeUntilMs: NOW }, "run-b", NOW)).toEqual({ action: "probe" });
     expect(bulkCircuitDecision({ ...half, probeUntilMs: null, probeId: "run-a" }, "run-b", NOW)).toEqual({
       action: "probe"
     });
+  });
+});
+
+describe("noteProbeFinished", () => {
+  it("closes only a half-open probe", () => {
+    const half = noteProbeFinished({ ...emptyCircuit(), state: "half_open", failingKey: "events:primary" });
+    expect(half.closed).toBe(true);
+    expect(half.row).toEqual(emptyCircuit());
+    expect(noteProbeFinished({ ...emptyCircuit(), state: "open", failingKey: "events:primary" }).changed).toBe(
+      false
+    );
+    expect(noteProbeFinished(emptyCircuit()).changed).toBe(false);
   });
 });
 
@@ -280,6 +305,57 @@ describe("noteCalendarCircuitOutcome", () => {
     });
     return { client: { from: vi.fn(() => ({ select, upsert })) }, upserts };
   }
+
+  it("closes a half-open probe that never saw its failing calendar", async () => {
+    await finishCalendarCircuitProbe(BIZ, new Date(NOW));
+    expect(createSupabaseServiceClient).not.toHaveBeenCalled();
+
+    process.env.NEXT_PUBLIC_SUPABASE_URL = "http://127.0.0.1:54321";
+    process.env.SUPABASE_SERVICE_ROLE_KEY = "service-role-test";
+    const half = db({
+      data: {
+        state: "half_open",
+        failure_count: 3,
+        window_started_at: new Date(NOW).toISOString(),
+        open_until: new Date(NOW + OPEN_MS).toISOString(),
+        probe_id: "run-a",
+        probe_until: new Date(NOW + 1000).toISOString(),
+        failing_key: "events:primary"
+      },
+      error: null
+    });
+    vi.mocked(createSupabaseServiceClient).mockResolvedValueOnce(half.client as never);
+    await finishCalendarCircuitProbe(BIZ, new Date(NOW));
+    expect(half.upserts[0]).toMatchObject({ state: "closed", failure_count: 0 });
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({ event: "calendar_circuit_closed", businessId: BIZ })
+    );
+
+    const stillOpen = db({
+      data: {
+        state: "open",
+        failure_count: 3,
+        failing_key: "events:primary"
+      },
+      error: null
+    });
+    vi.mocked(createSupabaseServiceClient).mockResolvedValueOnce(stillOpen.client as never);
+    await finishCalendarCircuitProbe(BIZ, new Date(NOW));
+    expect(stillOpen.upserts).toHaveLength(0);
+
+    vi.mocked(createSupabaseServiceClient).mockRejectedValueOnce("finish down");
+    await finishCalendarCircuitProbe(BIZ, new Date(NOW));
+    expect(logger.warn).toHaveBeenCalledWith(
+      "calendar circuit: probe finish failed",
+      expect.objectContaining({ error: "finish down" })
+    );
+    vi.mocked(createSupabaseServiceClient).mockRejectedValueOnce(new Error("finish boom"));
+    await finishCalendarCircuitProbe(BIZ, new Date(NOW));
+    expect(logger.warn).toHaveBeenCalledWith(
+      "calendar circuit: probe finish failed",
+      expect.objectContaining({ error: "finish boom" })
+    );
+  });
 
   it("does nothing without service credentials", async () => {
     await noteCalendarCircuitOutcome(BIZ, false, "events:primary", new Date(NOW));

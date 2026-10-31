@@ -333,6 +333,67 @@ describe("loadEventPageSnapshot", () => {
     expect(forced.claims[0]).toMatchObject({ force: true });
   });
 
+  it("does not treat a cached failure as the probe's live read", async () => {
+    const freshFail = row({
+      failed: true,
+      payload: { events: [], overflowed: false },
+      fetchedAt: "2026-10-31T11:59:30.000Z",
+      refreshUntil: "2026-10-31T12:00:00.050Z"
+    });
+    const { store, claims } = scriptStore({
+      reads: [freshFail, freshFail, freshFail, null],
+      claims: [false, true]
+    });
+    const live = vi.fn(async () => ({
+      events: [event({ id: "live-probe" })],
+      failed: false,
+      overflowed: false
+    }));
+    const page = await loadEventPageSnapshot({
+      businessId: BIZ,
+      provider: "google",
+      connectionId: "conn-probe",
+      calendarId: "primary",
+      timeMin: START,
+      timeMax: END,
+      deps: deps(store, { forceRefresh: true, waitMs: 20, pollMs: 10 }),
+      fetch: live
+    });
+    expect(live).toHaveBeenCalled();
+    expect(page.events[0]?.id).toBe("live-probe");
+    expect(claims[1]).toMatchObject({ force: true });
+  });
+
+  it("keeps a fresh success found after a probe loses the lease", async () => {
+    const freshFail = row({
+      failed: true,
+      fetchedAt: "2026-10-31T11:59:30.000Z",
+      refreshUntil: "2026-10-31T12:00:00.050Z"
+    });
+    const freshOk = row({
+      failed: false,
+      fetchedAt: "2026-10-31T11:59:30.000Z",
+      payload: {
+        events: [{ id: "cached-ok", title: "Visit", attendees: [], startIso: START, endIso: END }],
+        overflowed: false
+      }
+    });
+    const { store } = scriptStore({ reads: [freshFail, freshFail, freshOk], claims: [false] });
+    const live = vi.fn();
+    const page = await loadEventPageSnapshot({
+      businessId: BIZ,
+      provider: "google",
+      connectionId: "conn-after",
+      calendarId: "primary",
+      timeMin: START,
+      timeMax: END,
+      deps: deps(store, { forceRefresh: true, waitMs: 0, pollMs: 10 }),
+      fetch: live
+    });
+    expect(live).not.toHaveBeenCalled();
+    expect(page.events[0]?.id).toBe("cached-ok");
+  });
+
   it("gives up when the lease is held for the whole wait", async () => {
     const leased = row({ fetchedAt: null, refreshUntil: "2026-10-31T13:00:00.000Z" });
     const { store } = scriptStore({
