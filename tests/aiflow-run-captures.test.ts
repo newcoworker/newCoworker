@@ -504,29 +504,94 @@ describe("listAiFlowRunCaptures", () => {
     expect(admin.skipped_unrecognized).toBe(3);
   });
 
-  it("stops the folder walk at the list-call cap and says the list was cut short", async () => {
-    const folders = Array.from({ length: 12 }, (_, i) => ({
-      name: `step-${i}`,
-      id: null as null
-    }));
+  it("opens only the requested step of a long debug-max run", async () => {
+    const stepNames = Array.from({ length: 30 }, (_, i) => `step-${i}`);
+    stepNames.sort((a, b) => a.localeCompare(b));
     const tree: Record<string, Listed[]> = {
-      [ROOT]: [{ name: "step-99.jpg", id: "root-file", metadata: { size: 1 } }, ...folders]
+      [ROOT]: [
+        { name: "other", id: null },
+        ...stepNames.map((name) => ({ name, id: null as null }))
+      ]
     };
-    for (let i = 0; i < folders.length; i++) {
-      tree[`${ROOT}/step-${i}`] = [{ name: "shot.jpg", id: `s${i}`, metadata: { size: 1 } }];
+    tree[`${ROOT}/other`] = [{ name: "readme.txt", id: "r", metadata: { size: 1 } }];
+    for (let i = 0; i < 30; i++) {
+      tree[`${ROOT}/step-${i}`] = [
+        { name: "attempt-2", id: null },
+        { name: "attempt-10", id: null }
+      ];
+      for (const attempt of [2, 10]) {
+        tree[`${ROOT}/step-${i}/attempt-${attempt}`] = [
+          { name: "action-0-before.jpg", id: `b-${i}-${attempt}`, metadata: { size: 4 } },
+          { name: "action-0-after.html", id: `a-${i}-${attempt}`, metadata: { size: 5 } },
+          { name: "manifest.json", id: `m-${i}-${attempt}`, metadata: { size: 6 } }
+        ];
+      }
     }
     const storage = makeStorage({ tree });
     const out = await listAiFlowRunCaptures(
       BIZ,
       RUN,
-      { includeDebugMax: true },
+      { step: 23, includeDebugMax: true },
       storage.db as never
     );
-    expect(storage.list).toHaveBeenCalledTimes(8);
-    expect(storage.list).not.toHaveBeenCalledWith(`${ROOT}/step-7`, expect.anything());
+    expect(out.truncated_note).toBeNull();
+    expect(out.captures.every((c) => c.step === 23)).toBe(true);
+    expect(out.captures.map((c) => [c.attempt, c.action, c.phase, c.manifest_path != null])).toEqual([
+      [2, 0, "before", false],
+      [2, 0, "after", false],
+      [2, null, null, true],
+      [10, 0, "before", false],
+      [10, 0, "after", false],
+      [10, null, null, true]
+    ]);
+    expect(storage.list).toHaveBeenCalledWith(`${ROOT}/step-23`, expect.anything());
+    expect(storage.list).toHaveBeenCalledWith(`${ROOT}/step-23/attempt-2`, expect.anything());
+    expect(storage.list).toHaveBeenCalledWith(`${ROOT}/step-23/attempt-10`, expect.anything());
+    for (const skipped of [0, 2, 10, 22, 24, 29]) {
+      expect(storage.list).not.toHaveBeenCalledWith(`${ROOT}/step-${skipped}`, expect.anything());
+    }
+    expect(storage.list).not.toHaveBeenCalledWith(`${ROOT}/other`, expect.anything());
+
+    const tenant = makeStorage({ tree });
+    const hidden = await listAiFlowRunCaptures(
+      BIZ,
+      RUN,
+      { step: 23 },
+      tenant.db as never
+    );
+    expect(hidden.captures).toEqual([]);
+    expect(tenant.list).not.toHaveBeenCalledWith(`${ROOT}/step-23`, expect.anything());
+    expect(hidden.skipped_unrecognized).toBe(0);
+  });
+
+  it("without a step, cuts a long debug-max run after the lowest step numbers", async () => {
+    const stepNames = Array.from({ length: 40 }, (_, i) => `step-${i}`);
+    stepNames.sort((a, b) => a.localeCompare(b));
+    const tree: Record<string, Listed[]> = {
+      [ROOT]: stepNames.map((name) => ({ name, id: null as null }))
+    };
+    for (let i = 0; i < 40; i++) {
+      tree[`${ROOT}/step-${i}`] = [{ name: "attempt-1", id: null }];
+      tree[`${ROOT}/step-${i}/attempt-1`] = [
+        { name: "action-0-before.jpg", id: `b-${i}`, metadata: { size: 4 } }
+      ];
+    }
+    const storage = makeStorage({ tree });
+    const out = await listAiFlowRunCaptures(BIZ, RUN, { includeDebugMax: true }, storage.db as never);
+    const prefixes = storage.list.mock.calls.map((call) => String(call[0]));
+    const stepFolders = prefixes.filter((prefix) => prefix.startsWith(`${ROOT}/step-`));
+    expect(stepFolders.slice(0, 3)).toEqual([
+      `${ROOT}/step-0`,
+      `${ROOT}/step-0/attempt-1`,
+      `${ROOT}/step-1`
+    ]);
+    expect(stepFolders.indexOf(`${ROOT}/step-2`)).toBeLessThan(stepFolders.indexOf(`${ROOT}/step-10`));
+    expect(out.captures.map((c) => c.step)).toEqual(Array.from({ length: 31 }, (_, i) => i));
+    expect(out.captures.some((c) => c.step === 23)).toBe(true);
+    expect(out.captures.some((c) => c.step === 39)).toBe(false);
+    expect(storage.list).not.toHaveBeenCalledWith(`${ROOT}/step-39`, expect.anything());
+    expect(storage.list).toHaveBeenCalledTimes(64);
     expect(out.truncated_note).toBe("The capture list was cut short before every folder was read.");
-    expect(out.captures.some((c) => c.screenshot_path === `${ROOT}/step-99.jpg`)).toBe(true);
-    expect(out.skipped_unrecognized).toBe(7);
   });
 
   it("does not download page source that is missing a size or over 1 MB, and still caps a single step at 4 files", async () => {

@@ -150,12 +150,16 @@ const CAPTURE_SIGN_BATCH = 100;
 /** step-N/ then attempt-K/. Files live in the attempt folder. Do not go deeper. */
 const CAPTURE_LIST_MAX_DEPTH = 2;
 /**
- * Stop the folder walk after this many storage list calls. The cap is
- * checked before the next call, so a huge tree is not read in full.
+ * Stop the folder walk after this many storage list calls. Checked before
+ * the next call. A debug-max run costs one call for the run root, one per
+ * step folder, and one per attempt folder, so 8 was too small for a real
+ * run (step 23 never got opened). 64 covers a few dozen steps with a couple
+ * of attempts. Past that, the lowest step numbers are the ones already read.
  */
-const CAPTURE_LIST_MAX_CALLS = 8;
+const CAPTURE_LIST_MAX_CALLS = 64;
 /** Debug-max directories. Tenants do not open these. */
-const CAPTURE_DEBUG_DIR = /^(?:step|attempt)-\d+$/;
+const CAPTURE_STEP_DIR = /^step-(\d+)$/;
+const CAPTURE_ATTEMPT_DIR = /^attempt-(\d+)$/;
 const CAPTURE_LEGACY_NAME = /^step-(\d+)(?:-([A-Za-z0-9]+))?\.(jpg|html)$/;
 const CAPTURE_NESTED_NAME =
   /^step-(\d+)\/attempt-(\d+)\/action-(\d+)-(before|after)\.(jpg|html)$/;
@@ -1038,19 +1042,30 @@ export async function listAiFlowRunCaptures(
   };
 
   const walk = async (folder: string, relativeDir: string, depth: number): Promise<void> => {
-    if (truncated) return;
     const rows = await listPages(folder);
+    const pending: Array<{ name: string; index: number }> = [];
     for (const row of rows) {
       const name = safeStorageName(row.name);
       // Folders have a null id. They do not consume the object cap.
       if (row.id === null) {
+        if (!name) continue;
+        const stepDir = CAPTURE_STEP_DIR.exec(name);
+        const attemptDir = CAPTURE_ATTEMPT_DIR.exec(name);
+        const debugDir = stepDir !== null || attemptDir !== null;
         // step-N/ and attempt-K/ are debug max. Leaving them unopened means
         // a tenant's skipped count cannot reveal that those folders exist.
-        if (!includeDebugMax && name !== null && CAPTURE_DEBUG_DIR.test(name)) continue;
-        if (name && depth < CAPTURE_LIST_MAX_DEPTH) {
-          const nextDir = relativeDir ? `${relativeDir}/${name}` : name;
-          await walk(`${folder}/${name}`, nextDir, depth + 1);
-        }
+        if (!includeDebugMax && debugDir) continue;
+        // A requested step opens only that step folder, then its attempts.
+        // The other step folders are not listed.
+        if (stepFilter !== undefined && stepDir && Number(stepDir[1]) !== stepFilter) continue;
+        if (stepFilter !== undefined && !debugDir) continue;
+        if (depth >= CAPTURE_LIST_MAX_DEPTH) continue;
+        const index = stepDir
+          ? Number(stepDir[1])
+          : attemptDir
+            ? Number(attemptDir[1])
+            : Number.MAX_SAFE_INTEGER;
+        pending.push({ name, index });
         continue;
       }
       if (!name) {
@@ -1058,6 +1073,14 @@ export async function listAiFlowRunCaptures(
         continue;
       }
       files.push({ relative: relativeDir ? `${relativeDir}/${name}` : name, row });
+    }
+    // Text order is step-10 before step-2. Numeric order keeps the lowest
+    // steps when the call cap cuts the walk short.
+    pending.sort((a, b) => a.index - b.index);
+    for (const dir of pending) {
+      if (truncated) break;
+      const nextDir = relativeDir ? `${relativeDir}/${dir.name}` : dir.name;
+      await walk(`${folder}/${dir.name}`, nextDir, depth + 1);
     }
   };
   await walk(root, "", 0);

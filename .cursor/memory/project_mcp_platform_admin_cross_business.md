@@ -70,8 +70,11 @@ admin at aal2 receives those nested objects. Everyone else does not open
 the step-N or attempt-K folders, so a skipped-name count cannot reveal
 them. An admin email at aal1, or with no connector client, is in that
 everyone-else group even on a business they own. The folder walk stops
-after 8 storage list calls and says the list was cut short. Owners and
-managers still get the legacy files for their own business. Signing uses
+after 64 storage list calls. With no step, step folders are opened from
+the lowest number, so a cut keeps those. Passing step opens only that
+step folder and its attempts, which is how step 23 of a long HomeLight
+run is read. Owners and managers still get the legacy files for their
+own business. Signing uses
 `signAiFlowCapturePaths` (10-minute TTL), the same helper as the dashboard
 investigate view. The service-role key stays on the server. Staff is refused
 (`manage_aiflows`). A run whose row is for a different business than the one
