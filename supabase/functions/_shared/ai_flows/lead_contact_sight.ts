@@ -112,14 +112,11 @@ function realEmail(vars: Record<string, unknown>): string {
  * A lead we can file: a real name, plus a dialable phone or a real email.
  * Placeholders and a one-letter name are not enough.
  */
-function leadSightIdentity(
-  vars: Record<string, unknown> | null | undefined
-): LeadSightIdentity | null {
-  const bag = vars ?? {};
-  const name = realName(bag);
+function leadSightIdentity(vars: Record<string, unknown>): LeadSightIdentity | null {
+  const name = realName(vars);
   if (!name) return null;
-  const phone = realPhone(bag);
-  const email = realEmail(bag);
+  const phone = realPhone(vars);
+  const email = realEmail(vars);
   const key = phone || emailContactKey(email) || "";
   if (!key) return null;
   return { name, phone, email, key };
@@ -135,12 +132,10 @@ function tagsOf(row: ContactRow): string[] {
   return Array.isArray(row.tags) ? row.tags.filter((tag) => typeof tag === "string") : [];
 }
 
-function savedFrom(row: ContactRow, fallbackName: string): LeadSightResult {
-  const id = row.id ?? "";
-  if (!id) return { kind: "error", message: "contact row has no id" };
+function savedFrom(row: ContactRow & { id: string }, fallbackName: string): LeadSightResult {
   return {
     kind: "saved",
-    contactId: id,
+    contactId: row.id,
     name: (row.display_name ?? "").trim() || fallbackName,
     phone: (row.customer_e164 ?? "").trim(),
     email: (row.email ?? "").trim(),
@@ -154,6 +149,9 @@ async function findByPhone(
   phone: string
 ): Promise<ContactRow | null> {
   const filter = contactAliasOrFilter(phone);
+  // A dialable lead phone is a number key. contactAliasOrFilter returns null
+  // only for an email key, which this lookup never receives.
+  /* c8 ignore next */
   if (!filter) return null;
   const { data, error } = await supabase
     .from("contacts")
@@ -171,17 +169,16 @@ async function findByEmail(
   businessId: string,
   email: string
 ): Promise<ContactRow | null> {
+  // identity.email is already filter-safe, so the email: key exists.
   const key = emailContactKey(email);
-  if (key) {
-    const { data, error } = await supabase
-      .from("contacts")
-      .select(COLUMNS)
-      .eq("business_id", businessId)
-      .eq("customer_e164", key)
-      .maybeSingle();
-    if (error) throw error;
-    if (asRow(data)) return asRow(data);
-  }
+  const keyed = await supabase
+    .from("contacts")
+    .select(COLUMNS)
+    .eq("business_id", businessId)
+    .eq("customer_e164", key)
+    .maybeSingle();
+  if (keyed.error) throw keyed.error;
+  if (asRow(keyed.data)) return asRow(keyed.data);
   const { data, error } = await supabase.rpc("find_contact_by_lower_email", {
     p_business_id: businessId,
     p_email: email
@@ -206,8 +203,10 @@ async function fillEmptyFields(
   businessId: string,
   row: ContactRow,
   identity: LeadSightIdentity
-): Promise<ContactRow> {
-  if (!row.id || isStaffType(row)) return row;
+): Promise<ContactRow & { id: string }> {
+  // The caller already skipped a staff row and a row with no id.
+  /* c8 ignore next */
+  if (!row.id || isStaffType(row)) return row as ContactRow & { id: string };
   const patch: Record<string, string> = {};
   const manual = (row.name_source ?? "").trim().toLowerCase() === "manual";
   const current = (row.display_name ?? "").trim();
@@ -268,19 +267,20 @@ export async function saveLeadOnFirstSight(
     isStaff: (phone: string) => Promise<boolean>;
   }
 ): Promise<LeadSightResult> {
+  const vars = args.vars ?? {};
   const existing =
-    typeof args.vars[LEAD_CONTACT_ID_VAR] === "string" ? args.vars[LEAD_CONTACT_ID_VAR].trim() : "";
+    typeof vars[LEAD_CONTACT_ID_VAR] === "string" ? vars[LEAD_CONTACT_ID_VAR].trim() : "";
   if (existing) return { kind: "already", contactId: existing };
 
-  const identity = leadSightIdentity(args.vars);
+  const identity = leadSightIdentity(vars);
   if (!identity) return { kind: "waiting" };
 
   if (identity.phone) {
     const remembered =
-      typeof args.vars[STAFF_PHONE_VAR] === "string" ? args.vars[STAFF_PHONE_VAR].trim() : "";
+      typeof vars[STAFF_PHONE_VAR] === "string" ? vars[STAFF_PHONE_VAR].trim() : "";
     if (remembered === identity.phone) return { kind: "skipped", reason: "staff" };
     if (await args.isStaff(identity.phone)) {
-      args.vars[STAFF_PHONE_VAR] = identity.phone;
+      vars[STAFF_PHONE_VAR] = identity.phone;
       return { kind: "skipped", reason: "staff" };
     }
   }
@@ -291,7 +291,7 @@ export async function saveLeadOnFirstSight(
     if (!row && identity.email) row = await findByEmail(supabase, args.businessId, identity.email);
 
     if (row && isStaffType(row)) {
-      if (identity.phone) args.vars[STAFF_PHONE_VAR] = identity.phone;
+      if (identity.phone) vars[STAFF_PHONE_VAR] = identity.phone;
       return { kind: "skipped", reason: "staff" };
     }
 
@@ -309,13 +309,13 @@ export async function saveLeadOnFirstSight(
 
     if (!row?.id) return { kind: "error", message: "contact was not saved" };
     if (isStaffType(row)) {
-      if (identity.phone) args.vars[STAFF_PHONE_VAR] = identity.phone;
+      if (identity.phone) vars[STAFF_PHONE_VAR] = identity.phone;
       return { kind: "skipped", reason: "staff" };
     }
 
-    row = await fillEmptyFields(supabase, args.businessId, row, identity);
-    args.vars[LEAD_CONTACT_ID_VAR] = row.id;
-    return savedFrom(row, identity.name);
+    const filled = await fillEmptyFields(supabase, args.businessId, row, identity);
+    vars[LEAD_CONTACT_ID_VAR] = filled.id;
+    return savedFrom(filled, identity.name);
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
     return { kind: "error", message };

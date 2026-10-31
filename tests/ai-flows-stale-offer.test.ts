@@ -270,6 +270,61 @@ describe("staleOfferAckText", () => {
     expect(text).not.toContain("next one");
   });
 
+  it("drops a placeholder detail and a vars bag that is not an object", () => {
+    const amy = "+16026951142";
+    const routing = {
+      tried: [amy],
+      offered_log: [amy],
+      owner_fallback_at_ms: NOW - 60_000,
+      owner_fallback_e164: amy
+    };
+    const placeholders = classifyStaleOfferReply({
+      candidates: [
+        row({
+          routing,
+          context: {
+            routing,
+            vars: {
+              lead_name: 85132,
+              lead_first_name: "Patrick",
+              lead_phone: "none",
+              lead_email: "   ",
+              lead_address: null
+            }
+          }
+        })
+      ],
+      from: amy,
+      digit: "1",
+      nowMs: NOW,
+      windowMs: DAY_MS,
+      ownerE164s: [amy]
+    });
+    expect(placeholders).toMatchObject({
+      kind: "returned_to_sender",
+      leadName: "Patrick",
+      leadPhone: "",
+      leadEmail: "",
+      leadAddress: ""
+    });
+
+    const noVars = classifyStaleOfferReply({
+      candidates: [row({ routing, context: { routing } })],
+      from: amy,
+      digit: "1",
+      nowMs: NOW,
+      windowMs: DAY_MS,
+      ownerE164s: [amy]
+    });
+    expect(noVars).toMatchObject({
+      kind: "returned_to_sender",
+      leadName: "",
+      leadPhone: "",
+      leadEmail: "",
+      leadAddress: ""
+    });
+  });
+
   it("points at the dashboard when the fallback lead has no saved details", () => {
     const text = staleOfferAckText({
       runId: "r",

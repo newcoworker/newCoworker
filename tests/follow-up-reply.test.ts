@@ -1231,5 +1231,13 @@ describe("Patrick Dobbs follow-up (Oct 31 2026)", () => {
         contactExists: false
       })
     ).toBe("park");
+    expect(
+      planFollowUpForRun({
+        status: "done",
+        phone: "   ",
+        email: "",
+        contactExists: false
+      })
+    ).toBe("none");
   });
 });

@@ -13,9 +13,9 @@ type Row = {
   customer_e164: string;
   display_name: string | null;
   email: string | null;
-  tags: string[];
+  tags: string[] | null;
   type: string;
-  name_source: string;
+  name_source: string | null;
 };
 
 function fakeContacts(seed: Row[] = []) {
@@ -333,5 +333,464 @@ describe("saveLeadOnFirstSight", () => {
     expect(result.name).toBe("Other Business");
     expect(db.rows[0]?.display_name).toBe("Other Business");
     expect(db.rows[0]?.email).toBeNull();
+  });
+
+  it("waits when the run has no vars object", async () => {
+    const db = fakeContacts();
+    const waiting = await saveLeadOnFirstSight(db.api, {
+      businessId: BIZ_A,
+      vars: undefined as unknown as Record<string, unknown>,
+      isStaff: notStaff
+    });
+    expect(waiting.kind).toBe("waiting");
+    expect(db.rows).toHaveLength(0);
+  });
+
+  it("ignores an undialable phone and an unsafe email, and still files the real one", async () => {
+    const byEmail = fakeContacts();
+    const filed = await saveLeadOnFirstSight(byEmail.api, {
+      businessId: BIZ_A,
+      vars: { lead_name: "Patrick Dobbs", lead_phone: "call me", lead_email: "dobbs.3@hotmail.com" },
+      isStaff: notStaff
+    });
+    expect(filed.kind).toBe("saved");
+    expect(byEmail.rows[0]?.customer_e164).toBe("email:dobbs.3@hotmail.com");
+
+    const byPhone = fakeContacts();
+    const phone = await saveLeadOnFirstSight(byPhone.api, {
+      businessId: BIZ_A,
+      vars: { lead_name: "Patrick Dobbs", lead_phone: "+19709855973", lead_email: "not an email" },
+      isStaff: notStaff
+    });
+    expect(phone.kind).toBe("saved");
+    expect(byPhone.rows[0]?.customer_e164).toBe("+19709855973");
+    expect(byPhone.rows[0]?.email).toBeNull();
+  });
+
+  it("skips a staff contact, remembers the number, and does not ask again", async () => {
+    const db = fakeContacts([
+      {
+        id: "owner-row",
+        business_id: BIZ_A,
+        customer_e164: "+16026951142",
+        display_name: "Amy Laidlaw",
+        email: null,
+        tags: null,
+        type: "owner",
+        name_source: "auto"
+      }
+    ]);
+    const vars: Record<string, unknown> = { lead_name: "Amy Laidlaw", lead_phone: "+16026951142" };
+    let staffChecks = 0;
+    const isStaff = async () => {
+      staffChecks += 1;
+      return false;
+    };
+    const first = await saveLeadOnFirstSight(db.api, { businessId: BIZ_A, vars, isStaff });
+    const second = await saveLeadOnFirstSight(db.api, { businessId: BIZ_A, vars, isStaff });
+    expect(first).toEqual({ kind: "skipped", reason: "staff" });
+    expect(second).toEqual({ kind: "skipped", reason: "staff" });
+    expect(staffChecks).toBe(1);
+    expect(vars.__lead_contact_staff_phone).toBe("+16026951142");
+    expect(db.rows).toHaveLength(1);
+  });
+
+  it("skips an employee found by email when the lead has no phone", async () => {
+    const db = fakeContacts([
+      {
+        id: "emp-row",
+        business_id: BIZ_A,
+        customer_e164: "+16026951142",
+        display_name: "Amy Laidlaw",
+        email: "amy@example.com",
+        tags: [],
+        type: "employee",
+        name_source: "auto"
+      }
+    ]);
+    const vars: Record<string, unknown> = { lead_name: "Amy Laidlaw", lead_email: "amy@example.com" };
+    const skipped = await saveLeadOnFirstSight(db.api, { businessId: BIZ_A, vars, isStaff: notStaff });
+    expect(skipped).toEqual({ kind: "skipped", reason: "staff" });
+    expect(vars.__lead_contact_staff_phone).toBeUndefined();
+  });
+
+  it("replaces an automatic initial with the full name and leaves a set email", async () => {
+    const db = fakeContacts([
+      {
+        id: "abbr",
+        business_id: BIZ_A,
+        customer_e164: "+19709855973",
+        display_name: "P. Dobbs",
+        email: "dobbs.3@hotmail.com",
+        tags: ["Keep", 1 as unknown as string],
+        type: "customer",
+        name_source: null
+      }
+    ]);
+    const saved = await saveLeadOnFirstSight(db.api, {
+      businessId: BIZ_A,
+      vars: { lead_name: "Patrick Dobbs", lead_phone: "+19709855973" },
+      isStaff: notStaff
+    });
+    expect(saved).toMatchObject({ kind: "saved", name: "Patrick Dobbs", email: "dobbs.3@hotmail.com" });
+    expect(db.rows[0]?.display_name).toBe("Patrick Dobbs");
+    expect(db.rows[0]?.email).toBe("dobbs.3@hotmail.com");
+  });
+
+  it("fills a blank automatic name", async () => {
+    const db = fakeContacts([
+      {
+        id: "blank",
+        business_id: BIZ_A,
+        customer_e164: "+19709855973",
+        display_name: null,
+        email: null,
+        tags: [],
+        type: "customer",
+        name_source: "auto"
+      }
+    ]);
+    const saved = await saveLeadOnFirstSight(db.api, {
+      businessId: BIZ_A,
+      vars: { lead_name: "Patrick Dobbs", lead_phone: "+19709855973", lead_email: "dobbs.3@hotmail.com" },
+      isStaff: notStaff
+    });
+    expect(saved).toMatchObject({ kind: "saved", name: "Patrick Dobbs", phone: "+19709855973" });
+    expect(db.rows[0]?.display_name).toBe("Patrick Dobbs");
+    expect(db.rows[0]?.email).toBe("dobbs.3@hotmail.com");
+  });
+});
+
+function scripted(steps: Array<{ data?: unknown; error?: unknown }>) {
+  let i = 0;
+  const take = () => Promise.resolve(steps[i++] ?? { data: null, error: { message: "no scripted step" } });
+  return {
+    from() {
+      const builder: Record<string, unknown> = {};
+      const chain = () => builder;
+      for (const name of ["select", "eq", "or", "limit", "insert", "update"]) builder[name] = chain;
+      builder.maybeSingle = () => take();
+      builder.then = (resolve: (value: unknown) => unknown, reject?: (reason: unknown) => unknown) =>
+        take().then(resolve, reject);
+      return builder;
+    },
+    rpc() {
+      return take();
+    }
+  };
+}
+
+const customer = {
+  id: "row-1",
+  display_name: "Patrick Dobbs",
+  customer_e164: "+19709855973",
+  email: "dobbs.3@hotmail.com",
+  tags: ["Keep"],
+  type: "customer",
+  name_source: "auto"
+};
+
+describe("saveLeadOnFirstSight failures", () => {
+  const vars = { lead_name: "Patrick Dobbs", lead_phone: "+19709855973", lead_email: "dobbs.3@hotmail.com" };
+
+  it("reports a lookup error, including one that is not an Error", async () => {
+    const asError = await saveLeadOnFirstSight(scripted([{ data: null, error: new Error("db down") }]), {
+      businessId: BIZ_A,
+      vars: { ...vars },
+      isStaff: notStaff
+    });
+    expect(asError).toEqual({ kind: "error", message: "db down" });
+
+    const asString = await saveLeadOnFirstSight(scripted([{ data: null, error: "db down" }]), {
+      businessId: BIZ_A,
+      vars: { ...vars },
+      isStaff: notStaff
+    });
+    expect(asString).toEqual({ kind: "error", message: "db down" });
+  });
+
+  it("reports an email-key lookup error and a lowercase-email lookup error", async () => {
+    const keyError = await saveLeadOnFirstSight(scripted([{ data: null, error: new Error("key down") }]), {
+      businessId: BIZ_A,
+      vars: { lead_name: "Patrick Dobbs", lead_email: "dobbs.3@hotmail.com" },
+      isStaff: notStaff
+    });
+    expect(keyError).toEqual({ kind: "error", message: "key down" });
+
+    const rpcError = await saveLeadOnFirstSight(
+      scripted([
+        { data: null, error: null },
+        { data: null, error: new Error("rpc down") }
+      ]),
+      {
+        businessId: BIZ_A,
+        vars: { lead_name: "Patrick Dobbs", lead_email: "dobbs.3@hotmail.com" },
+        isStaff: notStaff
+      }
+    );
+    expect(rpcError).toEqual({ kind: "error", message: "rpc down" });
+  });
+
+  it("accepts a contact row that is not a list and a row that is not an object", async () => {
+    const objectRpc = await saveLeadOnFirstSight(
+      scripted([
+        { data: null, error: null },
+        { data: customer, error: null }
+      ]),
+      {
+        businessId: BIZ_A,
+        vars: { lead_name: "Patrick Dobbs", lead_email: "dobbs.3@hotmail.com" },
+        isStaff: notStaff
+      }
+    );
+    expect(objectRpc).toMatchObject({ kind: "saved", contactId: "row-1" });
+
+    const notObject = await saveLeadOnFirstSight(
+      scripted([
+        { data: 1, error: null },
+        { data: customer, error: null }
+      ]),
+      {
+        businessId: BIZ_A,
+        vars: { lead_name: "Patrick Dobbs", lead_phone: "+19709855973" },
+        isStaff: notStaff
+      }
+    );
+    expect(notObject).toMatchObject({ kind: "saved", contactId: "row-1", name: "Patrick Dobbs" });
+  });
+
+  it("ignores a lookup row with no id and keeps a blank manual name", async () => {
+    const blankManual = {
+      id: "blank-manual",
+      display_name: null,
+      customer_e164: null,
+      email: "dobbs.3@hotmail.com",
+      tags: [],
+      type: null,
+      name_source: "manual"
+    };
+    const kept = await saveLeadOnFirstSight(
+      scripted([
+        { data: null, error: null },
+        { data: blankManual, error: null }
+      ]),
+      {
+        businessId: BIZ_A,
+        vars: { lead_name: "Patrick Dobbs", lead_email: "dobbs.3@hotmail.com" },
+        isStaff: notStaff
+      }
+    );
+    expect(kept).toMatchObject({
+      kind: "saved",
+      contactId: "blank-manual",
+      name: "Patrick Dobbs",
+      phone: "",
+      email: "dobbs.3@hotmail.com"
+    });
+
+    const skippedId = await saveLeadOnFirstSight(
+      scripted([
+        { data: { display_name: "Nobody" }, error: null },
+        { data: customer, error: null }
+      ]),
+      {
+        businessId: BIZ_A,
+        vars: { lead_name: "Patrick Dobbs", lead_phone: "+19709855973" },
+        isStaff: notStaff
+      }
+    );
+    expect(skippedId).toMatchObject({ kind: "saved", contactId: "row-1" });
+  });
+
+  it("says the contact was not saved when the insert returns nothing", async () => {
+    const missing = await saveLeadOnFirstSight(
+      scripted([
+        { data: null, error: null },
+        { data: null, error: null }
+      ]),
+      {
+        businessId: BIZ_A,
+        vars: { lead_name: "Patrick Dobbs", lead_phone: "+19709855973" },
+        isStaff: notStaff
+      }
+    );
+    expect(missing).toEqual({ kind: "error", message: "contact was not saved" });
+  });
+
+  it("reports an insert error that is not a duplicate", async () => {
+    const failed = await saveLeadOnFirstSight(
+      scripted([
+        { data: null, error: null },
+        { data: null, error: Object.assign(new Error("missing"), { code: "42P01" }) }
+      ]),
+      {
+        businessId: BIZ_A,
+        vars: { lead_name: "Patrick Dobbs", lead_phone: "+19709855973" },
+        isStaff: notStaff
+      }
+    );
+    expect(failed).toEqual({ kind: "error", message: "missing" });
+  });
+
+  it("reports an update error", async () => {
+    const failed = await saveLeadOnFirstSight(
+      scripted([
+        { data: { ...customer, display_name: null, email: null }, error: null },
+        { data: null, error: new Error("update failed") }
+      ]),
+      {
+        businessId: BIZ_A,
+        vars: { ...vars },
+        isStaff: notStaff
+      }
+    );
+    expect(failed).toEqual({ kind: "error", message: "update failed" });
+  });
+
+  it("skips a staff row that won the insert race, with or without a phone", async () => {
+    const staff = { ...customer, type: "employee", display_name: "Amy Laidlaw" };
+    const withPhone = await saveLeadOnFirstSight(
+      scripted([
+        { data: null, error: null },
+        { data: null, error: { code: "23505", message: "duplicate" } },
+        { data: staff, error: null }
+      ]),
+      {
+        businessId: BIZ_A,
+        vars: { lead_name: "Amy Laidlaw", lead_phone: "+16026951142" },
+        isStaff: notStaff
+      }
+    );
+    expect(withPhone).toEqual({ kind: "skipped", reason: "staff" });
+
+    const emailOnlyVars: Record<string, unknown> = {
+      lead_name: "Amy Laidlaw",
+      lead_email: "amy@example.com"
+    };
+    const emailOnly = await saveLeadOnFirstSight(
+      scripted([
+        { data: null, error: null },
+        { data: [], error: null },
+        { data: null, error: { code: "23505", message: "duplicate" } },
+        { data: null, error: null },
+        { data: [staff], error: null }
+      ]),
+      { businessId: BIZ_A, vars: emailOnlyVars, isStaff: notStaff }
+    );
+    expect(emailOnly).toEqual({ kind: "skipped", reason: "staff" });
+    expect(emailOnlyVars.__lead_contact_staff_phone).toBeUndefined();
+  });
+});
+
+describe("applyPastedContactIdentity", () => {
+  it("leaves a manual name and an existing email untouched", async () => {
+    let updates = 0;
+    const db = {
+      from() {
+        updates += 1;
+        throw new Error("no update");
+      }
+    };
+    const result = await applyPastedContactIdentity(db, {
+      businessId: BIZ_A,
+      row: {
+        id: "manual-1",
+        display_name: "Pat D.",
+        customer_e164: "+19709855973",
+        email: "dobbs.3@hotmail.com",
+        tags: ["Keep"],
+        type: "customer",
+        name_source: "manual"
+      },
+      name: "Patrick Dobbs",
+      email: "other@example.com"
+    });
+    expect(result).toMatchObject({ contactId: "manual-1", name: "Pat D.", phone: "+19709855973", tags: ["Keep"] });
+    expect(updates).toBe(0);
+  });
+
+  it("writes a blank name and skips a row with no id", async () => {
+    const db = fakeContacts();
+    const named = await applyPastedContactIdentity(db.api, {
+      businessId: BIZ_A,
+      row: {
+        id: "blank",
+        display_name: null,
+        customer_e164: null,
+        email: "dobbs.3@hotmail.com",
+        tags: null,
+        type: "customer",
+        name_source: null
+      },
+      name: "Patrick Dobbs",
+      email: ""
+    });
+    expect(named).toMatchObject({ contactId: "blank", name: "Patrick Dobbs", phone: "", tags: [] });
+
+    const noId = await applyPastedContactIdentity(db.api, {
+      businessId: BIZ_A,
+      row: {
+        display_name: null,
+        customer_e164: null,
+        email: null,
+        tags: [],
+        type: "customer",
+        name_source: "auto"
+      },
+      name: "Patrick Dobbs",
+      email: "dobbs.3@hotmail.com"
+    });
+    expect(noId.contactId).toBe("");
+    expect(noId.name).toBe("Patrick Dobbs");
+  });
+
+  it("upgrades an initial and refuses an unsafe email", async () => {
+    const db = fakeContacts([
+      {
+        id: "abbr",
+        business_id: BIZ_A,
+        customer_e164: "+19709855973",
+        display_name: "P. Dobbs",
+        email: "dobbs.3@hotmail.com",
+        tags: [],
+        type: "customer",
+        name_source: "auto"
+      }
+    ]);
+    const result = await applyPastedContactIdentity(db.api, {
+      businessId: BIZ_A,
+      row: {
+        id: "abbr",
+        display_name: "P. Dobbs",
+        customer_e164: "+19709855973",
+        email: "dobbs.3@hotmail.com",
+        tags: [],
+        type: "customer",
+        name_source: "auto"
+      },
+      name: "Patrick Dobbs",
+      email: "not an email"
+    });
+    expect(result.name).toBe("Patrick Dobbs");
+    expect(db.rows[0]?.display_name).toBe("Patrick Dobbs");
+    expect(db.rows[0]?.email).toBe("dobbs.3@hotmail.com");
+  });
+
+  it("reports a failed name update", async () => {
+    await expect(
+      applyPastedContactIdentity(scripted([{ error: new Error("update failed") }]), {
+        businessId: BIZ_A,
+        row: {
+          id: "blank",
+          display_name: null,
+          email: null,
+          tags: [],
+          type: "customer",
+          name_source: "auto"
+        },
+        name: "Patrick Dobbs",
+        email: "dobbs.3@hotmail.com"
+      })
+    ).rejects.toThrow("update failed");
   });
 });

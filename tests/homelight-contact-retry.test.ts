@@ -408,6 +408,40 @@ describe("HomeLight contact browse fallback and resume", () => {
         lead_address: "12357 N Hohokam Rd, Florence, AZ 85132"
       })
     ).toBe(true);
+    absorbHomeLightContactFacts(partial, null);
+    absorbHomeLightContactFacts(partial, { lead_phone: 5 as unknown as string });
+    expect(partial.lead_phone).toBe("+19709855973");
+    expect(contactExhaustedDespitePresentFacts(null)).toBe(false);
+    expect(contactExhaustedDespitePresentFacts(undefined)).toBe(false);
+    expect(contactExhaustedDespitePresentFacts({})).toBe(false);
+    expect(
+      contactExhaustedDespitePresentFacts({
+        lead_phone: "call me",
+        lead_email: "dobbs.3@hotmail.com",
+        lead_address: "12357 N Hohokam Rd, Florence, AZ 85132"
+      })
+    ).toBe(false);
+    expect(
+      contactExhaustedDespitePresentFacts({
+        lead_phone: "+19709855973",
+        lead_email: "not-an-email",
+        lead_address: "12357 N Hohokam Rd, Florence, AZ 85132"
+      })
+    ).toBe(false);
+    expect(
+      contactExhaustedDespitePresentFacts({
+        lead_phone: "+19709855973",
+        lead_email: "a@nodot",
+        lead_address: "12357 N Hohokam Rd, Florence, AZ 85132"
+      })
+    ).toBe(false);
+    expect(
+      contactExhaustedDespitePresentFacts({
+        lead_phone: 5 as unknown as string,
+        lead_email: "dobbs.3@hotmail.com",
+        lead_address: "12357 N Hohokam Rd, Florence, AZ 85132"
+      })
+    ).toBe(false);
 
     const quiet = homeLightContactExhaustedLog({ vars: null, attempt: 0 });
     expect(quiet).toContain("Phone: none");
