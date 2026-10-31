@@ -12,3 +12,5 @@ AiFlow drip spacing (`definition.drip.intervalMinutes`) anchors on queued step-0
 A slot further out than queued-count times the interval, plus 15 minutes, measured from now or the next open window, is ignored.
 
 Disabling a flow cancels its queued step-0 runs (`cancelQueuedFlowRuns`, reason `flow_disabled`). `repace_flow_drip` and `POST /api/aiflows/[id]/repace` rebuild every queued step-0 run that is not a follow-up hold, and stamp `drip_slot_at` on each rewrite. `cancel_queued_flow_runs` and `POST /api/aiflows/[id]/cancel-queued` cancel queued step-0 runs. `include_in_flight` / `includeInFlight` also cancels queued runs past step 0.
+
+The BA Fitness backfill is `scripts/oneshot/bafitness-repace-drip.ts`. It calls `repaceFlowDrip` only while a queued step-0 row is unmarked or past the cap. Merge does not apply it.

@@ -187,3 +187,12 @@ the row, so a later connect would start the switch back on.
   then the same command with `--apply`. Merging does not write the rows.
 - `mint-kin-zapier-key.ts` minted the Zapier key (shared script, not
   BA-specific). The plaintext was shown once and is not stored here.
+- `bafitness-repace-drip.ts` rebuilds queued step-0 sends on Weightloss
+  Champion Text Follow-up (`f8467dcd-307c-4fca-82d9-73cacdc3a050`) by calling
+  `repaceFlowDrip`, the same function as `POST /api/aiflows/[id]/repace`.
+  It runs only when a queued step-0 row has no `drip_slot_at` or the marker
+  is past the queue cap. A second run does not move slots that are already
+  inside that cap. The step-2 hold is not in the rewrite. Dry-run by
+  default. Merge does not apply it.
+  `npx tsx scripts/oneshot/bafitness-repace-drip.ts --business d2d421a8-47ef-4a1d-b8af-7e86a02a95f1 --flow f8467dcd-307c-4fca-82d9-73cacdc3a050`
+  then the same command with `--apply`.
