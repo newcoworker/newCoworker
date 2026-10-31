@@ -796,9 +796,6 @@ describe("ai flow queue health predicates", () => {
       await client.query("begin");
       await client.query("grant select, insert, update on public.ai_flow_runs to authenticated");
       await client.query(
-        "grant execute on function public.stamp_ai_flow_run_queued_since() to authenticated"
-      );
-      await client.query(
         `create policy queue_health_itest_auth_write on public.ai_flow_runs
          for all to authenticated using (true) with check (true)`
       );
@@ -855,4 +852,209 @@ describe("ai flow queue health predicates", () => {
       await client.end();
     }
   });
+
+  it("backfills queued_since as a non-superuser without firing revision or updated_at", async () => {
+    const url = process.env.ITEST_DB_URL;
+    if (!url) throw new Error("ITEST_DB_URL is not set");
+    const biz = await seedBusiness(db, "Queue health backfill role");
+    const flowId = await createFlow(db, biz, DEF);
+    const client = new Client({ connectionString: url });
+    await client.connect();
+    const role = "queue_health_itest_writer";
+    // Rows inserted after the stamp trigger already have queued_since, so
+    // this is the migration's assignment without the null filter. The
+    // filter is what the migration uses to find pre-trigger rows.
+    const stamp = `
+      update public.ai_flow_runs
+      set queued_since = greatest(
+        created_at,
+        updated_at,
+        case
+          when earliest_claim_at is not null and earliest_claim_at <= pg_catalog.now()
+            then earliest_claim_at
+          else null
+        end
+      )
+      where id = $1
+        and status = 'queued'
+      returning revision, updated_at
+    `;
+    try {
+      const existing = await client.query("select 1 from pg_roles where rolname = $1", [role]);
+      if ((existing.rowCount ?? 0) > 0) {
+        await client.query(`revoke all privileges on table public.ai_flow_runs from ${role}`);
+        await client.query(`drop role ${role}`);
+      }
+      // BYPASSRLS matches a migration role that owns the table: row policies
+      // do not apply. rolsuper stays false, so the replication parameter is
+      // still denied. Local CI connects as a superuser and would hide that.
+      await client.query(`create role ${role} nosuperuser bypassrls nologin`);
+      const inserted = await client.query<{ id: string; revision: number; updated_at: string }>(
+        `insert into public.ai_flow_runs (flow_id, business_id, status, current_step, context)
+         values ($1, $2, 'queued', 0, '{}'::jsonb)
+         returning id, revision, updated_at`,
+        [flowId, biz]
+      );
+      const runId = inserted.rows[0]?.id;
+      const before = inserted.rows[0];
+      expect(runId).toBeTruthy();
+      if (!before) throw new Error("queued run was not inserted");
+
+      await client.query("begin");
+      await client.query(`grant select, update on public.ai_flow_runs to ${role}`);
+      const attrs = await client.query<{ rolsuper: boolean; can_set: boolean }>(
+        `select rolsuper,
+                has_parameter_privilege($1, 'session_replication_role', 'SET') as can_set
+         from pg_roles
+         where rolname = $1`,
+        [role]
+      );
+      expect(attrs.rows[0]?.rolsuper).toBe(false);
+      expect(attrs.rows[0]?.can_set).toBe(false);
+
+      await client.query("savepoint replica_denied");
+      await client.query(`set local role ${role}`);
+      let denied = false;
+      try {
+        await client.query("set local session_replication_role = replica");
+      } catch (err) {
+        denied = true;
+        expect(pgErrorCode(err)).toBe("42501");
+        await client.query("rollback to savepoint replica_denied");
+      }
+      expect(denied).toBe(true);
+
+      await client.query(`set local role ${role}`);
+      const control = await client.query<{ revision: number; updated_at: string }>(stamp, [runId]);
+      expect(control.rowCount).toBe(1);
+      expect(Number(control.rows[0]?.revision)).toBe(Number(before.revision) + 1);
+      expect(new Date(control.rows[0]?.updated_at ?? "").getTime()).not.toBe(
+        new Date(before.updated_at).getTime()
+      );
+
+      await client.query("set local app.skip_row_triggers = 'on'");
+      const skipped = await client.query<{ revision: number; updated_at: string }>(stamp, [runId]);
+      expect(skipped.rowCount).toBe(1);
+      expect(Number(skipped.rows[0]?.revision)).toBe(Number(control.rows[0]?.revision));
+      expect(new Date(skipped.rows[0]?.updated_at ?? "").getTime()).toBe(
+        new Date(control.rows[0]?.updated_at ?? "").getTime()
+      );
+      await client.query("rollback");
+    } finally {
+      try {
+        await client.query("rollback");
+      } catch {
+        // The connection may already be idle.
+      }
+      try {
+        const existing = await client.query("select 1 from pg_roles where rolname = $1", [role]);
+        if ((existing.rowCount ?? 0) > 0) {
+          await client.query(`revoke all privileges on table public.ai_flow_runs from ${role}`);
+          await client.query(`drop role ${role}`);
+        }
+      } finally {
+        await client.end();
+      }
+    }
+  });
+
+  it("hides the sweep lease from authenticated and leaves it readable by service_role", async () => {
+    const url = process.env.ITEST_DB_URL;
+    if (!url) throw new Error("ITEST_DB_URL is not set");
+    const client = new Client({ connectionString: url });
+    await client.connect();
+    try {
+      const rel = await client.query<{ enabled: boolean }>(
+        `select c.relrowsecurity as enabled
+         from pg_class c
+         join pg_namespace n on n.oid = c.relnamespace
+         where n.nspname = 'public' and c.relname = 'ai_flow_queue_health_sweep'`
+      );
+      expect(rel.rows[0]?.enabled).toBe(true);
+      const policies = await client.query(
+        `select policyname from pg_policies
+         where schemaname = 'public' and tablename = 'ai_flow_queue_health_sweep'`
+      );
+      expect(policies.rows).toHaveLength(0);
+      const grants = await client.query<{ grantee: string; privilege_type: string }>(
+        `select case when a.grantee = 0 then 'PUBLIC' else r.rolname end as grantee,
+                a.privilege_type
+         from pg_class c
+         join pg_namespace n on n.oid = c.relnamespace
+         cross join lateral aclexplode(c.relacl) as a
+         left join pg_roles r on r.oid = a.grantee
+         where n.nspname = 'public' and c.relname = 'ai_flow_queue_health_sweep'`
+      );
+      const grantees = new Set(grants.rows.map((row) => row.grantee));
+      expect(grantees.has("anon")).toBe(false);
+      expect(grantees.has("authenticated")).toBe(false);
+      expect(grantees.has("PUBLIC")).toBe(false);
+      const servicePrivs = new Set(
+        grants.rows.filter((row) => row.grantee === "service_role").map((row) => row.privilege_type)
+      );
+      for (const privilege of ["DELETE", "INSERT", "SELECT", "UPDATE"]) {
+        expect(servicePrivs.has(privilege)).toBe(true);
+      }
+
+      const owner = await client.query("select id from public.ai_flow_queue_health_sweep");
+      expect(owner.rows).toHaveLength(1);
+
+      await client.query("begin");
+      await client.query("set local role service_role");
+      const asService = await client.query("select id from public.ai_flow_queue_health_sweep");
+      expect(asService.rows).toHaveLength(1);
+      await client.query("reset role");
+
+      // Grants without a policy must still hide the row. A missing grant
+      // would fail the select with permission denied and would not prove
+      // row security.
+      await client.query(
+        "grant select, insert, update, delete on public.ai_flow_queue_health_sweep to authenticated"
+      );
+      await client.query("set local role authenticated");
+      const hidden = await client.query("select id from public.ai_flow_queue_health_sweep");
+      expect(hidden.rows).toHaveLength(0);
+      const updated = await client.query(
+        "update public.ai_flow_queue_health_sweep set holder = 'queue-health-itest' where id = 1"
+      );
+      expect(updated.rowCount).toBe(0);
+      const deleted = await client.query(
+        "delete from public.ai_flow_queue_health_sweep where id = 1"
+      );
+      expect(deleted.rowCount).toBe(0);
+      await client.query("savepoint lease_insert");
+      let writeErr: unknown = null;
+      try {
+        await client.query("insert into public.ai_flow_queue_health_sweep (id) values (1)");
+      } catch (err) {
+        writeErr = err;
+        await client.query("rollback to savepoint lease_insert");
+      }
+      expect(pgErrorCode(writeErr)).toBe("42501");
+      expect(pgErrorMessage(writeErr).toLowerCase()).toContain("row-level security");
+      await client.query("rollback");
+    } finally {
+      try {
+        await client.query("rollback");
+      } catch {
+        // The connection may already be idle.
+      }
+      await client.end();
+    }
+  });
 });
+
+function pgErrorCode(err: unknown): string | undefined {
+  if (typeof err === "object" && err !== null && "code" in err) {
+    const code = (err as { code?: unknown }).code;
+    return typeof code === "string" ? code : undefined;
+  }
+  return undefined;
+}
+
+function pgErrorMessage(err: unknown): string {
+  if (typeof err === "object" && err !== null && "message" in err) {
+    return String((err as { message?: unknown }).message ?? "");
+  }
+  return "";
+}

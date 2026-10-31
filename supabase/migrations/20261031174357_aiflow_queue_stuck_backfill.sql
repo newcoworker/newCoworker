@@ -21,17 +21,54 @@
 -- earliest_claim_at is not copied in: queued_since is a floor, and a
 -- future floor would keep a released run looking unclaimable.
 --
--- session_replication_role = replica skips user triggers for this
--- transaction without DISABLE TRIGGER. DISABLE TRIGGER takes SHARE ROW
--- EXCLUSIVE and would block every write to ai_flow_runs until commit,
--- up to the statement timeout. Replica mode does not take that lock.
--- The stamp trigger is off too, so this UPDATE writes queued_since
--- itself. Revision and updated_at triggers are off, so in-flight workers
--- keep the revision they are holding. SET LOCAL ends with the transaction.
+-- The production migration role is not a superuser, so it cannot flip a
+-- built-in parameter to skip triggers, and a table-level trigger lock
+-- would block every write to ai_flow_runs until this file commits. The
+-- revision and updated_at functions return immediately when the custom
+-- setting app.skip_row_triggers is on. A custom setting needs no extra
+-- privilege. SET LOCAL ends with the transaction. The stamp trigger stays
+-- on. This UPDATE writes queued_since itself, and the stamp keeps that
+-- value when it differs from the previous null. Revision stays put, so an
+-- in-flight worker keeps the revision it is holding. updated_at stays put,
+-- so the expression below still reads the pre-backfill touch time.
 
 set local lock_timeout = '5s';
 set local statement_timeout = '120s';
-set local session_replication_role = replica;
+
+create or replace function public.bump_ai_flow_runs_revision()
+returns trigger
+language plpgsql
+set search_path = pg_catalog, public
+as $$
+begin
+  -- Unset is null, so a normal update still bumps. Only the backfill
+  -- turns the setting on, and only for its own transaction.
+  if pg_catalog.current_setting('app.skip_row_triggers', true) = 'on' then
+    return new;
+  end if;
+  new.revision := old.revision + 1;
+  return new;
+end;
+$$;
+
+create or replace function public.tg_ai_flows_touch_updated_at()
+returns trigger
+language plpgsql
+set search_path = pg_catalog, public
+as $$
+begin
+  if pg_catalog.current_setting('app.skip_row_triggers', true) = 'on' then
+    return new;
+  end if;
+  new.updated_at := pg_catalog.now();
+  return new;
+end;
+$$;
+
+alter function public.bump_ai_flow_runs_revision() set search_path = pg_catalog, public;
+alter function public.tg_ai_flows_touch_updated_at() set search_path = pg_catalog, public;
+
+set local app.skip_row_triggers = 'on';
 
 update public.ai_flow_runs
 set queued_since = greatest(
@@ -45,5 +82,3 @@ set queued_since = greatest(
 )
 where status = 'queued'
   and queued_since is null;
-
-set local session_replication_role = origin;

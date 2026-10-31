@@ -858,7 +858,12 @@ describe("sweepQueueHealth", () => {
     expect(backfill.name > ddl.name).toBe(true);
     expect(backfill.sql).toContain("set local lock_timeout = '5s'");
     expect(backfill.sql).toContain("set local statement_timeout");
-    expect(backfill.sql).toContain("session_replication_role = replica");
+    expect(backfill.sql).toContain("set local app.skip_row_triggers = 'on'");
+    expect(backfill.sql).toContain("bump_ai_flow_runs_revision");
+    expect(backfill.sql).toContain("tg_ai_flows_touch_updated_at");
+    const skips =
+      backfill.sql.split("current_setting('app.skip_row_triggers', true) = 'on'").length - 1;
+    expect(skips).toBe(2);
     const backfillSql = backfill.sql
       .split("\n")
       .filter((line) => !line.trim().startsWith("--"))
@@ -886,6 +891,14 @@ describe("sweepQueueHealth", () => {
     expect(index.sql).toContain("idx_system_logs_created");
     expect(index.sql).toContain("ai_flow_runs_queued_claimable_idx");
     expect(index.sql).toContain("system_logs_queue_health_event_idx");
+  });
+
+  it("never sets session_replication_role in a migration", () => {
+    const dir = join(__dirname, "../supabase/migrations");
+    const hits = readdirSync(dir)
+      .filter((name) => name.endsWith(".sql"))
+      .filter((name) => readFileSync(join(dir, name), "utf8").includes("session_replication_role"));
+    expect(hits).toEqual([]);
   });
 
   it("uses the default clock and client when the caller passes neither", async () => {
