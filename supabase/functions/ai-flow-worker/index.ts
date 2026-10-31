@@ -1289,7 +1289,7 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
     ) {
       const nowMs = Date.now();
       const bulkWait = await bulkCalendarBackoff(supabase, run, scope.trigger, nowMs);
-      if (bulkWait !== null) {
+      if (typeof bulkWait === "number") {
         const resumeIso = new Date(bulkWait).toISOString();
         stampResumeMarker(index);
         const held = await updateRun(supabase, run.id, {
@@ -1306,7 +1306,7 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
         }
         return;
       }
-      const read = await readBookingPrecheck(run);
+      const read = await readBookingPrecheck(run, bulkWait === "probe");
       const decision = decideBookingPrecheckHold(read, bookingPrecheckHoldState(scope.vars, nowMs));
       applyBookingPrecheckHoldVars(scope.vars, decision, new Date(nowMs).toISOString());
       if (decision.action === "hold") {
@@ -2613,7 +2613,7 @@ async function bulkCalendarBackoff(
   run: RunRow,
   trigger: Record<string, unknown>,
   nowMs: number
-): Promise<number | null> {
+): Promise<number | "probe" | null> {
   const channel = typeof trigger.channel === "string" ? trigger.channel : null;
   const dripSlot = run.context.drip_slot_at;
   const drip = typeof dripSlot === "string" && dripSlot.length > 0;
@@ -2632,10 +2632,10 @@ async function bulkCalendarBackoff(
     p_probe_id: run.id
   });
   if (claimed.error || claimed.data !== true) return nowMs + 15_000;
-  return null;
+  return "probe";
 }
 
-async function readBookingPrecheck(run: RunRow) {
+async function readBookingPrecheck(run: RunRow, probe = false) {
   const base = (
     Deno.env.get("AIFLOW_PLATFORM_URL") ??
     Deno.env.get("NEXT_PUBLIC_APP_URL") ??
@@ -2661,7 +2661,11 @@ async function readBookingPrecheck(run: RunRow) {
         "Content-Type": "application/json",
         Authorization: `Bearer ${secret}`
       },
-      body: JSON.stringify({ businessId: run.business_id, runId: run.id }),
+      body: JSON.stringify({
+        businessId: run.business_id,
+        runId: run.id,
+        ...(probe ? { probe: true } : {})
+      }),
       signal: AbortSignal.timeout(BOOKING_PRECHECK_TIMEOUT_MS)
     });
     if (!res.ok) {

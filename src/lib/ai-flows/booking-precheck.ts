@@ -129,6 +129,11 @@ export type BookingPrecheckDeps = AttendeeBookingDeps & {
   fireGoals?: typeof fireBookingGoalsForInvitees;
   /** Injectable multi-account Calendly lister (tests). */
   listCalendlyConnections?: typeof listCalendlyCalendarConnections;
+  /**
+   * The circuit probe sets this. The calendar read skips a fresh snapshot
+   * and hits the provider, so the breaker records that outcome.
+   */
+  forceCalendarRefresh?: boolean;
 };
 
 type RunRow = {
@@ -299,7 +304,10 @@ export async function bookingPrecheckForRun(
       const search =
         deps.searchReadCalendars ??
         ((id: string, input: Parameters<typeof searchWorkspaceCalendars>[1]) =>
-          searchWorkspaceCalendars(id, input, { useSnapshot: true }));
+          searchWorkspaceCalendars(id, input, {
+            useSnapshot: true,
+            forceRefresh: deps.forceCalendarRefresh === true
+          }));
       const found = await search(businessId, {
         email: email.includes("@") ? email : null,
         phone: phones,

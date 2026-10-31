@@ -48,6 +48,11 @@ export type CalendarReadDeps = {
   waitMs?: number;
   pollMs?: number;
   leaseMs?: number;
+  /**
+   * Skip a fresh row and read the provider. The circuit probe sets this
+   * so a cached failure cannot stand in for a live outcome.
+   */
+  forceRefresh?: boolean;
 };
 
 type SnapshotRow = {
@@ -69,6 +74,7 @@ type SnapshotClaim = {
   checkWindow: boolean;
   nowIso: string;
   token: string;
+  force?: boolean;
 };
 
 type SnapshotSave = {
@@ -190,7 +196,8 @@ function snapshotStoreFromClient(db: SnapshotDb): SnapshotStore {
         p_needed_start: input.neededStart ?? input.nowIso,
         p_needed_end: input.neededEnd ?? input.nowIso,
         p_check_window: input.checkWindow,
-        p_token: input.token
+        p_token: input.token,
+        p_force: input.force === true
       });
       if (error) throw new Error(error.message);
       return data === true;
@@ -363,7 +370,8 @@ async function runCoordinate(input: CoordinateInput): Promise<RawSnapshot> {
         neededEnd: input.needed?.end ?? null,
         checkWindow: input.needed !== null,
         nowIso,
-        token
+        token,
+        force: deps?.forceRefresh === true
       });
       return { owned, token };
     } catch (err) {
@@ -455,7 +463,7 @@ async function runCoordinate(input: CoordinateInput): Promise<RawSnapshot> {
 
   const first = await readSafe();
   const started = now();
-  if (first && usable(first, started.getTime())) return rawOf(first);
+  if (!deps?.forceRefresh && first && usable(first, started.getTime())) return rawOf(first);
 
   const claimed = await claimOnce(started.toISOString());
   if (claimed === null) return fetchOwned(false, "");

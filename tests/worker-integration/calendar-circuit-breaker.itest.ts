@@ -1,7 +1,7 @@
 /**
  * calendar_circuit_breakers against the local stack.
  *
- * Five failures inside the window open the row and write one system error.
+ * Three failures inside the window open the row and write one system error.
  * A later success closes it. The probe claim lets one caller through.
  */
 import { beforeAll, describe, expect, it } from "vitest";
@@ -20,7 +20,7 @@ beforeAll(() => {
 describe("calendar circuit breaker", () => {
   it("opens after repeated failures, closes on success, and claims one probe", async () => {
     const businessId = await seedBusiness(db, "Calendar circuit");
-    const start = new Date("2026-10-31T15:00:00.000Z");
+    const start = new Date();
     for (let i = 0; i < 2; i += 1) {
       await noteCalendarCircuitOutcome(
         businessId,
@@ -70,7 +70,7 @@ describe("calendar circuit breaker", () => {
 
     await db
       .from("calendar_circuit_breakers")
-      .update({ open_until: new Date(start.getTime() - 1000).toISOString(), state: "open" })
+      .update({ open_until: new Date(Date.now() - 1000).toISOString(), state: "open" })
       .eq("business_id", businessId);
     const probe = await db.rpc("claim_calendar_circuit_probe", {
       p_business_id: businessId,
@@ -97,5 +97,40 @@ describe("calendar circuit breaker", () => {
       .eq("business_id", businessId)
       .eq("event", "calendar_circuit_closed");
     expect(healed.data).toHaveLength(1);
+  });
+
+  it("lets a probe claim a fresh failed snapshot that other callers must keep", async () => {
+    const businessId = await seedBusiness(db, "Calendar probe refresh");
+    const key = "events:google:conn:primary";
+    const inserted = await db.from("calendar_event_snapshots").insert({
+      business_id: businessId,
+      calendar_key: key,
+      payload: { events: [], overflowed: false },
+      fetched_at: new Date().toISOString(),
+      failed: true,
+      window_start: new Date().toISOString(),
+      window_end: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString()
+    });
+    expect(inserted.error).toBeNull();
+    const args = {
+      p_business_id: businessId,
+      p_calendar_key: key,
+      p_lease_seconds: 20,
+      p_ttl_seconds: 180,
+      p_needed_start: new Date().toISOString(),
+      p_needed_end: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+      p_check_window: true,
+      p_token: "probe-no"
+    };
+    const held = await db.rpc("claim_calendar_event_snapshot", args);
+    expect(held.error).toBeNull();
+    expect(held.data).toBe(false);
+    const forced = await db.rpc("claim_calendar_event_snapshot", {
+      ...args,
+      p_token: "probe-yes",
+      p_force: true
+    });
+    expect(forced.error).toBeNull();
+    expect(forced.data).toBe(true);
   });
 });

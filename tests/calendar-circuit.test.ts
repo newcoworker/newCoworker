@@ -41,6 +41,8 @@ describe("worker backoff keeps the drip marker", () => {
     const end = src.indexOf("const read = await readBookingPrecheck");
     const backoff = src.slice(start, end);
     expect(backoff).toContain("contextKeepingDripFields");
+    expect(src).toContain('readBookingPrecheck(run, bulkWait === "probe")');
+    expect(src).toContain("probe: true");
     expect(backoff).toContain("buildContext(scope, approval, routing)");
     expect(backoff).toContain("run.context");
     expect(src).toContain("contextKeepingDripFields");
@@ -165,8 +167,14 @@ describe("noteCircuitSuccess and bulk decisions", () => {
       { ...emptyCircuit(), state: "open", failureCount: 3, failingKey: "events:primary", openUntilMs: NOW + 1000 },
       "events:other"
     );
-    expect(openOther.closed).toBe(false);
-    expect(openOther.changed).toBe(false);
+    expect(openOther.closed).toBe(true);
+    expect(openOther.row.state).toBe("closed");
+    const halfOther = noteCircuitSuccess(
+      { ...emptyCircuit(), state: "half_open", failingKey: "events:primary" },
+      "events:other"
+    );
+    expect(halfOther.closed).toBe(true);
+    expect(halfOther.row.failureCount).toBe(0);
   });
 
   it("backs off bulk runs with stable jitter and lets one probe through", () => {
