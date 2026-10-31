@@ -345,7 +345,11 @@ import {
   enqueueContactEventRuns,
   holdQueuedContactRunsUntil
 } from "../_shared/ai_flows/contact_events.ts";
-import { nextDripSlotMs, readDripAnchor } from "../_shared/ai_flows/drip_pacing.ts";
+import {
+  contextKeepingDripFields,
+  nextDripSlotMs,
+  readDripAnchor
+} from "../_shared/ai_flows/drip_pacing.ts";
 import {
   businessSelfNumbers,
   staffNumberCheck
@@ -1291,7 +1295,7 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
         const held = await updateRun(supabase, run.id, {
           status: "queued",
           current_step: index,
-          context: buildContext(scope, approval, routing),
+          context: contextKeepingDripFields(buildContext(scope, approval, routing), run.context),
           earliest_claim_at: resumeIso,
           claimed_at: null,
           attempt_count: Math.max(0, run.attempt_count - 1)

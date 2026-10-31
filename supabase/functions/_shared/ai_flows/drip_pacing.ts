@@ -174,6 +174,30 @@ export function contextAfterFollowUpHold(
   return next;
 }
 
+const KEPT_DRIP_CONTEXT_KEYS = [DRIP_SLOT_AT_KEY, FOLLOW_UP_HOLD_UNTIL_KEY] as const;
+
+/**
+ * Keep drip enrollment fields when the worker rebuilds context from vars
+ * and the trigger. The calendar backoff does that, then moves
+ * earliest_claim_at later. Dropping drip_slot_at makes the next claim
+ * treat an SMS drip as live, so it skips the shared wait. Dropping
+ * follow_up_hold_until lets that later claim time become the anchor.
+ */
+export function contextKeepingDripFields(
+  rebuilt: Record<string, unknown>,
+  prior: Record<string, unknown> | null | undefined
+): Record<string, unknown> {
+  if (!prior) return rebuilt;
+  let next: Record<string, unknown> | null = null;
+  for (const key of KEPT_DRIP_CONTEXT_KEYS) {
+    const value = prior[key];
+    if (typeof value !== "string" || value.length === 0) continue;
+    if (!next) next = { ...rebuilt };
+    next[key] = value;
+  }
+  return next ?? rebuilt;
+}
+
 /** A follow-up start date, not a quiet-hours push and not a bare claim time. */
 function isFollowUpHold(context: Record<string, unknown> | null | undefined): boolean {
   const hold = context?.[FOLLOW_UP_HOLD_UNTIL_KEY];

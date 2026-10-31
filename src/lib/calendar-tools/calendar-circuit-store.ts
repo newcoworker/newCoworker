@@ -70,6 +70,40 @@ async function loadRow(db: CircuitDb, businessId: string): Promise<CircuitView> 
   return circuitViewFromRow(data) ?? emptyCircuit();
 }
 
+async function persistCircuitOutcome(
+  db: CircuitDb,
+  businessId: string,
+  row: CircuitView,
+  now: Date,
+  opened: boolean,
+  closed: boolean
+): Promise<void> {
+  const { error } = await db
+    .from("calendar_circuit_breakers")
+    .upsert(rowToWrite(businessId, row, now), { onConflict: "business_id" });
+  if (error) throw new Error(error.message);
+  if (opened) {
+    await recordSystemLog({
+      businessId,
+      source: "aiflow",
+      level: "error",
+      event: "calendar_circuit_opened",
+      message:
+        "Calendar checks for this business are failing, so bulk and drip runs are waiting together.",
+      payload: { open_until: iso(row.openUntilMs), failure_count: row.failureCount }
+    });
+  } else if (closed) {
+    await recordSystemLog({
+      businessId,
+      source: "aiflow",
+      level: "info",
+      event: "calendar_circuit_closed",
+      message: "Calendar checks for this business are working again, so bulk and drip runs can proceed.",
+      payload: {}
+    });
+  }
+}
+
 /**
  * Record one live calendar read. Best-effort: a log or table hiccup must
  * not fail the precheck that already has its answer.
@@ -84,35 +118,21 @@ export async function noteCalendarCircuitOutcome(
   try {
     const db = (await createSupabaseServiceClient()) as unknown as CircuitDb;
     const current = await loadRow(db, businessId);
-    const next = ok
-      ? noteCircuitSuccess(current, calendarKey)
-      : noteCircuitFailure(current, now.getTime(), calendarKey);
-    if (!next.changed) return;
-    const opened = !ok && next.opened && current.state !== "open";
-    const closed = ok && next.closed;
-    const { error } = await db
-      .from("calendar_circuit_breakers")
-      .upsert(rowToWrite(businessId, next.row, now), { onConflict: "business_id" });
-    if (error) throw new Error(error.message);
-    if (opened) {
-      await recordSystemLog({
+    if (ok) {
+      const next = noteCircuitSuccess(current, calendarKey);
+      if (!next.changed) return;
+      await persistCircuitOutcome(db, businessId, next.row, now, false, next.closed);
+    } else {
+      const next = noteCircuitFailure(current, now.getTime(), calendarKey);
+      if (!next.changed) return;
+      await persistCircuitOutcome(
+        db,
         businessId,
-        source: "aiflow",
-        level: "error",
-        event: "calendar_circuit_opened",
-        message:
-          "Calendar checks for this business are failing, so bulk and drip runs are waiting together.",
-        payload: { open_until: iso(next.row.openUntilMs), failure_count: next.row.failureCount }
-      });
-    } else if (closed) {
-      await recordSystemLog({
-        businessId,
-        source: "aiflow",
-        level: "info",
-        event: "calendar_circuit_closed",
-        message: "Calendar checks for this business are working again, so bulk and drip runs can proceed.",
-        payload: {}
-      });
+        next.row,
+        now,
+        next.opened && current.state !== "open",
+        false
+      );
     }
   } catch (err) {
     logger.warn("calendar circuit: record failed", {
