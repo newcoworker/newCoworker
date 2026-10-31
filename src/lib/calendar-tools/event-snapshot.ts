@@ -303,7 +303,14 @@ type CoordinateInput = {
 };
 
 async function coordinate(input: CoordinateInput): Promise<RawSnapshot> {
-  const key = `${input.businessId}\n${input.calendarKey}\n${dayBucket(input.needed)}`;
+  // A probe must not join a cache read that is already in flight. That
+  // read can return a fresh failure without calling the provider.
+  const key = [
+    input.businessId,
+    input.calendarKey,
+    dayBucket(input.needed),
+    input.deps?.forceRefresh ? "force" : "cache"
+  ].join("\n");
   const existing = flights.get(key);
   if (existing) return existing;
   let resolveFlight: ((result: RawSnapshot) => void) | null = null;

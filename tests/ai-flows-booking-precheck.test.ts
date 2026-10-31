@@ -264,6 +264,42 @@ describe("bookingPrecheckForRun gating", () => {
     );
   });
 
+  it("still reads calendars when a probe already found a provider booking", async () => {
+    const searchReadCalendars = vi.fn(async () => ({
+      events: [],
+      incomplete: false,
+      unreadable: false
+    }));
+    const finish = vi
+      .spyOn(calendarCircuitStore, "finishCalendarCircuitProbe")
+      .mockResolvedValue(undefined);
+    const request = vi.fn(
+      async (
+        _b: string,
+        _c: unknown,
+        config: { endpoint: string; params?: Record<string, string> }
+      ) => {
+        if (config.endpoint === "/scheduled_events" && config.params?.invitee_email) {
+          return { data: { collection: [] } };
+        }
+        if (config.endpoint === "/scheduled_events") {
+          return { data: { collection: [{ uri: "https://api.calendly.com/scheduled_events/EV1" }] } };
+        }
+        return { data: { collection: [{ status: "active", text_reminder_number: "+17808039935" }] } };
+      }
+    );
+    const result = await bookingPrecheckForRun(
+      BIZ,
+      RUN,
+      deps({ request: request as never, searchReadCalendars, forceCalendarRefresh: true }),
+      stdDb()
+    );
+    expect(result.booked).toBe(true);
+    expect(searchReadCalendars).toHaveBeenCalled();
+    expect(finish).toHaveBeenCalledWith(BIZ);
+    finish.mockRestore();
+  });
+
   it("refreshes the calendar snapshot when this run is the circuit probe", async () => {
     const quiet = deps({ resolveConnection: vi.fn().mockResolvedValue(null) });
     await bookingPrecheckForRun(BIZ, RUN, quiet, stdDb());

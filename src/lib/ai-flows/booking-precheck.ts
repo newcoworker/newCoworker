@@ -299,7 +299,10 @@ export async function bookingPrecheckForRun(
   // This is what sees a Google or Outlook event when the booking account
   // is Cal.com, Vagaro, or Acuity.
   const email = emails[0] ?? "";
-  if (!booked && (email.includes("@") || phones.length > 0 || name)) {
+  // A probe still reads calendars after a scheduling-platform hit. Skipping
+  // that read would consume the half-open claim without an outcome.
+  const probeStillReads = deps.forceCalendarRefresh === true;
+  if ((!booked || probeStillReads) && (email.includes("@") || phones.length > 0 || name)) {
     try {
       const horizon = await readBookingSearchHorizonDays(businessId, db);
       const search =

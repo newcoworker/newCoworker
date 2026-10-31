@@ -333,6 +333,41 @@ describe("loadEventPageSnapshot", () => {
     expect(forced.claims[0]).toMatchObject({ force: true });
   });
 
+  it("does not let a probe join an in-flight cached read", async () => {
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const { store } = scriptStore({ reads: [null, null], claims: [true, true] });
+    const fetch = vi.fn(async () => {
+      await gate;
+      return { events: [], failed: true, overflowed: false };
+    });
+    const shared = {
+      businessId: BIZ,
+      provider: "google" as const,
+      connectionId: "conn-flight",
+      calendarId: "primary",
+      timeMin: START,
+      timeMax: END
+    };
+    const first = loadEventPageSnapshot({
+      ...shared,
+      deps: deps(store),
+      fetch
+    });
+    const second = loadEventPageSnapshot({
+      ...shared,
+      deps: deps(store, { forceRefresh: true }),
+      fetch
+    });
+    release();
+    const [cached, probe] = await Promise.all([first, second]);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(cached.failed).toBe(true);
+    expect(probe.failed).toBe(true);
+  });
+
   it("does not treat a cached failure as the probe's live read", async () => {
     const freshFail = row({
       failed: true,

@@ -31,7 +31,9 @@ close it first, so a later failure still reopens the breaker. If the
 probe finishes with a readable check and the row is still half-open, the
 failing calendar was not read and the finish closes it. An unreadable
 refresh does not close it, because that read never reached the provider. The run that already owns the probe
-is told to probe again, so a retry still refreshes. The unread hold
+is told to probe again, so a retry still refreshes. A probe does not join
+an in-flight cache read, and it still reads calendars after a
+scheduling-platform booking so the half-open claim gets an outcome. The unread hold
 keeps `drip_slot_at` the same way the backoff does. While the breaker is
 still closed, a success only clears the key that was failing. A failure
 during the probe opens it again.
