@@ -16,24 +16,24 @@ import { dispatchUrgentNotification } from "@/lib/notifications/dispatch";
 import { queueHealthEmail } from "@/lib/ai-flows/queue-health-copy";
 
 /** Claimable for this long past earliest_claim_at (or created_at) counts as stuck. */
-export const QUEUE_STUCK_AFTER_MS = 15 * 60 * 1000;
+const QUEUE_STUCK_AFTER_MS = 15 * 60 * 1000;
 /** Window the calendar precheck warns are counted in. */
-export const CALENDAR_PRECHECK_WINDOW_MS = 60 * 60 * 1000;
+const CALENDAR_PRECHECK_WINDOW_MS = 60 * 60 * 1000;
 /** Warn-level holds in that window before the business is flagged. */
-export const CALENDAR_PRECHECK_FAILURE_THRESHOLD = 10;
+const CALENDAR_PRECHECK_FAILURE_THRESHOLD = 10;
 /** How far back the open/clear log is still the same incident. */
-export const INCIDENT_LOOKBACK_MS = 14 * 24 * 60 * 60 * 1000;
+const INCIDENT_LOOKBACK_MS = 14 * 24 * 60 * 60 * 1000;
 
-export const QUEUE_STUCK_EVENT = "aiflow_queue_stuck";
-export const QUEUE_CLEAR_EVENT = "aiflow_queue_stuck_clear";
-export const CALENDAR_BURST_EVENT = "aiflow_calendar_precheck_burst";
-export const CALENDAR_CLEAR_EVENT = "aiflow_calendar_precheck_burst_clear";
+const QUEUE_STUCK_EVENT = "aiflow_queue_stuck";
+const QUEUE_CLEAR_EVENT = "aiflow_queue_stuck_clear";
+const CALENDAR_BURST_EVENT = "aiflow_calendar_precheck_burst";
+const CALENDAR_CLEAR_EVENT = "aiflow_calendar_precheck_burst_clear";
 
 /**
  * KYP Ads. The owner reads email and the dashboard. SMS to either of his
  * numbers does not reach him, and WhatsApp owner alerts are off.
  */
-export const KYP_ADS_BUSINESS_ID = "056034a7-e84c-444d-8d15-747eeb1fa899";
+const KYP_ADS_BUSINESS_ID = "056034a7-e84c-444d-8d15-747eeb1fa899";
 
 type Db = {
   rpc: (

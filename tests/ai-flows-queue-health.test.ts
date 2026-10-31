@@ -13,14 +13,14 @@ vi.mock("@/lib/notifications/dispatch", () => ({
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { recordSystemLog } from "@/lib/db/system-logs";
 import { dispatchUrgentNotification } from "@/lib/notifications/dispatch";
-import {
-  CALENDAR_BURST_EVENT,
-  CALENDAR_CLEAR_EVENT,
-  KYP_ADS_BUSINESS_ID,
-  QUEUE_CLEAR_EVENT,
-  QUEUE_STUCK_EVENT,
-  sweepQueueHealth
-} from "@/lib/ai-flows/queue-health";
+import { sweepQueueHealth } from "@/lib/ai-flows/queue-health";
+
+const QUEUE_STUCK_EVENT = "aiflow_queue_stuck";
+const QUEUE_CLEAR_EVENT = "aiflow_queue_stuck_clear";
+const CALENDAR_BURST_EVENT = "aiflow_calendar_precheck_burst";
+const CALENDAR_CLEAR_EVENT = "aiflow_calendar_precheck_burst_clear";
+/** KYP Ads: email and the dashboard only. */
+const KYP_ADS_BUSINESS_ID = "056034a7-e84c-444d-8d15-747eeb1fa899";
 
 const NOW = new Date("2026-10-31T16:00:00.000Z");
 const BIZ = "11111111-1111-4111-8111-111111111111";
