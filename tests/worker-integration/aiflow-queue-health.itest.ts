@@ -4,7 +4,7 @@
  * ones it must ignore, then calls the same RPCs the sweep calls.
  */
 import { Client } from "pg";
-import { beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { createFlow, seedBusiness, serviceDb } from "./harness";
 
@@ -18,6 +18,14 @@ let db: SupabaseClient;
 
 beforeAll(() => {
   db = serviceDb();
+});
+
+// These tests leave queued runs behind on purpose (the predicate needs them).
+// A later file ticks the shared worker, which claims every due run. A
+// notify_owner step on a business with no SMS profile sends email and
+// pollutes that file's fake Resend inbox.
+afterEach(async () => {
+  await db.from("ai_flow_runs").update({ status: "canceled" }).in("status", ["queued", "running"]);
 });
 
 describe("ai flow queue health predicates", () => {
@@ -465,6 +473,7 @@ describe("ai flow queue health predicates", () => {
         level: "info",
         event: "aiflow_queue_stuck_clear",
         message: "clear",
+        payload: {},
         created_at: "2026-10-30T12:30:00.000Z"
       },
       {
