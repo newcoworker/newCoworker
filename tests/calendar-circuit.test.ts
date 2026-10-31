@@ -84,14 +84,26 @@ describe("noteCircuitFailure", () => {
       NOW,
       "events:primary"
     );
-    expect(missingUntil.row.failureCount).toBe(6);
+    expect(missingUntil.opened).toBe(true);
+    expect(missingUntil.row.state).toBe("open");
+    expect(missingUntil.row.openUntilMs).toBe(NOW + OPEN_MS);
 
     const expiredOpen = noteCircuitFailure(
-      { ...emptyCircuit(), state: "open", failureCount: 5, openUntilMs: NOW - 1, windowStartedAtMs: NOW },
+      {
+        ...emptyCircuit(),
+        state: "open",
+        failureCount: 3,
+        openUntilMs: NOW - 60_000,
+        windowStartedAtMs: NOW - 2 * 60 * 60 * 1000,
+        failingKey: "events:primary"
+      },
       NOW,
       "events:primary"
     );
     expect(expiredOpen.opened).toBe(true);
+    expect(expiredOpen.row.state).toBe("open");
+    expect(expiredOpen.row.failureCount).toBe(3);
+    expect(expiredOpen.row.openUntilMs).toBe(NOW + OPEN_MS);
 
     const reopened = noteCircuitFailure(
       { ...emptyCircuit(), state: "half_open", probeId: "run-1", probeUntilMs: NOW + 1000 },

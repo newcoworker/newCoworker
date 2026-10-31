@@ -99,7 +99,9 @@ export function noteCircuitFailure(
   const failuresToOpen = opts.failuresToOpen ?? CIRCUIT_FAILURES_TO_OPEN;
   const windowMs = opts.windowMs ?? CIRCUIT_WINDOW_MS;
   const openMs = opts.openMs ?? CIRCUIT_OPEN_MS;
-  if (row.state === "half_open") {
+  const openHasLapsed =
+    row.state === "open" && (row.openUntilMs === null || row.openUntilMs <= nowMs);
+  if (row.state === "half_open" || openHasLapsed) {
     return {
       opened: true,
       row: {
@@ -114,7 +116,7 @@ export function noteCircuitFailure(
       changed: true
     };
   }
-  if (row.state === "open" && row.openUntilMs !== null && row.openUntilMs > nowMs) {
+  if (row.state === "open") {
     return { row, opened: false, changed: false };
   }
   let failureCount = 1;
