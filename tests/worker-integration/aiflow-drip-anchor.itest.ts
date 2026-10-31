@@ -127,10 +127,14 @@ describe("drip anchor predicate", () => {
     const b = Date.parse(byId[second].earliest_claim_at!);
     expect(a).toBeGreaterThanOrEqual(before - 1000);
     expect(b - a).toBe(60_000);
-    expect(byId[followUp].earliest_claim_at).toBe(far);
-    expect(byId[held].earliest_claim_at).toBe(far);
+    // A timestamptz column comes back with a numeric offset. The value we
+    // wrote used a Z suffix. Compare the instant, not the spelling.
+    expect(Date.parse(byId[followUp].earliest_claim_at!)).toBe(Date.parse(far));
+    expect(Date.parse(byId[held].earliest_claim_at!)).toBe(Date.parse(far));
     expect(byId[held].status).toBe("queued");
-    expect(byId[legacy].context?.drip_slot_at).toBe(byId[legacy].earliest_claim_at);
+    expect(Date.parse(byId[legacy].context?.drip_slot_at ?? "")).toBe(
+      Date.parse(byId[legacy].earliest_claim_at!)
+    );
 
     const { data: otherRow } = await db
       .from("ai_flow_runs")
@@ -138,7 +142,9 @@ describe("drip anchor predicate", () => {
       .eq("flow_id", other)
       .eq("status", "queued")
       .single();
-    expect((otherRow as { earliest_claim_at: string }).earliest_claim_at).toBe(far);
+    expect(Date.parse((otherRow as { earliest_claim_at: string }).earliest_claim_at)).toBe(
+      Date.parse(far)
+    );
 
     const canceled = await cancelQueuedFlowRuns(
       {
