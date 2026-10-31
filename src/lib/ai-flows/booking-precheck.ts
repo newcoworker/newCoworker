@@ -190,9 +190,9 @@ export function leadIdentifiersFromContext(context: Record<string, unknown> | nu
  * connection that needs reauth does not.
  */
 /** Info lines are 1 in 20 checks. Warnings (unread, thrown) always log. */
-export const PRECHECK_INFO_SAMPLE_EVERY = 20;
+const PRECHECK_INFO_SAMPLE_EVERY = 20;
 
-export function shouldSamplePrecheckInfo(runId: string): boolean {
+function shouldSamplePrecheckInfo(runId: string): boolean {
   let hash = 0;
   for (let i = 0; i < runId.length; i += 1) {
     hash = (hash * 33 + runId.charCodeAt(i)) >>> 0;

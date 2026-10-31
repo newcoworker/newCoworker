@@ -48,7 +48,7 @@ const CALENDAR_LIST_PAGE_CAP = 5;
  * calendar socket at once. The cap is shared by account lists and event
  * reads.
  */
-export const CALENDAR_SEARCH_CONCURRENCY = 4;
+const CALENDAR_SEARCH_CONCURRENCY = 4;
 /**
  * Budget for one calendar provider attempt: the connection lookup, token
  * refresh, the HTTP call, and the body. Shorter than the worker's 8s
@@ -56,7 +56,7 @@ export const CALENDAR_SEARCH_CONCURRENCY = 4;
  * the same budget. A token refresh that is already in flight still ends
  * on its own cap. It does not keep the slot.
  */
-export const CALENDAR_PROVIDER_CALL_TIMEOUT_MS = 2_500;
+const CALENDAR_PROVIDER_CALL_TIMEOUT_MS = 2_500;
 
 type CallGate = {
   acquire(): Promise<void>;

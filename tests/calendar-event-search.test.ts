@@ -21,7 +21,6 @@ import { getActiveCaldavConnection } from "@/lib/db/caldav-connections";
 import { fetchCaldavEvents } from "@/lib/caldav/client";
 import { listEventReadConnections } from "@/lib/calendar-tools/busy-source-store";
 import {
-  CALENDAR_SEARCH_CONCURRENCY,
   searchOneReadConnection,
   searchWorkspaceCalendars
 } from "@/lib/calendar-tools/event-search";
@@ -1095,7 +1094,7 @@ describe("calendar search concurrency and timeout", () => {
       { email: "lead@example.com", now: NOW },
       { stats }
     );
-    expect(maxInFlight).toBe(CALENDAR_SEARCH_CONCURRENCY);
+    expect(maxInFlight).toBe(4);
     expect(stats.providerCalls).toBe(1 + ids.length);
     expect(workspaceProxyForBusiness).toHaveBeenCalledWith(
       BIZ,

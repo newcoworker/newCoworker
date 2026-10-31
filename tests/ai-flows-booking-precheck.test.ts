@@ -43,7 +43,6 @@ vi.mock("@/lib/calendly/webhook-subscriptions", () => ({
 import {
   bookingPrecheckForRun,
   leadIdentifiersFromContext,
-  shouldSamplePrecheckInfo,
   PRECHECK_EVENT_SCAN,
   PRECHECK_INVITEE_FETCH_CAP,
   type BookingPrecheckDeps
@@ -1115,26 +1114,38 @@ describe("bookingPrecheckForRun Calendly transport throw", () => {
 });
 
 describe("booking precheck latency log", () => {
-  it("samples the empty id, which hashes to zero", () => {
-    expect(shouldSamplePrecheckInfo("")).toBe(true);
-  });
+  function quietDeps() {
+    return deps({ resolveConnection: vi.fn().mockResolvedValue(null) });
+  }
 
-  function runIdSampled(sampled: boolean): string {
-    for (let n = 0; n < 5000; n += 1) {
-      const id = `22222222-2222-4222-8222-${n.toString(16).padStart(12, "0")}`;
-      if (shouldSamplePrecheckInfo(id) === sampled) return id;
-    }
-    throw new Error("no run id");
+  async function infoLogged(runId: string): Promise<boolean> {
+    vi.mocked(logger.info).mockClear();
+    await bookingPrecheckForRun(
+      BIZ,
+      runId,
+      quietDeps(),
+      stdDb({ run: { data: { ...runRow(), id: runId || RUN } } })
+    );
+    return vi.mocked(logger.info).mock.calls.some((call) => call[0] === "booking precheck finished");
   }
 
   it("samples the info line and always warns when the calendar is unread", async () => {
-    const sampled = runIdSampled(true);
-    const quiet = runIdSampled(false);
     vi.mocked(searchWorkspaceCalendars).mockImplementation(async (_id, _query, deps) => {
       const stats = (deps as { stats?: { providerCalls: number } } | undefined)?.stats;
       if (stats) stats.providerCalls += 6;
       return { events: [], incomplete: false, unreadable: false };
     });
+    let sampled = "";
+    let quiet = "";
+    for (let n = 0; n < 80 && (sampled.length === 0 || quiet.length === 0); n += 1) {
+      const id = `22222222-2222-4222-8222-${n.toString(16).padStart(12, "0")}`;
+      const logged = await infoLogged(id);
+      if (logged && sampled.length === 0) sampled = id;
+      if (!logged && quiet.length === 0) quiet = id;
+    }
+    expect(sampled).not.toBe("");
+    expect(quiet).not.toBe("");
+    expect(await infoLogged("")).toBe(true);
     const clear = await bookingPrecheckForRun(
       BIZ,
       sampled,
