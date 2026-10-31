@@ -5,9 +5,10 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 /**
- * .github/scripts/supabase-start-retry.sh retries `supabase start` only when
- * the registry refuses an image pull. A migration or health-check failure
- * must exit immediately: `supabase stop` keeps the Docker volume, and the
+ * .github/scripts/supabase-start-retry.sh retries `supabase start` when the
+ * registry refuses an image pull, and when the database port is already
+ * taken. A migration or health-check failure must exit immediately:
+ * `supabase stop` without `--no-backup` keeps the Docker volume, and the
  * next `supabase start` then exits 0 without applying migrations.
  */
 
@@ -97,6 +98,21 @@ describe("supabase-start-retry", () => {
     ]);
     const res = run(dir, "4");
     expect(res.status).toBe(0);
+    expect(calls(dir)).toEqual(["start -x realtime", "stop --no-backup", "start -x realtime"]);
+  });
+
+  it("retries when the database port is already in use, after wiping the local stack", () => {
+    const dir = fakeSupabase([
+      {
+        code: 1,
+        stderr:
+          "failed to bind host port 0.0.0.0:54322/tcp: address already in use\n"
+      },
+      { code: 0, stdout: "Started supabase local development setup.\n" }
+    ]);
+    const res = run(dir, "4");
+    expect(res.status).toBe(0);
+    expect(res.stdout).toContain("address already in use");
     expect(calls(dir)).toEqual(["start -x realtime", "stop --no-backup", "start -x realtime"]);
   });
 
