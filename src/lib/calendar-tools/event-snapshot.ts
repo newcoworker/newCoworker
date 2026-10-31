@@ -291,6 +291,8 @@ type CoordinateInput = {
   deps?: CalendarReadDeps;
   fetch: (window: NeededWindow | null) => Promise<RawSnapshot>;
   payloadOk: (payload: unknown, failed: boolean) => boolean;
+  /** Event and CalDAV reads count. A calendar list does not. */
+  reportCircuit?: boolean;
 };
 
 async function coordinate(input: CoordinateInput): Promise<RawSnapshot> {
@@ -417,7 +419,9 @@ async function runCoordinate(input: CoordinateInput): Promise<RawSnapshot> {
       const raw = await input.fetch(window);
       if (owned) {
         await persist(raw, window, now().toISOString(), token);
-        await noteCalendarCircuitOutcome(input.businessId, !raw.failed);
+        if (input.reportCircuit) {
+          await noteCalendarCircuitOutcome(input.businessId, !raw.failed, input.calendarKey);
+        }
       }
       return raw;
     } catch (err) {
@@ -429,7 +433,9 @@ async function runCoordinate(input: CoordinateInput): Promise<RawSnapshot> {
       const failed = { failed: true, payload: null };
       if (owned) {
         await persist(failed, window, now().toISOString(), token);
-        await noteCalendarCircuitOutcome(input.businessId, false);
+        if (input.reportCircuit) {
+          await noteCalendarCircuitOutcome(input.businessId, false, input.calendarKey);
+        }
       }
       return failed;
     }
@@ -562,6 +568,7 @@ export async function loadEventPageSnapshot(input: {
     calendarKey: eventKey(input.provider, input.connectionId, input.calendarId),
     needed,
     deps: input.deps,
+    reportCircuit: true,
     payloadOk: eventsPayloadOk,
     fetch: async (window) => {
       const page = await input.fetch(window!);
@@ -743,6 +750,7 @@ export async function loadCaldavSnapshot(input: {
     calendarKey: caldavKey(input.connectionId),
     needed,
     deps: input.deps,
+    reportCircuit: true,
     payloadOk: hitsPayloadOk,
     fetch: async (window) => {
       const page = await input.fetch(window!);

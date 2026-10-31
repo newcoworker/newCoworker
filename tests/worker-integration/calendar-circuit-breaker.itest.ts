@@ -21,8 +21,13 @@ describe("calendar circuit breaker", () => {
   it("opens after repeated failures, closes on success, and claims one probe", async () => {
     const businessId = await seedBusiness(db, "Calendar circuit");
     const start = new Date("2026-10-31T15:00:00.000Z");
-    for (let i = 0; i < 4; i += 1) {
-      await noteCalendarCircuitOutcome(businessId, false, new Date(start.getTime() + i * 1000));
+    for (let i = 0; i < 2; i += 1) {
+      await noteCalendarCircuitOutcome(
+        businessId,
+        false,
+        "events:primary",
+        new Date(start.getTime() + i * 1000)
+      );
     }
     const warming = await db
       .from("calendar_circuit_breakers")
@@ -30,15 +35,15 @@ describe("calendar circuit breaker", () => {
       .eq("business_id", businessId)
       .single();
     expect(warming.error).toBeNull();
-    expect(warming.data).toMatchObject({ state: "closed", failure_count: 4 });
+    expect(warming.data).toMatchObject({ state: "closed", failure_count: 2 });
 
-    await noteCalendarCircuitOutcome(businessId, false, new Date(start.getTime() + 5000));
+    await noteCalendarCircuitOutcome(businessId, false, "events:primary", new Date(start.getTime() + 5000));
     const opened = await db
       .from("calendar_circuit_breakers")
       .select("state, failure_count, open_until")
       .eq("business_id", businessId)
       .single();
-    expect(opened.data).toMatchObject({ state: "open", failure_count: 5 });
+    expect(opened.data).toMatchObject({ state: "open", failure_count: 3 });
     expect(opened.data?.open_until).toBeTruthy();
 
     const logged = await db
@@ -79,7 +84,7 @@ describe("calendar circuit breaker", () => {
     });
     expect(second.data).toBe(false);
 
-    await noteCalendarCircuitOutcome(businessId, true, new Date(start.getTime() + 10_000));
+    await noteCalendarCircuitOutcome(businessId, true, "events:primary", new Date(start.getTime() + 10_000));
     const closed = await db
       .from("calendar_circuit_breakers")
       .select("state, failure_count")

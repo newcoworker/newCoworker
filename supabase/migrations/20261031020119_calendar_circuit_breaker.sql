@@ -14,6 +14,9 @@ create table if not exists public.calendar_circuit_breakers (
   open_until timestamptz,
   probe_id text,
   probe_until timestamptz,
+  -- The calendar key the failure count belongs to. A success on a
+  -- different key does not clear it.
+  failing_key text,
   updated_at timestamptz not null default now()
 );
 

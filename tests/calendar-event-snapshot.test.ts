@@ -969,6 +969,18 @@ describe("loadListSnapshot", () => {
     }
     expect(listFetch).toHaveBeenCalledTimes(3);
 
+    const listThrew = scriptStore({ reads: [null], claims: [true] });
+    const afterThrow = await loadListSnapshot({
+      businessId: BIZ,
+      provider: "google",
+      connectionId: "list-throw",
+      deps: deps(listThrew.store),
+      fetch: async () => {
+        throw new Error("list down");
+      }
+    });
+    expect(afterThrow).toEqual({ kind: "primary", incomplete: true });
+
     const direct = await loadListSnapshot({
       businessId: BIZ,
       provider: "google",

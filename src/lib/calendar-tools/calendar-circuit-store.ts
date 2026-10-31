@@ -33,7 +33,7 @@ type CircuitDb = {
 };
 
 const COLUMNS =
-  "state, failure_count, window_started_at, open_until, probe_id, probe_until";
+  "state, failure_count, window_started_at, open_until, probe_id, probe_until, failing_key";
 
 function iso(ms: number | null): string | null {
   return ms === null ? null : new Date(ms).toISOString();
@@ -49,6 +49,7 @@ function rowToWrite(businessId: string, row: CircuitView, now: Date): Record<str
     open_until: iso(row.openUntilMs),
     probe_id: row.probeId,
     probe_until: iso(row.probeUntilMs),
+    failing_key: row.failingKey,
     updated_at: now.toISOString()
   };
 }
@@ -76,14 +77,17 @@ async function loadRow(db: CircuitDb, businessId: string): Promise<CircuitView> 
 export async function noteCalendarCircuitOutcome(
   businessId: string,
   ok: boolean,
+  calendarKey: string,
   now = new Date()
 ): Promise<void> {
   if (!configured()) return;
   try {
     const db = (await createSupabaseServiceClient()) as unknown as CircuitDb;
     const current = await loadRow(db, businessId);
-    const next = ok ? noteCircuitSuccess(current) : noteCircuitFailure(current, now.getTime());
-    if (!ok && current.state === "open" && !next.opened) return;
+    const next = ok
+      ? noteCircuitSuccess(current, calendarKey)
+      : noteCircuitFailure(current, now.getTime(), calendarKey);
+    if (!next.changed) return;
     const opened = !ok && next.opened && current.state !== "open";
     const closed = ok && next.closed;
     const { error } = await db
