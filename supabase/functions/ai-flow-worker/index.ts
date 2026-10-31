@@ -32,6 +32,11 @@ import {
   bookingPrecheckReadFromFetch,
   decideBookingPrecheckHold
 } from "../_shared/ai_flows/booking_precheck_hold.ts";
+import {
+  bulkCircuitDecision,
+  calendarRunClass,
+  circuitViewFromRow
+} from "../_shared/ai_flows/calendar_circuit.ts";
 import { geminiTextGenerationConfig } from "../_shared/gemini_thinking.ts";
 import { serve } from "https://deno.land/std@0.208.0/http/server.ts";
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2.45.0";
@@ -340,7 +345,11 @@ import {
   enqueueContactEventRuns,
   holdQueuedContactRunsUntil
 } from "../_shared/ai_flows/contact_events.ts";
-import { nextDripSlotMs, readDripAnchor } from "../_shared/ai_flows/drip_pacing.ts";
+import {
+  contextKeepingDripFields,
+  nextDripSlotMs,
+  readDripAnchor
+} from "../_shared/ai_flows/drip_pacing.ts";
 import {
   businessSelfNumbers,
   staffNumberCheck
@@ -1279,7 +1288,25 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       (!step.when || evaluateStepCondition(step.when, scope))
     ) {
       const nowMs = Date.now();
-      const read = await readBookingPrecheck(run);
+      const bulkWait = await bulkCalendarBackoff(supabase, run, scope.trigger, nowMs);
+      if (typeof bulkWait === "number") {
+        const resumeIso = new Date(bulkWait).toISOString();
+        stampResumeMarker(index);
+        const held = await updateRun(supabase, run.id, {
+          status: "queued",
+          current_step: index,
+          context: contextKeepingDripFields(buildContext(scope, approval, routing), run.context),
+          earliest_claim_at: resumeIso,
+          claimed_at: null,
+          attempt_count: Math.max(0, run.attempt_count - 1)
+        });
+        if (!held) {
+          await stoppedMidExecutionLog(supabase, run, index);
+          return;
+        }
+        return;
+      }
+      const read = await readBookingPrecheck(run, bulkWait === "probe");
       const decision = decideBookingPrecheckHold(read, bookingPrecheckHoldState(scope.vars, nowMs));
       applyBookingPrecheckHoldVars(scope.vars, decision, new Date(nowMs).toISOString());
       if (decision.action === "hold") {
@@ -1289,7 +1316,7 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
         const held = await updateRun(supabase, run.id, {
           status: "queued",
           current_step: index,
-          context: buildContext(scope, approval, routing),
+          context: contextKeepingDripFields(buildContext(scope, approval, routing), run.context),
           earliest_claim_at: resumeIso,
           claimed_at: null,
           attempt_count: Math.max(0, run.attempt_count - 1)
@@ -2575,7 +2602,40 @@ function findBookingGoalAhead(
  * stay clear so the send proceeds. On Calendly the young-run sweep remains
  * the safety net for a provider that answered and found nothing.
  */
-async function readBookingPrecheck(run: RunRow) {
+/**
+ * Bulk and drip runs share one wait while the calendar breaker is open.
+ * Live runs (lead, referral, inbound) return null and keep the existing
+ * precheck, including its handoff when the calendar cannot be read.
+ * A missing row or a read error is closed: do the normal check.
+ */
+async function bulkCalendarBackoff(
+  supabase: Supabase,
+  run: RunRow,
+  trigger: Record<string, unknown>,
+  nowMs: number
+): Promise<number | "probe" | null> {
+  const channel = typeof trigger.channel === "string" ? trigger.channel : null;
+  const dripSlot = run.context.drip_slot_at;
+  const drip = typeof dripSlot === "string" && dripSlot.length > 0;
+  if (calendarRunClass({ channel, drip }) !== "bulk") return null;
+  const { data, error } = await supabase
+    .from("calendar_circuit_breakers")
+    .select("state, failure_count, window_started_at, open_until, probe_id, probe_until, failing_key")
+    .eq("business_id", run.business_id)
+    .maybeSingle();
+  if (error) return null;
+  const decision = bulkCircuitDecision(circuitViewFromRow(data), run.id, nowMs);
+  if (decision.action === "backoff") return decision.resumeAtMs;
+  if (decision.action !== "probe") return null;
+  const claimed = await supabase.rpc("claim_calendar_circuit_probe", {
+    p_business_id: run.business_id,
+    p_probe_id: run.id
+  });
+  if (claimed.error || claimed.data !== true) return nowMs + 15_000;
+  return "probe";
+}
+
+async function readBookingPrecheck(run: RunRow, probe = false) {
   const base = (
     Deno.env.get("AIFLOW_PLATFORM_URL") ??
     Deno.env.get("NEXT_PUBLIC_APP_URL") ??
@@ -2601,7 +2661,11 @@ async function readBookingPrecheck(run: RunRow) {
         "Content-Type": "application/json",
         Authorization: `Bearer ${secret}`
       },
-      body: JSON.stringify({ businessId: run.business_id, runId: run.id }),
+      body: JSON.stringify({
+        businessId: run.business_id,
+        runId: run.id,
+        ...(probe ? { probe: true } : {})
+      }),
       signal: AbortSignal.timeout(BOOKING_PRECHECK_TIMEOUT_MS)
     });
     if (!res.ok) {

@@ -28,7 +28,8 @@ export const runtime = "nodejs";
 
 const bodySchema = z.object({
   businessId: z.string().uuid(),
-  runId: z.string().uuid()
+  runId: z.string().uuid(),
+  probe: z.boolean().optional()
 });
 
 export async function POST(request: Request): Promise<Response> {
@@ -36,8 +37,10 @@ export async function POST(request: Request): Promise<Response> {
     return errorResponse("FORBIDDEN", "Invalid cron bearer", 403);
   }
   try {
-    const { businessId, runId } = bodySchema.parse(await request.json());
-    const result = await bookingPrecheckForRun(businessId, runId);
+    const { businessId, runId, probe } = bodySchema.parse(await request.json());
+    const result = probe
+      ? await bookingPrecheckForRun(businessId, runId, { forceCalendarRefresh: true })
+      : await bookingPrecheckForRun(businessId, runId);
     return successResponse(result);
   } catch (err) {
     return handleRouteError(err);
