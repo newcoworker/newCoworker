@@ -8,7 +8,8 @@
  * older than the window via `pruneExpiredContent` (residency-aware: dual/vps
  * tenants are pruned on their box too). Per-tenant errors are captured and
  * the sweep continues, one unreachable box can't block the fleet; every
- * delete is idempotent so tomorrow's run converges.
+ * delete is idempotent so tomorrow's run converges. The same run also
+ * deletes browse captures in `aiflow-screenshots` once they are 90 days old.
  */
 
 import { assertCronAuth } from "@/lib/cron-auth";
@@ -19,6 +20,11 @@ import { listBusinessesWithRetention } from "@/lib/db/businesses";
 import { pruneExpiredContent } from "@/lib/privacy/retention";
 import { pruneKgRetrievalEvents } from "@/lib/memory/kg-events";
 import { pruneAiTrafficEvents } from "@/lib/marketing/ai-traffic";
+import {
+  AIFLOW_SCREENSHOT_RETENTION_DAYS,
+  pruneAiFlowScreenshots,
+  type ScreenshotPruneResult
+} from "@/lib/ai-flows/screenshot-retention";
 
 // A fleet-wide sweep does many small deletes (and box round-trips for
 // residency tenants); pin the Vercel ceiling like the other sweeps.
@@ -90,6 +96,30 @@ async function runSweep(request: Request): Promise<Response> {
     logger.error("data-retention-sweep: ai_traffic_events prune failed", { error: message });
   }
 
+  // Fixed 90-day prune of browse captures in the private aiflow-screenshots
+  // bucket. Independent of tenant retention settings. One business's list or
+  // remove failure stays in `errors` and the rest of the fleet still runs.
+  // The time budget and per-run caps live inside the helper so this route's
+  // existing 150s ceiling still holds.
+  let screenshots: ScreenshotPruneResult = {
+    deleted: 0,
+    kept: 0,
+    businessesVisited: 0,
+    nextPrefix: null,
+    capped: false,
+    errors: []
+  };
+  try {
+    screenshots = await pruneAiFlowScreenshots();
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    errors.push({ businessId: "platform:aiflow-screenshots", message });
+    logger.error("data-retention-sweep: aiflow-screenshots prune failed", { error: message });
+  }
+  for (const entry of screenshots.errors) {
+    errors.push({ businessId: entry.prefix, message: entry.message });
+  }
+
   const durationMs = Date.now() - startedAt;
   logger.info("data-retention-sweep: summary", {
     targets: targets.length,
@@ -98,6 +128,11 @@ async function runSweep(request: Request): Promise<Response> {
     boxRows,
     kgEventsPruned,
     aiTrafficPruned,
+    screenshotsDeleted: screenshots.deleted,
+    screenshotsKept: screenshots.kept,
+    screenshotsBusinesses: screenshots.businessesVisited,
+    screenshotsNextPrefix: screenshots.nextPrefix,
+    screenshotsCapped: screenshots.capped,
     errors: errors.length,
     durationMs
   });
@@ -109,6 +144,12 @@ async function runSweep(request: Request): Promise<Response> {
     boxRows,
     kgEventsPruned,
     aiTrafficPruned,
+    screenshotsDeleted: screenshots.deleted,
+    screenshotsKept: screenshots.kept,
+    screenshotsBusinesses: screenshots.businessesVisited,
+    screenshotsNextPrefix: screenshots.nextPrefix,
+    screenshotsCapped: screenshots.capped,
+    screenshotsRetentionDays: AIFLOW_SCREENSHOT_RETENTION_DAYS,
     errors,
     durationMs
   });

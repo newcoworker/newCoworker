@@ -88,6 +88,9 @@ type StubOpts = {
   // Storage.createSignedUrls stub for the run-step screenshot signer.
   signed?: unknown;
   signedError?: StubErr;
+  // Storage.list stub. When omitted, listing throws and signing falls back
+  // to every stored path (a list outage must not hide a live capture).
+  list?: (...args: any[]) => Promise<any>;
   // Rows for the ai_flow_runs lookup inside listAiFlows (last-run sort). When
   // present, `from("ai_flow_runs")` resolves these instead of `array`.
   runs?: unknown;
@@ -130,7 +133,12 @@ function makeDb(opts: StubOpts) {
       from: vi.fn((table?: string) =>
         table === "ai_flow_runs" && "runs" in opts ? runsBuilder : b
       ),
-      storage: { from: vi.fn(() => ({ createSignedUrls })) }
+      storage: {
+        from: vi.fn(() => ({
+          createSignedUrls,
+          ...(opts.list ? { list: opts.list } : {})
+        }))
+      }
     }
   };
 }
@@ -1069,6 +1077,91 @@ describe("listAiFlowRunSteps screenshot signing", () => {
 
     const out = await listAiFlowRunSteps("biz-1", "run-1", db as any);
     expect(out[0].screenshot_url).toBeUndefined();
+  });
+
+  it("does not sign a capture the bucket listing no longer has", async () => {
+    const list = vi.fn(async () => ({
+      data: [
+        { name: "s2.jpg", id: "file-s2", updated_at: "2026-10-01T00:00:00.000Z" },
+        { name: "nested", id: null, updated_at: null }
+      ],
+      error: null
+    }));
+    const { db, createSignedUrls } = makeDb({
+      array: [STEP_BOTH, STEP_MAIN_ONLY],
+      list,
+      signed: [{ path: "biz-1/run-1/s2.jpg", signedUrl: "https://signed/s2" }]
+    });
+
+    const out = await listAiFlowRunSteps("biz-1", "run-1", db as any);
+    expect(list).toHaveBeenCalledWith("biz-1/run-1", {
+      limit: 100,
+      offset: 0,
+      sortBy: { column: "name", order: "asc" }
+    });
+    expect(createSignedUrls).toHaveBeenCalledWith(["biz-1/run-1/s2.jpg"], 600);
+    expect(out[0].screenshot_url).toBeUndefined();
+    expect(out[0].screenshot_before_url).toBeUndefined();
+    expect(out[0].source_url).toBeUndefined();
+    expect(out[1].screenshot_url).toBe("https://signed/s2");
+  });
+
+  it("does not sign when the listing has none of the stored paths", async () => {
+    const list = vi.fn(async () => ({ data: [], error: null }));
+    const { db, createSignedUrls } = makeDb({ array: [STEP_MAIN_ONLY], list });
+
+    const out = await listAiFlowRunSteps("biz-1", "run-1", db as any);
+    expect(createSignedUrls).not.toHaveBeenCalled();
+    expect(out[0].screenshot_url).toBeUndefined();
+  });
+
+  it("signs a path with no folder, and signs nothing when every object is gone", async () => {
+    const orphan = {
+      ...STEP_MAIN_ONLY,
+      result: { screenshot_path: "orphan.jpg" }
+    };
+    const list = vi.fn(async () => ({ data: [], error: null }));
+    const { db, createSignedUrls } = makeDb({
+      array: [STEP_MAIN_ONLY, orphan],
+      list,
+      signed: [{ path: "orphan.jpg", signedUrl: "https://signed/orphan" }]
+    });
+
+    const out = await listAiFlowRunSteps("biz-1", "run-1", db as any);
+    expect(createSignedUrls).toHaveBeenCalledWith(["orphan.jpg"], 600);
+    expect(out[0].screenshot_url).toBeUndefined();
+    expect(out[1].screenshot_url).toBe("https://signed/orphan");
+  });
+
+  it("signs every path when one prefix cannot be listed", async () => {
+    const other = {
+      ...STEP_MAIN_ONLY,
+      id: "s3",
+      result: { screenshot_path: "biz-1/run-2/s3.jpg" }
+    };
+    const list = vi.fn(async (prefix: string) => {
+      if (prefix === "biz-1/run-2") return { data: null, error: { message: "list failed" } };
+      return {
+        data: [{ name: "s2.jpg", id: "file-s2", updated_at: "2026-10-01T00:00:00.000Z" }],
+        error: null
+      };
+    });
+    const { db, createSignedUrls } = makeDb({
+      array: [STEP_MAIN_ONLY, other],
+      list,
+      signed: [
+        { path: "biz-1/run-1/s2.jpg", signedUrl: "https://signed/s2" },
+        { path: "biz-1/run-2/s3.jpg", signedUrl: "https://signed/s3" }
+      ]
+    });
+
+    const out = await listAiFlowRunSteps("biz-1", "run-1", db as any);
+    expect(createSignedUrls).toHaveBeenCalledWith(
+      ["biz-1/run-1/s2.jpg", "biz-1/run-2/s3.jpg"],
+      600
+    );
+    expect(out[0].screenshot_url).toBe("https://signed/s2");
+    expect(out[1].screenshot_url).toBe("https://signed/s3");
   });
 
   it("skips signing entirely when no step has a stored path", async () => {

@@ -15,6 +15,17 @@ vi.mock("@/lib/memory/kg-events", () => ({
 vi.mock("@/lib/marketing/ai-traffic", () => ({
   pruneAiTrafficEvents: vi.fn(async () => 0)
 }));
+vi.mock("@/lib/ai-flows/screenshot-retention", () => ({
+  AIFLOW_SCREENSHOT_RETENTION_DAYS: 90,
+  pruneAiFlowScreenshots: vi.fn(async () => ({
+    deleted: 0,
+    kept: 0,
+    businessesVisited: 0,
+    nextPrefix: null,
+    capped: false,
+    errors: []
+  }))
+}));
 vi.mock("@/lib/logger", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
 }));
@@ -25,6 +36,7 @@ import { listBusinessesWithRetention } from "@/lib/db/businesses";
 import { pruneExpiredContent } from "@/lib/privacy/retention";
 import { pruneKgRetrievalEvents } from "@/lib/memory/kg-events";
 import { pruneAiTrafficEvents } from "@/lib/marketing/ai-traffic";
+import { pruneAiFlowScreenshots } from "@/lib/ai-flows/screenshot-retention";
 
 function makeRequest(): Request {
   return new Request("http://localhost/api/internal/data-retention-sweep", {
@@ -139,6 +151,59 @@ describe("api/internal/data-retention-sweep route", () => {
     ]);
 
     vi.mocked(pruneAiTrafficEvents).mockRejectedValueOnce("string failure");
+    const json2 = await (await POST(makeRequest())).json();
+    expect(json2.data.errors[0].message).toBe("string failure");
+  });
+
+  it("prunes aiflow screenshots on the fixed 90-day window and reports the counts", async () => {
+    vi.mocked(listBusinessesWithRetention).mockResolvedValue([]);
+    vi.mocked(pruneAiFlowScreenshots).mockResolvedValueOnce({
+      deleted: 4,
+      kept: 2,
+      businessesVisited: 3,
+      nextPrefix: "biz-9",
+      capped: true,
+      errors: []
+    });
+    const res = await POST(makeRequest());
+    const json = await res.json();
+    expect(res.status).toBe(200);
+    expect(json.data.screenshotsDeleted).toBe(4);
+    expect(json.data.screenshotsKept).toBe(2);
+    expect(json.data.screenshotsBusinesses).toBe(3);
+    expect(json.data.screenshotsNextPrefix).toBe("biz-9");
+    expect(json.data.screenshotsCapped).toBe(true);
+    expect(json.data.screenshotsRetentionDays).toBe(90);
+    expect(pruneAiFlowScreenshots).toHaveBeenCalledTimes(1);
+  });
+
+  it("records a screenshot prefix failure and still returns 200", async () => {
+    vi.mocked(listBusinessesWithRetention).mockResolvedValue([]);
+    vi.mocked(pruneAiFlowScreenshots).mockResolvedValueOnce({
+      deleted: 1,
+      kept: 0,
+      businessesVisited: 2,
+      nextPrefix: null,
+      capped: false,
+      errors: [{ prefix: "biz-down", message: "list failed" }]
+    });
+    const json = await (await POST(makeRequest())).json();
+    expect(json.data.screenshotsDeleted).toBe(1);
+    expect(json.data.errors).toEqual([{ businessId: "biz-down", message: "list failed" }]);
+  });
+
+  it("captures a screenshot prune throw without failing the sweep (non-Error too)", async () => {
+    vi.mocked(listBusinessesWithRetention).mockResolvedValue([]);
+    vi.mocked(pruneAiFlowScreenshots).mockRejectedValueOnce(new Error("storage down"));
+    const res = await POST(makeRequest());
+    const json = await res.json();
+    expect(res.status).toBe(200);
+    expect(json.data.screenshotsDeleted).toBe(0);
+    expect(json.data.errors).toEqual([
+      { businessId: "platform:aiflow-screenshots", message: "storage down" }
+    ]);
+
+    vi.mocked(pruneAiFlowScreenshots).mockRejectedValueOnce("string failure");
     const json2 = await (await POST(makeRequest())).json();
     expect(json2.data.errors[0].message).toBe("string failure");
   });

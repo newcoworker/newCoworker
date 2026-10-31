@@ -19,6 +19,10 @@ import {
 } from "@/lib/ai-flows/capture-limits";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import {
+  AIFLOW_SCREENSHOT_BUCKET,
+  listStoredFileNames
+} from "@/lib/ai-flows/screenshot-retention";
+import {
   DASHBOARD_PAGE_SIZE,
   decodeKeysetCursor,
   keysetOrFilter,
@@ -143,7 +147,7 @@ export type AiFlowRunStepRow = {
 };
 
 /** Private bucket the ai-flow-worker writes browse screenshots into. */
-const SCREENSHOT_BUCKET = "aiflow-screenshots";
+const SCREENSHOT_BUCKET = AIFLOW_SCREENSHOT_BUCKET;
 const CAPTURE_LIST_PAGE = 100;
 const CAPTURE_LIST_MAX = 500;
 const CAPTURE_SIGN_BATCH = 100;
@@ -784,11 +788,55 @@ async function signAiFlowCapturePaths(
 }
 
 /**
+ * Which stored paths are still in the bucket.
+ *
+ * Null means the list failed (or a path could not be checked): the caller
+ * signs every path rather than hiding a capture that is probably still there.
+ * A path with no folder prefix cannot be listed, so it is treated as present.
+ */
+async function presentScreenshotPaths(
+  db: SupabaseClient,
+  paths: string[]
+): Promise<Set<string> | null> {
+  const grouped = new Map<string, string[]>();
+  const present = new Set<string>();
+  for (const path of paths) {
+    const slash = path.lastIndexOf("/");
+    if (slash <= 0) {
+      present.add(path);
+      continue;
+    }
+    const prefix = path.slice(0, slash);
+    const group = grouped.get(prefix);
+    if (group) group.push(path);
+    else grouped.set(prefix, [path]);
+  }
+  for (const [prefix, wanted] of grouped) {
+    const names = await listStoredFileNames(async (folder, options) => {
+      const { data, error } = await db.storage.from(SCREENSHOT_BUCKET).list(folder, options);
+      if (error) return { data: null, error };
+      return { data, error: null };
+    }, prefix);
+    if (names === null) return null;
+    for (const path of wanted) {
+      if (names.has(path.slice(prefix.length + 1))) present.add(path);
+    }
+  }
+  return present;
+}
+
+/**
  * Sign short-lived URLs for each step that stored a browse screenshot
  * (`result.screenshot_path` / `screenshot_before_path`) and/or its paired page
  * source (`result.source_path` / `source_before_path`). The bucket is private,
- * so the dashboard can only reach either via a signed URL. Best-effort: a signing
- * failure leaves the URLs undefined rather than failing the whole run-detail read.
+ * so the dashboard can only reach either via a signed URL.
+ *
+ * Objects older than the screenshot retention window are gone. A path that is
+ * not in the bucket is left unsigned, and the investigate view says the
+ * capture is no longer available. A list failure signs anyway: hiding a live
+ * capture because the check failed is worse than a link that 404s, and the
+ * image element treats a failed load the same way. A signing failure also
+ * leaves the URLs undefined rather than failing the whole run-detail read.
  */
 async function attachScreenshotUrls(
   db: SupabaseClient,
@@ -811,7 +859,10 @@ async function attachScreenshotUrls(
     allKeys.map((k) => pathOf(s, k)).filter((p): p is string => p.length > 0)
   );
   if (paths.length === 0) return steps;
-  const signedByPath = await signAiFlowCapturePaths(db, paths);
+  const present = await presentScreenshotPaths(db, paths);
+  const live = present === null ? paths : paths.filter((p) => present.has(p));
+  if (live.length === 0) return steps;
+  const signedByPath = await signAiFlowCapturePaths(db, live);
   return steps.map((s) => {
     const mainUrl = signedByPath.get(pathOf(s, "screenshot_path"));
     const beforeUrl = signedByPath.get(pathOf(s, "screenshot_before_path"));

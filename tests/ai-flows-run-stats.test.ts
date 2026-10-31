@@ -1,11 +1,50 @@
 import { describe, expect, it } from "vitest";
 import {
   formatRunValue,
+  missingStoredCaptures,
   retrySummary,
   routingSummary,
   runTriggerEntries,
   runVarEntries
 } from "@/lib/ai-flows/run-stats";
+
+describe("missingStoredCaptures", () => {
+  it("is false when the step stored no capture path", () => {
+    expect(missingStoredCaptures({ result: null })).toEqual({ before: false, main: false });
+    expect(missingStoredCaptures({ result: { screenshot_path: "" } })).toEqual({
+      before: false,
+      main: false
+    });
+    expect(missingStoredCaptures({ result: { screenshot_path: 3 } })).toEqual({
+      before: false,
+      main: false
+    });
+  });
+
+  it("is true only for a stored path that has no signed URL", () => {
+    expect(
+      missingStoredCaptures({
+        result: {
+          screenshot_path: "biz/run/step-1.jpg",
+          screenshot_before_path: "biz/run/step-1-before.jpg"
+        }
+      })
+    ).toEqual({ before: true, main: true });
+    expect(
+      missingStoredCaptures({
+        result: { screenshot_path: "biz/run/step-1.jpg" },
+        screenshot_url: "https://signed/step-1",
+        screenshot_before_url: ""
+      })
+    ).toEqual({ before: false, main: false });
+    expect(
+      missingStoredCaptures({
+        result: { screenshot_before_path: "biz/run/step-1-before.jpg" },
+        screenshot_url: "https://signed/unrelated"
+      })
+    ).toEqual({ before: true, main: false });
+  });
+});
 
 describe("routingSummary", () => {
   it("returns null when there is no routing context", () => {
