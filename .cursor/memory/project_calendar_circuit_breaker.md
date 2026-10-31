@@ -7,7 +7,7 @@ metadata:
   originSessionId: calendar-circuit-breaker
 ---
 
-Three live event-calendar failures inside 30 minutes open `calendar_circuit_breakers`
+Three live failures of the same event calendar inside 30 minutes open `calendar_circuit_breakers`
 for that business (`noteCalendarCircuitOutcome`, called from the snapshot
 refresh that actually hit the provider, and only for an event or CalDAV
 calendar, not the calendar list). A success on a different calendar does

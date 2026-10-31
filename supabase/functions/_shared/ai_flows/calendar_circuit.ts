@@ -121,7 +121,12 @@ export function noteCircuitFailure(
   }
   let failureCount = 1;
   let windowStartedAtMs = nowMs;
-  if (row.windowStartedAtMs !== null && nowMs - row.windowStartedAtMs < windowMs) {
+  const sameKey = row.failingKey === null || row.failingKey === calendarKey;
+  if (
+    sameKey &&
+    row.windowStartedAtMs !== null &&
+    nowMs - row.windowStartedAtMs < windowMs
+  ) {
     failureCount = row.failureCount + 1;
     windowStartedAtMs = row.windowStartedAtMs;
   }

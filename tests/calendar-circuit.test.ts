@@ -91,6 +91,25 @@ describe("noteCircuitFailure", () => {
     expect(held.row.openUntilMs).toBe(opened.row.openUntilMs);
   });
 
+  it("does not add one calendar's failure onto another calendar's streak", () => {
+    let row = emptyCircuit();
+    row = noteCircuitFailure(row, NOW, "events:primary").row;
+    row = noteCircuitFailure(row, NOW + 1000, "events:primary").row;
+    expect(row.failureCount).toBe(2);
+    const other = noteCircuitFailure(row, NOW + 2000, "events:other");
+    expect(other.opened).toBe(false);
+    expect(other.row.failureCount).toBe(1);
+    expect(other.row.failingKey).toBe("events:other");
+    expect(other.row.windowStartedAtMs).toBe(NOW + 2000);
+    const third = noteCircuitFailure(
+      noteCircuitFailure(other.row, NOW + 3000, "events:other").row,
+      NOW + 4000,
+      "events:other"
+    );
+    expect(third.opened).toBe(true);
+    expect(third.row.failingKey).toBe("events:other");
+  });
+
   it("starts a new window after the old one expires, and a half-open failure reopens", () => {
     const stale = noteCircuitFailure(
       { ...emptyCircuit(), failureCount: 4, windowStartedAtMs: NOW - WINDOW_MS - 1 },
