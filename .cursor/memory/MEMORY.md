@@ -67,7 +67,7 @@ Project memory store. Read the linked file before acting; do not re-derive a kno
 - [Supabase as an OAuth server](project_supabase_oauth_server_capabilities.md) - userinfo yes, CIMD no, accepts resource; shared aud
 - [MCP OAuth refresh lifetime](project_mcp_oauth_refresh_lifetime.md) - this app is the issuer; 90-day sliding HMAC refresh; older counters replay and do not revoke; existing clients re-authorize once
 - [MCP SMS client label](project_mcp_sms_client_label.md) - connector bubbles use the OAuth client name (cid on the access token, side table, not a column on sms_outbound_log); unknown clients say AI connector; calendar reminders compute trigger.call_when at send time; no recent-text guard
-- [MCP platform admin cross-business](project_mcp_platform_admin_cross_business.md) - ADMIN_EMAIL on a connector session only; explicit business_id; owner permissions; logAdminAction; omit stays membership; non-admins unchanged
+- [MCP platform admin cross-business](project_mcp_platform_admin_cross_business.md) - ADMIN_EMAIL on a connector session only; explicit business_id; owner permissions; logAdminAction; omit stays membership; non-admins unchanged; get_flow_run_captures signs aiflow-screenshots server-side (10 min), staff refused, foreign run is not found
 - [next build does not typecheck tests](project_next_build_skips_test_typecheck.md) - run npx tsc --noEmit after editing tests
 - [callWindow skip resolves to not_placed](project_call_window_skip_not_placed_trap.md) - use defer, stop ladders on REACHED
 - [Roster member tags](project_roster_member_tags.md) - tags say what a teammate handles; fails safe to everyone

@@ -17,8 +17,18 @@ import {
   runWithMcpToolContext
 } from "@/lib/mcp/admin-scope";
 
+type McpTextBlock = { type: "text"; text: string };
+
+type McpImageBlock = { type: "image"; data: string; mimeType: string };
+
+/**
+ * Tool results are text first. Image blocks, when a tool attaches one, follow
+ * the text. The MCP server accepts this shape (`ImageContent`: base64 data
+ * plus a mime type). The first block stays text so the acted-on note can
+ * append to it.
+ */
 export type McpTextResult = {
-  content: Array<{ type: "text"; text: string }>;
+  content: [McpTextBlock, ...Array<McpTextBlock | McpImageBlock>];
   /**
    * The same payload as `content`, unstringified, for clients that can read
    * data rather than parse prose. Required whenever the tool declares an
@@ -142,8 +152,41 @@ export function defineMcpTool<Shape extends z.ZodRawShape>(def: {
  * rejects. Every tool here returns an object, so that path is a guard, not a
  * behavior.
  */
+const MCP_IMAGES = Symbol("mcpImages");
+
+/**
+ * Attach image blocks to a tool payload without putting the bytes in the
+ * JSON the model also receives. The property is not enumerable, so
+ * `JSON.stringify` and the output schema both ignore it.
+ */
+export function withMcpImages<T extends Record<string, unknown>>(
+  data: T,
+  images: Array<{ data: string; mimeType: string }>
+): T {
+  if (images.length === 0) return data;
+  Object.defineProperty(data, MCP_IMAGES, { value: images, enumerable: false });
+  return data;
+}
+
+function readMcpImages(data: unknown): Array<{ data: string; mimeType: string }> {
+  if (typeof data !== "object" || data === null) return [];
+  const images = (data as Record<symbol, unknown>)[MCP_IMAGES];
+  if (!Array.isArray(images)) return [];
+  return images as Array<{ data: string; mimeType: string }>;
+}
+
 export function jsonResult(data: unknown): McpTextResult {
-  const content = [{ type: "text" as const, text: JSON.stringify(data, null, 2) }];
+  const images = readMcpImages(data);
+  const content: McpTextResult["content"] = [
+    { type: "text", text: JSON.stringify(data, null, 2) },
+    ...images.map(
+      (image): McpImageBlock => ({
+        type: "image",
+        data: image.data,
+        mimeType: image.mimeType
+      })
+    )
+  ];
   const isPlainObject = typeof data === "object" && data !== null && !Array.isArray(data);
   return isPlainObject
     ? { content, structuredContent: data as Record<string, unknown> }

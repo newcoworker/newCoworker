@@ -1125,7 +1125,7 @@ time an existing client must re-authorize.
   dashboard edits), AiFlow CRUD + `trigger_flow` (definitions validated by
   `parseAiFlowDefinition` + binding checks; `get_flow_schema` returns the
   authoring vocabulary; `get_flow` also returns `drip_queue`, the queued
-  count and the estimated first and last send in the flow's timezone), `repace_flow_drip` (recompute a flow's queued
+  count and the estimated first and last send in the flow's timezone), `get_flow_run_captures` (screenshots and page source a run saved, as 10-minute signed URLs from the private bucket, with optional inline page source), `repace_flow_drip` (recompute a flow's queued
   first-send drip slots, including enrollments from before markers
   existed), `cancel_queued_flow_runs` (cancel that flow's queued first
   sends; `include_in_flight` also cancels queued runs past step 0), agent CRUD (tier-capped), `send_whatsapp` (same

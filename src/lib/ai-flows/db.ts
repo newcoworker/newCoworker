@@ -8,6 +8,13 @@
  *
  * Schema: supabase/migrations/20260608000000_ai_flows.sql.
  */
+import {
+  AIFLOW_CAPTURE_HTML_MAX_BYTES,
+  AIFLOW_CAPTURE_HTML_MAX_FILES,
+  AIFLOW_CAPTURE_IMAGE_MAX_BYTES,
+  AIFLOW_CAPTURE_IMAGE_MAX_COUNT,
+  AIFLOW_CAPTURE_SIGNED_URL_TTL_S
+} from "@/lib/ai-flows/capture-limits";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import {
   DASHBOARD_PAGE_SIZE,
@@ -135,8 +142,12 @@ export type AiFlowRunStepRow = {
 
 /** Private bucket the ai-flow-worker writes browse screenshots into. */
 const SCREENSHOT_BUCKET = "aiflow-screenshots";
-/** Signed-URL lifetime for dashboard screenshot viewing. */
-const SCREENSHOT_SIGNED_URL_TTL_S = 600;
+const CAPTURE_LIST_PAGE = 100;
+const CAPTURE_LIST_MAX = 500;
+const CAPTURE_SIGN_BATCH = 100;
+const CAPTURE_NAME = /^step-(\d+)(?:-([A-Za-z0-9]+))?\.(jpg|html)$/;
+const CAPTURE_ID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
  * One column list in two shapes: the box data API takes an array of names,
@@ -731,6 +742,30 @@ export async function listAiFlowRunSteps(
 }
 
 /**
+ * Sign short-lived URLs for paths in the private screenshots bucket.
+ * Best-effort: a failed batch is skipped, and the caller leaves those URLs
+ * empty rather than failing the whole read. Shared by the dashboard run
+ * detail and `listAiFlowRunCaptures`.
+ */
+async function signAiFlowCapturePaths(
+  db: SupabaseClient,
+  paths: string[]
+): Promise<Map<string, string>> {
+  const signedByPath = new Map<string, string>();
+  const unique = [...new Set(paths)];
+  const storage = db.storage.from(SCREENSHOT_BUCKET);
+  for (let i = 0; i < unique.length; i += CAPTURE_SIGN_BATCH) {
+    const batch = unique.slice(i, i + CAPTURE_SIGN_BATCH);
+    const { data, error } = await storage.createSignedUrls(batch, AIFLOW_CAPTURE_SIGNED_URL_TTL_S);
+    if (error || !data) continue;
+    for (const entry of data) {
+      if (entry.path && entry.signedUrl) signedByPath.set(entry.path, entry.signedUrl);
+    }
+  }
+  return signedByPath;
+}
+
+/**
  * Sign short-lived URLs for each step that stored a browse screenshot
  * (`result.screenshot_path` / `screenshot_before_path`) and/or its paired page
  * source (`result.source_path` / `source_before_path`). The bucket is private,
@@ -758,15 +793,7 @@ async function attachScreenshotUrls(
     allKeys.map((k) => pathOf(s, k)).filter((p): p is string => p.length > 0)
   );
   if (paths.length === 0) return steps;
-  const signedByPath = new Map<string, string>();
-  const { data, error } = await db.storage
-    .from(SCREENSHOT_BUCKET)
-    .createSignedUrls([...new Set(paths)], SCREENSHOT_SIGNED_URL_TTL_S);
-  if (!error && data) {
-    for (const entry of data) {
-      if (entry.path && entry.signedUrl) signedByPath.set(entry.path, entry.signedUrl);
-    }
-  }
+  const signedByPath = await signAiFlowCapturePaths(db, paths);
   return steps.map((s) => {
     const mainUrl = signedByPath.get(pathOf(s, "screenshot_path"));
     const beforeUrl = signedByPath.get(pathOf(s, "screenshot_before_path"));
@@ -781,6 +808,255 @@ async function attachScreenshotUrls(
       ...(sourceBeforeUrl ? { source_before_url: sourceBeforeUrl } : {})
     };
   });
+}
+
+type CaptureSlotFile = {
+  path: string;
+  size: number | null;
+  updated_at: string | null;
+};
+
+type CaptureSlot = {
+  step: number;
+  variant: string | null;
+  screenshot: CaptureSlotFile | null;
+  html: CaptureSlotFile | null;
+};
+
+function captureFileSize(metadata: unknown): number | null {
+  if (typeof metadata !== "object" || metadata === null) return null;
+  const record = metadata as { size?: unknown; contentLength?: unknown };
+  const raw = record.size ?? record.contentLength;
+  return typeof raw === "number" && Number.isFinite(raw) ? raw : null;
+}
+
+function parseCaptureName(
+  name: string
+): { step: number; variant: string | null; kind: "jpg" | "html" } | null {
+  const match = CAPTURE_NAME.exec(name);
+  if (!match) return null;
+  return {
+    step: Number(match[1]),
+    variant: match[2] ?? null,
+    kind: match[3] === "html" ? "html" : "jpg"
+  };
+}
+
+function truncateUtf8(text: string, maxBytes: number): { text: string; truncated: boolean } {
+  const buf = Buffer.from(text, "utf8");
+  if (buf.length <= maxBytes) return { text, truncated: false };
+  let end = maxBytes;
+  // A cut that lands inside a multibyte character walks back to the lead byte
+  // so the returned string stays valid UTF-8. The lead byte itself is excluded.
+  while ((buf[end] & 0xc0) === 0x80) end -= 1;
+  return { text: buf.subarray(0, end).toString("utf8"), truncated: true };
+}
+
+type CaptureStorage = ReturnType<SupabaseClient["storage"]["from"]>;
+
+async function downloadCaptureBytes(storage: CaptureStorage, path: string): Promise<Buffer | null> {
+  const { data, error } = await storage.download(path);
+  if (error || !data) return null;
+  return Buffer.from(await data.arrayBuffer());
+}
+
+/**
+ * List the screenshots and page source stored for one run.
+ *
+ * Objects live at `{businessId}/{runId}/step-N[-variant].jpg` and the matching
+ * `.html`. The worker upserts those paths on retry. This reads the folder
+ * (not only the paths recorded on the step row) and signs each object with
+ * the same bucket and TTL the dashboard investigate view uses. A list error
+ * throws: an empty folder and a failed read must not look the same.
+ */
+export async function listAiFlowRunCaptures(
+  businessId: string,
+  runId: string,
+  options?: {
+    step?: number;
+    includeHtml?: boolean;
+    includeImage?: boolean;
+  },
+  client?: SupabaseClient
+): Promise<{
+  run_id: string;
+  business_id: string;
+  expires_in_seconds: number;
+  captures: Array<{
+    step: number;
+    variant: string | null;
+    screenshot_path: string | null;
+    screenshot_size: number | null;
+    screenshot_updated_at: string | null;
+    screenshot_url: string | null;
+    html_path: string | null;
+    html_size: number | null;
+    html_updated_at: string | null;
+    html_url: string | null;
+    html?: string;
+    html_truncated?: boolean;
+  }>;
+  image_note: string | null;
+  html_note: string | null;
+  images: Array<{ data: string; mimeType: "image/jpeg" }>;
+}> {
+  if (!CAPTURE_ID.test(businessId) || !CAPTURE_ID.test(runId)) {
+    throw new Error("listAiFlowRunCaptures: invalid id");
+  }
+  const db = await resolveDb(client);
+  const storage = db.storage.from(SCREENSHOT_BUCKET);
+  const prefix = `${businessId}/${runId}`;
+  const listed: Array<{ name?: unknown; updated_at?: unknown; metadata?: unknown }> = [];
+  for (let offset = 0; listed.length < CAPTURE_LIST_MAX; offset += CAPTURE_LIST_PAGE) {
+    const { data, error } = await storage.list(prefix, {
+      limit: CAPTURE_LIST_PAGE,
+      offset,
+      sortBy: { column: "name", order: "asc" }
+    });
+    if (error) throw new Error(`listAiFlowRunCaptures: ${error.message}`);
+    const rows = (data ?? []) as Array<{
+      name?: unknown;
+      updated_at?: unknown;
+      metadata?: unknown;
+    }>;
+    listed.push(...rows);
+    if (rows.length < CAPTURE_LIST_PAGE) break;
+  }
+  if (listed.length > CAPTURE_LIST_MAX) listed.length = CAPTURE_LIST_MAX;
+
+  const stepFilter = options?.step;
+  const includeHtml = options?.includeHtml === true;
+  const includeImage = options?.includeImage === true;
+  const slots = new Map<string, CaptureSlot>();
+  for (const row of listed) {
+    if (typeof row.name !== "string") continue;
+    const parsed = parseCaptureName(row.name);
+    if (!parsed) continue;
+    if (stepFilter !== undefined && parsed.step !== stepFilter) continue;
+    const key = `${parsed.step}:${parsed.variant ?? ""}`;
+    let slot = slots.get(key);
+    if (!slot) {
+      slot = { step: parsed.step, variant: parsed.variant, screenshot: null, html: null };
+      slots.set(key, slot);
+    }
+    const file: CaptureSlotFile = {
+      path: `${prefix}/${row.name}`,
+      size: captureFileSize(row.metadata),
+      updated_at: typeof row.updated_at === "string" ? row.updated_at : null
+    };
+    if (parsed.kind === "html") slot.html = file;
+    else slot.screenshot = file;
+  }
+
+  const ordered = [...slots.values()].sort(
+    (a, b) => a.step - b.step || (a.variant ?? "").localeCompare(b.variant ?? "")
+  );
+  const paths = ordered.flatMap((slot) =>
+    [slot.screenshot?.path, slot.html?.path].filter((path): path is string => !!path)
+  );
+  const signed = paths.length === 0 ? new Map<string, string>() : await signAiFlowCapturePaths(db, paths);
+
+  const htmlFileCap =
+    stepFilter === undefined ? AIFLOW_CAPTURE_HTML_MAX_FILES : Number.POSITIVE_INFINITY;
+  let htmlInlined = 0;
+  let htmlOmitted = false;
+  let htmlUnreadable = false;
+  const images: Array<{ data: string; mimeType: "image/jpeg" }> = [];
+  const imageNotes: string[] = [];
+  if (includeImage && stepFilter === undefined) {
+    imageNotes.push(
+      "Pass step to attach a screenshot inline. Every capture still has a signed URL."
+    );
+  }
+
+  const captures = [];
+  for (const slot of ordered) {
+    let htmlBody: { text: string; truncated: boolean } | null = null;
+    if (includeHtml && slot.html) {
+      if (htmlInlined >= htmlFileCap) {
+        htmlOmitted = true;
+      } else {
+        const bytes = await downloadCaptureBytes(storage, slot.html.path);
+        if (!bytes) htmlUnreadable = true;
+        else {
+          htmlBody = truncateUtf8(bytes.toString("utf8"), AIFLOW_CAPTURE_HTML_MAX_BYTES);
+          htmlInlined += 1;
+        }
+      }
+    }
+    captures.push({
+      step: slot.step,
+      variant: slot.variant,
+      screenshot_path: slot.screenshot?.path ?? null,
+      screenshot_size: slot.screenshot?.size ?? null,
+      screenshot_updated_at: slot.screenshot?.updated_at ?? null,
+      screenshot_url: slot.screenshot ? (signed.get(slot.screenshot.path) ?? null) : null,
+      html_path: slot.html?.path ?? null,
+      html_size: slot.html?.size ?? null,
+      html_updated_at: slot.html?.updated_at ?? null,
+      html_url: slot.html ? (signed.get(slot.html.path) ?? null) : null,
+      ...(htmlBody ? { html: htmlBody.text, html_truncated: htmlBody.truncated } : {})
+    });
+  }
+
+  if (includeImage && stepFilter !== undefined) {
+    let skippedLarge = false;
+    let skippedCount = false;
+    let unreadable = false;
+    for (const slot of ordered) {
+      if (!slot.screenshot) continue;
+      if (images.length >= AIFLOW_CAPTURE_IMAGE_MAX_COUNT) {
+        skippedCount = true;
+        break;
+      }
+      const known = slot.screenshot.size;
+      if (known != null && known > AIFLOW_CAPTURE_IMAGE_MAX_BYTES) {
+        skippedLarge = true;
+        continue;
+      }
+      const bytes = await downloadCaptureBytes(storage, slot.screenshot.path);
+      if (!bytes) {
+        unreadable = true;
+        continue;
+      }
+      if (bytes.length > AIFLOW_CAPTURE_IMAGE_MAX_BYTES) {
+        skippedLarge = true;
+        continue;
+      }
+      images.push({ data: bytes.toString("base64"), mimeType: "image/jpeg" });
+    }
+    if (skippedLarge) {
+      imageNotes.push("A screenshot was too large to attach inline. Use its signed URL.");
+    }
+    if (skippedCount) {
+      imageNotes.push(
+        `Only the first ${AIFLOW_CAPTURE_IMAGE_MAX_COUNT} screenshots for that step were attached.`
+      );
+    }
+    if (unreadable) {
+      imageNotes.push("A screenshot could not be read inline. Use its signed URL.");
+    }
+  }
+
+  const htmlNotes: string[] = [];
+  if (htmlOmitted) {
+    htmlNotes.push(
+      `Page source was inlined for the first ${AIFLOW_CAPTURE_HTML_MAX_FILES} captures. Pass step to read a specific one. Every capture still has an html_url.`
+    );
+  }
+  if (htmlUnreadable) {
+    htmlNotes.push("Page source for one capture could not be read. Its signed URL is still included.");
+  }
+
+  return {
+    run_id: runId,
+    business_id: businessId,
+    expires_in_seconds: AIFLOW_CAPTURE_SIGNED_URL_TTL_S,
+    captures,
+    image_note: imageNotes.length > 0 ? imageNotes.join(" ") : null,
+    html_note: htmlNotes.length > 0 ? htmlNotes.join(" ") : null,
+    images
+  };
 }
 
 export type ApprovalDecision = "approve" | "skip" | "bypass_quiet_hours" | "deny";

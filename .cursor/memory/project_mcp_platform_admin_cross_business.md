@@ -60,3 +60,15 @@ is admin-only and has no `business_id`; `aal1` and a missing level are
 refused before the query, and `aal2` is allowed. Every other business-scoped
 tool throws. An existing connector must be connected again after MFA
 before cross-business calls work.
+
+`get_flow_run_captures` reads the private `aiflow-screenshots` bucket for one
+run (`{business_id}/{run_id}/step-N.jpg` and the paired `.html`). It signs
+with the same server-side helper and 10-minute TTL as the dashboard run
+investigate view (`signAiFlowCapturePaths` in `src/lib/ai-flows/db.ts`).
+The service-role key stays on the server. A normal user is limited to a run
+on their own business (`manage_aiflows`, so staff is refused). A run id from
+another business is "Run not found" and storage is not listed. Cross-business
+is the same connector admin at aal2, and the call is audited. Page source
+inlines up to 200 KB (4 files unless `step` is set). A jpg is an MCP image
+block only when `step` and `include_image` are set, capped at two images and
+1.5 MB. The tool is connector-only (`MCP_BRIDGE_EXCLUDED`).

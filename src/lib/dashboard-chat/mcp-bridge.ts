@@ -189,7 +189,9 @@ export const MCP_BRIDGE_EXCLUDED: Readonly<Record<string, string>> = {
   cancel_queued_flow_runs:
     "cancels every queued run of one automation; connectors and the dashboard route are the supported surfaces, and a chat turn must not wipe a queue on its own",
   search_platform_businesses:
-    "platform directory of every tenant; the companion is pinned to one business and must not enumerate other customers"
+    "platform directory of every tenant; the companion is pinned to one business and must not enumerate other customers",
+  get_flow_run_captures:
+    "run screenshots and page source are a connector investigate read; the dashboard already shows them on the run, and inlining page source into a chat turn is the wrong surface"
 };
 
 /**

@@ -11,13 +11,20 @@
  */
 
 import { z } from "zod";
+import {
+  AIFLOW_CAPTURE_HTML_MAX_BYTES,
+  AIFLOW_CAPTURE_HTML_MAX_FILES,
+  AIFLOW_CAPTURE_IMAGE_MAX_BYTES,
+  AIFLOW_CAPTURE_IMAGE_MAX_COUNT,
+  AIFLOW_CAPTURE_SIGNED_URL_TTL_S
+} from "@/lib/ai-flows/capture-limits";
 import { FLOW_TIMEZONE_LAST_RESORT } from "@/lib/ai-flows/editor-timezone";
 import {
   McpToolError,
   requireMcpBusinessRole,
   resolveMcpBusinessId
 } from "@/lib/mcp/auth";
-import { defineMcpTool, TOOL_BEHAVIOR } from "@/lib/mcp/tooling";
+import { defineMcpTool, TOOL_BEHAVIOR, withMcpImages } from "@/lib/mcp/tooling";
 import { rateLimit } from "@/lib/rate-limit";
 
 const businessIdField = z
@@ -571,6 +578,84 @@ export const restoreFlowVersionTool = defineMcpTool({
   }
 });
 
+const captureFileSchema = z.object({
+  step: z.number(),
+  variant: z.string().nullable(),
+  screenshot_path: z.string().nullable(),
+  screenshot_size: z.number().nullable(),
+  screenshot_updated_at: z.string().nullable(),
+  screenshot_url: z.string().nullable(),
+  html_path: z.string().nullable(),
+  html_size: z.number().nullable(),
+  html_updated_at: z.string().nullable(),
+  html_url: z.string().nullable(),
+  html: z.string().optional(),
+  html_truncated: z.boolean().optional()
+});
+
+const htmlKb = AIFLOW_CAPTURE_HTML_MAX_BYTES / 1024;
+const imageMb = AIFLOW_CAPTURE_IMAGE_MAX_BYTES / 1_000_000;
+const urlMinutes = AIFLOW_CAPTURE_SIGNED_URL_TTL_S / 60;
+
+const getFlowRunCapturesTool = defineMcpTool({
+  name: "get_flow_run_captures",
+  title: "Get automation run captures",
+  annotations: TOOL_BEHAVIOR.readLocal,
+  outputSchema: z.object({
+    run_id: z.string(),
+    business_id: z.string(),
+    expires_in_seconds: z.number(),
+    captures: z.array(captureFileSchema),
+    image_note: z.string().nullable(),
+    html_note: z.string().nullable()
+  }),
+  description:
+    `Read the screenshots and page source an AiFlow run saved. Each capture includes the step number, storage path, size, updated time, and a signed URL that lasts ${urlMinutes} minutes for the jpg and the html. Signing happens on the server. Pass include_html to inline page source (truncated to ${htmlKb} KB per file, at most ${AIFLOW_CAPTURE_HTML_MAX_FILES} files unless step is set). Pass step plus include_image to attach that step's jpg (at most ${AIFLOW_CAPTURE_IMAGE_MAX_COUNT}, and a file over ${imageMb} MB stays a URL). A run with nothing saved returns an empty list.`,
+  schema: {
+    business_id: businessIdField,
+    run_id: z.string().uuid().describe("The automation run whose saved screenshots and page source you want."),
+    step: z
+      .number()
+      .int()
+      .nonnegative()
+      .optional()
+      .describe(
+        "Only this step index, for example 3 for step-3.jpg. Omit it to list every captured step. Required when include_image is true."
+      ),
+    include_html: z
+      .boolean()
+      .optional()
+      .describe(
+        `When true, include page source inline, truncated to ${htmlKb} KB per file. At most ${AIFLOW_CAPTURE_HTML_MAX_FILES} files are inlined unless step is set.`
+      ),
+    include_image: z
+      .boolean()
+      .optional()
+      .describe(
+        `When true, attach the jpg for step as an image you can see. Pass step. At most ${AIFLOW_CAPTURE_IMAGE_MAX_COUNT} images, and a file over ${imageMb} MB stays a signed URL.`
+      )
+  },
+  handler: async (args, auth) => {
+    const businessId = await resolveMcpBusinessId(auth, args.business_id);
+    await requireMcpBusinessRole(auth, businessId, "manage_aiflows");
+    try {
+      const { getAiFlowRun, listAiFlowRunCaptures } = await import("@/lib/ai-flows/db");
+      const run = await getAiFlowRun(businessId, args.run_id);
+      if (!run || run.business_id !== businessId) throw new McpToolError("Run not found.");
+      const listing = await listAiFlowRunCaptures(businessId, run.id, {
+        ...(args.step !== undefined ? { step: args.step } : {}),
+        includeHtml: args.include_html === true,
+        includeImage: args.include_image === true
+      });
+      const { images, ...payload } = listing;
+      return withMcpImages(payload, images);
+    } catch (err) {
+      if (err instanceof McpToolError) throw err;
+      throw new McpToolError("Couldn't read this run's saved screenshots. Try again shortly.");
+    }
+  }
+});
+
 export const flowTools = [
   listFlowsTool,
   getFlowTool,
@@ -583,5 +668,6 @@ export const flowTools = [
   triggerFlowTool,
   runFlowTool,
   listFlowVersionsTool,
-  restoreFlowVersionTool
+  restoreFlowVersionTool,
+  getFlowRunCapturesTool
 ];

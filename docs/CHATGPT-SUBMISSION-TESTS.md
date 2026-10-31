@@ -405,6 +405,12 @@ re-annotated without this file being updated in the same PR.
 - **Open World: False** Reads one automation definition from our own database. Reading a flow does not execute it.
 - **Destructive: False** The automation is returned unchanged.
 
+### `get_flow_run_captures`
+
+- **Read Only: True** Reads the screenshots and page source an automation run already saved. It signs short-lived URLs and does not write, delete, or change the run.
+- **Open World: False** Reads our private storage bucket. It does not contact a customer, a browser, or any third-party service.
+- **Destructive: False** Nothing is modified. The saved files stay as they are.
+
 ### `get_flow_schema`
 
 - **Read Only: True** Returns the static schema describing the step types an automation can use. It reads no tenant data and writes nothing.
