@@ -98,16 +98,20 @@ describe("noteCircuitFailure", () => {
     expect(row.failureCount).toBe(2);
     const other = noteCircuitFailure(row, NOW + 2000, "events:other");
     expect(other.opened).toBe(false);
-    expect(other.row.failureCount).toBe(1);
-    expect(other.row.failingKey).toBe("events:other");
-    expect(other.row.windowStartedAtMs).toBe(NOW + 2000);
-    const third = noteCircuitFailure(
-      noteCircuitFailure(other.row, NOW + 3000, "events:other").row,
-      NOW + 4000,
+    expect(other.changed).toBe(false);
+    expect(other.row.failureCount).toBe(2);
+    expect(other.row.failingKey).toBe("events:primary");
+    const third = noteCircuitFailure(other.row, NOW + 3000, "events:primary");
+    expect(third.opened).toBe(true);
+    expect(third.row.failingKey).toBe("events:primary");
+    const afterWindow = noteCircuitFailure(
+      { ...row, windowStartedAtMs: NOW - WINDOW_MS - 1 },
+      NOW,
       "events:other"
     );
-    expect(third.opened).toBe(true);
-    expect(third.row.failingKey).toBe("events:other");
+    expect(afterWindow.opened).toBe(false);
+    expect(afterWindow.row.failureCount).toBe(1);
+    expect(afterWindow.row.failingKey).toBe("events:other");
   });
 
   it("starts a new window after the old one expires, and a half-open failure reopens", () => {

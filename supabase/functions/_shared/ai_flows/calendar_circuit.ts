@@ -121,14 +121,16 @@ export function noteCircuitFailure(
   }
   let failureCount = 1;
   let windowStartedAtMs = nowMs;
-  const sameKey = row.failingKey === null || row.failingKey === calendarKey;
-  if (
-    sameKey &&
-    row.windowStartedAtMs !== null &&
-    nowMs - row.windowStartedAtMs < windowMs
-  ) {
+  const started = row.windowStartedAtMs;
+  const inWindow = started !== null && nowMs - started < windowMs;
+  // Another calendar must not add to this streak and must not wipe it.
+  // A success on that other calendar already leaves the row alone.
+  if (inWindow && row.failingKey !== null && row.failingKey !== calendarKey) {
+    return { row, opened: false, changed: false };
+  }
+  if (inWindow) {
     failureCount = row.failureCount + 1;
-    windowStartedAtMs = row.windowStartedAtMs;
+    windowStartedAtMs = started;
   }
   if (failureCount >= failuresToOpen) {
     return {
