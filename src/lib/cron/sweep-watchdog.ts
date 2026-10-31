@@ -77,6 +77,7 @@ export const SWEEP_EXPECTATIONS: Record<
   // Every two minutes.
   "vps-worker-fallback-sweep": { maxGapMinutes: 15, schedule: "*/2 * * * *" },
   // Every five minutes.
+  "aiflow-queue-health": { maxGapMinutes: 60, schedule: "*/5 * * * *" },
   "blog-publish-sweep": { maxGapMinutes: 60, schedule: "*/5 * * * *" },
   "outreach-sweep": { maxGapMinutes: 60, schedule: "*/5 * * * *" },
   "provisioning-retry": {

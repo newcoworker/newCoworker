@@ -1,0 +1,50 @@
+/**
+ * POST /api/internal/aiflow-queue-health
+ *
+ * pg_cron -> Edge `aiflow-queue-health` -> this route.
+ * Bearer: `Authorization: Bearer <INTERNAL_CRON_SECRET>`.
+ *
+ * Flags a business whose oldest claimable queued AiFlow run is past the
+ * stuck threshold, and one whose calendar precheck failures exceed the
+ * threshold in the last hour. One open incident is one alert.
+ *
+ * 60s matches the Edge bridge.
+ */
+
+import { assertCronAuth } from "@/lib/cron-auth";
+import { errorResponse, successResponse } from "@/lib/api-response";
+import { withSweepRun } from "@/lib/cron/sweep-run";
+import { logger } from "@/lib/logger";
+import { sweepQueueHealth } from "@/lib/ai-flows/queue-health";
+
+export const maxDuration = 60;
+export const runtime = "nodejs";
+
+async function runSweep(request: Request): Promise<Response> {
+  if (!assertCronAuth(request)) {
+    return errorResponse("FORBIDDEN", "Invalid cron bearer", 403);
+  }
+  const startedAt = Date.now();
+  try {
+    const result = await sweepQueueHealth();
+    const durationMs = Date.now() - startedAt;
+    logger.info("aiflow-queue-health: summary", {
+      stuck: result.stuck,
+      queueAlerted: result.queueAlerted,
+      queueCleared: result.queueCleared,
+      calendarBursts: result.calendarBursts,
+      calendarAlerted: result.calendarAlerted,
+      calendarCleared: result.calendarCleared,
+      errors: result.errors.length,
+      durationMs
+    });
+    return successResponse({ ...result, durationMs, sweep: "aiflow-queue-health" });
+  } catch (err) {
+    logger.error("aiflow-queue-health: failed", {
+      error: err instanceof Error ? err.message : String(err)
+    });
+    return errorResponse("INTERNAL_SERVER_ERROR", "Sweep failed", 500);
+  }
+}
+
+export const POST = withSweepRun("aiflow-queue-health", runSweep);

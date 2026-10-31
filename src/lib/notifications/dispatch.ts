@@ -150,6 +150,12 @@ export type DispatchInput = {
    * claimable, it just shows as its number.
    */
   leadLabel?: string | null;
+  /**
+   * Email and the dashboard only. SMS, WhatsApp, Slack, push, Telegram,
+   * Teams, and Google Chat are skipped. KYP Ads owner alerts are email
+   * and the dashboard: the owner does not read SMS or WhatsApp.
+   */
+  emailAndDashboardOnly?: boolean;
 };
 
 export type DispatchChannelResult = {
@@ -594,6 +600,17 @@ export async function dispatchUrgentNotification(
     input.contactE164,
     input.leadTag
   );
+  if (input.emailAndDashboardOnly === true) {
+    targets.phones = [];
+    targets.phone = null;
+    targets.smsUrgentEnabled = false;
+    targets.whatsappUrgentEnabled = false;
+    targets.slackUrgentEnabled = false;
+    targets.pushUrgentEnabled = false;
+    targets.telegramUrgentEnabled = false;
+    targets.teamsUrgentEnabled = false;
+    targets.googleChatUrgentEnabled = false;
+  }
   // Strip trailing slash for parity with the Edge-function helpers and to
   // avoid `https://example.com//dashboard` / `//api/...` if the env var was
   // set with a stray slash.
