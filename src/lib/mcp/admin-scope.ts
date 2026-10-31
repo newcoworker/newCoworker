@@ -2,9 +2,10 @@
  * Platform-admin reach for the MCP connector.
  *
  * The admin is the existing platform owner: the login whose email matches
- * `ADMIN_EMAIL`, the same check as `getAuthUser().isAdmin`. It is computed
- * here from the verified token email. A client flag, header, or extra claim
- * is never consulted.
+ * `ADMIN_EMAIL` AND whose connector token came from an aal2 session. That
+ * is `hasAdminMfa`, the same check as the admin UI (CASA 3.3.1). Email
+ * alone is not enough: a password-only sign-in, or a token issued before
+ * this claim existed, stays inside the businesses that login belongs to.
  *
  * Only a connector session counts (`auth.client`, set by the route after it
  * verifies the bearer). The dashboard-chat bridge leaves `client` unset, so
@@ -19,11 +20,11 @@
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
-import { isAdminEmail } from "@/lib/auth/admin-aal";
+import { hasAdminMfa } from "@/lib/auth/admin-aal";
 import type { McpAuthUser } from "@/lib/mcp/auth";
 
 export function isMcpConnectorPlatformAdmin(auth: McpAuthUser): boolean {
-  return Boolean(auth.client) && isAdminEmail(auth.email);
+  return Boolean(auth.client) && hasAdminMfa(auth.email, auth.aal);
 }
 
 export type McpActedOnBusiness = {

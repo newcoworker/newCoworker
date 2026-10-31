@@ -96,7 +96,12 @@ describe("list_businesses", () => {
 
 describe("search_platform_businesses", () => {
   const ADMIN = "platform-admin@example.com";
-  const adminAuth = { userId: "admin-1", email: ADMIN, client: "claude" as const };
+  const adminAuth = {
+    userId: "admin-1",
+    email: ADMIN,
+    client: "claude" as const,
+    aal: "aal2" as const
+  };
   const OTHER = "22222222-2222-4222-8222-222222222222";
 
   afterEach(() => {

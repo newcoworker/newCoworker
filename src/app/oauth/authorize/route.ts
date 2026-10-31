@@ -8,6 +8,7 @@
 import { NextResponse } from "next/server";
 import { getAuthUser } from "@/lib/auth";
 import { safeInternalPath } from "@/lib/auth/safe-redirect";
+import { readBrowserSessionAal } from "@/lib/mcp/browser-session";
 import { beginMcpAuthorization, supabaseMcpOAuthRepo } from "@/lib/mcp/oauth-flow";
 
 export const dynamic = "force-dynamic";
@@ -31,7 +32,11 @@ export async function GET(request: Request) {
       state: url.searchParams.get("state"),
       resource: url.searchParams.get("resource")
     },
-    { userId: user.userId, email: user.email ?? "" },
+    {
+      userId: user.userId,
+      email: user.email ?? "",
+      sessionAal: user.email ? await readBrowserSessionAal() : null
+    },
     supabaseMcpOAuthRepo(),
     Date.now()
   );

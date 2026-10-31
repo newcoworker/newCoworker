@@ -340,7 +340,8 @@ describe("resolveMcpBusinessId", () => {
 const ADMIN_AUTH = {
   userId: "admin-1",
   email: "admin@biz.com",
-  client: "claude" as const
+  client: "claude" as const,
+  aal: "aal2" as const
 };
 
 describe("connector platform admin", () => {
@@ -431,6 +432,35 @@ describe("connector platform admin", () => {
         detail: expect.objectContaining({ businessName: null })
       })
     );
+  });
+
+  it("keeps an aal2 claim from a Supabase token and drops a junk one", async () => {
+    getClaimsMock.mockResolvedValue({
+      data: { claims: { ...VALID_CLAIMS, aal: "aal2" } },
+      error: null
+    });
+    expect(await verifySupabaseAccessToken("jwt")).toEqual({ ...AUTH, aal: "aal2" });
+    getClaimsMock.mockResolvedValue({
+      data: { claims: { ...VALID_CLAIMS, aal: "admin" } },
+      error: null
+    });
+    expect(await verifySupabaseAccessToken("jwt")).toEqual(AUTH);
+  });
+
+  it("refuses cross-business without MFA and still allows the admin's own business", async () => {
+    vi.mocked(getBusinessRoleForEmail).mockImplementation(async (businessId: string) =>
+      businessId === "home" ? "owner" : null
+    );
+    for (const aal of ["aal1", undefined] as const) {
+      const auth = { ...ADMIN_AUTH, ...(aal ? { aal } : {}) };
+      if (!aal) delete (auth as { aal?: string }).aal;
+      vi.mocked(logAdminAction).mockClear();
+      await expect(requireMcpBusinessRole(auth, "biz-1", "manage_aiflows")).rejects.toThrow(
+        /don't have permission/
+      );
+      await expect(requireMcpBusinessRole(auth, "home", "manage_aiflows")).resolves.toBe("owner");
+      expect(logAdminAction).not.toHaveBeenCalled();
+    }
   });
 
   it("still grants when the audit write fails", async () => {

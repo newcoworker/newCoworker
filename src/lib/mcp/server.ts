@@ -131,7 +131,8 @@ export function createMcpRouteHandlers(options: {
       ? {
           userId: issued.userId,
           email: issued.email,
-          oauthClientId: issued.clientId
+          oauthClientId: issued.clientId,
+          aal: issued.aal
         }
       : await verifySupabaseAccessToken(bearerToken);
     if (!user) return undefined;
@@ -150,7 +151,10 @@ export function createMcpRouteHandlers(options: {
         client: options.client,
         // Null (token without cid, or a Supabase JWT) stays off the extra
         // object so tools do not invent a client.
-        ...(user.oauthClientId ? { oauthClientId: user.oauthClientId } : {})
+        ...(user.oauthClientId ? { oauthClientId: user.oauthClientId } : {}),
+        // Absent on tokens issued before the claim, and on sessions with
+        // no level. Tools treat that as not MFA.
+        ...(user.aal ? { aal: user.aal } : {})
       }
     };
   };

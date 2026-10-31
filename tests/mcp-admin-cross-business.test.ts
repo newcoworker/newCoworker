@@ -358,7 +358,8 @@ describe("only the verified platform admin crosses businesses", () => {
   const admin: McpAuthUser = {
     userId: "admin-1",
     email: "Platform-Admin@example.com",
-    client: "claude"
+    client: "claude",
+    aal: "aal2"
   };
 
   it("re-paces, cancels, lists, and searches the named business, and audits the call", async () => {
@@ -419,13 +420,34 @@ describe("only the verified platform admin crosses businesses", () => {
     expect(listAiFlows).toHaveBeenCalledWith(OTHER);
 
     vi.mocked(listCustomerMemories).mockResolvedValue([
-      { customer_e164: "+19995550001", display_name: "Ada" }
+      { customer_e164: "+19995550001", display_name: "Ada" } as never as never
     ]);
     const found = (await runTool(searchTool, { query: "Ada", business_id: OTHER }, admin)) as {
       results: unknown[];
     };
     expect(listCustomerMemories).toHaveBeenCalledWith(OTHER, { search: "Ada", limit: 5 });
     expect(found.results.length).toBeGreaterThan(0);
+  });
+
+  it("an admin email without MFA cannot reach another business and can still use its own", async () => {
+    ids.role = "owner";
+    for (const aal of ["aal1", undefined] as const) {
+      const weak = {
+        userId: "admin-1",
+        email: "Platform-Admin@example.com",
+        client: "claude" as const,
+        ...(aal ? { aal } : {})
+      };
+      vi.mocked(repaceFlowDrip).mockClear();
+      vi.mocked(logAdminAction).mockClear();
+      await expect(runTool(repace, { business_id: OTHER, flow_id: FLOW }, weak)).rejects.toThrow(
+        REFUSAL
+      );
+      await expect(runTool(repace, { business_id: OWN, flow_id: FLOW }, weak)).resolves.toMatchObject({
+        updated: 1
+      });
+      expect(logAdminAction).not.toHaveBeenCalled();
+    }
   });
 
   it("does not grant the admin email on a non-connector caller, or when the business is missing", async () => {

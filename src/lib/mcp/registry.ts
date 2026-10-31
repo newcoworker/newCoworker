@@ -18,6 +18,7 @@
 
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/server";
+import { parseSessionAal } from "@/lib/auth/admin-aal";
 import type { McpAuthUser } from "@/lib/mcp/auth";
 import {
   errorResult,
@@ -91,8 +92,17 @@ export function authFromContext(ctx: unknown): McpAuthUser | null {
     /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(info.oauthClientId)
       ? info.oauthClientId
       : undefined;
+  // Only the two real levels. A forged "true" or "admin" is dropped. The
+  // route sets this from the verified token, not from the request.
+  const aal = parseSessionAal(info?.aal);
   return userId && email
-    ? { userId, email, client, ...(oauthClientId ? { oauthClientId } : {}) }
+    ? {
+        userId,
+        email,
+        client,
+        ...(oauthClientId ? { oauthClientId } : {}),
+        ...(aal ? { aal } : {})
+      }
     : null;
 }
 

@@ -192,7 +192,15 @@ function redirectUriAllowed(uri: string): boolean {
   return !BLOCKED_REDIRECT_SCHEMES.has(scheme);
 }
 
-export type SignedInUser = { userId: string; email: string };
+export type SignedInUser = {
+  userId: string;
+  email: string;
+  /**
+   * Browser session AAL at this step. aal2 is MFA. Absent or null is not
+   * MFA, and a cross-business connector grant will refuse it.
+   */
+  sessionAal?: "aal1" | "aal2" | null;
+};
 
 export type AuthorizeInput = {
   responseType: string;
@@ -254,7 +262,8 @@ export async function beginMcpAuthorization(
     codeChallengeMethod: "S256",
     codeHash: null,
     status: "pending",
-    expiresAt: new Date(nowMs + MCP_AUTHORIZATION_TTL_MS).toISOString()
+    expiresAt: new Date(nowMs + MCP_AUTHORIZATION_TTL_MS).toISOString(),
+    sessionAal: user.sessionAal === "aal1" || user.sessionAal === "aal2" ? user.sessionAal : null
   };
   await repo.insertAuthorization(authorization);
 
@@ -352,7 +361,12 @@ export async function decideMcpAuthorization(
       })
     };
   }
-  return approveAuthorization(row, repo);
+  // The click is the assurance that matters. The user may have finished
+  // MFA after the pending row was created.
+  return approveAuthorization(
+    { ...row, sessionAal: user.sessionAal === "aal1" || user.sessionAal === "aal2" ? user.sessionAal : null },
+    repo
+  );
 }
 
 async function approveAuthorization(
@@ -362,7 +376,8 @@ async function approveAuthorization(
   const code = randomToken("ncwac_");
   const approved = await repo.transitionAuthorization(row.id, "pending", {
     status: "approved",
-    codeHash: sha256Hex(code)
+    codeHash: sha256Hex(code),
+    sessionAal: row.sessionAal
   });
   if (!approved) {
     return { kind: "error", status: 400, message: "This authorization request is invalid or has expired" };
@@ -493,7 +508,8 @@ async function authorizationCodeGrant(
       userId: found.userId,
       email: found.email,
       scope: found.scope,
-      resource: audience
+      resource: audience,
+      sessionAal: found.sessionAal
     },
     issuer,
     repo,
@@ -508,6 +524,7 @@ async function issueGrantTokens(
     email: string;
     scope: string;
     resource: string;
+    sessionAal: "aal1" | "aal2" | null;
   },
   issuer: string,
   repo: McpOAuthRepo,
@@ -526,7 +543,8 @@ async function issueGrantTokens(
     hmacKeyEncrypted: encrypted,
     counter: 1,
     rotatedAt: new Date(nowMs).toISOString(),
-    expiresAt
+    expiresAt,
+    sessionAal: input.sessionAal
   });
   return tokensForGrant(grant, hmacKey, issuer, nowMs);
 }
@@ -544,7 +562,8 @@ function tokensForGrant(
       email: grant.email,
       aud: grant.resource ?? `${issuer}/api/mcp`,
       scope: grant.scope,
-      clientId: grant.clientId
+      clientId: grant.clientId,
+      sessionAal: grant.sessionAal
     },
     nowMs
   );

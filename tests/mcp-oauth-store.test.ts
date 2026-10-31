@@ -173,7 +173,8 @@ describe("authorizations", () => {
     codeChallengeMethod: "S256",
     codeHash: null,
     status: "pending" as const,
-    expiresAt: "2026-10-14T00:00:00.000Z"
+    expiresAt: "2026-10-14T00:00:00.000Z",
+    sessionAal: null
   };
 
   it("inserts, reads, and finds by code hash", async () => {

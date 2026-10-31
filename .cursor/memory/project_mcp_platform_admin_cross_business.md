@@ -8,12 +8,16 @@ metadata:
   modified: 2026-10-31T01:30:00.000Z
 ---
 
-The MCP connector grants cross-business access only to the platform admin.
-That is the existing `ADMIN_EMAIL` check (`isAdminEmail` in
-`src/lib/auth/admin-aal.ts`), the same one `getAuthUser().isAdmin` uses.
-It is computed from the verified token email. A client flag, header, body
-field, or `adminViewAsBusinessId` stuffed into the bearer extra does not
-count: `authFromContext` copies only userId, email, client, and oauthClientId.
+The MCP connector grants cross-business access only to the platform admin
+who signed the connector in from an MFA session. That is `hasAdminMfa`
+(`ADMIN_EMAIL` and `aal2`), the same check as the admin UI. Email alone is
+not enough. The level is read from the browser session at authorize and
+again at approve (`signedInMcpUser`), stored on `mcp_oauth_grants.session_aal`,
+and copied into each access token's `aal` claim. A missing claim, `aal1`,
+or a grant from before this column is not MFA. Refresh keeps the level
+frozen on the grant. A client flag, header, or `adminViewAsBusinessId` is
+not copied. `authFromContext` copies `aal` only when it is exactly `aal1`
+or `aal2`.
 
 The grant also requires `auth.client`, which the MCP route sets after it
 verifies the bearer. The dashboard-chat bridge leaves `client` unset, so a
@@ -39,7 +43,8 @@ audited on the HQ path, because the role check there is against HQ.
 Actions still run through the normal tool code (no service-role tool, no
 SQL). Billing pause and other per-business rules stay inside those paths.
 
-**How to apply:** do not add a second admin list. Do not set `isAdmin` on
-`toAuthUser`. Do not copy unknown extra fields in `authFromContext`. A new
-plan tier belongs in `PLAN_TIERS`; the cross-business refusal matrix iterates
-that list plus `BUSINESS_ROLES`.
+**How to apply:** do not add a second admin list. Do not treat email alone
+as the admin. Do not set `isAdmin` on `toAuthUser`. A new plan tier belongs
+in `PLAN_TIERS`; the cross-business refusal matrix iterates that list plus
+`BUSINESS_ROLES`. An existing connector must be connected again after MFA
+before cross-business calls work.

@@ -18,6 +18,7 @@
  */
 
 import type { AuthUser } from "@/lib/auth";
+import { parseSessionAal } from "@/lib/auth/admin-aal";
 import type { BusinessAction, BusinessRole } from "@/lib/authz/policy";
 import {
   auditMcpAdminCrossBusiness,
@@ -50,6 +51,14 @@ export type McpAuthUser = {
    * Never used for authorization.
    */
   oauthClientId?: string;
+  /**
+   * Authenticator assurance of this connector token. `aal2` is the MFA
+   * step the admin UI requires. Set only from a verified access token
+   * (our `aal` claim, or a Supabase JWT's `aal`). Absent means the token
+   * was issued before the claim existed, or the session had no level.
+   * A client-supplied flag is not copied here.
+   */
+  aal?: "aal1" | "aal2";
   /**
    * Set ONLY by the dashboard-chat bridge, and only when the platform admin
    * is running a turn under view-as: the business id their view-as cookie
@@ -104,7 +113,8 @@ export async function verifySupabaseAccessToken(
     const role = typeof claims.role === "string" ? claims.role : "";
     const email = typeof claims.email === "string" ? claims.email.trim() : "";
     if (!sub || role !== "authenticated" || !email) return null;
-    return { userId: sub, email };
+    const aal = parseSessionAal(claims.aal);
+    return aal ? { userId: sub, email, aal } : { userId: sub, email };
   } catch {
     return null;
   }
@@ -127,10 +137,11 @@ export function toAuthUser(auth: McpAuthUser): AuthUser {
  * Role-gate one tool call on one business through the central permission
  * matrix, the MCP twin of `requireBusinessRole` (src/lib/auth.ts).
  *
- * A connector platform admin (ADMIN_EMAIL on a verified bearer, never a
- * client flag) is granted owner when their membership does not already
- * allow the action, after the business row is confirmed to exist. Everyone
- * else is role-checked exactly as before. Refusals are security-logged.
+ * A connector platform admin (ADMIN_EMAIL on a verified bearer that came
+ * from an aal2 session, never a client flag) is granted owner when their
+ * membership does not already allow the action, after the business row is
+ * confirmed to exist. Email without MFA stays on membership. Everyone else
+ * is role-checked exactly as before. Refusals are security-logged.
  */
 export async function requireMcpBusinessRole(
   auth: McpAuthUser,

@@ -148,7 +148,7 @@ describe("list_system_logs authz", () => {
     vi.mocked(getBusinessRoleForEmail).mockImplementation(async (id: string) =>
       id === HQ_BUSINESS_ID ? "owner" : null
     );
-    const admin = { ...AUTH, client: "claude" as const };
+    const admin = { ...AUTH, client: "claude" as const, aal: "aal2" as const };
     const fleet = await runMcpTool(listSystemLogsTool, {}, admin);
     expect(fleet.isError).toBeUndefined();
     expect(fleet.content[0].text).toContain("fleet-wide");

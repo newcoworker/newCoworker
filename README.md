@@ -1103,8 +1103,9 @@ locally. Older Supabase Auth tokens still verify via `auth.getClaims`
 ([src/lib/mcp/auth.ts](src/lib/mcp/auth.ts)). Either way the caller is
 **role-checked per business through the same permission matrix as the
 dashboard** (`src/lib/authz/policy.ts`). A connector session for the platform
-admin (the `ADMIN_EMAIL` login, checked on the server from the verified token
-email, never from a client flag or header) may pass an explicit `business_id`
+admin (the `ADMIN_EMAIL` login on a connector token issued from an MFA
+session, `aal2`, the same check as the admin UI, never from a client flag
+or header) may pass an explicit `business_id`
 for any business and is granted that business's owner permissions for the
 call. Omitting `business_id` still resolves only a business the account
 belongs to. Each cross-business call is written with `logAdminAction`

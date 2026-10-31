@@ -157,6 +157,24 @@ describe("authFromContext", () => {
     expect(authFromContext({ authInfo: { extra: { userId: "u1", email: "a@b.c" } } })).toBeNull();
   });
 
+  it("copies aal1 or aal2 and drops any other assurance value", () => {
+    expect(
+      authFromContext({
+        http: { authInfo: { extra: { userId: "u1", email: "a@b.c", aal: "aal2" } } }
+      })
+    ).toEqual({ userId: "u1", email: "a@b.c", client: "claude", aal: "aal2" });
+    expect(
+      authFromContext({
+        http: { authInfo: { extra: { userId: "u1", email: "a@b.c", aal: "aal1" } } }
+      })
+    ).toEqual({ userId: "u1", email: "a@b.c", client: "claude", aal: "aal1" });
+    expect(
+      authFromContext({
+        http: { authInfo: { extra: { userId: "u1", email: "a@b.c", aal: "admin" } } }
+      })
+    ).toEqual({ userId: "u1", email: "a@b.c", client: "claude" });
+  });
+
   it("drops a client-supplied admin flag and view-as pin", () => {
     // The bearer extra is written by the route from the verified token.
     // A caller who stuffs isAdmin or adminViewAsBusinessId into that object
