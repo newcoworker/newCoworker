@@ -860,10 +860,11 @@ describe("ai flow queue health predicates", () => {
     const flowId = await createFlow(db, biz, DEF);
     const client = new Client({ connectionString: url });
     await client.connect();
-    const role = "queue_health_itest_writer";
-    // Rows inserted after the stamp trigger already have queued_since, so
-    // this is the migration's assignment without the null filter. The
-    // filter is what the migration uses to find pre-trigger rows.
+    // A freshly created BYPASSRLS role restarted the local database when
+    // this suite switched to it. Use the session user when that user is
+    // already a non-superuser, and authenticated otherwise. Rows inserted
+    // after the stamp trigger already have queued_since, so this is the
+    // migration's assignment without the null filter.
     const stamp = `
       update public.ai_flow_runs
       set queued_since = greatest(
@@ -880,18 +881,6 @@ describe("ai flow queue health predicates", () => {
       returning revision, updated_at
     `;
     try {
-      const existing = await client.query("select 1 from pg_roles where rolname = $1", [role]);
-      if ((existing.rowCount ?? 0) > 0) {
-        await client.query(`revoke ${role} from session_user`);
-        await client.query(`revoke all privileges on table public.ai_flow_runs from ${role}`);
-        await client.query(`drop role ${role}`);
-      }
-      // BYPASSRLS matches a migration role that owns the table: row policies
-      // do not apply. rolsuper stays false, so the replication parameter is
-      // still denied. The session user can set that parameter, so the
-      // backfill has to run as this role or CI would miss the failure.
-      // Membership is required before SET ROLE.
-      await client.query(`create role ${role} nosuperuser bypassrls nologin`);
       const inserted = await client.query<{ id: string; revision: number; updated_at: string }>(
         `insert into public.ai_flow_runs (flow_id, business_id, status, current_step, context)
          values ($1, $2, 'queued', 0, '{}'::jsonb)
@@ -904,22 +893,30 @@ describe("ai flow queue health predicates", () => {
       if (!before) throw new Error("queued run was not inserted");
 
       await client.query("begin");
-      await client.query(`grant ${role} to session_user`);
-      await client.query(`grant select, update on public.ai_flow_runs to ${role}`);
-      const attrs = await client.query<{ rolsuper: boolean; can_set: boolean }>(
+      const session = await client.query<{ rolsuper: boolean; can_set: boolean }>(
         `select rolsuper,
-                has_parameter_privilege($1, 'session_replication_role', 'SET') as can_set
+                has_parameter_privilege(current_user, 'session_replication_role', 'SET') as can_set
          from pg_roles
-         where rolname = $1`,
-        [role]
+         where rolname = current_user`
       );
-      expect(attrs.rows[0]?.rolsuper).toBe(false);
-      expect(attrs.rows[0]?.can_set).toBe(false);
-
-      // Do not assign the replication parameter from this role. That
-      // statement restarted the local database (recovery mode) and failed
-      // the rest of the suite. The privilege check above is the guard.
-      await client.query(`set local role ${role}`);
+      // The migration runner in this suite can be a superuser. authenticated
+      // is not, and this file already switches to it for the index write.
+      if (session.rows[0]?.rolsuper || session.rows[0]?.can_set) {
+        await client.query("grant select, update on public.ai_flow_runs to authenticated");
+        await client.query(
+          `create policy queue_health_itest_backfill on public.ai_flow_runs
+           for all to authenticated using (true) with check (true)`
+        );
+        await client.query("set local role authenticated");
+      }
+      const acting = await client.query<{ rolsuper: boolean; can_set: boolean }>(
+        `select rolsuper,
+                has_parameter_privilege(current_user, 'session_replication_role', 'SET') as can_set
+         from pg_roles
+         where rolname = current_user`
+      );
+      expect(acting.rows[0]?.rolsuper).toBe(false);
+      expect(acting.rows[0]?.can_set).toBe(false);
       const control = await client.query<{ revision: number; updated_at: string }>(stamp, [runId]);
       expect(control.rowCount).toBe(1);
       expect(Number(control.rows[0]?.revision)).toBe(Number(before.revision) + 1);
@@ -941,16 +938,7 @@ describe("ai flow queue health predicates", () => {
       } catch {
         // The connection may already be idle.
       }
-      try {
-        const existing = await client.query("select 1 from pg_roles where rolname = $1", [role]);
-        if ((existing.rowCount ?? 0) > 0) {
-          await client.query(`revoke ${role} from session_user`);
-          await client.query(`revoke all privileges on table public.ai_flow_runs from ${role}`);
-          await client.query(`drop role ${role}`);
-        }
-      } finally {
-        await client.end();
-      }
+      await client.end();
     }
   });
 
