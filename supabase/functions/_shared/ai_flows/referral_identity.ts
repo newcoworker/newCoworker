@@ -46,22 +46,28 @@ export function isEmptyExtracted(value: unknown): boolean {
 }
 
 /**
- * A ZIP is the trailing group after a two-letter state, with an optional
- * ZIP+4. A 5-digit street number is not a ZIP: "12357 N Hohokam Rd" used to
- * lose its street number and look like a city and ZIP (Patrick Dobbs,
- * Oct 31 2026). A value that is only a ZIP is still coarse.
+ * A trailing ZIP is coarse with or without a state, in either order, with
+ * a full state name or a trailing USA. A street number stays. "12357 N
+ * Hohokam Rd, Florence, AZ 85132" is a street (Patrick Dobbs, Oct 31 2026).
+ * "85142 AZ" is not.
  */
-const TRAILING_STATE_ZIP = /(^|[\s,])([A-Za-z]{2})\s+\d{5}(?:-\d{4})?\s*$/;
-const ZIP_ONLY = /^\d{5}(?:-\d{4})?$/;
+const ZIP_GROUP = String.raw`\d{5}(?:-\d{4})?`;
+const ZIP_ONLY = new RegExp(`^${ZIP_GROUP}$`);
+const TRAILING_COUNTRY = /\s*,?\s*(?:USA|U\.S\.A\.|United States)\s*$/i;
+const ZIP_THEN_STATE = new RegExp(`(?:^|[\\s,])${ZIP_GROUP}\\s+[A-Za-z]{2}\\s*$`);
+const WORDS_THEN_ZIP = new RegExp(
+  `(?:^|[\\s,])(?:[A-Za-z]{2}|[A-Za-z][A-Za-z .'-]{2,})\\s*,?\\s*${ZIP_GROUP}\\s*$`
+);
+const TRAILING_ZIP = new RegExp(`(?:^|[\\s,])${ZIP_GROUP}\\s*$`);
 
 export function isCoarsePostalAddress(value: string): boolean {
   if (isEmptyExtracted(value)) return true;
-  const trimmed = value.trim();
-  if (ZIP_ONLY.test(trimmed)) return true;
-  const withoutZip = trimmed.replace(TRAILING_STATE_ZIP, (_match, lead: string, state: string) => {
-    return `${lead === "," ? ", " : lead}${state}`;
-  });
-  return !/\d/.test(withoutZip);
+  let text = value.trim().replace(TRAILING_COUNTRY, "");
+  if (ZIP_ONLY.test(text)) return true;
+  text = text.replace(ZIP_THEN_STATE, "");
+  text = text.replace(WORDS_THEN_ZIP, "");
+  text = text.replace(TRAILING_ZIP, "");
+  return !/\d/.test(text);
 }
 
 /**

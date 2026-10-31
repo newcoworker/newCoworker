@@ -14,7 +14,7 @@
  */
 
 import { contactAliasOrFilter, emailContactKey, isFilterSafeEmail } from "../contact_key.ts";
-import { coerceDialableE164 } from "./engine.ts";
+import { coerceDialableE164, extractLeadIdentity } from "./engine.ts";
 import { isEmptyExtracted } from "./referral_identity.ts";
 import { referralDisplayNameUpgrade } from "./follow_up_reply.ts";
 
@@ -63,20 +63,47 @@ type ContactRow = {
 
 const COLUMNS = "id, display_name, customer_e164, email, tags, type, name_source";
 
+/**
+ * Lead phones. Not claimed_agent_phone or group_lead_phone: those are our
+ * side of the conversation. The name and email lists live on extractLeadIdentity.
+ */
+const SIGHT_PHONE_KEYS = [
+  "lead_phone",
+  "invitee_phone",
+  "guest_phone",
+  "prospect_phone",
+  "call_phone",
+  "subscriber_phone",
+  "seller_phone",
+  "buyer_phone",
+  "customer_phone",
+  "patient_phone",
+  "attendee_phone",
+  "contact_phone"
+] as const;
+
 function realName(vars: Record<string, unknown>): string {
-  for (const key of ["lead_name", "lead_first_name"]) {
+  const found = extractLeadIdentity(vars).name;
+  if (!found || isEmptyExtracted(found)) return "";
+  const name = found.trim().replace(/\s+/g, " ");
+  const letters = name.replace(/[^A-Za-z]/g, "");
+  return letters.length >= 2 ? name : "";
+}
+
+function realPhone(vars: Record<string, unknown>): string {
+  for (const key of SIGHT_PHONE_KEYS) {
     const raw = vars[key];
     if (typeof raw !== "string" || isEmptyExtracted(raw)) continue;
-    const name = raw.trim().replace(/\s+/g, " ");
-    const letters = name.replace(/[^A-Za-z]/g, "");
-    if (letters.length >= 2) return name;
+    const phone = coerceDialableE164(raw.trim());
+    if (phone) return phone;
   }
   return "";
 }
 
-function realEmail(value: unknown): string {
-  if (typeof value !== "string" || isEmptyExtracted(value)) return "";
-  const email = value.trim().toLowerCase();
+function realEmail(vars: Record<string, unknown>): string {
+  const found = extractLeadIdentity(vars).email;
+  if (!found || isEmptyExtracted(found)) return "";
+  const email = found.trim().toLowerCase();
   if (!isFilterSafeEmail(email)) return "";
   return email;
 }
@@ -91,10 +118,8 @@ function leadSightIdentity(
   const bag = vars ?? {};
   const name = realName(bag);
   if (!name) return null;
-  const phoneRaw = typeof bag.lead_phone === "string" ? bag.lead_phone : "";
-  const phone =
-    !isEmptyExtracted(phoneRaw) ? coerceDialableE164(phoneRaw.trim()) ?? "" : "";
-  const email = realEmail(bag.lead_email);
+  const phone = realPhone(bag);
+  const email = realEmail(bag);
   const key = phone || emailContactKey(email) || "";
   if (!key) return null;
   return { name, phone, email, key };
@@ -295,4 +320,43 @@ export async function saveLeadOnFirstSight(
     const message = e instanceof Error ? e.message : String(e);
     return { kind: "error", message };
   }
+}
+
+/**
+ * Fill a pasted name and a missing email onto one business's contact.
+ * The business id is part of the write: an id from another business is not
+ * updated, even if the caller already loaded that row.
+ */
+export async function applyPastedContactIdentity(
+  supabase: AnyClient,
+  args: {
+    businessId: string;
+    row: ContactRow;
+    name: string;
+    email: string;
+  }
+): Promise<{ contactId: string; name: string; phone: string; tags: string[] }> {
+  const current = (args.row.display_name ?? "").trim();
+  const manual = (args.row.name_source ?? "").trim().toLowerCase() === "manual";
+  const upgraded = manual ? null : referralDisplayNameUpgrade(current, args.name);
+  const nextName = upgraded || current || args.name;
+  const patch: Record<string, string> = {};
+  if (!manual && upgraded) patch.display_name = upgraded;
+  else if (!manual && !current && args.name) patch.display_name = args.name;
+  const email = args.email.trim().toLowerCase();
+  if (!(args.row.email ?? "").trim() && email && isFilterSafeEmail(email)) patch.email = email;
+  if (args.row.id && Object.keys(patch).length > 0) {
+    const { error } = await supabase
+      .from("contacts")
+      .update({ ...patch, updated_at: new Date().toISOString() })
+      .eq("id", args.row.id)
+      .eq("business_id", args.businessId);
+    if (error) throw error;
+  }
+  return {
+    contactId: args.row.id ?? "",
+    name: nextName,
+    phone: (args.row.customer_e164 ?? "").trim(),
+    tags: tagsOf(args.row)
+  };
 }

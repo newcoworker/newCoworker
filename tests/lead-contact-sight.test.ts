@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { saveLeadOnFirstSight } from "../supabase/functions/_shared/ai_flows/lead_contact_sight";
+import {
+  applyPastedContactIdentity,
+  saveLeadOnFirstSight
+} from "../supabase/functions/_shared/ai_flows/lead_contact_sight";
 
 const BIZ_A = "621a5b0d-c2ad-449f-9d74-9d50e7b27fa3";
 const BIZ_B = "11111111-1111-1111-1111-111111111111";
@@ -87,10 +90,11 @@ function fakeContacts(seed: Row[] = []) {
         }
         if (state.update) {
           const row = rows.find((item) => item.id === state.id && item.business_id === state.businessId);
-          if (!row) return { data: null, error: { message: "missing" } };
-          if (state.update.display_name) row.display_name = String(state.update.display_name);
-          if (state.update.email) row.email = String(state.update.email);
-          return { data: row, error: null };
+          if (row) {
+            if (state.update.display_name) row.display_name = String(state.update.display_name);
+            if (state.update.email) row.email = String(state.update.email);
+          }
+          return { data: row ?? null, error: null };
         }
         const row = state.id
           ? rows.find((item) => item.id === state.id && item.business_id === state.businessId) ?? null
@@ -240,5 +244,94 @@ describe("saveLeadOnFirstSight", () => {
     });
     expect(filed.kind).toBe("saved");
     expect(db.rows[0]?.customer_e164).toBe("email:dobbs.3@hotmail.com");
+  });
+
+  it("files a prospect, an invitee, and a clinic client under their own var names", async () => {
+    const prospect = fakeContacts();
+    const saved = await saveLeadOnFirstSight(prospect.api, {
+      businessId: BIZ_A,
+      vars: { prospect_name: "Rio Mesa", prospect_phone: "+14805550100", prospect_email: "rio@example.com" },
+      isStaff: notStaff
+    });
+    expect(saved.kind).toBe("saved");
+    expect(prospect.rows[0]?.display_name).toBe("Rio Mesa");
+    expect(prospect.rows[0]?.customer_e164).toBe("+14805550100");
+
+    const invitee = fakeContacts();
+    await saveLeadOnFirstSight(invitee.api, {
+      businessId: BIZ_A,
+      vars: { invitee_first_name: "Kav", invitee_phone: "+14805550101", invitee_email: "kav@example.com" },
+      isStaff: notStaff
+    });
+    expect(invitee.rows[0]?.display_name).toBe("Kav");
+
+    const client = fakeContacts();
+    await saveLeadOnFirstSight(client.api, {
+      businessId: BIZ_A,
+      vars: { client_first_name: "Nora", guest_phone: "+14805550102" },
+      isStaff: notStaff
+    });
+    expect(client.rows[0]?.customer_e164).toBe("+14805550102");
+
+    const staffPhone = fakeContacts();
+    const skipped = await saveLeadOnFirstSight(staffPhone.api, {
+      businessId: BIZ_A,
+      vars: { lead_name: "Amy Laidlaw", claimed_agent_phone: "+16026951142" },
+      isStaff: notStaff
+    });
+    expect(skipped.kind).toBe("waiting");
+    expect(staffPhone.rows).toHaveLength(0);
+  });
+
+  it("resolves two email-only inserts to one row", async () => {
+    const db = fakeContacts();
+    const first: Record<string, unknown> = {
+      lead_name: "Patrick Dobbs",
+      lead_email: "dobbs.3@hotmail.com"
+    };
+    const second: Record<string, unknown> = {
+      lead_name: "Patrick Dobbs",
+      lead_email: "Dobbs.3@hotmail.com"
+    };
+    const [a, b] = await Promise.all([
+      saveLeadOnFirstSight(db.api, { businessId: BIZ_A, vars: first, isStaff: notStaff }),
+      saveLeadOnFirstSight(db.api, { businessId: BIZ_A, vars: second, isStaff: notStaff })
+    ]);
+    expect(db.rows).toHaveLength(1);
+    expect(a).toMatchObject({ kind: "saved", contactId: db.rows[0]?.id });
+    expect(b).toMatchObject({ kind: "saved", contactId: db.rows[0]?.id });
+    expect(db.rows[0]?.customer_e164).toBe("email:dobbs.3@hotmail.com");
+  });
+
+  it("does not rename a contact that belongs to another business", async () => {
+    const db = fakeContacts([
+      {
+        id: "c-other",
+        business_id: BIZ_B,
+        customer_e164: "+19709855973",
+        display_name: "Other Business",
+        email: null,
+        tags: [],
+        type: "customer",
+        name_source: "auto"
+      }
+    ]);
+    const result = await applyPastedContactIdentity(db.api, {
+      businessId: BIZ_A,
+      row: {
+        id: "c-other",
+        display_name: "Other Business",
+        customer_e164: "+19709855973",
+        email: null,
+        tags: [],
+        type: "customer",
+        name_source: "auto"
+      },
+      name: "Patrick Dobbs",
+      email: "dobbs.3@hotmail.com"
+    });
+    expect(result.name).toBe("Other Business");
+    expect(db.rows[0]?.display_name).toBe("Other Business");
+    expect(db.rows[0]?.email).toBeNull();
   });
 });

@@ -93,7 +93,6 @@ import {
   matchFollowUpSavedIdentity,
   matchFollowUpTarget,
   parseFollowUpReply,
-  referralDisplayNameUpgrade,
   withPendingFollowUp,
   type FollowUpReply,
   type FollowUpRunRow,
@@ -112,7 +111,10 @@ import {
   ownerAlertNumbers,
   type StaffMatcher
 } from "../_shared/ai_flows/staff_numbers.ts";
-import { saveLeadOnFirstSight } from "../_shared/ai_flows/lead_contact_sight.ts";
+import {
+  applyPastedContactIdentity,
+  saveLeadOnFirstSight
+} from "../_shared/ai_flows/lead_contact_sight.ts";
 import {
   enqueueContactEventRuns,
   holdQueuedContactRunsUntil
@@ -2821,6 +2823,80 @@ type FollowUpRunQueryRow = FollowUpRunRow & { updated_at?: string };
  * a phone or email and no contact, file the contact and apply the tag.
  * A live run that still has neither is parked for the worker's upsert step.
  */
+const LEAD_CONTACT_ID_VAR = "__lead_contact_id";
+
+/**
+ * Record the filed contact on the run. A lost revision race re-reads the
+ * row and retries once with that revision. A second miss is a structured
+ * error: the contact row still exists, and the tag write continues.
+ */
+async function stampFollowUpContactId(
+  // deno-lint-ignore no-explicit-any
+  supabase: any,
+  args: {
+    businessId: string;
+    runId: string;
+    revision: number;
+    context: Record<string, unknown>;
+    contactId: string;
+  }
+): Promise<void> {
+  let revision = args.revision;
+  let context = args.context;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const { data, error } = await supabase
+      .from("ai_flow_runs")
+      .update({ context, updated_at: new Date().toISOString() })
+      .eq("id", args.runId)
+      .eq("business_id", args.businessId)
+      .eq("revision", revision)
+      .select("id");
+    if (!error && Array.isArray(data) && data.length > 0) return;
+    console.error(
+      JSON.stringify({
+        event: "follow_up_contact_id_stamp_failed",
+        business_id: args.businessId,
+        run_id: args.runId,
+        contact_id: args.contactId,
+        revision,
+        attempt,
+        message: error ? String((error as { message?: string }).message ?? error) : "revision moved"
+      })
+    );
+    if (attempt === 2) return;
+    const { data: fresh, error: readErr } = await supabase
+      .from("ai_flow_runs")
+      .select("revision, context")
+      .eq("id", args.runId)
+      .eq("business_id", args.businessId)
+      .maybeSingle();
+    if (readErr || !fresh || typeof fresh.revision !== "number") {
+      console.error(
+        JSON.stringify({
+          event: "follow_up_contact_id_stamp_reread_failed",
+          business_id: args.businessId,
+          run_id: args.runId,
+          contact_id: args.contactId,
+          message: readErr ? String((readErr as { message?: string }).message ?? readErr) : "run missing"
+        })
+      );
+      return;
+    }
+    revision = fresh.revision;
+    const freshContext =
+      fresh.context && typeof fresh.context === "object"
+        ? { ...(fresh.context as Record<string, unknown>) }
+        : {};
+    const vars =
+      freshContext.vars && typeof freshContext.vars === "object"
+        ? { ...(freshContext.vars as Record<string, unknown>) }
+        : {};
+    vars[LEAD_CONTACT_ID_VAR] = args.contactId;
+    freshContext.vars = vars;
+    context = freshContext;
+  }
+}
+
 async function tryPendingFollowUp(args: {
   // deno-lint-ignore no-explicit-any
   supabase: any;
@@ -2904,7 +2980,13 @@ async function tryPendingFollowUp(args: {
   });
   const startAt = parsed.startOn ? followUpStartInstantIso(parsed.startOn, timeZone) : null;
   if (plan === "tag_contact" && existing?.id) {
-    const filed = await applyPastedIdentity(supabase, existing, target.leadName, target.email);
+    const filed = await applyPastedIdentity(
+      supabase,
+      businessId,
+      existing,
+      target.leadName,
+      target.email
+    );
     return await applyFollowUpTag({
       supabase,
       businessId,
@@ -2946,13 +3028,13 @@ async function tryPendingFollowUp(args: {
       );
     }
     const contactId = sight.contactId;
-    const { error: stampErr } = await supabase
-      .from("ai_flow_runs")
-      .update({ context, updated_at: new Date().toISOString() })
-      .eq("id", target.runId)
-      .eq("business_id", businessId)
-      .eq("revision", target.revision);
-    if (stampErr) console.error("follow-up contact id stamp", stampErr);
+    await stampFollowUpContactId(supabase, {
+      businessId,
+      runId: target.runId,
+      revision: target.revision,
+      context,
+      contactId
+    });
     let name = sight.kind === "saved" ? sight.name : target.leadName;
     let phone = sight.kind === "saved" ? sight.phone : target.phone;
     let tags = sight.kind === "saved" ? sight.tags : [];
@@ -3118,7 +3200,7 @@ async function fileFollowUpFromDetail(args: {
     return { kind: "stop", response: await ack(followUpStaffBlockedText(label), "fu-staff") };
   }
   if (existing) {
-    const updated = await applyPastedIdentity(supabase, existing, name, email);
+    const updated = await applyPastedIdentity(supabase, businessId, existing, name, email);
     return { kind: "ready", target: updated };
   }
 
@@ -3152,7 +3234,7 @@ async function fileFollowUpFromDetail(args: {
       )
     };
   }
-  const updated = await applyPastedIdentity(supabase, profile, name, email);
+  const updated = await applyPastedIdentity(supabase, businessId, profile, name, email);
   return { kind: "ready", target: updated };
 }
 
@@ -3163,6 +3245,7 @@ type ContactIdentityRow = {
   email?: string | null;
   tags?: string[] | null;
   type?: string | null;
+  name_source?: string | null;
 };
 
 /** A run finished in the last 24h that saved this phone or email, if any. */
@@ -3227,7 +3310,7 @@ async function findContactByIdentity(
   phone: string,
   email: string
 ): Promise<ContactIdentityRow | null> {
-  const columns = "id, display_name, customer_e164, email, tags, type";
+  const columns = "id, display_name, customer_e164, email, tags, type, name_source";
   if (phone) {
     const filter = contactAliasOrFilter(phone);
     if (filter) {
@@ -3275,30 +3358,30 @@ async function findContactByIdentity(
 async function applyPastedIdentity(
   // deno-lint-ignore no-explicit-any
   supabase: any,
+  businessId: string,
   row: ContactIdentityRow,
   name: string,
   email: string
 ): Promise<FiledContact> {
-  const current = (row.display_name ?? "").trim();
-  const upgraded = referralDisplayNameUpgrade(current, name);
-  const nextName = upgraded || current || name;
-  const patch: Record<string, string> = {};
-  if (upgraded) patch.display_name = upgraded;
-  else if (!current && name) patch.display_name = name;
-  if (!(row.email ?? "").trim() && email && isFilterSafeEmail(email)) patch.email = email;
-  if (row.id && Object.keys(patch).length > 0) {
-    const { error } = await supabase
-      .from("contacts")
-      .update({ ...patch, updated_at: new Date().toISOString() })
-      .eq("id", row.id);
-    if (error) console.error("follow-up identity update", error);
+  try {
+    return await applyPastedContactIdentity(supabase, { businessId, row, name, email });
+  } catch (e) {
+    console.error(
+      JSON.stringify({
+        event: "follow_up_identity_update_failed",
+        business_id: businessId,
+        contact_id: row.id ?? "",
+        message: e instanceof Error ? e.message : String(e)
+      })
+    );
+    const current = (row.display_name ?? "").trim();
+    return {
+      contactId: row.id ?? "",
+      name: current || name,
+      phone: (row.customer_e164 ?? "").trim(),
+      tags: Array.isArray(row.tags) ? row.tags : []
+    };
   }
-  return {
-    contactId: row.id ?? "",
-    name: nextName,
-    phone: (row.customer_e164 ?? "").trim(),
-    tags: Array.isArray(row.tags) ? row.tags : []
-  };
 }
 
 /**
@@ -3320,6 +3403,7 @@ async function promoteEmailKeyedFollowUp(
   if (phoneRow?.id && phoneKey === phone) {
     const filed = await applyPastedIdentity(
       supabase,
+      businessId,
       phoneRow,
       parsed.name || contact.name,
       parsed.email

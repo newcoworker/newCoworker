@@ -1,10 +1,17 @@
--- Find one contact in THIS business by email, using a lowercase index.
--- A fleet-wide email scan does not scale. The phone path already uses the
--- unique (business_id, customer_e164) key. This is the email half.
-
-create index if not exists contacts_business_lower_email_idx
-  on public.contacts (business_id, lower(email))
-  where email is not null;
+-- Look up one contact in THIS business by lowercase email.
+--
+-- customer_memories_business_email_idx already covers
+-- (business_id, lower(email)) WHERE email IS NOT NULL. The table was
+-- renamed to contacts and the index name stayed, so this file does not
+-- create a second index.
+--
+-- Seven (business_id, lower(email)) groups in production have more than
+-- one row, so there is no unique constraint. Email-only inserts use the
+-- existing unique (business_id, customer_e164) key on the email: address
+-- and re-read that row on conflict.
+--
+-- SECURITY INVOKER: service_role bypasses RLS. authenticated and anon
+-- must not be able to call this.
 
 create or replace function public.find_contact_by_lower_email(
   p_business_id uuid,
@@ -13,7 +20,7 @@ create or replace function public.find_contact_by_lower_email(
 returns setof public.contacts
 language sql
 stable
-security definer
+security invoker
 set search_path = public, pg_temp
 as $$
   select *
@@ -25,4 +32,6 @@ as $$
 $$;
 
 revoke all on function public.find_contact_by_lower_email(uuid, text) from public;
+revoke all on function public.find_contact_by_lower_email(uuid, text) from anon;
+revoke all on function public.find_contact_by_lower_email(uuid, text) from authenticated;
 grant execute on function public.find_contact_by_lower_email(uuid, text) to service_role;
