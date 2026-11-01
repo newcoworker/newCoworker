@@ -4,6 +4,7 @@ import {
   isBusinessOwnerPhone,
   loadStaffMatcher,
   ownerAlertNumbers,
+  offerReplyStaffKind,
   staffNumberCheck
 } from "../supabase/functions/_shared/ai_flows/staff_numbers";
 
@@ -397,5 +398,13 @@ describe("isBusinessOwnerPhone", () => {
       owner: false,
       readFailed: true
     });
+  });
+});
+
+describe("offerReplyStaffKind", () => {
+  it("keeps the owner as owner when an offer reply would have stamped team", () => {
+    expect(offerReplyStaffKind("team", true)).toBe("owner");
+    expect(offerReplyStaffKind("owner", false)).toBe("owner");
+    expect(offerReplyStaffKind("team", false)).toBe("team");
   });
 });

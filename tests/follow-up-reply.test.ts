@@ -22,6 +22,7 @@ import {
   fullerLeadName,
   matchFollowUpRun,
   matchFollowUpSavedIdentity,
+  planFollowUpForRun,
   matchFollowUpTarget,
   meansFollowUp,
   parseFollowUpReply,
@@ -289,7 +290,10 @@ describe("followUpRunCandidatesFrom", () => {
         revision: 1,
         leadName: "Rhonda J.",
         alreadyPending: false,
-        claimState: "unknown"
+        claimState: "unknown",
+        phone: "",
+        email: "",
+        status: ""
       }
     ]);
   });
@@ -309,14 +313,15 @@ describe("followUpRunCandidatesFrom", () => {
   );
 
   /**
-   * A run that already HAS the number has a contact row, or is one step from
-   * one, so the ordinary contact match is the right path for it. Parking here
-   * would make the request wait on a step that has already run.
+   * A saved number is not a contact row. Patrick Dobbs had this number for
+   * two hours before the upsert step filed him.
    */
-  it("skips a run that already has the lead's number", () => {
-    expect(
-      followUpRunCandidatesFrom([run("r1", { lead_name: "Rhonda", lead_phone: "+14803184130" })])
-    ).toEqual([]);
+  it("keeps a run that already has the lead's number", () => {
+    const out = followUpRunCandidatesFrom([
+      run("r1", { lead_name: "Rhonda", lead_phone: "+14803184130" })
+    ]);
+    expect(out).toHaveLength(1);
+    expect(out[0]!.phone).toBe("+14803184130");
   });
 
   it("skips a run that names no lead at all", () => {
@@ -492,7 +497,10 @@ describe("matchFollowUpRun", () => {
     revision: 1,
     leadName,
     alreadyPending: false,
-    claimState: "unknown" as const
+    claimState: "unknown" as const,
+    phone: "",
+    email: "",
+    status: ""
   });
 
   it("takes the newest live run when no name was typed", () => {
@@ -703,7 +711,10 @@ describe("Rhonda J. (Amy Laidlaw, Aug 28 2026)", () => {
           leadName: "Rhonda J.",
           alreadyPending: false,
           // Amy had already claimed it, so the ack may say "nothing else to do".
-          claimState: "claimed"
+          claimState: "claimed",
+          phone: "",
+          email: "",
+          status: ""
         }
       });
     }
@@ -728,12 +739,30 @@ describe("Rhonda J. (Amy Laidlaw, Aug 28 2026)", () => {
    * At that point the run no longer qualifies as "pending", the ordinary
    * contact path owns it, and the parked request fires from the worker.
    */
-  it("stops qualifying once the lead's number lands", () => {
+  it("still names the run after the number lands, and files it when no contact exists", () => {
     const released = {
       ...liveRun,
+      status: "queued",
       context: { vars: { ...liveRun.context.vars, lead_phone: "+14803184130" } }
     };
-    expect(followUpRunCandidatesFrom([released])).toEqual([]);
+    const [candidate] = followUpRunCandidatesFrom([released]);
+    expect(candidate?.phone).toBe("+14803184130");
+    expect(
+      planFollowUpForRun({
+        status: candidate?.status ?? "",
+        phone: candidate?.phone ?? "",
+        email: candidate?.email ?? "",
+        contactExists: false
+      })
+    ).toBe("file_and_tag");
+    expect(
+      planFollowUpForRun({
+        status: "done",
+        phone: "+14803184130",
+        email: "",
+        contactExists: true
+      })
+    ).toBe("tag_contact");
     expect(
       matchFollowUpTarget(
         [{ contactId: "1efff5ec", name: "Rhonda J.", phone: "+14803184130" }],
@@ -1114,5 +1143,101 @@ describe("followUpCandidatesFrom email", () => {
     );
     expect(out[0]!.email).toBe("richard@example.com");
     expect(out[1]).not.toHaveProperty("email");
+  });
+});
+
+/**
+ * Patrick Dobbs, Oct 31 2026. The run already had his phone and email, and
+ * for most of that afternoon it had no contact row. "F, Patrick Dobbs" and
+ * "F, Patrick" have to find that run after it is done, while it is still
+ * live, and ask which Patrick when two of them match.
+ */
+describe("Patrick Dobbs follow-up (Oct 31 2026)", () => {
+  const patrick = (id: string, status: string, name = "Patrick Dobbs") => ({
+    id,
+    revision: 3,
+    status,
+    context: {
+      vars: {
+        lead_name: name,
+        lead_phone: "+19709855973",
+        lead_email: "dobbs.3@hotmail.com",
+        lead_address: "12357 N Hohokam Rd, Florence, AZ 85132"
+      }
+    }
+  });
+
+  function plan(text: string, rows: ReturnType<typeof patrick>[]) {
+    const parsed = parseFollowUpReply(text)!;
+    const match = matchFollowUpRun(followUpRunCandidatesFrom(rows), parsed.name);
+    if (match.kind !== "one") return match;
+    return {
+      match,
+      plan: planFollowUpForRun({
+        status: match.run.status,
+        phone: match.run.phone,
+        email: match.run.email,
+        contactExists: false
+      })
+    };
+  }
+
+  it("files Patrick Dobbs from a finished run", () => {
+    const result = plan("F, Patrick Dobbs", [patrick("c8a55c1b", "done")]);
+    expect(result).toMatchObject({
+      match: { kind: "one", run: { leadName: "Patrick Dobbs", phone: "+19709855973" } },
+      plan: "file_and_tag"
+    });
+  });
+
+  it("files Patrick from the short name on a finished run", () => {
+    const result = plan("F, Patrick", [patrick("c8a55c1b", "done")]);
+    expect(result).toMatchObject({
+      match: { kind: "one" },
+      plan: "file_and_tag"
+    });
+  });
+
+  it("files a live run that has his number and no contact", () => {
+    const result = plan("F, Patrick Dobbs", [patrick("c8a55c1b", "queued")]);
+    expect(result).toMatchObject({ plan: "file_and_tag" });
+  });
+
+  it("asks which Patrick when two leads share the first name", () => {
+    const result = plan("F, Patrick", [
+      patrick("one", "done", "Patrick Dobbs"),
+      patrick("two", "done", "Patrick Smith")
+    ]);
+    expect(result).toMatchObject({ kind: "ambiguous" });
+  });
+
+  it("parks a live run that still has no phone or email", () => {
+    const rows = [
+      {
+        id: "live",
+        revision: 1,
+        status: "awaiting_agent",
+        context: { vars: { lead_name: "Patrick Dobbs", lead_phone: "none" } }
+      }
+    ];
+    const match = matchFollowUpRun(followUpRunCandidatesFrom(rows), "Patrick Dobbs");
+    expect(match.kind).toBe("one");
+    if (match.kind !== "one") return;
+    expect(
+      planFollowUpForRun({
+        status: match.run.status,
+        phone: match.run.phone,
+        email: match.run.email,
+        contactExists: false
+      })
+    ).toBe("park");
+    expect(
+      planFollowUpForRun({
+        status: "done",
+        phone: "   ",
+        email: "",
+        contactExists: false
+      })
+    ).toBe("none");
   });
 });

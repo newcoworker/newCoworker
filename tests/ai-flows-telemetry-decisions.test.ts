@@ -18,5 +18,6 @@ describe("staleOfferDecision", () => {
     expect(staleOfferDecision("claimed_by_other")).toBe("stale_claimed_by_other");
     expect(staleOfferDecision("live_with_other")).toBe("stale_live_with_other");
     expect(staleOfferDecision("moved_on")).toBe("stale_moved_on");
+    expect(staleOfferDecision("returned_to_sender")).toBe("stale_returned_to_sender");
   });
 });

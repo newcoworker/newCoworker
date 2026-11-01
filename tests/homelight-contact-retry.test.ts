@@ -7,7 +7,9 @@ import {
   classifyHomeLightContactResume,
   contactBrowseFailureIsTerminal,
   contactBrowseRequest,
+  absorbHomeLightContactFacts,
   contactDetailsComplete,
+  contactExhaustedDespitePresentFacts,
   contactRetryDelayMs,
   contactRetrySendsOwnerAlert,
   decideHomeLightContactRetry,
@@ -364,6 +366,82 @@ describe("HomeLight contact browse fallback and resume", () => {
     expect(contactDetailsComplete({ lead_phone: "+14805550100", lead_email: "not-an-email", lead_address: "1 Main" }).email).toBe("");
     expect(contactDetailsComplete({ lead_email: "a@b", lead_phone: "+14805550100", lead_address: "1 Main" }).email).toBe("");
     expect(contactDetailsComplete({ lead_email: "a@@b.com", lead_phone: "+14805550100", lead_address: "1 Main" }).email).toBe("");
+    expect(
+      contactDetailsComplete({
+        lead_phone: "+19709855973",
+        lead_email: "dobbs.3@hotmail.com",
+        lead_address: "12357 N Hohokam Rd, Florence, AZ 85132"
+      }).complete
+    ).toBe(true);
+    const partial: Record<string, unknown> = {
+      lead_phone: "none",
+      lead_email: "none",
+      lead_address: "Florence, AZ 85132"
+    };
+    absorbHomeLightContactFacts(partial, {
+      lead_phone: "+19709855973",
+      lead_email: "dobbs.3@hotmail.com",
+      lead_address: "12357 N Hohokam Rd, Florence, AZ 85132"
+    });
+    expect(contactDetailsComplete(partial).complete).toBe(true);
+    absorbHomeLightContactFacts(partial, { lead_phone: "none", lead_address: "Mesa, AZ 85205" });
+    expect(partial.lead_phone).toBe("+19709855973");
+    expect(partial.lead_address).toBe("12357 N Hohokam Rd, Florence, AZ 85132");
+    expect(
+      contactExhaustedDespitePresentFacts({
+        lead_phone: "+19709855973",
+        lead_email: "dobbs.3@hotmail.com",
+        lead_address: "12357 N Hohokam Rd, Florence, AZ 85132"
+      })
+    ).toBe(false);
+    expect(
+      contactExhaustedDespitePresentFacts({
+        lead_phone: "+19709855973",
+        lead_email: "dobbs.3@hotmail.com",
+        lead_address: "Florence, AZ 85132"
+      })
+    ).toBe(false);
+    expect(
+      contactExhaustedDespitePresentFacts({
+        lead_phone: "+19709855973",
+        lead_email: "a@@b.com",
+        lead_address: "12357 N Hohokam Rd, Florence, AZ 85132"
+      })
+    ).toBe(true);
+    absorbHomeLightContactFacts(partial, null);
+    absorbHomeLightContactFacts(partial, { lead_phone: 5 as unknown as string });
+    expect(partial.lead_phone).toBe("+19709855973");
+    expect(contactExhaustedDespitePresentFacts(null)).toBe(false);
+    expect(contactExhaustedDespitePresentFacts(undefined)).toBe(false);
+    expect(contactExhaustedDespitePresentFacts({})).toBe(false);
+    expect(
+      contactExhaustedDespitePresentFacts({
+        lead_phone: "call me",
+        lead_email: "dobbs.3@hotmail.com",
+        lead_address: "12357 N Hohokam Rd, Florence, AZ 85132"
+      })
+    ).toBe(false);
+    expect(
+      contactExhaustedDespitePresentFacts({
+        lead_phone: "+19709855973",
+        lead_email: "not-an-email",
+        lead_address: "12357 N Hohokam Rd, Florence, AZ 85132"
+      })
+    ).toBe(false);
+    expect(
+      contactExhaustedDespitePresentFacts({
+        lead_phone: "+19709855973",
+        lead_email: "a@nodot",
+        lead_address: "12357 N Hohokam Rd, Florence, AZ 85132"
+      })
+    ).toBe(false);
+    expect(
+      contactExhaustedDespitePresentFacts({
+        lead_phone: 5 as unknown as string,
+        lead_email: "dobbs.3@hotmail.com",
+        lead_address: "12357 N Hohokam Rd, Florence, AZ 85132"
+      })
+    ).toBe(false);
 
     const quiet = homeLightContactExhaustedLog({ vars: null, attempt: 0 });
     expect(quiet).toContain("Phone: none");

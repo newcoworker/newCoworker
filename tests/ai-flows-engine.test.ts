@@ -214,6 +214,16 @@ describe("extractLeadIdentity", () => {
     });
   });
 
+  it("reads feedback_client_name as the lead, ahead of a generic name", () => {
+    expect(extractLeadIdentity({ feedback_client_name: "Casey Bee", name: "Generic" })).toEqual({
+      name: "Casey Bee",
+      email: null
+    });
+    expect(
+      extractLeadIdentity({ lead_name: "Patrick Dobbs", feedback_client_name: "Casey Bee" })
+    ).toEqual({ name: "Patrick Dobbs", email: null });
+  });
+
   it("prefers full invitee_name over invitee_first_name, and both over bare name", () => {
     expect(
       extractLeadIdentity({

@@ -74,6 +74,11 @@ export type OfferRouting = {
    */
   owner_fallback_at_ms?: number;
   /**
+   * Who the owner-fallback text was addressed to. A later "1" from this
+   * number is the owner taking a lead that already came back, not a missed claim.
+   */
+  owner_fallback_e164?: string;
+  /**
    * When the first post-route AI or outward action step actually started,
    * epoch ms. A quiet-hours defer does not stamp this: the step has not run.
    * Closes late claim the same way owner_fallback_at_ms does.
@@ -302,7 +307,8 @@ const STRING_FIELDS = [
   "route_step_id",
   "owner_direct_e164",
   "warm_call_lead",
-  "expired_call_owner_e164"
+  "expired_call_owner_e164",
+  "owner_fallback_e164"
 ] as const;
 const NUMBER_FIELDS = [
   "step_index",
