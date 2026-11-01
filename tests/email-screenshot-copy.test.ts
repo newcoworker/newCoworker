@@ -76,7 +76,7 @@ function makeDb(opts: {
   onCentral?: (afterId: string | null) => QueryResult;
   onBusinesses?: (offset: number) => QueryResult;
   onUpdate?: (attachments: unknown, filters: Record<string, unknown>) => QueryResult;
-  onRetentionRead?: () => QueryResult;
+  onRetentionRead?: (filters: Record<string, unknown>) => QueryResult;
   onUpsert?: (payload: unknown) => { error: { message: string } | null };
 }) {
   const seen: Array<Record<string, unknown>> = [];
@@ -131,7 +131,11 @@ function makeDb(opts: {
       };
       builder.maybeSingle = () => {
         seen.push({ op: "maybeSingle", table, filters: { ...state.filters } });
-        return Promise.resolve((opts.onRetentionRead ?? (() => ({ data: null, error: null })))());
+        // Filters are passed so a test can answer a per-row read (fleet
+        // checkpoint vs a per-business box cursor) differently.
+        return Promise.resolve(
+          (opts.onRetentionRead ?? (() => ({ data: null, error: null })))({ ...state.filters })
+        );
       };
       builder.limit = () => {
         seen.push({
@@ -1575,5 +1579,224 @@ describe("backfill gate, checkpoint, and send", () => {
         writeRow: async () => true
       })
     ).rejects.toThrow("screenshot backfill checkpoint clear: full");
+  });
+});
+
+describe("review fixes: transient download, checkpoint marker, box cursor", () => {
+  beforeEach(() => {
+    hoisted.createClient.mockReset();
+    hoisted.readMovedRows.mockReset();
+    hoisted.update.mockReset();
+    hoisted.DataApiClient.mockReset();
+    hoisted.DataApiClient.mockImplementation(function (businessId: string) {
+      return { businessId, update: hoisted.update };
+    });
+    hoisted.readMovedRows.mockResolvedValue([]);
+  });
+
+  const sendShot = (download: () => Promise<{ data: Uint8Array | null; error: { message: string } | null }>) =>
+    sendFlowEmailAfterScreenshot({
+      resolve: () =>
+        resolveFlowEmailScreenshot({
+          businessId: BIZ,
+          sourcePath: SHOT,
+          filename: "lead-screenshot.jpg",
+          download,
+          upload: async () => ({ error: null })
+        }),
+      send: async (shot: { action: string }) => shot
+    });
+
+  it("throws on a transient download error so the run retries instead of dropping the email", async () => {
+    const send = vi.fn(async () => "sent");
+    await expect(
+      sendFlowEmailAfterScreenshot({
+        resolve: () =>
+          resolveFlowEmailScreenshot({
+            businessId: BIZ,
+            sourcePath: SHOT,
+            filename: "lead-screenshot.jpg",
+            download: async () => ({ data: null, error: { message: "storage 500" } }),
+            upload: async () => ({ error: null })
+          }),
+        send
+      })
+    ).rejects.toThrow("screenshot download failed: storage 500");
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("fails the send for good only on a real not-found download", async () => {
+    const notFound = await sendShot(async () => ({
+      data: null,
+      error: { message: "Object not found" }
+    }));
+    expect(notFound).toEqual({
+      action: "fail",
+      error: "send_email: screenshot no longer stored: Object not found"
+    });
+    const missing404 = await sendShot(async () => ({
+      data: null,
+      error: { message: "404 Not Found" }
+    }));
+    expect(missing404.action).toBe("fail");
+  });
+
+  it("checkpoint writes carry accumulated counts and never carry completed_at", async () => {
+    const centralRows = Array.from({ length: 100 }, (_v, i) => row(`e${i}`, [shot(SHOT)]));
+    const db = makeDb({
+      onRetentionRead: () => ({ data: null, error: null }),
+      onCentral: () => ({ data: centralRows, error: null }),
+      onBusinesses: () => ({ data: [], error: null })
+    });
+    const summary = await runEmailedScreenshotBackfill({
+      db: db as never,
+      apply: true,
+      maxPages: 1,
+      store: {
+        download: async () => ({ data: new Uint8Array([1]), error: null }),
+        upload: async () => ({ error: null })
+      },
+      writeRow: async () => true
+    });
+    expect(summary.copied).toBe(100);
+    expect(summary.completed).toBe(false);
+    const checkpoints = db.seen.filter(
+      (entry) =>
+        entry.op === "upsert" &&
+        (entry.payload as { id?: string }).id === "emailed-screenshot-backfill"
+    );
+    expect(checkpoints.length).toBeGreaterThan(0);
+    for (const entry of checkpoints) {
+      const payload = entry.payload as { completed_at?: unknown; details?: { copied?: number } };
+      expect("completed_at" in payload).toBe(false);
+    }
+    expect(
+      (checkpoints[0].payload as { details: { copied: number } }).details.copied
+    ).toBe(100);
+  });
+
+  it("a stopped-early run after the gate opened does not reopen it", async () => {
+    const centralRows = Array.from({ length: 100 }, (_v, i) => row(`e${i}`, [shot(SHOT)]));
+    const db = makeDb({
+      onRetentionRead: () => ({
+        data: { completed_at: "2026-10-31T00:00:00.000Z", checkpoint_id: "old", details: {} },
+        error: null
+      }),
+      onCentral: () => ({ data: centralRows, error: null }),
+      onBusinesses: () => ({ data: [], error: null })
+    });
+    const summary = await runEmailedScreenshotBackfill({
+      db: db as never,
+      apply: true,
+      maxPages: 1,
+      store: {
+        download: async () => ({ data: new Uint8Array([1]), error: null }),
+        upload: async () => ({ error: null })
+      },
+      writeRow: async () => true
+    });
+    expect(summary.completed).toBe(false);
+    expect(summary.remaining).toBe(-1);
+    const reopened = db.seen.some(
+      (entry) =>
+        entry.op === "upsert" && (entry.payload as { completed_at?: unknown }).completed_at === null
+    );
+    expect(reopened).toBe(false);
+  });
+
+  it("a box cursor resumes past the page budget instead of rereading from the first id", async () => {
+    const boxRows = Array.from({ length: 150 }, (_v, i) => row(`b${String(i + 1).padStart(3, "0")}`, [shot(SHOT)]));
+    const boxReads: Array<Record<string, unknown>> = [];
+    hoisted.readMovedRows.mockImplementation(async (_businessId: string, request: {
+      filters?: Array<{ column: string; op: string; value: string }>;
+    }) => {
+      const gt = request.filters?.find((f) => f.column === "id" && f.op === "gt")?.value ?? null;
+      boxReads.push({ gt });
+      const rows = gt ? boxRows.filter((r) => (r.id as string) > gt) : boxRows;
+      return rows.slice(0, 100);
+    });
+    const store = {
+      download: async () => ({ data: new Uint8Array([1]), error: null }),
+      upload: async () => ({ error: null })
+    };
+    // Night 1: central takes one page, the box gets one page of 100 rows,
+    // then the page budget stops the run. The box cursor must land on b100.
+    const night1Db = makeDb({
+      onRetentionRead: () => ({ data: null, error: null }),
+      onCentral: () => ({ data: [], error: null }),
+      onBusinesses: () => ({ data: [{ id: BIZ }], error: null })
+    });
+    const night1 = await runEmailedScreenshotBackfill({
+      db: night1Db as never,
+      apply: true,
+      maxPages: 2,
+      store,
+      writeRow: async () => true
+    });
+    expect(night1.copied).toBe(100);
+    expect(night1.completed).toBe(false);
+    const cursor = night1Db.seen.find(
+      (entry) =>
+        entry.op === "upsert" &&
+        (entry.payload as { id?: string }).id === `emailed-screenshot-backfill:box:${BIZ}`
+    );
+    expect(cursor?.payload).toMatchObject({ checkpoint_id: "b100" });
+
+    // Night 2: the stored cursor resumes the box after b100, so the last 50
+    // rows are copied. The mock never rewrites attachments, so the fresh
+    // verify still sees leftovers and clears the cursors again.
+    boxReads.length = 0;
+    const night2Db = makeDb({
+      onRetentionRead: (filters: Record<string, unknown>) => {
+        if (filters.id === `emailed-screenshot-backfill:box:${BIZ}`) {
+          return { data: { checkpoint_id: "b100" }, error: null };
+        }
+        return { data: null, error: null };
+      },
+      onCentral: () => ({ data: [], error: null }),
+      onBusinesses: () => ({ data: [{ id: BIZ }], error: null })
+    });
+    const night2 = await runEmailedScreenshotBackfill({
+      db: night2Db as never,
+      apply: true,
+      store,
+      writeRow: async () => true
+    });
+    expect(night2.copied).toBe(50);
+    expect(boxReads.some((call) => call.gt === "b100")).toBe(true);
+    const cleared = night2Db.seen.find(
+      (entry) =>
+        entry.op === "upsert" &&
+        (entry.payload as { id?: string }).id === `emailed-screenshot-backfill:box:${BIZ}` &&
+        (entry.payload as { checkpoint_id?: string | null }).checkpoint_id === null
+    );
+    expect(cleared).toBeDefined();
+  });
+
+  it("a single-business run does not move the shared box cursor", async () => {
+    hoisted.readMovedRows.mockResolvedValue([row("b1", [shot(SHOT)])]);
+    const db = makeDb({
+      onRetentionRead: () => ({ data: null, error: null }),
+      onCentral: () => ({ data: [], error: null }),
+      onBusinesses: () => ({ data: [{ id: BIZ }], error: null })
+    });
+    const scoped = await runEmailedScreenshotBackfill({
+      db: db as never,
+      apply: true,
+      businessId: BIZ,
+      store: {
+        download: async () => ({ data: new Uint8Array([1]), error: null }),
+        upload: async () => ({ error: null })
+      },
+      writeRow: async () => true
+    });
+    expect(scoped.copied).toBe(1);
+    expect(
+      db.seen.some(
+        (entry) =>
+          entry.op === "upsert" &&
+          String((entry.payload as { id?: string }).id ?? "").startsWith("emailed-screenshot-backfill:box:")
+      )
+    ).toBe(false);
   });
 });

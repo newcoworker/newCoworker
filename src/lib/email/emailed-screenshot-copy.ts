@@ -574,6 +574,16 @@ export async function readEmailedScreenshotCheckpoint(
   return checkpointFromDetails(data.details, data.checkpoint_id ?? null);
 }
 
+/**
+ * Save the resume cursor and the counts so far. completed_at is deliberately
+ * absent from this upsert: on conflict only the listed columns change, so a
+ * gate that already opened stays open. A checkpoint write on a later night
+ * must never reopen the gate, because a run that then stops at maxPages or
+ * the time budget would never rewrite the marker and pruning would stay off.
+ * A fresh row still gets a null completed_at because the column is nullable. Only
+ * markEmailedScreenshotBackfillComplete ever sets completed_at, and only
+ * clearEmailedScreenshotCheckpoint ever moves the cursor without counts.
+ */
 export async function writeEmailedScreenshotCheckpoint(
   db: ServiceClient,
   checkpoint: EmailedScreenshotCheckpoint
@@ -581,7 +591,6 @@ export async function writeEmailedScreenshotCheckpoint(
   const { error } = await db.from("aiflow_screenshot_retention").upsert({
     id: BACKFILL_ROW_ID,
     checkpoint_id: checkpoint.lastId,
-    completed_at: null,
     details: {
       copied: checkpoint.copied,
       unchanged: checkpoint.unchanged,
@@ -673,14 +682,80 @@ async function clearEmailedScreenshotCheckpoint(db: ServiceClient): Promise<void
 }
 
 /**
+ * Per-business box cursor, kept as its own row in the same gate table so no
+ * migration is needed and the service-role-only grants already cover it.
+ * The fleet checkpoint row is never touched by these helpers, and the gate
+ * marker row (BACKFILL_ROW_ID) is never read here, so a box cursor cannot
+ * open, close, or impersonate the gate.
+ *
+ * Why a cursor at all: the box read has no screenshot-bucket filter (the
+ * box API read returns every email_log row), so without one each night
+ * rereads from the first id and rows past the leftover page budget are
+ * never copied. The cursor advances only past a page that was fully
+ * processed: a page that stopped early, missed a source, or failed a write
+ * leaves the cursor where it was, so the next night retries that page.
+ *
+ * Only fleet runs read or write box cursors. A single-business run filters
+ * rows to that business, so letting it move the shared cursor would skip
+ * rows it never looked at.
+ */
+function boxBackfillRowId(businessId: string): string {
+  return `${BACKFILL_ROW_ID}:box:${businessId}`;
+}
+
+async function readBoxEmailedScreenshotCheckpoint(
+  db: ServiceClient,
+  businessId: string
+): Promise<string | null> {
+  const { data, error } = await db
+    .from("aiflow_screenshot_retention")
+    .select("checkpoint_id")
+    .eq("id", boxBackfillRowId(businessId))
+    .maybeSingle();
+  if (error) throw new Error(`screenshot box backfill checkpoint: ${error.message}`);
+  if (!data || typeof data.checkpoint_id !== "string") return null;
+  return data.checkpoint_id;
+}
+
+async function writeBoxEmailedScreenshotCheckpoint(
+  db: ServiceClient,
+  businessId: string,
+  lastId: string
+): Promise<void> {
+  const { error } = await db.from("aiflow_screenshot_retention").upsert({
+    id: boxBackfillRowId(businessId),
+    checkpoint_id: lastId,
+    updated_at: new Date().toISOString()
+  });
+  if (error) throw new Error(`screenshot box backfill checkpoint write: ${error.message}`);
+}
+
+async function clearBoxEmailedScreenshotCheckpoint(
+  db: ServiceClient,
+  businessId: string
+): Promise<void> {
+  const { error } = await db.from("aiflow_screenshot_retention").upsert({
+    id: boxBackfillRowId(businessId),
+    checkpoint_id: null,
+    updated_at: new Date().toISOString()
+  });
+  if (error) throw new Error(`screenshot box backfill checkpoint clear: ${error.message}`);
+}
+
+/**
  * Copies every still-linked screenshot and, on --apply, checkpoints after
- * each central page so a later run resumes at the last id. The completion
- * marker is written only when a fresh scan finds no resolvable references,
- * nothing was missing, every vps box answered, and that scan itself finished
+ * each central page so a later run resumes at the last id, and after each
+ * fully processed box page so a later run resumes that business's box
+ * instead of rereading it from the first id. Checkpoint writes never touch
+ * completed_at, so a gate that already opened stays open even when a later
+ * run stops at maxPages or the time budget. The completion marker is
+ * written only when a fresh scan finds no resolvable references, nothing
+ * was missing, every vps box answered, and that scan itself finished
  * inside the budget. A refused path is counted on the result and does not
  * keep the marker closed. When the scan does finish and a resolvable
- * reference remains, checkpoint_id is cleared so the next run starts over.
- * A single --business run does not move the fleet checkpoint or write the marker.
+ * reference remains, checkpoint_id is cleared so the next run starts over,
+ * and every box cursor is cleared with it. A single --business run does
+ * not move the fleet checkpoint, any box cursor, or write the marker.
  */
 export async function runEmailedScreenshotBackfill(args: {
   db: ServiceClient;
@@ -771,15 +846,23 @@ export async function runEmailedScreenshotBackfill(args: {
     }
     afterId = next;
     if (!businessId) {
-      await writeEmailedScreenshotCheckpoint(args.db, { ...emptyCheckpoint(), lastId: afterId });
+      // Totals so far, not a fresh zero: a run that stops at maxPages or the
+      // time budget on a later page still leaves real progress behind.
+      await writeEmailedScreenshotCheckpoint(args.db, { ...totals, lastId: afterId });
     }
     if (page.length < EMAILED_SCREENSHOT_PAGE) break;
   }
 
+  let boxBusinesses: string[] = [];
   if (!stoppedEarly) {
     const businesses = businessId ? [businessId] : await listVpsBusinessIds(args.db);
+    boxBusinesses = businesses;
     for (const id of businesses) {
-      let boxAfter: string | null = null;
+      // Fleet runs resume the box where the last night stopped. A scoped
+      // run starts at the first id and never moves the shared cursor.
+      let boxAfter: string | null = businessId
+        ? null
+        : await readBoxEmailedScreenshotCheckpoint(args.db, id);
       for (;;) {
         if (stopBeforePage()) break;
         let page: EmailAttachmentRow[];
@@ -811,7 +894,7 @@ export async function runEmailedScreenshotBackfill(args: {
           stoppedEarly = true;
           break;
         }
-        if (page.length < EMAILED_SCREENSHOT_PAGE) break;
+        if (page.length === 0) break;
         const next = nextAfterId(page, boxAfter);
         if (!next) {
           excludedBusinessIds.push(id);
@@ -820,6 +903,13 @@ export async function runEmailedScreenshotBackfill(args: {
           break;
         }
         boxAfter = next;
+        if (!businessId) {
+          // Only a fully processed page moves the cursor, so a night that
+          // stops at the page budget resumes past the rows it already
+          // copied instead of rereading the box from the first id.
+          await writeBoxEmailedScreenshotCheckpoint(args.db, id, boxAfter);
+        }
+        if (page.length < EMAILED_SCREENSHOT_PAGE) break;
       }
       if (stoppedEarly) break;
     }
@@ -832,6 +922,13 @@ export async function runEmailedScreenshotBackfill(args: {
   const remaining = verify.complete ? resolvableScreenshotRows(verify.rows) : -1;
   if (verify.complete && remaining > 0) {
     await clearEmailedScreenshotCheckpoint(args.db);
+    // Box ids are random uuids, so a row created after a box cursor passed
+    // it can sort before that cursor. The full verify just found a leftover
+    // row, so clear every box cursor and let the next night rescan from the
+    // first id instead of resuming past it.
+    for (const id of boxBusinesses) {
+      await clearBoxEmailedScreenshotCheckpoint(args.db, id);
+    }
   }
   const fresh =
     verify.complete &&

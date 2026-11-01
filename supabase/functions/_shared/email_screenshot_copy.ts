@@ -142,10 +142,26 @@ export type FlowEmailScreenshot =
     };
 
 /**
+ * True only for a real not-found: Supabase storage reports "Object not
+ * found" (or a 404) when the object is gone, and a null data result with
+ * no error means there was nothing to download. Any other download error
+ * (5xx, network blip, timeout) is transient and must retry, not fail.
+ */
+function isScreenshotDownloadNotFound(args: {
+  data: Uint8Array | null;
+  error: { message: string } | null;
+}): boolean {
+  if (!args.error) return args.data === null;
+  const message = args.error.message.toLowerCase();
+  return message.includes("404") || message.includes("object not found");
+}
+
+/**
  * Download the published capture and copy it into email-attachments.
- * A missing source is terminal: the bytes are already gone, so retrying the
- * send cannot bring them back. A copy failure throws so the run retries,
- * and the caller must not send until this returns.
+ * Only a real not-found is terminal: the bytes are already gone, so
+ * retrying the send cannot bring them back. Any other download error
+ * throws so the run retries, and a copy failure throws as well. The
+ * caller must not send until this returns.
  */
 export async function resolveFlowEmailScreenshot(args: {
   businessId: string;
@@ -164,6 +180,9 @@ export async function resolveFlowEmailScreenshot(args: {
   const downloaded = await args.download(args.sourcePath);
   if (downloaded.error || !downloaded.data) {
     const detail = downloaded.error?.message ?? "no data";
+    if (!isScreenshotDownloadNotFound(downloaded)) {
+      throw new Error(`send_email: screenshot download failed: ${detail}`);
+    }
     args.log?.("send_email: screenshot source is gone", {
       businessId: args.businessId,
       path: args.sourcePath,
