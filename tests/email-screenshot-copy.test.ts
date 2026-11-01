@@ -2107,4 +2107,48 @@ describe("review fixes: malformed attachments, post-marker scan, filtered box pa
     expect(summary.completed).toBe(false);
     expect(summary.excludedBusinessIds).toEqual([BIZ]);
   });
+
+  it("stops a box page walk on the time budget instead of reading all ten raw pages", async () => {
+    const filler = Array.from({ length: 100 }, (_v, i) =>
+      row(`t${String(i).padStart(3, "0")}`, [
+        { filename: "note.pdf", storage_path: "docs/note.pdf", bucket: EMAIL_ATTACHMENTS_BUCKET }
+      ])
+    );
+    let reads = 0;
+    hoisted.readMovedRows.mockImplementation(async () => {
+      reads += 1;
+      return filler;
+    });
+    const db = makeDb({
+      onRetentionRead: () => ({ data: null, error: null }),
+      onCentral: () => ({ data: [], error: null }),
+      onBusinesses: () => ({ data: [{ id: BIZ }], error: null })
+    });
+    const summary = await runEmailedScreenshotBackfill({
+      db: db as never,
+      apply: true,
+      pastBudget: () => reads >= 1,
+      store: quietStore,
+      writeRow: async () => true
+    });
+    // The walk stops before the second raw read even though the cap
+    // allows ten, so the run ends unfinished: no completion marker, and
+    // the box cursor is kept at the last scanned row for the next night.
+    expect(reads).toBe(1);
+    expect(summary.completed).toBe(false);
+    expect(
+      db.seen.some(
+        (entry) =>
+          entry.op === "upsert" && Boolean((entry.payload as { completed_at?: string }).completed_at)
+      )
+    ).toBe(false);
+    expect(
+      db.seen.some(
+        (entry) =>
+          entry.op === "upsert" &&
+          (entry.payload as { id?: string }).id === boxRowId &&
+          (entry.payload as { checkpoint_id?: string }).checkpoint_id === "t099"
+      )
+    ).toBe(true);
+  });
 });

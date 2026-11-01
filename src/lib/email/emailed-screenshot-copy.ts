@@ -465,15 +465,24 @@ type BoxScreenshotReferencePage = {
  * filtered page is not mistaken for the end while unscanned rows remain.
  * When exhausted is false, afterId always advanced past the scanned rows,
  * so the caller makes progress even when a call found no screenshot rows.
+ * The budget is checked before every raw read: a raw read can run the
+ * Data API 10s timeout, so a walk that checked once could run long past
+ * the run ceiling. A budget stop returns the rows read so far with
+ * exhausted false and the cursor after the last scanned raw row, so the
+ * caller resumes the walk instead of treating it as finished.
  */
 async function readBoxScreenshotReferencePage(
   businessId: string,
   afterId: string | null,
-  pageSize: number
+  pageSize: number,
+  pastBudget: () => boolean
 ): Promise<BoxScreenshotReferencePage> {
   const rows: EmailAttachmentRow[] = [];
   let cursor = afterId;
   for (let scanned = 0; scanned < BOX_SCREENSHOT_RAW_PAGES_PER_PAGE; scanned += 1) {
+    if (pastBudget()) {
+      return { rows, afterId: cursor, exhausted: false, stuck: false };
+    }
     const page = await readBoxScreenshotEmailPage(businessId, cursor, pageSize);
     for (const row of page) {
       if (retainedScreenshotPathsFromAttachments(row.business_id, row.attachments).length > 0) {
@@ -945,7 +954,7 @@ export async function runEmailedScreenshotBackfill(args: {
         if (stopBeforePage()) break;
         let page: BoxScreenshotReferencePage;
         try {
-          page = await readBoxScreenshotReferencePage(id, boxAfter, EMAILED_SCREENSHOT_PAGE);
+          page = await readBoxScreenshotReferencePage(id, boxAfter, EMAILED_SCREENSHOT_PAGE, pastBudget);
         } catch (err) {
           excludedBusinessIds.push(id);
           totals.failed += 1;
