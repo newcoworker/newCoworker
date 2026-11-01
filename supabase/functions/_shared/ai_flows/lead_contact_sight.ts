@@ -13,7 +13,12 @@
  * the row that won.
  */
 
-import { contactAliasOrFilter, emailContactKey, isFilterSafeEmail } from "../contact_key.ts";
+import {
+  contactAliasOrFilter,
+  emailContactKey,
+  isEmailContactKey,
+  isFilterSafeEmail
+} from "../contact_key.ts";
 import { coerceDialableE164, extractLeadIdentity } from "./engine.ts";
 import { isEmptyExtracted } from "./referral_identity.ts";
 import { referralDisplayNameUpgrade } from "./follow_up_reply.ts";
@@ -194,9 +199,43 @@ function isStaffType(row: ContactRow): boolean {
 }
 
 /**
+ * Move an email-keyed (or keyless) contact onto the dialable phone, so a
+ * later upsert finds it by phone instead of filing a second contact. A
+ * dialable phone key and a short code are never overwritten, and a number
+ * another contact already holds is left alone: the update hits the unique
+ * (business_id, customer_e164) key, and that race just keeps the email key.
+ * Returns the phone when the write landed, null when nothing changed.
+ */
+async function fillPhoneIfEmailKeyed(
+  supabase: AnyClient,
+  businessId: string,
+  row: ContactRow,
+  phone: string
+): Promise<string | null> {
+  const id = row.id;
+  // The caller already skipped a staff row and a row with no id.
+  /* c8 ignore next */
+  if (!id || isStaffType(row) || !phone) return null;
+  const current = (row.customer_e164 ?? "").trim();
+  if (current === phone) return null;
+  if (current && !isEmailContactKey(current)) return null;
+  const { error } = await supabase
+    .from("contacts")
+    .update({ customer_e164: phone, updated_at: new Date().toISOString() })
+    .eq("id", id)
+    .eq("business_id", businessId);
+  if (error) {
+    if ((error as { code?: string }).code === "23505") return null;
+    throw error;
+  }
+  return phone;
+}
+
+/**
  * Fill a blank email, and replace an automatic abbreviation with the full
  * name. A name the owner typed (name_source manual) is left alone, and so
- * is an email that is already set.
+ * is an email that is already set. An email-keyed row also takes the
+ * dialable phone when one is now known, so the contact stays dialable.
  */
 async function fillEmptyFields(
   supabase: AnyClient,
@@ -219,19 +258,67 @@ async function fillEmptyFields(
     else if (!current) patch.display_name = identity.name;
   }
   if (!(row.email ?? "").trim() && identity.email) patch.email = identity.email;
-  if (Object.keys(patch).length === 0) return { ...row, id };
-  const { error } = await supabase
-    .from("contacts")
-    .update({ ...patch, updated_at: new Date().toISOString() })
-    .eq("id", id)
-    .eq("business_id", businessId);
-  if (error) throw error;
-  return {
-    ...row,
-    id,
-    display_name: patch.display_name ?? row.display_name,
-    email: patch.email ?? row.email
-  };
+  let filled: ContactRow & { id: string } = { ...row, id };
+  if (Object.keys(patch).length > 0) {
+    const { error } = await supabase
+      .from("contacts")
+      .update({ ...patch, updated_at: new Date().toISOString() })
+      .eq("id", id)
+      .eq("business_id", businessId);
+    if (error) throw error;
+    filled = {
+      ...row,
+      id,
+      display_name: patch.display_name ?? row.display_name,
+      email: patch.email ?? row.email
+    };
+  }
+  const phone = await fillPhoneIfEmailKeyed(supabase, businessId, filled, identity.phone);
+  if (phone) filled = { ...filled, customer_e164: phone };
+  return filled;
+}
+
+/**
+ * A lead filed email-only on an earlier step can learn a phone later, but
+ * saveLeadOnFirstSight returns "already" once __lead_contact_id is set, so
+ * that phone would never land. Fill it onto the filed contact, scoped to
+ * this business: a row id from another business is never updated. A
+ * backfill failure never fails the run, the lead is already filed, and a
+ * staff number is never attached to the lead contact.
+ */
+async function backfillPhoneOnFiledContact(
+  supabase: AnyClient,
+  businessId: string,
+  contactId: string,
+  vars: Record<string, unknown>,
+  isStaff: (phone: string) => Promise<boolean>
+): Promise<void> {
+  try {
+    const identity = leadSightIdentity(vars);
+    if (!identity?.phone) return;
+    const { data, error } = await supabase
+      .from("contacts")
+      .select(COLUMNS)
+      .eq("id", contactId)
+      .eq("business_id", businessId)
+      .maybeSingle();
+    if (error) return;
+    const row = asRow(data);
+    if (!row || isStaffType(row)) return;
+    const current = (row.customer_e164 ?? "").trim();
+    if (current === identity.phone) return;
+    if (current && !isEmailContactKey(current)) return;
+    const remembered =
+      typeof vars[STAFF_PHONE_VAR] === "string" ? vars[STAFF_PHONE_VAR].trim() : "";
+    if (remembered === identity.phone) return;
+    if (await isStaff(identity.phone)) {
+      vars[STAFF_PHONE_VAR] = identity.phone;
+      return;
+    }
+    await fillPhoneIfEmailKeyed(supabase, businessId, row, identity.phone);
+  } catch {
+    return;
+  }
 }
 
 async function insertContact(
@@ -274,7 +361,10 @@ export async function saveLeadOnFirstSight(
   const vars = args.vars ?? {};
   const existing =
     typeof vars[LEAD_CONTACT_ID_VAR] === "string" ? vars[LEAD_CONTACT_ID_VAR].trim() : "";
-  if (existing) return { kind: "already", contactId: existing };
+  if (existing) {
+    await backfillPhoneOnFiledContact(supabase, args.businessId, existing, vars, args.isStaff);
+    return { kind: "already", contactId: existing };
+  }
 
   const identity = leadSightIdentity(vars);
   if (!identity) return { kind: "waiting" };

@@ -359,6 +359,111 @@ describe("staleOfferAckText", () => {
     expect(staleOfferAckText(found!)).toContain("next one");
   });
 
+  it("tells an owner who only got the fallback text the lead is already theirs", () => {
+    const amy = "+16026951142";
+    const found = classifyStaleOfferReply({
+      candidates: [
+        row({
+          status: "done",
+          context: {
+            routing: {
+              owner_fallback_at_ms: NOW - 60_000,
+              owner_fallback_e164: amy
+            },
+            vars: {
+              lead_name: "Patrick Dobbs",
+              lead_phone: "+19709855973",
+              lead_email: "dobbs.3@hotmail.com"
+            }
+          }
+        })
+      ],
+      from: amy,
+      digit: "1",
+      nowMs: NOW,
+      windowMs: DAY_MS,
+      ownerE164s: [amy]
+    });
+    expect(found?.kind).toBe("returned_to_sender");
+    expect(staleOfferAckText(found!)).toContain("already yours");
+  });
+
+  it("does not teach a yank for a queued post-fallback 1 from the owner", () => {
+    const amy = "+16026951142";
+    const found = classifyStaleOfferReply({
+      candidates: [
+        row({
+          status: "queued",
+          context: {
+            routing: {
+              offered: NEXT_AGENT,
+              tried: [amy, NEXT_AGENT],
+              offered_log: [amy, NEXT_AGENT],
+              owner_fallback_at_ms: NOW - 60_000,
+              owner_fallback_e164: amy
+            }
+          }
+        })
+      ],
+      from: amy,
+      digit: "1",
+      nowMs: NOW,
+      windowMs: DAY_MS,
+      ownerE164s: [amy]
+    });
+    expect(found?.kind).toBe("returned_to_sender");
+  });
+
+  it("tells a non-owner offeree the lead moved on after owner fallback, not the yank", () => {
+    const amy = "+16026951142";
+    const found = classifyStaleOfferReply({
+      candidates: [
+        row({
+          status: "queued",
+          context: {
+            routing: {
+              offered: NEXT_AGENT,
+              tried: [GABBY, NEXT_AGENT],
+              offered_log: [GABBY, NEXT_AGENT],
+              owner_fallback_at_ms: NOW - 60_000,
+              owner_fallback_e164: amy
+            }
+          }
+        })
+      ],
+      from: GABBY,
+      digit: "1",
+      nowMs: NOW,
+      windowMs: DAY_MS,
+      ownerE164s: [amy]
+    });
+    expect(found?.kind).toBe("moved_on");
+    expect(staleOfferAckText(found!)).toContain("next one");
+  });
+
+  it("does not consume a post-fallback 2 from an owner who was never offered", () => {
+    const amy = "+16026951142";
+    const found = classifyStaleOfferReply({
+      candidates: [
+        row({
+          status: "done",
+          context: {
+            routing: {
+              owner_fallback_at_ms: NOW - 60_000,
+              owner_fallback_e164: amy
+            }
+          }
+        })
+      ],
+      from: amy,
+      digit: "2",
+      nowMs: NOW,
+      windowMs: DAY_MS,
+      ownerE164s: [amy]
+    });
+    expect(found).toBeNull();
+  });
+
   it("teaches the bare-1 yank for a lead live with another teammate", () => {
     const t = staleOfferAckText({ runId: "r", kind: "live_with_other", claimedName: "" });
     expect(t).toContain("with another teammate right now");

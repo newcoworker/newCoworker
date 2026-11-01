@@ -93,6 +93,17 @@ function fakeContacts(seed: Row[] = []) {
           if (row) {
             if (state.update.display_name) row.display_name = String(state.update.display_name);
             if (state.update.email) row.email = String(state.update.email);
+            if (state.update.customer_e164) {
+              const key = String(state.update.customer_e164);
+              const clash = rows.some(
+                (item) =>
+                  item.id !== row.id &&
+                  item.business_id === row.business_id &&
+                  item.customer_e164 === key
+              );
+              if (clash) return { data: null, error: { code: "23505", message: "duplicate" } };
+              row.customer_e164 = key;
+            }
           }
           return { data: row ?? null, error: null };
         }
@@ -458,6 +469,198 @@ describe("saveLeadOnFirstSight", () => {
     expect(saved).toMatchObject({ kind: "saved", name: "Patrick Dobbs", phone: "+19709855973" });
     expect(db.rows[0]?.display_name).toBe("Patrick Dobbs");
     expect(db.rows[0]?.email).toBe("dobbs.3@hotmail.com");
+  });
+
+  it("moves a pre-existing email-keyed contact onto the phone once it is known", async () => {
+    const db = fakeContacts([
+      {
+        id: "email-keyed",
+        business_id: BIZ_A,
+        customer_e164: "email:dobbs.3@hotmail.com",
+        display_name: "Patrick Dobbs",
+        email: "dobbs.3@hotmail.com",
+        tags: [],
+        type: "customer",
+        name_source: "auto"
+      }
+    ]);
+    const saved = await saveLeadOnFirstSight(db.api, {
+      businessId: BIZ_A,
+      vars: { lead_name: "Patrick Dobbs", lead_phone: "+19709855973", lead_email: "dobbs.3@hotmail.com" },
+      isStaff: notStaff
+    });
+    expect(saved).toMatchObject({ kind: "saved", phone: "+19709855973" });
+    expect(db.rows).toHaveLength(1);
+    expect(db.rows[0]?.customer_e164).toBe("+19709855973");
+    expect(db.rows[0]?.email).toBe("dobbs.3@hotmail.com");
+  });
+
+  it("fills the phone onto an already filed email-only contact on a later step", async () => {
+    const db = fakeContacts();
+    const vars: Record<string, unknown> = {
+      lead_name: "Patrick Dobbs",
+      lead_email: "dobbs.3@hotmail.com"
+    };
+    const first = await saveLeadOnFirstSight(db.api, { businessId: BIZ_A, vars, isStaff: notStaff });
+    expect(first.kind).toBe("saved");
+    expect(db.rows[0]?.customer_e164).toBe("email:dobbs.3@hotmail.com");
+    vars.lead_phone = "+19709855973";
+    const again = await saveLeadOnFirstSight(db.api, { businessId: BIZ_A, vars, isStaff: notStaff });
+    expect(again).toMatchObject({ kind: "already", contactId: db.rows[0]?.id });
+    expect(db.rows).toHaveLength(1);
+    expect(db.rows[0]?.customer_e164).toBe("+19709855973");
+  });
+
+  it("never overwrites a dialable phone key, a short code, or another contact's number", async () => {
+    const db = fakeContacts([
+      {
+        id: "phone-keyed",
+        business_id: BIZ_A,
+        customer_e164: "+16025551234",
+        display_name: "Patrick Dobbs",
+        email: "dobbs.3@hotmail.com",
+        tags: [],
+        type: "customer",
+        name_source: "auto"
+      },
+      {
+        id: "other-phone",
+        business_id: BIZ_A,
+        customer_e164: "+19709855973",
+        display_name: "Someone Else",
+        email: "else@example.com",
+        tags: [],
+        type: "customer",
+        name_source: "auto"
+      },
+      {
+        id: "short-code",
+        business_id: BIZ_A,
+        customer_e164: "73339",
+        display_name: "Short Code Lead",
+        email: "short@example.com",
+        tags: [],
+        type: "customer",
+        name_source: "auto"
+      }
+    ]);
+    const phoneVars: Record<string, unknown> = {
+      __lead_contact_id: "phone-keyed",
+      lead_name: "Patrick Dobbs",
+      lead_phone: "+19709855973",
+      lead_email: "dobbs.3@hotmail.com"
+    };
+    const phoneAgain = await saveLeadOnFirstSight(db.api, {
+      businessId: BIZ_A,
+      vars: phoneVars,
+      isStaff: notStaff
+    });
+    expect(phoneAgain).toMatchObject({ kind: "already", contactId: "phone-keyed" });
+    expect(db.rows.find((row) => row.id === "phone-keyed")?.customer_e164).toBe("+16025551234");
+    const codeVars: Record<string, unknown> = {
+      __lead_contact_id: "short-code",
+      lead_name: "Short Code Lead",
+      lead_phone: "+19709855973",
+      lead_email: "short@example.com"
+    };
+    const codeAgain = await saveLeadOnFirstSight(db.api, {
+      businessId: BIZ_A,
+      vars: codeVars,
+      isStaff: notStaff
+    });
+    expect(codeAgain).toMatchObject({ kind: "already", contactId: "short-code" });
+    expect(db.rows.find((row) => row.id === "short-code")?.customer_e164).toBe("73339");
+  });
+
+  it("keeps the email key when the learned phone already belongs to another contact", async () => {
+    const db = fakeContacts([
+      {
+        id: "email-keyed",
+        business_id: BIZ_A,
+        customer_e164: "email:dobbs.3@hotmail.com",
+        display_name: "Patrick Dobbs",
+        email: "dobbs.3@hotmail.com",
+        tags: [],
+        type: "customer",
+        name_source: "auto"
+      },
+      {
+        id: "other-phone",
+        business_id: BIZ_A,
+        customer_e164: "+19709855973",
+        display_name: "Someone Else",
+        email: "else@example.com",
+        tags: [],
+        type: "customer",
+        name_source: "auto"
+      }
+    ]);
+    const vars: Record<string, unknown> = {
+      __lead_contact_id: "email-keyed",
+      lead_name: "Patrick Dobbs",
+      lead_phone: "+19709855973",
+      lead_email: "dobbs.3@hotmail.com"
+    };
+    const again = await saveLeadOnFirstSight(db.api, { businessId: BIZ_A, vars, isStaff: notStaff });
+    expect(again).toMatchObject({ kind: "already", contactId: "email-keyed" });
+    expect(db.rows.find((row) => row.id === "email-keyed")?.customer_e164).toBe(
+      "email:dobbs.3@hotmail.com"
+    );
+    expect(db.rows.find((row) => row.id === "other-phone")?.customer_e164).toBe("+19709855973");
+  });
+
+  it("does not backfill a phone onto a contact from another business", async () => {
+    const db = fakeContacts([
+      {
+        id: "email-keyed-a",
+        business_id: BIZ_A,
+        customer_e164: "email:dobbs.3@hotmail.com",
+        display_name: "Patrick Dobbs",
+        email: "dobbs.3@hotmail.com",
+        tags: [],
+        type: "customer",
+        name_source: "auto"
+      }
+    ]);
+    const vars: Record<string, unknown> = {
+      __lead_contact_id: "email-keyed-a",
+      lead_name: "Patrick Dobbs",
+      lead_phone: "+19709855973",
+      lead_email: "dobbs.3@hotmail.com"
+    };
+    const again = await saveLeadOnFirstSight(db.api, { businessId: BIZ_B, vars, isStaff: notStaff });
+    expect(again).toMatchObject({ kind: "already", contactId: "email-keyed-a" });
+    expect(db.rows).toHaveLength(1);
+    expect(db.rows[0]?.customer_e164).toBe("email:dobbs.3@hotmail.com");
+  });
+
+  it("does not backfill a staff number onto an already filed contact", async () => {
+    const db = fakeContacts([
+      {
+        id: "email-keyed",
+        business_id: BIZ_A,
+        customer_e164: "email:dobbs.3@hotmail.com",
+        display_name: "Patrick Dobbs",
+        email: "dobbs.3@hotmail.com",
+        tags: [],
+        type: "customer",
+        name_source: "auto"
+      }
+    ]);
+    const vars: Record<string, unknown> = {
+      __lead_contact_id: "email-keyed",
+      lead_name: "Patrick Dobbs",
+      lead_phone: "+16026951142",
+      lead_email: "dobbs.3@hotmail.com"
+    };
+    const again = await saveLeadOnFirstSight(db.api, {
+      businessId: BIZ_A,
+      vars,
+      isStaff: async () => true
+    });
+    expect(again).toMatchObject({ kind: "already", contactId: "email-keyed" });
+    expect(db.rows[0]?.customer_e164).toBe("email:dobbs.3@hotmail.com");
+    expect(vars.__lead_contact_staff_phone).toBe("+16026951142");
   });
 });
 

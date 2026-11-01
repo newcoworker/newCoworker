@@ -123,6 +123,21 @@ export function classifyStaleOfferReply(args: {
     if (!routing) continue;
     if (nowMs - Date.parse(row.updated_at) > windowMs) continue;
 
+    // Owner fallback closes the offer, so check it first: before the
+    // ever-offered gate (an owner who only got the fallback text never
+    // appears in the offer lists) and before live_with_other (fallback
+    // does not clear `offered`, so a queued run would otherwise teach a
+    // yank that late claim now refuses). A "1" after fallback is the owner
+    // taking back a lead that is already theirs, never a late claim.
+    if (digit === "1" && returnedToThisSender(routing, from, ownerE164s)) {
+      return {
+        runId: row.id,
+        kind: "returned_to_sender",
+        claimedName: "",
+        ...leadDetails(row.context)
+      };
+    }
+
     const offered = routing.offered ?? "";
     // Broadcast fan-out (route_to_team agentNames): the live offerees are in
     // offered_all (routing.offered stays unset until a claim is consumed);
@@ -178,21 +193,18 @@ export function classifyStaleOfferReply(args: {
       ((offered !== "" && offered !== from) ||
         (offeredAll.length > 0 && !offeredAll.includes(from))) &&
       (row.status === "awaiting_agent" || row.status === "queued");
+    // Fallback also closes the yank for everyone else: a post-fallback "1"
+    // from an earlier offeree cannot claim (late claim refuses it), so it
+    // gets moved_on instead of copy that promises a claim.
+    const fallbackClosed = typeof routing.owner_fallback_at_ms === "number";
     if (
       liveWithOther &&
       digit === "1" &&
       offeredLog.includes(from) &&
-      routing.first_to_claim !== false
+      routing.first_to_claim !== false &&
+      !fallbackClosed
     ) {
       return { runId: row.id, kind: "live_with_other", claimedName: "" };
-    }
-    if (digit === "1" && returnedToThisSender(routing, from, ownerE164s)) {
-      return {
-        runId: row.id,
-        kind: "returned_to_sender",
-        claimedName: "",
-        ...leadDetails(row.context)
-      };
     }
     return { runId: row.id, kind: "moved_on", claimedName: "" };
   }
