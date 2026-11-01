@@ -38,6 +38,11 @@ import {
   circuitViewFromRow
 } from "../_shared/ai_flows/calendar_circuit.ts";
 import { geminiTextGenerationConfig } from "../_shared/gemini_thinking.ts";
+import {
+  resolveFlowEmailScreenshot,
+  sendFlowEmailAfterScreenshot,
+  type FlowEmailScreenshot
+} from "../_shared/email_screenshot_copy.ts";
 import { serve } from "https://deno.land/std@0.208.0/http/server.ts";
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2.45.0";
 import { assertCronAuth } from "../_shared/cron_auth.ts";
@@ -9240,8 +9245,9 @@ async function deliverFlowEmail(
   const SCREENSHOT_FILENAME = "lead-screenshot.jpg";
   const attachments: { filename: string; content: string }[] = [];
   // Metadata logged onto email_log.attachments so the dashboard reading pane
-  // can show + sign each attachment. References the bytes in their source
-  // bucket in place (no copy), see StoredAttachment.bucket.
+  // can show + sign each attachment. A browse screenshot is copied into
+  // email-attachments under this business before the row is written, so the
+  // email keeps its own bytes when the 90-day screenshot sweep runs.
   const attachmentMetas: {
     filename: string;
     mime_type: string;
@@ -9249,30 +9255,48 @@ async function deliverFlowEmail(
     storage_path: string;
     bucket: string;
   }[] = [];
-  if (action.attachScreenshot) {
-    // The published path only. A folder listing would also see failure and
-    // debug shots the flow never published (see screenshotMmsUrl).
-    const path = tenantScreenshotPath(run.business_id, scope.vars.screenshot_path);
-    if (path) {
-      const { data, error } = await supabase.storage.from(SCREENSHOT_BUCKET).download(path);
-      if (error || !data) {
-        throw new Error(`send_email: screenshot download failed: ${error?.message ?? "no data"}`);
-      }
-      const bytes = new Uint8Array(await data.arrayBuffer());
-      attachments.push({
+  // Copy (or refuse) the screenshot before any send. A copy failure throws
+  // out of this await, so the Resend fetch below does not run. The result is
+  // the return value: assigning it inside the callback would leave the outer
+  // binding narrowed to the initial "omit" for the type checker.
+  const shot: FlowEmailScreenshot = await sendFlowEmailAfterScreenshot({
+    resolve: async () => {
+      if (!action.attachScreenshot) return { action: "omit" };
+      // The published path only. A folder listing would also see failure and
+      // debug shots the flow never published (see screenshotMmsUrl).
+      const path = tenantScreenshotPath(run.business_id, scope.vars.screenshot_path);
+      if (!path) return { action: "omit" };
+      return resolveFlowEmailScreenshot({
+        businessId: run.business_id,
+        sourcePath: path,
         filename: SCREENSHOT_FILENAME,
-        content: bytesToBase64(bytes)
+        download: async (objectPath) => {
+          const { data, error } = await supabase.storage.from(SCREENSHOT_BUCKET).download(objectPath);
+          if (error) return { data: null, error: { message: error.message } };
+          if (!data) return { data: null, error: null };
+          return { data: new Uint8Array(await data.arrayBuffer()), error: null };
+        },
+        upload: async (bucket, dest, body) => {
+          const { error: upErr } = await supabase.storage.from(bucket).upload(dest, body, {
+            contentType: "image/jpeg",
+            upsert: true
+          });
+          return { error: upErr ? { message: upErr.message } : null };
+        },
+        log: (message, details) => console.error(message, details)
       });
-      attachmentMetas.push({
-        filename: SCREENSHOT_FILENAME,
-        mime_type: "image/jpeg",
-        size_bytes: bytes.byteLength,
-        storage_path: path,
-        bucket: SCREENSHOT_BUCKET
-      });
-    }
-    // No screenshot in scope (static-fetch fallback or capture failure): send
-    // without the attachment rather than stranding the lead email.
+    },
+    send: async (ready) => ready
+  });
+  if (shot.action === "fail") {
+    return { kind: "fail", error: shot.error };
+  }
+  if (shot.action === "attach") {
+    attachments.push({
+      filename: shot.meta.filename,
+      content: bytesToBase64(shot.bytes)
+    });
+    attachmentMetas.push(shot.meta);
   }
   if (action.attachDocumentRef) {
     // Tenant gate: the ref must resolve to a READY document row keyed on THIS

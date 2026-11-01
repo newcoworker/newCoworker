@@ -9,6 +9,7 @@ import {
   formatRunValue,
   retrySummary,
   routingSummary,
+  missingStoredCaptures,
   runTriggerEntries,
   runVarEntries,
   type RunDataEntry
@@ -166,6 +167,34 @@ function RunDataSection({ context }: { context: Record<string, unknown> }) {
   );
 }
 
+const CAPTURE_UNAVAILABLE = "Capture no longer available.";
+
+function SourceLink({ url }: { url: string }) {
+  return (
+    <a
+      href={url}
+      target="_blank"
+      rel="noopener noreferrer"
+      title="Open the captured page source (raw HTML) in a new tab"
+      className="block text-[10px] font-medium text-sky-400/80 underline underline-offset-2 hover:text-sky-300"
+    >
+      View page source
+    </a>
+  );
+}
+
+function ExpiredCapture({ label, sourceUrl }: { label: string; sourceUrl?: string | null }) {
+  return (
+    <div className="space-y-1">
+      <span className="block text-[10px] font-semibold uppercase tracking-wider text-parchment/40">
+        {label}
+      </span>
+      <p className="text-[10px] text-parchment/45">{CAPTURE_UNAVAILABLE}</p>
+      {sourceUrl ? <SourceLink url={sourceUrl} /> : null}
+    </div>
+  );
+}
+
 function Screenshot({
   url,
   label,
@@ -180,6 +209,7 @@ function Screenshot({
   /** Signed URL to the captured page source (HTML) for this screenshot, if stored. */
   sourceUrl?: string | null;
 }) {
+  const [broken, setBroken] = useState(false);
   return (
     <div className="space-y-1">
       <span
@@ -189,34 +219,68 @@ function Screenshot({
       >
         {label}
       </span>
-      <a
-        href={url}
-        target="_blank"
-        rel="noopener noreferrer"
-        title="Open full-size screenshot in a new tab"
-        className="block"
-      >
-        {/* eslint-disable-next-line @next/next/no-img-element */}
-        <img
-          src={url}
-          alt={`${label}, step ${stepIndex + 1}`}
-          loading="lazy"
-          className={`max-h-64 w-auto rounded-md border object-contain object-top transition hover:opacity-90 ${
-            failed ? "border-red-500/40" : "border-parchment/15"
-          }`}
-        />
-      </a>
-      {sourceUrl && (
+      {broken ? (
+        <p className="text-[10px] text-parchment/45">{CAPTURE_UNAVAILABLE}</p>
+      ) : (
         <a
-          href={sourceUrl}
+          href={url}
           target="_blank"
           rel="noopener noreferrer"
-          title="Open the captured page source (raw HTML) in a new tab"
-          className="block text-[10px] font-medium text-sky-400/80 underline underline-offset-2 hover:text-sky-300"
+          title="Open full-size screenshot in a new tab"
+          className="block"
         >
-          View page source
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src={url}
+            alt={`${label}, step ${stepIndex + 1}`}
+            loading="lazy"
+            className={`max-h-64 w-auto rounded-md border object-contain object-top transition hover:opacity-90 ${
+              failed ? "border-red-500/40" : "border-parchment/15"
+            }`}
+            onError={() => setBroken(true)}
+          />
         </a>
       )}
+      {sourceUrl ? <SourceLink url={sourceUrl} /> : null}
+    </div>
+  );
+}
+
+function StepCaptures({ step }: { step: AiFlowRunStepRow }) {
+  const missing = missingStoredCaptures(step);
+  const showBefore = Boolean(step.screenshot_before_url) || missing.before;
+  const showMain = Boolean(step.screenshot_url) || missing.main;
+  if (!showBefore && !showMain) return null;
+  const mainLabel =
+    step.status === "failed"
+      ? "At failure"
+      : step.screenshot_before_url || missing.before
+        ? "After actions"
+        : "Page";
+  return (
+    <div className="flex flex-wrap gap-3 pt-1">
+      {step.screenshot_before_url ? (
+        <Screenshot
+          url={step.screenshot_before_url}
+          label="Before actions"
+          stepIndex={step.step_index}
+          failed={false}
+          sourceUrl={step.source_before_url}
+        />
+      ) : missing.before ? (
+        <ExpiredCapture label="Before actions" sourceUrl={step.source_before_url} />
+      ) : null}
+      {step.screenshot_url ? (
+        <Screenshot
+          url={step.screenshot_url}
+          label={mainLabel}
+          stepIndex={step.step_index}
+          failed={step.status === "failed"}
+          sourceUrl={step.source_url}
+        />
+      ) : missing.main ? (
+        <ExpiredCapture label={mainLabel} sourceUrl={step.source_url} />
+      ) : null}
     </div>
   );
 }
@@ -783,34 +847,7 @@ export function AiFlowRunsManager({
                               ))}
                             </p>
                           )}
-                          {(s.screenshot_before_url || s.screenshot_url) && (
-                            <div className="flex flex-wrap gap-3 pt-1">
-                              {s.screenshot_before_url && (
-                                <Screenshot
-                                  url={s.screenshot_before_url}
-                                  label="Before actions"
-                                  stepIndex={s.step_index}
-                                  failed={false}
-                                  sourceUrl={s.source_before_url}
-                                />
-                              )}
-                              {s.screenshot_url && (
-                                <Screenshot
-                                  url={s.screenshot_url}
-                                  label={
-                                    s.status === "failed"
-                                      ? "At failure"
-                                      : s.screenshot_before_url
-                                        ? "After actions"
-                                        : "Page"
-                                  }
-                                  stepIndex={s.step_index}
-                                  failed={s.status === "failed"}
-                                  sourceUrl={s.source_url}
-                                />
-                              )}
-                            </div>
-                          )}
+                          <StepCaptures step={s} />
                         </div>
                       ))}
                       {(runLinks[r.id]?.length ?? 0) > 0 && (

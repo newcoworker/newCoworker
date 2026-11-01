@@ -25,6 +25,7 @@ import { fileURLToPath } from "node:url";
  *   EOF
  *   supabase functions serve --no-verify-jwt --env-file supabase/functions/.env.itest &
  *   ITEST_SERVICE_ROLE_KEY=$(supabase status -o json | jq -r .SERVICE_ROLE_KEY) \
+ *   ITEST_ANON_KEY=$(supabase status -o json | jq -r '.ANON_KEY // .PUBLISHABLE_KEY') \
  *     npm run test:worker-integration
  *
  * (CI swaps host.docker.internal for the supabase docker network's gateway
