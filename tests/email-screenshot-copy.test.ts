@@ -296,13 +296,15 @@ describe("attachment planning", () => {
         row("g", ["x"]),
         row("h", [{ filename: 1, storage_path: SHOT }]),
         row("i", [{ filename: "a.jpg", storage_path: 1 }]),
+        // A malformed sibling no longer blocks the valid screenshot on the
+        // same row: the dry run counts the copy instead of leaving it.
         row("j", [shot(SHOT), { filename: 1, storage_path: "bad" }])
       ],
       store: quietStore,
       writeRow: async () => true,
       apply: false
     });
-    expect(summary).toMatchObject({ unchanged: 10, copied: 0, refused: 0, missing: 0, failed: 0 });
+    expect(summary).toMatchObject({ unchanged: 9, copied: 1, refused: 0, missing: 0, failed: 0 });
   });
 
   it("rewrites this business's screenshot and leaves the other attachments in place", async () => {
@@ -1821,5 +1823,288 @@ describe("review fixes: transient download, checkpoint marker, box cursor", () =
           String((entry.payload as { id?: string }).id ?? "").startsWith("emailed-screenshot-backfill:box:")
       )
     ).toBe(false);
+  });
+});
+
+describe("review fixes: malformed attachments, post-marker scan, filtered box pages", () => {
+  beforeEach(() => {
+    hoisted.createClient.mockReset();
+    hoisted.readMovedRows.mockReset();
+    hoisted.update.mockReset();
+    hoisted.DataApiClient.mockReset();
+    hoisted.DataApiClient.mockImplementation(function (businessId: string) {
+      return { businessId, update: hoisted.update };
+    });
+    hoisted.readMovedRows.mockResolvedValue([]);
+  });
+
+  const quietStore = {
+    download: async () => ({ data: new Uint8Array([1]), error: null as { message: string } | null }),
+    upload: async () => ({ error: null as { message: string } | null })
+  };
+
+  const boxRowId = `emailed-screenshot-backfill:box:${BIZ}`;
+
+  it("copies a valid screenshot beside a malformed sibling and keeps the sibling verbatim", async () => {
+    const malformed = { filename: 1, storage_path: "bad" };
+    const written: unknown[] = [];
+    const summary = await applyEmailedScreenshotCopies({
+      rows: [row("m", [shot(SHOT), malformed, null, "x"])],
+      store: quietStore,
+      writeRow: async (_email, next) => {
+        written.push(next);
+        return true;
+      },
+      apply: true
+    });
+    expect(summary).toMatchObject({ copied: 1, failed: 0 });
+    const next = written[0] as Array<unknown>;
+    expect(next[0]).toMatchObject({ storage_path: DEST, bucket: EMAIL_ATTACHMENTS_BUCKET });
+    expect(next[1]).toEqual(malformed);
+    expect(next[2]).toBeNull();
+    expect(next[3]).toBe("x");
+  });
+
+  it("keeps a malformed screenshot path in the retain set after copying the valid sibling", async () => {
+    const malformedShot = { storage_path: SHOT_2, bucket: AIFLOW_SCREENSHOT_BUCKET };
+    const written: unknown[] = [];
+    await applyEmailedScreenshotCopies({
+      rows: [row("m", [shot(SHOT), malformedShot])],
+      store: quietStore,
+      writeRow: async (_email, next) => {
+        written.push(next);
+        return true;
+      },
+      apply: true
+    });
+    expect(screenshotPathsFromAttachments(written[0])).toEqual([SHOT_2]);
+  });
+
+  it("throws when the box cursor select fails", async () => {
+    const db = makeDb({
+      onRetentionRead: (filters: Record<string, unknown>) => {
+        if (filters.id === boxRowId) return { data: null, error: { message: "box boom" } };
+        return { data: null, error: null };
+      },
+      onCentral: () => ({ data: [], error: null }),
+      onBusinesses: () => ({ data: [{ id: BIZ }], error: null })
+    });
+    await expect(
+      runEmailedScreenshotBackfill({
+        db: db as never,
+        apply: true,
+        store: quietStore,
+        writeRow: async () => true
+      })
+    ).rejects.toThrow("screenshot box backfill checkpoint: box boom");
+  });
+
+  it("throws when the box cursor upsert fails", async () => {
+    hoisted.readMovedRows.mockResolvedValue([row("b1", [shot(SHOT)])]);
+    const db = makeDb({
+      onRetentionRead: () => ({ data: null, error: null }),
+      onCentral: () => ({ data: [], error: null }),
+      onBusinesses: () => ({ data: [{ id: BIZ }], error: null }),
+      onUpsert: (payload: unknown) => {
+        if ((payload as { id?: string }).id === boxRowId) {
+          return { error: { message: "box write boom" } };
+        }
+        return { error: null };
+      }
+    });
+    await expect(
+      runEmailedScreenshotBackfill({
+        db: db as never,
+        apply: true,
+        store: quietStore,
+        writeRow: async () => true
+      })
+    ).rejects.toThrow("screenshot box backfill checkpoint write: box write boom");
+  });
+
+  it("throws when clearing the box cursor fails", async () => {
+    hoisted.readMovedRows.mockResolvedValue([row("b1", [shot(SHOT)])]);
+    const db = makeDb({
+      onRetentionRead: () => ({ data: null, error: null }),
+      onCentral: () => ({ data: [], error: null }),
+      onBusinesses: () => ({ data: [{ id: BIZ }], error: null }),
+      onUpsert: (payload: unknown) => {
+        const p = payload as { id?: string; checkpoint_id?: string | null };
+        if (p.id === boxRowId && p.checkpoint_id === null) {
+          return { error: { message: "box clear boom" } };
+        }
+        return { error: null };
+      }
+    });
+    await expect(
+      runEmailedScreenshotBackfill({
+        db: db as never,
+        apply: true,
+        store: quietStore,
+        writeRow: async () => true
+      })
+    ).rejects.toThrow("screenshot box backfill checkpoint clear: box clear boom");
+  });
+
+  it("skips the trailing verify once the gate marker exists", async () => {
+    let centralCalls = 0;
+    let businessCalls = 0;
+    const db = makeDb({
+      onRetentionRead: (filters: Record<string, unknown>) => {
+        if (filters.id === "emailed-screenshot-backfill") {
+          return {
+            data: { completed_at: "2026-10-31T00:00:00.000Z", checkpoint_id: null, details: {} },
+            error: null
+          };
+        }
+        return { data: null, error: null };
+      },
+      onCentral: () => {
+        centralCalls += 1;
+        return { data: [], error: null };
+      },
+      onBusinesses: () => {
+        businessCalls += 1;
+        return { data: [], error: null };
+      }
+    });
+    const summary = await runEmailedScreenshotBackfill({
+      db: db as never,
+      apply: true,
+      store: quietStore,
+      writeRow: async () => true
+    });
+    expect(summary).toMatchObject({ completed: false, remaining: -1 });
+    // One central page for the copy loop and one business list: a verify
+    // would have read both a second time.
+    expect(centralCalls).toBe(1);
+    expect(businessCalls).toBe(1);
+    expect(
+      db.seen.some(
+        (entry) =>
+          entry.op === "upsert" && Boolean((entry.payload as { completed_at?: string }).completed_at)
+      )
+    ).toBe(false);
+  });
+
+  it("handles a box with no rows without moving the cursor", async () => {
+    hoisted.readMovedRows.mockResolvedValue([]);
+    const db = makeDb({
+      onRetentionRead: (filters: Record<string, unknown>) => {
+        if (filters.id === "emailed-screenshot-backfill") {
+          return {
+            data: { completed_at: "2026-10-31T00:00:00.000Z", checkpoint_id: null, details: {} },
+            error: null
+          };
+        }
+        return { data: null, error: null };
+      },
+      onCentral: () => ({ data: [], error: null }),
+      onBusinesses: () => ({ data: [{ id: BIZ }], error: null })
+    });
+    const summary = await runEmailedScreenshotBackfill({
+      db: db as never,
+      apply: true,
+      store: quietStore,
+      writeRow: async () => true
+    });
+    expect(summary).toMatchObject({ copied: 0, completed: false, remaining: -1 });
+    expect(
+      db.seen.some(
+        (entry) =>
+          entry.op === "upsert" &&
+          String((entry.payload as { id?: string }).id ?? "").startsWith("emailed-screenshot-backfill:box:")
+      )
+    ).toBe(false);
+  });
+
+  function pagedBox(rows: Array<Record<string, unknown>>) {
+    return async (
+      _businessId: string,
+      request: {
+        filters?: Array<{ column: string; op: string; value: string }>;
+        limit?: number;
+      }
+    ) => {
+      const gt = request.filters?.find((f) => f.column === "id" && f.op === "gt")?.value ?? null;
+      const rest = gt ? rows.filter((r) => (r.id as string) > gt) : rows;
+      return rest.slice(0, request.limit ?? 100);
+    };
+  }
+
+  function bigBox() {
+    const filler = Array.from({ length: 1050 }, (_v, i) =>
+      row(`f${String(i).padStart(4, "0")}`, [
+        { filename: "note.pdf", storage_path: "docs/note.pdf", bucket: EMAIL_ATTACHMENTS_BUCKET }
+      ])
+    );
+    return [...filler, row("z1", [shot(SHOT)])];
+  }
+
+  it("walks past box rows without screenshots without spending the page budget on them", async () => {
+    hoisted.readMovedRows.mockImplementation(pagedBox(bigBox()));
+    const db = makeDb({
+      onRetentionRead: () => ({ data: null, error: null }),
+      onCentral: () => ({ data: [], error: null }),
+      onBusinesses: () => ({ data: [{ id: BIZ }], error: null })
+    });
+    const summary = await runEmailedScreenshotBackfill({
+      db: db as never,
+      apply: true,
+      maxPages: 4,
+      store: quietStore,
+      writeRow: async () => true
+    });
+    expect(summary.copied).toBe(1);
+  });
+
+  it("still stops at the page budget before reaching screenshots past it", async () => {
+    hoisted.readMovedRows.mockImplementation(pagedBox(bigBox()));
+    const db = makeDb({
+      onRetentionRead: () => ({ data: null, error: null }),
+      onCentral: () => ({ data: [], error: null }),
+      onBusinesses: () => ({ data: [{ id: BIZ }], error: null })
+    });
+    const summary = await runEmailedScreenshotBackfill({
+      db: db as never,
+      apply: true,
+      maxPages: 1,
+      store: quietStore,
+      writeRow: async () => true
+    });
+    expect(summary.copied).toBe(0);
+    expect(summary.completed).toBe(false);
+  });
+
+  it("ends the box scan when the box keyset does not advance", async () => {
+    const filler = Array.from({ length: 100 }, (_v, i) =>
+      row(`s${String(i).padStart(3, "0")}`, [
+        { filename: "note.pdf", storage_path: "docs/note.pdf", bucket: EMAIL_ATTACHMENTS_BUCKET }
+      ])
+    );
+    let calls = 0;
+    hoisted.readMovedRows.mockImplementation(async () => {
+      calls += 1;
+      return filler;
+    });
+    const db = makeDb({
+      onRetentionRead: () => ({ data: null, error: null }),
+      onCentral: () => ({ data: [], error: null }),
+      onBusinesses: () => ({ data: [{ id: BIZ }], error: null })
+    });
+    const summary = await runEmailedScreenshotBackfill({
+      db: db as never,
+      apply: true,
+      maxPages: 4,
+      store: quietStore,
+      writeRow: async () => true
+    });
+    // Two raw fetches for one filtered page, then the box is recorded as
+    // failed instead of rereading the same page forever. The run stops
+    // early, so no retain-scan calls follow.
+    expect(calls).toBe(2);
+    expect(summary.copied).toBe(0);
+    expect(summary.completed).toBe(false);
+    expect(summary.excludedBusinessIds).toEqual([BIZ]);
   });
 });

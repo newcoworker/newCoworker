@@ -72,53 +72,60 @@ type MutableAttachment = {
   bucket?: string;
 };
 
-function asAttachments(value: unknown): MutableAttachment[] | null {
-  if (!Array.isArray(value)) return null;
-  const out: MutableAttachment[] = [];
-  for (const raw of value) {
-    if (!raw || typeof raw !== "object") return null;
-    const att = raw as MutableAttachment;
-    if (typeof att.storage_path !== "string" || typeof att.filename !== "string") return null;
-    out.push({ ...att });
-  }
-  return out;
-}
-
 /**
  * What one email_log row needs. Unchanged rows (no screenshot bucket, or
  * already rewritten to the deterministic copy path) are no-ops, so a second
- * apply does not upload again. A row that is not an array of attachment
- * objects is left unchanged. The sweep still skips a path on that row that
- * this business owns, so a malformed sibling cannot make the capture deletable.
+ * apply does not upload again. A row that is not an array is left unchanged.
+ * Attachments are parsed one at a time: a malformed entry is skipped for
+ * copying but kept verbatim in the rewritten row, so it never blocks a
+ * valid screenshot on the same row from being copied, and the sweep still
+ * skips any path that entry names. A malformed entry that itself names a
+ * screenshot path still counts as remaining work, so the completion marker
+ * stays closed while that reference stands.
  */
 function planEmailedScreenshotRow(row: EmailAttachmentRow): RowCopyPlan {
-  const attachments = asAttachments(row.attachments);
-  if (!attachments) return { kind: "unchanged" };
+  if (!Array.isArray(row.attachments)) return { kind: "unchanged" };
+  const next: ScreenshotAttachmentRef[] = [];
   const copies: CopyPlanItem[] = [];
   const refused: string[] = [];
   let changed = false;
-  for (const att of attachments) {
-    if (!isAiFlowScreenshotAttachment(att)) continue;
-    const dest = emailedScreenshotCopyPath(row.business_id, att.storage_path);
+  for (const raw of row.attachments) {
+    if (!raw || typeof raw !== "object") {
+      next.push(raw as ScreenshotAttachmentRef);
+      continue;
+    }
+    const att = raw as MutableAttachment;
+    if (typeof att.storage_path !== "string" || typeof att.filename !== "string") {
+      next.push(raw as ScreenshotAttachmentRef);
+      continue;
+    }
+    const parsed = { ...att };
+    if (!isAiFlowScreenshotAttachment(parsed)) {
+      next.push(parsed);
+      continue;
+    }
+    const dest = emailedScreenshotCopyPath(row.business_id, parsed.storage_path);
     if (!dest) {
-      refused.push(att.storage_path);
+      refused.push(parsed.storage_path);
+      next.push(parsed);
       continue;
     }
     copies.push({
-      from: att.storage_path,
+      from: parsed.storage_path,
       to: dest,
-      filename: att.filename,
-      mimeType: att.mime_type,
-      sizeBytes: att.size_bytes
+      filename: parsed.filename,
+      mimeType: parsed.mime_type,
+      sizeBytes: parsed.size_bytes
     });
-    att.storage_path = dest;
-    att.bucket = EMAIL_ATTACHMENTS_BUCKET;
+    parsed.storage_path = dest;
+    parsed.bucket = EMAIL_ATTACHMENTS_BUCKET;
+    next.push(parsed);
     changed = true;
   }
   if (!changed) {
     return refused.length > 0 ? { kind: "refused", paths: refused } : { kind: "unchanged" };
   }
-  return { kind: "copy", next: attachments, copies, refused };
+  return { kind: "copy", next, copies, refused };
 }
 
 type ScreenshotObjectStore = {
@@ -425,6 +432,63 @@ async function readBoxScreenshotEmailPage(
     order: [{ column: "id", ascending: true }],
     limit: pageSize
   });
+}
+
+/**
+ * Raw box pages one filtered page may walk. The box read has no
+ * screenshot filter, so a page of email_log rows is mostly rows that name
+ * no screenshot. One filtered page walks up to this many raw pages, so a
+ * stretch of unrelated rows does not burn the run's page budget one raw
+ * page at a time, while the cap still bounds how far one page can walk.
+ */
+const BOX_SCREENSHOT_RAW_PAGES_PER_PAGE = 10;
+
+type BoxScreenshotReferencePage = {
+  /** Only the rows on the scanned stretch that still name a screenshot. */
+  rows: EmailAttachmentRow[];
+  /** Raw keyset cursor after the last raw row scanned, for the next call. */
+  afterId: string | null;
+  /** True when the box has no more raw rows to scan. */
+  exhausted: boolean;
+  /**
+   * True when a full raw page ended on the cursor it started from, so the
+   * keyset cannot advance. The caller records the box as failed instead
+   * of rereading the same page, which is what the unfiltered loop did.
+   */
+  stuck: boolean;
+};
+
+/**
+ * Box email_log rows that still name a screenshot, scanned past rows that
+ * do not. A call returns at most pageSize screenshot rows. exhausted is
+ * true only when the raw scan reached the end of the box, so a short
+ * filtered page is not mistaken for the end while unscanned rows remain.
+ * When exhausted is false, afterId always advanced past the scanned rows,
+ * so the caller makes progress even when a call found no screenshot rows.
+ */
+async function readBoxScreenshotReferencePage(
+  businessId: string,
+  afterId: string | null,
+  pageSize: number
+): Promise<BoxScreenshotReferencePage> {
+  const rows: EmailAttachmentRow[] = [];
+  let cursor = afterId;
+  for (let scanned = 0; scanned < BOX_SCREENSHOT_RAW_PAGES_PER_PAGE; scanned += 1) {
+    const page = await readBoxScreenshotEmailPage(businessId, cursor, pageSize);
+    for (const row of page) {
+      if (retainedScreenshotPathsFromAttachments(row.business_id, row.attachments).length > 0) {
+        rows.push(row);
+      }
+    }
+    if (page.length < pageSize) {
+      return { rows, afterId: nextAfterId(page, cursor), exhausted: true, stuck: false };
+    }
+    const next = nextAfterId(page, cursor);
+    if (!next) return { rows, afterId: cursor, exhausted: false, stuck: true };
+    cursor = next;
+    if (rows.length >= pageSize) break;
+  }
+  return { rows, afterId: cursor, exhausted: false, stuck: false };
 }
 
 type EmailedScreenshotListing = {
@@ -746,16 +810,21 @@ async function clearBoxEmailedScreenshotCheckpoint(
  * Copies every still-linked screenshot and, on --apply, checkpoints after
  * each central page so a later run resumes at the last id, and after each
  * fully processed box page so a later run resumes that business's box
- * instead of rereading it from the first id. Checkpoint writes never touch
- * completed_at, so a gate that already opened stays open even when a later
- * run stops at maxPages or the time budget. The completion marker is
- * written only when a fresh scan finds no resolvable references, nothing
- * was missing, every vps box answered, and that scan itself finished
- * inside the budget. A refused path is counted on the result and does not
- * keep the marker closed. When the scan does finish and a resolvable
- * reference remains, checkpoint_id is cleared so the next run starts over,
- * and every box cursor is cleared with it. A single --business run does
- * not move the fleet checkpoint, any box cursor, or write the marker.
+ * instead of rereading it from the first id. Box pages are filtered to
+ * rows that still name a screenshot, so a stretch of unrelated box rows
+ * does not burn the page budget one raw page at a time. Checkpoint writes
+ * never touch completed_at, so a gate that already opened stays open even
+ * when a later run stops at maxPages or the time budget. The completion
+ * marker is written only when a fresh scan finds no resolvable references,
+ * nothing was missing, every vps box answered, and that scan itself
+ * finished inside the budget. Once the marker exists, the trailing verify
+ * is skipped: the route's retain scan is the check that gates the prune,
+ * and running both scans in one budget is what starved it. A refused path
+ * is counted on the result and does not keep the marker closed. When the
+ * scan does finish and a resolvable reference remains, checkpoint_id is
+ * cleared so the next run starts over, and every box cursor is cleared
+ * with it. A single --business run does not move the fleet checkpoint,
+ * any box cursor, or write the marker.
  */
 export async function runEmailedScreenshotBackfill(args: {
   db: ServiceClient;
@@ -803,6 +872,15 @@ export async function runEmailedScreenshotBackfill(args: {
     };
   }
 
+  // Once the gate marker exists, the trailing full verify would be a second
+  // full scan on top of the route's retain scan, sharing the same budget.
+  // Skip it: the copy loop below still makes progress, and the route's
+  // retain scan remains the check that gates the prune. A night that
+  // writes the marker for the first time still runs the verify, because
+  // the marker did not exist when this run started.
+  const markerExisted = businessId
+    ? false
+    : await emailedScreenshotBackfillFinished(args.db);
   const checkpoint = businessId ? emptyCheckpoint() : await readEmailedScreenshotCheckpoint(args.db);
   let afterId = checkpoint.lastId;
   let pages = 0;
@@ -865,9 +943,9 @@ export async function runEmailedScreenshotBackfill(args: {
         : await readBoxEmailedScreenshotCheckpoint(args.db, id);
       for (;;) {
         if (stopBeforePage()) break;
-        let page: EmailAttachmentRow[];
+        let page: BoxScreenshotReferencePage;
         try {
-          page = await readBoxScreenshotEmailPage(id, boxAfter, EMAILED_SCREENSHOT_PAGE);
+          page = await readBoxScreenshotReferencePage(id, boxAfter, EMAILED_SCREENSHOT_PAGE);
         } catch (err) {
           excludedBusinessIds.push(id);
           totals.failed += 1;
@@ -879,9 +957,7 @@ export async function runEmailedScreenshotBackfill(args: {
           break;
         }
         const summary = await applyEmailedScreenshotCopies({
-          rows: scope(page).filter(
-            (row) => retainedScreenshotPathsFromAttachments(row.business_id, row.attachments).length > 0
-          ),
+          rows: scope(page.rows),
           store: args.store,
           writeRow: args.writeRow,
           apply: true,
@@ -894,28 +970,26 @@ export async function runEmailedScreenshotBackfill(args: {
           stoppedEarly = true;
           break;
         }
-        if (page.length === 0) break;
-        const next = nextAfterId(page, boxAfter);
-        if (!next) {
+        if (page.stuck) {
           excludedBusinessIds.push(id);
           totals.failed += 1;
           stoppedEarly = true;
           break;
         }
-        boxAfter = next;
-        if (!businessId) {
+        if (!businessId && page.afterId !== null) {
           // Only a fully processed page moves the cursor, so a night that
           // stops at the page budget resumes past the rows it already
           // copied instead of rereading the box from the first id.
-          await writeBoxEmailedScreenshotCheckpoint(args.db, id, boxAfter);
+          await writeBoxEmailedScreenshotCheckpoint(args.db, id, page.afterId);
         }
-        if (page.length < EMAILED_SCREENSHOT_PAGE) break;
+        if (page.afterId !== null) boxAfter = page.afterId;
+        if (page.exhausted) break;
       }
       if (stoppedEarly) break;
     }
   }
 
-  if (businessId || stoppedEarly) {
+  if (businessId || stoppedEarly || markerExisted) {
     return { ...totals, remaining: -1, completed: false, excludedBusinessIds };
   }
   const verify = await listAllEmailedScreenshotRows(pastBudget, args.db);
