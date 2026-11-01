@@ -783,9 +783,15 @@ export function stampOfferEnded(routing: OfferRouting, nowMs: number): void {
 }
 
 /** Owner fallback fired. Closes late claim, and freezes the offer-end clock. */
-export function stampOwnerFallback(routing: OfferRouting, nowMs: number): void {
+export function stampOwnerFallback(
+  routing: OfferRouting,
+  nowMs: number,
+  ownerE164?: string
+): void {
   stampOfferEnded(routing, nowMs);
   if (typeof routing.owner_fallback_at_ms !== "number") routing.owner_fallback_at_ms = nowMs;
+  const e164 = (ownerE164 ?? "").trim();
+  if (e164 && !routing.owner_fallback_e164) routing.owner_fallback_e164 = e164;
 }
 
 /**
