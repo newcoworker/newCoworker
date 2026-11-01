@@ -1399,6 +1399,15 @@ describe("offer clock stamps and the late-claim owner notice", () => {
     expect(routing.owner_fallback_at_ms).toBe(90);
   });
 
+  it("records the owner number once and does not replace it", () => {
+    const routing: OfferRouting = {};
+    stampOwnerFallback(routing, 90, "  +16026951142  ");
+    expect(routing.owner_fallback_e164).toBe("+16026951142");
+    stampOwnerFallback(routing, 120, "+14805550100");
+    expect(routing.owner_fallback_at_ms).toBe(90);
+    expect(routing.owner_fallback_e164).toBe("+16026951142");
+  });
+
   it("post-route AI stamps once", () => {
     const routing: Record<string, unknown> = {};
     stampPostRouteAi(routing, 15);

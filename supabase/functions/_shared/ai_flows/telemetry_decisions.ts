@@ -81,7 +81,9 @@ export const OFFER_REPLY_DECISION = {
   /** The owner replied CALL and the warm-call step was queued again. */
   warm_call_restart: "warm_call_restart",
   /** CALL lost the reopen race. */
-  warm_call_restart_raced: "warm_call_restart_raced"
+  warm_call_restart_raced: "warm_call_restart_raced",
+  /** A "1" after the lead was already handed back to this sender. */
+  stale_returned_to_sender: "stale_returned_to_sender"
 } as const;
 
 export type OfferReplyDecision =
@@ -89,7 +91,12 @@ export type OfferReplyDecision =
 
 /** Map a stale-offer classification kind to its telemetry decision. */
 export function staleOfferDecision(
-  kind: "claimed_by_sender" | "claimed_by_other" | "live_with_other" | "moved_on"
+  kind:
+    | "claimed_by_sender"
+    | "claimed_by_other"
+    | "live_with_other"
+    | "moved_on"
+    | "returned_to_sender"
 ): OfferReplyDecision {
   switch (kind) {
     case "claimed_by_sender":
@@ -100,5 +107,7 @@ export function staleOfferDecision(
       return OFFER_REPLY_DECISION.stale_live_with_other;
     case "moved_on":
       return OFFER_REPLY_DECISION.stale_moved_on;
+    case "returned_to_sender":
+      return OFFER_REPLY_DECISION.stale_returned_to_sender;
   }
 }
