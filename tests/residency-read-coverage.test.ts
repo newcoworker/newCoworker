@@ -380,7 +380,9 @@ const RPC_SURFACES: Record<string, string> = {
   dashboard_contacts_page:
     "reads contacts, which is KEPT central, so a central page is the fresh copy",
   dashboard_contact_tags:
-    "reads contacts, which is KEPT central, so the tag list is the fresh copy"
+    "reads contacts, which is KEPT central, so the tag list is the fresh copy",
+  find_contact_by_lower_email:
+    "business-scoped lookup of contacts by lowercase email, granted to service_role only. contacts is KEPT central, so a central read is the fresh copy and correct today"
 };
 
 // ── migration scan for the RPC surface ──────────────────────────────────

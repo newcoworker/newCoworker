@@ -17,7 +17,12 @@
  * text. The run is deferred, not failed, so it stays resumable.
  */
 
-import { isCoarsePostalAddress, isEmptyExtracted, realSellerPhone } from "./referral_identity.ts";
+import {
+  isCoarsePostalAddress,
+  isEmptyExtracted,
+  mergeExtractedValue,
+  realSellerPhone
+} from "./referral_identity.ts";
 
 /** Thirty minutes, wall clock from the first miss. Named so the cutoff is one place. */
 export const HOMELIGHT_CONTACT_RETRY_WINDOW_MS = 30 * 60 * 1000;
@@ -194,6 +199,50 @@ export function contactDetailsComplete(vars: Record<string, unknown> | null | un
     email,
     address
   };
+}
+
+const ABSORB_FIELDS = ["lead_phone", "lead_email", "lead_address"] as const;
+
+/**
+ * Copy a phone, email, and street from an email read into the run vars.
+ * A real street replaces a city and ZIP. An empty or "none" value does not
+ * wipe a value the run already has. The contact-details step calls this on
+ * the email step's result so the completeness check can pass in that same step.
+ */
+export function absorbHomeLightContactFacts(
+  vars: Record<string, unknown>,
+  found: Record<string, unknown> | null | undefined
+): void {
+  if (!found) return;
+  for (const name of ABSORB_FIELDS) {
+    const incoming = found[name];
+    if (typeof incoming !== "string") continue;
+    vars[name] = mergeExtractedValue(name, vars[name], incoming, false);
+  }
+}
+
+function loggedFact(value: unknown): string {
+  if (typeof value !== "string" || isEmptyExtracted(value)) return "";
+  return value.trim();
+}
+
+/**
+ * The exhausted log printed a phone, an email, and a street, but the
+ * completeness check still failed. That means the check is wrong: a city
+ * and ZIP is not this case, because that address is coarse on purpose.
+ */
+export function contactExhaustedDespitePresentFacts(
+  vars: Record<string, unknown> | null | undefined
+): boolean {
+  const bag = vars ?? {};
+  const phone = loggedFact(bag.lead_phone);
+  const email = loggedFact(bag.lead_email);
+  const address = loggedFact(bag.lead_address);
+  if (!phone || !email || !address) return false;
+  if (!/\d/.test(phone)) return false;
+  if (!email.includes("@") || !email.slice(email.indexOf("@") + 1).includes(".")) return false;
+  if (isCoarsePostalAddress(address)) return false;
+  return !contactDetailsComplete(bag).complete;
 }
 
 function logFact(vars: Record<string, unknown>, key: string): string {

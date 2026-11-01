@@ -252,3 +252,15 @@ export async function isBusinessOwnerPhone(
   if (readFailed) return { owner: false, readFailed: true };
   return { owner: normalized != null && numbers.includes(normalized), readFailed: false };
 }
+
+/**
+ * Offer replies used to stamp every sender as team, including the owner.
+ * An owner number stays owner. A lookup that failed keeps the passed kind.
+ */
+export function offerReplyStaffKind(
+  passed: "owner" | "team",
+  isOwner: boolean
+): "owner" | "team" {
+  if (passed === "owner" || isOwner) return "owner";
+  return "team";
+}

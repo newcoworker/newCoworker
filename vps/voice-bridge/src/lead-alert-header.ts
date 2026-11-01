@@ -64,10 +64,28 @@ function isEmptyExtracted(value: string): boolean {
   return t === "" || t === "none" || t === "n/a" || t === "na" || t === "null" || t === "unknown";
 }
 
+/**
+ * Lockstep with isCoarsePostalAddress in referral_identity.ts. A trailing
+ * ZIP is coarse with or without a state, in either order, including a full
+ * state name and a trailing USA. A street number stays.
+ */
+const ZIP_GROUP = String.raw`\d{5}(?:-\d{4})?`;
+const ZIP_ONLY = new RegExp(`^${ZIP_GROUP}$`);
+const TRAILING_COUNTRY = /\s*,?\s*(?:USA|U\.S\.A\.|United States)\s*$/i;
+const ZIP_THEN_STATE = new RegExp(`(?:^|[\\s,])${ZIP_GROUP}\\s+[A-Za-z]{2}\\s*$`);
+const WORDS_THEN_ZIP = new RegExp(
+  `(?:^|[\\s,])(?:[A-Za-z]{2}|[A-Za-z][A-Za-z .'-]{2,})\\s*,?\\s*${ZIP_GROUP}\\s*$`
+);
+const TRAILING_ZIP = new RegExp(`(?:^|[\\s,])${ZIP_GROUP}\\s*$`);
+
 function isCoarsePostalAddress(value: string): boolean {
   if (isEmptyExtracted(value)) return true;
-  const withoutZip = value.replace(/\b\d{5}(?:-\d{4})?\b/g, " ");
-  return !/\d/.test(withoutZip);
+  let text = value.trim().replace(TRAILING_COUNTRY, "");
+  if (ZIP_ONLY.test(text)) return true;
+  text = text.replace(ZIP_THEN_STATE, "");
+  text = text.replace(WORDS_THEN_ZIP, "");
+  text = text.replace(TRAILING_ZIP, "");
+  return !/\d/.test(text);
 }
 
 function readString(vars: Record<string, unknown>, keys: readonly string[]): string {

@@ -226,11 +226,14 @@ import {
   contactRetrySendsOwnerAlert,
   decideHomeLightContactRetry,
   findHomeLightContactEmailStep,
+  absorbHomeLightContactFacts,
+  contactExhaustedDespitePresentFacts,
   homeLightContactExhaustedLog,
   isHomeLightContactDetailsStep,
   isHomeLightDetailsNotify,
   readContactRetryState
 } from "../_shared/ai_flows/homelight_contact_retry.ts";
+import { saveLeadOnFirstSight } from "../_shared/ai_flows/lead_contact_sight.ts";
 import { flowDealsInLeadPhone, ownershipLeadPhone } from "../_shared/ai_flows/claim_owner_gate.ts";
 import {
   applyStandardLeadHeader,
@@ -1156,6 +1159,26 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       }
     } catch (e) {
       console.error("executeRun cancel check", e);
+    }
+    // File the lead as soon as the run knows a name and a phone or email.
+    // The flow's own upsert step is often hours later, and a follow-up
+    // command cannot find a person who has no contact row. This write does
+    // not text anyone. A test run must not create a real contact.
+    if (!scope.testMode) {
+      try {
+        const sight = await saveLeadOnFirstSight(supabase, {
+          businessId: run.business_id,
+          vars: scope.vars,
+          isStaff: async (phone) => {
+            const check = await staffNumberCheck(supabase, run.business_id, [phone], null);
+            if (check.readFailed) throw new Error("staff lookup failed");
+            return check.staff;
+          }
+        });
+        if (sight.kind === "error") console.error("save lead on first sight", sight.message);
+      } catch (e) {
+        console.error("save lead on first sight", e);
+      }
     }
     // A step under an untaken (or not-yet-evaluated) branch arm never runs,
     // recorded "skipped" like a when_unmet skip, so run history shows every
@@ -5462,6 +5485,13 @@ async function tryHomeLightContactEmail(
   if (!planned || !planned.ok || planned.action.kind !== "email_extract") return;
   try {
     const outcome = await emailExtractStep(supabase, run, scope, planned.action);
+    if (outcome.kind === "ok") {
+      const found =
+        outcome.result && typeof outcome.result === "object"
+          ? (outcome.result as { vars?: Record<string, unknown> }).vars
+          : undefined;
+      absorbHomeLightContactFacts(scope.vars, found);
+    }
     if (outcome.kind === "fail" && contactBrowseFailureIsTerminal(outcome.error)) {
       throw new Error(outcome.error);
     }
@@ -5578,6 +5608,21 @@ async function runHomeLightContactDetails(
     websiteError,
     attempt: retryState.attempt
   });
+  if (contactExhaustedDespitePresentFacts(scope.vars)) {
+    await systemLog(supabase, {
+      businessId: run.business_id,
+      source: "aiflow",
+      level: "error",
+      event: "ai_flow_homelight_contact_check_wrong",
+      message:
+        "HomeLight contact details were logged as a phone, an email, and a street, but the completeness check still failed. The check is wrong.",
+      payload: {
+        run_id: run.id,
+        flow_id: run.flow_id,
+        step_index: index
+      }
+    });
+  }
   await systemLog(supabase, {
     businessId: run.business_id,
     source: "aiflow",
@@ -12911,7 +12956,7 @@ async function ownerFallbackOutcome(
   // Closes late claim even while current_step is still the route step.
   // Copies offer_deadline_ms into offer_ended_at_ms when the caller has
   // not already frozen it.
-  stampOwnerFallback(routing, Date.now());
+  stampOwnerFallback(routing, Date.now(), (await ownerForwardE164(supabase, run.business_id)) ?? "");
   scope.vars.claimed_agent = "none";
   scope.vars.claimed_agent_phone = "none";
   scope.vars.claimed_agent_eta_minutes = "0";
