@@ -9227,7 +9227,8 @@ async function deliverFlowEmail(
         filename: SCREENSHOT_FILENAME,
         download: async (objectPath) => {
           const { data, error } = await supabase.storage.from(SCREENSHOT_BUCKET).download(objectPath);
-          if (error || !data) return { data: null, error: { message: error?.message ?? "no data" } };
+          if (error) return { data: null, error: { message: error.message } };
+          if (!data) return { data: null, error: null };
           return { data: new Uint8Array(await data.arrayBuffer()), error: null };
         },
         upload: async (bucket, dest, body) => {

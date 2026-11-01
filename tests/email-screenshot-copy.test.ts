@@ -998,6 +998,29 @@ describe("backfill gate, checkpoint, and send", () => {
     expect(log).toHaveBeenCalled();
   });
 
+  it("fails the send for good when the worker wrapper reports a null body as no data", async () => {
+    const send = vi.fn(async () => "sent");
+    const log = vi.fn();
+    const result = await sendFlowEmailAfterScreenshot({
+      resolve: () =>
+        resolveFlowEmailScreenshot({
+          businessId: BIZ,
+          sourcePath: SHOT,
+          filename: "lead-screenshot.jpg",
+          download: async () => ({ data: null, error: { message: "no data" } }),
+          upload: async () => ({ error: null }),
+          log
+        }),
+      send
+    });
+    expect(result).toEqual({
+      action: "fail",
+      error: "send_email: screenshot no longer stored: no data"
+    });
+    expect(send).not.toHaveBeenCalled();
+    expect(log).toHaveBeenCalled();
+  });
+
   it("sends only after the screenshot copy is stored", async () => {
     const send = vi.fn(async (shot: { action: string }) => shot.action);
     const result = await sendFlowEmailAfterScreenshot({

@@ -144,8 +144,11 @@ export type FlowEmailScreenshot =
 /**
  * True only for a real not-found: Supabase storage reports "Object not
  * found" (or a 404) when the object is gone, and a null data result with
- * no error means there was nothing to download. Any other download error
- * (5xx, network blip, timeout) is transient and must retry, not fail.
+ * no error means there was nothing to download. The worker download
+ * wrapper used to turn a null body into an error shaped "no data"; that
+ * shape is also a gone source, not a transient failure. Any other
+ * download error (5xx, network blip, timeout) is transient and must
+ * retry, not fail.
  */
 function isScreenshotDownloadNotFound(args: {
   data: Uint8Array | null;
@@ -153,7 +156,11 @@ function isScreenshotDownloadNotFound(args: {
 }): boolean {
   if (!args.error) return args.data === null;
   const message = args.error.message.toLowerCase();
-  return message.includes("404") || message.includes("object not found");
+  return (
+    message.includes("404") ||
+    message.includes("object not found") ||
+    message === "no data"
+  );
 }
 
 /**
