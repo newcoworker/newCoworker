@@ -2,7 +2,8 @@
  * Supabase Edge Function: data-retention-sweep
  *
  * Cron bridge for the admin-configured content-retention sweep (security
- * review G6). pg_cron hits this daily with
+ * review G6), which also deletes aiflow-screenshots older than 90 days.
+ * pg_cron hits this daily with
  *   Authorization: Bearer <INTERNAL_CRON_SECRET>.
  * We validate the bearer, then forward to the Next.js internal endpoint
  * which holds the actual pruning logic (residency-aware deletes need the

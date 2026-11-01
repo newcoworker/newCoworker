@@ -25,6 +25,27 @@ export function routingSummary(context: Record<string, unknown>): string | null 
   return `${offersPart} · no claim (owner fallback)`;
 }
 
+/**
+ * A stored browse capture whose object is no longer in the bucket.
+ * The investigate view uses this to say the capture is gone instead of
+ * rendering a broken image. A signing failure looks the same: no URL.
+ */
+export function missingStoredCaptures(step: {
+  result: Record<string, unknown> | null;
+  screenshot_url?: string | null;
+  screenshot_before_url?: string | null;
+}): { before: boolean; main: boolean } {
+  const stored = (key: string) => {
+    const value = step.result?.[key];
+    return typeof value === "string" && value.length > 0;
+  };
+  const shown = (url: string | null | undefined) => typeof url === "string" && url.length > 0;
+  return {
+    before: stored("screenshot_before_path") && !shown(step.screenshot_before_url),
+    main: stored("screenshot_path") && !shown(step.screenshot_url)
+  };
+}
+
 /** "3 retries" / "1 retry" / null, error retries only, never benign re-claims. */
 export function retrySummary(errorRetryCount: number): string | null {
   if (!Number.isFinite(errorRetryCount) || errorRetryCount <= 0) return null;

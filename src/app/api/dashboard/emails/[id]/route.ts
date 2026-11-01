@@ -26,9 +26,11 @@ import { rateLimit } from "@/lib/rate-limit";
 
 export const dynamic = "force-dynamic";
 
-// Default bucket for inbound attachments. Each stored attachment may name its
-// own bucket (outbound flow screenshots live in `aiflow-screenshots`); rows
-// without one predate that and fall back here.
+// Default bucket for inbound attachments, and for outbound flow screenshots
+// copied there at send time. Each stored attachment may name its own bucket.
+// Rows written before that copy still name `aiflow-screenshots` until the
+// backfill rewrites them, and those sign from the bucket on the row. Rows
+// without a bucket predate that and fall back here.
 const DEFAULT_ATTACHMENTS_BUCKET = "email-attachments";
 // Signed-URL lifetime: long enough for the owner to click download, short
 // enough that a leaked URL expires quickly.
