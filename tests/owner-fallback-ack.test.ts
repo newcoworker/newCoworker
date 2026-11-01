@@ -95,7 +95,7 @@ describe("owner fallback ack and a prose claim", () => {
     expect(ownerFallbackAckClaim({ owner_fallback_at_ms: AT }, "  ", AT, [OWNER])).toBeNull();
     expect(
       ownerFallbackAckClaim(
-        { owner_fallback_at_ms: AT, owner_fallback_e164: 4 } as Parameters<
+        { owner_fallback_at_ms: AT, owner_fallback_e164: 4 } as unknown as Parameters<
           typeof ownerFallbackAckClaim
         >[0],
         OWNER,
