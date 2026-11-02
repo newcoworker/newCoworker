@@ -134,6 +134,35 @@ describe("closeLiveOffersForLead", () => {
     expect(updates.filter((row) => row.table === "ai_flow_runs")).toHaveLength(2);
   });
 
+  it("leaves a pending Needs Follow Up cadence run pending after a claim stops the live offer", async () => {
+    // Brian's rule: a claim never stops the cadence. The cadence run is a
+    // separate flow with no live offer routing, so closing the lead's live
+    // offers must not cancel it, even though it is queued for the same lead.
+    const cadenceRun = {
+      id: "cadence-needs-follow-up",
+      status: "queued",
+      revision: 2,
+      context: {
+        trigger: { tag: "Needs Follow Up" },
+        vars: { lead_phone: LEAD },
+        routing: {}
+      }
+    };
+    const { client, updates } = fakeDb({ rows: [offerRow(), cadenceRun] });
+    const result = await closeLiveOffersForLead(client, base);
+    expect(result.closedRuns).toBe(1);
+    const runUpdates = updates.filter((row) => row.table === "ai_flow_runs");
+    // Exactly one run is canceled, and it is the parked offer, not the
+    // cadence run: the cadence run stays queued (no update touches it).
+    expect(runUpdates).toHaveLength(1);
+    expect(runUpdates[0]?.patch.status).toBe("canceled");
+    expect(
+      (runUpdates[0]?.patch.context as { canceled: { by: string; from_status: string } }).canceled
+    ).toEqual(
+      expect.objectContaining({ by: "owner_claim", from_status: "awaiting_agent" })
+    );
+  });
+
   it("uses the clock when nowMs is omitted and ignores a non-Error throw", async () => {
     const { client } = fakeDb({ rows: [offerRow()] });
     const result = await closeLiveOffersForLead(client, {

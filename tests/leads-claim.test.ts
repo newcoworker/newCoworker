@@ -145,6 +145,34 @@ describe("claimLeadForCaller", () => {
     });
   });
 
+  it("stops offers only through closeLiveOffersForLead, so a claim itself never cancels a cadence run", async () => {
+    // Brian's rule: a claim never stops the Needs Follow Up cadence.
+    // claimLeadForCaller writes only the contacts ownership row itself;
+    // stopping live offers (and nothing else) is delegated to
+    // closeLiveOffersForLead, which is where the cadence run stays pending.
+    const { db, from } = makeDb({ data: [{ customer_e164: LEAD }], error: null });
+    const result = await claimLeadForCaller({
+      businessId: BIZ,
+      contactKey: LEAD,
+      callerEmail: "dave@biz.test",
+      db,
+      nowMs: AT
+    });
+    expect(result).toEqual({ outcome: "claimed", ownerEmployeeId: DAVE_ID, ownerName: "Dave" });
+    expect(from).toHaveBeenCalledTimes(1);
+    expect(from).toHaveBeenCalledWith("contacts");
+    expect(closeLiveOffersForLead).toHaveBeenCalledTimes(1);
+    expect(closeLiveOffersForLead).toHaveBeenCalledWith(db, {
+      businessId: BIZ,
+      leadE164: LEAD,
+      aliasE164s: [],
+      claimedByE164: DAVE.phone_e164,
+      claimedByName: "Dave",
+      memberId: DAVE_ID,
+      nowMs: AT
+    });
+  });
+
   it("assigns the named roster member and does not look up the caller", async () => {
     const { db } = makeDb({ data: [{ customer_e164: LEAD }], error: null });
     const result = await claimLeadForCaller({
