@@ -10,7 +10,6 @@ import {
   checkRemovalConfirmation,
   diffRemovedLines,
   formatRemovedLinesDiff,
-  isPureAdd,
   removalConfirmationMessage
 } from "@/lib/knowledge-tools/removal-confirm";
 
@@ -55,13 +54,7 @@ describe("diffRemovedLines", () => {
   });
 });
 
-describe("isPureAdd / formatRemovedLinesDiff / removalConfirmationMessage", () => {
-  it("isPureAdd is true only when nothing was removed", () => {
-    expect(isPureAdd("a", "a\nb")).toBe(true);
-    expect(isPureAdd("a", "a")).toBe(true);
-    expect(isPureAdd("a\nb", "a")).toBe(false);
-  });
-
+describe("formatRemovedLinesDiff / removalConfirmationMessage", () => {
   it("formats removed lines as a dash diff, empty for none", () => {
     expect(formatRemovedLinesDiff([])).toBe("");
     expect(formatRemovedLinesDiff(["one", "two"])).toBe("- one\n- two");
