@@ -604,4 +604,23 @@ describe("runClaimLead", () => {
       claimTeammateIsOnRoster("DAVID", [{ name: "Dave Lane", active: false }])
     ).toBe(false);
   });
+
+  it("does not let common words prefix-match a roster name", () => {
+    const roster = [
+      { name: "Theo", active: true },
+      { name: "Theresa", active: true },
+      { name: "Selena", active: true }
+    ];
+    // "the" shares a 3-letter prefix with Theo and Theresa, "seller" with
+    // Selena: without the common-subject guard every one of these would
+    // skip the model and try to assign the rest of the sentence.
+    expect(claimTeammateIsOnRoster("The seller", roster)).toBe(false);
+    expect(claimTeammateIsOnRoster("Seller", roster)).toBe(false);
+    expect(claimTeammateIsOnRoster("The insurance company", roster)).toBe(false);
+    expect(claimTeammateIsOnRoster("", roster)).toBe(false);
+    // A real name next to a common word still matches: the gate refuses
+    // only all-common subjects.
+    expect(claimTeammateIsOnRoster("Seller Selena", roster)).toBe(true);
+    expect(claimTeammateIsOnRoster("The Theo", roster)).toBe(true);
+  });
 });

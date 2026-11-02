@@ -93,7 +93,7 @@ import {
   type ClaimActor
 } from "@/lib/leads/claim-tool";
 import {
-  assignmentSentencesFromTrace,
+  assignmentSentencesWithCoverage,
   type ToolTraceEntry
 } from "@/lib/leads/claim-copy";
 import {
@@ -1310,9 +1310,19 @@ export async function runInlineChatTurn(
           "Done, I've prepared a draft for you. Open it from the card below to review and save."
         );
       }
-      const fromTools = assignmentSentencesFromTrace(toolTrace);
-      if (fromTools) parts.push(fromTools);
-      else if (sideEffects.notes.length > 0) parts.push(sideEffects.notes.join("\n"));
+      const fromTools = assignmentSentencesWithCoverage(toolTrace);
+      if (fromTools.text) {
+        parts.push(fromTools.text);
+        // The trace sentences replace only the assignment's own per-tool
+        // note. Every other committed effect still needs its note: a text
+        // sent or a booking link minted alongside the assignment must not
+        // vanish. Notes and trace entries are pushed together per committed
+        // call, so the note at an index describes that index's entry.
+        sideEffects.notes.forEach((note, index) => {
+          if (fromTools.covered.has(index)) return;
+          if (note) parts.push(note);
+        });
+      } else if (sideEffects.notes.length > 0) parts.push(sideEffects.notes.join("\n"));
       fallback = parts.join("\n\n");
     }
   }

@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { assignmentSentencesFromTrace, claimConfirmation } from "@/lib/leads/claim-copy";
+import {
+  assignmentSentencesFromTrace,
+  assignmentSentencesWithCoverage,
+  claimConfirmation
+} from "@/lib/leads/claim-copy";
 
 describe("claim copy", () => {
   it("confirms a claim in plain words", () => {
@@ -90,5 +94,42 @@ describe("claim copy", () => {
         }
       ])
     ).toBe("name: none -> Pat.");
+  });
+
+  it("marks only the entries its sentences describe as covered", () => {
+    const covered = assignmentSentencesWithCoverage([
+      {
+        name: "claim_lead",
+        args: { lead: "Prerana" },
+        result: {
+          ok: true,
+          contactName: "Prerana Mirchandani",
+          assigneeName: "Dave Lane",
+          previousOwnerName: null
+        }
+      },
+      { name: "send_sms", args: {}, result: { ok: true } },
+      {
+        name: "claim_lead",
+        args: {},
+        result: { ok: true, assigneeName: " " }
+      },
+      {
+        name: "update_contact",
+        args: {},
+        result: { ok: true, data: { changes: "nope" } }
+      },
+      {
+        name: "update_contact",
+        args: {},
+        result: {
+          ok: true,
+          data: { changes: [{ field: "tags", from: "New", to: "Claimed" }] }
+        }
+      }
+    ]);
+    expect(covered.text).toContain("Assigned Prerana Mirchandani to Dave Lane.");
+    expect(covered.text).toContain("tags: New -> Claimed.");
+    expect([...covered.covered].sort()).toEqual([0, 4]);
   });
 });

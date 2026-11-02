@@ -1399,6 +1399,76 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
     }
   });
 
+  it("reports BOTH the assignment sentence and the other side-effect notes when the wrap-up dies after both", async () => {
+    // Bugbot Medium: the assignment sentence replaced every other
+    // committed side-effect note, so a text sent alongside the claim
+    // vanished from the degraded wrap-up.
+    const runActionTool = vi.fn(async (_businessId: string, call: { name: string }) => {
+      if (call.name === "claim_lead") {
+        return {
+          ok: true,
+          message: "Prerana Mirchandani is now assigned to Dave Lane.",
+          contactName: "Prerana Mirchandani",
+          assigneeName: "Dave Lane",
+          previousOwnerName: null
+        };
+      }
+      return { ok: true, toE164: "+15145188192", sentBody: "hi" };
+    });
+    const chatStep = vi
+      .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
+      .mockResolvedValueOnce({
+        text: null,
+        functionCalls: [
+          { name: "claim_lead", args: { lead: "Prerana", teammateName: "Dave Lane" } },
+          { name: "send_sms", args: { toE164: "+15145188192", body: "hi" } }
+        ],
+        modelContent: { role: "model", parts: [{ text: "" }] },
+        usage: null
+      })
+      .mockRejectedValueOnce(new Error("gemini_http_500:wrap-up died"));
+    const res = await runInlineChatTurn(baseArgs({ actionToolGates: ALL_ON }), {
+      chatStep,
+      runActionTool
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.content).toContain(
+        "Assigned Prerana Mirchandani to Dave Lane. Prerana Mirchandani was unassigned before."
+      );
+      expect(res.content).toContain('Text sent to +15145188192, "hi"');
+      expect(res.content).not.toContain("Prerana Mirchandani is now assigned to Dave Lane.");
+    }
+  });
+
+  it("sends a seller sentence to the model even when the roster has a Theo", async () => {
+    // Bugbot Medium: "The seller is claiming..." prefix-matched Theo, so
+    // the pre-parse skipped the model and tried to assign the sentence.
+    const claimLead = vi.fn();
+    const chatStep = vi.fn(async () => textStep("Tell me more about that."));
+    const res = await runInlineChatTurn(
+      baseArgs({
+        userMessage: "The seller is claiming the roof is new",
+        claimCaller: {
+          role: "owner",
+          email: "amy@example.com",
+          phoneE164: "+16025550100",
+          name: "Amy"
+        }
+      }),
+      {
+        chatStep,
+        claimLead,
+        listClaimRoster: async () => [
+          { id: "theo", name: "Theo", phone_e164: "+16025550102", active: true }
+        ]
+      }
+    );
+    expect(claimLead).not.toHaveBeenCalled();
+    expect(chatStep).toHaveBeenCalled();
+    expect(res.ok).toBe(true);
+  });
+
   it("uses the linkless note arms when book/reschedule succeed without links, and tolerates a linkless send result", async () => {
     for (const [tool, needle] of [
       ["calendar_book_appointment", "The appointment was booked."],

@@ -22,6 +22,7 @@ import {
   claimConfirmation
 } from "@/lib/leads/claim-copy";
 import { matchByFoldedName } from "@/lib/leads/name-match";
+import { normalizeLeadName } from "../../../supabase/functions/_shared/ai_flows/offer_identity";
 
 export type ClaimActor = {
   /** Set by the surface after it has verified the speaker. Null asks the lookup. */
@@ -84,15 +85,69 @@ export type RunClaimLeadDeps = {
 };
 
 /**
+ * Subjects of an owner sentence that name a role, not a person. A subject
+ * made only of these never skips the model, however it folds against the
+ * roster: "the" prefix-matches Theo and Theresa, and "seller"
+ * prefix-matches Selena. A real name next to one ("The Dave", "Seller
+ * Selena") still matches, because the gate refuses only all-common
+ * subjects. The model path still handles those sentences; this gate only
+ * decides the skip-the-model shortcut.
+ */
+const COMMON_SUBJECT_WORDS: ReadonlySet<string> = new Set([
+  "a",
+  "an",
+  "the",
+  "agent",
+  "appraiser",
+  "attorney",
+  "bank",
+  "broker",
+  "builder",
+  "buyer",
+  "client",
+  "company",
+  "contractor",
+  "coworker",
+  "customer",
+  "employee",
+  "homeowner",
+  "inspector",
+  "insurance",
+  "landlord",
+  "lawyer",
+  "lender",
+  "manager",
+  "neighbor",
+  "office",
+  "owner",
+  "partner",
+  "seller",
+  "staff",
+  "team",
+  "tenant",
+  "vendor"
+]);
+
+/**
  * True when a parsed "NAME is claiming" should skip the model. "I" always
  * does. A name does only when it fits someone on the active roster. "The
- * seller is claiming the roof is new" does not.
+ * seller is claiming the roof is new" does not, even when the roster has
+ * a Theo, Theresa, or Selena.
  */
 export function claimTeammateIsOnRoster(
   teammate: string | null,
   members: readonly { name: string; active: boolean }[]
 ): boolean {
   if (teammate === null) return true;
+  const foldedTokens = normalizeLeadName(teammate)
+    .split(" ")
+    .filter((token) => token.length > 0);
+  if (
+    foldedTokens.length > 0 &&
+    foldedTokens.every((token) => COMMON_SUBJECT_WORDS.has(token))
+  ) {
+    return false;
+  }
   const active = members.filter((member) => member.active);
   const match = matchByFoldedName(active, teammate, (member) => member.name);
   return match.kind !== "none";

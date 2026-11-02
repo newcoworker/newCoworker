@@ -78,12 +78,25 @@ function contactNameFrom(entry: ToolTraceEntry): string {
 }
 
 /**
- * Sentences for ownership changes in this turn. Null when nothing in the
- * trace assigned an owner, so the caller keeps the per-tool notes.
+ * Sentences for ownership changes in this turn, plus the trace indices
+ * those sentences already describe. Null text when nothing in the trace
+ * assigned an owner, so the caller keeps the per-tool notes. When text is
+ * present, the caller still keeps the notes for every UNCOVERED entry: the
+ * sentences replace only the assignment's own per-tool note, and a text
+ * sent or a booking link minted alongside the assignment must not vanish.
  */
-export function assignmentSentencesFromTrace(trace: readonly ToolTraceEntry[]): string | null {
+export type AssignmentSentences = {
+  text: string | null;
+  covered: ReadonlySet<number>;
+};
+
+export function assignmentSentencesWithCoverage(
+  trace: readonly ToolTraceEntry[]
+): AssignmentSentences {
   const lines: string[] = [];
-  for (const entry of trace) {
+  const covered = new Set<number>();
+  for (let index = 0; index < trace.length; index += 1) {
+    const entry = trace[index] as ToolTraceEntry;
     if (entry.name === "claim_lead") {
       const result = entry.result as {
         ok?: unknown;
@@ -102,13 +115,16 @@ export function assignmentSentencesFromTrace(trace: readonly ToolTraceEntry[]): 
           previousOwnerName: previous
         })
       );
+      covered.add(index);
       continue;
     }
     if (entry.name !== "update_contact") continue;
     const changes = readChanges(entry.result);
+    if (changes.length === 0) continue;
     const owner = changes.find((change) => change.field === "owner");
     if (!owner) {
-      if (changes.length > 0) lines.push(contactChangeNote(changes));
+      lines.push(contactChangeNote(changes));
+      covered.add(index);
       continue;
     }
     const rest = changes.filter((change) => change.field !== "owner");
@@ -118,6 +134,11 @@ export function assignmentSentencesFromTrace(trace: readonly ToolTraceEntry[]): 
       previousOwnerName: owner.from === "unassigned" ? null : owner.from
     });
     lines.push(rest.length > 0 ? `${sentence} ${contactChangeNote(rest)}` : sentence);
+    covered.add(index);
   }
-  return lines.length > 0 ? lines.join("\n") : null;
+  return { text: lines.length > 0 ? lines.join("\n") : null, covered };
+}
+
+export function assignmentSentencesFromTrace(trace: readonly ToolTraceEntry[]): string | null {
+  return assignmentSentencesWithCoverage(trace).text;
 }

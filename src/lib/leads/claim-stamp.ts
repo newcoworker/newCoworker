@@ -177,8 +177,11 @@ export async function stampLeadClaimOnRun(
 
 /**
  * True when an owner's "1" after owner fallback already settled this lead's
- * run for somebody else. The contact write must not run. A read failure
- * does not block the claim.
+ * live run for somebody else. The contact write must not run. A read
+ * failure does not block the claim, and neither does a run whose offer
+ * cycle is over: the worker clears step_index when it finalizes a claim,
+ * so a settled run without one is history, and the contact ownership gate
+ * owns later claims for that lead.
  */
 export async function leadRunBlocksProseClaim(
   db: SupabaseClient | undefined,
@@ -205,6 +208,9 @@ export async function leadRunBlocksProseClaim(
     if (!candidate?.context) return open;
     const routing = routingOfContext(candidate.context);
     if (!routing || !proseClaimBlockedBySettledFallback(routing, assignee)) return open;
+    // A finalized run has no rewind target left: the worker clears
+    // step_index on finalize, so this stamp is from a finished cycle.
+    if (typeof routing.step_index !== "number") return open;
     const name = (routing.claimed_name ?? "").trim();
     return { blocked: true, ownerName: name || null };
   } catch {

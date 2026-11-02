@@ -316,12 +316,15 @@ describe("stampLeadClaimOnRun", () => {
 
 describe("leadRunBlocksProseClaim", () => {
   const OWNER = "+16026951142";
+  // A live fallback run: parked on the route step, so step_index is still
+  // stamped. A finalized run has none, and its stamp must not block.
   const fallback = (claimedBy: string, name = "Amy Laidlaw") =>
     candidate(
       routedContext({
         owner_fallback_at_ms: AT,
         claimed_by: claimedBy,
-        claimed_name: name
+        claimed_name: name,
+        step_index: 3
       })
     );
 
@@ -370,6 +373,33 @@ describe("leadRunBlocksProseClaim", () => {
         })
       ).ownerName
     ).toBeNull();
+  });
+
+  it("does not let a finalized run's stale fallback stamp block later claims", async () => {
+    // Same stamp as the blocking case, but the worker cleared step_index
+    // when it finalized the claim: the offer cycle is over, so the
+    // contact ownership gate owns later claims, not this stamp.
+    const finalized = makeDb([
+      {
+        data: [
+          candidate(
+            routedContext({
+              owner_fallback_at_ms: AT,
+              claimed_by: OWNER,
+              claimed_name: "Amy Laidlaw"
+            })
+          )
+        ],
+        error: null
+      }
+    ]);
+    expect(
+      await leadRunBlocksProseClaim(finalized.db, {
+        businessId: "biz-1",
+        leadE164: LEAD,
+        assigneeE164: DAVE
+      })
+    ).toEqual({ blocked: false, ownerName: null });
   });
 
   it("allows the same assignee, an unclaimed run, a bad phone, and a failed read", async () => {
