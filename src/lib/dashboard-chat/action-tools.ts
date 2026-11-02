@@ -691,7 +691,7 @@ const SET_CONTACT_REPLY_MODE_DECLARATION: GeminiFunctionDeclaration = {
 const CLAIM_LEAD_DECLARATION: GeminiFunctionDeclaration = {
   name: "claim_lead",
   description:
-    "Assign a lead to a teammate. Pass the lead's name or phone, and the teammate's name when assigning someone else. Owners and managers may name a teammate. Staff may claim only for themselves. Sets the owner only when the contact is unowned, and names the current owner when someone else already has it. This is the only tool that claims a lead: do not use update_contact to change ownership.",
+    "Claim an unowned lead for a teammate. Pass the lead's name or phone, and the teammate's name when claiming it for someone else. Owners and managers may name a teammate. Staff may claim only for themselves. Sets the owner only when the contact is unowned, and names the current owner when someone else already has it. Reassigning a lead to another teammate, or releasing it to unowned, is done on the dashboard. Do not use update_contact to change ownership.",
   parameters: {
     type: "object",
     properties: {

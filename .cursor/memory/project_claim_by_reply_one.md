@@ -501,5 +501,10 @@ match "Joanne". A full 25-row name search asks instead of guessing. An
 owner's "1" after owner fallback stamps claimed_by only when the run is
 unclaimed, and a prose claim will not write the contact once that stamp
 belongs to someone else. The bridge refuses `owner_employee_id` on
-`update_contact`. An empty wrap-up retries once with no tools when the
+`update_contact`, including null. `claim_lead` claims an unowned lead
+only. Reassigning a lead to another teammate, or releasing it to
+unowned, is done on the dashboard. The refusal, the update_contact
+override, the tools preamble, and the claim_lead description all say
+that, so the model is not sent to claim_lead for a job it cannot do.
+An empty wrap-up retries once with no tools when the
 turn still has time, then builds the sentence from the tool result.

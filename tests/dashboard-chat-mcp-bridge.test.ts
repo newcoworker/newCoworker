@@ -555,22 +555,33 @@ describe("executeMcpBridgeTool", () => {
   });
 
   it("refuses an ownership change through update_contact", async () => {
-    const result = await executeMcpBridgeTool(BIZ, CALLER, {
+    const refusal = {
+      ok: false,
+      message:
+        "Do not change who owns a lead with update_contact. claim_lead claims an unowned lead only. Reassigning a lead to another teammate, or releasing it to unowned, is done on the dashboard."
+    };
+    const reassign = await executeMcpBridgeTool(BIZ, CALLER, {
       name: "update_contact",
       args: {
         phone: "+15550001111",
         owner_employee_id: "33333333-3333-4333-8333-333333333333"
       }
     });
-    expect(result).toEqual({
-      ok: false,
-      message: expect.stringContaining("claim_lead")
+    const release = await executeMcpBridgeTool(BIZ, CALLER, {
+      name: "update_contact",
+      args: { phone: "+15550001111", owner_employee_id: null }
     });
+    expect(reassign).toEqual(refusal);
+    expect(release).toEqual(refusal);
+    expect(refusal.message).not.toContain("Call claim_lead");
     const decl = mcpBridgeDeclarations(
       { ...allGates(true) },
       "owner"
     ).find((tool) => tool.name === "update_contact");
-    expect(decl?.description).toContain("claim_lead");
+    expect(decl?.description).toContain(
+      "Reassigning a lead to another teammate, or releasing it to unowned, is done on the dashboard."
+    );
+    expect(decl?.description).not.toContain("Call claim_lead");
     expect(decl?.parameters.properties).not.toHaveProperty("owner_employee_id");
   });
 
@@ -619,6 +630,9 @@ describe("side-effect notes and the preamble", () => {
     expect(withCreation).toContain("coworker phone");
     expect(withCreation).toContain("claim_lead");
     expect(withCreation).toContain("Never use update_contact to change who owns a lead");
+    expect(withCreation).toContain(
+      "Reassigning a lead to another teammate, or releasing it to unowned, is done on the dashboard."
+    );
     // Surfaces without the creation tools must not have it advertised
     // (owner-SMS and Slack pass includeCreationTools: false).
     const withoutCreation = mcpBridgeToolsPreamble({ creationToolsDeclared: false });

@@ -257,7 +257,7 @@ const BRIDGE_DESCRIPTION_OVERRIDES: Readonly<Record<string, string>> = {
   fetch:
     "Open one record by the id another tool returned: a call transcript id from list_call_transcripts, or a contact/conversation id from search_contacts results. Returns the full record.",
   update_contact:
-    "Update an existing contact's name, email, pinned notes, classification, tags, or birthday. Do not use this to change who owns the lead. Assigning a lead is claim_lead: it claims only when the contact is unowned, stamps the claim, and stops that lead's offers. Never pass owner_employee_id."
+    "Update an existing contact's name, email, pinned notes, classification, tags, or birthday. Do not use this to change who owns the lead. claim_lead claims an unowned lead only. Reassigning a lead to another teammate, or releasing it to unowned, is done on the dashboard. Never pass owner_employee_id."
 };
 
 /**
@@ -276,7 +276,7 @@ export function mcpBridgeToolsPreamble(opts: { creationToolsDeclared: boolean })
   return `DIRECT BUSINESS TOOLS: you can read and change this business's real data (contacts, text conversations, call transcripts, recent activity, tasks, automations, roster, hours, knowledge, per-channel tool policies). Ground answers in tool reads; when a read tool can answer, call it instead of guessing.
 - Automations, one path each: list_aiflows finds one; get_flow inspects its steps, and when the flow paces sends its drip_queue says how many are queued and when the first and last go out; edit_aiflow applies a plain-English change to a live automation (validated; prefer it for ANY edit); undo_aiflow_edit puts the version before the last edit back, and list_flow_versions says what changed, when, and from which surface;${creationArm} set_flow_enabled turns one on or off; run_aiflow starts one for a contact.
 - Look the contact up with search_contacts BEFORE texting or calling anyone by name. Never invent or guess a phone number or email.
-- Assigning a lead is claim_lead (the lead's name, and the teammate's name when the owner names one). It sets an owner only when the contact is unowned, and it says who already owns it otherwise. Never use update_contact to change who owns a lead.
+- Claiming an unowned lead is claim_lead (the lead's name, and the teammate's name when the owner names one). It sets an owner only when the contact is unowned, and it says who already owns it otherwise. Never use update_contact to change who owns a lead. Reassigning a lead to another teammate, or releasing it to unowned, is done on the dashboard.
 - Knowledge edits: get_business_knowledge first, then update_business_knowledge targeting ONE section. Say you saved knowledge only when that tool returned ok on this turn.
 - edit_aiflow changes a live automation only when its result says applied is true. A staged result, or a confirmationToken, has written nothing: say it is waiting for a yes. Never say it was saved, updated, or applied.
 - set_flow_enabled turns one automation on or off. Never tell the owner you cannot turn an automation on or off. There is no tool that deletes an automation: point them at /dashboard/aiflows, and never say you deleted one.
@@ -436,7 +436,7 @@ export async function executeMcpBridgeTool(
     return {
       ok: false,
       message:
-        "Do not change who owns a lead with update_contact. Call claim_lead with the lead and, if needed, the teammate's name."
+        "Do not change who owns a lead with update_contact. claim_lead claims an unowned lead only. Reassigning a lead to another teammate, or releasing it to unowned, is done on the dashboard."
     };
   }
   const raw: Record<string, unknown> = { ...call.args, business_id: businessId };

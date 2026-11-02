@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
-import { executeActionTool } from "@/lib/dashboard-chat/action-tools";
+import {
+  ACTION_TOOL_NAMES,
+  actionToolDeclarations,
+  executeActionTool,
+  type ActionToolGates
+} from "@/lib/dashboard-chat/action-tools";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
 const OTHER = "22222222-2222-4222-8222-222222222222";
@@ -81,5 +86,17 @@ describe("claim_lead action tool", () => {
     expect(claimLead).toHaveBeenLastCalledWith(
       expect.objectContaining({ teammateName: null, lead: "Prerana" })
     );
+  });
+
+  it("says claim_lead cannot reassign or release", () => {
+    const gates = Object.fromEntries(
+      ACTION_TOOL_NAMES.map((name) => [name, true])
+    ) as ActionToolGates;
+    const decl = actionToolDeclarations(gates).find((tool) => tool.name === "claim_lead");
+    expect(decl?.description).toContain("Claim an unowned lead");
+    expect(decl?.description).toContain(
+      "Reassigning a lead to another teammate, or releasing it to unowned, is done on the dashboard."
+    );
+    expect(decl?.description).not.toContain("\u2014");
   });
 });
