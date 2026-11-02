@@ -5,6 +5,11 @@
  * instead of letting "that time works" through.
  */
 import { listSlotsForBusiness } from "@/lib/booking-page/service";
+import {
+  findUpcomingBookingsForAttendee,
+  type AttendeeIdentifiers,
+  type UpcomingAttendeeBooking
+} from "@/lib/calendar-tools/attendee-bookings";
 import { getBusinessTimezone } from "@/lib/db/businesses";
 import { logger } from "@/lib/logger";
 import {
@@ -40,14 +45,14 @@ type AvailabilityGuardDeps = {
   nativeSlots?: NativeFn;
   businessTimezone?: (businessId: string) => Promise<string | null>;
   notifyTeam?: (businessId: string, reason: string) => Promise<void>;
+  findUpcomingBookings?: (
+    businessId: string,
+    ids: AttendeeIdentifiers
+  ) => Promise<UpcomingAttendeeBooking[]>;
 };
 
-const ALERT_REASONS = new Set([
-  "calendar_lookup_failed",
-  "lookup_failed",
-  "lookup_threw",
-  "owner_offered"
-]);
+/** Alert reason when the lead's own booking lookup fails outright. */
+const BOOKING_LOOKUP_FAILED_REASON = "attendee_booking_lookup_failed";
 
 type AvailabilityGuardResult = { reply: string; rewritten: boolean; reason: string };
 
@@ -208,6 +213,41 @@ async function widerOrClosed(
   return { status: "closed", provider: nextProvider, timezone: zone, slots, pageUrl: nextUrl };
 }
 
+/**
+ * The lead's identities for the own-booking lookup, or null when the caller
+ * knows neither. A blank phone or email is the same as no identity: the
+ * lookup is skipped, never run against an empty key.
+ */
+function attendeeIdentifiers(args: {
+  customerPhone?: string | null;
+  customerEmail?: string | null;
+}): AttendeeIdentifiers | null {
+  const phone = args.customerPhone?.trim() ?? "";
+  const email = args.customerEmail?.trim().toLowerCase() ?? "";
+  if (!phone && !email) return null;
+  return { phones: phone ? [phone] : [], email: email || null };
+}
+
+/**
+ * True when every confirmed instant is the start of one of the lead's own
+ * upcoming bookings. A booking with no start cannot prove a time, and a
+ * partial match does not pass: confirming two times when only one is
+ * booked still needs the slot check for the other.
+ *
+ * KYP Ads, Oct 28 2026: the lead already held a 12 PM EDT Zoom booking,
+ * but the slot lookup could not see it, so the guard denied a time the
+ * business had already confirmed. A booking is a stronger fact than an
+ * open-slot read, so a match passes before any slot lookup runs.
+ */
+function existingBookingMatches(bookings: UpcomingAttendeeBooking[], instants: number[]): boolean {
+  return instants.every((instant) =>
+    bookings.some((booking) => {
+      const ms = Date.parse(booking.startIso);
+      return Number.isFinite(ms) && Math.abs(ms - instant) <= MATCH_MS;
+    })
+  );
+}
+
 export async function guardOutgoingTimeConfirmation(
   args: {
     businessId: string;
@@ -215,6 +255,8 @@ export async function guardOutgoingTimeConfirmation(
     customerText: string;
     now?: Date;
     timezone?: string | null;
+    customerPhone?: string | null;
+    customerEmail?: string | null;
   },
   deps?: AvailabilityGuardDeps
 ): Promise<AvailabilityGuardResult> {
@@ -235,14 +277,41 @@ export async function guardOutgoingTimeConfirmation(
   const customerParsed = parseCustomerTurn(args.customerText, businessTimezone, now);
   const effective = replyParsed.instants.length > 0 || replyParsed.ambiguous ? replyParsed : customerParsed;
   if (effective.ambiguous || effective.instants.length === 0) {
-    return finish(args, now, businessTimezone, { status: "unverified", detail: "ambiguous_time" });
+    return finish(args, now, businessTimezone, { status: "unverified", detail: "ambiguous_time" }, deps);
+  }
+  // The lead's own booking passes before the slot lookup runs, so a time
+  // the business already confirmed is never denied by a slot read that
+  // cannot see it (a Zoom add-on booking, a calendar that needs a
+  // reconnect). A failed lookup is fail-open for the reply but still
+  // alerts: the slot check below decides the reply, the owner still hears
+  // that the booking read broke.
+  const identifiers = attendeeIdentifiers(args);
+  let bookingLookupFailed = false;
+  if (identifiers) {
+    const lookup = deps?.findUpcomingBookings ?? findUpcomingBookingsForAttendee;
+    let bookings: UpcomingAttendeeBooking[] = [];
+    try {
+      bookings = await lookup(args.businessId, identifiers);
+    } catch (err) {
+      bookingLookupFailed = true;
+      logger.warn("availability guard attendee booking lookup failed", {
+        businessId: args.businessId,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
+    if (!bookingLookupFailed && existingBookingMatches(bookings, effective.instants)) {
+      logger.info("availability confirmation passed on existing booking", {
+        businessId: args.businessId
+      });
+      return { reply: args.reply, rewritten: false, reason: "existing_booking" };
+    }
   }
   // A parsed instant always carries the zone that produced it.
   const zone = effective.zone as string;
   const find = deps?.findSlots ?? findCalendarSlots;
   const native = deps?.nativeSlots ?? listSlotsForBusiness;
   const evidence = await lookupEvidence(find, native, args.businessId, effective, now, zone);
-  return finish(args, now, businessTimezone, evidence, deps);
+  return finish(args, now, businessTimezone, evidence, deps, bookingLookupFailed);
 }
 
 async function finish(
@@ -250,7 +319,8 @@ async function finish(
   now: Date,
   businessTimezone: string | null,
   evidence: AvailabilityEvidence,
-  deps?: AvailabilityGuardDeps
+  deps?: AvailabilityGuardDeps,
+  bookingLookupFailed?: boolean
 ): Promise<AvailabilityGuardResult> {
   const result = applyAvailabilityEvidence({
     reply: args.reply,
@@ -265,10 +335,20 @@ async function finish(
       reason: result.reason
     });
   }
-  if (ALERT_REASONS.has(result.reason)) {
+  // Exactly one alert per turn, deduped: a rewrite alerts with its own
+  // reason (every rewrite reason alerts, not just the ones a fixed list
+  // happened to name), and a booking lookup failure alerts even when the
+  // slot check still passes, so a broken booking read never goes quiet.
+  // When both happen, the rewrite reason wins and the failure is logged.
+  const alertReason = result.rewritten
+    ? result.reason
+    : bookingLookupFailed
+      ? BOOKING_LOOKUP_FAILED_REASON
+      : null;
+  if (alertReason) {
     const notify = deps?.notifyTeam ?? notifyAvailabilityHandoff;
     try {
-      await notify(args.businessId, result.reason);
+      await notify(args.businessId, alertReason);
     } catch (err) {
       logger.warn("availability handoff notify failed", {
         businessId: args.businessId,

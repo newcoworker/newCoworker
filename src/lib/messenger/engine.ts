@@ -627,7 +627,11 @@ export async function runMessengerGeminiTurn(
         const guarded = await guardOutgoingTimeConfirmation({
           businessId: args.businessId,
           reply: step.text.trim(),
-          customerText
+          customerText,
+          // The verified booking phone for this conversation, so a time
+          // the lead already booked passes even when the slot read cannot
+          // see it. Null means no identity and no booking lookup.
+          customerPhone: bookingPhone
         });
         return { reply: guarded.reply, refusedOverCap: false, toolRounds };
       }
