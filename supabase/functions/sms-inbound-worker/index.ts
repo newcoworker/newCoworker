@@ -106,6 +106,7 @@ import {
 // (KYP Jul 20 2026) and AI-reply link clicks land in the same analytics.
 import {
   deleteShortLinks,
+  resolveSmsShorteningSettings,
   shortenSmsBodyUrls,
   type ShortenedLink
 } from "../_shared/sms_short_links.ts";
@@ -2511,12 +2512,15 @@ serve(async (req: Request) => {
         // and owner turns keep raw URLs, tracking is for lead engagement.
         // Strictly fail-safe: any trouble leaves the original URL in place.
         if (!isStaff) {
+          const replySmsShortening = await resolveSmsShorteningSettings(supabase, job.business_id);
           const shortened = await shortenSmsBodyUrls(supabase, {
             businessId: job.business_id,
             text: reply,
             source: "sms_auto_reply",
             baseUrl: Deno.env.get("NEXT_PUBLIC_APP_URL"),
-            toE164: fromE164
+            toE164: fromE164,
+            shorteningEnabled: replySmsShortening.shorteningEnabled,
+            neverShortenDomains: replySmsShortening.neverShortenDomains
           });
           reply = shortened.text;
           shortenedLinks = shortened.links;

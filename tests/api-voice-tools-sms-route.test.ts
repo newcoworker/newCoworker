@@ -18,6 +18,10 @@ vi.mock("@/lib/sms/opt-outs", () => ({
   checkSmsOptOut: vi.fn()
 }));
 
+vi.mock("@/lib/db/businesses", () => ({
+  getSmsShorteningSettings: vi.fn()
+}));
+
 const { insertMock, fromMock } = vi.hoisted(() => {
   const insertMock = vi.fn();
   const fromMock = vi.fn(() => ({ insert: insertMock }));
@@ -30,6 +34,7 @@ vi.mock("@/lib/supabase/server", () => ({
 
 import { POST } from "@/app/api/voice/tools/sms/route";
 import { verifyGatewayTokenForBusiness } from "@/lib/rowboat/gateway-token";
+import { getSmsShorteningSettings } from "@/lib/db/businesses";
 import { isAgentToolEnabled } from "@/lib/db/agent-tool-settings";
 import { getTelnyxMessagingForBusiness, sendTelnyxSms } from "@/lib/telnyx/messaging";
 import { checkSmsOptOut } from "@/lib/sms/opt-outs";
@@ -62,6 +67,10 @@ describe("POST /api/voice/tools/sms", () => {
     });
     vi.mocked(sendTelnyxSms).mockResolvedValue({ id: "msg_1", channel: "sms" });
     vi.mocked(checkSmsOptOut).mockResolvedValue({ ok: true, optedOut: false });
+    vi.mocked(getSmsShorteningSettings).mockResolvedValue({
+      shorteningEnabled: true,
+      neverShortenDomains: []
+    });
     insertMock.mockResolvedValue({ error: null });
   });
 
@@ -161,6 +170,67 @@ describe("POST /api/voice/tools/sms", () => {
     expect(sendTelnyxSms).toHaveBeenCalledWith(expect.anything(), "+16025550147", "hi", {
       meterBusinessId: BIZ
     });
+  });
+
+  it("sends the URL untouched when the business turned shortening off", async () => {
+    // The setup strips NEXT_PUBLIC_APP_URL, so pin it: without a base URL
+    // shortening no-ops on its own and this test would prove nothing.
+    process.env.NEXT_PUBLIC_APP_URL = "https://www.newcoworker.com";
+    vi.mocked(getSmsShorteningSettings).mockResolvedValue({
+      shorteningEnabled: false,
+      neverShortenDomains: []
+    });
+    const longUrl =
+      "https://calendly.com/d/abc-def/30-minute-meeting?month=2026-08&utm_source=sms";
+    const res = await POST(
+      req({ businessId: BIZ, callerE164: "+15555550100", args: { body: `Book here: ${longUrl}` } })
+    );
+    const body = await res.json();
+    expect(body.ok).toBe(true);
+    expect(getSmsShorteningSettings).toHaveBeenCalledWith(BIZ, expect.anything());
+    expect(sendTelnyxSms).toHaveBeenCalledWith(
+      expect.anything(),
+      "+15555550100",
+      `Book here: ${longUrl}`,
+      { meterBusinessId: BIZ }
+    );
+    expect(fromMock).not.toHaveBeenCalledWith("sms_links");
+  });
+
+  it("sends an excluded-domain URL untouched while shortening is otherwise on", async () => {
+    process.env.NEXT_PUBLIC_APP_URL = "https://www.newcoworker.com";
+    vi.mocked(getSmsShorteningSettings).mockResolvedValue({
+      shorteningEnabled: true,
+      neverShortenDomains: ["calendly.com"]
+    });
+    const longUrl =
+      "https://calendly.com/d/abc-def/30-minute-meeting?month=2026-08&utm_source=sms";
+    const res = await POST(
+      req({ businessId: BIZ, callerE164: "+15555550100", args: { body: `Book here: ${longUrl}` } })
+    );
+    const body = await res.json();
+    expect(body.ok).toBe(true);
+    expect(sendTelnyxSms).toHaveBeenCalledWith(
+      expect.anything(),
+      "+15555550100",
+      `Book here: ${longUrl}`,
+      { meterBusinessId: BIZ }
+    );
+    expect(fromMock).not.toHaveBeenCalledWith("sms_links");
+  });
+
+  it("shortens a long URL when shortening is on and no domain is excluded", async () => {
+    process.env.NEXT_PUBLIC_APP_URL = "https://www.newcoworker.com";
+    const longUrl =
+      "https://calendly.com/d/abc-def/30-minute-meeting?month=2026-08&utm_source=sms";
+    const res = await POST(
+      req({ businessId: BIZ, callerE164: "+15555550100", args: { body: `Book here: ${longUrl}` } })
+    );
+    const body = await res.json();
+    expect(body.ok).toBe(true);
+    expect(fromMock).toHaveBeenCalledWith("sms_links");
+    const sent = vi.mocked(sendTelnyxSms).mock.calls[0][2] as string;
+    expect(sent).toMatch(/^Book here: https:\/\/www\.newcoworker\.com\/s\/[a-z2-7]{8}$/);
   });
 
   it("refuses an unnormalizable destination instead of sending it unchecked", async () => {
