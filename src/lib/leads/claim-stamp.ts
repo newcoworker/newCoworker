@@ -72,6 +72,8 @@ type CandidateRow = {
   id: string;
   context: Record<string, unknown> | null;
   revision: number;
+  status?: string;
+  updated_at?: string;
 };
 
 /**
@@ -175,17 +177,37 @@ export async function stampLeadClaimOnRun(
   }
 }
 
+/** Run statuses after which the worker will never act on the run again. */
+const TERMINAL_RUN_STATUSES: ReadonlySet<string> = new Set(["done", "failed", "canceled"]);
+
+/**
+ * How long a fallback settlement still constrains prose claims. Mirrors
+ * the stale-offer window the SMS webhook honors for late "1" replies
+ * (LATE_CLAIM_WINDOW_MS in telnyx-sms-inbound) and the warm-call 24-hour
+ * claim window: inside it, a settlement may still be finalized or acked,
+ * so it blocks; past it, the settlement is history.
+ */
+const LEAD_RUN_SETTLEMENT_FRESH_MS = 24 * 60 * 60 * 1000;
+
 /**
  * True when an owner's "1" after owner fallback already settled this lead's
- * live run for somebody else. The contact write must not run. A read
- * failure does not block the claim, and neither does a run whose offer
- * cycle is over: the worker clears step_index when it finalizes a claim,
- * so a settled run without one is history, and the contact ownership gate
- * owns later claims for that lead.
+ * still-live run for somebody else. The contact write must not run. A
+ * read failure does not block the claim, and neither does a settlement
+ * whose cycle is over: a terminal run whose settlement is past the
+ * stale-offer window is history, and the contact ownership gate owns
+ * later claims for that lead. step_index alone cannot carry this: the
+ * worker also deletes it on warm-call and owner-direct paths, and the
+ * fallback ack stamps claimed_by without restoring it.
  */
 export async function leadRunBlocksProseClaim(
   db: SupabaseClient | undefined,
-  args: { businessId: string; leadE164: string; assigneeE164: string }
+  args: {
+    businessId: string;
+    leadE164: string;
+    assigneeE164: string;
+    /** Test seam; production defaults to now. */
+    nowMs?: number;
+  }
 ): Promise<{ blocked: boolean; ownerName: string | null }> {
   const open = { blocked: false, ownerName: null as string | null };
   const lead = args.leadE164.trim();
@@ -195,7 +217,7 @@ export async function leadRunBlocksProseClaim(
     const client = db ?? (await createSupabaseServiceClient());
     const { data, error } = await client
       .from("ai_flow_runs")
-      .select("id, context")
+      .select("id, status, updated_at, context")
       .eq("business_id", args.businessId)
       .not("context->routing", "is", null)
       .or(`context->vars->>lead_phone.eq.${lead},context->trigger->>from.eq.${lead}`)
@@ -208,9 +230,24 @@ export async function leadRunBlocksProseClaim(
     if (!candidate?.context) return open;
     const routing = routingOfContext(candidate.context);
     if (!routing || !proseClaimBlockedBySettledFallback(routing, assignee)) return open;
-    // A finalized run has no rewind target left: the worker clears
-    // step_index on finalize, so this stamp is from a finished cycle.
-    if (typeof routing.step_index !== "number") return open;
+    // Live while the run itself is not terminal, or while the settlement
+    // is fresh enough that a finalization or stale-offer ack may still be
+    // in flight. A terminal run past the window is history. An unknown
+    // status fails closed: it keeps blocking, so a row the query could
+    // not describe never silently unblocks a live settlement.
+    const terminal = TERMINAL_RUN_STATUSES.has(candidate.status ?? "");
+    const claimedAt = routing.claimed_at_ms;
+    let settledAt: number | null = null;
+    if (typeof claimedAt === "number" && Number.isFinite(claimedAt)) {
+      settledAt = claimedAt;
+    } else if (typeof candidate.updated_at === "string") {
+      const parsed = Date.parse(candidate.updated_at);
+      if (Number.isFinite(parsed)) settledAt = parsed;
+    }
+    const nowMs = args.nowMs ?? Date.now();
+    const fresh =
+      settledAt !== null && nowMs - settledAt <= LEAD_RUN_SETTLEMENT_FRESH_MS;
+    if (terminal && !fresh) return open;
     const name = (routing.claimed_name ?? "").trim();
     return { blocked: true, ownerName: name || null };
   } catch {

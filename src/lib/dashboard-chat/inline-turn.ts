@@ -1318,9 +1318,11 @@ export async function runInlineChatTurn(
         // sent or a booking link minted alongside the assignment must not
         // vanish. Notes and trace entries are pushed together per committed
         // call, so the note at an index describes that index's entry.
+        // Notes are non-empty by construction: every note producer returns
+        // a sentence, so no empty-note guard is needed here.
         sideEffects.notes.forEach((note, index) => {
           if (fromTools.covered.has(index)) return;
-          if (note) parts.push(note);
+          parts.push(note);
         });
       } else if (sideEffects.notes.length > 0) parts.push(sideEffects.notes.join("\n"));
       fallback = parts.join("\n\n");

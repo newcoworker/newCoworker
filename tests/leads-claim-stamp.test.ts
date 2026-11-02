@@ -316,15 +316,13 @@ describe("stampLeadClaimOnRun", () => {
 
 describe("leadRunBlocksProseClaim", () => {
   const OWNER = "+16026951142";
-  // A live fallback run: parked on the route step, so step_index is still
-  // stamped. A finalized run has none, and its stamp must not block.
+  const NOW = AT + 25 * 60 * 60 * 1000;
   const fallback = (claimedBy: string, name = "Amy Laidlaw") =>
     candidate(
       routedContext({
         owner_fallback_at_ms: AT,
         claimed_by: claimedBy,
-        claimed_name: name,
-        step_index: 3
+        claimed_name: name
       })
     );
 
@@ -375,18 +373,73 @@ describe("leadRunBlocksProseClaim", () => {
     ).toBeNull();
   });
 
-  it("does not let a finalized run's stale fallback stamp block later claims", async () => {
-    // Same stamp as the blocking case, but the worker cleared step_index
-    // when it finalized the claim: the offer cycle is over, so the
-    // contact ownership gate owns later claims, not this stamp.
-    const finalized = makeDb([
+  it("blocks a live run even with an old stamp, and a fresh stamp even on a terminal run", async () => {
+    // A warm-call or owner-direct run has no step_index, but it is still
+    // live: status alone keeps the block, whatever the stamp's age.
+    const live = makeDb([
       {
         data: [
           candidate(
             routedContext({
               owner_fallback_at_ms: AT,
               claimed_by: OWNER,
-              claimed_name: "Amy Laidlaw"
+              claimed_name: "Amy Laidlaw",
+              claimed_at_ms: AT
+            }),
+            { status: "awaiting_agent" }
+          )
+        ],
+        error: null
+      }
+    ]);
+    expect(
+      await leadRunBlocksProseClaim(live.db, {
+        businessId: "biz-1",
+        leadE164: LEAD,
+        assigneeE164: DAVE,
+        nowMs: NOW
+      })
+    ).toEqual({ blocked: true, ownerName: "Amy Laidlaw" });
+
+    // A terminal run with a fresh settlement may still be finalized or
+    // acked, so it keeps blocking too.
+    const freshTerminal = makeDb([
+      {
+        data: [
+          candidate(
+            routedContext({
+              owner_fallback_at_ms: AT,
+              claimed_by: OWNER,
+              claimed_name: "Amy Laidlaw",
+              claimed_at_ms: NOW - 60 * 60 * 1000
+            }),
+            { status: "done" }
+          )
+        ],
+        error: null
+      }
+    ]);
+    expect(
+      await leadRunBlocksProseClaim(freshTerminal.db, {
+        businessId: "biz-1",
+        leadE164: LEAD,
+        assigneeE164: DAVE,
+        nowMs: NOW
+      })
+    ).toEqual({ blocked: true, ownerName: "Amy Laidlaw" });
+
+    // An unknown status fails closed: it keeps blocking even with an old
+    // stamp, so a row the query could not describe never silently
+    // unblocks a live settlement.
+    const unknown = makeDb([
+      {
+        data: [
+          candidate(
+            routedContext({
+              owner_fallback_at_ms: AT,
+              claimed_by: OWNER,
+              claimed_name: "Amy Laidlaw",
+              claimed_at_ms: AT
             })
           )
         ],
@@ -394,10 +447,68 @@ describe("leadRunBlocksProseClaim", () => {
       }
     ]);
     expect(
-      await leadRunBlocksProseClaim(finalized.db, {
+      await leadRunBlocksProseClaim(unknown.db, {
         businessId: "biz-1",
         leadE164: LEAD,
-        assigneeE164: DAVE
+        assigneeE164: DAVE,
+        nowMs: NOW
+      })
+    ).toEqual({ blocked: true, ownerName: "Amy Laidlaw" });
+  });
+
+  it("does not let a terminal run's stale fallback stamp block later claims", async () => {
+    // The offer cycle is over: terminal status, and the settlement is
+    // past the 24-hour stale-offer window. The contact ownership gate
+    // owns later claims, not this stamp.
+    const stale = makeDb([
+      {
+        data: [
+          candidate(
+            routedContext({
+              owner_fallback_at_ms: AT,
+              claimed_by: OWNER,
+              claimed_name: "Amy Laidlaw",
+              claimed_at_ms: AT
+            }),
+            { status: "done" }
+          )
+        ],
+        error: null
+      }
+    ]);
+    expect(
+      await leadRunBlocksProseClaim(stale.db, {
+        businessId: "biz-1",
+        leadE164: LEAD,
+        assigneeE164: DAVE,
+        nowMs: NOW
+      })
+    ).toEqual({ blocked: false, ownerName: null });
+
+    // A legacy stamp without claimed_at_ms falls back to the row's
+    // updated_at: a row untouched for over the window is stale too,
+    // because the settlement predates its last touch.
+    const legacy = makeDb([
+      {
+        data: [
+          candidate(
+            routedContext({
+              owner_fallback_at_ms: AT,
+              claimed_by: OWNER,
+              claimed_name: "Amy Laidlaw"
+            }),
+            { status: "done", updated_at: new Date(AT).toISOString() }
+          )
+        ],
+        error: null
+      }
+    ]);
+    expect(
+      await leadRunBlocksProseClaim(legacy.db, {
+        businessId: "biz-1",
+        leadE164: LEAD,
+        assigneeE164: DAVE,
+        nowMs: NOW
       })
     ).toEqual({ blocked: false, ownerName: null });
   });
