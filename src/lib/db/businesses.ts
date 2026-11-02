@@ -452,11 +452,11 @@ export type SmsShorteningSettingsRow = {
 
 /**
  * A business's SMS short-link settings, for Settings and for any
- * Next-side caller. Fail-OPEN to the defaults on a read error or a
- * missing row: shortening is the historical behavior, and a settings
- * lookup must never change a send on its own. Only an explicit false
- * turns shortening off, so a null column (pre-migration row) reads on.
- * Callers that already hold the business row should read
+ * Next-side caller. Fail-OPEN to the defaults on a read error, a thrown
+ * read, or a missing row: shortening is the historical behavior, and a
+ * settings lookup must never change a send on its own. Only an explicit
+ * false turns shortening off, so a null column (pre-migration row) reads
+ * on. Callers that already hold the business row should read
  * `sms_shortening_enabled` / `sms_never_shorten_domains` on it instead
  * of calling this.
  */
@@ -464,23 +464,27 @@ export async function getSmsShorteningSettings(
   id: string,
   client?: SupabaseClient
 ): Promise<SmsShorteningSettingsRow> {
-  const db = client ?? (await createSupabaseServiceClient());
-  const { data, error } = await db
-    .from("businesses")
-    .select("sms_shortening_enabled, sms_never_shorten_domains")
-    .eq("id", id)
-    .maybeSingle();
-  if (error || !data) return { shorteningEnabled: true, neverShortenDomains: [] };
-  const row = data as {
-    sms_shortening_enabled?: unknown;
-    sms_never_shorten_domains?: unknown;
-  };
-  return {
-    shorteningEnabled: row.sms_shortening_enabled !== false,
-    neverShortenDomains: Array.isArray(row.sms_never_shorten_domains)
-      ? normalizeNeverShortenDomains(row.sms_never_shorten_domains)
-      : []
-  };
+  try {
+    const db = client ?? (await createSupabaseServiceClient());
+    const { data, error } = await db
+      .from("businesses")
+      .select("sms_shortening_enabled, sms_never_shorten_domains")
+      .eq("id", id)
+      .maybeSingle();
+    if (error || !data) return { shorteningEnabled: true, neverShortenDomains: [] };
+    const row = data as {
+      sms_shortening_enabled?: unknown;
+      sms_never_shorten_domains?: unknown;
+    };
+    return {
+      shorteningEnabled: row.sms_shortening_enabled !== false,
+      neverShortenDomains: Array.isArray(row.sms_never_shorten_domains)
+        ? normalizeNeverShortenDomains(row.sms_never_shorten_domains)
+        : []
+    };
+  } catch {
+    return { shorteningEnabled: true, neverShortenDomains: [] };
+  }
 }
 
 /**

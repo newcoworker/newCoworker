@@ -81,6 +81,25 @@ describe("getSmsShorteningSettings", () => {
     });
   });
 
+  it("fails open to the defaults on a thrown read", async () => {
+    const maybeSingle = vi.fn().mockRejectedValue(new Error("db down"));
+    const eq = vi.fn(() => ({ maybeSingle }));
+    const select = vi.fn(() => ({ eq }));
+    const from = vi.fn(() => ({ select }));
+    await expect(getSmsShorteningSettings(BIZ, { from } as never)).resolves.toEqual({
+      shorteningEnabled: true,
+      neverShortenDomains: []
+    });
+  });
+
+  it("fails open to the defaults when the service client itself throws", async () => {
+    vi.mocked(createSupabaseServiceClient).mockRejectedValue(new Error("no client"));
+    await expect(getSmsShorteningSettings(BIZ)).resolves.toEqual({
+      shorteningEnabled: true,
+      neverShortenDomains: []
+    });
+  });
+
   it("falls back to the service client when no client is passed", async () => {
     const m = readDb({
       data: { sms_shortening_enabled: true, sms_never_shorten_domains: [] },
