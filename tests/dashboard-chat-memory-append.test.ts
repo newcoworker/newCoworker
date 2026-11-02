@@ -389,3 +389,66 @@ describe("appendOwnerMemoryBullets", () => {
     expect(patch.memory_archive_md).toContain("$200 a week");
   });
 });
+
+describe("appendOwnerMemoryBullets removal reporting and gate", () => {
+  it("reports the lines a write moved out of active memory", async () => {
+    const prior = "- Offer: $200 a week\n- Management is $100 a week";
+    const d = deps(prior);
+    const res = await appendOwnerMemoryBullets(BIZ, "Management is $100 a week", d);
+    expect(res.appended).toBe(true);
+    expect(res.removedLines).toContain("- Offer: $200 a week");
+  });
+
+  it("a gated append that would remove lines writes nothing and returns the diff", async () => {
+    const prior = "- Offer: $200 a week\n- Management is $100 a week";
+    const d = deps(prior);
+    const res = await appendOwnerMemoryBullets(BIZ, "Management is $100 a week", {
+      ...d,
+      requireRemovalConfirmation: true
+    });
+    expect(res.needsConfirmation).toBe(true);
+    expect(res.appended).toBe(false);
+    expect(res.removedLines).toContain("- Offer: $200 a week");
+    expect(res.message).toContain("NOTHING HAS CHANGED YET");
+    expect(d.saveSpy).not.toHaveBeenCalled();
+    expect(d.syncSpy).not.toHaveBeenCalled();
+  });
+
+  it("a gated append that would evict sections on overflow also writes nothing", async () => {
+    const old = section("2026-01-01", ["oldest escalation rule"]);
+    const fillers = Array.from({ length: 7 }, (_, i) =>
+      section(`2026-02-0${i + 1}`, [`filler ${i} ${"pad".repeat(700)}`])
+    );
+    const prior = [old, ...fillers].join("\n");
+    const d = deps(prior);
+    const res = await appendOwnerMemoryBullets(BIZ, "Brand new rule", {
+      ...d,
+      requireRemovalConfirmation: true
+    });
+    expect(res.needsConfirmation).toBe(true);
+    expect(res.appended).toBe(false);
+    expect(res.removedLines.join("\n")).toContain("oldest escalation rule");
+    expect(d.saveSpy).not.toHaveBeenCalled();
+  });
+
+  it("a gated append with an explicit yes writes, and a pure add needs no yes", async () => {
+    const prior = "- Offer: $200 a week\n- Management is $100 a week";
+    const d = deps(prior);
+    const confirmed = await appendOwnerMemoryBullets(BIZ, "Management is $100 a week", {
+      ...d,
+      requireRemovalConfirmation: true,
+      confirmRemoval: true
+    });
+    expect(confirmed.appended).toBe(true);
+    expect(d.saveSpy).toHaveBeenCalled();
+
+    const d2 = deps("- Existing rule");
+    const pure = await appendOwnerMemoryBullets(BIZ, "Brand new rule", {
+      ...d2,
+      requireRemovalConfirmation: true
+    });
+    expect(pure.appended).toBe(true);
+    expect(pure.needsConfirmation).toBeUndefined();
+    expect(pure.removedLines).toEqual([]);
+  });
+});
