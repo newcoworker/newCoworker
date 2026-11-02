@@ -433,6 +433,10 @@ async function guardSmsReply(args: {
   reply: string;
   customerText: string;
   timezone: string | null;
+  // The texter's number, so the guard can pass a time the lead already
+  // booked even when the slot read cannot see it. Omitted on owner turns,
+  // where the sender is the owner, not the lead.
+  customerPhone?: string;
 }): Promise<string> {
   if (!replyNeedsAvailabilityCheck(args.reply, args.customerText)) return args.reply;
   const base = platformBaseUrl();
@@ -449,7 +453,8 @@ async function guardSmsReply(args: {
         businessId: args.businessId,
         reply: args.reply,
         customerText: args.customerText,
-        timezone: args.timezone
+        timezone: args.timezone,
+        ...(args.customerPhone ? { customerPhone: args.customerPhone } : {})
       }),
       signal: AbortSignal.timeout(AVAILABILITY_GUARD_TIMEOUT_MS)
     });
@@ -2492,7 +2497,9 @@ serve(async (req: Request) => {
             reply,
             userText
           ),
-          timezone: businessTimezone
+          timezone: businessTimezone,
+          // This is the lead's own turn, so fromE164 is the lead's number.
+          customerPhone: fromE164
         });
         // Tracked short links, AI-reply surface: rewrite long URLs in the
         // customer-facing reply to /s/<code> redirects BEFORE the reply is

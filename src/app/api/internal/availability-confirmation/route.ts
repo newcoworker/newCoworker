@@ -20,7 +20,13 @@ const bodySchema = z.object({
   businessId: z.string().uuid(),
   reply: z.string().max(16_000),
   customerText: z.string().max(16_000),
-  timezone: z.string().trim().min(1).max(64).nullish()
+  timezone: z.string().trim().min(1).max(64).nullish(),
+  // Optional lead identities for the own-booking pass: a worker that knows
+  // the texter's phone or email passes it so a time the business already
+  // confirmed is not denied by a slot read that cannot see it. Absent or
+  // blank means no booking lookup, the previous behavior.
+  customerPhone: z.string().trim().max(64).nullish(),
+  customerEmail: z.string().trim().max(254).nullish()
 });
 
 export async function POST(request: Request): Promise<Response> {
@@ -33,7 +39,9 @@ export async function POST(request: Request): Promise<Response> {
       businessId: body.businessId,
       reply: body.reply,
       customerText: body.customerText,
-      timezone: body.timezone ?? undefined
+      timezone: body.timezone ?? undefined,
+      ...(body.customerPhone ? { customerPhone: body.customerPhone } : {}),
+      ...(body.customerEmail ? { customerEmail: body.customerEmail } : {})
     });
     return successResponse(result);
   } catch (err) {
