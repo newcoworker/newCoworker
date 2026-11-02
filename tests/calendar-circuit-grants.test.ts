@@ -28,7 +28,7 @@ describe("calendar circuit grants", () => {
   it("revokes public execute before granting service_role", () => {
     const sql = withoutComments(
       readFileSync(
-        join(MIGRATIONS, "20261031171200_record_calendar_circuit_atomic.sql"),
+        join(MIGRATIONS, "20261102180706_record_calendar_circuit_atomic.sql"),
         "utf8"
       )
     );
