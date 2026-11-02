@@ -1,9 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
-  assignmentSentencesFromTrace,
   assignmentSentencesWithCoverage,
-  claimConfirmation
+  claimConfirmation,
+  type ToolTraceEntry
 } from "@/lib/leads/claim-copy";
+
+function assignmentText(trace: readonly ToolTraceEntry[]): string | null {
+  return assignmentSentencesWithCoverage(trace).text;
+}
 
 describe("claim copy", () => {
   it("confirms a claim in plain words", () => {
@@ -14,7 +18,7 @@ describe("claim copy", () => {
 
   it("builds the wrap-up from claim_lead and from an update_contact owner change", () => {
     expect(
-      assignmentSentencesFromTrace([
+      assignmentText([
         {
           name: "claim_lead",
           args: { lead: "Prerana" },
@@ -29,7 +33,7 @@ describe("claim copy", () => {
     ).toBe("Assigned Prerana Mirchandani to Dave Lane. Prerana Mirchandani was unassigned before.");
 
     expect(
-      assignmentSentencesFromTrace([
+      assignmentText([
         {
           name: "update_contact",
           args: {},
@@ -48,12 +52,12 @@ describe("claim copy", () => {
     ).toContain("was unassigned before");
 
     expect(
-      assignmentSentencesFromTrace([
+      assignmentText([
         { name: "send_sms", args: {}, result: { ok: true } }
       ])
     ).toBeNull();
     expect(
-      assignmentSentencesFromTrace([
+      assignmentText([
         {
           name: "claim_lead",
           args: {},
@@ -81,7 +85,7 @@ describe("claim copy", () => {
     ).toContain("was assigned to Gabby before");
 
     expect(
-      assignmentSentencesFromTrace([
+      assignmentText([
         {
           name: "claim_lead",
           args: {},

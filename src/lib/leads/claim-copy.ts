@@ -138,7 +138,3 @@ export function assignmentSentencesWithCoverage(
   }
   return { text: lines.length > 0 ? lines.join("\n") : null, covered };
 }
-
-export function assignmentSentencesFromTrace(trace: readonly ToolTraceEntry[]): string | null {
-  return assignmentSentencesWithCoverage(trace).text;
-}
