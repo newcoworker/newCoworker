@@ -312,7 +312,7 @@ jobs:
             exit 1
           fi
           export ITEST_SERVICE_ROLE_KEY="$KEY"
-          ANON=$(supabase status --output json | jq -r '.ANON_KEY // .PUBLISHABLE_KEY // .anon_key // empty')
+          ANON=$(supabase status --output json | jq -r '.ANON_KEY // .anon_key // .PUBLISHABLE_KEY // empty')
           if [ -z "$ANON" ] || [ "$ANON" = "null" ]; then
             echo "::error::could not resolve the anon key from supabase status; available keys:"
             supabase status --output json | jq 'keys'
