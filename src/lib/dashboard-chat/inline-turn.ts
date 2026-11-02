@@ -136,6 +136,15 @@ export type InlineExtraTools = {
   execute: (call: { name: string; args: Record<string, unknown> }) => Promise<unknown>;
   sideEffectNames: ReadonlySet<string>;
   noteFor: (name: string, result: unknown) => string;
+  /**
+   * Whether an ok:true extra-tool result actually COMMITTED something.
+   * When supplied it replaces the plain ok:true pin check: a staged
+   * result (a knowledge replace waiting on the owner's yes, which wrote
+   * nothing) must not pin the turn, or a later wrap-up failure would
+   * suppress the worker fallback and let the degraded reply imply a
+   * write that never happened. Omitted means the old ok:true rule.
+   */
+  committedEffect?: (name: string, result: unknown) => boolean;
 };
 
 const CREATION_TOOLS: GeminiFunctionDeclaration[] = [
@@ -681,12 +690,19 @@ async function executeToolCall(
         message: `The ${call.name} tool hit an internal error, try again shortly.`
       };
     }
-    if (
-      extraTools.sideEffectNames.has(call.name) &&
+    let committed =
       typeof result === "object" &&
       result !== null &&
-      (result as { ok?: unknown }).ok === true
-    ) {
+      (result as { ok?: unknown }).ok === true;
+    if (extraTools.committedEffect !== undefined) {
+      try {
+        committed = extraTools.committedEffect(call.name, result);
+      } catch {
+        // A broken committed check must not unpin a turn after a write:
+        // fall back to the ok:true rule rather than failing the turn.
+      }
+    }
+    if (extraTools.sideEffectNames.has(call.name) && committed) {
       // The effect COMMITTED: pin the turn before formatting anything, and
       // never let a throwing caller-supplied noteFor unpin it by killing
       // the turn after the fact.

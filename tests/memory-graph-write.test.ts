@@ -10,6 +10,7 @@ import type { GraphExtraction } from "@/lib/memory/graph-extract";
 import type { MemoryEntityRow, MemoryFactRow } from "@/lib/memory/graph-db";
 import {
   applyGraphExtraction,
+  factRemovedLine,
   mergePatch,
   normalizeEmail,
   normalizePhone,
@@ -709,7 +710,8 @@ describe("replaceActiveLiteralFact", () => {
         retirePredicate: "minimum_ad_spend",
         predicate: "recommended_ad_spend",
         objectValue: "$25-30/day (no Meta minimum)",
-        sourceText: "ad spend"
+        sourceText: "ad spend",
+        confirmRemoval: true
       },
       { listFacts, insertFact, supersedeFacts, touchFact }
     );
@@ -745,7 +747,8 @@ describe("replaceActiveLiteralFact", () => {
         retirePredicate: "minimum_ad_spend",
         predicate: "recommended_ad_spend",
         objectValue: "$25-30/day (no Meta minimum)",
-        sourceText: "ad spend"
+        sourceText: "ad spend",
+        confirmRemoval: true
       },
       { listFacts, insertFact: vi.fn(), supersedeFacts, touchFact }
     );
@@ -775,5 +778,88 @@ describe("replaceActiveLiteralFact", () => {
     expect(result).toEqual({ factId: same.id, retired: 0, inserted: false });
     expect(supersedeFacts).not.toHaveBeenCalled();
     expect(listFacts).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("factRemovedLine", () => {
+  it("prefers the stored source text, else predicate and value, else predicate alone", () => {
+    expect(
+      factRemovedLine({ predicate: "phone", object_value: "602-695-1142", source_text: "- Amy" })
+    ).toBe("- Amy");
+    expect(
+      factRemovedLine({ predicate: "phone", object_value: "602-695-1142", source_text: "   " })
+    ).toBe("phone: 602-695-1142");
+    expect(factRemovedLine({ predicate: "phone", object_value: null, source_text: "" })).toBe(
+      "phone:"
+    );
+  });
+});
+
+describe("replaceActiveLiteralFact removal confirmation", () => {
+  const subject = "aaaaaaaa-0000-4000-8000-000000000001";
+
+  it("an unconfirmed replacement that would retire facts writes nothing and returns the removed lines", async () => {
+    const oldMin = factRow({
+      id: "ffffffff-0000-4000-8000-000000000021",
+      predicate: "minimum_ad_spend",
+      object_value: "$30/day",
+      source_text: "- Old minimum $30/day",
+      trust: 3
+    });
+    const listFacts = vi.fn(async () => [oldMin]);
+    const insertFact = vi.fn();
+    const supersedeFacts = vi.fn();
+    const touchFact = vi.fn();
+    const result = await replaceActiveLiteralFact(
+      BIZ,
+      {
+        subjectEntityId: subject,
+        retirePredicate: "minimum_ad_spend",
+        predicate: "recommended_ad_spend",
+        objectValue: "$25/day",
+        sourceText: "new spend"
+      },
+      { listFacts, insertFact, supersedeFacts, touchFact }
+    );
+    expect(result).toMatchObject({
+      factId: null,
+      retired: 0,
+      inserted: false,
+      needsConfirmation: true,
+      removedLines: ["- Old minimum $30/day"]
+    });
+    expect(insertFact).not.toHaveBeenCalled();
+    expect(supersedeFacts).not.toHaveBeenCalled();
+    expect(touchFact).not.toHaveBeenCalled();
+  });
+
+  it("a declined replacement (confirmRemoval false) also writes nothing", async () => {
+    const oldMin = factRow({
+      id: "ffffffff-0000-4000-8000-000000000021",
+      predicate: "minimum_ad_spend",
+      object_value: "$30/day",
+      source_text: "- Old minimum $30/day",
+      trust: 3
+    });
+    const supersedeFacts = vi.fn();
+    const result = await replaceActiveLiteralFact(
+      BIZ,
+      {
+        subjectEntityId: subject,
+        retirePredicate: "minimum_ad_spend",
+        predicate: "recommended_ad_spend",
+        objectValue: "$25/day",
+        sourceText: "new spend",
+        confirmRemoval: false
+      },
+      {
+        listFacts: vi.fn(async () => [oldMin]),
+        insertFact: vi.fn(),
+        supersedeFacts,
+        touchFact: vi.fn()
+      }
+    );
+    expect(result).toMatchObject({ needsConfirmation: true });
+    expect(supersedeFacts).not.toHaveBeenCalled();
   });
 });

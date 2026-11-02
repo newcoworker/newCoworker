@@ -151,7 +151,8 @@ describe("captureOwnerRuleInline", () => {
         skippedDuplicates: 0,
         memoryChars: 100,
         truncated: false,
-        archivedChars: 0
+        archivedChars: 0,
+        removedLines: []
       })),
       ingestGraph: vi.fn(async () => ({ ran: false }))
     };
@@ -269,7 +270,8 @@ describe("captureOwnerRuleInline", () => {
         skippedDuplicates: 1,
         memoryChars: 10,
         truncated: false,
-        archivedChars: 0
+        archivedChars: 0,
+        removedLines: []
       }))
     });
     const res = await captureOwnerRuleInline({ businessId: BIZ, ownerMessage: "rule" }, deps);

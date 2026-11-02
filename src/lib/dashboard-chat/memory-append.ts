@@ -18,6 +18,10 @@
  */
 
 import { getBusinessConfig, patchBusinessConfig } from "@/lib/db/configs";
+import {
+  diffRemovedLines,
+  removalConfirmationMessage
+} from "@/lib/knowledge-tools/removal-confirm";
 import { scheduleVaultSync } from "@/lib/vps/schedule-vault-sync";
 import {
   stripConflictingBullets,
@@ -271,6 +275,18 @@ export type AppendMemoryDeps = {
   saveConfig?: typeof patchBusinessConfig;
   scheduleSync?: typeof scheduleVaultSync;
   now?: () => Date;
+  /**
+   * Opt-in removal gate for a caller that can ask the owner (a turn, a
+   * review surface). When true, an append that would move lines out of
+   * active memory writes nothing and returns needsConfirmation with the
+   * removed lines, unless confirmRemoval is also true. Silent callers
+   * (background capture) leave this off: they cannot ask, and their
+   * removals move lines to the archive, never destroy them, so the
+   * default keeps their behavior and now reports the removed lines.
+   */
+  requireRemovalConfirmation?: boolean;
+  /** Explicit owner yes for the removal, only read when the gate is on. */
+  confirmRemoval?: boolean;
 };
 
 export type AppendMemoryResult = {
@@ -283,6 +299,12 @@ export type AppendMemoryResult = {
   truncated: boolean;
   /** Characters currently held in memory_archive_md after this append. */
   archivedChars: number;
+  /** Lines that left active memory in this write (retired or evicted). */
+  removedLines: string[];
+  /** Present only on a gated, unconfirmed removal: nothing was written. */
+  needsConfirmation?: boolean;
+  /** Present only on a gated, unconfirmed removal: the message to show. */
+  message?: string;
 };
 
 /**
@@ -312,7 +334,8 @@ export async function appendOwnerMemoryBullets(
       skippedDuplicates: 0,
       memoryChars: 0,
       truncated: false,
-      archivedChars: 0
+      archivedChars: 0,
+      removedLines: []
     };
   }
 
@@ -353,6 +376,24 @@ export async function appendOwnerMemoryBullets(
   if (savedBullets.length === 0) {
     const retired = retireConflictingMemory(prior, authority, now, priorArchive);
     if (retired.archived) {
+      const removedLines = diffRemovedLines(prior, retired.next);
+      if (
+        deps.requireRemovalConfirmation === true &&
+        removedLines.length > 0 &&
+        deps.confirmRemoval !== true
+      ) {
+        return {
+          appended: false,
+          savedBullets: [],
+          skippedDuplicates: bulletLines.length,
+          memoryChars: prior.length,
+          truncated: false,
+          archivedChars: priorArchive.length,
+          removedLines,
+          needsConfirmation: true,
+          message: removalConfirmationMessage(removedLines)
+        };
+      }
       await saveConfig(businessId, {
         memory_md: retired.next,
         memory_archive_md: retired.nextArchive
@@ -364,7 +405,8 @@ export async function appendOwnerMemoryBullets(
         skippedDuplicates: bulletLines.length,
         memoryChars: retired.next.length,
         truncated: true,
-        archivedChars: retired.nextArchive.length
+        archivedChars: retired.nextArchive.length,
+        removedLines
       };
     }
     return {
@@ -373,11 +415,30 @@ export async function appendOwnerMemoryBullets(
       skippedDuplicates: bulletLines.length,
       memoryChars: prior.length,
       truncated: false,
-      archivedChars: priorArchive.length
+      archivedChars: priorArchive.length,
+      removedLines: []
     };
   }
 
   const build = buildNextMemory(prior, savedBullets, now, priorArchive);
+  const removedLines = diffRemovedLines(prior, build.next);
+  if (
+    deps.requireRemovalConfirmation === true &&
+    removedLines.length > 0 &&
+    deps.confirmRemoval !== true
+  ) {
+    return {
+      appended: false,
+      savedBullets: [],
+      skippedDuplicates: bulletLines.length,
+      memoryChars: prior.length,
+      truncated: false,
+      archivedChars: priorArchive.length,
+      removedLines,
+      needsConfirmation: true,
+      message: removalConfirmationMessage(removedLines)
+    };
+  }
   const patch: { memory_md: string; memory_archive_md?: string } = { memory_md: build.next };
   if (build.archived) patch.memory_archive_md = build.nextArchive;
   await saveConfig(businessId, patch);
@@ -389,6 +450,7 @@ export async function appendOwnerMemoryBullets(
     skippedDuplicates: bulletLines.length - savedBullets.length,
     memoryChars: build.next.length,
     truncated: build.archived,
-    archivedChars: build.archived ? build.nextArchive.length : priorArchive.length
+    archivedChars: build.archived ? build.nextArchive.length : priorArchive.length,
+    removedLines
   };
 }

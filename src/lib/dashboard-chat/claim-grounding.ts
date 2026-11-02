@@ -27,10 +27,26 @@ export function toolTurnFact(name: string, result: unknown): ToolTurnFact {
     result && typeof result === "object"
       ? (result as { ok?: unknown; applied?: unknown; staged?: unknown; confirmationToken?: unknown })
       : {};
-  const ok = r.ok === true;
+  let ok = r.ok === true;
   const applied = r.applied === true;
-  const staged =
+  let staged =
     ok && !applied && (r.staged === true || typeof r.confirmationToken === "string");
+  // Bridged tools wrap the handler payload as { ok: true, data }: a
+  // knowledge replace waiting on the owner's yes arrives as data.updated
+  // false with needs_confirmation true, and it wrote nothing, so it must
+  // not back a "saved knowledge" claim the way an applied write does.
+  const data =
+    result && typeof result === "object"
+      ? ((result as { data?: unknown }).data as Record<string, unknown> | undefined)
+      : undefined;
+  if (data && typeof data === "object") {
+    if (data.needs_confirmation === true) {
+      ok = false;
+      staged = true;
+    } else if (data.updated === false) {
+      ok = false;
+    }
+  }
   return { name, ok, applied, staged };
 }
 

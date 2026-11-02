@@ -68,11 +68,14 @@ export const updateBusinessKnowledgeTool = defineMcpTool({
   annotations: TOOL_BEHAVIOR.mutateLocal,
   outputSchema: z.object({
     updated: z.boolean(),
-    sections: z.array(SECTION_SHAPE),
-    total_chars: z.number()
+    sections: z.array(SECTION_SHAPE).optional(),
+    total_chars: z.number().optional(),
+    needs_confirmation: z.boolean().optional(),
+    removed_lines: z.array(z.string()).optional(),
+    message: z.string().optional()
   }),
   description:
-    `Replace ONE section of the coworker's identity document, or append one new heading-led section. Whole-document rewrites are refused by design: call get_business_knowledge first, then target the section by heading or index. mode "replace" keeps the section's heading line and swaps its body; mode "append_section" adds new content that must start with its own markdown heading. Content is capped at ${KNOWLEDGE_SPLICE_MAX_CHARS} characters per edit. The live coworker picks the change up right away. Owner only.`,
+    `Replace ONE section of the coworker's identity document, or append one new heading-led section. Whole-document rewrites are refused by design: call get_business_knowledge first, then target the section by heading or index. mode "replace" keeps the section's heading line and swaps its body; mode "append_section" adds new content that must start with its own markdown heading. Content is capped at ${KNOWLEDGE_SPLICE_MAX_CHARS} characters per edit. The live coworker picks the change up right away. Owner only. A replace that would REMOVE lines takes two calls: the first call (without confirm_removal) writes nothing and returns the exact removed lines with needs_confirmation true, show those lines to the owner and ask for an explicit yes, then call again with the same edit plus confirm_removal true. Only a clear yes applies it; a no, or anything ambiguous, means do not call again and nothing was changed. A pure add (append_section, or a replace that removes no line) applies on the first call and needs no confirmation.`,
   schema: {
     business_id: z
       .string()
@@ -98,7 +101,11 @@ export const updateBusinessKnowledgeTool = defineMcpTool({
       .string()
       .min(1)
       .max(KNOWLEDGE_SPLICE_MAX_CHARS)
-      .describe("The new section text (for append_section, start with a markdown heading line).")
+      .describe("The new section text (for append_section, start with a markdown heading line)."),
+    confirm_removal: z
+      .boolean()
+      .optional()
+      .describe("Only on the second call, after the owner said yes: confirms a replace that removes lines. Never invent a yes.")
   },
   handler: async (args, auth) => {
     const businessId = await resolveMcpBusinessId(auth, args.business_id);
@@ -107,8 +114,17 @@ export const updateBusinessKnowledgeTool = defineMcpTool({
       mode: args.mode,
       ...(args.section_index !== undefined ? { sectionIndex: args.section_index } : {}),
       ...(args.section_heading !== undefined ? { sectionHeading: args.section_heading } : {}),
-      content: args.content
+      content: args.content,
+      ...(args.confirm_removal !== undefined ? { confirmRemoval: args.confirm_removal } : {})
     });
+    if (!result.ok && "needsConfirmation" in result && result.needsConfirmation) {
+      return {
+        updated: false,
+        needs_confirmation: true,
+        removed_lines: result.removedLines,
+        message: result.message
+      };
+    }
     if (!result.ok) throw new McpToolError(result.message);
     return { updated: true, sections: result.sections, total_chars: result.total_chars };
   }
