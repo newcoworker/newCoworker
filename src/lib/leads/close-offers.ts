@@ -6,8 +6,10 @@
  * same bookkeeping or the team keeps getting "still unclaimed" nudges.
  *
  * This does not cancel other pending runs. The Needs Follow Up cadence is
- * a separate flow and has no live offer routing. A text claim leaves that
- * cadence running. Decided 2026-10-31: do not stop or cancel it.
+ * a separate flow, identified by its tag_changed trigger, not by empty
+ * routing: a cadence run can carry leftover offer fields, and those fields
+ * alone must never cancel it. A text claim leaves that cadence running.
+ * Decided 2026-10-31: do not stop or cancel it.
  */
 
 import { isLeadE164, taskLeadPhone } from "@/lib/ai-flows/tasks";
@@ -24,6 +26,28 @@ import { stampRoutingClaim } from "@/lib/leads/claim-stamp";
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
 const OFFER_STATUSES = ["awaiting_agent", "queued"] as const;
+
+const FOLLOW_UP_CADENCE_TAG = "Needs Follow Up";
+
+/**
+ * True when the run was started by the Needs Follow Up tag event. This is
+ * the same pair holdQueuedContactRunsUntil uses: a tag_changed trigger
+ * whose tag spells the cadence tag. Offer runs never carry that pair
+ * (their triggers carry a thread URL, never a tag), so routing fields
+ * alone cannot promote a cadence run into a live offer. The tag spelling
+ * is whatever enrolled the lead, so the match is case-insensitive.
+ */
+function isFollowUpCadenceRun(context: Record<string, unknown>): boolean {
+  const trigger = context.trigger;
+  if (!trigger || typeof trigger !== "object") return false;
+  const channel = (trigger as { channel?: unknown }).channel;
+  const tag = (trigger as { tag?: unknown }).tag;
+  return (
+    channel === "tag_changed" &&
+    typeof tag === "string" &&
+    tag.trim().toLowerCase() === FOLLOW_UP_CADENCE_TAG.toLowerCase()
+  );
+}
 
 type OfferRunRow = {
   id: string;
@@ -89,6 +113,10 @@ export async function closeLiveOffersForLead(
         // The or() filter can match trigger.from when lead_phone names
         // someone else. Keep only this contact's own numbers.
         if (!leadPhone || !phones.includes(leadPhone)) continue;
+        // A cadence run can carry leftover offer routing fields. Its
+        // trigger, not its routing, says it is the cadence: never cancel
+        // a run the Needs Follow Up tag event started.
+        if (isFollowUpCadenceRun(run.context)) continue;
         const routing = routingOfContext(run.context);
         if (!routing || !liveOffer(routing)) continue;
         if (routing.claimed_by && routing.claimed_by !== args.claimedByE164) continue;

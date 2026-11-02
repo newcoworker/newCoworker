@@ -163,6 +163,77 @@ describe("closeLiveOffersForLead", () => {
     );
   });
 
+  it("leaves a queued cadence run alone even when it carries leftover offer fields", async () => {
+    // The PO's queued-cadence gap: OFFER_STATUSES includes "queued", so a
+    // cadence run whose routing still holds offered / offered_all /
+    // offer_deadline_ms passes liveOffer(). Only its trigger saves it: a
+    // run the Needs Follow Up tag event started is the cadence, whatever
+    // its routing says. Six live-offer-looking rows go in; only the two
+    // cadence rows survive. The other four pin the guard's edges: a
+    // tag_changed trigger with no tag, with a different tag, or a
+    // non-object trigger is not the cadence and still cancels.
+    const cadenceExact = {
+      id: "cadence-leftover",
+      status: "queued",
+      revision: 2,
+      context: {
+        trigger: { channel: "tag_changed", tag: "Needs Follow Up", from: LEAD },
+        vars: { lead_phone: LEAD },
+        routing: {
+          offered: "+16025550199",
+          offered_all: ["+16025550199"],
+          offer_deadline_ms: 5
+        }
+      }
+    };
+    const cadenceSloppy = {
+      id: "cadence-sloppy-tag",
+      status: "queued",
+      revision: 2,
+      context: {
+        trigger: { channel: "tag_changed", tag: "  needs follow up ", from: LEAD },
+        vars: { lead_phone: LEAD },
+        routing: { offered_all: [DAVE], offer_deadline_ms: 9 }
+      }
+    };
+    const noTag = {
+      id: "tag-changed-no-tag",
+      status: "queued",
+      revision: 2,
+      context: {
+        trigger: { channel: "tag_changed", from: LEAD },
+        vars: { lead_phone: LEAD },
+        routing: { offered: "+16025550199", offer_deadline_ms: 5 }
+      }
+    };
+    const wrongTag = {
+      id: "tag-changed-other-tag",
+      status: "queued",
+      revision: 2,
+      context: {
+        trigger: { channel: "tag_changed", tag: "Contacted", from: LEAD },
+        vars: { lead_phone: LEAD },
+        routing: { offered_all: [DAVE], offer_deadline_ms: 5 }
+      }
+    };
+    const stringTrigger = {
+      id: "string-trigger",
+      status: "queued",
+      revision: 2,
+      context: {
+        trigger: "sms",
+        vars: { lead_phone: LEAD },
+        routing: { offered: "+16025550199", offer_deadline_ms: 5 }
+      }
+    };
+    const { client, updates } = fakeDb({
+      rows: [offerRow(), cadenceExact, cadenceSloppy, noTag, wrongTag, stringTrigger]
+    });
+    const result = await closeLiveOffersForLead(client, base);
+    expect(result.closedRuns).toBe(4);
+    expect(updates.filter((row) => row.table === "ai_flow_runs")).toHaveLength(4);
+  });
+
   it("uses the clock when nowMs is omitted and ignores a non-Error throw", async () => {
     const { client } = fakeDb({ rows: [offerRow()] });
     const result = await closeLiveOffersForLead(client, {
