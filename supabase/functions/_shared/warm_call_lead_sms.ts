@@ -34,7 +34,11 @@ import {
 } from "./ai_flows/warm_call.ts";
 import { isContactDoNotContact } from "./do_not_contact.ts";
 import { resolveRcsAgentId } from "./channel_settings.ts";
-import { deleteShortLinks, shortenSmsBodyUrls } from "./sms_short_links.ts";
+import {
+  deleteShortLinks,
+  resolveSmsShorteningSettings,
+  shortenSmsBodyUrls
+} from "./sms_short_links.ts";
 import { smsDestinationCountry, smsDestinationMultiplier } from "./sms_destination_rates.ts";
 import { smsTextUnits } from "./sms_text_units.ts";
 import { telnyxSendSms } from "./telnyx_sms_compliance.ts";
@@ -346,13 +350,16 @@ export async function sendWarmCallLeadFollowUp(
   // note. It stays on the path so a body that still contains a link is
   // tracked the same way as any other lead text, then removed: this note
   // is not allowed to carry one.
+  const warmSmsShortening = await resolveSmsShorteningSettings(db, businessId);
   const shortened = await shortenSmsBodyUrls(db, {
     businessId,
     text,
     source: "ai_flow",
     baseUrl: args.baseUrl,
     toE164: leadE164,
-    runId: args.runId.trim() || null
+    runId: args.runId.trim() || null,
+    shorteningEnabled: warmSmsShortening.shorteningEnabled,
+    neverShortenDomains: warmSmsShortening.neverShortenDomains
   });
   // A link that shortening minted does not belong in this note. Drop the
   // rows and the URL. An empty list is a no-op.

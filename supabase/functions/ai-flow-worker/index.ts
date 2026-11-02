@@ -304,6 +304,7 @@ import { sendAiflowFailureAlert } from "../_shared/aiflow_failure_alert.ts";
 import {
   deleteShortLinks,
   linkSmsLinksToOutboundLog,
+  resolveSmsShorteningSettings,
   shortenSmsBodyUrls
 } from "../_shared/sms_short_links.ts";
 import {
@@ -8623,6 +8624,7 @@ async function sendSmsStep(
   let outboundBody = bodyText;
   let shortenedLinks: Awaited<ReturnType<typeof shortenSmsBodyUrls>>["links"] = [];
   if (!internalAgentSend) {
+    const smsShortening = await resolveSmsShorteningSettings(supabase, run.business_id);
     const shortened = await shortenSmsBodyUrls(supabase, {
       businessId: run.business_id,
       text: bodyText,
@@ -8630,7 +8632,9 @@ async function sendSmsStep(
       baseUrl: Deno.env.get("NEXT_PUBLIC_APP_URL"),
       toE164,
       flowId: run.flow_id,
-      runId: run.id
+      runId: run.id,
+      shorteningEnabled: smsShortening.shorteningEnabled,
+      neverShortenDomains: smsShortening.neverShortenDomains
     });
     outboundBody = shortened.text;
     shortenedLinks = shortened.links;
@@ -8867,13 +8871,16 @@ async function sendGroupSmsStep(
   // 1:1 path (to_e164 stays null, one body, many recipients). Runs after the
   // reserve, with failed-send cleanup below, so no link row outlives a text
   // that never went out. Fail-safe.
+  const groupSmsShortening = await resolveSmsShorteningSettings(supabase, run.business_id);
   const groupShortened = await shortenSmsBodyUrls(supabase, {
     businessId: run.business_id,
     text: action.body,
     source: "ai_flow",
     baseUrl: Deno.env.get("NEXT_PUBLIC_APP_URL"),
     flowId: run.flow_id,
-    runId: run.id
+    runId: run.id,
+    shorteningEnabled: groupSmsShortening.shorteningEnabled,
+    neverShortenDomains: groupSmsShortening.neverShortenDomains
   });
 
   const text = prepareSmsBody(groupShortened.text);
@@ -9860,6 +9867,7 @@ async function notifyOwnerStep(
   // run or the retry would send a duplicate and kill a live short link.
   let sent = false;
   try {
+    const notifySmsShortening = await resolveSmsShorteningSettings(supabase, run.business_id);
     shortened = await shortenSmsBodyUrls(supabase, {
       businessId: run.business_id,
       text: action.message,
@@ -9868,7 +9876,9 @@ async function notifyOwnerStep(
       toE164: destination,
       flowId: run.flow_id,
       runId: run.id,
-      tracked: false
+      tracked: false,
+      shorteningEnabled: notifySmsShortening.shorteningEnabled,
+      neverShortenDomains: notifySmsShortening.neverShortenDomains
     });
     const text = prepareSmsBody(`[AiFlow] ${shortened.text}`);
     // Metered (never refused) owner traffic, Jul 14 2026 policy.
@@ -10100,6 +10110,7 @@ async function notifyLeadOwnerStep(
       for (const recipient of recipients) {
         // Same untracked shortening as notify_owner: a teammate's tap on their
         // own alert is not lead engagement.
+        const memberSmsShortening = await resolveSmsShorteningSettings(supabase, run.business_id);
         const shortened = await shortenSmsBodyUrls(supabase, {
           businessId: run.business_id,
           text: action.message,
@@ -10108,7 +10119,9 @@ async function notifyLeadOwnerStep(
           toE164: recipient.phone,
           flowId: run.flow_id,
           runId: run.id,
-          tracked: false
+          tracked: false,
+          shorteningEnabled: memberSmsShortening.shorteningEnabled,
+          neverShortenDomains: memberSmsShortening.neverShortenDomains
         });
         // Prefixed like notify_owner. This step's own business-owner fallback
         // below routes through notifyOwnerStep and comes out prefixed, so
@@ -10320,6 +10333,7 @@ async function sendClaimerNotice(
   }
   const cfg = await messagingConfig(supabase, run.business_id);
   if (!cfg) return null;
+  const claimerSmsShortening = await resolveSmsShorteningSettings(supabase, run.business_id);
   const shortened = await shortenSmsBodyUrls(supabase, {
     businessId: run.business_id,
     text: message,
@@ -10328,7 +10342,9 @@ async function sendClaimerNotice(
     toE164: claimer.phone,
     flowId: run.flow_id,
     runId: run.id,
-    tracked: false
+    tracked: false,
+    shorteningEnabled: claimerSmsShortening.shorteningEnabled,
+    neverShortenDomains: claimerSmsShortening.neverShortenDomains
   });
   const text = prepareSmsBody(`[AiFlow] ${shortened.text}`);
   const media = domesticMmsUrls(claimer.phone, [screenshotUrl]);
@@ -10441,6 +10457,7 @@ async function alertBroadcastTeam(
   let mediaSent = false;
   for (const t of availableTargets) {
     const phone = t.phone;
+    const teamSmsShortening = await resolveSmsShorteningSettings(supabase, run.business_id);
     const shortened = await shortenSmsBodyUrls(supabase, {
       businessId: run.business_id,
       text: action.message,
@@ -10449,7 +10466,9 @@ async function alertBroadcastTeam(
       toE164: phone,
       flowId: run.flow_id,
       runId: run.id,
-      tracked: false
+      tracked: false,
+      shorteningEnabled: teamSmsShortening.shorteningEnabled,
+      neverShortenDomains: teamSmsShortening.neverShortenDomains
     });
     const text = prepareSmsBody(`[AiFlow] ${shortened.text}`);
     const teamMedia = domesticMmsUrls(phone, [screenshotUrl]);
